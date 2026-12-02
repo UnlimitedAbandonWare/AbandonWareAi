@@ -271,6 +271,68 @@ class TestPostBoot04Installer(unittest.TestCase):
         )
         self.assertEqual(0, probe.returncode, 'dry-run must not register the task; stdout=%r stderr=%r' % (probe.stdout, probe.stderr))
 
+    def test_installer_optional_watchdog_and_devin_sub_static_contract(self):
+        text = SCRIPT.read_text(encoding='utf-8')
+        self.assertIn('[switch]$IncludeWatchdog', text)
+        self.assertIn('[switch]$EnsureDevinSubLogon', text)
+        self.assertIn('--watchdog-tick', text)
+        self.assertIn('DevinSubTick', text)
+        self.assertIn('-RepetitionInterval (New-TimeSpan -Minutes 5)', text)
+        self.assertIn('$triggerList = @($task.Triggers)', text)
+        self.assertLess(text.index("Save-ExistingTaskBackup -Name 'DevinSubTick'"), text.index('Set-ScheduledTask -TaskPath'))
+        self.assertNotIn('Unregister-ScheduledTask', text)
+        self.assertNotIn('cmd.exe /c', text)
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_include_watchdog_dry_run_outputs_pt5m_time_trigger_without_task_mutation(self):
+        pythonw = pythonw_path()
+        if not pythonw:
+            self.skipTest('pythonw.exe unavailable on this host')
+        task_name = 'PostBoot04-WatchdogDryRunProbe-%s' % os.getpid()
+        completed = self.run_installer(['-DryRun', '-IncludeWatchdog', '-TaskName', task_name, '-PythonwPath', pythonw])
+        self.assertEqual(0, completed.returncode, completed.stderr + completed.stdout)
+        payload = self.output_json(completed)
+        self.assertEqual('DRY_RUN', payload['status'])
+        self.assertFalse(payload['mutated'])
+        self.assertEqual('-B "scripts/post_boot_recover.py" --watchdog-tick', payload['action']['arguments'])
+        self.assertEqual('AtLogOn', payload['trigger']['type'])
+        triggers = payload.get('triggers')
+        self.assertIsInstance(triggers, list, 'watchdog dry-run must expose the complete trigger plan')
+        self.assertEqual(['AtLogOn', 'Time'], [row['type'] for row in triggers])
+        self.assertEqual('PT5M', triggers[1]['repetition']['interval'])
+        self.assertEqual('IgnoreNew', payload['settings']['multipleInstances'])
+        self.assertTrue(payload['settings']['hidden'])
+        self.assertEqual('Limited', payload['settings']['runLevel'])
+
+        probe = subprocess.run(
+            [
+                'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                "if (Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }" % task_name,
+            ],
+            capture_output=True, text=True, timeout=15, cwd=str(ROOT),
+        )
+        self.assertEqual(0, probe.returncode, 'watchdog dry-run must not register the task; stdout=%r stderr=%r' % (probe.stdout, probe.stderr))
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_ensure_devin_sub_logon_dry_run_is_non_mutating(self):
+        pythonw = pythonw_path()
+        if not pythonw:
+            self.skipTest('pythonw.exe unavailable on this host')
+        task_name = 'PostBoot04-DevinSubDryRunProbe-%s' % os.getpid()
+        completed = self.run_installer(['-DryRun', '-EnsureDevinSubLogon', '-TaskName', task_name, '-PythonwPath', pythonw])
+        self.assertEqual(0, completed.returncode, completed.stderr + completed.stdout)
+        payload = self.output_json(completed)
+        self.assertEqual('DRY_RUN', payload['status'])
+        self.assertFalse(payload['mutated'])
+        self.assertEqual('-B "scripts/post_boot_recover.py"', payload['action']['arguments'])
+        plan = payload.get('devinSubLogon')
+        self.assertIsInstance(plan, dict, 'EnsureDevinSubLogon dry-run must expose a DevinSubTick plan')
+        self.assertEqual('DevinSubTick', plan['taskName'])
+        self.assertIn('present', plan)
+        self.assertIn('hasLogonTrigger', plan)
+        self.assertIn('hasFiveMinuteRepetition', plan)
+        self.assertTrue(plan['preserveExistingRepetition'])
+
     @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
     def test_mode_conflict_is_rejected(self):
         completed = self.run_installer(['-DryRun', '-Apply', '-TaskName', 'PostBoot04-ConflictProbe'])

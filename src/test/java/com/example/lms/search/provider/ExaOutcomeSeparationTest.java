@@ -59,6 +59,29 @@ class ExaOutcomeSeparationTest {
     }
 
     @Test
+    void http403YieldsAuthOrConfig() throws Exception {
+        assertHttpStatusOutcome(403, "AUTH_OR_CONFIG");
+    }
+
+    @Test
+    void interruptedCallerYieldsClientCancelledWithoutHttp() throws Exception {
+        try (var fixture = new Fixture()) {
+            var service = fixture.service(10_000, true);
+            Thread.currentThread().interrupt();
+            try {
+                var result = service.search("cancelled before admission", 1, false, 2_000);
+                assertEquals("CLIENT_CANCELLED", result.outcome());
+                assertNotEquals("LOCAL_BUDGET_EXHAUSTED", result.outcome());
+                assertFalse(result.attempted());
+                assertEquals(0, result.httpStatus());
+                assertEquals(0, fixture.calls.get());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @Test
     void empty200YieldsTrueZeroAndLiteWhenNotPreferringSemantic() throws Exception {
         try (var fixture = new Fixture()) {
             var service = fixture.service(10_000, true);
@@ -90,6 +113,7 @@ class ExaOutcomeSeparationTest {
                     attemptCase(List.of(), "LOCAL_BUDGET_EXHAUSTED", 0, 0, false, false, "SKIPPED", "LOCAL_BUDGET_EXHAUSTED"),
                     attemptCase(List.of(), "PROVIDER_CREDITS_EXHAUSTED", 402, 0, true, false, "FAIL_SOFT", "PROVIDER_CREDITS_EXHAUSTED"),
                     attemptCase(List.of(), "RATE_LIMIT", 429, 0, true, false, "FAIL_SOFT", "RATE_LIMIT"),
+                    attemptCase(List.of(), "CLIENT_CANCELLED", 0, 0, false, false, "SKIPPED", "CLIENT_CANCELLED"),
                     attemptCase(List.of(), "TIMEOUT_OR_BUDGET", 0, 0, true, false, "FAIL_SOFT", "TIMEOUT_OR_BUDGET"),
                     attemptCase(List.of("cached evidence"), "CACHE_HIT", 0, 1, false, true, "CACHE_HIT", null))) {
                 TraceStore.clear();
@@ -147,6 +171,7 @@ class ExaOutcomeSeparationTest {
             var service = fixture.service(10_000, true);
             var result = service.search("status " + status, 1, false, 2_000);
             assertEquals(outcome, result.outcome());
+            assertNotEquals("LOCAL_BUDGET_EXHAUSTED", result.outcome());
             assertEquals(status, result.httpStatus());
             assertTrue(result.attempted());
             assertEquals(1, fixture.calls.get());

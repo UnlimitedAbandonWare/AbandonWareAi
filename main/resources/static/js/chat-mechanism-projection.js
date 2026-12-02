@@ -163,7 +163,7 @@
         stage: r.stage, stageLabel: STAGE_NAMES[r.stage], status: r.status,
         statusLabel: PLAN_STATES[r.status], count: observedCount(r.count),
         durationMs: observedCount(r.durationMs, 3600000),
-        reason: typeof r.reason === 'string' && r.reason.length <= 64 ? r.reason : null
+        reason: safeToken(r.reason, /^[A-Za-z0-9_.:-]{1,64}$/)
       })));
   }
 
@@ -208,7 +208,7 @@
     return Object.freeze({
       provider, outcome, evidenceLevel, returnedCount: returned, keptCount: kept,
       attemptId: safeToken(row.providerAttemptId, /^hash:[a-f0-9]{12}$/),
-      countScope: typeof row.countScope === 'string' ? row.countScope : null
+      countScope: safeToken(row.countScope, /^[A-Za-z0-9_.:-]{1,64}$/)
     });
   }
 

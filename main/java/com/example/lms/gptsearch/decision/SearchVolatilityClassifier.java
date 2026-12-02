@@ -1,6 +1,7 @@
 package com.example.lms.gptsearch.decision;
 
 import com.example.lms.nlp.QueryIntentSignals;
+import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -143,7 +144,8 @@ public final class SearchVolatilityClassifier {
                 }
             }
         }
-        return moneyHosts.size() >= 2 && moneyTokens.size() >= 3;
+        return (moneyHosts.size() >= 2 && moneyTokens.size() >= 3)
+                || SameUrlEvidenceReconciler.hasSameUrlConflict(snippets);
     }
 
     private static String extractNormalizedHost(String rawUrl) {

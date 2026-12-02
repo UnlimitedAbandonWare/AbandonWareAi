@@ -40,7 +40,12 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "source_recheck_correction_invalid", "source_recheck_correction_insufficient",
             "source_recheck_correction_empty", "source_recheck_correction_unavailable",
             "source_recheck_budget_insufficient", "source_recheck_unconfirmed");
+    private static final Set<String> FRESHNESS_STATES = Set.of("NOT_APPLICABLE", "BASELINE_GROUNDED",
+            "FRESH_VERIFIED", "CACHED_REUSED", "CONFLICT_DETECTED", "UNVERIFIED_RECENCY");
     private static final List<String> PHASE_METRICS = List.of(
+            "web.reconcile.sameUrlGroups", "web.reconcile.exactDedupedCount", "web.reconcile.paraphraseDedupedCount",
+            "web.reconcile.updatedSlotCount", "web.reconcile.complementaryCount", "web.reconcile.conflictCount",
+            "web.reconcile.olderRejectedCount", "web.reconcile.corroboratedCount", "web.reconcile.elapsedMs",
             "rag.pipeline.preparation.history_load.latencyMs", "rag.pipeline.preparation.intent_decision.latencyMs",
             "rag.pipeline.preparation.query_rewrite.latencyMs", "rag.pipeline.preparation.planning.latencyMs",
             "rag.pipeline.preparation.web_search.latencyMs", "rag.pipeline.preparation.vector_graph.latencyMs",
@@ -95,15 +100,19 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                     "BUDGET_EXHAUSTED", "PROVIDER_ERROR", "AUTH_OR_QUOTA", "POLICY_SKIPPED")),
             Map.entry("chat.search.transformReason", Set.of("unchanged", "query_rewrite", "entity_identity_lookup")),
             Map.entry("chat.search.volatilityClass", Set.of("STABLE_KNOWLEDGE", "PERIODIC_UPDATE", "VOLATILE_FACT")),
-            Map.entry("chat.search.freshnessState", Set.of("NOT_APPLICABLE", "BASELINE_GROUNDED", "FRESH_VERIFIED",
-                    "CACHED_REUSED", "CONFLICT_DETECTED", "UNVERIFIED_RECENCY")));
+            Map.entry("chat.search.freshnessState", FRESHNESS_STATES),
+            Map.entry("chat.search.freshnessStateBefore", FRESHNESS_STATES));
     private static final List<String> FACTS = List.of(
             "requestedModel", "observedModel", "observedProvider", "routeId", "observedReason",
             "retrieval.order.executions",
             "rag.dynamic.route", "rag.dynamic.routeReason", "rag.dynamic.escalated", "rag.dynamic.escalationReason",
             "rag.dynamic.kgActivated", "rag.dynamic.kgReason", "rag.dynamic.earlyStopped", "rag.dynamic.dedupedCount",
             "rag.dynamic.reuseOutcome", "rag.dynamic.searchCalls", "rag.dynamic.duplicateSearchSuppressed",
-            "chat.search.volatilityClass", "chat.search.freshnessState", "rag.stream.liveStreamed",
+            "chat.search.volatilityClass", "chat.search.freshnessState", "chat.search.freshnessStateBefore",
+            "rag.stream.liveStreamed",
+            "web.reconcile.sameUrlGroups", "web.reconcile.exactDedupedCount", "web.reconcile.paraphraseDedupedCount",
+            "web.reconcile.updatedSlotCount", "web.reconcile.complementaryCount", "web.reconcile.conflictCount",
+            "web.reconcile.olderRejectedCount", "web.reconcile.corroboratedCount", "web.reconcile.elapsedMs",
             "chat.subsystem.overallState", "chat.subsystem.legacyWebState", "chat.subsystem.codexWebState",
             "chat.subsystem.vectorRagState", "chat.subsystem.graphRagState", "chat.subsystem.agentOrchState",
             "chat.subsystem.novaAnalyzeTimedOut", "chat.subsystem.codexReason", "chat.subsystem.legacyReason",
@@ -208,6 +217,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "web.evidenceSupplier.planAllowed", "web.evidenceSupplier.budgetAllowed",
             "webSearch.queryAliasDenied", "chat.search.light.requested", "chat.search.queryPlanReused");
     private static final Set<String> TYPED_LONG_FACTS = Set.of(
+            "web.reconcile.sameUrlGroups", "web.reconcile.exactDedupedCount", "web.reconcile.paraphraseDedupedCount",
+            "web.reconcile.updatedSlotCount", "web.reconcile.complementaryCount", "web.reconcile.conflictCount",
+            "web.reconcile.olderRejectedCount", "web.reconcile.corroboratedCount", "web.reconcile.elapsedMs",
             "rag.dynamic.dedupedCount", "rag.dynamic.searchCalls",
             "web.codex.sourcesCount", "web.codex.afterFilterCount", "web.codex.contributedCount", "web.codex.latencyMs",
             "chat.search.originalQueryLen", "chat.search.transformedQueryLen",

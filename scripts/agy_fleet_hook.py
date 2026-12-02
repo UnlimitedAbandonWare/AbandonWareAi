@@ -16,6 +16,11 @@ import central_exec_coordinator as coord  # noqa: E402
 from demo1_vibe_skill_router import credential_intake_context  # noqa: E402
 from task_completion_gate import agy_intake_event, agy_key  # noqa: E402
 
+try:
+    import env_session_ensure  # noqa: E402
+except Exception:  # pragma: no cover - banner must remain fail-soft
+    env_session_ensure = None
+
 
 OPT_OUT = re.compile(r"\[(?:no-auto|no-devin)\]|\b(?:no|without)\s+(?:devin|delegation)\b|"
                      r"(?:데빈|devin).{0,10}(?:쓰지|실행하지|없이|금지)|위임하지\s*(?:마|말)|"
@@ -143,6 +148,23 @@ def build_session_banner(root: Path = ROOT) -> str:
         parts.append(f"coord(claims={claims}, verifyQueue={vq}).")
     except Exception:
         pass
+
+    try:
+        if env_session_ensure is not None:
+            env = env_session_ensure.ensure_environment(root=root, ensure=False, refresh_meta=False, timeout_sec=0.2)
+            counts = env.get("counts") if isinstance(env.get("counts"), dict) else {}
+            total = int(counts.get("total") or 0)
+            healthy = int(counts.get("healthy") or 0)
+            down = [str(name) for name in (env.get("downServices") or [])]
+            down_text = ""
+            if down:
+                shown = ",".join(down[:2])
+                down_text = ", down=%s%s" % (shown, "+%d" % (len(down) - 2) if len(down) > 2 else "")
+            parts.insert(1, "env=%s(%s/%s ok%s, %sms)." % (
+                env.get("status", "ERROR"), healthy, total, down_text, env.get("elapsedMs", "?"),
+            ))
+    except Exception as exc:
+        parts.insert(1, "env=unavailable(%s)." % exc.__class__.__name__)
 
     fleet_dir = root / "data" / "agent-handoff" / "devin-fleet"
     if fleet_dir.is_dir():

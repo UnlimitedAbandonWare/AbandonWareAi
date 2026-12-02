@@ -6,31 +6,40 @@ disjoint source-edit claims (agent_scope_lease canon/overlap rules), one
 serialized port-restart authority (``worker`` can never acquire it -- files
 an ``enqueue-verify`` ticket; ``coordinator`` only), and the verify queue.
 state.json changes only under byte-range lock state.lock (msvcrt/flock);
-entries carry an owner pid (+Windows start ticks) so ``reap-stale`` (also
-lazy before each mutation) reclaims dead/reused-pid or expired entries.
+entries carry owner pid/start/host evidence so ``reap-stale`` (also lazy
+before each mutation) reclaims proven-dead/reused-pid entries. TTL is only the
+fallback for entries without process ownership evidence; expiry alone never
+strips a bound writer whose owner state is live or merely unverifiable.
 
 exit codes: 0 ok | 3 role/lock/not-holder | 6 io/args | 7 conflict
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 from contextlib import contextmanager
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from pathlib import Path
 
 SCHEMA = "awx.central-exec-coordinator.v1"
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_STORE = SCRIPT_DIR.parent / "var" / "central-coord"
+DEFAULT_FLEET_DIR = SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-fleet"
+ACTIVE_RUN_STATES = frozenset({"PENDING", "QUEUED", "RUNNING", "DISPATCHING"})
+TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED"})
 DEFAULT_TTL_SEC = 900
 LOCK_TIMEOUT_SEC = 8
 ROLES = ("worker", "coordinator")
 _COMMON = ("claim-edit", "release-edit", "enqueue-verify",
-           "check-role", "reap-stale", "status")
+           "check-role", "reap-stale", "scan-blockers", "status")
 ROLE_ACTIONS = {
     "worker": frozenset(_COMMON),
     "coordinator": frozenset(
@@ -152,21 +161,67 @@ def windows_last_boot_time(now):
         return None
 
 
+def machine_host_hash():
+    """Stable non-secret host identity used before trusting a local pid probe."""
+    name = os.environ.get("COMPUTERNAME")
+    if not name:
+        import platform
+        name = platform.node() or ""
+    return hashlib.sha256(name.lower().encode("utf-8")).hexdigest()
+
+
+def _owner_probe(entry):
+    """Classify owner-process evidence without treating TTL as ownership.
+
+    ``live`` means same-host pid + recorded start ticks still match. ``dead``
+    means the process is provably gone or the pid was reused. Missing, foreign
+    or unverifiable evidence keeps a PID-bound owner protected.
+    """
+    result = {"bound": False, "state": "unbound", "live": False,
+              "dead": False, "reused": False}
+    try:
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        return result
+    result["bound"] = True
+    recorded_host = str(entry.get("hostHash") or entry.get("ownerHostHash") or "").strip().lower()
+    if not recorded_host:
+        result["state"] = "unknown"
+        return result
+    if recorded_host != machine_host_hash():
+        result["state"] = "remote"
+        return result
+    state, ticks = pid_state(pid)
+    recorded = entry.get("pidStart")
+    if state == "exited":
+        result.update(state="dead", dead=True)
+    else:
+        result["state"] = "unknown"
+        if state == "alive" and ticks and re.fullmatch(r"[1-9][0-9]{0,19}", str(recorded)):
+            if int(recorded) == ticks:
+                result.update(state="alive", live=True)
+            else:
+                result.update(state="reused", dead=True, reused=True)
+    return result
+
+
 def _owner_live(entry, now, boot=None):
-    pid = entry.get("pid")
-    if pid:
-        state, ticks = pid_state(pid)
-        recorded = entry.get("pidStart")
-        if state == "exited" or (
-                state == "alive" and recorded and ticks
-                and int(recorded) != ticks):
-            return False  # owner provably dead or the pid was reused
-    elif boot is not None:
+    probe = _owner_probe(entry)
+    if probe["dead"]:
+        return False
+    if not probe["bound"] and boot is not None:
         acquired = parse_iso(entry.get("acquiredAt"))
         if acquired is not None and acquired.tzinfo is not None and acquired < boot - timedelta(seconds=5):
             return False
     expires = parse_iso(entry.get("expiresAt"))
-    return expires is None or expires > now
+    if expires is None or expires > now:
+        return True
+    # TTL is only the fallback for entries with no process binding. Once a
+    # bound owner is not proven dead/reused, expiry is a stale observation --
+    # never proof that the writer stopped -- so the central claim stays fenced.
+    return bool(probe["bound"])
 
 
 class Store:
@@ -256,7 +311,7 @@ class Store:
 
 
 def reap_stale(doc, now=None):
-    """Drop expired claims, proven-dead owners and PID-less preboot claims."""
+    """Drop proven-dead owners; TTL expires only ownership-unbound entries."""
     now = now or utc_now()
     boot = windows_last_boot_time(now)
     before = len(doc["claims"])
@@ -269,20 +324,110 @@ def reap_stale(doc, now=None):
             "portAuthReaped": auth_reaped}
 
 
-def _entry(worker, pid, ttl_sec, now):
+def _entry(worker, pid, ttl_sec, now, task_id=None):
     _, ticks = pid_state(pid) if pid else ("unknown", None)
-    return {"worker": worker, "pid": pid, "pidStart": ticks,
-            "acquiredAt": now.isoformat(),
-            "expiresAt": (now + timedelta(seconds=ttl_sec)).isoformat()}
+    entry = {"worker": worker, "pid": pid, "pidStart": ticks,
+             "hostHash": machine_host_hash(),
+             "acquiredAt": now.isoformat(),
+             "expiresAt": (now + timedelta(seconds=ttl_sec)).isoformat()}
+    if task_id:
+        entry["taskId"] = task_id
+    return entry
+
+
+def _claim_preimages(root, paths):
+    from vibe_chat_autorefresh import assert_plain, protected_name, cycle
+
+    images = {}
+    for path in paths:
+        parts = path.split("/")
+        if any(protected_name(part) or part in {".aws", ".codex", ".ssh", "secrets"}
+               for part in parts):
+            continue
+        candidate = root / path
+        try:
+            for parent in reversed(candidate.parents):
+                if parent.is_relative_to(root):
+                    assert_plain(parent)
+            info = assert_plain(candidate)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                images[path] = cycle.sha256_file(candidate)
+        except FileNotFoundError:
+            if not candidate.exists():
+                images[path] = None  # baseline for newly created source files
+        except (OSError, RuntimeError):
+            continue
+    return images
+
+
+def _claim_metadata(args):
+    metadata = {}
+    base = getattr(args, "base_commit", None)
+    if base:
+        if not re.fullmatch(r"[0-9a-fA-F]{7,64}", base):
+            raise CoordError("base-commit-invalid")
+        metadata["baseCommit"] = base.lower()
+    for key in ("symbols", "domains"):
+        items = getattr(args, key, None)
+        if items:
+            metadata[key] = list(dict.fromkeys(items))
+    goal = getattr(args, "goal", None)
+    if goal:
+        from fleet_exec_trace import redact_text
+        metadata["goal"] = redact_text(goal)[:400]
+    return metadata
+
+
+def _vision_store_path(store):
+    if store.dir.resolve() == DEFAULT_STORE.resolve():
+        return DEFAULT_STORE.with_name("shared-vision")
+    return store.dir / "shared-vision"
+
+
+def shared_vision_decisions(proposals, store_dir=DEFAULT_STORE):
+    """Use the arbiter's advisory verdicts with a fresh view of central claims."""
+    if not proposals:
+        return []
+    try:
+        if __package__:
+            from . import shared_vision_arbiter as arbiter
+        else:
+            import shared_vision_arbiter as arbiter
+        store = Store(store_dir)
+        snapshot = arbiter.load_snapshot(_vision_store_path(store))
+        now = utc_now()
+        snapshot["claims"] = [claim for claim in store.load()["claims"] if _owner_live(claim, now)]
+        return [arbiter.decide_action(snapshot, proposal) for proposal in proposals]
+    except Exception:
+        # Vision is optional. The normal claim path still owns write admission.
+        return []
+
+
+def _notify_vision(store, action, worker, task_id=None):
+    try:
+        if __package__:
+            from . import shared_vision_hub as hub
+        else:
+            import shared_vision_hub as hub
+        vision = hub.Store(_vision_store_path(store))
+        with vision.mutex(blocking=False):
+            hub.append_jsonl(vision.events_path, hub.event_record(action, worker, task_id))
+    except Exception:
+        # The central operation has already committed; vision is best effort.
+        pass
 
 
 def cmd_claim_edit(store, args):
     worker = require_id(args.worker, "worker")
     pid = int(args.pid) if args.pid is not None else None
     run_id = str(getattr(args, "run_id", None) or "").strip()[:80] or None
+    task_id = str(getattr(args, "task_id", None) or "").strip()[:80] or None
+    if task_id:
+        task_id = require_id(task_id, "task")
     paths = sorted({canon(p) for p in args.path})
-    now = utc_now()
+    metadata = _claim_metadata(args)
     with store.mutex():
+        now = utc_now()
         doc = store.load()
         reaped = reap_stale(doc, now)
         auth = doc.get("portAuth")
@@ -310,24 +455,34 @@ def cmd_claim_edit(store, args):
                 return {"status": "conflict", "reason": "run-id-active-conflict",
                         "ownerRunId": prev_run,
                         "generation": int(claim.get("generation") or 1)}, 7
-        from vibe_chat_autorefresh import scoped_postimages
+            prev_task = claim.get("taskId")
+            if (task_id and prev_task and prev_task != task_id
+                    and claim.get("pid") and _owner_live(claim, now)):
+                store.save(doc)
+                return {"status": "conflict", "reason": "task-id-active-conflict",
+                        "ownerTaskId": prev_task,
+                        "generation": int(claim.get("generation") or 1)}, 7
         preimages = claim.setdefault("preimages", {})
-        for path, sha in scoped_postimages(SCRIPT_DIR.parent, paths).items():
+        for path, sha in _claim_preimages(SCRIPT_DIR.parent, paths).items():
             preimages.setdefault(path, sha)
         prev_gen = int(claim.get("generation") or 0)
-        claim.update(_entry(worker, pid, args.ttl_sec, now))
+        claim.update(_entry(worker, pid, args.ttl_sec, now, task_id))
         claim["generation"] = prev_gen + 1
         if run_id:
             claim["runId"] = run_id
+        claim.update(metadata)
         claim["paths"] = sorted(set(claim["paths"]) | set(paths))
         store.save(doc)
-        return {"status": "claimed", "claim": claim, "reaped": reaped}, 0
+    _notify_vision(store, "claim-edit", worker, claim.get("taskId"))
+    return {"status": "claimed", "claim": claim, "reaped": reaped}, 0
 
 
 def cmd_release_edit(store, args):
     worker = require_id(args.worker, "worker")
     expected_gen = getattr(args, "claim_gen", None)
     expected_run = str(getattr(args, "run_id", None) or "").strip()[:80] or None
+    expected_task = str(getattr(args, "task_id", None) or "").strip()[:80] or None
+    release_pid = int(args.pid) if getattr(args, "pid", None) is not None else None
     paths = sorted({canon(p) for p in args.path}) if args.path else None
     with store.mutex():
         doc = store.load()
@@ -346,17 +501,36 @@ def cmd_release_edit(store, args):
                 return {"status": "denied", "reason": "claim-run-id-mismatch",
                         "worker": worker, "expectedRunId": expected_run,
                         "currentRunId": cur_run}, 3
+            cur_task = claim.get("taskId")
+            if expected_task and cur_task and expected_task != cur_task:
+                store.save(doc)
+                return {"status": "denied", "reason": "claim-task-id-mismatch",
+                        "worker": worker, "expectedTaskId": expected_task,
+                        "currentTaskId": cur_task}, 3
+            if release_pid is not None:
+                claimed_pid = claim.get("pid")
+                if not claimed_pid or int(claimed_pid) != release_pid:
+                    store.save(doc)
+                    return {"status": "denied", "reason": "claim-owner-pid-mismatch",
+                            "worker": worker}, 3
+                if _owner_probe(claim)["reused"]:
+                    store.save(doc)
+                    return {"status": "denied", "reason": "claim-owner-pid-reused",
+                            "worker": worker}, 3
         released = []
         if claim is not None:
             released = claim["paths"] if paths is None else \
                 [p for p in claim["paths"] if p in paths]
             claim["paths"] = [p for p in claim["paths"]
                               if paths and p not in paths]
+            for path in released:
+                claim.get("preimages", {}).pop(path, None)
             if not claim["paths"]:
                 doc["claims"].remove(claim)
         store.save(doc)
-        return {"status": "released", "worker": worker,
-                "released": released}, 0
+    _notify_vision(store, "release-edit", worker, claim.get("taskId") if claim else None)
+    return {"status": "released", "worker": worker,
+            "released": released}, 0
 
 
 def cmd_enqueue_verify(store, args):
@@ -401,8 +575,8 @@ def cmd_acquire_port_auth(store, args):
         return {"status": "denied", "reason": "role-requires-coordinator",
                 "role": role, "hint": "worker files enqueue-verify"}, 3
     pid = int(args.pid) if args.pid is not None else None
-    now = utc_now()
     with store.mutex():
+        now = utc_now()
         doc = store.load()
         reaped = reap_stale(doc, now)
         auth = doc.get("portAuth")
@@ -414,8 +588,9 @@ def cmd_acquire_port_auth(store, args):
         doc["portAuth"]["role"] = role
         doc["portAuth"]["fenceWriters"] = args.fence_writers
         store.save(doc)
-        return {"status": "acquired", "portAuth": doc["portAuth"],
-                "reaped": reaped}, 0
+    _notify_vision(store, "acquire-port-auth", worker)
+    return {"status": "acquired", "portAuth": doc["portAuth"],
+            "reaped": reaped}, 0
 
 
 def cmd_release_port_auth(store, args):
@@ -430,7 +605,8 @@ def cmd_release_port_auth(store, args):
                     "holder": auth["worker"]}, 3
         doc["portAuth"] = None
         store.save(doc)
-        return {"status": "released", "wasHeld": bool(auth)}, 0
+    _notify_vision(store, "release-port-auth", worker)
+    return {"status": "released", "wasHeld": bool(auth)}, 0
 
 
 def cmd_check_role(store, args):
@@ -483,11 +659,193 @@ def cmd_resolve_verify(store, args):
 
 
 def cmd_reap_stale(store, args):
+    if hasattr(args, "verify_runs"):
+        return inspect_and_reap_stale(store, verify_runs=args.verify_runs,
+                                      fleet_dir=args.fleet_dir, dry_run=args.dry_run,
+                                      runs_root=getattr(args, "runs_root", None)), 0
     with store.mutex():
         doc = store.load()
         result = reap_stale(doc)
         store.save(doc)
     return {"status": "ok", **result}, 0
+
+
+def _read_run_manifest(path):
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _fleet_run_rows(fleet_dir):
+    rows = []
+    for path in fleet_dir.glob("*.fleet-progress.json"):
+        doc = _read_run_manifest(path)
+        for key in ("jobs", "workers"):
+            group = doc.get(key)
+            if isinstance(group, dict):
+                rows.extend(row for row in group.values() if isinstance(row, dict))
+            elif isinstance(group, list):
+                rows.extend(row for row in group if isinstance(row, dict))
+    return rows
+
+
+def _run_id(row):
+    value = row.get("run_id") or row.get("runId")
+    if isinstance(value, str) and ID_RE.fullmatch(value) and ":" not in value:
+        return value
+    return None
+
+
+def _observed_run_state(row):
+    state = str(row.get("state") or row.get("status") or "").upper()
+    if state in TERMINAL_RUN_STATES and row.get("terminal") is False:
+        return None
+    return state or None
+
+
+def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
+    """Require a unique link for terminal evidence and honor any active match."""
+    directory = Path(fleet_dir) if fleet_dir is not None else DEFAULT_FLEET_DIR
+    rows = _fleet_run_rows(directory)
+    if runs_root is not None:
+        run_roots = [Path(runs_root)]
+    else:
+        run_roots = [directory.parent / "devin-sub", directory / "devin-sub"]
+        if directory.resolve() == DEFAULT_FLEET_DIR.resolve():
+            run_roots.append(Path.home() / "grokbot-tools" / "devin-sub" / "runs")
+
+    def observe(run_id):
+        if run_state_fn is not None:
+            observed = run_state_fn(run_id)
+            if isinstance(observed, str):
+                observed = {"state": observed}
+            return _observed_run_state(observed) if isinstance(observed, dict) else None
+        matching = [row for row in rows if _run_id(row) == run_id]
+        for root in run_roots:
+            for filename in ("sub-run.json", "state.json", "status.json", "run.json"):
+                receipt = _read_run_manifest(root / run_id / filename)
+                if receipt and (_run_id(receipt) == run_id or not (receipt.get("run_id") or receipt.get("runId"))):
+                    matching.append(receipt)
+        states = {_observed_run_state(row) for row in matching} - {None}
+        active = states & ACTIVE_RUN_STATES
+        if active:
+            return sorted(active)[0]
+        if any(row.get("terminal") is False for row in matching):
+            return None
+        return next(iter(states)) if len(states) == 1 else None
+
+    def lookup(claim):
+        if claim.get("runId"):
+            run_id = _run_id(claim)
+            return observe(run_id) if run_id is not None else None
+        worker = claim.get("worker")
+        matching = [row for row in rows if worker and row.get("worker") == worker
+                    and row.get("released") is not True]
+        candidates = {_run_id(row) for row in matching}
+        states = {observe(run_id) for run_id in candidates if run_id is not None}
+        # A dispatched or queued worker may have a fleet row before it has a run ID.
+        active = ACTIVE_RUN_STATES & (states | {_observed_run_state(row) for row in matching})
+        if active:
+            return sorted(active)[0]
+        if len(candidates) == 1 and len(states) == 1:
+            return next(iter(states))
+        return None
+
+    return lookup
+
+
+def inspect_claim_liveness(entry, *, now, pid_alive_fn=None, run_lookup=None):
+    """Return one disposition and its reason without modifying the entry."""
+    pid = entry.get("pid")
+    live = dead = False
+    if pid is not None:
+        try:
+            candidate = int(pid)
+            host = str(entry.get("hostHash") or entry.get("ownerHostHash") or "").lower()
+            if candidate > 0 and (not host or host == machine_host_hash()):
+                if pid_alive_fn is not None:
+                    alive = pid_alive_fn(candidate)
+                    live, dead = alive is True, alive is False
+                else:
+                    state, ticks = pid_state(candidate)
+                    start = entry.get("pidStart")
+                    reused = state == "alive" and ticks and start and int(start) != ticks
+                    live = state == "alive" and not reused
+                    dead = state == "exited" or bool(reused)
+        except (OSError, ValueError, TypeError):
+            pass
+    if live:
+        return "live", "live_pid"
+    state = run_lookup(entry) if run_lookup is not None else None
+    if state in ACTIVE_RUN_STATES:
+        return "live", "active_run"
+    if dead:
+        return "reclaimable", "dead_pid"
+    if pid is None:
+        if state in TERMINAL_RUN_STATES:
+            return "reclaimable", "terminal_run"
+        expires = parse_iso(entry.get("expiresAt"))
+        if expires is not None and expires.tzinfo is not None and expires <= now:
+            return "reclaimable", "ttl_expired"
+    return "HOLD_AMBIGUOUS", "owner_liveness_unproven"
+
+
+def _inspection_state(store):
+    try:
+        doc = json.loads(store.state_path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(doc, dict) or not isinstance(doc.get("claims", []), list):
+        raise CoordError("state-corrupt:invalid-shape")
+    return doc
+
+
+def inspect_and_reap_stale(store, *, verify_runs=False, fleet_dir=None, dry_run=False,
+                           now=None, pid_alive_fn=None, run_state_fn=None, runs_root=None):
+    """Inspect claims and port authority; dry runs leave state and mutex untouched."""
+    now = now if now is not None else utc_now()
+    buckets = {"reclaimable": [], "HOLD_AMBIGUOUS": [], "live": []}
+    with nullcontext() if dry_run else store.mutex():
+        doc = _inspection_state(store)
+        lookup = fleet_run_lookup(fleet_dir, run_state_fn, runs_root=runs_root) if verify_runs else None
+        retained = []
+        for entry in doc.get("claims", []):
+            disposition, reason = inspect_claim_liveness(
+                entry, now=now, pid_alive_fn=pid_alive_fn, run_lookup=lookup)
+            buckets[disposition].append({**entry, "reason": reason, "classification": disposition})
+            if disposition != "reclaimable":
+                retained.append(entry)
+        auth = doc.get("portAuth")
+        auth_reap = bool(auth) and inspect_claim_liveness(
+            auth, now=now, pid_alive_fn=pid_alive_fn)[0] == "reclaimable"
+        reaped = buckets["reclaimable"]
+        if not dry_run and (reaped or auth_reap):
+            doc["claims"] = retained
+            if auth_reap:
+                doc["portAuth"] = None
+            store.save(doc)
+    held, live = buckets["HOLD_AMBIGUOUS"], buckets["live"]
+    return {"status": "ok", "ok": True, "dryRun": dry_run,
+            "reapedCount": len(reaped), "heldAmbiguousCount": len(held), "liveCount": len(live),
+            "reaped": reaped, "heldAmbiguous": held, "live": live,
+            "claimsReaped": len(reaped), "portAuthReaped": auth_reap}
+
+
+def cmd_release_by_id(store, args):
+    claim_id = str(args.id)
+    if not claim_id.startswith("ce-") or not ID_RE.fullmatch(claim_id[3:]):
+        raise CoordError("claim-id-invalid")
+    with store.mutex():
+        doc = store.load()
+        claim = next((entry for entry in doc["claims"] if entry.get("id") == claim_id), None)
+        if claim is None:
+            return {"status": "denied", "reason": "claim-id-not-found", "id": claim_id}, 3
+        doc["claims"].remove(claim)
+        store.save(doc)
+    return {"status": "released", "id": claim_id, "worker": claim["worker"],
+            "released": claim["paths"]}, 0
 
 
 def read_status(store, *, read_only=False):
@@ -514,6 +872,44 @@ def cmd_status(store, args):
     return None
 
 
+def scan_blockers(store, paths=None):
+    """Classify persisted claim scopes without reaping or creating a store."""
+    requested = [canon(path) for path in paths or ()]
+    module = "rag_edit_impact_classifier"
+    try:
+        classifier = import_module(f"{__package__}.{module}" if __package__ else module)
+    except (ImportError, OSError, SyntaxError):
+        classifier = None
+
+    report = {"schemaVersion": SCHEMA, "status": "ok", "blocking": [], "nonBlocking": []}
+    for claim in _inspection_state(store).get("claims", []):
+        paths = claim.get("paths")
+        try:
+            scope = [canon(path) for path in paths] if isinstance(paths, list) else []
+        except CoordError:
+            scope = []
+        impact = classifier.classify_scope(scope) if classifier is not None else None
+
+        if not scope:
+            bucket, reason = "blocking", "unscoped-or-invalid-claim"
+        elif requested and not any(overlap(path, target) for path in scope for target in requested):
+            bucket, reason = "nonBlocking", "outside-requested-paths"
+        elif classifier is None:
+            bucket, reason = "blocking", "impact-classifier-unavailable"
+        else:
+            bucket = "nonBlocking" if impact == classifier.UNRELATED_NON_BLOCKING else "blocking"
+            reason = "scope-impact"
+        report[bucket].append({"id": claim.get("id"), "worker": claim.get("worker"),
+                               "paths": scope, "impact": impact, "reason": reason})
+    return report
+
+
+def cmd_scan_blockers(store, args):
+    print(json.dumps(scan_blockers(store, args.path), ensure_ascii=True,
+                     indent=None if args.compact else 1,
+                     separators=(",", ":") if args.compact else None))
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="central_exec_coordinator.py",
@@ -529,8 +925,8 @@ def build_parser():
         p.add_argument("--path", action="append", default=None,
                        help="repo-relative target path (repeatable)")
         p.add_argument("--pid", type=int, default=None,
-                       help="owner pid for stale reaping "
-                            "(omit = entry lives by TTL only)")
+                       help="owner pid evidence/fence; omit = unbound entry, "
+                            "for which TTL remains the cleanup fallback")
         for flag, kw in options:
             p.add_argument(flag, **kw)
         p.set_defaults(func=func)
@@ -538,9 +934,14 @@ def build_parser():
 
     add("claim-edit", cmd_claim_edit,
         [("--ttl-sec", {"type": int, "default": DEFAULT_TTL_SEC}),
-         ("--run-id", {"default": None})])
+         ("--run-id", {"default": None}),
+         ("--task-id", {"default": None}),
+         ("--symbols", {"action": "extend", "nargs": "+"}),
+         ("--domains", {"action": "extend", "nargs": "+"}),
+         ("--base-commit", {}), ("--goal", {})])
     add("release-edit", cmd_release_edit,
         [("--run-id", {"default": None}),
+         ("--task-id", {"default": None}),
          ("--claim-gen", {"type": int, "default": None})])
     add("enqueue-verify", cmd_enqueue_verify,
         [("--note", {"default": ""}),
@@ -559,6 +960,19 @@ def build_parser():
     add("check-role", cmd_check_role, [(f, {"required": True})
                                      for f in ("--role", "--action")])
     add("reap-stale", cmd_reap_stale)
+    reaper = sub.choices["reap-stale"]
+    reaper.add_argument("--verify-runs", action="store_true")
+    reaper.add_argument("--fleet-dir", type=Path)
+    reaper.add_argument("--runs-root", type=Path, help="directory containing per-run receipts")
+    reaper.add_argument("--dry-run", action="store_true")
+    scan = sub.add_parser("scan-blockers", parents=[shared],
+                          help="classify edit claims without changing the store")
+    scan.add_argument("--path", action="append", help="limit blockers to overlapping repo-relative scopes")
+    scan.add_argument("--compact", action="store_true")
+    scan.set_defaults(func=cmd_scan_blockers)
+    release = sub.add_parser("release", parents=[shared])
+    release.add_argument("--id", required=True)
+    release.set_defaults(func=cmd_release_by_id)
     add("status", cmd_status, [
         ("--compact", {"action": "store_true"}),
         ("--read-only", {"action": "store_true", "help": "report a snapshot without writing to the store"}),

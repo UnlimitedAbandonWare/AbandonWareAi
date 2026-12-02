@@ -84,7 +84,7 @@ final class ChatRerankStep {
             } catch (Exception ignored) {
                 ChatWorkflowTraceSuppressions.traceSuppressed("rerank.skippedTrace", ignored);
             }
-            return new Result(keepN, topDocs);
+            return new Result(keepN, preserveSameUrlReconciled(fused, topDocs, keepN, null, Set.of()));
         }
 
         Content identity = freshWebSearch && keepN >= 2 ? directIdentityCandidate(query, fused) : null;
@@ -107,8 +107,10 @@ final class ChatRerankStep {
             }
             topDocs = firstDocuments(candidates, keepN);
         }
-        topDocs = preserveComparisonOperands(comparisonIntent, candidates, topDocs, keepN);
-        return new Result(keepN, preserveIdentity(topDocs, identity, keepN));
+        topDocs = preserveIdentity(firstDocuments(topDocs, keepN), identity, keepN);
+        Set<String> anchors = comparisonAnchors(comparisonIntent);
+        topDocs = preserveComparisonOperands(anchors, candidates, topDocs, keepN, identity);
+        return new Result(keepN, preserveSameUrlReconciled(fused, topDocs, keepN, identity, anchors));
     }
 
     private static Content directIdentityCandidate(String query, List<Content> documents) {
@@ -174,18 +176,36 @@ final class ChatRerankStep {
         }
     }
 
-    /**
-     * Structural comparison questions need evidence for each compared operand. Encoder noise may
-     * otherwise evict a retrieved operand-bearing document even though retrieval already admitted it.
-     * This rescues only explicit comparison operands and only displaces documents that are not the
-     * sole carrier of an already-covered operand.
-     */
-    private static List<Content> preserveComparisonOperands(QueryIntentSignals.IntentSignalResult intent,
-            List<Content> candidates,
-            List<Content> topDocs, int keepN) {
-        if (intent == null || !intent.comparisonDetected() || intent.comparisonOperands().isEmpty()
-                || candidates.isEmpty() || topDocs == null || keepN <= 0) {
-            return topDocs;
+    private static List<Content> preserveSameUrlReconciled(List<Content> fused, List<Content> topDocs,
+                                                          int keepN, Content identity, Set<String> anchors) {
+        List<Content> selected = new ArrayList<>(topDocs);
+        for (Content candidate : fused) {
+            if (!isSameUrlReconciled(candidate) || selected.contains(candidate)) {
+                continue;
+            }
+            if (selected.size() < keepN) {
+                selected.add(candidate);
+            } else {
+                int slot = replaceableIndex(selected, anchors, identity, true);
+                if (slot >= 0) {
+                    selected.set(slot, candidate);
+                }
+            }
+        }
+        return List.copyOf(selected);
+    }
+
+    private static boolean isSameUrlReconciled(Content content) {
+        if (content == null || content.textSegment() == null || content.textSegment().metadata() == null) {
+            return false;
+        }
+        var metadata = content.textSegment().metadata().toMap();
+        return "true".equals(metadata.get("sameUrlUpdated")) || "true".equals(metadata.get("sameUrlConflict"));
+    }
+
+    private static Set<String> comparisonAnchors(QueryIntentSignals.IntentSignalResult intent) {
+        if (intent == null || !intent.comparisonDetected()) {
+            return Set.of();
         }
         LinkedHashSet<String> anchors = new LinkedHashSet<>();
         for (String operand : intent.comparisonOperands()) {
@@ -196,7 +216,18 @@ final class ChatRerankStep {
                 break;
             }
         }
-        if (anchors.isEmpty()) {
+        return anchors;
+    }
+
+    /**
+     * Structural comparison questions need evidence for each compared operand. Encoder noise may
+     * otherwise evict a retrieved operand-bearing document even though retrieval already admitted it.
+     * This rescues only explicit comparison operands and only displaces documents that are not the
+     * sole carrier of an already-covered operand.
+     */
+    private static List<Content> preserveComparisonOperands(Set<String> anchors, List<Content> candidates,
+            List<Content> topDocs, int keepN, Content identity) {
+        if (anchors.isEmpty() || candidates.isEmpty() || keepN <= 0) {
             return topDocs;
         }
 
@@ -213,7 +244,7 @@ final class ChatRerankStep {
             if (result.size() < keepN) {
                 result.add(match);
             } else {
-                int replaceAt = replaceableIndex(result, anchors);
+                int replaceAt = replaceableIndex(result, anchors, identity, false);
                 if (replaceAt < 0) {
                     continue;
                 }
@@ -249,9 +280,13 @@ final class ChatRerankStep {
         return null;
     }
 
-    private static int replaceableIndex(List<Content> documents, LinkedHashSet<String> anchors) {
+    private static int replaceableIndex(List<Content> documents, Set<String> anchors,
+                                        Content identity, boolean protectSameUrl) {
         for (int index = documents.size() - 1; index >= 0; index--) {
             Content document = documents.get(index);
+            if (document == identity || (protectSameUrl && isSameUrlReconciled(document))) {
+                continue;
+            }
             boolean soleCarrier = false;
             for (String anchor : anchors) {
                 if (mentionsAnchor(document, anchor) && countAnchorMatches(documents, anchor) <= 1) {

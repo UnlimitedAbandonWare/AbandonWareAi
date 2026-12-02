@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import datetime as dt
 import importlib.util
 import io
@@ -57,13 +58,32 @@ def http_response(status=200, json_body=None, error_kind=None, error=None, body=
     }
 
 
+def json_file_info(payload, mtime=None):
+    stamp = time.time() if mtime is None else mtime
+    return {
+        'exists': True,
+        'json': payload,
+        'mtimeEpoch': stamp,
+        'mtime': dt.datetime.fromtimestamp(stamp, tz=dt.timezone.utc).isoformat().replace('+00:00', 'Z'),
+        'sizeBytes': len(json.dumps(payload or {})),
+        'error': None,
+    }
+
+
+def utc_iso(epoch):
+    return dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
 class FakeProbe:
-    def __init__(self, listeners=None, processes=None, http_outcomes=None, tcp_outcomes=None, boot_age=10000.0):
+    def __init__(self, listeners=None, processes=None, http_outcomes=None, tcp_outcomes=None, boot_age=10000.0,
+                 file_infos=None, scheduled_tasks=None):
         self.listener_rows = list(listeners or [])
         self.process_rows = list(processes or [])
         self.http_outcomes = dict(http_outcomes or {})
         self.tcp_outcomes = dict(tcp_outcomes or {})
         self.boot_age = boot_age
+        self.file_infos = dict(file_infos or {})
+        self.scheduled_tasks = dict(scheduled_tasks or {})
         self.http_calls = []
         self.tcp_calls = []
         self.listener_requests = []
@@ -78,6 +98,15 @@ class FakeProbe:
 
     def boot_time(self):
         return time.time() - self.boot_age
+
+    def file_info(self, path):
+        key = str(path)
+        if key in self.file_infos:
+            return copy.deepcopy(self.file_infos[key])
+        return {'path': key, 'exists': False, 'json': None, 'error': None}
+
+    def scheduled_task(self, name):
+        return copy.deepcopy(self.scheduled_tasks.get(name, {'exists': False}))
 
     def tcp_connect(self, host, port, timeout=0.75):
         self.tcp_calls.append((host, port))
@@ -101,6 +130,8 @@ class PostBoot03CatalogTest(unittest.TestCase):
         self.assertEqual((11435,), by_key['ollama-embed-11435'].ports)
         self.assertEqual((11434,), by_key['ollama-main-11434'].ports)
         self.assertEqual((11438,), by_key['ollama-gpu-11438'].ports)
+        self.assertTrue(by_key['ollama-main-11434'].on_demand)
+        self.assertTrue(by_key['ollama-gpu-11438'].on_demand)
         self.assertEqual((18789, 18791), by_key['openclaw-gateway'].ports)
         self.assertEqual((18790,), by_key['memhub'].ports)
         self.assertEqual((18310,), by_key['rationale-hub'].ports)
@@ -262,6 +293,220 @@ class PostBoot03HealthEvaluationTest(unittest.TestCase):
         report, service = self.build_one('hashverify', probe)
 
         self.assertEqual(pbh.STATUS_ON_TASK_INACTIVE, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+
+    def test_oauth_fresh_healthy_receipt_is_healthy_without_keepalive_process(self):
+        now = time.time()
+        payload = {
+            'schemaVersion': 'awx.chatgpt-oauth-keepalive.v1',
+            'status': 'healthy',
+            'atUtc': utc_iso(now - 300),
+        }
+        probe = FakeProbe([], [], {}, boot_age=10000.0, file_infos={
+            str(pbh.OAUTH_KEEPALIVE_RECEIPT): json_file_info(payload, mtime=now - 300),
+        })
+
+        report, service = self.build_one('oauth-keepalive', probe)
+
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+        self.assertTrue(service['oauthReceipt']['fresh'])
+        self.assertEqual('receipt', service['oauthReceipt']['healthySource'])
+
+    def test_oauth_stale_receipt_falls_back_to_live_keepalive_process(self):
+        now = time.time()
+        stale = now - (9 * 3600)
+        payload = {
+            'schemaVersion': 'awx.chatgpt-oauth-keepalive.v1',
+            'status': 'healthy',
+            'atUtc': utc_iso(stale),
+        }
+        keepalive = process(
+            321,
+            name='pythonw.exe',
+            exe='C:/python/pythonw.exe',
+            cmdline='pythonw.exe -B scripts/chatgpt_oauth_keepalive.py --run',
+        )
+        probe = FakeProbe([], [keepalive], {}, boot_age=10000.0, file_infos={
+            str(pbh.OAUTH_KEEPALIVE_RECEIPT): json_file_info(payload, mtime=stale),
+        })
+
+        report, service = self.build_one('oauth-keepalive', probe)
+
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+        self.assertFalse(service['oauthReceipt']['fresh'])
+        self.assertEqual('process', service['oauthReceipt']['healthySource'])
+
+    def test_ollama_embed_process_does_not_make_vacant_on_demand_ports_active(self):
+        embed_owner = process(
+            15412,
+            name='ollama.exe',
+            exe='C:/Users/nninn/AppData/Local/Programs/Ollama/ollama.exe',
+            cmdline='ollama.exe serve',
+        )
+        for key in ('ollama-main-11434', 'ollama-gpu-11438'):
+            with self.subTest(key=key):
+                probe = FakeProbe([], [embed_owner], {}, boot_age=10000.0)
+
+                report, service = self.build_one(key, probe)
+
+                self.assertEqual(pbh.STATUS_ON_DEMAND_INACTIVE, service['status'])
+                self.assertEqual(0, pbh.compute_exit_code(report))
+
+    def test_devin_dispatch_watch_fresh_last_watch_is_healthy_without_live_process(self):
+        now = time.time()
+        payload = {'totalBriefs': 3, 'cap': 20, 'actions': []}
+        probe = FakeProbe([], [], {}, boot_age=10000.0, file_infos={
+            str(pbh.DEVIN_DISPATCH_LAST_WATCH): json_file_info(payload, mtime=now - 120),
+        })
+
+        report, service = self.build_one('devin-dispatch-watch', probe)
+
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+        self.assertIn('last-watch-json', service['orchestrationEvidence']['positiveSources'])
+
+    def test_devin_dispatch_watch_tick_runtime_live_pid_is_healthy(self):
+        now = time.time()
+        ticker = process(
+            6100,
+            name='python.exe',
+            exe='C:/python/python.exe',
+            cmdline='python.exe -B C:/Users/nninn/grokbot-tools/devin-sub/devin_sub.py tick-loop',
+        )
+        payload = {'pid': 6100, 'startedAt': utc_iso(now - 60)}
+        probe = FakeProbe([], [ticker], {}, boot_age=10000.0, file_infos={
+            str(pbh.DEVIN_SUB_TICK_RUNTIME): json_file_info(payload, mtime=now - 60),
+        })
+
+        report, service = self.build_one('devin-dispatch-watch', probe)
+
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+        self.assertIn('devin-sub-tick-runtime', service['orchestrationEvidence']['positiveSources'])
+
+    def test_devin_dispatch_watch_ready_scheduled_task_is_healthy(self):
+        probe = FakeProbe([], [], {}, boot_age=10000.0, scheduled_tasks={
+            'DevinDispatchWatch': {'exists': True, 'state': 'Ready', 'enabled': True, 'lastResult': 0},
+        })
+
+        report, service = self.build_one('devin-dispatch-watch', probe)
+
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+        self.assertIn('scheduled-task:DevinDispatchWatch', service['orchestrationEvidence']['positiveSources'])
+
+    def test_memhub_health_json_pid_corroborates_limited_windows_process_inspection(self):
+        unavailable = {
+            'pid': 6220,
+            'ppid': 1,
+            'name': 'node.exe',
+            'exe': '',
+            'cmdline': '',
+            'cwd': '',
+            'create_time': time.time() - 1000,
+            'errors': {'exe': 'Unavailable', 'cmdline': 'Unavailable'},
+        }
+        url = 'http://127.0.0.1:18790/health'
+        outcomes = {
+            url: http_response(status=200, json_body={'ok': True, 'name': 'memhub', 'pid': 6220, 'port': 18790}),
+        }
+        probe = FakeProbe([listener(18790, 6220)], [unavailable], outcomes)
+
+        report, service = self.build_one('memhub', probe)
+
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+        self.assertTrue(service['inspectionLimited'])
+        self.assertTrue(service['ports'][0]['healthCorroborated'])
+
+    def test_memhub_health_json_with_wrong_pid_does_not_hide_inspection_hold(self):
+        unavailable = {
+            'pid': 6220,
+            'ppid': 1,
+            'name': 'node.exe',
+            'exe': '',
+            'cmdline': '',
+            'cwd': '',
+            'create_time': time.time() - 1000,
+            'errors': {'exe': 'Unavailable', 'cmdline': 'Unavailable'},
+        }
+        url = 'http://127.0.0.1:18790/health'
+        outcomes = {
+            url: http_response(status=200, json_body={'ok': True, 'name': 'memhub', 'pid': 9999, 'port': 18790}),
+        }
+        probe = FakeProbe([listener(18790, 6220)], [unavailable], outcomes)
+
+        _report, service = self.build_one('memhub', probe)
+
+        self.assertEqual(pbh.STATUS_AUTH, service['status'])
+        self.assertNotIn('inspectionLimited', service)
+
+    def test_restart_guard_fatal_hold_is_distinct_and_needs_attention(self):
+        payload = {
+            'services': {
+                'chatgpt-oauth-keepalive': {
+                    'status': 'HOLD_FATAL',
+                    'hold': {'state': 'HOLD_FATAL', 'reason': 'auth_401', 'fatal': True},
+                    'updatedAtUtc': utc_iso(time.time()),
+                },
+            },
+        }
+        probe = FakeProbe([], [], {}, boot_age=10000.0, file_infos={
+            str(pbh.RESTART_GUARD_RECOVERY_STATE): json_file_info(payload),
+        })
+
+        report, service = self.build_one('oauth-keepalive', probe)
+
+        self.assertEqual(pbh.STATUS_HOLD_FATAL, service['status'])
+        self.assertEqual('HOLD_FATAL', service['hold']['state'])
+        self.assertEqual('auth_401', service['hold']['reason'])
+        self.assertEqual(2, pbh.compute_exit_code(report))
+
+    def test_restart_guard_manual_stop_is_distinct_intentional_inactive(self):
+        payload = {
+            'services': {
+                'devin-dispatcher': {
+                    'status': 'HOLD_MANUAL_STOP',
+                    'hold': {'state': 'HOLD_MANUAL_STOP', 'reason': 'manual_stop'},
+                    'updatedAtUtc': utc_iso(time.time()),
+                },
+            },
+        }
+        probe = FakeProbe([], [], {}, boot_age=10000.0, file_infos={
+            str(pbh.RESTART_GUARD_RECOVERY_STATE): json_file_info(payload),
+        })
+
+        report, service = self.build_one('devin-dispatch-watch', probe)
+
+        self.assertEqual(pbh.STATUS_HOLD_MANUAL_STOP, service['status'])
+        self.assertEqual('HOLD_MANUAL_STOP', service['hold']['state'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+
+    def test_bridge_fatal_hold_latch_is_distinct(self):
+        payload = {'reason': 'http_429', 'kind': 'fatal', 'utc': utc_iso(time.time())}
+        probe = FakeProbe([], [], {}, boot_age=10000.0, file_infos={
+            str(pbh.bridge_run_dir() / 'bridge-hold.json'): json_file_info(payload),
+        })
+
+        report, service = self.build_one('grok-telegram-bridge', probe)
+
+        self.assertEqual(pbh.STATUS_HOLD_FATAL, service['status'])
+        self.assertEqual('http_429', service['hold']['reason'])
+        self.assertEqual('bridge-hold.json', service['hold']['source'])
+        self.assertEqual(2, pbh.compute_exit_code(report))
+
+    def test_bridge_manual_stop_latch_is_distinct_intentional_inactive(self):
+        payload = {'reason': 'manual_stop', 'utc': utc_iso(time.time())}
+        probe = FakeProbe([], [], {}, boot_age=10000.0, file_infos={
+            str(pbh.bridge_run_dir() / 'recovery-disabled.json'): json_file_info(payload),
+        })
+
+        report, service = self.build_one('grok-telegram-bridge', probe)
+
+        self.assertEqual(pbh.STATUS_HOLD_MANUAL_STOP, service['status'])
+        self.assertEqual('manual_stop', service['hold']['reason'])
         self.assertEqual(0, pbh.compute_exit_code(report))
 
     def test_process_access_denied_is_auth_hold_not_misidentified_foreign(self):

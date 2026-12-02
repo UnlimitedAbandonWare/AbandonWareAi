@@ -285,20 +285,66 @@ def signal_lock(*paths):
         yield
 
 
-def _atomic_write(path, payload):
+def _atomic_write_bytes(path, data):
     staged = None
     try:
         # Keep staging files outside the reader's JSON glob and close before replacing on Windows.
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False,
+            mode="wb", dir=path.parent, suffix=".tmp", delete=False,
         ) as handle:
             staged = Path(handle.name)
-            handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            handle.write(data)
         staged.replace(path)
         staged = None
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
+
+
+def _payload_bytes(payload):
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
+def _atomic_write(path, payload):
+    _atomic_write_bytes(path, _payload_bytes(payload))
+
+
+def _restore_file_preimages(preimages, written):
+    failed = []
+    for path, data in reversed(list(preimages.items())):
+        original_fp = content_fingerprint(data)
+        try:
+            current_fp = fingerprint(path)
+            if current_fp == original_fp:
+                continue
+            if path not in written or current_fp != written[path]:
+                failed.append(path.stem)
+                continue
+            _atomic_write_bytes(path, data)
+            if fingerprint(path) != original_fp:
+                failed.append(path.stem)
+        except OSError:
+            failed.append(path.stem)
+    return failed
+
+
+def _assert_stored_bidirectional_link(cpath, ppath, old_path, parent_id, child_id):
+    child, _, _ = read_signal_snapshot(cpath)
+    parent, _, _ = read_signal_snapshot(ppath)
+    errors = []
+    if child.get("parentId") != parent_id:
+        errors.append("child-parent")
+    children = parent.get("children", [])
+    if not isinstance(children, list) or children.count(child_id) != 1:
+        errors.append("parent-child")
+    if old_path is not None:
+        old_parent, _, _ = read_signal_snapshot(old_path)
+        old_children = old_parent.get("children", [])
+        if not isinstance(old_children, list) or child_id in old_children:
+            errors.append("old-parent-child")
+    if errors:
+        raise SignalError("link-consistency:" + ",".join(errors))
 
 
 def _assert_unchanged(watched):
@@ -433,12 +479,28 @@ def cmd_link(args):
         1 if child.get("from") != parent.get("from") else 0)
     if child["id"] not in parent.setdefault("children", []):
         parent["children"].append(child["id"])
+    mutation_preimages = {cpath: cpath.read_bytes(), ppath: ppath.read_bytes()}
+    if old_parent is not None:
+        mutation_preimages[old_path] = old_path.read_bytes()
     with signal_lock(*watched):
         _assert_unchanged(watched)
-        _atomic_write(cpath, child)
-        _atomic_write(ppath, parent)
-        if old_parent is not None:
-            _atomic_write(old_path, old_parent)
+        written = {}
+        try:
+            _atomic_write(cpath, child)
+            written[cpath] = fingerprint(cpath)
+            _atomic_write(ppath, parent)
+            written[ppath] = fingerprint(ppath)
+            if old_parent is not None:
+                _atomic_write(old_path, old_parent)
+                written[old_path] = fingerprint(old_path)
+            _assert_stored_bidirectional_link(
+                cpath, ppath, old_path if old_parent is not None else None,
+                parent["id"], child["id"])
+        except Exception as exc:
+            failed = _restore_file_preimages(mutation_preimages, written)
+            if failed:
+                raise SignalError("link-rollback-incomplete:" + ",".join(sorted(failed))) from exc
+            raise
     return {"schemaVersion": SCHEMA, "action": "link", "parent": parent["id"],
             "child": child["id"], "childRoundtrips": child["roundtrips"]}
 

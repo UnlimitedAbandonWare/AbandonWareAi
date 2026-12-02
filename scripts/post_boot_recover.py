@@ -9,6 +9,7 @@ module never edits those tools and never reads credential material.
 """
 
 import argparse
+import copy
 import importlib.util
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -36,12 +38,23 @@ TELEGRAM_RECOVERY = TELEGRAM_LAUNCH_DIR / "Invoke-GrokTelegramRecovery.ps1"
 TELEGRAM_HEARTBEAT = TELEGRAM_LAUNCH_DIR / "Test-GrokTelegramHeartbeat.ps1"
 RETRY_WINDOW_SECONDS = 30 * 60
 DEFAULT_MAX_ATTEMPTS = 3
+BACKOFF_BASE_SECONDS = 15
 SUCCESS_STATUSES = {"ATTACHED", "RECOVERED"}
 FATAL_REASON_PARTS = (
     "401", "403", "429", "unauthorized", "forbidden", "rate_limited",
     "reauth_required", "access_blocked", "credential_missing", "invalid_grant",
-    "poll_conflict",
+    "poll_conflict", "webhook_present", "configuration_refused",
+    "worker_auth_required", "worker_policy_denied", "worker_cleanup_unverified",
+    "recovery_hold", "http_401", "http_403", "http_429",
 )
+TELEGRAM_FATAL_HOLD_REASONS = frozenset({
+    "http_401", "http_402", "http_403", "http_429", "poll_conflict",
+    "webhook_present", "configuration_refused", "worker_auth_required",
+    "worker_policy_denied", "worker_cleanup_unverified", "recovery_hold",
+})
+ON_DEMAND_TIERS = frozenset({"tier3_on_demand", "tier4_on_task"})
+CHECKPOINT_CACHE_SECONDS = 45.0
+_CHECKPOINT_CACHE = {}
 
 
 class LockUnavailable(RuntimeError):
@@ -63,6 +76,8 @@ class ServiceSpec:
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     command: tuple = ()
     working_dir: str = ""
+    tier: str = ""
+    start_policy: str = ""
 
 
 _BUILTIN_DROPIN_ALIASES = frozenset({
@@ -81,6 +96,8 @@ _BUILTIN_DROPIN_ALIASES = frozenset({
     "livestate",
     "devin-dispatcher",
     "devin-dispatch-watch",
+    "devin-sub-tick",
+    "devin-sub-ticker",
 })
 
 
@@ -92,7 +109,7 @@ def _extract_dropin_services(path):
         if doc.get("schema") != "post-boot-startup-dropin/v1":
             return []
         return [item for item in doc["services"] if isinstance(item, dict)]
-    if isinstance(doc.get("id"), str):
+    if isinstance(doc.get("id"), str) or isinstance(doc.get("name"), str):
         return [doc]
     return []
 
@@ -114,60 +131,87 @@ def _normalize_ports_tuple(raw_ports):
     return tuple(ports)
 
 
-def load_manifest_dropins(root, existing_specs=()):
-    """Load enabled Tier 1/2 service drop-ins from configs/startup.d/*.json."""
+def normalize_service_names(service_names):
+    if not service_names:
+        return frozenset()
+    if isinstance(service_names, str):
+        raw_items = [service_names]
+    else:
+        raw_items = list(service_names)
+    names = set()
+    for item in raw_items:
+        for part in str(item or "").split(","):
+            part = part.strip()
+            if part:
+                names.add(part)
+    return frozenset(names)
+
+
+def load_manifest_dropins(root, existing_specs=(), selected_services=None, include_on_demand=False):
+    """Load enabled service drop-ins from post-boot.d then startup.d."""
     root = Path(root)
-    dropin_dir = root / "configs" / "startup.d"
-    if not dropin_dir.is_dir():
-        return ()
+    dropin_dirs = (root / "configs" / "post-boot.d", root / "configs" / "startup.d")
+    selected = normalize_service_names(selected_services)
 
     covered_names = {spec.name for spec in existing_specs} | set(_BUILTIN_DROPIN_ALIASES)
     covered_ports = {port for spec in existing_specs for port in spec.ports}
     extra = []
-    for path in sorted(dropin_dir.glob("*.json"), key=lambda item: item.name.lower()):
-        for raw in _extract_dropin_services(path):
-            service_id = raw.get("id")
-            if not isinstance(service_id, str) or not service_id or service_id in covered_names:
-                continue
-            if raw.get("enabled") is not True:
-                continue
-            tier = raw.get("tier")
-            if tier not in {"tier1_critical", "tier2_high"}:
-                continue
-            ports = _normalize_ports_tuple(raw.get("ports"))
-            if not ports or any(port in covered_ports for port in ports):
-                continue
-            raw_cmd = raw.get("command")
-            if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(part, str) and part for part in raw_cmd):
-                continue
-            conditions = raw.get("conditions") if isinstance(raw.get("conditions"), dict) else {}
-            if conditions.get("windowless") is False:
-                continue
-            retry = raw.get("retry") if isinstance(raw.get("retry"), dict) else {}
-            try:
-                max_attempts = int(retry.get("maxAttempts", DEFAULT_MAX_ATTEMPTS))
-            except (TypeError, ValueError):
-                max_attempts = DEFAULT_MAX_ATTEMPTS
-            max_attempts = max(1, min(10, max_attempts))
-            stage = "bridges" if raw.get("phase") == "bridges" else "services"
-            work_dir = raw.get("workingDirectory")
-            resolved_dir = _expand_project_vars(work_dir, root) if isinstance(work_dir, str) and work_dir else str(root)
-            command = tuple(_expand_project_vars(part, root) for part in raw_cmd)
-            covered_names.add(service_id)
-            covered_ports.update(ports)
-            extra.append(ServiceSpec(
-                name=service_id,
-                stage=stage,
-                kind="tcp",
-                recovery="dropin-command",
-                ports=ports,
-                requires_network=bool(conditions.get("requiresNetwork", False)),
-                requires_auth=bool(conditions.get("requiresAuth", False)),
-                critical=(tier == "tier1_critical"),
-                max_attempts=max_attempts,
-                command=command,
-                working_dir=resolved_dir,
-            ))
+    for dropin_dir in dropin_dirs:
+        if not dropin_dir.is_dir():
+            continue
+        for path in sorted(dropin_dir.glob("*.json"), key=lambda item: item.name.lower()):
+            for raw in _extract_dropin_services(path):
+                service_id = raw.get("id") if isinstance(raw.get("id"), str) else raw.get("name")
+                if not isinstance(service_id, str) or not service_id or service_id in covered_names:
+                    continue
+                if selected and service_id not in selected:
+                    continue
+                if raw.get("enabled") is not True:
+                    continue
+                tier = raw.get("tier") if isinstance(raw.get("tier"), str) else ""
+                start_policy = raw.get("startPolicy") if isinstance(raw.get("startPolicy"), str) else ""
+                on_demand = tier in ON_DEMAND_TIERS or start_policy.lower() == "on-demand"
+                targeted = service_id in selected
+                if on_demand and not (include_on_demand or targeted):
+                    continue
+                if tier not in {"tier1_critical", "tier2_high"} and not targeted:
+                    continue
+                ports = _normalize_ports_tuple(raw.get("ports"))
+                if not ports or any(port in covered_ports for port in ports):
+                    continue
+                raw_cmd = raw.get("command")
+                if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(part, str) and part for part in raw_cmd):
+                    continue
+                conditions = raw.get("conditions") if isinstance(raw.get("conditions"), dict) else {}
+                if conditions.get("windowless") is False:
+                    continue
+                retry = raw.get("retry") if isinstance(raw.get("retry"), dict) else {}
+                try:
+                    max_attempts = int(retry.get("maxAttempts", DEFAULT_MAX_ATTEMPTS))
+                except (TypeError, ValueError):
+                    max_attempts = DEFAULT_MAX_ATTEMPTS
+                max_attempts = max(1, min(10, max_attempts))
+                stage = "bridges" if raw.get("phase") == "bridges" else "services"
+                work_dir = raw.get("workingDirectory")
+                resolved_dir = _expand_project_vars(work_dir, root) if isinstance(work_dir, str) and work_dir else str(root)
+                command = tuple(_expand_project_vars(part, root) for part in raw_cmd)
+                covered_names.add(service_id)
+                covered_ports.update(ports)
+                extra.append(ServiceSpec(
+                    name=service_id,
+                    stage=stage,
+                    kind="tcp",
+                    recovery="dropin-command",
+                    ports=ports,
+                    requires_network=bool(conditions.get("requiresNetwork", False)),
+                    requires_auth=bool(conditions.get("requiresAuth", False)),
+                    critical=(tier == "tier1_critical"),
+                    max_attempts=max_attempts,
+                    command=command,
+                    working_dir=resolved_dir,
+                    tier=tier,
+                    start_policy=start_policy,
+                ))
     return tuple(extra)
 
 
@@ -181,6 +225,7 @@ def default_specs():
         ServiceSpec("livestate", "services", "core-livestate", "core-sweep"),
         ServiceSpec("devin-dispatcher", "services", "core-devin", "core-sweep"),
         ServiceSpec("chatgpt-oauth-keepalive", "services", "oauth", "oauth-run", requires_network=True),
+        ServiceSpec("devin-sub-ticker", "bridges", "devin-sub-ticker", "devin-sub-ticker", requires_network=True, requires_auth=True),
         ServiceSpec("grok-telegram-bridge", "bridges", "telegram", "telegram-recovery", requires_network=True),
     )
 
@@ -348,6 +393,8 @@ class RecoveryStore:
 
     def _migrate(self):
         services = self.data.get("services") if isinstance(self.data.get("services"), dict) else {}
+        last_network = self.data.get("lastNetworkStatus")
+        last_network_at = self.data.get("lastNetworkStatusAtUtc")
         if self.data.get("bootId") == self.boot_id:
             migrated = dict(services)
         else:
@@ -356,6 +403,23 @@ class RecoveryStore:
                 if not isinstance(old, dict):
                     continue
                 hold = old.get("hold")
+                manual = old.get("manualStop") if isinstance(old.get("manualStop"), dict) else None
+                manual_hold = isinstance(hold, dict) and hold.get("state") == "HOLD_MANUAL_STOP"
+                if manual is not None or manual_hold:
+                    hold_copy = dict(hold) if isinstance(hold, dict) else {}
+                    hold_copy.setdefault("reason", "manual-stop")
+                    hold_copy.setdefault("fatal", False)
+                    hold_copy.setdefault("state", "HOLD_MANUAL_STOP")
+                    hold_copy.setdefault("atUtc", iso_time(self.now()))
+                    hold_copy["bootId"] = self.boot_id
+                    migrated[name] = {
+                        "attempts": [],
+                        "hold": hold_copy,
+                        "manualStop": dict(manual or {"reason": hold_copy.get("reason", "manual-stop")}),
+                        "lastStatus": "MANUAL_STOPPED",
+                        "updatedAtUtc": iso_time(self.now()),
+                    }
+                    continue
                 if isinstance(hold, dict) and hold.get("fatal") is True:
                     migrated[name] = {
                         "attempts": [],
@@ -367,6 +431,8 @@ class RecoveryStore:
             "schemaVersion": STATE_SCHEMA,
             "bootId": self.boot_id,
             "updatedAtUtc": iso_time(self.now()),
+            "lastNetworkStatus": last_network if isinstance(last_network, str) else None,
+            "lastNetworkStatusAtUtc": last_network_at if isinstance(last_network_at, str) else None,
             "services": migrated,
         }
 
@@ -416,6 +482,54 @@ class RecoveryStore:
         entry["lastReason"] = reason
         entry["updatedAtUtc"] = iso_time(self.now())
 
+    def network_status(self):
+        value = self.data.get("lastNetworkStatus")
+        return value if isinstance(value, str) else None
+
+    def record_network_status(self, status):
+        self.data["lastNetworkStatus"] = status if isinstance(status, str) else "unknown"
+        self.data["lastNetworkStatusAtUtc"] = iso_time(self.now())
+
+    def manual_stop_info(self, name):
+        entry = self.entry(name)
+        manual = entry.get("manualStop")
+        if isinstance(manual, dict):
+            return manual
+        hold = entry.get("hold")
+        if isinstance(hold, dict) and hold.get("state") == "HOLD_MANUAL_STOP":
+            return hold
+        return None
+
+    def mark_manual_stop(self, name, reason="manual-stop"):
+        entry = self.entry(name)
+        at = iso_time(self.now())
+        manual = {
+            "reason": reason or "manual-stop",
+            "state": "HOLD_MANUAL_STOP",
+            "manual": True,
+            "fatal": False,
+            "atUtc": at,
+            "bootId": self.boot_id,
+        }
+        entry["manualStop"] = dict(manual)
+        entry["hold"] = dict(manual)
+        entry["lastStatus"] = "MANUAL_STOPPED"
+        entry["updatedAtUtc"] = at
+        self.save()
+        return dict(manual)
+
+    def clear_manual_stop(self, name):
+        entry = self.entry(name)
+        had_manual = self.manual_stop_info(name) is not None
+        entry["manualStop"] = None
+        if isinstance(entry.get("hold"), dict) and entry["hold"].get("state") == "HOLD_MANUAL_STOP":
+            entry["hold"] = None
+        if entry.get("lastStatus") == "MANUAL_STOPPED":
+            entry["lastStatus"] = "NEW"
+        entry["updatedAtUtc"] = iso_time(self.now())
+        self.save()
+        return had_manual
+
     def hold(self, name, reason, fatal=False):
         entry = self.entry(name)
         entry["hold"] = {
@@ -455,16 +569,39 @@ def fatal_http_status(reason):
 class RestartGuardAdapter:
     """Thin adapter over post_boot_restart_guard.RestartGuard."""
 
-    def __init__(self, module, state_path, boot_id):
+    def __init__(self, module, state_path, boot_id, backoff_base_seconds=BACKOFF_BASE_SECONDS, clock=None):
         self.module = module
         self.state_path = Path(state_path)
         self.boot_id = str(boot_id)
-        self.guard = module.RestartGuard(
-            state_path=self.state_path,
-            max_retries=DEFAULT_MAX_ATTEMPTS,
-            window_seconds=RETRY_WINDOW_SECONDS,
-            boot_id=self.boot_id,
-        )
+        self.backoff_base_seconds = backoff_base_seconds
+        self.clock = clock or utc_now
+        kwargs = {
+            "state_path": self.state_path,
+            "max_retries": DEFAULT_MAX_ATTEMPTS,
+            "window_seconds": RETRY_WINDOW_SECONDS,
+            "boot_id": self.boot_id,
+        }
+        def make_guard(backoff_seconds):
+            try:
+                return module.RestartGuard(
+                    backoff_base_seconds=backoff_seconds,
+                    **kwargs,
+                )
+            except TypeError:
+                return module.RestartGuard(**kwargs)
+
+        self.guard = make_guard(0)
+        self.backoff_guard = make_guard(backoff_base_seconds)
+        self.native_backoff = float(getattr(self.backoff_guard, "backoff_base_seconds", 0) or 0) == float(backoff_base_seconds)
+
+    def _now_epoch(self, now=None):
+        value = self.clock() if now is None else now
+        if isinstance(value, datetime):
+            return value.timestamp()
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return utc_now().timestamp()
 
     def _read_only_row(self, name):
         try:
@@ -486,7 +623,7 @@ class RestartGuardAdapter:
         return None
 
     def status(self, name):
-        return self.guard.status(name, boot_id=self.boot_id)
+        return self.guard.status(name, now=self._now_epoch(), boot_id=self.boot_id)
 
     def attempt_count(self, name, read_only=False):
         row = self._read_only_row(name) if read_only else self.status(name)
@@ -498,11 +635,98 @@ class RestartGuardAdapter:
         events = row.get("restartEvents")
         return len(events) if isinstance(events, list) else 0
 
-    def authorize(self, name, reason):
-        return self.guard.authorize_restart(name, reason=reason, boot_id=self.boot_id)
+    @staticmethod
+    def _manual_hold_from_row(row):
+        if not isinstance(row, dict):
+            return None
+        hold = row.get("manualStop") if isinstance(row.get("manualStop"), dict) else row.get("hold")
+        manual_hold = isinstance(hold, dict) and (
+            hold.get("state") == "HOLD_MANUAL_STOP" or hold.get("manual") is True or hold.get("cause") == "manual_stop"
+        )
+        if not manual_hold and row.get("status") not in {"HOLD_MANUAL_STOP", "MANUAL_STOPPED"}:
+            return None
+        if isinstance(hold, dict):
+            result = dict(hold)
+        else:
+            result = {"reason": "manual-stop", "fatal": False}
+        result.setdefault("state", "HOLD_MANUAL_STOP")
+        result["manual"] = True
+        return result
+
+    def manual_stop_info(self, name, read_only=False):
+        row = self._read_only_row(name) if read_only else self.status(name)
+        return self._manual_hold_from_row(row)
+
+    @staticmethod
+    def _event_epoch(value):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        parsed = parse_time(value)
+        return parsed.timestamp() if parsed is not None else None
+
+    def _last_activity_epoch(self, row):
+        candidates = []
+        if isinstance(row, dict):
+            for key in ("lastFailureAt", "lastRestartAuthorizedAt"):
+                epoch = self._event_epoch(row.get(key))
+                if epoch is not None:
+                    candidates.append(epoch)
+            for key in ("failureEvents", "restartEvents"):
+                events = row.get(key)
+                if not isinstance(events, list):
+                    continue
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    epoch = self._event_epoch(event.get("at") or event.get("timeUtc"))
+                    if epoch is not None:
+                        candidates.append(epoch)
+        return max(candidates) if candidates else None
+
+    def backoff_wait(self, name, now=None):
+        row = self.status(name)
+        used = self.attempt_count(name)
+        if used <= 0:
+            return None
+        last = self._last_activity_epoch(row)
+        if last is None:
+            return None
+        current = self._now_epoch(now)
+        delay = float(self.backoff_base_seconds) * (2 ** max(0, used - 1))
+        remaining = delay - (current - last)
+        if remaining <= 0:
+            return None
+        return {
+            "allowed": False,
+            "status": "BACKOFF_WAIT",
+            "reason": "backoff-wait",
+            "backoffBaseSeconds": self.backoff_base_seconds,
+            "backoffDelaySeconds": delay,
+            "retryAfterSeconds": max(1, int(remaining + 0.999999)),
+            "retry": {"used": used, "remaining": max(0, DEFAULT_MAX_ATTEMPTS - used)},
+        }
+
+    def mark_manual_stop(self, name, reason="manual-stop"):
+        if hasattr(self.guard, "mark_manual_stop"):
+            return self.guard.mark_manual_stop(name, reason=reason, now=self._now_epoch(), boot_id=self.boot_id)
+        return None
+
+    def clear_manual_stop(self, name):
+        if hasattr(self.guard, "clear_manual_stop"):
+            return self.guard.clear_manual_stop(name, now=self._now_epoch(), boot_id=self.boot_id)
+        return None
+
+    def authorize(self, name, reason, use_backoff=False):
+        guard = self.backoff_guard if use_backoff and self.native_backoff else self.guard
+        return guard.authorize_restart(
+            name,
+            reason=reason,
+            now=self._now_epoch(),
+            boot_id=self.boot_id,
+        )
 
     def record_success(self, name):
-        return self.guard.record_healthy(name, boot_id=self.boot_id)
+        return self.guard.record_healthy(name, now=self._now_epoch(), boot_id=self.boot_id)
 
     def record_failure(self, name, outcome, reason):
         return self.guard.record_failure(
@@ -511,6 +735,7 @@ class RestartGuardAdapter:
             stderr=outcome.get("stderr", ""),
             stdout=outcome.get("stdout", ""),
             reason=reason,
+            now=self._now_epoch(),
             boot_id=self.boot_id,
         )
 
@@ -522,6 +747,7 @@ class RestartGuardAdapter:
             stdout="",
             reason=reason,
             http_status=fatal_http_status(reason),
+            now=self._now_epoch(),
             boot_id=self.boot_id,
         )
 
@@ -533,14 +759,52 @@ class RetryController:
         self.store = store
         self.guard = guard
         self.read_only = read_only
+        self.backoff_base_seconds = getattr(guard, "backoff_base_seconds", BACKOFF_BASE_SECONDS)
         self.integration = "post_boot_restart_guard.py" if guard is not None else "internal-boot-state-fallback"
 
-    def hold_info(self, name):
+    def manual_stop_info(self, name):
         if self.guard is not None:
             try:
-                return self.guard.hold_info(name, read_only=self.read_only)
+                manual = self.guard.manual_stop_info(name, read_only=self.read_only)
+                if isinstance(manual, dict):
+                    return manual
             except Exception:
-                return None
+                pass
+        return self.store.manual_stop_info(name)
+
+    def mark_manual_stop(self, name, reason="manual-stop"):
+        if self.read_only:
+            return None
+        if self.guard is not None:
+            try:
+                self.guard.mark_manual_stop(name, reason=reason)
+            except Exception:
+                pass
+        return self.store.mark_manual_stop(name, reason=reason)
+
+    def clear_manual_stop(self, name):
+        if self.read_only:
+            return False
+        guard_cleared = False
+        if self.guard is not None:
+            try:
+                cleared = self.guard.clear_manual_stop(name)
+                guard_cleared = isinstance(cleared, dict) and cleared.get("cleared") is True
+            except Exception:
+                pass
+        return self.store.clear_manual_stop(name) or guard_cleared
+
+    def hold_info(self, name):
+        manual = self.manual_stop_info(name)
+        if isinstance(manual, dict):
+            return manual
+        if self.guard is not None:
+            try:
+                hold = self.guard.hold_info(name, read_only=self.read_only)
+                if isinstance(hold, dict):
+                    return hold
+            except Exception:
+                pass
         return self.store.is_held(name)
 
     def attempt_count(self, name):
@@ -552,19 +816,68 @@ class RetryController:
         return len(self.store.attempts(name))
 
     @staticmethod
-    def _denied(reason, hold=None, used=0):
+    def _denied(reason, hold=None, used=0, status="HELD"):
         return {
             "allowed": False,
-            "status": "HELD",
+            "status": status,
             "reason": reason,
             "hold": hold,
             "retry": {"used": used, "remaining": 0},
         }
 
-    def authorize(self, spec):
+    def backoff_wait(self, spec):
+        if self.guard is not None:
+            try:
+                return self.guard.backoff_wait(spec.name)
+            except Exception:
+                pass
+        entry = self.store.entry(spec.name)
+        attempts = entry.get("attempts") if isinstance(entry.get("attempts"), list) else []
+        if not attempts:
+            return None
+        candidates = []
+        for value in attempts[-1:]:
+            parsed = parse_time(value)
+            if parsed is not None:
+                candidates.append(parsed.timestamp())
+        parsed_updated = parse_time(entry.get("updatedAtUtc"))
+        if parsed_updated is not None:
+            candidates.append(parsed_updated.timestamp())
+        if not candidates:
+            return None
+        used = len(attempts)
+        delay = float(self.backoff_base_seconds) * (2 ** max(0, used - 1))
+        remaining = delay - (self.store.now().timestamp() - max(candidates))
+        if remaining <= 0:
+            return None
+        return {
+            "allowed": False,
+            "status": "BACKOFF_WAIT",
+            "reason": "backoff-wait",
+            "backoffBaseSeconds": self.backoff_base_seconds,
+            "backoffDelaySeconds": delay,
+            "retryAfterSeconds": max(1, int(remaining + 0.999999)),
+            "retry": {"used": used, "remaining": max(0, spec.max_attempts - used)},
+        }
+
+    def authorize(self, spec, watchdog_tick=False):
         if self.read_only:
             return self._denied("read-only-dry-run")
         used = self.attempt_count(spec.name)
+        manual = self.manual_stop_info(spec.name)
+        if isinstance(manual, dict):
+            return self._denied(
+                manual.get("reason", "manual-stop"),
+                hold=manual,
+                used=used,
+                status="HOLD_MANUAL_STOP",
+            )
+        if watchdog_tick and not getattr(self.guard, "native_backoff", False):
+            waiting = self.backoff_wait(spec)
+            if isinstance(waiting, dict):
+                waiting.setdefault("retry", {})
+                waiting["retry"]["remaining"] = max(0, spec.max_attempts - int(waiting["retry"].get("used", used) or 0))
+                return waiting
         if used >= spec.max_attempts:
             if self.guard is not None and used >= DEFAULT_MAX_ATTEMPTS:
                 try:
@@ -576,7 +889,7 @@ class RetryController:
             return self._denied("retry-exhausted", used=used)
         if self.guard is not None:
             try:
-                decision = self.guard.authorize(spec.name, "post-boot-recovery")
+                decision = self.guard.authorize(spec.name, "post-boot-recovery", use_backoff=watchdog_tick)
             except Exception as exc:
                 return self._denied("restart-guard-%s" % exc.__class__.__name__, used=used)
             return decision
@@ -651,6 +964,8 @@ def create_retry_controller(root, state_dir, boot_id, store, read_only=False):
                 module,
                 Path(state_dir) / "restart-guard-state.json",
                 boot_id,
+                backoff_base_seconds=BACKOFF_BASE_SECONDS,
+                clock=store.now,
             )
         except Exception:
             guard = None
@@ -774,16 +1089,148 @@ def probe_oauth(root, runner):
     return {"status": status, "detail": detail, "raw": raw}
 
 
-def probe_telegram(root, runner):
-    if not TELEGRAM_HEARTBEAT.is_file():
-        return {"status": "unknown", "detail": "telegram-heartbeat-probe-missing"}
+def telegram_run_dir():
     store = os.environ.get("GROK_TELEGRAM_STORE_DIR", "").strip()
     if not store:
         local = os.environ.get("LOCALAPPDATA", "").strip()
         store = str(Path(local) / "GrokTelegramBridge") if local else ""
     if not store:
+        return None
+    return Path(store) / "run"
+
+
+def _telegram_hold_record(path, now):
+    reason = "hold_unreadable"
+    kind = "transient"
+    action = "wait"
+    expires = None
+    doc = read_json_object(path)
+    if isinstance(doc, dict) and isinstance(doc.get("reason"), str):
+        candidate = doc["reason"].strip().lower()
+        reason = candidate if re.fullmatch(r"[a-z0-9_]{1,80}", candidate) else "terminal_hold"
+        declared = doc.get("kind") if isinstance(doc.get("kind"), str) else ""
+        if declared == "fatal" or reason in TELEGRAM_FATAL_HOLD_REASONS:
+            kind = "fatal"
+            action = "fatal"
+        else:
+            if declared == "transient":
+                expires = parse_time(doc.get("expires_utc"))
+            if expires is None:
+                started = parse_time(doc.get("utc"))
+                if started is not None:
+                    expires = datetime.fromtimestamp(started.timestamp() + 15 * 60, timezone.utc)
+            if expires is not None and now >= expires:
+                action = "restart"
+    return {
+        "path": str(path),
+        "action": action,
+        "reason": reason,
+        "kind": kind,
+        "expiresAtUtc": iso_time(expires) if expires is not None else None,
+    }
+
+
+def telegram_hold_decision(now=None):
+    now = now or utc_now()
+    if not isinstance(now, datetime):
+        now = utc_now()
+    run_dir = telegram_run_dir()
+    if run_dir is None or not run_dir.is_dir():
+        return {"action": "none", "reason": None, "kind": None, "expiresAtUtc": None, "records": []}
+    records = []
+    for name in ("bridge-hold.json", "bridge-hold.json.pending"):
+        path = run_dir / name
+        if path.is_file():
+            records.append(_telegram_hold_record(path, now))
+    if not records:
+        return {"action": "none", "reason": None, "kind": None, "expiresAtUtc": None, "records": []}
+    selected = None
+    for wanted in ("fatal", "wait"):
+        selected = next((row for row in records if row["action"] == wanted), None)
+        if selected is not None:
+            break
+    if selected is None:
+        selected = records[0]
+    return {
+        "action": selected["action"],
+        "reason": selected["reason"],
+        "kind": selected["kind"],
+        "expiresAtUtc": selected["expiresAtUtc"],
+        "records": records,
+    }
+
+
+def devin_sub_root():
+    override = os.environ.get("DEVIN_SUB_ROOT", "").strip()
+    if override:
+        return Path(override)
+    return tools_root() / "devin-sub"
+
+
+def pid_alive(pid, runner=run_child, cwd=ROOT):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                try:
+                    exit_code = ctypes.c_ulong()
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value == 259
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        command = "if(Get-Process -Id %d -ErrorAction SilentlyContinue){'1'}else{'0'}" % pid
+        try:
+            result = runner([windows_shell(), "-NoProfile", "-NonInteractive", "-Command", command], 10, cwd)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return (result.stdout or "").strip().splitlines()[:1] == ["1"]
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def probe_devin_sub_ticker(root, runner, pid_probe=None):
+    runtime_path = devin_sub_root() / "tick-runtime.json"
+    doc = read_json_object(runtime_path)
+    if not isinstance(doc, dict):
+        return {"status": "down", "detail": "tick-runtime-missing"}
+    try:
+        pid = int(doc.get("pid"))
+    except (TypeError, ValueError):
+        return {"status": "down", "detail": "tick-runtime-pid-invalid"}
+    probe = pid_probe or pid_alive
+    try:
+        alive = bool(probe(pid, runner, root))
+    except TypeError:
+        alive = bool(probe(pid))
+    except (OSError, subprocess.TimeoutExpired):
+        alive = False
+    return {
+        "status": "healthy" if alive else "down",
+        "detail": "tickRuntimePid=%d;alive=%s" % (pid, str(alive).lower()),
+    }
+
+
+def probe_telegram(root, runner):
+    if not TELEGRAM_HEARTBEAT.is_file():
+        return {"status": "unknown", "detail": "telegram-heartbeat-probe-missing"}
+    run_dir = telegram_run_dir()
+    if run_dir is None:
         return {"status": "unknown", "detail": "telegram-store-unknown"}
-    run_dir = Path(store) / "run"
     if not run_dir.is_dir():
         return {"status": "down", "detail": "telegram-run-dir-missing"}
     argv = [
@@ -811,6 +1258,8 @@ def probe_spec(spec, context):
         return probe_oauth(context["root"], context["runner"])
     if spec.kind == "telegram":
         return probe_telegram(context["root"], context["runner"])
+    if spec.kind == "devin-sub-ticker":
+        return probe_devin_sub_ticker(context["root"], context["runner"], pid_probe=context.get("pid_probe"))
     return {"status": "unknown", "detail": "probe-kind-%s-unimplemented" % spec.kind}
 
 
@@ -879,6 +1328,16 @@ def recovery_argv(spec, root):
             windows_shell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(TELEGRAM_RECOVERY), "-Run",
         ], 150, None
+    if spec.recovery == "devin-sub-ticker":
+        ticker_root = devin_sub_root()
+        module_path = ticker_root / "devin_sub.py"
+        if not module_path.is_file():
+            return None, 0, "devin-sub-module-missing"
+        code = (
+            "import devin_sub as d; pid=d.ensure_ticker(); print(pid or 0); "
+            "raise SystemExit(0 if pid else 2)"
+        )
+        return [sys.executable, "-B", "-c", code], 45, None
     if spec.recovery == "dropin-command":
         if not spec.command:
             return None, 0, "dropin-command-empty"
@@ -910,8 +1369,11 @@ def execute_recovery(spec, context):
     argv, timeout, error = recovery_argv(spec, context["root"])
     if argv is None:
         return {"exitCode": 126, "stdout": "", "stderr": error, "argv": [], "launcherMissing": True}
+    cwd = Path(spec.working_dir) if spec.working_dir else context["root"]
+    if spec.recovery == "devin-sub-ticker":
+        cwd = devin_sub_root()
     try:
-        result = context["runner"](argv, timeout, context["root"])
+        result = context["runner"](argv, timeout, cwd)
     except subprocess.TimeoutExpired:
         return {"exitCode": 124, "stdout": "", "stderr": "child-timeout", "argv": argv}
     except OSError as exc:
@@ -958,7 +1420,7 @@ def _base_service_result(spec, before):
     }
 
 
-def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run):
+def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, watchdog_tick=False):
     results = OrderedDict()
     pending = []
     for spec in [item for item in specs if item.stage == stage]:
@@ -971,6 +1433,25 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run):
             retry.record_success(spec.name)
             continue
 
+        if spec.kind == "telegram":
+            clock = context.get("clock") or utc_now
+            hold_decision = telegram_hold_decision(now=clock())
+            if hold_decision.get("action") == "fatal":
+                reason = hold_decision.get("reason") or "telegram-fatal-hold"
+                retry.latch_fatal(spec.name, reason)
+                result["status"] = "HELD"
+                result["reason"] = reason
+                result["action"] = "fatal-hold"
+                result["guardStatus"] = "HOLD_FATAL"
+                result["telegramHold"] = hold_decision
+                continue
+            if hold_decision.get("action") == "wait":
+                result["status"] = "HELD"
+                result["reason"] = "telegram-hold-wait:%s" % (hold_decision.get("reason") or "unknown")
+                result["action"] = "bridge-hold-wait"
+                result["telegramHold"] = hold_decision
+                continue
+
         if spec.kind == "oauth" and before.get("detail"):
             detail = str(before.get("detail")).lower()
             if any(part in detail for part in ("reauth_required", "access_blocked", "invalid_grant", "credential_missing")):
@@ -981,9 +1462,14 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run):
 
         hold = retry.hold_info(spec.name)
         if hold:
-            result["status"] = "HELD"
             result["hold"] = dict(hold)
-            result["action"] = "none"
+            if hold.get("state") == "HOLD_MANUAL_STOP" or hold.get("manual") is True:
+                result["status"] = "MANUAL_STOPPED"
+                result["reason"] = hold.get("reason", "manual-stop")
+                result["action"] = "manual-stop"
+            else:
+                result["status"] = "HELD"
+                result["action"] = "none"
             continue
 
         gated, gate_reason = gate_status(spec, network, auth)
@@ -1008,12 +1494,24 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run):
     for _group_key, group in groups.items():
         authorized = []
         for spec, _before, result in group:
-            decision = retry.authorize(spec)
+            decision = retry.authorize(spec, watchdog_tick=watchdog_tick)
             result["retryDecision"] = decision
             if decision.get("allowed") is not True:
-                result["status"] = "HELD"
-                result["reason"] = decision.get("reason") or decision.get("status") or "restart-not-authorized"
-                result["action"] = "bounded-retry-stop"
+                decision_status = decision.get("status")
+                if decision_status == "BACKOFF_WAIT":
+                    result["status"] = "BACKOFF_WAIT"
+                    result["action"] = "backoff-wait"
+                    if decision.get("retryAfterSeconds") is not None:
+                        result["retryAfterSeconds"] = decision.get("retryAfterSeconds")
+                    if isinstance(decision.get("backoff"), dict):
+                        result["backoff"] = decision["backoff"]
+                elif decision_status == "HOLD_MANUAL_STOP":
+                    result["status"] = "MANUAL_STOPPED"
+                    result["action"] = "manual-stop"
+                else:
+                    result["status"] = "HELD"
+                    result["action"] = "bounded-retry-stop"
+                result["reason"] = decision.get("reason") or decision_status or "restart-not-authorized"
                 if isinstance(decision.get("hold"), dict):
                     result["hold"] = decision["hold"]
                 continue
@@ -1077,9 +1575,9 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run):
 def stage_status(results):
     if not results:
         return "DONE"
-    if any(row.get("status") in {"FAILED", "HELD", "RETRY_LIMIT"} for row in results.values()):
+    if any(row.get("status") in {"FAILED", "HELD", "RETRY_LIMIT", "MANUAL_STOPPED"} for row in results.values()):
         return "PARTIAL"
-    if any(row.get("status") in {"START_PENDING", "GATED_NETWORK", "GATED_AUTH"} for row in results.values()):
+    if any(row.get("status") in {"START_PENDING", "GATED_NETWORK", "GATED_AUTH", "BACKOFF_WAIT"} for row in results.values()):
         return "PARTIAL"
     return "DONE"
 
@@ -1114,6 +1612,87 @@ def compute_overall(specs, service_results, dry_run):
     return "DONE"
 
 
+def load_checkpoint_resume_module(root):
+    path = Path(root) / "scripts" / "post_boot_checkpoint_resume.py"
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("post_boot_checkpoint_resume_runtime", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def _checkpoint_safe(value, depth=0):
+    if depth > 6:
+        return None
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:500]
+    if isinstance(value, (list, tuple)):
+        return [_checkpoint_safe(item, depth + 1) for item in list(value)[:50]]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in list(value.items())[:100]:
+            key_text = str(key)
+            if re.search(r"(?i)(secret|token|password|credential|api[_-]?key|authorization)", key_text):
+                result[key_text] = "<redacted>"
+            else:
+                result[key_text] = _checkpoint_safe(item, depth + 1)
+        return result
+    return str(value)[:500]
+
+
+def collect_resumable_checkpoints(root):
+    cache_key = str(Path(root).resolve())
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    cached = _CHECKPOINT_CACHE.get(cache_key)
+    if isinstance(cached, tuple) and now_epoch - cached[0] < CHECKPOINT_CACHE_SECONDS:
+        return copy.deepcopy(cached[1])
+    module = load_checkpoint_resume_module(root)
+    if module is None:
+        return []
+    value = None
+    found = False
+    for name in ("collect_resumable_checkpoints", "resumable_checkpoints", "load_resumable_checkpoints"):
+        func = getattr(module, name, None)
+        if not callable(func):
+            continue
+        try:
+            try:
+                value = func(root)
+            except TypeError:
+                value = func()
+            found = True
+            break
+        except Exception:
+            return []
+    if not found:
+        value = getattr(module, "RESUMABLE_CHECKPOINTS", [])
+    report_rows = False
+    if isinstance(value, dict):
+        if isinstance(value.get("resumableCheckpoints"), list):
+            value = value["resumableCheckpoints"]
+            report_rows = True
+        elif isinstance(value.get("checkpoints"), list):
+            value = value["checkpoints"]
+            report_rows = True
+        else:
+            value = list(value.values())
+    if not isinstance(value, (list, tuple)):
+        return []
+    rows = list(value)
+    if report_rows:
+        rows = [row for row in rows if isinstance(row, dict) and row.get("resumable") is True]
+    result = [_checkpoint_safe(item) for item in rows[:50]]
+    if result:
+        _CHECKPOINT_CACHE[cache_key] = (now_epoch, copy.deepcopy(result))
+    return result
+
+
 def run_recovery(
     state_dir=DEFAULT_STATE_DIR,
     root=ROOT,
@@ -1125,19 +1704,31 @@ def run_recovery(
     specs=None,
     probe_hook=None,
     clock=None,
+    service_names=None,
+    watchdog_tick=False,
+    pid_probe=None,
+    include_on_demand=False,
 ):
     """Execute the deterministic DAG and write var/post-boot-recovery/latest.json."""
     state_dir = Path(state_dir)
     root = Path(root)
     runner = runner or run_child
     clock = clock or utc_now
+    selected_services = normalize_service_names(service_names)
     if specs is None:
         base_specs = tuple(default_specs())
-        dropin_specs = load_manifest_dropins(root, base_specs)
+        dropin_specs = load_manifest_dropins(
+            root,
+            base_specs,
+            selected_services=selected_services,
+            include_on_demand=include_on_demand,
+        )
         specs = base_specs + dropin_specs
     else:
         specs = tuple(specs)
         dropin_specs = ()
+    if selected_services:
+        specs = tuple(spec for spec in specs if spec.name in selected_services)
     receipt_path = state_dir / "latest.json"
 
     with single_instance_lock(state_dir):
@@ -1160,6 +1751,7 @@ def run_recovery(
 
         if fatal_stage_error is None:
             store = RecoveryStore(state_dir, boot_id, now=clock, read_only=dry_run)
+            previous_network_status = store.network_status()
             retry = create_retry_controller(root, state_dir, boot_id, store, read_only=dry_run)
 
             canonical = {
@@ -1182,7 +1774,15 @@ def run_recovery(
                 auth = auth_probe() if auth_probe is not None else probe_auth(root, runner)
             except Exception as exc:
                 auth = {"status": "unknown", "reason": "probe-exception-%s" % exc.__class__.__name__}
-            stages.append(stage_row("network_auth", "DONE", {"network": network, "auth": auth}))
+            current_network_status = network.get("status") if isinstance(network, dict) else "unknown"
+            network_reconnected = previous_network_status == "down" and current_network_status == "up"
+            store.record_network_status(current_network_status)
+            stages.append(stage_row("network_auth", "DONE", {
+                "network": network,
+                "auth": auth,
+                "previousNetworkStatus": previous_network_status,
+                "networkReconnected": network_reconnected,
+            }))
 
             ports = ports_snapshot(specs)
             stages.append(stage_row("locks_ports", "DONE", {
@@ -1193,9 +1793,9 @@ def run_recovery(
                 "ports": ports,
             }))
 
-            context = {"root": root, "runner": runner, "probe_hook": probe_hook, "clock": clock}
+            context = {"root": root, "runner": runner, "probe_hook": probe_hook, "clock": clock, "pid_probe": pid_probe}
             for stage in ("services", "bridges"):
-                rows = ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run)
+                rows = ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, watchdog_tick=watchdog_tick)
                 service_results.update(rows)
                 stages.append(stage_row(stage, stage_status(rows), {
                     "count": len(rows),
@@ -1211,9 +1811,10 @@ def run_recovery(
                 "statuses": {name: row.get("status") for name, row in health.items()},
             }))
 
-            manual = [name for name, row in service_results.items() if row.get("status") in {"HELD", "GATED_AUTH"}]
-            waiting = [name for name, row in service_results.items() if row.get("status") in {"START_PENDING", "GATED_NETWORK"}]
+            manual = [name for name, row in service_results.items() if row.get("status") in {"HELD", "GATED_AUTH", "MANUAL_STOPPED"}]
+            waiting = [name for name, row in service_results.items() if row.get("status") in {"START_PENDING", "GATED_NETWORK", "BACKOFF_WAIT"}]
             failed = [name for name, row in service_results.items() if row.get("status") == "FAILED"]
+            resumable_checkpoints = collect_resumable_checkpoints(root)
             if manual:
                 next_action = "manual-intervention"
             elif waiting or failed:
@@ -1225,6 +1826,8 @@ def run_recovery(
                 "manual": manual,
                 "waiting": waiting,
                 "failed": failed,
+                "networkReconnected": network_reconnected,
+                "resumableCheckpoints": resumable_checkpoints,
                 "resumeModel": "next-tick-reevaluates-full-dag; no duplicate process launch because attach-if-alive probes run first",
             }))
         else:
@@ -1245,6 +1848,8 @@ def run_recovery(
             "schemaVersion": SCHEMA,
             "status": overall,
             "dryRun": bool(dry_run),
+            "watchdogTick": bool(watchdog_tick),
+            "selectedServices": sorted(selected_services),
             "bootId": boot_id,
             "startedAtUtc": iso_time(started),
             "finishedAtUtc": iso_time(finished),
@@ -1256,6 +1861,7 @@ def run_recovery(
                 "maxAttemptsPerService": DEFAULT_MAX_ATTEMPTS,
                 "perServiceMaxAttempts": {spec.name: spec.max_attempts for spec in specs},
                 "windowSeconds": RETRY_WINDOW_SECONDS,
+                "backoffBaseSeconds": BACKOFF_BASE_SECONDS,
                 "bootAware": True,
                 "fatalHoldsPreservedAcrossBoot": True,
                 "integration": retry.integration if retry is not None else "not-started",
@@ -1267,14 +1873,79 @@ def run_recovery(
         return receipt
 
 
+def set_manual_stop(state_dir, service, mark=True, root=ROOT, clock=None):
+    state_dir = Path(state_dir)
+    root = Path(root)
+    clock = clock or utc_now
+    with single_instance_lock(state_dir):
+        boot_id = boot_id_from_windows(run_child, root)
+        store = RecoveryStore(state_dir, boot_id, now=clock, read_only=False)
+        retry = create_retry_controller(root, state_dir, boot_id, store, read_only=False)
+        if mark:
+            manual = retry.mark_manual_stop(service)
+            status = "MANUAL_STOPPED"
+            action = "mark-manual-stop"
+        else:
+            cleared = retry.clear_manual_stop(service)
+            manual = None
+            status = "MANUAL_STOP_CLEARED" if cleared else "MANUAL_STOP_NOT_PRESENT"
+            action = "clear-manual-stop"
+        retry.save()
+        return {
+            "schemaVersion": SCHEMA,
+            "status": status,
+            "service": service,
+            "action": action,
+            "hold": manual,
+            "bootId": boot_id,
+        }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="probe and write only latest.json; never launch or mutate services")
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="receipt/state directory (default: var/post-boot-recovery)")
     parser.add_argument("--compact", action="store_true", help="print one-line JSON instead of indented JSON")
+    parser.add_argument("--watchdog-tick", action="store_true", help="run one backoff-aware watchdog recovery tick")
+    parser.add_argument("--service", action="append", default=[], help="service id to target; repeat or comma-separate for more than one")
+    parser.add_argument("--mark-manual-stop", action="store_true", help="record the targeted service as manually stopped")
+    parser.add_argument("--clear-manual-stop", action="store_true", help="clear a manual-stop hold for the targeted service")
     args = parser.parse_args(argv)
+    selected = normalize_service_names(args.service)
+    indent = None if args.compact else 2
+    if args.mark_manual_stop or args.clear_manual_stop:
+        if args.mark_manual_stop and args.clear_manual_stop:
+            payload = {"schemaVersion": SCHEMA, "status": "ERROR", "reason": "manual-stop-flags-conflict"}
+            print(json.dumps(payload, ensure_ascii=True, indent=indent, sort_keys=True))
+            return 3
+        if len(selected) != 1:
+            payload = {"schemaVersion": SCHEMA, "status": "ERROR", "reason": "manual-stop-requires-one-service"}
+            print(json.dumps(payload, ensure_ascii=True, indent=indent, sort_keys=True))
+            return 3
+        try:
+            payload = set_manual_stop(
+                args.state_dir,
+                sorted(selected)[0],
+                mark=args.mark_manual_stop,
+                root=ROOT,
+            )
+        except LockUnavailable:
+            payload = {"schemaVersion": SCHEMA, "status": "ALREADY_RUNNING", "reason": "single-instance-lock-held"}
+            print(json.dumps(payload, ensure_ascii=True, indent=indent, sort_keys=True))
+            return 3
+        except (OSError, ValueError) as exc:
+            payload = {"schemaVersion": SCHEMA, "status": "ERROR", "reason": exc.__class__.__name__}
+            print(json.dumps(payload, ensure_ascii=True, indent=indent, sort_keys=True))
+            return 3
+        print(json.dumps(payload, ensure_ascii=True, indent=indent, sort_keys=True))
+        return 0 if payload.get("status") in {"MANUAL_STOPPED", "MANUAL_STOP_CLEARED"} else 2
     try:
-        receipt = run_recovery(state_dir=args.state_dir, dry_run=args.dry_run)
+        receipt = run_recovery(
+            state_dir=args.state_dir,
+            dry_run=args.dry_run,
+            service_names=selected,
+            watchdog_tick=args.watchdog_tick,
+        )
     except LockUnavailable:
         payload = {"schemaVersion": SCHEMA, "status": "ALREADY_RUNNING", "reason": "single-instance-lock-held"}
         print(json.dumps(payload, sort_keys=True))

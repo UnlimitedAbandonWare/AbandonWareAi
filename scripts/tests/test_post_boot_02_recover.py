@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -40,7 +41,7 @@ def spec(name, stage='services', recovery='desktop-proxy', **kwargs):
 
 class PostBootRecoverTest(unittest.TestCase):
     def run_recovery(self, state_dir, specs, probe_hook, runner=None, boot_id=123456789,
-                     network=None, auth=None, dry_run=False, root=ROOT):
+                     network=None, auth=None, dry_run=False, root=ROOT, **kwargs):
         return PBR.run_recovery(
             state_dir=state_dir,
             root=root,
@@ -51,6 +52,7 @@ class PostBootRecoverTest(unittest.TestCase):
             auth_probe=lambda: auth or {'status': 'healthy', 'reason': 'fixture'},
             specs=specs,
             probe_hook=probe_hook,
+            **kwargs
         )
 
     def test_dag_order_is_the_required_deterministic_sequence(self):
@@ -376,6 +378,218 @@ class PostBootRecoverTest(unittest.TestCase):
         default_names = {item.name for item in PBR.default_specs()}
         self.assertIn('ollama-embed-11435', default_names)
         self.assertNotIn('ollama-llm-11434', default_names)
+
+    def test_post_boot_dropins_load_before_startup_and_on_demand_requires_targeting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            post_dir = base / 'configs' / 'post-boot.d'
+            startup_dir = base / 'configs' / 'startup.d'
+            post_dir.mkdir(parents=True)
+            startup_dir.mkdir(parents=True)
+            script = base / 'scripts' / 'fixture.ps1'
+            script.parent.mkdir(parents=True)
+            script.write_text('# fixture\n', encoding='utf-8')
+
+            def service(service_id, tier, port, policy=''):
+                return {
+                    'id': service_id,
+                    'tier': tier,
+                    'phase': 'services',
+                    'enabled': True,
+                    'startPolicy': policy,
+                    'ports': [port],
+                    'command': ['scripts/fixture.ps1'],
+                    'conditions': {'requiresNetwork': False, 'requiresAuth': False, 'windowless': True},
+                }
+
+            def write_dropin(directory, name, services):
+                (directory / name).write_text(json.dumps({
+                    'schema': 'post-boot-startup-dropin/v1',
+                    'services': services,
+                }), encoding='utf-8')
+
+            write_dropin(post_dir, 'zz-post.json', [service('postboot-first', 'tier2_high', 45971)])
+            write_dropin(startup_dir, 'aa-startup.json', [
+                service('startup-second', 'tier1_critical', 45972),
+                service('ondemand-tier3', 'tier3_on_demand', 45973),
+                service('ondemand-policy', 'tier2_high', 45974, policy='on-demand'),
+            ])
+
+            loaded = PBR.load_manifest_dropins(base, ())
+            self.assertEqual(('postboot-first', 'startup-second'), tuple(item.name for item in loaded))
+            targeted = PBR.load_manifest_dropins(
+                base, (), selected_services={'ondemand-tier3', 'ondemand-policy'},
+            )
+            self.assertEqual({'ondemand-tier3', 'ondemand-policy'}, {item.name for item in targeted})
+
+    def test_watchdog_backoff_waits_without_retry_burn_and_manual_stop_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            alpha = spec('alpha')
+            calls = []
+            now = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+
+            def clock():
+                return now
+
+            def runner(argv, timeout, cwd):
+                calls.append(list(argv))
+                return completed(argv, 2, stderr='ordinary launch failure')
+
+            def down_probe(item, _context):
+                return {'status': 'down', 'detail': 'fixture-down'}
+
+            first = self.run_recovery(
+                state, [alpha], down_probe, runner=runner, boot_id=5100,
+                watchdog_tick=True, clock=clock,
+            )
+            self.assertEqual('FAILED', first['services']['alpha']['status'])
+            self.assertEqual(1, len(calls))
+
+            second = self.run_recovery(
+                state, [alpha], down_probe, runner=runner, boot_id=5100,
+                watchdog_tick=True, clock=clock,
+            )
+            row = second['services']['alpha']
+            self.assertEqual('BACKOFF_WAIT', row['status'])
+            self.assertEqual('backoff-wait', row['action'])
+            self.assertEqual(1, len(calls), 'BACKOFF_WAIT must not consume retry budget')
+            self.assertGreaterEqual(row.get('retryAfterSeconds', 0), 1)
+
+            now = now + timedelta(seconds=20)
+            third = self.run_recovery(
+                state, [alpha], down_probe, runner=runner, boot_id=5100,
+                watchdog_tick=True, clock=clock,
+            )
+            self.assertEqual('FAILED', third['services']['alpha']['status'])
+            self.assertEqual(2, len(calls))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            alpha = spec('alpha')
+            calls = []
+            down_probe = lambda item, _context: {'status': 'down', 'detail': 'fixture-down'}
+            self.run_recovery(state, [alpha], down_probe, runner=lambda argv, timeout, cwd: completed(argv, 2), boot_id=5200)
+            store = PBR.RecoveryStore(state, 5200)
+            retry = PBR.create_retry_controller(ROOT, state, 5200, store)
+            hold = retry.mark_manual_stop('alpha')
+            retry.save()
+            self.assertIsInstance(hold, dict)
+
+            receipt = self.run_recovery(
+                state, [alpha], down_probe,
+                runner=lambda argv, timeout, cwd: calls.append(argv) or completed(argv),
+                boot_id=5200, watchdog_tick=True,
+            )
+            row = receipt['services']['alpha']
+            self.assertEqual('MANUAL_STOPPED', row['status'])
+            self.assertEqual('manual-stop', row['action'])
+            self.assertEqual([], calls)
+            retry = PBR.create_retry_controller(ROOT, state, 5200, PBR.RecoveryStore(state, 5200))
+            self.assertTrue(retry.clear_manual_stop('alpha'))
+
+    def test_telegram_bridge_http_429_hold_is_fatal_and_never_auto_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            run_dir = base / 'store' / 'run'
+            run_dir.mkdir(parents=True)
+            (run_dir / 'bridge-hold.json').write_text(json.dumps({
+                'reason': 'http_429',
+                'kind': 'fatal',
+                'utc': '2026-12-02T00:00:00Z',
+            }), encoding='utf-8')
+            old = os.environ.get('GROK_TELEGRAM_STORE_DIR')
+            os.environ['GROK_TELEGRAM_STORE_DIR'] = str(base / 'store')
+            try:
+                bridge = spec('telegram-fixture', stage='bridges', kind='telegram', recovery='telegram-recovery', ports=())
+                calls = []
+                receipt = self.run_recovery(
+                    base / 'state', [bridge], lambda item, _context: {'status': 'down'},
+                    runner=lambda argv, timeout, cwd: calls.append(argv) or completed(argv),
+                    boot_id=5300,
+                )
+                row = receipt['bridges']['telegram-fixture']
+                self.assertEqual('HELD', row['status'])
+                self.assertEqual('fatal-hold', row['action'])
+                self.assertEqual('HOLD_FATAL', row['guardStatus'])
+                self.assertEqual('http_429', row['reason'])
+                self.assertEqual([], calls, 'http_429 fatal hold must never auto-retry')
+            finally:
+                if old is None:
+                    os.environ.pop('GROK_TELEGRAM_STORE_DIR', None)
+                else:
+                    os.environ['GROK_TELEGRAM_STORE_DIR'] = old
+
+    def test_devin_sub_ticker_probes_runtime_pid_and_recovers_with_ensure_ticker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ticker_root = base / 'devin-sub'
+            ticker_root.mkdir()
+            (ticker_root / 'devin_sub.py').write_text('def ensure_ticker():\n    return 4321\n', encoding='utf-8')
+            (ticker_root / 'tick-runtime.json').write_text(json.dumps({'pid': 4321}), encoding='utf-8')
+            old = os.environ.get('DEVIN_SUB_ROOT')
+            os.environ['DEVIN_SUB_ROOT'] = str(ticker_root)
+            try:
+                alive = {'value': False}
+                calls = []
+                ticker = spec(
+                    'devin-sub-ticker', stage='bridges', kind='devin-sub-ticker',
+                    recovery='devin-sub-ticker', requires_network=True, requires_auth=True, ports=(),
+                )
+
+                def runner(argv, timeout, cwd):
+                    calls.append((list(argv), str(cwd)))
+                    alive['value'] = True
+                    return completed(argv, 0, stdout='4321\n')
+
+                receipt = self.run_recovery(
+                    base / 'state', [ticker], lambda item, _context: None,
+                    runner=runner, boot_id=5400, root=base,
+                    pid_probe=lambda pid: alive['value'],
+                )
+                row = receipt['bridges']['devin-sub-ticker']
+                self.assertEqual('RECOVERED', row['status'])
+                self.assertEqual(1, len(calls))
+                self.assertIn('ensure_ticker()', ' '.join(calls[0][0]))
+                self.assertEqual(str(ticker_root), calls[0][1])
+            finally:
+                if old is None:
+                    os.environ.pop('DEVIN_SUB_ROOT', None)
+                else:
+                    os.environ['DEVIN_SUB_ROOT'] = old
+
+    def test_network_reconnect_is_tracked_and_optional_checkpoints_are_included(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            scripts = base / 'scripts'
+            scripts.mkdir()
+            (scripts / 'post_boot_checkpoint_resume.py').write_text(
+                'def collect_resumable_checkpoints(root):\n'
+                '    return [{"id":"cp-1","status":"resumable","resumable":True}]\n',
+                encoding='utf-8',
+            )
+            state = base / 'state'
+            alpha = spec('alpha')
+            probe = lambda item, _context: {'status': 'healthy'}
+            network = {'status': 'down', 'reason': 'fixture-down'}
+            self.run_recovery(state, [alpha], probe, boot_id=5500, root=base, network=network)
+            stored = json.loads((state / 'boot-state.json').read_text(encoding='utf-8'))
+            self.assertEqual('down', stored['lastNetworkStatus'])
+
+            network['status'] = 'up'
+            receipt = self.run_recovery(state, [alpha], probe, boot_id=5500, root=base, network=network)
+            network_stage = next(row for row in receipt['stages'] if row['name'] == 'network_auth')
+            resume_stage = next(row for row in receipt['stages'] if row['name'] == 'resume')
+            self.assertEqual('down', network_stage['detail']['previousNetworkStatus'])
+            self.assertTrue(network_stage['detail']['networkReconnected'])
+            self.assertEqual('up', json.loads((state / 'boot-state.json').read_text(encoding='utf-8'))['lastNetworkStatus'])
+            self.assertEqual([{'id': 'cp-1', 'status': 'resumable', 'resumable': True}], resume_stage['detail']['resumableCheckpoints'])
+
+    def test_cli_flags_and_default_ticker_spec_are_present(self):
+        text = MODULE_PATH.read_text(encoding='utf-8')
+        for flag in ('--watchdog-tick', '--service', '--mark-manual-stop', '--clear-manual-stop'):
+            self.assertIn(flag, text)
+        self.assertIn('devin-sub-ticker', {item.name for item in PBR.default_specs()})
 
 
 if __name__ == '__main__':

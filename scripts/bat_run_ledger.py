@@ -6,7 +6,8 @@ Appends one JSONL line per phase to var\\bat-runs\\YYYYMMDD.jsonl
 duration_s, runId, result_path, phase, runKey. Optional additive fields:
 traceId, executionMode (headless|interactive|reused), workerReused, logPath,
 stderrPath, errorSummary (redacted, <=300 chars), failureSignature,
-approvalVerdict, alertWindowSpawned.
+approvalVerdict, alertWindowSpawned, callerMode, decisionState, reflectionStage,
+failureReason (redacted, <=300 chars).
 
 Usage:
   bat_run_ledger.py newrun                              -> prints "<runKey> <epoch_ms>"
@@ -18,6 +19,8 @@ Usage:
                            [--log-path P] [--stderr-path P] [--error-summary S]
                            [--failure-signature S] [--approval-verdict S]
                            [--alert-window-spawned [0|1]]
+  begin-hook and append also accept --caller-mode S, --decision-state S,
+                           --reflection-stage S, --failure-reason S
   bat_run_ledger.py tail [--days N] [--bat NAME]
   bat_run_ledger.py summary --days N
   bat_run_ledger.py should-run <bat>     (advisory: RUN=0 / SKIP_RECENT_OK=3 / FIX_FIRST=4)
@@ -40,9 +43,23 @@ KST = timezone(timedelta(hours=9))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEDGER_DIR = os.environ.get("AWX_BATRUN_DIR") or os.path.join(ROOT, "var", "bat-runs")
 
-SECRET = re.compile(
-    r"(?i)((?:token|key|secret|password|passwd|apikey|api_key|auth|credential|"
-    r"bearer|client_secret)\s*[=:]\s*)([^\s;,\"']+)")
+_SECRET_NAMES = (
+    r"token|key|secret|password|passwd|apikey|api_key|auth|credential|bearer|client_secret"
+)
+SECRET = re.compile(rf"(?i)((?:{_SECRET_NAMES})\s*[=:]\s*)([^\s;,\"']+)")
+_LIFECYCLE_SECRET = re.compile(
+    r"""(?i)(\b(?:authorization|cookie)[ \t]*[:=][ \t]*)[^\s"'][^\r\n]*"""
+    rf"""|((?:{_SECRET_NAMES}|api-key|authorization|cookie)["']?[ \t]*[:=]\s*|\bbearer[ \t]+)"""
+    r"""(?:(?:bearer|basic)[ \t]+)?(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|[^\s;,]+)"""
+    r"""|\b(?:sk|xai|gsk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}"""
+    r"""|\bAIza[A-Za-z0-9_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"""
+)
+_LIFECYCLE_TEXT_FIELDS = (
+    ("caller_mode", "callerMode", 64),
+    ("decision_state", "decisionState", 64),
+    ("reflection_stage", "reflectionStage", 64),
+    ("failure_reason", "failureReason", 300),
+)
 ENV_SECRET_NAME = re.compile(
     r"(?i)(token|key|secret|password|passwd|credential|bearer)")
 
@@ -130,6 +147,16 @@ def ledger_path(day=None):
     return os.path.join(LEDGER_DIR, day + ".jsonl")
 
 
+def _redact_lifecycle_fields(rec):
+    for _, field, limit in _LIFECYCLE_TEXT_FIELDS:
+        value = rec.get(field)
+        if value is not None:
+            rec[field] = _LIFECYCLE_SECRET.sub(
+                lambda match: (match.group(1) or match.group(2) or "") + "[REDACTED]",
+                str(value),
+            )[:limit]
+
+
 def append_record(rec, *, hook=False):
     os.makedirs(LEDGER_DIR, exist_ok=True)
     rec = dict(rec)
@@ -149,6 +176,7 @@ def append_record(rec, *, hook=False):
                 or begin["invocationStartedAtMs"] != rec.get("invocationStartedAtMs")):
             return None
         # Snapshot check only: this read/append pair is not a cross-process CAS.
+    _redact_lifecycle_fields(rec)
     rec["schemaVersion"] = SCHEMA
     rec.setdefault("ts_kst", _ts_kst())
     rec.setdefault("caller", detect_caller())
@@ -250,6 +278,10 @@ def _apply_optional_fields(rec, a):
     sig = failure_sig(rec)
     if sig:
         rec.setdefault("failureSignature", sig)
+    for arg, field, _ in _LIFECYCLE_TEXT_FIELDS:
+        value = get(arg)
+        if value is not None:
+            rec[field] = value
 
 
 def _add_optional_field_args(p):
@@ -262,9 +294,27 @@ def _add_optional_field_args(p):
     p.add_argument("--stderr-path")
     p.add_argument("--error-summary", help="redacted to <=300 chars")
     p.add_argument("--failure-signature", help="explicit signature; auto-derived from exit/status otherwise")
+    # Keep the previously unambiguous prefixes shared with --failure-reason.
+    p.add_argument("--f", "--fa", "--fai", "--fail", "--failu", "--failur", "--failure", "--failure-",
+                   dest="failure_signature", help=argparse.SUPPRESS)
     p.add_argument("--approval-verdict")
     p.add_argument("--alert-window-spawned", nargs="?", const="1",
                    help="1/0/true/false; bare flag means true")
+    for arg, _, limit in _LIFECYCLE_TEXT_FIELDS:
+        p.add_argument("--" + arg.replace("_", "-"), help=f"redacted to <={limit} chars")
+
+
+def _apply_lifecycle_fields(rec, args):
+    for arg, field in (("lifecycle_mode", "lifecycleMode"), ("reason_code", "reasonCode"),
+                       ("build_fingerprint", "buildFingerprint")):
+        value = getattr(args, arg, None)
+        if value is not None:
+            rec[field] = SECRET.sub(r"\1[REDACTED]", value)[:200]
+    for arg, field in (("rollback_applied", "rollbackApplied"),
+                       ("manual_stop_active", "manualStopActive")):
+        value = getattr(args, arg, None)
+        if value is not None:
+            rec[field] = _truthy(value)
 
 
 def cmd_newrun(_a):
@@ -350,6 +400,7 @@ def cmd_append(a):
     if a.result:
         rec["result_path"] = a.result
     _apply_optional_fields(rec, a)
+    _apply_lifecycle_fields(rec, a)
     try:
         saved = append_record(rec, hook=getattr(a, "hook", False))
     except PermissionError:
@@ -579,6 +630,7 @@ def cmd_backfill(a):
 def append_record_at(rec, dt):
     os.makedirs(LEDGER_DIR, exist_ok=True)
     rec = dict(rec)
+    _redact_lifecycle_fields(rec)
     rec["schemaVersion"] = SCHEMA
     rec.setdefault("caller", "unknown")
     rec.setdefault("head", None)
@@ -612,6 +664,11 @@ def main(argv=None):
     s.add_argument("--cwd")
     s.add_argument("--hook", action="store_true", help="validate the BAT hook producer's receipt arguments")
     _add_optional_field_args(s)
+    s.add_argument("--lifecycle-mode")
+    s.add_argument("--reason-code")
+    s.add_argument("--build-fingerprint")
+    s.add_argument("--rollback-applied", type=str.lower, choices=("0", "1", "false", "true"))
+    s.add_argument("--manual-stop-active", type=str.lower, choices=("0", "1", "false", "true"))
     s.set_defaults(fn=cmd_append)
     s = sub.add_parser("tail")
     s.add_argument("--days", type=int, default=3)

@@ -334,4 +334,140 @@ class ChatRealtimeAccelVerificationTest {
         assertNotNull(decodedCached);
         assertEquals("CACHED_REUSED", decodedCached.facts().get("chat.search.freshnessState"));
     }
+
+    @Test
+    void sameUrlConflictPreventsPublicLiveStreaming() {
+        var request = new com.example.lms.dto.ChatRequestDto();
+        var mode = com.example.lms.domain.enums.AnswerMode.BALANCED;
+        for (String state : java.util.List.of("CONFLICT_DETECTED", "FRESH_VERIFIED", "BASELINE_GROUNDED")) {
+            Boolean allowed = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    com.example.lms.service.ChatWorkflow.class, "permitsPublicChatLiveStreaming",
+                    request, mode, "LOW", false, false, false, false, false, "STABLE", state);
+            assertEquals(Boolean.valueOf(!"CONFLICT_DETECTED".equals(state)), allowed, state);
+        }
+    }
+
+    @Test
+    void denseRealtimeTracePreservesFreshnessAndAllReconciliationCounts() {
+        Map<String, Object> expected = new LinkedHashMap<>();
+        expected.put("chat.search.freshnessState", "CONFLICT_DETECTED");
+        expected.put("chat.search.freshnessStateBefore", "BASELINE_GROUNDED");
+        var metrics = java.util.List.of("sameUrlGroups", "exactDedupedCount", "paraphraseDedupedCount",
+                "updatedSlotCount", "complementaryCount", "conflictCount", "olderRejectedCount",
+                "corroboratedCount", "elapsedMs");
+        for (int i = 0; i < metrics.size(); i++) {
+            expected.put("web.reconcile." + metrics.get(i), (long) i + 1);
+        }
+
+        Map<String, Object> raw = new LinkedHashMap<>(expected);
+        raw.put("chat.search.volatilityClass", "VOLATILE_FACT");
+        raw.put("rag.stream.liveStreamed", false);
+        raw.put("rag.stream.firstModelTokenMs", 320L);
+        raw.put("rag.stream.firstSseTokenSentMs", 345L);
+        raw.put("rag.stream.chunkCount", 12L);
+        raw.put("rag.pipeline.preparation.intent_decision.latencyMs", 4L);
+        raw.put("rag.pipeline.preparation.web_search.latencyMs", 150L);
+        raw.put("rag.pipeline.preparation.vector_graph.latencyMs", 85L);
+        raw.put("rag.pipeline.preparation.rerank.latencyMs", 22L);
+        raw.put("rag.dynamic.duplicateSearchSuppressed", true);
+        raw.put("web.codex.snippets", "synthetic-private-snippet".repeat(512));
+        raw.put("authorization", "synthetic-private-credential");
+
+        String encoded = AnswerExecutionTrace.capture(raw, "chatgpt-oauth:gpt-6.2-sol", true, 900L).encode();
+        assertNotNull(encoded);
+        assertTrue(encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 8_192);
+        String wire = new String(java.util.Base64.getUrlDecoder().decode(encoded),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse(wire.contains("synthetic-private-"));
+        var decoded = AnswerExecutionTrace.decode(encoded);
+        assertNotNull(decoded);
+        expected.forEach((key, value) -> {
+            Object actual = decoded.facts().get(key);
+            assertNotNull(actual, key);
+            assertEquals(value, actual instanceof Number number ? number.longValue() : actual, key);
+        });
+    }
+
+    @Test
+    void liteRagBypassNeverSkipsCodexWhenVolatileOrFresh() {
+        var naver = org.mockito.Mockito.mock(com.example.lms.service.NaverSearchService.class);
+        var brave = org.mockito.Mockito.mock(com.example.lms.service.web.BraveSearchService.class);
+        var exa = org.mockito.Mockito.mock(com.example.lms.search.provider.ExaWebSearchService.class);
+        var codex = org.mockito.Mockito.mock(com.example.lms.search.provider.CodexWebSearchService.class);
+        var provider = new com.example.lms.search.provider.HybridWebSearchProvider(naver, brave);
+        org.springframework.test.util.ReflectionTestUtils.setField(provider, "exaWebSearchService", exa);
+        org.springframework.test.util.ReflectionTestUtils.setField(provider, "codexWebSearchService", codex);
+        org.springframework.test.util.ReflectionTestUtils.setField(provider, "skipNaverIfBraveSufficient", true);
+        org.mockito.Mockito.when(naver.isEnabled()).thenReturn(true);
+        org.mockito.Mockito.when(brave.isEnabled()).thenReturn(true);
+        var okNaverTrace = new com.example.lms.service.NaverSearchService.SearchTrace();
+        okNaverTrace.outcomeClass = "OK";
+        org.mockito.Mockito.when(naver.searchWithTraceSync(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new com.example.lms.service.NaverSearchService.SearchResult(List.of(), okNaverTrace));
+
+        // Case 1: Volatile/recency query under LITE_RAG + auto + 3 trusted URLs must still invoke Codex.
+        TraceStore.putInternal("web.publicLight", true);
+        TraceStore.putInternal("web.codex.control", "auto");
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String volatileQuery = "오늘 최신 아이폰 17 공식 사양 출시 일정 알려줘";
+        org.mockito.Mockito.when(brave.searchWithMeta(volatileQuery, 3)).thenReturn(
+                com.example.lms.service.web.BraveSearchResult.ok(List.of(
+                        "아이폰 17 제품 소개 요약\nURL: https://www.apple.com/kr/iphone-17-a",
+                        "아이폰 17 공식 사양 안내\nURL: https://support.apple.com/ko-kr/iphone-17-b",
+                        "아이폰 17 뉴스룸 개요\nURL: https://www.apple.com/kr/newsroom/iphone-17-c"
+                ), 0));
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        org.mockito.Mockito.when(codex.deadline()).thenReturn(deadline);
+        var liveAttempt = com.example.lms.search.provider.CodexWebSearchService.Attempt.liveResultForVerification(
+                "오늘 최신 아이폰 17 공식 사양 및 출시 일정 확인 안내\nURL: https://www.apple.com/kr/newsroom/iphone-17-live");
+        org.mockito.Mockito.when(codex.search(
+                org.mockito.ArgumentMatchers.eq(volatileQuery),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.eq(3),
+                org.mockito.ArgumentMatchers.anyLong(),
+                org.mockito.ArgumentMatchers.eq(true)))
+                .thenReturn(liveAttempt);
+
+        var volatileRes = provider.searchWithTrace(volatileQuery, 3);
+        org.mockito.Mockito.verify(codex).search(
+                org.mockito.ArgumentMatchers.eq(volatileQuery),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.eq(3),
+                org.mockito.ArgumentMatchers.anyLong(),
+                org.mockito.ArgumentMatchers.eq(true));
+        assertNotEquals("lite_rag_sufficient_legacy", TraceStore.get("web.codex.skipReason"));
+        assertEquals("VERIFIED_OK", TraceStore.get("chat.subsystem.codexWebState"));
+        assertEquals("FRESH_VERIFIED", TraceStore.get("chat.search.freshnessState"));
+        assertFalse(volatileRes.snippets().isEmpty());
+
+        // Case 2: Stable non-volatile Korean query under LITE_RAG + auto + 3 trusted URLs takes fast-path skip.
+        TraceStore.clear();
+        org.mockito.Mockito.clearInvocations(codex);
+        TraceStore.putInternal("web.publicLight", true);
+        TraceStore.putInternal("web.codex.control", "auto");
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String stableQuery = "자바 가비지 컬렉션 기본 동작 원리 설명";
+        org.mockito.Mockito.when(brave.searchWithMeta(stableQuery, 3)).thenReturn(
+                com.example.lms.service.web.BraveSearchResult.ok(List.of(
+                        "자바 가비지 컬렉션 세대별 메모리 회수 개요\nURL: https://docs.oracle.com/javase/gc-a",
+                        "자바 가비지 컬렉션 루트 도달성 탐색 단계\nURL: https://docs.oracle.com/javase/gc-b",
+                        "자바 가비지 컬렉션 압축과 파편화 방지 원리\nURL: https://openjdk.org/groups/hotspot/gc-c"
+                ), 0));
+
+        var stableRes = provider.searchWithTrace(stableQuery, 3);
+        org.mockito.Mockito.verify(codex, org.mockito.Mockito.never()).search(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.anyLong(),
+                org.mockito.ArgumentMatchers.anyBoolean());
+        assertEquals(Boolean.FALSE, TraceStore.get("web.codex.invoked"));
+        assertEquals("lite_rag_sufficient_legacy", TraceStore.get("web.codex.skipReason"));
+        assertEquals("SKIPPED_BY_POLICY", TraceStore.get("chat.subsystem.codexWebState"));
+        assertEquals("BASELINE_GROUNDED", TraceStore.get("chat.search.freshnessState"));
+        assertEquals(3, stableRes.snippets().size());
+    }
 }

@@ -305,3 +305,44 @@ test('S04: body citation count matches .answer-citation chips and jump stays hid
   assert.equal(emptyJump.hidden, true);
   assert.equal(emptyJump.disabled, true);
 });
+
+test('S05: two valid vector receipts avoid fake 0 counts, unactivated graph preserves unknown, and public=0 respects ready DOM chips', () => {
+  const h = loadUiHarness({ graphStatus: 'ready', sources: [{ source: 'https://example.com', title: 'Doc 1', marker: '1', cited: true }] });
+  const a = h.node('article'); a.className = 'message assistant'; a.dataset.state = 'ready';
+  const body = h.node('div'); body.className = 'chat-answer-body';
+  body.append(Object.assign(h.node('span'), { className: 'answer-citation' }));
+  a.append(body);
+  h.chatWindow.append(a);
+
+  const s = h.projApi.buildMechanismProjection(null, {}, {
+    executionTrace: { facts: { 'rag.dynamic.route': 'DIRECT_ANSWER', 'finalAnswer.publicEvidenceCount': 0 } },
+    vectorRetrievals: [
+      { executionId: '11111111-1111-1111-1111-111111111111', bindingVerified: true, outcome: 'OK', storeAttempts: 1, storeResponses: 1, rawMatchCount: 3, keptCount: 2 },
+      { executionId: '22222222-2222-2222-2222-222222222222', bindingVerified: true, outcome: 'OK', storeAttempts: 1, storeResponses: 1, rawMatchCount: 4, keptCount: 1 },
+    ],
+  });
+  h.pv.restore(a, { mechanismProjection: s }, false);
+  const panel = a.nextElementSibling;
+  const vecBtn = panel.querySelectorAll('.chat-mechanism-node').find((b) => b.dataset.nodeId === 'vector');
+  assert.equal(vecBtn.textContent.includes('후보 0·채택 0'), false);
+  assert.ok(vecBtn.textContent.includes('집계 미관측'));
+
+  const graphBtn = panel.querySelectorAll('.chat-mechanism-node').find((b) => b.dataset.nodeId === 'graph');
+  graphBtn.click();
+  assert.equal(panel.textContent.includes('이 답변에서는 실행되지 않음'), false);
+  assert.ok(panel.textContent.includes('실행 여부 미관측'));
+  assert.ok(panel.textContent.includes('공개 0 · 본문 1'));
+
+  // Excluded graph without subsystemState/start receipt must align summary and inspector
+  const aEx = h.node('article'); aEx.className = 'message assistant'; aEx.dataset.state = 'ready';
+  h.chatWindow.append(aEx);
+  const sEx = h.projApi.buildMechanismProjection(null, {}, {
+    executionTrace: { facts: { 'rag.dynamic.route': 'GRAPH_RAG', 'rag.dynamic.kgReason': 'excluded_by_plan' } },
+  });
+  h.pv.restore(aEx, { mechanismProjection: sEx }, false);
+  const pEx = aEx.nextElementSibling;
+  const gExBtn = pEx.querySelectorAll('.chat-mechanism-node').find((b) => b.dataset.nodeId === 'graph');
+  assert.ok(gExBtn.textContent.includes('계획·요청 제외'));
+  gExBtn.click();
+  assert.ok(pEx.textContent.includes('계획 또는 요청으로 제외됨'));
+});

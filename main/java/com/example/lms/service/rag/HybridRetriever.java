@@ -48,6 +48,7 @@ import com.example.lms.service.rag.rerank.ElementConstraintScorer; //  ???ル㎦
 
 import com.example.lms.service.config.HyperparameterService; // ??NEW
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.infra.resilience.NightmareBreaker;
 import com.example.lms.infra.resilience.NightmareKeys;
 import org.springframework.beans.factory.annotation.Qualifier; // - FIX: ???湲깅룪 ??癲ル슢?꾤땟???????됰쐳??@Qualifier
@@ -619,7 +620,7 @@ public class HybridRetriever implements ContentRetriever {
             // fail-soft
         }
 
-        final LinkedHashSet<Content> mergedContents = UrlCanonicalKey.newContentDedupeSet();
+        final List<Content> mergedContents = new ArrayList<>();
         final boolean applyPrefuseCap = prefuseCap > 0;
         final int maxCandidates = applyPrefuseCap ? Math.max(1, prefuseCap) : Integer.MAX_VALUE;
         final int minNeed = applyPrefuseCap ? Math.max(1, Math.min(topK, maxCandidates)) : topK;
@@ -707,9 +708,8 @@ public class HybridRetriever implements ContentRetriever {
                 List<Content> filteredVectResults = (vectResults == null) ? java.util.Collections.emptyList()
                         : vectResults.stream().filter(this::allowVectorChunk).collect(Collectors.toList());
                 // deduplicate results while preserving order
-                LinkedHashSet<Content> unique = UrlCanonicalKey.newContentDedupeSet();
-                unique.addAll(filteredVectResults);
-                List<Content> deduped = new ArrayList<>(unique);
+                List<Content> deduped = new ArrayList<>();
+                mergeVersionAware(deduped, filteredVectResults, Integer.MAX_VALUE);
                 // rank by cosine similarity.
                 try {
                     deduped.sort((c1, c2) -> {
@@ -755,12 +755,12 @@ public class HybridRetriever implements ContentRetriever {
                 HybridRetrieverTraceSuppressions.traceHybridWebRollup(webResults);
 
                 if (webResults != null && !webResults.isEmpty()) {
-                    addCapped(mergedContents, webResults, maxCandidates);
+                    mergeVersionAware(mergedContents, webResults, maxCandidates);
                 } else {
                     ContentRetriever pine = ragService.asContentRetriever(chosenIndex);
                     List<Content> raw = pine.retrieve(query);
                     if (raw != null) {
-                        addCapped(
+                        mergeVersionAware(
                                 mergedContents,
                                 raw.stream().filter(this::allowVectorChunk).collect(Collectors.toList()),
                                 maxCandidates);
@@ -771,14 +771,14 @@ public class HybridRetriever implements ContentRetriever {
                         && tavilyWebSearchRetriever != null) {
                     com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                     try {
-                        addCapped(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
+                        mergeVersionAware(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
                     } catch (Exception e) {
                         log.debug("[Hybrid] Tavily fallback skipped errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
                     }
                 }
             }
             case AMBIGUOUS -> {
-                addCapped(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
+                mergeVersionAware(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
                     List<Content> webResults = Collections.emptyList();
@@ -793,14 +793,14 @@ public class HybridRetriever implements ContentRetriever {
                         HybridRetrieverTraceSuppressions.trace("web.retrieve", e);
                     }
                     HybridRetrieverTraceSuppressions.traceHybridWebRollup(webResults);
-                    addCapped(mergedContents, webResults, maxCandidates);
+                    mergeVersionAware(mergedContents, webResults, maxCandidates);
                 }
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
                     ContentRetriever pine = ragService.asContentRetriever(chosenIndex);
                     List<Content> raw = pine.retrieve(query);
                     if (raw != null) {
-                        addCapped(
+                        mergeVersionAware(
                                 mergedContents,
                                 raw.stream().filter(this::allowVectorChunk).collect(Collectors.toList()),
                                 maxCandidates);
@@ -810,18 +810,18 @@ public class HybridRetriever implements ContentRetriever {
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates
                         && tavilyWebSearchRetriever != null) {
                     try {
-                        addCapped(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
+                        mergeVersionAware(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
                     } catch (Exception e) {
                         log.debug("[Hybrid] Tavily fallback skipped errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
                     }
                 }
             }
             case COMPLEX -> {
-                addCapped(mergedContents, selfAskRetriever.retrieve(query), maxCandidates);
+                mergeVersionAware(mergedContents, selfAskRetriever.retrieve(query), maxCandidates);
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
                     try {
-                        addCapped(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
+                        mergeVersionAware(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
                     } catch (java.util.concurrent.CancellationException cancelled) {
                         throw cancelled;
                     } catch (RuntimeException e) {
@@ -848,14 +848,14 @@ public class HybridRetriever implements ContentRetriever {
                         HybridRetrieverTraceSuppressions.trace("web.retrieve", e);
                     }
                     HybridRetrieverTraceSuppressions.traceHybridWebRollup(webResults);
-                    addCapped(mergedContents, webResults, maxCandidates);
+                    mergeVersionAware(mergedContents, webResults, maxCandidates);
                 }
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
                     ContentRetriever pine = ragService.asContentRetriever(chosenIndex);
                     List<Content> raw = pine.retrieve(query);
                     if (raw != null) {
-                        addCapped(
+                        mergeVersionAware(
                                 mergedContents,
                                 raw.stream().filter(this::allowVectorChunk).collect(Collectors.toList()),
                                 maxCandidates);
@@ -865,7 +865,7 @@ public class HybridRetriever implements ContentRetriever {
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates
                         && tavilyWebSearchRetriever != null) {
                     try {
-                        addCapped(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
+                        mergeVersionAware(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
                     } catch (Exception e) {
                         log.debug("[Hybrid] Tavily fallback skipped errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
                     }
@@ -2256,6 +2256,115 @@ public class HybridRetriever implements ContentRetriever {
      * - ???살쓴????ш끽維곮???怨뚮옖????+0.20)
      * - ???????????뉖윾?縕???嶺뚮㉡?ｈ????topK ?袁⑸즵???
      */
+    static void mergeVersionAware(List<Content> slots, Collection<Content> incoming, int cap) {
+        if (incoming == null || incoming.isEmpty()) {
+            return;
+        }
+        Set<?> adopted = reconciliationKeys("web.codex.adoptedContentKeys");
+        Set<?> conflicts = reconciliationKeys("web.reconcile.conflictContentKeys");
+        Map<String, List<VersionSlot>> groups = new HashMap<>();
+        for (int i = 0; i < slots.size(); i++) {
+            VersionSlot slot = versionSlot(slots.get(i), i, adopted, conflicts);
+            groups.computeIfAbsent(slot.urlKey(), key -> new ArrayList<>()).add(slot);
+        }
+        for (Content content : incoming) {
+            if (content == null) {
+                continue;
+            }
+            VersionSlot candidate = versionSlot(content, slots.size(), adopted, conflicts);
+            List<VersionSlot> group = groups.computeIfAbsent(candidate.urlKey(), key -> new ArrayList<>());
+            VersionSlot duplicate = group.stream()
+                    .filter(slot -> slot.version().equals(candidate.version())).findFirst().orElse(null);
+            if (duplicate != null) {
+                if (candidate.preference() > duplicate.preference()) {
+                    slots.set(duplicate.index(), content);
+                    group.set(group.indexOf(duplicate), candidate.at(duplicate.index()));
+                }
+                continue;
+            }
+            if (group.isEmpty() || candidate.conflict() || group.stream().anyMatch(VersionSlot::conflict)) {
+                if (slots.size() < cap) {
+                    slots.add(content);
+                    group.add(candidate);
+                }
+                continue;
+            }
+            VersionSlot incumbent = group.get(0);
+            if (candidate.updated() || (candidate.adopted() && !incumbent.adopted() && !incumbent.updated())) {
+                slots.set(incumbent.index(), content);
+                group.set(0, candidate.at(incumbent.index()));
+            }
+        }
+    }
+
+    private record VersionSlot(String urlKey, String version, int index, boolean updated, boolean conflict,
+                               boolean adopted, int preference) {
+        VersionSlot at(int newIndex) {
+            return new VersionSlot(urlKey, version, newIndex, updated, conflict, adopted, preference);
+        }
+    }
+
+    private static VersionSlot versionSlot(Content content, int index, Set<?> adoptedKeys, Set<?> conflictKeys) {
+        TextSegment segment = content.textSegment();
+        Map<String, Object> metadata = segment == null || segment.metadata() == null
+                ? Map.of() : segment.metadata().toMap();
+        String text = segment == null ? content.toString() : segment.text();
+        String key = UrlCanonicalKey.ofContent(content);
+        if (!key.startsWith("url:")) {
+            String extracted = UrlCanonicalKey.of(HybridRetrieverSupport.extractUrl(text));
+            if (!extracted.startsWith("url:")) {
+                return new VersionSlot(key, "", index, false, false, false, 0);
+            }
+            key = extracted;
+        }
+        String version = metadataVersion(metadata.get("contentVersion"));
+        if (version == null) {
+            version = metadataVersion(metadata.get("sourceRevision"));
+        }
+        if (version == null) {
+            version = SameUrlEvidenceReconciler.contentVersionHash(text);
+        }
+        String contentKey = key + "#" + version;
+        boolean updated = "true".equals(metadata.get("sameUrlUpdated"));
+        boolean conflict = "true".equals(metadata.get("sameUrlConflict")) || conflictKeys.contains(contentKey);
+        boolean adopted = adoptedKeys.contains(contentKey);
+        Object provider = metadata.get("provider");
+        boolean codex = "codex_auth".equals(provider) || "codex".equals(provider);
+        int preference = (conflict ? 8 : 0) + (updated ? 4 : 0) + (codex ? 2 : 0)
+                + (adopted ? 1 : 0);
+        return new VersionSlot(key, version, index, updated, conflict, adopted,
+                preference * 1024 + Math.min(1023, metadata.size()));
+    }
+
+    private void restoreRelatednessCandidates(Map<String, Content> uniq, List<Content> dropped,
+                                               String dedupeKey) {
+        for (Content c : dropped) {
+            String key;
+            if (dedupeKey != null && !dedupeKey.isBlank()) {
+                key = buildDedupeKey(dedupeKey, c);
+            } else if (c.textSegment() != null) {
+                key = c.textSegment().text();
+            } else {
+                key = null;
+            }
+            if (key == null || key.isBlank()) {
+                continue;
+            }
+            uniq.putIfAbsent(key, c);
+            if (uniq.size() >= topK) {
+                break;
+            }
+        }
+    }
+
+    private static String metadataVersion(Object value) {
+        return value instanceof String version && !version.isBlank() ? version : null;
+    }
+
+    private static Set<?> reconciliationKeys(String key) {
+        return TraceStore.get(key) instanceof Set<?> values ? values : Set.of();
+    }
+
     private List<Content> finalizeResults(List<Content> raw,
             String dedupeKey,
             List<String> officialDomains,
@@ -2266,6 +2375,8 @@ public class HybridRetriever implements ContentRetriever {
 
         // 1) 濚욌꼬?댄꺇????癰귙끋源?+ ?????굿????ш낄援??
         Map<String, Content> uniq = new LinkedHashMap<>();
+        boolean urlDedupe = "url".equals(dedupeKey);
+        List<Content> urlCandidates = new ArrayList<>();
         List<Content> dropped = new ArrayList<>(); // ????곕럢?????뽮덫???怨뚮옖????
         for (Content c : raw) {
             if (c == null)
@@ -2289,45 +2400,33 @@ public class HybridRetriever implements ContentRetriever {
                 continue;
             }
 
-            String key;
-            switch (dedupeKey) {
-                case "url" -> key = Optional.ofNullable(HybridRetrieverSupport.extractUrl(text)).orElse(text);
-                case "hash" -> key = Integer.toHexString(text.hashCode());
-                default -> key = text; // "text"
+            if (urlDedupe) {
+                urlCandidates.add(c);
+            } else {
+                String key = "hash".equals(dedupeKey) ? Integer.toHexString(text.hashCode()) : text;
+                uniq.putIfAbsent(key, c);
             }
-            uniq.putIfAbsent(key, c);
         }
         // Compatibility safety net: restore only under an explicit operator policy.
-        if (uniq.isEmpty() && !dropped.isEmpty() && relatednessFilterFailSoft) {
+        List<Content> candidates = new ArrayList<>(uniq.values());
+        mergeVersionAware(candidates, urlCandidates, Integer.MAX_VALUE);
+        if (candidates.isEmpty() && !dropped.isEmpty() && relatednessFilterFailSoft) {
             log.warn("[Hybrid] 癲ル슢?꾤땟????濡ろ떟????濡ろ뜏????뽰씀? minRelatedness({}) 雅?퍔瑗띰㎖?뱁맪???⑥????ш낄援?轅곗땡??녠텤嶺? Safety Net ?袁⑸즵獒뺣끆???筌뚯슦肉????ㅼ굣筌?{}???怨뚮옖甕걔?? queryHash12={} queryLength={}",
                     minRelatedness, Math.min(topK, dropped.size()),
                     SafeRedactor.hash12(queryText), queryText == null ? 0 : queryText.length());
-            for (Content c : dropped) {
-                String key;
-                if (dedupeKey != null && !dedupeKey.isBlank()) {
-                    key = buildDedupeKey(dedupeKey, c);
-                } else if (c.textSegment() != null) {
-                    key = c.textSegment().text();
-                } else {
-                    key = null;
-                }
-                if (key == null || key.isBlank()) {
-                    continue;
-                }
-                uniq.putIfAbsent(key, c);
-                if (uniq.size() >= topK) {
-                    break;
-                }
+            if (urlDedupe) {
+                mergeVersionAware(candidates, dropped, Math.max(1, topK));
+            } else {
+                restoreRelatednessCandidates(uniq, dropped, dedupeKey);
+                candidates.addAll(uniq.values());
             }
             TraceStore.put("retrieval.integrity.relatednessFailSoft", true);
-            TraceStore.put("retrieval.integrity.relatednessRestoredCount", uniq.size());
-        } else if (uniq.isEmpty() && !dropped.isEmpty()) {
+            TraceStore.put("retrieval.integrity.relatednessRestoredCount", candidates.size());
+        } else if (candidates.isEmpty() && !dropped.isEmpty()) {
             TraceStore.put("retrieval.integrity.relatednessRejectedCount", dropped.size());
             TraceStore.put("retrieval.integrity.emptyReason", "relatedness_filtered_empty");
         }
 
-        // 2) ?濡ろ뜑???1癲???雅?(???⑤챶?뺧┼?candidates ??숆강筌???????
-        List<Content> candidates = new ArrayList<>(uniq.values());
         List<Content> firstPass = (lightWeightRanker != null)
                 ? lightWeightRanker.rank(
                         candidates,

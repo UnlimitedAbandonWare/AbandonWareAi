@@ -15,6 +15,11 @@ STAGE ladder (per file):
   DEVICE_CONFIRMED  SERVED + >=1 event for --session in the events file
                     (logs/debug-events.ndjson by default)
 
+RAG server-affecting rows use the five reflection stages. Give
+--reflection-evidence a verifier JSON receipt to prove the current source
+is reflected, or --build-and-test-passed / --reflection-pending to record
+the corresponding earlier state.
+
 --session <id> also prints session-vs-global error counts from the events
 file; no matching events -> GLOBAL_ONLY(기기 귀속 불가) so a global count is
 never presented as belonging to a device session.
@@ -186,6 +191,21 @@ def compute_stage(row):
             return "PREPARED", "isolated copy only (source sha differs)"
         else:
             ev.append("prepared==source")
+    from rag_reflection_verifier import reflection_decision, server_affecting_paths
+
+    path = row.get("path")
+    affected = row.get("serverAffecting")
+    if affected is True or (affected is None and path and server_affecting_paths([path])):
+        proof = row.get("reflectionEvidence")
+        if path and isinstance(proof, dict) and row.get("reflectionPostimages") is None:
+            images = proof.get("sourcePostimages")
+            if not isinstance(images, dict) or path.replace("\\", "/") not in images:
+                proof = {}
+        stage, reason = reflection_decision(
+            proof, postimages=row.get("reflectionPostimages"),
+            target=row.get("reflectionTarget"), built=row.get("buildAndTestPassed") is True,
+            pending=row.get("reflectionPending") is True)
+        return stage, reason or "fingerprint-and-feature-verified"
     stage = "SOURCE_APPLIED"
     if row.get("url"):
         st, served = row.get("fetched", (None, None))
@@ -237,9 +257,16 @@ def main(argv=None):
     ap.add_argument("--jvm-start-ms", type=int, default=None)
     ap.add_argument("--session", default=None)
     ap.add_argument("--events", default=str(ROOT / "logs" / "debug-events.ndjson"))
+    ap.add_argument("--reflection-evidence", type=Path, help="JSON receipt from rag_reflection_verifier")
+    ap.add_argument("--reflection-target", choices=("main", "dev"), default="main")
+    ap.add_argument("--build-and-test-passed", action="store_true")
+    ap.add_argument("--reflection-pending", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
+    from rag_reflection_verifier import inspect_sources, read_receipt, server_affecting_paths
+
+    proof = read_receipt(args.reflection_evidence.absolute()) if args.reflection_evidence else None
     events = load_events(args.events) if args.session else []
     stats = session_stats(events, args.session) if args.session else None
 
@@ -262,13 +289,21 @@ def main(argv=None):
                 rel = src.relative_to(ROOT).as_posix()
             except ValueError:
                 rel = f.replace("\\", "/")
-            url = url_for(rel, args.base)
+            affected = bool(server_affecting_paths([rel]))
+            row["serverAffecting"] = affected
+            if affected:
+                images, _, failed = inspect_sources(ROOT, [rel]) if proof else ({}, None, False)
+                row.update(reflectionEvidence={} if failed else proof,
+                           reflectionPostimages=images, reflectionTarget=args.reflection_target,
+                           buildAndTestPassed=args.build_and_test_passed,
+                           reflectionPending=args.reflection_pending)
+            url = None if affected else url_for(rel, args.base)
             row["url"] = url
             if url and not args.no_fetch:
                 row["fetched"] = fetch_sha(url)
             elif url:
                 row["fetched"] = (None, None)
-            else:
+            elif not affected:
                 if jvm_ms is None and args.jvm_port:
                     jvm_ms = jvm_start_ms(args.jvm_port)
                 row["jvmStartMs"] = jvm_ms
@@ -279,6 +314,8 @@ def main(argv=None):
                     stats["sessionEvents"] and (ts is None or row["mtimeMs"] is None
                                                 or ts >= row["mtimeMs"]))
         row["stage"], row["evidence"] = compute_stage(row)
+        row.pop("reflectionEvidence", None)
+        row.pop("reflectionPostimages", None)
         rows.append(row)
 
     out = {"schemaVersion": SCHEMA, "files": rows, "sessionStats": stats}

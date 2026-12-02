@@ -12,7 +12,11 @@ param(
     [switch]$DryRun,
     [switch]$NoSmoke,
     [switch]$Json,
-    [switch]$SkipBuildIfFresh
+    [switch]$SkipBuildIfFresh,
+    [switch]$ManualStopGuard,
+    [switch]$UseBridge,
+    [switch]$Force,
+    [ValidateSet('user','agent','bat','orchestrator')][string]$Caller
 )
 
 $script:PrlRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -188,6 +192,72 @@ function Save-PrlResult {
     } catch { }
 }
 
+function Test-PrlManualStop {
+    $paths = @('var\rag-launcher\manual-stop.json', 'var\post-boot-restart-guard\state.json')
+    foreach ($relative in $paths) {
+        $path = Join-Path $script:PrlRoot $relative
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try {
+            $state = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop |
+                ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $state) { return $true }
+            if ($relative -eq $paths[0] -and $state.active -is [bool] -and $state.active) { return $true }
+            if ($relative -eq $paths[1]) {
+                $service = $state.services.'rag-backend-18180'
+                if ($service.status -eq 'HOLD_MANUAL_STOP' -or $service.manualStop) { return $true }
+            }
+        } catch { return $true }
+    }
+    return $false
+}
+
+function Set-PrlManualStopResult($Result) {
+    $Result.action = 'NOOP'
+    $Result.ok = $true
+    $Result.reason = 'MANUAL_STOP_ACTIVE'
+    $Result.exitCode = 0
+    $Result.steps += [pscustomobject]@{ name='manual-stop'; status='skipped'; reason=$Result.reason }
+}
+
+function Invoke-PrlBridge([string]$Caller, [switch]$Force) {
+    $command = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $command) { return @{action='BLOCKED'; reason='bridge-python-unavailable'} }
+    $arguments = @('-B', (Join-Path $PSScriptRoot 'rag_bat_controller_bridge.py'), 'restart',
+        '--target', 'main', '--caller', $Caller, '--reason', 'port-aware-reload', '--json')
+    if ($Force) { $arguments += '--force-override-manual-stop' }
+    $output = & $command.Source @arguments 2>$null
+    $code = $LASTEXITCODE
+    $receipt = ($output -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+    if ($receipt.schema -ne 'awx.rag_bat_bridge.v1') {
+        return @{action='BLOCKED'; reason='bridge-invalid-receipt'}
+    }
+    $action = if ($code -eq 0 -and $receipt.ok) { 'RESTARTED' }
+              elseif ($receipt.decision -eq 'MANUAL_STOP_ACTIVE') { 'MANUAL_STOP_ACTIVE' }
+              elseif ($receipt.decision -in @('RESTART_IN_PROGRESS','LOCK_BUSY')) { 'DEFERRED' }
+              else { 'BLOCKED' }
+    return @{action=$action; reason=$receipt.decision; buildFingerprint=$receipt.buildFingerprint
+             rollbackApplied=$receipt.rollbackApplied; manualStopActive=$receipt.manualStopActive}
+}
+
+function Write-PrlLifecycleAudit($Result) {
+    if ($Result.dryRun) { return }
+    try {
+        $command = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $command) { return }
+        $reasonCode = if ($Result.reason -match '^[\w-]{1,80}$') { $Result.reason } else { $Result.action }
+        $argsList = @('-B', (Join-Path $PSScriptRoot 'bat_run_ledger.py'), 'append', '--bat',
+            'port_aware_reload.ps1', '--lifecycle-mode', 'port-aware-reload', '--reason-code',
+            $reasonCode, '--exit', [string]$Result.exitCode,
+            '--manual-stop-active', [string][int][bool](Test-PrlManualStop))
+        $bridge = $Result.laneResults | Where-Object { $null -ne $_.rollbackApplied } | Select-Object -First 1
+        if ($null -ne $bridge) {
+            $argsList += @('--rollback-applied', [string][int][bool]$bridge.rollbackApplied)
+            if ($bridge.buildFingerprint) { $argsList += @('--build-fingerprint', $bridge.buildFingerprint) }
+        }
+        & $command.Source @argsList 2>$null | Out-Null
+    } catch { }
+}
+
 function Invoke-PortAwareReload {
     [CmdletBinding()]
     param(
@@ -199,7 +269,11 @@ function Invoke-PortAwareReload {
         [switch]$NoSmoke,
         $HelperSpec,
         [string]$PendingDir,
-        [switch]$SkipBuildIfFresh
+        [switch]$SkipBuildIfFresh,
+        [switch]$ManualStopGuard,
+        [switch]$UseBridge,
+        [switch]$Force,
+        [ValidateSet('user','agent','bat','orchestrator')][string]$Caller
     )
     $result = [pscustomobject]@{
         schema='awx.port-reload-result.v1'
@@ -298,6 +372,21 @@ function Invoke-PortAwareReload {
     }
 
     # step 7: SPRING
+    if (-not $Caller) {
+        $Caller = switch ($env:AWX_CALLER) {
+            'user' { 'user' }
+            'bat' { 'user' }
+            'orchestrator' { 'orchestrator' }
+            default { 'agent' }
+        }
+    } elseif ($Caller -eq 'bat') { $Caller = 'user' }
+    $protectMain = $result.restartServiceIds -contains 'meta-display-spring'
+    $guardMain = $protectMain -and -not $Force -and ($ManualStopGuard -or $Caller -ne 'user')
+    if ($guardMain -and (Test-PrlManualStop)) {
+        Set-PrlManualStopResult $result
+        Save-PrlResult $result
+        return $result
+    }
     if (Test-PrlDevWatchActive) {
         $result.action = 'NOOP'; $result.ok = $true; $result.reason = 'devwatch-active'; $result.exitCode = 0
         $result.steps += [pscustomobject]@{ name='devwatch'; status='ok'; reason='devwatch-active' }
@@ -375,15 +464,38 @@ function Invoke-PortAwareReload {
                     $result.action = 'FAILED'; $result.reason = ('no-lane-for-service:' + ($noLane -join ',')); $result.exitCode = 4
                     $result.steps += [pscustomobject]@{ name='lane'; status='failed'; reason=$result.reason }
                 } else {
-                    $laneFail = $null; $laneDefer = $null
+                    $laneFail = $null; $laneDefer = $null; $manualStopSkipped = $false
                     foreach ($fn in $laneFns) {
                         $lr = $null
-                        try { $lr = & $fn -Impact $impact -DryRun:$false } catch {
+                        $isMain = $fn -eq 'Invoke-MetaDisplayLane'
+                        if ($isMain -and $guardMain -and (Test-PrlManualStop)) {
+                            $manualStopSkipped = $true
+                            continue
+                        }
+                        $savedCaller = $env:AWX_CALLER
+                        $savedOverride = $env:AWX_RAG_FORCE_OVERRIDE_MANUAL_STOP
+                        try {
+                            if ($isMain -and $UseBridge) {
+                                $lr = Invoke-PrlBridge -Caller $Caller -Force:$Force
+                            } else {
+                                if ($isMain) {
+                                    $env:AWX_CALLER = $Caller
+                                    $env:AWX_RAG_FORCE_OVERRIDE_MANUAL_STOP = if ($Force) { '1' } else { $null }
+                                }
+                                $lr = & $fn -Impact $impact -DryRun:$false
+                            }
+                        } catch {
                             $lr = [pscustomobject]@{ lane=$fn; action='BLOCKED'; reason=('lane-exception:' + $_.Exception.Message); ports=@(); health=$null; evidence=@() }
+                        } finally {
+                            if ($isMain -and -not $UseBridge) {
+                                $env:AWX_CALLER = $savedCaller
+                                $env:AWX_RAG_FORCE_OVERRIDE_MANUAL_STOP = $savedOverride
+                            }
                         }
                         $result.laneResults += $lr
                         $act = [string](Get-PrlProp $lr 'action')
-                        if ($act -eq 'DEFERRED' -and $null -eq $laneDefer) { $laneDefer = $lr }
+                        if ($act -eq 'MANUAL_STOP_ACTIVE') { $manualStopSkipped = $true }
+                        elseif ($act -eq 'DEFERRED' -and $null -eq $laneDefer) { $laneDefer = $lr }
                         elseif ($act -ne 'RESTARTED' -and $act -ne 'NOOP' -and $act -ne 'DEFERRED' -and $null -eq $laneFail) { $laneFail = $lr }
                         $result.steps += [pscustomobject]@{ name=('lane:' + $fn); status=$act; reason=[string](Get-PrlProp $lr 'reason') }
                     }
@@ -391,6 +503,8 @@ function Invoke-PortAwareReload {
                         $result.action = 'DEFERRED'; $result.reason = [string](Get-PrlProp $laneDefer 'reason'); $result.exitCode = 2
                     } elseif ($null -ne $laneFail) {
                         $result.action = 'FAILED'; $result.reason = [string](Get-PrlProp $laneFail 'reason'); $result.exitCode = 4
+                    } elseif ($manualStopSkipped) {
+                        Set-PrlManualStopResult $result
                     } else {
                         $verify = $null
                         try { $verify = Invoke-PostReloadVerify -Tier 'SPRING' -ServiceIds $result.restartServiceIds -DryRun:$false } catch {
@@ -424,7 +538,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         $hp = Join-Path $script:PrlHelperDir ([string]$h.file)
         if (Test-Path -LiteralPath $hp) { . $hp }
     }
-    $res = Invoke-PortAwareReload -Paths $Paths -FromPending:$FromPending -Owner $Owner -Reason $Reason -DryRun:$DryRun -NoSmoke:$NoSmoke -SkipBuildIfFresh:$SkipBuildIfFresh
+    $request = @{
+        Paths=$Paths; FromPending=$FromPending; Owner=$Owner; Reason=$Reason; DryRun=$DryRun
+        NoSmoke=$NoSmoke; SkipBuildIfFresh=$SkipBuildIfFresh; ManualStopGuard=$ManualStopGuard
+        UseBridge=$UseBridge; Force=$Force
+    }
+    if ($Caller) { $request.Caller = $Caller }
+    $res = Invoke-PortAwareReload @request
+    Write-PrlLifecycleAudit $res
     if ($Json) {
         Write-Output ($res | ConvertTo-Json -Depth 10 -Compress)
     } else {

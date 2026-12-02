@@ -277,3 +277,21 @@ test('S03: rejects impossible compression after>before and impossible fusion inp
   assert.equal(proj.memoryCompression, null);
   assert.equal(proj.documentCompression, null);
 });
+
+test('S05: rejects free-form untrusted reason and countScope strings via token allowlist', () => {
+  const { projectionApi } = loadTraceHarness();
+  const proj = projectionApi.buildMechanismProjection(null, {}, {
+    planStages: [
+      { stage: 'analyze.selfAsk', status: 'declared', reason: 'valid_reason_1' },
+      { stage: 'retrieve.dynamicChain', status: 'enabled', reason: '<script>unsafe prompt text</script>' },
+    ],
+    executionTrace: {
+      searches: [
+        { provider: 'brave', outcome: 'OK', returnedCount: 1, afterFilterCount: 1, clientAttemptObserved: true, providerReceiptObserved: true, countScope: 'unsafe raw snippet here' },
+      ],
+    },
+  });
+  assert.equal(proj.planStages[0].reason, 'valid_reason_1');
+  assert.equal(proj.planStages[1].reason, null);
+  assert.equal(proj.lanes.web.rows[0].countScope, null);
+});

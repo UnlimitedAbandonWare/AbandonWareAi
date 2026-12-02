@@ -57,6 +57,8 @@ STATUS_IDENTITY_UNVERIFIED = "identity_unverified"
 STATUS_ON_DEMAND_INACTIVE = "on_demand_inactive"
 STATUS_ON_TASK_INACTIVE = "on_task_inactive"
 STATUS_PROBE_ERROR = "probe_error"
+STATUS_HOLD_MANUAL_STOP = "HOLD_MANUAL_STOP"
+STATUS_HOLD_FATAL = "HOLD_FATAL"
 
 FAILURE_STATUSES = {
     STATUS_FOREIGN,
@@ -67,8 +69,19 @@ FAILURE_STATUSES = {
     STATUS_HTTP_ERROR,
     STATUS_IDENTITY_UNVERIFIED,
     STATUS_PROBE_ERROR,
+    STATUS_HOLD_FATAL,
 }
-INACTIVE_STATUSES = {STATUS_ON_DEMAND_INACTIVE, STATUS_ON_TASK_INACTIVE}
+INACTIVE_STATUSES = {STATUS_ON_DEMAND_INACTIVE, STATUS_ON_TASK_INACTIVE, STATUS_HOLD_MANUAL_STOP}
+
+OAUTH_KEEPALIVE_RECEIPT = REPO_ROOT / "var" / "chatgpt-oauth-keepalive.json"
+OAUTH_RECEIPT_FRESH_SECONDS = 8 * 3600
+RESTART_GUARD_RECOVERY_STATE = REPO_ROOT / "var" / "post-boot-recovery" / "restart-guard-state.json"
+RESTART_GUARD_HUB_STATE = REPO_ROOT / "var" / "post-boot-restart-guard" / "state.json"
+RESTART_GUARD_STATE_PATHS = (RESTART_GUARD_RECOVERY_STATE, RESTART_GUARD_HUB_STATE)
+DEVIN_DISPATCH_LAST_WATCH = Path(r"C:\Users\nninn\grokbot-tools\devin-dispatch\last-watch.json")
+DEVIN_SUB_TICK_RUNTIME = Path(r"C:\Users\nninn\grokbot-tools\devin-sub\tick-runtime.json")
+DEVIN_DISPATCH_TASK_NAMES = ("DevinDispatchWatch", "DevinSubTick")
+DEVIN_DISPATCH_WATCH_FRESH_SECONDS = 15 * 60
 
 _SECRET_RE = re.compile(
     r"(?i)(api[_-]?key|token|secret|password|bearer\s+)[:=\s]*([A-Za-z0-9_\-\.]{8,})"
@@ -674,6 +687,74 @@ class SystemProbe:
                 "elapsedMs": int((time.monotonic() - started) * 1000),
             }
 
+    def file_info(self, path: str | Path) -> dict[str, Any]:
+        candidate = Path(path)
+        result: dict[str, Any] = {"path": str(candidate), "exists": False, "json": None, "error": None}
+        try:
+            stat = candidate.stat()
+        except FileNotFoundError:
+            return result
+        except OSError as exc:
+            result["error"] = "stat-" + type(exc).__name__
+            return result
+        if not candidate.is_file():
+            result["error"] = "not-a-file"
+            return result
+        result.update({
+            "exists": True,
+            "mtimeEpoch": float(stat.st_mtime),
+            "mtime": iso_utc(stat.st_mtime),
+            "sizeBytes": int(stat.st_size),
+        })
+        try:
+            with candidate.open("rb") as stream:
+                raw = stream.read(256 * 1024 + 1)
+            if len(raw) > 256 * 1024:
+                result["error"] = "json-oversized"
+                return result
+            result["json"] = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            result["error"] = "json-" + type(exc).__name__
+        return result
+
+    def scheduled_task(self, name: str) -> dict[str, Any]:
+        if os.name != "nt":
+            return {"exists": False, "error": "scheduled-task-unsupported-os"}
+        safe_name = str(name).replace("'", "''")
+        command = (
+            f"$t=Get-ScheduledTask -TaskName '{safe_name}' -ErrorAction SilentlyContinue; "
+            "if($null -eq $t){[pscustomobject]@{exists=$false} | ConvertTo-Json -Compress}else{"
+            "$i=$t | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue; "
+            "$lr=$null; if($i -and $i.LastRunTime -and $i.LastRunTime.Year -gt 2000){$lr=$i.LastRunTime.ToUniversalTime().ToString('o')}; "
+            "$nr=$null; if($i -and $i.NextRunTime -and $i.NextRunTime.Year -gt 2000){$nr=$i.NextRunTime.ToUniversalTime().ToString('o')}; "
+            "$enabled=$true; if($null -ne $t.Settings){$enabled=[bool]$t.Settings.Enabled}; "
+            "[pscustomobject]@{exists=$true;state=[string]$t.State;enabled=$enabled;lastResult=$i.LastTaskResult;lastRunTime=$lr;nextRunTime=$nr} | ConvertTo-Json -Compress}"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            completed = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6,
+                creationflags=creationflags,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"exists": False, "error": "scheduled-task-" + type(exc).__name__}
+        if completed.returncode != 0 or not completed.stdout.strip():
+            return {"exists": False, "error": "scheduled-task-query-failed"}
+        try:
+            payload = json.loads(completed.stdout)
+        except ValueError:
+            return {"exists": False, "error": "scheduled-task-json-invalid"}
+        if not isinstance(payload, dict):
+            return {"exists": False, "error": "scheduled-task-json-shape"}
+        payload["taskName"] = str(name)
+        return payload
+
     def http(self, url: str, timeout: float) -> dict[str, Any]:
         request = urllib.request.Request(url, headers={"User-Agent": "post-boot-health/1.0"})
         started = time.monotonic()
@@ -866,6 +947,374 @@ def parse_receipt_time(value: Any) -> float | None:
         return None
 
 
+def parse_state_time(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value else None
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    kst = re.match(
+        r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,7}))?\s+KST$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if kst:
+        fraction = (kst.group(3) or "0")[:6].ljust(6, "0")
+        try:
+            return dt.datetime.fromisoformat(
+                f"{kst.group(1)}T{kst.group(2)}.{fraction}+09:00"
+            ).timestamp()
+        except ValueError:
+            return None
+    return parse_receipt_time(text)
+
+
+def probe_file_info(probe: SystemProbe, path: str | Path) -> dict[str, Any]:
+    getter = getattr(probe, "file_info", None)
+    if not callable(getter):
+        return {"path": str(path), "exists": False, "json": None, "error": "file-info-unavailable"}
+    try:
+        info = getter(path)
+    except Exception as exc:
+        return {"path": str(path), "exists": False, "json": None, "error": "file-info-" + type(exc).__name__}
+    if not isinstance(info, Mapping):
+        return {"path": str(path), "exists": False, "json": None, "error": "file-info-invalid"}
+    result = dict(info)
+    result.setdefault("path", str(path))
+    result.setdefault("exists", False)
+    result.setdefault("json", None)
+    result.setdefault("error", None)
+    return result
+
+
+def file_age_seconds(info: Mapping[str, Any], now: float) -> float | None:
+    stamp = info.get("mtimeEpoch")
+    try:
+        if stamp:
+            return float(now) - float(stamp)
+    except (TypeError, ValueError):
+        pass
+    parsed = parse_state_time(info.get("mtime"))
+    return float(now) - parsed if parsed else None
+
+
+def fresh_enough(age_seconds: float | None, limit_seconds: float) -> bool:
+    return age_seconds is not None and -300.0 <= age_seconds <= float(limit_seconds)
+
+
+def assess_oauth_receipt(probe: SystemProbe, now: float) -> dict[str, Any]:
+    info = probe_file_info(probe, OAUTH_KEEPALIVE_RECEIPT)
+    data = info.get("json") if isinstance(info.get("json"), Mapping) else {}
+    at_value = None
+    for key in ("atUtc", "updatedAtUtc", "createdAtUtc", "timestampUtc", "timeUtc"):
+        if data.get(key):
+            at_value = data.get(key)
+            break
+    at_epoch = parse_state_time(at_value)
+    age = float(now) - at_epoch if at_epoch else None
+    fresh = fresh_enough(age, OAUTH_RECEIPT_FRESH_SECONDS)
+    status = data.get("status")
+    return {
+        "path": str(OAUTH_KEEPALIVE_RECEIPT),
+        "present": bool(info.get("exists")),
+        "status": status,
+        "atUtc": at_value,
+        "ageSeconds": int(round(age)) if age is not None else None,
+        "fresh": fresh,
+        "healthy": bool(fresh and status == "healthy"),
+        "healthySource": None,
+        "error": info.get("error"),
+    }
+
+
+SERVICE_GUARD_ALIASES = {
+    "spring-main": ("rag-backend-18180", "spring-main"),
+    "caddy-gateway": ("caddy-https-443", "caddy-gateway"),
+    "ollama-embed-11435": ("ollama-embed-11435",),
+    "oauth-keepalive": ("chatgpt-oauth-keepalive", "oauth-keepalive"),
+    "spring-dev": ("spring-dev",),
+    "devin-dispatch-watch": ("devin-dispatcher", "devin-dispatch-watch"),
+    "grok-telegram-bridge": ("grok-telegram-bridge",),
+    "memhub": ("MemHub", "memhub"),
+    "memhub-waverunner": ("MemHubWaveRunner", "memhub-waverunner"),
+    "rationale-hub": ("GrokBot-RationaleHub", "rationale-hub"),
+}
+
+
+def _compact_state_text(value: Any) -> str | None:
+    text = compact_command(str(value or ""), 160)
+    return text or None
+
+
+def restart_guard_hold(spec: ServiceSpec, probe: SystemProbe) -> dict[str, Any] | None:
+    aliases = []
+    for name in (spec.key, *SERVICE_GUARD_ALIASES.get(spec.key, ())):
+        if name not in aliases:
+            aliases.append(name)
+    for path in RESTART_GUARD_STATE_PATHS:
+        info = probe_file_info(probe, path)
+        data = info.get("json")
+        if not isinstance(data, Mapping):
+            continue
+        services = data.get("services")
+        if not isinstance(services, Mapping):
+            continue
+        for service_name in aliases:
+            row = services.get(service_name)
+            if not isinstance(row, Mapping):
+                continue
+            hold = row.get("hold") if isinstance(row.get("hold"), Mapping) else {}
+            restart = row.get("restart") if isinstance(row.get("restart"), Mapping) else {}
+            candidates = [row.get("status"), hold.get("state"), restart.get("status")]
+            if hold.get("fatal") is True:
+                candidates.append(STATUS_HOLD_FATAL)
+            state = None
+            for candidate in candidates:
+                text = str(candidate or "").strip().upper()
+                if text in {STATUS_HOLD_MANUAL_STOP, STATUS_HOLD_FATAL}:
+                    state = text
+                    break
+            if not state:
+                continue
+            reason = hold.get("reason") or hold.get("cause") or restart.get("reason") or row.get("statusReason")
+            return {
+                "state": state,
+                "source": "restart-guard-state.json",
+                "path": str(path),
+                "service": service_name,
+                "reason": _compact_state_text(reason),
+                "updatedAt": row.get("updatedAtUtc") or hold.get("latchedAtUtc") or hold.get("atUtc"),
+            }
+    return None
+
+
+def bridge_store_root() -> Path:
+    configured = os.environ.get("GROK_TELEGRAM_STORE_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "GrokTelegramBridge"
+    return Path.home() / "AppData" / "Local" / "GrokTelegramBridge"
+
+
+def bridge_run_dir() -> Path:
+    return bridge_store_root() / "run"
+
+
+def bridge_hold_evidence(probe: SystemProbe) -> dict[str, Any] | None:
+    run_dir = bridge_run_dir()
+    fatal_reasons = {"http_401", "http_403", "http_429", "poll_conflict", "auth_401", "forbidden_403", "rate_limit_429"}
+    hold_path = run_dir / "bridge-hold.json"
+    hold_info = probe_file_info(probe, hold_path)
+    hold_data = hold_info.get("json") if isinstance(hold_info.get("json"), Mapping) else {}
+    if hold_info.get("exists") and hold_data:
+        reason = str(hold_data.get("reason") or "")
+        kind = str(hold_data.get("kind") or "")
+        reason_key = reason.strip().lower()
+        kind_key = kind.strip().lower()
+        if kind_key in {"fatal", "hold_fatal"} or reason_key in fatal_reasons:
+            return {
+                "state": STATUS_HOLD_FATAL,
+                "source": "bridge-hold.json",
+                "path": str(hold_path),
+                "reason": _compact_state_text(reason or kind),
+                "updatedAt": hold_data.get("utc") or hold_data.get("atUtc"),
+            }
+        if "manual" in reason_key or "manual" in kind_key:
+            return {
+                "state": STATUS_HOLD_MANUAL_STOP,
+                "source": "bridge-hold.json",
+                "path": str(hold_path),
+                "reason": _compact_state_text(reason or kind),
+                "updatedAt": hold_data.get("utc") or hold_data.get("atUtc"),
+            }
+    for name in ("recovery-disabled.json", "recovery-disabled.json.pending"):
+        path = run_dir / name
+        info = probe_file_info(probe, path)
+        data = info.get("json") if isinstance(info.get("json"), Mapping) else {}
+        if not info.get("exists") or not data:
+            continue
+        reason = str(data.get("reason") or "")
+        if "manual" in reason.lower():
+            return {
+                "state": STATUS_HOLD_MANUAL_STOP,
+                "source": name,
+                "path": str(path),
+                "reason": _compact_state_text(reason),
+                "updatedAt": data.get("utc") or data.get("atUtc"),
+            }
+    return None
+
+
+def service_hold_evidence(spec: ServiceSpec, probe: SystemProbe) -> dict[str, Any] | None:
+    rows = []
+    if spec.key == "grok-telegram-bridge":
+        bridge = bridge_hold_evidence(probe)
+        if bridge:
+            rows.append(bridge)
+    guard = restart_guard_hold(spec, probe)
+    if guard:
+        rows.append(guard)
+    for row in rows:
+        if row.get("state") == STATUS_HOLD_FATAL:
+            return row
+    return rows[0] if rows else None
+
+
+def assess_devin_dispatch_orchestration(probe: SystemProbe, context: Mapping[str, Any]) -> dict[str, Any]:
+    now = float(context["now"])
+    positive_sources: list[str] = []
+
+    last_info = probe_file_info(probe, DEVIN_DISPATCH_LAST_WATCH)
+    last_age = file_age_seconds(last_info, now)
+    last_json_ok = isinstance(last_info.get("json"), Mapping) and not last_info.get("error")
+    last_fresh = bool(last_info.get("exists") and last_json_ok and fresh_enough(last_age, DEVIN_DISPATCH_WATCH_FRESH_SECONDS))
+    if last_fresh:
+        positive_sources.append("last-watch-json")
+    last_watch = {
+        "path": str(DEVIN_DISPATCH_LAST_WATCH),
+        "present": bool(last_info.get("exists")),
+        "jsonValid": last_json_ok,
+        "mtimeAgeSeconds": int(round(last_age)) if last_age is not None else None,
+        "fresh": last_fresh,
+        "error": last_info.get("error"),
+    }
+
+    tick_info = probe_file_info(probe, DEVIN_SUB_TICK_RUNTIME)
+    tick_data = tick_info.get("json") if isinstance(tick_info.get("json"), Mapping) else {}
+    tick_pid = 0
+    try:
+        tick_pid = int(tick_data.get("pid") or 0)
+    except (TypeError, ValueError):
+        tick_pid = 0
+    tick_proc = context.get("processesByPid", {}).get(tick_pid) if tick_pid else None
+    if tick_proc is None and tick_pid:
+        process_getter = getattr(probe, "process", None)
+        if callable(process_getter):
+            try:
+                tick_proc = process_getter(tick_pid)
+            except Exception:
+                tick_proc = None
+    tick_text = _command_text(tick_proc) if isinstance(tick_proc, Mapping) else ""
+    command_match = "devin_sub.py" in tick_text and "tick-loop" in tick_text
+    started_epoch = parse_state_time(tick_data.get("startedAt"))
+    started_age = float(now) - started_epoch if started_epoch else None
+    process_epoch = None
+    if isinstance(tick_proc, Mapping):
+        try:
+            process_epoch = float(tick_proc.get("create_time") or 0.0) or None
+        except (TypeError, ValueError):
+            process_epoch = None
+    start_delta = abs(started_epoch - process_epoch) if started_epoch and process_epoch else None
+    started_fresh = fresh_enough(started_age, (4 * 3600) + 600)
+    tick_valid = bool(tick_info.get("exists") and tick_pid and command_match and started_fresh)
+    if tick_valid:
+        positive_sources.append("devin-sub-tick-runtime")
+    tick_runtime = {
+        "path": str(DEVIN_SUB_TICK_RUNTIME),
+        "present": bool(tick_info.get("exists")),
+        "pid": tick_pid or None,
+        "startedAt": tick_data.get("startedAt"),
+        "startedAgeSeconds": int(round(started_age)) if started_age is not None else None,
+        "processCommandMatch": command_match,
+        "startTimeDeltaSeconds": round(start_delta, 3) if start_delta is not None else None,
+        "fresh": tick_valid,
+        "error": tick_info.get("error"),
+    }
+
+    task_rows = []
+    task_getter = getattr(probe, "scheduled_task", None)
+    for task_name in DEVIN_DISPATCH_TASK_NAMES:
+        row = {"taskName": task_name, "exists": False, "error": "scheduled-task-probe-unavailable"}
+        if callable(task_getter):
+            try:
+                queried = task_getter(task_name)
+                if isinstance(queried, Mapping):
+                    row = dict(queried)
+                    row.setdefault("taskName", task_name)
+            except Exception as exc:
+                row = {"taskName": task_name, "exists": False, "error": "scheduled-task-" + type(exc).__name__}
+        state = str(row.get("state") or "")
+        enabled = row.get("enabled") is not False and state.lower() != "disabled"
+        try:
+            last_result = int(row.get("lastResult")) if row.get("lastResult") is not None else None
+        except (TypeError, ValueError):
+            last_result = None
+        result_ok = last_result in (None, 0, 267009, 267011)
+        task_positive = bool(row.get("exists") and enabled and state.lower() in {"ready", "running"} and result_ok)
+        row["positive"] = task_positive
+        row["lastRunAgeSeconds"] = None
+        last_run_epoch = parse_state_time(row.get("lastRunTime"))
+        if last_run_epoch:
+            row["lastRunAgeSeconds"] = int(round(float(now) - last_run_epoch))
+        if task_positive:
+            positive_sources.append("scheduled-task:" + task_name)
+        task_rows.append(row)
+
+    return {
+        "positiveSources": positive_sources,
+        "lastWatch": last_watch,
+        "devinSubTickRuntime": tick_runtime,
+        "scheduledTasks": task_rows,
+    }
+
+
+def _identity_mapping_rows(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, Mapping):
+        return [dict(value)]
+    if isinstance(value, list):
+        return [row for row in value if isinstance(row, dict)]
+    return []
+
+
+def apply_memhub_health_corroboration(result: dict[str, Any]) -> bool:
+    health_row = None
+    for row in result.get("http") or []:
+        if row.get("name") == "memhub-health":
+            health_row = row
+            break
+    if not health_row or health_row.get("status") != STATUS_HEALTHY or health_row.get("httpStatus") != 200:
+        return False
+    facts = health_row.get("jsonFacts")
+    if not isinstance(facts, Mapping) or facts.get("name") != "memhub":
+        return False
+    try:
+        health_pid = int(facts.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not health_pid:
+        return False
+
+    corroborated = False
+    for port in result.get("ports") or []:
+        owner_pids = set()
+        for value in port.get("ownerPids") or []:
+            try:
+                owner_pids.add(int(value or 0))
+            except (TypeError, ValueError):
+                continue
+        if health_pid not in owner_pids or port.get("status") not in {STATUS_AUTH, STATUS_IDENTITY_UNVERIFIED}:
+            continue
+        port["status"] = STATUS_HEALTHY
+        port.pop("problem", None)
+        port["healthCorroborated"] = True
+        port["inspectionLimited"] = True
+        for identity in _identity_mapping_rows(port.get("identity")):
+            identity["inspectionLimited"] = True
+        corroborated = True
+    if not corroborated:
+        return False
+
+    for identity in _identity_mapping_rows(result.get("ownerIdentity")):
+        identity["inspectionLimited"] = True
+    result["inspectionLimited"] = True
+    result["healthCorroboration"] = {"source": "memhub-health", "pid": health_pid, "name": "memhub"}
+    return True
+
+
 def read_runtime_receipt(spec: ServiceSpec, repo_root: Path = REPO_ROOT) -> dict[str, Any] | None:
     if not spec.runtime_receipt:
         return None
@@ -994,6 +1443,15 @@ def evaluate_http_probe(spec: ServiceSpec, http_spec: HttpProbeSpec, probe: Syst
         "error": outcome.get("error"),
         "bodyExcerpt": outcome.get("bodyExcerpt"),
     }
+    if spec.key == "memhub" and isinstance(outcome.get("json"), Mapping):
+        json_doc = outcome["json"]
+        facts = {}
+        for key in ("ok", "name", "pid", "port", "version"):
+            value = json_doc.get(key)
+            if isinstance(value, (str, int, bool)):
+                facts[key] = value
+        if facts:
+            result["jsonFacts"] = facts
     status_code = outcome.get("status")
     if status_code in AUTH_HOLD_HTTP:
         result["status"] = STATUS_AUTH
@@ -1033,6 +1491,7 @@ def worst_status(statuses: Iterable[str]) -> str:
         "not_run": 1,
         STATUS_ON_TASK_INACTIVE: 1,
         STATUS_ON_DEMAND_INACTIVE: 1,
+        STATUS_HOLD_MANUAL_STOP: 1,
         STATUS_COLD: 2,
         STATUS_HTTP_ERROR: 4,
         STATUS_LISTENER_MISSING: 5,
@@ -1040,6 +1499,7 @@ def worst_status(statuses: Iterable[str]) -> str:
         STATUS_IDENTITY_UNVERIFIED: 6,
         STATUS_TIMEOUT: 7,
         STATUS_AUTH: 8,
+        STATUS_HOLD_FATAL: 8,
         STATUS_FOREIGN: 9,
         STATUS_PROBE_ERROR: 10,
     }
@@ -1071,6 +1531,14 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
     all_processes = context["allProcesses"]
 
     matching_processes = [proc for proc in all_processes if process_matches(spec, proc)]
+    if spec.key in {"ollama-main-11434", "ollama-gpu-11438"}:
+        owned_pids = {
+            int(row.get("pid") or 0)
+            for port in spec.ports
+            for row in listeners_by_port.get(port, [])
+            if int(row.get("pid") or 0)
+        }
+        matching_processes = [proc for proc in matching_processes if int(proc.get("pid") or 0) in owned_pids]
     initial_candidates = list(matching_processes)
     for row_port in spec.ports:
         for row in listeners_by_port.get(row_port, []):
@@ -1092,7 +1560,32 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
         "notes": spec.notes,
     }
 
+    hold = service_hold_evidence(spec, probe)
+    if hold:
+        result["hold"] = hold
+        result["status"] = hold["state"]
+        reason = hold.get("reason") or "operator hold"
+        result["summary"] = f"{hold['state']} from {hold.get('source')}: {reason}"
+        return result
+
     if spec.process_only:
+        oauth_receipt = None
+        if spec.key == "oauth-keepalive":
+            oauth_receipt = assess_oauth_receipt(probe, now)
+            result["oauthReceipt"] = oauth_receipt
+            if oauth_receipt["healthy"]:
+                oauth_receipt["healthySource"] = "receipt"
+                result["status"] = STATUS_HEALTHY
+                result["summary"] = "fresh healthy OAuth keepalive receipt"
+                return result
+        dispatch_evidence = None
+        if spec.key == "devin-dispatch-watch":
+            dispatch_evidence = assess_devin_dispatch_orchestration(probe, context)
+            result["orchestrationEvidence"] = dispatch_evidence
+            if dispatch_evidence["positiveSources"]:
+                result["status"] = STATUS_HEALTHY
+                result["summary"] = "dispatch orchestration evidence: " + ",".join(dispatch_evidence["positiveSources"])
+                return result
         if not matching_processes:
             if spec.required:
                 result["status"] = STATUS_COLD if cold else STATUS_PROCESS_MISSING
@@ -1121,6 +1614,8 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
         ]
         if identity["verdict"] == "verified":
             result["status"] = STATUS_HEALTHY
+            if oauth_receipt is not None:
+                oauth_receipt["healthySource"] = "process"
         elif identity["verdict"] == "partial":
             inspection_errors = identity.get("inspectionErrors") or {}
             if inspection_errors:
@@ -1190,6 +1685,9 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
             reason = skip_reason
         result["http"].append(evaluate_http_probe(spec, http_spec, probe, cold, reason))
 
+    if spec.key == "memhub" and apply_memhub_health_corroboration(result):
+        port_statuses = [row.get("status") for row in result["ports"] if row.get("status")]
+
     http_statuses = [row["status"] for row in result["http"] if row.get("status") != "not_run"]
     combined = worst_status(port_statuses + http_statuses)
 
@@ -1223,6 +1721,8 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
     result["summary"] = summarize_problem(result)
     if final in {STATUS_ON_DEMAND_INACTIVE, STATUS_ON_TASK_INACTIVE}:
         result["summary"] = "not running; tier lane is inactive until demanded"
+    elif final == STATUS_HEALTHY and result.get("inspectionLimited"):
+        result["summary"] = "healthy; process inspection limited but corroborated by memhub /health pid"
     elif final == STATUS_COLD:
         result["summary"] = "service/process or boot is inside startup grace; readiness is still pending"
     return result

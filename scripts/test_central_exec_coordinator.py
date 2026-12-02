@@ -275,6 +275,73 @@ class CentralExecCoordinatorTests(unittest.TestCase):
                               "--run-id", "r2", "--claim-gen", "2")
         self.assertEqual(ok_rel.returncode, 0, ok_rel.stdout)
 
+    def test_expired_live_pid_claim_is_not_reaped(self):
+        claim = self.run_cli("claim-edit", "--worker", "live-writer",
+                             "--pid", str(os.getpid()), "--ttl-sec", "0",
+                             "--path", "a/live.py")
+        self.assertEqual(claim.returncode, 0, claim.stdout)
+        reap = self.run_cli("reap-stale")
+        self.assertEqual(reap.returncode, 0, reap.stdout)
+        self.assertEqual(self.body(reap)["claimsReaped"], 0)
+        status = self.run_cli("status", "--compact", "--read-only")
+        self.assertEqual(self.body(status)["counts"]["claims"], 1)
+
+    def test_expired_unbound_claim_uses_ttl_fallback(self):
+        claim = self.run_cli("claim-edit", "--worker", "unbound-writer",
+                             "--ttl-sec", "0", "--path", "a/unbound.py")
+        self.assertEqual(claim.returncode, 0, claim.stdout)
+        reap = self.run_cli("reap-stale")
+        self.assertEqual(reap.returncode, 0, reap.stdout)
+        self.assertEqual(self.body(reap)["claimsReaped"], 1)
+
+    def test_expired_bound_but_unverifiable_claim_is_not_reaped(self):
+        now = coord.utc_now()
+        entry = {"worker": "opaque-writer", "pid": os.getpid(), "pidStart": None,
+                 "acquiredAt": (now - coord.timedelta(seconds=600)).isoformat(),
+                 "expiresAt": (now - coord.timedelta(seconds=1)).isoformat(),
+                 "paths": ["opaque/a.py"]}
+        doc = {"claims": [dict(entry)], "portAuth": None}
+        changed = coord.reap_stale(doc, now)
+        self.assertEqual(changed["claimsReaped"], 0)
+        self.assertEqual(len(doc["claims"]), 1)
+
+    def test_remote_host_pid_is_not_proven_dead_locally(self):
+        gone = dead_pid()
+        now = coord.utc_now()
+        entry = {"worker": "remote-writer", "pid": gone, "pidStart": 1,
+                 "hostHash": "0" * 64,
+                 "acquiredAt": now.isoformat(),
+                 "expiresAt": (now + coord.timedelta(seconds=300)).isoformat(),
+                 "paths": ["remote/a.py"]}
+        doc = {"claims": [dict(entry)], "portAuth": None}
+        changed = coord.reap_stale(doc, now)
+        self.assertEqual(changed["claimsReaped"], 0)
+        self.assertEqual(len(doc["claims"]), 1)
+        entry["hostHash"] = coord.machine_host_hash()
+        doc = {"claims": [dict(entry)], "portAuth": None}
+        changed = coord.reap_stale(doc, now)
+        self.assertEqual(changed["claimsReaped"], 1)
+        self.assertEqual(doc["claims"], [])
+
+    def test_release_edit_task_and_pid_owner_fence(self):
+        claim = self.run_cli("claim-edit", "--worker", "owned-writer",
+                             "--pid", str(os.getpid()), "--task-id", "task-one",
+                             "--run-id", "run-one", "--path", "owned/a.py")
+        self.assertEqual(claim.returncode, 0, claim.stdout)
+        wrong_task = self.run_cli("release-edit", "--worker", "owned-writer",
+                                  "--task-id", "task-other")
+        self.assertEqual(wrong_task.returncode, 3, wrong_task.stdout)
+        self.assertEqual(self.body(wrong_task)["reason"], "claim-task-id-mismatch")
+        wrong_pid = self.run_cli("release-edit", "--worker", "owned-writer",
+                                 "--pid", str(os.getpid() + 1))
+        self.assertEqual(wrong_pid.returncode, 3, wrong_pid.stdout)
+        self.assertEqual(self.body(wrong_pid)["reason"], "claim-owner-pid-mismatch")
+        ok = self.run_cli("release-edit", "--worker", "owned-writer",
+                          "--pid", str(os.getpid()), "--task-id", "task-one",
+                          "--run-id", "run-one", "--claim-gen", "1")
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertEqual(self.body(ok)["released"], ["owned/a.py"])
+
     def test_acquire_port_auth_with_live_pid(self):
         proc = self.run_cli("acquire-port-auth", "--worker", "coord-live",
                             "--role", "coordinator", "--pid", str(os.getpid()))

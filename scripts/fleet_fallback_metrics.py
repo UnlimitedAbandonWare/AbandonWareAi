@@ -113,7 +113,14 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) ->
         files = files[:limit]
     states: Counter[str] = Counter()
     causes: Counter[str] = Counter()
+    failure_classes: Counter[str] = Counter()
     fb_providers: Counter[str] = Counter()
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from scripts.orch.dyn import resilience_governor as _gov
+    except ImportError:
+        _gov = None
     sol_attempts = 0
     sol_verified = 0
     native_launched = 0
@@ -133,6 +140,10 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) ->
             causes[f"{st}:{reason}"] += 1
         elif st in ("FAILED", "BLOCKED", "DELIVERY_UNKNOWN", "EXITED_UNVERIFIED"):
             causes[f"{st}:unspecified"] += 1
+        if _gov is not None and st not in ("DONE", "RUNNING"):
+            fc = _gov.classify_failure(rec).get("failureClass") or "NONE"
+            if fc != "NONE":
+                failure_classes[fc] += 1
 
         fb = rec.get("fallback") if isinstance(rec.get("fallback"), dict) else None
         created_ts = parse_timestamp(rec.get("createdAt"))
@@ -171,6 +182,7 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) ->
         "total": total,
         "states": dict(states),
         "failureCauses": dict(causes.most_common(25)),
+        "failureClassBreakdown": dict(failure_classes.most_common(12)),
         "fallbackProviders": dict(fb_providers),
         "nativeLaunched": native_launched,
         "nativeFailedOrBlocked": native_failed,
@@ -444,6 +456,11 @@ def render_baseline_md(report: dict[str, Any]) -> str:
     ]
     for cause, cnt in list((sub.get("failureCauses") or {}).items())[:15]:
         lines.append(f"- `{cause}`: {cnt}")
+    if sub.get("failureClassBreakdown"):
+        lines.append("")
+        lines.append("## 8-Class Failure Taxonomy")
+        for fc, cnt in list((sub.get("failureClassBreakdown") or {}).items()):
+            lines.append(f"- `{fc}`: {cnt}")
     lines.append("")
     lines.append(f"## Codex Desktop Sessions (scanned={cs.get('scannedSessions')}, devin={cs.get('devinSessions')})")
     for tok, cnt in list((cs.get("tokenCounts") or {}).items())[:12]:

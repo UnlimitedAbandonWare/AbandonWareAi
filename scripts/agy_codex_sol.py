@@ -25,6 +25,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -402,6 +403,115 @@ def _stream_process_to_files(
     return int(exit_code), timed_out
 
 
+def _vision_proposal(action, prompt):
+    prefixes = {
+        "sol62-fallback": "# SOL 6.2 Fallback Task: ",
+        "sol62-bundle-fallback": "# SOL 6.2 Consolidated Fallback Bundle: ",
+    }
+    prefix = prefixes.get(action)
+    if not prefix or not prompt.startswith(prefix):
+        return None
+    header, _, _ = prompt.partition("\n\n")
+    task_id = header.splitlines()[0][len(prefix):].strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}", task_id):
+        return None
+    scope = re.search(r"(?m)^- Access: edit \| Allowed Paths: ([^\r\n]+)", header)
+    base = re.search(r"(?m)^- Base Commit: ([0-9a-fA-F]{40,64})\s*$", header)
+    try:
+        paths = []
+        if scope:
+            raw = scope[1]
+            values = json.loads(raw) if action == "sol62-bundle-fallback" else raw.split(", ")
+            if isinstance(values, list):
+                paths = [p for p in values if isinstance(p, str)]
+    except ValueError:
+        return None
+    return {"agent": f"sol62-fb-{task_id}"[:80], "taskId": task_id, "paths": paths,
+            "baseCommit": base[1] if base else None}
+
+
+def _vision_precheck(proposal):
+    """Return (hard_block_verdict, advisory_note) distinguishing real overlaps from domain notices."""
+    try:
+        if __package__:
+            from .central_exec_coordinator import shared_vision_decisions
+        else:
+            from central_exec_coordinator import shared_vision_decisions
+        decisions = shared_vision_decisions([proposal], REPO_ROOT / "var" / "central-coord")
+        if not decisions:
+            return None, ""
+        decision = decisions[0]
+        verdict = str(decision.get("verdict") or "")
+        conflicts = decision.get("conflicts") or []
+        overlap_keys = ("exactPaths", "prefixOverlaps", "sameSymbols", "sharedConfigKeys", "importCollision")
+        has_concrete_overlap = any(
+            isinstance(c, dict) and any(c.get(k) for k in overlap_keys) for c in conflicts
+        )
+        if verdict in ("BLOCK_DUPLICATE", "BLOCK_STALE_BASE") or (not decision.get("ok") and has_concrete_overlap):
+            return verdict or "BLOCKED", ""
+        if not decision.get("ok") or verdict == "COORDINATE_NOTIFY":
+            peers = []
+            for c in conflicts[:4]:
+                if not isinstance(c, dict):
+                    continue
+                who = str(c.get("agent") or c.get("with") or "").strip()
+                doms = ",".join(str(d) for d in (c.get("entryDomains") or c.get("relationDomains") or []) if d)
+                peers.append(f"{who}({doms})" if who and doms else (who or doms))
+            note = f"verdict={verdict or 'ADVISORY'}; peers={', '.join(p for p in peers if p) or 'domain-notice'}"
+            return None, note[:240]
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        pass
+    return None, ""
+
+
+def _vision_digest(agent):
+    script = REPO_ROOT / "scripts" / "shared_vision_hub.py"
+    if not script.is_file():
+        return ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), "digest", "--root", str(REPO_ROOT),
+             "--for", agent, "--max-bytes", "700", "--json"],
+            capture_output=True, encoding="utf-8", timeout=5, creationflags=_creationflags(),
+        )
+        if proc.returncode == 0 and isinstance(proc.stdout, str):
+            digest = proc.stdout.strip()
+            if len(digest.encode("utf-8")) < 700 and isinstance(json.loads(digest), dict):
+                return digest
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        pass
+    return ""
+
+
+def _vision_checkpoint(thread_id, proposal, session_dir, exit_code, timed_out):
+    try:
+        if __package__:
+            from . import shared_vision_hub as hub
+        else:
+            import shared_vision_hub as hub
+        thread_id = hub.require_id(thread_id, "thread")
+        agent = hub.require_id(f"sol-thread-{thread_id}")
+        store = hub.Store(REPO_ROOT / "var" / "shared-vision")
+        data = {"threadId": thread_id, "artifactId": session_dir.name,
+                "exitCode": exit_code, "timedOut": timed_out}
+        if proposal:
+            data.update(taskId=proposal["taskId"], baseCommit=proposal["baseCommit"])
+        hub.cmd_update(store, argparse.Namespace(agent=agent, task_id=thread_id,
+                                                  status="checkpointed", root=str(REPO_ROOT)))
+        receipt, code = hub.cmd_checkpoint(store, argparse.Namespace(
+            agent=agent, task_id=thread_id, status="checkpointed", note="SOL native thread",
+            progress=None, data=json.dumps(data),
+        ))
+        if code == 0:
+            checkpoint = receipt["checkpoint"]
+            return {"checkpointId": checkpoint["checkpointId"], "taskId": checkpoint["taskId"],
+                    "resumeHash": checkpoint["resumeHash"]}
+    except Exception:
+        # A vision write failure does not invalidate the native thread receipt.
+        pass
+    return None
+
+
 def execute_codex_sol(
     prompt_text: str,
     action: str = "exec",
@@ -483,6 +593,18 @@ def execute_codex_sol(
             "effort": resolved_effort,
         }
 
+    proposal = _vision_proposal(action, prompt_text)
+    advisory_note = ""
+    if proposal and proposal["paths"] and sandbox != "read-only":
+        verdict, advisory_note = _vision_precheck(proposal)
+        if verdict:
+            return {"ok": False, "reason": f"shared_vision:{verdict}",
+                    "model": model, "effort": resolved_effort}
+    digest = _vision_digest(proposal["agent"] if proposal else "sol")
+    worker_prompt = f"{prompt_text}\n\nShared vision digest:\n{digest}" if digest else prompt_text
+    if advisory_note:
+        worker_prompt = f"{worker_prompt}\n\nShared vision advisory:\n{advisory_note}"
+
     # Prepare session artifact folder
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_action = "".join(c if (c.isalnum() or c in "-_") else "-" for c in action.strip().lower())
@@ -494,7 +616,7 @@ def execute_codex_sol(
     stderr_file = session_dir / "stderr.log"
     prompt_file = session_dir / "prompt.txt"
 
-    prompt_file.write_text(prompt_text, encoding="utf-8")
+    prompt_file.write_text(worker_prompt, encoding="utf-8")
 
     argv = build_codex_argv(
         codex_exe=codex_exe,
@@ -521,7 +643,7 @@ def execute_codex_sol(
         )
         exit_code, timed_out = _stream_process_to_files(
             proc,
-            prompt_text.encode("utf-8"),
+            worker_prompt.encode("utf-8"),
             events_file,
             stderr_file,
             timeout_sec,
@@ -532,6 +654,8 @@ def execute_codex_sol(
         if output_last_file.is_file():
             last_message = output_last_file.read_text(encoding="utf-8", errors="replace")
         thread_id = session_id or _extract_thread_id(events_file)
+        checkpoint = _vision_checkpoint(thread_id, proposal, session_dir, exit_code, timed_out) if thread_id else None
+        vision_receipt = {"visionCheckpoint": checkpoint} if checkpoint else {}
         observed_model = _extract_observed_model(events_file)
 
         meta = {
@@ -550,6 +674,7 @@ def execute_codex_sol(
             "sessionDir": str(session_dir),
             "codexExe": str(codex_exe),
             "lastMessageChars": len(last_message),
+            **vision_receipt,
         }
         (session_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -580,6 +705,7 @@ def execute_codex_sol(
                 "exitCode": exit_code,
                 "sessionDir": str(session_dir),
                 "durationSec": round(duration, 2),
+                **vision_receipt,
             }
 
         _emit_fleet_trace(
@@ -611,6 +737,7 @@ def execute_codex_sol(
             "sessionDir": str(session_dir),
             "lastMessage": last_message,
             "durationSec": round(duration, 2),
+            **vision_receipt,
         }
 
     except Exception as e:

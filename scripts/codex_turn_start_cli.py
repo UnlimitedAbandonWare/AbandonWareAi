@@ -24,6 +24,8 @@ Checks (all fail-soft; degraded data lands in fields, never exit codes):
               (--skip-memsync -> skipped)
   checkpoint  opt-in --checkpoint: bounded checkpoint_doctor --latest
               subprocess (read-only inspect of the newest cycle)
+  env         env_session_ensure Tier 1/2 health digest, read-only by
+              default; --ensure-env permits one guarded detached recovery tick
   gitExperience  optional read-only recall for --ask or --target
   gitCycle       bounded local Git health and latest daily receipt
   springCycle    optional Spring triage recommendation for --ask or --target
@@ -59,6 +61,7 @@ HOOK_CONTEXT_MAX_BYTES = 1100
 HOOK_STDOUT_MAX_BYTES = 1197  # Reserve the Windows stdout line ending.
 CODEMODE_MAX_BYTES = 900
 GIT_EXPERIENCE_MAX_BYTES = 900
+ENV_PROBE_TIMEOUT_SEC = 0.2
 FIXED_CORE_LINES = (
     r"AWX fixed-core v1|root=C:\AbandonWare\demo-1\demo-1\src|surface=/chat:18180",
     "Rules: LIVE_STATE first; no secrets/git writes; lease+preimage before edit; 401/403/429 no-replay; verify claims.",
@@ -70,13 +73,17 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 
-def _mod(name):
+def _import_module(name):
     for cand in (name, "scripts." + name):
         try:
             return importlib.import_module(cand)
         except ModuleNotFoundError:
             continue
     return None
+
+
+def _mod(name):
+    return _import_module(name)
 
 
 def _clip(text, cap=CAP):
@@ -219,6 +226,99 @@ def check_scope_lease(root, targets):
     if targets:
         row["targetDecision"] = _target_decision(mod, root, targets, row)
     return row
+
+
+def env_compact_state(payload):
+    """Map the detailed ensure result to the public ok/degraded/recovering tri-state."""
+    if not isinstance(payload, dict):
+        return "degraded"
+    status = str(payload.get("status") or "").upper()
+    recovery = payload.get("recovery") if isinstance(payload.get("recovery"), dict) else {}
+    if status in {"RECOVERY_SPAWNED", "RECOVERY_LOCKED"} or recovery.get("spawned") is True:
+        return "recovering"
+    if status == "HEALTHY" or payload.get("healthy") is True:
+        return "ok"
+    lock = payload.get("lock") if isinstance(payload.get("lock"), dict) else {}
+    counts = payload.get("counts") if isinstance(payload.get("counts"), dict) else {}
+    if lock.get("held") is True and (payload.get("downServices") or counts.get("down")):
+        return "recovering"
+    return "degraded"
+
+
+def check_env_session(root, ensure=False, timeout_sec=ENV_PROBE_TIMEOUT_SEC):
+    """Bounded env_session_ensure digest; no recovery unless explicitly requested."""
+    try:
+        mod = _import_module("env_session_ensure")
+    except Exception as exc:
+        return {"status": "warn", "state": "degraded", "ensure": bool(ensure),
+                "reason": type(exc).__name__}
+    if mod is None:
+        return {"status": "warn", "state": "degraded", "ensure": bool(ensure),
+                "reason": "env-session-ensure-module-absent"}
+    try:
+        payload = mod.ensure_environment(
+            root=root, ensure=bool(ensure), refresh_meta=False,
+            timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"status": "warn", "state": "degraded", "ensure": bool(ensure),
+                "reason": type(exc).__name__}
+    if not isinstance(payload, dict):
+        return {"status": "warn", "state": "degraded", "ensure": bool(ensure),
+                "reason": "env-session-ensure-invalid-payload"}
+
+    state = env_compact_state(payload)
+    recovery = payload.get("recovery") if isinstance(payload.get("recovery"), dict) else {}
+    lock = payload.get("lock") if isinstance(payload.get("lock"), dict) else {}
+    counts = payload.get("counts") if isinstance(payload.get("counts"), dict) else {}
+    row = {
+        "status": "ok" if state == "ok" else "warn",
+        "state": state,
+        "reason": "" if state == "ok" else str(payload.get("status") or "unknown").lower(),
+        "ensure": bool(ensure),
+        "envStatus": payload.get("status"),
+        "catalogMode": payload.get("catalogMode"),
+        "counts": counts,
+        "downServices": [str(x) for x in (payload.get("downServices") or [])][:8],
+        "unknownServices": [str(x) for x in (payload.get("unknownServices") or [])][:8],
+        "heldServices": [str(x) for x in (payload.get("heldServices") or [])][:8],
+        "lock": {"held": bool(lock.get("held")), "state": lock.get("state")},
+        "recovery": {
+            "needed": bool(recovery.get("needed")),
+            "spawned": bool(recovery.get("spawned")),
+            "detached": bool(recovery.get("detached")),
+            "pid": recovery.get("pid") if recovery.get("spawned") else None,
+            "reason": recovery.get("reason"),
+        },
+        "elapsedMs": payload.get("elapsedMs"),
+    }
+    if payload.get("error"):
+        row["error"] = payload.get("error")
+    return row
+
+
+def env_line(env):
+    counts = env.get("counts") if isinstance(env.get("counts"), dict) else {}
+    down = [str(x) for x in (env.get("downServices") or [])]
+    if down:
+        down_text = ",".join(down[:2])
+        if len(down) > 2:
+            down_text += "+%d" % (len(down) - 2)
+    else:
+        down_text = "-"
+    state = env.get("state") or "degraded"
+    recovery = env.get("recovery") if isinstance(env.get("recovery"), dict) else {}
+    lock = env.get("lock") if isinstance(env.get("lock"), dict) else {}
+    if recovery.get("spawned"):
+        recovery_text = "spawned"
+    elif state == "recovering" and lock.get("held"):
+        recovery_text = "lock-held"
+    elif state == "ok":
+        recovery_text = "-"
+    else:
+        recovery_text = _clip(recovery.get("reason") or env.get("reason") or "-", 36)
+    return "env         env=%s up=%s/%s down=%s recovery=%s elapsed=%sms" % (
+        state, counts.get("healthy", "-"), counts.get("total", "-"),
+        _clip(down_text, 56), recovery_text, env.get("elapsedMs", "-"))
 
 
 DEVIN_MODEL_NAMES = ("swe-2-1-max", "swe-2-max", "swe-2-flash-max")
@@ -491,6 +591,8 @@ def collect_report(args):
                    not args.uaw_refresh),
                "scopeLease": pool.submit(check_scope_lease, root, targets),
                "cockpit": pool.submit(check_cockpit, root, codex_home),
+               "env": pool.submit(check_env_session, root,
+                                  getattr(args, "ensure_env", False)),
                "memsync": pool.submit(check_memsync, args.skip_memsync),
                "checkpoint": pool.submit(check_checkpoint, root,
                                          args.checkpoint, args.timeout)}
@@ -500,7 +602,8 @@ def collect_report(args):
         checks = {name: f.result() for name, f in fut.items()}
         experience = recall.result() if recall else None
         git_cycle = cycle.result()
-    warns = [n for n, c in checks.items() if c.get("status") == "warn"]
+    warns = [n for n, c in checks.items()
+             if n != "env" and c.get("status") == "warn"]
     spring_cycle = check_spring_cycle(args.ask, targets)
     return {"schemaVersion": "demo1.turn-start.v1",
             "generatedAt": datetime.now(KST).strftime(
@@ -544,6 +647,9 @@ def render_compact(rep):
                          td.get("reason") or "-",
                          _clip(",".join(td.get("conflictingPaths") or [])
                                or "-", 80)))
+    env = c.get("env")
+    if isinstance(env, dict):
+        lines.append(env_line(env))
     chat = cp.get("chat") or {}
     chatline = ("HTTP %s (%sms)" % (chat.get("code"), chat.get("ms"))
                 if chat.get("ok")
@@ -594,9 +700,11 @@ def render_compact(rep):
     if rep["warnChecks"]:
         lines.append("next        warn in %s -> inspect with --json"
                      % ",".join(rep["warnChecks"]))
-    lines.append("elapsedMs=%s | exit=0 | read-only (leases/journals/"
+    env_ensure = isinstance(env, dict) and env.get("ensure")
+    footer_mode = ("env-recovery-enabled" if env_ensure else "read-only")
+    lines.append("elapsedMs=%s | exit=0 | %s (leases/journals/"
                  "memsync tick stay explicit steps)"
-                 % rep["elapsedMs"])
+                 % (rep["elapsedMs"], footer_mode))
     return "\n".join(lines)
 
 
@@ -621,8 +729,10 @@ def render_for_codemode(rep, *, include_experience=True):
     fw = dm.get("freeWindow") or {}
     fw_cm = " EXP24H" if fw.get("expiringWithin24h") else (" EXP_RECHECK" if fw.get("expired") else "")
     diet = cp.get("tokenDietHints") or []
+    env = c.get("env") or {}
+    env_tag = f" env={env.get('state')}" if env.get("state") else ""
     out = [
-        f"cm-start verdict={pre.get('verdict') or '?'} chat={chat_tag} q={q.get('total', '-')}(run={st.get('RUNNING', 0)},pend={st.get('PENDING', 0)}) leases={sl.get('blocking', '-')}/{sl.get('expired', '-')}{t_str} ms={rep['elapsedMs']}",
+        f"cm-start verdict={pre.get('verdict') or '?'}{env_tag} chat={chat_tag} q={q.get('total', '-')}(run={st.get('RUNNING', 0)},pend={st.get('PENDING', 0)}) leases={sl.get('blocking', '-')}/{sl.get('expired', '-')}{t_str} ms={rep['elapsedMs']}",
         f"pick skill={_clip(tp.get('skill') or 'none', 32)} | cmd={_clip(tp.get('primaryCommand') or '-', 110)}",
         f"sync age={m.get('ageSec', '-')}s flag={m.get('grokFlag', '-')} | ckpt={ck.get('status')}:{_clip(ck.get('verdict') or ck.get('reason') or '-', 40)}",
         f"dvm={dm_tag} pick={dm.get('picked') or '-'}{fw_cm} diet={_clip('; '.join(diet), 150)}",
@@ -681,8 +791,8 @@ def _read_hook_stdin():
         return {}
 
 
-def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_agent="codex"):
-    """Local-only startup/prompt snapshot (zero network, probe, or pack write)."""
+def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_agent="codex", ensure_env=False):
+    """Local-only startup/prompt snapshot (zero external network or pack write)."""
     cd_path = Path.home() / "grokbot-tools" / "devin-dispatch" / "ratelimit-cooldown.json"
     dm = _devin_models(cd_path)
     pack_path = Path(root) / "data/agent-handoff" / "toolopt1101-context-pack" / "CONTEXT_PACK.md"
@@ -703,6 +813,7 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
             pass
     sl = check_scope_lease(root, targets)
     ms = check_memsync(False)
+    env = check_env_session(root, ensure_env) if hook_mode == "session-start" else None
     route = None
     if hook_mode == "user-prompt" and ask:
         mod_pick = _mod("dot_tool_pick")
@@ -715,7 +826,10 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
                 }
             except Exception:
                 route = None
-    return {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
+    snap = {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
+    if isinstance(env, dict):
+        snap["env"] = env
+    return snap
 
 
 def render_hook_payload(hook_mode, snap):
@@ -727,6 +841,8 @@ def render_hook_payload(hook_mode, snap):
     pk = snap.get("pack") or {}
     sl = snap.get("scopeLease") or {}
     ms = snap.get("memsync") or {}
+    env = snap.get("env") or {}
+    env_tag = "env=%s " % env.get("state") if env.get("state") else ""
     stale_top = ",".join(pk.get("staleTop") or [])[:48] or "-"
     pack_check = pk.get("check") or "UNKNOWN"
     pack_hint = {"FRESH": "reuse CONTEXT_PACK.md", "STALE": "refresh-if-stale",
@@ -746,8 +862,8 @@ def render_hook_payload(hook_mode, snap):
             pk.get("payloadSha256") or "-",
             stale_top,
         ),
-        "state: lease_blk=%s exp=%s sync_age=%ss flag=%s" % (
-            sl.get("blocking", "-"), sl.get("expired", "-"),
+        "state: %slease_blk=%s exp=%s sync_age=%ss flag=%s" % (
+            env_tag, sl.get("blocking", "-"), sl.get("expired", "-"),
             ms.get("ageSec", "-"), ms.get("grokFlag", "-"),
         ),
     ]
@@ -798,6 +914,9 @@ def build_parser():
                     help="emit the full JSON report")
     ap.add_argument("--skip-memsync", action="store_true",
                     help="skip the memsync heartbeat digest")
+    ap.add_argument("--ensure-env", action="store_true",
+                    help="permit one guarded detached environment recovery tick "
+                         "(default: read-only env health probe)")
     ap.add_argument("--checkpoint", action="store_true",
                     help="opt-in bounded checkpoint_doctor --latest probe")
     ap.add_argument("--check-live", action="store_true",
@@ -828,7 +947,7 @@ def main(argv=None):
         codex_home = (Path(args.codex_home) if args.codex_home else Path.home() / ".codex")
         event = _read_hook_stdin() if (not args.ask and not args.no_stdin and not sys.stdin.isatty()) else {}
         ask = args.ask or event.get("prompt") or event.get("user_prompt") or ""
-        snap = collect_hook_snapshot(root, codex_home, _split_targets(args.target), args.hook, ask=ask, for_agent=args.for_agent)
+        snap = collect_hook_snapshot(root, codex_home, _split_targets(args.target), args.hook, ask=ask, for_agent=args.for_agent, ensure_env=args.ensure_env)
         out = render_hook_payload(args.hook, snap)
     else:
         report = collect_report(args)

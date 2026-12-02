@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'post_boot_ollama_wrapper.ps1'
+AUTOSTART_SWEEP = ROOT / 'scripts' / 'check_and_autostart_services.ps1'
 CONFIG = ROOT / 'data' / 'agent-handoff' / 'post-boot-20261127' / 'staged_configs' / 'startup.d' / 'ollama.json'
 PYTHON_PROCESS_EXE = getattr(sys, '_base_executable', sys.executable)
 
@@ -238,6 +239,22 @@ exit 0
         self.assertEqual('Start-Ollama11435.bat', replaced['TwinOllama-11435-3060']['legacyLaunch'])
         self.assertEqual('disable-after-cutover', replaced['TwinOllama-11435-3060']['action'])
         self.assertTrue(any('never kill' in row for row in config['safetyInvariants']))
+
+    def test_autostart_sweep_section3_uses_tier1_wrapper_not_tier3(self):
+        text = AUTOSTART_SWEEP.read_text(encoding='utf-8-sig')
+        self.assertIn('# 3. ', text)
+        self.assertIn('# 4. ', text)
+        section = text[text.index('# 3. '):text.index('# 4. ')]
+        self.assertIn('Get-Listeners 11435', section)
+        self.assertIn('Ollama-Embed-11435', section)
+        self.assertIn('post_boot_ollama_wrapper.ps1', section)
+        self.assertIn("'-Run','-Port','11435'", section)
+        self.assertIn('DRYRUN_WOULD_START', section)
+        self.assertNotIn('11434', section)
+        self.assertNotIn('Ollama-LLM-11434', section)
+        self.assertNotIn('ollama app.exe', section.lower())
+        self.assertNotIn("@('serve')", section)
+        self.assertNotIn('Stop-Process', section)
 
     def test_wrapper_static_hidden_owner_contract(self):
         text = SCRIPT.read_text(encoding='utf-8')

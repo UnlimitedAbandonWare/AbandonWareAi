@@ -57,6 +57,30 @@ class LinkIdentityTest(unittest.TestCase):
         for sig, _ in sut.iter_signals(self.store):
             self.assertEqual([], sut.validate_signal(sig), sig["id"])
 
+    def assert_bidirectional_edges(self):
+        rows = {sig["id"]: sig for sig, _ in sut.iter_signals(self.store) if isinstance(sig, dict)}
+        for sig in rows.values():
+            parent_id = sig.get("parentId")
+            if parent_id:
+                self.assertIn(parent_id, rows)
+                self.assertIn(sig["id"], rows[parent_id].get("children", []))
+            for child_id in sig.get("children", []):
+                self.assertIn(child_id, rows)
+                self.assertEqual(sig["id"], rows[child_id].get("parentId"))
+
+    def fail_link_write(self, fail_at):
+        real_write = sut._atomic_write
+        state = {"count": 0, "hit": False}
+
+        def flaky_write(path, payload):
+            state["count"] += 1
+            if state["count"] == fail_at:
+                state["hit"] = True
+                raise PermissionError("injected link write failure")
+            return real_write(path, payload)
+
+        return patch.object(sut, "_atomic_write", side_effect=flaky_write), state
+
     def check_refs(self, ids):
         for sid in ids:
             METRICS["referenceChecks"] += 1
@@ -306,6 +330,37 @@ class LinkIdentityTest(unittest.TestCase):
         self.assertEqual(b, self.read(c)["parentId"])
         self.check_refs([c])
         self.assertEqual(c, self.new("child", parent=b)["id"])
+        self.assert_valid()
+
+    def test_mid_link_permission_error_write_2_rolls_back_new_link(self):
+        p, c = self.new("parent")["id"], self.new("child")["id"]
+        before = self.snapshot()
+        failing, state = self.fail_link_write(2)
+        with failing:
+            with self.assertRaises(PermissionError):
+                self.link(p, c)
+        self.assertTrue(state["hit"])
+        self.assertEqual(before, self.snapshot())
+        self.assertIsNone(self.read(c)["parentId"])
+        self.assertNotIn(c, self.read(p).get("children", []))
+        self.assert_bidirectional_edges()
+        self.assert_valid()
+
+    def test_mid_link_permission_error_write_3_rolls_back_reparent(self):
+        a, b = self.new("a")["id"], self.new("b")["id"]
+        c = self.new("child", parent=a)["id"]
+        self.link(a, c)
+        before = self.snapshot()
+        failing, state = self.fail_link_write(3)
+        with failing:
+            with self.assertRaises(PermissionError):
+                self.link(b, c)
+        self.assertTrue(state["hit"])
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(a, self.read(c)["parentId"])
+        self.assertEqual([c], self.read(a)["children"])
+        self.assertNotIn(c, self.read(b).get("children", []))
+        self.assert_bidirectional_edges()
         self.assert_valid()
 
     def test_continuation_refuses_missing_or_wrong_task_parent_without_writes(self):

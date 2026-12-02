@@ -316,5 +316,168 @@ class TestPostBoot12RestartGuard(unittest.TestCase):
         self.assertEqual(0, diag['bootResetCount'])
 
 
+    def test_exponential_backoff_waits_without_consuming_budget_or_latching_hold(self):
+        guard = self.make_guard(
+            max_retries=2, backoff_base_seconds=10,
+            backoff_multiplier=3, backoff_max_seconds=300)
+        start = 1_700_000_000.0
+
+        first = guard.handle_failure(
+            'backoff-service', exit_code=1, stderr='boom', now=start, boot_id='boot-1')
+        restart = first['restart']
+        self.assertFalse(restart['allowed'])
+        self.assertEqual('BACKOFF_WAIT', restart['status'])
+        self.assertEqual(10, restart['retryAfterSeconds'])
+        self.assertEqual(0, restart['retry']['used'])
+        self.assertFalse(restart['restartRecorded'])
+        self.assertIsNone(restart['hold'])
+
+        early = guard.authorize_restart('backoff-service', now=start + 4, boot_id='boot-1')
+        self.assertFalse(early['allowed'])
+        self.assertEqual('BACKOFF_WAIT', early['status'])
+        self.assertEqual(6, early['retryAfterSeconds'])
+        self.assertEqual(0, early['retry']['used'])
+        self.assertFalse(early['restartRecorded'])
+
+        timely = guard.authorize_restart('backoff-service', now=start + 10, boot_id='boot-1')
+        self.assertTrue(timely['allowed'])
+        self.assertEqual('ALLOW_RESTART', timely['status'])
+        self.assertEqual(1, timely['retry']['used'])
+
+        second_failure = guard.handle_failure(
+            'backoff-service', exit_code=1, stderr='boom again', now=start + 11, boot_id='boot-1')
+        second_restart = second_failure['restart']
+        self.assertFalse(second_restart['allowed'])
+        self.assertEqual('BACKOFF_WAIT', second_restart['status'])
+        self.assertEqual(30, second_restart['retryAfterSeconds'])
+        self.assertEqual(1, second_restart['retry']['used'])
+        self.assertIsNone(second_restart['hold'])
+
+        second_allowed = guard.authorize_restart('backoff-service', now=start + 41, boot_id='boot-1')
+        self.assertTrue(second_allowed['allowed'])
+        self.assertEqual(2, second_allowed['retry']['used'])
+
+        exhausted_but_backoff = guard.authorize_restart('backoff-service', now=start + 42, boot_id='boot-1')
+        self.assertFalse(exhausted_but_backoff['allowed'])
+        self.assertEqual('BACKOFF_WAIT', exhausted_but_backoff['status'])
+        self.assertEqual(29, exhausted_but_backoff['retryAfterSeconds'])
+        self.assertEqual(2, exhausted_but_backoff['retry']['used'])
+        self.assertIsNone(exhausted_but_backoff['hold'])
+        self.assertNotEqual('HOLD_UNRECOVERABLE', guard.status('backoff-service', now=start + 42, boot_id='boot-1')['status'])
+
+        exhausted_after_wait = guard.authorize_restart('backoff-service', now=start + 71, boot_id='boot-1')
+        self.assertFalse(exhausted_after_wait['allowed'])
+        self.assertEqual('HOLD_UNRECOVERABLE', exhausted_after_wait['status'])
+        self.assertEqual(2, exhausted_after_wait['retry']['used'])
+
+    def test_exponential_backoff_max_seconds_caps_required_wait(self):
+        guard = self.make_guard(
+            max_retries=3, backoff_base_seconds=10,
+            backoff_multiplier=3, backoff_max_seconds=25)
+        start = 1_700_000_000.0
+
+        first = guard.handle_failure(
+            'capped-backoff', exit_code=1, stderr='boom', now=start, boot_id='boot-1')
+        self.assertEqual(10, first['restart']['retryAfterSeconds'])
+
+        allowed = guard.authorize_restart('capped-backoff', now=start + 10, boot_id='boot-1')
+        self.assertTrue(allowed['allowed'])
+
+        second = guard.handle_failure(
+            'capped-backoff', exit_code=1, stderr='boom again', now=start + 11, boot_id='boot-1')
+        self.assertFalse(second['restart']['allowed'])
+        self.assertEqual('BACKOFF_WAIT', second['restart']['status'])
+        self.assertEqual(25, second['restart']['retryAfterSeconds'])
+        self.assertEqual(25, second['restart']['backoff']['requiredSeconds'])
+
+    def test_manual_stop_survives_reboots_and_ticks_until_explicitly_cleared(self):
+        guard = self.make_guard()
+        start = 1_700_000_000.0
+
+        marked = guard.mark_manual_stop(
+            'manual-service', reason='operator maintenance', now=start, boot_id='boot-1')
+        self.assertEqual('HOLD_MANUAL_STOP', marked['status'])
+        self.assertTrue(marked['manualStop'])
+
+        denied = guard.authorize_restart('manual-service', now=start + 1, boot_id='boot-1')
+        self.assertFalse(denied['allowed'])
+        self.assertEqual('HOLD_MANUAL_STOP', denied['status'])
+        self.assertEqual('HOLD_MANUAL_STOP', denied['hold']['state'])
+        self.assertEqual(0, denied['retry']['used'])
+        self.assertFalse(denied['restartRecorded'])
+
+        healthy = guard.record_healthy(
+            'manual-service', uptime_seconds=999, now=start + 2, boot_id='boot-1')
+        self.assertFalse(healthy['cleared'])
+        self.assertEqual('HOLD_MANUAL_STOP', healthy['status'])
+
+        rebooted = guard.authorize_restart('manual-service', now=start + 20, boot_id='boot-2')
+        self.assertFalse(rebooted['allowed'])
+        self.assertEqual('HOLD_MANUAL_STOP', rebooted['status'])
+        self.assertEqual(0, rebooted['retry']['used'])
+
+        reloaded = self.make_guard()
+        persisted = reloaded.authorize_restart('manual-service', now=start + 30, boot_id='boot-3')
+        self.assertFalse(persisted['allowed'])
+        self.assertEqual('HOLD_MANUAL_STOP', persisted['status'])
+        persisted_status = reloaded.status('manual-service', now=start + 30, boot_id='boot-3')
+        self.assertEqual('HOLD_MANUAL_STOP', persisted_status['hold']['state'])
+
+        failed_while_stopped = reloaded.handle_failure(
+            'manual-service', exit_code=1, stderr='stopped process probe', now=start + 31, boot_id='boot-3')
+        self.assertFalse(failed_while_stopped['restart']['allowed'])
+        self.assertEqual('HOLD_MANUAL_STOP', failed_while_stopped['restart']['status'])
+        self.assertEqual(0, failed_while_stopped['restart']['retry']['used'])
+
+        with open(self.state_path, encoding='utf-8') as handle:
+            persisted_state = json.load(handle)
+        self.assertIn('manualStop', persisted_state['services']['manual-service'])
+        self.assertEqual('operator maintenance', persisted_state['services']['manual-service']['manualStop']['reason'])
+
+        cleared = reloaded.clear_manual_stop(
+            'manual-service', reason='maintenance complete', now=start + 40, boot_id='boot-3')
+        self.assertTrue(cleared['cleared'])
+        allowed = reloaded.authorize_restart('manual-service', now=start + 41, boot_id='boot-3')
+        self.assertTrue(allowed['allowed'])
+        self.assertEqual('ALLOW_RESTART', allowed['status'])
+        self.assertEqual(1, allowed['retry']['used'])
+
+    def test_cli_manual_stop_commands_and_backoff_base_argument(self):
+        common = [
+            sys.executable, '-B', str(MODULE_PATH),
+            '--state', str(self.state_path), '--boot-id', 'boot-cli', '--backoff-base', '5',
+        ]
+        manual = subprocess.run(
+            common + ['manual-stop', '--service', 'cli-manual', '--reason', 'maintenance', '--json'],
+            capture_output=True, text=True, timeout=20, cwd=str(ROOT))
+        self.assertEqual(0, manual.returncode, manual.stderr + manual.stdout)
+        manual_payload = json.loads(manual.stdout)
+        self.assertEqual('HOLD_MANUAL_STOP', manual_payload['status'])
+
+        denied = subprocess.run(
+            common + ['authorize', '--service', 'cli-manual', '--json'],
+            capture_output=True, text=True, timeout=20, cwd=str(ROOT))
+        self.assertNotEqual(0, denied.returncode, denied.stderr + denied.stdout)
+        denied_payload = json.loads(denied.stdout)
+        self.assertEqual('HOLD_MANUAL_STOP', denied_payload['status'])
+        self.assertEqual(0, denied_payload['retry']['used'])
+
+        cleared = subprocess.run(
+            common + ['clear-manual-stop', '--service', 'cli-manual', '--reason', 'done', '--json'],
+            capture_output=True, text=True, timeout=20, cwd=str(ROOT))
+        self.assertEqual(0, cleared.returncode, cleared.stderr + cleared.stdout)
+        cleared_payload = json.loads(cleared.stdout)
+        self.assertTrue(cleared_payload['cleared'])
+
+        crashed = subprocess.run(
+            common + ['handle-failure', '--service', 'cli-manual', '--exit-code', '1', '--stderr', 'boom', '--json'],
+            capture_output=True, text=True, timeout=20, cwd=str(ROOT))
+        self.assertNotEqual(0, crashed.returncode, crashed.stderr + crashed.stdout)
+        crashed_payload = json.loads(crashed.stdout)
+        self.assertEqual('BACKOFF_WAIT', crashed_payload['restart']['status'])
+        self.assertGreater(crashed_payload['restart']['retryAfterSeconds'], 0)
+        self.assertEqual(0, crashed_payload['restart']['retry']['used'])
+
+
 if __name__ == '__main__':
     unittest.main()

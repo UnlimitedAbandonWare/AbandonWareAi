@@ -10,12 +10,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,6 +35,12 @@ class HybridWebSearchCodexIntegrationTest {
     private static final String QUERY = "Atlas Telescope";
     private static final String LEGACY_SOURCE = "Atlas Telescope overview\nURL: https://example.org/overview";
     private static final String NATIVE_SOURCE = "Atlas Telescope specifications\nURL: https://example.net/specs";
+    private static final String LIMITS_URL = "url:example.org/limits";
+    private static final String LIMITS_FOOTER = "\nURL: https://example.org/limits";
+    private static final String OLD_LIMIT =
+            "As of 2026-10-01, Atlas Telescope allows 100 requests/day." + LIMITS_FOOTER;
+    private static final String NEW_LIMIT =
+            "As of 2026-11-01, Atlas Telescope allows 200 requests/day." + LIMITS_FOOTER;
 
     private final NaverSearchService naver = mock(NaverSearchService.class);
     private final BraveSearchService brave = mock(BraveSearchService.class);
@@ -147,11 +155,88 @@ class HybridWebSearchCodexIntegrationTest {
 
         verify(codex).search(QUERY, baseline, 3, deadline, true);
         assertThat(TraceStore.get("chat.subsystem.codexWebState")).isEqualTo("VERIFIED_OK");
+        assertThat(TraceStore.get("chat.search.freshnessStateBefore")).isEqualTo("UNVERIFIED_RECENCY");
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("UNVERIFIED_RECENCY");
+        assertThat(TraceStore.get("web.codex.sourceUrls")).isEqualTo(Set.of());
+        assertThat(TraceStore.get("web.codex.afterFilterCount")).isEqualTo(1L);
+        assertThat(TraceStore.get("web.codex.contributedCount")).isEqualTo(0L);
         assertThat(TraceStore.get("web.codex.runs")).asList().singleElement().satisfies(row -> {
             var receipt = (Map<?, ?>) row;
             assertThat(receipt.get("afterFilterCount")).isEqualTo(1);
             assertThat(receipt.get("contributionCount")).isEqualTo(0);
         });
+    }
+
+    @Test
+    void liveDatedUpdateReplacesTheLegacySlotAtTheFullMergeCap() {
+        stubComparison(OLD_LIMIT, 1, nativeResult(NEW_LIMIT));
+
+        assertThat(provider.search(QUERY, 1)).containsExactly(NEW_LIMIT);
+        assertThat(TraceStore.get("web.reconcile.updatedSlotCount")).isEqualTo(1L);
+        assertThat(TraceStore.get("web.codex.contributedCount")).isEqualTo(1L);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("FRESH_VERIFIED");
+        assertThat(TraceStore.get("web.codex.sourceUrls")).isEqualTo(Set.of(LIMITS_URL));
+        assertThat(TraceStore.get("web.legacy.sourceUrls")).isEqualTo(Set.of());
+    }
+
+    @Test
+    void unresolvedSameUrlConflictIsRecordedEvenAtTheFullMergeCap() {
+        stubComparison(OLD_LIMIT, 1, nativeResult("Atlas Telescope allows 300 requests/day." + LIMITS_FOOTER));
+
+        assertThat(provider.search(QUERY, 1)).containsExactly(OLD_LIMIT);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("CONFLICT_DETECTED");
+        assertThat(TraceStore.get("web.reconcile.conflictCount")).isEqualTo(1L);
+        assertThat(TraceStore.get("web.codex.contributedCount")).isEqualTo(0L);
+    }
+
+    @Test
+    void rejectedOlderVersionDoesNotCreateAConflictOrVerifyFreshness() {
+        stubComparison(NEW_LIMIT, 1, nativeResult(OLD_LIMIT));
+
+        assertThat(provider.search(QUERY, 1)).containsExactly(NEW_LIMIT);
+        assertThat(TraceStore.get("web.reconcile.olderRejectedCount")).isEqualTo(1L);
+        assertThat(TraceStore.get("web.reconcile.conflictCount")).isEqualTo(0L);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("UNVERIFIED_RECENCY");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = CodexWebSearchService.Mode.class, names = {"CACHED", "INDEXED"})
+    void cachedOrIndexedEvidenceUsesTheCachedStateOnlyWhenAdopted(CodexWebSearchService.Mode mode) {
+        stubComparison(LEGACY_SOURCE, 3, nativeResult(mode, 1, NATIVE_SOURCE));
+
+        assertThat(provider.search(QUERY, 3)).containsExactly(LEGACY_SOURCE, NATIVE_SOURCE);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("CACHED_REUSED");
+        assertThat(TraceStore.get("web.codex.contributedCount")).isEqualTo(1L);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = CodexWebSearchService.Mode.class, names = {"CACHED", "INDEXED"})
+    void cachedOrIndexedDuplicateDoesNotPromoteFreshness(CodexWebSearchService.Mode mode) {
+        stubComparison(LEGACY_SOURCE, 3, nativeResult(mode, 1, LEGACY_SOURCE));
+
+        assertThat(provider.search(QUERY, 3)).containsExactly(LEGACY_SOURCE);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("UNVERIFIED_RECENCY");
+        assertThat(TraceStore.get("web.reconcile.exactDedupedCount")).isEqualTo(1L);
+        assertThat(TraceStore.get("web.reconcile.corroboratedCount")).isEqualTo(0L);
+        assertThat(TraceStore.get("web.codex.contributedCount")).isEqualTo(0L);
+    }
+
+    @Test
+    void liveResultWithNoCompletedSearchDoesNotPromoteFreshness() {
+        stubComparison(LEGACY_SOURCE, 3, nativeResult(CodexWebSearchService.Mode.LIVE, 0, NATIVE_SOURCE));
+
+        assertThat(provider.search(QUERY, 3)).containsExactly(LEGACY_SOURCE);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("UNVERIFIED_RECENCY");
+        assertThat(TraceStore.get("web.codex.afterFilterCount")).isEqualTo(0L);
+    }
+
+    @Test
+    void completedLiveSearchWithoutRelevantEvidenceDoesNotPromoteFreshness() {
+        stubComparison(LEGACY_SOURCE, 3, nativeResult("Garden soil composition\nURL: https://example.net/garden"));
+
+        assertThat(provider.search(QUERY, 3)).containsExactly(LEGACY_SOURCE);
+        assertThat(TraceStore.get("chat.search.freshnessState")).isEqualTo("UNVERIFIED_RECENCY");
+        assertThat(TraceStore.get("web.codex.afterFilterCount")).isEqualTo(0L);
     }
 
     @ParameterizedTest
@@ -174,9 +259,21 @@ class HybridWebSearchCodexIntegrationTest {
         return deadline;
     }
 
+    private void stubComparison(String legacy, int topK, CodexWebSearchService.Attempt attempt) {
+        when(brave.searchWithMeta(eq(QUERY), anyInt())).thenReturn(BraveSearchResult.ok(List.of(legacy), 0));
+        long deadline = allowNativeSearch();
+        when(codex.search(QUERY, List.of(legacy), topK, deadline, true)).thenReturn(attempt);
+    }
+
     private static CodexWebSearchService.Attempt nativeResult(String snippet) {
-        var result = new CodexWebSearchEvents.Result(List.of(snippet), 1, "ok", "", null, 0, null, null, null);
-        return new CodexWebSearchService.Attempt(CodexWebSearchService.Mode.LIVE, result, 0,
+        return nativeResult(CodexWebSearchService.Mode.LIVE, 1, snippet);
+    }
+
+    private static CodexWebSearchService.Attempt nativeResult(
+            CodexWebSearchService.Mode mode, int completedCount, String snippet) {
+        var result = new CodexWebSearchEvents.Result(
+                List.of(snippet), completedCount, "ok", "", null, 0, null, null, null);
+        return new CodexWebSearchService.Attempt(mode, result, 0,
                 System.currentTimeMillis(), null, null);
     }
 }

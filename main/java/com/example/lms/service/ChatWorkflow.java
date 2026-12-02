@@ -150,6 +150,7 @@ import com.example.lms.search.probe.NeedleContributionEvaluator;
 import com.example.lms.search.probe.NeedleOutcomeRewarder;
 import com.example.lms.search.probe.NeedleProbeProperties;
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.nlp.QueryIntentSignals;
@@ -2855,8 +2856,10 @@ public class ChatWorkflow {
                 requestSearchBudget.skip(hints.isAllowWeb() ? "safety-gate" : "search-off");
             } else if (dynamicRoute == com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.LITE_RAG
                     && !routingSignals.compound()
-                    && (Boolean.TRUE.equals(TraceStore.get("chat.search.autoDecision.initialWeb"))
-                            || Boolean.TRUE.equals(TraceStore.get("web.codex.searchCallObserved")))) {
+                    && requestSearchBudget.requested() != com.example.lms.domain.enums.ExecutionMode.SELF_ASK
+                    && ((TraceStore.get("web.legacy.sourceUrls") instanceof java.util.Set<?> legacyUrls && !legacyUrls.isEmpty())
+                            || (TraceStore.get("web.codex.afterFilterCount") instanceof Number codexMatched
+                                    && codexMatched.intValue() > 0))) {
                 hints.setEnableSelfAsk(false);
                 requestSearchBudget.skip("lite-rag-prefetched");
             } else if (requestSearchBudget.requested() == com.example.lms.domain.enums.ExecutionMode.SELF_ASK) {
@@ -11171,6 +11174,12 @@ public class ChatWorkflow {
                         || legacy == SubsystemState.EXECUTED_NO_EVIDENCE);
         Set<?> legacyUrls = TraceStore.get("web.legacy.sourceUrls") instanceof Set<?> s ? s : Set.of();
         Set<?> codexUrls = TraceStore.get("web.codex.sourceUrls") instanceof Set<?> s ? s : Set.of();
+        Set<?> codexAdoptedKeys = TraceStore.get("web.codex.adoptedContentKeys") instanceof Set<?> s ? s : Set.of();
+        Set<?> legacyAdoptedKeys = TraceStore.get("web.legacy.adoptedContentKeys") instanceof Set<?> s ? s : Set.of();
+        Set<?> conflictContentKeys = TraceStore.get("web.reconcile.conflictContentKeys") instanceof Set<?> s
+                ? s : Set.of();
+        boolean hasVersionAttribution = !codexAdoptedKeys.isEmpty() || !legacyAdoptedKeys.isEmpty()
+                || !conflictContentKeys.isEmpty();
         for (Content doc : webDocs) {
             String rawUrl = RagEvidenceAttributionService.publicContentSourceUrl(doc);
             if (!webSources.contains(rawUrl)) continue;
@@ -11183,6 +11192,23 @@ public class ChatWorkflow {
             String canonUrl = rawUrl == null ? null : com.example.lms.service.rag.fusion.UrlCanonicalKey.of(rawUrl);
             boolean inCodexUrls = canonUrl != null && codexUrls.contains(canonUrl);
             boolean inLegacyUrls = canonUrl != null && legacyUrls.contains(canonUrl);
+            if (hasVersionAttribution) {
+                String contentKey = webLaneContentKey(doc, canonUrl);
+                boolean inLegacyKey = contentKey != null && legacyAdoptedKeys.contains(contentKey);
+                boolean inCodexKey = contentKey != null && (codexAdoptedKeys.contains(contentKey)
+                        || (conflictContentKeys.contains(contentKey) && !inLegacyKey));
+                boolean codexProvider = "codex_auth".equals(provider) || "codex".equals(provider);
+                if (inCodexKey || (!inLegacyKey && (codexProvider || codexOnly))) {
+                    lanes.add("CODEX_WEB");
+                }
+                if (inLegacyKey || (!inCodexKey && !codexProvider
+                        && (Set.of("brave", "naver", "exa", "gemini", "google").contains(provider)
+                            || (inLegacyUrls && !inCodexUrls && !codexOnly)
+                            || (freshWeb && !nativeContributed && codex != SubsystemState.VERIFIED_OK)))) {
+                    lanes.add("LEGACY_WEB");
+                }
+                continue;
+            }
             if ("codex_auth".equals(provider) || "codex".equals(provider) || inCodexUrls || codexOnly) {
                 lanes.add("CODEX_WEB");
             }
@@ -11207,15 +11233,29 @@ public class ChatWorkflow {
         return lanes.isEmpty() ? null : String.join(",", lanes);
     }
 
+    private static String webLaneContentKey(Content doc, String canonicalUrl) {
+        if (canonicalUrl == null || canonicalUrl.isBlank()) return null;
+        var segment = doc.textSegment();
+        var metadata = segment.metadata() == null ? Map.of() : segment.metadata().toMap();
+        String version = Objects.toString(metadata.get("contentVersion"), "").strip();
+        if (version.isEmpty()) {
+            version = Objects.toString(metadata.get("sourceRevision"), "").strip();
+        }
+        if (version.isEmpty()) {
+            version = SameUrlEvidenceReconciler.contentVersionHash(segment.text());
+        }
+        return canonicalUrl + "#" + version;
+    }
+
     static FinalVerificationReleaseDecision applyGroundedWebUnverifiedRelease(
             FinalVerificationReleaseDecision base, String draft, String mode, QueryDomain domain,
             String question, RagEvidenceAttributionService.PromotionResult promotion,
             List<RagEvidenceMetadata> evidence, RagEvidenceAttributionService attribution) {
         if (!"verification_insufficient_guidance".equals(base.reasonCode())
                 && !"claim_source_binding_unresolved".equals(base.reasonCode())) return base;
-        if (!"FACT".equalsIgnoreCase(mode) && !"STRICT".equalsIgnoreCase(mode)
-                && domain != null && (domain.isLowRisk() || domain == QueryDomain.STUDY)
-                && !isHighRiskQueryText(question) && draft != null && usableGroundedWebDraft(draft, evidence)
+        if ("FACT".equalsIgnoreCase(mode) || "STRICT".equalsIgnoreCase(mode)
+                || domain == null || (!domain.isLowRisk() && domain != QueryDomain.STUDY)
+                || isHighRiskQueryText(question) || draft == null || !usableGroundedWebDraft(draft, evidence)
                 || promotion == null || promotion.status() != RagEvidenceAttributionService.PromotionStatus.PROMOTED
                 || attribution == null || evidence.stream().noneMatch(item -> "WEB".equals(item.kind()))) return base;
         return new FinalVerificationReleaseDecision(attribution.appendFinalEvidenceAppendix(draft, evidence),

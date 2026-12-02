@@ -7197,7 +7197,33 @@ public class ChatApiController {
                 settingsService.getAllSettings(),
                 isAdmin && traceOwner && (debug || exposeTrace),
                 traceOwner,
+                traceOwner ? latestSessionRunState(id) : null,
                 log);
+    }
+
+    private Map<String, Object> latestSessionRunState(Long sessionId) {
+        try {
+            var view = runRegistry.currentRunToken(sessionId)
+                    .flatMap(token -> runRegistry.describeExact(sessionId, token))
+                    .filter(ChatRunRegistry.RunView::current)
+                    .orElse(null);
+            if (view == null) return null;
+            var status = view.status();
+            var outcome = view.outcome();
+            return Map.of(
+                    "running", status == ChatRunRegistry.Status.RUNNING || status == ChatRunRegistry.Status.COMMITTING,
+                    "runStatus", status.name().toLowerCase(java.util.Locale.ROOT),
+                    "terminal", view.terminal(),
+                    "currentRun", view.current(),
+                    "persisted", outcome != null && outcome.persisted(),
+                    "generationOutcome", outcome == null ? "not_observed" : outcome.generationOutcome(),
+                    "terminalReason", outcome == null ? "not_observed" : outcome.terminalReason(),
+                    "finalDeliveryFailureReason",
+                            outcome == null ? "not_observed" : outcome.finalDeliveryFailureReason());
+        } catch (RuntimeException suppressed) {
+            logSuppressed("chat.sessionDetail.latestRunState");
+            return null;
+        }
     }
 
     @GetMapping("/sessions/{id}/traces/{snapshotId}/html")
@@ -7463,7 +7489,13 @@ public class ChatApiController {
     }
 
     public record SessionDetail(Long id, String title, LocalDateTime createdAt, List<MessageDto> messages,
-            String modelUsed, java.util.Map<String, Object> settings, List<TurnTraceDto> turnTraces) {
+            String modelUsed, Map<String, Object> settings, List<TurnTraceDto> turnTraces,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Map<String, Object> latestRunState) {
+        public SessionDetail(Long id, String title, LocalDateTime createdAt, List<MessageDto> messages,
+                String modelUsed, Map<String, Object> settings, List<TurnTraceDto> turnTraces) {
+            this(id, title, createdAt, messages, modelUsed, settings, turnTraces, null);
+        }
     }
 
     public record SessionInfo(Long id, String title, String answerMode, Long lastTraceTurnId) {

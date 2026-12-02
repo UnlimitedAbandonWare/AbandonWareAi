@@ -62,6 +62,7 @@ function createChatMobileContinuity(env = {}) {
     resyncInFlight: null,
     interval: null,
     badgeObserver: null,
+    syncingBadge: false,
     disposers: []
   };
 
@@ -150,11 +151,19 @@ function createChatMobileContinuity(env = {}) {
     return writeOwnedSession(sid, owner);
   }
 
+  function canRestoreSurface() {
+    const d = doc();
+    const input = d?.getElementById?.("messageInput");
+    return !win()?.isChatSendInFlight?.()
+      && d?.getElementById?.("chatWindow")?.getAttribute?.("aria-busy") !== "true"
+      && !(input && d.activeElement === input && input.value?.trim());
+  }
+
   // Restore after a mobile tab kill/reopen: sessionStorage is empty but the
   // durable record and the verified owner still match.
   async function restoreOwnedSession() {
     const record = readOwnedSession();
-    if (!record || currentSessionId()) return false;
+    if (!record || currentSessionId() || state.restoreInFlight || !canRestoreSurface()) return false;
     const owner = verifiedOwnerScopeId();
     if (!owner) return false; // owner verification pending; keep the record
     if (record.ownerScopeId !== owner) {
@@ -167,9 +176,14 @@ function createChatMobileContinuity(env = {}) {
     const w = win();
     try {
       if (typeof w?.selectSessionCandidate === "function") {
-        const selected = await w.selectSessionCandidate(Number(record.sessionId));
+        const selected = await w.selectSessionCandidate(Number(record.sessionId), canRestoreSurface);
         if (selected) return true;
       }
+      if (!canRestoreSurface()) {
+        state.restoreAttemptedFor = null;
+        return false;
+      }
+      if (currentSessionId() || verifiedOwnerScopeId() !== owner) return false;
       const row = sessionListRoot()?.querySelector?.(
         `[data-session-list-row][data-session-id="${record.sessionId}"]`);
       if (row && typeof row.click === "function") {
@@ -179,7 +193,7 @@ function createChatMobileContinuity(env = {}) {
       // List not rendered yet: seed the pointer and let chat.js hydrate it.
       session()?.setItem(CURRENT_SESSION_STORAGE_KEY, record.sessionId);
       if (typeof w?.reconcileRestoredSessionTranscript === "function") {
-        w.reconcileRestoredSessionTranscript();
+        w.reconcileRestoredSessionTranscript(canRestoreSurface);
         return true;
       }
       if (typeof w?.refreshSessionList === "function") {
@@ -197,6 +211,7 @@ function createChatMobileContinuity(env = {}) {
 
   // Session list + completed server answers catch up after a background resume.
   function resyncActiveSurface(reason = "resume") {
+    if (!canRestoreSurface()) return Promise.resolve(false);
     const at = now();
     if (at - state.lastResyncAt < RESYNC_DEBOUNCE_MS) {
       return state.resyncInFlight || Promise.resolve(false);
@@ -213,12 +228,13 @@ function createChatMobileContinuity(env = {}) {
       } catch {
         // list refresh is best-effort; transcript resync still runs
       }
+      if (!canRestoreSurface()) return false;
       try {
         if (currentSessionId()) {
           if (typeof w?.scheduleRestoredSessionTranscriptReconcile === "function") {
-            w.scheduleRestoredSessionTranscriptReconcile();
+            w.scheduleRestoredSessionTranscriptReconcile(canRestoreSurface);
           } else if (typeof w?.reconcileRestoredSessionTranscript === "function") {
-            w.reconcileRestoredSessionTranscript();
+            w.reconcileRestoredSessionTranscript(canRestoreSurface);
           }
         } else {
           await restoreOwnedSession();
@@ -249,19 +265,25 @@ function createChatMobileContinuity(env = {}) {
   // The badge names the model for the NEXT request; the applied/response model
   // belongs to the status pill and must not overwrite it.
   function syncRequestedModelBadge() {
-    const badge = requestedBadge();
-    const model = requestedModel();
-    if (!badge || !model) return false;
-    const writeBadge = win()?.setCurrentModelBadge;
-    if (typeof writeBadge === "function") {
-      writeBadge(model);
+    if (state.syncingBadge) return false;
+    state.syncingBadge = true;
+    try {
+      const badge = requestedBadge();
+      const model = requestedModel();
+      if (!badge || !model) return false;
+      const writeBadge = win()?.setCurrentModelBadge;
+      if (typeof writeBadge === "function") {
+        writeBadge(model);
+        return true;
+      }
+      const label = `Current model: ${model}`;
+      if (badge.textContent !== model) badge.textContent = model;
+      if (badge.title !== label) badge.title = label;
+      if (badge.getAttribute?.("aria-label") !== label) badge.setAttribute?.("aria-label", label);
       return true;
+    } finally {
+      try { state.badgeObserver?.takeRecords?.(); } finally { state.syncingBadge = false; }
     }
-    if (badge.textContent === model) return true;
-    badge.textContent = model;
-    badge.title = `Current model: ${model}`;
-    badge.setAttribute?.("aria-label", `Current model: ${model}`);
-    return true;
   }
 
   function listen(target, type, handler, options) {
@@ -275,8 +297,11 @@ function createChatMobileContinuity(env = {}) {
     const styles = document.body?.style;
     if (!viewport || !styles) return;
     const update = () => {
-      const inset = document.activeElement?.id === "messageInput" && viewport.scale === 1
-        ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0;
+      const { height, offsetTop, scale } = viewport;
+      const innerHeight = window.innerHeight;
+      const inset = document.activeElement?.id === "messageInput" && scale === 1
+        && [innerHeight, height, offsetTop].every(Number.isFinite)
+        ? Math.max(0, innerHeight - Math.max(0, height) - Math.max(0, offsetTop)) : 0;
       styles.setProperty("--chat-keyboard-inset", `${Math.round(inset)}px`);
     };
     listen(viewport, "resize", update);
@@ -339,7 +364,9 @@ function createChatMobileContinuity(env = {}) {
     const Observer = env.MutationObserver || w.MutationObserver;
     const badge = requestedBadge();
     if (typeof Observer === "function" && badge) {
-      state.badgeObserver = new Observer(() => microtask(syncRequestedModelBadge));
+      state.badgeObserver = new Observer(() => {
+        if (!state.syncingBadge) syncRequestedModelBadge();
+      });
       state.badgeObserver.observe(badge, { childList: true, characterData: true, subtree: true });
     }
 

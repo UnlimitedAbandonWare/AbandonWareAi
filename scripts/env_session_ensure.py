@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Bounded Tier 1/2 environment probe and guarded post-boot recovery trigger.
+
+The probe deliberately uses only local sockets and redacted receipts.  It never
+runs service-specific PowerShell probes, never reads credential material, and
+never waits for a recovery child it spawned.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+recovery_catalog = None
+recovery_catalog_attempted = False
+
+
+def _get_recovery_catalog():
+    """Import the large recovery module only when the fast static path is inconclusive."""
+    global recovery_catalog, recovery_catalog_attempted
+    if recovery_catalog_attempted:
+        return recovery_catalog
+    recovery_catalog_attempted = True
+    try:
+        import post_boot_recover as catalog
+        recovery_catalog = catalog
+    except Exception:  # pragma: no cover - catastrophic import failure is reported in-band
+        recovery_catalog = None
+    return recovery_catalog
+
+SCHEMA = "env-session-ensure/v1"
+FAST_SOCKET_TIMEOUT_CAP_SEC = 0.18
+LATEST_RECEIPT_MAX_AGE_SEC = 30 * 60
+OAUTH_RECEIPT_MAX_AGE_SEC = 30 * 60
+MEMSYNC_RECEIPT_MAX_AGE_SEC = 30 * 60
+LIVESTATE_RECEIPT_MAX_AGE_SEC = 24 * 3600
+HOLD_STATES = {"HOLD_MANUAL_STOP", "HOLD_FATAL"}
+POSITIVE_RECEIPT_STATUSES = {
+    "attached", "done", "fresh", "healthy", "ok", "ready", "recovered", "running", "success", "up",
+}
+NEGATIVE_RECEIPT_STATUSES = {
+    "access_blocked", "blocked", "down", "error", "failed", "held", "missing", "not_run",
+    "reauth_required", "stale", "transient",
+}
+
+
+class FastServiceSpec:
+    __slots__ = ("name", "kind", "ports", "tier", "critical", "stage")
+
+    def __init__(self, name, kind, ports=(), tier="tier2_normal", critical=False, stage="core"):
+        self.name = name
+        self.kind = kind
+        self.ports = tuple(ports)
+        self.tier = tier
+        self.critical = critical
+        self.stage = stage
+
+
+# Static mirror of the Tier 1/2 recovery catalog used only for the all-healthy fast path.
+# If any row is not healthy the larger recovery catalog is imported and remains authoritative.
+STATIC_FAST_SPECS = (
+    FastServiceSpec("caddy-https-443", "tcp", (443,), "tier1_critical", True),
+    FastServiceSpec("rag-backend-18180", "tcp", (18180,), "tier1_critical", True),
+    FastServiceSpec("ollama-embed-11435", "tcp", (11435,), "tier1_critical", True),
+    FastServiceSpec("chatgpt-oauth-keepalive", "oauth", (), "tier1_critical", True),
+    FastServiceSpec("spring-dev", "tcp", (18190,)),
+    FastServiceSpec("memsync", "core-memsync"),
+    FastServiceSpec("livestate", "core-livestate"),
+    FastServiceSpec("devin-dispatcher", "core-devin"),
+    FastServiceSpec("devin-sub-ticker", "devin-sub-ticker"),
+    FastServiceSpec("grok-telegram-bridge", "telegram-bridge"),
+)
+
+
+def _read_json(path):
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).timestamp()
+
+
+def _receipt_age_seconds(payload, path, now_epoch):
+    for key in ("finishedAtUtc", "atUtc", "updatedAtUtc", "timeUtc"):
+        epoch = _parse_time(payload.get(key) if isinstance(payload, dict) else None)
+        if epoch is not None:
+            return max(0.0, now_epoch - epoch)
+    try:
+        return max(0.0, now_epoch - Path(path).stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _service_specs(root):
+    catalog = _get_recovery_catalog()
+    if catalog is None:
+        return ()
+    try:
+        base = tuple(catalog.default_specs())
+    except Exception:
+        return ()
+    try:
+        dropins = tuple(catalog.load_manifest_dropins(Path(root), base))
+    except Exception:
+        dropins = ()
+    return base + dropins
+
+
+def _tcp_probe_many(endpoints, timeout_sec):
+    if not endpoints:
+        return {}
+    probe_timeout = max(0.02, min(FAST_SOCKET_TIMEOUT_CAP_SEC, float(timeout_sec or 0.5)))
+
+    def one(item):
+        key, host, port = item
+        started = time.perf_counter()
+        try:
+            with socket.create_connection((host, int(port)), timeout=probe_timeout):
+                return key, {"ok": True, "elapsedMs": round((time.perf_counter() - started) * 1000.0, 2)}
+        except OSError as exc:
+            return key, {
+                "ok": False,
+                "error": exc.__class__.__name__,
+                "elapsedMs": round((time.perf_counter() - started) * 1000.0, 2),
+            }
+
+    expanded = []
+    for service, host, port in endpoints:
+        key = (service, int(port))
+        expanded.append((key, host, int(port)))
+    workers = min(8, len(expanded))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="env-ensure-tcp") as pool:
+        return dict(pool.map(one, expanded))
+
+
+def _latest_health_index(latest):
+    statuses = {}
+    if not isinstance(latest, dict):
+        return statuses
+    for stage in latest.get("stages") or []:
+        if not isinstance(stage, dict) or stage.get("name") != "health":
+            continue
+        detail = stage.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("statuses"), dict):
+            for name, value in detail["statuses"].items():
+                if isinstance(value, str):
+                    statuses[name] = value
+    for section in ("services", "bridges"):
+        rows = latest.get(section)
+        if not isinstance(rows, dict):
+            continue
+        for name, row in rows.items():
+            if name in statuses or not isinstance(row, dict):
+                continue
+            probe = row.get("probeBefore")
+            if isinstance(probe, dict) and isinstance(probe.get("status"), str):
+                statuses[name] = probe["status"]
+            elif row.get("status") in {"ATTACHED", "RECOVERED"}:
+                statuses[name] = "healthy"
+    return statuses
+
+
+def _receipt_positive(payload):
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("status", payload.get("state"))
+    if not isinstance(value, str):
+        return None
+    lowered = value.strip().lower()
+    if lowered in POSITIVE_RECEIPT_STATUSES:
+        return True
+    if lowered in NEGATIVE_RECEIPT_STATUSES:
+        return False
+    return None
+
+
+def _check_oauth_receipt(root, now_epoch):
+    path = Path(root) / "var" / "chatgpt-oauth-keepalive.json"
+    if not path.is_file():
+        return {"status": "down", "probe": "receipt", "detail": "oauth-receipt-missing"}
+    payload = _read_json(path)
+    if payload is None:
+        return {"status": "down", "probe": "receipt", "detail": "oauth-receipt-unreadable"}
+    age = _receipt_age_seconds(payload, path, now_epoch)
+    if age is None:
+        return {"status": "down", "probe": "receipt", "detail": "oauth-receipt-time-unknown"}
+    if age > OAUTH_RECEIPT_MAX_AGE_SEC:
+        return {"status": "down", "probe": "receipt", "detail": "oauth-receipt-stale", "ageSeconds": round(age, 1)}
+    positive = _receipt_positive(payload)
+    if positive is False:
+        return {
+            "status": "down",
+            "probe": "receipt",
+            "detail": "oauth-status-%s" % payload.get("status", payload.get("state", "negative")),
+            "ageSeconds": round(age, 1),
+        }
+    return {"status": "healthy", "probe": "receipt", "detail": "oauth-receipt-fresh", "ageSeconds": round(age, 1)}
+
+
+def _fresh_file_receipt(path, max_age, now_epoch, missing_detail, payload=None):
+    path = Path(path)
+    if not path.is_file():
+        return {"status": "down", "probe": "receipt", "detail": missing_detail}
+    if payload is not None and isinstance(payload.get("epoch"), (int, float)):
+        age = max(0.0, now_epoch - float(payload["epoch"]))
+    else:
+        try:
+            age = max(0.0, now_epoch - path.stat().st_mtime)
+        except OSError:
+            return {"status": "down", "probe": "receipt", "detail": missing_detail + "-time-unknown"}
+    if age > max_age:
+        return {"status": "down", "probe": "receipt", "detail": missing_detail + "-stale", "ageSeconds": round(age, 1)}
+    return {"status": "healthy", "probe": "receipt", "detail": missing_detail + "-fresh", "ageSeconds": round(age, 1)}
+
+
+def _check_memsync_receipt(root, now_epoch):
+    path = Path(root) / "data" / "agent-handoff" / "shared-memory" / "heartbeat.json"
+    payload = _read_json(path)
+    if payload is None:
+        return {"status": "down", "probe": "receipt", "detail": "memsync-heartbeat-missing"}
+    return _fresh_file_receipt(path, MEMSYNC_RECEIPT_MAX_AGE_SEC, now_epoch, "memsync-heartbeat", payload)
+
+
+def _check_livestate_receipt(now_epoch):
+    try:
+        base = recovery_catalog.tools_root() if recovery_catalog is not None else Path(os.environ.get("AWX_TOOLS_ROOT", r"C:\Users\nninn\grokbot-tools"))
+    except Exception:
+        base = Path(os.environ.get("AWX_TOOLS_ROOT", r"C:\Users\nninn\grokbot-tools"))
+    return _fresh_file_receipt(base / "live-state" / "LIVE_STATE.md", LIVESTATE_RECEIPT_MAX_AGE_SEC, now_epoch, "livestate-receipt")
+
+
+def _pid_alive_fast(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+        except Exception:
+            return False
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _check_devin_sub_receipt():
+    if recovery_catalog is not None and hasattr(recovery_catalog, "devin_sub_root"):
+        try:
+            runtime_path = recovery_catalog.devin_sub_root() / "tick-runtime.json"
+        except Exception:
+            runtime_path = Path(os.environ.get("DEVIN_SUB_ROOT", "")) / "tick-runtime.json"
+    else:
+        runtime_path = Path(os.environ.get("DEVIN_SUB_ROOT", "")) / "tick-runtime.json"
+    payload = _read_json(runtime_path)
+    if payload is None:
+        return {"status": "down", "probe": "receipt", "detail": "tick-runtime-missing"}
+    try:
+        pid = int(payload.get("pid"))
+    except (TypeError, ValueError):
+        return {"status": "down", "probe": "receipt", "detail": "tick-runtime-pid-invalid"}
+    alive = _pid_alive_fast(pid)
+    return {
+        "status": "healthy" if alive else "down",
+        "probe": "receipt",
+        "detail": "tickRuntimePid=%d;alive=%s" % (pid, str(alive).lower()),
+    }
+
+
+def _check_latest_receipt(service, latest, latest_age):
+    if latest is None:
+        return {"status": "down", "probe": "receipt", "detail": "latest-receipt-missing"}
+    if latest_age is None:
+        return {"status": "down", "probe": "receipt", "detail": "latest-receipt-time-unknown"}
+    if latest_age > LATEST_RECEIPT_MAX_AGE_SEC:
+        return {"status": "down", "probe": "receipt", "detail": "latest-receipt-stale", "ageSeconds": round(latest_age, 1)}
+    status = _latest_health_index(latest).get(service)
+    row = {"status": "healthy" if status == "healthy" else "down", "probe": "receipt", "ageSeconds": round(latest_age, 1)}
+    row["detail"] = "latest-health-%s" % (status or "missing")
+    return row
+
+
+def _evaluate_services(root, specs, timeout_sec, now_epoch):
+    endpoints = []
+    for spec in specs:
+        if spec.kind == "tcp":
+            for port in spec.ports:
+                endpoints.append((spec.name, "127.0.0.1", port))
+    tcp = _tcp_probe_many(endpoints, timeout_sec)
+
+    latest_path = Path(root) / "var" / "post-boot-recovery" / "latest.json"
+    latest = _read_json(latest_path)
+    latest_age = _receipt_age_seconds(latest or {}, latest_path, now_epoch) if latest is not None else None
+
+    rows = []
+    for spec in specs:
+        if spec.kind == "tcp":
+            checks = [tcp.get((spec.name, int(port)), {"ok": False, "error": "not-probed"}) for port in spec.ports]
+            closed = [int(port) for port, check in zip(spec.ports, checks) if not check.get("ok")]
+            row = {
+                "status": "healthy" if spec.ports and not closed else "down",
+                "probe": "socket",
+                "detail": "closedPorts=%s" % closed,
+                "portCount": len(spec.ports),
+            }
+            if checks:
+                row["elapsedMs"] = round(max(float(check.get("elapsedMs") or 0.0) for check in checks), 2)
+        elif spec.name == "chatgpt-oauth-keepalive":
+            row = _check_oauth_receipt(root, now_epoch)
+        elif spec.name == "memsync":
+            row = _check_memsync_receipt(root, now_epoch)
+        elif spec.name == "livestate":
+            row = _check_livestate_receipt(now_epoch)
+        elif spec.kind == "devin-sub-ticker":
+            row = _check_devin_sub_receipt()
+        else:
+            row = _check_latest_receipt(spec.name, latest, latest_age)
+        tier_name = getattr(spec, "tier", "")
+        tier = 1 if tier_name == "tier1_critical" or (not tier_name and getattr(spec, "critical", False)) else 2
+        row.update({
+            "id": spec.name,
+            "tier": tier,
+            "stage": getattr(spec, "stage", ""),
+            "kind": getattr(spec, "kind", ""),
+        })
+        rows.append(row)
+    return rows
+
+
+def _guard_holds(root, service_names):
+    path = Path(root) / "var" / "post-boot-recovery" / "restart-guard-state.json"
+    payload = _read_json(path)
+    rows = payload.get("services") if isinstance(payload, dict) else None
+    holds = {}
+    if not isinstance(rows, dict):
+        return holds
+    for name in service_names:
+        row = rows.get(name)
+        if not isinstance(row, dict):
+            continue
+        manual = row.get("manualStop") if isinstance(row.get("manualStop"), dict) else {}
+        hold = row.get("hold") if isinstance(row.get("hold"), dict) else {}
+        state = row.get("status") if isinstance(row.get("status"), str) else ""
+        hold_state = manual.get("state") or hold.get("state") or state
+        if state in HOLD_STATES or hold_state in HOLD_STATES or hold.get("fatal") is True or manual:
+            if hold_state in HOLD_STATES:
+                resolved_state = hold_state
+            elif hold.get("fatal") is True:
+                resolved_state = "HOLD_FATAL"
+            elif manual:
+                resolved_state = "HOLD_MANUAL_STOP"
+            else:
+                resolved_state = state
+            holds[name] = {
+                "state": resolved_state,
+                "reason": manual.get("reason") or hold.get("reason") or hold.get("cause") or row.get("status") or "held",
+            }
+    return holds
+
+
+def _recover_lock_state(root):
+    path = Path(root) / "var" / "post-boot-recovery" / "recover.lock"
+    if not path.exists():
+        return {"held": False, "state": "absent", "path": str(path)}
+    try:
+        with path.open("r+b") as stream:
+            if os.name == "nt":
+                import msvcrt
+
+                stream.seek(0)
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return {"held": True, "state": "held", "path": str(path)}
+                try:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return {"held": True, "state": "held", "path": str(path)}
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        return {"held": False, "state": "unheld", "path": str(path)}
+    except OSError as exc:
+        return {"held": True, "state": "inspect-error-%s" % exc.__class__.__name__, "path": str(path)}
+
+
+def _pythonw_executable():
+    if os.name == "nt":
+        candidate = Path(sys.executable).with_name("pythonw.exe")
+        return str(candidate) if candidate.is_file() else "pythonw.exe"
+    return sys.executable
+
+
+def _spawn_recovery(root):
+    script = Path(root) / "scripts" / "post_boot_recover.py"
+    if not script.is_file():
+        return {"spawned": False, "reason": "post-boot-recover-missing"}
+    argv = [_pythonw_executable(), "-B", "scripts/post_boot_recover.py", "--watchdog-tick"]
+    kwargs = {
+        "cwd": str(root),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+    except OSError as exc:
+        return {"spawned": False, "reason": "spawn-%s" % exc.__class__.__name__, "argv": argv}
+    return {"spawned": True, "pid": proc.pid, "argv": argv, "detached": True}
+
+
+def _write_meta(root, result):
+    path = Path(root) / "var" / "post-boot-recovery" / "env-session-meta.json"
+    meta = {
+        "schema": SCHEMA,
+        "status": result.get("status"),
+        "healthy": result.get("healthy"),
+        "checkedAtUtc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "elapsedMs": result.get("elapsedMs"),
+        "counts": result.get("counts"),
+        "downServices": result.get("downServices"),
+        "heldServices": result.get("heldServices"),
+        "recovery": result.get("recovery"),
+        "services": [
+            {key: row.get(key) for key in ("id", "tier", "status", "probe", "detail")}
+            for row in result.get("services", [])
+        ],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=str(path.parent), prefix=".env-session-meta.", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            json.dump(meta, handle, ensure_ascii=True, indent=2, sort_keys=True)
+            handle.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(path)
+
+
+def ensure_environment(root=None, ensure=False, refresh_meta=False, timeout_sec=0.5):
+    """Probe Tier 1/2 health and optionally trigger one detached recovery tick."""
+    started = time.perf_counter()
+    now_epoch = time.time()
+    root_path = Path(root) if root is not None else ROOT
+    try:
+        root_path = root_path.resolve()
+    except OSError:
+        root_path = Path(root_path)
+
+    try:
+        rows = _evaluate_services(root_path, STATIC_FAST_SPECS, timeout_sec, now_epoch)
+        catalog_mode = "static-fast"
+        if not rows or any(row.get("status") != "healthy" for row in rows):
+            specs = _service_specs(root_path)
+            rows = _evaluate_services(root_path, specs, timeout_sec, now_epoch)
+            catalog_mode = "recovery-catalog"
+        holds = _guard_holds(root_path, [row["id"] for row in rows])
+        for row in rows:
+            if row["id"] in holds:
+                row["hold"] = holds[row["id"]]
+
+        down = [row["id"] for row in rows if row.get("status") == "down"]
+        unknown = [row["id"] for row in rows if row.get("status") not in {"healthy", "down"}]
+        held_down = [row["id"] for row in rows if row.get("status") == "down" and row.get("hold")]
+        eligible_down = [row["id"] for row in rows if row.get("status") == "down" and not row.get("hold")]
+        lock = _recover_lock_state(root_path)
+        recovery = {"needed": bool(down), "spawned": False, "reason": "not-requested" if not ensure else "not-needed"}
+
+        if not rows:
+            status = "ERROR"
+            recovery["reason"] = "service-catalog-empty"
+        elif down:
+            if not ensure:
+                status = "DEGRADED"
+            elif not eligible_down:
+                status = "HELD"
+                recovery["reason"] = "all-down-services-held"
+            elif lock.get("held"):
+                status = "RECOVERY_LOCKED"
+                recovery["reason"] = "recover-lock-%s" % lock.get("state", "held")
+            else:
+                recovery = _spawn_recovery(root_path)
+                recovery["needed"] = True
+                status = "RECOVERY_SPAWNED" if recovery.get("spawned") else "RECOVERY_ERROR"
+        elif unknown:
+            status = "UNKNOWN"
+            recovery["reason"] = "probe-unknown-no-spawn"
+        else:
+            status = "HEALTHY"
+            recovery["reason"] = "all-fast-tier-services-healthy"
+
+        result = {
+            "schema": SCHEMA,
+            "status": status,
+            "healthy": status == "HEALTHY",
+            "ensure": bool(ensure),
+            "refreshMeta": bool(refresh_meta),
+            "timeoutSec": float(timeout_sec),
+            "root": str(root_path),
+            "catalogMode": catalog_mode,
+            "counts": {
+                "total": len(rows),
+                "healthy": sum(1 for row in rows if row.get("status") == "healthy"),
+                "down": len(down),
+                "unknown": len(unknown),
+                "held": len(held_down),
+            },
+            "downServices": down,
+            "unknownServices": unknown,
+            "heldServices": held_down,
+            "lock": lock,
+            "recovery": recovery,
+            "services": rows,
+        }
+    except Exception as exc:  # fail-soft hook contract: report, never raise into a session hook
+        result = {
+            "schema": SCHEMA,
+            "status": "ERROR",
+            "healthy": False,
+            "ensure": bool(ensure),
+            "refreshMeta": bool(refresh_meta),
+            "timeoutSec": float(timeout_sec),
+            "root": str(root_path),
+            "error": exc.__class__.__name__,
+            "counts": {"total": 0, "healthy": 0, "down": 0, "unknown": 0, "held": 0},
+            "downServices": [],
+            "unknownServices": [],
+            "heldServices": [],
+            "services": [],
+            "recovery": {"needed": False, "spawned": False, "reason": "probe-error"},
+        }
+
+    result["elapsedMs"] = round((time.perf_counter() - started) * 1000.0, 2)
+    if refresh_meta:
+        try:
+            result["metaPath"] = _write_meta(root_path, result)
+        except OSError as exc:
+            result["metaError"] = exc.__class__.__name__
+    result["elapsedMs"] = round((time.perf_counter() - started) * 1000.0, 2)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    parser.add_argument("--ensure", action="store_true", help="spawn one guarded detached recovery tick when a down service is eligible")
+    parser.add_argument("--refresh-meta", action="store_true", help="refresh var/post-boot-recovery/env-session-meta.json with the redacted result")
+    parser.add_argument("--timeout-sec", type=float, default=0.5, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    result = ensure_environment(ensure=args.ensure, refresh_meta=args.refresh_meta, timeout_sec=args.timeout_sec)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+    else:
+        print("%s healthy=%s down=%s recovery=%s elapsedMs=%s" % (
+            result.get("status"), result.get("healthy"), ",".join(result.get("downServices") or []) or "-",
+            result.get("recovery", {}).get("reason"), result.get("elapsedMs"),
+        ))
+    return 0 if result.get("status") != "ERROR" else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

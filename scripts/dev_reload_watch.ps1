@@ -4,7 +4,9 @@ param(
     [switch]$MetaDisplay,
     [ValidateRange(1,65535)][int]$Port = 18180,
     [ValidateRange(500,60000)][int]$DebounceMs = 2500,
-    [ValidateRange(10,600)][int]$RestartCooldownSeconds = 45
+    [ValidateRange(10,600)][int]$RestartCooldownSeconds = 45,
+    [ValidateRange(1,3600)][int]$MaxCoalesceDelaySec = 120,
+    [Alias('DryRun')][switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,7 +15,7 @@ $script:WatchPort = if ($Port -lt 1) { 18180 } else { [int]$Port }
 # Shared runtime detection (role/port/manifest) lives in the launcher; dot-source
 # it so the watcher classifies a protected wear runtime exactly like the restart
 # path does. Its own param() block resets same-named variables, so re-assert ours.
-. (Join-Path $PSScriptRoot 'start_rag_stack.ps1')
+if (-not $CheckOnly) { . (Join-Path $PSScriptRoot 'start_rag_stack.ps1') }
 $Port = $script:WatchPort
 $MetaDisplay = $script:WatchMetaDisplay
 
@@ -21,7 +23,6 @@ $script:RagRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $script:LogDir = Join-Path $script:RagRoot 'var\dev-reload'
 $script:LogFile = Join-Path $script:LogDir 'dev-reload.log'
 $script:StateFile = Join-Path $script:LogDir 'watch.state.json'
-New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
 
 function Write-DevReload([string]$Message) {
     $line = '{0} [DEV-RELOAD] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -45,6 +46,7 @@ $script:RestartEpisodeId = 'watch-' + [guid]::NewGuid().ToString('N')
 $script:RestartFailures = 0
 $script:RestartExhausted = $false
 $script:LastEventUtc = [datetime]::MinValue
+$script:FirstPendingChangeUtc = [datetime]::MinValue
 # Launcher refusal reasons that mean another runtime owns the lifecycle. These
 # defer the restart instead of burning the fail streak on a doomed retry loop.
 $script:DeferredRestartReasons = @('meta-display-wear-runtime-protected', 'launcher-already-running', 'live-test-window-active')
@@ -71,6 +73,63 @@ function Test-IgnoredPath([string]$Path) {
     if ($n -match '\.(bak|tmp|swp|class|jar)$') { return $true }
     if ($n -match '\.bak-') { return $true }
     return $false
+}
+
+function Get-DevReloadStateProperty($Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $null
+}
+
+function Get-DevManualStopReason([string]$Root) {
+    $marker = Join-Path $Root 'var\rag-launcher\manual-stop.json'
+    $guard = Join-Path $Root 'var\post-boot-restart-guard\state.json'
+    try {
+        if (Test-Path -LiteralPath $marker -PathType Leaf) {
+            $state = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
+            $active = Get-DevReloadStateProperty $state 'active'
+            if ($active -is [bool] -and $active) { return 'MANUAL_STOP_ACTIVE' }
+        }
+        if (Test-Path -LiteralPath $guard -PathType Leaf) {
+            $state = Get-Content -LiteralPath $guard -Raw -Encoding UTF8 | ConvertFrom-Json
+            $services = Get-DevReloadStateProperty $state 'services'
+            $service = Get-DevReloadStateProperty $services 'rag-backend-18180'
+            if ((Get-DevReloadStateProperty $service 'status') -eq 'HOLD_MANUAL_STOP') {
+                return 'MANUAL_STOP_ACTIVE'
+            }
+        }
+    } catch { return 'MANUAL_STOP_STATE_UNREADABLE' }
+    return $null
+}
+
+function Get-DevReloadDecision {
+    param(
+        [string]$Root = $script:RagRoot,
+        [datetime]$FirstPendingChangeUtc = [datetime]::MinValue,
+        [datetime]$LastEventUtc = [datetime]::MinValue,
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        [int]$DebounceMs = 2500,
+        [int]$MaxCoalesceDelaySec = 120
+    )
+    $reason = Get-DevManualStopReason $Root
+    if ($reason) { return @{ reloadAllowed = $false; reason = $reason } }
+    if ($FirstPendingChangeUtc -eq [datetime]::MinValue -or $LastEventUtc -eq [datetime]::MinValue) {
+        return @{ reloadAllowed = $false; reason = 'NO_PENDING_CHANGE' }
+    }
+    if (($NowUtc - $FirstPendingChangeUtc).TotalSeconds -ge $MaxCoalesceDelaySec) {
+        return @{ reloadAllowed = $true; reason = 'MAX_COALESCE_DELAY_REACHED' }
+    }
+    if (($NowUtc - $LastEventUtc).TotalMilliseconds -ge $DebounceMs) {
+        return @{ reloadAllowed = $true; reason = 'DEBOUNCE_ELAPSED' }
+    }
+    return @{ reloadAllowed = $false; reason = 'DEBOUNCING' }
+}
+
+function Add-DevPendingChanges([string[]]$Paths, [datetime]$EventUtc = [datetime]::UtcNow) {
+    if ($script:Pending.Count -eq 0) { $script:FirstPendingChangeUtc = $EventUtc }
+    foreach ($path in $Paths) { [void]$script:Pending.Add($path) }
+    $script:LastEventUtc = $EventUtc
 }
 
 function Get-ReloadTier([string[]]$Paths) {
@@ -244,7 +303,13 @@ function Test-DevSocketReady {
     } catch { return $false }
 }
 
-function Invoke-DevReloadCycle([string[]]$Paths) {
+function Invoke-DevReloadCycle([string[]]$Paths, [datetime]$FirstPendingUtc = [datetime]::UtcNow) {
+    $manualHold = Get-DevManualStopReason $script:RagRoot
+    if ($manualHold) {
+        Add-DevPendingChanges $Paths $FirstPendingUtc
+        Write-DevReload $manualHold
+        return
+    }
     $tier = Get-ReloadTier $Paths
     $sample = (@($Paths | Select-Object -First 5) -join '; ')
     if ($tier -eq 'NONE') {
@@ -264,8 +329,7 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
     }
     $since = ([datetime]::UtcNow - $script:LastRestartUtc).TotalSeconds
     if ($script:LastRestartUtc -ne [datetime]::MinValue -and $since -lt $RestartCooldownSeconds) {
-        foreach ($path in $Paths) { [void]$script:Pending.Add($path) }
-        if ($script:LastEventUtc -eq [datetime]::MinValue) { $script:LastEventUtc = [datetime]::UtcNow }
+        Add-DevPendingChanges $Paths $FirstPendingUtc
         Write-DevReload ("cooldown deferred ({0:N0}s < {1}s) :: {2}" -f $since, $RestartCooldownSeconds, $sample)
         Save-DevReloadState @{ lastTier = 'SPRING'; status = 'cooldown-deferred'; sample = $sample }
         return
@@ -287,6 +351,13 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
         # Preflight builds must never mutate a live JVM's classpath. Compile in
         # the verification output above; the launcher owns stop/build/start.
         Invoke-DevCompile
+        $manualHold = Get-DevManualStopReason $script:RagRoot
+        if ($manualHold) {
+            Add-DevPendingChanges $Paths $FirstPendingUtc
+            Write-DevReload $manualHold
+            Save-DevReloadState @{ lastTier = 'SPRING'; status = 'deferred'; reason = $manualHold }
+            return
+        }
         Invoke-DevSpringRestart
         $restartCompleted = $true
         $ready = $false
@@ -365,36 +436,51 @@ function Invoke-DevReloadWatch {
     Write-DevReload ("armed MetaDisplay={0} port={1} debounceMs={2} cooldownSec={3}" -f $script:WatchMetaDisplay, $script:WatchPort, $DebounceMs, $RestartCooldownSeconds)
     Save-DevReloadState @{ status = 'armed'; roots = @($watchRoots); port = $script:WatchPort; meta = $script:WatchMetaDisplay }
 
+    $loggedHold = $null
     try {
         while ($true) {
             $evt = Wait-Event -Timeout 1
+            $drained = 0
             while ($null -ne $evt) {
                 try {
                     $argsObj = $evt.SourceEventArgs
                     if ($null -ne $argsObj) {
-                        if ($argsObj -is [IO.RenamedEventArgs]) {
-                            [void]$script:Pending.Add([string]$argsObj.OldFullPath)
-                        }
-                        [void]$script:Pending.Add([string]$argsObj.FullPath)
-                        $script:LastEventUtc = [datetime]::UtcNow
+                        $paths = @([string]$argsObj.FullPath)
+                        if ($argsObj -is [IO.RenamedEventArgs]) { $paths += [string]$argsObj.OldFullPath }
+                        Add-DevPendingChanges $paths
                     }
                 } finally {
                     Remove-Event -EventIdentifier $evt.EventIdentifier -ErrorAction SilentlyContinue
                 }
+                # Evaluate the timer even when the event queue never becomes empty.
+                if ((++$drained) -ge 256) { break }
                 $evt = Wait-Event -Timeout 0
             }
             if ($script:Pending.Count -gt 0 -and $script:LastEventUtc -ne [datetime]::MinValue) {
-                $idleMs = ([datetime]::UtcNow - $script:LastEventUtc).TotalMilliseconds
+                $firstPending = $script:FirstPendingChangeUtc
+                if ($firstPending -eq [datetime]::MinValue) { $firstPending = $script:LastEventUtc }
+                $decision = Get-DevReloadDecision -FirstPendingChangeUtc $firstPending `
+                    -LastEventUtc $script:LastEventUtc -DebounceMs $DebounceMs -MaxCoalesceDelaySec $MaxCoalesceDelaySec
+                if ($decision.reason -in @('MANUAL_STOP_ACTIVE', 'MANUAL_STOP_STATE_UNREADABLE')) {
+                    if ($loggedHold -ne $decision.reason) {
+                        Write-DevReload $decision.reason
+                        Save-DevReloadState @{ status = 'deferred'; reason = $decision.reason }
+                        $loggedHold = $decision.reason
+                    }
+                    continue
+                }
+                $loggedHold = $null
                 # Leave Spring changes queued until both debounce and cooldown
                 # expire; the last edit must not depend on a future file event.
                 $coolingDown = $script:LastRestartUtc -ne [datetime]::MinValue -and
                     ([datetime]::UtcNow - $script:LastRestartUtc).TotalSeconds -lt $RestartCooldownSeconds
-                if ($idleMs -ge $DebounceMs -and
+                if ($decision.reloadAllowed -and
                     (-not $coolingDown -or (Get-ReloadTier @($script:Pending)) -ne 'SPRING')) {
                     $batch = @($script:Pending)
                     $script:Pending.Clear()
+                    $script:FirstPendingChangeUtc = [datetime]::MinValue
                     $script:LastEventUtc = [datetime]::MinValue
-                    Invoke-DevReloadCycle $batch
+                    Invoke-DevReloadCycle $batch $firstPending
                 }
             }
         }
@@ -408,4 +494,11 @@ function Invoke-DevReloadWatch {
     return 0
 }
 
-if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-DevReloadWatch) }
+if ($MyInvocation.InvocationName -ne '.') {
+    if ($CheckOnly) {
+        Get-DevReloadDecision -MaxCoalesceDelaySec $MaxCoalesceDelaySec | ConvertTo-Json -Compress
+        exit 0
+    }
+    New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
+    exit (Invoke-DevReloadWatch)
+}

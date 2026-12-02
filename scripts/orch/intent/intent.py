@@ -18,7 +18,7 @@ import time
 REPO = next((p for p in Path(__file__).resolve().parents if (p / 'scripts/agent_scope_lease.py').is_file()), Path(__file__).resolve().parents[3])
 sys.path.insert(0, str(REPO))
 
-AGENTS = ('codex', 'devin', 'grok', 'clean')
+AGENTS = ('codex', 'devin', 'grok', 'clean', 'agy', 'carbon', 'sol')
 OPEN = {'PLANNING', 'ACTIVE', 'WAITING'}
 STATES = OPEN | {'DONE', 'ABANDONED'}
 SCHEMA = 'demo1.session-intent.v1'
@@ -318,11 +318,48 @@ def brief_goal(text):
     return next((line[2:].strip() for line in lines if line.startswith('# ')), '')
 
 
+def central_claim_conflicts(root, row):
+    from scripts import central_exec_coordinator as coord
+
+    store = coord.Store(root / 'var/central-coord')
+    try:
+        no_links(store.state_path)
+        no_links(store.lock_path)
+        with store.mutex(read_only=True):
+            claims = store.load()['claims']
+        if not isinstance(claims, list):
+            raise ValueError('invalid-claims')
+        checked_at = coord.utc_now()
+        for claim in claims:
+            owner = claim.get('taskId') or claim['worker']
+            if row['session_id'] in (owner, claim['worker']) or not coord._owner_live(claim, checked_at):
+                continue
+            targets = paths(claim['paths'])
+            shared = [p for p in row['files_write'] if any(overlaps(p, q) for q in targets)]
+            if shared:
+                yield {'kind': 'CONFLICT', 'peer': owner, 'priority': owner,
+                       'later': row['session_id'], 'mine_later': True,
+                       'files': shared, 'source': 'central-coord'}
+    except (coord.CoordError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise ValueError('central-claim-inventory-unavailable') from None
+
+
 def launch_conflicts(root, row, rows):
     # Time alone cannot prove a dispatched process has ended. Keep its
     # reservation until the dispatch finally path records done/abandoned.
-    candidates = [dict(r, stale=False) if r.get('launch_reserved') else r for r in rows]
-    findings = [f for f in findings_for(row, candidates) if f['kind'] == 'CONFLICT' and f['mine_later']]
+    reserved = {(r['agent'], r['session_id']) for r in rows
+                if r['status'] in OPEN and r.get('launch_reserved') and not r.get('queued_behind')}
+    candidates = [dict(r, stale=False) if (r['agent'], r['session_id']) in reserved else r for r in rows]
+    admitted = reserved | {(r['agent'], r['session_id']) for r in rows if r['status'] == 'ACTIVE' and not r['stale']}
+    findings = []
+    for finding in findings_for(row, candidates):
+        if finding['kind'] != 'CONFLICT':
+            continue
+        peer = finding['peer']
+        if (finding['peer_agent'], peer) in admitted:
+            finding.update(priority=peer, later=row['session_id'], mine_later=True)
+        if finding['mine_later']:
+            findings.append(finding)
     locks = root / '__patch_drop__/source-edit-locks'
     no_links(locks)
     for directory in sorted(locks.glob('*.lock')):
@@ -349,6 +386,8 @@ def launch_conflicts(root, row, rows):
             findings.append({'kind': 'CONFLICT', 'peer': owner, 'priority': owner,
                              'later': row['session_id'], 'mine_later': True,
                              'files': shared, 'source': 'lease'})
+    if row['files_write']:
+        findings.extend(central_claim_conflicts(root, row))
     eta = {r['session_id']: r.get('eta') or r['started_at'] for r in rows}
     return sorted(findings, key=lambda f: (eta.get(f['peer'], '9999'), f['peer']))
 
@@ -451,11 +490,15 @@ def execute(args):
                 row = existing
                 row.update(status='ACTIVE', heartbeat_at=now(), stale=False)
                 row.pop('queued_behind', None)
+            else:
+                row['started_at'] = row['heartbeat_at'] = now()
             if args.launch_gate:
-                row['launch_reserved'] = True
                 hits = launch_conflicts(root, row, rows)
                 if hits:
                     row.update(status='WAITING', queued_behind=hits[0]['peer'])
+                    row.pop('launch_reserved', None)
+                else:
+                    row['launch_reserved'] = True
                 result.update(verdict='QUEUED_BEHIND ' + hits[0]['peer'] if hits else 'GO',
                               findings=hits, actions=coordination(root, row, hits))
                 code = 3 if hits else 0

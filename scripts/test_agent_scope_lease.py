@@ -136,7 +136,8 @@ class AgentScopeLeaseTests(unittest.TestCase):
 
     def _run_ps(self, root, action, topic=None, owner=None, manifest=None,
                 fingerprint=None, ttl=None, task_id=None, want_json=False,
-                timeout=75, recovery_lock=None, acquisition_id=None, release_disposition=None):
+                timeout=75, recovery_lock=None, acquisition_id=None, release_disposition=None,
+                owner_process_id=None):
         # In-proc twin of _scope.run_ps: identical session-file/env/argv
         # contract, but the action runs in a nested runspace inside one
         # per-test pwsh host instead of a fresh `pwsh -File` process.
@@ -151,6 +152,8 @@ class AgentScopeLeaseTests(unittest.TestCase):
             cmd += ["-Topic", str(topic)]
         if owner:
             cmd += ["-OwnerId", str(owner)]
+        if owner_process_id is not None:
+            cmd += ["-OwnerProcessId", str(owner_process_id)]
         if manifest:
             cmd += ["-TargetManifest", str(manifest)]
         if fingerprint:
@@ -490,6 +493,57 @@ class AgentScopeLeaseTests(unittest.TestCase):
         mine = next(c for c in who["claims"] if c["taskId"] == claimed["taskId"])
         self.assertEqual(mine["leaseLifecycle"], "live")
         self.call("done", "--task", claimed["taskId"], expect=0)
+
+    @staticmethod
+    def _dotnet_ticks_iso(ticks):
+        whole, remainder = divmod(int(ticks), 10**7)
+        moment = datetime(1, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=whole)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{remainder:07d}+00:00"
+
+    def _bind_lease_owner(self, path, pid, ticks):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc.update(ownerHostHash=hashlib.sha256(
+            os.environ["COMPUTERNAME"].lower().encode()).hexdigest(),
+            ownerProcessId=pid,
+            ownerProcessStartedAtUtc=self._dotnet_ticks_iso(ticks))
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    @unittest.skipUnless(os.name == "nt", "process probe is Windows-only")
+    def test_process_start_ticks_marks_exited_process(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=15)
+        self.assertEqual(_scope._process_start_ticks(proc.pid), "exited")
+
+    @unittest.skipUnless(os.name == "nt", "process probe is Windows-only")
+    def test_expired_lease_with_live_owner_remains_live(self):
+        ticks = _scope._process_start_ticks(os.getpid())
+        self.assertIsInstance(ticks, int)
+        path = self.foreign_lease("expired-live-owner", ["target.txt"], expired=True)
+        self._bind_lease_owner(path, os.getpid(), ticks)
+        _, who = self.call("who", "--all", "--no-cache", expect=0)
+        row = next(l for l in who["leases"] if l["topic"] == "expired-live-owner")
+        self.assertEqual(row["status"], "expired")
+        self.assertEqual(row["ownerState"], "alive")
+        self.assertEqual(row["lifecycle"], "live")
+
+    @unittest.skipUnless(os.name == "nt", "process probe is Windows-only")
+    def test_expired_lease_with_exited_owner_is_not_live(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            ticks = _scope._process_start_ticks(proc.pid)
+            self.assertIsInstance(ticks, int)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=15)
+        path = self.foreign_lease("expired-exited-owner", ["target.txt"], expired=True)
+        self._bind_lease_owner(path, proc.pid, ticks)
+        _, who = self.call("who", "--all", "--no-cache", expect=0)
+        row = next(l for l in who["leases"] if l["topic"] == "expired-exited-owner")
+        self.assertEqual(row["status"], "expired")
+        self.assertEqual(row["ownerState"], "dead")
+        self.assertEqual(row["lifecycle"], "stale")
 
     def test_who_compact_folds_stale_leases_and_released_claims(self):
         # 기본 who는 compact: stale lease/released claim은 row 대신 개수로 접힌다.

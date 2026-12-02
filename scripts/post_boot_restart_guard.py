@@ -32,10 +32,15 @@ DEFAULT_WINDOW_SECONDS = 30 * 60
 DEFAULT_HEALTHY_RESET_SECONDS = 15 * 60
 DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_EVENTS = 100
+DEFAULT_BACKOFF_BASE_SECONDS = 0
+DEFAULT_BACKOFF_MULTIPLIER = 3
+DEFAULT_BACKOFF_MAX_SECONDS = 300
 
 ALLOW_RESTART = 'ALLOW_RESTART'
+BACKOFF_WAIT = 'BACKOFF_WAIT'
 HOLD_UNRECOVERABLE = 'HOLD_UNRECOVERABLE'
 HOLD_FATAL = 'HOLD_FATAL'
+HOLD_MANUAL_STOP = 'HOLD_MANUAL_STOP'
 HEALTHY = 'HEALTHY'
 RESTARTABLE = 'RESTARTABLE'
 UNKNOWN = 'UNKNOWN'
@@ -64,6 +69,7 @@ _REMEDIATION = {
     'exit_nonzero': 'Inspect the recorded failure evidence and fix the crash cause before further retries.',
     'unknown_crash': 'Inspect service logs and record a more specific root cause before further retries.',
     'restart_budget_exhausted': 'Do not loop restarts. Diagnose the newest root-cause event, repair the service, then manually clear or wait for a new boot/healthy evidence as policy allows.',
+    'manual_stop': 'Automatic restart is excluded while manual stop is active. Clear the manual stop explicitly after maintenance is complete.',
 }
 
 
@@ -350,7 +356,10 @@ class RestartGuard:
                  window_seconds=DEFAULT_WINDOW_SECONDS,
                  healthy_reset_seconds=DEFAULT_HEALTHY_RESET_SECONDS,
                  boot_id=None, max_events=DEFAULT_MAX_EVENTS,
-                 lock_timeout=DEFAULT_LOCK_TIMEOUT_SECONDS):
+                 lock_timeout=DEFAULT_LOCK_TIMEOUT_SECONDS,
+                 backoff_base_seconds=DEFAULT_BACKOFF_BASE_SECONDS,
+                 backoff_multiplier=DEFAULT_BACKOFF_MULTIPLIER,
+                 backoff_max_seconds=DEFAULT_BACKOFF_MAX_SECONDS):
         self.state_path = Path(state_path) if state_path else DEFAULT_STATE_PATH
         self.lock_path = self.state_path.with_name(self.state_path.name + '.lock')
         self.max_retries = int(max_retries)
@@ -365,6 +374,15 @@ class RestartGuard:
         self.boot_id = boot_id
         self.max_events = int(max_events)
         self.lock_timeout = float(lock_timeout)
+        self.backoff_base_seconds = float(backoff_base_seconds)
+        if self.backoff_base_seconds < 0:
+            raise ValueError('backoff_base_seconds must be >= 0')
+        self.backoff_multiplier = float(backoff_multiplier)
+        if self.backoff_multiplier < 1:
+            raise ValueError('backoff_multiplier must be >= 1')
+        self.backoff_max_seconds = float(backoff_max_seconds)
+        if self.backoff_max_seconds <= 0:
+            raise ValueError('backoff_max_seconds must be > 0')
 
     def _boot(self, boot_id=None):
         return str(boot_id or self.boot_id or detect_boot_id())
@@ -432,6 +450,9 @@ class RestartGuard:
             'failureEvents': [],
             'restartEvents': [],
             'manualClears': [],
+            'manualStop': None,
+            'manualStopEvents': [],
+            'manualStopClears': [],
             'counterResetAt': 0.0,
             'lastCounterReset': {
                 'at': 0.0,
@@ -494,6 +515,8 @@ class RestartGuard:
         else:
             svc['hold'] = None
             svc['status'] = UNKNOWN
+        if svc.get('manualStop'):
+            svc['status'] = HOLD_MANUAL_STOP
         svc['updatedAt'] = now
         svc['updatedAtUtc'] = utc_iso(now)
         return True
@@ -590,6 +613,8 @@ class RestartGuard:
             svc['status'] = HOLD_FATAL
         elif svc.get('status') not in (HOLD_FATAL, HOLD_UNRECOVERABLE):
             svc['status'] = RESTARTABLE
+        if svc.get('manualStop'):
+            svc['status'] = HOLD_MANUAL_STOP
 
         svc['updatedAt'] = now
         svc['updatedAtUtc'] = utc_iso(now)
@@ -622,10 +647,59 @@ class RestartGuard:
         svc['updatedAtUtc'] = utc_iso(now)
         return hold
 
-    def _decision(self, service, allowed, status, reason, now, boot, used_before,
-                  restart_recorded, hold=None):
-        remaining = max(0, self.max_retries - (used_before + (1 if restart_recorded else 0)))
+    def _backoff_required_seconds(self, budget):
+        if self.backoff_base_seconds <= 0:
+            return 0.0
+        attempts = max(
+            int(budget.get('failureCount') or 0),
+            int(budget.get('restartCount') or 0),
+        )
+        exponent = max(0, attempts - 1)
+        delay = float(self.backoff_base_seconds)
+        for _ in range(exponent):
+            delay *= self.backoff_multiplier
+            if delay >= self.backoff_max_seconds:
+                return float(self.backoff_max_seconds)
+        return min(delay, float(self.backoff_max_seconds))
+
+    def _latest_restart_activity_at(self, svc):
+        values = []
+        for key in ('lastFailureAt', 'lastRestartAuthorizedAt'):
+            try:
+                value = svc.get(key)
+                if value is not None:
+                    values.append(float(value))
+            except (TypeError, ValueError):
+                pass
+        return max(values) if values else None
+
+    def _backoff_wait(self, svc, budget, now):
+        required = self._backoff_required_seconds(budget)
+        if required <= 0:
+            return None
+        last_activity = self._latest_restart_activity_at(svc)
+        if last_activity is None:
+            return None
+        elapsed = float(now) - last_activity
+        if elapsed + 1e-9 >= required:
+            return None
+        retry_after = round(required - elapsed, 6)
         return {
+            'baseSeconds': self.backoff_base_seconds,
+            'multiplier': self.backoff_multiplier,
+            'maxSeconds': self.backoff_max_seconds,
+            'requiredSeconds': round(required, 6),
+            'elapsedSeconds': round(elapsed, 6),
+            'retryAfterSeconds': retry_after,
+            'lastActivityAt': last_activity,
+            'lastActivityAtUtc': utc_iso(last_activity),
+        }
+
+    def _decision(self, service, allowed, status, reason, now, boot, used_before,
+                  restart_recorded, hold=None, retry_after_seconds=None, backoff=None,
+                  manual_stop=None):
+        remaining = max(0, self.max_retries - (used_before + (1 if restart_recorded else 0)))
+        result = {
             'service': service,
             'allowed': bool(allowed),
             'status': status,
@@ -643,12 +717,24 @@ class RestartGuard:
             },
             'hold': copy.deepcopy(hold) if hold else None,
         }
+        if retry_after_seconds is not None:
+            result['retryAfterSeconds'] = retry_after_seconds
+        if backoff is not None:
+            result['backoff'] = copy.deepcopy(backoff)
+        if manual_stop is not None:
+            result['manualStop'] = copy.deepcopy(manual_stop)
+        return result
 
     def _authorize_in_service(self, svc, service, now, boot, reason=None):
         budget = self._budget(svc, now, boot)
         used_before = int(budget['restartCount'])
         hold = svc.get('hold')
 
+        manual_stop = svc.get('manualStop')
+        if manual_stop:
+            return self._decision(
+                service, False, HOLD_MANUAL_STOP, 'manual_stop',
+                now, boot, used_before, False, hold=manual_stop, manual_stop=manual_stop)
         if hold and hold.get('fatal'):
             return self._decision(
                 service, False, HOLD_FATAL, hold.get('reason') or 'fatal_hold',
@@ -657,6 +743,13 @@ class RestartGuard:
             return self._decision(
                 service, False, HOLD_UNRECOVERABLE, hold.get('reason') or 'restart_budget_exhausted',
                 now, boot, used_before, False, hold=hold)
+
+        backoff = self._backoff_wait(svc, budget, now)
+        if backoff:
+            return self._decision(
+                service, False, BACKOFF_WAIT, 'backoff_wait',
+                now, boot, used_before, False, retry_after_seconds=backoff['retryAfterSeconds'],
+                backoff=backoff)
 
         if used_before >= self.max_retries:
             hold = self._latch_unrecoverable(svc, now, boot)
@@ -714,6 +807,82 @@ class RestartGuard:
             restart = self._authorize_in_service(svc, service, at, boot, reason='failure_restart')
             return {'failure': failure, 'restart': restart}
 
+    def mark_manual_stop(self, service, reason='manual-stop', now=None, boot_id=None):
+        service = self._validate_service(service)
+        at = coerce_time(now)
+        boot = self._boot(boot_id)
+        with self._locked_state() as state:
+            svc = self._prepare_service(state, service, at, boot, create=True)
+            event = {
+                'service': service,
+                'state': HOLD_MANUAL_STOP,
+                'reason': redact_text(reason or 'manual-stop', limit=240),
+                'cause': 'manual_stop',
+                'fatal': False,
+                'latchedAt': at,
+                'at': at,
+                'timeUtc': utc_iso(at),
+                'bootId': boot,
+                'summary': 'service manually stopped by operator',
+                'remediation': _REMEDIATION['manual_stop'],
+            }
+            svc['manualStop'] = copy.deepcopy(event)
+            self._append_capped(svc.setdefault('manualStopEvents', []), event)
+            svc['status'] = HOLD_MANUAL_STOP
+            svc['updatedAt'] = at
+            svc['updatedAtUtc'] = utc_iso(at)
+            return {
+                'service': service,
+                'manualStop': True,
+                'status': HOLD_MANUAL_STOP,
+                'reason': event['reason'],
+                'hold': copy.deepcopy(event),
+                'at': at,
+                'timeUtc': utc_iso(at),
+                'bootId': boot,
+            }
+
+    def clear_manual_stop(self, service, reason='manual-stop-clear', now=None, boot_id=None):
+        service = self._validate_service(service)
+        at = coerce_time(now)
+        boot = self._boot(boot_id)
+        with self._locked_state() as state:
+            svc = self._prepare_service(state, service, at, boot, create=True)
+            manual_stop = svc.get('manualStop')
+            cleared = bool(manual_stop)
+            clear_event = {
+                'service': service,
+                'at': at,
+                'timeUtc': utc_iso(at),
+                'bootId': boot,
+                'reason': redact_text(reason or 'manual-stop-clear', limit=240),
+            }
+            if cleared:
+                self._append_capped(svc.setdefault('manualStopClears', []), clear_event)
+                svc['manualStop'] = None
+
+            hold = svc.get('hold')
+            if cleared or svc.get('status') == HOLD_MANUAL_STOP:
+                if hold and hold.get('fatal'):
+                    svc['status'] = HOLD_FATAL
+                elif hold and hold.get('state') == HOLD_UNRECOVERABLE:
+                    svc['status'] = HOLD_UNRECOVERABLE
+                elif self._budget(svc, at, boot)['failureCount']:
+                    svc['status'] = RESTARTABLE
+                else:
+                    svc['status'] = UNKNOWN
+            svc['updatedAt'] = at
+            svc['updatedAtUtc'] = utc_iso(at)
+            return {
+                'service': service,
+                'cleared': cleared,
+                'status': svc.get('status'),
+                'reason': clear_event['reason'],
+                'at': at,
+                'timeUtc': utc_iso(at),
+                'bootId': boot,
+            }
+
     def record_healthy(self, service, uptime_seconds=None, now=None, boot_id=None):
         service = self._validate_service(service)
         at = coerce_time(now)
@@ -721,6 +890,22 @@ class RestartGuard:
         with self._locked_state() as state:
             svc = self._prepare_service(state, service, at, boot, create=True)
             hold = svc.get('hold')
+            if svc.get('manualStop'):
+                svc['lastHealthyAt'] = at
+                svc['lastHealthyAtUtc'] = utc_iso(at)
+                svc['status'] = HOLD_MANUAL_STOP
+                svc['updatedAt'] = at
+                svc['updatedAtUtc'] = utc_iso(at)
+                return {
+                    'service': service,
+                    'healthy': True,
+                    'cleared': False,
+                    'status': HOLD_MANUAL_STOP,
+                    'reason': 'manual_stop_preserved',
+                    'at': at,
+                    'timeUtc': utc_iso(at),
+                    'bootId': boot,
+                }
             if hold and hold.get('fatal'):
                 svc['lastHealthyAt'] = at
                 svc['lastHealthyAtUtc'] = utc_iso(at)
@@ -809,14 +994,14 @@ class RestartGuard:
             self._append_capped(svc.setdefault('manualClears', []), clear_event)
             svc['hold'] = None
             self._reset_counters(svc, at, boot, 'manual_clear')
-            svc['status'] = UNKNOWN
+            svc['status'] = HOLD_MANUAL_STOP if svc.get('manualStop') else UNKNOWN
             svc['healthySince'] = None
             svc['updatedAt'] = at
             svc['updatedAtUtc'] = utc_iso(at)
             return {
                 'service': service,
                 'cleared': True,
-                'status': UNKNOWN,
+                'status': svc['status'],
                 'reason': clear_event['reason'],
                 'at': at,
                 'timeUtc': utc_iso(at),
@@ -825,6 +1010,10 @@ class RestartGuard:
 
     def _public_service(self, svc, now, boot):
         row = copy.deepcopy(svc)
+        manual_stop = row.get('manualStop')
+        if manual_stop:
+            row['underlyingHold'] = row.get('hold')
+            row['hold'] = copy.deepcopy(manual_stop)
         row['budget'] = self._budget(svc, now, boot)
         return row
 
@@ -917,6 +1106,11 @@ def build_parser():
     parser.add_argument('--max-retries', type=int, default=DEFAULT_MAX_RETRIES)
     parser.add_argument('--window-seconds', type=int, default=DEFAULT_WINDOW_SECONDS)
     parser.add_argument('--healthy-reset-seconds', type=int, default=DEFAULT_HEALTHY_RESET_SECONDS)
+    parser.add_argument('--backoff-base', '--backoff-base-seconds', dest='backoff_base_seconds',
+                        type=float, default=DEFAULT_BACKOFF_BASE_SECONDS)
+    parser.add_argument('--backoff-multiplier', type=float, default=DEFAULT_BACKOFF_MULTIPLIER)
+    parser.add_argument('--backoff-max-seconds', '--backoff-max', dest='backoff_max_seconds',
+                        type=float, default=DEFAULT_BACKOFF_MAX_SECONDS)
     sub = parser.add_subparsers(dest='command', required=True)
 
     def add_service(name):
@@ -953,6 +1147,12 @@ def build_parser():
 
     clear = add_service('clear')
     clear.add_argument('--reason', default='manual-clear')
+
+    manual_stop = add_service('manual-stop')
+    manual_stop.add_argument('--reason', default='manual-stop')
+
+    clear_manual_stop = add_service('clear-manual-stop')
+    clear_manual_stop.add_argument('--reason', default='manual-stop-clear')
     return parser
 
 
@@ -965,6 +1165,9 @@ def main(argv=None):
         window_seconds=args.window_seconds,
         healthy_reset_seconds=args.healthy_reset_seconds,
         boot_id=args.boot_id,
+        backoff_base_seconds=args.backoff_base_seconds,
+        backoff_multiplier=args.backoff_multiplier,
+        backoff_max_seconds=args.backoff_max_seconds,
     )
     try:
         if args.command == 'authorize':
@@ -992,6 +1195,12 @@ def main(argv=None):
         elif args.command == 'clear':
             result = guard.clear(args.service, reason=args.reason)
             decision = None
+        elif args.command == 'manual-stop':
+            result = guard.mark_manual_stop(args.service, reason=args.reason)
+            decision = None
+        elif args.command == 'clear-manual-stop':
+            result = guard.clear_manual_stop(args.service, reason=args.reason)
+            decision = None
         else:
             parser.error('unknown command')
             return 2
@@ -1005,6 +1214,10 @@ def main(argv=None):
             return 3
         if decision.get('status') == HOLD_UNRECOVERABLE:
             return 4
+        if decision.get('status') == HOLD_MANUAL_STOP:
+            return 5
+        if decision.get('status') == BACKOFF_WAIT:
+            return 6
     return 0
 
 

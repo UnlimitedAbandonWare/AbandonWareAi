@@ -1,0 +1,329 @@
+{
+  "schema": "awx.shared-vision-domains.v1",
+  "generated": "2026-12-02",
+  "pathSyntax": "repo-relative POSIX globs; ** crosses directory boundaries",
+  "domains": {
+    "rag-chat-core": {
+      "description": "Main /chat conversation, RAG retrieval/answer composition, memory, embedding, and browser chat assets.",
+      "pathGlobs": [
+        "main/java/com/example/lms/api/ChatApiController.java",
+        "main/java/com/example/lms/api/ChatApiControllerExtra.java",
+        "main/java/com/example/lms/api/ChatPreferencesController.java",
+        "main/java/com/example/lms/service/ChatService.java",
+        "main/java/com/example/lms/service/ChatWorkflow.java",
+        "main/java/com/example/lms/service/Chat*.java",
+        "main/java/com/example/lms/service/chat/**",
+        "main/java/com/example/lms/service/rag/**",
+        "main/java/com/example/lms/service/embedding/**",
+        "main/java/com/example/lms/memory/**",
+        "main/java/com/example/lms/web/ChatUiHeartbeat*.java",
+        "main/resources/static/js/chat*.js",
+        "main/resources/static/assets/chat/**",
+        "src/test/java/**/Chat*Test*.java",
+        "src/test/java/**/Rag*Test*.java"
+      ],
+      "configKeys": [
+        "public.chat.use-rag",
+        "public.chat.use-web-search",
+        "public.chat.search-mode",
+        "public.request-budget.max-time-budget-ms",
+        "rag.only-hybrid-enabled",
+        "rag.compressor.*",
+        "memory.enabled",
+        "memory.max-lines",
+        "memory.max-chars",
+        "memory.mode",
+        "chat.memory-mode",
+        "chat.search-mode"
+      ],
+      "impactsEdges": [
+        "rag-runtime-18180",
+        "mrbd-display",
+        "g2-runtime"
+      ]
+    },
+    "rag-prompt-llm": {
+      "description": "Prompt construction, prompt pose, LLM routing/model selection, fallback policy, OAuth chat model wiring, and provider-independent generation.",
+      "pathGlobs": [
+        "main/java/com/example/lms/prompt/**",
+        "main/java/com/example/lms/service/prompt/**",
+        "main/java/com/example/lms/service/PromptService.java",
+        "main/java/com/example/lms/service/SimplePromptEngine.java",
+        "main/java/com/example/lms/service/ChatPrompt*.java",
+        "main/java/com/example/lms/llm/**",
+        "main/java/com/example/lms/config/PromptPoseProperties.java",
+        "main/java/com/example/lms/config/Llm*.java",
+        "main/java/ai/abandonware/nova/config/LlmRouterProperties.java",
+        "main/java/ai/abandonware/nova/orch/aop/Llm*.java",
+        "main/resources/application-llm.yaml",
+        "main/resources/configs/api-routing.yaml",
+        "configs/api-routing.yaml",
+        "src/test/java/**/Prompt*Test*.java",
+        "src/test/java/**/Llm*Test*.java"
+      ],
+      "configKeys": [
+        "llm.chat-model",
+        "llm.base-url-openai",
+        "llm.ollama.*",
+        "llmrouter.*",
+        "awx.chat-fallback.enabled",
+        "chatgpt.oauth.enabled",
+        "openai.chat-model",
+        "gemini.chat-model",
+        "prompt-pose.*",
+        "public.request-budget.max-time-budget-ms"
+      ],
+      "impactsEdges": [
+        "rag-chat-core",
+        "rag-runtime-18180",
+        "mrbd-display",
+        "g2-runtime"
+      ]
+    },
+    "rag-search-providers": {
+      "description": "Brave, Naver, Exa, Codex/web-search provider adapters, search decision/fusion, provider failover, and search API routing.",
+      "pathGlobs": [
+        "main/java/com/example/lms/service/web/**",
+        "main/java/com/example/lms/service/Naver*.java",
+        "main/java/com/example/lms/service/search/**",
+        "main/java/com/example/lms/search/provider/**",
+        "main/java/com/example/lms/gptsearch/**",
+        "main/java/com/example/lms/probe/SearchProbeService.java",
+        "main/java/com/abandonware/ai/service/NaverSearchService.java",
+        "main/java/com/abandonware/ai/probe/SearchProbeService.java",
+        "main/java/com/acme/aicore/adapters/search/**",
+        "main/java/ai/abandonware/nova/orch/adapters/**",
+        "main/java/ai/abandonware/nova/orch/aop/*Search*.java",
+        "main/java/ai/abandonware/nova/orch/aop/Naver*.java",
+        "configs/api-routing.yaml",
+        "main/resources/configs/api-routing.yaml",
+        "src/test/java/**/*Search*Test*.java"
+      ],
+      "configKeys": [
+        "search.enabled",
+        "search.mode",
+        "search.expansion.*",
+        "naver.search.timeout-ms",
+        "naver.search.sync-block-timeout-ms",
+        "naver.search.web-top-k",
+        "brave.skip-naver-if-brave-sufficient",
+        "brave.naver-opportunistic-ms",
+        "brave.full-join",
+        "brave.force-opportunistic-naver-even-if-brave-fast",
+        "gpt-search.*",
+        "acme-websearch.*"
+      ],
+      "impactsEdges": [
+        "rag-chat-core",
+        "rag-runtime-18180",
+        "mrbd-display",
+        "g2-runtime"
+      ]
+    },
+    "rag-spring-config": {
+      "description": "Spring Boot application configuration, runtime profiles, actuator exposure, server ports, feature flags, and classpath copies of routing configuration.",
+      "pathGlobs": [
+        "main/resources/application.yml",
+        "main/resources/application*.yml",
+        "main/resources/application*.yaml",
+        "main/resources/application*.properties",
+        "main/resources/configs/**",
+        "main/java/com/example/lms/config/**",
+        "main/java/ai/abandonware/nova/config/**",
+        "main/java/ai/abandonware/nova/autoconfig/**",
+        "configs/api-routing.yaml",
+        "configs/config-key-owners.yaml",
+        "configs/domain-router.yaml",
+        "src/test/java/**/*Config*Test*.java"
+      ],
+      "configKeys": [
+        "server.port",
+        "server.shutdown",
+        "spring.lifecycle.timeout-per-shutdown-phase",
+        "spring.profiles.active",
+        "spring.main.*",
+        "management.endpoints.web.exposure.include",
+        "management.endpoint.health.show-details",
+        "public.base-url",
+        "public.request-budget.max-time-budget-ms",
+        "awx.*",
+        "search.*",
+        "llm.*",
+        "memory.*",
+        "rag.*"
+      ],
+      "impactsEdges": [
+        "rag-runtime-18180",
+        "rag-chat-core",
+        "rag-prompt-llm",
+        "rag-search-providers",
+        "mrbd-display",
+        "g2-runtime"
+      ]
+    },
+    "gradle-deps": {
+      "description": "Gradle build graph, dependency versions, lockfiles, test task wiring, split build outputs, and compiler/runtime dependency compatibility.",
+      "pathGlobs": [
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "gradle.lockfile",
+        "gradle/**",
+        "gradlew",
+        "gradlew.bat",
+        "gradlew-real",
+        "app/build.gradle*"
+      ],
+      "configKeys": [
+        "org.gradle.java.home",
+        "org.gradle.jvmargs",
+        "awx.splitBuildOutputs",
+        "awx.buildHostId",
+        "spring-boot.version",
+        "dev.langchain4j.version",
+        "java.version"
+      ],
+      "impactsEdges": [
+        "rag-runtime-18180",
+        "rag-chat-core",
+        "rag-prompt-llm",
+        "rag-search-providers",
+        "rag-spring-config",
+        "mrbd-display",
+        "g2-runtime"
+      ]
+    },
+    "rag-runtime-18180": {
+      "description": "Verified main RAG runtime on ports 18180/18181/18182, isolated candidates, build-verify-promote pipeline, runtime receipts, port ownership, and public /chat serving.",
+      "pathGlobs": [
+        "run/g2-runtime/**",
+        "Start-RAG.bat",
+        "Close-RAG.bat",
+        "ForceRestart-RAG.bat",
+        "scripts/start_rag_stack.ps1",
+        "scripts/stop_rag_stack.ps1",
+        "scripts/safe_service_port_ctl.py",
+        "scripts/chat_patch_verify_cycle.py",
+        "scripts/vibe_chat_autorefresh.py",
+        "scripts/port_reload/**",
+        "scripts/rag_server_coord.py",
+        "var/chat-vibe-refresh/cycles/*/build.json",
+        "var/agent-port-lease/leases/*.json"
+      ],
+      "configKeys": [
+        "server.port",
+        "management.server.port",
+        "server.shutdown",
+        "spring.lifecycle.timeout-per-shutdown-phase",
+        "public.base-url",
+        "runtimeRelease.buildId"
+      ],
+      "impactsEdges": [
+        "rag-chat-core",
+        "mrbd-display",
+        "g2-runtime"
+      ]
+    },
+    "mrbd-display": {
+      "description": "Meta Ray-Ban Display 600x600 receiver/lens UI, display conversate pipeline, compact answer/card rendering, and display-specific backend adapters.",
+      "pathGlobs": [
+        "main/resources/static/assets/display/**",
+        "main/resources/static/conversate/**",
+        "main/java/com/example/lms/assist/*Display*.java",
+        "main/java/com/example/lms/assist/Conversate*.java",
+        "main/java/com/example/lms/assist/Lens*.java",
+        "main/java/com/example/lms/display/meta/**",
+        "main/java/com/example/lms/api/MetaDisplay*.java",
+        "main/java/com/example/lms/learning/gemini/GeminiGateway.java",
+        "tools/lens_visual_check/**",
+        "scripts/mrbd_visual_gate.py",
+        "src/test/java/**/*Display*Test*.java",
+        "src/test/java/**/*Conversate*Test*.java"
+      ],
+      "configKeys": [
+        "display.ttl-ms",
+        "display.fixed-public-origin",
+        "chat.display-ttl-ms",
+        "remote.*",
+        "input.*",
+        "camera.*",
+        "gemini.cue.*",
+        "gemini.pro.*"
+      ],
+      "impactsEdges": [
+        "rag-chat-core",
+        "rag-runtime-18180"
+      ]
+    },
+    "g2-runtime": {
+      "description": "Even Realities G2 glasses runtime, owner-token flow, G2 static/client assets, fast agent answer path, main/dev runtime receipts, and G2 service coordination.",
+      "pathGlobs": [
+        "main/resources/static/assets/g2-display/**",
+        "main/resources/static/assets/g2-connect/**",
+        "main/resources/static/assets/g2-agent/**",
+        "main/resources/static/assets/g2-hub/**",
+        "main/java/com/example/lms/g2/**",
+        "main/java/com/example/lms/display/g2/**",
+        "main/java/com/example/lms/api/even/**",
+        "main/java/com/example/lms/api/G2*.java",
+        "scripts/g2/**",
+        "Start-G2*.bat",
+        "run/g2-runtime/main.json",
+        "run/g2-runtime/dev.json",
+        "run/g2-runtime/candidate.json",
+        "run/g2-runtime/current.json",
+        "src/test/java/**/G2*Test*.java"
+      ],
+      "configKeys": [
+        "g2.*",
+        "even.*",
+        "display.g2.*",
+        "chat.search-mode",
+        "chat.memory-mode",
+        "server.port",
+        "management.server.port"
+      ],
+      "impactsEdges": [
+        "rag-runtime-18180",
+        "rag-chat-core",
+        "mrbd-display"
+      ]
+    },
+    "coord-orchestration": {
+      "description": "Agent coordination stores, source-edit leases, change-plane intents, port leases, fleet progress, shared vision, checkpoints, inboxes, and orchestration scripts.",
+      "pathGlobs": [
+        "configs/shared_vision_domains.json",
+        "scripts/shared_vision_hub.py",
+        "scripts/shared_vision_arbiter.py",
+        "scripts/shared_vision_triggers.py",
+        "scripts/central_exec_coordinator.py",
+        "scripts/agent_scope_lease.py",
+        "scripts/agent_change_plane.py",
+        "scripts/agent_port_lease.py",
+        "scripts/agent_coord_watch.py",
+        "scripts/devin_fleet_orchestrate.py",
+        "scripts/devin_fleet_rebalancer.py",
+        "scripts/orch/**",
+        "var/shared-vision/**",
+        "var/central-coord/**",
+        "data/agent-handoff/change-plane/**",
+        "data/agent-handoff/coop-verify/**",
+        "data/agent-handoff/devin-fleet/*.fleet-progress.json",
+        "data/agent-intents/*.json",
+        "__patch_drop__/source-edit-locks/*/lease.json"
+      ],
+      "configKeys": [
+        "awx.coord.*",
+        "awx.shared-vision.*",
+        "agent.scope.*",
+        "agent.port-lease.*",
+        "devin.fleet.*"
+      ],
+      "impactsEdges": [
+        "rag-runtime-18180",
+        "gradle-deps"
+      ]
+    }
+  }
+}

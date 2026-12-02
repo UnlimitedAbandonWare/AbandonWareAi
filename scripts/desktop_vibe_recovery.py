@@ -365,6 +365,10 @@ def advance(mode, path):
     # Reserve real recovery attempts before dispatch so an interruption still counts.
     reserved = attempts if validating_live_main else attempts + 1
     save(path, mode, marker, reserved, 'STARTED')
+    if mode == 'proxy' and observe(mode) == 'TLS_READY':
+        if last_status != 'TLS_READY':
+            wake_main_once(path.parent, marker)
+        return save(path, mode, marker, 0, 'TLS_READY')
     status, reason = launch(mode)
     if mode == 'proxy' and status == 'RECOVERED':
         wake_main_once(path.parent, marker)

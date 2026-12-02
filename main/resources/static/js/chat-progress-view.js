@@ -52,6 +52,7 @@
   let candidate;
   let currentLabel;
   let labelSequence = 0;
+  let syncingPending = false;
 
   function createProgressDetails() {
     const details = document.createElement('details');
@@ -103,7 +104,7 @@
       display: {} };
     views.set(row, view);
     turns.set(bubble, view);
-    window.AwxChatMechanismMap?.syncWaitCube?.(row, view);
+    try { window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view); } catch {}
     return view;
   }
 
@@ -128,7 +129,8 @@
     view.order = Math.max(order, view.order);
     view.phase = phase;
     view.step = step;
-    if (step) view.items.get(step).dataset.state = 'active';
+    const activeItem = view.items.get(step);
+    if (activeItem && activeItem.dataset.state !== 'active') activeItem.dataset.state = 'active';
     recordStep(view, label);
     updateStatus(view, label);
   }
@@ -148,11 +150,13 @@
     const retrievalWasPrimary = view.step === 'search' || view.phase === 'retrieving';
     const status = outcome && !searching ? (retrievalWasPrimary ? outcome[1] : `${label} · ${outcome[1]}`) : label;
     if (view.status.textContent !== status) view.status.textContent = status;
-    window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view);
+    try { window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view); } catch {}
   }
 
   function syncStop(view) {
-    if (view) view.stop.disabled = !view.composerStop || view.composerStop.hidden || view.composerStop.disabled;
+    if (!view) return;
+    const disabled = !view.composerStop || view.composerStop.hidden || view.composerStop.disabled;
+    if (view.stop.disabled !== disabled) view.stop.disabled = disabled;
   }
 
   function announce(message) {
@@ -160,25 +164,31 @@
   }
 
   function pendingView(bubble = transcript.querySelector('.message.assistant[data-state="pending"]')) {
-    const row = bubble?.querySelector('.chat-wait-progress');
-    if (currentLabel && currentLabel.row !== row) {
-      const previous = currentLabel;
-      if (previous.bubble.getAttribute('aria-labelledby') === previous.id) {
-        previous.bubble.removeAttribute('aria-labelledby');
+    if (syncingPending) return null;
+    syncingPending = true;
+    try {
+      const row = bubble?.querySelector('.chat-wait-progress');
+      if (currentLabel && currentLabel.row !== row) {
+        const previous = currentLabel;
+        if (previous.bubble.getAttribute('aria-labelledby') === previous.id) {
+          previous.bubble.removeAttribute('aria-labelledby');
+        }
+        currentLabel = null;
       }
-      currentLabel = null;
+      if (!row?.querySelector('[data-wait-label]')) return null;
+      const view = views.get(row) || mount(row, bubble);
+      if (!Object.hasOwn(view.display, 'ack')) view.display.ack = elapsedSince(bubble.dataset.turnUiStartedAt);
+      if (!currentLabel) currentLabel = { row, bubble, id: view.status.id };
+      if (bubble.getAttribute('aria-labelledby') !== view.status.id) {
+        bubble.setAttribute('aria-labelledby', view.status.id);
+      }
+      const phase = bubble.dataset.waitPhase;
+      if (phase || !view.phase) show(view, phase || 'request');
+      updateStatus(view, phases[view.phase]?.[2] || phases.request[2]);
+      return view;
+    } finally {
+      try { observer.takeRecords?.(); } finally { syncingPending = false; }
     }
-    if (!row?.querySelector('[data-wait-label]')) return null;
-    const view = views.get(row) || mount(row, bubble);
-    if (!Object.hasOwn(view.display, 'ack')) view.display.ack = elapsedSince(bubble.dataset.turnUiStartedAt);
-    if (!currentLabel) {
-      currentLabel = { row, bubble, id: view.status.id };
-      bubble.setAttribute('aria-labelledby', view.status.id);
-    }
-    const phase = bubble.dataset.waitPhase;
-    if (phase || !view.phase) show(view, phase || 'request');
-    updateStatus(view, phases[view.phase]?.[2] || phases.request[2]);
-    return view;
   }
 
   function elapsedSince(start) {
@@ -387,9 +397,7 @@
       + (row.earlyStopped === true ? ' · 조기 종료' : '');
   }
 
-  function computeBodyCitations(assistant, summary) {
-    const finalCount = summary?.['finalAnswer.publicEvidenceCount'] ?? summary?.executionTrace?.facts?.['finalAnswer.publicEvidenceCount'];
-    if (finalCount === 0 || finalCount === '0') return 0;
+  function computeBodyCitations(assistant) {
     if (window.ChatEvidenceGraph?.view?.(assistant)?.status !== 'ready') return null;
     const body = assistant?.matches?.('.chat-answer-body') ? assistant : assistant?.querySelector?.('.chat-answer-body');
     return body ? body.querySelectorAll('.answer-citation').length : null;
@@ -403,7 +411,7 @@
     if (!view.legacyUnobserved && window.AwxChatMechanismProjection?.buildMechanismProjection) {
       summary.mechanismProjection = window.AwxChatMechanismProjection.buildMechanismProjection(
         summary.mechanismProjection, summary, summary,
-        { restored: Boolean(view.restored), bodyCitations: computeBodyCitations(view.assistant, summary) }
+        { restored: Boolean(view.restored), bodyCitations: computeBodyCitations(view.assistant) }
       );
     }
     updateTimeline(view, summary);

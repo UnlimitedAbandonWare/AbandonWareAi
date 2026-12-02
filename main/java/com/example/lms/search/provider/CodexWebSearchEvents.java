@@ -104,7 +104,6 @@ final class CodexWebSearchEvents {
     private static void addSources(JsonNode rows, LinkedHashMap<String, String> sources, int limit) {
         if (!rows.isArray()) return;
         for (JsonNode row : rows) {
-            if (sources.size() >= limit) return;
             if (!"text_result".equals(row.path("type").asText())) continue;
             String url = RagEvidenceAttributionService.sanitizePublicUrl(row.path("url").asText(""));
             String snippet = clean(row.path("snippet").asText(""), 560);
@@ -113,7 +112,27 @@ final class CodexWebSearchEvents {
             if (!key.startsWith("url:")) continue;
             String title = clean(row.path("title").asText(""), 160);
             String prefix = title.isBlank() ? "" : "Title: " + title + "\n";
-            sources.putIfAbsent(key, prefix + snippet + "\nURL: " + url);
+            String incoming = prefix + snippet + "\nURL: " + url;
+            if (sources.containsKey(key)) {
+                reconcileSource(sources, key, incoming, limit);
+            } else if (sources.size() < limit) {
+                sources.put(key, incoming);
+            }
+        }
+    }
+
+    private static void reconcileSource(LinkedHashMap<String, String> sources, String key, String incoming, int limit) {
+        var decision = SameUrlEvidenceReconciler.compareSameUrl(sources.get(key), incoming, true, false, "");
+        switch (decision.relation()) {
+            case EXACT_DUPLICATE, PARAPHRASE_DUPLICATE, VERIFIED_UPDATE -> sources.put(key, decision.winnerSnippet());
+            case COMPLEMENTARY, CONFLICT_UNRESOLVED -> {
+                if (sources.size() < limit) {
+                    String category = decision.conflictDetected() ? "#conflict:" : "#complementary:";
+                    sources.putIfAbsent(key + category + SameUrlEvidenceReconciler.contentVersionHash(incoming), incoming);
+                }
+            }
+            case OLDER_REJECTED -> {
+            }
         }
     }
 

@@ -868,6 +868,15 @@ public class RagEvidenceAttributionService {
 
         try {
             String queryHash = SafeRedactor.hash12(question);
+            Map<String, Object> output = new LinkedHashMap<>();
+            output.put("returnedCount", candidateCount);
+            if (filteredCandidateCount != null) {
+                output.put("afterFilterCount", filteredCandidateCount);
+            }
+            output.put("selectedCount", promotedCount);
+            output.put("promotedCount", promotedCount);
+            output.put("stageMs", stageMs);
+            output.put("sourceDiversity", diversity);
             OrchEventEmitter.ragEvent(
                     "rag.pipeline",
                     "prompt",
@@ -880,13 +889,7 @@ public class RagEvidenceAttributionService {
                             "queryLen", question == null ? 0 : question.length(),
                             "requestedTopK", candidateCount,
                             "mode", "gate_promote"),
-                    Map.of(
-                            "returnedCount", candidateCount,
-                            "afterFilterCount", candidateCount,
-                            "selectedCount", candidateCount,
-                            "promotedCount", promotedCount,
-                            "stageMs", stageMs,
-                            "sourceDiversity", diversity),
+                    output,
                     reason == null ? Map.of() : Map.of(
                             "reasonCode", reason,
                             "failureClass", reason,

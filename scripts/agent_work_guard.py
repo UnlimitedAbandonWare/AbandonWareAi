@@ -685,6 +685,9 @@ PORT_GUARD_BAT_RE = re.compile(
     r"(?:\.bat)?\b")
 PORT_GUARD_MANAGE_RE = re.compile(
     r"(?i)\bmanage\.py\b[^\r\n]*?\b(?:promote|dev|refresh-dev|candidate)(?=[\s;|&'\"]|$)")
+PORT_GUARD_BRIDGE_RE = re.compile(
+    r"(?i)\brag_bat_controller_bridge\.py['\"]?\s+"
+    r"['\"]?(?:start|stop|restart|reflect|manual-stop|clear-manual-stop)['\"]?(?=\s|$)")
 PORT_GUARD_KILL_RE = re.compile(r"(?i)\b(?:stop-process|taskkill)\b")
 PORT_GUARD_PORT_RE = re.compile(
     r"(?<![\d.])(?:" + "|".join(GUARDED_SERVICE_PORTS) + r")(?![\d.])")
@@ -708,9 +711,45 @@ def port_guard_kind(cmd: str) -> str:
         return "service-restart-script"
     if PORT_GUARD_MANAGE_RE.search(cmd):
         return "manage-promote-dev"
+    for _, args in _segment_heads(cmd):
+        bridge = PORT_GUARD_BRIDGE_RE.search(args)
+        if bridge and "--dry-run" not in args[bridge.end():].split(" -- ", 1)[0].split():
+            return "rag-bridge-lifecycle"
     if PORT_GUARD_KILL_RE.search(cmd) and PORT_GUARD_PORT_RE.search(cmd):
         return "service-port-kill"
     return ""
+
+
+def restart_reflection_guard(root, changed_paths=(), *, target="main", agent="unknown",
+                             reflection=None, build_and_test_passed=False, scanner_fn=None):
+    """Read-only shared restart policy and completion verdict for all callers."""
+    from rag_reflection_verifier import inspect_sources, reflection_decision, server_affecting_paths
+    from rag_restart_policy import STATES, decide, invoke
+    from rag_restart_scanner import scan_restartability
+
+    root = Path(root).resolve()
+    paths = list(changed_paths)
+    affected = server_affecting_paths(paths, include_unknown=True)
+    result = {"schemaVersion": SCHEMA, "agent": agent, "target": target,
+              "reflectionRequired": bool(affected), "ignoredPaths": [path for path in paths if path not in affected]}
+    if not affected:
+        return {**result, "stage": "NO_RESTART_REQUIRED", "blockerCode": None, "policy": None}
+    try:
+        scan = invoke(scanner_fn or scan_restartability, repo_root=root, state_root=root / "var",
+                      target=target, changed_paths=affected)
+    except (OSError, ValueError, RuntimeError):
+        scan = {}
+    states = {name for name, *_ in STATES}
+    if not isinstance(scan, dict) or not (
+            any(scan.get(key) in states for key in ("state", "policyState", "recommendedState")
+                if isinstance(scan.get(key), str))
+            or scan.get("canRestartNow") is True or scan.get("manualStopActive") is True):
+        scan = {"state": "TRANSIENT_CONFLICT", "blockerReasons": ["restart-scan-unverified"]}
+    policy = decide(scan, target=target)
+    images, _, failed = inspect_sources(root, affected)
+    stage, blocker = reflection_decision({} if failed else reflection, postimages=images, target=target,
+                                         built=build_and_test_passed, pending=not policy["autoRestartAllowed"])
+    return {**result, "stage": stage, "blockerCode": blocker, "policy": policy}
 
 
 def next_for(reason: str, rel: str) -> str:
@@ -1078,7 +1117,7 @@ def hook_status(root: Path) -> dict:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("root", "path", "check", "record",
-                                      "hook", "advise", "status"))
+                                      "hook", "advise", "status", "reflection"))
     p.add_argument("--root", default=".")
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--cmd")
@@ -1088,6 +1127,9 @@ def main(argv=None) -> int:
     p.add_argument("--actor", default="root")
     p.add_argument("--ledger")
     p.add_argument("--findings-file")
+    p.add_argument("--target", choices=("main", "dev"), default="main")
+    p.add_argument("--reflection-evidence", type=Path)
+    p.add_argument("--build-and-test-passed", action="store_true")
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
     if a.action == "root":
@@ -1104,6 +1146,14 @@ def main(argv=None) -> int:
         verdict = verdict_for_cmd(root, a.cmd or "", a.ledger, a.agent, a.actor)
         print(json.dumps(verdict, ensure_ascii=True))
         return 2 if verdict["decision"] == "block" else 0
+    if a.action == "reflection":
+        from rag_reflection_verifier import read_receipt
+
+        proof = read_receipt(a.reflection_evidence.absolute()) if a.reflection_evidence else None
+        verdict = restart_reflection_guard(root, a.path, target=a.target, agent=a.agent,
+                                           reflection=proof, build_and_test_passed=a.build_and_test_passed)
+        print(json.dumps(verdict, ensure_ascii=True))
+        return 0
     if a.action == "record":
         if not a.path or not a.result:
             print(json.dumps({"status": "error", "reason": "path-and-result-required"}))

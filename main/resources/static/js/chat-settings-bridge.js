@@ -139,15 +139,26 @@
       ...(temperature ? {sampling:{temperature}} : {})};
   }
   async function requestPreferences(win, options) {
-    const response = await win.fetch('/api/settings/preferences', Object.assign({
+    const request = Object.assign({
       credentials:'same-origin', cache:'no-store', headers:{Accept:'application/json'}
-    }, options));
-    if (!response.ok || response.redirected) {
-      const error = new Error('개인 설정 요청 실패 (' + response.status + ')');
-      error.status = response.status;
-      throw error;
+    }, options);
+    let timeout;
+    if ((!options?.method || options.method === 'GET') && !options?.signal) {
+      const controller = new (win.AbortController || globalThis.AbortController)();
+      request.signal = controller.signal;
+      timeout = setTimeout(() => controller.abort(), 8000);
     }
-    return snapshot(await response.json());
+    try {
+      const response = await win.fetch('/api/settings/preferences', request);
+      if (!response.ok || response.redirected) {
+        const error = new Error('개인 설정 요청 실패 (' + response.status + ')');
+        error.status = response.status;
+        throw error;
+      }
+      return snapshot(await response.json());
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+    }
   }
   function cacheSnapshot(win, value) {
     try { win.localStorage.setItem(CACHE_KEY, JSON.stringify({version:2, ...value})); } catch { /* cache is optional */ }
@@ -192,7 +203,7 @@
     const save = doc.getElementById('chat-save-defaults');
     const status = doc.getElementById('chat-defaults-status');
     const send = doc.getElementById('sendBtn');
-    let baseline = null, pending = {}, applying = false, catalogReady = controls.model.dataset.awxModelCatalogHydrated === 'true', generation = 0, ready = false, saving = false, requestedReady = false;
+    let baseline = null, pending = {}, applying = false, catalogReady = controls.model.dataset.awxModelCatalogHydrated === 'true', generation = 0, ready = false, saving = false, requestedState = 'loading';
     let editRevision = 0;
     let successorCatalogRefresh = -1;
     let saveNeedsFreshBaseline = false;
@@ -222,7 +233,9 @@
     function message(code, text) {
       controls.model.dataset.awxSettingsStatus = code;
       if (status) status.textContent = text || code;
-      doc.dispatchEvent(new win.CustomEvent('awx:settings-bridge-status', {detail:{code}}));
+      doc.dispatchEvent(new win.CustomEvent('awx:settings-bridge-status', {
+        detail:{code, readyState:controls.model.dataset.awxSettingsReady}
+      }));
     }
     function controlValue(key) {
       const control = controls[key];
@@ -240,10 +253,14 @@
         message('session-preserved', '현재 대화 설정 유지');
       }
     }
-    function gate(value) {
-      requestedReady = value;
-      ready = value && (!doc.getElementById('modelBrowser') || (catalogReady && selectable(controls.model,controls.model.value)));
-      controls.model.dataset.awxSettingsReady = ready ? 'ready' : 'loading';
+    function gate(nextState) {
+      requestedState = nextState;
+      if (nextState === 'ready') {
+        if (!catalogReady && doc.getElementById('modelBrowser')) nextState = 'loading';
+        else if (!selectable(controls.model,controls.model.value)) nextState = 'blocked';
+      }
+      ready = nextState === 'ready';
+      controls.model.dataset.awxSettingsReady = nextState;
       const composer = doc.getElementById('messageInput');
       if (doc.getElementById('chatForm')) doc.dispatchEvent(new win.CustomEvent('awx:chat-settings-readiness'));
       else if (send) send.disabled = !ready || Boolean(composer && (composer.disabled || !composer.value?.trim()));
@@ -266,7 +283,7 @@
       if (applying || !catalogReady) return;
       if (!freshSession()) {
         pending = {};
-        gate(true);
+        gate('ready');
         if (ready && baseline) reportCurrentSettings();
         else pinnedOrMessage('session-preserved','현재 대화 설정 유지');
         return;
@@ -316,7 +333,7 @@
         delete controls.model.dataset.awxSettingsApplyingDefaults;
         applying = false;
       }
-      gate(Object.keys(pending).length === 0 && selectable(controls.model,controls.model.value));
+      gate(Object.keys(pending).length === 0 ? 'ready' : 'blocked');
       if (ready) reportCurrentSettings();
       else message('pending-unavailable','저장된 모델 가용성 확인 필요 · 사용할 모델을 선택하세요.');
     }
@@ -420,8 +437,8 @@
         }
       } catch { /* malformed stored controls grant no preference override */ }
       const fresh = freshSession();
-      if (fresh) { gate(false); message('server-loading','서버 개인 설정 확인 중'); }
-      else { gate(true); message('session-preserved','현재 대화 설정 유지'); }
+      if (fresh) { gate('loading'); message('server-loading','서버 개인 설정 확인 중'); }
+      else { gate('ready'); pinnedOrMessage('session-preserved','현재 대화 설정 유지'); }
       try {
         const value = await readPreferences(win);
         if (ticket !== generation || sessionIdentity() !== session) return;
@@ -450,15 +467,15 @@
           edited.add('googleSearchRescueEnabled');
         }
         doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified'));
-        if (!fresh || !freshSession()) { gate(requestedReady); return; }
+        if (!fresh || !freshSession()) { gate(requestedState); return; }
         pending = Object.fromEntries(KEYS.filter(key => controls[key] && !edited.has(key) && Object.hasOwn(value.effective,key)).map(key => [key,value.effective[key]]));
         applyAvailable();
-      } catch { if (ticket === generation) {
+      } catch { if (ticket === generation && sessionIdentity() === session) {
         if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
         if (rescue && !edited.has('googleSearchRescueEnabled')) delete rescue.dataset.rescueExplicit;
         baseline = null;
         if (trace) trace.disabled = true;
-        gate(!freshSession());
+        gate(freshSession() ? 'error' : 'ready');
         if (save) save.disabled = true;
         doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified'));
         message('server-unavailable','개인 설정을 확인하지 못했습니다 · 저장은 서버 재확인 후 가능합니다.');
@@ -472,10 +489,12 @@
       editRevision++;
       if ((event.isTrusted === true || event.detail?.explicitModelChoice === true) && INTENT_KEYS.has(key))
         queueIntent(key, controlValue(key));
-      if (baseline && catalogReady && Object.keys(pending).length === 0 && selectable(controls.model, controls.model.value)) {
-        gate(true);
-        if (ready) reportCurrentSettings();
-      } else if (!baseline && selectable(controls.model, controls.model.value)) gate(true); // Prefs fetch failed: an explicit user choice unlocks send.
+      if (baseline && catalogReady) {
+        applyAvailable();
+      } else if (!freshSession()) {
+        gate('ready');
+        pinnedOrMessage('session-preserved','현재 대화 설정 유지');
+      }
     }); }
     if (trace) trace.addEventListener('change', async () => {
       if (applying || trace.disabled || !baseline?.ownerScopeId) return;
@@ -499,7 +518,7 @@
     });
     doc.addEventListener('chat:model-catalog', event => {
       catalogReady = event.detail?.hydrated === true || event.detail?.ready === true;
-      gate(requestedReady);
+      gate(requestedState === 'blocked' && !catalogReady ? 'loading' : requestedState);
       if (catalogReady) applyAvailable();
     });
     if (save) save.addEventListener('click', async () => {
@@ -550,11 +569,12 @@
     });
     doc.addEventListener('brain-state:session', event => {
       if (event.detail?.sessionId) {
-        generation++; pending = {}; intentQueue.clear(); gate(true); pinnedOrMessage('session-preserved','현재 대화 설정 유지');
+        generation++; pending = {}; intentQueue.clear(); gate('ready'); pinnedOrMessage('session-preserved','현재 대화 설정 유지');
         if (trace || !ownerScope?.dataset.rescueOwnerScopeId) void begin();
       }
       else void begin();
     });
+    doc.addEventListener('awx:settings-retry', () => { void begin(); });
     doc.addEventListener('click', event => {
       if (!ready && event.target?.closest?.('#sendBtn')) { event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);

@@ -15,24 +15,21 @@ for _s in (sys.stdout, sys.stderr):
     except (AttributeError, OSError): pass
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+if str(SCRIPT_DIR) not in sys.path: sys.path.insert(0, str(SCRIPT_DIR))
 import devin_offload_cli as offload  # noqa: E402
 import devin_fleet_progress as progress  # noqa: E402
+from central_exec_coordinator import DEFAULT_STORE, shared_vision_decisions  # noqa: E402
 from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
 COORD = SCRIPT_DIR / "central_exec_coordinator.py"
 VERIFY_CYCLE = SCRIPT_DIR / "chat_patch_verify_cycle.py"
-DEFAULT_STORE = REPO_ROOT / "var" / "central-coord"
 MANIFEST_DIR = REPO_ROOT / "data" / "agent-handoff" / "devin-fleet"
 MAX_WORKERS = 20
 DEFAULT_TTL_SEC = 3600
 WORKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
 def utc_now(): return datetime.now(timezone.utc).isoformat()
 def run_devin_sub(argv, devin_sub=None, timeout=180):
-    """Seam over devin_offload_cli.run_devin_sub so tests can patch it here."""
     return offload.run_devin_sub(argv, devin_sub, timeout=timeout)
 def run_process(argv, timeout=180):
-    """Subprocess seam for coordinator + verify-cycle; returns parsed JSON."""
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -43,7 +40,6 @@ def run_process(argv, timeout=180):
         obj["reason"] = (proc.stderr or proc.stdout or "")[-200:]
     return obj
 def load_plan(path):
-    """Read {'tasks': [...]} or a bare task list from a plan JSON file."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
@@ -53,7 +49,6 @@ def load_plan(path):
         return None, "plan has no tasks"
     return tasks, None
 def worker_id(task, index, fleet_id):
-    """Task-provided worker id (sanitized) or fleet-scoped fallback."""
     raw = str((task or {}).get("worker") or (task or {}).get("id") or "")
     wid = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw.strip()).strip("-.")
     if not wid or not WORKER_ID_RE.match(wid):
@@ -61,7 +56,7 @@ def worker_id(task, index, fleet_id):
     return wid[:80]
 def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
                   auto_route=False, queue_state=None, free_verifier=None,
-                  free_cache=None, isolation=None):
+                  free_cache=None, isolation=None, coord_store=None):
     """Normalize every task; return (norms, issues, conflicts)."""
     if len(tasks) > max_workers:
         return None, ["plan has %d tasks > max_workers %d" % (len(tasks), max_workers)], []
@@ -84,6 +79,7 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
         norm["worker"], norm["index"] = worker_id(t, i, fleet_id), i
         if auto_route:
             norm = router.route_task(norm)
+        norm.update({k: t[k] for k in ("symbols", "domains", "baseCommit", "needsRestart") if k in t})
         if raw_m in ("", "auto", "default"):
             norm["model"] = primary_model
             if auto_route:
@@ -101,10 +97,18 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
     if not issues:
         norms, _free_meta = router.assign_free_pool_models(norms, queue_state=queue_state or {}, primary=primary_model, verifier=free_verifier, cache_path=free_cache)
         norms = [router.attach_isolation_context(n, iso) for n in norms]
-    if auto_route and not issues:
-        norms = router.order_workers_for_launch(norms)
+        if auto_route:
+            norms = router.order_workers_for_launch(norms)
     conflicts = [] if issues else offload.plan_conflicts(norms)
+    if coord_store is not None and not issues and not conflicts:
+        conflicts = _vision_conflicts(norms, coord_store)
     return norms, issues, conflicts
+def _vision_conflicts(norms, store):
+    editors = [n for n in norms if n["access"] == "edit"]
+    proposals = [dict(agent=n["worker"], taskId=n["worker"], paths=n["allowed_paths"], goal=n["goal"],
+                      **{k: n[k] for k in ("symbols", "domains", "baseCommit", "needsRestart") if k in n}) for n in editors]
+    return [{"tasks": [n["title"]], "indexes": [n["index"]], "reason": "shared_vision:" + d["verdict"]}
+            for n, d in zip(editors, shared_vision_decisions(proposals, store)) if not d["ok"]]
 def coord_argv(action, store, worker=None, paths=None, extra=None):
     argv = [sys.executable, "-B", str(COORD), action, "--store", str(store)]
     if worker: argv += ["--worker", worker]
@@ -142,7 +146,6 @@ def cmd_validate(args):
     if (b := _dyn_bridges()): b.attach_fleet_party_opt(out, norms or tasks, args)
     return (0 if ok else 1), out
 def _claim_and_delegate(n, args):
-    """claim-edit (edit tasks) then devin_sub delegate; returns a result row."""
     r = {"worker": n["worker"], "index": n["index"], "title": n["title"],
          "access": n["access"], "allowed_paths": n["allowed_paths"],
          "delegated": False, "claimStatus": "n/a", "run_id": None,
@@ -193,7 +196,7 @@ def cmd_launch(args):
     norms, issues, conflicts = validate_plan(
         tasks, args.max_workers, fleet_id,
         auto_route=getattr(args, "auto_route", False), queue_state=qs,
-        free_cache=getattr(args, "free_model_cache", None), isolation=iso)
+        free_cache=getattr(args, "free_model_cache", None), isolation=iso, coord_store=args.store)
     if issues or conflicts:
         return 1, {"ok": False, "reason": "validate_failed",
                    "issues": issues, "conflicts": conflicts}
@@ -226,8 +229,7 @@ def cmd_launch(args):
 def _status_batch(run_ids, devin_sub):
     argv = ["status"] + [x for r in dict.fromkeys(run_ids) for x in ("--run-id", r)]
     res = run_devin_sub(argv, devin_sub)
-    by_id = {r.get("run_id"): r for r in res.get("runs") or []}
-    return res, by_id
+    return res, {r.get("run_id"): r for r in res.get("runs") or []}
 def _status_rows(doc, by_id):
     req_keys = ("worker", "run_id", "state", "terminal", "accepted", "acceptanceStatus", "modelArg", "modelSeen", "modelSwitches")
     rows = []
@@ -270,7 +272,6 @@ def cmd_status(args):
             return (0 if res.get("ok") else 1), out
         time.sleep(max(2, int(args.interval or 15)))
 def run_verify_cycle(target="main", store=None, timeout=900, ticket_ids=()):
-    """Invoke scripts/chat_patch_verify_cycle.py once; absent = skipped."""
     if not VERIFY_CYCLE.is_file():
         return {"status": "missing_script", "path": str(VERIFY_CYCLE)}
     argv = [sys.executable, "-B", str(VERIFY_CYCLE), "--target", target] + (["--store", str(store)] if store else [])
@@ -283,7 +284,6 @@ def _release_extra_args(worker):
     gen = claim.get("generation") if claim.get("generation") is not None else worker.get("claimGen")
     return extra + (["--claim-gen", str(gen)] if gen is not None else [])
 def _release_terminal_workers(doc, by_id, dry_run, devin_sub=None):
-    """Mark terminal/accepted and release-edit claims of terminal workers."""
     import devin_fleet_parallel_ext as pext
     released, still_open = [], []
     store = doc.get("store") or str(DEFAULT_STORE)

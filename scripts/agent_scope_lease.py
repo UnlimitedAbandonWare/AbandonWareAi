@@ -290,6 +290,7 @@ _LEASE_ROLE_OK = re.compile(
 _SECRET_PREFIX_TOPIC = re.compile(r"(?i)(?:sk-|AIza|gsk_|pcsk_)")
 _FILETIME_TICKS_OFFSET = 116444736000000000  # FILETIME(1601) -> .NET ticks(0001)
 _PROC_QUERY_LIMITED_INFORMATION = 0x1000
+_PROC_SYNCHRONIZE = 0x100000
 _ERROR_INVALID_PARAMETER = 87
 _STATUS_PROJECTION = ("topic", "role", "status", "reason", "expiresAtUtc",
                       "targetPaths", "leaseId", "taskIdHash", "ownerHash",
@@ -400,11 +401,18 @@ def _process_start_ticks(pid: int):
     except (AttributeError, OSError):
         return "unknown"
     handle = kernel32.OpenProcess(
-        _PROC_QUERY_LIMITED_INFORMATION, False, int(pid))
+        _PROC_QUERY_LIMITED_INFORMATION | _PROC_SYNCHRONIZE, False, int(pid))
     if not handle:
         error = ctypes.get_last_error()
         return "exited" if error == _ERROR_INVALID_PARAMETER else "unknown"
     try:
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        wait = kernel32.WaitForSingleObject(handle, 0)
+        if wait == 0:  # WAIT_OBJECT_0: process object is signaled == exited
+            return "exited"
+        if wait != 0x102:  # WAIT_TIMEOUT: still running
+            return "unknown"
         times = (ctypes.c_uint64 * 4)()
         if not kernel32.GetProcessTimes(
                 handle, ctypes.byref(times, 0), ctypes.byref(times, 8),

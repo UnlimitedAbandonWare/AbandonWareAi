@@ -188,6 +188,7 @@ function Invoke-RagRuntimeStop {
         }
         if (-not $acquired) { throw 'launcher-busy' }
         Write-RagStage 'PREFLIGHT' 'START' "role=$targetRole meta=$([bool]$MetaDisplay) dryRun=$([bool]$DryRun) logs=$runDirectory"
+        $null = Invoke-RagCoordStopGate -CheckOnly:$CheckOnly -DryRun:$DryRun -UserRequestedRestart:$UserRequestedRestart
 
         # 1) Restart watchers first: they would relaunch a runtime on the port.
         foreach ($watcher in @(Get-StopWatchTargets)) {

@@ -15,7 +15,6 @@ function element() {
 }
 const input = Object.assign(element(), { id: 'input', value: 'preserved question' });
 const model = Object.assign(element(), { id: 'model' });
-const search = Object.assign(element(), { id: 'search' });
 const historyPanel = Object.assign(element(), { id: 'historyPanel' });
 const context = vm.createContext({
   document: { getElementById: id => id === 'historyPanel' ? historyPanel : null, createElement: element },
@@ -23,7 +22,7 @@ const context = vm.createContext({
   window: { setTimeout(fn) { timers.push(fn); }, clearTimeout() {}, location: { reload() { reloaded++; } } },
   CHAT_UI_HEARTBEAT_API: '/api/chat/ui-heartbeat', AbortController,
   async fetch(url, options) { assert.equal(options.method, 'HEAD'); health++; return { ok: true }; },
-  dom: { messageInput: input, modelSelect: model, searchModeSelect: search },
+  dom: { messageInput: input, modelSelect: model },
   state: { currentSessionId: 5 }, sendMessageInFlight: false, restoredRunResumeInFlight: false,
   sessionStorage: { setItem() {} }, setMessageContent() {},
   strictBackendSessionId: value => Number.isSafeInteger(value) && value > 0 ? value : null,
@@ -45,8 +44,8 @@ const reasons = [
   ['chat_rate_limited', 'rate_limited', 'wait_then_retry', true],
   ['chat_admission_exceeded', 'concurrency_limited', 'check_run', false],
   ['chat_model_budget_exceeded', 'model_budget_exceeded', 'adjust_model_settings', false],
-  ['chat_retrieval_budget_exceeded', 'retrieval_budget_exceeded', 'adjust_search_settings', false],
-  ['chat_provider_budget_exceeded', 'provider_budget_exceeded', 'adjust_search_settings', false],
+  ['chat_retrieval_budget_exceeded', 'retrieval_budget_exceeded', 'check_service', false],
+  ['chat_provider_budget_exceeded', 'provider_budget_exceeded', 'check_service', false],
   ['public_body_executor_saturated', 'service_unavailable', 'check_service', false],
   ['chat_admission_unavailable', 'service_unavailable', 'check_service', false],
   ['chat_plan_budget_unavailable', 'service_unavailable', 'check_service', false],
@@ -124,13 +123,22 @@ function notice(meta, recovery = { draftText: 'preserved question', sessionId: 5
 
   await notice(classify('chat_model_budget_exceeded')).click();
   check('model budget opens model control', () => assert.equal(focused, 'model'));
-  await notice(classify('chat_retrieval_budget_exceeded')).click();
-  check('search budget opens search control', () => assert.equal(focused, 'search'));
+  for (const code of ['chat_retrieval_budget_exceeded', 'chat_provider_budget_exceeded']) {
+    const budgetAction = notice(classify(code));
+    const before = health;
+    await budgetAction.click();
+    check(code + ' checks service without generation', () => {
+      assert.equal(budgetAction.textContent, '서버 연결 확인');
+      assert.match(context.assistant.children.at(-1).children.at(-1).textContent, /서버 연결 응답/);
+      assert.equal(health, before + 1);
+      assert.equal(sent, 1);
+    });
+  }
   const connectionAction = notice(classify('public_body_executor_saturated'));
   assert.equal(connectionAction.textContent, '서버 연결 확인');
   await connectionAction.click();
   assert.match(context.assistant.children.at(-1).children.at(-1).textContent, /서버 연결 응답/);
-  check('saturation checks service without generation', () => { assert.equal(health, 1); assert.equal(sent, 1); });
+  check('saturation checks service without generation', () => { assert.equal(health, 3); assert.equal(sent, 1); });
   await notice(classify('idempotency_duplicate', 409)).click();
   check('duplicate checks existing session without generation', () => {
     assert.equal(openedDrawer, historyPanel); assert.equal(inspected, 5); assert.equal(sent, 1);

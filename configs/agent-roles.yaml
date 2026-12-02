@@ -19,3 +19,11 @@ notes:
   gap_table: docs/agents-rules/GROK-TAKEOVER-GAP.md
   runbook: docs/agents-rules/GROK-TAKEOVER-RUNBOOK.md
   dispatcher: C:\Users\nninn\grokbot-tools\grok-dispatch\grok_dispatch.ps1
+
+# Opt in to Junie Lite recommendations with a healthy free-tier provider.
+junie_lite_enabled: true
+junie_lite_max_concurrent: 3
+junie_lite_billing_guard: free_jetbrains_account_only
+junie_lite_policy_recheck_kst: '2026-12-31T23:59:59+09:00'
+junie_lite_scope: [simple_edit, unit_test, bug_fix, ui_tweak, read_audit, bounded_refactor]
+junie_lite_fallback_on_devin_pressure: true

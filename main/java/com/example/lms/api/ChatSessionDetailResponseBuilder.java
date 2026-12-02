@@ -32,7 +32,6 @@ final class ChatSessionDetailResponseBuilder {
     private ChatSessionDetailResponseBuilder() {
     }
 
-    @SuppressWarnings("unchecked")
     static ResponseEntity<ChatApiController.SessionDetail> build(
             ChatSession session,
             String username,
@@ -43,10 +42,16 @@ final class ChatSessionDetailResponseBuilder {
         return build(session, username, objectMapper, settings, exposeTrace, false, log);
     }
 
-    @SuppressWarnings("unchecked")
     static ResponseEntity<ChatApiController.SessionDetail> build(
             ChatSession session, String username, ObjectMapper objectMapper, Map<String, String> settings,
             boolean exposeTrace, boolean exposeOwnerTrace, Logger log) {
+        return build(session, username, objectMapper, settings, exposeTrace, exposeOwnerTrace, null, log);
+    }
+
+    @SuppressWarnings("unchecked")
+    static ResponseEntity<ChatApiController.SessionDetail> build(
+            ChatSession session, String username, ObjectMapper objectMapper, Map<String, String> settings,
+            boolean exposeTrace, boolean exposeOwnerTrace, Map<String, Object> latestRunState, Logger log) {
         var raw = Optional.ofNullable(session.getMessages())
                 .orElse(Collections.emptyList())
                 .stream()
@@ -215,7 +220,8 @@ final class ChatSessionDetailResponseBuilder {
                 messages,
                 effectiveModel,
                 savedSettings,
-                List.copyOf(tracesByAssistant.values()));
+                List.copyOf(tracesByAssistant.values()),
+                exposeOwnerTrace ? latestRunState : null);
 
         ResponseEntity.BodyBuilder ok = ResponseEntity.ok();
         ok.header("X-Model-Used", effectiveModel);

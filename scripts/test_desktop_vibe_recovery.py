@@ -25,6 +25,28 @@ class RecoveryBudgetTest(unittest.TestCase):
             self.assertEqual(self.tick()['status'], 'TLS_READY')
         launch.assert_not_called()
 
+    @patch.object(recovery, 'boot_marker', return_value=1000)
+    @patch.object(recovery, 'observe', return_value='TLS_READY')
+    @patch.object(recovery, 'launch')
+    def test_recorded_start_is_reconciled_by_tls_ready_without_launch(self, launch, observe, boot):
+        recovery.save(self.state_dir / 'proxy.json', 'proxy', 1000, 1, 'STARTED')
+        with patch.object(recovery, 'wake_main_once', return_value=False) as wake:
+            receipt = self.tick()
+        self.assertEqual((receipt['status'], receipt['attempts']), ('TLS_READY', 0))
+        launch.assert_not_called()
+        wake.assert_called_once_with(self.state_dir, 1000)
+
+    @patch.object(recovery, 'boot_marker', return_value=1000)
+    @patch.object(recovery, 'observe', side_effect=['VACANT', 'TLS_READY'])
+    @patch.object(recovery, 'launch', return_value=('RECOVERED', None))
+    def test_tls_ready_after_started_marker_skips_a_second_proxy_launch(self, launch, observe, boot):
+        with patch.object(recovery, 'wake_main_once', return_value=False) as wake:
+            receipt = self.tick()
+        self.assertEqual((receipt['status'], receipt['attempts']), ('TLS_READY', 0))
+        launch.assert_not_called()
+        wake.assert_called_once_with(self.state_dir, 1000)
+        self.assertEqual(observe.call_count, 2)
+
     def valid_main_task_metadata(self, **changes):
         worker = recovery.ROOT / 'scripts' / 'desktop_vibe_recovery.py'
         metadata = {

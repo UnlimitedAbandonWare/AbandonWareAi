@@ -42,6 +42,8 @@ _SECRET_PATH_RE = re.compile(
     r"(?i)(^|/)(\.env[^/]*|[^/]*secret[^/]*|[^/]*token[^/]*|auth\.json|"
     r"[^/]*credential[^/]*|[^/]*\.(pem|key|p12|pfx|jks|keystore)|\.git(?:/|$))"
 )
+_WINDOWS_BAD_PATH_CHARS = re.compile(r'[:<>"|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAME = re.compile(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)")
 
 
 def resolve_root(root_arg: str | Path | None = None, pool: str | None = None) -> Path:
@@ -64,17 +66,34 @@ def _sha256_file(path: Path) -> str | None:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def _file_state_matches(path: Path, expected_sha: str | None) -> bool:
+    if _sha256_file(path) != expected_sha:
+        return False
+    return expected_sha is not None or not os.path.lexists(path)
+
+
 def _canon_relpath(raw: str) -> str:
-    text = str(raw or "").strip().strip("\"'").replace("\\", "/")
+    original = str(raw or "")
+    if not original or original != original.strip():
+        raise WorktreeError("invalid-allowed-path")
+    text = original.strip().strip("\"'").replace("\\", "/")
     if not text or os.path.isabs(text):
         raise WorktreeError("invalid-allowed-path")
     parts = [p for p in text.split("/") if p not in ("", ".")]
     if not parts or any(p == ".." for p in parts):
         raise WorktreeError("invalid-allowed-path")
+    if any(_WINDOWS_BAD_PATH_CHARS.search(part) or _WINDOWS_RESERVED_NAME.match(part)
+           or part.endswith((" ", ".")) for part in parts):
+        raise WorktreeError("invalid-allowed-path")
     rel = "/".join(parts)
     if _SECRET_PATH_RE.search(rel):
         raise WorktreeError("secret-or-git-path-rejected")
     return rel
+
+
+def _within_allowed(rel_path: str, allowed: list[str]) -> bool:
+    low = rel_path.casefold()
+    return any(low == item.casefold() or low.startswith(item.casefold() + "/") for item in allowed)
 
 
 class WorktreeError(RuntimeError):
@@ -459,23 +478,22 @@ class Worktrees:
             "worktrees": rows,
         }
 
-    def _canonical_matches_base(self, commit: str, rel: str, base_sha: str | None) -> bool:
-        canon_file = (self.repo / rel).resolve()
-        if base_sha is None:
-            return not canon_file.exists()
-        if not canon_file.exists():
-            return False
+    def _canonical_diff_clean(self, commit: str, rel: str, *, cached: bool = False) -> bool:
         env = {k: v for k, v in os.environ.items() if k not in AMBIENT_GIT_ENV}
         env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
-        wt_cmp = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "--no-optional-locks", "-C", str(self.repo), "diff", "--quiet", commit, "--", rel],
-            capture_output=True, timeout=60, env=env,
-        )
-        idx_cmp = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "--no-optional-locks", "-C", str(self.repo), "diff", "--cached", "--quiet", commit, "--", rel],
-            capture_output=True, timeout=60, env=env,
-        )
-        return wt_cmp.returncode == 0 and idx_cmp.returncode == 0
+        command = ["git", "-c", "core.quotepath=false", "--no-optional-locks", "-C", str(self.repo), "diff"]
+        if cached:
+            command.append("--cached")
+        command.extend(["--quiet", commit, "--", rel])
+        result = subprocess.run(command, capture_output=True, timeout=60, env=env)
+        return result.returncode == 0
+
+    def _canonical_matches_base(self, commit: str, rel: str, base_present: bool) -> bool:
+        canon_file = self.repo / rel
+        if os.path.lexists(canon_file) != base_present:
+            return False
+        return (self._canonical_diff_clean(commit, rel)
+                and self._canonical_diff_clean(commit, rel, cached=True))
 
     def sync(self, agent: str, role: str) -> dict:
         """Sync a provably clean ACTIVE worktree to canonical HEAD without discarding ahead commits."""
@@ -534,11 +552,7 @@ class Worktrees:
             idx += 1
         changed_rel = sorted(set(changed_rel))
 
-        def _within_allowed(rel_p: str) -> bool:
-            low = rel_p.lower()
-            return any(low == a.lower() or low.startswith(a.lower() + "/") for a in allowed)
-
-        drift = [p for p in changed_rel if not _within_allowed(p)]
+        drift = [p for p in changed_rel if not _within_allowed(p, allowed)]
         if drift:
             raise WorktreeError("scope-drift:" + ",".join(drift[:5]))
 
@@ -549,8 +563,12 @@ class Worktrees:
         files_meta = []
         payload_dir = out_path / "files"
         for rel in changed_rel:
-            canon_file = (self.repo / rel).resolve()
-            wt_file = (wt_path / rel).resolve()
+            canon_raw = self.repo / rel
+            wt_raw = wt_path / rel
+            _check_path(canon_raw)
+            _check_path(wt_raw)
+            canon_file = canon_raw.resolve()
+            wt_file = wt_raw.resolve()
             if not canon_file.is_relative_to(self.repo) or not wt_file.is_relative_to(wt_path):
                 raise WorktreeError("path-escape-rejected")
             env = {k: v for k, v in os.environ.items() if k not in AMBIENT_GIT_ENV}
@@ -559,15 +577,17 @@ class Worktrees:
                 ["git", "--no-optional-locks", "-C", str(self.repo), "cat-file", "-e", f"{base_commit}:{rel}"],
                 capture_output=True, timeout=60, env=env,
             ).returncode == 0
-            base_marker = "present" if in_base else None
-            diverged = not self._canonical_matches_base(base_commit, rel, base_marker)
+            diverged = not self._canonical_matches_base(base_commit, rel, in_base)
             pre_sha = _sha256_file(canon_file)
             post_sha = _sha256_file(wt_file)
-            action = "delete" if post_sha is None else ("create" if not in_base and not canon_file.exists() else "modify")
+            action = "delete" if post_sha is None else ("create" if not in_base and not os.path.lexists(canon_file) else "modify")
             if post_sha is not None:
                 dst = payload_dir / rel
+                _check_path(dst)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(wt_file, dst)
+                if _sha256_file(dst) != post_sha:
+                    raise WorktreeError(f"payload-copy-mismatch:{rel}")
             files_meta.append({
                 "path": rel,
                 "action": action,
@@ -609,30 +629,50 @@ class Worktrees:
         if not isinstance(origin, str) or Path(origin).resolve() != self.repo:
             raise WorktreeError("canonical-root-mismatch")
         reservations = sorted({_canon_relpath(path) for path in reserve_paths or []})
+        raw_allowed = manifest.get("allowedPaths")
+        if (not isinstance(raw_allowed, list) or not raw_allowed
+                or any(not isinstance(path, str) for path in raw_allowed)):
+            raise WorktreeError("invalid-patch-manifest")
+        allowed = sorted({_canon_relpath(path) for path in raw_allowed})
         files = manifest.get("files")
         if not isinstance(files, list):
             raise WorktreeError("invalid-patch-manifest")
         payload_dir = m_file.parent / "files"
+        payload_root = payload_dir.resolve()
         b_dir = Path(backup_dir).resolve()
         _check_path(b_dir)
 
         def _collect_verified() -> list[tuple[str, Path, Path, str | None, str | None]]:
-            if self._git("rev-parse", "HEAD").strip() != manifest.get("baseCommit"):
+            base_commit = manifest.get("baseCommit")
+            if self._git("rev-parse", "HEAD").strip() != base_commit:
                 raise WorktreeError("canonical-base-changed")
             rows = []
             for entry in files:
+                if not isinstance(entry, dict):
+                    raise WorktreeError("invalid-patch-manifest")
                 rel = _canon_relpath(entry.get("path"))
-                canon_file = (self.repo / rel).resolve()
+                if not _within_allowed(rel, allowed):
+                    raise WorktreeError("patch-path-out-of-scope:" + rel)
+                canon_raw = self.repo / rel
+                _check_path(canon_raw)
+                canon_file = canon_raw.resolve()
                 if not canon_file.is_relative_to(self.repo):
                     raise WorktreeError("path-escape-rejected")
                 if entry.get("canonicalDivergedAtExport"):
                     raise WorktreeError(f"canonical-preimage-changed:{rel}")
-                cur_sha = _sha256_file(canon_file)
+                if not self._canonical_diff_clean(base_commit, rel, cached=True):
+                    raise WorktreeError(f"canonical-index-changed:{rel}")
+                if not self._canonical_diff_clean(base_commit, rel):
+                    raise WorktreeError(f"canonical-preimage-changed:{rel}")
                 exp_pre = entry.get("canonicalPreimageSha256")
-                if cur_sha != exp_pre:
+                if not _file_state_matches(canon_file, exp_pre):
                     raise WorktreeError(f"canonical-preimage-changed:{rel}")
                 exp_post = entry.get("worktreePostimageSha256")
-                src_payload = payload_dir / rel
+                src_raw = payload_dir / rel
+                _check_path(src_raw)
+                src_payload = src_raw.resolve()
+                if not src_payload.is_relative_to(payload_root):
+                    raise WorktreeError("path-escape-rejected")
                 if exp_post is not None:
                     if not src_payload.is_file() or _sha256_file(src_payload) != exp_post:
                         raise WorktreeError(f"payload-hash-mismatch:{rel}")
@@ -658,16 +698,17 @@ class Worktrees:
             applied: list[dict] = []
             try:
                 for rel, canon_file, src_payload, exp_pre, exp_post in verified:
-                    if _sha256_file(canon_file) != exp_pre:
+                    if not _file_state_matches(canon_file, exp_pre):
                         raise WorktreeError(f"canonical-preimage-changed:{rel}")
                     bak_path = None
                     if canon_file.exists():
                         bak_path = b_dir / rel
+                        _check_path(bak_path)
                         bak_path.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(canon_file, bak_path)
                         if _sha256_file(bak_path) != exp_pre:
                             raise WorktreeError(f"backup-preimage-mismatch:{rel}")
-                    if _sha256_file(canon_file) != exp_pre:
+                    if not _file_state_matches(canon_file, exp_pre):
                         raise WorktreeError(f"canonical-preimage-changed:{rel}")
                     if exp_post is None:
                         if canon_file.exists():
@@ -680,13 +721,13 @@ class Worktrees:
                             shutil.copy2(src_payload, tmp)
                             if _sha256_file(tmp) != exp_post:
                                 raise WorktreeError(f"payload-hash-mismatch:{rel}")
-                            if _sha256_file(canon_file) != exp_pre:
+                            if not _file_state_matches(canon_file, exp_pre):
                                 raise WorktreeError(f"canonical-preimage-changed:{rel}")
                             os.replace(tmp, canon_file)
                         finally:
                             tmp.unlink(missing_ok=True)
                     undo_log.append((rel, canon_file, bak_path, exp_post))
-                    if _sha256_file(canon_file) != exp_post:
+                    if not _file_state_matches(canon_file, exp_post):
                         raise WorktreeError(f"postimage-verify-failed:{rel}")
                     applied.append({"path": rel, "canonicalPreimageSha256": exp_pre,
                                     "canonicalPostimageSha256": exp_post})
@@ -694,11 +735,11 @@ class Worktrees:
                 rollback_conflicts = []
                 for rel, canon_file, bak_path, written_sha in reversed(undo_log):
                     try:
-                        if _sha256_file(canon_file) != written_sha:
+                        if not _file_state_matches(canon_file, written_sha):
                             rollback_conflicts.append(rel)
                         elif bak_path is not None:
                             shutil.copy2(bak_path, canon_file)
-                        elif bak_path is None and canon_file.exists():
+                        elif bak_path is None and os.path.lexists(canon_file):
                             canon_file.unlink()
                     except OSError:
                         rollback_conflicts.append(rel)

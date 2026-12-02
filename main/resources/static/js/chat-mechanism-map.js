@@ -33,8 +33,8 @@
   }
 
   function buildCubeSvg(doc, cls, size) {
-    const svg = svgEl(doc, 'svg', { viewBox: '0 0 124 104', width: size[0], height: size[1], 'aria-hidden': 'true', focusable: 'false' });
-    svg.className = cls;
+    const svg = svgEl(doc, 'svg', { ...(cls ? { class: cls } : {}), viewBox: '0 0 124 104', width: size[0], height: size[1], 'aria-hidden': 'true', focusable: 'false' });
+    if (cls && typeof svg.className === 'string') svg.className = cls;
     const layers = [
       ['outer', '62,8 110,28 62,48 14,28', '#7dd3fc', '1'],
       ['mid', '62,31 102,48 62,65 22,48', '#a5b4fc', '1'],
@@ -72,20 +72,40 @@
         rails.append(dot);
       }
       cube.append(buildCubeSvg(doc, 'chat-wait-cube__svg', ['28', '28']), rails, el(doc, 'span', 'chat-wait-cube__phase'));
-      const status = row.querySelector('[data-chat-Progress-Status], [data-chat-progress-status]') || row.firstChild;
+    }
+    if (cube.parentNode !== row && !row.contains(cube)) {
+      const status = row.querySelector('[data-chat-progress-status]') || row.firstChild;
       if (status?.after) status.after(cube);
       else row.prepend(cube);
     }
-    cube.dataset.activeLayer = waitLayerFor(view);
-    cube.dataset.retrievalSkipped = view?.retrievalSkipped ? 'true' : 'false';
+    const nextLayer = waitLayerFor(view);
+    const nextSkipped = view?.retrievalSkipped ? 'true' : 'false';
+    if (cube.dataset.activeLayer !== nextLayer) cube.dataset.activeLayer = nextLayer;
+    if (cube.dataset.retrievalSkipped !== nextSkipped) cube.dataset.retrievalSkipped = nextSkipped;
     for (const dot of cube.querySelectorAll('[data-cube-step]')) {
       const stepEl = view?.items?.get(dot.dataset.cubeStep);
-      dot.dataset.state = stepEl?.dataset?.state || 'unseen';
+      const nextState = stepEl?.dataset?.state || 'unseen';
+      if (dot.dataset.state !== nextState) dot.dataset.state = nextState;
     }
     const label = cube.querySelector('.chat-wait-cube__phase');
     const phaseMap = { top: '분석 계층', mid: '근거 계층', bot: '답변 계층' };
-    if (label) label.textContent = phaseMap[cube.dataset.activeLayer] || '준비';
+    const nextText = phaseMap[nextLayer];
+    if (label && label.textContent !== nextText) label.textContent = nextText;
     return cube;
+  }
+
+  function graphSummaryStatus(g) {
+    if (g?.activated) return { state: 'observed', node: '활성 관측', insp: '실행 시작 관측' };
+    if (g?.reason && ['excluded_by_plan', 'disabled_by_request'].includes(g.reason)) {
+      return { state: 'skipped', node: '계획·요청 제외', insp: '계획 또는 요청으로 제외됨' };
+    }
+    if (g?.subsystemState === 'SKIPPED_BY_POLICY') {
+      return { state: 'skipped', node: '정책상 건너뜀', insp: '정책상 건너뜀' };
+    }
+    if (g?.evidenceLevel === 'planned') {
+      return { state: 'unobserved', node: '계획 포함(미관측)', insp: '계획 포함 · 실행 시작 미관측' };
+    }
+    return { state: 'unobserved', node: '미관측', insp: '실행 여부 미관측' };
   }
 
   function summarizeNode(id, proj, legacy) {
@@ -107,14 +127,17 @@
       const v = proj.lanes?.vector;
       if (v?.outcome === 'DISABLED_BY_REQUEST') return { state: 'skipped', text: '요청 꺼짐' };
       if (v?.hasConflict) return { state: 'attention', text: '영수증 충돌' };
-      if (v?.evidenceLevel === 'receipt_observed') return { state: 'observed', text: `후보 ${v.returnedCount ?? 0}·채택 ${v.keptCount ?? 0}` };
+      if (v?.evidenceLevel === 'receipt_observed') {
+        if (v.returnedCount != null && v.keptCount != null) {
+          return { state: 'observed', text: `후보 ${v.returnedCount}·채택 ${v.keptCount}` };
+        }
+        return { state: 'observed', text: '영수증 관측 · 집계 미관측' };
+      }
       return { state: 'unobserved', text: '미관측' };
     }
     if (id === 'graph') {
-      const g = proj.lanes?.graph;
-      if (g?.activated) return { state: 'observed', text: '활성 관측' };
-      if (g?.evidenceLevel === 'planned') return { state: 'unobserved', text: '계획됨(미실행)' };
-      return { state: 'unobserved', text: '미관측' };
+      const st = graphSummaryStatus(proj.lanes?.graph);
+      return { state: st.state, text: st.node };
     }
     if (id === 'fusion') {
       const f = proj.fusion;
@@ -150,18 +173,19 @@
       flow.dataset.chatMechanismFlow = '';
       heading.append(flow);
     }
-    flow.replaceChildren();
-    if (legacy) {
-      appendSummaryPill(doc, flow, '저장된 응답', '실행 세부 정보 미관측', null);
-      return flow;
-    }
-    const items = [
+    const items = legacy ? [['저장된 응답', { text: '실행 세부 정보 미관측' }]] : [
       ['경로', summarizeNode('plan', proj, false)],
       ['웹·벡터', { state: summarizeNode('web', proj, false).state === 'observed' || summarizeNode('vector', proj, false).state === 'observed' ? 'observed' : 'unobserved', text: `${summarizeNode('web', proj, false).text} / ${summarizeNode('vector', proj, false).text}` }],
       ['융합', summarizeNode('fusion', proj, false)],
       ['모델', summarizeNode('answer', proj, false)],
       ['출처', summarizeNode('sources', proj, false)]
     ];
+    if (flow.childElementCount === items.length && items.every(([label, info], index) => {
+      const pill = flow.children[index];
+      return pill.dataset.state === info.state && pill.firstElementChild?.textContent === label
+        && pill.lastElementChild?.textContent === info.text;
+    })) return flow;
+    flow.replaceChildren();
     for (const [k, info] of items) appendSummaryPill(doc, flow, k, info.text, info.state);
     return flow;
   }
@@ -186,11 +210,7 @@
     dl.append(el(doc, 'dt', null, k), el(doc, 'dd', null, v));
   }
 
-  function addCompBar(doc, wrap, title, comp, unitText) {
-    if (!comp) return;
-    const pct = comp.before > 0 ? Math.max(4, Math.min(100, Math.round((comp.after / comp.before) * 100))) : 0;
-    const text = `${title}: ${comp.before.toLocaleString('ko-KR')} → ${comp.after.toLocaleString('ko-KR')} ${unitText}` +
-      (comp.reductionPercent != null ? ` (${comp.reductionPercent}% 감소)` : '');
+  function addCompBar(doc, wrap, text, pct) {
     const row = el(doc, 'div', null, text);
     const track = el(doc, 'div', 'chat-mechanism-bar-track');
     const fill = el(doc, 'div', 'chat-mechanism-bar-fill');
@@ -199,58 +219,82 @@
     wrap.append(row, track);
   }
 
-  function renderObservedRows(doc, dl, bars, id, proj) {
+  function collectObservedRows(id, proj, rows, bars) {
+    const addRow = (label, value) => { if (value) rows.push([label, value]); };
+    const addBar = (title, comp, unitText) => {
+      if (!comp) return;
+      const pct = comp.before > 0 ? Math.max(4, Math.min(100, Math.round((comp.after / comp.before) * 100))) : 0;
+      const text = `${title}: ${comp.before.toLocaleString('ko-KR')} → ${comp.after.toLocaleString('ko-KR')} ${unitText}` +
+        (comp.reductionPercent != null ? ` (${comp.reductionPercent}% 감소)` : '');
+      bars.push([text, pct]);
+    };
     if (id === 'plan') {
-      addObsRow(doc, dl, '선택 경로', proj.route ? `${proj.route.label}${proj.route.reasonLabel ? ' · ' + proj.route.reasonLabel : ''}` : '미관측');
-      for (const s of (proj.planStages || []).slice(0, 6)) addObsRow(doc, dl, s.stageLabel, s.statusLabel);
+      addRow('선택 경로', proj.route ? `${proj.route.label}${proj.route.reasonLabel ? ' · ' + proj.route.reasonLabel : ''}` : '미관측');
+      for (const s of (proj.planStages || []).slice(0, 6)) addRow(s.stageLabel, s.statusLabel);
     } else if (id === 'web') {
       const w = proj.lanes?.web;
-      addObsRow(doc, dl, '웹 경로', w?.outcome === 'DISABLED_BY_REQUEST' ? '사용자 요청 꺼짐' : w?.evidenceLevel === 'receipt_observed' ? '실시간 검색 관측' : '실시간 검색 미관측');
-      if (w?.codex?.mode) addObsRow(doc, dl, 'Codex 모드', w.codex.mode === 'indexed' && !w.codex.searchObserved ? '인덱스 모드 · 실시간 검색 미관측' : w.codex.mode);
-      if (w?.codex?.deliveryState) addObsRow(doc, dl, '근거 전달', w.codex.deliveryState === 'PROMOTED_WITHHELD_AT_RELEASE' ? '공개 보류 · 답변 미전달' : w.codex.deliveryState);
+      addRow('웹 경로', w?.outcome === 'DISABLED_BY_REQUEST' ? '사용자 요청 꺼짐' : w?.evidenceLevel === 'receipt_observed' ? '실시간 검색 관측' : '실시간 검색 미관측');
+      if (w?.codex?.mode) addRow('Codex 모드', w.codex.mode === 'indexed' && !w.codex.searchObserved ? '인덱스 모드 · 실시간 검색 미관측' : w.codex.mode);
+      if (w?.codex?.deliveryState) addRow('근거 전달', w.codex.deliveryState === 'PROMOTED_WITHHELD_AT_RELEASE' ? '공개 보류 · 답변 미전달' : w.codex.deliveryState);
     } else if (id === 'vector') {
       const v = proj.lanes?.vector;
-      addObsRow(doc, dl, '벡터 검색', v?.hasConflict ? '영수증 불일치 (표시 보류)' : (v?.outcome || '미관측'));
-      if (v?.returnedCount != null) addObsRow(doc, dl, '저장소 반환/채택', `${v.returnedCount}건 / ${v.keptCount ?? 0}건`);
-      if (proj.documentCompression) addCompBar(doc, bars, '검색 문서 압축 (건)', proj.documentCompression, '건');
-      if (proj.memoryCompression) addCompBar(doc, bars, '기억 압축 (UTF-16 문자)', proj.memoryCompression, '문자');
+      addRow('벡터 검색', v?.hasConflict ? '영수증 불일치 (표시 보류)' : (v?.outcome || '미관측'));
+      if (v?.returnedCount != null && v?.keptCount != null) {
+        addRow('저장소 반환/채택', `${v.returnedCount}건 / ${v.keptCount}건`);
+      } else if (v?.evidenceLevel === 'receipt_observed') {
+        addRow('저장소 반환/채택', '영수증 관측 · 다중 실행으로 합산 미관측');
+      }
+      if (proj.documentCompression) addBar('검색 문서 압축 (건)', proj.documentCompression, '건');
+      if (proj.memoryCompression) addBar('기억 압축 (UTF-16 문자)', proj.memoryCompression, '문자');
     } else if (id === 'graph') {
       const g = proj.lanes?.graph;
-      addObsRow(doc, dl, '그래프 탐색', g?.activated ? '실행 시작 관측' : '이 답변에서는 실행되지 않음');
-      if (g?.reason) addObsRow(doc, dl, '사유 코드', g.reason);
+      addRow('그래프 탐색', graphSummaryStatus(g).insp);
+      if (g?.reason) addRow('사유 코드', g.reason);
     } else if (id === 'fusion') {
       const f = proj.fusion;
-      addObsRow(doc, dl, '검색 융합', f ? `${f.methodLabel} · 입력 ${f.nonemptyInputs}개 · 반환 ${f.outputCount}건` : '미관측');
-      if (proj.documentCompression) addCompBar(doc, bars, '검색 문서 압축 (건)', proj.documentCompression, '건');
-      if (proj.memoryCompression) addCompBar(doc, bars, '기억 압축 (UTF-16 문자)', proj.memoryCompression, '문자');
+      addRow('검색 융합', f ? `${f.methodLabel} · 입력 ${f.nonemptyInputs}개 · 반환 ${f.outputCount}건` : '미관측');
+      if (proj.documentCompression) addBar('검색 문서 압축 (건)', proj.documentCompression, '건');
+      if (proj.memoryCompression) addBar('기억 압축 (UTF-16 문자)', proj.memoryCompression, '문자');
     } else if (id === 'answer') {
-      addObsRow(doc, dl, '실제 모델', proj.observedModel ? `${proj.observedModel}${proj.observedProvider ? ' (' + proj.observedProvider + ')' : ''}` : '미관측');
-      addObsRow(doc, dl, '완료/복구', '스트림 완료·내부 복구 신호는 게이트 점수와 별개입니다.');
+      addRow('실제 모델', proj.observedModel ? `${proj.observedModel}${proj.observedProvider ? ' (' + proj.observedProvider + ')' : ''}` : '미관측');
+      addRow('완료/복구', '스트림 완료·내부 복구 신호는 게이트 점수와 별개입니다.');
     } else if (id === 'sources') {
       const sc = proj.sourceCounts || {};
-      addObsRow(doc, dl, '인용 가능/공개/본문', `프롬프트 ${sc.promptCitable ?? '미관측'} · 공개 ${sc.publicEvidence ?? '미관측'} · 본문 ${sc.bodyCitations ?? '미관측'}`);
-      if (sc.isEstimate && sc.countSourceLabel) addObsRow(doc, dl, '산정 방식', sc.countSourceLabel);
+      addRow('인용 가능/공개/본문', `프롬프트 ${sc.promptCitable ?? '미관측'} · 공개 ${sc.publicEvidence ?? '미관측'} · 본문 ${sc.bodyCitations ?? '미관측'}`);
+      if (sc.isEstimate && sc.countSourceLabel) addRow('산정 방식', sc.countSourceLabel);
     }
   }
 
   function updateInspector(rec) {
     const { doc, inspTitle, obsSection, archSection, jumpBtn, assistant, summary, legacy, selectedId } = rec;
     const nodeDef = NODES.find((n) => n.id === selectedId) || NODES[0];
+    const jumpHidden = !findVisibleProvenance(assistant);
+    if (jumpBtn.hidden !== jumpHidden) jumpBtn.hidden = jumpHidden;
+    if (jumpBtn.disabled !== jumpHidden) jumpBtn.disabled = jumpHidden;
+    const rows = [], compression = [];
+    if (legacy || !summary?.mechanismProjection) {
+      rows.push(['상태', '저장된 응답 · 이 답변에서는 실행 세부 정보가 관측되지 않음']);
+    } else {
+      collectObservedRows(nodeDef.id, summary.mechanismProjection, rows, compression);
+    }
+    const inspectorKey = JSON.stringify([nodeDef.id, rows, compression]);
+    if (rec.inspectorKey === inspectorKey) return;
     inspTitle.textContent = `${nodeDef.name} 상세`;
-    obsSection.replaceChildren(el(doc, 'h4', null, '이번 답변 관측'));
     const dl = el(doc, 'dl');
     const bars = el(doc, 'div', 'chat-mechanism-bars');
-    if (legacy || !summary?.mechanismProjection) {
-      addObsRow(doc, dl, '상태', '저장된 응답 · 이 답변에서는 실행 세부 정보가 관측되지 않음');
-    } else {
-      renderObservedRows(doc, dl, bars, nodeDef.id, summary.mechanismProjection);
-    }
-    obsSection.append(dl);
-    if (bars.childElementCount > 0) obsSection.append(bars);
+    for (const [label, value] of rows) addObsRow(doc, dl, label, value);
+    for (const [text, pct] of compression) addCompBar(doc, bars, text, pct);
+    obsSection.replaceChildren(el(doc, 'h4', null, '이번 답변 관측'), dl, ...(compression.length ? [bars] : []));
     archSection.replaceChildren(el(doc, 'h4', null, '아키텍처 구조 참고 (실행 여부와 별개)'), el(doc, 'p', null, nodeDef.ref));
-    const prov = findVisibleProvenance(assistant);
-    jumpBtn.hidden = !prov;
-    jumpBtn.disabled = !prov;
+    rec.inspectorKey = inspectorKey;
+  }
+
+  function syncSelectedNode(rec) {
+    if (rec.cubeSvg.dataset.activeNode !== rec.selectedId) rec.cubeSvg.dataset.activeNode = rec.selectedId;
+    for (const [id, button] of rec.buttons) {
+      const pressed = String(id === rec.selectedId);
+      if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+    }
   }
 
   function createAnswerMap(doc, assistant) {
@@ -284,8 +328,7 @@
       btn.append(el(doc, 'span', 'chat-mechanism-node__name', def.name), el(doc, 'span', 'chat-mechanism-node__state', '미관측'));
       btn.addEventListener('click', () => {
         rec.selectedId = def.id;
-        rec.cubeSvg.dataset.activeNode = def.id;
-        for (const [id, b] of rec.buttons) b.setAttribute('aria-pressed', String(id === def.id));
+        syncSelectedNode(rec);
         updateInspector(rec);
       });
       buttons.set(def.id, btn);
@@ -322,14 +365,14 @@
     }
     rec.summary = summary;
     rec.legacy = Boolean(options?.legacyUnobserved);
-    rec.cubeSvg.dataset.activeNode = rec.selectedId;
+    syncSelectedNode(rec);
     const proj = rec.legacy ? null : summary?.mechanismProjection;
     for (const def of NODES) {
       const btn = rec.buttons.get(def.id);
       const info = summarizeNode(def.id, proj, rec.legacy);
-      btn.dataset.state = info.state;
-      btn.setAttribute('aria-pressed', String(def.id === rec.selectedId));
-      btn.querySelector('.chat-mechanism-node__state').textContent = info.text;
+      if (btn.dataset.state !== info.state) btn.dataset.state = info.state;
+      const label = btn.querySelector('.chat-mechanism-node__state');
+      if (label.textContent !== info.text) label.textContent = info.text;
     }
     ensureSummaryFlow(panel.querySelector('summary'), proj, rec.legacy);
     updateInspector(rec);

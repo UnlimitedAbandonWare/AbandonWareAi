@@ -61,6 +61,7 @@ _TOOL_PRIORS: dict[str, tuple[int, int, int, str, str]] = {
     "swe-2-1-max": (96, 300000, 2200, "free", "edit"),
     "swe-2-max": (92, 320000, 2400, "free", "edit"),
     "swe-2-flash-max": (85, 180000, 1200, "free", "edit"),
+    "junie-lite": (82, 160000, 900, "free", "edit"),
 }
 
 _CAPABILITY_FALLBACKS: dict[str, tuple[str, ...]] = {
@@ -755,14 +756,24 @@ def rolling_admission_plan(tasks, queue_state=None, max_starts=8, base_window_se
             "hardBlockedAllModels": hard_blocked, "pacing": pacing}
 
 
+def _governor_mod():
+    try:
+        from scripts.orch.dyn import resilience_governor as gov
+        return gov
+    except ImportError:
+        return None
+
+
 def rolling_parallel_launch(norms, args, clock=None, sleep=None, primary_model=None):
-    """Admission-paced parallel launches; clean waves decay prior transient cooldown hits."""
+    """Admission-paced parallel launches with failure-aware circuit-open short-circuiting."""
     import time as _time
     clock = clock or _time.time
     sleep = sleep or _time.sleep
     primary_model = managed_primary_model(primary_model)
     state = parse_queue_state(getattr(args, "queue_state", None))
+    gov = _governor_mod()
     pending, rows, next_start = list(norms), [], clock()
+    consecutive_transient = 0
     while pending:
         plan = rolling_admission_plan(
             pending, state, max_starts=getattr(args, "rolling_max_starts", 8),
@@ -777,11 +788,31 @@ def rolling_parallel_launch(norms, args, clock=None, sleep=None, primary_model=N
             cache_path=getattr(args, "free_model_cache", None))
         import devin_fleet_parallel_ext as pext
         batch = pext.parallel_claim_and_delegate(group, args, cap=cap)
+        trip_diag = None
+        transient_diag = None
         for row, n in zip(batch, group):
             for key in ("model", "priority", "difficulty", "modelRouteReason"):
                 if key in n:
                     row[key] = n[key]
+            if gov is not None and not row.get("delegated"):
+                diag = gov.classify_failure(row)
+                row["failureClass"] = diag["failureClass"]
+                if diag.get("tripCircuit"):
+                    trip_diag = diag
+                elif diag.get("feedsCircuitWindow"):
+                    transient_diag = diag
         rows.extend(batch)
+        if trip_diag is not None:
+            for rem in pending:
+                rows.append({
+                    "worker": rem.get("worker"), "index": rem.get("index"), "title": rem.get("title"),
+                    "access": rem.get("access"), "allowed_paths": rem.get("allowed_paths"),
+                    "delegated": False, "claimStatus": "skipped", "run_id": None,
+                    "state": "DEFERRED_CIRCUIT_OPEN",
+                    "reason": "circuit_open_sol62_fallback_eligible",
+                    "failureClass": trip_diag["failureClass"],
+                })
+            break
         blocked = [str(n.get("model") or primary_model) for row, n in zip(batch, group)
                    if re.search(r"model_(?:capacity|cooldown)_wait", str(row.get("reason") or ""), re.I)]
         if blocked:
@@ -793,7 +824,13 @@ def rolling_parallel_launch(norms, args, clock=None, sleep=None, primary_model=N
             state["cooldownHits"] = max(0, int(state.get("cooldownHits") or 0) - 1)
             if state["cooldownHits"] == 0:
                 state.pop("throttledModels", None)
-        next_start += float(plan["windowSec"])
+        extra_wait = 0.0
+        if transient_diag is not None and gov is not None:
+            consecutive_transient += 1
+            extra_wait = float(gov.compute_backoff_delay(transient_diag["failureClass"], consecutive_transient - 1).get("delaySec") or 0.0)
+        else:
+            consecutive_transient = 0
+        next_start += max(float(plan["windowSec"]), extra_wait)
     return rows
 
 
@@ -893,7 +930,7 @@ def _touches_protected_anchor(paths) -> bool:
     return False
 
 
-def recommend_executor_role(task: dict, queue_state: dict | None = None, *, strategy: dict | None = None) -> dict:
+def recommend_executor_role(task: dict, queue_state: dict | None = None, *, strategy: dict | None = None, include_effort: bool = False) -> dict:
     """Recommend an executor from task scope, learned strategy, and queue/failure signals."""
     queue = queue_state or {}
     paths = task.get("allowed_paths") or []
@@ -949,29 +986,126 @@ def recommend_executor_role(task: dict, queue_state: dict | None = None, *, stra
     use_devin = (reason == "scoped_devin_work") and not learned_sol
     max_files = 3
     assigned_role = "devin-worker" if use_devin else ("sol-verifier" if verification else "sol-architect")
-    sol_effort = "max"
-    if not use_devin:
-        try:
-            from scripts.orch.dyn import adaptive_allocator as _alloc
-            sol_effort = _alloc.select_sol62_reasoning_effort(
-                task,
-                role=assigned_role,
-                repeated_failures=_nonnegative_int(task.get("repeatedFailures")),
-                downstream_unblock=_nonnegative_int(task.get("downstreamUnblockCount")),
-                strategy=strategy,
-            )["effort"]
-        except Exception:
-            sol_effort = "high" if verification else "medium"
-    return {
+    out = {
         "executor": "devin" if use_devin else "sol-6.2",
         "role": assigned_role,
         "model": PRIMARY_MODEL if use_devin else "gpt-6.2-sol",
-        "reasoningEffort": "max" if use_devin else sol_effort,
         "reason": reason,
         "splitRecommended": use_devin and len(paths) > max_files,
         "maxFilesPerWorker": max_files,
         "retryAllowed": not no_retry,
     }
+    if include_effort:
+        sol_effort = "max"
+        if not use_devin:
+            try:
+                from scripts.orch.dyn import adaptive_allocator as _alloc
+                sol_effort = _alloc.select_sol62_reasoning_effort(
+                    task,
+                    role=assigned_role,
+                    repeated_failures=_nonnegative_int(task.get("repeatedFailures")),
+                    downstream_unblock=_nonnegative_int(task.get("downstreamUnblockCount")),
+                    strategy=strategy,
+                )["effort"]
+            except Exception:
+                sol_effort = "high" if verification else "medium"
+        out["reasoningEffort"] = "max" if use_devin else sol_effort
+    return out
+
+
+_JUNIE_TASK_SCOPE = ("simple_edit", "unit_test", "bug_fix", "ui_tweak", "read_audit", "bounded_refactor")
+_DEVIN_PRESSURE = frozenset({"promo_expired", "rate_limited", "saturated", "unavailable"})
+_JUNIE_HEALTH_BLOCKS = frozenset({
+    "auth_required", "headless_free_auth_unsupported", "access_denied", "forbidden",
+    "capacity_exhausted", "capacity_blocked", "blocked", "unhealthy", "error",
+    "execution_failed", "timeout",
+}) | NON_RETRYABLE_STATUSES | UNAVAILABLE_STATUSES
+_SOL_PROVIDER_TASK_RE = re.compile(
+    r"\b(?:architect\w*|complex|root[ _-]+cause|multi[ _-]+seam|cross[ _-]+script|"
+    r"(?:sol(?:[ _-]+6\.2)?|independent)[ _-]+(?:verif\w*|review\w*))\b",
+    re.I,
+)
+
+
+def _routing_signals(state: dict) -> set[str]:
+    return {
+        str(state[key]).strip().lower().replace("-", "_").replace(" ", "_")
+        for key in ("status", "state", "outcome", "reason", "reasonCode", "httpStatus", "http_status", "statusCode")
+        if key in state
+    }
+
+
+def recommend_provider_route(
+    task: dict,
+    *,
+    roles_config: dict | None = None,
+    devin_state: dict | None = None,
+    junie_state: dict | None = None,
+) -> dict:
+    """Recommend a provider from supplied config and health evidence without dispatching."""
+    config = roles_config or {}
+    devin = devin_state or {}
+    junie = junie_state or {}
+    task_class = str(task.get("task_class") or task.get("taskClass") or "").strip().lower()
+    description = " ".join(str(task.get(key) or "") for key in ("role", "title", "goal"))
+    task_label = f"{task_class} {description}".replace("_", " ")
+    result = {
+        "provider": "devin", "model": PRIMARY_MODEL, "reason": "managed_devin_default",
+        "junieEligible": False, "rollbackSafe": True,
+    }
+    if (
+        _SOL_PROVIDER_TASK_RE.search(task_label)
+        or _boolish(task.get("crossScriptIntegration"))
+        or _touches_protected_anchor(task.get("allowed_paths") or [])
+    ):
+        return {**result, "provider": "sol", "model": "gpt-6.2-sol", "reason": "sol_task_fit"}
+    if config.get("junie_lite_enabled") is not True:
+        return {**result, "reason": "junie_disabled"}
+
+    signals = _routing_signals(junie)
+    available = junie.get("available", bool(signals & {"available", "healthy", "ok"}))
+    blocked = (
+        bool(signals & _JUNIE_HEALTH_BLOCKS)
+        or any(_NO_RETRY_SIGNAL_RE.search(signal) for signal in signals)
+        or any(_boolish(junie.get(key)) for key in _JUNIE_HEALTH_BLOCKS)
+    )
+    if (
+        available is not True or junie.get("healthy", True) is not True or blocked
+        or junie.get("ok") is False or _boolish(junie.get("billingRisk"))
+    ):
+        return {**result, "reason": "junie_unavailable"}
+
+    scope = config.get("junie_lite_scope", _JUNIE_TASK_SCOPE)
+    difficulty = infer_difficulty(task)
+    junie_difficulty_ok = difficulty in {"low", "medium"}
+    task_fit = (
+        isinstance(scope, (list, tuple))
+        and task_class in scope
+        and junie_difficulty_ok
+    )
+    devin_pressure = (
+        junie_difficulty_ok
+        and config.get("junie_lite_fallback_on_devin_pressure", True) is True
+        and (
+            devin.get("available") is False
+            or bool(_routing_signals(devin) & (_DEVIN_PRESSURE | {"429"}))
+            or any(_boolish(devin.get(key)) for key in _DEVIN_PRESSURE)
+        )
+    )
+    if task_fit or devin_pressure:
+        reason = "junie_task_fit" if task_fit else "devin_pressure"
+        return {**result, "provider": "junie-lite", "model": "junie-lite", "reason": reason, "junieEligible": True}
+    return result
+
+
+def recommend_hybrid_route(task: dict, *, pool_plan: dict, devin_circuit: dict, active_claims: list[dict] | None = None, dependencies: dict | None = None, job_state: dict | None = None, strategy: dict | None = None) -> dict:
+    """Delegate 8-factor dynamic routing to scripts.orch.dyn.hybrid_router."""
+    from scripts.orch.dyn import hybrid_router
+    return hybrid_router.evaluate_hybrid_route(
+        task, pool_plan=pool_plan, devin_circuit=devin_circuit,
+        active_claims=active_claims, dependencies=dependencies,
+        job_state=job_state, strategy=strategy,
+    )
 
 
 _FLEET_TERMINAL_STATES = frozenset({

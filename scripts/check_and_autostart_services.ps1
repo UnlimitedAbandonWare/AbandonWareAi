@@ -6,7 +6,7 @@
   Components covered (order of check):
     1. Caddy HTTPS reverse proxy      (port 443)
     2. Spring Boot RAG backend        (port 18180)
-    3. Ollama local LLM               (port 11434)
+    3. Ollama Tier 1 embedding        (port 11435)
     4. MemSync shared memory          (GrokDotMemSync task + tick probe)
     5. Live-State snapshot            (Get-LiveState.ps1 freshness)
     6. Devin dispatcher watch         (DevinDispatchWatch/-Watch process)
@@ -186,28 +186,22 @@ if ($ln.Count -gt 0) {
   }
 }
 
-# 3. Ollama local LLM (port 11434)
-$ln = Get-Listeners 11434
+# 3. Ollama Tier 1 embedding endpoint (port 11435)
+$ln = Get-Listeners 11435
 if ($ln.Count -gt 0) {
-  Add-Result 'Ollama-LLM-11434' 'ALREADY_RUNNING_PRESERVED' ("port 11434 LISTEN pid {0}; left untouched" -f $ln[0].OwningProcess)
-  Write-SweepTrace -ChildScript 'Ollama-LLM-11434' -ChildPid ([int]$ln[0].OwningProcess) -Reused $true
+  Add-Result 'Ollama-Embed-11435' 'ALREADY_RUNNING_PRESERVED' ("port 11435 LISTEN pid {0}; left untouched" -f $ln[0].OwningProcess)
+  Write-SweepTrace -ChildScript 'Ollama-Embed-11435' -ChildPid ([int]$ln[0].OwningProcess) -Reused $true
 } else {
-  $ollamaApp = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama app.exe'
-  $ollamaCli = Get-Command 'ollama' -ErrorAction SilentlyContinue
-  if ($DryRun) {
-    Add-Result 'Ollama-LLM-11434' 'DRYRUN_WOULD_START' 'would start Ollama tray app / ollama serve'
-  } elseif (Test-Path $ollamaApp) {
-    try {
-      $p = Start-Detached $ollamaApp @() 'ollama'
-      Add-Result 'Ollama-LLM-11434' 'AUTOSTART_LAUNCHED' ("ollama app launched pid {0}" -f $p.Id)
-    } catch { Add-Result 'Ollama-LLM-11434' 'CHECK_FAILED' ("launch failed: {0}" -f $_.Exception.Message) }
-  } elseif ($ollamaCli) {
-    try {
-      $p = Start-Detached $ollamaCli.Source @('serve') 'ollama-serve'
-      Add-Result 'Ollama-LLM-11434' 'AUTOSTART_LAUNCHED' ("ollama serve launched pid {0}" -f $p.Id)
-    } catch { Add-Result 'Ollama-LLM-11434' 'CHECK_FAILED' ("launch failed: {0}" -f $_.Exception.Message) }
+  $ollamaWrapper = Join-Path $Root 'scripts\post_boot_ollama_wrapper.ps1'
+  if (-not (Test-Path $ollamaWrapper)) {
+    Add-Result 'Ollama-Embed-11435' 'CHECK_FAILED' "wrapper missing: $ollamaWrapper"
+  } elseif ($DryRun) {
+    Add-Result 'Ollama-Embed-11435' 'DRYRUN_WOULD_START' 'would launch post_boot_ollama_wrapper.ps1 -Run -Port 11435'
   } else {
-    Add-Result 'Ollama-LLM-11434' 'CHECK_FAILED' 'no Ollama app or CLI found on PATH'
+    try {
+      $p = Start-Detached 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$ollamaWrapper,'-Run','-Port','11435') 'ollama-embed-11435'
+      Add-Result 'Ollama-Embed-11435' 'AUTOSTART_LAUNCHED' ("post_boot_ollama_wrapper.ps1 -Run -Port 11435 launched pid {0}" -f $p.Id)
+    } catch { Add-Result 'Ollama-Embed-11435' 'CHECK_FAILED' ("launch failed: {0}" -f $_.Exception.Message) }
   }
 }
 

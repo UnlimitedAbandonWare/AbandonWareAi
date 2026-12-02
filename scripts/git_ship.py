@@ -6,7 +6,7 @@ user explicitly asks to commit/push this tree. Defaults are read-only or
 dry-run; real changes need --apply plus approval env vars:
 
   AWX_PUBLISH_APPROVED=1   required for a real `push --apply`
-  AWX_SHIP_SKIP_GUARD=1    with --skip-guard --reason "..." adds --no-verify
+  --skip-guard             disabled by policy (hooks always run; never adds --no-verify)
 
 Rules honored: every git call uses `git --no-optional-locks`,
 GIT_TERMINAL_PROMPT=0, no index.lock delete/move, no --amend/-a/force,
@@ -569,13 +569,7 @@ def _is_hook_block(stderr: str) -> bool:
 def _skip_guard_ok(g: Git, args, scan_result: dict) -> tuple[bool, str]:
     if not args.skip_guard:
         return False, ""
-    if scan_result["counts"]["real"] != 0:
-        return False, "scan-real-not-zero"
-    if os.environ.get("AWX_SHIP_SKIP_GUARD") != "1":
-        return False, "env-AWX_SHIP_SKIP_GUARD-missing"
-    if not (args.reason or "").strip():
-        return False, "reason-empty"
-    return True, "user-approved"
+    return False, "hook bypass disabled by policy"
 
 
 @contextmanager
@@ -645,8 +639,6 @@ def cmd_commit(g: Git, args, paths=None) -> dict:
         argv = ["commit", "-m", args.message]
         if args.message2:
             argv += ["-m", args.message2]
-        if no_verify:
-            argv.append("--no-verify")
         commit_input = None
         if paths is not None:
             argv.insert(1, "--only")
@@ -768,8 +760,6 @@ def cmd_push(g: Git, args) -> dict:
     argv = ["-c", f"publish.allowTarget={allow_target}",
             "-c", f"publish.allowRef=refs/heads/{branch}",
             "push", "-u", remote, branch]
-    if no_verify:
-        argv.append("--no-verify")
     rc, _o, e = g.run(argv, timeout=PUSH_TIMEOUT_S)
     if rc != 0:
         # Hooks emit diagnostics on stdout; retain only rule/reason codes.
@@ -808,16 +798,26 @@ def load_active_lease_paths(root, timeout=20):
     if not script.is_file():
         return set(), "missing", 0
     try:
-        proc = subprocess.run([sys.executable, "-B", str(script), "who"],
+        proc = subprocess.run([sys.executable, "-B", str(script), "who",
+                               "--json", "--all", "--no-cache"],
                               capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, cwd=str(root))
         if proc.returncode:
             return set(), "error", 0
         data = json.loads(proc.stdout)
-        if not isinstance(data, dict) or not isinstance(data.get("leases"), list) or len(data["leases"]) >= 512:
+        if not isinstance(data, dict):
+            return set(), "error", 0
+        leases = data.get("leases")
+        claims = data.get("claims")
+        if (not isinstance(leases, list) or len(leases) >= 512
+                or data.get("leasesOmitted") not in (None, 0)
+                or (claims is not None and not isinstance(claims, list))
+                or data.get("claimsOmitted") not in (None, 0)):
             return set(), "error", 0
         paths, count = set(), 0
-        for lease in data.get("leases") or []:
+        for lease in leases:
+            if not isinstance(lease, dict):
+                return set(), "error", 0
             if lease.get("lifecycle") == "live" or lease.get("status") == "active":
                 count += 1
                 paths.update(_norm(str(p)) for p in lease.get("targetPaths") or [])

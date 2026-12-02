@@ -31,35 +31,36 @@ set "PYTHONUTF8=1"
 set "AWX_PS_WINDOW="
 if defined AWX_HEADLESS_MODE set "AWX_PS_WINDOW=-WindowStyle Hidden"
 cd /d "%~dp0"
-if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" begin "%~nx0" %*
 title AbandonWare RAG Force Restart (no browser)
 rem Usage: ForceRestart-RAG.bat [extra start_rag_stack.ps1 args]
 rem Set AWX_FORCE_RESTART_DRY=1 to print the planned commands without touching the runtime.
 if defined AWX_FORCE_RESTART_DRY (
   echo [DRY] powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass %AWX_PS_WINDOW% -File "%~dp0scripts\stop_rag_stack.ps1" -MetaDisplay
   echo [DRY] powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass %AWX_PS_WINDOW% -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch %AWX_ARGS%
-  if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" end "%~nx0" 0
   exit /b 0
 )
-echo [INFO] Stopping RAG stack (MetaDisplay)...
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass %AWX_PS_WINDOW% -File "%~dp0scripts\stop_rag_stack.ps1" -MetaDisplay
-set "AWX_STOP_EXIT=%ERRORLEVEL%"
-if not "%AWX_STOP_EXIT%"=="0" (
-  echo [RESULT] stop_rag_stack exit code: %AWX_STOP_EXIT% - aborting restart.
-  if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" end "%~nx0" %AWX_STOP_EXIT%
-  if not defined AWX_RAG_NO_PAUSE pause
-  exit /b %AWX_STOP_EXIT%
-)
-echo [INFO] Checking port 18180 release (fast check, exits early when free)...
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass %AWX_PS_WINDOW% -Command "$d=(Get-Date).AddSeconds(5); do { $l=@(Get-NetTCPConnection -State Listen -LocalPort 18180 -ErrorAction SilentlyContinue); if ($l.Count -eq 0) { exit 0 }; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $d); Write-Host ('[WARN] PORT_IN_USE port=18180 byPid=' + [int]$l[0].OwningProcess + ' - continuing anyway'); exit 0"
-echo [INFO] Starting RAG stack clean (backend + DevWatch + ForceRestart, no browser)...
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass %AWX_PS_WINDOW% -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch %AWX_ARGS%
+if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" begin "%~nx0" %*
+where.exe python.exe >nul 2>&1
+if errorlevel 1 goto :python_missing
+echo [INFO] Requesting RAG restart through the lifecycle bridge...
+python -B "%~dp0scripts\rag_bat_controller_bridge.py" restart --target main --stack-launcher --reason ForceRestart-RAG -- %AWX_ARGS%
 set "AWX_START_EXIT=%ERRORLEVEL%"
+goto :result
+
+:python_missing
+rem With no Python, allow only a guarded cold legacy start on an empty port tuple.
+echo [INFO] Python unavailable. Checking whether a cold legacy start is safe...
+set "AWX_START_EXIT=2"
+if defined AWX_ARGS goto :result
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass %AWX_PS_WINDOW% -Command "$ErrorActionPreference='Stop'; $locks=@(); try { foreach($p in @('var/rag-launcher/lifecycle.lock','run/g2-runtime/operation.lock','var/central-coord/state.lock','var/central-coord/port-authority.lock')) { $full=[IO.Path]::GetFullPath((Join-Path (Get-Location).Path $p)); $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($full)); $f=[IO.File]::Open($full,'OpenOrCreate','ReadWrite','ReadWrite'); $locks+= $f; $f.Lock(0,1) }; if (Test-Path 'run/g2-runtime/current.json') { exit 2 }; $ms='var/rag-launcher/manual-stop.json'; $guard='var/post-boot-restart-guard/state.json'; $coord='var/central-coord/state.json'; if ((Test-Path $ms) -and (Get-Content $ms -Raw | ConvertFrom-Json).active) { exit 2 }; if (Test-Path $guard) { $s=(Get-Content $guard -Raw | ConvertFrom-Json).services.'rag-backend-18180'; if ($s.manualStop -or $s.status -eq 'HOLD_MANUAL_STOP') { exit 2 } }; if ((Test-Path $coord) -and (Get-Content $coord -Raw | ConvertFrom-Json).portAuth) { exit 2 }; if (@(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(18180,18181,18182) }).Count) { exit 2 }; & '.\scripts\start_rag_stack.ps1' -MetaDisplay -DevWatch -NoReapConflicts; exit $LASTEXITCODE } catch { exit 2 } finally { for($i=$locks.Count-1;$i -ge 0;$i--){$locks[$i].Dispose()} }"
+set "AWX_START_EXIT=%ERRORLEVEL%"
+
+:result
 echo.
 if "%AWX_START_EXIT%"=="0" (
-  echo [RESULT] RAG stack restarted. Verify with Debug-RAG.bat or Verify-RAG.
+  echo [RESULT] RAG stack ready. Verify with Debug-RAG.bat or Verify-RAG.
 ) else (
-  echo [RESULT] start_rag_stack exit code: %AWX_START_EXIT%
+  echo [RESULT] RAG lifecycle exit code: %AWX_START_EXIT%
 )
 if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" end "%~nx0" %AWX_START_EXIT%
 if not defined AWX_RAG_NO_PAUSE pause

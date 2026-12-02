@@ -302,8 +302,11 @@ def writer_check(ctx, step):
         fail(ctx, step, 'status-unavailable', {'exit': rc})
     if (doc.get('portAuth') or {}).get('worker') != ctx['worker_id']:
         fail(ctx, step, 'port-authority-lost')
-    claims = [str(c.get('worker')) for c in (doc.get('claims') or [])
-              if c.get('worker') != ctx['worker_id'] and conflicting_writer(ctx, c)]
+    claims, ignored = [], []
+    for claim in doc.get('claims') or []:
+        worker = str(claim.get('worker'))
+        if claim.get('worker') != ctx['worker_id']:
+            (claims if conflicting_writer(ctx, claim) else ignored).append(worker)
     if claims:
         fail(ctx, step, 'active-writer', sorted(set(claims)))
     lease_cli = cfg['root'] / '__patch_drop__/source_edit_session.ps1'
@@ -342,7 +345,7 @@ def writer_check(ctx, step):
                 'layer': 'cooperative-writer', 'blockingCount': len(cooperative_conflicts),
                 'unknownOwnerCount': len(cooperative_conflicts & unknown_owners),
             })
-    return doc
+    return {**doc, 'nonBlockingIgnored': sorted(set(ignored))}
 
 
 def audited_fence_paths(build):
@@ -365,13 +368,27 @@ def rollout_fence_paths(ctx):
 
 def conflicting_writer(ctx, claim):
     from central_exec_coordinator import canon, CoordError, overlap
+    from rag_restart_policy import path_impact
     paths = claim.get('paths')
     if not isinstance(paths, list) or not paths:
         return True
     fences = rollout_fence_paths(ctx)
     try:
+        if not all(isinstance(path, str) for path in paths):
+            return True
         paths = [canon(path) for path in paths]
-        return any(overlap(path, fence.lower()) for path in paths for fence in fences)
+        scoped = bool(ctx.get('cfg', {}).get('static_overlay')
+                      or (ctx.get('audited_build') or {}).get('classOverlay'))
+        for path in paths:
+            if any(overlap(path, fence.lower()) for fence in fences):
+                return True
+            # Audited overlays retain their exact source selection. Operational
+            # inputs still fence rollout even for a narrowly scoped candidate.
+            if scoped and path.startswith(('main/java/', 'main/resources/')):
+                continue
+            if path_impact(path) != 'unrelated':
+                return True
+        return False
     except CoordError:
         return True
 
@@ -382,7 +399,8 @@ def step_writer_check(ctx):
     ctx['verify_tickets'] = ([] if ctx['cfg']['target'] != 'main' or ctx.get('audited_build') else [
         ticket for ticket in doc.get('verifyQueue', ())
         if ticket.get('state') == 'pending' and (selected is None or ticket['id'] in selected)])
-    mark(ctx, 'writer-check', 'PASS', evidence={'verifyPending': len(ctx['verify_tickets'])})
+    mark(ctx, 'writer-check', 'PASS', evidence={'verifyPending': len(ctx['verify_tickets']),
+                                               'nonBlockingIgnored': doc['nonBlockingIgnored']})
 
 
 def matching_verify_tickets(ctx):

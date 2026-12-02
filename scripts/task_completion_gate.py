@@ -73,6 +73,7 @@ def get_binding(store):
     if (not isinstance(binding, dict) or not isinstance(binding.get("task"), str)
             or not IDENTITY.fullmatch(binding["task"]) or not isinstance(binding.get("seen"), list)
             or not isinstance(binding.get("sources", []), list)
+            or binding.get("reflectionTarget", "main") not in ("main", "dev")
             or not binding.get("instruction") or not binding.get("environment")):
         raise ValueError("completion-binding-invalid")
     return binding
@@ -128,13 +129,14 @@ def saved_progress(root, session, anchor):
         return anchor
     # Legacy writers persisted seen/pivoted on the active turn under the same anchor lock.
     turn = get_binding(binding_store(root, "codex", session, execution))
-    fields = ("task", "instruction", "environment", "intentSha256", "sources", "fleetManifest")
+    fields = ("task", "instruction", "environment", "intentSha256", "sources", "fleetManifest", "reflectionTarget")
     if turn and all(turn.get(field) == anchor.get(field) for field in fields):
         return turn
     return anchor
 
 
-def arm(root, platform, session, execution, task, instruction, environment, sources=(), fleet_manifest=None):
+def arm(root, platform, session, execution, task, instruction, environment, sources=(), fleet_manifest=None,
+        reflection_target=None):
     if not IDENTITY.fullmatch(task) or not IDENTITY.fullmatch(environment):
         raise ValueError("completion-task-or-environment-invalid")
     store = binding_store(root, platform, session, execution)
@@ -150,6 +152,10 @@ def arm(root, platform, session, execution, task, instruction, environment, sour
     binding = {"task": task, "instruction": instruction, "environment": environment, "execution": execution,
                "sources": paths, "seen": [], "intentSha256": intent_digest(doc),
                "requiredDeliveries": obligations}
+    if reflection_target is not None:
+        if reflection_target not in {"main", "dev"}:
+            raise ValueError("completion-reflection-target-invalid")
+        binding["reflectionTarget"] = reflection_target
     if fleet_manifest:
         from devin_fleet_progress import handoff_plan
         manifest = source_path(root, fleet_manifest)
@@ -164,11 +170,14 @@ def arm(root, platform, session, execution, task, instruction, environment, sour
         if anchored and anchored["task"] == task and anchored["instruction"] == instruction:
             if (not matches_contract(anchored, doc) or anchored["environment"] != environment
                     or (paths and not set(anchored.get("sources", [])) <= set(paths))
+                    or (reflection_target and anchored.get("reflectionTarget", "main") != reflection_target)
                     or (fleet_manifest and anchored.get("fleetManifest")
                         and anchored["fleetManifest"] != binding["fleetManifest"])):
                 raise ValueError("completion-resume-contract-changed")
             if not paths:
                 binding["sources"] = anchored.get("sources", [])
+            if anchored.get("reflectionTarget"):
+                binding.setdefault("reflectionTarget", anchored["reflectionTarget"])
             if anchored.get("fleetManifest"):
                 binding.setdefault("fleetManifest", anchored["fleetManifest"])
             progress = saved_progress(root, session, anchored)
@@ -179,8 +188,12 @@ def arm(root, platform, session, execution, task, instruction, environment, sour
         with store.mutex(blocking=False):
             previous = get_binding(store)
             if previous is not None and not (platform == "agy" and previous.get("closed") is True):
-                same_target = all(previous.get(key) == binding.get(key)
-                                  for key in ("environment", "sources", "fleetManifest"))
+                if (previous.get("reflectionTarget") and previous["task"] == task
+                        and previous["instruction"] == instruction):
+                    binding.setdefault("reflectionTarget", previous["reflectionTarget"])
+                same_target = (all(previous.get(key) == binding.get(key)
+                                   for key in ("environment", "sources", "fleetManifest"))
+                               and previous.get("reflectionTarget", "main") == binding.get("reflectionTarget", "main"))
                 if same_target and matches_contract(previous, doc):
                     if not binding["seen"]:
                         binding.update(seen=previous["seen"], pivoted=previous.get("pivoted", False),
@@ -377,6 +390,35 @@ def check_source_attestation(root, doc, sources):
     return []
 
 
+def check_server_reflection(root, doc, sources, target):
+    from rag_reflection_verifier import (
+        PENDING_SERVER_REFLECTION, REFLECTION_NOT_VERIFIED, STAGES, inspect_sources,
+        read_receipt, reflection_decision,
+    )
+
+    postimages, _, failed = inspect_sources(root, sources)
+    result = (PENDING_SERVER_REFLECTION, REFLECTION_NOT_VERIFIED)
+    if failed or not sources:
+        return result
+    for artifact in doc["deliverables"]:
+        if not any(delivery["required"] and delivery["status"] in {"VERIFIED", "FOUND_VERIFIED"}
+                   for delivery in artifact["deliveries"]):
+            continue
+        try:
+            relative = Path(artifact["source"]).relative_to(root)
+            path = source_path(root, relative)
+        except (OSError, ValueError):
+            continue
+        proof = read_receipt(path, expected_sha256=artifact["sha256"])
+        stage, blocker = reflection_decision(proof, postimages=postimages, target=target, pending=True)
+        if blocker is None:
+            return stage, blocker
+        if STAGES.index(stage) > STAGES.index(result[0]) or (
+                stage == result[0] and blocker != REFLECTION_NOT_VERIFIED):
+            result = stage, blocker
+    return result
+
+
 def assess(root, binding):
     state = task_path(root, binding["task"])
     try:
@@ -400,6 +442,17 @@ def assess(root, binding):
     errors = acceptance["errors"]
     if acceptance["allowed"]:
         errors = check_source_attestation(root, doc, binding.get("sources", []))
+    if not errors:
+        from rag_reflection_verifier import server_affecting_paths
+
+        sources = binding.get("sources", [])
+        target = binding.get("reflectionTarget")
+        affected = server_affecting_paths(sources)
+        if affected or target:
+            stage, blocker = check_server_reflection(root, doc, affected or sources, target or "main")
+            result["reflectionStage"] = stage
+            if blocker:
+                errors = [blocker]
     return {**result, "status": "VERIFYING" if errors else "COMPLETED", "errors": errors}
 
 
@@ -677,6 +730,7 @@ def main(argv=None):
     bind.add_argument("--environment", default="desktop")
     bind.add_argument("--source", action="append", default=[])
     bind.add_argument("--fleet-manifest")
+    bind.add_argument("--reflection-target", choices=("main", "dev"))
     stop = sub.add_parser("hook")
     stop.add_argument("platform", choices=("codex", "agy"))
     sub.add_parser("agy-intake")
@@ -692,7 +746,7 @@ def main(argv=None):
                 from vibe_chat_refresh import current_turn
                 session, execution = current_turn()
             arm(root, args.platform, session, execution, args.task, args.instruction, args.environment,
-                args.source, args.fleet_manifest)
+                args.source, args.fleet_manifest, args.reflection_target)
             print('{"status":"ARMED"}')
         else:
             event = json.loads(sys.stdin.buffer.read(1024 * 1024))

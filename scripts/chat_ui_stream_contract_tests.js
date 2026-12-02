@@ -454,7 +454,6 @@ const intervalCallbacks = new Map();
 const sessionStorageBacking = new Map();
 const sessionModeList = fakeElement('sessionModeList');
 const quickPromptButton = fakeElement('quickPromptButton');
-quickPromptButton.dataset.searchMode = 'OFF';
 quickPromptButton.dataset.useRag = 'false';
 quickPromptButton.dataset.q = '운영 안정성 관점에서 Provider Guard, Trace, Fail-soft 구조를 정리해줘';
 const pipelineStatusLink = fakeElement('pipelineStatusLink');
@@ -482,7 +481,9 @@ for (const id of [
   'sendBtn',
   'stopBtn',
   'modelSelect',
-  'searchModeSelect',
+  'modelSelectionMode',
+  'executionModeSelect',
+  'chatAccessNotice',
   'useRagToggle',
   'chatWindow',
   'coreStatusRail',
@@ -511,14 +512,18 @@ const statusPills = {
   quality: statusPill('Quality', elements.get('qualityStatus')),
   health: statusPill('Health', elements.get('healthStatus'))
 };
+elements.get('modelSelect').options = ['local', 'qwen3:30b', 'qwen3:8b', 'gemma3:4b', 'gemma4:26b', 'chatgpt-oauth:gpt-6.2-sol']
+  .map(value => ({ value, defaultSelected: value === 'local' }));
 elements.get('modelSelect').value = 'local';
-elements.get('searchModeSelect').options = [
+elements.get('modelSelectionMode').options = ['strict', 'preferred', 'auto']
+  .map(value => ({ value, defaultSelected: value === 'strict' }));
+elements.get('modelSelectionMode').value = 'strict';
+elements.get('executionModeSelect').options = [
   { value: 'AUTO', defaultSelected: true },
-  { value: 'OFF', defaultSelected: false },
-  { value: 'FORCE_LIGHT', defaultSelected: false },
-  { value: 'FORCE_DEEP', defaultSelected: false }
+  { value: 'STRIKE', defaultSelected: false },
+  { value: 'SELF_ASK', defaultSelected: false }
 ];
-elements.get('searchModeSelect').value = 'AUTO';
+elements.get('executionModeSelect').value = 'AUTO';
 elements.get('useRagToggle').checked = false;
 elements.get('useRagToggle').defaultChecked = false;
 const currentModelBadge = fakeElement('currentModelBadge');
@@ -725,6 +730,11 @@ context.window.fetch = async (url, options = {}) => {
     cache: options.cache
   });
   if (String(url).includes('/api/chat/stream')) {
+    if (options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      assert(!Object.hasOwn(payload, 'searchMode') && !Object.hasOwn(payload, 'useWebSearch'),
+        'stream submissions must leave retired web-search controls out of the payload');
+    }
     if (context.__w2Scenario) {
       const scenario = context.__w2Scenario;
       const attachRequest = String(url).includes('?attach=true');
@@ -1456,7 +1466,7 @@ context.window.fetch = async (url, options = {}) => {
         { id: 2, role: 'assistant', content: 'Response stopped' }
       ],
       modelUsed: 'gemma3:4b',
-      settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+      settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
     };
     const response = {
       ok: true,
@@ -1621,7 +1631,8 @@ assert(
   !/id="decisionRibbon"[^>]*(role="status"|aria-live=)/.test(template),
   'Decision ribbon must not duplicate the authoritative Health live region'
 );
-for (const id of ['modelSelect', 'searchModeSelect', 'useRagToggle', 'newChatBtn', 'chatWindow', 'messageInput', 'sendBtn', 'stopBtn']) {
+assert(!/\bid=["']searchModeSelect["']/.test(template), 'retired searchModeSelect must stay absent from chat-ui.html');
+for (const id of ['modelSelect', 'modelSelectionMode', 'executionModeSelect', 'useRagToggle', 'newChatBtn', 'chatWindow', 'messageInput', 'sendBtn', 'stopBtn']) {
   const count = (template.match(new RegExp(`id="${id}"`, 'g')) || []).length;
   assert(count === 1, `chat control id must remain unique: ${id} count=${count}`);
 }
@@ -2888,14 +2899,14 @@ assert(
   elements.get('coreStatusRail').dataset.coreStatus = 'stopped';
   elements.get('streamStatus').textContent = 'server cancel';
   elements.get('traceStatus').textContent = 'cancelled';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.window.sessionStorage.setItem('chat.controlSettings', JSON.stringify({
     model: 'qwen3:30b',
-    searchMode: 'FORCE_DEEP',
+    executionMode: 'SELF_ASK',
     useRag: true
   }));
-  elements.get('searchModeSelect').listeners.change();
+  elements.get('executionModeSelect').listeners.change();
   elements.get('useRagToggle').listeners.change();
   quickPromptButton.click();
   assert(
@@ -2910,11 +2921,11 @@ assert(
   `quick prompt should clear stale cancelled rail for the next draft: core=${elements.get('coreStatusRail').dataset.coreStatus} stream=${elements.get('streamStatus').textContent} trace=${elements.get('traceStatus').textContent}`
 );
   assert(
-    elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+    elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true &&
-      elements.get('searchStatus').textContent === '요청 DEEP' &&
+      elements.get('searchStatus').textContent === '자동 판단' &&
     elements.get('ragStatus').textContent === '요청 ON',
-  `quick prompt must leave explicit response settings unchanged: search=${elements.get('searchModeSelect').value}/${elements.get('searchStatus').textContent} rag=${elements.get('useRagToggle').checked}/${elements.get('ragStatus').textContent}`
+  `quick prompt must leave explicit response settings unchanged: search=${elements.get('executionModeSelect').value}/${elements.get('searchStatus').textContent} rag=${elements.get('useRagToggle').checked}/${elements.get('ragStatus').textContent}`
 );
 elements.get('messageInput').value = '';
 elements.get('messageInput').listeners.input();
@@ -2949,7 +2960,7 @@ quickPromptButton.click();
   );
   const quickPromptPersistedControlSettings = JSON.parse(context.window.sessionStorage.getItem('chat.controlSettings') || '{}');
   assert(
-    quickPromptPersistedControlSettings.searchMode === 'FORCE_DEEP' &&
+    quickPromptPersistedControlSettings.executionMode === 'SELF_ASK' &&
       quickPromptPersistedControlSettings.useRag === true,
     `quick prompt must preserve persisted explicit response settings: ${JSON.stringify(quickPromptPersistedControlSettings)}`
   );
@@ -3063,34 +3074,34 @@ assert(
 assert(
   elements.get('modelStatus').textContent === '요청 local' &&
     currentModelBadge.textContent === 'local' &&
-    elements.get('searchStatus').textContent === '요청 DEEP' &&
+    elements.get('searchStatus').textContent === '자동 판단' &&
     elements.get('ragStatus').textContent === '요청 ON',
   `quick prompt must retain the user-selected control rail: model=${elements.get('modelStatus').textContent} badge=${currentModelBadge.textContent} search=${elements.get('searchStatus').textContent} rag=${elements.get('ragStatus').textContent}`
 );
 assert(
-  elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
-    elements.get('searchModeSelect').dataset.smokeProofDefault === 'local-only' &&
+  elements.get('executionModeSelect').value === 'SELF_ASK' &&
+    !Object.hasOwn(elements.get('executionModeSelect').dataset, 'smokeProofDefault') &&
     context.window.sessionStorage.getItem('chat.controlSettings') === null,
-  `codexSmoke should retain its default marker after a user-selected control override: value=${elements.get('searchModeSelect').value} marker=${elements.get('searchModeSelect').dataset.smokeProofDefault} stored=${context.window.sessionStorage.getItem('chat.controlSettings')}`
+  `codexSmoke must leave execution mode user-controlled without a local-only default marker: value=${elements.get('executionModeSelect').value} marker=${elements.get('executionModeSelect').dataset.smokeProofDefault} stored=${context.window.sessionStorage.getItem('chat.controlSettings')}`
 );
-elements.get('searchModeSelect').value = 'AUTO';
+elements.get('executionModeSelect').value = 'AUTO';
 elements.get('useRagToggle').checked = false;
 vm.runInContext('syncControlStatus({ persist: false });', context);
 assert(
-  elements.get('responseSettingsSummary').textContent === '이번 요청 우선 · 역할/Focus 설정 별도 | 요청 모델 local | 선택 방식 strict | 전략 자동 | 검색 AUTO | RAG OFF',
+  elements.get('responseSettingsSummary').textContent === '이번 요청 우선 · 역할/Focus 설정 별도 | 요청 모델 local | 선택 방식 strict | 전략 자동 | RAG OFF',
   `response settings summary should reflect the fixture controls: ${elements.get('responseSettingsSummary').textContent}`
 );
 elements.get('modelSelect').value = 'qwen3:30b';
-elements.get('searchModeSelect').value = 'FORCE_DEEP';
+elements.get('executionModeSelect').value = 'SELF_ASK';
 elements.get('useRagToggle').checked = true;
 elements.get('modelSelect').listeners.change();
-elements.get('searchModeSelect').listeners.change();
+elements.get('executionModeSelect').listeners.change();
 elements.get('useRagToggle').listeners.change();
 assert(
   elements.get('modelStatus').textContent === '요청 qwen3:30b' &&
     currentModelBadge.textContent === 'qwen3:30b' &&
     currentModelBadge.getAttribute('aria-label') === 'Current model: qwen3:30b' &&
-    elements.get('searchStatus').textContent === '요청 DEEP' &&
+    elements.get('searchStatus').textContent === '자동 판단' &&
     elements.get('ragStatus').textContent === '요청 ON' &&
     statusPills.rag.getAttribute('aria-label') === 'RAG: 요청 ON',
   `control changes should update status rail and header badge before send: model=${elements.get('modelStatus').textContent} badge=${currentModelBadge.textContent} search=${elements.get('searchStatus').textContent} rag=${elements.get('ragStatus').textContent} aria=${statusPills.rag.getAttribute('aria-label')}`
@@ -3098,22 +3109,22 @@ assert(
 const persistedControlSettings = JSON.parse(context.window.sessionStorage.getItem('chat.controlSettings') || '{}');
 assert(
   persistedControlSettings.model === 'qwen3:30b' &&
-    persistedControlSettings.searchMode === 'FORCE_DEEP' &&
+    persistedControlSettings.executionMode === 'SELF_ASK' &&
     persistedControlSettings.useRag === true,
   `control changes should persist before send for reload continuity: ${JSON.stringify(persistedControlSettings)}`
 );
 elements.get('modelSelect').value = 'local';
-elements.get('searchModeSelect').value = 'OFF';
+elements.get('executionModeSelect').value = 'STRIKE';
 elements.get('useRagToggle').checked = false;
 vm.runInContext('restoreStoredControlSettings();', context);
 assert(
   elements.get('modelSelect').value === 'qwen3:30b' &&
     currentModelBadge.textContent === 'qwen3:30b' &&
-    elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+    elements.get('executionModeSelect').value === 'SELF_ASK' &&
     elements.get('useRagToggle').checked === true &&
-    elements.get('searchStatus').textContent === '요청 DEEP' &&
+    elements.get('searchStatus').textContent === '자동 판단' &&
     elements.get('ragStatus').textContent === '요청 ON',
-  `stored control settings should restore before next send: model=${elements.get('modelSelect').value} badge=${currentModelBadge.textContent} search=${elements.get('searchModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
+  `stored control settings should restore before next send: model=${elements.get('modelSelect').value} badge=${currentModelBadge.textContent} search=${elements.get('executionModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
 );
 
 context.__syntheticSensitiveDetail = [
@@ -5740,8 +5751,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   vm.runInContext("clearActiveStreamHeartbeat(); activeStreamAssistant = null; streamController = null; streamCancelRequested = false; streamRenderSuppressed = false;", context);
   chatWindow.children = chatWindow.children.filter((child) => child !== deadlineAssistant);
   const failSoftDeadlineMs = vm.runInContext("streamClientDeadlineMs({ message: 'slow unavailable local model' })", context);
-  const evidenceDeadlineMs = vm.runInContext("streamClientDeadlineMs({ message: 'slow evidence stream', useRag: true, searchMode: 'FORCE_DEEP' })", context);
-  const evidenceServerBudgetMs = vm.runInContext("streamServerBudgetMs({ useRag: true, searchMode: 'FORCE_DEEP' })", context);
+  const evidenceDeadlineMs = vm.runInContext("streamClientDeadlineMs({ message: 'slow evidence stream', useRag: true, executionMode: 'SELF_ASK' })", context);
+  const evidenceServerBudgetMs = vm.runInContext("streamServerBudgetMs({ useRag: true, executionMode: 'SELF_ASK' })", context);
   assert(
     failSoftDeadlineMs === 600000 &&
       evidenceServerBudgetMs === 600000 &&
@@ -5751,7 +5762,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
 
   context.__requestBudgetMs = 15321;
   assert(vm.runInContext('streamClientDeadlineMs({})', context) === 15321 &&
-    vm.runInContext("streamServerBudgetMs({ searchMode: 'FORCE_DEEP' })", context) === 15321,
+    vm.runInContext("streamServerBudgetMs({ executionMode: 'SELF_ASK' })", context) === 15321,
     'admitted page budget must bound both client and server across search modes');
   delete context.__requestBudgetMs;
 
@@ -5833,7 +5844,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sessionModeList.children = [];
   sessionModeList.textContent = '';
   elements.get('modelSelect').value = 'gemma4:26b';
-  elements.get('searchModeSelect').value = 'AUTO';
+  elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = true;
   const hydrateChildrenBefore = chatWindow.children.length;
   context.window.location.search = '?codexSmoke=contract&debug=true';
@@ -5939,9 +5950,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   delete context.__historicalStoppedMessages;
   assert(
     elements.get('modelSelect').value === 'gemma3:4b' &&
-      elements.get('searchModeSelect').value === 'OFF' &&
+      elements.get('executionModeSelect').value === 'STRIKE' &&
       elements.get('useRagToggle').checked === false,
-    `reload hydration should restore saved controls before next turn: model=${elements.get('modelSelect').value} search=${elements.get('searchModeSelect').value} rag=${elements.get('useRagToggle').checked}`
+    `reload hydration should restore saved controls before next turn: model=${elements.get('modelSelect').value} search=${elements.get('executionModeSelect').value} rag=${elements.get('useRagToggle').checked}`
   );
   assert(
     sessionModeList.children.some((child) => child.textContent === 'session:321 streamed -'),
@@ -5950,7 +5961,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
 
   const restoreIdentityPriorControls = {
     model: elements.get('modelSelect').value,
-    searchMode: elements.get('searchModeSelect').value,
+    executionMode: elements.get('executionModeSelect').value,
     useRag: elements.get('useRagToggle').checked,
     stored: context.window.sessionStorage.getItem('chat.controlSettings')
   };
@@ -5973,13 +5984,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     sessionModeList.children = [];
     sessionModeList.textContent = '';
     elements.get('modelSelect').value = 'gemma4:26b';
-    elements.get('searchModeSelect').value = 'AUTO';
+    elements.get('executionModeSelect').value = 'AUTO';
     elements.get('useRagToggle').checked = true;
     vm.runInContext('syncControlStatus({ persist: false });', context);
     elements.get('traceStatus').textContent = 'restore identity baseline';
     const restoreIdentityControlsBefore = JSON.stringify({
       model: 'gemma4:26b',
-      searchMode: 'AUTO',
+      executionMode: 'AUTO',
       useRag: true,
       source: 'identity-baseline'
     });
@@ -5992,7 +6003,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const restoreIdentityControlSurfaceBefore = JSON.stringify({
       model: elements.get('modelSelect').value,
       modelStatus: elements.get('modelStatus').textContent,
-      searchMode: elements.get('searchModeSelect').value,
+      executionMode: elements.get('executionModeSelect').value,
       searchStatus: elements.get('searchStatus').textContent,
       useRag: elements.get('useRagToggle').checked,
       ragStatus: elements.get('ragStatus').textContent
@@ -6011,7 +6022,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       modelUsed: 'gemma3:4b',
       answerMode: 'mismatched',
       traceTurnId: 'trace-mismatched',
-      settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+      settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
     };
     const mismatchedRestoreResult = await vm.runInContext('hydrateRestoredSessionTranscript()', context);
     await new Promise((resolve) => setImmediate(resolve));
@@ -6021,7 +6032,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const restoreIdentityControlSurfaceAfter = JSON.stringify({
       model: elements.get('modelSelect').value,
       modelStatus: elements.get('modelStatus').textContent,
-      searchMode: elements.get('searchModeSelect').value,
+      executionMode: elements.get('executionModeSelect').value,
       searchStatus: elements.get('searchStatus').textContent,
       useRag: elements.get('useRagToggle').checked,
       ragStatus: elements.get('ragStatus').textContent
@@ -6063,13 +6074,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sessionModeList.children = [];
   sessionModeList.textContent = '';
   elements.get('modelSelect').value = 'gemma4:26b';
-  elements.get('searchModeSelect').value = 'AUTO';
+  elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = true;
   vm.runInContext('syncControlStatus({ persist: false });', context);
   elements.get('traceStatus').textContent = 'restore identity alias baseline';
   context.window.sessionStorage.setItem('chat.controlSettings', JSON.stringify({
     model: 'gemma4:26b',
-    searchMode: 'AUTO',
+    executionMode: 'AUTO',
     useRag: true,
     source: 'identity-alias-baseline'
   }));
@@ -6087,7 +6098,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     modelUsed: 'gemma3:4b',
     answerMode: 'canonical',
     traceTurnId: 'trace-canonical',
-    settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+    settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
   };
   const aliasedRestoreResult = await vm.runInContext('hydrateRestoredSessionTranscript()', context);
   await new Promise((resolve) => setImmediate(resolve));
@@ -6109,13 +6120,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   assert(
     elements.get('modelSelect').value === 'gemma3:4b' &&
-      elements.get('searchModeSelect').value === 'OFF' &&
+      elements.get('executionModeSelect').value === 'STRIKE' &&
       elements.get('useRagToggle').checked === false &&
       !aliasedRestoreCalls.some((call) => String(call.url).includes('sessionId=42') || String(call.url).includes('/stream?attach=true')),
-    `matching canonical detail id must never adopt or resume alias 42: controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked} calls=${aliasedRestoreCalls.map((call) => call.url).join('|')}`
+    `matching canonical detail id must never adopt or resume alias 42: controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked} calls=${aliasedRestoreCalls.map((call) => call.url).join('|')}`
   );
   elements.get('modelSelect').value = restoreIdentityPriorControls.model;
-  elements.get('searchModeSelect').value = restoreIdentityPriorControls.searchMode;
+  elements.get('executionModeSelect').value = restoreIdentityPriorControls.executionMode;
   elements.get('useRagToggle').checked = restoreIdentityPriorControls.useRag;
   if (restoreIdentityPriorControls.stored === null) {
     context.window.sessionStorage.removeItem('chat.controlSettings');
@@ -6313,8 +6324,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   assert(
     reloadStreamBody.model === 'gemma3:4b' &&
-      reloadStreamBody.searchMode === 'OFF' &&
-      reloadStreamBody.useWebSearch === false &&
+      reloadStreamBody.executionMode === 'STRIKE' &&
+      !Object.hasOwn(reloadStreamBody, 'searchMode') &&
+      !Object.hasOwn(reloadStreamBody, 'useWebSearch') &&
       reloadStreamBody.useRag === false,
     `next-turn stream payload should preserve restored controls after reload: ${reloadStreamCall?.body}`
   );
@@ -6324,24 +6336,24 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
 
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   elements.get('modelSelect').listeners.change();
-  elements.get('searchModeSelect').listeners.change();
+  elements.get('executionModeSelect').listeners.change();
   elements.get('useRagToggle').listeners.change();
   elements.get('modelSelect').value = 'gemma4:26b';
-  elements.get('searchModeSelect').value = 'AUTO';
+  elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = false;
   context.window.sessionStorage.setItem('chat.currentSessionId', '321');
   vm.runInContext('state.currentSessionId = 321; restoredSessionHydrated = false; restoreStoredControlSettings();', context);
   await vm.runInContext('hydrateRestoredSessionTranscript()', context);
   assert(
     elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true &&
-      elements.get('searchStatus').textContent === '요청 DEEP' &&
+      elements.get('searchStatus').textContent === '자동 판단' &&
       elements.get('ragStatus').textContent === '요청 ON',
-    `user-updated controls should survive reload hydration: model=${elements.get('modelSelect').value} search=${elements.get('searchModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
+    `user-updated controls should survive reload hydration: model=${elements.get('modelSelect').value} search=${elements.get('executionModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
   );
 
   chatWindow.children = [];
@@ -6359,7 +6371,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   const newChatStartedDuringHydration = vm.runInContext('startNewChatSession()', context);
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydration();
   await staleHydration;
@@ -6372,9 +6384,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       chatWindow.children.length === 0 &&
       sessionModeList.children.length === 0 &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late restored-session hydration must not resurrect a discarded chat: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.length} modes=${sessionModeList.children.length} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late restored-session hydration must not resurrect a discarded chat: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.length} modes=${sessionModeList.children.length} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
 
   chatWindow.children = [];
@@ -6396,7 +6408,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const newerSessionSelectionCard = installSelectionEntropyCard(newerSessionMessage);
   assert(newerSessionSelectionCard, 'stale hydration precondition must install a newer-session selection card');
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydration();
   await supersededHydration;
@@ -6409,9 +6421,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       newerSessionMessage.querySelector('[data-selection-entropy-card]') === newerSessionSelectionCard &&
       !sessionModeList.children.some((child) => child.textContent.startsWith('session:321 ')) &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late hydration must not replace a newer active session: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late hydration must not replace a newer active session: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
 
   chatWindow.children = [];
@@ -6452,7 +6464,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sameSessionLiveTurn.textContent = 'same session live turn';
   chatWindow.appendChild(sameSessionLiveTurn);
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydration();
   await sameSessionHydration;
@@ -6463,9 +6475,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       chatWindow.children[0].textContent === 'same session live turn' &&
       sessionModeList.children.length === 0 &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late hydration must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late hydration must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
 
   chatWindow.children = [];
@@ -6506,7 +6518,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sameSessionJsonLiveTurn.textContent = 'same session during json';
   chatWindow.appendChild(sameSessionJsonLiveTurn);
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydrationJson();
   await sameSessionJsonHydration;
@@ -6517,9 +6529,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       chatWindow.children[0].textContent === 'same session during json' &&
       sessionModeList.children.length === 0 &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late hydration JSON must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late hydration JSON must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
   context.__deferSessionHydrationStatus = null;
   delete context.__resolveSessionHydration;
@@ -6528,7 +6540,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   vm.runInContext("state.currentSessionId = 123;", context);
   fetchCalls.length = 0;
   elements.get('modelSelect').value = 'qwen3:8b';
-  elements.get('searchModeSelect').value = 'OFF';
+  elements.get('executionModeSelect').value = 'STRIKE';
   elements.get('useRagToggle').checked = false;
   elements.get('messageInput').value = 'ordinary local model turn';
   context.__requestBudgetMs = 90000;
@@ -6544,7 +6556,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   context.window.sessionStorage.clear();
   vm.runInContext("state.currentSessionId = 123;", context);
   fetchCalls.length = 0;
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   elements.get('messageInput').value = 'final only next turn question';
   await vm.runInContext("sendMessage({ preventDefault() {} })", context);
@@ -8815,7 +8827,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     sessionId: vm.runInContext('state.currentSessionId', context),
     storedSessionId: context.window.sessionStorage.getItem('chat.currentSessionId'),
     model: elements.get('modelSelect').value,
-    searchMode: elements.get('searchModeSelect').value,
+    executionMode: elements.get('executionModeSelect').value,
     useRag: elements.get('useRagToggle').checked,
     transcript: elements.get('chatWindow').children.map((node) => ({
       text: node.textContent,
@@ -8986,7 +8998,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     resetW3List();
     elements.get('chatWindow').replaceChildren();
     elements.get('modelSelect').value = 'local';
-    elements.get('searchModeSelect').value = 'AUTO';
+    elements.get('executionModeSelect').value = 'AUTO';
     elements.get('useRagToggle').checked = true;
     vm.runInContext("rememberCurrentSessionId(42); appendMessage('user', 'before selection');", context);
     const priorSelectionAssistant = fakeElement('selection-prior-session-candidate');
@@ -9012,7 +9024,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
           { role: 'assistant', content: 7 }
         ],
         modelUsed: 'gemma3:4b',
-        settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+        settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
       }
     };
     const detailCallBaseline = w3DetailCalls().length;
@@ -9031,7 +9043,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     w3.atomicCommit = selectionCommitted === true && vm.runInContext('state.currentSessionId', context) === 202 &&
       context.window.sessionStorage.getItem('chat.currentSessionId') === '202' &&
       elements.get('modelSelect').value === 'gemma3:4b' &&
-      elements.get('searchModeSelect').value === 'OFF' && elements.get('useRagToggle').checked === false &&
+      elements.get('executionModeSelect').value === 'STRIKE' && elements.get('useRagToggle').checked === false &&
       restoredMessages.length === 2 && restoredMessages[0].dataset.messageRole === 'user' &&
       restoredMessages[1].dataset.messageRole === 'assistant' &&
       !priorSelectionAssistant.querySelector('[data-selection-entropy-card]') &&

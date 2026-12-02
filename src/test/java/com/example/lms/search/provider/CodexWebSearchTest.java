@@ -90,6 +90,48 @@ class CodexWebSearchTest {
     }
 
     @Test
+    void replacesSameUrlWithDatedUpdateWithinNativeTurnAtCapacity() {
+        var result = CodexWebSearchEvents.parse(START + sameUrlNativeRows(
+                nativeSource("/pricing", "Basic costs USD 15/month as of 2026-10-01."),
+                nativeSource("/guide", "Public reference guide."),
+                nativeSource("/overflow", "Another public reference."),
+                nativeSource("/pricing?utm_source=new", "Basic costs USD 19/month as of 2026-11-15.")) + END, 2);
+
+        assertThat(result.outcome()).isEqualTo("ok");
+        assertThat(result.completedCount()).isEqualTo(1);
+        assertThat(result.snippets()).containsExactly(
+                "Basic costs USD 19/month as of 2026-11-15.\nURL: https://docs.example.com/pricing",
+                "Public reference guide.\nURL: https://docs.example.com/guide");
+    }
+
+    @Test
+    void retainsBoundedSameUrlConflictWithinNativeTurn() {
+        String rows = sameUrlNativeRows(
+                nativeSource("/support", "Linux CSV export is supported."),
+                nativeSource("/support?fbclid=test", "Linux CSV export is unsupported."),
+                nativeSource("/support", "Linux CSV export is unsupported."));
+
+        var result = CodexWebSearchEvents.parse(START + rows + END, 3);
+        assertThat(result.outcome()).isEqualTo("ok");
+        assertThat(result.completedCount()).isEqualTo(1);
+        assertThat(result.snippets()).containsExactly(
+                "Linux CSV export is supported.\nURL: https://docs.example.com/support",
+                "Linux CSV export is unsupported.\nURL: https://docs.example.com/support");
+        assertThat(CodexWebSearchEvents.parse(START + rows + END, 1).snippets()).containsExactly(
+                "Linux CSV export is supported.\nURL: https://docs.example.com/support");
+    }
+
+    private static String sameUrlNativeRows(String... rows) {
+        return "{\"type\":\"item.completed\",\"item\":{\"id\":\"same_url\",\"type\":\"web_search\",\"results\":["
+                + String.join(",", rows) + "]}}\n";
+    }
+
+    private static String nativeSource(String path, String snippet) {
+        return "{\"type\":\"text_result\",\"url\":\"https://docs.example.com" + path
+                + "\",\"snippet\":\"" + snippet + "\"}";
+    }
+
+    @Test
     void keepsExecutionObservationWhenSourceIsMissingOrUnsafe() {
         var result = CodexWebSearchEvents.parse(START + NATIVE.replace("docs.example.com", "server.internal") + END, 3);
         assertThat(result.outcome()).isEqualTo("no_evidence");

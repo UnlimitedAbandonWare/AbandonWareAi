@@ -237,6 +237,7 @@ let streamRenderSuppressed = false;
 let activeStreamHeartbeatTimer = null;
 let streamCancelInFlight = null;
 let sendMessageInFlight = false;
+let sendFailureNotice = "";
 let followUpComposerOpen = false;
 let queuedFollowUp = null;
 let activeSessionId = null;
@@ -593,7 +594,7 @@ function installComposerDraftPersistence() {
 }
 
 function renderChatFailureNotice(assistant, meta, recovery = null) {
-  window.AwxChatProgressView?.announce?.("응답을 완료하지 못했습니다.");
+  try { window.AwxChatProgressView?.announce?.("응답을 완료하지 못했습니다."); } catch {}
   const partial = assistant?.dataset?.pendingPlaceholder !== "client-wait" && Boolean(assistant?.dataset?.ariaText?.trim());
   if (!partial) setMessageContent(assistant, "assistant", chatFailureMessage(meta), "error");
   const notice = document.createElement("div");
@@ -1087,7 +1088,7 @@ function syncSelectedSessionRow(sessionId = state.currentSessionId) {
 let historyMutationPending = false;
 
 function sessionSelectionBusy() {
-  return Boolean(historyMutationPending || activeRunIdentitySnapshot() || activeStreamAssistant || pendingStopBeforeToken?.unresolved);
+  return Boolean(historyMutationPending || isChatSendInFlight() || activeRunIdentitySnapshot() || pendingStopBeforeToken?.unresolved);
 }
 
 function syncSessionSelectionCapability() {
@@ -1453,9 +1454,9 @@ document.addEventListener("change", event => {
   } else visibleTraceRefreshGeneration += 1;
 });
 
-async function selectSessionCandidate(candidateId) {
+async function selectSessionCandidate(candidateId, canApply) {
   const id = strictBackendSessionId(candidateId);
-  if (id === null || sessionSelectionBusy()) return false;
+  if (id === null || sessionSelectionBusy() || canApply?.() === false) return false;
   const generation = ++sessionSelectionGeneration;
   const selectionSnapshot = {
     currentSessionId: normalizeSessionIdValue(state.currentSessionId),
@@ -1470,7 +1471,7 @@ async function selectSessionCandidate(candidateId) {
     });
     const detail = await response.json();
     const validated = validateSessionDetail(id, detail);
-    if (generation !== sessionSelectionGeneration || sessionSelectionBusy()) return false;
+    if (generation !== sessionSelectionGeneration || sessionSelectionBusy() || canApply?.() === false) return false;
     if (selectionSnapshot.currentSessionId !== normalizeSessionIdValue(state.currentSessionId) ||
         selectionSnapshot.hydrationGeneration !== restoredSessionHydrationGeneration) return false;
     if (!validated) {
@@ -1499,7 +1500,10 @@ async function selectSessionCandidate(candidateId) {
       else dom.chatMessages.textContent = "";
     }
     const restoredTurnTraces = turnTracesByTurnId(validated.turnTraces);
-    validated.messages.forEach(message => appendRestoredTranscriptMessage(message, id, restoredTurnTraces));
+    const renderedMessages = validated.messages.map(message => appendRestoredTranscriptMessage(message, id, restoredTurnTraces));
+    if (validated.messages.at(-1)?.role === "user") {
+      showRestoredUnansweredStatus(renderedMessages.at(-1), validated.latestRunState);
+    }
     if (dom.understanding) dom.understanding.checked = false;
     applyRestoredSessionSettings(validated, { source: "session-list", persist: false });
     restoreSessionModeBadge(id, { ...validated, ...listMetadata });
@@ -1665,6 +1669,7 @@ function startNewChatSession() {
     setStatusRailValue(dom.traceStatus, "stop response first");
     return false;
   }
+  sendFailureNotice = "";
   beginChatTransitionDebugTurn("turn:not-observed", "new-chat");
   restoredSessionHydrationGeneration += 1;
   forgetCurrentSessionId();
@@ -1919,7 +1924,30 @@ function focusRestoredComposerIfDocumentOwned() {
   return document.activeElement === input;
 }
 
-async function hydrateRestoredSessionTranscript() {
+function showRestoredUnansweredStatus(userMessage, run) {
+  if (!userMessage) return;
+  let status = "unconfirmed";
+  if (run && run.currentRun !== false) {
+    if (run.runStatus === "cancelled") status = "cancelled";
+    else if (run.running === true || ["running", "committing", "cancelling"].includes(run.runStatus)) status = "running";
+    else if (run.runStatus === "error" || run.generationOutcome === "failed" || run.terminalReason === "error"
+        || run.terminalReason === "delivery_failed" || run.finalDeliveryFailureReason === "final_emit_failed") status = "error";
+  }
+  const banner = document.createElement("p");
+  banner.className = "chat-failure-notice";
+  banner.dataset.restoredRunStatus = status;
+  banner.setAttribute("role", "status");
+  banner.textContent = {
+    running: "마지막으로 확인한 서버 상태는 응답 처리 중입니다.",
+    cancelled: "이 대화의 마지막 응답 생성이 취소되었습니다.",
+    error: "이 대화의 마지막 응답 처리 중 오류가 확인되었습니다.",
+    unconfirmed: "저장된 답변이 없습니다. 이전 요청의 결과를 확인하지 못했습니다."
+  }[status];
+  userMessage.appendChild(banner);
+}
+
+async function hydrateRestoredSessionTranscript(canApply) {
+  if (canApply?.() === false) return false;
   const sid = sessionIdFromPayload({ sessionId: state.currentSessionId }) || restoreCurrentSessionId();
   const hydrationMessageCount = dom.chatMessages?.children?.length || 0;
   const hasExistingMessages = hydrationMessageCount > 0;
@@ -1934,11 +1962,11 @@ async function hydrateRestoredSessionTranscript() {
   let hydrationCompleted = false;
   try {
     const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
-    if (hydrationGeneration !== restoredSessionHydrationGeneration ||
+    if (canApply?.() === false || hydrationGeneration !== restoredSessionHydrationGeneration ||
         normalizeSessionIdValue(state.currentSessionId) !== sid ||
         (dom.chatMessages?.children?.length || 0) !== hydrationMessageCount) return false;
     const detail = await response.json();
-    if (hydrationGeneration !== restoredSessionHydrationGeneration ||
+    if (canApply?.() === false || hydrationGeneration !== restoredSessionHydrationGeneration ||
         normalizeSessionIdValue(state.currentSessionId) !== sid ||
         (dom.chatMessages?.children?.length || 0) !== hydrationMessageCount) return false;
     if (detail?.found === false) {
@@ -1967,6 +1995,9 @@ async function hydrateRestoredSessionTranscript() {
         renderedMessages.push(appendRestoredTranscriptMessage(message, sid, restoredTurnTraces));
       }
       applyRestoredTerminalStoppedState(validated, renderedMessages);
+      if (messages.at(-1)?.role === "user") {
+        showRestoredUnansweredStatus(renderedMessages.at(-1), validated.latestRunState);
+      }
       if (window.AwxChatTraceUi?.enabled() && validated.turnTraces.length === 0) {
         void refreshVisibleTurnTraces();
       }
@@ -1980,7 +2011,7 @@ async function hydrateRestoredSessionTranscript() {
     hydrationCompleted = true;
     return restoredTranscript;
   } catch (error) {
-    if (hydrationGeneration !== restoredSessionHydrationGeneration ||
+    if (canApply?.() === false || hydrationGeneration !== restoredSessionHydrationGeneration ||
         normalizeSessionIdValue(state.currentSessionId) !== sid ||
         (dom.chatMessages?.children?.length || 0) !== hydrationMessageCount) return false;
     if (isHttp403(error) || error?.status === 404) {
@@ -2332,19 +2363,21 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
   return true;
 }
 
-function reconcileRestoredSessionTranscript() {
+function reconcileRestoredSessionTranscript(canApply) {
+  const allowed = () => !isChatSendInFlight() && (typeof canApply !== "function" || canApply());
+  if (!allowed()) return false;
   if (clearOrphanedSessionlessTranscript()) {
     // hydrate 경로로 진입하지 않으므로 여기서 READY로 닫아야 사용자 변경 persist가 풀린다.
     markControlHydrationReady();
     return true;
   }
-  void hydrateRestoredSessionTranscript();
+  void hydrateRestoredSessionTranscript(allowed);
   return false;
 }
 
-function scheduleRestoredSessionTranscriptReconcile() {
+function scheduleRestoredSessionTranscriptReconcile(canApply) {
   [0, 100, 500, 1500].forEach((delayMs) => {
-    window.setTimeout(reconcileRestoredSessionTranscript, delayMs);
+    window.setTimeout(() => reconcileRestoredSessionTranscript(canApply), delayMs);
   });
 }
 
@@ -3227,10 +3260,13 @@ function setCurrentModelBadge(model) {
   const value = String(model || "-").trim() || "-";
   const label = requestedModelLabel(value);
   if (!dom.currentModelBadge) return;
-  dom.currentModelBadge.dataset.modelId = value;
+  if (dom.currentModelBadge.dataset.modelId !== value) dom.currentModelBadge.dataset.modelId = value;
   if (dom.currentModelBadge.textContent !== label) dom.currentModelBadge.textContent = label;
-  dom.currentModelBadge.title = `Current model: ${label}`;
-  dom.currentModelBadge.setAttribute("aria-label", `Current model: ${label}`);
+  const description = `Current model: ${label}`;
+  if (dom.currentModelBadge.title !== description) dom.currentModelBadge.title = description;
+  if (dom.currentModelBadge.getAttribute("aria-label") !== description) {
+    dom.currentModelBadge.setAttribute("aria-label", description);
+  }
 }
 
 function requestedModelLabel(model) {
@@ -3279,7 +3315,7 @@ function syncSendButtonState(options = {}) {
   const hasDraft = Boolean(dom.messageInput?.value?.trim());
   const attachmentBlocked = pendingAttachments.some(item => item.uploading || !item.id);
   dom.sendBtn.disabled = busy || historyMutationPending || pendingStopBeforeToken?.unresolved === true
-    || !hasDraft || !chatModelCatalogReady || dom.modelSelect?.dataset.awxSettingsReady === "loading" || attachmentBlocked
+    || !hasDraft || !chatModelCatalogReady || chatSettingsBlockSend() || attachmentBlocked
     || chatAccessState === "login_required" || chatAccessState === "forbidden";
 }
 
@@ -3322,7 +3358,6 @@ function setComposerBusy(isBusy, acceptsFollowUp = false) {
     dom.sendBtn.title = sendLabel;
     dom.sendBtn.textContent = isBusy && !acceptsFollowUp ? "…" : "↑";
     if (dom.form?.classList?.contains("composer")) dom.sendBtn.hidden = isBusy && !acceptsFollowUp;
-    syncSendButtonState({ busy: isBusy && !acceptsFollowUp });
   }
   if (dom.stopBtn) {
     const stopLabel = isBusy ? "답변 생성 중지" : "답변 중지";
@@ -3332,6 +3367,7 @@ function setComposerBusy(isBusy, acceptsFollowUp = false) {
     dom.stopBtn.hidden = !isBusy;
     dom.stopBtn.style.display = isBusy ? "" : "none";
   }
+  if (dom.sendBtn) syncSendButtonState({ busy: isBusy && !acceptsFollowUp });
 }
 
 const CHAT_SCROLL_BOTTOM_TOLERANCE_PX = 24;
@@ -8491,53 +8527,83 @@ async function submitImageJob(text, assistant) {
   void attachImageJobDebug(card, id, headers);
 }
 
-async function sendMessage() {
-  if (historyMutationPending) return;
-  if (!chatModelCatalogReady || dom.modelSelect?.dataset.awxSettingsReady === "loading") return;
-  if (chatAccessState === "login_required" || chatAccessState === "forbidden") return;
-  const text = dom.messageInput.value.trim();
-  if (!text) {
-    clearBlankComposerDraft();
-    return;
-  }
-  if (pendingAttachments.some(item => item.uploading || !item.id)) {
-    const waiting = pendingAttachments.some(item => item.uploading);
-    setStatusRailValue(dom.traceStatus, waiting ? "첨부 업로드 완료 후 전송" : "업로드에 실패한 파일을 제거하거나 다시 첨부하세요");
-    return;
-  }
-  if (restoredRunResumeInFlight) return;
-  if (pendingStopBeforeToken?.unresolved) {
-    showRetryableCancelOutcome("request outcome unknown; retry Stop");
-    return;
-  }
-  if (sendMessageInFlight) {
-    if (followUpComposerOpen && !queuedFollowUp && !isImagineCommand(text)) {
-      queuedFollowUp = { text, payload: snapshotChatSubmission(text) };
-      dom.messageInput.value = "";
-      dom.messageInput.disabled = true;
-      syncSendButtonState();
-      setStatusRailValue(dom.traceStatus, "이전 응답 확인 후 전송");
-    }
-    return;
-  }
-  sendMessageInFlight = true;
+function chatSettingsBlockSend() {
+  return ["loading", "error", "blocked"].includes(dom.modelSelect?.dataset.awxSettingsReady);
+}
+
+function isChatSendInFlight() {
+  return Boolean(sendMessageInFlight || activeStreamAssistant || restoredRunResumeInFlight);
+}
+
+function showSendFailureNotice(message) {
+  sendFailureNotice = message;
   try {
+    syncChatAccessNotice();
+  } catch {
+    const notice = document.getElementById("chatAccessNotice");
+    if (notice) {
+      notice.textContent = message;
+      notice.hidden = false;
+    }
+  }
+}
+
+async function sendMessage() {
+  let ownsSend = false;
+  try {
+    if (historyMutationPending || !chatModelCatalogReady || chatSettingsBlockSend()) return;
+    if (chatAccessState === "login_required" || chatAccessState === "forbidden") return;
+    const text = dom.messageInput.value.trim();
+    if (!text) {
+      clearBlankComposerDraft();
+      return;
+    }
+    if (pendingAttachments.some(item => item.uploading || !item.id)) {
+      const waiting = pendingAttachments.some(item => item.uploading);
+      setStatusRailValue(dom.traceStatus, waiting ? "첨부 업로드 완료 후 전송" : "업로드에 실패한 파일을 제거하거나 다시 첨부하세요");
+      return;
+    }
+    if (restoredRunResumeInFlight) return;
+    if (pendingStopBeforeToken?.unresolved) {
+      showRetryableCancelOutcome("request outcome unknown; retry Stop");
+      return;
+    }
+    if (sendMessageInFlight) {
+      if (followUpComposerOpen && !queuedFollowUp && !isImagineCommand(text)) {
+        queuedFollowUp = { text, payload: snapshotChatSubmission(text) };
+        dom.messageInput.value = "";
+        dom.messageInput.disabled = true;
+        try {
+          syncSendButtonState();
+          setStatusRailValue(dom.traceStatus, "이전 응답 확인 후 전송");
+        } catch {}
+      }
+      return;
+    }
+    ownsSend = sendMessageInFlight = true;
+    sendFailureNotice = "";
     let completedSession = await sendMessageUnlocked(text);
     while (queuedFollowUp) {
       const followUp = queuedFollowUp;
       queuedFollowUp = null;
       const currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
-      if (!completedSession || completedSession !== currentSessionId) {
-        dom.messageInput.value = followUp.text;
+      if (!completedSession || completedSession !== currentSessionId || !chatModelCatalogReady || chatSettingsBlockSend()) {
+        if (!dom.messageInput.value.trim()) dom.messageInput.value = followUp.text;
         syncSendButtonState();
         setStatusRailValue(dom.traceStatus, "후속 질문을 입력창에 보관했습니다");
         return;
       }
       completedSession = await sendMessageUnlocked(followUp.text, followUp.payload);
     }
+  } catch {
+    showSendFailureNotice("질문을 전송하지 못했습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.");
   } finally {
-    followUpComposerOpen = false;
-    sendMessageInFlight = false;
+    if (ownsSend) {
+      followUpComposerOpen = false;
+      sendMessageInFlight = false;
+      try { syncSessionSelectionCapability(); } catch {}
+      try { syncSendButtonState(); } catch {}
+    }
   }
 }
 
@@ -8561,81 +8627,89 @@ function snapshotChatSubmission(text) {
   };
 }
 
-async function sendMessageUnlocked(text, payload = snapshotChatSubmission(text)) {
-  const turnUiStartedAt = nowMs();
-  followUpComposerOpen = false;
-  const currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
-  if (currentSessionId) payload.sessionId = currentSessionId;
-  const attachmentIds = pendingAttachments.map(item => item.id).filter(Boolean).slice(0, MAX_PENDING_ATTACHMENTS);
-  if (attachmentIds.length) payload.attachmentIds = attachmentIds;
-  payload.attachmentGraphConsent = attachmentIds.length > 0 && $("attachmentGraphConsent")?.checked === true;
-  payload.contextPreparationRequested = attachmentIds.length > 0 && $("contextPreparationRequested")?.checked === true;
-  await waitForPendingStreamCancel();
-  if (pendingStopBeforeToken?.unresolved) {
-    showRetryableCancelOutcome("request outcome unknown; retry Stop");
-    return;
-  }
-  clearSelectionEntropyTrace(dom.chatMessages);
-  clearDirectLiteralDiagnosticsSuppression();
-  state.latestVisibleTurnEvidence = null;
-  state.latestEvidenceRailItems = [];
-  state.latestEvidenceRailOwner = null;
+async function sendMessageUnlocked(text, payload) {
   const draftText = text;
   let clearDraft = false;
-  clearActiveRunIdentity();
-  streamCancelRequested = false;
-  streamRenderSuppressed = false;
-  appendMessage("user", text);
-  const loaderId = `assistant-${Date.now()}-${++assistantMessageSequence}`;
-  beginChatTransitionDebugTurn(`turn:${assistantMessageSequence}`, "new-turn");
-  const assistant = appendMessage("assistant", "");
-  assistant.dataset.turnUiStartedAt = String(turnUiStartedAt);
-  window.AwxChatProgressView?.announce?.("");
-  if (payload.understandingEnabled === true) requestedAnswerUnderstanding.add(assistant);
-  assistant.id = loaderId;
-  assistant.dataset.ragRequested = String(payload.useRag);
-  if (typeof payload.model === "string") assistant.dataset.requestedModel = payload.model;
-  assistant.dataset.executionModeRequested = payload.executionMode;
-  suppressAnswerOnlyDiagnostics(assistant, draftText);
-  // B5: keep the submitted scope with its turn; controls may change while it runs.
-  if (dom.responseSettingsSummary && !shouldSuppressMessageDiagnostics(assistant)) {
-    const requestScope = document.createElement("div");
-    requestScope.className = "message-debug-fx";
-    requestScope.dataset.role = "request-settings-scope";
-    requestScope.textContent = `이번 요청(REQUEST) · 모델 ${String(payload.model || "기본값").slice(0, 200)} · 선택 방식 ${payload.modelSelectionMode} · 요청값 우선 · 역할/Focus 설정 별도 · 최종 실행 미관측`;
-    markChatDiagnosticNode(requestScope);
-    showTurnDiagnostic(assistant, "request-scope", requestScope);
-  }
-  activeStreamAssistant = assistant;
-  invalidatePendingSessionSelectionForTranscriptOwnership();
-  syncSessionSelectionCapability();
-  latestStreamQueryRewriteHeartbeat = null;
-  dom.messageInput.value = "";
-  updateOrchestrationSignalBar({
-    streamStatus: "connecting",
-    streamContext: "AUTO",
-    model: payload.model,
-    pipelineSnapshot: {}
-  });
-  setStatusRailValue(dom.searchStatus, "자동 판단");
-  setStatusRailValue(dom.ragStatus, `요청 ${payload.useRag ? "ON" : "OFF"}`);
-  const imageCommand = isImagineCommand(text);
-  followUpComposerOpen = !imageCommand && attachmentIds.length === 0;
-  dom.messageInput.disabled = !followUpComposerOpen;
-  if (dom.stopBtn) dom.stopBtn.disabled = false;
-  setComposerBusy(true, followUpComposerOpen);
-  renderPrimaryDiagnostic(selectPrimaryDiagnostic({
-    healthOverlay: currentTurnHealthOverlay,
-    streamStatus: "connecting",
-    isStopAvailable: Boolean(
-      dom.stopBtn &&
-      dom.stopBtn.hidden === false &&
-      dom.stopBtn.style.display !== "none" &&
-      dom.stopBtn.disabled === false
-    )
-  }));
-  setCoreStatus("streaming", "connecting");
+  let currentSessionId, assistant, loaderId;
+  let streamStarted = false;
   try {
+    payload ??= snapshotChatSubmission(text);
+    const turnUiStartedAt = nowMs();
+    followUpComposerOpen = false;
+    currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
+    if (currentSessionId) payload.sessionId = currentSessionId;
+    const attachmentIds = pendingAttachments.map(item => item.id).filter(Boolean).slice(0, MAX_PENDING_ATTACHMENTS);
+    if (attachmentIds.length) payload.attachmentIds = attachmentIds;
+    payload.attachmentGraphConsent = attachmentIds.length > 0 && $("attachmentGraphConsent")?.checked === true;
+    payload.contextPreparationRequested = attachmentIds.length > 0 && $("contextPreparationRequested")?.checked === true;
+    await waitForPendingStreamCancel();
+    if (pendingStopBeforeToken?.unresolved) {
+      showRetryableCancelOutcome("request outcome unknown; retry Stop");
+      return;
+    }
+    try { clearSelectionEntropyTrace(dom.chatMessages); } catch {}
+    try { clearDirectLiteralDiagnosticsSuppression(); } catch {}
+    state.latestVisibleTurnEvidence = null;
+    state.latestEvidenceRailItems = [];
+    state.latestEvidenceRailOwner = null;
+    clearActiveRunIdentity();
+    streamCancelRequested = false;
+    streamRenderSuppressed = false;
+    appendMessage("user", text);
+    loaderId = `assistant-${Date.now()}-${++assistantMessageSequence}`;
+    try { beginChatTransitionDebugTurn(`turn:${assistantMessageSequence}`, "new-turn"); } catch {}
+    assistant = appendMessage("assistant", "");
+    assistant.dataset.turnUiStartedAt = String(turnUiStartedAt);
+    try { window.AwxChatProgressView?.announce?.(""); } catch {}
+    if (payload.understandingEnabled === true) requestedAnswerUnderstanding.add(assistant);
+    assistant.id = loaderId;
+    assistant.dataset.ragRequested = String(payload.useRag);
+    if (typeof payload.model === "string") assistant.dataset.requestedModel = payload.model;
+    assistant.dataset.executionModeRequested = payload.executionMode;
+    try { suppressAnswerOnlyDiagnostics(assistant, draftText); } catch {}
+    // B5: keep the submitted scope with its turn; controls may change while it runs.
+    try {
+      if (dom.responseSettingsSummary && !shouldSuppressMessageDiagnostics(assistant)) {
+        const requestScope = document.createElement("div");
+        requestScope.className = "message-debug-fx";
+        requestScope.dataset.role = "request-settings-scope";
+        requestScope.textContent = `이번 요청(REQUEST) · 모델 ${String(payload.model || "기본값").slice(0, 200)} · 선택 방식 ${payload.modelSelectionMode} · 요청값 우선 · 역할/Focus 설정 별도 · 최종 실행 미관측`;
+        markChatDiagnosticNode(requestScope);
+        showTurnDiagnostic(assistant, "request-scope", requestScope);
+      }
+    } catch {}
+    activeStreamAssistant = assistant;
+    invalidatePendingSessionSelectionForTranscriptOwnership();
+    syncSessionSelectionCapability();
+    latestStreamQueryRewriteHeartbeat = null;
+    dom.messageInput.value = "";
+    try { updateOrchestrationSignalBar({
+      streamStatus: "connecting",
+      streamContext: "AUTO",
+      model: payload.model,
+      pipelineSnapshot: {}
+    }); } catch {}
+    try {
+      setStatusRailValue(dom.searchStatus, "자동 판단");
+      setStatusRailValue(dom.ragStatus, `요청 ${payload.useRag ? "ON" : "OFF"}`);
+    } catch {}
+    const imageCommand = isImagineCommand(text);
+    followUpComposerOpen = !imageCommand && attachmentIds.length === 0;
+    dom.messageInput.disabled = !followUpComposerOpen;
+    if (dom.stopBtn) dom.stopBtn.disabled = false;
+    setComposerBusy(true, followUpComposerOpen);
+    try { renderPrimaryDiagnostic(selectPrimaryDiagnostic({
+      healthOverlay: currentTurnHealthOverlay,
+      streamStatus: "connecting",
+      isStopAvailable: Boolean(
+        dom.stopBtn &&
+        dom.stopBtn.hidden === false &&
+        dom.stopBtn.style.display !== "none" &&
+        dom.stopBtn.disabled === false
+      )
+    })); } catch {}
+    try { setCoreStatus("streaming", "connecting"); } catch {}
+    streamStarted = true;
     if (imageCommand) {
       await submitImageJob(text, assistant);
       clearDraft = true;
@@ -8645,13 +8719,24 @@ async function sendMessageUnlocked(text, payload = snapshotChatSubmission(text))
     clearDraft = true;
     return completedSession;
   } catch (error) {
+    if (!streamStarted) {
+      const message = "질문을 전송하지 못했습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.";
+      try {
+        if (assistant) setMessageContent(assistant, "assistant", message, "error");
+        else showSendFailureNotice(message);
+      } catch {
+        showSendFailureNotice(message);
+      }
+      try { setCoreStatus("error", "send_setup_failed"); } catch {}
+      return;
+    }
     const pendingStop = pendingStopBeforeToken;
-    if (pendingStop?.assistant === assistant && !streamCancelRequested) {
+    if (pendingStop && pendingStop.assistant === assistant && !streamCancelRequested) {
       pendingStop.unresolved = true;
       await cancelActiveStream();
     }
     if (error?.name === "AbortError" || streamCancelRequested) {
-      clearSelectionEntropyTrace(assistant);
+      try { clearSelectionEntropyTrace(assistant); } catch {}
       markAssistantStreamStopped(assistant);
       markActiveStreamStoppedRail("abort-error", assistant);
       clearDraft = true;
@@ -8660,10 +8745,10 @@ async function sendMessageUnlocked(text, payload = snapshotChatSubmission(text))
       clearDraft = true;
       const imageHandledReason = safeDebugCockpitDetail(error.reason || "image job failed");
       const imageHandledStatus = imageJobHandledStatus(imageHandledReason);
-      updateOrchestrationSignalBar({
+      try { updateOrchestrationSignalBar({
         streamStatus: imageHandledStatus,
         streamContext: imageHandledReason
-      });
+      }); } catch {}
       setCoreStatus(imageHandledStatus === "image_job_disabled" ? "fallback" : "error", imageHandledReason);
     } else if (isAssistantStreamStopped(assistant)) {
       clearDraft = true;
@@ -8681,7 +8766,7 @@ async function sendMessageUnlocked(text, payload = snapshotChatSubmission(text))
             }
           } catch (recoveryError) {
             if (error?.name !== "TypeError") {
-              renderMessageFailedDiagnostic(assistant, error, recoveryError);
+              try { renderMessageFailedDiagnostic(assistant, error, recoveryError); } catch {}
             }
           }
         }
@@ -8701,44 +8786,47 @@ async function sendMessageUnlocked(text, payload = snapshotChatSubmission(text))
         if (failureMeta.serverCode === "session_forbidden") {
           forgetCurrentSessionId(currentSessionId);
         }
-        clearSelectionEntropyTrace(assistant);
-        renderChatFailureNotice(assistant, failureMeta, { draftText, sessionId: currentSessionId });
+        try { clearSelectionEntropyTrace(assistant); } catch {}
+        try { renderChatFailureNotice(assistant, failureMeta, { draftText, sessionId: currentSessionId }); }
+        catch { showSendFailureNotice(chatFailureMessage(failureMeta)); }
         applyChatFailureState(assistant, failureMeta);
-        renderMessageFailedDiagnostic(assistant, typedError);
-        updateOrchestrationSignalBar({
+        try { renderMessageFailedDiagnostic(assistant, typedError); } catch {}
+        try { updateOrchestrationSignalBar({
           streamStatus: "error",
           streamContext: failureMeta.failureKind
-        });
+        }); } catch {}
         setCoreStatus("error", "message_failed");
         return;
       }
-      clearSelectionEntropyTrace(assistant);
-      renderChatFailureNotice(assistant, classifyChatFailure({ error }));
-      renderMessageFailedDiagnostic(assistant, error);
-      updateOrchestrationSignalBar({
+      try { clearSelectionEntropyTrace(assistant); } catch {}
+      const failureMeta = classifyChatFailure({ error });
+      try { renderChatFailureNotice(assistant, failureMeta); }
+      catch { showSendFailureNotice(chatFailureMessage(failureMeta)); }
+      try { renderMessageFailedDiagnostic(assistant, error); } catch {}
+      try { updateOrchestrationSignalBar({
         streamStatus: "error",
         streamContext: expectedRun ? "exact-run-recovery-unavailable" : "stream-identity-unavailable"
-      });
+      }); } catch {}
       setCoreStatus("error", expectedRun ? "exact run recovery unavailable" : "message_failed");
     }
   } finally {
     followUpComposerOpen = false;
+    if (activeStreamAssistant === assistant) activeStreamAssistant = null;
+    streamCancelRequested = false;
+    streamRenderSuppressed = false;
+    if (dom.stopBtn) dom.stopBtn.disabled = true;
     dom.messageInput.disabled = false;
     if (!clearDraft && !queuedFollowUp && !dom.messageInput.value.trim()) {
       dom.messageInput.value = draftText;
     }
     if (clearDraft && pendingAttachments.length) {
       pendingAttachments.length = 0;
-      renderAttachChips();
+      try { renderAttachChips(); } catch {}
     }
-    if (dom.stopBtn) dom.stopBtn.disabled = true;
-    setComposerBusy(false);
-    streamCancelRequested = false;
-    streamRenderSuppressed = false;
-    if (activeStreamAssistant === assistant) activeStreamAssistant = null;
-    syncSessionSelectionCapability();
-    syncSendButtonState();
-    if (pendingStopBeforeToken?.unresolved) showRetryableCancelOutcome("request outcome unknown; retry Stop");
+    try { setComposerBusy(false); } catch {}
+    if (pendingStopBeforeToken?.unresolved) {
+      try { showRetryableCancelOutcome("request outcome unknown; retry Stop"); } catch {}
+    }
   }
 }
 
@@ -9246,22 +9334,49 @@ function openOpsWindow(name, options = {}) {
 function syncChatAccessNotice() {
   const notice = document.getElementById("chatAccessNotice");
   if (!notice) return;
-  const login = chatAccessState === "login_required";
-  notice.hidden = !login && chatAccessState !== "forbidden" && chatModelCatalogReady;
-  if (notice.hidden) return;
-  notice.replaceChildren();
-  const label = document.createElement("span");
-  label.textContent = login ? "로그인이 필요합니다. 작성한 질문은 로그인 후 복원됩니다."
-    : chatAccessState === "forbidden" ? "현재 대화에 접근할 수 없습니다. 대화 기록에서 다른 대화를 선택해 주세요."
-    : "모델 상태 확인이 필요합니다. 모델 탐색에서 선택 가능한 모델을 확인해 주세요.";
-  notice.appendChild(label);
-  if (login) {
-    const link = document.createElement("a");
-    link.href = "/login";
-    link.textContent = "로그인";
-    link.addEventListener("click", preserveComposerDraft);
-    notice.appendChild(link);
+  const { awxSettingsReady: settingsReady, awxSettingsStatus: settingsStatus } = dom.modelSelect?.dataset || {};
+  let text = "";
+  let action;
+  if (chatAccessState === "login_required") {
+    text = "로그인이 필요합니다. 작성한 질문은 로그인 후 복원됩니다.";
+    action = document.createElement("a");
+    action.href = "/login";
+    action.textContent = "로그인";
+    action.addEventListener("click", preserveComposerDraft);
+  } else if (chatAccessState === "forbidden") {
+    text = "현재 대화에 접근할 수 없습니다. 대화 기록에서 다른 대화를 선택해 주세요.";
+  } else if (sendFailureNotice) {
+    text = sendFailureNotice;
+  } else if (!chatModelCatalogReady) {
+    text = "모델 상태 확인이 필요합니다. 모델 탐색에서 선택 가능한 모델을 확인해 주세요.";
+  } else if (settingsReady !== "loading") {
+    if (settingsReady === "error" || settingsStatus === "server-unavailable") {
+      text = "개인 설정을 확인하지 못했습니다. 설정을 다시 확인한 뒤 전송해 주세요.";
+      action = document.createElement("button");
+      action.type = "button";
+      action.dataset.action = "settings-retry";
+      action.textContent = "설정 다시 확인";
+      action.addEventListener("click", () => document.dispatchEvent(new CustomEvent("awx:settings-retry")));
+    } else if (settingsReady === "blocked" || ["pending-unavailable", "model-unlisted"].includes(settingsStatus)) {
+      text = "선택한 모델을 사용할 수 없습니다. 모델 탐색에서 사용 가능한 모델을 선택해 주세요.";
+      action = document.createElement("button");
+      action.type = "button";
+      action.dataset.action = "open-model-browser";
+      action.textContent = "모델 선택";
+      action.addEventListener("click", () => {
+        const trigger = document.getElementById("modelBrowserTrigger");
+        if (trigger) trigger.click();
+        else openChatDrawer(modelBrowser);
+      });
+    }
   }
+  if (text) {
+    const label = document.createElement("span");
+    label.textContent = text;
+    if (action) notice.replaceChildren(label, action);
+    else notice.replaceChildren(label);
+  } else notice.replaceChildren();
+  notice.hidden = !text;
 }
 const historyPanel = document.getElementById("historyPanel");
 const historyTrigger = document.getElementById("historyTrigger");
@@ -9297,6 +9412,7 @@ document.addEventListener("click", (event) => {
   if (workspaceMenu?.open && !workspaceMenu.contains(event.target)) workspaceMenu.open = false;
 });
 document.addEventListener("awx:chat-settings-readiness", () => syncSendButtonState());
+document.addEventListener("awx:settings-bridge-status", () => syncSendButtonState());
 document.addEventListener("chat:model-catalog", (event) => {
   chatModelCatalogReady = event.detail?.ready === true;
   applyPendingRestoredModelRoute(event.detail || {});

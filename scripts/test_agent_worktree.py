@@ -1,7 +1,10 @@
 """Exercise managed worktrees using isolated Git indexes and existing read-only objects."""
+from contextlib import nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from agent_worktree import WorktreeError, Worktrees, main
+from agent_worktree import WorktreeError, Worktrees, _canon_relpath, main
 
 
 class ManagedWorktreeTests(unittest.TestCase):
@@ -47,6 +50,12 @@ class ManagedWorktreeTests(unittest.TestCase):
 
     def create(self, agent="codex", role="sol"):
         return self.manager.new(agent, role)
+
+    def export_new_file(self, rel="payload-target.txt", content=b"worker payload\n"):
+        target = Path(self.create()["path"]) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        return self.manager.export_patch("codex", "sol", [rel], self.directory / "export")
 
     def test_create_list_and_idempotent_reuse(self):
         first = self.create()
@@ -330,6 +339,232 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.create()
         record = json.loads((self.manager.registry / "codex-sol.json").read_text(encoding="utf-8"))
         self.assertEqual(record["state"], "FAILED")
+
+    def test_export_rejects_out_of_scope_dirty_change(self):
+        target = Path(self.create()["path"]) / self.fixture_file
+        original = target.read_bytes()
+        changed = original + b"\n# out-of-scope\n"
+        target.write_bytes(changed)
+        with self.assertRaisesRegex(WorktreeError, "scope-drift"):
+            self.manager.export_patch("codex", "sol", ["scripts/only-allowed.py"], self.directory / "export")
+        self.assertEqual(target.read_bytes(), changed)
+        self.assertFalse((self.directory / "export" / "manifest.json").exists())
+
+    def test_tampered_payload_is_rejected_before_apply(self):
+        exported = self.export_new_file()
+        payload = Path(exported["manifest"]).parent / "files" / "payload-target.txt"
+        payload.write_bytes(b"tampered payload\n")
+        backup = self.directory / "backup"
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run), self.assertRaisesRegex(WorktreeError, "payload-hash-mismatch"):
+                self.manager.apply_patch(exported["manifest"], backup, dry_run=dry_run)
+        self.assertFalse((self.repo / "payload-target.txt").exists())
+        self.assertFalse(backup.exists())
+
+    def test_shifted_canonical_head_is_rejected_before_apply(self):
+        exported = self.export_new_file()
+        (self.repo / "shift.txt").write_bytes(b"shift\n")
+        self.git(self.repo, "add", "--sparse", "shift.txt")
+        self.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "shift")
+        backup = self.directory / "backup"
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run), self.assertRaisesRegex(WorktreeError, "canonical-base-changed"):
+                self.manager.apply_patch(exported["manifest"], backup, dry_run=dry_run)
+        self.assertFalse((self.repo / "payload-target.txt").exists())
+        self.assertFalse(backup.exists())
+
+    def test_foreign_staged_target_change_is_rejected_and_preserved(self):
+        self.git(self.repo, "read-tree", "-mu", "HEAD")
+        canonical = self.repo / self.fixture_file
+        original = canonical.read_bytes()
+        worktree_file = Path(self.create()["path"]) / self.fixture_file
+        worktree_file.write_bytes(original + b"\n# worker postimage\n")
+        exported = self.manager.export_patch("codex", "sol", [self.fixture_file], self.directory / "export")
+        foreign = original + b"\n# foreign staged\n"
+        canonical.write_bytes(foreign)
+        self.git(self.repo, "add", "--sparse", self.fixture_file)
+        canonical.write_bytes(original)
+        self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), self.fixture_file)
+        lease = nullcontext({"released": True})
+        with patch("agent_worktree._canonical_source_lease", return_value=lease), \
+                self.assertRaisesRegex(WorktreeError, "canonical-index-changed"):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertEqual(canonical.read_bytes(), original)
+        self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), self.fixture_file)
+
+    def test_foreign_staged_addition_is_rejected_and_preserved(self):
+        self.git(self.repo, "read-tree", "-mu", "HEAD")
+        rel = "created-target.txt"
+        exported = self.export_new_file(rel)
+        canonical = self.repo / rel
+        canonical.write_bytes(b"foreign staged\n")
+        self.git(self.repo, "add", "--sparse", rel)
+        canonical.unlink()
+        self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), rel)
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})), \
+                self.assertRaisesRegex(WorktreeError, "canonical-index-changed"):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertFalse(canonical.exists())
+        self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), rel)
+
+    def test_export_rejects_reparse_target_path(self):
+        rel = "payload-target.txt"
+        target = Path(self.create()["path"]) / rel
+        target.write_bytes(b"worker payload\n")
+        with patch("agent_worktree._is_reparse", side_effect=lambda path: path == target), \
+                self.assertRaisesRegex(WorktreeError, "reparse-path"):
+            self.manager.export_patch("codex", "sol", [rel], self.directory / "export")
+
+    def test_apply_rejects_reparse_payload_path(self):
+        exported = self.export_new_file()
+        payload = Path(exported["manifest"]).parent / "files" / "payload-target.txt"
+        with patch("agent_worktree._is_reparse", side_effect=lambda path: path == payload), \
+                self.assertRaisesRegex(WorktreeError, "reparse-path"):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup", dry_run=True)
+
+    def test_export_rejects_payload_copy_mismatch(self):
+        rel = "payload-target.txt"
+        target = Path(self.create()["path"]) / rel
+        target.write_bytes(b"worker payload\n")
+        copy_file = shutil.copy2
+
+        def corrupt_copy(src, dst):
+            copied = copy_file(src, dst)
+            if Path(src) == target:
+                Path(dst).write_bytes(b"corrupted payload\n")
+            return copied
+
+        with patch("agent_worktree.shutil.copy2", side_effect=corrupt_copy), \
+                self.assertRaisesRegex(WorktreeError, "payload-copy-mismatch"):
+            self.manager.export_patch("codex", "sol", [rel], self.directory / "export")
+
+    def test_delete_postimage_foreign_directory_is_preserved(self):
+        self.git(self.repo, "read-tree", "-mu", "HEAD")
+        canonical = self.repo / self.fixture_file
+        worktree_file = Path(self.create()["path"]) / self.fixture_file
+        worktree_file.unlink()
+        exported = self.manager.export_patch("codex", "sol", [self.fixture_file], self.directory / "export")
+        self.assertEqual(exported["files"][0]["action"], "delete")
+        real_unlink = Path.unlink
+
+        def unlink_then_replace(path, *args, **kwargs):
+            real_unlink(path, *args, **kwargs)
+            if path == canonical:
+                path.mkdir()
+
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})), \
+                patch.object(Path, "unlink", autospec=True, side_effect=unlink_then_replace), \
+                self.assertRaisesRegex(WorktreeError, "canonical-rollback-incomplete"):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertTrue(canonical.is_dir())
+
+    def test_unrelated_foreign_dirty_and_staging_are_preserved(self):
+        self.git(self.repo, "read-tree", "-mu", "HEAD")
+        canonical = self.repo / self.fixture_file
+        original = canonical.read_bytes()
+        worktree_file = Path(self.create()["path"]) / self.fixture_file
+        worktree_file.write_bytes(original + b"\n# worker postimage\n")
+        exported = self.manager.export_patch("codex", "sol", [self.fixture_file], self.directory / "export")
+        staged = self.repo / "staged-keep.txt"
+        staged.write_bytes(b"keep staged\n")
+        self.git(self.repo, "add", "--sparse", "staged-keep.txt")
+        staged.write_bytes(b"keep staged\nkeep dirty\n")
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})):
+            applied = self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertEqual(applied["status"], "APPLIED")
+        self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), "staged-keep.txt")
+        self.assertEqual(staged.read_bytes(), b"keep staged\nkeep dirty\n")
+
+    def test_create_target_with_foreign_directory_is_preimage_rejected(self):
+        exported = self.export_new_file("created-target.txt")
+        occupied = self.repo / "created-target.txt"
+        occupied.mkdir()
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})), \
+                self.assertRaisesRegex(WorktreeError, "canonical-preimage-changed"):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertTrue(occupied.is_dir())
+
+    def test_canon_relpath_rejects_windows_path_confusion(self):
+        for raw in ("C:drive-relative.txt", "NUL", "dir/CON", "dir/NUL.txt",
+                    r"dir\trailing.", "dir/trailing ", "dir/bad:stream"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(WorktreeError, "invalid-allowed-path"):
+                _canon_relpath(raw)
+        self.assertEqual(_canon_relpath("MixedCase/한글-ß.txt"), "MixedCase/한글-ß.txt")
+
+    def test_manifest_file_outside_allowed_paths_is_rejected(self):
+        exported = self.export_new_file("allowed.txt", b"allowed payload\n")
+        m_file = Path(exported["manifest"])
+        manifest = json.loads(m_file.read_text(encoding="utf-8"))
+        foreign_bytes = b"foreign payload\n"
+        (m_file.parent / "files" / "foreign.txt").write_bytes(foreign_bytes)
+        manifest["files"].append({
+            "path": "foreign.txt",
+            "action": "create",
+            "canonicalDivergedAtExport": False,
+            "canonicalPreimageSha256": None,
+            "worktreePostimageSha256": hashlib.sha256(foreign_bytes).hexdigest(),
+        })
+        m_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run), self.assertRaisesRegex(WorktreeError, "patch-path-out-of-scope"):
+                self.manager.apply_patch(m_file, self.directory / "backup", dry_run=dry_run)
+        self.assertFalse((self.repo / "foreign.txt").exists())
+        self.assertFalse((self.repo / "allowed.txt").exists())
+
+    def test_unicode_and_mixed_case_payload_round_trips(self):
+        rel = "MixedCase/한글-ß.txt"
+        content = "unicode payload 한글\n".encode("utf-8")
+        exported = self.export_new_file(rel, content)
+        self.assertTrue((Path(exported["manifest"]).parent / "files" / rel).is_file())
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})):
+            applied = self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertEqual(applied["status"], "APPLIED")
+        self.assertEqual((self.repo / rel).read_bytes(), content)
+
+    def test_second_file_drift_rolls_back_self_postimage(self):
+        self.git(self.repo, "read-tree", "-mu", "HEAD")
+        first = self.repo / self.fixture_file
+        original = first.read_bytes()
+        worktree = Path(self.create()["path"])
+        (worktree / self.fixture_file).write_bytes(original + b"\n# first postimage\n")
+        second = "zz_rollback_target.txt"
+        (worktree / second).write_bytes(b"worker bytes\n")
+        exported = self.manager.export_patch("codex", "sol", [self.fixture_file, second], self.directory / "export")
+        copy_file = shutil.copy2
+
+        def concurrent_change(src, dst):
+            copied = copy_file(src, dst)
+            if Path(src).name == second:
+                (self.repo / second).write_bytes(b"external bytes\n")
+            return copied
+
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})), \
+                patch("agent_worktree.shutil.copy2", side_effect=concurrent_change), \
+                self.assertRaisesRegex(WorktreeError, "canonical-preimage-changed:" + second):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual((self.repo / second).read_bytes(), b"external bytes\n")
+
+    def test_rollback_preserves_foreign_modified_postimage(self):
+        self.git(self.repo, "read-tree", "-mu", "HEAD")
+        canonical = self.repo / self.fixture_file
+        original = canonical.read_bytes()
+        worktree_file = Path(self.create()["path"]) / self.fixture_file
+        worktree_file.write_bytes(original + b"\n# worker postimage\n")
+        exported = self.manager.export_patch("codex", "sol", [self.fixture_file], self.directory / "export")
+        replace = os.replace
+
+        def foreign_after_replace(src, dst):
+            replace(src, dst)
+            if Path(dst) == canonical:
+                canonical.write_bytes(b"foreign concurrent bytes\n")
+
+        with patch("agent_worktree._canonical_source_lease", return_value=nullcontext({"released": True})), \
+                patch("agent_worktree.os.replace", side_effect=foreign_after_replace), \
+                self.assertRaisesRegex(WorktreeError, "canonical-rollback-incomplete"):
+            self.manager.apply_patch(exported["manifest"], self.directory / "backup")
+        self.assertEqual(canonical.read_bytes(), b"foreign concurrent bytes\n")
+        self.assertEqual((self.directory / "backup" / self.fixture_file).read_bytes(), original)
 
     def test_cli_list_and_invalid_input_return_codes(self):
         with patch("agent_worktree.Worktrees", return_value=self.manager):

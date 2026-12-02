@@ -546,6 +546,18 @@ def evaluate_worker_health(
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
+            from scripts.orch.dyn import resilience_governor as _gov
+            fdiag = _gov.classify_failure({**worker, **s, "reason": item.get("reason") or reason}, telemetry=tel_clean, pid_alive=alive)
+            item.setdefault("failureClass", fdiag["failureClass"])
+            if fdiag.get("retryAfterSec") is not None:
+                item.setdefault("retryAfterSec", fdiag["retryAfterSec"])
+            if fdiag.get("resetAtUtc"):
+                item.setdefault("resetAtUtc", fdiag["resetAtUtc"])
+        except Exception:
+            pass
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
             from scripts.orch.dyn.bridges import enrich_rebalance_health
             return enrich_rebalance_health(worker, s, item, telemetry=tel_clean)
         except (ImportError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -1346,6 +1358,7 @@ def rebalance_fleet(
     sol_exec_fn: Callable[..., dict[str, Any]] | None = None,
     sol_verify_fn: Callable[..., dict[str, Any]] | None = None,
     devin_capacity_fn: Callable[[], dict[str, Any]] | None = None,
+    enable_bundling: bool = False,
 ) -> dict[str, Any]:
     """Verify unconfirmed completions and compact+respawn degraded/polluted workers safely."""
     report = inspect_fleet(
@@ -1425,6 +1438,14 @@ def rebalance_fleet(
                     "item": it,
                 })
         if fb_candidates and apply:
+            try:
+                from scripts.orch.dyn import continuity_handoff as _ch
+                from scripts.orch.dyn import resilience_governor as _gov
+                _cb, _ledger = _gov.DevinCircuitBreaker(store_dir), _ch.ContinuityLedger(store_dir)
+                for c in fb_candidates:
+                    _cb.record_failure({**c["item"], "failureClass": c["eligibility"].get("detailedFailureClass") or c["item"].get("failureClass") or "NONE"}, worker=c["worker"])
+            except Exception:
+                _ledger = None
             eff_sol_max = min(4, max(1, int(max_sol_fallback or 2)))
             sched = s62.plan_sol62_fallback_schedule(
                 fb_candidates,
@@ -1437,9 +1458,33 @@ def rebalance_fleet(
             )
             sol_deferred = [{"worker": d["worker"], "waitReason": d["waitReason"]} for d in sched["deferred"]]
             fleet_id = str(report.get("fleetId") or manifest_path.stem)
-            for cand in sched["admitted"]:
+            exec_units = [{"kind": "single", **c} for c in sched["admitted"]]
+            if enable_bundling and len(sched["admitted"]) >= 2:
+                from scripts.orch.dyn import hybrid_router as _hr
+                exec_units = _hr.consolidate_sol62_tasks(sched["admitted"])
+            for cand in exec_units:
+                if cand.get("kind") == "bundle":
+                    bres = s62.run_sol62_bundled_fallback(
+                        cand, active_jobs=by_wid, fleet_id=fleet_id, store_dir=store_dir,
+                        repo_root=repo_root, exec_fn=sol_exec_fn, verify_fn=sol_verify_fn,
+                        pid_alive_fn=pid_alive_fn, max_sol_workers=eff_sol_max,
+                        sol_pool_path=(Path(store_dir) / "sol62-active-pool.json") if store_dir else None,
+                    )
+                    for m in cand["members"]:
+                        mwid = m["worker"]
+                        mres = (bres.get("memberResults") or {}).get(mwid) or {"stage": bres.get("stage", "FAIL"), "accepted": False, "reason": bres.get("reason")}
+                        sol_fallbacks.append({"worker": mwid, "decision": m["eligibility"]["decision"], "failureClass": m["eligibility"]["failureClass"], "bundleId": bres.get("bundleId"), **{k: v for k, v in mres.items() if k not in ("handoff", "workerResult")}})
+                        if mres.get("stage") in ("PASS", "FAIL"):
+                            updated_workers[mwid] = {"origRunId": m["w"].get("run_id"), "worker": _apply_sol_fallback_to_worker(m["w"], mres, m["eligibility"]["failureClass"])}
+                    continue
                 wid = cand["worker"]
                 elig = cand["eligibility"]
+                if _ledger is not None:
+                    try:
+                        from scripts.orch.dyn import continuity_handoff as _ch
+                        _ledger.record_handoff(_ch.build_handoff_packet(direction="devin_to_sol62", fleet_id=fleet_id, job_id=wid, worker_entry=cand["w"], status_row=cand["s_row"], diagnosis=elig, plan_worker=cand["pw"], repo_root=repo_root))
+                    except Exception:
+                        pass
                 if elig["decision"] == "VERIFY_ONLY_SOL2":
                     fb_res = s62.verify_existing_sol_fallback(
                         cand["w"], cand["s_row"], plan_worker=cand["pw"],

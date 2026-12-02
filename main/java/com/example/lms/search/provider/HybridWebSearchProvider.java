@@ -10,15 +10,19 @@ import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.debug.DebugEventLevel;
 import com.example.lms.debug.DebugEventStore;
 import com.example.lms.debug.DebugProbeType;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.service.NaverSearchService;
 import com.example.lms.service.web.BraveSearchResult;
 import com.example.lms.service.web.BraveSearchService;
+import com.example.lms.agent.search.SearchFallbackChain;
 import com.example.lms.learning.gemini.GeminiGateway;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.LogCorrelation;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.util.QueryTypeHeuristics;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -33,6 +37,9 @@ import java.util.Locale;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Stream;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Future;
 import java.util.concurrent.ExecutorService;
@@ -71,6 +78,15 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Autowired(required = false)
     private GeminiGateway geminiGateway;
+
+    @Autowired(required = false)
+    private ExaWebSearchService exaWebSearchService;
+
+    @Autowired(required = false)
+    private CodexWebSearchService codexWebSearchService;
+
+    @Autowired(required = false)
+    private SearchFallbackChain searchFallbackChain;
 
     @Value("${gpt-search.hybrid.bounded-fallback.enabled:true}")
     private boolean boundedFallbackEnabled;
@@ -232,9 +248,23 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     @Value("${gpt-search.hybrid.korean.skip-brave-if-naver-min-results:6}")
     private int skipBraveIfNaverMinResults;
 
+    /**
+     * "Always search Naver and Brave" switch. When on, a primary-provider first hit no
+     * longer ends the cycle: the secondary provider is still queried inside the same
+     * remaining budget and both batches are merged via {@code mergeAndLimit}.
+     * Used for calls that carry neither a plan override nor a resolved chat preference.
+     */
+    @Value("${gpt-search.hybrid.always-search-naver-brave:false}")
+    private boolean alwaysSearchNaverBrave;
+
     @Autowired
     @Qualifier("searchIoExecutor")
     private ExecutorService searchIoExecutor;
+    private static final ExecutorService FALLBACK_SEARCH_EXECUTOR = java.util.concurrent.Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "hybrid-search-fallback");
+        t.setDaemon(true);
+        return t;
+    });
     private final ThreadLocal<HybridSearchExecution> activeExecution = new ThreadLocal<>();
 
     @Autowired(required = false)
@@ -309,10 +339,10 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Override
     public List<String> search(String query, int topK) {
-        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> searchWithinBudget(query, topK)));
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> searchWithinBudget(query, topK, null)));
     }
 
-    private List<String> searchWithinBudget(String query, int topK) {
+    private List<String> searchWithinBudget(String query, int topK, java.util.function.Consumer<String> terminalObserver) {
 
         boolean singleCycle = Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"));
         if (boundedFallbackEnabled || singleCycle) {
@@ -330,11 +360,15 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         boolean planBlockAll = gctx != null && gctx.planBool("privacy.boundary.block-web-search", false);
         boolean planBlockOnSensitive = gctx != null
                 && gctx.planBool("privacy.boundary.block-web-search-on-sensitive", false);
-        if (blockWebSearch || planBlockAll || (sensitive && (blockWebSearchOnSensitive || planBlockOnSensitive))) {
+        boolean publicChat = Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"));
+        if (blockWebSearch || planBlockAll || (sensitive && (publicChat || blockWebSearchOnSensitive || planBlockOnSensitive))
+                || (publicChat && com.example.lms.service.guard.PIISanitizer.containsPrivateData(query))) {
             try {
                 com.example.lms.search.TraceStore.put("privacy.web.blocked", true);
+                if (publicChat) TraceStore.put("chat.search.light.reason", "privacy-blocked");
             } catch (Exception suppressed) { traceSuppressed("privacy.webBlocked.direct", suppressed); }
             markBoundedTerminal("privacy-blocked", 0, 0, 0);
+            if (terminalObserver != null) terminalObserver.accept("privacy-blocked");
             return java.util.Collections.emptyList();
         }
 
@@ -342,15 +376,27 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         if (safeQuery.isBlank()) {
             logSkipOnce("SKIP_EMPTY_QUERY", "HybridWebSearchProvider skipped (blank query)");
             markBoundedTerminal("blank-query", 0, 0, 0);
+            if (terminalObserver != null) terminalObserver.accept("blank-query");
             return java.util.Collections.emptyList();
         }
         query = safeQuery;
 
+        if (liteSearchRequested() || Boolean.TRUE.equals(TraceStore.get("web.publicLight"))) {
+            TraceStore.context().putIfAbsent("rag.dynamic.dedupedCount", 0L);
+            TraceStore.context().putIfAbsent("rag.dynamic.duplicateSearchSuppressed", false);
+        }
+        if (requestsCodexLive(codexControl()) || !singleCycle && publicLightSearchRequested()) {
+            BoundedSearchResult result = searchPublicLightWithCodex(query, topK, gctx);
+            if (terminalObserver != null) terminalObserver.accept(result.terminalReason());
+            return result.snippets();
+        }
         if (singleCycle && Boolean.TRUE.equals(TraceStore.get("conversate.web.ragSupplement"))) {
-            return searchRagSupplement(query, topK);
+            return searchRagSupplement(query, topK, terminalObserver);
         }
         if (boundedFallbackEnabled || singleCycle) {
-            return searchBoundedFallback(query, topK).snippets();
+            BoundedSearchResult result = searchBoundedFallback(query, topK);
+            if (terminalObserver != null) terminalObserver.accept(result.terminalReason());
+            return result.snippets();
         }
 
         if (!canStartSearchAttempt()) {
@@ -378,25 +424,995 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         return maybeBackupOnce(query, topK, out);
     }
 
+    private BoundedSearchResult searchPublicLightWithCodex(String query, int topK, GuardContext guard) {
+        String control = codexControl();
+        long nativeDeadline = TraceStore.getLong("web.codex.deadline");
+        BoundedSearchResult baseline;
+        String legacyState;
+        if ("only".equals(control)) {
+            TraceStore.put("web.codex.control", "only");
+            legacyState = "SKIPPED_BY_POLICY";
+            baseline = finishBounded(List.of(), 0, 0, "codex-only-no-evidence");
+        } else {
+            var previousReceipts = new java.util.HashSet<>(legacyProviderReceipts().toList());
+            var runs = new ArrayList<LightSearchResult>();
+            // Keep named-document handling on its existing deep-search boundary.
+            long namedDocumentDeadline = Boolean.TRUE.equals(TraceStore.get("web.codex.deepRequested"))
+                    ? nativeDeadline : 0L;
+            var namedDocuments = lightNamedDocuments(query, topK, guard, namedDocumentDeadline);
+            baseline = searchPublicLight(query, topK, guard, namedDocuments, runs);
+            recordLaneSourceUrls("web.legacy.sourceUrls", baseline.snippets());
+            legacyState = legacyWebState(baseline, runs, previousReceipts);
+        }
+        TraceStore.put("chat.subsystem.legacyWebState", legacyState);
+        if ("off".equals(control)) {
+            TraceStore.put("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
+            TraceStore.put("web.codex.invoked", false);
+            TraceStore.put("web.codex.mode", "off");
+            return baseline;
+        }
+        String codexQuery = effectiveCodexQuery(query, guard);
+        int limit = Math.max(1, Math.min(3, topK));
+        int sourceCount = (int) baseline.snippets().stream().map(HybridWebSearchProvider::lightSourceUrl)
+                .map(RagEvidenceAttributionService::sanitizePublicUrl).filter(Objects::nonNull)
+                .map(com.example.lms.service.rag.fusion.UrlCanonicalKey::of)
+                .distinct().limit(3).count();
+        int trustedSourceCount = (int) baseline.snippets().stream()
+                .filter(snippet -> !isLowTrustSnippet(snippet))
+                .map(HybridWebSearchProvider::lightSourceUrl)
+                .map(RagEvidenceAttributionService::sanitizePublicUrl).filter(Objects::nonNull)
+                .map(com.example.lms.service.rag.fusion.UrlCanonicalKey::of)
+                .distinct().limit(3).count();
+        boolean legacyFailed = "EXECUTION_FAILED".equals(legacyState) || "AUTH_OR_QUOTA_LIMITED".equals(legacyState);
+        boolean ambiguousDefinition = QueryTypeHeuristics.unqualifiedDefinitionName(codexQuery) != null;
+        boolean definitionGap = ambiguousDefinition && trustedSourceCount < 2;
+        var volatility = com.example.lms.gptsearch.decision.SearchVolatilityClassifier.classify(codexQuery);
+        boolean conflict = com.example.lms.gptsearch.decision.SearchVolatilityClassifier
+                .detectSnippetConflict(baseline.snippets());
+        boolean volatileFact = volatileWebSearch()
+                || volatility == com.example.lms.gptsearch.decision.SearchVolatilityClassifier.VolatilityClass.VOLATILE_FACT;
+        boolean fresh = requestsCodexLive(control) || volatileFact || ambiguousDefinition
+                || SearchDecisionService.hasRecencyIntent(codexQuery)
+                || hasExternalTechnicalLookup(codexQuery);
+        TraceStore.put("chat.search.volatilityClass", volatility.name());
+        String initialFreshness = conflict
+                ? "CONFLICT_DETECTED"
+                : (!volatileFact && !fresh && trustedSourceCount >= 2 ? "BASELINE_GROUNDED" : "UNVERIFIED_RECENCY");
+        TraceStore.put("chat.search.freshnessState", initialFreshness);
+        TraceStore.put("chat.search.freshnessStateBefore", initialFreshness);
+        if ("auto".equals(control) && "LITE_RAG".equals(TraceStore.get("rag.dynamic.route"))
+                && !volatileFact && !fresh && !conflict && !legacyFailed && !ambiguousDefinition
+                && trustedSourceCount >= 2 && sourceCount >= 3) {
+            TraceStore.put("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
+            TraceStore.put("web.codex.invoked", false);
+            TraceStore.put("web.codex.skipReason", "lite_rag_sufficient_legacy");
+            return baseline;
+        }
+        if (nativeDeadline == 0L || guard != null && guard.isSensitiveTopic()) return baseline;
+        boolean needsLiveEvidence = fresh || conflict || trustedSourceCount < 3 || legacyFailed || definitionGap;
+        if (!needsLiveEvidence && !codexResearchRoute()
+                && !CodexResearchTask.meritsReview(codexQuery, false, sourceCount)) {
+            TraceStore.put("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
+            TraceStore.put("web.codex.invoked", false);
+            return baseline;
+        }
+
+        var attempt = codexWebSearchService.search(codexQuery, baseline.snippets(), limit, nativeDeadline, needsLiveEvidence);
+        if (attempt == null || attempt.result() == null) return baseline;
+        List<String> nativeSnippets = matchingCodexSnippets(codexQuery, guard, attempt);
+        int baseCap = Math.max(limit, topK);
+        boolean dynamicChatRoute = !dynamicSearchRoute().isEmpty();
+        boolean chatRunAdmitted = com.example.lms.service.chat.ChatRunExecutionContext.current() != null
+                && com.example.lms.service.chat.ChatRunExecutionContext.current().codexSearchAllowed();
+        int mergeCap = (requestsCodexLive(control) || definitionGap || fresh || conflict || dynamicChatRoute || chatRunAdmitted)
+                ? Math.max(baseCap, baseline.snippets().size() + Math.min(2, nativeSnippets.size()))
+                : baseCap;
+        boolean liveAttempt = attempt.mode() == CodexWebSearchService.Mode.LIVE;
+        boolean cachedAttempt = attempt.mode() == CodexWebSearchService.Mode.CACHED
+                || attempt.mode() == CodexWebSearchService.Mode.INDEXED;
+        boolean liveSearchObserved = liveAttempt && attempt.result().completedCount() > 0
+                && "ok".equals(attempt.result().outcome());
+        SameUrlEvidenceReconciler.ReconciliationResult reconciled = SameUrlEvidenceReconciler.reconcile(
+                baseline.snippets(), nativeSnippets, mergeCap, liveSearchObserved, cachedAttempt, codexQuery);
+        recordCodexAttempt(attempt, nativeSnippets, reconciled.contributionCount(), legacyState);
+        recordReconciliation(reconciled);
+
+        List<String> mergedOut = reconciled.mergedSnippets();
+        boolean postConflict = reconciled.hasUnresolvedConflict()
+                || com.example.lms.gptsearch.decision.SearchVolatilityClassifier.detectSnippetConflict(mergedOut);
+        String freshnessState = initialFreshness;
+        if (postConflict) {
+            freshnessState = "CONFLICT_DETECTED";
+        } else if (liveSearchObserved && reconciled.eligibleForLiveFreshness()) {
+            freshnessState = "FRESH_VERIFIED";
+        } else if (cachedAttempt && reconciled.hasAdoptedEvidence()) {
+            freshnessState = "CACHED_REUSED";
+        }
+        TraceStore.put("chat.search.freshnessState", freshnessState);
+        boolean snippetsChanged = !mergedOut.equals(baseline.snippets());
+        if (reconciled.contributionCount() == 0 && !snippetsChanged) return baseline;
+        if (reconciled.updatedSlots() == 0 && reconciled.complementaryAdded() == 0
+                && !reconciled.hasUnresolvedConflict()
+                && reconciled.addedNewUrls() > 0
+                && mergedOut.size() > baseline.snippets().size()) {
+            mergedOut = mergeAndRankComplementarySnippets(codexQuery, baseline.snippets(),
+                    mergedOut.subList(baseline.snippets().size(), mergedOut.size()));
+        }
+        return finishBounded(mergedOut, baseline.providerCycles() + 1, baseline.geminiAttempts(), "codex-cross-check");
+    }
+
+    private static void recordReconciliation(SameUrlEvidenceReconciler.ReconciliationResult reconciled) {
+        TraceStore.putInternal("web.legacy.sourceUrls", Set.copyOf(reconciled.retainedLegacyUrls()));
+        TraceStore.putInternal("web.legacy.adoptedContentKeys", Set.copyOf(reconciled.retainedLegacyContentKeys()));
+        TraceStore.putInternal("web.codex.sourceUrls", Set.copyOf(reconciled.adoptedCodexUrls()));
+        TraceStore.putInternal("web.codex.adoptedContentKeys", Set.copyOf(reconciled.adoptedCodexContentKeys()));
+        TraceStore.putInternal("web.codex.corroboratedContentKeys", Set.copyOf(reconciled.corroboratedCodexContentKeys()));
+        TraceStore.putInternal("web.reconcile.conflictContentKeys", Set.copyOf(reconciled.conflictContentKeys()));
+        TraceStore.put("web.reconcile.sameUrlGroups", (long) reconciled.sameUrlGroups());
+        TraceStore.put("web.reconcile.exactDedupedCount", (long) reconciled.exactDeduped());
+        TraceStore.put("web.reconcile.paraphraseDedupedCount", (long) reconciled.paraphraseDeduped());
+        TraceStore.put("web.reconcile.updatedSlotCount", (long) reconciled.updatedSlots());
+        TraceStore.put("web.reconcile.complementaryCount", (long) reconciled.complementaryAdded());
+        TraceStore.put("web.reconcile.conflictCount", (long) reconciled.unresolvedConflicts());
+        TraceStore.put("web.reconcile.olderRejectedCount", (long) reconciled.olderRejected());
+        TraceStore.put("web.reconcile.corroboratedCount", (long) reconciled.corroboratedLive());
+        TraceStore.put("web.reconcile.elapsedMs", reconciled.elapsedMs());
+    }
+
+    private static boolean hasExternalTechnicalLookup(String query) {
+        return query != null && query.matches(
+                ".*(?:[A-Za-z][A-Za-z0-9_.-]{1,}.*(?:설정|옵션|버전|정책|문서|지원|가격|오류|비교|차이|config|setting|option|cli|api|sdk)|비교|상충|교차.?검증).*");
+    }
+
+    private static void recordLaneSourceUrls(String key, List<String> snippets) {
+        if (snippets == null || snippets.isEmpty()) return;
+        var merged = new java.util.LinkedHashSet<String>();
+        if (TraceStore.get(key) instanceof Set<?> existing) {
+            existing.stream().filter(String.class::isInstance).map(String.class::cast).forEach(merged::add);
+        }
+        snippets.stream().map(HybridWebSearchProvider::lightSourceUrl)
+                .map(RagEvidenceAttributionService::sanitizePublicUrl).filter(Objects::nonNull)
+                .map(com.example.lms.service.rag.fusion.UrlCanonicalKey::of)
+                .forEach(merged::add);
+        if (!merged.isEmpty()) TraceStore.putInternal(key, Set.copyOf(merged));
+    }
+
+    public static List<String> mergeAndRankComplementarySnippets(String query, List<String> baseline, List<String> additions) {
+        if (baseline == null || baseline.isEmpty()) return additions == null ? List.of() : new ArrayList<>(additions);
+        if (additions == null || additions.isEmpty()) return new ArrayList<>(baseline);
+        List<String> pool = new ArrayList<>(baseline.size() + additions.size());
+        List<Integer> tieOrder = new ArrayList<>(baseline.size() + additions.size());
+        int bi = 0;
+        int ai = 0;
+        int slot = 0;
+        while (bi < baseline.size() || ai < additions.size()) {
+            if (bi < baseline.size()) {
+                pool.add(baseline.get(bi++));
+                tieOrder.add(slot++);
+            }
+            if (ai < additions.size()) {
+                pool.add(additions.get(ai++));
+                tieOrder.add(slot++);
+            }
+        }
+        var subjectTokens = new java.util.LinkedHashSet<>(CodexResearchTask.subjectTerms(query == null ? "" : query));
+        subjectTokens.removeAll(KOREAN_SEARCH_REQUEST_WORDS);
+        boolean technicalOrRecent = hasExternalTechnicalLookup(query) || SearchDecisionService.hasRecencyIntent(query);
+
+        record CandidateScore(String snippet, int index, int baseScore, Set<String> coveredTerms, String facetCategory) { }
+        List<CandidateScore> remaining = new ArrayList<>(pool.size());
+        for (int i = 0; i < pool.size(); i++) {
+            String snippet = pool.get(i);
+            String url = lightSourceUrl(snippet);
+            String host = snippetHost(url);
+            boolean lowTrust = isLowTrustSnippet(snippet);
+            Set<String> matched = matchedQueryTerms(snippet, subjectTokens);
+            int authority = lowTrust ? -35 : isAuthoritativeSource(host, subjectTokens) ? 30 : 0;
+            int coverage = Math.min(30, matched.size() * 10);
+            int specBonus = technicalOrRecent && !lowTrust && hasTechnicalOrRecencySignals(snippet) ? 6 : 0;
+            String facet = lowTrust ? "low_trust" : hostCategory(host, subjectTokens);
+            remaining.add(new CandidateScore(snippet, tieOrder.get(i), authority + coverage + specBonus, matched, facet));
+        }
+
+        List<String> ranked = new ArrayList<>(remaining.size());
+        Set<String> coveredSoFar = new java.util.HashSet<>();
+        Set<String> categoriesSoFar = new java.util.HashSet<>();
+        while (!remaining.isEmpty()) {
+            int bestIdx = 0;
+            int bestScore = Integer.MIN_VALUE;
+            int bestOriginal = Integer.MAX_VALUE;
+            for (int i = 0; i < remaining.size(); i++) {
+                CandidateScore candidate = remaining.get(i);
+                int diversity = 0;
+                if (!"low_trust".equals(candidate.facetCategory())) {
+                    if (candidate.coveredTerms().stream().anyMatch(t -> !coveredSoFar.contains(t))) diversity += 12;
+                    else if (!categoriesSoFar.contains(candidate.facetCategory())) diversity += 6;
+                }
+                int total = candidate.baseScore() + diversity;
+                if (total > bestScore || (total == bestScore && candidate.index() < bestOriginal)) {
+                    bestScore = total;
+                    bestOriginal = candidate.index();
+                    bestIdx = i;
+                }
+            }
+            CandidateScore chosen = remaining.remove(bestIdx);
+            ranked.add(chosen.snippet());
+            coveredSoFar.addAll(chosen.coveredTerms());
+            categoriesSoFar.add(chosen.facetCategory());
+        }
+        return ranked;
+    }
+
+    private static String snippetHost(String url) {
+        if (url == null || url.isBlank()) return "";
+        try {
+            String host = URI.create(url).getHost();
+            return host == null ? "" : host.toLowerCase(Locale.ROOT);
+        } catch (IllegalArgumentException invalid) {
+            return "";
+        }
+    }
+
+    private static boolean isAuthoritativeSource(String host, Set<String> subjectTokens) {
+        if (host.isEmpty()) return false;
+        if (host.startsWith("dictionary.") || host.contains(".dictionary.") || host.contains("wiktionary.")
+                || host.contains("britannica.") || host.contains("merriam-webster.")
+                || host.startsWith("dict.") || host.contains("stdict.korean.go.kr")
+                || host.startsWith("docs.") || host.startsWith("developer.") || host.startsWith("developers.")
+                || host.endsWith(".gov") || host.endsWith(".edu") || host.endsWith(".go.kr") || host.endsWith(".ac.kr")) {
+            return true;
+        }
+        String compactHost = host.replace(".", "").replace("-", "");
+        for (String term : subjectTokens) {
+            if (term.length() >= 3 && compactHost.contains(term)) return true;
+            if (containsHangul(term)) {
+                for (String variant : romanizedSubjectVariants(term)) {
+                    if (variant.length() >= 3 && compactHost.contains(variant)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String hostCategory(String host, Set<String> subjectTokens) {
+        if (host.startsWith("dictionary.") || host.contains("wiktionary.") || host.contains("britannica.")
+                || host.startsWith("dict.") || host.contains("stdict.korean.go.kr")) return "dictionary";
+        if (host.startsWith("docs.") || host.startsWith("developer.") || host.startsWith("developers.")
+                || host.endsWith(".gov") || host.endsWith(".edu") || host.endsWith(".go.kr") || host.endsWith(".ac.kr")) {
+            return "official_docs";
+        }
+        return isAuthoritativeSource(host, subjectTokens) ? "official_entity" : "general";
+    }
+
+    private static boolean hasTechnicalOrRecencySignals(String snippet) {
+        String lower = snippet == null ? "" : snippet.toLowerCase(Locale.ROOT);
+        return lower.contains("config") || lower.contains("toml") || lower.contains("indexed")
+                || lower.contains("cached") || lower.contains("2025") || lower.contains("2026")
+                || lower.contains("api") || lower.contains("docs");
+    }
+
+    private static Set<String> matchedQueryTerms(String snippet, Set<String> subjectTokens) {
+        if (snippet == null || subjectTokens.isEmpty()) return Set.of();
+        String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ").toLowerCase(Locale.ROOT);
+        String[] words = text.split("[^\\p{L}\\p{N}-]+");
+        var matched = new java.util.LinkedHashSet<String>();
+        for (String term : subjectTokens) {
+            if (termMatchesSnippet(term, text, words)) matched.add(term);
+        }
+        return matched;
+    }
+
+    private static boolean termMatchesSnippet(String term, String lowerText, String[] words) {
+        if (lowerText.contains(term)) return true;
+        if (containsHangul(term)) {
+            for (String variant : romanizedSubjectVariants(term)) {
+                if (lowerText.contains(variant)) return true;
+            }
+            for (String word : words) {
+                if (word.length() >= 3
+                        && com.example.lms.service.rag.guard.EvidenceGate.matchesHangulLatinTransliteration(term, word)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLowTrustSnippet(String snippet) {
+        String url = lightSourceUrl(snippet);
+        return url != null && isLowTrustUrl(url.toLowerCase(Locale.ROOT));
+    }
+
+    private static String codexControl() {
+        return Objects.toString(TraceStore.get("web.codex.control"), "auto").trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean requestsCodexLive(String control) {
+        return "live".equals(control) || "only".equals(control);
+    }
+
+    private static String effectiveCodexQuery(String query, GuardContext guard) {
+        String original = guard == null ? null : guard.getUserQuery();
+        return StringUtils.hasText(original) && QueryTypeHeuristics.unqualifiedDefinitionName(original) != null
+                ? original : query;
+    }
+
+    private static Stream<Map<?, ?>> legacyProviderReceipts() {
+        return Stream.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.exa.runs")
+                .map(TraceStore::get)
+                .flatMap(value -> value instanceof List<?> rows ? rows.stream() : Stream.empty())
+                .filter(row -> row instanceof Map<?, ?>)
+                .map(row -> (Map<?, ?>) row);
+    }
+
+    private static String legacyWebState(BoundedSearchResult baseline, List<LightSearchResult> runs,
+            Set<Map<?, ?>> previousReceipts) {
+        Object executionId = TraceStore.get("searchExecutionId");
+        var receiptOutcomes = legacyProviderReceipts().filter(row -> !previousReceipts.contains(row))
+                .filter(row -> executionId == null || row.get("searchExecutionId") == null
+                        || executionId.equals(row.get("searchExecutionId")))
+                .flatMap(row -> Stream.of(row.get("httpStatus"), row.get("outcome"),
+                        row.get("failureClass"), row.get("failureReason")));
+        var failures = Stream.concat(receiptOutcomes, runs.stream().map(LightSearchResult::outcome))
+                .map(HybridWebSearchProvider::legacyProviderFailure).filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        if (failures.contains("EXECUTION_FAILED")) return "EXECUTION_FAILED";
+        if (failures.contains("BUDGET_EXHAUSTED") && baseline.snippets().isEmpty()) {
+            TraceStore.put("chat.subsystem.legacyReason", "BUDGET_EXHAUSTED");
+            return "BUDGET_EXHAUSTED";
+        }
+        if (failures.contains("BUDGET_CUTOFF") && baseline.snippets().isEmpty()) {
+            TraceStore.put("chat.subsystem.legacyReason", "TIMEOUT_OR_BUDGET");
+            return "EXECUTION_FAILED";
+        }
+        if (failures.contains("AUTH_OR_QUOTA_LIMITED")) return "AUTH_OR_QUOTA_LIMITED";
+        if (baseline.snippets().isEmpty() && failures.contains("CANCELLED")) return "SKIPPED_BY_POLICY";
+        if (baseline.snippets().isEmpty() && runs.isEmpty()) {
+            if ("budget_exhausted".equals(TraceStore.get("chat.search.light.reason"))) {
+                TraceStore.put("chat.subsystem.legacyReason", "BUDGET_EXHAUSTED");
+                return "BUDGET_EXHAUSTED";
+            }
+            return "EXECUTION_FAILED";
+        }
+        boolean requestLegacyEvidence = TraceStore.get("web.legacy.sourceUrls") instanceof Set<?> urls && !urls.isEmpty();
+        if (baseline.snippets().isEmpty()) return requestLegacyEvidence ? "VERIFIED_OK" : "EXECUTED_NO_EVIDENCE";
+        return "VERIFIED_OK";
+    }
+
+    private static String legacyProviderFailure(Object outcome) {
+        String reason = Objects.toString(outcome, "").toUpperCase(Locale.ROOT);
+        if (reason.matches("5[0-9]{2}")) return "EXECUTION_FAILED";
+        return switch (reason) {
+            case "401", "403", "429", "HTTP_429", "RATE_LIMIT_LOCAL", "RATE_LIMIT", "AUTH_OR_CONFIG" ->
+                    "AUTH_OR_QUOTA_LIMITED";
+            case "BUDGET_EXHAUSTED" -> "BUDGET_EXHAUSTED";
+            case "TIMEOUT_OR_BUDGET" -> "BUDGET_CUTOFF";
+            case "CLIENT_CANCELLED", "CANCELLED", "CANCELLED_NEUTRAL" -> "CANCELLED";
+            case "408", "TIMEOUT", "PROVIDER_ERROR", "HTTP_503",
+                    "BREAKER_OR_COOLDOWN", "COOLDOWN", "PARSE_ERROR" ->
+                    "EXECUTION_FAILED";
+            default -> null;
+        };
+    }
+
+    private static void recordCodexAttempt(CodexWebSearchService.Attempt attempt, List<String> nativeSnippets,
+            int contributionCount, String legacyState) {
+        String outcome = codexOutcome(attempt, nativeSnippets);
+        boolean searchObserved = attempt.result().completedCount() > 0;
+        String codexState = searchObserved && "ok".equals(outcome) && !nativeSnippets.isEmpty()
+                ? "VERIFIED_OK" : switch (outcome) {
+                    case "auth_unavailable", "usage_limit" -> "AUTH_OR_QUOTA_LIMITED";
+                    case "busy" -> "PROVIDER_BUSY";
+                    case "budget_exhausted" -> "BUDGET_EXHAUSTED";
+                    case "cancelled", "client_cancelled" -> "SKIPPED_BY_POLICY";
+                    case "ok", "no_evidence", "no_relevant_evidence", "no_search_event" -> "EXECUTED_NO_EVIDENCE";
+                    default -> "EXECUTION_FAILED";
+                };
+        TraceStore.put("chat.subsystem.codexWebState", codexState);
+        TraceStore.put("web.codex.invoked", true);
+        TraceStore.put("web.codex.mode", attempt.mode().name().toLowerCase(Locale.ROOT));
+        if (!nativeSnippets.isEmpty() && Set.of("EXECUTION_FAILED", "AUTH_OR_QUOTA_LIMITED",
+                "EXECUTED_NO_EVIDENCE").contains(legacyState)) {
+            TraceStore.put("web.codex.rescuedLegacyFailure", true);
+        }
+        attempt.trace(outcome, nativeSnippets.size(), contributionCount);
+        TraceStore.put("web.codex.afterFilterCount", (long) nativeSnippets.size());
+        TraceStore.put("web.codex.contributedCount", (long) contributionCount);
+    }
+
+    static List<String> distinctCodexAdditions(List<String> baseline, List<String> candidates, int limit) {
+        var seen = new java.util.HashSet<String>();
+        baseline.forEach(snippet -> seen.add(lightSourceKey(snippet)));
+        return candidates.stream().filter(snippet -> seen.add(lightSourceKey(snippet)))
+                .limit(Math.max(0, limit - baseline.size())).toList();
+    }
+
+    private static String lightSourceKey(String snippet) {
+        String url = lightSourceUrl(snippet);
+        return url == null ? SafeRedactor.hashValue(snippet) : com.example.lms.service.rag.fusion.UrlCanonicalKey.of(url);
+    }
+
+    private static String lightSourceUrl(String snippet) {
+        String url = com.example.lms.util.HtmlTextUtil.extractSearchSourceUrl(snippet);
+        if (url == null) url = com.example.lms.util.HtmlTextUtil.extractFirstHref(snippet);
+        if (url == null) {
+            var matcher = PUBLIC_EVIDENCE_URL.matcher(snippet);
+            if (matcher.find()) url = matcher.group();
+        }
+        return url;
+    }
+
+    private static List<String> matchingCodexSnippets(String query, GuardContext guard, CodexWebSearchService.Attempt attempt) {
+        var result = attempt.result();
+        if (result.completedCount() == 0 || !"ok".equals(result.outcome())) return List.of();
+        var recommendation = lightRecommendation(query, guard);
+        List<String> matches = matchingLightSnippets(result.snippets(), recommendation, query);
+        if (!matches.isEmpty()) {
+            List<String> trusted = matches.stream().filter(s -> !isLowTrustSnippet(s)).toList();
+            return trusted.isEmpty() ? matches : trusted;
+        }
+        if (recommendation != null) return matches;
+        var terms = new java.util.LinkedHashSet<>(CodexResearchTask.subjectTerms(query));
+        terms.removeAll(KOREAN_SEARCH_REQUEST_WORDS);
+        if (!terms.isEmpty()) {
+            List<String> byTerms = result.snippets().stream().filter(Objects::nonNull).distinct().filter(snippet -> {
+                String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ").toLowerCase(Locale.ROOT);
+                String[] words = text.split("[^\\p{L}\\p{N}-]+");
+                return terms.stream().anyMatch(term -> termMatchesSnippet(term, text, words));
+            }).toList();
+            if (!byTerms.isEmpty()) {
+                List<String> trusted = byTerms.stream().filter(s -> !isLowTrustSnippet(s)).toList();
+                if (!trusted.isEmpty()) return trusted;
+                return byTerms;
+            }
+        }
+        String unqualified = QueryTypeHeuristics.unqualifiedDefinitionName(query);
+        if (unqualified != null && containsHangul(unqualified)) {
+            var variants = romanizedSubjectVariants(unqualified);
+            if (!variants.isEmpty()) {
+                List<String> byVariant = result.snippets().stream()
+                        .filter(Objects::nonNull)
+                        .filter(s -> !isLowTrustSnippet(s))
+                        .filter(s -> RagEvidenceAttributionService.sanitizePublicUrl(lightSourceUrl(s)) != null)
+                        .filter(s -> {
+                            String text = PUBLIC_EVIDENCE_URL.matcher(s).replaceAll(" ").toLowerCase(Locale.ROOT);
+                            String[] words = text.split("[^\\p{L}\\p{N}-]+");
+                            if (variants.stream().anyMatch(text::contains)) return true;
+                            for (String word : words) {
+                                if (word.length() >= 3
+                                        && com.example.lms.service.rag.guard.EvidenceGate
+                                                .matchesHangulLatinTransliteration(unqualified, word)) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        })
+                        .toList();
+                if (!byVariant.isEmpty()) return byVariant;
+            }
+        }
+        if (attempt.researchTaskHash() != null) {
+            List<String> taskScoped = result.snippets().stream()
+                    .filter(Objects::nonNull)
+                    .filter(snippet -> !isLowTrustSnippet(snippet))
+                    .filter(snippet -> RagEvidenceAttributionService.sanitizePublicUrl(lightSourceUrl(snippet)) != null)
+                    .distinct()
+                    .toList();
+            if (!taskScoped.isEmpty()) return taskScoped;
+        }
+        return List.of();
+    }
+
+    public static java.util.Set<String> romanizedSubjectVariants(String hangulSubject) {
+        if (hangulSubject == null || hangulSubject.isBlank()) return Set.of();
+        final String[] initials = {"g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"};
+        final String[] medials = {"a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"};
+        final String[] finals = {"", "k", "k", "ks", "n", "nj", "nh", "t", "l", "lk", "lm", "lb", "ls", "lt", "lp", "lh", "m", "p", "ps", "t", "t", "ng", "t", "t", "k", "t", "p", "h"};
+        StringBuilder rom = new StringBuilder();
+        StringBuilder trimmedEu = new StringBuilder();
+        int prevFin = -1;
+        for (int i = 0; i < hangulSubject.length(); i++) {
+            char ch = hangulSubject.charAt(i);
+            if (ch >= 0xAC00 && ch <= 0xD7A3) {
+                int idx = ch - 0xAC00;
+                int ini = idx / (21 * 28);
+                int med = (idx % (21 * 28)) / 28;
+                int fin = idx % 28;
+                // In Korean phonetics, ㄹ coda followed by ㄹ onset geminates as 'll' (not 'lr').
+                String onset = (prevFin == 8 && ini == 5) ? "l" : initials[ini];
+                String vowel = medials[med];
+                String coda = finals[fin];
+                rom.append(onset).append(vowel).append(coda);
+                String compactVowel = med == 18 ? "" : vowel;
+                if (med == 0 && fin == 0 && i + 1 < hangulSubject.length()) {
+                    int next = hangulSubject.charAt(i + 1) - 0xAC00;
+                    if (next >= 0 && next < 11_172 && next / (21 * 28) == 11 && (next % (21 * 28)) / 28 == 20) {
+                        compactVowel = "";
+                    }
+                }
+                trimmedEu.append(onset).append(compactVowel).append(coda);
+                prevFin = fin;
+            } else if (Character.isLetterOrDigit(ch)) {
+                char lower = Character.toLowerCase(ch);
+                rom.append(lower);
+                trimmedEu.append(lower);
+                prevFin = -1;
+            }
+        }
+        String base = rom.toString();
+        if (base.length() < 3) return Set.of();
+        var seeds = new java.util.LinkedHashSet<String>();
+        seeds.add(base);
+        if (trimmedEu.length() >= 3) seeds.add(trimmedEu.toString());
+        var variants = new java.util.LinkedHashSet<String>();
+        for (String seed : seeds) {
+            addRomanizedAlternations(variants, seed);
+            String kToC = seed.replace('k', 'c');
+            if (!kToC.equals(seed)) addRomanizedAlternations(variants, kToC);
+            String ksToX = seed.replace("ks", "x");
+            if (!ksToX.equals(seed)) {
+                addRomanizedAlternations(variants, ksToX);
+                addRomanizedAlternations(variants, ksToX.replace('k', 'c'));
+            }
+            if (variants.size() >= 24) break;
+        }
+        return variants.stream().filter(v -> v.length() >= 3).limit(24)
+                .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
+    }
+
+    private static void addRomanizedAlternations(Set<String> variants, String seed) {
+        if (variants.size() >= 24 || seed.length() < 3) return;
+        variants.add(seed);
+        String loanword = seed.replace('b', 'v').replace('p', 'f');
+        variants.add(loanword);
+        if (loanword.endsWith("i") && loanword.length() >= 3) variants.add(loanword.substring(0, loanword.length() - 1) + "y");
+        if (loanword.endsWith("v")) variants.add(loanword + "e");
+        if (loanword.contains("e")) {
+            variants.add(loanword.replace("e", "ea"));
+            if (loanword.endsWith("i")) variants.add(loanword.substring(0, loanword.length() - 1).replace("e", "ea") + "y");
+        }
+        if (seed.contains("ae")) variants.add(seed.replace("ae", "a"));
+    }
+
+    private static String codexOutcome(CodexWebSearchService.Attempt attempt, List<String> matching) {
+        if (!"ok".equals(attempt.result().outcome())) return attempt.result().outcome();
+        return matching.isEmpty() ? "no_relevant_evidence" : "ok";
+    }
+
+    private BoundedSearchResult searchPublicLight(String query, int topK, GuardContext guard,
+            List<com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource> namedDocuments,
+            List<LightSearchResult> runs) {
+        long allowanceMs = capRequestWait(1_500L);
+        if (allowanceMs == 0) {
+            TraceStore.put("chat.search.light.reason", searchStopReason());
+            return finishBounded(List.of(), 0, 0, searchStopReason());
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(allowanceMs);
+        // Match the workflow's upper bound for admitted citation floors.
+        int limit = Math.max(1, Math.min(10, topK));
+        Integer callerMinimum = guard == null ? null : guard.getMinCitations();
+        int requestedFloor = topK > 3 ? limit : 1;
+        if (callerMinimum != null && callerMinimum > 0) requestedFloor = callerMinimum;
+        int citationFloor = Math.min(limit, requestedFloor);
+        var recommendation = lightRecommendation(query, guard);
+        boolean lite = liteSearchRequested();
+        String route = dynamicSearchRoute();
+        boolean deep = "GRAPH_RAG".equals(route) || "HYBRID_AGENTIC_RAG".equals(route)
+                || "DEEP".equals(route) || "HYBRID".equals(route)
+                || (!lite && "DEEP".equals(TraceStore.get("chat.search.autoDecision.depth")));
+        boolean naverFirst = Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))
+                || Boolean.TRUE.equals(TraceStore.get("web.publicLight"))
+                ? preferNaverForPublicQuery(query) : !isBravePrimary();
+        List<String> order = naverFirst
+                ? List.of("NAVER", "BRAVE", "EXA") : List.of("BRAVE", "NAVER", "EXA");
+        TraceStore.put("webSearch.providerPreference", order.get(0).toLowerCase(Locale.ROOT) + "-first");
+        var ranked = new ArrayList<List<Map<String, Object>>>(order.size());
+        var namedRanked = new ArrayList<List<Map<String, Object>>>(order.size());
+        var coveredDocuments = new java.util.HashSet<String>();
+        var distinctLocators = new java.util.HashSet<String>();
+        boolean namedLookup = !namedDocuments.isEmpty();
+        var uniqueSnippets = new ArrayList<String>();
+        var uniqueBackgroundSnippets = new ArrayList<String>();
+        boolean singlePrimaryRequested = namedDocuments.size() == 1;
+        int primaryDeduplicatedSnippets = 0;
+        int primaryCitableCoverage = 0;
+        int candidates = 0;
+        for (int i = 0; i < order.size() && remainingMs(deadline) > 0; i++) {
+            String provider = order.get(i);
+            long attemptDeadline = publicLightAttemptDeadline(query, deadline, i, provider);
+            LightSearchResult run;
+            try {
+                var job = submitSearchAttempt(() -> lightSearch(provider, query, limit, attemptDeadline));
+                run = awaitLightSearch(provider, job, attemptDeadline);
+            } catch (RejectedExecutionException rejected) {
+                TraceStore.put("chat.search.light.reason", "executor_saturated");
+                runs.add(LightSearchResult.skipped(provider, "PROVIDER_ERROR"));
+                break;
+            }
+            runs.add(run);
+            candidates += run.snippets().size();
+            var byLocator = new LinkedHashMap<String, Map<String, Object>>();
+            var namedByLocator = new LinkedHashMap<String, Map<String, Object>>();
+            if (namedLookup) {
+                for (String snippet : run.snippets()) {
+                    String publicUrl = RagEvidenceAttributionService.sanitizePublicUrl(lightDeclaredSourceUrl(snippet));
+                    String officialKey = lightNamedDocumentKey(publicUrl, namedDocuments);
+                    if (officialKey != null) namedByLocator.putIfAbsent(officialKey, Map.of("id", officialKey, "snippet", snippet));
+                }
+            }
+            for (String snippet : matchingLightSnippets(run.snippets(), recommendation, query)) {
+                String url = namedLookup ? lightDeclaredSourceUrl(snippet) : lightSourceUrl(snippet);
+                String publicUrl = RagEvidenceAttributionService.sanitizePublicUrl(url);
+                if (namedLookup && (url == null || lightNamedDocumentKey(publicUrl, namedDocuments) != null)) continue;
+                String key = publicUrl == null ? SafeRedactor.hashValue(snippet)
+                        : com.example.lms.service.rag.fusion.UrlCanonicalKey.of(publicUrl);
+                if (lite && !addDistinctSnippet(publicUrl == null ? uniqueBackgroundSnippets : uniqueSnippets, snippet)) {
+                    continue;
+                }
+                if (key.startsWith("url:")) distinctLocators.add(key);
+                byLocator.putIfAbsent(key, Map.of("id", key, "snippet", snippet));
+            }
+            if (!byLocator.isEmpty()) ranked.add(List.copyOf(byLocator.values()));
+            if (!namedByLocator.isEmpty()) {
+                namedRanked.add(List.copyOf(namedByLocator.values()));
+                coveredDocuments.addAll(namedByLocator.keySet());
+            }
+            if (i == 0) {
+                primaryDeduplicatedSnippets = uniqueSnippets.size() + uniqueBackgroundSnippets.size();
+                primaryCitableCoverage = distinctLocators.size() + coveredDocuments.size();
+            }
+            boolean citationFloorMet = distinctLocators.size() + coveredDocuments.size() >= citationFloor;
+            if (namedDocuments.size() > 1) {
+                if (coveredDocuments.size() == namedDocuments.size() && citationFloorMet) break;
+            } else if (singlePrimaryRequested) {
+                if ((!coveredDocuments.isEmpty() && citationFloorMet)
+                        || Set.of("AUTH_OR_CONFIG", "RATE_LIMIT", "CLIENT_CANCELLED").contains(run.outcome())) {
+                    break;
+                }
+            } else if (citationFloorMet && ((!deep && !distinctLocators.isEmpty()) || (deep && ranked.size() >= 2
+                    && distinctLocators.size() >= Math.min(2, limit)))) {
+                if (lite && !healthyLightOutcome(run.outcome())) continue;
+                if (lite && i == 0 && !lightPrimarySufficient(provider, primaryDeduplicatedSnippets,
+                        primaryCitableCoverage, citationFloor)) continue;
+                if (i == 0) TraceStore.put("rag.dynamic.duplicateSearchSuppressed", true);
+                break;
+            }
+        }
+        var fused = new ArrayList<>(com.example.lms.service.rag.fusion.RrfFusion.fuse(namedRanked, topK));
+        if (!namedDocuments.isEmpty()) {
+            TraceStore.putInternal("chat.search.light.primaryDiscovered", coveredDocuments.size());
+            TraceStore.putInternal("chat.search.light.primarySelected", fused.size());
+            TraceStore.putInternal("chat.search.light.providerSlots", runs.size());
+        }
+        if (topK <= 0 || fused.size() < topK) {
+            int room = topK - fused.size();
+            var matches = com.example.lms.service.rag.fusion.RrfFusion.fuse(ranked, citationFloor > 1 ? 0 : room);
+            if (citationFloor > 1) {
+                // Keep citable URLs ahead of background context when a citation floor applies.
+                matches = matches.stream()
+                        .sorted(java.util.Comparator.comparing(hit -> !hit.get("id").toString().startsWith("url:")))
+                        .limit(room).toList();
+            }
+            fused.addAll(matches);
+        }
+        List<String> merged = fused.stream().map(hit -> (String) hit.get("snippet")).toList();
+        TraceStore.put("chat.search.light.candidates", candidates);
+        TraceStore.put("chat.search.light.results", merged.size());
+        if (!merged.isEmpty()) return finishBounded(merged, 1, 0, "initial-hit");
+
+        List<String> researched = researchLightSubject(query, limit, recommendation, runs);
+        return finishBounded(researched, researched.isEmpty() ? 1 : 2, 0,
+                researched.isEmpty() ? "light-no-admissible-results" : "research-hit");
+    }
+
+    private static List<com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource> lightNamedDocuments(
+            String query, int topK, GuardContext guard, long nativeDeadline) {
+        if (topK < 1 || nativeDeadline != 0L || "DEEP".equals(TraceStore.get("chat.search.autoDecision.depth"))) {
+            return List.of();
+        }
+        String original = guard == null ? null : guard.getUserQuery();
+        String question = StringUtils.hasText(original) ? original : query;
+        if (topK >= 2) {
+            var pair = com.example.lms.util.QueryTypeHeuristics.javaOfficialJepPair(question);
+            if (!pair.isEmpty()) return pair;
+        }
+        if (guard == null || !guard.isOfficialOnly() || guard.isSensitiveTopic()
+                || question.matches("(?isu).*(?:\\bsite:|(?<!\\S)-\\S|\\b(?:exclude|except|without|not)\\b|제외|말고).*")) {
+            return List.of();
+        }
+        var exact = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question);
+        return exact != null && exact.equals(com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query))
+                ? List.of(exact) : List.of();
+    }
+
+    private static String lightDeclaredSourceUrl(String snippet) {
+        if (snippet == null || snippet.isBlank()) return null;
+        return snippet.stripLeading().startsWith("- <a href=\"")
+                ? com.example.lms.util.HtmlTextUtil.extractFirstHref(snippet)
+                : com.example.lms.util.HtmlTextUtil.extractSearchSourceUrl(snippet);
+    }
+
+    private static String dynamicSearchRoute() {
+        Object route = TraceStore.get("rag.dynamic.route");
+        return route == null ? "" : String.valueOf(route).strip().toUpperCase(Locale.ROOT);
+    }
+
+    private static boolean liteSearchRequested() {
+        String route = dynamicSearchRoute();
+        return "LITE_RAG".equals(route) || "LIGHT".equals(route);
+    }
+
+    private static boolean codexResearchRoute() {
+        String route = dynamicSearchRoute();
+        return "WEB_SEARCH_RAG".equals(route) || "HYBRID_AGENTIC_RAG".equals(route);
+    }
+
+    private static boolean publicLightSearchRequested() {
+        return liteSearchRequested() || Boolean.TRUE.equals(TraceStore.get("web.publicLight"))
+                || (codexResearchRoute() || volatileWebSearch())
+                        && com.example.lms.service.chat.ChatRunExecutionContext.current() != null
+                        && com.example.lms.service.chat.ChatRunExecutionContext.current().codexSearchAllowed();
+    }
+
+    private static boolean volatileWebSearch() {
+        return Boolean.TRUE.equals(TraceStore.get("search.freshness.volatile"));
+    }
+
+    private static boolean healthyLightOutcome(String outcome) {
+        return "NONE".equals(outcome) || "CACHE_HIT".equals(outcome) || "OK".equals(outcome);
+    }
+
+    private boolean lightPrimarySufficient(String provider, int deduplicatedSnippets, int citableCoverage,
+            int citationFloor) {
+        int requiredSnippets = Math.max(1, citationFloor);
+        if ("BRAVE".equals(provider) && !skipNaverIfBraveSufficient) return false;
+        if ("NAVER".equals(provider) && skipBraveIfNaverMinResults > 0) {
+            requiredSnippets = Math.max(requiredSnippets, skipBraveIfNaverMinResults);
+        }
+        return citableCoverage >= Math.max(1, citationFloor) && deduplicatedSnippets >= requiredSnippets;
+    }
+
+    static boolean addDistinctSnippet(List<String> accepted, String snippet) {
+        if (snippet == null || snippet.isBlank()) return false;
+        String source = lightSourceKey(snippet);
+        Set<String> words = snippetWords(snippet);
+        for (String existing : accepted) {
+            Set<String> other = snippetWords(existing);
+            if (source.equals(lightSourceKey(existing)) || similarSnippetWords(words, other)) {
+                TraceStore.inc("rag.dynamic.dedupedCount");
+                return false;
+            }
+        }
+        accepted.add(snippet);
+        return true;
+    }
+
+    private static Set<String> snippetWords(String snippet) {
+        String withoutUrl = PUBLIC_EVIDENCE_URL.matcher(
+                com.example.lms.util.HtmlTextUtil.stripAndCollapse(snippet)).replaceAll(" ");
+        return java.util.Arrays.stream(withoutUrl.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+"))
+                .filter(word -> word.length() >= 2).limit(180)
+                .collect(java.util.stream.Collectors.toSet());
+    }
+
+    private static boolean similarSnippetWords(Set<String> first, Set<String> second) {
+        if (first.size() < 8 || second.size() < 8) return first.size() >= 3 && first.equals(second);
+        long shared = first.stream().filter(second::contains).count();
+        return shared * 100 >= 88L * (first.size() + second.size() - shared)
+                && first.stream().filter(HybridWebSearchProvider::meaningSensitiveWord)
+                        .allMatch(second::contains)
+                && second.stream().filter(HybridWebSearchProvider::meaningSensitiveWord)
+                        .allMatch(first::contains);
+    }
+
+    private static boolean meaningSensitiveWord(String token) {
+        return token.chars().anyMatch(Character::isDigit)
+                || Set.of("no", "not", "never", "without", "없다", "아니다", "불가").contains(token);
+    }
+
+    private static String lightNamedDocumentKey(String url,
+            List<com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource> documents) {
+        return documents.stream().filter(document -> document.matches(url))
+                .map(document -> "url:https://" + document.host() + document.path()).findFirst().orElse(null);
+    }
+
+    private long publicLightAttemptDeadline(String query, long deadline, int position, String provider) {
+        long remaining = remainingMs(deadline);
+        boolean exaReady = position < 2 && remaining >= 650L
+                && exaWebSearchService != null && exaWebSearchService.canStartLiteSearch(query);
+        if (position == 0) {
+            // A cold Brave request can still return before the shared deadline.
+            // Keep 400ms for the alternate when Exa cannot use the remaining time.
+            long waitMs = "BRAVE".equals(provider) && !exaReady && remaining >= 1_200L
+                    ? Math.min(1_100L, remaining - 400L) : 800L;
+            return Math.min(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs));
+        }
+        // Retain viable time for both legs, within the existing public search deadline.
+        if (position == 1 && exaReady) {
+            long reserve = Math.max(350L, Math.min(remaining - 300L, exaWebSearchService.liteWaitMs()));
+            return deadline - TimeUnit.MILLISECONDS.toNanos(reserve);
+        }
+        return deadline;
+    }
+
+    private static com.example.lms.util.QueryTypeHeuristics.RecommendationQuestion lightRecommendation(
+            String query, GuardContext guard) {
+        var explicit = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(
+                guard == null ? null : guard.getUserQuery());
+        return explicit != null || !Boolean.TRUE.equals(TraceStore.get("web.publicLight.confirmedSubject"))
+                ? explicit : com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(query);
+    }
+
+    private static List<String> matchingLightSnippets(List<String> snippets,
+            com.example.lms.util.QueryTypeHeuristics.RecommendationQuestion recommendation, String query) {
+        return recommendation == null ? matchingPublicEvidence(query, snippets).toList() : snippets.stream()
+                .filter(java.util.Objects::nonNull)
+                .filter(snippet -> recommendation.subject().isMentionedIn(
+                        com.example.lms.util.HtmlTextUtil.extractSearchSourceTitle(snippet)))
+                .toList();
+    }
+
+    private List<String> researchLightSubject(String query, int limit,
+            com.example.lms.util.QueryTypeHeuristics.RecommendationQuestion recommendation,
+            List<LightSearchResult> runs) {
+        if (recommendation == null) return List.of();
+        String alternate = recommendation.subject().searchTerms();
+        var healthy = runs.stream().filter(run -> java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO").contains(run.outcome()))
+                .findFirst().orElse(null);
+        long allowanceMs = capRequestWait(600L);
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.current();
+        if (healthy == null || allowanceMs < 150L || alternate.equalsIgnoreCase(query)
+                || !com.example.lms.search.SearchQueryConstraints.preserves(query, alternate)
+                || com.example.lms.service.guard.PIISanitizer.containsPrivateData(alternate)
+                || (budget != null && (!budget.allowExpansion("evidence-gap") || !budget.tryQuery(alternate)))) {
+            TraceStore.put("chat.search.light.reason", "subject_recovery_unavailable");
+            return List.of();
+        }
+        TraceStore.put("chat.search.light.reason", "subject_evidence_gap");
+        reportPublicSearchExpansion();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(allowanceMs);
+        try {
+            var job = submitSearchAttempt(() -> lightSearch(healthy.provider(), alternate, limit, deadline));
+            var run = awaitLightSearch(healthy.provider(), job, deadline);
+            runs.add(run);
+            return matchingLightSnippets(run.snippets(), recommendation, alternate);
+        } catch (RejectedExecutionException rejected) {
+            TraceStore.put("chat.search.light.reason", "executor_saturated");
+            runs.add(LightSearchResult.skipped(healthy.provider(), "PROVIDER_ERROR"));
+            return List.of();
+        }
+    }
+
+    private static LightSearchResult awaitLightSearch(String provider, Future<LightSearchResult> future, long deadline) {
+        try {
+            return future.get(remainingMs(deadline), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            future.cancel(false);
+            return LightSearchResult.skipped(provider, "CLIENT_CANCELLED");
+        } catch (ExecutionException failed) {
+            return LightSearchResult.skipped(provider, "PROVIDER_ERROR");
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            return LightSearchResult.skipped(provider, "CLIENT_CANCELLED");
+        } catch (TimeoutException exhausted) {
+            future.cancel(false);
+            return LightSearchResult.skipped(provider, "TIMEOUT_OR_BUDGET");
+        }
+    }
+
+    private LightSearchResult lightSearch(String provider, String query, int limit, long deadline) {
+        long remaining = capRequestWait(remainingMs(deadline));
+        if (remaining == 0 || !canStartSearchAttempt()) return LightSearchResult.skipped(provider, searchStopReason());
+        if ("NAVER".equals(provider)) {
+            if (naverService == null || !naverService.isEnabled()) return LightSearchResult.skipped(provider, "AUTH_OR_CONFIG");
+            if (nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_NAVER))
+                return LightSearchResult.skipped(provider, "BREAKER_OR_COOLDOWN");
+            var result = searchNaverWithFreshness(query, limit, java.time.Duration.ofMillis(remaining));
+            return result == null || result.trace() == null ? LightSearchResult.skipped(provider, "UNKNOWN")
+                    : new LightSearchResult(provider, result.snippets(), result.trace().outcomeClass);
+        }
+        if ("BRAVE".equals(provider)) {
+            if (braveService == null || !braveService.isEnabled()) return LightSearchResult.skipped(provider, "AUTH_OR_CONFIG");
+            if (searchFallbackChain != null && searchFallbackChain.braveLimitActive())
+                return LightSearchResult.skipped(provider, "RATE_LIMIT");
+            var result = searchBraveWithinBudget(query, limit, remaining);
+            return result == null ? LightSearchResult.skipped(provider, "UNKNOWN")
+                    : new LightSearchResult(provider, result.snippets(), braveOutcome(result));
+        }
+        if (exaWebSearchService == null) return LightSearchResult.skipped(provider, "AUTH_OR_CONFIG");
+        long start = System.nanoTime();
+        long startEpochMs = System.currentTimeMillis();
+        var result = exaWebSearchService.search(query, limit, false, remaining);
+        var context = TraceStore.context();
+        var row = new LinkedHashMap<String, Object>(TraceStore.searchCorrelation(context));
+        if (context.get("requestId") instanceof String requestId && !requestId.isBlank()) row.put("requestId", requestId);
+        row.put("provider", "exa");
+        row.put("providerAttemptId", SafeRedactor.hashValue(java.util.UUID.randomUUID().toString()));
+        row.put("startedAtEpochMs", startEpochMs);
+        row.put("finishedAtEpochMs", System.currentTimeMillis());
+        row.put("queryHash", SafeRedactor.hashValue(query));
+        row.put("queryLen", query.length());
+        row.put("resultCount", result.returnedCount());
+        row.put("latencyMs", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        row.put("cacheHit", result.cacheHit());
+        row.put("clientAttemptObserved", result.attempted());
+        row.put("providerReceiptObserved", result.httpStatus() != 0);
+        row.put("httpStatus", result.httpStatus());
+        row.put("outcome", result.outcome());
+        row.put("failureClass", result.outcome());
+        var attempt = new LinkedHashMap<String, Object>(row);
+        attempt.put("outcome", exaAttemptOutcome(result));
+        String failureReason = exaFailureReason(result);
+        if (failureReason != null) attempt.put("failureReason", failureReason);
+        attempt.put("returnedCount", result.returnedCount());
+        attempt.put("afterFilterCount", result.snippets().size());
+        TraceStore.append("web.exa.attempt.runs", attempt);
+        TraceStore.append("web.exa.runs", row);
+        return new LightSearchResult(provider, result.snippets(), result.outcome());
+    }
+
+    private static String exaAttemptOutcome(ExaWebSearchService.SearchResult result) {
+        if (result.cacheHit()) return "CACHE_HIT";
+        if (!result.attempted()) return "SKIPPED";
+        return switch (result.outcome()) {
+            case "NONE" -> "OK";
+            case "TRUE_ZERO", "FILTER_ZERO" -> result.outcome();
+            default -> "FAIL_SOFT";
+        };
+    }
+
+    private static String exaFailureReason(ExaWebSearchService.SearchResult result) {
+        if (result.cacheHit()) return null;
+        return switch (result.outcome()) {
+            case "NONE", "TRUE_ZERO", "FILTER_ZERO" -> null;
+            default -> result.outcome();
+        };
+    }
+
+    private record LightSearchResult(String provider, List<String> snippets, String outcome) {
+        private LightSearchResult {
+            snippets = snippets == null ? List.of() : snippets;
+            outcome = outcome == null ? "UNKNOWN" : outcome;
+        }
+
+        static LightSearchResult skipped(String provider, String reason) {
+            return new LightSearchResult(provider, List.of(), reason);
+        }
+    }
+
     private BoundedSearchResult searchBoundedFallback(String originalQuery, int topK) {
         if (!canStartSearchAttempt()) {
             return finishBounded(Collections.emptyList(), 0, 0, searchStopReason());
         }
         boolean singleCycle = Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"));
+        boolean adaptivePublic = !singleCycle && Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"));
         if (!singleCycle && GrokPromotionDiscovery.matches(originalQuery)) {
             return searchBoundedPromotion(originalQuery, topK);
         }
         SearchCycle initialCycle = new SearchCycle();
-        List<String> initial = singleCycle ? searchNaverFirst(originalQuery, topK, initialCycle)
-                : searchBraveFirst(originalQuery, topK, initialCycle);
+        boolean naverFirst = adaptivePublic && preferNaverForPublicQuery(originalQuery);
+        if (adaptivePublic) {
+            TraceStore.put("webSearch.providerPreference", naverFirst ? "naver-first" : "brave-first");
+        }
+        List<String> initial = singleCycle || naverFirst
+                ? searchNaverFirst(originalQuery, topK, initialCycle, adaptivePublic)
+                : searchBraveFirst(originalQuery, topK, initialCycle, searchFallbackChain != null);
         if (initial != null && !initial.isEmpty()) {
             return finishBounded(initial, 1, 0, "initial-hit");
         }
+        String initialReason = initialCycle.reason();
         if (!canStartSearchAttempt()) {
-            return finishBounded(Collections.emptyList(), 1, 0, searchStopReason());
+            String stopReason = searchStopReason();
+            // Exhausted allowance prevents another call; it does not erase a completed provider failure.
+            String terminalReason = "cancelled".equals(stopReason) || "TRUE_ZERO".equals(initialReason)
+                    || "UNKNOWN".equals(initialReason) ? stopReason : initialReason;
+            return finishBounded(Collections.emptyList(), 1, 0, terminalReason);
         }
-        if (singleCycle || !"TRUE_ZERO".equals(initialCycle.reason())) {
-            return finishBounded(Collections.emptyList(), 1, 0, initialCycle.reason());
+        if (adaptivePublic && ("TRUE_ZERO".equals(initialReason) || "FILTER_ZERO".equals(initialReason))) {
+            return searchPublicVariant(originalQuery, topK, initialReason);
+        }
+        if (singleCycle || adaptivePublic || !"TRUE_ZERO".equals(initialReason)) {
+            return finishBounded(Collections.emptyList(), 1, 0, initialReason);
         }
 
         String locallyRewritten = originalQuery;
@@ -443,14 +1459,47 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         if (!preservesResearchQuery(originalQuery, expansion.query())) {
             return finishBounded(Collections.emptyList(), 1, geminiAttempts, "query-constraints-changed");
         }
+        // The Gemini rewrite preserves the original terms: it is a phrasing of the
+        // admitted logical query, not a new budgeted query. Register it as an alias
+        // so the provider call is not starved by query_alias_denied.
+        com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(originalQuery, expansion.query());
         SearchCycle researchCycle = new SearchCycle();
-        List<String> researched = searchBraveFirst(expansion.query(), topK, researchCycle);
+        List<String> researched = searchBraveFirst(expansion.query(), topK, researchCycle, false);
         return finishBounded(
                 researched == null ? Collections.emptyList() : researched,
                 2,
                 geminiAttempts,
                 researched != null && !researched.isEmpty() ? "research-hit"
                         : "TRUE_ZERO".equals(researchCycle.reason()) ? "research-empty" : researchCycle.reason());
+    }
+
+    static boolean preferNaverForPublicQuery(String query) {
+        var guard = GuardContextHolder.get();
+        if (guard != null && guard.isOfficialOnly()
+                && !Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"))) return false;
+        if (query == null || !containsHangul(query)) return false;
+        return !query.matches("(?isu).*(?:최신|현재|오늘|최근|신규|공식|문서|사양|릴리스|패치|발표|교차|"
+                + "latest|current|official|release|documentation|site:).*");
+    }
+
+    private BoundedSearchResult searchPublicVariant(String query, int topK, String initialReason) {
+        long remaining = capRequestWait(Long.MAX_VALUE);
+        var plan = com.example.lms.search.policy.AdaptiveSearchQueryVariants.plan(query, List.of(),
+                new com.example.lms.search.policy.AdaptiveSearchQueryVariants.Options(
+                        com.example.lms.search.policy.AdaptiveSearchQueryVariants.Provider.BRAVE,
+                        true, 2, remaining, remaining, 400, false, true, false));
+        String variant = plan.variants().stream()
+                .filter(candidate -> !query.equalsIgnoreCase(candidate) && preservesResearchQuery(query, candidate))
+                .findFirst().orElse(null);
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.current();
+        if (variant == null || !canStartSearchAttempt()
+                || (budget != null && (!budget.allowExpansion("evidence-gap") || !budget.tryQuery(variant)))) {
+            return finishBounded(List.of(), 1, 0, initialReason);
+        }
+        var cycle = new SearchCycle();
+        cycle.variant = true;
+        var snippets = searchBraveFirst(variant, topK, cycle, searchFallbackChain != null);
+        return finishBounded(snippets, 2, 0, snippets.isEmpty() ? cycle.reason() : "research-hit");
     }
 
     private static boolean preservesResearchQuery(String original, String candidate) {
@@ -461,6 +1510,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private static final class SearchCycle {
+        private boolean variant;
         private boolean trueZero;
         private String failure;
         void observe(String reason) {
@@ -474,6 +1524,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         if (result == null || result.status() == null) return "UNKNOWN";
         Integer status = result.httpStatus();
         if (status != null && (status == 401 || status == 403)) return "AUTH_OR_CONFIG";
+        if (status != null && status == 429) return "RATE_LIMIT";
         if (status != null && (status == 408 || status == 504)) return "TIMEOUT_OR_BUDGET";
         return switch (result.status()) {
             case OK -> result.snippets() == null ? "UNKNOWN" : result.snippets().isEmpty() ? "TRUE_ZERO" : "NONE";
@@ -599,6 +1650,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 SafeRedactor.hash12(extracted),
                 extracted == null ? 0 : extracted.length());
 
+        // Keyword stripping is a phrasing of the same logical query; register it as
+        // an alias so the retry does not consume an extra logical-query slot.
+        com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, extracted);
         List<String> keywordResults;
         if (preferNaver) {
             keywordResults = searchKoreanNaverAndBrave(extracted, topK);
@@ -611,57 +1665,60 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         return HybridSearchResultPolicy.mergeKeywordRetry(primary, keywordResults, topK);
     }
 
-    private List<String> searchBraveFirst(String query, int topK) {
-        return searchBraveFirst(query, topK, null);
+    /**
+     * Whether both web providers must be queried even when the primary already hit.
+     * The conversate single-cycle route keeps its selective-supplement contract and is
+     * never dual. An explicit GuardContext plan override beats the configured default.
+     */
+    private boolean dualProviderRequested() {
+        if (Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"))) {
+            return false;
+        }
+        try {
+            GuardContext gctx = GuardContextHolder.get();
+            if (gctx != null) {
+                for (String key : List.of("alwaysSearchNaverBrave",
+                        "search.web.alwaysSearchNaverBrave", "web.alwaysSearchNaverBrave")) {
+                    if (gctx.getPlanOverride(key) != null) {
+                        return gctx.planBool(key, false);
+                    }
+                }
+                Boolean ownerPolicy = gctx.getAlwaysSearchNaverBrave();
+                if (ownerPolicy != null) {
+                    return ownerPolicy;
+                }
+            }
+        } catch (Exception failure) {
+            traceSuppressed("dualProviderRequested.guard", failure);
+        }
+        return alwaysSearchNaverBrave;
     }
 
-    private List<String> searchBraveFirst(String query, int topK, SearchCycle cycle) {
+    private List<String> searchBraveFirst(String query, int topK) {
+        return searchBraveFirst(query, topK, null, false);
+    }
+
+    private List<String> searchBraveFirst(String query, int topK, SearchCycle cycle, boolean checkBraveLaneLimit) {
         if (!canStartSearchAttempt()) {
             return Collections.emptyList();
         }
+        boolean dual = dualProviderRequested();
+        List<String> bravePrimaryHits = null;
 
+        boolean braveLimited = false;
         boolean braveUsable = false;
         String braveUnavailableReason = "UNKNOWN";
         try {
             boolean braveEnabled = braveService != null && braveService.isEnabled();
-            braveUnavailableReason = braveEnabled ? "BREAKER_OR_COOLDOWN" : "AUTH_OR_CONFIG";
-            braveUsable = braveEnabled
+            braveLimited = checkBraveLaneLimit && searchFallbackChain.braveLimitActive();
+            braveUnavailableReason = braveLimited ? "RATE_LIMIT"
+                    : braveEnabled ? "BREAKER_OR_COOLDOWN" : "AUTH_OR_CONFIG";
+            braveUsable = !braveLimited && braveEnabled
                     && !(nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_BRAVE))
                     && !braveService.isCoolingDown();
         } catch (Exception ignore) {
             braveUnavailableReason = "PROVIDER_ERROR";
             traceSuppressed("braveUsable.direct", ignore);
-        }
-
-        // [KO] Legacy Korean comment was mojibake; behavior is defined by the code below.
-        if (braveUsable) {
-            try {
-                // Use BraveSearchService.search() to benefit from cache/single-flight.
-                if (!canStartSearchAttempt()) return Collections.emptyList();
-                List<String> brave;
-                if (cycle == null) brave = braveService.search(query, topK);
-                else {
-                    brave = braveService.searchCacheOnly(query, topK);
-                    if (brave == null || brave.isEmpty()) {
-                        BraveSearchResult result = braveService.searchWithMeta(query, topK);
-                        cycle.observe(braveOutcome(result));
-                        brave = result == null ? Collections.emptyList() : result.snippets();
-                    }
-                }
-                if (brave != null && !brave.isEmpty()) {
-                    log.info("[Hybrid] Brave primary returned {} snippets", brave.size());
-                    return brave;
-                }
-                log.info("[Hybrid] Brave primary returned empty list. Falling back to Naver.");
-            } catch (Exception e) {
-                if (cycle != null) cycle.observe("PROVIDER_ERROR");
-                traceSuppressed("bravePrimary.search", e);
-                log.warn("[Hybrid] Brave primary failed errorHash={} errorLength={}", SafeRedactor.hashValue(e.getMessage()), e.getMessage() == null ? 0 : e.getMessage().length());
-            }
-        } else {
-            if (cycle != null) cycle.observe(braveUnavailableReason);
-            recordBraveSkipped("breaker_or_cooldown", "direct", 0L);
-            log.warn("[Hybrid] Brave primary skipped (breaker/cooldown). Falling back to Naver.");
         }
 
         boolean naverUsable = false;
@@ -676,30 +1733,109 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             traceSuppressed("naverUsable.directFallback", ignore);
         }
 
+        // [KO] Legacy Korean comment was mojibake; behavior is defined by the code below.
+        long braveBegan = System.nanoTime();
+        int braveRequests = 0, braveResults = 0;
+        String braveFailure = "TIMEOUT_OR_BUDGET";
+        boolean braveCacheHit = false;
+        if (braveUsable) {
+            try {
+                // Use BraveSearchService.search() to benefit from cache/single-flight.
+                if (!canStartSearchAttempt()) return Collections.emptyList();
+                List<String> brave;
+                if (cycle == null) brave = braveService.search(query, topK);
+                else {
+                    brave = braveService.searchCacheOnly(query, topK);
+                    if (brave == null || brave.isEmpty()) {
+                        long allowedMs = capRequestWait(Long.MAX_VALUE);
+                        // Preserve a bounded alternate slice without extending the request/answer deadline.
+                        if (naverUsable) allowedMs -= Math.min(250L, allowedMs / 2L);
+                        braveRequests = allowedMs > 0L ? 1 : 0;
+                        if (braveRequests > 0 && cycle.variant) reportPublicSearchExpansion();
+                        BraveSearchResult result = searchBraveWithinBudget(query, topK, allowedMs);
+                        braveFailure = braveOutcome(result);
+                        cycle.observe(braveFailure);
+                        brave = result == null ? Collections.emptyList() : result.snippets();
+                    } else {
+                        braveCacheHit = true;
+                        braveFailure = "NONE";
+                    }
+                }
+                braveResults = brave == null ? 0 : brave.size();
+                if (brave != null && !brave.isEmpty()) {
+                    log.info("[Hybrid] Brave primary returned {} snippets", brave.size());
+                    if (!dual && (!Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))
+                            || hasSufficientPublicWebCoverage(query, brave, topK))) return brave;
+                    bravePrimaryHits = brave;
+                    try {
+                        if (dual) TraceStore.put("web.hybrid.dualProvider.active", true);
+                    } catch (Exception suppressed) { traceSuppressed("dualProvider.active", suppressed); }
+                } else {
+                    log.info("[Hybrid] Brave primary returned empty list.");
+                }
+            } catch (Exception e) {
+                braveFailure = "PROVIDER_ERROR";
+                if (cycle != null) cycle.observe(braveFailure);
+                traceSuppressed("bravePrimary.search", e);
+                log.warn("[Hybrid] Brave primary failed errorHash={} errorLength={}", SafeRedactor.hashValue(e.getMessage()), e.getMessage() == null ? 0 : e.getMessage().length());
+            } finally {
+                if (cycle != null) recordBoundedProviderAttempt("BRAVE", braveRequests, braveResults,
+                        braveBegan, "none", braveFailure, braveCacheHit);
+            }
+        } else {
+            if (cycle != null) cycle.observe(braveUnavailableReason);
+            if (cycle != null) recordBoundedProviderAttempt("BRAVE", 0, 0, braveBegan,
+                    "none", braveUnavailableReason, false);
+            recordBraveSkipped(braveLimited ? "rate_limit" : "breaker_or_cooldown", "direct", 0L);
+            log.warn("[Hybrid] Brave primary skipped reason={}", braveUnavailableReason);
+        }
+
         // 2. Fallback: Naver ?쒕룄
+        long naverBegan = System.nanoTime();
+        int naverRequests = 0, naverResults = 0;
+        String naverFailure = "TIMEOUT_OR_BUDGET";
+        String naverFallback = bravePrimaryHits == null ? "primary_unavailable_or_empty"
+                : dual ? "dual_provider" : "low_relevance_or_coverage";
         if (naverUsable) {
             try {
-                if (!canStartSearchAttempt()) return Collections.emptyList();
+                boolean naverEnabled = naverService != null && naverService.isEnabled();
+                if (!naverEnabled || (nightmareBreaker != null
+                        && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_NAVER))) {
+                    naverFailure = naverEnabled ? "BREAKER_OR_COOLDOWN" : "AUTH_OR_CONFIG";
+                    if (cycle != null) cycle.observe(naverFailure);
+                    return bravePrimaryHits == null ? Collections.emptyList() : bravePrimaryHits;
+                }
+                if (!canStartSearchAttempt()) return bravePrimaryHits == null ? Collections.emptyList() : bravePrimaryHits;
+                reportPublicSearchExpansion();
                 List<String> naver;
                 if (cycle == null) naver = naverService.searchSnippetsSync(query, topK,
                         java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                 else {
+                    naverRequests = 1;
                     NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK,
                         java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
-                    cycle.observe(result == null || result.trace() == null ? "UNKNOWN" : result.trace().outcomeClass);
+                    naverFailure = result == null || result.trace() == null ? "UNKNOWN" : result.trace().outcomeClass;
+                    cycle.observe(naverFailure);
                     naver = result == null ? Collections.emptyList() : result.snippets();
                 }
+                naverResults = naver == null ? 0 : naver.size();
                 if (naver != null && !naver.isEmpty()) {
                     log.info("[Hybrid] Naver fallback returned {} snippets", naver.size());
-                    return naver;
+                    return bravePrimaryHits == null ? naver : mergeAndLimit(bravePrimaryHits, naver, topK);
                 }
             } catch (Exception e) {
-                if (cycle != null) cycle.observe("PROVIDER_ERROR");
+                naverFailure = "PROVIDER_ERROR";
+                if (cycle != null) cycle.observe(naverFailure);
                 traceSuppressed("naverFallback.search", e);
                 log.warn("[Hybrid] Naver fallback failed errorHash={} errorLength={}", SafeRedactor.hashValue(e.getMessage()), e.getMessage() == null ? 0 : e.getMessage().length());
+            } finally {
+                if (cycle != null) recordBoundedProviderAttempt("NAVER", naverRequests, naverResults,
+                        naverBegan, naverFallback, naverFailure, false);
             }
         } else {
             if (cycle != null) cycle.observe(naverUnavailableReason);
+            if (cycle != null) recordBoundedProviderAttempt("NAVER", 0, 0, naverBegan,
+                    naverFallback, naverUnavailableReason, false);
             try {
                 TraceStore.put("web.naver.skipped", true);
                 TraceStore.put("web.naver.skipped.reason", "breaker_open_or_half_open");
@@ -709,7 +1845,12 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             log.warn("[Hybrid] Naver fallback skipped (breaker OPEN/HALF_OPEN).");
         }
 
-        // 3. All failed ??鍮?由ъ뒪??諛섑솚 (?쒖뒪?쒖? 二쎌? ?딆쓬)
+        if (bravePrimaryHits != null && !bravePrimaryHits.isEmpty()) {
+            log.info("[Hybrid] Secondary search providers failed; returning primary hits count={}",
+                    bravePrimaryHits.size());
+            return bravePrimaryHits;
+        }
+        // 둘 다 실패 -> 빈 리스트 반환
         if (!braveUsable && !naverUsable) {
             recordWebHardDown("both_skipped", "direct.braveFirst");
         }
@@ -717,9 +1858,11 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         return Collections.emptyList();
     }
 
-    /** Conversate keeps one provider cycle: errors are terminal, low evidence may use Brave once. */
-    private List<String> searchNaverFirst(String query, int topK, SearchCycle cycle) {
-        TraceStore.put("conversate.web.queryHash", org.apache.commons.codec.digest.DigestUtils.sha256Hex(query));
+    /** One provider cycle: explicit schema failure or low evidence may use Brave once. */
+    private List<String> searchNaverFirst(String query, int topK, SearchCycle cycle, boolean adaptivePublic) {
+        if (!adaptivePublic) {
+            TraceStore.put("conversate.web.queryHash", org.apache.commons.codec.digest.DigestUtils.sha256Hex(query));
+        }
         List<String> naver = List.of();
         String failure = "NONE";
         int requests = 0;
@@ -738,8 +1881,35 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         } catch (RuntimeException unavailable) { failure = "PROVIDER_ERROR"; }
         if (failure == null) failure = "UNKNOWN";
         cycle.observe(failure);
+        if (liteSearchRequested()) {
+            var unique = new ArrayList<String>();
+            for (String snippet : naver) addDistinctSnippet(unique, snippet);
+            naver = List.copyOf(unique);
+            if ("NONE".equals(failure) && hasSufficientPublicWebCoverage(query, naver, topK)) {
+                TraceStore.put("rag.dynamic.duplicateSearchSuppressed", true);
+                if (adaptivePublic) {
+                    recordBoundedProviderAttempt("NAVER", requests, naver.size(), began, "none", failure, false);
+                } else {
+                    recordConversateSearch("NAVER", requests, naver.size(), began, "none", failure);
+                }
+                return naver;
+            }
+        }
+        if (adaptivePublic) {
+            recordBoundedProviderAttempt("NAVER", requests, naver.size(), began, "none", failure, false);
+            if (!canStartSearchAttempt() || hasSufficientPublicWebCoverage(query, naver, topK)) return naver;
+            String reason = naver.isEmpty() ? "primary_unavailable_or_empty" : "low_relevance_or_coverage";
+            var brave = searchBraveSupplement(query, topK, cycle, reason, true);
+            return brave.isEmpty() ? naver : mergeAndLimit(naver, brave, topK);
+        }
         recordConversateSearch("NAVER", requests, naver.size(), began, "none", failure);
-        // An error is not permission to spend on another provider or hide the failure.
+        // Generic provider errors can hide auth/quota failures in the adapter; only parse is eligible.
+        if ("PARSE_ERROR".equals(failure)) {
+            if (!canStartSearchAttempt()) return naver;
+            List<String> alternate = searchConversateBrave(query, topK, cycle, "provider_failure");
+            return alternate.isEmpty() ? naver : alternate;
+        }
+        // Admission, cancellation and budget failures remain terminal; never retry Naver here.
         if (!java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO").contains(failure)) return naver;
 
         boolean broad = query.matches("(?isu).*(?:최신|현재|오늘|해외|국외|외국|글로벌|교차\\s*검증|사실\\s*확인|여러\\s*출처|다양한\\s*출처|추가\\s*근거|latest|current|international|cross.check).*");
@@ -764,7 +1934,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     /** A later RAG insufficiency decision reuses this request's reservation, never another Naver cycle. */
-    private List<String> searchRagSupplement(String query, int topK) {
+    private List<String> searchRagSupplement(String query, int topK, java.util.function.Consumer<String> terminalObserver) {
         if (!canStartSearchAttempt()
                 || !org.apache.commons.codec.digest.DigestUtils.sha256Hex(query).equals(TraceStore.get("conversate.web.queryHash"))
                 || TraceStore.get("conversate.search.BRAVE") != null
@@ -776,29 +1946,97 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         SearchCycle cycle = new SearchCycle();
         List<String> result = searchConversateBrave(query, topK, cycle, "rag_evidence_insufficient");
-        return finishBounded(result, 1, 0, result.isEmpty() ? cycle.reason() : "initial-hit").snippets();
+        BoundedSearchResult completed = finishBounded(result, 1, 0, result.isEmpty() ? cycle.reason() : "initial-hit");
+        if (terminalObserver != null) terminalObserver.accept(completed.terminalReason());
+        return completed.snippets();
     }
 
     private List<String> searchConversateBrave(String query, int topK, SearchCycle cycle, String supplement) {
+        return searchBraveSupplement(query, topK, cycle, supplement, false);
+    }
+
+    private List<String> searchBraveSupplement(String query, int topK, SearchCycle cycle, String supplement,
+                                               boolean adaptivePublic) {
         long began = System.nanoTime();int requests = 0;String failure = "NONE";
         List<String> brave = List.of();
         try {
             if (!canStartSearchAttempt()) failure = "TIMEOUT_OR_BUDGET";
             else if (braveService == null || !braveService.isEnabled()) failure = "AUTH_OR_CONFIG";
+            else if (adaptivePublic && searchFallbackChain != null && searchFallbackChain.braveLimitActive()) failure = "RATE_LIMIT";
             else if (braveService.isCoolingDown() || nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_BRAVE)) failure = "BREAKER_OR_COOLDOWN";
             else {
                 brave = braveService.searchCacheOnly(query, topK);
                 if (brave == null || brave.isEmpty()) {
-                    requests = 1;
-                    var result = braveService.searchWithMeta(query, topK);
-                    failure = braveOutcome(result);
-                    brave = result == null || result.snippets() == null ? List.of() : result.snippets();
+                    long allowedMs = capRequestWait(Long.MAX_VALUE);
+                    if (allowedMs <= 0L) failure = "TIMEOUT_OR_BUDGET";
+                    else {
+                        if (adaptivePublic) reportPublicSearchExpansion();
+                        requests = 1;
+                        var result = searchBraveWithinBudget(query, topK, allowedMs);
+                        failure = braveOutcome(result);
+                        brave = result == null || result.snippets() == null ? List.of() : result.snippets();
+                    }
                 }
             }
         } catch (RuntimeException unavailable) { failure = "PROVIDER_ERROR"; }
         cycle.observe(failure);
-        recordConversateSearch("BRAVE", requests, brave.size(), began, supplement, failure);
+        if (adaptivePublic) {
+            recordBoundedProviderAttempt("BRAVE", requests, brave.size(), began, supplement, failure,
+                    requests == 0 && !brave.isEmpty());
+        } else {
+            recordConversateSearch("BRAVE", requests, brave.size(), began, supplement, failure);
+        }
         return brave;
+    }
+
+    private static void reportPublicSearchExpansion() {
+        if (Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))) {
+            com.example.lms.service.chat.ChatRunExecutionContext.reportRagStage(
+                    "search_expansion_started", "alternate provider search started");
+        }
+    }
+
+    public static boolean hasSufficientPublicCoverage(String query, List<String> snippets, int topK) {
+        return matchingPublicEvidence(query, snippets).limit(2).count() >= Math.min(2, Math.max(1, topK));
+    }
+
+    private static final java.util.regex.Pattern PUBLIC_EVIDENCE_URL = java.util.regex.Pattern.compile("https?://[^\\s<>\\]\\)]+", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    static boolean hasSufficientPublicWebCoverage(String query, List<String> snippets, int topK) {
+        if (query == null || query.matches("(?isu).*(?:최신|오늘|최근|현재|공식|latest|today|recent|current|official|site:).*")) {
+            // String snippets do not establish publication dates or authority for these requests.
+            return false;
+        }
+        long distinctSources = matchingPublicEvidence(query, snippets).map(snippet -> {
+            var url = PUBLIC_EVIDENCE_URL.matcher(snippet);
+            if (!url.find() || isLowTrustUrl(url.group().toLowerCase(Locale.ROOT))) return "";
+            return com.example.lms.service.rag.fusion.UrlCanonicalKey.of(url.group());
+        }).filter(key -> key.startsWith("url:")).distinct().limit(2).count();
+        return distinctSources >= Math.min(2, Math.max(1, topK));
+    }
+
+    private static final java.util.Set<String> KOREAN_SEARCH_REQUEST_WORDS = java.util.Set.of(
+            "공식", "출처", "근거", "확인", "확인해", "주세요",
+            "소개", "개요", "누구야", "누구냐", "누구인가요", "누구예요", "뭐야", "뭔가요", "뭐예요");
+
+    private static java.util.stream.Stream<String> matchingPublicEvidence(String query, List<String> snippets) {
+        if (snippets == null || snippets.isEmpty() || query == null) return java.util.stream.Stream.empty();
+        var tokens = java.util.Arrays.stream(extractKeywords(query).toLowerCase(Locale.ROOT)
+                        .split("[^\\p{L}\\p{N}]+"))
+                .filter(term -> term.length() >= 2);
+        if (containsHangul(query)) {
+            tokens = tokens.map(com.example.lms.service.FollowUpTopicCarryoverHelper::stripTrailingParticles)
+                    .filter(term -> !KOREAN_SEARCH_REQUEST_WORDS.contains(term)
+                            && !com.example.lms.service.FollowUpTopicCarryoverHelper.isNonTopicToken(term));
+        }
+        var terms = tokens.distinct().toList();
+        if (terms.isEmpty()) return java.util.stream.Stream.empty();
+        return snippets.stream().filter(java.util.Objects::nonNull).distinct().filter(snippet -> {
+            String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ").toLowerCase(Locale.ROOT);
+            String[] words = text.split("[^\\p{L}\\p{N}-]+");
+            return terms.stream().filter(term -> termMatchesSnippet(term, text, words))
+                    .limit(2).count() >= Math.min(2, terms.size());
+        });
     }
 
     private void recordConversateSearch(String provider, int requests, int results, long began, String fallback, String failure) {
@@ -807,7 +2045,61 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 "requestCount", requests, "requestCountScope", "provider_search_method", "resultCount", results, "latencyMs", latency,
                 "fallbackReason", fallback, "failureReason", failure == null ? "UNKNOWN" : failure);
         TraceStore.put("conversate.search." + provider, receipt);
+        recordBoundedProviderAttempt(provider, requests, results, began, fallback, failure,
+                "BRAVE".equals(provider) && requests == 0 && results > 0);
         log.info("conversate.search {}", receipt);
+    }
+
+    private static String boundedProviderReason(Object reason) {
+        String value = String.valueOf(reason);
+        return java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO", "PARSE_ERROR", "PROVIDER_ERROR",
+                "AUTH_OR_CONFIG", "RATE_LIMIT", "TIMEOUT_OR_BUDGET", "CLIENT_CANCELLED",
+                "BREAKER_OR_COOLDOWN").contains(value) ? value : "UNKNOWN";
+    }
+
+    private static void recordBoundedProviderAttempt(String provider, int requests, int results,
+            long began, String fallback, String failure, boolean cacheHit) {
+        var row = new LinkedHashMap<String, Object>(TraceStore.searchCorrelation(TraceStore.context()));
+        if (!row.containsKey("searchExecutionId")) return;
+        row.put("receiptKind", "hybrid_provider_search_method");
+        row.put("provider", provider);
+        row.put("providerAttemptId", SafeRedactor.hashValue(java.util.UUID.randomUUID().toString()));
+        row.put("requestCount", requests);
+        row.put("requestCountScope", "provider_search_method");
+        row.put("resultCount", results);
+        row.put("startedNanos", began);
+        row.put("latencyMs", Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began)));
+        row.put("cacheHit", cacheHit);
+        row.put("failureReason", boundedProviderReason(failure));
+        row.put("fallbackReason", java.util.Set.of("none", "provider_failure", "wider_or_fresh_evidence",
+                "insufficient_results", "low_relevance_or_coverage", "rag_evidence_insufficient",
+                "dual_provider", "primary_unavailable_or_empty").contains(fallback) ? fallback : "unknown");
+        TraceStore.append("BRAVE".equals(provider) ? "web.brave.attempt.runs" : "web.naver.filter.runs", row);
+    }
+
+    private static void appendBoundedProviderSteps(NaverSearchService.SearchTrace trace) {
+        Object execution = TraceStore.get("searchExecutionId");
+        if (execution == null) return;
+        List<Map<?, ?>> attempts = new ArrayList<>();
+        for (String key : List.of("web.brave.attempt.runs", "web.naver.filter.runs")) {
+            if (!(TraceStore.get(key) instanceof List<?> rows)) continue;
+            for (Object item : rows) if (item instanceof Map<?, ?> row
+                    && execution.equals(row.get("searchExecutionId"))
+                    && "hybrid_provider_search_method".equals(row.get("receiptKind"))) attempts.add(row);
+        }
+        attempts.sort(java.util.Comparator.comparingLong(row -> ((Number) row.get("startedNanos")).longValue()));
+        int count = Math.min(16, attempts.size());
+        for (int i = 0; i < count; i++) {
+            Map<?, ?> row = attempts.get(i);
+            int results = ((Number) row.get("resultCount")).intValue();
+            String label = "PROVIDER:" + row.get("provider") + ":" + row.get("failureReason")
+                    + ":scope=provider_search_method:requests=" + row.get("requestCount")
+                    + ":cache=" + (Boolean.TRUE.equals(row.get("cacheHit")) ? "HIT" : "NOT_OBSERVED")
+                    + ":fallback=" + row.get("fallbackReason") + ":terminal=" + (i == attempts.size() - 1)
+                    + ":execution=" + execution;
+            trace.steps.add(new NaverSearchService.SearchStep(label, results, results,
+                    ((Number) row.get("latencyMs")).longValue()));
+        }
     }
 
     private List<String> searchNaverFirst(String query, int topK) {
@@ -876,7 +2168,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             log.warn("[Hybrid] Brave fallback skipped (breaker/cooldown).");
         }
 
-        // 3. All failed ??鍮?由ъ뒪??諛섑솚
+        // 3. All failed -> empty list
         if (!braveUsable && !naverUsable) {
             recordWebHardDown("both_skipped", "direct.naverFirst");
         }
@@ -897,15 +2189,23 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private <T> T withRequestBudgetObserved(java.util.function.Supplier<T> action) {
-        TimeBudget previousBudget = TimeBudgetContext.get();
+        TimeBudget previousBudget = TimeBudgetContext.scopedBudget();
+        Object previousNativeDeadline = TraceStore.get("web.codex.deadline");
+        String control = codexControl();
+        boolean singleCycle = Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"));
+        long nativeDeadline = codexWebSearchService != null && !"off".equals(control)
+                && (requestsCodexLive(control) || !singleCycle && publicLightSearchRequested())
+                ? codexWebSearchService.deadline() : 0L;
+        TraceStore.putInternal("web.codex.deadline", nativeDeadline == 0L ? null : nativeDeadline);
         TimeBudget traceBudget = com.example.lms.trace.TraceContext.current().timeBudget();
-        TimeBudget selectedBudget = previousBudget;
+        TimeBudget selectedBudget = TimeBudgetContext.get();
         if (traceBudget != null && (selectedBudget == null
                 || traceBudget.remainingMillis() < selectedBudget.remainingMillis())) {
             selectedBudget = traceBudget;
         }
         if (selectedBudget == null) {
-            selectedBudget = new TimeBudget(TimeUnit.SECONDS.toMillis(timeoutSec));
+            long nativeWindow = nativeDeadline == 0L ? 0L : remainingMs(nativeDeadline);
+            selectedBudget = new TimeBudget(TimeUnit.SECONDS.toMillis(timeoutSec) + nativeWindow);
         }
         TimeBudgetContext.set(selectedBudget);
         boolean executionOwner = activeExecution.get() == null;
@@ -918,6 +2218,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             try {
                 if (executionOwner) activeExecution.get().close();
             } finally {
+                TraceStore.putInternal("web.codex.deadline", previousNativeDeadline);
                 if (executionOwner) activeExecution.remove();
                 if (previousBudget == null) TimeBudgetContext.clear();
                 else TimeBudgetContext.set(previousBudget);
@@ -926,8 +2227,30 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private <T> Future<T> submitSearchAttempt(java.util.concurrent.Callable<T> work) {
+        ExecutorService executor = searchIoExecutor != null ? searchIoExecutor : FALLBACK_SEARCH_EXECUTOR;
         HybridSearchExecution execution = activeExecution.get();
-        return execution == null ? searchIoExecutor.submit(work) : execution.submit(searchIoExecutor, work);
+        return execution == null ? executor.submit(work) : execution.submit(executor, work);
+    }
+
+    private NaverSearchService.SearchResult searchNaverWithFreshness(String query, int limit, java.time.Duration timeout) {
+        return naverService.searchWithTraceSync(query, limit, timeout);
+    }
+
+    private BraveSearchResult searchBraveWithinBudget(String query, int topK, long allowedMs) {
+        if (allowedMs <= 0L) {
+            return new BraveSearchResult(Collections.emptyList(), BraveSearchResult.Status.HTTP_ERROR,
+                    504, 0L, "timeout", 0);
+        }
+        TimeBudget previous = TimeBudgetContext.scopedBudget();
+        TimeBudget effective = TimeBudgetContext.get();
+        // Brave's synchronous HTTP path reads this budget; keep answer time on the original root.
+        TimeBudgetContext.set(effective == null ? new TimeBudget(allowedMs) : effective.cappedTo(allowedMs));
+        try {
+            return braveService.searchWithMeta(query, topK);
+        } finally {
+            if (previous == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(previous);
+        }
     }
 
     private long capRequestWait(long requestedMs) {
@@ -951,7 +2274,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private static String searchStopReason() {
-        return Thread.currentThread().isInterrupted() ? "cancelled" : "budget_exhausted";
+        var budget = TimeBudgetContext.get();
+        return Thread.currentThread().isInterrupted() || (budget != null && budget.cancelled())
+                ? "cancelled" : "budget_exhausted";
     }
 
     private static boolean isTraceTag(String tag) {
@@ -2860,9 +4185,14 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             return new NaverSearchService.SearchResult(Collections.emptyList(), null);
         }
 
-        if (boundedFallbackEnabled || Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"))) {
+        if (boundedFallbackEnabled || requestsCodexLive(codexControl()) || publicLightSearchRequested()
+                || Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"))
+                ) {
             long startedNanos = System.nanoTime();
-            List<String> snippets = search(query, topK);
+            // Reuse this dispatch scope while preserving the public search invocation accounting.
+            String[] terminal = {null};
+            List<String> snippets = com.example.lms.llm.FocusAttemptBudget.searchCall(
+                    () -> searchWithinBudget(query, topK, reason -> terminal[0] = reason));
             NaverSearchService.SearchTrace trace = new NaverSearchService.SearchTrace();
             trace.query = "[redacted]";
             trace.queryHash = SafeRedactor.hashValue(query);
@@ -2870,12 +4200,14 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             trace.provider = getName() + ":BOUNDED";
             trace.totalMs = Math.max(0L,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
-            if (Boolean.TRUE.equals(TraceStore.get("web.boundedRoute.completed"))) {
+            if (terminal[0] != null) {
                 String terminalReason = SafeRedactor.traceLabelOrFallback(
-                        TraceStore.get("web.boundedRoute.terminalReason"), "unknown");
+                        terminal[0], "unknown");
                 trace.steps.add(new NaverSearchService.SearchStep(
                         "BOUNDED:" + terminalReason, snippets.size(), snippets.size(), trace.totalMs));
+                trace.outcomeClass = snippets.isEmpty() ? boundedProviderReason(terminalReason) : "NONE";
             }
+            appendBoundedProviderSteps(trace);
             return new NaverSearchService.SearchResult(snippets, trace);
         }
 
@@ -2884,7 +4216,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         boolean planBlockAll = gctx != null && gctx.planBool("privacy.boundary.block-web-search", false);
         boolean planBlockOnSensitive = gctx != null
                 && gctx.planBool("privacy.boundary.block-web-search-on-sensitive", false);
-        if (blockWebSearch || planBlockAll || (sensitive && (blockWebSearchOnSensitive || planBlockOnSensitive))) {
+        boolean publicChat = Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"));
+        if (blockWebSearch || planBlockAll || (sensitive && (publicChat || blockWebSearchOnSensitive || planBlockOnSensitive))
+                || (publicChat && com.example.lms.service.guard.PIISanitizer.containsPrivateData(query))) {
             try {
                 com.example.lms.search.TraceStore.put("privacy.web.blocked", true);
             } catch (Exception suppressed) { traceSuppressed("privacy.webBlocked.trace", suppressed); }
@@ -2972,6 +4306,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 SafeRedactor.hash12(extracted),
                 extracted == null ? 0 : extracted.length());
 
+        // Keyword stripping is a phrasing of the same logical query; register it as
+        // an alias so the retry does not consume an extra logical-query slot.
+        com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, extracted);
         NaverSearchService.SearchResult keywordResult = bravePrimary
                 ? searchWithTraceKoreanBraveAndNaver(extracted, topK)
                 : searchWithTraceKoreanNaverAndBrave(extracted, topK);
@@ -3801,6 +5138,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 LogCorrelation.suffix());
 
         try {
+            // The backup query is a rewrite of the same logical query; alias it so
+            // provider legs resolve to the admitted logical instead of a new slot.
+            com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(originalQuery, backup);
             if (containsHangul(backup)) {
                 return searchKoreanSmartMerge(backup, topK);
             }

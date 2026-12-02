@@ -22,6 +22,10 @@ import java.util.regex.Pattern;
 /** Executes the initial retrieval for a chat request whose web route is enabled. */
 final class ChatWebRetrievalStep {
     private static final Pattern QUERY_WHITESPACE = Pattern.compile("(?U)\\s+");
+    private static final List<String> STRUCTURED_TEXT_KEYS = List.of(
+            "snippet", "text", "body", "content", "passage", "summary", "description", "excerpt");
+    private static final List<String> STRUCTURED_CONTAINER_KEYS = List.of(
+            "textsegment", "segment", "content", "passage", "document", "result", "item");
     private ChatWebRetrievalStep() {}
 
     record Request(String query, List<String> planned, int limit, Long sessionId,
@@ -61,17 +65,20 @@ final class ChatWebRetrievalStep {
         String primaryQuery = queries.isEmpty() ? finalQuery : queries.get(0);
         // The supplier validated provider identity and request scope before returning these snippets.
         int prefetchLimit = Math.min(plateLimit, forceLightSearchMode ? 8 : 12);
-        List<Content> prefetched = matchingPrefetchedWebContents(metaHints, primaryQuery, prefetchLimit);
-        if (prefetched.isEmpty() && finalQuery != null && !finalQuery.isBlank()
-                && !logicalQuery(finalQuery).equals(logicalQuery(primaryQuery))) {
-            prefetched = matchingPrefetchedWebContents(metaHints, finalQuery, prefetchLimit);
-        }
-        // Legacy in-process FORCE_LIGHT callers can supply snippets without identity metadata.
-        // A partially supplied or mismatched identity never enters this compatibility path.
-        if (prefetched.isEmpty() && forceLightSearchMode && route == null && metaHints != null
-                && !metaHints.containsKey("prefetch.web.query") && !metaHints.containsKey("prefetch.web.queryHash")
-                && !metaHints.containsKey("web.chatWorkflowPreparedQueryHash")) {
-            prefetched = prefetchedWebContents(metaHints, prefetchLimit, true);
+        List<Content> prefetched = List.of();
+        if (hints != null && hints.isAllowWeb()) {
+            prefetched = matchingPrefetchedWebContents(metaHints, primaryQuery, prefetchLimit);
+            if (prefetched.isEmpty() && finalQuery != null && !finalQuery.isBlank()
+                    && !logicalQuery(finalQuery).equals(logicalQuery(primaryQuery))) {
+                prefetched = matchingPrefetchedWebContents(metaHints, finalQuery, prefetchLimit);
+            }
+            // Legacy in-process FORCE_LIGHT callers can supply snippets without identity metadata.
+            // A partially supplied or mismatched identity never enters this compatibility path.
+            if (prefetched.isEmpty() && forceLightSearchMode && route == null && metaHints != null
+                    && !metaHints.containsKey("prefetch.web.query") && !metaHints.containsKey("prefetch.web.queryHash")
+                    && !metaHints.containsKey("web.chatWorkflowPreparedQueryHash")) {
+                prefetched = prefetchedWebContents(metaHints, prefetchLimit, true);
+            }
         }
         if (approvedToolWebEvidence == null && !prefetched.isEmpty()
                 && (forceLightSearchMode || route == DynamicRagRoute.LITE_RAG
@@ -243,10 +250,14 @@ final class ChatWebRetrievalStep {
 
     static List<Content> matchingPrefetchedWebContents(Map<String, Object> metaHints, String query, int limit) {
         if (metaHints == null || query == null || query.isBlank() || limit <= 0
-                || !(metaHints.get("prefetch.web.query") instanceof String prepared)
-                || !logicalQuery(query).equals(logicalQuery(prepared))
-                || (!HashUtil.sha256(prepared.trim()).equals(metaHints.get("web.chatWorkflowPreparedQueryHash"))
-                    && !HashUtil.sha256(query.trim()).equals(metaHints.get("web.chatWorkflowPreparedQueryHash")))
+                || !(metaHints.get("prefetch.web.query") instanceof String prepared)) {
+            return java.util.List.of();
+        }
+        String exactPrepared = prepared.trim();
+        String exactQuery = query.trim();
+        if (exactPrepared.isEmpty() || !exactPrepared.equals(exactQuery)
+                || !preparedWorkflowHashMatches(metaHints, exactPrepared)
+                || !prefetchDiagnosticHashMatches(metaHints, prepared)
                 || !prefetchScopeMatches(metaHints, "providerScope", "webProviders")
                 || !prefetchScopeMatches(metaHints, "searchMode", "searchMode")
                 || !prefetchScopeMatches(metaHints, "filterScope", "webFilterScope")
@@ -256,9 +267,76 @@ final class ChatWebRetrievalStep {
         return prefetchedWebContents(metaHints, limit, false);
     }
 
+    private static boolean preparedWorkflowHashMatches(Map<String, Object> metadata, String exactPrepared) {
+        String expected = HashUtil.sha256(exactPrepared);
+        if (expected == null || expected.isBlank()) {
+            return false;
+        }
+        if (expected.equals(metadata.get("web.chatWorkflowPreparedQueryHash"))) {
+            return true;
+        }
+        Object plural = metadata.get("web.chatWorkflowPreparedQueryHashes");
+        if (plural instanceof Iterable<?> iterable) {
+            for (Object item : iterable) {
+                if (expected.equals(item)) {
+                    return true;
+                }
+            }
+        } else if (plural instanceof Object[] array) {
+            for (Object item : array) {
+                if (expected.equals(item)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean prefetchDiagnosticHashMatches(Map<String, Object> metadata, String prepared) {
+        Object supplied = metadata.get("prefetch.web.queryHash");
+        if (supplied == null) {
+            return true;
+        }
+        String value = String.valueOf(supplied);
+        return Objects.equals(value, SafeRedactor.hashValue(prepared))
+                || Objects.equals(value, SafeRedactor.hashValue(prepared.trim()));
+    }
+
     private static boolean prefetchScopeMatches(Map<String, Object> metadata, String prefetchKey, String currentKey) {
-        Object prefetched = metadata.get("prefetch.web." + prefetchKey);
-        return prefetched == null || Objects.equals(prefetched, metadata.get(currentKey));
+        String key = "prefetch.web." + prefetchKey;
+        if (!metadata.containsKey(key)) {
+            return true;
+        }
+        return canonicalScopeValues(metadata.get(key)).equals(canonicalScopeValues(metadata.get(currentKey)));
+    }
+
+    private static List<String> canonicalScopeValues(Object raw) {
+        if (raw == null) {
+            return List.of();
+        }
+        java.util.ArrayList<String> values = new java.util.ArrayList<>();
+        if (raw instanceof java.util.Collection<?> collection) {
+            for (Object value : collection) {
+                if (value != null) {
+                    values.add(String.valueOf(value));
+                }
+            }
+        } else if (raw instanceof Object[] array) {
+            for (Object value : array) {
+                if (value != null) {
+                    values.add(String.valueOf(value));
+                }
+            }
+        } else {
+            values.addAll(java.util.Arrays.asList(String.valueOf(raw).split("[,;]")));
+        }
+        return values.stream()
+                .map(String::trim)
+                .filter(value -> !value.isBlank())
+                .map(value -> value.toLowerCase(Locale.ROOT))
+                .distinct()
+                .sorted()
+                .toList();
     }
 
     private static List<Content> prefetchedWebContents(Map<String, Object> metaHints, int limit, boolean legacy) {
@@ -286,10 +364,14 @@ final class ChatWebRetrievalStep {
         }
         String snippet;
         java.util.Map<String, Object> metadata = new java.util.LinkedHashMap<>();
+        java.util.Map<dev.langchain4j.rag.content.ContentMetadata, Object> contentMetadata = java.util.Map.of();
         if (value instanceof Content content) {
             snippet = contentText(content);
             if (content.textSegment() != null && content.textSegment().metadata() != null) {
                 metadata.putAll(content.textSegment().metadata().toMap());
+            }
+            if (content.metadata() != null) {
+                contentMetadata = content.metadata();
             }
         } else if (value instanceof dev.langchain4j.data.segment.TextSegment segment) {
             snippet = segment.text();
@@ -311,7 +393,7 @@ final class ChatWebRetrievalStep {
         if (sourceUrl == null) {
             sourceUrl = prefetchedWebSourceUrl(snippet);
         }
-        if (sourceUrl == null && legacy) {
+        if (sourceUrl == null) {
             sourceUrl = RagEvidenceAttributionService.firstUrlFromText(snippet);
         }
         sourceUrl = HtmlTextUtil.normalizeUrl(sourceUrl);
@@ -320,10 +402,12 @@ final class ChatWebRetrievalStep {
         }
         metadata.put("url", sourceUrl);
         metadata.putIfAbsent("source", sourceUrl);
+        copyMetadataAliasIfAbsent(metadata, "retrieval_lane", "retrievalLane", "lane", "query_branch");
         metadata.putIfAbsent("retrieval_lane", "prefetch.web");
         metadata.putIfAbsent("prefetch.web.source", "controller_prefetch");
-        return Content.from(dev.langchain4j.data.segment.TextSegment.from(
-                snippet, dev.langchain4j.data.document.Metadata.from(metadata)));
+        var segment = dev.langchain4j.data.segment.TextSegment.from(
+                snippet, dev.langchain4j.data.document.Metadata.from(metadata));
+        return contentMetadata.isEmpty() ? Content.from(segment) : Content.from(segment, contentMetadata);
     }
 
     private static String contentText(Content content) {
@@ -331,10 +415,39 @@ final class ChatWebRetrievalStep {
     }
 
     private static String structuredSnippetText(java.util.Map<?,?> structured) {
-        for (String key : List.of("snippet", "text", "body", "content", "passage", "summary", "description", "excerpt")) {
-            Object value = structured.get(key);
-            if (value != null && !String.valueOf(value).isBlank()) {
-                return String.valueOf(value);
+        String direct = firstStructuredText(structured);
+        if (direct != null) {
+            return direct;
+        }
+        for (String key : STRUCTURED_CONTAINER_KEYS) {
+            if (structuredValue(structured, key) instanceof java.util.Map<?,?> nested) {
+                String nestedText = firstStructuredText(nested);
+                if (nestedText != null) {
+                    return nestedText;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String firstStructuredText(java.util.Map<?,?> structured) {
+        for (String key : STRUCTURED_TEXT_KEYS) {
+            Object value = structuredValue(structured, key);
+            if (value instanceof CharSequence text && !text.toString().isBlank()) {
+                return text.toString();
+            }
+        }
+        return null;
+    }
+
+    private static Object structuredValue(java.util.Map<?,?> structured, String wantedKey) {
+        Object direct = structured.get(wantedKey);
+        if (direct != null) {
+            return direct;
+        }
+        for (java.util.Map.Entry<?,?> entry : structured.entrySet()) {
+            if (entry.getKey() != null && String.valueOf(entry.getKey()).trim().equalsIgnoreCase(wantedKey)) {
+                return entry.getValue();
             }
         }
         return null;
@@ -343,20 +456,68 @@ final class ChatWebRetrievalStep {
     private static void copyStructuredPrefetchMetadata(
             java.util.Map<String, Object> target,
             java.util.Map<?,?> structured) {
-        java.util.Set<String> bodyKeys = java.util.Set.of(
-                "snippet", "text", "body", "content", "passage", "summary", "description", "excerpt");
-        for (java.util.Map.Entry<?,?> entry : structured.entrySet()) {
+        for (String key : STRUCTURED_CONTAINER_KEYS) {
+            if (structuredValue(structured, key) instanceof java.util.Map<?,?> nested) {
+                if (structuredValue(nested, "metadata") instanceof java.util.Map<?,?> nestedMetadata) {
+                    copyMetadataEntries(target, nestedMetadata);
+                }
+                copyMetadataEntries(target, nested);
+            }
+        }
+        if (structuredValue(structured, "metadata") instanceof java.util.Map<?,?> directMetadata) {
+            copyMetadataEntries(target, directMetadata);
+        }
+        copyMetadataEntries(target, structured);
+        copyMetadataAliasIfAbsent(target, "title", "document_title", "documentTitle", "name");
+    }
+
+    private static void copyMetadataEntries(java.util.Map<String, Object> target, java.util.Map<?,?> source) {
+        for (java.util.Map.Entry<?,?> entry : source.entrySet()) {
             if (entry.getKey() == null || entry.getValue() == null) {
                 continue;
             }
             String key = String.valueOf(entry.getKey()).trim();
-            if (key.isBlank() || bodyKeys.contains(key.toLowerCase(java.util.Locale.ROOT))) {
+            String lowerKey = key.toLowerCase(Locale.ROOT);
+            if (key.isBlank() || STRUCTURED_TEXT_KEYS.contains(lowerKey)
+                    || STRUCTURED_CONTAINER_KEYS.contains(lowerKey) || "metadata".equals(lowerKey)
+                    || sensitiveMetadataKey(lowerKey)) {
                 continue;
             }
-            Object value = entry.getValue();
-            if (value instanceof String || value instanceof Number || value instanceof Boolean
-                    || value instanceof Character || value instanceof java.util.UUID || value instanceof Enum<?>) {
+            Object value = metadataValue(entry.getValue());
+            if (value != null) {
                 target.put(key, value);
+            }
+        }
+    }
+
+    private static Object metadataValue(Object value) {
+        if (value instanceof String || value instanceof java.util.UUID || value instanceof Integer
+                || value instanceof Long || value instanceof Float || value instanceof Double) {
+            return value;
+        }
+        if (value instanceof CharSequence || value instanceof Boolean || value instanceof Character
+                || value instanceof Enum<?> || value instanceof java.net.URI || value instanceof java.net.URL
+                || value instanceof Number) {
+            return String.valueOf(value);
+        }
+        return null;
+    }
+
+    private static boolean sensitiveMetadataKey(String lowerKey) {
+        return lowerKey.contains("secret") || lowerKey.contains("token") || lowerKey.contains("password")
+                || lowerKey.contains("credential") || lowerKey.contains("apikey") || lowerKey.contains("api_key");
+    }
+
+    private static void copyMetadataAliasIfAbsent(java.util.Map<String, Object> metadata,
+                                                  String canonicalKey, String... aliases) {
+        if (metadata.get(canonicalKey) != null) {
+            return;
+        }
+        for (String alias : aliases) {
+            Object value = metadata.get(alias);
+            if (value != null) {
+                metadata.put(canonicalKey, value);
+                return;
             }
         }
     }

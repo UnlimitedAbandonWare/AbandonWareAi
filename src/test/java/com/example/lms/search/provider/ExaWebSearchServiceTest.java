@@ -130,12 +130,17 @@ class ExaWebSearchServiceTest {
                 var service = fixture.service(10_000, true);
                 var first = service.search("first search", 1, false, 2_000);
                 assertEquals(status, first.httpStatus());
+                String expectedOutcome = switch (status) {
+                    case 401, 403 -> "AUTH_OR_CONFIG";
+                    case 402 -> "PROVIDER_CREDITS_EXHAUSTED";
+                    case 429 -> "RATE_LIMIT";
+                    default -> throw new IllegalArgumentException("unmapped status " + status);
+                };
+                assertEquals(expectedOutcome, first.outcome());
+                assertNotEquals("LOCAL_BUDGET_EXHAUSTED", first.outcome());
                 var suppressed = service.search("alternate wording", 1, true, 2_000);
                 assertFalse(suppressed.attempted());
-                if (status == 402) {
-                    assertEquals("PROVIDER_CREDITS_EXHAUSTED", first.outcome());
-                    assertEquals("PROVIDER_CREDITS_EXHAUSTED", suppressed.outcome());
-                }
+                assertEquals(expectedOutcome, suppressed.outcome());
                 assertEquals(1, fixture.calls.get());
             }
         }

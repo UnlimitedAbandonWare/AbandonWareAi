@@ -381,12 +381,6 @@ docs/reports/agent-reviews/**/binary/
 /uploads/chat/
 /.pytest_cache/
 
-# Local temporary work trees and conditional Git receipts
-/UsersnninnAppDataLocalTemp*/
-/tests/_tmp_offline/
-/var/git-autocommit/
-/proc-toolkit/re-got/confirm/confirm-live-*/
-
 # Runtime workdir artifacts (keep g2-runtime README visible)
 /run/*
 !/run/g2-runtime/
@@ -397,3 +391,11 @@ docs/reports/agent-reviews/**/binary/
 /.codex-attachments/
 /app/var/
 !/scripts/build_error_mitigator.py
+!/scripts/build_error_miner.py
+!/tools/build_error_secret_mask.py
+
+# Local temporary work trees and conditional Git receipts
+/UsersnninnAppDataLocalTemp*/
+/tests/_tmp_offline/
+/var/git-autocommit/
+/proc-toolkit/re-got/confirm/confirm-live-*/

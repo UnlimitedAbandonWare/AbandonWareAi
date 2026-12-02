@@ -20,12 +20,16 @@ function element(tag) {
     selected: false,
     hidden: false,
     open: false,
-    parent: null,
-    parentElement: null,
     attrs: {},
     listeners: {},
     dataset: {}
   };
+  // DOM back-references are accessors, so Node's assertion formatter should not walk them.
+  Object.defineProperties(node, {
+    parent: { value: null, writable: true },
+    parentElement: { value: null, writable: true },
+    owner: { value: null, writable: true }
+  });
   node.classList = {
     contains(name) {
       return String(node.className || "").split(/\s+/).includes(name);
@@ -47,6 +51,13 @@ function element(tag) {
     node.append(kid);
     return kid;
   };
+  node.prepend = (...kids) => {
+    for (const kid of kids) {
+      kid.parent = node;
+      kid.parentElement = node;
+    }
+    node.children.unshift(...kids);
+  };
   node.replaceChildren = (...kids) => {
     node.children = [];
     if (kids.length) node.append(...kids);
@@ -56,7 +67,7 @@ function element(tag) {
   };
   node.dispatchEvent = (event) => {
     const ev = event || {};
-    if (!ev.target) ev.target = node;
+    if (!ev.target) Object.defineProperty(ev, "target", { value: node, configurable: true });
     for (const fn of [...(node.listeners[ev.type] || [])]) fn(ev);
     if (ev.bubbles && node.parent) node.parent.dispatchEvent(ev);
     return true;

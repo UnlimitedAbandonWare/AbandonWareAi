@@ -260,6 +260,9 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             }
         }
 
+        final String retrievalOriginalQuery = originalQuery;
+        final AtomicBoolean preparedOriginalLegFailed = new AtomicBoolean();
+        boolean observedPreparedOriginalTerminalEmpty = false;
         List<String> merged = new ArrayList<>();
         if (!queries.isEmpty()) {
             long phaseStartedNs = System.nanoTime();
@@ -276,6 +279,9 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                             try {
                                 return webSearchProvider.search(q, reqTopK);
                             } catch (Exception e) {
+                                if (chatWorkflowQueryPrepared && retrievalOriginalQuery.equals(q)) {
+                                    preparedOriginalLegFailed.set(true);
+                                }
                                 log.debug("[Analyze][nova] web search failed failureReason={} errorType={} queryHash={} queryLength={}",
                                         analyzeFailureReason(e),
                                         analyzeErrorType(e),
@@ -312,6 +318,11 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                     }
                     try {
                         List<String> part = completed.get();
+                        if (chatWorkflowQueryPrepared
+                                && (part == null || part.isEmpty())
+                                && !preparedOriginalLegFailed.get()) {
+                            observedPreparedOriginalTerminalEmpty = true;
+                        }
                         if (part != null && !part.isEmpty()) {
                             merged.addAll(part);
                         }
@@ -355,7 +366,12 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             dedup.putIfAbsent(key, snippet);
         }
 
-        if (dedup.isEmpty() && !routingPlanTimedOut) {
+        boolean suppressDuplicatePreparedFallback =
+                chatWorkflowQueryPrepared && observedPreparedOriginalTerminalEmpty;
+        if (suppressDuplicatePreparedFallback) {
+            TraceStore.put("nova.analyze.preparedLegEmptyRetrySuppressed", true);
+        }
+        if (dedup.isEmpty() && !routingPlanTimedOut && !suppressDuplicatePreparedFallback) {
             List<String> fallback = searchOriginalWithinDeadline(
                     originalQuery,
                     reqTopK,

@@ -2,6 +2,7 @@ package com.example.lms.service.rag;
 
 import ai.abandonware.nova.config.NovaOrchestrationProperties;
 import ai.abandonware.nova.orch.compress.DynamicContextCompressor;
+import ai.abandonware.nova.orch.trace.OrchTrace;
 import com.example.lms.guard.GuardProfileProps;
 import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.search.TraceStore;
@@ -71,6 +72,62 @@ class RagEvidenceAttributionLineageTest {
     }
 
     @Test
+    void promotionTelemetryReportsThreeCandidatesTwoFilteredAndTwoPromoted() {
+        TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        var service = promotionService(0.30);
+
+        var result = service.promoteForPromptDetailed("AX120 pump rotor", mixedWebDocs(true), List.of(vectorGraph(true)),
+                List.of(), QueryDomain.GENERAL, false);
+
+        assertThat(result.status()).isEqualTo(RagEvidenceAttributionService.PromotionStatus.PROMOTED);
+        assertThat(result.evidence()).extracting("marker").containsExactly("W1", "V1");
+        assertPromotionTrace(3, 2, 2);
+        assertPromotionEventCounts(3, 2, 2);
+    }
+
+    @Test
+    void promotionTelemetryReportsThreeCandidatesTwoFilteredAndZeroPromotedWhenEvidenceGateBlocks() {
+        TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        var service = promotionService(0.95);
+
+        var result = service.promoteForPromptDetailed("AX120 pump rotor", mixedWebDocs(false), List.of(vectorGraph(false)),
+                List.of(), QueryDomain.GENERAL, false);
+
+        assertThat(result.status()).isEqualTo(RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY);
+        assertThat(result.reason()).isEqualTo(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED);
+        assertThat(result.evidence()).isEmpty();
+        assertPromotionTrace(3, 2, 0);
+        assertPromotionEventCounts(3, 2, 0);
+    }
+
+    @Test
+    void promotionTelemetryOmitsUnobservedFilteredCountOnGateExceptionWithoutLosingExplicitZeroPromotion() {
+        TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        var throwingGate = new EvidenceGate(0.30, 0.02, 0.60, 0.80, false) {
+            @Override
+            public boolean hasSufficientCoverage(
+                    String question,
+                    List<String> ragLines,
+                    List<String> memoryLines,
+                    List<String> kbLines,
+                    boolean isFollowUp,
+                    QueryDomain domain) {
+                throw new IllegalStateException("synthetic gate failure");
+            }
+        };
+        var service = new RagEvidenceAttributionService(throwingGate, new CitationGate(false), null);
+
+        var result = service.promoteForPromptDetailed("AX120 pump rotor", mixedWebDocs(true), List.of(vectorGraph(true)),
+                List.of(), QueryDomain.GENERAL, false);
+
+        assertThat(result.status()).isEqualTo(RagEvidenceAttributionService.PromotionStatus.FAILED);
+        assertThat(result.reason()).isEqualTo(RagEvidenceAttributionService.PromotionReason.GATE_EXCEPTION);
+        assertThat(result.evidence()).isEmpty();
+        assertPromotionTrace(3, null, 0);
+        assertPromotionEventCounts(3, null, 0);
+    }
+
+    @Test
     void prefetchConversionPreservesStructuredSourceUrlMetadata() throws Exception {
         Class<?> step = Class.forName("com.example.lms.service.ChatWebRetrievalStep");
         var method = step.getDeclaredMethod("prefetchedWebContents", Map.class, int.class, boolean.class);
@@ -129,6 +186,78 @@ class RagEvidenceAttributionLineageTest {
         assertThat(cache.getScoped(scope, "query", true).block()).isEmpty();
         backend.replaceAll((key, entry) -> "0\n" + entry);
         assertThat(cache.getScoped(scope, "query", false).block()).isEmpty();
+    }
+
+    private static RagEvidenceAttributionService promotionService(double coverageThreshold) {
+        return new RagEvidenceAttributionService(newEvidenceGate(coverageThreshold), new CitationGate(false), null);
+    }
+
+    private static EvidenceGate newEvidenceGate(double coverageThreshold) {
+        var evidenceGate = new EvidenceGate(coverageThreshold, 0.02, 0.60, 0.80, false);
+        var profile = new GuardProfileProps();
+        profile.setProfile("PROFILE_HEX");
+        ReflectionTestUtils.setField(evidenceGate, "guardProfileProps", profile);
+        return evidenceGate;
+    }
+
+    private static List<Content> mixedWebDocs(boolean includeRotor) {
+        String detail = includeRotor ? "rotor service note." : "service note.";
+        return List.of(
+                content("AX120 pump " + detail, Map.of("url", "https://manual.example.org/pump")),
+                content("AX120 pump uncitable " + detail, Map.of("title", "no locator")));
+    }
+
+    private static Content vectorGraph(boolean includeRotor) {
+        String detail = includeRotor ? "rotor parts diagram." : "parts diagram.";
+        return content("AX120 pump " + detail,
+                Map.of("url", "https://manual.example.net/parts", "graphPath", "pump -> rotor"));
+    }
+
+    private static void assertPromotionTrace(int candidateCount, Integer filteredCandidateCount, int promotedCount) {
+        assertThat(TraceStore.get("rag.evidence.promotion.candidateCount")).isEqualTo(candidateCount);
+        if (filteredCandidateCount == null) {
+            assertThat(TraceStore.get("rag.evidence.promotion.filteredCandidateCount")).isNull();
+        } else {
+            assertThat(TraceStore.get("rag.evidence.promotion.filteredCandidateCount")).isEqualTo(filteredCandidateCount);
+        }
+        assertThat(TraceStore.get("rag.evidence.promotion.promotedCount")).isEqualTo(promotedCount);
+    }
+
+    private static void assertPromotionEventCounts(int returnedCount, Integer afterFilterCount, int promotedCount) {
+        Map<String, Object> event = lastPromotionEvent();
+        Map<String, Object> input = mapValue(event, "input");
+        Map<String, Object> output = mapValue(event, "output");
+        assertThat(input).containsEntry("requestedTopK", returnedCount);
+        assertThat(output)
+                .containsEntry("returnedCount", returnedCount)
+                .containsEntry("selectedCount", promotedCount)
+                .containsEntry("promotedCount", promotedCount);
+        if (afterFilterCount == null) {
+            assertThat(output).doesNotContainKey("afterFilterCount");
+        } else {
+            assertThat(output).containsEntry("afterFilterCount", afterFilterCount);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> mapValue(Map<String, Object> event, String key) {
+        assertThat(event.get(key)).isInstanceOf(Map.class);
+        return (Map<String, Object>) event.get(key);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> lastPromotionEvent() {
+        Object eventsObject = TraceStore.get(OrchTrace.TRACE_KEY_EVENTS_V1);
+        assertThat(eventsObject).isInstanceOf(List.class);
+        List<?> events = (List<?>) eventsObject;
+        for (int index = events.size() - 1; index >= 0; index--) {
+            Object row = events.get(index);
+            if (row instanceof Map<?, ?>
+                    && "evidence_promotion".equals(((Map<?, ?>) row).get("stage"))) {
+                return (Map<String, Object>) row;
+            }
+        }
+        throw new AssertionError("evidence_promotion ragEvent missing");
     }
 
     private static Content content(String text, Map<String, Object> metadata) {
