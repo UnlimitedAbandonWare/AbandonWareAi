@@ -219,6 +219,43 @@ class PushTest(unittest.TestCase):
         self.assertEqual(get_json.call_count, 1)
         sleeper.assert_not_called()
 
+    def test_verify_github_api_retries_commit_and_contents_cdn_lag_never_401_403_429(self):
+        import io
+        import urllib.error
+
+        tree_sha = "c" * 40
+        blob_sha = "d" * 40
+        not_found = lambda u: urllib.error.HTTPError(u, 404, "Not Found", hdrs={}, fp=io.BytesIO(b"not found"))
+        responses = [
+            not_found("https://api.github.com/commits"),
+            {"sha": HEAD, "commit": {"tree": {"sha": tree_sha}}},
+            {"object": {"sha": HEAD}},
+            not_found("https://api.github.com/contents"),
+            {"sha": blob_sha},
+        ]
+        with patch.object(publication, "_github_get_json", side_effect=responses) as get_json, \
+                patch.object(publication.time, "sleep") as sleeper, \
+                patch.object(publication, "git_text", side_effect=[tree_sha, blob_sha]):
+            res = publication.verify_github_api(
+                Path("."), TARGET, "codex/sample", HEAD, ["scripts/sample.py"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(sleeper.call_count, 2)
+        self.assertEqual(get_json.call_count, 5)
+
+        for code in (401, 403, 429):
+            with self.subTest(code=code):
+                err = urllib.error.HTTPError(
+                    "https://api.github.com/...", code, f"HTTP {code}", hdrs={}, fp=io.BytesIO(b"denied"))
+                with patch.object(publication, "_github_get_json", side_effect=err) as no_retry_mock, \
+                        patch.object(publication.time, "sleep") as sleeper, \
+                        patch.object(publication, "git_text", return_value=tree_sha):
+                    fail_res = publication.verify_github_api(
+                        Path("."), TARGET, "codex/sample", HEAD, ["scripts/sample.py"])
+                self.assertFalse(fail_res["ok"])
+                self.assertEqual(fail_res["reason"], f"github-api-http-{code}")
+                self.assertEqual(no_retry_mock.call_count, 1)
+                sleeper.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

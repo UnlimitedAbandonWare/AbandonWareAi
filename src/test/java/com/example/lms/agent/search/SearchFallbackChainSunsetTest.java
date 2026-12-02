@@ -74,4 +74,40 @@ class SearchFallbackChainSunsetTest {
         assertEquals("rate_limited", res.trace().get("fallbackReason"));
         assertEquals(GrokCliSunsetPolicy.REASON_AUTO_DISABLED, res.trace().get("transitionState"));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void deterministicBraveReexploreDoesNotAttributeStageToGeminiFlashWhenGatewayAbsent() {
+        var postClock = Clock.fixed(Instant.parse("2026-12-12T15:00:00Z"), ZoneOffset.UTC);
+        var env = new MockEnvironment()
+                .withProperty("gemini.search.model", "gemini-3.8-flash")
+                .withProperty("gemini.search.augmentation.expansion-enabled", "true");
+        var beans = new StaticListableBeanFactory();
+        var backends = spy(new SearchFallbackChain.Backends(
+                beans.getBeanProvider(GeminiGateway.class), beans.getBeanProvider(BraveSearchService.class),
+                beans.getBeanProvider(NaverSearchService.class), beans.getBeanProvider(BraveRateLimitState.class), env));
+        doReturn(false).when(backends).geminiReady(anyString());
+        doReturn("").when(backends).braveSkipReason();
+        doReturn(SearchFallbackChain.Answer.failed("empty_results", true, false))
+                .when(backends).brave(eq("antigravity toS release"), any(Duration.class));
+        doReturn(SearchFallbackChain.Answer.failed("empty_results", false, false))
+                .when(backends).hybrid(anyString(), any(Duration.class));
+        doReturn(new SearchFallbackChain.Answer(new AgentResult("brave-search", "PARTIAL", "verified snippet",
+                List.of(new Citation("Terms", "https://antigravity.google/terms", "brave")),
+                "brave", null, 0, "brave_ok", Map.of()),
+                null, true, false))
+                .when(backends).brave(argThat(q -> q != null && !q.equals("antigravity toS release")), any(Duration.class));
+
+        var cli = mock(CliSearchBridge.class);
+        when(cli.enabled()).thenReturn(false);
+        var gov = new GeminiSearchSpendGovernor(env, postClock, spend.resolve("spend-reexplore"));
+        var chain = new SearchFallbackChain(backends, cli, gov, env, null, postClock);
+
+        AgentResult res = chain.search(new AgentRequest("antigravity toS release", List.of(), "api", "api", Duration.ofSeconds(15), Map.of()));
+        assertEquals("PARTIAL", res.status());
+        assertEquals("brave", res.provider());
+        List<Map<String, Object>> stages = (List<Map<String, Object>>) res.trace().get("stages");
+        assertTrue(stages.stream().anyMatch(s -> "brave-variant-reexplore".equals(s.get("stage"))));
+        assertFalse(stages.stream().anyMatch(s -> "gemini-flash-reexplore".equals(s.get("stage"))));
+    }
 }

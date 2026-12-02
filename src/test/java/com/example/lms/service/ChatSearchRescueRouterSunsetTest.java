@@ -38,18 +38,18 @@ class ChatSearchRescueRouterSunsetTest {
         assertEquals(Provider.GROK_CLI, preDecision.selected());
         assertEquals(1, grokCalls.get());
 
-        // 2. Pre-cutoff unavailable: Gemini fails with quota, Grok unavailable (RATE_LIMITED) -> no infinite retry, records attempt
+        // 2. Pre-cutoff unavailable: Gemini fails with quota, Grok unavailable (OUTAGE) -> no infinite retry, records attempt
         var unavailableCalls = new AtomicInteger();
         var unavailableDecision = preRouter.search(true, () -> 5_000L,
                 rem -> Reply.failure(Outcome.QUOTA_EXCEEDED),
                 rem -> {
                     unavailableCalls.incrementAndGet();
-                    return Reply.failure(Outcome.RATE_LIMITED);
+                    return Reply.failure(Outcome.OUTAGE);
                 });
         assertNull(unavailableDecision.selected());
         assertEquals(1, unavailableCalls.get());
         assertTrue(unavailableDecision.attempts().stream()
-                .anyMatch(a -> a.provider() == Provider.GROK_CLI && a.outcome() == Outcome.RATE_LIMITED && a.backendInvoked()));
+                .anyMatch(a -> a.provider() == Provider.GROK_CLI && a.outcome() == Outcome.OUTAGE && a.backendInvoked()));
 
         // 3. Post-cutoff (2026-12-13 00:00 KST): Grok auto-disabled, Gemini Flash handles cleanly
         var postRouter = new ChatSearchRescueRouter(Clock.fixed(AT_KST, ZoneId.of("Asia/Seoul")), new MockEnvironment());

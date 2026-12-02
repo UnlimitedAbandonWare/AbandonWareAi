@@ -363,6 +363,22 @@ def _github_get_bytes(url: str) -> bytes:
         return resp.read()
 
 
+def _github_retry_call(fn, *, attempts: int = 4, delay_s: float = 1.5):
+    limit = max(1, int(attempts))
+    for attempt in range(limit):
+        try:
+            return fn()
+        except urllib.error.HTTPError as exc:
+            if (exc.code in (401, 403, 429)
+                    or exc.code not in (404, 422, 500, 502, 503, 504)
+                    or attempt + 1 >= limit):
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt + 1 >= limit:
+                raise
+        time.sleep(delay_s)
+
+
 def _verify_github_rate_limit_fallback(repo: Path, owner: str, repo_name: str, branch: str,
                                       candidate_oid: str, paths_to_check: list[str], summary: dict) -> dict:
     branch_sha = remote_oid(repo, branch, False)
@@ -370,9 +386,9 @@ def _verify_github_rate_limit_fallback(repo: Path, owner: str, repo_name: str, b
     if branch_sha != candidate_oid:
         summary["reason"] = "remote-branch-mismatch"
         return summary
-    patch_head = _github_get_bytes(
+    patch_head = _github_retry_call(lambda: _github_get_bytes(
         f"https://github.com/{owner}/{repo_name}/commit/{candidate_oid}.patch"
-    )[:120].decode("utf-8", errors="replace")
+    ))[:120].decode("utf-8", errors="replace")
     if not patch_head.startswith(f"From {candidate_oid} "):
         summary["reason"] = "remote-commit-or-tree-mismatch"
         return summary
@@ -380,9 +396,9 @@ def _verify_github_rate_limit_fallback(repo: Path, owner: str, repo_name: str, b
     for rel in paths_to_check:
         local_blob = git_text(repo, "rev-parse", "--verify", f"{candidate_oid}:{rel}")
         encoded = urllib.parse.quote(rel, safe="/")
-        raw_bytes = _github_get_bytes(
-            f"https://raw.githubusercontent.com/{owner}/{repo_name}/{candidate_oid}/{encoded}"
-        )
+        raw_bytes = _github_retry_call(lambda enc=encoded: _github_get_bytes(
+            f"https://raw.githubusercontent.com/{owner}/{repo_name}/{candidate_oid}/{enc}"
+        ))
         remote_blob = hashlib.sha1(f"blob {len(raw_bytes)}\0".encode("ascii") + raw_bytes).hexdigest()
         matched = bool(OID.fullmatch(local_blob) and remote_blob == local_blob)
         summary["pathChecks"].append({"path": rel, "localBlob": local_blob,
@@ -409,9 +425,9 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
     summary: dict = {"owner": owner, "repo": repo_name, "branch": branch,
                      "commitOid": candidate_oid, "pathChecks": [], "ok": False}
     try:
-        commit_doc = _github_get_json(
+        commit_doc = _github_retry_call(lambda: _github_get_json(
             f"https://api.github.com/repos/{owner}/{repo_name}/commits/{candidate_oid}"
-        )
+        ))
         remote_tree = ((commit_doc.get("commit") or {}).get("tree") or {}).get("sha")
         branch_sha = None
         for attempt in range(4):
@@ -447,9 +463,9 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
         for rel in paths_to_check:
             local_blob = git_text(repo, "rev-parse", "--verify", f"{candidate_oid}:{rel}")
             encoded = urllib.parse.quote(rel, safe="/")
-            content_doc = _github_get_json(
-                f"https://api.github.com/repos/{owner}/{repo_name}/contents/{encoded}?ref={candidate_oid}"
-            )
+            content_doc = _github_retry_call(lambda enc=encoded: _github_get_json(
+                f"https://api.github.com/repos/{owner}/{repo_name}/contents/{enc}?ref={candidate_oid}"
+            ))
             remote_blob = content_doc.get("sha") if isinstance(content_doc, dict) else None
             matched = bool(OID.fullmatch(local_blob) and remote_blob == local_blob)
             summary["pathChecks"].append({"path": rel, "localBlob": local_blob,

@@ -132,11 +132,14 @@ public class SearchFallbackChain {
 
         if (augmenter.shouldReexplore(request.message(), List.of(), brave.result().reasonCode(), remaining(deadline))
                 && backends.braveSkipReason().isBlank()) {
-            var expanded = augmenter.expandQuery(request.message(), remaining(deadline), null);
+            var expanded = augmenter.expandQuery(request.message(), remaining(deadline), backends.geminiGateway());
             if (expanded.expanded() && !expanded.query().equalsIgnoreCase(request.message())) {
-                Answer reexplored = timed(stages, "gemini-flash-reexplore", () -> remaining(deadline).isZero()
+                boolean geminiExpanded = expanded.actualModel() != null && !expanded.actualModel().isBlank();
+                String reexploreStage = geminiExpanded ? "gemini-flash-reexplore" : "brave-variant-reexplore";
+                Answer reexplored = timed(stages, reexploreStage, () -> remaining(deadline).isZero()
                         ? Answer.failed("request_budget", false, false)
-                        : backends.brave(expanded.query(), remaining(deadline)));
+                        : backends.brave(expanded.query(), remaining(deadline)),
+                        Map.of("geminiExpanded", geminiExpanded));
                 if (usable(reexplored)) {
                     return finish(reexplored, request.message(), model, firstReason, sunset, true, true, stages, start);
                 }
@@ -318,6 +321,10 @@ public class SearchFallbackChain {
             this.naver = naver.getIfAvailable();
             this.lanes = lanes.getIfAvailable();
             this.env = env;
+        }
+
+        GeminiGateway geminiGateway() {
+            return gateway;
         }
 
         private GeminiGateway.RouterSpec spec(String model, Duration budget) {

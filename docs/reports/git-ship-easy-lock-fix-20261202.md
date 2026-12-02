@@ -46,7 +46,7 @@
 - **20-Devin 플릿 편성 및 실행**: `data/agent-handoff/devin-fleet/agy-ff0cd6d8f90fd653bfc2efe0.plan.json` (20개 작업, 충돌 0) 검증·출격 후 실시간 공급자 상한(`providerCap=1..2`, `effectiveSlots=0`, `cpu_wait`, 권고 `SOL_62_TAKEOVER_P0`)에 따라 `d01` 읽기 전용 1건 대기 상태에서 핵심 구현을 `SOL 6.2` 및 부모 에이전트가 적시에 인수·완료했습니다.
 - **SOL 6.2 이중 교차 검증**:
   - `SOL 6.2 #1` (설계·구현 주도): `ShipLock` 6종 상태 모델, 사이드카 프로토콜, 슬라이스 재대기, 보고·영수증 분리, 회귀 테스트 보강 수행.
-  - `SOL 6.2 #2` (독립 검증, 읽기 전용): 1~4차 잠금·보고 체계 검증 `verdict: PASS` (`data/agent-handoff/agy-codex/20261202-lockfix-sol62-2-r4/last_message.md`, `defects: []`) 후, 실환경 Live Check 2에서 드러난 `git_staged_guard` 격리 인덱스 보류 및 스키마 검증에 대해 5~6차 지적 사항을 모두 보완해 7차(`data/agent-handoff/agy-codex/20261202-lockfix-sol62-2-r7b/last_message.md`) 최종 **`verdict: PASS`, `defects: []`, `LOOP_CHECKS: 3/3`** 판정을 획득했습니다.
+  - `SOL 6.2 #2` (독립 검증, 읽기 전용): 1~4차 잠금·보고 체계 검증 `verdict: PASS` (`data/agent-handoff/agy-codex/20261202-lockfix-sol62-2-r4/last_message.md`, `defects: []`), 5~7차 격리 인덱스 가드 스키마 검증 `verdict: PASS` (`data/agent-handoff/agy-codex/20261202-lockfix-sol62-2-r7b/last_message.md`, `defects: []`), 8차 푸시 후 GitHub CDN 지연 비인증 재시도(`scripts/git_conditional_push.py` `_github_retry_call`, `401/403/429` 무재시도 및 영수증 `verification` 보존) 검증 `verdict: PASS` (`data/agent-handoff/agy-codex/20261202-lockfix-sol62-2-r8/last_message.md`, `defects: []`, `LOOP_CHECKS: 6/6`).
 
 ---
 
@@ -63,11 +63,12 @@
 - `scripts/test_git_ship_sync.py`: `11/11` OK
 - `scripts/test_gitignore_hygiene.py`: `1/1` OK
 - `scripts.test_git_tools_cli` + `scripts.test_git_ship_release_main`: `50/50` OK
-- `scripts/test_git_conditional_push.py`: `8/8` OK
+- `scripts/test_git_conditional_push.py`: `9/9` OK (`_github_retry_call` CDN 지연 재시도 및 `401/403/429` 무재시도 포함)
 - `scripts/test_git_backlog_triage.py`: `4/4` OK
 - `scripts/test_daily_git_autocommit.ps1`: `20/20` OK (`{"total":20,"passed":20}`)
 - `scripts/git_secret_guard.ps1 -SelfTest`: `[AWX][git-guard][self-test] PASS`
 
 ### 4.2 Windows 탐색기 무인자 실환경 인수 검증
 - **Live Check 1 (잠금 시간 초과 시 정확한 진단 + 영수증 보호)**: `PID 22140`이 `ship.lock` (`단계: push`) 보유 중 `cmd.exe /d /c ""C:\AbandonWare\demo-1\demo-1\src\Git-Ship-Easy.bat" "` 무인자 실행 시 `exit=3`, `var/codex-assist-git-ship/ship.lock - 활성 작업 대기 초과 (PID 22140, 단계 push, ...)`, `3. 로컬 SHA: 322ba1f78e840e06f6561e990673420b4280cdd0`, `4. 원격 SHA: 25b8716650714a28b272023cc8d140af569c4ed3`, `5~7: 미확인`, `last-ship.json` SHA-256 불변(`c88f30dca92e90dbd9d56449f0838620b03ba22b28c76412fccfdc82bdf6e118`), `last-failed-attempt.json` 분리 기록 확인 완료.
-- **Live Check 2·3**: 본 보고서 반영 이후 이어지는 30초 초과 실잠금 대기 후 자동 커밋·푸시·원격 트리 일치 검증 및 비정상 종료 `[복구]`·이중 동시 실행 무중복 `noop` 검증의 최종 영수증은 `var/git-ship-easy/last-ship.json` 및 `var/git-ship-easy/last-success.json`에 기록됩니다.
+- **Wave 1 실환경 반영 (`task-1913`)**: `PID 43144`가 `ship.lock` (`단계: push`) 40초 점유 중 30초 슬라이스를 넘는 `37.2s` 협동 대기 후 자동 재개하여, `scripts/test_sol62_fallback_executor.py`(`pre-commit-guard:provider-key`)만 격리 보류하고 핵심 파일 **82개**(`scripts-ops 34, test-harness 29, backend-core 7, docs-skills 6, web-ui 3, build-config 2, rag-llm 1`)를 로컬 `3cd2ca94486a2ecae69e8784b0896be81928def7` → 원격 `origin/codex/owned-runtime-browser-restart` `0c5af451127931589445e358db47224505140a7a` (`tree = c9c332f2da102f069e519977a1f2615bb6c26d02`)에 푸시 완료(`verify_github_api` 후속 확인 `ok=True`, 5/5 blob SHA 일치).
+- **Live Check 2·3**: GitHub CDN 비인증 재시도 패치 및 본 보고서 반영 이후 최종 Live Check 2(`exit=0` 및 `var/git-ship-easy/last-success.json` 갱신)와 비정상 종료 `[복구]`·이중 동시 실행 무중복 `noop` 검증(Live Check 3)의 최종 영수증은 `var/git-ship-easy/last-ship.json` 및 `var/git-ship-easy/last-success.json`에 기록됩니다.

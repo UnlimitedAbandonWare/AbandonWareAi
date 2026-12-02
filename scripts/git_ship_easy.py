@@ -1303,7 +1303,7 @@ def _one_click_sync(g, root, remote, max_retries, is_local, sync, summary):
                    localSha=result.get("localHeadAfter") or result.get("localHead") or summary["localSha"],
                    pushMode=result.get("pushMode") or ("noop" if status == "noop" else None),
                    pushAttempts=result.get("pushAttempts", 0))
-    for key in ("projection", "localHeadPreserved", "backoffSleeps", "candidateOid", "publishedOid"):
+    for key in ("projection", "localHeadPreserved", "backoffSleeps", "candidateOid", "publishedOid", "verification"):
         if key in result:
             summary[key] = result[key]
     if not verified:
