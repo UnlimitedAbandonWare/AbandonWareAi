@@ -56,8 +56,9 @@ class FreeTierPolicyTests(unittest.TestCase):
             ("--provider=litellm",), ("--openrouter-api-key=fixture-byok",),
             ("--litellm-url", "fixture-endpoint"), ("--config-location=fixture-config",),
             ("--model-location=fixture-model-directory",), ("--agent=fixture-custom-agent",),
-            ("--trust-project",), ("--model", "gpt-luna"),
-            ("--model=junie-lite", "--model=sonnet"),
+            ("--trust-project",), ("--model-default-locations=true",),
+            ("--agent-default-location=true",), ("--config-default-locations=true",),
+            ("--model", "gpt-luna"), ("--model=junie-lite", "--model=sonnet"),
             ("--model",), ("--model=",), ("--",),
         )
         for args in cases:
@@ -260,6 +261,30 @@ class LlmUsageTelemetryTests(unittest.TestCase):
             bad_cfg = policy.check_junie_config_files(project=root, user_home=home)
             self.assertFalse(bad_cfg["ok"])
             self.assertEqual(bad_cfg["reason"], "blocked_junie_config_byok")
+
+        # Strict per-entry cost & expired project recheck checks (SOL #1 v2 findings).
+        for bad_usage_doc in (
+            {"result": "READY", "llmUsage": [{"model": "junie-lite"}]},
+            {"result": "READY", "llmUsage": [{"model": "junie-lite", "cost": "unknown"}]},
+            {"result": "READY", "llmUsage": [{"model": "junie-lite", "cost": "NaN"}]},
+            {"result": "READY", "llmUsage": [{"model": "junie-lite", "cost": True}]},
+            {"result": "READY", "llmUsage": [{"model": "junie-lite", "cost": 0.0}, {"cost": 0.0}]},
+        ):
+            with self.subTest(bad_usage_doc=bad_usage_doc):
+                res_bad = policy.classify_junie_outcome(0, "", "", bad_usage_doc)
+                self.assertTrue(res_bad["billingRisk"])
+                self.assertEqual(res_bad["outcome"], "EXECUTION_FAILED")
+                tel_bad = policy.validate_junie_execution_telemetry(bad_usage_doc)
+                self.assertFalse(tel_bad["ok"])
+                self.assertTrue(tel_bad["billingRisk"])
+
+        expired_pol = policy.check_free_tier_policy(
+            env={},
+            now=BEFORE_RECHECK,
+            policy_recheck_kst="2020-01-01T00:00:00+09:00",
+        )
+        self.assertFalse(expired_pol["ok"])
+        self.assertEqual(expired_pol["reason"], "policy_recheck_required")
 
 
 if __name__ == "__main__":

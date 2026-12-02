@@ -318,6 +318,91 @@ class JunieProviderAdapterTests(unittest.TestCase):
             self.assertFalse(declined["ok"])
             self.assertEqual(declined["reason"], "router_declined:devin")
 
+    def test_concurrent_direct_runs_respect_cap_and_recheck_expiry_and_strict_cost(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            root, store = self._init_project(td, enabled=True)  # cap=2
+            # 1) 5 concurrent direct run_task calls MUST admit only 2 simultaneously.
+            entered = []
+            release_gate = threading.Event()
+            lock = threading.Lock()
+
+            def blocking_run(cmd, **kwargs):
+                with lock:
+                    entered.append(len(entered) + 1)
+                release_gate.wait(timeout=5.0)
+                json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                doc = {"sessionId": f"s-{len(entered)}", "result": "OK", "llmUsage": [{"model": "junie-lite/gpt-6-luna", "cost": 0.0}]}
+                json_file.write_text(json.dumps(doc), encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout=json.dumps(doc), stderr="")
+
+            results = []
+            threads = []
+            with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                 patch("junie_provider_adapter.subprocess.run", side_effect=blocking_run):
+                for idx in range(5):
+                    th = threading.Thread(
+                        target=lambda i=idx: results.append(
+                            adapter.run_task(
+                                task=f"Direct {i}", project=root, access="read-only",
+                                worker=f"dw-{i}", store=store, out_dir=root / f"direct-{i}",
+                            )
+                        )
+                    )
+                    threads.append(th)
+                    th.start()
+                deadline = adapter.time.monotonic() + 3.0
+                while adapter.time.monotonic() < deadline and (len(entered) + sum(1 for r in results if not r.get("ok"))) < 5:
+                    adapter.time.sleep(0.02)
+                release_gate.set()
+                for th in threads:
+                    th.join(timeout=5.0)
+
+            self.assertEqual(len(results), 5)
+            self.assertEqual(len(entered), 2)
+            self.assertEqual(sum(1 for r in results if r.get("ok")), 2)
+            capped = [r for r in results if r.get("reason") == "concurrency_cap_reached"]
+            self.assertEqual(len(capped), 3)
+            self.assertTrue(all(r.get("providerAttempts") == 0 for r in capped))
+
+            # After release, another direct call succeeds cleanly.
+            with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                 patch("junie_provider_adapter.subprocess.run", side_effect=blocking_run):
+                after = adapter.run_task(task="After", project=root, access="read-only", store=store, out_dir=root / "direct-after")
+            self.assertTrue(after["ok"])
+
+            # 2) Missing or unparseable cost in llmUsage MUST fail closed with billingRisk=True.
+            for idx, bad_doc in enumerate((
+                {"sessionId": "s-nocost", "result": "OK", "llmUsage": [{"model": "junie-lite"}]},
+                {"sessionId": "s-badcost", "result": "OK", "llmUsage": [{"model": "junie-lite", "cost": "unknown"}]},
+            )):
+                def fake_bad(cmd, payload=bad_doc, **kwargs):
+                    json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                    json_file.write_text(json.dumps(payload), encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+                with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                     patch("junie_provider_adapter.subprocess.run", side_effect=fake_bad):
+                    bad_res = adapter.run_task(
+                        task="Cost check", project=root, access="read-only",
+                        store=store, out_dir=root / f"out-badcost-{idx}",
+                    )
+                self.assertFalse(bad_res["ok"])
+                self.assertTrue(bad_res["billingRisk"])
+
+            # 3) Expired junie_lite_policy_recheck_kst in project YAML MUST refuse before spawning.
+            (root / "configs/agent-roles.yaml").write_text(
+                "junie_lite_enabled: true\njunie_lite_max_concurrent: 2\njunie_lite_policy_recheck_kst: '2020-01-01T00:00:00+09:00'\n",
+                encoding="utf-8",
+            )
+            with patch("junie_provider_adapter.subprocess.run") as mock_exp:
+                exp_res = adapter.run_task(task="Expired", project=root, access="read-only", store=store, out_dir=root / "out-exp")
+            self.assertFalse(exp_res["ok"])
+            self.assertEqual(exp_res["reason"], "policy_recheck_required")
+            self.assertEqual(exp_res["providerAttempts"], 0)
+            mock_exp.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

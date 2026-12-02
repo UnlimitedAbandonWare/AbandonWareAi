@@ -32,7 +32,9 @@ BLOCKED_FLAGS = frozenset({
     "--anthropic-api-key", "--grok-api-key", "--meta-api-key", "--openrouter-api-key",
     "--google-api-key", "--litellm-url", "--litellm-api-key",
     "--config-location", "--model-location", "--agent", "--agent-location",
-    "--trust-project",
+    "--trust-project", "--model-default-locations", "--agent-default-location",
+    "--config-default-locations", "--mcp-default-locations", "--mcp-location",
+    "--extensions-default-location",
 })
 _BYOK_CONFIG_KEYS = frozenset({
     "provider", "byok", "apikey", "api_key", "openai", "anthropic", "google",
@@ -167,10 +169,23 @@ def check_free_tier_policy(
     env: Mapping[str, str] | None = None,
     now: datetime | None = None,
     allow_after_expiry: bool = False,
+    policy_recheck_kst: str | None = None,
 ) -> dict[str, object]:
     """Return an admission receipt. On success, launch with its explicit modelArg."""
     source = os.environ if env is None else env
     current = datetime.now(timezone.utc) if now is None else now
+    recheck_text = (policy_recheck_kst or POLICY_RECHECK_UNTIL_KST).strip()
+    recheck_exclusive: datetime | None = _RECHECK_EXCLUSIVE
+    if policy_recheck_kst is not None:
+        try:
+            parsed_recheck = datetime.fromisoformat(recheck_text)
+            if parsed_recheck.utcoffset() is None:
+                recheck_exclusive = None
+            else:
+                recheck_exclusive = parsed_recheck.astimezone(timezone.utc) + timedelta(seconds=1)
+        except ValueError:
+            recheck_exclusive = None
+
     reason = "free_tier_allowed"
     if requested_tier != JUNIE_FREE_TIER:
         reason = "blocked_tier"
@@ -182,7 +197,9 @@ def check_free_tier_policy(
         reason = args_reason
     elif current.utcoffset() is None:
         reason = "invalid_policy_time"
-    elif current >= _RECHECK_EXCLUSIVE and not allow_after_expiry:
+    elif recheck_exclusive is None and not allow_after_expiry:
+        reason = "policy_recheck_required"
+    elif recheck_exclusive is not None and current.astimezone(timezone.utc) >= recheck_exclusive and not allow_after_expiry:
         reason = "policy_recheck_required"
 
     ok = reason == "free_tier_allowed"
@@ -192,7 +209,7 @@ def check_free_tier_policy(
         "modelArg": JUNIE_FREE_TIER if ok else None,
         "observedModel": None,
         "paidFallbackBlocked": True,
-        "policyRecheckKst": POLICY_RECHECK_UNTIL_KST,
+        "policyRecheckKst": recheck_text,
         "notice": _NOTICE,
         "reason": reason,
     }
@@ -265,24 +282,28 @@ def _document_diagnostics(doc: Mapping) -> tuple[list[str], bool]:
     return lines, failed
 
 
-def _positive_cost(value: object) -> bool:
+def _parse_exact_zero_cost(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return False
     try:
-        amount = Decimal(str(value))
-        return amount.is_finite() and amount > 0
+        amount = Decimal(str(value).strip())
+        return amount.is_finite() and amount == 0
     except InvalidOperation:
         return False
+
+
+def _has_invalid_or_positive_cost(scope: Mapping) -> bool:
+    for name in ("cost", "costUsd", "totalCost", "totalCostUsd"):
+        if name in scope and scope.get(name) is not None:
+            if not _parse_exact_zero_cost(scope.get(name)):
+                return True
+    return False
 
 
 def _document_billing_risk(doc: Mapping) -> bool:
     usage = doc.get("usage")
     scopes = (doc, usage) if isinstance(usage, Mapping) else (doc,)
-    if any(
-        scope.get("paidFallback") is True
-        or any(_positive_cost(scope.get(name)) for name in ("cost", "costUsd", "totalCost", "totalCostUsd"))
-        for scope in scopes
-    ):
+    if any(scope.get("paidFallback") is True or _has_invalid_or_positive_cost(scope) for scope in scopes):
         return True
     for key in ("model", "modelId", "model_name"):
         top_model = doc.get(key)
@@ -292,18 +313,18 @@ def _document_billing_risk(doc: Mapping) -> bool:
     if isinstance(llm_usage, Sequence) and not isinstance(llm_usage, (str, bytes)):
         for entry in llm_usage:
             if not isinstance(entry, Mapping):
-                continue
-            if any(_positive_cost(entry.get(name)) for name in ("cost", "costUsd", "totalCost", "totalCostUsd")):
                 return True
-            model = entry.get("model")
-            if isinstance(model, str) and model.strip():
-                if not is_allowed_junie_lite_model(model):
-                    return True
+            if _has_invalid_or_positive_cost(entry):
+                return True
+            if not is_allowed_junie_lite_model(entry.get("model")):
+                return True
+            if "cost" not in entry or not _parse_exact_zero_cost(entry.get("cost")):
+                return True
     return False
 
 
 def validate_junie_execution_telemetry(doc: Mapping | None) -> dict[str, object]:
-    """Fail closed if nominal-exit-0 telemetry is missing, lacks llmUsage, or has billing risk."""
+    """Fail closed if nominal-exit-0 telemetry is missing, lacks zero-cost llmUsage, or has billing risk."""
     if not isinstance(doc, Mapping):
         return {"ok": False, "reason": "missing_json_output", "billingRisk": False}
     if _document_billing_risk(doc):
@@ -311,12 +332,14 @@ def validate_junie_execution_telemetry(doc: Mapping | None) -> dict[str, object]
     llm_usage = doc.get("llmUsage")
     if not isinstance(llm_usage, Sequence) or isinstance(llm_usage, (str, bytes)) or not llm_usage:
         return {"ok": False, "reason": "missing_usage_telemetry", "billingRisk": False}
-    has_allowed_model = any(
-        isinstance(entry, Mapping) and is_allowed_junie_lite_model(entry.get("model"))
-        for entry in llm_usage
-    )
-    if not has_allowed_model:
-        return {"ok": False, "reason": "missing_usage_telemetry", "billingRisk": False}
+    for entry in llm_usage:
+        if (
+            not isinstance(entry, Mapping)
+            or not is_allowed_junie_lite_model(entry.get("model"))
+            or "cost" not in entry
+            or not _parse_exact_zero_cost(entry.get("cost"))
+        ):
+            return {"ok": False, "reason": "billing_risk_detected", "billingRisk": True}
     telemetry = extract_junie_telemetry(doc)
     return {"ok": True, "reason": "telemetry_verified", "billingRisk": False, **telemetry}
 

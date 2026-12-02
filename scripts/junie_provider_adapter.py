@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -40,6 +41,135 @@ DEFAULT_TIMEOUT_SEC = 300
 MIN_FREE_RAM_GB = 4.0
 MAX_CPU_PCT = 87.0
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_INPROC_LOCK = threading.Lock()
+_INPROC_ACTIVE: dict[str, int] = {}
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_uint(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_slots_dir(store: Path, inproc_key: str) -> Path:
+    cand = store / "junie-slots"
+    try:
+        cand.mkdir(parents=True, exist_ok=True)
+        probe = cand / f".probe-{os.getpid()}-{threading.get_ident()}"
+        with probe.open("x", encoding="ascii") as fh:
+            fh.write("ok")
+        probe.unlink(missing_ok=True)
+        return cand
+    except OSError:
+        key_hash = hashlib.sha256(inproc_key.encode("utf-8")).hexdigest()[:12]
+        fb = Path(tempfile.gettempdir()) / "awx-junie-slots" / key_hash
+        fb.mkdir(parents=True, exist_ok=True)
+        return fb
+
+
+def _acquire_concurrency_slot(
+    store: Path,
+    roles_root: Path,
+    *,
+    cap: int,
+    worker: str,
+    run_id: str,
+    ttl_sec: int,
+) -> dict[str, object] | None:
+    inproc_key = str(roles_root.resolve()).lower()
+    with _INPROC_LOCK:
+        cur = _INPROC_ACTIVE.get(inproc_key, 0)
+        if cur >= cap:
+            return None
+        _INPROC_ACTIVE[inproc_key] = cur + 1
+
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    now_epoch = time.time()
+    expires_epoch = now_epoch + max(60, int(ttl_sec))
+    payload = json.dumps({
+        "token": token,
+        "pid": os.getpid(),
+        "worker": worker,
+        "runId": run_id,
+        "acquiredEpoch": now_epoch,
+        "expiresEpoch": expires_epoch,
+    })
+    try:
+        slots_dir = _resolve_slots_dir(store, inproc_key)
+        for idx in range(cap):
+            slot_path = slots_dir / f"slot-{idx}.lock"
+            for attempt in range(2):
+                try:
+                    with slot_path.open("x", encoding="utf-8") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                    return {"inprocKey": inproc_key, "slotPath": slot_path, "token": token}
+                except FileExistsError:
+                    if attempt > 0:
+                        break
+                    try:
+                        meta = json.loads(slot_path.read_text(encoding="utf-8", errors="replace"))
+                        owner_pid = int(meta.get("pid") or 0)
+                        exp_ep = float(meta.get("expiresEpoch") or 0.0)
+                        stale = (exp_ep > 0 and now_epoch >= exp_ep) or (
+                            owner_pid > 0 and owner_pid != os.getpid() and not _pid_is_alive(owner_pid)
+                        )
+                    except (OSError, ValueError, TypeError):
+                        stale = False
+                    if not stale:
+                        break
+                    try:
+                        slot_path.unlink(missing_ok=True)
+                    except OSError:
+                        break
+    except OSError:
+        pass
+
+    with _INPROC_LOCK:
+        rem = max(0, _INPROC_ACTIVE.get(inproc_key, 1) - 1)
+        if rem:
+            _INPROC_ACTIVE[inproc_key] = rem
+        else:
+            _INPROC_ACTIVE.pop(inproc_key, None)
+    return None
+
+
+def _release_concurrency_slot(slot: dict[str, object] | None) -> None:
+    if not slot:
+        return
+    slot_path = slot.get("slotPath")
+    token = slot.get("token")
+    if isinstance(slot_path, Path) and slot_path.is_file():
+        try:
+            meta = json.loads(slot_path.read_text(encoding="utf-8", errors="replace"))
+            if meta.get("token") == token:
+                slot_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    inproc_key = str(slot.get("inprocKey") or "")
+    if inproc_key:
+        with _INPROC_LOCK:
+            rem = max(0, _INPROC_ACTIVE.get(inproc_key, 1) - 1)
+            if rem:
+                _INPROC_ACTIVE[inproc_key] = rem
+            else:
+                _INPROC_ACTIVE.pop(inproc_key, None)
 
 
 def _utc_now() -> str:
@@ -291,7 +421,12 @@ def probe_status(root: Path = REPO_ROOT) -> dict[str, object]:
             version = None
     roles = read_roles_config(root)
     sanitized_env = policy.sanitized_junie_env(os.environ)
-    pol = policy.check_free_tier_policy(requested_tier=policy.JUNIE_FREE_TIER, model_arg=policy.JUNIE_FREE_TIER, env=sanitized_env)
+    pol = policy.check_free_tier_policy(
+        requested_tier=policy.JUNIE_FREE_TIER,
+        model_arg=policy.JUNIE_FREE_TIER,
+        env=sanitized_env,
+        policy_recheck_kst=str(roles["policyRecheckKst"]),
+    )
     return {
         "ok": True,
         "installed": exe is not None and version is not None,
@@ -411,11 +546,13 @@ def run_task(
         model_arg=model_arg or policy.JUNIE_FREE_TIER,
         extra_args=tuple(extra_args or ()),
         env=clean_env,
+        policy_recheck_kst=str(roles["policyRecheckKst"]),
     )
     if not pol["ok"]:
+        billing_risk = str(pol["reason"]) not in ("policy_recheck_required", "invalid_policy_time")
         return {
             "ok": False, "runId": run_id, "worker": wid, "reason": str(pol["reason"]),
-            "policyCheck": pol, "billingRisk": True, "providerAttempts": 0, "retrySafe": False,
+            "policyCheck": pol, "billingRisk": billing_risk, "providerAttempts": 0, "retrySafe": False,
         }
 
     cfg_check = policy.check_junie_config_files(project=project)
@@ -491,16 +628,15 @@ def run_task(
             "observedModels": [], "strippedEnvVars": stripped_vars, "command": cmd[:-1] + ["--task", "<redacted>"],
         }
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    claim_info = None
-    if access_norm == "edit":
-        claim_res = _coord_cmd("claim-edit", store, worker=wid, paths=norm_paths, ttl_sec=max(300, int(timeout) + 60))
-        if claim_res.get("status") != "claimed":
-            return {
-                "ok": False, "runId": run_id, "worker": wid, "reason": "claim_conflict",
-                "claim": claim_res, "allowedPaths": norm_paths, "providerAttempts": 0,
-            }
-        claim_info = claim_res.get("claim") if isinstance(claim_res.get("claim"), dict) else {}
+    cap = max(1, min(5, int(roles["maxConcurrent"])))
+    slot = _acquire_concurrency_slot(
+        store, roles_root, cap=cap, worker=wid, run_id=run_id, ttl_sec=max(120, int(timeout) + 60),
+    )
+    if slot is None:
+        return {
+            "ok": False, "runId": run_id, "worker": wid, "reason": "concurrency_cap_reached",
+            "maxConcurrent": cap, "providerAttempts": 0, "retrySafe": False,
+        }
 
     t0 = time.monotonic()
     exit_code: int | None = None
@@ -509,34 +645,48 @@ def run_task(
     pre_hashes: dict[str, str | None] = {}
     post_hashes: dict[str, str | None] = {}
     try:
-        # Capture preimages while holding the central edit claim so no concurrent writer alters the baseline.
+        run_dir.mkdir(parents=True, exist_ok=True)
+        claim_info = None
         if access_norm == "edit":
-            pre_hashes = _snapshot_hashes(project, norm_paths)
-        # IMPORTANT: pass input="" (empty EOF pipe), NEVER DEVNULL, to avoid Windows Java available0 IOException.
-        proc = subprocess.run(
-            cmd, cwd=str(project), input="", capture_output=True, text=True,
-            encoding="utf-8", errors="replace", env=clean_env, timeout=max(5, int(timeout)),
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        exit_code = proc.returncode
-        stdout_text = proc.stdout or ""
-        stderr_text = proc.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        exit_code = None
-        stdout_text = exc.stdout if isinstance(exc.stdout, str) else ""
-        stderr_text = exc.stderr if isinstance(exc.stderr, str) else ""
-    except OSError as exc:
-        exit_code = 1
-        stderr_text = f"spawn_error:{type(exc).__name__}"
-    finally:
-        # Capture postimages BEFORE releasing the central edit claim.
-        if access_norm == "edit":
-            post_hashes = _snapshot_hashes(project, norm_paths)
-        if access_norm == "edit" and claim_info is not None:
-            _coord_cmd(
-                "release-edit", store, worker=wid,
-                run_id=claim_info.get("runId"), claim_gen=claim_info.get("generation"),
+            claim_res = _coord_cmd("claim-edit", store, worker=wid, paths=norm_paths, ttl_sec=max(300, int(timeout) + 60))
+            if claim_res.get("status") != "claimed":
+                return {
+                    "ok": False, "runId": run_id, "worker": wid, "reason": "claim_conflict",
+                    "claim": claim_res, "allowedPaths": norm_paths, "providerAttempts": 0,
+                }
+            claim_info = claim_res.get("claim") if isinstance(claim_res.get("claim"), dict) else {}
+
+        try:
+            # Capture preimages while holding the central edit claim so no concurrent writer alters the baseline.
+            if access_norm == "edit":
+                pre_hashes = _snapshot_hashes(project, norm_paths)
+            # IMPORTANT: pass input="" (empty EOF pipe), NEVER DEVNULL, to avoid Windows Java available0 IOException.
+            proc = subprocess.run(
+                cmd, cwd=str(project), input="", capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=clean_env, timeout=max(5, int(timeout)),
+                creationflags=_CREATE_NO_WINDOW,
             )
+            exit_code = proc.returncode
+            stdout_text = proc.stdout or ""
+            stderr_text = proc.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            exit_code = None
+            stdout_text = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr_text = exc.stderr if isinstance(exc.stderr, str) else ""
+        except OSError as exc:
+            exit_code = 1
+            stderr_text = f"spawn_error:{type(exc).__name__}"
+        finally:
+            # Capture postimages BEFORE releasing the central edit claim.
+            if access_norm == "edit":
+                post_hashes = _snapshot_hashes(project, norm_paths)
+            if access_norm == "edit" and claim_info is not None:
+                _coord_cmd(
+                    "release-edit", store, worker=wid,
+                    run_id=claim_info.get("runId"), claim_gen=claim_info.get("generation"),
+                )
+    finally:
+        _release_concurrency_slot(slot)
     duration_ms = int((time.monotonic() - t0) * 1000)
 
     (run_dir / "stdout.txt").write_text(policy.redact_junie_text(stdout_text), encoding="utf-8")
@@ -621,6 +771,16 @@ def run_parallel_tasks(
             "ok": False, "reason": "junie_disabled", "rolesEnabled": False,
             "concurrency": 0, "totalTasks": len(tasks), "executed": 0, "succeeded": 0,
             "haltedReason": "junie_disabled", "results": [],
+        }
+    batch_pol = policy.check_free_tier_policy(
+        env=policy.sanitized_junie_env(os.environ),
+        policy_recheck_kst=str(roles["policyRecheckKst"]),
+    )
+    if not dry_run and not batch_pol["ok"]:
+        return {
+            "ok": False, "reason": str(batch_pol["reason"]),
+            "concurrency": 0, "totalTasks": len(tasks), "executed": 0, "succeeded": 0,
+            "haltedReason": str(batch_pol["reason"]), "results": [],
         }
     cap = max(1, min(5, int(roles["maxConcurrent"])))
     req_conc = int(concurrency)
