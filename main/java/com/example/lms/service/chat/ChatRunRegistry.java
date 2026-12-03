@@ -1233,6 +1233,16 @@ public class ChatRunRegistry {
         return run == null || !isInFlight(run.status);
     }
 
+    boolean permitsFinalizedAttachmentCapture(ChatRunExecutionContext context, long assistantMessageId) {
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return false;
+        synchronized (run.gate) {
+            return runs.get(run.sessionId) == run && !run.deletionFence
+                    && run.answerReceipt != null && Long.valueOf(assistantMessageId).equals(run.answerReceipt.messageId())
+                    && (run.status == Status.DONE || (run.status == Status.COMMITTING && leaseValid(run)));
+        }
+    }
+
     boolean claimContextPreparation(ChatRunExecutionContext context, String taskId, String version) {
         Run run = exactRun(context);
         if (run == null || taskId == null || version == null) return false;

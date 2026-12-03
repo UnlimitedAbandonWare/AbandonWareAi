@@ -717,6 +717,11 @@ public final class ChatRunExecutionContext {
         return registry.isCancellationRequested(this);
     }
 
+    /** Allows the committed answer's queued attachment capture to finish after normal stream completion. */
+    public boolean permitsFinalizedAttachmentCapture(long assistantMessageId) {
+        return registry.permitsFinalizedAttachmentCapture(this, assistantMessageId);
+    }
+
     public com.example.lms.routing.RunRoutingSnapshot routingSnapshot() {
         return registry.routingSnapshot(this);
     }

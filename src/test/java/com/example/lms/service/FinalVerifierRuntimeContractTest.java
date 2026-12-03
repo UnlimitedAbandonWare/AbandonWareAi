@@ -855,6 +855,113 @@ class FinalVerifierRuntimeContractTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void overlongOrdinaryDraftOnlyReleasesAnIndependentlyVerifiedCitedClaim(boolean known) {
+        String question = "Which recent product features should I evaluate first?";
+        String url = "https://example.org/project/release";
+        String feature = "Version 8.2 adds a workspace preview for local tests.";
+        String mark = "[W1](" + url + ")";
+        String supported = feature + " " + mark;
+        String dependent = "The remote control feature is ready for production. " + mark;
+        String caveat = "The next claim applies only to the beta channel.";
+        String original = "Use these generic checks before adoption.\n".repeat(15)
+                + supported + "\n\n" + caveat + "\n" + dependent;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, feature));
+        AtomicInteger judgeCalls = new AtomicInteger();
+        var claims = new ClaimVerifierService(new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                assertTrue(prompt.contains(caveat));
+                assertTrue(prompt.contains(supported));
+                assertTrue(prompt.contains(dependent));
+                judgeCalls.incrementAndGet();
+                return reply(known ? "{\"verdicts\":[true,false]}" : "{}");
+            }
+        }, null);
+
+        var result = claims.verifyOrdinaryAttributedSubset(question, original, "answer-model", passages);
+
+        assertEquals(1, judgeCalls.get());
+        assertEquals(known, result.outcomeKnown());
+        assertEquals(known, result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        if (known) {
+            assertEquals(supported, result.verifiedAnswer());
+            assertFalse(result.releaseBlocked());
+        } else {
+            assertTrue(result.releaseBlocked());
+        }
+    }
+
+    @Test
+    void overlongOrdinaryDraftCannotReleaseABareCitation() {
+        String url = "https://example.org/project/release";
+        String draft = "Unsupported details.\n".repeat(17) + "[W1](" + url + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+        ChatModel model = mock(ChatModel.class);
+        var checker = new ClaimVerifierService(model, null);
+
+        var result = checker.verifyOrdinaryAttributedSubset("What changed?", draft, "answer-model", passages);
+
+        assertTrue(result.releaseBlocked());
+        assertFalse(result.retainedSupportedSubset());
+        verifyNoInteractions(model);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void currentOfficialRepairChecksOneSourceBoundSubsetWithoutReusingTheDraft(boolean claimSupported) {
+        String question = "Which characters first launched and which returned in Astera's latest updates?";
+        String url = "https://example.org/official/astera/2026-11";
+        String story = "Aster's first playable release was on November 20, 2026.";
+        var sources = Map.of("W1", new ClaimVerifierService.WebPassage(url,
+                story + " Birch returned for a rerun on December 1, 2026."));
+        var repairs = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                repairs.incrementAndGet();
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                assertTrue(prompt.contains("rerun"));
+                assertFalse(prompt.contains("UnrelatedName"));
+                return reply("{\"status\":\"PARTIAL\",\"content\":\"" + story + " [W1]\"}");
+            }
+        };
+        var claims = mock(ClaimVerifierService.class);
+        String citedStory = story + " [W1](" + url + ")";
+        when(claims.verifyAttributedSubset(eq(question), eq(citedStory), eq("answer-model"), eq(sources)))
+                .thenReturn(new ClaimVerifierService.VerificationResult(
+                        claimSupported ? citedStory : "", List.of(), true, claimSupported, !claimSupported));
+        var result = verifier(model, mock(FactStatusClassifier.class), claims)
+                .verifyCurrentOfficialSubset(question, question, CONTEXT, "", "UnrelatedName just launched.",
+                        "answer-model", false, sources, sources, true);
+
+        assertEquals(1, repairs.get());
+        verify(claims).verifyAttributedSubset(eq(question), eq(citedStory), eq("answer-model"), eq(sources));
+        assertEquals(claimSupported, result.attributedRepairAccepted());
+        assertEquals(claimSupported, TraceStore.get("factVerifier.attributedRepair.accepted"));
+        assertEquals(!claimSupported, result.releaseBlocked());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(claimSupported ? citedStory : "", result.answer());
+    }
+
+    @Test
+    void currentOfficialRepairPreservesTheExistingPathForAnAlreadyCitedDraft() {
+        String question = "Which characters launched in Astera?";
+        String ordinaryQuestion = "Which characters launched in the current Astera release?";
+        String url = "https://example.org/official/astera/release";
+        String draft = FIRST + " [W1](" + url + ")";
+        var sources = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+        var service = spy(verifier(mock(ChatModel.class), mock(FactStatusClassifier.class),
+                mock(ClaimVerifierService.class)));
+        var expected = new FactVerifierService.DetailedVerificationResult(draft, "partial", true, false, false, false);
+        doReturn(expected).when(service).verifyOrdinaryWebSubset(ordinaryQuestion, CONTEXT, "", draft,
+                "answer-model", false, sources, true);
+
+        assertSame(expected, service.verifyCurrentOfficialSubset(question, ordinaryQuestion, CONTEXT, "", draft,
+                "answer-model", false, sources, sources, true));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"current_supported", "stale_release", "wrong_release_line", "unknown"})
     void externalFactJudgesTheBoundParagraphOnceWithoutRewriting(String scenario) {
         String url = "https://example.org/project/release-notes";

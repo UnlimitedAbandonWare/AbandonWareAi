@@ -90,6 +90,16 @@ public final class QueryIntentSignals {
     private static final Pattern REQUEST_HEAD = Pattern.compile(
             "(?iu)^(?:(?:please\\h+)?compare|(?:what(?:['’]s|\\h+is)\\h+)?(?:the\\h+)?(?:difference|comparison)"
                     + "\\h+(?:between|of)|between)\\h+");
+    private static final String WEB_SEARCH_FACET =
+            "(?:(?:현재|최신|standard|preview)\\h+){0,2}웹\\h+검색";
+    private static final Pattern TRAILING_WEB_SEARCH_FACET = Pattern.compile("(?iu)의\\h+" + WEB_SEARCH_FACET + "$");
+    private static final Pattern GROUPED_PRICE_UNIT = Pattern.compile("[0-9]{1,3}(?:,[0-9]{3})+");
+    private static final Pattern KO_WEB_SEARCH_PRICE_PAIR = Pattern.compile(
+            "(?iu)^(?<left>" + NAME + "?)(?:의\\h+" + WEB_SEARCH_FACET + ")?(?:와|과)\\h+"
+                    + "(?<right>" + NAME + "?)(?:의)?\\h+" + WEB_SEARCH_FACET
+                    + "(?:은|는|이|가)?\\h+(?:각각\\h+[^.!?]{0,38}?얼마[\\p{L}]*"
+                    + "|(?:공식\\h+)?(?:가격|비용)(?:은|는|을|를)?\\h+비교(?:해|하)[\\p{L}]*"
+                    + "(?:\\h+(?:줘|주세요))?)" + END);
     private static final Pattern AXIS_TAIL = Pattern.compile(
             "(?iu)(?:\\h+(?:" + AXIS_TERMS + ")" + PARTICLE + "?)+$");
     private static final String DOMAIN_SUFFIX = "(?:에서의|에서는|에서)";
@@ -449,6 +459,12 @@ public final class QueryIntentSignals {
     private static List<String> findPair(String text) {
         String sentences = VERSUS_DOT.matcher(text).replaceAll("vs");
         for (String clause : SENTENCE_SEPARATORS.split(sentences)) {
+            Matcher prices = KO_WEB_SEARCH_PRICE_PAIR.matcher(clause.strip());
+            if (prices.find()) {
+                String left = TRAILING_WEB_SEARCH_FACET.matcher(prices.group("left")).replaceFirst("");
+                List<String> matched = pair(left, entityStem(prices.group("right")));
+                if (!matched.isEmpty()) return matched;
+            }
             List<String> pair = explicitPair(clause.strip());
             if (!pair.isEmpty()) {
                 return pair;
@@ -1030,7 +1046,7 @@ public final class QueryIntentSignals {
         }
 
         public boolean hasExternalComparisonCue() {
-            if (!comparisonCue || hypotheticalOrQuoted || hasSpecialInput) {
+            if (!comparisonCue || hypotheticalOrQuoted || hasSpecialInput && !hasGroupedPriceUnitOnly()) {
                 return false;
             }
             String cue = cueText();
@@ -1054,6 +1070,13 @@ public final class QueryIntentSignals {
                 return false;
             }
             return factual || publicDomain || hasConcreteNamedOperands(entities) || recommendation;
+        }
+
+        private boolean hasGroupedPriceUnitOnly() {
+            var normalized = KoreanQueryNormalizer.normalize(rawQuery);
+            var spans = normalized.protectedSpans().values();
+            return !spans.isEmpty() && spans.stream().allMatch(value -> GROUPED_PRICE_UNIT.matcher(value).matches())
+                    && KO_WEB_SEARCH_PRICE_PAIR.matcher(cueVisibleText(normalized).strip()).find();
         }
 
         /** Whether an attributed passage mentions the attribute asked for in a prior-entity turn. */

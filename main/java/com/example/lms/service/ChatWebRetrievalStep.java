@@ -53,6 +53,29 @@ final class ChatWebRetrievalStep {
                              ContentRetriever webSearchRetriever, BooleanSupplier optionalFallback) {
         long webStartedNs = System.nanoTime();
         try {
+            if (request.approvedEvidence() == null && request.hints() != null && request.hints().isAllowWeb()
+                    && !request.lowBudget() && !request.hints().isStrikeMode() && !request.hints().isBypassMode()
+                    && !request.hints().isWebRateLimited() && webSearchRetriever instanceof WebSearchRetriever standard) {
+                var guard = GuardContextHolder.get();
+                String original = guard == null || guard.getUserQuery() == null || guard.getUserQuery().isBlank()
+                        ? request.query() : guard.getUserQuery();
+                if (WebSearchRetriever.requestsOfficialDocument(original)) {
+                    Object budget = request.metadata() == null ? null : request.metadata().get("webBudgetMs");
+                    long remaining = budget instanceof Number value && value.longValue() > 0L
+                            ? value.longValue() : Long.MAX_VALUE;
+                    Object mode = request.metadata() == null ? null : request.metadata().get("searchMode");
+                    if ((ChatRunExecutionContext.current() != null || TimeBudgetContext.get() != null)
+                            && (mode == null || "AUTO".equalsIgnoreCase(mode.toString()))) {
+                        // This single requested origin is not an index fan-out. Apply the existing
+                        // exact-document limit and answer reserve against the active request and stage deadlines.
+                        Object planBudget = request.metadata() == null ? null : request.metadata().get("plan.webBudgetMs");
+                        long limit = planBudget instanceof Number value ? value.longValue() : Long.MAX_VALUE;
+                        remaining = Math.min(limit, TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
+                    }
+                    var document = standard.fetchRequestedOfficialDocument(original, remaining, request.metadata());
+                    if (document != null) return List.of(document);
+                }
+            }
             List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
                     webSearchRetriever, optionalFallback);
             return applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
@@ -222,7 +245,7 @@ final class ChatWebRetrievalStep {
                 || (guard != null && (guard.isOfficialOnly() || guard.getDomainProfile() != null))
                 || Boolean.parseBoolean(Objects.toString(metadata.get("officialOnly"), "false"))
                 || metadata.get("domainProfile") != null
-                || terminalComparisonProviderReceipt()
+                || WebSearchRetriever.hasTerminalProviderReceipt()
                 || "live".equals(TraceStore.get("web.codex.control"))
                 || "only".equals(TraceStore.get("web.codex.control"))
                 // The standard retriever cannot enforce an explicitly pinned prefetch scope.
@@ -320,15 +343,6 @@ final class ChatWebRetrievalStep {
             TraceStore.put("rag.dynamic.comparisonGapSearch", "authority_unavailable");
             return null;
         }
-    }
-
-    private static boolean terminalComparisonProviderReceipt() {
-        return List.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.openai.attempt.runs", "web.exa.runs")
-                .stream().map(TraceStore::get)
-                .flatMap(value -> value instanceof List<?> records ? records.stream() : java.util.stream.Stream.empty())
-                .filter(Map.class::isInstance).map(Map.class::cast)
-                .map(record -> Objects.toString(record.get("httpStatus"), ""))
-                .anyMatch(status -> status.equals("401") || status.equals("403") || status.equals("429"));
     }
 
     private static boolean webHardDown(OrchestrationHints hints) {

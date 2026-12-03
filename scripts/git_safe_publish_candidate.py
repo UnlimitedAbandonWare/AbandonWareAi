@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,9 @@ TARGET = "github.com/unlimitedabandonware/abandonwareai"
 OID = re.compile(r"[0-9a-f]{40}")
 SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?")
 ZERO_OID = "0" * 40
+TREE_PATH_BATCH_SIZE = 75
+TREE_PATH_ARG_UNITS = 24_000  # Leave room for Git and the fixed arguments on Windows.
+BLOB_BATCH_SIZE = 16  # Bound each captured response to 16 * review.MAX_BYTES plus headers.
 REDIRECTS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
              "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
              "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
@@ -62,23 +66,89 @@ def commit_oid(root, ref):
     return oid
 
 
+def tree_path_batches(paths):
+    batch = []
+    batch_units = 0
+    for path in paths:
+        quoted = subprocess.list2cmdline([path])
+        arg_units = len(quoted.encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+        if batch and (len(batch) >= TREE_PATH_BATCH_SIZE
+                      or batch_units + arg_units > TREE_PATH_ARG_UNITS):
+            yield batch
+            batch = []
+            batch_units = 0
+        batch.append(path)
+        batch_units += arg_units
+    # A pathless ls-tree lists the entire tree.
+    yield batch
+
+
 def tree_entries(root, commit, paths):
-    raw = git(root, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths)
     entries = {}
-    for row in raw.rstrip(b"\0").split(b"\0") if raw else ():
-        header, path = row.split(b"\t", 1)
-        mode, kind, oid = header.decode("ascii").split()
-        entries[path.decode("utf-8")] = (mode, kind, oid)
+    for batch in tree_path_batches(paths):
+        raw = git(root, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *batch)
+        for row in raw.rstrip(b"\0").split(b"\0") if raw else ():
+            header, path = row.split(b"\t", 1)
+            mode, kind, oid = header.decode("ascii").split()
+            entries[path.decode("utf-8")] = (mode, kind, oid)
     return entries
 
 
 class SelectedBlobReader:
     def __init__(self, root):
         self.root = root
+        self.blobs = {}
+
+    def _query(self, mode, oids):
+        payload = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+        return git(self.root, "cat-file", mode, payload=payload)
+
+    def _read_batch(self, oids, max_keep):
+        oids = list(dict.fromkeys(oids))
+        if not oids:
+            return {}
+        if any(not OID.fullmatch(oid) for oid in oids):
+            raise CandidateError("invalid-blob-oid")
+
+        headers = self._query("--batch-check", oids).split(b"\n")
+        if len(headers) != len(oids) + 1 or headers[-1] != b"":
+            raise CandidateError("invalid-blob-batch-header")
+        blobs = {}
+        keep = {}
+        for oid, header in zip(oids, headers[:-1]):
+            fields = header.split(b" ")
+            if len(fields) != 3 or fields[:2] != [oid.encode("ascii"), b"blob"] or not fields[2].isdigit():
+                raise CandidateError("invalid-blob-batch-header")
+            size = int(fields[2])
+            blobs[oid] = (size, None)
+            if size <= max_keep:
+                keep[oid] = size
+
+        if keep:
+            response = io.BytesIO(self._query("--batch", keep))
+            for oid, size in keep.items():
+                if response.readline() != f"{oid} blob {size}\n".encode("ascii"):
+                    raise CandidateError("invalid-blob-batch-header")
+                body = response.read(size)
+                if len(body) != size or response.read(1) != b"\n":
+                    raise CandidateError("invalid-blob-batch-content")
+                blobs[oid] = (size, body)
+            if response.read(1):
+                raise CandidateError("invalid-blob-batch-content")
+        return blobs
+
+    def prefetch(self, oids, max_keep):
+        self.blobs.clear()
+        self.blobs = self._read_batch(oids, max_keep)
 
     def read(self, oid, max_keep):
-        size = int(git(self.root, "cat-file", "-s", oid))
-        return size, git(self.root, "cat-file", "blob", oid) if size <= max_keep else None
+        if oid in self.blobs:
+            size, body = self.blobs[oid]
+            if size > max_keep:
+                return size, None
+            if body is not None:
+                return size, body
+        return self._read_batch([oid], max_keep)[oid]
 
 
 def approved_entries(root, source, approved):
@@ -93,12 +163,17 @@ def approved_entries(root, source, approved):
     entries = tree_entries(root, source, sorted(approved))
     if set(entries) != set(approved):
         raise CandidateError("approved-paths-differ-from-source")
-    findings, scanned = [], set()
-    reader = SelectedBlobReader(root)
     for path, (mode, kind, oid) in entries.items():
         if kind != "blob" or mode not in {"100644", "100755"} or oid != approved[path]:
             raise CandidateError("approved-blob-mismatch")
-        review.scan_blob(reader, oid, path, findings, scanned)
+    findings, scanned = [], set()
+    reader = SelectedBlobReader(root)
+    paths = list(entries)
+    for start in range(0, len(paths), BLOB_BATCH_SIZE):
+        batch = paths[start:start + BLOB_BATCH_SIZE]
+        reader.prefetch((entries[path][2] for path in batch), review.MAX_BYTES)
+        for path in batch:
+            review.scan_blob(reader, entries[path][2], path, findings, scanned)
     if findings:
         raise CandidateError("approved-blob-failed-guard")
     return entries
@@ -213,15 +288,22 @@ def main():
     parser.add_argument("--base", default="origin/main")
     parser.add_argument("--source", required=True)
     parser.add_argument("--slug", required=True)
-    parser.add_argument("--approve", action="append", required=True, metavar="PATH=OID")
+    parser.add_argument("--approve", action="append", default=[], metavar="PATH=OID")
+    parser.add_argument("--approve-file", type=Path,
+                        help="UTF-8 file with one PATH=OID approval per line")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if not args.approve and args.approve_file is None:
+        parser.error("at least one --approve or an --approve-file is required")
     receipt = {"schemaVersion": "awx.git-safe-publish-candidate.v1", "localRef": None,
                "remainingHumanApprovals": ["GitHub push to the approved candidate branch", "GitHub main merge"]}
     code = 0
     try:
         approved = {}
-        for item in args.approve:
+        items = args.approve
+        if args.approve_file is not None:
+            items += args.approve_file.read_text(encoding="utf-8").rstrip("\n").split("\n")
+        for item in items:
             path, separator, oid = item.rpartition("=")
             if not separator or not path or path in approved:
                 raise CandidateError("invalid-approval")

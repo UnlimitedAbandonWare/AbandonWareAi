@@ -90,19 +90,41 @@ class AutoRefreshTest(unittest.TestCase):
         rec_dir = self.root / 'var/chat-vibe-refresh/cycles/cycle-coord-1'
         rec_dir.mkdir(parents=True)
         jar_sha = 'a' * 64
+        release = 'boot-' + jar_sha[:20]
+        running = {'main': {'release': release, 'alive': True, 'ready': True, 'pid': 42}}
         auto.refresh.save(self.root / 'run/g2-runtime/current.json',
-                          {'id': 'boot-' + jar_sha[:20], 'pid': 42})
+                          {'id': release, 'pid': 42, 'release': release})
         auto.refresh.save(rec_dir / 'receipt.json', {
             'verdict': 'PASS', 'mode': 'full', 'target': 'main',
             'cycleId': 'cycle-coord-1',
-            'build': {'packagedDigestsSha256': sig},
+            'build': {'packagedDigestsSha256': sig, 'sha256': jar_sha},
             'browser': {'verdict': 'PASS', 'buildId': 'fixture-build', 'jarSha256': jar_sha},
             'rollout': {'pid': 42},
         })
-        res = self.tick()
+        with patch.object(auto, 'runtime_status', return_value=running):
+            res = self.tick()
         self.assertEqual(res['status'], 'SYNCHRONIZED_FROM_CYCLE')
         self.assertEqual(res['cycleId'], 'cycle-coord-1')
         self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.build.assert_not_called()
+
+    def test_historical_dev_cycle_cannot_adopt_snapshot_after_runtime_rollback(self):
+        if self.state.exists():
+            self.state.unlink()
+        auto.initialize(self.root, self.state, 'dev', self.epoch)
+        self.change()
+        current = auto.digests(auto.source_snapshot(self.root))
+        sha = 'a' * 64
+        before_release = 'boot-' + 'b' * 20
+        auto.refresh.save(self.root / 'run/g2-runtime/dev.json', {'release': before_release})
+        auto.refresh.save(self.root / 'var/chat-vibe-refresh/cycles/old/receipt.json', {
+            'verdict': 'PASS', 'mode': 'full', 'target': 'dev', 'cycleId': 'old',
+            'build': {'packagedDigestsSha256': auto.snapshot_digest(current), 'sha256': sha},
+            'browser': {'verdict': 'PASS'}, 'rollout': {'pid': 42},
+        })
+        rolling_back = {'dev': {'release': before_release, 'alive': True, 'ready': True, 'pid': 43}}
+        with patch.object(auto, 'runtime_status', return_value=rolling_back):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
         self.build.assert_not_called()
 
     def test_other_thread_completion_cannot_publish_canceled_edit(self):
@@ -190,6 +212,17 @@ class AutoRefreshTest(unittest.TestCase):
         self.writer.return_value = True
         self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
         self.build.assert_not_called()
+
+    def test_manual_stop_defers_main_build_until_user_starts(self):
+        self.change()
+        self.completion()
+        marker = self.root / 'var/rag-launcher/manual-stop.json'
+        auto.refresh.save(marker, {'active': True})
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_MANUAL_START')
+        self.build.assert_not_called()
+        auto.refresh.save(marker, {'active': False})
+        self.assertEqual(self.tick()['status'], 'PASS')
+        self.build.assert_called_once()
 
     def test_new_edit_during_build_stops_before_runtime(self):
         self.change()
@@ -1011,6 +1044,19 @@ class PinnedReleaseTest(unittest.TestCase):
         response = auto.tick(self.root, self.state, self.ready)
         self.assertEqual(response['status'], 'PINNED_WAITING_FOR_LEASES')
         self.assertEqual(auto.refresh.read(self.state)['pinnedRelease']['phase'], 'queued')
+
+    def test_manual_stop_during_pinned_cycle_keeps_intent_queued(self):
+        def held(cfg):
+            auto.refresh.save(self.root / 'var/rag-launcher/manual-stop.json', {'active': True})
+            auto.refresh.save(cfg['cycle_dir'] / 'receipt.json', {
+                'schema': auto.cycle.SCHEMA, 'cycleId': cfg['cycle_id'], 'target': 'main', 'verdict': 'FAIL',
+                'classification': 'manual-stop-active', 'rollout': None,
+                'steps': [{'name': 'rollout', 'status': 'FAIL', 'reason': 'manual-stop-active'}]})
+        self.run.side_effect = held
+        self.assertEqual(auto.tick(self.root, self.state, self.ready)['status'], 'WAITING_FOR_MANUAL_START')
+        self.assertEqual(auto.refresh.read(self.state)['pinnedRelease']['phase'], 'queued')
+        self.assertEqual(auto.tick(self.root, self.state, self.ready + 60)['status'], 'WAITING_FOR_MANUAL_START')
+        self.run.assert_called_once()
 
     def test_bad_preflight_never_reclaims_or_deploys(self):
         self.preflight.return_value = 'unexpected-incumbent-archive'

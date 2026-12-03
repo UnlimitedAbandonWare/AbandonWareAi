@@ -922,10 +922,11 @@ def _stage_paths_in_index(g, root, index_file, paths: list[str]) -> None:
                    index_file=index_file, data=_literal_pathspec_data(paths))
 
 
-def _prepare_candidate(g, root, index_file, old_head: str | None, paths: list[str]) -> dict[bytes, bytes]:
+def _prepare_candidate(g, root, index_file, old_head: str | None, paths: list[str], *,
+                       read_entries: bool = True) -> dict[bytes, bytes]:
     _git_out_bytes(g, root, ["read-tree", old_head] if old_head else ["read-tree", "--empty"],
                    index_file=index_file)
-    entries = _index_entries(g, root, index_file)
+    entries = _index_entries(g, root, index_file) if read_entries else None
     targets = []
     for path in paths:
         target = root / path
@@ -933,10 +934,13 @@ def _prepare_candidate(g, root, index_file, old_head: str | None, paths: list[st
             if _has_reparse_bit(target) or not target.is_file():
                 raise GitConcurrencyError("unsafe-path", path=path)
             targets.append(path)
-        elif _path_bytes(path) in entries:
-            targets.append(path)
+        else:
+            if entries is None:
+                entries = _index_entries(g, root, index_file) if old_head else {}
+            if _path_bytes(path) in entries:
+                targets.append(path)
     _stage_paths_in_index(g, root, index_file, targets)
-    return entries
+    return entries or {}
 
 
 def _run_isolated_staged_guard(g, root: Path, index_file: Path, staged_paths: list[str]) -> list[dict]:
@@ -1013,8 +1017,35 @@ def _run_isolated_staged_guard(g, root: Path, index_file: Path, staged_paths: li
     return mapped
 
 
-def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
-    """Scan HEAD+selected worktree paths in a temporary index, never .git/index."""
+def _dependency_holds(paths, held, groups):
+    if not held or not groups:
+        return {}
+    import git_ship_scope as scope
+
+    eligible = set(paths) | held
+    groups_by_path = {}
+    for group in groups:
+        members = scope._normalized_paths(group) & eligible
+        for path in members:
+            groups_by_path.setdefault(path, []).append(members)
+
+    blocked = set(held)
+    pending = list(held)
+    while pending:
+        for members in groups_by_path.pop(pending.pop(), ()):
+            newly_blocked = members - blocked
+            members.clear()  # Every member points to the same set, so expand it only once.
+            blocked.update(newly_blocked)
+            pending.extend(newly_blocked)
+    return dict.fromkeys(sorted(blocked - held, key=str.casefold), "dependency-group-held")
+
+
+def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0, *, dependency_groups=None) -> dict:
+    """Scan selected paths in a private index and report linked holds when supplied.
+
+    diffFindingsComplete describes the diff scanner's cap independently of the
+    template, junk, and full-blob checks.
+    """
     root = Path(root).resolve()
     try:
         selected = normalize_repo_paths(paths)
@@ -1026,15 +1057,19 @@ def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
         with tempfile.TemporaryDirectory(prefix="awx-ship-scan-index-") as tmp:
             index_file = Path(tmp) / "index"
             old_head = _head_sha(g, root)
-            _prepare_candidate(g, root, index_file, old_head, selected)
+            _prepare_candidate(g, root, index_file, old_head, selected, read_entries=False)
             adapter = _IsolatedGitAdapter(g, root, index_file)
             diff_text = adapter.out(["-c", "core.quotePath=false", "diff", "--cached", "--unified=0"])
             findings = ship._scan_added(diff_text, "staged")
+            diff_complete = len(findings) < ship.MAX_FINDINGS
+            real_paths = {row["path"] for row in findings if row["class"] == "real"}
             import git_ship_scope as ship_scope
+            max_bytes = int(float(max_mb) * 1024 * 1024)
             for tpl_path in selected:
-                if ship_scope.is_env_template(tpl_path) and (root / tpl_path).is_file():
-                    tpl_rule = ship_scope.scan_env_template_file(root / tpl_path, int(float(max_mb) * 1024 * 1024))
-                    if tpl_rule and not any(f.get("path") == tpl_path and f.get("class") == "real" for f in findings):
+                if (tpl_path not in real_paths and ship_scope.is_env_template(tpl_path)
+                        and (root / tpl_path).is_file()):
+                    tpl_rule = ship_scope.scan_env_template_file(root / tpl_path, max_bytes)
+                    if tpl_rule:
                         findings.append({"path": tpl_path, "rule": tpl_rule, "class": "real"})
             counts = {"real": 0, "fake": 0, "word": 0}
             for finding in findings:
@@ -1045,16 +1080,23 @@ def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
             staged_paths = sorted((item.decode("utf-8", "surrogateescape")
                                    for item in _paths_from_nul(staged_data)), key=str.casefold)
             guard = _run_isolated_staged_guard(g, root, index_file, staged_paths)
+            dependency_holds = {}
+            if dependency_groups:
+                held = {row["path"] for row in findings if row["class"] == "real"}
+                held.update(row["path"] for row in (*junk, *guard))
+                dependency_holds = _dependency_holds(selected, held.intersection(selected), dependency_groups)
             return {
                 "ok": counts["real"] == 0 and not guard,
                 "schemaVersion": SCHEMA,
                 "scope": "isolated-index",
                 "counts": counts,
                 "findings": findings,
+                "diffFindingsComplete": diff_complete,
                 "junk": junk,
                 "junkCount": len(junk),
                 "guard": guard,
                 "guardCount": len(guard),
+                "dependencyHolds": dependency_holds,
                 "stagedPaths": staged_paths,
                 "selectedPaths": selected,
                 "isolatedIndex": True,
@@ -1203,18 +1245,39 @@ def _result_base(paths, pre, changed, stable):
     }
 
 
+def _defer_commit_paths(stable, changed, held, result, dependency_groups, *, reason=None):
+    removed = set(held)
+    deferred = set(changed) | removed
+    dependency_holds = _dependency_holds(stable, deferred, dependency_groups)
+    if reason or dependency_holds:
+        reasons = result.setdefault("deferredReasons", {})
+        if reason:
+            reasons.update(dict.fromkeys(held, reason))
+        reasons.update(dependency_holds)
+    removed.update(dependency_holds)
+    deferred.update(dependency_holds)
+    stable = [path for path in stable if path not in removed]
+    changed = sorted(deferred, key=str.casefold)
+    result.update(deferredPaths=changed, stablePaths=stable)
+    return changed, stable
+
+
 def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=None,
-                      max_retries: int = 30, wait_s: float = 3.0, *, before_commit=None) -> dict:
+                      max_retries: int = 30, wait_s: float = 3.0, *, before_commit=None,
+                      dependency_groups=None) -> dict:
     """Commit unchanged selected worktree paths while deferring TOCTOU drift.
 
     Scanning/staging happen in a private index. The shared index is updated only
     by an atomic publication that preserves every foreign staged entry; no shared
     intent-to-add entries are needed, so no shared reset is needed on rollback.
+    When dependency groups are supplied, a deferred path also defers its linked
+    selected paths before the next staging attempt.
     """
     root = Path(root).resolve()
     try:
         selected = normalize_repo_paths(paths)
         pre = _normalize_hashes(pre_hashes)
+        dependency_groups = tuple(tuple(group or ()) for group in (dependency_groups or ()))
         if not selected:
             raise ValueError("empty-paths")
         missing_pre = [path for path in selected if path not in pre]
@@ -1237,8 +1300,8 @@ def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=Non
                 "foreignStagingPreserved": False}
 
     changed = [path for path in selected if current.get(path) != pre.get(path)]
-    stable = [path for path in selected if path not in changed]
-    result = _result_base(selected, pre, changed, stable)
+    result = _result_base(selected, pre, changed, selected)
+    changed, stable = _defer_commit_paths(selected, [], changed, result, dependency_groups)
     if not stable:
         result.update(deferred="toctou-changed", deferredPaths=changed)
         return result
@@ -1261,9 +1324,7 @@ def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=Non
             after_wait = hash_worktree_files(root, stable)
             drift = [path for path in stable if after_wait.get(path) != pre.get(path)]
             if drift:
-                changed = sorted(set(changed) | set(drift), key=str.casefold)
-                stable = [path for path in stable if path not in drift]
-                result.update(deferredPaths=changed, stablePaths=stable)
+                changed, stable = _defer_commit_paths(stable, changed, drift, result, dependency_groups)
             if not stable:
                 result.update(deferred="toctou-changed")
                 return result
@@ -1277,16 +1338,11 @@ def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=Non
             )))
             newly_staged = [path for path in stable if _path_bytes(path) in staged]
             if newly_staged:
-                stable = [path for path in stable if path not in newly_staged]
-                changed = sorted(set(changed) | set(newly_staged), key=str.casefold)
-                result.update(deferredPaths=changed, stablePaths=stable,
-                              deferredReasons=dict.fromkeys(newly_staged, "staged-or-unmerged"))
+                changed, stable = _defer_commit_paths(stable, changed, newly_staged, result,
+                                                      dependency_groups, reason="staged-or-unmerged")
                 if not stable:
                     result.update(deferred="staged-or-unmerged", foreignStagingPreserved=True)
                     return result
-            wanted = {_path_bytes(path) for path in stable}
-            foreign = {path: row for path, row in before.items() if path not in wanted}
-
             with tempfile.TemporaryDirectory(
                     prefix="awx-ship-commit-index-", ignore_cleanup_errors=True) as tmp:
                 candidate = Path(tmp) / "candidate-index"
@@ -1301,9 +1357,7 @@ def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=Non
                     drift = [path for path in stable if post_stage.get(path) != pre.get(path)]
                     if not drift:
                         break
-                    changed = sorted(set(changed) | set(drift), key=str.casefold)
-                    stable = [path for path in stable if path not in drift]
-                    result.update(deferredPaths=changed, stablePaths=stable)
+                    changed, stable = _defer_commit_paths(stable, changed, drift, result, dependency_groups)
                 if not stable:
                     result.update(deferred="toctou-changed")
                     return result
@@ -1319,18 +1373,20 @@ def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=Non
                     return result
 
                 candidate_tree = _git_out_text(g, root, ["write-tree"], index_file=candidate).strip()
+                wanted = {_path_bytes(path) for path in stable}
+                foreign = {path: row for path, row in before.items() if path not in wanted}
                 selected_entries = _index_entries(g, root, candidate)
                 if original is None:
                     _git_out_bytes(g, root, ["read-tree", "--empty"], index_file=publication)
                 else:
                     publication.write_bytes(original)
-                updates = b""
+                updates = []
                 for path in stable:
                     key = _path_bytes(path)
                     row = selected_entries.get(key)
-                    updates += (row if row else b"0 " + b"0" * 40 + b"\t" + key) + b"\0"
+                    updates.append((row if row else b"0 " + b"0" * 40 + b"\t" + key) + b"\0")
                 _git_out_bytes(g, root, ["update-index", "-z", "--index-info"],
-                               index_file=publication, data=updates)
+                               index_file=publication, data=b"".join(updates))
                 publication_entries = _index_entries(g, root, publication)
                 if not _same_foreign_entries(publication_entries, foreign, wanted):
                     raise GitConcurrencyError("foreign-index-publication-drift")

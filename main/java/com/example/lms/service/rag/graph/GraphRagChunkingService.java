@@ -1,10 +1,13 @@
 package com.example.lms.service.rag.graph;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.domain.ChatMessage;
 import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.VectorMetaKeys;
 import com.example.lms.service.VectorStoreService;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.ner.NamedEntityExtractor;
 import com.example.lms.service.rag.knowledge.UniversalContextLexicon;
 import com.example.lms.service.vector.DocumentChunkingService;
@@ -25,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -51,14 +55,15 @@ public class GraphRagChunkingService {
     private com.example.lms.service.AttachmentSourceStore attachmentSources;
 
     /** Only an explicitly consented, current typed source may enter the existing private indexes. */
-    public IngestReport ingestAttachmentSource(GeneralGraphScope scope, KgChunk.SourceRef reference) {
+    IngestReport ingestAttachmentSource(GeneralGraphScope scope, KgChunk.SourceRef reference,
+                                        TimeBudget budget, BooleanSupplier captureAllowed) {
         String sid=scope==null?"__TRANSIENT__":Long.toString(scope.sessionId());
         if(sourceAuthority==null||attachmentSources==null||scope==null||reference==null
                 ||GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId())==null)
             return IngestReport.disabled(sid,"attachment_authority_missing");
         if(!properties.isEnabled()||!properties.getIndexing().isEnabled())
             return IngestReport.disabled(sid,"brain_state_disabled");
-        attachmentWorkCurrent();
+        checkAttachmentCapture(budget, captureAllowed);
         var original=sourceAuthority.source(scope,reference);
         if(original.isEmpty())return IngestReport.disabled(sid,"attachment_source_unavailable");
         List<KgChunk> chunks=new ArrayList<>();
@@ -69,7 +74,7 @@ public class GraphRagChunkingService {
                 String body=unit.path("text").asText("");
                 if(body.isBlank()||"ARCHIVE_LIST".equals(unit.path("locatorType").asText()))continue;
                 for(String piece:splitToBrainSize(body)){
-                    attachmentWorkCurrent();
+                    checkAttachmentCapture(budget, captureAllowed);
                     if(chunks.size()>=64)return IngestReport.disabled(sid,"attachment_chunk_budget");
                     Set<String> names=new LinkedHashSet<>();
                     addManualFallbackEntities(names,piece);
@@ -88,12 +93,13 @@ public class GraphRagChunkingService {
         }
         if(chunks.isEmpty())return IngestReport.disabled(sid,"attachment_no_body");
         return sourceAuthority.withCurrentSource(scope,original.get(),current->{
-            attachmentWorkCurrent();
+            checkAttachmentCapture(budget, captureAllowed);
             Map<String,Object> backend=new LinkedHashMap<>();
             backend.put("meaningfulGate","source_verified");
             backend.put("semanticAttempts",0);
             backend.put("semanticExtraction","RULES_ONLY");
-            var report=persistChunks(sid,"ATTACHMENT",chunks,BrainStateText.hash12(current.text()),backend,IngestOptions.defaults());
+            var report = persistChunks(sid, "ATTACHMENT", chunks, BrainStateText.hash12(current.text()),
+                    backend, IngestOptions.defaults(), () -> checkAttachmentCapture(budget, captureAllowed));
             String outcome=report.captureOutcome().toUpperCase(Locale.ROOT);
             attachmentSources.recordIndex(GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId()),
                 reference.sourceRevision(),"SUCCEEDED".equals(outcome)?"READY":outcome,
@@ -103,10 +109,10 @@ public class GraphRagChunkingService {
         }).orElseGet(()->IngestReport.disabled(sid,"attachment_source_invalidated"));
     }
 
-    private static void attachmentWorkCurrent(){
-        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
-        var budget=com.abandonware.ai.addons.budget.TimeBudgetContext.get();
-        if(budget!=null&&budget.expired())throw new CancellationException("attachment_budget_exhausted");
+    private static void checkAttachmentCapture(TimeBudget budget, BooleanSupplier captureAllowed) {
+        if (Thread.currentThread().isInterrupted() || !captureAllowed.getAsBoolean())
+            throw new CancellationException("attachment_capture_cancelled");
+        if (budget.expired()) throw new CancellationException("attachment_budget_exhausted");
     }
 
     public IngestReport ingestFinalizedTurn(GeneralGraphScope scope, long assistantMessageId) {
@@ -347,6 +353,16 @@ public class GraphRagChunkingService {
                                        String textHash,
                                        Map<String, Object> backend,
                                        IngestOptions options) {
+        return persistChunks(sessionId, sourceTag, persistedChunks, textHash, backend, options, () -> {
+            ChatRunExecutionContext.throwIfCancelled();
+            TimeBudget budget = TimeBudgetContext.get();
+            if (budget != null && budget.expired()) throw new CancellationException("attachment_budget_exhausted");
+        });
+    }
+
+    private IngestReport persistChunks(String sessionId, String sourceTag, List<KgChunk> persistedChunks,
+                                       String textHash, Map<String, Object> backend, IngestOptions options,
+                                       Runnable attachmentGuard) {
         IngestOptions laneOptions = IngestOptions.safe(options);
         String normalizedSourceTag = normalizeSourceTag(sourceTag);
         if (persistedChunks.stream().anyMatch(c -> c == null || (!c.hasPrivateSource() && !c.isPublicManual()))) {
@@ -370,7 +386,7 @@ public class GraphRagChunkingService {
             vectorStatus = "unavailable";
         } else {
             for (KgChunk chunk : persistedChunks) {
-                if("ATTACHMENT".equals(normalizedSourceTag))attachmentWorkCurrent();
+                if ("ATTACHMENT".equals(normalizedSourceTag)) attachmentGuard.run();
                 vectorAttempts++;
                 try {
                     enqueueVector(chunk, normalizedSourceTag, laneOptions);
@@ -386,7 +402,7 @@ public class GraphRagChunkingService {
             vectorStatus = persistenceStatus(vectorAttempts, vectorFailures, "queued");
         }
 
-        if("ATTACHMENT".equals(normalizedSourceTag))attachmentWorkCurrent();
+        if ("ATTACHMENT".equals(normalizedSourceTag)) attachmentGuard.run();
         String brainStateStatus = "skipped";
         try {
             if (laneOptions.dryRun()) {
@@ -408,7 +424,7 @@ public class GraphRagChunkingService {
             log.warn("[AWX][brain-state] status=failed failureClass={}", failureClass(ex));
         }
 
-        if("ATTACHMENT".equals(normalizedSourceTag))attachmentWorkCurrent();
+        if ("ATTACHMENT".equals(normalizedSourceTag)) attachmentGuard.run();
         Neo4jKgChunkWriter.WriteReport writeReport = null;
         String neo4jStatus = "skipped";
         String neo4jDisabledReason = "";

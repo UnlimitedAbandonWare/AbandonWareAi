@@ -142,6 +142,71 @@ class FactVerifierFollowUpRecoveryTest {
     }
 
     @Test
+    void comparisonEntityRejectionRepairsFromTheBoundSourceAndRequiresTheFullClaimJudgment() throws Exception {
+        String sourceUrl = "https://example.org/tools/pricing";
+        var questions = List.of(
+                "Compare the per-call prices of Aurora Lookup and Boreal Index using their official price table.",
+                "공식 자료 " + sourceUrl + " 에서 Aurora Lookup과 Boreal Index의 1,000회당 도구 호출 비용을 비교하고 인용해 줘.");
+        String evidence = "Aurora Lookup costs $10. Boreal Index costs $5.";
+        String draft = "Nova Catalog costs $10, and Boreal Index costs $5.";
+        String correction = "Aurora Lookup costs $10 and Boreal Index costs $5. [W1]";
+        String fullyBound = correction + "(" + sourceUrl + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(sourceUrl, evidence));
+        var correctionJson = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(
+                Map.of("status", "CORRECTED", "content", correction));
+        for (var question : questions) {
+            assertComparisonRepair(question, evidence, draft, fullyBound, passages, correctionJson, "CONSISTENT", true);
+            assertComparisonRepair(question, evidence, draft, fullyBound, passages, correctionJson, "INSUFFICIENT", false);
+            assertComparisonRepair(question, evidence, draft, fullyBound, passages, correctionJson, "INSUFFICIENT", true);
+        }
+    }
+
+    private void assertComparisonRepair(String question, String evidence, String draft, String fullyBound,
+            Map<String, ClaimVerifierService.WebPassage> passages, String correctionJson, String metaVerdict,
+            boolean accepted) throws Exception {
+        clear();
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"" + metaVerdict + "\"}"), reply(correctionJson));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyCompleteDraft(question, fullyBound, "answer-model", passages))
+                .thenReturn(new ClaimVerifierService.VerificationResult(accepted ? fullyBound : "",
+                        accepted ? List.of() : List.of(fullyBound), true, accepted));
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+
+        var result = service.verifyExternalFact(question, evidence, "", draft, "answer-model", false, passages);
+
+        verify(claims, only()).verifyCompleteDraft(question, fullyBound, "answer-model", passages);
+        assertEquals(accepted, result.attributedRepairAccepted());
+        assertEquals(!accepted, result.releaseBlocked());
+        assertFalse(result.answer().contains("Nova Catalog"));
+        assertEquals("unsupported_entity", TraceStore.get("factVerifier.corrective.firstReason"));
+    }
+
+    @Test
+    void comparisonCorrectionKeepsKnownInsufficiencyWhenNeitherClaimCanBeReturned() throws Exception {
+        String query = "Compare Aurora Lookup and Boreal Index official prices.";
+        String evidence = "Aurora Lookup is a tool. Boreal Index is a tool.";
+        var source = new ClaimVerifierService.WebPassage("https://example.org/tools/pricing", evidence);
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"INSUFFICIENT\"}"),
+                reply("{\"status\":\"INSUFFICIENT\",\"content\":\"Insufficient evidence\"}"));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+
+        var result = service.verifyExternalFact(query, evidence, "", "Nova Catalog costs $10.", "answer-model", false,
+                Map.of("W1", source));
+
+        assertEquals("insufficient", result.status());
+        assertTrue(result.outcomeKnown());
+        assertTrue(result.releaseBlocked());
+        assertFalse(result.attributedRepairAccepted());
+        assertEquals("정보 없음", result.answer());
+        verifyNoInteractions(claims);
+    }
+
+    @Test
     void ordinaryComparisonKeepsACitedClaimWhenTheRequestedOtherNameIsUnresolved() {
         assertPartialComparison("INSUFFICIENT", false, true);
     }

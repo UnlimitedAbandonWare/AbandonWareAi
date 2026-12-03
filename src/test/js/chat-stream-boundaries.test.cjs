@@ -89,6 +89,15 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
 }
 const event=(name,data)=>'event: '+name+'\ndata: '+JSON.stringify(data)+'\n\n';
 const timeoutRun={sessionId:719,runToken:'synthetic-timeout-run'};
+test('observed evidence reaches the answer renderer before body while inspector details stay scoped',async()=>{
+  const s=setup({wire:event('status',{statusSignal:{phase:'rag_inspector',code:'vector_completed'}})
+    +event('status',{statusSignal:{phase:'rag_inspector',code:'retrieval_completed_ready'}})
+    +event('token',{data:'synthetic answer'})
+    +event('final',{data:'synthetic answer'})});
+  await s.send();
+  assert.deepEqual(s.observed.rendered.map(entry=>entry.event),['status','token','final']);
+  assert.equal(s.observed.rendered[0].payload.statusSignal.code,'retrieval_completed_ready');
+});
 test('an explicitly ephemeral answer renders once and never acknowledges durable delivery',async()=>{
   const s=setup({run:timeoutRun,wire:event('final',{data:'temporary',answerPersistence:'EPHEMERAL'})});
   assert.equal(await s.send(),null);

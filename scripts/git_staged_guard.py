@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -9,6 +10,7 @@ import subprocess
 import sys
 
 MAX_BYTES = 2 * 1024 * 1024
+BATCH_BYTES = 8 * 1024 * 1024
 REPORT_IMAGE_MAX = 1 * 1024 * 1024
 REPORT_IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp")
 PATTERNS = (
@@ -27,14 +29,63 @@ class GuardFailure(Exception):
 
 
 def git(root, *args):
+    return _run_git(root, *args)
+
+
+def _run_git(root, *args, data=None):
     try:
         result = subprocess.run(["git", "--no-optional-locks", *args], cwd=root,
-                                capture_output=True, timeout=20)
+                                input=data, capture_output=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         raise GuardFailure("git-unavailable-or-timeout") from None
     if result.returncode:
         raise GuardFailure("git-command-failed")
     return result.stdout
+
+
+def _batch_input(oids):
+    return ("\n".join(oids) + "\n").encode("ascii")
+
+
+def _read_blob_batch(root, sizes):
+    stream = BytesIO(_run_git(root, "cat-file", "--batch", data=_batch_input(sizes)))
+    for oid, size in sizes.items():
+        header = f"{oid} blob {size}\n".encode("ascii")
+        if stream.readline() != header:
+            raise GuardFailure("incomplete-blob-read")
+        blob = stream.read(size)
+        if len(blob) != size or stream.read(1) != b"\n":
+            raise GuardFailure("incomplete-blob-read")
+        yield oid, size, blob
+    if stream.read(1):
+        raise GuardFailure("incomplete-blob-read")
+
+
+def _staged_blobs(root, oids):
+    if not oids:
+        return
+    headers = _run_git(root, "cat-file", "--batch-check", data=_batch_input(oids)).splitlines()
+    if len(headers) != len(oids):
+        raise GuardFailure("incomplete-blob-read")
+    batch = {}
+    batch_bytes = 0
+    for oid, header in zip(oids, headers):
+        fields = header.split(b" ")
+        if len(fields) != 3 or fields[:2] != [oid.encode("ascii"), b"blob"] or not fields[2].isdigit():
+            raise GuardFailure("git-command-failed")
+        size = int(fields[2])
+        if size > MAX_BYTES:
+            yield oid, size, None
+            continue
+        record_bytes = size + len(header) + 2  # Header and payload each end in LF.
+        if batch_bytes + record_bytes > BATCH_BYTES:
+            yield from _read_blob_batch(root, batch)
+            batch = {}
+            batch_bytes = 0
+        batch[oid] = size
+        batch_bytes += record_bytes
+    if batch:
+        yield from _read_blob_batch(root, batch)
 
 
 def path_rule(path):
@@ -90,6 +141,35 @@ def snapshot(root):
     return hashlib.sha256(raw).hexdigest(), entries
 
 
+def _scan_blobs(root, blob_paths, rules_by_path):
+    allowed_count = 0
+    scanned = 0
+    allow_entries = None
+    for oid, size, blob in _staged_blobs(root, blob_paths):
+        paths = blob_paths[oid]
+        if blob is None:
+            rules_by_path.update(dict.fromkeys(paths, "blob-size-limit"))
+            continue
+        scanned += len(paths)
+        rules = [name for name, pattern in PATTERNS if re.search(pattern, blob)]
+        rule_key = ",".join(rules)
+        binary_rule_key = ",".join([*rules, "binary-scan-unavailable"]) if b"\0" in blob else None
+        for path in paths:
+            rule = rule_key
+            if binary_rule_key and not _small_report_image(path, size):
+                rule = binary_rule_key
+            if not rule:
+                continue
+            if allow_entries is None:
+                import git_guard_fast as guard_fast
+                allow_entries = guard_fast.load_allow(root)
+            if guard_fast.is_allowed({"path": path, "rule": rule, "oid": oid}, allow_entries):
+                allowed_count += 1
+            else:
+                rules_by_path[path] = rule
+    return scanned, allowed_count
+
+
 def scan(root, expected_paths=None, expected_index=None):
     root = Path(root).resolve()
     actual = Path(git(root, "rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve()
@@ -101,46 +181,22 @@ def scan(root, expected_paths=None, expected_index=None):
     changed = set(p.decode("utf-8") for p in git(root, "diff", "--cached", "--name-only", "-z").split(b"\0") if p)
     if expected_paths is not None and changed != set(expected_paths):
         raise GuardFailure("staged-scope-mismatch")
-    findings = []
-    allowed_count = 0
-    scanned = 0
-    allow_entries = None
+    rules_by_path = {}
+    blob_paths = {}
     for path in sorted(changed):
         rule = path_rule(path)
         entry = entries.get(path)  # A staged deletion has no blob to inspect.
         if rule:
-            findings.append({"pathHash": hashlib.sha256(path.encode()).hexdigest(), "rule": rule})
-            continue
-        if entry is None:
-            continue
-        mode, oid = entry
-        if mode not in ("100644", "100755"):
-            rule = "symlink-or-submodule"
-        else:
-            size = int(git(root, "cat-file", "-s", oid))
-            if size > MAX_BYTES:
-                rule = "blob-size-limit"
+            rules_by_path[path] = rule
+        elif entry is not None:
+            mode, oid = entry
+            if mode not in ("100644", "100755"):
+                rules_by_path[path] = "symlink-or-submodule"
             else:
-                blob = git(root, "cat-file", "blob", oid)
-                if len(blob) != size:
-                    raise GuardFailure("incomplete-blob-read")
-                scanned += 1
-                rules = [name for name, pattern in PATTERNS if re.search(pattern, blob)]
-                if b"\0" in blob and not _small_report_image(path, size):
-                    rules.append("binary-scan-unavailable")
-                if rules:
-                    rule_key = ",".join(rules)
-                    if allow_entries is None:
-                        import git_guard_fast as guard_fast
-                        allow_entries = guard_fast.load_allow(root)
-                    else:
-                        import git_guard_fast as guard_fast
-                    if guard_fast.is_allowed({"path": path, "rule": rule_key, "oid": oid}, allow_entries):
-                        allowed_count += 1
-                    else:
-                        rule = rule_key
-        if rule:
-            findings.append({"pathHash": hashlib.sha256(path.encode()).hexdigest(), "rule": rule})
+                blob_paths.setdefault(oid, []).append(path)
+    scanned, allowed_count = _scan_blobs(root, blob_paths, rules_by_path)
+    findings = [{"pathHash": hashlib.sha256(path.encode()).hexdigest(), "rule": rule}
+                for path, rule in sorted(rules_by_path.items())]
     after, _ = snapshot(root)
     if after != identity:
         raise GuardFailure("index-changed-during-scan")

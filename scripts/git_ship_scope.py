@@ -10,7 +10,7 @@ otherwise mutates git state.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -440,6 +440,9 @@ _IGNORED_EXPAND_SKIP_PREFIXES = (
     "__patch_drop__/", "usersnninnappdatalocaltemp", ".playwright-cli/",
     ".venv/", "venv/", "target/", "dist/", "out/",
 )
+_IGNORED_EXPAND_BATCH_SIZE = 80
+# Leave room below the Windows command-line limit for the executable, root and flags.
+_IGNORED_EXPAND_ARG_UNITS = 16_000
 
 
 def _should_expand_ignored_dir(rel_dir: str) -> bool:
@@ -451,6 +454,23 @@ def _should_expand_ignored_dir(rel_dir: str) -> bool:
         return False
     return any(policy.selectable(f"{clean}/{probe}", explicit=True)
                for probe in ("probe.py", "probe.md", "ProbeTest.java"))
+
+
+def _ignored_dir_batches(dirs):
+    batch = []
+    batch_units = 0
+    for directory in dirs:
+        quoted = subprocess.list2cmdline([directory])
+        arg_units = len(quoted.encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+        if batch and (len(batch) == _IGNORED_EXPAND_BATCH_SIZE
+                      or batch_units + arg_units > _IGNORED_EXPAND_ARG_UNITS):
+            yield batch
+            batch = []
+            batch_units = 0
+        batch.append(directory)
+        batch_units += arg_units
+    if batch:
+        yield batch
 
 
 def check_ignored_core_leaks(g, root):
@@ -475,11 +495,11 @@ def check_ignored_core_leaks(g, root):
 
     raw_items = [p for p in untracked.stdout.split("\0") if p]
     untracked_paths = [p for p in raw_items if not p.endswith("/")]
-    expand_dirs = sorted(p.rstrip("/") for p in raw_items if p.endswith("/") and _should_expand_ignored_dir(p))
-    if expand_dirs:
+    expand_dirs = sorted(p for p in raw_items if p.endswith("/") and _should_expand_ignored_dir(p))
+    for batch in _ignored_dir_batches(expand_dirs):
         expanded = _run_git(
             g, root,
-            ["ls-files", "-o", "-i", "--exclude-standard", "-z", "--", *[d + "/" for d in expand_dirs]],
+            ["ls-files", "-o", "-i", "--exclude-standard", "-z", "--", *batch],
         )
         if expanded.returncode:
             return {"ok": None, "schema": SCHEMA, "reason": "ignored-scan-failed",
@@ -506,18 +526,49 @@ def check_ignored_core_leaks(g, root):
     }
 
 
+def hold_dependent_paths(ready: dict[str, dict], held: dict[str, str], dependency_groups) -> None:
+    """Move ready paths linked to any hold into held, preserving existing reasons.
+
+    Both maps use normalized repository paths. Only paths present in either map
+    participate. Each group and its memberships are visited at most once per pass.
+    """
+    for path in held:
+        ready.pop(path, None)
+    if not ready or not held:
+        return
+
+    groups = []
+    groups_by_path = defaultdict(list)
+    for group in dependency_groups or ():
+        members = {path for path in _normalized_paths(group) if path in ready or path in held}
+        if len(members) < 2:
+            continue
+        group_index = len(groups)
+        groups.append(members)
+        for path in members:
+            groups_by_path[path].append(group_index)
+
+    pending = list(held)
+    visited_groups = set()
+    while pending:
+        for group_index in groups_by_path.get(pending.pop(), ()):
+            if group_index in visited_groups:
+                continue
+            visited_groups.add(group_index)
+            for path in groups[group_index]:
+                if path in ready:
+                    del ready[path]
+                    held[path] = "dependency-group-held"
+                    pending.append(path)
+
+
 def _hold_dependency_groups(rows, groups):
-    by_path = {row["path"]: row for row in rows}
-    changed_groups = [_normalized_paths(group) & by_path.keys() for group in groups]
-    held = {row["path"] for row in rows if row["action"] != "ready"}
-    while True:
-        blocked = set().union(*(group for group in changed_groups if group & held))
-        newly_held = blocked - held
-        if not newly_held:
-            break
-        for path in newly_held:
-            by_path[path].update(action="deferred", reason="dependency-group-held")
-        held.update(newly_held)
+    ready = {row["path"]: row for row in rows if row["action"] == "ready"}
+    held = {row["path"]: row["reason"] for row in rows if row["action"] != "ready"}
+    hold_dependent_paths(ready, held, groups)
+    for row in rows:
+        if row["action"] == "ready" and row["path"] in held:
+            row.update(action="deferred", reason=held[row["path"]])
 
 
 def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0, *,

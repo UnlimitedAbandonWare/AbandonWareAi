@@ -136,6 +136,22 @@ def _isolate_ready_hazards(g: git_ship.Git, root: Path, ready_paths: list[str]) 
     return clean, blocked_meta
 
 
+def _hold_scan_dependents(ready: dict, clean: list[str], holds: dict) -> list[str]:
+    blocked = ready.keys() - set(clean)
+    if not blocked:
+        return clean
+    # Scope classification attaches the verified replacement to each eligible removal.
+    groups = [(path, row["detail"]) for path, row in ready.items()
+              if row.get("reason") == "verified-legacy-removal"]
+    still_ready = dict(ready)
+    held = dict.fromkeys(blocked, "")
+    git_ship_scope.hold_dependent_paths(still_ready, held, groups)
+    for path, reason in held.items():
+        if path not in blocked:
+            holds.setdefault(path, []).append(reason)
+    return [path for path in clean if path in still_ready]
+
+
 def precheck_worktree_hazards(g: git_ship.Git, root: Path, own: dict, summary: dict, *,
                               can_commit: bool, hold_reason: str | None, check_ready_secrets: bool,
                               main_sha: str | None = None, remote_src: str | None = None, emit=None) -> dict:
@@ -161,8 +177,9 @@ def precheck_worktree_hazards(g: git_ship.Git, root: Path, own: dict, summary: d
             summary["blockedWorktreeFiles"] = blocked_meta
             for path, info in blocked_meta.items():
                 summary["holds"][path] = info["reasons"]
-            clean_set = set(clean_paths)
-            scope, ready_paths = {**scope, "ready": [r for r in scope["ready"] if r["path"] in clean_set]}, clean_paths
+            ready = {row["path"]: row for row in scope["ready"]}
+            ready_paths = _hold_scan_dependents(ready, clean_paths, summary["holds"])
+            scope = {**scope, "ready": [ready[path] for path in ready_paths]}
             local_head = (g.try_out(["rev-parse", "--verify", "HEAD"]) or "").strip() or None
             has_commits = _has_unshipped_commits(g, main_sha, remote_src) or _has_unshipped_commits(g, main_sha, local_head)
             real_cnt = sum(1 for v in blocked_meta.values() if v["kind"] == "real-secret")
@@ -221,9 +238,10 @@ def _push_fast_forward_local_head(g: git_ship.Git, remote: str, push_url: str, i
 
 def _handle_busy_source_lock(g: git_ship.Git, remote: str, urls: tuple[str, str], is_local: bool,
                              src_branch: str, main_sha: str | None, local_head: str, remote_src: str | None,
-                             ready_map: dict, local_ahead: bool, unshipped_ahead: bool, max_retries: int,
+                             ready_map: dict, local_ahead: bool, direct_advance: bool,
+                             unshipped_ahead: bool, max_retries: int,
                              emit, summary: dict) -> str | None:
-    if not unshipped_ahead and local_ahead and _has_unshipped_commits(g, main_sha, local_head):
+    if not unshipped_ahead and local_ahead and direct_advance and _has_unshipped_commits(g, main_sha, local_head):
         pushed_src = _push_fast_forward_local_head(g, remote, urls[1], is_local, src_branch, local_head, remote_src, max_retries)
         if _has_unshipped_commits(g, main_sha, pushed_src):
             remote_src, local_ahead, unshipped_ahead = pushed_src, (pushed_src != local_head), True
@@ -244,11 +262,12 @@ def _commit_and_push_source_locked(g: git_ship.Git, root: Path, remote: str, url
                                    remote_src: str | None, unshipped_ahead: bool, summary: dict) -> str | None:
     local_head = git_ship.head_sha(g)
     src_sum = {"branch": cur_branch, "localSha": local_head, "remoteSha": remote_src, "holds": summary["holds"],
-               "excluded": summary["excluded"], "remainingChanges": summary["remainingChanges"],
+               "excluded": summary["excluded"], "quarantined": {}, "remainingChanges": summary["remainingChanges"],
                "nextActions": summary["nextActions"], "shipped": 0, "domainCounts": {}}
     clean_set, non_ready_before = set(), non_ready_index_digest(g, root, set())
     if ready_map:
         clean, hashes = git_ship_easy._one_click_scan(g, root, ready_map, git_ship_concurrency.scan_in_isolated_index, src_sum)
+        clean = _hold_scan_dependents(ready_map, clean, summary["holds"])
         if clean:
             clean_set, non_ready_before = set(clean), non_ready_index_digest(g, root, set(clean))
             fast_commit = (functools.partial(git_ship_concurrency.safe_commit_paths, max_retries=1, wait_s=0.2)
@@ -299,17 +318,27 @@ def sync_source_short_locked(g: git_ship.Git, root: Path, remote: str, urls: tup
     if main_sha and not has_initial_approval(root, main_sha, snapshot_prefix, approve_initial):
         if g.run(["merge-base", main_sha, remote_src or local_head])[0] != 0:
             return remote_src
-    pub_state = conditional_push._load_state(root, src_branch)
-    already_projected = remote_src is not None and pub_state.get("publishedOid") == remote_src and pub_state.get("sourceHead") == local_head
     ready_map = {row["path"]: row for row in scope["ready"]}
-    local_ahead = bool(local_head and local_head != remote_src and not already_projected
-                       and (not remote_src or g.run(["merge-base", "--is-ancestor", remote_src, local_head])[0] == 0))
+    pub_state = conditional_push._load_state(root, src_branch)
+    projected_head, published = pub_state.get("sourceHead"), pub_state.get("publishedOid")
+    already_projected = bool(remote_src and published == remote_src and projected_head == local_head)
+    direct_advance = projected_advance = False
+    if local_head and local_head != remote_src and not already_projected:
+        direct_advance = not remote_src or g.run(["merge-base", "--is-ancestor", remote_src, local_head])[0] == 0
+        if remote_src and not direct_advance:
+            projected_advance = bool(
+                isinstance(projected_head, str) and isinstance(published, str)
+                and conditional_push.OID.fullmatch(projected_head) and conditional_push.OID.fullmatch(published)
+                and projected_head != local_head
+                and g.run(["merge-base", "--is-ancestor", projected_head, local_head])[0] == 0
+                and conditional_push._remote_ff_absorbed(root, published, remote_src, local_head))
+    local_ahead = direct_advance or projected_advance
     if not ready_map and not local_ahead:
         remote_src = _wait_or_recover_source_lock(g, root, remote, src_branch, remote_src, unshipped_ahead, emit, summary)
         emit(f"[3/8] 개발 브랜치({src_branch})가 이미 최신 확정 커밋 상태입니다.")
         return remote_src
     max_w, sl = float(os.environ.get("AWX_SHIP_LOCK_MAX_WAIT_S", "30.0")), float(os.environ.get("AWX_SHIP_LOCK_SLICE_S", "5.0"))
-    can_fallback = unshipped_ahead or (local_ahead and _has_unshipped_commits(g, main_sha, local_head))
+    can_fallback = unshipped_ahead or (direct_advance and _has_unshipped_commits(g, main_sha, local_head))
     probe_s = float(os.environ.get("AWX_MAIN_SOURCE_LOCK_PROBE_S", "1.5")) if can_fallback else max_w
     emit(f"[3/8] 개발 브랜치({src_branch})의 변경 사항을 짧은 범위 잠금으로 동기화합니다...")
     try:
@@ -320,4 +349,4 @@ def sync_source_short_locked(g: git_ship.Git, root: Path, remote: str, urls: tup
             return _commit_and_push_source_locked(g, root, remote, urls, src_branch, cur_branch, is_local, max_retries, env_check, own_fn, ready_map, local_ahead, remote_src, unshipped_ahead, summary)
     except git_ship_concurrency.ShipLockTimeout:
         return _handle_busy_source_lock(g, remote, urls, is_local, src_branch, main_sha, local_head, remote_src,
-                                        ready_map, local_ahead, unshipped_ahead, max_retries, emit, summary)
+                                        ready_map, local_ahead, direct_advance, unshipped_ahead, max_retries, emit, summary)

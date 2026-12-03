@@ -231,6 +231,19 @@ class MainRefreshTest(unittest.TestCase):
     def promote(self):
         return manager.promote(boot_jar='tested.jar', expected='sha', build_started_at=self.build_time)
 
+    def test_boot_promotion_honors_manual_stop_before_candidate(self):
+        with patch.object(manager, 'manual_stop_active', return_value=True):
+            self.assertEqual(self.promote(), manager.manual_stop_response())
+        self.mock['stage_boot_jar'].assert_not_called()
+        self.mock['stop'].assert_not_called()
+
+    def test_manual_stop_latched_during_candidate_keeps_incumbent(self):
+        with patch.object(manager, 'manual_stop_active', side_effect=[False, True]):
+            self.assertEqual(self.promote(), manager.manual_stop_response())
+        self.mock['candidate'].assert_called_once()
+        self.mock['stop'].assert_not_called()
+        self.assertEqual(manager.read(self.base / 'current.json'), self.selection)
+
     def test_stale_build_refused_before_stage(self):
         self.selection['vibeBuildStartedAt'] = '2026-11-24T12:11:00+00:00'
         self.confirm_selection()

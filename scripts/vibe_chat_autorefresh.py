@@ -17,6 +17,7 @@ import chat_patch_verify_cycle as cycle
 import central_exec_coordinator as coordinator
 import lease_conflict_autoflow as lease_flow
 import chat_static_release as static
+from rag_lifecycle_concurrency import is_manual_stop_active
 
 
 STATE = refresh.STATE / 'automatic' / 'state.json'
@@ -31,7 +32,8 @@ WAKE_WAIT_SECONDS = 10
 SCHEDULED_TASK = r'\AWX-Chat-Source-Refresh'
 TERMINAL_FAILURES = {'FAIL', 'INTERRUPTED_SNAPSHOT_RETRY_EXHAUSTED', 'PINNED_FAILED', 'SELECTIVE_FAIL'}
 STATIC_DEFERRED = {'active-writer', 'authority-denied:port-auth-held',
-                   'pinned-incumbent-recovery-required', 'foreign-pid', 'runtime-recovery-pending'}
+                   'pinned-incumbent-recovery-required', 'foreign-pid', 'runtime-recovery-pending',
+                   'manual-stop-active'}
 PRIVATE_NAMES = {'.secrets', 'auth.json', 'credentials.json', 'apikey.txt', 'openssl', 'opnessl'}
 
 
@@ -216,6 +218,48 @@ def lease_images(root, cutoff):
             continue
 
 
+def source_ready_path(root, target, thread):
+    return root / 'var/chat-vibe-refresh/automatic/source-ready' / target / (thread + '.json')
+
+
+def read_source_ready(root, target, thread):
+    if target not in ('main', 'dev') or not re.fullmatch(r'[0-9a-f]{64}', thread):
+        return {}
+    path = source_ready_path(root, target, thread)
+    try:
+        if path.resolve() == path and path.stat().st_size <= 12 * 1024:
+            record = refresh.read(path)
+            if isinstance(record, dict) and record.get('threadHash') == thread and record.get('target') == target:
+                return record
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def publish_source_ready(root, session, turn, target, postimages):
+    """Record the bound Desktop checkpoint before its runtime acceptance."""
+    if (target not in ('main', 'dev')
+            or not all(isinstance(value, str) and refresh.ID.fullmatch(value) for value in (session, turn))):
+        return
+    images = {path.lower(): digest for path, digest in postimages.items() if packaged_path(path)}
+    if not images:
+        return
+    thread = hashlib.sha256(session.encode()).hexdigest()
+    path = source_ready_path(root, target, thread)
+    record = {'threadHash': thread, 'turnHash': hashlib.sha256(turn.encode()).hexdigest(),
+              'target': target, 'postimages': images}
+    prior = read_source_ready(root, target, thread)
+    if all(prior.get(key) == value for key, value in record.items()):
+        return
+    if path.resolve() != path:
+        return
+    try:
+        refresh.save(path, {**record, 'readyAtEpoch': time.time()})
+    except OSError:
+        # The regular completed-turn route remains available if this write fails.
+        return
+
+
 def wake_after_turn(root, state_path, session, turn, wait_seconds=WAKE_WAIT_SECONDS):
     cutoff = max(refresh.read(state_path)['installedAt'], int(time.time()) - 3 * 24 * 3600)
     sessions_root = SESSIONS.resolve()
@@ -251,16 +295,24 @@ def completed_changes(root, changed, current, cutoff, now, covered=()):
     return verified_source_changes(root, remaining, current, cutoff, now) == remaining
 
 
-def verified_source_changes(root, changed, current, cutoff, now):
+def verified_source_changes(root, changed, current, cutoff, now, target='main'):
     leases = list(lease_images(root, cutoff))
-    turns = completed_turns(root, cutoff, {entry[0] for entry in leases})
+    owners = {entry[0] for entry in leases}
+    turns = completed_turns(root, cutoff, owners)
+    approved = {thread: read_source_ready(root, target, thread) for thread in owners}
     covered = set()
     for thread, acquired, released, before, after in leases:
-        if not any(start <= acquired <= released <= end <= now for start, end in turns.get(thread, ())):
+        completed = any(start <= acquired <= released <= end <= now for start, end in turns.get(thread, ()))
+        record = approved[thread]
+        at, images = record.get('readyAtEpoch'), record.get('postimages')
+        ready = (isinstance(at, (int, float)) and isinstance(images, dict)
+                 and cutoff <= acquired <= released <= at <= now)
+        if not (completed or ready):
             continue
         for name in changed:
             key = name.lower()
-            if key in before and key in after and before[key] != after[key] == current.get(name):
+            if (key in before and key in after and before[key] != after[key] == current.get(name)
+                    and (completed or key in images and images[key] == after[key])):
                 covered.add(name)
     if covered != changed:
         covered.update(worker_journal_coverage(root, changed - covered, current, cutoff, now))
@@ -273,7 +325,8 @@ def cached_source_completion(root, state, state_path, changed, current, cutoff, 
     retained = {name for name, pair in pairs.items() if previous.get(name) == pair}
     outstanding = changed - retained
     if outstanding:
-        retained.update(verified_source_changes(root, outstanding, current, cutoff, now))
+        retained.update(verified_source_changes(root, outstanding, current, cutoff, now,
+                                                target=state['target']))
     updated = {name: pair for name, pair in pairs.items() if name in retained}
     if updated != previous:
         state['completedImages'] = updated
@@ -495,8 +548,8 @@ def combined_tick_result(results):
 
 
 def synchronized_from_cycle(root, target, current):
-    """True when an authoritative coordinator PASS cycle already verified this snapshot."""
-    signature = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
+    """Find a coordinator PASS for this snapshot and the currently selected runtime."""
+    signature = snapshot_digest(current)
     cycles = root / 'var' / 'chat-vibe-refresh' / 'cycles'
     if not cycles.is_dir():
         return None
@@ -510,14 +563,13 @@ def synchronized_from_cycle(root, target, current):
         if (doc.get('verdict') == 'PASS' and doc.get('mode') == 'full'
                 and doc.get('target') == target
                 and (doc.get('build') or {}).get('packagedDigestsSha256') == signature):
+            build, proof, rollout = (doc.get(key) or {} for key in ('build', 'browser', 'rollout'))
             if target == 'main':
-                proof = doc.get('browser') or {}
-                sha = proof.get('jarSha256') or ''
-                if (proof.get('verdict') != 'PASS' or not proof.get('buildId') or len(sha) != 64
-                        or selection.get('id') != 'boot-' + sha[:20]
-                        or selection.get('pid') != (doc.get('rollout') or {}).get('pid')):
+                if (not proof.get('buildId') or selection.get('pid') != rollout.get('pid')):
                     continue
-            return doc.get('cycleId') or path.parent.name
+            pending = {'snapshot': current, 'sourceSha256': signature}
+            if verified_attempt_release(root, target, pending, build, proof, rollout):
+                return doc.get('cycleId') or path.parent.name
     return None
 
 
@@ -891,6 +943,13 @@ def pinned_tick(root, state_path, state, now):
                    else 'PINNED_WAITING_FOR_AUTHORITY')
         pin['phase'] = 'queued'
         pin.pop('cycleId')
+    elif (saved.get('verdict') == 'FAIL' and saved.get('rollout') is None
+            and classification == 'manual-stop-active'
+            and any(step['name'] == 'rollout' and step['status'] == 'FAIL'
+                    and step.get('reason') == classification for step in saved['steps'])):
+        pin['phase'] = 'queued'
+        pin.pop('cycleId')
+        outcome = 'WAITING_FOR_MANUAL_START'
     else:
         pin['phase'] = 'failed'
         pin['reason'] = saved.get('classification') or 'unverified-rollout'
@@ -983,6 +1042,8 @@ def finish_static(root, state_path, state, pending, current, journal_coverage, o
 
 def tick(root, state_path, now, browser_verify_flag=None):
     state = refresh.read(state_path)
+    if state['target'] == 'main' and is_manual_stop_active(root):
+        return {'status': 'WAITING_FOR_MANUAL_START', 'target': 'main'}
     if state['target'] == 'main' and state.get('pinnedRelease', {}).get('phase') not in (None, 'passed', 'failed'):
         retained = retain_source_completion_while_pinned(root, state_path, state, now)
         result = pinned_tick(root, state_path, state, now)
@@ -1095,6 +1156,10 @@ def tick(root, state_path, now, browser_verify_flag=None):
         if target == 'main' and reason in ('foreign-pid', 'runtime-recovery-pending'):
             state['blockedPortOwner'] = True
             refresh.save(state_path, state)
+        if reason == 'manual-stop-active':
+            state['lastAttempt'] = None
+            refresh.save(state_path, state)
+            return {**report, 'status': 'WAITING_FOR_MANUAL_START', 'reason': reason}
         if reason in ('active-writer', 'source-changed-before-build', 'source-changed-during-build',
                       'authority-denied:port-auth-held'):
             state['lastAttempt'] = None

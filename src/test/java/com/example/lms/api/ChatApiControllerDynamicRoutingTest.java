@@ -78,6 +78,91 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
+    void supplierKeepsUserConstraintsWhenARewriteDropsThemWithoutNamedDomains() {
+        String original = "Compare OpenAI and Anthropic web search costs per 1,000 calls from official documentation.";
+        String shortened = "Compare OpenAI and Anthropic web search costs from official documentation.";
+        assertEquals(original, ChatApiController.effectiveSupplierRequestedQuery(original, shortened, null, original));
+
+        String valid = "Compare OpenAI and Anthropic web search prices per 1,000 calls from official documentation.";
+        assertEquals(valid, ChatApiController.effectiveSupplierRequestedQuery(original, valid, null, original));
+    }
+
+    @Test
+    void officialPriceComparisonSelectsBothPublisherDomainsWithoutReplacingExplicitSiteScope() {
+        for (String question : List.of(
+                "OpenAI Responses API와 Anthropic Claude API의 웹 검색 공식 가격을 비교해 줘.",
+                "Compare OpenAI and Claude API web search fees using their official pricing.")) {
+            String prepared = ChatApiController.domainEvidenceSearchQuery(question);
+            assertTrue(prepared.contains("site:developers.openai.com"));
+            assertTrue(prepared.contains("site:platform.claude.com"));
+            assertTrue(prepared.endsWith(question));
+        }
+
+        String unscoped = "Compare OpenAI and Claude API web search fees.";
+        assertEquals(unscoped, ChatApiController.domainEvidenceSearchQuery(unscoped));
+        String selected = "site:example.org Compare OpenAI and Claude API official pricing.";
+        assertEquals(selected, ChatApiController.domainEvidenceSearchQuery(selected));
+    }
+
+    @Test
+    void officialPriceComparisonRecoversOnlyTheMissingOriginalPublisher() {
+        String question = "OpenAI Responses API의 현재 Standard 웹 검색과 Anthropic Claude API 웹 검색은 각각 1,000회당 얼마야? 공식 가격을 인용해 줘.";
+        String openAi = "OpenAI pricing\nURL: https://developers.openai.com/api/docs/pricing";
+        String claude = "Claude pricing\nURL: https://platform.claude.com/docs/web-search";
+        String foreign = "References https://platform.claude.com/docs/web-search\nURL: https://example.org/pricing";
+        List<String> queries = new java.util.ArrayList<>();
+
+        var merged = ChatApiController.completeNamedOfficialCoverageSnippets(question, List.of(openAi), query -> {
+            queries.add(query);
+            return List.of(foreign, claude);
+        });
+        assertEquals(List.of(openAi, claude), merged);
+        assertEquals(1, queries.size());
+        assertTrue(queries.get(0).startsWith("site:platform.claude.com "));
+        assertTrue(queries.get(0).contains("1,000회당"));
+        assertEquals(3, ChatApiController.maxWebSearchCallsPerPhase(question));
+
+        for (List<String> completeOrEmpty : List.of(merged, List.<String>of())) {
+            assertEquals(completeOrEmpty, ChatApiController.completeNamedOfficialCoverageSnippets(
+                    question, completeOrEmpty, ignored -> { throw new AssertionError("unexpected rescue"); }));
+        }
+        assertEquals(List.of(openAi), ChatApiController.completeNamedOfficialCoverageSnippets(
+                "site:example.org " + question, List.of(openAi),
+                ignored -> { throw new AssertionError("explicit scope expanded"); }));
+    }
+
+    @Test
+    void routesMissingPricingPublisherThroughTheSameBoundedPublicSearchAsPrefetch() {
+        String question = "OpenAI Responses API와 Anthropic Claude API의 웹 검색 공식 가격을 비교해 줘.";
+        String openAi = "OpenAI pricing\nURL: https://developers.openai.com/api/docs/pricing";
+        String claude = "Claude pricing\nURL: https://platform.claude.com/docs/web-search";
+        doReturn(new com.example.lms.service.NaverSearchService.SearchResult(List.of(claude), null))
+                .when(controller).searchPrefetch(startsWith("site:platform.claude.com "), eq(5), eq(true), eq(false));
+
+        assertEquals(List.of(openAi, claude), controller.completeNamedOfficialCoverageSnippets(
+                question, List.of(openAi), 5, true, true));
+        verify(controller).searchPrefetch(startsWith("site:platform.claude.com "), eq(5), eq(true), eq(false));
+        assertEquals(1, TraceStore.get("chat.search.providerQuery.namedOfficialCoverageRescueAttemptCount"));
+        assertEquals(1, TraceStore.get("chat.search.providerQuery.namedOfficialCoverageRescueAddedCount"));
+    }
+
+    @Test
+    void preservesExcludedPublisherAndStopsPricingRescueAfterTerminalProviderResponse() {
+        String excluded = "OpenAI Responses API는 비교하지 말고 Anthropic Claude API의 웹 검색 공식 가격만 1,000회당 알려줘.";
+        String claude = "Claude pricing\nURL: https://platform.claude.com/docs/web-search";
+        assertEquals(excluded, ChatApiController.domainEvidenceSearchQuery(excluded));
+        assertEquals(List.of(claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                excluded, List.of(claude), ignored -> { throw new AssertionError("excluded publisher queried"); }));
+
+        String pair = "OpenAI Responses API와 Anthropic Claude API의 웹 검색 공식 가격을 비교해 줘.";
+        for (int status : List.of(401, 403, 429)) {
+            TraceStore.put("web.brave.attempt.runs", List.of(java.util.Map.of("httpStatus", status)));
+            assertEquals(List.of(claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                    pair, List.of(claude), ignored -> { throw new AssertionError("protected provider status replayed"); }));
+        }
+    }
+
+    @Test
     void capsMaterialResearchFromTheOriginalStreamClock() {
         assertEquals(120_000L, ChatApiController.publicResearchBudgetMillis(94_999L, false));
         assertEquals(0L, ChatApiController.publicResearchBudgetMillis(95_000L, false));

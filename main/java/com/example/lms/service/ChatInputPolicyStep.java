@@ -25,7 +25,8 @@ final class ChatInputPolicyStep {
         int attachmentScopeCount = attachmentIds == null ? 0 : attachmentIds.size();
         boolean evidenceScopeBound = !evidenceReleaseRequired
                 && (ragEvidenceOnly
-                        || DocumentScopeQuestionPolicy.isDocumentScopeBound(userQuery, attachmentScopeCount));
+                        || DocumentScopeQuestionPolicy.isDocumentScopeBound(userQuery, attachmentScopeCount,
+                                Boolean.TRUE.equals(request.getUseWebSearch()) && request.getSearchMode() != SearchMode.OFF));
         return new Result(userQuery, explicitNoAdditionalSearch, evidenceReleaseRequired, requestedModel,
                 forceLightSearchMode, ragEvidenceOnly, attachmentScopeCount, evidenceScopeBound);
     }

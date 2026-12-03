@@ -533,6 +533,41 @@
     return body ? body.querySelectorAll('.answer-citation').length : null;
   }
 
+  const relationTypes = Object.freeze({
+    DATE_MENTION_ORDER: '언급된 날짜의 순서', RELATED: '어휘가 겹치는 단서',
+    POTENTIAL_CONFLICT: '상충 가능성', OPEN_LINK: '연결 미확인', TWO_HOP: '중간 단서를 거친 연결 후보'
+  });
+
+  function renderRelationConnections(description, facts, assistant, provenance) {
+    const sources = new Set((provenance?.sources || [])
+      .filter(source => source.cited && !source.ambiguous).map(source => source.marker));
+    for (let index = 1; index <= 4; index++) {
+      const value = facts['relationReasoning.connection' + index];
+      if (typeof value !== 'string') continue;
+      const [type, ...markers] = value.split(':');
+      if (!Object.hasOwn(relationTypes, type) || markers.length !== (type === 'TWO_HOP' ? 3 : 2)
+          || !markers.every(marker => /^(?:[UP][1-9]|[WVD][1-9][0-9]?)$/.test(marker))) continue;
+      const row = document.createElement('div');
+      row.className = 'chat-relation-connection';
+      const label = document.createElement('span');
+      label.textContent = relationTypes[type];
+      row.append(label);
+      markers.forEach((marker, position) => {
+        if (position) row.append(document.createTextNode(' → '));
+        const linked = sources.has(marker) && typeof window.ChatEvidenceGraph?.revealCitation === 'function';
+        const node = document.createElement(linked ? 'button' : 'span');
+        node.textContent = '[' + marker + ']';
+        if (linked) {
+          node.type = 'button';
+          node.setAttribute('aria-label', '이 답변에서 출처 ' + marker + ' 보기');
+          node.addEventListener('click', () => window.ChatEvidenceGraph.revealCitation(assistant, marker));
+        }
+        row.append(node);
+      });
+      description.append(row);
+    }
+  }
+
   function updateTraceSections(view, summary) {
     updatePlanStages(view, summary.planStages);
     if (!view) return;
@@ -557,9 +592,12 @@
     view.modelBadge.textContent = summary.observedModel ? '응답 모델 ' + summary.observedModel : '';
     view.modelBadge.hidden = !summary.observedModel;
     const receipt = summary.executionTrace;
-    if (!receipt?.facts || (view.receipt === receipt && view.traceEvidence === summary.traceEvidence)) return;
+    const provenance = window.ChatEvidenceGraph?.view?.(view.assistant);
+    if (!receipt?.facts || (view.receipt === receipt && view.traceEvidence === summary.traceEvidence
+        && view.provenance === provenance)) return;
     view.receipt = receipt;
     view.traceEvidence = summary.traceEvidence;
+    view.provenance = provenance;
     const list = view.execution;
     list.replaceChildren();
     detailRow(list, '서버 실행 기록', labeledValues(receipt.facts, factLabels));
@@ -571,7 +609,6 @@
       ['GraphRAG', 'chat.subsystem.graphRagState'],
       ['오케스트레이션', 'chat.subsystem.agentOrchState'],
       ['근거전달', 'chat.evidence.deliveryState'],
-      ['검증상태', 'finalAnswer.releaseStatus'],
       ['기여레인', 'rag.attribution.contributingLanes']
     ].flatMap(([label, key]) => {
       const value = receipt.facts[key];
@@ -579,15 +616,27 @@
         ? [`${label}: ${value}`] : [];
     });
     detailRow(list, '6종 서브시스템 상태', subsystemLines);
+    detailRow(list, '검증 및 공개 판정', labeledValues(receipt.facts, {
+      'finalAnswer.verificationStatus': '주장 검증',
+      'finalAnswer.evidenceReleaseState': '요청된 근거 확인',
+      'finalAnswer.releaseStatus': '답변 공개',
+      'finalAnswer.releaseReason': '공개 판정 사유'
+    }));
+    const promoted = receipt.facts['rag.evidence.promotion.promotedCount'];
+    const citable = receipt.facts['rag.evidence.promotion.distinctCitableLocatorCount'];
+    const localDocs = receipt.facts['prompt.localDocsCount'];
+    const mediaFrames = receipt.facts['attachment.media.frameCount'];
+    const verification = [[citable, '고유 인용 위치'], [promoted, '승격 근거'],
+      [localDocs, '프롬프트의 로컬 문서'], [mediaFrames, '모델 경로에 전달한 첨부 프레임']]
+      .flatMap(([value, label]) => Number.isSafeInteger(value) && value >= 0 ? [`${label} ${value}건`] : []);
+    if (receipt.facts['rag.evidence.promotion.evidenceGatePassed'] === false) verification.push('본문 커버리지 조건 미충족');
+    if (receipt.facts['rag.evidence.promotion.citationGateMinPassed'] === false) verification.push('최소 인용 조건 미충족');
+    detailRow(list, '근거 승격 및 첨부 전달', verification);
     const retrievalOrders = receipt.facts['retrieval.order.executions'];
     if (Array.isArray(retrievalOrders)) {
       detailRow(list, '검색 실행 순서', retrievalOrders.slice(0, 4).map(formatRetrievalOrder).filter(Boolean));
     }
     if (receipt.facts['relationReasoning.status'] === 'graph_prepared') {
-      const types = {
-        DATE_MENTION_ORDER: '언급된 날짜의 순서', RELATED: '어휘가 겹치는 단서',
-        POTENTIAL_CONFLICT: '상충 가능성', OPEN_LINK: '연결 미확인', TWO_HOP: '중간 단서를 거친 연결 후보'
-      };
       const hypotheses = new Map([
         ['POSSIBLE_LINK_NEEDS_DIRECT_EVIDENCE', '직접 연결 가능성 · 직접 근거 필요'],
         ['SHARED_FACTOR_NEEDS_EVIDENCE', '공통 요인 가능성 · 추가 근거 필요'],
@@ -602,16 +651,12 @@
       }
       const duration = formatLatency(receipt.facts['relationReasoning.preparationMillis']);
       if (duration) lines.push('관계 분석 준비 ' + duration);
-      for (let i = 1; i <= 4; i++) {
-        const value = receipt.facts['relationReasoning.connection' + i];
-        if (typeof value !== 'string') continue;
-        const [type, ...markers] = value.split(':');
-        if (Object.hasOwn(types, type) && markers.length === (type === 'TWO_HOP' ? 3 : 2) &&
-            markers.every(marker => /^(?:[UP][1-9]|[WVD][1-9][0-9]?)$/.test(marker))) {
-          lines.push(types[type] + ' · ' + markers.map(marker => '[' + marker + ']').join(' → '));
-        }
+      const connections = document.createElement('dd');
+      renderRelationConnections(connections, receipt.facts, view.assistant, provenance);
+      if (lines.length || connections.childElementCount) {
+        const description = detailRow(list, '관계 검토 단서', lines.length ? lines : ['이 답변에서 기록된 연결 후보']);
+        description.append(...Array.from(connections.children));
       }
-      detailRow(list, '관계 검토 단서', lines);
       detailRow(list, '검토 가능한 가설 유형', [1, 2, 3]
         .map(index => hypotheses.get(receipt.facts['relationReasoning.hypothesis' + index])));
     }

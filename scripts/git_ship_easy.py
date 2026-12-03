@@ -658,6 +658,34 @@ def compute_auto_holds(root, g, cand, pre_rows, lease_paths):
     return holds
 
 
+def build_auto_ship_selection(g, root, lease_paths, *, post_scan_holds=None,
+                              dependency_groups=None):
+    """Build Easy's read-only selection, including staged changes.
+
+    Pass scan results as a mapping from paths to lists of hold reasons.
+    Linked changed paths are deferred together through dependency_groups.
+    The returned paths are normalized, unique, and exclude held paths.
+    """
+    entries = collect_changes(g)
+    staged = git_ship.staged_name_status(g)
+    candidates, excluded = classify_changes(g, root, entries, lease_paths)
+    holds = compute_auto_holds(root, g, candidates, staged, lease_paths)
+    for path, reasons in (post_scan_holds or {}).items():
+        holds.setdefault(_norm(path), []).extend(reasons)
+
+    ready = {entry["path"]: entry for entry in candidates}
+    for status, path in staged:
+        path = _norm(path)
+        ready.setdefault(path, {"xy": status, "path": path})
+    held = dict.fromkeys(holds, "")
+    git_ship_scope.hold_dependent_paths(ready, held, dependency_groups)
+    for path in sorted(held.keys() - holds.keys()):
+        holds[path] = [held[path]]
+
+    return {"candidates": candidates, "excluded": excluded, "staged": staged,
+            "holds": holds, "paths": list(ready)}
+
+
 # ------------------------------------------------------------- outputs
 
 def _ab(n):
@@ -1839,27 +1867,26 @@ def plan_only(root, git_exe, out=print):
     stage/commit/push는 0 -- git에 아무것도 쓰지 않는다."""
     g = git_ship.Git(str(root), git_exe)
     st, lease_paths = show_overview(g, root, out)
-    entries = collect_changes(g)
-    cand, excl = classify_changes(g, root, entries, lease_paths)
+    selection = build_auto_ship_selection(g, root, lease_paths)
     out("== 미리보기 (plan-only: stage/commit/push 없음) ==")
-    _print_change_lists(cand, excl, out)
-    staged = git_ship.staged_name_status(g)
+    _print_change_lists(selection["candidates"], selection["excluded"], out)
+    staged = selection["staged"]
     if staged:
         out("이미 올라가 있는 파일:")
         for st_code, p in staged[:29]:
             out(f"  [{st_code}] {p}")
     if len(staged) > 29:
         out(f"  ... 외 {len(staged) - 29}개")
-    holds = compute_auto_holds(root, g, cand, staged, lease_paths)
-    ship = [e for e in cand if e["path"] not in holds]
-    kept_staged = sum(1 for _s, p in staged if _norm(p) not in holds)
+    ready = set(selection["paths"])
+    ship_count = sum(entry["path"] in ready for entry in selection["candidates"])
+    kept_staged = sum(1 for _s, p in staged if _norm(p) in ready)
     drop_staged = len(staged) - kept_staged
-    out(f"== Enter 미리보기: 커밋될 {len(ship) + kept_staged}개 "
-        f"(신규 {len(ship)} + 기존 stage {kept_staged}) · "
-        f"보류 {len(holds)}개 · 인덱스에서 뺄 {drop_staged}개 · "
+    out(f"== Enter 미리보기: 커밋될 {ship_count + kept_staged}개 "
+        f"(신규 {ship_count} + 기존 stage {kept_staged}) · "
+        f"보류 {len(selection['holds'])}개 · 인덱스에서 뺄 {drop_staged}개 · "
         f"push 대상 {st['branch']} (앞 {_ab(st['ahead'])} / "
         f"뒤 {_ab(st['behind'])}) ==")
-    _hold_lines(holds, out)
+    _hold_lines(selection["holds"], out)
     return 0
 
 

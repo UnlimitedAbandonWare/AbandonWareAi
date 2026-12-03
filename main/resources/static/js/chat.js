@@ -9307,7 +9307,8 @@ async function streamChat(payload, loaderId, options = {}) {
             || typeof eventPayload.data !== "string" || !eventPayload.data.trim()) return false;
           terminalFailureMeta = null;
         }
-        if (effectiveType === "status" && statusSignal?.phase === "rag_inspector" && !cancelledStatus) {
+        if (effectiveType === "status" && statusSignal?.phase === "rag_inspector" && !cancelledStatus
+          && statusSignal.code !== "retrieval_completed_ready") {
           updateRagProgress("status", eventPayload, statusSignal);
           return true;
         }

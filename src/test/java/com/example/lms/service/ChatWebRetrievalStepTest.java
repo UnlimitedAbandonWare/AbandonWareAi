@@ -3,6 +3,7 @@ package com.example.lms.service;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.domain.enums.ExecutionMode;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.search.TraceStore;
@@ -47,6 +48,65 @@ class ChatWebRetrievalStepTest {
         TimeBudgetContext.clear();
         GuardContextHolder.clear();
         TraceStore.clear();
+    }
+
+    @Test
+    void opensAnExplicitPublisherDocumentBeforeDispatchingAnIndexQuery() {
+        String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
+        var metadata = Map.<String, Object>of("webBudgetMs", 2_500L);
+        var retriever = mock(WebSearchRetriever.class);
+        var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");
+        when(retriever.fetchRequestedOfficialDocument(question, 2_500L, metadata)).thenReturn(document);
+
+        var result = ChatWebRetrievalStep.run(request(question, false, null, false, metadata),
+                (q, k, s, m) -> fail("index search should not precede the requested document"),
+                q -> fail("analyze"), retriever, () -> false);
+
+        assertEquals(List.of(document), result);
+        verify(retriever).fetchRequestedOfficialDocument(question, 2_500L, metadata);
+    }
+
+    @Test
+    void exactOriginUsesManagedBudgetAndKeepsExplicitPlanCeiling() {
+        String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
+        var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");
+        var defaultPlan = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L);
+        var cappedPlan = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L, "plan.webBudgetMs", 1_100L);
+        TimeBudgetContext.set(new TimeBudget(12_000L));
+        for (var metadata : List.of(defaultPlan, cappedPlan)) {
+            var retriever = mock(WebSearchRetriever.class);
+            long expected = metadata.containsKey("plan.webBudgetMs") ? 1_100L : 2_500L;
+            when(retriever.fetchRequestedOfficialDocument(question, expected, metadata)).thenReturn(document);
+
+            var result = ChatWebRetrievalStep.run(request(question, false, null, false, metadata),
+                    (q, k, s, m) -> fail("index search should not precede the requested document"),
+                    q -> fail("analyze"), retriever, () -> false);
+
+            assertEquals(List.of(document), result);
+            verify(retriever).fetchRequestedOfficialDocument(question, expected, metadata);
+        }
+    }
+
+    @Test
+    void acceptedExactOriginWithoutDeadlineUsesBoundedDocumentWait() {
+        String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
+        var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");
+        var metadata = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L);
+        var capped = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L, "plan.webBudgetMs", 1_100L);
+        var retriever = mock(WebSearchRetriever.class);
+        when(retriever.fetchRequestedOfficialDocument(question, 2_500L, metadata)).thenReturn(document);
+        when(retriever.fetchRequestedOfficialDocument(question, 1_100L, capped)).thenReturn(document);
+
+        try (var ignored = ChatRunExecutionContext.bind(mock(ChatRunExecutionContext.class))) {
+            for (var plan : List.of(metadata, capped)) {
+                var result = ChatWebRetrievalStep.run(request(question, false, null, false, plan),
+                        (q, k, s, m) -> fail("index search should not precede the requested document"),
+                        q -> fail("analyze"), retriever, () -> false);
+                assertEquals(List.of(document), result);
+            }
+        }
+        verify(retriever).fetchRequestedOfficialDocument(question, 2_500L, metadata);
+        verify(retriever).fetchRequestedOfficialDocument(question, 1_100L, capped);
     }
 
     @Test

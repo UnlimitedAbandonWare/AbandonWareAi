@@ -1,9 +1,12 @@
 package com.example.lms.service.rag.graph;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.infra.exec.ContextPropagation;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.ChatResult;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.trace.SafeRedactor;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
@@ -25,6 +28,7 @@ import java.util.concurrent.RejectedExecutionException;
 public class BrainStateChatWorkflowAspect {
 
     private static final Logger log = LoggerFactory.getLogger(BrainStateChatWorkflowAspect.class);
+    private static final long ATTACHMENT_CAPTURE_BUDGET_MILLIS = 2_500L;
 
     private final BrainStateProperties properties;
     private final GraphRagChunkingService chunkingService;
@@ -62,13 +66,20 @@ public class BrainStateChatWorkflowAspect {
 
     public void captureFinalized(GeneralGraphScope scope,Long userMessageId,Long assistantMessageId,
                                  java.util.List<KgChunk.SourceRef> consentedAttachments) {
+        captureFinalized(scope, userMessageId, assistantMessageId, consentedAttachments,
+                Boolean.TRUE.equals(TraceStore.get("finalAnswer.memorySaveAllowed")));
+    }
+
+    /** Finalization may clear its trace before dispatch. Use the decision captured for the committed answer. */
+    public void captureFinalized(GeneralGraphScope scope, Long userMessageId, Long assistantMessageId,
+                                 java.util.List<KgChunk.SourceRef> consentedAttachments, boolean memoryApproved) {
         if ("caller_cancelled".equals(TraceStore.get("retrieval.kg.brainState.capture.skipped"))) return;
         if (!properties.isEnabled()
                 || !properties.getIndexing().isEnabled()
                 || !properties.getIndexing().isCaptureChatWorkflow()) {
             return;
         }
-        if (!Boolean.TRUE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"))) {
+        if (!memoryApproved) {
             TraceStore.put("retrieval.kg.brainState.capture.skipped", "memory_decision_denied_or_missing");
             return;
         }
@@ -84,24 +95,39 @@ public class BrainStateChatWorkflowAspect {
         }
         try {
             var attachments=java.util.List.copyOf(consentedAttachments).stream().distinct().limit(16).toList();
+            var run = ChatRunExecutionContext.current();
+            var requestBudget = TimeBudgetContext.get();
+            if (requestBudget == null) requestBudget = ChatRunExecutionContext.requestDeadline();
+            var attachmentBudget = attachments.isEmpty() ? null : requestBudget == null
+                    ? new TimeBudget(ATTACHMENT_CAPTURE_BUDGET_MILLIS) : requestBudget;
+            // Unbound commits still require the caller's finalized transcript and the source authority below.
+            java.util.function.BooleanSupplier captureAllowed =
+                    () -> run == null || run.permitsFinalizedAttachmentCapture(assistantMessageId);
             captureExecutor.execute(ContextPropagation.wrap(
                     () -> {
                         capture(scope,userMessageId,assistantMessageId);
-                        var budget=com.abandonware.ai.addons.budget.TimeBudgetContext.get();
-                        for(var reference:attachments){
-                            if(sourceAuthority==null||budget==null||budget.expired()||Thread.currentThread().isInterrupted()){
-                                TraceStore.put("attachment.graph.capture","budget_or_authority_unavailable");break;
+                         for (var reference : attachments) {
+                             String skipReason = attachmentCaptureSkipReason(attachmentBudget, captureAllowed);
+                             if (skipReason != null) {
+                                 recordAttachmentCapture(skipReason);
+                                 break;
                             }
                             try {
-                                String id=GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId());
-                                if(id!=null&&sourceAuthority.authorizeAttachmentCollection(scope,id,reference.sourceRevision(),true)){
-                                    var report=chunkingService.ingestAttachmentSource(scope,reference);
-                                    TraceStore.put("attachment.graph.capture",report==null?"failed":report.captureOutcome());
+                                 String id = GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId());
+                                 if (id == null || !sourceAuthority.authorizeAttachmentCollection(
+                                         scope, id, reference.sourceRevision(), true)) {
+                                     recordAttachmentCapture("attachment_authority_denied");
+                                     continue;
                                 }
+                                 var report = chunkingService.ingestAttachmentSource(
+                                         scope, reference, attachmentBudget, captureAllowed);
+                                 recordAttachmentCapture(report == null ? "failed" : report.captureOutcome());
                             } catch (CancellationException cancelled) {
-                                TraceStore.put("attachment.graph.capture","cancelled");break;
+                                 recordAttachmentCapture("cancelled");
+                                 break;
                             } catch (RuntimeException unavailable) {
-                                TraceStore.put("attachment.graph.capture","failed");break;
+                                 recordAttachmentCapture("failed");
+                                 break;
                             }
                         }
                     }));
@@ -110,6 +136,18 @@ public class BrainStateChatWorkflowAspect {
             log.debug("[AWX][brain-state][capture] rejected failureClass={} sessionHash={}",
                     safeFailureClass(rejected), BrainStateText.hash12(sessionId));
         }
+    }
+
+    private String attachmentCaptureSkipReason(TimeBudget budget, java.util.function.BooleanSupplier captureAllowed) {
+        if (Thread.currentThread().isInterrupted() || budget.cancelled() || !captureAllowed.getAsBoolean())
+            return "cancelled";
+        if (sourceAuthority == null) return "source_authority_unavailable";
+        return budget.expired() ? "budget_expired" : null;
+    }
+
+    private static void recordAttachmentCapture(String outcome) {
+        TraceStore.put("attachment.graph.capture", outcome);
+        TraceStore.inc("attachment.graph.capture.outcome." + outcome);
     }
 
     void capture(GeneralGraphScope scope, long assistantMessageId) {

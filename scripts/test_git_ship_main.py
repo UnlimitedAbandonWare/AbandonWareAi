@@ -414,6 +414,46 @@ class GitShipMainE2ETest(unittest.TestCase):
         self.assertEqual(("pr-branch-pushed", rec["commitSha"], self.remote_tree(rec["branch"])),
                          (rec["status"], self.remote_sha(rec["branch"]), rec["verification"]["remoteTreeSha"]))
 
+    def test_main_easy_selection_shared_holds_filter_ready_paths(self):
+        ready_safe = {"path": "docs/safe.md", "action": "ready"}
+        ready_held = {"path": "docs/held.md", "action": "ready"}
+        scope = {"ready": [ready_safe, ready_held]}
+        own = {"foreignLeasePaths": ["docs/held.md"], "foreignScopeClaimPaths": [],
+               "foreignCoordinatorClaimPaths": []}
+        summary = {"holds": {}, "remainingChanges": []}
+        selection = {"paths": ["docs/safe.md"],
+                     "holds": {"docs/held.md": ["에이전트 작업 중(lease)"]},
+                     "excluded": [({"path": "docs/held.md"}, "에이전트 작업 중(lease)")]}
+        with mock.patch.object(ship_main.git_ship_easy, "build_auto_ship_selection", return_value=selection) as build_selection:
+            narrowed = ship_main._apply_easy_selection(self.g, self.repo, own, scope, summary)
+        build_selection.assert_called_once()
+        args, kwargs = build_selection.call_args
+        self.assertEqual((self.g, self.repo), args[:2])
+        self.assertEqual({"docs/held.md"}, set(args[2]))
+        self.assertIs(summary["holds"], kwargs["post_scan_holds"])
+        self.assertEqual([ready_safe], narrowed["ready"])
+        self.assertEqual(["에이전트 작업 중(lease)"], summary["holds"]["docs/held.md"])
+        self.assertIn("docs/held.md", summary["remainingChanges"])
+
+    def test_main_cli_one_click_allows_github_remote_without_legacy_refusal(self):
+        self.git(self.repo, "remote", "set-url", "origin",
+                 "https://github.com/unlimitedabandonware/abandonwareai.git")
+        sentinel = object()
+        with (mock.patch.object(ship_main.git_ship_easy, "resolve_git_exe", return_value=GIT),
+              mock.patch.object(ship_main.git_ship_easy, "_OneClickGit", return_value=sentinel) as factory,
+              mock.patch.object(ship_main, "one_click_main_flow", return_value=0) as flow):
+            rc = ship_main.main(["--one-click", "--root", str(self.repo), "--non-interactive"])
+        self.assertEqual(0, rc)
+        root = os.path.abspath(str(self.repo))
+        factory.assert_called_once_with(root, GIT)
+        flow.assert_called_once()
+        args, kwargs = flow.call_args
+        self.assertIs(sentinel, args[0])
+        self.assertEqual(root, args[1])
+        self.assertFalse(kwargs["approve_initial"])
+        self.assertFalse(kwargs["plan_only"])
+        self.assertEqual("origin", kwargs["remote"])
+
     @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
     def test_easy_and_main_batch_launchers_and_plan_only_zero_mutation(self):
         self.assertTrue(EASY_BAT.is_file() and MAIN_BAT.is_file())
@@ -458,6 +498,17 @@ class GitShipMainE2ETest(unittest.TestCase):
         self.assertIn("docs/doubleclick.md", proc_dc.stdout)
         self.assertEqual(remote_before, self.remote_sha("main"))
         self.assertNotIn("docs/doubleclick.md", self.git(self.remote, "ls-tree", "-r", "--name-only", remote_before).splitlines())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
+    def test_main_batch_clears_inherited_errorlevel(self):
+        lines = MAIN_BAT.read_text(encoding="utf-8", errors="replace").splitlines()
+        self.assertEqual('set "ERRORLEVEL="', lines[1])
+        env = {**os.environ, "ERRORLEVEL": "17", "AWX_RAG_NO_PAUSE": "1", "AWX_NONINTERACTIVE": "1"}
+        proc = subprocess.run(["cmd.exe", "/d", "/c", str(MAIN_BAT), "--help"], cwd=self.base, env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=45)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("git_ship_reviewed_main.py", proc.stdout)
 
     def test_known_remote_parent_transient_retry_and_sanitized_check_env(self):
         wt_probe = self.base / "wt-probe"

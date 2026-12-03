@@ -53,6 +53,21 @@ public class GeneralGraphSourceAuthority {
     public Optional<GeneralGraphScope> bindPolicy(GeneralGraphScope authorized, MemoryProfile requestedProfile) {
         ChatSession session = lockedSession(authorized);
         if (session == null) return Optional.empty();
+        return Optional.of(applyPolicy(authorized, session, requestedProfile));
+    }
+
+    /** Resolve a restored session's lazy owner while its database row is locked. */
+    @Transactional
+    public Optional<GeneralGraphScope> bindOwnedPolicy(long sessionId, String username, String ownerKey,
+                                                       MemoryProfile requestedProfile) {
+        if (sessionId <= 0) return Optional.empty();
+        ChatSession session = lockedSession(sessionId);
+        return GeneralGraphScope.authorize(session, username, ownerKey)
+                .map(scope -> applyPolicy(scope, session, requestedProfile));
+    }
+
+    private GeneralGraphScope applyPolicy(GeneralGraphScope authorized, ChatSession session,
+                                          MemoryProfile requestedProfile) {
         Map<String, Object> meta = readMetadata(mapper, session.getSessionMeta());
         long epoch = epoch(meta);
         if (requestedProfile != null && requestedProfile != session.getMemoryProfile()) {
@@ -67,7 +82,7 @@ public class GeneralGraphSourceAuthority {
         }
         sessions.save(session);
         // Omitted profile keeps the established default; final-answer write approval remains mandatory.
-        return Optional.of(authorized.withPolicy(epoch, session.getMemoryProfile() != MemoryProfile.OFF));
+        return authorized.withPolicy(epoch, session.getMemoryProfile() != MemoryProfile.OFF);
     }
 
     @Transactional
@@ -296,10 +311,15 @@ public class GeneralGraphSourceAuthority {
 
     private ChatSession lockedSession(GeneralGraphScope scope) {
         if (scope == null) return null;
-        ChatSession session = sessions.findByIdForUpdate(scope.sessionId()).orElse(null);
+        ChatSession session = lockedSession(scope.sessionId());
+        return scope.owns(session) ? session : null;
+    }
+
+    private ChatSession lockedSession(long sessionId) {
+        ChatSession session = sessions.findByIdForUpdate(sessionId).orElse(null);
         // A request may already have loaded this entity before waiting for the lock.
         if (session != null && entityManager != null) entityManager.refresh(session, LockModeType.PESSIMISTIC_WRITE);
-        return scope.owns(session) ? session : null;
+        return session;
     }
 
     /** Ordinary read remains separate from collection, but a changed consent epoch invalidates a prepared snapshot. */

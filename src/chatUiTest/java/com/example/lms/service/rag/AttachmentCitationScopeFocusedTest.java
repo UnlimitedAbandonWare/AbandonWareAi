@@ -1,15 +1,18 @@
 package com.example.lms.service.rag;
 
 import com.example.lms.rag.model.QueryDomain;
+import com.example.lms.plan.PlanHintApplier;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.prompt.StandardPromptBuilder;
 import com.example.lms.service.ChatWorkflow;
 import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.search.TraceStore;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.Metadata;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
@@ -73,16 +76,25 @@ class AttachmentCitationScopeFocusedTest {
     @Test void boundedSingleAttachmentHasOneCitationWithoutLoweringOtherGates() {
         var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
         var context = new GuardContext();
-        context.setMinCitations(2);
-        GuardContextHolder.set(context);
+        var applier = new PlanHintApplier(new DefaultResourceLoader());
+        applier.applyToGuardContext(applier.load("safe"), context);
         var attachment = Document.from("The project codename is Aurora.", Metadata.from(Map.of(
                 "source", "attachment", "sourceId", "attachment:11111111-1111-1111-1111-111111111111",
                 "sourceRevision", 1L, "displayName", "project.md", "documentRole", "document", "locator", "line 1")));
         var documents = List.of(attachment);
         try {
+            TraceStore.putInternal("chat.plan.autoSelectedDefault", false);
+            var explicitMinimum = context.copy();
+            explicitMinimum.setMinCitations(2);
+            GuardContextHolder.set(explicitMinimum);
             assertEquals(RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY,
                     service.promoteForPromptDetailed("What is the project codename?", List.of(), List.of(),
                             documents, QueryDomain.GENERAL, false).status());
+            assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED,
+                    service.promoteForPromptDetailed("What is the project codename?", List.of(), List.of(),
+                            documents, QueryDomain.GENERAL, false, true).reason());
+            TraceStore.putInternal("chat.plan.autoSelectedDefault", true);
+            GuardContextHolder.set(context);
             assertEquals(1, service.promoteForPromptDetailed("What is the project codename?", List.of(), List.of(),
                     documents, QueryDomain.GENERAL, false, true).evidence().size());
             context.setHighRiskQuery(true);
@@ -91,6 +103,7 @@ class AttachmentCitationScopeFocusedTest {
                             documents, QueryDomain.GENERAL, false, true).status());
         } finally {
             GuardContextHolder.clear();
+            TraceStore.clear();
         }
     }
 }

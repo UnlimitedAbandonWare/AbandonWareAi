@@ -376,11 +376,13 @@ def has_external_evidence(item):
                     for key in ("evidence", "resumeWhen")))
 
 
-def check_source_attestation(root, doc, sources):
+def check_source_attestation(root, doc, sources, verified_images=None, accept_delivery=None):
     attestations = {}
     for artifact in doc["deliverables"]:
         for delivery in artifact["deliveries"]:
             if delivery["required"] and delivery["status"] in {"VERIFIED", "FOUND_VERIFIED"}:
+                if accept_delivery is not None and not accept_delivery(artifact, delivery):
+                    continue
                 postimages = delivery["evidence"].get("sourcePostimages", {})
                 if isinstance(postimages, dict):
                     for path in sources:
@@ -393,19 +395,22 @@ def check_source_attestation(root, doc, sources):
             return ["source-postimage-unavailable"]
         if attestations.get(path) != {current}:
             return ["source-postimage-unverified"]
+        if verified_images is not None:
+            verified_images[path] = current
     return []
 
 
 def check_server_reflection(root, doc, sources, target):
     from rag_reflection_verifier import (
         PENDING_SERVER_REFLECTION, REFLECTION_NOT_VERIFIED, STAGES, inspect_sources,
-        read_receipt, reflection_decision,
+        matches_fingerprint, observed_runtime, read_receipt, reflection_decision,
     )
 
     postimages, _, failed = inspect_sources(root, sources)
     result = (PENDING_SERVER_REFLECTION, REFLECTION_NOT_VERIFIED)
     if failed or not sources:
         return result
+    live = None
     for artifact in doc["deliverables"]:
         if not any(delivery["required"] and delivery["status"] in {"VERIFIED", "FOUND_VERIFIED"}
                    for delivery in artifact["deliveries"]):
@@ -418,7 +423,14 @@ def check_server_reflection(root, doc, sources, target):
         proof = read_receipt(path, expected_sha256=artifact["sha256"])
         stage, blocker = reflection_decision(proof, postimages=postimages, target=target, pending=True)
         if blocker is None:
-            return stage, blocker
+            expected = proof["fingerprintEvidence"]["expected"]
+            if live is None:
+                live = observed_runtime(root, target, check_artifact=True)
+            if (live.get("pidAlive") is True and live.get("httpStatus") == 200
+                    and live.get("pid") == proof["localReflection"].get("pid")
+                    and matches_fingerprint(expected, live)):
+                return stage, None
+            stage, blocker = PENDING_SERVER_REFLECTION, "RUNNING_BUILD_NO_LONGER_MATCHES"
         if STAGES.index(stage) > STAGES.index(result[0]) or (
                 stage == result[0] and blocker != REFLECTION_NOT_VERIFIED):
             result = stage, blocker
@@ -484,6 +496,33 @@ def local_progress_receipt(root, artifact, delivery):
                    for candidate in {path, destination})
     except (OSError, ValueError):
         return False
+
+
+def source_ready_postimages(root, binding, result):
+    """Use verified source delivery while the runtime acceptance remains open."""
+    from vibe_chat_autorefresh import packaged_path
+
+    sources = [path for path in binding.get("sources", []) if packaged_path(path)]
+    if not sources or result["status"] not in {"CONTINUE", "VERIFYING"}:
+        return {}
+    try:
+        doc = doctor.read_contract(task_path(root, binding["task"]))
+    except (OSError, ValueError):
+        return {}
+    if (doc["revision"] != result.get("revision") or not matches_contract(binding, doc)
+            or doc["taskStatus"] not in {"active", "completed"}):
+        return {}
+
+    def approved(artifact, delivery):
+        evidence = delivery["evidence"]
+        return (delivery["environment"] == evidence.get("environment") == binding["environment"]
+                and evidence.get("taskRevision") == doc["revision"]
+                and evidence.get("version") == artifact["version"]
+                and doctor.timestamp(evidence.get("observedAt"))
+                and local_progress_receipt(root, artifact, delivery))
+
+    images = {}
+    return {} if check_source_attestation(root, doc, sources, images, approved) else images
 
 
 def progress_snapshot(root, binding, result, doc=None):
@@ -705,6 +744,11 @@ def hook(root, platform, event):
             save_binding(store, binding)
             return {}
         result = assess(root, binding)
+        if platform == "codex" and binding.get("sources"):
+            from vibe_chat_autorefresh import publish_source_ready
+            images = source_ready_postimages(root, binding, result)
+            if images:
+                publish_source_ready(root, key[0], key[1], binding.get("reflectionTarget", "main"), images)
         # The session anchor owns progress for the same task across turns. Old
         # bindings may still have the latest history only in the active turn.
         progress = anchored if anchored is not None and anchored["seen"] else binding

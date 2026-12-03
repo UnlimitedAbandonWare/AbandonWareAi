@@ -24,6 +24,8 @@ import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.query.Query;
 import lombok.RequiredArgsConstructor;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import com.example.lms.service.rag.filter.GenericDocClassifier;
 import com.example.lms.service.rag.detector.GameDomainDetector;
@@ -715,6 +717,12 @@ public class WebSearchRetriever implements ContentRetriever {
                     2_500, List.of());
             if (chapter != null) return List.of(chapter);
         }
+        if (finalSnippets.isEmpty()) {
+            long remainingWebMs = webBudgetMs <= 0L ? Long.MAX_VALUE
+                    : webBudgetMs - (System.currentTimeMillis() - webStartedMs);
+            Content requestedDocument = fetchRequestedOfficialDocument(requestedIdentityQuery, remainingWebMs, meta);
+            if (requestedDocument != null) out.add(requestedDocument);
+        }
         String referenceSubject = PageContentScraper.referenceSubject(query.text());
         boolean releaseNotes = ReleaseFeaturePassage.requestsReleaseNotes(query.text());
         for (String s : finalSnippets) {
@@ -836,6 +844,144 @@ public class WebSearchRetriever implements ContentRetriever {
         com.example.lms.search.DeadlineProbe.finish("web.search");
         com.example.lms.search.RequestTrace.emit("web.search", "finish", "out=" + limited.size());
         return limited;
+    }
+
+    private static final Pattern REQUEST_DOCUMENT_URL = Pattern.compile("(?i)https?://[^\\s<>\"']+");
+
+    private static final Pattern REQUEST_DOCUMENT_PREFIX = Pattern.compile(
+            "(?iu)\\h*(?:site:[\\p{L}\\p{N}.-]+\\h+(?:OR\\h+)?){0,4}"
+                    + "(?:please\\h+)?(?:use|read|open|cite|공식\\h+(?:자료|원문|문서))\\h+");
+    private static final Pattern REQUEST_DOCUMENT_NEGATED = Pattern.compile(
+            "(?iu)\\b(?:do not|don['’]t|never|without)\\h+(?:open|read|use|cite|fetch|visit)\\b"
+                    + "|(?:열지|읽지|사용하지|인용하지|방문하지)\\h*(?:마|말)");
+
+    public static boolean requestsOfficialDocument(String query) {
+        if (query == null) return false;
+        var urls = REQUEST_DOCUMENT_URL.matcher(query);
+        return urls.find() && REQUEST_DOCUMENT_PREFIX.matcher(query.substring(0, urls.start())).matches()
+                && !urls.find() && !REQUEST_DOCUMENT_NEGATED.matcher(query).find();
+    }
+
+    public Content fetchRequestedOfficialDocument(String query, long remainingWebMs, Map<String, Object> metadata) {
+        if (!Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive")) || privacySearchBlocked()
+                || pageScraper == null || comparisonSourceProfiles == null || query == null
+                || hasTerminalProviderReceipt() || hasPinnedDocumentFetchScope(metadata)) return null;
+        String failure = canonicalWebFailureClass(0, 0, null);
+        if (Set.of("auth_or_config", "rate_limit", "breaker_or_cooldown", "cancelled").contains(failure)) return null;
+        var urls = REQUEST_DOCUMENT_URL.matcher(query);
+        if (!urls.find() || !REQUEST_DOCUMENT_PREFIX.matcher(query.substring(0, urls.start())).matches()
+                || REQUEST_DOCUMENT_NEGATED.matcher(query).find()) return null;
+        String url = sanitizeUrl(urls.group());
+        if (urls.find() || url == null || !url.startsWith("https://")
+                || !url.equals(RagEvidenceAttributionService.sanitizePublicUrl(url))) return null;
+        var guard = GuardContextHolder.get();
+        var originalSites = extractSiteFilters(guard == null ? null : guard.getUserQuery());
+        var retrievalSites = extractSiteFilters(query);
+        if ((!originalSites.isEmpty() && !urlMatchesAnySite(url, originalSites))
+                || (!retrievalSites.isEmpty() && !urlMatchesAnySite(url, retrievalSites))) return null;
+        var locator = java.net.URI.create(url);
+        if (locator.getRawQuery() != null || locator.getRawFragment() != null
+                || locator.getRawPath() == null || locator.getRawPath().length() <= 1
+                || !comparisonSourceProfiles.isAllowedByProfile(url, "official")
+                || !documentMatchesProfile(url, guard == null ? null : guard.getDomainProfile())
+                || !documentMatchesProfile(url, metadata == null ? null : metadata.get("domainProfile"))) return null;
+        long timeout = Math.min(remainingWebMs,
+                com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
+        if (timeout < 1_000L) return null;
+
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        if (Thread.currentThread().isInterrupted()
+                || TraceStore.putIfAbsent("webSearch.explicitOfficialDocumentAttempted", true) != null) return null;
+        com.example.lms.search.RequestTrace.emit("web.scrape", "exact_official_document_attempted", "document=explicit");
+        String question = REQUEST_DOCUMENT_URL.matcher(query).replaceAll(" ")
+                .replaceAll("(?i)\\bsite:\\S+", " ");
+        // Reuse the existing expanded read when the exact source must supply rates from a price table.
+        var page = pageScraper.fetchEvidencePage(url, (int) timeout, REQUEST_DOCUMENT_PRICE.matcher(question).find());
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        if (page == null || page.stopAfterAccessFailure() || page.text() == null) {
+            log.debug("[RequestedOfficialDocument] outcome={}",
+                    page != null && page.stopAfterAccessFailure() ? "access_stopped" : "body_unavailable");
+            return null;
+        }
+
+        String passage = selectRequestedDocumentPassage(question, page.text());
+        if (passage.isEmpty()) {
+            log.debug("[RequestedOfficialDocument] outcome=passage_unmatched");
+            return null;
+        }
+        log.debug("[RequestedOfficialDocument] outcome=passage_bound");
+        traceWebSearchCounts(query, 1, 1, 1, null);
+        com.example.lms.search.RequestTrace.emit("web.scrape", "exact_official_document", "passage=bound");
+        return toWebContent(passage + "\n\n[출처] " + url, url, "official_document", page.documentTitle());
+    }
+
+    private static final Pattern REQUEST_DOCUMENT_PRICE = Pattern.compile(
+            "(?iu)\\b(?:price[sd]?|pricing|fees?|costs?|rates?)\\b|가격|비용|요금|수수료|단가");
+    private static final Pattern DOCUMENT_CURRENCY_AMOUNT = Pattern.compile("\\p{Sc}\\h*\\d[\\d.,]*");
+
+    private static String selectRequestedDocumentPassage(String question, String body) {
+        var terms = java.util.Arrays.stream(queryTerms(question)).filter(term -> term.length() >= 3)
+                .distinct().map(Pattern::quote).toList();
+        if (terms.size() < 2) return "";
+        // Rank contiguous original text by whole query words. Prefix matches can choose a passage
+        // that the prompt coverage gate cannot use, while line breaks may separate a table's rows.
+        var anchors = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:" + String.join("|", terms)
+                + ")(?![\\p{L}\\p{N}])");
+        boolean comparesCosts = REQUEST_DOCUMENT_PRICE.matcher(question).find();
+        var cursor = anchors.matcher(body);
+        long bestScore = 1L;
+        long bestRates = 0L;
+        String best = "";
+        while (cursor.find()) {
+            int start = Math.max(0, cursor.start() - 96);
+            while (start > 0 && start < cursor.start() && !Character.isWhitespace(body.charAt(start - 1))) start++;
+            int nextLineBreak = body.indexOf('\n', start);
+            if (start > 0 && body.charAt(start - 1) != '\n'
+                    && nextLineBreak >= 0 && nextLineBreak < cursor.start()) start = nextLineBreak + 1;
+            int end = Math.min(body.length(), start + (comparesCosts ? 720 : 480));
+            while (end < body.length() && end > cursor.end() && !Character.isWhitespace(body.charAt(end))) end--;
+            int lastLineBreak = body.lastIndexOf('\n', end - 1);
+            if (end < body.length() && body.charAt(end) != '\n' && lastLineBreak >= cursor.end()) end = lastLineBreak;
+            if (end < cursor.end()) continue;
+            String window = body.substring(start, end).strip();
+            long score = anchors.matcher(window).results().map(match -> match.group().toLowerCase(java.util.Locale.ROOT))
+                    .distinct().count();
+            if (score < 2L) continue;
+            long rates = comparesCosts ? DOCUMENT_CURRENCY_AMOUNT.matcher(window).results()
+                    .map(java.util.regex.MatchResult::group).distinct().limit(2).count() : 0L;
+            if (rates > bestRates || (rates == bestRates && score > bestScore)) {
+                bestRates = rates;
+                best = window;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    private boolean documentMatchesProfile(String url, Object profile) {
+        if (profile == null) return true;
+        return profile instanceof String name && !comparisonSourceProfiles.getProfileEntries(name).isEmpty()
+                && comparisonSourceProfiles.isAllowedByProfile(url, name);
+    }
+
+    private static boolean hasPinnedDocumentFetchScope(Map<String, Object> metadata) {
+        var control = Objects.toString(TraceStore.get("web.codex.control"), "");
+        if ("only".equalsIgnoreCase(control) || "live".equalsIgnoreCase(control)) return true;
+        if (metadata == null) return false;
+        return "OFF".equalsIgnoreCase(Objects.toString(metadata.get("searchMode"), ""))
+                || Boolean.FALSE.equals(metadata.get("allowWeb"))
+                || !canonicalScopeValues(metadata.get("webProviders")).isEmpty()
+                || !canonicalScopeValues(metadata.get("webFilterScope")).isEmpty()
+                || !canonicalScopeValues(metadata.get("webFreshness")).isEmpty();
+    }
+
+    public static boolean hasTerminalProviderReceipt() {
+        return List.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.openai.attempt.runs", "web.exa.runs")
+                .stream().map(TraceStore::get)
+                .flatMap(value -> value instanceof List<?> records ? records.stream() : java.util.stream.Stream.empty())
+                .filter(Map.class::isInstance).map(Map.class::cast)
+                .map(record -> Objects.toString(record.get("httpStatus"), ""))
+                .anyMatch(status -> status.equals("401") || status.equals("403") || status.equals("429"));
     }
 
     private static void traceWebSearchCounts(String query,

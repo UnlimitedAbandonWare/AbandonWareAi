@@ -1,6 +1,9 @@
 package com.example.lms.search.provider;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.guard.KeyResolver;
+import com.example.lms.search.RequestTrace;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.guard.PIISanitizer;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
@@ -112,13 +115,23 @@ class OpenAiWebSearchService {
             key = null;
         }
         if (key == null || key.isBlank()) return skip("missing_api_key");
+        TimeBudget parentBudget = TimeBudgetContext.get();
+        TimeBudget budget = parentBudget == null ? new TimeBudget(timeoutMs) : parentBudget.cappedTo(timeoutMs);
+        if (budget.expired()) return skip("budget_ms_insufficient");
         if (context.putIfAbsent("web.openai.admitted", true) != null) return skip("duplicate_request_attempt");
         if (!allowance.reserve()) return skip("allowance_rejected");
 
         traceLifecycle(configuredEnabled, true, false, false, null);
         long started = System.nanoTime();
         long startedAt = System.currentTimeMillis();
-        Observation attempt = bindOriginals(call(approved, key, limit, timeoutMs - ORIGIN_TIMEOUT_MS), started, timeoutMs);
+        long responseWaitMs = budget.capWaitMillis(timeoutMs - ORIGIN_TIMEOUT_MS);
+        if (responseWaitMs == 0L) return skip("budget_ms_insufficient");
+        Observation response = call(approved, key, limit, responseWaitMs);
+        RequestTrace.emit("openai.responses", "return", "status=" + response.status()
+                + ";ms=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                + ";origin_remaining_ms=" + budget.remainingMillis()
+                + ";citations=" + response.citations().size());
+        Observation attempt = bindOriginals(response, budget);
         if (attempt.status() == 401 || attempt.status() == 403 || attempt.status() == 429) {
             cooldownUntilNanos = System.nanoTime() + COOLDOWN.toNanos();
         }
@@ -149,19 +162,29 @@ class OpenAiWebSearchService {
         TraceStore.put(TRACE_SKIP_REASON, skipReason);
     }
 
-    private Observation bindOriginals(Observation attempt, long started, long timeoutMs) {
+    private Observation bindOriginals(Observation attempt, TimeBudget budget) {
         if (attempt.citations().isEmpty()) return attempt;
         var originals = new ArrayList<Citation>();
         String outcome = "CITATION_ORIGIN_UNCONFIRMED";
         for (Citation citation : attempt.citations().stream().limit(2).toList()) {
-            long remaining = TimeUnit.NANOSECONDS.toMillis(TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-                    - (System.nanoTime() - started));
-            // The shared origin reader has a one-second minimum transport timeout.
-            if (remaining < ORIGIN_TIMEOUT_MS || Thread.currentThread().isInterrupted()) {
+            if (budget.cancelled() || Thread.currentThread().isInterrupted()) {
+                outcome = "CLIENT_CANCELLED";
+                break;
+            }
+            TimeBudget originBudget = budget.cappedTo(ORIGIN_TIMEOUT_MS);
+            if (originBudget.expired()) {
                 outcome = "CITATION_ORIGIN_BUDGET";
                 break;
             }
-            var page = sourcePages.fetchEvidencePage(citation.url(), ORIGIN_TIMEOUT_MS, false);
+            var page = fetchOriginal(citation.url(), originBudget);
+            if (budget.cancelled() || Thread.currentThread().isInterrupted()) {
+                outcome = "CLIENT_CANCELLED";
+                break;
+            }
+            if (budget.expired()) {
+                outcome = "CITATION_ORIGIN_BUDGET";
+                break;
+            }
             if (page.stopAfterAccessFailure()) {
                 outcome = "CITATION_ORIGIN_ACCESS_BLOCKED";
                 break;
@@ -177,6 +200,20 @@ class OpenAiWebSearchService {
         return new Observation(attempt.status(), List.copyOf(originals), attempt.usage(), attempt.searchRequests(),
                 attempt.completedSearches(), originals.isEmpty() ? outcome : "OK", attempt.normalization(),
                 attempt.receipt());
+    }
+
+    private PageContentScraper.EvidencePage fetchOriginal(String url, TimeBudget budget) {
+        TimeBudget previous = TimeBudgetContext.scopedBudget();
+        TimeBudgetContext.set(budget);
+        long started = System.nanoTime();
+        try {
+            return sourcePages.fetchEvidencePage(url, ORIGIN_TIMEOUT_MS, false);
+        } finally {
+            if (previous == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(previous);
+            RequestTrace.emit("openai.origin", "return", "ms="
+                    + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        }
     }
 
     private static String originalExcerpt(String text, String quoted) {

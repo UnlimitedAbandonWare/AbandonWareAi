@@ -17,7 +17,12 @@ else:
 
 OID_RE = re.compile(r"[0-9a-f]{40}\Z")
 SYMBOL_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
-PROTECTED_PUSH_ERR_RE = re.compile(r"GH006|protected branch|pull request|required status check|branch protection", re.I)
+PROTECTED_PUSH_ERR_RE = re.compile(
+    r"^(?:remote:\s*)?(?:error:\s*)?(?:GH006:|protected branch update failed\b|"
+    r"changes must be made through a pull request\b|required status check\b.*\bis (?:expected|required)\b|"
+    r"protected branch hook declined\b)", re.I | re.M)
+PUSH_STATUS_RE = re.compile(r"^\s*!\s+\[[^\]]+\]\s+\S+\s+->\s+\S+(?:\s+\((.*)\))?\s*$")
+PUSH_LOCATION_RE = re.compile(r"\b(?:(?:https?|ssh|git|file)://[^\s'\"]+|refs/[^\s'\"]+)")
 DEFAULT_TARGET_BRANCH, MAX_MAIN_AREA_DELETIONS, MAX_MAIN_TOTAL_DELETIONS = "main", 15, 30
 VERIFIED_DELETE_MSG_RE = re.compile(
     r"(?:remove (?:verified|obsolete)|dead legacy|intentional[ _-]deletion|duplicate[ _-]source|refactor\(|chore\(cleanup\))", re.I)
@@ -390,6 +395,16 @@ def build_isolated_candidate(g: git_ship.Git, root: Path, compare_info: dict,
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _push_diagnostics(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        if line.startswith(("To ", "error: failed to push some refs to ")):
+            continue
+        status = PUSH_STATUS_RE.match(line)
+        lines.append(PUSH_LOCATION_RE.sub("", (status[1] or "") if status else line))
+    return "\n".join(lines)
+
+
 def _push_ref_with_hooks(g: git_ship.Git, remote: str, push_url: str, is_local: bool,
                          oid: str, ref: str, known_parent: str | None, max_retries: int,
                          *, expected_remote_oid: str | None = None) -> dict:
@@ -403,7 +418,7 @@ def _push_ref_with_hooks(g: git_ship.Git, remote: str, push_url: str, is_local: 
     while attempts < limit:
         attempts += 1
         if expected_remote_oid is not None:
-            live_tip = git_ship_sync._ls_remote_sha(g, Path(g.root), remote, ref_branch) or ("0" * 40)
+            live_tip = git_ship_sync._ls_remote_sha(g, Path(g.root), push_url, ref_branch) or ("0" * 40)
             if live_tip != expected_remote_oid:
                 return {"ok": False, "status": "cas-mismatch", "reason": "remote-main-changed-before-push",
                         "error": f"{live_tip}!={expected_remote_oid}", "attempts": attempts, "backoffSleeps": sleeps}
@@ -412,14 +427,16 @@ def _push_ref_with_hooks(g: git_ship.Git, remote: str, push_url: str, is_local: 
         if rc == 0:
             return {"ok": True, "attempts": attempts, "backoffSleeps": sleeps}
         last_err = (err or "") + "\n" + (out or "")
-        if "push-expected-remote-oid-mismatch" in last_err:
-            return {"ok": False, "status": "cas-mismatch", "reason": "remote-main-changed-before-push",
-                    "error": git_ship.sanitize(last_err), "attempts": attempts, "backoffSleeps": sleeps}
-        status, reason = git_ship_sync._classify_failure(last_err)
+        diagnostic = _push_diagnostics(last_err)
+        status, reason = git_ship_sync._classify_failure(diagnostic)
         if status == "auth-error":
             return {"ok": False, "status": status, "reason": reason,
                     "error": git_ship.sanitize(last_err), "attempts": attempts, "backoffSleeps": sleeps}
-        if PROTECTED_PUSH_ERR_RE.search(last_err) and ref == f"refs/heads/{DEFAULT_TARGET_BRANCH}":
+        if "push-expected-remote-oid-mismatch" in diagnostic:
+            return {"ok": False, "status": "cas-mismatch", "reason": "remote-main-changed-before-push",
+                    "error": git_ship.sanitize(last_err), "attempts": attempts, "backoffSleeps": sleeps}
+        if (status != "conflict" and ref == f"refs/heads/{DEFAULT_TARGET_BRANCH}"
+                and PROTECTED_PUSH_ERR_RE.search(diagnostic)):
             return {"ok": False, "status": "protected-branch", "error": git_ship.sanitize(last_err),
                     "attempts": attempts, "backoffSleeps": sleeps}
         if status == "transient" and attempts < limit:
@@ -433,30 +450,54 @@ def _push_ref_with_hooks(g: git_ship.Git, remote: str, push_url: str, is_local: 
             "error": git_ship.sanitize(last_err), "attempts": attempts, "backoffSleeps": sleeps}
 
 
+def _fetch_verified_tree(g: git_ship.Git, push_url: str, branch: str, expected_commit: str) -> str | None:
+    try:
+        with tempfile.TemporaryDirectory(prefix="awx-rverify-") as td:
+            if _git_env_run(g, ["init", "--bare", td], timeout=30).returncode:
+                return None
+            fetch = ["-C", td, "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "--",
+                     push_url, f"refs/heads/{branch}:refs/VerifyTip"]
+            if _git_env_run(g, fetch, timeout=60).returncode:
+                return None
+            tip = _git_env_run(g, ["--no-replace-objects", "-C", td, "show", "-s",
+                                   "--format=%H%n%T", "refs/VerifyTip"], timeout=30)
+            commit, _, tree = tip.stdout.strip().partition("\n")
+            return tree if tip.returncode == 0 and commit == expected_commit and OID_RE.fullmatch(tree) else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def _verify_remote_commit_and_tree(g: git_ship.Git, root: Path, remote: str, push_url: str, is_local: bool,
                                    branch: str, cand_oid: str, cand_tree: str, *, summary: dict | None = None) -> dict:
-    remote_commit = git_ship_sync._ls_remote_sha(g, root, remote, branch)
+    if not (OID_RE.fullmatch(cand_oid) and OID_RE.fullmatch(cand_tree)):
+        raise git_ship.ShipError(git_ship.EXIT_VERIFY, "invalid-expected-remote-commit-or-tree")
+    if is_local:
+        raw_url = url2pathname(urlsplit(push_url).path) if push_url.lower().startswith("file:") else push_url
+        remote_git = ["--no-replace-objects", "-C", str((Path(root) / raw_url).resolve())]
+        remote_commit = (g.try_out([*remote_git, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"])
+                         or "").strip() or None
+    else:
+        # The named remote can have different fetch and push destinations.
+        remote_commit = git_ship_sync._ls_remote_sha(g, root, push_url, branch)
     if summary is not None:
         summary["remoteSha"] = remote_commit
     if remote_commit != cand_oid:
         raise git_ship.ShipError(git_ship.EXIT_VERIFY, "remote-postimage-mismatch")
     if is_local:
-        raw_url = url2pathname(urlsplit(push_url).path) if push_url.lower().startswith("file:") else push_url
-        remote_tree = (g.try_out(["-C", str((Path(root) / raw_url).resolve()), "rev-parse", "--verify", f"refs/heads/{branch}^{{tree}}"]) or "").strip()
+        remote_tree = (g.try_out([*remote_git, "rev-parse", "--verify", f"{remote_commit}^{{tree}}"])
+                       or "").strip()
         if remote_tree != cand_tree:
             raise git_ship.ShipError(git_ship.EXIT_VERIFY, "remote-tree-mismatch")
         return {"ok": True, "mode": "local-remote-git-verify", "remoteCommitSha": remote_commit, "remoteTreeSha": remote_tree}
     t = publish_review.parse_target(push_url)
     samples = [p for p in ("README.md", "portfolio/README.md", "Git-Ship-Main.bat") if g.run(["cat-file", "-e", f"{cand_oid}:{p}"])[0] == 0]
     ver = conditional_push.verify_github_api(root, f"{t['host']}/{t['owner']}/{t['repo']}", branch, cand_oid, samples)
-    if ver.get("ok") and not ver.get("remoteTreeSha"):
-        with tempfile.TemporaryDirectory(prefix="awx-rverify-") as td:
-            subprocess.run([g.exe, "init", "--bare", td], capture_output=True, timeout=30, check=False)
-            subprocess.run([g.exe, "-C", td, "fetch", "--depth=1", "--filter=blob:none", "--no-tags", push_url, f"refs/heads/{branch}:refs/VerifyTip"], capture_output=True, timeout=60, check=False)
-            tp = subprocess.run([g.exe, "-C", td, "rev-parse", "--verify", "refs/VerifyTip^{tree}"], capture_output=True, text=True, timeout=30, check=False)
-            ver["remoteTreeSha"] = tp.stdout.strip() if tp.returncode == 0 else None
-    if not ver.get("ok") or ver.get("remoteCommitSha") != cand_oid or ver.get("remoteTreeSha") != cand_tree:
-        raise git_ship.ShipError(git_ship.EXIT_VERIFY, f"remote-verify-incomplete: {ver.get('reason', 'tree-mismatch')}")
+    if not ver.get("ok") or ver.get("remoteCommitSha") != cand_oid or ver.get("remoteBranchSha") != cand_oid:
+        raise git_ship.ShipError(git_ship.EXIT_VERIFY, f"remote-verify-incomplete: {ver.get('reason') or 'commit-mismatch'}")
+    if not ver.get("remoteTreeSha"):
+        ver = {**ver, "remoteTreeSha": _fetch_verified_tree(g, push_url, branch, cand_oid)}
+    if ver.get("remoteTreeSha") != cand_tree:
+        raise git_ship.ShipError(git_ship.EXIT_VERIFY, "remote-verify-incomplete: tree-mismatch")
     return ver
 
 
@@ -474,7 +515,7 @@ def push_and_verify_main(g: git_ship.Git, root: Path, remote: str, push_url: str
                                    known_parent, max_retries, expected_remote_oid=expected_main)
         if not res.get("ok") and res.get("status") == "protected-branch":
             pushed_branch = f"release/main-sync-{cand_oid[:12]}"
-            pr_expected = git_ship_sync._ls_remote_sha(g, root, remote, pushed_branch) or ("0" * 40)
+            pr_expected = git_ship_sync._ls_remote_sha(g, root, push_url, pushed_branch) or ("0" * 40)
             res = _push_ref_with_hooks(g, remote, push_url, is_local, cand_oid, f"refs/heads/{pushed_branch}",
                                        known_parent, max_retries, expected_remote_oid=pr_expected)
             if res.get("ok") and not is_local:
@@ -487,7 +528,7 @@ def push_and_verify_main(g: git_ship.Git, root: Path, remote: str, push_url: str
                                      f"{res.get('reason') or res.get('status')}: {res.get('error', '')}")
         if summary is not None:
             summary.update(status="verify-incomplete", branch=pushed_branch, commitSha=cand_oid, localSha=cand_oid,
-                           remoteSha=cand_oid, pushed=True, verified=False, pushAttempts=res.get("attempts", 1),
+                           remoteSha=None, pushed=True, verified=False, pushAttempts=res.get("attempts", 1),
                            pushMode="pr-fallback" if pr_url else "merge-fast-forward", _activeStep="verify",
                            **({"prUrl": pr_url, "branchUrl": pr_url} if pr_url else {}))
         ver = _verify_remote_commit_and_tree(g, root, remote, push_url, is_local, pushed_branch, cand_oid, cand_tree, summary=summary)

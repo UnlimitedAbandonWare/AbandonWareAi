@@ -124,8 +124,8 @@ def _confirm_initial_integration(root: Path, compare_info: dict, candidate: dict
         emit("[승인 확인] 최초 통합 승인이 확인되어 중복 질문 없이 원격 반영을 진행합니다.")
         return True
     if interactive:
-        ans = git_ship_easy._ask(input_fn, "[최초 통합 승인] 위 변경 내용과 양쪽 커밋 이력 보존 계획을 GitHub main에 반영할까요? [main/y/N]> ")
-        if (ans or "").strip().lower() in ("main", "y", "yes"):
+        ans = git_ship_easy._ask(input_fn, "[최초 통합 승인] 위 계획을 GitHub main에 반영할까요? [1: 승인 / N: 취소]> ")
+        if (ans or "").strip().lower() in ("1", "main", "y", "yes"):
             main_source.save_initial_approval(root, main_sha, snapshot_prefix)
             return True
         summary.update(status="cancelled", verified=False, pushed=False)
@@ -215,9 +215,26 @@ def _push_under_main_lock(g: git_ship.Git, root: Path, remote: str, urls: tuple[
     raise git_ship.ShipError(git_ship.EXIT_POLICY, "remote-main-changed-before-push")
 
 
+def _apply_easy_selection(g: git_ship.Git, root: Path, own: dict, scope: dict, summary: dict) -> dict:
+    ready = {row["path"]: row for row in scope["ready"]}
+    if not ready:
+        return scope
+    lease_paths = {*own.get("foreignLeasePaths", []), *own.get("foreignScopeClaimPaths", []),
+                   *own.get("foreignCoordinatorClaimPaths", [])}
+    selection = git_ship_easy.build_auto_ship_selection(g, root, lease_paths, post_scan_holds=summary["holds"])
+    selected = set(selection["paths"])
+    excluded = {entry["path"]: reason for entry, reason in selection["excluded"]}
+    clean = [path for path in ready if path in selected]
+    for path in ready.keys() - selected:
+        summary["holds"][path] = selection["holds"].get(path) or [excluded.get(path, "easy-selection-changed")]
+    clean = main_source._hold_scan_dependents(ready, clean, summary["holds"])
+    main_source.refresh_remaining(summary, clean)
+    return {**scope, "ready": [ready[path] for path in clean]}
+
+
 def _prepare_scope_and_source(g: git_ship.Git, root: Path, cfg: dict, src_branch: str, *,
                               plan_only: bool, approve_initial: bool, skip_source_sync: bool,
-                              run_candidate_tests: bool, remote: str, allow_local_remote: bool,
+                              run_candidate_tests: bool, interactive: bool, remote: str, allow_local_remote: bool,
                               max_retries: int, env_check, auth_check, ownership_fn, emit,
                               summary: dict, state_ctx: dict, prev_resume: dict | None) -> tuple:
     head_0, cached_main, cached_src = _seed_baseline_shas(g, root, remote, src_branch, summary)
@@ -226,6 +243,10 @@ def _prepare_scope_and_source(g: git_ship.Git, root: Path, cfg: dict, src_branch
     emit("[1/8] GitHub main 원클릭 반영을 시작합니다 — 저장소·인증·원격 SHA를 확인합니다...")
     urls, is_local, cur_branch = _check_main_env(g, root, remote, src_branch, allow_local_remote, env_check, summary)
     state_ctx["lastCompletedStep"] = "env"
+    if not (plan_only or is_local or approve_initial or interactive or os.environ.get("AWX_PUBLISH_APPROVED") == "1"):
+        summary["_activeStep"] = "approval"
+        summary["nextActions"].append("콘솔에서 1번을 선택하거나 --approve-initial 옵션으로 실행하세요.")
+        raise git_ship.ShipError(git_ship.EXIT_POLICY, "publish-approval-required")
     offline_plan = False
     if not is_local:
         summary["_activeStep"] = "auth"
@@ -247,6 +268,7 @@ def _prepare_scope_and_source(g: git_ship.Git, root: Path, cfg: dict, src_branch
     scope = main_source.precheck_worktree_hazards(
         g, root, own, summary, can_commit=can_commit, hold_reason=hold_reason,
         check_ready_secrets=not plan_only, main_sha=main_sha, remote_src=src_sha, emit=emit)
+    scope = _apply_easy_selection(g, root, own, scope, summary)
     snapshot_prefix = cfg.get("snapshotSha", "")
     state_ctx.update(policyDigest=main_resume.compute_policy_digest(root, snapshot_prefix, run_candidate_tests),
                      ownershipDigest=main_resume.compute_ownership_digest(own, can_commit),
@@ -279,7 +301,7 @@ def _run_pipeline_core(g: git_ship.Git, root: Path, cfg: dict, src_branch: str, 
                        ownership_fn, emit, summary: dict, state_ctx: dict, prev_resume: dict | None) -> str:
     urls, is_local, snapshot_prefix, main_sha, src_sha, recovered = _prepare_scope_and_source(
         g, root, cfg, src_branch, plan_only=plan_only, approve_initial=approve_initial, skip_source_sync=skip_source_sync,
-        run_candidate_tests=run_candidate_tests, remote=remote, allow_local_remote=allow_local_remote,
+        run_candidate_tests=run_candidate_tests, interactive=interactive, remote=remote, allow_local_remote=allow_local_remote,
         max_retries=max_retries, env_check=env_check, auth_check=auth_check, ownership_fn=ownership_fn,
         emit=emit, summary=summary, state_ctx=state_ctx, prev_resume=prev_resume)
     if recovered:
@@ -396,9 +418,15 @@ def one_click_main_flow(g: git_ship.Git, root, *, plan_only: bool = False, appro
                         allow_local_remote: bool = False, max_retries: int = 2, env_check_fn=None,
                         auth_check_fn=None, ownership_fn=None) -> int:
     """Safely integrate and push verified source snapshots to main with minimal lock coupling."""
+    if remote != "origin":
+        out("반영 대상은 origin/main으로 고정되어 있습니다.")
+        return git_ship.EXIT_POLICY
     root = Path(root).resolve()
     cfg = main_merge.load_branch_config(root)
     src_branch = source_branch or cfg["workBranch"]
+    if not (plan_only or skip_source_sync) and src_branch.casefold() == main_merge.DEFAULT_TARGET_BRANCH:
+        out("main을 소스 브랜치로 동기화할 수 없습니다. 작업 브랜치에서 실행하세요.")
+        return git_ship.EXIT_POLICY
     summary, step, code = _init_main_summary(root, src_branch, plan_only), "main-pipeline", 0
     plan_snap = _worktree_snapshot(g, root) if plan_only else None
     repo_branch = main_resume.repo_branch_fingerprint(root, remote, src_branch)
@@ -462,20 +490,11 @@ def main(argv=None) -> int:
         return 2
     root, git_exe = os.path.abspath(args.root), git_ship_easy.resolve_git_exe(args.git_exe)
     os.environ["AWX_GIT_EXE"] = git_exe
-    if not args.plan_only:
-        git = git_ship_easy._OneClickGit(root, git_exe)
-        urls = [git.try_out(["remote", "get-url", args.remote]),
-                git.try_out(["remote", "get-url", "--push", "--all", args.remote])]
-        # Retain the legacy workflow for local fixtures and local backups only.
-        if not (os.environ.get("AWX_SHIP_ALLOW_LOCAL_REMOTE") == "1"
-                and all(url and all(Path(root, item).is_dir() for item in url.strip().splitlines())
-                        for url in urls)):
-            print("Git-Ship-Main.bat: use --review-candidate and --publish-candidate for GitHub.")
-            return git_ship.EXIT_POLICY
     return one_click_main_flow(git_ship_easy._OneClickGit(root, git_exe), root, plan_only=args.plan_only,
                                approve_initial=args.approve_initial, skip_source_sync=args.skip_source_sync,
                                run_candidate_tests=not args.skip_candidate_tests,
-                               interactive=git_ship_easy._interactive_ok(args), remote=args.remote, source_branch=args.source)
+                               interactive=not git_ship_easy._agent_session() and git_ship_easy._interactive_ok(args),
+                               remote=args.remote, source_branch=args.source)
 
 
 if __name__ == "__main__":

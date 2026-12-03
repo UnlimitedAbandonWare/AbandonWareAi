@@ -128,7 +128,7 @@ def terminal_resume_state(summary: dict, code: int) -> tuple[str, str]:
 
 def _preserved_candidate_doc(prev_resume: dict | None, state_ctx: dict, summary: dict) -> dict:
     cand_oid, cand_tree = summary.get("candidateOid"), summary.get("candidateTree")
-    if cand_oid and cand_tree:
+    if cand_oid:
         return {"candidateOid": cand_oid, "candidateTree": cand_tree,
                 "parents": state_ctx.get("candidateParents") or [],
                 "resolvedConflicts": state_ctx.get("resolvedConflicts") or [],
@@ -196,7 +196,10 @@ def recover_post_push_if_reflected(g: git_ship.Git, root: Path, prev: dict | Non
         return False
     if (prev.get("remoteReflected") or {}).get("reflected") is True:
         return False
-    prev_cand = (prev.get("candidate") or {}).get("candidateOid") or ""
+    cand_doc = prev.get("candidate")
+    if not isinstance(cand_doc, dict):
+        return False
+    prev_cand = str(cand_doc.get("candidateOid") or "")
     if not (OID_RE.fullmatch(prev_cand) and main_sha and main_sha == prev_cand):
         return False
     if scope.get("ready"):
@@ -208,9 +211,13 @@ def recover_post_push_if_reflected(g: git_ship.Git, root: Path, prev: dict | Non
     projected = bool(src_sha and pub.get("publishedOid") == src_sha and pub.get("sourceHead") == local_head)
     if local_head and not projected and g.run(["merge-base", "--is-ancestor", local_head, main_sha])[0] != 0:
         return False
-    cand_tree = (g.try_out(["rev-parse", "--verify", f"{prev_cand}^{{tree}}"]) or "").strip()
+    cand_tree = str(cand_doc.get("candidateTree") or "")
+    summary.update(_activeStep="verify", candidateOid=prev_cand, candidateTree=cand_tree, verified=False)
     if not OID_RE.fullmatch(cand_tree):
-        return False
+        raise git_ship.ShipError(git_ship.EXIT_VERIFY, "checkpoint-candidate-tree-invalid")
+    live_tree = (g.try_out(["--no-replace-objects", "rev-parse", "--verify", f"{prev_cand}^{{tree}}"]) or "").strip()
+    if live_tree != cand_tree:
+        raise git_ship.ShipError(git_ship.EXIT_VERIFY, "checkpoint-candidate-tree-mismatch")
     ver = main_merge._verify_remote_commit_and_tree(
         g, root, remote, urls[1], is_local, main_merge.DEFAULT_TARGET_BRANCH, prev_cand, cand_tree, summary=summary)
     skipped = ["source-sync", "compare", "candidate", "push"]

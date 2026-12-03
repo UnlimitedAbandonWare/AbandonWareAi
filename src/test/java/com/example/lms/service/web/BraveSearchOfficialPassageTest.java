@@ -10,6 +10,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class BraveSearchOfficialPassageTest {
 
     @Test
+    void currentReleaseUsesFreshSearchAndACacheNamespaceDistinctFromLegacyResults() {
+        String query = "아스테라에서 요즘 가장 최근에 새로 출시된 캐릭터가 누구야? 복각과 예정된 발표도 구분해 줘.";
+        assertEquals("pm", BraveSearchService.freshnessWindow(query));
+        assertEquals(query + "-5-freshness-pm", BraveSearchService.searchCacheKey(query, 5));
+        assertEquals("pm", BraveSearchService.freshnessWindow("그런데 아스테라에서 최근에 나온 캐릭터가 뭐야?"));
+        assertEquals("pm", BraveSearchService.freshnessWindow("아스테라 최근 신규 캐릭터 출시"));
+        assertEquals("pm", BraveSearchService.freshnessWindow("Which characters were released recently in Astera?"));
+
+        String history = "아스테라에서 2025년 상반기에 출시된 캐릭터와 현재 복각 목록을 비교해 줘.";
+        assertEquals("", BraveSearchService.freshnessWindow(history));
+        assertEquals(history + "-5", BraveSearchService.searchCacheKey(history, 5));
+        assertEquals("", BraveSearchService.freshnessWindow("최신 Java 문서에서 record 생성자 규칙은?"));
+        assertEquals("", BraveSearchService.freshnessWindow("아스테라가 최근 3개월 동안 출시한 제품"));
+        assertEquals("", BraveSearchService.freshnessWindow("Astera launches in the past 3 months"));
+        assertEquals("", BraveSearchService.freshnessWindow("요즘 녹음에 나온 목소리가 뭐야?"));
+    }
+
+    @Test
     void ranksTheDecisiveThirdExcerptInsideTheDownstreamPromptBudget() {
         String decisive = "A compact constructor validates parameters in its body. It then initializes each component field.";
         var excerpts = new ObjectMapper().createArrayNode()
@@ -113,5 +131,34 @@ class BraveSearchOfficialPassageTest {
         assertEquals(1, snippets.size());
         assertTrue(snippets.get(0).contains(decisive));
         assertTrue(snippets.get(0).contains("URL: " + url));
+    }
+
+    @Test
+    void carriesOnlyBoundCompleteReleaseExcerptAlongsideTheMainSnippet() throws Exception {
+        String description = "Orion Studio improves vegetation authoring.";
+        String relevant = "Canopy Designer is now Production-Ready for vegetation authoring in Orion Studio.";
+        String unrelated = "Stream Archive is now Production-Ready for exporting finance reports.";
+        String clipped = "Vegetation Paint is now Production-Ready with …";
+        String url = "https://example.org/news/orion-studio-4-2-is-now-available";
+        var payload = new ObjectMapper().createObjectNode();
+        var item = payload.putObject("web").putArray("results").addObject();
+        item.put("title", "Orion Studio 4.2 is now available");
+        item.put("description", description);
+        item.put("url", url);
+        item.putArray("extra_snippets").add(unrelated).add(clipped).add(relevant);
+        var service = new BraveSearchService(new BraveSearchProperties(
+                true, "https://example.invalid", "", 1.0, 2000, 500L, 200L, 2000L));
+        var parse = BraveSearchService.class.getDeclaredMethod("extractSnippetsFromJson", String.class, int.class,
+                com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource.class, String.class);
+        parse.setAccessible(true);
+        var results = (java.util.List<?>) parse.invoke(service, payload.toString(), 1, null,
+                "오리온 스튜디오 최근 추천 기능 공식 릴리스 노트");
+        String restored = results.get(0).toString();
+        assertTrue(restored.contains(description));
+        assertTrue(restored.contains(relevant));
+        assertTrue(restored.endsWith("URL: " + url));
+        assertFalse(restored.contains(unrelated));
+        assertFalse(restored.contains(clipped));
+        assertTrue(BraveSearchService.shouldRequestExtraSnippets("latest Orion Studio official release notes", null));
     }
 }

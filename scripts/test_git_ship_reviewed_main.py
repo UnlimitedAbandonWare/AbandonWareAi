@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import git_ship_reviewed_main as ship
@@ -203,6 +203,72 @@ class ReviewedMainTest(unittest.TestCase):
             self.assertEqual(ship.main(["--root", str(self.root), "--menu"]), 0)
         status.assert_called_once_with(self.root, False)
         menu.assert_not_called()
+
+    def test_menu_option_one_invokes_one_click_and_returns_to_menu(self):
+        with (patch.object(ship, "print_status") as status,
+              patch.object(ship, "one_click_git", return_value="one-click-git") as factory,
+              patch.object(ship.git_ship_main, "one_click_main_flow", return_value=0) as one_click,
+              patch("builtins.input", side_effect=["1", "0"]) as menu_input,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertIsNone(ship.interactive_menu(self.root))
+        status.assert_called_once_with(self.root, False)
+        factory.assert_called_once_with(self.root)
+        one_click.assert_called_once_with("one-click-git", self.root, interactive=True, approve_initial=True)
+        self.assertEqual(2, menu_input.call_count)
+        text = out.getvalue()
+        for label in ("1. 대부분 자동 선택 -> 커밋 -> main 푸시",
+                      "2. 파일 직접 선택 및 후보 커밋 생성",
+                      "3. main 브랜치와 변경 사항 비교",
+                      "4. 수동 승인 및 업로드",
+                      "5. 검증 및 중단된 작업 재개",
+                      "6. 업로드 기록 확인",
+                      "7. GitHub main 상태 새로고침",
+                      "0. 종료"):
+            self.assertIn(label, text)
+
+    def test_menu_option_seven_refreshes_online_status_and_returns(self):
+        with (patch.object(ship, "print_status") as status,
+              patch("builtins.input", side_effect=["7", "0"]) as menu_input,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertIsNone(ship.interactive_menu(self.root))
+        self.assertEqual([call(self.root, False), call(self.root, True)], status.call_args_list)
+        self.assertEqual(2, menu_input.call_count)
+
+    def test_require_public_paths_accepts_more_than_fifty_distinct_paths(self):
+        paths = [f"docs/bulk/file_{index:03d}.md" for index in range(120)]
+        self.assertIsNone(ship.require_public_paths(self.root, paths))
+
+    def test_menu_prepare_auto_uses_easy_holds_with_more_than_fifty_paths(self):
+        paths = [f"docs/bulk/file_{index:03d}.md" for index in range(120)]
+        holds = {"docs/held.md": ["에이전트 작업 중(lease)"]}
+        selection = {"candidates": [{"xy": "??", "path": path} for path in paths],
+                     "excluded": [], "staged": [], "holds": holds, "paths": paths}
+        base, oid = "1" * 40, "2" * 40
+        lease_paths = {"docs/held.md"}
+        with (patch.object(ship, "one_click_git", return_value="easy-git") as factory,
+              patch.object(ship.easy, "load_active_lease_paths", return_value=(lease_paths, "ok", 1)) as load_leases,
+              patch.object(ship.easy, "build_auto_ship_selection", return_value=selection) as build_selection,
+              patch.object(ship, "prepare", return_value=(base, oid, holds)) as prepare,
+              patch.object(ship, "compare_candidate") as compare,
+              patch("builtins.input", side_effect=["bulk-task", "auto"]) as menu_input,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            ship.menu_prepare(self.root)
+        factory.assert_called_once_with(self.root)
+        load_leases.assert_called_once_with(self.root)
+        build_selection.assert_called_once_with("easy-git", self.root, lease_paths)
+        args, kwargs = prepare.call_args
+        self.assertEqual(self.root, args[0])
+        self.assertEqual("bulk-task", args[1].prepare)
+        self.assertEqual(paths, args[1].take)
+        self.assertEqual(holds, args[1].selection_holds)
+        self.assertEqual({"partial": True}, kwargs)
+        compare.assert_called_once_with(self.root, base, oid)
+        self.assertEqual(2, menu_input.call_count)
+        text = out.getvalue()
+        self.assertIn("Shippable paths 120 | held 1 | excluded 0", text)
+        self.assertIn("... 80 more shippable paths", text)
+        self.assertIn("Prepared candidate from 120 selected path(s) using auto selection.", text)
+        self.assertIn("에이전트 작업 중(lease)", text)
 
     def test_unapproved_or_stale_candidate_never_reaches_push(self):
         with (patch.object(ship, "remote_tip", return_value="3" * 40) as remote,

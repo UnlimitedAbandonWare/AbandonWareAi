@@ -2,10 +2,15 @@ package com.example.lms.service;
 
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.dto.ChatStreamEvent;
+import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.llm.TimedChatModelCaller;
 import com.example.lms.llm.gateway.LlmFailureClass;
 import com.example.lms.llm.gateway.LlmGatewayException;
+import com.example.lms.prompt.PromptContext;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.service.chat.ChatRunRegistry;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.UserMessage;
@@ -14,6 +19,7 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.ChatResponseMetadata;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +31,40 @@ import static org.mockito.Mockito.*;
 import static org.mockito.Answers.CALLS_REAL_METHODS;
 
 class ChatWaitWorkflowFocusedTest {
+    @Test void promptPreparationReportsOnlyEvidenceRetainedForThisRun() {
+        var registry = new ChatRunRegistry();
+        ReflectionTestUtils.setField(registry, "replayCapacity", 16);
+        ReflectionTestUtils.setField(registry, "ttlSeconds", 300);
+        var withEvidence = registry.beginOrJoin(11L).context();
+        var withoutEvidence = registry.beginOrJoin(12L).context();
+        var firstEvents = new ArrayList<ChatStreamEvent.StatusSignal>();
+        var secondEvents = new ArrayList<ChatStreamEvent.StatusSignal>();
+        withEvidence.observeRagStages(firstEvents::add);
+        withoutEvidence.observeRagStages(secondEvents::add);
+        var source = new RagEvidenceMetadata("W1", "WEB", "Synthetic source",
+                "https://example.org/source", null, null, null, 1, null, null);
+        var prepared = PromptContext.builder().evidence(List.of(source)).build();
+        try {
+            try (var scope = ChatRunExecutionContext.bind(withEvidence)) {
+                ChatWorkflow.reportInitialPromptPrepared(prepared);
+            }
+            try (var scope = ChatRunExecutionContext.bind(withoutEvidence)) {
+                var rawCandidate = dev.langchain4j.rag.content.Content.from(
+                        dev.langchain4j.data.segment.TextSegment.from("unpromoted candidate"));
+                ChatWorkflow.reportInitialPromptPrepared(PromptContext.builder().web(List.of(rawCandidate)).build());
+                assertTrue(registry.cancelExact(12L, withoutEvidence.clientToken()));
+                ChatWorkflow.reportInitialPromptPrepared(prepared);
+            }
+            assertEquals(List.of("retrieval_completed_ready", "prompt_complete"),
+                    firstEvents.stream().map(ChatStreamEvent.StatusSignal::code).toList());
+            assertEquals("reference material prepared", firstEvents.get(0).message());
+            assertEquals(List.of("prompt_complete"),
+                    secondEvents.stream().map(ChatStreamEvent.StatusSignal::code).toList());
+        } finally {
+            ReflectionTestUtils.invokeMethod(registry, "shutdown");
+        }
+    }
+
     @Test void assistantCapabilityQuestionDoesNotMatchAnAdditionalActionOrFact() {
         assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(NoEvidenceChatFallback.class,
                 "isAssistantCapabilityQuestion", "안녕, 너 뭐 할 수 있어?")));

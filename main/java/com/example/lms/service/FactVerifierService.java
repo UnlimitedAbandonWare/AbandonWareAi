@@ -352,6 +352,43 @@ public class FactVerifierService {
                 currentPageFetchAllowed, false, true, false, false, Map.of(), null, webPassages, false);
     }
 
+    DetailedVerificationResult verifyCurrentOfficialSubset(String question, String ordinaryQuestion, String context, String memory,
+            String draft, String model, boolean followUp, Map<String, ClaimVerifierService.WebPassage> webPassages,
+            Map<String, ClaimVerifierService.WebPassage> currentOfficialSources, boolean currentPageFetchAllowed) {
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        String bound = StringUtils.hasText(draft)
+                ? bindRepairMarkers(normalizeRepairCitationSpacing(draft, webPassages), webPassages) : "";
+        if (currentOfficialSources.isEmpty() || hasOrdinarySubsetCitations(webPassages, bound)) {
+            return verifyOrdinaryWebSubset(ordinaryQuestion, context, memory, draft, model, followUp,
+                    webPassages, currentPageFetchAllowed);
+        }
+        var previousBudget = TimeBudgetContext.get();
+        var previousScope = TimeBudgetContext.scopedBudget();
+        long limit = Math.max(1L, com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()
+                ? chatOAuthVerificationTimeoutMs : factVerifyTotalTimeoutMs);
+        long wait = com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(limit);
+        TimeBudgetContext.set(previousBudget == null ? new TimeBudget(wait) : previousBudget.cappedTo(wait));
+        try {
+            var state = new VerificationState(currentOfficialSources, false, false, Map.of());
+            state.externalFactRepairAllowed = true;
+            state.currentChronologyRepairAllowed = true;
+            TraceStore.put("factVerifier.corrective.attempts", 1);
+            TraceStore.put("factVerifier.corrective.firstStage", "correction");
+            TraceStore.put("factVerifier.corrective.firstReason", "external_fact_unbound_reference");
+            String checked = verifyAttributedRepair(question, "", model, currentOfficialSources, state, true, true);
+            boolean accepted = state.attributedRepairAccepted && state.outcomeKnown && !state.releaseBlocked
+                    && hasOrdinarySubsetCitations(currentOfficialSources, checked);
+            TraceStore.put("factVerifier.attributedRepair.accepted", accepted);
+            TraceStore.put("factVerifier.terminalStage", state.terminalStage);
+            TraceStore.put("factVerifier.terminalReason", accepted ? "partial" : state.status);
+            TraceStore.put("factVerifier.corrective.stopReason", accepted ? "source_recheck_accepted" : state.attributedRepairStop);
+            return new DetailedVerificationResult(accepted ? checked : "", accepted ? "partial" : state.status,
+                    state.outcomeKnown, false, false, !accepted, accepted);
+        } finally {
+            restoreBudget(previousScope);
+        }
+    }
+
     DetailedVerificationResult verifyRetainedOfficialPair(String question, String draft, String model,
             Map<String, ClaimVerifierService.WebPassage> passages) {
         return verifyDetailed(question, "", "", draft, model, true, passages,
@@ -520,6 +557,7 @@ public class FactVerifierService {
         }
         ComparisonEvidence comparison = null;
         boolean checkDetachedSubset = false;
+        Map<String, ClaimVerifierService.WebPassage> entityRepairSources = Map.of();
         if (namedEntityValidator != null && !state.currentRecommendationRepairAllowed) {
             state.terminalStage = "entity_validation";
             // Recognize a previously mentioned entity here. The evidence checks below still require sources.
@@ -536,7 +574,16 @@ public class FactVerifierService {
             }
             checkDetachedSubset = vr.isEntityMismatch() && comparison == null && attempt == 0
                     && !isFollowUp && risk != RiskBand.HIGH && state.verifiedSubsetRecoveryAllowed && ordinaryDraftBound;
-            if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset) {
+            if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && attempt == 0
+                    && !isFollowUp && risk != RiskBand.HIGH) {
+                // Keep the lexical rejection. A new answer can be built from the existing source map
+                // and every claim checked against its exact citation instead of flattened text.
+                var candidates = currentComparisonRepairSources(state);
+                if (!candidates.isEmpty()) {
+                    entityRepairSources = comparisonRepairScope(question, candidates, state.officialCitationRequired);
+                }
+            }
+            if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && entityRepairSources.isEmpty()) {
                 log.warn("[Verify] Unsupported entities detected by validator");
                 if (attempt < MAX_HEALING_RETRIES) {
                     List<String> missingEntities = vr.getMissingEntities();
@@ -686,6 +733,48 @@ public class FactVerifierService {
             if (recovered != null) return recovered;
             state.reject("rejected");
             return "정보 없음";
+        }
+        if (!entityRepairSources.isEmpty()) {
+            if (TimeBudgetContext.get().remainingMillis() < 2_000L) {
+                state.releaseBlocked = true;
+                state.partialReleaseBlocked = true;
+                state.reject("unknown");
+                TraceStore.put("factVerifier.corrective.stopReason", "source_recheck_budget_insufficient");
+                return "정보 없음";
+            }
+            if ((!contextCanAnswer && !metaInsufficient) || state.sourceTrustUncertain || state.failSoft) {
+                state.releaseBlocked = true;
+                state.reject(state.failSoft ? "unknown" : "insufficient");
+                return "정보 없음";
+            }
+            if (metaInsufficient && state.officialPageFetchAllowed && sourcePageScraper != null
+                    && sourceDomainProfiles != null && !com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()
+                    && TimeBudgetContext.get().remainingMillis() >= 4_000L) {
+                var refreshed = fetchOfficialRepairSources(officialRepairCandidates(entityRepairSources, true),
+                        question, true, false);
+                if (!refreshed.isEmpty()) {
+                    var current = new LinkedHashMap<>(entityRepairSources);
+                    current.putAll(refreshed);
+                    entityRepairSources = current;
+                }
+                if (Boolean.TRUE.equals(TraceStore.get("factVerifier.attributedRepair.hydrationStoppedOnAccessFailure"))) {
+                    state.releaseBlocked = true;
+                    state.partialReleaseBlocked = true;
+                    state.reject("unknown");
+                    TraceStore.put("factVerifier.corrective.stopReason", "source_recheck_hydration_unavailable");
+                    return "정보 없음";
+                }
+            }
+            state.externalFactRepairAllowed = true;
+            TraceStore.put("factVerifier.corrective.attempts", ++state.correctiveAttempts);
+            TraceStore.put("factVerifier.corrective.firstStage", "entity_validation");
+            TraceStore.put("factVerifier.corrective.firstReason", "unsupported_entity");
+            boolean requiresTwoOfficialDocuments = state.officialCitationRequired;
+            String checked = verifyAttributedRepair(question, "", model, entityRepairSources, state,
+                    !requiresTwoOfficialDocuments, false, requiresTwoOfficialDocuments);
+            TraceStore.put("factVerifier.corrective.stopReason", state.attributedRepairAccepted
+                    ? "source_recheck_accepted" : state.attributedRepairStop);
+            return StringUtils.hasText(checked) ? checked : "정보 없음";
         }
         if (metaInsufficient && comparison == null && attempt == 0 && namedEntityValidator != null) {
             var admitted = comparisonEvidence(question, isFollowUp, risk, state);
@@ -1011,6 +1100,42 @@ public class FactVerifierService {
         }
     }
 
+    private static Map<String, ClaimVerifierService.WebPassage> comparisonRepairScope(
+            String question, Map<String, ClaimVerifierService.WebPassage> candidates, boolean requiresPair) {
+        if (QueryIntentSignals.analyze(question).hasExternalComparisonCue()) return candidates;
+        if (!com.example.lms.service.rag.WebSearchRetriever.requestsOfficialDocument(question)) return Map.of();
+        // Remove only the affirmative URL matched against current admitted evidence, for intent classification.
+        var spans = com.example.lms.nlp.KoreanQueryNormalizer.normalize(question).protectedSpans().values();
+        for (var entry : candidates.entrySet()) {
+            String url = entry.getValue().url();
+            if (url == null || !url.startsWith("https://") || !spans.contains(url)) continue;
+            String wording = question.replace(url, " ");
+            for (String span : spans) {
+                if (span.matches("[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?")) {
+                    wording = wording.replace(span, span.replace(",", ""));
+                }
+            }
+            // Preserve the exact question and the existing citation floor when checking claims.
+            if (QueryIntentSignals.analyze(wording).hasExternalComparisonCue()) {
+                return requiresPair ? candidates : Map.of(entry.getKey(), entry.getValue());
+            }
+        }
+        return Map.of();
+    }
+
+    private Map<String, ClaimVerifierService.WebPassage> currentComparisonRepairSources(VerificationState state) {
+        if (!state.externalFactSources.isEmpty()) return state.externalFactSources;
+        if (state.officialCitationRequired && !state.officialPageFetchAllowed) return Map.of();
+        var current = state.officialCitationRequired ? state.promotedWebSources : state.ordinaryExactPassages();
+        if (current.isEmpty()) return Map.of();
+        var official = officialRepairCandidates(current, true);
+        int minimum = state.officialCitationRequired ? 2 : 1;
+        if (official.size() < minimum) return Map.of();
+        var sources = new LinkedHashMap<String, ClaimVerifierService.WebPassage>();
+        official.stream().limit(2).forEach(entry -> sources.put(entry.getKey(), entry.getValue()));
+        return sources;
+    }
+
     private String repairRetainedTopic(String question, String draft, String model, VerificationState state, String reason) {
         state.correctiveAttempts++;
         TraceStore.put("factVerifier.corrective.attempts", state.correctiveAttempts);
@@ -1054,6 +1179,11 @@ public class FactVerifierService {
                 : useBoundMarkers && !state.externalFactRepairAllowed
                         ? "Explain concrete details the excerpts support about the named subject. Omit unsupported details."
                         : "Cover each requested fact. Omit unrequested details.";
+        if (state.currentChronologyRepairAllowed) {
+            coverage += " Use only events whose status is explicit in the cited text. Separate first release, rerun, and"
+                    + " announced future events. Give dates when stated. A dated announcement alone does not establish"
+                    + " that it is the newest or still current. Do not infer identities from observations or nearby names.";
+        }
         String template = useBoundMarkers
                 ? ATTRIBUTED_CORRECTION_TEMPLATE.replace("exact Markdown citation [marker](url)",
                         "exact source marker [Wn] from the source map, with no URL")
@@ -1827,6 +1957,7 @@ public class FactVerifierService {
         private String standaloneRetainedSubject;
         private boolean currentRecommendationRepairAllowed;
         private boolean externalFactRepairAllowed;
+        private boolean currentChronologyRepairAllowed;
         private int correctiveAttempts;
         private boolean firstCorrectionWasInsufficientCoverage;
 
@@ -2104,21 +2235,43 @@ public class FactVerifierService {
 
     private String repairBoundComparison(String question, String model, VerificationState state,
             ComparisonEvidence comparison, boolean contextCanAnswer, boolean metaInsufficient) {
-        if ((contextCanAnswer || metaInsufficient) && !state.failSoft && !state.sourceTrustUncertain && !state.partialReleaseBlocked
-                && !state.releaseBlocked && !state.currentDefinitionRepairAllowed && !state.retainedTopicRepairAllowed
-                && state.externalFactSources.isEmpty() && state.correctiveAttempts == 0) {
+        var passages = state.ordinaryExactPassages();
+        boolean independentClaims = metaInsufficient;
+        String veto = comparisonRepairVeto(state, contextCanAnswer, metaInsufficient);
+        if ("source_trust_uncertain".equals(veto) && sourceDomainProfiles == null) {
+            TraceStore.put("factVerifier.comparisonTrust", "profile_unavailable");
+        } else if ("source_trust_uncertain".equals(veto)) {
+            TraceStore.put("factVerifier.comparisonTrust", "analysis_unavailable");
+            try {
+                var official = trustedComparisonPassages(passages, comparison);
+                if (!official.isEmpty()) {
+                    veto = verifyComparisonAuthority(question, official, state);
+                    if (veto == null) {
+                        state.trustedOfficialRepairScope = true;
+                        TraceStore.put("factVerifier.attributedRepair.trustScope", "comparison_official_passages");
+                        passages = official;
+                        independentClaims = true;
+                    }
+                }
+            } catch (Exception unavailable) {
+                TimedChatModelCaller.rethrowIfCancelledOrTerminal(unavailable);
+                state.markFailSoft();
+                veto = "outcome_unknown";
+            }
+        }
+        if (veto == null) {
             state.comparisonRepair = comparison;
             TraceStore.put("factVerifier.corrective.firstStage", state.terminalStage);
-            TraceStore.put("factVerifier.corrective.firstReason", metaInsufficient
+            TraceStore.put("factVerifier.corrective.firstReason", independentClaims
                     ? "comparison_independent_claim_check" : "comparison_exact_citation_check");
             TraceStore.put("factVerifier.corrective.attempts", ++state.correctiveAttempts);
-            String checked = verifyAttributedRepair(question, "", model, state.ordinaryExactPassages(), state, true, metaInsufficient);
+            String checked = verifyAttributedRepair(question, "", model, passages, state, true, independentClaims);
             TraceStore.put("factVerifier.corrective.stopReason", state.attributedRepairAccepted
                     ? "source_recheck_accepted" : state.attributedRepairStop);
             if (state.attributedRepairAccepted) {
                 state.status = "partial";
                 state.acceptedForMemory = false;
-                if (metaInsufficient) {
+                if (independentClaims) {
                     String text = ATTRIBUTED_WEB_CITATION.matcher(checked).replaceAll("");
                     if (!comparison.resolved().isMentionedIn(text) || !comparison.other().isMentionedIn(text)) {
                         return checked + comparisonScopeNote(question, true);
@@ -2128,9 +2281,70 @@ public class FactVerifierService {
             }
             // A binding hold elsewhere can restore the original draft. The trace retains the specific cause.
             state.releaseBlocked = false;
+        } else {
+            TraceStore.put("factVerifier.corrective.stopReason", veto);
         }
         state.reject("rejected");
         return "정보 없음";
+    }
+
+    private static String comparisonRepairVeto(VerificationState state, boolean contextCanAnswer,
+            boolean metaInsufficient) {
+        if (!contextCanAnswer && !metaInsufficient) return "comparison_meta_not_accepted";
+        if (state.failSoft) return "outcome_unknown";
+        if (state.partialReleaseBlocked || state.releaseBlocked) return "source_binding_unresolved";
+        if (state.currentDefinitionRepairAllowed || state.retainedTopicRepairAllowed || !state.externalFactSources.isEmpty()) {
+            return "comparison_other_repair_selected";
+        }
+        if (state.correctiveAttempts != 0) return "comparison_correction_already_attempted";
+        return state.sourceTrustUncertain ? "source_trust_uncertain" : null;
+    }
+
+    private Map<String, ClaimVerifierService.WebPassage> trustedComparisonPassages(
+            Map<String, ClaimVerifierService.WebPassage> passages, ComparisonEvidence comparison) {
+        var official = new LinkedHashMap<String, ClaimVerifierService.WebPassage>();
+        int operandMatches = 0;
+        int profileMatches = 0;
+        int officialUrls = 0;
+        for (var entry : passages.entrySet()) {
+            var passage = entry.getValue();
+            String url = passage.url();
+            String excerpt = passage.excerpt();
+            if (!comparison.resolved().isMentionedIn(excerpt) && !comparison.other().isMentionedIn(excerpt)) continue;
+            operandMatches++;
+            if (!sourceDomainProfiles.isAllowedByProfile(url, "official")) continue;
+            profileMatches++;
+            if (sourceAnalyzer.analyze("", url) != SourceCredibility.OFFICIAL) continue;
+            officialUrls++;
+            if (sourceAnalyzer.analyze("", url + "\n" + excerpt) == SourceCredibility.OFFICIAL) {
+                official.put(entry.getKey(), passage);
+            }
+        }
+        // Count only successive gates on the same admitted passages. Keep source text and URLs private.
+        TraceStore.put("factVerifier.comparisonTrust", "evidence:" + passages.size() + ":" + operandMatches
+                + ":" + profileMatches + ":" + officialUrls + ":" + official.size());
+        return official;
+    }
+
+    private String verifyComparisonAuthority(String question, Map<String, ClaimVerifierService.WebPassage> official,
+            VerificationState state) {
+        TimeBudget budget = TimeBudgetContext.get();
+        if (budget != null && budget.remainingMillis() < 2_000L) return "source_recheck_budget_insufficient";
+        var sourceContext = new StringJoiner("\n\n");
+        official.forEach((marker, passage) -> sourceContext.add("[" + marker + "] " + passage.url()
+                + "\n" + passage.excerpt()));
+        String raw = withinVerifierStage("meta", Long.MAX_VALUE, 3, () -> callChatModel(
+                buildVerifierPrompt("FACT_META_CHECK", META_TEMPLATE, question, sourceContext.toString()), state));
+        MetaVerdict verdict = parseMetaVerdict(raw);
+        if (state.failSoft || verdict == null) {
+            state.markFailSoft();
+            return "outcome_unknown";
+        }
+        return switch (verdict) {
+            case CONSISTENT, INSUFFICIENT -> null;
+            case CONFLICTING -> "comparison_official_scope_conflicting";
+            case MISMATCH -> "comparison_official_scope_mismatch";
+        };
     }
 
     private boolean hasBoundComparisonOperands(String answer, Map<String, ClaimVerifierService.WebPassage> sources,
