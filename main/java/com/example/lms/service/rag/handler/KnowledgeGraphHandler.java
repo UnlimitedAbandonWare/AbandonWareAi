@@ -63,13 +63,32 @@ public class KnowledgeGraphHandler implements ContentRetriever {
     }
 
     public List<Content> expandSeeded(Query query, List<Content> original, int limit, long remainingMillis) {
-        if (!isSeededHopEnabled() || !graphEnabled(query)) return original;
-        if (remainingMillis <= 0) return original;
+        return expandSeeded(query, original, limit, remainingMillis, partial -> {});
+    }
+
+    public record SeededPartial(List<Content> contents, int authorizedCount) {}
+
+    public List<Content> expandSeeded(Query query, List<Content> original, int limit, long remainingMillis,
+            java.util.function.Consumer<SeededPartial> completedFirstHop) {
+        if (!isSeededHopEnabled() || !graphEnabled(query)) {
+            TraceStore.put("retrieval.kg.seeded.status", "skipped_by_policy");
+            return original;
+        }
+        if (remainingMillis <= 0) {
+            TraceStore.put("retrieval.kg.seeded.status", "deadline_exhausted");
+            return original;
+        }
         var scope = com.example.lms.service.rag.QueryUtils.generalGraphScope(query).orElse(null);
-        if (scope == null || !scope.memoryEnabled() || sourceAuthority == null || neo4jClient == null
-                || seededFuser == null || seededGraph.getGraphWeight() == 0) return original;
+        if (scope == null || !scope.memoryEnabled() || seededGraph.getGraphWeight() == 0) {
+            TraceStore.put("retrieval.kg.seeded.status", "skipped_by_policy");
+            return original;
+        }
         TraceStore.put("rag.dynamic.kgActivated", true);
         TraceStore.put("rag.dynamic.kgReason", "seeded_graph_authorized");
+        if (sourceAuthority == null || neo4jClient == null || seededFuser == null) {
+            TraceStore.put("retrieval.kg.seeded.status", "unavailable");
+            return original;
+        }
         try {
             String lookupText = KoreanQueryNormalizer.normalize(query.text()).normalized();
             List<Content> base = original == null ? List.of() : original;
@@ -107,7 +126,26 @@ public class KnowledgeGraphHandler implements ContentRetriever {
             TraceStore.put("retrieval.kg.seeded.bm25Status",bm25Weight==0?"disabled":seededBm25==null?"missing_bm25Index":keyword.isEmpty()?"no_authorized_source_matches":"success");
             var seeds = scores.entrySet().stream().sorted(Map.Entry.<com.example.lms.service.rag.graph.KgChunk.SourceRef,Double>comparingByValue().reversed())
                     .limit(seededGraph.getSeedLimit()).map(e -> new Neo4jKnowledgeGraphClient.SeedSource(e.getKey(),e.getValue())).toList();
-            var hits = neo4jClient.lookupSeededSources(scope,lookupText,seeds,seededGraph,remainingMillis);
+            var fusedBase = base;
+            var firstHop = new java.util.concurrent.atomic.AtomicReference<SeededPartial>();
+            var hits = neo4jClient.lookupSeededSources(scope, lookupText, seeds, seededGraph, remainingMillis, partial -> {
+                var projected = projectSeeded(scope, fusedBase, partial, limit);
+                firstHop.set(projected);
+                if (projected.authorizedCount() > 0) completedFirstHop.accept(projected);
+            });
+            String status = java.util.Objects.toString(TraceStore.get("retrieval.kg.seeded.status"), "");
+            SeededPartial accepted = status.startsWith("partial_") ? firstHop.get() : null;
+            if (accepted == null) accepted = projectSeeded(scope, fusedBase, hits, limit);
+            TraceStore.put("retrieval.kg.seeded.authorizedCount", accepted.authorizedCount());
+            return accepted.contents();
+        } catch (CancellationException cancelled) { throw cancelled; }
+        catch (RuntimeException unavailable) {
+            TraceStore.put("retrieval.kg.seeded.status","source_authority_unavailable"); return original;
+        }
+    }
+
+    private SeededPartial projectSeeded(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            List<Content> base, List<Neo4jKnowledgeGraphClient.GraphHit> hits, int limit) {
             var expanded = new ArrayList<Content>();
             var depths = new java.util.IdentityHashMap<Content,Integer>();
             for (var hit : hits) {
@@ -115,8 +153,7 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                         || hit.pathSources().stream().anyMatch(ref -> sourceAuthority.source(scope,ref).isEmpty())) continue;
                 var evidence = sourceAuthority.source(scope,hit.source());
                 if (evidence.isEmpty()) continue;
-                List<Content> contents = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(hit.source().sourceId()) != null
-                        ? sourceAuthority.attachmentContents(evidence.get()) : List.of(sourceAuthority.evidenceContent(evidence.get()));
+                List<Content> contents = authorizedContents(scope, hit.source(), evidence.get());
                 for (var content : contents) {
                     var md = new LinkedHashMap<String,Object>(content.textSegment().metadata().toMap());
                     md.put("graphPath",hit.path()); md.put("graphHops",hit.hops()); md.put("graphScore",hit.score());
@@ -132,7 +169,7 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                 Content deepest = expanded.stream().max(java.util.Comparator.comparingInt(depths::get)).orElseThrow();
                 expanded.remove(deepest);
             }
-            if (expanded.isEmpty()) return base;
+            if (expanded.isEmpty()) return new SeededPartial(base, 0);
             // Preserve the path when RRF selects the original appearance of an overlapping source.
             var enrichedBase = new ArrayList<Content>();
             for (var content : base) {
@@ -142,12 +179,13 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                         .findFirst().orElse(content);
                 enrichedBase.add(attachmentIdentity(match));
             }
-            TraceStore.put("retrieval.kg.seeded.authorizedCount",expanded.size());
-            return seededFuser.fuse(List.of(enrichedBase,expanded),List.of(1.0,seededGraph.getGraphWeight()),limit);
-        } catch (CancellationException cancelled) { throw cancelled; }
-        catch (RuntimeException unavailable) {
-            TraceStore.put("retrieval.kg.seeded.status","source_authority_unavailable"); return original;
-        }
+            var fused = seededFuser.fuse(List.of(enrichedBase, expanded),
+                    List.of(1.0, seededGraph.getGraphWeight()), limit);
+            var graphTexts = expanded.stream().map(content -> content.textSegment().text())
+                    .collect(java.util.stream.Collectors.toSet());
+            int retained = (int) fused.stream()
+                    .filter(content -> graphTexts.contains(content.textSegment().text())).count();
+            return new SeededPartial(fused, retained);
     }
 
     private static Content attachmentIdentity(Content content) {
@@ -206,6 +244,22 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                 com.example.lms.service.rag.QueryUtils.metadata(query));
     }
 
+    private static Content markPrivateGraphEvidence(Content content) {
+        var segment = content.textSegment();
+        var attributes = new LinkedHashMap<String, Object>(segment.metadata().toMap());
+        attributes.put("retrieval_source", "kg");
+        return Content.from(TextSegment.from(segment.text(), new Metadata(attributes)));
+    }
+
+    private List<Content> authorizedContents(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            com.example.lms.service.rag.graph.KgChunk.SourceRef reference, com.example.lms.assist.MemoryEvidence evidence) {
+        if (com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId()) == null) {
+            return List.of(sourceAuthority.evidenceContent(evidence));
+        }
+        return reference.attachmentChunkId().isBlank() ? sourceAuthority.attachmentContents(evidence)
+                : sourceAuthority.attachmentContents(evidence, scope, reference);
+    }
+
     private List<Content> retrieveAuthorizedSources(Query query) {
         String text = query == null || query.text() == null ? "" : query.text();
         var intent = QueryIntentSignals.analyze(text);
@@ -229,10 +283,12 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                 if (out.size() >= 8) break;
                 try {
                     var evidence = sourceAuthority.source(scope, reference);
-                    if (evidence.isPresent() && seen.add(evidence.get().sourceId())) {
-                        if(com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId())!=null)
-                            out.addAll(sourceAuthority.attachmentContents(evidence.get()).stream().limit(8-out.size()).toList());
-                        else out.add(sourceAuthority.evidenceContent(evidence.get()));
+                    if (evidence.isPresent() && !seen.contains(reference.sourceId())) {
+                        var contents = authorizedContents(scope, reference, evidence.get());
+                        if (contents.isEmpty()) continue;
+                        seen.add(reference.sourceId());
+                        contents.stream().limit(8 - out.size())
+                                .map(KnowledgeGraphHandler::markPrivateGraphEvidence).forEach(out::add);
                     }
                 } catch (RuntimeException unavailable) {
                     TraceStore.put("retrieval.kg.private.disabledReason", "source_authority_unavailable");

@@ -71,7 +71,7 @@ public class ConversateAsrBridge {
         if(sidecar!=null){var node=sidecar.diagnostics();safe.put("nodeReady",node.get("localReady"));safe.put("nodeConfigured",node.get("configured"));safe.put("nodeState",node.get("state"));}
         if(cloud!=null){safe.put("renewAfterMs",cloud.renewAfterMs());var info=cloud.diagnostics();safe.put("configuredProvider",info.get("provider"));
             String configuredModel=Objects.toString(info.get("model"),"");
-            safe.put("configuredCloudModel",Set.of("stt-rt-v4","stt-rt-v5","nova-3","whisper-large-v3-turbo","gemini-3.5-flash-lite").contains(configuredModel)?configuredModel:"not_observed");
+            safe.put("configuredCloudModel",Set.of("stt-rt-v4","stt-rt-v5","stt-rt-v6","nova-3","whisper-large-v3-turbo","gemini-3.5-flash-lite").contains(configuredModel)?configuredModel:"not_observed");
             safe.put("routing",info.get("routing"));safe.put("providerState",info.get("state"));
             if(info.get("providers") instanceof Map<?,?> providers&&providers.get("soniox") instanceof Map<?,?> row){
                 for(String key:List.of("attempts","handshakes","successes","failures","cancelled","connectedWallMs","acceptedAudioMs","lastClosedAt"))if(row.containsKey(key))safe.put("soniox_"+key,row.get(key));
@@ -263,7 +263,7 @@ public class ConversateAsrBridge {
                         String observedProvider=Objects.toString(cloudInfo.get("selectedProvider"),"");
                         String observedModel=Objects.toString(cloudInfo.get("model"),"");
                         if(Set.of("deepgram","soniox","gemini").contains(observedProvider))runtime.put("provider",observedProvider);
-                        if(Set.of("nova-3","stt-rt-v4","stt-rt-v5","whisper-large-v3-turbo","gemini-3.5-flash-lite").contains(observedModel))runtime.put("model",observedModel);
+                        if(Set.of("nova-3","stt-rt-v4","stt-rt-v5","stt-rt-v6","whisper-large-v3-turbo","gemini-3.5-flash-lite").contains(observedModel))runtime.put("model",observedModel);
                         runtime.put("reason","local_failed_cloud_recovered");var result=json.createObjectNode().put("text",text).put("utteranceId",utterance).put("revision",revision).put("final",true).put("asrMs",TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began));
                         if(event.has("groupId")){result.set("groupId",event.path("groupId"));result.set("utteranceEnd",event.path("utteranceEnd"));}transcript(result,true);}
                     completion.complete(null);

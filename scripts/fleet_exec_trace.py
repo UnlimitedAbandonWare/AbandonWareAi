@@ -76,7 +76,7 @@ SECRET_VALUE_PATTERNS = [
 SECRET_KV_PATTERN = re.compile(
     r"(?i)(api[_-]?key|access[_-]?key|secret|token|password|passwd|credential|authorization|client[_-]?secret|refresh[_-]?token|session[_-]?key)"
     r"([\s]*[\"']?[\s]*[:=][\s]*[\"']?)"
-    r"([^\s\"',}\]]{4,})"
+    r"(\[REDACTED\][\w+/~-]*|[^\s\"',}\]]{4,})"
 )
 
 

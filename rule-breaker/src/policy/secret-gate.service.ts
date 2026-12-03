@@ -2,8 +2,14 @@ import { Injectable } from '@nestjs/common';
 import { GateDecision, RbTask } from '../contracts/types';
 import { RbConfigService } from '../config/rb-config.service';
 
+const PASSWORD_ASSIGNMENT = /\b((?:spring\.datasource\.password|spring\.data\.neo4j\.password|db_password|pass(?:word|wd)?|pwd)\s*[:=]\s*)(["']?)([^\s"']+)(["']?)/gi;
+const ENV_REFERENCE = /^\$\{[A-Za-z_]\w*\}$/;
+const PASSWORD_PROPERTY = /^(?:pass(?:word|wd)?|pwd)[ \t]*:[ \t]*$/i;
+const PRIMITIVE_TYPE = '(?:string|boolean|number|bigint|symbol|any|unknown|never|void|null|undefined)';
+const PASSWORD_TYPE = new RegExp(String.raw`^\??${PRIMITIVE_TYPE}(?:[ \t]*\|[ \t]*${PRIMITIVE_TYPE})*[ \t]*(?=[\r\n]|$|[;,}](?=[ \t\r\n;,}]|$))`);
+const PASSWORD_VALUE_CONTEXT = /(?:[.$]|\b(?:db|database|datasource|neo4j|mysql|postgres|redis)[ \t]+)$/i;
+
 const SECRET_PATTERNS: [string, RegExp][] = [
-  ['password_assignment', /\b(spring\.datasource\.password|spring\.data\.neo4j\.password|db_password|pass(word)?|pwd|passwd)\s*[:=]\s*["']?[^\s"']+["']?/gi],
   ['json_password', /"(password|passwd|pwd|db_password|secret)"\s*:\s*"[^"]+"/gi],
   ['uri_password', /([?&](?:pass(?:word)?|pwd|secret)=)[^&\s]+/gi],
   ['db_url_with_creds', /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@]+@[^\s]+/gi],
@@ -13,7 +19,9 @@ const SECRET_PATTERNS: [string, RegExp][] = [
   ['private_key', /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g],
   ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
 ];
-const SENSITIVE_TOPIC = /(db|database|datasource|neo4j|mysql|postgres|redis)\s*(password|비밀번호|creds?|credential)|\.env\b|비밀번호|secret|토큰|token|api[_ ]?key/i;
+const SENSITIVE_TOPIC = /(?:db|database|datasource|neo4j|mysql|postgres|redis)\s*(?:password|creds?|credential)|비밀번호/i;
+const ENV_TOPIC = /(?<!\bprocess)\.env\b|\bprocess\.env\b(?!\.[A-Za-z_$][\w$]*|\[(["'])[A-Za-z_$][\w$]*\1\])/i;
+const CREDENTIAL_ADMIN = /\b(?:print|dump|show|log|expose|reveal|export|copy|rotate|reset|revoke)\s+(?:(?:the|all|raw|actual|current)\s+)*(?:secrets?\b|tokens?\b|api[ _-]?keys?\b|creds?\b|credentials?\b|process\.env\b)/i;
 
 const EXEC_EXT = /\.(exe|cmd|bat|ps1|com)$/i;
 const PS_ALIAS: Record<string, string> = { rm: 'remove-item', del: 'remove-item', kill: 'stop-process', spps: 'stop-process' };
@@ -82,7 +90,18 @@ export class SecretGateService {
   constructor(private readonly cfg: RbConfigService) {}
 
   redact(text: string): { text: string; hits: string[] } {
-    let out = text || ''; const hits: string[] = [];
+    const hits: string[] = [];
+    let out = (text || '').replace(PASSWORD_ASSIGNMENT, (
+      match: string, prefix: string, quote: string, value: string, closeQuote: string, offset: number, source: string,
+    ) => {
+      if (quote === closeQuote && ENV_REFERENCE.test(value)) return match;
+      // A primitive property type must be unquoted and use declaration syntax.
+      if (!quote && !closeQuote && PASSWORD_PROPERTY.test(prefix)
+        && PASSWORD_TYPE.test(source.slice(offset + prefix.length))
+        && !PASSWORD_VALUE_CONTEXT.test(source.slice(0, offset))) return match;
+      if (!hits.length) hits.push('password_assignment');
+      return '[REDACTED:password_assignment]';
+    });
     for (const [name, re] of SECRET_PATTERNS) {
       if (out.match(re)) {
         hits.push(name);
@@ -107,9 +126,10 @@ export class SecretGateService {
     const allRaw = `${task.goal}\n${task.context || ''}\n${task.testCommand || ''}`;
     const argv = argvTokens(allRaw);
     const reasons: string[] = [];
-    const hits = [...g.hits, ...c.hits, ...t.hits];
+    const preRedacted = [...allRaw.matchAll(/\[REDACTED:([A-Za-z0-9_:-]+)\]/g)].map((m) => m[1]);
+    const hits = [...g.hits, ...c.hits, ...t.hits, ...preRedacted];
     if (hits.length) reasons.push(`secret_values_detected:${[...new Set(hits)].join(',')}`);
-    const topic = SENSITIVE_TOPIC.test(allRaw);
+    const topic = SENSITIVE_TOPIC.test(allRaw) || ENV_TOPIC.test(allRaw) || CREDENTIAL_ADMIN.test(allRaw);
     if (topic) reasons.push('sensitive_topic');
 
     const hardDenyList = this.cfg?.cfg?.policy?.hardDeny || [];

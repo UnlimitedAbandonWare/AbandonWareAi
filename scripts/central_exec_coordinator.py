@@ -34,7 +34,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_STORE = SCRIPT_DIR.parent / "var" / "central-coord"
 DEFAULT_FLEET_DIR = SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-fleet"
 ACTIVE_RUN_STATES = frozenset({"PENDING", "QUEUED", "RUNNING", "DISPATCHING"})
-TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED"})
+TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED", "BLOCKED"})
 DEFAULT_TTL_SEC = 900
 LOCK_TIMEOUT_SEC = 8
 ROLES = ("worker", "coordinator")
@@ -207,7 +207,16 @@ def _owner_probe(entry):
     return result
 
 
+def _claim_run_state(entry, run_lookup=None):
+    try:
+        return (run_lookup or fleet_run_lookup())(entry)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _owner_live(entry, now, boot=None):
+    if (entry.get("runId") or entry.get("run_id")) and _claim_run_state(entry) not in TERMINAL_RUN_STATES:
+        return True
     probe = _owner_probe(entry)
     if probe["dead"]:
         return False
@@ -466,7 +475,12 @@ def cmd_claim_edit(store, args):
         for path, sha in _claim_preimages(SCRIPT_DIR.parent, paths).items():
             preimages.setdefault(path, sha)
         prev_gen = int(claim.get("generation") or 0)
-        claim.update(_entry(worker, pid, args.ttl_sec, now, task_id))
+        refreshed = _entry(worker, pid, args.ttl_sec, now, task_id)
+        if pid is None and claim.get("pid"):
+            # Extending a scope without a PID must keep its existing process binding.
+            for key in ("pid", "pidStart", "hostHash"):
+                del refreshed[key]
+        claim.update(refreshed)
         claim["generation"] = prev_gen + 1
         if run_id:
             claim["runId"] = run_id
@@ -480,6 +494,7 @@ def cmd_claim_edit(store, args):
 def cmd_release_edit(store, args):
     worker = require_id(args.worker, "worker")
     expected_gen = getattr(args, "claim_gen", None)
+    expected_acquired_at = getattr(args, "claim_acquired_at", None)
     expected_run = str(getattr(args, "run_id", None) or "").strip()[:80] or None
     expected_task = str(getattr(args, "task_id", None) or "").strip()[:80] or None
     release_pid = int(args.pid) if getattr(args, "pid", None) is not None else None
@@ -491,6 +506,8 @@ def cmd_release_edit(store, args):
         if claim is not None:
             cur_gen = int(claim.get("generation") or 1)
             cur_run = claim.get("runId")
+            if expected_acquired_at is not None and claim.get("acquiredAt") != expected_acquired_at:
+                return {"status": "denied", "reason": "claim-acquisition-mismatch"}, 3
             if expected_gen is not None and int(expected_gen) != cur_gen:
                 store.save(doc)
                 return {"status": "denied", "reason": "claim-generation-mismatch",
@@ -533,6 +550,35 @@ def cmd_release_edit(store, args):
             "released": released}, 0
 
 
+def _completion_binding(claim, args):
+    generation = getattr(args, "claim_gen", None)
+    acquired_at = getattr(args, "claim_acquired_at", None)
+    run_id = _run_id({"runId": getattr(args, "run_id", None)})
+    task_id = getattr(args, "task_id", None)
+    if not run_id or not acquired_at or type(generation) is not int or generation < 1:
+        return None
+    if (claim.get("generation") != generation or claim.get("acquiredAt") != acquired_at
+            or claim.get("runId") not in (None, run_id) or claim.get("taskId") != task_id):
+        return None
+    return {"claimGeneration": generation, "claimAcquiredAt": acquired_at, "runId": run_id,
+            "taskId": task_id}
+
+
+def has_completed_edit_binding(ticket):
+    """Identify a managed completed edit issued with the current claim contract."""
+    binding = ticket.get("completion")
+    if not isinstance(binding, dict) or "taskId" not in binding:
+        return False
+    generation = binding.get("claimGeneration")
+    acquired_at = binding.get("claimAcquiredAt")
+    acquired = parse_iso(acquired_at) if isinstance(acquired_at, str) else None
+    task_id = binding["taskId"]
+    return (type(generation) is int and generation > 0
+            and acquired is not None and acquired.tzinfo is not None
+            and _run_id({"runId": binding.get("runId")}) is not None
+            and (task_id is None or isinstance(task_id, str) and ID_RE.fullmatch(task_id) is not None))
+
+
 def cmd_enqueue_verify(store, args):
     worker = require_id(args.worker, "worker")
     paths = sorted({canon(p) for p in args.path}) if args.path else []
@@ -550,19 +596,34 @@ def cmd_enqueue_verify(store, args):
             claim = next((c for c in doc["claims"] if c["worker"] == worker), None)
             if not claim or not paths or any(p not in claim["paths"] for p in paths):
                 return {"status": "denied", "reason": "completion-scope-unproven"}, 3
+            binding = _completion_binding(claim, args)
+            if binding is None:
+                return {"status": "denied", "reason": "completion-claim-unproven"}, 3
+            try:
+                expected = json.loads(getattr(args, "expected_postimages", None) or "{}")
+            except (TypeError, ValueError):
+                expected = None
+            if (not isinstance(expected, dict) or set(expected) != set(paths)
+                    or any(sha is not None and (not isinstance(sha, str)
+                           or not re.fullmatch(r"[0-9a-f]{64}", sha)) for sha in expected.values())):
+                return {"status": "denied", "reason": "completion-postimage-unproven"}, 3
             from vibe_chat_autorefresh import scoped_postimages
             images = scoped_postimages(SCRIPT_DIR.parent, paths)
+            if images != expected:
+                return {"status": "denied", "reason": "completion-postimage-mismatch"}, 3
             before = claim.get("preimages", {})
             if any(path not in before for path in images):
                 return {"status": "denied", "reason": "completion-preimage-unproven"}, 3
-            images = {path: sha for path, sha in images.items() if sha != before[path]}
-            if not images:
+            changed = {path: sha for path, sha in images.items() if sha != before[path]}
+            if not changed:
                 return {"status": "ignored", "reason": "no-runtime-paths"}, 0
-            ticket["postimages"] = images
-            prior = next((t for t in doc["verifyQueue"] if t.get("state") == "pending" and t["worker"] == worker
-                          and t.get("postimages") == images), None)
+            ticket.update(paths=sorted(changed), postimages=changed, completion=binding)
+            prior = next((t for t in doc["verifyQueue"] if t.get("state") in ("pending", "verified")
+                          and t["worker"] == worker and t.get("completion") == binding
+                          and t.get("postimages") == changed), None)
             if prior:
                 return {"status": "enqueued", "ticket": prior}, 0
+            claim["runId"] = binding["runId"]
         doc["verifyQueue"].append(ticket)
         store.save(doc)
     return {"status": "enqueued", "ticket": ticket}, 0
@@ -714,7 +775,8 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
     else:
         run_roots = [directory.parent / "devin-sub", directory / "devin-sub"]
         if directory.resolve() == DEFAULT_FLEET_DIR.resolve():
-            run_roots.append(Path.home() / "grokbot-tools" / "devin-sub" / "runs")
+            tools_root = Path(os.environ.get("AWX_TOOLS_ROOT", str(Path.home() / "grokbot-tools")))
+            run_roots.extend((tools_root / "devin-sub" / "runs", SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-sub"))
 
     def observe(run_id):
         if run_state_fn is not None:
@@ -724,25 +786,32 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
             return _observed_run_state(observed) if isinstance(observed, dict) else None
         matching = [row for row in rows if _run_id(row) == run_id]
         for root in run_roots:
-            for filename in ("sub-run.json", "state.json", "status.json", "run.json"):
-                receipt = _read_run_manifest(root / run_id / filename)
-                if receipt and (_run_id(receipt) == run_id or not (receipt.get("run_id") or receipt.get("runId"))):
+            paths = [root / run_id / name for name in ("sub-run.json", "state.json", "status.json", "run.json", "record.json")]
+            for path in (*paths, root / f"{run_id}.json"):
+                receipt = _read_run_manifest(path)
+                if receipt and (receipt.get("run_id") or receipt.get("runId") or receipt.get("id") or run_id) == run_id:
                     matching.append(receipt)
         states = {_observed_run_state(row) for row in matching} - {None}
         active = states & ACTIVE_RUN_STATES
         if active:
             return sorted(active)[0]
+        if "DELIVERY_UNKNOWN" in states:
+            return "DELIVERY_UNKNOWN"
         if any(row.get("terminal") is False for row in matching):
             return None
         return next(iter(states)) if len(states) == 1 else None
 
     def lookup(claim):
-        if claim.get("runId"):
+        if claim.get("runId") or claim.get("run_id"):
             run_id = _run_id(claim)
             return observe(run_id) if run_id is not None else None
         worker = claim.get("worker")
-        matching = [row for row in rows if worker and row.get("worker") == worker
-                    and row.get("released") is not True]
+        claim_gen = claim.get("generation")
+        matching = [
+            row for row in rows
+            if worker and row.get("worker") == worker and row.get("released") is not True
+            and (claim_gen is None or row.get("claimGen") is None or int(row.get("claimGen")) == int(claim_gen))
+        ]
         candidates = {_run_id(row) for row in matching}
         states = {observe(run_id) for run_id in candidates if run_id is not None}
         # A dispatched or queued worker may have a fleet row before it has a run ID.
@@ -778,9 +847,14 @@ def inspect_claim_liveness(entry, *, now, pid_alive_fn=None, run_lookup=None):
             pass
     if live:
         return "live", "live_pid"
-    state = run_lookup(entry) if run_lookup is not None else None
+    run_bound = bool(entry.get("runId") or entry.get("run_id"))
+    state = _claim_run_state(entry, run_lookup) if run_lookup is not None or run_bound else None
     if state in ACTIVE_RUN_STATES:
         return "live", "active_run"
+    if state == "DELIVERY_UNKNOWN":
+        return "HOLD_AMBIGUOUS", "remote_delivery_unknown"
+    if run_bound and state not in TERMINAL_RUN_STATES:
+        return "HOLD_AMBIGUOUS", "remote_run_unconfirmed"
     if dead:
         return "reclaimable", "dead_pid"
     if pid is None:
@@ -925,8 +999,8 @@ def build_parser():
         p.add_argument("--path", action="append", default=None,
                        help="repo-relative target path (repeatable)")
         p.add_argument("--pid", type=int, default=None,
-                       help="owner pid evidence/fence; omit = unbound entry, "
-                            "for which TTL remains the cleanup fallback")
+                       help="owner PID evidence. New entries without a PID expire by TTL. "
+                            "Refreshing an edit claim without a PID preserves its existing binding.")
         for flag, kw in options:
             p.add_argument(flag, **kw)
         p.set_defaults(func=func)
@@ -942,10 +1016,16 @@ def build_parser():
     add("release-edit", cmd_release_edit,
         [("--run-id", {"default": None}),
          ("--task-id", {"default": None}),
-         ("--claim-gen", {"type": int, "default": None})])
+         ("--claim-gen", {"type": int, "default": None}),
+         ("--claim-acquired-at", {"default": None})])
     add("enqueue-verify", cmd_enqueue_verify,
         [("--note", {"default": ""}),
-         ("--completed-edit", {"action": "store_true"})])
+         ("--completed-edit", {"action": "store_true"}),
+         ("--claim-gen", {"type": int, "default": None}),
+         ("--claim-acquired-at", {"default": None}),
+         ("--run-id", {"default": None}),
+         ("--task-id", {"default": None}),
+         ("--expected-postimages", {"default": None})])
     add("resolve-verify", cmd_resolve_verify,
         [("--role", {"default": "worker", "choices": list(ROLES)}),
          ("--ticket", {"action": "append"}),

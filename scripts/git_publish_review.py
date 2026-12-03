@@ -49,11 +49,15 @@ class ReviewError(Exception):
     pass
 
 
+def _git_exe() -> str:
+    return os.environ.get("AWX_GIT_EXE") or "git"
+
+
 def git(root: Path, *args: str, timeout: int = GIT_TIMEOUT) -> bytes:
     env = dict(os.environ)
     env.update(SAFE_ENV)
     try:
-        proc = subprocess.run(["git", "--no-optional-locks", *args],
+        proc = subprocess.run([_git_exe(), "--no-optional-locks", *args],
                               cwd=root, capture_output=True,
                               timeout=timeout, env=env, check=False)
     except subprocess.TimeoutExpired:
@@ -71,7 +75,7 @@ def git_optional(root: Path, *args: str) -> bytes:
     env = dict(os.environ)
     env.update(SAFE_ENV)
     try:
-        proc = subprocess.run(["git", "--no-optional-locks", *args],
+        proc = subprocess.run([_git_exe(), "--no-optional-locks", *args],
                               cwd=root, capture_output=True,
                               timeout=GIT_TIMEOUT, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
@@ -94,7 +98,7 @@ class CatFileBatch:
         env.update(SAFE_ENV)
         try:
             self.proc = subprocess.Popen(
-                ["git", "--no-optional-locks", "cat-file", "--batch"],
+                [_git_exe(), "--no-optional-locks", "cat-file", "--batch"],
                 cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=env)
         except OSError:
@@ -264,10 +268,16 @@ def scan_tree(root: Path, candidate: str,
 
 
 def scan_history(root: Path, base: str | None, candidate: str,
-                 allow_entries: list | None = None) -> dict:
+                 allow_entries: list | None = None,
+                 extra_not: list[str] | None = None) -> dict:
     """Scan each outgoing commit's added and changed file versions."""
-    commits = git(root, "rev-list", f"--max-count={HISTORY_COMMIT_LIMIT + 1}",
-                  f"{base}..{candidate}" if base else candidate).decode().splitlines()
+    if extra_not:
+        not_refs = ([base] if base else []) + list(extra_not)
+        rev_args = [f"--max-count={HISTORY_COMMIT_LIMIT + 1}", candidate, "--not", *not_refs]
+    else:
+        rev_args = [f"--max-count={HISTORY_COMMIT_LIMIT + 1}",
+                    f"{base}..{candidate}" if base else candidate]
+    commits = git(root, "rev-list", *rev_args).decode().splitlines()
     truncated = len(commits) > HISTORY_COMMIT_LIMIT
     commits = commits[:HISTORY_COMMIT_LIMIT]
     findings: list = []
@@ -361,7 +371,7 @@ def review_refs(root: Path, lines: list[str], allow_ref: str) -> dict:
             try:
                 git(root, "cat-file", "-e", remote_oid)
                 res = subprocess.run(
-                    ["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                    [_git_exe(), "--no-optional-locks", "merge-base", "--is-ancestor",
                      remote_oid, local_oid], cwd=root, capture_output=True,
                     timeout=GIT_TIMEOUT, env={**os.environ, **SAFE_ENV})
                 if res.returncode == 0:
@@ -417,6 +427,46 @@ def review_context_parent(root: Path, args, fields: list[str], candidate: str) -
     return seed
 
 
+def verify_known_remote_parent(root: Path, args, candidate: str,
+                               allow_entries: list) -> str:
+    oid = (args.known_remote_parent or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", oid) or oid == ZERO_OID:
+        raise ReviewError("known-remote-parent-invalid")
+    allowed_ref = args.allow_ref or ""
+    if not (allowed_ref == "refs/heads/main"
+            or allowed_ref.startswith("refs/heads/release/main-sync-")):
+        raise ReviewError("known-remote-parent-disallowed-ref")
+    if not args.remote:
+        raise ReviewError("known-remote-parent-missing-remote")
+    parents = git(root, "rev-list", "--parents", "-n", "1", candidate).decode().split()[1:]
+    if len(parents) != 2 or parents[1] != oid:
+        raise ReviewError("known-remote-parent-not-merge-parent")
+    if args.base and parents[0] != args.base:
+        anc = subprocess.run(
+            [_git_exe(), "--no-optional-locks", "merge-base", "--is-ancestor",
+             args.base, parents[0]],
+            cwd=root, capture_output=True, timeout=GIT_TIMEOUT,
+            env={**os.environ, **SAFE_ENV},
+        )
+        if anc.returncode != 0:
+            raise ReviewError("known-remote-parent-base-mismatch")
+    remote_heads = git(root, "ls-remote", "--heads", args.remote, timeout=30).decode().splitlines()
+    advertised = False
+    for line in remote_heads:
+        cols = line.split()
+        if (len(cols) == 2 and cols[0].lower() == oid
+                and cols[1].startswith("refs/heads/")
+                and cols[1] not in ("refs/heads/main", "refs/heads/master")):
+            advertised = True
+            break
+    if not advertised:
+        raise ReviewError("known-remote-parent-not-on-remote")
+    parent_tree_scan = scan_tree(root, oid, allow_entries)
+    if not parent_tree_scan.get("ok"):
+        raise ReviewError("known-remote-parent-tree-finding")
+    return oid
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
@@ -433,6 +483,10 @@ def main() -> int:
     parser.add_argument("--approval-env", default="AWX_PUBLISH_APPROVED")
     parser.add_argument("--expect-context-parent",
                         help="require the expected remote OID for a shared context push")
+    parser.add_argument("--known-remote-parent", default=None,
+                        help="verified second-parent OID already published on remote for main merge")
+    parser.add_argument("--expected-remote-oid", default=None,
+                        help="exact remote OID required on pre-push ref advertisement (CAS)")
     parser.add_argument("--allowlist-file", default=None,
                         help="manual-only explicit allowlist JSON; requires "
                              "--allowlist-sha256 and is rejected with "
@@ -472,6 +526,26 @@ def main() -> int:
         result["candidateOid"] = candidate_oid
         seed = args.expect_context_parent is not None and review_context_parent(
             root, args, fields, candidate_oid)
+        if args.known_remote_parent is None and args.hook_stdin:
+            cfg_parent = git_optional(root, "config", "--get", "publish.knownRemoteParent").decode().strip()
+            if cfg_parent:
+                args.known_remote_parent = cfg_parent
+        if args.expected_remote_oid is None and args.hook_stdin:
+            cfg_exp = git_optional(root, "config", "--get", "publish.expectedRemoteOid").decode().strip()
+            if cfg_exp:
+                args.expected_remote_oid = cfg_exp
+        if args.expected_remote_oid is not None:
+            exp_oid = args.expected_remote_oid.strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{40}", exp_oid):
+                raise ReviewError("push-expected-remote-oid-invalid")
+            if args.hook_stdin and (len(fields) != 4 or fields[3].lower() != exp_oid):
+                result["reasons"].append("push-expected-remote-oid-mismatch")
+        extra_not: list[str] = []
+        if args.known_remote_parent is not None:
+            verified_parent = verify_known_remote_parent(
+                root, args, candidate_oid, allow_entries)
+            extra_not.append(verified_parent)
+            result["knownRemoteParent"] = verified_parent
         result["treeScan"] = scan_tree(root, candidate_oid, allow_entries)
         if not result["treeScan"]["ok"]:
             result["reasons"].append("tree-secret-or-path-finding")
@@ -480,7 +554,7 @@ def main() -> int:
             if not result["historyScan"]["ok"]:
                 result["reasons"].append("history-secret-or-truncated")
         elif args.base:
-            if subprocess.run(["git", "--no-optional-locks", "cat-file", "-e",
+            if subprocess.run([_git_exe(), "--no-optional-locks", "cat-file", "-e",
                                args.base], cwd=root, capture_output=True).returncode:
                 result["historyScan"] = {"status": "not-run",
                                          "reason": "base-oid-not-in-object-store"}
@@ -489,7 +563,8 @@ def main() -> int:
             else:
                 result["historyScan"] = scan_history(root, args.base,
                                                      candidate_oid,
-                                                     allow_entries)
+                                                     allow_entries,
+                                                     extra_not=extra_not or None)
                 if not result["historyScan"]["ok"]:
                     result["reasons"].append("history-secret-or-truncated")
         else:

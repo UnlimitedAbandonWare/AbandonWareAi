@@ -69,6 +69,117 @@ class ClaimAndEntityVerificationNaturalTest {
     }
 
     @Test
+    void citationSyntaxAndVersionLabelsDoNotCreateUnsupportedEntities() {
+        var validator = new NamedEntityValidator();
+        String passage = "Spring Boot 3.3.13 is the final open source release of Spring Boot 3.3.x.";
+        String release = "https://spring.io/blog/2025/06/19/spring-boot-3-3-13-available-now/";
+        String answer = "최신 패치는 **Spring Boot 3.3.13** [W1](" + release + ")";
+        assertEquals(List.of(), validator.findUnsupportedEntities(answer, List.of(passage)));
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "3.3.x 계열의 최신 패치는 Spring Boot 3.3.13입니다. [W1]", List.of(passage)));
+        assertTrue(validator.findUnsupportedEntities(answer + "\nAurora Studio는 공개됐다.", List.of(passage))
+                .stream().anyMatch(name -> name.startsWith("Aurora")));
+        assertTrue(validator.findUnsupportedEntities("Aurora Studio [W1](" + release + ")", List.of(passage))
+                .contains("Aurora Studio"));
+        assertTrue(validator.findUnsupportedEntities("최신 패치는 Spring Boot 3.3.14 [W1]", List.of(passage))
+                .contains("3.3.14"));
+    }
+
+    @Test
+    void tableCitationMarkerDoesNotBecomeAnUnsupportedName() {
+        var validator = new NamedEntityValidator();
+        String evidence = "OpenAI Responses API web search costs exactly ten dollars per one thousand calls.";
+        String claim = "| OpenAI Responses API web search costs exactly ten dollars per one thousand calls";
+
+        assertEquals(List.of(), validator.findUnsupportedEntities(claim + " [W1] |", List.of(evidence)));
+        assertEquals(List.of("QZ9"), validator.findUnsupportedEntities(claim + " [W1] | QZ9 |", List.of(evidence)));
+        assertTrue(validator.findUnsupportedEntities("| W1 |", List.of(evidence)).contains("W1"));
+    }
+
+    @Test
+    void releaseAttributionAndCopulaKeepTheExactVersionUnderReview() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Spring Boot 3.3.13 is the current patch release.");
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot 3.3.13 (공식 발표). [W1]", evidence));
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot v3.3.13입니다. [W1]", evidence));
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot 3.3.13입니다.", evidence));
+        assertTrue(validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot 3.3.14입니다. [W1]", evidence).contains("3.3.14"));
+        assertTrue(validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot 3.3.13 (Aurora Studio).", evidence).contains("Aurora Studio"));
+        assertTrue(validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot 3.3.13입니다.", List.of("Spring Boot 3.3.130 is available."))
+                .contains("3.3.13"));
+        assertTrue(validator.findUnsupportedEntities(
+                "최신 패치는 Spring Boot 3.3.13입니다.", List.of("Spring Boot 3.3.13-SNAPSHOT is available."))
+                .contains("3.3.13"));
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "최신 릴리스는 Spring Boot v3.3입니다.", List.of("Spring Boot 3.3 is available.")));
+        assertTrue(validator.findUnsupportedEntities(
+                "최신 릴리스는 Spring Boot 3.3입니다.", List.of("Spring Boot 3.3.14 is available."))
+                .contains("3.3"));
+    }
+
+    @Test
+    void priceLabelsAreNotProductNames() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Aurora Lookup costs $10 per thousand calls.");
+        assertEquals(List.of(), validator.findUnsupportedEntities("Aurora Lookup 요금은 $10입니다.", evidence));
+        assertEquals(List.of("Boreal Index"), validator.findUnsupportedEntities("Boreal Index 요금은 $10입니다.", evidence));
+    }
+
+    @Test
+    void keepsNamesWhileIgnoringCommonKoreanInflectionsAndDirectionalParticles() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("한빛이 공개됐다.");
+        assertEquals(List.of(), validator.findUnsupportedEntities("한빛은 해당 방법으로 확인하는 편이다.", evidence));
+        assertEquals(List.of("새빛"), validator.findUnsupportedEntities("새빛으로 진행할 수 있다.", evidence));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Spring Boot 3.3 라인의 최신 패치 버전은 3.3.13입니다.",
+            "공식 릴리스는 Spring Boot 3.3.13입니다.", "패치는 3.3.13입니다.",
+            "최신 패치는 **Spring Boot 3.3.13**입니다.", "최신 패치는 `Spring Boot 3.3.13`입니다.",
+            "패치는 Spring Boot **3.3.13**입니다.", "패치는 Spring Boot `3.3.13`입니다."})
+    void koreanVersionLabelsDoNotObscureTheCitedRelease(String answer) {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Spring Boot 3.3.13 available now. It is the final open source release of Spring Boot 3.3.x.");
+        assertEquals(List.of(), validator.findUnsupportedEntities(answer, evidence));
+        assertTrue(validator.findUnsupportedEntities("라인은 개인 채팅을 지원합니다.", evidence).contains("라인"));
+        assertTrue(validator.findUnsupportedEntities("라인은 8.1.0을 지원합니다.", evidence).contains("라인"));
+        assertTrue(validator.findUnsupportedEntities("릴리스가 등장합니다.", evidence).contains("릴리스"));
+        assertTrue(validator.findUnsupportedEntities("릴리스는 4.2.7 버전에서 등장합니다.", evidence).contains("릴리스"));
+        assertTrue(validator.findUnsupportedEntities("공식 릴리스는 Aurora Studio 3.3.13입니다.", evidence)
+                .contains("Aurora Studio"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"최신 패치는 **Spring Boot 3.3.13`입니다.",
+            "최신 패치는 `Spring Boot 3.3.13**입니다.",
+            "최신 패치는 \\**Spring Boot 3.3.13**입니다.",
+            "최신 패치는 Spring Boot **3.3.13입니다.",
+            "패치는 3.3.13 버전에서 등장합니다."})
+    void malformedVersionFormattingDoesNotHideAnUnverifiedName(String answer) {
+        var evidence = List.of("Spring Boot 3.3.13 available now.");
+        assertTrue(new NamedEntityValidator().findUnsupportedEntities(answer, evidence).contains("패치"));
+    }
+
+    @Test
+    void explicitVersionNounKeepsTheVersionAndProductUnderReview() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Spring Boot 3.3.13 available now.");
+        assertEquals(List.of(), validator.findUnsupportedEntities("최신 패치는 3.3.13 버전입니다.", evidence));
+        assertEquals(List.of(), validator.findUnsupportedEntities("공식 릴리스는 **Spring Boot 3.3.13** 버전이에요.", evidence));
+        assertEquals(List.of("3.3.14"), validator.findUnsupportedEntities("최신 패치는 3.3.14 버전입니다.", evidence));
+        assertEquals(List.of("Aurora Studio"), validator.findUnsupportedEntities(
+                "공식 릴리스는 Aurora Studio 3.3.13 버전입니다.", evidence));
+    }
+
+
+    @Test
     void wholeComparisonOperandsMustOccurWithinIndividualExcerpts() {
         var validator = new NamedEntityValidator();
         String answer = "Aurora  Studio，한빛 중 뭐가 더 셈";
@@ -78,6 +189,23 @@ class ClaimAndEntityVerificationNaturalTest {
                 List.of("Aurora", "Studio는 공개됐다.", "한빛이 더 강력하다.")));
         assertEquals(List.of("한빛"), validator.findUnsupportedEntities(answer,
                 List.of("Aurora Studio는 공개됐다.", "새한빛이 더 강력하다.")));
+    }
+
+    @Test
+    void ordinaryComparisonKeepsOnlyTheBoundSpanWhenTheJudgeApprovesAnUncitedClaim() {
+        var calls = new AtomicInteger();
+        var verifier = verifier(calls, "{\"verdicts\":[true,true]}");
+        String supported = "한빛은 600x600을 지원한다." + CITATION;
+        String unsupported = "새빛은 800x800을 지원한다.";
+        var result = verifier.verifyOrdinaryAttributedSubset("한빛과 새빛의 해상도를 비교해 줘.",
+                supported + "\n\n" + unsupported, "offline", PASSAGES);
+
+        assertEquals(1, calls.get());
+        assertTrue(result.outcomeKnown());
+        assertTrue(result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(supported, result.verifiedAnswer());
+        assertEquals(List.of(unsupported), result.unsupportedClaims());
     }
 
     @Test

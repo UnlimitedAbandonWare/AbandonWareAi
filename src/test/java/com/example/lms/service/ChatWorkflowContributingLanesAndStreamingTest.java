@@ -1,11 +1,14 @@
 package com.example.lms.service;
 
 import com.example.lms.domain.enums.AnswerMode;
+import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.service.rag.fusion.UrlCanonicalKey;
+import com.example.lms.trace.SafeRedactor;
+import com.example.lms.util.HashUtil;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
@@ -13,6 +16,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +28,8 @@ class ChatWorkflowContributingLanesAndStreamingTest {
     private static final String URL = "https://docs.example.com/pricing";
     private static final String LEGACY = "Basic costs USD 15/month.";
     private static final String CODEX = "Basic costs USD 19/month.";
+    private static final String OPENAI = "Basic costs USD 21/month.";
+    private static final Map<String, Object> OPENAI_ORIGIN = Map.of("provider", "openai", "openaiAdopted", "true");
     private static final String CANONICAL = UrlCanonicalKey.of(URL);
 
     @AfterEach
@@ -75,6 +81,89 @@ class ChatWorkflowContributingLanesAndStreamingTest {
     }
 
     @Test
+    void creditsOpenAiOnlyForTheCitedPassageVersion() {
+        TraceStore.putInternal("web.openai.adoptedContentKeys", Set.of(key(OPENAI)));
+        TraceStore.putInternal("web.openai.sourceUrls", Set.of(CANONICAL));
+        var openAi = web(OPENAI, OPENAI_ORIGIN);
+        var legacy = web(LEGACY, Map.of("provider", "brave"));
+
+        assertThat(lanesFor(List.of(webCitation(1)), openAi, legacy)).isEqualTo("OPENAI_WEB");
+        assertThat(lanesFor(List.of(webCitation(2)), openAi, legacy)).isEqualTo("LEGACY_WEB");
+        assertThat(lanesFor(List.of(), openAi, legacy)).isNull();
+        assertThat(lanesFor(List.of(webCitation(1), webCitation(2)), openAi, legacy))
+                .isEqualTo("OPENAI_WEB,LEGACY_WEB");
+    }
+
+    @Test
+    void keepsBraveOriginWhenUnusedOpenAiPrefetchHasIdenticalUrlAndBody() {
+        TraceStore.putInternal("web.openai.adoptedContentKeys", Set.of(key(OPENAI)));
+        assertThat(lanesFor(List.of(webCitation(1)), web(OPENAI, Map.of("provider", "brave"))))
+                .isEqualTo("LEGACY_WEB");
+    }
+
+    @Test
+    void sharedPrefetchAdmitsOnlyTheRetainedOpenAiResultInstance() {
+        String query = "basic pricing";
+        String openAiResult = "Title: Pricing\n" + OPENAI + "\nURL: " + URL;
+        String sameTextFromAnotherSearch = new String(openAiResult);
+        TraceStore.putInternal("web.openai.adoptedContentKeys", Set.of(key(openAiResult)));
+        TraceStore.putInternal("web.openai.adoptedSnippetReferences", List.of(new WeakReference<>(openAiResult)));
+        var meta = Map.<String, Object>of("prefetch.web.query", query,
+                "web.chatWorkflowPreparedQueryHash", HashUtil.sha256(query),
+                "prefetch.web.snippets", List.copyOf(List.of(openAiResult, sameTextFromAnotherSearch)));
+
+        var documents = ChatWebRetrievalStep.matchingPrefetchedWebContents(meta, query, 2);
+        assertThat(documents).hasSize(2);
+        assertThat(documents.get(0).textSegment().metadata().getString("provider")).isEqualTo("openai");
+        assertThat(documents.get(1).textSegment().metadata().getString("openaiAdopted")).isNull();
+        assertThat(TraceStore.getAll()).doesNotContainKeys("web.openai.adoptedSnippetReferences", "web.openai.adoptedContentKeys");
+    }
+
+    @Test
+    void neverCreditsOpenAiForAChangedBodyEvenWithCopiedProviderMetadata() {
+        TraceStore.putInternal("web.openai.adoptedContentKeys", Set.of(key(OPENAI)));
+        TraceStore.putInternal("web.openai.sourceUrls", Set.of(CANONICAL));
+        var changed = web(LEGACY, Map.of("provider", "openai", "openaiAdopted", "true",
+                "contentVersion", SameUrlEvidenceReconciler.contentVersionHash(OPENAI)));
+
+        assertThat(lanesFor(List.of(webCitation(1)), changed)).isNull();
+    }
+
+    @Test
+    void creditsAnOpenAiExcerptOnlyWhenItsOriginalBodyCanBeVerified() {
+        TraceStore.putInternal("web.openai.adoptedContentKeys", Set.of(key(OPENAI)));
+        String originalHash = org.apache.commons.codec.digest.DigestUtils.sha256Hex(OPENAI).substring(0, 16);
+        var excerpt = web("Basic costs USD 21.", Map.of("provider", "openai", "openaiAdopted", "true",
+                "_nova.compressed", "true", "_nova.origHash", originalHash));
+        var citations = List.of(webCitation(1));
+
+        assertThat(lanesForOriginals(citations, List.of(web(OPENAI, OPENAI_ORIGIN)), excerpt)).isEqualTo("OPENAI_WEB");
+        assertThat(lanesForOriginals(citations, List.of(web(OPENAI, Map.of())), excerpt)).isNull();
+        assertThat(lanesForOriginals(citations, List.of(web(LEGACY, OPENAI_ORIGIN)), excerpt)).isNull();
+    }
+
+    @Test
+    void reportsObtainedAndFilteredOpenAiEvidenceOnlyForTheMatchingRequest() {
+        String requestHash = SafeRedactor.hashValue("lineage-current-request");
+        recordNoDeliveredEvidence("OK", 1, SafeRedactor.hashValue("lineage-other-request"), requestHash);
+        assertThat(TraceStore.get("chat.evidence.deliveryState")).isEqualTo("NO_RAW_RESULTS");
+        recordNoDeliveredEvidence("NO_CITATIONS", 0, requestHash, requestHash);
+        assertThat(TraceStore.get("chat.evidence.deliveryState")).isEqualTo("NO_RAW_RESULTS");
+        recordNoDeliveredEvidence("OK", 1, requestHash, requestHash);
+        assertThat(TraceStore.get("chat.evidence.deliveryState")).isEqualTo("FILTERED_BEFORE_PROMPT");
+        assertThat(TraceStore.get("rag.attribution.contributingLanes")).isNull();
+    }
+
+    @Test
+    void roundTripsOpenAiEvidenceLaneThroughThePublicReceipt() {
+        var trace = AnswerExecutionTrace.capture(Map.of("rag.attribution.contributingLanes", "OPENAI_WEB,LEGACY_WEB"),
+                null, true, 10L);
+
+        assertThat(AnswerExecutionTrace.decode(trace.encode()).facts())
+                .containsEntry("rag.attribution.contributingLanes", "OPENAI_WEB,LEGACY_WEB");
+    }
+
+    @Test
     void freshnessAndVolatilityRespectExistingStreamingGates() {
         assertThat(streams(AnswerMode.BALANCED, "STABLE", "CONFLICT_DETECTED")).isFalse();
         assertThat(streams(AnswerMode.BALANCED, "VOLATILE_FACT", "FRESH_VERIFIED")).isFalse();
@@ -82,6 +171,17 @@ class ChatWorkflowContributingLanesAndStreamingTest {
             assertThat(streams(AnswerMode.BALANCED, "STABLE", freshness)).isTrue();
             assertThat(streams(AnswerMode.FACT, "STABLE", freshness)).isFalse();
         }
+    }
+
+    private static void recordNoDeliveredEvidence(String outcome, int results, String receiptHash, String requestHash) {
+        TraceStore.put("requestId", requestHash);
+        TraceStore.put("web.openai.attempt.runs", List.of(Map.of("provider", "openai", "receiptKind", "responses_web_search",
+                "outcome", outcome, "requestId", receiptHash, "httpStatus", 200, "nativeSearchCompleted", true,
+                "resultCount", results)));
+        var release = new ChatWorkflow.FinalVerificationReleaseDecision("Answer", "APPROVE",
+                "verification_passed", true, false, true);
+        ChatWorkflow.recordAnswerSubsystemStates(true, false, List.of(), List.of(), List.of(),
+                true, List.of(), release, false, false, false);
     }
 
     private static boolean streams(AnswerMode mode, String volatility, String freshness) {
@@ -104,14 +204,28 @@ class ChatWorkflowContributingLanesAndStreamingTest {
         return Content.from(TextSegment.from(text, Metadata.from(metadata)));
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     private static String lanes(Content... documents) {
+        var citations = java.util.stream.IntStream.rangeClosed(1, documents.length)
+                .mapToObj(ChatWorkflowContributingLanesAndStreamingTest::webCitation).toList();
+        return lanesFor(citations, documents);
+    }
+
+    private static RagEvidenceMetadata webCitation(int rank) {
+        return new RagEvidenceMetadata("W" + rank, "WEB", "Pricing", URL, null, null, null, rank, null, null);
+    }
+
+    private static String lanesFor(List<RagEvidenceMetadata> citations, Content... documents) {
+        return lanesForOriginals(citations, List.of(), documents);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static String lanesForOriginals(List<RagEvidenceMetadata> citations, List<Content> originals,
+            Content... documents) {
         Class<? extends Enum> stateType = (Class<? extends Enum>) java.util.Arrays.stream(
                 ChatWorkflow.class.getDeclaredClasses())
                 .filter(type -> type.getSimpleName().equals("SubsystemState")).findFirst().orElseThrow();
         Enum<?> verified = Enum.valueOf(stateType, "VERIFIED_OK");
-        var citation = new RagEvidenceMetadata("V1", "WEB", "Pricing", URL, null, null, null, 1, null, null);
-        return ReflectionTestUtils.invokeMethod(ChatWorkflow.class, "contributingLanes", List.of(citation),
-                List.of(documents), true, verified, verified);
+        return ReflectionTestUtils.invokeMethod(ChatWorkflow.class, "contributingLanes", citations,
+                List.of(documents), true, verified, verified, originals);
     }
 }

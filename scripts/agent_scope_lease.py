@@ -33,6 +33,7 @@ CREATE_NO_WINDOW + stdin DEVNULL on Windows so pwsh never pops a console.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -76,6 +77,7 @@ _PS_BLOCK_RULE_RE = re.compile(r'"firstBlockingRule"\s*:\s*"([^"]+)"')
 _RECOVERABLE_EXIT6_REASONS = frozenset(
     {"source-target-overlap", "preimage-changed", "index-lock-conflict"})
 _TRACE_REL = "var/agent-leases/trace.jsonl"
+_NO_TRACE = ContextVar("no_trace", default=False)
 _SNAPSHOT_REL = "var/agent-leases/status-snapshot.json"
 _SNAPSHOT_SCHEMA = "awx.agent-scope-lease.snapshot.v1"
 _WHO_ACTIVITY_REL = "var/agent-leases/who-activity-snapshot.json"
@@ -192,6 +194,8 @@ def _hidden_console_kwargs() -> dict:
 def _trace(root: Path, action: str, **fields) -> None:
     """Append one structured row to var/agent-leases/trace.jsonl. Never
     raises and never touches stdout/stderr -- stdout stays pure JSON."""
+    if _NO_TRACE.get() or os.environ.get("AWX_LEASE_NO_TRACE") == "1":
+        return
     try:
         path = Path(root) / _TRACE_REL
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1935,6 +1939,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="compact-mode row cap per section (default %(default)s; 0 = counts only)")
     p.add_argument("--no-cache", dest="no_cache", action="store_true",
                    help="bypass the var/agent-leases lease snapshot for this call")
+    p.add_argument("--no-trace", action="store_true",
+                   help="skip lease trace writes for this call")
     p.set_defaults(func=cmd_who)
 
     p = sub.add_parser("check", help="may I touch these paths/features? exit 7 on conflict")
@@ -1942,6 +1948,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="explicit JSON output (already the default)")
     p.add_argument("--no-cache", dest="no_cache", action="store_true",
                    help="bypass the var/agent-leases lease snapshot for this call")
+    p.add_argument("--no-trace", action="store_true",
+                   help="skip lease trace writes for this call")
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--reserve-path", action="append", default=[])
     p.add_argument("--feature", action="append", default=[])
@@ -2056,6 +2064,7 @@ def main(argv=None) -> int:
     import time
     started = time.perf_counter()
     action = getattr(args, "action", "?")
+    trace_token = _NO_TRACE.set(getattr(args, "no_trace", False))
     try:
         rc = args.func(root, args)
         _trace_call(root, action, rc, started)
@@ -2078,6 +2087,8 @@ def main(argv=None) -> int:
                          ensure_ascii=True))
         _trace_call(root, action, 6, started, error=str(error))
         return 6
+    finally:
+        _NO_TRACE.reset(trace_token)
 
 
 if __name__ == "__main__":

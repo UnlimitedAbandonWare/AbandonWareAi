@@ -492,12 +492,17 @@ def load_index(root, index_rel):
     raw = path.read_bytes()
     if len(raw) > 512 * 1024:
         raise ValueError("index-oversize")
-    text = raw.decode("utf-8-sig")
+    return parse_index(raw.decode("utf-8-sig"))
+
+
+def parse_index(text):
     try:
         import yaml  # PyYAML fast path when present
         data = yaml.safe_load(text)
     except ImportError:
         data = _mini_yaml(text)
+    except yaml.YAMLError as error:
+        raise ValueError("index-invalid-yaml") from error
     if not isinstance(data, dict):
         raise ValueError("index-not-a-map")
     return data
@@ -593,22 +598,85 @@ def _frontmatter_redirect(root, skill_name, *, content=None):
     return None
 
 
-def _follow_redirects(root, name, redirects):
-    """Chase alias `redirect:` hops (max 3, cycle-safe); returns final name."""
+def _follow_redirects(root, name, redirects, *, read_redirect=None):
+    """Return the final alias destination and record every traversed hop."""
+    read_redirect = read_redirect or (lambda skill: _frontmatter_redirect(root, skill))
     seen = {name}
     current = name
-    for _ in range(3):
-        target = _frontmatter_redirect(root, current)
-        if not target or target in seen:
-            break
+    for _ in range(4):
+        if not skill_name_valid(current):
+            return current
+        target = read_redirect(current)
+        if not target:
+            return current
+        if target in seen:
+            raise ValueError("route-alias-cycle")
+        if not skill_name_valid(target):
+            raise ValueError("invalid-route-alias")
         redirects[current] = target
         seen.add(target)
         current = target
-    return current
+    raise ValueError("route-alias-depth")
+
+
+def skill_name_valid(name):
+    return isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is not None
 
 
 def _skill_exists(root, name):
-    return (Path(root) / SKILLS_DIR / name / "SKILL.md").is_file()
+    return skill_name_valid(name) and (Path(root) / SKILLS_DIR / name / "SKILL.md").is_file()
+
+
+def _family_veto_skills(families, forbidden):
+    hard, soft = set(), set()
+    for name in forbidden:
+        family = families.get(name) or {}
+        tier = soft if family.get("veto") == "soft" else hard
+        tier.update(family.get("skills") or [])
+    return hard, soft - hard
+
+
+def _finalize_skill_plan(root, result, families):
+    redirects = {}
+    missing = set()
+
+    def follow(name):
+        if name is None:
+            return None
+        final = _follow_redirects(root, name, redirects)
+        if not _skill_exists(root, final):
+            missing.add(final)
+        return final
+
+    try:
+        for slot in ("primary", "optional"):
+            result[slot] = follow(result[slot])
+        if "guards" in result:
+            result["guards"] = list(dict.fromkeys(follow(guard) for guard in result["guards"]))
+    except ValueError as exc:
+        return {"schemaVersion": SCHEMA, "status": "error", "reason": str(exc),
+                "primary": None, "optional": None, "guards": []}
+    if missing:
+        return _missing_skill_error(root, result, missing)
+    hard, soft = _family_veto_skills(families, result.get("forbidden_skipped", []))
+    for slot in ("primary", "optional"):
+        skill = result[slot]
+        if skill in hard:
+            vetoed = result.setdefault("vetoed", [])
+            if skill not in vetoed:
+                vetoed.append(skill)
+            result[slot] = None
+        elif skill in soft:
+            relaxed = result.setdefault("veto_relaxed", [])
+            if skill not in relaxed:
+                relaxed.append(skill)
+    if "guards" in result:
+        result["guards"] = [guard for guard in result["guards"] if guard != result["primary"]]
+    if result["optional"] == result["primary"] or result["optional"] in result.get("guards", []):
+        result["optional"] = None
+    if redirects or "redirects" in result:
+        result["redirects"] = redirects
+    return result
 
 
 def _missing_skill_error(root, result, missing):
@@ -616,7 +684,12 @@ def _missing_skill_error(root, result, missing):
         known = sorted(p.name for p in (Path(root) / SKILLS_DIR).iterdir() if p.is_dir())
     except OSError:
         known = []
+    for key in ("autoPromotedFrom", "redirects"):
+        result.pop(key, None)
     result.update({
+        "primary": None,
+        "optional": None,
+        "guards": [],
         "status": "error",
         "reason": "skill-folder-missing",
         "missing": sorted(missing),
@@ -722,11 +795,12 @@ def resolve(index, user_text, root="."):
         signals = fallback.get("development_signals")
         use_fallback = signals is None or _match_count(signals, text) > 0
         primary = fallback.get("primary_skill") if use_fallback else None
+        optional = fallback.get("optional_skill") if use_fallback else None
         result = {
             "schemaVersion": SCHEMA,
             "intent": None,
             "primary": primary,
-            "optional": None,
+            "optional": optional,
             "forbidden_skipped": sorted(set(defaults) - set(unlocked)),
             "unlocked_families": unlocked,
             "score": 0,
@@ -735,37 +809,21 @@ def resolve(index, user_text, root="."):
         }
         if tier != "tier0_light":
             result["autoPromotedFrom"] = {
-                "intent": None, "primary": primary, "optional": None}
+                "intent": None, "primary": primary, "optional": optional}
             result["primary"] = tier_cfg.get("primary_skill") or primary
-            result["optional"] = tier_cfg.get("optional_skill")
+            result["optional"] = tier_cfg.get("optional_skill") or optional
             result["tier"] = tier
             result["tierSignals"] = tier_hits
             guards = _invariant_guards(index)
             if guards:
                 result["guards"] = guards
-            missing = [name for name in (result["primary"], result["optional"])
-                       if name and not _skill_exists(root, name)]
-            if missing:
-                return _missing_skill_error(root, result, missing)
-        return result
+        return _finalize_skill_plan(root, result, families)
 
     forbidden = (set(defaults) | set(best.get("forbid_families") or [])) - set(unlocked)
     # `veto: hard` (default) drops the family's skills; `veto: soft` keeps them
     # and only reports `veto_relaxed` — advisory/deliberation skills may stay
     # routed, destructive pipelines (macsrc-patchdrop) stay hard.
-    hard_fams = {
-        fam for fam in forbidden
-        if (families.get(fam) or {}).get("veto", "hard") != "soft"
-    }
-    soft_fams = forbidden - hard_fams
-
-    def _family_skills(fams):
-        return {
-            skill for fam in fams
-            for skill in ((families.get(fam) or {}).get("skills") or [])
-        }
-
-    hard_skills, soft_skills = _family_skills(hard_fams), _family_skills(soft_fams)
+    hard_skills, soft_skills = _family_veto_skills(families, forbidden)
     primary, optional = best.get("primary_skill"), best.get("optional_skill")
     vetoed, veto_relaxed = [], []
     if primary in hard_skills:
@@ -795,12 +853,6 @@ def resolve(index, user_text, root="."):
         if optional is None or tier_cfg.get("optional_skill"):
             optional = tier_cfg.get("optional_skill") or optional
 
-    redirects = {}
-    if primary:
-        primary = _follow_redirects(root, primary, redirects)
-    if optional:
-        optional = _follow_redirects(root, optional, redirects)
-
     result = {
         "schemaVersion": SCHEMA,
         "intent": best.get("intent"),
@@ -813,7 +865,7 @@ def resolve(index, user_text, root="."):
         "softScore": soft_score,
         "vetoed": vetoed,
         "veto_relaxed": veto_relaxed,
-        "redirects": redirects,
+        "redirects": {},
         "notes": best.get("notes"),
     }
     if tier != "tier0_light":
@@ -823,10 +875,7 @@ def resolve(index, user_text, root="."):
         guards = _invariant_guards(index)
         if guards:
             result["guards"] = guards
-    missing = [name for name in (primary, optional) if name and not _skill_exists(root, name)]
-    if missing:
-        return _missing_skill_error(root, result, missing)
-    return result
+    return _finalize_skill_plan(root, result, families)
 
 
 def _list_intents(index):

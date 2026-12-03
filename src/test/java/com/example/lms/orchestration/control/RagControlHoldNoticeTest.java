@@ -88,6 +88,42 @@ class RagControlHoldNoticeTest {
     }
 
     @Test
+    void reportsUnresolvedIdentityWhileWithholdingTheUnverifiedDraft() {
+        var input = new RagControlRuntimeAdapter.RuntimeInput(true, 4, 0, false,
+                false, false, true, true, true);
+        var coordinator = new RagControlCoordinator(new RagGuardProbeComposer(), new RagControlRolloutState());
+        var boundary = new RagControlPresentationBoundary(coordinator, new RagControlRuntimeAdapter(),
+                new RagControlProjectionRenderer(), (ModelRuntimeHealthTracker) null);
+        RagControlRuntimeAdapter.capturePresentationInput(input);
+        try {
+            TraceStore.put("finalAnswer.releaseReason", "unresolved_identity_clarification_required");
+            TraceStore.put("finalAnswer.releaseStatus", "UNVERIFIED");
+            TraceStore.put("finalAnswer.releaseAllowed", true);
+            TraceStore.put("finalAnswer.memorySaveAllowed", false);
+
+            String notice = "현재 자료로는 정확한 대상을 확인하지 못했어요. 다른 표기나 번역명일 수 있어요.";
+            var held = boundary.projectResult(DRAFT, true);
+            assertTrue(held.held());
+            assertTrue(held.identityClarificationNotice());
+            assertEquals(notice, held.visibleAnswer());
+            assertEquals(notice, held.persistableAnswer());
+            assertFalse(held.visibleAnswer().contains(DRAFT));
+
+            TraceStore.put("finalAnswer.memorySaveAllowed", true);
+            assertFalse(boundary.projectResult(DRAFT, true).identityClarificationNotice());
+            TraceStore.put("finalAnswer.memorySaveAllowed", false);
+            RagControlRuntimeAdapter.capturePresentationInput(new RagControlRuntimeAdapter.RuntimeInput(
+                    true, 4, 1, false, false, false, true, true, true));
+            assertFalse(boundary.projectResult(DRAFT, true).identityClarificationNotice());
+            RagControlRuntimeAdapter.capturePresentationInput(input);
+            TraceStore.put("finalAnswer.releaseReason", "claim_source_binding_unresolved");
+            assertFalse(boundary.projectResult(DRAFT, true).identityClarificationNotice());
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
     void preservesTheNormalBodyForAnAllowedPlan() {
         var plan = new RagActionPlan(RagActionPlan.Action.CONTINUE, false, true, false, false,
                 "verification_accepted", List.of(), RagControlRolloutState.Mode.SHADOW, 0, false);

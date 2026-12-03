@@ -3,6 +3,7 @@ package com.example.lms.service;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.dto.AnswerExecutionTrace;
+import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.prompt.PromptBuilder;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.search.TraceStore;
@@ -58,6 +59,490 @@ class FactVerifierFollowUpRecoveryTest {
     void clear() {
         TimeBudgetContext.clear();
         TraceStore.clear();
+    }
+
+    @Test
+    void conciseCurrentEvidenceIsPassedToTheSameClaimVerifierAsLongEvidence() {
+        String answer = "The reported total is 37.";
+        String evidence = "Total: 37.";
+        for (String context : List.of(evidence, evidence + ".".repeat(69), evidence + ".".repeat(70))) {
+            ClaimVerifierService claims = mock(ClaimVerifierService.class);
+            when(claims.verifyClaims(anyString(), eq(answer), eq("answer-model")))
+                    .thenReturn(new ClaimVerifierService.VerificationResult(answer, List.of(), true, true));
+            FactStatusClassifier classifier = mock(FactStatusClassifier.class);
+            when(classifier.classify(anyString(), anyString(), eq(answer), anyString()))
+                    .thenReturn(FactVerificationStatus.PASS);
+            FactVerifierService service = verifier(consistentJudge(), classifier, claims);
+
+            var result = service.verifyDetailed("What is the total?", context, "", answer, "answer-model", false);
+
+            verify(claims).verifyClaims(context, answer, "answer-model");
+            assertEquals(answer, result.answer());
+            assertTrue(result.outcomeKnown());
+            assertTrue(result.acceptedForMemory());
+            assertFalse(result.releaseBlocked());
+        }
+    }
+
+    @Test
+    void conciseIrrelevantEvidenceReceivesNoVerificationOrMemoryCredit() {
+        String answer = "The reported total is 37.";
+        String evidence = "Weather: clear.";
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyClaims(anyString(), eq(answer), eq("answer-model")))
+                .thenReturn(new ClaimVerifierService.VerificationResult("No supported answer.", List.of(answer), true, false, true));
+        FactStatusClassifier classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), eq(answer), anyString()))
+                .thenReturn(FactVerificationStatus.INSUFFICIENT);
+        FactVerifierService service = verifier(consistentJudge(), classifier, claims);
+
+        var result = service.verifyDetailed("What is the total?", evidence, "", answer, "answer-model", false);
+
+        verify(claims).verifyClaims(evidence, answer, "answer-model");
+        assertEquals("No supported answer.", result.answer());
+        assertFalse(result.acceptedForMemory());
+        assertTrue(result.releaseBlocked());
+    }
+
+    @Test
+    void incompatibleDatesCannotBePublishedAsASupportedSubset() {
+        String first = "The project's public launch date is January 5 under the current release plan.";
+        String second = "The project's public launch date is March 5 under the current release plan.";
+        String context = "[W1] " + first + "\n[W2] " + second;
+        String draft = first + " [W1]";
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONFLICTING\"}"));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyClaims(anyString(), anyString(), anyString()))
+                .thenReturn(new ClaimVerifierService.VerificationResult(draft, List.of(), true, true));
+        FactStatusClassifier classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(FactVerificationStatus.PASS);
+        FactVerifierService service = verifier(judge, classifier, claims);
+
+        var result = service.verifyDetailed("When is the project's public launch?", context, "", draft,
+                "answer-model", false);
+        var release = ChatWorkflow.applyFinalVerificationReleaseGate(result.answer(), true, result.status(),
+                result.outcomeKnown(), result.acceptedForMemory(), false, result.releaseBlocked());
+
+        assertEquals("CONFLICTING", TraceStore.get("factVerifier.meta.status"));
+        assertEquals("rejected", result.status());
+        assertTrue(result.outcomeKnown());
+        assertFalse(result.acceptedForMemory());
+        assertFalse(release.releaseAllowed());
+        assertEquals("verification_rejected", release.reasonCode());
+        assertFalse(release.content().contains("January 5"));
+        verifyNoInteractions(classifier, claims);
+    }
+
+    private static ChatModel consistentJudge() {
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONSISTENT\"}"));
+        return judge;
+    }
+
+    @Test
+    void comparisonEntityRejectionRepairsFromTheBoundSourceAndRequiresTheFullClaimJudgment() throws Exception {
+        String sourceUrl = "https://example.org/tools/pricing";
+        var questions = List.of(
+                "Compare the per-call prices of Aurora Lookup and Boreal Index using their official price table.",
+                "공식 자료 " + sourceUrl + " 에서 Aurora Lookup과 Boreal Index의 1,000회당 도구 호출 비용을 비교하고 인용해 줘.");
+        String evidence = "Aurora Lookup costs $10. Boreal Index costs $5.";
+        String draft = "Nova Catalog costs $10, and Boreal Index costs $5.";
+        String correction = "Aurora Lookup costs $10 and Boreal Index costs $5. [W1]";
+        String fullyBound = correction + "(" + sourceUrl + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(sourceUrl, evidence));
+        var correctionJson = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(
+                Map.of("status", "CORRECTED", "content", correction));
+        for (var question : questions) {
+            assertComparisonRepair(question, evidence, draft, fullyBound, passages, correctionJson, "CONSISTENT", true);
+            assertComparisonRepair(question, evidence, draft, fullyBound, passages, correctionJson, "INSUFFICIENT", false);
+            assertComparisonRepair(question, evidence, draft, fullyBound, passages, correctionJson, "INSUFFICIENT", true);
+        }
+    }
+
+    private void assertComparisonRepair(String question, String evidence, String draft, String fullyBound,
+            Map<String, ClaimVerifierService.WebPassage> passages, String correctionJson, String metaVerdict,
+            boolean accepted) throws Exception {
+        clear();
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"" + metaVerdict + "\"}"), reply(correctionJson));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyCompleteDraft(question, fullyBound, "answer-model", passages))
+                .thenReturn(new ClaimVerifierService.VerificationResult(accepted ? fullyBound : "",
+                        accepted ? List.of() : List.of(fullyBound), true, accepted));
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+
+        var result = service.verifyExternalFact(question, evidence, "", draft, "answer-model", false, passages);
+
+        verify(claims, only()).verifyCompleteDraft(question, fullyBound, "answer-model", passages);
+        assertEquals(accepted, result.attributedRepairAccepted());
+        assertEquals(!accepted, result.releaseBlocked());
+        assertFalse(result.answer().contains("Nova Catalog"));
+        assertEquals("unsupported_entity", TraceStore.get("factVerifier.corrective.firstReason"));
+    }
+
+    @Test
+    void comparisonCorrectionKeepsKnownInsufficiencyWhenNeitherClaimCanBeReturned() throws Exception {
+        String query = "Compare Aurora Lookup and Boreal Index official prices.";
+        String evidence = "Aurora Lookup is a tool. Boreal Index is a tool.";
+        var source = new ClaimVerifierService.WebPassage("https://example.org/tools/pricing", evidence);
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"INSUFFICIENT\"}"),
+                reply("{\"status\":\"INSUFFICIENT\",\"content\":\"Insufficient evidence\"}"));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+
+        var result = service.verifyExternalFact(query, evidence, "", "Nova Catalog costs $10.", "answer-model", false,
+                Map.of("W1", source));
+
+        assertEquals("insufficient", result.status());
+        assertTrue(result.outcomeKnown());
+        assertTrue(result.releaseBlocked());
+        assertFalse(result.attributedRepairAccepted());
+        assertEquals("정보 없음", result.answer());
+        verifyNoInteractions(claims);
+    }
+
+    @Test
+    void ordinaryComparisonKeepsACitedClaimWhenTheRequestedOtherNameIsUnresolved() {
+        assertPartialComparison("INSUFFICIENT", false, true);
+    }
+
+    @Test
+    void ordinaryComparisonDoesNotReopenAConflictedClaimOrANegativeSourceBinding() {
+        assertPartialComparison("CONFLICTING", false, false);
+        TraceStore.clear();
+        assertPartialComparison("INSUFFICIENT", true, false);
+    }
+
+    @Test
+    void ordinaryComparisonRebuildsTwoVerifiedOperandsFromTheirOwnCitations() {
+        assertExactComparisonRepair("CONSISTENT", false, true);
+    }
+
+    @Test
+    void ordinaryComparisonCannotRecoverWithSwappedCitationsOrConflictingEvidence() {
+        assertExactComparisonRepair("CONSISTENT", true, false);
+        TraceStore.clear();
+        assertExactComparisonRepair("CONFLICTING", false, false);
+        TraceStore.clear();
+        assertExactComparisonRepair("MISMATCH", false, false);
+    }
+
+    @Test
+    void insufficientComparisonKeepsIndependentlyVerifiedCitations() {
+        assertInsufficientComparison("W1", "true,true", true, true);
+        TraceStore.clear();
+        assertInsufficientComparison("W1", "true,false", true, false);
+    }
+
+    @Test
+    void insufficientComparisonRejectsSwappedCitationOrUnavailableClaimJudge() {
+        assertInsufficientComparison("W2", "true,true", false, false);
+        TraceStore.clear();
+        assertInsufficientComparison("W1", "unknown", false, false);
+    }
+
+    @Test
+    void comparisonRepairReportsWhenSourceTrustVetoesRecovery() {
+        assertComparisonRepairVeto(false, "source_trust_uncertain");
+    }
+
+    @Test
+    void comparisonRepairDistinguishesSourceAnalysisFailureFromDistrust() {
+        assertComparisonRepairVeto(true, "outcome_unknown");
+    }
+
+    @Test
+    void comparisonTrustTraceDistinguishesProfileAbsenceFromAnExcludedExcerpt() {
+        assertComparisonRepairVeto(false, "source_trust_uncertain");
+        assertEquals("profile_unavailable", TraceStore.get("factVerifier.comparisonTrust"));
+        TraceStore.clear();
+
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "INSUFFICIENT", "W1", true, 1, 1);
+        assertEquals("evidence:2:2:2:2:1", TraceStore.get("factVerifier.comparisonTrust"));
+    }
+
+    @Test
+    void mixedComparisonKeepsOnlyTheExactlyCitedCleanOfficialOperand() {
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "INSUFFICIENT", "W1", true, 1, 1);
+    }
+
+    @Test
+    void mixedComparisonRejectsAnExcludedCitation() {
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "INSUFFICIENT", "W2", false, 1, 1);
+    }
+
+    @Test
+    void mixedComparisonKeepsGlobalAndScopedConflictsHeld() {
+        assertMixedComparisonSubset(false, "CONFLICTING", "CONSISTENT", "W1", false, 0, 0);
+        TraceStore.clear();
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "CONFLICTING", "W1", false, 1, 0);
+    }
+
+    @Test
+    void mixedComparisonDoesNotReachTheScopedJudgeForHighRisk() {
+        assertMixedComparisonSubset(true, "INSUFFICIENT", "CONSISTENT", "W1", false, 0, 0);
+    }
+
+    private static void assertMixedComparisonSubset(boolean highRisk, String globalMeta, String scopedMeta,
+            String claimMarker, boolean accept, int scopedCalls, int corrections) {
+        String question = (highRisk ? "투자에서 " : "테스트에서 ") + "한빛이 좋냐? 새별이 좋냐?";
+        String first = "한빛은 최대 12시간 동안 작동합니다.";
+        String second = "새별이 최대 8시간 동안 작동한다는 유출 정보가 있습니다.";
+        String firstUrl = "https://example.org/a";
+        String secondUrl = "https://example.net/b";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(firstUrl, first),
+                "W2", new ClaimVerifierService.WebPassage(secondUrl, second));
+        var source = mock(SourceAnalyzerService.class);
+        when(source.analyze(anyString(), anyString())).thenAnswer(call ->
+                ((String) call.getArgument(1)).contains("유출")
+                        ? com.example.lms.domain.enums.SourceCredibility.FAN_MADE_SPECULATION
+                        : com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        var profiles = mock(com.example.lms.service.rag.auth.DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(anyString(), eq("official"))).thenReturn(true);
+        var scoped = new java.util.concurrent.atomic.AtomicInteger();
+        var repaired = new java.util.concurrent.atomic.AtomicInteger();
+        ChatModel corrector = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("You are a meta fact-checker")) {
+                    if (prompt.contains("유출")) return reply("{\"verdict\":\"" + globalMeta + "\"}");
+                    scoped.incrementAndGet();
+                    assertTrue(prompt.contains(first));
+                    assertFalse(prompt.contains(secondUrl));
+                    return reply("{\"verdict\":\"" + scopedMeta + "\"}");
+                }
+                if (highRisk && !prompt.contains("Write one independent factual sentence")) {
+                    return reply("{\"status\":\"INSUFFICIENT\",\"content\":\"Insufficient evidence\"}");
+                }
+                repaired.incrementAndGet();
+                assertTrue(prompt.contains(firstUrl));
+                assertFalse(prompt.contains(secondUrl));
+                assertFalse(prompt.contains(UNSUPPORTED));
+                return reply("{\"status\":\"PARTIAL\",\"content\":\"" + first + " [" + claimMarker + "]\"}");
+            }
+        };
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdicts\":[true]}"));
+        var service = verifier(corrector, mock(FactStatusClassifier.class), new ClaimVerifierService(judge, null));
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", source);
+        ReflectionTestUtils.setField(service, "sourceDomainProfiles", profiles);
+
+        var result = service.verifyOrdinaryWebSubset(question,
+                "[W1] " + firstUrl + "\n" + first + "\n[W2] " + secondUrl + "\n" + second,
+                "", UNSUPPORTED, "answer-model", false, passages);
+
+        assertEquals(scopedCalls, scoped.get());
+        assertEquals(corrections, repaired.get());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(accept, result.attributedRepairAccepted());
+        assertEquals(accept, result.answer().contains(first + " [W1](" + firstUrl + ")"));
+        assertFalse(result.answer().contains(secondUrl));
+        if (accept) {
+            assertEquals("partial", result.status());
+            assertTrue(result.answer().contains("다른 대상의 비교에 필요한 사실"));
+            verify(judge, times(1)).chat(anyList());
+        } else {
+            verifyNoInteractions(judge);
+        }
+    }
+
+    private static void assertComparisonRepairVeto(boolean analysisUnavailable, String expectedReason) {
+        String question = "테스트에서 한빛이 좋냐? 새별이 좋냐?";
+        String first = "한빛은 최대 12시간 동안 작동합니다.";
+        String second = "새별은 최대 8시간 동안 작동합니다.";
+        String context = "[W1] " + first + "\n[W2] " + second;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage("https://example.org/a", first),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/b", second));
+        var analyzer = mock(SourceAnalyzerService.class);
+        if (analysisUnavailable) {
+            when(analyzer.analyze(anyString(), anyString())).thenThrow(new IllegalStateException("fixture unavailable"));
+        } else {
+            when(analyzer.analyze(anyString(), anyString())).thenReturn(
+                    com.example.lms.domain.enums.SourceCredibility.FAN_MADE_SPECULATION);
+        }
+        var model = mock(ChatModel.class);
+        when(model.chat(anyList())).thenReturn(reply("{\"verdict\":\"INSUFFICIENT\"}"));
+        var claims = mock(ClaimVerifierService.class);
+        var service = verifier(model, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", analyzer);
+
+        var result = service.verifyOrdinaryWebSubset(question, context, "", UNSUPPORTED,
+                "answer-model", false, passages);
+
+        assertEquals("both_operands_admitted", TraceStore.get("factVerifier.comparisonRecovery"));
+        assertEquals("INSUFFICIENT", TraceStore.get("factVerifier.meta.status"));
+        assertEquals(0, TraceStore.get("factVerifier.corrective.attempts"));
+        verify(model, times(1)).chat(anyList());
+        verifyNoInteractions(claims);
+        assertTrue(!result.attributedRepairAccepted() && !result.acceptedForMemory());
+        assertEquals("rejected", result.status());
+        assertEquals(expectedReason, TraceStore.get("factVerifier.corrective.stopReason"));
+        var trace = AnswerExecutionTrace.capture(TraceStore.getAll(), null, true, 20L);
+        assertEquals(expectedReason, AnswerExecutionTrace.decode(trace.encode()).facts()
+                .get("factVerifier.corrective.stopReason"));
+    }
+
+    private static void assertInsufficientComparison(String firstMarker, String verdicts,
+            boolean releaseFirst, boolean releaseSecond) {
+        String question = "테스트에서 한빛이 좋냐? 새별이 좋냐?";
+        String first = "한빛은 최대 12시간 동안 작동합니다.";
+        String second = "새별은 최대 8시간 동안 작동합니다.";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage("https://example.org/a", first),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/b", second));
+        ChatModel corrector = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("You are a meta fact-checker")) return reply("{\"verdict\":\"INSUFFICIENT\"}");
+                assertFalse(prompt.contains(UNSUPPORTED));
+                assertTrue(prompt.contains("\"status\":\"PARTIAL\""));
+                return reply("{\"status\":\"PARTIAL\",\"content\":\"" + first + " [" + firstMarker + "]\\n\\n"
+                        + second + " [W2]\"}");
+            }
+        };
+        ChatModel claimJudge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                assertTrue(prompt.contains("depends on another claim"));
+                assertFalse(prompt.contains("ALTERNATE EXCERPTS"));
+                return reply("{\"verdicts\":[" + verdicts + "]}");
+            }
+        };
+        var service = verifier(corrector, mock(FactStatusClassifier.class), new ClaimVerifierService(claimJudge, null));
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+
+        var result = service.verifyOrdinaryWebSubset(question, "[W1] " + first + "\n[W2] " + second,
+                "", UNSUPPORTED, "answer-model", false, passages);
+
+        assertEquals("INSUFFICIENT", TraceStore.get("factVerifier.meta.status"));
+        assertEquals(1, TraceStore.get("factVerifier.corrective.attempts"));
+        assertEquals(releaseFirst, result.attributedRepairAccepted());
+        assertFalse(result.acceptedForMemory());
+        assertFalse(result.answer().contains(UNSUPPORTED));
+        assertEquals(releaseFirst, result.answer().contains(first + " [W1](https://example.org/a)"));
+        assertEquals(releaseSecond, result.answer().contains(second + " [W2](https://example.net/b)"));
+        assertEquals(releaseSecond, result.answer().contains("https://example.net/b"));
+        if (releaseFirst) {
+            assertEquals("partial", result.status());
+            assertFalse(result.releaseBlocked());
+            var firstCitation = new RagEvidenceMetadata("W1", "WEB", "A", passages.get("W1").url(),
+                    null, null, null, null, null, null);
+            var secondCitation = new RagEvidenceMetadata("W2", "WEB", "B", passages.get("W2").url(),
+                    null, null, null, null, null, null);
+            var published = ChatWorkflow.retainVerifiedSubsetCitations(result.answer(), result.answer(),
+                    List.of(firstCitation, secondCitation));
+            assertEquals(releaseSecond ? List.of(firstCitation, secondCitation) : List.of(firstCitation), published);
+        } else {
+            assertEquals("rejected", result.status());
+            var release = ChatWorkflow.applyFinalVerificationReleaseGate(result.answer(), true, result.status(),
+                    result.outcomeKnown(), result.acceptedForMemory(), false, result.releaseBlocked(),
+                    result.attributedRepairAccepted());
+            assertFalse(release.releaseAllowed());
+            assertFalse(release.content().contains(first));
+            assertEquals("verification_rejected", release.reasonCode());
+            assertEquals("unknown".equals(verdicts) ? "source_recheck_judge_unknown" : "source_recheck_citation_invalid",
+                    TraceStore.get("factVerifier.corrective.stopReason"));
+        }
+    }
+
+    private static void assertExactComparisonRepair(String verdict, boolean swapCitations, boolean allowed) {
+        String question = "테스트에서 한빛이 좋냐? 새별이 좋냐?";
+        String first = "한빛은 최대 12시간 동안 작동합니다.";
+        String second = "새별은 최대 8시간 동안 작동합니다.";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage("https://example.org/a", first),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/b", second));
+        String firstMarker = swapCitations ? "W2" : "W1";
+        String secondMarker = swapCitations ? "W1" : "W2";
+        String firstLine = first + " [" + firstMarker + "]";
+        String secondLine = second + " [" + secondMarker + "]";
+        String exact = firstLine + "(" + passages.get(firstMarker).url() + ")\n\n"
+                + secondLine + "(" + passages.get(secondMarker).url() + ")";
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("You are a meta fact-checker")) {
+                    return reply("{\"verdict\":\"" + verdict + "\"}");
+                }
+                assertFalse(prompt.contains(UNSUPPORTED));
+                return reply("{\"status\":\"CORRECTED\",\"content\":\"" + firstLine + "\\n\\n" + secondLine + "\"}");
+            }
+        };
+        var claims = mock(ClaimVerifierService.class);
+        when(claims.verifyCompleteDraft(eq(question), eq(exact), eq("answer-model"), eq(passages)))
+                .thenReturn(new ClaimVerifierService.VerificationResult(exact, List.of(), true, true));
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        var result = service.verifyOrdinaryWebSubset(question, "[W1] " + first + "\n[W2] " + second,
+                "", UNSUPPORTED, "answer-model", false, passages);
+        var release = ChatWorkflow.applyFinalVerificationReleaseGate(result.answer(), true, result.status(),
+                result.outcomeKnown(), result.acceptedForMemory(), false, result.releaseBlocked(),
+                result.attributedRepairAccepted());
+
+        assertEquals(verdict, TraceStore.get("factVerifier.meta.status"));
+        assertEquals(allowed, result.attributedRepairAccepted());
+        assertFalse(result.acceptedForMemory());
+        if (allowed) {
+            assertEquals(exact, result.answer());
+            assertEquals("partial", result.status());
+            assertFalse(result.releaseBlocked());
+            var firstCitation = new RagEvidenceMetadata("W1", "WEB", "A", passages.get("W1").url(),
+                    null, null, null, null, null, null);
+            var secondCitation = new RagEvidenceMetadata("W2", "WEB", "B", passages.get("W2").url(),
+                    null, null, null, null, null, null);
+            var unusedCitation = new RagEvidenceMetadata("W3", "WEB", "C", "https://example.org/unused",
+                    null, null, null, null, null, null);
+            assertEquals(List.of(firstCitation, secondCitation), ChatWorkflow.retainVerifiedSubsetCitations(exact,
+                    result.answer(), List.of(firstCitation, secondCitation, unusedCitation)));
+        } else {
+            assertFalse(result.answer().contains(first));
+            assertFalse(release.releaseAllowed());
+            assertEquals("verification_rejected", release.reasonCode());
+            assertFalse(release.content().contains(UNSUPPORTED));
+            assertFalse(release.content().contains("https://"));
+        }
+        if ("CONFLICTING".equals(verdict) || "MISMATCH".equals(verdict)) verifyNoInteractions(claims);
+    }
+
+    private static void assertPartialComparison(String metaStatus, boolean rejectCitation, boolean expectedRelease) {
+        String question = "테스트에서 한빛이 좋냐? 새별이 좋냐?";
+        String evidence = "한빛은 최대 12시간 동안 작동합니다.";
+        String url = "https://example.org/reference";
+        String supported = evidence + " [W1](" + url + ")";
+        String uncertainty = "새별은 정확한 이름을 확인하지 못했습니다.";
+        String draft = supported + "\n\n" + uncertainty;
+        var sources = Map.of("W1", new ClaimVerifierService.WebPassage(url, evidence));
+        ChatModel judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply(metaStatus));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyOrdinaryAttributedSubset(eq(question), eq(draft), eq("answer-model"), eq(sources)))
+                .thenReturn(new ClaimVerifierService.VerificationResult(supported,
+                        List.of(uncertainty), true, false, rejectCitation, !rejectCitation));
+        FactVerifierService service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        ReflectionTestUtils.setField(service, "entityExtractor", (NamedEntityExtractor) ignored -> List.of());
+
+        var result = service.verifyOrdinaryWebSubset(question, "[W1] " + evidence, "", draft,
+                "answer-model", false, sources);
+        assertEquals(metaStatus, TraceStore.get("factVerifier.meta.status"));
+        assertFalse(result.acceptedForMemory());
+        assertEquals(expectedRelease, result.attributedRepairAccepted());
+        if (expectedRelease) {
+            assertEquals("partial", result.status());
+            assertTrue(result.outcomeKnown());
+            assertFalse(result.releaseBlocked());
+            assertTrue(result.answer().startsWith(supported));
+            assertTrue(result.answer().contains("다른 비교 대상은 확보한 근거에서 식별되지 않았습니다"));
+            assertFalse(result.answer().contains(uncertainty));
+        } else {
+            assertFalse(result.answer().contains(supported));
+        }
+        if ("CONFLICTING".equals(metaStatus)) verifyNoInteractions(claims);
     }
 
     @Test
@@ -443,6 +928,36 @@ class FactVerifierFollowUpRecoveryTest {
     }
 
     @Test
+    void correctsTheNameTheEntityValidatorRejected() {
+        String rejectedHeading = "REJECTED CLAIMS OR UNSUPPORTED NAMES:";
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                int findings = prompt.indexOf(rejectedHeading);
+                if (findings < 0) return reply("{\"verdict\":\"CONSISTENT\"}");
+                var names = prompt.substring(findings + rejectedHeading.length()).strip().lines().toList();
+                return reply(names.equals(List.of("Snapdragon 888", "Snapdragon")) ? SUPPORTED : UNSUPPORTED);
+            }
+        };
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyClaims(anyString(), eq(SUPPORTED), eq("answer-model")))
+                .thenReturn(new ClaimVerifierService.VerificationResult(SUPPORTED, List.of(), true, true));
+        FactStatusClassifier classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), eq(SUPPORTED), eq("answer-model")))
+                .thenReturn(FactVerificationStatus.PASS);
+        FactVerifierService service = verifier(judge, classifier, claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        ReflectionTestUtils.setField(service, "entityExtractor", (NamedEntityExtractor) text ->
+                UNSUPPORTED.equals(text) ? List.of("device") : List.of());
+
+        var result = service.verifyDetailed(QUESTION, CONTEXT, "", UNSUPPORTED, "answer-model", false);
+
+        assertEquals(SUPPORTED, result.answer());
+        assertEquals("unsupported_entity", TraceStore.get("factVerifier.corrective.firstReason"));
+        verify(claims).verifyClaims(anyString(), eq(SUPPORTED), eq("answer-model"));
+    }
+
+    @Test
     void responsiveBlankHealStillBlocksUnsupportedFirstTurnDraft() {
         // Contract twin of missingCorrectionNeverRestoresAnUnsupportedDraft:
         // a blank reply from a reachable judge is an "unrepairable" verdict,
@@ -714,23 +1229,79 @@ class FactVerifierFollowUpRecoveryTest {
 
     private static void assertMixedOfficialRecovery(boolean secondPageSpeculates, boolean allowFetch,
             boolean duplicateDocument, boolean communityLocator, boolean accepted) {
+        assertMixedOfficialRecovery(secondPageSpeculates, allowFetch, duplicateDocument,
+                communityLocator, accepted, "INSUFFICIENT");
+    }
+
+    @Test
+    void snippetMismatchCanRecoverThroughTwoVerifiedOfficialDocuments() {
+        assertMixedOfficialRecovery(false, true, false, false, true, "MISMATCH");
+    }
+
+    @Test
+    void bindsTwoOfficialMarkersToTheSameSupportedSentence() {
+        assertMixedOfficialRecovery(false, true, false, false, true, "MISMATCH", " [W1] [W2]");
+        assertMixedOfficialRecovery(false, true, false, false, true, "INSUFFICIENT", " [W1] [W2]");
+    }
+
+    @Test
+    void keepsTheTwoDocumentFloorAndRejectsUnknownOfficialMarkers() {
+        assertMixedOfficialRecovery(false, true, false, false, false, "MISMATCH", " [W1]");
+        assertMixedOfficialRecovery(false, true, false, false, false, "MISMATCH", " [W1] [W1]");
+        assertMixedOfficialRecovery(false, true, false, false, false, "MISMATCH", " [W1] [W99]");
+    }
+
+    @Test
+    void snippetMismatchStillRejectsWithoutAnIndependentOfficialPair() {
+        assertMixedOfficialRecovery(false, true, true, false, false, "MISMATCH");
+        assertMixedOfficialRecovery(false, true, false, true, false, "MISMATCH");
+        assertMixedOfficialRecovery(false, false, false, false, false, "MISMATCH");
+    }
+
+    @Test
+    void snippetMismatchStillRejectsWhenAnOfficialPageDoesNotSupportTheClaim() {
+        assertMixedOfficialRecovery(true, true, false, false, false, "MISMATCH");
+    }
+
+    private static void assertMixedOfficialRecovery(boolean secondPageSpeculates, boolean allowFetch,
+            boolean duplicateDocument, boolean communityLocator, boolean accepted, String metaVerdict) {
+        assertMixedOfficialRecovery(secondPageSpeculates, allowFetch, duplicateDocument, communityLocator,
+                accepted, metaVerdict, null);
+    }
+
+    private static void assertMixedOfficialRecovery(boolean secondPageSpeculates, boolean allowFetch,
+            boolean duplicateDocument, boolean communityLocator, boolean accepted, String metaVerdict,
+            String markerSuffix) {
         String first = "https://www.nasa.gov/example/records";
         String second = duplicateDocument ? first + "#second" : communityLocator
                 ? "https://community.openai.com/t/example/123" : "https://www.noaa.gov/example/inspection";
         String rumor = "https://www.reddit.com/r/example/comments/123/";
         String speculation = "An unconfirmed leak assigns identifier TEST-99.";
-        String draft = SUPPORTED + " [W1](" + first + ")\n\n"
-                + "The independent inspection confirms color teal. [W2](" + second + ")";
+        String secondFact = markerSuffix == null ? "The independent inspection confirms color teal." : SUPPORTED;
+        String draft = SUPPORTED + " [W1](" + first + ")"
+                + (markerSuffix == null ? "\n\n" + secondFact : "") + " [W2](" + second + ")";
+        String initialDraft = markerSuffix == null ? draft : SUPPORTED;
         String context = CONTEXT + "\n" + first + "\n" + second + "\n[W3] " + speculation + " " + rumor;
 
         var claims = mock(ClaimVerifierService.class);
-        when(claims.verifyClaims(anyString(), eq(draft), eq("answer-model")))
-                .thenReturn(new ClaimVerifierService.VerificationResult(draft, List.of(), true, true));
+        when(claims.verifyClaims(anyString(), eq(initialDraft), eq("answer-model")))
+                .thenReturn(new ClaimVerifierService.VerificationResult(initialDraft, List.of(), true, true));
         when(claims.verifyCompleteDraft(eq(QUESTION), eq(draft), eq("answer-model"), anyMap()))
                 .thenReturn(new ClaimVerifierService.VerificationResult(draft, List.of(), true, true));
+        String corrected = new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(
+                Map.of("status", "CORRECTED", "content", markerSuffix == null ? draft : SUPPORTED + markerSuffix)).toString();
         var judge = new ChatModel() {
             @Override public ChatResponse chat(List<ChatMessage> messages) {
-                return reply("{\"verdict\":\"INSUFFICIENT\"}");
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (("MISMATCH".equals(metaVerdict) || markerSuffix != null)
+                        && prompt.contains("Cover each requested fact.")) {
+                    if (markerSuffix != null) {
+                        assertTrue(prompt.contains("Cite both distinct documents"));
+                        assertTrue(prompt.contains("A single sentence may end with both markers"));
+                    }
+                    return reply(corrected);
+                }
+                return reply("{\"verdict\":\"" + metaVerdict + "\"}");
             }
         };
         var service = verifier(judge, mock(FactStatusClassifier.class), claims);
@@ -751,9 +1322,9 @@ class FactVerifierFollowUpRecoveryTest {
                 new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(SUPPORTED, false));
         when(scraper.fetchEvidencePage(second, 1_000, false)).thenReturn(
                 new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(
-                        secondPageSpeculates ? speculation : "The independent inspection confirms color teal.", false));
+                        secondPageSpeculates ? speculation : secondFact, false));
 
-        var result = service.verifyDetailed(QUESTION, context, "", draft, "answer-model", false, Map.of(
+        var result = service.verifyDetailed(QUESTION, context, "", initialDraft, "answer-model", false, Map.of(
                 "W1", new ClaimVerifierService.WebPassage(first, SUPPORTED),
                 "W2", new ClaimVerifierService.WebPassage(second, "An independent inspection confirms color teal."),
                 "W3", new ClaimVerifierService.WebPassage(rumor, speculation)), allowFetch, true);
@@ -784,6 +1355,10 @@ class FactVerifierFollowUpRecoveryTest {
             verifyNoInteractions(scraper);
         } else {
             verify(claims, never()).verifyCompleteDraft(anyString(), anyString(), anyString(), anyMap());
+            if ("MISMATCH".equals(metaVerdict)) {
+                assertEquals("rejected", result.status());
+                assertEquals("정보 없음", result.answer());
+            }
         }
     }
 

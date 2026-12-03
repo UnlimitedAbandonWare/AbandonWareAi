@@ -69,6 +69,18 @@ public final class QueryIntentSignals {
     private static final Pattern COMPARATIVE_CHOICE = Pattern.compile(
             "(?iu)" + START + "(?:" + PREDICATE + "|추천[\\p{L}]*|선택[\\p{L}]*|골라[\\p{L}]*|"
                     + "더|최고|better|best|worse|stronger|faster|cheaper|prefer|choose)" + END);
+    private static final String COMPARATIVE_PRIORITY_ACTION =
+            "부터|먼저|키(?:우|울|워)[\\p{L}]*|육성[\\p{L}]*|강화[\\p{L}]*|뽑[\\p{L}]*|"
+                    + "레벨[\\p{L}]*|구매[\\p{L}]*|살까|사야|추천[\\p{L}]*|선택[\\p{L}]*|골라[\\p{L}]*|고르[\\p{L}]*";
+    private static final Pattern COMPARATIVE_RECOMMENDATION = Pattern.compile(
+            "(?iu)(?:(?<![\\p{L}\\p{N}_])중(?:에서|에)?\\h+(?:누구|누가|누구를|누굴|뭐가|뭐|무엇이|무엇|어느|어떤)"
+                    + "[^,.!?]{0,40}(?:" + COMPARATIVE_PRIORITY_ACTION + ")"
+                    + "|\\b(?:which|what|who)\\b[^,.!?]{0,60}"
+                    + "\\b(?:first|pick|choose|recommend|level|raise|pull|buy|upgrade)\\b)");
+    private static final Pattern COMPARATIVE_RECOMMENDATION_TAIL = Pattern.compile(
+            "(?iu)(?:\\h*(?:누구|누가|누구를|누굴|뭐가|뭐|무엇이|무엇|어느|어떤)[^,.!?]{0,40}"
+                    + "(?:" + COMPARATIVE_PRIORITY_ACTION + ")"
+                    + "|\\b(?:first|pick|choose|recommend|level|raise|pull|buy|upgrade)\\b)");
     private static final Pattern COMPLETE_CHOICE_PREDICATE = Pattern.compile("(?:" + DEGREE + ")?" + PREDICATE);
     private static final Pattern ALTERNATIVES = Pattern.compile(
             START + "(?:(?:둘|두\\h*(?:개|가지|제품|모델|캐릭터))\\h*중(?:에서)?|두\\h*쪽|양쪽)" + END);
@@ -78,6 +90,16 @@ public final class QueryIntentSignals {
     private static final Pattern REQUEST_HEAD = Pattern.compile(
             "(?iu)^(?:(?:please\\h+)?compare|(?:what(?:['’]s|\\h+is)\\h+)?(?:the\\h+)?(?:difference|comparison)"
                     + "\\h+(?:between|of)|between)\\h+");
+    private static final String WEB_SEARCH_FACET =
+            "(?:(?:현재|최신|standard|preview)\\h+){0,2}웹\\h+검색";
+    private static final Pattern TRAILING_WEB_SEARCH_FACET = Pattern.compile("(?iu)의\\h+" + WEB_SEARCH_FACET + "$");
+    private static final Pattern GROUPED_PRICE_UNIT = Pattern.compile("[0-9]{1,3}(?:,[0-9]{3})+");
+    private static final Pattern KO_WEB_SEARCH_PRICE_PAIR = Pattern.compile(
+            "(?iu)^(?<left>" + NAME + "?)(?:의\\h+" + WEB_SEARCH_FACET + ")?(?:와|과)\\h+"
+                    + "(?<right>" + NAME + "?)(?:의)?\\h+" + WEB_SEARCH_FACET
+                    + "(?:은|는|이|가)?\\h+(?:각각\\h+[^.!?]{0,38}?얼마[\\p{L}]*"
+                    + "|(?:공식\\h+)?(?:가격|비용)(?:은|는|을|를)?\\h+비교(?:해|하)[\\p{L}]*"
+                    + "(?:\\h+(?:줘|주세요))?)" + END);
     private static final Pattern AXIS_TAIL = Pattern.compile(
             "(?iu)(?:\\h+(?:" + AXIS_TERMS + ")" + PARTICLE + "?)+$");
     private static final String DOMAIN_SUFFIX = "(?:에서의|에서는|에서)";
@@ -198,6 +220,52 @@ public final class QueryIntentSignals {
                     + "\\b(?:population|founded|manufacturer|specifications?|capacity|battery|weighs?)\\b)");
     private static final Pattern NAMED_COMPARISON_OPERAND = Pattern.compile(
             "(?:\\p{Lu}[\\p{Ll}]+\\p{Lu}\\p{L}*|[A-Z]{2,}|\\p{L}\\p{N}|\\p{N}\\p{L})");
+    private static final Pattern LOCAL_COMPARISON_DOMAIN = Pattern.compile(
+            "(?iu)^(?:이|그|저|내|우리|저희|아까|방금|이전|앞서|해당|사내|내부|비공개|로컬|세션|대화|파일|첨부|"
+                    + "local|this|my|our|internal|private|session|conversation|file|attachment)(?:\\h|$)");
+    private static final Pattern LOCAL_COMPARISON_CONTEXT = Pattern.compile(
+            "(?iu)(?:\\b(?:(?:in|from|within)\\h+(?:this|my|our|the)|(?:this|my|our))\\h+"
+                    + "(?:file|attachment|project|repo(?:sitory)?|workspace|codebase|session|conversation|chat|document)\\b"
+                    + "|\\b(?:internal|private|local)\\h+"
+                    + "(?:file|attachment|project|repo(?:sitory)?|workspace|codebase|session|conversation|chat|document|data)\\b"
+                    + "|(?:이|그|저|내|우리|저희|해당|사내|내부|비공개)\\h*"
+                    + "(?:파일|프로젝트|저장소|워크스페이스|코드베이스|세션|대화|문서|첨부)(?:에서|의)?)");
+    private static final Pattern TRANSFORM_COMPARISON_CONTEXT = Pattern.compile(
+            "(?iu)(?:\\b(?:translate|translation|rewrite|proofread|summari[sz]e|spelling|grammar)\\b"
+                    + "|\\bcorrect(?:ing)?\\h+(?:this|that|the|these|my|following)\\b"
+                    + "|(?:번역(?!가)|교정|맞춤법|철자|문법|고쳐\\s*쓰|재작성|요약))");
+    private static final Pattern INLINE_MATH_COMPARISON = Pattern.compile(
+            "(?u)(?:\\b[A-Za-z][A-Za-z0-9_]{0,15}\\s*(?::=|=)\\s*[+-]?\\d"
+                    + "|\\d(?:\\.\\d+)?\\s*(?:\\+|\\*|/|\\^|×|÷|−)\\s*\\d(?:\\.\\d+)?"
+                    + "|\\b(?:x|y|z|n)\\s*\\^\\s*\\d)");
+    private static final Pattern INLINE_TABLE_COMPARISON = Pattern.compile(
+            "(?u)(?:\\|[^\\r\\n]*\\||\\t[^\\r\\n]*\\t)");
+    private static final Pattern SUBJECTIVE_COMPARISON = Pattern.compile(
+            "(?iu)(?:나는|내가|저는|나한테는|너는|네가|취향|개인적으로|좋아해|선호해|맛있|맛이|예쁘|멋있|재밌|재미있|"
+                    + "\\bi\\h+prefer\\b|\\bmy\\h+preference\\b|\\btastier\\b|\\bprettier\\b)");
+
+    private static final Set<String> COREFERENCE_COMPARISON_TOKENS = Set.of(
+            "전자", "후자", "그거", "저거", "이거", "그것", "저것", "이것", "것", "거", "둘", "하나",
+            "the", "a", "an", "it", "this", "that", "those", "these", "one", "former", "latter");
+    private static final Set<String> GENERIC_COMPARISON_TOKENS = Set.of(
+            "전자", "후자", "그거", "저거", "이거", "그것", "저것", "이것", "것", "거", "둘", "하나",
+            "모델", "제품", "기기", "대상", "항목", "정보", "장치", "버전", "이름", "자료",
+            "표", "표의", "행", "열", "값", "수치", "변수", "나", "너", "저", "우리",
+            "무기", "캐릭터", "아이템", "카드", "영웅", "커피",
+            "재귀", "반복", "함수", "배열", "포인터", "클래스", "객체", "알고리즘", "정렬", "해시",
+            "스택", "큐", "트리", "그래프", "미분", "적분", "확률", "행렬", "사과", "바나나", "사전", "책",
+            "the", "a", "an", "it", "this", "that", "those", "these", "one", "former", "latter",
+            "model", "product", "device", "item", "version", "name", "data", "table", "row", "column",
+            "value", "number", "thing", "option", "character", "weapon", "coffee", "tea", "foo", "bar", "baz",
+            "recursion", "iteration", "function", "variable", "array", "pointer", "class", "object",
+            "algorithm", "sort", "sorting", "hash", "stack", "queue", "tree", "graph", "derivative",
+            "integral", "probability", "matrix", "apple", "banana", "book");
+    private static final Set<String> FOUNDATIONAL_COMPARISON_TOKENS = Set.of(
+            "재귀", "반복", "함수", "배열", "포인터", "클래스", "객체", "알고리즘", "정렬", "해시",
+            "스택", "큐", "트리", "그래프", "미분", "적분", "확률", "행렬",
+            "recursion", "iteration", "function", "variable", "array", "pointer", "class", "object",
+            "algorithm", "sort", "sorting", "hash", "stack", "queue", "tree", "graph", "derivative",
+            "integral", "probability", "matrix");
 
     private static final Set<String> NEGATION_LITERALS = Set.of(
             "without", "not", "제외하고", "제외", "말고", "아니라", "못", "안");
@@ -226,7 +294,8 @@ public final class QueryIntentSignals {
         boolean comparisonNegated = COMPARISON_NEGATION.matcher(comparisonText).find();
         String active = comparisonNegated ? affirmativeComparisonText(scope.body()) : scope.body().strip();
         List<String> operands = findPair(active);
-        boolean comparison = !operands.isEmpty() || followsChoice(active);
+        boolean comparativeRecommendation = COMPARATIVE_RECOMMENDATION.matcher(active).find();
+        boolean comparison = !operands.isEmpty() || followsChoice(active) || comparativeRecommendation;
         boolean comparisonCue = comparison || REQUEST.matcher(active).find()
                 || (CHOICE.matcher(active).find() && COMPARATIVE_CHOICE.matcher(active).find());
         boolean comparisonOnly = comparison && comparisonConsumesActiveBody(active, operands);
@@ -390,6 +459,12 @@ public final class QueryIntentSignals {
     private static List<String> findPair(String text) {
         String sentences = VERSUS_DOT.matcher(text).replaceAll("vs");
         for (String clause : SENTENCE_SEPARATORS.split(sentences)) {
+            Matcher prices = KO_WEB_SEARCH_PRICE_PAIR.matcher(clause.strip());
+            if (prices.find()) {
+                String left = TRAILING_WEB_SEARCH_FACET.matcher(prices.group("left")).replaceFirst("");
+                List<String> matched = pair(left, entityStem(prices.group("right")));
+                if (!matched.isEmpty()) return matched;
+            }
             List<String> pair = explicitPair(clause.strip());
             if (!pair.isEmpty()) {
                 return pair;
@@ -665,7 +740,8 @@ public final class QueryIntentSignals {
     private static boolean hasComparativeChoiceTail(String text, int start) {
         Matcher separator = SENTENCE_SEPARATORS.matcher(text).region(start, text.length());
         int end = separator.find() ? separator.start() : text.length();
-        return COMPARATIVE_CHOICE.matcher(text).region(start, end).find();
+        return COMPARATIVE_CHOICE.matcher(text).region(start, end).find()
+                || COMPARATIVE_RECOMMENDATION_TAIL.matcher(text).region(start, end).find();
     }
 
     private static boolean isCompound(String visible, String active) {
@@ -713,6 +789,223 @@ public final class QueryIntentSignals {
         return Pattern.compile("(?iu)" + START + "(" + words + ")" + PARTICLE + "?" + END);
     }
 
+    private static boolean hasPublicComparisonDomain(String domain) {
+        return domain != null && !domain.isBlank() && !isLocalComparisonDomain(domain);
+    }
+
+    private static boolean isLocalComparisonDomain(String domain) {
+        return domain != null && LOCAL_COMPARISON_DOMAIN.matcher(domain.strip()).find();
+    }
+
+    private static boolean hasLocalComparisonContext(String domain, String raw) {
+        return isLocalComparisonDomain(domain)
+                || raw != null && LOCAL_COMPARISON_CONTEXT.matcher(raw).find();
+    }
+
+    private static boolean hasInlineLiteralData(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        if (INLINE_MATH_COMPARISON.matcher(raw).find() || INLINE_TABLE_COMPARISON.matcher(raw).find()) {
+            return true;
+        }
+        for (String line : raw.split("\\R")) {
+            String[] cells = line.split(",");
+            if (cells.length < 3) {
+                continue;
+            }
+            int numeric = 0;
+            int textual = 0;
+            for (String cell : cells) {
+                String value = cell.strip();
+                if (value.matches("[+-]?\\p{Nd}+(?:\\.\\p{Nd}+)?")) {
+                    numeric++;
+                } else if (!value.isEmpty()) {
+                    textual++;
+                }
+            }
+            if (numeric > 0 && textual > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasOnlyCoreferenceOperands(List<String> entities) {
+        return !entities.isEmpty() && entities.stream().allMatch(QueryIntentSignals::isCoreferenceComparisonOperand);
+    }
+
+    private static boolean isCoreferenceComparisonOperand(String operand) {
+        if (operand == null || operand.isBlank()) {
+            return true;
+        }
+        for (String token : operand.strip().split("\\h+")) {
+            String normalized = normalizedOperandToken(token);
+            if (!normalized.isEmpty() && !isCoreferenceOperandToken(normalized)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isCoreferenceOperandToken(String token) {
+        String lower = token.toLowerCase(Locale.ROOT);
+        return COREFERENCE_COMPARISON_TOKENS.contains(lower)
+                || token.matches("[+-]?\\p{Nd}+(?:\\.\\p{Nd}+)?")
+                || isSingleLatinLetter(token);
+    }
+
+    private static boolean hasOnlyGenericOperands(List<String> entities) {
+        return !entities.isEmpty() && entities.stream().allMatch(QueryIntentSignals::isGenericComparisonOperand);
+    }
+
+    private static boolean isGenericComparisonOperand(String operand) {
+        if (operand == null || operand.isBlank()) {
+            return true;
+        }
+        for (String token : operand.strip().split("\\h+")) {
+            String normalized = normalizedOperandToken(token);
+            if (!normalized.isEmpty() && !isGenericOperandToken(normalized)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isGenericOperandToken(String token) {
+        String lower = token.toLowerCase(Locale.ROOT);
+        return GENERIC_COMPARISON_TOKENS.contains(lower)
+                || token.matches("[+-]?\\p{Nd}+(?:\\.\\p{Nd}+)?")
+                || isSingleLatinLetter(token);
+    }
+
+    private static boolean isSingleLatinLetter(String token) {
+        return token.length() == 1
+                && Character.UnicodeScript.of(token.codePointAt(0)) == Character.UnicodeScript.LATIN;
+    }
+
+    private static String normalizedOperandToken(String token) {
+        String value = token == null ? "" : token.strip();
+        if (value.length() > 1) {
+            value = entityStem(value);
+        }
+        int start = 0;
+        int end = value.length();
+        while (start < end && !isOperandTokenChar(value.charAt(start))) {
+            start++;
+        }
+        while (end > start && !isOperandTokenChar(value.charAt(end - 1))) {
+            end--;
+        }
+        return value.substring(start, end);
+    }
+
+    private static boolean isOperandTokenChar(char ch) {
+        return Character.isLetterOrDigit(ch) || ch == '+' || ch == '#' || ch == '_' || ch == '·';
+    }
+
+    private static boolean hasConcreteNamedOperands(List<String> entities) {
+        return entities.stream().anyMatch(operand ->
+                !isGenericComparisonOperand(operand) && hasNamedOperandShape(operand));
+    }
+
+    private static boolean hasNamedOperandShape(String operand) {
+        for (String token : operand.strip().split("\\h+")) {
+            String normalized = normalizedOperandToken(token);
+            if (normalized.isEmpty() || isGenericOperandToken(normalized)) {
+                continue;
+            }
+            if (isNonGenericHangulToken(normalized) || isProperLatinToken(normalized)
+                    || hasAlphanumericModelShape(normalized)
+                    || NAMED_COMPARISON_OPERAND.matcher(normalized).matches()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isNonGenericHangulToken(String token) {
+        if (token.length() < 2 || isGenericOperandToken(token)) {
+            return false;
+        }
+        for (int i = 0; i < token.length();) {
+            int cp = token.codePointAt(i);
+            if (!Character.isLetter(cp) || Character.UnicodeScript.of(cp) != Character.UnicodeScript.HANGUL) {
+                return false;
+            }
+            i += Character.charCount(cp);
+        }
+        return true;
+    }
+
+    private static boolean isProperLatinToken(String token) {
+        if (token.length() < 2 || isGenericOperandToken(token)) {
+            return false;
+        }
+        boolean latin = false;
+        boolean upper = false;
+        boolean lower = false;
+        boolean firstUpper = false;
+        boolean laterUpper = false;
+        int letters = 0;
+        for (int i = 0; i < token.length();) {
+            int cp = token.codePointAt(i);
+            if (Character.isLetter(cp)) {
+                if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.LATIN) {
+                    latin = true;
+                }
+                boolean uppercase = Character.isUpperCase(cp);
+                upper |= uppercase;
+                lower |= Character.isLowerCase(cp);
+                if (letters == 0) {
+                    firstUpper = uppercase;
+                } else if (uppercase) {
+                    laterUpper = true;
+                }
+                letters++;
+            }
+            i += Character.charCount(cp);
+        }
+        return latin && ((firstUpper && lower) || laterUpper || (upper && !lower && letters >= 2));
+    }
+
+    private static boolean hasAlphanumericModelShape(String token) {
+        if (token.length() < 2 || isGenericOperandToken(token)) {
+            return false;
+        }
+        boolean letter = false;
+        boolean digit = false;
+        for (int i = 0; i < token.length();) {
+            int cp = token.codePointAt(i);
+            if (Character.isLetter(cp)) {
+                letter = true;
+            } else if (Character.isDigit(cp)) {
+                digit = true;
+            } else if ("+#_·-.".indexOf(cp) < 0) {
+                return false;
+            }
+            i += Character.charCount(cp);
+        }
+        return letter && digit;
+    }
+
+    private static boolean isFoundationalComparison(List<String> entities) {
+        if (entities.size() < 2) {
+            return false;
+        }
+        for (String operand : entities) {
+            boolean foundational = false;
+            for (String token : operand.strip().split("\\h+")) {
+                String normalized = normalizedOperandToken(token).toLowerCase(Locale.ROOT);
+                foundational |= FOUNDATIONAL_COMPARISON_TOKENS.contains(normalized);
+            }
+            if (!foundational) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private record Scope(String domain, String qualifier, String body, boolean hypothetical) {
     }
 
@@ -753,8 +1046,37 @@ public final class QueryIntentSignals {
         }
 
         public boolean hasExternalComparisonCue() {
-            return comparisonCue && (hasFactualLookupCue() || hasRecencyCue || hasTimeSensitiveFactCue()
-                    || entities.stream().anyMatch(operand -> NAMED_COMPARISON_OPERAND.matcher(operand).find()));
+            if (!comparisonCue || hypotheticalOrQuoted || hasSpecialInput && !hasGroupedPriceUnitOnly()) {
+                return false;
+            }
+            String cue = cueText();
+            String raw = rawQuery == null ? cue : rawQuery;
+            boolean recommendation = COMPARATIVE_RECOMMENDATION.matcher(cue).find();
+            boolean publicDomain = hasPublicComparisonDomain(domain);
+            if (hasLocalComparisonContext(domain, raw) || TRANSFORM_COMPARISON_CONTEXT.matcher(raw).find()
+                    || hasInlineLiteralData(raw) || hasOnlyCoreferenceOperands(entities)
+                    || (!publicDomain && hasOnlyGenericOperands(entities))) {
+                return false;
+            }
+            if (isFoundationalComparison(entities) && !hasRecencyCue && !hasTimeSensitiveFactCue()) {
+                return false;
+            }
+            if (entities.isEmpty() && hasCoreference && !recommendation && !publicDomain) {
+                return false;
+            }
+            boolean factual = hasFactualLookupCue() || hasRecencyCue || hasTimeSensitiveFactCue();
+            boolean objective = factual || publicDomain || !comparisonAxes.isEmpty();
+            if (SUBJECTIVE_COMPARISON.matcher(cue).find() && !objective && !recommendation) {
+                return false;
+            }
+            return factual || publicDomain || hasConcreteNamedOperands(entities) || recommendation;
+        }
+
+        private boolean hasGroupedPriceUnitOnly() {
+            var normalized = KoreanQueryNormalizer.normalize(rawQuery);
+            var spans = normalized.protectedSpans().values();
+            return !spans.isEmpty() && spans.stream().allMatch(value -> GROUPED_PRICE_UNIT.matcher(value).matches())
+                    && KO_WEB_SEARCH_PRICE_PAIR.matcher(cueVisibleText(normalized).strip()).find();
         }
 
         /** Whether an attributed passage mentions the attribute asked for in a prior-entity turn. */

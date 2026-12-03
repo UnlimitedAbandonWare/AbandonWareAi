@@ -46,6 +46,13 @@ class ResolveAndEnvTests(unittest.TestCase):
         self.assertEqual(mod.resolve_git_exe("C:/custom/git.exe"), "C:/custom/git.exe")
         self.assertEqual(mod.resolve_git_exe(Path("C:/custom/git.exe")), os.fspath(Path("C:/custom/git.exe")))
 
+    def test_resolve_git_exe_invalid_explicit_is_preserved_without_fallback(self):
+        with mock.patch.object(mod.Path, "is_file", return_value=False), mock.patch.object(
+            mod.shutil, "which", return_value="C:/fallback/git.exe"
+        ) as which:
+            self.assertEqual(mod.resolve_git_exe("C:/missing/git.exe"), "C:/missing/git.exe")
+            which.assert_not_called()
+
     def test_resolve_git_exe_windows_preferred_fallback(self):
         with mock.patch.object(mod.Path, "is_file", autospec=True) as is_file, mock.patch.object(
             mod.shutil, "which", return_value="C:/fallback/git.exe"

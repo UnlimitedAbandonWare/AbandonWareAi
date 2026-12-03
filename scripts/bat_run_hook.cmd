@@ -22,13 +22,26 @@ if /i "%~1"=="begin" goto :hook_begin
 goto :hook_end
 
 :hook_begin
-set "AWX_BATRUN_BAT=%~2"
+set "AWX_BATRUN_BAT=%~nx2"
+setlocal DisableDelayedExpansion
 set "AWX_BATRUN_ARGS="
+set "AWX_HOOK_ARG_INDEX=0"
 :hook_begin_args
-if "%~3"=="" goto :hook_begin_go
-set "AWX_BATRUN_ARGS=%AWX_BATRUN_ARGS% %~3"
+set "AWX_HOOK_ARG=%~3"
+if not defined AWX_HOOK_ARG goto :hook_begin_args_done
+set /a AWX_HOOK_ARG_INDEX+=1 >nul
+setlocal EnableDelayedExpansion
+rem Only log fixed switch names and the positions of omitted argument values.
+set "AWX_HOOK_ARG_LABEL=arg!AWX_HOOK_ARG_INDEX!=[REDACTED]"
+for %%f in (-Paths -FromPending -Owner -Reason -DryRun -NoSmoke -Json -Port -Headless -NoGpu) do (
+  if /i "!AWX_HOOK_ARG!"=="%%f" set "AWX_HOOK_ARG_LABEL=%%f"
+)
+endlocal & set "AWX_BATRUN_ARGS=%AWX_BATRUN_ARGS% %AWX_HOOK_ARG_LABEL%"
+if "%AWX_HOOK_ARG_INDEX%"=="24" goto :hook_begin_args_done
 shift
 goto :hook_begin_args
+:hook_begin_args_done
+endlocal & set "AWX_BATRUN_ARGS=%AWX_BATRUN_ARGS%"
 :hook_begin_go
 set "AWX_BATRUN_HOOK_REASON=receipt_temp_unavailable"
 if not defined TEMP goto :hook_notify
@@ -58,7 +71,7 @@ if "%~3"=="" goto :hook_notify
 set "AWX_BATRUN_HOOK_REASON=begin_unconfirmed"
 if not defined AWX_BATRUN_ID goto :hook_notify
 if not defined AWX_BATRUN_T0 goto :hook_notify
-python -B "%AWX_HOOK_PY%" append --hook --phase end --bat "%~2" --runkey "%AWX_BATRUN_ID%" --exit "%~3" --t0 "%AWX_BATRUN_T0%" --trace-id "%AWX_BATRUN_ID%" --execution-mode headless >nul 2>nul
+python -B "%AWX_HOOK_PY%" append --hook --phase end --bat "%~nx2" --runkey "%AWX_BATRUN_ID%" --exit "%~3" --t0 "%AWX_BATRUN_T0%" --trace-id "%AWX_BATRUN_ID%" --execution-mode headless >nul 2>nul
 set "AWX_BATRUN_RC=%ERRORLEVEL%"
 if not "%AWX_BATRUN_RC%"=="0" goto :hook_append_failed
 set "AWX_BATRUN_HOOK_STATUS=RECORDED"

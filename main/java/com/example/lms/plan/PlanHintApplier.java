@@ -86,7 +86,7 @@ public class PlanHintApplier {
             ctx.setDomainProfile(ph.whitelistProfile());
         }
         if (ph.minCitations() != null) {
-            ctx.setMinCitations(ph.minCitations());
+            ctx.setPlanMinCitations(ph.minCitations());
         }
         if (ph.overdriveEnabled() != null) {
             ctx.putPlanOverride("overdrive.enabled", ph.overdriveEnabled());

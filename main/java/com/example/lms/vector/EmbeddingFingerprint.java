@@ -128,11 +128,8 @@ public class EmbeddingFingerprint {
     }
 
     /**
-     * Stored {@link #META_EMB_FP} values accepted on read. The plain
-     * fingerprint accepts only itself; {@link EffectiveEmbeddingFingerprint}
-     * widens this set while the API lane serves, so segments stamped with the
-     * configured local fingerprint during the lane-on/static-stamp window
-     * (provider differs, same dimension + normalization) still hit.
+     * Stored {@link #META_EMB_FP} values accepted on read for this vector space.
+     * Search consumers use the query producer's snapshot across lane changes.
      */
     public Set<String> acceptedFingerprints() {
         return Set.of(fingerprint());
@@ -151,9 +148,8 @@ public class EmbeddingFingerprint {
 
     /**
      * Non-managed snapshot fingerprint for the model the query-embed API lane
-     * actually serves. Normalization and filter policy (enabled / allowLegacy /
-     * bypassIfMetadataMissing) are inherited from the configured local
-     * fingerprint so the same {@link #fingerprint()} suffix rule applies.
+     * actually serves. The local filter policy and legacy normalization suffixes
+     * carry forward. Ollama's opt-in prefix normalization only affects local vectors.
      */
     public static EmbeddingFingerprint laneView(String provider, String model, int dimensions,
             EmbeddingFingerprint policyTemplate) {
@@ -163,7 +159,9 @@ public class EmbeddingFingerprint {
         f.model = model;
         f.dimensions = dimensions;
         if (policyTemplate != null) {
-            f.normalization = policyTemplate.normalization;
+            if (!"slice_and_l2".equals(norm(policyTemplate.normalization))) {
+                f.normalization = policyTemplate.normalization;
+            }
             f.enabled = policyTemplate.enabled;
             f.allowLegacy = policyTemplate.allowLegacy;
             f.bypassIfMetadataMissing = policyTemplate.bypassIfMetadataMissing;

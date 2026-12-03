@@ -2,6 +2,14 @@ package com.example.lms.service.rag.extract;
 
 import java.net.URI;
 
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.QueryUtils;
+import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.rag.auth.DomainProfileLoader;
+import com.example.lms.search.provider.WebSearchProvider;
+import dev.langchain4j.rag.query.Query;
+import org.springframework.test.util.ReflectionTestUtils;
+
 import org.jsoup.Connection;
 import org.junit.jupiter.api.Test;
 
@@ -9,6 +17,33 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PageContentScraperEvidenceBindingTest {
+    @Test
+    void sameRequestDoesNotReplayAnAccessFailureAfterAnotherDocumentTimesOut() throws Exception {
+        com.example.lms.search.TraceStore.clear();
+        try {
+            String deniedUrl = "https://example.org/notes/one";
+            String otherUrl = "https://example.org/notes/two";
+            Connection denied = mock(Connection.class, RETURNS_SELF);
+            Connection other = mock(Connection.class, RETURNS_SELF);
+            doThrow(new org.jsoup.HttpStatusException("test", 403, deniedUrl)).when(denied).execute();
+            doThrow(new java.net.SocketTimeoutException("test")).when(other).execute();
+            var scraper = new PageContentScraper() {
+                @Override protected Connection openConnection(String target) {
+                    return otherUrl.equals(target) ? other : denied;
+                }
+                @Override protected void validatePublicTarget(URI target) { }
+            };
+
+            assertTrue(scraper.fetchEvidencePage(deniedUrl, 1500, false).stopAfterAccessFailure());
+            assertFalse(scraper.fetchEvidencePage(otherUrl, 1500, false).stopAfterAccessFailure());
+            assertTrue(scraper.fetchEvidencePage(deniedUrl + "/", 1500, false).stopAfterAccessFailure());
+            verify(denied).execute();
+            verify(other).execute();
+        } finally {
+            com.example.lms.search.TraceStore.clear();
+        }
+    }
+
     @Test
     void readsAndBindsOnlyTheNamedNormativeChapterBeforePromptClipping() {
         com.example.lms.search.TraceStore.clear();
@@ -52,6 +87,157 @@ class PageContentScraperEvidenceBindingTest {
         } finally {
             com.example.lms.search.TraceStore.clear();
         }
+    }
+
+    private static final String OFFICIAL_URL = "https://science.nasa.gov/mars/moons/";
+    private static final String REQUEST = "Use " + OFFICIAL_URL
+            + " and cite the official NASA page. What are the two moons of Mars called?";
+
+    @Test
+    void usesTheRequestedOfficialDocumentWhenTheIndexSuppliesNoCandidates() {
+        TraceStore.clear();
+        try {
+            var scraper = mock(PageContentScraper.class);
+            when(scraper.fetchEvidencePage(eq(OFFICIAL_URL), anyInt(), eq(false))).thenReturn(
+                    new PageContentScraper.EvidencePage("Mars has two moons, Phobos and Deimos.", false));
+            var retriever = emptySearch(scraper);
+            TraceStore.put("web.publicAdaptive", true);
+            TraceStore.put("web.exa.runs", java.util.List.of(java.util.Map.of("httpStatus", 0)));
+            var result = retriever.retrieve(Query.from(REQUEST));
+            assertEquals(1, result.size());
+            assertEquals(OFFICIAL_URL, result.get(0).textSegment().metadata().getString("url"));
+            assertTrue(result.get(0).textSegment().text().contains("Phobos and Deimos"));
+            assertTrue(retriever.retrieve(Query.from(REQUEST)).isEmpty());
+            verify(scraper).fetchEvidencePage(eq(OFFICIAL_URL), anyInt(), eq(false));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void neverFetchesDisallowedMultipleOrTerminalRequests() {
+        TraceStore.clear();
+        try {
+            var scraper = mock(PageContentScraper.class);
+            var retriever = emptySearch(scraper);
+            TraceStore.put("web.publicAdaptive", true);
+            assertTrue(retriever.retrieve(QueryUtils.buildQuery(REQUEST, java.util.Map.of("allowWeb", false))).isEmpty());
+            assertTrue(retriever.retrieve(Query.from(REQUEST + " Or use https://science.nasa.gov/mars/")).isEmpty());
+            assertTrue(retriever.retrieve(Query.from(REQUEST.replace("science.nasa.gov", "nasa.gov.example.org"))).isEmpty());
+            assertTrue(retriever.retrieve(Query.from(
+                    "Search the web for the moons of Mars, but do not open " + OFFICIAL_URL)).isEmpty());
+            assertTrue(retriever.retrieve(Query.from(
+                    "Search the web, then explain this quoted example: “" + REQUEST + "”")).isEmpty());
+            for (int status : new int[]{401, 403, 429}) {
+                TraceStore.put("web.exa.runs", java.util.List.of(java.util.Map.of("httpStatus", status)));
+                assertTrue(retriever.retrieve(Query.from(REQUEST)).isEmpty());
+            }
+            TraceStore.put("web.exa.runs", null);
+            TraceStore.put("web.brave.httpStatus", 429);
+            assertTrue(retriever.retrieve(Query.from(REQUEST)).isEmpty());
+            verifyNoInteractions(scraper);
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void respectsPinnedSearchPolicyBeforeOpeningAnExplicitPublisherPage() {
+        TraceStore.clear();
+        try {
+            var scraper = mock(PageContentScraper.class);
+            var retriever = emptySearch(scraper);
+            TraceStore.put("web.publicAdaptive", true);
+            for (String key : java.util.List.of("webProviders", "webFilterScope", "webFreshness", "domainProfile")) {
+                assertTrue(retriever.retrieve(QueryUtils.buildQuery(REQUEST, java.util.Map.of(key, "pinned"))).isEmpty());
+            }
+            for (String control : java.util.List.of("only", "live")) {
+                TraceStore.put("web.codex.control", control);
+                assertTrue(retriever.retrieve(Query.from(REQUEST)).isEmpty());
+            }
+            TraceStore.put("web.codex.control", null);
+            assertTrue(retriever.retrieve(Query.from("site:esa.int " + REQUEST)).isEmpty());
+            verifyNoInteractions(scraper);
+
+            when(scraper.fetchEvidencePage(eq(OFFICIAL_URL), anyInt(), eq(false))).thenReturn(
+                    new PageContentScraper.EvidencePage("Mars has two moons, Phobos and Deimos.", false));
+            assertEquals(1, retriever.retrieve(Query.from("site:nasa.gov " + REQUEST)).size());
+            verify(scraper).fetchEvidencePage(eq(OFFICIAL_URL), anyInt(), eq(false));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void doesNotPassAnUnavailablePublisherDocumentToEvidencePromotion() {
+        TraceStore.clear();
+        try {
+            var scraper = mock(PageContentScraper.class);
+            when(scraper.fetchEvidencePage(eq(OFFICIAL_URL), anyInt(), eq(false))).thenReturn(
+                    new PageContentScraper.EvidencePage(null, true));
+            var retriever = emptySearch(scraper);
+            TraceStore.put("web.publicAdaptive", true);
+            assertTrue(retriever.retrieve(Query.from(REQUEST)).isEmpty());
+            verify(scraper).fetchEvidencePage(eq(OFFICIAL_URL), anyInt(), eq(false));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void exactOriginKeepsAdjacentComparisonRowsAndRejectsPrefixOnlyMatches() {
+        String question = "Use " + OFFICIAL_URL + " to compare the Alpha Storage and Beta Transfer rates.";
+        String prefixOnly = "Alphabetical store configurations reference transferable ratings.";
+        var scraper = mock(PageContentScraper.class);
+        var retriever = emptySearch(scraper);
+        String rows = "Alpha Storage rate $3 per item\nBeta Transfer rate $7 per item";
+        when(scraper.fetchEvidencePage(OFFICIAL_URL, 2_500, true)).thenReturn(
+                new PageContentScraper.EvidencePage(prefixOnly, false),
+                new PageContentScraper.EvidencePage(prefixOnly + "\n" + rows, false));
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            assertNull(retriever.fetchRequestedOfficialDocument(question, 2_500L, java.util.Map.of()));
+            TraceStore.clear();
+            TraceStore.put("web.publicAdaptive", true);
+            var document = retriever.fetchRequestedOfficialDocument(question, 2_500L, java.util.Map.of());
+            assertNotNull(document);
+            assertTrue(document.textSegment().text().contains(rows));
+            assertEquals(OFFICIAL_URL, document.textSegment().metadata().getString("url"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void requestedPriceComparisonPrefersCompleteRateRowsOverAnUnpricedNavigationExcerpt() {
+        String question = "Use " + OFFICIAL_URL + " to compare the price of Alpha Storage and Beta Transfer.";
+        String navigation = "Compare the price of Alpha Storage and Beta Transfer.";
+        String first = "Alpha Storage per item $3.00";
+        String second = "Beta Transfer per item $7.00";
+        String article = navigation + "\n" + "Generic reference details. ".repeat(31) + "\n"
+                + first + "\n" + "Additional item qualifier. ".repeat(18) + "\n" + second;
+        var scraper = mock(PageContentScraper.class);
+        when(scraper.fetchEvidencePage(OFFICIAL_URL, 2_500, true)).thenReturn(new PageContentScraper.EvidencePage(article, false));
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            var content = emptySearch(scraper).fetchRequestedOfficialDocument(question, 2_500L, java.util.Map.of());
+            assertNotNull(content);
+            assertTrue(content.textSegment().text().contains(first));
+            assertTrue(content.textSegment().text().contains(second));
+            assertEquals(OFFICIAL_URL, content.textSegment().metadata().getString("url"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    private static WebSearchRetriever emptySearch(PageContentScraper scraper) {
+        var provider = mock(WebSearchProvider.class);
+        when(provider.search(anyString(), anyInt())).thenReturn(java.util.List.of());
+        var retriever = new WebSearchRetriever(provider, null, scraper, null, null, null, null);
+        var profiles = mock(DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(OFFICIAL_URL, "official")).thenReturn(true);
+        ReflectionTestUtils.setField(retriever, "comparisonSourceProfiles", profiles);
+        return retriever;
     }
 
     @Test
@@ -140,6 +326,7 @@ class PageContentScraperEvidenceBindingTest {
             @Override protected void validatePublicTarget(URI target) { }
         };
         for (int status : new int[] {401, 403, 429, 404}) {
+            com.example.lms.search.TraceStore.clear();
             doThrow(new org.jsoup.HttpStatusException("test", status, url)).when(connection).execute();
             var result = scraper.fetchEvidencePage(url, 1_000, false);
             assertNull(result.text());

@@ -5,9 +5,13 @@ Python command arguments use AST literals; fixture data and comments are inert.
 from __future__ import annotations
 
 import ast
+import os
+from pathlib import Path
 import re
 
-from core import Finding
+from collection import git_read, safe_path
+from core import Finding, ROOT
+from scripts import demo1_vibe_skill_router as router
 
 WRITES = {"add", "commit", "push", "pull", "fetch", "merge", "rebase", "reset", "checkout",
           "restore", "stash", "clean", "cherry-pick", "revert", "tag", "init"}
@@ -73,8 +77,102 @@ def _retry_lines(cf):
                 yield n
 
 
-def detect(changes):
+def _routed_skills(index):
+    def slots(section, entry):
+        for slot in ("primary_skill", "optional_skill"):
+            name = (entry or {}).get(slot)
+            if isinstance(name, str) and name:
+                yield (section, slot), name
+
+    yield from slots("fallback", index.get("fallback"))
+    for intent in index.get("intents") or []:
+        if isinstance(intent, dict):
+            yield from slots(intent.get("intent"), intent)
+    tiers = index.get("auto_promote") or {}
+    for tier in ("tier1_tactical", "tier2_strategic"):
+        yield from slots(tier, tiers.get(tier))
+    for name in tiers.get("invariant_guards") or []:
+        if isinstance(name, str) and name:
+            yield ("guards", name), name
+
+
+def _broken_skill_paths(root, index_text, overlay):
+    index = router.parse_index(index_text) if index_text else {}
+    cache = {}
+
+    def read_skill(name):
+        if not router.skill_name_valid(name):
+            return None
+        path = f"{router.SKILLS_DIR}/{name}/SKILL.md"
+        if path not in cache:
+            if path in overlay:
+                cache[path] = overlay[path]
+            else:
+                try:
+                    safe, _ = safe_path(root, path)
+                    cache[path] = (root / safe).read_text(encoding="utf-8-sig") if safe else None
+                except (OSError, UnicodeError):
+                    cache[path] = None
+        return cache[path]
+
+    def redirect(name):
+        body = read_skill(name)
+        if body is None:
+            return None
+        return router._frontmatter_redirect(root, name, content=body.encode("utf-8"))
+
+    missing = {}
+    for slot, name in _routed_skills(index):
+        hops = {}
+        end = router._follow_redirects(root, name, hops, read_redirect=redirect)
+        if read_skill(end) is None:
+            missing[(slot, name, end)] = {f"{router.SKILLS_DIR}/{item}/SKILL.md" for item in (*hops, end)}
+    return missing
+
+
+def _active_skill_findings(changes):
+    root = Path(os.environ.get("RULECHECK_ROOT", ROOT))
+    index_change = None
+    skills = {}
+    for cf in changes:
+        path = cf.path.replace("\\", "/")
+        if path == router.DEFAULT_INDEX:
+            index_change = cf
+        elif re.fullmatch(r"\.agents/skills/[^/]+/SKILL\.md", path):
+            skills[path] = cf
+    if index_change is None and not skills:
+        return []
+    try:
+        if index_change is not None:
+            previous = index_change.old_text
+            if previous is None and (root / ".git").exists():
+                previous = git_read(root, ["show", f"HEAD:{router.DEFAULT_INDEX}"])
+            current = index_change.new_text
+        else:
+            safe, _ = safe_path(root, router.DEFAULT_INDEX)
+            if not safe or not (root / safe).is_file():
+                return []
+            previous = current = (root / safe).read_text(encoding="utf-8-sig")
+        before = _broken_skill_paths(root, previous, {path: cf.old_text for path, cf in skills.items()})
+        after = _broken_skill_paths(root, current, {path: cf.new_text for path, cf in skills.items()})
+    except (OSError, ValueError, TypeError, AttributeError):
+        return [Finding("AGENT-ACTIVE-SKILL-PATH", "BLOCK", router.DEFAULT_INDEX, 0,
+                        "Active skill references could not be validated.")]
     findings = []
+    for reference in sorted(after.keys() - before.keys(), key=str):
+        touched = sorted(after[reference] & skills.keys())
+        if index_change is not None or touched:
+            path = touched[0] if touched else router.DEFAULT_INDEX
+            findings.append(Finding("AGENT-ACTIVE-SKILL-PATH", "BLOCK", path, 0,
+                                    f"An active route has no readable SKILL.md for {reference[-1]}."))
+    if index_change is not None and previous and not current:
+        findings.append(Finding("AGENT-ACTIVE-SKILL-PATH", "BLOCK", router.DEFAULT_INDEX, 0,
+                                "The active skill routing index was removed."))
+    return findings
+
+
+def detect(changes):
+    findings = _active_skill_findings(changes)
     for cf in changes:
         path = cf.path.replace("\\", "/")
         if (not path.lower().endswith((".py", ".ps1", ".bat", ".cmd", ".sh")) or

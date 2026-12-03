@@ -59,6 +59,15 @@ class ValidateTaskTests(unittest.TestCase):
         self.assertEqual(norm["access"], "edit")
         self.assertEqual(norm["allowed_paths"], ["scripts/foo.py"])
 
+    def test_native_only_contract_survives_normalization_and_argv(self):
+        norm, issues = cli.validate_task(dict(VALID, requireNativeDevin=True))
+        self.assertFalse(issues)
+        self.assertIn("--require-native-devin", cli._delegate_argv(norm))
+        ordinary, _ = cli.validate_task(VALID)
+        self.assertNotIn("--require-native-devin", cli._delegate_argv(ordinary))
+        _, invalid = cli.validate_task(dict(VALID, requireNativeDevin="true"))
+        self.assertIn("requireNativeDevin must be a boolean", invalid)
+
     def test_guard_failures(self):
         cases = [
             (dict(VALID, goal="short"), "goal too short"),
@@ -236,7 +245,8 @@ class BatchStatusTests(unittest.TestCase):
         return {"ok": True, "counts": {"requested": 2, "registered": 2,
                                        "terminal": 1, "accepted": 1},
                 "runs": [{"run_id": RID_A, "state": "DONE", "terminal": True,
-                          "accepted": True, "acceptanceStatus": "PASS"},
+                          "accepted": True, "acceptanceStatus": "PASS",
+                          "nativeStarted": True, "alternateStarted": False, "returned": True},
                          {"run_id": RID_B, "state": "RUNNING",
                           "terminal": False, "accepted": False,
                           "acceptanceStatus": "UNKNOWN"}]}

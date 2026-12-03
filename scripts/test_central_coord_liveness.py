@@ -79,6 +79,26 @@ class CentralCoordLivenessTests(unittest.TestCase):
         self.assertEqual(self.cli("reap-stale", "--verify-runs", "--fleet-dir", str(self.fleet))
                          ["reapedCount"], 2)
 
+    def test_exact_run_claim_waits_for_terminal_receipt_after_owner_exit(self):
+        claim = self.claim("bound", pid=999999, run_id="remote-run", expired=True)
+        claim["hostHash"] = coord.machine_host_hash()
+        with patch.object(coord, "pid_state", return_value=("exited", None)), \
+                patch.object(coord, "_read_run_manifest", return_value={}):
+            for state, expected in ((None, True), ("DELIVERY_UNKNOWN", True), ("DONE", False)):
+                with self.subTest(state=state), \
+                        patch.object(coord, "fleet_run_lookup", return_value=lambda _: state):
+                    self.assertEqual(coord._owner_live(claim, self.now), expected)
+
+    def test_expired_exact_run_claim_without_pid_survives_missing_receipt(self):
+        self.seed(self.claim("bound", run_id="remote-run", expired=True))
+        before = self.store.state_path.read_bytes()
+        held = self.inspect(verify_runs=True, fleet_dir=self.fleet)
+        self.assertEqual(held["heldAmbiguousCount"], 1)
+        self.assertEqual(held["reapedCount"], 0)
+        self.assertEqual(self.store.state_path.read_bytes(), before)
+        released = self.inspect(verify_runs=True, fleet_dir=self.fleet, run_state_fn=lambda _: "DONE")
+        self.assertEqual(released["reapedCount"], 1)
+
     def test_unexpired_unbound_and_ambiguous_worker_links_are_held(self):
         self.seed(self.claim("absent"), self.claim("unknown", run_id="missing"),
                   self.claim("ambiguous"))

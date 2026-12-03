@@ -1,7 +1,9 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -113,6 +115,14 @@ class GitShipSyncTest(unittest.TestCase):
         repo_git(pair.work, "push", "-u", "origin", pair.branch)
         return head
 
+    def install_pre_push_hook(self, pair, script):
+        hook = pair.work / ".githooks" / "pre-push"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_bytes(script.encode("utf-8"))
+        hook.chmod(0o755)
+        repo_git(pair.work, "config", "core.hooksPath", ".githooks")
+        return hook
+
     def test_already_synced_noop(self):
         pair = self.make_pair()
         head = self.publish_initial(pair)
@@ -139,6 +149,49 @@ class GitShipSyncTest(unittest.TestCase):
         self.assertEqual(1, result["pushAttempts"])
         self.assertEqual(head, remote_sha(pair.remote, pair.branch))
         self.assertTrue(result["localHeadPreserved"])
+
+    def test_publish_review_expected_remote_oid_and_minimal_hook_untouched(self):
+        review = (Path(__file__).resolve().parent / "git_publish_review.py").as_posix()
+        python = Path(sys.executable).resolve().as_posix()
+        for hook_kind in ("publish-review", "minimal"):
+            with self.subTest(hook_kind=hook_kind):
+                pair = self.make_pair(branch=f"ship/cas-{hook_kind}")
+                base = self.publish_initial(pair)
+                if hook_kind == "publish-review":
+                    script = (
+                        "#!/bin/sh\n"
+                        "line=$(cat)\n"
+                        "set -- $line\n"
+                        "expected=$(git config --get publish.expectedRemoteOid)\n"
+                        "if [ \"$4\" != \"$expected\" ]; then\n"
+                        "  echo push-expected-remote-oid-mismatch >&2\n"
+                        "  exit 1\n"
+                        "fi\n"
+                        "export AWX_PUBLISH_APPROVED=1\n"
+                        f"printf '%s\\n' \"$line\" | {shlex.quote(python)} -B {shlex.quote(review)}"
+                        f" --root . --hook-stdin --allow-ref refs/heads/{pair.branch} --json >/dev/null\n"
+                    )
+                else:
+                    script = "#!/bin/sh\nexit 0\n"
+                hook = self.install_pre_push_hook(pair, script)
+                hook_before = hook.read_bytes()
+                head = commit_file(pair.work, "app.py", f"print('{hook_kind}')\n", f"{hook_kind} advance")
+                runner = InterceptedGit(pair.work, [])
+                result = self.sync(pair, runner=runner)
+                self.assertEqual("pushed", result["status"], result)
+                self.assertEqual(head, result["candidateOid"])
+                self.assertEqual(head, remote_sha(pair.remote, pair.branch))
+                self.assertEqual(hook_before, hook.read_bytes())
+                push_cmd = next(
+                    cmd for cmd in runner.commands
+                    if cmd and (cmd[0] == "push" or (len(cmd) > 2 and cmd[0] == "-c" and cmd[2] == "push"))
+                )
+                if hook_kind == "publish-review":
+                    self.assertEqual(["-c", f"publish.expectedRemoteOid={base}"], push_cmd[:2])
+                    self.assertEqual("push", push_cmd[2])
+                else:
+                    self.assertEqual("push", push_cmd[0])
+                    self.assertFalse(any("publish.expectedRemoteOid" in arg for arg in push_cmd))
 
     def test_clean_projection_bridge_preserves_local_head_and_remote_content(self):
         pair = self.make_pair(branch="ship/projection")

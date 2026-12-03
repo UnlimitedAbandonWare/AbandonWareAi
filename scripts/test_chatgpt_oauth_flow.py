@@ -741,6 +741,159 @@ class FlowContractTest(unittest.TestCase):
             self.assertNotIn(s, out)
             self.assertNotIn(s, json.dumps(doc))
 
+    def _write_sync_model_catalog(self, models, fingerprint):
+        fetched = "2026-01-01T00:00:00+00:00"
+        doc = {"schemaVersion": "awx.chatgpt-oauth-models.v1",
+               "status": "synced",
+               "syncedAtUtc": fetched,
+               "catalog_fetched_at": fetched,
+               "catalog_account_fingerprint": fingerprint,
+               "count": len(models),
+               "models": models}
+        path = F.models_file(self.root)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
+    def test_sync_models_if_stale_refreshes_missing_empty_and_corrupt_catalog(self):
+        creds = fake_creds(self.now)
+        write_creds(self.root, creds)
+        fingerprint = F.account_fingerprint(creds)
+        for state in ("missing", "empty", "corrupt"):
+            with self.subTest(state=state):
+                path = F.models_file(self.root)
+                if path.exists():
+                    path.unlink()
+                if state == "empty":
+                    self._write_sync_model_catalog([], fingerprint)
+                elif state == "corrupt":
+                    raw = '{"models":' + ("x" * 64)
+                    self.assertGreaterEqual(len(raw.encode("utf-8")), 64)
+                    path.write_text(raw, encoding="utf-8")
+                calls = []
+
+                def http_fn(method, url, headers=None, form=None, json_body=None,
+                            timeout=20):
+                    calls.append({"method": method, "url": url, "timeout": timeout})
+                    return 200, {}, {"models": [{"slug": "gpt-5"}]}
+
+                rc, out = self.capture(
+                    F.cmd_sync_models,
+                    ns(root=str(self.root), buffer=300, if_stale=True, timeout=10),
+                    http_fn=http_fn, now=self.now)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["method"], "GET")
+                self.assertTrue(calls[0]["url"].endswith("/models"))
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(doc["status"], "synced")
+                self.assertEqual(doc["models"], ["gpt-5"])
+
+    def test_sync_models_if_stale_account_mismatch_refreshes_catalog(self):
+        creds_a = fake_creds(self.now)
+        creds_a["id_token"] = fake_jwt("sync-acct-A")
+        creds_b = fake_creds(self.now)
+        creds_b["id_token"] = fake_jwt("sync-acct-B")
+        path = self._write_sync_model_catalog(
+            ["gpt-5"], F.account_fingerprint(creds_a))
+        write_creds(self.root, creds_b)
+        calls = []
+
+        def http_fn(method, url, headers=None, form=None, json_body=None,
+                    timeout=20):
+            calls.append({"method": method, "url": url, "timeout": timeout})
+            return 200, {}, {"models": [{"slug": "gpt-5"}, {"slug": "gpt-5-mini"}]}
+
+        rc, out = self.capture(
+            F.cmd_sync_models,
+            ns(root=str(self.root), buffer=300, if_stale=True, timeout=10),
+            http_fn=http_fn, now=self.now)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(calls), 1)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["catalog_account_fingerprint"],
+                         F.account_fingerprint(creds_b))
+        self.assertNotEqual(doc["catalog_account_fingerprint"],
+                            F.account_fingerprint(creds_a))
+        for raw_account in ("sync-acct-A", "sync-acct-B"):
+            self.assertNotIn(raw_account, json.dumps(doc))
+            self.assertNotIn(raw_account, out)
+
+    def test_sync_models_if_stale_valid_cache_reuse_skips_http(self):
+        creds = fake_creds(self.now)
+        write_creds(self.root, creds)
+        path = self._write_sync_model_catalog(
+            ["gpt-5-cached"], F.account_fingerprint(creds))
+        before = path.read_bytes()
+        calls = []
+
+        def http_fn(method, url, headers=None, form=None, json_body=None,
+                    timeout=20):
+            calls.append({"method": method, "url": url, "timeout": timeout})
+            return 500, {}, {"error": "must not be called"}
+
+        rc, out = self.capture(
+            F.cmd_sync_models,
+            ns(root=str(self.root), buffer=300, if_stale=True, timeout=10),
+            http_fn=http_fn, now=self.now)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("sync-models SKIP: catalog ready (1 models)", out)
+        self.assertEqual(calls, [])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_sync_models_timeout_validation_is_bounded(self):
+        write_creds(self.root, fake_creds(self.now))
+        calls = []
+
+        def http_fn(method, url, headers=None, form=None, json_body=None,
+                    timeout=20):
+            calls.append({"method": method, "url": url, "timeout": timeout})
+            return 200, {}, {"models": [{"slug": "gpt-5"}]}
+
+        for bad in (0, -0.1, float("nan"), float("inf"), "not-a-number"):
+            with self.subTest(timeout=bad):
+                with self.assertRaises(F.FlowError) as cm:
+                    F.cmd_sync_models(
+                        ns(root=str(self.root), buffer=300, if_stale=False,
+                           timeout=bad),
+                        http_fn=http_fn, out=lambda *a: None, now=self.now)
+                self.assertEqual(cm.exception.code, 5)
+                self.assertIn("out of range", str(cm.exception))
+                self.assertEqual(calls, [])
+
+        rc, out = self.capture(
+            F.cmd_sync_models,
+            ns(root=str(self.root), buffer=300, if_stale=False, timeout=0.25),
+            http_fn=http_fn, now=self.now)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["timeout"], 0.25)
+
+    def test_sync_models_terminal_401_403_429_single_call_no_retry(self):
+        for status, reason in ((401, "unauthorized"), (403, "forbidden"),
+                               (429, "rate_limited")):
+            with self.subTest(status=status):
+                write_creds(self.root, fake_creds(self.now))
+                calls = []
+
+                def rejected(method, url, headers=None, form=None,
+                             json_body=None, timeout=20):
+                    calls.append({"method": method, "url": url,
+                                  "timeout": timeout})
+                    return status, {}, {"error": "synthetic rejection"}
+
+                with self.assertRaises(F.FlowError) as cm:
+                    F.cmd_sync_models(
+                        ns(root=str(self.root), buffer=300, if_stale=False,
+                           timeout=10),
+                        http_fn=rejected, out=lambda *a: None, now=self.now)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["method"], "GET")
+                self.assertTrue(calls[0]["url"].endswith("/models"))
+                self.assertEqual(cm.exception.code, 5)
+                self.assertEqual(cm.exception.http_status, status)
+                self.assertEqual(cm.exception.reason_code, reason)
+                self.assertFalse(cm.exception.retryable)
+
     def test_smoke_offline_pass(self):
         write_creds(self.root, fake_creds(self.now))
         stream = smoke_stream([

@@ -1,10 +1,25 @@
 package com.example.lms.service;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.domain.enums.ExecutionMode;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.HybridWebSearchProvider;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.web.BraveSearchResult;
+import com.example.lms.service.web.BraveSearchService;
+import com.example.lms.service.guard.GuardContext;
+import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.service.rag.QueryUtils;
+import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.util.HashUtil;
+import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -18,13 +33,80 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class ChatWebRetrievalStepTest {
     private static final List<Content> FOUND = List.of(Content.from("synthetic evidence"));
 
     @AfterEach
     void clearTrace() {
+        TimeBudgetContext.clear();
+        GuardContextHolder.clear();
         TraceStore.clear();
+    }
+
+    @Test
+    void opensAnExplicitPublisherDocumentBeforeDispatchingAnIndexQuery() {
+        String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
+        var metadata = Map.<String, Object>of("webBudgetMs", 2_500L);
+        var retriever = mock(WebSearchRetriever.class);
+        var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");
+        when(retriever.fetchRequestedOfficialDocument(question, 2_500L, metadata)).thenReturn(document);
+
+        var result = ChatWebRetrievalStep.run(request(question, false, null, false, metadata),
+                (q, k, s, m) -> fail("index search should not precede the requested document"),
+                q -> fail("analyze"), retriever, () -> false);
+
+        assertEquals(List.of(document), result);
+        verify(retriever).fetchRequestedOfficialDocument(question, 2_500L, metadata);
+    }
+
+    @Test
+    void exactOriginUsesManagedBudgetAndKeepsExplicitPlanCeiling() {
+        String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
+        var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");
+        var defaultPlan = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L);
+        var cappedPlan = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L, "plan.webBudgetMs", 1_100L);
+        TimeBudgetContext.set(new TimeBudget(12_000L));
+        for (var metadata : List.of(defaultPlan, cappedPlan)) {
+            var retriever = mock(WebSearchRetriever.class);
+            long expected = metadata.containsKey("plan.webBudgetMs") ? 1_100L : 2_500L;
+            when(retriever.fetchRequestedOfficialDocument(question, expected, metadata)).thenReturn(document);
+
+            var result = ChatWebRetrievalStep.run(request(question, false, null, false, metadata),
+                    (q, k, s, m) -> fail("index search should not precede the requested document"),
+                    q -> fail("analyze"), retriever, () -> false);
+
+            assertEquals(List.of(document), result);
+            verify(retriever).fetchRequestedOfficialDocument(question, expected, metadata);
+        }
+    }
+
+    @Test
+    void acceptedExactOriginWithoutDeadlineUsesBoundedDocumentWait() {
+        String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
+        var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");
+        var metadata = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L);
+        var capped = Map.<String, Object>of("searchMode", "AUTO", "webBudgetMs", 600L, "plan.webBudgetMs", 1_100L);
+        var retriever = mock(WebSearchRetriever.class);
+        when(retriever.fetchRequestedOfficialDocument(question, 2_500L, metadata)).thenReturn(document);
+        when(retriever.fetchRequestedOfficialDocument(question, 1_100L, capped)).thenReturn(document);
+
+        try (var ignored = ChatRunExecutionContext.bind(mock(ChatRunExecutionContext.class))) {
+            for (var plan : List.of(metadata, capped)) {
+                var result = ChatWebRetrievalStep.run(request(question, false, null, false, plan),
+                        (q, k, s, m) -> fail("index search should not precede the requested document"),
+                        q -> fail("analyze"), retriever, () -> false);
+                assertEquals(List.of(document), result);
+            }
+        }
+        verify(retriever).fetchRequestedOfficialDocument(question, 2_500L, metadata);
+        verify(retriever).fetchRequestedOfficialDocument(question, 1_100L, capped);
     }
 
     @Test
@@ -183,6 +265,367 @@ class ChatWebRetrievalStepTest {
         assertEquals(List.of(), result);
         assertEquals(1, calls.get());
     }
+
+    @Test
+    void comparisonWithSeveralSameSidePrefetchHitsSearchesTheMissingSide() {
+        assertComparisonRetrieval(3, 4, false);
+    }
+
+    @Test
+    void complementaryResultSurvivesAFullPrefetchPool() {
+        assertComparisonRetrieval(2, 2, false);
+    }
+
+    @Test
+    void complementaryResultKeepsTheCoveredOperandBeforeAnUnrelatedPrefetchHit() {
+        assertComparisonRetrieval(2, 2, true);
+    }
+
+    private static void assertComparisonRetrieval(int prefetchCount, int limit, boolean firstHitUnrelated) {
+        String query = "원신에서 스커크가 좋냐? 베스나가 좋냐?";
+        String missingSide = "원신 베스나";
+        var snippets = java.util.stream.IntStream.range(0, prefetchCount)
+                .mapToObj(i -> Map.of("snippet", firstHitUnrelated && i == 0 ? "원신 전투와 추천 장비 안내입니다."
+                                : "원신에서 스커크가 활약하는 조건과 팀 구성입니다.",
+                        "url", "https://example.org/first-" + i)).toList();
+        var metadata = validPrefetchMetadata(query, snippets);
+        metadata.put("rag.dynamic.route", DynamicRagRoute.WEB_SEARCH_RAG);
+        var hints = OrchestrationHints.builder().allowWeb(true).build();
+        var request = new ChatWebRetrievalStep.Request(query, List.of(query, missingSide), limit, 42L, metadata,
+                hints, false, null, true, false);
+        var fresh = Content.from(TextSegment.from("원신에서 베스나 이름을 확인할 조사 자료입니다.",
+                Metadata.from(Map.of("url", "https://example.org/second"))));
+        var queries = new java.util.ArrayList<String>();
+
+        var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"), q -> {
+            queries.add(q.text());
+            return List.of(fresh);
+        }, () -> false);
+
+        assertEquals(List.of(missingSide), queries);
+        assertEquals(limit, docs.size());
+        assertTrue(docs.contains(fresh));
+        assertTrue(docs.stream().anyMatch(doc -> doc.textSegment().text().contains("스커크")));
+    }
+
+    @Test
+    void singlePlannedComparisonSearchesOnlyTheMissingOperand() {
+        var request = singlePlannedComparison(false, false, null, false);
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        assertTrue(budget.tryQuery(request.query()));
+        var calls = new AtomicInteger();
+        var fresh = comparisonComplement();
+        var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"), q -> {
+            calls.incrementAndGet();
+            assertEquals("원신 베스나", q.text());
+            assertEquals(42L, QueryUtils.sessionId(q));
+            assertEquals(1_200L, QueryUtils.metadata(q).get("webBudgetMs"));
+            return List.of(fresh);
+        }, () -> true);
+
+        assertEquals(1, calls.get());
+        assertEquals(2, docs.size());
+        assertTrue(docs.get(0).textSegment().text().contains("스커크"));
+        assertSame(fresh, docs.get(1));
+        assertEquals("recovered", TraceStore.get("rag.dynamic.comparisonGapSearch"));
+    }
+
+    @Test
+    void firstSearchWithOneComparisonOperandSearchesOnlyForTheOther() {
+        var request = singlePlannedComparison(false, false, null, false);
+        request.metadata().remove("prefetch.web.snippets");
+        var first = webPassage("원신에서 스커크의 기술을 설명합니다.", "https://example.org/first");
+        var second = comparisonComplement();
+        var queries = new java.util.ArrayList<String>();
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        assertTrue(budget.tryQuery(request.query()));
+
+        var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"), q -> {
+            queries.add(q.text());
+            return List.of(queries.size() == 1 ? first : second);
+        }, () -> true);
+
+        assertEquals(List.of(request.query(), "원신 베스나"), queries);
+        assertEquals(List.of(first, second), docs);
+        assertEquals("recovered", TraceStore.get("rag.dynamic.comparisonGapSearch"));
+    }
+
+    @Test
+    void firstSearchDoesNotSupplementOneOperandAfterTerminalProviderReceipt() {
+        for (int status : List.of(401, 403, 429)) {
+            var request = singlePlannedComparison(false, false, null, false);
+            request.metadata().remove("prefetch.web.snippets");
+            var first = webPassage("원신에서 스커크의 기술을 설명합니다.", "https://example.org/first");
+            TimeBudgetContext.set(new TimeBudget(20_000L));
+            SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+
+            var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"), q -> {
+                assertEquals(request.query(), q.text());
+                TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", status)));
+                return List.of(first);
+            }, () -> true);
+
+            assertEquals(List.of(first), docs);
+            clearTrace();
+        }
+    }
+
+    @Test
+    void firstAnalyzeSearchKeepsPartialEvidenceWithoutReplayingTerminalFailures() {
+        for (String stage : List.of("plannedSearch", "partialSearch", "fallbackSearch")) {
+            for (String failure : List.of("auth_failure", "rate_limited")) {
+                var request = singlePlannedComparison(false, false, null, false);
+                request.metadata().remove("prefetch.web.snippets");
+                request.metadata().put("enableAnalyze", true);
+                var first = webPassage("원신에서 스커크의 기술을 설명합니다.", "https://example.org/first");
+                TimeBudgetContext.set(new TimeBudget(20_000L));
+                SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+
+                var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> {
+                    assertEquals(request.query(), q.text());
+                    TraceStore.put("web.analyze." + stage + ".failureReason", failure);
+                    return List.of(first);
+                }, q -> fail("Terminal Analyze receipt must stop the supplemental search"), () -> true);
+
+                assertEquals(List.of(first), docs);
+                assertEquals("search_policy", TraceStore.get("rag.dynamic.comparisonGapSearch"));
+                clearTrace();
+            }
+        }
+    }
+
+    @Test
+    void singlePlannedComparisonKeepsEvidenceWhenOptionalSearchReturnsNothing() {
+        var request = singlePlannedComparison(false, false, null, false);
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        var calls = new AtomicInteger();
+
+        var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"), q -> {
+            calls.incrementAndGet();
+            return List.of();
+        }, () -> true);
+
+        assertEquals(1, calls.get());
+        assertEquals(2, docs.size());
+        assertEquals("no_complement", TraceStore.get("rag.dynamic.comparisonGapSearch"));
+    }
+
+    @Test
+    void singlePlannedComparisonPreservesPrefetchWithoutOptionalOrViableBudget() {
+        for (String reason : List.of("complete", "optional", "deadline", "low_budget", "light", "strict", "strike",
+                "pinned", "rate_limit")) {
+            TimeBudgetContext.set(new TimeBudget("deadline".equals(reason) ? 5_100L : 20_000L));
+            SelfAskSearchBudget.beginRequest("strike".equals(reason) ? ExecutionMode.STRIKE : ExecutionMode.AUTO);
+            if ("strict".equals(reason)) {
+                var guard = GuardContext.defaultContext();
+                guard.setOfficialOnly(true);
+                GuardContextHolder.set(guard);
+            }
+            if ("rate_limit".equals(reason)) TraceStore.put("web.hardDown", true);
+            var request = singlePlannedComparison("low_budget".equals(reason), "light".equals(reason), null,
+                    "complete".equals(reason));
+            if ("pinned".equals(reason)) {
+                request.metadata().put("webProviders", List.of("BRAVE"));
+                request.metadata().put("prefetch.web.providerScope", "brave");
+            }
+
+            var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"),
+                    q -> fail(reason + " made an extra search"), () -> !"optional".equals(reason));
+
+            assertEquals(2, docs.size(), reason);
+            clearTrace();
+        }
+    }
+
+    @Test
+    void singlePlannedComparisonDoesNotSupplementAnApprovedOrForeignSupplier() {
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        var approved = List.of(comparisonComplement());
+        var request = singlePlannedComparison(false, false, approved, false);
+        var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"),
+                q -> fail("approved source changed"), () -> fail("optional fallback"));
+        assertSame(approved, docs);
+
+        var foreign = singlePlannedComparison(false, false, null, false);
+        foreign.metadata().put("prefetch.web.providerScope", "brave");
+        var queries = new java.util.ArrayList<String>();
+        var foreignDocs = ChatWebRetrievalStep.run(foreign, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"), q -> {
+            queries.add(q.text());
+            return FOUND;
+        }, () -> fail("optional fallback"));
+        assertEquals(List.of(foreign.query()), queries);
+        assertEquals(FOUND, foreignDocs);
+    }
+
+    @Test
+    void authorityGapRecoversOneExactOfficialOperandAndKeepsTheOther() {
+        assertComparisonAuthorityRecovery(true, true, true, true, false, null);
+    }
+
+    @Test
+    void authorityGapCanRecoverAfterAnActualPrimarySearch() {
+        assertComparisonAuthorityRecovery(true, true, true, true, true, null);
+    }
+
+    @Test
+    void authorityGapRejectsNonOfficialSupplement() {
+        assertComparisonAuthorityRecovery(true, false, true, true, false, null);
+    }
+
+    @Test
+    void authorityGapDoesNotSearchAfterAuthenticationOrRateLimit() {
+        for (int status : List.of(401, 403, 429)) {
+            assertComparisonAuthorityRecovery(false, true, true, true, false, status);
+            clearTrace();
+        }
+    }
+
+    @Test
+    void authorityGapRequiresSpeculationSignalAndOptionalBudget() {
+        assertComparisonAuthorityRecovery(false, true, false, true, false, null);
+        clearTrace();
+        assertComparisonAuthorityRecovery(false, true, true, false, false, null);
+    }
+
+    private static void assertComparisonAuthorityRecovery(boolean shouldSearch, boolean officialResult,
+            boolean uncertain, boolean optional, boolean useFreshPrimary, Integer terminalHttpStatus) {
+        var request = singlePlannedComparison(false, false, null, true);
+        String officialSkirk = "https://genshin.hoyoverse.com/m/ko/news/detail/100001";
+        String officialVesna = "https://genshin.hoyoverse.com/m/ko/news/detail/100002";
+        var primary = List.of(webPassage("원신에서 스커크의 전투 기록입니다.", officialSkirk),
+                webPassage("원신에서 베스나의 성능은 아직 루머에 머물러 있습니다.", "https://example.org/rumor"));
+        if (useFreshPrimary) {
+            request.metadata().remove("prefetch.web.snippets");
+        } else {
+            request.metadata().put("prefetch.web.snippets", primary);
+        }
+        if (terminalHttpStatus != null) {
+            TraceStore.put("web.brave.httpStatus", terminalHttpStatus);
+        }
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        var calls = new AtomicInteger();
+        var fresh = webPassage("원신에서 베스나의 기술을 소개한 자료입니다.",
+                officialResult ? officialVesna : "https://example.org/result");
+        var retriever = mock(WebSearchRetriever.class);
+        when(retriever.retrieve(any())).thenReturn(primary);
+        when(retriever.comparisonSourcesUncertain(any())).thenReturn(uncertain);
+        when(retriever.isCleanOfficialComparisonSource(any())).thenAnswer(call -> List.of(officialSkirk, officialVesna)
+                .contains(RagEvidenceAttributionService.publicContentSourceUrl(call.getArgument(0))));
+        when(retriever.retrieveComparisonAuthority(any())).thenAnswer(call -> {
+            calls.incrementAndGet();
+            dev.langchain4j.rag.query.Query query = call.getArgument(0);
+            assertEquals("원신 베스나 공식 자료", query.text());
+            assertEquals(42L, QueryUtils.sessionId(query));
+            return List.of(fresh);
+        });
+        var docs = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> fail("analyze"),
+                retriever, () -> optional);
+
+        assertEquals(shouldSearch ? 1 : 0, calls.get());
+        assertEquals(2, docs.size());
+        assertTrue(docs.get(0).textSegment().text().contains("스커크"));
+        assertTrue(docs.get(1).textSegment().text().contains("베스나"));
+        assertEquals(shouldSearch && officialResult, docs.contains(fresh));
+        if (shouldSearch) {
+            assertEquals(officialResult ? "authority_recovered" : "authority_not_found",
+                    TraceStore.get("rag.dynamic.comparisonGapSearch"));
+        }
+    }
+
+    @Test
+    void authorityGapUsesOneProviderMethodAndKeepsTheReturnedLocator() {
+        var naver = mock(NaverSearchService.class);
+        var brave = mock(BraveSearchService.class);
+        when(brave.isEnabled()).thenReturn(true);
+        String query = "원신 베스나 공식 자료";
+        String url = "https://genshin.hoyoverse.com/m/ko/news/detail/100002";
+        when(brave.searchWithMeta(query, 8)).thenAnswer(call -> {
+            assertEquals(true, TraceStore.get("web.boundedRoute"));
+            return BraveSearchResult.ok(List.of("베스나 기술 소개 " + url), 2);
+        });
+        var provider = new HybridWebSearchProvider(naver, brave);
+        var retriever = new WebSearchRetriever(provider, null, null, null, null, null, null);
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        var result = retriever.retrieveComparisonAuthority(QueryUtils.buildQuery(query, 42L, null, Map.of("webTopK", 8)));
+        assertEquals(1, result.size());
+        assertEquals(url, RagEvidenceAttributionService.publicContentSourceUrl(result.get(0)));
+        verify(brave).searchWithMeta(query, 8);
+        verifyNoInteractions(naver);
+        assertEquals("brave", TraceStore.get("rag.dynamic.comparisonAuthorityProvider"));
+        assertEquals(true, TraceStore.get("rag.dynamic.comparisonAuthorityProviderMethodObserved"));
+        assertEquals("NONE", TraceStore.get("rag.dynamic.comparisonAuthorityProviderOutcome"));
+        assertEquals(null, TraceStore.get("web.boundedRoute"));
+    }
+
+    @Test
+    void authorityGapNaverUsesOneBoundedMethodWhenBraveIsUnavailable() {
+        var naver = mock(NaverSearchService.class);
+        var brave = mock(BraveSearchService.class);
+        when(naver.isEnabled()).thenReturn(true);
+        String query = "원신 베스나 공식 자료";
+        var trace = new NaverSearchService.SearchTrace();
+        trace.outcomeClass = "TRUE_ZERO";
+        when(naver.searchWithTraceSync(eq(query), eq(8), any(java.time.Duration.class))).thenAnswer(call -> {
+            assertEquals(true, TraceStore.get("web.boundedRoute"));
+            return new NaverSearchService.SearchResult(List.of(), trace);
+        });
+        TimeBudgetContext.set(new TimeBudget(20_000L));
+        TraceStore.putInternal("web.boundedRoute", false);
+        var result = new HybridWebSearchProvider(naver, brave).searchComparisonAuthority(query, 8);
+        assertTrue(result.snippets().isEmpty());
+        verify(naver).searchWithTraceSync(eq(query), eq(8), any(java.time.Duration.class));
+        assertEquals("naver", TraceStore.get("rag.dynamic.comparisonAuthorityProvider"));
+        assertEquals(false, TraceStore.get("web.boundedRoute"));
+    }
+
+    @Test
+    void authorityGapDoesNotSwitchProvidersAfterTerminalReply() {
+        for (int status : List.of(401, 403, 429)) {
+            var naver = mock(NaverSearchService.class);
+            var brave = mock(BraveSearchService.class);
+            when(brave.isEnabled()).thenReturn(true);
+            String query = "원신 베스나 공식 자료";
+            when(brave.searchWithMeta(query, 8)).thenReturn(new BraveSearchResult(List.of(),
+                    BraveSearchResult.Status.HTTP_ERROR, status, 0, null, 1));
+            TimeBudgetContext.set(new TimeBudget(20_000L));
+            var result = new HybridWebSearchProvider(naver, brave).searchComparisonAuthority(query, 8);
+            assertTrue(result.snippets().isEmpty());
+            verify(brave).searchWithMeta(query, 8);
+            verifyNoInteractions(naver);
+            assertEquals(status == 429 ? "RATE_LIMIT" : "AUTH_OR_CONFIG",
+                    TraceStore.get("rag.dynamic.comparisonAuthorityProviderOutcome"));
+            clearTrace();
+        }
+    }
+
+    private static Content webPassage(String text, String url) {
+        return Content.from(TextSegment.from(text, Metadata.from(Map.of("url", url))));
+    }
+
+    private static ChatWebRetrievalStep.Request singlePlannedComparison(boolean lowBudget, boolean light,
+                                                                        List<Content> approved, boolean complete) {
+        String query = "원신에서 스커크가 좋냐? 베스나가 좋냐?";
+        var metadata = validPrefetchMetadata(query, List.of(
+                Map.of("snippet", "원신에서 스커크가 활약하는 조건과 팀 구성입니다.", "url", "https://example.org/first"),
+                Map.of("snippet", complete ? "원신에서 베스나가 활약하는 조건과 팀 구성입니다."
+                        : "원신에서 스커크의 활용 방법을 다룬 자료입니다.", "url", "https://example.org/other")));
+        metadata.keySet().removeAll(List.of("prefetch.web.providerScope", "webProviders", "prefetch.web.filterScope",
+                "webFilterScope", "prefetch.web.freshness", "webFreshness"));
+        metadata.put("rag.dynamic.route", DynamicRagRoute.WEB_SEARCH_RAG);
+        return new ChatWebRetrievalStep.Request(query, List.of(query), 2, 42L, metadata,
+                OrchestrationHints.builder().allowWeb(true).webBudgetMs(1_200L).build(), lowBudget, approved, true, light);
+    }
+
+    private static Content comparisonComplement() {
+        return Content.from(TextSegment.from("원신에서 베스나 이름을 확인할 조사 자료입니다.",
+                Metadata.from(Map.of("url", "https://example.org/second"))));
+    }
+
 
     private static Map<String, Object> validPrefetchMetadata(String query, List<?> snippets) {
         Map<String, Object> metadata = new HashMap<>();

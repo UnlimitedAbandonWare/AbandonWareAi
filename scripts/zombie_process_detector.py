@@ -182,37 +182,62 @@ class ZombieProcessDetector:
         now_ts = dt.datetime.now().timestamp()
         lease_owners = load_process_lease_owners(self.port_lease_dir, self.scope_lease_dir)
 
-        # Build active PID set for fast parent lookup
-        all_pids = set(psutil.pids())
-
+        proc_table: Dict[int, Dict[str, Any]] = {}
         for p in psutil.process_iter(["pid", "name", "ppid", "create_time", "memory_info", "cmdline"]):
             try:
-                info = p.info
-                pid = info["pid"]
-                name = info["name"] or ""
-                ppid = info["ppid"]
+                proc_table[int(p.info["pid"])] = dict(p.info)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
+                continue
+
+        def _protected_by_ancestor(pid: int) -> bool:
+            cur = pid
+            seen = {cur}
+            while cur in proc_table:
+                row = proc_table[cur]
+                if is_whitelisted_process(row.get("name") or "", row.get("cmdline") or []):
+                    return True
+                ppid = int(row.get("ppid") or 0)
+                if ppid <= 4 or ppid in seen or ppid not in proc_table:
+                    break
+                p_ct = proc_table[ppid].get("create_time")
+                c_ct = row.get("create_time")
+                if p_ct is not None and c_ct is not None and float(p_ct) > float(c_ct) + 0.5:
+                    break  # Recycled PPID!
+                seen.add(ppid)
+                cur = ppid
+            return False
+
+        for pid, info in proc_table.items():
+            try:
+                name = info.get("name") or ""
+                ppid = int(info.get("ppid") or 0)
                 cmdline = info.get("cmdline") or []
 
-                if pid <= 4 or is_whitelisted_process(name, cmdline):
+                if pid <= 4 or _protected_by_ancestor(pid):
                     continue
 
                 if name.lower() not in TARGET_PROCESS_NAMES:
                     continue
 
-                # Check if parent is dead or orphaned
-                is_orphan = ppid not in all_pids or ppid <= 1
+                raw_ctime = info.get("create_time")
+                create_time = float(raw_ctime) if isinstance(raw_ctime, (int, float)) and raw_ctime > 0 else now_ts
+                parent_info = proc_table.get(ppid)
+                p_ctime = parent_info.get("create_time") if parent_info else None
+                recycled_ppid = bool(
+                    parent_info and isinstance(p_ctime, (int, float)) and raw_ctime is not None
+                    and float(p_ctime) > float(raw_ctime) + 0.5
+                )
+                is_orphan = (ppid not in proc_table) or ppid <= 1 or recycled_ppid
 
-                # Calculate idle/alive duration
-                create_time = info.get("create_time", now_ts)
                 alive_seconds = max(0.0, now_ts - create_time)
+                # Do not conflate total process lifetime with idle hang for non-orphan processes
+                effective_idle_seconds = alive_seconds if is_orphan else min(alive_seconds, 180.0)
 
-                # Memory
                 mem_info = info.get("memory_info")
                 mem_mb = (mem_info.rss / (1024 * 1024)) if mem_info else 0.0
 
-                # Score
                 eval_res = self.engine.calculate_zombie_score(
-                    idle_seconds=alive_seconds,
+                    idle_seconds=effective_idle_seconds,
                     memory_mb=mem_mb,
                     is_orphan=is_orphan,
                     is_unresponsive=False,
@@ -224,6 +249,7 @@ class ZombieProcessDetector:
                         "name": name,
                         "ppid": ppid,
                         "is_orphan": is_orphan,
+                        "recycled_ppid": recycled_ppid,
                         "alive_seconds": round(alive_seconds, 1),
                         "memory_mb": round(mem_mb, 2),
                         "zombie_score": eval_res["zombie_score"],
@@ -231,7 +257,7 @@ class ZombieProcessDetector:
                         "cmdline": " ".join(cmdline[:5]),
                         **process_lease_tags(pid, lease_owners),
                     })
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
                 continue
 
         return sorted(candidates, key=lambda x: x["zombie_score"], reverse=True)
@@ -270,8 +296,13 @@ class ZombieProcessDetector:
                             proc = psutil.Process(pid)
                             pname = proc.name()
                             is_whitelisted = is_whitelisted_process(pname)
-                        except Exception:
+                        except psutil.AccessDenied:
+                            pname = "PROTECTED_PID"
+                            is_whitelisted = True
+                        except psutil.NoSuchProcess:
                             pname = "DEAD_PID"
+                        except Exception:
+                            pname = "UNKNOWN"
 
                     responsive = is_port_responsive(port)
                     if port == 18180 and responsive:

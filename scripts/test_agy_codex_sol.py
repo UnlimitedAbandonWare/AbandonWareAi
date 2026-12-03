@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,7 @@ from scripts.agy_codex_sol import (
     build_codex_argv,
     execute_codex_sol,
     get_active_codex_count,
+    main,
     resolve_codex_exe,
     sanitize_token,
     write_temp_prompt,
@@ -43,6 +45,20 @@ def _fake_proc(stdout_bytes: bytes = b"", stderr_bytes: bytes = b"", wait_side_e
 
 
 class TestAgyCodexSol(unittest.TestCase):
+    @patch("subprocess.Popen")
+    @patch("subprocess.run")
+    @patch("scripts.agy_codex_sol.resolve_codex_exe", return_value=Path("codex.exe"))
+    def test_managed_sol_refuses_api_login_without_spawning(self, _exe, run, popen):
+        run.return_value = subprocess.CompletedProcess([], 0, "Logged in using an API key", "")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "AI_GATEWAY_API_KEY": "fixture"}):
+            result = execute_codex_sol("synthetic task", model=DEFAULT_MODEL, subscription_only=True)
+        self.assertEqual(result["reason"], "sol_oauth_unconfirmed")
+        self.assertEqual(result["providerAttempts"], 0)
+        self.assertNotIn("OPENAI_API_KEY", run.call_args.kwargs["env"])
+        self.assertNotIn("AI_GATEWAY_API_KEY", run.call_args.kwargs["env"])
+        self.assertIn('forced_login_method="chatgpt"', run.call_args.args[0])
+        popen.assert_not_called()
+
     def test_sanitize_token(self):
         self.assertEqual(sanitize_token("Foo/Bar.java"), "foo-bar-java")
         self.assertEqual(sanitize_token("hello___world!"), "hello-world")
@@ -89,6 +105,36 @@ class TestAgyCodexSol(unittest.TestCase):
     def test_build_codex_argv_sandbox_readonly(self):
         argv = build_codex_argv(Path(r"C:\bin\codex.exe"), sandbox="read-only")
         self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+
+    def test_worker_roles_select_independent_effort_on_exec_and_resume(self):
+        catalog = ("low", "medium", "high", "ultra")
+        with patch("scripts.agy_codex_sol._dyn_alloc.read_supported_efforts", return_value=catalog):
+            cases = (
+                ("sol-verifier", "Read one result and verify the summary", None, "medium"),
+                ("sol-architect", "Analyze cross-module architecture and multiple failures", "resume-fixture", "high"),
+            )
+            for role, prompt, session, expected in cases:
+                with self.subTest(role=role, session=session):
+                    argv = build_codex_argv(Path("codex.exe"), role=role, sandbox="read-only",
+                                            prompt_hint=prompt, session_id=session)
+                    self.assertIn(f'model_reasoning_effort="{expected}"', argv)
+            explicit = build_codex_argv(Path("codex.exe"), role="sol-verifier", effort="ultra")
+            self.assertIn('model_reasoning_effort="ultra"', explicit)
+
+    @patch("scripts.agy_codex_sol.resolve_codex_exe", return_value=None)
+    @patch("scripts.agy_codex_sol._dyn_alloc.read_supported_efforts", return_value=("low", "medium", "high", "ultra"))
+    def test_review_effort_depends_on_focus_and_is_invariant_to_file_contents(self, _catalog, _exe):
+        with tempfile.TemporaryDirectory() as td, redirect_stdout(io.StringIO()), \
+             patch("scripts.agy_codex_sol.execute_codex_sol", wraps=execute_codex_sol) as execute:
+            target = Path(td) / "fixture.txt"
+            for text in ("Naming note", "Architecture note for a cross-module migration"):
+                target.write_text(text, encoding="utf-8")
+                self.assertEqual(main(["review", "--file", str(target), "--focus", "Check a spelling typo"]), 1)
+                call = execute.call_args.kwargs
+                self.assertIn(text, call["prompt_text"])
+                self.assertEqual(execute_codex_sol(**call)["effort"], "medium")
+            main(["review", "--file", str(target), "--focus", "Review cross-module architecture"])
+            self.assertEqual(execute_codex_sol(**execute.call_args.kwargs)["effort"], "high")
 
     @patch.dict(os.environ, {"CODEX_EXE": r"C:\custom\codex.exe"})
     @patch("pathlib.Path.is_file")

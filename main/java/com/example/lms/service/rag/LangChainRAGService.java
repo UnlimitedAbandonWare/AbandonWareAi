@@ -135,11 +135,19 @@ public class LangChainRAGService {
     @Value("${nova.retrieval.vector.zero-dedup-ms:30000}")
     private long vectorZeroDedupMs;
 
+    @Autowired(required = false)
+    private RetrievalQueryEmbedding retrievalQueryEmbedding;
+
     private final ConcurrentHashMap<String, Long> vectorZeroDedup = new ConcurrentHashMap<>();
 
     public LangChainRAGService(EmbeddingModel em, EmbeddingStore<TextSegment> es) {
         this.embeddingModel = em;
         this.embeddingStore = es;
+    }
+
+    private Embedding embedRetrievalQuery(String query) {
+        return retrievalQueryEmbedding == null ? embeddingModel.embed(query).content()
+                : retrievalQueryEmbedding.forRetrieval(embeddingModel, query);
     }
 
     @PostConstruct
@@ -469,7 +477,7 @@ public class LangChainRAGService {
 
                     if (call != null) call.check();
                     long embeddingBegan = System.nanoTime();
-                    Embedding emb = embeddingModel.embed(qText).content();
+                    Embedding emb = embedRetrievalQuery(qText);
                     TraceStore.put("rag.pipeline.embedding.latencyMs", (System.nanoTime() - embeddingBegan) / 1_000_000);
                     TraceStore.put("rag.pipeline.embedding.dimensions", emb == null ? 0 : emb.vector().length);
                     org.slf4j.LoggerFactory.getLogger("rag.pipeline").debug(
@@ -624,7 +632,7 @@ public class LangChainRAGService {
         double requestMinScore = Math.max(domainMinScore, resolveMinScore(toMetaMap(query), domainMinScore));
 
         try {
-            Embedding queryEmbedding = embeddingModel.embed(query.text()).content();
+            Embedding queryEmbedding = embedRetrievalQuery(query.text());
             EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
                     .queryEmbedding(queryEmbedding)
                     .maxResults(maxResults)
@@ -969,13 +977,15 @@ public class LangChainRAGService {
         }
     }
 
-    /** Topic-key identity of an issued query: same filter+vector+K+minScore -> same key. */
+    /** Zero results are reusable only for the same query, including its embedding space. */
     private static String vectorQuerySignature(EmbeddingSearchRequest req) {
         if (req == null) return null;
         StringBuilder sig = new StringBuilder(96);
         sig.append("k=").append(req.maxResults()).append(";s=").append(req.minScore());
         Embedding e = req.queryEmbedding();
         sig.append(";v=").append(e == null ? "0" : com.example.lms.util.HashUtil.sha256(java.util.Arrays.toString(e.vector())));
+        var producer = com.example.lms.vector.FingerprintedEmbedding.producerOf(e);
+        if (producer != null) sig.append(";p=").append(producer.fingerprint());
         sig.append(";f=");
         filterSignature(req.filter(), sig);
         return sig.toString();
@@ -1291,7 +1301,7 @@ public class LangChainRAGService {
             }
 
             // 1. 질문 임베딩
-            Embedding emb = embeddingModel.embed(qText).content();
+            Embedding emb = embedRetrievalQuery(qText);
             if (emb == null || emb.vector() == null || emb.vector().length == 0) {
                 log.warn("[RAG] empty embedding returned; skipping vector search");
                 return java.util.Collections.emptyList();

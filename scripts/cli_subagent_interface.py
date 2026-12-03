@@ -93,6 +93,11 @@ class SubagentTaskSpec:
     timeout_sec: int = 300
     effort: str = ""
     dry_run: bool = False
+    allow_model_switch: bool | None = None
+    allowed_providers: list[str] = field(default_factory=list)
+    idempotency_key: str = ""
+    commander_slot: str = ""
+    parent_task_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -107,6 +112,13 @@ class SubagentTaskSpec:
         self.acceptance = [str(a).strip() for a in (self.acceptance or []) if str(a).strip()] or ["verify"]
         if not self.title:
             self.title = str(self.goal or "")[:64].strip()
+        if self.allow_model_switch is None:
+            self.allow_model_switch = not bool(str(self.model or "").strip())
+        self.allowed_providers = [
+            str(p).strip().lower()
+            for p in (self.allowed_providers or [])
+            if str(p).strip()
+        ]
 
     def work_identity(self) -> str:
         """Deterministic identity hash for duplicate-execution fencing across commanders."""
@@ -141,11 +153,15 @@ class ProviderHealthSnapshot:
     error_class: ErrorClass = ErrorClass.NONE
     reason: str = ""
     models: list[str] = field(default_factory=list)
+    cooldown_scope: str = "none"
+    probe_pending: bool = False
+    manual_only: bool = False
+    readiness_checked_at_utc: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def headroom(self) -> int:
-        if not (self.available and self.healthy) or self.in_cooldown or self.auth_blocked:
+        if self.manual_only or not (self.available and self.healthy) or self.in_cooldown or self.auth_blocked:
             return 0
         return max(0, int(self.limit) - int(self.occupied))
 
@@ -184,6 +200,9 @@ class SubagentRunReceipt:
     provider_attempts: int = 0
     replaces_run_id: str = ""
     handoff_packet_path: str = ""
+    attempt: int = 1
+    idempotency_key: str = ""
+    retry_after_sec: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

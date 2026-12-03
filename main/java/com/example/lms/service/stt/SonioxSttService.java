@@ -44,7 +44,7 @@ public class SonioxSttService {
         this.json=json;this.client=client;this.model=model;
         this.credential=ConfigValueGuards.isMissing(credential)?"":credential.trim();
         String host=switch(Objects.toString(region,"")){case "us"->"stt-rt.soniox.com";case "eu"->"stt-rt.eu.soniox.com";case "jp"->"stt-rt.jp.soniox.com";case "in"->"stt-rt.in.soniox.com";default->"";};
-        this.disabledReason=!enabled?"disabled":this.credential.isBlank()?"missing_key":host.isBlank()?"invalid_region":!Set.of("stt-rt-v5","stt-rt-v4").contains(Objects.toString(model,""))?"invalid_model":"";
+        this.disabledReason=!enabled?"disabled":this.credential.isBlank()?"missing_key":host.isBlank()?"invalid_region":!Set.of("stt-rt-v6","stt-rt-v5","stt-rt-v4").contains(Objects.toString(model,""))?"invalid_model":"";
         this.endpoint=fixture!=null?fixture:host.isBlank()?null:URI.create("wss://"+host+"/transcribe-websocket");
     }
     public boolean isConfigured(){return disabledReason.isEmpty();}

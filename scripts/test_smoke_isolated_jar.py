@@ -12,6 +12,24 @@ smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
 
+class StreamFailureEvidenceTest(unittest.TestCase):
+    def test_stream_error_keeps_only_known_public_codes(self):
+        self.assertEqual("chat_oauth_required", smoke.stream_error_code("error", {"data": "chat_oauth_required"}))
+        self.assertEqual("backend_timeout", smoke.stream_error_code("message", {"type": "error", "data": "backend_timeout"}))
+        self.assertEqual("unclassified_stream_error", smoke.stream_error_code("error", {"data": "upstream raw details"}))
+        self.assertIsNone(smoke.stream_error_code("final", {"data": "backend_timeout"}))
+        final = {"data": "Public message [chat_oauth_required]"}
+        self.assertIsNone(smoke.stream_error_code("final", final))
+        self.assertEqual("chat_oauth_required", smoke.stream_error_code("final", final, after_error=True))
+
+    def test_a_closed_stream_can_leave_the_generation_milestone_unobserved(self):
+        milestone, ended = threading.Event(), threading.Event()
+        ended.set()
+        self.assertFalse(smoke.wait_for_stream_milestone(milestone, ended, 30))
+        milestone.set()
+        self.assertTrue(smoke.wait_for_stream_milestone(milestone, ended, 0))
+
+
 class LoopbackJarFixtureTest(unittest.TestCase):
     def setUp(self):
         self.fixture = smoke.Fixture()

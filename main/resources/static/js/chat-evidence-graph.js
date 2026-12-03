@@ -284,6 +284,42 @@
     if (typeof parent.insertBefore === 'function') parent.insertBefore(panel, answer.nextSibling);
     else parent.appendChild(panel);
   }
+
+  function createGraphViewport(graph) {
+    const wrap = element('div', '', 'graph-workspace');
+    const controls = element('div', '', 'graph-scale-controls');
+    const viewport = element('div', '', 'graph-viewport');
+    const levels = [100, 125, 150];
+    let level = 0;
+    const decrease = button('−', 'graph-zoom-out', () => { if (level > 0) setLevel(level - 1); });
+    const reset = button('초기화', 'graph-zoom-reset', () => setLevel(0));
+    const increase = button('+', 'graph-zoom-in', () => { if (level < levels.length - 1) setLevel(level + 1); });
+    decrease.setAttribute('aria-label', '근거 연결 축소');
+    increase.setAttribute('aria-label', '근거 연결 확대');
+    reset.setAttribute('aria-label', '근거 연결 배율 초기화');
+    const status = element('span', '100%', 'graph-scale-status');
+    status.setAttribute('aria-live', 'polite');
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', '근거 연결 배율');
+    controls.append(decrease, reset, increase, status);
+    viewport.setAttribute('role', 'region');
+    viewport.setAttribute('aria-label', '답변과 출처 연결 영역. 스크롤로 이동할 수 있습니다.');
+    viewport.appendChild(graph);
+    wrap.append(controls, viewport);
+    function setLevel(value) {
+      level = Math.max(0, Math.min(levels.length - 1, value));
+      graph.dataset.scale = String(levels[level]);
+      status.textContent = levels[level] + '%';
+      decrease.setAttribute('aria-disabled', String(level === 0));
+      increase.setAttribute('aria-disabled', String(level === levels.length - 1));
+      if (level === 0) viewport.scrollLeft = 0;
+    }
+    return { wrap, reveal(available) {
+      controls.hidden = !available;
+      viewport.tabIndex = available ? 0 : -1;
+      if (!available) setLevel(0);
+    } };
+  }
   function listView(record, parent, offset = 0) {
     const sources = record.view.sources.slice(offset);
     const list = element('ol', '', 'source-list');
@@ -596,6 +632,7 @@
   }
   function render(answer, record) {
     record.select = null;
+    record.revealCitation = null;
     renderCitationChips(answer, record);
     record.panel?.remove(); record.panel = null;
     if (!attached(answer) || !document) return false;
@@ -628,16 +665,19 @@
       graph.setAttribute('aria-label', citedCount
         ? '답변과 출처의 연결. 방향키로 인용된 출처 사이를 이동할 수 있습니다.'
         : '답변에 제공된 참고 자료');
+      const viewport = createGraphViewport(graph);
+      viewport.reveal(false);
       const detail = element('div', '', 'details'); detail.className = 'answer-provenance-details'; detail.hidden = true;
       detail.id = 'answer-provenance-' + (++presentationSequence);
       const inspector = element('div', '출처 또는 연결을 선택하면 상세를 표시합니다.', 'inspector');
       inspector.className = 'answer-provenance-inspector'; inspector.setAttribute('aria-live', 'polite');
+      inspector.tabIndex = -1;
       const toggle = button('근거 연결도 펼치기', 'expand', () => expand(!record.expanded));
       toggle.setAttribute('aria-expanded', 'false'); toggle.setAttribute('aria-controls', detail.id);
       const title = element('div');
       title.append(element('strong', '답변 출처'), element('span', counts, 'source-summary'));
       head.append(title, toggle);
-      panel.append(head, graph, detail);
+      panel.append(head, viewport.wrap, detail);
       detail.appendChild(inspector);
       const overflow = element('div');
       if (record.view.sources.length > GRAPH_LIMIT) {
@@ -664,6 +704,12 @@
           }
           if (origin && !focusRestored && (!origin.isConnected || origin.closest?.('[hidden]'))) toggle.focus();
         } catch { /* Selection is independent of streaming. */ }
+      };
+      record.revealCitation = source => {
+        record.select(source, true);
+        if (detail.hidden) return false;
+        inspector.focus();
+        return true;
       };
       const citedGraphNodes = () => Array.from(graph.querySelectorAll('[data-role="source-node"]'))
         .filter(node => node.__source?.cited);
@@ -708,6 +754,7 @@
           toggle.textContent = value ? '근거 연결도 접기' : '근거 연결도 펼치기';
           toggle.setAttribute('aria-label', toggle.textContent);
           draw();
+          viewport.reveal(value);
           if (value) {
             const first = graph.querySelector('[data-role="source-node"]');
             if (first) {
@@ -719,6 +766,7 @@
           if (fallbackList) fallbackList.hidden = true;
         } catch {
           try {
+            viewport.reveal(false);
             graph.replaceChildren(element('p', '연결도를 표시할 수 없어 아래 출처 목록을 제공합니다.'));
             overflow.hidden = true;
             if (!fallbackList) {
@@ -762,9 +810,15 @@
         panel.appendChild(element('p', '연결도를 표시할 수 없어 출처 목록을 제공합니다. 실제 사용 미확인'));
         const inspector = element('div', '출처를 선택하면 상세를 표시합니다.', 'inspector');
         inspector.className = 'answer-provenance-inspector'; inspector.setAttribute('aria-live', 'polite');
+        inspector.tabIndex = -1;
         panel.appendChild(inspector);
         record.select = (source, relation) => {
           try { sourceDetails(inspector, source); } catch { /* No stream impact. */ }
+        };
+        record.revealCitation = source => {
+          record.select(source, true);
+          inspector.focus();
+          return true;
         };
         listView(record, panel); insert(answer, panel); return true;
       } catch { return false; }
@@ -825,5 +879,11 @@
     answers.set(answer, record); render(answer, record); return view(answer);
   }
   function view(answer) { return answer && typeof answer === 'object' ? answers.get(answer)?.view || null : null; }
-  return { begin, finalize, invalidate, restore, view, sourceLabel, sourceClassification };
+  function revealCitation(answer, marker) {
+    const record = answers.get(answer);
+    if (!attached(answer) || record?.view?.status !== 'ready' || !record.panel?.isConnected) return false;
+    const source = record.view.sources.find(item => item.cited && !item.ambiguous && item.marker === marker);
+    return Boolean(source && record.revealCitation?.(source));
+  }
+  return { begin, finalize, invalidate, restore, view, revealCitation, sourceLabel, sourceClassification };
 });

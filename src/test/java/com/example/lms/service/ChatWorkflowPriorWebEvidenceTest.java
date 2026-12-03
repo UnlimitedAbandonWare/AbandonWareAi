@@ -102,6 +102,19 @@ class ChatWorkflowPriorWebEvidenceTest {
     }
 
     @Test
+    void currentAttributeRequiresFreshEvidenceEvenWhenThePreviousPriceIsCitable() {
+        var price = webPassage("https://example.org/model", "The model price is $299.");
+        for (String current : List.of("아까 검색한 모델의 최신 가격은?", "앞서 검색한 모델의 최신 가격을 알려줘.")) {
+            var renewed = request(current).build();
+            assertFalse(ChatWorkflow.isPriorWebEvidenceRequest(renewed), current);
+            assertFalse(ChatWorkflow.hasReusablePriorWebEvidence(List.of(price), renewed), current);
+        }
+        var battery = webPassage("https://example.org/model", "The battery capacity is 5000 mAh.");
+        var stable = request("아까 검색한 모델의 배터리 용량은?").build();
+        assertTrue(ChatWorkflow.hasReusablePriorWebEvidence(List.of(battery), stable));
+    }
+
+    @Test
     void admitsOnlyAWholeTurnRecapWithItsEarlierSource() {
         String recap = "방금 답변의 버전과 그 근거를 한 문장으로 다시 설명해 줘. "
                 + "방금 참고한 원문 링크도 같이 적어 줘. 같은 질문이니 이미 확인한 근거를 활용해 줘.";

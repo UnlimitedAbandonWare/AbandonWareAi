@@ -185,8 +185,20 @@ public class BrainStateService {
                 new LinkedHashSet<>(c.entityNames()))).toList();
         var expanded = expandPrivate(namespace, facts, seeds, () -> !Thread.currentThread().isInterrupted());
         Set<String> selected = new LinkedHashSet<>(expanded.sources());
-        return candidates.stream().filter(c -> selected.contains(c.sourceRef().sourceId()))
-                .map(StoredChunk::sourceRef).distinct().limit(Math.max(1, Math.min(limit, 20))).toList();
+        var references = new LinkedHashMap<KgChunk.SourceRef, KgChunk.SourceRef>();
+        var matchCounts = new LinkedHashMap<KgChunk.SourceRef, Long>();
+        for (var candidate : candidates) {
+            var ref = candidate.sourceRef();
+            if (!selected.contains(ref.sourceId())) continue;
+            var source = new KgChunk.SourceRef(ref.sourceId(), ref.sourceRevision());
+            long matches = ref.attachmentChunkId().isBlank() ? 0 : candidate.entityNames().stream()
+                    .filter(entity -> lower.contains(entity.toLowerCase(Locale.ROOT))).count();
+            if (matches > matchCounts.getOrDefault(source, -1L)) {
+                matchCounts.put(source, matches);
+                references.put(source, ref);
+            }
+        }
+        return references.values().stream().limit(Math.max(1, Math.min(limit, 20))).toList();
     }
 
     public BrainSnapshot getBrainSnapshot(String sessionId, String domain, int recentLimit) {

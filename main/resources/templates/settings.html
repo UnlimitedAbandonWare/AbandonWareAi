@@ -68,7 +68,9 @@
       <p class="help">기억 저장을 켜면 채팅에서 <code>기억해: 이름=값</code>으로 항목을 저장하고, 새 대화에서 <code>기억 불러와: 이름</code>으로 읽을 수 있습니다. <code>기억 지워: 이름</code>은 저장한 항목을 삭제합니다.</p>
       <p class="help" id="reasoning-help">현재 설정 경로에서 지원이 확인된 사용자 추론 옵션이 없어 모델 기본값을 사용합니다.</p>
     </details>
-    <details class="settings-advanced" id="local-advanced"><summary id="local-advanced-summary">AI 사용 방식 · 기본 설정 따르기</summary><label>AI 사용 방식<select data-preference="modelSelectionMode" aria-describedby="mode-help local-status"><option value="">기본 설정 따르기</option><option value="preferred">선택한 AI를 우선 사용</option><option value="strict">이 AI만 사용</option><option value="oauth_api">OAuth → API만 · 로컬 제외</option><option value="auto">사용 가능한 AI에서 자동 선택</option></select></label><p class="help" id="mode-help">우선 사용은 허용된 대체 경로를 사용할 수 있습니다. 이 AI만 사용은 사용할 수 없어도 다른 AI로 바꾸지 않습니다. OAuth → API만은 선택한 OAuth가 명확히 거절된 경우에만 외부 API를 한 번 사용하며 로컬로 전환하지 않습니다. 추가 API 요금이 발생할 수 있습니다. 기본 설정 따르기와 자동 선택은 서로 다른 선택입니다.</p></details>
+    <details class="settings-advanced" id="local-advanced"><summary id="local-advanced-summary">AI 사용 방식 · 기본 설정 따르기</summary><label>AI 사용 방식<select data-preference="modelSelectionMode" aria-describedby="mode-help local-status"><option value="">기본 설정 따르기</option><option value="preferred">선택한 AI를 우선 사용</option><option value="strict">이 AI만 사용</option><option value="oauth_api">OAuth 우선 · 허용 화면에서만 API (공개 /chat은 OAuth 전용, 로컬 제외)</option><option value="auto">사용 가능한 AI에서 자동 선택</option></select></label>
+      <p class="help" id="mode-help">공개 /chat의 답변과 보조 LLM 생성은 ChatGPT OAuth만 사용합니다 (chat.llm.authOnly=true). 유료 API나 로컬 LLM으로 자동 전환하지 않습니다. 웹 검색, 임베딩, 리랭킹은 각각 설정된 제공자 정책을 따릅니다. 이 AI만 사용을 선택하면 다른 AI로 바꾸지 않습니다. API 사용이 허용된 화면에서는 추가 요금이 발생할 수 있습니다.</p>
+    </details>
     <details class="settings-advanced"><summary>답변 세부 기본값 · 비워 두면 서버 값 상속</summary>
       <div class="settings-grid">
         <label>실행 전략<select data-preference="executionMode"><option value="">기본 설정 따르기</option><option value="AUTO">자동 · 필요할 때 근거 보완</option><option value="STRIKE">빠르게 · 추가 질의 확장 끄기</option><option value="SELF_ASK">추가 검색 · 질의 확장</option></select></label>

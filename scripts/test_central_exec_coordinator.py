@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for central_exec_coordinator (CLI-level, isolated --store)."""
+import hashlib
 import json
 import os
 import stat
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,26 +57,39 @@ class CentralExecCoordinatorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 3)
         self.assertEqual(self.body(result)["reason"], "completion-scope-unproven")
 
-    def test_completed_ticket_requeues_same_bytes_after_a_verified_ticket(self):
+    def test_completed_ticket_requeues_same_bytes_only_after_a_new_claim(self):
         root = Path(self.tmp.name)
         source = root / 'main/resources/fixture.txt'
         source.parent.mkdir(parents=True)
-        source.write_text('before', encoding='utf-8')
         path = source.relative_to(root).as_posix()
+        postimage = hashlib.sha256(b'verified').hexdigest()
         with patch.object(coord, 'SCRIPT_DIR', root / 'scripts'):
             store = coord.Store(root / 'queue')
             claim = Namespace(worker='writer', path=[path], pid=os.getpid(), ttl_sec=300,
                               generation=None, run_id=None, allow_replace_stale=False)
-            self.assertEqual(coord.cmd_claim_edit(store, claim)[1], 0)
-            args = Namespace(worker='writer', path=[path], note='', completed_edit=True)
-            source.write_text('verified', encoding='utf-8')
-            previous = coord.cmd_enqueue_verify(store, args)[0]['ticket']
+
+            def complete(run_id):
+                source.write_bytes(b'before')
+                claimed, code = coord.cmd_claim_edit(store, claim)
+                self.assertEqual(code, 0)
+                receipt = claimed['claim']
+                args = Namespace(worker='writer', path=[path], note='', completed_edit=True,
+                                 claim_gen=receipt['generation'], claim_acquired_at=receipt['acquiredAt'],
+                                 run_id=run_id, expected_postimages=json.dumps({path: postimage}))
+                source.write_bytes(b'verified')
+                ticket, code = coord.cmd_enqueue_verify(store, args)
+                self.assertEqual(code, 0, ticket)
+                return args, ticket['ticket']
+
+            args, previous = complete('fixture-run-one')
             self.assertEqual(coord.cmd_enqueue_verify(store, args)[0]['ticket']['id'], previous['id'])
             with store.mutex():
                 state = store.load()
                 state['verifyQueue'][0]['state'] = 'verified'
                 store.save(state)
-            current = coord.cmd_enqueue_verify(store, args)[0]['ticket']
+            self.assertEqual(coord.cmd_enqueue_verify(store, args)[0]['ticket']['id'], previous['id'])
+            self.assertEqual(coord.cmd_release_edit(store, Namespace(**vars(args)))[1], 0)
+            _, current = complete('fixture-run-two')
         self.assertNotEqual(current['id'], previous['id'])
         self.assertEqual(current['state'], 'pending')
 
@@ -104,6 +119,23 @@ class CentralExecCoordinatorTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout)
         self.assertEqual(self.body(again)["claim"]["paths"],
                          ["a/b.py", "a/c.py"])
+
+    def test_claim_edit_extension_without_pid_preserves_live_owner_after_ttl(self):
+        store = coord.Store(Path(self.store) / "bound-owner")
+        now = coord.utc_now()
+        original = Namespace(worker="w1", path=["a/b.py"], pid=9876, ttl_sec=30)
+        extension = Namespace(worker="w1", path=["a/c.py"], pid=None, ttl_sec=30)
+        with patch.object(coord, "utc_now", return_value=now), \
+                patch.object(coord, "pid_state", return_value=("alive", 123)):
+            first, first_code = coord.cmd_claim_edit(store, original)
+            refreshed, refreshed_code = coord.cmd_claim_edit(store, extension)
+            self.assertEqual((first_code, refreshed_code), (0, 0))
+            self.assertEqual(refreshed["claim"]["paths"], ["a/b.py", "a/c.py"])
+            snapshot = store.load()
+            coord.reap_stale(snapshot, now + timedelta(seconds=31))
+        self.assertEqual(len(snapshot["claims"]), 1)
+        for key in ("pid", "pidStart", "hostHash"):
+            self.assertEqual(snapshot["claims"][0][key], first["claim"][key])
 
     def test_release_edit_frees_overlap(self):
         self.run_cli("claim-edit", "--worker", "w1", "--path", "a/b.py")

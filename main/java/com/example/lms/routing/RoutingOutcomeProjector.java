@@ -3,6 +3,9 @@ import com.example.lms.service.chat.ChatRunRegistry;
 import java.util.*;
 /** Typed same-run observations only; no history, prompt, exception or modelUsed mutation. */
 public final class RoutingOutcomeProjector {
+ private static final Set<String> REASON_CODES = Set.of("chat_oauth_required", "chat_oauth_only_transport_rejected",
+  "rate_limited", "quota_exceeded", "provider_unauthorized", "provider_not_configured", "backend_timeout",
+  "fallback_applied", "generation_failed", "not_observed");
  private RoutingOutcomeProjector(){}
  public record RoleOutcome(RoutingProfile.Role role,String configuredTarget,String configuredModelId,
   String configuredProvider,String effectiveTarget,String responseModelId,Integer attemptCount,Integer extraFallbackCallCount,String reasonCode){}
@@ -25,7 +28,7 @@ public final class RoutingOutcomeProjector {
     configured==null?null:id(configured.provider()),observation==null?null:id(observation.selectedTarget()),
     observation==null?null:id(observation.responseModelId()),observation==null?null:Math.max(0,observation.attemptCount()),
     observation==null?null:Math.max(0,observation.extraFallbackCallCount()),
-    observation==null || !Set.of("generation_failed","not_observed").contains(String.valueOf(observation.reasonCode()))?"not_observed":observation.reasonCode()));
+    observation==null || !REASON_CODES.contains(String.valueOf(observation.reasonCode()))?"not_observed":observation.reasonCode()));
   }
   var main=observations.stream().filter(o->o.role().name().startsWith("MAIN_")&&o.succeeded()&&id(o.responseModelId())!=null).toList();
   boolean adopted=main.size()==1 && outcome!=null && outcome.generationSucceeded()

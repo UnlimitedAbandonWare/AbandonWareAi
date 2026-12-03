@@ -1,6 +1,7 @@
 package com.example.lms.service;
 
 import com.example.lms.domain.enums.ExecutionMode;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.SearchDecision;
 import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.gptsearch.dto.SearchMode;
@@ -27,9 +28,15 @@ class ConversationContextCarryoverTest {
     @Test
     void searchRoutesCanonicalComparisonsAndKeepsSearchPolicyGuards() {
         var search = new SearchDecisionService();
-        String comparison = "가상 리그에서 아틀라스가 쎄냐？ 보레알이 세냐？";
+        String hypothetical = "가상 리그에서 아틀라스가 쎄냐？ 보레알이 세냐？";
+        var local = search.decide(hypothetical, SearchMode.AUTO, null, 7, false);
+        assertFalse(local.shouldSearch());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, local.route());
+
+        String comparison = "UEFA 챔피언스리그에서 레알 마드리드가 더 쎄냐？ 바이에른 뮌헨이 더 세냐？ 우승 횟수로 비교해 줘.";
         var auto = search.decide(comparison, SearchMode.AUTO, null, 7, false);
         assertTrue(auto.shouldSearch());
+        assertEquals(DynamicRagRoute.WEB_SEARCH_RAG, auto.route());
         assertEquals(SearchDecision.Depth.DEEP, auto.depth());
         assertEquals(7, auto.topK());
         assertFalse(search.decide(comparison, SearchMode.OFF, null, 7).shouldSearch());

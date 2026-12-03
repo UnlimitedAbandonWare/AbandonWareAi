@@ -14,7 +14,7 @@
   const LEGACY_REASONS = new Set(['VERIFIED_OK', 'CLIENT_CANCELLED', 'BUDGET_EXHAUSTED', 'PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'POLICY_SKIPPED']);
   const SUBSYSTEM_STATES = new Set(['VERIFIED_OK', 'SKIPPED_BY_POLICY', 'EXECUTED_NO_EVIDENCE', 'EXECUTION_FAILED', 'AUTH_OR_QUOTA_LIMITED', 'RECOVERED_BY_FALLBACK', 'PARTIAL_WITH_RESIDUAL_FAILURE']);
   const SUBSYSTEM_KEYS = ['overallState', 'legacyWebState', 'codexWebState', 'vectorRagState', 'graphRagState', 'agentOrchState'];
-  const CONTRIBUTING_LANES = new Set(['CODEX_WEB', 'LEGACY_WEB', 'VECTOR_RAG', 'GRAPH_RAG', 'LOCAL_DOCS', 'DIRECT_MODEL']);
+  const CONTRIBUTING_LANES = new Set(['CODEX_WEB', 'LEGACY_WEB', 'OPENAI_WEB', 'VECTOR_RAG', 'GRAPH_RAG', 'LOCAL_DOCS', 'DIRECT_MODEL']);
   const FUSION_METHODS = { RRF: 'RRF', WEIGHTED_RRF: '가중 RRF', SOFTMAX: 'Softmax', FLATTEN_FALLBACK: '순서대로 합치기' };
   const ROUTES = {
     DIRECT_ANSWER: '직접 답변', LITE_RAG: '경량 RAG', WEB_SEARCH_RAG: '웹 검색 RAG',
@@ -395,6 +395,422 @@
     return Object.freeze({ controllerFirstBodyMs: firstBody, serverElapsedMs, providerTtftObserved: false });
   }
 
+  const BLOCK_ASSEMBLY_STATE_LIST = Object.freeze([
+    'unseen', 'active', 'docked', 'graph_linked', 'compressed', 'reranked',
+    'detached_failed', 'fallback_active', 'skipped', 'assembled'
+  ]);
+  const BLOCK_ASSEMBLY_STATES = new Set(BLOCK_ASSEMBLY_STATE_LIST);
+  const BLOCK_ASSEMBLY_NODES = Object.freeze([
+    { id: 'plan', label: 'Plan / Route', order: 0 },
+    { id: 'web', label: 'Web Search', order: 1 },
+    { id: 'vector', label: 'Vector RAG', order: 2 },
+    { id: 'graph', label: 'Graph RAG', order: 3 },
+    { id: 'fusion', label: 'Fusion / Rerank', order: 4 },
+    { id: 'compression', label: 'Compression', order: 5 },
+    { id: 'answer', label: 'Answer Assembly', order: 6 },
+    { id: 'sources', label: 'Source Docking', order: 7 }
+  ].map((row) => Object.freeze(row)));
+  const LIVE_FINAL_STATUSES = new Set(['final', 'ready', 'complete', 'completed']);
+  const LIVE_ACTIVE_STATUSES = new Set(['running', 'active', 'started', 'in_progress', 'streaming']);
+  const LIVE_SUCCESS_STATUSES = new Set(['done', 'complete', 'completed', 'ok']);
+  const LIVE_FAILED_STATUSES = new Set(['warn', 'warning', 'error', 'failed', 'failure', 'timeout', 'cancelled', 'canceled']);
+  const LIVE_SKIPPED_STATUSES = new Set(['skipped', 'skipped_by_policy', 'disabled', 'off']);
+  const LIVE_STATUS_KEYS = Object.freeze(['status', 'streamStatus', 'state', 'type']);
+  const LIVE_BLOCK_KEYS = Object.freeze(['transformerBlocks', 'blocks']);
+  const LIVE_SIGNAL_KEYS = Object.freeze([...LIVE_STATUS_KEYS, 'ready', 'final', 'isFinal', ...LIVE_BLOCK_KEYS]);
+
+  function assemblyToken(value) {
+    return safeToken(value, /^[A-Za-z0-9_.:-]{1,80}$/);
+  }
+
+  function assemblyLabel(value, fallback) {
+    if (typeof value !== 'string') return fallback;
+    const trimmed = value.trim();
+    return /^[A-Za-z0-9][A-Za-z0-9 _/.()+\-]{0,79}$/.test(trimmed) ? trimmed : fallback;
+  }
+
+  function assemblyEvidence(items) {
+    return Object.freeze([...new Set((Array.isArray(items) ? items : [])
+      .filter((item) => typeof item === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(item)))]);
+  }
+
+  function assemblyDescriptor(def, state, evidence, extra = {}) {
+    const safeState = BLOCK_ASSEMBLY_STATES.has(state) ? state : 'unseen';
+    return Object.freeze({
+      id: def.id, label: def.label, order: def.order, state: safeState,
+      observed: safeState !== 'unseen', evidence: assemblyEvidence(evidence), ...extra
+    });
+  }
+
+  function firstAssemblyToken(...values) {
+    for (const value of values) {
+      const signal = assemblyToken(value);
+      if (signal) return signal;
+    }
+    return null;
+  }
+
+  function liveStatusToken(liveSignal) {
+    const meta = liveSignal?.meta;
+    const signal = firstAssemblyToken(liveSignal?.status, liveSignal?.streamStatus, liveSignal?.state, meta?.status, meta?.streamStatus, meta?.state, liveSignal?.type, meta?.type);
+    return signal ? signal.toLowerCase() : null;
+  }
+
+  function finalSignalObserved(liveSignal) {
+    if (!liveSignal || typeof liveSignal !== 'object') return false;
+    if (liveSignal.ready === true || liveSignal.final === true || liveSignal.isFinal === true) return true;
+    return LIVE_FINAL_STATUSES.has(liveStatusToken(liveSignal));
+  }
+
+  function assemblySubsystemStates(projection) {
+    const raw = projection?.subsystems?.states;
+    const out = {};
+    for (const key of SUBSYSTEM_KEYS) {
+      if (SUBSYSTEM_STATES.has(raw?.[key])) out[key] = raw[key];
+    }
+    return out;
+  }
+
+  function subsystemFailed(state) {
+    return state === 'EXECUTION_FAILED' || state === 'PARTIAL_WITH_RESIDUAL_FAILURE';
+  }
+
+  function subsystemFallback(state) {
+    return state === 'RECOVERED_BY_FALLBACK';
+  }
+
+  function subsystemSkipped(state) {
+    return state === 'SKIPPED_BY_POLICY';
+  }
+
+  function assemblyPlanStageRows(projection) {
+    const rows = projection?.planStages;
+    return Array.isArray(rows)
+      ? rows.filter((row) => typeof row?.stage === 'string' && typeof row?.status === 'string'
+        && Object.hasOwn(STAGE_NAMES, row.stage) && Object.hasOwn(PLAN_STATES, row.status))
+      : [];
+  }
+
+  function stageVerdict(stages, prefixes) {
+    const rows = stages.filter((row) => prefixes.some((prefix) => row.stage === prefix || row.stage.startsWith(prefix)));
+    if (rows.some((row) => row.status === 'failed')) return 'failed';
+    if (rows.some((row) => row.status === 'executed')) return 'executed';
+    if (rows.some((row) => row.status === 'unavailable' || row.status.startsWith('skipped_'))) return 'skipped';
+    return null;
+  }
+
+  function liveBlockState(id, status, projection) {
+    const subsystemStates = Object.values(assemblySubsystemStates(projection));
+    const fallbackObserved = subsystemStates.some(subsystemFallback) || projection?.lanes?.web?.codex?.rescuedLegacy === true;
+    const failureObserved = subsystemStates.some(subsystemFailed);
+    if (LIVE_SKIPPED_STATUSES.has(status)) return 'skipped';
+    if (LIVE_FAILED_STATUSES.has(status)) return 'detached_failed';
+    if ((id === 'recover' || id === 'recovery' || id === 'gateway') && fallbackObserved) return 'fallback_active';
+    if ((id === 'recover' || id === 'recovery') && failureObserved) return 'detached_failed';
+    if (id === 'recover' || id === 'recovery') {
+      return LIVE_ACTIVE_STATUSES.has(status) && !LIVE_SUCCESS_STATUSES.has(status) ? 'active' : 'unseen';
+    }
+    if (LIVE_ACTIVE_STATUSES.has(status) || LIVE_SUCCESS_STATUSES.has(status)) return 'active';
+    return 'unseen';
+  }
+
+  function normalizeLiveTransformerBlocks(liveSignal, projection) {
+    const rawList = Array.isArray(liveSignal?.transformerBlocks)
+      ? liveSignal.transformerBlocks
+      : (Array.isArray(liveSignal?.blocks) ? liveSignal.blocks : []);
+    const out = [];
+    const seen = new Set();
+    for (const row of rawList.slice(0, 32)) {
+      const id = assemblyToken(row?.id ?? row?.name ?? row?.type);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const statusToken = assemblyToken(row?.status ?? row?.state);
+      const status = statusToken ? statusToken.toLowerCase() : null;
+      const state = liveBlockState(id, status, projection);
+      const order = observedCount(row?.order, 1024);
+      const tookMs = observedCount(row?.tookMs, 3600000);
+      const evidence = ['live.transformerBlocks'];
+      if (state === 'fallback_active') evidence.push('subsystem.RECOVERED_BY_FALLBACK');
+      if (state === 'detached_failed' && !LIVE_FAILED_STATUSES.has(status)) evidence.push('subsystem.failure');
+      out.push(Object.freeze({
+        id,
+        label: assemblyLabel(row?.label, id),
+        phase: assemblyToken(row?.phase),
+        order: order === null ? out.length : order,
+        status,
+        state,
+        observed: state !== 'unseen',
+        reason: safeToken(row?.reason, /^[A-Za-z0-9_.:-]{1,64}$/),
+        tookMs,
+        evidence: assemblyEvidence(evidence)
+      }));
+    }
+    return Object.freeze(out);
+  }
+
+  function liveAssemblyState(liveBlocks, ids) {
+    const rows = liveBlocks.filter((row) => ids.includes(row.id) && row.state !== 'unseen');
+    if (rows.some((row) => row.state === 'detached_failed')) return 'detached_failed';
+    if (rows.some((row) => row.state === 'fallback_active')) return 'fallback_active';
+    if (rows.some((row) => row.state === 'active')) return 'active';
+    if (rows.length > 0 && rows.every((row) => row.state === 'skipped')) return 'skipped';
+    return null;
+  }
+
+  function compressionObserved(value) {
+    const before = observedCount(value?.before);
+    const after = observedCount(value?.after);
+    return before !== null && after !== null && after < before;
+  }
+
+  function fusionSignalObserved(value) {
+    const inputs = observedCount(value?.nonemptyInputs);
+    const output = observedCount(value?.outputCount);
+    return inputs !== null && output !== null && !(inputs === 0 && output > 0);
+  }
+
+  function canonicalAssemblyBlocks(projection, liveBlocks, finalReady) {
+    const states = assemblySubsystemStates(projection);
+    const subsystemValues = Object.values(states);
+    const stages = assemblyPlanStageRows(projection);
+    const web = projection?.lanes?.web;
+    const vector = projection?.lanes?.vector;
+    const graph = projection?.lanes?.graph;
+    const codex = web?.codex || {};
+    const rows = Array.isArray(web?.rows) ? web.rows.filter((row) => ['brave', 'naver'].includes(row?.provider)) : [];
+    const livePlan = liveAssemblyState(liveBlocks, ['plan', 'route']);
+    const liveFusion = liveAssemblyState(liveBlocks, ['rerank', 'compose']);
+    const liveAnswer = liveAssemblyState(liveBlocks, ['model', 'gateway', 'harmony', 'cfvm', 'recover', 'recovery']);
+    const anyFallback = subsystemValues.some(subsystemFallback) || codex.rescuedLegacy === true;
+    return Object.freeze(BLOCK_ASSEMBLY_NODES.map((def) => {
+      let state = 'unseen';
+      const evidence = [];
+      if (def.id === 'plan') {
+        const verdict = stageVerdict(stages, ['analyze.', 'expand.', 'narrow.', 'retrieve.']);
+        if (verdict === 'failed' || subsystemFailed(states.agentOrchState) || livePlan === 'detached_failed') {
+          state = 'detached_failed';
+          if (verdict === 'failed') evidence.push('planStages.failed');
+          else if (subsystemFailed(states.agentOrchState)) evidence.push('subsystem.failure');
+          else evidence.push('live.transformerBlocks');
+        } else if (Object.hasOwn(ROUTES, projection?.route?.id) || verdict === 'executed' || livePlan === 'active') {
+          state = 'active';
+          if (Object.hasOwn(ROUTES, projection?.route?.id)) evidence.push('route');
+          if (verdict === 'executed') evidence.push('planStages.executed');
+          if (livePlan === 'active') evidence.push('live.transformerBlocks');
+        } else if (subsystemSkipped(states.agentOrchState) || verdict === 'skipped' || livePlan === 'skipped') {
+          state = 'skipped';
+          if (subsystemSkipped(states.agentOrchState)) evidence.push('subsystem.SKIPPED_BY_POLICY');
+          else if (verdict === 'skipped') evidence.push('planStages.skipped');
+          else evidence.push('live.transformerBlocks');
+        }
+      } else if (def.id === 'web') {
+        const laneStates = [states.legacyWebState, states.codexWebState].filter(Boolean);
+        const receiptRows = rows.filter((row) => ['receipt_observed', 'cache_observed'].includes(row?.evidenceLevel)
+          && ['OK', 'TRUE_ZERO', 'FILTER_ZERO', 'CACHE_HIT'].includes(row?.outcome));
+        const positiveRows = rows.some((row) => !row?.hasConflict
+          && ['receipt_observed', 'cache_observed'].includes(row?.evidenceLevel)
+          && ['OK', 'CACHE_HIT'].includes(row?.outcome)
+          && observedCount(row?.keptCount) > 0);
+        const codexPositive = observedCount(codex.contributedCount) > 0 || codex.deliveryState === 'DELIVERED_TO_ANSWER';
+        if (laneStates.some(subsystemFailed) || rows.some((row) => row?.outcome === 'FAIL_SOFT')) {
+          state = 'detached_failed';
+          evidence.push(laneStates.some(subsystemFailed) ? 'subsystem.failure' : 'searchRows.FAIL_SOFT');
+        } else if (laneStates.some(subsystemFallback) || codex.rescuedLegacy === true) {
+          state = 'fallback_active';
+          evidence.push(codex.rescuedLegacy === true ? 'codex.rescuedLegacy' : 'subsystem.RECOVERED_BY_FALLBACK');
+        } else if (web?.requested === false || web?.outcome === 'DISABLED_BY_REQUEST' || laneStates.some(subsystemSkipped)
+            || (rows.length > 0 && rows.every((row) => row?.outcome === 'SKIPPED'))) {
+          state = 'skipped';
+          if (web?.requested === false || web?.outcome === 'DISABLED_BY_REQUEST') evidence.push('web.disabled');
+          else if (laneStates.some(subsystemSkipped)) evidence.push('subsystem.SKIPPED_BY_POLICY');
+          else evidence.push('searchRows.SKIPPED');
+        } else if (positiveRows || codexPositive) {
+          state = 'docked';
+          if (positiveRows) evidence.push('searchRows.kept');
+          if (observedCount(codex.contributedCount) > 0) evidence.push('codex.contributed');
+          if (codex.deliveryState === 'DELIVERED_TO_ANSWER') evidence.push('delivery.delivered');
+        } else if (receiptRows.length > 0 || codex.searchObserved === true || laneStates.includes('EXECUTED_NO_EVIDENCE')) {
+          state = 'active';
+          if (receiptRows.length > 0) evidence.push('searchRows.receipt');
+          if (codex.searchObserved === true) evidence.push('codex.searchObserved');
+          if (laneStates.includes('EXECUTED_NO_EVIDENCE')) evidence.push('subsystem.EXECUTED_NO_EVIDENCE');
+        } else if (rows.some((row) => row?.evidenceLevel === 'start_observed') || codex.invoked === true) {
+          state = 'active';
+          evidence.push(rows.some((row) => row?.evidenceLevel === 'start_observed') ? 'web.startObserved' : 'codex.invoked');
+        }
+      } else if (def.id === 'vector') {
+        if (subsystemFailed(states.vectorRagState) || vector?.outcome === 'ERROR') {
+          state = 'detached_failed';
+          evidence.push(subsystemFailed(states.vectorRagState) ? 'subsystem.failure' : 'vector.ERROR');
+        } else if (subsystemFallback(states.vectorRagState)) {
+          state = 'fallback_active';
+          evidence.push('subsystem.RECOVERED_BY_FALLBACK');
+        } else if (vector?.requested === false || vector?.outcome === 'DISABLED_BY_REQUEST' || vector?.outcome === 'NOT_RUN' || subsystemSkipped(states.vectorRagState)) {
+          state = 'skipped';
+          if (vector?.requested === false || vector?.outcome === 'DISABLED_BY_REQUEST') evidence.push('vector.disabled');
+          else if (subsystemSkipped(states.vectorRagState)) evidence.push('subsystem.SKIPPED_BY_POLICY');
+          else evidence.push('vector.NOT_RUN');
+        } else if (!vector?.hasConflict && vector?.evidenceLevel === 'receipt_observed' && vector?.outcome === 'OK' && observedCount(vector?.keptCount) > 0) {
+          state = 'docked';
+          evidence.push('vector.receipt.kept');
+        } else if (!vector?.hasConflict && (vector?.evidenceLevel === 'receipt_observed' || states.vectorRagState === 'EXECUTED_NO_EVIDENCE')) {
+          state = 'active';
+          evidence.push(vector?.evidenceLevel === 'receipt_observed' ? 'vector.receipt' : 'subsystem.EXECUTED_NO_EVIDENCE');
+        }
+      } else if (def.id === 'graph') {
+        if (subsystemFailed(states.graphRagState)) {
+          state = 'detached_failed';
+          evidence.push('subsystem.failure');
+        } else if (subsystemFallback(states.graphRagState)) {
+          state = 'fallback_active';
+          evidence.push('subsystem.RECOVERED_BY_FALLBACK');
+        } else if (subsystemSkipped(states.graphRagState) || ['disabled_by_request', 'excluded_by_plan'].includes(graph?.reason)) {
+          state = 'skipped';
+          evidence.push(subsystemSkipped(states.graphRagState) ? 'subsystem.SKIPPED_BY_POLICY' : 'graph.excluded');
+        } else if (graph?.activated === true || graph?.evidenceLevel === 'start_observed') {
+          state = 'graph_linked';
+          evidence.push('graph.kgActivated');
+        }
+      } else if (def.id === 'fusion') {
+        const verdict = stageVerdict(stages, ['fuse.', 'rerank.', 'diversity.']);
+        const fusionValid = fusionSignalObserved(projection?.fusion);
+        const fusionMethod = fusionValid && ['WEIGHTED_RRF', 'RRF', 'SOFTMAX'].includes(projection?.fusion?.method) ? projection.fusion.method : null;
+        if (verdict === 'failed' || liveFusion === 'detached_failed') {
+          state = 'detached_failed';
+          evidence.push(verdict === 'failed' ? 'planStages.failed' : 'live.transformerBlocks');
+        } else if (fusionMethod || verdict === 'executed') {
+          state = 'reranked';
+          evidence.push(fusionMethod ? 'fusion.method' : 'planStages.executed');
+        } else if ((fusionValid && projection?.fusion?.method === 'FLATTEN_FALLBACK') || liveFusion === 'active') {
+          state = 'active';
+          evidence.push(fusionValid && projection?.fusion?.method === 'FLATTEN_FALLBACK' ? 'fusion.method' : 'live.transformerBlocks');
+        } else if (verdict === 'skipped' || liveFusion === 'skipped') {
+          state = 'skipped';
+          evidence.push(verdict === 'skipped' ? 'planStages.skipped' : 'live.transformerBlocks');
+        }
+      } else if (def.id === 'compression') {
+        const memory = compressionObserved(projection?.memoryCompression);
+        const document = compressionObserved(projection?.documentCompression);
+        if (memory || document) {
+          state = 'compressed';
+          if (memory) evidence.push('memoryCompression');
+          if (document) evidence.push('documentCompression');
+        }
+      } else if (def.id === 'answer') {
+        const answerVerdict = stageVerdict(stages, ['answer.']);
+        if (finalReady) {
+          state = 'assembled';
+          evidence.push('ready.final');
+        } else if (subsystemFailed(states.overallState) || answerVerdict === 'failed' || liveAnswer === 'detached_failed') {
+          state = 'detached_failed';
+          if (subsystemFailed(states.overallState)) evidence.push('subsystem.failure');
+          else if (answerVerdict === 'failed') evidence.push('planStages.failed');
+          else evidence.push('live.transformerBlocks');
+        } else if (anyFallback || liveAnswer === 'fallback_active') {
+          state = 'fallback_active';
+          if (subsystemValues.some(subsystemFallback)) evidence.push('subsystem.RECOVERED_BY_FALLBACK');
+          if (codex.rescuedLegacy === true) evidence.push('codex.rescuedLegacy');
+          if (liveAnswer === 'fallback_active') evidence.push('live.transformerBlocks');
+        } else if (safeToken(projection?.observedModel, /^[A-Za-z0-9][A-Za-z0-9._/:+\-]{0,199}$/) || answerVerdict === 'executed' || liveAnswer === 'active') {
+          state = 'active';
+          if (safeToken(projection?.observedModel, /^[A-Za-z0-9][A-Za-z0-9._/:+\-]{0,199}$/)) evidence.push('observedModel');
+          if (answerVerdict === 'executed') evidence.push('planStages.executed');
+          if (liveAnswer === 'active') evidence.push('live.transformerBlocks');
+        } else if (subsystemSkipped(states.overallState) || answerVerdict === 'skipped') {
+          state = 'skipped';
+          evidence.push(subsystemSkipped(states.overallState) ? 'subsystem.SKIPPED_BY_POLICY' : 'planStages.skipped');
+        }
+      } else if (def.id === 'sources') {
+        const counts = projection?.sourceCounts || {};
+        const countObserved = [counts.promptCitable, counts.publicEvidence, counts.bodyCitations].some((value) => observedCount(value) !== null);
+        if (codex.deliveryState === 'PROMOTED_WITHHELD_AT_RELEASE') {
+          state = 'detached_failed';
+          evidence.push('delivery.withheld');
+        } else if (codex.deliveryState === 'DELIVERED_TO_ANSWER' || countObserved) {
+          state = 'docked';
+          evidence.push(codex.deliveryState === 'DELIVERED_TO_ANSWER' ? 'delivery.delivered' : 'sourceCounts');
+        }
+      }
+      return assemblyDescriptor(def, state, evidence);
+    }));
+  }
+
+  function projectBlockAssembly(projection, liveSignal = {}) {
+    const finalReady = finalSignalObserved(liveSignal);
+    const liveBlocks = normalizeLiveTransformerBlocks(liveSignal, projection);
+    const blocks = canonicalAssemblyBlocks(projection, liveBlocks, finalReady);
+    const counts = Object.fromEntries(BLOCK_ASSEMBLY_STATE_LIST.map((state) => [state, 0]));
+    for (const block of blocks) counts[block.state] += 1;
+    const observed = blocks.filter((block) => block.observed).length;
+    const transformerObserved = liveBlocks.filter((block) => block.observed).length;
+    const anyDetached = blocks.some((block) => block.state === 'detached_failed') || liveBlocks.some((block) => block.state === 'detached_failed');
+    const anyFallback = blocks.some((block) => block.state === 'fallback_active') || liveBlocks.some((block) => block.state === 'fallback_active');
+    const anyAssembled = blocks.some((block) => block.state === 'assembled');
+    const anyActive = blocks.some((block) => ['active', 'docked', 'graph_linked', 'compressed', 'reranked'].includes(block.state))
+      || liveBlocks.some((block) => block.state === 'active');
+    const anySkipped = blocks.some((block) => block.state === 'skipped') || liveBlocks.some((block) => block.state === 'skipped');
+    const state = anyDetached ? 'detached_failed'
+      : anyFallback ? 'fallback_active'
+        : anyAssembled ? 'assembled'
+          : anyActive ? 'active'
+            : anySkipped ? 'skipped' : 'unseen';
+    const status = liveStatusToken(liveSignal);
+    const byId = Object.fromEntries([
+      ...liveBlocks.map((block) => [block.id, block]),
+      ...blocks.map((block) => [block.id, block])
+    ]);
+    return Object.freeze({
+      version: 1,
+      state,
+      final: finalReady,
+      ready: finalReady,
+      live: !finalReady && (LIVE_ACTIVE_STATUSES.has(status) || liveBlocks.some((block) => block.state === 'active')),
+      liveStatus: status,
+      blocks,
+      transformerBlocks: liveBlocks,
+      byId: Object.freeze(byId),
+      counts: Object.freeze({
+        ...counts,
+        total: blocks.length,
+        observed,
+        transformerTotal: liveBlocks.length,
+        transformerObserved
+      })
+    });
+  }
+
+  function priorLiveSignal(blockAssembly) {
+    if (!blockAssembly || typeof blockAssembly !== 'object') return {};
+    const signal = {
+      status: blockAssembly.liveStatus,
+      final: blockAssembly.final,
+      ready: blockAssembly.ready
+    };
+    if (Array.isArray(blockAssembly.transformerBlocks) && blockAssembly.transformerBlocks.length > 0) {
+      signal.transformerBlocks = blockAssembly.transformerBlocks;
+    }
+    return signal;
+  }
+
+  function mergedLiveSignal(baseAssembly, summary, fields) {
+    const out = {};
+    for (const source of [priorLiveSignal(baseAssembly), summary, fields]) {
+      if (!source || typeof source !== 'object') continue;
+      const meta = hasOwn(source, 'meta') ? source.meta : null;
+      if (LIVE_STATUS_KEYS.some((key) => hasOwn(source, key) || hasOwn(meta, key))) {
+        for (const key of LIVE_STATUS_KEYS) delete out[key];
+        out.meta = meta;
+      }
+      if (LIVE_BLOCK_KEYS.some((key) => hasOwn(source, key))) {
+        for (const key of LIVE_BLOCK_KEYS) delete out[key];
+      }
+      for (const key of LIVE_SIGNAL_KEYS) {
+        if (hasOwn(source, key)) out[key] = source[key];
+      }
+    }
+    return out;
+  }
+
   function buildMechanismProjection(prev, summary, fields, options = {}) {
     const base = options?.rebind ? null : (prev || summary?.mechanismProjection || null);
     const route = projectRoute(base, fields);
@@ -414,7 +830,7 @@
     const provider = hasOwn(fields?.executionTrace?.facts, 'observedProvider') || hasOwn(fields, 'observedProvider')
       ? safeToken(fields?.executionTrace?.facts?.observedProvider ?? fields?.observedProvider, /^[A-Za-z0-9_.:-]{1,80}$/)
       : (base?.observedProvider ?? summary?.observedProvider ?? null);
-    return Object.freeze({
+    const projected = Object.freeze({
       version: 1, route, planStages, subsystems, lanes,
       fusion: projectFusion(base, fields),
       memoryCompression: comp.memoryCompression,
@@ -428,10 +844,13 @@
       recoveryObserved: false,
       accuracyPercent: null
     });
+    const liveSignal = options?.rebind ? mergedLiveSignal(null, {}, fields) : mergedLiveSignal(base?.blockAssembly, summary, fields);
+    return Object.freeze({ ...projected, blockAssembly: projectBlockAssembly(projected, liveSignal) });
   }
 
   return Object.freeze({
-    observedCount, formatObservedCount, buildMechanismProjection,
+    observedCount, formatObservedCount, buildMechanismProjection, projectBlockAssembly,
+    BLOCK_ASSEMBLY_STATES: BLOCK_ASSEMBLY_STATE_LIST,
     LABELS: Object.freeze({ ROUTES, ROUTE_REASONS, PLAN_STATES, STAGE_NAMES, FUSION_METHODS })
   });
 });

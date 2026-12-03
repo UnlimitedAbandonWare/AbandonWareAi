@@ -61,6 +61,7 @@ public class GuardContext {
 
     // plan-driven guard knobs
     private Integer minCitations;
+    private Integer nonPlanMinCitations;
     private final Map<String, Object> planOverrides = new ConcurrentHashMap<>();
 
     /**
@@ -225,6 +226,15 @@ public class GuardContext {
 
     public void setMinCitations(Integer minCitations) {
         this.minCitations = minCitations;
+        this.nonPlanMinCitations = minCitations;
+    }
+
+    public void setPlanMinCitations(Integer minCitations) {
+        this.minCitations = minCitations;
+    }
+
+    public Integer getNonPlanMinCitations() {
+        return nonPlanMinCitations;
     }
 
     public Map<String, Object> getPlanOverrides() {
@@ -695,6 +705,7 @@ public Double planDouble(String key) {
         c.onnxScore = this.onnxScore;
         c.officialOnly = this.officialOnly;
         c.minCitations = this.minCitations;
+        c.nonPlanMinCitations = this.nonPlanMinCitations;
 
         try {
             c.planOverrides.putAll(this.planOverrides);

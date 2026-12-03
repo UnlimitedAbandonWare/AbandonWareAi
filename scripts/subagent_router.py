@@ -21,8 +21,9 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+for _p in (str(REPO_ROOT), str(SCRIPT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from cli_subagent_interface import (  # noqa: E402
     ErrorClass,
@@ -81,8 +82,28 @@ def default_health_snapshots(
     """Assemble current provider health snapshots from live probes or supplied overrides."""
     snaps: dict[str, ProviderHealthSnapshot] = {}
 
-    # 1. Devin
+    # 1. Devin (unified passive observation when no test override supplied)
     ds = dict(devin_state or {})
+    if not ds:
+        try:
+            from scripts.orch.passive_capacity import read_unified_devin_capacity  # type: ignore
+            uni = read_unified_devin_capacity(root, count_os_processes=False)
+            ds = {
+                "available": True,
+                "occupied": int(uni.get("occupied") or 0),
+                "limit": int(uni.get("effectiveCap") or 0),
+                "inCooldown": bool(uni.get("inCooldown")),
+                "cooldownUntilUtc": str(uni.get("cooldownUntilUtc") or ""),
+                "cooldownScope": str(uni.get("cooldownScope") or "none"),
+                "probePending": bool(uni.get("probePending")),
+                "authBlocked": bool(uni.get("authBlocked")),
+                "saturated": int(uni.get("actionableHeadroom") or 0) <= 0,
+                "reason": str(uni.get("blockerReason") or "ready"),
+                "readinessCheckedAtUtc": str(uni.get("observedAtUtc") or ""),
+                "metadata": {"circuitBreakerState": uni.get("circuitBreakerState"), "configuredCeiling": uni.get("configuredCeiling")},
+            }
+        except Exception:
+            pass
     if "elasticVerified" not in ds:
         elastic = evaluate_devin_elastic_status(now=now, catalog=devin_catalog)
         ds.setdefault("freeOk", bool(elastic.get("ok")))
@@ -104,10 +125,15 @@ def default_health_snapshots(
         occupied=d_occ,
         limit=max(0, d_lim),
         in_cooldown=d_cd,
+        cooldown_until_utc=str(ds.get("cooldownUntilUtc") or ""),
+        cooldown_scope=str(ds.get("cooldownScope") or ("account" if d_cd else "none")),
+        probe_pending=bool(ds.get("probePending")),
         auth_blocked=d_auth,
         error_class=(ErrorClass.AUTH_ERROR if d_auth else ErrorClass.RATE_LIMIT if d_cd else ErrorClass.BILLING_BLOCKED if not ds.get("freeOk", True) else ErrorClass.NONE),
         reason=str(ds.get("reason") or ds.get("elasticReason") or ds.get("status") or ("ready" if d_healthy else "devin_unavailable")),
         models=["swe-2-1-max", "swe-2-max", "swe-2-flash-max"],
+        readiness_checked_at_utc=str(ds.get("readinessCheckedAtUtc") or ""),
+        metadata=dict(ds.get("metadata") or {}),
     )
 
     # 2. Grok CLI
@@ -143,6 +169,14 @@ def default_health_snapshots(
 
     # 3. SOL 6.2
     ss = dict(sol_state or {})
+    if not ss:
+        try:
+            from scripts.orch.eye.hysteresis_governor import inspect_registered_sol_models  # type: ignore
+            cat = inspect_registered_sol_models()
+            sol62_ok = bool(cat.get("sol62Available"))
+        except Exception:
+            sol62_ok = True
+        ss = {"available": sol62_ok, "healthy": sol62_ok, "reason": "ready" if sol62_ok else "sol_model_unregistered"}
     s_avail = bool(ss.get("available", True))
     s_cd = bool(ss.get("inCooldown") or ss.get("httpStatus") == 429)
     s_auth = bool(ss.get("authBlocked") or ss.get("httpStatus") in (401, 403))
@@ -162,8 +196,32 @@ def default_health_snapshots(
         models=["gpt-6.2-sol"],
     )
 
-    # 4. Junie Lite (optional)
+    # 4. Junie Lite (passive policy & binary check)
     js = dict(junie_state or {})
+    if not js and junie_state is None:
+        try:
+            import os
+            import junie_provider_adapter as jpa  # type: ignore
+            roles_j = jpa.read_roles_config(root)
+            sanitized_env = jpa.policy.sanitized_junie_env(os.environ)
+            pol_j = jpa.policy.check_free_tier_policy(
+                requested_tier=jpa.policy.JUNIE_FREE_TIER,
+                model_arg=jpa.policy.JUNIE_FREE_TIER,
+                env=sanitized_env,
+                policy_recheck_kst=str(roles_j.get("policyRecheckKst") or jpa.policy.DEFAULT_POLICY_RECHECK_KST),
+            )
+            exe_j = jpa.resolve_junie_exe()
+            j_en = bool(roles_j.get("enabled") and pol_j.get("ok") and exe_j)
+            js = {
+                "available": j_en,
+                "healthy": j_en,
+                "allowEdit": bool(roles_j.get("allowEdit", False)),
+                "limit": int(roles_j.get("maxConcurrent") or 3),
+                "occupied": int(jpa.count_active_junie_processes() if hasattr(jpa, "count_active_junie_processes") else 0),
+                "reason": str(pol_j.get("reason") or ("ready" if j_en else "junie_unavailable")),
+            }
+        except Exception:
+            js = {}
     if js:
         j_avail = bool(js.get("available", False))
         j_healthy = bool(js.get("healthy", j_avail and not js.get("billingRisk")))
@@ -178,6 +236,35 @@ def default_health_snapshots(
             reason=str(js.get("reason") or ("ready" if j_healthy else "junie_unavailable")),
             models=["junie-lite"],
         )
+
+    # 5. Antigravity CLI (operator-owned manual handoff lane; automated child launch forbidden)
+    snaps["antigravity_cli"] = ProviderHealthSnapshot(
+        provider="antigravity_cli",
+        available=False,
+        healthy=False,
+        supports_edit=False,
+        supports_read_only=True,
+        cost_tier="auth",
+        limit=1,
+        manual_only=True,
+        reason="manual_handoff_only_account_protected",
+        models=[],
+        metadata={"handoffTool": "scripts/orchestra_paste.py --continuation"},
+    )
+
+    # 6. Rule Breaker & Local Ollama read-only analyzer
+    rb_pkg = root / "rule-breaker" / "package.json"
+    snaps["rule_breaker"] = ProviderHealthSnapshot(
+        provider="rule_breaker",
+        available=rb_pkg.is_file(),
+        healthy=rb_pkg.is_file(),
+        supports_edit=False,
+        supports_read_only=True,
+        cost_tier="local",
+        limit=1,
+        reason="ready_local_readonly" if rb_pkg.is_file() else "rule_breaker_unavailable",
+        models=["rulecheck", "qwen3.6-27b-coding:q4_k_m", "qwen3.8-27b-coding:ud-q4_k_m"],
+    )
 
     if extra_snapshots:
         for pid, snap in extra_snapshots.items():
@@ -244,12 +331,41 @@ def route_task(
 
     eligible: list[str] = []
     skipped: dict[str, str] = {}
-    for pid in preferred_order:
+    allowed_set = set(spec.allowed_providers) if spec.allowed_providers else None
+    pinned_model = str(spec.model or "").strip()
+    allow_switch = bool(spec.allow_model_switch)
+    if pinned_model and re.search(r"(?i)lightning|ultrafast|\bcloud\b|paid", pinned_model):
+        return {
+            "ok": False,
+            "provider": None,
+            "model": None,
+            "reason": "pinned_paid_or_ultrafast_blocked",
+            "errorClass": ErrorClass.BILLING_BLOCKED.value,
+            "fallbackChain": [],
+        }
+
+    # Keep local analyzer last unless explicitly requested via allowed_providers
+    ordered = [p for p in preferred_order if p not in ("antigravity_cli", "rule_breaker")]
+    if allowed_set and "rule_breaker" in allowed_set:
+        ordered.append("rule_breaker")
+    elif "rule_breaker" in snaps and "rule_breaker" not in ordered:
+        ordered.append("rule_breaker")
+
+    for pid in ordered:
         if pid in excluded:
             skipped[pid] = "excluded_prior_failure"
             continue
+        if allowed_set is not None and pid not in allowed_set:
+            skipped[pid] = "provider_not_allowed"
+            continue
         snap = snaps.get(pid)
         if snap is None:
+            continue
+        if snap.manual_only:
+            skipped[pid] = "manual_handoff_only"
+            continue
+        if snap.cost_tier == "paid":
+            skipped[pid] = "paid_fallback_blocked"
             continue
         if snap.auth_blocked:
             skipped[pid] = "auth_blocked_no_retry"
@@ -263,6 +379,9 @@ def route_task(
         if spec.access == "edit" and not snap.supports_edit:
             skipped[pid] = "read_only_only"
             continue
+        if pinned_model and not allow_switch and pinned_model not in (snap.models or []):
+            skipped[pid] = f"pinned_model_unsupported:{pinned_model}"
+            continue
         eligible.append(pid)
 
     if not eligible:
@@ -270,7 +389,7 @@ def route_task(
             "ok": False,
             "provider": None,
             "model": None,
-            "reason": "no_eligible_provider",
+            "reason": "pinned_model_unavailable" if (pinned_model and not allow_switch) else "no_eligible_provider",
             "errorClass": ErrorClass.RATE_LIMIT.value,
             "fallbackChain": [],
             "skipped": skipped,
@@ -284,7 +403,7 @@ def route_task(
     elif chosen != "grok" and "grok" in skipped:
         reason = f"conditional_fallback_from_grok:{skipped['grok']}"
 
-    model = chosen_snap.models[0] if chosen_snap.models else ""
+    model = pinned_model if (pinned_model and not allow_switch) else (chosen_snap.models[0] if chosen_snap.models else "")
     return {
         "ok": True,
         "provider": chosen,

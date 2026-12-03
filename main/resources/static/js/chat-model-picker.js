@@ -252,6 +252,10 @@
     const filter = panel.querySelector("[data-model-filter]");
     const list = panel.querySelector("[data-model-results]");
     const status = panel.querySelector("[data-model-catalog-status]");
+    function setCatalogStatus(message) {
+      status.textContent = message + " 공개 /chat의 답변과 보조 LLM 생성은 ChatGPT OAuth 전용이며 유료 API로 자동 전환하지 않습니다."
+        + " 웹 검색, 임베딩, 리랭킹은 각각 설정된 제공자를 사용합니다.";
+    }
     const countLine = panel.querySelector("[data-model-count]");
     const moreButton = panel.querySelector("[data-model-more]");
     const closer = panel.querySelector("[data-model-close]");
@@ -577,9 +581,9 @@
           if (!current()) return;
           if ([401, 403, 429].includes(response.status)) {
             terminalRecheckStatus = response.status;
-            status.textContent = response.status === 429
+            setCatalogStatus(response.status === 429
               ? "요청 한도로 모델 재확인을 중단했습니다. 현재 선택은 유지합니다."
-              : "인증 또는 권한 응답으로 모델 재확인을 중단했습니다. 현재 선택은 유지합니다.";
+              : "인증 또는 권한 응답으로 모델 재확인을 중단했습니다. 현재 선택은 유지합니다.");
             return;
           }
         } catch { /* a nonterminal transport failure still permits one metadata refresh */ }
@@ -616,7 +620,7 @@
       const current = () => ticket === catalogTicket && context === connectionContextEpoch
         && (!options.recheckCurrent || options.recheckCurrent());
       catalogCurrent = false;
-      status.textContent = "설치 모델과 연결 상태 확인 중…";
+      setCatalogStatus("설치 모델과 연결 상태 확인 중…");
       select.dataset.awxModelCatalogHydrated = "false";
       doc.dispatchEvent(new CustomEvent("chat:model-catalog", { detail: { ready: false } }));
       try {
@@ -658,7 +662,7 @@
         const applyDefault = !options.preserveSelection && defaultChoice && untouchedFreshChat();
         const previous = applyDefault ? defaultChoice.id : select.value;
         renderNativeOptions(previous);
-        status.textContent = choices.filter(row => row.selectable).length + "개 선택 가능 · 목록 확인은 실제 생성 성공을 뜻하지 않습니다.";
+        setCatalogStatus(choices.filter(row => row.selectable).length + "개 선택 가능 · 목록 확인은 실제 생성 성공을 뜻하지 않습니다.");
         if (applyDefault) {
           defaultApplied = true;
           automaticDefaultActive = true;
@@ -679,9 +683,9 @@
         return { ok: true, oauthCount: choices.filter(row => row.selectable && (row.provider === "chatgpt_oauth" || row.endpointId === "chatgpt-oauth")).length };
       } catch {
         if (!current()) return { ok: false };
-        status.textContent = choices.length
+        setCatalogStatus(choices.length
           ? "모델 상태를 새로 확인하지 못했습니다. 이전 목록을 유지합니다."
-          : "모델 상태를 확인하지 못했습니다. 서버 연결 후 다시 확인해 주세요.";
+          : "모델 상태를 확인하지 못했습니다. 서버 연결 후 다시 확인해 주세요.");
         select.dataset.awxModelCatalogHydrated = "false";
         doc.dispatchEvent(new CustomEvent("chat:model-catalog", { detail: { ready: false } }));
         if (terminalCatalogStatus) render();

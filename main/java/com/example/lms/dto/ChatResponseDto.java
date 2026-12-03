@@ -8,6 +8,16 @@ import java.util.List;
 
 @Getter
 public class ChatResponseDto {
+    public enum AnswerPersistence { PERSISTED, EPHEMERAL, FAILED, CANCELLED }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private AnswerPersistence answerPersistence;
+
+    public ChatResponseDto withAnswerPersistence(AnswerPersistence persistence) {
+        this.answerPersistence = persistence;
+        return this;
+    }
+
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private AnswerExecutionTrace executionTrace;
 

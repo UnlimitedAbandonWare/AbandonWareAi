@@ -277,15 +277,28 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                 (rs, row) -> new String[]{rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4)}, key);
         if (rows.isEmpty()) return false;
         var prior=rows.get(0);boolean same = prior[0].equals(fingerprint);
-        if (same && "COMPLETED".equals(prior[1]) && prior[2]!=null) {
+        String replay = same && "COMPLETED".equals(prior[1]) ? replayableBody(prior[2]) : null;
+        if (replay != null) {
             response.setStatus(200);response.setCharacterEncoding("UTF-8");response.setContentType(prior[3]);
             response.setHeader("Cache-Control","no-store");response.setHeader("X-Idempotent-Replay","true");
             response.setHeader("Access-Control-Expose-Headers","X-Idempotent-Replay");
-            response.getWriter().write("text/event-stream".equals(prior[3])?"event: final\ndata: "+prior[2]+"\n\n":prior[2]);
+            response.getWriter().write("text/event-stream".equals(prior[3])?"event: final\ndata: "+replay+"\n\n":replay);
             return true;
         }
         reject(response, 409, same ? "idempotency_duplicate" : "idempotency_payload_mismatch", 0);
         return true;
+    }
+
+    private String replayableBody(String stored) {
+        if (stored == null) return null;
+        try {
+            var receipt = json.readTree(stored);
+            var body = receipt.path("body");
+            return receipt.path("receiptVersion").asInt() == 1 && body.isObject()
+                    ? json.writeValueAsString(body) : null;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            return null;
+        }
     }
     /** Capture only hashes; the returned function never retains a servlet request or live content. */
     public Runnable costCheck(HttpServletRequest request) {
@@ -344,17 +357,34 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         private final AtomicBoolean finished = new AtomicBoolean();
         Claim(String key, String token, boolean stream) { this.key = key; this.token = token; this.stream=stream; }
         void complete(Object result) {
-            boolean valid = stream ? result instanceof com.example.lms.dto.ChatStreamEvent event && "final".equals(event.type())
-                    : result instanceof com.example.lms.dto.ChatResponseDto;
-            if (!valid || !finished.compareAndSet(false,true)) return;
+            var persistence = stream
+                    ? result instanceof com.example.lms.dto.ChatStreamEvent event
+                        && "final".equals(event.type()) && event.generationTermination() == null
+                            ? event.answerPersistence() : null
+                    : result instanceof com.example.lms.dto.ChatResponseDto dto && dto.getGenerationTermination() == null
+                            ? dto.getAnswerPersistence() : null;
+            var persistedAnswer = com.example.lms.dto.ChatResponseDto.AnswerPersistence.PERSISTED;
+            var ephemeralAnswer = com.example.lms.dto.ChatResponseDto.AnswerPersistence.EPHEMERAL;
+            if ((persistence != persistedAnswer && persistence != ephemeralAnswer)
+                    || !finished.compareAndSet(false, true)) return;
             try {
+                long now = System.currentTimeMillis();
+                if (persistence == ephemeralAnswer) {
+                    jdbc.update("UPDATE awx_chat_requests SET state='EPHEMERAL',completed_at=?,expires_at=? "
+                            + "WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",
+                            now, now + RETENTION_MS, key, token);
+                    return;
+                }
                 // Google grounded output is for this live request only. Preserve the main replay contract.
                 com.fasterxml.jackson.databind.JsonNode persisted=json.valueToTree(result);
                 if(persisted instanceof com.fasterxml.jackson.databind.node.ObjectNode object)
                     object.remove("googleSearchRescue");
-                byte[] encoded=json.writeValueAsBytes(persisted);
+                var receipt = json.createObjectNode();
+                receipt.put("receiptVersion", 1);
+                receipt.set("body", persisted);
+                byte[] encoded=json.writeValueAsBytes(receipt);
                 if(encoded.length>2*1024*1024)throw new IllegalStateException("result_limit");
-                String body=new String(encoded,StandardCharsets.UTF_8);long now=System.currentTimeMillis();
+                String body=new String(encoded,StandardCharsets.UTF_8);
                 transactions.executeWithoutResult(status->{
                     int changed=jdbc.update("UPDATE awx_chat_requests SET state='COMPLETED',completed_at=?,expires_at=? WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",now,now+RETENTION_MS,key,token);
                     if(changed==1)jdbc.update("INSERT INTO awx_chat_request_results(key_hash,result_json,content_type) VALUES(?,?,?)",key,body,stream?"text/event-stream":"application/json");

@@ -411,7 +411,8 @@ class CheckGoal(unittest.TestCase):
         self.assertEqual("unknown", out["goalState"])
         self.assertFalse(out["safeToCreate"])
         self.assertIn("get_goal", out["recoverySnippet"])
-        self.assertIn("update_goal", out["recoverySnippet"])
+        self.assertNotIn("update_goal", out["recoverySnippet"])
+        self.assertNotIn("create_goal", out["recoverySnippet"])
         self.assertTrue(out["safeRegistrationProtocol"])
         self.assertIn("never retry create_goal", out["nextAction"])
 
@@ -442,6 +443,7 @@ class CheckGoal(unittest.TestCase):
         self.assertEqual("UPDATE_EXISTING", out["action"])
         self.assertEqual("p7-rejection-observed", out["decisionBasis"])
         self.assertTrue(out["p7Observed"])
+        self.assertIn("preserve", out["nextAction"])
 
     def test_session_scan_detects_unfinished_goal(self):
         session = self.root / "rollout-test.jsonl"

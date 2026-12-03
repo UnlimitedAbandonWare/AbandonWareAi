@@ -6,7 +6,7 @@ capture/compare persist redacted Fold/wear Debug BAT status for later patches.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
@@ -27,6 +27,8 @@ EXTRACT_ALLOW = {
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/=+\-]{0,80}$")
 SECRET_KEY = re.compile(r"token|secret|password|authorization|cookie|apikey|pcm|transcript", re.I)
 CAPTURE_CMD = "python -B scripts/devin_task_orchestrate.py capture --role wear --invoke"
+MODEL_CATALOG = "configs/api-routing.yaml"
+MODEL_SPEC = "docs/API_ROUTING_SPEC.md#openai-complimentary-api"
 
 
 def default_playbooks_path() -> Path:
@@ -168,8 +170,52 @@ EXECUTION_LANES = {
 }
 
 
+def complimentary_model_plan(root: Path, task: str, data_class: str,
+                             input_tokens: int | None, max_output_tokens: int | None) -> dict:
+    # A catalog recommendation cannot attest to organization-wide free balance at dispatch time.
+    result = {"spec": MODEL_SPEC, "catalog": MODEL_CATALOG, "candidate": None,
+              "reason": "data_not_approved", "dispatchAllowed": False,
+              "execution": "existing_approved_route"}
+    if data_class not in ("approved-public", "approved-synthetic"):
+        return result
+    if any(type(n) is not int or n < 1 for n in (input_tokens, max_output_tokens)):
+        return {**result, "reason": "token_estimate_missing_or_invalid"}
+
+    try:
+        import yaml
+    except ImportError:
+        return {**result, "reason": "catalog_unavailable"}
+    try:
+        catalog = yaml.safe_load((root / MODEL_CATALOG).read_text(encoding="utf-8-sig"))["complimentary_openai"]
+        ordering = catalog["task_order"].get(task)
+        if ordering is None:
+            return {**result, "reason": "task_not_catalogued"}
+        pct = catalog["internal_target_percent"]
+        if type(pct) is not int or not 0 < pct <= 100 or not isinstance(ordering, list):
+            raise ValueError("catalog_shape")
+        checked_on = date.fromisoformat(str(catalog["checked_on"])).isoformat()
+        combined_tokens = input_tokens + max_output_tokens
+        for model in ordering:
+            candidate = catalog["candidates"][model]
+            if candidate["status"] != "documented":
+                continue
+            group = candidate["group"]
+            daily = catalog["daily_group_tokens"][group]
+            context, output = candidate["context"], candidate["max_output"]
+            if any(type(n) is not int or n < 1 for n in (daily, context, output)):
+                raise ValueError("catalog_limits")
+            target = daily * pct // 100
+            if max_output_tokens <= output and combined_tokens <= min(context, target):
+                return {**result, "candidate": model, "group": group, "internalTargetTokens": target,
+                        "catalogCheckedOn": checked_on, "reason": "scoped_credit_pilot_required"}
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, yaml.YAMLError):
+        return {**result, "reason": "catalog_unavailable"}
+    return {**result, "reason": "no_candidate_fits"}
+
+
 def plan(brief: str, book: Path | None = None, *, root: Path | None = None,
-         paths=()) -> dict:
+         paths=(), model_task: str | None = None, data_class: str = "unknown",
+         input_tokens: int | None = None, max_output_tokens: int | None = None) -> dict:
     try:
         import stack_fit_guard
     except ModuleNotFoundError as exc:
@@ -201,7 +247,7 @@ def plan(brief: str, book: Path | None = None, *, root: Path | None = None,
         language, reload, owner, verify = EXECUTION_LANES[lane_id]
         lanes.append({"id": lane_id, "language": language, "reload": reload,
                       "owner": owner, "verify": verify})
-    return {
+    result = {
         "schemaVersion": SCHEMA,
         "matchedPlaybooks": [row["id"] for row in hits],
         "phases": phases,
@@ -218,6 +264,10 @@ def plan(brief: str, book: Path | None = None, *, root: Path | None = None,
             "rollback": "Keep the current path available and prefer it when the candidate fails or regresses.",
         },
     }
+    if model_task is not None:
+        result["complimentaryModelPlan"] = complimentary_model_plan(
+            root, model_task, data_class, input_tokens, max_output_tokens)
+    return result
 
 
 def next_phase(plan_doc: dict, done: list[str]) -> dict:
@@ -229,7 +279,8 @@ def next_phase(plan_doc: dict, done: list[str]) -> dict:
         "remaining": [phase["id"] for phase in remaining],
         "nextPhase": remaining[0] if remaining else None,
         "complete": not remaining,
-        **{key: plan_doc[key] for key in ("stackFit", "executionScopeStatus", "executionLanes", "adoptionChecks")
+        **{key: plan_doc[key] for key in ("stackFit", "executionScopeStatus", "executionLanes", "adoptionChecks",
+                                        "complimentaryModelPlan")
            if key in plan_doc},
     }
 
@@ -584,6 +635,10 @@ def main(argv=None) -> int:
     parser.add_argument("--after")
     parser.add_argument("--root")
     parser.add_argument("--path", action="append", default=[], help="declared target path for plan (repeatable)")
+    parser.add_argument("--model-task", help="look up an offline complimentary API candidate by task role")
+    parser.add_argument("--data-class", default="unknown", help="reviewed provenance for model-task planning")
+    parser.add_argument("--input-tokens", type=int, help="estimated input tokens for model-task planning")
+    parser.add_argument("--max-output-tokens", type=int, help="output cap including reasoning for model-task planning")
     args = parser.parse_args(argv)
     book = Path(args.playbooks) if args.playbooks else None
     root = Path(args.root).resolve() if args.root else repo_root()
@@ -592,7 +647,10 @@ def main(argv=None) -> int:
         print(json.dumps(result, ensure_ascii=True))
         return 0 if result["ok"] else 1
     if args.action == "plan":
-        print(json.dumps(plan(read_brief(args), book, root=root, paths=args.path), ensure_ascii=True))
+        result = plan(read_brief(args), book, root=root, paths=args.path, model_task=args.model_task,
+                      data_class=args.data_class, input_tokens=args.input_tokens,
+                      max_output_tokens=args.max_output_tokens)
+        print(json.dumps(result, ensure_ascii=True))
         return 0
     if args.action == "capture":
         source = Path(args.source_json) if args.source_json else None

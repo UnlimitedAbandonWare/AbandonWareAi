@@ -250,6 +250,14 @@ rules:
     detector: det_scripts
     autofix: false
     rationale: Single commit entry keeps the staged-blob secret scan mandatory.
+  - id: AGENT-ACTIVE-SKILL-PATH
+    title: Keep active skill routing paths readable
+    severity: BLOCK
+    source: .agents/skills-intent-index.yaml
+    applies_to: [".agents/skills-intent-index.yaml", ".agents/skills/*/SKILL.md"]
+    detector: det_scripts
+    autofix: false
+    rationale: Changed fallback, route, redirect, and invariant guard paths must resolve to SKILL.md.
   # ---- LEASE-* (shared-tree ownership) ----
   - id: LEASE-PRESERVE-FOREIGN
     title: Preserve others' lease/staging/uncommitted/HOLD

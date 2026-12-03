@@ -1,0 +1,30 @@
+import groovy.json.JsonOutput
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.TestResult
+
+gradle.rootProject { root ->
+    root.tasks.withType(Test).configureEach { test ->
+        if (test.name != 'test') return
+        def observed = Collections.synchronizedSet(new TreeSet<String>())
+        def report = test.reports.junitXml.outputLocation.file('awx-observed-tests.json')
+        test.outputs.file(report)
+        test.doFirst {
+            observed.clear()
+            def file = report.get().asFile
+            if (file.exists() && !file.delete()) {
+                throw new GradleException('Cannot clear focused test identity receipt')
+            }
+        }
+        test.afterTest { descriptor, result ->
+            if (result.resultType == TestResult.ResultType.SUCCESS && descriptor.className != null) {
+                def method = descriptor.name =~ /^([a-zA-Z_$][a-zA-Z0-9_$]*)\([^()\r\n]*\)(?:\[\d+\])?$/
+                if (method.matches()) observed.add(descriptor.className + '.' + method.group(1))
+            }
+        }
+        test.doLast {
+            def file = report.get().asFile
+            file.parentFile.mkdirs()
+            file.setText(JsonOutput.toJson([methods: observed.toList().sort()]) + '\n', 'UTF-8')
+        }
+    }
+}

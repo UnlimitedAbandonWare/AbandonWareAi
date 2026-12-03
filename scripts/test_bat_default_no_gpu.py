@@ -1,4 +1,4 @@
-"""Real CMD producer checks with the external PowerShell call replaced by a recorder.
+"""Real CMD checks with private recorder and PowerShell parameter-binding fixtures.
 
 Never runs a project PowerShell script, server, model, Gradle, or GPU operation.
 """
@@ -17,6 +17,7 @@ AGENT_ENV = (
     "DEVIN", "AGENT_SESSION", "AWX_AGENT_WORKER", "CI",
     "CONTINUOUS_INTEGRATION", "CODEX", "CODEX_SESSION", "CODEX_THREAD_ID",
     "ANTIGRAVITY", "AGY_SESSION", "NONINTERACTIVE", "AWX_RAG_NO_PAUSE",
+    "AWX_HEADLESS", "AWX_NONINTERACTIVE",
 )
 
 
@@ -57,6 +58,10 @@ def recorded_invocation(name, args=(), *, interactive=False, exit_code=0, repeat
         ):
             raise AssertionError("producer-line-endings-were-normalized")
         producer.write_bytes(mocked_bytes)
+        # The main launcher checks that its child exists before invoking the recorder.
+        scripts = work / "scripts"
+        scripts.mkdir()
+        (scripts / "start_rag_stack.ps1").touch()
         env = os.environ.copy()
         for key in AGENT_ENV:
             env.pop(key, None)
@@ -90,6 +95,75 @@ def recorded_invocation(name, args=(), *, interactive=False, exit_code=0, repeat
 
 def no_gpu_switches(args):
     return [arg for arg in args if arg.lower().split(":", 1)[0] == "-nogpu"]
+
+
+def native_start_rag(args=(), *, headless="0", child_exit=0, missing_script=False,
+                     fail_cd=False):
+    """Run the live BAT in a private tree with synthetic scripts at its boundaries."""
+    source = (ROOT / "Start-RAG.bat").read_bytes()
+    with tempfile.TemporaryDirectory(prefix="awx-bat-boundary-") as directory:
+        base = Path(directory)
+        work = base / "RAG 테스트 (fixture)"
+        scripts = work / "scripts"
+        scripts.mkdir(parents=True)
+        producer = work / "Start-RAG.bat"
+        if fail_cd:
+            # Keep cmd's real cd and error branch, but point the copied BAT at
+            # a missing directory. Start the process outside the launcher tree.
+            cd = b'cd /d "%~dp0" || ('
+            if source.count(cd) != 1:
+                raise AssertionError("launcher-directory-check-changed")
+            source = source.replace(cd, b'cd /d "%~dp0missing-fixture-directory" || (')
+        producer.write_bytes(source)
+
+        events_file = base / "events.txt"
+        (scripts / "chatgpt_oauth_flow.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "with Path(os.environ['AWX_BAT_FIXTURE_EVENTS']).open('a', encoding='ascii') as log:\n"
+            "    log.write('sync:' + ' '.join(sys.argv[1:]) + '\\n')\n",
+            encoding="ascii",
+        )
+        for hook, exit_code in (("bat_run_hook", 31), ("bat_policy_preflight", 47)):
+            (scripts / f"{hook}.cmd").write_text(
+                '@echo off\n'
+                f'>>"%AWX_BAT_FIXTURE_EVENTS%" echo {hook}:%1:%3\n'
+                f'exit /b {exit_code}\n',
+                encoding="ascii",
+            )
+        if not missing_script:
+            (scripts / "start_rag_stack.ps1").write_text(
+                "#requires -Version 5.1\n"
+                "[CmdletBinding()]\n"
+                "param([switch]$ManagedMain, [switch]$MetaDisplay, [switch]$NoGpu,\n"
+                "      [switch]$Headless, [switch]$OpenBrowser, [switch]$CheckOnly,\n"
+                "      [string]$Caller)\n"
+                "$bound = @{\n"
+                "    version = $PSVersionTable.PSVersion.ToString(); cwd = (Get-Location).Path;\n"
+                "    noGpu = [bool]$NoGpu; headless = [bool]$Headless;\n"
+                "    openBrowser = [bool]$OpenBrowser; checkOnly = [bool]$CheckOnly;\n"
+                "    headlessEnv = $env:AWX_HEADLESS; caller = $Caller\n"
+                "} | ConvertTo-Json -Compress\n"
+                "Add-Content -LiteralPath $env:AWX_BAT_FIXTURE_EVENTS -Encoding UTF8 -Value ('child:' + $bound)\n"
+                f"exit {child_exit}\n",
+                encoding="ascii",
+            )
+
+        env = os.environ.copy()
+        for key in AGENT_ENV:
+            env.pop(key, None)
+        env["AWX_HEADLESS"] = headless
+        env["AWX_BAT_FIXTURE_EVENTS"] = str(events_file)
+        env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+        cmd_exe = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+        arguments = " " + subprocess.list2cmdline(list(args)) if args else ""
+        result = subprocess.run(
+            f'"{cmd_exe}" /d /s /c ""{producer}"{arguments}"',
+            cwd=base, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+        events = events_file.read_text(encoding="utf-8-sig").splitlines() if events_file.exists() else []
+        return result, events, work
 
 
 @unittest.skipUnless(os.name == "nt", "native CMD producer test requires Windows")
@@ -145,10 +219,11 @@ class DefaultBatNoGpu(unittest.TestCase):
         self.assertEqual(exits, [0])
         self.assertEqual(no_gpu_switches(calls[0]), ["-nOgPu"])
 
-    def test_explicit_switch_values_are_forwarded_without_reinterpretation(self):
+    def test_wear_launcher_explicit_switch_values_are_forwarded_without_reinterpretation(self):
+        # The main launcher now normalizes these values before PowerShell -File.
         for value in ["-NoGpu:$true", "-NoGpu:$false"]:
             with self.subTest(value=value):
-                calls, exits = recorded_invocation("Start-RAG.bat", [value])
+                calls, exits = recorded_invocation("Start-Meta-Display.bat", [value])
                 self.assertEqual(exits, [0])
                 self.assertEqual(no_gpu_switches(calls[0]), [value])
 
@@ -177,6 +252,72 @@ class DefaultBatNoGpu(unittest.TestCase):
         admission = source.split("function Invoke-RagServices {", 1)[1].split("function Get-RagDisplayRegistrationUrl", 1)[0]
         self.assertLess(admission.index("Get-StopWatchTargets -RequireEvidence"), admission.index("Stop-RagSpringForRestart"))
         self.assertIn("throw 'no-gpu-existing-devwatch'", admission)
+
+
+@unittest.skipUnless(os.name == "nt", "native CMD and Windows PowerShell 5.1 required")
+class NativeStartRagBoundary(unittest.TestCase):
+    def assert_child(self, result, events, *, exit_code=0):
+        self.assertEqual(result.returncode, exit_code, (result.stdout, result.stderr))
+        child_events = [event for event in events if event.startswith("child:")]
+        self.assertEqual(len(child_events), 1, events)
+        child = json.loads(child_events[0].removeprefix("child:"))
+        self.assertTrue(child["version"].startswith("5.1."), child["version"])
+        return child
+
+    def test_switch_booleans_bind_with_windows_powershell_51(self):
+        for value in ("false", "true"):
+            with self.subTest(value=value):
+                result, events, _ = native_start_rag(
+                    (f"-NoGpu:${value}", "-Headless:$false"), headless="1",
+                )
+                child = self.assert_child(result, events)
+                self.assertEqual(child["noGpu"], value == "true")
+                self.assertFalse(child["headless"])
+                self.assertEqual(child["headlessEnv"], "0")
+                self.assertTrue(child["openBrowser"])
+
+    def test_check_only_skips_sync_models_with_missing_catalog(self):
+        result, events, _ = native_start_rag(headless="1")
+        self.assert_child(result, events)
+        self.assertEqual(events[0], "sync:sync-models")
+
+        result, events, _ = native_start_rag(("-CheckOnly",), headless="1")
+        self.assertTrue(self.assert_child(result, events)["checkOnly"])
+        self.assertFalse(any(event.startswith("sync:") for event in events), events)
+
+    def test_launcher_cd_and_arguments_survive_spaces_korean_and_parentheses(self):
+        caller = "한글 name (fixture)"
+        result, events, work = native_start_rag(("-Caller", caller), headless="1")
+        child = self.assert_child(result, events)
+        self.assertEqual(Path(child["cwd"]), work)
+        self.assertEqual(child["caller"], caller)
+
+    def test_missing_script_and_cd_failure_stop_before_side_effects(self):
+        for fixture, reason in (
+            ({"missing_script": True}, b"launcher-script-missing"),
+            ({"fail_cd": True}, b"launcher-directory-unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                result, events, _ = native_start_rag(headless="1", **fixture)
+                self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+                self.assertIn(b"[FAILED] reason=" + reason, result.stdout)
+                self.assertEqual(events, [])
+
+    def test_child_exit_survives_both_post_hooks(self):
+        for exit_code in (0, 17):
+            with self.subTest(exit_code=exit_code):
+                result, events, _ = native_start_rag(
+                    ("-CheckOnly",), headless="1", child_exit=exit_code,
+                )
+                self.assert_child(result, events, exit_code=exit_code)
+                self.assertEqual(events[:2], [
+                    "bat_run_hook:begin:-CheckOnly", "bat_policy_preflight:pre:",
+                ])
+                self.assertTrue(events[2].startswith("child:"), events)
+                self.assertEqual(events[3:], [
+                    f"bat_run_hook:end:{exit_code}", f"bat_policy_preflight:post:{exit_code}",
+                ])
+                self.assertIn(f"Launcher exit code: {exit_code}".encode("ascii"), result.stdout)
 
 
 if __name__ == "__main__":

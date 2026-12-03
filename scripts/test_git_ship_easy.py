@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +27,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 EASY = SCRIPTS / "git_ship_easy.py"
 BAT = ROOT / "Git-Ship.bat"
+EASY_BAT = ROOT / "Git-Ship-Easy.bat"
 GIT = os.environ.get("AWX_GIT_EXE") or shutil.which("git") or r"F:\git\cmd\git.exe"
 
 # [WHY 2026-10-26] 속도 레인(wave34): cmd\git.exe는 wrapper라 호출마다
@@ -786,6 +789,37 @@ class EasyCase(unittest.TestCase):
         self.assertEqual(6, len([l for l in body if l.strip()]))
         self.assertTrue(any(".env.example" in l for l in body))
 
+    def test_plan_only_leaves_no_lease_trace_or_hold_dump(self):
+        lease_script = self.repo / "scripts/agent_scope_lease.py"
+        lease_script.parent.mkdir()
+        shutil.copyfile(SCRIPTS / lease_script.name, lease_script)
+        held = self.w("held.txt", "staged and then removed\n")
+        git(self.repo, "add", held.name)
+        held.unlink()
+        _drop_memo(self.repo)
+
+        with mock.patch.dict(os.environ, {"AWX_LEASE_NO_TRACE": "0"}):
+            self.assertEqual(0, ge.plan_only(self.repo, GIT, self.out.append))
+        self.assertIn("    held.txt", self.out)
+        self.assertIn("활성 lease: 0건", self.joined())
+        self.assertEqual([], [path for path in ("var/agent-leases", ge.HOLDS_DUMP)
+                              if (self.repo / path).exists()])
+
+    def test_lease_read_only_commands_can_skip_trace(self):
+        for action, args in (("who", []), ("check", ["--path", "README.md"])):
+            for env_flag in (False, True):
+                with self.subTest(action=action, env_flag=env_flag):
+                    env = {**os.environ, "AWX_LEASE_NO_TRACE": str(int(env_flag))}
+                    flags = [] if env_flag else ["--no-trace"]
+                    proc = subprocess.run(
+                        [sys.executable, "-B", str(SCRIPTS / "agent_scope_lease.py"),
+                         "--root", str(self.repo), action, "--no-cache", *flags, *args],
+                        env=env, capture_output=True, text=True, encoding="utf-8",
+                        timeout=20)
+                    self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+                    self.assertEqual(action, json.loads(proc.stdout)["action"])
+                    self.assertFalse((self.repo / "var/agent-leases").exists())
+
 
 class AutoShipCase(unittest.TestCase):
     """T1~T10: 빈 Enter = 자동 올리기(auto_ship_flow) fixture 검증.
@@ -1287,6 +1321,8 @@ class NonInteractiveCase(unittest.TestCase):
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         self.env = dict(os.environ)
+        self.env.pop("AWX_NONINTERACTIVE", None)
+        self.env.pop("AWX_PUBLISH_APPROVED", None)
 
     def _env(self, **patch):
         env = dict(self.env)
@@ -1308,6 +1344,16 @@ class NonInteractiveCase(unittest.TestCase):
             self.assertEqual(
                 ge.main(["--root", str(self.repo), "--non-interactive"]), 2)
 
+    @unittest.skipUnless(os.name == "nt", "cmd.exe is Windows-only")
+    def test_batch_unknown_flag_ignores_inherited_errorlevel(self):
+        proc = subprocess.run(
+            ["cmd.exe", "/d", "/c", EASY_BAT.name, "--unknown-flag"],
+            cwd=ROOT, env=self._env(ERRORLEVEL="99", AWX_RAG_NO_PAUSE="1", AWX_GIT_EXE=GIT),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=20)
+        self.assertIn("unrecognized arguments: --unknown-flag", proc.stderr)
+        self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+
     def test_interactive_ok_truth_table(self):
         class A:
             non_interactive = False
@@ -1323,6 +1369,14 @@ class NonInteractiveCase(unittest.TestCase):
             env = self._env(AWX_NONINTERACTIVE="0")
             with mock.patch.dict(os.environ, env, clear=True):
                 self.assertTrue(ge._interactive_ok(A()))
+            for value in ("true", "1"):
+                env = self._env(AWX_NONINTERACTIVE=value)
+                with self.subTest(flag=value), mock.patch.dict(os.environ, env, clear=True):
+                    self.assertFalse(ge._interactive_ok(A()))
+            for value in ("false", "0"):
+                env = self._env(AWX_NONINTERACTIVE=value)
+                with self.subTest(flag=value), mock.patch.dict(os.environ, env, clear=True):
+                    self.assertTrue(ge._interactive_ok(A()))
 
     def test_menu_7_noninteractive_forces_plan_only(self):
         env = self._env(AWX_NONINTERACTIVE="1")
@@ -1346,6 +1400,406 @@ class NonInteractiveCase(unittest.TestCase):
         status = (ROOT / "Status-RAG.bat").read_text(encoding="utf-8",
                                                    errors="replace")
         self.assertIn('if defined AWX_NONINTERACTIVE set "RAG_PAUSE="', status)
+
+
+_PUBLISH_GATE_ENV_KEYS = frozenset({
+    "AWX_NONINTERACTIVE", "AWX_PUBLISH_APPROVED", "AWX_AGENT_SESSION",
+    "AWX_SHIP_ALLOW_LOCAL_REMOTE", "CODEX_CI", "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID", "DEVIN", "DEVIN_SESSION_ID", "DEVIN_TASK_ID",
+    "DEVIN_SUB_DEPTH",
+})
+
+
+def _publish_gate_env(**updates):
+    blocked = {key.upper() for key in _PUBLISH_GATE_ENV_KEYS}
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in blocked}
+    for key, value in updates.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = str(value)
+    return env
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
+class BatchLauncherCase(unittest.TestCase):
+    """Git-Ship-Easy.bat process contract, using fake Python executables in temp."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gitship-bat-"))
+        self.addCleanup(lambda: shutil.rmtree(str(self.tmp), ignore_errors=True))
+        self.root = self.tmp / "root"
+        self.bin = self.tmp / "bin"
+        self.root.mkdir()
+        self.bin.mkdir()
+        self.bat = self.root / EASY_BAT.name
+        shutil.copyfile(EASY_BAT, self.bat)
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "git_ship_easy.py").write_text(
+            "# fixture child; fake Python executables never run it\n",
+            encoding="utf-8")
+        self.log = self.tmp / "invocations.log"
+        self.fake_exe = self.bin / "fake-python-runtime.exe"
+        self._compile_fake_python()
+        self.comspec = os.environ.get("COMSPEC") or str(
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
+
+    def _compile_fake_python(self):
+        windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        csc = next((str(path) for path in (
+            Path(windir) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+            Path(windir) / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+        ) if path.is_file()), None)
+        if csc is None:
+            self.skipTest(".NET Framework csc.exe is required for a fake python.exe")
+        source = "\n".join((
+            "using System;",
+            "using System.IO;",
+            "using System.Linq;",
+            "internal static class FakePython",
+            "{",
+            "    private static int EnvInt(string name, int fallback)",
+            "    {",
+            "        string value = Environment.GetEnvironmentVariable(name) ?? \"\";",
+            "        int parsed;",
+            "        return int.TryParse(value, out parsed) ? parsed : fallback;",
+            "    }",
+            "",
+            "    private static int Main(string[] args)",
+            "    {",
+            "        string exe = Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]).ToLowerInvariant();",
+            "        bool probe = args.Any(arg => arg == \"-c\");",
+            "        string log = Environment.GetEnvironmentVariable(\"FAKE_PYTHON_LOG\") ?? \"\";",
+            "        if (log.Length > 0)",
+            "        {",
+            "            string kind = probe ? \"probe\" : \"child \" + string.Join(\" \", args);",
+            "            File.AppendAllText(log, exe + \" \" + kind + Environment.NewLine);",
+            "        }",
+            "        string prefix = exe == \"py\" ? \"FAKE_PY\" : \"FAKE_PYTHON\";",
+            "        if (probe)",
+            "        {",
+            "            return EnvInt(prefix + \"_MAJOR\", 3) >= 3 ? 0 : 1;",
+            "        }",
+            "        return EnvInt(prefix + \"_CHILD_RC\", 0);",
+            "    }",
+            "}",
+        ))
+        cs = self.tmp / "FakePython.cs"
+        cs.write_text(source, encoding="ascii")
+        proc = subprocess.run(
+            [csc, "/nologo", "/target:exe", f"/out:{self.fake_exe}", str(cs)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20)
+        if proc.returncode:
+            self.skipTest("fake python.exe compile failed: " + proc.stdout + proc.stderr)
+
+    def _copy_fake_python(self, *names):
+        for name in names:
+            shutil.copyfile(self.fake_exe, self.bin / (name + ".exe"))
+
+    def _fixture_env(self):
+        return {
+            "PATH": str(self.bin),
+            "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+            "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+            "COMSPEC": self.comspec,
+            "AWX_RAG_NO_PAUSE": "1",
+            "AWX_GIT_EXE": GIT,
+            "FAKE_PYTHON_LOG": str(self.log),
+            "FAKE_PY_MAJOR": "3",
+            "FAKE_PY_CHILD_RC": "0",
+            "FAKE_PYTHON_MAJOR": "3",
+            "FAKE_PYTHON_CHILD_RC": "0",
+        }
+
+    def run_bat(self, *args, envpatch=None):
+        env = self._fixture_env()
+        for key, value in (envpatch or {}).items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(value)
+        return subprocess.run(
+            [self.comspec, "/d", "/c", str(self.bat), *map(str, args)],
+            cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15)
+
+    def _log_lines(self):
+        return (self.log.read_text(encoding="utf-8", errors="replace").splitlines()
+                if self.log.is_file() else [])
+
+    def _child_lines(self):
+        return [line for line in self._log_lines() if " child " in line]
+
+    def _reset_log(self):
+        self.log.unlink(missing_ok=True)
+
+    def test_batch_file_is_crlf_only_and_copy_preserves_bytes(self):
+        data = EASY_BAT.read_bytes()
+        self.assertGreater(data.count(b"\r\n"), 50)
+        self.assertEqual(data.count(b"\r\n"), data.count(b"\n"))
+        self.assertEqual(2, data.decode("ascii").count("sys.version_info[0]>=3"))
+        self.assertEqual(data, self.bat.read_bytes())
+
+    def test_python2_probe_is_rejected_exit4_without_child(self):
+        self._copy_fake_python("py", "python")
+        proc = self.run_bat("--one-click", envpatch={
+            "FAKE_PY_MAJOR": "2", "FAKE_PYTHON_MAJOR": "2"})
+        rendered = proc.stdout + proc.stderr
+        self.assertEqual(4, proc.returncode, rendered)
+        self.assertIn("no usable Python 3 interpreter", rendered)
+        self.assertEqual(["py probe", "python probe"], self._log_lines())
+
+    def test_invalid_explicit_git_is_rejected_exit4_without_fallback(self):
+        self._copy_fake_python("py", "python")
+        invalid_git = self.bin / "invalid-git.exe"
+        shutil.copyfile(self.fake_exe, invalid_git)
+        cases = (
+            ("missing", str(self.tmp / "missing-git.exe"), "0", False),
+            ("probe-fails", str(invalid_git), "1", True),
+        )
+        for name, git_exe, child_rc, expect_probe in cases:
+            self._reset_log()
+            with self.subTest(case=name):
+                proc = self.run_bat("--one-click", envpatch={
+                    "AWX_GIT_EXE": git_exe, "FAKE_PYTHON_CHILD_RC": child_rc})
+                rendered = proc.stdout + proc.stderr
+                self.assertEqual(4, proc.returncode, rendered)
+                self.assertIn("AWX_GIT_EXE is not a runnable Git executable", rendered)
+                lines = self._log_lines()
+                self.assertEqual(expect_probe, any(
+                    line.startswith("invalid-git child --version") for line in lines))
+                self.assertFalse(any(line.startswith(("py probe", "python probe",
+                                                     "py child ", "python child "))
+                                     for line in lines))
+
+    def test_missing_py_falls_back_to_python_once_and_propagates_child_exit(self):
+        self._copy_fake_python("python")
+        proc = self.run_bat("--one-click", envpatch={"FAKE_PYTHON_CHILD_RC": "7"})
+        rendered = proc.stdout + proc.stderr
+        self.assertEqual(7, proc.returncode, rendered)
+        lines = self._log_lines()
+        self.assertEqual("python probe", lines[0])
+        self.assertEqual(1, sum(line.startswith("python child ") for line in lines))
+        self.assertFalse(any(line.startswith("py child ") for line in lines))
+
+    def test_unusable_py_probe_has_no_post_child_retry(self):
+        self._copy_fake_python("py", "python")
+        proc = self.run_bat("--one-click", envpatch={
+            "FAKE_PY_MAJOR": "2", "FAKE_PYTHON_CHILD_RC": "9"})
+        rendered = proc.stdout + proc.stderr
+        self.assertEqual(9, proc.returncode, rendered)
+        lines = self._log_lines()
+        self.assertEqual("py probe", lines[0])
+        self.assertEqual("python probe", lines[1])
+        self.assertEqual(1, sum(line.startswith("python child ") for line in lines))
+        self.assertFalse(any(line.startswith("py child ") for line in lines))
+
+    def test_batch_noninteractive_truth_table_controls_one_click_mode(self):
+        self._copy_fake_python("py", "python")
+        cases = (
+            ("cli", ("--non-interactive",), {}, False),
+            ("env-1", (), {"AWX_NONINTERACTIVE": "1"}, False),
+            ("env-true", (), {"AWX_NONINTERACTIVE": "true"}, False),
+            ("env-0", (), {"AWX_NONINTERACTIVE": "0"}, True),
+            ("env-false", (), {"AWX_NONINTERACTIVE": "false"}, True),
+            ("human-double-click", (), {}, True),
+        )
+        for name, args, extra, want_one_click in cases:
+            self._reset_log()
+            with self.subTest(case=name):
+                proc = self.run_bat(*args, envpatch=extra)
+                child = "\n".join(self._child_lines())
+                rendered = proc.stdout + proc.stderr + child
+                self.assertEqual(0, proc.returncode, rendered)
+                self.assertEqual(want_one_click, "--one-click" in child, rendered)
+                if name == "cli":
+                    self.assertIn("--non-interactive", child)
+
+
+class LockEnvCase(unittest.TestCase):
+    def test_invalid_ship_lock_env_values_fall_back_inside_bounds(self):
+        for name, default in (("AWX_SHIP_LOCK_SLICE_S", 30.0),
+                              ("AWX_SHIP_LOCK_MAX_WAIT_S", 180.0)):
+            for value in ("not-a-number", "-0.1", "NaN", "inf", "-inf"):
+                with self.subTest(name=name, value=value), \
+                        mock.patch.dict(os.environ, {name: value}):
+                    self.assertEqual(default, ge._lock_seconds(name, default))
+            for value, expected in (("0", 0.0), ("0.25", 0.25), ("180", 180.0)):
+                with self.subTest(name=name, value=value), \
+                        mock.patch.dict(os.environ, {name: value}):
+                    self.assertEqual(expected, ge._lock_seconds(name, default))
+
+
+class OneClickSummaryCase(unittest.TestCase):
+    def test_unique_scope_counts_dedup_overlap_and_quarantine_once(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gitship-summary-"))
+        self.addCleanup(lambda: shutil.rmtree(str(tmp), ignore_errors=True))
+        summary = {
+            "root": str(tmp), "planOnly": True, "status": "plan",
+            "scopeInspected": True,
+            "holds": {"a": ["held"], "q": ["quarantined:x"], "h": ["held2"]},
+            "excluded": [("q", "quarantined:x"), ("q", "quarantined:x"),
+                         ("e", "runtime"), ("a", "also-excluded")],
+            "quarantined": {"q": "quarantined:x"},
+            "remainingChanges": [], "nextActions": [], "shipped": 0,
+            "domainCounts": {}, "commitSha": None, "pushed": False,
+            "verified": None, "failedStep": None, "error": "",
+        }
+        out = []
+        rc = ge._one_click_finish(tmp, summary, out.append, 0)
+        self.assertEqual(0, rc)
+        self.assertEqual({"excluded": 2, "held": 2, "quarantined": 1, "total": 4},
+                         summary["uniqueScopeCounts"])
+        self.assertEqual(3, summary["excludedCount"])
+        self.assertIn("제외 2개 / 보류 2개 / 격리 1개 (총 4개)",
+                      "\n".join(out))
+
+
+class ApprovalGateCase(unittest.TestCase):
+    def setUp(self):
+        _copy_repo_template(self, "gitship-approval-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _main_args(self, *extra):
+        return ["--root", str(self.repo), "--git-exe", GIT, *extra]
+
+    def _prepare_one_click_repo(self, remote_url):
+        hooks = self.repo / ".githooks"
+        hooks.mkdir()
+        for name in ("pre-commit", "pre-push"):
+            hook = hooks / name
+            hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            if os.name != "nt":
+                hook.chmod(0o755)
+        git(self.repo, "config", "core.hooksPath", ".githooks")
+        git(self.repo, "checkout", "-b", "ship/approval")
+        git(self.repo, "remote", "add", "origin", remote_url)
+
+    def _receipt(self):
+        return json.loads((self.repo / ge.LAST_SHIP_JSON).read_text(encoding="utf-8"))
+
+    def test_main_invalid_awx_git_exe_exit4_without_fallback(self):
+        missing = self.tmp / "missing-git.exe"
+        env = _publish_gate_env(AWX_GIT_EXE=str(missing))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ge, "auto_ship_flow", return_value=0) as ship, \
+                redirect_stdout(out):
+            rc = ge.main(["--root", str(self.repo), "--auto"])
+        self.assertEqual(git_ship.EXIT_POLICY, rc)
+        ship.assert_not_called()
+        self.assertIn("GIT_UNAVAILABLE", out.getvalue())
+
+    def test_auto_noninteractive_and_agent_nonlocal_remote_require_approval(self):
+        url = "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git"
+        git(self.repo, "remote", "add", "origin", url)
+        cases = (
+            ("env-noninteractive", {"AWX_NONINTERACTIVE": "1"}, ()),
+            ("cli-noninteractive", {}, ("--non-interactive",)),
+            ("agent", {"DEVIN_SESSION_ID": "fixture-agent"}, ()),
+        )
+        for name, updates, extra in cases:
+            with self.subTest(case=name):
+                out = io.StringIO()
+                env = _publish_gate_env(**updates)
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(ge, "auto_ship_flow", return_value=0) as ship, \
+                        redirect_stdout(out):
+                    rc = ge.main(self._main_args("--auto", *extra))
+                self.assertEqual(git_ship.EXIT_POLICY, rc)
+                ship.assert_not_called()
+                self.assertIn("publish-approval-required", out.getvalue())
+
+    def test_auto_noninteractive_bare_local_remote_still_runs(self):
+        origin = self.tmp / "origin.git"
+        shutil.copytree(_shared_tpl()["origin"], origin)
+        git(self.repo, "remote", "add", "origin", str(origin))
+        out = io.StringIO()
+        env = _publish_gate_env(AWX_NONINTERACTIVE="1")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ge, "auto_ship_flow", return_value=0) as ship, \
+                redirect_stdout(out):
+            rc = ge.main(self._main_args("--auto"))
+        self.assertEqual(0, rc)
+        ship.assert_called_once()
+
+    def test_auto_publish_approved_nonlocal_remote_runs(self):
+        url = "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git"
+        git(self.repo, "remote", "add", "origin", url)
+        out = io.StringIO()
+        env = _publish_gate_env(AWX_NONINTERACTIVE="1", AWX_PUBLISH_APPROVED="1")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ge, "auto_ship_flow", return_value=0) as ship, \
+                redirect_stdout(out):
+            rc = ge.main(self._main_args("--auto"))
+        self.assertEqual(0, rc)
+        ship.assert_called_once()
+
+    def test_one_click_noninteractive_and_agent_nonlocal_remote_require_approval(self):
+        url = "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git"
+        self._prepare_one_click_repo(url)
+        auth_result = {"ok": False, "status": "AUTH_REQUIRED",
+                       "reason": "fixture-no-network"}
+        cases = (
+            ("env-noninteractive", {"AWX_NONINTERACTIVE": "1"}, ()),
+            ("cli-noninteractive", {}, ("--non-interactive",)),
+            ("agent", {"DEVIN_SESSION_ID": "fixture-agent"}, ()),
+        )
+        for name, updates, extra in cases:
+            with self.subTest(case=name):
+                out = io.StringIO()
+                env = _publish_gate_env(**updates)
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(ge.git_ship_env, "check_github_auth",
+                                          return_value=auth_result) as auth, \
+                        redirect_stdout(out):
+                    rc = ge.main(self._main_args("--one-click", *extra))
+                self.assertEqual(git_ship.EXIT_POLICY, rc, out.getvalue())
+                auth.assert_not_called()
+                rec = self._receipt()
+                self.assertEqual("approval", rec["failedStep"])
+                self.assertEqual("publish-approval-required", rec["error"])
+
+    def test_one_click_human_double_click_reaches_auth_not_approval_gate(self):
+        url = "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git"
+        self._prepare_one_click_repo(url)
+        auth_result = {"ok": False, "status": "AUTH_REQUIRED",
+                       "reason": "fixture-no-network"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, _publish_gate_env(), clear=True), \
+                mock.patch.object(ge.git_ship_env, "check_github_auth",
+                                  return_value=auth_result) as auth, \
+                redirect_stdout(out):
+            rc = ge.main(self._main_args("--one-click"))
+        self.assertEqual(git_ship.EXIT_POLICY, rc, out.getvalue())
+        self.assertEqual(1, auth.call_count)
+        rec = self._receipt()
+        self.assertEqual("auth", rec["failedStep"])
+        self.assertNotEqual("publish-approval-required", rec["error"])
+
+    def test_one_click_publish_approved_nonlocal_remote_reaches_auth(self):
+        url = "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git"
+        self._prepare_one_click_repo(url)
+        auth_result = {"ok": False, "status": "AUTH_REQUIRED",
+                       "reason": "fixture-no-network"}
+        out = io.StringIO()
+        env = _publish_gate_env(AWX_NONINTERACTIVE="1", AWX_PUBLISH_APPROVED="1")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ge.git_ship_env, "check_github_auth",
+                                  return_value=auth_result) as auth, \
+                redirect_stdout(out):
+            rc = ge.main(self._main_args("--one-click"))
+        self.assertEqual(git_ship.EXIT_POLICY, rc, out.getvalue())
+        self.assertEqual(1, auth.call_count)
+        rec = self._receipt()
+        self.assertEqual("auth", rec["failedStep"])
+        self.assertNotEqual("publish-approval-required", rec["error"])
 
 
 if __name__ == "__main__":

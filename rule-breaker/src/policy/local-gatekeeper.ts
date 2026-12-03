@@ -1,25 +1,28 @@
 import { Injectable } from '@nestjs/common';
 import { GateDecision, RbTask } from '../contracts/types';
+import { ApiTaskKind, classifyApiTask } from './api-task-classifier';
 import { SecretGateService } from './secret-gate.service';
 
-/**
- * LocalGatekeeper: Evaluates whether tasks containing sensitive credentials/passwords
- * can proceed safely under local-only PC execution boundary.
- *
- * Rules:
- * - Credentials and passwords must be wiped before leaving local isolation.
- * - Sensitive tasks (passwords, db credentials, tokens) are pinned to localOnly execution.
- * - Evaluates deterministic permission boundary on user's own machine.
- */
 @Injectable()
 export class LocalGatekeeper {
   constructor(private readonly secretGate: SecretGateService) {}
 
+  classifyApiTask(task: RbTask): ApiTaskKind {
+    return classifyApiTask(task);
+  }
+
   evaluateTask(task: RbTask): { decision: GateDecision; safeForLocal: boolean } {
-    const decision = this.secretGate.evaluate(task);
-    // Tasks with secrets/passwords are wiped and permitted ONLY in local sandbox.
-    const safeForLocal = decision.allowed && !decision.needsUserOk;
-    return { decision, safeForLocal };
+    let decision = this.secretGate.evaluate(task);
+    if (decision.allowed && !decision.needsUserOk && this.classifyApiTask(task) === 'credential_exfiltration') {
+      decision = {
+        ...decision,
+        allowed: false,
+        sensitive: true,
+        localOnly: true,
+        reasons: [...decision.reasons, 'local_gatekeeper_denied:credential_exfiltration'],
+      };
+    }
+    return { decision, safeForLocal: decision.allowed && !decision.needsUserOk };
   }
 
   wipeSecrets(text: string): string {

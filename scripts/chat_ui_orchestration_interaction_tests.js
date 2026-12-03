@@ -16,6 +16,7 @@ function detachFromParent(node) {
   const idx = old.children.indexOf(node);
   if (idx >= 0) old.children.splice(idx, 1);
   node.parentElement = null;
+  old.ownerDocument?._recordRemoval(old, node);
 }
 
 function setConnectedTree(node, connected) {
@@ -39,6 +40,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
     open: false,
     isConnected: false,
     parentElement: null,
+    get parentNode() { return el.parentElement; },
     ownerDocument: ownerDoc,
     dataset: {},
     style: {},
@@ -68,6 +70,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
     dispatch(ev, detail = {}) { (listeners.get(ev) || []).forEach((fn) => fn({ target: el, detail, preventDefault() {} })); },
     click() { if (!el.disabled) el.dispatch('click'); },
     focus() { el.__focused = true; ownerDoc?._setActive?.(el); },
+    animate(keyframes, options) { return ownerDoc._animate(el, keyframes, options); },
     append(...nodes) {
       for (const n of nodes) {
         if (!n) continue;
@@ -100,20 +103,24 @@ function makeNode(tag = 'div', ownerDoc = null) {
       p.children.splice(idx + 1, 0, ...nodes.filter(Boolean));
     },
     remove() { detachFromParent(el); setConnectedTree(el, false); },
-    replaceChildren(...nodes) { children.length = 0; el.append(...nodes); },
+    replaceChildren(...nodes) {
+      for (const child of [...children]) child.remove();
+      el.append(...nodes);
+    },
     contains(target) { return target === el || children.some((c) => c.contains(target)); },
     matches(sel) {
       if (!sel) return false;
       return sel.split(',').some((part) => {
         const s = part.trim();
         if (s === '.message.assistant') return el.classList.contains('message') && el.classList.contains('assistant');
+        const dataSelector = /^([^\[]*)\[(data-[\w-]+)(?:="([^"]*)")?\]$/.exec(s);
+        if (dataSelector) {
+          const [, base, attr, expected] = dataSelector;
+          const key = attr.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+          const value = el.dataset[key] ?? el.getAttribute(attr);
+          return (!base || el.matches(base)) && (expected === undefined ? value != null : value === expected);
+        }
         if (s.startsWith('.')) return el.classList.contains(s.slice(1));
-        if (s === '[data-chat-mechanism]') return Object.hasOwn(el.dataset, 'chatMechanism');
-        if (s === '[data-wait-cube]') return Object.hasOwn(el.dataset, 'waitCube');
-        if (s === '[data-cube-step]') return Object.hasOwn(el.dataset, 'cubeStep');
-        if (s === '[data-wait-label]') return Object.hasOwn(el.dataset, 'waitLabel');
-        if (s === '[data-chat-mechanism-flow]') return Object.hasOwn(el.dataset, 'chatMechanismFlow');
-        if (s === '[data-chat-Progress-Status]' || s === '[data-chat-progress-status]') return Object.hasOwn(el.dataset, 'chatProgressStatus');
         if (s === '[tabindex]:not([tabindex="-1"])') return attrs.has('tabindex') && attrs.get('tabindex') !== '-1';
         return el.tagName.toLowerCase() === s.toLowerCase();
       });
@@ -130,34 +137,108 @@ function makeNode(tag = 'div', ownerDoc = null) {
   return el;
 }
 
-function loadUiHarness({ adminDiag = false, graphStatus = 'ready', sources = [{ source: 'https://example.com', title: 'Doc 1', marker: '1', cited: true }] } = {}) {
+function makeBrowserStubs(deferFrames) {
+  const animations = new Set();
+  const mediaListeners = new Set();
+  const observers = new Map();
+  const frames = new Map();
+  let frameId = 0;
+  let abortOnCancel = null;
+  let abortErrors = 0;
+  const media = {
+    matches: false,
+    addEventListener(type, fn) { if (type === 'change') mediaListeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'change') mediaListeners.delete(fn); },
+  };
+  class MutationObserver {
+    constructor(callback) { this.callback = callback; this.records = []; }
+    observe(target, options) { observers.set(this, { target, options }); }
+    takeRecords() { return this.records.splice(0); }
+    disconnect() { observers.delete(this); this.takeRecords(); }
+  }
+  return {
+    animations, mediaListeners, observers, frames, MutationObserver,
+    get abortErrors() { return abortErrors; },
+    throwOnCancel(animation) { abortOnCancel = animation; },
+    animate(target, keyframes, options) {
+      const animation = {
+        target, keyframes, options, playState: 'running',
+        pause() { this.playState = 'paused'; },
+        play() { this.playState = 'running'; },
+        cancel() {
+          this.playState = 'idle';
+          animations.delete(this);
+          if (this !== abortOnCancel) return;
+          abortOnCancel = null;
+          abortErrors += 1;
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError', code: 20 });
+        },
+      };
+      animations.add(animation);
+      return animation;
+    },
+    matchMedia(query) { return query === '(prefers-reduced-motion: reduce)' ? media : null; },
+    setReducedMotion(matches) {
+      if (media.matches === matches) return;
+      media.matches = matches;
+      for (const fn of [...mediaListeners]) fn({ type: 'change', matches });
+    },
+    recordRemoval(parent, child) {
+      for (const [observer, { target, options }] of observers) {
+        if (options.childList && (target === parent || (options.subtree && target.contains(parent)))) {
+          observer.records.push({ type: 'childList', target: parent, removedNodes: [child] });
+        }
+      }
+    },
+    flushMutations() {
+      for (const observer of [...observers.keys()]) {
+        const records = observer.takeRecords();
+        if (records.length) observer.callback(records, observer);
+      }
+    },
+    requestAnimationFrame(fn) {
+      const id = ++frameId;
+      if (deferFrames) frames.set(id, fn);
+      else fn(100);
+      return id;
+    },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+}
+
+function loadUiHarness({ adminDiag = false, graphStatus = 'ready', deferFrames = false, sources = [{ source: 'https://example.com', title: 'Doc 1', marker: '1', cited: true }] } = {}) {
   const projectionApi = require(PROJ_PATH);
-  const mapApi = require(MAP_PATH);
+  const browser = makeBrowserStubs(deferFrames);
   let fetchCalls = 0;
   let activeEl = null;
   const docListeners = new Map();
   const graphViews = new WeakMap();
   const fakeWin = {
     AwxChatMechanismProjection: projectionApi,
-    AwxChatMechanismMap: mapApi,
     ChatEvidenceGraph: { view: (a) => graphViews.get(a) || { status: graphStatus, sources }, sourceLabel: (s) => s?.title || '' },
     fetch: () => { fetchCalls += 1; return Promise.resolve(); },
-    requestAnimationFrame: (cb) => { cb(); return 1; },
-    cancelAnimationFrame: () => {},
+    requestAnimationFrame: browser.requestAnimationFrame,
+    cancelAnimationFrame: browser.cancelAnimationFrame,
+    matchMedia: browser.matchMedia,
+    MutationObserver: browser.MutationObserver,
   };
   const chatWindow = makeNode('div', null);
   chatWindow.id = 'chatWindow';
   chatWindow.isConnected = true;
   const fakeDoc = {
     defaultView: fakeWin,
+    hidden: false,
     _setActive: (node) => { activeEl = node; },
+    _animate: browser.animate,
+    _recordRemoval: browser.recordRemoval,
     get activeElement() { return activeEl; },
     getElementById: (id) => (id === 'chatWindow' ? chatWindow : null),
     querySelector: (s) => (s === '[data-admin-diagnostics]' && adminDiag ? makeNode('div', fakeDoc) : null),
     createElement: (tag) => makeNode(tag, fakeDoc),
     createElementNS: (_ns, tag) => makeNode(tag, fakeDoc),
-    addEventListener: (ev, fn) => (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn),
-    dispatchEvent: (ev) => (docListeners.get(ev.type) || []).forEach((fn) => fn(ev)),
+    addEventListener: (ev, fn) => (docListeners.get(ev) || docListeners.set(ev, new Set()).get(ev)).add(fn),
+    removeEventListener: (ev, fn) => docListeners.get(ev)?.delete(fn),
+    dispatchEvent: (ev) => [...(docListeners.get(ev.type) || [])].forEach((fn) => fn(ev)),
   };
   chatWindow.ownerDocument = fakeDoc;
   fakeWin.document = fakeDoc;
@@ -165,15 +246,18 @@ function loadUiHarness({ adminDiag = false, graphStatus = 'ready', sources = [{ 
   const ctx = vm.createContext({
     window: fakeWin, document: fakeDoc, WeakMap, WeakSet, Map, Set,
     Number, Object, Array, String, Boolean, Math, performance: { now: () => 100 },
-    MutationObserver: class { observe() {} }, queueMicrotask,
+    MutationObserver: browser.MutationObserver, queueMicrotask,
   });
+  vm.runInContext(fs.readFileSync(MAP_PATH, 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(TRACE_PATH, 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(PV_PATH, 'utf8'), ctx);
   return {
     traceUi: fakeWin.AwxChatTraceUi,
     pv: fakeWin.AwxChatProgressView,
     projApi: projectionApi,
-    fakeDoc, chatWindow, graphViews,
+    mapApi: fakeWin.AwxChatMechanismMap,
+    fakeDoc, chatWindow, graphViews, browser,
+    visibilityListenerCount: () => docListeners.get('visibilitychange')?.size ?? 0,
     node: (tag) => makeNode(tag, fakeDoc),
     getFetchCalls: () => fetchCalls,
     isActive: (el) => activeEl === el,
@@ -345,4 +429,311 @@ test('S05: two valid vector receipts avoid fake 0 counts, unactivated graph pres
   assert.ok(gExBtn.textContent.includes('계획·요청 제외'));
   gExBtn.click();
   assert.ok(pEx.textContent.includes('계획 또는 요청으로 제외됨'));
+});
+
+function mountWaitRow(h) {
+  const assistant = h.node('article');
+  assistant.className = 'message assistant';
+  assistant.dataset.state = 'pending';
+  const row = h.node('div');
+  row.className = 'chat-wait-progress';
+  const label = h.node('span');
+  label.dataset.waitLabel = '';
+  row.append(label);
+  assistant.append(row);
+  h.chatWindow.append(assistant);
+  return { assistant, row };
+}
+
+function mountAnswerMap(h) {
+  const assistant = h.node('article');
+  assistant.className = 'message assistant';
+  assistant.dataset.state = 'ready';
+  const panel = h.node('details');
+  panel.open = true;
+  panel.append(h.node('summary'));
+  h.chatWindow.append(assistant, panel);
+  const summary = { mechanismProjection: h.projApi.buildMechanismProjection(null, {}, {
+    status: 'ready',
+    executionTrace: { facts: { 'rag.dynamic.route': 'DIRECT_ANSWER' } },
+  }) };
+  h.mapApi.syncAnswerMap(assistant, { panel }, summary);
+  return { assistant, panel, summary, svg: panel.querySelector('.chat-mechanism-cube-svg') };
+}
+
+function blockNodes(svg) {
+  return new Map(svg.querySelectorAll('[data-block-id]').map(node => [node.dataset.blockId, node]));
+}
+
+function constellationLinks(svg, kind) {
+  return svg.querySelector('[data-constellation-links]').querySelectorAll('path[data-link-kind="' + kind + '"]');
+}
+
+function animationsFor(h, svg) {
+  return [...h.browser.animations].filter(animation => svg.contains(animation.target));
+}
+
+test('U03/S06: generation re-enters after verification and expansion until the body appears', () => {
+  const h = loadUiHarness();
+  const { assistant, row } = mountWaitRow(h);
+  const phases = [
+    ['answer_generation_started', 'answer', 'bot', '답변 작성 중'],
+    ['search_verification_started', 'verify', 'mid', '검색 결과 교차검증 중'],
+    ['search_expansion_started', 'search', 'mid', '추가 근거 검색 중'],
+    ['answer_generation_started', 'answer', 'bot', '답변 작성 중'],
+  ];
+  for (const [event, step, layer, label] of phases) {
+    h.pv.observe(assistant, event);
+    assert.equal(row.querySelector('[data-chat-progress-status]').textContent, label, event);
+    assert.equal(row.querySelector('[data-chat-progress-step="' + step + '"]').dataset.state, 'active', event);
+    assert.equal(row.querySelector('[data-wait-cube]').dataset.activeLayer, layer, event);
+  }
+  const status = row.querySelector('[data-chat-progress-status]');
+  const history = row.querySelector('.chat-progress-details').querySelector('ol');
+  const recorded = () => history.children.map(node => node.textContent);
+  const expectedHistory = ['요청을 준비하는 중', ...phases.map(([, , , label]) => label)];
+  assert.deepEqual(recorded(), expectedHistory);
+  h.pv.observe(assistant, 'question_analysis_started');
+  assert.equal(status.textContent, '답변 작성 중');
+  assert.deepEqual(recorded(), expectedHistory);
+
+  h.pv.observe(assistant, 'search_verification_started');
+  h.pv.observe(assistant, 'search_expansion_started');
+  h.pv.observeDisplay(assistant, 'body');
+  const historyAtBody = recorded();
+  assert.equal(status.textContent, '추가 근거 검색 중');
+  h.pv.observe(assistant, 'answer_generation_started');
+  h.pv.observe(assistant, 'question_analysis_started');
+  assert.equal(status.textContent, '추가 근거 검색 중');
+  assert.equal(row.querySelector('[data-wait-cube]').dataset.activeLayer, 'mid');
+  assert.deepEqual(recorded(), historyAtBody);
+});
+
+test('U04: WEB_SEARCH_RAG leaves unobserved providers idle and detaches only the failed provider during fallback', () => {
+  const h = loadUiHarness();
+  const { row } = mountWaitRow(h);
+  const route = 'WEB_SEARCH_RAG';
+  const sync = liveBlocks => h.mapApi.syncWaitCube(row, { liveBlocks }).querySelector('.chat-wait-cube__svg');
+  const planned = sync({ pipelineSnapshot: { route } });
+  assert.equal(planned.dataset.route, route);
+  assert.equal(blockNodes(planned).get('web').dataset.blockState, 'unseen');
+  const providerBlocks = planned.querySelectorAll('[data-provider]');
+  assert.deepEqual(providerBlocks.map(block => block.dataset.provider), ['naver', 'brave', 'codex']);
+  for (const block of providerBlocks) {
+    assert.equal(block.dataset.blockState, 'unseen');
+    assert.equal(block.dataset.active, 'false');
+    assert.equal(block.dataset.motionMode, 'none');
+  }
+  assert.equal(h.browser.animations.size, 0);
+
+  const svg = sync({
+    blocks: [{ id: 'retrieve', status: 'done', reason: 'web:fail' }, { id: 'model', status: 'running' }],
+    pipelineSnapshot: { route, agentWebSearch: { providers: [
+      { provider: 'naver', outcome: 'FAIL_SOFT', maskedBy: 'brave' },
+      { provider: 'brave', outcome: 'OK', returnedCount: 3, keptCount: 2 },
+    ] } },
+  });
+  const blocks = blockNodes(svg);
+  assert.deepEqual([...blocks.values()].filter(node => node.dataset.blockState === 'detached_failed')
+    .map(node => node.dataset.blockId), ['naver']);
+  assert.equal(blocks.get('naver').dataset.motionMode, 'detach');
+  assert.equal(blocks.get('naver').dataset.active, 'false');
+  assert.equal(blocks.get('codex').dataset.blockState, 'unseen');
+  assert.equal(blocks.get('web').dataset.blockState, 'fallback_active');
+  const brave = blocks.get('brave');
+  assert.equal(brave.dataset.blockState, 'fallback_active');
+  assert.equal(brave.dataset.active, 'true');
+  assert.equal(brave.dataset.motionMode, 'dock');
+  assert.ok(Number(brave.dataset.dockOrder) > Number(blocks.get('web').dataset.dockOrder));
+  assert.ok(constellationLinks(svg, 'evidence').some(link => link.dataset.linkKey === 'answer~brave:evidence'));
+  assert.ok(constellationLinks(svg, 'evidence').every(link => !link.dataset.linkKey.includes('naver')));
+});
+
+test('DIRECT_ANSWER marks search blocks skipped while answer generation stays active', () => {
+  const h = loadUiHarness();
+  const { assistant, row } = mountWaitRow(h);
+  h.pv.observe(assistant, 'answer_generation_started');
+  h.pv.observeBlocks(assistant, {
+    pipelineSnapshot: { route: 'DIRECT_ANSWER' },
+    blocks: [{ id: 'retrieve', status: 'running' }],
+  });
+  const svg = row.querySelector('.chat-wait-cube__svg');
+  const blocks = blockNodes(svg);
+  assert.equal(svg.dataset.route, 'DIRECT_ANSWER');
+  for (const id of ['web', 'vector', 'graph']) {
+    assert.equal(blocks.get(id).dataset.blockState, 'skipped', id);
+    assert.equal(blocks.get(id).dataset.routeSkipped, 'true', id);
+    assert.equal(blocks.get(id).dataset.active, 'false', id);
+  }
+  assert.ok(svg.querySelectorAll('[data-provider]').every(block => block.dataset.active === 'false'));
+  assert.equal(blocks.get('answer').dataset.blockState, 'active');
+  assert.equal(constellationLinks(svg, 'evidence').length, 0);
+});
+
+test('GRAPH_RAG draws graph constellation paths after observed KG retrieval', () => {
+  const h = loadUiHarness();
+  const { assistant, row } = mountWaitRow(h);
+  h.pv.observe(assistant, 'answer_generation_started');
+  h.pv.observeBlocks(assistant, { pipelineSnapshot: { route: 'GRAPH_RAG' } });
+  const svg = row.querySelector('.chat-wait-cube__svg');
+  assert.equal(svg.dataset.route, 'GRAPH_RAG');
+  assert.equal(svg.dataset.graphLinked, 'false');
+  assert.equal(blockNodes(svg).get('graph').dataset.blockState, 'unseen');
+  assert.equal(constellationLinks(svg, 'graph').length, 0);
+
+  h.pv.observeBlocks(assistant, { blocks: [{ id: 'retrieve', status: 'done', reason: 'kg:ok' }] });
+  assert.equal(svg.dataset.graphLinked, 'true');
+  assert.equal(blockNodes(svg).get('graph').dataset.blockState, 'graph_linked');
+  const links = constellationLinks(svg, 'graph');
+  assert.deepEqual(links.map(link => link.dataset.linkKey), ['answer~graph:graph']);
+  assert.match(links[0].getAttribute('d'), /^M [\d.]+ [\d.]+ Q [\d.]+ [\d.]+ [\d.]+ [\d.]+$/);
+});
+
+test('skipped and failed compression keep the prism inactive', () => {
+  const h = loadUiHarness();
+  const { assistant, row } = mountWaitRow(h);
+  h.pv.observe(assistant, 'answer_generation_started');
+  for (const [status, state, density, opacity, linkCount] of [
+    ['done', 'active', 'compressed', '0.42', 1],
+    ['skipped', 'skipped', 'open', '0.1', 0],
+    ['failed', 'detached_failed', 'open', '0.1', 0],
+  ]) {
+    h.pv.observeBlocks(assistant, { blocks: [{ id: 'compress', status }] });
+    const svg = row.querySelector('.chat-wait-cube__svg');
+    const prism = svg.querySelector('[data-inner-prism]');
+    assert.equal(blockNodes(svg).get('compression').dataset.blockState, state, status);
+    assert.equal(svg.dataset.density, density, status);
+    assert.equal(prism.getAttribute('opacity'), opacity, status);
+    assert.equal(constellationLinks(svg, 'compression').length, linkCount, status);
+  }
+});
+
+test('requestIdHash replays seeded SVG coordinates with bounded variation and stable block states', () => {
+  const h = loadUiHarness();
+  function snapshot(requestIdHash) {
+    const { assistant, row } = mountWaitRow(h);
+    h.pv.observe(assistant, 'answer_generation_started');
+    h.pv.observeBlocks(assistant, {
+      traceSignal: { requestIdHash },
+      pipelineSnapshot: { route: 'WEB_SEARCH_RAG' },
+      blocks: [{ id: 'compress', status: 'done' }, { id: 'retrieve', status: 'done', reason: 'web:ok' }],
+    });
+    const svg = row.querySelector('.chat-wait-cube__svg');
+    const blocks = [...blockNodes(svg)].map(([id, node]) => {
+      const position = node.querySelector('[data-iso-position]').getAttribute('transform');
+      const match = /^translate\(([\d.]+) ([\d.]+)\)$/.exec(position);
+      assert.ok(match, 'SVG position for ' + id);
+      const coordinates = match.slice(1).map(Number);
+      const trajectory = node.dataset.trajectory.split(',').map(Number);
+      return { id, state: node.dataset.blockState, coordinates, trajectory };
+    });
+    return { seed: svg.dataset.seedHash, density: svg.dataset.density, blocks };
+  }
+
+  const first = snapshot('hash:111111111111');
+  const other = snapshot('hash:222222222222');
+  assert.deepEqual(snapshot('hash:111111111111'), first);
+  assert.notEqual(other.seed, first.seed);
+  const states = frame => frame.blocks.map(({ id, state }) => [id, state]);
+  assert.equal(first.density, 'compressed');
+  assert.equal(other.density, first.density);
+  assert.equal(new Map(states(first)).get('compression'), 'active');
+  assert.deepEqual(states(other), states(first));
+  assert.notDeepEqual(other.blocks.map(block => block.coordinates), first.blocks.map(block => block.coordinates));
+  for (const { coordinates: [x, y], trajectory: [dx, dy] } of [...first.blocks, ...other.blocks]) {
+    assert.ok(x >= 24 && x <= 296 && y >= 24 && y <= 124, 'block lies within the SVG layout bounds');
+    assert.ok(Math.abs(dx) <= 34 && Math.abs(dy) <= 22, 'animation trajectory is bounded');
+  }
+});
+
+test('U10/U11: reduced motion cancels WAAPI and visibility pauses and resumes the same handles', () => {
+  const h = loadUiHarness();
+  h.browser.setReducedMotion(true);
+  const { assistant, row } = mountWaitRow(h);
+  h.pv.observe(assistant, 'answer_generation_started');
+  const waitSvg = row.querySelector('.chat-wait-cube__svg');
+  const answer = mountAnswerMap(h);
+  const stages = [waitSvg, answer.svg];
+  for (const svg of stages) assert.equal(svg.dataset.motion, 'cancel');
+  assert.equal(h.browser.animations.size, 0);
+
+  h.browser.setReducedMotion(false);
+  for (const svg of stages) {
+    assert.equal(svg.dataset.motion, 'play');
+    assert.ok(animationsFor(h, svg).length > 0);
+  }
+  const running = [...h.browser.animations];
+  for (const [hidden, mode, state] of [[true, 'pause', 'paused'], [false, 'play', 'running']]) {
+    h.fakeDoc.hidden = hidden;
+    h.fakeDoc.dispatchEvent({ type: 'visibilitychange' });
+    for (const svg of stages) assert.equal(svg.dataset.motion, mode);
+    assert.deepEqual([...h.browser.animations], running);
+    assert.ok(running.every(animation => animation.playState === state));
+  }
+  h.browser.setReducedMotion(true);
+  for (const svg of stages) assert.equal(svg.dataset.motion, 'cancel');
+  assert.equal(h.browser.animations.size, 0);
+  assert.ok(running.every(animation => animation.playState === 'idle'));
+  h.mapApi.cleanupWaitCube(row);
+  h.mapApi.cleanupAnswerMap(answer.assistant);
+});
+
+test('U12: explicit cleanup and wait-row removal release every animation and lifecycle handle in 20 cycles', () => {
+  const h = loadUiHarness({ deferFrames: true });
+  const { browser, mapApi } = h;
+  const baselineObservers = browser.observers.size;
+  assert.equal(h.visibilityListenerCount(), 0);
+  assert.equal(browser.mediaListeners.size, 0);
+
+  for (let cycle = 1; cycle <= 20; cycle += 1) {
+    const manual = mountWaitRow(h);
+    h.pv.observe(manual.assistant, 'answer_generation_started');
+    const waitMotions = animationsFor(h, manual.row.querySelector('.chat-wait-cube__svg'));
+    const answer = mountAnswerMap(h);
+    const answerMotions = animationsFor(h, answer.svg);
+    assert.ok(waitMotions.length > 0 && answerMotions.length > 1, 'both stages must own live animations');
+    assert.ok([...waitMotions, ...answerMotions].every(animation => animation.playState === 'running'));
+    assert.equal(browser.observers.size, baselineObservers + 1);
+    assert.equal(h.visibilityListenerCount(), 2);
+    assert.equal(browser.mediaListeners.size, 2);
+
+    if (cycle === 1) browser.throwOnCancel(waitMotions[0]);
+    assert.doesNotThrow(() => mapApi.cleanupWaitCube(manual.row));
+    assert.ok(waitMotions.every(animation => animation.playState === 'idle'));
+    assert.deepEqual([...browser.animations], answerMotions);
+    assert.equal(browser.observers.size, baselineObservers);
+    manual.assistant.remove();
+
+    const automatic = mountWaitRow(h);
+    h.pv.observe(automatic.assistant, 'answer_generation_started');
+    const removedMotions = animationsFor(h, automatic.row.querySelector('.chat-wait-cube__svg'));
+    assert.ok(removedMotions.length > 0);
+    assert.equal(browser.observers.size, baselineObservers + 1);
+    automatic.row.remove();
+    browser.flushMutations();
+    assert.ok(removedMotions.every(animation => animation.playState === 'idle'));
+    assert.deepEqual([...browser.animations], answerMotions);
+    assert.equal(browser.observers.size, baselineObservers);
+    assert.equal(h.visibilityListenerCount(), 1);
+    assert.equal(browser.mediaListeners.size, 1);
+    automatic.assistant.remove();
+
+    mapApi.syncAnswerMap(answer.assistant, { panel: answer.panel }, answer.summary);
+    assert.equal(browser.frames.size, 1);
+    if (cycle === 1) browser.throwOnCancel(answerMotions[0]);
+    assert.doesNotThrow(() => mapApi.cleanupAnswerMap(answer.assistant));
+    assert.equal(browser.abortErrors, 2, 'the first cycle must exercise AbortError in both cleanup paths');
+    assert.ok(answerMotions.every(animation => animation.playState === 'idle'), 'cleanup continues after AbortError');
+    answer.assistant.remove();
+    answer.panel.remove();
+    browser.flushMutations();
+
+    assert.deepEqual({
+      animations: browser.animations.size,
+      extraObservers: browser.observers.size - baselineObservers,
+      frames: browser.frames.size,
+      visibilityListeners: h.visibilityListenerCount(),
+      mediaListeners: browser.mediaListeners.size,
+    }, { animations: 0, extraObservers: 0, frames: 0, visibilityListeners: 0, mediaListeners: 0 }, 'cycle ' + cycle);
+  }
 });

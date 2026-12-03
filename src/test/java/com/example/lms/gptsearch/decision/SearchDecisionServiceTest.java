@@ -63,4 +63,73 @@ class SearchDecisionServiceTest {
         assertFalse(decisions.decideForPublicChat("웹과 RAG 상태를 로컬에서 설명해줘.", 5).shouldSearch());
         assertTrue(decisions.decideForPublicChat("검색해서 확인해줘.", 5).shouldSearch());
     }
+
+    @Test
+    void routesAffirmativeOfficialPageCitationsToWebSearch() {
+        for (String query : List.of(
+                "Search NASA Science for the names of the two moons of Mars. Answer in one sentence and cite the official NASA page.",
+                "Search the web and cite the official NASA page.",
+                "State the scope and cite the official European Space Agency web page.")) {
+            var decision = decisions.decideForPublicChat(query, 5);
+            assertEquals(DynamicRagRoute.WEB_SEARCH_RAG, decision.route(), query);
+            assertEquals(SearchDecision.Depth.LIGHT, decision.depth(), query);
+            assertTrue(SearchDecisionService.hasExplicitEvidenceSearchIntent(query), query);
+            assertFalse(decisions.decide(query, SearchMode.OFF, null, 5).shouldSearch(), query);
+        }
+    }
+
+    @Test
+    void ignoresOfficialPageCitationCuesInQuotedOrNoSearchRequests() {
+        for (String query : List.of(
+                "Translate this into Korean: Answer and cite the official NASA page.",
+                "Explain the wording \"Please cite the official NASA page.\"",
+                "Without browsing, explain recursion and cite the official NASA page if you know it.",
+                "Do not use the web. Explain recursion and cite the official NASA page if you know it.",
+                "Do not cite the official NASA page. Explain recursion.",
+                "Explain recursion.")) {
+            assertFalse(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
+            assertFalse(SearchDecisionService.hasExplicitEvidenceSearchIntent(query), query);
+        }
+    }
+
+    @Test
+    void routesAnExplicitOfficialDocumentWithoutAnExtraSearchCommand() {
+        String url = "https://science.nasa.gov/mars/moons/";
+        String query = "Read " + url + " and answer in one sentence: what are the names of the two moons of Mars? "
+                + "Cite that official NASA page.";
+        assertEquals(DynamicRagRoute.WEB_SEARCH_RAG, decisions.decideForPublicChat(query, 5).route());
+        assertTrue(SearchDecisionService.hasExplicitEvidenceSearchIntent(query));
+        assertFalse(decisions.decide(query, SearchMode.OFF, null, 5).shouldSearch());
+
+        for (String unrequested : List.of("Translate: Read " + url, "Do not open " + url,
+                "Read " + url + " without browsing", "Read \"" + url + "\"", "1+1")) {
+            assertFalse(decisions.decideForPublicChat(unrequested, 5).shouldSearch(), unrequested);
+            assertFalse(SearchDecisionService.hasExplicitEvidenceSearchIntent(unrequested), unrequested);
+        }
+    }
+
+    @Test
+    void honorsExplicitWebVerificationWhenItRefersToTheConversation() {
+        String query = "You said chips depend on servers; then search the web and cross-check it.";
+        var automatic = decisions.decideForPublicChat(query, 5);
+        assertTrue(automatic.shouldSearch());
+        assertEquals(DynamicRagRoute.HYBRID_AGENTIC_RAG, automatic.route());
+        assertTrue(decisions.decideForPublicChat(
+                "What did I say earlier about chips, and can you search the web to confirm it?", 5).shouldSearch());
+        assertFalse(decisions.decide(query, SearchMode.OFF, null, 5).shouldSearch());
+    }
+
+    @Test
+    void keepsConversationRecallAndNegatedWebCommandsLocal() {
+        for (String query : List.of(
+                "What did I say earlier about the supply chain?",
+                "Then do not search the web; what did I say earlier?",
+                "You said chips depend on servers; then don't search the web and restate it.",
+                "You said: search the web about chips. What did I say earlier?",
+                "What did I say earlier? You said: \"The note has one example. Search the web and cross-check it.\"",
+                "아까 답변을 다시 설명해줘. 웹 검색하지 말고 설명해줘.",
+                "Translate this into Korean: Search the web and cross-check what you said about the supply chain.")) {
+            assertFalse(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
+        }
+    }
 }

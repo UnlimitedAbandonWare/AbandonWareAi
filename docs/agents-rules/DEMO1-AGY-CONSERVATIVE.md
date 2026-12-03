@@ -35,8 +35,15 @@
 - agy가 conductor로 Devin fleet를 저토큰 조율하는 경로: `.agents/plugins/demo1-agy-fleet-orchestrator/` (plugin.json·mcp_config.json), `scripts/agy_fleet_mcp.py` (stdio MCP `agy_fleet`: turn_cockpit·batch_slice·fleet_validate·fleet_launch·fleet_pulse·fleet_rebalance·fleet_evidence·fleet_finalize), `scripts/devin_fleet_rebalancer.py` (ATIF-aware fleet triage·context compaction·safe replacement).
 - 이 경로에도 §1~§5 규칙은 그대로 적용된다: agy는 읽기 전용 plan·사실 정리·단서(evidence packet) 생산까지 하고, 코드 판정·안전 결론·최종 DONE 판정은 Devin/Codex가 한다. agy 단독 근거로 VERIFIED·DONE·채널 판정 줄 금지(§5 동일).
 
-## 8. 2026-11-28 상시 다중 에이전트 실질 지휘 보완 (T1)
-- `scripts/agy_fleet_hook.py`와 `scripts/agy_fleet_mcp.py`는 더 이상 `"End the turn without polling"` 또는 기본 `handoff_only=true`를 강제하지 않는다.
-- Antigravity는 `agy_fleet_launch(handoff_only=false)`로 즉시 Wave 1을 출격시키고 60~120초 동적 주기 상태 확인, DAG 후속 웨이브 자동 출격, SOL 6.2 이중 검증(`gpt-6.2-sol` 총괄+독립 심판) 및 `agy_fleet_finalize`까지 연속 지휘한다.
-- `handoff_only=true`는 실제 할당량·컨텍스트 압력 시에만 사용하며, 분리 감독자(`devin_fleet_progress.py --take-handoff`)의 살아 있는 `RUNNING` 하트비트 영수증 없이 작업을 종료하지 않는다.
-- **역할 경계(C3/C5 합치):** Antigravity는 비변이(non-mutating) 오케스트레이션 인테이크·계획 검증·바인딩·정확한 run ID 기반 배치 60~120초 `pulse/advance` 감독·증거 패키징을 담당하며, 무한 직렬 셸 폴링 루프는 금지한다. 제품 소스 수정과 최종 PASS/FAIL 수락 판정은 SOL 6.2 이중 검증과 Devin 워커가 소유한다.
+## 8. 2026-12-02 Antigravity 지휘와 Codex 실행 인계 (T1)
+
+- Antigravity는 작업 목표·우선순위·수락조건을 정하고 기존 Orchestra 작업 ID로 인계한다. SOL 6.2는 설계·분해, Codex 통합·큐 운영, 독립 검증을 맡는다. Devin은 승인된 파일 범위에서 가용량에 맞춰 최대 20개 작업을 맡는다.
+- 준비된 계획은 `agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2)`로 기존 manifest에 한 번 연결한다. Codex 감독기가 상태 관측, 후속 웨이브, 영수증 회수, 검증을 담당한다. 감독기 시작 요청과 가동은 별도 영수증이다.
+- Antigravity는 결정·인수 시점에 `agy_fleet_pulse(manifest_path="commander:<manifest>")`와 SOL의 짧은 반환 신호를 읽는다. SOL이 검증한 결과, 변경 사항, 미해결 항목을 근거로 최종 인수한다. [관리 큐 및 증거 절차](DEMO1-SWE21-SOL-ORCHESTRATION.md#antigravity-commander)
+
+## 9. Codex 지휘하의 Antigravity 지원
+
+- 기존 읽기 전용 조사와 Antigravity 지휘 경로에는 위 절을 적용한다. Codex Desktop이 총괄로 지정된 지원 작업에는 이 절을 적용한다. Codex가 우선순위, 기존 계획과 작업 ID, SOL·Devin 배정, 통합 및 수락을 맡는다. Antigravity는 공식 세션에서 MCP·도구·로컬 서버·실행 환경을 지원한다.
+- 범위가 좁고 원래 권한과 리스가 확인된 도구 수정이나 소유 서버의 복구는 직접 수행할 수 있다. 범위가 넓어지면 기존 Orchestra 작업·신호로 현재 근거와 다음 검사를 넘긴다.
+- 새 관리형 진행 manifest는 `agy_fleet_launch`에서 `handoff_only`를 생략하면 Codex 소유로 시작한다. 기존 실행 ID와 완료 증거를 재사용하고, 관리 큐의 결과는 정확한 실행 ID 묶음으로 회수한다.
+- 기존 사용자 조작 방식과 §1의 계정 경계를 따른다. 사용량 차감과 실제 작업 완료는 공급자와 실행 영수증에서 각각 확인한다.

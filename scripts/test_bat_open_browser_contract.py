@@ -1,10 +1,11 @@
-"""BAT browser-intent regressions using the unchanged native CMD recorder.
+"""BAT browser-intent regressions using private native CMD fixtures.
 
 The shell-association case opens only the private BAT copy whose PowerShell
-executor has already been replaced by the recorder. No product PowerShell,
-server, model, GPU, browser, policy helper, or execution-policy change runs.
+executor has already been replaced by the recorder. Boundary cases also bind
+parameters with a synthetic child under Windows PowerShell 5.1.
 """
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -154,6 +155,26 @@ class BatOpenBrowserContract(unittest.TestCase):
     def test_child_failure_exit_is_preserved(self):
         args = invocation(env_overrides={"AWX_RAG_NO_PAUSE": "1"}, exit_code=17)
         self.assertEqual(browser_switches(args), [])
+
+    def test_browser_booleans_reject_before_sync_models_and_hooks(self):
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                result, events, _ = recorder.native_start_rag((f"-OpenBrowser:${value}",))
+                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                self.assertIn(b"reason=unsupported-browser-boolean", result.stdout)
+                self.assertIn(b"[USAGE]", result.stdout)
+                self.assertEqual(events, [])
+
+    def test_headless_environment_controls_bound_browser_switch(self):
+        for value in ("0", "1"):
+            with self.subTest(value=value):
+                result, events, _ = recorder.native_start_rag(("-CheckOnly",), headless=value)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                child_events = [event for event in events if event.startswith("child:")]
+                self.assertEqual(len(child_events), 1, events)
+                child = json.loads(child_events[0].removeprefix("child:"))
+                self.assertEqual(child["headlessEnv"], value)
+                self.assertEqual(child["openBrowser"], value == "0")
 
 
 if __name__ == "__main__":

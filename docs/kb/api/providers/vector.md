@@ -18,7 +18,7 @@ Bearer, `model,input`, 모델별 선택 `dimensions,encoding_format`. 정상 `da
 
 [프로젝트 소스](../../../../main/java/com/example/lms/config/LangChainConfig.java#L243) · [공식 참조](https://developers.openai.com/api/reference/resources/embeddings/methods/create) · 2026-11-28
 
-API 우선 임베딩 래퍼는 모델을 한 번 호출하고 그 호출에서 전달된 401·403·429에 따라 폴백한다. 현재 빌더는 LangChain4j 1.0.1의 기본 재시도 2회를 적용하며 SDK가 429를 재시도 가능한 예외로 매핑한다. 실제 HTTP 요청 수를 검증할 때는 래퍼 호출과 SDK 요청을 각각 센다. [프로젝트 빌더](../../../../main/java/com/example/lms/config/LangChainConfig.java#L343) · [SDK 임베딩 구현](https://github.com/langchain4j/langchain4j/blob/1.0.1/langchain4j-open-ai/src/main/java/dev/langchain4j/model/openai/OpenAiEmbeddingModel.java#L53) · [SDK 오류 매핑](https://github.com/langchain4j/langchain4j/blob/1.0.1/langchain4j-core/src/main/java/dev/langchain4j/internal/ExceptionMapper.java#L48)
+API 우선 임베딩 래퍼는 모델을 한 번 호출하고 전달받은 401·403·429를 분류한다. 현재 빌더는 `embedding.openai.max-retries` 및 `embedding.api-lane.max-retries`를 명시적으로 전달하며 두 기본값은 0이다. 실제 HTTP 요청 수를 검증할 때는 래퍼 호출과 SDK 요청을 각각 센다. [프로젝트 빌더](../../../../main/java/com/example/lms/config/LangChainConfig.java#L343) · [SDK 임베딩 구현](https://github.com/langchain4j/langchain4j/blob/1.0.1/langchain4j-open-ai/src/main/java/dev/langchain4j/model/openai/OpenAiEmbeddingModel.java#L53) · [SDK 오류 매핑](https://github.com/langchain4j/langchain4j/blob/1.0.1/langchain4j-core/src/main/java/dev/langchain4j/internal/ExceptionMapper.java#L48)
 
 ## ollama-embedding
 
@@ -27,6 +27,8 @@ API 우선 임베딩 래퍼는 모델을 한 번 호출하고 그 호출에서 �
 Native JSON `model,input` → `embeddings[][]`. 입력은 텍스트 한 개 또는 배열. 선택 `truncate,dimensions,options`는 모델과 서버 지원을 확인한다. 일부 호환 레거시 `/api/embeddings`의 `prompt/embedding`과 계약이 다르다. 제품은 설정된 경우 기존 API-first 정책의 fallback을 사용한다.
 
 [프로젝트 소스](../../../../main/java/com/example/lms/service/embedding/OllamaEmbeddingModel.java#L1) · [공식 참조](https://docs.ollama.com/api/embed) · 2026-11-28
+
+`embedding.normalization-mode=SLICE_AND_L2`는 마트료시카 표현 학습 모델의 전체 벡터를 받아 설정 차원의 접두부를 L2 정규화한다. 원본 너비는 `embedding.provider-raw-dimensions`로 고정한다. 문서에는 원문, 검색 질의에는 모델 카드의 검색 지시문을 사용하며 동일한 모델 리비전·양자화·전처리·차원으로 색인한다. 새 공간에는 별도 색인을 만들어 검증한다. 로컬 접두부 모드는 API 레인의 기존 공간 식별자를 보존한다. 로컬 private Focus 역시 재색인 범위를 검토한 뒤 전환한다. [로컬 정규화](../../../../main/java/com/example/lms/service/embedding/OllamaEmbeddingModel.java#L1687) · [API 레인 공간](../../../../main/java/com/example/lms/vector/EmbeddingFingerprint.java#L151) · [Qwen 공식 모델 카드](https://huggingface.co/Qwen/Qwen3-Embedding-8B-GGUF)
 
 ## hf-embedding
 
@@ -61,6 +63,8 @@ JSON `model,query,documents` 및 선택 `top_n,max_tokens_per_doc` → `results[
 [프로젝트 소스](../../../../main/java/com/example/lms/service/vector/PineconeVectorStoreAdapter.java#L48) · [공식 참조](https://docs.pinecone.io/reference/api/2025-10/data-plane/query) · 2026-11-28
 
 기본 설정은 `retrieval.vector.enabled=true`다. `local` 프로필의 `VECTOR_STORE` 미설정 기본값은 `pinecone`이고 `verification` 프로필은 `memory`를 지정한다. `LangChainConfig`의 `memory` 기본값은 `vector.store`가 미설정된 경우에 적용된다. 현재 운영 백엔드는 적용 프로필과 런타임 설정으로 확인한다. [기본 설정](../../../../main/resources/application.yml#L111) · [local](../../../../main/resources/application-local.yml#L148) · [verification](../../../../main/resources/application-verification.properties#L116) · [Java 기본값](../../../../main/java/com/example/lms/config/LangChainConfig.java#L457)
+
+검색 시 질의 벡터 생성자가 결정한 공간 식별자로 색인 내부 후보를 제한한다. 로컬 우선 폴백으로 전환하려면 OpenAI용 문서 색인도 독립 검증하고, 질의의 실제 생성자에 따라 검색 대상을 선택해야 한다. 색인 생성·재색인 시 문서 권한과 외부 전송 허용 범위를 확인한다. 기존 색인은 전환 검증과 복원 연습을 마친 뒤 보존 여부를 결정한다. [Pinecone 필터 소스](../../../../main/java/com/example/lms/service/vector/PineconeVectorStoreAdapter.java)
 
 ## upstash-vector
 

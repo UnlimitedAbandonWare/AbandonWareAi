@@ -14,7 +14,7 @@
     "start:dev": "tsc -p tsconfig.build.json && node dist/main.js",
     "rb": "node dist/cli/rb.js",
     "test": "tsc -p tsconfig.build.json && node --test test/core.test.js",
-    "test:all": "tsc -p tsconfig.build.json && node --test test/",
+    "test:all": "tsc -p tsconfig.build.json && node -e \"const fs=require('fs'),cp=require('child_process');const files=fs.readdirSync('test').filter(f=>f.endsWith('.test.js')).sort().map(f=>'test/'+f);process.exit(cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'}).status??1)\"",
     "smoke": "node dist/cli/rb.js smoke",
     "bench": "powershell -NoProfile -ExecutionPolicy Bypass -File ops/bench-suite.ps1"
   },

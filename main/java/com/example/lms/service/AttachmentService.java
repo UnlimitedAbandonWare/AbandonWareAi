@@ -1,6 +1,8 @@
 package com.example.lms.service;
 
 import com.example.lms.dto.AttachmentDto;
+import com.example.lms.ensemble.PreparedContextPacket;
+import com.example.lms.file.FileIngestionService.TextUnit;
 import com.example.lms.lifecycle.DurableLifecycleReceiptStore;
 import com.example.lms.storage.LocalFileStorageService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,6 +28,9 @@ import org.slf4j.Logger;
 @Service
 public class AttachmentService {
     private static final Logger log = LoggerFactory.getLogger(AttachmentService.class);
+    private static final java.util.regex.Pattern LINE_LOCATOR = java.util.regex.Pattern.compile(
+            "L[0-9]+-[0-9]+:([0-9]+)-([0-9]+)");
+    private static final java.util.regex.Pattern WORD = java.util.regex.Pattern.compile("[\\p{L}\\p{N}_-]+");
     private static final long DEFAULT_MAX_DOCUMENT_BYTES = 1_048_576L;
     static final long DEFAULT_RETENTION_TTL_MS = 86_400_000L;
     private final Object metadataMutationLock = new Object();
@@ -46,39 +51,82 @@ public class AttachmentService {
 
 
     /** Revalidate the exact server snapshot without reparsing, changing selection or granting collection. */
-    public boolean contextSourcesCurrent(com.example.lms.ensemble.PreparedContextPacket packet,
-            AttachmentOwnerIdentity owner,String sessionId){
-        if(packet==null)return false;
-        var checked=new HashSet<String>();
-        for(var span:packet.spans()){
-            String id=com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(span.sourceId());
-            if(id==null)continue;
-            if(owner==null||sessionId==null||durableStore==null)return false;
-            var row=durableStore.find(id).orElse(null);
-            if(row==null||!owner.hash().equals(row.ownerNamespace())||!sessionId.equals(row.sessionId())
-                    ||row.sourceRevision()!=span.sourceRevision()||row.unitsJson()==null)return false;
-            if(checked.add(id)){
-                if(row.dto().size()<0||row.dto().size()>25*1048576L)return false;
-                var path=storage.resolveStoredPath(row.dto().url());if(path.isEmpty())return false;
-                try(var input=java.nio.file.Files.newInputStream(path.get())){
-                    byte[] bytes=input.readNBytes(Math.toIntExact(row.dto().size())+1);
-                    if(bytes.length!=row.dto().size()||!row.contentSha256().equals(
-                            org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes)))return false;
-                }catch(java.io.IOException unavailable){traceSuppressed("attachment.contextSources.storedBytes",unavailable);return false;}
-            }
-            try{
-                var units=new com.fasterxml.jackson.databind.ObjectMapper().readTree(row.unitsJson());
-                boolean found=false;
-                for(var unit:units){
-                    String text=unit.path("text").asText("");
-                    if(span.locator().equals(unit.path("locator").asText())
-                            &&span.start()>=0&&span.end()<=text.length()
-                            &&span.excerpt().equals(text.substring(span.start(),span.end()))){found=true;break;}
-                }
-                if(!found)return false;
-            }catch(Exception invalid){traceSuppressed("attachment.contextSources.unitsJson",invalid);return false;}
+    public boolean contextSourcesCurrent(PreparedContextPacket packet, AttachmentOwnerIdentity owner, String sessionId) {
+        if (packet == null) return false;
+        var bySource = new LinkedHashMap<String, List<PreparedContextPacket.Span>>();
+        for (var span : packet.spans()) {
+            String id = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(span.sourceId());
+            if (id != null) bySource.computeIfAbsent(id, key -> new ArrayList<>()).add(span);
+        }
+        for (var entry : bySource.entrySet()) {
+            if (owner == null || sessionId == null || durableStore == null
+                    || !attachmentSpansCurrent(entry.getKey(), owner, sessionId, entry.getValue())) return false;
         }
         return true;
+    }
+
+    private boolean attachmentSpansCurrent(String id, AttachmentOwnerIdentity owner, String sessionId,
+            List<PreparedContextPacket.Span> spans) {
+        var row = durableStore.find(id).orElse(null);
+        if (row == null || !owner.hash().equals(row.ownerNamespace()) || !sessionId.equals(row.sessionId())
+                || row.unitsJson() == null || spans.stream().anyMatch(span -> row.sourceRevision() != span.sourceRevision())) {
+            return false;
+        }
+        if (row.dto().size() < 0 || row.dto().size() > 25 * 1_048_576L) return false;
+        var path = storage.resolveStoredPath(row.dto().url());
+        if (path.isEmpty()) return false;
+        byte[] bytes;
+        try (var input = java.nio.file.Files.newInputStream(path.get())) {
+            bytes = input.readNBytes(Math.toIntExact(row.dto().size()) + 1);
+            if (bytes.length != row.dto().size() || !row.contentSha256().equals(
+                    org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes))) return false;
+        } catch (java.io.IOException unavailable) {
+            traceSuppressed("attachment.contextSources.storedBytes", unavailable);
+            return false;
+        }
+        try {
+            var units = new com.fasterxml.jackson.databind.ObjectMapper().readTree(row.unitsJson());
+            List<TextUnit> original = null;
+            for (var span : spans) {
+                boolean found = false;
+                for (var unit : units) {
+                    if (matchesOriginalTextSpan(unit.path("locator").asText(), unit.path("text").asText(""), span)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) continue;
+                // Request-focused lines can be outside the persisted positional excerpt.
+                var locator = LINE_LOCATOR.matcher(span.locator());
+                if (!com.example.lms.file.FileIngestionService.PARSER_VERSION.equals(row.parserVersion())
+                        || !locator.matches()) return false;
+                if (original == null) {
+                    var parsed = fileIngestionService.extractDocument(row.dto().name(), row.dto().contentType(), bytes, List.of());
+                    if (!"text/plain".equals(parsed.detectedMime())) return false;
+                    original = parsed.units();
+                }
+                int start = Integer.parseInt(locator.group(1));
+                int end = Integer.parseInt(locator.group(2));
+                if (end <= start || original.stream().noneMatch(unit -> {
+                    if (unit.startOffset() > start || unit.endOffset() < end) return false;
+                    var window = originalTextWindow(unit, start - unit.startOffset(), end - start);
+                    return matchesOriginalTextSpan(window.locator(), window.text(), span);
+                })) return false;
+            }
+            return true;
+        } catch (Exception invalid) {
+            traceSuppressed("attachment.contextSources.unitsJson", invalid);
+            return false;
+        }
+    }
+
+    private static boolean matchesOriginalTextSpan(String locator, String text, PreparedContextPacket.Span span) {
+        return span.locator().equals(locator) && span.start() >= 0 && span.end() >= span.start()
+                && span.end() <= text.length() && span.excerpt().equals(text.substring(span.start(), span.end()));
+    }
+
+    private static TextUnit originalTextWindow(TextUnit unit, int from, int length) {
+        return unit.excerpt(unit.text().length() - from, true).excerpt(length, false);
     }
 
     private AttachmentDto currentDto(String id) {
@@ -229,6 +277,37 @@ public class AttachmentService {
             return Optional.empty();
         }
         return Optional.ofNullable(repo.get(id));
+    }
+
+    List<AttachmentMediaFrames.Frame> visualInputsForSession(
+            List<String> ids, String sessionId, AttachmentOwnerIdentity ownerIdentity) {
+        if (ids == null || ids.isEmpty() || sessionId == null || sessionId.isBlank()
+                || ownerIdentity == null || storage == null) return List.of();
+        long waitMillis = com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(8_000, 15_000);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMillis);
+        for (String id : ids) {
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            if (deadline - System.nanoTime() <= 0) break;
+            AttachmentDto dto = find(id, ownerIdentity).orElse(null);
+            if (dto == null || !sessionIndex.getOrDefault(sessionId, List.of()).contains(id)) continue;
+            if (!AttachmentMediaFrames.isSupportedVideo(dto.name(), dto.contentType())
+                    && !AttachmentMediaFrames.isSupportedImage(dto.contentType())) continue;
+            try {
+                var path = storage.resolveStoredPath(dto.url()).orElse(null);
+                var frames = AttachmentMediaFrames.read(path, dto.name(), dto.contentType(), deadline);
+                if (!frames.isEmpty()) {
+                    com.example.lms.search.TraceStore.put("attachment.media.frameCount", frames.size());
+                    return frames;
+                }
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw new java.util.concurrent.CancellationException("attachment media interrupted");
+            } catch (java.io.IOException unavailable) {
+                traceSuppressed("attachment.media", unavailable);
+            }
+        }
+        com.example.lms.search.TraceStore.put("attachment.media.frameCount", 0);
+        return List.of();
     }
 
     /**
@@ -620,7 +699,78 @@ public class AttachmentService {
                 < parsed.units().stream().mapToInt(u -> u.text().length()).sum();
         selected.sort(Comparator.comparingInt(com.example.lms.file.FileIngestionService.TextUnit::startOffset)
                 .thenComparingInt(com.example.lms.file.FileIngestionService.TextUnit::paragraphIndex));
-        for (var unit : selected) {
+        List<TextUnit> focused = "text/plain".equals(parsed.detectedMime()) && partial
+                ? focusPlainTextUnits(parsed.units(), selected, question, charBudget) : selected;
+        appendStructuredDocuments(documents, dto, parsed, focused, partial);
+        if (documents.isEmpty() && charBudget > 0 && "ARCHIVE_LIST_ONLY".equals(parsed.reasonCode())) {
+            Map<String, Object> meta = attachmentMetadata(dto, parsed, "archive-list");
+            meta.put("locatorType", "ARCHIVE_LIST");
+            meta.put("coveragePartial", "true");
+            String listing = "ARCHIVE LIST ONLY (bodyReadCount=0)\n" + String.join("\n", parsed.archiveMembers());
+            if (listing.length() > charBudget) listing = listing.substring(0, charBudget);
+            documents.add(dev.langchain4j.data.document.Document.from(listing,
+                    new dev.langchain4j.data.document.Metadata(meta)));
+        }
+        if (documents.isEmpty() && "EMPTY".equals(parsed.state())) {
+            com.example.lms.search.TraceStore.put("attachment.text.emptyReason", "structured_document_empty");
+            com.example.lms.search.TraceStore.put("attachment.extraction.skippedReason", "structured_document_empty");
+        }
+        if(repo.get(dto.id())!=dto)return List.of();
+        Long renderedRevision = null;
+        if(sourceSnapshot!=null&&!documents.isEmpty()){
+            // A current plain-text snapshot belongs to the stored bytes and parser, independent of prompt limits.
+            var snapshot = sourceSnapshot;
+            if (!"text/plain".equals(parsed.detectedMime()) || snapshot.unitsJson() == null
+                    || !com.example.lms.file.FileIngestionService.PARSER_VERSION.equals(snapshot.parserVersion())) {
+                var sourceDocuments = documents;
+                if (focused != selected) {
+                    sourceDocuments = new ArrayList<>();
+                    appendStructuredDocuments(sourceDocuments, dto, parsed, selected, partial);
+                }
+                var recorded = durableStore.recordText(dto.id(), sourceSnapshot.sourceRevision(), digest,
+                        com.example.lms.file.FileIngestionService.PARSER_VERSION,
+                        structuredSourceUnits(sourceDocuments), partial ? "PARTIAL" : "TEXT_READY");
+                if (recorded.isEmpty()) return List.of();
+                snapshot = recorded.get();
+                durableSnapshots.put(dto.id(), snapshot);
+            }
+            renderedRevision = snapshot.sourceRevision();
+            for(var document:documents){
+                var meta=document.metadata();String locator=meta.getString("locator");
+                meta.put("sourceRevision",snapshot.sourceRevision());
+                meta.put("sourceLocator","attachment:"+dto.id()+"/revisions/"+snapshot.sourceRevision()+"#"+locator);
+                meta.put("chunkId",org.apache.commons.codec.digest.DigestUtils.sha256Hex(
+                    dto.id()+":"+snapshot.sourceRevision()+":"+snapshot.parserVersion()+":"+locator+":"+document.text()));
+                meta.put("graphState",snapshot.graphState());meta.put("vectorState",snapshot.vectorState());
+            }
+        }
+        if (currentDto(dto.id()) != dto) return List.of();
+        var current = durableSnapshots.get(dto.id());
+        return renderedRevision == null || (current != null && current.sourceRevision() == renderedRevision)
+                ? documents : List.of();
+    }
+
+    private static String structuredSourceUnits(List<dev.langchain4j.data.document.Document> documents)
+            throws java.io.IOException {
+        var units = new ArrayList<Map<String,Object>>();
+        for (var document : documents) {
+            var unit = new LinkedHashMap<String,Object>();
+            var metadata = document.metadata().toMap();
+            for (String key : List.of("displayName", "documentRole", "locator", "locatorType", "archiveMemberPath",
+                    "jsonPointer", "lineStart", "lineEnd", "paragraphIndex", "startOffset", "endOffset", "offsetEncoding")) {
+                Object value = metadata.get(key);
+                if (value != null) unit.put(key, value);
+            }
+            unit.put("text", document.text());
+            units.add(unit);
+        }
+        return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(units);
+    }
+
+    private void appendStructuredDocuments(List<dev.langchain4j.data.document.Document> documents,
+            AttachmentDto dto, com.example.lms.file.FileIngestionService.DocumentExtraction parsed,
+            List<TextUnit> units, boolean partial) {
+        for (var unit : units) {
             Map<String, Object> meta = attachmentMetadata(dto, parsed, unit.locator());
             meta.put("locatorType", unit.locatorType());
             if (unit.lineStart() > 0) {
@@ -637,46 +787,70 @@ public class AttachmentService {
             documents.add(dev.langchain4j.data.document.Document.from(unit.text(),
                     new dev.langchain4j.data.document.Metadata(meta)));
         }
-        if (documents.isEmpty() && charBudget > 0 && "ARCHIVE_LIST_ONLY".equals(parsed.reasonCode())) {
-            Map<String, Object> meta = attachmentMetadata(dto, parsed, "archive-list");
-            meta.put("locatorType", "ARCHIVE_LIST");
-            meta.put("coveragePartial", "true");
-            String listing = "ARCHIVE LIST ONLY (bodyReadCount=0)\n" + String.join("\n", parsed.archiveMembers());
-            if (listing.length() > charBudget) listing = listing.substring(0, charBudget);
-            documents.add(dev.langchain4j.data.document.Document.from(listing,
-                    new dev.langchain4j.data.document.Metadata(meta)));
+    }
+
+    private static List<TextUnit> focusPlainTextUnits(List<TextUnit> units, List<TextUnit> positional,
+            String question, int charBudget) {
+        if (question == null || question.isBlank() || charBudget <= 0) return positional;
+        var terms = new LinkedHashSet<String>();
+        for (String token : question.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}_-]+")) {
+            String term = FollowUpTopicCarryoverHelper.stripTrailingParticles(token);
+            if (term.length() >= 2 && !FollowUpTopicCarryoverHelper.isNonTopicToken(term)) terms.add(term);
+            if (terms.size() >= 24) break;
         }
-        if (documents.isEmpty() && "EMPTY".equals(parsed.state())) {
-            com.example.lms.search.TraceStore.put("attachment.text.emptyReason", "structured_document_empty");
-            com.example.lms.search.TraceStore.put("attachment.extraction.skippedReason", "structured_document_empty");
-        }
-        if(repo.get(dto.id())!=dto)return List.of();
-        if(sourceSnapshot!=null&&!documents.isEmpty()){
-            // Only parser-produced spans are stored, never model-authored source IDs or offsets.
-            var units=new ArrayList<Map<String,Object>>();
-            for(var document:documents){
-                var unit=new LinkedHashMap<String,Object>();
-                for(String key:List.of("displayName","documentRole","locator","locatorType","archiveMemberPath",
-                        "jsonPointer","lineStart","lineEnd","paragraphIndex","startOffset","endOffset","offsetEncoding")){
-                    Object value=document.metadata().toMap().get(key);if(value!=null)unit.put(key,value);
-                }
-                unit.put("text",document.text());units.add(unit);
+        if (terms.isEmpty()) return positional;
+        var matches = new LinkedHashMap<TextUnit,Set<String>>();
+        var frequencies = new HashMap<String,Integer>();
+        for (TextUnit unit : units) {
+            var matchingTerms = new HashSet<String>();
+            for (String token : unit.text().toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}_-]+")) {
+                String term = FollowUpTopicCarryoverHelper.stripTrailingParticles(token);
+                if (terms.contains(term)) matchingTerms.add(term);
             }
-            String json=new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(units);
-            var recorded=durableStore.recordText(dto.id(),sourceSnapshot.sourceRevision(),digest,
-                com.example.lms.file.FileIngestionService.PARSER_VERSION,json,partial?"PARTIAL":"TEXT_READY");
-            if(recorded.isEmpty())return List.of();
-            var snapshot=recorded.get();durableSnapshots.put(dto.id(),snapshot);
-            for(var document:documents){
-                var meta=document.metadata();String locator=meta.getString("locator");
-                meta.put("sourceRevision",snapshot.sourceRevision());
-                meta.put("sourceLocator","attachment:"+dto.id()+"/revisions/"+snapshot.sourceRevision()+"#"+locator);
-                meta.put("chunkId",org.apache.commons.codec.digest.DigestUtils.sha256Hex(
-                    dto.id()+":"+snapshot.sourceRevision()+":"+snapshot.parserVersion()+":"+locator+":"+document.text()));
-                meta.put("graphState",snapshot.graphState());meta.put("vectorState",snapshot.vectorState());
+            if (matchingTerms.isEmpty()) continue;
+            matches.put(unit, matchingTerms);
+            for (String token : matchingTerms) frequencies.merge(token, 1, Integer::sum);
+        }
+        if (matches.isEmpty()) return positional;
+        var ranked = matches.keySet().stream()
+                .sorted(Comparator.<TextUnit>comparingDouble(unit -> matches.get(unit).stream()
+                        .mapToDouble(term -> 1.0d / frequencies.get(term)).sum()).reversed())
+                .toList();
+        var focused = new ArrayList<TextUnit>();
+        int remaining = charBudget;
+        for (TextUnit unit : ranked) {
+            if (remaining <= 0) break;
+            var passage = unit.text().length() <= remaining ? unit
+                    : focusedWindow(unit, matches.get(unit), frequencies, remaining);
+            if (passage == null || passage.text().isBlank()) continue;
+            focused.add(passage);
+            remaining -= passage.text().length();
+        }
+        if (focused.isEmpty()) return positional;
+        for (TextUnit unit : positional) {
+            if (unit.text().length() > remaining || focused.stream().anyMatch(kept ->
+                    kept.startOffset() < unit.endOffset() && unit.startOffset() < kept.endOffset())) continue;
+            focused.add(unit);
+            remaining -= unit.text().length();
+        }
+        return focused;
+    }
+
+    private static TextUnit focusedWindow(TextUnit unit, Set<String> terms, Map<String,Integer> frequencies,
+            int available) {
+        for (String term : terms.stream().sorted(Comparator.comparingInt((String t) -> frequencies.get(t))
+                .thenComparing(Comparator.naturalOrder())).toList()) {
+            if (term.length() > available) continue;
+            var match = WORD.matcher(unit.text());
+            while (match.find()) {
+                if (!term.equals(FollowUpTopicCarryoverHelper.stripTrailingParticles(
+                        match.group().toLowerCase(Locale.ROOT)))) continue;
+                int from = Math.min(unit.text().length() - available,
+                        Math.max(0, match.start() - (available - term.length()) / 2));
+                return originalTextWindow(unit, from, available);
             }
         }
-        return currentDto(dto.id())==dto?documents:List.of();
+        return null;
     }
 
     private Map<String, Object> attachmentMetadata(AttachmentDto dto,

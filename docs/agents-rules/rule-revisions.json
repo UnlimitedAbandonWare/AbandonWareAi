@@ -22,7 +22,7 @@
       "state": "historical",
       "ref": {
         "source": "docs/agents-rules/DEMO1-CODEX-LONG-LOOP.md",
-        "line": 12,
+        "line": 34,
         "sha256": "53c6d15c1cbc107639d82f3c78af2f8be13966c4404b69e4dc4704e32a79c571"
       },
       "supersedes": []
@@ -107,7 +107,7 @@
       "state": "historical",
       "ref": {
         "source": "docs/agents-rules/DEMO1-CODEX-LONG-LOOP.md",
-        "line": 11,
+        "line": 33,
         "sha256": "983a05ce86003069cae31061a6e283fb3421b9d298935562c3263722f1e731c1"
       },
       "supersedes": []

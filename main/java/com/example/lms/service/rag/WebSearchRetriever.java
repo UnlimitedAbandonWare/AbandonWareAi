@@ -1,6 +1,12 @@
 package com.example.lms.service.rag;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.domain.enums.RerankSourceCredibility;
+import com.example.lms.domain.enums.SourceCredibility;
+import com.example.lms.service.rag.auth.DomainProfileLoader;
+import com.example.lms.service.verification.SourceAnalyzerService;
+import com.example.lms.search.provider.HybridWebSearchProvider;
+import com.example.lms.search.provider.ReleaseFeaturePassage;
 import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.service.rag.fusion.UrlCanonicalKey;
 import com.example.lms.service.guard.GuardContextHolder;
@@ -18,6 +24,8 @@ import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.query.Query;
 import lombok.RequiredArgsConstructor;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import com.example.lms.service.rag.filter.GenericDocClassifier;
 import com.example.lms.service.rag.detector.GameDomainDetector;
@@ -32,6 +40,10 @@ public class WebSearchRetriever implements ContentRetriever {
 
     private static final Logger log = LoggerFactory.getLogger(WebSearchRetriever.class);
     private final WebSearchProvider webSearchProvider;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SourceAnalyzerService comparisonSourceAnalyzer;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private DomainProfileLoader comparisonSourceProfiles;
     /**
      * Aggregate web search across multiple providers. This component fans
      * out to the configured {@link com.acme.aicore.domain.ports.WebSearchProvider}
@@ -95,6 +107,37 @@ public class WebSearchRetriever implements ContentRetriever {
         this.genericClassifier = genericClassifier;
         this.domainDetector = domainDetector;
         this.educationClassifier = educationClassifier;
+    }
+
+    public boolean comparisonSourcesUncertain(List<Content> passages) {
+        if (comparisonSourceAnalyzer == null || comparisonSourceProfiles == null
+                || !(webSearchProvider instanceof HybridWebSearchProvider)) return false;
+        var context = new java.util.StringJoiner("\n\n");
+        for (Content passage : passages) {
+            String url = RagEvidenceAttributionService.publicContentSourceUrl(passage);
+            context.add((url == null ? "" : url + "\n") + passage.textSegment().text());
+        }
+        return comparisonSourceAnalyzer.analyze("", context.toString()) == SourceCredibility.FAN_MADE_SPECULATION;
+    }
+
+    public boolean isCleanOfficialComparisonSource(Content passage) {
+        String url = RagEvidenceAttributionService.publicContentSourceUrl(passage);
+        if (url == null || comparisonSourceAnalyzer == null || comparisonSourceProfiles == null) return false;
+        return comparisonSourceProfiles.isAllowedByProfile(url, "official")
+                && comparisonSourceAnalyzer.analyze("", url) == SourceCredibility.OFFICIAL
+                && comparisonSourceAnalyzer.analyze("", url + "\n" + passage.textSegment().text())
+                    == SourceCredibility.OFFICIAL;
+    }
+
+    /** One provider cycle for an already-authorized comparison expansion. */
+    public List<Content> retrieveComparisonAuthority(Query query) {
+        if (!(webSearchProvider instanceof HybridWebSearchProvider provider) || privacySearchBlocked()) return List.of();
+        int limit = Math.max(1, Math.min(8, metaInt(toMetaMap(query), "webTopK", topK)));
+        var sources = provider.searchComparisonAuthority(query.text(), limit);
+        return sources.snippets().stream().filter(snippet -> !CAPTCHA_HINT.matcher(snippet).find())
+                .map(snippet -> toWebContent(snippet, extractUrl(snippet), sources.provider(),
+                        HtmlTextUtil.extractSearchSourceTitle(snippet)))
+                .toList();
     }
 
     private static String normalize(String raw) { /* 🔴 NEW */
@@ -674,7 +717,14 @@ public class WebSearchRetriever implements ContentRetriever {
                     2_500, List.of());
             if (chapter != null) return List.of(chapter);
         }
+        if (finalSnippets.isEmpty()) {
+            long remainingWebMs = webBudgetMs <= 0L ? Long.MAX_VALUE
+                    : webBudgetMs - (System.currentTimeMillis() - webStartedMs);
+            Content requestedDocument = fetchRequestedOfficialDocument(requestedIdentityQuery, remainingWebMs, meta);
+            if (requestedDocument != null) out.add(requestedDocument);
+        }
         String referenceSubject = PageContentScraper.referenceSubject(query.text());
+        boolean releaseNotes = ReleaseFeaturePassage.requestsReleaseNotes(query.text());
         for (String s : finalSnippets) {
             String url = extractUrl(s); // ⬅️ 없던 util 메서드 추가(아래)
             String title = HtmlTextUtil.extractSearchSourceTitle(s);
@@ -682,6 +732,7 @@ public class WebSearchRetriever implements ContentRetriever {
             var snippetMetadata = snippet.textSegment().metadata();
             // Keep the claim text bound to the version reconciled by the provider.
             if ("true".equals(snippetMetadata.getString("codexAdopted"))
+                    || "true".equals(snippetMetadata.getString("openaiAdopted"))
                     || "true".equals(snippetMetadata.getString("sameUrlConflict"))
                     || "true".equals(snippetMetadata.getString("corroborated"))) {
                 out.add(snippet);
@@ -689,6 +740,11 @@ public class WebSearchRetriever implements ContentRetriever {
             }
             if (javaSource != null && javaSource.matches(url)) {
                 // The explicit verifier binds any additional fetch to this exact HTTPS document.
+                out.add(snippet);
+                continue;
+            }
+            if (releaseNotes && ReleaseFeaturePassage.isReleaseDocument(url)
+                    && !ReleaseFeaturePassage.select(s, null).isEmpty()) {
                 out.add(snippet);
                 continue;
             }
@@ -788,6 +844,144 @@ public class WebSearchRetriever implements ContentRetriever {
         com.example.lms.search.DeadlineProbe.finish("web.search");
         com.example.lms.search.RequestTrace.emit("web.search", "finish", "out=" + limited.size());
         return limited;
+    }
+
+    private static final Pattern REQUEST_DOCUMENT_URL = Pattern.compile("(?i)https?://[^\\s<>\"']+");
+
+    private static final Pattern REQUEST_DOCUMENT_PREFIX = Pattern.compile(
+            "(?iu)\\h*(?:site:[\\p{L}\\p{N}.-]+\\h+(?:OR\\h+)?){0,4}"
+                    + "(?:please\\h+)?(?:use|read|open|cite|공식\\h+(?:자료|원문|문서))\\h+");
+    private static final Pattern REQUEST_DOCUMENT_NEGATED = Pattern.compile(
+            "(?iu)\\b(?:do not|don['’]t|never|without)\\h+(?:open|read|use|cite|fetch|visit)\\b"
+                    + "|(?:열지|읽지|사용하지|인용하지|방문하지)\\h*(?:마|말)");
+
+    public static boolean requestsOfficialDocument(String query) {
+        if (query == null) return false;
+        var urls = REQUEST_DOCUMENT_URL.matcher(query);
+        return urls.find() && REQUEST_DOCUMENT_PREFIX.matcher(query.substring(0, urls.start())).matches()
+                && !urls.find() && !REQUEST_DOCUMENT_NEGATED.matcher(query).find();
+    }
+
+    public Content fetchRequestedOfficialDocument(String query, long remainingWebMs, Map<String, Object> metadata) {
+        if (!Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive")) || privacySearchBlocked()
+                || pageScraper == null || comparisonSourceProfiles == null || query == null
+                || hasTerminalProviderReceipt() || hasPinnedDocumentFetchScope(metadata)) return null;
+        String failure = canonicalWebFailureClass(0, 0, null);
+        if (Set.of("auth_or_config", "rate_limit", "breaker_or_cooldown", "cancelled").contains(failure)) return null;
+        var urls = REQUEST_DOCUMENT_URL.matcher(query);
+        if (!urls.find() || !REQUEST_DOCUMENT_PREFIX.matcher(query.substring(0, urls.start())).matches()
+                || REQUEST_DOCUMENT_NEGATED.matcher(query).find()) return null;
+        String url = sanitizeUrl(urls.group());
+        if (urls.find() || url == null || !url.startsWith("https://")
+                || !url.equals(RagEvidenceAttributionService.sanitizePublicUrl(url))) return null;
+        var guard = GuardContextHolder.get();
+        var originalSites = extractSiteFilters(guard == null ? null : guard.getUserQuery());
+        var retrievalSites = extractSiteFilters(query);
+        if ((!originalSites.isEmpty() && !urlMatchesAnySite(url, originalSites))
+                || (!retrievalSites.isEmpty() && !urlMatchesAnySite(url, retrievalSites))) return null;
+        var locator = java.net.URI.create(url);
+        if (locator.getRawQuery() != null || locator.getRawFragment() != null
+                || locator.getRawPath() == null || locator.getRawPath().length() <= 1
+                || !comparisonSourceProfiles.isAllowedByProfile(url, "official")
+                || !documentMatchesProfile(url, guard == null ? null : guard.getDomainProfile())
+                || !documentMatchesProfile(url, metadata == null ? null : metadata.get("domainProfile"))) return null;
+        long timeout = Math.min(remainingWebMs,
+                com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
+        if (timeout < 1_000L) return null;
+
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        if (Thread.currentThread().isInterrupted()
+                || TraceStore.putIfAbsent("webSearch.explicitOfficialDocumentAttempted", true) != null) return null;
+        com.example.lms.search.RequestTrace.emit("web.scrape", "exact_official_document_attempted", "document=explicit");
+        String question = REQUEST_DOCUMENT_URL.matcher(query).replaceAll(" ")
+                .replaceAll("(?i)\\bsite:\\S+", " ");
+        // Reuse the existing expanded read when the exact source must supply rates from a price table.
+        var page = pageScraper.fetchEvidencePage(url, (int) timeout, REQUEST_DOCUMENT_PRICE.matcher(question).find());
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        if (page == null || page.stopAfterAccessFailure() || page.text() == null) {
+            log.debug("[RequestedOfficialDocument] outcome={}",
+                    page != null && page.stopAfterAccessFailure() ? "access_stopped" : "body_unavailable");
+            return null;
+        }
+
+        String passage = selectRequestedDocumentPassage(question, page.text());
+        if (passage.isEmpty()) {
+            log.debug("[RequestedOfficialDocument] outcome=passage_unmatched");
+            return null;
+        }
+        log.debug("[RequestedOfficialDocument] outcome=passage_bound");
+        traceWebSearchCounts(query, 1, 1, 1, null);
+        com.example.lms.search.RequestTrace.emit("web.scrape", "exact_official_document", "passage=bound");
+        return toWebContent(passage + "\n\n[출처] " + url, url, "official_document", page.documentTitle());
+    }
+
+    private static final Pattern REQUEST_DOCUMENT_PRICE = Pattern.compile(
+            "(?iu)\\b(?:price[sd]?|pricing|fees?|costs?|rates?)\\b|가격|비용|요금|수수료|단가");
+    private static final Pattern DOCUMENT_CURRENCY_AMOUNT = Pattern.compile("\\p{Sc}\\h*\\d[\\d.,]*");
+
+    private static String selectRequestedDocumentPassage(String question, String body) {
+        var terms = java.util.Arrays.stream(queryTerms(question)).filter(term -> term.length() >= 3)
+                .distinct().map(Pattern::quote).toList();
+        if (terms.size() < 2) return "";
+        // Rank contiguous original text by whole query words. Prefix matches can choose a passage
+        // that the prompt coverage gate cannot use, while line breaks may separate a table's rows.
+        var anchors = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:" + String.join("|", terms)
+                + ")(?![\\p{L}\\p{N}])");
+        boolean comparesCosts = REQUEST_DOCUMENT_PRICE.matcher(question).find();
+        var cursor = anchors.matcher(body);
+        long bestScore = 1L;
+        long bestRates = 0L;
+        String best = "";
+        while (cursor.find()) {
+            int start = Math.max(0, cursor.start() - 96);
+            while (start > 0 && start < cursor.start() && !Character.isWhitespace(body.charAt(start - 1))) start++;
+            int nextLineBreak = body.indexOf('\n', start);
+            if (start > 0 && body.charAt(start - 1) != '\n'
+                    && nextLineBreak >= 0 && nextLineBreak < cursor.start()) start = nextLineBreak + 1;
+            int end = Math.min(body.length(), start + (comparesCosts ? 720 : 480));
+            while (end < body.length() && end > cursor.end() && !Character.isWhitespace(body.charAt(end))) end--;
+            int lastLineBreak = body.lastIndexOf('\n', end - 1);
+            if (end < body.length() && body.charAt(end) != '\n' && lastLineBreak >= cursor.end()) end = lastLineBreak;
+            if (end < cursor.end()) continue;
+            String window = body.substring(start, end).strip();
+            long score = anchors.matcher(window).results().map(match -> match.group().toLowerCase(java.util.Locale.ROOT))
+                    .distinct().count();
+            if (score < 2L) continue;
+            long rates = comparesCosts ? DOCUMENT_CURRENCY_AMOUNT.matcher(window).results()
+                    .map(java.util.regex.MatchResult::group).distinct().limit(2).count() : 0L;
+            if (rates > bestRates || (rates == bestRates && score > bestScore)) {
+                bestRates = rates;
+                best = window;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    private boolean documentMatchesProfile(String url, Object profile) {
+        if (profile == null) return true;
+        return profile instanceof String name && !comparisonSourceProfiles.getProfileEntries(name).isEmpty()
+                && comparisonSourceProfiles.isAllowedByProfile(url, name);
+    }
+
+    private static boolean hasPinnedDocumentFetchScope(Map<String, Object> metadata) {
+        var control = Objects.toString(TraceStore.get("web.codex.control"), "");
+        if ("only".equalsIgnoreCase(control) || "live".equalsIgnoreCase(control)) return true;
+        if (metadata == null) return false;
+        return "OFF".equalsIgnoreCase(Objects.toString(metadata.get("searchMode"), ""))
+                || Boolean.FALSE.equals(metadata.get("allowWeb"))
+                || !canonicalScopeValues(metadata.get("webProviders")).isEmpty()
+                || !canonicalScopeValues(metadata.get("webFilterScope")).isEmpty()
+                || !canonicalScopeValues(metadata.get("webFreshness")).isEmpty();
+    }
+
+    public static boolean hasTerminalProviderReceipt() {
+        return List.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.openai.attempt.runs", "web.exa.runs")
+                .stream().map(TraceStore::get)
+                .flatMap(value -> value instanceof List<?> records ? records.stream() : java.util.stream.Stream.empty())
+                .filter(Map.class::isInstance).map(Map.class::cast)
+                .map(record -> Objects.toString(record.get("httpStatus"), ""))
+                .anyMatch(status -> status.equals("401") || status.equals("403") || status.equals("429"));
     }
 
     private static void traceWebSearchCounts(String query,
@@ -1453,6 +1647,304 @@ public class WebSearchRetriever implements ContentRetriever {
             "(?i)\\bIn such a compact canonical constructor[^\\n]{0,260}?\\bare automatically assigned\\b"
                     + "[^\\n]{0,150}?\\bat the end of the constructor\\.");
 
+    private static final Pattern VERSIONED_ANNOUNCEMENT = Pattern.compile(
+            "(?i)^(.+?)[-_](\\d{1,5})[._-](\\d{1,5})(?:[._-](\\d{1,5}))?[-_]is[-_]now[-_]available/?$");
+    public static final String RELEASE_FEATURE_ORIGIN_OUTCOME = "chat.citableAlias.releaseFeatureOriginOutcome";
+
+    private record ReleaseFeatureOrigin(Content document, String url, String body, String trailer, String title) { }
+
+    public Content supplementAdmittedReleaseNotes(String question, List<Content> documents, List<Content> indexedCandidates,
+            Set<String> admittedUrls, long timeoutMs) {
+        TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "no_eligible_release");
+        if (privacySearchBlocked() || admittedUrls.isEmpty()) return null;
+        ReleaseFeatureOrigin selected = null;
+        for (Content document : documents) {
+            String url = RagEvidenceAttributionService.publicContentSourceUrl(document);
+            if (url == null || !url.startsWith("https://") || !admittedUrls.contains(url)) continue;
+            var segment = document.textSegment();
+            var metadata = segment.metadata();
+            String title = java.util.Objects.toString(metadata.getString("title"), "");
+            if (title.isBlank()) {
+                String firstLine = segment.text().stripLeading().lines().findFirst().orElse("");
+                title = firstLine.startsWith("Title: ") ? HtmlTextUtil.stripAndCollapse(firstLine.substring(7))
+                        : java.util.Objects.toString(HtmlTextUtil.extractSearchSourceTitle(segment.text()), "");
+            }
+            if (!ReleaseFeaturePassage.isReleaseDocument(title) && !ReleaseFeaturePassage.isReleaseDocument(url)) continue;
+            if (title.isBlank()) {
+                String path = java.net.URI.create(url).getPath().replaceFirst("/$", "");
+                String slug = path.substring(path.lastIndexOf('/') + 1);
+                if (ReleaseFeaturePassage.isReleaseDocument(slug) && slug.matches(".*\\d[._-]\\d.*")) {
+                    title = slug.replace('-', ' ');
+                }
+            }
+            if (List.of("codexAdopted", "openaiAdopted", "sameUrlConflict", "corroborated").stream()
+                    .anyMatch(key -> "true".equals(metadata.getString(key)))) {
+                TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "reconciled_source_preserved");
+                continue;
+            }
+            var sourceProfile = authorityScorer == null ? null : authorityScorer.knownSourceCredibility(url).orElse(null);
+            if (sourceProfile == RerankSourceCredibility.UNVERIFIED || sourceProfile == RerankSourceCredibility.COMMUNITY) {
+                TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "source_profile_rejected");
+                continue;
+            }
+            if (comparisonSourceAnalyzer != null) {
+                var credibility = comparisonSourceAnalyzer.analyze("", segment.text() + "\n" + url);
+                boolean community = credibility == SourceCredibility.COMMUNITY
+                        && (authorityScorer == null || sourceProfile != null);
+                if (community || credibility == SourceCredibility.FAN_MADE_SPECULATION
+                        || credibility == SourceCredibility.CONFLICTING) {
+                    TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "source_profile_rejected");
+                    continue;
+                }
+            }
+            String trailer = "\n\n[출처] " + url;
+            String original = segment.text().strip();
+            if (original.endsWith(trailer)) original = original.substring(0, original.length() - trailer.length());
+            // Both consumers retain the complete appended sentence in their existing tail clips.
+            if (original.length() > 8_000 || trailer.length() > 350 || title.isBlank()) continue;
+            if (!ReleaseFeaturePassage.select(original, null).isEmpty()) {
+                TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "existing_feature_passage");
+                continue;
+            }
+            if (selected == null || newerAnnouncementInSameSeries(url, selected.url())) {
+                selected = new ReleaseFeatureOrigin(document, url, original, trailer, title);
+            }
+        }
+        if (selected == null) return null;
+        Content indexed = retainIndexedReleasePassage(selected, indexedCandidates);
+        if (indexed != null) return indexed;
+        if (timeoutMs < 1_000) return releaseFeatureOriginSkip("deadline_reserve");
+        var scope = webSearchProvider == null ? null : focusedReleaseIndexScope(selected.url());
+        if (scope != null) return lookupReleaseIndex(question, selected, scope, timeoutMs);
+        if (pageScraper == null) return null;
+        if ("HttpStatusException".equals(TraceStore.get("web.pageScraper.fetchText.errorType"))
+                && SafeRedactor.hash12(selected.url()).equals(TraceStore.get("web.pageScraper.fetchText.urlHash12"))) {
+            return releaseFeatureOriginSkip("access_stopped");
+        }
+        return readReleaseFeature(selected, selected.body(), false, Math.min(2_500L, timeoutMs));
+    }
+
+    private record ReleaseIndexScope(String query, String documentationSlug, String documentationTitle) { }
+
+    private static ReleaseIndexScope focusedReleaseIndexScope(String url) {
+        var locator = java.net.URI.create(url);
+        var release = VERSIONED_ANNOUNCEMENT.matcher(locator.getPath());
+        if (!release.matches() || locator.getHost() == null) return null;
+        String pathPrefix = release.group(1);
+        String product = pathPrefix.substring(pathPrefix.lastIndexOf('/') + 1);
+        if (product.length() > 72 || !product.matches("[\\p{L}\\p{N}]+(?:[-_][\\p{L}\\p{N}]+)*")) return null;
+        String version = release.group(2) + "." + release.group(3);
+        if (release.group(4) != null) version += "." + release.group(4);
+        String documentationHost = DomainProfileLoader.reviewedReleaseDocumentationHost(locator);
+        String site = documentationHost.isEmpty() ? "" : "site:" + documentationHost + " ";
+        String versionedProduct = product.replace('-', ' ').replace('_', ' ') + " " + version;
+        String query = site + "\"" + versionedProduct + "\" official release notes new features";
+        String slug = product.replace('_', '-').toLowerCase(java.util.Locale.ROOT) + "-"
+                + version.replace('.', '-') + "-release-notes";
+        return new ReleaseIndexScope(query, slug, versionedProduct + " release notes");
+    }
+
+    private Content lookupReleaseIndex(String question, ReleaseFeatureOrigin origin, ReleaseIndexScope scope, long timeoutMs) {
+        var budget = SelfAskSearchBudget.current();
+        if (budget == null || !budget.tryDistinctExpansion(question, scope.query())) {
+            return releaseFeatureOriginSkip("indexed_lookup_budget");
+        }
+        var previous = TimeBudgetContext.scopedBudget();
+        var current = TimeBudgetContext.get();
+        var lookupBudget = current == null ? new TimeBudget(timeoutMs) : current.cappedTo(timeoutMs);
+        Object answerReserve = TraceStore.get("web.answerReserveMs");
+        try {
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            com.example.lms.service.chat.ChatRunExecutionContext.reportRagStage(
+                    "search_expansion_started", "checking indexed release feature details");
+            TimeBudgetContext.set(lookupBudget);
+            TraceStore.putInternal("web.answerReserveMs", 0L);
+            var hits = webSearchProvider.search(scope.query(), 5);
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            boolean hasHits = hits != null && !hits.isEmpty();
+            boolean matchedLocator = false;
+            ReleaseFeatureOrigin documentToRead = null;
+            for (String hit : hasHits ? hits : List.<String>of()) {
+                String locator = declaredSearchResultUrl(hit);
+                boolean sameSource = origin.url().equals(locator);
+                if (!sameSource && !separateReleaseDocument(origin.url(), locator, scope.documentationSlug())) continue;
+                matchedLocator = true;
+                String excerpt = HtmlTextUtil.afterAnchor(hit);
+                String sentence = ReleaseFeaturePassage.select(HtmlTextUtil.stripAndCollapse(excerpt), origin.body());
+                if (!sameSource) {
+                    String title = HtmlTextUtil.extractSearchSourceTitle(hit);
+                    if (title == null || title.isBlank()) continue;
+                    title = title.split("\\s+[|–]\\s+", 2)[0];
+                    if (!sentence.isEmpty()) {
+                        TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "indexed_lookup_document");
+                        return toWebContent("Title: " + title + "\n\n" + sentence + "\n\n[출처] " + locator,
+                                locator, webSearchProvider.getName(), title);
+                    }
+                    if (documentToRead == null && pageScraper != null) {
+                        documentToRead = indexedReleaseOrigin(locator, title, excerpt);
+                    }
+                    continue;
+                }
+                if (sentence.isEmpty() || origin.body().contains(sentence)) continue;
+                Content result = extendReleasePassage(origin, sentence, origin.document().textSegment().metadata().getString("provider"));
+                if (result != null) {
+                    TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "indexed_lookup_bound");
+                    return result;
+                }
+            }
+            if (documentToRead != null) {
+                long remaining = Math.min(2_500L, lookupBudget.remainingMillis());
+                if (remaining < 1_000L) return releaseFeatureOriginSkip("indexed_document_read_deadline");
+                Content confirmed = readReleaseFeature(documentToRead, origin.body(), true, remaining);
+                if (confirmed != null) TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "indexed_document_read_bound");
+                return confirmed;
+            }
+            String canonical = DomainProfileLoader.reviewedReleaseDocumentationLocator(
+                    java.net.URI.create(origin.url()), scope.documentationSlug());
+            if (pageScraper != null && separateReleaseDocument(origin.url(), canonical, scope.documentationSlug())) {
+                long remaining = Math.min(8_000L, lookupBudget.remainingMillis());
+                if (remaining < 1_000L) return releaseFeatureOriginSkip("publisher_document_read_deadline");
+                String title = scope.documentationTitle();
+                String trailer = "\n\n[출처] " + canonical;
+                var target = new ReleaseFeatureOrigin(toWebContent("Title: " + title + trailer,
+                        canonical, "official_document", title), canonical, "", trailer, title);
+                Content confirmed = readReleaseFeature(target, origin.body(), true, remaining);
+                if (confirmed != null) TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "publisher_document_read_bound");
+                return confirmed;
+            }
+            return releaseFeatureOriginSkip(!hasHits ? "indexed_lookup_no_results"
+                    : matchedLocator ? "indexed_lookup_no_passage" : "indexed_lookup_no_locator");
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            return releaseFeatureOriginSkip("indexed_lookup_unavailable");
+        } finally {
+            TraceStore.putInternal("web.answerReserveMs", answerReserve);
+            if (previous == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(previous);
+        }
+    }
+
+    private ReleaseFeatureOrigin indexedReleaseOrigin(String locator, String title, String excerpt) {
+        var indexedText = RagEvidenceAttributionService.stripEvidenceDirectives(excerpt).lines()
+                .map(HtmlTextUtil::stripAndCollapse)
+                .filter(line -> !line.isBlank() && !line.equalsIgnoreCase(title) && !line.matches("(?iu)^(title|url):.*"))
+                .collect(java.util.stream.Collectors.joining(" "));
+        if (indexedText.isBlank() || indexedText.length() > 8_000) return null;
+        String body = "Title: " + title + "\n" + indexedText;
+        String trailer = "\n\n[출처] " + locator;
+        return new ReleaseFeatureOrigin(toWebContent(body + trailer, locator, webSearchProvider.getName(), title),
+                locator, body, trailer, title);
+    }
+
+    private boolean separateReleaseDocument(String origin, String locator, String documentationSlug) {
+        if (locator == null || !locator.startsWith("https://")) return false;
+        var uri = java.net.URI.create(locator);
+        if (uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || (uri.getPort() != -1 && uri.getPort() != 443)) return false;
+        String rawPath = uri.getRawPath();
+        if (!rawPath.matches("[A-Za-z0-9/._-]+") || !rawPath.equals(uri.normalize().getRawPath())) return false;
+        String path = rawPath.toLowerCase(java.util.Locale.ROOT).replaceFirst("/$", "")
+                .replace('.', '-').replace('_', '-');
+        if (!path.endsWith("/" + documentationSlug)
+                || !path.matches(".*/(?:docs|documentation|manual|reference)/.*")) return false;
+        var announcement = java.net.URI.create(origin);
+        if (!uri.getHost().equalsIgnoreCase(announcement.getHost())
+                && !DomainProfileLoader.isReviewedReleaseDocumentation(announcement, uri)) return false;
+        var profile = authorityScorer == null ? null : authorityScorer.knownSourceCredibility(locator).orElse(null);
+        return profile != RerankSourceCredibility.UNVERIFIED && profile != RerankSourceCredibility.COMMUNITY;
+    }
+
+    private Content retainIndexedReleasePassage(ReleaseFeatureOrigin origin, List<Content> indexedCandidates) {
+        for (var candidate : indexedCandidates) {
+            if (!origin.url().equals(RagEvidenceAttributionService.publicContentSourceUrl(candidate))) continue;
+            var segment = candidate.textSegment();
+            if ("true".equals(segment.metadata().getString("sameUrlConflict"))) continue;
+            String sentence = ReleaseFeaturePassage.select(segment.text(), origin.body());
+            if (sentence.isEmpty() || origin.body().contains(sentence)) continue;
+            Content result = extendReleasePassage(origin, sentence, segment.metadata().getString("provider"));
+            if (result != null) {
+                TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, "indexed_passage");
+                return result;
+            }
+        }
+        return null;
+    }
+
+    private static boolean newerAnnouncementInSameSeries(String candidate, String selected) {
+        var candidateUri = java.net.URI.create(candidate);
+        var selectedUri = java.net.URI.create(selected);
+        if (!java.util.Objects.equals(candidateUri.getAuthority(), selectedUri.getAuthority())) return false;
+        var candidateRelease = VERSIONED_ANNOUNCEMENT.matcher(candidateUri.getPath());
+        var selectedRelease = VERSIONED_ANNOUNCEMENT.matcher(selectedUri.getPath());
+        if (!candidateRelease.matches() || !selectedRelease.matches()
+                || !candidateRelease.group(1).equals(selectedRelease.group(1))) return false;
+        for (int part = 2; part <= 4; part++) {
+            int left = Integer.parseInt(java.util.Objects.toString(candidateRelease.group(part), "0"));
+            int right = Integer.parseInt(java.util.Objects.toString(selectedRelease.group(part), "0"));
+            if (left != right) return left > right;
+        }
+        return false;
+    }
+
+    private Content readReleaseFeature(ReleaseFeatureOrigin source, String topicContext, boolean documentation,
+            long timeoutMs) {
+        var previous = TimeBudgetContext.scopedBudget();
+        var current = TimeBudgetContext.get();
+        TimeBudgetContext.set(current == null ? new TimeBudget(timeoutMs) : current.cappedTo(timeoutMs));
+        try {
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            var page = pageScraper.fetchEvidencePage(source.url(), (int) timeoutMs, documentation);
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            if (page == null) return releaseFeatureOriginSkip("origin_unavailable");
+            if (page.stopAfterAccessFailure()) return releaseFeatureOriginSkip("access_stopped");
+            if (page.text() == null || page.text().isBlank()) return releaseFeatureOriginSkip("origin_unavailable");
+            String heading = java.util.Arrays.stream(source.title().split("\\s+[|–-]\\s+", 2)[0]
+                    .split("[^\\p{L}\\p{N}]+"))
+                    .filter(word -> !word.isBlank()).map(Pattern::quote)
+                    .collect(java.util.stream.Collectors.joining("[^\\p{L}\\p{N}]+"));
+            if (heading.isEmpty()) return releaseFeatureOriginSkip("heading_mismatch");
+            var headingPattern = Pattern.compile(heading, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            var headingMatch = headingPattern.matcher(page.text());
+            int passageStart = 0;
+            if (headingMatch.find() && headingMatch.start() <= 3_200) {
+                passageStart = headingMatch.start();
+            } else {
+                // The verified document heading can be outside the extracted semantic body.
+                if (!documentation || page.documentTitle() == null) return releaseFeatureOriginSkip("heading_mismatch");
+                headingMatch = headingPattern.matcher(page.documentTitle());
+                if (!headingMatch.lookingAt()) return releaseFeatureOriginSkip("heading_mismatch");
+            }
+            String sentence = ReleaseFeaturePassage.select(page.text().substring(passageStart), topicContext);
+            if (sentence.isEmpty() || source.body().contains(sentence)) return releaseFeatureOriginSkip("no_feature_passage");
+            if (source.body().isEmpty()) {
+                return toWebContent("Title: " + headingMatch.group() + "\n\n" + sentence + source.trailer(),
+                        source.url(), "official_document", headingMatch.group());
+            }
+            return extendReleasePassage(new ReleaseFeatureOrigin(source.document(), source.url(), source.body(),
+                    source.trailer(), headingMatch.group()), sentence, source.document().textSegment().metadata().getString("provider"));
+        } finally {
+            if (previous == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(previous);
+        }
+    }
+
+    private static Content releaseFeatureOriginSkip(String reason) {
+        TraceStore.put(RELEASE_FEATURE_ORIGIN_OUTCOME, reason);
+        return null;
+    }
+
+    private Content extendReleasePassage(ReleaseFeatureOrigin origin, String sentence, String provider) {
+        String extended = origin.body() + "\n\n" + sentence;
+        var proof = SameUrlEvidenceReconciler.EvidenceProof.none();
+        if (!SameUrlEvidenceReconciler.extendsSameUrlBody(
+                new SameUrlEvidenceReconciler.EvidenceEntry(origin.body(), origin.url(), proof),
+                new SameUrlEvidenceReconciler.EvidenceEntry(extended, origin.url(), proof))) {
+            return releaseFeatureOriginSkip("original_passage_preserved");
+        }
+        return toWebContent(extended + origin.trailer(), origin.url(), provider, origin.title());
+    }
+
     /**
      * Fill a gap in the indexed JEP excerpt using a second passage from the same admitted document.
      * Keep the complete clauses together for both the generation prompt and the claim verifier.
@@ -1566,6 +2058,10 @@ public class WebSearchRetriever implements ContentRetriever {
         String canonUrl = UrlCanonicalKey.of(u);
         if (canonUrl.startsWith("url:")) {
             annotateReconciliation(meta, canonUrl, contentVersion, providerName);
+        }
+        if (HybridWebSearchProvider.isAdoptedOpenAiSnippet(t, u)) {
+            meta.put("openaiAdopted", "true");
+            meta.put("provider", "openai");
         }
         return Content.from(TextSegment.from(t, Metadata.from(meta)));
     }

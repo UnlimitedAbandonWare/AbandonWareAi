@@ -1,7 +1,9 @@
 package com.example.lms.service;
 
 import com.example.lms.dto.AttachmentDto;
+import com.example.lms.ensemble.PreparedContextPacket;
 import com.example.lms.file.FileIngestionService;
+import com.example.lms.prompt.PromptContext;
 import com.example.lms.search.TraceStore;
 import com.example.lms.storage.LocalFileStorageService;
 import org.junit.jupiter.api.BeforeEach;
@@ -18,11 +20,120 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 class AttachmentServiceVideoMobileTest {
+    @Test
+    void canKeepAnExactMiddleExcerptWhenManyAttachmentsShareTheBudget() {
+        var leading = "Background detail without the requested identifier.\n".repeat(400);
+        var fact = "CinderCheckpoint is 381 meters.\n";
+        String report = leading + fact + leading;
+        var files = new java.util.ArrayList<MultipartFile>();
+        files.add(new MockMultipartFile("files", "report.txt", "text/plain",
+                report.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        for (int index = 0; index < 9; index++) {
+            files.add(new MockMultipartFile("files", "support-" + index + ".txt", "text/plain", new byte[]{'X'}));
+        }
+        String sessionId = "attachment-budget-session";
+        var saved = service.saveAll(files, sessionId, owner);
+        assertEquals(10, saved.size());
+        var results = service.asDocumentsForSession(saved.stream().map(AttachmentDto::id).toList(),
+                sessionId, owner, "What is CinderCheckpoint?");
+        var matching = results.stream().filter(document -> document.text().contains(fact)).findFirst().orElseThrow();
+        var metadata = matching.metadata().toMap();
+        assertEquals(matching.text(), report.substring((int) metadata.get("startOffset"), (int) metadata.get("endOffset")));
+        assertTrue(matching.text().length() <= 1_600);
+        assertTrue(results.stream().mapToInt(document -> document.text().length()).sum() <= 16_000);
+    }
+
+    @Test
+    void retrievesMiddlePassagesWithoutChangingDurableSourceWhenQuestionChanges() throws IOException {
+        var leading = "Unrelated section of the synthetic report.\n".repeat(550);
+        var first = "QuorzaFallback is 73 seconds.\n";
+        var second = "CinderCheckpoint is 381 meters.\n";
+        String report = leading + first + "Unrelated schedule.\n".repeat(120) + second + leading;
+        byte[] bytes = report.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var file = new MockMultipartFile("files", "report.txt", "text/plain", bytes);
+        String sessionId = "middle-evidence-session";
+        var dto = service.saveAll(List.of(file), sessionId, owner).get(0);
+        var supportFiles = new java.util.ArrayList<MultipartFile>();
+        for (int index = 0; index < 9; index++) {
+            supportFiles.add(new MockMultipartFile("files", "support-" + index + ".txt", "text/plain", new byte[]{'X'}));
+        }
+        var support = service.saveAll(supportFiles, sessionId, owner);
+        var store = mock(AttachmentSourceStore.class);
+        String digest = org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes);
+        var source = new java.util.concurrent.atomic.AtomicReference<>(new AttachmentSourceStore.Snapshot(dto,
+                owner.hash(), sessionId, digest, 1, null, 1, Long.MAX_VALUE, 0,
+                null, "PENDING", "NOT_INDEXED", "NOT_INDEXED", ""));
+        when(store.find(dto.id())).thenAnswer(call -> Optional.ofNullable(source.get()));
+        for (var extra : support) {
+            when(store.find(extra.id())).thenReturn(Optional.of(new AttachmentSourceStore.Snapshot(extra,
+                    owner.hash(), sessionId, org.apache.commons.codec.digest.DigestUtils.sha256Hex(new byte[]{'X'}),
+                    1, null, 1, Long.MAX_VALUE, 0, null, "PENDING", "NOT_INDEXED", "NOT_INDEXED", "")));
+        }
+        when(store.recordText(eq(dto.id()), anyLong(), eq(digest), eq(FileIngestionService.PARSER_VERSION),
+                anyString(), anyString())).thenAnswer(call -> {
+            String units = call.getArgument(4);
+            var current = source.get();
+            if (!units.equals(current.unitsJson())) {
+                source.set(new AttachmentSourceStore.Snapshot(dto, owner.hash(), sessionId, digest,
+                        current.sourceRevision() + 1, FileIngestionService.PARSER_VERSION, 1, Long.MAX_VALUE, 0,
+                        units, call.getArgument(5), "NOT_INDEXED", "NOT_INDEXED", ""));
+            }
+            return Optional.of(source.get());
+        });
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "durableStore", store);
+
+        var results = service.asDocumentsForSession(List.of(dto.id()), sessionId, owner, "What is QuorzaFallback?");
+        assertTrue(results.get(0).text().contains(first));
+        assertTrue(results.stream().mapToInt(document -> document.text().length()).sum() <= 16_000);
+        var matching = results.get(0);
+        var metadata = matching.metadata().toMap();
+        assertEquals(matching.text(), report.substring((int) metadata.get("startOffset"), (int) metadata.get("endOffset")));
+        var afterFirst = source.get();
+        assertFalse(afterFirst.unitsJson().contains(first.strip()));
+        source.set(new AttachmentSourceStore.Snapshot(dto, owner.hash(), sessionId, digest,
+                afterFirst.sourceRevision(), afterFirst.parserVersion(), 1, Long.MAX_VALUE, 23,
+                afterFirst.unitsJson(), afterFirst.textState(), "INDEXED", "INDEXED", ""));
+
+        var selected = new java.util.ArrayList<String>();
+        selected.add(dto.id());
+        selected.addAll(support.stream().map(AttachmentDto::id).toList());
+        var next = service.asDocumentsForSession(selected, sessionId, owner, "What is CinderCheckpoint?");
+        assertTrue(next.get(0).text().contains(second));
+        assertTrue(next.get(0).text().length() <= 1_600);
+        assertEquals(afterFirst.sourceRevision(), source.get().sourceRevision());
+        assertEquals(23, source.get().consentEpoch());
+        assertEquals("INDEXED", source.get().graphState());
+        verify(store, times(1)).recordText(eq(dto.id()), anyLong(), eq(digest),
+                eq(FileIngestionService.PARSER_VERSION), anyString(), anyString());
+        assertTrue(service.asDocumentsForSession(List.of(dto.id()), sessionId, stranger, "What is QuorzaFallback?").isEmpty());
+        var packet = PreparedContextPacket.originals(PromptContext.builder()
+                .userQuery("What is QuorzaFallback?").localDocs(List.of(matching)).build(), "test-request");
+        assertTrue(service.contextSourcesCurrent(packet, owner, sessionId));
+        assertFalse(service.contextSourcesCurrent(packet, stranger, sessionId));
+        assertFalse(service.contextSourcesCurrent(packet, owner, "other-session"));
+        var clippedPacket = PreparedContextPacket.originals(PromptContext.builder()
+                .userQuery("What is CinderCheckpoint?").localDocs(List.of(next.get(0))).build(), "test-request-2");
+        assertTrue(service.contextSourcesCurrent(clippedPacket, owner, sessionId));
+        var modified = new java.util.HashMap<>(metadata);
+        modified.put("locator", "L1-1:13-26");
+        var wrongLocator = dev.langchain4j.data.document.Document.from(matching.text(),
+                dev.langchain4j.data.document.Metadata.from(modified));
+        var mismatchedPacket = PreparedContextPacket.originals(PromptContext.builder()
+                .userQuery("What is QuorzaFallback?").localDocs(List.of(wrongLocator)).build(), "test-request");
+        assertFalse(service.contextSourcesCurrent(mismatchedPacket, owner, sessionId));
+        bytes[0] = (byte) 'X';
+        Files.write(new TempStorage(uploadRoot).resolveStoredPath(dto.url()).orElseThrow(), bytes);
+        assertFalse(service.contextSourcesCurrent(packet, owner, sessionId));
+    }
+
 
     @TempDir
     Path uploadRoot;
@@ -135,6 +246,52 @@ class AttachmentServiceVideoMobileTest {
         assertEquals("video", TraceStore.get("attachment.extraction.binaryMediaKind"));
         assertEquals(1L, TraceStore.getLong("attachment.extraction.skippedCount"));
         assertEquals(0, TraceStore.get("attachment.localDocs.count"));
+    }
+
+    @Test
+    void realVideoFramesStayWithTheUploadedFileOwnerAndSession() throws Exception {
+        Path clip = uploadRoot.resolve("frames.mp4");
+        Process encoder;
+        try {
+            encoder = new ProcessBuilder("ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi",
+                    "-i", "color=c=blue:s=160x96:r=10:d=2", "-c:v", "mpeg4",
+                    "-threads", "1", clip.toString()).redirectErrorStream(true).start();
+        } catch (IOException unavailable) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "native FFmpeg executable unavailable");
+            return;
+        }
+        try {
+            assertTrue(encoder.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(0, encoder.exitValue());
+        } finally {
+            if (encoder.isAlive()) encoder.destroyForcibly();
+        }
+        var upload = new MockMultipartFile("files", "frames.mp4", "video/mp4", Files.readAllBytes(clip));
+        var owned = service.saveAll(List.of(upload), "frame-session", owner).get(0);
+        var ids = List.of(owned.id());
+
+        assertTrue(service.visualInputsForSession(ids, "frame-session", stranger).isEmpty());
+        assertTrue(service.visualInputsForSession(ids, "other-session", owner).isEmpty());
+        assertTrue(service.visualInputsForSession(ids, null, owner).isEmpty());
+        var frames = service.visualInputsForSession(ids, "frame-session", owner);
+        assertEquals(3, frames.size());
+        assertTrue(frames.get(0).requestedOffsetSeconds() < frames.get(2).requestedOffsetSeconds());
+        for (var frame : frames) {
+            assertEquals("image/jpeg", frame.image().image().mimeType());
+            var bytes = java.util.Base64.getDecoder().decode(frame.image().image().base64Data());
+            assertEquals(0xff, bytes[0] & 0xff);
+            assertEquals(0xd8, bytes[1] & 0xff);
+            assertTrue(bytes.length < 1_048_576);
+        }
+        var question = dev.langchain4j.data.message.UserMessage.from("What does the clip show?");
+        var multimodal = ChatWorkflow.withAttachmentVisuals(question, frames);
+        assertEquals(question.contents().get(0), multimodal.contents().get(0));
+        assertEquals(3, multimodal.contents().stream()
+                .filter(dev.langchain4j.data.message.ImageContent.class::isInstance).count());
+        assertTrue(multimodal.contents().stream()
+                .filter(dev.langchain4j.data.message.TextContent.class::isInstance)
+                .map(dev.langchain4j.data.message.TextContent.class::cast)
+                .anyMatch(part -> part.text().contains("Video frame sampled near")));
     }
 
     @Test

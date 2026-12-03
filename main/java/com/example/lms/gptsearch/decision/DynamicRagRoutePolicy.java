@@ -40,13 +40,15 @@ public final class DynamicRagRoutePolicy {
                     ? "general_concept_definition" : "self_contained_task");
         }
         boolean current = freshness == Freshness.VOLATILE_FACT;
-        if (sessionContext && !current) return light(DynamicRagRoute.DIRECT_ANSWER, "session_context");
+        if (sessionContext && !current && !explicitLookup) {
+            return light(DynamicRagRoute.DIRECT_ANSWER, "session_context");
+        }
         if (explicitLookup && verification) {
             return deep(DynamicRagRoute.HYBRID_AGENTIC_RAG, "explicit_cross_verification");
         }
         boolean namedDefinition = definition == DefinitionIntent.NAMED_SUBJECT;
         if (!namedDefinition && intent.hasMultiHopRelationCue()) {
-            return current || verification || intent.compound()
+            return current || verification || explicitLookup || intent.compound()
                     ? deep(DynamicRagRoute.HYBRID_AGENTIC_RAG, "relation_requires_cross_check")
                     : deep(DynamicRagRoute.GRAPH_RAG, "multi_hop_relation");
         }

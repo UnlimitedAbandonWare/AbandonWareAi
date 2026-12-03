@@ -1,11 +1,11 @@
 ---
 name: agy-light-work
-description: "Prepares lightweight Antigravity Desktop work in demo-1: Codex friction analysis from sanitized summaries, updates to mutable project documents, and design drafts for review."
+description: "Handle scoped Antigravity Desktop support in demo-1, including MCP, local tools and server checks, with compact Codex handoff for larger work."
 ---
 
 # Antigravity Desktop 경량 작업
 
-demo-1의 Desktop 대화에서 세션 마찰 분석, 문서 현행화, 초기 설계에 사용한다. 필요한 자료부터 좁게 확인하고 사용자의 언어로 결론을 먼저 쓴다. 작업의 결과에 영향을 주는 가정과 확인되지 않은 조건을 밝힌다. CLI의 plan 경계와 프로젝트 파일 권한은 각각 현행 지침을 따른다.
+사용자가 공식 Antigravity Desktop에서 연 demo-1 작업에 적용한다. MCP 연결·도구, 소유한 로컬 서버, 실행 하네스의 좁은 지원 작업을 우선 처리한다. Codex Desktop은 제품 작업의 우선순위·위임·통합·수락을 맡는다. 작업의 원래 권한, 파일 범위와 리스를 따른다.
 
 ## 산출물 고르기
 
@@ -22,13 +22,13 @@ demo-1의 Desktop 대화에서 세션 마찰 분석, 문서 현행화, 초기 �
 5. 루트, glob, 깊이, 대소문자 및 출력 조건이 같은 검색에서 필요한 근거가 일치 줄의 합집합이면 `codex_safe_search.py search --patterns ... --json`으로 한 번에 검색한다. 각 패턴에 대해 필요한 일치 여부를 확인하고 패턴별 개수가 필요하면 `--summary`의 각 `rgExit`를 확인한다. 알려진 여러 파일의 줄 범위와 해시는 `codex_batch_exec.py --slice ... --hashes ...`로 묶을 수 있다. 출력이 잘리면 해당 입력 묶음만 좁혀 다시 실행한다.
 6. 재개할 때는 원 작업과 정확한 신호 저장소부터 찾는다. 분리된 읽기나 검색 그룹의 입력 지문과 결과 위치를 넘기고, 변경이 확인된 그룹부터 다시 수집한다. 조사 범위 안의 추가·삭제·이름 변경이 있으면 관련 목록과 검색도 갱신한다. 경로와 다음 검사가 이미 정해진 작업은 현재 담당자가 수행하고, 결정을 바꾸는 독립 조사와 수락에 별도 레인을 배정한다.
 
-## 일반 입력 자동 실행
+## 지원 작업과 관리 큐
 
-Desktop의 demo-1 워크스페이스에서는 일반 문장으로 들어온 실행 요청에 훅이 먼저 적용된다. 현재 입력에 맞게 프로젝트 검색과 파일 읽기, 공식 웹 검색, 터미널 검증, 브라우저 검증, 이 스킬을 함께 선택한다. 해당 도구가 승인 또는 인증을 요구하면 실제 도구 상태를 따른다.
+MCP 상태 확인, 작은 도구 개선, 소유한 로컬 서버 복구에는 기존 도구를 사용한다. 상태나 소유권은 `agy_turn_cockpit`으로 확인한다. 서버 재기동 전에는 `focus="eye:server-guard:<port>", check_live=true`로 현재 소유권을 확인한다. 이미 아는 파일의 구간과 해시는 `agy_batch_slice` 한 번으로 확인할 수 있다. 바뀐 입력만 다시 확인하고 범위 안의 검사 결과를 돌려준다.
 
-Devin 접수와 병렬 배정은 기존 Windows 대기열이 맡는다. 짧은 실행 요청은 주 담당과 읽기 전용 독립 검증으로 나뉜다. 여러 독립 과제는 파일별 수정 권한을 겹치지 않게 나누고 현재 디스패처의 가용량을 확인한다. 대기열에 등록됐거나 실행 중이면 확인된 진행 상황을 표시한다. 종료 증거와 보고서가 갖춰진 작업만 완료로 종합한다. 같은 요청의 접수·결과를 먼저 확인한다.
+위임 비용이 큰 작은 작업과 워커가 가용하지 않은 상황에서는 원래 권한 안에서 직접 해결할 수 있다. 여러 제품 범위나 독립 병렬 과제가 필요하면 기존 Orchestra 작업·신호에 목표, 확인 근거와 다음 검사 하나를 담아 Codex에 인계한다. Codex가 검토된 계획과 기존 manifest를 재사용하고 SOL 판단·독립 검증과 Devin 작업을 배정한다. 결과는 원래 실행 ID와 함께 회수한다. `401/403/429`는 원래 영수증에 기록한다.
 
-Desktop 계정을 바꾸고 같은 워크스페이스를 열면 워크스페이스 훅을 다시 사용한다. 접수 기록은 Windows 대기열의 대화·턴 단위 기록을 따른다. 기존 대화가 열렸다는 이유만으로 과거 요청을 다시 제출하지 않는다.
+워크스페이스를 다시 열면 기존 작업 ID, 소스 지문과 영수증부터 확인한다. 성능 비교에는 실제 호출과 검증 결과를 사용한다.
 
 ## 독립 Antigravity 세션에 지시서 인계
 

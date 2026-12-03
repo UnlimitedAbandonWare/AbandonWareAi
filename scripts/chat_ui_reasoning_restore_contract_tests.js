@@ -16,16 +16,21 @@ function activeFunction(name) {
 
 function reasoningHarness() {
   const context = vm.createContext({
+    window: {},
     isAssistantStreamStopped: bubble => bubble?.stopped === true,
-    recordChatTransitionDebug() {}, clearAssistantPendingPlaceholder() {},
-    appendTextWithBreaks(bubble, text) { bubble.textContent += text; },
+    recordChatTransitionDebug() {}, recordClientStreamMetric() {}, clearAssistantPendingPlaceholder() {},
+    appendTextWithBreaks(bubble, text) {
+      bubble.textContent += text;
+      if (text.trim()) bubble.dataset.state = 'ready';
+    },
     refreshEvidenceRailFromAnswerText() {}, scrollChatToBottom() {}, state: {}, dom: {},
   });
   const declarations = source.split('\n').filter(line =>
-    /^(?:const|let) (?:assistantReasoningPattern|suppressAssistantReasoning|assistantReasoningStates)\b/.test(line));
+    /^(?:const|let) (?:assistantReasoningPattern|suppressAssistantReasoning|assistantReasoningStates|assistantStreamTextBuffers|pendingStreamRenderFrames|assistantStreamRenderState)\b/.test(line));
   vm.runInContext([
     ...declarations, activeFunction('stripAssistantReasoningBlocks'),
-    activeFunction('filterAssistantReasoningChunk'), activeFunction('renderChatEvent'),
+    activeFunction('filterAssistantReasoningChunk'), activeFunction('rememberAssistantStreamText'),
+    activeFunction('flushScheduledStreamRender'), activeFunction('scheduleStreamRender'), activeFunction('renderChatEvent'),
   ].join('\n'), context);
   const bubble = () => ({ textContent: '', dataset: {}, stopped: false });
   const token = (target, data) => context.renderChatEvent({ type: 'token', data }, target);
@@ -131,6 +136,8 @@ function hydrationHarness() {
     stripAssistantReasoningBlocks: reasoningHarness().context.stripAssistantReasoningBlocks,
 
     turnTracesByTurnId: () => new Map(), renderExecutionModeReceipt() {},
+    enhanceAnswerPresentation() {}, projectExecutionTraceForEvidence: value => value,
+    executionModeReceipts: new WeakMap(),
     sessionIdFromPayload: p => p.sessionId, restoreCurrentSessionId: () => 42,
     normalizeSessionIdValue: n => n, beginChatTransitionDebugTurn() {},
     apiCall: async () => { calls++; return context.response(); },

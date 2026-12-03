@@ -430,7 +430,8 @@
     }
 
     const ollama = snapshot?.ollama || {};
-    const available = ollama.available === false ? "unavailable" : "available";
+    const available = ollama.available === true ? "사용 가능"
+      : ollama.available === false ? "사용 불가" : "미확인";
     setEmbeddingDiagnosticText("embeddingRuntimeStatus", available);
     setEmbeddingDiagnosticText("embeddingTargetDim", ollama.targetDim, "0");
     setEmbeddingDiagnosticText("embeddingRawProviderDim", ollama.rawProviderDim, "unknown");
@@ -719,7 +720,17 @@
 
   async function initUI() {
     if (document.body.hasAttribute("data-global-model-settings")) {
-      void refreshEmbeddingDiagnostics();
+      const diagnostics = document.querySelector("details[data-embedding-runtime-diagnostics='true']");
+      if (diagnostics) {
+        const onOpen = () => {
+          if (!diagnostics.open) return;
+          diagnostics.removeEventListener("toggle", onOpen);
+          setEmbeddingDiagnosticText("embeddingRuntimeStatus", "조회 중");
+          void refreshEmbeddingDiagnostics();
+        };
+        diagnostics.addEventListener("toggle", onOpen);
+        onOpen();
+      }
       return;
     }
     await loadCatalogue();

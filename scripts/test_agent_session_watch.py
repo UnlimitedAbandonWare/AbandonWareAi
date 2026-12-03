@@ -167,7 +167,9 @@ class CodexScan(unittest.TestCase):
                    fail("g1", "cannot create a new goal because this thread "
                               "has an unfinished goal")])
         r = self.scan(p)
-        self.assertTrue(any(f["pattern"] == "P7" for f in r["findings"]))
+        finding = next(f for f in r["findings"] if f["pattern"] == "P7")
+        self.assertIn("preserve unfinished work", finding["evidence"]["next_action"])
+        self.assertIn("check-goal", finding["evidence"]["remedy_cmd"])
 
     def test_p8_edit_outside_cwd(self):
         lines = [meta(),

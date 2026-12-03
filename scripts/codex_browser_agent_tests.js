@@ -79,6 +79,35 @@ test('parseArgs enforces loopback, bounds and known flags', () => {
   assert.equal(parseArgs(['--base', 'http://localhost/']).base, 'http://localhost');
 });
 
+test('URL smoke accepts explicit loopback ports and rejects external or credentialed URLs', () => {
+  for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
+    const url = `http://${host}:18190/dashboard?q=fixture`;
+    const options = parseArgs(['--url-smoke', url, '--expect-text', 'Ready']);
+    assert.equal(options.urlSmoke, url);
+    assert.equal(options.expectText, 'Ready');
+  }
+  for (const url of ['http://example.org:18190/', 'http://user@localhost:18190/', 'http://localhost/',
+    'http://127.1:18190/', 'https://127.0.0.1:18190/', 'http://@localhost:18190/']) {
+    assert.throws(() => parseArgs(['--url-smoke', url]), /url_smoke/);
+  }
+});
+
+test('browser profile is restricted to a descendant of repository var', t => {
+  const root = path.resolve(__dirname, '..');
+  const varRoot = path.join(root, 'var');
+  const profile = path.join('var', 'codex-browser-agent-test-profile');
+  assert.equal(parseArgs(['--user-data-dir', profile, '--browser-channel', 'msedge']).userDataDir,
+    path.join(root, profile));
+  for (const target of ['var', 'var/../var/profile', 'scripts/profile', path.join(os.tmpdir(), 'profile')]) {
+    assert.throws(() => parseArgs(['--user-data-dir', target]), /user_data_dir/);
+  }
+  const fixture = fs.mkdtempSync(path.join(varRoot, 'browser-path-test-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const link = path.join(fixture, 'linked');
+  fs.symlinkSync(os.tmpdir(), link, 'junction');
+  assert.throws(() => parseArgs(['--user-data-dir', path.join(link, 'profile')]), /user_data_dir/);
+});
+
 test('dry-run plans six bundles within the 25-generation cap and spawns nothing', async () => {
   const deps = makeDeps();
   const result = await runAgent(opts({ dryRun: true }), deps);
@@ -414,6 +443,22 @@ test('offline session reads cannot broaden to a different conversation', async (
   await handler({ request: () => ({ method: () => 'GET', url: () => 'http://fixture.invalid/api/chat/sessions/999?restoreProbe=true' }),
     abort: async () => { aborted++; }, fulfill: async () => assert.fail('different session must be rejected') });
   assert.equal(aborted, 1);
+});
+
+test('offline fixture serves only template-declared local diagram assets', async () => {
+  const { routeOffline } = require('./codex_browser_agent');
+  let handler, aborted = 0;
+  const responses = [];
+  await routeOffline({ route: async (_p, cb) => { handler = cb; }, routeWebSocket: async () => {} },
+    'http://fixture.invalid', 'cancel-late', []);
+  const get = url => handler({ request: () => ({ method: () => 'GET', url: () => url }),
+    abort: async () => { aborted++; }, fulfill: async value => { responses.push(value); } });
+  await get('http://fixture.invalid/assets/chat/rag-orchestration.svg');
+  await get('http://fixture.invalid/assets/chat/unlisted.svg');
+  await get('https://foreign.invalid/assets/chat/rag-orchestration.svg');
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].contentType, 'image/svg+xml');
+  assert.equal(aborted, 2);
 });
 
 test('zero-generation offline mode reports a zero generation limit', async () => {

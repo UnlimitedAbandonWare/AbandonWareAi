@@ -106,6 +106,21 @@ def test_01_normal_devin_parallel_20_and_hybrid_profile(env):
     assert all(r["executor"] == "devin" and len(r["factors"]) == 8 for r in routes)
 
 
+@pytest.mark.parametrize(("receipt", "expected_class"), [
+    ({"reason": "auth_no_retry: 429", "retryAfterSec": 45}, "RATE_LIMIT"),
+    ({"reason": "auth_no_retry: 401"}, "AUTH_ERROR"),
+    ({"reason": "auth_no_retry: 403"}, "AUTH_ERROR"),
+    ({"httpStatus": 429, "reason": "auth_no_retry", "retryAfterSec": 45}, "RATE_LIMIT"),
+    ({"httpStatus": 403, "reason": "rate_limited"}, "AUTH_ERROR"),
+])
+def test_bridge_stop_status_identifies_failure_without_retry(receipt, expected_class):
+    diag = gov.classify_failure({"state": "FAILED", **receipt})
+
+    assert diag["failureClass"] == expected_class
+    assert diag["retryDevin"] is False
+    assert diag["retryAfterSec"] == (45 if expected_class == "RATE_LIMIT" else None)
+
+
 def test_02_partial_rate_limit_retry_after_jitter_and_live_preservation(env):
     diag = gov.classify_failure({"state": "FAILED", "httpStatus": 429, "reason": "Retry-After: 45"})
     assert diag["failureClass"] == "RATE_LIMIT" and diag["retryDevin"] is False and diag["tripCircuit"] is True

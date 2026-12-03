@@ -22,6 +22,7 @@ import com.example.lms.trace.LogCorrelation;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.rag.fusion.UrlCanonicalKey;
 import com.example.lms.util.QueryTypeHeuristics;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,6 +32,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Service;
 
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -84,6 +86,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Autowired(required = false)
     private CodexWebSearchService codexWebSearchService;
+
+    @Autowired(required = false)
+    private OpenAiWebSearchService openAiWebSearchService;
 
     @Autowired(required = false)
     private SearchFallbackChain searchFallbackChain;
@@ -339,10 +344,48 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Override
     public List<String> search(String query, int topK) {
-        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> searchWithinBudget(query, topK, null)));
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() ->
+                searchWithinBudget(query, topK, result -> TraceStore.reportSearchOutcome(result.outcome()))));
     }
 
-    private List<String> searchWithinBudget(String query, int topK, java.util.function.Consumer<String> terminalObserver) {
+    public record ComparisonAuthorityResults(String provider, List<String> snippets) {}
+
+    /** Runs one eligible existing Brave or Naver attempt with the caller's scoped deadline. */
+    public ComparisonAuthorityResults searchComparisonAuthority(String query, int topK) {
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> {
+            var guard = GuardContextHolder.get();
+            if (query == null || query.isBlank() || blockWebSearch || requestsCodexLive(codexControl())
+                    || (guard != null && (guard.isSensitiveTopic() || guard.isOfficialOnly()
+                            || guard.getDomainProfile() != null || guard.planBool("privacy.boundary.block-web-search", false)))
+                    || com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)) {
+                return new ComparisonAuthorityResults("", List.of());
+            }
+            boolean braveReady = braveService != null && braveService.isEnabled() && !braveService.isCoolingDown()
+                    && (searchFallbackChain == null || !searchFallbackChain.braveLimitActive());
+            String selected = braveReady && !preferNaverForPublicQuery(query) ? "BRAVE" : "NAVER";
+            long started = System.nanoTime();
+            var trace = TraceStore.context();
+            Object priorBounded = trace.put("web.boundedRoute", true);
+            LightSearchResult result;
+            try {
+                result = lightSearch(selected, query, topK, requestDeadline(1_500L));
+            } finally {
+                if (priorBounded == null) trace.remove("web.boundedRoute");
+                else trace.put("web.boundedRoute", priorBounded);
+            }
+            TraceStore.put("rag.dynamic.comparisonAuthorityProvider", selected.toLowerCase(Locale.ROOT));
+            TraceStore.put("rag.dynamic.comparisonAuthorityProviderMethodObserved", result.attempted());
+            TraceStore.put("rag.dynamic.comparisonAuthorityProviderOutcome", "CACHE_HIT".equals(result.outcome())
+                    ? "CACHE_HIT" : boundedProviderReason(result.outcome()));
+            recordBoundedProviderAttempt(selected, result.attempted() ? 1 : 0, result.snippets().size(), started,
+                    "rag_evidence_insufficient", result.outcome(), "CACHE_HIT".equals(result.outcome()));
+            return new ComparisonAuthorityResults(selected.toLowerCase(Locale.ROOT),
+                    healthyLightOutcome(result.outcome()) ? result.snippets() : List.of());
+        }));
+    }
+
+    private List<String> searchWithinBudget(String query, int topK,
+            java.util.function.Consumer<BoundedSearchResult> terminalObserver) {
 
         boolean singleCycle = Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"));
         if (boundedFallbackEnabled || singleCycle) {
@@ -367,16 +410,16 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 com.example.lms.search.TraceStore.put("privacy.web.blocked", true);
                 if (publicChat) TraceStore.put("chat.search.light.reason", "privacy-blocked");
             } catch (Exception suppressed) { traceSuppressed("privacy.webBlocked.direct", suppressed); }
-            markBoundedTerminal("privacy-blocked", 0, 0, 0);
-            if (terminalObserver != null) terminalObserver.accept("privacy-blocked");
+            var result = finishBounded(List.of(), 0, 0, "privacy-blocked");
+            if (terminalObserver != null) terminalObserver.accept(result);
             return java.util.Collections.emptyList();
         }
 
         String safeQuery = query == null ? "" : query.trim();
         if (safeQuery.isBlank()) {
             logSkipOnce("SKIP_EMPTY_QUERY", "HybridWebSearchProvider skipped (blank query)");
-            markBoundedTerminal("blank-query", 0, 0, 0);
-            if (terminalObserver != null) terminalObserver.accept("blank-query");
+            var result = finishBounded(List.of(), 0, 0, "blank-query");
+            if (terminalObserver != null) terminalObserver.accept(result);
             return java.util.Collections.emptyList();
         }
         query = safeQuery;
@@ -387,7 +430,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         if (requestsCodexLive(codexControl()) || !singleCycle && publicLightSearchRequested()) {
             BoundedSearchResult result = searchPublicLightWithCodex(query, topK, gctx);
-            if (terminalObserver != null) terminalObserver.accept(result.terminalReason());
+            if (terminalObserver != null) terminalObserver.accept(result);
             return result.snippets();
         }
         if (singleCycle && Boolean.TRUE.equals(TraceStore.get("conversate.web.ragSupplement"))) {
@@ -395,7 +438,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         if (boundedFallbackEnabled || singleCycle) {
             BoundedSearchResult result = searchBoundedFallback(query, topK);
-            if (terminalObserver != null) terminalObserver.accept(result.terminalReason());
+            if (terminalObserver != null) terminalObserver.accept(result);
             return result.snippets();
         }
 
@@ -488,8 +531,19 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             TraceStore.put("web.codex.skipReason", "lite_rag_sufficient_legacy");
             return baseline;
         }
-        if (nativeDeadline == 0L || guard != null && guard.isSensitiveTopic()) return baseline;
         boolean needsLiveEvidence = fresh || conflict || trustedSourceCount < 3 || legacyFailed || definitionGap;
+        if ("auto".equals(control) && needsLiveEvidence && openAiWebSearchService != null
+                && Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))
+                && (guard == null || !guard.isSensitiveTopic())) {
+            var supplemented = supplementWithOpenAi(query, topK, baseline, nativeDeadline);
+            if (supplemented != null) {
+                baseline = supplemented;
+                if (!conflict && hasSufficientPublicCoverage(query, baseline.snippets(), Math.min(2, topK))) {
+                    return baseline;
+                }
+            }
+        }
+        if (nativeDeadline == 0L || guard != null && guard.isSensitiveTopic()) return baseline;
         if (!needsLiveEvidence && !codexResearchRoute()
                 && !CodexResearchTask.meritsReview(codexQuery, false, sourceCount)) {
             TraceStore.put("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
@@ -538,7 +592,79 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             mergedOut = mergeAndRankComplementarySnippets(codexQuery, baseline.snippets(),
                     mergedOut.subList(baseline.snippets().size(), mergedOut.size()));
         }
-        return finishBounded(mergedOut, baseline.providerCycles() + 1, baseline.geminiAttempts(), "codex-cross-check");
+        return finishBounded(mergedOut, baseline.providerCycles() + 1, baseline.geminiAttempts(),
+                "codex-cross-check", baseline.outcome());
+    }
+
+    private BoundedSearchResult supplementWithOpenAi(String query, int topK, BoundedSearchResult baseline,
+            long codexDeadline) {
+        if (!canStartSearchAttempt()) return null;
+        int limit = Math.min(3, topK);
+        long available = capRequestWait(8000L);
+        if (codexDeadline != 0) available = Math.min(available, remainingMs(codexDeadline) / 2L);
+        List<String> candidates = matchingLightSnippets(openAiWebSearchService.search(query, limit, available),
+                lightRecommendation(query, GuardContextHolder.get()), query);
+        if (candidates.isEmpty()) return null;
+        List<String> additions = complementaryOpenAiAdditions(query, baseline.snippets(), candidates);
+        if (additions.isEmpty()) return null;
+        int cap = Math.max(topK, baseline.snippets().size() + Math.min(2, additions.size()));
+        List<String> merged = mergeAndRankComplementarySnippets(query, baseline.snippets(), additions);
+        List<String> limited = merged.stream().limit(cap).toList();
+        List<String> adopted = limited.stream()
+                .filter(snippet -> additions.stream().anyMatch(origin -> origin == snippet)).toList();
+        if (adopted.isEmpty()) return null;
+        recordLaneSourceUrls("web.openai.sourceUrls", adopted);
+        Set<String> contentKeys = new java.util.LinkedHashSet<>();
+        List<WeakReference<String>> origins = new ArrayList<>();
+        for (String snippet : adopted) {
+            String canonicalUrl = SameUrlEvidenceReconciler.extractCanonicalUrl(snippet);
+            if (!canonicalUrl.isEmpty()) {
+                contentKeys.add(SameUrlEvidenceReconciler.evidenceContentKey(canonicalUrl, snippet));
+                origins.add(new WeakReference<>(snippet));
+            }
+        }
+        if (!contentKeys.isEmpty()) {
+            TraceStore.putInternal("web.openai.adoptedContentKeys", Set.copyOf(contentKeys));
+            // A later search can return equal text. Only the adopted result item owns this origin.
+            TraceStore.putInternal("web.openai.adoptedSnippetReferences", List.copyOf(origins));
+        }
+        TraceStore.put("web.openai.contributedCount", adopted.size());
+        return finishBounded(limited, baseline.providerCycles() + 1,
+                baseline.geminiAttempts(), "openai-cross-check", baseline.outcome());
+    }
+
+    private static List<String> complementaryOpenAiAdditions(String query, List<String> baseline,
+            List<String> candidates) {
+        var bySource = baseline.stream().collect(java.util.stream.Collectors.groupingBy(
+                HybridWebSearchProvider::openAiEvidenceSourceKey, java.util.HashMap::new,
+                java.util.stream.Collectors.toCollection(ArrayList::new)));
+        var additions = new ArrayList<String>();
+        for (String candidate : candidates) {
+            var sameSource = bySource.computeIfAbsent(openAiEvidenceSourceKey(candidate), key -> new ArrayList<>());
+            boolean complementary = sameSource.stream().allMatch(incumbent ->
+                    SameUrlEvidenceReconciler.compareSameUrl(incumbent, candidate, true, false, query)
+                            .relation() == SameUrlEvidenceReconciler.SameUrlRelation.COMPLEMENTARY);
+            if (complementary) {
+                sameSource.add(candidate);
+                additions.add(candidate);
+            }
+        }
+        return additions;
+    }
+
+    private static String openAiEvidenceSourceKey(String snippet) {
+        String canonical = SameUrlEvidenceReconciler.extractCanonicalUrl(snippet);
+        return canonical.isEmpty() ? lightSourceKey(snippet) : canonical;
+    }
+
+    public static boolean isAdoptedOpenAiSnippet(String snippet, String url) {
+        if (snippet == null
+                || !(TraceStore.get("web.openai.adoptedSnippetReferences") instanceof List<?> origins)
+                || origins.stream().noneMatch(origin -> origin instanceof WeakReference<?> ref && ref.get() == snippet)
+                || !(TraceStore.get("web.openai.adoptedContentKeys") instanceof Set<?> keys)) return false;
+        String canonical = UrlCanonicalKey.of(RagEvidenceAttributionService.sanitizePublicUrl(url));
+        return canonical.startsWith("url:")
+                && keys.contains(SameUrlEvidenceReconciler.evidenceContentKey(canonical, snippet));
     }
 
     private static void recordReconciliation(SameUrlEvidenceReconciler.ReconciliationResult reconciled) {
@@ -1017,7 +1143,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         int primaryDeduplicatedSnippets = 0;
         int primaryCitableCoverage = 0;
         int candidates = 0;
-        for (int i = 0; i < order.size() && remainingMs(deadline) > 0; i++) {
+        for (int i = 0; i < order.size() && canStartSearchAttempt() && remainingMs(deadline) > 0; i++) {
             String provider = order.get(i);
             long attemptDeadline = publicLightAttemptDeadline(query, deadline, i, provider);
             LightSearchResult run;
@@ -1026,7 +1152,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 run = awaitLightSearch(provider, job, attemptDeadline);
             } catch (RejectedExecutionException rejected) {
                 TraceStore.put("chat.search.light.reason", "executor_saturated");
-                runs.add(LightSearchResult.skipped(provider, "PROVIDER_ERROR"));
+                runs.add(LightSearchResult.skipped(provider, "EXECUTOR_SATURATED"));
                 break;
             }
             runs.add(run);
@@ -1065,10 +1191,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             if (namedDocuments.size() > 1) {
                 if (coveredDocuments.size() == namedDocuments.size() && citationFloorMet) break;
             } else if (singlePrimaryRequested) {
-                if ((!coveredDocuments.isEmpty() && citationFloorMet)
-                        || Set.of("AUTH_OR_CONFIG", "RATE_LIMIT", "CLIENT_CANCELLED").contains(run.outcome())) {
-                    break;
-                }
+                if (!coveredDocuments.isEmpty() && citationFloorMet) break;
             } else if (citationFloorMet && ((!deep && !distinctLocators.isEmpty()) || (deep && ranked.size() >= 2
                     && distinctLocators.size() >= Math.min(2, limit)))) {
                 if (lite && !healthyLightOutcome(run.outcome())) continue;
@@ -1098,11 +1221,25 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         List<String> merged = fused.stream().map(hit -> (String) hit.get("snippet")).toList();
         TraceStore.put("chat.search.light.candidates", candidates);
         TraceStore.put("chat.search.light.results", merged.size());
-        if (!merged.isEmpty()) return finishBounded(merged, 1, 0, "initial-hit");
+        if (!merged.isEmpty()) return finishBounded(merged, 1, 0, "initial-hit", lightOutcome(runs));
 
         List<String> researched = researchLightSubject(query, limit, recommendation, runs);
+        String outcome = lightOutcome(runs);
+        if (!canStartSearchAttempt()) {
+            outcome = preferBoundedOutcome(outcome, boundedProviderReason(searchStopReason()));
+        }
         return finishBounded(researched, researched.isEmpty() ? 1 : 2, 0,
-                researched.isEmpty() ? "light-no-admissible-results" : "research-hit");
+                researched.isEmpty() ? "light-no-admissible-results" : "research-hit", outcome);
+    }
+
+    private static String lightOutcome(List<LightSearchResult> runs) {
+        String outcome = "UNKNOWN";
+        for (LightSearchResult run : runs) {
+            if (run.attempted() || !"AUTH_OR_CONFIG".equals(run.outcome())) {
+                outcome = preferBoundedOutcome(outcome, providerAttemptOutcome(run.outcome()));
+            }
+        }
+        return outcome;
     }
 
     private static List<com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource> lightNamedDocuments(
@@ -1285,7 +1422,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     private static LightSearchResult awaitLightSearch(String provider, Future<LightSearchResult> future, long deadline) {
         try {
-            return future.get(remainingMs(deadline), TimeUnit.MILLISECONDS);
+            LightSearchResult result = future.get(remainingMs(deadline), TimeUnit.MILLISECONDS);
+            return result == null ? absentLightResult(provider, deadline) : result;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             future.cancel(false);
@@ -1298,6 +1436,17 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             future.cancel(false);
             return LightSearchResult.skipped(provider, "TIMEOUT_OR_BUDGET");
         }
+    }
+
+    private static LightSearchResult absentLightResult(String provider, long deadline) {
+        TimeBudget budget = TimeBudgetContext.get();
+        if (Thread.currentThread().isInterrupted() || budget != null && budget.cancelled()) {
+            return LightSearchResult.skipped(provider, "CLIENT_CANCELLED");
+        }
+        if (remainingMs(deadline) <= 0 || budget != null && budget.expired()) {
+            return LightSearchResult.skipped(provider, "TIMEOUT_OR_BUDGET");
+        }
+        return LightSearchResult.skipped(provider, "PROVIDER_ERROR");
     }
 
     private LightSearchResult lightSearch(String provider, String query, int limit, long deadline) {
@@ -1348,7 +1497,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         attempt.put("afterFilterCount", result.snippets().size());
         TraceStore.append("web.exa.attempt.runs", attempt);
         TraceStore.append("web.exa.runs", row);
-        return new LightSearchResult(provider, result.snippets(), result.outcome());
+        return new LightSearchResult(provider, result.snippets(), result.outcome(), result.attempted());
     }
 
     private static String exaAttemptOutcome(ExaWebSearchService.SearchResult result) {
@@ -1369,14 +1518,18 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         };
     }
 
-    private record LightSearchResult(String provider, List<String> snippets, String outcome) {
+    private record LightSearchResult(String provider, List<String> snippets, String outcome, boolean attempted) {
         private LightSearchResult {
             snippets = snippets == null ? List.of() : snippets;
             outcome = outcome == null ? "UNKNOWN" : outcome;
         }
 
+        private LightSearchResult(String provider, List<String> snippets, String outcome) {
+            this(provider, snippets, outcome, true);
+        }
+
         static LightSearchResult skipped(String provider, String reason) {
-            return new LightSearchResult(provider, List.of(), reason);
+            return new LightSearchResult(provider, List.of(), reason, false);
         }
     }
 
@@ -1401,7 +1554,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             TraceStore.put("search.augment.freshnessChecked", true);
             TraceStore.put("search.augment.queryExpanded", false);
             TraceStore.put("search.augment.reexplored", false);
-            return finishBounded(initial, 1, 0, "initial-hit");
+            return finishBounded(initial, 1, 0, "initial-hit", initialCycle.outcome);
         }
         String initialReason = initialCycle.reason();
         if (!canStartSearchAttempt()) {
@@ -1409,13 +1562,14 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             // Exhausted allowance prevents another call; it does not erase a completed provider failure.
             String terminalReason = "cancelled".equals(stopReason) || "TRUE_ZERO".equals(initialReason)
                     || "UNKNOWN".equals(initialReason) ? stopReason : initialReason;
-            return finishBounded(Collections.emptyList(), 1, 0, terminalReason);
+            return finishBounded(Collections.emptyList(), 1, 0, terminalReason,
+                    preferBoundedOutcome(initialCycle.outcome, boundedProviderReason(stopReason)));
         }
         if (adaptivePublic && ("TRUE_ZERO".equals(initialReason) || "FILTER_ZERO".equals(initialReason))) {
             return searchPublicVariant(originalQuery, topK, initialReason);
         }
         if (singleCycle || adaptivePublic || !"TRUE_ZERO".equals(initialReason)) {
-            return finishBounded(Collections.emptyList(), 1, 0, initialReason);
+            return finishBounded(Collections.emptyList(), 1, 0, initialReason, initialCycle.outcome);
         }
 
         String locallyRewritten = originalQuery;
@@ -1476,7 +1630,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 2,
                 geminiAttempts,
                 researched != null && !researched.isEmpty() ? "research-hit"
-                        : "TRUE_ZERO".equals(researchCycle.reason()) ? "research-empty" : researchCycle.reason());
+                        : "TRUE_ZERO".equals(researchCycle.reason()) ? "research-empty" : researchCycle.reason(),
+                researchCycle.outcome);
     }
 
     static boolean preferNaverForPublicQuery(String query) {
@@ -1508,7 +1663,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         TraceStore.put("search.augment.queryExpanded", true);
         TraceStore.put("search.augment.reexplored", true);
         TraceStore.put("search.augment.freshnessChecked", true);
-        return finishBounded(snippets, 2, 0, snippets.isEmpty() ? cycle.reason() : "research-hit");
+        return finishBounded(snippets, 2, 0, snippets.isEmpty() ? cycle.reason() : "research-hit", cycle.outcome);
     }
 
     private static boolean preservesResearchQuery(String original, String candidate) {
@@ -1522,9 +1677,18 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         private boolean variant;
         private boolean trueZero;
         private String failure;
+        private String outcome = "UNKNOWN";
+
         void observe(String reason) {
+            observe(reason, true);
+        }
+
+        void observe(String reason, boolean attempted) {
             if ("TRUE_ZERO".equals(reason)) trueZero = true;
             else if (!"NONE".equals(reason) && failure == null) failure = reason == null ? "UNKNOWN" : reason;
+            if (attempted || !"AUTH_OR_CONFIG".equals(reason)) {
+                outcome = preferBoundedOutcome(outcome, providerAttemptOutcome(reason));
+            }
         }
         String reason() { return failure != null ? failure : trueZero ? "TRUE_ZERO" : "UNKNOWN"; }
     }
@@ -1572,9 +1736,15 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             int providerCycles,
             int geminiAttempts,
             String terminalReason) {
+        return finishBounded(snippets, providerCycles, geminiAttempts, terminalReason,
+                boundedProviderReason(terminalReason));
+    }
+
+    private BoundedSearchResult finishBounded(List<String> snippets, int providerCycles, int geminiAttempts,
+                                              String terminalReason, String outcome) {
         List<String> safeSnippets = snippets == null ? Collections.emptyList() : List.copyOf(snippets);
         markBoundedTerminal(terminalReason, providerCycles, geminiAttempts, safeSnippets.size());
-        return new BoundedSearchResult(safeSnippets, providerCycles, geminiAttempts, terminalReason);
+        return new BoundedSearchResult(safeSnippets, providerCycles, geminiAttempts, terminalReason, outcome);
     }
 
     private void markBoundedTerminal(
@@ -1601,7 +1771,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             List<String> snippets,
             int providerCycles,
             int geminiAttempts,
-            String terminalReason) {
+            String terminalReason,
+            String outcome) {
     }
 
     private List<String> searchKoreanSmartMerge(String query, int topK) {
@@ -1792,7 +1963,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                         braveBegan, "none", braveFailure, braveCacheHit);
             }
         } else {
-            if (cycle != null) cycle.observe(braveUnavailableReason);
+            if (cycle != null) cycle.observe(braveUnavailableReason, false);
             if (cycle != null) recordBoundedProviderAttempt("BRAVE", 0, 0, braveBegan,
                     "none", braveUnavailableReason, false);
             recordBraveSkipped(braveLimited ? "rate_limit" : "breaker_or_cooldown", "direct", 0L);
@@ -1811,7 +1982,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 if (!naverEnabled || (nightmareBreaker != null
                         && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_NAVER))) {
                     naverFailure = naverEnabled ? "BREAKER_OR_COOLDOWN" : "AUTH_OR_CONFIG";
-                    if (cycle != null) cycle.observe(naverFailure);
+                    if (cycle != null) cycle.observe(naverFailure, false);
                     return bravePrimaryHits == null ? Collections.emptyList() : bravePrimaryHits;
                 }
                 if (!canStartSearchAttempt()) return bravePrimaryHits == null ? Collections.emptyList() : bravePrimaryHits;
@@ -1842,7 +2013,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                         naverBegan, naverFallback, naverFailure, false);
             }
         } else {
-            if (cycle != null) cycle.observe(naverUnavailableReason);
+            if (cycle != null) cycle.observe(naverUnavailableReason, false);
             if (cycle != null) recordBoundedProviderAttempt("NAVER", 0, 0, naverBegan,
                     naverFallback, naverUnavailableReason, false);
             try {
@@ -1889,7 +2060,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             }
         } catch (RuntimeException unavailable) { failure = "PROVIDER_ERROR"; }
         if (failure == null) failure = "UNKNOWN";
-        cycle.observe(failure);
+        cycle.observe(failure, requests > 0);
         if (liteSearchRequested()) {
             var unique = new ArrayList<String>();
             for (String snippet : naver) addDistinctSnippet(unique, snippet);
@@ -1943,7 +2114,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     /** A later RAG insufficiency decision reuses this request's reservation, never another Naver cycle. */
-    private List<String> searchRagSupplement(String query, int topK, java.util.function.Consumer<String> terminalObserver) {
+    private List<String> searchRagSupplement(String query, int topK,
+            java.util.function.Consumer<BoundedSearchResult> terminalObserver) {
         if (!canStartSearchAttempt()
                 || !org.apache.commons.codec.digest.DigestUtils.sha256Hex(query).equals(TraceStore.get("conversate.web.queryHash"))
                 || TraceStore.get("conversate.search.BRAVE") != null
@@ -1955,8 +2127,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         SearchCycle cycle = new SearchCycle();
         List<String> result = searchConversateBrave(query, topK, cycle, "rag_evidence_insufficient");
-        BoundedSearchResult completed = finishBounded(result, 1, 0, result.isEmpty() ? cycle.reason() : "initial-hit");
-        if (terminalObserver != null) terminalObserver.accept(completed.terminalReason());
+        BoundedSearchResult completed = finishBounded(result, 1, 0,
+                result.isEmpty() ? cycle.reason() : "initial-hit", cycle.outcome);
+        if (terminalObserver != null) terminalObserver.accept(completed);
         return completed.snippets();
     }
 
@@ -1988,7 +2161,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 }
             }
         } catch (RuntimeException unavailable) { failure = "PROVIDER_ERROR"; }
-        cycle.observe(failure);
+        cycle.observe(failure, requests > 0);
         if (adaptivePublic) {
             recordBoundedProviderAttempt("BRAVE", requests, brave.size(), began, supplement, failure,
                     requests == 0 && !brave.isEmpty());
@@ -2061,9 +2234,35 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     private static String boundedProviderReason(Object reason) {
         String value = String.valueOf(reason);
+        value = switch (value) {
+            case "cancelled" -> "CLIENT_CANCELLED";
+            case "budget_exhausted" -> "TIMEOUT_OR_BUDGET";
+            case "research-empty" -> "TRUE_ZERO";
+            default -> value;
+        };
         return java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO", "PARSE_ERROR", "PROVIDER_ERROR",
                 "AUTH_OR_CONFIG", "RATE_LIMIT", "TIMEOUT_OR_BUDGET", "CLIENT_CANCELLED",
-                "BREAKER_OR_COOLDOWN").contains(value) ? value : "UNKNOWN";
+                "BREAKER_OR_COOLDOWN", "EXECUTOR_SATURATED").contains(value) ? value : "UNKNOWN";
+    }
+
+    private static String providerAttemptOutcome(String reason) {
+        String outcome = boundedProviderReason(reason);
+        return "CLIENT_CANCELLED".equals(outcome) ? "PROVIDER_CANCELLED" : outcome;
+    }
+
+    private static String preferBoundedOutcome(String current, String observed) {
+        return boundedOutcomePriority(observed) > boundedOutcomePriority(current) ? observed : current;
+    }
+
+    private static int boundedOutcomePriority(String outcome) {
+        return switch (outcome) {
+            case "CLIENT_CANCELLED" -> 6;
+            case "RATE_LIMIT", "AUTH_OR_CONFIG" -> 5;
+            case "TIMEOUT_OR_BUDGET", "EXECUTOR_SATURATED" -> 4;
+            case "TRUE_ZERO", "FILTER_ZERO" -> 3;
+            case "PARSE_ERROR", "PROVIDER_ERROR", "PROVIDER_CANCELLED", "BREAKER_OR_COOLDOWN" -> 2;
+            default -> 0;
+        };
     }
 
     private static void recordBoundedProviderAttempt(String provider, int requests, int results,
@@ -4195,11 +4394,10 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
 
         if (boundedFallbackEnabled || requestsCodexLive(codexControl()) || publicLightSearchRequested()
-                || Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"))
-                ) {
+                || Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"))) {
             long startedNanos = System.nanoTime();
             // Reuse this dispatch scope while preserving the public search invocation accounting.
-            String[] terminal = {null};
+            BoundedSearchResult[] terminal = {null};
             List<String> snippets = com.example.lms.llm.FocusAttemptBudget.searchCall(
                     () -> searchWithinBudget(query, topK, reason -> terminal[0] = reason));
             NaverSearchService.SearchTrace trace = new NaverSearchService.SearchTrace();
@@ -4211,10 +4409,10 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
             if (terminal[0] != null) {
                 String terminalReason = SafeRedactor.traceLabelOrFallback(
-                        terminal[0], "unknown");
+                        terminal[0].terminalReason(), "unknown");
                 trace.steps.add(new NaverSearchService.SearchStep(
                         "BOUNDED:" + terminalReason, snippets.size(), snippets.size(), trace.totalMs));
-                trace.outcomeClass = snippets.isEmpty() ? boundedProviderReason(terminalReason) : "NONE";
+                trace.outcomeClass = snippets.isEmpty() ? terminal[0].outcome() : "NONE";
             }
             appendBoundedProviderSteps(trace);
             return new NaverSearchService.SearchResult(snippets, trace);

@@ -6,6 +6,7 @@ these tests never probe real service owners or invoke the real guard CLI.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rag_lifecycle_concurrency as rlc  # noqa: E402
+import rag_main_lifecycle as rml  # noqa: E402
 
 
 HOST = "rag-lifecycle-test-host"
@@ -286,6 +288,17 @@ class ConflictRuleTests(TempRootTest):
         self.assertTrue(restart_docs["allowed"], restart_docs)
         self.assertIn("SOURCE_EDIT_LEASE_ACTIVE", [row["code"] for row in build_docs["blockers"]])
 
+        script_root = self.make_root()
+        write_source_lease(script_root, ["scripts/gptpro_pack_eval.py", "scripts/test_gptpro_pack_eval.py"], topic="script-topic", pid=0)
+        deploy_scripts = rlc.check_agent_conflicts(script_root, "deploy", {"caller": "agy", "kind": "agent"})
+        self.assertTrue(deploy_scripts["allowed"], deploy_scripts)
+
+        deploy_server_root = self.make_root()
+        write_source_lease(deploy_server_root, ["main/java/com/example/Service.java"], topic="java-topic", pid=0)
+        deploy_java = rlc.check_agent_conflicts(deploy_server_root, "deploy", {"caller": "agy", "kind": "agent"})
+        self.assertFalse(deploy_java["allowed"])
+        self.assertIn("SOURCE_EDIT_LEASE_ACTIVE", [row["code"] for row in deploy_java["blockers"]])
+
     def test_live_test_defers_ai_but_user_caller_retains_manual_precedence(self):
         root = self.make_root()
         write_json(root / rlc.LIVE_TEST_MARKER, {"untilKst": future_iso(30)})
@@ -295,6 +308,154 @@ class ConflictRuleTests(TempRootTest):
         self.assertFalse(agent["allowed"])
         self.assertTrue(user["allowed"], user)
         self.assertEqual(user["blockers"], [])
+
+
+def lifecycle_preflight_document(port_ok=True, foreign=()):
+    return {
+        "ok": bool(port_ok),
+        "requiredFailed": [] if port_ok else ["mainPortOwnership"],
+        "warnings": [],
+        "checks": [
+            {
+                "name": "mainPortOwnership",
+                "ok": bool(port_ok),
+                "status": "PASS" if port_ok else "FAIL",
+                "required": True,
+                "evidence": {"foreign": list(foreign)},
+            }
+        ],
+    }
+
+
+class MainLifecycleRegressionTests(TempRootTest):
+    @staticmethod
+    def fake_runner(argv, timeout, cwd):
+        return {"exit": 0, "stdout": "", "stderr": ""}
+
+    @staticmethod
+    def fake_http(*args, **kwargs):
+        return 200, "{}", "application/json", None
+
+    @staticmethod
+    def ready_deep():
+        return {
+            "ready": True,
+            "reason": "ready",
+            "pid": 4321,
+            "checks": {
+                "managerStatus": {"ok": True, "evidence": {"main": {"pid": 4321, "alive": True, "ready": True, "port": 18180}}},
+                "exactPidPorts": {"ok": True, "evidence": {"ports": {"18180": {"exactPid": True, "owned": True}}}},
+            },
+        }
+
+    @staticmethod
+    def manage_fixture(verdict="owned"):
+        calls = []
+
+        def fake_manage(root, *args, timeout=90, runner=None):
+            calls.append(tuple(args))
+            if args[:1] == ("main-preflight",):
+                return {"exit": 0, "json": {"verdict": verdict, "recordedPid": 4321, "owners": [4321]}}
+            if args[:1] == ("stop-main",):
+                return {"exit": 0, "json": {"portsVacant": True}}
+            if args[:1] == ("status",):
+                return {"exit": 0, "json": {"main": {"pid": 4321, "alive": True, "ready": True, "port": 18180}}}
+            raise AssertionError("unexpected manage.py call: " + repr(args))
+
+        return calls, fake_manage
+
+    def run_managed_start(self, root, extra_args, *, fake_manage, deep_results, fresh, preflight=None):
+        argv = [
+            "start", "--root", str(root), "--json", "--caller", "desktop-user",
+            "--log-dir", str(root / "logs"), *extra_args,
+        ]
+        stdout = io.StringIO()
+        ensure_result = {"exit": 0, "json": {"running": True, "pid": 4321}}
+        with patch.object(rml, "preflight", return_value=preflight or lifecycle_preflight_document()), \
+                patch.object(rml, "source_freshness", return_value=fresh), \
+                patch.object(rml, "deep_readiness", side_effect=deep_results), \
+                patch.object(rml, "manage_json", side_effect=fake_manage), \
+                patch.object(rml, "run_ensure", return_value=ensure_result) as ensure:
+            with patch.object(sys, "stdout", stdout):
+                code = rml.main(argv, runner=self.fake_runner, http=self.fake_http)
+        return code, json.loads(stdout.getvalue()), ensure
+
+    def test_start_accepts_managed_args_and_completes_first_attempt(self):
+        root = self.make_root()
+        manage_calls, fake_manage = self.manage_fixture()
+        code, receipt, ensure = self.run_managed_start(
+            root,
+            ["--no-gpu", "--meta-display", "--force-restart"],
+            fake_manage=fake_manage,
+            deep_results=[
+                {"ready": False, "reason": "main-not-running", "checks": {}},
+                self.ready_deep(),
+            ],
+            fresh={"fresh": True, "status": "fresh"},
+        )
+        self.assertEqual(code, 0, receipt)
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["decision"], "restarted-existing-fresh-release")
+        self.assertEqual(receipt["attempt"]["exit"], 0)
+        self.assertFalse(receipt["recovery"]["attempted"])
+        self.assertEqual(manage_calls, [("main-preflight",), ("stop-main",), ("status",)])
+        ensure.assert_called_once()
+
+    def test_healthy_warm_reuse_tolerates_stale_build_and_unrelated_active_lease(self):
+        root = self.make_root()
+        write_source_lease(root, ["docs/note.md"], topic="unrelated-docs", pid=4242)
+        manage_calls, fake_manage = self.manage_fixture()
+        with fake_liveness({4242}):
+            code, receipt, ensure = self.run_managed_start(
+                root,
+                [],
+                fake_manage=fake_manage,
+                deep_results=[self.ready_deep()],
+                fresh={"fresh": False, "status": "stale-no-matching-verified-build"},
+            )
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(receipt["decision"], "reused-healthy-running-server")
+        self.assertEqual(receipt["freshness"]["status"], "stale-no-matching-verified-build")
+        self.assertEqual(receipt["readiness"]["pid"], 4321)
+        self.assertEqual(receipt["readiness"]["checks"]["managerStatus"]["evidence"]["main"]["port"], 18180)
+        self.assertEqual(manage_calls, [("main-preflight",)])
+        ensure.assert_not_called()
+
+    def test_force_restart_is_fenced_by_active_lease_before_stop_main(self):
+        root = self.make_root()
+        write_source_lease(root, ["main/java/com/example/Service.java"], topic="strict-fence-server", pid=4242)
+        manage_calls, fake_manage = self.manage_fixture()
+        with fake_liveness({4242}):
+            code, receipt, ensure = self.run_managed_start(
+                root,
+                ["--force-restart"],
+                fake_manage=fake_manage,
+                deep_results=[self.ready_deep()],
+                fresh={"fresh": True, "status": "fresh"},
+            )
+        self.assertEqual(code, 2, receipt)
+        self.assertEqual(receipt["status"], "deferred")
+        self.assertEqual(receipt["decision"], "deferred-active-writer")
+        self.assertIn("SOURCE_EDIT_LEASE_ACTIVE", receipt["conflicts"]["blockingReasons"])
+        self.assertEqual(manage_calls, [("main-preflight",)])
+        ensure.assert_not_called()
+
+    def test_foreign_port_ownership_refuses_before_readiness_or_restart(self):
+        root = self.make_root()
+        manage_calls, fake_manage = self.manage_fixture()
+        code, receipt, ensure = self.run_managed_start(
+            root,
+            ["--force-restart"],
+            fake_manage=fake_manage,
+            deep_results=[],
+            fresh={"fresh": True, "status": "fresh"},
+            preflight=lifecycle_preflight_document(port_ok=False, foreign=(18180,)),
+        )
+        self.assertEqual(code, 3, receipt)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(receipt["decision"], "foreign-port-or-ownership-unproven")
+        self.assertEqual(manage_calls, [("main-preflight",)])
+        ensure.assert_not_called()
 
 
 class ManualStopTests(TempRootTest):

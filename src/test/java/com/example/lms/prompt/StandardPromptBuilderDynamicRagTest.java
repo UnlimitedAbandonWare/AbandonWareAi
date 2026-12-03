@@ -37,6 +37,26 @@ class StandardPromptBuilderDynamicRagTest {
     }
 
     @Test
+    void formatsCurrentFeatureRecommendationsAsIndependentCitedFacts() {
+        String query = "오리온 에디터에서 우선순위별로 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        String url = "https://example.org/orion/releases";
+        var ctx = PromptContext.builder().userQuery(query)
+                .web(List.of(content("In Orion 4.2, Smart Merge is marked Preview.", url, false)))
+                .evidence(List.of(citation("W1", "WEB", url))).build();
+
+        assertThat(builder.buildInstructions(ctx)).contains("### CURRENT FEATURE RECOMMENDATIONS",
+                "standalone factual sentence", "version and release state", "marker before the final punctuation",
+                "ordering as your recommendation", "literal Markdown prefixes `1. `, `2. `",
+                "number, complete fact, and citation on the same line");
+        assertThat(builder.buildInstructions(ctx.toBuilder().evidence(List.of()).build()))
+                .doesNotContain("### CURRENT FEATURE RECOMMENDATIONS");
+        assertThat(builder.buildInstructions(ctx.toBuilder().userQuery("How does Smart Merge work?").build()))
+                .doesNotContain("### CURRENT FEATURE RECOMMENDATIONS");
+        assertThat(builder.buildInstructions(ctx.toBuilder().minWordCount(0)
+                .verbosityHint("brief").build())).doesNotContain("### CURRENT FEATURE RECOMMENDATIONS");
+    }
+
+    @Test
     void directAnswerRetainsCurrentQuestionAndOmitsEvidenceScaffolding() {
         TraceStore.put("rag.dynamic.route", "DIRECT_ANSWER");
         var ctx = PromptContext.builder().userQuery("Convert 2 days to hours")

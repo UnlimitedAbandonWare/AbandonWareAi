@@ -1,5 +1,22 @@
 package com.example.lms.service;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.ensemble.DiverseSamplingOrchestrator;
+import com.example.lms.ensemble.PreparedContextPacket;
+import com.example.lms.llm.DynamicChatModelFactory;
+import com.example.lms.llm.ModelRuntimeHealthTracker;
+import com.example.lms.prompt.PromptContext;
+import com.example.lms.service.chat.ChatRunRegistry;
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.response.ChatResponse;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.springframework.test.util.ReflectionTestUtils;
 import ai.abandonware.nova.orch.adapters.NovaAnalyzeWebSearchRetriever;
 import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.search.TraceStore;
@@ -17,6 +34,7 @@ import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.chat.ChatRunRegistry.PriorWebEvidence;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.util.HashUtil;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
@@ -30,6 +48,204 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ChatWorkflowDynamicRagRoutingTest {
+    @Test
+    void exactRunAdoptsOnlyItsRegisteredPreparationVersionOnce() {
+        var runs = testRunRegistry();
+        try {
+            var first = runs.beginOrJoin(101L).context();
+            var joined = runs.beginOrJoin(101L).context();
+            var second = runs.beginOrJoin(102L).context();
+            assertFalse(joined.claimContextPreparation("joined", "v1"));
+            assertTrue(first.claimContextPreparation("first", "v1"));
+            assertFalse(first.claimContextPreparation("duplicate", "v1"));
+            assertTrue(second.claimContextPreparation("second", "v2"));
+            assertFalse(second.adoptContextPreparation("first", "v1"));
+            assertFalse(first.adoptContextPreparation("first", "v2"));
+            assertTrue(runs.cancelExact(101L, runs.currentRunToken(101L).orElseThrow()));
+            assertFalse(first.adoptContextPreparation("first", "v1"));
+            assertTrue(second.adoptContextPreparation("second", "v2"));
+            assertFalse(second.adoptContextPreparation("second", "v2"));
+        } finally {
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
+    void heldPreparationLeavesParentFreeAndLateResultCannotCrossTheRunBoundary() throws Exception {
+        var factory = mock(DynamicChatModelFactory.class);
+        var ledger = mock(ModelRuntimeHealthTracker.class);
+        var model = mock(ChatModel.class);
+        var orchestrator = new DiverseSamplingOrchestrator(factory, null, null, null);
+        ReflectionTestUtils.setField(orchestrator, "contextAttemptLedger", ledger);
+        when(ledger.contextPreparationAvailable("test-timeline")).thenReturn(true);
+        when(ledger.withContextPreparationAdmission(any(), any())).thenAnswer(
+                invocation -> invocation.<java.util.function.Supplier<?>>getArgument(1).get());
+        when(factory.contextPreparationReady(anyString())).thenReturn(true);
+        when(factory.lcForContextPreparation(anyString(), anyInt())).thenReturn(model);
+
+        var input = PromptContext.builder().userQuery("QuartzRelay limits").evidence(List.of(source()))
+                .web(List.of(Content.from(TextSegment.from("QuartzRelay threshold is 14 units",
+                        Metadata.from(Map.of("url", "https://example.org/spec")))))).build();
+        var originals = PreparedContextPacket.originals(input, "synthetic-request:owner-1:version-1");
+        var workerIsolated = new CompletableFuture<Boolean>();
+        var release = new CountDownLatch(1);
+        String response = """
+                {"selectedSpanIds":["%s"],"claims":[],"conflicts":[],"missingEvidence":[]}
+                """.formatted(originals.spans().get(0).spanId());
+        when(model.chat(anyList())).thenAnswer(invocation -> {
+            workerIsolated.complete(ChatRunExecutionContext.current() == null
+                    && TraceStore.get("fixture.parentOnly") == null);
+            waitIgnoringInterruption(release);
+            return ChatResponse.builder().aiMessage(AiMessage.from(response)).build();
+        });
+
+        var runs = testRunRegistry();
+        var owner = runs.beginOrJoin(201L).context();
+        var otherOwner = runs.beginOrJoin(202L).context();
+        try (var binding = ChatRunExecutionContext.bind(owner)) {
+            TimeBudgetContext.set(new TimeBudget(20_000L));
+            TraceStore.put(ModelRuntimeHealthTracker.REQUEST_TIMELINE_TRACE_KEY, "test-timeline");
+            TraceStore.put("fixture.parentOnly", true);
+            try (var task = orchestrator.startContextPreparation(originals, () -> {})) {
+                assertNotNull(task);
+                assertEquals("ACCEPTED", TraceStore.get("contextPrepare.lifecycle"));
+                assertTrue(workerIsolated.get(4, TimeUnit.SECONDS));
+                assertSame(originals, task.takeReady());
+                assertFalse(task.workerExited());
+                try (var otherBinding = ChatRunExecutionContext.bind(otherOwner)) {
+                    assertThrows(IllegalStateException.class, task::takeReady);
+                    assertThrows(IllegalStateException.class, task::close);
+                }
+                assertTrue(runs.cancelExact(201L, runs.currentRunToken(201L).orElseThrow()));
+                assertFalse(task.workerExited());
+                release.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                while (!task.workerExited() && System.nanoTime() < deadline) Thread.sleep(5);
+                assertTrue(task.workerExited());
+                assertSame(originals, task.takeReady());
+                verify(model, times(1)).chat(anyList());
+            }
+            assertEquals(Boolean.TRUE, TraceStore.get("contextPrepare.cancellationRequested"));
+        } finally {
+            release.countDown();
+            TimeBudgetContext.clear();
+            TraceStore.clear();
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    private static void waitIgnoringInterruption(CountDownLatch release) {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    release.await();
+                    return;
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    private static ChatRunRegistry testRunRegistry() {
+        var runs = new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs, "replayCapacity", 32);
+        return runs;
+    }
+
+    @Test
+    void detachedClientAttemptChecksAuthorityAtCommitAfterTheCallerScopeCloses() {
+        var ledger = new ModelRuntimeHealthTracker();
+        var allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try (var attempt = ledger.withContextPreparationAdmission(() -> {
+            if (!allowed.get()) throw new java.util.concurrent.CancellationException("lease lost");
+        }, () -> ledger.beginClientAttempt("context_prepare"))) {
+            allowed.set(false);
+            assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> attempt.started("spring_client_request_commit"));
+        }
+        try (var primary = ledger.beginClientAttempt("primary")) {
+            assertDoesNotThrow(() -> primary.started("spring_client_request_commit"));
+        }
+    }
+
+
+    @Test
+    void detachedPreparationRechecksSourceAuthorityAtClientCommit() throws Exception {
+        var factory = mock(DynamicChatModelFactory.class);
+        var ledger = new ModelRuntimeHealthTracker();
+        var model = mock(ChatModel.class);
+        var orchestrator = new DiverseSamplingOrchestrator(factory, null, null, null);
+        ReflectionTestUtils.setField(orchestrator, "contextAttemptLedger", ledger);
+        when(factory.contextPreparationReady(anyString())).thenReturn(true);
+        when(factory.lcForContextPreparation(anyString(), anyInt())).thenReturn(model);
+
+        var input = PromptContext.builder().userQuery("QuartzRelay limits").evidence(List.of(source()))
+                .web(List.of(Content.from(TextSegment.from("QuartzRelay threshold is 14 units",
+                        Metadata.from(Map.of("url", "https://example.org/spec")))))).build();
+        var originals = PreparedContextPacket.originals(input, "synthetic-request:owner-1:version-1");
+        var sourceCurrent = new AtomicBoolean(true);
+        var clientCommitted = new CompletableFuture<Boolean>();
+        when(model.chat(anyList())).thenAnswer(invocation -> {
+            try (var attempt = ledger.beginClientAttempt("context_prepare")) {
+                sourceCurrent.set(false);
+                attempt.started("spring_client_request_commit");
+                clientCommitted.complete(true);
+            } catch (CancellationException revoked) {
+                clientCommitted.complete(false);
+                throw revoked;
+            }
+            return null;
+        });
+
+        var runs = testRunRegistry();
+        var owner = runs.beginOrJoin(203L).context();
+        try (var binding = ChatRunExecutionContext.bind(owner)) {
+            TimeBudgetContext.set(new TimeBudget(20_000L));
+            TraceStore.put(ModelRuntimeHealthTracker.REQUEST_TIMELINE_TRACE_KEY,
+                    ledger.beginRequestTimeline("authority-at-commit", "203"));
+            try (var task = orchestrator.startContextPreparation(originals, () -> {
+                if (!sourceCurrent.get()) throw new CancellationException("context_prepare_source_invalidated");
+            })) {
+                assertNotNull(task);
+                assertFalse(clientCommitted.get(4, TimeUnit.SECONDS), "revoked source reached client commit");
+                assertSame(originals, task.takeReady());
+            }
+        } finally {
+            TimeBudgetContext.clear();
+            TraceStore.clear();
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
+    void selfAskRequiresRelevantCitationsToStopExpansion() {
+        String query = "What is the relationship between QuartzRelay and CopperBeacon?";
+        var rainfall = citedPassage("Rainfall is the main observation.", "rain");
+        var museum = citedPassage("This is the museum schedule.", "museum");
+        var protocol = citedPassage("QuartzRelay provides timing to CopperBeacon.", "protocol");
+        var reference = citedPassage("CopperBeacon receives QuartzRelay timing under the protocol.", "reference");
+
+        assertTrue(SelfAskSearchBudget.needsExpansion(query, List.of()));
+        assertTrue(SelfAskSearchBudget.needsExpansion(query, List.of(rainfall, museum)));
+        assertTrue(SelfAskSearchBudget.needsExpansion(query, List.of(protocol, museum)));
+        assertFalse(SelfAskSearchBudget.needsExpansion(query, List.of(protocol, reference)));
+        var sender = citedPassage("QuartzRelay provides the timing stream.", "sender");
+        var receiver = citedPassage("CopperBeacon receives the timing stream.", "receiver");
+        assertFalse(SelfAskSearchBudget.needsExpansion(query, List.of(sender, receiver)));
+        assertTrue(SelfAskSearchBudget.needsExpansion(query,
+                List.of(sender, citedPassage("QuartzRelay provides timing signals.", "sender-alternate"))));
+        assertFalse(SelfAskSearchBudget.needsExpansion("Hello", List.of()));
+    }
+
+    private static Content citedPassage(String text, String path) {
+        return Content.from(TextSegment.from(text, Metadata.from(Map.of(
+                "url", "https://synthetic-evidence.go.kr/" + path))));
+    }
+
     @Test
     void reusesOnlyMatchingPreparedPrefetchAndPreservesTheLocator() {
         String query = "synthetic sensor comparison";

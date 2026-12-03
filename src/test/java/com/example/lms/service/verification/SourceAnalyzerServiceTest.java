@@ -75,4 +75,14 @@ class SourceAnalyzerServiceTest {
                 analyzer.analyze(QUESTION,
                         "[Release](https://developer.apple.com/documentation/release_(leakproof))"));
     }
+
+    @Test
+    void differentFieldsAndIncidentalWordsDoNotEstablishConflict() {
+        var analyzer = new SourceAnalyzerService(new StaticListableBeanFactory().getBeanProvider(AuthorityScorer.class));
+
+        assertEquals(SourceCredibility.UNKNOWN, analyzer.analyze("출시일과 가격은?", "출시일은 발표됐고 가격은 미정입니다."));
+        assertEquals(SourceCredibility.UNKNOWN, analyzer.analyze("발표 내용은?", "정상 동작을 발표했으며 부정 사용을 방지합니다."));
+        assertEquals(SourceCredibility.FAN_MADE_SPECULATION,
+                analyzer.analyze("가격은?", "가격은 유출 자료를 바탕으로 한 추정입니다."));
+    }
 }

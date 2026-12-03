@@ -64,11 +64,16 @@ def write_jar(path, commit='unknown'):
     return cycle.sha256_file(path)
 
 
-def write_test_xml(directory, tests=2, skipped=0, failures=0, errors=0):
+def write_test_xml(directory, tests=2, skipped=0, failures=0, errors=0, selectors=None):
     directory.mkdir(parents=True, exist_ok=True)
-    for idx, name in enumerate(cycle.GATE_TESTS):
+    for idx, name in enumerate(cycle.GATE_TESTS if selectors is None else selectors):
+        cases = ''.join(
+            f'<testcase name="case{case_index}()" classname="{name}">'
+            f'{"<skipped/>" if case_index < skipped else ""}</testcase>'
+            for case_index in range(tests)
+        )
         suite = (f'<testsuite name="{name}" tests="{tests}" skipped="{skipped}" '
-                 f'failures="{failures}" errors="{errors}"/>')
+                 f'failures="{failures}" errors="{errors}">{cases}</testsuite>')
         (directory / f'TEST-{idx}.xml').write_text(suite, encoding='utf-8')
 
 
@@ -95,7 +100,7 @@ def make_cfg(tmp, target='dev', verify_only=False, extra=()):
     return cfg
 
 
-def base_handler(tmp, overrides=None):
+def base_handler(tmp, overrides=None, *, test_selectors=None):
     overrides = overrides or {}
     lease = []
 
@@ -110,7 +115,7 @@ def base_handler(tmp, overrides=None):
             bid = next(a.split('=', 1)[1] for a in argv
                        if a.startswith('-Pawx.buildHostId='))
             out = Path(tmp) / 'build' / bid
-            write_test_xml(out / 'test-results' / 'test')
+            write_test_xml(out / 'test-results' / 'test', selectors=test_selectors)
             write_jar(out / 'libs' / 'app-1.jar')
             return result(0, 'BUILD SUCCESSFUL')
         if 'check-role' in argv:
@@ -222,6 +227,23 @@ class CycleCliTest(unittest.TestCase):
             build = next(step for step in doc['steps'] if step['name'] == 'build')
             self.assertIn(':bootJar', build['command'])
             self.assertFalse((Path(tmp) / 'var').exists())
+
+    def test_dry_run_reflects_live_selector_preflight(self):
+        for selector, rejection in (
+            ('*ChatWorkflowIdentityReleaseTest', 'invalid-test-selector'),
+            ('com.example.lms.service.ChatWorkflowIdentityReleaseTest', None),
+        ):
+            with self.subTest(selector=selector), tempfile.TemporaryDirectory() as tmp:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = cycle.main(['--target', 'main', '--role', 'coordinator',
+                                       '--dry-run', '--root', tmp, '--test', selector], env={})
+                self.assertEqual(code, 0)
+                steps = {step['name']: step for step in json.loads(buf.getvalue())['steps']}
+                self.assertEqual(steps['preflight'].get('reason'), rejection)
+                for name in ('authority', 'build', 'rollout', 'health', 'browser'):
+                    self.assertEqual(steps[name]['run'], rejection is None, name)
+                self.assertFalse((Path(tmp) / 'var').exists())
 
     def test_verify_only_health_and_browser_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -535,6 +557,8 @@ class CycleCliTest(unittest.TestCase):
                                                          'archiveCommit': 'unknown',
                                                          'archiveBuildId': 'fixture'},
                                     'selectors': list(cfg['selectors']),
+                                    'observedSelectors': list(cfg['selectors']),
+                                    'testIdentitySchema': 1,
                                     'startedAt': '2026-11-25T00:00:00+00:00'})
             runner = FakeRunner(base_handler(tmp))
             receipt = cycle.run_cycle(cfg, runner=runner, http=http_up,
@@ -559,6 +583,58 @@ class CycleCliTest(unittest.TestCase):
             self.assertEqual(build['packagedDigestsSha256'], cycle.source_fingerprints(cfg['root'])[1])
             self.assertEqual(build['sha256'], cycle.sha256_file(build['jar']))
             self.assertEqual(receipt['build'], build)
+
+    def test_build_requires_each_exact_selector_in_a_non_skipped_case(self):
+        name = 'com.example.lms.api.ChatRequestedTest'
+        for label, selector, display, observed, skipped, should_pass in (
+            ('missing suite', name, None, None, False, False),
+            ('wrong method', name + '.exact', 'exactNeighbor()', 'exactNeighbor', False, False),
+            ('skipped method', name + '.exact', 'exact()', None, True, False),
+            ('display alias', name + '.exact', 'exact()', 'exactNeighbor', False, False),
+            ('exact method', name + '.exact', 'Renamed by DisplayName', 'exact', False, True),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                cfg = make_cfg(tmp, target='main', extra=['--test', selector])
+                default = base_handler(tmp)
+
+                def run_build(argv):
+                    response = default(argv)
+                    if display is not None:
+                        reports = cfg['build_root'] / cfg['cycle_id'] / 'test-results' / 'test'
+                        skipped_xml = '<skipped/>' if skipped else ''
+                        (reports / 'TEST-extra.xml').write_text(
+                            f'<testsuite name="{name}" tests="1" skipped="{int(skipped)}" failures="0" errors="0">'
+                            f'<testcase name="{display}" classname="{name}">{skipped_xml}</testcase></testsuite>',
+                            encoding='utf-8')
+                        if observed is not None:
+                            cycle.save_json(reports / 'awx-observed-tests.json', {'methods': [name + '.' + observed]})
+                    return response
+
+                runner = FakeRunner(base_handler(tmp, {'gradlew.bat': run_build}))
+                receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={})
+                if should_pass:
+                    self.assertEqual(receipt['verdict'], 'PASS')
+                    self.assertIn(selector, receipt['build']['observedSelectors'])
+                else:
+                    self.assertEqual(receipt['classification'], 'focused-tests-unverified')
+                    self.assertFalse(runner.find('manage.py', 'candidate'))
+
+    def test_matching_legacy_build_without_observed_selectors_is_rebuilt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, target='main', extra=['--skip-build-if-unchanged'])
+            src, pkg = cycle.source_fingerprints(cfg['root'])
+            jar = Path(tmp) / 'prior.jar'
+            cycle.save_json(cfg['state_dir'] / 'cycles' / 'cycle-old' / 'build.json', {
+                'target': 'main', 'startedAt': '2026-11-25T00:00:00+00:00',
+                'jar': str(jar), 'sha256': write_jar(jar), 'tests': 5,
+                'sourceSha256': src, 'packagedDigestsSha256': pkg,
+                'sourceProvenance': {'headCommit': HEAD, 'archiveCommit': 'unknown',
+                                     'archiveBuildId': 'fixture'},
+                'selectors': list(cfg['selectors'])})
+            runner = FakeRunner(base_handler(tmp))
+            receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={})
+            self.assertEqual(receipt['verdict'], 'PASS')
+            self.assertTrue(runner.find('gradlew.bat'))
 
     def test_changed_head_aborts_before_candidate_or_promotion(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -716,7 +792,9 @@ class CycleCliTest(unittest.TestCase):
             source.write_text('verified', encoding='utf-8')
             path = source.relative_to(cfg['root']).as_posix()
             pending = [{'id': 'at-start', 'state': 'pending',
-                        'postimages': {path: cycle.sha256_file(source)}},
+                        'postimages': {path: cycle.sha256_file(source)},
+                        'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                       'runId': 'fixture-run', 'taskId': None}},
                        {'id': 'stale-at-start', 'state': 'pending', 'postimages': {path: 'a' * 64}}]
             resolved = []
 
@@ -757,7 +835,9 @@ class CycleCliTest(unittest.TestCase):
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text('verified', encoding='utf-8')
             path = source.relative_to(cfg['root']).as_posix()
-            ticket = {'id': 'main-ticket', 'state': 'pending', 'postimages': {path: cycle.sha256_file(source)}}
+            ticket = {'id': 'main-ticket', 'state': 'pending', 'postimages': {path: cycle.sha256_file(source)},
+                      'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                     'runId': 'fixture-run', 'taskId': None}}
             base = base_handler(tmp)
 
             def handler(argv):

@@ -140,6 +140,27 @@ class BatLedgerRecoveryTest(unittest.TestCase):
         self.assertNotIn('sekrit', end['errorSummary'])
         self.assertEqual(end['failureSignature'], 'stage:deploy')
 
+    def test_cli_redacts_comma_semicolon_secret_fields_end_to_end(self):
+        secret_args = ('password=pwA,comma42;semiB '
+                       'token=tokC,comma99;semiD ERR_01')
+        out = self.cli('begin-hook', '--bat', 'Fixture5.bat', '--args', secret_args)
+        key, t0 = out.split()
+        self.cli('append', '--phase', 'end', '--hook', '--bat', 'Fixture5.bat',
+                 '--runkey', key, '--exit', '3', '--t0', t0,
+                 '--error-summary', 'password=pwA,comma42;semiB ERR_02',
+                 '--failure-reason', 'token=tokC,comma99;semiD ERR_03')
+        records = [json.loads(line)
+                   for line in self.cli('tail', '--bat', 'Fixture5.bat').splitlines()]
+        begin = [r for r in records if r['phase'] == 'begin'][0]
+        end = [r for r in records if r['phase'] == 'end'][0]
+        self.assertEqual(begin['args'],
+                         'password=[REDACTED] token=[REDACTED] ERR_01')
+        self.assertEqual(end['errorSummary'], 'password=[REDACTED] ERR_02')
+        self.assertEqual(end['failureReason'], 'token=[REDACTED] ERR_03')
+        combined = '\n'.join([begin['args'], end['errorSummary'], end['failureReason']])
+        for fragment in ('pwA', 'comma42', 'semiB', 'tokC', 'comma99', 'semiD'):
+            self.assertNotIn(fragment, combined)
+
 
 if __name__ == '__main__':
     unittest.main()

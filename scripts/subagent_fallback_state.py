@@ -76,12 +76,14 @@ def decide_recovery_transition(
             "reason": "auth_error_no_retry_handoff",
         }
     if err == ErrorClass.RATE_LIMIT or receipt.http_status == 429:
-        until = (now + timedelta(seconds=max(60, cooldown_sec))).isoformat()
+        wait_sec = receipt.retry_after_sec if (receipt.retry_after_sec and receipt.retry_after_sec > 0) else cooldown_sec
+        until = (now + timedelta(seconds=max(60, int(wait_sec)))).isoformat()
         return {
             "errorClass": ErrorClass.RATE_LIMIT.value,
             "retrySameProvider": False,
             "markAuthBlocked": False,
             "cooldownUntilUtc": until,
+            "retryAfterSec": int(wait_sec),
             "fallbackEligible": True,
             "reconcileFirst": False,
             "reason": "rate_limit_cooldown_handoff",
@@ -135,6 +137,12 @@ def build_compacted_replacement_spec(
     verified_facts: list[str] | None = None,
 ) -> tuple[bool, SubagentTaskSpec | None, str]:
     """Build a compacted <=1200-char replacement SubagentTaskSpec only when safe to hand off."""
+    safety = classify_prior_run_safety({
+        "state": receipt.state,
+        "exitConfirmed": receipt.exit_confirmed,
+    })
+    if not safety["safeToDispatch"] and receipt.error_class not in (ErrorClass.AUTH_ERROR, ErrorClass.RATE_LIMIT, ErrorClass.LOCAL_WAIT_TIMEOUT):
+        return False, None, safety["reason"]
     transition = decide_recovery_transition(receipt)
     if not transition["fallbackEligible"]:
         return False, None, transition["reason"]
@@ -151,6 +159,7 @@ def build_compacted_replacement_spec(
         remaining_acceptance=spec.acceptance,
         preimages=receipt.preimages,
     )
+    pinned_model = spec.model if spec.allow_model_switch is False else ""
     new_spec = SubagentTaskSpec(
         goal=spec.goal,
         access=spec.access,
@@ -158,10 +167,14 @@ def build_compacted_replacement_spec(
         acceptance=spec.acceptance,
         context=compacted,
         title=spec.title,
+        model=pinned_model,
+        allow_model_switch=spec.allow_model_switch,
+        allowed_providers=list(spec.allowed_providers),
         priority=spec.priority,
         difficulty=spec.difficulty,
         task_class=spec.task_class,
         commander=spec.commander,
+        commander_slot=spec.commander_slot,
         replaces_run_id=receipt.run_id,
         max_turns=spec.max_turns,
         timeout_sec=spec.timeout_sec,

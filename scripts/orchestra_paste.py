@@ -18,7 +18,7 @@ from pathlib import Path
 
 from night_learning_recall import recall
 from orchestra_route import decide, next_agent
-from orchestra_signal import GIT_MEMORY_RESTORE_REQUIRED, git_memory_only, secret_free, validate_signal
+from orchestra_signal import GIT_MEMORY_RESTORE_REQUIRED, git_memory_only, iter_signals, secret_free, validate_signal
 
 SCHEMA = "awx.orchestra-paste.v1"
 
@@ -111,8 +111,7 @@ def common_tail(agent):
     )
 
 
-def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None):
-    """Render a manual development handoff using an existing Orchestra signal."""
+def validate_continuation(agent, sig, parent):
     if agent not in ("agy", "codex"):
         raise ValueError("continuation-requires-agy-or-codex")
     errors = validate_signal(sig)
@@ -128,6 +127,45 @@ def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, 
     if sig["parentId"] and (validate_signal(parent) or parent["id"] != sig["parentId"]
                             or parent["fromTask"] != sig["fromTask"]):
         raise ValueError("continuation-parent-task-mismatch")
+    return sender
+
+
+def check_current_continuation(root, store, sig):
+    """Check explicit successor links, including registrations made with --parent."""
+    children = sig.get("children", [])
+    if (not isinstance(children, list) or len(children) > 50
+            or any(not isinstance(sid, str) or not re.fullmatch(r"[0-9a-f]{12}", sid) for sid in children)
+            or len(set(children)) != len(children)):
+        raise ValueError("continuation-child-links-invalid")
+    linked, siblings = {}, set()
+    for child, path in iter_signals(Path(root) / store):
+        if not isinstance(child, dict):
+            continue
+        sid = path.stem
+        if child.get("parentId") == sig["id"]:
+            if validate_signal(child) or child["id"] != sid or sid in linked:
+                raise ValueError("continuation-child-link-mismatch")
+            linked[sid] = child
+        elif (child.get("id") != sig["id"] and child.get("continuation") is True
+              and child.get("status") in {"new", "routed", "in-progress"}
+              and all(child.get(k) == sig[k] for k in ("parentId", "fromTask", "from"))):
+            if validate_signal(child) or child["id"] != sid or sid in siblings:
+                raise ValueError("continuation-sibling-link-mismatch")
+            siblings.add(sid)
+    if not set(children).issubset(linked):
+        raise ValueError("continuation-child-link-mismatch")
+    successors = sorted(sid for sid, child in linked.items()
+                        if child.get("continuation") is True and child["fromTask"] == sig["fromTask"]
+                        and child["from"] in ("agy", "codex") and child["status"] != "dropped")
+    status = "superseded" if successors else "ambiguous" if siblings else sig["status"]
+    return {"current": not successors and status in {"new", "routed", "in-progress"},
+            "status": status, "successorIds": successors, "siblingIds": sorted(siblings), "signalId": sig["id"],
+            "taskId": sig["fromTask"], "signalStore": Path(store).as_posix()}
+
+
+def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None):
+    """Render a manual development handoff using an existing Orchestra signal."""
+    sender = validate_continuation(agent, sig, parent)
 
     context = "\n".join(
         f"- {field}: {json.dumps(sig[field], ensure_ascii=False)}"
@@ -255,11 +293,15 @@ def main():
                         choices=("codex", "devin", "gptpro", "agy", "grokbot", "clean", "user"))
     parser.add_argument("--continuation", action="store_true",
                         help="render a manual development handoff between Codex and Antigravity")
+    parser.add_argument("--check-current", action="store_true",
+                        help="check whether a stored continuation is current without rendering a new brief")
     parser.add_argument("--outdir", default=DEFAULT_OUTDIR)
     args = parser.parse_args()
 
     try:
         signal_is_id = bool(re.fullmatch(r"[0-9a-f]{12}", args.signal))
+        if args.check_current and not (args.continuation and signal_is_id):
+            raise ValueError("current-check-requires-stored-continuation-id")
         sig = find_signal(args.root, args.store, args.signal,
                           stored_only=args.continuation and signal_is_id)
         if git_memory_only(sig):
@@ -282,6 +324,11 @@ def main():
             if isinstance(parent_id, str) and re.fullmatch(r"[0-9a-f]{12}", parent_id):
                 parent = find_signal(args.root, args.store, parent_id, stored_only=True)
             signal_store = Path(args.store).as_posix()
+            if args.check_current:
+                validate_continuation(args.agent, sig, parent)
+                current = check_current_continuation(args.root, signal_store, sig)
+                print(json.dumps({"schemaVersion": SCHEMA, **current}, ensure_ascii=False))
+                return 0 if current["current"] else 1
             body = render_continuation(args.agent, sig, parent, signal_store=signal_store, root=args.root)
             agent_label = f"{agent_label}_{sig['id']}_CONTINUATION"
         elif args.agent == "agy":

@@ -64,6 +64,13 @@ class TestFleetExecTrace(unittest.TestCase):
         self.assertIn("[REDACTED]", redact_text("api_key=abcdef123456"))
         self.assertEqual(redact_text("nothing secret here"), "nothing secret here")
 
+    def test_redact_text_preserves_an_existing_mask(self):
+        masked = "password=[REDACTED] ERR_01"
+        self.assertEqual(redact_text(masked), masked)
+        self.assertEqual(redact_text("verify(password=[REDACTED])"), "verify(password=[REDACTED])")
+        self.assertEqual(redact_text("password=[REDACTED]leftover ERR_01"), masked)
+        self.assertEqual(redact_text(redact_text("password=example-value ERR_01")), masked)
+
     def test_redact_obj_secret_keys(self):
         obj = {"api_key": "plainvalue", "nested": {"token": "abc"}, "keep": "v"}
         out = redact_obj(obj)

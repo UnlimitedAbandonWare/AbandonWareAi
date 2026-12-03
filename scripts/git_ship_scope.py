@@ -10,7 +10,7 @@ otherwise mutates git state.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -35,10 +35,24 @@ except ImportError:
     import git_staged_guard as staged_guard
 
 SCHEMA = "awx.git-ship-scope.v1"
+LEGACY_REMOVALS_REL = "configs/git-legacy-removals.json"
 MAX_AREA_BULK_DELETIONS = 15
 MAX_TOTAL_BULK_DELETIONS = 30
 READY_STATUSES = {" M", " D", "??"}
 DOMAIN_OTHER = "other"
+_ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|auth|credential|private[_-]?key|dsn|connection[_-]?string)"
+)
+_SAFE_PLACEHOLDER_RE = re.compile(
+    r"(?i)^(?:your[_a-z0-9-]*|replace[_a-z0-9-]*|change[_a-z0-9-]*|dummy[_a-z0-9-]*|"
+    r"example[_a-z0-9-]*|placeholder[_a-z0-9-]*|sample[_a-z0-9-]*|todo[_a-z0-9-]*|"
+    r"none|null|empty|false|true|0+|x{3,}|<[^>\r\n]+>|\$\{[^}\r\n]+\})$"
+)
+_SAFE_LOCAL_URL_RE = re.compile(
+    r"(?i)^(?:https?|ws|wss|redis|bolt|postgres(?:ql)?|mysql|jdbc:[a-z0-9:]+)://"
+    r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?(?:/[^\s@]*)?$"
+)
 
 CORE_DOMAINS = (
     "backend-core",
@@ -137,6 +151,81 @@ def _norm(path: str) -> str:
     return str(path or "").replace("\\", "/")
 
 
+def is_env_template(path: str) -> bool:
+    clean = _norm(path).strip("/")
+    if not clean or not policy.valid_path(clean) or staged_guard.path_rule(clean):
+        return False
+    lower_parts = tuple(p.lower() for p in PurePosixPath(clean).parts)
+    if any(p in {".secrets", ".git", "auth.json", "node_modules"} for p in lower_parts):
+        return False
+    leaf = lower_parts[-1]
+    return leaf in {".env.example", ".env.sample", ".env.template"} or (
+        leaf.startswith(".env.") and leaf.endswith(_ENV_TEMPLATE_SUFFIXES)
+    )
+
+
+def _is_safe_placeholder_value(raw_val: str) -> bool:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    if not val:
+        return True
+    if re.match(r"(?i)^(?:sk-|gsk_|pcsk_|aiza|akia|gh[pousrt]_|github_pat_|xox[baprs]-|vck_|hf_|sbp_|sb_secret_|eyj)", val):
+        return False
+    return bool(_SAFE_PLACEHOLDER_RE.fullmatch(val) or _SAFE_LOCAL_URL_RE.fullmatch(val))
+
+
+def scan_env_template_file(file_path: Path, max_bytes: int = 2 * 1024 * 1024) -> str | None:
+    """Inspect ONLY .env.example/.sample/.template files for real secrets vs placeholders."""
+    try:
+        blob = Path(file_path).read_bytes()
+    except OSError:
+        return "template-unreadable"
+    if len(blob) > max_bytes or b"\0" in blob:
+        return "template-binary-or-oversize"
+    for name, pattern in staged_guard.PATTERNS:
+        for match in re.finditer(pattern, blob):
+            snippet = match.group(0).decode("utf-8", errors="replace")
+            rhs = snippet.split("=", 1)[-1].split(":", 1)[-1].strip()
+            if name in ("private-key", "aws-access-key", "github-token", "slack-token", "provider-key", "supabase-key"):
+                if not _is_safe_placeholder_value(snippet):
+                    return name
+            elif not _is_safe_placeholder_value(rhs):
+                return name
+    for raw_line in blob.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.removeprefix("export ").split("=", 1)
+        val_clean = re.sub(r"\s+#.*$", "", val.strip())
+        if "://" in val_clean and re.search(r"://[^/@\s]+:[^/@\s]+@", val_clean):
+            if not _is_safe_placeholder_value(val_clean):
+                return "url-credentials"
+        if _CREDENTIAL_KEY_RE.search(key.strip()) and not _is_safe_placeholder_value(val_clean):
+            if len(val_clean.strip("'\"")) >= 8:
+                return "sensitive-assignment"
+    return None
+
+
+def load_verified_legacy_removals(root: Path) -> dict[str, dict]:
+    target = Path(root) / LEGACY_REMOVALS_REL
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    entries = doc.get("entries", []) if isinstance(doc, dict) else []
+    out: dict[str, dict] = {}
+    for item in entries:
+        if not isinstance(item, dict) or item.get("verifiedZeroCallers") is not True:
+            continue
+        rel = _norm(item.get("path", "")).strip("/")
+        oid = str(item.get("preimageBlobOid") or "").strip().lower()
+        if (rel and re.fullmatch(r"[0-9a-f]{40}", oid)
+                and str(item.get("reason", "")).strip() and str(item.get("replacement", "")).strip()):
+            out[rel] = {**item, "preimageBlobOid": oid}
+    return out
+
+
 def classify_domain(path):
     """Classify a repository-relative path into one of eight core domains.
 
@@ -151,6 +240,12 @@ def classify_domain(path):
     parts = pure.parts
     leaf = parts[-1] if parts else ""
     suffix = pure.suffix
+
+    if is_env_template(p):
+        return "build-config"
+
+    if p.startswith("rule-breaker/runs/") or p == "rule-breaker/runs":
+        return DOMAIN_OTHER
 
     if (p.startswith(("src/test/", "tests/"))
             or leaf.startswith("test_")
@@ -175,15 +270,18 @@ def classify_domain(path):
     if p.startswith(("main/java/", "main/resources/")):
         return "backend-core"
 
-    if p.startswith(("docs/", ".agents/skills/", "agent-prompts/")) or leaf in {
-            "agents.md", "agents.override.md"}:
+    if (p.startswith(("docs/", ".agents/skills/", "agent-prompts/", "rule-breaker/docs/"))
+            or p == "rule-breaker/readme.md"
+            or leaf in {"agents.md", "agents.override.md"}):
         return "docs-skills"
 
-    if (p.startswith(("scripts/", "tools/"))
+    if (p.startswith(("scripts/", "tools/", "rule-breaker/src/", "rule-breaker/ops/"))
+            or (p.startswith("rule-breaker/") and suffix in {".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1"})
             or ("/" not in p and suffix in {".bat", ".ps1", ".cmd", ".sh"})):
         return "scripts-ops"
 
-    if (p.startswith(("gradle/", "configs/", ".githooks/"))
+    if (p.startswith(("gradle/", "configs/", ".githooks/", "rule-breaker/profiles/", "rule-breaker/personas/"))
+            or (p.startswith("rule-breaker/") and leaf in {"package.json", "package-lock.json", "tsconfig.json"})
             or leaf in {"build.gradle", "build.gradle.kts", "settings.gradle",
                         "settings.gradle.kts", "gradle.properties", "gradle.lockfile",
                         ".gitignore", ".gitattributes"}
@@ -225,6 +323,8 @@ def _overlaps(path: str, scopes: set[str]) -> bool:
 
 
 def _secretish(path: str, guard_rule: str | None) -> bool:
+    if is_env_template(path) and guard_rule is None:
+        return False
     leaf = PurePosixPath(path.lower()).name
     if guard_rule in {"credential-path", "credential-or-database-path", "private-profile"}:
         return True
@@ -234,7 +334,8 @@ def _secretish(path: str, guard_rule: str | None) -> bool:
 
 def _apply_static_exclusions(row: dict, root: Path, max_bytes: int) -> None:
     path = row["path"]
-    policy_class = policy.classify_path(path)
+    env_tpl = is_env_template(path)
+    policy_class = "env_template" if env_tpl else policy.classify_path(path)
     guard_rule = staged_guard.path_rule(path)
     row["policyClass"] = policy_class
     row["guardRule"] = guard_rule
@@ -242,8 +343,11 @@ def _apply_static_exclusions(row: dict, root: Path, max_bytes: int) -> None:
 
     reason = None
     detail = ""
+    lower_path = path.lower().strip("/")
     if not policy.valid_path(path):
         reason, detail = "invalid-path", "invalid-index-path"
+    elif lower_path == "rule-breaker/runs" or lower_path.startswith("rule-breaker/runs/"):
+        reason, detail = "runtime-path", "rule-breaker-runs"
     elif guard_rule:
         if guard_rule == "runtime-data-path":
             reason = "runtime-path"
@@ -282,7 +386,7 @@ def _apply_static_exclusions(row: dict, root: Path, max_bytes: int) -> None:
             if size is not None and size > max_bytes:
                 reason, detail = "oversize-blob", f"size>{max_bytes}"
 
-    if reason is None and not policy.selectable(path, explicit=True):
+    if reason is None and not env_tpl and not policy.selectable(path, explicit=True):
         reason, detail = "protected-or-nonselectable", "selectable-policy"
 
     if reason is not None:
@@ -331,11 +435,14 @@ def _core_leak_candidate(path: str) -> bool:
 
 _IGNORED_EXPAND_SKIP_PREFIXES = (
     "var/", "data/", "build/", "app/build/", "app/bin/", ".gradle/",
-    "node_modules/", "logs/", "run/", "scratch/", ".archive/", ".ruff_cache/",
+    "node_modules/", "logs/", "run/", "rule-breaker/runs/", "scratch/", ".archive/", ".ruff_cache/",
     ".pytest_cache/", "__pycache__/", ".codex", ".secrets/", ".env",
     "__patch_drop__/", "usersnninnappdatalocaltemp", ".playwright-cli/",
     ".venv/", "venv/", "target/", "dist/", "out/",
 )
+_IGNORED_EXPAND_BATCH_SIZE = 80
+# Leave room below the Windows command-line limit for the executable, root and flags.
+_IGNORED_EXPAND_ARG_UNITS = 16_000
 
 
 def _should_expand_ignored_dir(rel_dir: str) -> bool:
@@ -347,6 +454,23 @@ def _should_expand_ignored_dir(rel_dir: str) -> bool:
         return False
     return any(policy.selectable(f"{clean}/{probe}", explicit=True)
                for probe in ("probe.py", "probe.md", "ProbeTest.java"))
+
+
+def _ignored_dir_batches(dirs):
+    batch = []
+    batch_units = 0
+    for directory in dirs:
+        quoted = subprocess.list2cmdline([directory])
+        arg_units = len(quoted.encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+        if batch and (len(batch) == _IGNORED_EXPAND_BATCH_SIZE
+                      or batch_units + arg_units > _IGNORED_EXPAND_ARG_UNITS):
+            yield batch
+            batch = []
+            batch_units = 0
+        batch.append(directory)
+        batch_units += arg_units
+    if batch:
+        yield batch
 
 
 def check_ignored_core_leaks(g, root):
@@ -371,11 +495,11 @@ def check_ignored_core_leaks(g, root):
 
     raw_items = [p for p in untracked.stdout.split("\0") if p]
     untracked_paths = [p for p in raw_items if not p.endswith("/")]
-    expand_dirs = sorted(p.rstrip("/") for p in raw_items if p.endswith("/") and _should_expand_ignored_dir(p))
-    if expand_dirs:
+    expand_dirs = sorted(p for p in raw_items if p.endswith("/") and _should_expand_ignored_dir(p))
+    for batch in _ignored_dir_batches(expand_dirs):
         expanded = _run_git(
             g, root,
-            ["ls-files", "-o", "-i", "--exclude-standard", "-z", "--", *[d + "/" for d in expand_dirs]],
+            ["ls-files", "-o", "-i", "--exclude-standard", "-z", "--", *batch],
         )
         if expanded.returncode:
             return {"ok": None, "schema": SCHEMA, "reason": "ignored-scan-failed",
@@ -402,13 +526,60 @@ def check_ignored_core_leaks(g, root):
     }
 
 
-def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0):
+def hold_dependent_paths(ready: dict[str, dict], held: dict[str, str], dependency_groups) -> None:
+    """Move ready paths linked to any hold into held, preserving existing reasons.
+
+    Both maps use normalized repository paths. Only paths present in either map
+    participate. Each group and its memberships are visited at most once per pass.
+    """
+    for path in held:
+        ready.pop(path, None)
+    if not ready or not held:
+        return
+
+    groups = []
+    groups_by_path = defaultdict(list)
+    for group in dependency_groups or ():
+        members = {path for path in _normalized_paths(group) if path in ready or path in held}
+        if len(members) < 2:
+            continue
+        group_index = len(groups)
+        groups.append(members)
+        for path in members:
+            groups_by_path[path].append(group_index)
+
+    pending = list(held)
+    visited_groups = set()
+    while pending:
+        for group_index in groups_by_path.get(pending.pop(), ()):
+            if group_index in visited_groups:
+                continue
+            visited_groups.add(group_index)
+            for path in groups[group_index]:
+                if path in ready:
+                    del ready[path]
+                    held[path] = "dependency-group-held"
+                    pending.append(path)
+
+
+def _hold_dependency_groups(rows, groups):
+    ready = {row["path"]: row for row in rows if row["action"] == "ready"}
+    held = {row["path"]: row["reason"] for row in rows if row["action"] != "ready"}
+    hold_dependent_paths(ready, held, groups)
+    for row in rows:
+        if row["action"] == "ready" and row["path"] in held:
+            row.update(action="deferred", reason=held[row["path"]])
+
+
+def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0, *,
+                         dependency_groups=None):
     """Collect full-repo porcelain and classify every row without mutation.
 
     lease_paths and coord_paths are treated as do-not-touch overlap scopes.  A
     row becomes ready only when it is an unstaged modification/deletion or an
     untracked file, passes path/junk/size/ownership gates, belongs to one of
     the eight core domains, and is not part of an active bulk deletion wave.
+    Changed members of a dependency group are deferred together if any member is held.
     """
     root = Path(root)
     try:
@@ -450,6 +621,28 @@ def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0
         elif row["status"] not in READY_STATUSES:
             row.update(action="deferred", reason="staged-or-unmerged")
 
+    verified_removals = load_verified_legacy_removals(root)
+    deleted_paths = {row["path"] for row in rows if row["deleted"]}
+    removal_groups = []
+    for row in rows:
+        spec = verified_removals.get(row["path"])
+        if row["deleted"] and spec:
+            replacement = _norm(spec["replacement"])
+            removal_groups.append((row["path"], replacement))
+            if row["action"] is not None:
+                continue
+            if replacement in deleted_paths:
+                row.update(action="deferred", reason="legacy-replacement-deleted")
+                continue
+            expected_oid = spec["preimageBlobOid"]
+            head_oid_proc = _run_git(g, root, ["rev-parse", "--verify", "--quiet", f"HEAD:{row['path']}"])
+            actual_oid = head_oid_proc.stdout.strip().lower() if head_oid_proc.returncode == 0 else ""
+            if actual_oid != expected_oid:
+                row.update(action="deferred", reason="legacy-removal-preimage-mismatch")
+                continue
+            if row["domain"] != DOMAIN_OTHER:
+                row.update(action="ready", reason="verified-legacy-removal", detail=str(spec["replacement"]))
+
     bulk = _bulk_delete_state(rows)
     if bulk["active"]:
         bulk_paths = set(bulk["candidatePaths"])
@@ -466,6 +659,8 @@ def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0
             row.update(action="deferred", reason="non-core-review")
         else:
             row.update(action="ready", reason="core-change")
+
+    _hold_dependency_groups(rows, [*(dependency_groups or ()), *removal_groups])
 
     ready = [row for row in rows if row["action"] == "ready"]
     deferred = [row for row in rows if row["action"] == "deferred"]

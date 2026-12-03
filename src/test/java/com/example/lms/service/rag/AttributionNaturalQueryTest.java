@@ -1,9 +1,16 @@
 package com.example.lms.service.rag;
 
+import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.guard.GuardProfileProps;
 import com.example.lms.orchestration.OrchestrationSignals;
+import com.example.lms.plan.PlanHintApplier;
 import com.example.lms.rag.model.QueryDomain;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.ChatService;
+import com.example.lms.service.ChatWorkflow;
+import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.service.chat.ChatRunRegistry;
 import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
@@ -17,6 +24,7 @@ import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.Method;
@@ -28,6 +36,8 @@ import java.util.function.BiFunction;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class AttributionNaturalQueryTest {
     private RagEvidenceAttributionService service;
@@ -40,6 +50,7 @@ class AttributionNaturalQueryTest {
     @AfterEach
     void clearGuard() {
         GuardContextHolder.clear();
+        TraceStore.clear();
     }
 
     private static RagEvidenceAttributionService serviceWithThreshold(double threshold) {
@@ -71,6 +82,36 @@ class AttributionNaturalQueryTest {
         assertTrue(result.evidence().stream().anyMatch(item -> "WEB".equals(item.kind())));
         assertTrue(result.evidence().stream().anyMatch(item -> "VECTOR".equals(item.kind())));
         assertTrue(result.evidence().stream().anyMatch(item -> "LOCAL_DOC".equals(item.kind())));
+    }
+
+    @Test
+    void recentKoreanFeatureQueryKeepsExactEnglishPublisherReleaseNotes() {
+        String question = "언리얼 엔진에서 우선순위별로 꽤 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        String announcement = "https://www.unrealengine.com/news/unreal-engine-5-8-is-now-available";
+        String documentation = "https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-8-release-notes";
+        String wrongVersion = documentation.replace("5-8-release-notes", "5-7-release-notes");
+        String mirror = documentation.replace("dev.epicgames.com", "dev.epicgames.example.org");
+        String passage = "Title: Unreal Engine 5.8 Release Notes\n\n"
+                + "Iris is production-ready and uses a replication system for networked games.";
+        Content old = webDoc(announcement, "언리얼 엔진 5.8은 최근 나온 월드 빌딩과 식생 제작 기능을 제공합니다.");
+        TraceStore.put("rag.dynamic.route", "dynamic");
+
+        var result = serviceWithThreshold(0.20).promoteForPromptDetailed(question,
+                List.of(old, webDoc(mirror, passage), webDoc(wrongVersion, passage), webDoc(documentation, passage)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+
+        assertEquals(List.of("W1", "W4"), result.evidence().stream().map(RagEvidenceMetadata::marker).toList());
+        assertEquals(List.of(announcement, documentation),
+                result.evidence().stream().map(RagEvidenceMetadata::source).toList());
+        assertFalse(com.example.lms.service.rag.auth.DomainProfileLoader.matchesLocalizedReleaseDocumentation(
+                "다른 엔진의 최근 기능을 알려 주세요", documentation, passage));
+
+        String pinnedVersion = "언리얼 엔진 5.6에서 최근 나온 기능 중 무엇을 먼저 추천하나요?";
+        var pinned = serviceWithThreshold(0.20).promoteForPromptDetailed(pinnedVersion,
+                List.of(webDoc(announcement.replace("5-8", "5-6"), "언리얼 엔진 5.6에서 최근 나온 기능과 추천 기준입니다."),
+                        webDoc(documentation, passage)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertFalse(pinned.evidence().stream().anyMatch(item -> documentation.equals(item.source())));
     }
 
     @Test
@@ -173,6 +214,38 @@ class AttributionNaturalQueryTest {
     }
 
     @Test
+    void rejectedAliasesCannotAdmitAnUnrelatedLocatorUsingCoverageFromOtherDocuments() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        var gate = serviceWithThreshold(0.55);
+        var web = List.of(webDoc("https://example.org/spec", "젯슨 오린 공식 명세."),
+                webDoc("https://example.net/related", "젯슨 오린 제품 설명."),
+                webDoc("https://example.edu/unrelated", "Jetson monitors the municipal weather dashboard."));
+        var baseline = gate.promoteForPromptDetailed("젯슨 젯슨 오린", web, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        var rejected = gate.promoteForPromptDetailed("젯슨(Jetson) 젯슨(Orin) 오린", web, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+
+        assertEquals(2, baseline.evidence().size());
+        assertEquals(baseline.evidence(), rejected.evidence());
+    }
+
+    @Test
+    void rejectedAliasesCannotRemoveTheRequestedOfficialSourceFilter() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        String statement = "업체 official source confirms the release.";
+        var result = service.promoteForPromptDetailed("업체(OpenAI) 업체(Anthropic) official source",
+                List.of(webDoc("https://developers.openai.com/api/docs/models", statement),
+                        webDoc("https://example.net/first", statement),
+                        webDoc("https://example.org/second", statement)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+
+        assertEquals(List.of(), result.evidence());
+        assertEquals(1, TraceStore.get("rag.evidence.promotion.namedOfficialFilteredCount"));
+    }
+
+    @Test
     void koreanCoverageFromAnUnboundPassageCannotPromoteUnrelatedLocators() {
         requireTwoSources();
         var result = serviceWithThreshold(0.55).promoteForPromptDetailed("젯슨(Jetson) 오린(Orin)", List.of(
@@ -240,6 +313,101 @@ class AttributionNaturalQueryTest {
                 QueryDomain.STUDY, false, true);
         assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, held.reason());
         assertEquals(List.of(), held.evidence());
+    }
+
+    @Test
+    void ownedSingleAttachmentDistinguishesPlanDefaultsFromRequiredCitationMinimum() {
+        String question = "Experimental calibration procedure";
+        String sourceId = "attachment:00000000-0000-0000-0000-000000000001";
+        var local = List.of(Document.from("Experimental calibration procedure calls for a reference sample.",
+                Metadata.from(Map.of("source", "attachment", "sourceId", sourceId,
+                        "sourceRevision", 1L, "displayName", "calibration.txt",
+                        "documentRole", "reference", "locator", "line 1"))));
+        var applier = new PlanHintApplier(new DefaultResourceLoader());
+        var safePlan = applier.load("safe");
+        var guard = GuardContext.defaultContext();
+        applier.applyToGuardContext(safePlan, guard);
+        var secondPassage = Document.from("The experimental calibration procedure records the reference result.",
+                Metadata.from(Map.of("source", "attachment", "sourceId", sourceId,
+                        "sourceRevision", 1L, "displayName", "calibration.txt",
+                        "documentRole", "reference", "locator", "line 4")));
+        assertEquals(2, guard.getMinCitations());
+        GuardContextHolder.set(guard.copy());
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", true);
+
+        var allowed = service.promoteForPromptDetailed(question, List.of(), List.of(), local,
+                QueryDomain.STUDY, false, true);
+        assertEquals(1, allowed.evidence().size());
+        assertEquals(sourceId, allowed.evidence().get(0).attachment().sourceId());
+
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", false);
+        var explicitPlan = service.promoteForPromptDetailed(question, List.of(), List.of(), local,
+                QueryDomain.STUDY, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, explicitPlan.reason());
+
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", true);
+        guard.setMinCitations(2);
+        applier.applyToGuardContext(safePlan, guard);
+        GuardContextHolder.set(guard.copy());
+        var required = service.promoteForPromptDetailed(question, List.of(), List.of(), local,
+                QueryDomain.STUDY, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, required.reason());
+
+        var passages = List.of(local.get(0), secondPassage);
+        var distinctCitations = service.promoteForPromptDetailed(question, List.of(), List.of(), passages,
+                QueryDomain.STUDY, false, true);
+        assertEquals(2, distinctCitations.evidence().size());
+
+        // Coverage receives the narrowed lookup. Corroboration applies to the whole request.
+        for (String fullQuestion : List.of("Compare at least 2 reputable sources.", "두 개의 독립 출처로 확인해 줘.")) {
+            guard.setUserQuery(fullQuestion);
+            GuardContextHolder.set(guard.copy());
+            var notCorroborated = service.promoteForPromptDetailed(question, List.of(), List.of(), passages,
+                    QueryDomain.STUDY, false, true);
+            assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED,
+                    notCorroborated.reason());
+        }
+    }
+
+    @Test
+    void rawStrictRequestKeepsSafeCitationMinimumWithS1AndDoesNotLeakToAnotherRun() {
+        String question = "Experimental calibration procedure";
+        String sourceId = "attachment:00000000-0000-0000-0000-000000000001";
+        var local = List.of(Document.from("Experimental calibration procedure calls for a reference sample.",
+                Metadata.from(Map.of("source", "attachment", "sourceId", sourceId, "sourceRevision", 1L,
+                        "displayName", "calibration.txt", "documentRole", "reference", "locator", "line 1"))));
+        var guard = GuardContext.defaultContext();
+        guard.setMode("S1");
+        guard.setHeaderMode("S1");
+        var applier = new PlanHintApplier(new DefaultResourceLoader());
+        applier.applyToGuardContext(applier.load("safe"), guard);
+        GuardContextHolder.set(guard);
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", true);
+
+        var workflow = mock(ChatWorkflow.class);
+        var chat = new ChatService(workflow);
+        var runs = new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs, "replayCapacity", 16);
+        try {
+            for (boolean strict : List.of(true, false)) {
+                var request = ChatRequestDto.builder().mode(strict ? "STRICT" : null).build();
+                var result = new java.util.concurrent.atomic.AtomicReference<RagEvidenceAttributionService.PromotionResult>();
+                when(workflow.continueChat(request, null)).thenAnswer(call -> {
+                    result.set(service.promoteForPromptDetailed(question, List.of(), List.of(), local,
+                            QueryDomain.STUDY, false, true));
+                    return null;
+                });
+                try (var ignored = ChatRunExecutionContext.bind(runs.beginOrJoin(strict ? 31L : 32L).context())) {
+                    chat.continueChat(request, null);
+                }
+                assertEquals("S1", guard.getHeaderMode());
+                assertEquals(strict ? 0 : 1, result.get().evidence().size());
+                if (strict) assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED,
+                        result.get().reason());
+            }
+        } finally {
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
     }
 
     private static void requireTwoSources() {

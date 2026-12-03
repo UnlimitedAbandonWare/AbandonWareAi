@@ -1,6 +1,10 @@
 {
   "schema": "post-boot-hubs-owner/v1",
   "version": "2026-11-27",
+  "accountProtection": {
+    "excluded": ["Antigravity"],
+    "comment": "Antigravity IDE and CLI are started only by the user in the official app. Keep them out of hubs, scheduled-task recovery, and health probes. This owner never accesses or reuses Antigravity OAuth state."
+  },
   "projectRoot": "C:\\AbandonWare\\demo-1\\demo-1\\src",
   "owner": {
     "script": "scripts\\post_boot_hubs_ctl.ps1",
@@ -47,6 +51,7 @@
       "name": "MemHub",
       "taskName": "MemHub",
       "dependsOn": [],
+      "readinessProbeHint": "Require HTTP 200 from the configured loopback /health endpoint.",
       "health": {
         "kind": "http",
         "url": "http://127.0.0.1:18790/health",
@@ -77,6 +82,7 @@
       "name": "MemHubWaveRunner",
       "taskName": "MemHubWaveRunner",
       "dependsOn": ["MemHub"],
+      "readinessProbeHint": "Require healthy MemHub before starting the wave runner. Match the configured wave-runner PowerShell process to verify the runner is present.",
       "health": {
         "kind": "process",
         "processName": "powershell.exe",
@@ -106,6 +112,7 @@
       "name": "GrokBot-RationaleHub",
       "taskName": "GrokBot-RationaleHub",
       "dependsOn": [],
+      "readinessProbeHint": "Require HTTP 200 from the configured loopback /healthz endpoint. This hub has no dependency on MemHub.",
       "health": {
         "kind": "http",
         "url": "http://127.0.0.1:18310/healthz",

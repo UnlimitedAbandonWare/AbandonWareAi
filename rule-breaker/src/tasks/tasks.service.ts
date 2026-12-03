@@ -7,7 +7,7 @@ import { RbConfigService } from '../config/rb-config.service';
 import { SecretGateService } from '../policy/secret-gate.service';
 
 /**
- * FIFO task queue. Concurrency 1 by default (RB_CONCURRENCY) so the 3090/3060 never get parallel loads (num_parallel=1).
+ * FIFO task queue. Concurrency 1 by default (RB_CONCURRENCY). OllamaProvider serializes per-GPU inference.
  * Bounds (factory defaults, env-tunable): RB_QUEUE_MAX=16 pending entries -> queue_full; RB_QUEUE_WAIT_MS=600000 queued
  * wait cap -> queue_wait_timeout. nested=true runs get a dedicated 1-slot lane; overflow -> nested_wait_deadlock.
  */
@@ -68,7 +68,14 @@ export class TasksService implements OnModuleInit {
     return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => fs.statSync(`${dir}/${f}`).mtimeMs + '|' + f).sort().reverse().slice(0, limit)
       .map((s) => { const r: RunRecord = JSON.parse(fs.readFileSync(`${dir}/${s.split('|')[1]}`, 'utf8')); return { runId: r.runId, status: r.status, error: r.error, source: r.task.source, goal: this.gate.redact(r.task.goal || '').text.slice(0, 120), iterations: r.iterations.length, startedAt: r.startedAt, finishedAt: r.finishedAt }; });
   }
-  stats() { return { queued: this.queue.filter((r) => r.status === 'queued').length, active: this.active, concurrency: this.concurrency, queueMax: this.queueMax }; }
+  stats() {
+    const queued = this.queue.filter((r) => r.status === 'queued');
+    return {
+      queued: queued.length, active: this.active, concurrency: this.concurrency, queueMax: this.queueMax,
+      nestedActive: this.nestedActive, nestedQueued: queued.filter((r) => this.nestedIds.has(r.runId)).length,
+      gpuSerialized: true,
+    };
+  }
 
   /** ARCH-12: re-queue disk 'queued' records; mark 'running' as interrupted (their process died with the last boot). */
   recover(): void {
@@ -102,6 +109,7 @@ export class TasksService implements OnModuleInit {
     if (err && !r.error) { r.status = 'error'; r.error = err; }
     r.finishedAt = r.finishedAt || new Date().toISOString();
     this.queue = this.queue.filter((x) => x.runId !== r.runId);
+    this.nestedIds.delete(r.runId);
     this.persistSafe(r);
     (this.waiters.get(r.runId) || []).forEach((w) => w(r)); this.waiters.delete(r.runId);
   }
@@ -114,11 +122,13 @@ export class TasksService implements OnModuleInit {
   private drive(r: RunRecord, lane: 'main' | 'nested'): void {
     // Reserve synchronously: the pump may fill another slot before execute() starts.
     r.status = 'running';
-    const dec = () => { if (lane === 'main') { this.active--; this.pump(); } else { this.nestedActive--; this.pumpNested(); } };
+    const settle = (done: RunRecord, err?: string) => {
+      if (lane === 'main') this.active--; else this.nestedActive--;
+      this.finish(done, err);
+      if (lane === 'main') this.pump(); else this.pumpNested();
+    };
     Promise.resolve().then(() => this.loop.execute(r))
-      .then((done) => this.finish(done))
-      .catch(() => this.finish(r, 'execute_rejected'))
-      .finally(dec);
+      .then((done) => settle(done), () => settle(r, 'execute_rejected'));
   }
   private pump(): void {
     this.sweepExpired();

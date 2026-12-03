@@ -14,6 +14,7 @@ final class SonioxNodeTransport implements ConversateAsrBridge.Transport,WebSock
     private final Consumer<JsonNode> events;
     private final Consumer<String> failure;
     private final AtomicBoolean closed=new AtomicBoolean();
+    private final AtomicBoolean closing=new AtomicBoolean();
     private final CompletableFuture<Void> ready=new CompletableFuture<>();
     private final CompletableFuture<Void> finished=new CompletableFuture<>();
     private final StringBuilder message=new StringBuilder();
@@ -51,7 +52,12 @@ final class SonioxNodeTransport implements ConversateAsrBridge.Transport,WebSock
                 else if(type.equals("error"))fail(safeFailure(event.path("reason").asText()));
                 else if(type.equals("finished")){
                     if(!finishing)fail("ASR_STREAM_ENDED");
-                    else {closed.set(true);finished.complete(null);ws.sendClose(1000,"finished");}
+                    else if(closing.compareAndSet(false,true)){
+                        ws.sendClose(1000,"finished").whenComplete((v,e)->{
+                            if(e!=null)fail();
+                            else if(closed.compareAndSet(false,true))finished.complete(null);
+                        });
+                    }
                 }
                 else if(type.equals("ack")||type.equals("transcript")||type.equals("progress")){if(published){
                     if(type.equals("transcript")&&event instanceof com.fasterxml.jackson.databind.node.ObjectNode object){String id=object.path("utteranceId").asText();if(!id.matches("sx-[0-9]{1,10}"))throw new IOException();object.put("utteranceId",captureId+id.substring(2));}
@@ -59,9 +65,9 @@ final class SonioxNodeTransport implements ConversateAsrBridge.Transport,WebSock
                 else fail();
             }
         }catch(Exception invalid){fail();}
-        if(!closed.get())ws.request(1);return null;
+        if(!closed.get()&&!closing.get())ws.request(1);return null;
     }
-    @Override public CompletionStage<?> onClose(WebSocket ws,int status,String reason){fail();return null;}
+    @Override public CompletionStage<?> onClose(WebSocket ws,int status,String reason){if(!(closing.get()&&status==1000))fail();return null;}
     @Override public void onError(WebSocket ws,Throwable error){fail();}
     private static String safeFailure(String reason){return java.util.Set.of("ASR_AUTH_FAILED","ASR_QUOTA_EXCEEDED","ASR_RATE_LIMITED","ASR_AUDIO_FORMAT_INVALID","ASR_PROVIDER_FAILED","ASR_PROVIDER_DISCONNECTED","ASR_CONNECT_TIMEOUT","ASR_CAPTURE_LIMIT","ASR_PROTOCOL_FAILED","ASR_TRANSCRIPT_LIMIT","ASR_BACKPRESSURE","ASR_FINISH_TIMEOUT","ASR_STREAM_ENDED").contains(reason)?reason:"ASR_PROVIDER_FAILED";}
     private void fail(){fail("ASR_SIDECAR_FAILED");}

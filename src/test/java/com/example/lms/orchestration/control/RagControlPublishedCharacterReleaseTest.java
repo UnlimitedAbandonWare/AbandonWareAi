@@ -137,6 +137,27 @@ class RagControlPublishedCharacterReleaseTest {
     }
 
     @Test
+    void recoveredFeatureGuidanceRequiresServerProofAndTheSameEvidenceFreeBody() {
+        var boundary = enforcingBoundary();
+        captureProvisional("rejected", false, false, true);
+        TraceStore.put("finalAnswer.originalReleaseReason", "verification_rejected");
+        assertTrue(boundary.projectResult(PROVISIONAL_BODY, true).held());
+
+        TraceStore.putInternal("finalAnswer.recoveredFeatureGuidance", true);
+        assertFalse(TraceStore.getAll().containsKey("finalAnswer.recoveredFeatureGuidance"));
+        var projection = boundary.projectResult(PROVISIONAL_BODY, true);
+        assertFalse(projection.held());
+        assertEquals(PROVISIONAL_BODY, projection.visibleAnswer());
+        assertEquals(PROVISIONAL_REASON, projection.plan().reasonCode());
+        assertTrue(boundary.projectResult(PROVISIONAL_BODY + " 변경된 본문", true).held());
+
+        captureProvisional("rejected", false, false, true, 1);
+        assertTrue(boundary.projectResult(PROVISIONAL_BODY, true).held());
+        captureProvisional("rejected", true, false, true);
+        assertTrue(boundary.projectResult(PROVISIONAL_BODY, true).held());
+    }
+
+    @Test
     void provisionalAnswerRequiresAnUnverifiedReleaseTupleAndAnUnacceptedVerdict() {
         var boundary = enforcingBoundary();
         for (String status : List.of("rejected", "inconsistent", "not_run", "pass", "corrected")) {
@@ -207,7 +228,7 @@ class RagControlPublishedCharacterReleaseTest {
         TraceStore.put("finalAnswer.releaseAllowed", true);
         TraceStore.put("finalAnswer.releaseReason", PROVISIONAL_REASON);
         TraceStore.put("finalAnswer.memorySaveAllowed", false);
-        boolean known = "partial".equals(status) || "insufficient".equals(status);
+        boolean known = "partial".equals(status) || "insufficient".equals(status) || "rejected".equals(status);
         var input = new RagControlRuntimeAdapter.RuntimeInput(
                 true, citableCount, citableCount, false, known, accepted, hardGuard, true, verificationRequired);
         RagControlRuntimeAdapter.capturePresentationInput(input.withNonModelRelease(PROVISIONAL_REASON, PROVISIONAL_BODY));

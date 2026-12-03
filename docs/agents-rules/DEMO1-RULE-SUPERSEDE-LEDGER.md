@@ -15,8 +15,8 @@
 | Codex dispatch 모델 기본값 | gpt-5.6-sol(npm codex 0.144.1 제약, 10/11 09:57~) / MAX-WINDOW 중에만 gpt-6.1-sol 후 19:25 자동 복귀 | **영구 gpt-6.1-sol** [SUPERSEDED 2026-11-19: gpt-6.1-sol 고정 와전 교정 → 영구 gpt-6.2-sol 승격 확정] |
 | Codex 주력 고성능/검수 모델 (2026-11-19) | 과거 와전된 gpt-6.1-sol 고정 (AGENTS.md, ROLE-OPT 등) | **영구 gpt-6.2-sol (SOL 6.2)** + 번들 codex.exe. Astra=`-Model gpt-6-astra` 명시. 6.1 쓸만한 모든 곳의 6.1 고정 하향을 6.2로 전면 승격 및 정합 (사용자 2026-11-19 지시) |
 | Kestra 오케스트레이터 | Kestra 도입 검토 / 설치 및 외부 워크플로 플랫폼 연동 | **완전 기각(REJECTED)**: demo-1 자체 경량 도구(scripts/bat_run_ledger.py, agent_scope_lease.py, work_journal.py) 우선 유지. 에이전트의 Kestra 설치·평가·기동 금지 (사용자 2026-10-24 10:11 KST) |
-| Devin 동시 실행 (재갱신) | 최대 6, 상한 16 (위 줄, 사용자 2026-10-18 15:27) | **상한 20** (`grokbot-tools\devin-dispatch\dispatch.config.json` maxConcurrent=20, devincap-1025 2026-10-25 17:37 KST), 사용자 목표 약 10 standing (사용자 2026-10-31 10:32, AGENTS.md DOT-MEMORY-PACK; 되돌리기 = 이 행 제거) [SUPERSEDED 2026-11-16/18 → 동시 최대 999 무제한; 아래 최종 줄] |
-| Devin 동시 실행 (최종) | 상한 20 (위 줄, devincap-1025) | **동시 최대 999 무제한** (`grokbot-tools\devin-dispatch\dispatch.config.json` maxConcurrent=999·maxStartsPerTick=999·perOwnerMax=999; 실질 게이트: 신규 런당 여유 RAM ≥4GB + 쿨다운; 사용자 2026-11-16 pt1u/14:47 t4s4 + 2026-11-18 지시 확정; AGENTS.md LIVESYNC-20261116·DOT-MEMORY-PACK) |
+| Devin 동시 실행 (재갱신) | 최대 6, 상한 16 (위 줄, 사용자 2026-10-18 15:27) | **상한 20** (`grokbot-tools\devin-dispatch\dispatch.config.json` maxConcurrent=20, devincap-1025 2026-10-25 17:37 KST), 사용자 목표 약 10 standing (사용자 2026-10-31 10:32, AGENTS.md DOT-MEMORY-PACK; 되돌리기 = 이 행 제거) [SUPERSEDED 2026-11-16/18 → 동시 최대 999 당시 기록; 현행은 2026-12-03 절] |
+| Devin 동시 실행 (2026-11-16/18, [HISTORICAL]) | 상한 20 (위 줄, devincap-1025) | **동시 최대 999 무제한** (`grokbot-tools\devin-dispatch\dispatch.config.json` maxConcurrent=999·maxStartsPerTick=999·perOwnerMax=999; 실질 게이트: 신규 런당 여유 RAM ≥4GB + 쿨다운; 사용자 2026-11-16 pt1u/14:47 t4s4 + 2026-11-18 지시 확정; AGENTS.md LIVESYNC-20261116·DOT-MEMORY-PACK) |
 | Devin 큐 구성 | 준비 큐 2개 (`DEMO1-ROLE-OPT-20261018.md` R2·§8, AGENTS.md ROLE-OPT 포인터) | **단일 관리형 대기열** = `devin_dispatch.ps1` 관리형 대기열 하나, 같은 요청은 한 번만 등록 (2026-11-16 운영 전환, 2026-11-18 사용자 지시 확정; AGENTS.md LIVESYNC-20261116·DEMO1-ROLE-OPT 블록) |
 | Devin 하위 모델 및 과금 방어 (2026-11-27) | `swe-2-max` 기본 호출 (`swe-2-flash-max` 1차 분할), 2026-11-30 창 기준 | **전 활성 경로 `swe-2-1-max` (`reasoningEffort=max`, 20기 병렬)** 전환(2026-12-09 17:00 KST 무료 프로모션, `swe21_policy.py` 검증). 기존 `swe-2-max`/`swe-2-flash-max` 스위치백 구조 보존, `*-lightning`·`--cloud`·유료 자동 폴백 차단, 만료 24시간 전 알림 및 만료 시 공식 정책 재확인 (`https://docs.devin.ai/desktop/models`). |
 
@@ -40,7 +40,7 @@
 - "18180 무단 재기동 금지" (DEMO1-VERIFY-TIER-20261018.md line 3), "main18180 noRestart / watcher restart forbidden" (docs/grokbot-handoff/STATE.md, data/agent-queue/devin.md old items), DEVIN-ONE-TURN-CYCLE item 6 (restart window only, 1/turn), DOT-GROKBOT-PORT R1 gates -> SUPERSEDED by DEMO1-AWAY-MODE-LOW-GUARDRAIL.md. These stale lines blocked recovery on 10/23 21:22 (origin of the exact deny NOT_VERIFIED).
 - DEMO1-DOT-CONTROL-TOWER.md (10/5: dot only writes PASTE briefs, no auto planning/monitoring) -> SUPERSEDED by role split 10/18 + 10/22 (dot = judge/heavy source fixes, Devin = executor, Grok = orchestrator).
 - AWAY-MODE HOLD line "No RemoteSigned/Bypass default baked into BATs (pending)" -> SUPERSEDED: process-scope -ExecutionPolicy Bypass approved by user 10/22. Permanent policy change and admin escalation stay forbidden.
-- Devin concurrency 6 (row above) -> 4 (user 10/22) -> 20 (dispatch.config.json devincap-1025 2026-10-25 17:37 KST, user pt91u; ~10 standing user 10/31 10:32, AGENTS.md DOT-MEMORY-PACK) -> 999 무제한 (사용자 2026-11-16/18, dispatch.config.json maxConcurrent=999; 실질 게이트 여유 RAM>=4GB+쿨다운).
+- [HISTORICAL] Devin concurrency 6 (row above) -> 4 (user 10/22) -> 20 (dispatch.config.json devincap-1025 2026-10-25 17:37 KST, user pt91u; ~10 standing user 10/31 10:32, AGENTS.md DOT-MEMORY-PACK) -> 999 무제한 (사용자 2026-11-16/18, dispatch.config.json maxConcurrent=999; 실질 게이트 여유 RAM>=4GB+쿨다운).
 - AGENTS.md Hardware note "3090 recovered, local GPU possible" vs user 10/22 "no local GPU": follow the user (NoGpu start).
 
 ## 2026-10-24 cleanup-20261024 (Grok Bot part; Devin appends its own section below; user pt223u 10/24 09:45)
@@ -65,7 +65,7 @@
 
 ## 2026-10-24 1052 KST memory-pack refresh (Grok Bot)
 - DOT_MEMORY_PACK.md rewritten short/current; AGENTS.md DOT-MEMORY-PACK block replaced (10 lines). Removed as stale: Daily 09:00 Grok restart duty + hourly-watch-until-22:00 line, 10/24 09:30 state snapshot (pid 28512, Verify-RAG=3, server vanish 10/23, Luna model_unavailable), camera/Nova spec block (still in .bak), auto-review re-request line, "AGENTS.md do not re-read", 77-skills YAML note. Added: live-18180 verification rule, glasses no-URL, SOL 6.1 [SUPERSEDED 2026-11-19 → SOL 6.2], Grok via channel not Chrome tabs, open issues list.
-- Any restart ban anywhere remains SUPERSEDED: 18180/port restarts free for all agents (user).
+- [HISTORICAL] Any restart ban anywhere remains SUPERSEDED: 18180/port restarts free for all agents (user). See 2026-12-03 for the current owned-runtime and fleet scopes.
 
 ## TIER 3 - Superseded Tombstones (2026-10-24 memory-tier prune, Devin run devin-memory-tier-prune-and-startup-sync-20261024)
 - Removed from active prompt/handoff/skill-copy/queue text (history kept here only, originals in var/backup/memory-tier-prune-20261024/ + *.bak-cleanup-20261024):
@@ -75,7 +75,7 @@
   - "approvals for 18180 deploy" (demo1-top10-the-one-probe/SKILL.md old L30)
   - Request-Reload 1/30min + exit-20/UAC gate and "BAT stop/restart after backup approved" lines (MEMORY_FACTS.md old L31-32); BOOTSTRAP.md hard-rules clause shortened
   - devin.md open-item clause "Temp-only, no restart" -> "18180/port restart FREE for all agents without asking (user 2026-10-22)"
-- Current rule everywhere: 18180 and every demo-1 server/port restart is 100% FREE for all agents without asking/announcing (user 10/22, reaffirmed 10/24). Writing 'restart forbidden/held' into a brief/channel/inbox is itself forbidden.
+- [HISTORICAL] 2026-10-24 record: 18180 and every demo-1 server/port restart is 100% FREE for all agents without asking/announcing (user 10/22, reaffirmed 10/24). Writing 'restart forbidden/held' into a brief/channel/inbox is itself forbidden.
 - DOT_MEMORY_PACK.md reorganized TIER 1 (core principles) / TIER 2 (open product issues) / TIER 3 (retired -> this ledger); Focus Gemini search_not_observed resolved and dropped from open issues (GeminiGateway.java:1341, live 18180 verified).
 ## 2026-10-24 11:56 KST TIER 1~3 재구조화 및 OAuth-first 확정 (Devin run devin-memory-tier-prune-and-oauth-first-261024)
 - TIER 1 4대 원칙 고정 — 2도류 집중 / Devin swe-2-max 무제한 병렬(cap = dispatch.config.json maxConcurrent 20, ~10 standing; 이전 3~4 superseded 2026-10-31) + OAuth 한도 최우선 / 18180·포트 재시작 100% 자유 / 안경 0 URLs + Focus Gemini 완료 — DOT_MEMORY_PACK.md·AGENTS.md top block.
@@ -97,3 +97,9 @@
 - 2026-11-28 · 다중 에이전트 실질 실행 복구 및 영구 자율 지휘 전환(`multiagent-recovery-20261128`):
   - **폐기·교정된 구 제한:** (a) `devin_dispatch.ps1` Int32 `[math]::Min(1, $double)` `480s -> cap 3` 절벽 및 `240s` 무압력 감속 (`freeHealthyLatencyBaseSec=1500` 적용), (b) `agy_fleet_hook.py` `"End the turn without polling"` 강제 및 `agy_fleet_mcp.py` `handoff_only=false` 호출 시 `auto_handoff` 강제 `--handoff-only` 덮어쓰기, (c) `devin_fleet_progress.py` `STEP_SEC=42`·`take_handoff range(4)` 조기 종료·`--interval<=60` 제한·`dependsOn` 누락, (d) `devin_orch_router.py` `max_starts=4`/`capacity=1` 누적 감속 및 `SEQUENTIAL_CHAIN` 동률 우선, (e) `task_completion_gate.py` `MAX_CONTINUATIONS=4` 및 비무장 활성 fleet `Stop` 무방비 통과.
   - **정본 구현·규칙:** `scripts/devin_fleet_supervisor_helper.py`, `scripts/agy_fleet_hook.py`, `scripts/agy_fleet_mcp.py`, `scripts/devin_fleet_progress.py`, `scripts/devin_fleet_orchestrate.py`, `scripts/devin_fleet_rebalancer.py`, `scripts/devin_orch_router.py`, `scripts/orch/dyn/pacing_hazard.py`, `scripts/task_completion_gate.py`, `scripts/agy_codex_sol.py`, `C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1` (`*.bak-orchfix-20261128`).
+
+## 2026-12-03 Lane C 운영 규칙 정합화
+
+- Devin 공용 풀 목표는 `standingTargetDevin=20`이다. `configuredCeiling`은 `data/agent-handoff/LIVE_STATE.md` §1에 게시한 디스패처 설정을 따른다. `admission`은 각 실행의 CPU·여유 RAM·공급자 쿨다운·파일 비겹침에 따라 판단한다. 2026-12-03 관측 설정은 `maxConcurrent=20`, `hardCapAbsolute=20` (`devin-dispatch/dispatch.config.json:2,65,97`). 위 999는 과거 Devin 기록이다. Codex PC 게이트는 LIVE_STATE §2에서 따로 확인한다.
+- 소유한 로컬 demo-1 런타임은 자유롭게 재기동한다. 중앙 플릿 워커는 포트·승격을 중앙 지휘 레인에 인계한다 (`scripts/safe_service_port_ctl.py:17,466`, `DEMO1-CHAT-CORE-ORCHESTRATION.md`). 에이전트 비용 순서와 재시도 한도는 `configs/agent-api-spend-guard.yaml:28`을 따른다. Groq는 `AGENTS.md`에 따라 [RETIRED/HISTORICAL]이다.
+- 관리형 MCP 기본 경로와 호스트 노출은 `DEMO1-ROUTING-TABLE.md` §B에서 확인한다. SOL·루프 갱신 근거는 `codex_loop.py:1196` (기본 예산 0), `auto_route.py:1508` (취소 옵션 기본 false), `scripts/task_completion_gate.py:24` (연속성), `scripts/devin_fleet_supervisor_helper.py:622` (완료 영수증)이다. 기존 역사 앵커와 주석을 보존했다. 변경 전 사본은 Lane C의 `.bak-lane-c-20261203` 체크포인트에 기록했다.

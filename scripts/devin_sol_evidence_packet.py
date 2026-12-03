@@ -284,7 +284,8 @@ def changed_file_names(result):
     return names
 
 
-def build_packet(run_dir, repo_root, radius=2, cap=DEFAULT_CAP, *, telemetry_dir=None, run_id=None):
+def build_packet(run_dir, repo_root, radius=2, cap=DEFAULT_CAP, *, telemetry_dir=None, run_id=None,
+                 include_atif=True):
     run_dir = Path(run_dir)
     result = load_result(run_dir)
     run_id = safe_text(run_id or run_dir.name)
@@ -308,9 +309,10 @@ def build_packet(run_dir, repo_root, radius=2, cap=DEFAULT_CAP, *, telemetry_dir
             file_entry(n, repo_root, run_dir, result, radius) for n in names[:12]
         ]
         packet["receipts"] = extract_receipts(result)
-        tel = atif_summary(telemetry_dir or run_dir)
-        if tel:
-            packet["atif"] = tel
+        if include_atif:
+            tel = atif_summary(telemetry_dir or run_dir)
+            if tel:
+                packet["atif"] = tel
         packet["verification"] = verify_packet(packet, result)
     fingerprint_inputs = {"packet": packet, "result": result, "radius": radius, "cap": cap}
     packet["fingerprintSha256"] = hashlib.sha256(_packet_json(fingerprint_inputs)).hexdigest()

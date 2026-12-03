@@ -57,7 +57,7 @@ class DirectiveApiSseRestoreT08T11T12Test {
     }
 
     private static AnswerExecutionTrace receipt(List<RagEvidenceMetadata> evidence, Map<String, Object> facts) {
-        return ChatApiController.capturePublicAnswerTrace(facts, evidence, "fixture", true, 40, null);
+        return ChatApiController.capturePublicAnswerTrace(facts, evidence, false, "fixture", true, 40, null);
     }
 
     private static ChatStreamEvent terminal(long session, String body, List<RagEvidenceMetadata> evidence,

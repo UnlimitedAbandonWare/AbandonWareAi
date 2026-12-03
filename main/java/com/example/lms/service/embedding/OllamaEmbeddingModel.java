@@ -120,6 +120,7 @@ public class OllamaEmbeddingModel implements EmbeddingModel, MatryoshkaAware {
      */
     private static final int DEFAULT_INDEX_DIM = 1536;
     private static final String DEFAULT_NORMALIZATION_MODE = "SLICE_TO_CONFIGURED_DIM";
+    private static final String L2_NORMALIZATION_MODE = "SLICE_AND_L2";
 
     @Autowired(required = false)
     @Qualifier("backupEmbeddingModel")
@@ -1215,7 +1216,8 @@ try {
         // Ollama /api/embed supports top-level dimensions. Send it only when
         // explicitly enabled and the server hasn't rejected it.
         // hasn't shown it doesn't support the option.
-        if (targetDim != null && targetDim > 0 && dimensionsOptionEnabled && !dimensionsOptionSuppressed.get()) {
+        if (targetDim != null && targetDim > 0 && dimensionsOptionEnabled
+                && !dimensionsOptionSuppressed.get() && !usesLocalL2()) {
             body.put("dimensions", targetDim);
         }
 
@@ -1693,9 +1695,20 @@ try {
             throw new IllegalStateException("Embedding provider returned an empty vector");
         }
 
-        int target = resolveTargetDim(actual, dimensions, tag);
+        boolean localL2 = usesLocalL2();
+        int target = localL2 ? (dimensions > 0 ? dimensions : actual) : resolveTargetDim(actual, dimensions, tag);
         lastProviderActualDim.set(actual);
         lastTargetDim.set(target);
+
+        if (localL2) {
+            boolean primary = "single".equals(tag) || "batch".equals(tag);
+            if (target > actual || (primary && providerRawDimensions > 0 && actual != providerRawDimensions)) {
+                throw new IllegalStateException("Embedding source dimension mismatch");
+            }
+            float[] normalized = l2NormalizePrefix(raw, target);
+            recordDimensionTrace(actual, target, tag, L2_NORMALIZATION_MODE, actual > target);
+            return normalized;
+        }
 
         if (actual == target) {
             recordDimensionTrace(actual, target, tag, "pass_through", false);
@@ -1712,6 +1725,28 @@ try {
         float[] out = new float[target];
         System.arraycopy(raw, 0, out, 0, actual);
         return out;
+    }
+
+    private static float[] l2NormalizePrefix(float[] raw, int target) {
+        double squaredNorm = 0;
+        for (int i = 0; i < raw.length; i++) {
+            float value = raw[i];
+            if (!Float.isFinite(value)) {
+                throw new IllegalStateException("Embedding contains a non-finite value");
+            }
+            if (i < target) {
+                squaredNorm += (double) value * value;
+            }
+        }
+        if (squaredNorm == 0) {
+            throw new IllegalStateException("Embedding prefix has zero norm");
+        }
+        double norm = Math.sqrt(squaredNorm);
+        float[] normalized = new float[target];
+        for (int i = 0; i < target; i++) {
+            normalized[i] = (float) (raw[i] / norm);
+        }
+        return normalized;
     }
 
     private int resolveTargetDim(int actualDim, int configuredDim, String tag) {
@@ -1790,8 +1825,12 @@ try {
         return m.isEmpty() ? DEFAULT_NORMALIZATION_MODE : m;
     }
 
+    private boolean usesLocalL2() {
+        return L2_NORMALIZATION_MODE.equalsIgnoreCase(effectiveNormalizationMode());
+    }
+
     private Object dimensionsOptionEffectiveSnapshot() {
-        if (!dimensionsOptionEnabled || dimensionsOptionSuppressed.get()) {
+        if (!dimensionsOptionEnabled || dimensionsOptionSuppressed.get() || usesLocalL2()) {
             return Boolean.FALSE;
         }
         return "unknown";
@@ -1804,7 +1843,8 @@ try {
             com.example.lms.search.TraceStore.put("embed.sourceDim", actual);
             com.example.lms.search.TraceStore.put("embed.targetDim", target);
             com.example.lms.search.TraceStore.put("embed.sliceMethod", sliceMethod(actual, target, strategy, sliced));
-            com.example.lms.search.TraceStore.put("embed.normalizeApplied", actual != target);
+            com.example.lms.search.TraceStore.put("embed.normalizeApplied",
+                    actual != target || L2_NORMALIZATION_MODE.equals(strategy));
             com.example.lms.search.TraceStore.put("embed.sliceReason", sliceReason(actual, target, strategy, sliced));
             com.example.lms.search.TraceStore.put("embed.matryoshka.sliced", sliced);
             com.example.lms.search.TraceStore.put("embed.matryoshka.rawDim", actual);
@@ -1878,7 +1918,12 @@ try {
         int n = arr.size();
         float[] out = new float[n];
         for (int i = 0; i < n; i++) {
-            out[i] = (float) arr.get(i).asDouble(0.0);
+            JsonNode element = arr.get(i);
+            float value = element.floatValue();
+            if (!element.isNumber() || !Float.isFinite(value)) {
+                throw new IllegalStateException("Embedding contains an invalid numeric value");
+            }
+            out[i] = value;
         }
         return out;
     }

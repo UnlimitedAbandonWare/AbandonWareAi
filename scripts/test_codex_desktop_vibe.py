@@ -119,8 +119,31 @@ class CodexDesktopVibeTest(unittest.TestCase):
     def test_status_reports_fields(self):
         with tempfile.TemporaryDirectory() as td:
             home = make_home(Path(td))
-            self.assertEqual(cdv.main(["status", "--codex-home", str(home), "--json"]), 0)
+            cfg = home / "config.toml"
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8")
+                + '\n[windows]\nsandbox = "elevated"\n[desktop]\nopen-link-in-target-preference = "in-app-browser"\n',
+                encoding="utf-8",
+            )
+            import contextlib, io
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cdv.main(["status", "--codex-home", str(home), "--json"]), 0)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep["browser_diagnostics"]["open_link_in_target_preference"], "in-app-browser")
+            self.assertEqual(rep["browser_diagnostics"]["windows_sandbox"], "elevated")
             self.assertEqual(cdv.main(["status", "--codex-home", str(home)]), 0)
+
+    def test_templates_include_browser_auth_and_non_admin_guidance(self):
+        for tmpl in (cdv.ASK_STEP_SEARCH_MD, cdv.VIBE_ZERO_QUESTION_MD):
+            for token in (
+                "vibe_browser_session.py",
+                "var/vibe-browser-profiles",
+                "browser_verify_receipt.py",
+                "REAUTH_REQUIRED",
+                "handoff-plan",
+            ):
+                self.assertIn(token, tmpl, token)
 
     def test_set_instruction(self):
         with tempfile.TemporaryDirectory() as td:

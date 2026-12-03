@@ -45,6 +45,8 @@
     empty: ['empty', '참고자료 미확보'],
     partial: ['partial', '일부 참고자료 확보']
   };
+  const searchInterludePhases = new Set(['verifying', 'expanding', 'codexDelegated', 'codexPreparing', 'codexCompleted']);
+  const generationReentryPhases = new Set(['preparing', 'waitingForModel', 'generating']);
   const views = new WeakMap();
   const turns = new WeakMap();
   const completed = new WeakSet();
@@ -101,7 +103,7 @@
     row.dataset.chatProgressView = '';
     const view = { row, status, items, order: -1, phase: '', step: '',
       observed: new Set(), attached: false, bubble, preview, history, stop, composerStop,
-      display: {} };
+      display: {}, bodyVisible: false, preBodyGeneration: false, generationInterlude: false, liveBlocks: null };
     views.set(row, view);
     turns.set(bubble, view);
     try { window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view); } catch {}
@@ -120,8 +122,17 @@
     const [order, step, label] = next;
     if (phase === 'attaching') view.attached = true;
     if (phase === view.phase) return;
-    if (order < view.order && !['expanding', 'verifying'].includes(phase)
-        && !(phase === 'generating' && view.phase === 'verifying')) return;
+    const preBodySearchInterlude = !view.bodyVisible && searchInterludePhases.has(phase)
+      && (view.preBodyGeneration || view.phase === 'verifying' || view.generationInterlude);
+    if (preBodySearchInterlude) view.generationInterlude = true;
+    const generationReentry = view.generationInterlude && !view.bodyVisible
+      && (searchInterludePhases.has(view.phase) || generationReentryPhases.has(view.phase))
+      && generationReentryPhases.has(phase);
+    const legacyOrderBypass = ['expanding', 'verifying'].includes(phase)
+      || (phase === 'generating' && view.phase === 'verifying');
+    if (order < view.order && !legacyOrderBypass && !preBodySearchInterlude && !generationReentry) return;
+    if (generationReentry && phase === 'generating') view.generationInterlude = false;
+    if (phase === 'generating' && !view.bodyVisible) view.preBodyGeneration = true;
     if (view.step && view.step !== step) {
       const previous = view.items.get(view.step);
       if (previous.dataset.state === 'active') previous.dataset.state = 'observed';
@@ -195,10 +206,117 @@
     return start && Number.isFinite(Number(start)) ? Math.max(0, Math.round(performance.now() - Number(start))) : null;
   }
 
+  function boundedText(value, max = 160) {
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    return text ? text.slice(0, max) : null;
+  }
+
+  function boundedCount(value) {
+    if (value == null || value === '') return null;
+    const count = Number(value);
+    return Number.isSafeInteger(count) && count >= 0 && count <= 1000000 ? count : null;
+  }
+
+  function boundedValue(value, depth = 0) {
+    if (value == null || typeof value === 'boolean') return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'string') return value.slice(0, 240);
+    if (depth >= 3) return undefined;
+    if (Array.isArray(value)) {
+      return value.slice(0, 32).map(item => boundedValue(item, depth + 1)).filter(item => item !== undefined);
+    }
+    if (typeof value === 'object') {
+      const copy = {};
+      for (const [key, item] of Object.entries(value).slice(0, 32)) {
+        if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(key)) continue;
+        const bounded = boundedValue(item, depth + 1);
+        if (bounded !== undefined) copy[key] = bounded;
+      }
+      return copy;
+    }
+    return undefined;
+  }
+
+  function boundedBlockRows(value) {
+    if (!Array.isArray(value)) return null;
+    return value.slice(0, 32).map(row => {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+      const copy = {};
+      for (const key of ['id', 'name', 'type', 'label', 'phase', 'status', 'state', 'reason']) {
+        const text = boundedText(row[key], key === 'reason' ? 96 : 80);
+        if (text) copy[key] = text;
+      }
+      const order = boundedCount(row.order);
+      if (order !== null && order <= 1024) copy.order = order;
+      const tookMs = boundedCount(row.tookMs);
+      if (tookMs !== null && tookMs <= 3600000) copy.tookMs = tookMs;
+      return copy.id || copy.name || copy.type || copy.label ? copy : null;
+    }).filter(Boolean);
+  }
+
+  function mergeLiveBlocks(current, payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const next = { ...(current || {}) };
+    let changed = false;
+    const rows = boundedBlockRows(Array.isArray(payload.blocks) ? payload.blocks : payload.transformerBlocks);
+    if (rows) {
+      next.blocks = rows;
+      next.transformerBlocks = rows;
+      changed = true;
+    }
+    const pipeline = payload.pipelineSnapshot || payload.pipeline;
+    if (pipeline && typeof pipeline === 'object' && !Array.isArray(pipeline)) {
+      next.pipelineSnapshot = boundedValue(pipeline);
+      changed = true;
+    }
+    const trace = payload.traceSignal || payload.signal;
+    if (trace && typeof trace === 'object' && !Array.isArray(trace)) {
+      next.traceSignal = boundedValue(trace);
+      changed = true;
+    }
+    const status = boundedText(payload.status) || boundedText(payload.streamStatus) || boundedText(payload.state)
+      || boundedText(payload.type) || boundedText(payload.meta?.status) || boundedText(payload.meta?.streamStatus);
+    if (status) {
+      next.status = status;
+      changed = true;
+    }
+    const seed = boundedText(payload.seed) || boundedText(payload.traceSignal?.requestIdHash)
+      || boundedText(payload.signal?.requestIdHash) || boundedText(payload.turnId);
+    if (seed) {
+      next.seed = seed;
+      changed = true;
+    }
+    const evidenceCount = boundedCount(payload.evidenceCount ?? payload.evidence?.length);
+    if (evidenceCount !== null) {
+      next.evidenceCount = evidenceCount;
+      changed = true;
+    }
+    if (payload.ready === true || payload.final === true || payload.isFinal === true) {
+      next.final = true;
+      changed = true;
+    }
+    return changed ? next : null;
+  }
+
+  function observeBlocks(bubble, blockPayload) {
+    if (!transcript.contains(bubble) || bubble.dataset.state !== 'pending') return;
+    const view = pendingView(bubble);
+    if (!view) return;
+    const liveBlocks = mergeLiveBlocks(view.liveBlocks, blockPayload);
+    if (!liveBlocks) return;
+    view.liveBlocks = liveBlocks;
+    try { window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view); } catch {}
+  }
+
   function observeDisplay(bubble, kind) {
     const view = turns.get(bubble);
-    if (!view || view.attached || (kind !== 'sources' && kind !== 'body')) return;
-    if (view.display[kind] == null) view.display[kind] = elapsedSince(bubble.dataset.turnUiStartedAt);
+    if (!view || (kind !== 'sources' && kind !== 'body')) return;
+    if (kind === 'body') {
+      view.bodyVisible = true;
+      view.generationInterlude = false;
+    }
+    if (!view.attached && view.display[kind] == null) view.display[kind] = elapsedSince(bubble.dataset.turnUiStartedAt);
   }
 
   function presentSources(bubble, items) {
@@ -288,6 +406,9 @@
     'chat.evidence.deliveryState': '근거 전달 상태',
     'rag.attribution.contributingLanes': '근거 기여 레인',
     'rag.dynamic.route': '동적 라우팅 경로',
+    'rag.dynamic.routeReason': '동적 라우팅 사유',
+    'rag.dynamic.searchCalls': '동적 검색 호출 수',
+    'rag.dynamic.comparisonEvidenceRecovered': '누락된 비교 대상의 근거 추가',
     'web.codex.control': 'Codex 검색 제어',
     'web.codex.mode': 'Codex 검색 모드',
     'web.codex.invoked': 'Codex 검색 기동',
@@ -303,6 +424,11 @@
     'chat.search.autoDecision.vectorCovered': '저장 자료로 근거 충족',
     'chat.search.autoDecision.vectorGapSearch': '자료 부족 후 웹 탐색',
     'chat.search.autoDecision.webVerification': '웹 근거 교차검증 진행',
+    'chat.citableAlias.initialPromotionReason': '첫 근거 승격 결과',
+    'chat.citableAlias.attempted': '추가 검색 시도',
+    'chat.citableAlias.lastSkipReason': '추가 검색 생략 사유',
+    'chat.citableAlias.repromotions': '근거 재평가 횟수',
+    'chat.citableAlias.lastOutcome': '근거 재평가 결과',
     'chat.jev.main.reason': 'JEV 판정 결과',
     'webSearch.providerPreference': '우선 검색 제공자',
     'executionMode.httpAttempts': '웹 HTTP 호출 예약 수',
@@ -325,6 +451,7 @@
     'factVerifier.corrective.firstStage': '교정 시작 단계',
     'factVerifier.corrective.firstReason': '교정 시작 사유',
     'factVerifier.corrective.stopReason': '재생성·재검증 결과',
+    'factVerifier.meta.status': '출처 의미 검증 판정',
     'factVerifier.terminalStage': '검증 종료 단계', 'factVerifier.terminalReason': '검증 종료 결과',
     'claimVerifier.judge.disabledReason': '주장 판정 미완료 사유',
     'topicCarry.resolvedSubjectHash': '후속 주제 식별값', 'topicCarry.resolvedSubjectLen': '후속 주제 길이',
@@ -337,6 +464,9 @@
     'chat.llm.oauth.draft': 'OAuth 답변 생성', 'chat.llm.oauth.verification': 'OAuth 사실 검증',
     'chat.llm.oauth.query': 'OAuth 검색 질의', 'chat.llm.oauth.context': 'OAuth 대화 컨텍스트',
     'chat.llm.oauth.repair': 'OAuth 답변 복구', 'chat.llm.oauth.other': 'OAuth 기타 호출',
+    'chatgpt.oauth.generation.effortRequested': '요청한 추론 강도',
+    'chatgpt.oauth.generation.effortSent': '공급자에 전송한 추론 강도',
+    'chatgpt.oauth.generation.effortEchoed': '공급자 응답에서 추론 강도 확인',
     'prompt.webCount': '웹 맥락 항목', 'prompt.ragCount': 'RAG 맥락 항목',
     'prompt.localDocsCount': '로컬 문서 맥락 항목',
     'web.evidenceSupplier.priorEvidenceReused': '이전 웹 근거 재사용',
@@ -403,6 +533,41 @@
     return body ? body.querySelectorAll('.answer-citation').length : null;
   }
 
+  const relationTypes = Object.freeze({
+    DATE_MENTION_ORDER: '언급된 날짜의 순서', RELATED: '어휘가 겹치는 단서',
+    POTENTIAL_CONFLICT: '상충 가능성', OPEN_LINK: '연결 미확인', TWO_HOP: '중간 단서를 거친 연결 후보'
+  });
+
+  function renderRelationConnections(description, facts, assistant, provenance) {
+    const sources = new Set((provenance?.sources || [])
+      .filter(source => source.cited && !source.ambiguous).map(source => source.marker));
+    for (let index = 1; index <= 4; index++) {
+      const value = facts['relationReasoning.connection' + index];
+      if (typeof value !== 'string') continue;
+      const [type, ...markers] = value.split(':');
+      if (!Object.hasOwn(relationTypes, type) || markers.length !== (type === 'TWO_HOP' ? 3 : 2)
+          || !markers.every(marker => /^(?:[UP][1-9]|[WVD][1-9][0-9]?)$/.test(marker))) continue;
+      const row = document.createElement('div');
+      row.className = 'chat-relation-connection';
+      const label = document.createElement('span');
+      label.textContent = relationTypes[type];
+      row.append(label);
+      markers.forEach((marker, position) => {
+        if (position) row.append(document.createTextNode(' → '));
+        const linked = sources.has(marker) && typeof window.ChatEvidenceGraph?.revealCitation === 'function';
+        const node = document.createElement(linked ? 'button' : 'span');
+        node.textContent = '[' + marker + ']';
+        if (linked) {
+          node.type = 'button';
+          node.setAttribute('aria-label', '이 답변에서 출처 ' + marker + ' 보기');
+          node.addEventListener('click', () => window.ChatEvidenceGraph.revealCitation(assistant, marker));
+        }
+        row.append(node);
+      });
+      description.append(row);
+    }
+  }
+
   function updateTraceSections(view, summary) {
     updatePlanStages(view, summary.planStages);
     if (!view) return;
@@ -427,9 +592,12 @@
     view.modelBadge.textContent = summary.observedModel ? '응답 모델 ' + summary.observedModel : '';
     view.modelBadge.hidden = !summary.observedModel;
     const receipt = summary.executionTrace;
-    if (!receipt?.facts || (view.receipt === receipt && view.traceEvidence === summary.traceEvidence)) return;
+    const provenance = window.ChatEvidenceGraph?.view?.(view.assistant);
+    if (!receipt?.facts || (view.receipt === receipt && view.traceEvidence === summary.traceEvidence
+        && view.provenance === provenance)) return;
     view.receipt = receipt;
     view.traceEvidence = summary.traceEvidence;
+    view.provenance = provenance;
     const list = view.execution;
     list.replaceChildren();
     detailRow(list, '서버 실행 기록', labeledValues(receipt.facts, factLabels));
@@ -441,7 +609,6 @@
       ['GraphRAG', 'chat.subsystem.graphRagState'],
       ['오케스트레이션', 'chat.subsystem.agentOrchState'],
       ['근거전달', 'chat.evidence.deliveryState'],
-      ['검증상태', 'finalAnswer.releaseStatus'],
       ['기여레인', 'rag.attribution.contributingLanes']
     ].flatMap(([label, key]) => {
       const value = receipt.facts[key];
@@ -449,15 +616,27 @@
         ? [`${label}: ${value}`] : [];
     });
     detailRow(list, '6종 서브시스템 상태', subsystemLines);
+    detailRow(list, '검증 및 공개 판정', labeledValues(receipt.facts, {
+      'finalAnswer.verificationStatus': '주장 검증',
+      'finalAnswer.evidenceReleaseState': '요청된 근거 확인',
+      'finalAnswer.releaseStatus': '답변 공개',
+      'finalAnswer.releaseReason': '공개 판정 사유'
+    }));
+    const promoted = receipt.facts['rag.evidence.promotion.promotedCount'];
+    const citable = receipt.facts['rag.evidence.promotion.distinctCitableLocatorCount'];
+    const localDocs = receipt.facts['prompt.localDocsCount'];
+    const mediaFrames = receipt.facts['attachment.media.frameCount'];
+    const verification = [[citable, '고유 인용 위치'], [promoted, '승격 근거'],
+      [localDocs, '프롬프트의 로컬 문서'], [mediaFrames, '모델 경로에 전달한 첨부 프레임']]
+      .flatMap(([value, label]) => Number.isSafeInteger(value) && value >= 0 ? [`${label} ${value}건`] : []);
+    if (receipt.facts['rag.evidence.promotion.evidenceGatePassed'] === false) verification.push('본문 커버리지 조건 미충족');
+    if (receipt.facts['rag.evidence.promotion.citationGateMinPassed'] === false) verification.push('최소 인용 조건 미충족');
+    detailRow(list, '근거 승격 및 첨부 전달', verification);
     const retrievalOrders = receipt.facts['retrieval.order.executions'];
     if (Array.isArray(retrievalOrders)) {
       detailRow(list, '검색 실행 순서', retrievalOrders.slice(0, 4).map(formatRetrievalOrder).filter(Boolean));
     }
     if (receipt.facts['relationReasoning.status'] === 'graph_prepared') {
-      const types = {
-        DATE_MENTION_ORDER: '언급된 날짜의 순서', RELATED: '어휘가 겹치는 단서',
-        POTENTIAL_CONFLICT: '상충 가능성', OPEN_LINK: '연결 미확인', TWO_HOP: '중간 단서를 거친 연결 후보'
-      };
       const hypotheses = new Map([
         ['POSSIBLE_LINK_NEEDS_DIRECT_EVIDENCE', '직접 연결 가능성 · 직접 근거 필요'],
         ['SHARED_FACTOR_NEEDS_EVIDENCE', '공통 요인 가능성 · 추가 근거 필요'],
@@ -472,16 +651,12 @@
       }
       const duration = formatLatency(receipt.facts['relationReasoning.preparationMillis']);
       if (duration) lines.push('관계 분석 준비 ' + duration);
-      for (let i = 1; i <= 4; i++) {
-        const value = receipt.facts['relationReasoning.connection' + i];
-        if (typeof value !== 'string') continue;
-        const [type, ...markers] = value.split(':');
-        if (Object.hasOwn(types, type) && markers.length === (type === 'TWO_HOP' ? 3 : 2) &&
-            markers.every(marker => /^(?:[UP][1-9]|[WVD][1-9][0-9]?)$/.test(marker))) {
-          lines.push(types[type] + ' · ' + markers.map(marker => '[' + marker + ']').join(' → '));
-        }
+      const connections = document.createElement('dd');
+      renderRelationConnections(connections, receipt.facts, view.assistant, provenance);
+      if (lines.length || connections.childElementCount) {
+        const description = detailRow(list, '관계 검토 단서', lines.length ? lines : ['이 답변에서 기록된 연결 후보']);
+        description.append(...Array.from(connections.children));
       }
-      detailRow(list, '관계 검토 단서', lines);
       detailRow(list, '검토 가능한 가설 유형', [1, 2, 3]
         .map(index => hypotheses.get(receipt.facts['relationReasoning.hypothesis' + index])));
     }
@@ -655,6 +830,7 @@
     if (lower.includes('naver')) return 'Naver';
     if (lower.includes('exa')) return 'Exa';
     if (lower.includes('codex')) return 'Codex';
+    if (lower === 'openai') return 'OpenAI';
     return raw;
   }
 
@@ -714,7 +890,7 @@
     const provider = receiptProvider(row);
     const parts = [];
     if (includeProvider && provider) parts.push(provider);
-    parts.push(searchScopeLabels[scope]);
+    parts.push(row.receiptKind === 'responses_web_search' ? 'Responses 웹 검색' : searchScopeLabels[scope]);
     const outcome = receiptOutcome(row);
     const failure = receiptFailure(row);
     if (scope === 'provider' || scope === 'filter') {
@@ -726,6 +902,20 @@
       }
       if (outcome) parts.push(outcome);
       if (failure) parts.push(failure);
+      if (row.receiptKind === 'responses_web_search') {
+        const model = safeReceiptToken(row.model);
+        if (model) parts.push(model);
+        if (typeof row.nativeSearchCompleted === 'boolean') {
+          parts.push(row.nativeSearchCompleted ? '웹 검색 완료 관측' : '웹 검색 완료 미관측');
+        }
+        for (const [key, label, unit] of [
+          ['nativeSearchCalls', '완료 검색', '회'], ['nativeInputTokens', '입력', '토큰'],
+          ['nativeOutputTokens', '출력', '토큰'], ['nativeCachedInputTokens', '캐시 입력', '토큰']
+        ]) {
+          if (receiptCount(row[key]) != null) parts.push(label + ' ' + receiptCountText(row[key], unit));
+        }
+        parts.push('공급자 보고 검색 요청 ' + receiptCountText(row.nativeSearchRequests, '회'));
+      }
       const returned = firstReceiptCount(row, ['returnedCount', 'rawCount', 'rawSize', 'parsedCount']);
       parts.push((scope === 'filter' ? '필터 입력 ' : '제공자 반환 ') + (returned == null ? '미관측' : returned.toLocaleString('ko-KR') + '건'));
       parts.push('필터 후 ' + receiptCountText(row.afterFilterCount));
@@ -965,7 +1155,7 @@
     return true;
   }
 
-  window.AwxChatProgressView = { capture, observe, observeDisplay, presentSources, announce, restore, open };
+  window.AwxChatProgressView = { capture, observe, observeBlocks, observeDisplay, presentSources, announce, restore, open };
   document.addEventListener('brain-state:answer', showMechanism);
 
   const observer = new MutationObserver(() => pendingView());

@@ -10,10 +10,10 @@
     <link rel="stylesheet" href="/css/chat-style.css?v=chat-style-20261019b">
     <link rel="stylesheet" href="/css/chat-trace.css?v=selective-trace-20261127">
     <link rel="stylesheet" href="/css/chat-display-bridge.css?v=interview-absorb-20261001">
-    <link rel="stylesheet" href="/css/chat-workspace.css?v=chat-evidence-links-20261129">
+    <link rel="stylesheet" href="/css/chat-workspace.css?v=awx-interface-followup-20261203c">
     <link rel="stylesheet" href="/css/chat-signature-layer.css?v=chat-reading-20261128">
     <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
-    <link rel="stylesheet" href="/css/chat-orchestration.css?v=rag-cube-20261201">
+    <link rel="stylesheet" href="/css/chat-orchestration.css?v=awx-interface-20261203">
     <script defer src="/js/fetch-wrapper.js"></script>
     <script defer src="/js/brain-state-ui.js"></script>
     <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
@@ -24,11 +24,11 @@
     <script defer src="/js/vendor/chat/katex-0.18.7.min.js"></script>
     <script defer src="/js/chat-answer-renderer.js?v=chat-reading-density-20261128"></script>
     <script defer src="/js/chat-signature-fx.js?v=20261128"></script>
-    <script defer src="/js/chat-evidence-graph.js?v=chat-evidence-links-20261129"></script>
+    <script defer src="/js/chat-evidence-graph.js?v=awx-interface-followup-20261203b"></script>
   <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
-  <script defer src="/js/chat.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/js/chat.js?v=chat-send-fix-20261202b"></script>
   <script defer src="/js/chat-mechanism-map.js?v=chat-send-fix-20261202"></script>
-  <script defer src="/js/chat-progress-view.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/js/chat-progress-view.js?v=awx-interface-followup-20261203"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-display-bridge.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-model-picker.js?v=chat-send-fix-20261202"></script>
@@ -43,7 +43,7 @@
 <span hidden data-testid="feature-pool" data-vibe-feature-pool-state="open">open</span>
 <header class="top-utility-bar">
     <button id="historyTrigger" class="workspace-icon" type="button" aria-label="대화 기록" aria-haspopup="dialog" aria-controls="historyPanel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m-3-11h.1m-.1 4h.1"/></svg></button>
-    <a class="brand-mark" href="/chat" aria-label="AbandonWare AI"><span class="brand-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z"/><path d="M12 9v6m-3-3h6"/></svg></span><span class="brand-name">AbandonWare <b>AI</b></span></a>
+    <a class="brand-mark" href="/chat" aria-label="AbandonWare AI"><span class="brand-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg></span><span class="brand-name">AbandonWare <b>AI</b></span></a>
     <span id="chatSessionTitle" class="workspace-session-title" hidden></span>
     <button id="modelBrowserTrigger" class="model-browser-trigger" type="button" aria-haspopup="dialog" aria-controls="modelBrowser" aria-labelledby="chatModelLabel chatRequestedModel"><span id="chatModelLabel" class="sr-only">요청 모델 선택</span><span id="chatRequestedModel" data-current-model th:text="${currentModel}">모델 선택</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
     <nav class="app-menu-bar" aria-label="채팅 메뉴">
@@ -118,18 +118,11 @@
                     <select id="modelSelectionMode" aria-label="모델 사용 방식">
                         <option value="preferred" selected>우선 사용 · 자동 전환</option>
                         <option value="strict">선택 모델만 사용</option>
-                        <option value="oauth_api">OAuth 또는 API만</option>
+                        <option value="oauth_api">OAuth 우선 · 허용 화면에서만 API (공개 /chat은 OAuth 전용, 로컬 제외)</option>
                         <option value="auto">자동 선택</option>
                     </select>
                 </label>
-                <label><span>실행 전략</span>
-                    <select id="executionModeSelect" aria-label="실행 전략" aria-describedby="execution-mode-help">
-                        <option value="AUTO" selected>자동</option>
-                        <option value="STRIKE">빠르게</option>
-                        <option value="SELF_ASK">추가 검색</option>
-                    </select>
-                </label>
-                <small id="execution-mode-help">자동은 필요에 따라 근거를 보완합니다. 추가 검색은 시간이 더 걸릴 수 있습니다.</small>
+                <small id="execution-mode-help">자동은 질문에 맞춰 근거를 보완합니다. 빠르게는 검색 질의 확장을 줄이고, 추가 검색은 보조 질의를 검토합니다. 적용된 전략은 답변의 실행 지도에서 확인할 수 있습니다.</small>
                 <label class="toggle-row"><input id="useRagToggle" type="checkbox" checked data-testid="chat-rag-toggle"><span>지식 자료 활용 (RAG)</span></label>
                 <label class="toggle-row"><input id="understandingToggle" type="checkbox"><span>이해 요약 표시/저장</span></label>
                 <span id="googleSearchRescueToggle" data-owner-scope-only hidden></span>
@@ -417,29 +410,31 @@
         <div id="chatTurnStatus" class="sr-only" role="status" aria-atomic="true"></div>
         <div class="chat-transcript-region" data-workspace-transcript>
             <div id="chatEmptyState" class="chat-empty-state">
-                <section class="rag-intro" data-rag-intro aria-label="동적 RAG 아키텍처 안내">
+                <section class="rag-intro" data-rag-intro aria-labelledby="rag-intro-title">
                     <div class="rag-intro__copy">
-                        <span class="rag-intro__badge">구조 설명</span>
-                        <div class="welcome-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z"/><path d="M12 9v6m-3-3h6"/></svg></div>
-                        <h2>무엇을 알아볼까요?</h2>
-                        <p class="welcome-guide">질문에서 근거까지, 답변의 흐름을 보세요. 각 답변의 실행 여부는 답변 하단 실행 지도에서 구분해 확인할 수 있습니다.</p>
+                        <h2 id="rag-intro-title">질문에서 <br>근거까지<span aria-hidden="true">.</span></h2>
+                        <p class="welcome-guide">궁금한 것을 물어보세요. 답변에 쓰인 출처와 실제 검색 경로를 답변 아래에서 살펴볼 수 있습니다.</p>
                     </div>
-                    <div class="rag-intro__stage">
-                        <img class="rag-intro__visual" src="/assets/chat/rag-orchestration.svg?v=rag-cube-20261201" width="560" height="420" alt="" aria-hidden="true" decoding="async">
-                    </div>
-                    <ul class="rag-intro__flow" aria-label="핵심 처리 흐름">
-                        <li class="rag-intro__step"><strong>1. 질문·계획</strong><span>질문에 따라 계획 선택 및 Self-Ask 적용 가능</span></li>
-                        <li class="rag-intro__step"><strong>2. 자료 탐색</strong><span>필요 시 웹 · 벡터 · 그래프 중 선택 경로 탐색</span></li>
-                        <li class="rag-intro__step"><strong>3. 근거 정리</strong><span>조건부 가중 RRF 융합과 문맥 압축 가능</span></li>
-                        <li class="rag-intro__step"><strong>4. 답변 구성</strong><span>OAuth/선택 모델 스트리밍 작성</span></li>
-                        <li class="rag-intro__step"><strong>5. 출처 확인</strong><span>공개 근거와 본문 인용 연결</span></li>
-                    </ul>
                     <details class="rag-intro__details">
-                        <summary>구조 자세히 보기</summary>
+                        <summary>
+                            <span class="rag-intro__stage" aria-hidden="true">
+                                <span class="rag-cube">
+                                    <span class="rag-cube__axis"></span>
+                                    <span class="rag-cube__layer rag-cube__layer--context"></span>
+                                    <span class="rag-cube__layer rag-cube__layer--evidence"></span>
+                                    <span class="rag-cube__layer rag-cube__layer--route"></span>
+                                    <span class="rag-cube__core"></span>
+                                </span>
+                                <span class="rag-cube__point rag-cube__point--web"></span>
+                                <span class="rag-cube__point rag-cube__point--vector"></span>
+                                <span class="rag-cube__point rag-cube__point--graph"></span>
+                            </span>
+                            <span class="rag-intro__disclosure">검색 구조 살펴보기<span aria-hidden="true">↗</span></span>
+                        </summary>
                         <div class="rag-intro__details-grid">
-                            <article class="rag-intro__card"><h3>질문 분해와 계획 선택 (Self-Ask)</h3><p>질문 유형에 따라 배경(BQ)·관계(ER)·반례(RC) 보조 질의와 계획 선택이 조건부로 활성화될 수 있습니다.</p></article>
-                            <article class="rag-intro__card"><h3>다중 경로 검색과 조건부 융합·압축</h3><p>웹(Web/Codex), 저장 벡터 검색, 그래프(KG)는 필요 시 선택 실행되며, 동적 문맥 압축(DynamicContextCompressor)과 가중 RRF·다양성(DPP) 결합이 조건부로 동작할 수 있습니다.</p></article>
-                            <article class="rag-intro__card"><h3>게이트와 복구 경계</h3><p>FinalSigmoidGate는 내부 신호 게이트이며 정확도 백분율이 아닙니다. 시간·중단·복구(ARE) 상태와 출처 연결은 각 답변에서 별도 확인합니다.</p></article>
+                            <article class="rag-intro__card"><h3>질문과 경로</h3><p>질문에 따라 Self-Ask가 배경·관계·반례를 살피고, 웹·문서·그래프 중 필요한 검색 경로를 고릅니다.</p></article>
+                            <article class="rag-intro__card"><h3>근거와 문맥</h3><p>여러 경로의 근거를 모아 순서를 조정하고, 문서와 기억에서 필요한 문맥을 압축할 수 있습니다.</p></article>
+                            <article class="rag-intro__card"><h3>답변과 출처</h3><p>답변 아래에서 실제 호출 경로, 인용된 출처, 관측된 실패나 복구를 확인할 수 있습니다.</p></article>
                         </div>
                     </details>
                 </section>
@@ -465,6 +460,14 @@
                 <div class="composer-toolbar">
                 <button id="attachBtn" class="icon" type="button" title="파일 첨부" data-testid="chat-attach-button" aria-label="파일 첨부"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 13 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 1 1-6-6l9-9"/></svg><span class="composer-control-label">첨부</span></button>
                 <button id="micBtn" class="icon" type="button" title="말해서 입력" data-testid="chat-mic-button" aria-label="음성 입력" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg></button>
+                <label class="composer-strategy">
+                    <span class="sr-only">실행 전략</span>
+                    <select id="executionModeSelect" aria-label="실행 전략" aria-describedby="execution-mode-help">
+                        <option value="AUTO" selected>자동</option>
+                        <option value="STRIKE">빠르게</option>
+                        <option value="SELF_ASK">추가 검색</option>
+                    </select>
+                </label>
                 <div class="composer-submit">
                 <button id="sendBtn" class="primary" type="button" title="전송" data-testid="chat-send-button" aria-label="질문 전송">↑</button>
                 <button id="stopBtn" class="ghost" type="button" title="응답 중지" aria-label="응답 중지" data-testid="chat-stop-button" disabled hidden>■</button>

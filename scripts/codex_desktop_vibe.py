@@ -87,6 +87,26 @@ ExecutionPolicy, weakening asserts, deleting providers/tests, inventing results.
   path (dot_bat_run alert window, `restart_approval.py --notify-window`),
   suppressed only by `AWX_SUPPRESS_UI_ALERTS=1` -- never through a question
   card.
+
+## Browser auth reuse & non-admin dev verification (2026-12-02)
+- Reuse existing valid browser authentication instead of opening fresh
+  incognito/in-app-browser sessions that force repeat login: prefer the active
+  Chrome extension session (`chrome` backend) or a locked persistent profile
+  under `var/vibe-browser-profiles/<surface>` via `scripts/vibe_browser_session.py`.
+- Local development homepages and dashboards (`http://127.0.0.1:<port>`,
+  `http://localhost:<port>`, `http://[::1]:<port>`) connect and verify
+  automatically with normal non-admin privileges (`scripts/codex_browser_agent.js --url-smoke`
+  and `scripts/browser_verify_receipt.py record/validate`). Do not close a web
+  or dashboard edit without a browser verification receipt.
+- Ask the user ONLY for genuine session expiry (`REAUTH_REQUIRED`), new
+  unapproved origins/permissions (`PERMISSION_REQUIRED`), or mandatory
+  security confirmations (payment, password change, CAPTCHA, destructive
+  delete, outbound sensitive data transfer). Never store plaintext passwords
+  or bypass security checks.
+- If one Desktop browser surface is blocked, pivot first to the local
+  persistent Playwright runner and, if client transfer is required, generate a
+  compliant manual continuation via `scripts/browser_verify_receipt.py handoff-plan`
+  (`orchestra_signal.py` + `orchestra_paste.py --continuation`).
 """
 
 VIBE_ZERO_QUESTION_MD = """# vibe-zero-question (Codex Desktop, 2026-11-10)
@@ -114,6 +134,17 @@ Applied by `scripts/codex_desktop_vibe.py`. Companion to `demo1-ask-step-search.
   HOLD verdicts surface via the visible signal-window path
   (`restart_approval.py --notify-window`, dot_bat_run alert window --
   `AWX_SUPPRESS_UI_ALERTS=1` suppresses) and the final report.
+
+## Browser auth reuse & non-admin dev verification (2026-12-02)
+- Prefer already-authenticated Chrome (`chrome` backend) or a dedicated
+  persistent profile (`var/vibe-browser-profiles/<surface>`, `scripts/vibe_browser_session.py`)
+  so valid logins survive restarts without re-prompting.
+- Auto-connect to local dev homepages/dashboards (`127.0.0.1:<port>`, `localhost:<port>`)
+  without admin elevation and always emit a `scripts/browser_verify_receipt.py`
+  receipt before claiming UI work done.
+- Prompt only on true auth expiry (`REAUTH_REQUIRED`), new origins/permissions,
+  or mandatory security confirmations. Fallback across Codex Desktop and
+  Antigravity Desktop via `scripts/browser_verify_receipt.py handoff-plan`.
 """
 
 CUSTOM_INSTRUCTIONS_TEMPLATE = """# Codex Desktop custom instructions (single hub, 2026-11-10)
@@ -250,6 +281,22 @@ def cmd_status(home: Path, as_json: bool) -> int:
         rep["approval_policy"] = (re.search(r'^\s*approval_policy\s*=\s*"([^"]*)"', text, re.M) or [None, None])[1]
         rep["approvals_reviewer"] = (re.search(r'^\s*approvals_reviewer\s*=\s*"([^"]*)"', text, re.M) or [None, None])[1]
         rep["sandbox_mode"] = (re.search(r'^\s*sandbox_mode\s*=\s*"([^"]*)"', text, re.M) or [None, None])[1]
+        win_sec = re.search(r'(?ms)^\[windows\]\s*(.*?)(?=^\[|\Z)', text)
+        win_sandbox = (re.search(r'^\s*sandbox\s*=\s*"([^"]*)"', win_sec.group(1), re.M) or [None, None])[1] if win_sec else None
+        desk_sec = re.search(r'(?ms)^\[desktop\]\s*(.*?)(?=^\[|\Z)', text)
+        open_link_pref = (re.search(r'^\s*open-link-in-target-preference\s*=\s*"([^"]*)"', desk_sec.group(1), re.M) or [None, None])[1] if desk_sec else None
+        rep["browser_diagnostics"] = {
+            "open_link_in_target_preference": open_link_pref,
+            "windows_sandbox": win_sandbox,
+            "session_reuse_note": (
+                "in-app-browser does not share Chrome login sessions; prefer Chrome backend or var/vibe-browser-profiles"
+                if open_link_pref == "in-app-browser" else "ok"
+            ),
+            "windows_sandbox_note": (
+                "elevated sandbox uses a synthetic Windows account (prone to CreateProcessWithLogonW 1909 lockout under parallel runs); review official mxc option in Codex settings"
+                if win_sandbox == "elevated" else "ok"
+            ),
+        }
     rules_dir = home / "rules"
     rules: dict = {}
     if rules_dir.exists():

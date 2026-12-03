@@ -17,6 +17,26 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class QueryIntentSignalsTest {
 
     @Test
+    void retainsBothProductNamesInParallelKoreanWebSearchPriceQuestions() {
+        for (String question : List.of(
+                "OpenAI Responses API의 현재 Standard 웹 검색과 Anthropic Claude API 웹 검색은 각각 1,000회당 얼마야? 각 서비스의 공식 가격 또는 웹 검색 문서를 해당 주장 옆에 인용해 줘.",
+                "OpenAI Responses API와 Anthropic Claude API의 웹 검색 공식 가격을 비교해 줘.")) {
+            var intent = QueryIntentSignals.analyze(question);
+            assertEquals(List.of("OpenAI Responses API", "Anthropic Claude API"), intent.comparisonOperands(), question);
+            assertTrue(intent.hasExternalComparisonCue(), question);
+            assertFalse(intent.comparisonOnly(), question);
+        }
+        assertFalse(QueryIntentSignals.analyze(
+                "OpenAI Responses API의 웹 검색은 1,000회당 얼마야?").hasExternalComparisonCue());
+        assertFalse(QueryIntentSignals.analyze(
+                "“OpenAI와 Anthropic의 웹 검색 공식 가격을 비교해 줘”라고 적어 줘.").hasExternalComparisonCue());
+        assertFalse(QueryIntentSignals.analyze(
+                "OpenAI와 Anthropic의 웹 검색 가격은 비교하지 말고 OpenAI 가격만 알려줘.").hasExternalComparisonCue());
+        assertFalse(QueryIntentSignals.analyze(
+                "OpenAI와 Anthropic의 웹 검색은 각각 1,000회당 얼마야? `local fixture` 기준.").hasExternalComparisonCue());
+    }
+
+    @Test
     void distinguishesBroadComparisonCuesFromFullyConsumedPairs() {
         var cue = QueryIntentSignals.analyze("뭐가 더 세냐?");
         assertTrue(cue.comparisonCue());

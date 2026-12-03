@@ -244,6 +244,39 @@ class ScopedBrowserSmokeTests(unittest.TestCase):
         self.assertEqual(payload["probeResults"], [])
         self.assertEqual(payload["targets"][0]["url"], "http://127.0.0.1:3000/ops-preview")
 
+    def test_dev_url_and_profile_build_non_admin_local_smoke_target(self):
+        plan = self.mod.build_plan(
+            root=ROOT,
+            dry_run=True,
+            dev_url="http://127.0.0.1:5173/dashboard",
+            profile="dash-dev",
+        )
+        target = self.target(plan, "local-dev:url-smoke")
+        self.assertEqual(target["lane"], "local-dev")
+        self.assertEqual(target["url"], "http://127.0.0.1:5173/dashboard")
+        self.assertFalse(target["mutatesPort"])
+        self.assertFalse(target["requiresAdmin"])
+        self.assertEqual(
+            target["command"],
+            [
+                "node", "scripts/codex_browser_agent.js",
+                "--url-smoke", "http://127.0.0.1:5173/dashboard",
+                "--user-data-dir", "var/vibe-browser-profiles/dash-dev",
+            ],
+        )
+
+    def test_dev_url_rejects_external_credentials_and_orphan_profile(self):
+        with self.assertRaises(ValueError):
+            self.mod.build_plan(root=ROOT, dry_run=True, profile="dash-dev")
+        for bad_url in (
+            "https://example.com/dashboard",
+            "http://user:pass@127.0.0.1:3000/dashboard",
+            "http://127.0.0.1:3000/dashboard?token=secret-value",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    self.mod.build_plan(root=ROOT, dry_run=True, dev_url=bad_url)
+
 
 if __name__ == "__main__":
     unittest.main()

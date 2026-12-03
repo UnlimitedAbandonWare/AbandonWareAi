@@ -10,6 +10,8 @@ import java.util.Set;
 
 final class ChatWorkflowRequestTraceEnvelope {
     private static final String PREFETCH = "chat.workflow.controllerPrefetch.internal";
+    private static final String OPENAI_RESPONSES_RUNS = "web.openai.attempt.runs";
+    private static final String OPENAI_ADMITTED = "web.openai.admitted";
     private static final Set<String> COUNT_FIELDS = Set.of("rawSize", "rawCount", "parsedCount", "returnedCount",
             "afterBlockedCount", "afterStrictCount", "formattedBeforeDedupCount", "afterDedupCount", "afterFilterCount");
     private static final Set<String> FAILURE_CLASSES = Set.of("NONE", "OK", "UNKNOWN", "TRUE_ZERO", "FILTER_ZERO",
@@ -31,7 +33,8 @@ final class ChatWorkflowRequestTraceEnvelope {
             "web.reconcile.olderRejectedCount", "web.reconcile.corroboratedCount", "web.reconcile.elapsedMs");
     private static final List<String> RECONCILIATION_CONTENT_KEYS = List.of(
             "web.legacy.adoptedContentKeys", "web.codex.adoptedContentKeys",
-            "web.codex.corroboratedContentKeys", "web.reconcile.conflictContentKeys");
+            "web.codex.corroboratedContentKeys", "web.reconcile.conflictContentKeys",
+            "web.openai.adoptedContentKeys");
     private static final String DUPLICATE_SEARCH_SUPPRESSED = "rag.dynamic.duplicateSearchSuppressed";
 
     private static final Set<String> SUBSYSTEM_STATES = Set.of("VERIFIED_OK", "SKIPPED_BY_POLICY",
@@ -53,11 +56,12 @@ final class ChatWorkflowRequestTraceEnvelope {
         String traceHash = correlationHash(currentTraceId());
         if (requestHash == null || traceHash == null || !traceHash.equals(TraceStore.get("trace.id"))) return;
         var rows = new java.util.LinkedHashMap<String, List<Map<String, Object>>>();
-        for (String provider : List.of("naver", "brave", "exa", "codex_auth")) {
+        for (String provider : List.of("naver", "brave", "exa", "codex_auth", "openai")) {
             String key = switch (provider) {
                 case "naver" -> "web.naver.filter.runs";
                 case "brave" -> "web.brave.attempt.runs";
                 case "exa" -> "web.exa.runs";
+                case "openai" -> OPENAI_RESPONSES_RUNS;
                 default -> "web.codex.runs";
             };
             if (!(TraceStore.get(key) instanceof List<?> source)) continue;
@@ -75,6 +79,11 @@ final class ChatWorkflowRequestTraceEnvelope {
                         if (!safe.isEmpty()) accepted.add(safe);
                     }
                     continue;
+                }
+                if ("openai".equals(provider)) {
+                    var safe = responsesSearchRow(row, start.longValue(), end.longValue(), requestHash);
+                    if (!safe.isEmpty()) accepted.add(safe);
+                    break;
                 }
                 boolean tried = Boolean.TRUE.equals(row.get("clientAttemptObserved"));
                 boolean received = Boolean.TRUE.equals(row.get("providerReceiptObserved"));
@@ -197,7 +206,17 @@ final class ChatWorkflowRequestTraceEnvelope {
             }
         }
         var internalFacts = new java.util.LinkedHashMap<String, Object>();
-        for (String urlKey : List.of("web.legacy.sourceUrls", "web.codex.sourceUrls")) {
+        boolean openAiAdmitted = rows.containsKey(OPENAI_RESPONSES_RUNS);
+        if (openAiAdmitted) internalFacts.put(OPENAI_ADMITTED, true);
+        boolean openAiReturnedEvidence = rows.getOrDefault(OPENAI_RESPONSES_RUNS, List.of()).stream()
+                .anyMatch(ChatWorkflowRequestTraceEnvelope::openAiSearchReturnedEvidence);
+        if (openAiReturnedEvidence
+                && TraceStore.get("web.openai.adoptedSnippetReferences") instanceof List<?> origins) {
+            var references = origins.stream().filter(java.lang.ref.WeakReference.class::isInstance).limit(3).toList();
+            if (!references.isEmpty()) internalFacts.put("web.openai.adoptedSnippetReferences", references);
+        }
+        for (String urlKey : List.of("web.legacy.sourceUrls", "web.codex.sourceUrls", "web.openai.sourceUrls")) {
+            if ("web.openai.sourceUrls".equals(urlKey) && !openAiReturnedEvidence) continue;
             if (TraceStore.get(urlKey) instanceof Set<?> urls && !urls.isEmpty()) {
                 var safeUrls = urls.stream().filter(String.class::isInstance).map(String.class::cast)
                         .limit(32).collect(java.util.stream.Collectors.toUnmodifiableSet());
@@ -205,6 +224,7 @@ final class ChatWorkflowRequestTraceEnvelope {
             }
         }
         for (String key : RECONCILIATION_CONTENT_KEYS) {
+            if ("web.openai.adoptedContentKeys".equals(key) && !openAiReturnedEvidence) continue;
             if (TraceStore.get(key) instanceof Set<?> contentKeys) {
                 var safeKeys = contentKeys.stream().filter(String.class::isInstance).map(String.class::cast)
                         .filter(value -> value.length() <= 320 || value.matches("url:.*#ver:[a-f0-9]{64}"))
@@ -260,6 +280,57 @@ final class ChatWorkflowRequestTraceEnvelope {
                 "nativeInputTokens", "nativeOutputTokens", "nativeCachedInputTokens")) {
             if (row.get(key) instanceof Number n && n.longValue() >= 0 && n.longValue() <= 1_000_000)
                 safe.put(key, n.longValue());
+        }
+        return Map.copyOf(safe);
+    }
+
+    static boolean openAiSearchReturnedEvidence(Map<?, ?> row) {
+        return "openai".equals(row.get("provider")) && "responses_web_search".equals(row.get("receiptKind"))
+                && "OK".equals(row.get("outcome")) && Integer.valueOf(200).equals(row.get("httpStatus"))
+                && Boolean.TRUE.equals(row.get("nativeSearchCompleted"))
+                && row.get("resultCount") instanceof Number count && count.longValue() > 0;
+    }
+
+    private static Map<String, Object> responsesSearchRow(Map<?, ?> row, long start, long end, String requestHash) {
+        if (!requestHash.equals(row.get("requestId")) || !"responses_web_search".equals(row.get("receiptKind"))
+                || !"gpt-5.6-luna".equals(row.get("model")) || !Boolean.TRUE.equals(row.get("clientAttemptObserved"))
+                || !(row.get("outcome") instanceof String outcome) || !Set.of("OK", "AUTH_OR_CONFIG", "RATE_LIMIT",
+                        "PROVIDER_ERROR", "PARSE_ERROR", "CLIENT_CANCELLED", "TIMEOUT_OR_BUDGET",
+                        "NO_COMPLETED_RESPONSE", "NO_CITATIONS", "NO_PROVIDER_CITATIONS",
+                        "CITATION_NORMALIZATION_REJECTED", "CITATION_ORIGIN_UNCONFIRMED",
+                        "CITATION_ORIGIN_ACCESS_BLOCKED", "CITATION_ORIGIN_BUDGET").contains(outcome)) return Map.of();
+        boolean received = Boolean.TRUE.equals(row.get("providerReceiptObserved"));
+        int status = row.get("httpStatus") instanceof Integer code ? code : 0;
+        if (received && (status < 100 || status > 599) || !received && status != 0) return Map.of();
+        var safe = new java.util.LinkedHashMap<String, Object>();
+        for (String key : List.of("provider", "model", "receiptKind", "requestId", "retrievalExecutionId",
+                "searchExecutionId", "providerAttemptId")) {
+            safe.put(key, row.get(key));
+        }
+        safe.put("outcome", outcome);
+        safe.put("requestCount", 1);
+        safe.put("requestCountScope", "client_attempt");
+        safe.put("clientAttemptObserved", true);
+        safe.put("providerReceiptObserved", received);
+        if (received) safe.put("httpStatus", status);
+        if (received) {
+            for (String key : List.of("providerRequestIdHash", "providerResponseIdHash")) {
+                if (row.get(key) instanceof String hash && hash.matches("hash:[a-f0-9]{12}")) safe.put(key, hash);
+            }
+            if (row.get("nativeModel") instanceof String model
+                    && model.matches("gpt-5\\.6-luna(?:-\\d{4}-\\d{2}-\\d{2})?")) safe.put("nativeModel", model);
+        }
+        if (row.get("failureReason") instanceof String reason && Set.of("ANNOTATION_OFFSET_INVALID",
+                "ANNOTATION_URL_REJECTED", "INLINE_LINK_URL_REJECTED", "INLINE_LINK_DIFFERENT_DOCUMENT",
+                "EXCERPT_UNUSABLE").contains(reason)) safe.put("failureReason", reason);
+        safe.put("startedAtEpochMs", start);
+        safe.put("finishedAtEpochMs", end);
+        safe.put("latencyMs", end - start);
+        if (row.get("nativeSearchCompleted") instanceof Boolean completed) safe.put("nativeSearchCompleted", completed);
+        for (String key : List.of("nativeSearchCalls", "nativeSearchRequests", "resultCount", "returnedCount", "rawSize", "parsedCount",
+                "afterFilterCount", "nativeInputTokens", "nativeOutputTokens", "nativeCachedInputTokens",
+                "citationInvalidOffsetCount", "citationInvalidUrlCount", "citationMissingExcerptCount")) {
+            if (row.get(key) instanceof Integer count && count >= 0 && count <= 1_000_000) safe.put(key, count);
         }
         return Map.copyOf(safe);
     }

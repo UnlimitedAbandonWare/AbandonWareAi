@@ -1,9 +1,22 @@
 package com.example.lms.service;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.orchestration.OrchestrationHints;
+import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.rag.detector.QueryRiskClassifier;
+import com.example.lms.service.rag.detector.RiskBand;
+import com.example.lms.search.SearchQueryConstraints;
+import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.service.guard.PIISanitizer;
+import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.HybridWebSearchProvider;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.util.HashUtil;
+import com.example.lms.util.QueryTypeHeuristics.ScopedEntity;
 import com.example.lms.service.rag.QueryUtils;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.trace.SafeRedactor;
@@ -40,7 +53,31 @@ final class ChatWebRetrievalStep {
                              ContentRetriever webSearchRetriever, BooleanSupplier optionalFallback) {
         long webStartedNs = System.nanoTime();
         try {
-            List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever, webSearchRetriever);
+            if (request.approvedEvidence() == null && request.hints() != null && request.hints().isAllowWeb()
+                    && !request.lowBudget() && !request.hints().isStrikeMode() && !request.hints().isBypassMode()
+                    && !request.hints().isWebRateLimited() && webSearchRetriever instanceof WebSearchRetriever standard) {
+                var guard = GuardContextHolder.get();
+                String original = guard == null || guard.getUserQuery() == null || guard.getUserQuery().isBlank()
+                        ? request.query() : guard.getUserQuery();
+                if (WebSearchRetriever.requestsOfficialDocument(original)) {
+                    Object budget = request.metadata() == null ? null : request.metadata().get("webBudgetMs");
+                    long remaining = budget instanceof Number value && value.longValue() > 0L
+                            ? value.longValue() : Long.MAX_VALUE;
+                    Object mode = request.metadata() == null ? null : request.metadata().get("searchMode");
+                    if ((ChatRunExecutionContext.current() != null || TimeBudgetContext.get() != null)
+                            && (mode == null || "AUTO".equalsIgnoreCase(mode.toString()))) {
+                        // This single requested origin is not an index fan-out. Apply the existing
+                        // exact-document limit and answer reserve against the active request and stage deadlines.
+                        Object planBudget = request.metadata() == null ? null : request.metadata().get("plan.webBudgetMs");
+                        long limit = planBudget instanceof Number value ? value.longValue() : Long.MAX_VALUE;
+                        remaining = Math.min(limit, TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
+                    }
+                    var document = standard.fetchRequestedOfficialDocument(original, remaining, request.metadata());
+                    if (document != null) return List.of(document);
+                }
+            }
+            List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
+                    webSearchRetriever, optionalFallback);
             return applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
         } finally {
             long elapsedMs = Math.max(0L, (System.nanoTime() - webStartedNs) / 1_000_000L);
@@ -50,7 +87,8 @@ final class ChatWebRetrievalStep {
 
     private static List<Content> retrievePrimary(Request request, HybridLookup hybrid,
                                                 ContentRetriever analyzeWebSearchRetriever,
-                                                ContentRetriever webSearchRetriever) {
+                                                ContentRetriever webSearchRetriever,
+                                                BooleanSupplier optionalFallback) {
         String finalQuery = request.query();
         int plateLimit = request.limit();
         Long sessionIdLong = request.sessionId();
@@ -66,11 +104,13 @@ final class ChatWebRetrievalStep {
         // The supplier validated provider identity and request scope before returning these snippets.
         int prefetchLimit = Math.min(plateLimit, forceLightSearchMode ? 8 : 12);
         List<Content> prefetched = List.of();
+        String prefetchQuery = primaryQuery;
         if (hints != null && hints.isAllowWeb()) {
             prefetched = matchingPrefetchedWebContents(metaHints, primaryQuery, prefetchLimit);
             if (prefetched.isEmpty() && finalQuery != null && !finalQuery.isBlank()
                     && !logicalQuery(finalQuery).equals(logicalQuery(primaryQuery))) {
                 prefetched = matchingPrefetchedWebContents(metaHints, finalQuery, prefetchLimit);
+                prefetchQuery = finalQuery;
             }
             // Legacy in-process FORCE_LIGHT callers can supply snippets without identity metadata.
             // A partially supplied or mismatched identity never enters this compatibility path.
@@ -80,10 +120,17 @@ final class ChatWebRetrievalStep {
                 prefetched = prefetchedWebContents(metaHints, prefetchLimit, true);
             }
         }
+        List<ScopedEntity> comparisonOperands = request.useWebOnly() && !forceLightSearchMode
+                && approvedToolWebEvidence == null && !prefetched.isEmpty()
+                && route == DynamicRagRoute.WEB_SEARCH_RAG
+                ? comparisonOperands(finalQuery) : List.of();
+        List<Content> comparisonPrefetch = prefetched;
+        List<ScopedEntity> missingOperands = comparisonOperands.stream()
+                .filter(entity -> comparisonPrefetch.stream().noneMatch(doc -> mentionsWithLocator(doc, entity))).toList();
         if (approvedToolWebEvidence == null && !prefetched.isEmpty()
                 && (forceLightSearchMode || route == DynamicRagRoute.LITE_RAG
                     || (route == DynamicRagRoute.WEB_SEARCH_RAG
-                        && (queries.size() == 1 || prefetched.size() >= 3)))) {
+                        && (queries.size() == 1 || (prefetched.size() >= 3 && missingOperands.isEmpty()))))) {
             TraceStore.put("retrieval.web.matchedPrefetch.used", true);
             TraceStore.put("rag.dynamic.duplicateSearchSuppressed", true);
             TraceStore.inc("rag.dynamic.dedupedCount");
@@ -92,7 +139,10 @@ final class ChatWebRetrievalStep {
                 TraceStore.put("search.mode.lightPrefetch.hybridBypass.count", prefetched.size());
                 TraceStore.put("search.mode.lightPrefetch.hybridBypass.reason", "prefetched_web_evidence");
             }
-            return prefetched;
+            return queries.size() == 1
+                    ? recoverComparisonGap(request, primaryQuery, prefetchQuery, prefetched, comparisonOperands,
+                            missingOperands, webSearchRetriever, optionalFallback)
+                    : prefetched;
         }
         List<Content> fused;
         if (preLlmRetrievalBudgetLow) {
@@ -124,8 +174,7 @@ final class ChatWebRetrievalStep {
                 boolean steerWebRoute = route == DynamicRagRoute.WEB_SEARCH_RAG;
                 int maxQueries = steerWebRoute ? DynamicRagRoute.WEB_SEARCH_RAG.maxQueries() : 1;
                 for (String branch : queries.stream().limit(maxQueries).toList()) {
-                    if (!prefetched.isEmpty() && (logicalQuery(branch).equals(logicalQuery(primaryQuery))
-                            || (finalQuery != null && logicalQuery(branch).equals(logicalQuery(finalQuery))))) {
+                    if (!prefetched.isEmpty() && logicalQuery(branch).equals(logicalQuery(prefetchQuery))) {
                         TraceStore.put("rag.dynamic.duplicateSearchSuppressed", true);
                         TraceStore.inc("rag.dynamic.dedupedCount");
                         continue;
@@ -149,10 +198,190 @@ final class ChatWebRetrievalStep {
             TraceStore.inc("rag.dynamic.searchCalls");
             fused = hybrid.retrieve(hasPlan ? queries : request.planned(), plateLimit, sessionIdLong, metaHints);
         }
-        if (approvedToolWebEvidence != null || prefetched.isEmpty()) return fused;
+        if (approvedToolWebEvidence != null) return fused;
+        if (prefetched.isEmpty()) {
+            if (request.useWebOnly() && !forceLightSearchMode && route == DynamicRagRoute.WEB_SEARCH_RAG
+                    && queries.size() == 1 && fused != null && !fused.isEmpty()) {
+                var operands = comparisonOperands(finalQuery);
+                if (operands.size() == 2) {
+                    var missing = operands.stream()
+                            .filter(operand -> fused.stream().noneMatch(doc -> mentionsWithLocator(doc, operand)))
+                            .toList();
+                    return recoverComparisonGap(request, primaryQuery, primaryQuery, fused, operands, missing,
+                            webSearchRetriever, optionalFallback);
+                }
+            }
+            return fused;
+        }
         TraceStore.put("retrieval.web.matchedPrefetch.used", true);
         if (fused == null || fused.isEmpty()) return prefetched;
-        // Bound the combined pool while keeping a matched source available to the reranker.
+        return mergePrefetch(prefetched, fused, comparisonOperands, missingOperands, plateLimit);
+    }
+
+    private static List<ScopedEntity> comparisonOperands(String question) {
+        var intent = QueryIntentSignals.analyze(question);
+        if (!intent.hasExternalComparisonCue() || intent.comparisonOperands().size() < 2) return List.of();
+        String scope = Objects.toString(intent.domain(), "");
+        return intent.comparisonOperands().stream().map(name -> new ScopedEntity(scope, name)).toList();
+    }
+
+    private static List<Content> recoverComparisonGap(Request request, String primaryQuery, String prefetchQuery,
+            List<Content> prefetched, List<ScopedEntity> operands, List<ScopedEntity> missing,
+            ContentRetriever webSearch, BooleanSupplier optionalFallback) {
+        if (operands.size() != 2 || missing.size() > 1 || request.limit() < 2) return prefetched;
+        WebSearchRetriever authorityRetriever = webSearch instanceof WebSearchRetriever standard ? standard : null;
+        ScopedEntity authorityTarget = missing.isEmpty()
+                ? missingOfficialOperand(request, prefetched, operands, authorityRetriever) : null;
+        boolean authorityGap = authorityTarget != null;
+        if (missing.isEmpty() && !authorityGap) return prefetched;
+        ScopedEntity target = authorityGap ? authorityTarget : missing.get(0);
+        if (authorityGap) TraceStore.put("rag.dynamic.comparisonAuthorityGap", true);
+        var hints = request.hints();
+        var metadata = request.metadata();
+        var guard = GuardContextHolder.get();
+        var searchMode = Objects.toString(metadata.get("searchMode"), "");
+        if (request.lowBudget() || hints.isStrikeMode() || hints.isBypassMode() || webHardDown(hints)
+                || webSearch == null || "OFF".equalsIgnoreCase(searchMode) || "FORCE_LIGHT".equalsIgnoreCase(searchMode)
+                || (guard != null && (guard.isOfficialOnly() || guard.getDomainProfile() != null))
+                || Boolean.parseBoolean(Objects.toString(metadata.get("officialOnly"), "false"))
+                || metadata.get("domainProfile") != null
+                || WebSearchRetriever.hasTerminalProviderReceipt()
+                || "live".equals(TraceStore.get("web.codex.control"))
+                || "only".equals(TraceStore.get("web.codex.control"))
+                // The standard retriever cannot enforce an explicitly pinned prefetch scope.
+                || !canonicalScopeValues(metadata.get("webProviders")).isEmpty()
+                || !canonicalScopeValues(metadata.get("webFilterScope")).isEmpty()
+                || !canonicalScopeValues(metadata.get("webFreshness")).isEmpty()) {
+            TraceStore.put("rag.dynamic.comparisonGapSearch", "search_policy");
+            return prefetched;
+        }
+
+        String alternate = target.searchTerms();
+        if (authorityGap) alternate += target.name().matches("(?s).*\\p{IsHangul}.*") ? " 공식 자료" : " official sources";
+        if (logicalQuery(alternate).equals(logicalQuery(primaryQuery))
+                || logicalQuery(alternate).equals(logicalQuery(prefetchQuery))
+                || !SearchQueryConstraints.preserves(request.query(), alternate)
+                || !SearchQueryConstraints.preserves(primaryQuery, alternate)
+                || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(request.query())
+                || PIISanitizer.containsPrivateData(request.query()) || PIISanitizer.containsPrivateData(alternate)) {
+            TraceStore.put("rag.dynamic.comparisonGapSearch", "query_constraints");
+            return prefetched;
+        }
+
+        var current = TimeBudgetContext.get();
+        if (Thread.currentThread().isInterrupted() || (current != null && current.cancelled())) {
+            throw new java.util.concurrent.CancellationException("comparison search cancelled");
+        }
+        long configured = Math.min(1_500L, Objects.requireNonNullElse(hints.getWebBudgetMs(), 1_500L));
+        long budget = TimeBudgetContext.capOptionalWaitMillis(configured, 5_000L);
+        var searchBudget = SelfAskSearchBudget.current();
+        if (budget < 600L || !optionalFallback.getAsBoolean()
+                || searchBudget == null || !searchBudget.tryDistinctExpansion(prefetchQuery, alternate)) {
+            TraceStore.put("rag.dynamic.comparisonGapSearch", "budget_or_policy");
+            return prefetched;
+        }
+
+        var scopedMetadata = new LinkedHashMap<>(metadata);
+        scopedMetadata.keySet().removeIf(key -> key.startsWith("prefetch.web."));
+        scopedMetadata.put("webBudgetMs", budget);
+        scopedMetadata.put("enableSelfAsk", "false");
+        var query = QueryUtils.buildQuery(alternate, request.sessionId(), null, scopedMetadata);
+        var previous = TimeBudgetContext.scopedBudget();
+        Object reserve = TraceStore.get("web.answerReserveMs");
+        // The child deadline has already deducted the question's answer reserve.
+        TimeBudgetContext.set(current == null ? new TimeBudget(budget) : current.cappedTo(budget));
+        TraceStore.putInternal("web.answerReserveMs", 0L);
+        try {
+            ChatRunExecutionContext.reportRagStage("search_expansion_started",
+                    authorityGap ? "missing official comparison evidence" : "missing comparison operand");
+            List<Content> found;
+            if (authorityGap) {
+                TraceStore.inc("rag.dynamic.searchCalls");
+                found = authorityRetriever.retrieveComparisonAuthority(query).stream()
+                        .filter(doc -> mentionsWithLocator(doc, target))
+                        .filter(authorityRetriever::isCleanOfficialComparisonSource).toList();
+            } else {
+                found = searchWeb(query, false, null, webSearch);
+            }
+            if (found == null || found.stream().noneMatch(doc -> mentionsWithLocator(doc, target))) {
+                TraceStore.put("rag.dynamic.comparisonGapSearch", authorityGap ? "authority_not_found" : "no_complement");
+                return prefetched;
+            }
+            TraceStore.put("rag.dynamic.comparisonGapSearch", authorityGap ? "authority_recovered" : "recovered");
+            return mergePrefetch(prefetched, found, operands, List.of(target), request.limit());
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            TraceStore.put("rag.dynamic.comparisonGapSearch", "search_unavailable");
+            return prefetched;
+        } finally {
+            TraceStore.putInternal("web.answerReserveMs", reserve);
+            if (previous == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(previous);
+        }
+    }
+
+    private static ScopedEntity missingOfficialOperand(Request request, List<Content> prefetched,
+            List<ScopedEntity> operands, WebSearchRetriever retriever) {
+        var intent = QueryIntentSignals.analyze(request.query());
+        var guard = GuardContextHolder.get();
+        if (retriever == null || !intent.comparisonOnly() || intent.hasNegationOrException()
+                || org.springframework.util.StringUtils.hasText(intent.conditionQualifier())
+                || QueryRiskClassifier.classify(request.query(), null) == RiskBand.HIGH
+                || (guard != null && guard.isSensitiveTopic())) {
+            return null;
+        }
+        try {
+            if (!retriever.comparisonSourcesUncertain(prefetched)) return null;
+            var official = prefetched.stream().filter(retriever::isCleanOfficialComparisonSource).toList();
+            return operands.stream()
+                    .filter(operand -> official.stream().noneMatch(doc -> mentionsWithLocator(doc, operand)))
+                    .findFirst().orElse(null);
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            TraceStore.put("rag.dynamic.comparisonGapSearch", "authority_unavailable");
+            return null;
+        }
+    }
+
+    private static boolean webHardDown(OrchestrationHints hints) {
+        return hints.isWebRateLimited()
+                || Boolean.TRUE.equals(TraceStore.get("web.hardDown"))
+                || Boolean.TRUE.equals(TraceStore.get("orch.webRateLimited.effective"))
+                || Boolean.TRUE.equals(TraceStore.get("orch.webRateLimited"))
+                || TraceStore.getLong("web.await.skipped.count") >= 2
+                || List.of("webSearch.providerFailureClass", "webSearch.failureClass", "web.failureClass",
+                        "web.naver.failureClass", "web.brave.failureReason", "web.brave.httpStatus",
+                        "web.analyze.plannedSearch.failureReason", "web.analyze.partialSearch.failureReason",
+                        "web.analyze.fallbackSearch.failureReason").stream()
+                        .map(key -> Objects.toString(TraceStore.get(key), "").toLowerCase(Locale.ROOT))
+                        .anyMatch(status -> status.contains("auth") || status.contains("rate_limit")
+                                || status.contains("rate-limit") || status.matches("(?:http-)?(?:401|403|429)"));
+    }
+
+
+    private static boolean mentionsWithLocator(Content doc, ScopedEntity entity) {
+        return RagEvidenceAttributionService.publicWebLocatorKey(doc) != null
+                && entity.isMentionedIn(doc.textSegment().text());
+    }
+
+    private static List<Content> mergePrefetch(List<Content> prefetched, List<Content> fused,
+            List<ScopedEntity> comparisonOperands, List<ScopedEntity> missingOperands, int plateLimit) {
+        if (plateLimit >= 2 && !missingOperands.isEmpty()) {
+            var complementary = fused.stream()
+                    .filter(doc -> missingOperands.stream().anyMatch(entity -> mentionsWithLocator(doc, entity)))
+                    .findFirst();
+            if (complementary.isPresent()) {
+                var carried = prefetched.stream().filter(doc -> comparisonOperands.stream()
+                        .anyMatch(entity -> !missingOperands.contains(entity) && mentionsWithLocator(doc, entity)))
+                        .findFirst().orElse(prefetched.get(0));
+                TraceStore.put("rag.dynamic.comparisonEvidenceRecovered", true);
+                return java.util.stream.Stream.concat(java.util.stream.Stream.of(carried, complementary.get()),
+                        java.util.stream.Stream.concat(prefetched.stream(), fused.stream()))
+                        .distinct().limit(plateLimit).toList();
+            }
+        }
         return java.util.stream.Stream.concat(prefetched.stream(), fused.stream())
                 .distinct().limit(plateLimit).toList();
     }
@@ -387,6 +616,7 @@ final class ChatWebRetrievalStep {
         if (snippet == null || snippet.isBlank()) {
             return null;
         }
+        String retainedResult = snippet;
         snippet = snippet.trim();
 
         String sourceUrl = declaredPrefetchUrl(metadata);
@@ -402,6 +632,10 @@ final class ChatWebRetrievalStep {
         }
         metadata.put("url", sourceUrl);
         metadata.putIfAbsent("source", sourceUrl);
+        if (HybridWebSearchProvider.isAdoptedOpenAiSnippet(retainedResult, sourceUrl)) {
+            metadata.put("openaiAdopted", "true");
+            metadata.put("provider", "openai");
+        }
         copyMetadataAliasIfAbsent(metadata, "retrieval_lane", "retrievalLane", "lane", "query_branch");
         metadata.putIfAbsent("retrieval_lane", "prefetch.web");
         metadata.putIfAbsent("prefetch.web.source", "controller_prefetch");

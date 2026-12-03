@@ -5655,8 +5655,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       heartbeatFields.get('liveStream').small.textContent.includes('stream:model_wait') &&
       staleAssistant.dataset.state === 'pending' &&
       staleAssistant.dataset.waitMs === '65000' &&
-      staleAssistant.getAttribute('aria-label') === 'Planning' &&
-      nodeText(staleAssistant).includes('Planning'),
+      staleAssistant.getAttribute('aria-label') === '요청을 준비하는 중' &&
+      nodeText(staleAssistant).includes('요청을 준비하는 중'),
     `open SSE without data should expose stale model wait without fake completion or a blank bubble: stream=${elements.get('streamStatus').textContent} state=${staleAssistant.dataset.state} wait=${staleAssistant.dataset.waitMs} label=${staleAssistant.getAttribute('aria-label')} text=${staleAssistant.textContent}`
   );
   assert(
@@ -5742,7 +5742,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   assert(
     !context.__cancelOrder.includes('abort') &&
       deadlineAssistant.dataset.state === 'pending' &&
-      nodeText(deadlineAssistant).includes('Planning') && deadlineAssistant.getAttribute('aria-label') === 'Planning' &&
+      nodeText(deadlineAssistant).includes('요청을 준비하는 중') &&
+      deadlineAssistant.getAttribute('aria-label') === '요청을 준비하는 중' &&
       elements.get('coreStatusRail').dataset.coreStatus === 'streaming' &&
       elements.get('streamStatus').textContent.includes('client-wait:95000ms') &&
       elements.get('streamStatus').textContent.includes('next:stop_or_wait'),
@@ -6690,7 +6691,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
 
   fetchCalls.length = 0;
   context.__streamMode = 'empty-after-cancel';
-  vm.runInContext('clearActiveRunIdentity(); pendingStopBeforeToken = null;', context);
+  vm.runInContext('clearActiveRunIdentity(); unconfirmedSubmissionFences.clear(); pendingStopBeforeToken = null;', context);
   elements.get('messageInput').value = 'post cancel empty stream question';
   const emptyStreamChildrenBefore = chatWindow.children.length;
   const emptyStreamAnswerEventsBefore = dispatchedEvents.filter((event) => event.type === 'brain-state:answer').length;
@@ -6855,7 +6856,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     pendingAssistant?.dataset?.speaker === 'assistant' &&
       pendingAssistant?.dataset?.state === 'pending' &&
       pendingAssistant.getAttribute('role') === 'article' &&
-      pendingAssistant.getAttribute('aria-label') === 'Planning',
+      pendingAssistant.getAttribute('aria-label') === '요청을 준비하는 중',
     `pending assistant bubble should expose speaker and pending state: speaker=${pendingAssistant?.dataset?.speaker} state=${pendingAssistant?.dataset?.state} role=${pendingAssistant?.getAttribute('role')} label=${pendingAssistant?.getAttribute('aria-label')}`
   );
   context.__resolvePendingStream();
@@ -7860,7 +7861,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     elements.get('traceStatus').textContent = 'ready';
     elements.get('coreStatusRail').dataset.coreStatus = 'idle';
     vm.runInContext(
-      'clearActiveRunIdentity(); pendingStopBeforeToken = null; streamCancelRequested = false; streamRenderSuppressed = false;',
+      'clearActiveRunIdentity(); unconfirmedSubmissionFences.clear(); ' +
+        'pendingStopBeforeToken = null; streamCancelRequested = false; streamRenderSuppressed = false;',
       context
     );
     context.__streamMode = 'w1-sse-frames';
@@ -7989,7 +7991,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     elements.get('coreStatusRail').dataset.coreStatus = 'idle';
     sessionStorageBacking.clear();
     vm.runInContext(
-      'clearActiveRunIdentity(); forgetCurrentSessionId(); pendingStopBeforeToken = null; ' +
+      'clearActiveRunIdentity(); unconfirmedSubmissionFences.clear(); forgetCurrentSessionId(); pendingStopBeforeToken = null; ' +
         'streamCancelRequested = false; streamRenderSuppressed = false; sendMessageInFlight = false; ' +
         'state.latestEvidenceRailItems = []; state.latestVisibleTurnEvidence = null; ' +
         'lastAssistantModelFallback = null; chatAccessState = "ready"; resetCurrentTurnHealthOverlay();',
@@ -9472,6 +9474,54 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     zeroProvenancePanel && zeroProvenancePanel.hidden === true && zeroProvenancePanel.dataset.emptyProvenance === 'true',
     `zero-evidence provenance panel must be hidden to avoid duplicate empty boxes: hidden=${zeroProvenancePanel?.hidden} dataset=${JSON.stringify(zeroProvenancePanel?.dataset)}`
   );
+
+  // d13: observed stream events reach the pending wait view with admin trace off.
+  const bridgeBubble = fakeElement('assistant-progress-bridge');
+  const renderBridgeEvent = vm.runInContext('renderChatEvent', context);
+  vm.runInContext('markAssistantClientWait', context)(bridgeBubble, 0);
+  const bridgeWaitRow = bridgeBubble.querySelector('[data-wait-progress]');
+  assert(bridgeWaitRow, 'progress bridge fixture must have a mounted wait row');
+  const originalProgressView = context.window.AwxChatProgressView;
+  const originalMechanismMap = context.window.AwxChatMechanismMap;
+  const originalTraceToggle = traceFixtureToggle.checked;
+  const observedBlocks = [];
+  const cleanedWaitRows = [];
+  try {
+    traceFixtureToggle.checked = false;
+    context.window.AwxChatProgressView = {
+      observeBlocks: (bubble, observation) => observedBlocks.push({ bubble, observation })
+    };
+    context.window.AwxChatMechanismMap = {
+      cleanupWaitCube: (row) => cleanedWaitRows.push({ row, parent: row.parentElement })
+    };
+    const blocks = [{ id: 'rewrite', status: 'running' }];
+    const pipelineSnapshot = { answerMode: 'DIRECT_ANSWER' };
+    const traceSignal = { requestIdHash: 'observed-request-hash' };
+    for (const [type, requestHash] of [['transformer', 'bubble-request-hash'], ['trace', '']]) {
+      bridgeBubble.dataset.streamRequestHash = requestHash;
+      renderBridgeEvent({ type, blocks, pipelineSnapshot, traceSignal, meta: { status: 'running' } }, bridgeBubble);
+      const call = observedBlocks.shift();
+      assert(call?.bubble === bridgeBubble && call.observation.blocks?.[0]?.id === 'rewrite' &&
+        call.observation.pipelineSnapshot?.answerMode === 'DIRECT_ANSWER' &&
+        call.observation.traceSignal?.requestIdHash === traceSignal.requestIdHash &&
+        call.observation.status === 'running' && call.observation.seed === (requestHash || traceSignal.requestIdHash) &&
+        observedBlocks.length === 0,
+      `${type} must forward one observation with blocks, pipeline, trace status and request seed while admin trace is off`);
+    }
+    renderBridgeEvent({ type: 'evidence', evidence: [{ marker: 'W1', source: 'https://docs.example.test/d13' }] }, bridgeBubble);
+    const evidenceCall = observedBlocks.shift();
+    assert(evidenceCall?.bubble === bridgeBubble && evidenceCall.observation.evidenceCount === 1 &&
+      observedBlocks.length === 0, 'evidence must forward the observed source count to the same pending bubble');
+
+    vm.runInContext('clearAssistantPendingPlaceholder', context)(bridgeBubble);
+    assert(cleanedWaitRows.length === 1 && cleanedWaitRows[0].row === bridgeWaitRow &&
+      cleanedWaitRows[0].parent === bridgeBubble && !bridgeBubble.querySelector('[data-wait-progress]'),
+    'clearing the pending placeholder must release the wait cube before removing its row');
+  } finally {
+    context.window.AwxChatProgressView = originalProgressView;
+    context.window.AwxChatMechanismMap = originalMechanismMap;
+    traceFixtureToggle.checked = originalTraceToggle;
+  }
 
   console.log('[AWX][chat-ui] stream heartbeat contract OK');
 })().catch((error) => {

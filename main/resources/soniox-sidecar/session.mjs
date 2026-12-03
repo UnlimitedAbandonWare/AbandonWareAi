@@ -1,12 +1,17 @@
 // The only speech boundary: volatile PCM in, bounded transcription events out.
 // SDK token finality is not utterance finality. No audio/text is logged or persisted.
-export function createSession({ sdk, emit, fail, connectTimeoutMs = 8000, wallTimeoutMs = 600000, finishTimeoutMs = 3000 }) {
-  let closed = false, ready = false, finishing = false, providerFinished = false, sequence = 0, bytes = 0, revision = 0, utterance = 0;
+export function createSession({ sdk, model, emit, fail, connectTimeoutMs = 8000, wallTimeoutMs = 600000, finishTimeoutMs = 3000 }) {
+  let closed = false, ready = false, finishing = false, providerFinished = false, bytes = 0, revision = 0, utterance = 0;
+  let expectedSequence = null;
   let committed = '', partial = '', timer, connectionTimer, finishTimer, processedMs = 0;
   let committedWords = [], partialWords = [];
   const listeners = [];
   const on = (name, handler) => { listeners.push([name, handler]); sdk.on(name, handler); };
   const runtime = { provider: 'soniox', device: 'remote', reason: 'primary', transport: 'node_sdk' };
+  if (typeof model === 'string' && /^stt-rt-v[456]$/.test(model)) {
+    runtime.model = model;
+    runtime.modelEvidence = 'configured_provider_model';
+  }
   function close() {
     if (closed) return;
     closed = true; ready = false; clearTimeout(timer); clearTimeout(connectionTimer); clearTimeout(finishTimer);
@@ -40,7 +45,7 @@ export function createSession({ sdk, emit, fail, connectTimeoutMs = 8000, wallTi
     partial = ''; partialWords = []; let ended = false;
     for (const token of result.tokens) {
       if (typeof token.text !== 'string' || token.text.length > 2048) return error('ASR_TRANSCRIPT_LIMIT');
-      if (token.text === '<end>' && token.is_final) { ended = true; continue; }
+      if ((token.text === '<end>' || token.text === '<fin>') && token.is_final) { ended = true; continue; }
       if (token.text.startsWith('<')) continue;
       if (token.is_final) committed += token.text;
       else partial += token.text;
@@ -85,13 +90,15 @@ export function createSession({ sdk, emit, fail, connectTimeoutMs = 8000, wallTi
         const frame = JSON.parse(line);
         if (frame.type === 'finish' && Object.keys(frame).length === 1) { void finish(); return; }
         if (!ready || finishing) throw new Error();
-        if (!Number.isSafeInteger(frame.seq) || frame.seq !== sequence || typeof frame.pcm !== 'string'
+        if (!Number.isSafeInteger(frame.seq) || frame.seq < 0) throw new Error();
+        if (expectedSequence === null) expectedSequence = frame.seq;
+        if (frame.seq !== expectedSequence || typeof frame.pcm !== 'string'
             || frame.pcm.length > 10240 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(frame.pcm)) throw new Error();
         const pcm = Buffer.from(frame.pcm, 'base64');
         if (!pcm.length || pcm.length > 7680 || pcm.length % 640 || bytes + pcm.length > 19200000) throw new Error();
         if (bytes + pcm.length > (processedMs + 5000) * 32) return error('ASR_BACKPRESSURE');
         sdk.sendAudio(pcm); // ws/SDK owns its send buffer; do not zero it before the send completes.
-        bytes += pcm.length; sequence++;
+        bytes += pcm.length; expectedSequence++;
         emit({ type: 'ack', seq: frame.seq, scope: 'node_sdk_accepted', queueLength: 0 });
       } catch { error('ASR_PROTOCOL_FAILED'); }
     }, close, finish

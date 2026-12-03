@@ -747,6 +747,9 @@ public final class RagControlRuntimeAdapter {
             Object originalReason = TraceStore.get("finalAnswer.originalReleaseReason");
             boolean unresolved = switch (String.valueOf(verificationStatus)) {
                 case "unknown", "fail_soft", "insufficient", "partial" -> true;
+                case "rejected" -> verificationKnown && citableCount == 0
+                        && "verification_rejected".equals(originalReason)
+                        && Boolean.TRUE.equals(TraceStore.get("finalAnswer.recoveredFeatureGuidance"));
                 case "not_run" -> !verificationKnown && citableCount == 0
                         && ("verification_not_required".equals(originalReason)
                                 || "general_background_without_verified_evidence".equals(originalReason));

@@ -1,5 +1,10 @@
-param([int]$MaxPredict=400,[string]$RunId=('bench-'+(Get-Date -Format 'yyyyMMdd-HHmmss')))
-# rb-13 GPU bench suite: 3 coding prompts x (positive :11437 qwen3.5:9b, neutral :11438 hermes4:14b-q5-64k).
+param(
+  [int]$MaxPredict = 400,
+  [string]$RunId = ('bench-' + (Get-Date -Format 'yyyyMMdd-HHmmss')),
+  [string]$NeutralModel = 'hermes4:14b-q5',
+  [int]$Ctx = 8192
+)
+# rb-13 GPU bench suite: 3 coding prompts per model on positive :11437 and neutral :11438.
 # Appends one JSON line per run to docs\bench-results.jsonl (UTF-16LE, keep encoding).
 # FAIL flag: 3060 peak >10500 MiB or 3090 peak >18000 MiB. No model pull/delete; keep_alive=0 unload.
 $root = Split-Path -Parent $PSScriptRoot
@@ -7,7 +12,7 @@ $bench = Join-Path $PSScriptRoot 'bench-model.ps1'
 $out = Join-Path $root 'docs\bench-results.jsonl'
 $targets = @(
   @{ branch='positive'; port=11437; model='qwen3.5:9b';      gpu=0; failPeakMiB=10500 },
-  @{ branch='neutral';  port=11438; model='hermes4:14b-q5-64k'; gpu=1; failPeakMiB=18000 }
+  @{ branch='neutral';  port=11438; model=$NeutralModel; gpu=1; failPeakMiB=18000 }
 )
 $prompts = @(
   @{ id='merge-intervals'; text='Write a TypeScript function `mergeIntervals(xs: [number,number][]): [number,number][]` that merges overlapping intervals, plus 4 Jest test cases including edge cases. Code only.' },
@@ -25,7 +30,7 @@ foreach ($t in $targets) {
     if (-not $present) {
       $rec = [pscustomobject]@{ run_id=$RunId; branch=$t.branch; model=$t.model; port=$t.port; gpu=$t.gpu; prompt_id=$p.id; status='model-not-present-or-port-down'; fail=$true; at=(Get-Date -Format s) }
     } else {
-      $raw = & powershell -NoProfile -File $bench -Port $t.port -Model $t.model -GpuIndex $t.gpu -Ctx 8192 -Prompt $p.text -PromptId $p.id -MaxPredict $MaxPredict 2>&1
+      $raw = & powershell -NoProfile -File $bench -Port $t.port -Model $t.model -GpuIndex $t.gpu -Ctx $Ctx -Prompt $p.text -PromptId $p.id -MaxPredict $MaxPredict 2>&1
       $line = ($raw | Where-Object { "$_".Trim().StartsWith('{') } | Select-Object -Last 1)
       if ($line) {
         $rec = $line | ConvertFrom-Json

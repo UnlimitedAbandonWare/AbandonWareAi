@@ -179,6 +179,63 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @Test
+    void provisionalFeatureCriteriaDropUnverifiedVersionsAndPreserveReleaseRestrictions() {
+        String query = "언리얼 엔진에서 우선순위별로 꽤 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        var original = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87. [W1]", true, "unknown",
+                false, false, true, true, false);
+        var guidance = ChatWorkflow.provisionalFeatureRelease(original, query, "unknown", false, false);
+
+        assertEquals("verification_provisional_answer", guidance.reasonCode());
+        assertEquals("UNVERIFIED", guidance.releaseStatus());
+        assertTrue(guidance.content().contains("미리보기"));
+        assertFalse(guidance.content().contains("9.87"));
+        assertTrue(guidance.releasedEvidence().isEmpty());
+        assertFalse(guidance.knowledgeWriteAllowed());
+        assertSame(original, ChatWorkflow.provisionalFeatureRelease(original, query, "rejected", false, false));
+        assertSame(original, ChatWorkflow.provisionalFeatureRelease(original, "What is the current version?", "unknown", false, false));
+        assertSame(original, ChatWorkflow.provisionalFeatureRelease(
+                original, "기능 추천하지 마세요. 최신 버전은 무엇인가요?", "unknown", false, false));
+    }
+
+    @Test
+    void provisionalFeatureCriteriaRequireObservedEmptyRetrievalWhenVerifierSkipped() {
+        String query = "언리얼 엔진의 최근 기능 중 무엇을 우선 도입하는 게 좋나요?";
+        var original = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87.", false, "not_run",
+                false, false, true);
+        var held = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87.", false, "not_run",
+                false, false, true, true);
+
+        assertEquals("verification_not_required", original.reasonCode());
+        assertSame(held, ChatWorkflow.provisionalFeatureRelease(held, query, "not_run", false, true));
+        assertSame(original, ChatWorkflow.provisionalFeatureRelease(original, query, "not_run", false, false));
+        var guidance = ChatWorkflow.provisionalFeatureRelease(original, query, "not_run", false, true);
+        assertEquals("verification_provisional_answer", guidance.reasonCode());
+        assertTrue(guidance.content().contains("미리보기"));
+        assertFalse(guidance.content().contains("9.87"));
+        assertTrue(guidance.releasedEvidence().isEmpty());
+        assertFalse(guidance.knowledgeWriteAllowed());
+    }
+
+    @Test
+    void unavailableRecoveredVerificationCanReleaseIndependentFeatureCriteria() {
+        String query = "언리얼 엔진에서 우선순위별로 꽤 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        var rejected = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87. [W1]", true, "rejected",
+                true, false, true);
+        var bindingHold = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87. [W1]", true, "rejected",
+                true, false, true, true);
+
+        assertSame(rejected, ChatWorkflow.provisionalFeatureRelease(rejected, query, "rejected", false, false, false));
+        assertSame(bindingHold, ChatWorkflow.provisionalFeatureRelease(bindingHold, query, "rejected", false, false, true));
+        var guidance = ChatWorkflow.provisionalFeatureRelease(rejected, query, "rejected", false, false, true);
+        assertEquals("verification_provisional_answer", guidance.reasonCode());
+        assertTrue(guidance.content().contains("미리보기"));
+        assertFalse(guidance.content().contains("9.87"));
+        assertFalse(guidance.content().contains("[W1]"));
+        assertTrue(guidance.releasedEvidence().isEmpty());
+        assertFalse(guidance.knowledgeWriteAllowed());
+    }
+
+    @Test
     void teamGuidanceReplacesBlockedDraftWithIndependentUnverifiedContent() {
         String request = "원신에서 가상별이랑 좋은 조합이 뭐냐?";
         String unsupportedDraft = "다른 캐릭터의 확인되지 않은 스킬 설명. [W1](https://example.org/unbound)";
@@ -346,6 +403,35 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     private static final String CURRENT_RELEASE = "What is the latest stable ExampleKit release today?";
+
+    @Test
+    void recoversTheAdmittedPublishedOverviewWhenTheReleasedSubsetHasNoSourceBinding() {
+        String question = "원신에서 베스나가 뭐야?";
+        var registry = new com.example.lms.service.rag.knowledge.UniversalLoreRegistry();
+        registry.loadAll();
+        var turn = registry.resolveCharacterTurn(question, List.of()).orElseThrow();
+        var catalog = new RagEvidenceMetadata("D1", "LOCAL_DOC", "Catalog",
+                turn.character().getSourceUrl(), null, null, null, 1, null, null);
+        String draft = "베스나는 원신에서 등장하는 캐릭터로 여러 전투 능력을 갖고 있습니다. "
+                + "게임에서는 편성에 따라 다른 캐릭터와 역할을 분담하는 식으로 활용됩니다.";
+        var released = new ChatWorkflow.FinalVerificationReleaseDecision(draft, "UNVERIFIED",
+                "verification_supported_subset", true, false, false);
+
+        String published = ChatWorkflow.recoverPublishedCharacter(
+                question, turn, released, false, catalog, List.of(catalog)).orElseThrow();
+        assertTrue(turn.character().document().text().startsWith(published));
+        assertTrue(published.contains("겨울군 사령관"));
+        assertFalse(published.contains(draft));
+        assertTrue(ChatWorkflow.recoverPublishedCharacter(
+                question, turn, released, false, null, List.of()).isEmpty());
+        assertTrue(ChatWorkflow.recoverPublishedCharacter(
+                "원신에서 베스나 출시 일정은?", turn, released, false, catalog, List.of(catalog)).isEmpty());
+
+        var verified = new ChatWorkflow.FinalVerificationReleaseDecision(draft + " [D1]", "VERIFIED",
+                "verification_accepted", true, false, true);
+        assertTrue(ChatWorkflow.recoverPublishedCharacter(
+                question, turn, verified, false, catalog, List.of(catalog)).isEmpty());
+    }
 
     @Test
     void acceptedCharacterDetailCanCiteAnotherAdmittedPublication() {
@@ -829,13 +915,14 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void officialCitationIntentDefersPublicDraftUntilVerification(boolean officialCitation) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"true,true,false", "false,true,false", "false,false,true"})
+    void publicDraftPublicationFollowsVerificationPolicy(boolean officialCitation, boolean verificationEnabled,
+            boolean expectPublicDraft) throws Exception {
         var fixture = memoryHoldFixture();
         var workflow = fixture.workflow();
         when(fixture.modelRouter().routeMain(nullable(String.class), nullable(String.class), nullable(String.class),
                 anyInt(), nullable(String.class), nullable(String.class), anyBoolean())).thenReturn(fixture.model());
-        ReflectionTestUtils.setField(workflow, "verificationEnabled", true);
+        ReflectionTestUtils.setField(workflow, "verificationEnabled", verificationEnabled);
         ReflectionTestUtils.setField(workflow, "env", new MockEnvironment());
         ReflectionTestUtils.setField(workflow, "cancelFlags", new java.util.concurrent.ConcurrentHashMap<>());
         ReflectionTestUtils.setField(workflow, "rescueCount", new java.util.concurrent.atomic.AtomicLong());
@@ -886,12 +973,10 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         clearWorkflowState();
         try (var ignored = com.example.lms.service.chat.ChatRunExecutionContext.bind(run)) {
             workflow.continueChat(request, (ChatWorkflow.WebEvidenceSupplier) hints -> docs);
-            assertEquals(!officialCitation, run.publicHasPublished(), "provider draft publication");
-            if (officialCitation) {
-                assertTrue(published.isEmpty());
-                long calls = org.mockito.Mockito.mockingDetails(fixture.verifier()).getInvocations().size();
-                assertEquals(1, calls, "final verifier dispatch count");
-            }
+            assertEquals(expectPublicDraft, run.publicHasPublished(), "provider draft publication");
+            assertEquals(expectPublicDraft, !published.isEmpty(), "provider draft delivery");
+            long calls = org.mockito.Mockito.mockingDetails(fixture.verifier()).getInvocations().size();
+            assertEquals(verificationEnabled ? 1 : 0, calls, "final verifier dispatch count");
         } finally {
             clearWorkflowState();
             ReflectionTestUtils.invokeMethod(registry, "shutdown");
@@ -919,6 +1004,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 "NASA 아르테미스 I의 목적을 알려줘. 공식 웹 출처 한 개를 본문에 인용해서 한 문단으로 답해줘.",
                 "이 표준의 정의를 1차 자료에 근거해서 원문 링크를 함께 붙여 주세요.",
                 "두 기관 발표의 적용 시점을 비교해 줘. 공식 근거를 함께 제시해 주세요.",
+                "ExampleKit의 최신 LTS 버전은 무엇인가요? 공식 출처 링크를 알려 주세요.",
                 "방금 설명을 다시 확인하고 1차 근거도 달아 주세요.",
                 "버스 이용 방법을 정리해 줘. 운영 기관 공식 출처와 링크도 달아 줘.",
                 "Could you link to the official language documentation?",
@@ -930,8 +1016,10 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 "공식 문서를 인용해서는 안 되고 한 문단으로 답해줘.",
                 "비 공식 원문을 인용해서 두 문장으로 설명해 주세요.",
                 "공식 문서를 요약하고 커뮤니티 자료 링크를 함께 달아 주세요.",
+                "공식 문서를 요약하고 커뮤니티 자료 링크를 알려 주세요.",
                 "공식 문서를 요약하고 커뮤니티 근거를 추가해 주세요.",
                 "다음 문장을 번역해 줘. ‘공식 근거를 함께 제시해 주세요.’",
+                "다음 문장을 번역해 줘. ‘공식 출처 링크를 알려 주세요.’",
                 "다음 문장을 번역해 줘. `공식 근거를 함께 제시해 주세요.`",
                 "Please cite the non-official notes.",
                 "Rewrite this sentence: 'Please cite the official release notes.'",
@@ -1675,11 +1763,11 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         assertEarlyReturnBeforeRelease(source, promotion, release,
                 "LlmConfigurationException cfg = unwrapLlmConfigurationException",
                 "return finishEarlyResult(ChatResult.of(userMsg",
-                "LlmFastBailoutException fastBail");
+                "String modelFailureFallbackQuestion");
         assertEarlyReturnBeforeRelease(source, promotion, release,
                 "LlmFastBailoutException fastBail",
                 "return sanitizeFallbackResult(",
-                "boolean verifierFollowUp");
+                "var recoveryRun = ChatRunExecutionContext.current()");
     }
 
     @Test
@@ -1763,7 +1851,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         int next = source.indexOf(nextAnchor, branch + branchAnchor.length());
         assertTrue(branch > promotion, branchAnchor);
         assertTrue(returned > branch, returnNeedle);
-        assertTrue(next > returned, nextAnchor);
+        assertTrue(next > returned && next < release, nextAnchor);
         assertTrue(returned < release, branchAnchor + " must bypass normal release composition");
     }
 
@@ -3252,8 +3340,10 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,false", "false,false", "false,true"})
-    void weakCoverageKeepsStrictRepairAndRecoversOrdinaryDefinitions(boolean approved, boolean ordinary) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,false,false", "false,false,false", "false,true,false",
+            "true,true,true", "false,true,true"})
+    void weakCoverageKeepsStrictRepairAndRecoversOrdinaryDefinitions(boolean approved, boolean ordinary,
+            boolean currentFeatures) {
         MemoryHoldFixture fixture = memoryHoldFixture();
         ReflectionTestUtils.setField(fixture.workflow(), "env", new org.springframework.mock.env.MockEnvironment());
         ReflectionTestUtils.setField(fixture.workflow(), "verificationEnabled", true);
@@ -3284,8 +3374,10 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         var guardDecision = mock(EvidenceAwareGuard.GuardDecision.class);
         when(guardDecision.action()).thenReturn(EvidenceAwareGuard.GuardAction.REWRITE);
         when(guard.guardWithEvidence(anyString(), anyList(), anyInt(), any())).thenReturn(guardDecision);
-        String first = "The inventory handbook says equipment can be reused after inspection.";
-        String second = "The maintenance handbook says broken controls must be repaired before use.";
+        String first = currentFeatures ? "Orion Editor 4.2 marks Smart Merge as Preview."
+                : "The inventory handbook says equipment can be reused after inspection.";
+        String second = currentFeatures ? "Orion Editor 4.2 marks Batch Import as Production Ready."
+                : "The maintenance handbook says broken controls must be repaired before use.";
         var evidence = List.of(evidence("W1", "WEB", "https://example.org/inventory", null),
                 evidence("W2", "WEB", "https://example.org/maintenance", null));
         var rawWeb = List.of(
@@ -3295,7 +3387,8 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                         "url", evidence.get(1).source(), "kind", "WEB")))));
         String corrected = first + " [W1](https://example.org/inventory)\n"
                 + second + " [W2](https://example.org/maintenance)";
-        String query = ordinary ? "원신에서 스커크가 뭐냐" : "How should equipment be reused and repaired?";
+        String query = currentFeatures ? "오리온 에디터의 최근 기능 중 우선순위별로 괜찮은 기능이 무엇인가요?"
+                : ordinary ? "원신에서 스커크가 뭐냐" : "How should equipment be reused and repaired?";
         String background = "스커크는 원신에 등장하는 검사이자 타르탈리아의 스승입니다.";
         var coverageResult = coverage.ensureCoverage(draft, List.of(
                 new EvidenceAwareGuard.EvidenceDoc("https://news.naver.com/example", "Inventory handbook", first),
@@ -3314,7 +3407,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 .thenAnswer(invocation -> invocation.getArgument(0));
         when(fixture.verifier().verifyDetailed(anyString(), anyString(), eq(""), eq(draft),
                 anyString(), anyBoolean(), anyMap(), eq(false), eq(false)))
-                .thenReturn(ordinary
+                .thenReturn(ordinary && !currentFeatures
                         ? new FactVerifierService.DetailedVerificationResult(draft, "unknown", false, false, true)
                         : new FactVerifierService.DetailedVerificationResult(corrected,
                                 "corrected", true, true, false, false, approved));
@@ -3331,7 +3424,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                     (ChatWorkflow.WebEvidenceSupplier) ignored -> rawWeb);
 
             verify(guard).guardWithEvidence(eq(draft), anyList(), eq(2), any());
-            if (ordinary) {
+            if (ordinary && !currentFeatures) {
                 assertTrue(result.content().contains(background));
                 assertTrue(result.content().contains("이번 검색 근거로 확인되지 않았습니다"));
                 assertTrue(result.evidenceMetadata().isEmpty());
@@ -3345,6 +3438,11 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             assertEquals(approved, result.content().contains(first));
             assertEquals(approved, result.content().contains(second));
             assertEquals(approved ? "verified" : "withheld", TraceStore.get("guard.coverage.recoveryOutcome"));
+            if (currentFeatures) {
+                assertFalse(result.content().contains(background));
+                assertEquals(approved, result.evidenceMetadata().stream()
+                        .anyMatch(item -> evidence.get(0).source().equals(item.source())));
+            }
             verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
         } finally {
             clearWorkflowState();

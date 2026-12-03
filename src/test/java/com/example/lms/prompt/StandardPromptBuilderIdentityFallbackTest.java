@@ -41,7 +41,7 @@ class StandardPromptBuilderIdentityFallbackTest {
     }
 
     @Test
-    void unresolvedIdentityWithOnlyUncitableCandidatesAsksForAClue() {
+    void unresolvedIdentityWithOnlyUncitableCandidatesUsesExistingCluesBeforeAsking() {
         Content candidate = Content.from(TextSegment.from("The candidate contains an unrelated use of the name."));
         var ctx = PromptContext.builder()
                 .userQuery("마르델이 뭐야?")
@@ -54,8 +54,9 @@ class StandardPromptBuilderIdentityFallbackTest {
 
         assertThat(builder.buildInstructions(ctx))
                 .startsWith("### INSTRUCTIONS: The available sources give no verifiable evidence")
-                .contains("alternative spelling", "transcription", "one brief clarifying question")
-                .doesNotContain("answer cautiously from general knowledge");
+                .contains("alternative spelling", "transcription", "attachment observations",
+                        "only if an essential clue is still missing after permitted research")
+                .doesNotContain("answer cautiously from general knowledge", "where the name appeared");
     }
 
     @Test

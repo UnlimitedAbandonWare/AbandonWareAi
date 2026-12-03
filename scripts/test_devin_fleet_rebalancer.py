@@ -35,6 +35,19 @@ class DevinFleetRebalancerTests(unittest.TestCase):
         self.assertFalse(result["readyToRespawn"])
         self.assertFalse(result["retrySafe"])
 
+    def test_late_result_preserves_run_before_requesting_verification(self):
+        worker = {"worker": "w1", "run_id": "r1"}
+        row = {"run_id": "r1", "state": "NEEDS_CONFIRM", "terminal": True,
+               "accepted": False, "acceptanceStatus": "UNKNOWN"}
+        pending = {**row, "awaitingLatePublication": True, "returned": False}
+        result = reb.evaluate_worker_health(worker, pending, pid_alive_fn=lambda _: False)
+        self.assertEqual(result["action"], "RECONCILE_DELIVERY")
+        self.assertEqual(result["run_id"], "r1")
+        self.assertFalse(result["retrySafe"])
+        self.assertFalse(result["readyToRespawn"])
+        published = reb.evaluate_worker_health(worker, {**row, "returned": True}, pid_alive_fn=lambda _: False)
+        self.assertEqual(published["action"], "VERIFY_UNCONFIRMED_DONE")
+
     def test_terminal_done_is_never_false_stalled(self):
         worker = {"worker": "w02", "run_id": "run-w02"}
         row = {"run_id": "run-w02", "state": "DONE", "accepted": False, "acceptanceStatus": "UNKNOWN"}

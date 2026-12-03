@@ -382,3 +382,66 @@ class ContinuityLedger:
             elif stg in ("ACTIVE", "SUBMITTING", "UNOBSERVED") and job.get("run_id"):
                 summary["preservedInFlightDevin"].append(jid)
         return summary
+
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def isolate_polluted_attempt(
+    *,
+    task_id: str,
+    attempt: int,
+    prior_run_id: str,
+    goal: str,
+    acceptance_criteria: Sequence[str],
+    deps: Sequence[str] = (),
+    verified_files: Mapping[str, str] | None = None,
+    open_issues: Sequence[str] = (),
+    commander_slot: str = "",
+    root_commander: str = "",
+    base_commit: str = "",
+    worktree_path: str = "",
+    reconciled_reason: str = "context_pollution_isolated",
+    raw_transcript: str = "",
+    peer_claims: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Sanitize a polluted or failed attempt for safe continuation.
+
+    Preserves only verified task identity, acceptance contract, dependencies,
+    open issues, worktree/base anchors, and confirmed file SHA-256 postimages while
+    stripping raw transcripts and treating peer claims strictly as unverified notes.
+    """
+    del raw_transcript  # Deliberately dropped to block context pollution propagation.
+    safe_files: dict[str, str] = {}
+    for k, v in dict(verified_files or {}).items():
+        path_clean = str(k).strip().replace("\\", "/")
+        digest_clean = str(v).strip().lower()
+        if not path_clean or not _SHA256_RE.fullmatch(digest_clean):
+            raise ValueError(f"invalid_verified_file_sha256:{path_clean}")
+        safe_files[path_clean] = digest_clean
+    clean_acc = [
+        trace_mod.redact_text(str(item).strip())[:240]
+        for item in acceptance_criteria
+        if str(item).strip()
+    ]
+    acc_blob = json.dumps(clean_acc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {
+        "schema": "awx.continuity.isolated-packet.v1",
+        "taskId": str(task_id),
+        "attempt": max(1, int(attempt)),
+        "priorRunId": str(prior_run_id),
+        "commanderSlot": str(commander_slot),
+        "rootCommander": str(root_commander or commander_slot),
+        "goal": trace_mod.redact_text(str(goal or ""))[:240],
+        "acceptanceCriteria": clean_acc,
+        "acceptanceSha256": hashlib.sha256(acc_blob).hexdigest(),
+        "deps": sorted({str(d).strip() for d in deps if str(d).strip()}),
+        "worktreePath": str(worktree_path),
+        "baseCommit": str(base_commit),
+        "verifiedFiles": safe_files,
+        "openIssues": [trace_mod.redact_text(str(x))[:180] for x in open_issues if str(x).strip()],
+        "unverifiedPeerNotesCount": len(list(peer_claims or ())),
+        "peerConclusionAdvisoryOnly": True,
+        "transcriptStripped": True,
+        "reconciledReason": str(reconciled_reason or "context_pollution_isolated"),
+    }

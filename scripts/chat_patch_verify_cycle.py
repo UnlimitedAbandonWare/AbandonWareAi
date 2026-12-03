@@ -29,7 +29,7 @@ AUTOREFRESH_BUILD_FILES = ('build.gradle.kts', 'settings.gradle.kts', 'gradle.pr
                            'gradle/libs.versions.toml', 'app/build.gradle.kts')
 BUILD_INPUT_FILES = (*AUTOREFRESH_BUILD_FILES, 'gradlew.bat', 'gradle.lockfile', 'app/gradle.lockfile',
                      'gradle/spring-reliability.gradle.kts', 'gradle/wrapper/gradle-wrapper.jar',
-                     'gradle/wrapper/gradle-wrapper.properties')
+                     'gradle/wrapper/gradle-wrapper.properties', 'scripts/chat_verify_test_identity.gradle')
 TARGETS = {'main': {'web': 18180, 'mgmt': 18181, 'action': 'promote',
                     'url': 'https://abandonwareai.kro.kr/chat'},
            'dev': {'web': 18190, 'mgmt': 18191, 'action': 'refresh-dev',
@@ -38,7 +38,7 @@ SELECTOR_RE = re.compile(r'[a-zA-Z0-9_.$]+')
 _SECRET_RE = re.compile(
     r'(?i)((?:token|key|sig|signature|auth|secret|password)\s*[:=]\s*|\bBearer\s+)[^\s"\',;<>]+')
 HELPERS = ('central_exec_coordinator.py', 'safe_service_port_ctl.py',
-           'chat_public_browser_verify.mjs')
+           'chat_public_browser_verify.mjs', 'chat_verify_test_identity.gradle')
 AUDITED_DEPLOY_PATHS = (
     'run/g2-runtime', '__patch_drop__', 'scripts/chat_patch_verify_cycle.py',
     'scripts/chat_static_release.py',
@@ -234,9 +234,13 @@ def scripts_missing(cfg):
             [root / 'gradlew.bat', root / 'run/g2-runtime/manage.py']
     return {n for n, p in zip(names, paths) if not p.is_file()}
 
+def invalid_test_selectors(tests):
+    return [selector for selector in tests if not SELECTOR_RE.fullmatch(selector)]
+
+
 def step_preflight(ctx):
     cfg = ctx['cfg']
-    bad = [s for s in cfg['tests'] if not SELECTOR_RE.fullmatch(s)]
+    bad = invalid_test_selectors(cfg['tests'])
     if bad:
         fail(ctx, 'preflight', 'invalid-test-selector', bad)
     ctx['missing'] = scripts_missing(cfg)
@@ -404,7 +408,7 @@ def step_writer_check(ctx):
 
 
 def matching_verify_tickets(ctx):
-    from central_exec_coordinator import canon, CoordError
+    from central_exec_coordinator import canon, CoordError, has_completed_edit_binding
     from vibe_chat_autorefresh import scoped_postimages
     root = ctx['cfg']['root']
     matching = []
@@ -414,7 +418,7 @@ def matching_verify_tickets(ctx):
         if intent and images != {intent['path']: intent['after']}:
             continue
         try:
-            if images is None or (isinstance(images, dict) and images
+            if images is None or (isinstance(images, dict) and images and has_completed_edit_binding(ticket)
                     and all(path == canon(path) for path in images)
                     and scoped_postimages(root, images) == images):
                 matching.append(ticket['id'])
@@ -458,7 +462,8 @@ def freeze_rollout_sources(ctx):
 def gradlew_argv(cfg):
     argv = ['cmd.exe', '/d', '/c', 'gradlew.bat', '--offline', '--no-daemon',
             '--max-workers=2', '-Pawx.splitBuildOutputs=true',
-            '-Pawx.buildHostId=' + cfg['cycle_id'], ':test']
+            '-Pawx.buildHostId=' + cfg['cycle_id'], '--init-script',
+            str(cfg['root'] / 'scripts/chat_verify_test_identity.gradle'), ':test']
     for selector in cfg['selectors']:
         argv += ['--tests', selector]
     if cfg.get('project_cache_dir'):
@@ -513,7 +518,9 @@ def reuse_prior_build(ctx, source):
         src_sha, pkg_sha, head = source
         if (doc.get('sourceSha256'), doc.get('packagedDigestsSha256')) != (src_sha, pkg_sha):
             continue
-        if doc.get('selectors') != list(ctx['cfg']['selectors']):
+        selectors = list(ctx['cfg']['selectors'])
+        if (doc.get('testIdentitySchema') != 1 or doc.get('selectors') != selectors
+                or doc.get('observedSelectors') != selectors):
             continue
         provenance = doc.get('sourceProvenance')
         if doc.get('target') == ctx['cfg']['target'] and doc.get('startedAt') and doc.get('sha256') \
@@ -524,15 +531,29 @@ def reuse_prior_build(ctx, source):
 
 def parse_test_xml(directory):
     executed = failed = 0
-    names = set()
+    observed = set()
     for path in directory.glob('TEST-*.xml'):
         suite = ET.parse(path).getroot()
-        ran = int(suite.get('tests', 0)) - int(suite.get('skipped', 0))
-        executed += ran
-        if ran:
-            names.add(suite.get('name'))
-        failed += int(suite.get('failures', 0)) + int(suite.get('errors', 0))
-    return executed, failed, names
+        suite_failures = int(suite.get('failures', 0)) + int(suite.get('errors', 0))
+        case_failures = 0
+        for case in suite.findall('testcase'):
+            if case.find('skipped') is not None:
+                continue
+            executed += 1
+            if case.find('failure') is not None or case.find('error') is not None:
+                case_failures += 1
+                continue
+            class_name = case.get('classname', '')
+            if SELECTOR_RE.fullmatch(class_name):
+                observed.add(class_name)
+        failed += max(suite_failures, case_failures)
+    # Gradle XML uses JUnit display names. Only Gradle's native descriptors can
+    # prove the requested method when the same invocation also selects its class.
+    identity = read_json(directory / 'awx-observed-tests.json')
+    receipt = identity.get('methods', []) if isinstance(identity, dict) else []
+    methods = {name for name in receipt if isinstance(name, str) and SELECTOR_RE.fullmatch(name)
+               and name.rpartition('.')[0] in observed} if isinstance(receipt, list) else set()
+    return executed, failed, observed | methods
 
 
 def verify_audited_java_overlay(root, jar, incumbent_sha, source_path, build_id):
@@ -663,6 +684,8 @@ def step_build(ctx):
         return
     if need(ctx, 'build', 'gradlew.bat'):
         return
+    if need(ctx, 'build', 'scripts/chat_verify_test_identity.gradle'):
+        return
     source = checked_build_source(ctx, 'build')
     src_sha, pkg_sha, head = source
     if cfg.get('expected_packaged_sha') and pkg_sha != cfg['expected_packaged_sha']:
@@ -683,10 +706,11 @@ def step_build(ctx):
     if res['exit'] != 0:
         fail(ctx, 'build', 'build-failed', f"gradle exit {res['exit']}")
     out = cfg['build_root'] / cfg['cycle_id']
-    executed, failed_count, names = parse_test_xml(out / 'test-results' / 'test')
-    if not executed or failed_count or not set(GATE_TESTS).issubset(names):
+    executed, failed_count, observed = parse_test_xml(out / 'test-results' / 'test')
+    missing = [selector for selector in cfg['selectors'] if selector not in observed]
+    if not executed or failed_count or missing:
         fail(ctx, 'build', 'focused-tests-unverified',
-             {'executed': executed, 'failed': failed_count})
+             {'executed': executed, 'failed': failed_count, 'missingSelectors': missing})
     jars = [p for p in (out / 'libs').glob('*.jar')
             if not p.name.endswith('-plain.jar')]
     if len(jars) != 1:
@@ -703,6 +727,8 @@ def step_build(ctx):
                     'packagedDigestsSha256': pkg_sha,
                     'sourceProvenance': provenance,
                     'selectors': list(cfg['selectors']),
+                    'observedSelectors': list(cfg['selectors']),
+                    'testIdentitySchema': 1,
                     'tests': executed, 'startedAt': started,
                     'verifiedAt': datetime.now(timezone.utc).isoformat()}
     save_json(cfg['cycle_dir'] / 'build.json', ctx['build'])
@@ -799,7 +825,8 @@ def step_rollout(ctx):
         recovery, rc = manage(ctx, 'ensure')
         if rc or not (recovery.get('running') or recovery.get('recovered')):
             reason = recovery.get('reason') or 'recovery-pending'
-            kind = ('operation-busy' if reason == 'another-runtime-operation-active'
+            kind = ('manual-stop-active' if reason == 'manual-stop-active'
+                    else 'operation-busy' if reason == 'another-runtime-operation-active'
                     else 'access-boundary' if 'access-boundary' in reason
                     else 'foreign-pid' if 'port-occupied-main' in reason or 'ownership' in reason
                     else 'runtime-recovery-pending' if recovery.get('waitingForShutdown')
@@ -830,7 +857,8 @@ def step_rollout(ctx):
              if k in doc})
         return
     reason = str(doc.get('reason') or f'exit-{rc}')
-    kind = 'access-boundary' if 'access-boundary' in reason else \
+    kind = 'manual-stop-active' if reason == 'manual-stop-active' else \
+        'access-boundary' if 'access-boundary' in reason else \
         'graceful-shutdown-unavailable' if 'graceful-shutdown-unavailable' in reason else \
         'runtime-recovery-pending' if reason in ('graceful-shutdown-recovery-pending',
                                                 'graceful-shutdown-still-draining') else \
@@ -1003,6 +1031,8 @@ def run_cycle(cfg, runner=None, http=None, env=None):
                 step_writer_check(ctx)
                 with freeze_rollout_sources(ctx):
                     ctx['verify_pending'] = matching_verify_tickets(ctx)
+                    if cfg['target'] == 'main' and cfg.get('tickets') and not set(cfg['tickets']) <= set(ctx['verify_pending']):
+                        fail(ctx, 'verify-queue', 'requested-tickets-unmatched')
                     for name, func in zip(GATED, handlers):
                         if ctx.get('mutations_blocked'):
                             mark(ctx, name, 'SKIPPED', ctx['mutations_blocked'])
@@ -1039,6 +1069,10 @@ def run_cycle(cfg, runner=None, http=None, env=None):
             ctx['verify_queue_resolved'] = rdoc if rc == 0 else {'exit': rc}
             if rc != 0:
                 fail(ctx, 'verify-queue', 'queue-resolution-failed')
+            if cfg.get('tickets') and (
+                    rdoc.get('verdict') != 'verified' or not isinstance(rdoc.get('resolvedIds'), list)
+                    or not set(cfg['tickets']) <= set(rdoc['resolvedIds'])):
+                fail(ctx, 'verify-queue', 'requested-tickets-unresolved')
     except CycleAbort:
         ctx['verdict'] = 'FAIL'
     except (KeyboardInterrupt, SystemExit):
@@ -1081,7 +1115,8 @@ def build_config(args):
 def plan(cfg, env=None):
     target = TARGETS[cfg['target']]
     role = detect_role(os.environ if env is None else env, cfg.get('role'))
-    rejection = candidate_role_rejection(cfg, role)
+    rejection = ('invalid-test-selector' if invalid_test_selectors(cfg['tests'])
+                 else candidate_role_rejection(cfg, role))
     authority = not rejection and not cfg['verify_only']
     delegated = authority and role == 'worker'
     mutating = authority and not delegated
@@ -1125,7 +1160,7 @@ def build_parser():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--target', choices=sorted(TARGETS), required=True)
     p.add_argument('--test', action='append',
-                   help='extra focused test selector (repeatable)')
+                   help='extra exact test class or class.method selector (repeatable)')
     p.add_argument('--role', choices=('worker', 'coordinator'), default=None)
     p.add_argument('--verify-only', action='store_true',
                    help='skip build/restart; run health + browser verify')
@@ -1187,9 +1222,12 @@ def main(argv=None, runner=None, http=None, env=None):
         print(json.dumps(plan(cfg, env=env), ensure_ascii=True, indent=2))
         return 0
     receipt = run_cycle(cfg, runner=runner, http=http, env=env)
+    queue = receipt.get('verifyQueueResolved') or {}
     print(json.dumps({'verdict': receipt['verdict'],
                       'classification': receipt['classification'],
-                      'receipt': receipt['receiptPath']}, ensure_ascii=True))
+                      'receipt': receipt['receiptPath'],
+                      'verifiedTicketIds': queue.get('resolvedIds', []) if queue.get('verdict') == 'verified' else []},
+                     ensure_ascii=True))
     return 0 if receipt['verdict'] == 'PASS' else 3
 
 if __name__ == '__main__':

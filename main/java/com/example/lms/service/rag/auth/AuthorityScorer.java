@@ -114,6 +114,15 @@ public class AuthorityScorer {
 
     /** URL을 신뢰도 등급으로 분류한다. */
     public RerankSourceCredibility getSourceCredibility(String url) {
+        return Objects.requireNonNullElse(resolveSourceCredibility(url), RerankSourceCredibility.UNVERIFIED);
+    }
+
+    /** A matched host rule, including explicit unverified classifications. */
+    public Optional<RerankSourceCredibility> knownSourceCredibility(String url) {
+        return Optional.ofNullable(resolveSourceCredibility(url));
+    }
+
+    private RerankSourceCredibility resolveSourceCredibility(String url) {
         String host = host(url);
         if (host == null || host.isBlank()) {
             return RerankSourceCredibility.UNVERIFIED;
@@ -247,7 +256,7 @@ public class AuthorityScorer {
             return RerankSourceCredibility.COMMUNITY;
         }
 
-        return RerankSourceCredibility.UNVERIFIED;
+        return null;
     }
 
     /** 등급별 지수 감쇠 상수(OFFICIAL=1.0 ... UNVERIFIED=0.25). */

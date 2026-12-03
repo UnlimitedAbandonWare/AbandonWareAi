@@ -5,6 +5,7 @@ import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.prompt.PromptBuilder;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.rag.auth.DomainProfileLoader;
+import com.example.lms.service.rag.auth.DomainWhitelist;
 import com.example.lms.service.rag.extract.PageContentScraper;
 import com.example.lms.service.rag.guard.EvidenceGate;
 import com.example.lms.service.verification.ClaimVerifierService;
@@ -20,6 +21,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -51,6 +54,17 @@ class FactVerifierOfficialPassageSelectionTest {
     void clear() {
         TimeBudgetContext.clear();
         TraceStore.clear();
+    }
+
+    @Test
+    void recognizesNodeOfficialPublicationHostWithoutTrustingLookalikes() {
+        var profiles = new DomainProfileLoader(new DomainWhitelist());
+        profiles.load();
+
+        assertTrue(profiles.isAllowedByProfile("https://nodejs.org/en/download", "official"));
+        assertTrue(profiles.isAllowedByProfile("https://nodejs.org/en/blog/release/", "official"));
+        assertFalse(profiles.isAllowedByProfile("https://nodejs.org.example.com/en/download", "official"));
+        assertFalse(profiles.isAllowedByProfile("https://community.nodejs.org/en/download", "official"));
     }
 
     @Test
@@ -89,6 +103,21 @@ class FactVerifierOfficialPassageSelectionTest {
 
         assertEquals(Map.of("W1", new WebPassage(URL, MATCH)),
                 fetch(Map.of("W1", new WebPassage(URL, "summary"))));
+    }
+
+    @Test
+    void keepsQuestionAnchorsFromAdjacentSentencesAtStartOfFlattenedArticle() {
+        String lead = "Node.js is released regularly. This is the current LTS. Version 26.14.0 is available. ";
+        String question = "Node.js의 최신 LTS 버전은 무엇인가요? 공식 출처 링크를 알려 주세요.";
+        when(scraper.fetchEvidencePage(URL, 1_000, false)).thenReturn(
+                new PageContentScraper.EvidencePage(lead + INTRO, false));
+
+        Map<String, WebPassage> sources = ReflectionTestUtils.invokeMethod(verifier, "fetchOfficialRepairSources",
+                Map.of("W1", new WebPassage(URL, "summary")), question);
+
+        String excerpt = sources.get("W1").excerpt();
+        assertTrue(excerpt.startsWith(lead));
+        assertTrue(excerpt.codePointCount(0, excerpt.length()) <= 1_600);
     }
 
     @Test

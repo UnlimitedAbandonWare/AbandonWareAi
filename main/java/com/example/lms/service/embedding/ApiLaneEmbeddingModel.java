@@ -1,19 +1,33 @@
 package com.example.lms.service.embedding;
 
+import com.example.lms.search.TraceStore;
 import com.example.lms.vector.EmbeddingFingerprint;
 import com.example.lms.vector.FingerprintedEmbedding;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.exception.AuthenticationException;
 import dev.langchain4j.exception.HttpException;
+import dev.langchain4j.exception.RateLimitException;
+import dev.langchain4j.exception.UnresolvedModelServerException;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.model.output.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Opt-in API-first lane for the query-time embedding
@@ -34,13 +48,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ApiLaneEmbeddingModel implements EmbeddingModel {
 
     private static final Logger log = LoggerFactory.getLogger(ApiLaneEmbeddingModel.class);
+    private static final String TRACE_PREFIX = "embed.apiLane.";
+    private static final ApiFailure NO_FAILURE = new ApiFailure("none", "none");
 
     private final String laneName;
     private final EmbeddingModel api;
     private final EmbeddingModel local;
     private final EmbeddingFingerprint apiFp;
     private final EmbeddingFingerprint localFp;
-    private final AtomicBoolean laneDown = new AtomicBoolean(false);
+    private final AtomicReference<ApiFailure> laneTrip = new AtomicReference<>();
     private final AtomicBoolean fallbackLogged = new AtomicBoolean(false);
 
     public ApiLaneEmbeddingModel(String laneName, EmbeddingModel api, EmbeddingModel local) {
@@ -58,69 +74,125 @@ public final class ApiLaneEmbeddingModel implements EmbeddingModel {
 
     @Override
     public Response<Embedding> embed(String text) {
-        if (laneDown.get()) {
-            return tag(local.embed(text), localFp);
-        }
-        try {
-            return tag(api.embed(text), apiFp);
-        } catch (RuntimeException | Error e) {
-            onApiFailure(e, "single");
-            return tag(local.embed(text), localFp);
-        }
+        return embedWithFallback("single", () -> tag(api.embed(text), apiFp), () -> tag(local.embed(text), localFp));
     }
 
     @Override
     public Response<Embedding> embed(TextSegment textSegment) {
-        if (laneDown.get()) {
-            return tag(local.embed(textSegment), localFp);
-        }
-        try {
-            return tag(api.embed(textSegment), apiFp);
-        } catch (RuntimeException | Error e) {
-            onApiFailure(e, "single");
-            return tag(local.embed(textSegment), localFp);
-        }
+        return embedWithFallback("single", () -> tag(api.embed(textSegment), apiFp),
+                () -> tag(local.embed(textSegment), localFp));
     }
 
     @Override
     public Response<List<Embedding>> embedAll(List<TextSegment> textSegments) {
-        if (laneDown.get()) {
-            return tagAll(local.embedAll(textSegments), localFp);
+        return embedWithFallback("batch", () -> tagAll(api.embedAll(textSegments), apiFp),
+                () -> tagAll(local.embedAll(textSegments), localFp));
+    }
+
+    private <T> Response<T> embedWithFallback(String stage, Supplier<Response<T>> apiCall,
+            Supplier<Response<T>> localCall) {
+        ApiFailure priorTrip = laneTrip.get();
+        if (priorTrip != null) {
+            return fallback(localCall, 0, priorTrip, 0L);
         }
+
+        long startedNanos = System.nanoTime();
+        Response<T> response;
         try {
-            return tagAll(api.embedAll(textSegments), apiFp);
+            response = apiCall.get();
         } catch (RuntimeException | Error e) {
-            onApiFailure(e, "batch");
-            return tagAll(local.embedAll(textSegments), localFp);
+            ApiFailure failure = classify(e);
+            if (failure.tripsLane()) {
+                laneTrip.compareAndSet(null, failure);
+            }
+            if (fallbackLogged.compareAndSet(false, true)) {
+                log.warn("[AWX][embed-api-lane] fallback lane={} stage={} reason={} -> local",
+                        laneName, stage, failure.reason());
+            }
+            long entryMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            return fallback(localCall, 1, failure, entryMs);
         }
+        trace(1, NO_FAILURE, 0L, "api");
+        return response;
     }
 
-    /** One attempt per call; 401/403/429 additionally trip the lane (no retry). */
-    private void onApiFailure(Throwable t, String stage) {
-        Integer status = httpStatus(t);
-        if (status != null && (status == 401 || status == 403 || status == 429)) {
-            laneDown.set(true);
-        }
-        if (fallbackLogged.compareAndSet(false, true)) {
-            log.warn("[AWX][embed-api-lane] fallback lane={} stage={} reason={} -> local",
-                    laneName, stage, reason(status, t));
-        }
+    private static <T> Response<T> fallback(Supplier<Response<T>> localCall, int attempts, ApiFailure failure,
+            long entryMs) {
+        trace(attempts, failure, entryMs, "none");
+        Response<T> response = localCall.get();
+        TraceStore.put(TRACE_PREFIX + "servingProvider", "local");
+        return response;
     }
 
-    private static String reason(Integer status, Throwable t) {
-        if (status != null) {
-            return "http_" + status;
-        }
-        return t == null ? "unknown" : t.getClass().getSimpleName();
+    private static void trace(int attempts, ApiFailure failure, long entryMs, String provider) {
+        TraceStore.put(TRACE_PREFIX + "attempts", attempts);
+        TraceStore.put(TRACE_PREFIX + "fallbackUsed", failure != NO_FAILURE);
+        TraceStore.put(TRACE_PREFIX + "fallbackCategory", failure.category());
+        TraceStore.put(TRACE_PREFIX + "fallbackReason", failure.reason());
+        TraceStore.put(TRACE_PREFIX + "fallbackEntryMs", entryMs);
+        TraceStore.put(TRACE_PREFIX + "servingProvider", provider);
     }
 
-    private static Integer httpStatus(Throwable t) {
-        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+    private static ApiFailure classify(Throwable error) {
+        ApiFailure failure = new ApiFailure("other_error", "unknown");
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cur = error; cur != null && seen.add(cur); cur = cur.getCause()) {
             if (cur instanceof HttpException http) {
-                return http.statusCode();
+                ApiFailure httpFailure = classifyStatus(http.statusCode());
+                if (httpFailure.tripsLane()) {
+                    return httpFailure;
+                }
+                if (!failure.tripsLane() && (httpFailure.category().equals("timeout")
+                        || failure.category().equals("other_error"))) {
+                    failure = httpFailure;
+                }
+            } else if (cur instanceof AuthenticationException) {
+                failure = new ApiFailure("auth_error", "AuthenticationException");
+            } else if (cur instanceof RateLimitException) {
+                failure = new ApiFailure("rate_limit", "RateLimitException");
+            } else if (!failure.tripsLane()) {
+                failure = classifyTransient(cur, failure);
             }
         }
-        return null;
+        return failure;
+    }
+
+    private static ApiFailure classifyStatus(int status) {
+        String category = switch (status) {
+            case 401, 403 -> "auth_error";
+            case 429 -> "rate_limit";
+            case 408 -> "timeout";
+            default -> "other_error";
+        };
+        return new ApiFailure(category, "http_" + status);
+    }
+
+    private static ApiFailure classifyTransient(Throwable cause, ApiFailure current) {
+        if (current.category().equals("timeout")) {
+            return current;
+        }
+        if (cause instanceof HttpTimeoutException) {
+            return new ApiFailure("timeout", "HttpTimeoutException");
+        }
+        if (cause instanceof SocketTimeoutException) {
+            return new ApiFailure("timeout", "SocketTimeoutException");
+        }
+        if (cause instanceof TimeoutException || cause instanceof dev.langchain4j.exception.TimeoutException) {
+            return new ApiFailure("timeout", "TimeoutException");
+        }
+        if (cause instanceof UnresolvedModelServerException) {
+            return new ApiFailure("network_error", "UnresolvedModelServerException");
+        }
+        if (cause instanceof IOException && current.category().equals("other_error")) {
+            return new ApiFailure("network_error", "IOException");
+        }
+        return current;
+    }
+
+    private record ApiFailure(String category, String reason) {
+        boolean tripsLane() {
+            return category.equals("auth_error") || category.equals("rate_limit");
+        }
     }
 
     private static Response<Embedding> tag(Response<Embedding> r, EmbeddingFingerprint fp) {
@@ -145,7 +217,7 @@ public final class ApiLaneEmbeddingModel implements EmbeddingModel {
     }
 
     public boolean isLaneDown() {
-        return laneDown.get();
+        return laneTrip.get() != null;
     }
 
     public EmbeddingModel apiDelegate() {

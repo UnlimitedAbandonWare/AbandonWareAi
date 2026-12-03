@@ -29,7 +29,22 @@ async function call(method: string, p: string, body?: unknown) {
 }
 function brief(run: any) {
   const last = run.iterations?.[run.iterations.length - 1];
-  return { runId: run.runId, status: run.status, iterations: run.iterations?.length, lastVerdict: last?.verdict && { decision: last.verdict.decision, score: last.verdict.score, failureCauses: last.verdict.failureCauses, confirmedRisks: last.verdict.confirmedRisks }, plan: last?.neutral?.parsed?.plan, gpuPeakMiB: run.gpuPeakMiB, error: run.error };
+  return {
+    runId: run.runId,
+    status: run.status,
+    iterations: run.iterations?.length,
+    lastVerdict: last?.verdict && {
+      decision: last.verdict.decision,
+      score: last.verdict.score,
+      failureCauses: last.verdict.failureCauses,
+      confirmedRisks: last.verdict.confirmedRisks,
+    },
+    plan: last?.neutral?.parsed?.plan,
+    gpuPeakMiB: run.gpuPeakMiB,
+    error: run.error,
+    solVerified: run.solVerified,
+    failureCategory: run.failureCategory,
+  };
 }
 async function main() {
   const { cmd, positional, opts } = parseArgs(process.argv.slice(2));
@@ -53,7 +68,7 @@ async function main() {
     console.log(JSON.stringify(wait ? (flag('full') ? r : brief(r)) : r, null, 1));
     process.exit(wait ? (r?.status === 'accepted' ? 0 : 1) : (['failed', 'error', 'blocked', 'escalated'].includes(r?.status) ? 1 : 0));
   }
-  console.log('usage: rb health | rb run --goal "..." [--workdir D --test CMD --live --source devin|codex|antigravity|dot --max N --local-negative --no-wait --full] | rb get <runId> | rb metrics | rb smoke | rb mcp');
+  console.log('usage: rb health | rb run --goal "..." [--workdir D --test CMD --live --source devin|codex|antigravity|dot|hermes --max N --local-negative --no-wait --full] | rb get <runId> | rb metrics | rb smoke | rb mcp');
 }
 if (require.main === module) {
   main().catch((e) => { console.error(String(e?.message || e)); process.exit(1); });

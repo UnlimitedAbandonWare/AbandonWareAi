@@ -60,13 +60,17 @@ class TestW14FleetHardening(unittest.TestCase):
         self.assertIn("--claim-gen", seen_cmds[0])
 
     def test_publish_runtime_completion_detail_fails_closed_without_ticket_id(self) -> None:
-        w = {"worker": "w1", "run_id": "r1", "accepted": True, "allowed_paths": ["main/resources/static/js/chat.js"]}
+        source = "main/resources/static/js/chat.js"
+        w = {"worker": "w1", "run_id": "r1", "accepted": True, "allowed_paths": [source],
+             "claim": {"generation": 1, "acquiredAt": "2026-12-02T12:00:00+00:00"}}
 
         def fake_sub(argv, devin_sub=None, timeout=180):
             return {
                 "ok": True,
+                "run_id": "r1",
                 "accepted": True,
-                "result_json": {"status": "DONE", "changedFiles": [{"path": "main/resources/static/js/chat.js"}]},
+                "acceptanceStatus": "PASS",
+                "result_json": {"status": "DONE", "changedFiles": [{"path": source, "sha256": "b" * 64}]},
             }
 
         with mock.patch.object(fleet, "run_devin_sub", fake_sub), \

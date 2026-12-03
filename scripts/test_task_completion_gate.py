@@ -182,6 +182,25 @@ class CompletionGateTest(unittest.TestCase):
         self.assertEqual(gate.hook(self.root, "codex", continuation), {})
         self.assertEqual(gate.inspect(self.root, "codex", self.event)["status"], "CONTINUE")
 
+    def test_blocked_item_with_remaining_fallback_can_recover(self):
+        source = self.root / "scripts/example.py"
+        source.parent.mkdir()
+        source.write_text("local_fallback = True\n", encoding="utf-8")
+        blocked = {"id": "source", "status": "BLOCKED", "evidence": "provider unavailable",
+                   "resumeWhen": "provider recovers", "fallbacksExhausted": False,
+                   "nextProbe": {"kind": "source-check", "path": "scripts/example.py",
+                                 "sha256": doctor.file_digest(source), "selector": "local_fallback"}}
+        self.update(remaining=[blocked])
+        self.assertEqual(gate.hook(self.root, "codex", self.event)["decision"], "block")
+        active = dict(self.event, stop_hook_active=True)
+        self.assertIn("different approach", gate.hook(self.root, "codex", active)["reason"])
+        self.assertEqual(gate.hook(self.root, "codex", dict(active, error="HTTP 429")), {})
+        self.assertIn("local_fallback", gate.hook(self.root, "codex", active)["reason"])
+        self.assertEqual(gate.hook(self.root, "codex", active), {})
+        self.update(remaining=[dict(blocked, fallbacksExhausted=True)])
+        self.assertEqual(gate.inspect(self.root, "codex", active)["status"], "BLOCKED")
+        self.assertEqual(gate.hook(self.root, "codex", active), {})
+
     def test_new_turn_fences_automatic_checks_from_older_turn(self):
         gate.arm(self.root, "codex", "session-1", "turn-2", "example", "user:req-1", "desktop")
         self.assertEqual(gate.inspect(self.root, "codex", self.event)["status"], "CONTINUE")
@@ -486,67 +505,50 @@ class CompletionGateTest(unittest.TestCase):
         self.assertIn("example/state.md", json.dumps(gate.resume_codex(self.root, res_ev)))
         self.assertEqual(gate.resume_codex(self.root, dict(res_ev, cwd=str(outside))), {})
 
-    def test_unarmed_codex_stop_blocks_while_active_progress_fleet_continues_unless_4xx(self):
-        fleet_dir = self.root / "data" / "agent-handoff" / "devin-fleet"
-        fleet_dir.mkdir(parents=True, exist_ok=True)
-        mf = fleet_dir / "agy-active123.fleet-progress.json"
-        mf.write_text(json.dumps({
+    def _running_fleet(self, manifest, job="j1"):
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        plan = manifest.with_name("test.plan.json")
+        plan.write_text("{}", encoding="utf-8")
+        manifest.write_text(json.dumps({
             "schema": "devin-fleet-progress/v1", "recoveryStatus": "active",
-            "jobs": {"j1": {"stage": "ACTIVE", "state": "RUNNING", "run_id": "20261128-000001-run-abcdef"}},
+            "executionOwner": "codex", "plan": str(plan),
+            "jobs": {job: {"stage": "ACTIVE", "state": "RUNNING", "run_id": f"run-{job}"}},
         }), encoding="utf-8")
-        unarmed_ev = {"hook_event_name": "Stop", "session_id": "sess-unarmed", "cwd": str(self.root), "last_assistant_message": "RESULT: PARTIAL"}
-        blocked = gate.hook(self.root, "codex", unarmed_ev)
-        self.assertEqual(blocked["decision"], "block")
-        self.assertIn("agy-active123.fleet-progress.json", blocked["reason"])
-        self.assertEqual(gate.hook(self.root, "codex", unarmed_ev), {})
-        mf.write_text(json.dumps({
-            "schema": "devin-fleet-progress/v1", "recoveryStatus": "active",
-            "jobs": {
-                "j1": {"stage": "PASS", "state": "DONE", "run_id": "20261128-000001-run-abcdef"},
-                "j2": {"stage": "ACTIVE", "state": "RUNNING", "run_id": "20261128-000002-run-abcdef"},
-            },
-        }), encoding="utf-8")
-        self.assertEqual(gate.hook(self.root, "codex", unarmed_ev)["decision"], "block")
-        mf.write_text(json.dumps({
-            "schema": "devin-fleet-progress/v1", "recoveryStatus": "active",
-            "jobs": {"j1": {"stage": "ACTIVE", "state": "PENDING", "reason": "auth_no_retry: HTTP 429"}},
-        }), encoding="utf-8")
-        ev2 = {"hook_event_name": "Stop", "session_id": "sess-unarmed-429", "cwd": str(self.root), "last_assistant_message": "partial"}
-        self.assertEqual(gate.hook(self.root, "codex", ev2), {})
-        mf.write_text(json.dumps({
-            "schema": "devin-fleet-progress/v1", "recoveryStatus": "active",
-            "jobs": {
-                "j1": {"stage": "PASS", "state": "DONE", "run_id": "20261128-000001-run-abcdef"},
-                "j2": {"stage": "ACTIVE", "state": "RUNNING", "run_id": "20261128-000002-run-abcdef"},
-            },
-        }), encoding="utf-8")
-        ev_t1 = {"hook_event_name": "Stop", "session_id": "sess-turn-dedup", "turn_id": "t1", "cwd": str(self.root), "last_assistant_message": "partial"}
-        ev_t2 = {"hook_event_name": "Stop", "session_id": "sess-turn-dedup", "turn_id": "t2", "cwd": str(self.root), "last_assistant_message": "partial"}
-        self.assertEqual(gate.hook(self.root, "codex", ev_t1)["decision"], "block")
-        self.assertEqual(gate.hook(self.root, "codex", ev_t2), {})
-        mf.write_text(json.dumps({
-            "schema": "devin-fleet-progress/v1", "recoveryStatus": "active",
-            "jobs": {
-                "j1": {"stage": "PASS", "state": "DONE", "run_id": "20261128-000001-run-abcdef"},
-                "j2": {"stage": "PASS", "state": "DONE", "run_id": "20261128-000002-run-abcdef"},
-                "j3": {"stage": "ACTIVE", "state": "RUNNING", "run_id": "20261128-000003-run-abcdef"},
-            },
-        }), encoding="utf-8")
-        self.assertEqual(gate.hook(self.root, "codex", ev_t2)["decision"], "block")
-        ev_cb = {"hook_event_name": "Stop", "session_id": "sess-cb", "turn_id": "t9", "cwd": str(self.root), "last_assistant_message": "circuit breaker open"}
-        self.assertEqual(gate.hook(self.root, "codex", ev_cb), {})
-        ev_doc_count = {"hook_event_name": "Stop", "session_id": "sess-429-doc", "turn_id": "t10", "cwd": str(self.root), "last_assistant_message": "Status update: 429 documents processed."}
-        self.assertEqual(gate.hook(self.root, "codex", ev_doc_count)["decision"], "block")
-        ev_h11 = {"hook_event_name": "Stop", "session_id": "sess-http11", "turn_id": "t11", "cwd": str(self.root), "last_assistant_message": "HTTP/1.1 429"}
-        self.assertEqual(gate.hook(self.root, "codex", ev_h11), {})
-        ev_h2 = {"hook_event_name": "Stop", "session_id": "sess-http2", "turn_id": "t12", "cwd": str(self.root), "last_assistant_message": "HTTP/2 403"}
-        self.assertEqual(gate.hook(self.root, "codex", ev_h2), {})
-        mf.write_text(json.dumps({
-            "schema": "devin-fleet-progress/v1", "recoveryStatus": "active",
-            "jobs": {
-                "j1": {"stage": "ACTIVE", "state": "RUNNING", "run_id": "20261128-000001-run-abcdef"},
-                "j2": {"stage": "PASS", "state": "DONE", "run_id": "20261128-000002-run-abcdef"},
-                "j3": {"stage": "PASS", "state": "DONE", "run_id": "20261128-000003-run-abcdef"},
-            },
-        }), encoding="utf-8")
-        self.assertEqual(gate.hook(self.root, "codex", ev_t2)["decision"], "block")
+
+    def test_unbound_stop_does_not_scan_or_block_on_foreign_fleet(self):
+        foreign = self.root / "data/agent-handoff/devin-fleet/foreign.fleet-progress.json"
+        self._running_fleet(foreign)
+        event = dict(self.event, session_id="unbound")
+        with patch("devin_fleet_supervisor_helper.find_active_workspace_fleets",
+                   side_effect=AssertionError("workspace scan")):
+            self.assertEqual(gate.hook(self.root, "codex", event), {})
+            self.assertEqual(gate.hook(self.root, "codex", dict(event, turn_id=None)), {})
+            self.assertEqual(gate.hook(self.root, "codex", dict(event, session_id=None)), {})
+
+    def test_bound_stop_observes_only_its_fleet_and_continues_on_progress(self):
+        owned = self.state.parent / "owned.fleet-progress.json"
+        foreign = self.root / "data/agent-handoff/devin-fleet/foreign.fleet-progress.json"
+        self._running_fleet(owned)
+        self._running_fleet(foreign)
+        gate.arm(self.root, "codex", "fleet-session", "session-anchor", "example",
+                 "user:req-1", "desktop", fleet_manifest=owned.relative_to(self.root).as_posix())
+        event = dict(self.event, session_id="fleet-session", turn_id=None)
+        with patch("devin_fleet_supervisor_helper.find_active_workspace_fleets",
+                   side_effect=AssertionError("workspace scan")):
+            result = gate.hook(self.root, "codex", event)
+            self.assertEqual(result["decision"], "block")
+            self.assertIn(owned.name, result["reason"])
+            self.assertNotIn(foreign.name, result["reason"])
+            self._running_fleet(foreign, "j2")
+            self.assertEqual(gate.hook(self.root, "codex", event), {})
+            self._running_fleet(owned, "j2")
+            for stop in ("circuit breaker open", "HTTP/1.1 429", "HTTP/2 403", "HTTP 401"):
+                self.assertEqual(gate.hook(self.root, "codex",
+                                           dict(event, last_assistant_message=stop)), {})
+            self.assertEqual(gate.hook(self.root, "codex",
+                                       dict(event, last_assistant_message="429 documents processed"))["decision"],
+                             "block")
+            self.assertEqual(gate.hook(self.root, "codex", dict(event, turn_id="next-turn")), {})
+            self.update(taskStatus="paused")
+            self._running_fleet(owned, "j3")
+            self.assertEqual(gate.hook(self.root, "codex", event), {})

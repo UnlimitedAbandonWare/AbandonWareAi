@@ -99,6 +99,73 @@ class OrchestrateTests(unittest.TestCase):
         result = self.mod.self_test()
         self.assertTrue(result["ok"], result)
 
+    def test_complimentary_candidate_follows_role_and_survives_handoff(self):
+        cases = {
+            "query-expansion": ("gpt-5.6-luna", "light"),
+            "evidence-compression": ("gpt-5.6-terra", "light"),
+            "independent-review": ("gpt-6.1-sol", "high"),
+        }
+        for role, (model, group) in cases.items():
+            with self.subTest(role=role):
+                plan = self.mod.plan("Offline fixture", model_task=role,
+                                     data_class="approved-synthetic", input_tokens=600, max_output_tokens=200)
+                proposal = plan["complimentaryModelPlan"]
+                self.assertEqual((proposal["candidate"], proposal["group"]), (model, group))
+                self.assertEqual(proposal["reason"], "scoped_credit_pilot_required")
+                self.assertEqual(proposal["execution"], "existing_approved_route")
+                self.assertFalse(proposal["dispatchAllowed"])
+                self.assertEqual(self.mod.next_phase(plan, ["preflight"])["complimentaryModelPlan"], proposal)
+
+    def test_complimentary_plan_rejects_user_data_missing_estimate_or_oversize(self):
+        cases = [
+            ("public-chat", 100, 200, "data_not_approved"),
+            ("private-source", 100, 200, "data_not_approved"),
+            ("approved-public", None, 200, "token_estimate_missing_or_invalid"),
+            ("approved-public", 100, 128001, "no_candidate_fits"),
+            ("approved-public", 1100000, 200, "no_candidate_fits"),
+        ]
+        for data_class, input_tokens, max_output_tokens, reason in cases:
+            with self.subTest(data_class=data_class, reason=reason):
+                out = self.mod.plan("Offline fixture", model_task="query-expansion", data_class=data_class,
+                                    input_tokens=input_tokens, max_output_tokens=max_output_tokens)["complimentaryModelPlan"]
+                self.assertIsNone(out["candidate"])
+                self.assertEqual(out["reason"], reason)
+                self.assertFalse(out["dispatchAllowed"])
+
+    def test_group_cap_and_catalog_failure_keep_existing_execution(self):
+        too_large = self.mod.plan("Offline fixture", model_task="independent-review",
+                                  data_class="approved-public", input_tokens=200000, max_output_tokens=200)
+        self.assertEqual(too_large["complimentaryModelPlan"]["reason"], "no_candidate_fits")
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = self.mod.plan("Offline fixture", root=Path(tmp), model_task="query-expansion",
+                                    data_class="approved-public", input_tokens=100, max_output_tokens=200)
+        self.assertEqual(missing["complimentaryModelPlan"]["reason"], "catalog_unavailable")
+        self.assertFalse(missing["complimentaryModelPlan"]["dispatchAllowed"])
+
+    def test_catalog_update_skips_retired_model_and_handles_yaml_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / "configs/api-routing.yaml"
+            catalog.parent.mkdir()
+            catalog.write_text("""\
+complimentary_openai:
+  checked_on: 2026-12-02
+  internal_target_percent: 80
+  daily_group_tokens: {light: 1000}
+  candidates:
+    expired-model: {group: light, context: 1000, max_output: 200, status: retired}
+    replacement-model: {group: light, context: 1000, max_output: 200, status: documented}
+  task_order:
+    query-expansion: [expired-model, replacement-model]
+""", encoding="utf-8")
+            result = self.mod.plan("Offline fixture", root=root, model_task="query-expansion",
+                                   data_class="approved-synthetic", input_tokens=200, max_output_tokens=100)
+        proposal = json.loads(json.dumps(result))["complimentaryModelPlan"]
+        self.assertEqual(proposal["candidate"], "replacement-model")
+        self.assertEqual(proposal["catalogCheckedOn"], "2026-12-02")
+        self.assertEqual(proposal["internalTargetTokens"], 800)
+        self.assertFalse(proposal["dispatchAllowed"])
+
     def test_combined_brief_orders_hint_before_listen(self):
         result = self.mod.plan(
             "지금부터 새 맥락과 과거 대화 참고 시간, 다른 탭 백그라운드 수음 끊김을 소스 수정해줘"

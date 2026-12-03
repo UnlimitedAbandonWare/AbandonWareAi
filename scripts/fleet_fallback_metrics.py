@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -104,12 +105,91 @@ def _is_sol_verified_pass(rec: dict[str, Any]) -> bool:
     )
 
 
-def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) -> dict[str, Any]:
+def summarize_exact_status(records, rows, now):
+    """One observation per registration. Unknown timing and outcomes stay uncovered."""
+    by_id = {row.get("run_id"): row for row in rows if row.get("state") != "UNKNOWN"}
+    lanes: dict[str, Counter] = {}
+    difficulty: dict[str, Counter] = {}
+    waits = []
+    accepted_ends = []
+    pending_ages = []
+    hold_classes: Counter = Counter()
+    from scripts.orch.dyn.resilience_governor import classify_failure
+
+    for run_id, rec in records.items():
+        row = by_id.get(run_id)
+        if row is None:
+            continue
+        lane = row.get("fallbackProvider") or "devin"
+        if lane not in {"devin", "sol", "junie", "grok", "mcp_cli"}:
+            lane = "other"
+        level = rec.get("difficulty")
+        if level not in {"low", "medium", "high"}:
+            level = "unknown"
+        counts = lanes.setdefault(lane, Counter())
+        strata = difficulty.setdefault(f"{lane}/{level}", Counter())
+        created = parse_timestamp(rec.get("createdAt"))
+        started = parse_timestamp(row.get("startedAt"))
+        ended = parse_timestamp(row.get("endedAt"))
+        for bucket in (counts, strata):
+            bucket["registered"] += 1
+            for stage in ("started", "returned", "accepted"):
+                bucket[stage] += row.get(stage) is True
+        if row.get("started") is True and created and started and started >= created:
+            waits.append(started - created)
+        if row.get("accepted") is True and created and ended and ended >= created:
+            accepted_ends.append(ended - created)
+        if row.get("state") == "PENDING" and created and now >= created:
+            pending_ages.append(now - created)
+        if row.get("state") not in {"DONE", "RUNNING"}:
+            kind = classify_failure(row)["failureClass"]
+            if kind != "NONE":
+                hold_classes[kind] += 1
+    started = sum(bucket["started"] for bucket in lanes.values())
+    returned = sum(bucket["returned"] for bucket in lanes.values())
+    accepted = sum(bucket["accepted"] for bucket in lanes.values())
+    return {
+        "requested": len(records), "observed": len(records.keys() & by_id.keys()),
+        "cohortSha256": hashlib.sha256("\n".join(sorted(records)).encode()).hexdigest(),
+        "nativeStartPerRegistrationPct": _rate(lanes.get("devin", {}).get("started", 0), len(records)),
+        "returnedPerStartedPct": _rate(returned, started),
+        "acceptedPerRegistrationPct": _rate(accepted, len(records)),
+        "acceptedPerReturnedPct": _rate(accepted, returned),
+        "byProvider": lanes, "byProviderAndDifficulty": difficulty,
+        "queueToStartSec": _latency_summary(waits),
+        "intakeToEndSecForAccepted": _latency_summary(accepted_ends),
+        "pendingAgeSec": _latency_summary(pending_ages), "holdClasses": hold_classes,
+    }
+
+
+def exact_status_reader(run_ids):
+    """Use the installed queue's passive, exact-ID view on explicit request."""
+    import subprocess
+
+    bridge = TOOLS_ROOT / "devin-sub" / "devin_sub.py"
+    rows = []
+    for start in range(0, len(run_ids), 40):
+        args = [arg for rid in run_ids[start:start + 40] for arg in ("--run-id", rid)]
+        try:
+            result = subprocess.run([sys.executable, "-B", str(bridge), "status", *args],
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=25)
+            reply = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        rows.extend(reply.get("runs", []) if isinstance(reply, dict) else [])
+    return rows
+
+
+def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300, status_reader=None,
+                     run_ids=()) -> dict[str, Any]:
     """Summarize recent devin-sub runs, failure causes, and fallback outcomes."""
     if not sub_runs_dir.is_dir():
         return {"total": 0, "states": {}, "failureCauses": {}, "records": []}
-    files = sorted(sub_runs_dir.glob("*/sub-run.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if limit > 0:
+    if run_ids:
+        files = [sub_runs_dir / rid / "sub-run.json" for rid in dict.fromkeys(run_ids)]
+    else:
+        files = sorted(sub_runs_dir.glob("*/sub-run.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not run_ids and limit > 0:
         files = files[:limit]
     states: Counter[str] = Counter()
     causes: Counter[str] = Counter()
@@ -123,19 +203,25 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) ->
         _gov = None
     sol_attempts = 0
     sol_verified = 0
+    accepted = 0
     native_launched = 0
     native_failed = 0
     failover_latencies: list[float] = []
     completion_durations: list[float] = []
     rework_count = 0
+    exact_records = dict.fromkeys(run_ids, {}) if status_reader else {}
 
     for sf in files:
         rec = _load_json(sf)
         if not rec or rec.get("dryRun"):
             continue
+        if status_reader and rec.get("id") == sf.parent.name:
+            exact_records[rec["id"]] = rec
         st = str(rec.get("state") or "UNKNOWN").upper()
         reason = str(rec.get("reason") or "")
         states[st] += 1
+        if st == "DONE" and rec.get("accepted") is True and rec.get("acceptanceStatus") == "PASS":
+            accepted += 1
         if st not in ("DONE", "RUNNING") and reason:
             causes[f"{st}:{reason}"] += 1
         elif st in ("FAILED", "BLOCKED", "DELIVERY_UNKNOWN", "EXITED_UNVERIFIED"):
@@ -178,9 +264,12 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) ->
 
     total = sum(states.values())
     native_den = native_launched + native_failed if (native_launched + native_failed) else total
+    exact = (summarize_exact_status(exact_records, status_reader(list(exact_records)),
+                                    dt.datetime.now(dt.timezone.utc).timestamp()) if status_reader else None)
     return {
         "total": total,
         "states": dict(states),
+        "accepted": accepted,
         "failureCauses": dict(causes.most_common(25)),
         "failureClassBreakdown": dict(failure_classes.most_common(12)),
         "fallbackProviders": dict(fb_providers),
@@ -190,6 +279,7 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) ->
         "solAttempts": sol_attempts,
         "solVerifiedPass": sol_verified,
         "reworkCount": rework_count,
+        **({"exactStatus": exact} if exact is not None else {}),
         "failoverLatenciesSec": failover_latencies,
         "completionDurationsSec": completion_durations,
     }
@@ -276,12 +366,38 @@ def analyze_codex_sessions(sessions_dir: Path = DEFAULT_CODEX_SESSIONS, limit: i
     if limit > 0:
         files = files[:limit]
     counts: Counter[str] = Counter()
+    coordination: Counter[str] = Counter()
     devin_sessions = 0
+    opened = cut = 0
     for sf in files:
         try:
-            text = sf.read_text(encoding="utf-8", errors="ignore")
+            with sf.open("rb") as stream:
+                start = max(0, stream.seek(0, os.SEEK_END) - 1048576)
+                stream.seek(start)
+                if start:
+                    stream.readline(1048576)
+                    cut += 1
+                raw = stream.read(1048576)
         except OSError:
             continue
+        opened += 1
+        text = raw.decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            payload = event.get("payload") if isinstance(event, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            name = str(payload.get("name") or "").rsplit("__", 1)[-1]
+            if event.get("type") == "compacted":
+                coordination["compactions"] += 1
+            elif payload.get("type") == "function_call":
+                if name in {"devin_sub_status", "agy_fleet_pulse"}:
+                    coordination["directQueueObservations"] += 1
+                elif name in {"devin_sub_wait", "devin_sub_wait_batch", "wait", "wait_agent", "sleep"}:
+                    coordination["directWaitCalls"] += 1
         if "devin" not in text.lower():
             continue
         devin_sessions += 1
@@ -289,8 +405,10 @@ def analyze_codex_sessions(sessions_dir: Path = DEFAULT_CODEX_SESSIONS, limit: i
             counts[m.group(1).lower()] += 1
     return {
         "scannedSessions": len(files),
+        "openedSessions": opened, "tailCutSessions": cut, "maxBytesPerFile": 1048576,
         "devinSessions": devin_sessions,
         "tokenCounts": dict(counts.most_common(20)),
+        "coordination": dict(coordination),
     }
 
 
@@ -349,7 +467,8 @@ def compute_kpis(
     sol_verified = int(sub_summary.get("solVerifiedPass") or 0) + int(fleet_summary.get("solVerifiedPass") or 0)
 
     total_jobs = int(fleet_summary.get("jobs") or 0) or total_sub
-    accepted_jobs = int(fleet_summary.get("accepted") or 0) if fleet_summary.get("jobs") else done_sub
+    acceptance_source = fleet_summary if fleet_summary.get("jobs") else sub_summary
+    accepted_jobs = int(acceptance_source.get("accepted") or 0)
     dup_count = int(fleet_summary.get("duplicateRiskCount") or 0)
     rework_count = int(fleet_summary.get("reworkCount") or 0) + int(sub_summary.get("reworkCount") or 0)
     rework_den = total_sub + int(fleet_summary.get("jobs") or 0)
@@ -382,9 +501,11 @@ def build_report(
     sub_limit: int = 300,
     fleet_limit: int = 25,
     session_limit: int = 30,
+    status_reader=None,
+    run_ids=(),
 ) -> dict[str, Any]:
     """Collect full baseline or post-improvement snapshot across all data sources."""
-    sub = analyze_sub_runs(sub_runs_dir, limit=sub_limit)
+    sub = analyze_sub_runs(sub_runs_dir, limit=sub_limit, status_reader=status_reader, run_ids=run_ids)
     fleet = analyze_fleet_manifests(fleet_dir, limit=fleet_limit)
     traces = analyze_traces(trace_dir, limit=fleet_limit)
     codex_sess = analyze_codex_sessions(sessions_dir, limit=session_limit)
@@ -400,7 +521,7 @@ def build_report(
 
 
 def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Compute before/after deltas for all 6 KPIs."""
+    """Compare legacy KPIs and exact observations when both reports have them."""
     bk = before.get("kpis") or before
     ak = after.get("kpis") or after
 
@@ -415,7 +536,7 @@ def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         diff = round(av - bv, 3) if isinstance(bv, (int, float)) and isinstance(av, (int, float)) else None
         return {"before": bv, "after": av, "delta": diff}
 
-    return {
+    comparison = {
         "schema": "awx.fleet-fallback-comparison.v1",
         "generatedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "kpis": {
@@ -431,6 +552,34 @@ def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         "before": bk,
         "after": ak,
     }
+    prior_exact = (before.get("subRuns") or {}).get("exactStatus")
+    next_exact = (after.get("subRuns") or {}).get("exactStatus")
+    if prior_exact and next_exact:
+        same_cohort = prior_exact["cohortSha256"] == next_exact["cohortSha256"]
+        full_coverage = all(row["requested"] > 0 and row["observed"] == row["requested"]
+                            for row in (prior_exact, next_exact))
+
+        def exact_delta(prior, current):
+            change = None
+            if same_cohort and full_coverage and prior is not None and current is not None:
+                change = round(current - prior, 3)
+            return {"before": prior, "after": current, "delta": change}
+
+        comparison["exactStatus"] = {
+            "sameRegistrationCohort": same_cohort,
+            "beforeCoverage": {key: prior_exact[key] for key in ("requested", "observed", "cohortSha256")},
+            "afterCoverage": {key: next_exact[key] for key in ("requested", "observed", "cohortSha256")},
+            "ratesPct": {key: exact_delta(prior_exact.get(key), next_exact.get(key))
+                         for key in ("nativeStartPerRegistrationPct", "returnedPerStartedPct",
+                                     "acceptedPerRegistrationPct", "acceptedPerReturnedPct")},
+            "stageCounts": {stage: exact_delta(*[
+                sum(lane.get(stage, 0) for lane in row["byProvider"].values()) for row in (prior_exact, next_exact)
+            ]) for stage in ("started", "returned", "accepted")},
+            "latencyMedianSec": {key: exact_delta(*[
+                row[key].get("medianSec") for row in (prior_exact, next_exact)
+            ]) for key in ("queueToStartSec", "intakeToEndSecForAccepted")},
+        }
+    return comparison
 
 
 def render_baseline_md(report: dict[str, Any]) -> str:
@@ -478,6 +627,14 @@ def render_comparison_md(comp: dict[str, Any]) -> str:
     ]
     for name, row in comp["kpis"].items():
         lines.append(f"| `{name}` | `{row['before']}` | `{row['after']}` | `{row['delta']}` |")
+    if exact := comp.get("exactStatus"):
+        lines.extend(("", "## Exact registration observations", "",
+                      f"- Same registration cohort: `{exact['sameRegistrationCohort']}`",
+                      "- Deltas require full coverage on both sides.", "",
+                      "| Observation | Before | After | Delta |", "|---|---:|---:|---:|"))
+        for group in ("stageCounts", "ratesPct", "latencyMedianSec"):
+            for name, row in exact[group].items():
+                lines.append(f"| `{name}` | `{row['before']}` | `{row['after']}` | `{row['delta']}` |")
     return "\n".join(lines) + "\n"
 
 
@@ -492,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--sessions-dir", default=str(DEFAULT_CODEX_SESSIONS))
         p.add_argument("--sub-limit", type=int, default=300)
         p.add_argument("--fleet-limit", type=int, default=25)
+        p.add_argument("--exact-status", action="store_true", help="Join the live queue's passive exact-ID evidence")
+        p.add_argument("--run-id", action="append", default=[], help="Pin a registration cohort for exact-status reporting")
         p.add_argument("--out-dir")
     c = subp.add_parser("compare")
     c.add_argument("--before", required=True)
@@ -500,6 +659,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd in ("baseline", "evaluate"):
+        if args.exact_status and Path(args.sub_runs_dir).resolve() != DEFAULT_SUB_RUNS.resolve():
+            ap.error("--exact-status requires the installed queue's own run directory")
+        if args.run_id and (not args.exact_status or
+                            any(not re.fullmatch(r"[a-z0-9-]{1,95}", rid) for rid in args.run_id)):
+            ap.error("--run-id requires --exact-status and safe registration IDs")
         rep = build_report(
             sub_runs_dir=Path(args.sub_runs_dir),
             fleet_dir=Path(args.fleet_dir),
@@ -507,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
             sessions_dir=Path(args.sessions_dir),
             sub_limit=args.sub_limit,
             fleet_limit=args.fleet_limit,
+            status_reader=exact_status_reader if args.exact_status else None,
+            run_ids=args.run_id,
         )
         if args.out_dir:
             out_dir = Path(args.out_dir)

@@ -440,6 +440,300 @@ class HybridWebSearchProviderBoundedFallbackTest {
         }
     }
 
+    private static String officialJep395Query() {
+        return "What does OpenJDK JEP 395 say about Java records? Cite the official document.";
+    }
+
+    private static String officialJep395Snippet() {
+        return "OpenJDK JEP 395 Java records\nURL: https://openjdk.org/jeps/395";
+    }
+
+    private static void useOfficialJep395Light(String query) {
+        TraceStore.putInternal("web.publicLight", true);
+        var guard = GuardContext.defaultContext();
+        guard.setUserQuery(query);
+        guard.setOfficialOnly(true);
+        GuardContextHolder.set(guard);
+    }
+
+    private static void healthyNaverOfficial(NaverSearchService naver, String query, String primary) {
+        var trace = new NaverSearchService.SearchTrace();
+        trace.outcomeClass = "NONE";
+        when(naver.searchWithTraceSync(eq(query), eq(3), any(Duration.class)))
+                .thenReturn(new NaverSearchService.SearchResult(List.of(primary), trace));
+    }
+
+    private static void assertSingleOfficialFallback(String primary, List<String> result,
+            BraveSearchService brave, NaverSearchService naver, String query, int braveCalls) {
+        assertEquals(List.of(primary), result);
+        assertEquals(1, TraceStore.get("chat.search.light.primaryDiscovered"));
+        assertEquals(1, TraceStore.get("chat.search.light.primarySelected"));
+        assertEquals(2, TraceStore.get("chat.search.light.providerSlots"));
+        verify(brave, times(braveCalls)).searchWithMeta(query, 3);
+        verify(naver, times(1)).searchWithTraceSync(eq(query), eq(3), any(Duration.class));
+    }
+
+    private static java.util.concurrent.ThreadPoolExecutor countingSingleThreadExecutor(
+            java.util.concurrent.CountDownLatch submissions) {
+        return new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+                java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>()) {
+            @Override
+            public void execute(Runnable command) {
+                submissions.countDown();
+                super.execute(command);
+            }
+        };
+    }
+
+    private static com.abandonware.ai.addons.budget.TimeBudget fakeTimeBudget(long budgetMs,
+            java.util.concurrent.atomic.AtomicLong clock) throws Exception {
+        var constructor = com.abandonware.ai.addons.budget.TimeBudget.class
+                .getDeclaredConstructor(long.class, java.util.function.LongSupplier.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(budgetMs, (java.util.function.LongSupplier) clock::get);
+    }
+
+    @Test
+    void a01QueuedWorkerParentCancellationReturnsClientCancelledWithoutProviderIo() throws Exception {
+        TraceStore.putInternal("web.publicLight", true);
+        var parent = new com.abandonware.ai.addons.budget.TimeBudget(10_000L);
+        com.abandonware.ai.addons.budget.TimeBudgetContext.set(parent);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        var provider = boundedProvider(naver, brave, null);
+        var enteredBlocker = new java.util.concurrent.CountDownLatch(1);
+        var releaseBlocker = new java.util.concurrent.CountDownLatch(1);
+        var submissions = new java.util.concurrent.CountDownLatch(2);
+        var executor = countingSingleThreadExecutor(submissions);
+        var controllerFailure = new AtomicReference<Throwable>();
+        try {
+            executor.execute(() -> {
+                enteredBlocker.countDown();
+                try {
+                    releaseBlocker.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(enteredBlocker.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            ReflectionTestUtils.setField(provider, "searchIoExecutor", executor);
+            var controller = new Thread(() -> {
+                try {
+                    if (!submissions.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("search attempt was not queued");
+                    }
+                    parent.cancel();
+                } catch (Throwable failure) {
+                    controllerFailure.set(failure);
+                } finally {
+                    releaseBlocker.countDown();
+                }
+            });
+            controller.start();
+
+            assertEquals(List.of(), provider.search("queued synthetic public search", 3));
+
+            controller.join(2_000L);
+            assertFalse(controller.isAlive());
+            assertNull(controllerFailure.get());
+            assertEquals("SKIPPED_BY_POLICY", TraceStore.get("chat.subsystem.legacyWebState"));
+            assertEquals(1, TraceStore.get("web.hybrid.execution.submitted"));
+            assertEquals(1, TraceStore.get("web.hybrid.execution.skippedBeforeStart"));
+            verify(brave, never()).searchWithMeta(anyString(), anyInt());
+            verify(naver, never()).searchWithTraceSync(anyString(), anyInt(), any(Duration.class));
+        } finally {
+            releaseBlocker.countDown();
+            executor.shutdownNow();
+            com.abandonware.ai.addons.budget.TimeBudgetContext.clear();
+        }
+    }
+
+    @Test
+    void a02QueuedWorkerDeadlineExpiryReturnsTimeoutOrBudgetNotTrueZero() throws Exception {
+        TraceStore.putInternal("web.publicLight", true);
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
+        var parent = fakeTimeBudget(1_500L, clock);
+        com.abandonware.ai.addons.budget.TimeBudgetContext.set(parent);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        var provider = boundedProvider(naver, brave, null);
+        var enteredBlocker = new java.util.concurrent.CountDownLatch(1);
+        var releaseBlocker = new java.util.concurrent.CountDownLatch(1);
+        var submissions = new java.util.concurrent.CountDownLatch(2);
+        var executor = countingSingleThreadExecutor(submissions);
+        var controllerFailure = new AtomicReference<Throwable>();
+        try {
+            executor.execute(() -> {
+                enteredBlocker.countDown();
+                try {
+                    releaseBlocker.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(enteredBlocker.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            ReflectionTestUtils.setField(provider, "searchIoExecutor", executor);
+            var controller = new Thread(() -> {
+                try {
+                    if (!submissions.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("search attempt was not queued");
+                    }
+                    clock.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(2_000L));
+                } catch (Throwable failure) {
+                    controllerFailure.set(failure);
+                } finally {
+                    releaseBlocker.countDown();
+                }
+            });
+            controller.start();
+
+            assertEquals(List.of(), provider.search("queued synthetic public search", 3));
+
+            controller.join(2_000L);
+            assertFalse(controller.isAlive());
+            assertNull(controllerFailure.get());
+            assertEquals("EXECUTION_FAILED", TraceStore.get("chat.subsystem.legacyWebState"));
+            assertEquals("TIMEOUT_OR_BUDGET", TraceStore.get("chat.subsystem.legacyReason"));
+            assertNotEquals("TRUE_ZERO", TraceStore.get("chat.subsystem.legacyReason"));
+            assertEquals(1, TraceStore.get("web.hybrid.execution.submitted"));
+            assertEquals(1, TraceStore.get("web.hybrid.execution.skippedBeforeStart"));
+            verify(brave, never()).searchWithMeta(anyString(), anyInt());
+            verify(naver, never()).searchWithTraceSync(anyString(), anyInt(), any(Duration.class));
+        } finally {
+            releaseBlocker.countDown();
+            executor.shutdownNow();
+            com.abandonware.ai.addons.budget.TimeBudgetContext.clear();
+        }
+    }
+
+    @Test
+    void a03UnexpectedNullFutureMapsToProviderErrorAndAllowsHealthyFallback() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
+        com.abandonware.ai.addons.budget.TimeBudgetContext.set(fakeTimeBudget(10_000L, clock));
+        try {
+            var awaitLightSearch = HybridWebSearchProvider.class.getDeclaredMethod("awaitLightSearch",
+                    String.class, java.util.concurrent.Future.class, long.class);
+            awaitLightSearch.setAccessible(true);
+            Object absent = awaitLightSearch.invoke(null, "BRAVE",
+                    java.util.concurrent.CompletableFuture.completedFuture(null),
+                    System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(5_000L));
+            Object outcome = absent.getClass().getDeclaredMethod("outcome").invoke(absent);
+            assertEquals("PROVIDER_ERROR", outcome);
+        } finally {
+            com.abandonware.ai.addons.budget.TimeBudgetContext.clear();
+        }
+
+        TraceStore.clear();
+        String query = officialJep395Query();
+        String primary = officialJep395Snippet();
+        useOfficialJep395Light(query);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        org.mockito.Mockito.doReturn(new com.example.lms.service.web.BraveSearchResult(
+                List.of(), com.example.lms.service.web.BraveSearchResult.Status.EXCEPTION,
+                null, 0L, "synthetic failure", 0L)).when(brave).searchWithMeta(query, 3);
+        healthyNaverOfficial(naver, query, primary);
+
+        var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+        assertSingleOfficialFallback(primary, result, brave, naver, query, 1);
+    }
+
+    @Test
+    void a04SingleOfficialPrimary429FallsBackToHealthySecondProviderOnce() {
+        String query = officialJep395Query();
+        String primary = officialJep395Snippet();
+        useOfficialJep395Light(query);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        org.mockito.Mockito.doReturn(new com.example.lms.service.web.BraveSearchResult(
+                List.of(), com.example.lms.service.web.BraveSearchResult.Status.HTTP_429,
+                429, 0L, "synthetic 429", 0L)).when(brave).searchWithMeta(query, 3);
+        healthyNaverOfficial(naver, query, primary);
+
+        var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+        assertSingleOfficialFallback(primary, result, brave, naver, query, 1);
+    }
+
+    @Test
+    void a05SingleOfficialPrimary401OrUnconfiguredFallsBackToHealthySecondProviderOnce() {
+        for (String mode : List.of("http401", "unconfigured")) {
+            TraceStore.clear();
+            String query = officialJep395Query();
+            String primary = officialJep395Snippet();
+            useOfficialJep395Light(query);
+            var brave = usableBrave();
+            var naver = usableNaver();
+            if ("unconfigured".equals(mode)) {
+                when(brave.isEnabled()).thenReturn(false);
+            } else {
+                org.mockito.Mockito.doReturn(new com.example.lms.service.web.BraveSearchResult(
+                        List.of(), com.example.lms.service.web.BraveSearchResult.Status.HTTP_ERROR,
+                        401, 0L, "synthetic 401", 0L)).when(brave).searchWithMeta(query, 3);
+            }
+            healthyNaverOfficial(naver, query, primary);
+
+            var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+            assertSingleOfficialFallback(primary, result, brave, naver, query,
+                    "unconfigured".equals(mode) ? 0 : 1);
+        }
+    }
+
+    @Test
+    void a19AttemptLocalClientCancelFallsBackToHealthySecondProviderOnce() {
+        String query = officialJep395Query();
+        String primary = officialJep395Snippet();
+        useOfficialJep395Light(query);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        var primaryStarted = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            primaryStarted.countDown();
+            return new com.example.lms.service.web.BraveSearchResult(
+                    List.of(), com.example.lms.service.web.BraveSearchResult.Status.EXCEPTION,
+                    null, 0L, "cancelled", 0L);
+        }).when(brave).searchWithMeta(query, 3);
+        healthyNaverOfficial(naver, query, primary);
+
+        var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+        assertEquals(0L, primaryStarted.getCount());
+        assertSingleOfficialFallback(primary, result, brave, naver, query, 1);
+    }
+
+    @Test
+    void a19TrueParentCancelStopsOfficialFallbackImmediately() throws Exception {
+        String query = officialJep395Query();
+        useOfficialJep395Light(query);
+        var parent = new com.abandonware.ai.addons.budget.TimeBudget(10_000L);
+        com.abandonware.ai.addons.budget.TimeBudgetContext.set(parent);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        var primaryStarted = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            primaryStarted.countDown();
+            parent.cancel();
+            return new com.example.lms.service.web.BraveSearchResult(
+                    List.of(), com.example.lms.service.web.BraveSearchResult.Status.EXCEPTION,
+                    null, 0L, "cancelled", 0L);
+        }).when(brave).searchWithMeta(query, 3);
+        try {
+            var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+            assertEquals(List.of(), result);
+            assertEquals(0L, primaryStarted.getCount());
+            assertEquals(0, TraceStore.get("chat.search.light.primarySelected"));
+            assertEquals(1, TraceStore.get("chat.search.light.providerSlots"));
+            assertEquals("SKIPPED_BY_POLICY", TraceStore.get("chat.subsystem.legacyWebState"));
+            verify(brave, times(1)).searchWithMeta(query, 3);
+            verify(naver, never()).searchWithTraceSync(anyString(), anyInt(), any(Duration.class));
+        } finally {
+            com.abandonware.ai.addons.budget.TimeBudgetContext.clear();
+        }
+    }
+
     @Test
     void namedOfficialDocumentPairRespectsIndependentAndNoCitationRequests() {
         String question = "Compare OpenJDK JEP 444 and JEP 436 virtual threads.";

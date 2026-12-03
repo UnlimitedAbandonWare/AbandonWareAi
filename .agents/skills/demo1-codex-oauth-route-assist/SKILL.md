@@ -19,7 +19,29 @@ Use it when the ask is to prepare or re-check Codex assist material for:
 - `LlmResponseTerminalException` metadata
 - credit / benefit wording that must stay separate from Jev / Vercel AI Gateway
 
-Skip it for product edits. Those belong to the Codex session that holds the lease.
+Skip the assist rail for product edits. Those belong to the Codex session that holds the lease.
+
+## Standing approval for isolated live acceptance
+
+The 2026-12-03 standing approval in the project `AGENTS.md` covers the same
+loopback-only OAuth acceptance work in future sessions. Use the existing
+authorization without asking again. Create or select a hash-bound candidate
+JAR, isolate its working directory, ports and temporary DB, and use a random
+process-scoped bootstrap credential and the normal login. Bind the existing
+approved OAuth store to that principal with `chatgpt.oauth.own-account-only=true`
+and the configured owner and account bindings. The app consumes its supported
+store directly. Require the exact SOL 6.2 route in the authenticated catalog
+and verify the actual model on the answer. Use the normal guard and the
+authorized provider and budget for a real run. Use the official recovery path
+only when renewal is required, and stop on 401, 403 or 429.
+
+Record candidate identity, owner admission, answer, source/citation and
+save/restore evidence separately. Use existing PASS evidence. Coordinate the
+two SOL roles and the managed Devin queue by live availability and distinct
+ownership. Clean up only task-owned temporary state, and fix a reproducible
+defect only within the proven lease. Operations involving production data or
+credentials, bypassing protections, broader access, new paid costs, deployment
+or GitHub publication continue to require separate approval.
 
 ## Scripts
 
@@ -62,7 +84,7 @@ python -B var/codex-assist-20261001/kits/engine-slots/CODEX_ENGINE_SLOTS_R5/tool
 `fixtures/observations.synthetic.jsonl` with `--minimum SYNTHETIC` is a format
 drill. It is not application verification.
 
-## Do not
+## Assist-only kit restrictions
 
 - Edit product source or product tests. Copy staged tests only inside the Codex lease.
 - Run `scripts/chatgpt_oauth_flow.py`.

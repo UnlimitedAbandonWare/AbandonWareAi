@@ -22,6 +22,13 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+try:
+    from browser_verify_receipt import PROFILES, local_smoke_url, safe_name
+except ModuleNotFoundError as exc:
+    if exc.name != "browser_verify_receipt":
+        raise
+    from scripts.browser_verify_receipt import PROFILES, local_smoke_url, safe_name
+
 ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
 SCHEMA = "awx.scoped-browser-smoke.v1"
@@ -320,6 +327,27 @@ def python_worker_target(registry: dict) -> dict:
     }
 
 
+def local_dev_target(url: str, profile: str) -> dict:
+    url = local_smoke_url(url)
+    profile_path = (PROFILES / safe_name(profile)).as_posix()
+    verifier = "scripts/codex_browser_agent.js"
+    return {
+        "id": "local-dev:url-smoke",
+        "lane": "local-dev",
+        "kind": "browser",
+        "url": url,
+        "expectedStatus": 200,
+        "verifier": verifier,
+        "command": ["node", verifier, "--url-smoke", url, "--user-data-dir", profile_path],
+        "probeEligible": False,
+        "mutatesPort": False,
+        "requiresAdmin": False,
+        "selection": "explicit-dev-url",
+        "reason": "Run the browser command and check the changed UI using a dedicated profile",
+        "alternates": [],
+    }
+
+
 def select_targets(lane_paths: dict[str, list[str]], explicit_layers: Sequence[str], *,
                    registry: dict, target_name: str, next_port: int,
                    next_route: str, static_mode: str) -> list[dict]:
@@ -354,13 +382,19 @@ def referenced_registry_services(registry: dict, targets: Sequence[dict]) -> dic
 def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
                target_name: str = "main", root: Path = ROOT, dry_run: bool = True,
                next_port: int = NEXT_DEFAULT_PORT, next_route: str = "auto",
-               static_mode: str = "auto") -> dict:
+               static_mode: str = "auto", dev_url: str | None = None,
+               profile: str | None = None) -> dict:
     if target_name not in ("main", "dev"):
         raise ValueError("target_name must be 'main' or 'dev'")
     if next_route not in ("auto", "chat", "ops-preview"):
         raise ValueError("next_route must be auto, chat, or ops-preview")
     if static_mode not in ("auto", "dev-chat", "devwatch"):
         raise ValueError("static_mode must be auto, dev-chat, or devwatch")
+    if profile is not None and dev_url is None:
+        raise ValueError("--profile requires --dev-url")
+    dev_target = None
+    if dev_url is not None:
+        dev_target = local_dev_target(dev_url, "local-dev" if profile is None else profile)
     root = Path(root).resolve()
     registry = load_port_registry(root)
     path_inputs, positional_layers = split_positional_layers(changed_paths)
@@ -373,7 +407,9 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
         targets = select_targets(
             lane_paths, explicit_layers, registry=registry, target_name=target_name,
             next_port=next_port, next_route=next_route, static_mode=static_mode)
-        if changed_paths or explicit_layers:
+        if dev_target is not None:
+            targets.append(dev_target)
+        if changed_paths or explicit_layers or dev_target is not None:
             scope_status = "declared" if targets else "no-scoped-target"
         else:
             scope_status = "undeclared"
@@ -381,6 +417,8 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
     for lane in TARGET_LAYERS:
         if lane in lane_paths or lane in explicit_layers:
             lanes.append(lane)
+    if dev_target is not None and not invalid:
+        lanes.append(dev_target["lane"])
     return {
         "schema": SCHEMA,
         "generatedUtc": utc_now(),
@@ -567,6 +605,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="Next route selection (default: auto from changed paths)")
     parser.add_argument("--static-mode", choices=("auto", "dev-chat", "devwatch"), default="auto",
                         help="spring-static primary check selection (devwatch is non-HTTP)")
+    parser.add_argument("--dev-url", help="loopback URL for a local homepage or dashboard")
+    parser.add_argument("--profile", help="dedicated local profile name (default: local-dev)")
     parser.add_argument("--timeout", type=float, default=2.5,
                         help="single HTTP probe timeout seconds (default: 2.5)")
     mode = parser.add_mutually_exclusive_group()
@@ -607,6 +647,8 @@ def main(argv: Sequence[str] | None = None, *, opener: Callable | None = None) -
             next_port=args.next_port,
             next_route=args.next_route,
             static_mode=args.static_mode,
+            dev_url=args.dev_url,
+            profile=args.profile,
         )
     except ValueError as exc:
         print(json.dumps({"schema": SCHEMA, "verdict": "ERROR", "error": str(exc)}))

@@ -324,7 +324,7 @@ def _safe_id(raw: str, prefix: str = "junie") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._:-]+", "-", str(raw or "").strip()).strip("-.")
     if not cleaned or not re.match(r"^[A-Za-z0-9]", cleaned):
         cleaned = f"{prefix}-{uuid.uuid4().hex[:8]}"
-    return cleaned[:64]
+    return cleaned[:64].rstrip("-.")
 
 
 def _norm_rel_path(raw: str, root: Path) -> str:
@@ -947,13 +947,17 @@ def run_parallel_tasks(
     batch_id = f"junie-batch-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     batch_dir = (out_dir or (DEFAULT_RUNS_DIR / batch_id)).resolve()
 
+    # Output and cache paths must stay distinct across waves and on Windows.
+    worker_ids = [_safe_id(str(task.get("worker") or f"w{idx + 1}")) for idx, task in enumerate(tasks)]
+    if len({worker.casefold() for worker in worker_ids}) != len(worker_ids):
+        return {"ok": False, "reason": "duplicate_worker_id", "executed": 0, "results": []}
+
     # Validate disjointness across all edit tasks before starting anything.
     claimed_edits: list[tuple[str, str]] = []
-    for idx, t in enumerate(tasks):
+    for idx, (t, wid) in enumerate(zip(tasks, worker_ids)):
         acc = "read-only" if str(t.get("access") or "read-only").lower().startswith("read") else "edit"
         if acc != "edit":
             continue
-        wid = str(t.get("worker") or f"w{idx}")
         paths = t.get("allowed_paths") or []
         if not isinstance(paths, list) or not paths:
             return {"ok": False, "reason": f"task[{idx}]_edit_requires_allowed_paths"}
@@ -992,8 +996,7 @@ def run_parallel_tasks(
         wave = tasks[start:start + conc]
         with ThreadPoolExecutor(max_workers=conc) as pool:
             futs = []
-            for offset, t in enumerate(wave):
-                wid = _safe_id(str(t.get("worker") or f"w{start + offset + 1}"))
+            for t, wid in zip(wave, worker_ids[start:start + conc]):
                 w_dir = batch_dir / wid
                 w_cache = w_dir / "cache"
                 futs.append((wid, pool.submit(

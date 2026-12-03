@@ -94,7 +94,8 @@ def validate_task(task):
     t = dict(task or {})
     goal = str(t.get("goal") or "").strip()
     context = str(t.get("context") or "")
-    issues = []
+    issues = [] if isinstance(t.get("requireNativeDevin", False), bool) else [
+        "requireNativeDevin must be a boolean"]
     if len(goal) < 15:
         issues.append("goal too short (<15 chars); rewrite per spec template")
     try:
@@ -123,12 +124,11 @@ def validate_task(task):
         allowed = []
     if BLOB_SECRET_RE.search(goal + "\n" + context):
         issues.append("secret-like value in goal/context; remove it")
-    ap = t.get("allow_protected")
     norm = {"title": str(t.get("title") or goal[:60]).strip(), "goal": goal,
             "context": context, "access": access,
             "allowed_paths": allowed, "acceptance": acc,
-            "allow_protected": ap is True or str(ap).strip().lower()
-            in ("1", "true", "yes")}
+            "allow_protected": str(t.get("allow_protected")).strip().lower() in ("1", "true", "yes"),
+            **({"requireNativeDevin": True} if t.get("requireNativeDevin") is True else {})}
     if t.get("model") is not None and str(t.get("model")).strip():
         m = str(t.get("model")).strip()
         if m not in ("auto", "swe-2-1-max", "swe-2-max", "swe-2-flash-max"):
@@ -340,6 +340,8 @@ def _delegate_argv(task, dry_run=False, force=False):
         argv += ["--orchestration-session", task["orchestration_session"]]
     if task.get("campaign"):
         argv += ["--campaign", task["campaign"]]
+    if task.get("requireNativeDevin") is True:
+        argv.append("--require-native-devin")
     if dry_run:
         argv.append("--dry-run")
     if force:
@@ -423,7 +425,10 @@ def _compact_batch(res):
     runs = [{"run_id": r.get("run_id"), "state": r.get("state"),
              "terminal": r.get("terminal"), "accepted": r.get("accepted"),
              "acceptanceStatus": r.get("acceptanceStatus"),
-             "reason": r.get("reason")} for r in res.get("runs") or []]
+             "reason": r.get("reason"),
+             **{key: r[key] for key in ("nativeStarted", "alternateStarted", "returned",
+                                       "requireNativeDevin") if key in r}}
+            for r in res.get("runs") or []]
     return {"ok": res.get("ok"), "counts": res.get("counts"), "runs": runs,
             "reason": res.get("reason")}
 

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Evidence, FileChange, IterationRecord, NegativeOut, RbTask, RunRecord } from '../contracts/types';
@@ -7,6 +8,8 @@ import { RbConfigService } from '../config/rb-config.service';
 import { BranchesService } from '../branches/branches.service';
 import { ArbiterService } from '../arbiter/arbiter.service';
 import { SecretGateService } from '../policy/secret-gate.service';
+import { LocalGatekeeper } from '../policy/local-gatekeeper';
+import { classifyFailureCause } from '../policy/api-task-classifier';
 import { SandboxRunnerService } from '../tools/sandbox-runner.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { GpuSamplerService } from '../metrics/gpu-sampler.service';
@@ -33,21 +36,27 @@ export class SelfFixLoopService {
     const budgetMs = Number((L as { runBudgetMs?: number }).runBudgetMs) || 30 * 60 * 1000;
     const deadline = t0 + budgetMs;
     const applied = new Map<string, string>(); // ARCH-04: cumulative patch state carried across iterations
+    const seenFailures = new Set<string>();
+    let correction: { signature: string; hint: string } | undefined;
     const tracker = this.gpu.track(2000);
+    run.solVerified = 'not_run';
+    delete run.failureCategory;
     run.status = 'running'; this.persist(run);
     this.metrics.emit({ runId: run.runId, type: 'run_start', data: { source: task.source, mode: task.mode, hasTest: !!task.testCommand } });
     try {
-      const g = this.gate.evaluate(task); run.gate = g;
+      const { decision: g } = new LocalGatekeeper(this.gate).evaluateTask(task); run.gate = g;
       this.metrics.emit({ runId: run.runId, type: 'gate', data: { sensitive: g.sensitive, allowed: g.allowed, needsUserOk: g.needsUserOk, reasons: g.reasons } });
       if (!g.allowed) { run.status = 'blocked'; run.error = g.reasons.join('; '); return run; }
       if (g.needsUserOk) { run.status = 'blocked'; run.error = `needs_user_ok: ${g.reasons.join('; ')}`; return run; }
       if (g.sensitive) {
         const op = await this.withBudget(() => this.br.localPermissionOpinion(g.redactedGoal), deadline);
         this.metrics.emit({ runId: run.runId, type: 'gate', data: { localGatekeeper: op.allow, reason: op.reason.slice(0, 300) } });
+        if (/\bollama_no_retry\b/i.test(op.llm?.error || '')) { run.status = 'escalated'; run.error = op.llm.error; return run; }
         if (!op.allow) { run.status = 'blocked'; run.error = `local_gatekeeper_denied: ${op.reason}`; return run; }
       }
       const goal = g.redactedGoal + (g.redactedContext ? `\n\nCONTEXT:\n${g.redactedContext}` : '');
       let lastNeg: NegativeOut | null = null;
+      let remoteFenced = g.localOnly;
       for (let n = 1; n <= maxIt; n++) {
         if (Date.now() >= deadline) { run.status = 'escalated'; run.error = `run_budget_exceeded:${budgetMs}ms`; break; }
         const it: IterationRecord = { n }; run.iterations.push(it);
@@ -55,22 +64,38 @@ export class SelfFixLoopService {
         // (+) positive explore — web search only with redacted text, never for sensitive tasks
         const p = await this.withBudget(() => this.br.positive(task, goal, priors, !g.sensitive), deadline);
         it.positive = p.out; this.emitBranch(run.runId, n, it.positive);
+        if (/\bollama_no_retry\b/i.test(it.positive?.llm?.error || '')) { run.status = 'escalated'; run.error = it.positive.llm.error; break; }
         // (=) neutral implement — sees original files plus the cumulative patch state (ARCH-04)
         const files = this.relevantFiles(task) + this.cumulativeBlock(applied);
-        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files), deadline);
+        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, correction?.hint), deadline);
+        const { files: proposed, addressedRisks } = it.neutral.parsed || {};
+        if (proposed !== undefined && (!Array.isArray(proposed) ||
+          proposed.some((f) => !f || typeof f.content !== 'string'))) {
+          it.neutral = { ...it.neutral, parsed: null, parseError: 'neutral_files_invalid_schema' };
+        } else if (addressedRisks !== undefined && !Array.isArray(addressedRisks)) {
+          it.neutral = { ...it.neutral, parsed: null, parseError: 'json_format_error:neutral_addressed_risks_schema' };
+        }
         this.emitBranch(run.runId, n, it.neutral);
+        if (/\bollama_no_retry\b/i.test(it.neutral?.llm?.error || '')) { run.status = 'escalated'; run.error = it.neutral.llm.error; break; }
         const neuParsed = it.neutral?.parsed ?? null;
         // verify: execute
         const evidence: Evidence[] = [];
+        const patchErrors: string[] = [];
         let policyBlocked: string | undefined;
         if (task.mode === 'live' && task.workdir && task.testCommand) {
           const chk = this.gate.checkCommand(task.testCommand);
-          if (!chk.ok) policyBlocked = chk.reason;
+          if (!chk.ok) policyBlocked = chk.reason || 'rb_policy_block';
           else {
             const dir = this.sandbox.prepare(run.runId, n, task.workdir);
-            for (const f of neuParsed?.files || []) applied.set(f.path, f.content); // next iteration builds on this one
-            const cumulative: FileChange[] = [...applied.entries()].map(([fp, c]) => ({ path: fp, content: c }));
+            const candidate = new Map(applied);
+            for (const f of neuParsed?.files || []) {
+              if (typeof f.path !== 'string' || !f.path.trim()) patchErrors.push('missing_file_path');
+              else candidate.set(f.path, f.content);
+            }
+            const cumulative: FileChange[] = [...candidate].map(([path, content]) => ({ path, content }));
             const written = this.sandbox.apply(dir, cumulative);
+            if (written.length < cumulative.length) patchErrors.push('missing_file_path:patch_rejected');
+            for (const p of written) applied.set(p, candidate.get(p)!);
             evidence.push({ kind: 'static', ok: written.length > 0, summary: `applied ${written.length} file(s) cumulatively: ${written.join(', ')}` });
             const remainSec = Math.max(1, Math.min(300, Math.floor((deadline - Date.now()) / 1000)));
             evidence.push(await this.withBudget(() => this.sandbox.run(task.testCommand!, dir, remainSec), deadline));
@@ -80,28 +105,41 @@ export class SelfFixLoopService {
         }
         // (-) negative critique with execution evidence
         const evSum = evidence.map((e) => `${e.kind} ok=${e.ok} exit=${e.exitCode ?? '-'}\n${e.summary}`).join('\n---\n');
-        it.negative = await this.withBudget(() => this.br.negative(task, goal, priors, neuParsed, evSum, g.localOnly), deadline);
+        it.negative = await this.withBudget(() => this.br.negative(task, goal, priors, neuParsed, evSum, remoteFenced), deadline);
         this.emitBranch(run.runId, n, it.negative); lastNeg = it.negative?.parsed || null;
+        if (/\bollama_no_retry\b/i.test(it.negative?.llm?.error || '')) { run.status = 'escalated'; run.error = it.negative.llm.error; break; }
+        if (/no_retry|auth_or_rate/.test(it.negative?.llm?.error || '')) remoteFenced = true;
         // arbitrate
-        const parseErrors = [it.positive, it.neutral, it.negative].filter((b) => b && !b.parsed).map((b) => `${b!.branch}_parse:${b!.parseError}`);
+        const parseErrors = [it.positive, it.neutral, it.negative]
+          .filter((b) => b && (!b.llm.ok || !b.parsed)).map((b) => `${b!.branch}_parse:${b!.parseError}`);
+        parseErrors.push(...patchErrors);
         it.verdict = this.arb.judge({ iteration: n, maxIterations: maxIt, acceptScore: L.acceptScore, pos: it.positive?.parsed || null, neu: neuParsed, neg: it.negative?.parsed || null, evidence, hasTest: !!(task.mode === 'live' && task.testCommand && task.workdir), policyBlocked, parseErrors });
         this.metrics.emit({ runId: run.runId, type: 'verdict', data: { n, decision: it.verdict.decision, score: it.verdict.score, failureCauses: it.verdict.failureCauses, confirmed: it.verdict.confirmedRisks, discounted: it.verdict.discountedRisks, riskStates: riskStates(run.iterations).map((s) => `${s.id}:${s.state}`), elapsedMs: Date.now() - t0, budgetMs } });
         this.persist(run);
         if (it.verdict.decision === 'accept') { run.status = 'accepted'; break; }
         if (it.verdict.decision === 'reject') { run.status = 'failed'; break; }
+        const signature = this.failureSignature(it, applied);
+        if (correction?.signature === signature) {
+          run.status = 'escalated'; run.error = 'repeated_failure_after_correction'; break;
+        }
         if (it.verdict.decision === 'escalate') { run.status = 'escalated'; break; }
-        const fa = await this.withBudget(() => this.br.failureAnalysis(goal, it), deadline);
-        it.failureAnalysis = fa.text;
+        correction = seenFailures.has(signature) ? { signature, hint: this.repeatedFailureHint(it) } : undefined;
+        seenFailures.add(signature);
+        const fa = await this.withBudget(() => this.br.failureAnalysis(goal, it, correction?.hint), deadline);
+        if (/\bollama_no_retry\b/i.test(fa?.llm?.error || '')) { run.status = 'escalated'; run.error = fa.llm.error; break; }
+        it.failureAnalysis = [correction?.hint, fa.text].filter(Boolean).join('\n');
       }
-      // independent final verification by SOL (skipped for local-only/sensitive work)
+      // independent final verification by SOL (skipped for local-only/sensitive work, and never replays a prior auth/rate no_retry)
       const last = run.iterations[run.iterations.length - 1];
+      const priorRemoteNoRetry = run.iterations.find((it) => /no_retry|auth_or_rate/.test(it.negative?.llm.error || ''))?.negative?.llm.error;
       if (run.status === 'accepted' && L.finalVerifyWithSol && !g.localOnly && task.negativeProvider !== 'local') {
-        run.finalVerify = await this.withBudget(() => this.br.negative(task, goal, compressIters(run.iterations), last?.neutral?.parsed || null, 'final review of accepted solution', false, true), deadline);
-        if (!run.finalVerify.llm.ok || !run.finalVerify.parsed) {
-          run.status = 'escalated'; run.error = 'final_verify_unavailable';
+        if (priorRemoteNoRetry) {
+          run.solVerified = false;
+          run.status = 'escalated';
+          run.error = `final_verify_sol_not_performed:${priorRemoteNoRetry}`;
         } else {
-          const crit = run.finalVerify.parsed.risks.filter((r) => r.severity === 'critical' && r.evidence);
-          if (crit.length) { run.status = 'escalated'; run.error = `final_verify_critical:${crit.map((r) => r.id).join(',')}`; }
+          run.finalVerify = await this.withBudget(() => this.br.negative(task, goal, compressIters(run.iterations), last?.neutral?.parsed || null, 'final review of accepted solution', false, true), deadline);
+          this.recordFinalVerification(run, run.finalVerify);
         }
       }
       if (run.status === 'running') run.status = 'escalated';
@@ -109,12 +147,81 @@ export class SelfFixLoopService {
       run.status = e instanceof RunBudgetExceeded ? 'escalated' : 'error';
       run.error = String(e?.message || e).slice(0, 500);
     } finally {
+      if (['blocked', 'failed', 'escalated', 'error'].includes(run.status)) {
+        run.failureCategory = this.failureCategory(run);
+      }
       run.gpuPeakMiB = await tracker.stop();
       run.finishedAt = new Date().toISOString();
       this.persist(run);
-      this.metrics.emit({ runId: run.runId, type: 'run_end', data: { status: run.status, iterations: run.iterations.length, gpuPeakMiB: run.gpuPeakMiB } });
+      this.metrics.emit({ runId: run.runId, type: 'run_end', data: { status: run.status, iterations: run.iterations.length, gpuPeakMiB: run.gpuPeakMiB, solVerified: run.solVerified, failureCategory: run.failureCategory } });
     }
     return run;
+  }
+
+  private recordFinalVerification(run: RunRecord, final: NonNullable<RunRecord['finalVerify']>): void {
+    const { llm, parsed } = final;
+    let error: string | undefined;
+    run.solVerified = false;
+    if (!llm.ok || !parsed) error = 'final_verify_unavailable';
+    else if (!Array.isArray(parsed.risks)) error = 'final_verify_invalid_schema';
+    else if (String(llm.provider || '').startsWith('ollama-local-negative')) {
+      run.solVerified = 'local_fallback_only';
+      error = 'final_verify_sol_not_performed';
+    } else if (llm.provider !== 'codex-oauth' && llm.provider !== 'mock') {
+      error = 'final_verify_sol_not_performed';
+    } else if (llm.provider === 'codex-oauth' && llm.model !== 'fixture' && !/^gpt-6\.2-sol(?:@|$)/i.test(String(llm.model || ''))) {
+      error = 'final_verify_sol_not_performed';
+    } else {
+      run.solVerified = true;
+      const critical = parsed.risks.filter((r) => r && r.severity === 'critical' && r.evidence);
+      if (critical.length) error = `final_verify_critical:${critical.map((r) => r.id).join(',')}`;
+    }
+    if (error) { run.status = 'escalated'; run.error = error; }
+  }
+
+  private failureSignature(it: IterationRecord, applied: Map<string, string>): string {
+    const byPathAndContent = ([pathA, contentA]: [string, string], [pathB, contentB]: [string, string]) =>
+      pathA.localeCompare(pathB) || contentA.localeCompare(contentB);
+    const proposed = (it.neutral?.parsed?.files || []).map(({ path, content }): [string, string] =>
+      [typeof path === 'string' ? path : '', content]);
+    const fileState = [proposed.sort(byPathAndContent), [...applied].sort(byPathAndContent)];
+    const fileHash = createHash('sha256').update(JSON.stringify(fileState)).digest('hex');
+    return JSON.stringify([[...(it.verdict?.failureCauses || [])].sort(), fileHash]);
+  }
+
+  private repeatedFailureHint(it: IterationRecord): string {
+    const causes = it.verdict?.failureCauses || [];
+    const prefix = 'Structural correction for an unchanged failure: ';
+    if (classifyFailureCause(...causes) === 'json_format_error') {
+      return prefix + 'return one valid JSON object matching the persona schema. Use quoted keys and escape file contents as JSON strings.';
+    }
+    if (causes.some((cause) => cause.startsWith('missing_file_path')) ||
+      it.verdict?.evidence.some((e) => e.kind === 'static' && !e.ok)) {
+      return prefix + 'use the exact project-relative file paths from the relevant files and provide their full contents in files[].';
+    }
+    if (causes.some((cause) => cause.startsWith('test_failed'))) {
+      return prefix + 'use the failing assertion or exit evidence in the ledger and change the implementation that produced it. Preserve the test.';
+    }
+    return prefix + 'address the repeated verdict evidence with a concrete change before resubmitting.';
+  }
+
+  private failureCategory(run: RunRecord): NonNullable<RunRecord['failureCategory']> {
+    const last = run.iterations[run.iterations.length - 1];
+    const causes = last?.verdict?.failureCauses || [];
+    const failedBranches = ([['pos', last?.positive], ['neu', last?.neutral], ['neg', last?.negative]] as const)
+      .filter(([role, branch]) => branch && (!branch.llm.ok || !branch.parsed || causes.includes('branch_invalid:' + role)));
+    const final = run.finalVerify;
+    const finalParseError = final?.llm.ok && !final.parsed ? 'json_format_error:final_verify_parse' : undefined;
+    const observed = classifyFailureCause(
+      run.error,
+      final?.llm.error,
+      finalParseError,
+      ...failedBranches.flatMap(([, branch]) => [branch?.llm.error, branch?.llm.content, branch?.parseError]),
+      ...run.iterations.map((it) => it.negative?.llm.error),
+      ...causes,
+      ...(last?.verdict?.evidence.filter((e) => !e.ok && e.kind === 'test').map((e) => e.summary) || []),
+    );
+    return observed || (run.status === 'blocked' ? 'rb_policy_block' : 'test_failure');
   }
 
   /** Ends orchestration on expiry; it does not cancel an already-started provider operation. */
@@ -153,10 +260,11 @@ export class SelfFixLoopService {
     const walk = (d: string, depth: number) => {
       if (depth > 3 || budget <= 0) return;
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-        if (['node_modules', '.git', 'dist', 'var', 'build'].includes(e.name) || e.name.startsWith('.env')) continue;
+        if (['node_modules', '.git', 'dist', 'var', 'build', '.gradle', 'target'].includes(e.name) || e.name.startsWith('.env')) continue;
         const p = path.join(d, e.name);
         if (e.isDirectory()) walk(p, depth + 1);
-        else if (/\.(ts|js|json|java|py|md)$/.test(e.name) && fs.statSync(p).size < 12000 && budget > 0) {
+        else if (e.isFile() && /\.(ts|tsx|js|mjs|cjs|json|java|kt|kts|gradle|py|ps1|yml|yaml|properties|xml|md)$/.test(e.name) &&
+          fs.statSync(p).size < 12000 && budget > 0) {
           const rel = path.relative(task.workdir!, p); const c = fs.readFileSync(p, 'utf8');
           const red = this.gate.redact(c).text; out.push(`### ${rel}\n${red}`); budget -= red.length;
         }

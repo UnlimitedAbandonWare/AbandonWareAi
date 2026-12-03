@@ -36,6 +36,8 @@ const EXTRACT = [
   'completePendingStopBeforeToken',
   'reconcilePendingStopRequest',
   'waitForPendingStreamCancel',
+  'chatSettingsBlockSend',
+  'showSendFailureNotice',
   'sendMessage',
   'sameActiveRunIdentity',
   'activeRunIdentitySnapshot',
@@ -108,8 +110,12 @@ function makeContext(overrides) {
       form: null,
     },
     pendingAttachments: [],
+    historyMutationPending: false,
     chatModelCatalogReady: true,
     chatAccessState: 'open',
+    sendFailureNotice: '',
+    followUpComposerOpen: false,
+    queuedFollowUp: null,
     sendMessageInFlight: false,
     restoredRunResumeInFlight: null,
     streamCancelInFlight: null,
@@ -136,6 +142,8 @@ function makeContext(overrides) {
     syncSendButtonState: () => {},
     syncSessionSelectionCapability: () => {},
     clearBlankComposerDraft: () => {},
+    currentUnconfirmedFence: () => null,
+    syncChatAccessNotice: () => {},
     setStatusRailValue: () => {},
     requestServerCancel: async () => ({ outcome: 'cancelled' }),
     apiCall: async () => ({ json: async () => ({ runStatus: 'cancelled' }) }),
@@ -192,14 +200,17 @@ async function scenarioTokenless() {
     sendMessageInFlight: ctx.sendMessageInFlight === true,
     dispatchCount: ctx.__calls.dispatch,
   };
-  let settleRecovers = false;
-  if (resolveSend) { resolveSend('settled'); await p1; await ticks(2); }
+  if (resolveSend) resolveSend('settled');
+  await p1;
   await vm.runInContext('sendMessage()', ctx);
   await ticks(2);
-  settleRecovers = ctx.__calls.dispatch >= 2;
-  obs.settleRecovers = settleRecovers;
-  const stuck = obs.sendMessageInFlight && !obs.controllerAborted && obs.dispatchCount === 1;
-  return row('tokenless-stop-stalls-new-send', stuck ? 'RED' : 'PASS', obs);
+  obs.dispatchCountAfterSettlement = ctx.__calls.dispatch;
+  obs.sendInFlightAfterSettlement = ctx.sendMessageInFlight;
+  const preservedPendingOwner = res === false && obs.pendingStop && obs.stopDisabled && obs.heartbeatAlive
+    && inFlightAfterSend && obs.sendMessageInFlight && !obs.controllerAborted && obs.dispatchCount === 1;
+  const recovered = obs.dispatchCountAfterSettlement === 2 && !obs.sendInFlightAfterSettlement;
+  const ok = preservedPendingOwner && recovered && !ctx.sendFailureNotice;
+  return row('tokenless-stop-stalls-new-send', ok ? 'PASS' : 'RED', obs);
 }
 
 async function scenarioLateToken() {
@@ -320,7 +331,7 @@ async function scenarioSendAfterCancel() {
     stopDisabled: ctx.dom.stopBtn.disabled === true,
     inputEnabled: ctx.dom.messageInput.disabled === false,
   };
-  const ok = cancelRes === true && obs.dispatchCount >= 1 && !obs.sendMessageInFlight;
+  const ok = cancelRes === true && obs.dispatchCount === 1 && !obs.sendMessageInFlight && !ctx.sendFailureNotice;
   return row('send-after-successful-cancel', ok ? 'PASS' : 'RED', obs);
 }
 

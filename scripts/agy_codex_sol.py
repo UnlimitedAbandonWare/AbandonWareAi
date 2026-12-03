@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""agy_codex_sol.py — Antigravity to Codex SOL 6.2 Ultra CLI Bridge.
+"""agy_codex_sol.py — Codex SOL 6.2 CLI bridge for managed workers.
 
 Enables Antigravity (agy), subagents, or local scripts to automatically utilize the
-OpenAI Codex CLI with model `gpt-6.2-sol` and reasoning effort `ultra`.
+OpenAI Codex CLI with model `gpt-6.2-sol` and role-specific reasoning effort.
 
 Features:
   - Auto-resolves canonical bundled codex.exe (%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe) or npm PATH
-  - Selects the verified new-session role default and uses reasoning effort `ultra` by default
+  - Selects effort independently for the SOL architect and verifier roles
   - Non-interactive batch execution via `codex exec`
   - Safe stdin / temporary prompt piping to prevent Windows 32KB argv limit (error 206)
   - Auto-records receipts and artifacts to data/agent-handoff/agy-codex/
@@ -91,14 +91,16 @@ def _default_sandbox_for_role(role: str) -> str:
 
 
 def _resolve_codex_effort(
-    effort: str,
+    effort: Optional[str],
     *,
     prompt_text: str = "",
     model: Optional[str] = DEFAULT_MODEL,
     role: str = "general",
     sandbox: str = "workspace-write",
 ) -> str:
-    raw = str(effort or DEFAULT_EFFORT).strip().lower()
+    raw = str(effort or "").strip().lower()
+    if not raw:
+        raw = "auto" if role in ("sol-architect", "sol-verifier") and model == DEFAULT_MODEL else DEFAULT_EFFORT
     if raw == "auto":
         if _dyn_alloc is not None:
             access = "read-only" if sandbox == "read-only" else "edit"
@@ -187,7 +189,16 @@ def resolve_codex_exe() -> Optional[Path]:
 
 
 def get_active_codex_count() -> int:
-    """Counts live 'codex exec' processes running on the machine for capacity check."""
+    """Counts live logical 'codex-exec-worker' root trees without spawning PowerShell when Agent Eye is available."""
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from scripts.orch.eye import get_shared_snapshot
+        snap = get_shared_snapshot(REPO_ROOT, ttl_ms=3000)
+        if snap.get("ok") and isinstance(snap.get("entities"), list):
+            return sum(1 for e in snap["entities"] if isinstance(e, dict) and e.get("kind") == "codex-exec-worker")
+    except Exception:
+        pass
     try:
         if os.name == "nt":
             out = subprocess.check_output(
@@ -195,7 +206,7 @@ def get_active_codex_count() -> int:
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'codex.exe' -and $_.CommandLine -like '*exec*' }).Count",
+                    "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'codex.exe' -and $_.CommandLine -match '(^|\\s)exec(\\s|$)' }).Count",
                 ],
                 text=True,
                 encoding="utf-8",
@@ -210,7 +221,7 @@ def get_active_codex_count() -> int:
 def build_codex_argv(
     codex_exe: Path,
     model: Optional[str] = DEFAULT_MODEL,
-    effort: str = DEFAULT_EFFORT,
+    effort: Optional[str] = None,
     output_last_file: Optional[Path] = None,
     profile: Optional[str] = None,
     danger_mode: bool = False,
@@ -517,7 +528,7 @@ def execute_codex_sol(
     prompt_text: str,
     action: str = "exec",
     model: Optional[str] = None,
-    effort: str = DEFAULT_EFFORT,
+    effort: Optional[str] = None,
     profile: Optional[str] = None,
     danger_mode: bool = False,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
@@ -526,13 +537,16 @@ def execute_codex_sol(
     fleet_id: Optional[str] = None,
     attempt_id: int = 1,
     session_id: Optional[str] = None,
+    subscription_only: bool = False,
+    effort_goal: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolve once per fresh thread. An omitted resume model inherits the native thread."""
     automatic = model is None and not session_id
     if automatic:
         model = launch_codex_default(REPO_ROOT, profile)
     resolved_effort = _resolve_codex_effort(
-        effort, prompt_text=prompt_text, model=model or DEFAULT_MODEL, role=role, sandbox=sandbox,
+        effort, prompt_text=prompt_text if effort_goal is None else effort_goal,
+        model=model or DEFAULT_MODEL, role=role, sandbox=sandbox,
     )
     codex_exe = resolve_codex_exe()
     if not codex_exe:
@@ -558,7 +572,30 @@ def execute_codex_sol(
             "effort": resolved_effort,
         }
 
-    if automatic and model != DEFAULT_MODEL:
+    launch_env = None
+    auth_options: list[str] = []
+    if subscription_only:
+        from awx_codex_review_adapter import clean_environment
+
+        launch_env = clean_environment()
+        auth_options = [
+            "-c", 'forced_login_method="chatgpt"',
+            "-c", 'model_provider="openai"',
+            "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+            "-c", 'approval_policy="never"',
+        ]
+        try:
+            login = subprocess.run(
+                [str(codex_exe), *auth_options, "login", "status"], cwd=REPO_ROOT,
+                env=launch_env, capture_output=True, encoding="utf-8", errors="replace",
+                timeout=5, creationflags=_creationflags(),
+            )
+            observed = {login.stdout.strip(), login.stderr.strip()} - {""}
+            if login.returncode != 0 or observed != {"Logged in using ChatGPT"}:
+                return {"ok": False, "reason": "sol_oauth_unconfirmed", "providerAttempts": 0}
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "reason": "sol_oauth_unconfirmed", "providerAttempts": 0}
+    elif automatic and model != DEFAULT_MODEL:
         try:
             login = subprocess.run([str(codex_exe), "login", "status"], cwd=REPO_ROOT,
                                    capture_output=True, encoding="utf-8", errors="replace",
@@ -631,6 +668,7 @@ def execute_codex_sol(
         prompt_hint=prompt_text,
         role=role,
     )
+    argv[1:1] = auth_options
 
     start_time = dt.datetime.now()
     try:
@@ -640,6 +678,7 @@ def execute_codex_sol(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(REPO_ROOT),
+            env=launch_env,
             creationflags=_creationflags(),
         )
         exit_code, timed_out = _stream_process_to_files(
@@ -664,6 +703,7 @@ def execute_codex_sol(
             "action": action,
             "model": model,
             "observedModel": observed_model,
+            "requestedEffort": effort,
             "effort": resolved_effort,
             "role": role,
             "sandbox": sandbox,
@@ -789,7 +829,7 @@ def cmd_status() -> int:
     print(f"Codex Executable: {codex_exe or 'NOT_FOUND'}")
     print(f"Version:          {version_str}")
     print(f"Default Model:    {DEFAULT_MODEL}")
-    print(f"Default Effort:   {DEFAULT_EFFORT}")
+    print(f"Default Effort:   general={DEFAULT_EFFORT}, SOL workers=auto")
     if _dyn_alloc is not None:
         print(f"Catalog Efforts:  {', '.join(_dyn_alloc.read_supported_efforts(DEFAULT_MODEL))}")
     print(f"Active Processes: {active_count} / {PC_CODEX_CAP} (Capacity: {'OK' if active_count < PC_CODEX_CAP else 'FULL'})")
@@ -817,18 +857,19 @@ def cmd_exec(args: argparse.Namespace) -> int:
         sandbox=args.sandbox or _default_sandbox_for_role(args.role),
         fleet_id=args.fleet_id,
     )
+    banner_model = str(res.get("model") or args.model or DEFAULT_MODEL).upper()
     if res["ok"]:
-        print(f"[CODEX SOL 6.2 ULTRA SUCCESS] Session: {res.get('sessionDir')}")
+        print(f"[CODEX {banner_model} SUCCESS] Session: {res.get('sessionDir')}")
         print("\n--- Output ---")
         print(res.get("lastMessage", ""))
         return 0
     else:
-        print(f"[CODEX SOL 6.2 ULTRA FAILED] reason={res.get('reason')} exitCode={res.get('exitCode')}")
+        print(f"[CODEX {banner_model} FAILED] reason={res.get('reason')} exitCode={res.get('exitCode')}")
         return res.get("exitCode") or 1
 
 
 def cmd_review(args: argparse.Namespace) -> int:
-    """Reviews a target repository file using SOL 6.2 Ultra."""
+    """Review a target repository file using SOL 6.2."""
     file_path = Path(args.file)
     if not file_path.is_file():
         file_path = REPO_ROOT / args.file
@@ -839,9 +880,10 @@ def cmd_review(args: argparse.Namespace) -> int:
     content = file_path.read_text(encoding="utf-8", errors="replace")
     rel_path = file_path.relative_to(REPO_ROOT) if file_path.is_relative_to(REPO_ROOT) else file_path.name
 
-    prompt = f"""# SOL 6.2 Ultra Code Review Request
+    focus = args.focus or "Architectural soundness, concurrency safety, null checks, edge cases, and demo-1 compliance"
+    prompt = f"""# SOL 6.2 Code Review Request
 Target File: {rel_path}
-Focus: {args.focus or 'Architectural soundness, concurrency safety, null checks, edge cases, and demo-1 compliance'}
+Focus: {focus}
 
 Rules:
 - Read-only review. Do not modify the file.
@@ -858,6 +900,7 @@ File Content:
         action=f"review-{sanitize_token(str(rel_path))}",
         model=args.model,
         effort=args.effort,
+        effort_goal=focus,
         profile=args.profile,
         timeout_sec=args.timeout,
         role=args.role,
@@ -915,17 +958,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="Antigravity Codex SOL 6.2 Ultra CLI Bridge")
+    parser = argparse.ArgumentParser(description="Codex SOL 6.2 CLI bridge")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # status
     subparsers.add_parser("status", help="Show Codex CLI executable and configuration status")
 
     # exec
-    p_exec = subparsers.add_parser("exec", help="Execute non-interactive prompt via Codex SOL 6.2 Ultra")
+    p_exec = subparsers.add_parser("exec", help="Execute non-interactive prompt via Codex SOL 6.2")
     p_exec.add_argument("prompt", help="Prompt text to send to Codex")
     p_exec.add_argument("--model", help="Exact model override for a new thread")
-    p_exec.add_argument("--effort", default=DEFAULT_EFFORT, choices=ALLOWED_EFFORTS, help=f"Reasoning effort (default: {DEFAULT_EFFORT})")
+    effort_help = f"Reasoning effort (default: auto for SOL 6.2 worker roles, {DEFAULT_EFFORT} for general)"
+    p_exec.add_argument("--effort", choices=ALLOWED_EFFORTS, help=effort_help)
     p_exec.add_argument("--profile", help="Codex configuration profile")
     p_exec.add_argument("--danger", action="store_true", help="Bypass approvals and sandbox (full access)")
     p_exec.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Timeout in seconds")
@@ -934,11 +978,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_exec.add_argument("--fleet-id", help="Fleet id — emits a redacted trace record via fleet_exec_trace")
 
     # review
-    p_rev = subparsers.add_parser("review", help="Review a source file using Codex SOL 6.2 Ultra")
+    p_rev = subparsers.add_parser("review", help="Review a source file using Codex SOL 6.2")
     p_rev.add_argument("--file", required=True, help="Repo-relative file path to review")
     p_rev.add_argument("--focus", help="Specific review focus / question")
     p_rev.add_argument("--model", help="Exact model override for a new review thread")
-    p_rev.add_argument("--effort", default=DEFAULT_EFFORT, choices=ALLOWED_EFFORTS, help=f"Reasoning effort (default: {DEFAULT_EFFORT})")
+    p_rev.add_argument("--effort", choices=ALLOWED_EFFORTS, help=effort_help)
     p_rev.add_argument("--profile", help="Codex configuration profile")
     p_rev.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Timeout in seconds")
     p_rev.add_argument("--role", default="sol-verifier", choices=ALLOWED_ROLES, help="Fleet role label (default: sol-verifier)")
@@ -949,7 +993,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_res.add_argument("prompt", help="Follow-up prompt text")
     p_res.add_argument("--session-id", required=True, help="Existing Codex thread/session ID")
     p_res.add_argument("--model", help="Exact model override for the resumed thread")
-    p_res.add_argument("--effort", default=DEFAULT_EFFORT, choices=ALLOWED_EFFORTS, help=f"Reasoning effort (default: {DEFAULT_EFFORT})")
+    p_res.add_argument("--effort", choices=ALLOWED_EFFORTS, help=effort_help)
     p_res.add_argument("--profile", help="Codex configuration profile")
     p_res.add_argument("--danger", action="store_true", help="Bypass approvals and sandbox")
     p_res.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Timeout in seconds")

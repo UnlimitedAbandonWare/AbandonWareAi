@@ -10,8 +10,8 @@
                    감지만). 잔여 claim/lease가 붙은 stale task는 deferred-residue
                    로 보고하며 switch 경로가 해제한다.
   check-goal       Codex 목표 등록 전 안전 판정 (advisory, 항상 exit 0) —
-                   활성 목표/P7 흔적이 감지되면 action=UPDATE_EXISTING, 호출자가
-                   활성 목표 없음을 보고할 때만 CREATE_NEW + get_goal 회복 스니펫
+                   활성 목표/P7 흔적은 기존 상태를 다시 확인한다. UPDATE_EXISTING은
+                   호환용 결과 라벨이다. 회복 스니펫은 get_goal 조회만 수행한다.
   switch           소유 in_progress를 superseded|abandoned로 닫고, 소유 lease를
                    end 하며, allowedOpen 신호 + 새 ask의 router resolve를 출력
   reject-complete  "Read ... before continuing" 같은 지시문/도구 서문이 완료
@@ -117,18 +117,16 @@ EVIDENCE = [
 # 충돌 가능으로 보아 보수적으로 UPDATE_EXISTING을 고른다 (blind create_goal 금지).
 GOAL_CONFLICT_MARKERS = ("unfinished goal", "has an active goal")
 GOAL_SESSION_SCAN_BYTES = 2_000_000
-P7_NEXT_ACTION = ("Call update_goal or close previous active goal first, "
-                  "never retry create_goal")
+P7_NEXT_ACTION = ("Read the live Goal and preserve unfinished work. If it matches, resume it; "
+                  "for a different objective, keep its checkpoint and follow the user's switch decision. "
+                  "After a conflict, never retry create_goal against the same state.")
 P7_REMEDY_CMD = "python -B scripts/demo1_goal_switch_barrier.py check-goal"
-P7_RECOVERY_SNIPPET = (
-    'const g = await tools.get_goal(); '
-    'if (g && g.id) { await tools.update_goal({status: "completed"}); } '
-    'await tools.create_goal({objective: <new objective>});'
-)
+P7_RECOVERY_SNIPPET = "const currentGoal = await tools.get_goal({});"
 SAFE_REGISTRATION_PROTOCOL = [
     "create_goal 호출 전 반드시 get_goal로 현재 스레드의 활성/미완료 목표를 확인한다",
-    "활성 목표가 있으면 update_goal로 목표를 덮어쓰거나 status=completed 처리 후 create_goal한다",
-    "'unfinished goal'(P7) 거절 관측 시 create_goal 재시도 금지 — 즉시 update_goal로 전환한다",
+    "현재 목표가 일치하면 기존 Goal과 검증 영수증을 이어 쓴다",
+    "서로 다른 미완료 목표는 체크포인트를 보존하고 사용자 전환 결정을 따른다",
+    "등록 충돌은 현재 상태 조회로 처리한다. 완료 상태에는 검증된 최종 수락이 필요하다",
 ]
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Central <=20-Devin fleet orchestrator (<=450 lines)."""
+"""Central <=20-Devin fleet orchestrator."""
 from __future__ import annotations
 import argparse
 import json
@@ -39,7 +39,7 @@ def run_process(argv, timeout=180):
     if proc.returncode and not obj.get("reason"):
         obj["reason"] = (proc.stderr or proc.stdout or "")[-200:]
     return obj
-def load_plan(path):
+def load_plan(path, *, document=False):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
@@ -47,7 +47,7 @@ def load_plan(path):
     tasks = data.get("tasks") if isinstance(data, dict) else data
     if not isinstance(tasks, list) or not tasks:
         return None, "plan has no tasks"
-    return tasks, None
+    return (data if document else tasks), None
 def worker_id(task, index, fleet_id):
     raw = str((task or {}).get("worker") or (task or {}).get("id") or "")
     wid = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw.strip()).strip("-.")
@@ -78,7 +78,7 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
             norm["model"] = "swe-2-1-max"
         norm["worker"], norm["index"] = worker_id(t, i, fleet_id), i
         if auto_route:
-            norm = router.route_task(norm)
+            norm = router.route_task(norm, include_tool_route=False)
         norm.update({k: t[k] for k in ("symbols", "domains", "baseCommit", "needsRestart") if k in t})
         if raw_m in ("", "auto", "default"):
             norm["model"] = primary_model
@@ -128,14 +128,32 @@ def _dyn_bridges():
     try: from scripts.orch.dyn import bridges; return bridges
     except ImportError: return None
 def cmd_validate(args):
-    tasks, err = load_plan(args.plan)
+    plan, err = load_plan(args.plan, document=True)
     if err: return 1, {"ok": False, "issues": [err], "conflicts": [], "tasks": []}
+    tasks = plan.get("tasks") if isinstance(plan, dict) else plan
     import devin_orch_router as router
     iso = router.attest_worktree_isolation(getattr(args, "worktree_path", None), getattr(args, "canonical_root", None), getattr(args, "writable_root", None))
     qs = router.parse_queue_state(getattr(args, "queue_state", None))
-    norms, issues, conflicts = validate_plan(
-        tasks, args.max_workers, auto_route=getattr(args, "auto_route", False),
-        queue_state=qs, free_cache=getattr(args, "free_model_cache", None), isolation=iso)
+    dependencies = None
+    if progress.has_progress_tasks(plan):
+        norms, issues, conflicts = [], [], []
+        try:
+            if not 1 <= len(tasks) <= min(MAX_WORKERS, args.max_workers):
+                raise ValueError("plan-task-count-out-of-range")
+            if not iso.get("ok"):
+                raise ValueError("worktree-isolation-invalid")
+            if any(getattr(args, key, None) for key in ("worktree_path", "canonical_root", "writable_root")):
+                raise ValueError("progress-worktree-must-be-in-plan")
+            bound, dependencies, _ = progress.normalize_plan(
+                plan, sys.modules[__name__], "validate", isolation=iso, queue_state=qs,
+                free_cache=getattr(args, "free_model_cache", None))
+            norms = [dict(spec, worker=name) for name, spec in sorted(bound, key=lambda pair: pair[1]["index"])]
+        except (ValueError, OSError) as exc:
+            issues = [str(exc)]
+    else:
+        norms, issues, conflicts = validate_plan(
+            tasks, args.max_workers, auto_route=getattr(args, "auto_route", False),
+            queue_state=qs, free_cache=getattr(args, "free_model_cache", None), isolation=iso)
     ok = not issues and not conflicts
     keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routeReason", "modelRouteReason")
     out = {"ok": ok, "issues": issues, "conflicts": conflicts, "maxWorkers": args.max_workers,
@@ -143,6 +161,8 @@ def cmd_validate(args):
            "worktreeIsolation": iso,
            "freePool": {"primaryModel": managed_model_id(), "paidFallbackBlocked": True,
                         "assignments": {t["worker"]: t.get("model") for t in (norms or [])}}}
+    if dependencies is not None:
+        out["dependencies"] = dependencies
     if (b := _dyn_bridges()): b.attach_fleet_party_opt(out, norms or tasks, args)
     return (0 if ok else 1), out
 def _claim_and_delegate(n, args):
@@ -182,11 +202,12 @@ def rolling_parallel_launch(norms, args):
         norms, args, clock=admission_clock, sleep=admission_sleep,
         primary_model=managed_model_id())
 def cmd_launch(args):
-    tasks, err = load_plan(args.plan)
+    plan, err = load_plan(args.plan, document=True)
     if err:
         return 1, {"ok": False, "reason": err}
-    if progress.is_progress_path(args.manifest) or progress.has_progress_tasks(tasks):
+    if progress.is_progress_path(args.manifest) or progress.has_progress_tasks(plan):
         return 1, {"ok": False, "reason": "use-advance-for-progress-plan"}
+    tasks = plan.get("tasks") if isinstance(plan, dict) else plan
     fleet_id = args.fleet_id or "f" + datetime.now().strftime("%y%m%d%H%M%S")
     import devin_orch_router as router
     iso = router.attest_worktree_isolation(getattr(args, "worktree_path", None), getattr(args, "canonical_root", None), getattr(args, "writable_root", None))
@@ -227,18 +248,24 @@ def cmd_launch(args):
            "worktreeIsolation": iso, "admissionPacing": pacing, **pre_opt}
     return (0 if ok else 1), out
 def _status_batch(run_ids, devin_sub):
-    argv = ["status"] + [x for r in dict.fromkeys(run_ids) for x in ("--run-id", r)]
+    requested = list(dict.fromkeys(run_ids))
+    argv = ["status"] + [x for r in requested for x in ("--run-id", r)]
     res = run_devin_sub(argv, devin_sub)
-    return res, {r.get("run_id"): r for r in res.get("runs") or []}
+    by_id = progress.exact_rows(res.get("runs"), set(requested))
+    for rid, row in by_id.items():
+        if row.get("awaitingLatePublication") is True:
+            by_id[rid] = {**row, "terminal": False}
+    return res, by_id
 def _status_rows(doc, by_id):
     req_keys = ("worker", "run_id", "state", "terminal", "accepted", "acceptanceStatus", "modelArg", "modelSeen", "modelSwitches")
     rows = []
     for w in doc["workers"]:
         s = by_id.get(w.get("run_id"), {})
-        reason = s.get("reason")
+        reason = s.get("reason") if s else "exact_status_unobserved"
         row = {"worker": w["worker"], "run_id": w.get("run_id"), "state": s.get("state"), "terminal": s.get("terminal"),
                "accepted": s.get("accepted"), "acceptanceStatus": s.get("acceptanceStatus"), "modelArg": s.get("modelArg"),
                "started": s.get("started"), "returned": s.get("returned"),
+               "awaitingLatePublication": s.get("awaitingLatePublication"),
                "dispatchRunId": s.get("dispatchRunId") or None, "fallbackProvider": s.get("fallbackProvider"),
                "startedAt": s.get("startedAt") or None, "endedAt": s.get("endedAt") or None,
                "reasonCode": reason if isinstance(reason, str) and re.fullmatch("[a-zA-Z0-9_:-]{1,80}", reason) else None,
@@ -249,10 +276,13 @@ def _status_rows(doc, by_id):
         rows.append({k: v for k, v in row.items() if v is not None or k in req_keys})
     return rows
 def cmd_status(args):
+    decision = getattr(args, "decision", None)
     if Path(args.manifest).name.endswith(".fleet-progress.json"):
         import devin_fleet_supervisor_helper as sup
-        res = sup.project_progress_manifest_digest(Path(args.manifest))
+        res = sup.project_progress_manifest_digest(Path(args.manifest), decision_since=decision)
         return (0 if res.get("ok") else 1), res
+    if decision is not None:
+        return 1, {"ok": False, "reason": "decision-requires-progress-manifest"}
     doc, err = load_manifest(args.manifest)
     if err:
         return 1, {"ok": False, "reason": err}
@@ -272,54 +302,39 @@ def cmd_status(args):
             return (0 if res.get("ok") else 1), out
         time.sleep(max(2, int(args.interval or 15)))
 def run_verify_cycle(target="main", store=None, timeout=900, ticket_ids=()):
+    from devin_fleet_parallel_ext import observe_verified_tickets
+    requested = list(dict.fromkeys(ticket_ids))
+    if requested and target != "main":
+        return {"status": "skipped", "reason": "completed-edit-tickets-require-main"}
+    observed = observe_verified_tickets(store, requested)
+    pending = [tid for tid in requested if tid not in observed]
+    if requested and not pending:
+        return {"status": "observed", "exit": 0, "verifiedTicketIds": observed}
     if not VERIFY_CYCLE.is_file():
         return {"status": "missing_script", "path": str(VERIFY_CYCLE)}
     argv = [sys.executable, "-B", str(VERIFY_CYCLE), "--target", target] + (["--store", str(store)] if store else [])
-    argv += [arg for ticket in dict.fromkeys(ticket_ids) for arg in ("--ticket", ticket)]
+    argv += [arg for ticket in pending for arg in ("--ticket", ticket)]
     r = run_process(argv, timeout=timeout)
-    return {"status": "ran", "exit": r.get("exit"), "reason": r.get("reason"), "detail": {k: v for k, v in r.items() if k != "exit"}}
+    applied = r.get("verifiedTicketIds")
+    if r.get("exit") == 0 and r.get("verdict") == "PASS" and isinstance(applied, list):
+        observed.extend(tid for tid in pending if tid in applied)
+    return {"status": "ran", "exit": r.get("exit"), "reason": r.get("reason"),
+            "verifiedTicketIds": observed, "detail": {k: v for k, v in r.items() if k != "exit"}}
 def _release_extra_args(worker):
     claim = worker.get("claim") if isinstance(worker.get("claim"), dict) else {}
-    extra = ["--run-id", str(worker["run_id"])] if (claim.get("runId") and worker.get("run_id")) else []
+    run_id = worker.get("run_id")
+    extra = ["--run-id", str(run_id)] if run_id else []
     gen = claim.get("generation") if claim.get("generation") is not None else worker.get("claimGen")
-    return extra + (["--claim-gen", str(gen)] if gen is not None else [])
+    if gen is not None:
+        extra += ["--claim-gen", str(gen)]
+    if claim.get("acquiredAt"):
+        extra += ["--claim-acquired-at", claim["acquiredAt"]]
+    if claim.get("taskId"):
+        extra += ["--task-id", claim["taskId"]]
+    return extra
 def _release_terminal_workers(doc, by_id, dry_run, devin_sub=None):
-    import devin_fleet_parallel_ext as pext
-    released, still_open = [], []
-    store = doc.get("store") or str(DEFAULT_STORE)
-    for w in doc["workers"]:
-        s = by_id.get(w.get("run_id"), {})
-        w["state"], w["accepted"] = s.get("state"), s.get("accepted")
-        w["acceptanceStatus"] = s.get("acceptanceStatus")
-        w["terminal"] = bool(s.get("terminal"))
-        if w["access"] != "edit":
-            continue
-        if not w["terminal"]:
-            still_open.append(w["worker"])
-            continue
-        if w.get("released") in (True, "dry"):
-            continue
-        if dry_run:
-            w["released"], released = "dry", released + [w["worker"]]
-            continue
-        detail = pext.publish_runtime_completion_detail(w, store, devin_sub)
-        if detail.get("ticketId"):
-            w["verifyTicketId"] = detail["ticketId"]
-        if detail.get("status"):
-            w["verifyEnqueueStatus"] = detail["status"]
-        if not detail.get("ok"):
-            released.append("%s:COMPLETION_EVIDENCE_FAILED" % w["worker"])
-            still_open.append(w["worker"])
-            continue
-        r = run_process(coord_argv(
-            "release-edit", store, w["worker"], extra=_release_extra_args(w)))
-        w["released"] = r.get("status") == "released"
-        if w["released"]:
-            released.append(w["worker"])
-        else:
-            released.append("%s:FAIL:%s" % (w["worker"], r.get("reason") or r.get("status") or "error"))
-            still_open.append(w["worker"])
-    return released, still_open
+    from devin_fleet_legacy_finalize import release_terminal_workers
+    return release_terminal_workers(doc, by_id, dry_run, devin_sub, sys.modules[__name__])
 def cmd_finalize(args):
     if Path(args.manifest).name.endswith(".fleet-progress.json"):
         import devin_fleet_supervisor_helper as sup
@@ -328,52 +343,8 @@ def cmd_finalize(args):
             dry_run=args.dry_run, rollup=getattr(args, "rollup", False), sol_digest=getattr(args, "sol_digest", None),
             packet_out=args.packet_out, devin_sub=args.devin_sub, repo_root=REPO_ROOT, orch_mod=sys.modules[__name__],
         )
-    doc, err = load_manifest(args.manifest)
-    if err:
-        return 1, {"ok": False, "reason": err}
-    doc["store"] = store = doc.get("store") or args.store or str(DEFAULT_STORE)
-    ids = [w["run_id"] for w in doc["workers"] if w.get("run_id")]
-    _, by_id = _status_batch(ids, args.devin_sub) if ids else ({}, {})
-    released, still_open = _release_terminal_workers(
-        doc, by_id, args.dry_run, args.devin_sub)
-    edits = [w for w in doc["workers"] if w["access"] == "edit"]
-    all_edit_terminal = all(w["terminal"] for w in edits)
-    ticket_ids = [w["verifyTicketId"] for w in edits if w.get("verifyTicketId")]
-    verify = {"status": "skipped", "ticketIds": ticket_ids,
-              "reason": "not_requested" if not args.verify_chat
-              else ("edit_workers_open" if still_open else "dry-run")}
-    if args.verify_chat and all_edit_terminal and not args.dry_run and not still_open and all(
-            w["accepted"] for w in edits):
-        auto_state = REPO_ROOT / "var/chat-vibe-refresh/automatic/state.json"
-        target = getattr(args, "verify_target", "main")
-        installed = offload._parse_last_json(auto_state.read_text(encoding="utf-8")) if auto_state.is_file() else {}
-        if ticket_ids and Path(store).resolve() == DEFAULT_STORE.resolve() and (installed or {}).get("target") == target:
-            verify = {"status": "queued", "ticketIds": ticket_ids,
-                      "reason": "scheduled-coordinator-consumes-completed-edits"}
-        else:
-            verify = run_verify_cycle(target=target, store=store, ticket_ids=ticket_ids)
-            verify["ticketIds"] = ticket_ids
-    if not args.dry_run:
-        write_manifest(args.manifest, doc)
-    rollup, digest = None, None
-    if getattr(args, "rollup", False) or getattr(args, "sol_digest", None):
-        import devin_fleet_parallel_ext as pext
-        rollup = pext.evidence_rollup(doc["workers"], devin_sub=args.devin_sub, repo_root=str(REPO_ROOT), out_dir=args.packet_out or None)
-    if getattr(args, "sol_digest", None) and not args.dry_run:
-        import devin_orch_router as router
-        digest = router.write_sol_digest(args.sol_digest, doc, rollup=rollup, by_id=by_id)
-    ok = all(w["terminal"] for w in doc["workers"]) and not still_open
-    cap = b.record_fleet_cap(doc, by_id, args, REPO_ROOT) if (b := _dyn_bridges()) else None
-    out = {
-        "ok": ok, "allTerminal": all(w["terminal"] for w in doc["workers"]), "allEditTerminal": all_edit_terminal,
-        "released": released, "stillOpen": still_open, "rollup": rollup, "solDigest": digest, "verifyChat": verify,
-        "manifest": str(args.manifest),
-        "workers": [{"worker": w["worker"], "state": w.get("state"), "terminal": w["terminal"],
-                     "accepted": w["accepted"], "released": w["released"], "verifyTicketId": w.get("verifyTicketId")}
-                    for w in doc["workers"]]}
-    if cap is not None:
-        out["capabilityUpdate"] = cap
-    return (0 if ok else 1), out
+    from devin_fleet_legacy_finalize import finalize
+    return finalize(args, sys.modules[__name__])
 def cmd_reallocate(args):
     doc, err = load_manifest(args.manifest)
     if err:
@@ -416,6 +387,8 @@ def build_parser():
         _p.add_argument("--writable-root")
     s = sp.add_parser("status", help="compact status poll for a manifest")
     s.add_argument("--manifest", required=True)
+    s.add_argument("--decision", nargs="?", const="", metavar="CURSOR",
+                   help="return a compact managed decision, or a marker when the cursor is unchanged")
     s.add_argument("--watch", action="store_true", help="poll until terminal")
     s.add_argument("--interval", type=int, default=15)
     s.add_argument("--timeout", type=int, default=900)

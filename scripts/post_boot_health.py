@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import glob
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -34,6 +37,11 @@ from typing import Any, Iterable, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.11+ provides tomllib
+    tomllib = None  # type: ignore
 
 try:  # psutil is already used by scripts/agent_proc_inspect.py on this host.
     import psutil  # type: ignore
@@ -82,6 +90,34 @@ DEVIN_DISPATCH_LAST_WATCH = Path(r"C:\Users\nninn\grokbot-tools\devin-dispatch\l
 DEVIN_SUB_TICK_RUNTIME = Path(r"C:\Users\nninn\grokbot-tools\devin-sub\tick-runtime.json")
 DEVIN_DISPATCH_TASK_NAMES = ("DevinDispatchWatch", "DevinSubTick")
 DEVIN_DISPATCH_WATCH_FRESH_SECONDS = 15 * 60
+
+USABILITY_HEALTHY = "healthy"
+USABILITY_FAILED = "failed"
+USABILITY_NOT_RUNNING = "not_running"
+USABILITY_AUTH_OR_RATE_HOLD = "auth_or_rate_hold"
+USABILITY_CLASSIFICATIONS = (
+    USABILITY_HEALTHY,
+    USABILITY_FAILED,
+    USABILITY_NOT_RUNNING,
+    USABILITY_AUTH_OR_RATE_HOLD,
+)
+
+MEMSYNC_SCRIPT = REPO_ROOT / "scripts" / "memsync.py"
+MEMSYNC_FRESH_SECONDS = 15 * 60
+LIVE_STATE_PATH = REPO_ROOT / "data" / "agent-handoff" / "LIVE_STATE.md"
+LIVE_STATE_FRESH_SECONDS = 30 * 60
+LIVE_STATE_BOOT_SKEW_SECONDS = 300
+DEVIN_SUB_PY = Path(r"C:\Users\nninn\grokbot-tools\devin-sub\devin_sub.py")
+DEVIN_DISPATCH_PS1 = Path(r"C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1")
+CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
+SOL62_EXPECTED_MODEL = "gpt-6.2-sol"
+SOL62_EXPECTED_EFFORT = "ultra"
+MCP_CONFIG_PATHS = (
+    REPO_ROOT / ".devin" / "mcp_config.local.json",
+    REPO_ROOT / ".mcp.json",
+    Path.home() / ".codex" / "config.toml",
+    REPO_ROOT / ".codex" / "config.toml",
+)
 
 _SECRET_RE = re.compile(
     r"(?i)(api[_-]?key|token|secret|password|bearer\s+)[:=\s]*([A-Za-z0-9_\-\.]{8,})"
@@ -717,6 +753,89 @@ class SystemProbe:
             result["error"] = "json-" + type(exc).__name__
         return result
 
+    def text_file_info(self, path: str | Path, max_bytes: int = 16384) -> dict[str, Any]:
+        """Read a small text configuration/state file without emitting its contents.
+
+        The caller selects non-secret files.  This adapter returns the text only to
+        the in-process parser; report renderers copy out scalar metadata and never
+        serialize the raw text payload.
+        """
+        candidate = Path(path)
+        result: dict[str, Any] = {
+            "path": str(candidate),
+            "exists": False,
+            "text": "",
+            "truncated": False,
+            "error": None,
+        }
+        try:
+            stat = candidate.stat()
+        except FileNotFoundError:
+            return result
+        except OSError as exc:
+            result["error"] = "stat-" + type(exc).__name__
+            return result
+        if not candidate.is_file():
+            result["error"] = "not-a-file"
+            return result
+        result.update({
+            "exists": True,
+            "mtimeEpoch": float(stat.st_mtime),
+            "mtime": iso_utc(stat.st_mtime),
+            "sizeBytes": int(stat.st_size),
+        })
+        try:
+            with candidate.open("rb") as stream:
+                raw = stream.read(max(0, int(max_bytes)) + 1)
+            result["truncated"] = len(raw) > max_bytes
+            result["text"] = raw[:max_bytes].decode("utf-8-sig", errors="replace")
+        except OSError as exc:
+            result["error"] = "read-" + type(exc).__name__
+        return result
+
+    def run_command(self, argv: Sequence[str], timeout: float = 8.0, cwd: str | Path | None = None) -> dict[str, Any]:
+        """Run one fixed read-only command with bounded output capture."""
+        started = time.monotonic()
+        command = [str(part) for part in argv]
+        result: dict[str, Any] = {
+            "argv": command,
+            "exitCode": None,
+            "stdout": "",
+            "stderr": "",
+            "elapsedMs": 0,
+            "timeout": False,
+            "error": None,
+        }
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                cwd=str(cwd) if cwd is not None else None,
+                creationflags=creationflags,
+                check=False,
+            )
+            result.update({
+                "exitCode": int(completed.returncode),
+                "stdout": (completed.stdout or "")[-8192:],
+                "stderr": (completed.stderr or "")[-4096:],
+            })
+        except subprocess.TimeoutExpired as exc:
+            result["timeout"] = True
+            result["error"] = "timeout"
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+            result["stdout"] = stdout[-8192:]
+            result["stderr"] = stderr[-4096:]
+        except OSError as exc:
+            result["error"] = "spawn-" + type(exc).__name__
+        result["elapsedMs"] = int((time.monotonic() - started) * 1000)
+        return result
+
     def scheduled_task(self, name: str) -> dict[str, Any]:
         if os.name != "nt":
             return {"exists": False, "error": "scheduled-task-unsupported-os"}
@@ -1000,6 +1119,857 @@ def file_age_seconds(info: Mapping[str, Any], now: float) -> float | None:
 
 def fresh_enough(age_seconds: float | None, limit_seconds: float) -> bool:
     return age_seconds is not None and -300.0 <= age_seconds <= float(limit_seconds)
+
+
+def probe_text_file_info(probe: SystemProbe, path: str | Path, max_bytes: int = 16384) -> dict[str, Any]:
+    getter = getattr(probe, "text_file_info", None)
+    if not callable(getter):
+        return {"path": str(path), "exists": False, "text": "", "truncated": False, "error": "text-file-info-unavailable"}
+    try:
+        info = getter(path, max_bytes=max_bytes)
+    except TypeError:
+        try:
+            info = getter(path)
+        except Exception as exc:  # noqa: BLE001 - adapter boundary
+            info = None
+            error = "text-file-info-" + type(exc).__name__
+        else:
+            error = None
+        if info is None:
+            return {"path": str(path), "exists": False, "text": "", "truncated": False, "error": error}
+    except Exception as exc:  # noqa: BLE001 - adapter boundary
+        return {"path": str(path), "exists": False, "text": "", "truncated": False, "error": "text-file-info-" + type(exc).__name__}
+    if not isinstance(info, Mapping):
+        return {"path": str(path), "exists": False, "text": "", "truncated": False, "error": "text-file-info-invalid"}
+    result = dict(info)
+    result.setdefault("path", str(path))
+    result.setdefault("exists", False)
+    result.setdefault("text", "")
+    result.setdefault("truncated", False)
+    result.setdefault("error", None)
+    return result
+
+
+def local_file_exists(path: str | Path) -> bool:
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
+def run_probe_command(probe: SystemProbe, argv: Sequence[str], timeout: float = 8.0) -> dict[str, Any]:
+    runner = getattr(probe, "run_command", None)
+    if not callable(runner):
+        return {
+            "argv": [str(part) for part in argv],
+            "exitCode": None,
+            "stdout": "",
+            "stderr": "",
+            "elapsedMs": 0,
+            "timeout": False,
+            "error": "command-runner-unavailable",
+        }
+    try:
+        outcome = runner([str(part) for part in argv], timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - adapter boundary
+        return {
+            "argv": [str(part) for part in argv],
+            "exitCode": None,
+            "stdout": "",
+            "stderr": "",
+            "elapsedMs": 0,
+            "timeout": False,
+            "error": "command-" + type(exc).__name__,
+        }
+    if not isinstance(outcome, Mapping):
+        return {
+            "argv": [str(part) for part in argv],
+            "exitCode": None,
+            "stdout": "",
+            "stderr": "",
+            "elapsedMs": 0,
+            "timeout": False,
+            "error": "command-result-invalid",
+        }
+    result = dict(outcome)
+    result.setdefault("argv", [str(part) for part in argv])
+    result.setdefault("exitCode", None)
+    result["stdout"] = str(result.get("stdout") or "")
+    result["stderr"] = str(result.get("stderr") or "")
+    result.setdefault("elapsedMs", None)
+    result.setdefault("timeout", False)
+    result.setdefault("error", None)
+    return result
+
+
+def json_payload_from_command(outcome: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    text = str(outcome.get("stdout") or "").strip()
+    if not text:
+        return None, "empty-stdout"
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        start = text.find("{")
+        if start < 0:
+            return None, "json-invalid"
+        try:
+            payload, _end = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            return None, "json-invalid"
+    if not isinstance(payload, dict):
+        return None, "json-shape"
+    return payload, None
+
+
+def sanitized_excerpt(value: Any, max_len: int = 180) -> str | None:
+    text = compact_command(str(value or ""), max_len)
+    return text or None
+
+
+_AUTH_OR_RATE_RE = re.compile(
+    r"(?:\b(?:401|403|429)\b|rate[-_ ]?limit|rate[-_ ]?limited|quota|unauthorized|forbidden|"
+    r"auth(?:entication|orization)?[-_ ]?(?:hold|fail|failure|error|required|expired|invalid)|"
+    r"reauth(?:entication)?[-_ ]?required|token[-_ ]?expired|account[-_ ]?paused)",
+    flags=re.IGNORECASE,
+)
+
+
+def text_has_auth_or_rate(*values: Any) -> bool:
+    return any(_AUTH_OR_RATE_RE.search(str(value or "")) is not None for value in values)
+
+
+def parse_optional_epoch(value: Any) -> float | None:
+    return parse_state_time(value) if value not in (None, "") else None
+
+
+def base_usability_check(key: str, label: str) -> dict[str, Any]:
+    return {
+        "key": key,
+        "label": label,
+        "classification": USABILITY_FAILED,
+        "detail": "not evaluated",
+    }
+
+
+def assess_memsync_usability(probe: SystemProbe, now: float) -> dict[str, Any]:
+    check = base_usability_check("memsync", "memsync shared-memory freshness")
+    check.update({
+        "scriptPath": str(MEMSYNC_SCRIPT),
+        "command": "python -B scripts/memsync.py status",
+        "freshnessLimitSeconds": MEMSYNC_FRESH_SECONDS,
+    })
+    if not local_file_exists(MEMSYNC_SCRIPT):
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "memsync.py launcher missing"
+        check["launcherExists"] = False
+        return check
+    check["launcherExists"] = True
+    outcome = run_probe_command(probe, [sys.executable, "-B", str(MEMSYNC_SCRIPT), "status"], timeout=6.0)
+    payload, json_error = json_payload_from_command(outcome)
+    check["exitCode"] = outcome.get("exitCode")
+    check["elapsedMs"] = outcome.get("elapsedMs")
+    if outcome.get("error"):
+        check["error"] = str(outcome.get("error"))
+    stderr_excerpt = sanitized_excerpt(outcome.get("stderr"))
+    if stderr_excerpt:
+        check["stderrExcerpt"] = stderr_excerpt
+    if payload:
+        for key in ("ts", "epoch", "pid", "version", "agent", "entries", "tick_count", "age_sec", "flag"):
+            if key in payload and isinstance(payload.get(key), (str, int, float, bool)) or key in payload and payload.get(key) is None:
+                check[key] = payload.get(key)
+    age_seconds: float | None = None
+    if payload:
+        try:
+            if payload.get("age_sec") is not None:
+                age_seconds = float(payload.get("age_sec"))
+            elif payload.get("epoch"):
+                age_seconds = float(now) - float(payload.get("epoch"))
+        except (TypeError, ValueError):
+            age_seconds = None
+    check["heartbeatAgeSeconds"] = int(round(age_seconds)) if age_seconds is not None else None
+    fresh = fresh_enough(age_seconds, MEMSYNC_FRESH_SECONDS)
+    check["fresh"] = fresh
+    check["jsonValid"] = payload is not None
+
+    if text_has_auth_or_rate(outcome.get("stderr"), outcome.get("error")):
+        check["classification"] = USABILITY_AUTH_OR_RATE_HOLD
+        check["detail"] = "memsync status reported an authentication or rate-limit hold"
+    elif outcome.get("timeout") or outcome.get("error"):
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "memsync status command could not complete"
+    elif payload is None:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "memsync status output is not valid JSON: " + str(json_error)
+    elif outcome.get("exitCode") == 0 and fresh:
+        check["classification"] = USABILITY_HEALTHY
+        check["detail"] = "memsync heartbeat is fresh and status exit code is 0"
+    elif outcome.get("exitCode") == 3 or (outcome.get("exitCode") == 0 and not fresh):
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "memsync heartbeat is stale or absent; shared-memory lane is not live"
+    else:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "memsync status returned a non-zero exit code without freshness evidence"
+    return check
+
+
+def extract_live_state_generated_at(text: str) -> str | None:
+    match = re.search(r"Generated:\s*\*\*([^*]+)\*\*", text or "")
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"Generated:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}\s+KST)", text or "")
+    return match.group(1).strip() if match else None
+
+
+def assess_live_state_usability(probe: SystemProbe, context: Mapping[str, Any]) -> dict[str, Any]:
+    now = float(context["now"])
+    boot_time = context.get("bootTimeEpoch")
+    check = base_usability_check("live-state", "LIVE_STATE.md post-boot freshness")
+    info = probe_text_file_info(probe, LIVE_STATE_PATH, max_bytes=16384)
+    text = str(info.get("text") or "")
+    generated_at = extract_live_state_generated_at(text)
+    generated_epoch = parse_optional_epoch(generated_at)
+    age = float(now) - generated_epoch if generated_epoch else None
+    fresh = fresh_enough(age, LIVE_STATE_FRESH_SECONDS)
+    after_boot = bool(
+        generated_epoch is not None
+        and boot_time is not None
+        and generated_epoch >= float(boot_time) - LIVE_STATE_BOOT_SKEW_SECONDS
+    )
+    check.update({
+        "path": str(LIVE_STATE_PATH),
+        "exists": bool(info.get("exists")),
+        "generatedAt": generated_at,
+        "mtime": info.get("mtime"),
+        "ageSeconds": int(round(age)) if age is not None else None,
+        "freshnessLimitSeconds": LIVE_STATE_FRESH_SECONDS,
+        "fresh": fresh,
+        "generatedAfterBoot": after_boot,
+        "bootTime": iso_utc(boot_time),
+        "parseError": info.get("error"),
+    })
+    if not info.get("exists"):
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "LIVE_STATE.md is missing"
+    elif generated_epoch is None:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "LIVE_STATE.md has no parseable Generated timestamp"
+    elif not after_boot:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "LIVE_STATE.md was not regenerated after the current boot"
+    elif not fresh:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "LIVE_STATE.md is older than the 30 minute post-boot freshness budget"
+    else:
+        check["classification"] = USABILITY_HEALTHY
+        check["detail"] = "LIVE_STATE.md is fresh and generated after boot"
+    return check
+
+
+def _positive_int_or_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    try:
+        return int(value or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def assess_devin_sub_ticker_usability(
+    probe: SystemProbe,
+    context: Mapping[str, Any],
+    orchestration: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    now = float(context["now"])
+    check = base_usability_check("devin-sub-ticker", "devin-sub ticker usability")
+    orchestration = dict(orchestration or assess_devin_dispatch_orchestration(probe, context))
+    positive_sources = list(orchestration.get("positiveSources") or [])
+    check.update({
+        "scriptPath": str(DEVIN_SUB_PY),
+        "command": "python -B devin_sub.py pool-status",
+        "orchestrationPositiveSources": positive_sources,
+    })
+    if not local_file_exists(DEVIN_SUB_PY):
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["launcherExists"] = False
+        check["detail"] = "devin_sub.py launcher missing"
+        return check
+    check["launcherExists"] = True
+    outcome = run_probe_command(probe, [sys.executable, "-B", str(DEVIN_SUB_PY), "pool-status"], timeout=10.0)
+    payload, json_error = json_payload_from_command(outcome)
+    check["exitCode"] = outcome.get("exitCode")
+    check["elapsedMs"] = outcome.get("elapsedMs")
+    check["jsonValid"] = payload is not None
+    if outcome.get("error"):
+        check["error"] = str(outcome.get("error"))
+    stderr_excerpt = sanitized_excerpt(outcome.get("stderr"))
+    if stderr_excerpt:
+        check["stderrExcerpt"] = stderr_excerpt
+
+    account_paused = False
+    next_eligible_in_future = False
+    if payload:
+        check["poolStatusOk"] = payload.get("ok")
+        check["tickerAlive"] = payload.get("tickerAlive")
+        if isinstance(payload.get("states"), Mapping):
+            check["states"] = dict(payload.get("states") or {})
+        if isinstance(payload.get("activeByProvider"), Mapping):
+            check["activeByProvider"] = dict(payload.get("activeByProvider") or {})
+        devin = payload.get("devin") if isinstance(payload.get("devin"), Mapping) else {}
+        account_paused = bool(devin.get("accountPaused"))
+        check["accountPaused"] = account_paused
+        for key in ("nextEligibleAtUtc", "recoveredUntilUtc"):
+            if devin.get(key):
+                check[key] = devin.get(key)
+        next_epoch = parse_optional_epoch(devin.get("nextEligibleAtUtc"))
+        next_eligible_in_future = bool(next_epoch and next_epoch > now + 5)
+    ticker_alive = _positive_int_or_bool(payload.get("tickerAlive") if payload else None)
+    ticker_orchestration_positive = any(
+        source == "devin-sub-tick-runtime" or source == "scheduled-task:DevinSubTick" for source in positive_sources
+    )
+    check["tickerProcessLive"] = ticker_alive
+    check["tickerOrchestrationPositive"] = ticker_orchestration_positive
+
+    auth_or_rate = account_paused or next_eligible_in_future or text_has_auth_or_rate(outcome.get("stderr"), outcome.get("error"))
+    if auth_or_rate:
+        check["classification"] = USABILITY_AUTH_OR_RATE_HOLD
+        check["detail"] = "devin-sub pool reports an authentication/rate-limit hold; no retry is allowed"
+    elif outcome.get("timeout") or outcome.get("error"):
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin-sub pool-status command could not complete"
+    elif payload is None:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin-sub pool-status output is not valid JSON: " + str(json_error)
+    elif outcome.get("exitCode") != 0 or payload.get("ok") is not True:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin-sub pool-status returned a failure result"
+    elif ticker_alive or ticker_orchestration_positive:
+        check["classification"] = USABILITY_HEALTHY
+        source = "live ticker pid" if ticker_alive else "ticker orchestration evidence"
+        check["detail"] = "devin-sub pool-status is usable with " + source
+    else:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "devin-sub ticker is not running and no fresh dispatch evidence exists"
+    return check
+
+
+def assess_devin_dispatcher_usability(
+    probe: SystemProbe,
+    context: Mapping[str, Any],
+    orchestration: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    check = base_usability_check("devin-dispatcher", "devin dispatcher usability")
+    orchestration = dict(orchestration or assess_devin_dispatch_orchestration(probe, context))
+    positive_sources = list(orchestration.get("positiveSources") or [])
+    check.update({
+        "scriptPath": str(DEVIN_DISPATCH_PS1),
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File devin_dispatch.ps1 -StatusSummary",
+        "orchestrationPositiveSources": positive_sources,
+    })
+    if not local_file_exists(DEVIN_DISPATCH_PS1):
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["launcherExists"] = False
+        check["detail"] = "devin_dispatch.ps1 launcher missing"
+        return check
+    check["launcherExists"] = True
+    outcome = run_probe_command(
+        probe,
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(DEVIN_DISPATCH_PS1),
+            "-StatusSummary",
+        ],
+        timeout=12.0,
+    )
+    payload, json_error = json_payload_from_command(outcome)
+    check["exitCode"] = outcome.get("exitCode")
+    check["elapsedMs"] = outcome.get("elapsedMs")
+    check["jsonValid"] = payload is not None
+    if outcome.get("error"):
+        check["error"] = str(outcome.get("error"))
+    stderr_excerpt = sanitized_excerpt(outcome.get("stderr"))
+    if stderr_excerpt:
+        check["stderrExcerpt"] = stderr_excerpt
+
+    scheduled_state = ""
+    cap = None
+    if payload:
+        scheduled_state = str(payload.get("scheduledTask") or "")
+        check["scheduledTask"] = scheduled_state or None
+        for key in ("busyCount", "cap", "capSrc", "hardCap", "globalCli", "totalRuns"):
+            if key in payload and isinstance(payload.get(key), (int, float, str, bool)):
+                check[key] = payload.get(key)
+        try:
+            cap = int(payload["cap"]) if payload.get("cap") is not None else None
+        except (TypeError, ValueError):
+            cap = None
+        verdict_counts = payload.get("verdictCounts") if isinstance(payload.get("verdictCounts"), Mapping) else {}
+        if verdict_counts:
+            check["verdictCounts"] = {str(key): verdict_counts[key] for key in sorted(verdict_counts) if isinstance(verdict_counts[key], int)}
+    task_state_key = scheduled_state.strip().lower()
+    task_positive = task_state_key in {"ready", "running"}
+    orchestrated = any(
+        source == "last-watch-json" or source == "scheduled-task:DevinDispatchWatch" for source in positive_sources
+    )
+    check["scheduledTaskPositive"] = task_positive
+    check["dispatcherOrchestrationPositive"] = orchestrated
+
+    if text_has_auth_or_rate(outcome.get("stderr"), outcome.get("error")):
+        check["classification"] = USABILITY_AUTH_OR_RATE_HOLD
+        check["detail"] = "devin dispatcher status reports an authentication or rate-limit hold"
+    elif outcome.get("timeout") or outcome.get("error"):
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin dispatcher StatusSummary command could not complete"
+    elif payload is None:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin dispatcher StatusSummary output is not valid JSON: " + str(json_error)
+    elif outcome.get("exitCode") != 0:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin dispatcher StatusSummary returned a non-zero exit code"
+    elif cap is not None and cap <= 0:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "devin dispatcher capacity is zero"
+    elif task_positive or orchestrated:
+        check["classification"] = USABILITY_HEALTHY
+        check["detail"] = "devin dispatcher status is readable and the watch/orchestration lane is live"
+    else:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "devin dispatcher watch is not registered/running and no fresh watch evidence exists"
+    return check
+
+
+def _load_mcp_json_servers(text: str) -> dict[str, Any]:
+    payload = json.loads(text or "{}")
+    servers = payload.get("mcpServers") or payload.get("servers") or {}
+    return dict(servers) if isinstance(servers, Mapping) else {}
+
+
+def _toml_key_name(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] in {'"', "'"} and text[-1] == text[0]:
+        return text[1:-1]
+    return text
+
+
+def _split_toml_key_parts(text: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    quote = ""
+    escaped = False
+    for char in text.strip():
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if quote and char == "\\" and quote == '"':
+            current.append(char)
+            escaped = True
+            continue
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = ""
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            current.append(char)
+        elif char == ".":
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current).strip())
+    return [part for part in parts if part]
+
+
+def _load_mcp_toml_servers(text: str) -> dict[str, Any]:
+    if tomllib is not None:
+        payload = tomllib.loads(text or "")
+        servers = payload.get("mcp_servers") or payload.get("mcpServers") or {}
+        return dict(servers) if isinstance(servers, Mapping) else {}
+    servers: dict[str, Any] = {}
+    current: dict[str, Any] | None = None
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        section = re.fullmatch(r"\[\s*mcp_servers\.([^\]]+)\]", line)
+        if section:
+            parts = _split_toml_key_parts(section.group(1))
+            if len(parts) == 1:
+                name = _toml_key_name(parts[0])
+                current = {}
+                servers[name] = current
+            else:
+                current = None
+            continue
+        if line.startswith("["):
+            current = None
+            continue
+        if current is not None and "=" in line:
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().split(" #", 1)[0]
+            if len(value) >= 2 and value[0] in {'"', "'"} and value[-1] == value[0]:
+                current[key] = value[1:-1]
+            elif value.lower() in {"true", "false"}:
+                current[key] = value.lower() == "true"
+            elif value.startswith("["):
+                try:
+                    current[key] = json.loads(value.replace("'", '"'))
+                except ValueError:
+                    current[key] = []
+    return servers
+
+
+def _clean_command_value(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        tokens = text.split()
+    for raw_token in tokens:
+        token = str(raw_token or "").strip().strip('"').strip("'")
+        if not token:
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+            continue
+        return compact_command(token, 240) or None
+    return None
+
+
+def _resolve_launcher(command: str | None) -> dict[str, Any]:
+    result = {"command": command, "resolvedPath": None, "launcherExists": False}
+    if not command:
+        return result
+    expanded = os.path.expandvars(os.path.expanduser(command))
+    if os.path.isabs(expanded) or "/" in expanded or "\\" in expanded:
+        result["launcherExists"] = local_file_exists(expanded)
+        result["resolvedPath"] = expanded if result["launcherExists"] else None
+        return result
+    resolved = shutil.which(expanded)
+    if not resolved and os.name == "nt":
+        for suffix in (".exe", ".cmd", ".bat"):
+            resolved = shutil.which(expanded + suffix)
+            if resolved:
+                break
+    result["resolvedPath"] = resolved
+    result["launcherExists"] = bool(resolved)
+    return result
+
+
+def _extract_script_path(args: Any, config_dir: Path) -> str | None:
+    if not isinstance(args, list):
+        return None
+    for raw in args:
+        token = str(raw or "").strip().strip('"').strip("'")
+        if not re.search(r"\.(?:py|js|mjs|cjs|ps1)$", token, flags=re.IGNORECASE):
+            continue
+        expanded = os.path.expandvars(os.path.expanduser(token))
+        candidate = Path(expanded)
+        if not candidate.is_absolute():
+            candidate = config_dir / candidate
+        return str(candidate)
+    return None
+
+
+def assess_mcp_launcher_usability(
+    probe: SystemProbe,
+    config_paths: Sequence[str | Path] | None = None,
+) -> dict[str, Any]:
+    check = base_usability_check("mcp-launchers", "MCP launcher/binary availability")
+    paths = list(config_paths or MCP_CONFIG_PATHS)
+    servers: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
+    config_rows: list[dict[str, Any]] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        info = probe_text_file_info(probe, path, max_bytes=128 * 1024)
+        row = {"path": str(path), "exists": bool(info.get("exists"))}
+        config_rows.append(row)
+        if not info.get("exists"):
+            continue
+        text = str(info.get("text") or "")
+        try:
+            if path.suffix.lower() == ".toml":
+                loaded = _load_mcp_toml_servers(text)
+            else:
+                loaded = _load_mcp_json_servers(text)
+        except Exception as exc:  # noqa: BLE001 - parser boundary; no content is copied
+            parse_errors.append({"path": str(path), "error": type(exc).__name__})
+            row["parseError"] = type(exc).__name__
+            continue
+        row["serverCount"] = len(loaded)
+        for name, cfg_value in loaded.items():
+            cfg = cfg_value if isinstance(cfg_value, Mapping) else {}
+            if cfg.get("enabled") is False or cfg.get("disabled") is True:
+                continue
+            transport = str(cfg.get("type") or cfg.get("transport") or ("http" if cfg.get("url") else "stdio"))
+            command = _clean_command_value(cfg.get("command"))
+            resolution = _resolve_launcher(command)
+            binary_required = bool(command) or not cfg.get("url")
+            script_path = _extract_script_path(cfg.get("args"), path.parent)
+            script_exists = local_file_exists(script_path) if script_path else None
+            launcher_ok = bool(resolution["launcherExists"]) if command else False
+            available = (not binary_required) or (launcher_ok and script_exists is not False)
+            servers.append({
+                "name": str(name),
+                "sourceConfig": str(path),
+                "transport": transport,
+                "command": command,
+                "resolvedPath": resolution["resolvedPath"],
+                "binaryRequired": binary_required,
+                "launcherExists": launcher_ok if command else None,
+                "scriptPath": script_path,
+                "scriptExists": script_exists,
+                "available": available,
+            })
+    unavailable = [row for row in servers if not row.get("available")]
+    check.update({
+        "configFiles": config_rows,
+        "serverCount": len(servers),
+        "availableCount": len(servers) - len(unavailable),
+        "unavailableCount": len(unavailable),
+        "parseErrors": parse_errors,
+        "servers": servers,
+    })
+    if parse_errors:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "one or more MCP config files could not be parsed"
+    elif not servers:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "no enabled MCP servers are configured"
+    elif unavailable:
+        check["classification"] = USABILITY_FAILED
+        names = ",".join(row["name"] for row in unavailable[:4])
+        check["detail"] = "MCP launcher/binary missing for " + names
+    else:
+        check["classification"] = USABILITY_HEALTHY
+        check["detail"] = "all configured MCP launchers and script paths are available"
+    return check
+
+
+def parse_sol62_config_text(text: str) -> dict[str, Any]:
+    if tomllib is not None:
+        payload = tomllib.loads(text or "")
+        return {
+            "model": payload.get("model"),
+            "model_reasoning_effort": payload.get("model_reasoning_effort"),
+        }
+    result: dict[str, Any] = {}
+    for key in ("model", "model_reasoning_effort"):
+        match = re.search(rf"^\s*{re.escape(key)}\s*=\s*[\"']([^\"']+)[\"']", text or "", flags=re.MULTILINE)
+        if match:
+            result[key] = match.group(1)
+    return result
+
+
+def resolve_codex_executable() -> str | None:
+    env_override = os.environ.get("CODEX_EXE")
+    if env_override and local_file_exists(env_override):
+        return str(Path(env_override).resolve())
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        pattern = str(Path(local_app_data) / "OpenAI" / "Codex" / "bin" / "*" / "codex.exe")
+        candidates = [Path(path) for path in glob.glob(pattern) if local_file_exists(path)]
+        if candidates:
+            candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+            return str(candidates[0].resolve())
+    for name in ("codex.exe", "codex.cmd", "codex"):
+        resolved = shutil.which(name)
+        if resolved:
+            return resolved
+    return None
+
+
+def count_oauth_keepalive_processes(context: Mapping[str, Any]) -> int:
+    count = 0
+    for proc in context.get("allProcesses") or []:
+        if not isinstance(proc, Mapping):
+            continue
+        text = _command_text(proc)
+        if "chatgpt_oauth_keepalive.py" in text or "post_boot_oauth_keepalive.ps1" in text:
+            count += 1
+    return count
+
+
+def assess_sol62_oauth_usability(
+    probe: SystemProbe,
+    context: Mapping[str, Any],
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    now = float(context["now"])
+    path = Path(config_path or CODEX_CONFIG_PATH)
+    check = base_usability_check("sol62-oauth-readiness", "SOL 6.2 / OAuth readiness")
+    info = probe_text_file_info(probe, path, max_bytes=128 * 1024)
+    config: dict[str, Any] = {}
+    parse_error = None
+    if info.get("exists"):
+        try:
+            config = parse_sol62_config_text(str(info.get("text") or ""))
+        except Exception as exc:  # noqa: BLE001 - parser boundary; no content is copied
+            parse_error = type(exc).__name__
+    model = config.get("model")
+    effort = config.get("model_reasoning_effort")
+    executable = resolve_codex_executable()
+    receipt = assess_oauth_receipt(probe, now)
+    hold = service_hold_evidence(SERVICE_CATALOG["oauth-keepalive"], probe)
+    process_count = count_oauth_keepalive_processes(context)
+    oauth_ready = bool(receipt.get("healthy") or process_count)
+    auth_text = " ".join(str(value or "") for value in (
+        receipt.get("status"),
+        hold.get("reason") if isinstance(hold, Mapping) else "",
+        hold.get("state") if isinstance(hold, Mapping) else "",
+    ))
+    auth_or_rate = text_has_auth_or_rate(auth_text)
+    manual_stop = bool(isinstance(hold, Mapping) and hold.get("state") == STATUS_HOLD_MANUAL_STOP)
+    model_ok = model == SOL62_EXPECTED_MODEL
+    effort_ok = effort == SOL62_EXPECTED_EFFORT
+    executable_exists = bool(executable and local_file_exists(executable))
+    check.update({
+        "configPath": str(path),
+        "configExists": bool(info.get("exists")),
+        "configParseError": parse_error,
+        "model": model,
+        "expectedModel": SOL62_EXPECTED_MODEL,
+        "modelOk": model_ok,
+        "reasoningEffort": effort,
+        "expectedReasoningEffort": SOL62_EXPECTED_EFFORT,
+        "reasoningEffortOk": effort_ok,
+        "codexExecutable": executable,
+        "codexExecutableExists": executable_exists,
+        "oauthProcessCount": process_count,
+        "oauthReady": oauth_ready,
+        "oauthReceipt": {
+            "path": receipt.get("path"),
+            "present": receipt.get("present"),
+            "status": receipt.get("status"),
+            "ageSeconds": receipt.get("ageSeconds"),
+            "fresh": receipt.get("fresh"),
+            "healthy": receipt.get("healthy"),
+            "error": receipt.get("error"),
+        },
+        "hold": hold,
+    })
+    if auth_or_rate:
+        check["classification"] = USABILITY_AUTH_OR_RATE_HOLD
+        check["detail"] = "OAuth/SOL readiness is latched in an authentication or rate-limit hold"
+    elif manual_stop:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "OAuth keepalive is intentionally stopped"
+    elif not info.get("exists") or not executable_exists:
+        check["classification"] = USABILITY_NOT_RUNNING
+        missing = []
+        if not info.get("exists"):
+            missing.append("codex config")
+        if not executable_exists:
+            missing.append("codex executable")
+        check["detail"] = "SOL 6.2 lane is not installed/ready: missing " + " and ".join(missing)
+    elif parse_error:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "codex config could not be parsed"
+    elif not model_ok or not effort_ok:
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "codex config does not select gpt-6.2-sol with ultra effort"
+    elif oauth_ready:
+        check["classification"] = USABILITY_HEALTHY
+        source = "fresh receipt" if receipt.get("healthy") else "live keepalive process"
+        check["detail"] = "SOL 6.2 config/binary are ready and OAuth is corroborated by " + source
+    elif receipt.get("present") and receipt.get("error"):
+        check["classification"] = USABILITY_FAILED
+        check["detail"] = "OAuth keepalive receipt is unreadable or invalid"
+    else:
+        check["classification"] = USABILITY_NOT_RUNNING
+        check["detail"] = "OAuth keepalive is not running and no fresh healthy receipt exists"
+    return check
+
+
+def worst_usability_classification(classifications: Iterable[str]) -> str:
+    values = list(classifications)
+    if USABILITY_AUTH_OR_RATE_HOLD in values:
+        return USABILITY_AUTH_OR_RATE_HOLD
+    if USABILITY_FAILED in values:
+        return USABILITY_FAILED
+    if USABILITY_NOT_RUNNING in values:
+        return USABILITY_NOT_RUNNING
+    return USABILITY_HEALTHY
+
+
+def classification_counts(rows: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    counts = {name: 0 for name in USABILITY_CLASSIFICATIONS}
+    for row in rows:
+        value = str(row.get("classification") or "")
+        if value in counts:
+            counts[value] += 1
+    return counts
+
+
+def _safe_usability_check(key: str, label: str, fn: Any) -> dict[str, Any]:
+    try:
+        row = fn()
+    except Exception as exc:  # noqa: BLE001 - one bad probe must not hide the other checks
+        row = base_usability_check(key, label)
+        row["classification"] = USABILITY_FAILED
+        row["detail"] = "usability probe raised " + type(exc).__name__
+        row["error"] = type(exc).__name__
+    if row.get("classification") not in USABILITY_CLASSIFICATIONS:
+        row["classification"] = USABILITY_FAILED
+    return row
+
+
+def assess_agent_usability(probe: SystemProbe, context: Mapping[str, Any]) -> dict[str, Any]:
+    now = float(context["now"])
+    orchestration = assess_devin_dispatch_orchestration(probe, context)
+    checks = [
+        _safe_usability_check("memsync", "memsync shared-memory freshness", lambda: assess_memsync_usability(probe, now)),
+        _safe_usability_check("live-state", "LIVE_STATE.md post-boot freshness", lambda: assess_live_state_usability(probe, context)),
+        _safe_usability_check(
+            "devin-sub-ticker",
+            "devin-sub ticker usability",
+            lambda: assess_devin_sub_ticker_usability(probe, context, orchestration),
+        ),
+        _safe_usability_check(
+            "devin-dispatcher",
+            "devin dispatcher usability",
+            lambda: assess_devin_dispatcher_usability(probe, context, orchestration),
+        ),
+        _safe_usability_check("mcp-launchers", "MCP launcher/binary availability", lambda: assess_mcp_launcher_usability(probe)),
+        _safe_usability_check("sol62-oauth-readiness", "SOL 6.2 / OAuth readiness", lambda: assess_sol62_oauth_usability(probe, context)),
+    ]
+    counts = classification_counts(checks)
+    return {
+        "schema": "agent-usability/v1",
+        "classifications": list(USABILITY_CLASSIFICATIONS),
+        "overallClassification": worst_usability_classification(row["classification"] for row in checks),
+        "summary": {
+            "total": len(checks),
+            "healthy": counts[USABILITY_HEALTHY],
+            "failed": counts[USABILITY_FAILED],
+            "not_running": counts[USABILITY_NOT_RUNNING],
+            "auth_or_rate_hold": counts[USABILITY_AUTH_OR_RATE_HOLD],
+        },
+        "checks": checks,
+    }
+
+
+def classify_service_status(status: str) -> str:
+    if status == STATUS_HEALTHY:
+        return USABILITY_HEALTHY
+    if status in {STATUS_AUTH, STATUS_HOLD_FATAL}:
+        return USABILITY_AUTH_OR_RATE_HOLD
+    if status in {
+        STATUS_ON_DEMAND_INACTIVE,
+        STATUS_ON_TASK_INACTIVE,
+        STATUS_HOLD_MANUAL_STOP,
+        STATUS_PROCESS_MISSING,
+        STATUS_LISTENER_MISSING,
+        STATUS_COLD,
+    }:
+        return USABILITY_NOT_RUNNING
+    return USABILITY_FAILED
 
 
 def assess_oauth_receipt(probe: SystemProbe, now: float) -> dict[str, Any]:
@@ -1732,8 +2702,12 @@ def build_report(
     probe: SystemProbe | None = None,
     tiers: Iterable[int] | None = None,
     service_keys: Iterable[str] | None = None,
+    include_usability: bool | None = None,
 ) -> dict[str, Any]:
+    probe_was_supplied = probe is not None
     probe = probe or SystemProbe()
+    if include_usability is None:
+        include_usability = (not probe_was_supplied) or isinstance(probe, SystemProbe)
     tier_set = {int(tier) for tier in tiers} if tiers else None
     key_set = {str(key) for key in service_keys} if service_keys else None
     selected = [
@@ -1770,20 +2744,33 @@ def build_report(
     }
 
     rows = [evaluate_service(spec, probe, context) for spec in selected]
+    for row in rows:
+        row["classification"] = classify_service_status(str(row["status"]))
+    usability_report = assess_agent_usability(probe, context) if include_usability else None
     by_status: dict[str, int] = {}
     for row in rows:
         by_status[row["status"]] = by_status.get(row["status"], 0) + 1
     failure_count = sum(1 for row in rows if row["status"] in FAILURE_STATUSES)
     cold_count = sum(1 for row in rows if row["status"] == STATUS_COLD)
+    usability_attention = 0
+    if usability_report:
+        usability_attention = sum(
+            1 for row in usability_report.get("checks", []) if row.get("classification") != USABILITY_HEALTHY
+        )
     if errors:
         overall = STATUS_PROBE_ERROR
-    elif failure_count:
+    elif failure_count or usability_attention:
         overall = "attention_required"
     elif cold_count:
         overall = STATUS_COLD
     else:
         overall = STATUS_HEALTHY
-    return {
+
+    combined_classifications = [row["classification"] for row in rows]
+    if usability_report:
+        combined_classifications.extend(row["classification"] for row in usability_report.get("checks", []))
+    by_classification = classification_counts({"classification": value} for value in combined_classifications)
+    report: dict[str, Any] = {
         "schema": SCHEMA,
         "generatedAt": utc_now_iso(),
         "host": socket.gethostname(),
@@ -1793,15 +2780,21 @@ def build_report(
         "services": rows,
         "summary": {
             "overallStatus": overall,
+            "overallClassification": worst_usability_classification(combined_classifications),
             "total": len(rows),
             "healthy": by_status.get(STATUS_HEALTHY, 0),
             "inactive": sum(by_status.get(status, 0) for status in INACTIVE_STATUSES),
             "coldStartPending": cold_count,
             "attention": failure_count,
+            "agentUsabilityAttention": usability_attention,
             "byStatus": dict(sorted(by_status.items())),
+            "byClassification": by_classification,
         },
         "probeErrors": errors,
     }
+    if usability_report is not None:
+        report["agentUsability"] = usability_report
+    return report
 
 
 def parse_tier_filters(values: Sequence[str] | None) -> list[int] | None:
@@ -1837,6 +2830,10 @@ def compute_exit_code(report: Mapping[str, Any]) -> int:
             return 2
         if status == STATUS_COLD and row.get("required"):
             return 2
+    usability = report.get("agentUsability") or {}
+    for row in usability.get("checks") or []:
+        if row.get("classification") in {USABILITY_FAILED, USABILITY_NOT_RUNNING, USABILITY_AUTH_OR_RATE_HOLD}:
+            return 2
     return 0
 
 
@@ -1862,6 +2859,68 @@ def render_text(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _table_cell(value: Any, width: int) -> str:
+    text = " ".join(str(value if value is not None else "").split())
+    if len(text) > width:
+        text = text[: max(0, width - 3)] + "..."
+    return text.ljust(width)
+
+
+def render_summary_table(report: Mapping[str, Any]) -> str:
+    """Operator-oriented human table; JSON remains the machine interface."""
+    summary = report.get("summary") or {}
+    lines = [
+        "post-boot-health overallStatus={} classification={} attention={} usabilityAttention={}".format(
+            summary.get("overallStatus", "unknown"),
+            summary.get("overallClassification", "unknown"),
+            summary.get("attention", 0),
+            summary.get("agentUsabilityAttention", 0),
+        ),
+        "",
+        "services",
+        "  " + " ".join((
+            _table_cell("key", 24),
+            _table_cell("tier", 4),
+            _table_cell("status", 24),
+            _table_cell("classification", 20),
+            _table_cell("summary", 64),
+        )).rstrip(),
+    ]
+    for row in report.get("services") or []:
+        lines.append(
+            "  " + " ".join((
+                _table_cell(row.get("key"), 24),
+                _table_cell(row.get("tier"), 4),
+                _table_cell(row.get("status"), 24),
+                _table_cell(row.get("classification"), 20),
+                _table_cell(row.get("summary"), 64),
+            )).rstrip()
+        )
+    usability = report.get("agentUsability") or {}
+    checks = usability.get("checks") or []
+    if checks:
+        lines.extend([
+            "",
+            "agent usability ({})".format(usability.get("overallClassification", "unknown")),
+            "  " + " ".join((
+                _table_cell("check", 26),
+                _table_cell("classification", 20),
+                _table_cell("detail", 88),
+            )).rstrip(),
+        ])
+        for row in checks:
+            lines.append(
+                "  " + " ".join((
+                    _table_cell(row.get("key"), 26),
+                    _table_cell(row.get("classification"), 20),
+                    _table_cell(row.get("detail"), 88),
+                )).rstrip()
+            )
+    for error in report.get("probeErrors") or []:
+        lines.append("probe_error  " + str(error))
+    return "\n".join(lines)
+
+
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -1878,6 +2937,11 @@ def make_parser() -> argparse.ArgumentParser:
         help="limit to one service key; repeatable (default: all services in selected tiers)",
     )
     parser.add_argument("--list-services", action="store_true", help="list known service keys and exit")
+    parser.add_argument(
+        "--summary-table",
+        action="store_true",
+        help="emit an operator-friendly table with service and agent-usability classifications",
+    )
     return parser
 
 
@@ -1910,6 +2974,8 @@ def main(argv: Sequence[str] | None = None, probe: SystemProbe | None = None) ->
         return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    elif args.summary_table:
+        print(render_summary_table(report))
     else:
         print(render_text(report))
     return compute_exit_code(report)

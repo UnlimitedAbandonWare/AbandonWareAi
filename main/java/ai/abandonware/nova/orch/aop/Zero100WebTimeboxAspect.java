@@ -162,6 +162,7 @@ public class Zero100WebTimeboxAspect {
         try {
             f = ex.submit(task);
         } catch (RejectedExecutionException rejected) {
+            TraceStore.reportSearchTimeboxOutcome("EXECUTOR_SATURATED");
             try {
                 TraceStore.put("zero100.webTimebox.applied", false);
                 TraceStore.put("zero100.webTimebox.hit", false);
@@ -183,6 +184,7 @@ public class Zero100WebTimeboxAspect {
             }
             return out;
         } catch (java.util.concurrent.TimeoutException te) {
+            TraceStore.reportSearchTimeboxOutcome("TIMEOUT_OR_BUDGET");
             try {
                 TraceStore.put("zero100.webTimebox.applied", true);
                 TraceStore.put("zero100.webTimebox.ms", timeoutMs);
@@ -193,14 +195,18 @@ public class Zero100WebTimeboxAspect {
                 traceSuppressed("trace.timeout");
             }
 
-            // Do NOT cancel(true). Let it finish and populate caches; CancelShield will
-            // also guard interrupts.
-            // f.cancel(false);
+            // Suppress queued work and detach the waiter while preserving running shared loaders.
+            f.cancel(false);
 
             if (log.isDebugEnabled()) {
                 log.debug("[Zero100] hybrid websearch timeboxed ({}ms){}", timeoutMs, LogCorrelation.suffix());
             }
             return timeoutFallback;
+        } catch (InterruptedException interrupted) {
+            TraceStore.reportSearchTimeboxOutcome("CLIENT_CANCELLED");
+            f.cancel(false);
+            Thread.currentThread().interrupt();
+            throw interrupted;
         } catch (Throwable t) {
             // propagate original exceptions
             throw t;

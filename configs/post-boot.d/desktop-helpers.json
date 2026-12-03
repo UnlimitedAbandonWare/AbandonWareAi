@@ -1,6 +1,10 @@
 {
   "schema": "post-boot-startup-dropin/v1",
   "version": "2026-11-27",
+  "accountProtection": {
+    "excluded": ["Antigravity"],
+    "comment": "Antigravity IDE and CLI are started only by the user in the official app. Keep them out of services, launch commands, and readiness probes. This owner never accesses or reuses Antigravity OAuth state."
+  },
   "services": [
     {
       "id": "sandboxdoctor",
@@ -14,6 +18,7 @@
       "ports": [],
       "description": "Single hidden Codex SandboxDoctor scheduled task; the duplicate Startup shortcut is retired instead of launching a second doctor.",
       "notes": "hidden single-instance doctor; duplicate AWX-CodexSandboxDoctor.lnk is excluded",
+      "readinessProbeHint": "Verify the AWX-CodexSandboxDoctor task is hidden, uses IgnoreNew, and has the single configured action. Task verification does not start the doctor.",
       "conditions": {
         "requiresNetwork": false,
         "requiresAuth": false,
@@ -116,6 +121,7 @@
       "ports": [],
       "description": "Windowless pythonw mouse-nudge helper with process reuse; the visible mouse_nudge.lnk duplicate is retired.",
       "notes": "pythonw-only helper; visible mouse_nudge.lnk duplicate is excluded",
+      "readinessProbeHint": "Check for the configured mouse_nudge.py command line in a live pythonw.exe process. The configured Python executable is a local prerequisite, not a dependency on the Hermes gateway service.",
       "conditions": {
         "requiresNetwork": false,
         "requiresAuth": false,
@@ -192,6 +198,7 @@
       "ports": [],
       "description": "Hidden RulecheckAutoLaunch scheduled task retained as the single rulecheck autolaunch owner.",
       "notes": "hidden task; no Startup shortcut owner is introduced",
+      "readinessProbeHint": "Verify the RulecheckAutoLaunch task is hidden, uses IgnoreNew, and has the single configured action. Task verification does not start the action.",
       "conditions": {
         "requiresNetwork": false,
         "requiresAuth": false,

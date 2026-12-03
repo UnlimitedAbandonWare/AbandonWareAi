@@ -36,6 +36,8 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -149,6 +151,10 @@ public class QueryDisambiguationService {
      * @return LLM이 생성한 {@link DisambiguationResult}, 실패 시 fallback 결과
      */
     public DisambiguationResult clarify(String query, List<String> history) {
+        return preserveOriginalComparisonOperands(query, history, clarifyInternal(query, history));
+    }
+
+    private DisambiguationResult clarifyInternal(String query, List<String> history) {
         if (query == null || query.isBlank()) {
             return fallback("", history);
         }
@@ -500,6 +506,234 @@ public class QueryDisambiguationService {
             traceQueryRewriteFallback(query, "disambiguation-exception-fallback");
             return (seed != null) ? seed : fallback(query, history);
         }
+    }
+
+    private static DisambiguationResult preserveOriginalComparisonOperands(
+            String query,
+            List<String> history,
+            DisambiguationResult result) {
+        if (result == null) {
+            return null;
+        }
+        List<String> operands = originalComparisonOperands(query, history);
+        if (operands.size() < 2) {
+            return result;
+        }
+
+        Map<String, String> attributes = new LinkedHashMap<>();
+        if (result.getAttributes() != null) {
+            attributes.putAll(result.getAttributes());
+        }
+        attributes.put("comparisonOperands", String.join(" | ", operands));
+        attributes.put("comparisonOperandCount", String.valueOf(operands.size()));
+        for (int i = 0; i < operands.size(); i++) {
+            attributes.put("comparisonOperand" + (i + 1), operands.get(i));
+        }
+
+        String rewritten = result.getRewrittenQuery() == null ? "" : result.getRewrittenQuery();
+        boolean allOperandsPresent = operands.stream().allMatch(operand -> containsOperandMention(rewritten, operand));
+        boolean unconfirmedSubstitution = introducesUnconfirmedOperandAlias(rewritten, query, operands);
+        if (!allOperandsPresent || unconfirmedSubstitution) {
+            String restored = operandPreservingQuery(query, history, operands);
+            if (!restored.isBlank()) {
+                result.setRewrittenQuery(restored);
+                attributes.put("comparisonRewriteFallback",
+                        unconfirmedSubstitution ? "unconfirmed_name_substitution" : "missing_operand");
+            }
+        }
+
+        String firstOperand = operands.get(0);
+        String target = result.getTargetObject();
+        if (target == null || target.isBlank() || !targetMatchesAnyOperand(target, operands)) {
+            result.setTargetObject(firstOperand);
+        }
+        result.setAttributes(attributes);
+        return result;
+    }
+
+    private static List<String> originalComparisonOperands(String query, List<String> history) {
+        List<String> current = comparisonOperandsFrom(query);
+        if (current.size() >= 2 || !needsHistoryComparisonOperands(query) || hasExplicitTopicShift(query)) {
+            return current;
+        }
+        if (history == null || history.isEmpty()) {
+            return current;
+        }
+        for (int i = history.size() - 1; i >= 0; i--) {
+            String userText = userHistoryText(history.get(i));
+            if (userText == null || userText.isBlank()) {
+                continue;
+            }
+            List<String> carried = comparisonOperandsFrom(userText);
+            if (carried.size() >= 2) {
+                return carried;
+            }
+        }
+        return current;
+    }
+
+    private static List<String> comparisonOperandsFrom(String text) {
+        if (text == null || text.isBlank()) {
+            return List.of();
+        }
+        try {
+            QueryIntentSignals.IntentSignalResult intent = QueryIntentSignals.analyze(text);
+            if (intent == null || !intent.comparisonDetected() || intent.hypotheticalOrQuoted() || intent.hasSpecialInput()) {
+                return List.of();
+            }
+            LinkedHashSet<String> operands = new LinkedHashSet<>();
+            for (String operand : intent.comparisonOperands()) {
+                if (operand != null && !operand.isBlank()) {
+                    operands.add(operand.strip());
+                }
+            }
+            return operands.size() < 2 ? List.of() : List.copyOf(operands);
+        } catch (RuntimeException failure) {
+            traceSuppressed("comparisonOperands.extract", failure);
+            return List.of();
+        }
+    }
+
+    private static boolean needsHistoryComparisonOperands(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        QueryIntentSignals.IntentSignalResult intent = analyzeIntentSignals(query);
+        if (intent != null && intent.hasCoreference()) {
+            return true;
+        }
+        String lower = query.toLowerCase(Locale.ROOT);
+        return lower.contains("둘 중") || lower.contains("둘중")
+                || lower.contains("두 개 중") || lower.contains("두개 중")
+                || lower.contains("양쪽") || lower.contains("전자") || lower.contains("후자")
+                || lower.contains("그 둘") || lower.contains("이 둘")
+                || lower.contains("the former") || lower.contains("the latter")
+                || lower.contains("both of them") || lower.contains("those two");
+    }
+
+    private static boolean hasExplicitTopicShift(String query) {
+        if (query == null) {
+            return false;
+        }
+        String lower = query.toLowerCase(Locale.ROOT);
+        return lower.contains("다른 주제") || lower.contains("새로운 주제")
+                || lower.contains("주제 바꿔") || lower.contains("주제를 바꿔")
+                || lower.contains("different topic") || lower.contains("change the subject");
+    }
+
+    private static String userHistoryText(String line) {
+        if (line == null) {
+            return null;
+        }
+        String text = line.strip();
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("assistant:") || lower.startsWith("어시스턴트:")) {
+            return null;
+        }
+        if (lower.startsWith("user:")) {
+            return text.substring(text.indexOf(':') + 1).strip();
+        }
+        if (text.startsWith("사용자:")) {
+            return text.substring(text.indexOf(':') + 1).strip();
+        }
+        return lower.startsWith("assistant") ? null : text;
+    }
+
+    private static String operandPreservingQuery(String query, List<String> history, List<String> operands) {
+        String base = query == null ? "" : query.strip();
+        String restored = base;
+        if (!hasExplicitTopicShift(base)) {
+            String carriedTopic = com.example.lms.service.FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                    base, null, history, null);
+            if (carriedTopic != null && !carriedTopic.isBlank()) {
+                restored = com.example.lms.service.FollowUpTopicCarryoverHelper.anchorFollowUpQuery(base, carriedTopic);
+            }
+        }
+        if (restored == null || restored.isBlank()) {
+            restored = String.join(" ", operands);
+        }
+        List<String> missing = new ArrayList<>();
+        for (String operand : operands) {
+            if (!containsOperandMention(restored, operand)) {
+                missing.add(operand);
+            }
+        }
+        if (!missing.isEmpty()) {
+            restored = String.join(" ", missing) + " " + restored;
+        }
+        return restored.strip();
+    }
+
+    private static boolean containsOperandMention(String text, String operand) {
+        return containsExactName(text, operand) || approvedExistingAliasPresent(text, operand);
+    }
+
+    private static boolean approvedExistingAliasPresent(String text, String operand) {
+        if (operand == null) {
+            return false;
+        }
+        String compact = operand.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        return "마키바".equals(compact) && containsExactName(text, "마비카");
+    }
+
+    private static boolean containsExactName(String text, String name) {
+        String normalizedText = normalizeForOperandMatch(text);
+        String normalizedName = normalizeForOperandMatch(name);
+        if (normalizedText.isBlank() || normalizedName.isBlank()) {
+            return false;
+        }
+        String mention = "(?iu)(?<![\\p{L}\\p{N}_])" + java.util.regex.Pattern.quote(normalizedName)
+                + "(?=(?:으로|에서|에게|부터|까지|보다|처럼|이라도|이랑|랑|은|는|이|가|을|를|의|에|도|와|과|로|만)?"
+                + "(?![\\p{L}\\p{N}_]))";
+        return java.util.regex.Pattern.compile(mention).matcher(normalizedText).find();
+    }
+
+    private static String normalizeForOperandMatch(String text) {
+        return text == null ? "" : text.strip().replaceAll("\\h+", " ");
+    }
+
+    private static boolean introducesUnconfirmedOperandAlias(String rewritten, String originalQuery, List<String> operands) {
+        if (rewritten == null || rewritten.isBlank()) {
+            return false;
+        }
+        String original = originalQuery == null ? "" : originalQuery;
+        for (String operand : operands) {
+            String normalizedOperand = normalizeForOperandMatch(operand);
+            if (normalizedOperand.isBlank()) {
+                continue;
+            }
+            String quoted = java.util.regex.Pattern.quote(normalizedOperand);
+            String parenthetical = "(?iu)" + quoted + "\\s*[（(][^)）]{1,80}[)）]";
+            String substitution = "(?iu)" + quoted
+                    + "\\s*(?:라고\\s+하셨지만|대신|instead\\s+of|rather\\s+than)";
+            if ((java.util.regex.Pattern.compile(parenthetical).matcher(rewritten).find()
+                    && !java.util.regex.Pattern.compile(parenthetical).matcher(original).find())
+                    || java.util.regex.Pattern.compile(substitution).matcher(rewritten).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean targetMatchesAnyOperand(String target, List<String> operands) {
+        String compactTarget = compactOperandKey(target);
+        if (compactTarget.isEmpty()) {
+            return false;
+        }
+        for (String operand : operands) {
+            String compactOperand = compactOperandKey(operand);
+            if (!compactOperand.isEmpty() && compactTarget.contains(compactOperand)) {
+                return true;
+            }
+            if ("마키바".equals(compactOperand) && compactTarget.contains("마비카")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String compactOperandKey(String text) {
+        return text == null ? "" : text.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
     }
 
     private void traceQueryRewriteFallback(String query, String reason) {

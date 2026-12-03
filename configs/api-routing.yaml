@@ -18,6 +18,30 @@ policy:
     caller_timeout_releases_capacity: false
     primary_timeout_division_for_fallback: false
 
+# The task planner reads this catalog. Product runtime and provider credentials are separate.
+complimentary_openai:
+  checked_on: "2026-12-02"
+  quota_reference: build
+  internal_target_percent: 80
+  daily_group_tokens: {light: 2500000, high: 250000}
+  candidates:
+    gpt-5.6-luna: {group: light, context: 1050000, max_output: 128000, status: documented}
+    gpt-5.6-terra: {group: light, context: 1050000, max_output: 128000, status: documented}
+    gpt-5.4-mini-2026-03-17: {group: light, context: 400000, max_output: 128000, status: documented}
+    gpt-6.1-sol: {group: high, context: 1050000, max_output: 128000, status: documented}
+    gpt-6-astra: {group: high, context: 1050000, max_output: 128000, status: documented}
+  task_order:
+    classification: [gpt-5.6-luna, gpt-5.4-mini-2026-03-17]
+    query-expansion: [gpt-5.6-luna, gpt-5.4-mini-2026-03-17]
+    duplicate-detection: [gpt-5.6-luna, gpt-5.4-mini-2026-03-17]
+    evidence-compression: [gpt-5.6-terra]
+    relation-extraction: [gpt-5.6-terra]
+    document-analysis: [gpt-5.6-terra]
+    task-drafting: [gpt-5.6-terra]
+    public-code-analysis: [gpt-6.1-sol]
+    independent-review: [gpt-6.1-sol]
+    complex-conflict-review: [gpt-6-astra]
+
 # P1 chat provider failover chain (2026-10-13): config-driven order + per-class policy.
 # Executed by FallbackAwareChatModel via ApiRoutingPolicySnapshot.chatFallbackProviderOrder.
 # Runtime reads the classpath copy (main/resources/configs/api-routing.yaml) — keep in sync.

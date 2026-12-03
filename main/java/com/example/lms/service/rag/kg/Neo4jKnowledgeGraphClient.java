@@ -54,8 +54,8 @@ public class Neo4jKnowledgeGraphClient {
             CALL {
                 MATCH (recent:KgChunkNode {scopeKey: $scopeKey})
                 WITH recent ORDER BY toInteger(split(recent.sourceId, ':')[1]) DESC LIMIT 4
-                RETURN recent AS selected
-                UNION
+                RETURN recent AS selected, 2 AS priority
+                UNION ALL
                 MATCH (c:KgChunkNode {scopeKey: $scopeKey})-[:CONTAINS_ENTITY]->
                       (e:KgEntity {scopeKey: $scopeKey})
                 WHERE $query CONTAINS toLower(e.name)
@@ -64,13 +64,15 @@ public class Neo4jKnowledgeGraphClient {
                       (neighbor:KgEntity {scopeKey: $scopeKey})<-[:CONTAINS_ENTITY]-
                       (related:KgChunkNode {scopeKey: $scopeKey})
                 WITH c, related LIMIT 32
-                WITH collect(DISTINCT c) + collect(DISTINCT related) AS matches
-                UNWIND matches AS selected
-                RETURN selected
+                WITH collect(DISTINCT c) AS direct, collect(DISTINCT related) AS relatedChunks
+                UNWIND direct + relatedChunks AS selected
+                RETURN selected, CASE WHEN selected IN direct THEN 0 ELSE 1 END AS priority
             }
-            WITH collect(DISTINCT selected) AS candidates
-            UNWIND candidates AS candidate
-            RETURN DISTINCT candidate.sourceId AS sourceId, candidate.sourceRevision AS sourceRevision
+            WITH selected, priority ORDER BY priority, selected.chunkId
+            WITH selected.sourceId AS sourceId, selected.sourceRevision AS sourceRevision,
+                 head(collect({chunkId:selected.chunkId, priority:priority})) AS best
+            RETURN sourceId, sourceRevision, best.chunkId AS chunkId
+            ORDER BY best.priority, sourceRevision DESC, sourceId
             LIMIT $limit
             """;
 
@@ -83,7 +85,8 @@ public class Neo4jKnowledgeGraphClient {
                     "scopeKey", scope.indexNamespace(), "query", query.toLowerCase(Locale.ROOT),
                     "limit", Math.max(1, Math.min(limit, 20)))).list(row ->
                     new com.example.lms.service.rag.graph.KgChunk.SourceRef(
-                            row.get("sourceId").asString(""), row.get("sourceRevision").asLong(0))));
+                            row.get("sourceId").asString(""), row.get("sourceRevision").asLong(0),
+                            row.get("chunkId").asString(""))));
         } catch (Exception unavailable) {
             TraceStore.put("retrieval.kg.private.neo4jStatus", "unavailable");
             return List.of();
@@ -146,11 +149,11 @@ public class Neo4jKnowledgeGraphClient {
                 MATCH (c:KgChunkNode {scopeKey:$scopeKey})-[:CONTAINS_ENTITY]->(target)
                 RETURN c ORDER BY c.sourceRevision DESC, c.sourceId LIMIT $limit
             }
-            WITH c, score, hops, path, pathSources ORDER BY score DESC, hops, c.sourceId
+            WITH c, score, hops, path, pathSources ORDER BY score DESC, hops, c.sourceId, c.chunkId
             WITH c.sourceId AS sourceId, c.sourceRevision AS sourceRevision,
-                 head(collect({score:score,hops:hops,path:path,pathSources:pathSources})) AS best
+                 head(collect({score:score,hops:hops,path:path,pathSources:pathSources,chunkId:c.chunkId})) AS best
             RETURN sourceId, sourceRevision, best.score AS score, best.hops AS hops,
-                   best.path AS path, best.pathSources AS pathSources
+                   best.path AS path, best.pathSources AS pathSources, best.chunkId AS chunkId
             ORDER BY score DESC, hops, sourceId LIMIT $limit
             """;
 
@@ -162,13 +165,27 @@ public class Neo4jKnowledgeGraphClient {
 
     public List<GraphHit> lookupSeededSources(com.example.lms.service.rag.graph.GeneralGraphScope scope,
             String query, List<SeedSource> seeds, SeededGraphProperties settings, long remainingMillis) {
-        if (scope == null || !scope.memoryEnabled() || disabledReason() != null || settings == null) return List.of();
+        return lookupSeededSources(scope, query, seeds, settings, remainingMillis, hits -> {});
+    }
+
+    public List<GraphHit> lookupSeededSources(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            String query, List<SeedSource> seeds, SeededGraphProperties settings, long remainingMillis,
+            java.util.function.Consumer<List<GraphHit>> completedFirstHop) {
+        if (scope == null || !scope.memoryEnabled() || settings == null) {
+            TraceStore.put("retrieval.kg.seeded.status", "skipped_by_policy");
+            return List.of();
+        }
+        if (disabledReason() != null) {
+            TraceStore.put("retrieval.kg.seeded.status", "unavailable");
+            return List.of();
+        }
         TraceStore.put("retrieval.kg.seeded.status", "empty");
         if (remainingMillis <= 0) {
             TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted"); return List.of();
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(remainingMillis,Math.max(1,properties.getTimeoutMs())));
         var entities = new LinkedHashMap<String, Double>();
+        List<GraphHit> firstHop = List.of();
         try (Session session = openSession()) {
             var parameters = new LinkedHashMap<String,Object>();
             parameters.put("scopeKey", scope.indexNamespace());
@@ -202,22 +219,34 @@ public class Neo4jKnowledgeGraphClient {
             parameters.put("degree",settings.getMaxDegree()); parameters.put("paths",settings.getPathLimit());
             parameters.put("limit",settings.getResultLimit()); parameters.put("decay",settings.getHopDecay());
             parameters.put("maxHops",1);
-            List<GraphHit> hits = readHops(session, parameters, deadline);
-            if (settings.getMaxHops() == 2 && (hits.size() < settings.getMinOneHopResults()
+            firstHop = readHops(session, parameters, deadline);
+            List<GraphHit> hits = firstHop;
+            if (settings.getMaxHops() == 2 && (firstHop.size() < settings.getMinOneHopResults()
                     || (query != null && query.toLowerCase(Locale.ROOT).matches(".*(관계|연결|의존|사이|relationship|related|connect|between|depend).*")))) {
-                parameters.put("maxHops",2); hits = readHops(session, parameters, deadline);
+                if (!firstHop.isEmpty()) completedFirstHop.accept(List.copyOf(firstHop));
+                parameters.put("maxHops", 2);
+                var expanded = readHops(session, parameters, deadline);
+                if (!expanded.isEmpty()) hits = expanded;
+                TraceStore.put("retrieval.kg.seeded.twoHopStatus", expanded.isEmpty() ? "empty" : "success");
+            } else {
+                TraceStore.put("retrieval.kg.seeded.twoHopStatus", "skipped_by_policy");
             }
             TraceStore.put("retrieval.kg.seeded.status",hits.isEmpty()?"empty":"success");
             TraceStore.put("retrieval.kg.seeded.returnedCount",hits.size());
             return hits;
         } catch (CancellationException cancelled) { throw cancelled; }
         catch (java.util.concurrent.TimeoutException exhausted) {
-            TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted"); return List.of();
+            return preserveFirstHop(firstHop, "deadline_exhausted");
         } catch (Exception unavailable) {
-            TraceStore.put("retrieval.kg.seeded.status","unavailable");
             TraceStore.put("retrieval.kg.seeded.failureClass",failureClass(unavailable));
-            return List.of();
+            return preserveFirstHop(firstHop, "unavailable");
         }
+    }
+
+    private static List<GraphHit> preserveFirstHop(List<GraphHit> firstHop, String failure) {
+        TraceStore.put("retrieval.kg.seeded.status", firstHop.isEmpty() ? failure : "partial_" + failure);
+        TraceStore.put("retrieval.kg.seeded.returnedCount", firstHop.size());
+        return firstHop;
     }
 
     /** Explicit read transaction: no managed retries may extend this optional stage's deadline. */
@@ -237,7 +266,8 @@ public class Neo4jKnowledgeGraphClient {
                     v.get("sourceId").asString(""), v.get("revision").asLong(0)));
             String path = String.join("; ",row.get("path").asList(v -> v.asString(""))).replaceAll("[\\r\\n\\p{Cntrl}]"," ");
             return new GraphHit(new com.example.lms.service.rag.graph.KgChunk.SourceRef(row.get("sourceId").asString(""),
-                    row.get("sourceRevision").asLong(0)),row.get("score").asDouble(0),row.get("hops").asInt(1),
+                    row.get("sourceRevision").asLong(0), row.get("chunkId").asString("")),
+                    row.get("score").asDouble(0),row.get("hops").asInt(1),
                     path.substring(0,Math.min(path.length(),400)),refs);
         }));
     }

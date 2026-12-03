@@ -28,6 +28,38 @@ def run_id(name):
 
 
 class FleetProgressTests(unittest.TestCase):
+    def test_host_admission_zero_runs_sol_without_registering_or_moving_existing_id(self):
+        import sol62_fallback_executor as sol
+
+        rid = run_id("existing")
+        self.write_plan(task("existing", existing_run_id=rid), task("fresh", priority=0))
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"), "--auto-sol-fallback", "--max-sol-fallback", "1",
+        ])
+        args._devin_capacity_fn = lambda: {"effectiveModelCap": 20, "reason": "configured_ceiling"}
+        args._host_resources_fn = lambda: {"cpuPercent": 88.0, "freeRamGB": 24.0}
+        args._cpu_percent_fn = lambda: 20.0
+        args._active_codex_fn = lambda: 0
+        args._free_ram_fn = lambda: 24.0
+        with patch.object(sol, "run_sol62_fallback_job", return_value={"stage": "PASS"}) as run:
+            state = progress.tick(self.manifest, args, fleet)
+        self.assertEqual(state["hostBudget"]["effectiveSlots"], 0)
+        self.assertEqual(state["devinRecoveryState"]["effectiveModelCap"], 20)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(state["jobs"]["existing"]["run_id"], rid)
+        self.assertEqual(state["jobs"]["existing"]["stage"], "ACTIVE")
+        self.assertEqual(state["jobs"]["fresh"]["stage"], "PASS")
+        run.assert_called_once()
+
+        args._host_resources_fn = lambda: {"cpuPercent": 20.0, "freeRamGB": 24.0}
+        with patch.object(sol, "run_sol62_fallback_job") as recovered:
+            after = progress.tick(self.manifest, args, fleet)
+        recovered.assert_not_called()
+        self.assertEqual(after["jobs"]["fresh"]["stage"], "PASS")
+        self.assertEqual(after["jobs"]["existing"]["run_id"], rid)
+        self.assertEqual(self.dispatched, [])
+
     def test_verified_finding_materializes_one_scoped_followup_across_restart(self):
         self.write_plan(task("first"), task("successor", on_finding={"from": "first", "code": "missing-proof"}))
         code, waiting = self.advance()
@@ -61,14 +93,15 @@ class FleetProgressTests(unittest.TestCase):
                                             on_finding={"from": "first", "code": "missing-proof"}))
         self.assertEqual(self.advance()[0], 2)
 
-    def test_finding_followup_skips_if_another_dependency_fails(self):
+    def test_finding_followup_holds_when_another_required_dependency_fails(self):
         self.write_plan(task("first"), task("required"), task("successor", after=["required"],
                         on_finding={"from": "first", "code": "missing-proof"}))
         self.advance()
         self.complete("required", accepted=False, state="FAILED")
         _, report = self.advance()
         self.assertEqual(report["jobs"]["first"]["stage"], "ACTIVE")
-        self.assertEqual(report["jobs"]["successor"]["stage"], "SKIPPED")
+        self.assertEqual(report["jobs"]["successor"]["stage"], "DEPENDENCY_HOLD")
+        self.assertEqual(report["jobs"]["successor"]["dependencyHolds"], ["required"])
         self.assertNotIn("successor", self.dispatched)
 
     def test_campaign_launch_stops_at_the_actual_process_boundary(self):
@@ -129,6 +162,8 @@ class FleetProgressTests(unittest.TestCase):
 
         args = fleet.build_parser().parse_args(["advance", "--plan", str(self.plan), "--manifest",
             str(self.manifest), "--take-handoff", "--handoff-ref", self.instruction])
+        args._devin_capacity_fn = lambda: {"effectiveModelCap": 2, "reason": "fixture"}
+        args._host_resources_fn = lambda: {"cpuPercent": 20.0, "freeRamGB": 24.0}
         with patch.object(fleet, "_claim_and_delegate", side_effect=pause_after_first):
             code, result = progress.advance(args, fleet)
         self.assertEqual((code, result["status"], self.dispatched), (0, "HOLD", ["first"]))
@@ -477,6 +512,14 @@ def load_rec(rid):
                 "allowed_paths": ["scripts/edit.py"], "registrationBinding": binding}
         self.assertEqual(progress.lookup_registrations({"edit": spec}, bridge), {"edit": rid})
         self.assertEqual(progress.lookup_registrations({"edit": {**spec, "registrationBinding": {}}}, bridge), {})
+        native_spec = {**spec, "requireNativeDevin": True, "model": "swe-2-1-max"}
+        self.assertEqual(progress.lookup_registrations({"edit": native_spec}, bridge), {})
+        bridge.write_text(bridge.read_text(encoding="utf-8").replace(
+            "'access': 'edit'", "'requireNativeDevin': True, 'access': 'edit'"), encoding="utf-8")
+        self.assertEqual(progress.lookup_registrations({"edit": native_spec}, bridge), {})
+        bridge.write_text(bridge.read_text(encoding="utf-8").replace(
+            "'access': 'edit'", "'requestedModel': 'swe-2-1-max', 'access': 'edit'"), encoding="utf-8")
+        self.assertEqual(progress.lookup_registrations({"edit": native_spec}, bridge), {"edit": rid})
 
     def test_unconfirmed_registration_reaches_hold_without_duplicate(self):
         self.write_plan(task("first"), task("next", after=["first"]))
@@ -841,7 +884,7 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.assertEqual(result[1]["reason"], "use-advance-for-progress-plan")
         self.assertEqual(self.dispatched, [])
 
-    def test_confirmed_failure_activates_only_the_preapproved_repair(self):
+    def test_confirmed_failure_starts_repair_but_requires_original_acceptance_for_dependents(self):
         self.write_plan(task("validate"), task("repair", on_failure=["validate"]),
                         task("success", after=["validate"]))
         self.advance()
@@ -851,7 +894,10 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.complete("repair")
         result = self.advance()[1]
         self.assertEqual((result["status"], result["jobs"]["success"]["stage"]),
-                         ("READY_FOR_REVIEW", "SKIPPED"))
+                         ("HOLD", "DEPENDENCY_HOLD"))
+        self.assertEqual(result["jobs"]["success"]["dependencyHolds"], ["validate"])
+        self.assertEqual(result["jobs"]["repair"]["stage"], "PASS")
+        self.assertEqual(result["jobs"]["validate"]["stage"], "FAIL")
 
     def test_rate_limit_and_unaccepted_done_cannot_launch_dependents(self):
         self.write_plan(task("limited"), task("unaccepted"), task("repair", on_failure=["limited"]),
@@ -966,15 +1012,24 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         runtime = "main/resources/static/test-sample.js"
         self.write_plan(task("edit", access="edit", allowed_paths=[runtime], allow_protected=True),
                         task("next", after=["edit"]))
-        self.assertEqual(self.advance()[0], 0)
+        grant = {"generation": 1, "acquiredAt": "2026-12-02T12:00:00+00:00"}
+        with patch.object(fleet, "_claim_and_delegate",
+                          return_value={"run_id": run_id("edit"), "state": "PENDING", "claim": grant}):
+            self.assertEqual(self.advance()[0], 0)
         self.complete("edit")
-        self.receipts[run_id("edit")]["result_json"].update(status="PASS", changedFiles=[runtime])
+        digest = "b" * 64
+        self.receipts[run_id("edit")]["result_json"].update(
+            status="PASS", changedFiles=[{"path": runtime, "sha256": digest}])
         operations = []
 
         def coordinator(argv, timeout=180):
             action = argv[3]
             operations.append(action)
             if action == "enqueue-verify":
+                self.assertIn("--run-id", argv)
+                self.assertIn("--expected-postimages", argv)
+                self.assertEqual(argv[argv.index("--run-id") + 1], run_id("edit"))
+                self.assertEqual(json.loads(argv[argv.index("--expected-postimages") + 1]), {runtime: digest})
                 return {"status": "enqueued", "ticket": {"id": "ticket-1"}}
             state = json.loads(self.manifest.read_text(encoding="utf-8"))
             self.assertEqual(state["jobs"]["edit"]["verifyTicketId"], "ticket-1")
@@ -1084,6 +1139,49 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.assertTrue(out["finalization"]["ok"])
         sup_doc = json.loads((mf.with_name(mf.name + ".supervisor") / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(sup_doc["cycle"], 6)
+
+    def test_finalize_preserves_manifest_advanced_during_review(self):
+        import devin_fleet_supervisor_helper as sup
+
+        path = self.root / "competing.fleet-progress.json"
+        old = {"schema": progress.SCHEMA, "jobs": {"job": {"run_id": "before"}}}
+        new = {"schema": progress.SCHEMA, "jobs": {"job": {"run_id": "new-tick-run"}}}
+        path.write_text(json.dumps(old), encoding="utf-8")
+
+        summarize = sup.summarize_progress_jobs
+
+        def complete_review(jobs):
+            path.write_text(json.dumps(new), encoding="utf-8")
+            return summarize(jobs)
+
+        with patch.object(sup, "summarize_progress_jobs", side_effect=complete_review):
+            code, result = sup.finalize_progress_manifest(path)
+
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), new)
+        self.assertEqual((code, result["reason"]), (1, "manifest-changed"))
+        nonfile = self.root / "directory.fleet-progress.json"
+        nonfile.mkdir()
+        self.assertEqual(sup.finalize_progress_manifest(nonfile),
+                         (1, {"ok": False, "reason": "manifest_not_found"}))
+
+    def test_finalize_busy_manifest_does_not_verify_runtime_tickets(self):
+        from unittest.mock import Mock
+        import devin_fleet_supervisor_helper as sup
+
+        path = self.root / "held.fleet-progress.json"
+        manifest = {"schema": progress.SCHEMA, "solReview": {"stage": "PASS"},
+                    "jobs": {"job": {"stage": "PASS", "state": "DONE", "run_id": "r1",
+                                     "access": "edit", "released": True, "verifyTicketId": "ticket-1"}}}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        verifier = Mock()
+        store = sup.coord.Store(path.with_name(path.name + ".lock"))
+
+        with store.mutex():
+            code, result = sup.finalize_progress_manifest(path, verify_chat=True, orch_mod=verifier)
+
+        self.assertEqual((code, result["reason"]), (1, "manifest-finalize-busy"))
+        verifier.run_verify_cycle.assert_not_called()
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), manifest)
 
     def test_d1_through_d5_handoff_and_finalize_guards(self):
         from unittest import mock

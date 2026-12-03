@@ -254,53 +254,166 @@ def _check_livestate_receipt(now_epoch):
     return _fresh_file_receipt(base / "live-state" / "LIVE_STATE.md", LIVESTATE_RECEIPT_MAX_AGE_SEC, now_epoch, "livestate-receipt")
 
 
-def _pid_alive_fast(pid):
+def _pid_alive_fast(pid, *, expected_start_ticks=None):
+    if type(pid) not in (int, str):
+        return False
     try:
         pid = int(pid)
-    except (TypeError, ValueError):
+    except ValueError:
         return False
-    if pid <= 0:
+    if not 0 < pid <= 0xFFFFFFFF:
         return False
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(0x1000, False, pid)
-            if handle:
-                kernel32.CloseHandle(handle)
-                return True
-        except Exception:
+    if expected_start_ticks is not None:
+        if type(expected_start_ticks) not in (int, str):
             return False
-        return False
+        try:
+            expected = int(expected_start_ticks)
+        except ValueError:
+            return False
+        return _pid_start_ticks_fast(pid) == expected
+    if os.name == "nt":
+        alive, _ = _observe_windows_pid(pid, read_creation=False)
+        return alive
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
         return False
 
 
-def _check_devin_sub_receipt():
-    if recovery_catalog is not None and hasattr(recovery_catalog, "devin_sub_root"):
+def _default_tools_root():
+    override = os.environ.get("AWX_TOOLS_ROOT", "").strip()
+    return Path(override) if override else Path.home() / "grokbot-tools"
+
+
+WIN32_EPOCH_OFFSET_TICKS = 116444736000000000
+
+
+def _parse_receipt_epoch(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith(" KST"):
+        text = text[:-4].strip() + "+09:00"
+    return _parse_time(text)
+
+
+def _observe_windows_pid(pid, *, read_creation):
+    """Read liveness and optional FILETIME creation ticks on the same process handle."""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        synchronize = 0x00100000
+        query_limited_information = 0x1000
+        access = synchronize | query_limited_information if read_creation else synchronize
+        handle = kernel32.OpenProcess(access, False, pid)
+        if not handle:
+            return False, None
         try:
-            runtime_path = recovery_catalog.devin_sub_root() / "tick-runtime.json"
-        except Exception:
-            runtime_path = Path(os.environ.get("DEVIN_SUB_ROOT", "")) / "tick-runtime.json"
-    else:
-        runtime_path = Path(os.environ.get("DEVIN_SUB_ROOT", "")) / "tick-runtime.json"
-    payload = _read_json(runtime_path)
+            creation = None
+            if read_creation:
+                kernel32.GetProcessTimes.restype = ctypes.c_int
+                kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] * 5
+                times = (ctypes.c_uint64 * 4)()
+                ok = kernel32.GetProcessTimes(
+                    handle, ctypes.byref(times), ctypes.byref(times, 8),
+                    ctypes.byref(times, 16), ctypes.byref(times, 24),
+                )
+                if ok and times[0] > WIN32_EPOCH_OFFSET_TICKS:
+                    creation = times[0]
+            if kernel32.WaitForSingleObject(handle, 0) != 0x00000102:  # WAIT_TIMEOUT
+                return False, None
+            return True, creation
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False, None
+
+
+def _pid_start_ticks_fast(pid):
+    if os.name != "nt":
+        return None
+    _, creation = _observe_windows_pid(pid, read_creation=True)
+    return creation
+
+
+def _pid_create_epoch_fast(pid):
+    ticks = _pid_start_ticks_fast(pid)
+    return None if ticks is None else (ticks - WIN32_EPOCH_OFFSET_TICKS) / 10_000_000.0
+
+
+def _check_devin_sub_receipt():
+    env_sub = os.environ.get("DEVIN_SUB_ROOT", "").strip()
+    sub_root = Path(env_sub) if env_sub else _default_tools_root() / "devin-sub"
+    payload = _read_json(sub_root / "tick-runtime.json")
     if payload is None:
         return {"status": "down", "probe": "receipt", "detail": "tick-runtime-missing"}
-    try:
-        pid = int(payload.get("pid"))
-    except (TypeError, ValueError):
+    pid = payload.get("pid")
+    if type(pid) is str:
+        try:
+            pid = int(pid)
+        except ValueError:
+            pid = None
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
         return {"status": "down", "probe": "receipt", "detail": "tick-runtime-pid-invalid"}
     alive = _pid_alive_fast(pid)
+    if alive:
+        exp_ticks = payload.get("pidStart")
+        if exp_ticks is None:
+            exp_ticks = payload.get("startTicks")
+        started_epoch = _parse_receipt_epoch(payload.get("startedAt"))
+        if os.name == "nt" and exp_ticks is None and started_epoch is None:
+            return {
+                "status": "down",
+                "probe": "receipt",
+                "detail": "tickRuntimePid=%d;alive=false;startIdentityMissing=true" % pid,
+            }
+        if exp_ticks is not None and not _pid_alive_fast(pid, expected_start_ticks=exp_ticks):
+            return {
+                "status": "down",
+                "probe": "receipt",
+                "detail": "tickRuntimePid=%d;alive=false;pidReused=true" % pid,
+            }
+        if exp_ticks is None and started_epoch is not None and os.name == "nt":
+            create_epoch = _pid_create_epoch_fast(pid)
+            # The legacy writer truncates startedAt to whole seconds.
+            if create_epoch is None or create_epoch >= started_epoch + 1:
+                return {
+                    "status": "down",
+                    "probe": "receipt",
+                    "detail": "tickRuntimePid=%d;alive=false;pidReused=%s" % (pid, "true" if create_epoch is not None else "unverified"),
+                }
     return {
         "status": "healthy" if alive else "down",
         "probe": "receipt",
         "detail": "tickRuntimePid=%d;alive=%s" % (pid, str(alive).lower()),
     }
+
+
+def _check_devin_dispatcher_receipt(latest, latest_age, now_epoch, sub):
+    disp_dir = _default_tools_root() / "devin-dispatch"
+    cfg_ok = (disp_dir / "dispatch.config.json").is_file() and (disp_dir / "devin_dispatch.ps1").is_file()
+    if cfg_ok and sub["status"] == "healthy":
+        return {
+            "status": "healthy",
+            "probe": "receipt",
+            "detail": "dispatcherConfig=ok;%s" % sub["detail"],
+        }
+    if cfg_ok:
+        # The scheduled watch publishes a completed sweep independently of the ticker.
+        watch_path = disp_dir / "last-watch.json"
+        watch = _fresh_file_receipt(watch_path, LATEST_RECEIPT_MAX_AGE_SEC, now_epoch, "dispatcher-watch")
+        if watch["status"] == "healthy" and isinstance((_read_json(watch_path) or {}).get("actions"), list):
+            return watch
+    return _check_latest_receipt("devin-dispatcher", latest, latest_age)
 
 
 def _check_latest_receipt(service, latest, latest_age):
@@ -327,6 +440,9 @@ def _evaluate_services(root, specs, timeout_sec, now_epoch):
     latest_path = Path(root) / "var" / "post-boot-recovery" / "latest.json"
     latest = _read_json(latest_path)
     latest_age = _receipt_age_seconds(latest or {}, latest_path, now_epoch) if latest is not None else None
+    ticker = None
+    if any(spec.kind == "devin-sub-ticker" or spec.name == "devin-dispatcher" for spec in specs):
+        ticker = _check_devin_sub_receipt()
 
     rows = []
     for spec in specs:
@@ -348,7 +464,9 @@ def _evaluate_services(root, specs, timeout_sec, now_epoch):
         elif spec.name == "livestate":
             row = _check_livestate_receipt(now_epoch)
         elif spec.kind == "devin-sub-ticker":
-            row = _check_devin_sub_receipt()
+            row = dict(ticker)
+        elif spec.name == "devin-dispatcher":
+            row = _check_devin_dispatcher_receipt(latest, latest_age, now_epoch, ticker)
         else:
             row = _check_latest_receipt(spec.name, latest, latest_age)
         tier_name = getattr(spec, "tier", "")

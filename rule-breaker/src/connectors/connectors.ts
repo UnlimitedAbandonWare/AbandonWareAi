@@ -2,6 +2,7 @@ import { AgentConnector } from './connector.types';
 import { antigravityConnector } from './antigravity.connector';
 import { codexConnector } from './codex.connector';
 import { dotConnector } from './dot.connector';
+import { hermesConnector } from './hermes.connector';
 const base = (name: AgentConnector['name'], instructionFile: string): AgentConnector => ({
   name,
   describeInbound: () => ({ http: `POST http://127.0.0.1:18290/connectors/${name}/runs?wait=true {"goal":"...","workdir":"...","testCommand":"...","mode":"dry|live"}`, cli: `node C:\\AbandonWare\\rule-breaker\\dist\\cli\\rb.js run --source ${name} --goal "..."`, instructionFile }),
@@ -15,4 +16,5 @@ export const CONNECTORS: AgentConnector[] = [
   codexConnector,
   antigravityConnector,
   dotConnector,
+  hermesConnector,
 ];

@@ -59,7 +59,9 @@ export class CodexOAuthProvider {
   /** Precheck: codex must be logged in via ChatGPT OAuth. Never reads auth.json — asks the CLI only. */
   private loginIsChatGpt(): boolean {
     try {
-      const r = (this.deps.spawnSyncFn || spawnSync)(this.cfg.cfg.codex.bin, ['login', 'status'], { encoding: 'utf8', timeout: 15_000 });
+      const r = (this.deps.spawnSyncFn || spawnSync)(this.cfg.cfg.codex.bin, ['login', 'status'], {
+        encoding: 'utf8', timeout: 15_000, shell: process.platform === 'win32', windowsHide: true,
+      });
       return /chatgpt/i.test(`${r.stdout || ''}\n${r.stderr || ''}`);
     } catch { return false; }
   }

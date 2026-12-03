@@ -11,6 +11,7 @@ import com.example.lms.infra.resilience.NightmareKeys;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.WebProviderTraceReasons;
 import com.example.lms.search.policy.AdaptiveSearchQueryVariants;
+import com.example.lms.search.provider.ReleaseFeaturePassage;
 import com.example.lms.trace.LogCorrelation;
 import com.example.lms.trace.SafeRedactor;
 import jakarta.annotation.PostConstruct;
@@ -771,7 +772,8 @@ public class BraveSearchService implements WebSearchProvider {
      * inside this service and should not be forwarded into LLM prompt context.
      */
     @Override
-    @Cacheable(value = "webSearchCache", key = "#query + '-' + #topK", sync = true)
+    @Cacheable(value = "webSearchCache",
+            key = "T(com.example.lms.service.web.BraveSearchService).searchCacheKey(#query, #topK)", sync = true)
     public List<String> search(String query, int topK) {
         enterCacheableSection();
         try {
@@ -812,7 +814,8 @@ public class BraveSearchService implements WebSearchProvider {
 
             // Also probe the sanitized variant (cache keys are caller-provided).
             String safeQuery = sanitizeQuery(query);
-            if ((hit == null || hit.isEmpty()) && safeQuery != null && !safeQuery.isBlank() && !safeQuery.equals(query)) {
+            if ((hit == null || hit.isEmpty()) && safeQuery != null && !safeQuery.isBlank() && !safeQuery.equals(query)
+                    && freshnessWindow(query).equals(freshnessWindow(safeQuery))) {
                 hit = getCached(cache, safeQuery, topK);
                 if ((hit == null || hit.isEmpty()) && k2 != topK) {
                     hit = getCached(cache, safeQuery, k2);
@@ -852,7 +855,7 @@ public class BraveSearchService implements WebSearchProvider {
 
     private static List<String> getCached(Cache cache, String query, int topK) {
         try {
-            String key = query + "-" + topK;
+            String key = searchCacheKey(query, topK);
             Cache.ValueWrapper vw = cache.get(key);
             if (vw == null) {
                 return null;
@@ -915,10 +918,11 @@ public class BraveSearchService implements WebSearchProvider {
 
             java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
             if (originalQuery != null && !originalQuery.isBlank()) {
-                keys.add(originalQuery + "-" + topK);
+                keys.add(searchCacheKey(originalQuery, topK));
             }
-            if (safeQuery != null && !safeQuery.isBlank()) {
-                keys.add(safeQuery + "-" + topK);
+            if (safeQuery != null && !safeQuery.isBlank()
+                    && freshnessWindow(originalQuery).equals(freshnessWindow(safeQuery))) {
+                keys.add(searchCacheKey(safeQuery, topK));
             }
 
             for (String key : keys) {
@@ -1004,8 +1008,10 @@ public class BraveSearchService implements WebSearchProvider {
         }
 
         List<List<String>> promotionLanes = new ArrayList<>();
+        String baseFreshness = freshnessWindow(query);
         long lastBraveCallNs = System.nanoTime();
         for (String variant : plannedQueries.subList(1, plannedQueries.size())) {
+            if (!baseFreshness.isEmpty() && !baseFreshness.equals(freshnessWindow(variant))) continue;
             if (!promotionDiscovery && merged.size() >= topK) {
                 break;
             }
@@ -1320,6 +1326,8 @@ public class BraveSearchService implements WebSearchProvider {
             var uriBuilder = UriComponentsBuilder.fromHttpUrl(baseUrl)
                     .queryParam("q", safeQuery)
                     .queryParam("count", topK);
+            String freshness = freshnessWindow(query);
+            if (!freshness.isEmpty()) uriBuilder.queryParam("freshness", freshness);
             if (shouldRequestExtraSnippets(query, javaScope)) uriBuilder.queryParam("extra_snippets", true);
             URI uri = uriBuilder.build()
                     .encode(StandardCharsets.UTF_8)
@@ -2026,6 +2034,11 @@ public class BraveSearchService implements WebSearchProvider {
                     String body = boundAuthority
                             ? selectOfficialProviderPassage(node.path("extra_snippets"), desc, question)
                             : selectQueryRelevantPassage(node.path("extra_snippets"), desc, question);
+                    if (!boundAuthority && url.startsWith("https://")
+                            && ReleaseFeaturePassage.requestsReleaseNotes(question)
+                            && (ReleaseFeaturePassage.isReleaseDocument(title) || ReleaseFeaturePassage.isReleaseDocument(url))) {
+                        body = withIndexedReleasePassage(node.path("extra_snippets"), desc, body);
+                    }
 
                     StringBuilder sb = new StringBuilder();
                     if (!title.isBlank()) {
@@ -2283,7 +2296,47 @@ public class BraveSearchService implements WebSearchProvider {
 
     static boolean shouldRequestExtraSnippets(String query,
             com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource javaScope) {
-        return javaScope != null || documentationOrTechnicalQuestion(query);
+        return javaScope != null || documentationOrTechnicalQuestion(query)
+                || ReleaseFeaturePassage.requestsReleaseNotes(query);
+    }
+
+    private static final java.util.regex.Pattern LAUNCH_CHRONOLOGY = java.util.regex.Pattern.compile(
+            "(?iu)(?:출시|발매|복각|나온\\s*(?:신규\\s*)?(?:캐릭터|제품|모델|버전|기능|게임|앨범)|\\breruns?\\b)");
+    private static final java.util.regex.Pattern ADDITIONAL_RECENCY = java.util.regex.Pattern.compile(
+            "(?iu)(?:\\b(?:recent|recently|newest)\\b|지금)");
+    private static final java.util.regex.Pattern EXPLICIT_HISTORY_WINDOW = java.util.regex.Pattern.compile(
+            "(?iu)(?:(?<!\\d)(?:19|20)\\d{2}(?!\\d)|\\b(?:since|between|last year|past year)\\b"
+                    + "|\\b(?:past|last|recent)\\s+\\d+\\s*(?:days?|weeks?|months?|years?)\\b"
+                    + "|작년|지난해|역대|(?:지난|최근)\\s*\\d+\\s*(?:년|개월|달|주|일))");
+
+    static String freshnessWindow(String query) {
+        if (query == null || query.length() > 500 || EXPLICIT_HISTORY_WINDOW.matcher(query).find()) return "";
+        var intent = com.example.lms.nlp.QueryIntentSignals.analyze(query);
+        return (intent.hasRecencyCue() || ADDITIONAL_RECENCY.matcher(query).find())
+                && !intent.hasNegationOrException() && !intent.hypotheticalOrQuoted()
+                && !intent.hasCoreference() && !intent.hasSpecialInput()
+                && (intent.hasReleaseAvailabilityCue() || LAUNCH_CHRONOLOGY.matcher(query).find()) ? "pm" : "";
+    }
+
+    public static String searchCacheKey(String query, int count) {
+        String freshness = freshnessWindow(query);
+        return query + "-" + count + (freshness.isEmpty() ? "" : "-freshness-" + freshness);
+    }
+
+    private static String withIndexedReleasePassage(com.fasterxml.jackson.databind.JsonNode excerpts,
+            String description, String current) {
+        if (!excerpts.isArray() || description.isBlank()) return current;
+        if (!ReleaseFeaturePassage.select(
+                com.example.lms.util.HtmlTextUtil.stripAndCollapse(current), null).isEmpty()) return current;
+        for (int i = 0; i < Math.min(5, excerpts.size()); i++) {
+            var excerpt = excerpts.path(i);
+            if (!excerpt.isTextual()) continue;
+            String sentence = ReleaseFeaturePassage.select(
+                    com.example.lms.util.HtmlTextUtil.stripAndCollapse(excerpt.textValue()),
+                    com.example.lms.util.HtmlTextUtil.stripAndCollapse(description));
+            if (!sentence.isEmpty()) return description + "\n" + sentence;
+        }
+        return current;
     }
 
     private static boolean documentationOrTechnicalQuestion(String question) {

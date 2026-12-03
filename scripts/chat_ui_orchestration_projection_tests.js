@@ -52,6 +52,39 @@ test('A04: observedCount distinguishes 0 from null/undefined/empty/NaN', () => {
   }
 });
 
+test('U05: blockAssembly requires an explicit final signal after finalizing or recover=done', () => {
+  const { buildMechanismProjection } = require(PROJECTION_PATH);
+  const model = { id: 'model', status: 'running' };
+  const recover = { id: 'recover', status: 'done' };
+  const cases = [
+    { status: 'finalizing', transformerBlocks: [model, { id: 'intake', status: 'finalizing' }] },
+    { status: 'streaming', transformerBlocks: [model, recover] },
+    { status: 'finalizing', transformerBlocks: [model, recover] },
+  ];
+  for (const fields of cases) {
+    const projection = buildMechanismProjection(null, {}, fields);
+    const { blockAssembly: assembly } = projection;
+    assert.equal(assembly.liveStatus, fields.status);
+    assert.equal(assembly.state, 'active');
+    assert.equal(assembly.byId.answer.state, 'active');
+    assert.equal(assembly.counts.assembled, 0);
+    assert.equal(assembly.final, false);
+    assert.equal(assembly.ready, false);
+    if (fields.transformerBlocks.includes(recover)) {
+      assert.equal(assembly.byId.recover.status, 'done');
+      assert.equal(assembly.byId.recover.state, 'unseen');
+    }
+
+    const final = buildMechanismProjection(projection, {}, { status: 'ready' }).blockAssembly;
+    assert.equal(final.final, true);
+    assert.equal(final.ready, true);
+    assert.equal(final.state, 'assembled');
+    assert.equal(final.byId.answer.state, 'assembled');
+    assert.deepEqual(final.byId.answer.evidence, ['ready.final']);
+    assert.equal(final.counts.assembled, 1);
+  }
+});
+
 test('A03: plan declared/enabled/delegated and transformer recover=done/finalizing never imply completion', () => {
   const { traceUi, assistant, captured } = loadTraceHarness();
   traceUi.upsertSummary(assistant, {

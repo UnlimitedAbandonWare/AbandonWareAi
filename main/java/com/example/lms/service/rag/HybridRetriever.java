@@ -2118,23 +2118,43 @@ public class HybridRetriever implements ContentRetriever {
                 return emptyEvidence("hybrid_all", terminalReason, integrityStarted);
             }
              boolean seededEnabled = com.example.lms.strategy.RetrievalOrderService.graphEnabled(metaHints)
-                     && seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled()
-                     && remainingBudgetMillis(requestBudget, localDeadlineNanos) > 0L;
+                     && seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled();
              var graphQuery = seededEnabled ? QueryUtils.buildQuery(queries.get(0), metaHints) : null;
              if (graphQuery != null && QueryUtils.generalGraphScope(graphQuery)
                      .filter(com.example.lms.service.rag.graph.GeneralGraphScope::memoryEnabled).isPresent()) {
                 var originalCandidates = fused;
+                var partial = new java.util.concurrent.atomic.AtomicReference<
+                        com.example.lms.service.rag.handler.KnowledgeGraphHandler.SeededPartial>();
+                var graphTrace = new java.util.concurrent.ConcurrentHashMap<String, Object>(
+                        TraceStore.searchCorrelation(TraceStore.context()));
                 java.util.concurrent.Future<java.util.List<Content>> graphFuture = null;
                 try {
-                    graphFuture = retrievalExecutor().submit(com.example.lms.infra.exec.ContextPropagation.wrapCallable(() ->
-                            seededGraphHandler.expandSeeded(graphQuery,originalCandidates,fuseLimit,
-                                    remainingBudgetMillis(requestBudget,localDeadlineNanos))));
                     long graphRemaining = remainingBudgetMillis(requestBudget,localDeadlineNanos);
                     if (graphRemaining <= 0) throw new java.util.concurrent.TimeoutException("seeded_graph_deadline");
-                    fused = graphFuture.get(graphRemaining,java.util.concurrent.TimeUnit.MILLISECONDS);
+                    graphFuture = retrievalExecutor().submit(com.example.lms.infra.exec.ContextPropagation.wrapCallable(() -> {
+                        TraceStore.installContext(graphTrace);
+                        return seededGraphHandler.expandSeeded(graphQuery, originalCandidates, fuseLimit,
+                                remainingBudgetMillis(requestBudget, localDeadlineNanos), oneHop -> {
+                                    if (remainingBudgetMillis(requestBudget, localDeadlineNanos) > 0L)
+                                        partial.set(oneHop);
+                                });
+                    }));
+                    graphRemaining = remainingBudgetMillis(requestBudget, localDeadlineNanos);
+                    fused = graphFuture.get(graphRemaining, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    graphTrace.forEach((key, value) -> {
+                        if (key.startsWith("retrieval.kg.seeded.") || key.equals("rag.dynamic.kgActivated")
+                                || key.equals("rag.dynamic.kgReason")) TraceStore.put(key, value);
+                    });
                 } catch (java.util.concurrent.TimeoutException exhausted) {
                     if (graphFuture != null) graphFuture.cancel(false);
-                    TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted");
+                    var admitted = partial.get();
+                    if (admitted != null) {
+                        fused = admitted.contents();
+                        TraceStore.put("rag.dynamic.kgActivated", true);
+                        TraceStore.put("retrieval.kg.seeded.authorizedCount", admitted.authorizedCount());
+                    }
+                    TraceStore.put("retrieval.kg.seeded.status",
+                            admitted == null ? "deadline_exhausted" : "partial_deadline_exhausted");
                 } catch (InterruptedException interrupted) {
                     if (graphFuture != null) graphFuture.cancel(false);
                     Thread.currentThread().interrupt();
@@ -2145,6 +2165,8 @@ public class HybridRetriever implements ContentRetriever {
                 } catch (java.util.concurrent.RejectedExecutionException saturated) {
                     TraceStore.put("retrieval.kg.seeded.status","executor_saturated");
                  }
+            } else {
+                TraceStore.context().putIfAbsent("retrieval.kg.seeded.status", "skipped_by_policy");
             }
             if (fused != null && !fused.isEmpty() && jevCandidateSignal != null) {
                 java.util.List<Content> fusedBeforeJev =

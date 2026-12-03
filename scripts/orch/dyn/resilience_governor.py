@@ -41,6 +41,7 @@ _AMBIGUOUS_RE = re.compile(
     r"(?:delivery_unknown|native_dedupe_unconfirmed|awaiting_late_publication|native_start_unobserved)",
     re.I,
 )
+_BRIDGE_STOP_STATUS_RE = re.compile(r"\bauth_no_retry:\s*(401|403|429)\b", re.I)
 _AUTH_RE = re.compile(
     r"(?:(?<!\d)(?:401|403)(?!\d)|auth_?(?:failed|hold|no_retry|limit)|unauthorized|forbidden|"
     r"invalid_api_key|permission_denied)",
@@ -180,15 +181,19 @@ def _diag(
     }
 
 
-def _row_text(row: dict[str, Any]) -> tuple[str, str, str, str]:
+def _row_text(row: dict[str, Any]) -> tuple[str, str, str, str, str]:
     state = str(row.get("state") or "").upper()
     stage = str(row.get("stage") or "").upper()
-    http_val = row.get("httpStatus") or row.get("statusCode") or row.get("http_status") or ""
-    http_hint = f"http_{http_val}" if http_val not in ("", None) else ""
+    http_status = str(row.get("httpStatus") or row.get("statusCode") or row.get("http_status") or "").strip()
+    http_hint = f"http_{http_status}" if http_status else ""
     reason = str(row.get("reason") or row.get("blockerReason") or row.get("error") or "").strip()
     verdict = str(row.get("verdict") or "").upper()
     combined = " ".join(x for x in (state, stage, http_hint, reason, verdict) if x)
-    return state, stage, reason or verdict or http_hint, combined
+    if http_status not in ("401", "403", "429"):
+        bridge_status = _BRIDGE_STOP_STATUS_RE.search(reason)
+        if bridge_status:
+            http_status = bridge_status.group(1)
+    return state, stage, reason or verdict or http_hint, combined, http_status
 
 
 def classify_failure(
@@ -200,7 +205,7 @@ def classify_failure(
     r = dict(row or {})
     t = dict(telemetry or {})
     cap = dict(devin_capacity or {})
-    state, stage, reason, combined = _row_text(r)
+    state, stage, reason, combined, http_status = _row_text(r)
     started = bool(r.get("started"))
     alive = pid_alive if pid_alive is not None else t.get("process_alive")
     wait_sec, reset_utc = parse_provider_retry_after(r, now_epoch=now_epoch)
@@ -211,9 +216,9 @@ def classify_failure(
         return _diag("NONE", "verified_done", "KEEP_ACCEPTED")
     if state in ("DELIVERY_UNKNOWN", "DISPATCHING") or stage in ("SUBMITTING", "UNOBSERVED") or _AMBIGUOUS_RE.search(combined):
         return _diag("AMBIGUOUS_DELIVERY", reason or state or "delivery_unknown", "RECONCILE_FIRST", reconcile_first=True)
-    if _AUTH_RE.search(combined):
+    if http_status in ("401", "403") or (http_status != "429" and _AUTH_RE.search(combined)):
         return _diag("AUTH_ERROR", reason or "auth_error", "TRIP_AUTH_FALLBACK_SOL", fallback_to_sol=True, trip_circuit=True, circuit_scope="auth", backoff_policy="no_retry")
-    if _RATE_RE.search(combined) or str(r.get("verdict") or "").upper() == "RATE_LIMITED":
+    if http_status == "429" or _RATE_RE.search(combined) or str(r.get("verdict") or "").upper() == "RATE_LIMITED":
         scope = "account" if "account" in combined.lower() else ("model" if "model" in combined.lower() else "account")
         return _diag("RATE_LIMIT", reason or "rate_limited", "OPEN_COOLDOWN_FALLBACK_SOL", fallback_to_sol=True, trip_circuit=True, circuit_scope=scope, retry_after_sec=wait_sec, reset_at_utc=reset_utc, backoff_policy="rfc9110_floor_plus_jitter")
     if _TIMEOUT_RE.search(combined):
@@ -464,8 +469,13 @@ class DevinCircuitBreaker:
             admit = 0
             interval = 0.0
         elif st["state"] == "HALF_OPEN":
-            admit = 0 if st.get("halfOpenProbeInFlight") else 1
-            interval = round(10.0 + r.uniform(0.0, 5.0), 3)
+            host_overloaded = (
+                (ram is not None and float(ram) < 4.0)
+                or (cpu is not None and float(cpu) >= 90.0)
+                or (host.get("diskBusyPercent") is not None and float(host["diskBusyPercent"]) >= 92.0)
+            )
+            admit = 0 if (st.get("halfOpenProbeInFlight") or host_overloaded) else 1
+            interval = 0.0 if host_overloaded else round(10.0 + r.uniform(0.0, 5.0), 3)
         else:
             raw_cap = min(int(st.get("rampStage") or self.devin_max), live_limit, ram_slots)
             if cpu is not None and float(cpu) >= 87.0:

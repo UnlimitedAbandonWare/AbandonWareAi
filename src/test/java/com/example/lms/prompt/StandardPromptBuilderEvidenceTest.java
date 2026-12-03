@@ -1,18 +1,55 @@
 package com.example.lms.prompt;
 
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.ensemble.PreparedContextPacket;
+import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StandardPromptBuilderEvidenceTest {
     private final StandardPromptBuilder builder = new StandardPromptBuilder();
+
+    @Test
+    void preparedSelectionKeepsBothOwnedOriginalsInTheCitationVerifierBlock() {
+        String current = "The current codename is QuartzRelay.";
+        String earlier = "The superseded codename is BasaltRelay.";
+        var docs = List.of(attachment("11111111-1111-1111-1111-111111111111", 2, "current.md", current),
+                attachment("22222222-2222-2222-2222-222222222222", 1, "earlier.md", earlier));
+        var context = PromptContext.builder().userQuery("What is the current codename?").localDocs(docs).build();
+        var raw = PreparedContextPacket.originals(context, "test:owner:request");
+        var selected = raw.validate("""
+                {"selectedSpanIds":["%s"],"claims":[],"conflicts":[],"missingEvidence":[]}
+                """.formatted(raw.spans().get(0).spanId())).orElseThrow();
+        var blocks = StandardPromptBuilder.localDocumentBlocks(List.of(docs));
+        String original = builder.build(context);
+        String prepared = builder.build(context.toBuilder().preparedContextPacket(selected).build());
+        for (String prompt : List.of(original, prepared)) {
+            String header = StandardPromptBuilder.LOCAL_DOCUMENTS_HEADER;
+            assertTrue(prompt.contains(header));
+            int cursor = prompt.indexOf(header) + header.length();
+            for (var block : blocks) {
+                assertTrue(block.matchesAt(prompt, cursor));
+                cursor += block.renderedLength();
+            }
+        }
+        assertTrue(prepared.contains(raw.spans().get(0).spanId()));
+        assertTrue(prepared.contains(raw.spans().get(1).spanId()));
+        assertTrue(prepared.indexOf(current) == prepared.lastIndexOf(current));
+        assertTrue(prepared.indexOf(earlier) == prepared.lastIndexOf(earlier));
+    }
+
+    private static Document attachment(String id, long revision, String name, String body) {
+        return Document.from(body, Metadata.from(Map.of("source", "attachment", "sourceId", "attachment:" + id,
+                "sourceRevision", revision, "displayName", name, "documentRole", "REFERENCE", "locator", "L1-1")));
+    }
 
     @Test
     void characterCoverageAppliesToBriefFactModeAndPreservesExactOutput() {

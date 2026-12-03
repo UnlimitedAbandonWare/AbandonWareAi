@@ -7,6 +7,7 @@ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.Freshness;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.gptsearch.web.ProviderId;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.WebSearchRetriever;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.util.QueryTypeHeuristics;
 import java.util.ArrayList;
@@ -60,6 +61,16 @@ public class SearchDecisionService {
 
     private static final Pattern KOREAN_SEARCH_PROHIBITION = Pattern.compile(
             "(?:^|\\s)검색(?:해서|하여)[^.!?\\n]*하지\\s*(?:마|말)");
+
+    private static final Pattern SESSION_WEB_COMMAND = Pattern.compile(
+            "(?:^|[;.!?。！？]\\s*|,\\s*and\\s+)(?:(?:then|now|please|(?:can|could|would) you)\\s+)*"
+                    + "(?:search the web|browse the web|look up online|find online)\\b"
+                    + "|(?:^|[;.!?。！？]\\s*)(?:(?:그럼|그러면|그리고)\\s+)?(?:웹(?:에서|으로)?\\s*)?"
+                    + "검색(?:해서|해\\s*(?:줘|주세요)|하여)(?=\\s|[.!?。！？]|$)");
+    private static final Pattern SESSION_WEB_PROHIBITION = Pattern.compile(
+            "\\b(?:do not|don['’]t|without|never)\\s+(?:\\p{L}+\\s+){0,2}"
+                    + "(?:search(?:ing)?|brows(?:e|ing)|look(?:ing)? up|us(?:e|ing) (?:the )?(?:web|internet))\\b"
+                    + "|(?:검색|찾기)(?:은|을)?\\s*(?:하지\\s*(?:마|말)|없이)");
 
     private static final Pattern ENGLISH_UPDATE_RELEASE_NEWS_INTENT = Pattern.compile(
             "(?<![\\p{L}\\p{N}\\p{M}\\p{Pc}])"
@@ -147,6 +158,10 @@ public class SearchDecisionService {
                     + "\\b(?:cite|show|include)\\h+(?:the\\h+)?sources?\\b|"
                     + "(?:누구(?:야|냐|니|예요|에요|인가요|인지|입니까)|누군가요)|(?:캐릭터|버튜버|버추얼\\s*(?:아티스트|유튜버|가수|스트리머)|스트리머|유튜버|아티스트|가수|인물).{0,24}(?:소개|알려|설명|등장)|"
                     + "\\b(?:official (?:docs?|documentation|sources?|release notes)|peer.reviewed|who is)\\b)");
+    private static final Pattern OFFICIAL_PAGE_CITATION = Pattern.compile(
+            "(?:^|[.!?]\\h*|\\band\\h+)(?:please\\h+)?(?:cite|show|include)\\h+(?:the\\h+)?official\\h+"
+                    + "(?:[\\p{L}\\p{N}][\\p{L}\\p{N}'’&.-]{0,30}\\h+){0,4}"
+                    + "(?:web\\h+page|website|page|link)\\b");
     private static final String BARE_ENTITY_WORD = "[A-Z][a-z]{1,23}(?:[A-Z][a-z]{1,23})?";
     private static final Pattern BARE_ENGLISH_ENTITY = Pattern.compile(BARE_ENTITY_WORD
             + "(?:[ \\t]+" + BARE_ENTITY_WORD + "){1,3}[ \\t]+(?:" + BARE_ENTITY_WORD + "|[A-Z]{2,8})");
@@ -189,7 +204,8 @@ public class SearchDecisionService {
         String text = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         if (isSelfContainedPublicTask(query) || STABLE_ATTRIBUTE_DEFINITION.matcher(text).matches()) return false;
         return hasExplicitWebLookupIntent(text) || hasFactVerificationIntent(text)
-                || hasVolatileFactIntent(intent, text) || PUBLIC_EVIDENCE_INTENT.matcher(text).find();
+                || hasVolatileFactIntent(intent, text) || PUBLIC_EVIDENCE_INTENT.matcher(text).find()
+                || hasOfficialPageCitationIntent(query, text) || hasExplicitDocumentLookupIntent(query);
     }
 
     public SearchDecision decideForPublicChat(String query, Integer topK) {
@@ -271,8 +287,11 @@ public class SearchDecisionService {
                         || (admitBareEntity && isBareEnglishEntity(query))
                         || (!selfContained && !stableConcept && hasExternalTechnicalDocIntent(query, q));
                 boolean publicEvidence = PUBLIC_EVIDENCE_INTENT.matcher(q).find();
+                boolean explicitLookup = hasExplicitDocumentLookupIntent(query) || (sessionContext
+                        ? hasSessionWebCommand(query)
+                        : hasExplicitWebLookupIntent(q) || hasOfficialPageCitationIntent(query, q));
                 var selection = DynamicRagRoutePolicy.select(intent, freshness, definition,
-                        hasExplicitWebLookupIntent(q), hasFactVerificationIntent(q) || publicEvidence,
+                        explicitLookup, hasFactVerificationIntent(q) || publicEvidence,
                         namedSubject, hasLocalOrRecommendationIntent(q), sessionContext,
                         inferSearchFromGeneralQuestion);
                 boolean shouldSearch = selection.route() != DynamicRagRoute.DIRECT_ANSWER;
@@ -347,6 +366,31 @@ public class SearchDecisionService {
         return koreanWebLookup || koreanSearchCommand || containsAny(q,
                 "search the web", "browse the web", "look up online", "lookup online",
                 "find online", "web lookup");
+    }
+
+    private static boolean hasOfficialPageCitationIntent(String query, String lowerCase) {
+        if (!OFFICIAL_PAGE_CITATION.matcher(lowerCase).find()) return false;
+        String command = unquotedSearchCommand(query);
+        return OFFICIAL_PAGE_CITATION.matcher(command).find() && !SESSION_WEB_PROHIBITION.matcher(command).find();
+    }
+
+    private static boolean hasExplicitDocumentLookupIntent(String query) {
+        return WebSearchRetriever.requestsOfficialDocument(query)
+                && !SESSION_WEB_PROHIBITION.matcher(unquotedSearchCommand(query)).find();
+    }
+
+    private static boolean hasSessionWebCommand(String query) {
+        String command = unquotedSearchCommand(query);
+        return SESSION_WEB_COMMAND.matcher(command).find() && !SESSION_WEB_PROHIBITION.matcher(command).find();
+    }
+
+    private static String unquotedSearchCommand(String query) {
+        var normalized = com.example.lms.nlp.KoreanQueryNormalizer.normalize(query);
+        String command = normalized.normalized();
+        for (String span : normalized.protectedSpans().values()) {
+            if ("\"'“‘「『`~".indexOf(span.charAt(0)) >= 0) command = command.replace(span, " ");
+        }
+        return command.strip().toLowerCase(Locale.ROOT);
     }
 
     private static boolean hasFactVerificationIntent(String query) {

@@ -154,7 +154,7 @@ def test_run_sol62_fallback_prevents_alive_pid_and_overlap_and_releases_lease(tm
 
     res = s62.run_sol62_fallback_job(
         {**worker, "claim": {"worker": "w-edit"}},
-        {},
+        {"run_id": worker["run_id"], "state": "FAILED", "terminal": True},
         {"reason": "http_429"},
         fleet_id="test-lease-fleet",
         store_dir=tmp_env.store,
@@ -232,8 +232,8 @@ def test_rebalancer_sol_fallback_executes_and_persists(tmp_env):
         encoding="utf-8",
     )
     statuses = [
-        {"run_id": "20261201-010101-test-111111", "state": "FAILED", "httpStatus": 429, "reason": "rate_limit_no_replay"},
-        {"run_id": "20261201-010101-test-222222", "state": "NEEDS_CONFIRM", "reason": "fallback_exited", "fallback": {"provider": "sol", "exit": 0, "attempt": "att-1"}},
+        {"run_id": "20261201-010101-test-111111", "state": "FAILED", "terminal": True, "httpStatus": 429, "reason": "rate_limit_no_replay"},
+        {"run_id": "20261201-010101-test-222222", "state": "NEEDS_CONFIRM", "terminal": True, "reason": "fallback_exited", "fallback": {"provider": "sol", "exit": 0, "attempt": "att-1"}},
     ]
     calls = {"exec": 0, "verify": 0}
 
@@ -335,6 +335,7 @@ def test_progress_tick_fallback_and_devin_recovery_rebalance(tmp_env):
         handoff_only=False, take_handoff=False, handoff_ref=None, instruction_ref=None,
         sol_review=None, sol_on_rate_limit=False, auto_sol_fallback=True, max_sol_fallback=2,
         _devin_capacity_fn=lambda: {"effectiveModelCap": 5, "reason": "configured_ceiling"},
+        _host_resources_fn=lambda: {"cpuPercent": 20.0, "freeRamGB": 24.0},
         _active_codex_fn=lambda: 0,
         _free_ram_fn=lambda: 24.0,
         _sol_exec_fn=lambda *a, **kw: {
@@ -346,6 +347,12 @@ def test_progress_tick_fallback_and_devin_recovery_rebalance(tmp_env):
             "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"t1 verified","evidence":["ok"],"defects":[]}\n```',
         },
     )
+    args.agy_intake = True
+    intake = progress.tick(manifest, args, FakeFleet)
+    assert intake["jobs"]["t1"]["stage"] == "ACCESS_HOLD"
+    assert intake["jobs"]["t1"]["run_id"] == "brief-111111111111111111111111"
+    assert not submitted_to_devin
+    args.agy_intake = False
     state = progress.tick(manifest, args, FakeFleet)
     assert state["devinRecoveryState"]["recovered"] is True
     assert state["jobs"]["t1"]["stage"] == "PASS"

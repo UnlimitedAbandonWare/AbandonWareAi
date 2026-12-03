@@ -3,6 +3,7 @@ package com.example.lms.service.embedding;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.VectorMetaKeys;
 import com.example.lms.trace.TraceLogger;
+import com.example.lms.util.HashUtil;
 import com.example.lms.vector.EffectiveEmbeddingFingerprint;
 import com.example.lms.vector.EmbeddingFingerprint;
 import com.example.lms.vector.FingerprintedEmbedding;
@@ -456,13 +457,15 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
     private String cacheKeyForQuery(String text, EmbeddingFingerprint fp, String identity) {
         // Prefer v2 key when we know the embedder identity.
         if (fp != null) {
+            String inputHash = "ollama".equals(fp.provider()) ? HashUtil.sha256(text)
+                    : com.example.lms.trace.SafeRedactor.hashValue(text);
             return EmbeddingCache.keyForV2(
                     fp.provider(),
                     identity,
                     fp.dimensions(),
                     "query",
                     "q",
-                    com.example.lms.trace.SafeRedactor.hashValue(text)
+                    inputHash
             );
         }
         return EmbeddingCache.keyFor(identity + "|" + com.example.lms.trace.SafeRedactor.hashValue(text));

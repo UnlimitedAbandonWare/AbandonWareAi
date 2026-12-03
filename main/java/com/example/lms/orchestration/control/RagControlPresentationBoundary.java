@@ -20,6 +20,9 @@ public final class RagControlPresentationBoundary {
             "응답 처리 상태를 확인할 수 없어 답변 표시를 일시 중단했습니다. 잠시 후 다시 시도해 주세요.";
     static final String MODEL_FAILURE_NOTICE =
             "모델 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+    public static final String UNRESOLVED_IDENTITY_REASON = "unresolved_identity_clarification_required";
+    private static final String IDENTITY_CLARIFICATION_NOTICE =
+            "현재 자료로는 정확한 대상을 확인하지 못했어요. 다른 표기나 번역명일 수 있어요.";
     private static final String CLAIM_SOURCE_HOLD_NOTICE = "ragControl.claimSourceHoldNotice.internal";
     private static final java.util.regex.Pattern HOLD_SUBJECT =
             java.util.regex.Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N} .·_+#-]{0,63}");
@@ -93,6 +96,11 @@ public final class RagControlPresentationBoundary {
             if (input.hasNonModelRelease() && !input.matchesNonModelBody(semanticAnswer)) {
                 input = input.withHardGuardHeld();
             }
+            boolean identityClarification = input.finalBoundaryReached() && input.citableCount() == 0
+                    && UNRESOLVED_IDENTITY_REASON.equals(TraceStore.get("finalAnswer.releaseReason"))
+                    && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                    && Boolean.TRUE.equals(TraceStore.get("finalAnswer.releaseAllowed"))
+                    && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
             List<RagControlFinding> findings = runtimeAdapter.collect(input, runtimeHealthTracker);
             return coordinator.applyCurrentPlan(findings, false, plan -> {
                 String rendererInput = plan.shouldStop() ? "" : semanticAnswer;
@@ -109,11 +117,15 @@ public final class RagControlPresentationBoundary {
                     return Projection.failClosed(plan);
                 }
                 if (plan.shouldStop() && plan.hardGuardLocked()
-                        && "existing_release_guard_hold".equals(plan.reasonCode())
-                        && "claim_source_binding_unresolved".equals(TraceStore.get("finalAnswer.releaseReason"))
-                        && TraceStore.get(CLAIM_SOURCE_HOLD_NOTICE) instanceof String notice
-                        && notice.equals(semanticAnswer)) {
-                    return new Projection(notice, notice, true, plan);
+                        && "existing_release_guard_hold".equals(plan.reasonCode())) {
+                    if (identityClarification) {
+                        return new Projection(IDENTITY_CLARIFICATION_NOTICE, IDENTITY_CLARIFICATION_NOTICE, true, plan);
+                    }
+                    if ("claim_source_binding_unresolved".equals(TraceStore.get("finalAnswer.releaseReason"))
+                            && TraceStore.get(CLAIM_SOURCE_HOLD_NOTICE) instanceof String notice
+                            && notice.equals(semanticAnswer)) {
+                        return new Projection(notice, notice, true, plan);
+                    }
                 }
                 return Projection.from(semanticAnswer, plan);
             });
@@ -169,6 +181,11 @@ public final class RagControlPresentationBoundary {
         public static Projection passThrough(String semanticAnswer) {
             String value = semanticAnswer == null ? "" : semanticAnswer;
             return new Projection(value, value, false, null);
+        }
+
+        public boolean identityClarificationNotice() {
+            return held && IDENTITY_CLARIFICATION_NOTICE.equals(visibleAnswer)
+                    && IDENTITY_CLARIFICATION_NOTICE.equals(persistableAnswer);
         }
 
         public static Projection failClosed(RagActionPlan plan) {

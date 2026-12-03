@@ -730,6 +730,237 @@ class FinalVerifierRuntimeContractTest {
         assertEquals(1, metaCalls.get());
     }
 
+    @Test
+    void correctedOrdinarySubsetChecksItsExactPassageOnce() {
+        String question = "Which identifier and color did the records state?";
+        String url = "https://example.org/project/records";
+        String cited = FIRST + " [W1](" + url + ")";
+        String unsupported = "The item supports wireless charging.";
+        String corrected = cited + "\n\n" + unsupported;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+        assertTrue(ClaimVerifierService.canVerifyAttributedSubset(cited));
+
+        TimeBudgetContext.set(new TimeBudget(8_000));
+        AtomicInteger correctionCalls = new AtomicInteger();
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("REJECTED CLAIMS OR UNSUPPORTED NAMES")) {
+                    correctionCalls.incrementAndGet();
+                    return reply(corrected);
+                }
+                return reply("{\"verdict\":\"CONSISTENT\"}");
+            }
+        };
+        FactStatusClassifier classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(FactVerificationStatus.INSUFFICIENT);
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyClaims(CONTEXT, corrected, "answer-model"))
+                .thenReturn(new ClaimVerifierService.VerificationResult(
+                        cited, List.of(unsupported), true, false, false, true));
+        when(claims.verifyOrdinaryAttributedSubset(question, cited, "answer-model", passages))
+                .thenReturn(new ClaimVerifierService.VerificationResult(cited, List.of(), true, true));
+        FactVerifierService service = verifier(judge, classifier, claims);
+        ReflectionTestUtils.setField(service, "entityExtractor", (NamedEntityExtractor) text ->
+                text.contains("Snapdragon 888") ? List.of("Snapdragon 888") : List.of());
+
+        var result = service.verifyOrdinaryWebSubset(
+                question, CONTEXT, "", cited + "\n\nThe device has a Snapdragon 888.",
+                "answer-model", false, passages);
+
+        assertEquals(1, correctionCalls.get());
+        assertEquals(true, TraceStore.get("factVerifier.ordinaryExact.draftBound"));
+        verify(claims).verifyClaims(CONTEXT, corrected, "answer-model");
+        assertEquals("partial", result.status());
+        assertEquals(cited, result.answer());
+        assertTrue(result.outcomeKnown());
+        assertFalse(result.releaseBlocked());
+        assertFalse(result.acceptedForMemory());
+        assertTrue(result.attributedRepairAccepted(),
+                () -> "Exact retained passage was withheld after " + TraceStore.get("factVerifier.corrective.stopReason"));
+        verify(claims).verifyOrdinaryAttributedSubset(question, cited, "answer-model", passages);
+        assertEquals("insufficient_coverage", TraceStore.get("factVerifier.corrective.firstReason"));
+        assertEquals("partial_exact_citation_accepted", TraceStore.get("factVerifier.corrective.stopReason"));
+        assertEquals(2, TraceStore.get("factVerifier.corrective.attempts"));
+    }
+
+    @Test
+    void unavailableInitialExactJudgeIsNotRetriedAfterCombinedPartial() {
+        String question = "Which identifier and color did the records state?";
+        String url = "https://example.org/project/records";
+        String cited = FIRST + " [W1](" + url + ")";
+        String unsupported = "The item supports wireless charging.";
+        String draft = cited + "\n\n" + unsupported;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+
+        FactStatusClassifier classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(FactVerificationStatus.PASS);
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyOrdinaryAttributedSubset(eq(question), anyString(), eq("answer-model"), eq(passages)))
+                .thenAnswer(call -> new ClaimVerifierService.VerificationResult(
+                        call.getArgument(1), List.of(), false, false, true));
+        when(claims.verifyClaims(CONTEXT, draft, "answer-model"))
+                .thenReturn(new ClaimVerifierService.VerificationResult(
+                        cited, List.of(unsupported), true, false, false, true));
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                return reply("{\"verdict\":\"CONSISTENT\"}");
+            }
+        };
+
+        var result = verifier(judge, classifier, claims)
+                .verifyOrdinaryWebSubset(question, CONTEXT, "", draft, "answer-model", false, passages);
+
+        assertEquals("partial", result.status());
+        assertEquals(cited, result.answer());
+        assertFalse(result.attributedRepairAccepted());
+        assertFalse(result.acceptedForMemory());
+        verify(claims).verifyClaims(CONTEXT, draft, "answer-model");
+        verify(claims).verifyOrdinaryAttributedSubset(eq(question), anyString(), eq("answer-model"), eq(passages));
+        assertEquals(1, TraceStore.get("factVerifier.corrective.attempts"));
+        assertEquals("partial_exact_citation_unavailable", TraceStore.get("factVerifier.corrective.stopReason"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void entityMismatchOnlyReleasesAnIndependentlyCheckedCitedSubset(boolean subsetKnown) {
+        String question = "Which identifier and color did the records state?";
+        String url = "https://example.org/project/records";
+        String cited = FIRST + " [W1](" + url + ")";
+        String unsupported = "The device has a Snapdragon 888.";
+        String draft = cited + "\n\n" + unsupported;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+        ClaimVerifierService claims = mock(ClaimVerifierService.class);
+        when(claims.verifyOrdinaryAttributedSubset(question, draft, "answer-model", passages))
+                .thenReturn(new ClaimVerifierService.VerificationResult(
+                        subsetKnown ? cited : draft, subsetKnown ? List.of(unsupported) : List.of(),
+                        subsetKnown, false, false, subsetKnown));
+        FactVerifierService service = verifier(new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                return reply("{\"verdict\":\"CONSISTENT\"}");
+            }
+        }, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+
+        var result = service.verifyOrdinaryWebSubset(question, CONTEXT, "", draft, "answer-model", false, passages);
+
+        assertEquals(subsetKnown ? "partial" : "rejected", result.status());
+        assertEquals(subsetKnown ? cited : "정보 없음", result.answer());
+        assertEquals(subsetKnown, result.attributedRepairAccepted());
+        assertFalse(result.acceptedForMemory());
+        verify(claims).verifyOrdinaryAttributedSubset(question, draft, "answer-model", passages);
+        verify(claims, never()).verifyClaims(anyString(), anyString(), anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void overlongOrdinaryDraftOnlyReleasesAnIndependentlyVerifiedCitedClaim(boolean known) {
+        String question = "Which recent product features should I evaluate first?";
+        String url = "https://example.org/project/release";
+        String feature = "Version 8.2 adds a workspace preview for local tests.";
+        String mark = "[W1](" + url + ")";
+        String supported = feature + " " + mark;
+        String dependent = "The remote control feature is ready for production. " + mark;
+        String caveat = "The next claim applies only to the beta channel.";
+        String original = "Use these generic checks before adoption.\n".repeat(15)
+                + supported + "\n\n" + caveat + "\n" + dependent;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, feature));
+        AtomicInteger judgeCalls = new AtomicInteger();
+        var claims = new ClaimVerifierService(new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                assertTrue(prompt.contains(caveat));
+                assertTrue(prompt.contains(supported));
+                assertTrue(prompt.contains(dependent));
+                judgeCalls.incrementAndGet();
+                return reply(known ? "{\"verdicts\":[true,false]}" : "{}");
+            }
+        }, null);
+
+        var result = claims.verifyOrdinaryAttributedSubset(question, original, "answer-model", passages);
+
+        assertEquals(1, judgeCalls.get());
+        assertEquals(known, result.outcomeKnown());
+        assertEquals(known, result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        if (known) {
+            assertEquals(supported, result.verifiedAnswer());
+            assertFalse(result.releaseBlocked());
+        } else {
+            assertTrue(result.releaseBlocked());
+        }
+    }
+
+    @Test
+    void overlongOrdinaryDraftCannotReleaseABareCitation() {
+        String url = "https://example.org/project/release";
+        String draft = "Unsupported details.\n".repeat(17) + "[W1](" + url + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+        ChatModel model = mock(ChatModel.class);
+        var checker = new ClaimVerifierService(model, null);
+
+        var result = checker.verifyOrdinaryAttributedSubset("What changed?", draft, "answer-model", passages);
+
+        assertTrue(result.releaseBlocked());
+        assertFalse(result.retainedSupportedSubset());
+        verifyNoInteractions(model);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void currentOfficialRepairChecksOneSourceBoundSubsetWithoutReusingTheDraft(boolean claimSupported) {
+        String question = "Which characters first launched and which returned in Astera's latest updates?";
+        String url = "https://example.org/official/astera/2026-11";
+        String story = "Aster's first playable release was on November 20, 2026.";
+        var sources = Map.of("W1", new ClaimVerifierService.WebPassage(url,
+                story + " Birch returned for a rerun on December 1, 2026."));
+        var repairs = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                repairs.incrementAndGet();
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                assertTrue(prompt.contains("rerun"));
+                assertFalse(prompt.contains("UnrelatedName"));
+                return reply("{\"status\":\"PARTIAL\",\"content\":\"" + story + " [W1]\"}");
+            }
+        };
+        var claims = mock(ClaimVerifierService.class);
+        String citedStory = story + " [W1](" + url + ")";
+        when(claims.verifyAttributedSubset(eq(question), eq(citedStory), eq("answer-model"), eq(sources)))
+                .thenReturn(new ClaimVerifierService.VerificationResult(
+                        claimSupported ? citedStory : "", List.of(), true, claimSupported, !claimSupported));
+        var result = verifier(model, mock(FactStatusClassifier.class), claims)
+                .verifyCurrentOfficialSubset(question, question, CONTEXT, "", "UnrelatedName just launched.",
+                        "answer-model", false, sources, sources, true);
+
+        assertEquals(1, repairs.get());
+        verify(claims).verifyAttributedSubset(eq(question), eq(citedStory), eq("answer-model"), eq(sources));
+        assertEquals(claimSupported, result.attributedRepairAccepted());
+        assertEquals(claimSupported, TraceStore.get("factVerifier.attributedRepair.accepted"));
+        assertEquals(!claimSupported, result.releaseBlocked());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(claimSupported ? citedStory : "", result.answer());
+    }
+
+    @Test
+    void currentOfficialRepairPreservesTheExistingPathForAnAlreadyCitedDraft() {
+        String question = "Which characters launched in Astera?";
+        String ordinaryQuestion = "Which characters launched in the current Astera release?";
+        String url = "https://example.org/official/astera/release";
+        String draft = FIRST + " [W1](" + url + ")";
+        var sources = Map.of("W1", new ClaimVerifierService.WebPassage(url, FIRST));
+        var service = spy(verifier(mock(ChatModel.class), mock(FactStatusClassifier.class),
+                mock(ClaimVerifierService.class)));
+        var expected = new FactVerifierService.DetailedVerificationResult(draft, "partial", true, false, false, false);
+        doReturn(expected).when(service).verifyOrdinaryWebSubset(ordinaryQuestion, CONTEXT, "", draft,
+                "answer-model", false, sources, true);
+
+        assertSame(expected, service.verifyCurrentOfficialSubset(question, ordinaryQuestion, CONTEXT, "", draft,
+                "answer-model", false, sources, sources, true));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"current_supported", "stale_release", "wrong_release_line", "unknown"})
     void externalFactJudgesTheBoundParagraphOnceWithoutRewriting(String scenario) {

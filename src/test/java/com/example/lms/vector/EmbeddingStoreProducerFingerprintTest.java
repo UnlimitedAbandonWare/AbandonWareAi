@@ -11,6 +11,7 @@ import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.filter.Filter;
 import dev.langchain4j.store.embedding.filter.comparison.IsEqualTo;
 import dev.langchain4j.store.embedding.filter.logical.And;
+import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -29,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -111,10 +113,75 @@ class EmbeddingStoreProducerFingerprintTest {
         assertFalse(accepted.contains(LOCAL.fingerprint()));
     }
 
+    @Test
+    void activeApiLaneFiltersOtherSpaceBeforeInMemoryTopK() {
+        Fixture fixture = new Fixture();
+        var memory = new FingerprintAwareEmbeddingStore(
+                new InMemoryEmbeddingStore<TextSegment>(), fixture.effective);
+        String apiId = memory.add(new FingerprintedEmbedding(new float[]{0.8f, 0.6f}, API),
+                TextSegment.from("api row"));
+        memory.add(new FingerprintedEmbedding(new float[]{1.0f, 0.0f}, LOCAL),
+                TextSegment.from("local row"));
+        EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
+                .queryEmbedding(new FingerprintedEmbedding(new float[]{1.0f, 0.0f}, API))
+                .maxResults(1)
+                .minScore(0.0)
+                .build();
+
+        assertEquals(List.of(apiId), memory.search(request).matches().stream()
+                .map(match -> match.embeddingId()).toList());
+    }
+
+    @Test
+    void activeApiLaneSendsOnlyItsFingerprintToPinecone() {
+        Fixture fixture = new Fixture();
+        EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
+                .queryEmbedding(new FingerprintedEmbedding(new float[]{1.0f, 0.0f}, API))
+                .maxResults(2)
+                .minScore(0.0)
+                .build();
+
+        assertEquals(1, fixture.store.search(request).matches().size());
+        JsonNode accepted = fixture.exchange.last("/query").body().path("filter").path("$and").get(1)
+                .path(EmbeddingFingerprint.META_EMB_FP).path("$in");
+        assertEquals(1, accepted.size());
+        assertEquals(API.fingerprint(), accepted.get(0).asText());
+    }
+
+    @Test
+    void taggedApiSearchKeepsItsSpaceEvenIfTheEffectiveLaneChangesDuringSearch() {
+        Fixture fixture = new Fixture();
+        var memory = new FingerprintAwareEmbeddingStore(
+                new InMemoryEmbeddingStore<TextSegment>(), fixture.effective);
+        String apiId = memory.add(new FingerprintedEmbedding(new float[]{0.8f, 0.6f}, API),
+                TextSegment.from("api row"));
+        memory.add(new FingerprintedEmbedding(new float[]{1.0f, 0.0f}, LOCAL),
+                TextSegment.from("local row"));
+        EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
+                .queryEmbedding(new FingerprintedEmbedding(new float[]{1.0f, 0.0f}, API))
+                .maxResults(2)
+                .minScore(0.0)
+                .build();
+
+        fixture.current.set(API);
+        fixture.readEffective.set(() -> fixture.current.getAndSet(LOCAL));
+        var memoryIds = memory.search(request).matches().stream().map(match -> match.embeddingId()).toList();
+        fixture.current.set(API);
+        fixture.store.search(request);
+        JsonNode pineconeFingerprints = fixture.exchange.last("/query").body().path("filter").path("$and").get(1)
+                .path(EmbeddingFingerprint.META_EMB_FP).path("$in");
+
+        assertEquals(List.of(apiId), memoryIds);
+        assertEquals(1, pineconeFingerprints.size());
+        assertEquals(API.fingerprint(), pineconeFingerprints.get(0).asText());
+    }
+
     private static final class Fixture {
         private final AtomicReference<EmbeddingFingerprint> current = new AtomicReference<>(API);
+        private final AtomicReference<Supplier<EmbeddingFingerprint>> readEffective =
+                new AtomicReference<>(current::get);
         private final EffectiveEmbeddingFingerprint effective =
-                new EffectiveEmbeddingFingerprint(LOCAL, current::get);
+                new EffectiveEmbeddingFingerprint(LOCAL, () -> readEffective.get().get());
         private final FakePineconeExchange exchange = new FakePineconeExchange();
         private final PineconeVectorStoreAdapter pinecone = new PineconeVectorStoreAdapter(
                 WebClient.builder().exchangeFunction(exchange).build(), props(), effective, Duration.ofSeconds(2));

@@ -168,6 +168,28 @@ class JunieProviderAdapterTests(unittest.TestCase):
             recheck = adapter._coord_cmd("claim-edit", store, worker="next-worker", paths=["scripts/sample.py"])
             self.assertEqual(recheck.get("status"), "claimed")
 
+    def test_parallel_rejects_colliding_worker_ids_before_any_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, store = self._init_project(td, enabled=True)
+            tasks = [
+                {"worker": "Case Demo", "access": "edit", "allowed_paths": ["scripts/x.py"], "task": "Edit x"},
+                {"worker": "case-demo", "access": "edit", "allowed_paths": ["scripts/y.py"], "task": "Edit y"},
+            ]
+            out_dir = root / "batch"
+            cases = [("Case Demo", "case-demo"), ("a" * 63 + "-more", "a" * 63)]
+            for left, right in cases:
+                tasks[0]["worker"], tasks[1]["worker"] = left, right
+                with self.subTest(left=left, right=right), \
+                     patch.object(adapter, "get_cpu_pct", return_value=20.0), \
+                     patch.object(adapter, "get_free_ram_gb", return_value=24.0), \
+                     patch.object(adapter, "run_task", return_value={"ok": True}) as run:
+                    result = adapter.run_parallel_tasks(tasks, concurrency=1, project=root, store=store, out_dir=out_dir)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["reason"], "duplicate_worker_id")
+                    self.assertEqual(result["executed"], 0)
+                    self.assertFalse(out_dir.exists())
+                    run.assert_not_called()
+
     def test_parallel_run_isolated_caches_and_halts_on_429(self):
         with tempfile.TemporaryDirectory() as td:
             root, store = self._init_project(td, enabled=True)

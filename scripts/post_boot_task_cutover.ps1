@@ -4,11 +4,15 @@ param(
     [switch]$DryRun,
     [switch]$Apply,
     [switch]$Rollback,
+    [switch]$AuditAll,
     [string]$ConfigPath = '',
     [string]$StartupFolder = '',
     [string]$StateRoot = '',
     [string]$BackupRoot = '',
-    [string]$ManifestPath = ''
+    [string]$ManifestPath = '',
+    [string]$SchedulerMockPath = '',
+    [string]$SchedulerBackupRoot = '',
+    [string]$SchedulerManifestPath = ''
 )
 
 Set-StrictMode -Version Latest
@@ -333,6 +337,48 @@ function Get-ConfigEntries([object]$Config, [string]$Name) {
 
 function Save-CutoverManifest([object]$Manifest, [string]$Path) {
     Write-JsonAtomic -Path $Path -Object $Manifest
+}
+
+function Invoke-InstallerSchedulerAudit {
+    param(
+        [string]$Mode,
+        [string]$ProjectRoot,
+        [string]$MockPath,
+        [string]$RepairBackupRoot,
+        [string]$RepairManifestPath
+    )
+
+    $installerPath = Join-Path $ProjectRoot 'scripts\install_post_boot_task.ps1'
+    if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) { throw "scheduler-installer-missing: $installerPath" }
+    $powerShellExe = Join-Path $PSHome 'powershell.exe'
+    $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $installerPath, '-AuditAll')
+    if ($Mode -eq 'Apply') {
+        $arguments += '-Apply'
+    } elseif ($Mode -eq 'Rollback') {
+        $arguments += '-Rollback'
+    } else {
+        $arguments += '-DryRun'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($MockPath)) { $arguments += @('-MockSchedulerPath', $MockPath) }
+    if (-not [string]::IsNullOrWhiteSpace($RepairBackupRoot)) { $arguments += @('-BackupRoot', $RepairBackupRoot) }
+    if (-not [string]::IsNullOrWhiteSpace($RepairManifestPath)) { $arguments += @('-ManifestPath', $RepairManifestPath) }
+
+    $raw = & $powerShellExe @arguments 2>&1
+    $exitCode = $LASTEXITCODE
+    $lines = @($raw | ForEach-Object { [string]$_ } | Where-Object { $_.TrimStart().StartsWith('{') })
+    if ($lines.Count -eq 0) { throw "scheduler-audit-output-missing-json: exit $exitCode" }
+    $payload = $null
+    try {
+        $payload = $lines[-1] | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "scheduler-audit-output-invalid-json: exit $exitCode"
+    }
+    if ($exitCode -ne 0) {
+        $errorText = [string](Get-ObjectProperty $payload 'error')
+        if ([string]::IsNullOrWhiteSpace($errorText)) { $errorText = 'unknown scheduler audit error' }
+        throw "scheduler-audit-$Mode-failed: $errorText"
+    }
+    return $payload
 }
 
 function Invoke-CutoverDryRun([array]$TaskEntries, [array]$ShortcutEntries, [array]$ProtectedNames, [array]$HealthServices, [string]$ProjectRoot, [string]$Folder) {
@@ -674,12 +720,31 @@ try {
         if ($kind -notin @('tcp', 'http')) { throw "config-unsupported-health-kind: $kind" }
     }
 
+    $schedulerAuditResult = $null
+    if ($AuditAll -and $mode -eq 'Apply') {
+        $healthPrecheck = Get-CanonicalHealthReport $healthServices
+        if (-not $healthPrecheck['healthy']) {
+            $names = (Get-RequiredHealthFailureNames $healthPrecheck) -join ', '
+            throw "canonical-health-gate: required service unhealthy before scheduler repair: $names"
+        }
+        $schedulerAuditResult = Invoke-InstallerSchedulerAudit -Mode 'Apply' -ProjectRoot $root -MockPath $SchedulerMockPath -RepairBackupRoot $SchedulerBackupRoot -RepairManifestPath $SchedulerManifestPath
+    }
+
     $result = if ($mode -eq 'Apply') {
         Invoke-CutoverApply $taskEntries $shortcutEntries $protectedNames $healthServices $root $StartupFolder $StateRoot $BackupRoot
     } elseif ($mode -eq 'Rollback') {
         Invoke-CutoverRollback $healthServices $StartupFolder $StateRoot $BackupRoot $ManifestPath
     } else {
         Invoke-CutoverDryRun $taskEntries $shortcutEntries $protectedNames $healthServices $root $StartupFolder
+    }
+    if ($AuditAll) {
+        if ($mode -eq 'DryRun') {
+            $schedulerAuditResult = Invoke-InstallerSchedulerAudit -Mode 'DryRun' -ProjectRoot $root -MockPath $SchedulerMockPath -RepairBackupRoot $SchedulerBackupRoot -RepairManifestPath $SchedulerManifestPath
+        } elseif ($mode -eq 'Rollback') {
+            $schedulerAuditResult = Invoke-InstallerSchedulerAudit -Mode 'Rollback' -ProjectRoot $root -MockPath $SchedulerMockPath -RepairBackupRoot $SchedulerBackupRoot -RepairManifestPath $SchedulerManifestPath
+        }
+        $result['schedulerAudit'] = $schedulerAuditResult
+        $result['schedulerAuditOwner'] = 'scripts/install_post_boot_task.ps1 -AuditAll; cutover legacy rollback completes before inverse scheduler rollback'
     }
     $result['configPath'] = (Get-NormalizedPath $ConfigPath)
     Write-CutoverOutput $result

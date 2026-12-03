@@ -1,10 +1,13 @@
 package com.example.lms.dto;
 
 import com.example.lms.trace.SafeRedactor;
+import com.example.lms.service.guard.PIISanitizer;
 import com.example.lms.service.rag.fusion.RrfScoreBreakdown;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * SSE event payload.
@@ -40,8 +43,30 @@ public record ChatStreamEvent(
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         String evidenceHint,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue
+        com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        ChatResponseDto.AnswerPersistence answerPersistence
 ) {
+        public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
+                Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
+                ScoreDeltaSignal scoreDelta, PipelineSnapshot pipelineSnapshot, DebugFxSignal debugFxSignal,
+                List<TransformerBlockSignal> transformerBlocks, SelectionEntropySignal selectionEntropySignal,
+                ChatResponseDto.GenerationTermination generationTermination, GenerationObservation observation,
+                String evidenceHint, com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue) {
+                this(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId, learningContext,
+                        evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, observation,
+                        evidenceHint, googleSearchRescue, null);
+        }
+
+        public ChatStreamEvent withAnswerPersistence(ChatResponseDto.AnswerPersistence persistence) {
+                return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
+                        learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, observation,
+                        evidenceHint, googleSearchRescue, persistence);
+        }
+
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
                 List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
@@ -55,7 +80,7 @@ public record ChatStreamEvent(
         public ChatStreamEvent withGoogleSearchRescue(com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult result) {
                 return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
                         learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot,
-                        debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination, observation, evidenceHint, result);
+                        debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination, observation, evidenceHint, result, answerPersistence);
         }
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
@@ -81,7 +106,7 @@ public record ChatStreamEvent(
                 return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
                         learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot,
                         debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination,
-                        GenerationObservation.from(trace), ChatResponseDto.evidenceHintFrom(trace), googleSearchRescue);
+                        GenerationObservation.from(trace), ChatResponseDto.evidenceHintFrom(trace), googleSearchRescue, answerPersistence);
         }
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
@@ -303,6 +328,18 @@ public record ChatStreamEvent(
                 Long tookMs,
                 Boolean cancelled
         ) {
+                public static final String PUBLIC_ACTIVITY_FALLBACK_MESSAGE = "질문에 나온 대상의 정보를 확인하고 있습니다";
+                private static final int PUBLIC_ACTIVITY_MESSAGE_MAX_CHARS = 80;
+                private static final int PUBLIC_ACTIVITY_TARGET_MAX_CHARS = 40;
+                private static final int PUBLIC_ACTIVITY_TARGET_MAX_WORDS = 6;
+                private static final Pattern PUBLIC_TARGET_UNSAFE_CHARS = Pattern.compile(
+                        "[\\p{C}<>'\"`\\[\\]{}\\\\/:@=;!?！？]");
+                private static final Pattern QUERY_LIKE_TARGET = Pattern.compile(
+                        "(?:^(?:who|what|when|where|why|how|tell|explain|compare)\\b"
+                                + "|^(?:누구|무엇|뭐|어디|언제|왜|어떻게|알려|설명|비교)(?:\\s|$)"
+                                + "|(?:누구야|누구냐|누구인가요|뭐야|뭔가요|알려줘|비교해줘|설명해줘|주세요|인가요|까요)$)",
+                        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
                 public StatusSignal {
                         phase = cleanSignal(phase);
                         code = cleanSignal(code);
@@ -314,6 +351,88 @@ public record ChatStreamEvent(
                 public static StatusSignal of(String phase, String code, String message,
                                               Long remainingMs, Long tookMs, Boolean cancelled) {
                         return new StatusSignal(phase, code, message, remainingMs, tookMs, cancelled);
+                }
+
+                /**
+                 * Build a public progress label for an observed search/answer stage.
+                 * The target must already be a concise public-search-eligible name;
+                 * private, prompt-like, or malformed candidates never reach the SSE.
+                 */
+                public static String publicActivityMessage(String stage, String publicSearchTargetName) {
+                        String action = switch (canonicalPublicActivityStage(stage)) {
+                                case "analysis", "preparation", "analysis_preparation",
+                                        "question_analysis_started", "search_strategy_started" ->
+                                        "정보를 확인할 방법을 준비하고 있습니다";
+                                case "provider_request", "provider_request_dispatched", "provider_request_sent",
+                                        "source_search_started", "web_search_running", "search_expansion_started" ->
+                                        "공개 검색 요청을 보냈습니다";
+                                case "candidate_sources_filtered", "source_candidates_filtered", "sources_filtered",
+                                        "candidate_filtering", "source_filtering" ->
+                                        "후보 출처를 걸러 확인하고 있습니다";
+                                case "official_source_matched", "verified_source_matched",
+                                        "official_verified_source_matched", "official_or_verified_source_matched",
+                                        "search_verification_started" ->
+                                        "공식 또는 검증된 출처를 확인했습니다";
+                                case "comparison_answer_synthesis", "answer_synthesis", "comparison_synthesis",
+                                        "answer_generation_started", "answer_preparation_ready" ->
+                                        "정보를 비교해 답변을 구성하고 있습니다";
+                                default -> null;
+                        };
+                        if (action == null) {
+                                return PUBLIC_ACTIVITY_FALLBACK_MESSAGE;
+                        }
+                        return composePublicActivityMessage(action, publicSearchTargetName);
+                }
+
+                public static String sanitizedPublicSearchTargetName(String candidate) {
+                        String value = clean(candidate);
+                        if (value == null || !containsLetterOrDigit(value)
+                                || value.length() < 2
+                                || value.length() > PUBLIC_ACTIVITY_TARGET_MAX_CHARS
+                                || value.split("\\s+").length > PUBLIC_ACTIVITY_TARGET_MAX_WORDS
+                                || PUBLIC_TARGET_UNSAFE_CHARS.matcher(value).find()
+                                || QUERY_LIKE_TARGET.matcher(value).find()
+                                || !value.equals(SafeRedactor.redact(value))
+                                || PIISanitizer.containsPrivateData(value)) {
+                                return null;
+                        }
+                        return value;
+                }
+
+                private static String composePublicActivityMessage(String action, String publicSearchTargetName) {
+                        String target = sanitizedPublicSearchTargetName(publicSearchTargetName);
+                        if (target == null) {
+                                return PUBLIC_ACTIVITY_FALLBACK_MESSAGE;
+                        }
+                        return limitUtf16Chars("'" + target + "' " + action, PUBLIC_ACTIVITY_MESSAGE_MAX_CHARS);
+                }
+
+                private static String canonicalPublicActivityStage(String stage) {
+                        String value = clean(stage);
+                        return value == null ? "" : value.toLowerCase(Locale.ROOT)
+                                .replace('-', '_').replace(' ', '_').replace('/', '_');
+                }
+
+                private static String limitUtf16Chars(String value, int maxChars) {
+                        if (value == null || value.length() <= maxChars) {
+                                return value;
+                        }
+                        int end = Math.max(0, maxChars);
+                        if (end < value.length() && end > 0 && Character.isHighSurrogate(value.charAt(end - 1))) {
+                                end--;
+                        }
+                        return value.substring(0, end);
+                }
+
+                private static boolean containsLetterOrDigit(String value) {
+                        for (int offset = 0; offset < value.length();) {
+                                int codePoint = value.codePointAt(offset);
+                                if (Character.isLetterOrDigit(codePoint)) {
+                                        return true;
+                                }
+                                offset += Character.charCount(codePoint);
+                        }
+                        return false;
                 }
         }
 

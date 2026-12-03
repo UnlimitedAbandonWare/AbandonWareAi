@@ -1,7 +1,6 @@
 package com.example.lms.vector;
 
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -94,20 +93,4 @@ public final class EffectiveEmbeddingFingerprint extends EmbeddingFingerprint {
         return c().matches(fpValue);
     }
 
-    /**
-     * Directional legacy-stamp compat: while the lane serves (current view is
-     * not the configured fallback), reads accept both the serving fingerprint
-     * and the fallback fingerprint — segments written during the lane-on/
-     * static-stamp window carry the fallback stamp but are lane-space vectors.
-     * When the fallback itself is effective (lane refused/tripped), strict
-     * self only, so genuinely cross-space vectors stay dropped.
-     */
-    @Override
-    public Set<String> acceptedFingerprints() {
-        EmbeddingFingerprint c = c();
-        if (c == null || c == fallback) {
-            return Set.of(fallback.fingerprint());
-        }
-        return Set.of(c.fingerprint(), fallback.fingerprint());
-    }
 }

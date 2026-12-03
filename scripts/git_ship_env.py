@@ -55,8 +55,16 @@ _NETWORK_ERROR = re.compile(
 
 def resolve_git_exe(explicit=None):
     """Honor an explicit executable, then prefer the project's Git for Windows."""
-    if explicit is not None:
-        return os.fspath(explicit)
+    explicit = explicit if explicit is not None else os.environ.get("AWX_GIT_EXE")
+    if explicit:
+        executable = os.fspath(explicit)
+        if Path(executable).is_file():
+            return str(Path(executable).absolute())
+        if not os.path.dirname(executable):
+            found = shutil.which(executable)
+            if found:
+                return os.path.abspath(found)
+        return executable
     for executable in (r"F:\git\mingw64\bin\git.exe", r"F:\git\cmd\git.exe"):
         if Path(executable).is_file():
             return executable

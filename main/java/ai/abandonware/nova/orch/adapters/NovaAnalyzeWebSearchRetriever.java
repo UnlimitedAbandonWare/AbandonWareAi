@@ -7,6 +7,7 @@ import com.example.lms.search.policy.SearchPolicyDecision;
 import com.example.lms.search.policy.SearchPolicyEngine;
 import com.example.lms.search.provider.WebSearchProvider;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.rag.AnalyzeSearchTimeoutTrace;
 import com.example.lms.service.rag.AnalyzeWebSearchRetriever;
@@ -26,10 +27,15 @@ import org.apache.lucene.analysis.Analyzer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
+import reactor.netty.http.client.PrematureCloseException;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -67,6 +73,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
 
     private static final Logger log = LoggerFactory.getLogger(NovaAnalyzeWebSearchRetriever.class);
     private static final int DEFAULT_SEARCH_ADMISSION_LIMIT = 64;
+    private static final long ADMISSION_RECHECK_NS = TimeUnit.MILLISECONDS.toNanos(10);
 
     private static final Pattern HREF_DQ = Pattern.compile("href=\\\"(https?://[^\\\"\\s>]+)\\\"", Pattern.CASE_INSENSITIVE);
     private static final Pattern HREF_SQ = Pattern.compile("href='(https?://[^'\\s>]+)'", Pattern.CASE_INSENSITIVE);
@@ -141,6 +148,9 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
 
     @Override
     public List<Content> retrieve(Query query) {
+        if (requestCancelled()) {
+            return Collections.emptyList();
+        }
         String originalQuery = (query != null && query.text() != null) ? query.text().trim() : "";
         Map<String, Object> qMeta = com.example.lms.service.rag.QueryUtils.metadata(query);
         Object preparedQueryHash = qMeta.get("web.chatWorkflowPreparedQueryHash");
@@ -262,62 +272,104 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
 
         final String retrievalOriginalQuery = originalQuery;
         final AtomicBoolean preparedOriginalLegFailed = new AtomicBoolean();
+        final AtomicBoolean originalRetryRejected = new AtomicBoolean();
         boolean observedPreparedOriginalTerminalEmpty = false;
         List<String> merged = new ArrayList<>();
         if (!queries.isEmpty()) {
             long phaseStartedNs = System.nanoTime();
-            CompletionService<List<String>> completions =
+            CompletionService<PlannedEvidence> completions =
                     new ExecutorCompletionService<>(searchIoExecutor);
-            List<SubmittedWork<List<String>>> submitted = new ArrayList<>();
-            for (String q : queries) {
-                if (q == null || q.isBlank()) {
-                    continue;
-                }
-                SubmittedWork<List<String>> work = submitLeased(
-                        completions,
-                        ContextPropagation.wrapCallable(() -> {
-                            try {
-                                return webSearchProvider.search(q, reqTopK);
-                            } catch (Exception e) {
-                                if (chatWorkflowQueryPrepared && retrievalOriginalQuery.equals(q)) {
-                                    preparedOriginalLegFailed.set(true);
-                                }
-                                log.debug("[Analyze][nova] web search failed failureReason={} errorType={} queryHash={} queryLength={}",
-                                        analyzeFailureReason(e),
-                                        analyzeErrorType(e),
-                                        SafeRedactor.hashValue(q),
-                                        q.length());
-                                tracePlannedSearchFailure(q, e);
-                                return Collections.emptyList();
-                            }
-                        }),
-                        "planned_search",
-                        deadlineNs,
-                        operationTimeoutMs,
-                        originalQuery);
-                if (work != null) {
-                    submitted.add(work);
-                }
-            }
-
-            if (submitted.isEmpty()) {
-                return Collections.emptyList();
-            }
-
-            int remaining = submitted.size();
-            while (remaining > 0 && remainingMillis(deadlineNs) > 0L) {
+            List<SubmittedWork<PlannedEvidence>> submitted = new ArrayList<>();
+            var submittedFutures = new HashSet<Future<PlannedEvidence>>();
+            List<String> pending = queries.stream().filter(q -> q != null && !q.isBlank()).toList();
+            int nextQuery = 0;
+            int completedCount = 0;
+            boolean lateCompletion = false;
+            while (!requestCancelled() && (nextQuery < pending.size() || completedCount < submitted.size())) {
                 try {
-                    Future<List<String>> completed = pollUntilDeadline(completions, deadlineNs);
+                    Future<PlannedEvidence> completed = completions.poll();
                     if (completed == null) {
-                        break;
+                        long leftNs = deadlineNs - System.nanoTime();
+                        if (leftNs <= 0L) {
+                            break;
+                        }
+                        boolean hasOutstanding = completedCount < submitted.size();
+                        boolean needsAdmission = nextQuery < pending.size();
+                        if (needsAdmission) {
+                            SearchLease lease = tryAcquireSearchLease(deadlineNs, !hasOutstanding);
+                            if (lease != null) {
+                                String q = pending.get(nextQuery);
+                                SubmittedWork<PlannedEvidence> work = submitWithLease(completions,
+                                        ContextPropagation.wrapCallable(() -> {
+                                            try {
+                                                 if (!retrievalOriginalQuery.equals(q)) {
+                                                     return new PlannedEvidence(webSearchProvider.search(q, reqTopK),
+                                                             System.nanoTime(), null);
+                                                 }
+                                                 var observed = TraceStore.withSearchOutcome(
+                                                         () -> webSearchProvider.search(q, reqTopK));
+                                                 return new PlannedEvidence(observed.result(), System.nanoTime(), observed.outcome());
+                                            } catch (Exception e) {
+                                                if (retrievalOriginalQuery.equals(q)) {
+                                                    if (chatWorkflowQueryPrepared) {
+                                                        preparedOriginalLegFailed.set(true);
+                                                    }
+                                                    String reason = analyzeFailureReason(e);
+                                                    if ("auth_failure".equals(reason) || "rate_limited".equals(reason)
+                                                            || "cancelled".equals(reason)) {
+                                                        originalRetryRejected.set(true);
+                                                    }
+                                                }
+                                                tracePlannedSearchFailure(q, e);
+                                                 return new PlannedEvidence(Collections.emptyList(), System.nanoTime(), null);
+                                            }
+                                        }), "planned_search", deadlineNs, originalQuery, lease);
+                                if (work != null) {
+                                    submitted.add(work);
+                                    submittedFutures.add(work.future());
+                                } else if (remainingMillis(deadlineNs) <= 0L) {
+                                    continue;
+                                }
+                                nextQuery++;
+                                continue;
+                            }
+                        }
+                        if (!hasOutstanding) {
+                            break;
+                        }
+                        // Take a completion as soon as it arrives. While more queries are pending,
+                        // also recheck capacity that other requests may have released.
+                        long waitNs = deadlineNs - System.nanoTime();
+                        if (needsAdmission) {
+                            waitNs = Math.min(waitNs, ADMISSION_RECHECK_NS);
+                        }
+                        completed = completions.poll(Math.max(0L, waitNs), TimeUnit.NANOSECONDS);
+                        if (completed == null) {
+                            continue;
+                        }
                     }
-                    remaining--;
+                    if (!submittedFutures.remove(completed)) {
+                        continue;
+                    }
+                    completedCount++;
                     if (completed.isCancelled()) {
                         traceSubsystemFailure();
                         continue;
                     }
                     try {
-                        List<String> part = completed.get();
+                        PlannedEvidence evidence = completed.get();
+                        if (evidence.completedAtNs() - deadlineNs > 0L) {
+                            lateCompletion = true;
+                            continue;
+                        }
+                        List<String> part = evidence.snippets();
+                        if (part == null || part.isEmpty()) {
+                            String reason = hybridFailureReason(evidence.originalHybridOutcome());
+                            if (reason != null) {
+                                originalRetryRejected.set(true);
+                                TraceStore.put("web.analyze.plannedSearch.failureReason", reason);
+                            }
+                        }
                         if (chatWorkflowQueryPrepared
                                 && (part == null || part.isEmpty())
                                 && !preparedOriginalLegFailed.get()) {
@@ -327,6 +379,10 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                             merged.addAll(part);
                         }
                     } catch (Exception e) {
+                        if (rootCause(e) instanceof java.util.concurrent.TimeoutException
+                                && deadlineNs - System.nanoTime() <= 0L) {
+                            lateCompletion = true;
+                        }
                         log.debug("[Analyze][nova] partial search failure failureReason={} errorType={} queryHash={} queryLength={}",
                                 analyzeFailureReason(e),
                                 analyzeErrorType(e),
@@ -341,9 +397,16 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                 }
             }
 
-            boolean timedOut = remaining > 0 && !Thread.currentThread().isInterrupted();
+            boolean timedOut = !requestCancelled() && remainingMillis(deadlineNs) <= 0L
+                    && (lateCompletion || completedCount < submitted.size());
+            if (!requestCancelled() && nextQuery < pending.size() && remainingMillis(deadlineNs) <= 0L) {
+                traceDeadlineExceeded(originalQuery, "planned_search", operationTimeoutMs);
+            }
             cancelAndTrace(submitted, "planner_search", phaseStartedNs,
                     operationTimeoutMs, timedOut, originalQuery);
+            if (submitted.isEmpty() || requestCancelled()) {
+                return Collections.emptyList();
+            }
         }
 
         List<String> flattened = new ArrayList<>();
@@ -371,7 +434,11 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         if (suppressDuplicatePreparedFallback) {
             TraceStore.put("nova.analyze.preparedLegEmptyRetrySuppressed", true);
         }
-        if (dedup.isEmpty() && !routingPlanTimedOut && !suppressDuplicatePreparedFallback) {
+        if (originalRetryRejected.get()) {
+            TraceStore.put("nova.analyze.originalLegRetrySuppressed", true);
+        }
+        if (dedup.isEmpty() && !routingPlanTimedOut && !suppressDuplicatePreparedFallback
+                && !originalRetryRejected.get() && !requestCancelled()) {
             List<String> fallback = searchOriginalWithinDeadline(
                     originalQuery,
                     reqTopK,
@@ -391,7 +458,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             }
         }
 
-        return dedup.values().stream()
+        return requestCancelled() ? Collections.emptyList() : dedup.values().stream()
                 .limit(reqTopK)
                 .map(this::toAttributedContent)
                 .collect(Collectors.toList());
@@ -442,6 +509,25 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         return Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs));
     }
 
+    private static boolean requestCancelled() {
+        var run = ChatRunExecutionContext.current();
+        return Thread.currentThread().isInterrupted() || (run != null && run.isCancellationRequested());
+    }
+
+    private record PlannedEvidence(List<String> snippets, long completedAtNs, String originalHybridOutcome) {}
+
+    private static String hybridFailureReason(String outcome) {
+        if (outcome == null) return null;
+        return switch (outcome) {
+            case "AUTH_OR_CONFIG" -> "auth_failure";
+            case "RATE_LIMIT" -> "rate_limited";
+            case "TIMEOUT_OR_BUDGET" -> "timeout";
+            case "CLIENT_CANCELLED" -> "cancelled";
+            case "EXECUTOR_SATURATED" -> "executor_saturated";
+            default -> null;
+        };
+    }
+
     private static <T> Future<T> pollUntilDeadline(
             CompletionService<T> completions,
             long deadlineNs) throws InterruptedException {
@@ -456,13 +542,16 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             long deadlineNs,
             long operationTimeoutMs,
             String query) {
+        if (requestCancelled()) {
+            return null;
+        }
         if (remainingMillis(deadlineNs) <= 0L) {
             traceDeadlineExceeded(query, stage, operationTimeoutMs);
             return null;
         }
         SearchLease lease;
         try {
-            lease = tryAcquireSearchLease(deadlineNs);
+            lease = tryAcquireSearchLease(deadlineNs, true);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             traceInterruptedPoll(query, interrupted);
@@ -476,7 +565,16 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             }
             return null;
         }
-        LeasedTask<T> leasedTask = new LeasedTask<>(task, lease, Thread.currentThread());
+        return submitWithLease(completions, task, stage, deadlineNs, query, lease);
+    }
+
+    private <T> SubmittedWork<T> submitWithLease(CompletionService<T> completions, Callable<T> task,
+            String stage, long deadlineNs, String query, SearchLease lease) {
+        if (requestCancelled() || remainingMillis(deadlineNs) <= 0L) {
+            lease.close();
+            return null;
+        }
+        LeasedTask<T> leasedTask = new LeasedTask<>(task, lease, Thread.currentThread(), deadlineNs);
         try {
             Future<T> future = completions.submit(leasedTask);
             if (leasedTask.inlineExecutionRejected()) {
@@ -540,7 +638,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         }
     }
 
-    private SearchLease tryAcquireSearchLease(long deadlineNs) throws InterruptedException {
+    private SearchLease tryAcquireSearchLease(long deadlineNs, boolean wait) throws InterruptedException {
         Semaphore permits;
         synchronized (searchAdmissionConfigLock) {
             permits = searchAdmissionPermits;
@@ -549,7 +647,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         try {
             long remainingNs = deadlineNs - System.nanoTime();
             if (remainingNs <= 0L
-                    || !permits.tryAcquire(remainingNs, TimeUnit.NANOSECONDS)) {
+                    || !permits.tryAcquire(wait ? remainingNs : 0L, TimeUnit.NANOSECONDS)) {
                 return null;
             }
             activeSearchLeases.incrementAndGet();
@@ -685,14 +783,17 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         private final Callable<T> delegate;
         private final SearchLease lease;
         private final Thread submittingThread;
+        private final long deadlineNs;
+        private final ChatRunExecutionContext run = ChatRunExecutionContext.current();
         private final AtomicBoolean inlineExecutionRejected = new AtomicBoolean();
         private final AtomicReference<WorkerState> state =
                 new AtomicReference<>(WorkerState.QUEUED);
 
-        private LeasedTask(Callable<T> delegate, SearchLease lease, Thread submittingThread) {
+        private LeasedTask(Callable<T> delegate, SearchLease lease, Thread submittingThread, long deadlineNs) {
             this.delegate = Objects.requireNonNull(delegate);
             this.lease = Objects.requireNonNull(lease);
             this.submittingThread = Objects.requireNonNull(submittingThread);
+            this.deadlineNs = deadlineNs;
         }
 
         @Override
@@ -704,6 +805,12 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                 if (Thread.currentThread() == submittingThread) {
                     inlineExecutionRejected.set(true);
                     throw new RejectedExecutionException("nova_search_inline_execution_rejected");
+                }
+                if (Thread.currentThread().isInterrupted() || (run != null && run.isCancellationRequested())) {
+                    throw new CancellationException("nova_search_cancelled_before_start");
+                }
+                if (deadlineNs - System.nanoTime() <= 0L) {
+                    throw new java.util.concurrent.TimeoutException("nova_search_deadline_before_start");
                 }
                 return delegate.call();
             } finally {
@@ -931,6 +1038,25 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static String analyzeFailureReason(Throwable error) {
+        Throwable cause = error;
+        for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+            if (cause instanceof WebClientResponseException response) {
+                int status = response.getStatusCode().value();
+                if (status == 429) {
+                    return "rate_limited";
+                }
+                if (status == 401 || status == 403) {
+                    return "auth_failure";
+                }
+            }
+            if (cause instanceof EOFException || cause instanceof ClosedChannelException
+                    || cause instanceof PrematureCloseException) {
+                return "transport_closed";
+            }
+            if (cause instanceof RejectedExecutionException) {
+                return "executor_saturated";
+            }
+        }
         Throwable root = rootCause(error);
         String type = root == null ? "" : root.getClass().getSimpleName().toLowerCase(Locale.ROOT);
         if (type.contains("timeout")) {

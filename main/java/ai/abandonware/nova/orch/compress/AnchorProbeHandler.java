@@ -12,7 +12,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -539,14 +538,15 @@ public class AnchorProbeHandler {
             return List.of();
         }
         int cap = maxItems <= 0 ? Integer.MAX_VALUE : maxItems;
-        Map<String, DynamicContextCompressor.ScoredContent> unique = new LinkedHashMap<>();
+        var unique = new ArrayList<DynamicContextCompressor.ScoredContent>();
+        var evidenceKeys = new LinkedHashSet<List<String>>();
         Map<String, Integer> perHost = new HashMap<>();
         for (DynamicContextCompressor.ScoredContent candidate : scored) {
             if (candidate == null || candidate.content() == null) {
                 continue;
             }
-            String key = canonicalEvidenceKey(candidate.content());
-            if (key.isBlank() || unique.containsKey(key)) {
+            var key = canonicalEvidenceKey(candidate.content());
+            if (!key.isEmpty() && evidenceKeys.contains(key)) {
                 continue;
             }
             String host = hostOf(candidate.content()).toLowerCase(Locale.ROOT);
@@ -557,12 +557,13 @@ public class AnchorProbeHandler {
                 }
                 perHost.put(host, n + 1);
             }
-            unique.put(key, candidate);
+            if (!key.isEmpty()) evidenceKeys.add(key);
+            unique.add(candidate);
             if (unique.size() >= cap) {
                 break;
             }
         }
-        return new ArrayList<>(unique.values());
+        return unique;
     }
 
     private static List<DynamicContextCompressor.ScoredContent> selectBalanced(
@@ -667,27 +668,14 @@ public class AnchorProbeHandler {
         return !strongCitationIdentifier(meta).isBlank();
     }
 
-    private static String canonicalEvidenceKey(Content content) {
-        Map<String, Object> meta = metadataOf(content);
-        String source = firstNonBlank(
-                value(meta, "url"),
-                value(meta, "URL"),
-                value(meta, "sourceUrl"),
-                value(meta, "source_url"),
-                value(meta, "link"),
-                value(meta, "href"),
-                value(meta, "canonical"),
-                value(meta, "permalink"),
-                value(meta, "doc_id"),
-                value(meta, "docId"));
-        if (source != null && !source.isBlank()) {
-            return "src:" + source.trim().toLowerCase(Locale.ROOT);
-        }
-        String sourceLabel = value(meta, "source");
-        if (isStrongSourceValue(sourceLabel)) {
-            return "src:" + sourceLabel.trim().toLowerCase(Locale.ROOT);
-        }
-        return "txt:" + normalizeForDedupe(textOf(content));
+    private static List<String> canonicalEvidenceKey(Content content) {
+        var meta = metadataOf(content);
+        String citation = strongCitationIdentifier(meta);
+        String sourceId = value(meta, "sourceId");
+        if (citation.isBlank() && sourceId.isBlank()) return List.of();
+        return List.of(citation, sourceId, value(meta, "sourceRevision"), value(meta, "revision"),
+                value(meta, "locator"), value(meta, "graphPath"), value(meta, "lineStart"),
+                value(meta, "lineEnd"), textOf(content).strip());
     }
 
     private static String strongCitationIdentifier(Map<String, Object> meta) {
@@ -769,21 +757,6 @@ public class AnchorProbeHandler {
             }
         }
         return out;
-    }
-
-    private static String normalizeForDedupe(String text) {
-        if (text == null) {
-            return "";
-        }
-        String s = text
-                .replaceAll("<[^>]+>", " ")
-                .replaceAll("\\s+", " ")
-                .trim()
-                .toLowerCase(Locale.ROOT);
-        if (s.length() > 240) {
-            s = s.substring(0, 240);
-        }
-        return s;
     }
 
     private static String textOf(Content c) {

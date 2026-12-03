@@ -5,6 +5,7 @@ const path = require("node:path");
 const baseUrl = process.env.CHAT_UI_BASE_URL || "http://127.0.0.1:18183/chat-ui";
 const session = `chat-ui-geometry-${process.pid}`;
 const artifactRoot = path.resolve("output", "playwright");
+const localPlaywrightCli = process.env.CHAT_UI_PLAYWRIGHT_CLI || findCachedPlaywrightCli();
 const npxCli = path.join(
     process.env.ProgramFiles || "C:\\Program Files",
     "nodejs",
@@ -13,15 +14,40 @@ const npxCli = path.join(
     "bin",
     "npx-cli.js"
 );
-if (!fs.existsSync(npxCli)) {
+if (!localPlaywrightCli && !fs.existsSync(npxCli)) {
     throw new Error("Node.js npx-cli.js is required for the Playwright geometry contract");
 }
 fs.mkdirSync(artifactRoot, { recursive: true });
 
+function findCachedPlaywrightCli() {
+    // Launch the JS entry point directly so long eval arguments never reach cmd.exe.
+    for (const appData of [process.env.LOCALAPPDATA, process.env.APPDATA]) {
+        if (!appData) continue;
+        const cacheRoot = path.join(appData, "npm-cache", "_npx");
+        if (!fs.existsSync(cacheRoot)) continue;
+
+        let newestEntry;
+        let newestMtime = -Infinity;
+        for (const directory of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
+            if (!directory.isDirectory()) continue;
+            const entry = path.join(cacheRoot, directory.name, "node_modules", "@playwright", "cli", "playwright-cli.js");
+            const metadata = fs.statSync(entry, { throwIfNoEntry: false });
+            if (metadata?.isFile() && metadata.mtimeMs > newestMtime) {
+                newestEntry = entry;
+                newestMtime = metadata.mtimeMs;
+            }
+        }
+        if (newestEntry) return newestEntry;
+    }
+}
+
 function cli(...args) {
+    const launcher = localPlaywrightCli
+        ? [path.resolve(localPlaywrightCli)]
+        : [npxCli, "--yes", "--package=@playwright/cli@latest", "playwright-cli"];
     const result = spawnSync(
         process.execPath,
-        [npxCli, "--yes", "--package=@playwright/cli@latest", "playwright-cli", "--session", session, ...args],
+        [...launcher, "--session", session, ...args],
         { cwd: artifactRoot, encoding: "utf8", windowsHide: true }
     );
     const output = `${result.stdout || ""}${result.stderr || ""}`;
@@ -37,6 +63,11 @@ function parseEval(output) {
         throw new Error(`missing Playwright evaluation result: ${output.trim()}`);
     }
     return JSON.parse(JSON.parse(match[1]));
+}
+
+function measureInBrowser(measure, ...args) {
+    const argumentsJson = JSON.stringify(args);
+    return parseEval(cli("eval", `async () => JSON.stringify(await (${measure})(...${argumentsJson}))`));
 }
 
 function assertGeometry(measurement) {
@@ -62,40 +93,12 @@ function assertGeometry(measurement) {
     if (measurement.wrapperScrollHeight > measurement.wrapperClientHeight + 1) {
         failures.push("chat chrome overflows the fixed wrapper");
     }
-    if (!measurement.decisionRect) {
-        failures.push("Decision ribbon is not measurable");
-    } else if (
-        measurement.decisionRect.left < -1 ||
-        measurement.decisionRect.right > measurement.viewportWidth + 1 ||
-        measurement.decisionRect.bottom > measurement.wrapperBottom + 1
-    ) {
-        failures.push("Decision ribbon escapes the visible chat wrapper");
-    }
-    if (measurement.decisionStages.length !== 6) {
-        failures.push("Decision ribbon does not expose six stages");
-    }
-    for (const stage of measurement.decisionStages) {
-        if (!stage.text) failures.push(`${stage.stage || "unknown"} has no readable text`);
-        if (stage.rect.left < -1 || stage.rect.right > measurement.viewportWidth + 1) {
-            failures.push(`${stage.stage || "unknown"} clips outside the viewport`);
-        }
-        if (stage.clipped) failures.push(`${stage.stage || "unknown"} text is clipped`);
-    }
     if (measurement.viewportWidth <= 760) {
         if (measurement.topBarRect.height > 100) {
             failures.push(`mobile utility bar is too tall (${measurement.topBarRect.height.toFixed(1)}px)`);
         }
-        if (measurement.statusRailRect.height > 252) {
-            failures.push(`mobile status rail is too tall (${measurement.statusRailRect.height.toFixed(1)}px)`);
-        }
-        if (measurement.decisionRect?.height > 112) {
-            failures.push(`mobile Decision ribbon is too tall (${measurement.decisionRect.height.toFixed(1)}px)`);
-        }
         if (measurement.viewportHeight >= 600 && measurement.chatWindowRect.height < 176) {
             failures.push(`mobile transcript is too shallow (${measurement.chatWindowRect.height.toFixed(1)}px)`);
-        }
-        if (measurement.statusPills.length !== 7 || measurement.statusPills.some((pill) => !pill.visible)) {
-            failures.push("mobile status rail does not preserve all seven visible pills");
         }
         for (const item of measurement.topBarItems) {
             if (item.clipped) failures.push(`${item.name} clips inside the mobile utility bar`);
@@ -114,17 +117,46 @@ function assertGeometry(measurement) {
         if (measurement.topBarItemOverlap) {
             failures.push("mobile utility bar items overlap");
         }
+        const navRect = measurement.topBarItems.find((item) => item.name === "navigation")?.rect;
+        const minMenuTop = (navRect ? navRect.bottom : measurement.topBarRect.bottom) - 3;
         if (
             !measurement.adminMenuRect ||
-            measurement.adminMenuRect.top < measurement.topBarRect.bottom + 4 ||
+            measurement.adminMenuRect.top < minMenuTop ||
             measurement.adminMenuRect.left < -1 ||
             measurement.adminMenuRect.right > measurement.viewportWidth + 1
         ) {
-            failures.push("mobile Admin tools menu is not anchored below the utility bar");
+            failures.push("mobile Admin tools menu is not anchored below the navigation control");
         }
     }
     if (failures.length > 0) {
         throw new Error(`${measurement.viewportWidth}x${measurement.viewportHeight}: ${failures.join(", ")}`);
+    }
+}
+
+function assertInspectorGeometry(measurement) {
+    const { viewportWidth, viewportHeight, statusRail, decision, stages } = measurement;
+    const failures = [];
+    const visibleInDrawer = ({ rect, scrollport }) => rect.width > 0 && rect.height > 0 &&
+        rect.left >= scrollport.left - 1 && rect.right <= scrollport.right + 1 &&
+        rect.top >= scrollport.top - 1 && rect.bottom <= scrollport.bottom + 1;
+    if (!measurement.inspectorModal || !measurement.answerToolsOpen || !measurement.exportOpen) {
+        failures.push("Inspector and both answer-tools disclosures must open through their controls");
+    }
+    if (!visibleInDrawer(statusRail)) failures.push("status rail escapes the visible Inspector");
+    if (measurement.visiblePills !== 7) failures.push("status rail does not expose seven visible pills");
+    if (!visibleInDrawer(decision)) failures.push("Decision ribbon escapes the visible Inspector");
+    if (stages.length !== 6) failures.push("Decision ribbon does not expose six stages");
+    for (const stage of stages) {
+        if (!stage.text) failures.push(`${stage.name} has no readable text`);
+        if (!visibleInDrawer(stage)) failures.push(`${stage.name} escapes the visible Inspector`);
+        if (stage.clipped) failures.push(`${stage.name} text is clipped`);
+    }
+    if (viewportWidth <= 760) {
+        if (statusRail.rect.height > 252) failures.push("mobile status rail exceeds 252px");
+        if (decision.rect.height > 112) failures.push("mobile Decision ribbon exceeds 112px");
+    }
+    if (failures.length) {
+        throw new Error(`${viewportWidth}x${viewportHeight} Inspector: ${failures.join(", ")}`);
     }
 }
 
@@ -143,8 +175,8 @@ function assertOpenDiagnosticsGeometry(measurement) {
     if (measurement.wrapperScrollHeight > measurement.wrapperClientHeight + 1) {
         failures.push("open Diagnostics overflows the fixed wrapper");
     }
-    if (!measurement.inputHitTestable) {
-        failures.push("input center is not hit-testable while Diagnostics is open");
+    if (!measurement.inputHitTestableAfterClose) {
+        failures.push("input center is not hit-testable after closing the Inspector");
     }
     if (measurement.diagnosticsOverflowY !== "auto" || measurement.diagnosticsHeight <= 0) {
         failures.push("Diagnostics detail is not a usable internal scroll owner");
@@ -179,6 +211,9 @@ function assertStoppedTerminalGeometry(measurement) {
     }
     if (measurement.diagnosticsSummary !== "Response stopped · user cancelled") {
         failures.push("stopped primary diagnostic is not visible");
+    }
+    if (!measurement.diagnosticsSummaryHitTestable) {
+        failures.push("stopped primary diagnostic is not reachable inside the Inspector");
     }
     if (failures.length > 0) {
         throw new Error(`390x700 stopped-terminal: ${failures.join(", ")}`);
@@ -224,22 +259,266 @@ function assertSelectionEntropyGeometry(measurement) {
     }
 }
 
-function assertMechanismGeometry(measurementsList) {
-    for (const m of measurementsList) {
-        const failures = [];
-        if (!m?.panelRect) failures.push("mechanism panel is not measurable");
-        if (m?.documentScrollWidth > m?.viewportWidth + 1) failures.push("open mechanism map overflows horizontally");
-        if (m?.nodeCount !== 7) failures.push(`expected 7 mechanism nodes, got ${m?.nodeCount}`);
-        if (m?.minNodeHeight < 43.5) failures.push(`mechanism node below 44px touch target (${m.minNodeHeight.toFixed(1)}px)`);
-        if (m?.clippedNodes > 0) failures.push(`${m.clippedNodes} mechanism nodes clip outside viewport`);
-        if (failures.length > 0) {
-            throw new Error(`${m.viewportWidth}x${m.viewportHeight} mechanism-map: ${failures.join(", ")}`);
-        }
+function assertCubeGeometry(measurement) {
+    const { scenario, viewportWidth, viewportHeight, cubeRect, stageRect, svgRect } = measurement;
+    const failures = [];
+    const fitsHorizontally = (rect, container) => rect &&
+        rect.left >= container.left - 1 && rect.right <= container.right + 1;
+    const viewport = { left: 0, right: viewportWidth };
+    if (measurement.documentScrollWidth > viewportWidth) failures.push("document overflows horizontally");
+    if (!measurement.inputHitTestable) failures.push("message input center is not hit-testable");
+    if (!cubeRect || cubeRect.width <= 180) failures.push("cube container must be wider than 180px");
+    if (!svgRect || Math.min(svgRect.width, svgRect.height) <= 22) {
+        failures.push("cube SVG is missing or crushed to 22px or less");
     }
+    if (!stageRect || !fitsHorizontally(stageRect, viewport) ||
+        !fitsHorizontally(cubeRect, stageRect) || !cubeRect || !fitsHorizontally(svgRect, cubeRect)) {
+        failures.push("cube stage clips horizontally");
+    }
+    if (scenario === "U01 wait cube") {
+        if (measurement.blockCount === 0) failures.push("Transformer Block stage was not rendered");
+        if (!measurement.stopHitTestable) failures.push("progress Stop center is not hit-testable");
+    } else {
+        if (!measurement.mapOpen) failures.push("mechanism map disclosure is closed");
+        if (measurement.nodeCount !== 7) failures.push(`expected seven mechanism nodes, got ${measurement.nodeCount}`);
+    }
+    for (const { name, rect, enabled } of measurement.targets) {
+        if (!enabled || !rect || Math.min(rect.width, rect.height) < 44) {
+            failures.push(`${name} must be an enabled 44×44px touch target`);
+        }
+        if (!fitsHorizontally(rect, viewport)) failures.push(`${name} clips horizontally`);
+    }
+    if (failures.length) {
+        throw new Error(`${viewportWidth}x${viewportHeight} ${scenario}: ${failures.join(", ")}`);
+    }
+}
+
+async function measureViewport(includeDiagnostics) {
+    const rect = (node) => node.getBoundingClientRect().toJSON();
+    const hitsCenter = (node) => {
+        const { left, top, width, height } = rect(node);
+        return width > 0 && height > 0 &&
+            node.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    };
+    const clipped = (node) => node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1;
+    const overlaps = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) *
+        Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)) > 1;
+    const wrapper = document.querySelector(".chat-area-wrapper");
+    const composer = document.querySelector(".composer");
+    const input = document.querySelector("#messageInput");
+    const transcript = document.querySelector("#chatWindow");
+    const topBar = document.querySelector(".top-utility-bar");
+    const topBarItems = [
+        ["brand", ".brand-mark"], ["navigation", ".app-menu-bar"], ["model", "[data-current-model]"]
+    ].map(([name, selector]) => {
+        const node = document.querySelector(selector);
+        return { name, rect: rect(node), clipped: clipped(node) };
+    });
+    const adminTools = document.querySelector(".admin-tools");
+    adminTools.querySelector("summary").click();
+    const adminMenuRect = rect(document.querySelector(".admin-tools-menu"));
+    adminTools.querySelector("summary").click();
+
+    const dimensions = { viewportWidth: innerWidth, viewportHeight: innerHeight };
+    const chrome = {
+        ...dimensions,
+        documentScrollWidth: document.documentElement.scrollWidth,
+        ragIntroRect: rect(document.querySelector("[data-rag-intro]")),
+        wrapperBottom: rect(wrapper).bottom,
+        wrapperScrollHeight: wrapper.scrollHeight,
+        wrapperClientHeight: wrapper.clientHeight,
+        composerBottom: rect(composer).bottom,
+        inputBottom: rect(input).bottom,
+        inputHitTestable: hitsCenter(input),
+        chatWindowOverflowY: getComputedStyle(transcript).overflowY,
+        chatWindowRect: rect(transcript),
+        topBarRect: rect(topBar),
+        topBarItems,
+        topBarInteractive: Array.from(topBar.querySelectorAll("a, summary"))
+            .filter((node) => rect(node).height > 0)
+            .map((node) => ({
+                name: (node.textContent || node.getAttribute("aria-label") || node.tagName).trim(),
+                height: rect(node).height
+            })),
+        topBarItemOverlap: topBarItems.some((item, index) =>
+            topBarItems.slice(index + 1).some((other) => overlaps(item.rect, other.rect))),
+        adminMenuRect
+    };
+
+    const trigger = document.querySelector("#inspectorTrigger");
+    trigger.closest(".workspace-menu").querySelector("summary").click();
+    trigger.click();
+    const drawer = document.querySelector("#chatInspector");
+    if (!drawer.matches(":modal")) throw new Error("Inspector trigger did not open a modal dialog");
+    await Promise.all(drawer.getAnimations().map((animation) => animation.finished));
+    const drawerBody = drawer.querySelector(".inspector-body");
+    const answerTools = drawer.querySelector(".answer-tools:not([data-conversation-export])");
+    const exportTools = drawer.querySelector(".answer-tools[data-conversation-export]");
+    const openDisclosure = (details) => {
+        if (!details.open) details.querySelector(":scope > summary").click();
+    };
+    openDisclosure(answerTools);
+    openDisclosure(exportTools);
+
+    const scrollport = () => {
+        const bounds = rect(drawerBody);
+        return {
+            left: bounds.left + drawerBody.clientLeft,
+            right: bounds.left + drawerBody.clientLeft + drawerBody.clientWidth,
+            top: Math.max(0, bounds.top),
+            bottom: Math.min(innerHeight, bounds.bottom)
+        };
+    };
+    const rail = drawer.querySelector(".status-rail");
+    const ribbon = drawer.querySelector("#decisionRibbon");
+    rail.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const railBounds = { rect: rect(rail), scrollport: scrollport() };
+    const visiblePills = Array.from(rail.querySelectorAll(".status-pill"))
+        .filter((node) => rect(node).width > 0 && rect(node).height > 0).length;
+    ribbon.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const ribbonScrollport = scrollport();
+    const inspector = {
+        ...dimensions,
+        inspectorModal: drawer.matches(":modal"),
+        answerToolsOpen: answerTools.open,
+        exportOpen: exportTools.open,
+        statusRail: railBounds,
+        visiblePills,
+        decision: { rect: rect(ribbon), scrollport: ribbonScrollport },
+        stages: Array.from(ribbon.querySelectorAll("[data-decision-stage]")).map((node) => ({
+            name: node.dataset.decisionStage,
+            text: node.textContent.trim(),
+            clipped: clipped(node),
+            rect: rect(node),
+            scrollport: ribbonScrollport
+        }))
+    };
+
+    const disclosure = answerTools.querySelector('[data-testid="chat-diagnostics"]');
+    const summary = disclosure.querySelector(":scope > summary");
+    let diagnostics;
+    if (includeDiagnostics) {
+        openDisclosure(disclosure);
+        const detail = disclosure.querySelector(".diagnostics-stack");
+        detail.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const detailRect = rect(detail);
+        const disclosureRect = rect(disclosure);
+        const visible = scrollport();
+        diagnostics = {
+            ...dimensions,
+            closedWrapperClientHeight: chrome.wrapperClientHeight,
+            wrapperBottom: rect(wrapper).bottom,
+            wrapperScrollHeight: wrapper.scrollHeight,
+            wrapperClientHeight: wrapper.clientHeight,
+            composerBottom: rect(composer).bottom,
+            inputBottom: rect(input).bottom,
+            diagnosticsOpen: disclosure.open,
+            diagnosticsHeight: detailRect.height,
+            diagnosticsTop: detailRect.top,
+            diagnosticsBottom: detailRect.bottom,
+            diagnosticsVisibleHeight: Math.max(0,
+                Math.min(detailRect.bottom, disclosureRect.bottom, visible.bottom) -
+                Math.max(detailRect.top, disclosureRect.top, visible.top)),
+            disclosureTop: disclosureRect.top,
+            disclosureBottom: disclosureRect.bottom,
+            diagnosticsOverflowY: getComputedStyle(detail).overflowY
+        };
+        summary.click();
+    }
+    summary.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const diagnosticsSummary = document.querySelector("#diagnosticsSummary").textContent.trim();
+    const diagnosticsSummaryHitTestable = hitsCenter(summary);
+    exportTools.querySelector(":scope > summary").click();
+    answerTools.querySelector(":scope > summary").click();
+    drawer.close();
+    if (diagnostics) diagnostics.inputHitTestableAfterClose = hitsCenter(input);
+    return { chrome, inspector, diagnostics, diagnosticsSummary, diagnosticsSummaryHitTestable };
+}
+
+function measureCubes() {
+    const rect = (node) => node?.getBoundingClientRect().toJSON() || null;
+    const hitsCenter = (node) => {
+        const bounds = rect(node);
+        return Boolean(bounds?.width && bounds.height && node.contains(
+            document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)));
+    };
+    const target = (name, node) => ({ name, rect: rect(node), enabled: Boolean(node && !node.disabled) });
+    const measurePage = (scenario) => ({
+        scenario,
+        viewportWidth: innerWidth,
+        viewportHeight: innerHeight,
+        documentScrollWidth: document.documentElement.scrollWidth,
+        inputHitTestable: hitsCenter(document.querySelector("#messageInput"))
+    });
+    const transcript = document.querySelector("#chatWindow");
+    const composerStop = document.querySelector("#stopBtn");
+    const pending = document.createElement("article");
+    pending.className = "message assistant";
+    transcript.replaceChildren(pending);
+    setComposerBusy(true, true);
+    composerStop.disabled = false;
+    markAssistantClientWait(pending, 1000);
+    updateAssistantWaitProgress(pending, { code: "answer_generation_started" });
+    window.AwxChatProgressView.observeBlocks(pending, {
+        status: "running",
+        blocks: [{ id: "model", label: "Transformer Block", status: "running" }]
+    });
+    transcript.scrollTop = transcript.scrollHeight;
+    const progress = pending.querySelector(".chat-wait-progress[data-chat-progress-view]");
+    const waitCube = progress?.querySelector(":scope > .chat-wait-cube");
+    const waitSvg = waitCube?.querySelector("svg.chat-wait-cube__svg");
+    const stop = progress?.querySelector(".chat-progress-stop");
+    const wait = {
+        ...measurePage("U01 wait cube"),
+        stageRect: rect(progress),
+        cubeRect: rect(waitCube),
+        svgRect: rect(waitSvg),
+        blockCount: waitSvg?.querySelectorAll("[data-tesseract-blocks] > [data-block-id]").length ?? 0,
+        stopHitTestable: hitsCenter(stop),
+        targets: [target("progress Stop", stop)]
+    };
+
+    setComposerBusy(false);
+    composerStop.disabled = true;
+    const answer = document.createElement("article");
+    answer.className = "message assistant";
+    answer.dataset.state = "ready";
+    answer.dataset.sessionId = "1";
+    answer.dataset.turnId = "1";
+    answer.textContent = "Answer [1]";
+    transcript.replaceChildren(answer);
+    window.ChatEvidenceGraph.restore(answer, {
+        sessionId: 1,
+        turnId: 1,
+        answerText: answer.textContent,
+        evidence: [{ id: 1, title: "Geometry fixture source", source: "https://example.test/source" }]
+    });
+    const mechanismProjection = window.AwxChatMechanismProjection.buildMechanismProjection(null, {}, {
+        executionTrace: { facts: { "rag.dynamic.route": "WEB_SEARCH_RAG", observedModel: "gpt-6.2-sol" } }
+    });
+    window.AwxChatProgressView.restore(answer, { observedModel: "gpt-6.2-sol", mechanismProjection });
+    const panel = transcript.querySelector("[data-chat-mechanism]");
+    if (panel && !panel.open) panel.querySelector(":scope > summary").click();
+    const map = panel?.querySelector(".chat-mechanism-map");
+    const nodes = Array.from(map?.querySelectorAll(".chat-mechanism-node") || []);
+    const mechanism = {
+        ...measurePage("U02 mechanism map"),
+        mapOpen: panel?.open === true,
+        stageRect: rect(map),
+        cubeRect: rect(map?.querySelector(".chat-mechanism-cube-row")),
+        svgRect: rect(map?.querySelector("svg.chat-mechanism-cube-svg")),
+        nodeCount: nodes.length,
+        targets: [
+            ...nodes.map((node) => target(`mechanism node ${node.dataset.nodeId}`, node)),
+            target("mechanism Sources jump", map?.querySelector(".chat-mechanism-jump-sources"))
+        ]
+    };
+    return [wait, mechanism];
 }
 
 const viewports = [
     { width: 320, height: 760 },
+    { width: 360, height: 900 },
     { width: 375, height: 900 },
     { width: 390, height: 700 },
     { width: 639, height: 900 },
@@ -248,126 +527,34 @@ const viewports = [
     { width: 1440, height: 900 }
 ];
 const zoomEquivalentViewport = { width: 640, height: 450 };
+const cubeWidths = new Set([320, 360, 390, 760, 1024, 1440]);
 const measurements = [];
+const inspectorMeasurements = [];
 const openDiagnosticsMeasurements = [];
+const cubeMeasurements = [];
 let stoppedTerminalMeasurement = null;
 let zoomEquivalentMeasurement = null;
 let selectionEntropyMeasurement = null;
-const mechanismMeasurements = [];
 
 try {
     cli("open", baseUrl);
     for (const viewport of [...viewports, zoomEquivalentViewport]) {
         cli("resize", String(viewport.width), String(viewport.height));
-        cli("eval", "window.scrollTo(0, document.documentElement.scrollHeight)");
-        const wrapper = parseEval(cli(
-            "eval",
-            "JSON.stringify((() => {" +
-                "const node=document.querySelector('.chat-area-wrapper');" +
-                "return {rect:node.getBoundingClientRect().toJSON(),scrollHeight:node.scrollHeight,clientHeight:node.clientHeight};" +
-            "})())"
-        ));
-        const composer = parseEval(cli("eval", "JSON.stringify(document.querySelector('.composer').getBoundingClientRect().toJSON())"));
-        const input = parseEval(cli("eval", "JSON.stringify(document.querySelector('#messageInput').getBoundingClientRect().toJSON())"));
-        const page = parseEval(cli("eval", "JSON.stringify({viewportWidth:innerWidth,viewportHeight:innerHeight,documentScrollWidth:document.documentElement.scrollWidth,scrollY:window.scrollY,ragIntroRect:document.querySelector('[data-rag-intro]')?.getBoundingClientRect().toJSON()||null})"));
-        const inputHitTestable = parseEval(cli("eval", "JSON.stringify((() => { const i=document.querySelector('#messageInput'); const r=i.getBoundingClientRect(); const h=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2); return h===i||i.contains(h); })())"));
-        const wrapperOverflowY = parseEval(cli("eval", "JSON.stringify(getComputedStyle(document.querySelector('.chat-area-wrapper')).overflowY)"));
-        const chatWindowOverflowY = parseEval(cli("eval", "JSON.stringify(getComputedStyle(document.querySelector('#chatWindow')).overflowY)"));
-        const decision = parseEval(cli(
-            "eval",
-            "JSON.stringify((() => {" +
-                "const root=document.querySelector('#decisionRibbon');" +
-                "const rect=root?.getBoundingClientRect();" +
-                "return {" +
-                    "rect:rect?rect.toJSON():null," +
-                    "stages:Array.from(document.querySelectorAll('#decisionRibbon [data-decision-stage]')).map((node)=>({" +
-                        "stage:node.dataset.decisionStage," +
-                        "rect:node.getBoundingClientRect().toJSON()," +
-                        "text:(node.textContent||'').trim()," +
-                        "clipped:node.scrollWidth>node.clientWidth+1||node.scrollHeight>node.clientHeight+1" +
-                    "}))" +
-                "};" +
-            "})())"
-        ));
-        const compactChrome = parseEval(cli(
-            "eval",
-            "JSON.stringify((() => {" +
-                "const rect=(node)=>node.getBoundingClientRect().toJSON();" +
-                "const clipped=(node)=>node.scrollWidth>node.clientWidth+1||node.scrollHeight>node.clientHeight+1;" +
-                "const overlaps=(a,b)=>Math.max(0,Math.min(a.right,b.right)-Math.max(a.left,b.left))*Math.max(0,Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top))>1;" +
-                "const topBar=document.querySelector('.top-utility-bar');" +
-                "const topBarNodes=[['brand',document.querySelector('.brand-mark')],['navigation',document.querySelector('.app-menu-bar')],['model',document.querySelector('[data-current-model]')]];" +
-                "const topBarItems=topBarNodes.map(([name,node])=>({name,rect:rect(node),clipped:clipped(node)}));" +
-                "const visibleControls=Array.from(document.querySelectorAll('.top-utility-bar a,.top-utility-bar summary')).filter((node)=>node.getClientRects().length>0);" +
-                "const topBarInteractive=visibleControls.map((node)=>({name:(node.textContent||node.getAttribute('aria-label')||node.tagName).trim(),height:rect(node).height}));" +
-                "const topBarItemOverlap=topBarItems.some((item,index)=>topBarItems.slice(index+1).some((other)=>overlaps(item.rect,other.rect)));" +
-                "const adminTools=document.querySelector('.admin-tools');" +
-                "adminTools.open=true;" +
-                "const adminMenuRect=rect(document.querySelector('.admin-tools-menu'));" +
-                "adminTools.open=false;" +
-                "const statusRail=document.querySelector('.status-rail');" +
-                "const statusPills=Array.from(document.querySelectorAll('.status-pill')).map((node)=>({visible:node.getClientRects().length>0,rect:rect(node)}));" +
-                "return {topBarRect:rect(topBar),topBarItems,topBarInteractive,topBarItemOverlap,adminMenuRect,statusRailRect:rect(statusRail),statusPills,chatWindowRect:rect(document.querySelector('#chatWindow'))};" +
-            "})())"
-        ));
-        const measurement = {
-            ...page,
-            scrollY: page.scrollY,
-            wrapperTop: wrapper.rect.top,
-            wrapperBottom: wrapper.rect.bottom,
-            wrapperScrollHeight: wrapper.scrollHeight,
-            wrapperClientHeight: wrapper.clientHeight,
-            composerTop: composer.top,
-            composerBottom: composer.bottom,
-            inputTop: input.top,
-            inputBottom: input.bottom,
-            inputHitTestable,
-            wrapperOverflowY,
-            chatWindowOverflowY,
-            decisionRect: decision.rect,
-            decisionStages: decision.stages,
-            ...compactChrome
-        };
-        if (viewport === zoomEquivalentViewport) {
-            zoomEquivalentMeasurement = measurement;
+        const isZoomEquivalent = viewport === zoomEquivalentViewport;
+        const { chrome, inspector, diagnostics } = measureInBrowser(measureViewport, !isZoomEquivalent);
+        if (chrome.viewportWidth !== viewport.width || chrome.viewportHeight !== viewport.height) {
+            throw new Error("Playwright did not apply the requested viewport");
+        }
+        inspectorMeasurements.push(inspector);
+        process.stdout.write(JSON.stringify({ scenario: "inspector", ...inspector }) + "\n");
+        if (isZoomEquivalent) {
+            zoomEquivalentMeasurement = chrome;
         } else {
-            measurements.push(measurement);
+            measurements.push(chrome);
+            openDiagnosticsMeasurements.push(diagnostics);
+            process.stdout.write(JSON.stringify({ scenario: "open-diagnostics", ...diagnostics }) + "\n");
         }
-        process.stdout.write(`${JSON.stringify(measurement)}\n`);
-        if (viewport !== zoomEquivalentViewport) {
-            cli("eval", "document.querySelector('[data-testid=\"chat-diagnostics\"]').open=true");
-            cli("eval", "window.scrollTo(0, document.documentElement.scrollHeight)");
-            const openDiagnostics = parseEval(cli(
-                "eval",
-                "JSON.stringify((() => {" +
-                    "const wrapper=document.querySelector('.chat-area-wrapper');" +
-                    "const composer=document.querySelector('.composer');" +
-                    "const input=document.querySelector('#messageInput');" +
-                    "const detail=document.querySelector('.diagnostics-stack');" +
-                    "const disclosure=document.querySelector('[data-testid=\"chat-diagnostics\"]');" +
-                    "const wrapperRect=wrapper.getBoundingClientRect();" +
-                    "const composerRect=composer.getBoundingClientRect();" +
-                    "const inputRect=input.getBoundingClientRect();" +
-                    "const detailRect=detail.getBoundingClientRect();" +
-                    "const disclosureRect=disclosure.getBoundingClientRect();" +
-                    "const hit=document.elementFromPoint(inputRect.left+inputRect.width/2,inputRect.top+inputRect.height/2);" +
-                    "const diagnosticsVisibleHeight=Math.max(0,Math.min(detailRect.bottom,disclosureRect.bottom)-Math.max(detailRect.top,disclosureRect.top));" +
-                    "return {" +
-                        "scenario:'open-diagnostics',viewportWidth:innerWidth,viewportHeight:innerHeight," +
-                        "wrapperBottom:wrapperRect.bottom,wrapperScrollHeight:wrapper.scrollHeight,wrapperClientHeight:wrapper.clientHeight," +
-                        "composerBottom:composerRect.bottom,inputBottom:inputRect.bottom,inputHitTestable:hit===input||input.contains(hit)," +
-                        "diagnosticsOpen:disclosure.open===true,diagnosticsHeight:detailRect.height,diagnosticsTop:detailRect.top,diagnosticsBottom:detailRect.bottom," +
-                        "diagnosticsVisibleHeight,disclosureTop:disclosureRect.top,disclosureBottom:disclosureRect.bottom," +
-                        "diagnosticsOverflowY:getComputedStyle(detail).overflowY" +
-                    "};" +
-                "})())"
-            ));
-            openDiagnostics.closedWrapperClientHeight = wrapper.clientHeight;
-            openDiagnosticsMeasurements.push(openDiagnostics);
-            process.stdout.write(`${JSON.stringify(openDiagnostics)}\n`);
-            assertOpenDiagnosticsGeometry(openDiagnostics);
-            cli("eval", "document.querySelector('[data-testid=\"chat-diagnostics\"]').open=false");
-        }
+        process.stdout.write(JSON.stringify({ scenario: "chat-chrome", ...chrome }) + "\n");
     }
     cli("resize", "390", "700");
     cli(
@@ -379,31 +566,13 @@ try {
             "return true;" +
         "})()"
     );
-    cli("eval", "window.scrollTo(0, document.documentElement.scrollHeight)");
-    stoppedTerminalMeasurement = parseEval(cli(
-        "eval",
-        "JSON.stringify((() => {" +
-            "const wrapper=document.querySelector('.chat-area-wrapper');" +
-            "const composer=document.querySelector('.composer');" +
-            "const input=document.querySelector('#messageInput');" +
-            "const wrapperRect=wrapper.getBoundingClientRect();" +
-            "const composerRect=composer.getBoundingClientRect();" +
-            "const inputRect=input.getBoundingClientRect();" +
-            "const hit=document.elementFromPoint(inputRect.left+inputRect.width/2,inputRect.top+inputRect.height/2);" +
-            "return {" +
-                "scenario:'stopped-terminal'," +
-                "viewportWidth:innerWidth," +
-                "viewportHeight:innerHeight," +
-                "wrapperBottom:wrapperRect.bottom," +
-                "wrapperScrollHeight:wrapper.scrollHeight," +
-                "wrapperClientHeight:wrapper.clientHeight," +
-                "composerBottom:composerRect.bottom," +
-                "inputHitTestable:hit===input||input.contains(hit)," +
-                "diagnosticsSummary:(document.querySelector('#diagnosticsSummary').textContent||'').trim()" +
-            "};" +
-        "})())"
-    ));
-    process.stdout.write(`${JSON.stringify(stoppedTerminalMeasurement)}\n`);
+    const stopped = measureInBrowser(measureViewport, false);
+    stoppedTerminalMeasurement = {
+        ...stopped.chrome,
+        diagnosticsSummary: stopped.diagnosticsSummary,
+        diagnosticsSummaryHitTestable: stopped.diagnosticsSummaryHitTestable
+    };
+    process.stdout.write(JSON.stringify({ scenario: "stopped-terminal", ...stoppedTerminalMeasurement }) + "\n");
     cli(
         "eval",
         "(() => {" +
@@ -440,27 +609,16 @@ try {
         "})())"
     ));
     process.stdout.write(`${JSON.stringify(selectionEntropyMeasurement)}\n`);
-    for (const mv of [{ width: 390, height: 700 }, { width: 320, height: 760 }]) {
-        cli("resize", String(mv.width), String(mv.height));
-        const mechMeasure = parseEval(cli(
-            "eval",
-            "JSON.stringify((() => {" +
-                "const chatWindow=document.querySelector('#chatWindow');" +
-                "const bubble=document.createElement('article');" +
-                "bubble.className='message assistant';bubble.dataset.state='ready';bubble.textContent='Answer';" +
-                "chatWindow.replaceChildren(bubble);" +
-                "const proj=window.AwxChatMechanismProjection?.buildMechanismProjection?.(null,{},{executionTrace:{facts:{'rag.dynamic.route':'WEB_SEARCH_RAG',observedModel:'gpt-6.2-sol'}}});" +
-                "window.AwxChatProgressView?.restore?.(bubble,{observedModel:'gpt-6.2-sol',mechanismProjection:proj},false);" +
-                "const panel=document.querySelector('[data-chat-mechanism]');" +
-                "if(panel) panel.open=true;" +
-                "const nodes=Array.from(panel?.querySelectorAll('.chat-mechanism-node')||[]);" +
-                "const heights=nodes.map((n)=>n.getBoundingClientRect().height);" +
-                "const clippedNodes=nodes.filter((n)=>{const r=n.getBoundingClientRect();return r.left<-1||r.right>innerWidth+1;}).length;" +
-                "return {scenario:'mechanism-map',viewportWidth:innerWidth,viewportHeight:innerHeight,documentScrollWidth:document.documentElement.scrollWidth,panelRect:panel?.getBoundingClientRect().toJSON()||null,nodeCount:nodes.length,minNodeHeight:heights.length?Math.min(...heights):0,clippedNodes};" +
-            "})())"
-        ));
-        mechanismMeasurements.push(mechMeasure);
-        process.stdout.write(`${JSON.stringify(mechMeasure)}\n`);
+    for (const viewport of viewports.filter(({ width }) => cubeWidths.has(width))) {
+        cli("resize", String(viewport.width), String(viewport.height));
+        const cubes = measureInBrowser(measureCubes);
+        for (const cube of cubes) {
+            if (cube.viewportWidth !== viewport.width || cube.viewportHeight !== viewport.height) {
+                throw new Error("Playwright did not apply the requested cube viewport");
+            }
+            cubeMeasurements.push(cube);
+            process.stdout.write(JSON.stringify(cube) + "\n");
+        }
     }
 } finally {
     try {
@@ -470,16 +628,26 @@ try {
     }
 }
 
-for (const measurement of measurements) {
-    assertGeometry(measurement);
+const failures = [];
+function verify(check, measurement) {
+    try {
+        check(measurement);
+    } catch (error) {
+        failures.push(error.message);
+    }
 }
-assertStoppedTerminalGeometry(stoppedTerminalMeasurement);
-assertZoomEquivalentGeometry(zoomEquivalentMeasurement);
-assertSelectionEntropyGeometry(selectionEntropyMeasurement);
-assertMechanismGeometry(mechanismMeasurements);
+for (const measurement of measurements) verify(assertGeometry, measurement);
+for (const measurement of inspectorMeasurements) verify(assertInspectorGeometry, measurement);
+for (const measurement of openDiagnosticsMeasurements) verify(assertOpenDiagnosticsGeometry, measurement);
+for (const measurement of cubeMeasurements) verify(assertCubeGeometry, measurement);
+verify(assertStoppedTerminalGeometry, stoppedTerminalMeasurement);
+verify(assertZoomEquivalentGeometry, zoomEquivalentMeasurement);
+verify(assertSelectionEntropyGeometry, selectionEntropyMeasurement);
+if (failures.length) throw new Error("Geometry contracts failed:\n" + failures.join("\n"));
 process.stdout.write("chat-ui stopped-terminal geometry contract passed (390x700)\n");
 process.stdout.write("chat-ui zoom-equivalent geometry contract passed (640x450)\n");
 process.stdout.write("chat-ui selection-replay geometry contract passed (390x700)\n");
-process.stdout.write(`chat-ui mechanism-map geometry contracts passed (${mechanismMeasurements.length})\n`);
-process.stdout.write(`chat-ui open-Diagnostics geometry contracts passed (${openDiagnosticsMeasurements.length}/${viewports.length})\n`);
-process.stdout.write(`chat-ui geometry contracts passed (${measurements.length}/${viewports.length})\n`);
+process.stdout.write("chat-ui U01/U02 geometry contracts passed (" + cubeMeasurements.length + ")\n");
+process.stdout.write("chat-ui Inspector geometry contracts passed (" + inspectorMeasurements.length + ")\n");
+process.stdout.write("chat-ui open-Diagnostics geometry contracts passed (" + openDiagnosticsMeasurements.length + ")\n");
+process.stdout.write("chat-ui geometry contracts passed (" + measurements.length + ")\n");

@@ -62,7 +62,7 @@ public class AttachmentController {
             @RequestParam(value = "sessionId", required = false) String sessionId,
             Authentication authentication
     ) {
-        validateFiles(files);
+        if (!isSingleBoundedLargeVideo(files)) validateFiles(files);
         AttachmentOwnerIdentity ownerIdentity = authorizeAndResolveOwner(sessionId, authentication);
         if (sessionId == null || sessionId.isBlank()) {
             return attachmentService.saveAll(files, ownerIdentity);
@@ -182,6 +182,14 @@ public class AttachmentController {
             return null;
         }
         return name;
+    }
+
+    private static boolean isSingleBoundedLargeVideo(List<MultipartFile> files) {
+        if (files == null || files.size() != 1 || files.get(0) == null) return false;
+        MultipartFile file = files.get(0);
+        return file.getSize() > MAX_AGGREGATE_BYTES
+                && file.getSize() <= com.example.lms.service.AttachmentMediaFrames.MAX_VIDEO_BYTES
+                && com.example.lms.service.AttachmentMediaFrames.hasVideoContainerHeader(file);
     }
 
     private static void validateFiles(List<MultipartFile> files) {

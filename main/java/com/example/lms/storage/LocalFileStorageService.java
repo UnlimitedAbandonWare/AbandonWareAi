@@ -1,6 +1,7 @@
 // src/main/java/com/example/lms/storage/LocalFileStorageService.java
 package com.example.lms.storage;
 
+import com.example.lms.service.AttachmentMediaFrames;
 import com.example.lms.storage.FileStorageService;
 import com.example.lms.trace.SafeRedactor;
 import lombok.RequiredArgsConstructor;
@@ -49,7 +50,9 @@ public class LocalFileStorageService implements FileStorageService {
             throw new IllegalArgumentException("빈 파일입니다.");
         }
 
-        if (maxBytes > 0 && file.getSize() > maxBytes) {
+        if (maxBytes > 0 && file.getSize() > maxBytes
+                && !("chat".equals(subPath) && file.getSize() <= AttachmentMediaFrames.MAX_VIDEO_BYTES
+                        && AttachmentMediaFrames.hasVideoContainerHeader(file))) {
             throw new IllegalArgumentException("파일 크기 제한을 초과했습니다.");
         }
 

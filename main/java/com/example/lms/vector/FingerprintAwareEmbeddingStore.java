@@ -10,12 +10,15 @@ import dev.langchain4j.store.embedding.EmbeddingMatch;
 import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
+import dev.langchain4j.store.embedding.filter.Filter;
+import dev.langchain4j.store.embedding.filter.comparison.IsEqualTo;
+import dev.langchain4j.store.embedding.filter.logical.And;
+import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -132,18 +135,26 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
 
     @Override
     public EmbeddingSearchResult<TextSegment> search(EmbeddingSearchRequest request) {
-        EmbeddingSearchResult<TextSegment> raw = delegate.search(request);
+        EmbeddingFingerprint queryFingerprint = fingerprintFor(request.queryEmbedding());
+        String want = queryFingerprint.fingerprint();
+        Set<String> acceptedFingerprints = queryFingerprint.acceptedFingerprints();
+        boolean allowLegacy = queryFingerprint.allowLegacy();
+        EmbeddingSearchRequest scopedRequest = request;
+        // The in-memory store applies its filter before selecting top-K. Remote
+        // adapters own their request identity and session/filter policies.
+        if (delegate instanceof InMemoryEmbeddingStore<?> && !allowLegacy && acceptedFingerprints.equals(Set.of(want))) {
+            Filter space = new IsEqualTo(EmbeddingFingerprint.META_EMB_FP, want);
+            Filter caller = request.filter();
+            scopedRequest = new EmbeddingSearchRequest(request.queryEmbedding(), request.maxResults(), request.minScore(),
+                    caller == null ? space : new And(caller, space));
+        }
+        EmbeddingSearchResult<TextSegment> raw = delegate.search(scopedRequest);
         if (raw == null || raw.matches() == null || raw.matches().isEmpty()) {
             return raw;
         }
 
         // Keep a stable reference to the raw matches list.
         final List<EmbeddingMatch<TextSegment>> rawMatches = raw.matches();
-
-        EmbeddingFingerprint queryFingerprint = fingerprintFor(request.queryEmbedding());
-        String want = queryFingerprint.fingerprint();
-        Set<String> acceptedFingerprints = acceptedFingerprintsFor(queryFingerprint);
-        boolean allowLegacy = queryFingerprint.allowLegacy();
 
         List<EmbeddingMatch<TextSegment>> kept = new ArrayList<>();
         int legacy = 0;
@@ -236,20 +247,11 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
 
     private EmbeddingFingerprint fingerprintFor(Embedding embedding) {
         EmbeddingFingerprint producer = FingerprintedEmbedding.producerOf(embedding);
-        return producer != null ? producer : snapshotOf(fingerprint);
+        return snapshotOf(producer != null ? producer : fingerprint);
     }
 
     private static EmbeddingFingerprint snapshotOf(EmbeddingFingerprint value) {
         return value instanceof EffectiveEmbeddingFingerprint effective ? effective.snapshot() : value;
-    }
-
-    private Set<String> acceptedFingerprintsFor(EmbeddingFingerprint queryFingerprint) {
-        Set<String> accepted = new LinkedHashSet<>(queryFingerprint.acceptedFingerprints());
-        EmbeddingFingerprint effective = snapshotOf(fingerprint);
-        if (Objects.equals(effective.fingerprint(), queryFingerprint.fingerprint())) {
-            accepted.addAll(fingerprint.acceptedFingerprints());
-        }
-        return accepted;
     }
 
     private TextSegment stamp(Embedding embedding, TextSegment seg) {

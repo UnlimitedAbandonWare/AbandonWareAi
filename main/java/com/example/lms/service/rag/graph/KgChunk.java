@@ -27,7 +27,17 @@ public record KgChunk(
                 sourceTag, docType, origin, ingestLane, null, "", 0);
     }
 
-    public record SourceRef(String sourceId, long sourceRevision) {}
+    public record SourceRef(String sourceId, long sourceRevision, String attachmentChunkId) {
+        public SourceRef(String sourceId, long sourceRevision) {
+            this(sourceId, sourceRevision, "");
+        }
+
+        public SourceRef {
+            if (attachmentChunkId == null || GeneralGraphSourceAuthority.sourceAttachmentId(sourceId) == null) {
+                attachmentChunkId = "";
+            }
+        }
+    }
 
     public boolean hasPrivateSource() {
         return privateScope != null && privateScope.memoryEnabled() && privateScope.matchesSession(sessionId)
@@ -43,15 +53,19 @@ public record KgChunk(
         return hasPrivateSource() ? privateScope.indexNamespace() : isPublicManual() ? "PUBLIC" : "UNSCOPED";
     }
 
-    public SourceRef sourceRef() { return new SourceRef(sourceId, sourceRevision); }
+    public SourceRef sourceRef() { return new SourceRef(sourceId, sourceRevision, chunkId); }
 
     KgChunk withSource(GeneralGraphScope scope, com.example.lms.assist.MemoryEvidence evidence) {
         if (scope == null || evidence == null || !scope.ownerNamespace().equals(evidence.ownerNamespace())
                 || !scope.matchesSession(sessionId)) throw new IllegalArgumentException("graph_source_scope");
-        String scopedId = org.apache.commons.codec.digest.DigestUtils.sha256Hex(
-                scope.indexNamespace() + ":" + evidence.evidenceId() + ":" + chunkId);
+        String scopedId = scopedChunkId(scope, evidence, chunkId);
         return new KgChunk(scopedId, sessionId, sourceText, entities, relations, domain, confidence, createdAt,
                 sourceTag, docType, origin, ingestLane, scope, evidence.sourceId(), evidence.sourceRevision());
+    }
+
+    static String scopedChunkId(GeneralGraphScope scope, com.example.lms.assist.MemoryEvidence evidence, String chunkId) {
+        return org.apache.commons.codec.digest.DigestUtils.sha256Hex(
+                scope.indexNamespace() + ":" + evidence.evidenceId() + ":" + chunkId);
     }
 
     public KgChunk(String chunkId,

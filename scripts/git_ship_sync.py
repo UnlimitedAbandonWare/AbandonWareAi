@@ -15,7 +15,8 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.error import HTTPError
+from urllib.parse import quote, urlsplit
 from urllib.request import url2pathname
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
@@ -47,7 +48,7 @@ AUTH_ERR_RE = re.compile(
 )
 CONFLICT_ERR_RE = re.compile(
     r"non-fast-forward|fetch first|remote contains work|stale info|"
-    r"remote ref updated since|failed to push some refs.*non-fast-forward",
+    r"remote ref updated since|push-expected-remote-oid-mismatch|failed to push some refs.*non-fast-forward",
     re.IGNORECASE | re.DOTALL,
 )
 TRANSIENT_ERR_RE = re.compile(
@@ -132,6 +133,10 @@ def _classify_failure(text: str) -> tuple[str, str]:
     return "push-failed", "push-failed"
 
 
+def _transport_output(proc) -> str:
+    return "\n".join(part for part in (proc.stderr, proc.stdout) if part)
+
+
 def _same_path(left, right) -> bool:
     try:
         return os.path.normcase(os.path.realpath(str(left))) == os.path.normcase(os.path.realpath(str(right)))
@@ -143,16 +148,18 @@ def _ls_remote_sha(g, root: Path, remote: str, branch: str) -> str | None:
     ref = f"refs/heads/{branch}"
     proc = _run_git(g, root, ["ls-remote", "--refs", remote, ref], timeout=LS_REMOTE_TIMEOUT_S)
     if proc.returncode:
-        text = proc.stderr or proc.stdout
+        text = _transport_output(proc)
         status, reason = _classify_failure(text)
         if status == "transient":
             status, reason = "error", "remote-unreachable"
         raise SyncFailure(status, reason, error=_sanitize(text))
-    for line in proc.stdout.splitlines():
-        cols = line.split()
-        if len(cols) == 2 and cols[1] == ref and OID.fullmatch(cols[0]):
-            return cols[0]
-    return None
+    lines = proc.stdout.splitlines()
+    if not lines:
+        return None
+    cols = lines[0].split()
+    if len(lines) == 1 and len(cols) == 2 and cols[1] == ref and OID.fullmatch(cols[0]):
+        return cols[0]
+    raise SyncFailure("error", "remote-ref-response-invalid")
 
 
 def _ensure_remote_commit(g, root: Path, remote: str, branch: str, remote_sha: str) -> None:
@@ -160,10 +167,12 @@ def _ensure_remote_commit(g, root: Path, remote: str, branch: str, remote_sha: s
         return
     args = ["fetch", "--no-tags", "--no-write-fetch-head", remote, f"refs/heads/{branch}"]
     proc = _run_git(g, root, args, timeout=FETCH_TIMEOUT_S)
-    if proc.returncode and "unknown option" in (proc.stderr or proc.stdout).lower():
+    text = _transport_output(proc)
+    if (proc.returncode and "unknown option" in text.lower()
+            and _classify_failure(text)[0] != "auth-error"):
         proc = _run_git(g, root, ["fetch", "--no-tags", remote, f"refs/heads/{branch}"], timeout=FETCH_TIMEOUT_S)
     if proc.returncode:
-        text = proc.stderr or proc.stdout
+        text = _transport_output(proc)
         status, reason = _classify_failure(text)
         if status not in {"auth-error", "conflict"}:
             status, reason = "error", "remote-fetch-failed"
@@ -268,7 +277,46 @@ def _verify_candidate(g, root: Path, remote: str, branch: str, candidate_oid: st
     target, skip_reason = _verification_target(g, root, remote)
     if target is None:
         return {"ok": False, "skipped": True, "reason": skip_reason}
-    return conditional_push.verify_github_api(root, target, branch, candidate_oid, [])
+    _, owner, repo_name = target.split("/")
+    api = f"https://api.github.com/repos/{owner}/{repo_name}"
+    ref = quote(branch, safe="/")
+    verification = {"owner": owner, "repo": repo_name, "branch": branch,
+                    "commitOid": candidate_oid, "pathChecks": [], "ok": False}
+    # Use one request per check so a terminal HTTP error cannot trigger another
+    # transport, and a moved ref cannot be polled back into a successful result.
+    get_json = conditional_push._github_get_json
+    try:
+        commit = get_json(f"{api}/commits/{candidate_oid}")
+        remote_tree = ((commit.get("commit") or {}).get("tree") or {}).get("sha")
+        tip = get_json(f"{api}/git/ref/heads/{ref}")
+        remote_branch = (tip.get("object") or {}).get("sha")
+        local_tree = _required_stdout(g, root, ["rev-parse", "--verify", f"{candidate_oid}^{{tree}}"],
+                                      reason="verify-local-tree-unavailable")
+        verification.update(remoteCommitSha=commit.get("sha"), remoteTreeSha=remote_tree,
+                            remoteBranchSha=remote_branch)
+        if (commit.get("sha") != candidate_oid or remote_branch != candidate_oid
+                or not OID.fullmatch(local_tree) or remote_tree != local_tree):
+            return {**verification, "reason": "remote-commit-or-tree-mismatch"}
+        sampled = _run_git(
+            g, root, ["diff-tree", "--no-commit-id", "--name-only", "-z", "--diff-filter=AM", "-r", candidate_oid])
+        if sampled.returncode:
+            return {**verification, "reason": "verify-local-paths-unavailable"}
+        paths = sampled.stdout.rstrip("\0").split("\0") if sampled.stdout else []
+        for path in paths[:5]:
+            local_blob = _required_stdout(g, root, ["rev-parse", "--verify", f"{candidate_oid}:{path}"],
+                                          reason="verify-local-blob-unavailable")
+            encoded = quote(path, safe="/")
+            remote_blob = get_json(f"{api}/contents/{encoded}?ref={candidate_oid}").get("sha")
+            matched = bool(OID.fullmatch(local_blob) and remote_blob == local_blob)
+            verification["pathChecks"].append({"path": path, "localBlob": local_blob,
+                                               "remoteBlob": remote_blob, "ok": matched})
+            if not matched:
+                return {**verification, "reason": "remote-blob-mismatch"}
+    except HTTPError as exc:
+        return {**verification, "reason": f"github-api-http-{exc.code}", "errorType": type(exc).__name__}
+    except (OSError, ValueError, AttributeError, SyncFailure) as exc:
+        return {**verification, "reason": "github-api-unavailable", "errorType": type(exc).__name__}
+    return {**verification, "ok": True}
 
 
 def _record_noop(g, root, remote, branch, published, verify_api, result):
@@ -278,6 +326,9 @@ def _record_noop(g, root, remote, branch, published, verify_api, result):
         result["verification"] = verification
         if not verification.get("ok"):
             result.update(ok=False, status="verify-incomplete", reason="remote-verify-incomplete")
+            observed = verification.get("remoteBranchSha")
+            if isinstance(observed, str) and OID.fullmatch(observed) and observed != published:
+                result["remoteAfter"] = observed
     return result
 
 
@@ -383,8 +434,20 @@ def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
             result["pushMode"] = "clean-projection"
             result["projection"] = projection
             result["projectedFromHead"] = source_head
-            result["candidateOid"] = candidate_oid
+        result["candidateOid"] = candidate_oid
 
+        args = ["push", "--no-follow-tags", "--recurse-submodules=no",
+                remote, f"{candidate_oid}:refs/heads/{branch}"]
+        hooks_path = _run_git(g, repo, ["config", "--get", "core.hooksPath"])
+        if hooks_path.returncode == 0 and _same_path(repo / hooks_path.stdout.strip(), repo / ".githooks"):
+            try:
+                hook_text = (repo / hooks_path.stdout.strip() / "pre-push").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                hook_text = ""
+            if "git_publish_review" in hook_text or "expectedRemoteOid" in hook_text:
+                args[:0] = ["-c", f"publish.expectedRemoteOid={base or '0' * 40}"]
         current_remote = _ls_remote_sha(g, repo, remote, branch)
         if current_remote != base:
             raise _conflict(
@@ -392,7 +455,6 @@ def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
                 remoteBefore=base, remoteCurrent=current_remote,
             )
 
-        refspec = f"{candidate_oid}:refs/heads/{branch}"
         attempt_limit = retry_limit + 1
         push_error = ""
         while result["pushAttempts"] < attempt_limit:
@@ -407,15 +469,11 @@ def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
                         remoteBefore=base, remoteCurrent=retry_remote,
                     )
             result["pushAttempts"] += 1
-            proc = _run_git(
-                g, repo,
-                ["push", "--no-follow-tags", "--recurse-submodules=no", remote, refspec],
-                timeout=PUSH_TIMEOUT_S,
-            )
+            proc = _run_git(g, repo, args, timeout=PUSH_TIMEOUT_S)
             if proc.returncode == 0:
                 result["pushAccepted"] = True
                 break
-            push_error = proc.stderr or proc.stdout
+            push_error = _transport_output(proc)
             status, reason = _classify_failure(push_error)
             if status == "transient" and result["pushAttempts"] < attempt_limit:
                 delay = min(2 ** (result["pushAttempts"] - 1), MAX_BACKOFF_S)
@@ -434,15 +492,14 @@ def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
             remote_after = _ls_remote_sha(g, repo, remote, branch)
         except SyncFailure as exc:
             raise SyncFailure("verify-incomplete", "remote-postimage-unavailable",
+                              verification={"ok": False, "status": exc.status, "reason": exc.reason},
                               **exc.fields) from exc
         result["remoteAfter"] = remote_after
-        result["publishedOid"] = candidate_oid
-        result["candidateOid"] = candidate_oid
         if remote_after != candidate_oid:
             raise SyncFailure(
                 "verify-incomplete", "remote-postimage-mismatch",
-                remoteAfter=remote_after, candidateOid=candidate_oid,
             )
+        result["publishedOid"] = remote_after
 
         if result["pushMode"] in {"clean-projection", "direct-fast-forward"} and allow_projection:
             try:
@@ -460,6 +517,9 @@ def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
             result["verification"] = verification
             if not verification.get("ok"):
                 result.update(ok=False, status="verify-incomplete", reason="remote-verify-incomplete")
+                observed = verification.get("remoteBranchSha")
+                if isinstance(observed, str) and OID.fullmatch(observed):
+                    result["remoteAfter"] = observed
         return result
     except SyncFailure as exc:
         result.update(exc.fields)

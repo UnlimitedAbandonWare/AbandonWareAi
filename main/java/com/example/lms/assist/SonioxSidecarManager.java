@@ -61,7 +61,7 @@ public final class SonioxSidecarManager implements SmartLifecycle {
             if(!providerEnabled())return "disabled";
             if(ConfigValueGuards.isMissing(env.getProperty("soniox.api-key",env.getProperty("SONIOX_API_KEY",""))))return "missing_key";
             if(!Set.of("us","eu","jp","in").contains(env.getProperty("soniox.stt.region",env.getProperty("SONIOX_STT_REGION","us"))))return "invalid_region";
-            if(!Set.of("stt-rt-v5","stt-rt-v4").contains(env.getProperty("soniox.stt.model",env.getProperty("SONIOX_STT_MODEL","stt-rt-v5"))))return "invalid_model";
+            if(!Set.of("stt-rt-v6","stt-rt-v5","stt-rt-v4").contains(env.getProperty("soniox.stt.model",env.getProperty("SONIOX_STT_MODEL","stt-rt-v5"))))return "invalid_model";
             return budget==null||!budget.configured()?"budget_unavailable":"";
         }catch(RuntimeException invalid){return "invalid_configuration";}
     }

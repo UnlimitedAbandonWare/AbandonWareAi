@@ -147,7 +147,8 @@ def exercise_cycle(run_id, selector=None, *, candidate_passed=True, stale=False)
                                              'url': 'https://abandonwareai.kro.kr/chat'}})
             return default_handler(argv)
 
-        default_handler = base_handler(tmp)
+        selectors = (*RELEASE_GATES, selector) if selector else RELEASE_GATES
+        default_handler = base_handler(tmp, test_selectors=selectors)
         runner = FakeRunner(handler)
         receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={})
         return receipt, runner

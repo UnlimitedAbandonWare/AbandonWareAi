@@ -1,7 +1,7 @@
 // Offline harness for chat_ui_geometry_contract_tests.js.
 // Serves templates/chat-ui.html plus main/resources/static on a throwaway
 // loopback port, runs the contract test against it, then shuts down.
-// No Spring, no network beyond 127.0.0.1. Assertions are unchanged.
+// The HTTP fixture uses loopback and does not require Spring.
 //
 // Usage: node scripts\chat_ui_geometry_offline_harness.js
 // Exit: child test exit code; 2 = harness/server failure.
@@ -39,39 +39,11 @@ function send(res, status, body, contentType) {
     res.end(body);
 }
 
-let chatUiHtml = null;
-// Serve the page in the structure the geometry contract asserts:
-//  - the .status-rail / #decisionRibbon / #contextSummary / .trace-dock are
-//    header-level children (pre-drift structure, cf. commit 207ceb76);
-//    in the current template a missing </details> folds them inside the
-//    collapsed .answer-tools panel, which hides all seven status pills.
-//  - the diagnostics tools panel is served in its open state (a reachable
-//    UI state) so [data-testid="chat-diagnostics"] detail is measurable.
-// Assertions are unchanged; only the served markup is normalized.
-function renderChatUi() {
-    if (chatUiHtml !== null) return chatUiHtml;
-    let html = fs.readFileSync(templatePath, "utf8");
-    const headerEnd = html.lastIndexOf("</header>");
-    const stray = html.lastIndexOf("</details>", headerEnd);
-    if (stray >= 0) {
-        html = html.slice(0, stray) + html.slice(stray + "</details>".length);
-    }
-    const railAt = html.indexOf('<div class="status-rail"');
-    if (railAt >= 0) {
-        html = `${html.slice(0, railAt)}        </details>\n${html.slice(railAt)}`;
-    }
-    const markerAt = html.indexOf("data-admin-diagnostics");
-    const open = html.lastIndexOf('<details class="answer-tools"', markerAt);
-    if (markerAt >= 0 && open >= 0) {
-        html = `${html.slice(0, open)}<details class="answer-tools" open${html.slice(open + '<details class="answer-tools"'.length)}`;
-    }
-    chatUiHtml = html;
-    return html;
-}
 if (!fs.existsSync(templatePath) || !fs.existsSync(staticRoot)) {
     console.error("[offline-harness] missing templates/chat-ui.html or static root");
     process.exit(2);
 }
+const chatUiHtml = fs.readFileSync(templatePath);
 
 const server = http.createServer((req, res) => {
     try {
@@ -80,7 +52,7 @@ const server = http.createServer((req, res) => {
         }
         const pathname = decodeURIComponent(new URL(req.url, "http://127.0.0.1").pathname);
         if (pathname === "/chat-ui" || pathname === "/chat-ui/") {
-            return send(res, 200, renderChatUi(), "text/html; charset=utf-8");
+            return send(res, 200, chatUiHtml, "text/html; charset=utf-8");
         }
         const filePath = path.normalize(path.join(staticRoot, pathname));
         if (filePath !== staticRoot && !filePath.startsWith(staticRoot + path.sep)) {

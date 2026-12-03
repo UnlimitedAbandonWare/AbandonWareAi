@@ -89,6 +89,32 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
 }
 const event=(name,data)=>'event: '+name+'\ndata: '+JSON.stringify(data)+'\n\n';
 const timeoutRun={sessionId:719,runToken:'synthetic-timeout-run'};
+test('observed evidence reaches the answer renderer before body while inspector details stay scoped',async()=>{
+  const s=setup({wire:event('status',{statusSignal:{phase:'rag_inspector',code:'vector_completed'}})
+    +event('status',{statusSignal:{phase:'rag_inspector',code:'retrieval_completed_ready'}})
+    +event('token',{data:'synthetic answer'})
+    +event('final',{data:'synthetic answer'})});
+  await s.send();
+  assert.deepEqual(s.observed.rendered.map(entry=>entry.event),['status','token','final']);
+  assert.equal(s.observed.rendered[0].payload.statusSignal.code,'retrieval_completed_ready');
+});
+test('an explicitly ephemeral answer renders once and never acknowledges durable delivery',async()=>{
+  const s=setup({run:timeoutRun,wire:event('final',{data:'temporary',answerPersistence:'EPHEMERAL'})});
+  assert.equal(await s.send(),null);
+  assert.equal(s.observed.acks,0);
+  assert.deepEqual(s.observed.rendered.map(entry=>entry.event),['final']);
+  assert.equal(s.context.activeRunIdentitySnapshot(),null);
+  assert.equal(s.observed.calls,1);
+});
+test('a typed persistence failure never accepts a trailing final or emits an ACK',async()=>{
+  const s=setup({run:timeoutRun,wire:event('token',{data:'partial'})
+    +event('error',{code:'answer_persistence_failed',answerPersistence:'FAILED'})
+    +event('final',{data:'misleading final',answerPersistence:'PERSISTED'})});
+  await assert.rejects(s.send(),error=>error.chatFailure?.streamCode==='answer_persistence_failed');
+  assert.equal(s.observed.acks,0);
+  assert.deepEqual(s.observed.rendered.map(entry=>entry.event),['token']);
+  assert.equal(s.observed.calls,1);
+});
 function assertTransportDetached(s,expectedRun=timeoutRun) {
   assert.equal(s.observed.cancelRequests,0,'transport loss must not cancel the admitted run');
   assert.equal(s.context.streamController.signal.aborted,true);
