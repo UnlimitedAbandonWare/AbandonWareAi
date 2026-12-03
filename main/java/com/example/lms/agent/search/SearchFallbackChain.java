@@ -10,6 +10,7 @@ import com.example.lms.search.TraceStore;
 import com.example.lms.service.NaverSearchService;
 import com.example.lms.service.web.BraveSearchResult;
 import com.example.lms.service.web.BraveSearchService;
+import com.example.lms.util.HtmlTextUtil;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.output.FinishReason;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -225,10 +226,17 @@ public class SearchFallbackChain {
                                 Map<String, Object> extra) {
         long start = System.nanoTime();
         Answer answer;
+        throwIfCancellationRequested();
         try {
             answer = action.get();
             if (answer == null) answer = Answer.failed("provider_empty", false, false);
-        } catch (RuntimeException unavailable) { answer = Answer.failed("provider_error", true, false); }
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            throwIfCancellationRequested();
+            answer = Answer.failed("provider_error", true, false);
+        }
+        throwIfCancellationRequested();
         var row = new LinkedHashMap<String, Object>();
         row.put("stage", stage);
         row.putAll(extra);
@@ -237,6 +245,13 @@ public class SearchFallbackChain {
         row.put("attempted", answer.attempted());
         stages.add(Map.copyOf(row));
         return answer;
+    }
+
+    private static void throwIfCancellationRequested() {
+        TimeBudget budget = TimeBudgetContext.get();
+        if (Thread.currentThread().isInterrupted() || budget != null && budget.cancelled()) {
+            throw new java.util.concurrent.CancellationException("search request cancelled");
+        }
     }
 
     private static boolean usable(Answer answer) {
@@ -411,25 +426,63 @@ public class SearchFallbackChain {
             // provider directly here so exhausted quota, auth errors and the spend cap cannot be bypassed.
             if (naver == null) return Answer.failed("naver_disabled", false, false);
             var result = naver.searchWithTraceSync(query, 8, budget);
-            return snippets(result == null ? List.of() : result.snippets(), "naver");
+            Answer answer = snippets(result == null ? List.of() : result.snippets(), "naver");
+            String outcome = result == null || result.trace() == null ? null : result.trace().outcomeClass;
+            if (!answer.result().ok() && outcome != null && java.util.Set.of("AUTH_OR_CONFIG", "RATE_LIMIT",
+                    "TIMEOUT_OR_BUDGET", "TRUE_ZERO", "FILTER_ZERO").contains(outcome)) {
+                return Answer.failed(outcome, answer.attempted(), answer.retryBlocked());
+            }
+            return answer;
         }
 
         private static Answer snippets(List<String> snippets, String provider) {
             List<Citation> citations = new ArrayList<>();
             List<String> text = new ArrayList<>();
             if (snippets != null) for (String raw : snippets.stream().filter(java.util.Objects::nonNull).limit(8).toList()) {
-                int marker = raw.lastIndexOf("\nURL: ");
-                String url = marker < 0 ? "" : raw.substring(marker + 6).strip();
-                String snippet = marker < 0 ? raw.strip() : raw.substring(0, marker).strip();
-                if (!snippet.isBlank() && safeUrl(url)) {
-                    text.add(snippet);
-                    citations.add(new Citation(snippet.lines().findFirst().orElse("").substring(0,
-                            Math.min(140, snippet.lines().findFirst().orElse("").length())), url, provider));
+                ParsedSnippet parsed = parseSnippet(raw);
+                if (parsed != null) {
+                    text.add(parsed.body());
+                    citations.add(new Citation(parsed.title(), parsed.url(), provider));
                 }
             }
             if (citations.isEmpty()) return Answer.failed(provider + "_empty", true, false);
             return new Answer(new AgentResult("gemini-search", "PARTIAL", String.join("\n", text), citations,
                     provider, null, 0, "fallback_" + provider, Map.of("groundingObserved", false)), null, true, false);
         }
+
+        private static ParsedSnippet parseSnippet(String raw) {
+            String source = raw.strip();
+            String url = HtmlTextUtil.extractSearchSourceUrl(source);
+            String body;
+            if (url != null) {
+                int marker = source.lastIndexOf("\nURL: ");
+                if (marker < 0) return null;
+                body = source.substring(0, marker).strip();
+            } else if (source.startsWith("- <a href=\"")) {
+                String declared = HtmlTextUtil.extractFirstHref(source);
+                if (declared == null || declared.isBlank()) return null;
+                url = HtmlTextUtil.normalizeUrl(HtmlTextUtil.decodeEntities(declared).strip());
+                String title = HtmlTextUtil.extractSearchSourceTitle(source);
+                String detail = HtmlTextUtil.stripAndCollapse(HtmlTextUtil.afterAnchor(source));
+                body = title == null || title.isBlank() ? detail
+                        : detail.isBlank() ? title.strip() : title.strip() + "\n" + detail;
+            } else {
+                return null;
+            }
+            if (body.isBlank() || url == null || !safeUrl(url)) return null;
+            return new ParsedSnippet(body, citationTitle(source, body), url);
+        }
+
+        private static String citationTitle(String source, String body) {
+            String title = HtmlTextUtil.extractSearchSourceTitle(source);
+            if (title == null || title.isBlank()) {
+                String first = body.lines().findFirst().orElse("");
+                title = first.startsWith("Title: ") ? first.substring(7) : first;
+            }
+            title = HtmlTextUtil.stripAndCollapse(title);
+            return title.substring(0, Math.min(140, title.length()));
+        }
+
+        private record ParsedSnippet(String body, String title, String url) {}
     }
 }

@@ -23,7 +23,8 @@ import central_exec_coordinator as coord  # noqa: E402
 from cli_subagent_interface import ErrorClass, TERMINAL_RUN_STATES  # noqa: E402
 
 DEFAULT_STORE = REPO_ROOT / "var" / "central-coord"
-ACTIVE_OR_UNKNOWN_STATES = frozenset({"PENDING", "DISPATCHING", "RUNNING", "DELIVERY_UNKNOWN", "REMOTE_STATE_UNKNOWN"})
+ACTIVE_OR_UNKNOWN_STATES = frozenset({"RESERVED", "PENDING", "DISPATCHING", "RUNNING", "DELIVERY_UNKNOWN", "REMOTE_STATE_UNKNOWN"})
+ALLOWED_COMMANDERS = frozenset({"antigravity", "codex", "sol", "agy-01", "codex-01", "codex-02", "codex-03"})
 
 
 def _utc_now() -> str:
@@ -68,12 +69,16 @@ def begin_commander_run(
     access: str = "read-only",
     allowed_paths: list[str] | None = None,
     replaces_run_id: str = "",
+    initial_state: str = "RUNNING",
     store_dir: Path = DEFAULT_STORE,
 ) -> dict[str, Any]:
     """Atomically check active coordinator claims and commander-run ledger before launching."""
     cmdr = str(commander or "").strip().lower()
-    if cmdr not in ("antigravity", "codex", "sol"):
+    if cmdr not in ALLOWED_COMMANDERS:
         return {"ok": False, "errorClass": ErrorClass.SCOPE_CONFLICT.value, "reason": f"invalid_commander:{commander}"}
+    init_state = str(initial_state or "RUNNING").strip().upper()
+    if init_state not in ("RESERVED", "PENDING", "RUNNING"):
+        init_state = "RUNNING"
     norm_paths = _norm_paths(allowed_paths) if access == "edit" else []
     store = coord.Store(store_dir)
 
@@ -85,16 +90,17 @@ def begin_commander_run(
         ledger = _load_runs(store_dir)
         runs = ledger["runs"]
 
-        # 1. Block duplicate workIdentity if an active or unconfirmed run exists (unless explicitly replaced after terminal).
+        # 1. Block duplicate workIdentity if any active/unconfirmed run exists (even with replaces_run_id).
         for existing_id, row in runs.items():
             if row.get("workIdentity") != work_identity:
                 continue
             state = str(row.get("state") or "").upper()
-            if state in ACTIVE_OR_UNKNOWN_STATES and existing_id != replaces_run_id:
+            if state in ACTIVE_OR_UNKNOWN_STATES:
+                why = "replacement_requires_reconciled_predecessor" if existing_id == replaces_run_id else "duplicate_or_unconfirmed_run_exists"
                 return {
                     "ok": False,
                     "errorClass": ErrorClass.DUPLICATE_IN_FLIGHT.value,
-                    "reason": "duplicate_or_unconfirmed_run_exists",
+                    "reason": why,
                     "blockingRunId": existing_id,
                     "blockingCommander": row.get("commander"),
                     "blockingState": state,
@@ -137,14 +143,24 @@ def begin_commander_run(
             "provider": provider,
             "access": access,
             "allowedPaths": norm_paths,
-            "state": "RUNNING",
+            "state": init_state,
             "replacesRunId": replaces_run_id,
             "pid": os.getpid(),
             "startedAtUtc": _utc_now(),
             "endedAtUtc": "",
         }
         _save_runs(store_dir, ledger)
-    return {"ok": True, "runId": run_id, "commander": cmdr, "allowedPaths": norm_paths}
+    return {"ok": True, "runId": run_id, "commander": cmdr, "state": init_state, "allowedPaths": norm_paths}
+
+
+def mark_commander_run_running(
+    *,
+    run_id: str,
+    reason: str = "provider_launched",
+    store_dir: Path = DEFAULT_STORE,
+) -> dict[str, Any]:
+    """Promote a RESERVED commander run to RUNNING once native spawn begins."""
+    return finish_commander_run(run_id=run_id, state="RUNNING", reason=reason, store_dir=store_dir)
 
 
 def finish_commander_run(

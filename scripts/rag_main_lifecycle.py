@@ -926,8 +926,8 @@ def command_start(args: argparse.Namespace, runner: Runner | None = None, http: 
                 first = run_ensure(root, runner)
                 first_ok = ensure_succeeded(first)
             else:
-                build_fence = concurrency.check_agent_conflicts(root, "build", caller_with_lock(caller, lock))
-                log.event("conflict-check", action="build", conflicts=build_fence)
+                build_fence = concurrency.check_agent_conflicts(root, "deploy", caller_with_lock(caller, lock))
+                log.event("conflict-check", action="deploy", conflicts=build_fence)
                 if build_fence.get("blocked"):
                     code, decision = defer_or_refuse_exit(build_fence)
                     receipt = finish_receipt("start", root, log, caller, False, "deferred" if code == 2 else "refused", decision, code,

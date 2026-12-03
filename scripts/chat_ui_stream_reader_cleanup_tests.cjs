@@ -85,8 +85,6 @@ async function probe({ type = 'final', close = false, readError = false,
     clearActiveRunIdentity: () => { activeRun = null; },
     acknowledgeExactRun: async () => { ackCount++; return false; },
     applyChatResponseHeaders: noop,
-    classifyChatFailure: meta => meta,
-    chatFailureError: meta => Object.assign(new Error('chat_failure'), { chatFailure: meta }),
     streamProtocolError: code => Object.assign(new Error(code), { streamFailureCode: code }),
     streamAbortError: () => Object.assign(new Error('abort'), { name: 'AbortError' }),
     responseHeader: (_response, name) => name.toLowerCase() === 'content-type' ? 'text/event-stream' : null,
@@ -105,12 +103,16 @@ async function probe({ type = 'final', close = false, readError = false,
     }
   });
   vm.runInContext(section('const CHAT_FAILURE_BODY_CODES =', 'let chatAccessState ='), context);
-  vm.runInContext(section('function sseFailureCode(', 'function chatRetryAt('), context);
+  vm.runInContext(section('function chatFailureMeta(', 'const CHAT_FAILURE_BODY_CODES ='), context);
+  vm.runInContext(section('function boundedFailureCode(', 'function chatFailureMessage('), context);
+  vm.runInContext(section('function chatFailureError(', 'function applyChatFailureState('), context);
   vm.runInContext(section('function createSseEventParser(', 'function streamClientDeadlineError('), context);
   if (productionRenderer) {
     Object.assign(context, {
       state: { currentSessionId: null }, dom: { modelSelect: { value: 'fixture' } },
       assistantReasoningStates: new WeakMap(), currentTurnHealthOverlay: null,
+      assistantStreamTextBuffers: new WeakMap(), pendingStreamRenderFrames: new WeakMap(),
+      assistantStreamRenderState: new WeakMap(), recordClientStreamMetric: noop,
       clearAssistantPendingPlaceholder: noop, stripAssistantReasoningBlocks: value => value,
       sessionIdFromPayload: () => null, finalAnswerMode: () => null,
       normalizedAnswerMode: () => null, scrollChatToBottom: noop,
@@ -128,8 +130,10 @@ async function probe({ type = 'final', close = false, readError = false,
       setCoreStatus: status => coreStatuses.push(status), strictBackendSessionId: () => null
     });
     assistant.replaceChildren = () => { assistant.dataset.ariaText = ''; };
-    vm.runInContext(section('function normalizeMessageTurnId(', '\nfunction ') + '\n' +
-      section('function renderChatEvent(', '\nfunction '), context);
+    vm.runInContext([
+      'normalizeMessageTurnId', 'cancelScheduledStreamRender', 'clearAssistantStreamTextBuffer',
+      'authoritativeFinalAnswerText', 'renderChatEvent'
+    ].map(name => section(`function ${name}(`, '\nfunction ')).join('\n'), context);
   }
   vm.runInContext(section('async function streamChat(', 'function dispatchBrainStateSignal('), context);
   let error = null;
@@ -180,8 +184,11 @@ test('final event cancels an open response and releases its reader lock', async 
 });
 
 test('terminal error cancels unread response and preserves the typed failure', async () => {
-  const result = await probe({ type: 'error' });
+  const result = await probe({ frames: [
+    { event: 'error', payload: { type: 'error', data: 'request_cancelled' } }
+  ] });
   assert.equal(result.error?.message, 'chat_failure');
+  assert.equal(result.error?.chatFailure?.serverCode, 'request_cancelled');
   assert.equal(result.renderCount, 0);
   assert.equal(result.cancelCount, 1);
   assert.equal(result.body.locked, false);
@@ -203,7 +210,7 @@ test('reader rejection releases the lock without replacing the transport error',
 
 test('EOF without a terminal event retains the incomplete-stream failure', async () => {
   const result = await probe({ type: null, close: true });
-  assert.equal(result.error?.chatFailure?.protocolCode, 'stream_incomplete');
+  assert.equal(result.error?.chatFailure?.serverCode, 'stream_incomplete');
   assert.equal(result.body.locked, false);
 });
 
@@ -266,7 +273,7 @@ test('ordinary errors still block late tokens and final answers', async () => {
     { event: 'token', payload: { type: 'token', data: 'late token' } }, partialFinal
   ] });
   assert.equal(result.renderCount, 0);
-  assert.equal(result.error?.chatFailure?.streamCode, 'auth_required');
+  assert.equal(result.error?.chatFailure?.serverCode, 'auth_required');
   assert.equal(result.body.locked, false);
 });
 
@@ -277,23 +284,27 @@ for (const next of [
     generationTermination: { ...partialFinal.payload.generationTermination, reason: 'unrelated' } } }
 ]) {
   test(`OAuth failure rejects an unrelated ${next.event} receipt`, async () => {
-    const result = await probe({ frames: [oauthError, next] });
+    const result = await probe({ frames: [oauthError, next], trackRun: true });
     assert.equal(result.renderCount, 0);
-    assert.equal(result.error?.chatFailure?.streamCode, null);
+    assert.equal(result.error?.chatFailure?.serverCode, oauthCode);
+    assert.equal(result.error?.chatFailure?.retryable, false);
+    assert.equal(result.ackCount, 0);
     assert.equal(result.body.locked, false);
   });
 }
 
 test('OAuth error without its final preserves failure on EOF', async () => {
   const result = await probe({ frames: [oauthError], close: true });
-  assert.equal(result.error?.chatFailure?.streamCode, null);
+  assert.equal(result.error?.chatFailure?.serverCode, oauthCode);
+  assert.equal(result.error?.chatFailure?.retryable, false);
   assert.equal(result.renderCount, 0);
   assert.equal(result.body.locked, false);
 });
 
 test('OAuth terminal failure survives a rejected read before the partial final', async () => {
   const result = await probe({ frames: [oauthError], readErrorAfterFrames: true, trackRun: true });
-  assert.equal(result.error?.chatFailure?.streamCode, null);
+  assert.equal(result.error?.chatFailure?.serverCode, oauthCode);
+  assert.equal(result.ackCount, 0);
   assert.equal(result.activeRun, null);
   assert.equal(result.renderCount, 0);
   assert.equal(result.body.locked, false);
@@ -311,7 +322,7 @@ test('OAuth partial final renders without a persisted-delivery acknowledgment', 
 
 test('OAuth error without its final cannot keep an open reader waiting indefinitely', async () => {
   const result = await probe({ frames: [oauthError] });
-  assert.equal(result.error?.chatFailure?.streamCode, null);
+  assert.equal(result.error?.chatFailure?.serverCode, oauthCode);
   assert.equal(result.cancelCount, 1);
   assert.equal(result.body.locked, false);
 });
@@ -320,7 +331,7 @@ for (const [event, payloadType] of [['final', 'token'], ['error', 'token'], ['to
   test(`conflicting ${event}/${payloadType} terminal types fail closed without waiting for EOF`, async () => {
     const result = await probe({ frames: [{ event,
       payload: { type: payloadType, data: 'synthetic conflicting receipt' } }] });
-    assert.equal(result.error?.chatFailure?.protocolCode, 'malformed_terminal_event');
+    assert.equal(result.error?.chatFailure?.serverCode, 'malformed_terminal_event');
     assert.equal(result.renderCount, 0);
     assert.equal(result.cancelCount, 1);
     assert.equal(result.body.locked, false);

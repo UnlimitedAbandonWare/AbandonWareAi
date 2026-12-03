@@ -41,7 +41,7 @@ SOL_BRIDGE = SCRIPT_DIR / "agy_codex_sol.py"
 def codex_status(root: Path = REPO_ROOT, *, store_dir: Path = DEFAULT_STORE) -> dict[str, Any]:
     snaps = router.default_health_snapshots(root)
     active = guard.list_commander_runs(store_dir=store_dir, active_only=True)
-    return {
+    out = {
         "ok": True,
         "commander": "codex",
         "codexIsolationFlags": {
@@ -54,6 +54,10 @@ def codex_status(root: Path = REPO_ROOT, *, store_dir: Path = DEFAULT_STORE) -> 
         "sol": snaps["sol"].to_dict(),
         "activeCommanderRuns": len(active),
     }
+    for extra in ("junie", "rule_breaker", "antigravity_cli"):
+        if extra in snaps:
+            out[extra] = snaps[extra].to_dict()
+    return out
 
 
 def codex_run_grok(

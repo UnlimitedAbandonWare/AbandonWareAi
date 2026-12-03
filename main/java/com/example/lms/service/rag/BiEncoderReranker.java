@@ -10,6 +10,7 @@ import com.example.lms.service.rag.rerank.RelationshipRuleScorer;
 import com.example.lms.service.scoring.AdaptiveScoringService;
 import com.example.lms.service.config.HyperparameterService;
 import com.example.lms.trace.SafeRedactor;
+import com.example.lms.vector.FingerprintedEmbedding;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.embedding.EmbeddingModel;
@@ -20,6 +21,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -31,6 +33,7 @@ import java.util.Map;
 import java.util.HashSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -51,6 +54,7 @@ public class BiEncoderReranker implements CrossEncoderReranker {
 
     private static final Logger log = LoggerFactory.getLogger(BiEncoderReranker.class);
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final long RATE_LIMIT_COOLDOWN_NS = Duration.ofSeconds(5).toNanos();
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(1200)).followRedirects(HttpClient.Redirect.NEVER).build();
 
@@ -65,8 +69,10 @@ public class BiEncoderReranker implements CrossEncoderReranker {
     @Value("${rerank.score-cutoff.api:0.1}") private double apiScoreCutoff = 0.1;
     @Value("${rerank.local.min-budget-ms:30}") private long localMinBudgetMs = 30;
     @Autowired(required = false) private LegacyLexicalReranker lexicalReranker;
+    @Autowired(required = false) private RetrievalQueryEmbedding retrievalQueryEmbedding;
     private final AtomicInteger apiCalls = new AtomicInteger();
     private final AtomicInteger terminalApiStatus = new AtomicInteger();
+    private final AtomicLong rateLimitedUntilNs = new AtomicLong();
 
     private final EmbeddingModel embeddingModel;
     private final KnowledgeBaseService knowledgeBase;
@@ -101,28 +107,39 @@ public class BiEncoderReranker implements CrossEncoderReranker {
             return Collections.emptyList();
         }
         int k = topN <= 0 ? candidates.size() : Math.min(topN, candidates.size());
+        TraceStore.put("rerank.api.attempted", false);
+        TraceStore.put("rerank.api.model", null);
+        TraceStore.put("rerank.api.httpStatus", null);
+        TraceStore.put("rerank.api.elapsedMs", null);
+        TraceStore.put("rerank.local.elapsedMs", null);
         List<Content> apiResult = rerankApi(query, candidates, k);
         if (apiResult != null) {
-            TraceStore.put("rerank.chain.backend", "api");
+            TraceStore.put("rerank.chain.backend", "cohere");
             return apiResult;
         }
+        List<Content> snapshot = new ArrayList<>(candidates);
+        var budget = TimeBudgetContext.get();
+        if (budget != null && budget.remainingMillis() < Math.max(1, localMinBudgetMs)) {
+            TraceStore.put("rerank.local.skipReason", budget.expired() ? "budget_exhausted" : "budget_low");
+            TraceStore.append("rerank.skip", "local:budget");
+            return heuristic(query, snapshot, k);
+        }
+        List<Content> localResult = rerankLocal(query, snapshot, k, budget);
+        return localResult == null ? heuristic(query, snapshot, k) : localResult;
+    }
+
+    private List<Content> rerankLocal(String query, List<Content> snapshot, int k, TimeBudget budget) {
+        long started = System.nanoTime();
         try {
-            // Snapshot candidates up-front so budget fallbacks can reuse it.
-            List<Content> snapshot = new ArrayList<>(candidates);
-            var budget = TimeBudgetContext.get();
-            if (budget != null && budget.remainingMillis() < Math.max(1, localMinBudgetMs)) {
-                TraceStore.put("rerank.local.skipReason", budget.expired() ? "budget_exhausted" : "budget_low");
-                TraceStore.append("rerank.skip", "local:budget");
-                return heuristic(query, snapshot, k);
-            }
-            // Compute query embedding
-            float[] qv = embeddingModel.embed(TextSegment.from(query)).content().vector();
+            Embedding queryEmbedding = retrievalQueryEmbedding == null
+                    ? embeddingModel.embed(TextSegment.from(query)).content()
+                    : retrievalQueryEmbedding.forRerank(embeddingModel, query);
             if (budget != null && budget.remainingMillis() < Math.max(1, localMinBudgetMs)) {
                 TraceStore.put("rerank.local.skipReason", "budget_low_after_query_embed");
                 TraceStore.append("rerank.skip", "local:budget_post_query");
-                return heuristic(query, snapshot, k);
+                return null;
             }
-            int n = candidates.size();
+            int n = snapshot.size();
             List<TextSegment> segments = new ArrayList<>(n);
             for (Content c : snapshot) {
                 if (c.textSegment() != null) {
@@ -134,12 +151,23 @@ public class BiEncoderReranker implements CrossEncoderReranker {
             Response<List<Embedding>> batch = embeddingModel.embedAll(segments);
             List<Embedding> docEmbeddings = batch == null ? null : batch.content();
             if (docEmbeddings == null || docEmbeddings.size() != n) {
-                return heuristic(query, snapshot, k);
+                return null;
             }
             record Scored(int idx, double score) {}
             List<Scored> scored = new ArrayList<>(n);
+            var queryProducer = FingerprintedEmbedding.producerOf(queryEmbedding);
+            float[] qv = queryEmbedding.vector();
             for (int i = 0; i < n; i++) {
-                float[] dv = docEmbeddings.get(i).vector();
+                Embedding docEmbedding = docEmbeddings.get(i);
+                float[] dv = docEmbedding.vector();
+                var docProducer = FingerprintedEmbedding.producerOf(docEmbedding);
+                boolean compatibleProducer = queryProducer == null ? docProducer == null
+                        : docProducer != null && queryProducer.matches(docProducer.fingerprint());
+                if (!compatibleProducer || qv.length == 0 || qv.length != dv.length) {
+                    TraceStore.put("rerank.local.skipReason", "embedding_space_mismatch");
+                    TraceStore.put("rerank.chain.backend", "original_order");
+                    return new ArrayList<>(snapshot.subList(0, k));
+                }
                 double sim = cosine(qv, dv);
                 scored.add(new Scored(i, sim));
             }
@@ -158,19 +186,22 @@ public class BiEncoderReranker implements CrossEncoderReranker {
             }
             TraceStore.put("rerank.cutoff.value", cutoff);
             TraceStore.put("rerank.cutoff.dropped", dropped);
-            TraceStore.put("rerank.chain.backend", "local");
+            TraceStore.put("rerank.chain.backend", "embedding_cosine");
             return result;
         } catch (CancellationException cancelled) {
             throw cancelled;
         } catch (Exception e) {
             traceSuppressed("rerank", e);
-            return heuristic(query, candidates, k);
+            return null;
+        } finally {
+            TraceStore.put("rerank.local.elapsedMs", (System.nanoTime() - started) / 1_000_000L);
         }
     }
 
     private List<Content> rerankApi(String query, List<Content> candidates, int k) {
         if (!apiEnabled) return apiUnavailable("disabled");
-        if (terminalApiStatus.get() != 0) return apiUnavailable("terminal_status");
+        String blockedReason = apiBlockReason();
+        if (blockedReason != null) return apiUnavailable(blockedReason);
         if (candidates.size() > 1000) return apiUnavailable("candidate_limit");
         try {
             URI endpoint = URI.create(apiEndpoint);
@@ -202,17 +233,30 @@ public class BiEncoderReranker implements CrossEncoderReranker {
             HttpRequest request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(timeoutMs))
                     .header("Authorization", "Bearer " + key).header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            blockedReason = apiBlockReason();
+            if (blockedReason != null) return apiUnavailable(blockedReason);
             if (apiCalls.incrementAndGet() > 5000) return apiUnavailable("call_limit");
             TraceStore.put("rerank.api.calls", apiCalls.get());
+            TraceStore.put("rerank.api.attempted", true);
+            TraceStore.put("rerank.api.model", SafeRedactor.traceLabelOrFallback(apiModel, "unknown"));
             long started = System.nanoTime();
             HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
             TraceStore.put("rerank.api.elapsedMs", (System.nanoTime() - started) / 1_000_000);
             int status = response.statusCode();
             TraceStore.put("rerank.api.httpStatus", status);
-            if (status == 401 || status == 403 || status == 429) terminalApiStatus.compareAndSet(0, status);
+            if (status == 401 || status == 403) {
+                terminalApiStatus.compareAndSet(0, status);
+                return apiUnavailable("auth_latched");
+            }
+            if (status == 429) {
+                rateLimitedUntilNs.set(System.nanoTime() + RATE_LIMIT_COOLDOWN_NS);
+                return apiUnavailable("rate_limit_cooldown");
+            }
             if (status != 200) return apiUnavailable("http_failure");
             var results = JSON.readTree(response.body()).path("results");
-            if (!results.isArray() || results.size() != k) return apiUnavailable("invalid_response");
+            if (!results.isArray() || results.isEmpty() || results.size() > k) {
+                return apiUnavailable("invalid_response");
+            }
             double cutoff = resolveCutoff("rerank.score-cutoff.api", apiScoreCutoff, 0.0, 1.0);
             List<Content> ranked = new ArrayList<>(k);
             HashSet<Integer> seen = new HashSet<>();
@@ -246,6 +290,12 @@ public class BiEncoderReranker implements CrossEncoderReranker {
         } catch (Exception failure) {
             return apiUnavailable("provider_failure");
         }
+    }
+
+    private String apiBlockReason() {
+        if (terminalApiStatus.get() != 0) return "auth_latched";
+        long retryAt = rateLimitedUntilNs.get();
+        return retryAt != 0 && retryAt - System.nanoTime() > 0 ? "rate_limit_cooldown" : null;
     }
 
     private static List<Content> apiUnavailable(String reason) {

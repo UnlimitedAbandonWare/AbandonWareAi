@@ -1854,7 +1854,8 @@ def add_agent_write_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="shared_vision_hub.py", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="shared_vision_hub.py", description=__doc__.splitlines()[0],
+                                     epilog="For Desktop slots and task ownership, use commander --help.")
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--store", default=str(DEFAULT_STORE), help="shared-vision store directory")
     shared.add_argument("--root", default=str(ROOT), help="repository root for read-only aggregation")
@@ -1928,6 +1929,10 @@ def build_parser():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["commander"]:
+        import shared_vision_commanders
+        return shared_vision_commanders.main(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     store = Store(args.store)

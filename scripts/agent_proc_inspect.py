@@ -368,6 +368,24 @@ def cmd_deadpid() -> int:
     return 1
 
 
+def cmd_eye(view: str, target_id: str, port: int, since_seq: int, refresh: bool, cap_bytes: int) -> int:
+    """Query unified singleflight Agent Eye observation store (<10ms cached, zero redundant full scans)."""
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from scripts.orch.eye import query_eye
+    out = query_eye(
+        view,
+        target_id=target_id,
+        port=port,
+        since_seq=since_seq,
+        force_refresh=refresh,
+        cap_bytes=cap_bytes,
+        repo_root=PROJECT_ROOT,
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out.get("ok", True) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="agent_proc_inspect.py — Agent-optimized Process & Port Inspector"
@@ -408,6 +426,16 @@ def main() -> int:
     # deadpid
     sub.add_parser("deadpid", help="Probe dead PID / orphan process leaks")
 
+    # eye (unified singleflight observation store)
+    p_eye = sub.add_parser("eye", help="Query shared singleflight Agent Eye store (summary/admission/agent/task/port/delta/server-guard)")
+    p_eye.add_argument("view", nargs="?", default="summary",
+                       choices=("summary", "admission", "agent", "task", "port", "delta", "server-guard"))
+    p_eye.add_argument("--id", default="", help="Agent, worker, session, or run ID")
+    p_eye.add_argument("--port", type=int, default=0, help="Port number")
+    p_eye.add_argument("--since-seq", type=int, default=0, help="Baseline snapshotSeq for delta")
+    p_eye.add_argument("--refresh", action="store_true", help="Force singleflight refresh")
+    p_eye.add_argument("--cap-bytes", type=int, default=3200, help="UTF-8 byte budget")
+
     args = parser.parse_args()
 
     if args.command == "who-owns":
@@ -423,6 +451,8 @@ def main() -> int:
                          min_restarts=args.min_restarts, md=args.md)
     elif args.command == "deadpid":
         return cmd_deadpid()
+    elif args.command == "eye":
+        return cmd_eye(args.view, args.id, args.port, args.since_seq, args.refresh, args.cap_bytes)
     return 1
 
 

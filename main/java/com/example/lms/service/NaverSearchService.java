@@ -526,9 +526,14 @@ public class NaverSearchService implements WebSearchProvider {
     private java.util.concurrent.ExecutorService llmFastExecutor;
 
     private volatile Scheduler naverIoScheduler;
+    // Expansion waits for QueryTransformer children on llmFastExecutor. Its caller
+    // uses the existing blocking scheduler so that the model workers stay available.
+    private final Scheduler queryExpansionScheduler = Schedulers.fromExecutor(
+            command -> Schedulers.boundedElastic().schedule(ContextPropagation.wrap(command)));
 
     @PreDestroy
     private void shutdownScheduler() {
+        queryExpansionScheduler.dispose();
         Scheduler s = naverIoScheduler;
         naverIoScheduler = null;
         if (s != null) {
@@ -1968,7 +1973,7 @@ public class NaverSearchService implements WebSearchProvider {
                 }
                 return qs;
             })
-                    .subscribeOn(ioScheduler())
+                    .subscribeOn(queryExpansionScheduler)
                     .timeout(Duration.ofMillis(queryTransformTimeoutMs))
                     .onErrorReturn(List.of(effectiveQuery));
             return qsMono.flatMap(qs -> {
@@ -2008,7 +2013,7 @@ public class NaverSearchService implements WebSearchProvider {
                 return base;
             }
         })
-                .subscribeOn(ioScheduler())
+                .subscribeOn(queryExpansionScheduler)
                 .timeout(Duration.ofMillis(queryTransformTimeoutMs))
                 .onErrorReturn(expandQueries(normalized));
 

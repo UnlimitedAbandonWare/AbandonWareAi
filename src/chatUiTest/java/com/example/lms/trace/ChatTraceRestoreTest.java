@@ -87,19 +87,28 @@ class ChatTraceRestoreTest {
     }
 
     @Test
-    void replayProjectionRemovesNonHtmlDiagnosticsForGuestAndPreservesAdminEvent() throws Exception {
+    void replayProjectionKeepsPublicBlocksAndRemovesPrivateDiagnosticsForGuest() throws Exception {
         var debugSignal = new ChatStreamEvent.DebugFxSignal("pipeline", "ok", "neutral",
                 "synthetic debug", 1L, Map.of("maxTokens", "256"));
         var transformer = new ChatStreamEvent.TransformerBlockSignal(
                 "model", "Model", "generate", "done", "ok", 1, 100L);
+        var privateBlock = new ChatStreamEvent.TransformerBlockSignal(
+                "private_step", "Internal", "generate", "done", "ok", 2, 100L);
         for (var diagnostic : List.of(ChatStreamEvent.debugFx(debugSignal),
-                ChatStreamEvent.transformer(List.of(transformer)))) {
+                ChatStreamEvent.transformer(List.of(transformer, privateBlock)))) {
             var original = ServerSentEvent.builder(diagnostic).event(diagnostic.type()).id("synthetic-id").build();
             var guest = project(original, false);
             assertEquals(original.event(), guest.event());
             assertEquals(original.id(), guest.id());
             assertEquals(null, guest.data().debugFxSignal());
-            assertTrue(guest.data().transformerBlocks().isEmpty());
+            var projected = guest.data().transformerBlocks();
+            if (diagnostic.debugFxSignal() != null) {
+                assertTrue(projected.isEmpty());
+            } else {
+                assertEquals(List.of("model"), projected.stream().map(ChatStreamEvent.TransformerBlockSignal::id).toList());
+                assertEquals("ok", projected.get(0).reason());
+                assertEquals(0, projected.get(0).order());
+            }
             assertSame(original, project(original, true));
         }
     }

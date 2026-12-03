@@ -308,6 +308,7 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
 
         private Completion(ChatResponseDto legacy, Map<String, Object> envelope) {
             super(legacy.getContent(), legacy.getSessionId(), legacy.getModelUsed(), legacy.isRagUsed());
+            withAnswerPersistence(legacy.getAnswerPersistence());
             this.envelope = envelope;
         }
 

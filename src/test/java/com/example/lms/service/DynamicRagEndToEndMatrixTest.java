@@ -5,6 +5,7 @@ import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.gptsearch.dto.SearchMode;
+import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.rag.HybridRetriever;
@@ -79,8 +80,9 @@ class DynamicRagEndToEndMatrixTest {
                 List.of("Sensor battery capacity is 1200 mAh.\nURL: https://example.org/spec"));
         var hybrid = mock(ChatWebRetrievalStep.HybridLookup.class);
         var web = mock(WebSearchRetriever.class);
+        var allowWeb = OrchestrationHints.builder().allowWeb(true).build();
         var same = new ChatWebRetrievalStep.Request(query, List.of(query), 4, 21L, hints,
-                null, false, null, false, false);
+                allowWeb, false, null, false, false);
         var docs = ChatWebRetrievalStep.run(same, hybrid, null, web, () -> false);
         assertThat(docs).extracting(RagEvidenceAttributionService::publicContentSourceUrl)
                 .containsExactly("https://example.org/spec");
@@ -91,7 +93,7 @@ class DynamicRagEndToEndMatrixTest {
         var fresh = content("Sensor dimensions are 10 mm by 20 mm.", "https://example.org/dimensions");
         when(hybrid.retrieve(eq(List.of(changed)), eq(4), eq(21L), anyMap())).thenReturn(List.of(fresh));
         var different = new ChatWebRetrievalStep.Request(changed, List.of(changed), 4, 21L, hints,
-                null, false, null, false, false);
+                allowWeb, false, null, false, false);
         assertThat(ChatWebRetrievalStep.run(different, hybrid, null, web, () -> false)).containsExactly(fresh);
         assertThat(TraceStore.getLong("rag.dynamic.searchCalls")).isEqualTo(1L);
     }

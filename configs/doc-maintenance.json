@@ -5,6 +5,7 @@
   "devinCutoffKst": "2026-12-01",
   "enableFreeDevinReview": true,
   "archiveRoot": "D:/auto/doc-maintenance",
+  "archiveRootNote": "Separate from D:/auto/LegacyArchive. The maintenance job creates this path on the first run that archives eligible files. It requires write access to D:/auto and verifies the copies before removing workspace files.",
   "residueScans": [
     {
       "id": "root-residue",

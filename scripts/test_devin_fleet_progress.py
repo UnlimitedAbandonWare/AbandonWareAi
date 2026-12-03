@@ -28,6 +28,38 @@ def run_id(name):
 
 
 class FleetProgressTests(unittest.TestCase):
+    def test_host_admission_zero_runs_sol_without_registering_or_moving_existing_id(self):
+        import sol62_fallback_executor as sol
+
+        rid = run_id("existing")
+        self.write_plan(task("existing", existing_run_id=rid), task("fresh", priority=0))
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"), "--auto-sol-fallback", "--max-sol-fallback", "1",
+        ])
+        args._devin_capacity_fn = lambda: {"effectiveModelCap": 20, "reason": "configured_ceiling"}
+        args._host_resources_fn = lambda: {"cpuPercent": 88.0, "freeRamGB": 24.0}
+        args._cpu_percent_fn = lambda: 20.0
+        args._active_codex_fn = lambda: 0
+        args._free_ram_fn = lambda: 24.0
+        with patch.object(sol, "run_sol62_fallback_job", return_value={"stage": "PASS"}) as run:
+            state = progress.tick(self.manifest, args, fleet)
+        self.assertEqual(state["hostBudget"]["effectiveSlots"], 0)
+        self.assertEqual(state["devinRecoveryState"]["effectiveModelCap"], 20)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(state["jobs"]["existing"]["run_id"], rid)
+        self.assertEqual(state["jobs"]["existing"]["stage"], "ACTIVE")
+        self.assertEqual(state["jobs"]["fresh"]["stage"], "PASS")
+        run.assert_called_once()
+
+        args._host_resources_fn = lambda: {"cpuPercent": 20.0, "freeRamGB": 24.0}
+        with patch.object(sol, "run_sol62_fallback_job") as recovered:
+            after = progress.tick(self.manifest, args, fleet)
+        recovered.assert_not_called()
+        self.assertEqual(after["jobs"]["fresh"]["stage"], "PASS")
+        self.assertEqual(after["jobs"]["existing"]["run_id"], rid)
+        self.assertEqual(self.dispatched, [])
+
     def test_verified_finding_materializes_one_scoped_followup_across_restart(self):
         self.write_plan(task("first"), task("successor", on_finding={"from": "first", "code": "missing-proof"}))
         code, waiting = self.advance()
@@ -129,6 +161,8 @@ class FleetProgressTests(unittest.TestCase):
 
         args = fleet.build_parser().parse_args(["advance", "--plan", str(self.plan), "--manifest",
             str(self.manifest), "--take-handoff", "--handoff-ref", self.instruction])
+        args._devin_capacity_fn = lambda: {"effectiveModelCap": 2, "reason": "fixture"}
+        args._host_resources_fn = lambda: {"cpuPercent": 20.0, "freeRamGB": 24.0}
         with patch.object(fleet, "_claim_and_delegate", side_effect=pause_after_first):
             code, result = progress.advance(args, fleet)
         self.assertEqual((code, result["status"], self.dispatched), (0, "HOLD", ["first"]))
@@ -966,15 +1000,24 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         runtime = "main/resources/static/test-sample.js"
         self.write_plan(task("edit", access="edit", allowed_paths=[runtime], allow_protected=True),
                         task("next", after=["edit"]))
-        self.assertEqual(self.advance()[0], 0)
+        grant = {"generation": 1, "acquiredAt": "2026-12-02T12:00:00+00:00"}
+        with patch.object(fleet, "_claim_and_delegate",
+                          return_value={"run_id": run_id("edit"), "state": "PENDING", "claim": grant}):
+            self.assertEqual(self.advance()[0], 0)
         self.complete("edit")
-        self.receipts[run_id("edit")]["result_json"].update(status="PASS", changedFiles=[runtime])
+        digest = "b" * 64
+        self.receipts[run_id("edit")]["result_json"].update(
+            status="PASS", changedFiles=[{"path": runtime, "sha256": digest}])
         operations = []
 
         def coordinator(argv, timeout=180):
             action = argv[3]
             operations.append(action)
             if action == "enqueue-verify":
+                self.assertIn("--run-id", argv)
+                self.assertIn("--expected-postimages", argv)
+                self.assertEqual(argv[argv.index("--run-id") + 1], run_id("edit"))
+                self.assertEqual(json.loads(argv[argv.index("--expected-postimages") + 1]), {runtime: digest})
                 return {"status": "enqueued", "ticket": {"id": "ticket-1"}}
             state = json.loads(self.manifest.read_text(encoding="utf-8"))
             self.assertEqual(state["jobs"]["edit"]["verifyTicketId"], "ticket-1")

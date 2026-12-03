@@ -451,7 +451,7 @@ class SameUrlEndToEndRegressionTest {
         var citation = new RagEvidenceMetadata("V1", "WEB", "Limits", ROOT + "/limits",
                 null, null, null, 1, null, null);
         String lanes = ReflectionTestUtils.invokeMethod(ChatWorkflow.class, "contributingLanes", List.of(citation),
-                documents, true, verified, verified);
+                documents, true, verified, verified, List.of());
         assertThat(lanes).isNotNull();
         return Set.of(lanes.split(","));
     }

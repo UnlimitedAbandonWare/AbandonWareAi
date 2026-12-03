@@ -257,6 +257,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     pats = ([args.pattern] if args.pattern else []) + list(args.patterns or [])
     if not pats or len(pats) > 20:
         return _fail("need --pattern or --patterns (max 20)", 2, args.json)
+    if args.reuse_summary_counts and not args.summary:
+        return _fail("--reuse-summary-counts requires --summary", 2, args.json)
     if args.summary:
         return _run_summary(args, rg, root, pats)
     max_lines = _clamp(args.max_lines, 1, HARD_MAX_LINES)
@@ -293,7 +295,11 @@ def _run_summary(args: argparse.Namespace, rg: str, root: Path,
                  pats: list[str]) -> int:
     """Per-pattern match counts via ``rg --count``; one compact row each."""
     rows, truncated = [], None
+    complete_rows: dict[str, dict] = {}
     for pat in pats:
+        if args.reuse_summary_counts and pat in complete_rows:
+            rows.append(complete_rows[pat])
+            continue
         cmd = [rg, "--count", "--color", "never", "--no-messages",
                "--max-filesize", args.max_filesize]
         if args.ignore_case:
@@ -310,7 +316,11 @@ def _run_summary(args: argparse.Namespace, rg: str, root: Path,
         res = run_rg(cmd, args.timeout, HARD_MAX_LINES, HARD_MAX_BYTES)
         n = sum(int(ln.rsplit(":", 1)[-1]) for ln in res["lines"]
                 if ln.rsplit(":", 1)[-1].strip().isdigit())
-        rows.append({"pattern": pat, "count": n, "rgExit": res["code"]})
+        row = {"pattern": pat, "count": n, "rgExit": res["code"]}
+        rows.append(row)
+        if (args.reuse_summary_counts and res["code"] in (0, 1)
+                and not res["truncated"] and not res["timeout"]):
+            complete_rows[pat] = row
         truncated = truncated or res["truncated"]
         truncated = truncated or ("timeout" if res["timeout"] else None)
     total = sum(r["count"] for r in rows)
@@ -414,6 +424,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="batch: extra -e patterns in one pass (max 20 total)")
     s.add_argument("--summary", action="store_true",
                    help="per-pattern match counts instead of match lines")
+    s.add_argument("--reuse-summary-counts", action="store_true",
+                   help="reuse completed repeated counts when source and ignore rules stay fixed")
     s.add_argument("--path", default=".", help="dir; relative anchors at repo root")
     s.add_argument("--glob", dest="globs", action="append", default=[],
                    help="extra rg -g glob (repeatable)")

@@ -165,3 +165,87 @@ for (const result of ['failed', 'unparsed', 'ok']) {
     if (result !== 'ok') assert.strictEqual(out.error, 'final_verify_unavailable');
   });
 }
+
+test('NO-RETRY-429: OAuth error followed by local negative fallback HTTP 429 escalates immediately without calling failureAnalysis or iter 2', async () => {
+  const { BranchesService } = require('../dist/branches/branches.service');
+  let codexCalls = 0;
+  let localNegCalls = 0;
+  let failureAnalysisCalls = 0;
+  let positiveCalls = 0;
+  const brCfg = {
+    cfg: {
+      agents: {
+        positive: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11437', model: 'm-pos', temperature: 0.8, topP: 0.9, numCtx: 4096, webSearch: false },
+        neutral: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11438', model: 'm-neu', temperature: 0.2, topP: 0.9, numCtx: 4096 },
+        negative: { provider: 'codex-oauth', model: 'gpt-6.2-sol', reasoningEffort: 'ultra', temperature: 0.2, fallbacks: [] },
+      },
+      loop: { positiveCandidates: 1 },
+      policy: { secretEnvNames: [] },
+    },
+    persona: (b) => `persona:${b}`,
+    dataPath: (...p) => path.join(os.tmpdir(), ...p),
+  };
+  const realBranches = new BranchesService(
+    brCfg,
+    {
+      chat: async () => {
+        localNegCalls++;
+        return { provider: 'ollama', model: 'm-neu', content: '', usage: { promptTokens: 0, completionTokens: 0, estimated: true }, latencyMs: 1, ok: false, error: 'ollama_no_retry:http_429' };
+      },
+    },
+    {
+      complete: async () => {
+        codexCalls++;
+        return { provider: 'codex-oauth', model: 'gpt-6.2-sol@ultra', content: '', usage: { promptTokens: 0, completionTokens: 0, estimated: true }, latencyMs: 1, ok: false, error: 'codex_exec_failed:exit_1' };
+      },
+    },
+    { available: () => false, chat: async () => llm() },
+    { search: async () => [] },
+  );
+  const br = {
+    positive: async () => { positiveCalls++; return { out: brOut('positive', { candidates: [{ id: 'P1', idea: 'x' }] }), hits: [] }; },
+    neutral: async () => brOut('neutral', { chosen: ['P1'], plan: 'p' }),
+    negative: (...args) => realBranches.negative(...args),
+    failureAnalysis: async () => { failureAnalysisCalls++; return { text: 'should_not_run', llm: llm() }; },
+  };
+  const run = mkRun();
+  run.task.mode = 'dry';
+  run.task.maxIterations = 2;
+  const svc = new SelfFixLoopService(mkCfg({ maxIterations: 2, finalVerifyWithSol: true }), br, { judge: () => verdict('revise') }, gate, {}, metrics(), gpu);
+  const out = await svc.execute(run);
+  assert.strictEqual(out.status, 'escalated');
+  assert.match(out.error || '', /\bollama_no_retry:http_429\b/);
+  assert.match(out.error || '', /remote_failed:codex_exec_failed:exit_1/);
+  assert.strictEqual(codexCalls, 1, 'OAuth called once');
+  assert.strictEqual(localNegCalls, 1, 'local negative fallback called once on HTTP 429');
+  assert.strictEqual(failureAnalysisCalls, 0, 'failureAnalysis must not be called after HTTP 429');
+  assert.strictEqual(positiveCalls, 1, 'iteration 2 must not start after HTTP 429');
+  assert.strictEqual(out.failureCategory, 'provider_rate_limited');
+});
+
+test('SOL-62-MODEL-GUARD: finalVerify accepts gpt-6.2-sol only and escalates non-6.2 codex-oauth models', async () => {
+  for (const [model, expectedStatus, expectedSolVerified] of [
+    ['gpt-5.4@ultra', 'escalated', false],
+    ['gpt-6.1-sol@ultra', 'escalated', false],
+    ['gpt-6.2-sol@ultra', 'accepted', true],
+  ]) {
+    const final = {
+      branch: 'negative',
+      temperature: 0.2,
+      parsed: { risks: [] },
+      llm: { provider: 'codex-oauth', model, content: '{"risks":[]}', usage: { promptTokens: 1, completionTokens: 1, estimated: false }, latencyMs: 1, ok: true },
+    };
+    const br = {
+      positive: async () => ({ out: brOut('positive', { candidates: [] }), hits: [] }),
+      neutral: async () => brOut('neutral', { chosen: [], plan: 'p' }),
+      negative: async (...args) => args[6] ? final : brOut('negative', { risks: [] }),
+    };
+    const run = mkRun();
+    run.task.mode = 'dry';
+    const svc = new SelfFixLoopService(mkCfg({ finalVerifyWithSol: true }), br, { judge: () => verdict('accept') }, gate, {}, metrics(), gpu);
+    const out = await svc.execute(run);
+    assert.strictEqual(out.status, expectedStatus, `model=${model}`);
+    assert.strictEqual(out.solVerified, expectedSolVerified, `model=${model}`);
+    if (!expectedSolVerified) assert.strictEqual(out.error, 'final_verify_sol_not_performed', `model=${model}`);
+  }
+});

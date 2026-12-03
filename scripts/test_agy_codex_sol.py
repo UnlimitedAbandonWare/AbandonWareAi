@@ -43,6 +43,20 @@ def _fake_proc(stdout_bytes: bytes = b"", stderr_bytes: bytes = b"", wait_side_e
 
 
 class TestAgyCodexSol(unittest.TestCase):
+    @patch("subprocess.Popen")
+    @patch("subprocess.run")
+    @patch("scripts.agy_codex_sol.resolve_codex_exe", return_value=Path("codex.exe"))
+    def test_managed_sol_refuses_api_login_without_spawning(self, _exe, run, popen):
+        run.return_value = subprocess.CompletedProcess([], 0, "Logged in using an API key", "")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "AI_GATEWAY_API_KEY": "fixture"}):
+            result = execute_codex_sol("synthetic task", model=DEFAULT_MODEL, subscription_only=True)
+        self.assertEqual(result["reason"], "sol_oauth_unconfirmed")
+        self.assertEqual(result["providerAttempts"], 0)
+        self.assertNotIn("OPENAI_API_KEY", run.call_args.kwargs["env"])
+        self.assertNotIn("AI_GATEWAY_API_KEY", run.call_args.kwargs["env"])
+        self.assertIn('forced_login_method="chatgpt"', run.call_args.args[0])
+        popen.assert_not_called()
+
     def test_sanitize_token(self):
         self.assertEqual(sanitize_token("Foo/Bar.java"), "foo-bar-java")
         self.assertEqual(sanitize_token("hello___world!"), "hello-world")

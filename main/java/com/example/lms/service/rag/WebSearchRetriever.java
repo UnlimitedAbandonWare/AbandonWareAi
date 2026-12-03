@@ -1,6 +1,7 @@
 package com.example.lms.service.rag;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.HybridWebSearchProvider;
 import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.service.rag.fusion.UrlCanonicalKey;
 import com.example.lms.service.guard.GuardContextHolder;
@@ -682,6 +683,7 @@ public class WebSearchRetriever implements ContentRetriever {
             var snippetMetadata = snippet.textSegment().metadata();
             // Keep the claim text bound to the version reconciled by the provider.
             if ("true".equals(snippetMetadata.getString("codexAdopted"))
+                    || "true".equals(snippetMetadata.getString("openaiAdopted"))
                     || "true".equals(snippetMetadata.getString("sameUrlConflict"))
                     || "true".equals(snippetMetadata.getString("corroborated"))) {
                 out.add(snippet);
@@ -1566,6 +1568,10 @@ public class WebSearchRetriever implements ContentRetriever {
         String canonUrl = UrlCanonicalKey.of(u);
         if (canonUrl.startsWith("url:")) {
             annotateReconciliation(meta, canonUrl, contentVersion, providerName);
+        }
+        if (HybridWebSearchProvider.isAdoptedOpenAiSnippet(t, u)) {
+            meta.put("openaiAdopted", "true");
+            meta.put("provider", "openai");
         }
         return Content.from(TextSegment.from(t, Metadata.from(meta)));
     }

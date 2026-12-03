@@ -11,6 +11,7 @@ export interface RbBackend {
   run(body: Record<string, unknown>, wait: boolean): Promise<unknown>;
   get(runId: string): Promise<unknown>;
   metrics(): Promise<unknown>;
+  health?(): Promise<unknown>;
 }
 
 export interface RpcRequest { jsonrpc?: string; id?: number | string | null; method?: string; params?: any }
@@ -47,6 +48,12 @@ export const TOOLS = [
   },
 ];
 
+const HEALTH_TOOL = {
+  name: 'rb_health',
+  description: 'Fetch Rule Breaker service health and queue status.',
+  inputSchema: { type: 'object', properties: {} },
+};
+
 export function createHttpBackend(base = BASE): RbBackend {
   const call = async (method: string, path: string, body?: unknown) => {
     const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
@@ -58,6 +65,7 @@ export function createHttpBackend(base = BASE): RbBackend {
     run: (body, wait) => call('POST', `/runs${wait ? '?wait=true' : ''}`, body),
     get: (runId) => call('GET', `/runs/${encodeURIComponent(runId)}`),
     metrics: () => call('GET', '/metrics/summary'),
+    health: () => call('GET', '/health'),
   };
 }
 
@@ -90,6 +98,7 @@ async function handleToolCall(req: RpcRequest, backend: RbBackend): Promise<RpcR
       return ok(req.id, textResult(await backend.get(a.runId)));
     }
     if (name === 'rb_metrics') return ok(req.id, textResult(await backend.metrics()));
+    if (name === 'rb_health') return ok(req.id, textResult(await (backend.health?.() ?? { ok: true })));
     return ok(req.id, toolError(`unknown tool: ${name}`));
   } catch (e: any) {
     return ok(req.id, toolError(`tool ${name} failed: ${e?.message || e}`));
@@ -105,7 +114,7 @@ export async function handleRpc(req: RpcRequest, backend: RbBackend): Promise<Rp
     case 'ping':
       return ok(req.id, {});
     case 'tools/list':
-      return ok(req.id, { tools: TOOLS });
+      return ok(req.id, { tools: backend.health ? [...TOOLS, HEALTH_TOOL] : TOOLS });
     case 'tools/call':
       return handleToolCall(req, backend);
     default:

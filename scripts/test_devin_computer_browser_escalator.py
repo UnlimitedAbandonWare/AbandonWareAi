@@ -2,6 +2,7 @@
 """test_devin_computer_browser_escalator.py — Unit tests for the 3-stage escalator."""
 
 import json
+import hashlib
 from datetime import datetime
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -28,6 +29,50 @@ class TestComputerBrowserEscalator(unittest.TestCase):
         self.assertIn("tier3_admin_relay", status)
         self.assertEqual(status["tier1_computer_use"]["default_model"], "gpt-6.2-sol")
         self.assertEqual(status["tier1_computer_use"]["reasoning_effort"], "ultra")
+        self.assertIs(status["non_admin_default"], True)
+        self.assertEqual(status["admin_elevation_policy"], "opt_in_os_admin_only")
+
+    def test_default_and_port_conflicts_never_elevate(self):
+        for error, opts in [
+            ("Permission denied", {}),
+            ("Port 18180 already in use", {"elevate_on_permission_error": True}),
+            ("Address already in use", {"elevate_on_permission_error": True}),
+        ]:
+            with self.subTest(error=error), \
+                 patch.object(self.escalator, "execute_computer_use_attempt", return_value=(False, "", error, 1)), \
+                 patch.object(self.escalator, "execute_admin_elevation") as admin:
+                self.escalator.run_escalation_lifecycle(goal="Check dashboard", max_computer_retries=1, **opts)
+                admin.assert_not_called()
+
+    def test_local_dashboard_runtime_and_redacted_receipt(self):
+        url = "http://[::1]:18190/dashboard?token=synthetic-marker"
+        receipt = {"verdict": "PASS", "check": "local-url",
+                   "targetSha256": hashlib.sha256(url.encode()).hexdigest(), "httpStatus": 200,
+                   "authState": "REUSE_VALID", "domVisible": True, "expectedTextFound": None,
+                   "consoleErrorCount": 0, "pageErrorCount": 0, "generations": 0}
+        with patch("scripts.devin_computer_browser_escalator.shutil.which", return_value="node"), \
+             patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            child.return_value = CompletedProcess([], 0, json.dumps(receipt), "")
+            result = self.escalator.run_escalation_lifecycle(
+                goal="Check local dashboard", url=url, max_computer_retries=0, browser_check="local-url",
+            )
+            child.assert_called_once()
+            self.assertEqual(child.call_args.args[0][-2:], ["--url-smoke", url])
+            self.assertEqual(result["overall_status"], "PASS")
+            self.assertEqual(result["eligibility"]["selected_runtime"], "playwright")
+            self.assertIn("playwright", result["eligibility"]["fallback_order"])
+            self.assertNotIn("synthetic-marker", json.dumps(result))
+            child.return_value = CompletedProcess([], 0, json.dumps({**receipt, "domVisible": False}), "")
+            self.assertFalse(self.escalator.execute_browser_fallback("", url, browser_check="local-url")[0])
+
+    def test_local_url_check_rejects_external_and_credentials(self):
+        with patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            for url in ("http://example.org:18190/dashboard", "http://user@localhost:18190/",
+                        "http://localhost:18190@evil.example/", "http://localhost/dashboard"):
+                with self.subTest(url=url):
+                    self.assertEqual(self.escalator.select_browser_runtime(url)["status"], "unavailable")
+                    self.assertFalse(self.escalator.execute_browser_fallback("", url, browser_check="local-url")[0])
+            child.assert_not_called()
 
     @patch.object(ComputerBrowserEscalator, "execute_computer_use_attempt")
     def test_stage_1_computer_use_success(self, mock_computer):
@@ -170,8 +215,25 @@ class TestComputerBrowserEscalator(unittest.TestCase):
             pub_sel = esc.select_browser_runtime("https://abandonwareai.kro.kr/chat", goal="Check public /chat")
             self.assertFalse(pub_sel["antigravity_browser"]["eligible"])
             self.assertEqual(pub_sel["antigravity_browser"]["blocked_reason"], "origin_not_in_allowlist")
+            self.assertEqual(pub_sel["antigravity_browser"]["missing_allowlist_host"], "abandonwareai.kro.kr")
             self.assertTrue(pub_sel["playwright"]["eligible"])
             self.assertEqual(pub_sel["selected_runtime"], "playwright")
+
+    @patch.object(ComputerBrowserEscalator, "execute_computer_use_attempt")
+    def test_receipt_redacts_secrets_from_subprocess_outputs(self, mock_computer):
+        mock_computer.return_value = (
+            True,
+            "Authorization: Bearer topsecret-sol5-marker\nRESULT: PASS",
+            "cookie=secret-cookie-marker",
+            0,
+        )
+        res = self.escalator.run_escalation_lifecycle(goal="Check ui", max_computer_retries=1)
+        receipt = next(self.handoff_dir.glob("*/receipt.json")).read_text(encoding="utf-8")
+        summary = next(self.handoff_dir.glob("*/summary.md")).read_text(encoding="utf-8")
+        self.assertNotIn("topsecret-sol5-marker", json.dumps(res))
+        self.assertNotIn("topsecret-sol5-marker", receipt)
+        self.assertNotIn("topsecret-sol5-marker", summary)
+        self.assertNotIn("secret-cookie-marker", receipt)
 
 
 if __name__ == "__main__":

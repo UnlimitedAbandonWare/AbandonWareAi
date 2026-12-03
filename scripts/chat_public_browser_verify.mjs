@@ -27,10 +27,41 @@ const BUILD_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_JAR_BYTES = 512 * 1024 * 1024;
 const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 
+const LOGIN_REDIRECT_RE = /^\/(?:login|signin|sign-in|auth\/login)(?:\/|$)/i;
+const ALLOWED_CHANNELS = new Set(['chrome', 'msedge']);
+
+function assertVarDescendant(raw, label, { requireJson = false } = {}) {
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('invalid_' + label);
+  const parts = raw.replace(/\\/g, '/').split('/');
+  if (parts.includes('..')) throw new Error('invalid_' + label);
+  const varRoot = path.resolve(ROOT, 'var');
+  const resolved = path.resolve(ROOT, raw);
+  const rel = path.relative(varRoot, resolved);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('invalid_' + label);
+  if (requireJson && !resolved.toLowerCase().endsWith('.json')) throw new Error('invalid_' + label);
+  let cur = varRoot;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    if (fs.existsSync(cur) && fs.lstatSync(cur).isSymbolicLink()) throw new Error('invalid_' + label);
+  }
+  return resolved;
+}
+
+function validateCdpUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || /[\s\\]/.test(raw)) throw new Error('invalid_cdp_url');
+  let u;
+  try { u = new URL(raw); } catch { throw new Error('invalid_cdp_url'); }
+  if (u.protocol !== 'http:' || !LOOPBACK_HOSTS.has(u.hostname) || !u.port
+      || u.username || u.password || u.pathname !== '/' || u.search || u.hash) {
+    throw new Error('invalid_cdp_url');
+  }
+  return u.origin;
+}
+
 export function parseArgs(argv) {
   const a = { url: null, out: null, screenshot: false, chatSmoke: false, requireExecutionTrace: true,
     requireHealthOk: true, allowHealthWarn: false, verifyModals: true,
-    traceLiveModel: null,
+    traceLiveModel: null, userDataDir: null, storageState: null, cdpUrl: null, browserChannel: null,
     bootJar: null, expectedJsSha: null, expectedCssSha: null, expectedAssetShas: {},
     expectedBuildId: null, timeoutMs: 30000, smokeTimeoutMs: 90000 };
   for (let i = 0; i < argv.length; i++) {
@@ -44,6 +75,10 @@ export function parseArgs(argv) {
     else if (k === '--skip-modals') a.verifyModals = false;
     else if (k === '--verify-modals') a.verifyModals = true;
     else if (k === '--trace-live-model') a.traceLiveModel = argv[++i];
+    else if (k === '--user-data-dir') a.userDataDir = argv[++i];
+    else if (k === '--storage-state') a.storageState = argv[++i];
+    else if (k === '--cdp-url') a.cdpUrl = argv[++i];
+    else if (k === '--browser-channel') a.browserChannel = argv[++i];
     else if (k === '--boot-jar') a.bootJar = argv[++i];
     else if (k === '--expected-js-sha') a.expectedJsSha = argv[++i];
     else if (k === '--expected-css-sha') a.expectedCssSha = argv[++i];
@@ -63,6 +98,12 @@ export function parseArgs(argv) {
   if (!a.out) throw new Error('missing_--out');
   a.target = validateTarget(a.url);
   a.outPath = validateOutPath(a.out);
+  if (a.userDataDir != null) a.userDataDir = assertVarDescendant(a.userDataDir, 'user_data_dir');
+  if (a.storageState != null) a.storageState = assertVarDescendant(a.storageState, 'storage_state', { requireJson: true });
+  if (a.cdpUrl != null) a.cdpUrl = validateCdpUrl(a.cdpUrl);
+  if (a.browserChannel != null && !ALLOWED_CHANNELS.has(a.browserChannel)) throw new Error('invalid_browser_channel');
+  const sessionModes = [a.userDataDir, a.storageState, a.cdpUrl].filter(Boolean).length;
+  if (sessionModes > 1) throw new Error('session_option_conflict');
   if (a.expectedJsSha != null && !HEX64.test(a.expectedJsSha)) throw new Error('invalid_--expected-js-sha');
   if (a.expectedCssSha != null && !HEX64.test(a.expectedCssSha)) throw new Error('invalid_--expected-css-sha');
   if (a.expectedBuildId != null && !BUILD_ID_RE.test(a.expectedBuildId)) throw new Error('invalid_--expected-build-id');
@@ -658,12 +699,30 @@ export async function verifyChatPage(opts, deps = {}) {
   const report = newReport(opts.target);
   const expected = freshnessExpectations(opts);
   report.freshness.mode = expected.mode;
-  let browser;
-  try { browser = await chromium.launch({ channel: 'msedge', headless: true }); }
-  catch { browser = await chromium.launch({ headless: true }); }
+  const channel = opts.browserChannel || 'msedge';
+  const sessionMode = opts.cdpUrl ? 'cdp' : opts.userDataDir ? 'persistent-profile' : opts.storageState ? 'storage-state' : null;
+  let browser = null;
+  let ctx = null;
+  let closePageOnly = false;
+  if (opts.cdpUrl) {
+    browser = await chromium.connectOverCDP(opts.cdpUrl);
+    const existing = typeof browser.contexts === 'function' ? browser.contexts() : [];
+    ctx = existing[0] || await browser.newContext({ serviceWorkers: 'block' });
+    closePageOnly = true;
+  } else if (opts.userDataDir) {
+    fs.mkdirSync(opts.userDataDir, { recursive: true });
+    try { ctx = await chromium.launchPersistentContext(opts.userDataDir, { channel, headless: true, serviceWorkers: 'block' }); }
+    catch { ctx = await chromium.launchPersistentContext(opts.userDataDir, { headless: true, serviceWorkers: 'block' }); }
+  } else {
+    try { browser = await chromium.launch({ channel, headless: true }); }
+    catch { browser = await chromium.launch({ headless: true }); }
+    ctx = await browser.newContext(opts.storageState
+      ? { storageState: opts.storageState, serviceWorkers: 'block' }
+      : { serviceWorkers: 'block' });
+  }
+  let page = null;
   try {
-    const ctx = await browser.newContext({ serviceWorkers: 'block' });
-    const page = await ctx.newPage();
+    page = await ctx.newPage();
     const observed = new Map();
     page.on('console', m => { if (m.type() === 'error') report.console.errors.push('console:' + redact(m.text())); });
     page.on('pageerror', e => report.console.errors.push('page:' + redact(e && e.message)));
@@ -690,6 +749,23 @@ export async function verifyChatPage(opts, deps = {}) {
     report.navigation.httpStatus = resp ? resp.status() : null;
     const final = new URL(page.url());
     report.navigation.finalPath = final.pathname;
+    if (sessionMode) {
+      const originMismatch = final.origin !== opts.target.origin;
+      const needsReauth = originMismatch || report.navigation.httpStatus === 401 || report.navigation.httpStatus === 403
+        || LOGIN_REDIRECT_RE.test(final.pathname || '/');
+      report.operatorAuth = {
+        status: needsReauth ? 'REAUTH_REQUIRED' : 'SESSION_REUSED',
+        mode: sessionMode,
+        sessionReused: true,
+        nonAdmin: true,
+      };
+      if (needsReauth) {
+        report.errors.push(originMismatch ? 'operator_cross_origin_redirect' : 'operator_reauth_required');
+        report.verdict = 'FAIL';
+        report.exitCode = 3;
+        return report;
+      }
+    }
     if (report.navigation.httpStatus === 200 && final.origin === opts.target.origin
         && final.pathname === opts.target.pathname) {
       const html = await resp.body();
@@ -783,7 +859,11 @@ export async function verifyChatPage(opts, deps = {}) {
     report.verdict = ok ? 'PASS' : 'FAIL';
     report.exitCode = ok ? 0 : 3;
     return report;
-  } finally { await browser.close(); }
+  } finally {
+    if (closePageOnly && page && typeof page.close === 'function') await page.close().catch(() => {});
+    if (browser && typeof browser.close === 'function') await browser.close().catch(() => {});
+    else if (ctx && typeof ctx.close === 'function') await ctx.close().catch(() => {});
+  }
 }
 
 function writeReport(report, outPath) {

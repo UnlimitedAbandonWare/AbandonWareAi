@@ -528,7 +528,8 @@ def ticket_coverage(queue, changed, current, _completed=False):
         if ticket.get('state') != 'pending':
             continue
         images = ticket.get('postimages')
-        if images and all(current.get(path) == value for path, value in images.items()):
+        if (isinstance(images, dict) and images and coordinator.has_completed_edit_binding(ticket)
+                and all(current.get(path) == value for path, value in images.items())):
             covered.update(name for name in changed if name.lower() in images)
             tickets.append(ticket['id'])
     return covered, tickets

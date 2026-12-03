@@ -10,7 +10,7 @@ export function validKey(value) {
     && value.length <= 8192 && !/^(?:(?:test|dummy|changeme|sk-local|placeholder)(?:$|[-_])|null$|undefined$)/i.test(value.trim()) && !value.includes('${');
 }
 
-export async function startServer({ bearerSeed, credential, model = 'stt-rt-v5', region = 'us', enabled = true, client } = {}) {
+export async function startServer({ bearerSeed, credential, model: configuredModel = 'stt-rt-v5', region = 'us', enabled = true, client } = {}) {
   if (typeof bearerSeed !== 'string' || bearerSeed.length < 32) throw new Error('sidecar_token_required');
   const expected = Buffer.from(`Bearer ${bearerSeed}`);
   const authorized = request => {
@@ -19,7 +19,7 @@ export async function startServer({ bearerSeed, credential, model = 'stt-rt-v5',
   };
   const disabledReason = !enabled ? 'disabled' : !validKey(credential) ? 'missing_key'
     : !['us', 'eu', 'jp', 'in'].includes(region) ? 'invalid_region'
-    : !['stt-rt-v5', 'stt-rt-v4'].includes(model) ? 'invalid_model' : '';
+    : !['stt-rt-v6', 'stt-rt-v5', 'stt-rt-v4'].includes(configuredModel) ? 'invalid_model' : '';
   const configured = !disabledReason;
   const sdkClient = client ?? (configured ? new SonioxNodeClient(Object.fromEntries([['api_key', credential.trim()], ['region', region]])) : null);
   const streams = new Set(); let stopping = false;
@@ -50,9 +50,9 @@ export async function startServer({ bearerSeed, credential, model = 'stt-rt-v5',
       if (event.type === 'finished') ws.close(1000, 'finished');
     };
     try {
-      const sdk = sdkClient.realtime.stt({ model, audio_format: 'pcm_s16le', sample_rate: 16000,
+      const sdk = sdkClient.realtime.stt({ model: configuredModel, audio_format: 'pcm_s16le', sample_rate: 16000,
         num_channels: 1, language_hints: request.headers['x-soniox-language']?[request.headers['x-soniox-language']]:['ko', 'en'], enable_endpoint_detection: true });
-      session = createSession({ sdk, emit: send, fail: reason => { send({ type: 'error', reason }); ws.close(1011, 'speech_unavailable'); } });
+      session = createSession({ sdk, model: configuredModel, emit: send, fail: reason => { send({ type: 'error', reason }); ws.close(1011, 'speech_unavailable'); } });
       streams.add(session);
       ws.on('message', (data, binary) => { if (binary) { session.close(); ws.close(1003); } else session.audio(data.toString('utf8')); });
       ws.on('close', () => { session.close(); streams.delete(session); });

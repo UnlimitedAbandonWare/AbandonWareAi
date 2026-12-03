@@ -86,7 +86,7 @@
       const summary=document.getElementById('local-advanced-summary');
       if(summary){
         const mode=fields.find(f=>f.dataset.preference==='modelSelectionMode').value;
-        summary.textContent='AI 사용 방식 · '+({'':'기본 설정 따르기',preferred:'선택한 AI를 우선 사용',strict:'이 AI만 사용',oauth_api:'OAuth → API만 · 로컬 제외',auto:'사용 가능한 AI에서 자동 선택'}[mode]||'확인 필요');
+        summary.textContent='AI 사용 방식 · '+({'':'기본 설정 따르기',preferred:'선택한 AI를 우선 사용',strict:'이 AI만 사용',oauth_api:'OAuth 우선 · 허용 화면에서만 API (공개 /chat은 OAuth 전용, 로컬 제외)',auto:'사용 가능한 AI에서 자동 선택'}[mode]||'확인 필요');
       }
     } catch { localStatus.textContent='브라우저 저장소를 읽을 수 없습니다. 기존 값은 보존합니다.'; }
   }

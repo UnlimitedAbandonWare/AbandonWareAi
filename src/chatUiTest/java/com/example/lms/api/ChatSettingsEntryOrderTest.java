@@ -3,6 +3,7 @@ package com.example.lms.api;
 import com.example.lms.config.ChatDefaultsProperties;
 import com.example.lms.domain.ChatSession;
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.dto.ChatResponseDto.AnswerPersistence;
 import com.example.lms.service.*;
 import com.example.lms.service.chat.ChatRunRegistry;
 import com.example.lms.web.ClientOwnerKeyResolver;
@@ -85,6 +86,72 @@ class ChatSettingsEntryOrderTest {
         }
     }
 
+    @Test void missingOrFailedSyncInsertIsTypedAndDoesNotAppendAssistantMetadata() {
+        for (boolean throwsFailure : List.of(false, true)) {
+            try (Fixture f = new Fixture()) {
+                when(f.chat.continueChat(any(ChatRequestDto.class), any()))
+                        .thenReturn(ChatResult.of("synthetic answer", "fixture-model", false));
+                doAnswer(call -> {
+                    if (throwsFailure) throw new IllegalStateException("synthetic insert failure");
+                    return null;
+                }).when(f.history).appendMessageReturningId(eq(42L), eq("assistant"), anyString());
+                var response = f.controller.chatSync(f.request(), null, new MockHttpServletRequest());
+                assertEquals(HttpStatus.SERVICE_UNAVAILABLE, response.getStatusCode());
+                assertEquals(com.example.lms.dto.ChatResponseDto.AnswerPersistence.FAILED,
+                        Objects.requireNonNull(response.getBody()).getAnswerPersistence());
+                verify(f.history, times(1)).appendMessageReturningId(eq(42L), eq("assistant"), anyString());
+                verify(f.history, never()).appendMessage(eq(42L), eq("system"), anyString());
+            }
+        }
+    }
+
+    @Test void intentionalEphemeralAnswerHasExplicitOutcomeAndNoAssistantWrite() {
+        try (Fixture f = new Fixture()) {
+            when(f.chat.continueChat(any(ChatRequestDto.class), any()))
+                    .thenReturn(ChatResult.of("synthetic temporary answer", "fixture-model", false));
+            when(f.history.isEphemeralAssistant(anyString())).thenReturn(true);
+            var response = f.controller.chatSync(f.request(), null, new MockHttpServletRequest());
+            assertEquals(HttpStatus.OK, response.getStatusCode());
+            assertEquals(com.example.lms.dto.ChatResponseDto.AnswerPersistence.EPHEMERAL,
+                    Objects.requireNonNull(response.getBody()).getAnswerPersistence());
+            verify(f.history, never()).appendMessageReturningId(eq(42L), eq("assistant"), anyString());
+            verify(f.history, never()).appendMessage(eq(42L), eq("system"), anyString());
+        }
+    }
+
+    @Test void streamCompletionHonorsTheSameReceiptMatrix() {
+        for (var expected : List.of(AnswerPersistence.PERSISTED, AnswerPersistence.EPHEMERAL, AnswerPersistence.FAILED)) {
+            try (Fixture f = new Fixture()) {
+                boolean ephemeral = expected == AnswerPersistence.EPHEMERAL;
+                boolean persisted = expected == AnswerPersistence.PERSISTED;
+                when(f.chat.continueChat(any(ChatRequestDto.class), any()))
+                        .thenReturn(ChatResult.of("synthetic assistant answer", "fixture-model", false));
+                when(f.history.isEphemeralAssistant(anyString())).thenReturn(ephemeral);
+                when(f.history.appendMessageReturningId(eq(42L), eq("assistant"), anyString()))
+                        .thenReturn(persisted ? 43L : null);
+                var response = f.controller.chatStream(f.request(), false, false, null,
+                        new MockHttpServletRequest("POST", "/api/chat/stream"))
+                        .map(org.springframework.http.codec.ServerSentEvent::data).collectList()
+                        .block(java.time.Duration.ofSeconds(10));
+                assertNotNull(response);
+                var finalEvents = response.stream().filter(event -> "final".equals(event.type())).toList();
+                var failures = response.stream().filter(event -> "error".equals(event.type())).toList();
+                assertEquals(persisted || ephemeral ? 1 : 0, finalEvents.size(), () -> response.stream()
+                        .map(event -> event.type() + ":" + event.answerPersistence()).toList().toString());
+                if (persisted || ephemeral) assertEquals(expected, finalEvents.get(0).answerPersistence());
+                else {
+                    assertEquals(1, failures.size());
+                    assertEquals("answer_persistence_failed", failures.get(0).data());
+                    assertEquals(expected, failures.get(0).answerPersistence());
+                }
+                var ready = response.stream().filter(event -> "session".equals(event.type())).findFirst().orElseThrow();
+                assertEquals(persisted, f.registry.acknowledgeFinalDeliveryExact(42L, ready.data()));
+                verify(f.history, times(ephemeral ? 0 : 1))
+                        .appendMessageReturningId(eq(42L), eq("assistant"), anyString());
+            }
+        }
+    }
+
     private static final class BudgetObserved extends AssertionError {}
 
     private static final class Fixture implements AutoCloseable {
@@ -123,6 +190,7 @@ class ChatSettingsEntryOrderTest {
             when(history.getSessionWithMessages(42L)).thenReturn(session);
             when(history.getSessionForRequest(42L)).thenReturn(session);
             when(history.getSessionWithMessages(42L, 1)).thenReturn(session);
+            when(history.appendMessageReturningId(eq(42L), eq("assistant"), anyString())).thenReturn(43L);
         }
         ChatRequestDto request() {
             return ChatRequestDto.builder().message("synthetic settings budget").sessionId(42L)

@@ -25,10 +25,46 @@ const API_DEAD_SIGNAL = /oauth|stream_required|timeout|blocked_api|local_before_
 // Explicitly pass the same producer plan that the aggregate will verify.
 const GOLDEN_CASES = ['C1', 'C2', 'C5', 'C3', 'C4', 'C6', 'C7', 'C8'];
 
+const ALLOWED_BROWSER_CHANNELS = new Set(['chrome', 'msedge']);
+const LOOPBACK_EXPLICIT_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOGIN_PATH_RE = /^\/(?:login|signin|sign-in|auth\/login)(?:\/|$)/i;
+
+function validateVarDescendant(raw, label, requireJson = false) {
+  if (typeof raw !== 'string' || !raw.trim()) throw Error('invalid_' + label);
+  const parts = raw.replace(/\\/g, '/').split('/');
+  if (parts.includes('..')) throw Error('invalid_' + label);
+  const varRoot = path.resolve(ROOT, 'var');
+  const resolved = path.resolve(ROOT, raw);
+  const rel = path.relative(varRoot, resolved);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw Error('invalid_' + label);
+  if (requireJson && !resolved.toLowerCase().endsWith('.json')) throw Error('invalid_' + label);
+  let cur = varRoot;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    if (fs.existsSync(cur) && fs.lstatSync(cur).isSymbolicLink()) throw Error('invalid_' + label);
+  }
+  return resolved;
+}
+
+function validateUrlSmokeTarget(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || /[\s\\]/.test(raw)) throw Error('invalid_url_smoke');
+  const m = raw.match(/^(http):\/\/(\[::1\]|127\.0\.0\.1|localhost):(\d{1,5})(\/[^#]*)?(?:#.*)?$/i);
+  if (!m) throw Error('invalid_url_smoke');
+  const port = Number(m[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid_url_smoke');
+  let u;
+  try { u = new URL(raw); } catch { throw Error('invalid_url_smoke'); }
+  if (u.protocol !== 'http:' || u.username || u.password || !LOOPBACK_EXPLICIT_HOSTS.has(u.hostname.toLowerCase())) {
+    throw Error('invalid_url_smoke');
+  }
+  return raw;
+}
+
 function parseArgs(argv) {
   const a = { base: 'http://127.0.0.1:18180', dryRun: false, only: null,
     maxCalls: null, ledger: DEFAULT_LEDGER, run: null, suites: DEFAULT_SUITES, headful: false,
-    offlineSynthetic: false, compareEvidence: null, evidenceStage: 'UNSPECIFIED' };
+    offlineSynthetic: false, compareEvidence: null, evidenceStage: 'UNSPECIFIED',
+    urlSmoke: null, expectText: null, userDataDir: null, storageState: null, browserChannel: null };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--base') a.base = argv[++i];
@@ -42,6 +78,11 @@ function parseArgs(argv) {
     else if (k === '--offline-synthetic') a.offlineSynthetic = true;
     else if (k === '--compare-evidence') a.compareEvidence = path.resolve(ROOT, argv[++i]);
     else if (k === '--evidence-stage') a.evidenceStage = argv[++i];
+    else if (k === '--url-smoke') a.urlSmoke = argv[++i];
+    else if (k === '--expect-text') a.expectText = argv[++i];
+    else if (k === '--user-data-dir') a.userDataDir = argv[++i];
+    else if (k === '--storage-state') a.storageState = argv[++i];
+    else if (k === '--browser-channel') a.browserChannel = argv[++i];
     else throw Error('unknown_arg:' + k);
   }
   const url = new URL(a.base);
@@ -49,6 +90,10 @@ function parseArgs(argv) {
       || url.username || url.password || url.pathname !== '/' || url.search || url.hash)
     throw Error('loopback_required');
   a.base = url.origin;
+  if (a.urlSmoke != null) a.urlSmoke = validateUrlSmokeTarget(a.urlSmoke);
+  if (a.userDataDir != null) a.userDataDir = validateVarDescendant(a.userDataDir, 'user_data_dir');
+  if (a.storageState != null) a.storageState = validateVarDescendant(a.storageState, 'storage_state', true);
+  if (a.browserChannel != null && !ALLOWED_BROWSER_CHANNELS.has(a.browserChannel)) throw Error('invalid_browser_channel');
   if (a.maxCalls != null && (!Number.isInteger(a.maxCalls) || a.maxCalls < 0 || a.maxCalls > 25))
     throw Error('invalid_max_calls');
   if (a.run != null && !/^[A-Za-z0-9_.:-]{1,80}$/.test(a.run)) throw Error('invalid_run');
@@ -119,13 +164,13 @@ function verifyScreenshot(cell, shotDir) {
   }
 }
 
-// Static assets are served only from the template's explicit JS/CSS list.
+// Static assets are served only when declared by the template.
 // No request is forwarded to a product service, model, audio or external host.
 function offlineAssets() {
   const template = path.join(ROOT, 'main/resources/templates/chat-ui.html');
   const files = new Map([['/chat-ui', template]]);
   const html = fs.readFileSync(template, 'utf8');
-  for (const match of html.matchAll(/(?:src|href)=["'](\/[^"']+\.(?:js|css)(?:\?[^"']*)?)["']/g)) {
+  for (const match of html.matchAll(/(?:src|href)=["'](\/[^"']+\.(?:js|css|svg)(?:\?[^"']*)?)["']/g)) {
     const pathname = new URL(match[1], 'http://fixture.invalid').pathname;
     if (pathname.includes('..')) throw Error('invalid_fixture_asset');
     files.set(pathname, path.join(ROOT, 'main/resources/static', pathname));
@@ -183,7 +228,8 @@ async function routeOffline(ctx, origin, scenario, failures) {
           const body = fs.readFileSync(file);
           seen.set(u.pathname, { ...fileIdentity(file), responseSha256: sha(body), source: 'fixture-local-file' });
           return route.fulfill({ status: 200, contentType: u.pathname === '/chat-ui' ? 'text/html; charset=utf-8'
-            : file.endsWith('.css') ? 'text/css' : 'text/javascript', body });
+            : file.endsWith('.css') ? 'text/css'
+            : file.endsWith('.svg') ? 'image/svg+xml' : 'text/javascript', body });
         }
       }
     }
@@ -778,12 +824,106 @@ function finish(result, evDir) {
   return result;
 }
 
+async function urlSmoke(opts) {
+  const emit = value => console.log(JSON.stringify(value));
+  const targetUrl = opts.urlSmoke;
+  const targetSha256 = sha(targetUrl);
+  let chromium;
+  try { chromium = require('./chat_rag_golden_browser.js').loadChromium(); }
+  catch {
+    for (const mod of ['playwright', 'playwright-core', path.join(ROOT, 'var/input-verify/node_modules/playwright-core')]) {
+      try { ({ chromium } = require(mod)); break; } catch { /* next */ }
+    }
+  }
+  if (!chromium) {
+    emit({ verdict: 'FAIL', check: 'local-url', targetSha256, reason: 'playwright_missing', generations: 0 });
+    return 5;
+  }
+  const channels = opts.browserChannel
+    ? [opts.browserChannel]
+    : ['chrome', 'msedge'];
+  let browser = null;
+  let ctx = null;
+  let usedChannel = null;
+  for (const ch of channels) {
+    try {
+      if (opts.userDataDir) {
+        fs.mkdirSync(opts.userDataDir, { recursive: true });
+        ctx = await chromium.launchPersistentContext(opts.userDataDir, {
+          channel: ch, headless: !opts.headful, args: ['--disable-gpu'], serviceWorkers: 'block', timeout: 20000,
+        });
+      } else {
+        browser = await chromium.launch({ channel: ch, headless: !opts.headful, args: ['--disable-gpu'], timeout: 20000 });
+        ctx = await browser.newContext(opts.storageState
+          ? { storageState: opts.storageState, serviceWorkers: 'block' }
+          : { serviceWorkers: 'block' });
+      }
+      usedChannel = ch;
+      break;
+    } catch { /* try next channel */ }
+  }
+  if (!ctx) {
+    emit({ verdict: 'FAIL', check: 'local-url', targetSha256, reason: 'browser_launch_failed', generations: 0 });
+    return 1;
+  }
+  let consoleErrorCount = 0;
+  let pageErrorCount = 0;
+  try {
+    const page = (typeof ctx.pages === 'function' && ctx.pages()[0]) || await ctx.newPage();
+    page.on('console', m => { if (m.type() === 'error') consoleErrorCount += 1; });
+    page.on('pageerror', () => { pageErrorCount += 1; });
+    const resp = await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => null);
+    if (!resp) {
+      emit({ verdict: 'FAIL', check: 'local-url', targetSha256, reason: 'navigation_failed', generations: 0 });
+      return 1;
+    }
+    const httpStatus = resp.status();
+    const expectedOrigin = new URL(targetUrl).origin;
+    const finalParsed = new URL(page.url());
+    const finalPath = finalParsed.pathname;
+    const originMatched = finalParsed.origin === expectedOrigin;
+    const authState = !originMatched
+      ? 'PERMISSION_REQUIRED'
+      : (httpStatus === 401 || httpStatus === 403 || LOGIN_PATH_RE.test(finalPath))
+        ? 'REAUTH_REQUIRED'
+        : httpStatus === 200 ? 'REUSE_VALID' : 'SESSION_UNVERIFIED';
+    const bodyText = await page.evaluate(() => (document.body && document.body.innerText || '').trim()).catch(() => '');
+    const domVisible = bodyText.length > 0;
+    const expectedTextFound = opts.expectText != null ? bodyText.includes(opts.expectText) : null;
+    const pass = originMatched && httpStatus === 200 && authState === 'REUSE_VALID' && domVisible
+      && consoleErrorCount === 0 && pageErrorCount === 0
+      && (expectedTextFound === null || expectedTextFound === true);
+    emit({
+      verdict: pass ? 'PASS' : 'FAIL',
+      check: 'local-url',
+      targetSha256,
+      httpStatus,
+      finalPath,
+      originMatched,
+      authState,
+      domVisible,
+      expectedTextFound,
+      consoleErrorCount,
+      pageErrorCount,
+      channel: usedChannel,
+      profileDirConfigured: Boolean(opts.userDataDir || opts.storageState),
+      profileReused: Boolean(originMatched && pass && (opts.userDataDir || opts.storageState)),
+      generations: 0,
+    });
+    return pass ? 0 : 1;
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    else if (ctx) await ctx.close().catch(() => {});
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === '--chat-ui-smoke') return chatUiSmoke(argv);
   let opts;
   try { opts = parseArgs(argv); }
   catch (e) { console.log(JSON.stringify({ verdict: 'USAGE', reason: e.message })); return 2; }
+  if (opts.urlSmoke) return urlSmoke(opts);
   try {
     const result = await runAgent(opts);
     console.log(JSON.stringify({ verdict: result.verdict, run: result.run,
@@ -801,7 +941,7 @@ async function main() {
   }
 }
 
-module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline, chatUiSmoke };
+module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline, chatUiSmoke, urlSmoke };
 if (require.main === module) {
   main().then(code => { process.exitCode = code; })
     .catch(e => { console.error(e.name + ': ' + e.message); process.exitCode = 1; });

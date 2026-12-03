@@ -85,7 +85,9 @@ class StaticReleaseTest(unittest.TestCase):
     def test_selective_ticket_resolution_cannot_acknowledge_advisory_or_cross_file_tickets(self):
         approved = {self.path: self.intent['after']}
         ctx = {'cfg': {'root': self.root, 'static_overlay': self.intent}, 'verify_tickets': [
-            {'id': 'exact', 'postimages': approved},
+            {'id': 'exact', 'postimages': approved,
+             'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                            'runId': 'fixture-run', 'taskId': None}},
             {'id': 'outside', 'postimages': {'main/resources/static/js/chat.js': 'a' * 64}},
             {'id': 'joint', 'postimages': {**approved, 'main/resources/static/js/chat.js': 'a' * 64}},
             {'id': 'advisory'},

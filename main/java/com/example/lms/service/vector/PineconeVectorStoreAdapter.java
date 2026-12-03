@@ -77,20 +77,11 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
 
     private EmbeddingFingerprint fingerprintFor(Embedding embedding) {
         EmbeddingFingerprint producer = FingerprintedEmbedding.producerOf(embedding);
-        return producer != null ? producer : snapshotOf(fingerprint);
+        return snapshotOf(producer != null ? producer : fingerprint);
     }
 
     private static EmbeddingFingerprint snapshotOf(EmbeddingFingerprint value) {
         return value instanceof EffectiveEmbeddingFingerprint effective ? effective.snapshot() : value;
-    }
-
-    private Set<String> acceptedFingerprintsFor(EmbeddingFingerprint queryFingerprint) {
-        Set<String> accepted = new LinkedHashSet<>(queryFingerprint.acceptedFingerprints());
-        EmbeddingFingerprint effective = snapshotOf(fingerprint);
-        if (Objects.equals(effective.fingerprint(), queryFingerprint.fingerprint())) {
-            accepted.addAll(fingerprint.acceptedFingerprints());
-        }
-        return accepted;
     }
 
     private void validate(Embedding embedding, EmbeddingFingerprint space) {
@@ -155,7 +146,7 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
     @Override public EmbeddingSearchResult<TextSegment> search(EmbeddingSearchRequest search) {
         EmbeddingFingerprint queryFingerprint = fingerprintFor(search.queryEmbedding());
         validate(search.queryEmbedding(), queryFingerprint);
-        Set<String> acceptedFingerprints = acceptedFingerprintsFor(queryFingerprint);
+        Set<String> acceptedFingerprints = queryFingerprint.acceptedFingerprints();
         // Enforce both space identity and the caller's ownership filter BEFORE top-K.
         Map<String, Object> caller = search.filter() == null ? comparison("sid", "$eq", "__PRIVATE__") : filter(search.filter(), false);
         Map<String, Object> body = new LinkedHashMap<>();

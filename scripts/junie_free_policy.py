@@ -677,7 +677,16 @@ def classify_junie_outcome(
     for idx, stream in enumerate((stdout, stderr)):
         if not stream:
             continue
-        closed_segs, unclosed_tails = _extract_brace_segments_with_unclosed(stream)
+        eval_stream = stream
+        if idx == 0 and clean_doc_ok:
+            # Drop Junie TUI tool-output gutter lines ("| ...") so inspected repo JSON
+            # errors (e.g. validator/router output) do not masquerade as CLI failures.
+            eval_stream = "\n".join(
+                ln for ln in stream.splitlines() if not ln.lstrip().startswith("| ")
+            )
+            if not eval_stream.strip():
+                continue
+        closed_segs, unclosed_tails = _extract_brace_segments_with_unclosed(eval_stream)
         saw_structured = False
         for seg in closed_segs:
             parsed, dup_key = parse_strict_junie_json(seg)
@@ -687,6 +696,10 @@ def classify_junie_outcome(
                 failed = True
                 lines.append("duplicate_json_key")
             elif isinstance(parsed, Mapping):
+                # When clean_doc_ok is True, ignore non-Junie schema payloads printed in stdout
+                # unless they carry billing risk.
+                if idx == 0 and clean_doc_ok and ("schema" in parsed or "schemaVersion" in parsed) and not _document_billing_risk(parsed):
+                    continue
                 saw_structured = True
                 diagnostics, s_failed = _document_diagnostics(parsed)
                 lines.extend(diagnostics)
@@ -712,7 +725,7 @@ def classify_junie_outcome(
             # do not false-positive prose keywords as HTTP 401/403/429 transport failures.
             if idx == 0 and clean_doc_ok:
                 continue
-            lines.append(stream)
+            lines.append(eval_stream)
     if exit_code in (401, 403, 429):
         lines.append(f"code: {exit_code}")
 

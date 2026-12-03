@@ -203,6 +203,7 @@ def classify_fallback_eligibility(
     devin_capacity: dict[str, Any] | None = None,
     *,
     prefer_devin_compaction: bool = False,
+    native_admission_hold: str | None = None,
 ) -> dict[str, Any]:
     """Classify failure/hold state cleanly and decide whether SOL 6.2 fallback applies."""
     s = status_row if isinstance(status_row, dict) else {}
@@ -370,6 +371,13 @@ def classify_fallback_eligibility(
             "failureClass": "ABNORMAL_EXIT_OR_STALL",
             "retryDevin": False,
             "reason": reason or state or action or "abnormal_exit",
+        })
+
+    if native_admission_hold and not (job.get("run_id") or s.get("run_id")) and stage == "READY":
+        return _with_diag({
+            "eligible": True, "decision": "EXECUTE_SOL62_FALLBACK",
+            "failureClass": "NATIVE_ADMISSION_ZERO", "retryDevin": False,
+            "reason": native_admission_hold,
         })
 
     if cap and int(cap.get("effectiveModelCap") or 0) > 0 and stage in ("READY", "CLAIM_WAIT"):
@@ -882,7 +890,7 @@ def verify_sol62_fallback_independently(
                     timeout_sec=timeout_sec,
                     role="sol-verifier",
                     sandbox="read-only",
-                    fleet_id=fleet_id,
+                    fleet_id=fleet_id, subscription_only=True,
                 )
             finally:
                 _release_sol_pool_slot(pool_path, ver_key, bucket="verifiers")
@@ -1110,7 +1118,7 @@ def run_sol62_fallback_job(
             timeout_sec=timeout_sec,
             role=role,
             sandbox=sandbox,
-            fleet_id=fleet_id,
+            fleet_id=fleet_id, subscription_only=True,
         )
         delivery_unknown = w_out.get("timedOut") is True
         w_dur_ms = int((time.monotonic() - t0) * 1000)
@@ -1296,7 +1304,11 @@ def run_sol62_bundled_fallback(
         role = "sol-architect" if access == "edit" else "general"
         sandbox = "workspace-write" if access == "edit" else "read-only"
         eff, _ = _resolve_fallback_effort({"worker": bid, "access": access, "allowed_paths": merged_paths}, role=role)
-        w_out = (exec_fn or codex_sol.execute_codex_sol)(_build_bundle_prompt(bundle, handoffs), action="sol62-bundle-fallback", model=SOL62_MODEL, effort=eff, timeout_sec=timeout_sec, role=role, sandbox=sandbox, fleet_id=fleet_id)
+        w_out = (exec_fn or codex_sol.execute_codex_sol)(
+            _build_bundle_prompt(bundle, handoffs), action="sol62-bundle-fallback", model=SOL62_MODEL,
+            effort=eff, timeout_sec=timeout_sec, role=role, sandbox=sandbox,
+            fleet_id=fleet_id, subscription_only=True,
+        )
         delivery_unknown = w_out.get("timedOut") is True
         if delivery_unknown:
             return {"ok": False, "accepted": False, "stage": "SOL_DELIVERY_HOLD", "state": "DELIVERY_UNKNOWN",

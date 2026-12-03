@@ -124,6 +124,7 @@ public class ClaimVerifierService {
         COMPLETE,
         CURRENT_DEFINITION,
         SUPPORTED_SUBSET,
+        INDEPENDENT_ATTRIBUTED_SUBSET,
         ORDINARY_REBINDING,
         RETAINED_ELABORATION
     }
@@ -150,6 +151,11 @@ public class ClaimVerifierService {
     public VerificationResult verifyAttributedSubset(String question, String draftAnswer, String model,
             Map<String, WebPassage> passages) {
         return verifyAttributedDraft(question, draftAnswer, model, passages, QuestionCoverage.SUPPORTED_SUBSET);
+    }
+
+    public VerificationResult verifyIndependentAttributedSubset(String question, String draftAnswer, String model,
+            Map<String, WebPassage> passages) {
+        return verifyAttributedDraft(question, draftAnswer, model, passages, QuestionCoverage.INDEPENDENT_ATTRIBUTED_SUBSET);
     }
 
     /** Check each ordinary claim against its cited evidence, with optional alternate attribution. */
@@ -260,7 +266,8 @@ public class ClaimVerifierService {
             }
 
             List<String> unsupportedClaims = new ArrayList<>();
-            String filteredAnswer = rebuildAnswer(draftAnswer, claims, verdicts, unsupportedClaims, rebound);
+            String separator = coverage == QuestionCoverage.INDEPENDENT_ATTRIBUTED_SUBSET ? "\n\n" : " ";
+            String filteredAnswer = rebuildAnswer(draftAnswer, claims, verdicts, unsupportedClaims, rebound, separator);
             String sourceLead = standaloneLeadApproved ? retainedLead.text() : null;
             if (sourceLead != null) filteredAnswer = sourceLead;
 
@@ -483,6 +490,10 @@ try {
                             + " Require accepted factual claims to explain the resolved entity and answer the definition question.";
                 case SUPPORTED_SUBSET, ORDINARY_REBINDING -> "Judge only the submitted claims. A claim must be relevant to the question and cite a requested"
                             + " document. Missing independent facts do not invalidate a supported claim.";
+                case INDEPENDENT_ATTRIBUTED_SUBSET -> "Require each claim to be relevant and stand on its own. Reject it if it depends on another claim"
+                            + " or leaves out a necessary condition, scope, exception, or negation. Reject a ranking or"
+                            + " recommendation that depends on facts about another subject. Assess each remaining claim"
+                            + " solely against its own exact cited passage.";
                 case RETAINED_ELABORATION -> "For this open-ended elaboration, one or more concrete details about the named topic"
                             + " satisfy the request. Reject off-topic claims or claims that violate any explicit constraint."
                             + " Require every claim to be supported by its own cited passage.";
@@ -711,7 +722,7 @@ try {
     }
 
     private String rebuildAnswer(String draft, List<String> claims, List<Boolean> verdicts,
-            List<String> unsupportedClaims, Map<String, String> rebound) {
+            List<String> unsupportedClaims, Map<String, String> rebound, String separator) {
         Set<String> unsupported = new HashSet<>();
         for (int i = 0; i < claims.size(); i++) {
             if (i < verdicts.size() && !verdicts.get(i)) {
@@ -736,7 +747,7 @@ try {
                 .filter(sentence -> !sentence.isBlank())
                 .filter(sentence -> !unsupported.contains(sentence))
                 .map(sentence -> rebound.getOrDefault(sentence, sentence))
-                .collect(Collectors.joining(" "))
+                .collect(Collectors.joining(separator))
                 .trim();
     }
 

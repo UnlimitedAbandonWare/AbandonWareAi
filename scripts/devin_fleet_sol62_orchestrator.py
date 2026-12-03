@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """scripts/devin_fleet_sol62_orchestrator.py — Antigravity 7-Devin Fleet Orchestrator for SOL 6.2 Migration.
 
+[HISTORICAL] Deprecated one-off for the November 2026 SOL 6.2 migration.
+Use scripts/devin_fleet_orchestrate.py for new managed fleet work. This file
+retains its migration CLI and offline regression coverage for reproducibility.
+
 사용자 지시:
   "데빈 7기 투입해서 sol 6.1이 아니라 이제 sol 6.2쓰는데 와전되어서 sol 6.1쓸만한걸 전부 6.1로 바꾸게 바꾸는걸
    하는 무언가를 데빈투입해서 각기 역할을 적재적소에 배치해서 진행해봐."

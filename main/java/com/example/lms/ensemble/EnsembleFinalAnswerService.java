@@ -19,13 +19,14 @@ import java.util.concurrent.CancellationException;
 @RequiredArgsConstructor
 public class EnsembleFinalAnswerService {
 
-    public PreparedContextPacket prepareContext(PromptContext context,PreparedContextPacket originals,
-            boolean serverApproved,Runnable sourceCheck){
-        if(!serverApproved||context==null||!context.conversationFrame().allowsOptionalRefinement()){
-            TraceStore.put("contextPrepareStatus","SKIPPED");TraceStore.put("contextPrepareReason","approval_or_conversation");
-            return originals;
+    public DiverseSamplingOrchestrator.ContextPreparationTask startContextPreparation(PromptContext context,
+            PreparedContextPacket originals, boolean serverApproved, Runnable verifySources) {
+        if (!serverApproved || context == null || !context.conversationFrame().allowsOptionalRefinement()) {
+            TraceStore.put("contextPrepareStatus", "SKIPPED");
+            TraceStore.put("contextPrepareReason", "approval_or_conversation");
+            return null;
         }
-        return samplingOrchestrator.prepareContext(originals,sourceCheck);
+        return samplingOrchestrator.startContextPreparation(originals, verifySources);
     }
 
     private static final long SCORE_PRECISION = 1_000_000L;

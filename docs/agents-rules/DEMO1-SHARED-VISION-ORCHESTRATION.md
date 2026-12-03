@@ -44,3 +44,13 @@
 Use `python -B scripts/bench_shared_vision_orchestration.py --json` to compare
 policies on isolated fixtures. Throughput uses logical ticks. Live runtime
 decisions require current coordination and runtime receipts.
+
+5. **Symmetric Codex-Antigravity Protocol & Global Pool (`80` candidates).**
+   Use `shared_vision_hub.py commander protocol-status` and `agent_obs_cli.py summary --cap-bytes 1360`
+   to share 11 factual fields symmetrically across `codex-01..03` and `agy-01` via
+   `var/shared-vision/commanders/protocol.sqlite3` (`journal_mode=DELETE`, `BEGIN IMMEDIATE`).
+   Keep candidate capacity (`4 x 20 = 80`) strictly decoupled from live native execution headroom,
+   treat peer conclusions as advisory only unless backed by independent verification receipts,
+   isolate polluted attempts with `continuity_handoff.isolate_polluted_attempt(...)`, and
+   consult [.agents/skills/demo1-symmetric-vision/SKILL.md](../../.agents/skills/demo1-symmetric-vision/SKILL.md)
+   as the unified SSOT replacing external `route-coding-agents` / `adapt-web-prompt-effort` rules.

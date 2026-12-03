@@ -2,6 +2,8 @@
 
 목표의 출력 형식과 데이터 전송 조건을 먼저 결정한다. [profiles.json](profiles.json)에서 scope와 상태를 확인하고 호출하기 전에 [한도](API_LIMITS.md)와 선택한 제공자 카드만 읽는다.
 
+OpenAI 모델, OAuth, 데이터 공유 혜택, 구독 크레딧, Responses 웹 검색을 변경하는 Devin·SOL 작업은 [OpenAI API 및 웹 검색 명세](OPENAI_API_AND_WEB_SEARCH.md)의 데이터 경계와 검증 명령을 적용한다. 사용한 모델, 과금 근거 또는 공급자 분기 규칙이 바뀌면 같은 변경에서 명세의 확인 일자와 관측 범위를 갱신한다.
+
 | 작업 | 우선 확인 | 대체와 선택 조건 |
 |---|---|---|
 | 동의한 사용자 위치 응답 | [LocationService](../../../main/java/com/example/lms/location/LocationService.java#L195) | 최근 좌표를 지도 링크와 함께 표시한다. 주소 변환이 비어 있을 때 좌표 응답으로 내려가며, 동의와 데이터 유효기간을 확인한다. |

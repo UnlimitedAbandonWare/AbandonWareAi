@@ -68,6 +68,7 @@ public final class TraceStore {
 
     private static final Set<String> SEARCH_CORRELATION_KEYS = Set.of(
             "retrievalExecutionId", "searchExecutionId", "providerAttemptId");
+    private static final String SEARCH_OUTCOME_OBSERVER = "__search.outcome.observer";
 
     /** Immutable invocation bindings travel with the existing captured context, not a new ThreadLocal.
      * Legacy scalar writes still reach the caller and respect HybridSearchExecution's late-write cutoff.
@@ -75,20 +76,26 @@ public final class TraceStore {
     public static Map<String, Object> searchContext(Map<String, Object> parent, String key) {
         if (!SEARCH_CORRELATION_KEYS.contains(key)) throw new IllegalArgumentException("unsupported search scope");
         String id = SafeRedactor.hashValue(java.util.UUID.randomUUID().toString());
+        return searchBinding(parent, key, id, true);
+    }
+
+    private static Map<String, Object> searchBinding(Map<String, Object> parent, String key,
+                                                     Object value, boolean visible) {
         return new java.util.AbstractMap<>() {
-            @Override public Object get(Object k) { return key.equals(k) ? id : parent.get(k); }
-            @Override public Object put(String k, Object v) { return key.equals(k) ? id : parent.put(k, v); }
-            @Override public Object remove(Object k) { return key.equals(k) ? id : parent.remove(k); }
-            @Override public Object putIfAbsent(String k, Object v) { return key.equals(k) ? id : parent.putIfAbsent(k, v); }
+            @Override public Object get(Object k) { return key.equals(k) ? value : parent.get(k); }
+            @Override public Object put(String k, Object v) { return key.equals(k) ? value : parent.put(k, v); }
+            @Override public Object remove(Object k) { return key.equals(k) ? value : parent.remove(k); }
+            @Override public Object putIfAbsent(String k, Object v) { return key.equals(k) ? value : parent.putIfAbsent(k, v); }
             @Override public Object compute(String k, java.util.function.BiFunction<? super String, ? super Object, ?> f) {
-                return key.equals(k) ? id : parent.compute(k, f);
+                return key.equals(k) ? value : parent.compute(k, f);
             }
             @Override public Object computeIfAbsent(String k, java.util.function.Function<? super String, ?> f) {
-                return key.equals(k) ? id : parent.computeIfAbsent(k, f);
+                return key.equals(k) ? value : parent.computeIfAbsent(k, f);
             }
             @Override public Set<Entry<String, Object>> entrySet() {
+                if (!visible) return parent.entrySet();
                 Map<String, Object> view = new HashMap<>(parent);
-                view.put(key, id);
+                view.put(key, value);
                 return java.util.Collections.unmodifiableMap(view).entrySet();
             }
         };
@@ -100,6 +107,35 @@ public final class TraceStore {
         try { return action.get(); }
         finally { installContext(previous); }
     }
+
+    /** Captures an invocation-local outcome without making it part of request trace data. */
+    public static <T> SearchObservation<T> withSearchOutcome(java.util.function.Supplier<T> action) {
+        Map<String, Object> previous = context();
+        var outcome = new SearchOutcomeObserver(new java.util.concurrent.atomic.AtomicReference<>());
+        installContext(searchBinding(previous, SEARCH_OUTCOME_OBSERVER, outcome, false));
+        try {
+            T result = action.get();
+            return new SearchObservation<>(result, outcome.reason().get());
+        }
+        finally { installContext(previous); }
+    }
+
+    public static void reportSearchOutcome(String outcome) {
+        if (context().get(SEARCH_OUTCOME_OBSERVER) instanceof SearchOutcomeObserver observer) {
+            observer.reason().compareAndSet(null, outcome);
+        }
+    }
+
+    /** An outer timebox can end the call before the delegated provider reports. */
+    public static void reportSearchTimeboxOutcome(String outcome) {
+        if (context().get(SEARCH_OUTCOME_OBSERVER) instanceof SearchOutcomeObserver observer) {
+            observer.reason().set(outcome);
+        }
+    }
+
+    public record SearchObservation<T>(T result, String outcome) {}
+
+    private record SearchOutcomeObserver(java.util.concurrent.atomic.AtomicReference<String> reason) {}
 
     public static Map<String, Object> searchCorrelation(Map<String, Object> context) {
         if (context == null) return Map.of();

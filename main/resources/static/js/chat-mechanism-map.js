@@ -18,6 +18,31 @@
   ]);
   const mapRecords = new WeakMap();
   const pendingFrames = new WeakMap();
+  const waitRecords = new WeakMap();
+  const waitRows = new Set();
+  const ownedMotions = new WeakMap();
+  const motionListeners = new WeakMap();
+  const ROUTE_IDS = new Set(['DIRECT_ANSWER', 'LITE_RAG', 'WEB_SEARCH_RAG', 'GRAPH_RAG', 'HYBRID_AGENTIC_RAG']);
+  const VALID_BLOCK_STATES = new Set(['unseen', 'active', 'docked', 'graph_linked', 'compressed', 'reranked', 'detached_failed', 'fallback_active', 'skipped', 'assembled']);
+  const STATE_ORDER = Object.freeze({
+    unseen: 0, skipped: 1, active: 2, docked: 3, graph_linked: 4, compressed: 4,
+    reranked: 4, fallback_active: 5, assembled: 6, detached_failed: 7
+  });
+  const CANONICAL_BLOCK_DEFS = Object.freeze([
+    { id: 'plan', label: 'Plan', lane: 'plan', order: 0, x: 80, y: 44, size: 15 },
+    { id: 'web', label: 'Web', lane: 'web', order: 1, x: 82, y: 92, size: 12 },
+    { id: 'vector', label: 'Vector', lane: 'vector', order: 2, x: 124, y: 100, size: 13 },
+    { id: 'graph', label: 'Graph', lane: 'graph', order: 3, x: 205, y: 98, size: 13 },
+    { id: 'fusion', label: 'Fusion', lane: 'fusion', order: 4, x: 160, y: 110, size: 14 },
+    { id: 'compression', label: 'Compress', lane: 'compression', order: 5, x: 139, y: 82, size: 11 },
+    { id: 'answer', label: 'Answer', lane: 'answer', order: 6, x: 160, y: 63, size: 17 },
+    { id: 'sources', label: 'Sources', lane: 'sources', order: 7, x: 226, y: 66, size: 12 }
+  ].map((row) => Object.freeze(row)));
+  const PROVIDER_BLOCK_DEFS = Object.freeze([
+    { id: 'naver', label: 'Naver', lane: 'web', order: 20, x: 42, y: 90, size: 9, provider: 'naver' },
+    { id: 'brave', label: 'Brave', lane: 'web', order: 21, x: 59, y: 114, size: 9, provider: 'brave' },
+    { id: 'codex', label: 'Codex', lane: 'web', order: 22, x: 104, y: 116, size: 9, provider: 'codex' }
+  ].map((row) => Object.freeze(row)));
 
   function el(doc, tag, cls, text) {
     const node = doc.createElement(tag);
@@ -29,24 +54,999 @@
   function svgEl(doc, tag, attrs) {
     const node = doc.createElementNS ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (attrs?.class && typeof node.className === 'string') node.className = attrs.class;
     return node;
   }
 
+  function dataKeyName(key) {
+    return key.replace(/[A-Z]/g, (letter) => '-' + letter.toLowerCase());
+  }
+
+  function setData(node, key, value) {
+    const text = String(value);
+    if (node.dataset) node.dataset[key] = text;
+    node.setAttribute?.('data-' + dataKeyName(key), text);
+  }
+
   function buildCubeSvg(doc, cls, size) {
-    const svg = svgEl(doc, 'svg', { ...(cls ? { class: cls } : {}), viewBox: '0 0 124 104', width: size[0], height: size[1], 'aria-hidden': 'true', focusable: 'false' });
-    if (cls && typeof svg.className === 'string') svg.className = cls;
+    const svg = svgEl(doc, 'svg', { ...(cls ? { class: cls } : {}), viewBox: '0 0 320 144', width: size[0], height: size[1], 'aria-hidden': 'true', focusable: 'false', preserveAspectRatio: 'xMidYMid meet' });
+    if (svg.style) {
+      svg.style.width = size[0] + 'px';
+      svg.style.maxWidth = '100%';
+      svg.style.height = 'auto';
+    }
+    const staticRoot = svgEl(doc, 'g', { class: 'chat-tesseract-static', 'data-tesseract-static': '' });
+    const linksRoot = svgEl(doc, 'g', { class: 'chat-tesseract-links', 'data-constellation-links': '' });
+    const blocksRoot = svgEl(doc, 'g', { class: 'chat-tesseract-blocks', 'data-tesseract-blocks': '' });
     const layers = [
-      ['outer', '62,8 110,28 62,48 14,28', '#7dd3fc', '1'],
-      ['mid', '62,31 102,48 62,65 22,48', '#a5b4fc', '1'],
-      ['core', '62,54 94,68 62,82 30,68', '#fbbf24', '1']
+      ['outer', '160,8 292,56 160,104 28,56', '#7dd3fc', '0.72'],
+      ['mid', '160,30 248,64 160,98 72,64', '#a5b4fc', '0.68'],
+      ['core', '160,54 208,78 160,102 112,78', '#fbbf24', '0.78']
     ];
     for (const [layer, pts, stroke, op] of layers) {
-      svg.append(svgEl(doc, 'polygon', {
-        points: pts, fill: 'none', stroke, 'stroke-width': '1.6', 'stroke-linejoin': 'round',
+      staticRoot.append(svgEl(doc, 'polygon', {
+        points: pts, fill: 'none', stroke, 'stroke-width': '1.25', 'stroke-linejoin': 'round',
         opacity: op, 'data-cube-layer': layer
       }));
     }
-    svg.append(svgEl(doc, 'line', { x1: '62', y1: '8', x2: '62', y2: '82', stroke: '#93c5fd', 'stroke-width': '1', 'stroke-dasharray': '3 3', opacity: '0.7' }));
+    const edges = [
+      [160, 8, 160, 54], [292, 56, 208, 78], [160, 104, 160, 102], [28, 56, 112, 78],
+      [72, 64, 112, 78], [248, 64, 208, 78], [160, 30, 160, 54], [160, 98, 160, 102]
+    ];
+    for (const [x1, y1, x2, y2] of edges) {
+      staticRoot.append(svgEl(doc, 'line', {
+        x1, y1, x2, y2, stroke: '#93c5fd', 'stroke-width': '0.8', 'stroke-dasharray': '3 4', opacity: '0.42'
+      }));
+    }
+    const prism = svgEl(doc, 'polygon', {
+      points: '160,47 191,62 191,88 160,103 129,88 129,62', fill: '#fbbf24', stroke: '#fde68a',
+      'stroke-width': '0.9', opacity: '0.1', 'data-inner-prism': ''
+    });
+    staticRoot.append(prism);
+    staticRoot.append(svgEl(doc, 'ellipse', {
+      cx: '160', cy: '76', rx: '34', ry: '15', fill: 'none', stroke: '#67e8f9',
+      'stroke-width': '0.7', 'stroke-dasharray': '2 5', opacity: '0.34', 'data-tesseract-core': ''
+    }));
+    svg.append(staticRoot, linksRoot, blocksRoot);
+    svg.__awxTesseractParts = { staticRoot, linksRoot, blocksRoot, prism };
+    return svg;
+  }
+
+  function boundedToken(value, max = 128) {
+    if (typeof value === 'number' && Number.isSafeInteger(value)) value = String(value);
+    if (typeof value !== 'string') return null;
+    const text = value.trim().slice(0, max);
+    return text && /^[A-Za-z0-9_.:-]+$/.test(text) ? text : null;
+  }
+
+  function fnv1a32(text) {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash >>> 0;
+  }
+
+  function mulberry32(seed) {
+    let value = seed >>> 0;
+    return () => {
+      value = (value + 0x6D2B79F5) >>> 0;
+      let t = value;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function round2(value) {
+    return Math.round(value * 100) / 100;
+  }
+
+  function seedTextFrom(parts) {
+    const tokens = [];
+    for (const value of parts.flat(3)) {
+      const token = boundedToken(value, 160);
+      if (token && !tokens.includes(token)) tokens.push(token);
+      if (tokens.length >= 8) break;
+    }
+    return tokens.length ? tokens.join(':') : 'awx-tesseract-seed';
+  }
+
+  function seededOffsets(seedText, id, order) {
+    const random = mulberry32(fnv1a32(seedText + ':' + id + ':' + order));
+    const signed = (range) => round2((random() * 2 - 1) * range);
+    return {
+      trajectoryX: signed(34), trajectoryY: signed(22), rotation: signed(14),
+      float: round2(2 + random() * 6), duration: Math.round(980 + random() * 820),
+      delay: Math.round(random() * 320), depth: round2(random())
+    };
+  }
+
+  function validAssemblyState(state) {
+    return VALID_BLOCK_STATES.has(state) ? state : 'unseen';
+  }
+
+  function mergeAssemblyState(current, next) {
+    const a = validAssemblyState(current);
+    const b = validAssemblyState(next);
+    return (STATE_ORDER[b] || 0) > (STATE_ORDER[a] || 0) ? b : a;
+  }
+
+  function evidenceState(state) {
+    return ['docked', 'graph_linked', 'compressed', 'reranked', 'detached_failed', 'fallback_active', 'assembled'].includes(state);
+  }
+
+  function lockableState(state) {
+    return ['active', 'docked', 'graph_linked', 'compressed', 'reranked', 'fallback_active'].includes(state);
+  }
+
+  function scanRouteText(value) {
+    if (typeof value !== 'string') return null;
+    const upper = value.toUpperCase();
+    for (const route of ROUTE_IDS) {
+      let index = upper.indexOf(route);
+      while (index >= 0) {
+        const before = index > 0 ? upper[index - 1] : '';
+        if (!/[A-Z0-9_]/.test(before)) return route;
+        index = upper.indexOf(route, index + 1);
+      }
+    }
+    return null;
+  }
+
+  function extractRouteId(projection, liveSignal) {
+    const direct = scanRouteText(projection?.route?.id);
+    if (direct) return direct;
+    const pipeline = liveSignal?.pipelineSnapshot || liveSignal?.pipeline || null;
+    for (const value of [pipeline?.route, pipeline?.answerMode, liveSignal?.route, liveSignal?.answerMode]) {
+      const route = scanRouteText(value);
+      if (route) return route;
+    }
+    const planRows = Array.isArray(pipeline?.planStages) ? pipeline.planStages : [];
+    for (const row of planRows.slice(0, 32)) {
+      const route = scanRouteText(row?.dynamicRoute) || scanRouteText(row?.route);
+      if (route) return route;
+    }
+    const rows = Array.isArray(liveSignal?.transformerBlocks)
+      ? liveSignal.transformerBlocks
+      : (Array.isArray(liveSignal?.blocks) ? liveSignal.blocks : []);
+    for (const row of rows.slice(0, 32)) {
+      const id = String(row?.id ?? row?.name ?? row?.type ?? '').toLowerCase();
+      if (!['route', 'plan', 'answermode'].includes(id)) continue;
+      const route = scanRouteText(row?.reason) || scanRouteText(row?.label) || scanRouteText(row?.status) || scanRouteText(row?.state);
+      if (route) return route;
+    }
+    return null;
+  }
+
+  function routeAllowsLane(routeId, lane) {
+    if (!routeId) return true;
+    if (lane === 'web') return routeId === 'WEB_SEARCH_RAG' || routeId === 'HYBRID_AGENTIC_RAG';
+    if (lane === 'vector') return routeId !== 'DIRECT_ANSWER';
+    if (lane === 'graph') return routeId === 'GRAPH_RAG' || routeId === 'HYBRID_AGENTIC_RAG';
+    return true;
+  }
+
+  function projectionApiFor(doc) {
+    const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+    return win?.AwxChatMechanismProjection || globalThis.AwxChatMechanismProjection || null;
+  }
+
+  function resolveBlockAssembly(projection, liveSignal, doc) {
+    if (projection?.blockAssembly && Array.isArray(projection.blockAssembly.blocks)) return projection.blockAssembly;
+    const api = projectionApiFor(doc);
+    if (!api || typeof api.projectBlockAssembly !== 'function') return null;
+    try {
+      return api.projectBlockAssembly(projection || null, liveSignal || {});
+    } catch {
+      return null;
+    }
+  }
+
+  function liveRowsFrom(liveSignal, assembly) {
+    if (Array.isArray(assembly?.transformerBlocks) && assembly.transformerBlocks.length) return assembly.transformerBlocks;
+    const rows = Array.isArray(liveSignal?.transformerBlocks)
+      ? liveSignal.transformerBlocks
+      : (Array.isArray(liveSignal?.blocks) ? liveSignal.blocks : []);
+    return rows.slice(0, 32);
+  }
+
+  function finiteCount(value) {
+    const count = Number(value);
+    return Number.isSafeInteger(count) && count >= 0 && count <= 1000000 ? count : null;
+  }
+
+  function rowStateFromStatus(row) {
+    const explicit = validAssemblyState(row?.state);
+    if (explicit !== 'unseen') return explicit;
+    const token = String(row?.status ?? row?.streamStatus ?? row?.phase ?? '').toLowerCase();
+    if (['warn', 'warning', 'error', 'failed', 'failure', 'timeout', 'cancelled', 'canceled'].includes(token)) return 'detached_failed';
+    if (['skipped', 'skipped_by_policy', 'disabled', 'off'].includes(token)) return 'skipped';
+    if (['done', 'complete', 'completed', 'ok'].includes(token)) return 'docked';
+    if (['running', 'active', 'started', 'in_progress', 'streaming', 'queued'].includes(token)) return 'active';
+    return 'unseen';
+  }
+
+  function liveSignalFromView(view) {
+    const source = view?.liveBlocks;
+    return source && typeof source === 'object' && !Array.isArray(source) ? source : {};
+  }
+
+  function liveSignalFromSummary(summary) {
+    const out = {};
+    if (!summary || typeof summary !== 'object') return out;
+    for (const key of ['status', 'streamStatus', 'state', 'type', 'ready', 'final', 'isFinal', 'transformerBlocks', 'blocks', 'pipelineSnapshot', 'pipeline', 'traceSignal', 'signal', 'seed', 'executionTrace', 'searchProviders']) {
+      if (Object.hasOwn(summary, key)) out[key] = summary[key];
+    }
+    return out;
+  }
+
+  function seedPartsFrom(assistant, view, summary, liveSignal) {
+    const pipeline = liveSignal?.pipelineSnapshot || liveSignal?.pipeline || {};
+    const trace = liveSignal?.traceSignal || liveSignal?.signal || {};
+    return [
+      liveSignal?.seed, trace.requestIdHash, trace.traceIdHash, summary?.requestIdHash, summary?.seed,
+      summary?.turnId, pipeline.traceTurnId, pipeline.trace_turn_id, assistant?.dataset?.streamRequestHash,
+      assistant?.dataset?.turnId, assistant?.dataset?.sessionId, view?.bubble?.dataset?.streamRequestHash,
+      view?.bubble?.dataset?.turnId, view?.bubble?.dataset?.sessionId
+    ];
+  }
+
+  function searchRowVisualState(row) {
+    if (!row || typeof row !== 'object') return 'unseen';
+    const outcome = String(row.outcome || '').toUpperCase();
+    const returned = finiteCount(row.returnedCount ?? row.rawMatchCount);
+    const kept = finiteCount(row.keptCount ?? row.afterFilterCount);
+    if (row.maskedBy || outcome === 'FAIL_SOFT' || outcome === 'ERROR') return 'detached_failed';
+    if (outcome === 'SKIPPED' || outcome === 'NOT_RUN') return 'skipped';
+    if (['OK', 'CACHE_HIT'].includes(outcome) && ((kept ?? 0) > 0 || (returned ?? 0) > 0)) return 'docked';
+    if (['OK', 'CACHE_HIT', 'TRUE_ZERO', 'FILTER_ZERO', 'ZERO', 'UNKNOWN'].includes(outcome)) {
+      if ((kept ?? 0) > 0) return 'docked';
+      if (row.clientAttemptObserved === true || row.providerReceiptObserved === true || ['start_observed', 'receipt_observed', 'cache_observed'].includes(row.evidenceLevel)) return 'active';
+    }
+    if (['start_observed', 'receipt_observed'].includes(row.evidenceLevel)) return 'active';
+    if (row.evidenceLevel === 'cache_observed') return 'docked';
+    return 'unseen';
+  }
+
+  function codexVisualState(codex) {
+    if (!codex || typeof codex !== 'object') return 'unseen';
+    if (['PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'BUDGET_EXHAUSTED', 'PROVIDER_BUSY'].includes(codex.reason)) return 'detached_failed';
+    if (codex.rescuedLegacy === true) return 'fallback_active';
+    if (['off', 'disabled'].includes(codex.control) || ['off', 'disabled'].includes(codex.mode)) return 'skipped';
+    if (codex.deliveryState === 'DELIVERED_TO_ANSWER' || (finiteCount(codex.contributedCount) ?? 0) > 0) return 'docked';
+    if (codex.mode === 'indexed' && codex.searchObserved !== true) return (finiteCount(codex.sourcesCount) ?? 0) > 0 ? 'docked' : 'skipped';
+    if (codex.searchObserved === true || codex.invoked === true) return 'active';
+    if (codex.mode === 'cached' && (finiteCount(codex.sourcesCount) ?? 0) > 0) return 'docked';
+    return 'unseen';
+  }
+
+  function providerRowsFrom(projection, liveSignal) {
+    const rows = [];
+    const projected = Array.isArray(projection?.lanes?.web?.rows) ? projection.lanes.web.rows : [];
+    const live = liveSignal?.pipelineSnapshot?.agentWebSearch?.providers || liveSignal?.pipeline?.agentWebSearch?.providers || [];
+    const receipt = liveSignal?.executionTrace?.searches || [];
+    const direct = liveSignal?.searchProviders || [];
+    const allRows = [
+      ...projected,
+      ...(Array.isArray(live) ? live : []),
+      ...(Array.isArray(receipt) ? receipt : []),
+      ...(Array.isArray(direct) ? direct : [])
+    ];
+    for (const row of allRows.slice(0, 96)) {
+      const provider = boundedToken(row?.provider, 32)?.toLowerCase();
+      if (provider) rows.push({ ...row, provider });
+    }
+    return rows;
+  }
+
+  function providerBlocksFor(projection, liveSignal, routeId) {
+    const rows = providerRowsFrom(projection, liveSignal);
+    const codex = projection?.lanes?.web?.codex || null;
+    const liveLaneTokens = laneTokensFromLiveRows(liveRowsFrom(liveSignal, null));
+    const codexTokenState = stateFromLaneToken(liveLaneTokens.codex);
+    const codexObserved = codexTokenState !== 'unseen'
+      || (codex && Object.values(codex).some((value) => value !== null && value !== undefined && value !== false));
+    const webAllowed = routeAllowsLane(routeId, 'web');
+    if (!webAllowed && rows.length === 0 && !codexObserved) return [];
+    const blocks = [];
+    for (const def of PROVIDER_BLOCK_DEFS) {
+      let state = 'unseen';
+      if (def.id === 'codex') {
+        state = mergeAssemblyState(codexVisualState(codex), codexTokenState);
+      } else {
+        for (const row of rows.filter((item) => item.provider === def.id)) state = mergeAssemblyState(state, searchRowVisualState(row));
+      }
+      if (!webAllowed && ['unseen', 'active'].includes(state)) state = 'skipped';
+      if (webAllowed || state !== 'unseen') blocks.push({ ...def, state, evidenceState: state, routeSkipped: !webAllowed });
+    }
+    for (const row of rows) {
+      const fallbackId = boundedToken(row?.maskedBy, 32)?.toLowerCase();
+      const fallback = blocks.find((block) => block.id === fallbackId);
+      if (fallback && ['unseen', 'active', 'docked'].includes(fallback.state)) {
+        fallback.state = 'fallback_active';
+        fallback.evidenceState = 'fallback_active';
+      }
+    }
+    return blocks;
+  }
+
+  function laneTokensFromLiveRows(rows) {
+    const retrieve = rows.find((row) => String(row?.id ?? row?.name ?? row?.type ?? '').toLowerCase() === 'retrieve');
+    const reason = typeof retrieve?.reason === 'string' ? retrieve.reason.toLowerCase() : '';
+    const out = {};
+    if (!reason) return out;
+    for (const part of reason.split('_').slice(0, 12)) {
+      const [lane, token] = part.split(':');
+      const normalized = lane === 'vec' ? 'vector' : (lane === 'kg' ? 'graph' : lane);
+      if (!['web', 'codex', 'vector', 'graph'].includes(normalized) || !token) continue;
+      out[normalized] = token;
+    }
+    return out;
+  }
+
+  function stateFromLaneToken(token) {
+    if (['fail', 'auth', 'budget', 'busy', 'partial'].includes(token)) return 'detached_failed';
+    if (token === 'fallback') return 'fallback_active';
+    if (token === 'skip') return 'skipped';
+    if (token === 'ok') return 'docked';
+    if (token === 'empty') return 'active';
+    return 'unseen';
+  }
+
+  function baseVisualBlocks() {
+    return CANONICAL_BLOCK_DEFS.map((def) => ({
+      ...def, state: 'unseen', evidenceState: 'unseen', routeSkipped: false,
+      include: true, dockOrder: 0, stratum: 0
+    }));
+  }
+
+  function blockById(blocks, id) {
+    return blocks.find((block) => block.id === id) || null;
+  }
+
+  function setBlockState(blocks, id, state) {
+    const block = blockById(blocks, id);
+    if (!block) return;
+    block.state = mergeAssemblyState(block.state, state);
+    block.evidenceState = block.state;
+  }
+
+  function setBlockStateRespectingSkip(blocks, id, state) {
+    if (blockById(blocks, id)?.state !== 'skipped') setBlockState(blocks, id, state);
+  }
+
+  function overlayCanonicalAssembly(blocks, assembly) {
+    for (const row of Array.isArray(assembly?.blocks) ? assembly.blocks : []) {
+      const block = blockById(blocks, row?.id);
+      if (!block) continue;
+      block.state = mergeAssemblyState(block.state, validAssemblyState(row?.state));
+      block.evidenceState = block.state;
+    }
+  }
+
+  function overlayLiveTransformerRows(blocks, rows, laneTokens) {
+    let compressionState = 'unseen';
+    for (const [lane, token] of Object.entries(laneTokens)) {
+      const state = stateFromLaneToken(token);
+      if (lane === 'codex') continue;
+      if (state !== 'unseen') setBlockState(blocks, lane, state);
+      if (lane === 'graph' && ['ok', 'fallback'].includes(token)) setBlockState(blocks, 'graph', token === 'fallback' ? 'fallback_active' : 'graph_linked');
+    }
+    for (const row of rows.slice(0, 32)) {
+      const id = String(row?.id ?? row?.name ?? row?.type ?? '').toLowerCase();
+      const state = rowStateFromStatus(row);
+      if (!id || state === 'unseen') continue;
+      if (id === 'intake') {
+        if (state !== 'detached_failed') setBlockState(blocks, 'plan', state);
+      } else if (id === 'plan' || id === 'route') {
+        setBlockState(blocks, 'plan', state);
+      } else if (id === 'retrieve') {
+        if (state === 'skipped') {
+          for (const lane of ['web', 'vector', 'graph']) setBlockState(blocks, lane, 'skipped');
+        }
+      } else if (id === 'compress' || id === 'compression' || id === 'anchor') {
+        compressionState = mergeAssemblyState(compressionState, state === 'docked' ? 'compressed' : state);
+      } else if (id === 'rerank' || id === 'dpp') {
+        const rawDone = ['done', 'complete', 'completed', 'ok'].includes(String(row?.status ?? row?.streamStatus ?? '').toLowerCase());
+        setBlockState(blocks, 'fusion', (state === 'docked' || rawDone) ? 'reranked' : state);
+      } else if (id === 'compose' || id === 'prompt' || id === 'context') {
+        setBlockState(blocks, 'fusion', state);
+      } else if (id === 'model' || id === 'llm' || id === 'harmony' || id === 'cfvm') {
+        setBlockState(blocks, 'answer', state);
+      } else if (id === 'gateway' || id === 'recover' || id === 'recovery') {
+        const reason = String(row?.reason ?? '').toLowerCase();
+        if (state === 'detached_failed') setBlockState(blocks, 'answer', 'detached_failed');
+        else if (row?.state === 'fallback_active' || /fallback|recover|rescued/.test(reason)) setBlockState(blocks, 'answer', 'fallback_active');
+      } else if (id === 'supabase' || id === 'source' || id === 'sources') {
+        setBlockState(blocks, 'sources', state);
+      }
+    }
+    const compression = blockById(blocks, 'compression');
+    // The canonical projection can already have inferred compression from a ratio.
+    if (compressionState === 'skipped' && compression?.state === 'compressed') compression.state = 'skipped';
+    setBlockState(blocks, 'compression', compressionState);
+  }
+
+  function progressItemState(view, key) {
+    return view?.items?.get?.(key)?.dataset?.state || 'unseen';
+  }
+
+  function overlayProgressView(blocks, view, routeId) {
+    if (!view) return;
+    if (view.phase || view.step) setBlockState(blocks, 'plan', 'active');
+    if (progressItemState(view, 'strategy') === 'observed') setBlockState(blocks, 'plan', 'docked');
+    const searchState = progressItemState(view, 'search');
+    const searchOutcome = view.bubble?.dataset?.waitSearchOutcome;
+    if ((searchState === 'active' || searchState === 'observed')
+        && routeAllowsLane(routeId, 'web') && blockById(blocks, 'web')?.state === 'unseen') {
+      const laneState = searchState === 'active' ? 'active' : (['ready', 'partial'].includes(searchOutcome) ? 'docked' : 'active');
+      setBlockStateRespectingSkip(blocks, 'web', laneState);
+    } else if (searchState === 'skipped') {
+      for (const lane of ['web', 'vector', 'graph']) setBlockState(blocks, lane, 'skipped');
+    }
+    const verifyState = progressItemState(view, 'verify');
+    if (verifyState === 'active') setBlockStateRespectingSkip(blocks, 'fusion', 'active');
+    if (verifyState === 'observed') setBlockStateRespectingSkip(blocks, 'fusion', 'docked');
+    const answerState = progressItemState(view, 'answer');
+    if (answerState === 'active') setBlockState(blocks, 'answer', 'active');
+    if (answerState === 'observed') setBlockState(blocks, 'answer', 'docked');
+  }
+
+  function applyRouteAdaptation(blocks, routeId, retrievalSkipped) {
+    for (const lane of ['web', 'vector', 'graph']) {
+      const block = blockById(blocks, lane);
+      if (!block) continue;
+      const allowed = routeAllowsLane(routeId, lane) && retrievalSkipped !== true;
+      block.routeSkipped = !allowed;
+      if (!allowed && !evidenceState(block.state)) block.state = 'skipped';
+      block.evidenceState = block.state;
+    }
+    if (routeId === 'DIRECT_ANSWER') {
+      const fusion = blockById(blocks, 'fusion');
+      if (fusion && fusion.state === 'unseen') fusion.routeSkipped = true;
+    }
+  }
+
+  function compressionObserved(projection, blocks) {
+    const state = blockById(blocks, 'compression')?.state;
+    if (state === 'skipped' || state === 'detached_failed') return false;
+    if (['active', 'docked', 'compressed', 'reranked', 'assembled'].includes(state)) return true;
+    for (const comp of [projection?.memoryCompression, projection?.documentCompression]) {
+      const before = finiteCount(comp?.before);
+      const after = finiteCount(comp?.after);
+      if (before !== null && after !== null && after < before) return true;
+    }
+    return false;
+  }
+
+  function rerankObserved(projection, blocks) {
+    const fusion = blockById(blocks, 'fusion');
+    if (fusion?.state === 'reranked') return true;
+    if (projection?.fusion && ['RRF', 'WEIGHTED_RRF', 'SOFTMAX'].includes(projection.fusion.method)) return true;
+    return false;
+  }
+
+  function reconcileWebProviderFailure(blocks) {
+    const web = blockById(blocks, 'web');
+    if (!web || web.state !== 'detached_failed') return;
+    const providers = blocks.filter((block) => block.provider || ['naver', 'brave', 'codex'].includes(block.id));
+    if (providers.some((block) => block.state === 'fallback_active')) web.state = 'fallback_active';
+    else if (providers.some((block) => block.state === 'docked')) web.state = 'docked';
+    else if (providers.some((block) => block.state === 'active')) web.state = 'active';
+    web.evidenceState = web.state;
+  }
+
+  function alignProvidersWithWebLane(blocks) {
+    const web = blockById(blocks, 'web');
+    if (!web || web.state !== 'skipped') return;
+    for (const block of blocks) {
+      if (!['naver', 'brave', 'codex'].includes(block.id)) continue;
+      if (block.state === 'unseen' || block.state === 'active') {
+        block.state = 'skipped';
+        block.evidenceState = 'skipped';
+        block.routeSkipped = true;
+      }
+    }
+  }
+
+  function activateObservedFinalAnswer(blocks, finalReady) {
+    if (!finalReady) return;
+    const answer = blockById(blocks, 'answer');
+    if (answer && answer.state === 'unseen') {
+      answer.state = 'active';
+      answer.evidenceState = 'active';
+    }
+  }
+
+  function assignDockSequence(blocks) {
+    const groups = { plan: 0, web: 1, vector: 1, graph: 1, fusion: 2, compression: 3, answer: 4, sources: 5 };
+    const dockedStates = ['docked', 'graph_linked', 'compressed', 'reranked', 'fallback_active'];
+    const rows = blocks.filter((block) => dockedStates.includes(block.state))
+      .sort((a, b) => (groups[a.lane] ?? 1) - (groups[b.lane] ?? 1) || a.order - b.order);
+    rows.forEach((block, index) => { block.dockOrder = index; });
+  }
+
+  function applyLayout(blocks, flags) {
+    const center = { x: 160, y: 76 };
+    for (const block of blocks) {
+      if (block.motionMode !== 'converge' && block.motionMode !== 'dock') continue;
+      block.dispersed = { x: block.x, y: block.y };
+      const spread = block.motionMode === 'dock' ? 0.4 : 0.56;
+      block.x = center.x + (block.x - center.x) * spread;
+      block.y = center.y + (block.y - center.y) * spread;
+    }
+    if (flags.compression) {
+      const slots = [
+        [148, 64], [171, 64], [142, 82], [163, 85], [181, 80], [160, 73], [151, 94], [176, 95]
+      ];
+      const candidates = blocks.filter((block) => ['web', 'vector', 'graph', 'fusion', 'compression'].includes(block.lane)
+        && block.motionMode !== 'anti-gravity' && !['skipped', 'unseen', 'detached_failed'].includes(block.state));
+      candidates.forEach((block, index) => {
+        const slot = slots[index % slots.length];
+        block.x = round2(slot[0] + (block.offsets.depth - 0.5) * 3);
+        block.y = round2(slot[1] + (block.offsets.float - 5) * 0.45);
+      });
+    }
+    if (flags.reranked) {
+      const candidates = blocks.filter((block) => ['web', 'vector', 'graph', 'fusion'].includes(block.lane)
+        && !['skipped', 'unseen', 'detached_failed'].includes(block.state))
+        .sort((a, b) => a.dockOrder - b.dockOrder || a.order - b.order);
+      candidates.forEach((block, index) => {
+        block.stratum = index + 1;
+        block.y = round2(block.y + (index - (candidates.length - 1) / 2) * 4);
+      });
+    }
+    if (flags.finalReady) {
+      const slots = [
+        [160, 30], [205, 43], [232, 74], [210, 105], [160, 118], [110, 105], [88, 74], [115, 43],
+        [160, 49], [185, 64], [176, 88], [144, 88], [135, 64]
+      ];
+      const random = mulberry32(fnv1a32(flags.seedText + ':tesseract-slots'));
+      const rotation = Math.floor(random() * slots.length);
+      const rotated = slots.slice(rotation).concat(slots.slice(0, rotation));
+      const assembled = blocks.filter((block) => block.state === 'assembled').sort((a, b) => a.order - b.order);
+      assembled.forEach((block, index) => {
+        const slot = rotated[index % rotated.length];
+        block.x = slot[0];
+        block.y = slot[1];
+      });
+    }
+    for (const block of blocks) {
+      if (block.state === 'detached_failed') {
+        block.x = round2(block.x + (block.x >= center.x ? 22 : -22));
+        block.y = round2(block.y + 13);
+      }
+      block.x = Math.max(24, Math.min(296, round2(block.x)));
+      block.y = Math.max(24, Math.min(124, round2(block.y)));
+      block.renderOrder = (block.stratum || 0) * 100 + block.order;
+    }
+  }
+
+  function visualOverallState(blocks, finalReady) {
+    if (blocks.some((block) => block.state === 'detached_failed')) return 'detached_failed';
+    if (!finalReady && blocks.some((block) => block.state === 'fallback_active')) return 'fallback_active';
+    if (finalReady && blocks.some((block) => block.state === 'assembled')) return 'assembled';
+    if (blocks.some((block) => ['active', 'docked', 'graph_linked', 'compressed', 'reranked', 'fallback_active'].includes(block.state))) return 'active';
+    if (blocks.some((block) => block.state === 'skipped')) return 'skipped';
+    return 'unseen';
+  }
+
+  function motionModeForBlock(block) {
+    if (block.state === 'active') return block.provider || ['web', 'vector', 'graph'].includes(block.lane) ? 'anti-gravity' : 'converge';
+    if (block.state === 'detached_failed') return 'detach';
+    if (block.state === 'assembled') return 'lock';
+    if (['docked', 'graph_linked', 'compressed', 'reranked', 'fallback_active'].includes(block.state)) return 'dock';
+    return 'none';
+  }
+
+  function buildVisualModel({ projection, assembly, liveSignal, context, finalReady, legacy, view, seedParts }) {
+    const routeId = extractRouteId(projection, liveSignal);
+    const seedText = seedTextFrom(seedParts || []);
+    const seedHash = fnv1a32(seedText);
+    const blocks = baseVisualBlocks();
+    const rows = legacy ? [] : liveRowsFrom(liveSignal, assembly);
+    const laneTokens = laneTokensFromLiveRows(rows);
+    if (!legacy) {
+      overlayCanonicalAssembly(blocks, assembly);
+      overlayLiveTransformerRows(blocks, rows, laneTokens);
+      if (context === 'live') overlayProgressView(blocks, view, routeId);
+    }
+    applyRouteAdaptation(blocks, routeId, view?.retrievalSkipped === true);
+    if (!legacy) blocks.push(...providerBlocksFor(projection, liveSignal, routeId));
+    reconcileWebProviderFailure(blocks);
+    alignProvidersWithWebLane(blocks);
+    activateObservedFinalAnswer(blocks, finalReady);
+    const graph = blockById(blocks, 'graph');
+    const graphNoEvidence = laneTokens.graph === 'empty' || projection?.lanes?.graph?.subsystemState === 'EXECUTED_NO_EVIDENCE' || projection?.subsystemStates?.graphRagState === 'EXECUTED_NO_EVIDENCE' || liveSignal?.executionTrace?.facts?.['chat.subsystem.graphRagState'] === 'EXECUTED_NO_EVIDENCE';
+    if (graphNoEvidence && graph && graph.state === 'graph_linked') { graph.state = 'active'; graph.evidenceState = 'active'; }
+    const graphLinked = !graphNoEvidence && (graph?.state === 'graph_linked' || projection?.lanes?.graph?.activated === true || (graph?.state === 'fallback_active' && laneTokens.graph === 'fallback'));
+    const compressed = compressionObserved(projection, blocks);
+    const reranked = rerankObserved(projection, blocks);
+    if (graphLinked && graph && graph.state === 'active') graph.state = 'graph_linked';
+    assignDockSequence(blocks);
+    for (const block of blocks) {
+      if (finalReady && lockableState(block.state)) {
+        block.evidenceState = block.state;
+        block.state = 'assembled';
+      } else {
+        block.evidenceState = block.state;
+      }
+      block.offsets = seededOffsets(seedText, block.id, block.order);
+      block.motionMode = motionModeForBlock(block);
+    }
+    applyLayout(blocks, { compression: compressed, reranked, finalReady, seedText });
+    const activeCount = blocks.filter((block) => !['unseen', 'skipped', 'detached_failed'].includes(block.state)).length;
+    const state = visualOverallState(blocks, finalReady);
+    const signature = JSON.stringify({
+      routeId, seedHash, state, finalReady, compressed, reranked, graphLinked,
+      blocks: blocks.map((block) => [block.id, block.state, block.evidenceState, block.x, block.y, block.dockOrder, block.stratum])
+    });
+    return {
+      routeId, seedText, seedHash, blocks, state, finalReady, compressed, reranked, graphLinked,
+      activeCount, totalCount: blocks.length, signature
+    };
+  }
+
+  function isAbortError(error) {
+    return error?.name === 'AbortError' || error?.code === 20;
+  }
+
+  function safeMotionAction(animation, action) {
+    if (!animation || typeof animation[action] !== 'function') return;
+    try {
+      animation[action]();
+    } catch (error) {
+      if (!isAbortError(error)) {
+      }
+    }
+  }
+
+  function motionSetFor(stage, create = false) {
+    let rows = ownedMotions.get(stage);
+    if (!rows && create) {
+      rows = new Set();
+      ownedMotions.set(stage, rows);
+    }
+    return rows || null;
+  }
+
+  function rememberMotion(stage, animation) {
+    if (animation) motionSetFor(stage, true)?.add(animation);
+  }
+
+  function cancelOwnedMotions(stage) {
+    const rows = motionSetFor(stage);
+    if (!rows) return;
+    for (const animation of [...rows]) safeMotionAction(animation, 'cancel');
+    ownedMotions.delete(stage);
+  }
+
+  function reducedMotionQuery(doc) {
+    const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+    try {
+      return win?.matchMedia?.('(prefers-reduced-motion: reduce)') || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function insideClosedDetails(node) {
+    let current = node;
+    while (current) {
+      if (String(current.tagName || '').toUpperCase() === 'DETAILS' && current.open !== true) return true;
+      current = current.parentElement || null;
+    }
+    return false;
+  }
+
+  function motionPlaybackMode(doc, node) {
+    if (node.isConnected === false) return 'cancel';
+    const lifecycle = motionListeners.get(node);
+    const query = lifecycle ? lifecycle.query : reducedMotionQuery(doc);
+    if (query?.matches === true) return 'cancel';
+    if (doc?.hidden === true || insideClosedDetails(node)) return 'pause';
+    return 'play';
+  }
+
+  function bindMotionLifecycle(stage, doc, model) {
+    if (stage.isConnected === false) return;
+    const existing = motionListeners.get(stage);
+    if (existing?.doc === doc) {
+      existing.model = model;
+      return;
+    }
+    unbindMotionLifecycle(stage);
+    const query = reducedMotionQuery(doc);
+    const lifecycle = { doc, model, query, legacyQuery: typeof query?.addEventListener !== 'function' };
+    lifecycle.onVisibility = () => syncMotionPlayback(stage, doc);
+    lifecycle.onPreference = () => syncAssemblyStage(stage, lifecycle.model, doc);
+    doc.addEventListener?.('visibilitychange', lifecycle.onVisibility);
+    if (lifecycle.legacyQuery) query?.addListener?.(lifecycle.onPreference);
+    else query.addEventListener('change', lifecycle.onPreference);
+    motionListeners.set(stage, lifecycle);
+  }
+
+  function unbindMotionLifecycle(stage) {
+    const existing = motionListeners.get(stage);
+    if (!existing) return;
+    const { doc, query, legacyQuery, onVisibility, onPreference } = existing;
+    doc.removeEventListener?.('visibilitychange', onVisibility);
+    if (legacyQuery) query?.removeListener?.(onPreference);
+    else query.removeEventListener?.('change', onPreference);
+    motionListeners.delete(stage);
+  }
+
+  function syncMotionPlayback(stage, doc) {
+    sweepDisconnectedWaitRows();
+    const mode = motionPlaybackMode(doc, stage);
+    setData(stage, 'motion', mode);
+    if (mode === 'cancel') {
+      cancelOwnedMotions(stage);
+      return;
+    }
+    const rows = motionSetFor(stage);
+    if (!rows) return;
+    for (const animation of [...rows]) {
+      if (animation.playState === 'finished') continue;
+      if (mode === 'pause') safeMotionAction(animation, 'pause');
+      else safeMotionAction(animation, 'play');
+    }
+  }
+
+  function lanePalette(lane) {
+    const palettes = {
+      plan: ['#67e8f9', '#0ea5e9', '#0369a1', '#bae6fd'],
+      web: ['#86efac', '#22c55e', '#15803d', '#bbf7d0'],
+      vector: ['#c4b5fd', '#8b5cf6', '#6d28d9', '#ddd6fe'],
+      graph: ['#f0abfc', '#d946ef', '#a21caf', '#f5d0fe'],
+      fusion: ['#fdba74', '#fb923c', '#c2410c', '#fed7aa'],
+      compression: ['#fcd34d', '#f59e0b', '#b45309', '#fde68a'],
+      answer: ['#93c5fd', '#3b82f6', '#1d4ed8', '#bfdbfe'],
+      sources: ['#99f6e4', '#2dd4bf', '#0f766e', '#ccfbf1']
+    };
+    return palettes[lane] || palettes.plan;
+  }
+
+  function opacityForBlockState(state) {
+    if (state === 'unseen') return '0.18';
+    if (state === 'skipped') return '0.28';
+    if (state === 'detached_failed') return '0.38';
+    return '0.96';
+  }
+
+  function buildIsoBlock(doc, block) {
+    const motion = svgEl(doc, 'g', { class: 'tesseract-block-motion' });
+    setData(motion, 'blockMotion', '');
+    setData(motion, 'blockId', block.id);
+    setData(motion, 'state', block.state);
+    setData(motion, 'blockState', block.state);
+    setData(motion, 'evidenceState', block.evidenceState || block.state);
+    setData(motion, 'lane', block.lane);
+    setData(motion, 'motionMode', block.motionMode);
+    setData(motion, 'trajectory', `${block.offsets.trajectoryX},${block.offsets.trajectoryY}`);
+    setData(motion, 'rotation', block.offsets.rotation);
+    setData(motion, 'float', block.offsets.float);
+    setData(motion, 'dockOrder', block.dockOrder);
+    setData(motion, 'stratum', block.stratum || 0);
+    setData(motion, 'routeSkipped', block.routeSkipped === true);
+    setData(motion, 'active', !['unseen', 'skipped', 'detached_failed'].includes(block.state));
+    if (block.provider) setData(motion, 'provider', block.provider);
+    motion.setAttribute('opacity', opacityForBlockState(block.state));
+    if (motion.style) {
+      motion.style.transformBox = 'fill-box';
+      motion.style.transformOrigin = 'center';
+    }
+    const positioned = svgEl(doc, 'g', { transform: `translate(${round2(block.x)} ${round2(block.y)})`, 'data-iso-position': '' });
+    const iso = svgEl(doc, 'g', { class: `tesseract-iso tesseract-iso--${block.state}`, 'data-iso-static': '' });
+    const s = block.size;
+    const top = `0,${round2(-s * 0.72)} ${round2(s * 0.9)},${round2(-s * 0.36)} 0,0 ${round2(-s * 0.9)},${round2(-s * 0.36)}`;
+    const left = `${round2(-s * 0.9)},${round2(-s * 0.36)} 0,0 0,${round2(s * 0.72)} ${round2(-s * 0.9)},${round2(s * 0.36)}`;
+    const right = `${round2(s * 0.9)},${round2(-s * 0.36)} 0,0 0,${round2(s * 0.72)} ${round2(s * 0.9)},${round2(s * 0.36)}`;
+    const [topFill, leftFill, rightFill, stroke] = lanePalette(block.lane);
+    const stateStroke = block.state === 'detached_failed' ? '#f87171' : block.state === 'fallback_active' ? '#fde68a' : block.state === 'skipped' ? '#64748b' : stroke;
+    iso.append(svgEl(doc, 'polygon', { points: top, fill: topFill, stroke: stateStroke, 'stroke-width': '0.75', 'stroke-linejoin': 'round' }));
+    iso.append(svgEl(doc, 'polygon', { points: left, fill: leftFill, stroke: stateStroke, 'stroke-width': '0.75', 'stroke-linejoin': 'round' }));
+    iso.append(svgEl(doc, 'polygon', { points: right, fill: rightFill, stroke: stateStroke, 'stroke-width': '0.75', 'stroke-linejoin': 'round' }));
+    if (block.state === 'assembled' || block.state === 'compressed') {
+      iso.append(svgEl(doc, 'polygon', {
+        points: `0,${round2(-s * 0.46)} ${round2(s * 0.58)},${round2(-s * 0.2)} 0,${round2(s * 0.08)} ${round2(-s * 0.58)},${round2(-s * 0.2)}`,
+        fill: 'none', stroke: '#ffffff', 'stroke-width': '0.65', opacity: '0.78'
+      }));
+    }
+    if (block.state === 'reranked') {
+      for (const offset of [-0.18, 0.08, 0.34]) {
+        iso.append(svgEl(doc, 'line', { x1: round2(-s * 0.62), y1: round2(s * offset), x2: round2(s * 0.62), y2: round2(s * offset), stroke: '#fff7ed', 'stroke-width': '0.55', opacity: '0.72' }));
+      }
+    }
+    if (block.state === 'graph_linked') {
+      iso.append(svgEl(doc, 'circle', { cx: round2(s * 0.44), cy: round2(-s * 0.62), r: '1.8', fill: '#f5d0fe' }));
+      iso.append(svgEl(doc, 'circle', { cx: round2(-s * 0.45), cy: round2(-s * 0.18), r: '1.3', fill: '#f0abfc', opacity: '0.9' }));
+    }
+    if (block.state === 'fallback_active') {
+      iso.append(svgEl(doc, 'polygon', {
+        points: `0,${round2(-s * 0.9)} ${round2(s * 1.08)},${round2(-s * 0.42)} 0,${round2(s * 0.88)} ${round2(-s * 1.08)},${round2(-s * 0.42)}`,
+        fill: 'none', stroke: '#fde68a', 'stroke-width': '0.75', 'stroke-dasharray': '2 2', opacity: '0.88'
+      }));
+    }
+    if (block.state === 'detached_failed') {
+      iso.append(svgEl(doc, 'line', { x1: round2(-s * 0.46), y1: round2(-s * 0.46), x2: round2(s * 0.46), y2: round2(s * 0.46), stroke: '#fecaca', 'stroke-width': '1.1' }));
+      iso.append(svgEl(doc, 'line', { x1: round2(s * 0.46), y1: round2(-s * 0.46), x2: round2(-s * 0.46), y2: round2(s * 0.46), stroke: '#fecaca', 'stroke-width': '1.1' }));
+    }
+    if (block.state === 'active') {
+      iso.append(svgEl(doc, 'circle', { cx: round2(s * 0.58), cy: round2(-s * 0.82), r: '1.6', fill: '#e0f2fe', opacity: '0.9' }));
+    }
+    const label = svgEl(doc, 'text', {
+      x: '0', y: round2(s * 1.18), 'text-anchor': 'middle', 'font-size': block.provider ? '5.6' : '6.2',
+      'font-family': 'system-ui, sans-serif', fill: block.state === 'skipped' || block.state === 'unseen' ? '#94a3b8' : '#e2e8f0'
+    });
+    label.textContent = block.label;
+    positioned.append(iso, label);
+    motion.append(positioned);
+    return motion;
+  }
+
+  function addConstellationLink(doc, root, byId, aId, bId, kind, seedHash, added) {
+    const a = byId.get(aId);
+    const b = byId.get(bId);
+    if (!a || !b || a.id === b.id) return;
+    if (['unseen', 'skipped', 'detached_failed'].includes(a.state) || ['unseen', 'skipped', 'detached_failed'].includes(b.state)) return;
+    const key = [a.id, b.id].sort().join('~') + ':' + kind;
+    if (added.has(key)) return;
+    added.add(key);
+    const bend = ((fnv1a32(key + ':' + seedHash) % 17) - 8) * 0.8;
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2 - 10 + bend;
+    const stroke = kind === 'graph' ? '#f0abfc' : kind === 'compression' ? '#fbbf24' : kind === 'final' ? '#93c5fd' : '#67e8f9';
+    const path = svgEl(doc, 'path', {
+      d: `M ${round2(a.x)} ${round2(a.y)} Q ${round2(mx)} ${round2(my)} ${round2(b.x)} ${round2(b.y)}`,
+      fill: 'none', stroke, 'stroke-width': kind === 'graph' ? '0.95' : '0.7',
+      'stroke-linecap': 'round', 'stroke-dasharray': kind === 'graph' ? 'none' : '3 4',
+      opacity: kind === 'graph' ? '0.68' : '0.38'
+    });
+    setData(path, 'linkKey', key);
+    setData(path, 'linkKind', kind);
+    root.append(path);
+  }
+
+  function renderConstellationLinks(doc, root, model) {
+    const byId = new Map(model.blocks.map((block) => [block.id, block]));
+    const added = new Set();
+    const evidenceTargets = ['fusion', 'compression', 'answer', 'plan'];
+    const providerLinkStates = ['active', 'docked', 'assembled'];
+    const webLinkable = providerLinkStates.includes(byId.get('web')?.state);
+    const target = evidenceTargets.map((id) => byId.get(id))
+      .find((candidate) => candidate && !['unseen', 'skipped', 'detached_failed'].includes(candidate.state));
+    for (const block of model.blocks) {
+      if (!['web', 'vector', 'graph'].includes(block.lane) && !block.provider) continue;
+      if (webLinkable && block.provider && providerLinkStates.includes(block.state)) {
+        addConstellationLink(doc, root, byId, block.id, 'web', 'evidence', model.seedHash, added);
+      }
+      if (!['docked', 'graph_linked', 'compressed', 'reranked', 'fallback_active', 'assembled'].includes(block.state)) continue;
+      if (target) addConstellationLink(doc, root, byId, block.id, target.id, 'evidence', model.seedHash, added);
+    }
+    if (model.graphLinked) {
+      for (const [a, b] of [['graph', 'vector'], ['graph', 'fusion'], ['graph', 'answer'], ['graph', 'sources'], ['web', 'graph'], ['vector', 'fusion']]) {
+        addConstellationLink(doc, root, byId, a, b, 'graph', model.seedHash, added);
+      }
+    }
+    if (model.compressed) {
+      for (const [a, b] of [['compression', 'answer'], ['compression', 'fusion'], ['vector', 'compression'], ['web', 'compression']]) {
+        addConstellationLink(doc, root, byId, a, b, 'compression', model.seedHash, added);
+      }
+      if (model.routeId || byId.get('answer')?.state === 'detached_failed') {
+        addConstellationLink(doc, root, byId, 'compression', 'plan', 'compression', model.seedHash, added);
+      }
+    }
+    if (model.finalReady) {
+      for (const [a, b] of [['plan', 'answer'], ['answer', 'sources'], ['fusion', 'answer']]) {
+        addConstellationLink(doc, root, byId, a, b, 'final', model.seedHash, added);
+      }
+    }
+  }
+
+  function px(value) {
+    return round2(value) + 'px';
+  }
+
+  function animationSpecForBlock(block) {
+    const o = block.offsets;
+    if (block.motionMode === 'anti-gravity') {
+      return {
+        keyframes: [
+          { transform: `translate(${px(-o.trajectoryX)}, ${px(-o.trajectoryY)}) rotate(${o.rotation}deg) scale(0.84)`, opacity: 0.36 },
+          { transform: `translate(${px(o.trajectoryX * 0.42)}, ${px(-o.float - o.trajectoryY * 0.24)}) rotate(${round2(o.rotation * 0.38)}deg) scale(1.04)`, opacity: 0.9, offset: 0.58 },
+          { transform: `translate(0px, ${px(-o.float * 0.5)}) rotate(0deg) scale(1)`, opacity: 1 }
+        ],
+        options: { duration: 1500 + o.duration, iterations: Infinity, direction: 'alternate', easing: 'ease-in-out', delay: o.delay }
+      };
+    }
+    if (block.motionMode === 'converge' || block.motionMode === 'dock' || block.motionMode === 'lock') {
+      const startX = (block.dispersed ? block.dispersed.x - block.x : 0) + o.trajectoryX;
+      const startY = (block.dispersed ? block.dispersed.y - block.y : 0) + o.trajectoryY;
+      return {
+        keyframes: [
+          { transform: `translate(${px(startX)}, ${px(startY)}) rotate(${o.rotation}deg) scale(0.72)`, opacity: 0 },
+          { transform: `translate(${px(startX * 0.22)}, ${px(startY * 0.22 - o.float)}) rotate(${round2(o.rotation * 0.3)}deg) scale(1.04)`, opacity: 0.86, offset: 0.68 },
+          { transform: 'translate(0px, 0px) rotate(0deg) scale(1)', opacity: 1 }
+        ],
+        options: {
+          duration: block.motionMode === 'lock' ? 760 + Math.round(o.duration * 0.35) : 620 + Math.round(o.duration * 0.45),
+          iterations: 1, fill: 'both', easing: 'cubic-bezier(.22,.9,.24,1)', delay: block.dockOrder * 140 + (o.delay % 90)
+        }
+      };
+    }
+    if (block.motionMode === 'detach') {
+      const outwardX = block.x >= 160 ? -18 : 18;
+      return {
+        keyframes: [
+          { transform: `translate(${px(outwardX)}, -12px) rotate(0deg) scale(1)`, opacity: 0.86 },
+          { transform: `translate(0px, 0px) rotate(${o.rotation}deg) scale(0.82)`, opacity: 0.38 }
+        ],
+        options: { duration: 540 + Math.round(o.duration * 0.25), iterations: 1, fill: 'both', easing: 'ease-out', delay: o.delay % 120 }
+      };
+    }
+    return null;
+  }
+
+  function createBlockAnimation(stage, node, block, doc, mode) {
+    if (mode === 'cancel' || block.motionMode === 'none' || typeof node.animate !== 'function') return;
+    const spec = animationSpecForBlock(block);
+    if (!spec) return;
+    try {
+      const animation = node.animate(spec.keyframes, spec.options);
+      rememberMotion(stage, animation);
+      if (mode === 'pause') safeMotionAction(animation, 'pause');
+    } catch (error) {
+      if (!isAbortError(error)) {
+      }
+    }
+  }
+
+  function setAssemblyAttributes(svg, model, mode) {
+    setData(svg, 'assemblyState', model.state);
+    setData(svg, 'route', model.routeId || 'unobserved');
+    setData(svg, 'seedHash', model.seedHash.toString(16));
+    setData(svg, 'final', model.finalReady === true);
+    setData(svg, 'live', model.finalReady !== true);
+    setData(svg, 'density', model.compressed ? 'compressed' : 'open');
+    setData(svg, 'strata', model.reranked ? 'reranked' : 'natural');
+    setData(svg, 'graphLinked', model.graphLinked === true);
+    setData(svg, 'blockCount', model.totalCount);
+    setData(svg, 'activeBlockCount', model.activeCount);
+    setData(svg, 'motion', mode);
+  }
+
+  function syncAssemblyStage(svg, model, doc) {
+    const parts = svg?.__awxTesseractParts;
+    if (!svg || !parts || !model) return null;
+    bindMotionLifecycle(svg, doc, model);
+    const mode = motionPlaybackMode(doc, svg);
+    setAssemblyAttributes(svg, model, mode);
+    if (parts.prism) parts.prism.setAttribute('opacity', model.compressed ? '0.42' : '0.1');
+    if (svg.__awxAssemblySignature === model.signature) {
+      const rows = motionSetFor(svg);
+      const missingMotion = mode !== 'cancel' && (!rows || rows.size === 0) && model.blocks.some((block) => block.motionMode !== 'none');
+      if (!missingMotion) {
+        syncMotionPlayback(svg, doc);
+        return svg;
+      }
+    }
+    cancelOwnedMotions(svg);
+    parts.linksRoot.replaceChildren();
+    parts.blocksRoot.replaceChildren();
+    renderConstellationLinks(doc, parts.linksRoot, model);
+    const rendered = [];
+    const ordered = [...model.blocks].sort((a, b) => a.renderOrder - b.renderOrder || a.order - b.order);
+    for (const block of ordered) {
+      const node = buildIsoBlock(doc, block);
+      rendered.push({ node, block });
+      parts.blocksRoot.append(node);
+    }
+    svg.__awxAssemblySignature = model.signature;
+    for (const { node, block } of rendered) createBlockAnimation(svg, node, block, doc, mode);
+    syncMotionPlayback(svg, doc);
     return svg;
   }
 
@@ -56,10 +1056,19 @@
     return 'top';
   }
 
+  function liveFinalObserved(liveSignal) {
+    if (liveSignal?.ready === true || liveSignal?.final === true || liveSignal?.isFinal === true) return true;
+    const meta = liveSignal?.meta || {};
+    const status = String(liveSignal?.status ?? liveSignal?.streamStatus ?? liveSignal?.state ?? liveSignal?.type ?? meta.status ?? meta.streamStatus ?? meta.state ?? meta.type ?? '').toLowerCase();
+    return ['final', 'ready', 'complete', 'completed'].includes(status);
+  }
+
   function syncWaitCube(row, view) {
+    sweepDisconnectedWaitRows();
     const doc = row?.ownerDocument;
     if (!row || !doc) return null;
     let cube = row.querySelector('[data-wait-cube]');
+    let cubeSvg = null;
     if (!cube) {
       cube = el(doc, 'div', 'chat-wait-cube');
       cube.dataset.waitCube = '';
@@ -71,7 +1080,10 @@
         dot.dataset.state = 'unseen';
         rails.append(dot);
       }
-      cube.append(buildCubeSvg(doc, 'chat-wait-cube__svg', ['28', '28']), rails, el(doc, 'span', 'chat-wait-cube__phase'));
+      cubeSvg = buildCubeSvg(doc, 'chat-wait-cube__svg', ['240', '108']);
+      cube.append(cubeSvg, rails, el(doc, 'span', 'chat-wait-cube__phase'));
+    } else {
+      cubeSvg = cube.querySelector('.chat-wait-cube__svg');
     }
     if (cube.parentNode !== row && !row.contains(cube)) {
       const status = row.querySelector('[data-chat-progress-status]') || row.firstChild;
@@ -91,7 +1103,57 @@
     const phaseMap = { top: '분석 계층', mid: '근거 계층', bot: '답변 계층' };
     const nextText = phaseMap[nextLayer];
     if (label && label.textContent !== nextText) label.textContent = nextText;
+    if (cubeSvg?.__awxTesseractParts) {
+      trackWaitCube(row, cubeSvg, doc);
+      try {
+        const liveSignal = liveSignalFromView(view);
+        const assembly = resolveBlockAssembly(null, liveSignal, doc);
+        const model = buildVisualModel({
+          projection: null, assembly, liveSignal, context: 'live', finalReady: liveFinalObserved(liveSignal),
+          legacy: false, view, seedParts: seedPartsFrom(view?.bubble, view, null, liveSignal)
+        });
+        syncAssemblyStage(cubeSvg, model, doc);
+      } catch {}
+    }
     return cube;
+  }
+
+  function trackWaitCube(row, svg, doc) {
+    let observeRoot = row.parentNode;
+    while (observeRoot?.parentNode && observeRoot.parentNode !== doc) observeRoot = observeRoot.parentNode;
+    observeRoot ||= doc.body || doc.documentElement;
+    const current = waitRecords.get(row);
+    if (current?.svg === svg && current.observeRoot === observeRoot) return;
+    if (current?.svg === svg) current.observer?.disconnect();
+    else cleanupWaitCube(row);
+    if (row.isConnected === false || svg.isConnected === false) return;
+    const rec = { svg, observeRoot, observer: null };
+    waitRecords.set(row, rec);
+    waitRows.add(row);
+    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+    if (observeRoot && typeof win?.MutationObserver === 'function') {
+      rec.observer = new win.MutationObserver(sweepDisconnectedWaitRows);
+      rec.observer.observe(observeRoot, { childList: true, subtree: true });
+    }
+  }
+
+  function sweepDisconnectedWaitRows() {
+    for (const row of waitRows) {
+      const rec = waitRecords.get(row);
+      if (row.isConnected === false || rec.svg.isConnected === false) cleanupWaitCube(row);
+      else trackWaitCube(row, rec.svg, row.ownerDocument);
+    }
+  }
+
+  function cleanupWaitCube(row) {
+    const rec = waitRecords.get(row);
+    if (rec) {
+      rec.observer?.disconnect();
+      cancelOwnedMotions(rec.svg);
+      unbindMotionLifecycle(rec.svg);
+    }
+    waitRecords.delete(row);
+    waitRows.delete(row);
   }
 
   function graphSummaryStatus(g) {
@@ -306,8 +1368,10 @@
     const grid = el(doc, 'div', 'chat-mechanism-map__grid');
     const stage = el(doc, 'div', 'chat-mechanism-map__stage');
     const cubeRow = el(doc, 'div', 'chat-mechanism-cube-row');
-    const cubeSvg = buildCubeSvg(doc, 'chat-mechanism-cube-svg', ['124', '104']);
+    const cubeSvg = buildCubeSvg(doc, 'chat-mechanism-cube-svg', ['320', '144']);
+    if (cubeSvg.style) cubeSvg.style.gridColumn = '1 / -1';
     const nodesBox = el(doc, 'div', 'chat-mechanism-nodes');
+    if (nodesBox.style) nodesBox.style.gridColumn = '1 / -1';
     const buttons = new Map();
     const rec = {
       doc, assistant, root, cubeSvg, buttons, selectedId: 'plan', summary: null, legacy: false,
@@ -357,7 +1421,10 @@
     if (!assistant || !panel || !doc || panel.isConnected === false) return;
     let rec = mapRecords.get(assistant);
     if (!rec || !panel.contains(rec.root)) {
+      if (rec) cleanupAnswerMap(assistant);
+      for (const stale of panel.querySelectorAll('[data-chat-mechanism-map]')) stale.remove();
       rec = createAnswerMap(doc, assistant);
+      rec.panel = panel;
       mapRecords.set(assistant, rec);
       const heading = panel.querySelector('summary');
       if (heading?.after) heading.after(rec.root);
@@ -376,6 +1443,24 @@
     }
     ensureSummaryFlow(panel.querySelector('summary'), proj, rec.legacy);
     updateInspector(rec);
+    if (rec.cubeSvg?.__awxTesseractParts) {
+      try {
+        const liveSignal = liveSignalFromSummary(summary);
+        const assembly = resolveBlockAssembly(proj, liveSignal, doc);
+        const stateToken = String(assistant?.dataset?.state ?? summary?.state ?? summary?.status ?? '').toLowerCase();
+        const finalReady = !rec.legacy && (assembly?.final === true || assembly?.ready === true || summary?.final === true || summary?.ready === true
+          || options?.restored === true || ['ready', 'final', 'complete', 'completed'].includes(stateToken));
+        const model = buildVisualModel({
+          projection: proj, assembly, liveSignal, context: 'final', finalReady,
+          legacy: rec.legacy, view: null, seedParts: seedPartsFrom(assistant, null, summary, liveSignal)
+        });
+        syncAssemblyStage(rec.cubeSvg, model, doc);
+        if (!rec.onMotionToggle && typeof panel.addEventListener === 'function') {
+          rec.onMotionToggle = () => syncMotionPlayback(rec.cubeSvg, doc);
+          panel.addEventListener('toggle', rec.onMotionToggle);
+        }
+      } catch {}
+    }
   }
 
   function cleanupAnswerMap(assistant) {
@@ -383,10 +1468,18 @@
     const frameId = pendingFrames.get(assistant);
     if (frameId != null && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(frameId);
     pendingFrames.delete(assistant);
+    const rec = mapRecords.get(assistant);
+    if (rec?.cubeSvg) {
+      cancelOwnedMotions(rec.cubeSvg);
+      unbindMotionLifecycle(rec.cubeSvg);
+    }
+    if (rec?.onMotionToggle) rec.panel.removeEventListener?.('toggle', rec.onMotionToggle);
+    rec?.root?.remove?.();
     mapRecords.delete(assistant);
   }
 
   function syncAnswerMap(assistant, stageView, summary, options = {}) {
+    sweepDisconnectedWaitRows();
     if (!assistant || !stageView?.panel) return;
     const win = stageView.panel.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null);
     const hasExisting = Boolean(mapRecords.get(assistant)?.root && stageView.panel.contains(mapRecords.get(assistant).root));
@@ -403,5 +1496,5 @@
     pendingFrames.set(assistant, id);
   }
 
-  return Object.freeze({ syncWaitCube, ensureSummaryFlow, syncAnswerMap, cleanupAnswerMap, findVisibleProvenance });
+  return Object.freeze({ syncWaitCube, cleanupWaitCube, ensureSummaryFlow, syncAnswerMap, cleanupAnswerMap, findVisibleProvenance });
 });

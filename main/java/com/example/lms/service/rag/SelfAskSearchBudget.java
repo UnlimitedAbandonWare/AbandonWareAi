@@ -6,14 +6,21 @@ import com.example.lms.nlp.KoreanQueryNormalizer;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.probe.EvidenceSignals;
+import com.example.lms.service.FollowUpTopicCarryoverHelper;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.rag.content.Content;
+import org.apache.lucene.analysis.en.EnglishAnalyzer;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Existing local BFS limit plus the request-owned query / actual HTTP envelope. */
 public final class SelfAskSearchBudget {
     public static final String REQUEST_TRACE_KEY = "selfask.requestBudget.internal";
+    private static final Set<String> COVERAGE_CUES = Set.of(
+            "what", "who", "when", "why", "how", "which", "between", "relationship", "compare", "versus",
+            "evidence", "source", "sources", "official", "recent", "current", "latest", "today",
+            "관계", "구분", "근거", "출처", "공식");
     private final AtomicInteger left;
     private final ExecutionMode requested;
     private final Set<String> queryHashes = new HashSet<>();
@@ -152,6 +159,11 @@ public final class SelfAskSearchBudget {
 
     /** Relation intent and existing citation/conflict signals, never input length alone. */
     public static boolean needsExpansion(String query, List<Content> evidence) {
+        return needsExpansion(query, evidence, null);
+    }
+
+    public static boolean needsExpansion(String query, List<Content> evidence,
+            java.util.function.ToDoubleBiFunction<String, String> localConflictScore) {
         var intent = QueryIntentSignals.analyze(query);
         String text = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         boolean relation = intent.comparisonCue()
@@ -159,10 +171,81 @@ public final class SelfAskSearchBudget {
         boolean factual = relation || intent.hasRecencyCue()
                 || text.matches("(?s).*(근거|출처|공식|누가|누구|언제|왜|evidence|source|official|\\bwho\\b|\\bwhen\\b|\\bwhy\\b).*");
         if (!factual) return false;
-        var signals = EvidenceSignals.computeLane("direct", evidence, null, null, 0);
+        if (evidence == null || evidence.isEmpty()) return true;
+        var queryTerms = coverageTerms(text);
+        if (queryTerms.isEmpty()) return true;
+        var coveredTerms = new HashSet<String>();
+        var relevant = new ArrayList<Content>();
+        for (Content item : evidence) {
+            if (item == null || item.textSegment() == null || EvidenceSignals.strongCitationKey(item).isBlank()) continue;
+            var matches = coverageTerms(item.textSegment().text());
+            matches.retainAll(queryTerms);
+            if (!matches.isEmpty()) {
+                relevant.add(item);
+                coveredTerms.addAll(matches);
+            }
+        }
+        if (coveredTerms.size() < Math.min(relation ? 2 : 1, queryTerms.size())) return true;
+        var signals = EvidenceSignals.computeLane("direct", relevant, null, null, 0);
         boolean supported = signals.distinctCitationCount() >= (relation ? 2 : 1)
-                && signals.strongCitationRate() >= 0.5d && signals.confidence() >= 0.5d
-                && signals.contradictionRate() <= 0.25d;
-        return !supported;
+                && signals.strongCitationRate() >= 0.5d && signals.confidence() >= 0.5d;
+        return !supported || (localConflictScore != null && hasSourceConflict(relevant, queryTerms, localConflictScore));
+    }
+
+    private record ConflictPassage(String citation, String text, Set<String> matchedTerms) {}
+
+    private static boolean hasSourceConflict(List<Content> evidence, Set<String> queryTerms,
+            java.util.function.ToDoubleBiFunction<String, String> localScore) {
+        var passages = evidence.stream().limit(8).map(item -> conflictPassage(item, queryTerms)).toList();
+        int compared = 0;
+        boolean conflict = false;
+        for (int i = 0; i < passages.size() && !conflict; i++) {
+            var left = passages.get(i);
+            for (int j = i + 1; j < passages.size(); j++) {
+                var right = passages.get(j);
+                if (left.citation().equals(right.citation())
+                        || java.util.Collections.disjoint(left.matchedTerms(), right.matchedTerms())) continue;
+                compared++;
+                if (localScore.applyAsDouble(left.text(), right.text()) >= 0.60d) {
+                    conflict = true;
+                    break;
+                }
+            }
+        }
+        com.example.lms.search.TraceStore.put("selfAsk.conflict.comparedPairs", compared);
+        com.example.lms.search.TraceStore.put("selfAsk.conflict.possible", conflict);
+        return conflict;
+    }
+
+    private static ConflictPassage conflictPassage(Content item, Set<String> queryTerms) {
+        String text = item.textSegment().text();
+        // Compare a relevant bounded passage, so boilerplate cannot dominate the score.
+        if (text.length() > 4_096) text = text.substring(0, 4_096);
+        String selected = "";
+        Set<String> selectedTerms = Set.of();
+        for (String sentence : text.split("(?<=[.!?;])\\s+|\\R+")) {
+            String bounded = sentence.substring(0, Math.min(480, sentence.length())).strip();
+            var matched = coverageTerms(bounded);
+            matched.retainAll(queryTerms);
+            if (matched.size() > selectedTerms.size()) {
+                selected = bounded;
+                selectedTerms = matched;
+            }
+        }
+        return new ConflictPassage(EvidenceSignals.strongCitationKey(item), selected, selectedTerms);
+    }
+
+    private static Set<String> coverageTerms(String text) {
+        var terms = new HashSet<String>();
+        String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
+                .replaceAll("https?://\\S+", " ");
+        for (String token : normalized.split("[^\\p{L}\\p{N}_-]+")) {
+            String term = FollowUpTopicCarryoverHelper.stripTrailingParticles(token);
+            if (term.length() >= 2 && !COVERAGE_CUES.contains(term)
+                    && !EnglishAnalyzer.getDefaultStopSet().contains(term)) {
+                terms.add(term);
+            }
+        }
+        return terms;
     }
 }

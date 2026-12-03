@@ -78,7 +78,7 @@ public class SourceAnalyzerService {
         }
 
         // 2. 휴리스틱 폴백 분석
-        return judgeByHeuristics(context, urls, hasFanCue);
+        return judgeByHeuristics(urls, hasFanCue);
     }
 
     private SourceCredibility judgeByWeightDistribution(AuthorityScorer scorer, List<String> urls) {
@@ -107,7 +107,7 @@ public class SourceAnalyzerService {
         return SourceCredibility.UNKNOWN;
     }
 
-    private SourceCredibility judgeByHeuristics(String context, List<String> urls, boolean hasFanCue) {
+    private SourceCredibility judgeByHeuristics(List<String> urls, boolean hasFanCue) {
         HeuristicTally tally = tallyByHosts(urls);
 
         // 내용에 루머 키워드가 있거나, URL 대부분이 커뮤니티/블로그면 FAN_MADE_SPECULATION
@@ -127,11 +127,6 @@ public class SourceAnalyzerService {
         if (tally.official > 0) return SourceCredibility.OFFICIAL;
         if (tally.reliable > 0) return SourceCredibility.RELIABLE;
         if (tally.community > 0 || tally.blog > 0) return SourceCredibility.COMMUNITY;
-
-        // URL 없이 텍스트만 있을 때, 단순 충돌 감지
-        boolean hasAffirmative = context.contains("탑재") || context.contains("확정") || context.contains("발표");
-        boolean hasNegative = context.contains("미정") || context.contains("아님") || context.contains("부정");
-        if (hasAffirmative && hasNegative) return SourceCredibility.CONFLICTING;
 
         return SourceCredibility.UNKNOWN;
     }

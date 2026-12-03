@@ -20,6 +20,89 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DynamicContextSinglePassGuardTest {
+    @Test
+    void composeKeepsReversedRelationsButDeduplicatesAnExactRepeat() {
+        assertReversedRelationsPreserved("Alice", "Bob");
+        assertReversedRelationsPreserved("A", "B");
+        assertPassagesPreserved("Alice grants Bob access to systems during regular business days.",
+                "Bob grants Alice access to systems during regular business days, normally.", "Alice Bob access");
+    }
+
+    private void assertReversedRelationsPreserved(String subject, String object) {
+        assertPassagesPreserved(subject + " grants " + object + " access.",
+                object + " grants " + subject + " access.", subject + " " + object + " access");
+    }
+
+    @Test
+    void composeKeepsSignedCausalNegativeAndTemporalDifferencesAtTheSameLocator() {
+        String change = "The reported rate change for Quartz Relay was ";
+        String explanation = " shutdown while the mandatory rolling validation window remained open.";
+        String permission = "The written operational policy explicitly ";
+        String policy = " Quartz Relay requests from registered emergency operators during maintenance.";
+        assertPassagesPreserved(change + "+5 units for registered operators in the normal baseline.",
+                change + "-5 units for registered operators in the normal baseline.", "Quartz Relay rate");
+        assertPassagesPreserved(permission + "allows" + policy, permission + "prohibits" + policy,
+                "Quartz Relay requests");
+        assertPassagesPreserved("Quartz Relay resumed before the" + explanation,
+                "Quartz Relay resumed after the" + explanation, "Quartz Relay shutdown");
+        assertPassagesPreserved("Quartz Relay resumed because of the" + explanation,
+                "Quartz Relay resumed despite the" + explanation, "Quartz Relay shutdown");
+    }
+
+    @Test
+    void appliedSpreadPreservesDifferentLocatorsOnOnePageWithinItsHostCap() {
+        var properties = new NovaOrchestrationProperties();
+        var config = properties.getRagCompressor();
+        config.setAblationPressureThreshold(0.0d);
+        config.setAnchorProbeEnabled(true);
+        config.setProbeMode("spread");
+        config.setDynamicGateEnabled(false);
+        var composer = new DynamicContextCompressor(properties);
+        var first = spreadPassage("shared", "page", "article-7", "Alice grants Bob access", 0.95);
+        var second = spreadPassage("shared", "page", "article-8", "Bob grants Alice access", 0.95);
+        var third = spreadPassage("shared", "other", "article-9", "Alice and Bob use regional access", 0.2);
+        var result = composer.composeForPrompt("Alice Bob access", List.of(first, second, first, third,
+                spreadPassage("one", "page", "other-1", "Alice access planning handbook", 0.7),
+                spreadPassage("two", "page", "other-2", "Bob access guidance for teams", 0.7),
+                spreadPassage("three", "page", "other-3", "Alice and Bob access rules", 0.7)), List.of());
+        assertEquals(Boolean.TRUE, TraceStore.get("prompt.context.composer.spreadProbe.applied"));
+        assertEquals(Boolean.FALSE, TraceStore.get("prompt.context.composer.spreadProbe.failSoft"));
+        assertEquals(5, result.web().size());
+        assertEquals(java.util.Set.of("article-7", "article-8", "other-1", "other-2", "other-3"), result.web()
+                .stream().map(item -> metadata(item).get("locator")).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    private static Content spreadPassage(String host, String page, String locator, String text, double score) {
+        var source = provenance("https://" + host + ".example.org/" + page, locator, locator);
+        source.put("authorityScore", score);
+        source.put("rerankConfidence", score);
+        source.put("noveltyScore", score);
+        return content(text + " for Quartz network security operations during the scheduled weekly maintenance window.",
+                source);
+    }
+
+    private void assertPassagesPreserved(String first, String second, String query) {
+        var properties = new NovaOrchestrationProperties();
+        var config = properties.getRagCompressor();
+        config.setAblationPressureThreshold(0.0d);
+        config.setAnchorProbeEnabled(false);
+        config.setDynamicGateEnabled(false);
+        var compressor = new DynamicContextCompressor(properties);
+        var source = provenance("https://synthetic-evidence.go.kr/regulation", "article-7", "Regulation/7");
+        var forward = content(first, source);
+        var reverse = content(second, source);
+
+        var composition = compressor.composeForPrompt(query,
+                List.of(forward, reverse, forward), List.of());
+
+        assertTrue(composition.decision().activated());
+        assertEquals(2, composition.web().size());
+        var texts = composition.web().stream().map(item -> item.textSegment().text()).toList();
+        assertTrue(texts.contains(forward.textSegment().text()));
+        assertTrue(texts.contains(reverse.textSegment().text()));
+        for (var item : composition.web()) assertProvenancePreserved(source, metadata(item));
+    }
+
 
     @BeforeEach
     void clearTraceBefore() {

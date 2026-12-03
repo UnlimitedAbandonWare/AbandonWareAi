@@ -111,7 +111,7 @@ public final class ApiRoutingPolicySnapshot {
                 .mapToInt(route -> order.indexOf(route.tier())).findFirst().orElse(Integer.MAX_VALUE);
     }
     public String tierName(int tier) { return tier >= 0 && tier < order.size() ? order.get(tier) : "unlisted"; }
-    /** chat_fallback.order provider chain (openai -> gemini -> groq -> ollama_3090); empty = unconstrained. */
+    /** chat_fallback.order provider chain (openai -> gemini -> ollama_3090); empty = unconstrained. */
     public List<String> chatFallbackProviderOrder() { return chatFallbackProviderOrder; }
     public boolean automaticModelAllowed(String provider, String model, boolean local) {
         return automaticModelAllowed(provider, model, local, "chat");

@@ -3,6 +3,7 @@ package com.example.lms.search.provider;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 
 import java.util.AbstractMap;
 import java.util.AbstractSet;
@@ -23,6 +24,7 @@ import java.util.function.Function;
 /** Owns one search's submitted tasks, not the executor, HTTP clients, or shared cache loaders. */
 final class HybridSearchExecution implements AutoCloseable {
     private final TimeBudget budget;
+    private final ChatRunExecutionContext chatRun;
     private final Map<String, Object> callerTrace;
     private final Map<String, Object> workerTrace = new WorkerTrace();
     private final List<OwnedAttempt<?>> attempts = new ArrayList<>();
@@ -35,6 +37,7 @@ final class HybridSearchExecution implements AutoCloseable {
 
     HybridSearchExecution(TimeBudget budget) {
         this.budget = budget;
+        this.chatRun = ChatRunExecutionContext.current();
         TraceStore.put("web.hybrid.execution.started", true);
         this.callerTrace = TraceStore.context();
         // Reactive callbacks started by synchronous facades must capture the same cutoff view.
@@ -45,7 +48,7 @@ final class HybridSearchExecution implements AutoCloseable {
         OwnedAttempt<T> attempt = new OwnedAttempt<>(work);
         synchronized (this) {
             attempts.add(attempt);
-            if (closed || budget.expired() || Thread.currentThread().isInterrupted()) {
+            if (closed || chatRunCancelled() || budget.expired() || Thread.currentThread().isInterrupted()) {
                 skippedBeforeStart++;
                 attempt.cancel(false);
                 return attempt;
@@ -64,6 +67,10 @@ final class HybridSearchExecution implements AutoCloseable {
         } finally {
             attempt.executeCallActive = false;
         }
+    }
+
+    private boolean chatRunCancelled() {
+        return chatRun != null && chatRun.isCancellationRequested();
     }
 
     private <T> T run(Callable<T> work) throws Exception {
@@ -119,15 +126,18 @@ final class HybridSearchExecution implements AutoCloseable {
 
         @Override
         public void run() {
-            if (isDone()) return;
-            if (executeCallActive && Thread.currentThread() == submittingThread) {
+            synchronized (HybridSearchExecution.this) {
+                if (isDone()) return;
+                boolean runCancelled = chatRunCancelled();
                 // CallerRunsPolicy must not start provider I/O outside the caller's timed wait.
-                inlineExecutionRejected = true;
-                synchronized (HybridSearchExecution.this) {
+                inlineExecutionRejected = !runCancelled && executeCallActive
+                        && Thread.currentThread() == submittingThread;
+                if (runCancelled || inlineExecutionRejected) {
                     skippedBeforeStart++;
+                    // Cancel the Future so the waiting search reports CLIENT_CANCELLED.
+                    cancel(false);
+                    return;
                 }
-                cancel(false);
-                return;
             }
             super.run();
         }

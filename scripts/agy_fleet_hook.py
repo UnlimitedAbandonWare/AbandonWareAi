@@ -89,15 +89,15 @@ def _risk_yield_invocation(text: str, event: dict) -> int:
 
 
 def _yield_message(stem: str) -> str:
-    return (f"Managed work checkpoint: keep existing {stem}.fleet-progress.json without duplicate binding. "
-            "Continue ready work with agy_fleet_launch(handoff_only=false), poll dynamically at 60-120s "
-            "until terminal + SOL 6.2 verification + finalize; yield to Codex with handoff_only=true only "
-            "under quota/context pressure after confirming a detached RUNNING supervisor receipt.")
+    return (f"Keep the existing {stem}.fleet-progress.json and yield to Codex. "
+            "Send only the objective, current receipt, missing check or decision. "
+            "Ask Codex to reconcile an unavailable supervisor on the same manifest.")
 
 
 def _low_advisory_message(stem: str, yield_invocation: int) -> str:
     return (f"Explicit LOW advisory: prepare one bounded read-only {stem}.plan.json. "
-            f"Use agy_fleet_launch at most once with {stem}.fleet-progress.json; never rebind an existing run_id. "
+            f"Use agy_fleet_launch at most once with {stem}.fleet-progress.json and handoff_only=true. "
+            "Reuse an existing run_id. "
             f"Continue only while scope and authority stay unchanged and prompt bytes stay below "
             f"{PROMPT_BUDGET_BYTES}; yield at invocation {yield_invocation}.")
 
@@ -125,11 +125,12 @@ def managed_pre(root: Path, event: dict) -> dict:
         message = _yield_message(stem)
     elif invocation == 0:
         if yield_invocation == YIELD_INVOCATION:
-            message = (f"For tasks needing execution, prepare one scoped {stem}.plan.json. "
-                       f"Start execution with agy_fleet_launch(handoff_only=false) using {stem}.fleet-progress.json. "
-                       "Run dynamic 60-120s status/pulse checks, auto-advance downstream DAG waves, and complete "
-                       "SOL 6.2 dual verification before finishing; use handoff_only=true only on quota/context "
-                       "pressure. Handle simple questions directly.")
+            message = ("For tasks needing execution, give SOL the objective, priority and acceptance checks. "
+                       "Codex owns the plan, checkpoint and SOL review binding. Bind that reviewed plan once with "
+                       "agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2). "
+                       f"Reuse any existing manifest, including {stem}.fleet-progress.json. "
+                       "Use agy_fleet_pulse('commander:<manifest>') for decisions or final acceptance. "
+                       "Handle simple questions directly.")
         else:
             message = _low_advisory_message(stem, yield_invocation)
     else:
@@ -166,30 +167,7 @@ def build_session_banner(root: Path = ROOT) -> str:
     except Exception as exc:
         parts.insert(1, "env=unavailable(%s)." % exc.__class__.__name__)
 
-    fleet_dir = root / "data" / "agent-handoff" / "devin-fleet"
-    if fleet_dir.is_dir():
-        manifests = sorted(
-            [
-                p for p in fleet_dir.glob("*.json")
-                if not p.name.startswith("plan-")
-                and not p.name.endswith("_SOL_DIGEST.json")
-                and not p.name.endswith("_ROLLUP.json")
-            ],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for latest in manifests:
-            try:
-                doc = json.loads(latest.read_text(encoding="utf-8"))
-                ws = doc.get("workers")
-                if isinstance(ws, list) and ws:
-                    fid = doc.get("fleetId") or latest.stem
-                    done = sum(1 for w in ws if str(w.get("state") or "").upper() == "DONE")
-                    parts.append(f"latest_fleet={fid}({done}/{len(ws)} DONE, {latest.relative_to(root)}).")
-                    break
-            except Exception:
-                continue
-    parts.append("Quick check: call agy_turn_cockpit or agy_fleet_pulse instead of polling raw files.")
+    parts.append("Codex supervises the fleet. Read a commander receipt for decisions and final acceptance.")
     return " ".join(parts)[:580]
 
 

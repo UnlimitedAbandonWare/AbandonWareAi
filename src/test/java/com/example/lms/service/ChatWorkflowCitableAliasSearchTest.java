@@ -115,6 +115,96 @@ class ChatWorkflowCitableAliasSearchTest {
     }
 
     @Test
+    void evidenceCoverageGapWithAWebLocatorPerformsOneDistinctSearchAndRepromotion() {
+        var webRetriever = mock(WebSearchRetriever.class);
+        var attribution = mock(RagEvidenceAttributionService.class);
+        var workflow = workflow(webRetriever, attribution);
+        String query = "원신에서 다니카가 뭐냐?";
+        var original = doc("https://example.org/original-danica", "A narrow mention.");
+        var supplemental = doc("https://example.org/danika-profile", "Danika is a game character.");
+        var recovered = new RagEvidenceMetadata("W2", "WEB", "Profile", "https://example.org/danika-profile",
+                null, null, null, 2, null, null);
+        when(webRetriever.retrieve(any(Query.class))).thenReturn(List.of(supplemental));
+        when(attribution.promoteForPromptDetailed(query, List.of(original, supplemental), List.of(),
+                List.of(), QueryDomain.GAME, false)).thenReturn(new RagEvidenceAttributionService.PromotionResult(
+                        RagEvidenceAttributionService.PromotionStatus.PROMOTED,
+                        RagEvidenceAttributionService.PromotionReason.PROMOTED,
+                        List.of(recovered), 2, 2, 0, 0, 0, 0));
+        installAliasTerms();
+
+        var coverageGap = new RagEvidenceAttributionService.PromotionResult(
+                RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY,
+                RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED,
+                List.of(), 1, 1, 0, 0, 0, 0);
+        var repair = invokeAliasLeg(workflow, coverageGap, query, List.of(original), false, false, 0);
+        assertNotNull(repair);
+        assertEquals(List.of(recovered), ReflectionTestUtils.invokeMethod(repair, "evidence"));
+        verify(webRetriever).retrieve(any(Query.class));
+        verify(attribution).promoteForPromptDetailed(query, List.of(original, supplemental), List.of(),
+                List.of(), QueryDomain.GAME, false);
+        assertEquals("committed", TraceStore.get("chat.citableAlias.lastOutcome"));
+    }
+
+    @Test
+    void evidenceCoverageGapWithoutAWebLocatorDoesNotReopenSearch() {
+        var coverageGap = new RagEvidenceAttributionService.PromotionResult(
+                RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY,
+                RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED,
+                List.of(), 1, 0, 2, 2, 0, 0);
+        assertFalse(ChatWorkflow.isCitablePromotionGap(coverageGap));
+    }
+
+    @Test
+    void currentCoverageGapWithoutTrustedAliasTargetsReleaseNotes() {
+        String query = "언리얼 엔진에서 우선순위별로 꽤 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        var fallback = ChatWorkflow.selectReleaseNotesRecoveryQuery(query);
+        assertNotNull(fallback);
+        assertEquals(query + " 공식 릴리스 노트", fallback.query());
+        assertNull(ChatWorkflow.selectReleaseNotesRecoveryQuery("What is Aster SDK used for?"));
+        assertNull(ChatWorkflow.selectReleaseNotesRecoveryQuery("latest official release notes for Aster SDK"));
+
+        var webRetriever = mock(WebSearchRetriever.class);
+        var workflow = workflow(webRetriever, mock(RagEvidenceAttributionService.class));
+        when(webRetriever.retrieve(any(Query.class))).thenReturn(List.of());
+        TraceStore.put("selectedTerms.fallback", true);
+        SelfAskSearchBudget.restore(SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO));
+        var coverageGap = new RagEvidenceAttributionService.PromotionResult(
+                RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY,
+                RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED,
+                List.of(), 1, 1, 0, 0, 0, 0);
+
+        assertNull(invokeAliasLeg(workflow, coverageGap, query,
+                List.of(doc("https://example.org/first", "A broad mention.")), false, false, 0));
+        verify(webRetriever).retrieve(org.mockito.ArgumentMatchers.argThat(q -> fallback.query().equals(q.text())));
+        assertEquals("empty", TraceStore.get("chat.citableAlias.lastOutcome"));
+    }
+
+    @Test
+    void sameSourceSupplementPreservesItsPassageAndVersionAtTheOriginalRank() {
+        String url = "https://example.org/game-release";
+        var original = doc(url, "The release introduced cooperative play.");
+        var other = doc("https://example.org/guide", "A separate guide.");
+        String extendedBody = "The release introduced cooperative play. It includes shared checkpoints.";
+        String version = com.example.lms.search.provider.SameUrlEvidenceReconciler.contentVersionHash(extendedBody);
+        var enriched = Content.from(TextSegment.from(extendedBody,
+                Metadata.from(Map.of("url", url, "contentVersion", version, "sourceRevision", version))));
+
+        assertEquals(List.of(enriched, other), ReflectionTestUtils.invokeMethod(ChatWorkflow.class,
+                "mergeContentByLocator", List.of(original, other), List.of(enriched)));
+    }
+
+    @Test
+    void sameSourceConflictAndNonSupplementPreserveTheBaseline() {
+        String url = "https://example.org/game-release";
+        var original = doc(url, "The consumer release costs $20 per month.");
+        var conflict = doc(url, "The consumer release costs $20 per month. The consumer release costs $25 per month.");
+        var unrelated = doc(url, "A separate extensive page mentions an unrelated product with a longer description.");
+
+        assertEquals(List.of(original), ReflectionTestUtils.invokeMethod(ChatWorkflow.class,
+                "mergeContentByLocator", List.of(original), List.of(conflict, unrelated)));
+    }
+
+    @Test
     void citableGapPerformsOneDistinctLegAndOneUnchangedRepromotion() {
         var webRetriever = mock(WebSearchRetriever.class);
         var attribution = mock(RagEvidenceAttributionService.class);

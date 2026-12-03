@@ -42,6 +42,30 @@ def invoke(runner, tmp_path, text, *flags, name="scripts/check.ps1"):
     return code, json.loads(report.read_text(encoding="utf-8")), md.read_text(encoding="utf-8")
 
 
+def test_broken_active_skill_paths_block_only_new_regressions(runner, tmp_path):
+    index = ".agents/skills-intent-index.yaml"
+    old = "fallback:\n  primary_skill: legacy-missing\nauto_promote:\n  invariant_guards: [guard]\n"
+    index_file = tmp_path / index
+    index_file.parent.mkdir()
+    index_file.write_text(old, encoding="utf-8")
+    guard = ".agents/skills/guard/SKILL.md"
+    sibling = ".agents/skills/unrelated/SKILL.md"
+    changed = runner.collection.changed_file
+
+    def blocks(*changes):
+        findings, failed = runner._detect(list(changes), tmp_path)
+        assert not failed
+        return [f for f in findings if f.rule_id == "AGENT-ACTIVE-SKILL-PATH"]
+
+    assert not blocks(changed("scripts/example.py", None, "pass\n"))
+    assert not blocks(changed(sibling, "# before", "# after"))
+    assert not blocks(changed(index, old, old + "# wording only\n"))
+    broken = blocks(changed(guard, "# guard", None))
+    assert len(broken) == 1 and broken[0].severity == "BLOCK" and broken[0].file == guard
+    assert blocks(changed(guard, "# guard", "---\nredirect: new-missing\n---\n"))
+    assert blocks(changed(index, old, old.replace("legacy-missing", "new-missing")))
+
+
 def test_safe_file_passes_offline(runner, tmp_path):
     code, report, md = invoke(runner, tmp_path, "git diff --name-only\n", "--enforce")
     assert code == 0

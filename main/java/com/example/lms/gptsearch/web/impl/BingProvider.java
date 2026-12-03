@@ -15,8 +15,7 @@ import org.slf4j.LoggerFactory;
  * shim implementation of the Bing Web Search provider.  A real
  * implementation would construct an HTTP request to the Bing Search API
  * using the configured API key and parse the JSON response into a
- * {@link WebSearchResult}.  When no API key is available, the provider
- * should behave like the {@link MockProvider}.
+ * {@link WebSearchResult}.
  */
 @Component
 @ConditionalOnProperty(prefix = "gpt-search.bing", name = "enabled", havingValue = "true", matchIfMissing = false)

@@ -330,6 +330,10 @@ public class ChatGptOAuthRegistration {
     }
 
     public synchronized ChatModel modelFor(String route, long timeoutMs, String responseLength) {
+        return modelFor(route, timeoutMs, responseLength, false);
+    }
+
+    public synchronized ChatModel modelFor(String route, long timeoutMs, String responseLength, boolean elevatedReasoning) {
         String ownerHash=RequestedModelSelection.ownerHash();
         if (!ownerAllowed(ownerHash)) throw unavailable("chatgpt_oauth_owner_mismatch");
         checkDispatchBudget(timeoutMs);
@@ -340,7 +344,7 @@ public class ChatGptOAuthRegistration {
         String admittedAccount=benefitKey();
         return new OpenAiResponsesChatModel("https://api.openai.com/v1", slug, timeoutMs,
                 () -> accessTokenFor(route, timeoutMs, ownerHash, admittedAccount),
-                failure -> observeTerminalFor(admittedAccount, failure), responseLength);
+                failure -> observeTerminalFor(admittedAccount, failure), responseLength, elevatedReasoning);
     }
 
     private synchronized String accessTokenFor(String route, long timeoutMs, String ownerHash, String admittedAccount) {

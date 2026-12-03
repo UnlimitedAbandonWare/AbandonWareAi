@@ -35,10 +35,24 @@ except ImportError:
     import git_staged_guard as staged_guard
 
 SCHEMA = "awx.git-ship-scope.v1"
+LEGACY_REMOVALS_REL = "configs/git-legacy-removals.json"
 MAX_AREA_BULK_DELETIONS = 15
 MAX_TOTAL_BULK_DELETIONS = 30
 READY_STATUSES = {" M", " D", "??"}
 DOMAIN_OTHER = "other"
+_ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|auth|credential|private[_-]?key|dsn|connection[_-]?string)"
+)
+_SAFE_PLACEHOLDER_RE = re.compile(
+    r"(?i)^(?:your[_a-z0-9-]*|replace[_a-z0-9-]*|change[_a-z0-9-]*|dummy[_a-z0-9-]*|"
+    r"example[_a-z0-9-]*|placeholder[_a-z0-9-]*|sample[_a-z0-9-]*|todo[_a-z0-9-]*|"
+    r"none|null|empty|false|true|0+|x{3,}|<[^>\r\n]+>|\$\{[^}\r\n]+\})$"
+)
+_SAFE_LOCAL_URL_RE = re.compile(
+    r"(?i)^(?:https?|ws|wss|redis|bolt|postgres(?:ql)?|mysql|jdbc:[a-z0-9:]+)://"
+    r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?(?:/[^\s@]*)?$"
+)
 
 CORE_DOMAINS = (
     "backend-core",
@@ -137,6 +151,81 @@ def _norm(path: str) -> str:
     return str(path or "").replace("\\", "/")
 
 
+def is_env_template(path: str) -> bool:
+    clean = _norm(path).strip("/")
+    if not clean or not policy.valid_path(clean) or staged_guard.path_rule(clean):
+        return False
+    lower_parts = tuple(p.lower() for p in PurePosixPath(clean).parts)
+    if any(p in {".secrets", ".git", "auth.json", "node_modules"} for p in lower_parts):
+        return False
+    leaf = lower_parts[-1]
+    return leaf in {".env.example", ".env.sample", ".env.template"} or (
+        leaf.startswith(".env.") and leaf.endswith(_ENV_TEMPLATE_SUFFIXES)
+    )
+
+
+def _is_safe_placeholder_value(raw_val: str) -> bool:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    if not val:
+        return True
+    if re.match(r"(?i)^(?:sk-|gsk_|pcsk_|aiza|akia|gh[pousrt]_|github_pat_|xox[baprs]-|vck_|hf_|sbp_|sb_secret_|eyj)", val):
+        return False
+    return bool(_SAFE_PLACEHOLDER_RE.fullmatch(val) or _SAFE_LOCAL_URL_RE.fullmatch(val))
+
+
+def scan_env_template_file(file_path: Path, max_bytes: int = 2 * 1024 * 1024) -> str | None:
+    """Inspect ONLY .env.example/.sample/.template files for real secrets vs placeholders."""
+    try:
+        blob = Path(file_path).read_bytes()
+    except OSError:
+        return "template-unreadable"
+    if len(blob) > max_bytes or b"\0" in blob:
+        return "template-binary-or-oversize"
+    for name, pattern in staged_guard.PATTERNS:
+        for match in re.finditer(pattern, blob):
+            snippet = match.group(0).decode("utf-8", errors="replace")
+            rhs = snippet.split("=", 1)[-1].split(":", 1)[-1].strip()
+            if name in ("private-key", "aws-access-key", "github-token", "slack-token", "provider-key", "supabase-key"):
+                if not _is_safe_placeholder_value(snippet):
+                    return name
+            elif not _is_safe_placeholder_value(rhs):
+                return name
+    for raw_line in blob.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.removeprefix("export ").split("=", 1)
+        val_clean = re.sub(r"\s+#.*$", "", val.strip())
+        if "://" in val_clean and re.search(r"://[^/@\s]+:[^/@\s]+@", val_clean):
+            if not _is_safe_placeholder_value(val_clean):
+                return "url-credentials"
+        if _CREDENTIAL_KEY_RE.search(key.strip()) and not _is_safe_placeholder_value(val_clean):
+            if len(val_clean.strip("'\"")) >= 8:
+                return "sensitive-assignment"
+    return None
+
+
+def load_verified_legacy_removals(root: Path) -> dict[str, dict]:
+    target = Path(root) / LEGACY_REMOVALS_REL
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    entries = doc.get("entries", []) if isinstance(doc, dict) else []
+    out: dict[str, dict] = {}
+    for item in entries:
+        if not isinstance(item, dict) or item.get("verifiedZeroCallers") is not True:
+            continue
+        rel = _norm(item.get("path", "")).strip("/")
+        oid = str(item.get("preimageBlobOid") or "").strip().lower()
+        if (rel and re.fullmatch(r"[0-9a-f]{40}", oid)
+                and str(item.get("reason", "")).strip() and str(item.get("replacement", "")).strip()):
+            out[rel] = {**item, "preimageBlobOid": oid}
+    return out
+
+
 def classify_domain(path):
     """Classify a repository-relative path into one of eight core domains.
 
@@ -151,6 +240,12 @@ def classify_domain(path):
     parts = pure.parts
     leaf = parts[-1] if parts else ""
     suffix = pure.suffix
+
+    if is_env_template(p):
+        return "build-config"
+
+    if p.startswith("rule-breaker/runs/") or p == "rule-breaker/runs":
+        return DOMAIN_OTHER
 
     if (p.startswith(("src/test/", "tests/"))
             or leaf.startswith("test_")
@@ -175,15 +270,18 @@ def classify_domain(path):
     if p.startswith(("main/java/", "main/resources/")):
         return "backend-core"
 
-    if p.startswith(("docs/", ".agents/skills/", "agent-prompts/")) or leaf in {
-            "agents.md", "agents.override.md"}:
+    if (p.startswith(("docs/", ".agents/skills/", "agent-prompts/", "rule-breaker/docs/"))
+            or p == "rule-breaker/readme.md"
+            or leaf in {"agents.md", "agents.override.md"}):
         return "docs-skills"
 
-    if (p.startswith(("scripts/", "tools/"))
+    if (p.startswith(("scripts/", "tools/", "rule-breaker/src/", "rule-breaker/ops/"))
+            or (p.startswith("rule-breaker/") and suffix in {".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1"})
             or ("/" not in p and suffix in {".bat", ".ps1", ".cmd", ".sh"})):
         return "scripts-ops"
 
-    if (p.startswith(("gradle/", "configs/", ".githooks/"))
+    if (p.startswith(("gradle/", "configs/", ".githooks/", "rule-breaker/profiles/", "rule-breaker/personas/"))
+            or (p.startswith("rule-breaker/") and leaf in {"package.json", "package-lock.json", "tsconfig.json"})
             or leaf in {"build.gradle", "build.gradle.kts", "settings.gradle",
                         "settings.gradle.kts", "gradle.properties", "gradle.lockfile",
                         ".gitignore", ".gitattributes"}
@@ -225,6 +323,8 @@ def _overlaps(path: str, scopes: set[str]) -> bool:
 
 
 def _secretish(path: str, guard_rule: str | None) -> bool:
+    if is_env_template(path) and guard_rule is None:
+        return False
     leaf = PurePosixPath(path.lower()).name
     if guard_rule in {"credential-path", "credential-or-database-path", "private-profile"}:
         return True
@@ -234,7 +334,8 @@ def _secretish(path: str, guard_rule: str | None) -> bool:
 
 def _apply_static_exclusions(row: dict, root: Path, max_bytes: int) -> None:
     path = row["path"]
-    policy_class = policy.classify_path(path)
+    env_tpl = is_env_template(path)
+    policy_class = "env_template" if env_tpl else policy.classify_path(path)
     guard_rule = staged_guard.path_rule(path)
     row["policyClass"] = policy_class
     row["guardRule"] = guard_rule
@@ -242,8 +343,11 @@ def _apply_static_exclusions(row: dict, root: Path, max_bytes: int) -> None:
 
     reason = None
     detail = ""
+    lower_path = path.lower().strip("/")
     if not policy.valid_path(path):
         reason, detail = "invalid-path", "invalid-index-path"
+    elif lower_path == "rule-breaker/runs" or lower_path.startswith("rule-breaker/runs/"):
+        reason, detail = "runtime-path", "rule-breaker-runs"
     elif guard_rule:
         if guard_rule == "runtime-data-path":
             reason = "runtime-path"
@@ -282,7 +386,7 @@ def _apply_static_exclusions(row: dict, root: Path, max_bytes: int) -> None:
             if size is not None and size > max_bytes:
                 reason, detail = "oversize-blob", f"size>{max_bytes}"
 
-    if reason is None and not policy.selectable(path, explicit=True):
+    if reason is None and not env_tpl and not policy.selectable(path, explicit=True):
         reason, detail = "protected-or-nonselectable", "selectable-policy"
 
     if reason is not None:
@@ -331,7 +435,7 @@ def _core_leak_candidate(path: str) -> bool:
 
 _IGNORED_EXPAND_SKIP_PREFIXES = (
     "var/", "data/", "build/", "app/build/", "app/bin/", ".gradle/",
-    "node_modules/", "logs/", "run/", "scratch/", ".archive/", ".ruff_cache/",
+    "node_modules/", "logs/", "run/", "rule-breaker/runs/", "scratch/", ".archive/", ".ruff_cache/",
     ".pytest_cache/", "__pycache__/", ".codex", ".secrets/", ".env",
     "__patch_drop__/", "usersnninnappdatalocaltemp", ".playwright-cli/",
     ".venv/", "venv/", "target/", "dist/", "out/",
@@ -449,6 +553,18 @@ def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0
             row.update(action="deferred", reason="crlf-only")
         elif row["status"] not in READY_STATUSES:
             row.update(action="deferred", reason="staged-or-unmerged")
+
+    verified_removals = load_verified_legacy_removals(root)
+    for row in rows:
+        if row["action"] is None and row["deleted"] and row["path"] in verified_removals:
+            spec = verified_removals[row["path"]]
+            expected_oid = spec["preimageBlobOid"]
+            head_oid_proc = _run_git(g, root, ["rev-parse", "--verify", "--quiet", f"HEAD:{row['path']}"])
+            actual_oid = head_oid_proc.stdout.strip().lower() if head_oid_proc.returncode == 0 else ""
+            if actual_oid != expected_oid:
+                continue
+            if row["domain"] != DOMAIN_OTHER:
+                row.update(action="ready", reason="verified-legacy-removal", detail=str(spec["replacement"]))
 
     bulk = _bulk_delete_state(rows)
     if bulk["active"]:

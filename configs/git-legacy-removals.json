@@ -1,0 +1,82 @@
+{
+  "schemaVersion": "awx.git-legacy-removals.v1",
+  "updatedAtUtc": "2026-12-02T11:45:00Z",
+  "owner": "git-ship-main-v3-architecture-cleanup",
+  "entries": [
+    {
+      "path": "scripts/batch_devin_launch_10.py",
+      "preimageBlobOid": "85ab18a8aa8a250a471f56b152669d1cfef7882e",
+      "category": "early-devin-fixed-loop",
+      "replacement": "scripts/devin_fleet_orchestrate.py",
+      "verifiedZeroCallers": true,
+      "reason": "Early fixed-10 Devin batch launcher superseded by managed devin_dispatch.ps1 + devin_fleet_orchestrate.py queue (0 code/test/scheduled-task callers)."
+    },
+    {
+      "path": "scripts/batch_devin_zombie_fleet.py",
+      "preimageBlobOid": "97ae661705318dc5b83aafa9417a88f48c9c9e1f",
+      "category": "early-devin-fixed-loop",
+      "replacement": "scripts/devin_fleet_rebalancer.py",
+      "verifiedZeroCallers": true,
+      "reason": "Early ad-hoc zombie fleet launcher superseded by ATIF-aware devin_fleet_rebalancer.py (0 code/test/scheduled-task callers)."
+    },
+    {
+      "path": "scripts/devin_1h_loop.cmd",
+      "preimageBlobOid": "202a1f6d061e3de6028fc83176fd773504195735",
+      "category": "early-devin-fixed-loop",
+      "replacement": "scripts/devin_fleet_orchestrate.py",
+      "verifiedZeroCallers": true,
+      "reason": "Retired fixed 1-hour loop wrapper superseded by dynamic supervisor heartbeat (0 code/test/scheduled-task callers)."
+    },
+    {
+      "path": "scripts/devin_7x_orchestrator.py",
+      "preimageBlobOid": "85b1ab1aab46b788ca0cff9183fb6c1831da5095",
+      "category": "early-devin-fixed-loop",
+      "replacement": "scripts/devin_fleet_orchestrate.py",
+      "verifiedZeroCallers": true,
+      "reason": "Early fixed-7x Devin orchestrator superseded by dynamic LIVE_STATE admission in devin_fleet_orchestrate.py (0 code/test/scheduled-task callers)."
+    },
+    {
+      "path": "scripts/devin_fleet_7_orchestrator.py",
+      "preimageBlobOid": "f18367ded3a54ef80404bd08accc3af85aced618",
+      "category": "early-devin-fixed-loop",
+      "replacement": "scripts/devin_fleet_orchestrate.py",
+      "verifiedZeroCallers": true,
+      "reason": "Early fixed-7 fleet orchestrator superseded by devin_fleet_orchestrate.py (0 code/test/scheduled-task callers)."
+    },
+    {
+      "path": "scripts/devin_fleet_8_orchestrator.py",
+      "preimageBlobOid": "b2f6a326769ef26a5a035c733064c6c5c0898256",
+      "category": "early-devin-fixed-loop",
+      "replacement": "scripts/devin_fleet_orchestrate.py",
+      "verifiedZeroCallers": true,
+      "reason": "Early fixed-8 fleet orchestrator superseded by devin_fleet_orchestrate.py (0 code/test/scheduled-task callers)."
+    }
+  ],
+  "localUntrackedCleanups": [
+    {
+      "path": "scripts/apikit/providers/__pycache__/groq.cpython-311.pyc",
+      "category": "retired-provider-pyc",
+      "reason": "Orphan bytecode cache for retired Groq provider with no active .py source."
+    },
+    {
+      "path": "scripts/devin_offload_cli.py.bak-dauto-20261129",
+      "category": "backup-residue",
+      "reason": "Obsolete .bak snapshot in scripts/ archived to handoff backup."
+    },
+    {
+      "path": "scripts/grok_agy_hook.py.bak-orch-complete-20261129",
+      "category": "backup-residue",
+      "reason": "Obsolete .bak snapshot in scripts/ archived to handoff backup."
+    },
+    {
+      "path": "scripts/test_agy_fleet_mcp.py.bak-orchfix-20261128",
+      "category": "backup-residue",
+      "reason": "Obsolete .bak snapshot in scripts/ archived to handoff backup."
+    },
+    {
+      "path": "scripts/test_grok_agy_hook.py.bak-orch-complete-20261129",
+      "category": "backup-residue",
+      "reason": "Obsolete .bak snapshot in scripts/ archived to handoff backup."
+    }
+  ]
+}

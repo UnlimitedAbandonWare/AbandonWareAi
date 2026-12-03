@@ -2,7 +2,7 @@
 > 기준일시: 2026-11-11 pt0u / 2026-11-16 관제 원칙
 
 ## 1. 상위 총괄 관제자 (Master Conductor / Supervisor) 원칙
-- Codex Desktop 및 상위 관제 에이전트는 단순 메시지 중계자가 아니며, 하위 에이전트(Devin 실무, SOL 6.1 검수, 로컬 하네스)를 지속적으로 추적하고 조율하는 **총괄 관제자**이다.
+- Codex Desktop 및 상위 관제 에이전트는 단순 메시지 중계자가 아니며, 하위 에이전트(Devin 실무, SOL 6.2 검수, 로컬 하네스)를 지속적으로 추적하고 조율하는 **총괄 관제자**이다.
 - 작업을 하위 에이전트에 던져두고 유휴 대기(Idle Fire-and-Forget)하는 행위를 엄격히 금지한다.
 
 ## 2. UAW 5단계 관제 라이프사이클 (5-Stage Coordination Lifecycle)
@@ -13,10 +13,10 @@
    - 하위 에이전트(Devin 또는 하위 레인)에 전달할 범위와 브리프 생성 및 디스패치 (`devin_dispatch.ps1` 또는 `auto_route.cmd`).
 3. **[Tight Supervision]**:
    - 하위 실행기의 상태(DISPATCH -> RUNNING -> REVIEW -> DONE)를 주기적으로 관제.
-   - 타임아웃, 프로세스 멈춤, 반복 루프 감지 시 선제적 개입.
+   - 관찰창이 끝나면 같은 실행 ID와 체크포인트를 확인한다. 프로세스 정체나 반복 루프에는 다음 검사를 정해 개입한다. 부모의 완료 조건과 명시된 사용자 예산을 적용한다.
 4. **[Circuit Breaker & Fallback]**:
    - 권한 거부(401/403) 또는 속도 제한(429) 시 `BLOCKED_AUTH`로 즉시 차단 및 알림.
-   - Devin이 쉘 환경 지원 부족(`ESCALATE: needs-shell`)을 호소하거나 정체될 경우 상위 Codex(SOL 6.1) 후속 작업으로 자동 전환.
+   - Devin이 쉘 환경 지원 부족(`ESCALATE: needs-shell`)을 호소하거나 정체될 경우 상위 Codex(`gpt-6.2-sol`, `ultra`) 후속 작업으로 자동 전환.
 5. **[Unified Verdict & Delivery]**:
    - 하위 에이전트가 반환한 증거(로그, 해시, 반환 코드)를 대조.
    - PASS / PARTIAL / BLOCKED / NOT_RUN 최종 판정 후 사용자에게 명확한 결론 보고.
@@ -62,7 +62,7 @@ Antigravity는 첫 `PreInvocation`의 짧은 `--platform agy --session ... --exe
 후보 파일만 있거나 검증한 소스가 달라졌으면 후속 실행으로 돌아간다.
 
 실행 훅은 바인딩된 작업만 확인한다. 완료한 작업 또는 명시적으로 일시정지·취소한 작업은
-종료할 수 있다. 실행 가능한 일이 남으면 새 진행 상태에서 최대 네 번 이어서 실행한다.
+종료할 수 있다. 실행 가능한 일이 남으면 새 진행 상태에서 이어서 실행하며 `task_completion_gate.py`의 `MAX_CONTINUATIONS`를 따른다. [HISTORICAL] 최대 네 번.
 진척이 없거나 한도를 소진하면 남은 항목과 정확한 다음 조치를 체크포인트에 보존한다.
 훅 실행과 별개로 `checkpoint_doctor.py --check-complete`와 독립 SOL 검증을 통과해야
 완료로 판정한다. Codex의 프로젝트 훅은 앱의 훅 신뢰 검토가 적용된다.
@@ -138,4 +138,4 @@ Sol의 기본 네이티브 자동 압축값은 262,000토큰이다. 관리형 De
   4. `scripts/agy_codex_sol.py`는 기본 타임아웃 `600s`와 `exec-resume`(`threadId` 추출)로 SOL 6.2 #1(총괄/통합)·SOL 6.2 #2(독립 검증) 스레드를 중단 없이 이어간다.
 
 ## 6. 2026-11-29 현행 정합화 (T1 append)
-- 본 문서 §1~§2의 `SOL 6.1` 및 §3 "최대 네 번"(`MAX_CONTINUATIONS=4`) 표기는 역사적 원문 보존용이며, 현행 규칙은 `SOL 6.2`(`gpt-6.2-sol` `ultra`, `exec-resume` 시 `-c sandbox_mode="..."` 명시 전파)와 `MAX_CONTINUATIONS=16` 및 세션 단위 비무장 활성 플릿 `Stop` 연속성(`task_completion_gate.py`), 그리고 `reviewReceiptGaps`/SOL 영수증/수리(`repairs`) 게이트를 통과해야만 `FINALIZED`를 기록하는 `finalize_progress_manifest`를 적용한다.
+- §3의 [HISTORICAL] "최대 네 번"(`MAX_CONTINUATIONS=4`)은 이전 규칙이다. 현행 규칙은 `SOL 6.2`(`gpt-6.2-sol` `ultra`, `exec-resume` 시 `-c sandbox_mode="..."` 명시 전파)와 `MAX_CONTINUATIONS=16` 및 세션 단위 비무장 활성 플릿 `Stop` 연속성(`task_completion_gate.py`), 그리고 `reviewReceiptGaps`/SOL 영수증/수리(`repairs`) 게이트를 통과해야만 `FINALIZED`를 기록하는 `finalize_progress_manifest`를 적용한다.

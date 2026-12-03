@@ -18,6 +18,11 @@ for %%G in (%*) do (
   if /i "%%~G"=="-OpenBrowser:$false" set "RAG_UNSUPPORTED_BROWSER_BOOLEAN=1"
   if /i "%%~G"=="-Wear" set "RAG_MODE=-MetaDisplay -Preload"
   if /i "%%~G"=="-CheckOnly" set "RAG_CHECK_ONLY=1"
+  if /i "%%~G"=="-Headless" set "AWX_HEADLESS=1"
+  if /i "%%~G"=="-Headless:$true" set "AWX_HEADLESS=1"
+  if /i "%%~G"=="-Headless:true" set "AWX_HEADLESS=1"
+  if /i "%%~G"=="-Headless:$false" set "AWX_HEADLESS=0"
+  if /i "%%~G"=="-Headless:false" set "AWX_HEADLESS=0"
 )
 rem Detect agent/CI/headless sessions to prevent an indefinite pause and tag the caller.
 set "AWX_AGENT_OR_CI="

@@ -7,9 +7,13 @@
 
 ## 루프 실행 절차
 여러 단계·수정·"해결해 줘"·"계속"·"몇 시간" 요청은 auto_route 한 번이 아니라 **루프**로 돌린다:
-1. 목표·대상·Acceptance(번호 목록)를 UTF-8 파일 `C:\Users\nninn\grokbot-tools\codex-loop\inbox\<yyyyMMdd-HHmmss>.md`로 저장(파일 쓰기 도구 사용).
+<!-- [HISTORICAL] 고정 180분 및 SOL 6.1 예시는 원문 앵커다. 현행 시작 명령은 아래 참조.
 2. `C:\Users\nninn\grokbot-tools\codex-loop\codex_loop.cmd start --goal-file <파일> --budget-min 180 --tag <짧은이름>` (읽기 전용이면 `--sandbox read-only`). 출력의 `loopId`, `supervisorPid`를 채팅에 적는다.
 3. 감독기가 SOL 6.1 ultra 레인(codex_dispatch.ps1, -Profile cli, workspace-write)을 턴마다 새로 띄우고, 각 턴 결과의 `LOOP_STATE: DONE|CONTINUE|BLOCKED`를 읽어 DONE/예산/최대 턴까지 이어 간다. 턴 사이 기억은 `var\codex-loop\<loopId>\PROGRESS.md`.
+-->
+1. 목표·대상·Acceptance(번호 목록)를 UTF-8 파일 `C:\Users\nninn\grokbot-tools\codex-loop\inbox\<yyyyMMdd-HHmmss>.md`로 저장(파일 쓰기 도구 사용).
+2. 아래 현행 `start` 명령으로 시작하고 `loopId`, `supervisorPid`를 기록한다.
+3. SOL 6.2 (`gpt-6.2-sol`, `ultra`) 레인은 `LOOP_STATE: DONE|CONTINUE|BLOCKED`와 필수 인수 증거를 확인한다. 턴 사이 기록은 `var\codex-loop\<loopId>\PROGRESS.md`에 둔다.
 4. 진행 확인: `codex_loop.cmd status <loopId>` (heartbeat.json·STATUS.md). 멈춤: `codex_loop.cmd stop <loopId>`(kill 없음). 감독기가 죽었으면 `codex_loop.cmd resume <loopId>`.
 5. Desktop 턴을 끝내야 하면 이 대화에 heartbeat 예약(30분 간격, 루프 끝나면 삭제)을 걸어 `status`를 읽고 DONE/BLOCKED일 때만 알린다. 같은 목표로 루프를 두 개 띄우지 않는다.
 
@@ -24,7 +28,7 @@
 
 ## 현재 시작 명령과 진척 판정 (2026-11-29)
 
-이 절이 위 실행 절차의 모델과 시작 명령을 갱신한다. `codex_loop.cmd start --goal-file <파일> --done-cmd "<인수 검사>" --tag <짧은이름>`으로 시작한다. 모델·동시 한도는 현재 디스패처 설정에서 확인하고 시간 예산은 사용자 범위를 따른다.
+이 절이 위 실행 절차의 모델과 시작 명령을 갱신한다. `codex_loop.cmd start --goal-file <파일> --done-cmd "<인수 검사>" --tag <짧은이름>`으로 시작한다. 모델·동시 한도는 현재 디스패처 설정에서 확인한다. `--budget-min`은 사용자 요청에 명시 상한이 있을 때만 지정한다. 기본은 `0`이며 완료 조건을 따른다. 읽기 전용이면 `--sandbox read-only`를 전달한다.
 
 단일 인수 환경의 연속성 계약이 있으면 `--progress-task <taskId>`를 사용한다. 감독기는 목표·제약·필수 영수증을 현재 worktree의 `state.md`에 연결하고 최근 근거와 사용한 검사를 기존 `state.json`에 저장한다. 근거가 두 번 연속 그대로면 다른 가설·최소 재현·독립 검토로 전환한다. 새 관측을 얻거나 실행할 가치가 있는 검사가 있으면 같은 ID에서 계속할 수 있다.
 

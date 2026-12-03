@@ -194,6 +194,28 @@ test('fallback summary labels provider counts without converting zero or absence
   assert.doesNotMatch(text, /Brave · 검색 완료 · 제공자 반환 미관측/);
 });
 
+test('Responses search keeps completed actions and provider-reported requests distinct on reload', () => {
+  const search = {
+    provider: 'openai', receiptKind: 'responses_web_search', httpStatus: 200, outcome: 'OK',
+    clientAttemptObserved: true, providerReceiptObserved: true, nativeSearchCompleted: true,
+    nativeSearchCalls: 1, nativeInputTokens: 100, nativeOutputTokens: 32, returnedCount: 1
+  };
+  for (const [receipt, expected] of [
+    [{ ...search, nativeSearchRequests: 0 }, /공급자 보고 검색 요청 0회/],
+    [{ ...search, nativeSearchRequests: 2 }, /공급자 보고 검색 요청 2회/],
+    [search, /공급자 보고 검색 요청 미관측/]
+  ]) {
+    const summary = { executionTrace: { facts: {}, searches: [receipt] } };
+    const live = renderLive(summary);
+    const restored = renderRestored(summary);
+    for (const text of [live, restored]) {
+      assert.match(text, /완료 검색 1회/);
+      assert.match(text, expected);
+      assert.match(text, /입력 100토큰/);
+    }
+  }
+});
+
 test('summary badges distinguish retrieved-unverified evidence from a complete verified answer', () => {
   const incomplete = renderRestored(receiptFixture());
   assert.match(incomplete, /검색 자료 확보 · 답변 검증 미완료/);

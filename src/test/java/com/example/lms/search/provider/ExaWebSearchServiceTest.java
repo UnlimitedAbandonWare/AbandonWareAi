@@ -147,6 +147,65 @@ class ExaWebSearchServiceTest {
     }
 
     @Test
+    void a07LocalBudgetRefusalSkipsWithoutEscalationOrRetry() throws Exception {
+        try (var fixture = new Fixture()) {
+            var unfunded = fixture.service(0, true);
+            var refused = unfunded.search("unfunded semantic search", 2, true, 2_000);
+            assertEquals("LOCAL_BUDGET_EXHAUSTED", refused.outcome());
+            assertFalse(refused.attempted());
+            assertEquals(0, refused.httpStatus());
+            assertTrue(refused.snippets().isEmpty());
+            assertFalse(unfunded.canStartLiteSearch("unfunded lite search"));
+            assertEquals(0, fixture.calls.get());
+
+            var service = fixture.service(4, true);
+            assertTrue(service.search("last free lite search", 1, false, 2_000).attempted());
+            assertEquals("lite", MAPPER.readTree(fixture.body.get()).path("type").asText());
+            assertEquals(1, fixture.calls.get());
+            var semantic = service.search("semantic escalation probe", 2, true, 2_000);
+            assertEquals("LOCAL_BUDGET_EXHAUSTED", semantic.outcome());
+            assertFalse(semantic.attempted());
+            assertEquals(0, semantic.httpStatus());
+            var lite = service.search("lite retry probe", 2, false, 2_000);
+            assertEquals("LOCAL_BUDGET_EXHAUSTED", lite.outcome());
+            assertFalse(lite.attempted());
+            assertEquals(1, fixture.calls.get());
+        }
+    }
+
+    @Test
+    void a07ClientAndRateFailuresFailSoftOnceWithoutRetryOrLaneBleed() throws Exception {
+        for (int status : new int[] {401, 403, 429}) {
+            try (var fixture = new Fixture(); var healthy = new Fixture()) {
+                fixture.status.set(status);
+                var service = fixture.service(10_000, true);
+                String expectedOutcome = status == 429 ? "RATE_LIMIT" : "AUTH_OR_CONFIG";
+                var first = service.search("failure probe " + status, 1, false, 2_000);
+                assertTrue(first.attempted());
+                assertEquals(status, first.httpStatus());
+                assertEquals(expectedOutcome, first.outcome());
+                assertNotEquals("LOCAL_BUDGET_EXHAUSTED", first.outcome());
+                assertTrue(first.snippets().isEmpty());
+                assertEquals(1, fixture.calls.get());
+
+                var suppressed = service.search("automatic retry probe " + status, 1, false, 2_000);
+                assertFalse(suppressed.attempted());
+                assertEquals(0, suppressed.httpStatus());
+                assertEquals(expectedOutcome, suppressed.outcome());
+                assertNotEquals("LOCAL_BUDGET_EXHAUSTED", suppressed.outcome());
+                assertEquals(1, fixture.calls.get());
+
+                var unaffected = healthy.service(10_000, true).search("healthy lane probe " + status, 1, false, 2_000);
+                assertTrue(unaffected.attempted());
+                assertEquals(200, unaffected.httpStatus());
+                assertEquals("NONE", unaffected.outcome());
+                assertEquals(1, healthy.calls.get());
+                assertEquals(1, fixture.calls.get());
+            }
+        }
+    }
+
+    @Test
     void disablesAbsentKeyAndValidatesManagedCatalog() throws Exception {
         try (var fixture = new Fixture()) {
             var service = fixture.service(10_000, false);

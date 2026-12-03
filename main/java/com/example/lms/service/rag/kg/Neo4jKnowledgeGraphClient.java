@@ -162,13 +162,27 @@ public class Neo4jKnowledgeGraphClient {
 
     public List<GraphHit> lookupSeededSources(com.example.lms.service.rag.graph.GeneralGraphScope scope,
             String query, List<SeedSource> seeds, SeededGraphProperties settings, long remainingMillis) {
-        if (scope == null || !scope.memoryEnabled() || disabledReason() != null || settings == null) return List.of();
+        return lookupSeededSources(scope, query, seeds, settings, remainingMillis, hits -> {});
+    }
+
+    public List<GraphHit> lookupSeededSources(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            String query, List<SeedSource> seeds, SeededGraphProperties settings, long remainingMillis,
+            java.util.function.Consumer<List<GraphHit>> completedFirstHop) {
+        if (scope == null || !scope.memoryEnabled() || settings == null) {
+            TraceStore.put("retrieval.kg.seeded.status", "skipped_by_policy");
+            return List.of();
+        }
+        if (disabledReason() != null) {
+            TraceStore.put("retrieval.kg.seeded.status", "unavailable");
+            return List.of();
+        }
         TraceStore.put("retrieval.kg.seeded.status", "empty");
         if (remainingMillis <= 0) {
             TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted"); return List.of();
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(remainingMillis,Math.max(1,properties.getTimeoutMs())));
         var entities = new LinkedHashMap<String, Double>();
+        List<GraphHit> firstHop = List.of();
         try (Session session = openSession()) {
             var parameters = new LinkedHashMap<String,Object>();
             parameters.put("scopeKey", scope.indexNamespace());
@@ -202,22 +216,34 @@ public class Neo4jKnowledgeGraphClient {
             parameters.put("degree",settings.getMaxDegree()); parameters.put("paths",settings.getPathLimit());
             parameters.put("limit",settings.getResultLimit()); parameters.put("decay",settings.getHopDecay());
             parameters.put("maxHops",1);
-            List<GraphHit> hits = readHops(session, parameters, deadline);
-            if (settings.getMaxHops() == 2 && (hits.size() < settings.getMinOneHopResults()
+            firstHop = readHops(session, parameters, deadline);
+            List<GraphHit> hits = firstHop;
+            if (settings.getMaxHops() == 2 && (firstHop.size() < settings.getMinOneHopResults()
                     || (query != null && query.toLowerCase(Locale.ROOT).matches(".*(관계|연결|의존|사이|relationship|related|connect|between|depend).*")))) {
-                parameters.put("maxHops",2); hits = readHops(session, parameters, deadline);
+                if (!firstHop.isEmpty()) completedFirstHop.accept(List.copyOf(firstHop));
+                parameters.put("maxHops", 2);
+                var expanded = readHops(session, parameters, deadline);
+                if (!expanded.isEmpty()) hits = expanded;
+                TraceStore.put("retrieval.kg.seeded.twoHopStatus", expanded.isEmpty() ? "empty" : "success");
+            } else {
+                TraceStore.put("retrieval.kg.seeded.twoHopStatus", "skipped_by_policy");
             }
             TraceStore.put("retrieval.kg.seeded.status",hits.isEmpty()?"empty":"success");
             TraceStore.put("retrieval.kg.seeded.returnedCount",hits.size());
             return hits;
         } catch (CancellationException cancelled) { throw cancelled; }
         catch (java.util.concurrent.TimeoutException exhausted) {
-            TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted"); return List.of();
+            return preserveFirstHop(firstHop, "deadline_exhausted");
         } catch (Exception unavailable) {
-            TraceStore.put("retrieval.kg.seeded.status","unavailable");
             TraceStore.put("retrieval.kg.seeded.failureClass",failureClass(unavailable));
-            return List.of();
+            return preserveFirstHop(firstHop, "unavailable");
         }
+    }
+
+    private static List<GraphHit> preserveFirstHop(List<GraphHit> firstHop, String failure) {
+        TraceStore.put("retrieval.kg.seeded.status", firstHop.isEmpty() ? failure : "partial_" + failure);
+        TraceStore.put("retrieval.kg.seeded.returnedCount", firstHop.size());
+        return firstHop;
     }
 
     /** Explicit read transaction: no managed retries may extend this optional stage's deadline. */

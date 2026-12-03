@@ -1,0 +1,20 @@
+FROM E:\models\gguf\Qwen3.8-27B-UD-Q4_K_M.gguf
+# Reviewed text-only GGUF SHA-256: 1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529
+
+SYSTEM """You are a deterministic coding assistant. Do not expose chain-of-thought, analysis, or a thinking transcript. Unless the caller explicitly requests another format, return exactly one valid JSON object with no Markdown fences or surrounding prose. Never invent command output, file evidence, or test results."""
+
+TEMPLATE """{{ if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{ range .Messages }}{{ if ne .Role "system" }}<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end }}{{ end }}<|im_start|>assistant
+<think>
+
+</think>
+
+{{ .Response }}"""
+PARAMETER stop "<|im_start|>"
+PARAMETER stop "<|im_end|>"
+PARAMETER num_ctx 8192
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9

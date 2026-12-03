@@ -286,6 +286,17 @@ class ConflictRuleTests(TempRootTest):
         self.assertTrue(restart_docs["allowed"], restart_docs)
         self.assertIn("SOURCE_EDIT_LEASE_ACTIVE", [row["code"] for row in build_docs["blockers"]])
 
+        script_root = self.make_root()
+        write_source_lease(script_root, ["scripts/gptpro_pack_eval.py", "scripts/test_gptpro_pack_eval.py"], topic="script-topic", pid=0)
+        deploy_scripts = rlc.check_agent_conflicts(script_root, "deploy", {"caller": "agy", "kind": "agent"})
+        self.assertTrue(deploy_scripts["allowed"], deploy_scripts)
+
+        deploy_server_root = self.make_root()
+        write_source_lease(deploy_server_root, ["main/java/com/example/Service.java"], topic="java-topic", pid=0)
+        deploy_java = rlc.check_agent_conflicts(deploy_server_root, "deploy", {"caller": "agy", "kind": "agent"})
+        self.assertFalse(deploy_java["allowed"])
+        self.assertIn("SOURCE_EDIT_LEASE_ACTIVE", [row["code"] for row in deploy_java["blockers"]])
+
     def test_live_test_defers_ai_but_user_caller_retains_manual_precedence(self):
         root = self.make_root()
         write_json(root / rlc.LIVE_TEST_MARKER, {"untilKst": future_iso(30)})

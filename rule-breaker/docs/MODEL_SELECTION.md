@@ -1,25 +1,36 @@
-# Rule Breaker — model selection & GPU settings (re-measured 2026-11-10 08:49–08:51 KST, DESKTOP-M5NOV6K)
+# Rule Breaker — model selection and GPU settings
 
-2026-11-10 swap: qwen3-coder:30b 사용 중 PC 다운 이력 — 사용자 08:43 지시로 중립/Hermes 모델 교체. qwen3-coder:30b는 `ollama list`에 없음(제거됨). 아래 중립·폴백 수치는 당일 :11438(RTX 3090) 실측.
+## Active defaults
 
-## Decision
-| GPU | Branch | Model | Why |
+| Branch | GPU and endpoint | Configured model | Context and budget |
 |---|---|---|---|
-| RTX 3060 12GB (index 0, display attached) | POSITIVE explorer + local gatekeeper | **qwen3.5:9b** (installed, kept) | Fits with headroom: peak 7,863 MiB total incl. ~1.2 GB desktop at num_ctx 16384; 26.2 tok/s. runllmlocal lists Qwen3.5 9B as a 12 GB coding pick. Hermes-4-14B Q5_K_M needed 11,487 MiB peak at only 8k ctx and spilled to CPU (size_vram 9.9/10.67 GB, 20.9 tok/s) — too tight next to the monitor. |
-| RTX 3090 24GB (index 1) | NEUTRAL coder/arbiter + Hermes Agent main model | **hermes4:14b-q5-64k** (installed) | Load OK; 68.0 tok/s, 600-token coding output; peak 13,529 MiB @64k ctx (base variant 12,833 MiB @32k, 68.1 tok/s) — ~10 GB headroom under the 18,000 MiB budget. 64k default ctx covers Hermes Agent's ≥64k requirement; Rule Breaker still requests num_ctx 32768 per call. |
-| RTX 3090 fallback | NEUTRAL fallback | hermes4:14b-q5 (installed) | Same Hermes-4-14B Q5 weights, standard default ctx; measured today: load OK, 68.1 tok/s, peak 12,833 MiB @32k. gemma4:26b stays a manual reserve only — 125.7–128.4 tok/s but peak 18,293 MiB @32k exceeds the 18,000 MiB budget and it failed once to load at 08:02 with `unable to allocate CUDA_Host buffer` while host commit memory was low. |
-| — | NEGATIVE | gpt-6.2-sol, reasoning effort ultra, via `codex exec` (ChatGPT OAuth) | Live config `rb.config.json` negative model is gpt-6.2-sol. Earlier codex log recorded gpt-6.1-sol, provider openai, reasoning effort ultra, sandbox read-only. |
+| POSITIVE explorer and local gatekeeper | RTX 3060 12 GB, `127.0.0.1:11437` | `qwen3.5:9b` | `numCtx: 16384`, `vramBudgetMiB: 9500` |
+| NEGATIVE counterexample and risk review | ChatGPT OAuth via `codex exec` | `gpt-6.2-sol`, effort `ultra` | Groq is permanently retired (`neverUse: ["groq"]`) |
+| NEUTRAL integration, coding, and test review | RTX 3090 24 GB, `127.0.0.1:11438`, `GPU-4032bebe-fd12-b9cb-77fa-d4ac53a0e586` | `qwen3.6-27b-coding:q4_k_m` (fallback `hermes4:14b-q5`) | `numCtx: 16384` (max `32768`), `vramBudgetMiB: 18000` |
 
-Not chosen: gemma4:26b (peak 18,293 MiB > 18,000 MiB budget + CUDA_Host load-failure history), smtek/Qwen3.8-27B:IQ2_XXS (2-bit quant; too lossy for code — Qwen3.8-27B at Q4/Q5 needs ~18–21 GB and would be the next candidate to test), hermes3:8b (Llama-3.1-8B era, weak at code), qwen3-coder:30b (PC-down history — removed).
+Values come from [rb.config.json](../rb.config.json) and the [GPU launcher](../ops/start-ollama-gpu.ps1). The neutral request context defaults to 16,384 tokens and stays at or below 32,768 tokens. Installed tags in `E:\models` include `qwen3.6-27b-coding:q4_k_m`, `qwen3.8-27b-coding:ud-q4_k_m`, `hermes4:14b-q5`, and `qwen3.5:9b` (`hermes4:14b-q5-64k` is absent; `qwen3-coder:30b` is excluded due to historical PC-down events). Hermes Agent can share the neutral endpoint via `http://127.0.0.1:11438/v1`.
 
-## Hermes placement (VRAM math)
-hermes4:14b-q5-64k @64k ctx peaks 13.5 GB → ~10 GB free on the 3090. **Hermes Agent (the orchestrator software) runs on the neutral model** via the OpenAI-compatible endpoint http://127.0.0.1:11438/v1 (proposed context_length 65536 — see FOR_CORE.md in the devin-rb-18-neutral-swap handoff). No second resident model needed; the Hermes persona/self-improvement comes from Hermes Agent (skills + memory), the three branches come from Rule Breaker.
+## Verified 2026-12-02 RTX 3090 coding benchmark (`num_ctx=16384`)
 
-## Ollama instances (ops/start-ollama-gpu.ps1)
-- :11437 → RTX 3060 only (CUDA_VISIBLE_DEVICES=GPU-3d34…, OLLAMA_VULKAN=0), ctx 16384, NUM_PARALLEL 1, MAX_LOADED 1, KV q8_0, flash attn, GPU_OVERHEAD 1.5 GB, keep_alive 10m.
-- :11438 → RTX 3090 only (GPU-4032…), ctx 65536 default (Rule Breaker requests 32768), same flags, GPU_OVERHEAD 2 GB.
-- Ollama 0.32.13 also enumerates **Vulkan** devices that ignore CUDA_VISIBLE_DEVICES — without OLLAMA_VULKAN=0 the "3060" instance loaded onto the 3090.
-- Default :11434 (Ollama app, Hermes gateway uses hermes4:14b-q5) is untouched and still sees both GPUs → it can collide with :11438 on the 3090. Fix needs an Ollama app restart with CUDA_VISIBLE_DEVICES set (user decision).
+| Model | Test pass rate | First-try pass | JSON compliance | Reworks | Eval tok/s | Peak VRAM (3090) | Peak committed MB |
+|---|---|---|---|---|---|---|---|
+| `qwen3.6-27b-coding:q4_k_m` (default) | 100.0% (3/3) | 33.3% (1/3) | 100.0% | 4 | 40.9 | 16,525 MiB | 69,319 MB |
+| `qwen3.8-27b-coding:ud-q4_k_m` (`rtx3090-coding` profile) | 66.7% (2/3) | 33.3% (1/3) | 75.0% | 5 | 41.1 | 15,945 MiB | 74,826 MB |
+| `qwen3.5:9b` (lightweight / 3060 explorer) | 33.3% (1/3) | 0.0% (0/3) | 90.0% | 7 | 90.5 (3090) / 42.0 (3060) | 6,837 MiB (3090) / 8,159 MiB (3060) | 57,581 MB |
+| `hermes4:14b-q5` (preserved fallback) | 0.0% (0/3) | 0.0% (0/3) | 50.0% | 9 | 62.5 | 11,485 MiB | 65,048 MB |
 
-## Raw results
-See docs/bench-results.jsonl (bench-model.ps1: same TS coding prompt, temp 0.2, 600 tokens max, nvidia-smi peak sampling).
+Context scaling on `:11438` (`q8_0` KV cache, 0 MiB CPU spill across all stages):
+- `qwen3.6-27b-coding:q4_k_m` (`E:\models\gguf\Qwen3.6-27B-Q4_K_M.gguf`, 16,038 MiB): `16,221 MiB` @ 8,192 · `16,525 MiB` @ 16,384 · `17,147 MiB` @ 32,768 (`<= 18,000 MiB`).
+- `qwen3.8-27b-coding:ud-q4_k_m` (`E:\models\gguf\Qwen3.8-27B-UD-Q4_K_M.gguf`, 15,797 MiB): `15,639 MiB` @ 8,192 · `15,941 MiB` @ 16,384 · `16,565 MiB` @ 32,768 (`<= 18,000 MiB`).
+
+## Optional RTX 3090 coding profile
+
+Setting `RB_PROFILE=rtx3090-coding` loads [rtx3090-coding.profile.json](../profiles/rtx3090-coding.profile.json), switching the neutral model to `qwen3.8-27b-coding:ud-q4_k_m` (`numCtx: 8192`, `fallbackModel: "hermes4:14b-q5"`) with bounded context stages `[8192, 16384, 32768]`. Both 27B coding Modelfiles use text-only GGUF weights without `mmproj-BF16.gguf` (saving ~888 MiB VRAM) and `q8_0` KV cache. Before execution, `GpuSamplerService.precheckAdmission` enforces GPU VRAM, physical RAM, Windows commit headroom, and `:11434` competing-model checks. `OllamaProvider` serializes inference per GPU/endpoint and unloads any stale model via `keep_alive=0` before switching. Heretic weight-abliteration experiments remain strictly isolated per [HERETIC_EXPERIMENT_ISOLATION.md](HERETIC_EXPERIMENT_ISOLATION.md).
+
+## Ollama instances
+
+- `:11437` pins the RTX 3060 (`GPU-3d34d77c-1173-6bc7-a96d-c2d9b7c4e670`) with 16,384 server context, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_GPU_OVERHEAD=2923429888` (9,500 MiB operational cap), and `10m` keep-alive.
+- `:11438` pins the RTX 3090 (`GPU-4032bebe-fd12-b9cb-77fa-d4ac53a0e586`) with the same controls, `OLLAMA_GPU_OVERHEAD=6895435776` (18,000 MiB operational cap), and bounded `8192..32768` context (`numCtx: 16384` default in `rb.config.json`).
+- `OLLAMA_VULKAN=0` and `GGML_VK_VISIBLE_DEVICES=-1` keep Ollama from selecting a Vulkan GPU outside the CUDA pin. The default instance on `:11434` can still share the physical GPUs.
+
+See [bench-results.jsonl](bench-results.jsonl) for historical measurements and the [runbook](RUNBOOK.md#3-smoke--health) for benchmark parameters.

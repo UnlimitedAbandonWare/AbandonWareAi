@@ -3,10 +3,10 @@
 
 ## 1. 3대 에이전트 핵심 역할 분담
 1. **Devin (`swe-2-1-max` · legacy `swe-2-max`/`swe-2-flash-max` switchable preserved)**:
-   - **모델 및 과금 방어**: 무료 프로모션 기간(`2026-12-09 17:00 KST`까지) 기본 하위 모델은 `swe-2-1-max` (`reasoningEffort: "max"`), 최대 20기 동시 출격. Ultrafast(`*-lightning`)·유료 Cloud(`--cloud`)·유료 모델 자동 폴백은 차단하며, 만료 24시간 전 알림 및 만료 시 공식 정책 재확인(`swe21_policy.py`)을 거친다.
+   - **모델 및 과금 방어**: 무료 프로모션 기간(`2026-12-09 17:00 KST`까지) 기본 하위 모델은 `swe-2-1-max` (`reasoningEffort: "max"`). Ultrafast(`*-lightning`)·유료 Cloud(`--cloud`)·유료 모델 자동 폴백은 차단하며, 만료 24시간 전 알림 및 만료 시 공식 정책 재확인(`swe21_policy.py`)을 거친다.
    - **담당**: 대규모 소스 탐색·웹검색·디버깅·패치·테스트·보고서 작성, 외부 API 파이프라인 연동, 서버 운용 (Start-RAG, 18180, 18190, Caddy 프록시).
-   - **동시성**: 독립된 작업 및 파일 범위를 가진 작업자 최대 20기 병렬 배정(관리형 큐 자원 허용 시).
-   - **원칙**: 단위 실행당 RAM >= 4GB 확보, 파일 비겹침 원칙 준수, rate-limit 발생 시 쿨다운 준수 (no 429 retry).
+   - **동시성**: 풀 목표 `standingTargetDevin=20`. `configuredCeiling`은 `LIVE_STATE.md` §1의 디스패처 설정을 따르며 `admission`은 CPU·여유 RAM·공급자 쿨다운·비겹침 범위로 판단한다.
+   - **원칙**: `LIVE_STATE.md`의 신규 실행 RAM 기준과 파일 비겹침을 준수하고, rate-limit 발생 시 쿨다운을 따르고 429를 재시도하지 않는다.
 2. **로컬 하네스 (Local Test Harness)**:
    - **담당**: 단위 테스트 실행, 목(Mock) 서버 점검, `run-smoke.ps1`, 린트 및 로컬 규약 검증.
    - **원칙**: 최소 격리 환경에서 빠른 피드백 제공, 외부 유료 API 직접 호출 최소화.

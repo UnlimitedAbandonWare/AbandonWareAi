@@ -31,6 +31,38 @@ test('canary keywords, evidence provenance, abstention and observed model are se
   assert.equal(judge('C7',{},{answer:'안녕하세요',modelStatus:'요청 x / 응답 x'}).verdict,'FAIL');
   assert.equal(judge('C1',{},{answer:'응답 대기 시간이 초과되었습니다.',firstBodyMs:100,modelStatus:'요청 x'}).verdict,'FAIL');
 });
+test('STRICT plus S1 is an explicit negative case and requires the exact citation gate',()=>{
+  assert.deepEqual(parseArgs(['--only','C2-STRICT-S1']).only,['C2-STRICT-S1']);
+  assert.throws(()=>parseArgs(['--only','C2,C2-STRICT-S1']));
+  const q={expected:['은하수-7','2026-10-15'],evidence:['A_project_codename.md']};
+  const facts={'plan.minCitations':2,'rag.evidence.promotion.contextCitationMin':2,
+    'rag.evidence.promotion.citableLocatorCount':1,'rag.evidence.promotion.evidenceGatePassed':true,
+    'rag.evidence.promotion.citationGateMinPassed':false,'rag.evidence.promotion.disabledReason':'citation_gate_blocked',
+    'finalAnswer.publicEvidenceCount':0,'finalAnswer.releaseAllowed':false};
+  const blocked={answer:'응답 본문을 보류했습니다.',facts,observedModel:'gpt-6.2-sol',observedProvider:'chatgpt_oauth',modelMatched:true,
+    evidence:'',webSourceLinked:false,restoration:{matched:true}};
+  const check=value=>judge('C2-STRICT-S1',q,value).verdict;
+  assert.equal(check(blocked),'PASS');
+  assert.equal(judge('C2',q,blocked).verdict,'FAIL');
+  assert.equal(check({...blocked,facts:{...facts,'rag.evidence.promotion.contextCitationMin':1}}),'FAIL');
+  assert.equal(check({...blocked,facts:{...facts,'rag.evidence.promotion.evidenceGatePassed':false}}),'FAIL');
+  assert.equal(check({...blocked,answer:'은하수-7'}),'FAIL');
+  assert.equal(check({...blocked,evidence:'A_project_codename.md'}),'FAIL');
+  assert.equal(check({...blocked,restoration:{matched:false}}),'FAIL');
+  assert.equal(check({...blocked,observedProvider:'openai'}),'FAIL');
+});
+test('STRICT citation route sets the explicit body and S1 header within the same send budget',async()=>{
+  const wire=[];
+  const route={request:()=>({url:()=> 'http://127.0.0.1/api/chat/stream',method:()=> 'POST',
+    headers:()=>({'content-type':'application/json'}),postDataJSON:()=>({executionMode:'AUTO'})}),
+  continue:async change=>wire.push(change)};
+  const budget=new SendBudget(1);
+  await guardGenerationRoute(route,budget,[],undefined,endpoint=>wire.push(endpoint));
+  assert.deepEqual(JSON.parse(wire[0].postData),{executionMode:'AUTO',mode:'STRICT'});
+  assert.equal(wire[0].headers['x-jammini-mode'],'S1');
+  assert.equal(wire[1],'/api/chat/stream');
+  assert.equal(budget.used,1);
+});
 test('api-model requests fail on silent local fallback or unexplained substitution',()=>{
   const slide=judge('C7',{},{answer:'ok',observedModel:'gemma4:12b',requestedModel:'llmrouter.api3',requestedProvider:'groq',observedProvider:'Ollama',modelMatched:false});
   assert.equal(slide.verdict,'FAIL');assert(slide.reasons.includes('silent_local_fallback'));
@@ -72,7 +104,7 @@ test('complete final trace reports promotion gates, HTTP receipts and usage with
     'finalAnswer.releaseReason':'claim_source_binding_unresolved','finalAnswer.releaseStatus':'withheld',
     'finalAnswer.releaseAllowed':false,'factVerifier.terminalReason':'source unavailable: private text',
     'prompt.memory.compressor.inputLen':2900,'prompt.memory.compressor.outputLen':850,
-    inputTokens:123,outputTokens:'invalid',rawQuery:'private text'},
+    'chat.llm.oauth.expansion':1,inputTokens:123,outputTokens:'invalid',rawQuery:'private text'},
     searches:[{httpStatus:200,clientAttemptObserved:true,providerReceiptObserved:true,query:'private text'},
       {httpStatus:429,clientAttemptObserved:true,providerReceiptObserved:true},
       {httpStatus:503},{httpStatus:200,clientAttemptObserved:true,providerReceiptObserved:true,cacheHit:true},
@@ -89,7 +121,7 @@ test('complete final trace reports promotion gates, HTTP receipts and usage with
       'rag.evidence.promotion.disabledReason':'evidence_gate_blocked','executionMode.httpAttempts':3,
       'finalAnswer.releaseReason':'claim_source_binding_unresolved','finalAnswer.releaseStatus':'withheld',
       'finalAnswer.releaseAllowed':false,'prompt.memory.compressor.inputLen':2900,'prompt.memory.compressor.outputLen':850,
-      inputTokens:123},searchHttpReceiptCount:2,searchHttpErrorReceiptCount:1});
+      'chat.llm.oauth.expansion':1,inputTokens:123},searchHttpReceiptCount:2,searchHttpErrorReceiptCount:1});
 });
 
 test('final trace preserves numeric phase timings and exact claim evidence counts',()=>{
@@ -127,12 +159,26 @@ test('final trace preserves numeric phase timings and exact claim evidence count
 test('R2 owned trace requires actual observed identity in the same turn',async()=>{
   const {ownedTrace}=require('./chat_rag_golden_browser');
   const metadata={sessionId:91,traceTurnId:93,observedModel:'cloud-model',observedProvider:'cloud',routeId:'hash:123456789012',fallbackCount:0};
+  const facts={observedModel:metadata.observedModel,observedProvider:metadata.observedProvider,
+    routeId:metadata.routeId,fallbackCount:0,'prompt.ragCount':1};
+  metadata.answerTrace={facts:{'prompt.ragCount':1}};
+  const current={role:'assistant',turnId:92,executionTrace:{facts},evidence:[{title:'fixture'}]};
+  let messages=[current];
   const context={request:{get:async url=>{
-    assert.match(url,/sessions\/91\/traces\/turn_(93|94)\/html\?format=json$/);
-    return {ok:()=>true,status:()=>200,json:async()=>({traceTurnId:93,diagnostics:{...metadata}})};
+    const route=new URL(url);
+    const value=route.pathname==='/api/chat/sessions'?[{id:91,lastTraceTurnId:93}]:
+      route.pathname==='/api/chat/sessions/91'&&route.search==='?restoreProbe=true'?{id:91,messages}:null;
+    return {ok:()=>Boolean(value),status:()=>value?200:404,json:async()=>value};
   }}};
   assert.equal((await ownedTrace(context,'http://127.0.0.1:18180',metadata)).matched,true);
   assert.equal((await ownedTrace(context,'http://127.0.0.1:18180',{...metadata,traceTurnId:94})).matched,false);
+  assert.equal((await ownedTrace(context,'http://127.0.0.1:18180',{...metadata,observedModel:'other'})).matched,false);
+  assert.equal((await ownedTrace(context,'http://127.0.0.1:18180',{
+    ...metadata,answerTrace:{facts:{'prompt.ragCount':2}}})).matched,false);
+  messages=[{...current,turnId:85},current];
+  assert.equal((await ownedTrace(context,'http://127.0.0.1:18180',metadata)).matched,false);
+  assert.equal((await ownedTrace(context,'http://127.0.0.1:18180',metadata,{
+    sessionId:91,assistantTurnIds:[85]})).assistantTurnId,92);
 });
 test('R1 SSE compact final records claimed model without promoting it',()=>{
   const stats={};
@@ -190,6 +236,7 @@ async function chatFixture(includeObserved, check, localAlternative=true, opts={
   if(!localAlternative)catalog.splice(1,1);
   catalog.push(...(opts.additionalModels||[]));
   const sentModels=[];
+  let uploadRequests=0;
   let catalogGets=0;
   const html=`<!doctype html><meta charset="utf-8"><select id="modelSelect">
     ${catalog.map(model=>'<option value="'+model.id+'">'+model.id+'</option>').join('')}</select>
@@ -205,6 +252,18 @@ async function chatFixture(includeObserved, check, localAlternative=true, opts={
       const select=document.querySelector('#modelSelect');
       select.addEventListener('change',()=>document.querySelector('#modelStatus').textContent='요청 '+select.value+' / 적용 unknown');
       document.querySelector('#newChatBtn').onclick=()=>document.querySelector('#messages').replaceChildren();
+      document.querySelector('#attachInput').onchange=async event=>{
+        const form=new FormData();
+        const files=[...event.target.files];
+        for(const file of files)form.append('files',file);
+        const response=await fetch('/api/chat/attachments',{method:'POST',body:form});
+        for(const file of files){
+          const chip=document.createElement('span');
+          chip.className=response.ok?'attach-chip':'attach-chip error';
+          chip.textContent=file.name;
+          document.querySelector('#attachList').append(chip);
+        }
+      };
       document.querySelector('#sendBtn').onclick=async()=>{
         const answer=document.createElement('div');
         answer.dataset.messageRole='assistant';answer.dataset.state='pending';
@@ -245,9 +304,21 @@ async function chatFixture(includeObserved, check, localAlternative=true, opts={
       };
     </script>`;
   const server=http.createServer((req,res)=>{
-    if(req.url==='/api/chat/sessions/91/traces/turn_93/html?format=json'){
+    if(req.method==='POST'&&req.url==='/api/chat/attachments'){
+      uploadRequests++;
+      req.resume();
+      req.on('end',()=>{
+        res.writeHead(opts.uploadStatus||200,{'content-type':'application/json'});
+        res.end('[]');
+      });
+      return;
+    }
+    if(req.url==='/api/chat/sessions' || req.url==='/api/chat/sessions/91?restoreProbe=true'){
+      const facts={observedModel:sentModels.at(-1),observedProvider:'ollama',routeId:'hash:123456789012',fallbackCount:0,
+        ...opts.executionTrace?.facts};
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({traceTurnId:93,diagnostics:{observedModel:'local-secondary',observedProvider:'ollama',routeId:'hash:123456789012',fallbackCount:0}}));return;
+      res.end(JSON.stringify(req.url==='/api/chat/sessions'?[{id:91,lastTraceTurnId:93}]:
+        {id:91,messages:[{role:'assistant',turnId:92,executionTrace:{facts}}]}));return;
     }
     if(req.url==='/api/chat/models'){catalogGets++;res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(catalog));return;}
     if(req.method==='POST'&&req.url==='/api/chat/stream'){
@@ -272,7 +343,8 @@ async function chatFixture(includeObserved, check, localAlternative=true, opts={
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
     const argv=['--base','http://127.0.0.1:'+server.address().port,
-      '--only',opts.only||'C7','--max-sends','1'];
+      '--only',opts.only||'C7','--max-sends',String(opts.maxSends||1),
+      '--repeat',String(opts.repeat||1)];
     if(opts.model!==null)argv.push('--model',opts.model||'local-primary');
     if(opts.forceLightPair)argv.push('--force-light-pair');
     const result=await run(parseArgs(argv),{
@@ -284,9 +356,41 @@ async function chatFixture(includeObserved, check, localAlternative=true, opts={
       },{policy:opts.policy||STUB_POLICY});
     result.surface='synthetic-fixture';result.realServerGenerationCalls=0;
     fs.writeFileSync(path.join(result.output,'result.json'),JSON.stringify(result,null,2));
-    await check(result,sentModels,catalogGets);
+    await check(result,sentModels,catalogGets,uploadRequests);
   } finally { await new Promise(resolve=>server.close(resolve)); }
 }
+test('attachment authorization failure stops the suite before generation or another upload',async()=>{
+  await chatFixture(true,(result,sentModels,catalogGets,uploadRequests)=>{
+    assert.equal(uploadRequests,1);
+    assert.deepEqual(sentModels,[]);
+    assert.equal(result.sends,0);
+    assert.equal(result.results.length,1);
+    assert.equal(result.results[0].verdict,'FAIL');
+    assert.deepEqual(result.results[0].reasons,['attachment_upload_http_403']);
+  },true,{only:'C2,C3',uploadStatus:403});
+});
+
+test('later attachment rejection stops all rounds without recounting an earlier generation',async t=>{
+  for(const status of [401,403,429]) {
+    await t.test(String(status),async()=>{
+      const records=[];
+      const policy={invoke(root,args){
+        if(args[0]==='record')records.push(args);
+        return STUB_POLICY.invoke(root,args);
+      }};
+      await chatFixture(true,(result,sentModels,catalogGets,uploadRequests)=>{
+        assert.equal(uploadRequests,1);
+        assert.equal(sentModels.length,1);
+        assert.equal(result.sends,1);
+        assert.equal(result.results.length,2);
+        assert.deepEqual(result.results[1].reasons,['attachment_upload_http_'+status]);
+        assert.equal(records.length,1);
+        assert.equal(result.results[1].network.filter(row=>row.endpoint==='/api/chat/stream').length,0);
+      },true,{only:'C1,C2,C3',uploadStatus:status,repeat:2,maxSends:3,policy});
+    });
+  }
+});
+
 test('C6 can pair web request controls across automatic and legacy browser layouts',async()=>{
   await chatFixture(true,async result=>{
     const sent=result.results[0].network.find(row=>row.phase==='request');

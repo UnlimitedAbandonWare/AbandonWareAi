@@ -51,7 +51,7 @@ def _compact_receipt(payload: dict[str, Any], cap: int = MAX_BRIDGE_BYTES) -> di
 def agy_status(root: Path = REPO_ROOT, *, store_dir: Path = DEFAULT_STORE) -> dict[str, Any]:
     snaps = router.default_health_snapshots(root)
     active = guard.list_commander_runs(store_dir=store_dir, active_only=True)
-    return {
+    out = {
         "ok": True,
         "commander": "antigravity",
         "antigravityChildSpawnBlocked": True,
@@ -60,6 +60,10 @@ def agy_status(root: Path = REPO_ROOT, *, store_dir: Path = DEFAULT_STORE) -> di
         "sol": snaps["sol"].to_dict(),
         "activeCommanderRuns": len(active),
     }
+    for extra in ("junie", "rule_breaker", "antigravity_cli"):
+        if extra in snaps:
+            out[extra] = snaps[extra].to_dict()
+    return out
 
 
 def agy_route(

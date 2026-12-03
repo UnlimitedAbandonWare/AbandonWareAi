@@ -1,6 +1,7 @@
 package com.example.lms.service;
 
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.rag.content.Content;
 import lombok.RequiredArgsConstructor;
@@ -57,16 +58,25 @@ public class ChatService {
     }
 
     public ChatResult continueChat(ChatRequestDto req) {
+        noteCitationIntent(req);
         return workflow.continueChat(req);
     }
 
     public ChatResult continueChat(ChatRequestDto req, Function<String, List<String>> externalCtxProvider) {
+        noteCitationIntent(req);
         return workflow.continueChat(req, failSoftContextProvider(externalCtxProvider));
     }
 
     /** Internal owner-checked context path deliberately bypasses the response cache. */
     public ChatResult continueChat(ChatRequestDto req, Function<String,List<String>> externalCtxProvider,ChatConversationContext context) {
+        noteCitationIntent(req);
         return workflow.continueChat(req,failSoftContextProvider(externalCtxProvider),context);
+    }
+
+    private static void noteCitationIntent(ChatRequestDto req) {
+        if (req != null && "STRICT".equalsIgnoreCase(req.getMode())) {
+            ChatRunExecutionContext.requireStrictCitations();
+        }
     }
 
     /**

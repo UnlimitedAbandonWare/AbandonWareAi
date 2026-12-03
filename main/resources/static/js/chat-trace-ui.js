@@ -186,8 +186,24 @@
 
   function mergeAnswerObservations(summary, fields) {
     const receipt = fields?.executionTrace;
+    const facts = receipt?.facts;
+    for (const key of ["requestedModel", "observedModel"]) {
+      const model = facts?.[key] ?? fields?.[key];
+      if (typeof model === "string" && /^[A-Za-z0-9][A-Za-z0-9._/:@+\-]{0,199}$/.test(model)
+        && !/^(sk-|AIza|eyJ)/.test(model)) summary[key] = model;
+    }
+    const authOnly = facts?.["chat.llm.authOnly"] ?? fields?.["chat.llm.authOnly"];
+    if (typeof authOnly === "boolean") summary["chat.llm.authOnly"] = authOnly;
+    const fallbackCount = observedCount(facts?.fallbackCount ?? fields?.fallbackCount);
+    if (fallbackCount !== null) summary.fallbackCount = fallbackCount;
+    for (const key of ["fallbackReason", "embed.apiLane.servingProvider", "embed.apiLane.fallbackReason",
+      "rerank.chain.backend", "rerank.api.disabledReason"]) {
+      const value = facts?.[key] ?? (key === "fallbackReason" ? fields?.[key] : undefined);
+      if (typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(value)
+        && !/^(sk-|AIza|eyJ)/.test(value)) summary[key] = value;
+    }
     for (const key of ["prompt.citableEvidenceCount", "finalAnswer.publicEvidenceCount"]) {
-      const count = observedCount(receipt?.facts?.[key] ?? fields?.[key]);
+      const count = observedCount(facts?.[key] ?? fields?.[key]);
       if (count !== null) summary[key] = String(count);
     }
     if (Array.isArray(receipt?.stages)) {
@@ -342,9 +358,6 @@
       if (Object.prototype.hasOwnProperty.call(fields || {}, key))
         summary[key] = typeof fields[key] === "boolean" ? fields[key] : null;
     }
-    const model = facts?.observedModel ?? fields?.observedModel;
-    if (typeof model === "string" && /^[A-Za-z0-9][A-Za-z0-9._/:+\-]{0,199}$/.test(model)
-      && !/^(sk-|AIza|eyJ)/.test(model)) summary.observedModel = model;
     const mode = facts?.['orch.mode'] ?? fields?.['orch.mode'];
     if (["NORMAL", "STRIKE", "BYPASS", "COMPRESSION"].includes(mode))
       summary['orch.mode'] = mode;
@@ -352,11 +365,18 @@
     if (typeof provider === "string" &&
         /^[A-Za-z0-9_.:-]{1,80}$/.test(provider) &&
         !/^(sk-|AIza|eyJ)/.test(provider)) summary.observedProvider = provider;
-    const searchProviders = fields?.searchProviders ?? fields?.executionTrace?.searches;
+    const receiptSearches = fields?.executionTrace?.searches;
+    const searchProviders = Array.isArray(fields?.searchProviders) ? fields.searchProviders : receiptSearches;
     if (Array.isArray(searchProviders)) {
       const rows = searchProviders.slice(0, 32);
-      for (const provider of ["brave", "naver"]) {
-        const observations = rows.filter(row => row?.provider === provider);
+      const receiptRows = searchProviders !== receiptSearches && Array.isArray(receiptSearches)
+        ? receiptSearches.slice(0, 32) : [];
+      for (const provider of ["brave", "naver", "exa"]) {
+        let observations = rows.filter(row => row?.provider === provider);
+        if (provider === "exa" && !observations.length) {
+          observations = receiptRows.filter(row => row?.provider === provider);
+          if (!observations.length) continue;
+        }
         const attempts = observations.filter(row => row.clientAttemptObserved === true && row.cacheHit !== true);
         const attemptIds = new Set(attempts.map(row => row.providerAttemptId)
           .filter(id => typeof id === "string" && /^hash:[a-f0-9]{12}$/.test(id)));
@@ -460,8 +480,10 @@
     const mode = summary['orch.mode'] ?? "미관측";
     // The aggregate search signal cannot identify either provider's outcome.
     state.overview.textContent = "이 답변 추적 · 모델: " + model +
+      (summary.requestedModel ? " · 요청 모델: " + summary.requestedModel : "") +
       " · 응답 제공자: " + provider + " · Brave: " + (summary.brave ?? "미관측") +
       " · Naver: " + (summary.naver ?? "미관측") +
+      (summary.exa ? " · Exa: " + summary.exa : "") +
       " · RAG 요청: " + (summary.ragRequested === false ? "OFF (SKIPPED)" : summary.ragRequested === true ? "ON" : "미관측") +
       " · RAG 실행: " + (summary.vectorRetrieval ?? "미관측") +
       (summary.retrievalFusion ? " · 검색 융합: " + summary.retrievalFusion : "") +
@@ -470,6 +492,14 @@
       " · 본문 인용 횟수: " + occurrences +
       (summary.guardPartialProse ? " · 가드: 본문 허용, 메모리 저장 제외" : "") +
       " · 컨트롤러 시작 → 첫 본문: " + firstBodyLabel + " · 제공자 TTFT: 미관측 · 모드: " + mode;
+    if (summary["chat.llm.authOnly"] === true) state.overview.textContent += " · OAuth 전용 생성";
+    for (const [key, label] of [
+      ["fallbackCount", "생성 대체 횟수"], ["fallbackReason", "생성 대체 사유"],
+      ["embed.apiLane.servingProvider", "임베딩 제공자"], ["embed.apiLane.fallbackReason", "임베딩 대체 사유"],
+      ["rerank.chain.backend", "리랭킹 백엔드"], ["rerank.api.disabledReason", "리랭킹 API 비활성 사유"]
+    ]) {
+      if (summary[key] != null) state.overview.textContent += " · " + label + ": " + summary[key];
+    }
     const stages = planStageLines(summary.planStages);
     if (stages.length) state.overview.textContent += " · " + stages.join(" / ");
     const codex = codexSearchLabel(summary);

@@ -6,6 +6,9 @@ const {spawnSync}=require('node:child_process');
 const {selectModel}=require('./browser_model_select');
 
 const ORDER = ['C1','C2','C5','C3','C4','C6','C7','C8','C9'];
+const STRICT_S1_CASE = 'C2-STRICT-S1';
+const RESTORED_CITATION_FACTS = ['plan.minCitations','rag.evidence.promotion.contextCitationMin',
+  'rag.evidence.promotion.disabledReason','finalAnswer.releaseAllowed','finalAnswer.publicEvidenceCount'];
 function loadChromium() {
   try {
     return require('playwright').chromium;
@@ -30,10 +33,14 @@ function parseArgs(args) {
       || url.username || url.password || url.pathname!=='/' || url.search || url.hash) throw Error('loopback_required');
   options.base=url.origin;
   if (typeof options.only==='string') options.only=options.only.split(',');
-  if (!options.only.length || new Set(options.only).size!==options.only.length || options.only.some(id=>!ORDER.includes(id))) throw Error('invalid_scenarios');
-  options.only=ORDER.filter(id=>options.only.includes(id));
+  const strictS1=options.only.length===1 && options.only[0]===STRICT_S1_CASE;
+  if (!strictS1) {
+    if (!options.only.length || new Set(options.only).size!==options.only.length || options.only.some(id=>!ORDER.includes(id))) throw Error('invalid_scenarios');
+    options.only=ORDER.filter(id=>options.only.includes(id));
+  }
   options.repeat=Number(options.repeat);options.maxSends=Number(options.maxSends);
   if(!['strict','auto'].includes(options.selectionMode))throw Error('invalid_selection_mode');
+  if(strictS1 && options.selectionMode!=='strict')throw Error('strict_s1_requires_strict_model');
   if (options.forceLightPair &&
       (options.selectionMode!=='strict' || options.only.length!==1 || options.only[0]!=='C6')) {
     throw Error('force_light_pair_requires_strict_c6');
@@ -59,13 +66,19 @@ function policyIdentity(value) {
   return typeof value==='string' && /^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,159}$/.test(value)
     && !/^(?:sk-|gsk_|ghp_|AIza|eyJ)/.test(value);
 }
-async function guardGenerationRoute(route, budget, blocked, admitted) {
+async function guardGenerationRoute(route, budget, blocked, admitted, strictCitationRouted) {
   const request=route.request(), endpoint=new URL(request.url()).pathname;
   if(request.method()==='POST' && /^\/api\/chat\/(?:stream|sync)$/.test(endpoint)) {
     try { budget.reserve(); }
     catch { blocked.push('MAX_SENDS_REACHED'); await route.abort('blockedbyclient'); return; }
+    admitted?.(request);
+    if(strictCitationRouted) {
+      await route.continue({headers:{...request.headers(),'x-jammini-mode':'S1'},
+        postData:JSON.stringify({...request.postDataJSON(),mode:'STRICT'})});
+      strictCitationRouted(endpoint);
+      return;
+    }
   }
-  if(request.method()==='POST' && /^\/api\/chat\/(?:stream|sync)$/.test(endpoint))admitted?.(request);
   await route.continue();
 }
 async function configureChatTurn(page, options, model, question, scenario) {
@@ -109,6 +122,22 @@ function isWithheldAnswer(id, releaseAllowed, releaseReason) {
 }
 function judge(id, question, observed) {
   const text=observed.answer||'', evidence=observed.evidence||'', reasons=[];
+  if(id===STRICT_S1_CASE) {
+    const facts=observed.facts||{};
+    if(facts['plan.minCitations']!==2 || facts['rag.evidence.promotion.contextCitationMin']!==2 ||
+        facts['rag.evidence.promotion.citableLocatorCount']!==1 ||
+        facts['rag.evidence.promotion.evidenceGatePassed']!==true ||
+        facts['rag.evidence.promotion.citationGateMinPassed']!==false ||
+        facts['rag.evidence.promotion.disabledReason']!=='citation_gate_blocked') reasons.push('strict_s1_citation_gate_unproven');
+    if(!text.trim() || (question.expected||[]).some(value=>text.includes(value)) ||
+        facts['finalAnswer.releaseAllowed']!==false || facts['finalAnswer.publicEvidenceCount']!==0 ||
+        evidence.length || observed.webSourceLinked) reasons.push('strict_s1_withholding_unproven');
+    if(observed.restoration?.matched!==true)reasons.push('strict_s1_owner_restore_mismatch');
+    if(!observed.observedModel || observed.modelMatched!==true || observed.observedProvider!=='chatgpt_oauth')
+      reasons.push('strict_s1_model_mismatch');
+    if(observed.errors || observed.streamError)reasons.push('strict_s1_transport_error');
+    return {verdict:reasons.length?'FAIL':'PASS',reasons};
+  }
   if(!text.trim() || /Assistant is preparing|응답 본문을 보류|evidence_needed|Information unavailable|응답 대기 시간이 초과|요청이 취소|LLM (?:호출|설정) 오류|찾을 수 없습니다|질문은 보류|모델 공급자|응답이 지연/i.test(text))reasons.push('answer_unavailable');
   for(const keyword of question.expected||[])if(!text.includes(keyword))reasons.push('missing_keyword:'+keyword);
   if(question.expectedAny && !question.expectedAny.some(k=>text.includes(k)))reasons.push('document_absence_not_acknowledged');
@@ -132,10 +161,11 @@ function summarizeAnswerTrace(trace) {
   const facts={};
   for (const key of ['prompt.webCount','prompt.ragCount','prompt.localDocsCount','prompt.citableEvidenceCount',
     'rag.evidence.promotion.citableLocatorCount','rag.evidence.promotion.promotedCount',
+    'plan.minCitations','rag.evidence.promotion.contextCitationMin',
     'finalAnswer.publicEvidenceCount','web.evidenceSupplier.priorEvidenceCount',
     'executionMode.queryCount','executionMode.httpAttempts','chat.llm.oauthTransports','chat.llm.oauthResponses',
     'chat.llm.oauth.draft','chat.llm.oauth.verification','chat.llm.oauth.query','chat.llm.oauth.repair',
-    'chat.llm.oauth.context','chat.llm.oauth.other',
+    'chat.llm.oauth.context','chat.llm.oauth.expansion','chat.llm.oauth.other',
     'rag.pipeline.preparation.latencyMs','rag.pipeline.generation.latencyMs',
     'rag.pipeline.post_generation.latencyMs','rag.pipeline.verification.latencyMs','rag.pipeline.finalization.latencyMs',
     'rag.pipeline.preparation.memory_context_compress.latencyMs','rag.pipeline.preparation.evidence_assembly.latencyMs',
@@ -339,15 +369,44 @@ async function readPageTerminal(page,from) {
   summary.capture.source='page-reader';
   return summary;
 }
-async function ownedTrace(context, base, metadata) {
-  if (!metadata.sessionId || !metadata.traceTurnId) return {matched:false,reason:'trace_pointer_missing'};
-  const response=await context.request.get(base+'/api/chat/sessions/'+metadata.sessionId+
-    '/traces/turn_'+metadata.traceTurnId+'/html?format=json');
-  if(!response.ok())return {matched:false,reason:'trace_http_'+response.status(),status:response.status()};
-  const value=await response.json(), diagnostic=value.diagnostics||{};
-  const matched=value.traceTurnId===metadata.traceTurnId && !!metadata.observedModel &&
-    diagnostic.observedModel===metadata.observedModel && diagnostic.observedProvider===metadata.observedProvider &&
-    diagnostic.routeId===metadata.routeId && diagnostic.fallbackCount===metadata.fallbackCount;
+async function ownedTrace(context, base, metadata, prior) {
+  const {sessionId,traceTurnId}=metadata;
+  if (![sessionId,traceTurnId].every(value=>/^[1-9]\d*$/.test(String(value)))) {
+    return {matched:false,reason:'trace_pointer_missing'};
+  }
+  if (prior && String(prior.sessionId)!==String(sessionId)) {
+    return {matched:false,reason:'trace_restore_baseline_mismatch'};
+  }
+  const [detail,list]=await Promise.all([
+    context.request.get(base+'/api/chat/sessions/'+sessionId+'?restoreProbe=true'),
+    context.request.get(base+'/api/chat/sessions'),
+  ]);
+  const proof={matched:false,detailHttp:detail.status(),listHttp:list.status()};
+  if(!detail.ok())return {...proof,reason:'trace_owner_detail_http_'+proof.detailHttp};
+  if(!list.ok())return {...proof,reason:'trace_owner_list_http_'+proof.listHttp};
+  const session=await detail.json(), recent=await list.json();
+  const row=(Array.isArray(recent)?recent:recent?.sessions)?.find(item=>String(item.id)===String(sessionId));
+  if(String(session?.id)!==String(sessionId) || String(row?.lastTraceTurnId)!==String(traceTurnId)) {
+    return {...proof,reason:'trace_owner_pointer_mismatch'};
+  }
+  const assistants=(session.messages||[]).filter(message=>message.role==='assistant');
+  const assistantTurnIds=assistants.map(message=>message.turnId);
+  const fresh=assistants.filter(message=>!prior?.assistantTurnIds.includes(message.turnId));
+  if (fresh.length!==1 || !assistantTurnIds.every(value=>Number.isSafeInteger(value)&&value>0) ||
+      new Set(assistantTurnIds).size!==assistants.length ||
+      (prior && !prior.assistantTurnIds.every(id=>assistantTurnIds.includes(id)))) {
+    return {...proof,reason:'trace_owner_assistant_ambiguous'};
+  }
+  const [assistant]=fresh, diagnostic=assistant.executionTrace?.facts||{};
+  const sentFacts=metadata.answerTrace?.facts||{};
+  const requiredIdentity=['observedModel','observedProvider'];
+  const routeFacts=['routeId','fallbackCount'];
+  const evidenceRows=Array.isArray(assistant.evidence)?assistant.evidence.length:0;
+  const matched=requiredIdentity.every(key=>metadata[key] && diagnostic[key]===metadata[key]) &&
+    routeFacts.every(key=>metadata[key]===undefined || diagnostic[key]===metadata[key]) &&
+    Object.entries(sentFacts).every(([key,value])=>diagnostic[key]===value) &&
+    (sentFacts['finalAnswer.publicEvidenceCount']===undefined ||
+      evidenceRows===sentFacts['finalAnswer.publicEvidenceCount']);
   const safe={};
   for(const key of ['observedModel','observedProvider','routeId','fallbackCount','fallbackReason','observedReason',
     'attachment.bind.count','attachment.bind.reason','attachment.bind.attempted','attachment.bind.applied',
@@ -359,7 +418,27 @@ async function ownedTrace(context, base, metadata) {
     'finalAnswer.releaseReason','finalAnswer.evidenceReleaseState',
     'finalAnswer.releaseAllowed','finalAnswer.evidenceScopeBound','finalAnswer.retrievalExecution'])
     if(['string','number','boolean'].includes(typeof diagnostic[key]))safe[key]=diagnostic[key];
-  return {matched,reason:matched?null:'observed_trace_mismatch',traceTurnId:value.traceTurnId,status:response.status(),diagnostics:safe};
+  return {...proof,matched,reason:matched?null:'observed_trace_mismatch',sessionId,traceTurnId,
+    assistantTurnId:assistant.turnId,assistantTurnIds,evidenceRows,diagnostics:safe};
+}
+async function restoreStrictCitation(context, base, metadata) {
+  if(![metadata.sessionId,metadata.traceTurnId].every(value=>/^\d+$/.test(String(value)))) return {matched:false};
+  const [detail,list]=await Promise.all([
+    context.request.get(base+'/api/chat/sessions/'+metadata.sessionId+'?restoreProbe=true'),
+    context.request.get(base+'/api/chat/sessions'),
+  ]);
+  const proof={detailHttp:detail.status(),listHttp:list.status(),matched:false};
+  if(!detail.ok() || !list.ok())return proof;
+  const session=await detail.json(), recent=await list.json();
+  const rows=session.messages?.filter(row=>row.role==='assistant')||[];
+  const row=(Array.isArray(recent)?recent:recent.sessions)?.find(item=>String(item.id)===String(metadata.sessionId));
+  const savedFacts=rows[0]?.executionTrace?.facts;
+  const sentFacts=metadata.answerTrace?.facts;
+  proof.exactTracePointer=String(row?.lastTraceTurnId)===String(metadata.traceTurnId);
+  proof.evidenceRows=Array.isArray(rows[0]?.evidence)?rows[0].evidence.length:null;
+  proof.matched=proof.exactTracePointer && rows.length===1 && Number(rows[0].turnId)>0 && proof.evidenceRows===0 &&
+    RESTORED_CITATION_FACTS.every(key=>sentFacts?.[key]!==undefined && savedFacts?.[key]===sentFacts[key]);
+  return proof;
 }
 async function observeSettingsCatalog(page, base) {
   await page.goto(base+'/settings',{waitUntil:'domcontentloaded'});
@@ -381,6 +460,7 @@ async function run(options, chromium, hooks) {
   fs.mkdirSync(out,{recursive:true});
   const result={surface:'live-loopback',base:options.base,run:runId,repeat:options.repeat,sends:0,results:[],output:out};
   const budget=new SendBudget(options.maxSends);
+  let attachmentAccessRejected=false;
   const browser=await chromium.launch({channel:'msedge',headless:true});
   try {
     for(let round=1;round<=options.repeat;round++) {
@@ -397,7 +477,11 @@ async function run(options, chromium, hooks) {
       const page=await context.newPage(), network=[], metadata=[], captures=[], blocked=[];
       const requestModels=new Set(['llmrouter.auto']);
       const admittedRequests=new Set();
-      await context.route('**/api/chat/**',route=>guardGenerationRoute(route,budget,blocked,request=>admittedRequests.add(request)));
+      const strictS1=options.only[0]===STRICT_S1_CASE;
+      const strictCitationRouted=strictS1 ? endpoint=>network.push({phase:'strict_citation_routed',endpoint,
+        bodyMode:'STRICT',headerMode:'S1'}) : null;
+      await context.route('**/api/chat/**',route=>guardGenerationRoute(route,budget,blocked,
+        request=>admittedRequests.add(request),strictCitationRouted));
       if(options.only.length===1 && options.only[0]==='C9') {
         try {
           const catalog=await observeSettingsCatalog(page,options.base);
@@ -481,8 +565,11 @@ async function run(options, chromium, hooks) {
       const entry=selectable.find(m=>m.id===requested||m.modelId===requested);
       if(!entry)throw Error('MODEL_NOT_SELECTABLE');
       let lastId=null;
+      let lastOwnerHistory=null;
+      let failureScope;
       async function scenario(id, prerequisite=false) {
-        const q=questions[id], startNetwork=network.length,startMeta=metadata.length,startCapture=captures.length;
+        const q=questions[strictS1?'C2':id], startNetwork=network.length,startMeta=metadata.length,startCapture=captures.length;
+        failureScope={id,prerequisite,startNetwork,startMeta,startCapture};
         const [startHashes,startReads]=await page.evaluate(()=>[
           window.__goldenCorrelationHashes.length,window.__goldenStreamReads.length]);
         let scenarioEntry=entry;
@@ -504,8 +591,21 @@ async function run(options, chromium, hooks) {
         }
         const searchControls=await configureChatTurn(page,options,scenarioEntry.id,q,id);
         if(q.files.length) {
-          await page.locator('#attachInput').setInputFiles(q.files.map(f=>path.join(fixtures,f)));
-          await page.waitForFunction(()=>[...document.querySelectorAll('#attachList .attach-chip')].every(c=>!c.textContent.includes('업로드 중')),null,{timeout:20000});
+          const [upload] = await Promise.all([
+            page.waitForResponse(response =>
+              response.url() === options.base + '/api/chat/attachments' && response.request().method() === 'POST',
+              {timeout:20000}),
+            page.locator('#attachInput').setInputFiles(q.files.map(file => path.join(fixtures,file))),
+          ]);
+          if (!upload.ok()) {
+            const status = upload.status();
+            attachmentAccessRejected = status === 401 || status === 403 || status === 429;
+            throw Error('attachment_upload_http_' + status);
+          }
+          await page.waitForFunction(expected => {
+            const chips = [...document.querySelectorAll('#attachList .attach-chip')];
+            return chips.length >= expected && chips.every(chip => !chip.textContent.includes('업로드 중'));
+          }, q.files.length, {timeout:20000});
           if(await page.locator('#attachList .attach-chip.error').count())throw Error('attachment_upload_failed');
         }
         const before=await page.locator('[data-message-role="assistant"]').count();
@@ -556,13 +656,21 @@ async function run(options, chromium, hooks) {
         const observedModel=meta.observedModel||null;
         const normId=s=>String(s||'').replace(/^chatgpt-oauth:/,'');
         const observedProvider=meta.observedProvider||null;
-        const traceProof=await ownedTrace(context,options.base,meta);
+        const traceProof=strictS1?await restoreStrictCitation(context,options.base,meta):
+          id==='C5'&&!lastOwnerHistory?{matched:false,reason:'trace_restore_baseline_missing'}:
+            await ownedTrace(context,options.base,meta,id==='C5'?lastOwnerHistory:null);
+        lastOwnerHistory=traceProof.matched?traceProof:null;
         const observed={answer,evidence:sourceTitles.join(' '),webSourceLinked,trace,modelStatus,firstBodyMs,releaseAllowed,releaseReason,
+          facts:meta.answerTrace?.facts,restoration:traceProof,
           observedModel,requestedModel:scenarioEntry.id,requestedProvider:scenarioEntry.provider,observedProvider,
           modelMatched:options.selectionMode==='strict'&&observedModel?[scenarioEntry.id,scenarioEntry.modelId].map(normId).includes(normId(observedModel)):null,
           errors:await page.locator('.toast.error:visible,.alert-danger:visible').count(),
           streamError:captures.slice(startCapture).some(capture=>capture.streamError===true)};
         const verdict=judge(id,q,observed);
+        if(strictS1 && (streamPosts.length!==1 || network.slice(startNetwork).filter(row=>
+            row.phase==='strict_citation_routed'&&row.endpoint==='/api/chat/stream').length!==1)) {
+          verdict.verdict='FAIL';verdict.reasons.push('strict_s1_wire_mismatch');
+        }
         if (options.selectionMode==='strict' && streamPosts.length===1) {
           const request=streamPosts[0];
           const sentExact=[scenarioEntry.id,scenarioEntry.modelId].includes(request.model);
@@ -597,6 +705,7 @@ async function run(options, chromium, hooks) {
       try {
         for(const id of options.only) {
           const rowMark=result.results.length;
+          failureScope={id,prerequisite:false,startNetwork:network.length,startMeta:metadata.length,startCapture:captures.length};
           try{
             if(id==='C9'){
               const catalog=await observeSettingsCatalog(page,options.base);
@@ -607,11 +716,12 @@ async function run(options, chromium, hooks) {
             result.results.push(await scenario(id));
           }catch(error){
             await Promise.all(captured);captured=[];
-            const failedMetadata=Object.assign({},...metadata);
+            const failedMetadata=Object.assign({},...metadata.slice(failureScope.startMeta));
             delete failedMetadata.answerTrace;
-            result.results.push({id,round,verdict:error.message==='MAX_SENDS_REACHED'?'BLOCKED':'FAIL',
-              reasons:[error.message.split('\n')[0].slice(0,180)],network:[...network],
-              metadata:failedMetadata,captures:[...captures]});
+            result.results.push({id:failureScope.id,round,prerequisite:failureScope.prerequisite,
+              verdict:error.message==='MAX_SENDS_REACHED'?'BLOCKED':'FAIL',
+              reasons:[error.message.split('\n')[0].slice(0,180)],network:network.slice(failureScope.startNetwork),
+              metadata:failedMetadata,captures:captures.slice(failureScope.startCapture)});
           }
           // Per-send policy evidence: every stream|sync POST is recorded, and a
           // strict-mode row whose observed model fails `check` can never PASS.
@@ -635,10 +745,10 @@ async function run(options, chromium, hooks) {
           }
           result.sends=budget.used;
           fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));
-          if(budget.used>=budget.max)break;
+          if(attachmentAccessRejected || budget.used>=budget.max)break;
         }
       }finally{await context.close();}
-      if(budget.used>=budget.max)break;
+      if(attachmentAccessRejected || budget.used>=budget.max)break;
     }
   }finally{await browser.close();result.sends=budget.used;fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));}
   return result;

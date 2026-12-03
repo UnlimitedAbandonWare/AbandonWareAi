@@ -96,6 +96,40 @@ function optsFor(base, extra = {}) {
     screenshot: false, chatSmoke: false, timeoutMs: 20000, smokeTimeoutMs: 30000, ...extra };
 }
 
+await test('session options stay within repository var and CDP is loopback-only', () => {
+  const args = ['--url', 'http://127.0.0.1:18180/chat', '--out', path.join(SELF_TEST_DIR, 'report.json')];
+  const profile = path.join('var', 'operator-fixture-profile');
+  assert.equal(parseArgs([...args, '--user-data-dir', profile, '--browser-channel', 'chrome']).userDataDir,
+    path.join(ROOT, profile));
+  assert.equal(parseArgs([...args, '--cdp-url', 'http://127.0.0.1:9222']).cdpUrl, 'http://127.0.0.1:9222');
+  assert.throws(() => parseArgs([...args, '--cdp-url', 'http://example.com:9222']), /cdp_url/);
+  assert.throws(() => parseArgs([...args, '--cdp-url', 'http://127.0.0.1:9222/devtools']), /cdp_url/);
+  assert.throws(() => parseArgs([...args, '--user-data-dir', 'var/a/../fixture']), /user_data_dir/);
+  assert.throws(() => parseArgs([...args, '--storage-state', 'var/../fixture.json']), /storage_state/);
+  assert.throws(() => parseArgs([...args, '--cdp-url', 'http://127.0.0.1:9222', '--user-data-dir', profile]), /conflict/);
+  assert.throws(() => parseArgs([...args, '--browser-channel', 'firefox']), /browser_channel/);
+});
+
+await test('reused contexts classify login redirects and 401/403 without exposing URLs', async () => {
+  for (const [status, finalPath] of [[401, '/chat'], [403, '/chat'], [200, '/login?token=fixture-marker']]) {
+    const target = 'http://127.0.0.1:18180/chat';
+    const page = { on() {}, goto: async () => ({ status: () => status }),
+      url: () => new URL(finalPath, target).href, close: async () => {} };
+    const context = { newPage: async () => page };
+    let closed = false;
+    const chromium = { connectOverCDP: async () => ({
+      contexts: () => [context], close: async () => { closed = true; },
+    }) };
+    const report = await verifyChatPage(optsFor(target, { cdpUrl: 'http://127.0.0.1:9222' }), { chromium });
+    assert.deepEqual(report.operatorAuth, {
+      status: 'REAUTH_REQUIRED', mode: 'cdp', sessionReused: true, nonAdmin: true,
+    });
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(closed, true);
+    assert(!JSON.stringify(report).includes('fixture-marker'));
+  }
+});
+
 await test('live trace opens for observed search failures and still opens for holds', async () => {
   assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ outcome: 'HTTP_503' }] }), true);
   assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ status: 'TIMEOUT' }] }), true);

@@ -36,6 +36,13 @@ from scripts.build_freshness_probe import read_jar_identity, read_live_build_id
 # Self-consistency does not approve a manifest; candidate metadata selects no policy.
 APPROVAL_PROFILES = ("self-consistency", "f3-20261025-r2")
 FUNCTIONAL_CASES = ("normal", "zero", "failure", "ambiguous", "hold")
+STREAM_ERROR_CODES = frozenset({
+    "model_unavailable", "provider_not_configured", "provider_unauthorized", "protocol_unsupported",
+    "rate_limited", "quota_exceeded", "backend_timeout", "backend_unavailable", "local_model_store_unavailable",
+    "local_capacity_exceeded", "gpu_device_lost", "model_circuit_open", "model_request_invalid",
+    "request_cancelled", "paid_model_override_required", "model_auto_blocked_stale", "chat_oauth_required",
+    "chat_oauth_only_transport_rejected", "stream_failed", "answer_persistence_failed", "run_active",
+})
 FIXTURE_ROUTE_CREDENTIAL_ENV = "AWX_VERIFICATION_ROUTED_API_KEY"
 APPROVED_SOURCE_ROOT = Path(__file__).resolve().parents[1]
 APPROVED_SOURCE_BUILD_MANIFEST_SHA256 = "73cdb2816b711f9754a865aa8004b6af1ec7a2e03f6cd34a93489e6b4c2f9214"
@@ -47,6 +54,26 @@ def now():
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def stream_error_code(event, payload, after_error=False):
+    event_type = payload.get("type") if isinstance(payload, dict) else None
+    code = payload.get("data") if isinstance(payload, dict) else payload
+    if after_error and (event == "final" or event_type == "final") and isinstance(code, str):
+        suffix = re.search(r" \[([a-z_]+)\]$", code)
+        return suffix[1] if suffix and suffix[1] in STREAM_ERROR_CODES else None
+    if event != "error" and event_type != "error":
+        return None
+    return code if isinstance(code, str) and code in STREAM_ERROR_CODES else "unclassified_stream_error"
+
+
+def wait_for_stream_milestone(milestone, ended, timeout):
+    deadline = time.monotonic() + timeout
+    while not milestone.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or ended.wait(min(remaining, 0.1)):
+            return milestone.is_set()
+    return True
 
 
 def read_proof(log_path):
@@ -693,6 +720,10 @@ def smoke(jar, output, java="java", browser_seconds=0, protected_pids=(), local_
                                     data = json.loads(value)
                                 except ValueError:
                                     data = {}
+                                earlier_code = case.get("streamErrorCode")
+                                code = stream_error_code(event, data, after_error=earlier_code == "unclassified_stream_error")
+                                if code is not None and earlier_code in (None, "unclassified_stream_error"):
+                                    case["streamErrorCode"] = code
                                 if isinstance(data, dict) and (event == "session" or data.get("type") == "session"):
                                     session.update(sessionId=data.get("sessionId"), runToken=data.get("data"))
                                     ready.set()
@@ -708,7 +739,9 @@ def smoke(jar, output, java="java", browser_seconds=0, protected_pids=(), local_
             consumer = threading.Thread(target=consume, daemon=True)
             consumer.start()
             if mode == "hold":
-                if not ready.wait(30) or not fixture.received.wait(30):
+                if not wait_for_stream_milestone(ready, ended, 30) or not wait_for_stream_milestone(fixture.received, ended, 30):
+                    if ended.is_set():
+                        raise RuntimeError("stream_ended_before_generation_fixture")
                     raise RuntimeError("in_flight_request_not_observed")
                 case["stopRequestedAt"] = now()
                 with request("/api/chat/cancel", {"sessionId": session.get("sessionId"), "runToken": session.get("runToken")}) as response:

@@ -236,7 +236,7 @@ def should_defer_for_devin_recovery(
 
 def compute_sol62_pool_budget(
     candidates: list[dict[str, Any]], *, in_flight_sol_workers: int = 0, devin_capacity: dict[str, Any] | None = None,
-    free_ram_gb: float = 16.0, cpu_percent: float = 0.0, active_codex: int = 0,
+    free_ram_gb: float = 16.0, cpu_percent: float = 0.0, disk_busy_percent: float = 0.0, active_codex: int = 0,
     max_sol_total: int = MAX_SOL62_TOTAL, reserve_verifier_slots: int = 1, global_codex_cap: int = 20,
 ) -> dict[str, Any]:
     """Size SOL 6.2 workers dynamically within <=5 total (workers + reserved verifier)."""
@@ -244,12 +244,8 @@ def compute_sol62_pool_budget(
     reserve = min(total_cap - 1, max(1, int(reserve_verifier_slots or 1))) if total_cap >= 2 else 0
     max_worker_ceiling = max(0, total_cap - reserve)
     n_elig = len(candidates)
-    n_critical = sum(
-        1 for c in candidates
-        if int(c.get("priority") if c.get("priority") is not None else 2) == 0
-        or int(c.get("downstreamUnblockCount") or 0) >= 2
-        or int(c.get("repeatedFailures") or 0) >= 2
-    )
+    n_critical = sum(1 for c in candidates if int(c.get("priority") if c.get("priority") is not None else 2) == 0
+                     or int(c.get("downstreamUnblockCount") or 0) >= 2 or int(c.get("repeatedFailures") or 0) >= 2)
     devin_eff = int((devin_capacity or {}).get("effectiveModelCap") or 0)
     if n_elig == 0:
         demand_target = 0
@@ -258,18 +254,13 @@ def compute_sol62_pool_budget(
     elif devin_eff >= 1:
         demand_target = 3 if n_critical >= 3 else min(2, max(1, n_critical or 1))
     else:
-        if n_elig == 1:
-            demand_target = 1
-        elif n_elig <= 3 and n_critical <= 1:
-            demand_target = 2
-        elif n_elig >= 4 and n_critical >= 2 and float(free_ram_gb) >= 20.0 and float(cpu_percent) < 85.0:
-            demand_target = 4
-        else:
-            demand_target = 3
+        demand_target = 1 if n_elig == 1 else (2 if n_elig <= 3 and n_critical <= 1 else (
+            4 if n_elig >= 4 and n_critical >= 2 and float(free_ram_gb) >= 20.0 and float(cpu_percent) < 85.0 else 3))
     ram_slots = max(0, int(float(free_ram_gb) // 4.0))
     cpu_cap = 1 if float(cpu_percent) >= 92.0 else (2 if float(cpu_percent) >= 87.0 else max_worker_ceiling)
+    disk_cap = 1 if float(disk_busy_percent or 0.0) >= 92.0 else (2 if float(disk_busy_percent or 0.0) >= 85.0 else max_worker_ceiling)
     gate_headroom = max(0, int(global_codex_cap) - int(active_codex) - reserve)
-    worker_limit = max(0, min(max_worker_ceiling, demand_target, ram_slots, cpu_cap, gate_headroom))
+    worker_limit = max(0, min(max_worker_ceiling, demand_target, ram_slots, cpu_cap, disk_cap, gate_headroom))
     available = max(0, worker_limit - int(in_flight_sol_workers or 0))
     return {
         "maxSolTotal": total_cap, "reservedVerifierSlots": reserve, "maxWorkerCeiling": max_worker_ceiling,
@@ -305,6 +296,8 @@ def classify_devin_worker_state(
 
     if state == "DONE" and (s.get("accepted") is True or worker.get("accepted") is True):
         return {"category": "TERMINAL_DONE", "action": "KEEP_ACCEPTED", "reason": "verified_done", "retryDevin": False, "signals": []}
+    if state in ("UNKNOWN", "DELIVERY_UNKNOWN") or any(k in combined.lower() for k in ("delivery_unknown", "native_start_unobserved", "awaiting_late_publication", "registration_id_unconfirmed")):
+        return {"category": "AMBIGUOUS_DELIVERY", "action": "RECONCILE_DELIVERY_UNKNOWN", "reason": reason or "delivery_unknown", "retryDevin": False, "signals": signals}
     if _LIMIT_RE.search(combined) or (cap_val == 0 and not started and alive is not True and state in ("READY", "PENDING", "FAILED", "BLOCKED")):
         return {"category": "PROVIDER_RATE_LIMIT_OR_AUTH", "action": "FALLBACK_SOL62", "reason": reason or "provider_limit", "retryDevin": False, "signals": signals}
     if _POLLUTION_RE.search(combined) or t.get("hot_loop_detected") or (steps >= 95 and (t.get("normalized_cache_pct") or 100.0) < 45.0):
@@ -316,6 +309,8 @@ def classify_devin_worker_state(
     if state == "RUNNING" and (alive is True or (alive is None and started and "exited" not in reason.lower())):
         if idle <= stall_sec or (not export_present and steps == 0 and idle <= startup_grace_sec):
             return {"category": "NORMAL_COMPUTING", "action": "WAIT_IN_FLIGHT", "reason": "silent_healthy_computing", "retryDevin": False, "signals": signals}
+        if alive is None and "exited" not in reason.lower():
+            return {"category": "AMBIGUOUS_DELIVERY", "action": "RECONCILE_DELIVERY_UNKNOWN", "reason": f"pid_unconfirmed_stall_{int(idle)}s", "retryDevin": False, "signals": [*signals, f"live_stall_{int(idle)}s"]}
         return {"category": "EXECUTION_FAULT", "action": "WAIT_LIVE_EXIT" if alive is True else "FALLBACK_SOL62", "reason": f"live_stall_{int(idle)}s", "retryDevin": False, "signals": [*signals, f"live_stall_{int(idle)}s"]}
     if state in ("PENDING", "QUEUED", "DISPATCHING") and hold_sec < sustain_sec and cap_val > 0:
         return {"category": "NORMAL_QUEUE_WAIT", "action": "WAIT_IN_FLIGHT", "reason": "queued_admission_wait", "retryDevin": False, "signals": signals}

@@ -18,11 +18,15 @@ STATE = ROOT / 'var' / 'desktop-vibe-startup'
 RUNTIME = ROOT / 'run' / 'g2-runtime'
 LIMIT = 2
 STARTUP_PROXY_WAIT_SECONDS = 30
+POST_BOOT_PROXY_GRACE_WINDOW_SECONDS = 120
+PROXY_GRACE_OBSERVATIONS = {'VACANT', 'UNKNOWN', 'OCCUPIED_UNVERIFIED'}
+DOTNET_UNIX_EPOCH_TICKS = 621355968000000000
 SITE = 'abandonwareai.kro.kr'
 MAIN_TASK = 'AWX-G2-Main-Recovery'
 MAIN_PORTS = (18180, 18181, 18182)
 MAIN_WAKE_STATE = 'main-wake.json'
 OK = {'TLS_READY', 'RUNNING', 'RECOVERED', 'RECOVERED_LOCAL_ONLY', 'WAIT'}
+CLEAN_RECEIPT_STATUSES = OK | {'ALREADY_IN_PROGRESS'}
 AUTH_REASONS = {
     'http-access-boundary-401', 'http-access-boundary-403',
     'http-access-boundary-429', 'http-access-boundary-requires-review',
@@ -138,15 +142,37 @@ def committed_main_recorded():
 
 
 def run_child(command, timeout):
-    return subprocess.run(
-        command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
-        timeout=timeout, text=True, encoding='utf-8', errors='replace',
-    )
+    with tempfile.TemporaryFile() as capture:
+        completed = subprocess.run(
+            command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=capture,
+            stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=timeout,
+        )
+        capture.seek(0)
+        stdout = capture.read().decode('utf-8', errors='replace')
+        stdout = stdout.replace('\r\n', '\n').replace('\r', '\n')
+    return subprocess.CompletedProcess(command, completed.returncode, stdout, None)
 
 
 def windows_shell():
     return Path(os.environ['SystemRoot']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+
+
+def boot_age_seconds(marker):
+    boot_unix_time = (marker - DOTNET_UNIX_EPOCH_TICKS) / 10_000_000
+    return max(0.0, time.time() - boot_unix_time)
+
+
+def post_boot_proxy_grace_active(marker):
+    return boot_age_seconds(marker) <= POST_BOOT_PROXY_GRACE_WINDOW_SECONDS
+
+
+def proxy_grace_wait_applies(mode, observation, last_status, marker):
+    if last_status is not None:
+        return False
+    if observation == 'PROXY_WAIT':
+        return True
+    return mode == 'proxy' and observation in PROXY_GRACE_OBSERVATIONS and post_boot_proxy_grace_active(marker)
 
 
 def main_ports_confirmed_vacant():
@@ -340,9 +366,9 @@ def advance(mode, path):
     marker = boot_marker()
     attempts, last_status = last_state(path, marker)
     observation = observe(mode)
-    if observation == 'PROXY_WAIT' and last_status is None:
+    if proxy_grace_wait_applies(mode, observation, last_status, marker):
         deadline = time.monotonic() + STARTUP_PROXY_WAIT_SECONDS
-        while observation == 'PROXY_WAIT':
+        while proxy_grace_wait_applies(mode, observation, last_status, marker):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -381,6 +407,15 @@ def advance(mode, path):
     return save(path, mode, marker, used, status, reason)
 
 
+def already_in_progress_receipt(mode):
+    return {
+        'mode': mode,
+        'status': 'ALREADY_IN_PROGRESS',
+        'reason': 'lock-contention',
+        'recordedAtUtc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+    }
+
+
 def tick(mode, state_dir=STATE):
     state_dir.mkdir(parents=True, exist_ok=True)
     with (state_dir / f'{mode}.lock').open('a+b') as lock:
@@ -388,7 +423,7 @@ def tick(mode, state_dir=STATE):
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return {'status': 'WAIT'}
+            return already_in_progress_receipt(mode)
         try:
             return advance(mode, state_dir / f'{mode}.json')
         finally:
@@ -405,7 +440,7 @@ def main():
     except (OSError, ValueError, subprocess.TimeoutExpired):
         # Keep the unreadable receipt intact. Task Scheduler surfaces this code.
         return 3
-    return 0 if receipt['status'] in OK else 2
+    return 0 if receipt['status'] in CLEAN_RECEIPT_STATUSES else 2
 
 
 if __name__ == '__main__':

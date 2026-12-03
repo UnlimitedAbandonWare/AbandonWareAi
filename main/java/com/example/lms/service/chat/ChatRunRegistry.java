@@ -158,7 +158,9 @@ public class ChatRunRegistry {
         volatile com.example.lms.routing.RunRoutingSnapshot routingSnapshot;
         volatile com.example.lms.api.SettingsPlanProjection.View routingPlan;
         final Map<com.example.lms.routing.RoutingProfile.Role,com.example.lms.routing.RoutingInvocation> routingInvocations = new java.util.EnumMap<>(com.example.lms.routing.RoutingProfile.Role.class);
-        com.example.lms.ensemble.PreparedContextPacket contextPreparation;
+        String contextPreparationTaskId;
+        String contextPreparationVersion;
+        boolean contextPreparationAdopted;
         Long persistedUserMessageId;
         com.example.lms.service.understanding.UnderstandingCommitService.Intent understandingIntent;
         final Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink;
@@ -1231,20 +1233,37 @@ public class ChatRunRegistry {
         return run == null || !isInFlight(run.status);
     }
 
-    java.util.Optional<com.example.lms.ensemble.PreparedContextPacket> cachedContextPreparation(
-            ChatRunExecutionContext context,String identity){
-        Run run=exactRun(context);
-        if(run==null)return java.util.Optional.empty();
-        synchronized(run.gate){
-            if(!isOwner(run,context)||!isInFlight(run.status)||!leaseValid(run)||run.deletionFence)return java.util.Optional.empty();
-            return java.util.Optional.ofNullable(run.contextPreparation).filter(p->p.identity().equals(identity));
+    boolean claimContextPreparation(ChatRunExecutionContext context, String taskId, String version) {
+        Run run = exactRun(context);
+        if (run == null || taskId == null || version == null) return false;
+        synchronized (run.gate) {
+            if (!isOwner(run, context) || !isInFlight(run.status) || !leaseValid(run) || run.deletionFence
+                    || run.contextPreparationTaskId != null) return false;
+            run.contextPreparationTaskId = taskId;
+            run.contextPreparationVersion = version;
+            return true;
         }
     }
-    void rememberContextPreparation(ChatRunExecutionContext context,com.example.lms.ensemble.PreparedContextPacket packet){
-        Run run=exactRun(context);if(run==null||packet==null)return;
-        synchronized(run.gate){
-            if(isOwner(run,context)&&isInFlight(run.status)&&leaseValid(run)&&!run.deletionFence)
-                run.contextPreparation=packet;
+
+    boolean adoptContextPreparation(ChatRunExecutionContext context, String taskId, String version) {
+        Run run = exactRun(context);
+        if (run == null || taskId == null || version == null) return false;
+        synchronized (run.gate) {
+            if (!isOwner(run, context) || !isInFlight(run.status) || !leaseValid(run) || run.deletionFence
+                    || run.contextPreparationAdopted || !taskId.equals(run.contextPreparationTaskId)
+                    || !version.equals(run.contextPreparationVersion)) return false;
+            run.contextPreparationAdopted = true;
+            return true;
+        }
+    }
+
+    boolean mayRunContextPreparation(ChatRunExecutionContext context, String taskId, String version) {
+        Run run = exactRun(context);
+        if (run == null || taskId == null || version == null) return false;
+        synchronized (run.gate) {
+            return isOwner(run, context) && isInFlight(run.status) && leaseValid(run) && !run.deletionFence
+                    && !run.contextPreparationAdopted && taskId.equals(run.contextPreparationTaskId)
+                    && version.equals(run.contextPreparationVersion);
         }
     }
 

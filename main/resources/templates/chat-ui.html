@@ -26,7 +26,7 @@
     <script defer src="/js/chat-signature-fx.js?v=20261128"></script>
     <script defer src="/js/chat-evidence-graph.js?v=chat-evidence-links-20261129"></script>
   <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
-  <script defer src="/js/chat.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/js/chat.js?v=chat-send-fix-20261202b"></script>
   <script defer src="/js/chat-mechanism-map.js?v=chat-send-fix-20261202"></script>
   <script defer src="/js/chat-progress-view.js?v=chat-send-fix-20261202"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
@@ -118,7 +118,7 @@
                     <select id="modelSelectionMode" aria-label="모델 사용 방식">
                         <option value="preferred" selected>우선 사용 · 자동 전환</option>
                         <option value="strict">선택 모델만 사용</option>
-                        <option value="oauth_api">OAuth 또는 API만</option>
+                        <option value="oauth_api">OAuth 우선 · 허용 화면에서만 API (공개 /chat은 OAuth 전용, 로컬 제외)</option>
                         <option value="auto">자동 선택</option>
                     </select>
                 </label>

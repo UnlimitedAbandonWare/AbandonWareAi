@@ -323,6 +323,19 @@
       return { mode: "plain" };
     }
   }
+  function replaceChildrenReusingStablePrefix(target, fragment) {
+    const nextNodes = Array.from(fragment.childNodes);
+    const currentNodes = Array.from(target.childNodes);
+    let keep = 0;
+    while (keep < currentNodes.length && keep < nextNodes.length
+        && currentNodes[keep].isEqualNode(nextNodes[keep])) keep += 1;
+    for (let index = currentNodes.length - 1; index >= keep; index -= 1) currentNodes[index].remove();
+    if (keep >= nextNodes.length) return;
+    const tail = target.ownerDocument.createDocumentFragment();
+    for (const node of nextNodes.slice(keep)) tail.append(node);
+    target.append(tail);
+  }
+
   function closeUnfinishedCodeFence(source) {
     const text = String(source ?? "");
     const lines = text.split(/\r\n|\r|\n/);
@@ -388,7 +401,7 @@
           anchor.removeAttribute("href");
         }
       }
-      target.replaceChildren(fragment);
+      replaceChildrenReusingStablePrefix(target, fragment);
       target.classList.add("chat-answer-body");
       return { mode: "markdown-streaming" };
     } catch {

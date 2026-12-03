@@ -17,7 +17,7 @@
 | `gemini-3.5-flash` | `main/java` 모델 세트 상수 2회(보호 대상 — 미수정) | deprecated — API 요청이 `gemini-3.6-flash`로 자동 라우팅 | 공지 2026-10-08, endpoint 유지 | `gemini-3.6-flash`(또는 `gemini-3.8-flash`) | https://ai.google.dev/gemini-api/docs/changelog |
 | `gemini-3.7-flash` | `main/java` 모델 세트 상수 2회(보호 대상 — 미수정) | deprecated — API 요청이 `gemini-3.8-flash`로 자동 라우팅 | 공지 2026-10-08, endpoint 유지 | `gemini-3.8-flash` | https://ai.google.dev/gemini-api/docs/changelog , https://ai.google.dev/gemini-api/docs/deprecations |
 | `gemini-3.8-flash` / `gemini-3.5-flash-lite` | `application.yml:457`, `application-meta-display.yml:100,107,251` | active(권장 대체로 지목된 쪽) | - | - | https://ai.google.dev/gemini-api/docs/deprecations |
-| `openai/gpt-oss-120b` / `openai/gpt-oss-20b` (Groq) | `application-meta-display.yml:116,124` | active(Production Models 표) | - | - | https://console.groq.com/docs/models |
+| `openai/gpt-oss-120b` / `openai/gpt-oss-20b` (Groq) | `application-meta-display.yml:116,124` (과거 위치) | [RETIRED/HISTORICAL] demo-1 등록·라우팅 종료 (`AGENTS.md`) | - | - | https://console.groq.com/docs/models |
 | `cohere/embed-v5.0-pro` | `LangChainConfig.java:241`(후보, 기본 아님) | active | - | - | https://vercel.com/ai-gateway/models/embed-v5.0-pro |
 | `text-embedding-3-small` | `application-local.yml:171`, `LangChainConfig.java:114` | **폐기 아님** — OpenAI가 2026-04 폐기 안내를 정정(공식 폐기 표에서 제외됨) | - | - | https://community.openai.com/t/open-sourcing-text-embedding-3-small-after-deprecation/1379551 , https://developers.openai.com/api/docs/deprecations |
 | Ollama 로컬 모델(gemma4:26b, smtek/Qwen3.8-27B, qwen3.5:9b, qwen3-vl:8b, gemma4:12b, qwen3-embedding:4b) | `application-local.yml:98-126`, `application-local-llm.yml:34-96` | 로컬 — 벤더 폐기 일정 없음 | - | - | 로컬 프로필 파일 |

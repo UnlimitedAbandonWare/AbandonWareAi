@@ -84,27 +84,53 @@ def redact(text, limit=160):
     return raw[:limit]
 
 
-def pid_alive(pid):
-    """None when the pid is missing. Never terminates the process."""
+def pid_alive(pid, expected_start_ticks=None):
+    """None when pid is missing or access-denied/unverifiable. Never terminates the process."""
     if not isinstance(pid, int) or pid <= 0:
         return None
     if sys.platform != "win32":
         try:
             os.kill(pid, 0)
-        except OSError:
+        except ProcessLookupError:
             return False
+        except PermissionError:
+            return None
+        except OSError:
+            return None
         return True
     try:
         import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, pid)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.GetProcessTimes.restype = ctypes.c_int
+        kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] * 5
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        handle = kernel32.OpenProcess(0x1000 | 0x00100000, False, pid)
         if not handle:
-            return False
-        code = ctypes.c_ulong()
-        kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-        kernel32.CloseHandle(handle)
-        return code.value == 259
-    except (OSError, AttributeError):
+            err = ctypes.get_last_error()
+            return False if err == 87 else None
+        try:
+            wait_rc = kernel32.WaitForSingleObject(handle, 0)
+            if wait_rc == 0:  # WAIT_OBJECT_0 -> signaled zombie handle
+                return False
+            if wait_rc != 0x00000102:
+                return None
+            if expected_start_ticks is not None:
+                times = (ctypes.c_uint64 * 4)()
+                if kernel32.GetProcessTimes(
+                    handle, ctypes.byref(times), ctypes.byref(times, 8),
+                    ctypes.byref(times, 16), ctypes.byref(times, 24),
+                ):
+                    if int(times[0]) != int(expected_start_ticks):
+                        return False
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError, TypeError):
         return None
 
 

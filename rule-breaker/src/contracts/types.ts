@@ -92,6 +92,11 @@ export interface GateDecision {
   redactedContext?: string;
 }
 
+export type SolVerifyStatus = boolean | 'not_run' | 'local_fallback_only';
+export type FailureCategory = 'model_refusal' | 'rb_policy_block' | 'local_gatekeeper_denied' | 'missing_env_key'
+  | 'provider_auth_denied' | 'provider_rate_limited' | 'json_format_error' | 'os_permission_error'
+  | 'gpu_resource_block' | 'test_failure' | 'budget_exceeded';
+
 export type RunStatus = 'queued' | 'running' | 'accepted' | 'failed' | 'escalated' | 'blocked' | 'error';
 
 export interface RunRecord {
@@ -105,6 +110,8 @@ export interface RunRecord {
   finishedAt?: string;
   gpuPeakMiB?: Record<string, number>;
   error?: string;
+  solVerified?: SolVerifyStatus;
+  failureCategory?: FailureCategory;
 }
 
 export interface MetricEvent {

@@ -25,6 +25,8 @@ public final class NoEvidenceChatFallback {
     private static final String PROVISIONAL_EN = "[Provisional answer · verification incomplete]";
     private static final Pattern TEAM_COMPOSITION = Pattern.compile(
             "(?iu)조합|파티|궁합|시너지|팀\\s*편성|\\b(?:team|party|team comp|synergy|pairing)\\b");
+    private static final Pattern FEATURE_SELECTION = Pattern.compile(
+            "(?isu)(?=.*(?:기능|\\bfeatures?\\b))(?=.*(?:우선순위|우선\\s*도입|먼저|추천|괜찮은|\\b(?:prioriti[sz]e|first|recommend|best)\\b)).+");
 
     private static final String LOCAL_FALLBACK_NOTICE =
             "\uAE30\uBCF8 \uBAA8\uB378 \uC751\uB2F5\uC774 \uC9C0\uAE08 "
@@ -61,6 +63,21 @@ public final class NoEvidenceChatFallback {
 
     static boolean isProvisionalAnswer(String text) {
         return text != null && (text.startsWith(PROVISIONAL_KO) || text.startsWith(PROVISIONAL_EN));
+    }
+
+    static String provisionalFeatureGuidance(String query) {
+        if (query == null || query.length() > 320 || !FEATURE_SELECTION.matcher(query).matches()) return "";
+        var signals = com.example.lms.nlp.QueryIntentSignals.analyze(query);
+        if (signals.hasNegationOrException() || signals.hypotheticalOrQuoted() || signals.hasSpecialInput()) return "";
+        if (query.matches("(?s).*[가-힣].*")) {
+            return PROVISIONAL_KO + " 최신 기능 목록은 확인하지 못했습니다. 도입 순서는 다음 기준으로 정할 수 있습니다."
+                    + "\n\n1. 현재 가장 자주 반복하거나 오래 걸리는 작업을 줄이는 기능부터 살펴보세요."
+                    + "\n2. 정식 지원 여부와 대상 플랫폼의 호환성을 확인하고, 미리보기 기능은 별도 환경에서 시험하세요."
+                    + "\n3. 같은 예제에서 작업 시간과 성능을 비교해 이득이 전환 비용보다 큰 기능을 먼저 도입하세요.";
+        }
+        return PROVISIONAL_EN + " The latest feature list could not be verified. Prioritize features that reduce"
+                + " frequent or slow work. Check platform compatibility and test preview features separately."
+                + " Compare time saved and performance on the same example before committing to a migration.";
     }
 
     static boolean isSessionMemoryOnly(String query) {

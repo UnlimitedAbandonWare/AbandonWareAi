@@ -686,7 +686,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             String executionMode = String.valueOf(md.getOrDefault("executionMode", ""));
             if ("STRIKE".equals(executionMode)) needSelf = false;
             else if ("SELF_ASK".equals(executionMode)) needSelf = true;
-            else if ("AUTO".equals(executionMode)) needSelf = com.example.lms.service.rag.SelfAskSearchBudget.needsExpansion(qText, accumulator);
+            else if ("AUTO".equals(executionMode)) needSelf = needsEvidenceExpansion(qText, accumulator);
             boolean compressionMode = metaBool(md, "compressionMode", false);
             boolean enableSelfAskHint = metaBool(md, "enableSelfAsk", true);
             if (!enableSelfAskHint || nightmareMode || auxLlmDown || strikeMode || compressionMode) {
@@ -1520,14 +1520,19 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
                 || SafeRedactor.isRestrictedKey(key);
     }
 
-    private static boolean sufficientLiteEvidence(String query, List<Content> documents) {
+    private boolean sufficientLiteEvidence(String query, List<Content> documents) {
         var sample = documents.stream().filter(java.util.Objects::nonNull).limit(8).toList();
         long distinctPassages = sample.stream().map(Content::textSegment).filter(java.util.Objects::nonNull)
                 .map(segment -> segment.text().strip().replaceAll("\\s+", " "))
                 .filter(text -> text.length() >= 40).distinct().count();
         return distinctPassages >= 2
                 && com.example.lms.search.probe.EvidenceSignals.strongCitationKeys(sample).size() >= 2
-                && !com.example.lms.service.rag.SelfAskSearchBudget.needsExpansion(query, sample);
+                && !needsEvidenceExpansion(query, sample);
+    }
+
+    private boolean needsEvidenceExpansion(String query, List<Content> documents) {
+        return com.example.lms.service.rag.SelfAskSearchBudget.needsExpansion(query, documents,
+                contradictionScorer == null ? null : contradictionScorer::scoreLocalOnly);
     }
 
     private static boolean metaBool(java.util.Map<String, Object> meta, String key, boolean def) {

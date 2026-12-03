@@ -78,6 +78,7 @@ public class ModelRuntimeHealthTracker {
     public static final String REQUEST_TIMELINE_TRACE_KEY = "llm.requestTimelineId";
     public static final String REQUEST_LIFECYCLE_TRACE_KEY = "llm.request.lifecycle";
     private final ThreadLocal<ClientAttempt> currentClientAttempt = new ThreadLocal<>();
+    private final ThreadLocal<Runnable> contextPreparationAdmission = new ThreadLocal<>();
     private static final ThreadLocal<DirectReceipt> directReceipt = new ThreadLocal<>();
 
     /** Opt-in for one local Display verification; never retains raw headers, keys, or bodies. */
@@ -213,6 +214,17 @@ public class ModelRuntimeHealthTracker {
         });
     }
 
+    /** Carry only the evidence child's admission check across the client attempt boundary. */
+    public <T> T withContextPreparationAdmission(Runnable check, java.util.function.Supplier<T> call) {
+        if (contextPreparationAdmission.get() != null) throw new IllegalStateException("context_preparation_nested");
+        contextPreparationAdmission.set(java.util.Objects.requireNonNull(check));
+        try {
+            return call.get();
+        } finally {
+            contextPreparationAdmission.remove();
+        }
+    }
+
     /** Starts an application-owned attempt identity, not a claim that bytes reached a socket or server. */
     public ClientAttempt beginClientAttempt(String role) {
         Object rawId = com.example.lms.search.TraceStore.get(REQUEST_TIMELINE_TRACE_KEY);
@@ -241,7 +253,8 @@ public class ModelRuntimeHealthTracker {
             }
         }
         ClientAttempt attempt = new ClientAttempt(timelineId, run, logical, sequence,
-                embedding ? "embedding" : REQUEST_ATTEMPT_ROLES.contains(role) ? role : "primary", currentClientAttempt.get());
+                embedding ? "embedding" : REQUEST_ATTEMPT_ROLES.contains(role) ? role : "primary",
+                currentClientAttempt.get(), contextPreparationAdmission.get());
         currentClientAttempt.set(attempt);
         attempt.event("application_call_intent", "application", System.currentTimeMillis());
         return attempt;
@@ -294,20 +307,31 @@ public class ModelRuntimeHealthTracker {
         private final int sequence;
         private final String role;
         private final ClientAttempt previous;
+        private final Runnable detachedAdmission;
         private final java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean();
         private volatile String boundary = "application";
         private boolean closed;
 
         private ClientAttempt(String timelineId, com.example.lms.service.chat.ChatRunExecutionContext run,
-                              int logical, int sequence, String role, ClientAttempt previous) {
+                              int logical, int sequence, String role, ClientAttempt previous,
+                              Runnable detachedAdmission) {
             this.timelineId = timelineId; this.run = run; this.logical = logical;
             this.sequence = sequence; this.role = role; this.previous = previous;
+            this.detachedAdmission = detachedAdmission;
         }
 
         public void started(String clientBoundary) {
             boundary = "spring_client_request_commit".equals(clientBoundary)
                     ? clientBoundary : "http_client_execute";
             Runnable accepted = () -> event("http_client_started", boundary, System.currentTimeMillis());
+            if (detachedAdmission != null) {
+                try {
+                    detachedAdmission.run();
+                } catch (java.util.concurrent.CancellationException cancelled) {
+                    event("call_blocked", boundary, System.currentTimeMillis());
+                    throw cancelled;
+                }
+            }
             if (Thread.currentThread().isInterrupted() || (run != null && !run.admitCall(accepted))) {
                 event("call_blocked", boundary, System.currentTimeMillis());
                 throw new java.util.concurrent.CancellationException("exact chat run cancelled before HTTP attempt");

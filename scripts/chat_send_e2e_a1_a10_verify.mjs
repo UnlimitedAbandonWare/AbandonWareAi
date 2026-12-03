@@ -519,6 +519,13 @@ async function liveA1({ page, viewport, wire, result, screenshot, target }) {
   await page.locator(choiceSelector).waitFor({ state: 'visible' });
   await press(page, viewport, choiceSelector);
   if (await page.locator('#modelSelectionMode').inputValue() !== 'strict') {
+    if (!(await page.locator('#modelBrowser[open]').count())) {
+      await press(page, viewport, '#modelBrowserTrigger');
+    }
+    if (await page.locator('#chatStrategyPanel').isHidden()) {
+      await press(page, viewport, '#chatStrategyTrigger');
+      await page.locator('#modelSelectionMode').waitFor({ state: 'visible' });
+    }
     await page.locator('#modelSelectionMode').selectOption('strict');
   }
   if (await page.locator('#modelBrowser[open]').count()) {

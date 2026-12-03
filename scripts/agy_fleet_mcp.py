@@ -170,9 +170,39 @@ def _wire_bytes(packet: dict[str, Any]) -> int:
     return len(json.dumps(packet, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
+def _eye_dispatch_from_selector(selector: str, check_live: bool = False, cap_bytes: int = 2400) -> dict[str, Any] | None:
+    """Route 'eye:<view>[:<arg>]' selectors directly to in-process scripts.orch.eye.query_eye."""
+    raw = str(selector or "").strip()
+    if not raw.lower().startswith("eye:"):
+        return None
+    parts = raw.split(":", 2)
+    view = parts[1].strip().lower() if len(parts) > 1 and parts[1].strip() else "summary"
+    arg = parts[2].strip() if len(parts) > 2 else ""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from scripts.orch.eye import query_eye
+    port_num = int(arg) if view in ("port", "server-guard") and arg.isdigit() else 0
+    seq_num = int(arg) if view == "delta" and arg.isdigit() else 0
+    res = query_eye(
+        view,
+        target_id="" if (port_num or seq_num) else arg,
+        port=port_num,
+        since_seq=seq_num,
+        force_refresh=bool(check_live),
+        cap_bytes=max(800, min(8000, int(cap_bytes))),
+        repo_root=ROOT,
+    )
+    while _wire_bytes(res) > cap_bytes and isinstance(res.get("logicalRuntimes"), list) and res["logicalRuntimes"]:
+        res["logicalRuntimes"] = res["logicalRuntimes"][:-1]
+    return res
+
+
 @_register_tool
 def agy_turn_cockpit(focus: str = "", target_paths: str = "", check_live: bool = False) -> dict[str, Any]:
-    """Return a <1.4KB cockpit packet including optional scoped Git experience."""
+    """Return a <1.4KB cockpit packet including optional scoped Git experience (or 'eye:<view>' common observation)."""
+    eye_res = _eye_dispatch_from_selector(focus, check_live=check_live, cap_bytes=COCKPIT_MAX_BYTES - 40)
+    if eye_res is not None:
+        return eye_res
     args = ["--for", "agy", "--json", "--skip-memsync"]
     if focus.strip():
         args.extend(["--ask", focus.strip()[:300]])
@@ -357,6 +387,41 @@ def _progress_digest(response: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _commander_digest(path: Path, state: dict[str, Any]) -> dict[str, Any]:
+    """Read a decision receipt from the existing manifest without advancing the fleet."""
+    if state.get("executionOwner") != "codex":
+        return {"ok": False, "reason": "commander-requires-codex-owner"}
+    report = progress.report(path, state)
+    supervisor = report.get("supervisor") or {}
+    age = supervisor.get("ageSec")
+    live = (supervisor.get("manifest") == str(path) and supervisor.get("status") == "RUNNING"
+            and supervisor.get("pidAlive") is True and supervisor.get("stale") is False
+            and type(age) is int and age >= 0)
+    status = report["status"]
+    finalization = state.get("finalization") or {}
+    review = report.get("solReview") or {}
+    if status == "READY_FOR_REVIEW":
+        accepted = (finalization.get("ok") is True and finalization.get("status") == "FINALIZED"
+                    and review.get("stage") == "PASS")
+        action = "REVIEW_FINAL_ACCEPTANCE" if accepted else "SOL_ACCEPTANCE_REQUIRED"
+    elif status == "CONTINUE":
+        action = "WAIT_FOR_DECISION" if live else "RECONCILE_SUPERVISOR"
+    else:
+        action = "REVIEW_BLOCKER"
+    counts = report["detailedCounts"]
+    jobs = report["jobs"].values()
+    return {
+        "ok": True, "manifest": path.relative_to(ROOT).as_posix(), "executionOwner": "codex",
+        "status": status, "nextAction": action, "supervisorRunning": live,
+        "reviewReceiptGaps": len(report.get("reviewReceiptGaps", [])),
+        "counts": {**{key: counts.get(key, 0) for key in
+                      ("total", "registered", "pending", "running", "terminal", "accepted",
+                       "satisfied", "unrepairedFailures", "blocked", "blocked4xx", "solFallbackPassed")},
+                   "started": sum(job.get("started") is True for job in jobs),
+                   "resultReceipts": sum(bool(job.get("resultSha256")) for job in jobs)},
+    }
+
+
 def _sniff_manifest_kind(m_path: Path) -> tuple[str, dict[str, Any] | None]:
     try:
         doc = json.loads(m_path.read_text(encoding="utf-8-sig"))
@@ -375,12 +440,20 @@ def _sniff_manifest_kind(m_path: Path) -> tuple[str, dict[str, Any] | None]:
 
 @_register_tool
 def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool = True) -> dict[str, Any]:
-    """Report queue counts and ATIF triage from one managed status snapshot."""
+    """Read fleet status, 'commander:<manifest>' decisions, or 'eye:<view>[:<arg>]' observations."""
     _refresh_modules()
-    m_path = _resolve_repo_path(manifest_path)
+    eye_res = _eye_dispatch_from_selector(manifest_path, check_live=not compact, cap_bytes=2400 if compact else 6000)
+    if eye_res is not None:
+        return eye_res
+    commander = manifest_path.startswith("commander:")
+    m_path = _resolve_repo_path(manifest_path.removeprefix("commander:"))
+    if commander and not progress.handoff_path(ROOT, m_path):
+        return {"ok": False, "reason": "commander-requires-managed-manifest"}
     if not m_path.is_file():
         return {"ok": False, "error": f"manifest_not_found:{m_path}"}
     kind, doc = _sniff_manifest_kind(m_path)
+    if commander and kind != "progress":
+        return {"ok": False, "reason": "commander-requires-progress-manifest"}
     if kind == "invalid":
         return {"ok": False, "reason": "progress-manifest-unreadable" if progress.is_progress_path(m_path) else "manifest-unreadable"}
     if kind == "unsupported":
@@ -389,6 +462,8 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
         try:
             if doc.get("schema") != progress.SCHEMA:
                 raise ValueError("manifest-schema-mismatch")
+            if commander:
+                return _commander_digest(m_path, doc)
             return _progress_digest(progress.report(m_path, doc))
         except (OSError, ValueError, KeyError, AttributeError, TypeError):
             return {"ok": False, "reason": "progress-manifest-unreadable"}

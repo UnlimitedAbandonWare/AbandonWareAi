@@ -1413,7 +1413,8 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
     step = "env"
     code = 0
     env_check = env_check_fn or git_ship_env.check_environment
-    ownership = ownership_fn or git_ship_concurrency.load_unified_ownership
+    ownership = ownership_fn or functools.partial(git_ship_concurrency.load_unified_ownership, allow_writer_fence=True)
+    seen_fence = set()
 
     def _emit(text):
         try:
@@ -1424,9 +1425,12 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
             pass
 
     def on_fence_wait(own):
-        owner = own["fenceOwner"]
-        _emit(f"[대기] 코디네이터 작업(PID {owner['pid']})이 쓰기 잠금을 보유하고 있습니다 — "
-              "해제 후 자동으로 이어서 실행합니다...")
+        owner = own.get("fenceOwner") or {}
+        key = (owner.get("pid"), owner.get("pidStart"))
+        if key not in seen_fence:
+            seen_fence.add(key)
+            _emit(f"[대기] 코디네이터 작업(PID {owner.get('pid', '미확인')})이 쓰기 잠금을 보유하고 있습니다 — "
+                  "해제 후 자동으로 이어서 실행합니다...")
 
     with ExitStack() as locks:
         lock = None

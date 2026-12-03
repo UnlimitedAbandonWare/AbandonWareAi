@@ -36,10 +36,14 @@ def git_env(index=None):
     return env
 
 
-def run_git(root, *args, index=None, payload=None):
+def run_git(root, *args, index=None, payload=None, timeout=60, env_extra=None, literal=True):
+    options = ["--no-optional-locks"]
+    if literal:
+        options.append("--literal-pathspecs")
     return subprocess.run(
-        ["git", "--no-optional-locks", "--literal-pathspecs", *args], cwd=root,
-        input=payload, capture_output=True, timeout=60, env=git_env(index), check=False,
+        [os.environ.get("AWX_GIT_EXE") or "git", *options, *args], cwd=root,
+        input=payload, capture_output=True, timeout=timeout,
+        env={**git_env(index), **(env_extra or {})}, check=False,
     )
 
 
@@ -148,7 +152,9 @@ def verify_review(root, base, oid, intended_ref, entries):
         "treeFindingCount": len(tree), "historyFindingCount": len(history),
         "inheritedTreeFindingCount": sum(x["pathHash"] not in selected_hashes for x in tree),
         "remoteTargetVerified": report.get("remoteCheck", {}).get("ok") is True,
-        "allowedFindingCount": sum(len(report[scope]["allowed"]) for scope in ("treeScan", "historyScan")),
+        "allowedFindingCount": len(report["treeScan"]["allowed"]) + len(report["historyScan"]["allowed"]),
+        "newAllowedFindingCount": len(report["historyScan"]["allowed"]) + sum(
+            row["pathHash"] in selected_hashes for row in report["treeScan"]["allowed"]),
     }
 
 
@@ -163,7 +169,8 @@ def existing_ref(root, ref):
     return result.stdout.decode("ascii").strip()
 
 
-def build_candidate(root, base, source, slug, approved, receipt):
+def build_candidate(root, base, source, slug, approved, receipt, *, worktree_entries=None,
+                    message=None):
     if not SLUG.fullmatch(slug):
         raise CandidateError("invalid-slug")
     if base != "origin/main" and not OID.fullmatch(base):
@@ -172,14 +179,14 @@ def build_candidate(root, base, source, slug, approved, receipt):
     ref = f"refs/publish-candidates/{slug}"
     receipt.update(baseSha=base, sourceSha=source, requestedLocalRef=ref)
     current = existing_ref(root, ref)
-    entries = approved_entries(root, source, approved)
+    entries = approved_entries(root, source, approved) if worktree_entries is None else worktree_entries
     receipt["approvedBlobs"] = {path: {"mode": mode, "oid": oid}
                                 for path, (mode, _, oid) in sorted(entries.items())}
     tree = prepare_tree(root, base, entries)
     receipt["changedPaths"] = verify_delta(root, base, tree, entries)
     if current is None:
         oid = git(root, "commit-tree", tree, "-p", base, "-m",
-                  f"Prepare local publication candidate {slug}").decode("ascii").strip()
+                  message or f"Prepare local publication candidate {slug}").decode("ascii").strip()
     else:
         lineage = git(root, "rev-list", "--parents", "-n", "1", current).decode("ascii").split()
         if lineage != [current, base] or git(root, "rev-parse", current + "^{tree}").decode().strip() != tree:
@@ -191,7 +198,7 @@ def build_candidate(root, base, source, slug, approved, receipt):
     receipt["publishReview"] = checked
     if (checked["exitCode"] != 0 or checked["verdict"] != "CLEAN"
             or checked["treeFindingCount"] or checked["historyFindingCount"]
-            or checked["allowedFindingCount"] or not checked["remoteTargetVerified"]):
+            or checked["newAllowedFindingCount"] or not checked["remoteTargetVerified"]):
         raise CandidateError("publish-review-did-not-pass")
     if not current:
         git(root, "update-ref", "--no-deref", ref, oid, ZERO_OID)

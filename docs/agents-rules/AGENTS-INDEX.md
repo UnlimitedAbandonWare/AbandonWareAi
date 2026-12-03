@@ -129,8 +129,8 @@
 - [API-INVENTORY] docs/agents-rules/DEMO1-ACTUAL-API-INVENTORY.md - 실사용 API 인벤토리(live/dead·dormant 판정). 확인일 2026-10-13
 - [DEPRECATION-CALENDAR] docs/agents-rules/DEMO1-MODEL-DEPRECATION-CALENDAR.md - 사용 중 모델 폐기·종료 일정표(gpt-4/3.5 2026-10-23, gemini-2.0-lite 2026-06-01). 확인일 2026-10-13
 - [ERROR-TAXONOMY] docs/agents-rules/DEMO1-API-ERROR-RETRY-TAXONOMY.md - 실사용 provider 에러·재시도 분류(401/403/429/5xx). 확인일 2026-10-13
-- [PROVIDER-LIMITS] docs/agents-rules/DEMO1-PROVIDER-LIMITS-TABLE.md - 실사용 provider 한도·가격표(Groq 250K TPM/1K RPM, embed-v5.0-pro $0.12/1M). 확인일 2026-10-13
+- [PROVIDER-LIMITS] docs/agents-rules/DEMO1-PROVIDER-LIMITS-TABLE.md - provider 한도·가격 기록(확인일 2026-10-13). Groq는 [RETIRED/HISTORICAL]
 
-- [조건부, ~2026-10-16] Devin→Codex 릴레이: .agents/rules/devin-codex-relay.md (파일 제거됨; DEVIN_SUCCESSOR_ACTIVE 플래그 생기거나 10-17 이후 무시) — 만료됨(10-17). 현재 역할 SSOT: docs/agents-rules/DEMO1-ROLE-OPT-20261018.md <!-- SECONDBOT-1018 -->
+- [HISTORICAL] 만료된 Devin→Codex 릴레이·Antigravity successor·`demo1-devin-task-fit` 경로는 현재 라우팅에 사용하지 않는다. 관리형 큐와 역할은 `DEMO1-ROUTING-TABLE.md` §F, 보고서 인수는 `DEMO1-DEVIN-DIRECTIVE-LOOP.md`를 참조한다. <!-- SECONDBOT-1018 -->
 
 - DEMO1-RULE-SUPERSEDE-LEDGER: 규칙 충돌 시 현행값 표(effort·Devin 동시·Bypass·비용순서). 2026-10-18

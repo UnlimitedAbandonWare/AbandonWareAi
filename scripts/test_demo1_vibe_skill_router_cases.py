@@ -261,6 +261,45 @@ class SkillRoutingCasesTest(unittest.TestCase):
                 self.assertEqual(result["via"], "fallback")
         self.assertEqual(route("xyzzy123")["via"], "none")
 
+    def test_missing_skill_never_emits_a_runnable_plan(self):
+        indexed = {"primary_skill": "primary", "optional_skill": "optional"}
+        index = {
+            "intents": [{"intent": "fixture", "match": ["exact"], **indexed}],
+            "fallback": indexed,
+            "auto_promote": {
+                "tier1_tactical": {"signals": ["tactical"], "optional_skill": "optional"},
+                "invariant_guards": ["guard"],
+            },
+        }
+        for ask, missing, alias in (
+            ("fallback", "primary", False),
+            ("exact", "primary", False),
+            ("exact", "optional", False),
+            ("exact", "redirect-target", True),
+            ("exact tactical", "guard", False),
+            ("tactical", "redirect-target", True),
+        ):
+            with self.subTest(ask=ask, missing=missing), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                for skill in {"primary", "optional", "guard", "redirect-target"} - {missing}:
+                    path = root / router.SKILLS_DIR / skill / "SKILL.md"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("---\nredirect: redirect-target\n---\n"
+                                    if alias and skill == "primary" else "# skill\n", encoding="utf-8")
+                index_path = root / router.DEFAULT_INDEX
+                index_path.write_text(json.dumps(index), encoding="utf-8")
+                run = subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "scripts/demo1_vibe_skill_router.py"),
+                     "resolve", ask, "--root", str(root)], capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(run.returncode, 2, run.stdout)
+                result = json.loads(run.stdout)
+                self.assertEqual(result["reason"], "skill-folder-missing")
+                self.assertEqual(result["missing"], [missing])
+                self.assertIsNone(result["primary"])
+                self.assertIsNone(result["optional"])
+                self.assertFalse(result.get("guards"))
+
     def test_cli_resolve_smoke(self):
         # Real argv/stdin CLI boundary check — see the [WHY 2026-11-25] note
         # on route() for why the rest of the cases run in-process.

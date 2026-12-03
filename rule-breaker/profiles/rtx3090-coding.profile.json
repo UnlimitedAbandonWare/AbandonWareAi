@@ -1,0 +1,50 @@
+{
+  "schemaVersion": "rule-breaker-profile.v1",
+  "name": "rtx3090-coding",
+  "description": "Optional non-default RTX 3090 coding profile; select explicitly with RB_PROFILE=rtx3090-coding.",
+  "model": "qwen3.8-27b-coding:ud-q4_k_m",
+  "fallbackModel": "hermes4:14b-q5",
+  "vramBudgetMiB": 18000,
+  "numCtx": 8192,
+  "ctxStages": [
+    8192,
+    16384,
+    32768
+  ],
+  "keepAlive": "10m",
+  "kvCacheType": "q8_0",
+  "flashAttention": true,
+  "gpuUuid": "GPU-4032bebe-fd12-b9cb-77fa-d4ac53a0e586",
+  "neverUse": [
+    "groq",
+    "qwen3-coder"
+  ],
+  "candidates": [
+    "qwen3.8-27b-coding:ud-q4_k_m",
+    "qwen3.6-27b-coding:q4_k_m",
+    "hermes4:14b-q5",
+    "qwen3.5:9b"
+  ],
+  "excluded": [
+    "qwen3-coder:30b",
+    "groq"
+  ],
+  "agents": {
+    "neutral": {
+      "model": "qwen3.8-27b-coding:ud-q4_k_m",
+      "fallbackModel": "hermes4:14b-q5",
+      "vramBudgetMiB": 18000,
+      "numCtx": 8192,
+      "ctxStages": [
+        8192,
+        16384,
+        32768
+      ],
+      "keepAlive": "10m",
+      "neverUse": [
+        "groq",
+        "qwen3-coder"
+      ]
+    }
+  }
+}

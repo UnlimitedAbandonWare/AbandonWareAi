@@ -332,6 +332,12 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     }
 
     @Override
+    public boolean isEphemeralAssistant(String content) {
+        return skipWeakAssistant && EvidenceAwareGuard.looksStructurallyEmpty(content)
+                && EvidenceAwareGuard.looksNoEvidenceTemplate(content);
+    }
+
+    @Override
     @Transactional
     public Long appendMessageReturningId(Long sessionId, String role, String content) {
         String r = Objects.toString(role, "").toLowerCase(Locale.ROOT).trim();
@@ -345,12 +351,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
 
         // Skip weak assistant drafts like "정보 없음" when toggle is on
         try {
-            if (skipWeakAssistant && "assistant".equals(r)) {
-                if (EvidenceAwareGuard.looksStructurallyEmpty(c)
-                        && EvidenceAwareGuard.looksNoEvidenceTemplate(c)) {
-                    log.debug("[History] No-evidence template suppressed → skip persist (sessionHash={})", hash12(String.valueOf(sessionId)));
-                    return null;
-                }
+            if ("assistant".equals(r) && isEphemeralAssistant(c)) {
+                return null;
             }
         } catch (Throwable ignore) {
             traceSuppressed("history.skipWeakAssistant.returningId", ignore);

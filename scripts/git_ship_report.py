@@ -28,6 +28,10 @@ else:
 LAST_SHIP_JSON = Path("var") / "git-ship-easy" / "last-ship.json"
 LAST_SUCCESS_JSON = LAST_SHIP_JSON.with_name("last-success.json")
 LAST_FAILED_ATTEMPT_JSON = LAST_SHIP_JSON.with_name("last-failed-attempt.json")
+MAIN_SHIP_DIR = Path("var") / "git-ship-main"
+MAIN_LAST_SHIP_JSON = MAIN_SHIP_DIR / "last-ship.json"
+MAIN_LAST_SUCCESS_JSON = MAIN_SHIP_DIR / "last-success.json"
+MAIN_LAST_FAILED_ATTEMPT_JSON = MAIN_SHIP_DIR / "last-failed-attempt.json"
 REDACTED = "[redacted]"
 UNKNOWN = "확인 필요"
 UNINSPECTED = "미확인"
@@ -64,8 +68,9 @@ SECRET_VALUE_PATTERNS = (
 )
 
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(['\"]?(?:authorization|password|passwd|api[_-]?key|"
-    r"access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|token)['\"]?)"
+    r"(?i)(?<![A-Za-z0-9_])(['\"]?(?:[A-Za-z0-9_]+[_-])?(?:authorization|password|passwd|api[_-]?key|"
+    r"access[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|"
+    r"owner[_-]?token|secret|token)['\"]?)"
     r"\s*[:=]\s*(?:\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|[^\s,;\]\}\"']+)")
 _SECRET_URL_PARAM_RE = re.compile(
     r"(?i)([?&](?:access_token|token|api[_-]?key|key|signature|sig|password|secret)=)"
@@ -472,6 +477,12 @@ def _status_line(summary):
         return "실패 - " + step + " 단계에서 멈췄습니다" + detail
     if summary.get("planOnly"):
         return "미리보기 - 스테이징, 커밋, push 없이 범위를 확인했습니다."
+    if summary.get("status") == "pr-branch-pushed" and pushed is True and verified is True:
+        return "PR 브랜치 반영 완료 - 보호 규칙에 따라 " + (_branch(summary) or UNKNOWN) + " (" + (commit or UNKNOWN) + ")를 push했고 원격 일치를 확인했습니다."
+    if summary.get("partialShip") and pushed is True and verified is True:
+        rem_cnt = _int(summary.get("remainingTotalCount"), len(_remaining_items(summary)))
+        return ("부분 반영 완료 - 확정 커밋 " + (commit or _local_sha(summary) or UNKNOWN)
+                + " (" + str(shipped) + "개 변경)을 반영했고, 작업 중인 변경 " + str(rem_cnt) + "개는 보류했습니다.")
     if verified is True and pushed is True and not commit:
         return "완료 - 기존 로컬 커밋을 push했고 원격 일치를 확인했습니다."
     if verified is True and summary.get("status") == "noop":
@@ -525,11 +536,24 @@ def render_final_summary(summary):
     lines = [
         "최종 반영 보고",
         "1. 최종 결과: " + _status_line(summary),
+    ]
+    if _text(summary.get("failureCategory")):
+        lines.append("  - 원인 분류: " + _sanitize_inline(summary.get("failureCategory")))
+    res_info = summary.get("resumeInfo")
+    if isinstance(res_info, dict) and res_info.get("state"):
+        skipped = ", ".join(str(s) for s in (res_info.get("skippedSteps") or []) if str(s).strip())
+        chk = (f"상태={_sanitize_inline(res_info.get('state'))}, "
+               f"완료단계={_sanitize_inline(res_info.get('lastCompletedStep') or NONE)}, "
+               f"재개지점={_sanitize_inline(res_info.get('resumableFrom') or NONE)}")
+        if skipped:
+            chk += f", 생략단계={_sanitize_inline(skipped)}"
+        lines.append("  - 체크포인트: " + chk)
+    lines.extend([
         "2. 브랜치 URL: " + branch_url,
         "3. 로컬 SHA: " + local_sha,
         "4. 원격 SHA: " + remote_sha,
         "5. 도메인별 파일 수: " + domain_text,
-    ]
+    ])
     if uninspected:
         lines.extend(["6. 제외된 파일/변경과 이유: " + UNINSPECTED,
                       "7. 남은 미반영 변경: " + UNINSPECTED])
@@ -545,20 +569,73 @@ def render_final_summary(summary):
     return redacted.encode("cp949", errors="backslashreplace").decode("cp949")
 
 
+CONSOLE_INLINE_LIMIT = 15
+CONSOLE_SAMPLE_LIMIT = 8
+BULK_NOISE_REASONS = ("crlf-only", "quarantined:bulk-delete-wave")
+
+
+def _diverse_samples(pairs, limit=CONSOLE_SAMPLE_LIMIT):
+    selected, seen_paths, seen_reasons = [], set(), set()
+    ordered = sorted(pairs, key=lambda pr: (any(pr[1].startswith(b) for b in BULK_NOISE_REASONS), pr[0]))
+    for path, reason in ordered:
+        if path not in seen_paths and reason not in seen_reasons and len(selected) < limit:
+            selected.append((path, reason))
+            seen_paths.add(path)
+            seen_reasons.add(reason)
+    for path, reason in ordered:
+        if path not in seen_paths and len(selected) < limit:
+            selected.append((path, reason))
+            seen_paths.add(path)
+    return selected
+
+
 def _append_scope_details(lines, summary, excluded, excluded_count, remaining):
     if excluded:
-        lines.append("6. 제외된 파일/변경과 이유: " + str(excluded_count) + "개")
-        for path, reason in excluded[:200]:
-            lines.append("  - " + path + " - " + reason)
-        if excluded_count > len(excluded):
-            lines.append("  - ... 외 " + str(excluded_count - len(excluded)) + "개")
+        if len(excluded) <= CONSOLE_INLINE_LIMIT and excluded_count <= CONSOLE_INLINE_LIMIT:
+            lines.append("6. 제외된 파일/변경과 이유: " + str(excluded_count) + "개")
+            for path, reason in excluded[:CONSOLE_INLINE_LIMIT]:
+                lines.append("  - " + path + " - " + reason)
+            if excluded_count > len(excluded):
+                lines.append("  - ... 외 " + str(excluded_count - len(excluded)) + "개")
+        else:
+            dedup_excl = list({p: r for p, r in reversed(excluded)}.items())[::-1]
+            total_excl = max(excluded_count, len(dedup_excl))
+            by_reason = summary.get("excludedCountsByReason") or {}
+            if not by_reason:
+                for _p, r in dedup_excl:
+                    by_reason[r] = by_reason.get(r, 0) + 1
+            reason_summary = ", ".join(f"{r} {n}개" for r, n in sorted(by_reason.items(), key=lambda x: (-x[1], x[0]))[:6])
+            lines.append(f"6. 제외된 파일/변경과 이유: {total_excl}개 (사유별 요약)")
+            lines.append(f"  - [사유 요약] {reason_summary}")
+            samples = _diverse_samples(dedup_excl)
+            for path, reason in samples:
+                lines.append("  - " + path + " - " + reason)
+            if total_excl > len(samples):
+                lines.append(f"  - ... 외 {total_excl - len(samples)}개 (상세 영수증 참조)")
     else:
         lines.append("6. 제외된 파일/변경과 이유: " + NONE)
+    total_rem = _int(summary.get("remainingTotalCount"), len(remaining))
     if remaining:
-        lines.append("7. 남은 미반영 변경: " + str(len(remaining)) + "개")
         holds = _holds(summary)
-        lines.extend("  - " + item + (" - " + _reason_text(holds[item]) if item in holds else "")
-                     for item in remaining[:200])
+        if len(remaining) <= CONSOLE_INLINE_LIMIT and total_rem <= CONSOLE_INLINE_LIMIT:
+            lines.append("7. 남은 미반영 변경: " + str(len(remaining)) + "개")
+            lines.extend("  - " + item + (" - " + _reason_text(holds[item]) if item in holds else "")
+                         for item in remaining[:CONSOLE_INLINE_LIMIT])
+        else:
+            pairs = [(item, _reason_text(holds[item]) if item in holds else "unshipped") for item in remaining]
+            by_reason = summary.get("holdsCountsByReason") or {}
+            if not by_reason:
+                for _p, r in pairs:
+                    by_reason[r] = by_reason.get(r, 0) + 1
+            reason_summary = ", ".join(f"{r} {n}개" for r, n in sorted(by_reason.items(), key=lambda x: (-x[1], x[0]))[:6])
+            lines.append(f"7. 남은 미반영 변경: {max(total_rem, len(remaining))}개 (사유별 요약)")
+            lines.append(f"  - [보류 요약] {reason_summary}")
+            samples = _diverse_samples(pairs)
+            for item, reason in samples:
+                lines.append("  - " + item + (" - " + reason if item in holds else ""))
+            omitted = max(total_rem, len(remaining)) - len(samples)
+            if omitted > 0:
+                lines.append(f"  - ... 외 {omitted}개 (상세 영수증 참조)")
     else:
         lines.append("7. 남은 미반영 변경: " + NONE)
 
@@ -600,11 +677,40 @@ def _receipt_excluded(summary):
     return [{"path": path, "reason": reason} for path, reason in _excluded_items(summary)]
 
 
+def _compact_receipt_collections(receipt, excluded, remaining, holds):
+    excl_counts, hold_counts = {}, {}
+    for row in excluded:
+        excl_counts[row["reason"]] = excl_counts.get(row["reason"], 0) + 1
+    for path in remaining:
+        r = _reason_text(holds[path]) if path in holds else "unshipped"
+        hold_counts[r] = hold_counts.get(r, 0) + 1
+    capped_holds, seen_bulk = {}, {}
+    for path, val in holds.items():
+        r = _reason_text(val)
+        if r in BULK_NOISE_REASONS:
+            seen_bulk[r] = seen_bulk.get(r, 0) + 1
+            if seen_bulk[r] > 20:
+                continue
+        capped_holds[path] = val
+    capped_rem, rem_bulk = [], {}
+    for path in remaining:
+        r = _reason_text(holds[path]) if path in holds else "unshipped"
+        if r in BULK_NOISE_REASONS:
+            rem_bulk[r] = rem_bulk.get(r, 0) + 1
+            if rem_bulk[r] > 20:
+                continue
+        capped_rem.append(path)
+    receipt.update(excludedCountsByReason=excl_counts, holdsCountsByReason=hold_counts,
+                   remainingTotalCount=len(remaining), holdsTotalCount=len(holds),
+                   holds=capped_holds, remainingChanges=capped_rem, excluded=excluded[:100])
+
+
 def _build_receipt(summary):
     summary = _jsonable(summary or {})
     if not isinstance(summary, dict):
         summary = {}
     receipt = dict(summary)
+    compact = bool(receipt.pop("compactReceipt", False))
 
     excluded = _receipt_excluded(summary)
     remaining = _remaining_items(summary)
@@ -620,9 +726,12 @@ def _build_receipt(summary):
     receipt["nextActions"] = actions
 
     holds = summary.get("holds")
-    receipt["holds"] = holds if isinstance(holds, dict) else {}
+    holds_dict = holds if isinstance(holds, dict) else {}
+    receipt["holds"] = holds_dict
     receipt["excluded"] = excluded
     receipt["excludedCount"] = _excluded_count(summary, excluded)
+    if compact and (len(holds_dict) > 60 or len(remaining) > 60 or len(excluded) > 100):
+        _compact_receipt_collections(receipt, excluded, remaining, holds_dict)
     receipt["shipped"] = _int(summary.get("shipped"), 0)
     receipt["stagedThenHeld"] = _int(summary.get("stagedThenHeld"), 0)
     receipt["unstaged"] = _dedup(_listify(summary.get("unstaged")))
@@ -652,8 +761,20 @@ def _real_push_success(receipt):
             and (receipt.get("pushed") is True or bool(receipt.get("commitSha"))))
 
 
-def _extract_success_snapshot(root):
-    for rel in (LAST_SUCCESS_JSON, LAST_SHIP_JSON):
+def _receipt_paths(receipt_dir=None):
+    if receipt_dir is None:
+        return LAST_SHIP_JSON, LAST_SUCCESS_JSON, LAST_FAILED_ATTEMPT_JSON
+    rel_dir = Path(receipt_dir)
+    return (
+        rel_dir / "last-ship.json",
+        rel_dir / "last-success.json",
+        rel_dir / "last-failed-attempt.json",
+    )
+
+
+def _extract_success_snapshot(root, *, receipt_dir=None):
+    ship_rel, success_rel, _failed_rel = _receipt_paths(receipt_dir)
+    for rel in (success_rel, ship_rel):
         try:
             prior = json.loads((root / rel).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -687,33 +808,34 @@ def _write_json(target, receipt, *, create_only=False):
     return True
 
 
-def write_ship_receipt(root, summary, *, live_foreign_lock: bool = False):
+def write_ship_receipt(root, summary, *, live_foreign_lock: bool = False, receipt_dir=None):
     """Record the attempt separately from the latest successful ship."""
     root = Path(root)
-    target = root / LAST_SHIP_JSON
+    ship_rel, success_rel, failed_rel = _receipt_paths(receipt_dir)
+    target = root / ship_rel
     receipt = _build_receipt(summary)
     if _successful(receipt):
         redacted = _redact_value(receipt, root=root)
         real_push = _real_push_success(receipt)
-        success_target = root / LAST_SUCCESS_JSON
+        success_target = root / success_rel
         if not real_push and not success_target.exists():
-            prior_success = _extract_success_snapshot(root)
+            prior_success = _extract_success_snapshot(root, receipt_dir=receipt_dir)
             if prior_success is not None:
                 _write_json(success_target, _redact_value(prior_success, root=root), create_only=True)
         _write_json(target, redacted)
         _write_json(success_target, redacted, create_only=not real_push)
         return target
 
-    prior_success = _extract_success_snapshot(root)
+    prior_success = _extract_success_snapshot(root, receipt_dir=receipt_dir)
     if prior_success is not None:
         receipt["lastSuccessfulShip"] = prior_success
     redacted = _redact_value(receipt, root=root)
-    failed_target = root / LAST_FAILED_ATTEMPT_JSON
+    failed_target = root / failed_rel
     _write_json(failed_target, redacted)
     if live_foreign_lock and target.exists():
         return failed_target
     # Migrate a legacy success before last-ship.json is replaced by a failure.
-    success_target = root / LAST_SUCCESS_JSON
+    success_target = root / success_rel
     if prior_success is not None and not success_target.exists():
         _write_json(success_target, _redact_value(prior_success, root=root), create_only=True)
     return target if _write_json(target, redacted, create_only=live_foreign_lock) else failed_target
@@ -724,6 +846,10 @@ __all__ = [
     "LAST_SHIP_JSON",
     "LAST_SUCCESS_JSON",
     "LAST_FAILED_ATTEMPT_JSON",
+    "MAIN_SHIP_DIR",
+    "MAIN_LAST_SHIP_JSON",
+    "MAIN_LAST_SUCCESS_JSON",
+    "MAIN_LAST_FAILED_ATTEMPT_JSON",
     "UNINSPECTED",
     "redact_text",
     "render_final_summary",

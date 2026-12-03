@@ -22,6 +22,7 @@ public final class ChatRunExecutionContext {
 
     private record ChatOAuthPolicy(String ownerHash, String requestedRoute) {}
     private volatile ChatOAuthPolicy chatOAuthPolicy;
+    private volatile boolean strictCitationsRequired;
     private volatile java.util.function.Consumer<String> codexSearchProgress;
     private volatile String codexWebSearchControl = "auto";
     private final java.util.concurrent.atomic.AtomicInteger oauthTransports = new java.util.concurrent.atomic.AtomicInteger();
@@ -40,6 +41,16 @@ public final class ChatRunExecutionContext {
     public static boolean requiresChatOAuth() {
         var run = current();
         return run != null && run.chatOAuthPolicy != null;
+    }
+
+    public static void requireStrictCitations() {
+        var run = current();
+        if (run != null) run.strictCitationsRequired = true;
+    }
+
+    public static boolean requiresStrictCitations() {
+        var run = current();
+        return run != null && run.strictCitationsRequired;
     }
 
     public static String chatOAuthOwnerHash() {
@@ -683,11 +694,23 @@ public final class ChatRunExecutionContext {
         this.commitLease = commitLease;
     }
 
-    public java.util.Optional<com.example.lms.ensemble.PreparedContextPacket> cachedContextPreparation(String identity){
-        return registry.cachedContextPreparation(this,identity);
+    public boolean claimContextPreparation(String taskId, String version) {
+        return registry.claimContextPreparation(this, taskId, version);
     }
-    public void rememberContextPreparation(com.example.lms.ensemble.PreparedContextPacket packet){
-        registry.rememberContextPreparation(this,packet);
+
+    public boolean adoptContextPreparation(String taskId, String version) {
+        return registry.adoptContextPreparation(this, taskId, version);
+    }
+
+    public boolean mayRunContextPreparation(String taskId, String version) {
+        return registry.mayRunContextPreparation(this, taskId, version);
+    }
+
+    /** The optional child may dispatch only while its exact parent's cancel hook is installed. */
+    public Runnable watchContextPreparationCancellation(String taskId, Runnable cancel) {
+        java.util.function.LongConsumer observer = ignored -> cancel.run();
+        if (!registry.registerCancellationObserver(this, taskId, observer)) return null;
+        return () -> registry.removeCancellationObserver(this, taskId, observer);
     }
 
     public boolean isCancellationRequested() {

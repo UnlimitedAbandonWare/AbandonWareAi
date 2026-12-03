@@ -8,6 +8,7 @@ import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.nlp.KoreanQueryNormalizer;
 import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
@@ -26,6 +27,7 @@ import org.springframework.stereotype.Component;
 import java.net.URI;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,6 +47,11 @@ public class RagEvidenceAttributionService {
             "\\b(?i:NASA)(?:의)?\\s+(?i:아르테미스|Artemis)(?:의)?\\s+(?i:(VIII|VII|VI|IV|III|II|IX|V|X|I))"
                     + "(?=(?:임무|미션|의|은|는|이|가)?(?![\\p{L}\\p{N}]))");
     private static final Pattern NASA_AUTHORITY_ANCHOR = Pattern.compile("\\bNASA\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern INDEPENDENT_SOURCES = Pattern.compile(
+            "(?iu)\\b(?:two|2|multiple)\\s+(?:(?:distinct|independent|different|official|reputable)\\s+)*"
+                    + "(?:sources?|documents?|references?)\\b|교차\\s*검증"
+                    + "|(?:출처|문서|자료)\\s*(?:두|2)\\s*(?:곳|개|건)"
+                    + "|(?:두|2)\\s*(?:(?:곳|개|건)의?\\s*)?(?:(?:독립|별개)\\s*)?(?:출처|문서|자료)");
     private static final Pattern COMPARISON_QUERY = Pattern.compile(
             "비교|대조|차이|및|말고|빼고|제외|비공식|\\b(?:and|versus|vs|compare|contrast|unofficial)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern MARKER_PATTERN = Pattern.compile("\\[([WVD])(\\d+)]");
@@ -313,11 +320,19 @@ public class RagEvidenceAttributionService {
         List<String> vectorLines = new ArrayList<>();
         List<String> kbLines = new ArrayList<>();
         boolean dynamic = TraceStore.get("rag.dynamic.route") != null;
+        var guard = GuardContextHolder.getOrDefault();
+        var parsedAliases = explicitCoverageAliases(question);
+        boolean hasAcceptedAliases = parsedAliases != null && !parsedAliases.alternates().isEmpty()
+                && evidenceGate != null && javaSource == null && nasaMission == null
+                && !followUp && !singleAttachmentScope
+                && domain != null && domain.isLowRisk() && !guard.isHighRiskQuery() && !guard.isSensitiveTopic()
+                && !guard.isOfficialOnly() && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()));
+        String relevanceQuery = parsedAliases != null && !hasAcceptedAliases ? parsedAliases.anchors() : question;
         List<Candidate> relevant = filteredCitableCandidates(question, candidates);
         if (dynamic && javaSource == null && nasaMission == null && !followUp
-                && explicitCoverageAliases(question) == null
+                && !hasAcceptedAliases
                 && !strictNamedOfficialEvidencePrompt(question)) {
-            relevant = relevant.stream().filter(candidate -> sharesCoverageAnchor(question, candidate)).toList();
+            relevant = relevant.stream().filter(candidate -> sharesCoverageAnchor(relevanceQuery, candidate)).toList();
         }
         List<Candidate> coverageCandidates = !dynamic && javaSource == null && nasaMission == null
                 ? candidates : relevant;
@@ -341,17 +356,13 @@ public class RagEvidenceAttributionService {
         List<Candidate> filteredCandidates = List.of();
         int filteredDistinctLocatorCount;
         try {
-            var guard = GuardContextHolder.getOrDefault();
             Integer callerCitationMin = guard.getMinCitations();
             int singleSourceMinimum = callerCitationMin == null ? 1 : Math.max(1, callerCitationMin);
-            var aliases = evidenceGate != null && javaSource == null && nasaMission == null
-                    && !followUp && !singleAttachmentScope
-                    && domain != null && domain.isLowRisk() && !guard.isHighRiskQuery() && !guard.isSensitiveTopic()
-                    && !guard.isOfficialOnly() && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()))
-                    ? explicitCoverageAliases(question) : null;
+            boolean autoDefaultPlan = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
+            var aliases = hasAcceptedAliases ? parsedAliases : null;
             if (aliases == null) {
                 evidencePassed = evidenceGate == null ? (!dynamic || !relevant.isEmpty()) : evidenceGate.hasSufficientCoverage(
-                        lexicalCoverageQuestion(question), vectorLines, List.of(), kbLines,
+                        lexicalCoverageQuestion(relevanceQuery), vectorLines, List.of(), kbLines,
                         followUp, domain == null ? QueryDomain.GENERAL : domain);
             }
             filteredCandidates = relevant;
@@ -384,14 +395,27 @@ public class RagEvidenceAttributionService {
                                 .map(line -> line.replace("아르테미스", "Artemis")).toList(),
                         followUp, domain);
             }
-            if (singleAttachmentScope && domain != null && domain != QueryDomain.SENSITIVE
-                    && !GuardContextHolder.getOrDefault().isHighRiskQuery()
+            boolean singleOwnedSource = singleAttachmentScope && domain != null && domain != QueryDomain.SENSITIVE
+                    && !guard.isHighRiskQuery()
                     && !filteredCandidates.isEmpty() && filteredCandidates.size() == candidates.size()
                     && filteredCandidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
                             && c.metadata.attachment() != null)
-                    && filteredCandidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1) {
-                // The request named a closed corpus of one owned document. Additional sources cannot corroborate it.
-                citationMin = singleSourceMinimum;
+                    && filteredCandidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
+            boolean corroborationRequested = false;
+            if (singleOwnedSource) {
+                String originalQuestion = guard.getUserQuery() == null ? question : guard.getUserQuery();
+                corroborationRequested = originalQuestion != null
+                        && INDEPENDENT_SOURCES.matcher(originalQuestion).find();
+                Integer requiredMinimum = guard.getNonPlanMinCitations();
+                boolean advisoryPlanMinimum = autoDefaultPlan && "safe.v1".equals(TraceStore.get("plan.id"))
+                        && !guard.isSensitiveTopic() && !"STRICT".equalsIgnoreCase(guard.getMode())
+                        && !ChatRunExecutionContext.requiresStrictCitations();
+                int required = requiredMinimum == null ? 1 : Math.max(1, requiredMinimum);
+                // The lexical and final claim gates still verify the excerpt from the owned document.
+                citationMin = Math.max(required, advisoryPlanMinimum ? 1 : singleSourceMinimum);
+                if (corroborationRequested) {
+                    citationMin = Math.max(2, citationMin);
+                }
             }
             if (javaSource != null && domain != null && domain.isLowRisk()
                     && !GuardContextHolder.getOrDefault().isHighRiskQuery()) {
@@ -404,7 +428,6 @@ public class RagEvidenceAttributionService {
                     .distinct()
                     .toList();
             filteredDistinctLocatorCount = sources.size();
-            boolean autoDefaultPlan = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
             boolean explicitOfficial = (!autoDefaultPlan && guard.isOfficialOnly())
                     || strictNamedOfficialEvidencePrompt(question);
             boolean singleCodexSource = domain != null && domain.isLowRisk()
@@ -416,6 +439,10 @@ public class RagEvidenceAttributionService {
             if (singleCodexSource) citationMin = Math.min(citationMin, filteredDistinctLocatorCount);
             citationSoftPassed = citationGate == null ? (!dynamic || sources.size() >= citationMin) : citationGate.ok(sources, citationMin, 0.0d);
             citationMinPassed = citationGate == null ? (!dynamic || sources.size() >= citationMin) : sources.size() >= citationMin;
+            if (corroborationRequested) {
+                // Several citations from one document cannot corroborate it.
+                citationMinPassed = false;
+            }
             int strictMin = strictMinCitations();
             unverifiedCitation = singleCodexSource || citationMin < strictMin
                     && sources.size() >= citationMin
@@ -493,49 +520,47 @@ public class RagEvidenceAttributionService {
             usedMarkers.add(matcher.group(1) + matcher.group(2));
         }
 
-        List<RagEvidenceMetadata> selected;
-        if (usedMarkers.isEmpty()) {
-            Set<String> seenLocators = new LinkedHashSet<>();
-            selected = evidence.stream()
-                    .filter(e -> e != null && e.marker() != null)
-                    .filter(e -> {
-                        String locator = locatorKey(e);
-                        return locator != null && seenLocators.add(locator);
-                    })
-                    .limit(3)
-                    .toList();
-        } else {
-            selected = evidence.stream()
-                    .filter(e -> e != null && e.marker() != null)
-                    .filter(e -> usedMarkers.contains(e.marker()))
-                    .limit(MAX_APPENDIX_LINES)
-                    .toList();
-            if (selected.size() < usedMarkers.size()) {
-                try {
-                    TraceStore.put("rag.evidence.appendix.markerMismatch", true);
-                    TraceStore.put("rag.evidence.appendix.requestedMarkerCount", usedMarkers.size());
-                    TraceStore.put("rag.evidence.appendix.matchedMarkerCount", selected.size());
-                } catch (Throwable ignore) {
-                    log.debug("[RagEvidenceAttributionService] fail-soft stage={}", "appendix.markerMismatchTrace");
-                    RagEvidenceTraceSuppressions.trace("appendix.markerMismatchTrace", ignore);
-                }
+        boolean explicitMarkers = !usedMarkers.isEmpty();
+        int limit = explicitMarkers ? MAX_APPENDIX_LINES : 3;
+        Set<String> matchedMarkers = new LinkedHashSet<>();
+        Set<String> seenLocators = new LinkedHashSet<>();
+        Set<String> seenLocatorlessMarkers = new LinkedHashSet<>();
+        List<RagEvidenceMetadata> selected = new ArrayList<>();
+        int dedupedCount = 0;
+        for (RagEvidenceMetadata item : evidence) {
+            if (item == null || item.marker() == null) continue;
+            if (explicitMarkers && !usedMarkers.contains(item.marker())) continue;
+            matchedMarkers.add(item.marker());
+            String locator = locatorKey(item);
+            if (locator == null && !explicitMarkers) continue;
+            boolean unique = locator == null ? seenLocatorlessMarkers.add(item.marker()) : seenLocators.add(locator);
+            if (!unique) {
+                dedupedCount++;
+            } else if (selected.size() < limit) {
+                selected.add(item);
             }
-        }
-        if (selected.isEmpty()) {
-            return answer;
         }
 
         try {
-            TraceStore.put("rag.evidence.appendix.count", selected.size());
-            TraceStore.put("rag.evidence.appendix.mode", usedMarkers.isEmpty() ? "top_passed_no_markers" : "answer_markers");
-            appendBreadcrumb("RagEvidenceAttributionService", "answer_appendix", Map.of(
-                    "selectedCount", selected.size(),
-                    "markerMode", usedMarkers.isEmpty() ? "top_passed_no_markers" : "answer_markers"));
+            TraceStore.put("rag.evidence.appendix.dedupedCount", dedupedCount);
+            if (explicitMarkers && matchedMarkers.size() < usedMarkers.size()) {
+                TraceStore.put("rag.evidence.appendix.markerMismatch", true);
+                TraceStore.put("rag.evidence.appendix.requestedMarkerCount", usedMarkers.size());
+                TraceStore.put("rag.evidence.appendix.matchedMarkerCount", matchedMarkers.size());
+            }
+            if (!selected.isEmpty()) {
+                String mode = explicitMarkers ? "answer_markers" : "top_passed_no_markers";
+                TraceStore.put("rag.evidence.appendix.count", selected.size());
+                TraceStore.put("rag.evidence.appendix.mode", mode);
+                appendBreadcrumb("RagEvidenceAttributionService", "answer_appendix", Map.of(
+                        "selectedCount", selected.size(), "markerMode", mode));
+            }
         } catch (Throwable ignore) {
             log.debug("[RagEvidenceAttributionService] fail-soft stage={}", "appendix.trace");
             RagEvidenceTraceSuppressions.trace("appendix.trace", ignore);
         }
 
+        if (selected.isEmpty()) return answer;
         StringBuilder sb = new StringBuilder(trimmed);
         sb.append("\n\n---\n### Sources\n");
         for (RagEvidenceMetadata item : selected) {
@@ -549,14 +574,24 @@ public class RagEvidenceAttributionService {
     /** Rebind admitted markers to the exact inputs that produced them before relation analysis. */
     public List<RelationPassage> relationPassages(List<RagEvidenceMetadata> evidence,
             List<Content> webDocs, List<Content> vectorDocs, List<Document> localDocs) {
+        return relationPassages(evidence, webDocs, vectorDocs, localDocs, Set.of());
+    }
+
+    public List<RelationPassage> relationPassages(List<RagEvidenceMetadata> evidence,
+            List<Content> webDocs, List<Content> vectorDocs, List<Document> localDocs,
+            Set<String> prioritizedOriginals) {
         if (evidence == null || evidence.isEmpty()) return List.of();
         var admitted = new java.util.HashSet<>(evidence);
         List<Candidate> candidates = new ArrayList<>();
         candidates.addAll(fromContents("WEB", "W", webDocs));
         candidates.addAll(fromContents("VECTOR", "V", vectorDocs));
         candidates.addAll(fromDocuments("LOCAL_DOC", "D", localDocs));
-        return candidates.stream().filter(candidate -> admitted.contains(candidate.metadata()))
-                .limit(24).map(candidate -> new RelationPassage(candidate.metadata(), candidate.text())).toList();
+        var bound = candidates.stream().filter(candidate -> admitted.contains(candidate.metadata()));
+        if (!prioritizedOriginals.isEmpty()) {
+            bound = bound.sorted(Comparator.comparing(candidate ->
+                    !prioritizedOriginals.contains(candidate.metadata().marker())));
+        }
+        return bound.limit(24).map(candidate -> new RelationPassage(candidate.metadata(), candidate.text())).toList();
     }
 
     public static boolean hasFinalEvidenceAppendixHeading(String answer) {
@@ -1188,19 +1223,27 @@ public class RagEvidenceAttributionService {
         while (matches.find()) {
             String anchor = matches.group(1);
             String alias = matches.group(2).toLowerCase(Locale.ROOT);
-            if (aliases.size() == 6 || aliases.putIfAbsent(anchor, alias) != null || !english.add(alias)) return null;
+            if (aliases.size() == 6 || aliases.putIfAbsent(anchor, alias) != null || !english.add(alias)) {
+                return rejectedCoverageAliases(question);
+            }
             matches.appendReplacement(unannotated, Matcher.quoteReplacement(anchor));
         }
         if (aliases.isEmpty()) return null;
         matches.appendTail(unannotated);
         String canonical = lexicalCoverageQuestion(unannotated.toString());
         var tokens = java.util.Arrays.asList(canonical.split(" "));
-        if (!tokens.containsAll(aliases.keySet())) return null;
+        if (!tokens.containsAll(aliases.keySet())) return rejectedCoverageAliases(question);
 
         var patterns = new LinkedHashMap<String, Pattern>();
         aliases.forEach((anchor, alias) -> patterns.put(anchor, Pattern.compile(
                 "(?i)(?<![\\p{L}\\p{N}_-])" + Pattern.quote(alias) + "(?![\\p{L}\\p{N}_-])")));
         return new ExplicitCoverageAliases(canonical, Map.copyOf(patterns));
+    }
+
+    private static ExplicitCoverageAliases rejectedCoverageAliases(String question) {
+        // Untrusted alternates cannot re-enter ordinary coverage as standalone words.
+        String anchors = EXPLICIT_LATIN_ALTERNATE.matcher(question).replaceAll("$1");
+        return new ExplicitCoverageAliases(lexicalCoverageQuestion(anchors), Map.of());
     }
 
     private Optional<List<Candidate>> versionedPassages(String question, List<Candidate> candidates,

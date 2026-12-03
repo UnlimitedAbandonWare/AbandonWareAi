@@ -890,8 +890,9 @@ def recommend_model(task, difficulty=None, priority=None, balance_flash=True,
 
 
 def route_task(task, balance_flash=True, registry=None, queue_state=None, history=None,
-               primary=None, verifier=None, free_policy=None, free_catalog=None, now=None):
-    """Return a copy of normalized task enriched with priority/difficulty/model/toolRoute."""
+               primary=None, verifier=None, free_policy=None, free_catalog=None, now=None, *,
+               include_tool_route=True):
+    """Add priority, difficulty, model and optionally live tool candidates."""
     out = dict(task)
     pri = parse_priority(out.get("priority"), 1 if out.get("access") == "edit" else 2)
     diff = infer_difficulty(out)
@@ -903,7 +904,8 @@ def route_task(task, balance_flash=True, registry=None, queue_state=None, histor
     out["difficulty"] = diff
     out["model"] = model
     out["routeReason"] = reason
-    out["toolRoute"] = resolve_tool_route(out, registry=registry, health_snapshot=queue_state, history=history)
+    if include_tool_route:
+        out["toolRoute"] = resolve_tool_route(out, registry=registry, health_snapshot=queue_state, history=history)
     return out
 
 

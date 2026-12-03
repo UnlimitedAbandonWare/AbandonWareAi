@@ -456,9 +456,18 @@ public class DynamicChatModelFactory {
     public ChatModel oauthForChat(String modelName, long timeoutMs, String responseLength) {
         if (chatGptOAuth == null) throw ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
         ChatModel selected = responseLength == null ? chatGptOAuth.modelFor(modelName, timeoutMs)
-                : chatGptOAuth.modelFor(modelName, timeoutMs, responseLength);
+                : chatGptOAuth.modelFor(modelName, timeoutMs, responseLength, needsElevatedSolReasoning(modelName));
         CONFIGURED_MODEL_IDS.put(selected, new ConfiguredModelIdentity(modelName, null, null, null, null));
         return selected;
+    }
+
+    private static boolean needsElevatedSolReasoning(String route) {
+        if (!"gpt-6.2-sol".equals(ChatGptOAuthRegistration.model(route))) return false;
+        var request = com.example.lms.service.guard.GuardContextHolder.get();
+        if (request == null || !org.springframework.util.StringUtils.hasText(request.getUserQuery())) return false;
+        var intent = com.example.lms.nlp.QueryIntentSignals.analyze(request.getUserQuery());
+        return !intent.hypotheticalOrQuoted() && (intent.hasExternalComparisonCue() || intent.hasMultiHopRelationCue()
+                || (intent.compound() && (intent.hasRecencyCue() || intent.hasTimeSensitiveFactCue())));
     }
 
     public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,

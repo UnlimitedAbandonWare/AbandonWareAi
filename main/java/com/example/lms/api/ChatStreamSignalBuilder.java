@@ -17,6 +17,9 @@ final class ChatStreamSignalBuilder {
     private static final long SLOW_MODEL_TOOK_MS = 60_000L;
     static final String REQUEST_ATTEMPT_SUMMARY_KEY = "llm.requestAttempt.summary.v1";
     private static final int REQUEST_ATTEMPT_SUMMARY_CAPACITY = 8;
+    private static final Set<String> PUBLIC_TRANSFORMER_IDS = Set.of(
+            "intake", "route", "rewrite", "retrieve", "compress", "rerank", "compose", "model", "recover");
+    private static final Set<String> PUBLIC_REWRITE_STATUSES = Set.of("done", "warn", "running");
 
     private static final System.Logger LOG = System.getLogger(ChatStreamSignalBuilder.class.getName());
 
@@ -515,8 +518,9 @@ final class ChatStreamSignalBuilder {
             ChatStreamEvent.DebugFxSignal debugFxSignal) {
         String streamCode = statusSignal == null ? null : statusSignal.code();
         String streamStatus = streamStatus(streamCode);
-        boolean complete = "complete".equalsIgnoreCase(streamCode) || "final".equalsIgnoreCase(streamCode)
-                || "finalizing".equalsIgnoreCase(streamCode);
+        boolean terminalComplete = "complete".equalsIgnoreCase(streamCode) || "final".equalsIgnoreCase(streamCode);
+        boolean finalizing = "finalizing".equalsIgnoreCase(streamCode);
+        boolean complete = terminalComplete || finalizing;
         boolean cancelled = "cancelled".equalsIgnoreCase(streamCode);
         boolean error = "error".equalsIgnoreCase(streamCode) || cancelled;
         boolean modelTerminal = complete;
@@ -544,20 +548,25 @@ final class ChatStreamSignalBuilder {
         String modelBlockReason = observedFallbackRecovery
                 ? observedModelReason
                 : firstNonBlank(boundaryFailure(meta, "llm"), observedModelReason);
-        String recoveryBlockStatus = observedFallbackRecovery
-                ? "done"
-                : firstNonBlank(boundaryFailure, failure, disabledReason, debugReason, copilotReason, failureTag) == null
-                        ? "done"
-                        : "warn";
-        String recoveryBlockReason = observedFallbackRecovery
-                ? observedModelReason
-                : firstNonBlank(boundaryFailure, failure, disabledReason, debugReason, copilotReason, failureTag, "ok");
-        boolean harmonyObserved = harmonyObserved(meta);
-        boolean richDebug = hasAdvancedCoreDebug(meta);
-        boolean gatewayObserved = hasAnyPrefix(meta, "llm.localEndpoint.", "llm.gateway.fallback.");
-        int gatewayOffset = gatewayObserved ? 1 : 0;
+        boolean richDebug = debugFxSignal != null;
+        String recoveryBlockStatus;
+        String recoveryBlockReason;
+        if (!richDebug || finalizing) {
+            recoveryBlockStatus = publicRecoveryStatus(meta, error, cancelled, terminalComplete, finalizing,
+                    observedFallbackRecovery, boundaryFailure, failure, disabledReason, debugReason, copilotReason, failureTag);
+            recoveryBlockReason = publicRecoveryReason(meta, recoveryBlockStatus, observedFallbackRecovery,
+                    observedModelReason, boundaryFailure, failure, disabledReason, debugReason, copilotReason, failureTag);
+        } else {
+            String recoveryFailure = firstNonBlank(boundaryFailure, failure, disabledReason,
+                    debugReason, copilotReason, failureTag);
+            recoveryBlockStatus = observedFallbackRecovery || recoveryFailure == null ? "done" : "warn";
+            recoveryBlockReason = observedFallbackRecovery ? observedModelReason : firstNonBlank(recoveryFailure, "ok");
+        }
 
         if (richDebug) {
+            boolean harmonyObserved = harmonyObserved(meta);
+            boolean gatewayObserved = hasAnyPrefix(meta, "llm.localEndpoint.", "llm.gateway.fallback.");
+            int gatewayOffset = gatewayObserved ? 1 : 0;
             List<ChatStreamEvent.TransformerBlockSignal> blocks = new ArrayList<>();
             blocks.add(block("intake", "Intake", "stream", streamStatus,
                     firstNonBlank(streamCode, "stream"), 0, statusSignal == null ? null : statusSignal.tookMs()));
@@ -614,41 +623,654 @@ final class ChatStreamSignalBuilder {
             return List.copyOf(blocks);
         }
 
-        return List.of(
-                block("intake", "Intake", "stream", streamStatus,
-                        firstNonBlank(streamCode, "stream"), 0, statusSignal == null ? null : statusSignal.tookMs()),
-                block("route", "MoE Route", "orchestration",
-                        firstNonBlank(plan, route) == null ? (complete ? "skipped" : "queued") : "done",
-                        firstNonBlank(plan, route, complete ? "not measured" : "auto"), 1, null),
-                block("retrieve", "Retrieve", "rag",
-                        boundaryStatus(meta, "search",
-                                countPositive(web) || countPositive(vector) ? "done" : (complete ? "skipped" : "queued")),
-                        firstNonBlank(boundaryFailure(meta, "search"),
-                                String.format("web=%d vector=%d", web == null ? 0 : web, vector == null ? 0 : vector)), 2, null),
-                block("compose", "Context", "prompt",
-                        boundaryStatus(meta, "prompt",
-                                countPositive(context) ? "done" : (complete ? "skipped" : "queued")),
-                        firstNonBlank(boundaryFailure(meta, "prompt"),
-                                context == null ? "context pending" : String.format("context=%d", context)), 3, null),
-                block("model", "Model", "llm",
-                        modelBlockStatus,
-                        modelBlockReason,
-                        4, modelTookMs),
-                block("recover", "Resilience", "recovery",
-                        recoveryBlockStatus,
-                        recoveryBlockReason, 5, null));
+        List<ChatStreamEvent.TransformerBlockSignal> blocks = new ArrayList<>();
+        blocks.add(block("intake", "Intake", "stream", streamStatus,
+                firstNonBlank(streamCode, "stream"), 0, statusSignal == null ? null : statusSignal.tookMs()));
+
+        String dynamicRoute = dynamicRagRoute(meta);
+        boolean retrievalEvidenceWithoutRoute = dynamicRoute == null
+                && (countPositive(web) || countPositive(vector) || retrievalReceiptsObserved(meta, pipelineSnapshot));
+        String routeStatus = dynamicRoute != null ? "done"
+                : retrievalEvidenceWithoutRoute ? "warn"
+                : complete ? "skipped" : "queued";
+        String routeReason = dynamicRoute != null
+                ? joinNonBlank("_", dynamicRoute, safeString(value(meta, "rag.dynamic.routeReason")))
+                : firstNonBlank(
+                        retrievalEvidenceWithoutRoute ? "route_unobserved" : null,
+                        complete ? "route_not_observed" : "route_pending");
+        blocks.add(block("route", "MoE Route", "orchestration", routeStatus, routeReason, 1, null));
+
+        int order = 2;
+        if (queryRewriteExecutionObserved(meta)) {
+            blocks.add(block("rewrite", "Query Rewrite", "query", "done",
+                    queryRewriteReason(meta), order++, null));
+        }
+
+        RetrievalStage retrieval = publicRetrievalStage(meta, pipelineSnapshot, complete, dynamicRoute, web, vector);
+        blocks.add(block("retrieve", "Retrieve", "rag", retrieval.status(), retrieval.reason(), order++, null));
+
+        CompressionStage compression = publicCompressionStage(meta);
+        if (compression.observed()) {
+            blocks.add(block("compress", "Compress", "compression", compression.status(), compression.reason(), order++, null));
+        }
+
+        RerankStage rerank = publicRerankStage(meta, pipelineSnapshot);
+        if (rerank.observed()) {
+            blocks.add(block("rerank", "Rerank", "rerank", rerank.status(), rerank.reason(), order++, null));
+        }
+
+        blocks.add(block("compose", "Context", "prompt",
+                boundaryStatus(meta, "prompt",
+                        countPositive(context) ? "done" : (complete ? "skipped" : "queued")),
+                firstNonBlank(boundaryFailure(meta, "prompt"),
+                        context == null ? "context pending" : String.format("context=%d", context)), order++, null));
+        blocks.add(block("model", "Model", "llm",
+                modelBlockStatus,
+                modelBlockReason,
+                order++, modelTookMs));
+
+        blocks.add(block("recover", "Resilience", "recovery", recoveryBlockStatus, recoveryBlockReason, order, null));
+        return List.copyOf(blocks);
     }
 
-    private static boolean hasAdvancedCoreDebug(Map<String, Object> meta) {
-        if (meta == null || meta.isEmpty()) {
+    static List<ChatStreamEvent.TransformerBlockSignal> projectPublicTransformerBlocks(
+            List<ChatStreamEvent.TransformerBlockSignal> blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return List.of();
+        }
+        boolean hasRoute = blocks.stream().anyMatch(b -> "route".equals(b.id()));
+        List<ChatStreamEvent.TransformerBlockSignal> projected = new ArrayList<>();
+        for (ChatStreamEvent.TransformerBlockSignal b : blocks) {
+            String id = b.id();
+            String label = b.label();
+            if ("plan".equals(id) && !hasRoute) {
+                id = "route";
+                label = "MoE Route";
+            }
+            if (id == null || !PUBLIC_TRANSFORMER_IDS.contains(id)) {
+                continue;
+            }
+            if ("rewrite".equals(id) && (b.status() == null || !PUBLIC_REWRITE_STATUSES.contains(b.status()))) {
+                continue;
+            }
+            if ("rerank".equals(id) && "rerank-pending".equals(b.reason())
+                    && ("queued".equals(b.status()) || "skipped".equals(b.status()))) {
+                continue;
+            }
+            projected.add(block(id, label, b.phase(), b.status(),
+                    SafeRedactor.traceLabelOrFallback(b.reason(), "ok"), projected.size(), b.tookMs()));
+        }
+        return List.copyOf(projected);
+    }
+
+    private record RetrievalStage(String status, String reason) {}
+    private record CompressionStage(boolean observed, String status, String reason) {}
+    private record RerankStage(boolean observed, String status, String reason) {}
+
+    private static String dynamicRagRoute(Map<String, Object> meta) {
+        String route = safeString(value(meta, "rag.dynamic.route"));
+        if (route == null) {
+            return null;
+        }
+        String normalized = route.toUpperCase(Locale.ROOT);
+        return Set.of("DIRECT_ANSWER", "LITE_RAG", "WEB_SEARCH_RAG", "GRAPH_RAG", "HYBRID_AGENTIC_RAG")
+                .contains(normalized) ? normalized : null;
+    }
+
+    private static boolean retrievalReceiptsObserved(Map<String, Object> meta,
+                                                     ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        return explicitSubsystemState(meta, "chat.subsystem.legacyWebState") != null
+                || explicitSubsystemState(meta, "chat.subsystem.codexWebState") != null
+                || explicitSubsystemState(meta, "chat.subsystem.vectorRagState") != null
+                || explicitSubsystemState(meta, "chat.subsystem.graphRagState") != null
+                || truthy(value(meta, "rag.dynamic.kgActivated"))
+                || truthy(value(meta, "web.codex.searchCallObserved"))
+                || countPositive(countValue(value(meta, "web.codex.sourcesCount")))
+                || fusionMethod(meta, pipelineSnapshot) != null
+                || vectorRetrievalRowsObserved(pipelineSnapshot)
+                || providerRowsObserved(pipelineSnapshot);
+    }
+
+    private static boolean providerRowsObserved(ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        return pipelineSnapshot != null && pipelineSnapshot.agentWebSearch() != null
+                && pipelineSnapshot.agentWebSearch().providers() != null
+                && !pipelineSnapshot.agentWebSearch().providers().isEmpty();
+    }
+
+    private static boolean vectorRetrievalRowsObserved(ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        return pipelineSnapshot != null && pipelineSnapshot.vectorRetrievals() != null
+                && !pipelineSnapshot.vectorRetrievals().isEmpty();
+    }
+
+    private static boolean queryRewriteExecutionObserved(Map<String, Object> meta) {
+        int variants = Math.max(
+                numberAsInt(value(meta, "queryTransformer.subQueries.superTokens.branchCount"), 0),
+                Math.max(numberAsInt(value(meta, "queryTransformer.subQueries.superTokens.tokenCount"), 0),
+                Math.max(numberAsInt(value(meta, "queryTransformer.subQueries.superTokens.subModelCount"), 0),
+                Math.max(numberAsInt(value(meta, "queryTransformer.subQueries.superTokens.branchTitleCount"), 0),
+                Math.max(numberAsInt(value(meta, "queryTransformer.subQueries.refined.count"), 0),
+                         numberAsInt(value(meta, "queryTransformer.subQueries.fallback.count"), 0))))));
+        if (variants > 0) {
+            return true;
+        }
+        String transformReason = safeString(value(meta, "chat.search.transformReason"));
+        if ("query_rewrite".equals(transformReason) || "entity_identity_lookup".equals(transformReason)) {
+            return true;
+        }
+        return "SELF_ASK".equals(safeString(value(meta, "executionMode.effective")))
+                && numberAsInt(value(meta, "executionMode.queryCount"), 0) > 0;
+    }
+
+    private static RetrievalStage publicRetrievalStage(Map<String, Object> meta,
+                                                       ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
+                                                       boolean complete, String dynamicRoute,
+                                                       Integer webCount, Integer vectorCount) {
+        String webState = webLaneState(meta, pipelineSnapshot, webCount);
+        String codexState = codexLaneState(meta);
+        String vectorState = vectorLaneState(meta, pipelineSnapshot, vectorCount);
+        String graphState = graphLaneState(meta);
+        boolean anyObserved = webState != null || codexState != null || vectorState != null || graphState != null;
+        boolean anyExecuted = subsystemExecuted(webState) || subsystemExecuted(codexState)
+                || subsystemExecuted(vectorState) || subsystemExecuted(graphState);
+        boolean anyEvidence = countPositive(webCount) || countPositive(vectorCount)
+                || "VERIFIED_OK".equals(webState) || "VERIFIED_OK".equals(codexState)
+                || "VERIFIED_OK".equals(vectorState) || "VERIFIED_OK".equals(graphState);
+        boolean anyFallback = "RECOVERED_BY_FALLBACK".equals(webState) || "RECOVERED_BY_FALLBACK".equals(codexState)
+                || "RECOVERED_BY_FALLBACK".equals(vectorState) || "RECOVERED_BY_FALLBACK".equals(graphState)
+                || truthy(value(meta, "web.codex.rescuedLegacyFailure")) || providerMaskObserved(pipelineSnapshot);
+        boolean anyFailure = subsystemFailure(webState) || subsystemFailure(codexState)
+                || subsystemFailure(vectorState) || subsystemFailure(graphState);
+        String overallState = explicitSubsystemState(meta, "chat.subsystem.overallState");
+        if (!anyObserved) {
+            anyFallback |= "RECOVERED_BY_FALLBACK".equals(overallState);
+            anyFailure |= subsystemFailure(overallState);
+        }
+        boolean direct = "DIRECT_ANSWER".equals(dynamicRoute);
+        String laneReason = retrievalLaneReason(webState, codexState, vectorState, graphState, webCount, vectorCount);
+        if ("receipt_unobserved".equals(laneReason) && overallState != null) {
+            laneReason = "overall:" + laneStateAbbrev(overallState);
+        }
+        if (direct && !anyExecuted && !anyEvidence) {
+            return new RetrievalStage("skipped", "direct_answer");
+        }
+        if (anyFallback || anyFailure) {
+            return new RetrievalStage("warn", laneReason);
+        }
+        if (anyExecuted || anyEvidence) {
+            return new RetrievalStage("done", laneReason);
+        }
+        if (anyObserved) {
+            return new RetrievalStage("skipped", laneReason);
+        }
+        if (dynamicRoute != null) {
+            return new RetrievalStage(complete ? "warn" : "active",
+                    complete ? "retrieval_receipt_missing" : "retrieval_pending");
+        }
+        return new RetrievalStage(complete ? "skipped" : "queued",
+                complete ? "retrieval_not_observed" : "retrieval_pending");
+    }
+
+    private static boolean subsystemExecuted(String state) {
+        return state != null && !"SKIPPED_BY_POLICY".equals(state);
+    }
+
+    private static boolean subsystemFailure(String state) {
+        return state != null && Set.of("EXECUTION_FAILED", "AUTH_OR_QUOTA_LIMITED", "PARTIAL_WITH_RESIDUAL_FAILURE",
+                "BUDGET_EXHAUSTED", "PROVIDER_BUSY").contains(state);
+    }
+
+    private static String explicitSubsystemState(Map<String, Object> meta, String key) {
+        String state = safeString(value(meta, key));
+        return state != null && Set.of("VERIFIED_OK", "SKIPPED_BY_POLICY", "EXECUTED_NO_EVIDENCE", "EXECUTION_FAILED",
+                "AUTH_OR_QUOTA_LIMITED", "RECOVERED_BY_FALLBACK", "PARTIAL_WITH_RESIDUAL_FAILURE",
+                "BUDGET_EXHAUSTED", "PROVIDER_BUSY").contains(state) ? state : null;
+    }
+
+    private static String webLaneState(Map<String, Object> meta,
+                                       ChatStreamEvent.PipelineSnapshot pipelineSnapshot, Integer webCount) {
+        String explicit = explicitSubsystemState(meta, "chat.subsystem.legacyWebState");
+        if (explicit != null) {
+            return explicit;
+        }
+        if (providerRowsObserved(pipelineSnapshot)) {
+            boolean ok = false;
+            boolean failure = false;
+            boolean empty = false;
+            boolean skipped = false;
+            boolean masked = false;
+            for (ChatStreamEvent.SearchProviderSnapshot row : pipelineSnapshot.agentWebSearch().providers()) {
+                if (row == null) {
+                    continue;
+                }
+                String outcome = row.outcome();
+                ok |= "OK".equals(outcome) || "CACHE_HIT".equals(outcome);
+                failure |= "FAIL_SOFT".equals(outcome);
+                empty |= "TRUE_ZERO".equals(outcome) || "FILTER_ZERO".equals(outcome) || "UNKNOWN".equals(outcome);
+                skipped |= "SKIPPED".equals(outcome);
+                masked |= row.maskedBy() != null;
+            }
+            if (masked && ok) {
+                return "RECOVERED_BY_FALLBACK";
+            }
+            if (failure && ok) {
+                return "PARTIAL_WITH_RESIDUAL_FAILURE";
+            }
+            if (failure) {
+                return "EXECUTION_FAILED";
+            }
+            if (ok) {
+                return "VERIFIED_OK";
+            }
+            if (empty) {
+                return "EXECUTED_NO_EVIDENCE";
+            }
+            if (skipped) {
+                return "SKIPPED_BY_POLICY";
+            }
+        }
+        return countPositive(webCount) ? "VERIFIED_OK" : null;
+    }
+
+    private static String codexLaneState(Map<String, Object> meta) {
+        String explicit = explicitSubsystemState(meta, "chat.subsystem.codexWebState");
+        if (explicit != null) {
+            return explicit;
+        }
+        if (truthy(value(meta, "web.codex.rescuedLegacyFailure"))) {
+            return "RECOVERED_BY_FALLBACK";
+        }
+        if (truthy(value(meta, "web.codex.searchCallObserved"))
+                || countPositive(countValue(value(meta, "web.codex.sourcesCount")))
+                || countPositive(countValue(value(meta, "web.codex.contributedCount")))) {
+            return "VERIFIED_OK";
+        }
+        String control = safeString(value(meta, "web.codex.control"));
+        if ("off".equalsIgnoreCase(control) || "disabled".equalsIgnoreCase(control)) {
+            return "SKIPPED_BY_POLICY";
+        }
+        return null;
+    }
+
+    private static String vectorLaneState(Map<String, Object> meta,
+                                          ChatStreamEvent.PipelineSnapshot pipelineSnapshot, Integer vectorCount) {
+        String explicit = explicitSubsystemState(meta, "chat.subsystem.vectorRagState");
+        if (explicit != null) {
+            return explicit;
+        }
+        if (vectorRetrievalRowsObserved(pipelineSnapshot)) {
+            boolean ok = false;
+            boolean error = false;
+            boolean empty = false;
+            boolean skipped = false;
+            for (ChatStreamEvent.VectorRetrievalSnapshot row : pipelineSnapshot.vectorRetrievals()) {
+                if (row == null) {
+                    continue;
+                }
+                ok |= "OK".equals(row.outcome());
+                error |= "ERROR".equals(row.outcome());
+                empty |= "ZERO".equals(row.outcome()) || "FILTER_ZERO".equals(row.outcome()) || "UNKNOWN".equals(row.outcome());
+                skipped |= "NOT_RUN".equals(row.outcome());
+            }
+            if (error && ok) {
+                return "PARTIAL_WITH_RESIDUAL_FAILURE";
+            }
+            if (error) {
+                return "EXECUTION_FAILED";
+            }
+            if (ok) {
+                return "VERIFIED_OK";
+            }
+            if (empty) {
+                return "EXECUTED_NO_EVIDENCE";
+            }
+            if (skipped) {
+                return "SKIPPED_BY_POLICY";
+            }
+        }
+        if (!vectorRetrievalRowsObserved(pipelineSnapshot)
+                && value(meta, "vector.retrieval.executions.v1") instanceof List<?> rows && !rows.isEmpty()) {
+            boolean ok = false;
+            boolean error = false;
+            boolean empty = false;
+            boolean skipped = false;
+            int inspected = 0;
+            for (Object item : rows) {
+                if (++inspected > 32) {
+                    break;
+                }
+                if (!(item instanceof Map<?, ?> row)) {
+                    continue;
+                }
+                String outcome = safeString(row.get("outcome"));
+                ok |= "OK".equals(outcome);
+                error |= "ERROR".equals(outcome);
+                empty |= "ZERO".equals(outcome) || "FILTER_ZERO".equals(outcome) || "UNKNOWN".equals(outcome);
+                skipped |= "NOT_RUN".equals(outcome);
+            }
+            if (error && ok) {
+                return "PARTIAL_WITH_RESIDUAL_FAILURE";
+            }
+            if (error) {
+                return "EXECUTION_FAILED";
+            }
+            if (ok) {
+                return "VERIFIED_OK";
+            }
+            if (empty) {
+                return "EXECUTED_NO_EVIDENCE";
+            }
+            if (skipped) {
+                return "SKIPPED_BY_POLICY";
+            }
+        }
+        if (truthy(value(meta, "retrieval.preLlm.vector.skipped"))) {
+            return "SKIPPED_BY_POLICY";
+        }
+        return countPositive(vectorCount) ? "VERIFIED_OK" : null;
+    }
+
+    private static String graphLaneState(Map<String, Object> meta) {
+        String explicit = explicitSubsystemState(meta, "chat.subsystem.graphRagState");
+        if (explicit != null) {
+            return explicit;
+        }
+        String seededStatus = safeString(value(meta, "retrieval.kg.seeded.status"));
+        if (seededStatus != null) {
+            String normalized = seededStatus.toLowerCase(Locale.ROOT);
+            if (normalized.contains("partial")) {
+                return "PARTIAL_WITH_RESIDUAL_FAILURE";
+            }
+            if (normalized.contains("fail") || normalized.contains("error") || normalized.contains("deadline")
+                    || normalized.contains("timeout") || normalized.contains("unavailable")) {
+                return "EXECUTION_FAILED";
+            }
+            if (normalized.contains("ok") || normalized.contains("complete") || normalized.contains("seeded")) {
+                return "VERIFIED_OK";
+            }
+        }
+        if (truthy(value(meta, "rag.dynamic.kgActivated"))) {
+            return "EXECUTED_NO_EVIDENCE";
+        }
+        String kgReason = safeString(value(meta, "rag.dynamic.kgReason"));
+        if ("disabled_by_request".equals(kgReason) || "excluded_by_plan".equals(kgReason)) {
+            return "SKIPPED_BY_POLICY";
+        }
+        if ("retriever_unavailable".equals(kgReason)) {
+            return "EXECUTION_FAILED";
+        }
+        return null;
+    }
+
+    private static String retrievalLaneReason(String webState, String codexState, String vectorState, String graphState,
+                                              Integer webCount, Integer vectorCount) {
+        List<String> parts = new ArrayList<>();
+        addLaneReason(parts, "web", webState, webCount);
+        addLaneReason(parts, "codex", codexState, null);
+        addLaneReason(parts, "vec", vectorState, vectorCount);
+        addLaneReason(parts, "kg", graphState, null);
+        if (parts.isEmpty()) {
+            return "receipt_unobserved";
+        }
+        String summary = String.join("_", parts);
+        return summary.length() <= 76 ? summary : summary.substring(0, 76);
+    }
+
+    private static void addLaneReason(List<String> parts, String lane, String state, Integer count) {
+        if (state == null) {
+            return;
+        }
+        String token = lane + ":" + laneStateAbbrev(state);
+        if (countPositive(count)) {
+            token += ":" + count;
+        }
+        parts.add(token);
+    }
+
+    private static String laneStateAbbrev(String state) {
+        return switch (state == null ? "" : state) {
+            case "VERIFIED_OK" -> "ok";
+            case "SKIPPED_BY_POLICY" -> "skip";
+            case "EXECUTED_NO_EVIDENCE" -> "empty";
+            case "EXECUTION_FAILED" -> "fail";
+            case "AUTH_OR_QUOTA_LIMITED" -> "auth";
+            case "RECOVERED_BY_FALLBACK" -> "fallback";
+            case "PARTIAL_WITH_RESIDUAL_FAILURE" -> "partial";
+            case "BUDGET_EXHAUSTED" -> "budget";
+            case "PROVIDER_BUSY" -> "busy";
+            default -> "unknown";
+        };
+    }
+
+    private static boolean providerMaskObserved(ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        if (!providerRowsObserved(pipelineSnapshot)) {
             return false;
         }
-        return hasAnyPrefix(meta, "llm.localEndpoint.", "llm.gateway.fallback.", "overdrive.", "rag.anchor.", "anchor.", "dpp.", "hypernova.dpp", "rerank.",
-                "llm.fastBail", "llm.error.", "llm.endpoint.", "llm.modelGuard.", "llm.model.policy.",
-                "llm.defaultModel.", "llm.client.", "llm.ollamaNative.", "llm.gateway.route.", "modelGuard.",
-                "cfvm.", "supabase.", "failureTags", "dbg.copilot.", "queryTransformer.subQueries.superTokens.",
-                "mla.breadcrumb.step.", "ml.breadcrumbs.v1", "chat.harmony.", "harmony.score.",
-                "rag.answerQuality.", "debug.ai.metrics.virtualMatrix.");
+        for (ChatStreamEvent.SearchProviderSnapshot row : pipelineSnapshot.agentWebSearch().providers()) {
+            if (row != null && row.maskedBy() != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static CompressionStage publicCompressionStage(Map<String, Object> meta) {
+        boolean documentCompression = truthy(value(meta, "rag.compress.applied"));
+        boolean documentTraceObserved = value(meta, "rag.compress.applied") != null
+                || value(meta, "rag.compress.beforeDocs") != null
+                || value(meta, "rag.compress.afterDocs") != null;
+        boolean memoryCompression = truthy(value(meta, "prompt.memory.compressor.activated"));
+        String memoryReason = safeString(value(meta, "prompt.memory.compressor.reason"));
+        boolean memoryTraceObserved = value(meta, "prompt.memory.compressor.activated") != null
+                || value(meta, "prompt.memory.compressor.inputLen") != null
+                || value(meta, "prompt.memory.compressor.outputLen") != null
+                || memoryReason != null;
+        if (!documentTraceObserved && !memoryTraceObserved) {
+            return new CompressionStage(false, "skipped", "compression_unobserved");
+        }
+        int beforeDocs = numberAsInt(value(meta, "rag.compress.beforeDocs"), -1);
+        int afterDocs = numberAsInt(value(meta, "rag.compress.afterDocs"), -1);
+        int memoryInput = numberAsInt(value(meta, "prompt.memory.compressor.inputLen"), -1);
+        int memoryOutput = numberAsInt(value(meta, "prompt.memory.compressor.outputLen"), -1);
+        boolean anomaly = beforeDocs >= 0 && afterDocs >= 0 && afterDocs > beforeDocs
+                || memoryInput >= 0 && memoryOutput >= 0 && memoryOutput > memoryInput;
+        boolean exception = memoryReason != null && memoryReason.contains("exception");
+        List<String> parts = new ArrayList<>();
+        if (documentCompression) {
+            parts.add(beforeDocs >= 0 && afterDocs >= 0 ? "docs:" + beforeDocs + "-" + afterDocs : "docs:applied");
+        } else if (documentTraceObserved) {
+            parts.add(beforeDocs >= 0 && afterDocs >= 0 ? "docs:" + beforeDocs + "-" + afterDocs : "docs:not_applied");
+        }
+        if (memoryTraceObserved) {
+            parts.add(memoryInput >= 0 && memoryOutput >= 0 ? "mem:" + memoryInput + "-" + memoryOutput
+                    : "mem:" + firstNonBlank(memoryReason, memoryCompression ? "applied" : "not_applied"));
+        }
+        String status = exception || anomaly ? "warn"
+                : documentCompression || memoryCompression ? "done" : "skipped";
+        return new CompressionStage(true, status, String.join("_", parts));
+    }
+
+    private static RerankStage publicRerankStage(Map<String, Object> meta,
+                                                 ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        String method = fusionMethod(meta, pipelineSnapshot);
+        boolean flattenFallback = "FLATTEN_FALLBACK".equals(method);
+        boolean fusionObserved = method != null && Set.of("RRF", "WEIGHTED_RRF", "SOFTMAX").contains(method);
+        boolean dppObserved = dppRerankObserved(meta);
+        boolean ceObserved = truthy(value(meta, "rerank.ce.executed"));
+        boolean fallback = flattenFallback || truthy(value(meta, "rerank.fallback"));
+        boolean skipped = truthy(value(meta, "rerank.ce.skipped"))
+                || skippedTrace(value(meta, "rerank"));
+        if (!fusionObserved && !flattenFallback && !dppObserved && !ceObserved && !fallback && !skipped) {
+            return new RerankStage(false, "skipped", "rerank_unobserved");
+        }
+        Integer outputCount = fusionOutputCount(meta, pipelineSnapshot);
+        if (fallback) {
+            return new RerankStage(true, "warn", firstNonBlank(
+                    flattenFallback ? "fusion:flatten_fallback" : null,
+                    traceLabel(value(meta, "rerank.fallback.reason"), null),
+                    "rerank_fallback"));
+        }
+        if (fusionObserved) {
+            return new RerankStage(true, "done", "fusion:" + method.toLowerCase(Locale.ROOT)
+                    + (outputCount == null ? "" : ":" + outputCount));
+        }
+        if (dppObserved) {
+            return new RerankStage(true, "done", firstNonBlank(
+                    countReason("dpp", value(meta, "dpp.completedPasses")), "dpp:observed"));
+        }
+        if (ceObserved) {
+            return new RerankStage(true, "done", "ce:executed");
+        }
+        return new RerankStage(true, "skipped", firstNonBlank(
+                traceLabel(value(meta, "rerank.ce.skipReason"), null),
+                safeString(value(meta, "rerank")), "rerank_skipped"));
+    }
+
+    private static boolean skippedTrace(Object value) {
+        String label = safeString(value);
+        return label != null && label.startsWith("skipped");
+    }
+
+    private static boolean dppRerankObserved(Map<String, Object> meta) {
+        return numberAsInt(value(meta, "dpp.rerank.outputCount"), 0) > 0
+                || numberAsInt(value(meta, "hypernova.dppOutputCount"), 0) > 0
+                || numberAsInt(value(meta, "selfask.branchQuality.dpp.outputCount"), 0) > 0
+                || numberAsInt(value(meta, "rerank.onnx.orchestrator.selectedCount"), 0) > 0
+                || truthy(value(meta, "hypernova.dppApplied"))
+                || truthy(value(meta, "cihRag.dppApplied"))
+                || truthy(value(meta, "rerank.onnx.orchestrator.executed"));
+    }
+
+    private static String fusionMethod(Map<String, Object> meta, ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        String method = pipelineSnapshot != null && pipelineSnapshot.retrievalFusion() != null
+                ? pipelineSnapshot.retrievalFusion().method() : null;
+        if (method == null) {
+            Object row = value(meta, "retrieval.fusion.completed.v1");
+            if (row instanceof Map<?, ?> map) {
+                method = safeString(map.get("method"));
+            }
+        }
+        if (method == null) {
+            return null;
+        }
+        String normalized = method.toUpperCase(Locale.ROOT);
+        return Set.of("RRF", "WEIGHTED_RRF", "SOFTMAX", "FLATTEN_FALLBACK").contains(normalized) ? normalized : null;
+    }
+
+    private static Integer fusionOutputCount(Map<String, Object> meta, ChatStreamEvent.PipelineSnapshot pipelineSnapshot) {
+        if (pipelineSnapshot != null && pipelineSnapshot.retrievalFusion() != null) {
+            return pipelineSnapshot.retrievalFusion().outputCount();
+        }
+        Object row = value(meta, "retrieval.fusion.completed.v1");
+        if (row instanceof Map<?, ?> map) {
+            int outputCount = numberAsInt(map.get("outputCount"), -1);
+            return outputCount >= 0 ? outputCount : null;
+        }
+        return null;
+    }
+
+    private static boolean verificationObserved(Map<String, Object> meta) {
+        return value(meta, "finalAnswer.releaseAllowed") != null
+                || safeString(value(meta, "finalAnswer.releaseStatus")) != null
+                || safeString(value(meta, "finalAnswer.releaseReason")) != null
+                || safeString(value(meta, "finalAnswer.verificationStatus")) != null
+                || explicitSubsystemState(meta, "chat.subsystem.overallState") != null;
+    }
+
+    private static boolean verificationNotRequired(Map<String, Object> meta) {
+        String verificationStatus = lowerSafe(value(meta, "finalAnswer.verificationStatus"));
+        String releaseStatus = lowerSafe(value(meta, "finalAnswer.releaseStatus"));
+        String releaseReason = lowerSafe(value(meta, "finalAnswer.releaseReason"));
+        return "not_required".equals(verificationStatus) || "not_required".equals(releaseStatus)
+                || "verification_not_required".equals(releaseReason);
+    }
+
+    private static boolean verificationPassed(Map<String, Object> meta) {
+        Boolean releaseAllowed = booleanValue(value(meta, "finalAnswer.releaseAllowed"));
+        String overall = explicitSubsystemState(meta, "chat.subsystem.overallState");
+        String verificationStatus = lowerSafe(value(meta, "finalAnswer.verificationStatus"));
+        return Boolean.TRUE.equals(releaseAllowed)
+                || "VERIFIED_OK".equals(overall) || "RECOVERED_BY_FALLBACK".equals(overall)
+                || verificationStatus != null && (verificationStatus.contains("pass")
+                        || verificationStatus.contains("verified") || verificationStatus.contains("ok"));
+    }
+
+    private static boolean verificationFailed(Map<String, Object> meta) {
+        Boolean releaseAllowed = booleanValue(value(meta, "finalAnswer.releaseAllowed"));
+        String overall = explicitSubsystemState(meta, "chat.subsystem.overallState");
+        String verificationStatus = lowerSafe(value(meta, "finalAnswer.verificationStatus"));
+        String releaseStatus = lowerSafe(value(meta, "finalAnswer.releaseStatus"));
+        return Boolean.FALSE.equals(releaseAllowed)
+                || subsystemFailure(overall)
+                || verificationStatus != null && (verificationStatus.contains("fail") || verificationStatus.contains("block")
+                        || verificationStatus.contains("insufficient") || verificationStatus.contains("unverified"))
+                || releaseStatus != null && (releaseStatus.contains("hold") || releaseStatus.contains("block")
+                        || releaseStatus.contains("fail"));
+    }
+
+    private static String publicRecoveryStatus(Map<String, Object> meta, boolean error, boolean cancelled,
+                                               boolean terminalComplete, boolean finalizing,
+                                               boolean observedFallbackRecovery, String boundaryFailure,
+                                               String failure, String disabledReason, String debugReason,
+                                               String copilotReason, String failureTag) {
+        if (observedFallbackRecovery) {
+            return finalizing ? "active" : "done";
+        }
+        if (verificationFailed(meta) || firstNonBlank(boundaryFailure, failure, disabledReason,
+                debugReason, copilotReason, failureTag) != null) {
+            return "warn";
+        }
+        if (verificationNotRequired(meta)) {
+            return "skipped";
+        }
+        if (verificationPassed(meta)) {
+            return finalizing ? "active" : "done";
+        }
+        if (error || cancelled) {
+            return "warn";
+        }
+        if (terminalComplete) {
+            return verificationObserved(meta) ? "active" : "skipped";
+        }
+        return finalizing ? "active" : "queued";
+    }
+
+    private static String publicRecoveryReason(Map<String, Object> meta, String status, boolean observedFallbackRecovery,
+                                               String observedModelReason, String boundaryFailure, String failure,
+                                               String disabledReason, String debugReason, String copilotReason,
+                                               String failureTag) {
+        if (observedFallbackRecovery) {
+            return firstNonBlank(observedModelReason, "fallback_recovery");
+        }
+        if ("warn".equals(status)) {
+            return firstNonBlank(verificationReason(meta), boundaryFailure, failure, disabledReason,
+                    debugReason, copilotReason, failureTag, "verification_or_recovery_failure");
+        }
+        if ("done".equals(status)) {
+            return firstNonBlank(verificationReason(meta), "verification_release_observed");
+        }
+        if ("skipped".equals(status)) {
+            return verificationNotRequired(meta) ? firstNonBlank(verificationReason(meta), "verification_not_required")
+                    : "verification_unobserved";
+        }
+        return "active".equals(status) ? "verification_pending" : "verification_unobserved";
+    }
+
+    private static String verificationReason(Map<String, Object> meta) {
+        String releaseReason = traceLabel(value(meta, "finalAnswer.releaseReason"), null);
+        String releaseStatus = traceLabel(value(meta, "finalAnswer.releaseStatus"), null);
+        String verificationStatus = traceLabel(value(meta, "finalAnswer.verificationStatus"), null);
+        String overall = explicitSubsystemState(meta, "chat.subsystem.overallState");
+        return firstNonBlank(releaseReason, releaseStatus, verificationStatus,
+                overall == null ? null : "overall_" + laneStateAbbrev(overall));
+    }
+
+    private static String lowerSafe(Object value) {
+        String text = safeString(value);
+        return text == null ? null : text.toLowerCase(Locale.ROOT);
+    }
+
+    private static Boolean booleanValue(Object value) {
+        return value instanceof Boolean b ? b : null;
     }
 
     private static boolean hasAnyPrefix(Map<String, Object> meta, String... prefixes) {
@@ -766,7 +1388,7 @@ final class ChatStreamSignalBuilder {
     }
 
     private static String queryRewriteStatus(Map<String, Object> meta, boolean complete) {
-        if (queryRewriteObserved(meta)) {
+        if (queryRewriteExecutionObserved(meta)) {
             return "done";
         }
         return complete ? "skipped" : "queued";

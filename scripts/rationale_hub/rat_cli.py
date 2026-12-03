@@ -19,7 +19,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -29,6 +31,116 @@ import collect  # noqa: E402
 
 # Bound pending hourly notifications; snapshots remain the durable history.
 HOURLY_COMMENT_LIMIT = 48
+ISSUE_BODY_LIMIT = 60000
+_BODY_META_KEYS = ("body_truncated", "body_original_chars", "body_omitted_chars", "body_full_path")
+
+
+def _issue_body_artifact_path(body: str, item_id: str = "") -> Path:
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", item_id or "body").strip("-.") or "body"
+    return core.STORE / "issues" / "truncated" / f"{stem[:80]}-{digest}.full.md"
+
+
+def _body_truncation_marker(original_chars: int, omitted_chars: int, artifact: Path) -> str:
+    return ("\n\n---\n"
+            "[TRUNCATED: middle omitted; GitHub issue body safety limit is 60,000 chars]\n"
+            f"Original redacted body: {original_chars} chars; omitted middle: {omitted_chars} chars.\n"
+            f"Full redacted local copy: {artifact}\n"
+            "---\n\n")
+
+
+def _bound_issue_body(body: str, item_id: str = "") -> tuple[str, dict]:
+    clean, _ = core.redact(body or "")
+    if len(clean) <= ISSUE_BODY_LIMIT:
+        return clean, {}
+    artifact = _issue_body_artifact_path(clean, item_id)
+    core.atomic_write(artifact, clean)
+    upper = _body_truncation_marker(len(clean), len(clean), artifact)
+    budget = ISSUE_BODY_LIMIT - len(upper)
+    if budget < 1:
+        raise ValueError("issue_body_truncation_marker_too_long")
+    head_len = budget // 2
+    tail_len = budget - head_len
+    omitted = len(clean) - head_len - tail_len
+    marker = _body_truncation_marker(len(clean), omitted, artifact)
+    tail = clean[-tail_len:] if tail_len else ""
+    bounded = clean[:head_len] + marker + tail
+    if len(bounded) > ISSUE_BODY_LIMIT:
+        tail_len = max(0, tail_len - (len(bounded) - ISSUE_BODY_LIMIT))
+        omitted = len(clean) - head_len - tail_len
+        marker = _body_truncation_marker(len(clean), omitted, artifact)
+        tail = clean[-tail_len:] if tail_len else ""
+        bounded = clean[:head_len] + marker + tail
+    if len(bounded) > ISSUE_BODY_LIMIT:
+        raise ValueError("issue_body_truncation_failed")
+    return bounded, {"body_truncated": True, "body_original_chars": len(clean),
+                     "body_omitted_chars": omitted, "body_full_path": str(artifact)}
+
+
+def _stored_full_body(item: dict) -> str:
+    artifact = item.get("body_full_path", "")
+    if item.get("body_truncated") and artifact:
+        try:
+            base = (core.STORE / "issues" / "truncated").resolve()
+            path = Path(artifact).resolve()
+            if path.is_file() and path.is_relative_to(base):
+                return path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+    return item.get("body", "")
+
+
+def _apply_body_bound(item: dict, body: str, fallback_id: str = "") -> None:
+    prior = {key: item.get(key) for key in _BODY_META_KEYS}
+    bounded, info = _bound_issue_body(body, fallback_id or item.get("id", ""))
+    item["body"] = bounded
+    if info:
+        for key in _BODY_META_KEYS:
+            item.pop(key, None)
+        item.update(info)
+    elif not (prior.get("body_truncated") and "[TRUNCATED:" in bounded):
+        for key in _BODY_META_KEYS:
+            item.pop(key, None)
+
+
+def _normalize_pending_issue_bodies() -> dict:
+    scanned = changed = 0
+    for path in sorted((core.STORE / "issues" / "pending").glob("*.json")):
+        scanned += 1
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        before_body = item.get("body", "")
+        before_meta = {key: item.get(key) for key in _BODY_META_KEYS}
+        _apply_body_bound(item, before_body, path.stem)
+        after_meta = {key: item.get(key) for key in _BODY_META_KEYS}
+        if item["body"] == before_body and before_meta == after_meta:
+            continue
+        clean, flags = core.redact_obj(item)
+        clean["redacted"] = sorted(set(clean.get("redacted", []) + flags))
+        core.atomic_write(path, json.dumps(clean, ensure_ascii=False, indent=2) + "\n")
+        changed += 1
+    return {"scanned": scanned, "changed": changed}
+
+
+def _enqueue_issue_bounded(title: str, body: str, labels=core.LABELS, *, kind: str = "issue",
+                           key: str = "", record: str = "") -> dict:
+    bounded, info = _bound_issue_body(body)
+    item = core.enqueue_issue(title, bounded, labels, kind=kind, key=key, record=record)
+    if info:
+        item.update(info)
+        path = core.STORE / "issues" / "pending" / f"{item['id']}.json"
+        core.atomic_write(path, json.dumps(item, ensure_ascii=False, indent=2) + "\n")
+    return item
+
+
+def _flush_issues_bounded() -> dict:
+    normalized = _normalize_pending_issue_bodies()
+    result = core.flush_issues()
+    if normalized["changed"]:
+        result["normalized_bodies"] = normalized["changed"]
+    return result
 
 
 class _CommentQueueFull(RuntimeError):
@@ -53,8 +165,8 @@ def _merge_pending(target: tuple[Path, dict], sources: list[tuple[Path, dict]]) 
     path, item = target
     if any(source[1]["key"] != item["key"] for source in sources):
         raise ValueError("daily_target_mismatch")
-    bodies = [source[1]["body"] for source in sources] + [item["body"]]
-    item["body"] = "\n\n".join(dict.fromkeys(bodies))
+    bodies = [_stored_full_body(source[1]) for source in sources] + [_stored_full_body(item)]
+    _apply_body_bound(item, "\n\n".join(dict.fromkeys(bodies)), item.get("id") or path.stem)
     item["hourly_ids"] = sorted(set().union(_hourly_ids(item), *(_hourly_ids(s[1]) for s in sources)) - {""})
     clean, _ = core.redact_obj(item)
     core.atomic_write(path, json.dumps(clean, ensure_ascii=False, indent=2) + "\n")
@@ -120,14 +232,14 @@ def _enqueue_hourly(snap: dict | None) -> dict:
         parent = next((entry for entry in items if entry[1].get("key") == key), None)
         if parent:
             # Offline hours remain on the single daily issue until it is published.
-            parent[1]["body"] += "\n\n" + body
+            parent[1]["body"] = _stored_full_body(parent[1]) + "\n\n" + body
             parent[1]["hourly_ids"] = sorted((_hourly_ids(parent[1]) | {marker, title}) - {""})
             _merge_pending(parent, [])
             return {"queued": "updated"}
-        core.enqueue_issue(f"[rationale] 에이전트 흔적 {day}", body, key=key, record=marker)
+        _enqueue_issue_bounded(f"[rationale] 에이전트 흔적 {day}", body, key=key, record=marker)
         return {"queued": "issue"}
     _limit_comments(items, HOURLY_COMMENT_LIMIT - 1)
-    core.enqueue_issue(title, body, kind="comment", key=key, record=marker)
+    _enqueue_issue_bounded(title, body, kind="comment", key=key, record=marker)
     return {"queued": "comment"}
 
 
@@ -143,7 +255,7 @@ def _flush_hourly() -> dict:
         if ((item.get("kind") == "comment" and key not in known)
                 or (item.get("kind") == "issue" and (key in known or key in sent_keys))):
             raise _DailyParentUnavailable()
-    return core.flush_issues()
+    return _flush_issues_bounded()
 
 
 def pj(o) -> None:
@@ -255,9 +367,9 @@ def main(argv=None) -> int:
         elif a.cmd == "index-backups":
             pj(core.index_backups(collect.BACKUP_DIRS, core.load_config_notes([collect.DISPATCH_CFG])))
         elif a.cmd == "issue":
-            pj(core.enqueue_issue(a.title, a.body, a.labels.split(",")))
+            pj(_enqueue_issue_bounded(a.title, a.body, a.labels.split(",")))
         elif a.cmd == "flush":
-            pj(core.flush_issues())
+            pj(_flush_issues_bounded())
         elif a.cmd == "sync-ledger":
             pj(core.ledger_sync())
         elif a.cmd == "collect":

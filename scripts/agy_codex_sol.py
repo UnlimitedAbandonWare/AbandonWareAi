@@ -187,7 +187,16 @@ def resolve_codex_exe() -> Optional[Path]:
 
 
 def get_active_codex_count() -> int:
-    """Counts live 'codex exec' processes running on the machine for capacity check."""
+    """Counts live logical 'codex-exec-worker' root trees without spawning PowerShell when Agent Eye is available."""
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from scripts.orch.eye import get_shared_snapshot
+        snap = get_shared_snapshot(REPO_ROOT, ttl_ms=3000)
+        if snap.get("ok") and isinstance(snap.get("entities"), list):
+            return sum(1 for e in snap["entities"] if isinstance(e, dict) and e.get("kind") == "codex-exec-worker")
+    except Exception:
+        pass
     try:
         if os.name == "nt":
             out = subprocess.check_output(
@@ -195,7 +204,7 @@ def get_active_codex_count() -> int:
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'codex.exe' -and $_.CommandLine -like '*exec*' }).Count",
+                    "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'codex.exe' -and $_.CommandLine -match '(^|\\s)exec(\\s|$)' }).Count",
                 ],
                 text=True,
                 encoding="utf-8",
@@ -526,6 +535,7 @@ def execute_codex_sol(
     fleet_id: Optional[str] = None,
     attempt_id: int = 1,
     session_id: Optional[str] = None,
+    subscription_only: bool = False,
 ) -> Dict[str, Any]:
     """Resolve once per fresh thread. An omitted resume model inherits the native thread."""
     automatic = model is None and not session_id
@@ -558,7 +568,30 @@ def execute_codex_sol(
             "effort": resolved_effort,
         }
 
-    if automatic and model != DEFAULT_MODEL:
+    launch_env = None
+    auth_options: list[str] = []
+    if subscription_only:
+        from awx_codex_review_adapter import clean_environment
+
+        launch_env = clean_environment()
+        auth_options = [
+            "-c", 'forced_login_method="chatgpt"',
+            "-c", 'model_provider="openai"',
+            "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+            "-c", 'approval_policy="never"',
+        ]
+        try:
+            login = subprocess.run(
+                [str(codex_exe), *auth_options, "login", "status"], cwd=REPO_ROOT,
+                env=launch_env, capture_output=True, encoding="utf-8", errors="replace",
+                timeout=5, creationflags=_creationflags(),
+            )
+            observed = {login.stdout.strip(), login.stderr.strip()} - {""}
+            if login.returncode != 0 or observed != {"Logged in using ChatGPT"}:
+                return {"ok": False, "reason": "sol_oauth_unconfirmed", "providerAttempts": 0}
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "reason": "sol_oauth_unconfirmed", "providerAttempts": 0}
+    elif automatic and model != DEFAULT_MODEL:
         try:
             login = subprocess.run([str(codex_exe), "login", "status"], cwd=REPO_ROOT,
                                    capture_output=True, encoding="utf-8", errors="replace",
@@ -631,6 +664,7 @@ def execute_codex_sol(
         prompt_hint=prompt_text,
         role=role,
     )
+    argv[1:1] = auth_options
 
     start_time = dt.datetime.now()
     try:
@@ -640,6 +674,7 @@ def execute_codex_sol(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(REPO_ROOT),
+            env=launch_env,
             creationflags=_creationflags(),
         )
         exit_code, timed_out = _stream_process_to_files(
@@ -817,13 +852,14 @@ def cmd_exec(args: argparse.Namespace) -> int:
         sandbox=args.sandbox or _default_sandbox_for_role(args.role),
         fleet_id=args.fleet_id,
     )
+    banner_model = str(res.get("model") or args.model or DEFAULT_MODEL).upper()
     if res["ok"]:
-        print(f"[CODEX SOL 6.2 ULTRA SUCCESS] Session: {res.get('sessionDir')}")
+        print(f"[CODEX {banner_model} SUCCESS] Session: {res.get('sessionDir')}")
         print("\n--- Output ---")
         print(res.get("lastMessage", ""))
         return 0
     else:
-        print(f"[CODEX SOL 6.2 ULTRA FAILED] reason={res.get('reason')} exitCode={res.get('exitCode')}")
+        print(f"[CODEX {banner_model} FAILED] reason={res.get('reason')} exitCode={res.get('exitCode')}")
         return res.get("exitCode") or 1
 
 

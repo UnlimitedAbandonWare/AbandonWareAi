@@ -12,7 +12,8 @@ public final class ModelSelectionException extends IllegalArgumentException {
             "backend_timeout", "backend_unavailable", "local_model_store_unavailable",
             "local_capacity_exceeded", "gpu_device_lost", "model_circuit_open",
             "model_request_invalid", "request_cancelled",
-            "paid_model_override_required", "model_auto_blocked_stale");
+            "paid_model_override_required", "model_auto_blocked_stale",
+            "chat_oauth_required", "chat_oauth_only_transport_rejected");
     private static final LlmGatewayFailureClassifier CLASSIFIER = new LlmGatewayFailureClassifier();
     private final String code;
     private final boolean visionPreflight;
@@ -39,6 +40,8 @@ public final class ModelSelectionException extends IllegalArgumentException {
     public String userMessage() { return userMessage(code); }
     public static String userMessage(String code) {
         return switch (code == null ? "" : code) {
+            case "chat_oauth_required", "chat_oauth_only_transport_rejected" ->
+                    "이 화면의 답변과 보조 LLM 생성에는 ChatGPT OAuth 연결이 필요합니다. 연결 상태를 확인해 주세요.";
             case "rate_limited", "quota_exceeded" -> "요청이 많아 답변을 받지 못했어요. 잠시 후 다시 시도해 주세요.";
             case "backend_timeout" -> "시간 안에 답변을 받지 못했어요. 잠시 후 다시 시도해 주세요.";
             case "request_cancelled" -> "요청이 취소됐어요.";
@@ -54,6 +57,8 @@ public final class ModelSelectionException extends IllegalArgumentException {
         for (int depth = 0; current != null && depth < 20; depth++) {
             if (current instanceof LinkageError) return "backend_unavailable";
             if (current instanceof ModelSelectionException known) return known.code();
+            String policyReason = oauthOnlyPolicyReason(current);
+            if (policyReason != null) return policyReason;
             if (current.getCause() == current) break;
             current = current.getCause();
         }
@@ -63,6 +68,8 @@ public final class ModelSelectionException extends IllegalArgumentException {
         Throwable current = failure;
         for (int depth = 0; current != null && depth < 20; depth++) {
             if (current instanceof ModelSelectionException known) return known;
+            String policyReason = oauthOnlyPolicyReason(current);
+            if (policyReason != null) return new ModelSelectionException(policyReason);
             if (current.getCause() == current) break;
             current = current.getCause();
         }
@@ -102,5 +109,15 @@ public final class ModelSelectionException extends IllegalArgumentException {
             default -> "backend_unavailable";
         };
         return new ModelSelectionException(code);
+    }
+
+    private static String oauthOnlyPolicyReason(Throwable failure) {
+        if (failure instanceof LlmGatewayException gateway) {
+            String reason = gateway.reasonCode();
+            if ("chat_oauth_required".equals(reason) || "chat_oauth_only_transport_rejected".equals(reason)) {
+                return reason;
+            }
+        }
+        return null;
     }
 }

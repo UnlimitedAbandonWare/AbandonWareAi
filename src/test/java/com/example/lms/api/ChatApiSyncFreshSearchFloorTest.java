@@ -28,9 +28,12 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ChatApiSyncFreshSearchFloorTest {
@@ -57,28 +60,71 @@ class ChatApiSyncFreshSearchFloorTest {
         assertFreshSearch(null, "Atlas Telescope Assembly Instructions", PREFETCH_TOP_K, "query_mismatch");
     }
 
+    @Test
+    void browserSyncSearchesForAnExplicitlyVerifiedConceptInAutoMode() {
+        assertBrowserConceptSearch(true, SearchMode.AUTO, 1);
+    }
+
+    @Test
+    void browserSyncKeepsTheOrdinaryConceptDirect() {
+        assertBrowserConceptSearch(false, SearchMode.AUTO, 0);
+    }
+
+    @Test
+    void browserSyncRespectsSearchOffWithExplicitVerification() {
+        assertBrowserConceptSearch(true, SearchMode.OFF, 0);
+    }
+
+    @Test
+    void browserSyncKeepsPublicRoutingWhenTheCitationFloorChanges() {
+        var fixture = new SyncFixture();
+        String query = "What is a recursive function?";
+        when(fixture.search.searchWithTrace(eq(query), anyInt())).thenAnswer(call -> {
+            assertEquals(true, TraceStore.get("web.publicLight"));
+            return new NaverSearchService.SearchResult(List.of(), null);
+        });
+        when(fixture.chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+            GuardContextHolder.getOrDefault().setMinCitations(7);
+            Function<String, List<String>> supplier = call.getArgument(1);
+            supplier.apply(query);
+            return ChatResult.of("fixture answer", "fixture-model", false);
+        });
+        var request = new MockHttpServletRequest("POST", "/api/chat/sync");
+        request.addHeader("X-Awx-Chat-Surface", "chat");
+        var dto = ChatRequestDto.builder().message(query).useVerification(true)
+                .searchMode(SearchMode.AUTO).webTopK(PREFETCH_TOP_K).build();
+        try {
+            assertEquals(HttpStatus.OK, fixture.controller.chatSync(dto, null, request).getStatusCode());
+            verify(fixture.search, times(2)).searchWithTrace(eq(query), anyInt());
+            verify(fixture.search).searchWithTrace(query, 7);
+            verify(fixture.search, times(0)).search(any(), anyInt());
+        } finally {
+            ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
+        }
+    }
+
+    private static void assertBrowserConceptSearch(boolean verifyEvidence, SearchMode mode, int expectedCalls) {
+        var fixture = new SyncFixture();
+        String query = "What is a recursive function?";
+        when(fixture.search.searchWithTrace(any(), anyInt()))
+                .thenReturn(new NaverSearchService.SearchResult(List.of(), null));
+        when(fixture.chat.continueChat(any(ChatRequestDto.class), any()))
+                .thenReturn(ChatResult.of("fixture answer", "fixture-model", false));
+        var request = new MockHttpServletRequest("POST", "/api/chat/sync");
+        request.addHeader("X-Awx-Chat-Surface", "chat");
+        var dto = ChatRequestDto.builder().message(query).useVerification(verifyEvidence)
+                .searchMode(mode).webTopK(PREFETCH_TOP_K).build();
+        try {
+            assertEquals(HttpStatus.OK, fixture.controller.chatSync(dto, null, request).getStatusCode());
+            verify(fixture.search, times(expectedCalls)).searchWithTrace(eq(query), anyInt());
+        } finally {
+            ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
+        }
+    }
+
     private static void assertFreshSearch(Integer floor, String retryQuery, int expectedTopK, String mismatchReason) {
-        var history = mock(ChatHistoryService.class);
-        var chat = mock(ChatService.class);
-        var settings = mock(SettingsService.class);
-        var search = mock(WebSearchProvider.class);
-        var owners = mock(ClientOwnerKeyResolver.class);
-        var registry = new ChatRunRegistry();
-        ReflectionTestUtils.setField(registry, "replayCapacity", 32);
-        ReflectionTestUtils.setField(registry, "ttlSeconds", 60);
-        var controller = new ChatApiController(history, chat, null, settings, null, search,
-                null, null, null, null, null, null, null, null, null, null,
-                new ObjectMapper(), null, registry, owners);
-        ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", mock(PublicRequestBudgetGuard.class));
-
-        when(settings.getAllSettings()).thenReturn(Map.of());
-        when(settings.getChatAdminOverrides()).thenReturn(Map.of());
-        String owner = "00000000-0000-0000-0000-000000000001";
-        when(owners.ownerKey()).thenReturn(owner);
-        var session = new ChatSession(QUERY, owner, "ANON");
-        session.setId(42L);
-        when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
-
+        var fixture = new SyncFixture();
+        var search = fixture.search;
         var snippets = IntStream.rangeClosed(1, 10)
                 .mapToObj(index -> retryQuery + "\nURL: https://example.org/source-" + index)
                 .toList();
@@ -88,7 +134,7 @@ class ChatApiSyncFreshSearchFloorTest {
                 new NaverSearchService.SearchResult(snippets.subList(0, PREFETCH_TOP_K), searchTrace));
         when(search.search(eq(retryQuery), anyInt())).thenAnswer(call ->
                 snippets.subList(0, Math.min(snippets.size(), call.getArgument(1, Integer.class))));
-        when(chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+        when(fixture.chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
             GuardContextHolder.getOrDefault().setMinCitations(floor);
             Function<String, List<String>> supplier = call.getArgument(1);
             assertEquals(snippets.subList(0, expectedTopK), supplier.apply(retryQuery));
@@ -104,13 +150,41 @@ class ChatApiSyncFreshSearchFloorTest {
                 .searchMode(SearchMode.FORCE_LIGHT).webTopK(PREFETCH_TOP_K).build();
         try {
             var request = new MockHttpServletRequest("POST", "/api/chat/sync");
-            assertEquals(HttpStatus.OK, controller.chatSync(dto, null, request).getStatusCode());
+            assertEquals(HttpStatus.OK, fixture.controller.chatSync(dto, null, request).getStatusCode());
             var ordered = inOrder(search);
             ordered.verify(search).searchWithTrace(QUERY, PREFETCH_TOP_K);
             ordered.verify(search).search(retryQuery, expectedTopK);
             ordered.verifyNoMoreInteractions();
         } finally {
-            ReflectionTestUtils.invokeMethod(registry, "shutdown");
+            ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
+        }
+    }
+
+    private static final class SyncFixture {
+        final ChatService chat = mock(ChatService.class);
+        final WebSearchProvider search = mock(WebSearchProvider.class);
+        final ChatRunRegistry registry = new ChatRunRegistry();
+        final ChatApiController controller;
+
+        SyncFixture() {
+            var history = mock(ChatHistoryService.class);
+            var settings = mock(SettingsService.class);
+            var owners = mock(ClientOwnerKeyResolver.class);
+            ReflectionTestUtils.setField(registry, "replayCapacity", 32);
+            ReflectionTestUtils.setField(registry, "ttlSeconds", 60);
+            controller = new ChatApiController(history, chat, null, settings, null, search,
+                    null, null, null, null, null, null, null, null, null, null,
+                    new ObjectMapper(), null, registry, owners);
+            ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", mock(PublicRequestBudgetGuard.class));
+
+            when(settings.getAllSettings()).thenReturn(Map.of());
+            when(settings.getChatAdminOverrides()).thenReturn(Map.of());
+            String owner = "00000000-0000-0000-0000-000000000001";
+            when(owners.ownerKey()).thenReturn(owner);
+            var session = new ChatSession(QUERY, owner, "ANON");
+            session.setId(42L);
+            when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
+            when(history.appendMessageReturningId(eq(42L), eq("assistant"), anyString())).thenReturn(43L);
         }
     }
 }

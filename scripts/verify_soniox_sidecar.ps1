@@ -80,7 +80,7 @@ try {
         $receiverId=[guid]::NewGuid().ToString('N');$phoneId=[guid]::NewGuid().ToString('N')
         $view=Request $receiver '/api/assist/display/transcription' @{clientId=$receiverId;epoch=0}
         $beforeProvider=$view.audioRuntime
-        if($beforeProvider.configuredProvider -ne 'soniox' -or $beforeProvider.routing -ne 'fixed' -or $beforeProvider.model -ne 'stt-rt-v5' -or !$beforeProvider.nodeReady -or !$beforeProvider.nodeConfigured){throw 'existing_soniox_node_admission_required'}
+        if($beforeProvider.configuredProvider -ne 'soniox' -or $beforeProvider.routing -ne 'fixed' -or $beforeProvider.model -notin @('stt-rt-v5','stt-rt-v6','stt-rt-v4') -or !$beforeProvider.nodeReady -or !$beforeProvider.nodeConfigured){throw 'existing_soniox_node_admission_required'}
         $result.sidecarAtStart=Safe-Fields $beforeProvider @('nodeReady','nodeConfigured','nodeState')
         $displayBound=@{assistId=$view.assistId;epoch=$view.epoch;clientId=$receiverId}
         $code=Request $receiver '/api/assist/display/link/code' $displayBound

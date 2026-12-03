@@ -25,6 +25,7 @@ import uuid
 SCHEMA = "awx.git-ship-concurrency.v1"
 SHIP_LOCK_REL = "var/codex-assist-git-ship/ship.lock"
 DAILY_LOCK_REL = "var/git-autocommit/daily.lock"
+MAIN_LOCK_REL = "var/git-ship-main/main.lock"
 LOCK_PATHS = (SHIP_LOCK_REL, DAILY_LOCK_REL)
 _PROCESS_ACTIVE_LOCKS: dict[tuple[str, str], int] = {}
 LOCK_PREFIX = b"awx-ship-concurrency-lock-v1:"
@@ -318,10 +319,11 @@ def inspect_lock_state(root, rel):
             handle.close()
 
 
-def inspect_locks(root):
+def inspect_locks(root, *, lock_paths=None):
     """Return diagnostics for the first lock that currently blocks acquisition."""
     fallback = {}
-    for rel in LOCK_PATHS:
+    targets = tuple(str(p).replace("\\", "/") for p in (lock_paths or LOCK_PATHS))
+    for rel in targets:
         diag = inspect_lock_state(root, rel)
         if diag["category"] not in (None, "orphan_lock"):
             return diag
@@ -331,12 +333,13 @@ def inspect_locks(root):
 
 
 class ShipLock:
-    """Cross-process mutex covering both the interactive ship lane and daily lane."""
+    """Cross-process mutex covering ship, daily, or branch-scoped lock paths."""
 
-    def __init__(self, root, timeout_s: float = 30.0):
+    def __init__(self, root, timeout_s: float = 30.0, *, lock_paths=None):
         self.root = Path(root).resolve()
         self.timeout_s = max(0.0, float(timeout_s))
-        self.paths = tuple(self.root / rel for rel in LOCK_PATHS)
+        self.lock_paths = tuple(str(p).replace("\\", "/") for p in (lock_paths or LOCK_PATHS))
+        self.paths = tuple(self.root / rel for rel in self.lock_paths)
         self.handles = []
         self.acquired = False
         self._acquiring = False
@@ -442,7 +445,7 @@ class ShipLock:
 
     def acquire(self):
         if self.acquired or self._acquiring:
-            rel = LOCK_PATHS[0]
+            rel = self.lock_paths[0]
             diag = _lock_diagnostics(rel, {**_read_owner(self.root / rel), "pid": os.getpid()},
                                      waited_s=self.waited_s, category="same_process_duplicate")
             raise ShipLockTimeout(f"same-process-duplicate-lock:{rel}", lock_path=rel,
@@ -454,7 +457,7 @@ class ShipLock:
         pending_handles = []
         pending_owners = {}
         try:
-            for rel, path in zip(LOCK_PATHS, self.paths):
+            for rel, path in zip(self.lock_paths, self.paths):
                 try:
                     self._acquire_path(rel, path, started, pending_handles, pending_owners)
                 except OSError as exc:
@@ -482,7 +485,7 @@ class ShipLock:
 
     def release(self) -> None:
         entries = [(rel, (_lock_root_key(self.root), rel), handle)
-                   for rel, handle in zip(LOCK_PATHS, self.handles)]
+                   for rel, handle in zip(self.lock_paths, self.handles)]
         self._release_entries(entries, self._owners)
         self.handles = []
         self.acquired = False
@@ -677,7 +680,7 @@ def _valid_scope_paths(paths) -> bool:
     return isinstance(paths, list) and bool(paths) and all(_valid_repo_path(str(path)) for path in paths)
 
 
-def load_unified_ownership(root, task_id=None, agent=None, timeout=20) -> dict:
+def load_unified_ownership(root, task_id=None, agent=None, timeout=20, *, allow_writer_fence: bool = False) -> dict:
     """Read-only union of source leases, scope claims and central coordinator claims."""
     started = time.monotonic()
     root = Path(root).resolve()
@@ -737,21 +740,8 @@ def load_unified_ownership(root, task_id=None, agent=None, timeout=20) -> dict:
             if not _valid_scope_paths(paths):
                 raise GitConcurrencyError("blocking-claim-without-scope")
             coord_blocked.update(str(path) for path in paths)
-        auth = central.get("portAuth") or {}
-        fence = bool(auth.get("fenceWriters") and (not task_id or auth.get("worker") != agent))
-        if fence:
-            result["writerFence"] = True
-            result["fenceOwner"] = {"worker": auth.get("worker"), "pid": auth.get("pid"),
-                                    "pidStart": auth.get("pidStart"),
-                                    "hostHash": auth.get("hostHash"),
-                                    "acquiredAtUtc": auth.get("acquiredAt"),
-                                    "expiresAtUtc": auth.get("expiresAt")}
-            raise GitConcurrencyError("coordinator-writer-fence")
-        if time.monotonic() - started > max(0.1, float(timeout)):
-            raise GitConcurrencyError("ownership-timeout")
         blocked = lease_blocked | scope_claim_blocked | coord_blocked
         result.update({
-            "ok": True,
             "blocked": blocked,
             "blockedPaths": sorted(blocked, key=str.casefold),
             "foreignLeasePaths": sorted(lease_blocked, key=str.casefold),
@@ -767,6 +757,20 @@ def load_unified_ownership(root, task_id=None, agent=None, timeout=20) -> dict:
             "coordinatorClaimCount": len(central_claims),
             "writerFence": False,
         })
+        auth = central.get("portAuth") or {}
+        fence = bool(auth.get("fenceWriters") and (not task_id or auth.get("worker") != agent))
+        if fence:
+            result["writerFence"] = True
+            result["fenceOwner"] = {"worker": auth.get("worker"), "pid": auth.get("pid"),
+                                    "pidStart": auth.get("pidStart"),
+                                    "hostHash": auth.get("hostHash"),
+                                    "acquiredAtUtc": auth.get("acquiredAt"),
+                                    "expiresAtUtc": auth.get("expiresAt")}
+            if not allow_writer_fence:
+                raise GitConcurrencyError("coordinator-writer-fence")
+        if time.monotonic() - started > max(0.1, float(timeout)):
+            raise GitConcurrencyError("ownership-timeout")
+        result.update(ok=True, state="writer-fence-advisory" if fence else "ok")
     except GitConcurrencyError as exc:
         result.update(state=exc.reason, error=exc.reason)
     except Exception as exc:
@@ -1026,6 +1030,12 @@ def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
             adapter = _IsolatedGitAdapter(g, root, index_file)
             diff_text = adapter.out(["-c", "core.quotePath=false", "diff", "--cached", "--unified=0"])
             findings = ship._scan_added(diff_text, "staged")
+            import git_ship_scope as ship_scope
+            for tpl_path in selected:
+                if ship_scope.is_env_template(tpl_path) and (root / tpl_path).is_file():
+                    tpl_rule = ship_scope.scan_env_template_file(root / tpl_path, int(float(max_mb) * 1024 * 1024))
+                    if tpl_rule and not any(f.get("path") == tpl_path and f.get("class") == "real" for f in findings):
+                        findings.append({"path": tpl_path, "rule": tpl_rule, "class": "real"})
             counts = {"real": 0, "fake": 0, "word": 0}
             for finding in findings:
                 counts[finding["class"]] += 1

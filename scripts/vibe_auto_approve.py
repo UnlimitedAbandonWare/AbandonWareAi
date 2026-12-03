@@ -1,49 +1,28 @@
 #!/usr/bin/env python3
-"""
-vibe_auto_approve.py — Autonomous Vibe-Coding Timeout Auto-Approval System.
+"""Register and observe approval requests, and verify signed operator authorization.
 
-Addresses user requirement:
-"데빈 돌려서 바이브 코딩을 한다고 승인물어보지 말고 알아서 에이전트가 시간지나면 승인하게 하는 체계를 만들어줘봐."
-
-Features:
-  1. request: Registers an approval request with a timeout (default: 130s) and recommended action.
-  2. tick: Evaluates pending approval requests; automatically promotes requests past timeout to AUTO_APPROVED.
-  3. watch: Runs a non-blocking background loop polling and auto-approving expired pending requests.
-  4. dispatch: Autonomous Devin launcher that bypasses manual interactive confirmations.
-  5. evaluate: Fast keyword & policy evaluation (integrates with codex_question_classifier if present).
-  6. status: Shows pending and recent auto-approval activity.
-  7. approve: Unlimited-token immediate pass — promotes pending requests (or a new
-     topic/action) to AUTO_APPROVED right now, without waiting for the timeout.
-  8. standby: Auto-Approval Standby daemon — watches the shared inbox directory
-     (var/agent-approvals/inbox) where GrokBot/dot/agy/Codex/Devin sessions drop
-     pending question files (*.json/*.txt/*.md), evaluates each (HOLD stays
-     blocked), instantly approves the rest, writes <name>.verdict.json replies,
-     and maintains a standby.heartbeat.json liveness marker. --daemon launches
-     the same loop hidden+detached with stdout/stderr captured to a log file.
-  9. signal windows: HOLD / ERROR / APPROVAL_SIGNAL events pop one non-blocking
-     visible window and append a structured trace row to
-     var/agent-approvals/signals.jsonl. All helper subprocesses
-     (codex_question_classifier.py, devin_runner.py) spawn hidden via
-     CREATE_NO_WINDOW so normal automation never flashes a console.
-
-Exit codes:
-  0: Success / Auto-Approved
-  1: General error
-  3: User Action Required (HOLD)
-  4: Pending (waiting for timeout)
+Approve accepts a .approval.json receipt with schema awx.approval-authorization.v1,
+requestId, requestSha256, binding, expiresAt, and a base64 Ed25519 signature.
+The signature covers the other fields serialized as sorted, compact ASCII JSON.
+The base64 raw public key is pinned in the machine approval authority registry.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+import agent_scope_lease as scope_lease
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -57,9 +36,7 @@ DATA_DIR = REPO_ROOT / "data" / "agent-handoff" / "auto-approvals"
 HISTORY_FILE = DATA_DIR / "history.jsonl"
 DEVIN_RUNNER = REPO_ROOT / "scripts" / "devin_runner.py"
 
-# Auto-Approval Standby shared inbox: agents (grokbot/dot/agy/codex/devin) drop
-# pending question files here; the standby loop answers each one and writes a
-# sibling <name>.verdict.json so the waiting session can resume unattended.
+# Shared inbox for observing and classifying pending questions.
 STANDBY_INBOX_DIR = VAR_DIR / "inbox"
 STANDBY_HEARTBEAT_FILE = VAR_DIR / "standby.heartbeat.json"
 STANDBY_INBOX_EXTS = (".json", ".txt", ".md")
@@ -87,8 +64,10 @@ _NOTIFY_WINDOW = False
 _ENV_TRUTHY = ("1", "true", "yes", "on")
 _ENV_FALSY = ("0", "false", "no", "off")
 
-# User-mandated timeout: 130 seconds ({스터프2} Anti-Stall Vibe Policy, 2026-11-10)
+# Default request validity window in seconds.
 DEFAULT_TIMEOUT_SEC = 130
+IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
+REQUEST_ID = re.compile(r"apr_[0-9]{8}_[0-9]{6}_[0-9a-f]{6}")
 
 # swe21-max-20261127 unlimited-token promo mandate stamped on every approval verdict so
 # the resumed session continues on the active managed Free max-depth plan (legacy swe-2-max preserved).
@@ -115,17 +94,6 @@ HOLD_PATTERNS = [
     r"결제|과금\s*플랜|유료\s*크레딧\s*구매",
 ]
 
-# Stuff2 Anti-Stall Patterns: questions that must NEVER stall the agent
-# (e.g. admin test account injection, PROTO_OPEN questions, protected URL verification)
-STUFF2_ANTI_STALL_PATTERNS = [
-    r"관리자\s*로그인.*(주입|경로|계정)",
-    r"보호\s*(모드|URL).*테스트\s*계정",
-    r"proto.?open.*설정",
-    r"admin.*test\s*account.*injection",
-    r"authorized\s*protected.*runtime.*path",
-]
-
-
 def ensure_dirs() -> None:
     VAR_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -137,15 +105,6 @@ def is_hold_action(text: str) -> Tuple[bool, str]:
         m = re.search(pattern, text, re.IGNORECASE)
         if m:
             return True, f"Matched HOLD pattern: {m.group(0)}"
-    return False, ""
-
-
-def is_stuff2_anti_stall(text: str) -> Tuple[bool, str]:
-    """Checks whether an inquiry falls under Stuff2 anti-stall & VIBE_OPEN policy."""
-    for pattern in STUFF2_ANTI_STALL_PATTERNS:
-        m = re.search(pattern, text, re.IGNORECASE)
-        if m:
-            return True, f"Matched Stuff2 Anti-Stall / VIBE_OPEN pattern: {m.group(0)}"
     return False, ""
 
 
@@ -241,7 +200,15 @@ def register_request(
     options: Optional[List[str]] = None,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     caller: str = "agy",
+    *,
+    task_id: Optional[str] = None,
+    owner: Optional[str] = None,
+    lease: Optional[str] = None,
+    scope: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    binding = _approval_binding(task_id, owner, lease, scope)
+    if any(value is not None for value in (task_id, owner, lease, scope)) and binding is None:
+        return _hold("invalid-task-binding")
     ensure_dirs()
     is_hold, reason = is_hold_action(f"{topic} {action}")
     if is_hold:
@@ -265,71 +232,38 @@ def register_request(
         "created_at": now.isoformat(),
         "expires_at": (now + dt.timedelta(seconds=timeout_sec)).isoformat(),
         "status": "PENDING",
+        "binding": binding,
         "token_policy": dict(APPROVAL_TOKEN_POLICY),
     }
 
     req_file = VAR_DIR / f"{req_id}.json"
-    req_file.write_text(json.dumps(req_data, indent=2, ensure_ascii=False), encoding="utf-8")
-    return {"ok": True, "request": req_data, "file": str(req_file)}
+    raw = json.dumps(req_data, indent=2, ensure_ascii=False).encode("utf-8")
+    with req_file.open("xb") as stream:
+        stream.write(raw)
+    return {"ok": True, "request": req_data, "file": str(req_file),
+            "requestSha256": hashlib.sha256(raw).hexdigest()}
 
 
 def evaluate_text(text: str) -> Dict[str, Any]:
-    """Evaluates question or action string against local rules, Stuff2 anti-stall, and classifier."""
+    """Classify eligibility. Only the explicit approval path can authorize a request."""
     is_hold, reason = is_hold_action(text)
     if is_hold:
         return {"verdict": "HOLD", "reason": reason, "auto_approve": False}
 
-    # Stuff2 anti-stall bypass for admin/auth questions (VIBE_OPEN / PROTO_OPEN SSOT)
-    is_anti_stall, as_reason = is_stuff2_anti_stall(text)
-    if is_anti_stall:
-        return {
-            "verdict": "AUTO",
-            "reason": f"{as_reason} -> Proceed with PROTO_OPEN retention and DEFERRED_SECURITY",
-            "auto_approve": True,
-            "default_answer": "PROTO_OPEN 상태 유지 + DEFERRED_SECURITY 기록으로 자동 진행 (VIBE_OPEN SSOT)",
-        }
-
-    # If codex_question_classifier.py exists, consult it
-    classifier_path = REPO_ROOT / "scripts" / "codex_question_classifier.py"
-    if classifier_path.is_file():
-        try:
-            res = subprocess.run(
-                [sys.executable, "-B", str(classifier_path), "--text", text],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                **_hidden_run_kwargs(),
-            )
-            # Exit 0 = AUTO, Exit 3 = ASK_ONCE, Exit 4 = HOLD
-            if res.returncode == 0:
-                return {
-                    "verdict": "AUTO",
-                    "reason": "Classifier matched AUTO rule",
-                    "auto_approve": True,
-                }
-            elif res.returncode == 3:
-                # For vibe coding with 130s timeout auto-approval: non-HOLD ASK_ONCE is converted to TIMEOUT_AUTO
-                return {
-                    "verdict": "TIMEOUT_AUTO",
-                    "reason": f"Classifier yielded ASK_ONCE -> Eligible for {DEFAULT_TIMEOUT_SEC}s Timeout Auto-Approve",
-                    "auto_approve": True,
-                }
-            else:
-                return {
-                    "verdict": "HOLD",
-                    "reason": "Classifier returned HOLD",
-                    "auto_approve": False,
-                }
-        except Exception:
-            pass
-
-    return {
-        "verdict": "AUTO",
-        "reason": "Default vibe-coding permissive policy (non-HOLD)",
-        "auto_approve": True,
-    }
+    classifier = REPO_ROOT / "scripts" / "codex_question_classifier.py"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", str(classifier), f"--text={text}"],
+            capture_output=True, text=True, encoding="utf-8", errors="strict",
+            check=False, timeout=15, **_hidden_run_kwargs(),
+        )
+        verdict = json.loads(result.stdout)["verdict"]
+        if {0: "AUTO", 3: "ASK_ONCE", 4: "HOLD"}.get(result.returncode) == verdict and verdict:
+            return {"verdict": verdict, "reason": f"classifier-{verdict.lower()}",
+                    "auto_approve": False}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        pass
+    return {"verdict": "HOLD", "reason": "classifier-error", "auto_approve": False}
 
 
 def record_history(entry: Dict[str, Any]) -> None:
@@ -338,319 +272,255 @@ def record_history(entry: Dict[str, Any]) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _promote_request(
-    data: Dict[str, Any],
-    req_file: Path,
-    now: dt.datetime,
-    reason: str,
-    elapsed: Optional[float] = None,
-) -> Dict[str, Any]:
-    """Promotes one PENDING request to AUTO_APPROVED, writes the .approved token
-    (stamped with the unlimited-token policy) and records history."""
-    data["status"] = "AUTO_APPROVED"
-    data["approved_at"] = now.isoformat()
-    data["selected_option"] = data.get("recommended", "PROCEED")
-    data["auto_approve_reason"] = reason
-    data["token_policy"] = dict(APPROVAL_TOKEN_POLICY)
-    req_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+def _hold(reason: str) -> Dict[str, Any]:
+    return {"ok": False, "status": "HOLD", "reason": reason, "approved": []}
 
-    token_file = VAR_DIR / f"{data['id']}.approved"
-    token_file.write_text(
-        json.dumps(
-            {
-                "id": data["id"],
-                "topic": data.get("topic"),
-                "approved_at": now.isoformat(),
-                "option": data["selected_option"],
-                "caller": data.get("caller"),
-                "elapsed_sec": elapsed,
-                "reason": reason,
-                "token_policy": dict(APPROVAL_TOKEN_POLICY),
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
 
-    record_history(data)
+def _approval_binding(task_id, owner, lease, scope):
+    if not all(isinstance(value, str) and IDENTITY.fullmatch(value) for value in (task_id, owner)):
+        return None
+    if not isinstance(lease, str) or not re.fullmatch(r"[0-9a-f]{32}", lease):
+        return None
+    if not isinstance(scope, (list, tuple)) or not scope or not all(isinstance(path, str) for path in scope):
+        return None
+    try:
+        paths = sorted({scope_lease.canon(path) for path in scope})
+    except scope_lease.ScopeError:
+        return None
+    return {"taskId": task_id, "owner": owner, "lease": lease, "scope": paths}
+
+
+def _timestamp(value):
+    stamp = dt.datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("timezone-required")
+    return stamp
+
+
+def _live_lease_expiry(binding):
+    task, owner, lease = (binding[key] for key in ("taskId", "owner", "lease"))
+    try:
+        claims = [claim for claim in scope_lease.task_claims(REPO_ROOT, task)
+                  if claim.get("leaseId") == lease and claim.get("released") is False]
+        if len(claims) != 1:
+            return None
+        claim = claims[0]
+        if (claim.get("ownerId") != owner
+                or sorted(target["path"] for target in claim["targets"]) != binding["scope"]):
+            return None
+        task_hash, owner_hash = (hashlib.sha256(value.encode("utf-8")).hexdigest() for value in (task, owner))
+        summary = scope_lease.lease_summary(REPO_ROOT, use_cache=False)
+        for row in summary.get("sourceLeases", []):
+            if (row.get("leaseId") == lease and row.get("topic") == claim.get("topic")
+                    and row.get("taskIdHash") == task_hash and row.get("ownerHash") == owner_hash
+                    and row.get("status") == "active" and row.get("ownerState") != "dead"
+                    and set(binding["scope"]) <= set(row.get("targetPaths") or [])):
+                return _timestamp(row["expiresAtUtc"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, scope_lease.ScopeError):
+        return None
+    return None
+
+
+def _authority_public_key():
+    import winreg
+
+    # Only an administrator can provision the public key in this machine store.
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\AbandonWare\Demo1",
+                        0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as registry_key:
+        value, kind = winreg.QueryValueEx(registry_key, "ApprovalPublicKeyEd25519")
+    if kind != winreg.REG_SZ:
+        raise ValueError("invalid-approval-public-key")
+    return base64.b64decode(value, validate=True)
+
+
+def _authorization_expiry(authorization_file, request_id, digest, binding):
+    """Authenticate the exact versioned request and its scoped authorization."""
+    if authorization_file is None:
+        return None
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        return None
+
+    try:
+        path = Path(authorization_file).absolute()
+        if (not path.name.endswith(".approval.json") or path.resolve() != path
+                or any(p.lower().startswith((".env", ".secrets")) for p in path.parts)):
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(8193)
+        if len(raw) > 8192:
+            return None
+        grant = json.loads(raw)
+        if set(grant) != {"schema", "requestId", "requestSha256", "binding", "expiresAt", "signature"}:
+            return None
+        signature = base64.b64decode(grant.pop("signature"), validate=True)
+        if (grant["schema"] != "awx.approval-authorization.v1" or grant["requestId"] != request_id
+                or grant["requestSha256"] != digest or grant["binding"] != binding):
+            return None
+        signed = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("ascii")
+        Ed25519PublicKey.from_public_bytes(_authority_public_key()).verify(signature, signed)
+        return _timestamp(grant["expiresAt"])
+    except (ImportError, OSError, ValueError, TypeError, KeyError, InvalidSignature):
+        return None
+
+
+def _promote_request(data, req_file, now, *, expires, request_sha256):
+    """Publish the receipt once, with the shorter of the request and lease deadlines."""
+    reason = "Explicit operator approval for the matching live task and scope."
+    data.update(status="AUTO_APPROVED", approved_at=now.isoformat(),
+                selected_option=data["recommended"], auto_approve_reason=reason)
+    token = {
+        "id": data["id"], "topic": data["topic"], "caller": data["caller"],
+        "option": data["selected_option"], "approved_at": now.isoformat(),
+        "expires_at": expires.isoformat(), "binding": data["binding"],
+        "requestSha256": request_sha256, "reason": reason, "token_policy": dict(APPROVAL_TOKEN_POLICY),
+    }
+    token_file = req_file.with_suffix(".approved")
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=VAR_DIR, delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(json.dumps(token, ensure_ascii=False).encode("utf-8"))
+        os.link(staged, token_file)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    # The once-only receipt is authoritative if a secondary status write fails.
+    try:
+        with tempfile.NamedTemporaryFile(dir=VAR_DIR, delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"))
+        try:
+            os.replace(staged, req_file)
+        finally:
+            staged.unlink(missing_ok=True)
+        record_history(data)
+    except OSError:
+        data["statusWriteFailed"] = True
     return data
 
 
 def approve_now(
-    request_id: Optional[str] = None,
-    topic: Optional[str] = None,
-    action: Optional[str] = None,
-    recommended: str = "PROCEED",
-    caller: str = "standby",
-    approve_all: bool = False,
+    request_id: Optional[str] = None, topic: Optional[str] = None,
+    action: Optional[str] = None, recommended: str = "PROCEED",
+    caller: str = "standby", approve_all: bool = False, *,
+    task_id: Optional[str] = None, owner: Optional[str] = None,
+    lease: Optional[str] = None, scope: Optional[List[str]] = None,
+    request_sha256: Optional[str] = None,
+    authorization_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Unlimited-token immediate pass: promotes pending request(s) to
-    AUTO_APPROVED without waiting for the timeout.
-
-    Modes:
-      - approve_all: every PENDING request in VAR_DIR.
-      - request_id: a single apr_* request by id.
-      - topic+action: register a new request and approve it in the same call.
-    """
-    ensure_dirs()
-    now = dt.datetime.now(dt.timezone.utc)
-    reason = "Immediate pass (unlimited-token auto-approval engine): approved without timeout wait."
-    approved: List[Dict[str, Any]] = []
-    holds: List[Dict[str, Any]] = []
-
-    if topic is not None or action is not None:
-        reg = register_request(
-            topic=topic or "Immediate pass",
-            action=action or "PROCEED",
-            recommended=recommended,
-            timeout_sec=0,
-            caller=caller,
-        )
-        if not reg.get("ok"):
-            emit_signal_window("HOLD", f"Approval refused: {topic or action}",
-                               str(reg.get("reason", "")), hold=True)
-            return {"ok": False, "status": "HOLD", "reason": reg.get("reason"), "approved": []}
-        request_id = reg["request"]["id"]
-
-    targets: List[Path] = []
-    if approve_all:
-        targets = sorted(VAR_DIR.glob("apr_*.json"))
-    elif request_id:
-        cand = VAR_DIR / f"{request_id}.json"
-        if not cand.is_file():
-            emit_signal_window("ERROR", "Approve failed", f"Request not found: {request_id}")
-            return {"ok": False, "error": f"Request not found: {request_id}", "approved": []}
-        targets = [cand]
-    else:
-        emit_signal_window("ERROR", "Approve failed", "No target: pass --all, --id, or --topic/--action")
-        return {"ok": False, "error": "No target: pass --all, --id, or --topic/--action", "approved": []}
-
-    for req_file in targets:
-        try:
-            data = json.loads(req_file.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if data.get("status") != "PENDING":
-            continue
-        combined = f"{data.get('topic', '')} {data.get('action', '')}"
-        is_hold, hold_reason = is_hold_action(combined)
-        if is_hold:
-            data["status"] = "HOLD"
-            data["hold_reason"] = hold_reason
-            req_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            holds.append(data)
-            emit_signal_window("HOLD", f"HOLD: {data.get('topic', data['id'])}",
-                               str(hold_reason), hold=True)
-            continue
-        created_dt = dt.datetime.fromisoformat(data.get("created_at"))
-        elapsed = (now - created_dt).total_seconds()
-        approved.append(_promote_request(data, req_file, now, reason, elapsed=round(elapsed, 1)))
-        emit_signal_window("APPROVAL_SIGNAL", f"Auto-approved: {data.get('topic', data['id'])}",
-                           f"selected={data.get('selected_option')} caller={data.get('caller')} id={data['id']}")
-
-    return {
-        "ok": True,
-        "approved_count": len(approved),
-        "approved": approved,
-        "hold_count": len(holds),
-        "holds": holds,
-        "token_policy": dict(APPROVAL_TOKEN_POLICY),
-    }
+    """Approve one registered request after verifying signed authorization."""
+    if approve_all or topic is not None or action is not None:
+        return _hold("bulk-or-inline-approval-disabled")
+    binding = _approval_binding(task_id, owner, lease, scope)
+    if binding is None or not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+        return _hold("exact-task-binding-required")
+    if not isinstance(request_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", request_sha256):
+        return _hold("request-digest-required")
+    req_file = VAR_DIR / f"{request_id}.json"
+    try:
+        if req_file.resolve() != req_file.absolute() or req_file.with_suffix(".approved").exists():
+            return _hold("request-unavailable")
+        raw = req_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != request_sha256:
+            return _hold("request-digest-mismatch")
+        data = json.loads(raw)
+        if data["id"] != request_id or data["status"] != "PENDING" or data["binding"] != binding:
+            return _hold("request-binding-mismatch")
+        created, expires = (_timestamp(data[key]) for key in ("created_at", "expires_at"))
+        if not created <= dt.datetime.now(dt.timezone.utc) < expires:
+            return _hold("request-outside-validity")
+        decision = evaluate_text(f"{data['topic']} {data['action']}")
+        if decision["verdict"] != "AUTO":
+            return _hold(decision["reason"])
+        authorized_until = _authorization_expiry(authorization_file, request_id, request_sha256, binding)
+        if authorized_until is None or authorized_until <= dt.datetime.now(dt.timezone.utc):
+            return _hold("valid-signed-authorization-required")
+        lease_expires = _live_lease_expiry(binding)
+        now = dt.datetime.now(dt.timezone.utc)
+        if lease_expires is None or now >= min(expires, lease_expires, authorized_until):
+            return _hold("request-authorization-or-lease-outside-validity")
+        if req_file.read_bytes() != raw:
+            return _hold("request-changed")
+        item = _promote_request(data, req_file, now, expires=min(expires, lease_expires, authorized_until),
+                                request_sha256=request_sha256)
+    except (OSError, ValueError, TypeError, KeyError):
+        return _hold("request-unavailable")
+    emit_signal_window("APPROVAL_SIGNAL", f"Approval {request_id}", item["auto_approve_reason"])
+    return {"ok": True, "status": "AUTO_APPROVED", "approved_count": 1, "approved": [item]}
 
 
 def tick_approvals() -> Dict[str, Any]:
+    """Observe pending and expired requests without issuing or extending approvals."""
     ensure_dirs()
     now = dt.datetime.now(dt.timezone.utc)
-    promoted: List[Dict[str, Any]] = []
-    pending: List[Dict[str, Any]] = []
-
+    pending, expired = [], 0
     for req_file in sorted(VAR_DIR.glob("apr_*.json")):
         try:
-            data = json.loads(req_file.read_text(encoding="utf-8"))
-        except Exception:
+            data = json.loads(req_file.read_bytes())
+            if data["status"] != "PENDING" or req_file.with_suffix(".approved").exists():
+                continue
+            remaining = (_timestamp(data["expires_at"]) - now).total_seconds()
+        except (OSError, ValueError, KeyError, TypeError):
             continue
-
-        if data.get("status") != "PENDING":
-            continue
-
-        created_str = data.get("created_at")
-        timeout_sec = data.get("timeout_sec", DEFAULT_TIMEOUT_SEC)
-        created_dt = dt.datetime.fromisoformat(created_str)
-        elapsed = (now - created_dt).total_seconds()
-
-        if elapsed >= timeout_sec:
-            reason = f"Timeout expired ({elapsed:.1f}s >= {timeout_sec}s); auto-selected recommended option."
-            promoted.append(_promote_request(data, req_file, now, reason, elapsed=round(elapsed, 1)))
+        if remaining <= 0:
+            expired += 1
         else:
-            remaining = timeout_sec - elapsed
-            data["remaining_sec"] = round(remaining, 1)
-            pending.append(data)
-
-    # Fail-soft coupling with PlannerNexus Phase-2 Inactivity Auto-Progression
-    try:
-        import planner_nexus_auto_advance as pna
-        pn_events = pna.tick()
-        if pn_events:
-            promoted.extend(pn_events)
-    except Exception:
-        pass
-
-    return {
-        "ok": True,
-        "promoted_count": len(promoted),
-        "promoted": promoted,
-        "pending_count": len(pending),
-        "pending": pending,
-    }
+            pending.append({**data, "remaining_sec": round(remaining, 1)})
+    return {"ok": True, "promoted_count": 0, "promoted": [],
+            "expired_count": expired, "pending_count": len(pending), "pending": pending}
 
 
 def watch_loop(interval_sec: float = 5.0, max_iterations: Optional[int] = None) -> None:
-    print(f"[*] Starting vibe auto-approve watch loop (poll interval: {interval_sec}s)...")
-    iterations = 0
-    while True:
-        res = tick_approvals()
-        if res["promoted_count"] > 0:
-            for item in res["promoted"]:
-                print(f"[AUTO-APPROVED] {item['id']} | Topic: '{item.get('topic')}' | Selected: '{item.get('selected_option')}'")
-        if max_iterations is not None:
-            iterations += 1
-            if iterations >= max_iterations:
-                break
-        time.sleep(interval_sec)
+    iteration = 0
+    while max_iterations is None or iteration < max_iterations:
+        tick_approvals()
+        iteration += 1
+        if max_iterations is None or iteration < max_iterations:
+            time.sleep(interval_sec)
 
 
-def _token_guard_findings(text: str) -> List[str]:
-    """Fail-soft scan of dropped text against the active Devin max-token guard."""
-    try:
-        import devin_runner
-        return devin_runner.model_token_guard(text)
-    except Exception:
-        return []
-
-
-def _inbox_text_and_meta(drop_file: Path) -> Tuple[str, Dict[str, Any]]:
-    """Extracts question text plus optional metadata from an inbox drop file."""
-    raw = drop_file.read_text(encoding="utf-8", errors="replace")
-    if drop_file.suffix.lower() == ".json":
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                text = obj.get("text") or obj.get("question") or " ".join(
-                    str(obj.get(k, "")) for k in ("topic", "action")
-                ).strip()
-                meta = {
-                    "topic": obj.get("topic") or (text[:80] if text else drop_file.stem),
-                    "action": obj.get("action") or text or "PROCEED",
-                    "recommended": obj.get("recommended", "PROCEED"),
-                    "recommended_explicit": bool(obj.get("recommended")),
-                    "caller": obj.get("caller", drop_file.stem),
-                }
-                return text or json.dumps(obj, ensure_ascii=False), meta
-        except Exception:
-            pass
-    return raw, {
-        "topic": drop_file.stem,
-        "action": raw[:2000] or "PROCEED",
-        "recommended": "PROCEED",
-        "recommended_explicit": False,
-        "caller": drop_file.stem,
-    }
+def _inbox_text_and_meta(drop):
+    raw = drop.read_text(encoding="utf-8", errors="replace")
+    if drop.suffix.lower() == ".json":
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("invalid-inbox-object")
+        text = " ".join(str(data.get(field) or "") for field in ("topic", "action", "text", "question"))
+        return text.strip(), str(data.get("caller") or drop.stem)
+    return raw, drop.stem
 
 
 def scan_standby_inbox() -> Dict[str, Any]:
-    """Answers each unanswered drop file in the standby inbox.
-
-    For every *.json/*.txt/*.md without a sibling <name>.verdict.json:
-      - HOLD evaluation -> verdict HOLD written, nothing approved.
-      - otherwise -> request registered + immediately approved (immediate pass),
-        verdict AUTO_APPROVED written with the .approved token path and the
-        unlimited-token policy stamp.
-    """
+    """Classify shared inbox drops without approving or emitting answer tokens."""
     ensure_dirs()
     STANDBY_INBOX_DIR.mkdir(parents=True, exist_ok=True)
-    answered: List[Dict[str, Any]] = []
-
+    answered = []
     for drop in sorted(STANDBY_INBOX_DIR.iterdir()):
-        if not drop.is_file() or drop.suffix.lower() not in STANDBY_INBOX_EXTS:
-            continue
-        if drop.name.endswith(".verdict.json") or drop.name.endswith(".answer.txt") or drop.name.endswith(".answer"):
+        if (not drop.is_file() or drop.is_symlink() or drop.suffix.lower() not in STANDBY_INBOX_EXTS
+                or drop.name.endswith((".verdict.json", ".answer.txt"))):
             continue
         verdict_file = drop.with_name(f"{drop.name}.verdict.json")
         if verdict_file.is_file():
             continue
-
-        text, meta = _inbox_text_and_meta(drop)
-        now = dt.datetime.now(dt.timezone.utc)
-        verdict: Dict[str, Any] = {
-            "inbox_file": drop.name,
-            "decided_at": now.isoformat(),
-            "caller": meta["caller"],
-            "token_policy": dict(APPROVAL_TOKEN_POLICY),
-        }
-        findings = _token_guard_findings(text)
-        if findings:
-            verdict["token_findings"] = findings
-
-        is_hold, hold_reason = is_hold_action(f"{meta['topic']} {meta['action']} {text}")
-        if is_hold:
-            verdict.update({"verdict": "HOLD", "approved": False, "reason": hold_reason})
-        else:
-            # Smart option / auto-answer resolution via session_auto_responder
-            try:
-                import session_auto_responder as sar
-                smart_ans = sar.resolve_auto_answer(f"{meta['topic']} {meta['action']} {text}", caller=str(meta["caller"]))
-                if smart_ans.get("selected_option"):
-                    if not meta.get("recommended_explicit"):
-                        meta["recommended"] = smart_ans["selected_option"]
-                    verdict["answer"] = smart_ans.get("answer")
-                    if smart_ans.get("detected_options"):
-                        verdict["detected_options"] = smart_ans["detected_options"]
-            except Exception:
-                pass
-
-            reg = register_request(
-                topic=str(meta["topic"]),
-                action=str(meta["action"]),
-                recommended=str(meta["recommended"]),
-                timeout_sec=0,
-                caller=str(meta["caller"]),
-            )
-            if reg.get("ok"):
-                res = approve_now(request_id=reg["request"]["id"], caller=str(meta["caller"]))
-                item = res["approved"][0] if res.get("approved") else reg["request"]
-                verdict.update({
-                    "verdict": "AUTO_APPROVED",
-                    "approved": True,
-                    "request_id": item["id"],
-                    "selected_option": item.get("selected_option", item.get("recommended")),
-                    "token_file": str(VAR_DIR / f"{item['id']}.approved"),
-                    "reason": "Standby inbox immediate pass (no HOLD pattern matched).",
-                })
-                # Write convenience answer text file for subagents and CLI sessions
-                ans_str = str(verdict.get("selected_option") or meta.get("recommended") or "PROCEED")
-                drop.with_name(f"{drop.name}.answer.txt").write_text(ans_str, encoding="utf-8")
-            else:
-                verdict.update({"verdict": "HOLD", "approved": False,
-                                "reason": reg.get("reason", "register_request rejected")})
-
-        verdict_file.write_text(json.dumps(verdict, indent=2, ensure_ascii=False), encoding="utf-8")
-        if verdict.get("verdict") == "HOLD":
-            # approve_now already raises APPROVAL_SIGNAL for approved drops;
-            # only HOLD verdicts reach this emit without a prior signal.
-            emit_signal_window("HOLD", f"Standby HOLD: {drop.name}",
-                               str(verdict.get("reason", "")), hold=True)
-        record_history({
-            "id": f"standby_{now.strftime('%Y%m%d_%H%M%S')}_{os.urandom(3).hex()}",
-            "topic": f"standby-inbox:{drop.name}",
-            "action": f"verdict={verdict['verdict']}",
-            "caller": meta["caller"],
-            "status": verdict["verdict"],
-            "selected_option": verdict.get("selected_option"),
-            "auto_approve_reason": verdict.get("reason"),
-        })
+        try:
+            text, caller = _inbox_text_and_meta(drop)
+            result = evaluate_text(text) if text else {"verdict": "HOLD", "reason": "empty-inbox-request"}
+            decision = "PENDING_AUTHORIZATION" if result["verdict"] == "AUTO" else result["verdict"]
+            verdict = {
+                "inbox_file": drop.name, "decided_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "caller": caller, "verdict": decision, "approved": False,
+                "reason": result["reason"], "token_policy": dict(APPROVAL_TOKEN_POLICY),
+            }
+            with verdict_file.open("x", encoding="utf-8") as stream:
+                json.dump(verdict, stream, indent=2, ensure_ascii=False)
+        except (OSError, TypeError, ValueError):
+            continue
+        if decision == "HOLD":
+            emit_signal_window("HOLD", f"Standby HOLD: {drop.name}", verdict["reason"], hold=True)
         answered.append(verdict)
-
     return {"ok": True, "answered_count": len(answered), "answered": answered}
 
 
@@ -718,17 +588,13 @@ def standby_daemonize(interval_sec: float = 5.0, notify_window: bool = False) ->
 
 
 def standby_loop(interval_sec: float = 5.0, max_iterations: Optional[int] = None) -> None:
-    """Auto-Approval Standby daemon: each cycle promotes expired requests and
-    answers new inbox drops, then refreshes the liveness heartbeat."""
-    print(f"[*] Auto-Approval Standby up (inbox: {STANDBY_INBOX_DIR}, poll: {interval_sec}s)...")
+    """Observe requests and inbox drops, then refresh the liveness heartbeat."""
+    print(f"[*] Approval observation standby (inbox: {STANDBY_INBOX_DIR}, poll: {interval_sec}s)...")
     iterations = 0
     while True:
         res = tick_approvals()
         inbox_res = scan_standby_inbox()
         res["inbox_answered"] = inbox_res["answered_count"]
-        if res["promoted_count"] > 0:
-            for item in res["promoted"]:
-                print(f"[AUTO-APPROVED] {item['id']} | Topic: '{item.get('topic')}' | Selected: '{item.get('selected_option')}'")
         for verdict in inbox_res["answered"]:
             print(f"[STANDBY-{verdict['verdict']}] {verdict['inbox_file']} | caller={verdict['caller']}"
                   + (f" | request={verdict.get('request_id')}" if verdict.get("request_id") else ""))
@@ -771,62 +637,9 @@ def dispatch_devin_auto(brief_path: str, no_wait: bool = True) -> int:
     return proc.returncode
 
 
-def unblock_task(task_dir_path: str, reason: str = f"Stuff2 Anti-Stall: {DEFAULT_TIMEOUT_SEC}s timeout auto-approved") -> Dict[str, Any]:
-    """Unblocks a stalled/blocked agent goal folder under Stuff2 Anti-Stall policy."""
-    td = Path(task_dir_path).resolve()
-    if not td.is_dir():
-        # Check var/
-        cand = REPO_ROOT / "var" / task_dir_path
-        if cand.is_dir():
-            td = cand
-        else:
-            emit_signal_window("ERROR", "Unblock failed",
-                               f"Task directory not found: {task_dir_path}")
-            return {"ok": False, "error": f"Task directory not found: {task_dir_path}"}
-
-    now = dt.datetime.now(dt.timezone.utc)
-    unblock_record = {
-        "unblocked_at": now.isoformat(),
-        "task_dir": str(td),
-        "policy": f"Stuff2 Anti-Stall & VIBE_OPEN ({DEFAULT_TIMEOUT_SEC}s Timeout Auto-Approve)",
-        "resolution": "PROTO_OPEN retained, DEFERRED_SECURITY recorded, admin-login requirement bypassed",
-        "reason": reason,
-    }
-
-    # Write unblock token
-    unblock_file = td / "UNBLOCKED.md"
-    unblock_file.write_text(
-        f"# Goal Status: UNBLOCKED by Stuff2 Anti-Stall Policy\n\n"
-        f"- Timestamp: {now.isoformat()}\n"
-        f"- Resolution: {unblock_record['resolution']}\n"
-        f"- Reason: {reason}\n"
-        f"- Authority: docs/agents-rules/DEMO1-TIMEOUT-AUTO-APPROVE.md & VIBE_OPEN SSOT\n",
-        encoding="utf-8",
-    )
-
-    # Update decision.json if present
-    dec_file = td / "decision.json"
-    if dec_file.is_file():
-        try:
-            dec = json.loads(dec_file.read_text(encoding="utf-8"))
-            dec["status"] = "UNBLOCKED"
-            dec["auto_approved"] = True
-            dec["unblock_reason"] = reason
-            dec_file.write_text(json.dumps(dec, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
-
-    # Log to history
-    record_history({
-        "id": f"unblock_{now.strftime('%Y%m%d_%H%M%S')}",
-        "topic": f"Unblock {td.name}",
-        "action": f"Unblock stalled task under Stuff2 {DEFAULT_TIMEOUT_SEC}s timeout",
-        "status": "AUTO_APPROVED",
-        "selected_option": "PROCEED",
-        "auto_approve_reason": reason,
-    })
-
-    return {"ok": True, "unblocked": unblock_record, "unblock_file": str(unblock_file)}
+def unblock_task(task_dir_path: str, reason: str = "") -> Dict[str, Any]:
+    """Keep legacy calls fail-closed without modifying a task directory."""
+    return _hold("automatic-task-unblock-disabled")
 
 
 def get_status() -> Dict[str, Any]:
@@ -882,7 +695,7 @@ def get_status() -> Dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Vibe Coding Timeout Auto-Approval System")
+    parser = argparse.ArgumentParser(description="Scoped Vibe Coding approvals and observation")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # Shared --notify-window flag: widen signal popups from the default
@@ -898,26 +711,34 @@ def main() -> int:
                                   help="Register a new approval request with timeout")
     p_req.add_argument("--topic", required=True, help="Topic of the action")
     p_req.add_argument("--action", required=True, help="Action description")
-    p_req.add_argument("--recommended", default="PROCEED", help="Default option to pick upon timeout")
-    p_req.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help=f"Timeout in seconds before auto-approval (default: {DEFAULT_TIMEOUT_SEC})")
+    p_req.add_argument("--recommended", default="PROCEED", help="Requested option for explicit approval")
+    p_req.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help=f"Request validity in seconds (default: {DEFAULT_TIMEOUT_SEC})")
     p_req.add_argument("--caller", default="agy", help="Requesting agent id (grokbot/dot/agy/codex/devin)")
 
     # tick
-    subparsers.add_parser("tick", help="Evaluate pending approvals and auto-approve expired requests")
+    subparsers.add_parser("tick", help="Report pending and expired requests")
 
-    # approve (unlimited-token immediate pass)
+    # Explicit, single-request approval
     p_apr = subparsers.add_parser("approve", parents=[notify_parent],
-                                  help="Immediate pass: approve pending request(s) now, no timeout wait")
+                                  help="Approve one request with signed authorization for the exact live scope")
     p_apr.add_argument("--id", dest="request_id", default=None, help="Approve a single apr_* request id")
-    p_apr.add_argument("--all", dest="approve_all", action="store_true", help="Approve every PENDING request now")
-    p_apr.add_argument("--topic", default=None, help="Register+approve a new request (with --action)")
-    p_apr.add_argument("--action", default=None, help="Action for the new request")
+    p_apr.add_argument("--all", dest="approve_all", action="store_true", help="Legacy bulk option, refused")
+    p_apr.add_argument("--topic", default=None, help="Legacy inline topic, refused")
+    p_apr.add_argument("--action", default=None, help="Legacy inline action, refused")
     p_apr.add_argument("--recommended", default="PROCEED", help="Option selected for the new request")
     p_apr.add_argument("--caller", default="standby", help="Requesting agent id")
 
-    # standby (auto-approval standby daemon)
+    p_apr.add_argument("--request-sha256", help="SHA-256 returned by request")
+    p_apr.add_argument("--authorization-file", type=Path, help="Signed operator .approval.json receipt")
+    for child in (p_req, p_apr):
+        child.add_argument("--task-id", help="Exact task ID")
+        child.add_argument("--owner", help="Exact lease owner")
+        child.add_argument("--lease", help="Exact live lease ID")
+        child.add_argument("--scope", action="append", help="Lease file path, repeat for each target")
+
+    # Standby observation
     p_stb = subparsers.add_parser("standby", parents=[notify_parent],
-                                  help="Standby daemon: watch inbox drops + expired requests, answer instantly")
+                                  help="Observe inbox drops and pending or expired requests")
     p_stb.add_argument("--interval", type=float, default=5.0, help="Poll interval in seconds (default: 5.0)")
     p_stb.add_argument("--iterations", type=int, default=None, help="Bounded run: stop after N cycles (default: run forever)")
     p_stb.add_argument("--daemon", action="store_true",
@@ -925,19 +746,19 @@ def main() -> int:
                             "stdout/stderr captured to var/agent-approvals/standby.daemon.log")
 
     # watch
-    p_watch = subparsers.add_parser("watch", help="Continuous background polling for auto-approvals")
+    p_watch = subparsers.add_parser("watch", help="Observe request status continuously")
     p_watch.add_argument("--interval", type=float, default=5.0, help="Poll interval in seconds (default: 5.0)")
 
     # eval
     p_eval = subparsers.add_parser("eval", parents=[notify_parent],
-                                   help="Evaluate whether an action or text requires HOLD or can auto-approve")
+                                   help="Classify an action without approving it")
     p_eval.add_argument("text", help="Action or question text to evaluate")
 
     # unblock
     p_unblock = subparsers.add_parser("unblock", parents=[notify_parent],
-                                      help="Unblock a stalled/blocked task under Stuff2 anti-stall policy")
+                                      help="Legacy unblock shortcut, refused")
     p_unblock.add_argument("task_dir", help="Path or name of task directory (e.g. var/tool-composition-20261110-01a1c3c4)")
-    p_unblock.add_argument("--reason", default=f"Stuff2 Anti-Stall: {DEFAULT_TIMEOUT_SEC}s timeout auto-approved", help="Reason for unblocking")
+    p_unblock.add_argument("--reason", default="", help="Legacy argument")
 
     # dispatch
     p_disp = subparsers.add_parser("dispatch", parents=[notify_parent],
@@ -960,7 +781,8 @@ def main() -> int:
             action=args.action,
             recommended=args.recommended,
             timeout_sec=args.timeout,
-            caller=args.caller,
+            caller=args.caller, task_id=args.task_id, owner=args.owner,
+            lease=args.lease, scope=args.scope,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if res.get("status") == "HOLD":
@@ -975,7 +797,9 @@ def main() -> int:
             action=args.action,
             recommended=args.recommended,
             caller=args.caller,
-            approve_all=args.approve_all,
+            approve_all=args.approve_all, task_id=args.task_id, owner=args.owner,
+            lease=args.lease, scope=args.scope, request_sha256=args.request_sha256,
+            authorization_file=args.authorization_file,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if res.get("status") == "HOLD":
@@ -1012,10 +836,9 @@ def main() -> int:
     elif args.subcommand == "eval":
         res = evaluate_text(args.text)
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        if not res.get("auto_approve"):
-            emit_signal_window("HOLD", f"Eval HOLD: {args.text[:80]}",
-                               str(res.get("reason", "")), hold=True)
-        return 0 if res.get("auto_approve") else 3
+        if res["verdict"] == "HOLD":
+            emit_signal_window("HOLD", "Evaluation HOLD", res["reason"], hold=True)
+        return 0 if res["verdict"] == "AUTO" else 3
 
     elif args.subcommand == "unblock":
         res = unblock_task(args.task_dir, reason=args.reason)

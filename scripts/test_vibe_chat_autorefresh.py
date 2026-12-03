@@ -620,7 +620,9 @@ class AutoRefreshTest(unittest.TestCase):
         self.completion()
         current_hash = auto.cycle.sha256_file(self.source)
         ticket = {'id': 'main-verify', 'state': 'pending', 'paths': [self.SOURCE],
-                  'postimages': {self.SOURCE: current_hash}}
+                  'postimages': {self.SOURCE: current_hash},
+                  'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                 'runId': 'fixture-run', 'taskId': None}}
         control = {'verifyQueue': [ticket], 'counts': {'verifyPending': 1},
                    'claims': [], 'portAuth': None}
         evidence_covered, evidence_tickets = auto.target_ticket_coverage(
@@ -762,7 +764,9 @@ class AutoRefreshTest(unittest.TestCase):
         key = 'main/java/app.java'
         ticket = {'id': 'frontend-backend', 'state': 'pending', 'paths': [key, self.SOURCE],
                   'postimages': {key: auto.cycle.sha256_file(source),
-                                 self.SOURCE: auto.cycle.sha256_file(self.source)}}
+                                 self.SOURCE: auto.cycle.sha256_file(self.source)},
+                  'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                 'runId': 'fixture-run', 'taskId': None}}
         control = {'verifyQueue': [ticket], 'counts': {'verifyPending': 1},
                    'claims': [{'worker': 'second'}], 'portAuth': None}
         with patch.object(auto.coordinator, 'read_status', return_value=control):

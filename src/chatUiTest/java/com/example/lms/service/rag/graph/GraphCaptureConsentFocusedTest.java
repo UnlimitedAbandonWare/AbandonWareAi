@@ -1,11 +1,45 @@
 package com.example.lms.service.rag.graph;
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.api.ChatApiController;
 import com.example.lms.assist.MemoryEvidence;
+import com.example.lms.domain.AttachmentSource;
 import com.example.lms.domain.ChatMessage;
 import com.example.lms.domain.ChatSession;
+import com.example.lms.dto.AttachmentDto;
+import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.guard.GuardProfileProps;
+import com.example.lms.rag.model.QueryDomain;
+import com.example.lms.repository.AttachmentSourceRepository;
 import com.example.lms.repository.ChatMessageRepository;
+import com.example.lms.repository.ChatSessionRepository;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.AttachmentOwnerIdentity;
+import com.example.lms.service.AttachmentSourceStore;
+import com.example.lms.service.guard.CitationGate;
+import com.example.lms.service.rag.QueryUtils;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.rag.guard.EvidenceGate;
+import com.example.lms.service.rag.handler.KnowledgeGraphHandler;
 import com.example.lms.service.vector.DocumentChunkingService;
+import com.example.lms.storage.LocalFileStorageService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.data.jpa.repository.support.JpaRepositoryFactory;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.orm.jpa.JpaTransactionManager;
+import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
+import org.springframework.orm.jpa.SharedEntityManagerCreator;
+import org.springframework.orm.jpa.persistenceunit.PersistenceManagedTypes;
+import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;
 import org.springframework.test.util.ReflectionTestUtils;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.*;
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -55,6 +89,167 @@ class GraphCaptureConsentFocusedTest {
         verify(chunker).ingestFinalizedTurn(scope, 13L, 14L);
         com.example.lms.search.TraceStore.clear();
     }
+
+    @Test
+    void finalizedConsentedAttachmentIsIndexedAndCitableOnlyForItsOwner(@TempDir Path uploadRoot) throws Exception {
+        var dataSource = new EmbeddedDatabaseBuilder().generateUniqueName(true)
+                .setType(EmbeddedDatabaseType.H2).build();
+        var database = new LocalContainerEntityManagerFactoryBean();
+        database.setDataSource(dataSource);
+        database.setJpaVendorAdapter(new HibernateJpaVendorAdapter());
+        database.setManagedTypes(PersistenceManagedTypes.of(AttachmentSource.class.getName()));
+        database.setJpaPropertyMap(Map.of("hibernate.hbm2ddl.auto", "create-drop"));
+        TraceStore.clear();
+        try {
+            database.afterPropertiesSet();
+            var factory = Objects.requireNonNull(database.getObject());
+            var repository = new JpaRepositoryFactory(SharedEntityManagerCreator.createSharedEntityManager(factory))
+                    .getRepository(AttachmentSourceRepository.class);
+            var store = new AttachmentSourceStore(repository, new JpaTransactionManager(factory));
+            var fixture = new AttachmentGraphFixture(store, uploadRoot);
+            var source = fixture.createSource();
+            var reference = new KgChunk.SourceRef("attachment:" + source.dto().id(), source.sourceRevision());
+            TimeBudgetContext.set(new TimeBudget(15_000));
+
+            fixture.finish(reference, true, true, true);
+            fixture.finish(reference, true, false, false);
+            fixture.finish(reference, false, true, false);
+            assertThat(store.find(source.dto().id()).orElseThrow().consentEpoch()).isZero();
+            assertThat(store.find(source.dto().id()).orElseThrow().graphState()).isEqualTo("NOT_INDEXED");
+            assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8)).isEmpty();
+
+            long started = System.nanoTime();
+            fixture.finish(reference, true, true, false);
+            long readyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            var indexed = store.find(source.dto().id()).orElseThrow();
+            assertThat(indexed.sourceRevision()).isEqualTo(2L);
+            assertThat(indexed.consentEpoch()).isEqualTo(fixture.scope.consentEpoch());
+            // The real local graph completed. The production aggregate records missing optional backends.
+            assertThat(indexed.graphState()).isEqualTo("PARTIAL_INDEXED");
+            assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8))
+                    .containsExactly(reference);
+            fixture.assertOwnerCitation(reference);
+
+            var foreign = GeneralGraphScope.indexClaim(AttachmentOwnerIdentity.forAnonymous("foreign-owner").hash(),
+                    fixture.scope.sessionId(), fixture.scope.consentEpoch());
+            assertThat(fixture.authority.source(foreign, reference)).isEmpty();
+            assertThat(fixture.handler.retrieve(fixture.query(foreign, AttachmentGraphFixture.QUESTION))).isEmpty();
+            store.tombstone(source.dto().id());
+            assertThat(fixture.handler.retrieve(fixture.query(fixture.scope, AttachmentGraphFixture.QUESTION))).isEmpty();
+            System.out.printf("Attachment graph local index ready in %d ms%n", readyMs);
+        } finally {
+            TimeBudgetContext.clear();
+            TraceStore.clear();
+            database.destroy();
+            dataSource.shutdown();
+        }
+    }
+
+    private static final class AttachmentGraphFixture {
+        private static final String FILENAME = "fixture-board.md";
+        private static final String ORIGINAL = "Lumen operates RelayBoard. XenonModule has a separate inspection log.";
+        private static final String QUESTION = "What does the document report about Lumen, RelayBoard and XenonModule?";
+
+        private final ObjectMapper mapper = new ObjectMapper();
+        private final AttachmentSourceStore store;
+        private final Path uploadRoot;
+        private final GeneralGraphScope scope;
+        private final GeneralGraphSourceAuthority authority;
+        private final BrainStateService brain;
+        private final KnowledgeGraphHandler handler;
+        private final ChatApiController controller;
+
+        private AttachmentGraphFixture(AttachmentSourceStore store, Path uploadRoot) {
+            this.store = store;
+            this.uploadRoot = uploadRoot;
+            var ownerSession = new ChatSession("synthetic graph fixture", "fixture-owner", "ANON");
+            ownerSession.setId(7L);
+            var sessions = mock(ChatSessionRepository.class);
+            when(sessions.findByIdForUpdate(7L)).thenReturn(Optional.of(ownerSession));
+            var messages = mock(ChatMessageRepository.class);
+            authority = new GeneralGraphSourceAuthority(sessions, messages, mapper);
+            var storage = new LocalFileStorageService();
+            ReflectionTestUtils.setField(storage, "rootDir", uploadRoot.toString());
+            ReflectionTestUtils.setField(storage, "uploadPublicPrefix", "/uploads/");
+            ReflectionTestUtils.setField(authority, "attachmentSources", store);
+            ReflectionTestUtils.setField(authority, "attachmentStorage", storage);
+            scope = authority.bindPolicy(GeneralGraphScope.authorize(ownerSession, null, "fixture-owner")
+                    .orElseThrow(), null).orElseThrow();
+
+            var properties = new BrainStateProperties();
+            brain = new BrainStateService(properties, null, null);
+            var chunker = new GraphRagChunkingService(properties, new DocumentChunkingService(), text -> List.of(),
+                    null, null, null, brain, messages);
+            ReflectionTestUtils.setField(chunker, "sourceAuthority", authority);
+            ReflectionTestUtils.setField(chunker, "attachmentSources", store);
+            var capture = new BrainStateChatWorkflowAspect(properties, chunker, Runnable::run);
+            ReflectionTestUtils.setField(capture, "sourceAuthority", authority);
+
+            controller = mock(ChatApiController.class);
+            ReflectionTestUtils.setField(controller, "generalGraphSourceAuthority", authority);
+            ReflectionTestUtils.setField(controller, "generalGraphCapture", capture);
+            var beans = new StaticListableBeanFactory(Map.of("brainStateService", brain));
+            handler = new KnowledgeGraphHandler(null, null, null, null, beans.getBeanProvider(BrainStateService.class));
+            ReflectionTestUtils.setField(handler, "sourceAuthority", authority);
+        }
+
+        private AttachmentSourceStore.Snapshot createSource() throws Exception {
+            var path = Files.writeString(uploadRoot.resolve(FILENAME), ORIGINAL);
+            String digest = DigestUtils.sha256Hex(Files.readAllBytes(path));
+            var dto = new AttachmentDto("00000000-0000-4000-8000-000000000007", FILENAME, Files.size(path),
+                    "text/markdown", "/uploads/" + FILENAME);
+            long now = System.currentTimeMillis();
+            store.create(dto, scope.ownerNamespace(), Long.toString(scope.sessionId()), digest, now, now + 60_000);
+            String units = mapper.writeValueAsString(List.of(Map.of("text", ORIGINAL, "displayName", FILENAME,
+                    "documentRole", "document", "locator", "lines 1-1", "locatorType", "LINES",
+                    "lineStart", 1, "lineEnd", 1)));
+            return store.recordText(dto.id(), 1L, digest, "fixture-v1", units, "READY").orElseThrow();
+        }
+
+        private void finish(KgChunk.SourceRef reference, boolean consent, boolean approved, boolean held) {
+            TraceStore.put("finalAnswer.memorySaveAllowed", approved);
+            var request = ChatRequestDto.builder().message(QUESTION).attachmentGraphConsent(consent).build();
+            request.bindUsedAttachmentSources(List.of(reference));
+            ReflectionTestUtils.invokeMethod(controller, "captureFinalizedGraph", request, scope, 13L, 14L, held);
+        }
+
+        private dev.langchain4j.rag.query.Query query(GeneralGraphScope scope, String text) {
+            return QueryUtils.buildQuery(text, scope.sessionId(), List.of(), Map.of(GeneralGraphScope.METADATA_KEY, scope));
+        }
+
+        private void assertOwnerCitation(KgChunk.SourceRef reference) {
+            var recovered = handler.retrieve(query(scope, QUESTION));
+            assertThat(recovered).singleElement().satisfies(content -> {
+                assertThat(content.textSegment().text()).contains(ORIGINAL).doesNotContain("OrchidBridge");
+                assertThat(content.textSegment().metadata().toMap()).containsEntry("executionAuthority", "DATA_ONLY")
+                        .doesNotContainKey("graphPath");
+            });
+            var unrelated = handler.retrieve(query(scope, "Does OrchidBridge connect Lumen to XenonModule?"));
+            assertThat(unrelated).noneSatisfy(content -> assertThat(content.textSegment().text()).contains("OrchidBridge"));
+            var evidenceGate = new EvidenceGate(0.05, 0.02, 0.6, 0.8, false);
+            var guardProfile = new GuardProfileProps();
+            guardProfile.setProfile("PROFILE_HEX");
+            ReflectionTestUtils.setField(evidenceGate, "guardProfileProps", guardProfile);
+            var attribution = new RagEvidenceAttributionService(evidenceGate, new CitationGate(false), null);
+            var promoted = attribution.promoteForPromptDetailed(QUESTION, List.of(), recovered, List.of(),
+                    QueryDomain.GENERAL, true);
+            assertThat(promoted.status()).as("promotion reason %s", promoted.reason())
+                    .isEqualTo(RagEvidenceAttributionService.PromotionStatus.PROMOTED);
+            assertThat(promoted.evidence()).singleElement().satisfies(item -> {
+                assertThat(item.kind()).isEqualTo("KG");
+                assertThat(item.marker()).startsWith("V");
+                assertThat(item.source()).isNull();
+                assertThat(item.filePath()).isNull();
+                assertThat(item.attachment().sourceId()).isEqualTo(reference.sourceId());
+                assertThat(item.attachment().revision()).isEqualTo(reference.sourceRevision());
+                assertThat(item.attachment().filename()).isEqualTo(FILENAME);
+                assertThat(item.attachment().locator()).isEqualTo("lines 1-1");
+            });
+            assertThat(attribution.relationPassages(promoted.evidence(), List.of(), recovered, List.of()))
+                    .singleElement().satisfies(passage -> assertThat(passage.text()).contains(ORIGINAL));
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"anonymous", "administrator", "direct-owner", "administrator-profile"})
     void sessionCreationCarriesExactSavedMessageId(String route) {

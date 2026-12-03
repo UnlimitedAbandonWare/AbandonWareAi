@@ -49,3 +49,12 @@ python -B scripts/rag_server_coord.py verify-source-match --json
 python -B scripts/rag_server_coord.py preflight-stop --json
 python -B scripts/rag_server_coord.py request-restart --json
 ```
+
+## 5. Symmetric Commander Protocol (Codex 3 + Antigravity 1, 80-Candidate Pool)
+Consolidates multi-commander visibility and global admission across `codex-01..03` and `agy-01` ([demo1-symmetric-vision](../demo1-symmetric-vision/SKILL.md), [DEMO1-DESKTOP-COORDINATION.md](../../../docs/agents-rules/DEMO1-DESKTOP-COORDINATION.md)):
+```powershell
+python -B scripts/shared_vision_hub.py commander protocol-status
+python -B scripts/agent_obs_cli.py summary --cap-bytes 1360
+```
+- Authoritative protocol state lives in `var/shared-vision/commanders/protocol.sqlite3` (`journal_mode=DELETE`, `BEGIN IMMEDIATE`, 13 canonical signals); `D:\auto\abandonware-agent-coordination\` holds derived TXT/MD views only.
+- Candidate budget (`4 x 20 = 80`) stays strictly separated from live Devin execution capacity (`passive_capacity.py`), never blocks peer verification, and enforces `UNKNOWN` reconciliation before relaunch.

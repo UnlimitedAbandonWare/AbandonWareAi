@@ -58,7 +58,7 @@ test('Codex search receipts and subsystem status remain distinct from final cita
     'chat.subsystem.novaAnalyzeTimedOut': true,
     'finalAnswer.publicEvidenceCount': 1
   } } });
-  assert.match(text, /Codex 검색: 정상 \/ 실시간 \/ 자동 \/ 출처 3건 \/ 웹 검색 관측 \/ 기존 웹 대체/);
+  assert.match(text, /Codex 검색: 정상 \/ 실시간 \/ 자동 \/ 원시 후보 3건 \/ 웹 검색 관측 \/ 기존 웹 대체/);
   assert.match(text, /하위상태: 부분 성공 · 일부 실패/);
   assert.match(text, /NovaAnalyze: 시간 초과/);
   assert.match(text, /최종 공개 출처: 1/);

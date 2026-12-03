@@ -212,6 +212,12 @@
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
     },
     {
+      "path": "scripts/test_sol62_fallback_executor.py",
+      "rule": "provider-key",
+      "oid": "2bfb437cfc97814d5cd62fbc93657851f91415f2",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret on updated unit test"
+    },
+    {
       "path": "scripts/test_verifier_fixes_regression.py",
       "rule": "provider-key",
       "oid": "492d2557d5cc3fe1c8a910449e5c5d70f41a7b41",

@@ -1,5 +1,6 @@
 package com.example.lms.api;
 
+import com.example.lms.dto.ChatStreamEvent;
 import com.example.lms.dto.ChatStreamEvent.PlanStageSnapshot;
 
 import java.util.ArrayList;
@@ -32,6 +33,14 @@ final class ChatPlanSignalProjection {
 
     static String whenState(Object value) {
         return value instanceof String state && WHEN_STATES.contains(state) ? state : null;
+    }
+
+    static String publicActivityMessage(String stage, String publicSearchTargetName) {
+        return ChatStreamEvent.StatusSignal.publicActivityMessage(stage, publicSearchTargetName);
+    }
+
+    static String publicSearchTargetName(String candidate) {
+        return ChatStreamEvent.StatusSignal.sanitizedPublicSearchTargetName(candidate);
     }
 
     static List<PlanStageSnapshot> stages(Object ledger) {

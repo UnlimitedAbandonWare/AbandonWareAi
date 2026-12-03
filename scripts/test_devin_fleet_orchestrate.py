@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import devin_fleet_orchestrate as fleet  # noqa: E402
 import devin_orch_router as router  # noqa: E402
+import devin_fleet_parallel_ext as pext  # noqa: E402
 RID_A = "20261125-173130-task-one-abcdef"
 RID_B = "20261125-173131-task-two-123456"
 VALID = {"title": "fix-flaky-sync", "access": "edit",
@@ -288,7 +289,7 @@ class FinalizeTests(unittest.TestCase):
                 code, out = run_cli(["finalize", "--manifest",
                                      str(self._manifest(td)),
                                      "--verify-chat"])
-                self.assertEqual(code, 0)
+                self.assertEqual(code, 1)
                 self.assertEqual(out["verifyChat"]["status"],
                                  "missing_script")
             real = Path(td) / "chat_patch_verify_cycle.py"
@@ -323,7 +324,10 @@ class FinalizeTests(unittest.TestCase):
                     fleet, "REPO_ROOT", root
                 ), mock.patch.object(fleet, "DEFAULT_STORE", default_store), mock.patch.object(
                     fleet, "run_devin_sub", return_value=self._batch_true()
-                ), mock.patch.object(fleet, "run_verify_cycle", return_value={"status": "ran"}) as verify:
+                ), mock.patch.object(pext, "observe_verified_tickets", return_value=[], create=True) as observed, \
+                    mock.patch.object(fleet, "run_verify_cycle", return_value={
+                        "status": "ran", "exit": 0, "verifiedTicketIds": ["ticket-f-w0", "ticket-f-w1"]
+                    }) as verify:
                     m = self._manifest(td)
                     doc = json.loads(m.read_text(encoding="utf-8"))
                     doc["store"] = str(store)
@@ -331,11 +335,17 @@ class FinalizeTests(unittest.TestCase):
                         worker.update(released=True, verifyTicketId="ticket-" + worker["worker"])
                     m.write_text(json.dumps(doc), encoding="utf-8")
                     code, out = run_cli(["finalize", "--manifest", str(m), "--verify-chat"])
-                    self.assertEqual(code, 0)
                     if store == default_store:
+                        self.assertEqual(code, 1)
                         self.assertEqual(out["verifyChat"]["status"], "queued")
                         verify.assert_not_called()
+                        observed.return_value = ["ticket-f-w0", "ticket-f-w1"]
+                        code, out = run_cli(["finalize", "--manifest", str(m), "--verify-chat"])
+                        self.assertEqual(code, 0)
+                        self.assertEqual(out["verifyChat"]["status"], "observed")
+                        verify.assert_not_called()
                     else:
+                        self.assertEqual(code, 0)
                         verify.assert_called_once_with(
                             target="main", store=str(store), ticket_ids=["ticket-f-w0", "ticket-f-w1"]
                         )

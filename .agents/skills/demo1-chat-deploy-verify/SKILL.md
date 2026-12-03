@@ -22,3 +22,9 @@ description: "Use when running or judging the end-to-end /chat deploy-verify cyc
 - 스크립트가 없거나 한 단계를 못 돌렸으면 그 단계 `NOT_RUN`+사유이며 전체 PASS가 아니다.
 
 세부 플래그·증거 위치·장애 분류는 [references/cycle.md](references/cycle.md)를 따른다.
+
+## 영속 브라우저 프로필 재사용 및 검증 영수증 연계
+
+- 기본 익명 공개 `/chat` 검증 외에 기존 로그인 세션 유지 확인이 필요한 경우 `node scripts/chat_public_browser_verify.mjs`에 `--user-data-dir var/vibe-browser-profiles/<surface>`(또는 `--storage-state`, 루프백 `--cdp-url`, `--browser-channel chrome`)를 비관리자 권한으로 전달해 `report.operatorAuth`(`SESSION_REUSED` / `REAUTH_REQUIRED`)를 관측한다.
+- 웹/UI 변경 검증 완료 시 `scripts/browser_verify_receipt.py record/validate` 영수증을 함께 남기고, 클라이언트 브라우저 장애 시 `handoff-plan`으로 Codex Desktop ↔ Antigravity Desktop 준법 인계를 수행한다. 공통 절차: [demo1-vibe-browser-auth](../demo1-vibe-browser-auth/SKILL.md).
+

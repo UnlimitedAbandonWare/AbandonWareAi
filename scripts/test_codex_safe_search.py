@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_safe_search as css  # noqa: E402
@@ -179,6 +180,72 @@ class BatchSummaryTests(unittest.TestCase):
         self.assertEqual(payload["results"], [
             {"pattern": "beta", "count": 2, "rgExit": 0}])
         self.assertEqual(payload["total"], 2)
+
+    def test_summary_reuses_complete_matches_and_misses_only_within_request(self):
+        argv = ["search", "--patterns", "alpha", "beta", "alpha", "absent", "absent",
+                "--summary", "--reuse-summary-counts", "--json", "--path", self.tmp.name]
+        with patch.object(css, "run_rg", wraps=css.run_rg) as rg:
+            code, out, _ = run_cli(argv)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual([(r["pattern"], r["count"], r["rgExit"]) for r in payload["results"]],
+                         [("alpha", 1, 0), ("beta", 2, 0), ("alpha", 1, 0),
+                          ("absent", 0, 1), ("absent", 0, 1)])
+        self.assertEqual(payload["total"], 4)
+        self.assertEqual(rg.call_count, 3)
+
+        (Path(self.tmp.name) / "keep" / "c.txt").write_text("absent\n", encoding="utf-8")
+        code, out, _ = run_cli(argv)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total"], 6)
+
+    def test_summary_default_reads_changes_between_repeated_patterns(self):
+        for change in ("addition", "deletion", "ignore"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                nested = root / "nested"
+                nested.mkdir()
+                target = nested / "page.txt"
+                if change != "addition":
+                    target.write_text("alpha\n", encoding="utf-8")
+                argv = ["search", "--summary", "--json", "--path", work,
+                        "--patterns", "alpha", "beta", "alpha"]
+                execute = css.run_rg
+
+                def search_and_edit(command, *bounds):
+                    result = execute(command, *bounds)
+                    if command[-2] == "beta":
+                        if change == "addition":
+                            target.write_text("alpha\n", encoding="utf-8")
+                        elif change == "deletion":
+                            target.unlink()
+                        else:
+                            (root / ".rgignore").write_text("nested/\n", encoding="utf-8")
+                    return result
+
+                with patch.object(css, "run_rg", side_effect=search_and_edit) as rg:
+                    code, out, _ = run_cli(argv)
+                self.assertEqual(code, 0)
+                expected = [0, 0, 1] if change == "addition" else [1, 0, 0]
+                self.assertEqual([row["count"] for row in json.loads(out)["results"]], expected)
+                self.assertEqual(rg.call_count, 3)
+
+    def test_summary_retries_incomplete_or_failed_searches(self):
+        argv = ["search", "--patterns", "alpha", "alpha",
+                "--summary", "--reuse-summary-counts", "--json", "--path", self.tmp.name]
+        complete = {"code": 0, "lines": ["file:3"], "truncated": None, "timeout": False}
+        for change in ({"code": 2}, {"timeout": True}, {"truncated": "max-lines"}):
+            with self.subTest(change=change):
+                with patch.object(css, "run_rg", side_effect=[{**complete, **change}, complete]) as rg:
+                    code, _, _ = run_cli(argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(rg.call_count, 2)
+
+    def test_count_reuse_requires_summary(self):
+        code, out, _ = run_cli(["search", "--pattern", "alpha", "--reuse-summary-counts",
+                                 "--json", "--path", self.tmp.name])
+        self.assertEqual(code, 2)
+        self.assertIn("requires --summary", json.loads(out)["error"])
 
     def test_no_pattern_exit2(self):
         code, _, _ = run_cli(["search", "--path", self.tmp.name])

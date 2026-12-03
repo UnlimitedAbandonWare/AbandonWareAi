@@ -100,6 +100,8 @@ def _snapshot_hashes(project: Path, rel_paths: list[str]) -> dict[str, str | Non
 
 def _git_status_snapshot(project: Path) -> dict[str, str] | None:
     """Capture tracked+untracked worktree fingerprint to prove zero mutations on read-only runs."""
+    if not (project / ".git").exists():
+        return None
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "status", "--porcelain=v1", "-uall"],
@@ -522,7 +524,28 @@ def run_task(
     git_after = _git_status_snapshot(project)
     if acc == "read-only":
         if git_before is not None and git_after is not None:
-            ro_verified = (git_before == git_after)
+            ignored_prefixes = ("var/", "data/agent-handoff/", "__patch_drop__/")
+            claimed_paths: set[str] = set()
+            coord_doc = {}
+            coord_state = Path(store) / "state.json"
+            if coord_state.is_file():
+                try:
+                    coord_doc = json.loads(coord_state.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    coord_doc = {}
+            for claim in (coord_doc.get("claims") or []):
+                if isinstance(claim, dict):
+                    for cp in (claim.get("paths") or []):
+                        claimed_paths.add(str(cp).strip().replace("\\", "/").lower())
+
+            def _scoped_git(snap: dict[str, str]) -> dict[str, str]:
+                return {
+                    k: v for k, v in snap.items()
+                    if not k.lower().startswith(ignored_prefixes)
+                    and k.lower() not in claimed_paths
+                }
+
+            ro_verified = (_scoped_git(git_before) == _scoped_git(git_after))
             if not ro_verified:
                 extra_reason = "read_only_mutation_detected"
         else:

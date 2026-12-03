@@ -797,3 +797,70 @@ test('H: unconfirmed send keeps lock on failed lookup/stale bubble/session switc
     strict.equal(vm.runInContext('currentUnconfirmedFence(77)', context), null);
   `);
 });
+
+test('I: bare newline draft clears cleanly, resume lock disables send, and final diagnostic throw still sends ack', async () => {
+  await withChatFixture(`
+    const input = elements.get('messageInput');
+    const send = elements.get('sendBtn');
+    const acks = [];
+    context.window.fetch = async (url, options = {}) => {
+      if (String(url) === '/api/chat/ack' && options.method === 'POST') {
+        acks.push(JSON.parse(options.body || '{}'));
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ acknowledged: true }) };
+      }
+      if (String(url) === '/api/chat/stream' && options.method === 'POST') {
+        let step = 0;
+        return {
+          ok: true, status: 200, redirected: false, headers: { get: () => 'text/event-stream' },
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (step++ === 0) {
+                    return {
+                      done: false,
+                      value: new TextEncoder().encode(
+                        'event: session\\ndata: {"type":"session","sessionId":91,"data":"run-91"}\\n\\n'
+                        + 'event: final\\ndata: {"type":"final","sessionId":91,"data":"안녕하세요! 반갑습니다.","model":"gpt-6.2-sol"}\\n\\n'
+                      )
+                    };
+                  }
+                  return { done: true };
+                },
+                async cancel() {},
+                releaseLock() {}
+              };
+            }
+          }
+        };
+      }
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => [] };
+    };
+
+    input.value = '\\n';
+    vm.runInContext('syncComposerDraftState()', context);
+    strict.equal(input.value, '', 'bare newline must be cleared so placeholder remains visible');
+
+    input.value = '안녕\\n반가워';
+    vm.runInContext('syncComposerDraftState()', context);
+    strict.equal(input.value, '안녕\\n반가워', 'multiline user draft must stay intact');
+
+    vm.runInContext('restoredRunResumeInFlight = Promise.resolve(); syncSendButtonState();', context);
+    strict.equal(send.disabled, true, 'restoredRunResumeInFlight must disable send button');
+    vm.runInContext('restoredRunResumeInFlight = null; syncSendButtonState();', context);
+    strict.equal(send.disabled, false, 'clearing restoredRunResumeInFlight must re-enable send button');
+
+    await vm.runInContext(\`
+      upsertAnswerModeBadge = () => { throw new Error('synthetic diagnostic failure'); };
+      sendMessage();
+    \`, context);
+    await flush();
+    await flush();
+    strict.equal(input.value, '');
+    const finalAcks = acks.filter(a => a.phase === 'final');
+    strict.equal(finalAcks.length, 1, 'final ack must still be sent even if post-body diagnostic helper throws');
+    strict.equal(finalAcks[0].sessionId, 91);
+    strict.equal(finalAcks[0].runToken, 'run-91');
+    strict.equal(elements.get('coreStatusRail').dataset.coreStatus, 'done');
+  `);
+});

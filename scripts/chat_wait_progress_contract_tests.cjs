@@ -225,10 +225,12 @@ test('automatic web search leaves the RAG default available', () => {
 
 test('observed search failure opens only the live trace and preserves manual disclosure', () => {
   const source = fs.readFileSync('main/resources/static/js/chat-progress-view.js', 'utf8');
-  const start = source.indexOf('  function updateSummaryBadges(');
-  assert.ok(start >= 0);
   const context = vm.createContext({ document: { createElement: element } });
-  vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), context);
+  for (const name of ['safeReceiptToken', 'receiptCount', 'firstReceiptCount', 'receiptScope', 'updateSummaryBadges']) {
+    const start = source.indexOf('  function ' + name + '(');
+    assert.ok(start >= 0);
+    vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), context);
+  }
   const newView = restored => ({
     restored, badges: {
       children: [], replaceChildren() { this.children = []; }, append(child) { this.children.push(child); }

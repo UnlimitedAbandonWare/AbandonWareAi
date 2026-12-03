@@ -43,7 +43,7 @@ public class DomainProfileLoader {
     private static final Set<String> EXACT_OFFICIAL_HOSTS = Set.of(
             "www.python.org", "peps.python.org", "docs.python.org",
             "docs.aws.amazon.com", "docs.github.com",
-            "openjdk.org",
+            "openjdk.org", "nodejs.org",
             "genshin.hoyoverse.com", "blog.ko.playstation.com");
 
     static boolean isReviewedExactOfficialHost(String host) {

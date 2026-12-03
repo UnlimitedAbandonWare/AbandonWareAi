@@ -35,6 +35,9 @@ public class EmbeddingFallbackConfig {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.lms.llm.ModelRuntimeHealthTracker apiFailureHealthTracker;
 
+    @Value("${embedding.openai.max-retries:0}")
+    private int embeddingOpenAiMaxRetries;
+
     private static final Logger log = LoggerFactory.getLogger(EmbeddingFallbackConfig.class);
 
     @Bean("backupEmbeddingModel")
@@ -61,6 +64,7 @@ public class EmbeddingFallbackConfig {
                 .httpClientBuilder(apiFailureHealthTracker == null
                         ? dev.langchain4j.http.client.HttpClientBuilderLoader.loadHttpClientBuilder()
                         : apiFailureHealthTracker.observedHttpClientBuilder("fallback"))
+                .maxRetries(embeddingOpenAiMaxRetries)
                 .apiKey(key)
                 .modelName(m);
 

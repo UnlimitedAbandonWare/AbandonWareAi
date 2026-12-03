@@ -105,6 +105,11 @@ public interface ChatHistoryService {
      */
     Long appendMessageReturningId(Long sessionId, String role, String content);
 
+    /** Intentional omission from history under the configured assistant retention policy. */
+    default boolean isEphemeralAssistant(String content) {
+        return false;
+    }
+
     /**
      * Persist the latest answer.mode and traceTurnId snapshot on the session so that:
      * <ul>

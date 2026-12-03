@@ -916,16 +916,15 @@ def release_edit(path, job, receipt, state, fleet, runtime):
 
 
 def enqueue_runtime(job, result, store, fleet):
-    from vibe_chat_autorefresh import packaged_path
+    from devin_fleet_parallel_ext import runtime_completion_request
 
-    changed = result.get("changedFiles")
-    if not isinstance(changed, list):
+    request = runtime_completion_request(job, result, fleet)
+    if request is None:
         return None
-    paths = [row.get("path") if isinstance(row, dict) else row for row in changed]
-    runtime = [path for path in paths if isinstance(path, str) and packaged_path(path)]
+    runtime, extra = request
     if not runtime:
         return {"verifyEnqueueStatus": "no_runtime_changes"}
-    args = fleet.coord_argv("enqueue-verify", store, job["worker"], runtime, ["--completed-edit"])
+    args = fleet.coord_argv("enqueue-verify", store, job["worker"], runtime, extra)
     reply = fleet.run_process(args, timeout=CALL_SEC)
     if reply.get("status") == "ignored":
         return {"verifyEnqueueStatus": "ignored"}
@@ -1214,7 +1213,8 @@ def _sol_execution_waves(units):
                 yield [unit]
 
 
-def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, deadline, devin_cap, *, args=None, native_rows=None):
+def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, deadline, devin_cap, *,
+                              args=None, native_rows=None, native_admission_hold=None):
     """Run priority+DAG-ordered SOL 6.2 fallback for held/failed jobs (or READY jobs when Devin cap==0)."""
     policy = state.get("solFallbackPolicy") or {}
     if not policy.get("enabled"):
@@ -1236,7 +1236,7 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
         native_row = (native_rows or {}).get(job.get("run_id"), {})
         elig = s62.classify_fallback_eligibility(
             {**job, "requireNativeDevin": spec.get("requireNativeDevin") or job.get("requireNativeDevin")},
-            native_row, job, devin_cap,
+            native_row, job, devin_cap, native_admission_hold=native_admission_hold,
         )
         if not elig["eligible"]:
             continue
@@ -1382,20 +1382,26 @@ def tick(path, args, fleet):
             state["solOnRateLimit"] = True
         if getattr(args, "hybrid_resilience", False):
             state["hybridResilience"] = True
-        if getattr(args, "auto_sol_fallback", False):
+        explicit_sol = getattr(args, "auto_sol_fallback", False)
+        root = getattr(fleet, "REPO_ROOT", None)
+        managed_handoff = (root is not None and (handoff_only or getattr(args, "take_handoff", False))
+                           and handoff_path(root, path))
+        bind_sol_policy = explicit_sol or (managed_handoff and "solFallbackPolicy" not in state)
+        if bind_sol_policy:
             bundling = (not getattr(args, "no_bundling", False)) and bool(
                 getattr(args, "enable_bundling", False) or (state.get("solFallbackPolicy") or {}).get("enableBundling")
             )
+            workers = int(getattr(args, "max_sol_fallback", 1) or 1) if explicit_sol else 1
             state["solFallbackPolicy"] = {
                 "enabled": True,
-                "maxConcurrent": min(4, max(1, int(getattr(args, "max_sol_fallback", 2) or 2))),
+                "maxConcurrent": min(4, max(1, workers)),
                 "reserveVerifierSlots": 1,
                 "dynamicPool": bool(getattr(args, "dynamic_sol_pool", False)),
                 "enableBundling": bundling,
             }
         desired_owner = "codex" if (handoff_only or getattr(args, "take_handoff", False) or not agy_intake) else "agy"
         if handoff_only:
-            if state.get("executionOwner") != "codex" or not state.get("awaitingFirstTick"):
+            if state.get("executionOwner") != "codex" or not state.get("awaitingFirstTick") or bind_sol_policy:
                 state.update(executionOwner="codex", awaitingFirstTick=True, plan=str(Path(args.plan).resolve()))
                 save(path, state)
             return state
@@ -1454,6 +1460,7 @@ def tick(path, args, fleet):
                     host_fn = getattr(args, "_host_resources_fn", None) or sup_helper.sample_host_resources
                     state["circuitBreaker"] = _cb.evaluate(live_capacity=devin_cap, host_resources=host_fn())
         eff_limit = None
+        native_admission_hold = None
         if devin_cap is not None and int(devin_cap.get("effectiveModelCap") or 0) == 0:
             state["budgetYielded"] = False
         else:
@@ -1484,6 +1491,7 @@ def tick(path, args, fleet):
                 eff_slots = int(host_budget.get("effectiveSlots") or 0)
                 if eff_slots <= 0:
                     state["budgetYielded"] = pending_ready > 0
+                    native_admission_hold = host_budget["reason"]
                 else:
                     eff_limit = eff_slots if admission_limit is None else min(admission_limit, eff_slots)
                     state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
@@ -1495,7 +1503,8 @@ def tick(path, args, fleet):
                                                 admission_limit=admission_limit)
         if devin_cap is not None and not agy_intake:
             advanced = apply_sol62_fallback_tick(path, state, jobs, effective_specs(specs, jobs, path, plan),
-                                                dependencies, fleet, deadline, devin_cap, args=args, native_rows=native_rows)
+                                                dependencies, fleet, deadline, devin_cap, args=args,
+                                                native_rows=native_rows, native_admission_hold=native_admission_hold)
             if advanced and eff_limit is not None and time.monotonic() + 2 * CALL_SEC <= deadline:
                 state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, handoff_ref, admission_limit=eff_limit)
@@ -1632,7 +1641,9 @@ def take_handoff(path, args, fleet):
         raise ValueError("codex-handoff-supervisor-scope")
     with supervisor.mutex(blocking=False):
         import devin_fleet_supervisor_helper as sup_helper
-        save(supervisor.state_path, {"status": "RUNNING", "pid": os.getpid(), "observedAt": coord.utc_now().isoformat(), "lastHeartbeatUtc": coord.utc_now().isoformat()})
+        observed = coord.utc_now().isoformat()
+        save(supervisor.state_path, {"status": "RUNNING", "manifest": str(path), "pid": os.getpid(),
+                                     "observedAt": observed, "lastHeartbeatUtc": observed})
         args.take_handoff = False
         total_watch = max(0, int(args.watch_sec or 0))
         overall_deadline = time.monotonic() + total_watch

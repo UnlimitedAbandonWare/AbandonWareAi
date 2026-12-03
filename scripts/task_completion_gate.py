@@ -183,6 +183,7 @@ def arm(root, platform, session, execution, task, instruction, environment, sour
             progress = saved_progress(root, session, anchored)
             binding.update(seen=progress["seen"], pivoted=progress.get("pivoted", False),
                            legacySeen=progress.get("legacySeen"),
+                           fleetSeen=anchored.get("fleetSeen", []),
                            usedProbes=sorted(set(anchored.get("usedProbes", []))
                                              | set(progress.get("usedProbes", []))))
         with store.mutex(blocking=False):
@@ -222,7 +223,12 @@ def execution_key(root, platform, event):
         cwd = event.get("cwd")
         if event.get("hook_event_name") != "Stop" or not _cwd_in_root(root, cwd):
             return None
-        return event.get("session_id"), event.get("turn_id")
+        session, turn = event.get("session_id"), event.get("turn_id")
+        if not isinstance(session, str) or not IDENTITY.fullmatch(session):
+            return None
+        if turn is not None and (not isinstance(turn, str) or not IDENTITY.fullmatch(turn)):
+            return None
+        return session, turn
     reason = event.get("terminationReason")
     if not isinstance(reason, str) or not reason or event.get("fullyIdle") is not True:
         return None
@@ -460,7 +466,8 @@ def inspect(root, platform, event):
     key = execution_key(root, platform, event)
     if key is None:
         return None
-    binding = get_binding(binding_store(root, platform, *key))
+    execution = key[1] or "session-anchor"
+    binding = get_binding(binding_store(root, platform, key[0], execution))
     return assess(root, binding) if binding is not None else None
 
 
@@ -496,6 +503,9 @@ def progress_snapshot(root, binding, result, doc=None):
             for artifact in doc["deliverables"] for delivery in artifact["deliveries"]
             if local_progress_receipt(root, artifact, delivery)
         })
+    digest = bound_fleet_digest(root, binding)
+    if digest is not None:
+        snapshot["fleet"] = bound_fleet_signature(digest)
     return snapshot
 
 
@@ -598,6 +608,67 @@ def codex_stop_requested(event, include_message=False):
         or any(token in compact for token in ('"status":"blocked"', '"status":"hold"', '"verdict":"blocked"')))
 
 
+def bound_fleet_digest(root, binding):
+    relative = binding.get("fleetManifest")
+    if not relative:
+        return None
+    try:
+        manifest = source_path(root, relative)
+        if manifest.parent != task_path(root, binding["task"]).parent:
+            return None
+        from devin_fleet_supervisor_helper import project_progress_manifest_digest
+
+        digest = project_progress_manifest_digest(manifest)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if (digest.get("ok") and digest.get("schema") == "devin-fleet-progress/v1"
+            and digest.get("executionOwner") == "codex"):
+        return digest
+    return None
+
+
+def bound_fleet_signature(digest):
+    from devin_fleet_supervisor_helper import state_signature
+
+    jobs = {job["id"]: job for job in digest["jobs"]}
+    sol = digest.get("solReview") or {}
+    return {
+        "jobs": state_signature(jobs, digest["status"]),
+        "counts": digest["counts"],
+        "solStage": sol.get("stage") if isinstance(sol, dict) else None,
+    }
+
+
+def continue_bound_fleet(root, session):
+    anchor = binding_store(root, "codex", session, "session-anchor")
+    binding = get_binding(anchor)
+    if not binding or binding.get("closed") or not binding.get("fleetManifest"):
+        return {}
+    with anchor.mutex(blocking=False):
+        binding = get_binding(anchor)
+        if not binding or binding.get("closed") or assess(root, binding)["status"] != "CONTINUE":
+            return {}
+        digest = bound_fleet_digest(root, binding)
+        if (not digest or digest["status"] != "CONTINUE"
+                or digest["recoveryStatus"] in {"paused", "stopped", "cancelled", "completed"}):
+            return {}
+        counts = digest["counts"]
+        pending = max(0, counts["total"] - counts["accepted"] - counts["repaired"] - counts["skipped"])
+        if counts["running"] == 0 and pending > 0 and counts["blocked4xx"] >= pending:
+            return {}
+        signature = progress_token_from_snapshot({
+            "manifest": binding["fleetManifest"], "progress": bound_fleet_signature(digest),
+        })
+        seen = binding.setdefault("fleetSeen", [])
+        if signature in seen or len(seen) >= MAX_CONTINUATIONS:
+            return {}
+        seen.append(signature)
+        save_binding(anchor, binding)
+    from devin_fleet_supervisor_helper import format_active_fleet_block_reason
+
+    return {"decision": "block", "reason": format_active_fleet_block_reason([digest])}
+
+
 def hook(root, platform, event):
     key = execution_key(root, platform, event)
     if key is None:
@@ -609,54 +680,14 @@ def hook(root, platform, event):
                 and (event["terminationReason"] in AGY_NORMAL_STOPS or AGY_RECOVERABLE.search(signal))
                 and resume_fleet(root, manifest)):
             return {}
-    exec_key = ("auto-fleet" if (platform == "codex" and key[1] is None) else key[1])
-    store = binding_store(root, platform, key[0], exec_key)
-    armed = store.state_path.is_file()
+    store = binding_store(root, platform, key[0], key[1]) if key[1] else None
+    armed = store is not None and store.state_path.is_file()
     if platform == "codex" and codex_stop_requested(event, include_message=not armed):
         return {}
     if not armed:
-        if platform != "codex" or str((event or {}).get("hook_event_name") or "Stop") != "Stop":
-            return {}
-        if os.environ.get("AWX_DISABLE_AUTO_FLEET_GATE") == "1":
-            return {}
-        if str(Path(__file__).resolve().parent) not in sys.path:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import devin_fleet_supervisor_helper as sup_helper
-        fleets = sup_helper.find_active_workspace_fleets(root)
-        if not fleets:
-            return {}
-        sig_rows = {}
-        for f in fleets:
-            c = f.get("counts") or {}
-            sol_st = (f.get("solReview") or {}).get("stage") if isinstance(f.get("solReview"), dict) else None
-            job_rows = {str(r.get("id") or i): r for i, r in enumerate(f.get("jobs") or []) if isinstance(r, dict)}
-            per_job_sig = sup_helper.state_signature(job_rows, f.get("status", ""))
-            sig_rows[f["manifest"]] = {
-                "stage": f.get("status"),
-                "state": f"{c.get('running', 0)}/{c.get('pending', 0)}/{c.get('ready', 0)}/{c.get('dispatching', 0)}",
-                "run_id": f"{per_job_sig}:{c.get('registered', 0)}/{c.get('accepted', 0)}/{c.get('terminal', 0)}",
-                "verdict": f"{c.get('failedVerdict', 0)}/{sol_st or ''}",
-            }
-        sig = sup_helper.state_signature(sig_rows, "AUTO_CONTINUE")
-        auto_store = binding_store(root, platform, key[0], "auto-fleet")
-        auto_file = auto_store.state_path.with_name(auto_store.state_path.name + ".auto-fleet.json")
-        with auto_store.mutex(blocking=False):
-            try:
-                doc = json.loads(auto_file.read_text(encoding="utf-8")) if auto_file.is_file() else {}
-            except (OSError, ValueError):
-                doc = {}
-            if not isinstance(doc, dict):
-                doc = {}
-            seen = doc.setdefault("seen", [])
-            if not isinstance(seen, list):
-                seen = []
-                doc["seen"] = seen
-            if doc.get("closed") or sig in seen or len(seen) >= MAX_CONTINUATIONS:
-                return {}
-            seen.append(sig)
-            auto_file.parent.mkdir(parents=True, exist_ok=True)
-            auto_file.write_text(json.dumps(doc, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
-        return {"decision": "block", "reason": sup_helper.format_active_fleet_block_reason(fleets)}
+        if platform == "codex" and os.environ.get("AWX_DISABLE_AUTO_FLEET_GATE") != "1":
+            return continue_bound_fleet(root, key[0])
+        return {}
     anchor = (binding_store(root, platform, key[0], "session-anchor")
               if platform == "codex" and key[1] != "session-anchor" else None)
     with anchor.mutex(blocking=False) if anchor else nullcontext(), store.mutex(blocking=False):
@@ -666,7 +697,8 @@ def hook(root, platform, event):
         anchored = get_binding(anchor) if anchor else None
         if anchored and (anchored.get("execution", key[1]) != key[1]
                          or any(anchored.get(field) != binding.get(field)
-                                for field in ("task", "instruction", "environment", "intentSha256"))):
+                                for field in ("task", "instruction", "environment", "intentSha256",
+                                              "fleetManifest"))):
             return {}
         if platform == "agy" and event["terminationReason"] not in AGY_NORMAL_STOPS:
             binding["closed"] = True

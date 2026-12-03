@@ -9,16 +9,16 @@
 - **Spring Boot 메인 서버**: 포트 `18180` (정상 가동 가능, 재기동 완전 자유)
 - **Primary Surface**: `/chat` (`http://127.0.0.1:18180/chat`, `https://abandonwareai.kro.kr/chat`)
 - **스마트 안경 보조 표면**: 포트 `18182` Netty / `http://127.0.0.1:18180/display/meta/index.html` (MRBD 600×600 단안 HUD, URL 0개 원칙)
-- **외부 검색/RAG**: Brave Search API + PromptBuilder 기반 단일 진실 소스 유지
+- **외부 검색/RAG**: [API 라우팅](kb/api/API_ROUTING.md)의 언어·표면별 검색 정책과 검토된 API 폴백을 적용하고, RAG 프롬프트는 `PromptBuilder`에서 구성
 
 ---
 
 ## 2. 에이전트 분업 및 디스패치 파이프라인
 - **Devin (`swe-2-1-max` · legacy `swe-2-max`/`swe-2-flash-max` switchable)**:
-  - 무료 프로모션 기간(`2026-12-09 17:00 KST`까지) 기본 하위 모델은 `swe-2-1-max` (`reasoningEffort: "max"`, 최대 20기 동시 출격; 만료 24시간 전 알림 및 만료 시 공식 정책 재확인, Ultrafast·Cloud·유료 폴백 차단). 기존 `swe-2-max`/`swe-2-flash-max` 연결 구조 보존.
+  - 무료 프로모션 기간(`2026-12-09 17:00 KST`까지) 기본 하위 모델은 `swe-2-1-max` (`reasoningEffort: "max"`, `standingTargetDevin=20`; 만료 24시간 전 알림 및 만료 시 공식 정책 재확인, Ultrafast·Cloud·유료 폴백 차단). 기존 `swe-2-max`/`swe-2-flash-max` 연결 구조 보존.
   - 관리형 대기열 `C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1`을 통한 단일 창구 접수.
 <!-- LIVESYNC-20261116 (14:47 KST 사용자 승인 확정) dispatch.config.json 및 LIVE_STATE.md §0~1에 따라 Devin 상한은 999 무제한(실질 게이트: 신규 런당 여유 RAM >= 4GB 및 rate-limit 쿨다운)으로 복구 확정됨. -->
-  - 독립 작업 동시 실행 지원 (API 연동, 서버 운용, 대규모 코드/문서 수정 전담; 상한 999 무제한, 실질 게이트 RAM 4GB).
+  - 독립 작업 동시 실행 지원 (API 연동, 서버 운용, 대규모 코드/문서 수정 전담; `configuredCeiling`은 `LIVE_STATE.md` §1 기준이며 `admission`은 CPU·여유 RAM·공급자 쿨다운·비겹침 범위로 판단). 위 2026-11-16의 Devin 999는 [HISTORICAL]이다.
 - **Codex SOL 6.2 (`gpt-6.2-sol`)**:
 <!-- LIVESYNC-20261116 pc_codex_gate.ps1 상한 999, 모델 gpt-6.2-sol ultra 기준. 아래 2개 표기는 증거 검수 분업 레인 권장 기준임. -->
   - 소스 품질 보증, 증거 검수 및 최종 판정 레인 (동시 최대 999, 검수 레인 2개 권장).

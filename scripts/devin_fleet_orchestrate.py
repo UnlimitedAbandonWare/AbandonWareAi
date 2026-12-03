@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Central <=20-Devin fleet orchestrator (<=450 lines)."""
+"""Central <=20-Devin fleet orchestrator."""
 from __future__ import annotations
 import argparse
 import json
@@ -78,7 +78,7 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
             norm["model"] = "swe-2-1-max"
         norm["worker"], norm["index"] = worker_id(t, i, fleet_id), i
         if auto_route:
-            norm = router.route_task(norm)
+            norm = router.route_task(norm, include_tool_route=False)
         norm.update({k: t[k] for k in ("symbols", "domains", "baseCommit", "needsRestart") if k in t})
         if raw_m in ("", "auto", "default"):
             norm["model"] = primary_model
@@ -272,17 +272,36 @@ def cmd_status(args):
             return (0 if res.get("ok") else 1), out
         time.sleep(max(2, int(args.interval or 15)))
 def run_verify_cycle(target="main", store=None, timeout=900, ticket_ids=()):
+    from devin_fleet_parallel_ext import observe_verified_tickets
+    requested = list(dict.fromkeys(ticket_ids))
+    if requested and target != "main":
+        return {"status": "skipped", "reason": "completed-edit-tickets-require-main"}
+    observed = observe_verified_tickets(store, requested)
+    pending = [tid for tid in requested if tid not in observed]
+    if requested and not pending:
+        return {"status": "observed", "exit": 0, "verifiedTicketIds": observed}
     if not VERIFY_CYCLE.is_file():
         return {"status": "missing_script", "path": str(VERIFY_CYCLE)}
     argv = [sys.executable, "-B", str(VERIFY_CYCLE), "--target", target] + (["--store", str(store)] if store else [])
-    argv += [arg for ticket in dict.fromkeys(ticket_ids) for arg in ("--ticket", ticket)]
+    argv += [arg for ticket in pending for arg in ("--ticket", ticket)]
     r = run_process(argv, timeout=timeout)
-    return {"status": "ran", "exit": r.get("exit"), "reason": r.get("reason"), "detail": {k: v for k, v in r.items() if k != "exit"}}
+    applied = r.get("verifiedTicketIds")
+    if r.get("exit") == 0 and r.get("verdict") == "PASS" and isinstance(applied, list):
+        observed.extend(tid for tid in pending if tid in applied)
+    return {"status": "ran", "exit": r.get("exit"), "reason": r.get("reason"),
+            "verifiedTicketIds": observed, "detail": {k: v for k, v in r.items() if k != "exit"}}
 def _release_extra_args(worker):
     claim = worker.get("claim") if isinstance(worker.get("claim"), dict) else {}
-    extra = ["--run-id", str(worker["run_id"])] if (claim.get("runId") and worker.get("run_id")) else []
+    run_id = worker.get("run_id")
+    extra = ["--run-id", str(run_id)] if run_id else []
     gen = claim.get("generation") if claim.get("generation") is not None else worker.get("claimGen")
-    return extra + (["--claim-gen", str(gen)] if gen is not None else [])
+    if gen is not None:
+        extra += ["--claim-gen", str(gen)]
+    if claim.get("acquiredAt"):
+        extra += ["--claim-acquired-at", claim["acquiredAt"]]
+    if claim.get("taskId"):
+        extra += ["--task-id", claim["taskId"]]
+    return extra
 def _release_terminal_workers(doc, by_id, dry_run, devin_sub=None):
     import devin_fleet_parallel_ext as pext
     released, still_open = [], []
@@ -338,18 +357,32 @@ def cmd_finalize(args):
         doc, by_id, args.dry_run, args.devin_sub)
     edits = [w for w in doc["workers"] if w["access"] == "edit"]
     all_edit_terminal = all(w["terminal"] for w in edits)
+    all_terminal = bool(doc["workers"]) and all(w["terminal"] for w in doc["workers"])
+    all_accepted = all_terminal and all(
+        w["accepted"] is True and w.get("acceptanceStatus") == "PASS" for w in doc["workers"])
     ticket_ids = [w["verifyTicketId"] for w in edits if w.get("verifyTicketId")]
     verify = {"status": "skipped", "ticketIds": ticket_ids,
               "reason": "not_requested" if not args.verify_chat
-              else ("edit_workers_open" if still_open else "dry-run")}
-    if args.verify_chat and all_edit_terminal and not args.dry_run and not still_open and all(
-            w["accepted"] for w in edits):
+              else ("edit_workers_open" if still_open else "incomplete" if not all_accepted else "dry-run")}
+    if args.verify_chat and edits and all_accepted and not args.dry_run and not still_open:
+        from vibe_chat_autorefresh import packaged_path
+        runtime = [w for w in edits if any(packaged_path(p) for p in w.get("allowed_paths", ()))]
+        missing = [w["worker"] for w in runtime if not w.get("verifyTicketId")
+                   and w.get("verifyEnqueueStatus") not in {"no_runtime_changes", "ignored"}]
         auto_state = REPO_ROOT / "var/chat-vibe-refresh/automatic/state.json"
         target = getattr(args, "verify_target", "main")
         installed = offload._parse_last_json(auto_state.read_text(encoding="utf-8")) if auto_state.is_file() else {}
-        if ticket_ids and Path(store).resolve() == DEFAULT_STORE.resolve() and (installed or {}).get("target") == target:
-            verify = {"status": "queued", "ticketIds": ticket_ids,
-                      "reason": "scheduled-coordinator-consumes-completed-edits"}
+        if missing:
+            verify.update(reason="runtime-ticket-evidence-unavailable", workers=missing)
+        elif runtime and not ticket_ids:
+            verify.update(reason="no_runtime_changes")
+        elif ticket_ids and Path(store).resolve() == DEFAULT_STORE.resolve() and (installed or {}).get("target") == target:
+            from devin_fleet_parallel_ext import observe_verified_tickets
+            observed = observe_verified_tickets(store, ticket_ids)
+            verify = ({"status": "observed", "exit": 0, "verifiedTicketIds": observed, "ticketIds": ticket_ids}
+                      if set(ticket_ids) <= set(observed) else
+                      {"status": "queued", "ticketIds": ticket_ids,
+                       "reason": "scheduled-coordinator-consumes-completed-edits"})
         else:
             verify = run_verify_cycle(target=target, store=store, ticket_ids=ticket_ids)
             verify["ticketIds"] = ticket_ids
@@ -362,10 +395,14 @@ def cmd_finalize(args):
     if getattr(args, "sol_digest", None) and not args.dry_run:
         import devin_orch_router as router
         digest = router.write_sol_digest(args.sol_digest, doc, rollup=rollup, by_id=by_id)
-    ok = all(w["terminal"] for w in doc["workers"]) and not still_open
+    from devin_fleet_supervisor_helper import _verify_chat_ok
+    verify_ok = (not args.verify_chat or not edits or args.dry_run or verify.get("reason") == "no_runtime_changes"
+                 or _verify_chat_ok(verify, ticket_ids))
+    ok = all_accepted and not still_open and verify_ok
     cap = b.record_fleet_cap(doc, by_id, args, REPO_ROOT) if (b := _dyn_bridges()) else None
     out = {
-        "ok": ok, "allTerminal": all(w["terminal"] for w in doc["workers"]), "allEditTerminal": all_edit_terminal,
+        "ok": ok, "allTerminal": all_terminal, "allAccepted": all_accepted,
+        "allEditTerminal": all_edit_terminal,
         "released": released, "stillOpen": still_open, "rollup": rollup, "solDigest": digest, "verifyChat": verify,
         "manifest": str(args.manifest),
         "workers": [{"worker": w["worker"], "state": w.get("state"), "terminal": w["terminal"],

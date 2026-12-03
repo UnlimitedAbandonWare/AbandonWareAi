@@ -220,4 +220,50 @@ class ChatModelCatalogSol62PriorityTest {
                 .changeCurrentModel("chatgpt-oauth:" + SOL56);
         assertThat(savedModel(currentRepo)).isEqualTo("chatgpt-oauth:" + SOL56);
     }
+
+    @Test
+    void registeredSol62OAuthGreetingRetainsStrictSelectionInsteadOfLocalSocialBypass() {
+        emptyTags(1);
+        var ownerIdentity = AttachmentOwnerIdentity.forAnonymous("sol62-greeting-owner");
+        String ownerHash = ownerIdentity.hash();
+        var oauth = mock(ChatGptOAuthRegistration.class);
+        when(oauth.models(ownerHash)).thenReturn(List.of(SOL62));
+        var catalogService = catalog(oauth);
+        var workflow = mock(ChatWorkflow.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(workflow, "chatModelCatalogService", catalogService);
+        ReflectionTestUtils.setField(workflow, "queryDomainClassifier",
+                new com.example.lms.nlp.QueryDomainClassifier());
+
+        var registeredGreeting = com.example.lms.dto.ChatRequestDto.builder()
+                .message("안녕")
+                .model("chatgpt-oauth:" + SOL62)
+                .modelSelectionMode("preferred")
+                .strictModelSelection(false)
+                .build();
+        registeredGreeting.bindVerifiedRequestOwner(ownerIdentity);
+        try {
+            workflow.continueChat(registeredGreeting, ignored -> List.of());
+        } catch (RuntimeException expectedDownstreamStubBoundary) {
+            // Downstream generation runs past the local:social gate once strict selection is enforced.
+        }
+        assertThat(registeredGreeting.isStrictModelSelection()).isTrue();
+        assertThat(NoEvidenceChatFallback.isLocalSocialReplyRequest(registeredGreeting)).isFalse();
+
+        var unconfiguredOauth = mock(ChatGptOAuthRegistration.class);
+        when(unconfiguredOauth.models(ownerHash)).thenReturn(List.of());
+        ReflectionTestUtils.setField(workflow, "chatModelCatalogService", catalog(unconfiguredOauth));
+        var defaultedGreeting = com.example.lms.dto.ChatRequestDto.builder()
+                .message("안녕")
+                .model("chatgpt-oauth:" + SOL62)
+                .modelSelectionMode("preferred")
+                .strictModelSelection(false)
+                .build();
+        defaultedGreeting.bindVerifiedRequestOwner(ownerIdentity);
+        defaultedGreeting.bindChatSettingsSnapshot(new com.example.lms.dto.ChatRequestDto.ChatSettingsSnapshot(
+                Map.of(), Map.of(), Map.of(), Map.of("model", "chatgpt-oauth:" + SOL62)));
+        ChatResult fallback = workflow.continueChat(defaultedGreeting, ignored -> List.of());
+        assertThat(defaultedGreeting.getModel()).isNull();
+        assertThat(fallback.modelUsed()).isEqualTo("local:social");
+        assertThat(fallback.content()).isEqualTo("안녕하세요! 무엇을 도와드릴까요?");
+    }
 }

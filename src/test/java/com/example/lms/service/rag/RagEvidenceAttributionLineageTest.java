@@ -4,12 +4,17 @@ import ai.abandonware.nova.config.NovaOrchestrationProperties;
 import ai.abandonware.nova.orch.compress.DynamicContextCompressor;
 import ai.abandonware.nova.orch.trace.OrchTrace;
 import com.example.lms.guard.GuardProfileProps;
+import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.ensemble.PreparedContextPacket;
+import com.example.lms.prompt.PromptContext;
 import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.rag.guard.EvidenceGate;
+import com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning;
 import com.example.lms.service.web.WebResultCache;
 import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import java.time.Duration;
@@ -25,6 +30,50 @@ import reactor.core.publisher.Mono;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RagEvidenceAttributionLineageTest {
+    @Test
+    void preparedReferencesPrioritizeOnlyAdmittedCurrentOriginalsBeforeRelationSelection() {
+        String question = "Explain the causal relationship.";
+        var documents = java.util.stream.IntStream.rangeClosed(1, 14).mapToObj(index -> attachment(index, 1)).toList();
+        var originals = PreparedContextPacket.originals(PromptContext.builder()
+                .userQuery(question).localDocs(documents).build(), "owner-session-run");
+        var ready = originals.validate("""
+                {"selectedSpanIds":["%s"],"claims":[{"text":"unverified model claim",
+                "supportSpanIds":["%s"],"counterSpanIds":["%s"],"kind":"INFERENCE"}],
+                "conflicts":[],"missingEvidence":[]}
+                """.formatted(originals.spans().get(13).spanId(), originals.spans().get(13).spanId(),
+                originals.spans().get(12).spanId())).orElseThrow();
+        var evidence = java.util.stream.IntStream.rangeClosed(1, 14).mapToObj(index -> {
+            var provenance = RagEvidenceMetadata.AttachmentProvenance.from(documents.get(index - 1).metadata().toMap());
+            return new RagEvidenceMetadata("D" + index, "LOCAL_DOC", provenance.filename(), null, null,
+                    null, null, index, null, "unavailable", provenance);
+        }).toList();
+        var service = promotionService(0.15);
+        assertThat(originals.relationPriorityMarkers(documents)).isEmpty();
+        assertThat(ready.relationPriorityMarkers(documents)).containsExactlyInAnyOrder("D13", "D14");
+        var changed = new java.util.ArrayList<>(documents);
+        changed.set(13, attachment(14, 2));
+        assertThat(ready.relationPriorityMarkers(changed)).containsExactly("D13");
+        var bound = service.relationPassages(evidence.subList(0, 13), List.of(), List.of(), documents,
+                ready.relationPriorityMarkers(documents));
+        assertThat(bound.get(0).citation()).isEqualTo(evidence.get(12));
+        assertThat(bound).extracting(passage -> passage.citation().marker()).doesNotContain("D14");
+        assertThat(bound.get(0).text()).isEqualTo(documents.get(12).text());
+        var before = ChatRelationReasoning.build(question, List.of(),
+                service.relationPassages(evidence, List.of(), List.of(), documents));
+        var after = ChatRelationReasoning.build(question, List.of(),
+                service.relationPassages(evidence, List.of(), List.of(), documents, ready.relationPriorityMarkers(documents)));
+        assertThat(before.promptData()).doesNotContain("D13 LOCAL_DOC", "D14 LOCAL_DOC");
+        assertThat(after.promptData()).contains("D13 LOCAL_DOC", "D14 LOCAL_DOC", "RELATED:D13:D14")
+                .doesNotContain("unverified model claim");
+    }
+
+    private static Document attachment(int index, int revision) {
+        return Document.from("The original relay evidence at locator " + index + " references 2026-10-%02d.".formatted(index),
+                Metadata.from(Map.of("source", "attachment", "sourceId", "attachment:" + new java.util.UUID(0, index),
+                        "sourceRevision", revision, "displayName", "relay-" + index + ".md",
+                        "documentRole", "REFERENCE", "locator", "L1-1")));
+    }
+
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
@@ -45,10 +94,74 @@ class RagEvidenceAttributionLineageTest {
         second.put("locator", "service");
         String body = "The AX120 pump has a serviceable housing and supports a replaceable copper rotor.";
         var output = compressor.composeForPrompt("AX120 pump", List.of(
-                content(body, original), content(body.replace("rotor.", "rotor!"), original), content(body, second)), null);
+                content(body, original), content(body, original), content(body, second)), null);
         assertThat(output.web()).hasSize(2).anySatisfy(doc ->
                 assertThat(doc.textSegment().metadata().toMap()).containsAllEntriesOf(original))
                 .anySatisfy(doc -> assertThat(doc.textSegment().metadata().toMap()).containsAllEntriesOf(second));
+    }
+
+    @Test
+    void identicalLocatorDoesNotCollapseChangesToClaimFacts() {
+        var properties = new NovaOrchestrationProperties();
+        properties.getRagCompressor().setEnabled(true);
+        properties.getRagCompressor().setAblationGuidedEnabled(true);
+        TraceStore.put("rag.compress.applied", true);
+        var compressor = new DynamicContextCompressor(properties);
+        Map<String, Object> source = Map.of("url", "https://manual.example.org/ax120#release",
+                "sourceId", "handbook", "sourceRevision", 4L, "locator", "release");
+        String original = "The AX120 pump supports 3 rotors as of 2026-12-03.";
+        for (String changed : List.of(original.replace("supports", "does not support"),
+                original.replace("3 rotors", "4 rotors"), original.replace("2026-12-03", "2026-12-04"),
+                original.replace("AX120", "BX120"), original.replace("12-03.", "12-03?"))) {
+            var output = compressor.composeForPrompt("pump rotors", List.of(
+                    content(original, source), content(changed, source)), null);
+            assertThat(output.web()).extracting(doc -> doc.textSegment().text())
+                    .containsExactlyInAnyOrder(original, changed);
+        }
+    }
+
+    @Test
+    void identicalLocatorDoesNotNormalizePunctuationInCommandsOrProperNames() {
+        var properties = new NovaOrchestrationProperties();
+        properties.getRagCompressor().setEnabled(true);
+        properties.getRagCompressor().setAblationGuidedEnabled(true);
+        TraceStore.put("rag.compress.applied", true);
+        var compressor = new DynamicContextCompressor(properties);
+        Map<String, Object> source = Map.of("url", "https://manual.example.org/release#command",
+                "sourceId", "handbook", "sourceRevision", 7L, "locator", "command");
+        for (List<String> distinct : List.of(List.of("Run git tag release!", "Run git tag release"),
+                List.of("The example supports Yahoo!", "The example supports Yahoo."),
+                List.of("The example contains 2026!", "The example contains 2026."),
+                List.of("The literal suffix is done!", "The literal suffix is done."),
+                List.of("The AX120 pump has a replaceable copper rotor.",
+                        "The AX120 pump has a replaceable copper rotor!"))) {
+            var output = compressor.composeForPrompt("release", List.of(
+                    content(distinct.get(0), source), content(distinct.get(1), source)), null);
+            assertThat(output.web()).extracting(doc -> doc.textSegment().text())
+                    .containsExactlyInAnyOrderElementsOf(distinct);
+        }
+    }
+
+    @Test
+    void compressionKeepsDifferentGraphProvenanceAtTheSamePassage() {
+        var properties = new NovaOrchestrationProperties();
+        properties.getRagCompressor().setEnabled(true);
+        properties.getRagCompressor().setAblationGuidedEnabled(true);
+        TraceStore.put("rag.compress.applied", true);
+        Map<String, Object> graph = Map.of("retrieval_source", "kg",
+                "url", "https://manual.example.org/ax120#assembly", "locator", "assembly",
+                "graphPath", "pump -> housing", "kg_relation_kind", "contains",
+                "general_graph_source_id", "graph-fixture-source", "general_graph_source_revision", 4L,
+                "general_graph_owner_namespace", "fixture-owner", "general_graph_session_id", 12L,
+                "general_graph_consent_epoch", 1L);
+        var updated = new HashMap<>(graph);
+        updated.put("general_graph_consent_epoch", 2L);
+        String passage = "The AX120 pump contains the housing.";
+        var result = new DynamicContextCompressor(properties).composeForPrompt("AX120 pump",
+                List.of(content(passage, graph), content(passage, graph), content(passage, updated)), null);
+
+        assertThat(result.web()).extracting(doc -> doc.textSegment().metadata().getLong("general_graph_consent_epoch"))
+                .containsExactlyInAnyOrder(1L, 2L);
     }
 
     @Test

@@ -141,6 +141,9 @@ public class LangChainConfig {
     @Value("${embedding.timeout-seconds:30}")
     private long embeddingTimeoutSec;
 
+    @Value("${embedding.openai.max-retries:0}")
+    private int embeddingOpenAiMaxRetries;
+
     /* API-first lane for the query-time embedding (default on;
      * rollback: EMBED_API_LANE_ENABLED=false).
      * SSOT: docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md — activates only when
@@ -157,6 +160,8 @@ public class LangChainConfig {
     private int embeddingApiLaneDimensions;
     @Value("${embedding.api-lane.timeout-seconds:${embedding.timeout-seconds:30}}")
     private long embeddingApiLaneTimeoutSec;
+    @Value("${embedding.api-lane.max-retries:0}")
+    private int embeddingApiLaneMaxRetries;
     @Value("${embedding.api-lane.provider:openai}")
     private String embeddingApiLaneProvider;
 
@@ -265,6 +270,7 @@ public class LangChainConfig {
                 }
                 delegate = OpenAiEmbeddingModel.builder()
                         .httpClientBuilder(apiObservedHttpClientBuilder("embedding"))
+                        .maxRetries(embeddingOpenAiMaxRetries)
                         .apiKey(key)
                         .modelName(embeddingModelName)
                         .dimensions(embeddingDimensions)
@@ -285,6 +291,7 @@ public class LangChainConfig {
                 }
                 delegate = OpenAiEmbeddingModel.builder()
                         .httpClientBuilder(apiObservedHttpClientBuilder("embedding"))
+                        .maxRetries(embeddingOpenAiMaxRetries)
                         .baseUrl(embeddingGatewayBaseUrl)
                         .apiKey(embeddingGatewayApiKey)
                         .modelName(embeddingModelName)
@@ -320,9 +327,9 @@ public class LangChainConfig {
     }
 
     /**
-     * API-first query-embed lane (default on). Fronts the local delegate with
-     * one API attempt per call and falls back to local on any error (no retry on
-     * 401/403/429). Refuses to activate unless the configured API output
+     * API-first query-embed lane (default on). The API model makes one attempt
+     * per call by default, and the lane falls back to local on error.
+     * Refuses to activate unless the configured API output
      * dimension equals the vector index dimension (embedding.dimensions).
      */
     private EmbeddingModel wrapWithQueryEmbedApiLane(EmbeddingModel delegate, String provider,
@@ -345,6 +352,7 @@ public class LangChainConfig {
         }
         EmbeddingModel api = OpenAiEmbeddingModel.builder()
                 .httpClientBuilder(apiObservedHttpClientBuilder("embedding"))
+                .maxRetries(embeddingApiLaneMaxRetries)
                 .baseUrl(embeddingApiLaneBaseUrl)
                 .apiKey(key)
                 .modelName(embeddingApiLaneModel)

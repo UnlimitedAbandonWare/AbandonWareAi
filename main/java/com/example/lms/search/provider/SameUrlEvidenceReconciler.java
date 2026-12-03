@@ -228,6 +228,16 @@ public final class SameUrlEvidenceReconciler {
         return compare(new Claim(baseline), new Claim(candidate), liveVerified && !cachedMode);
     }
 
+    /** Allows a supplemental passage to replace a snippet only when it preserves that snippet's body. */
+    public static boolean extendsSameUrlBody(EvidenceEntry baseline, EvidenceEntry candidate) {
+        String original = normalizedBody(baseline.snippet());
+        if (original.isEmpty() || !normalizedBody(candidate.snippet()).startsWith(original + " ")) {
+            return false;
+        }
+        var relation = compare(new Claim(baseline), new Claim(candidate), false).relation();
+        return relation == SameUrlRelation.COMPLEMENTARY || relation == SameUrlRelation.PARAPHRASE_DUPLICATE;
+    }
+
     private static PairDecision compare(Claim baseline, Claim candidate, boolean live) {
         if (!baseline.sameDocument(candidate)) return decision(null, baseline, candidate, false, "different_locator");
         Facts before = baseline.facts();
