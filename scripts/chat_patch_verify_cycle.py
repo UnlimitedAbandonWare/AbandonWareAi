@@ -825,7 +825,8 @@ def step_rollout(ctx):
         recovery, rc = manage(ctx, 'ensure')
         if rc or not (recovery.get('running') or recovery.get('recovered')):
             reason = recovery.get('reason') or 'recovery-pending'
-            kind = ('operation-busy' if reason == 'another-runtime-operation-active'
+            kind = ('manual-stop-active' if reason == 'manual-stop-active'
+                    else 'operation-busy' if reason == 'another-runtime-operation-active'
                     else 'access-boundary' if 'access-boundary' in reason
                     else 'foreign-pid' if 'port-occupied-main' in reason or 'ownership' in reason
                     else 'runtime-recovery-pending' if recovery.get('waitingForShutdown')
@@ -856,7 +857,8 @@ def step_rollout(ctx):
              if k in doc})
         return
     reason = str(doc.get('reason') or f'exit-{rc}')
-    kind = 'access-boundary' if 'access-boundary' in reason else \
+    kind = 'manual-stop-active' if reason == 'manual-stop-active' else \
+        'access-boundary' if 'access-boundary' in reason else \
         'graceful-shutdown-unavailable' if 'graceful-shutdown-unavailable' in reason else \
         'runtime-recovery-pending' if reason in ('graceful-shutdown-recovery-pending',
                                                 'graceful-shutdown-still-draining') else \
