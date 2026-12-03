@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import ntpath
 from pathlib import Path
 import re
 from typing import Any
@@ -87,6 +88,39 @@ _RAW_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{20,}|xox[bp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
 )
 _URL_CRED_RE = re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@", re.I)
+_SOL_OUTPUT_RE = re.compile(r'(?:^|\s)-o\s+(?:"([^"]+)"|([^\s"]+))')
+_SOL_OUTPUT_PLACEHOLDER = "<managed-result>"
+
+
+def sol_output_key(path: str | Path) -> str:
+    """Fingerprint the exact output path supplied by the local SOL launcher."""
+    normalized = ntpath.normcase(ntpath.normpath(path))
+    if not ntpath.isabs(normalized) or ntpath.basename(normalized) != "last_message.md":
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def redact_sol_process_argv(argv: list[str]) -> tuple[str, list[str]]:
+    """Mask the output argument while preserving argv-level secret redaction."""
+    if "-o" not in argv[:-1]:
+        return "", argv
+    index = argv.index("-o") + 1
+    key = sol_output_key(argv[index])
+    if not key:
+        return "", argv
+    return key, [*argv[:index], _SOL_OUTPUT_PLACEHOLDER, *argv[index + 1:]]
+
+
+def redact_sol_process_output(command_line: str) -> tuple[str, str]:
+    """Return the output fingerprint and mask its path before snippet projection."""
+    match = _SOL_OUTPUT_RE.search(command_line)
+    if not match:
+        return "", command_line
+    start, end = match.span(1 if match.group(1) is not None else 2)
+    key = sol_output_key(command_line[start:end])
+    if not key:
+        return "", command_line
+    return key, command_line[:start] + _SOL_OUTPUT_PLACEHOLDER + command_line[end:]
 
 
 def _load_pex_redact() -> Any:

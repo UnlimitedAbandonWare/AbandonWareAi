@@ -54,21 +54,24 @@ public final class NoEvidenceChatFallback {
         if (query.matches("(?s).*[가-힣].*")) {
             return PROVISIONAL_KO + " " + (subject == null ? "" : "‘" + subject + "’의 ")
                     + "역할과 시너지가 확인되지 않았으니, 직접 싸우는 역할이라면 교대 후에도 효과가 남는 동료를, "
-                    + "지원 역할이라면 그 효과를 활용할 주력 캐릭터를 먼저 비교해 보세요. 게임 내 표기나 스킬을 알려 주실 수 있나요?";
+                    + "지원 역할이라면 그 효과를 활용할 주력 캐릭터를 먼저 비교해 보세요.";
         }
         return PROVISIONAL_EN + " With " + (subject == null ? "their" : subject + "'s")
-                + " role unverified, try lasting buffs if they fight on field or a compatible damage dealer if they support. "
-                + "Can you share their in-game name or a skill?";
+                + " role unverified, try lasting buffs if they fight on field or a compatible damage dealer if they support.";
     }
 
     static boolean isProvisionalAnswer(String text) {
         return text != null && (text.startsWith(PROVISIONAL_KO) || text.startsWith(PROVISIONAL_EN));
     }
 
-    static String provisionalFeatureGuidance(String query) {
-        if (query == null || query.length() > 320 || !FEATURE_SELECTION.matcher(query).matches()) return "";
+    public static boolean isFeatureSelectionRequest(String query) {
+        if (query == null || query.length() > 320 || !FEATURE_SELECTION.matcher(query).matches()) return false;
         var signals = com.example.lms.nlp.QueryIntentSignals.analyze(query);
-        if (signals.hasNegationOrException() || signals.hypotheticalOrQuoted() || signals.hasSpecialInput()) return "";
+        return !signals.hasNegationOrException() && !signals.hypotheticalOrQuoted() && !signals.hasSpecialInput();
+    }
+
+    static String provisionalFeatureGuidance(String query) {
+        if (!isFeatureSelectionRequest(query)) return "";
         if (query.matches("(?s).*[가-힣].*")) {
             return PROVISIONAL_KO + " 최신 기능 목록은 확인하지 못했습니다. 도입 순서는 다음 기준으로 정할 수 있습니다."
                     + "\n\n1. 현재 가장 자주 반복하거나 오래 걸리는 작업을 줄이는 기능부터 살펴보세요."

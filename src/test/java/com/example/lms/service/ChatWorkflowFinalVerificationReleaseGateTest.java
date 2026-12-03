@@ -217,6 +217,25 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @Test
+    void unavailableRecoveredVerificationCanReleaseIndependentFeatureCriteria() {
+        String query = "언리얼 엔진에서 우선순위별로 꽤 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        var rejected = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87. [W1]", true, "rejected",
+                true, false, true);
+        var bindingHold = ChatWorkflow.applyFinalVerificationReleaseGate("New in 9.87. [W1]", true, "rejected",
+                true, false, true, true);
+
+        assertSame(rejected, ChatWorkflow.provisionalFeatureRelease(rejected, query, "rejected", false, false, false));
+        assertSame(bindingHold, ChatWorkflow.provisionalFeatureRelease(bindingHold, query, "rejected", false, false, true));
+        var guidance = ChatWorkflow.provisionalFeatureRelease(rejected, query, "rejected", false, false, true);
+        assertEquals("verification_provisional_answer", guidance.reasonCode());
+        assertTrue(guidance.content().contains("미리보기"));
+        assertFalse(guidance.content().contains("9.87"));
+        assertFalse(guidance.content().contains("[W1]"));
+        assertTrue(guidance.releasedEvidence().isEmpty());
+        assertFalse(guidance.knowledgeWriteAllowed());
+    }
+
+    @Test
     void teamGuidanceReplacesBlockedDraftWithIndependentUnverifiedContent() {
         String request = "원신에서 가상별이랑 좋은 조합이 뭐냐?";
         String unsupportedDraft = "다른 캐릭터의 확인되지 않은 스킬 설명. [W1](https://example.org/unbound)";
@@ -3321,8 +3340,10 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,false", "false,false", "false,true"})
-    void weakCoverageKeepsStrictRepairAndRecoversOrdinaryDefinitions(boolean approved, boolean ordinary) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,false,false", "false,false,false", "false,true,false",
+            "true,true,true", "false,true,true"})
+    void weakCoverageKeepsStrictRepairAndRecoversOrdinaryDefinitions(boolean approved, boolean ordinary,
+            boolean currentFeatures) {
         MemoryHoldFixture fixture = memoryHoldFixture();
         ReflectionTestUtils.setField(fixture.workflow(), "env", new org.springframework.mock.env.MockEnvironment());
         ReflectionTestUtils.setField(fixture.workflow(), "verificationEnabled", true);
@@ -3353,8 +3374,10 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         var guardDecision = mock(EvidenceAwareGuard.GuardDecision.class);
         when(guardDecision.action()).thenReturn(EvidenceAwareGuard.GuardAction.REWRITE);
         when(guard.guardWithEvidence(anyString(), anyList(), anyInt(), any())).thenReturn(guardDecision);
-        String first = "The inventory handbook says equipment can be reused after inspection.";
-        String second = "The maintenance handbook says broken controls must be repaired before use.";
+        String first = currentFeatures ? "Orion Editor 4.2 marks Smart Merge as Preview."
+                : "The inventory handbook says equipment can be reused after inspection.";
+        String second = currentFeatures ? "Orion Editor 4.2 marks Batch Import as Production Ready."
+                : "The maintenance handbook says broken controls must be repaired before use.";
         var evidence = List.of(evidence("W1", "WEB", "https://example.org/inventory", null),
                 evidence("W2", "WEB", "https://example.org/maintenance", null));
         var rawWeb = List.of(
@@ -3364,7 +3387,8 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                         "url", evidence.get(1).source(), "kind", "WEB")))));
         String corrected = first + " [W1](https://example.org/inventory)\n"
                 + second + " [W2](https://example.org/maintenance)";
-        String query = ordinary ? "원신에서 스커크가 뭐냐" : "How should equipment be reused and repaired?";
+        String query = currentFeatures ? "오리온 에디터의 최근 기능 중 우선순위별로 괜찮은 기능이 무엇인가요?"
+                : ordinary ? "원신에서 스커크가 뭐냐" : "How should equipment be reused and repaired?";
         String background = "스커크는 원신에 등장하는 검사이자 타르탈리아의 스승입니다.";
         var coverageResult = coverage.ensureCoverage(draft, List.of(
                 new EvidenceAwareGuard.EvidenceDoc("https://news.naver.com/example", "Inventory handbook", first),
@@ -3383,7 +3407,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 .thenAnswer(invocation -> invocation.getArgument(0));
         when(fixture.verifier().verifyDetailed(anyString(), anyString(), eq(""), eq(draft),
                 anyString(), anyBoolean(), anyMap(), eq(false), eq(false)))
-                .thenReturn(ordinary
+                .thenReturn(ordinary && !currentFeatures
                         ? new FactVerifierService.DetailedVerificationResult(draft, "unknown", false, false, true)
                         : new FactVerifierService.DetailedVerificationResult(corrected,
                                 "corrected", true, true, false, false, approved));
@@ -3400,7 +3424,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                     (ChatWorkflow.WebEvidenceSupplier) ignored -> rawWeb);
 
             verify(guard).guardWithEvidence(eq(draft), anyList(), eq(2), any());
-            if (ordinary) {
+            if (ordinary && !currentFeatures) {
                 assertTrue(result.content().contains(background));
                 assertTrue(result.content().contains("이번 검색 근거로 확인되지 않았습니다"));
                 assertTrue(result.evidenceMetadata().isEmpty());
@@ -3414,6 +3438,11 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             assertEquals(approved, result.content().contains(first));
             assertEquals(approved, result.content().contains(second));
             assertEquals(approved ? "verified" : "withheld", TraceStore.get("guard.coverage.recoveryOutcome"));
+            if (currentFeatures) {
+                assertFalse(result.content().contains(background));
+                assertEquals(approved, result.evidenceMetadata().stream()
+                        .anyMatch(item -> evidence.get(0).source().equals(item.source())));
+            }
             verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
         } finally {
             clearWorkflowState();

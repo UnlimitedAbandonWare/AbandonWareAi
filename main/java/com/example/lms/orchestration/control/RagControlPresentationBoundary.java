@@ -22,8 +22,7 @@ public final class RagControlPresentationBoundary {
             "모델 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.";
     public static final String UNRESOLVED_IDENTITY_REASON = "unresolved_identity_clarification_required";
     private static final String IDENTITY_CLARIFICATION_NOTICE =
-            "현재 정확한 대상을 확인하지 못했어요. 다른 표기나 번역명일 수 있어요. "
-                    + "원문 표기나 어디에서 보셨는지 알려주실 수 있나요?";
+            "현재 자료로는 정확한 대상을 확인하지 못했어요. 다른 표기나 번역명일 수 있어요.";
     private static final String CLAIM_SOURCE_HOLD_NOTICE = "ragControl.claimSourceHoldNotice.internal";
     private static final java.util.regex.Pattern HOLD_SUBJECT =
             java.util.regex.Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N} .·_+#-]{0,63}");

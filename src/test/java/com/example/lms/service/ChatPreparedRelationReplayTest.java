@@ -8,8 +8,11 @@ import com.example.lms.prompt.StandardPromptBuilder;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning;
+import com.example.lms.service.verification.NamedEntityValidator;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +30,36 @@ class ChatPreparedRelationReplayTest {
     private static final String QUESTION = "Explain the causal relationship.";
     private static final Path FIXTURES = Path.of("docs/demo/fixtures/interview-rag");
     private final RagEvidenceAttributionService attribution = new RagEvidenceAttributionService(null, null, null);
+
+    @Test
+    void verifierReceivesOnlyGraphMarkersBoundToTheSamePassageAndRevision() {
+        var original = graphAttachment(2);
+        var inputs = List.of(Content.from("Separate technical background."), original);
+        var provenance = RagEvidenceMetadata.AttachmentProvenance.from(original.textSegment().metadata().toMap());
+        var admitted = new RagEvidenceMetadata("V2", "KG", provenance.filename(), null, null,
+                null, null, 2, null, "unavailable", provenance);
+        assertThat(attribution.relationPassages(List.of(admitted), List.of(), inputs, List.of())).hasSize(1);
+
+        String verifier = ChatWorkflow.buildVerifierEvidenceContext(List.of(), inputs, List.of(), List.of(admitted));
+        assertThat(verifier).contains("[V2]\nLumen operates the RelayBoard test panel.").doesNotContain("[V1]");
+        var names = new NamedEntityValidator();
+        assertThat(names.findUnsupportedEntities("Lumen operates the RelayBoard test panel. [V2]", List.of(verifier))).isEmpty();
+        assertThat(names.findUnsupportedEntities("Lumen operates the RelayBoard test panel. [V9]", List.of(verifier)))
+                .containsExactly("V9");
+
+        var replaced = List.of(inputs.get(0), graphAttachment(3));
+        assertThat(ChatWorkflow.buildVerifierEvidenceContext(List.of(), replaced, List.of(), List.of(admitted)))
+                .doesNotContain("[V2]");
+        assertThat(ChatWorkflow.buildVerifierEvidenceContext(List.of(), inputs, List.of(), List.of(admitted, admitted)))
+                .doesNotContain("[V2]");
+    }
+
+    private static Content graphAttachment(int revision) {
+        var source = Metadata.from(Map.of("source", "attachment", "retrieval_source", "kg",
+                "sourceId", "attachment:" + new UUID(0, 3), "sourceRevision", revision,
+                "displayName", "board.md", "documentRole", "REFERENCE", "locator", "L1-1"));
+        return Content.from(TextSegment.from("Lumen operates the RelayBoard test panel.", source));
+    }
 
     @Test
     void selectedAndCounterReferencesReachGraphAndPromptFromTheSameOriginals() throws Exception {

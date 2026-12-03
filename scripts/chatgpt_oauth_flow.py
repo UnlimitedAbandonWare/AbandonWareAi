@@ -55,6 +55,7 @@ from pathlib import Path
 
 UA = {"User-Agent": "demo1-chatgpt-oauth/1.0"}
 TIMEOUT = 20
+SYNC_MODELS_TIMEOUT_SECONDS = 10
 LOGIN_WAIT_SECONDS = 300
 LOGIN_PENDING_TTL_SECONDS = 600
 
@@ -1166,6 +1167,29 @@ def _run_login(root, args, http_fn, browser_fn, out, now):
                     clear_pending(root)
 
 
+def _model_catalog_state(root, creds):
+    catalog = models_file(root)
+    if not catalog.exists():
+        return "missing", None
+    try:
+        doc = json.loads(catalog.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeError):
+        return "invalid", None
+    except OSError:
+        return "unreadable", None
+    if (not isinstance(doc, dict) or doc.get("schemaVersion") != "awx.chatgpt-oauth-models.v1"
+            or doc.get("status") != "synced" or not isinstance(doc.get("models"), list)
+            or not all(isinstance(row, str) and row for row in doc["models"])):
+        return "invalid", None
+    count = len(doc["models"])
+    fingerprint = account_fingerprint(creds)
+    recorded = doc.get("catalog_account_fingerprint")
+    state = ("account_mismatch" if fingerprint and recorded and fingerprint != recorded
+             else "unknown" if not (fingerprint and recorded)
+             else "ready" if doc["models"] else "empty")
+    return state, count
+
+
 def _connection_status_from_files(root, now, buffer_seconds):
     """Local metadata only; cannot assert Java owner or requested-model admission."""
     if not cred_file(root).exists():
@@ -1195,27 +1219,10 @@ def _connection_status_from_files(root, now, buffer_seconds):
     scope = creds.get("scope")
     if isinstance(scope, str):
         observation["directScopeState"] = "granted" if "chatgpt.tokens.use.direct" in scope.split() else "missing"
-    catalog = models_file(root)
-    if not catalog.exists():
-        observation["catalogState"] = "missing"
-    else:
-        try:
-            doc = json.loads(catalog.read_text(encoding="utf-8"))
-            if (not isinstance(doc, dict) or doc.get("schemaVersion") != "awx.chatgpt-oauth-models.v1"
-                    or doc.get("status") != "synced" or not isinstance(doc.get("models"), list)
-                    or not all(isinstance(row, str) and row for row in doc["models"])):
-                observation["catalogState"] = "invalid"
-            else:
-                observation["catalogCount"] = len(doc["models"])
-                fingerprint = account_fingerprint(creds)
-                recorded = doc.get("catalog_account_fingerprint")
-                observation["catalogState"] = ("account_mismatch" if fingerprint and recorded and fingerprint != recorded
-                    else "unknown" if not (fingerprint and recorded)
-                    else "ready" if doc["models"] else "empty")
-        except (json.JSONDecodeError, UnicodeError):
-            observation["catalogState"] = "invalid"
-        except OSError:
-            observation["catalogState"] = "unreadable"
+    catalog_state, catalog_count = _model_catalog_state(root, creds)
+    observation["catalogState"] = catalog_state
+    if catalog_count is not None:
+        observation["catalogCount"] = catalog_count
     return build_connection_status(observation), 0
 
 
@@ -1346,19 +1353,46 @@ def cmd_watch_token(args, http_fn=http, out=print, now=None,
             return 0
 
 
+def _sync_models_timeout(value):
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError):
+        raise FlowError("sync-models timeout is out of range", code=5) from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise FlowError("sync-models timeout is out of range", code=5)
+    return timeout
+
+
 def cmd_sync_models(args, http_fn=http, out=print, now=None):
     now = time.time() if now is None else now
     root = Path(args.root)
+    timeout = _sync_models_timeout(getattr(args, "timeout", SYNC_MODELS_TIMEOUT_SECONDS))
+    if getattr(args, "if_stale", False):
+        try:
+            cached_creds = load_credentials(root)
+        except (FlowError, UnicodeError):
+            cached_creds = None
+        if isinstance(cached_creds, dict):
+            catalog_state, catalog_count = _model_catalog_state(root, cached_creds)
+            if catalog_state == "ready":
+                out(f"sync-models SKIP: catalog ready ({catalog_count} models)")
+                return 0
     creds = valid_token(root, http_fn, now, args.buffer)
-    return _sync_model_catalog(root, creds, http_fn, out)
+    return _sync_model_catalog(root, creds, http_fn, out, timeout=timeout)
 
 
-def _sync_model_catalog(root, creds, http_fn, out):
+def _sync_model_catalog(root, creds, http_fn, out, timeout=SYNC_MODELS_TIMEOUT_SECONDS):
+    timeout = _sync_models_timeout(timeout)
+    mf = models_file(root)
     st, _, body = http_fn("GET", f"{API_BASE}/models",
-                          headers={"Authorization": f"Bearer {creds['access_token']}"})
+                          headers={"Authorization": f"Bearer {creds['access_token']}"},
+                          timeout=timeout)
     if st != 200 or not isinstance(body, dict):
+        reason = {401: "unauthorized", 403: "forbidden", 429: "rate_limited"}.get(st, "provider_error")
         raise FlowError(f"GET /v1/models HTTP {st}: "
-                        f"{scrub(body, secret_values=[creds.get(k) for k in SECRET_KEYS])}", code=5)
+                        f"{scrub(body, secret_values=[creds.get(k) for k in SECRET_KEYS])}", code=5,
+                        http_status=st, reason_code=reason,
+                        retryable=reason not in {"unauthorized", "forbidden", "rate_limited"})
     # OAuth path returns models[] (not data[] like the API-key shape).
     rows = body.get("models", body.get("data", []))
     if not isinstance(rows, list):
@@ -1372,7 +1406,6 @@ def _sync_model_catalog(root, creds, http_fn, out):
            "catalog_account_fingerprint": account_fingerprint(creds),
            "count": len(slugs),
            "models": slugs}
-    mf = models_file(root)
     _atomic_write_json(mf, doc)
     out(f"sync-models OK: {len(slugs)} models -> {mf}")
     out(f"  first: {slugs[:8]}")
@@ -1474,7 +1507,13 @@ def build_parser():
     wp.add_argument("--once", action="store_true",
                     help="single check cycle, then exit")
     wp.set_defaults(fn=cmd_watch_token)
-    sub.add_parser("sync-models").set_defaults(fn=cmd_sync_models)
+    smp = sub.add_parser("sync-models")
+    smp.add_argument("--timeout", type=float, default=SYNC_MODELS_TIMEOUT_SECONDS,
+                     help="bound each model-catalog HTTP request to N seconds (default 10)")
+    smp.add_argument("--if-stale", action="store_true",
+                     help="reuse a valid non-empty catalog bound to the same account fingerprint; "
+                          "refresh only when it is missing, corrupt or mismatched")
+    smp.set_defaults(fn=cmd_sync_models)
     sp = sub.add_parser("test-smoke")
     sp.add_argument("--model", default="gpt-5")
     sp.add_argument("--prompt", default="Reply with the word OK only.")

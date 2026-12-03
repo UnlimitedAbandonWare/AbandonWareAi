@@ -555,15 +555,18 @@ def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
     prior_exact = (before.get("subRuns") or {}).get("exactStatus")
     next_exact = (after.get("subRuns") or {}).get("exactStatus")
     if prior_exact and next_exact:
+        same_cohort = prior_exact["cohortSha256"] == next_exact["cohortSha256"]
         full_coverage = all(row["requested"] > 0 and row["observed"] == row["requested"]
                             for row in (prior_exact, next_exact))
 
         def exact_delta(prior, current):
-            change = round(current - prior, 3) if full_coverage and prior is not None and current is not None else None
+            change = None
+            if same_cohort and full_coverage and prior is not None and current is not None:
+                change = round(current - prior, 3)
             return {"before": prior, "after": current, "delta": change}
 
         comparison["exactStatus"] = {
-            "sameRegistrationCohort": prior_exact["cohortSha256"] == next_exact["cohortSha256"],
+            "sameRegistrationCohort": same_cohort,
             "beforeCoverage": {key: prior_exact[key] for key in ("requested", "observed", "cohortSha256")},
             "afterCoverage": {key: next_exact[key] for key in ("requested", "observed", "cohortSha256")},
             "ratesPct": {key: exact_delta(prior_exact.get(key), next_exact.get(key))

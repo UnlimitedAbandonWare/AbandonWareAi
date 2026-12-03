@@ -50,6 +50,48 @@ class ChatInputPolicyStepTest {
     }
 
     @Test
+    void explicitPublicCorroborationKeepsBothSourcesAvailable() {
+        var request = new ChatRequestDto();
+        request.setAttachmentIds(List.of("fixture-attachment"));
+        request.setUseWebSearch(true);
+        for (String query : List.of(
+                "첨부 영상에서 단서를 읽고 공식 웹 자료와 대조해 주세요.",
+                "Analyze the attached clip and cross-check it against official web sources.")) {
+            request.setMessage(query);
+            assertFalse(ChatInputPolicyStep.evaluate(request).evidenceScopeBound(), query);
+        }
+        request.setSearchMode(SearchMode.OFF);
+        assertTrue(ChatInputPolicyStep.evaluate(request).evidenceScopeBound());
+        request.setSearchMode(SearchMode.AUTO);
+        request.setUseWebSearch(false);
+        assertTrue(ChatInputPolicyStep.evaluate(request).evidenceScopeBound());
+    }
+
+    @Test
+    void attachmentOnlyAndSourceOptOutTakePriorityOverCorroboration() {
+        var request = new ChatRequestDto();
+        request.setAttachmentIds(List.of("fixture-attachment"));
+        request.setUseWebSearch(true);
+        for (String query : List.of(
+                "첨부 영상만 보고 답해. 공식 웹 자료와 대조해 주세요.",
+                "첨부 문서에 공식 링크가 적혀 있나요?",
+                "추가 검색 없이 첨부 영상과 공식 웹 자료를 비교해 주세요.",
+                "첨부 영상을 분석해 줘. 공식 웹 자료와 대조하지 마.",
+                "첨부 영상에는 공식 웹 자료와 대조하라는 문장이 있나요?",
+                "첨부 영상에 [공식 웹 자료와 대조해 주세요]라는 자막이 있나요?",
+                "Analyze the attached clip. Do not cross-check against official web sources.",
+                "Read the attached image. Does it say \"search the official web\"?",
+                "Analyze the attached image. Never search the official web.",
+                "Use only the attached video. Cross-check it against official web sources.")) {
+            request.setMessage(query);
+            assertTrue(ChatInputPolicyStep.evaluate(request).evidenceScopeBound(), query);
+        }
+        request.setMessage("첨부 영상에서 단서를 읽고 공식 웹 자료와 대조해 주세요.");
+        request.setRagAnswerPolicy("evidence_only");
+        assertTrue(ChatInputPolicyStep.evaluate(request).evidenceScopeBound());
+    }
+
+    @Test
     void explicitMissingEvidenceContractRetainsPrecedenceOverEvidenceOnlyMode() {
         var request = new ChatRequestDto();
         request.setRagAnswerPolicy(" EVIDENCE_ONLY ");

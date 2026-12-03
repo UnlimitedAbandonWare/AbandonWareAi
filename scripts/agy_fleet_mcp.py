@@ -300,15 +300,17 @@ def agy_fleet_launch(
     max_workers: int = 20,
     instruction_ref: str = "",
     sol_review_task: str = "",
-    handoff_only: bool = False,
+    handoff_only: bool | None = None,
     auto_sol_fallback: bool = False,
     max_sol_fallback: int = 2,
     worktree_root: str = "",
 ) -> dict[str, Any]:
-    """Claim non-overlapping edit scopes via central_exec_coordinator and enqueue up to 20 Devin workers once."""
+    """Bind new managed manifests to Codex by default, or use the existing explicit launch mode."""
     _refresh_modules()
     p = _resolve_repo_path(plan_path)
     if progress.is_progress_path(manifest_path):
+        if worktree_root.strip():
+            return {"ok": False, "reason": "progress-worktree-must-be-in-plan"}
         if dry_run or fleet_id:
             return {"ok": False, "reason": "continuation-conflicting-options"}
         manifest = _resolve_repo_path(manifest_path)
@@ -318,6 +320,10 @@ def agy_fleet_launch(
         if auto_handoff and (manifest != manifest.resolve() or p.parent != manifest.parent
                              or p != p.resolve() or not p.name.endswith(".plan.json")):
             return {"ok": False, "reason": "codex-handoff-plan-scope"}
+        kind, saved = _sniff_manifest_kind(manifest)
+        codex_owned = kind == "progress" and saved.get("executionOwner") == "codex"
+        if handoff_only is None:
+            handoff_only = auto_handoff and (codex_owned or not manifest.exists())
         args = ["advance", "--plan", str(p), "--manifest", str(manifest), "--agy-intake"]
         if handoff_only:
             args.append("--handoff-only")
@@ -329,8 +335,7 @@ def agy_fleet_launch(
             args.extend(["--instruction-ref", instruction_ref])
         if sol_review_task:
             args.extend(["--sol-review", sol_review_task])
-        kind, saved = _sniff_manifest_kind(manifest)
-        if auto_handoff and kind == "progress" and saved and saved.get("executionOwner") == "codex":
+        if auto_handoff and codex_owned:
             try:
                 if (saved.get("plan") != str(p) or saved.get("planSha256") != hashlib.sha256(p.read_bytes()).hexdigest()
                         or (max_workers != 20 and saved.get("slots") != int(max_workers))
@@ -439,13 +444,16 @@ def _sniff_manifest_kind(m_path: Path) -> tuple[str, dict[str, Any] | None]:
 
 
 @_register_tool
-def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool = True) -> dict[str, Any]:
-    """Read fleet status, 'commander:<manifest>' decisions, or 'eye:<view>[:<arg>]' observations."""
+def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool = True,
+                    decision_since: str | None = None) -> dict[str, Any]:
+    """Read fleet or eye status. For commander:<manifest>, start decision_since='' and reuse the returned cursor."""
     _refresh_modules()
+    commander = manifest_path.startswith("commander:")
+    if decision_since is not None and not commander:
+        return {"ok": False, "reason": "decision-cursor-requires-commander"}
     eye_res = _eye_dispatch_from_selector(manifest_path, check_live=not compact, cap_bytes=2400 if compact else 6000)
     if eye_res is not None:
         return eye_res
-    commander = manifest_path.startswith("commander:")
     m_path = _resolve_repo_path(manifest_path.removeprefix("commander:"))
     if commander and not progress.handoff_path(ROOT, m_path):
         return {"ok": False, "reason": "commander-requires-managed-manifest"}
@@ -463,6 +471,9 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
             if doc.get("schema") != progress.SCHEMA:
                 raise ValueError("manifest-schema-mismatch")
             if commander:
+                if decision_since is not None:
+                    from devin_fleet_supervisor_helper import project_progress_manifest_digest
+                    return project_progress_manifest_digest(m_path, decision_since=decision_since, document=doc)
                 return _commander_digest(m_path, doc)
             return _progress_digest(progress.report(m_path, doc))
         except (OSError, ValueError, KeyError, AttributeError, TypeError):
@@ -522,7 +533,7 @@ def agy_fleet_evidence(run_id_or_dir: str, cap_bytes: int = 2400) -> dict[str, A
     return _fleet_evidence(str(run_id_or_dir).strip(), cap_bytes)
 
 
-def _fleet_evidence(raw: str, cap_bytes: int, status_row=None) -> dict[str, Any]:
+def _fleet_evidence(raw: str, cap_bytes: int, status_row=None, *, include_details=True) -> dict[str, Any]:
     cap = max(800, min(3072, int(cap_bytes)))
     cand = Path(raw)
     telemetry_dir = run_id = None
@@ -550,26 +561,13 @@ def _fleet_evidence(raw: str, cap_bytes: int, status_row=None) -> dict[str, Any]
                 error["error"] = "run_dir_unavailable"
             return error
         cand = Path(rdir)
-        export = rebalancer._locate_via_devin_sub_ledger(raw) if progress.RUN_ID.fullmatch(raw) else None
-        telemetry_dir = export.parent if export else run_dir or None
+        if include_details:
+            export = rebalancer._locate_via_devin_sub_ledger(raw) if progress.RUN_ID.fullmatch(raw) else None
+            telemetry_dir = export.parent if export else run_dir or None
     with contextlib.redirect_stdout(io.StringIO()):
-        packet = pkt.build_packet(cand, ROOT, radius=2, cap=cap, telemetry_dir=telemetry_dir, run_id=run_id)
-    trace_info = None
-    disp_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools" / "devin-dispatch"
-    if (disp_dir / "swe21_policy.py").is_file():
-        try:
-            if str(disp_dir) not in sys.path:
-                sys.path.insert(0, str(disp_dir))
-            import swe21_policy as _s21
-            trace_info = _s21.extract_atif_trace(
-                telemetry_dir or cand, requested_model=row.get("requestedModel") or "", sub_run_id=run_id or "",
-            )
-            if row.get("state"):
-                trace_info["status"] = row["state"]
-            if row.get("billing") and not trace_info["billing"]["evidenceSource"]:
-                trace_info["billing"] = row["billing"]
-        except Exception:
-            trace_info = None
+        packet = pkt.build_packet(cand, ROOT, radius=2, cap=cap, telemetry_dir=telemetry_dir, run_id=run_id,
+                                  include_atif=include_details)
+    trace_info = _fleet_native_trace(telemetry_dir or cand, row, run_id) if include_details else None
     result = {
         "ok": True,
         "packetVersion": packet.get("packetVersion"),
@@ -586,8 +584,28 @@ def _fleet_evidence(raw: str, cap_bytes: int, status_row=None) -> dict[str, Any]
         result["trace"] = trace_info
     result["resultAvailable"] = "note" not in result["verification"]
     _fit_fleet_evidence(result, cap)
-    _retain_experience(result, packet, row, cand, cap)
+    if include_details:
+        _retain_experience(result, packet, row, cand, cap)
     return result
+
+
+def _fleet_native_trace(run_dir, row, run_id):
+    disp_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools" / "devin-dispatch"
+    if not (disp_dir / "swe21_policy.py").is_file():
+        return None
+    try:
+        if str(disp_dir) not in sys.path:
+            sys.path.insert(0, str(disp_dir))
+        import swe21_policy as _s21
+        trace = _s21.extract_atif_trace(run_dir, requested_model=row.get("requestedModel") or "",
+                                       sub_run_id=run_id or "")
+        if row.get("state"):
+            trace["status"] = row["state"]
+        if row.get("billing") and not trace["billing"]["evidenceSource"]:
+            trace["billing"] = row["billing"]
+        return trace
+    except Exception:
+        return None
 
 
 def _fit_fleet_evidence(result, cap):
@@ -657,7 +675,7 @@ def agy_fleet_evidence_batch(run_ids: list[str], cap_bytes: int = 12000) -> dict
         return _wire_bytes(result) > budget
 
     for row in resume_rows:
-        evidence = _fleet_evidence(row["runId"], 2200, rows.get(row["runId"], {}))
+        evidence = _fleet_evidence(row["runId"], 2200, rows.get(row["runId"], {}), include_details=False)
         available = bool(evidence["ok"] and evidence.get("resultAvailable"))
         minimal = {**row, "evidenceAvailable": available}
         if available:

@@ -249,6 +249,52 @@ class AttachmentServiceVideoMobileTest {
     }
 
     @Test
+    void realVideoFramesStayWithTheUploadedFileOwnerAndSession() throws Exception {
+        Path clip = uploadRoot.resolve("frames.mp4");
+        Process encoder;
+        try {
+            encoder = new ProcessBuilder("ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi",
+                    "-i", "color=c=blue:s=160x96:r=10:d=2", "-c:v", "mpeg4",
+                    "-threads", "1", clip.toString()).redirectErrorStream(true).start();
+        } catch (IOException unavailable) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "native FFmpeg executable unavailable");
+            return;
+        }
+        try {
+            assertTrue(encoder.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(0, encoder.exitValue());
+        } finally {
+            if (encoder.isAlive()) encoder.destroyForcibly();
+        }
+        var upload = new MockMultipartFile("files", "frames.mp4", "video/mp4", Files.readAllBytes(clip));
+        var owned = service.saveAll(List.of(upload), "frame-session", owner).get(0);
+        var ids = List.of(owned.id());
+
+        assertTrue(service.visualInputsForSession(ids, "frame-session", stranger).isEmpty());
+        assertTrue(service.visualInputsForSession(ids, "other-session", owner).isEmpty());
+        assertTrue(service.visualInputsForSession(ids, null, owner).isEmpty());
+        var frames = service.visualInputsForSession(ids, "frame-session", owner);
+        assertEquals(3, frames.size());
+        assertTrue(frames.get(0).requestedOffsetSeconds() < frames.get(2).requestedOffsetSeconds());
+        for (var frame : frames) {
+            assertEquals("image/jpeg", frame.image().image().mimeType());
+            var bytes = java.util.Base64.getDecoder().decode(frame.image().image().base64Data());
+            assertEquals(0xff, bytes[0] & 0xff);
+            assertEquals(0xd8, bytes[1] & 0xff);
+            assertTrue(bytes.length < 1_048_576);
+        }
+        var question = dev.langchain4j.data.message.UserMessage.from("What does the clip show?");
+        var multimodal = ChatWorkflow.withAttachmentVisuals(question, frames);
+        assertEquals(question.contents().get(0), multimodal.contents().get(0));
+        assertEquals(3, multimodal.contents().stream()
+                .filter(dev.langchain4j.data.message.ImageContent.class::isInstance).count());
+        assertTrue(multimodal.contents().stream()
+                .filter(dev.langchain4j.data.message.TextContent.class::isInstance)
+                .map(dev.langchain4j.data.message.TextContent.class::cast)
+                .anyMatch(part -> part.text().contains("Video frame sampled near")));
+    }
+
+    @Test
     void octetStreamMobileMediaIsStillBinaryNotUtf8Garbage() {
         // Mobile uploads frequently arrive with a generic content type.
         MockMultipartFile video = new MockMultipartFile(

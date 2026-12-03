@@ -279,6 +279,37 @@ public class AttachmentService {
         return Optional.ofNullable(repo.get(id));
     }
 
+    List<AttachmentMediaFrames.Frame> visualInputsForSession(
+            List<String> ids, String sessionId, AttachmentOwnerIdentity ownerIdentity) {
+        if (ids == null || ids.isEmpty() || sessionId == null || sessionId.isBlank()
+                || ownerIdentity == null || storage == null) return List.of();
+        long waitMillis = com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(8_000, 15_000);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMillis);
+        for (String id : ids) {
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            if (deadline - System.nanoTime() <= 0) break;
+            AttachmentDto dto = find(id, ownerIdentity).orElse(null);
+            if (dto == null || !sessionIndex.getOrDefault(sessionId, List.of()).contains(id)) continue;
+            if (!AttachmentMediaFrames.isSupportedVideo(dto.name(), dto.contentType())
+                    && !AttachmentMediaFrames.isSupportedImage(dto.contentType())) continue;
+            try {
+                var path = storage.resolveStoredPath(dto.url()).orElse(null);
+                var frames = AttachmentMediaFrames.read(path, dto.name(), dto.contentType(), deadline);
+                if (!frames.isEmpty()) {
+                    com.example.lms.search.TraceStore.put("attachment.media.frameCount", frames.size());
+                    return frames;
+                }
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw new java.util.concurrent.CancellationException("attachment media interrupted");
+            } catch (java.io.IOException unavailable) {
+                traceSuppressed("attachment.media", unavailable);
+            }
+        }
+        com.example.lms.search.TraceStore.put("attachment.media.frameCount", 0);
+        return List.of();
+    }
+
     /**
      * 첨부 메타를 삭제한 뒤 메타데이터 락 밖에서 저장 파일 삭제를 시도합니다.
      * @param id 첨부 ID

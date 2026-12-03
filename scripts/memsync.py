@@ -29,6 +29,7 @@ KST = dt.timezone(dt.timedelta(hours=9))
 HERE = os.path.dirname(os.path.abspath(__file__))
 PRODUCTION_REPO = r"C:\AbandonWare\demo-1\demo-1\src"
 AGENTS = ("grok", "dot", "devin")
+PROGRESS_AGENTS = (*AGENTS, "junie")
 
 
 def _default_repo():
@@ -1116,7 +1117,7 @@ def _progress_index(j, st):
             key = (e["task"], e["agent"], e["session"])
             event, revision, payload = e["event"], e["revision"], e["payloadHash"]
             if (not all(isinstance(v, str) and TAG.fullmatch(v) for v in (*key, event))
-                    or e["agent"] not in AGENTS or event in events
+                    or e["agent"] not in PROGRESS_AGENTS or event in events
                     or type(revision) is not int or revision != revisions.get(key, 0) + 1
                     or not isinstance(payload, str) or not re.fullmatch(r"[0-9a-f]{64}", payload)):
                 raise JournalCorrupt
@@ -1506,7 +1507,7 @@ def _progress_once(p, ns, text, payload, expected, attempt):
 
 
 def _progress(p, ns):
-    if len(ns.text) > 4096 or ns.if_version < 0:
+    if ns.agent not in PROGRESS_AGENTS or len(ns.text) > 4096 or ns.if_version < 0:
         return 2, _progress_result(ns, ns.if_version, None, "invalid_packet", 0, status="error")
     text = norm(redact(ns.text))
     if not text:
@@ -1619,7 +1620,7 @@ def main(argv=None):
     a.add_argument("--text", default=""); a.add_argument("--session", type=_safe_tag)
     a = sub.add_parser("print"); a.add_argument("--agent", default="grok", choices=agents)
     a.add_argument("--session", type=_safe_tag)
-    a = sub.add_parser("progress"); a.add_argument("--agent", required=True, choices=agents)
+    a = sub.add_parser("progress"); a.add_argument("--agent", required=True, choices=(*PROGRESS_AGENTS, "codex"))
     for name in ("session", "task", "event"):
         a.add_argument("--" + name, type=_safe_tag, required=True)
     a.add_argument("--if-version", type=int, required=True)

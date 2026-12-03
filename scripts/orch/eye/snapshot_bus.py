@@ -16,6 +16,7 @@ from scripts.orch.eye.hysteresis_governor import evaluate_hysteresis_admission, 
 from scripts.orch.eye.port_server_guard import collect_port_table, precheck_server_restart, verify_post_restart
 from scripts.orch.eye.schema import (
     DELTA_SCHEMA,
+    SERVER_GUARD_SCHEMA,
     SNAPSHOT_SCHEMA,
     compute_state_hash,
     fit_utf8_budget,
@@ -254,6 +255,7 @@ def build_live_snapshot(
             "fetchedAt": sol_models["fetchedAt"],
         },
         "ports": ports_res["ports"],
+        "portObservationAvailable": ports_res.get("errors") == [],
         "devinSub": linked["devinSub"],
         "coordinator": linked["coordinator"],
         "canonicalStateCounts": linked["canonicalStateCounts"],
@@ -444,6 +446,17 @@ def query_eye(
 
     if mode == "server-guard":
         p_num = int(port or (int(target_id) if str(target_id).isdigit() else 18180))
+        if snap.get("stale") or snap.get("degraded") or snap.get("portObservationAvailable") is not True:
+            guard = {
+                "schema": SERVER_GUARD_SCHEMA,
+                "ok": False,
+                "decision": "DEFER_OBSERVATION_UNAVAILABLE",
+                "port": p_num,
+                "requester": requester,
+                "reason": "current_process_or_port_observation_unavailable",
+                "checkedAtUtc": utc_now_iso(),
+            }
+            return fit_utf8_budget({**meta, "ok": False, "serverGuard": guard}, cap_bytes)
         guard = precheck_server_restart(
             p_num, requester=requester, role=role, repo_root=root,
             port_table=snap.get("ports"), coord_status=read_coordinator_readonly(root),

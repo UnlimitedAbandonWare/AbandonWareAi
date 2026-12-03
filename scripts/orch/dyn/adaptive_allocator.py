@@ -32,7 +32,9 @@ SOL62_MODEL = "gpt-6.2-sol"
 MAX_DEVIN_WORKERS = 20
 MAX_SOL62_TOTAL = 5
 FALLBACK_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra")
+WORKER_EFFORTS = ("low", "medium", "high", "ultra")
 STRATEGY_SCHEMA = "awx.orch.allocation-strategy.v1"
+EFFORT_EVIDENCE = "native-effort-and-independent-acceptance-v1"
 STRATEGY_REL_PATH = Path("data/agent-handoff/orch-dynamic/allocation_strategy.json")
 
 _PLACEHOLDER_RE = re.compile(r"^(?:|unknown|model_placeholder_[a-z0-9_]+)$", re.I)
@@ -49,7 +51,7 @@ _POLLUTION_RE = re.compile(
     re.I,
 )
 _ARCH_HINT_RE = re.compile(
-    r"\b(?:architect|root\s*cause|orchestrat|coordinator|cross[-_ ]script|refactor|integrat)\b|설계|원인|아키텍처",
+    r"\b(?:architect(?:ure)?|root\s*cause|cross[-_ ](?:script|service|module))\b|아키텍처|복합 원인",
     re.I,
 )
 _TASK_CLASSES: tuple[str, ...] = (
@@ -70,18 +72,21 @@ def _codex_home_dir(codex_home: Path | None = None) -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
-def read_supported_efforts(model: str = SOL62_MODEL, codex_home: Path | None = None) -> tuple[str, ...]:
+def read_supported_efforts(
+    model: str = SOL62_MODEL, codex_home: Path | None = None, *,
+    fallback: tuple[str, ...] = FALLBACK_EFFORTS,
+) -> tuple[str, ...]:
     """Read supported reasoning effort tiers from ~/.codex/models_cache.json (read-only)."""
     cache_path = _codex_home_dir(codex_home) / "models_cache.json"
     try:
         if cache_path.is_symlink() or not cache_path.is_file() or cache_path.stat().st_size > 8 * 1024 * 1024:
-            return FALLBACK_EFFORTS
+            return fallback
         doc = json.loads(cache_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError):
-        return FALLBACK_EFFORTS
+        return fallback
     rows = doc.get("models") if isinstance(doc, dict) else None
     if not isinstance(rows, list):
-        return FALLBACK_EFFORTS
+        return fallback
     for row in rows:
         if not isinstance(row, dict) or row.get("slug") != model:
             continue
@@ -95,7 +100,7 @@ def read_supported_efforts(model: str = SOL62_MODEL, codex_home: Path | None = N
                 parsed.append(eff)
         if parsed:
             return tuple(parsed)
-    return FALLBACK_EFFORTS
+    return fallback
 
 
 def _clamp_effort(desired: str, supported: tuple[str, ...]) -> str:
@@ -111,59 +116,44 @@ def _clamp_effort(desired: str, supported: tuple[str, ...]) -> str:
     return supported[0] if supported else "high"
 
 
-def _step_effort(effort: str, delta: int) -> str:
-    idx = FALLBACK_EFFORTS.index(effort) if effort in FALLBACK_EFFORTS else 2
-    nxt = max(0, min(len(FALLBACK_EFFORTS) - 1, idx + delta))
-    return FALLBACK_EFFORTS[nxt]
-
-
 def _base_effort_and_reason(
     desc: TaskDescriptor,
     *,
-    role: str,
     repeated_failures: int,
     downstream_unblock: int,
 ) -> tuple[str, str]:
     tclass = desc.task_class
-    is_arch = bool(_ARCH_HINT_RE.search(f"{desc.title} {desc.goal}"))
-    if role == "sol-verifier":
-        if repeated_failures >= 2 or desc.priority == 0 or tclass in ("java_core_edit", "orch_core_edit"):
-            return "ultra", "verifier_critical_or_core"
-        if desc.difficulty == "low" and tclass in ("doc_config_edit", "research_web", "analysis_readonly") and repeated_failures == 0:
-            return "high", "verifier_light_readonly"
-        return "xhigh", "verifier_standard_edit"
-    if tclass in ("doc_config_edit", "research_web") and repeated_failures == 0 and downstream_unblock == 0:
-        return "low", "simple_doc_or_research"
-    if desc.access.startswith("read") and desc.difficulty == "low" and not is_arch and repeated_failures == 0 and downstream_unblock == 0:
-        return "low", "simple_readonly_inspection"
-    if len(desc.allowed_paths) <= 1 and desc.difficulty == "low" and repeated_failures == 0 and downstream_unblock == 0:
-        return "low", "narrow_low_difficulty"
-    if desc.difficulty == "high" and (tclass in ("java_core_edit", "orch_core_edit") or is_arch):
-        return ("ultra", "refractory_high_complexity") if repeated_failures >= 2 else ("xhigh", "complex_architecture_or_core")
+    complex_scope = (desc.difficulty == "high" or tclass in ("java_core_edit", "orch_core_edit")
+                     or len(desc.allowed_paths) >= 2 or bool(_ARCH_HINT_RE.search(f"{desc.title} {desc.goal}")))
+    if repeated_failures >= 2 and (complex_scope or desc.priority == 0):
+        return "ultra", "repeated_failure_on_complex_or_critical_work"
+    if complex_scope or desc.priority == 0 or downstream_unblock >= 2:
+        return "high", "complex_critical_or_high_unblock"
     if repeated_failures >= 2:
-        return ("ultra", "refractory_p0_failure") if desc.priority == 0 else ("xhigh", "repeated_failure_escalation")
-    if len(desc.allowed_paths) >= 2 or tclass in ("java_core_edit", "orch_core_edit") or desc.priority == 0 or downstream_unblock >= 2:
-        return "high", "multi_file_p0_or_high_unblock"
-    return "medium", "standard_bugfix_or_analysis"
+        return "high", "repeated_failure_escalation"
+    if desc.difficulty == "low" and repeated_failures == 0 and downstream_unblock == 0:
+        return "low", "narrow_low_difficulty"
+    return "medium", "standard_analysis_or_verification"
 
 
 def _apply_strategy_effort_bias(
     effort: str, reason: str, tclass: str, *, role: str, repeated_failures: int, strategy: dict[str, Any] | None,
 ) -> tuple[str, str]:
-    if not isinstance(strategy, dict) or role == "sol-verifier" or repeated_failures > 0:
+    if (not isinstance(strategy, dict) or strategy.get("effortEvidence") != EFFORT_EVIDENCE
+            or role == "sol-verifier" or repeated_failures > 0
+            or effort not in ("low", "medium")):
         return effort, reason
     policies = strategy.get("effortPolicies") if isinstance(strategy.get("effortPolicies"), dict) else {}
-    eff_map = (policies.get(tclass) or policies.get(role) or {}) if isinstance(policies, dict) else {}
+    eff_map = policies.get(f"{role}:{tclass}", {})
     cur = eff_map.get(effort) if isinstance(eff_map, dict) else None
     if isinstance(cur, dict) and float(cur.get("obs") or 0) >= 3 and float(cur.get("reworkRate") or 0.0) >= 0.35:
-        return _step_effort(effort, 1), f"{reason}+learned_step_up"
-    idx = FALLBACK_EFFORTS.index(effort) if effort in FALLBACK_EFFORTS else 2
-    if idx > 0:
-        lower = FALLBACK_EFFORTS[idx - 1]
-        low_stat = eff_map.get(lower) if isinstance(eff_map, dict) else None
+        return WORKER_EFFORTS[WORKER_EFFORTS.index(effort) + 1], f"{reason}+learned_step_up"
+    if effort == "medium":
+        low_stat = eff_map.get("low") if isinstance(eff_map, dict) else None
         if isinstance(low_stat, dict) and float(low_stat.get("obs") or 0) >= 3:
-            if float(low_stat.get("acceptRate") or 0.0) >= 0.90 and float(low_stat.get("reworkRate") or 1.0) <= 0.10:
-                return lower, f"{reason}+learned_step_down"
+            rework = low_stat.get("reworkRate")
+            if float(low_stat.get("acceptRate") or 0.0) >= 0.90 and rework is not None and float(rework) <= 0.10:
+                return "low", f"{reason}+learned_step_down"
     return effort, reason
 
 
@@ -173,28 +163,29 @@ def select_sol62_reasoning_effort(
     strategy: dict[str, Any] | None = None, codex_home: Path | None = None,
 ) -> dict[str, Any]:
     """Select dynamic SOL 6.2 reasoning effort while keeping model fixed at gpt-6.2-sol."""
-    desc = task if isinstance(task, TaskDescriptor) else TaskDescriptor.normalize(dict(task or {}))
+    raw = dict(task or {}) if not isinstance(task, TaskDescriptor) else None
+    desc = task if raw is None else TaskDescriptor.normalize(raw)
+    if raw is not None and not raw.get("difficulty") and desc.task_class == "analysis_readonly":
+        desc.difficulty = "medium"
     rep = max(int(repeated_failures or 0), int(desc.repeated_failures or 0))
-    supported = read_supported_efforts(SOL62_MODEL, codex_home=codex_home)
+    supported = read_supported_efforts(SOL62_MODEL, codex_home=codex_home, fallback=())
     effort, reason = _base_effort_and_reason(
-        desc, role=role, repeated_failures=rep, downstream_unblock=int(downstream_unblock or 0),
+        desc, repeated_failures=rep, downstream_unblock=int(downstream_unblock or 0),
     )
-    if rep == 1 and role != "sol-verifier" and effort in ("low", "medium", "high"):
-        effort, reason = _step_effort(effort, 1), f"{reason}+retry_step_up"
     effort, reason = _apply_strategy_effort_bias(
         effort, reason, desc.task_class, role=role, repeated_failures=rep, strategy=strategy,
     )
-    clamped_pressure = False
-    if role != "sol-verifier" and desc.priority >= 2 and (float(cpu_percent or 0.0) >= 90.0 or int(active_codex or 0) >= 4):
-        if effort == "ultra":
-            effort, clamped_pressure = "xhigh", True
-        if desc.priority >= 3 and effort == "xhigh":
-            effort, clamped_pressure = "high", True
-        if clamped_pressure:
-            reason = f"{reason}+resource_clamp"
-    final_effort = _clamp_effort(effort, supported)
-    return {"model": SOL62_MODEL, "effort": final_effort, "supportedEfforts": list(supported),
-            "reason": reason, "resourceClamped": clamped_pressure}
+    # Pool admission handles host pressure. Preserve the selected quality floor and never
+    # select Ultra merely because another tier is missing from the catalog.
+    compatible = tuple(level for level in WORKER_EFFORTS if level in supported
+                       and WORKER_EFFORTS.index(level) >= WORKER_EFFORTS.index(effort)
+                       and (level != "ultra" or effort == "ultra"))
+    final_effort = compatible[0] if compatible else effort
+    if final_effort != effort:
+        reason += "+catalog_adjustment"
+    return {"model": SOL62_MODEL, "effort": final_effort, "requestedEffort": effort,
+            "supportedEfforts": list(supported), "catalogVerified": final_effort in supported,
+            "reason": reason, "resourceClamped": False}
 
 
 def _parse_utc(raw: Any) -> datetime | None:
@@ -323,6 +314,7 @@ def _collect_effort_policies(traces_dir: Path | None) -> dict[str, dict[str, dic
     if traces_dir is None or not Path(traces_dir).is_dir():
         return {}
     buckets: dict[tuple[str, str], list[tuple[bool, float]]] = {}
+    counted: set[tuple[str, int]] = set()
     for tf in sorted(Path(traces_dir).glob("*/trace.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]:
         try:
             lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -335,15 +327,22 @@ def _collect_effort_policies(traces_dir: Path | None) -> dict[str, dict[str, dic
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(rec, dict) or rec.get("requested_model") != SOL62_MODEL:
+            if (not isinstance(rec, dict) or rec.get("actual_model") != SOL62_MODEL
+                    or rec.get("requested_model") != SOL62_MODEL or type(rec.get("accepted")) is not bool):
                 continue
-            eff = str(rec.get("reasoning_effort") or "").strip().lower()
-            if eff not in FALLBACK_EFFORTS:
+            eff = rec.get("observed_reasoning_effort")
+            task_class = rec.get("task_class")
+            run_id, attempt_id = rec.get("run_id"), rec.get("attempt_id")
+            if (eff not in WORKER_EFFORTS or task_class not in _TASK_CLASSES
+                    or not isinstance(run_id, str) or not run_id or type(attempt_id) is not int):
                 continue
+            key = run_id, attempt_id
+            if key in counted:
+                continue
+            counted.add(key)
             role = str(rec.get("role") or "general")
-            ok = str(rec.get("outcome") or "").lower() in ("ok", "pass", "done")
             dur = float(rec.get("duration_ms") or 0) / 1000.0
-            buckets.setdefault((role, eff), []).append((ok, dur))
+            buckets.setdefault((f"{role}:{task_class}", eff), []).append((rec["accepted"], dur))
     out: dict[str, dict[str, dict[str, Any]]] = {}
     for (role, eff), rows in buckets.items():
         n = len(rows)
@@ -414,7 +413,8 @@ def derive_allocation_strategy(
     return {
         "schema": STRATEGY_SCHEMA, "updatedAtUtc": now_utc_iso(),
         "models": {"devinPrimary": "swe-2-1-max", "sol62": SOL62_MODEL},
-        "taskClasses": task_classes, "effortPolicies": _collect_effort_policies(traces_dir),
+        "taskClasses": task_classes, "effortEvidence": EFFORT_EVIDENCE,
+        "effortPolicies": _collect_effort_policies(traces_dir),
     }
 
 

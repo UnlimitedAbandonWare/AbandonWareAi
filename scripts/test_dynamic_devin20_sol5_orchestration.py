@@ -197,8 +197,17 @@ def test_sol62_dynamic_effort_and_pool_budget(tmp_path: Path):
     ultra_v = alloc.select_sol62_reasoning_effort({"access": "edit", "priority": 0, "allowed_paths": ["main/java/A.java"]}, role="sol-verifier", codex_home=codex_home)
     clamped = alloc.select_sol62_reasoning_effort({"access": "edit", "priority": 3, "allowed_paths": ["scripts/devin_orch_router.py"], "goal": "Architecture", "difficulty": "high", "repeatedFailures": 2}, cpu_percent=95.0, codex_home=codex_home)
     assert all(r["model"] == "gpt-6.2-sol" for r in (low_r, med_r, high_r, xhigh_r, ultra_v, clamped))
-    assert (low_r["effort"], med_r["effort"], high_r["effort"], xhigh_r["effort"], ultra_v["effort"]) == ("low", "medium", "high", "xhigh", "ultra")
-    assert clamped["resourceClamped"] is True and clamped["effort"] == "high"
+    assert (low_r["effort"], med_r["effort"], high_r["effort"], xhigh_r["effort"], ultra_v["effort"]) == ("low", "medium", "high", "high", "high")
+    assert clamped["resourceClamped"] is False and clamped["effort"] == "ultra"
+    for role in ("sol-architect", "sol-verifier"):
+        def effort(difficulty="medium", failures=0):
+            return alloc.select_sol62_reasoning_effort(
+                {"access": "read-only", "difficulty": difficulty}, role=role,
+                repeated_failures=failures, codex_home=codex_home,
+            )["effort"]
+
+        assert [effort("low"), effort(), effort("high"), effort("high", 2)] == ["low", "medium", "high", "ultra"]
+        assert effort("medium", 2) == "high"
 
     # Pool sizer never exceeds 5 total (<=4 workers + >=1 verifier) and scales cleanly
     b_healthy = alloc.compute_sol62_pool_budget([{"priority": 1}], devin_capacity={"effectiveModelCap": 15}, free_ram_gb=24.0, cpu_percent=40.0)
@@ -211,6 +220,30 @@ def test_sol62_dynamic_effort_and_pool_budget(tmp_path: Path):
 
 
 # 6. Devin recovery reallocates READY queue back to Devin without disrupting active SOL 6.2
+def test_effort_learning_requires_observed_sol_and_independent_acceptance(tmp_path):
+    trace_dir = tmp_path / "fleet"
+    trace_dir.mkdir()
+    candidate = {
+        "run_id": "attempt-one", "attempt_id": 1, "role": "sol-architect", "task_class": "python_script_edit",
+        "requested_model": "gpt-6.2-sol", "actual_model": "gpt-6.2-sol",
+        "reasoning_effort": "low", "observed_reasoning_effort": "low",
+        "accepted": True, "duration_ms": 80, "outcome": "pass",
+    }
+    records = [candidate, candidate, {**candidate, "run_id": "wrong-model", "actual_model": "gpt-6-astra"},
+               {**candidate, "run_id": "launch-config-only", "observed_reasoning_effort": None},
+               {**candidate, "run_id": "no-acceptance", "accepted": None},
+               {**candidate, "run_id": "reworked", "accepted": False}]
+    (trace_dir / "trace.json").write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+
+    stats = alloc._collect_effort_policies(tmp_path)["sol-architect:python_script_edit"]["low"]
+    assert (stats["obs"], stats["acceptRate"], stats["reworkRate"]) == (2, 0.5, 0.5)
+    legacy = {"effortPolicies": {"sol-architect": {"low": {
+        "obs": 5, "acceptRate": 1.0, "reworkRate": 0.0,
+    }}}}
+    selection = alloc.select_sol62_reasoning_effort({"access": "edit"}, strategy=legacy)
+    assert selection["requestedEffort"] == "medium"
+
+
 def test_devin_recovery_rebalances_ready_tasks_cleanly(env):
     plan = env.tmp / "p.plan.json"
     manifest = env.tmp / "p.fleet-progress.json"

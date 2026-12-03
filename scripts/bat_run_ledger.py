@@ -44,21 +44,33 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEDGER_DIR = os.environ.get("AWX_BATRUN_DIR") or os.path.join(ROOT, "var", "bat-runs")
 
 _SECRET_NAMES = (
-    r"token|key|secret|password|passwd|apikey|api_key|auth|credential|bearer|client_secret"
+    r"token|key|secret|password|passwd|api[-_]?key|auth|authorization|credential|"
+    r"bearer|client[-_]secret|cookie"
 )
-SECRET = re.compile(rf"(?i)((?:{_SECRET_NAMES})\s*[=:]\s*)([^\s;,\"']+)")
-_LIFECYCLE_SECRET = re.compile(
-    r"""(?i)(\b(?:authorization|cookie)[ \t]*[:=][ \t]*)[^\s"'][^\r\n]*"""
-    rf"""|((?:{_SECRET_NAMES}|api-key|authorization|cookie)["']?[ \t]*[:=]\s*|\bbearer[ \t]+)"""
-    r"""(?:(?:bearer|basic)[ \t]+)?(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|[^\s;,]+)"""
-    r"""|\b(?:sk|xai|gsk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}"""
+_SECRET_VALUE = (
+    r""""(?:\\[\s\S]|[^"\\])*(?:"|\\?$)"""
+    r"""|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)"""
+    # A comma or semicolon is part of the value unless it introduces another field.
+    r"""|(?:[^\s;,"']|[;,](?![ \t]+[\w.-]+[ \t]*=))+"""
+)
+_SECRET = re.compile(
+    r"""(?i)(?P<url>\b[a-z][a-z0-9+.-]*://)[^\s/:@<>"']+:[^\s/?#<>"']+@"""
+    r"""|(?P<cookie>\bcookie[ \t]*[:=][ \t]*)(?!["']|\[REDACTED\])[^\r\n]+"""
+    rf"""|(?P<field>(?:\b|[_-])(?:{_SECRET_NAMES})["']?[ \t]*[:=][ \t]*"""
+    rf"""|(?<![\w-])--(?:[\w-]+[-_])?(?:{_SECRET_NAMES})[ \t]+)"""
+    rf"""(?:(?:bearer|basic)[ \t]+)?(?:{_SECRET_VALUE})"""
+    rf"""|(?P<scheme>\b(?:bearer|basic)[ \t]+)(?:{_SECRET_VALUE})"""
+    r"""|\b(?:sk|xai|gsk|gh[pousr]|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}"""
     r"""|\bAIza[A-Za-z0-9_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"""
 )
-_LIFECYCLE_TEXT_FIELDS = (
+_LIFECYCLE_FIELDS = (
     ("caller_mode", "callerMode", 64),
     ("decision_state", "decisionState", 64),
     ("reflection_stage", "reflectionStage", 64),
     ("failure_reason", "failureReason", 300),
+)
+_REDACTED_FIELDS = (("args", 1000), ("errorSummary", 300)) + tuple(
+    (field, limit) for _, field, limit in _LIFECYCLE_FIELDS
 )
 ENV_SECRET_NAME = re.compile(
     r"(?i)(token|key|secret|password|passwd|credential|bearer)")
@@ -76,11 +88,18 @@ def _ts_kst(dt=None):
     return (dt or _now_kst()).isoformat(timespec="seconds")
 
 
+def _redact(value, limit):
+    def replace(match):
+        if match.group("url"):
+            return match.group("url") + "[REDACTED]@"
+        prefix = match.group("cookie") or match.group("field") or match.group("scheme") or ""
+        return prefix + "[REDACTED]"
+
+    return _SECRET.sub(replace, str(value))[:limit]
+
+
 def mask_args(s):
-    if not s:
-        return ""
-    s = SECRET.sub(lambda m: m.group(1) + "[REDACTED]", s)
-    return s[:1000]
+    return _redact(s, 1000) if s else ""
 
 
 def detect_caller(env=None):
@@ -147,14 +166,11 @@ def ledger_path(day=None):
     return os.path.join(LEDGER_DIR, day + ".jsonl")
 
 
-def _redact_lifecycle_fields(rec):
-    for _, field, limit in _LIFECYCLE_TEXT_FIELDS:
+def _redact_record_fields(rec):
+    for field, limit in _REDACTED_FIELDS:
         value = rec.get(field)
         if value is not None:
-            rec[field] = _LIFECYCLE_SECRET.sub(
-                lambda match: (match.group(1) or match.group(2) or "") + "[REDACTED]",
-                str(value),
-            )[:limit]
+            rec[field] = mask_args(value) if field == "args" else _redact(value, limit)
 
 
 def append_record(rec, *, hook=False):
@@ -176,7 +192,7 @@ def append_record(rec, *, hook=False):
                 or begin["invocationStartedAtMs"] != rec.get("invocationStartedAtMs")):
             return None
         # Snapshot check only: this read/append pair is not a cross-process CAS.
-    _redact_lifecycle_fields(rec)
+    _redact_record_fields(rec)
     rec["schemaVersion"] = SCHEMA
     rec.setdefault("ts_kst", _ts_kst())
     rec.setdefault("caller", detect_caller())
@@ -263,9 +279,7 @@ def _apply_optional_fields(rec, a):
     if get("stderr_path"):
         rec["stderrPath"] = str(get("stderr_path"))[:500]
     if get("error_summary"):
-        rec["errorSummary"] = SECRET.sub(
-            lambda m: m.group(1) + "[REDACTED]",
-            str(get("error_summary")))[:300]
+        rec["errorSummary"] = get("error_summary")
     if get("failure_signature"):
         rec["failureSignature"] = str(get("failure_signature"))[:200]
     if get("approval_verdict"):
@@ -278,7 +292,7 @@ def _apply_optional_fields(rec, a):
     sig = failure_sig(rec)
     if sig:
         rec.setdefault("failureSignature", sig)
-    for arg, field, _ in _LIFECYCLE_TEXT_FIELDS:
+    for arg, field, _ in _LIFECYCLE_FIELDS:
         value = get(arg)
         if value is not None:
             rec[field] = value
@@ -300,7 +314,7 @@ def _add_optional_field_args(p):
     p.add_argument("--approval-verdict")
     p.add_argument("--alert-window-spawned", nargs="?", const="1",
                    help="1/0/true/false; bare flag means true")
-    for arg, _, limit in _LIFECYCLE_TEXT_FIELDS:
+    for arg, _, limit in _LIFECYCLE_FIELDS:
         p.add_argument("--" + arg.replace("_", "-"), help=f"redacted to <={limit} chars")
 
 
@@ -309,7 +323,7 @@ def _apply_lifecycle_fields(rec, args):
                        ("build_fingerprint", "buildFingerprint")):
         value = getattr(args, arg, None)
         if value is not None:
-            rec[field] = SECRET.sub(r"\1[REDACTED]", value)[:200]
+            rec[field] = _redact(value, 200)
     for arg, field in (("rollback_applied", "rollbackApplied"),
                        ("manual_stop_active", "manualStopActive")):
         value = getattr(args, arg, None)
@@ -332,7 +346,7 @@ def cmd_begin_hook(a):
     rec = {
         "phase": "begin",
         "bat": a.bat,
-        "args": mask_args(a.args or ""),
+        "args": a.args or "",
         "cwd": a.cwd or os.getcwd(),
         "receiptScope": "bat_wrapper",
         "runtimeEvidence": "UNKNOWN",
@@ -374,7 +388,7 @@ def cmd_append(a):
     rec = {
         "phase": a.phase,
         "bat": a.bat,
-        "args": mask_args(a.args or ""),
+        "args": a.args or "",
         "cwd": a.cwd or os.getcwd(),
         "receiptScope": "bat_wrapper",
         "runtimeEvidence": "UNKNOWN",
@@ -630,7 +644,7 @@ def cmd_backfill(a):
 def append_record_at(rec, dt):
     os.makedirs(LEDGER_DIR, exist_ok=True)
     rec = dict(rec)
-    _redact_lifecycle_fields(rec)
+    _redact_record_fields(rec)
     rec["schemaVersion"] = SCHEMA
     rec.setdefault("caller", "unknown")
     rec.setdefault("head", None)

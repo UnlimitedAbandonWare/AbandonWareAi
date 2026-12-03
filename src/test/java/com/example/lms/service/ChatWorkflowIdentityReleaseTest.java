@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChatWorkflowIdentityReleaseTest {
     @Test
-    void replacesGenericInsufficientGuidanceWithOneIdentityQuestion() {
+    void replacesGenericInsufficientGuidanceWithAnIdentityStatus() {
         var generic = new ChatWorkflow.FinalVerificationReleaseDecision(
                 "검증을 마치지 못했습니다.", "UNVERIFIED", "verification_insufficient_guidance",
                 true, false, false);
@@ -22,7 +22,8 @@ class ChatWorkflowIdentityReleaseTest {
 
         assertEquals("unresolved_identity_clarification_required", decision.reasonCode());
         assertTrue(decision.content().contains("Vexori"));
-        assertTrue(decision.content().endsWith("?"));
+        assertTrue(decision.content().contains("정확한 대상을 확인하지 못했어요"));
+        assertFalse(decision.content().contains("?"));
         assertFalse(decision.knowledgeWriteAllowed());
         assertSame(generic, ChatWorkflow.applyUnresolvedIdentityRelease(generic, "Vexori", true, true));
     }
@@ -42,7 +43,7 @@ class ChatWorkflowIdentityReleaseTest {
     }
 
     @Test
-    void anIncidentalExactMentionDoesNotSuppressClarification() {
+    void anIncidentalExactMentionDoesNotResolveTheIdentity() {
         var citation = new RagEvidenceMetadata(
                 "W1", "WEB", "Discussion", "https://example.org/discussion", null,
                 null, null, 1, null, null);
@@ -55,7 +56,8 @@ class ChatWorkflowIdentityReleaseTest {
         var decision = ChatWorkflow.applyUnresolvedIdentityRelease(unverified, "Vexori", false, hasEvidence);
 
         assertEquals("unresolved_identity_clarification_required", decision.reasonCode());
-        assertTrue(decision.content().endsWith("?"));
+        assertTrue(decision.content().contains("정확한 대상을 확인하지 못했어요"));
+        assertFalse(decision.content().contains("특정 제품의 이름입니다"));
         assertFalse(decision.knowledgeWriteAllowed());
     }
 
@@ -82,7 +84,7 @@ class ChatWorkflowIdentityReleaseTest {
     }
 
     @Test
-    void preservesExistingClarifyingDraftOrEvidencedResponses() {
+    void replacesDraftClarificationAndPreservesEvidencedResponses() {
         var clarifying = new ChatWorkflow.FinalVerificationReleaseDecision(
                 "지금은 검색으로 대상을 확인하지 못했어요. 어느 맥락에서 보셨는지 알려주시면 설명해 드릴게요.",
                 "UNVERIFIED",
@@ -92,7 +94,10 @@ class ChatWorkflowIdentityReleaseTest {
                 false);
         var preserved = ChatWorkflow.applyUnresolvedIdentityRelease(clarifying, "Hebi", false, false);
         assertEquals("unresolved_identity_clarification_required", preserved.reasonCode());
-        assertEquals(clarifying.content(), preserved.content());
+        assertTrue(preserved.content().contains("Hebi"));
+        assertTrue(preserved.content().contains("정확한 대상을 확인하지 못했어요"));
+        assertFalse(preserved.content().contains("알려주시면"));
+        assertFalse(preserved.content().contains("검색으로"));
         assertFalse(preserved.knowledgeWriteAllowed());
 
         assertSame(clarifying, ChatWorkflow.applyUnresolvedIdentityRelease(clarifying, "Hebi", true, true));
@@ -104,5 +109,12 @@ class ChatWorkflowIdentityReleaseTest {
         var subset = new ChatWorkflow.FinalVerificationReleaseDecision(
                 "Verified subset", "UNVERIFIED", "verification_supported_subset", true, false, false);
         assertSame(subset, ChatWorkflow.applyUnresolvedIdentityRelease(subset, "Hebi", false, false));
+
+        var citation = new RagEvidenceMetadata(
+                "W1", "WEB", "Official notice", "https://example.org/update", null, null, null, 1, null, null);
+        var citedExcerpt = new ChatWorkflow.FinalVerificationReleaseDecision(
+                "The publisher announced the next update. [W1]", "UNVERIFIED",
+                "verification_insufficient_guidance", true, false, false, List.of(citation));
+        assertSame(citedExcerpt, ChatWorkflow.applyUnresolvedIdentityRelease(citedExcerpt, "Hebi", false, false));
     }
 }

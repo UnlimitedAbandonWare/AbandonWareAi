@@ -348,6 +348,42 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 searchWithinBudget(query, topK, result -> TraceStore.reportSearchOutcome(result.outcome()))));
     }
 
+    public record ComparisonAuthorityResults(String provider, List<String> snippets) {}
+
+    /** Runs one eligible existing Brave or Naver attempt with the caller's scoped deadline. */
+    public ComparisonAuthorityResults searchComparisonAuthority(String query, int topK) {
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> {
+            var guard = GuardContextHolder.get();
+            if (query == null || query.isBlank() || blockWebSearch || requestsCodexLive(codexControl())
+                    || (guard != null && (guard.isSensitiveTopic() || guard.isOfficialOnly()
+                            || guard.getDomainProfile() != null || guard.planBool("privacy.boundary.block-web-search", false)))
+                    || com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)) {
+                return new ComparisonAuthorityResults("", List.of());
+            }
+            boolean braveReady = braveService != null && braveService.isEnabled() && !braveService.isCoolingDown()
+                    && (searchFallbackChain == null || !searchFallbackChain.braveLimitActive());
+            String selected = braveReady && !preferNaverForPublicQuery(query) ? "BRAVE" : "NAVER";
+            long started = System.nanoTime();
+            var trace = TraceStore.context();
+            Object priorBounded = trace.put("web.boundedRoute", true);
+            LightSearchResult result;
+            try {
+                result = lightSearch(selected, query, topK, requestDeadline(1_500L));
+            } finally {
+                if (priorBounded == null) trace.remove("web.boundedRoute");
+                else trace.put("web.boundedRoute", priorBounded);
+            }
+            TraceStore.put("rag.dynamic.comparisonAuthorityProvider", selected.toLowerCase(Locale.ROOT));
+            TraceStore.put("rag.dynamic.comparisonAuthorityProviderMethodObserved", result.attempted());
+            TraceStore.put("rag.dynamic.comparisonAuthorityProviderOutcome", "CACHE_HIT".equals(result.outcome())
+                    ? "CACHE_HIT" : boundedProviderReason(result.outcome()));
+            recordBoundedProviderAttempt(selected, result.attempted() ? 1 : 0, result.snippets().size(), started,
+                    "rag_evidence_insufficient", result.outcome(), "CACHE_HIT".equals(result.outcome()));
+            return new ComparisonAuthorityResults(selected.toLowerCase(Locale.ROOT),
+                    healthyLightOutcome(result.outcome()) ? result.snippets() : List.of());
+        }));
+    }
+
     private List<String> searchWithinBudget(String query, int topK,
             java.util.function.Consumer<BoundedSearchResult> terminalObserver) {
 

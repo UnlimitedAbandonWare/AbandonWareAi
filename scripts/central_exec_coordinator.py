@@ -34,7 +34,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_STORE = SCRIPT_DIR.parent / "var" / "central-coord"
 DEFAULT_FLEET_DIR = SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-fleet"
 ACTIVE_RUN_STATES = frozenset({"PENDING", "QUEUED", "RUNNING", "DISPATCHING"})
-TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED"})
+TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED", "BLOCKED"})
 DEFAULT_TTL_SEC = 900
 LOCK_TIMEOUT_SEC = 8
 ROLES = ("worker", "coordinator")
@@ -207,39 +207,15 @@ def _owner_probe(entry):
     return result
 
 
-def _claim_remote_run_protected(entry):
-    """Keep a runId-bound claim fenced while its remote Devin/fleet run is active or unconfirmed."""
-    rid = str(entry.get("runId") or entry.get("run_id") or "").strip()
-    if not rid:
-        return False
+def _claim_run_state(entry, run_lookup=None):
     try:
-        lookup = fleet_run_lookup()
-        st = lookup({"runId": rid, "worker": entry.get("worker")})
-    except Exception:
-        return True
-    if st in ACTIVE_RUN_STATES or st == "DELIVERY_UNKNOWN":
-        return True
-    if st in TERMINAL_RUN_STATES or st == "BLOCKED":
-        return False
-    # Check devin_sub runs directory directly if present
-    tools_root = Path(os.environ.get("AWX_TOOLS_ROOT", str(Path.home() / "grokbot-tools")))
-    for cand in (
-        tools_root / "devin-sub" / "runs" / f"{rid}.json",
-        tools_root / "devin-sub" / "runs" / rid / "record.json",
-        SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-sub" / rid / "sub-run.json",
-    ):
-        rec = _read_run_manifest(cand)
-        if rec:
-            obs = _observed_run_state(rec)
-            if obs in ACTIVE_RUN_STATES or obs == "DELIVERY_UNKNOWN":
-                return True
-            if obs in TERMINAL_RUN_STATES or obs == "BLOCKED":
-                return False
-    return False
+        return (run_lookup or fleet_run_lookup())(entry)
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def _owner_live(entry, now, boot=None):
-    if _claim_remote_run_protected(entry):
+    if (entry.get("runId") or entry.get("run_id")) and _claim_run_state(entry) not in TERMINAL_RUN_STATES:
         return True
     probe = _owner_probe(entry)
     if probe["dead"]:
@@ -799,7 +775,8 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
     else:
         run_roots = [directory.parent / "devin-sub", directory / "devin-sub"]
         if directory.resolve() == DEFAULT_FLEET_DIR.resolve():
-            run_roots.append(Path.home() / "grokbot-tools" / "devin-sub" / "runs")
+            tools_root = Path(os.environ.get("AWX_TOOLS_ROOT", str(Path.home() / "grokbot-tools")))
+            run_roots.extend((tools_root / "devin-sub" / "runs", SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-sub"))
 
     def observe(run_id):
         if run_state_fn is not None:
@@ -809,20 +786,23 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
             return _observed_run_state(observed) if isinstance(observed, dict) else None
         matching = [row for row in rows if _run_id(row) == run_id]
         for root in run_roots:
-            for filename in ("sub-run.json", "state.json", "status.json", "run.json"):
-                receipt = _read_run_manifest(root / run_id / filename)
-                if receipt and (_run_id(receipt) == run_id or not (receipt.get("run_id") or receipt.get("runId"))):
+            paths = [root / run_id / name for name in ("sub-run.json", "state.json", "status.json", "run.json", "record.json")]
+            for path in (*paths, root / f"{run_id}.json"):
+                receipt = _read_run_manifest(path)
+                if receipt and (receipt.get("run_id") or receipt.get("runId") or receipt.get("id") or run_id) == run_id:
                     matching.append(receipt)
         states = {_observed_run_state(row) for row in matching} - {None}
         active = states & ACTIVE_RUN_STATES
         if active:
             return sorted(active)[0]
+        if "DELIVERY_UNKNOWN" in states:
+            return "DELIVERY_UNKNOWN"
         if any(row.get("terminal") is False for row in matching):
             return None
         return next(iter(states)) if len(states) == 1 else None
 
     def lookup(claim):
-        if claim.get("runId"):
+        if claim.get("runId") or claim.get("run_id"):
             run_id = _run_id(claim)
             return observe(run_id) if run_id is not None else None
         worker = claim.get("worker")
@@ -867,17 +847,15 @@ def inspect_claim_liveness(entry, *, now, pid_alive_fn=None, run_lookup=None):
             pass
     if live:
         return "live", "live_pid"
-    state = run_lookup(entry) if run_lookup is not None else None
+    run_bound = bool(entry.get("runId") or entry.get("run_id"))
+    state = _claim_run_state(entry, run_lookup) if run_lookup is not None or run_bound else None
     if state in ACTIVE_RUN_STATES:
         return "live", "active_run"
     if state == "DELIVERY_UNKNOWN":
         return "HOLD_AMBIGUOUS", "remote_delivery_unknown"
+    if run_bound and state not in TERMINAL_RUN_STATES:
+        return "HOLD_AMBIGUOUS", "remote_run_unconfirmed"
     if dead:
-        if entry.get("runId"):
-            if run_lookup is None and _claim_remote_run_protected(entry):
-                return "live", "active_run"
-            if run_lookup is not None and state is None:
-                return "HOLD_AMBIGUOUS", "remote_run_unconfirmed"
         return "reclaimable", "dead_pid"
     if pid is None:
         if state in TERMINAL_RUN_STATES:

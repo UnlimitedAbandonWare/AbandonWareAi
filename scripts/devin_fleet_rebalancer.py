@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import ExitStack
+from functools import wraps
 import datetime as dt
 import json
 import os
@@ -479,6 +481,14 @@ def evaluate_worker_health(
     r_rec = receipt_row if isinstance(receipt_row, dict) else {}
     wid = str(worker.get("worker") or worker.get("title") or "")
     run_id = str(worker.get("run_id") or s.get("run_id") or r_rec.get("run_id") or "")
+    if worker.get("executor") == "sol62_fallback" and worker.get("stage") == "SOL_DELIVERY_HOLD":
+        return {
+            "worker": wid, "run_id": run_id, "state": worker.get("state") or "DELIVERY_UNKNOWN",
+            "action": "RECONCILE_DELIVERY", "signals": ["sol_delivery_unreconciled"],
+            "retrySafe": False, "readyToRespawn": False, "pidAlive": None,
+            "reason": worker.get("reason") or "sol_delivery_unreconciled",
+            "snapshotDrift": False, "receiptConflict": False,
+        }
     replacement_stop = worker.get("replacementStopReason")
     sol_stop = None
     if worker.get("executor") == "sol62_fallback" and worker.get("terminal") and worker.get("accepted") is not True:
@@ -602,19 +612,20 @@ def evaluate_worker_health(
             "reason": reason or f"manifest={manifest_state}/acc={manifest_accepted}_vs_live={state}",
         })
 
+    awaiting_publication = s.get("awaitingLatePublication") is True
+    if run_id and (state == "DELIVERY_UNKNOWN" or awaiting_publication):
+        return _finish({
+            "worker": wid, "run_id": run_id, "state": state,
+            "action": "RECONCILE_DELIVERY", "signals": ["exact_id_receipt_required"],
+            "retrySafe": False, "readyToRespawn": False, "pidAlive": alive,
+            "reason": "awaiting_late_publication" if awaiting_publication else (reason or "native_start_unobserved"),
+        })
+
     if state == "DONE" and accepted:
         return _finish({
             "worker": wid, "run_id": run_id, "state": state, "action": "KEEP_ACCEPTED",
             "signals": ["stale_manifest_snapshot"] if snapshot_drift else [], "retrySafe": False,
             "readyToRespawn": False, "pidAlive": False, "reason": "verified_done",
-        })
-
-    if run_id and state == "DELIVERY_UNKNOWN":
-        return _finish({
-            "worker": wid, "run_id": run_id, "state": state,
-            "action": "RECONCILE_DELIVERY", "signals": ["exact_id_receipt_required"],
-            "retrySafe": False, "readyToRespawn": False, "pidAlive": alive,
-            "reason": reason or "native_start_unobserved",
         })
 
     if run_id and state == "DEFERRED_PRE_REBOOT":
@@ -1307,11 +1318,14 @@ def _apply_sol_fallback_to_worker(w: dict[str, Any], fb_res: dict[str, Any], fai
     updated["executor"] = "sol62_fallback"
     if fb_res.get("stage"):
         updated["stage"] = str(fb_res["stage"])
-    updated["state"] = fb_res.get("state") or ("DONE" if fb_res.get("accepted") else "FAILED")
-    updated["accepted"] = bool(fb_res.get("accepted"))
-    updated["terminal"] = True
-    updated["released"] = True
-    updated["acceptanceStatus"] = "PASS" if updated["accepted"] else "FAIL"
+    delivery_hold = updated.get("stage") == "SOL_DELIVERY_HOLD"
+    updated["accepted"] = not delivery_hold and bool(fb_res.get("accepted"))
+    updated["state"] = fb_res.get("state") or (
+        "DELIVERY_UNKNOWN" if delivery_hold else "DONE" if updated["accepted"] else "FAILED"
+    )
+    updated["terminal"] = not delivery_hold
+    updated["released"] = not delivery_hold
+    updated["acceptanceStatus"] = "UNKNOWN" if delivery_hold else "PASS" if updated["accepted"] else "FAIL"
     updated["reason"] = fb_res.get("reason") or failure_class
     updated["solFallback"] = {
         "failureClass": failure_class,
@@ -1319,6 +1333,7 @@ def _apply_sol_fallback_to_worker(w: dict[str, Any], fb_res: dict[str, Any], fai
         "model": w_res.get("model") or "gpt-6.2-sol",
         "effort": w_res.get("effort") or "",
         "sessionDir": w_res.get("sessionDir") or "",
+        "threadId": w_res.get("threadId") or "",
         "failoverLatencySec": fb_res.get("failoverLatencySec"),
         "totalDurationSec": fb_res.get("totalDurationSec"),
         "artifactDir": fb_res.get("artifactDir"),
@@ -1335,6 +1350,26 @@ def _apply_sol_fallback_to_worker(w: dict[str, Any], fb_res: dict[str, Any], fai
     return updated
 
 
+def _serialize_manifest_apply(func):
+    @wraps(func)
+    def guarded(manifest_path, **kwargs):
+        if not kwargs.get("apply"):
+            return func(manifest_path, **kwargs)
+        path = Path(manifest_path).resolve()
+        # The progress tick uses the same manifest lock. Do not launch while it owns the manifest.
+        store = coord.Store(path.with_name(path.name + ".lock"))
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(store.mutex(blocking=False))
+            except coord.CoordError as exc:
+                if str(exc) != "state-lock-busy":
+                    raise
+                return {"ok": False, "reason": "manifest-apply-busy", "apply": True}
+            return func(manifest_path, **kwargs)
+    return guarded
+
+
+@_serialize_manifest_apply
 def rebalance_fleet(
     manifest_path: Path,
     *,
@@ -1371,17 +1406,12 @@ def rebalance_fleet(
     manifest = report.pop("_manifest")
     store_dir = Path(manifest.get("store") or (repo_root / "var" / "central-coord"))
 
-    verify_ids = [it["run_id"] for it in report["items"] if it["action"] == "VERIFY_UNCONFIRMED_DONE" and it["run_id"]][:max_verify]
-    verify_res: dict[str, Any] = {"ok": True, "skipped": True, "run_ids": verify_ids}
-    if apply and verify_ids:
-        vfn = batch_verify_fn or (ds.batch_verify if ds is not None else None)
-        verify_res = vfn(verify_ids) if vfn else {"ok": False, "reason": "devin_sub_unavailable", "run_ids": verify_ids}
-
     respawns: list[dict[str, Any]] = []
     skipped_blocked: list[dict[str, Any]] = []
     updated_workers: dict[str, dict[str, Any]] = {}
     sol_fallbacks: list[dict[str, Any]] = []
     sol_deferred: list[dict[str, Any]] = []
+    sol_verify_ids: set[str] = set()
     devin_cap: dict[str, Any] | None = None
     runs = _manifest_entries(manifest)
     by_wid = {str(w.get("worker") or ""): w for w in runs if isinstance(w, dict)}
@@ -1428,6 +1458,8 @@ def rebalance_fleet(
                     continue
             elig = s62.classify_fallback_eligibility(w, s_row, it, devin_cap)
             if elig["eligible"]:
+                if elig["decision"] == "VERIFY_ONLY_SOL2" and it.get("run_id"):
+                    sol_verify_ids.add(it["run_id"])
                 fb_candidates.append({
                     "worker": wid,
                     "priority": int(pw.get("priority") if pw.get("priority") is not None else w.get("priority", 2)),
@@ -1472,9 +1504,13 @@ def rebalance_fleet(
                     )
                     for m in cand["members"]:
                         mwid = m["worker"]
-                        mres = (bres.get("memberResults") or {}).get(mwid) or {"stage": bres.get("stage", "FAIL"), "accepted": False, "reason": bres.get("reason")}
+                        mres = (bres.get("memberResults") or {}).get(m.get("jobId") or mwid)
+                        if mres is None:
+                            mres = {**bres, "accepted": False}
+                            if mres.get("stage") == "PASS":
+                                mres.update(stage="FAIL", state="FAILED", reason="bundle_member_result_missing")
                         sol_fallbacks.append({"worker": mwid, "decision": m["eligibility"]["decision"], "failureClass": m["eligibility"]["failureClass"], "bundleId": bres.get("bundleId"), **{k: v for k, v in mres.items() if k not in ("handoff", "workerResult")}})
-                        if mres.get("stage") in ("PASS", "FAIL"):
+                        if mres.get("stage") in ("PASS", "FAIL", "SOL_DELIVERY_HOLD"):
                             updated_workers[mwid] = {"origRunId": m["w"].get("run_id"), "worker": _apply_sol_fallback_to_worker(m["w"], mres, m["eligibility"]["failureClass"])}
                     continue
                 wid = cand["worker"]
@@ -1504,7 +1540,7 @@ def rebalance_fleet(
                     sol_deferred.append({"worker": wid, "waitReason": "sol62_pool_cap_reached"})
                     continue
                 sol_fallbacks.append({"worker": wid, "decision": elig["decision"], "failureClass": elig["failureClass"], **{k: v for k, v in fb_res.items() if k not in ("handoff", "workerResult")}})
-                if fb_res.get("stage") in ("PASS", "FAIL"):
+                if fb_res.get("stage") in ("PASS", "FAIL", "SOL_DELIVERY_HOLD"):
                     updated_workers[wid] = {"origRunId": cand["w"].get("run_id"), "worker": _apply_sol_fallback_to_worker(cand["w"], fb_res, elig["failureClass"])}
         elif fb_candidates:
             sol_fallbacks = [{"worker": c["worker"], "dryRun": True, "decision": c["eligibility"]["decision"], "failureClass": c["eligibility"]["failureClass"]} for c in fb_candidates]
@@ -1572,6 +1608,13 @@ def rebalance_fleet(
 
     if apply and updated_workers:
         _merge_respawns_to_manifest(manifest_path, manifest, updated_workers)
+
+    verify_ids = [it["run_id"] for it in report["items"] if it["action"] == "VERIFY_UNCONFIRMED_DONE"
+                  and it["run_id"] and it["run_id"] not in sol_verify_ids][:max_verify]
+    verify_res: dict[str, Any] = {"ok": True, "skipped": True, "run_ids": verify_ids}
+    if apply and verify_ids:
+        vfn = batch_verify_fn or (ds.batch_verify if ds is not None else None)
+        verify_res = vfn(verify_ids) if vfn else {"ok": False, "reason": "devin_sub_unavailable", "run_ids": verify_ids}
 
     out = {
         "ok": report["ok"],

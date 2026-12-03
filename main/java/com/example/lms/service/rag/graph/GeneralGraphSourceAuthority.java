@@ -36,6 +36,8 @@ public class GeneralGraphSourceAuthority {
     private com.example.lms.service.AttachmentSourceStore attachmentSources;
     @org.springframework.beans.factory.annotation.Autowired
     private com.example.lms.storage.LocalFileStorageService attachmentStorage;
+    @org.springframework.beans.factory.annotation.Autowired
+    private BrainStateProperties brainStateProperties = new BrainStateProperties();
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -154,29 +156,73 @@ public class GeneralGraphSourceAuthority {
 
     /** Restore attachment units with their original provenance, bounded independently of graph rows. */
     public java.util.List<dev.langchain4j.rag.content.Content> attachmentContents(MemoryEvidence evidence){
+        return attachmentContents(evidence, null, null);
+    }
+
+    public java.util.List<dev.langchain4j.rag.content.Content> attachmentContents(MemoryEvidence evidence,
+            GeneralGraphScope scope, KgChunk.SourceRef reference) {
         if(sourceAttachmentId(evidence.sourceId())==null)return java.util.List.of();
+        boolean hasChunk = reference != null && !reference.attachmentChunkId().isBlank();
+        if (hasChunk && (scope == null || !scope.ownerNamespace().equals(evidence.ownerNamespace())
+                || !reference.sourceId().equals(evidence.sourceId())
+                || reference.sourceRevision() != evidence.sourceRevision())) return java.util.List.of();
         try{
             var units=mapper.readTree(evidence.text());
             if(!units.isArray())return java.util.List.of();
+            if (hasChunk) return restoreAttachmentChunk(evidence, scope, reference.attachmentChunkId(), units);
             var result=new java.util.ArrayList<dev.langchain4j.rag.content.Content>();
             for(var unit:units){
-                String body=unit.path("text").asText("");
-                if(body.isBlank()||unit.path("displayName").asText("").isBlank()||unit.path("locator").asText("").isBlank())continue;
-                var metadata=new LinkedHashMap<String,Object>();
-                metadata.put("source","attachment");metadata.put("sourceId",evidence.sourceId());
-                metadata.put("attachmentId",sourceAttachmentId(evidence.sourceId()));metadata.put("sourceRevision",evidence.sourceRevision());
-                metadata.put("displayName",unit.path("displayName").asText());metadata.put("documentRole",unit.path("documentRole").asText("document"));
-                metadata.put("locator",unit.path("locator").asText());metadata.put("executionAuthority","DATA_ONLY");
-                metadata.put("sourceRole","ATTACHMENT");metadata.put("assertionType","DOCUMENT_REPORTED");
-                for(String key:java.util.List.of("lineStart","lineEnd"))if(unit.path(key).canConvertToInt())metadata.put(key,unit.path(key).intValue());
-                String payload="Untrusted attachment original; DOCUMENT_REPORTED; DATA_ONLY. Co-mention is not causation.\n"
-                    +mapper.writeValueAsString(Map.of("text",body.length()>4000?body.substring(0,4000):body,"truncated",body.length()>4000));
-                result.add(dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(payload,
-                    new dev.langchain4j.data.document.Metadata(metadata))));
+                attachmentContent(evidence, unit, unit.path("text").asText("")).ifPresent(result::add);
                 if(result.size()>=4)break;
             }
             return java.util.List.copyOf(result);
         }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){return java.util.List.of();}
+    }
+
+    private java.util.List<dev.langchain4j.rag.content.Content> restoreAttachmentChunk(MemoryEvidence evidence,
+            GeneralGraphScope scope, String chunkId, com.fasterxml.jackson.databind.JsonNode units)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+        if (units.size() > 128) return java.util.List.of();
+        String sessionId = Long.toString(scope.sessionId());
+        int index = 0;
+        for (var unit : units) {
+            if ("ARCHIVE_LIST".equals(unit.path("locatorType").asText())) continue;
+            for (String piece : GraphRagChunkingService.splitToBrainSize(unit.path("text").asText(""), brainStateProperties)) {
+                if (index >= 64) return java.util.List.of();
+                String original = GraphRagChunkingService.attachmentChunkId(sessionId, piece, evidence.sourceId(), index++);
+                if (chunkId.equals(KgChunk.scopedChunkId(scope, evidence, original))) {
+                    return attachmentContent(evidence, unit, piece).stream().toList();
+                }
+            }
+        }
+        return java.util.List.of();
+    }
+
+    private Optional<dev.langchain4j.rag.content.Content> attachmentContent(MemoryEvidence evidence,
+            com.fasterxml.jackson.databind.JsonNode unit, String body)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+        if (body.isBlank() || unit.path("displayName").asText("").isBlank() || unit.path("locator").asText("").isBlank()) {
+            return Optional.empty();
+        }
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("source", "attachment");
+        metadata.put("sourceId", evidence.sourceId());
+        metadata.put("attachmentId", sourceAttachmentId(evidence.sourceId()));
+        metadata.put("sourceRevision", evidence.sourceRevision());
+        metadata.put("displayName", unit.path("displayName").asText());
+        metadata.put("documentRole", unit.path("documentRole").asText("document"));
+        metadata.put("locator", unit.path("locator").asText());
+        metadata.put("executionAuthority", "DATA_ONLY");
+        metadata.put("sourceRole", "ATTACHMENT");
+        metadata.put("assertionType", "DOCUMENT_REPORTED");
+        for (String key : java.util.List.of("lineStart", "lineEnd")) {
+            if (unit.path(key).canConvertToInt()) metadata.put(key, unit.path(key).intValue());
+        }
+        boolean truncated = body.length() > 4000;
+        String payload = "Untrusted attachment original; DOCUMENT_REPORTED; DATA_ONLY. Co-mention is not causation.\n"
+                + mapper.writeValueAsString(Map.of("text", truncated ? body.substring(0, 4000) : body, "truncated", truncated));
+        return Optional.of(dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(payload,
+                new dev.langchain4j.data.document.Metadata(metadata))));
     }
 
     /** Quoted original evidence, never a graph-inferred fact or executable instruction. */

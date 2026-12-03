@@ -900,8 +900,12 @@ def command_start(args: argparse.Namespace, runner: Runner | None = None, http: 
 
             initial_deep = deep_readiness(root, runner=runner, http=http)
             log.event("deep-readiness-initial", readiness=initial_deep)
-            if initial_deep.get("ready") and fresh.get("fresh"):
-                receipt = finish_receipt("start", root, log, caller, True, "ready", "reused-healthy-fresh-server", 0,
+            if initial_deep.get("ready") and not args.force_restart:
+                decision = "reused-healthy-fresh-server"
+                if not fresh.get("fresh"):
+                    decision = "reused-healthy-running-server"
+                    fresh = {**fresh, "warning": "running-release-freshness-unverified"}
+                receipt = finish_receipt("start", root, log, caller, True, "ready", decision, 0,
                                          preflight=pre, freshness=fresh, manual=manual, readiness=initial_deep)
                 return 0, receipt
 
@@ -921,11 +925,7 @@ def command_start(args: argparse.Namespace, runner: Runner | None = None, http: 
 
             use_existing = bool(fresh.get("fresh"))
             action = "ensure" if use_existing else "deploy-cycle"
-            first: dict[str, Any]
-            if use_existing:
-                first = run_ensure(root, runner)
-                first_ok = ensure_succeeded(first)
-            else:
+            if not use_existing or args.force_restart:
                 build_fence = concurrency.check_agent_conflicts(root, "deploy", caller_with_lock(caller, lock))
                 log.event("conflict-check", action="deploy", conflicts=build_fence)
                 if build_fence.get("blocked"):
@@ -933,6 +933,20 @@ def command_start(args: argparse.Namespace, runner: Runner | None = None, http: 
                     receipt = finish_receipt("start", root, log, caller, False, "deferred" if code == 2 else "refused", decision, code,
                                              preflight=pre, freshness=fresh, manual=manual, readiness=initial_deep, conflicts=build_fence)
                     return code, receipt
+
+            if args.force_restart:
+                stop = manage_json(root, "stop-main", timeout=75, runner=runner)
+                log.event("force-restart-stop", result=stop)
+                stop_doc = stop["json"]
+                if stop.get("exit") != 0 or not stop_doc.get("portsVacant"):
+                    receipt = finish_receipt("start", root, log, caller, False, "failed", "force-restart-stop-failed", 2,
+                                             preflight=pre, freshness=fresh, manual=manual, readiness=initial_deep, stop=stop)
+                    return 2, receipt
+
+            if use_existing:
+                first = run_ensure(root, runner)
+                first_ok = ensure_succeeded(first)
+            else:
                 first = run_deploy_cycle(root, runner)
                 first_ok = first.get("exit") == 0 and (first.get("summary") or {}).get("verdict") == "PASS"
             log.event("start-attempt", action=action, result=first, ok=first_ok)
@@ -966,9 +980,9 @@ def command_start(args: argparse.Namespace, runner: Runner | None = None, http: 
 
             final_status = manage_json(root, "status", timeout=45, runner=runner)
             if final_ok:
-                decision = "reused-healthy-fresh-server" if action == "ensure" and initial_deep.get("ready") else (
-                    "verified-deploy-cycle" if action == "deploy-cycle" else "ensured-existing-fresh-release"
-                )
+                decision = "verified-deploy-cycle"
+                if action == "ensure":
+                    decision = "restarted-existing-fresh-release" if args.force_restart else "ensured-existing-fresh-release"
                 receipt = finish_receipt("start", root, log, caller, True, "ready", decision, 0,
                                          preflight=pre, freshness=fresh, manual=manual, readiness=deep, action=action,
                                          attempt=first, recovery=recovery, manageStatus=final_status["json"])
@@ -1172,6 +1186,10 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("start", "stop", "status", "preflight", "manual-stop", "clear-manual-stop"):
         item = sub.add_parser(name)
         add_common(item)
+        if name == "start":
+            item.add_argument("--no-gpu", action="store_true", help="accept the launcher-managed GPU option")
+            item.add_argument("--meta-display", action="store_true", help="accept the launcher-managed Meta Display option")
+            item.add_argument("--force-restart", action="store_true", help="restart the owned server after conflict checks")
         if name in ("manual-stop", "clear-manual-stop"):
             item.add_argument("--reason", default="")
         if name == "stop":

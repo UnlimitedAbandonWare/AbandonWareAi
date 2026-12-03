@@ -307,6 +307,42 @@ class SkillRoutingCasesTest(unittest.TestCase):
         self.assertEqual(result["primary"], "demo1-devin-directive-loop")
         self.assertNotEqual(result.get("status"), "error")
 
+    def test_skill_alias_does_not_bypass_family_veto_or_repeat_roles(self):
+        index = {
+            "intents": [{"intent": "fixture", "match": ["fixture"],
+                         "primary_skill": "alias", "optional_skill": "canonical"}],
+            "families": {"gated": {"skills": ["canonical"], "unlock": ["approved"]}},
+            "default_forbid_families": ["gated"],
+            "auto_promote": {"tier1_tactical": {"signals": ["tactical"]}, "invariant_guards": ["guard-alias"]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, target in (("alias", "canonical"), ("canonical", None), ("guard-alias", "canonical")):
+                path = root / router.SKILLS_DIR / name / "SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"---\nredirect: {target}\n---\n" if target else "# Skill\n", encoding="utf-8")
+            blocked = router.resolve(index, "fixture", root)
+            self.assertIsNone(blocked["primary"])
+            self.assertEqual(blocked["vetoed"], ["canonical"])
+            allowed = router.resolve(index, "fixture approved tactical", root)
+            self.assertEqual(allowed["primary"], "canonical")
+            self.assertIsNone(allowed["optional"])
+            self.assertEqual(allowed["guards"], [])
+
+    def test_skill_alias_cycle_has_no_runnable_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, target in (("first", "second"), ("second", "first")):
+                path = root / router.SKILLS_DIR / name / "SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"---\nredirect: {target}\n---\n", encoding="utf-8")
+            result = router.resolve({"fallback": {"primary_skill": "first"}}, "fixture", root)
+        self.assertEqual(result["reason"], "route-alias-cycle")
+        self.assertEqual(result["status"], "error")
+        self.assertIsNone(result["primary"])
+        self.assertIsNone(result["optional"])
+        self.assertFalse(result["guards"])
+
     def test_skill_descriptions_and_bodies(self):
         for relative, contract in CASES["skill_contracts"].items():
             with self.subTest(skill=relative):

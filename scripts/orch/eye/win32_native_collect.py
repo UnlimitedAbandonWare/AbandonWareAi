@@ -14,7 +14,7 @@ import struct
 import time
 from typing import Any
 
-from scripts.orch.eye.schema import redact_text, utc_now_iso
+from scripts.orch.eye.schema import redact_sol_process_output, redact_text, utc_now_iso
 from scripts.orch.eye.win32_identity import (
     current_host_hash,
     filetime_ticks_to_epoch_ms,
@@ -214,6 +214,7 @@ def collect_win32_process_table(
                             rss_mb = round(float(pmc.WorkingSetSize) / (1024 * 1024), 2)
 
                         cmdline_str = ""
+                        sol_key = ""
                         exe_path = ""
                         demo1_owned = False
                         if base in detail_names or rss_mb >= 120.0:
@@ -226,11 +227,14 @@ def collect_win32_process_table(
                             raw_cmd = _query_cmdline_nt(ntdll, h_proc)
                             raw_low = raw_cmd.lower()
                             demo1_owned = any(tok in raw_low for tok in ("abandonware\\demo-1", "abandonware/demo-1", "g2-runtime", "lmsapplication", "src111_merge"))
+                            if base == "codex":
+                                sol_key, raw_cmd = redact_sol_process_output(raw_cmd)
                             cmdline_str = redact_text(raw_cmd, max_len=240)
 
                         rows[pid] = {
                             "pid": pid, "ppid": ppid, "name": name, "exe": exe_path,
                             "cmdline": cmdline_str, "demo1Owned": demo1_owned, "createTimeSec": ctime_sec,
+                            "solOutputKey": sol_key,
                             "createTimeMs": ctime_ms, "startTicks": s_ticks,
                             "uid": make_instance_uid(pid, s_ticks), "rssMb": rss_mb,
                             "cpuPct": 0.0, "ioBytes": 0, "accessDenied": False,

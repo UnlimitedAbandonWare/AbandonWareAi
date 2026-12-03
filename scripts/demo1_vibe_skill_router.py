@@ -603,14 +603,20 @@ def _follow_redirects(root, name, redirects, *, read_redirect=None):
     read_redirect = read_redirect or (lambda skill: _frontmatter_redirect(root, skill))
     seen = {name}
     current = name
-    while skill_name_valid(current):
+    for _ in range(4):
+        if not skill_name_valid(current):
+            return current
         target = read_redirect(current)
-        if not target or target in seen:
-            break
+        if not target:
+            return current
+        if target in seen:
+            raise ValueError("route-alias-cycle")
+        if not skill_name_valid(target):
+            raise ValueError("invalid-route-alias")
         redirects[current] = target
         seen.add(target)
         current = target
-    return current
+    raise ValueError("route-alias-depth")
 
 
 def skill_name_valid(name):
@@ -621,7 +627,16 @@ def _skill_exists(root, name):
     return skill_name_valid(name) and (Path(root) / SKILLS_DIR / name / "SKILL.md").is_file()
 
 
-def _finalize_skill_plan(root, result):
+def _family_veto_skills(families, forbidden):
+    hard, soft = set(), set()
+    for name in forbidden:
+        family = families.get(name) or {}
+        tier = soft if family.get("veto") == "soft" else hard
+        tier.update(family.get("skills") or [])
+    return hard, soft - hard
+
+
+def _finalize_skill_plan(root, result, families):
     redirects = {}
     missing = set()
 
@@ -633,12 +648,32 @@ def _finalize_skill_plan(root, result):
             missing.add(final)
         return final
 
-    for slot in ("primary", "optional"):
-        result[slot] = follow(result[slot])
-    if "guards" in result:
-        result["guards"] = list(dict.fromkeys(follow(guard) for guard in result["guards"]))
+    try:
+        for slot in ("primary", "optional"):
+            result[slot] = follow(result[slot])
+        if "guards" in result:
+            result["guards"] = list(dict.fromkeys(follow(guard) for guard in result["guards"]))
+    except ValueError as exc:
+        return {"schemaVersion": SCHEMA, "status": "error", "reason": str(exc),
+                "primary": None, "optional": None, "guards": []}
     if missing:
         return _missing_skill_error(root, result, missing)
+    hard, soft = _family_veto_skills(families, result.get("forbidden_skipped", []))
+    for slot in ("primary", "optional"):
+        skill = result[slot]
+        if skill in hard:
+            vetoed = result.setdefault("vetoed", [])
+            if skill not in vetoed:
+                vetoed.append(skill)
+            result[slot] = None
+        elif skill in soft:
+            relaxed = result.setdefault("veto_relaxed", [])
+            if skill not in relaxed:
+                relaxed.append(skill)
+    if "guards" in result:
+        result["guards"] = [guard for guard in result["guards"] if guard != result["primary"]]
+    if result["optional"] == result["primary"] or result["optional"] in result.get("guards", []):
+        result["optional"] = None
     if redirects or "redirects" in result:
         result["redirects"] = redirects
     return result
@@ -782,25 +817,13 @@ def resolve(index, user_text, root="."):
             guards = _invariant_guards(index)
             if guards:
                 result["guards"] = guards
-        return _finalize_skill_plan(root, result)
+        return _finalize_skill_plan(root, result, families)
 
     forbidden = (set(defaults) | set(best.get("forbid_families") or [])) - set(unlocked)
     # `veto: hard` (default) drops the family's skills; `veto: soft` keeps them
     # and only reports `veto_relaxed` — advisory/deliberation skills may stay
     # routed, destructive pipelines (macsrc-patchdrop) stay hard.
-    hard_fams = {
-        fam for fam in forbidden
-        if (families.get(fam) or {}).get("veto", "hard") != "soft"
-    }
-    soft_fams = forbidden - hard_fams
-
-    def _family_skills(fams):
-        return {
-            skill for fam in fams
-            for skill in ((families.get(fam) or {}).get("skills") or [])
-        }
-
-    hard_skills, soft_skills = _family_skills(hard_fams), _family_skills(soft_fams)
+    hard_skills, soft_skills = _family_veto_skills(families, forbidden)
     primary, optional = best.get("primary_skill"), best.get("optional_skill")
     vetoed, veto_relaxed = [], []
     if primary in hard_skills:
@@ -852,7 +875,7 @@ def resolve(index, user_text, root="."):
         guards = _invariant_guards(index)
         if guards:
             result["guards"] = guards
-    return _finalize_skill_plan(root, result)
+    return _finalize_skill_plan(root, result, families)
 
 
 def _list_intents(index):

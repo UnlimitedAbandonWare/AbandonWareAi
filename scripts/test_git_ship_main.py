@@ -15,7 +15,7 @@ import git_ship_concurrency as concurrency, git_ship_easy as easy, git_ship_env 
 import git_ship_main as ship_main, git_ship_main_merge as main_merge, git_ship_report as report  # noqa: E402
 
 EASY_BAT = SCRIPTS.parent / "Git-Ship-Easy.bat"
-EASY_BAT_BASELINE_SHA256 = "2e781754de71fda9b36b3254c61aab8485e2f625c7d410bdcd63f655a5d3fe51"
+EASY_BAT_BASELINE_SHA256 = "7141ffe396d0c6980cb307ab18386217eeb816fd73012ce4d12f105c89b3c199"
 MAIN_BAT = SCRIPTS.parent / "Git-Ship-Main.bat"
 SOURCE_BRANCH = "codex/owned-runtime-browser-restart"
 GIT = git_ship_env.resolve_git_exe(os.environ.get("AWX_GIT_EXE") or None)
@@ -417,7 +417,13 @@ class GitShipMainE2ETest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
     def test_easy_and_main_batch_launchers_and_plan_only_zero_mutation(self):
         self.assertTrue(EASY_BAT.is_file() and MAIN_BAT.is_file())
-        self.assertEqual(EASY_BAT_BASELINE_SHA256, hashlib.sha256(EASY_BAT.read_bytes()).hexdigest())
+
+        def bat_hashes():
+            return (hashlib.sha256(EASY_BAT.read_bytes()).hexdigest(),
+                    hashlib.sha256(MAIN_BAT.read_bytes()).hexdigest())
+
+        easy_hash_before, main_hash_before = bat_hashes()
+        self.assertEqual(EASY_BAT_BASELINE_SHA256, easy_hash_before)
         self.git(self.repo, "fetch", "--no-tags", "origin", "refs/heads/main")
         env = {**os.environ, "AWX_SHIP_ALLOW_LOCAL_REMOTE": "1", "AWX_RAG_NO_PAUSE": "1"}
         git_files_before = {p.relative_to(self.repo) for p in (self.repo / ".git").rglob("*") if p.is_file()}
@@ -430,9 +436,11 @@ class GitShipMainE2ETest(unittest.TestCase):
         proc_easy = run_cmd([str(EASY_BAT), "--one-click", "--plan-only", "--root", str(self.repo)])
         self.assertEqual((0, self.main_initial), (proc_easy.returncode, self.remote_sha("main")), proc_easy.stdout)
         self.assertIn(SOURCE_BRANCH, proc_easy.stdout)
+        self.assertEqual((easy_hash_before, main_hash_before), bat_hashes())
 
         proc_plan = run_cmd([str(MAIN_BAT), "--plan-only", "--root", str(self.repo)])
         self.assertEqual(0, proc_plan.returncode, proc_plan.stdout + proc_plan.stderr)
+        self.assertEqual((easy_hash_before, main_hash_before), bat_hashes())
         self.assertEqual(index_before, (self.repo / ".git/index").read_bytes())
         self.assertEqual(git_files_before, {p.relative_to(self.repo) for p in (self.repo / ".git").rglob("*") if p.is_file()})
         self.assertFalse((self.repo / "var").exists())

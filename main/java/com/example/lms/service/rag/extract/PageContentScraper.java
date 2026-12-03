@@ -73,9 +73,13 @@ public class PageContentScraper {
     }
 
     public record EvidencePage(String text, boolean stopAfterAccessFailure,
-            Optional<List<String>> referencePassages) {
+            Optional<List<String>> referencePassages, String documentTitle) {
         public EvidencePage(String text, boolean stopAfterAccessFailure) {
             this(text, stopAfterAccessFailure, Optional.empty());
+        }
+
+        public EvidencePage(String text, boolean stopAfterAccessFailure, Optional<List<String>> referencePassages) {
+            this(text, stopAfterAccessFailure, referencePassages, null);
         }
     }
 
@@ -242,6 +246,7 @@ public class PageContentScraper {
 
     private EvidencePage fetchPage(String url, int perPageMs, boolean bindDocument, int maxDocumentBytes,
                                    String referenceQuestion, String referenceSubject) {
+        if (Boolean.TRUE.equals(TraceStore.get(accessFailureKey(url)))) return new EvidencePage(null, true);
         int timeoutMs = Math.max(1000, perPageMs);
         // One cumulative deadline covers the whole redirect chain; when a
         // request-scoped TimeBudget exists it caps it further. Each hop gets
@@ -257,6 +262,9 @@ public class PageContentScraper {
             URI admittedDocument = current;
             Document doc;
             while (true) {
+                if (Boolean.TRUE.equals(TraceStore.get(accessFailureKey(current.toASCIIString())))) {
+                    return new EvidencePage(null, true);
+                }
                 if (bindDocument && !sameEvidenceDocument(admittedDocument, current)) {
                     throw new OutboundPolicyException("evidence_document_mismatch");
                 }
@@ -324,7 +332,7 @@ public class PageContentScraper {
                     ? ReferencePassageSelector.select(doc, referenceQuestion, referenceSubject)
                     : Optional.<List<String>>empty();
             traceFetchSuccess(redirectCount);
-            return new EvidencePage(text == null ? null : text.strip(), false, passages);
+            return new EvidencePage(text == null ? null : text.strip(), false, passages, doc.title());
         } catch (BudgetExhaustedException e) {
             com.example.lms.search.DeadlineProbe.skip("page.fetch", e.reason());
             traceBudgetExhausted(url, timeoutMs, e.reason(), wireAttemptObserved, redirectCount);
@@ -334,10 +342,28 @@ public class PageContentScraper {
             return new EvidencePage(null, false);
         } catch (Exception e) {
             traceFetchFailure(url, timeoutMs, e, wireAttemptObserved, redirectCount);
-            boolean accessFailure = e instanceof org.jsoup.HttpStatusException status
-                    && isAccessFailure(status.getStatusCode());
-            return new EvidencePage(null, accessFailure);
+            if (e instanceof org.jsoup.HttpStatusException status && isAccessFailure(status.getStatusCode())) {
+                TraceStore.putInternal(accessFailureKey(url), true);
+                TraceStore.putInternal(accessFailureKey(status.getUrl()), true);
+                return new EvidencePage(null, true);
+            }
+            return new EvidencePage(null, false);
         }
+    }
+
+    private static String accessFailureKey(String url) {
+        String identity = url;
+        try {
+            URI uri = URI.create(url);
+            if (sameEvidenceDocument(uri, uri)) {
+                identity = "https://" + uri.getHost().toLowerCase(java.util.Locale.ROOT)
+                        + uri.getRawPath().replaceFirst("/$", "")
+                        + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
+            }
+        } catch (IllegalArgumentException | NullPointerException ignored) {
+            // Invalid URLs still reach the normal outbound validation.
+        }
+        return "web.pageScraper.accessStop." + SafeRedactor.hash12(identity);
     }
 
     private static boolean isAccessFailure(int status) {

@@ -36,6 +36,56 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
+    void admitsOneDistinctCurrentResearchQueryWhenPrefetchHasNoLocator() {
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(
+                com.example.lms.domain.enums.ExecutionMode.AUTO);
+        String question = "What are the latest workspace features?";
+        String retry = "workspace features official release notes";
+        assertTrue(budget.tryQuery(question));
+        assertFalse(budget.tryQuery(retry));
+        assertTrue(ChatApiController.admitPublicPrefetchResearch(question, question, retry));
+        assertTrue(com.example.lms.service.rag.SelfAskSearchBudget.tryReserveHttp(TraceStore.context(), retry));
+        assertEquals(2, TraceStore.get("executionMode.queryCount"));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, retry));
+    }
+
+    @Test
+    void admitsThePreparedPublicQueryWhenLocatedPrefetchBelongsToTheUnrefinedQuery() {
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(
+                com.example.lms.domain.enums.ExecutionMode.AUTO);
+        String question = "What are the latest features in the Orion editor?";
+        String prepared = "Orion editor recent production features and official release notes";
+        assertTrue(budget.tryQuery(question));
+        assertFalse(ChatApiController.prefetchQueryIdentityMatches(question, prepared));
+        assertFalse(com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(prepared, prepared));
+        assertTrue(ChatApiController.admitPublicPrefetchResearch(question, question, prepared));
+        assertTrue(com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(prepared, prepared));
+        assertEquals(2, TraceStore.get("executionMode.queryCount"));
+    }
+
+    @Test
+    void preservesRestrictedOrMatchingResearch() {
+        String question = "What are the latest workspace features?";
+        String retry = "workspace features official release notes";
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(
+                com.example.lms.domain.enums.ExecutionMode.AUTO);
+        assertTrue(budget.tryQuery(question));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, question));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question + " site:example.org", question, retry));
+        assertEquals(1, TraceStore.get("executionMode.queryCount"));
+        com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(com.example.lms.domain.enums.ExecutionMode.STRIKE);
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, retry));
+    }
+
+    @Test
+    void capsMaterialResearchFromTheOriginalStreamClock() {
+        assertEquals(120_000L, ChatApiController.publicResearchBudgetMillis(94_999L, false));
+        assertEquals(0L, ChatApiController.publicResearchBudgetMillis(95_000L, false));
+        assertEquals(180_000L, ChatApiController.publicResearchBudgetMillis(95_000L, true));
+        assertEquals(0L, ChatApiController.publicResearchBudgetMillis(155_000L, true));
+    }
+
+    @Test
     void oauthSearchAdmissionAllowsAnActorWithoutExplicitOwnerRegistration() {
         String ownerHash = "a".repeat(64);
         var registration = spy(new ChatGptOAuthRegistration(true, null, null, 0, Clock.systemUTC(), timeout -> false));

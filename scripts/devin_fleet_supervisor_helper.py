@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import central_exec_coordinator as coord
 from devin_free_model_policy import DEFAULT_MANAGED_MODEL, managed_model_settings
 
 
@@ -385,11 +388,54 @@ def resolve_progress_status(doc: dict[str, Any], jobs_ready: bool, stages: set[s
     return "HOLD"
 
 
-def project_progress_manifest_digest(manifest_path: Path, supervisor_path: Path | None = None) -> dict[str, Any]:
+def _progress_decision(path, doc, jobs, counts, supervisor, status, previous):
+    if previous and not re.fullmatch(r"[0-9a-f]{24}", previous):
+        return {"ok": False, "reason": "invalid-decision-cursor"}
+    supervisor_running = (supervisor.get("manifest") == str(path.resolve())
+                          and supervisor.get("status") == "RUNNING"
+                          and supervisor.get("pidAlive") is True and supervisor.get("stale") is False
+                          and type(supervisor.get("ageSec")) is int and supervisor["ageSec"] >= 0)
+    review = doc.get("solReview") or {}
+    finalization = doc.get("finalization") or {}
+    gaps = doc.get("reviewReceiptGaps") or []
+    attention = {name: j["stage"] for name, j in jobs.items() if isinstance(j, dict)
+                 and (str(j.get("stage") or "").endswith("_HOLD") or j.get("stage") in {"FAIL", "RELEASE_PENDING"})}
+    if status == "READY_FOR_REVIEW":
+        accepted = (finalization.get("ok") is True and finalization.get("status") == "FINALIZED"
+                    and review.get("stage") == "PASS")
+        action = "REVIEW_FINAL_ACCEPTANCE" if accepted else "SOL_ACCEPTANCE_REQUIRED"
+    elif "SOL_DELIVERY_HOLD" in attention.values():
+        action = "RECONCILE_DELIVERY"
+    elif status == "HOLD":
+        action = "REVIEW_BLOCKER"
+    else:
+        action = "WAIT_FOR_DECISION" if supervisor_running else "RECONCILE_SUPERVISOR"
+    payload = {"status": status, "nextAction": action, "supervisorRunning": supervisor_running,
+               "counts": {k: counts[k] for k in ("registered", "pending", "dispatching", "running", "accepted", "terminal")},
+               "reviewReceiptGaps": len(gaps), "attention": attention}
+    evidence = {name: [j.get(k) for k in ("resultSha256", "failureClass", "blockerReason", "dependencyHolds")]
+                for name, j in jobs.items() if isinstance(j, dict)}
+    identity = [str(path.resolve()), doc.get("planSha256"), doc.get("executionOwner"),
+                state_signature(jobs, status), payload, evidence, gaps, review.get("stage"),
+                review.get("run_id"), finalization.get("status"), supervisor.get("ownerGeneration")]
+    cursor = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+    if previous == cursor:
+        return {"ok": True, "changed": False, "cursor": cursor}
+    interval = supervisor.get("intervalSec")
+    if action == "WAIT_FOR_DECISION" and type(interval) is int and interval > 0:
+        payload["pollAfterSec"] = interval
+    return {"ok": True, "changed": True, "cursor": cursor, **payload}
+
+
+def project_progress_manifest_digest(manifest_path: Path, supervisor_path: Path | None = None,
+                                     *, decision_since: str | None = None,
+                                     document: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return canonical digest for a devin-fleet-progress/v1 manifest."""
-    if not manifest_path.exists():
-        return {"ok": False, "reason": "manifest_not_found", "manifest": str(manifest_path)}
-    doc = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    doc = document
+    if doc is None:
+        if not manifest_path.exists():
+            return {"ok": False, "reason": "manifest_not_found", "manifest": str(manifest_path)}
+        doc = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
     counts = summarize_progress_jobs(jobs)
     sup_file = supervisor_path or find_supervisor_state_file(manifest_path)
@@ -399,6 +445,10 @@ def project_progress_manifest_digest(manifest_path: Path, supervisor_path: Path 
                   and counts.get("satisfied", counts["accepted"]) == counts["total"]
                   and counts.get("unrepairedFailures", counts["failedVerdict"]) == 0)
     status = resolve_progress_status(doc, ready_done, stages)
+    if decision_since is not None:
+        if doc.get("schema") != "devin-fleet-progress/v1" or doc.get("executionOwner") != "codex":
+            return {"ok": False, "reason": "decision-requires-codex-progress-manifest"}
+        return _progress_decision(manifest_path, doc, jobs, counts, sup, status, decision_since)
     rows = []
     for name in sorted(jobs):
         j = jobs[name] if isinstance(jobs[name], dict) else {}
@@ -638,11 +688,14 @@ def finalize_progress_manifest(
     m_path = Path(manifest_path).resolve()
     if not m_path.is_file():
         return 1, {"ok": False, "reason": "manifest_not_found"}
+    try:
+        snapshot = m_path.read_bytes()
+    except (FileNotFoundError, IsADirectoryError):
+        return 1, {"ok": False, "reason": "manifest_not_found"}
     root = repo_root or Path(__file__).resolve().parents[1]
-    digest = project_progress_manifest_digest(m_path)
-    doc = json.loads(m_path.read_text(encoding="utf-8-sig"))
+    doc = json.loads(snapshot.decode("utf-8-sig"))
     jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
-    counts = digest["counts"]
+    counts = summarize_progress_jobs(jobs)
     rec_active = doc.get("recoveryStatus", "active") == "active"
     all_terminal = counts["total"] > 0 and counts["terminal"] == counts["total"]
     all_accepted = (counts["total"] > 0 and counts["accepted"] > 0
@@ -658,6 +711,7 @@ def finalize_progress_manifest(
     edit_workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("access") == "edit"]
     still_open = [w["worker"] for w in edit_workers if not w.get("released")]
     verify = {"status": "skipped", "reason": "not_requested" if not verify_chat else ("open_edits" if still_open else "incomplete")}
+    verify_tickets = False
     ticket_ids = [w["verifyTicketId"] for w in edit_workers if w.get("verifyTicketId")]
     if verify_chat and rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and not dry_run and orch_mod is not None:
         from vibe_chat_autorefresh import packaged_path
@@ -667,7 +721,7 @@ def finalize_progress_manifest(
         if missing:
             verify.update(reason="runtime-ticket-evidence-unavailable", workers=missing)
         elif ticket_ids:
-            verify = orch_mod.run_verify_cycle(target=verify_target, store=doc.get("store"), ticket_ids=ticket_ids)
+            verify_tickets = True
         elif any(w.get("verifyEnqueueStatus") in {"no_runtime_changes", "ignored"} for w in edit_workers):
             verify.update(reason="no_runtime_changes")
         else:
@@ -677,18 +731,33 @@ def finalize_progress_manifest(
         import devin_fleet_parallel_ext as pext
         workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("run_id")]
         roll = pext.evidence_rollup(workers, devin_sub=devin_sub, repo_root=str(root), out_dir=packet_out or None)
-    verify_ok = not verify_chat or verify.get("reason") == "no_runtime_changes" or _verify_chat_ok(verify, ticket_ids)
-    ok = bool(rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and verify_ok)
-    fin_rec = {"status": "FINALIZED" if ok else "INCOMPLETE", "verifiedAtUtc": utc_now_iso(), "ok": ok, "verifyChat": verify}
-    if not dry_run:
-        doc["finalization"] = fin_rec
-        _atomic_write_json(m_path, doc)
-        if all_terminal:
+    with ExitStack() as locked:
+        if not dry_run:
+            store = coord.Store(m_path.with_name(m_path.name + ".lock"))
             try:
-                from scripts.orch.dyn import bridges as _dyn_bridges
-                _dyn_bridges.record_progress_outcomes_to_store(doc, repo_root=root)
-            except Exception:
-                pass
+                locked.enter_context(store.mutex(blocking=False))
+                if not m_path.is_file() or m_path.read_bytes() != snapshot:
+                    return 1, {"ok": False, "reason": "manifest-changed", "verifyChat": verify}
+            except (FileNotFoundError, IsADirectoryError):
+                return 1, {"ok": False, "reason": "manifest-changed", "verifyChat": verify}
+            except coord.CoordError as exc:
+                if str(exc) != "state-lock-busy":
+                    raise
+                return 1, {"ok": False, "reason": "manifest-finalize-busy", "verifyChat": verify}
+        if verify_tickets:
+            verify = orch_mod.run_verify_cycle(target=verify_target, store=doc.get("store"), ticket_ids=ticket_ids)
+        verify_ok = not verify_chat or verify.get("reason") == "no_runtime_changes" or _verify_chat_ok(verify, ticket_ids)
+        ok = bool(rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and verify_ok)
+        if not dry_run:
+            doc["finalization"] = {"status": "FINALIZED" if ok else "INCOMPLETE", "verifiedAtUtc": utc_now_iso(),
+                                   "ok": ok, "verifyChat": verify}
+            _atomic_write_json(m_path, doc)
+    if not dry_run and all_terminal:
+        try:
+            from scripts.orch.dyn import bridges as _dyn_bridges
+            _dyn_bridges.record_progress_outcomes_to_store(doc, repo_root=root)
+        except Exception:
+            pass
     out = {
         "ok": ok,
         "schema": doc.get("schema"),

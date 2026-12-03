@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any
 
-from scripts.orch.eye.schema import CANONICAL_STATES, LEGACY_TO_CANONICAL, redact_text, utc_now_iso
+from scripts.orch.eye.schema import CANONICAL_STATES, LEGACY_TO_CANONICAL, redact_text, sol_output_key, utc_now_iso
 from scripts.orch.eye.win32_identity import verify_process_identity
 
 _RATE_LIMIT_RE = re.compile(
@@ -252,9 +252,7 @@ def _collect_recent_sol_sessions(repo_root: Path, raw_processes: dict[int, dict[
     sol_root = repo_root / "data" / "agent-handoff" / "agy-codex"
     if not sol_root.is_dir():
         return []
-    live_codex_cmds = " ".join(
-        str(p.get("cmdline") or "") for p in raw_processes.values() if "codex" in str(p.get("name") or "").lower()
-    )
+    live_output_keys = {p["solOutputKey"] for p in raw_processes.values() if p.get("solOutputKey")}
     out: list[dict[str, Any]] = []
     now_ts = datetime.now(timezone.utc).timestamp()
     for sdir in sorted((d for d in sol_root.iterdir() if d.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
@@ -276,8 +274,12 @@ def _collect_recent_sol_sessions(repo_root: Path, raw_processes: dict[int, dict[
                         m2 = re.search(r'"model"\s*:\s*"([^"]+)"', line)
                         if m2:
                             obs_model = m2.group(1)
-            is_live = sdir.name in live_codex_cmds or (not last_msg.is_file() and age_s < 300)
-            c_state = "RUNNING" if is_live else ("RETURNED" if last_msg.is_file() else "UNKNOWN")
+            if sol_output_key(last_msg) in live_output_keys:
+                c_state = "RUNNING"
+            elif last_msg.is_file() and last_msg.stat().st_size > 0:
+                c_state = "RETURNED"
+            else:
+                c_state = "DELIVERY_UNKNOWN"
             out.append({
                 "sessionId": sdir.name,
                 "threadId": tid,

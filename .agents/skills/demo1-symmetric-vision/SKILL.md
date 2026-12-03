@@ -33,6 +33,8 @@ Inspect peer state symmetrically via `python -B scripts/shared_vision_hub.py com
 10. Independent verification (`VERIFIED` by `verifier != owner` -> `ACCEPTED`) & `openIssues`
 11. Last updated timestamp (`updatedAtUtc`)
 
+Use the [UAW Desktop command map](../../../UAW.txt) to choose an intervention. For a recent SOL session, require session-bound live process evidence before recording execution. Reconcile a Devin late-publication hold by its original registration ID before assigning an independent verifier or another executor. Keep a returned result and its independent acceptance as separate evidence.
+
 - **Facts only, never blind trust**: Peer conclusions carry `peerConclusionAdvisoryOnly: true`. On disagreement or context pollution, isolate via `scripts/orch/dyn/continuity_handoff.py::isolate_polluted_attempt(...)` (preserving `taskId`, acceptance contract, `deps`, and verified file SHA-256 hashes only), verify directly against live source/tests, or assign SOL 6.2 Session #2 (`sol-verifier`).
 
 ## 4. Storage, 13 Signals, Worktrees & Alternate Routing

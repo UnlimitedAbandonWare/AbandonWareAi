@@ -161,12 +161,16 @@ class OneClickE2E(unittest.TestCase):
         self.assertEqual(["scripts/ignored.py"], receipt["ignoredCoreLeaks"])
         self.assertEqual((3, True, True, "direct-fast-forward", 1), tuple(receipt[k] for k in
                          ("shipped", "pushed", "verified", "pushMode", "pushAttempts")))
+        self.assertEqual(("verified-remote", "verified-remote"), tuple(receipt[k] for k in
+                         ("outcome", "publicationStatus")))
         self.assertNotIn(str(self.base), json.dumps(receipt))
         self.run_ship()
         self.assertEqual(self.head(), sha)
         receipt = self.receipt()
         self.assertEqual(("noop", "noop", 0, False, True, None), tuple(receipt[k] for k in
                          ("status", "pushMode", "shipped", "pushed", "verified", "commitSha")))
+        self.assertEqual(("noop", "verified-remote"), tuple(receipt[k] for k in
+                         ("outcome", "publicationStatus")))
 
     def test_scope_holds_foreign_staging_claims_crlf_and_bulk_deletions(self):
         bulk = [f"main/java/bulk/File{i}.java" for i in range(16)]
@@ -193,6 +197,8 @@ class OneClickE2E(unittest.TestCase):
         self.assertEqual("scripts/foreign.py", self.git(self.repo, "diff", "--cached", "--name-only"))
         self.assertEqual("docs/stable.md", self.git(self.repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"))
         receipt = self.receipt()
+        self.assertEqual(("partial-ship", "verified-remote", True), tuple(receipt[k] for k in
+                         ("outcome", "publicationStatus", "partialShip")))
         self.assertEqual(set(bulk + [coord_path, lease_path, "scripts/eol.py", "scripts/foreign.py"]),
                          set(receipt["remainingChanges"]))
         for path, reason in ((coord_path, "coordinator-claim"), (lease_path, "foreign-lease"),
@@ -203,6 +209,18 @@ class OneClickE2E(unittest.TestCase):
         exclusions.pop(claim_path)
         self.assertEqual(dict.fromkeys(bulk, "quarantined:bulk-delete-wave"), exclusions)
         self.assertTrue(all(not (self.repo / path).exists() for path in bulk))
+
+    def test_blocked_only_outcome_when_every_candidate_is_deferred(self):
+        self.write("scripts/foreign.py", "x = 5\n")
+        self.git(self.repo, "add", "scripts/foreign.py")
+        self.run_ship()
+        receipt = self.receipt()
+        self.assertEqual(("blocked-only", "verified-remote", "noop", 0), tuple(receipt[k] for k in
+                         ("outcome", "publicationStatus", "status", "shipped")))
+        self.assertEqual((None, False, True), tuple(receipt[k] for k in
+                         ("commitSha", "pushed", "verified")))
+        self.assertEqual(["staged-or-unmerged"], receipt["holds"]["scripts/foreign.py"])
+        self.assertEqual(["scripts/foreign.py"], receipt["remainingChanges"])
 
     def test_toctou_drift_defers_only_changed_path(self):
         drift, stable = "scripts/drift.py", "scripts/stable.py"
@@ -279,6 +297,8 @@ class OneClickE2E(unittest.TestCase):
             self.assertEqual("clean-projection", receipt["pushMode"])
             self.assertTrue(receipt["localHeadPreserved"])
             self.assertEqual("commit-chain-1to1", receipt["projection"].get("projectionMode"))
+            self.assertEqual(("verified-remote", "verified-remote"), tuple(receipt[k] for k in
+                             ("outcome", "publicationStatus")))
             local, published = self.head(), self.remote_head()
             self.assertNotEqual(local, published)
             self.assertEqual(local, receipt["localSha"])
@@ -286,7 +306,11 @@ class OneClickE2E(unittest.TestCase):
             self.assertEqual(remote_base, self.git(self.remote, "rev-parse", f"{published}^"))
             self.check_published_tree(local, published)
             self.run_ship()
-            self.assertEqual((local, published, "noop"), (self.head(), self.remote_head(), self.receipt()["status"]))
+            noop_receipt = self.receipt()
+            self.assertEqual((local, published, "noop"), (self.head(), self.remote_head(), noop_receipt["status"]))
+            self.assertEqual(("already-published-candidate", "verified-remote"), tuple(noop_receipt[k] for k in
+                             ("outcome", "publicationStatus")))
+            self.assertNotEqual(noop_receipt["localSha"], noop_receipt["remoteSha"])
 
     def test_auth_preflight_stops_once_and_redacts_401_403_429(self):
         self.git(self.repo, "remote", "set-url", "origin", "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git")
@@ -342,6 +366,8 @@ class OneClickE2E(unittest.TestCase):
         receipt = self.receipt()
         self.assertEqual(("push", "conflict", 0, True), tuple(receipt[k] for k in
                          ("failedStep", "status", "pushAttempts", "localHeadPreserved")))
+        self.assertEqual(("local-commit-only", "local-commit-only", False, False), tuple(receipt[k] for k in
+                         ("outcome", "publicationStatus", "pushed", "verified")))
         self.assertEqual(self.head(), receipt["commitSha"])
         self.assertEqual(remote, self.remote_head())
         self.assertEqual(b"local work\n", local_path.read_bytes())
@@ -609,7 +635,21 @@ class OneClickE2E(unittest.TestCase):
         receipt = self.receipt()
         self.assertEqual(("verify", True, False, self.head(), self.head()), tuple(receipt[k] for k in
                          ("failedStep", "pushed", "verified", "commitSha", "remoteSha")))
+        self.assertEqual(("unverified-remote", "unverified-remote"), tuple(receipt[k] for k in
+                         ("outcome", "publicationStatus")))
         self.assertTrue(receipt["branchUrl"].endswith(f"/tree/{BRANCH}"))
+
+    def test_receipt_write_failure_reports_outcome_after_verified_push(self):
+        self.write("docs/receipt-write.md", "receipt write failure fixture\n")
+        with mock.patch.object(report, "write_ship_receipt",
+                               side_effect=OSError("fixture receipt write failure")) as write:
+            rendered = self.run_ship(easy.git_ship.EXIT_ERROR)
+        write.assert_called_once()
+        self.assertIn("보고서 저장 실패 - 반영 상태: verified-remote", rendered)
+        self.assertIn("[결과] receipt-write-failed · 게시: verified-remote", rendered)
+        self.assertNotEqual(self.before, self.head())
+        self.check_published_tree(self.head(), self.head())
+        self.assertFalse((self.repo / report.LAST_SHIP_JSON).exists())
 
     @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
     def test_real_batch_explicit_plan_only(self):

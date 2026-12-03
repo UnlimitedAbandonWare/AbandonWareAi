@@ -61,6 +61,16 @@ public class SearchDecisionService {
     private static final Pattern KOREAN_SEARCH_PROHIBITION = Pattern.compile(
             "(?:^|\\s)검색(?:해서|하여)[^.!?\\n]*하지\\s*(?:마|말)");
 
+    private static final Pattern SESSION_WEB_COMMAND = Pattern.compile(
+            "(?:^|[;.!?。！？]\\s*|,\\s*and\\s+)(?:(?:then|now|please|(?:can|could|would) you)\\s+)*"
+                    + "(?:search the web|browse the web|look up online|find online)\\b"
+                    + "|(?:^|[;.!?。！？]\\s*)(?:(?:그럼|그러면|그리고)\\s+)?(?:웹(?:에서|으로)?\\s*)?"
+                    + "검색(?:해서|해\\s*(?:줘|주세요)|하여)(?=\\s|[.!?。！？]|$)");
+    private static final Pattern SESSION_WEB_PROHIBITION = Pattern.compile(
+            "\\b(?:do not|don['’]t|without|never)\\s+(?:\\p{L}+\\s+){0,2}"
+                    + "(?:search(?:ing)?|brows(?:e|ing)|look(?:ing)? up)\\b"
+                    + "|(?:검색|찾기)(?:은|을)?\\s*(?:하지\\s*(?:마|말)|없이)");
+
     private static final Pattern ENGLISH_UPDATE_RELEASE_NEWS_INTENT = Pattern.compile(
             "(?<![\\p{L}\\p{N}\\p{M}\\p{Pc}])"
                     + "(?:recent|update|release|news)"
@@ -271,8 +281,11 @@ public class SearchDecisionService {
                         || (admitBareEntity && isBareEnglishEntity(query))
                         || (!selfContained && !stableConcept && hasExternalTechnicalDocIntent(query, q));
                 boolean publicEvidence = PUBLIC_EVIDENCE_INTENT.matcher(q).find();
+                boolean explicitLookup = sessionContext
+                        ? hasSessionWebCommand(query)
+                        : hasExplicitWebLookupIntent(q);
                 var selection = DynamicRagRoutePolicy.select(intent, freshness, definition,
-                        hasExplicitWebLookupIntent(q), hasFactVerificationIntent(q) || publicEvidence,
+                        explicitLookup, hasFactVerificationIntent(q) || publicEvidence,
                         namedSubject, hasLocalOrRecommendationIntent(q), sessionContext,
                         inferSearchFromGeneralQuestion);
                 boolean shouldSearch = selection.route() != DynamicRagRoute.DIRECT_ANSWER;
@@ -347,6 +360,16 @@ public class SearchDecisionService {
         return koreanWebLookup || koreanSearchCommand || containsAny(q,
                 "search the web", "browse the web", "look up online", "lookup online",
                 "find online", "web lookup");
+    }
+
+    private static boolean hasSessionWebCommand(String query) {
+        var normalized = com.example.lms.nlp.KoreanQueryNormalizer.normalize(query);
+        String command = normalized.normalized();
+        for (String span : normalized.protectedSpans().values()) {
+            if ("\"'“‘「『`~".indexOf(span.charAt(0)) >= 0) command = command.replace(span, " ");
+        }
+        command = command.strip().toLowerCase(Locale.ROOT);
+        return SESSION_WEB_COMMAND.matcher(command).find() && !SESSION_WEB_PROHIBITION.matcher(command).find();
     }
 
     private static boolean hasFactVerificationIntent(String query) {

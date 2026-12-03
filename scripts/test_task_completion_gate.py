@@ -182,6 +182,25 @@ class CompletionGateTest(unittest.TestCase):
         self.assertEqual(gate.hook(self.root, "codex", continuation), {})
         self.assertEqual(gate.inspect(self.root, "codex", self.event)["status"], "CONTINUE")
 
+    def test_blocked_item_with_remaining_fallback_can_recover(self):
+        source = self.root / "scripts/example.py"
+        source.parent.mkdir()
+        source.write_text("local_fallback = True\n", encoding="utf-8")
+        blocked = {"id": "source", "status": "BLOCKED", "evidence": "provider unavailable",
+                   "resumeWhen": "provider recovers", "fallbacksExhausted": False,
+                   "nextProbe": {"kind": "source-check", "path": "scripts/example.py",
+                                 "sha256": doctor.file_digest(source), "selector": "local_fallback"}}
+        self.update(remaining=[blocked])
+        self.assertEqual(gate.hook(self.root, "codex", self.event)["decision"], "block")
+        active = dict(self.event, stop_hook_active=True)
+        self.assertIn("different approach", gate.hook(self.root, "codex", active)["reason"])
+        self.assertEqual(gate.hook(self.root, "codex", dict(active, error="HTTP 429")), {})
+        self.assertIn("local_fallback", gate.hook(self.root, "codex", active)["reason"])
+        self.assertEqual(gate.hook(self.root, "codex", active), {})
+        self.update(remaining=[dict(blocked, fallbacksExhausted=True)])
+        self.assertEqual(gate.inspect(self.root, "codex", active)["status"], "BLOCKED")
+        self.assertEqual(gate.hook(self.root, "codex", active), {})
+
     def test_new_turn_fences_automatic_checks_from_older_turn(self):
         gate.arm(self.root, "codex", "session-1", "turn-2", "example", "user:req-1", "desktop")
         self.assertEqual(gate.inspect(self.root, "codex", self.event)["status"], "CONTINUE")

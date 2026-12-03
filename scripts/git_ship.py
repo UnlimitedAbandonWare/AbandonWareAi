@@ -799,9 +799,10 @@ def load_active_lease_paths(root, timeout=20):
         return set(), "missing", 0
     try:
         proc = subprocess.run([sys.executable, "-B", str(script), "who",
-                               "--json", "--all", "--no-cache"],
+                               "--json", "--all", "--no-cache", "--no-trace"],
                               capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, cwd=str(root))
+                              errors="replace", timeout=timeout, cwd=str(root),
+                              env={**os.environ, "AWX_LEASE_NO_TRACE": "1"})
         if proc.returncode:
             return set(), "error", 0
         data = json.loads(proc.stdout)

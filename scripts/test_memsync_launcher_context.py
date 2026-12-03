@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -72,6 +73,11 @@ class Provider {
     if (Array.IndexOf(args, "--version") >= 0) { Console.WriteLine("fixture 1"); return 0; }
     if (Array.IndexOf(args, "app-server") >= 0) return AppServer();
     string lane = Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]);
+    if (lane == "grok" && Array.IndexOf(args, "--help") >= 0) {
+      Console.WriteLine("  --no-memory Disable memory\n  --no-subagents Disable subagents\n" +
+                        "  --tools <TOOLS>\n  --sandbox <MODE>");
+      return 0;
+    }
     string status = Environment.GetEnvironmentVariable("MEMSYNC_FIXTURE_REPLY") ?? "ack";
     string prompt;
     if (lane == "codex") {
@@ -84,7 +90,10 @@ class Provider {
       if (path.Length == 0 || !File.Exists(path)) return 92;
       if (lane == "devin" && (Value(args, "--respect-workspace-trust") != "true" ||
           Array.IndexOf(args, "--permission-mode") >= 0)) return 93;
-      if (lane == "grok" && Value(args, "--permission-mode") != "plan") return 94;
+      if (lane == "grok" && (Value(args, "--permission-mode") != "plan" ||
+          Value(args, "--tools") != "Read,Grep,Glob" || Value(args, "--deny") != "Write" ||
+          Array.IndexOf(args, "--no-memory") < 0 || Array.IndexOf(args, "--no-subagents") < 0 ||
+          Array.IndexOf(args, "--disable-web-search") < 0)) return 94;
       prompt = File.ReadAllText(path);
     }
     File.AppendAllText("fake-starts.txt", lane + "\n");
@@ -259,9 +268,9 @@ class LauncherContext(unittest.TestCase):
         self.journal = self.root / "data" / "agent-handoff" / "shared-memory" / "journal.jsonl"
 
     def seed(self, task, session, text, agent="grok"):
-        self.call([self.root / "scripts" / "memsync.py", "progress", "--agent", agent,
-                   "--task", task, "--session", session, "--event", f"{task}-{session}",
-                   "--if-version", "0", "--text", text])
+        return self.call([self.root / "scripts" / "memsync.py", "progress", "--agent", agent,
+                          "--task", task, "--session", session, "--event", f"{task}-{session}",
+                          "--if-version", "0", "--text", text])
 
     def call(self, args, expected=0):
         child = subprocess.run([sys.executable, "-B", *map(str, args)], env=self.env,
@@ -305,6 +314,18 @@ class LauncherContext(unittest.TestCase):
         self.assertEqual(result["providerAttempts"], 1)
         self.assertEqual([e["text"].split()[0] for e in self.rows() if e["agent"] == "dot"],
                          ["DISPATCH_REQUESTED", "DISPATCHED", "ACK_VERIFIED"])
+
+    def test_supported_progress_actor_preserves_launcher_readability(self):
+        junie = self.seed("task-a", "prior-junie", "Provider returned a bounded result", agent="junie")
+        codex = self.seed("task-a", "prior-codex", "Reviewer preserved the result", agent="codex")
+        self.assertEqual(junie["receipt"]["agent"], "junie")
+        self.assertEqual(codex["receipt"]["agent"], "dot")
+        self.assertEqual([row["agent"] for row in self.rows()], ["junie", "dot"])
+        prefix = self.journal.read_bytes()
+        result = self.launch("read persisted actors")
+        self.assertTrue(result["ackVerified"])
+        self.assertEqual(result["providerAttempts"], 1)
+        self.assertTrue(self.journal.read_bytes().startswith(prefix))
 
     def test_concurrent_duplicate_has_at_most_one_attempt(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -462,6 +483,19 @@ class LauncherContext(unittest.TestCase):
                 for key, value in (("DevinExe", binary / "devin.exe"), ("Repo", self.root), ("Inbox", fixture)):
                     code = re.sub(rf"(?m)^\${key}\s*=\s*'.*'$",
                                   lambda _: f"\u0024{key} = '{str(value).replace(chr(39), chr(39)*2)}'", code)
+                # Admit against a synthetic healthy host while retaining the real pacing and state rules.
+                for signature, sample in (("Get-CpuPercent", "10"), ("Get-FreeRamGB([switch]$RequireVerified)", "32"),
+                                          ("Get-FreshHeadlessDevinCount", "0")):
+                    function = f"function {signature} {{"
+                    self.assertIn(function, code)
+                    code = code.replace(function, f"{function}\n  return {sample}", 1)
+                recheck = "  # Revalidate current input hashes and leases"
+                self.assertIn(recheck, code)
+                mutation = ('  if ($env:MEMSYNC_FIXTURE_MUTATE) {\n'
+                            '    [IO.File]::WriteAllText($env:MEMSYNC_FIXTURE_MUTATE, '
+                            '"Access: read-only`nChanged input B.`n")\n'
+                            '  }\n')
+                code = code.replace(recheck, mutation + recheck, 1)
             start = "  $p = Start-Process -FilePath 'powershell.exe'" if lane == "devin" else "$p = [Diagnostics.Process]::Start($psi)"
             capture = """if ($env:MEMSYNC_FIXTURE_CAPTURE_CHILD) {
   $tokens=$null; $errors=$null
@@ -476,6 +510,15 @@ class LauncherContext(unittest.TestCase):
             target.write_text(code, encoding="utf-8-sig")
         gate = fixture / "codex-dispatch" / "pc_codex_gate.ps1"
         gate.write_text("function Assert-PcCodexSlot { @{ok=$true} }\n", encoding="utf-8")
+        devin_dir = launchers["devin"].parent
+        shutil.copyfile(TOOLS / "devin-dispatch" / "swe21_policy.py", devin_dir / "swe21_policy.py")
+        now = datetime.now(timezone.utc)
+        (devin_dir / "dispatch.config.json").write_text(json.dumps({"managedLocalModel": {
+            "model": "swe-2-1-max", "freeUntilExclusive": (now + timedelta(days=7)).isoformat(),
+        }}), encoding="utf-8")
+        (devin_dir / "free-model-cache.json").write_text(json.dumps({"models": {"swe-2-1-max": {
+            "free": True, "costTier": "Free", "familyUid": "swe-2-1", "checkedAtUtc": now.isoformat(),
+        }}}), encoding="utf-8")
         uaw_gate = fixture / "uaw-gate" / "uaw_gate_lib.ps1"
         uaw_gate.parent.mkdir()
         uaw_code = (TOOLS / "uaw-gate" / uaw_gate.name).read_text(encoding="utf-8-sig")
@@ -489,6 +532,20 @@ class LauncherContext(unittest.TestCase):
                 else ["-Root", self.root, "-PermissionMode", "plan"] if lane == "grok"
                 else ["-Mode", "inherit", "-MinFreeRamGB", "0", "-Channel", self.root / "channel.md"])
         return ["-File", launchers[lane], "-Brief", brief, *opts]
+
+    def assert_shared_replay_fenced(self, args, lane):
+        if lane == "grok":
+            forced = json.loads(self.powershell(*args, "-Force", "-Wait").stdout)
+            self.assertEqual((forced["reason"], forced["providerAttempts"]), ("read_only_scope_conflict", 0))
+        replay_options = {"codex": ("-Force", "-Wait"), "devin": ("-Force",), "grok": ("-Wait",)}
+        replay = self.powershell(*args, *replay_options[lane])
+        self.assertEqual(json.loads(replay.stdout)["reason"], "shared_attempt_fenced")
+
+    def age_devin_start_fixture(self, lane, result):
+        if lane == "devin":
+            receipt = Path(result["runDir"]) / "shared-receipt.json"
+            past = time.time() - 120
+            os.utime(receipt, (past, past))
 
     def test_brief_mutated_in_admission_is_not_launched(self):
         launchers, _ = self.native_fixture()
@@ -525,13 +582,15 @@ class LauncherContext(unittest.TestCase):
                 run = Path(result["runDir"])
                 self.assertTrue((run / "shared-snapshot.json").is_file())
                 self.assertFalse((run / "done-watcher.ps1").exists())
-                replay = self.powershell(*base, "-Force", *(["-Wait"] if lane != "devin" else []))
-                self.assertEqual(json.loads(replay.stdout)["reason"], "shared_attempt_fenced")
+                self.assert_shared_replay_fenced(base, lane)
+                self.age_devin_start_fixture(lane, result)
                 brief.write_text(f"Access: read-only\nREAD-ONLY\n{lane} HTTP fixture.\n", encoding="utf-8")
                 status = {"codex": 401, "devin": 403, "grok": 429}[lane]
                 failure = self.powershell(*base, "-SharedTaskId", "task-a",
                                           environment=dict(self.env, MEMSYNC_FIXTURE_REPLY=str(status)))
-                error = json.loads(failure.stdout)["shared"]
+                failed = json.loads(failure.stdout)
+                self.assertIn("shared", failed, failed.get("reason"))
+                error = failed["shared"]
                 self.assertEqual(error["providerHttpStatus"], status)
                 self.assertEqual(error["providerAttempts"], 1)
                 self.assertFalse(error["ackVerified"])
@@ -613,9 +672,11 @@ class LauncherContext(unittest.TestCase):
                     brief.write_text(f"Access: read-only\nREAD-ONLY\n{lane} {status}.\n", encoding="utf-8")
                     args = self.launcher_args(launchers, lane, brief)
                     ready = self.root / f"{lane}-{status}.ready"
-                    result = json.loads(self.powershell(*args, "-SharedTaskId", "task-a",
-                                        environment=dict(self.env, MEMSYNC_FIXTURE_REPLY=status,
-                                                         MEMSYNC_FIXTURE_READY=str(ready))).stdout)["shared"]
+                    envelope = json.loads(self.powershell(*args, "-SharedTaskId", "task-a",
+                                          environment=dict(self.env, MEMSYNC_FIXTURE_REPLY=status,
+                                                           MEMSYNC_FIXTURE_READY=str(ready))).stdout)
+                    self.assertIn("shared", envelope, envelope.get("reason"))
+                    result = envelope["shared"]
                     self.assertEqual(result["providerAttempts"], 1)
                     self.assertFalse(result["ok"])
                     if status == "unknown":
@@ -630,8 +691,8 @@ class LauncherContext(unittest.TestCase):
                             self.assertEqual(result["outcome"], "OUTCOME_UNKNOWN")
                     else:
                         self.assertFalse(result["finished"]["committed"])
-                    replay = self.powershell(*args, "-Force", *(["-Wait"] if lane != "devin" else []))
-                    self.assertEqual(json.loads(replay.stdout)["reason"], "shared_attempt_fenced")
+                    self.assert_shared_replay_fenced(args, lane)
+                    self.age_devin_start_fixture(lane, envelope)
         self.assertEqual((self.root / "fake-starts.txt").read_text().splitlines(),
                          ["codex", "codex", "devin", "devin", "grok", "grok"])
 

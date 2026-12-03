@@ -12,7 +12,7 @@ try:
 except Exception:
     psutil = None
 
-from scripts.orch.eye.schema import redact_argv, redact_text, utc_now_iso
+from scripts.orch.eye.schema import redact_argv, redact_sol_process_argv, redact_text, utc_now_iso
 from scripts.orch.eye.win32_identity import (
     check_parent_child_edge,
     current_host_hash,
@@ -129,14 +129,17 @@ def collect_raw_process_table(*, include_cpu_sample_ms: int = 40) -> dict[str, A
                 base = _norm_exe(name)
                 need_detail = base in AGENT_AND_SERVICE_NAMES or rss_mb >= 120.0
                 cmdline_str = ""
+                sol_key = ""
                 exe_path = ""
                 io_bytes = 0
                 demo1_owned = False
                 if need_detail:
                     raw_cmd_join = ""
                     try:
-                        raw_argv = proc.cmdline()
-                        raw_cmd_join = " ".join(str(x) for x in (raw_argv or [])).lower()
+                        raw_argv = proc.cmdline() or []
+                        raw_cmd_join = " ".join(str(x) for x in raw_argv).lower()
+                        if base == "codex":
+                            sol_key, raw_argv = redact_sol_process_argv(raw_argv)
                         cmdline_str = redact_argv(raw_argv, max_len=240)
                     except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
                         cmdline_str = ""
@@ -165,6 +168,7 @@ def collect_raw_process_table(*, include_cpu_sample_ms: int = 40) -> dict[str, A
                     "name": name,
                     "exe": exe_path,
                     "cmdline": cmdline_str,
+                    "solOutputKey": sol_key,
                     "demo1Owned": demo1_owned,
                     "createTimeSec": round(float(ctime), 4) if ctime else None,
                     "createTimeMs": filetime_ticks_to_epoch_ms(ticks),

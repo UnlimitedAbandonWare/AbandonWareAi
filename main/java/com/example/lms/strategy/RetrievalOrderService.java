@@ -2,6 +2,7 @@ package com.example.lms.strategy;
 
 import ai.abandonware.nova.orch.failpattern.FailurePatternOrchestrator;
 import com.example.lms.agent.context.AgentDbContextProvider;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.guard.rulebreak.RuleBreakContext;
 import com.example.lms.guard.rulebreak.RuleBreakContextHolder;
 import com.example.lms.guard.rulebreak.RuleBreakPolicy;
@@ -59,12 +60,20 @@ public class RetrievalOrderService {
     public List<Source> decideOrder(String queryText, Map<String, Object> metadata) {
         return switch (dynamicRoute(metadata)) {
             case "DIRECT_ANSWER" -> publishOrder("DYNAMIC_RAG", List.of());
-            case "LIGHT", "LITE_RAG", "HYBRID_AGENTIC_RAG" ->
-                    publishOrder("DYNAMIC_RAG", VECTOR_KG_WEB);
+            case "LIGHT", "LITE_RAG" -> publishOrder("DYNAMIC_RAG", VECTOR_KG_WEB);
+            case "HYBRID_AGENTIC_RAG" -> publishOrder("DYNAMIC_RAG",
+                    needsEarlyWeb(queryText, metadata) ? DEFAULT_ORDER : VECTOR_KG_WEB);
             case "GRAPH_RAG" -> publishOrder("DYNAMIC_RAG", KG_FIRST);
             case "WEB_SEARCH_RAG" -> publishOrder("DYNAMIC_RAG", DEFAULT_ORDER);
             default -> decideOrder(queryText);
         };
+    }
+
+    private static boolean needsEarlyWeb(String queryText, Map<String, Object> metadata) {
+        String mode = String.valueOf(metadata.get("searchMode"));
+        if ("OFF".equalsIgnoreCase(mode)) return false;
+        return "FORCE_LIGHT".equalsIgnoreCase(mode) || "FORCE_DEEP".equalsIgnoreCase(mode)
+                || SearchDecisionService.hasExplicitEvidenceSearchIntent(queryText);
     }
 
     public static String dynamicRoute(Map<String, Object> metadata) {

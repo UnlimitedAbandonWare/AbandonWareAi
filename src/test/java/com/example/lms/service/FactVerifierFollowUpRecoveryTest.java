@@ -181,6 +181,149 @@ class FactVerifierFollowUpRecoveryTest {
         assertInsufficientComparison("W1", "unknown", false, false);
     }
 
+    @Test
+    void comparisonRepairReportsWhenSourceTrustVetoesRecovery() {
+        assertComparisonRepairVeto(false, "source_trust_uncertain");
+    }
+
+    @Test
+    void comparisonRepairDistinguishesSourceAnalysisFailureFromDistrust() {
+        assertComparisonRepairVeto(true, "outcome_unknown");
+    }
+
+    @Test
+    void comparisonTrustTraceDistinguishesProfileAbsenceFromAnExcludedExcerpt() {
+        assertComparisonRepairVeto(false, "source_trust_uncertain");
+        assertEquals("profile_unavailable", TraceStore.get("factVerifier.comparisonTrust"));
+        TraceStore.clear();
+
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "INSUFFICIENT", "W1", true, 1, 1);
+        assertEquals("evidence:2:2:2:2:1", TraceStore.get("factVerifier.comparisonTrust"));
+    }
+
+    @Test
+    void mixedComparisonKeepsOnlyTheExactlyCitedCleanOfficialOperand() {
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "INSUFFICIENT", "W1", true, 1, 1);
+    }
+
+    @Test
+    void mixedComparisonRejectsAnExcludedCitation() {
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "INSUFFICIENT", "W2", false, 1, 1);
+    }
+
+    @Test
+    void mixedComparisonKeepsGlobalAndScopedConflictsHeld() {
+        assertMixedComparisonSubset(false, "CONFLICTING", "CONSISTENT", "W1", false, 0, 0);
+        TraceStore.clear();
+        assertMixedComparisonSubset(false, "INSUFFICIENT", "CONFLICTING", "W1", false, 1, 0);
+    }
+
+    @Test
+    void mixedComparisonDoesNotReachTheScopedJudgeForHighRisk() {
+        assertMixedComparisonSubset(true, "INSUFFICIENT", "CONSISTENT", "W1", false, 0, 0);
+    }
+
+    private static void assertMixedComparisonSubset(boolean highRisk, String globalMeta, String scopedMeta,
+            String claimMarker, boolean accept, int scopedCalls, int corrections) {
+        String question = (highRisk ? "투자에서 " : "테스트에서 ") + "한빛이 좋냐? 새별이 좋냐?";
+        String first = "한빛은 최대 12시간 동안 작동합니다.";
+        String second = "새별이 최대 8시간 동안 작동한다는 유출 정보가 있습니다.";
+        String firstUrl = "https://example.org/a";
+        String secondUrl = "https://example.net/b";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(firstUrl, first),
+                "W2", new ClaimVerifierService.WebPassage(secondUrl, second));
+        var source = mock(SourceAnalyzerService.class);
+        when(source.analyze(anyString(), anyString())).thenAnswer(call ->
+                ((String) call.getArgument(1)).contains("유출")
+                        ? com.example.lms.domain.enums.SourceCredibility.FAN_MADE_SPECULATION
+                        : com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        var profiles = mock(com.example.lms.service.rag.auth.DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(anyString(), eq("official"))).thenReturn(true);
+        var scoped = new java.util.concurrent.atomic.AtomicInteger();
+        var repaired = new java.util.concurrent.atomic.AtomicInteger();
+        ChatModel corrector = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("You are a meta fact-checker")) {
+                    if (prompt.contains("유출")) return reply("{\"verdict\":\"" + globalMeta + "\"}");
+                    scoped.incrementAndGet();
+                    assertTrue(prompt.contains(first));
+                    assertFalse(prompt.contains(secondUrl));
+                    return reply("{\"verdict\":\"" + scopedMeta + "\"}");
+                }
+                if (highRisk && !prompt.contains("Write one independent factual sentence")) {
+                    return reply("{\"status\":\"INSUFFICIENT\",\"content\":\"Insufficient evidence\"}");
+                }
+                repaired.incrementAndGet();
+                assertTrue(prompt.contains(firstUrl));
+                assertFalse(prompt.contains(secondUrl));
+                assertFalse(prompt.contains(UNSUPPORTED));
+                return reply("{\"status\":\"PARTIAL\",\"content\":\"" + first + " [" + claimMarker + "]\"}");
+            }
+        };
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdicts\":[true]}"));
+        var service = verifier(corrector, mock(FactStatusClassifier.class), new ClaimVerifierService(judge, null));
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", source);
+        ReflectionTestUtils.setField(service, "sourceDomainProfiles", profiles);
+
+        var result = service.verifyOrdinaryWebSubset(question,
+                "[W1] " + firstUrl + "\n" + first + "\n[W2] " + secondUrl + "\n" + second,
+                "", UNSUPPORTED, "answer-model", false, passages);
+
+        assertEquals(scopedCalls, scoped.get());
+        assertEquals(corrections, repaired.get());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(accept, result.attributedRepairAccepted());
+        assertEquals(accept, result.answer().contains(first + " [W1](" + firstUrl + ")"));
+        assertFalse(result.answer().contains(secondUrl));
+        if (accept) {
+            assertEquals("partial", result.status());
+            assertTrue(result.answer().contains("다른 대상의 비교에 필요한 사실"));
+            verify(judge, times(1)).chat(anyList());
+        } else {
+            verifyNoInteractions(judge);
+        }
+    }
+
+    private static void assertComparisonRepairVeto(boolean analysisUnavailable, String expectedReason) {
+        String question = "테스트에서 한빛이 좋냐? 새별이 좋냐?";
+        String first = "한빛은 최대 12시간 동안 작동합니다.";
+        String second = "새별은 최대 8시간 동안 작동합니다.";
+        String context = "[W1] " + first + "\n[W2] " + second;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage("https://example.org/a", first),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/b", second));
+        var analyzer = mock(SourceAnalyzerService.class);
+        if (analysisUnavailable) {
+            when(analyzer.analyze(anyString(), anyString())).thenThrow(new IllegalStateException("fixture unavailable"));
+        } else {
+            when(analyzer.analyze(anyString(), anyString())).thenReturn(
+                    com.example.lms.domain.enums.SourceCredibility.FAN_MADE_SPECULATION);
+        }
+        var model = mock(ChatModel.class);
+        when(model.chat(anyList())).thenReturn(reply("{\"verdict\":\"INSUFFICIENT\"}"));
+        var claims = mock(ClaimVerifierService.class);
+        var service = verifier(model, mock(FactStatusClassifier.class), claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", new NamedEntityValidator());
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", analyzer);
+
+        var result = service.verifyOrdinaryWebSubset(question, context, "", UNSUPPORTED,
+                "answer-model", false, passages);
+
+        assertEquals("both_operands_admitted", TraceStore.get("factVerifier.comparisonRecovery"));
+        assertEquals("INSUFFICIENT", TraceStore.get("factVerifier.meta.status"));
+        assertEquals(0, TraceStore.get("factVerifier.corrective.attempts"));
+        verify(model, times(1)).chat(anyList());
+        verifyNoInteractions(claims);
+        assertTrue(!result.attributedRepairAccepted() && !result.acceptedForMemory());
+        assertEquals("rejected", result.status());
+        assertEquals(expectedReason, TraceStore.get("factVerifier.corrective.stopReason"));
+        var trace = AnswerExecutionTrace.capture(TraceStore.getAll(), null, true, 20L);
+        assertEquals(expectedReason, AnswerExecutionTrace.decode(trace.encode()).facts()
+                .get("factVerifier.corrective.stopReason"));
+    }
+
     private static void assertInsufficientComparison(String firstMarker, String verdicts,
             boolean releaseFirst, boolean releaseSecond) {
         String question = "테스트에서 한빛이 좋냐? 새별이 좋냐?";

@@ -5,13 +5,17 @@ import com.example.lms.debug.DebugEventLevel;
 import com.example.lms.debug.DebugEventStore;
 import com.example.lms.debug.DebugProbeType;
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.nlp.KoreanQueryNormalizer;
 import com.example.lms.rag.model.QueryDomain;
+import com.example.lms.search.SearchQueryConstraints;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.NoEvidenceChatFallback;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.service.rag.auth.DomainProfileLoader;
 import com.example.lms.service.rag.guard.EvidenceGate;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.TraceContext;
@@ -28,6 +32,8 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -571,6 +577,21 @@ public class RagEvidenceAttributionService {
 
     public record RelationPassage(RagEvidenceMetadata citation, String text) {}
 
+    /** Returns the exact, unambiguous promoted markers on the verifier's vector inputs. */
+    public static Set<String> admittedVectorMarkers(List<RagEvidenceMetadata> evidence, List<Content> vectorDocs) {
+        if (evidence == null || evidence.isEmpty() || vectorDocs == null || vectorDocs.isEmpty()) return Set.of();
+        var counts = new HashMap<String, Integer>();
+        var admitted = new HashSet<RagEvidenceMetadata>();
+        for (RagEvidenceMetadata row : evidence) {
+            if (row == null || row.marker() == null) continue;
+            counts.merge(row.marker(), 1, Integer::sum);
+            admitted.add(row);
+        }
+        return fromContents("VECTOR", "V", vectorDocs).stream().map(Candidate::metadata)
+                .filter(row -> admitted.contains(row) && counts.getOrDefault(row.marker(), 0) == 1)
+                .map(RagEvidenceMetadata::marker).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
     /** Rebind admitted markers to the exact inputs that produced them before relation analysis. */
     public List<RelationPassage> relationPassages(List<RagEvidenceMetadata> evidence,
             List<Content> webDocs, List<Content> vectorDocs, List<Document> localDocs) {
@@ -637,7 +658,7 @@ public class RagEvidenceAttributionService {
         return length;
     }
 
-    private List<Candidate> fromContents(String kind, String prefix, List<Content> docs) {
+    private static List<Candidate> fromContents(String kind, String prefix, List<Content> docs) {
         if (docs == null || docs.isEmpty()) {
             return List.of();
         }
@@ -1183,6 +1204,11 @@ public class RagEvidenceAttributionService {
                         .matcher(body).find())) {
             return true;
         }
+        if ("WEB".equals(candidate.metadata.kind()) && !REQUESTED_VERSION.matcher(question).find()
+                && !SearchQueryConstraints.hasConstraints(question) && SearchDecisionService.hasRecencyIntent(question)
+                && NoEvidenceChatFallback.isFeatureSelectionRequest(question)
+                && DomainProfileLoader.matchesLocalizedReleaseDocumentation(
+                        question, candidate.metadata.source(), candidate.text)) return true;
         if ("WEB".equals(candidate.metadata.kind())
                 && Boolean.TRUE.equals(com.example.lms.search.TraceStore.get("web.codex.searchCallObserved"))) {
             for (String anchor : tokens) {

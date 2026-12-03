@@ -506,13 +506,29 @@ def check_ignored_core_leaks(g, root):
     }
 
 
-def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0):
+def _hold_dependency_groups(rows, groups):
+    by_path = {row["path"]: row for row in rows}
+    changed_groups = [_normalized_paths(group) & by_path.keys() for group in groups]
+    held = {row["path"] for row in rows if row["action"] != "ready"}
+    while True:
+        blocked = set().union(*(group for group in changed_groups if group & held))
+        newly_held = blocked - held
+        if not newly_held:
+            break
+        for path in newly_held:
+            by_path[path].update(action="deferred", reason="dependency-group-held")
+        held.update(newly_held)
+
+
+def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0, *,
+                         dependency_groups=None):
     """Collect full-repo porcelain and classify every row without mutation.
 
     lease_paths and coord_paths are treated as do-not-touch overlap scopes.  A
     row becomes ready only when it is an unstaged modification/deletion or an
     untracked file, passes path/junk/size/ownership gates, belongs to one of
     the eight core domains, and is not part of an active bulk deletion wave.
+    Changed members of a dependency group are deferred together if any member is held.
     """
     root = Path(root)
     try:
@@ -555,13 +571,23 @@ def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0
             row.update(action="deferred", reason="staged-or-unmerged")
 
     verified_removals = load_verified_legacy_removals(root)
+    deleted_paths = {row["path"] for row in rows if row["deleted"]}
+    removal_groups = []
     for row in rows:
-        if row["action"] is None and row["deleted"] and row["path"] in verified_removals:
-            spec = verified_removals[row["path"]]
+        spec = verified_removals.get(row["path"])
+        if row["deleted"] and spec:
+            replacement = _norm(spec["replacement"])
+            removal_groups.append((row["path"], replacement))
+            if row["action"] is not None:
+                continue
+            if replacement in deleted_paths:
+                row.update(action="deferred", reason="legacy-replacement-deleted")
+                continue
             expected_oid = spec["preimageBlobOid"]
             head_oid_proc = _run_git(g, root, ["rev-parse", "--verify", "--quiet", f"HEAD:{row['path']}"])
             actual_oid = head_oid_proc.stdout.strip().lower() if head_oid_proc.returncode == 0 else ""
             if actual_oid != expected_oid:
+                row.update(action="deferred", reason="legacy-removal-preimage-mismatch")
                 continue
             if row["domain"] != DOMAIN_OTHER:
                 row.update(action="ready", reason="verified-legacy-removal", detail=str(spec["replacement"]))
@@ -582,6 +608,8 @@ def collect_and_classify(g, root, lease_paths=None, coord_paths=None, max_mb=2.0
             row.update(action="deferred", reason="non-core-review")
         else:
             row.update(action="ready", reason="core-change")
+
+    _hold_dependency_groups(rows, [*(dependency_groups or ()), *removal_groups])
 
     ready = [row for row in rows if row["action"] == "ready"]
     deferred = [row for row in rows if row["action"] == "deferred"]

@@ -40,3 +40,10 @@
 - Antigravity는 작업 목표·우선순위·수락조건을 정하고 기존 Orchestra 작업 ID로 인계한다. SOL 6.2는 설계·분해, Codex 통합·큐 운영, 독립 검증을 맡는다. Devin은 승인된 파일 범위에서 가용량에 맞춰 최대 20개 작업을 맡는다.
 - 준비된 계획은 `agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2)`로 기존 manifest에 한 번 연결한다. Codex 감독기가 상태 관측, 후속 웨이브, 영수증 회수, 검증을 담당한다. 감독기 시작 요청과 가동은 별도 영수증이다.
 - Antigravity는 결정·인수 시점에 `agy_fleet_pulse(manifest_path="commander:<manifest>")`와 SOL의 짧은 반환 신호를 읽는다. SOL이 검증한 결과, 변경 사항, 미해결 항목을 근거로 최종 인수한다. [관리 큐 및 증거 절차](DEMO1-SWE21-SOL-ORCHESTRATION.md#antigravity-commander)
+
+## 9. Codex 지휘하의 Antigravity 지원
+
+- 기존 읽기 전용 조사와 Antigravity 지휘 경로에는 위 절을 적용한다. Codex Desktop이 총괄로 지정된 지원 작업에는 이 절을 적용한다. Codex가 우선순위, 기존 계획과 작업 ID, SOL·Devin 배정, 통합 및 수락을 맡는다. Antigravity는 공식 세션에서 MCP·도구·로컬 서버·실행 환경을 지원한다.
+- 범위가 좁고 원래 권한과 리스가 확인된 도구 수정이나 소유 서버의 복구는 직접 수행할 수 있다. 범위가 넓어지면 기존 Orchestra 작업·신호로 현재 근거와 다음 검사를 넘긴다.
+- 새 관리형 진행 manifest는 `agy_fleet_launch`에서 `handoff_only`를 생략하면 Codex 소유로 시작한다. 기존 실행 ID와 완료 증거를 재사용하고, 관리 큐의 결과는 정확한 실행 ID 묶음으로 회수한다.
+- 기존 사용자 조작 방식과 §1의 계정 경계를 따른다. 사용량 차감과 실제 작업 완료는 공급자와 실행 영수증에서 각각 확인한다.

@@ -27,6 +27,8 @@ import env_session_ensure as env_ensure  # noqa: E402
 from scripts.orch.dyn import adaptive_allocator as alloc  # noqa: E402
 from scripts.orch.dyn import resilience_governor as res_gov  # noqa: E402
 from scripts.orch.eye import snapshot_bus  # noqa: E402
+from scripts.orch.eye import state_classifier  # noqa: E402
+from scripts.orch.eye.schema import redact_argv, redact_sol_process_argv, redact_sol_process_output  # noqa: E402
 from scripts.orch.eye import (  # noqa: E402
     SNAPSHOT_SCHEMA,
     build_logical_trees,
@@ -398,6 +400,41 @@ def test_scenario_09_collector_fail_soft_stale_ttl_and_unobserved_delta(tmp_path
     assert delta["exitedEntities"] == []
 
 
+@pytest.mark.parametrize("failure", ["refresh", "processes", "ports"])
+def test_server_guard_defers_on_incomplete_observation(tmp_path, monkeypatch, failure):
+    failed = False
+
+    def collect_processes():
+        if failed and failure == "refresh":
+            raise OSError("synthetic collector failure")
+        return {"ok": not (failed and failure == "processes"), "processes": {}}
+
+    def collect_ports(*args, **kwargs):
+        return {"ports": [], "errors": ["synthetic port failure"] if failed and failure == "ports" else []}
+
+    monkeypatch.setattr(snapshot_bus, "collect_raw_process_table", collect_processes)
+    monkeypatch.setattr(snapshot_bus, "collect_port_table", collect_ports)
+    monkeypatch.setattr(snapshot_bus, "read_coordinator_readonly", lambda root: {})
+    monkeypatch.setattr(snapshot_bus, "inspect_registered_sol_models", lambda: {
+        "sol62Available": False, "sol61Available": False, "fetchedAt": None,
+    })
+    monkeypatch.setattr(sup_helper, "read_live_dispatcher_capacity", lambda: {})
+    args = {"port": 18180, "repo_root": tmp_path, "force_refresh": True}
+
+    healthy = query_eye("server-guard", **args)
+    assert healthy["serverGuard"]["decision"] == "ALLOW_RESTART"
+
+    failed = True
+    result = query_eye("server-guard", **args)
+    assert result["stale"] is (failure == "refresh")
+    assert result["ok"] is False
+    guard = result["serverGuard"]
+    assert guard["ok"] is False
+    assert guard["decision"] == "DEFER_OBSERVATION_UNAVAILABLE"
+    assert "priorIdentity" not in guard
+    assert query_eye("server-guard", cap_bytes=256, **args)["ok"] is False
+
+
 # Scenario 10: Supervisor restart recovery preserves existing run IDs and claims + MCP stdio eye wire budget
 def test_scenario_10_supervisor_restart_preserves_inflight_runs(tmp_path: Path):
     from scripts.orch.dyn.continuity_handoff import ContinuityLedger
@@ -459,6 +496,38 @@ def test_scenario_11_hysteresis_anti_oscillation_and_recovery_ramp(tmp_path: Pat
 
 
 # Scenario 12: RETURNED -> VERIFYING -> COMPLETED/FAILED chain + SOL 6.2/6.1 model preservation & redaction
+def test_sol_prepared_session_requires_matching_live_process(tmp_path: Path):
+    session = tmp_path / "data" / "agent-handoff" / "agy-codex" / "test sol session"
+    session.mkdir(parents=True)
+    last_message = session / "last_message.md"
+    collect = state_classifier._collect_recent_sol_sessions
+
+    assert collect(tmp_path, {})[0]["canonicalState"] == "DELIVERY_UNKNOWN"
+    argv = ["codex.exe", "exec", "-c", "x=" + "x" * 250, "-o", str(last_message), "-"]
+    raw_command = subprocess.list2cmdline(argv)
+    unrelated_output = session.parent / f"{session.name}-other" / last_message.name
+    unrelated_key, _ = redact_sol_process_output(subprocess.list2cmdline(["codex.exe", "exec", "-o", str(unrelated_output)]))
+    assert unrelated_key
+    live = {"solOutputKey": unrelated_key, "cmdline": raw_command[:240]}
+    assert collect(tmp_path, {1: live})[0]["canonicalState"] == "DELIVERY_UNKNOWN"
+    live["solOutputKey"], scrubbed = redact_sol_process_output(raw_command)
+    assert live["solOutputKey"] and live["solOutputKey"] != unrelated_key
+    assert str(last_message) not in scrubbed
+    assert scrubbed.endswith('-o "<managed-result>" -')
+    short_argv = ["codex.exe", "exec", "--access-token", "sensitive-fixture", "-o", str(last_message), "-"]
+    argv_key, scrubbed_argv = redact_sol_process_argv(short_argv)
+    expected_snippet = redact_argv(short_argv[:5] + ["<managed-result>", "-"], max_len=160)
+    assert argv_key == live["solOutputKey"]
+    assert redact_argv(scrubbed_argv, max_len=160) == expected_snippet
+    assert str(last_message) not in expected_snippet
+    assert "sensitive-fixture" not in expected_snippet
+    assert collect(tmp_path, {1: live})[0]["canonicalState"] == "RUNNING"
+    last_message.touch()
+    assert collect(tmp_path, {})[0]["canonicalState"] == "DELIVERY_UNKNOWN"
+    last_message.write_text("completed", encoding="utf-8")
+    assert collect(tmp_path, {})[0]["canonicalState"] == "RETURNED"
+
+
 def test_scenario_12_returned_verifying_completed_and_model_preservation():
     st_ret = classify_canonical_state({"state": "DONE", "returned": True, "accepted": False})
     st_ver = classify_canonical_state({"stage": "REVIEW", "state": "DONE", "returned": True, "accepted": False})

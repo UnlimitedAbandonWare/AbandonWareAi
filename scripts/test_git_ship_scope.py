@@ -270,6 +270,33 @@ class GitShipScopeTest(unittest.TestCase):
         self.assertEqual("coordinator-claim", rows["scripts/claimed.py"]["reason"])
         self.assertEqual("ready", rows["scripts/free.py"]["action"])
 
+    def test_linked_dependency_groups_hold_transitively(self):
+        repo = self.make_repo()
+        for rel in ("scripts/a.py", "scripts/b.py", "scripts/c.py", "scripts/d.py"):
+            write(repo, rel, "value = True\n")
+
+        report = self.collect(
+            repo,
+            lease_paths={"scripts/a.py"},
+            dependency_groups=[
+                ("scripts/a.py", "scripts/b.py"),
+                ("scripts/b.py", "scripts/c.py"),
+            ],
+        )
+        rows = self.by_path(report)
+
+        self.assertEqual("foreign-lease", rows["scripts/a.py"]["reason"])
+        for path in ("scripts/b.py", "scripts/c.py"):
+            with self.subTest(path=path):
+                self.assertEqual("deferred", rows[path]["action"])
+                self.assertEqual("dependency-group-held", rows[path]["reason"])
+        self.assertEqual("ready", rows["scripts/d.py"]["action"])
+        self.assertEqual("core-change", rows["scripts/d.py"]["reason"])
+        self.assertEqual({"scripts/a.py", "scripts/b.py", "scripts/c.py"},
+                         {row["path"] for row in report["deferred"]})
+        self.assertEqual(3, report["counts"]["deferred"])
+        self.assertEqual(1, report["counts"]["ready"])
+
     def test_semantic_commit_message_generation(self):
         paths = ["scripts/git_ship_scope.py", "scripts/git_ship.py"]
         statuses = {path: " M" for path in paths}

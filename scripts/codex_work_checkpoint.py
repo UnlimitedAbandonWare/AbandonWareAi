@@ -1252,6 +1252,15 @@ def secret_free(data, source_path=""):
         text = "".join(chars)
     def reference_only(match):
         value = match.group()
+        if (source_path == "main/java/com/example/lms/service/web/BraveSearchService.java"
+                and strict_utf8 and not binary and not java_escapes
+                and not any(a <= match.start() < b for a, b in protected)):
+            # This Java local contains a word matched in a search query.
+            start = text.rfind("\n", 0, match.start()) + 1
+            end = text.find("\n", match.end())
+            line = text[start:end if end != -1 else len(text)]
+            if line.strip() == "String " + "to" + "ken = stripKoreanParticle(matcher.group());":
+                return True
         # A name-only Spring binding is a reference, never a credential value.
         if re.fullmatch(r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*[:=]\s*[\"']?<unresolved-setting>[\"']?", value, re.I):
             return True

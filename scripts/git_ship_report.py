@@ -374,12 +374,18 @@ def _excluded_items(summary):
                 items.append((str(item[0]), _reason_text(item[1])))
             elif item is not None and str(item).strip():
                 items.append((str(item), UNKNOWN))
-    return items
+    by_path = {}
+    for path, reason in items:
+        if path:
+            by_path.setdefault(path, []).append(reason)
+    return [(path, _reason_text(_dedup(reasons))) for path, reasons in by_path.items()]
 
 
 def _excluded_count(summary, items):
-    count = _int(summary.get("excludedCount"), len(items))
-    return max(count, len(items))
+    if not items or (summary.get("excludedCountsByReason") and "holdsTotalCount" in summary):
+        # Legacy count-only reports and compact receipts can omit paths.
+        return max(_int(summary.get("excludedCount"), 0), len(items))
+    return len(items)
 
 
 def _holds(summary):
@@ -460,6 +466,45 @@ def format_lock_failure(failure, root=None):
     return redact_text(f"{path} - {label}", root=root)
 
 
+def _report_failed(summary):
+    return (summary.get("failedStep") == "report"
+            or summary.get("outcome") in ("receipt-write-failed", "report-write-failed")
+            or summary.get("error") in ("receipt-write-failed", "report-write-failed")
+            or bool(summary.get("receiptError")))
+
+
+def _publication_status(summary):
+    if _bool_or_none(summary.get("pushed")):
+        if _bool_or_none(summary.get("verified")):
+            return "verified-remote"
+        return "unverified-remote"
+    if summary.get("commitSha") and summary.get("status") != "noop":
+        return "local-commit-only"
+    if _bool_or_none(summary.get("verified")):
+        return "verified-remote"
+    return "not-published"
+
+
+def _scope_outcome(summary, publication):
+    status = _text(summary.get("status"))
+    if _report_failed(summary):
+        return "receipt-write-failed"
+    if summary.get("planOnly"):
+        return "plan-only"
+    if summary.get("failedStep") or summary.get("error"):
+        return publication if publication != "not-published" else "failed"
+    if status in {"cancelled", "conflict", "error", "auth-error", "push-failed", "verify-incomplete"}:
+        return status
+    outcome = _text(summary.get("outcome"))
+    if outcome in {"blocked-only", "partial-ship", "noop", "already-published-candidate"}:
+        return outcome
+    if summary.get("partialShip") or (_holds(summary) and _int(summary.get("shipped")) > 0):
+        return "partial-ship"
+    if _holds(summary) or (publication == "not-published" and _excluded_count(summary, _excluded_items(summary))):
+        return "blocked-only"
+    return status if status == "noop" else publication
+
+
 def _status_line(summary):
     if not summary:
         return UNKNOWN + " - 입력된 최종 상태가 없습니다."
@@ -469,20 +514,39 @@ def _status_line(summary):
     shipped = _int(summary.get("shipped"), 0)
     pushed = summary.get("pushed")
     verified = summary.get("verified")
+    publication = _publication_status(summary)
+    outcome = _scope_outcome(summary, publication)
+    if outcome == "receipt-write-failed":
+        return "보고서 저장 실패 - 반영 상태: " + publication
     if isinstance(summary.get("lockFailure"), dict):
         return "실패 - " + format_lock_failure(summary["lockFailure"], root=summary.get("root"))
     if failed or error:
         step = failed or UNKNOWN
         detail = (": " + error) if error else ""
-        return "실패 - " + step + " 단계에서 멈췄습니다" + detail
+        progress = {
+            "local-commit-only": "로컬 커밋 완료, ",
+            "unverified-remote": "push 완료, 원격 미검증, ",
+            "verified-remote": "원격 일치 확인, ",
+        }.get(publication, "")
+        return "실패 - " + progress + step + " 단계에서 멈췄습니다" + detail
     if summary.get("planOnly"):
         return "미리보기 - 스테이징, 커밋, push 없이 범위를 확인했습니다."
     if summary.get("status") == "pr-branch-pushed" and pushed is True and verified is True:
         return "PR 브랜치 반영 완료 - 보호 규칙에 따라 " + (_branch(summary) or UNKNOWN) + " (" + (commit or UNKNOWN) + ")를 push했고 원격 일치를 확인했습니다."
-    if summary.get("partialShip") and pushed is True and verified is True:
+    if outcome == "partial-ship" and pushed is True and verified is True:
         rem_cnt = _int(summary.get("remainingTotalCount"), len(_remaining_items(summary)))
         return ("부분 반영 완료 - 확정 커밋 " + (commit or _local_sha(summary) or UNKNOWN)
                 + " (" + str(shipped) + "개 변경)을 반영했고, 작업 중인 변경 " + str(rem_cnt) + "개는 보류했습니다.")
+    if outcome == "partial-ship" and publication == "local-commit-only":
+        return "부분 커밋 완료 - " + commit + ", 남은 변경은 보류했습니다."
+    if outcome == "blocked-only":
+        return "보류 - 반영 대상 변경이 보류 또는 제외되었습니다."
+    if publication == "unverified-remote" and not commit:
+        return "push 완료 - 원격 검증은 확인 필요합니다."
+    if outcome == "verify-incomplete":
+        return "원격 검증 미완료 - 현재 원격 SHA를 확인하세요."
+    if outcome in {"cancelled", "conflict", "error", "auth-error", "push-failed"}:
+        return "반영 중단 - " + outcome
     if verified is True and pushed is True and not commit:
         return "완료 - 기존 로컬 커밋을 push했고 원격 일치를 확인했습니다."
     if verified is True and summary.get("status") == "noop":
@@ -598,22 +662,21 @@ def _append_scope_details(lines, summary, excluded, excluded_count, remaining):
             if excluded_count > len(excluded):
                 lines.append("  - ... 외 " + str(excluded_count - len(excluded)) + "개")
         else:
-            dedup_excl = list({p: r for p, r in reversed(excluded)}.items())[::-1]
-            total_excl = max(excluded_count, len(dedup_excl))
+            total_excl = excluded_count
             by_reason = summary.get("excludedCountsByReason") or {}
             if not by_reason:
-                for _p, r in dedup_excl:
+                for _p, r in excluded:
                     by_reason[r] = by_reason.get(r, 0) + 1
             reason_summary = ", ".join(f"{r} {n}개" for r, n in sorted(by_reason.items(), key=lambda x: (-x[1], x[0]))[:6])
             lines.append(f"6. 제외된 파일/변경과 이유: {total_excl}개 (사유별 요약)")
             lines.append(f"  - [사유 요약] {reason_summary}")
-            samples = _diverse_samples(dedup_excl)
+            samples = _diverse_samples(excluded)
             for path, reason in samples:
                 lines.append("  - " + path + " - " + reason)
             if total_excl > len(samples):
                 lines.append(f"  - ... 외 {total_excl - len(samples)}개 (상세 영수증 참조)")
     else:
-        lines.append("6. 제외된 파일/변경과 이유: " + NONE)
+        lines.append("6. 제외된 파일/변경과 이유: " + (f"{excluded_count}개" if excluded_count else NONE))
     total_rem = _int(summary.get("remainingTotalCount"), len(remaining))
     if remaining:
         holds = _holds(summary)
@@ -730,6 +793,18 @@ def _build_receipt(summary):
     receipt["holds"] = holds_dict
     receipt["excluded"] = excluded
     receipt["excludedCount"] = _excluded_count(summary, excluded)
+    excluded_paths = {row["path"] for row in excluded}
+    held_paths = set(holds_dict)
+    quarantined = set(_listify(summary.get("quarantined")))
+    if not (summary.get("excludedCountsByReason") and "holdsTotalCount" in summary):
+        receipt["uniqueScopeCounts"] = {
+            "excluded": receipt["excludedCount"] - len(excluded_paths & (held_paths | quarantined)),
+            "held": len(held_paths - quarantined),
+            "quarantined": len(quarantined),
+            "total": receipt["excludedCount"] + len((held_paths | quarantined) - excluded_paths),
+        }
+    receipt["holdsTotalCount"] = max(len(holds_dict), _int(summary.get("holdsTotalCount"))
+                                     if summary.get("holdsCountsByReason") else 0)
     if compact and (len(holds_dict) > 60 or len(remaining) > 60 or len(excluded) > 100):
         _compact_receipt_collections(receipt, excluded, remaining, holds_dict)
     receipt["shipped"] = _int(summary.get("shipped"), 0)
@@ -740,6 +815,8 @@ def _build_receipt(summary):
     receipt["verified"] = _bool_or_none(summary.get("verified"))
     receipt["failedStep"] = summary.get("failedStep")
     receipt["error"] = str(summary.get("error") or "")
+    receipt["publicationStatus"] = _publication_status(receipt)
+    receipt["outcome"] = _scope_outcome(receipt, receipt["publicationStatus"])
     receipt["atUtc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     for key in LEGACY_KEYS:
@@ -749,16 +826,19 @@ def _build_receipt(summary):
 
 
 def _successful(receipt):
+    publication = _publication_status(receipt)
     return (not receipt.get("failedStep") and not receipt.get("error")
-            and (receipt.get("verified") is True or receipt.get("pushed") is True
-                 or bool(receipt.get("commitSha"))))
+            and receipt.get("status") not in {"cancelled", "conflict", "error", "auth-error",
+                                              "push-failed", "verify-incomplete"}
+            and _scope_outcome(receipt, publication) not in {"receipt-write-failed", "blocked-only", "plan-only"}
+            and publication in {"verified-remote", "local-commit-only"})
 
 
 def _real_push_success(receipt):
     return (_successful(receipt)
             and receipt.get("status") != "noop"
             and receipt.get("pushMode") != "noop"
-            and (receipt.get("pushed") is True or bool(receipt.get("commitSha"))))
+            and receipt.get("pushed") is True and receipt.get("verified") is True)
 
 
 def _receipt_paths(receipt_dir=None):
@@ -781,7 +861,8 @@ def _extract_success_snapshot(root, *, receipt_dir=None):
             continue
         if not isinstance(prior, dict) or not _successful(prior):
             continue
-        keys = ("atUtc", "status", "branch", "branchUrl", "commitSha", "localSha", "remoteSha", "pushed", "verified")
+        keys = ("atUtc", "status", "branch", "branchUrl", "commitSha", "localSha", "remoteSha",
+                "pushed", "verified", "outcome", "publicationStatus")
         return {key: prior[key] for key in keys if key in prior}
     return None
 
@@ -802,6 +883,7 @@ def _write_json(target, receipt, *, create_only=False):
                 return False
         else:
             replace_metadata(temporary, target)
+            temporary = None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -814,19 +896,34 @@ def write_ship_receipt(root, summary, *, live_foreign_lock: bool = False, receip
     ship_rel, success_rel, failed_rel = _receipt_paths(receipt_dir)
     target = root / ship_rel
     receipt = _build_receipt(summary)
+    prior_success = _extract_success_snapshot(root, receipt_dir=receipt_dir)
     if _successful(receipt):
         redacted = _redact_value(receipt, root=root)
         real_push = _real_push_success(receipt)
         success_target = root / success_rel
-        if not real_push and not success_target.exists():
-            prior_success = _extract_success_snapshot(root, receipt_dir=receipt_dir)
-            if prior_success is not None:
+        try:
+            if not real_push and not success_target.exists() and prior_success is not None:
                 _write_json(success_target, _redact_value(prior_success, root=root), create_only=True)
-        _write_json(target, redacted)
-        _write_json(success_target, redacted, create_only=not real_push)
+            _write_json(target, redacted)
+            _write_json(success_target, redacted, create_only=not real_push)
+        except OSError:
+            receipt.update(shipOutcome=receipt["outcome"], outcome="receipt-write-failed",
+                           failedStep="report", error="receipt-write-failed")
+            try:
+                _write_failed_receipt(root, receipt, ship_rel, success_rel, failed_rel,
+                                      prior_success, live_foreign_lock)
+            except OSError:
+                pass  # The caller still receives the original report-write failure.
+            raise
         return target
 
-    prior_success = _extract_success_snapshot(root, receipt_dir=receipt_dir)
+    return _write_failed_receipt(root, receipt, ship_rel, success_rel, failed_rel,
+                                 prior_success, live_foreign_lock)
+
+
+def _write_failed_receipt(root, receipt, ship_rel, success_rel, failed_rel,
+                          prior_success, live_foreign_lock):
+    target = root / ship_rel
     if prior_success is not None:
         receipt["lastSuccessfulShip"] = prior_success
     redacted = _redact_value(receipt, root=root)

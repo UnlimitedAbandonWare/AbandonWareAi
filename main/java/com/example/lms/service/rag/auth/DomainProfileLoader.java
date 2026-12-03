@@ -5,11 +5,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import com.example.lms.trace.SafeRedactor;
 
+import java.net.URI;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,9 +47,49 @@ public class DomainProfileLoader {
             "docs.aws.amazon.com", "docs.github.com",
             "openjdk.org", "nodejs.org",
             "genshin.hoyoverse.com", "blog.ko.playstation.com");
+    private static final String EPIC_DEVELOPER_HOST = "dev.epicgames.com";
+    private static final Pattern UNREAL_KOREAN_NAME = Pattern.compile(
+            "(?<![\\p{L}\\p{N}])언리얼\\h*엔진(?=(?:에서|으로|의|은|는|이|가|을|를)?(?:[^\\p{L}\\p{N}]|$))");
+    private static final Pattern UNREAL_VERSIONED_DOCUMENT = Pattern.compile(
+            "/documentation/(?:[a-zA-Z]{2}-[a-zA-Z]{2}/)?unreal-engine/unreal-engine-"
+                    + "(\\d{1,5})-(\\d{1,5})(?:-(\\d{1,5}))?-release-notes/?");
 
     static boolean isReviewedExactOfficialHost(String host) {
         return host != null && EXACT_OFFICIAL_HOSTS.contains(host.toLowerCase(Locale.ROOT));
+    }
+
+    /** Cross-host documentation surfaces explicitly linked by the publisher. */
+    public static String reviewedReleaseDocumentationHost(java.net.URI announcement) {
+        String host = announcement.getHost();
+        return "www.unrealengine.com".equalsIgnoreCase(host) || "unrealengine.com".equalsIgnoreCase(host)
+                ? EPIC_DEVELOPER_HOST : "";
+    }
+
+    public static String reviewedReleaseDocumentationLocator(java.net.URI announcement, String releaseSlug) {
+        String host = reviewedReleaseDocumentationHost(announcement);
+        if (host.isEmpty() || !releaseSlug.matches("unreal-engine-\\d{1,5}-\\d{1,5}(?:-\\d{1,5})?-release-notes")) return "";
+        return "https://" + host + "/documentation/unreal-engine/" + releaseSlug;
+    }
+
+    public static boolean isReviewedReleaseDocumentation(java.net.URI announcement, java.net.URI documentation) {
+        String reviewedHost = reviewedReleaseDocumentationHost(announcement);
+        return !reviewedHost.isEmpty() && reviewedHost.equalsIgnoreCase(documentation.getHost())
+                && documentation.getRawPath().matches("/documentation/(?:[a-zA-Z]{2}-[a-zA-Z]{2}/)?unreal-engine/[^/]+/?");
+    }
+
+    /** A reviewed publisher document may name the same product in its original language. */
+    public static boolean matchesLocalizedReleaseDocumentation(String question, String locator, String passage) {
+        if (locator == null || !UNREAL_KOREAN_NAME.matcher(question).find()) return false;
+        URI document = URI.create(locator);
+        if (!"https".equalsIgnoreCase(document.getScheme()) || !EPIC_DEVELOPER_HOST.equalsIgnoreCase(document.getHost())
+                || document.getRawUserInfo() != null || document.getRawQuery() != null
+                || (document.getPort() != -1 && document.getPort() != 443)) return false;
+        var release = UNREAL_VERSIONED_DOCUMENT.matcher(document.getRawPath());
+        if (!release.matches()) return false;
+        String version = release.group(1) + "." + release.group(2);
+        if (release.group(3) != null) version += "." + release.group(3);
+        String expectedTitle = "Title: Unreal Engine " + version + " Release Notes";
+        return passage.lines().findFirst().map(expectedTitle::equalsIgnoreCase).orElse(false);
     }
 
     private final DomainWhitelist domainWhitelist;

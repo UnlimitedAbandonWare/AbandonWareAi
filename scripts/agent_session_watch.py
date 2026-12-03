@@ -610,8 +610,8 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
         add("P7", "goal-conflict", "warn",
             "create_goal rejected: unfinished goal still open",
             {"count": goal_conflicts,
-             "next_action": "Call update_goal or close previous active goal "
-                            "first, never retry create_goal",
+             "next_action": "Check the live Goal and preserve unfinished work "
+                            "using the registration advisory",
              "remedy_cmd": "python -B scripts/"
                            "demo1_goal_switch_barrier.py check-goal"})
     if outside_edits:

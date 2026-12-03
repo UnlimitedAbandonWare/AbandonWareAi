@@ -88,7 +88,7 @@ class RagControlHoldNoticeTest {
     }
 
     @Test
-    void asksForOneIdentityClueWhileWithholdingTheUnverifiedDraft() {
+    void reportsUnresolvedIdentityWhileWithholdingTheUnverifiedDraft() {
         var input = new RagControlRuntimeAdapter.RuntimeInput(true, 4, 0, false,
                 false, false, true, true, true);
         var coordinator = new RagControlCoordinator(new RagGuardProbeComposer(), new RagControlRolloutState());
@@ -101,7 +101,7 @@ class RagControlHoldNoticeTest {
             TraceStore.put("finalAnswer.releaseAllowed", true);
             TraceStore.put("finalAnswer.memorySaveAllowed", false);
 
-            String notice = "현재 정확한 대상을 확인하지 못했어요. 다른 표기나 번역명일 수 있어요. 원문 표기나 어디에서 보셨는지 알려주실 수 있나요?";
+            String notice = "현재 자료로는 정확한 대상을 확인하지 못했어요. 다른 표기나 번역명일 수 있어요.";
             var held = boundary.projectResult(DRAFT, true);
             assertTrue(held.held());
             assertTrue(held.identityClarificationNotice());

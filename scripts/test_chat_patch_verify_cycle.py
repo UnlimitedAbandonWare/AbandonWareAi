@@ -64,9 +64,9 @@ def write_jar(path, commit='unknown'):
     return cycle.sha256_file(path)
 
 
-def write_test_xml(directory, tests=2, skipped=0, failures=0, errors=0):
+def write_test_xml(directory, tests=2, skipped=0, failures=0, errors=0, selectors=None):
     directory.mkdir(parents=True, exist_ok=True)
-    for idx, name in enumerate(cycle.GATE_TESTS):
+    for idx, name in enumerate(cycle.GATE_TESTS if selectors is None else selectors):
         cases = ''.join(
             f'<testcase name="case{case_index}()" classname="{name}">'
             f'{"<skipped/>" if case_index < skipped else ""}</testcase>'
@@ -100,7 +100,7 @@ def make_cfg(tmp, target='dev', verify_only=False, extra=()):
     return cfg
 
 
-def base_handler(tmp, overrides=None):
+def base_handler(tmp, overrides=None, *, test_selectors=None):
     overrides = overrides or {}
     lease = []
 
@@ -115,7 +115,7 @@ def base_handler(tmp, overrides=None):
             bid = next(a.split('=', 1)[1] for a in argv
                        if a.startswith('-Pawx.buildHostId='))
             out = Path(tmp) / 'build' / bid
-            write_test_xml(out / 'test-results' / 'test')
+            write_test_xml(out / 'test-results' / 'test', selectors=test_selectors)
             write_jar(out / 'libs' / 'app-1.jar')
             return result(0, 'BUILD SUCCESSFUL')
         if 'check-role' in argv:

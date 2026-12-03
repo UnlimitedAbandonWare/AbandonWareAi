@@ -39,6 +39,26 @@ ADVISORY_BUDGET = re.compile(
 HIGH_RISK_ACTION = re.compile(
     r"\b(?:implement(?:ation)?|patch|edits?|writes?|modify|delete|remove|deploy|restart|production|"
     r"secret|credential|token|auth|security|payment|migrate|database|db)\b", re.I)
+SUPPORT_SCOPE = re.compile(
+    r"\bMCP\b|\b(?:local|owned)\s+server\b|\brepo-local\b.{0,40}\b(?:tool|script|harness)\b|"
+    r"로컬\s*서버|(?:도구|하네스|실행 환경)\s*(?:연결|개선|제작|점검|복구)", re.I)
+SUPPORT_EXCLUSION = re.compile(
+    r"\b(?:production|deploy\w*|delet\w*|secret\w*|credential\w*|oauth|auth|security|billing|"
+    r"database|migrat\w*|(?:product|application)\s+(?:source|code)|repo-wide|cross-service|"
+    r"fleet|delegate|dispatch)\b|\b(?:rewrite|refactor|rebuild)\b.{0,25}\b(?:all|every|entire|multiple)\b|"
+    r"\b(?:main[\\/](?:java|resources)|src[\\/]test[\\/]java)[\\/]|"
+    r"운영\s*배포|삭제|비밀|인증|권한\s*확대|(?:제품|애플리케이션)\s*(?:소스|코드)|"
+    r"(?:모든|여러).{0,30}(?:재작성|재구현|리팩터링|다시\s*(?:구현|작성))|"
+    r"(?:전체|전부)\s*(?:코드|저장소|서비스|재구현|다시\s*(?:구현|작성))|대규모|위임|출격", re.I)
+PROVIDER_DENIAL = re.compile(r"\b(?:HTTP|status(?:\s+code)?|error|returned)\s*[:=]?\s*(?:401|403|429)\b", re.I)
+
+SUPPORT_MESSAGE = (
+    "Handle the authorized MCP, tool, or owned local-server task directly. "
+    "Reuse receipts. Use agy_turn_cockpit for status (eye:server-guard:<port>, check_live=true before restart) "
+    "or agy_batch_slice for known file checks. Confirm scope and lease before changes. "
+    "If work expands, send Codex the existing task/signal, evidence and next check. "
+    "Do not replay 401/403/429."
+)
 
 
 def _negated_action(text: str, start: int) -> bool:
@@ -114,23 +134,39 @@ def managed_pre(root: Path, event: dict) -> dict:
     if message:
         return {"injectSteps": [{"ephemeralMessage": message}]} if invocation in {0, YIELD_INVOCATION} else {}
     key = agy_key(root, event)
-    if key is None or OPT_OUT.search(text):
+    if key is None:
+        return {}
+    if PROVIDER_DENIAL.search(text):
+        if invocation != 0:
+            return {}
+        return {"injectSteps": [{"ephemeralMessage":
+                "Do not replay 401/403/429. Keep the original receipt and report the blocked connection to Codex."}]}
+    if OPT_OUT.search(text):
         return {}
     stem = f"data/agent-handoff/devin-fleet/agy-{key[1][:24]}"
     yield_invocation = _risk_yield_invocation(text, event)
     forced = (len(text.encode("utf-8")) >= PROMPT_BUDGET_BYTES
               or event.get("scopeChanged") is True or event.get("authorityMismatch") is True
               or event.get("progressLost") is True)
-    if forced or invocation == yield_invocation:
+    if forced:
+        message = _yield_message(stem)
+    elif (yield_invocation == YIELD_INVOCATION and SUPPORT_SCOPE.search(text)
+          and not SUPPORT_EXCLUSION.search(text)
+          and not {"admin", "production"}.intersection(
+              str(event.get(field) or "").strip().lower() for field in ("access", "authority"))
+          and str(event.get("riskTier") or event.get("risk") or "").strip().lower() != "high"):
+        if invocation != 0:
+            return {}
+        message = SUPPORT_MESSAGE
+    elif invocation == yield_invocation:
         message = _yield_message(stem)
     elif invocation == 0:
         if yield_invocation == YIELD_INVOCATION:
-            message = ("For tasks needing execution, give SOL the objective, priority and acceptance checks. "
-                       "Codex owns the plan, checkpoint and SOL review binding. Bind that reviewed plan once with "
+            message = ("For tasks needing execution across product scopes, send Codex the Orchestra task/signal, "
+                       "objective, evidence and next check. Codex owns assignments and acceptance. "
+                       "Bind a reviewed plan once using "
                        "agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2). "
-                       f"Reuse any existing manifest, including {stem}.fleet-progress.json. "
-                       "Use agy_fleet_pulse('commander:<manifest>') for decisions or final acceptance. "
-                       "Handle simple questions directly.")
+                       f"Reuse {stem}.fleet-progress.json. Handle small authorized support directly.")
         else:
             message = _low_advisory_message(stem, yield_invocation)
     else:
@@ -167,7 +203,7 @@ def build_session_banner(root: Path = ROOT) -> str:
     except Exception as exc:
         parts.insert(1, "env=unavailable(%s)." % exc.__class__.__name__)
 
-    parts.append("Codex supervises the fleet. Read a commander receipt for decisions and final acceptance.")
+    parts.append("Codex leads managed fleets and accepts results. Read a commander receipt when a decision is due.")
     return " ".join(parts)[:580]
 
 

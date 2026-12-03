@@ -9,6 +9,7 @@ import datetime
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -84,7 +85,7 @@ def _size_label(n):
 
 
 def resolve_git_exe(explicit=None):
-    return git_ship_env.resolve_git_exe(explicit or os.environ.get("AWX_GIT_EXE") or None)
+    return git_ship_env.resolve_git_exe(explicit)
 
 
 def _flush():
@@ -137,14 +138,24 @@ def _noninteractive_requested() -> bool:
 
     콘솔 핸들은 있는데 사람이 없는 에이전트 환경(Devin/Codex 원격 PTY)에서
     input()이 무한 대기하는 것을 막는다. AWX_NONINTERACTIVE=1로 설정한다."""
-    return os.environ.get("AWX_NONINTERACTIVE", "").strip().lower() in (
-        "1", "true", "yes", "on")
+    return os.environ.get("AWX_NONINTERACTIVE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _agent_session():
+    return any(os.environ.get(name) for name in (
+        "AWX_AGENT_SESSION", "CODEX_CI", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+        "DEVIN", "DEVIN_SESSION_ID", "DEVIN_TASK_ID", "DEVIN_SUB_DEPTH"))
 
 
 def _interactive_ok(args) -> bool:
     return (not (_noninteractive_requested()
                  or getattr(args, "non_interactive", False))
             and _stdin_is_console())
+
+
+def _publish_allowed(non_interactive=False):
+    return (os.environ.get("AWX_PUBLISH_APPROVED") == "1"
+            or not (non_interactive or _noninteractive_requested() or _agent_session()))
 
 
 # --------------------------------------- per-call invariant read cache
@@ -1202,6 +1213,7 @@ def _one_click_scope(g, root, own, collect, summary):
     excluded = [(row["path"], row["reason"]) for row in scope["excluded"]]
     quarantined = [(row["path"], f"quarantined:{row['reason']}") for row in scope["quarantined"]]
     deferred = [(row["path"], row["reason"]) for row in scope["deferred"]]
+    summary["quarantined"].update(quarantined)
     summary["excluded"] = excluded + quarantined
     summary["holds"].update((path, [reason]) for path, reason in deferred + quarantined)
     summary["remainingChanges"].extend([*ready, *summary["holds"]])
@@ -1242,6 +1254,7 @@ def _one_click_scan(g, root, ready, scan, summary):
                 raise git_ship.ShipError(git_ship.EXIT_SECRET, "isolated-scan-finding-limit")
             break
         summary["holds"].update(blocked)
+        summary["quarantined"].update((path, "; ".join(reasons)) for path, reasons in blocked.items())
         summary["excluded"].extend((path, "; ".join(reasons)) for path, reasons in blocked.items())
         clean = [path for path in clean if path not in blocked]
     return clean, hashes
@@ -1287,18 +1300,20 @@ def _one_click_sync(g, root, remote, max_retries, is_local, sync, summary):
             os.environ[key] = previous
     status = result.get("status")
     published = result.get("publishedOid")
-    remote_sha = result.get("remoteCurrent", published or result.get("remoteBefore", summary["remoteSha"]))
-    if result.get("pushAccepted") or "remoteAfter" in result:
+    remote_sha = result.get("remoteCurrent", result.get("remoteBefore", summary["remoteSha"]))
+    if status == "pushed" or result.get("pushAccepted") or "remoteAfter" in result:
         remote_sha = result.get("remoteAfter")
     verification = result.get("verification") or {}
-    verified = (result.get("ok") and status in ("pushed", "noop") and bool(remote_sha)
+    verified = (result.get("ok") and status in ("pushed", "noop") and bool(published)
+                and remote_sha == published
                 and result.get("localHeadPreserved") is not False
                 and (is_local or (verification.get("ok") and not verification.get("skipped"))))
+    pushed = (status == "pushed" or bool(result.get("pushAccepted"))
+              or bool(published and result.get("remoteAfter") == published and status != "noop"))
     if status in ("pushed", "noop") and not verified:
         status = "verify-incomplete"
     summary.update(status=status, verified=bool(verified),
-                   pushed=bool(status == "pushed" or result.get("pushAccepted")
-                               or (published and result.get("remoteAfter") == published)),
+                   pushed=pushed,
                    remoteSha=remote_sha,
                    localSha=result.get("localHeadAfter") or result.get("localHead") or summary["localSha"],
                    pushMode=result.get("pushMode") or ("noop" if status == "noop" else None),
@@ -1314,8 +1329,40 @@ def _one_click_sync(g, root, remote, max_retries, is_local, sync, summary):
         raise git_ship.ShipError(code, f"{reason}" + (f" | {detail}" if detail else ""))
 
 
+def _one_click_outcomes(summary):
+    status = summary["status"]
+    if summary["verified"]:
+        publication = "verified-remote"
+    elif summary["pushed"] or status == "verify-incomplete":
+        publication = "unverified-remote"
+    elif summary["commitSha"]:
+        publication = "local-commit-only"
+    else:
+        publication = "not-published"
+
+    outcome = publication if publication != "not-published" else status
+    if summary["scopeInspected"] and not summary["planOnly"]:
+        if summary["holds"] and not summary["shipped"]:
+            outcome = "blocked-only"
+        elif summary["holds"] and summary["verified"]:
+            outcome = "partial-ship"
+        elif status == "noop" and summary["verified"]:
+            was_published = (summary["commitSha"] or summary["localSha"] != summary["remoteSha"]
+                             or summary["remoteAtScope"] != summary["remoteSha"])
+            outcome = "already-published-candidate" if was_published else "noop"
+    return outcome, publication
+
+
 def _one_click_finish(root, summary, out, code, *, live_foreign_lock=False):
-    summary["excludedCount"] = len(summary["excluded"])
+    excluded = {path for path, _ in summary["excluded"]}
+    held = set(summary["holds"])
+    quarantined = set(summary["quarantined"])
+    # Preserve both legacy lists while counting each quarantined path once.
+    summary["excludedCount"] = len(excluded)
+    summary["uniqueScopeCounts"] = {"excluded": len(excluded - quarantined), "held": len(held - quarantined),
+                                    "quarantined": len(quarantined), "total": len(excluded | held)}
+    summary["outcome"], summary["publicationStatus"] = _one_click_outcomes(summary)
+    summary["partialShip"] = summary["outcome"] == "partial-ship"
     if summary["holds"]:
         summary["nextActions"].append("보류된 파일의 사유를 확인한 뒤 소유 에이전트와 반영 범위를 조정하세요.")
     if summary["failedStep"] and not summary["nextActions"] and not summary.get("lockFailure"):
@@ -1324,6 +1371,9 @@ def _one_click_finish(root, summary, out, code, *, live_foreign_lock=False):
         try:
             git_ship_report.write_ship_receipt(root, summary, live_foreign_lock=live_foreign_lock)
         except OSError:
+            summary["receiptError"] = "receipt-write-failed"
+            summary["shipOutcome"] = summary["outcome"]
+            summary["outcome"] = "receipt-write-failed"
             summary["nextActions"].append("last-ship.json의 쓰기 권한을 확인하세요.")
             if not code:
                 summary.update(failedStep="report", error="receipt-write-failed")
@@ -1331,14 +1381,27 @@ def _one_click_finish(root, summary, out, code, *, live_foreign_lock=False):
     try:
         out("[8/8] 모든 단계 처리 완료 — 최종 반영 보고서를 출력합니다.")
         git_ship_report.print_final_summary(summary, out=out)
+        out(f"[결과] {summary['outcome']} · 게시: {summary['publicationStatus']}")
+        if summary["scopeInspected"]:
+            counts = summary["uniqueScopeCounts"]
+            out(f"[범위] 제외 {counts['excluded']}개 / 보류 {counts['held']}개 / "
+                f"격리 {counts['quarantined']}개 (총 {counts['total']}개)")
     except OSError:
         pass
     return code
 
 
+def _lock_seconds(name, default):
+    try:
+        seconds = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return seconds if math.isfinite(seconds) and seconds >= 0 else default
+
+
 def _one_click_wait_for_locks(root, locks, emit, summary):
-    slice_s = float(os.environ.get("AWX_SHIP_LOCK_SLICE_S", "30.0"))
-    max_wait_s = float(os.environ.get("AWX_SHIP_LOCK_MAX_WAIT_S", "180.0"))
+    slice_s = _lock_seconds("AWX_SHIP_LOCK_SLICE_S", 30.0)
+    max_wait_s = _lock_seconds("AWX_SHIP_LOCK_MAX_WAIT_S", 180.0)
     started = time.monotonic()
     next_report = started
     recovered = []
@@ -1402,12 +1465,12 @@ def _ls_remote_sha_bounded(g, root, remote, branch, *, retries=2, delay_s=1.0):
 def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                         allow_local_remote=False, max_retries=3, env_check_fn=None,
                         auth_check_fn=None, ownership_fn=None, scope_fn=None, scan_fn=None,
-                        commit_fn=None, sync_fn=None) -> int:
+                        commit_fn=None, sync_fn=None, non_interactive=False) -> int:
     """Ship scoped core changes using an isolated index and verified remote sync."""
     root = Path(root).resolve()
     summary = {"root": str(root), "planOnly": plan_only, "status": "plan" if plan_only else "error",
                "scopeInspected": False,
-               "holds": {}, "excluded": [], "remainingChanges": [], "nextActions": [],
+               "holds": {}, "excluded": [], "quarantined": {}, "remainingChanges": [], "nextActions": [],
                "shipped": 0, "domainCounts": {}, "commitSha": None, "pushed": False,
                "verified": None, "failedStep": None, "error": ""}
     step = "env"
@@ -1415,6 +1478,8 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
     env_check = env_check_fn or git_ship_env.check_environment
     ownership = ownership_fn or functools.partial(git_ship_concurrency.load_unified_ownership, allow_writer_fence=True)
     seen_fence = set()
+    publish_allowed = plan_only or _publish_allowed(non_interactive)
+    harness_seams = (auth_check_fn is not None or sync_fn is not None) and not non_interactive and not _agent_session()
 
     def _emit(text):
         try:
@@ -1438,6 +1503,10 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
         try:
             _emit("[1/8] Git 자동 반영 작업을 시작합니다 — 저장소 및 실행 환경을 확인합니다...")
             urls, is_local = _one_click_env(g, root, remote, allow_local_remote, env_check, summary)
+            if not is_local and not publish_allowed and not harness_seams:
+                step = "approval"
+                summary["nextActions"].append("AWX_PUBLISH_APPROVED=1 승인 후 다시 실행하세요.")
+                raise git_ship.ShipError(git_ship.EXIT_POLICY, "publish-approval-required")
             summary["localSha"] = git_ship.head_sha(g)
             _emit(f"[2/8] 저장소 확인 완료(브랜치: {summary['branch']}) — GitHub 인증 및 원격 상태를 확인합니다...")
             auth_check = auth_check_fn or git_ship_env.check_github_auth
@@ -1469,6 +1538,10 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                     step = "env"
                     previous_urls, was_local = urls, is_local
                     urls, is_local = _one_click_env(g, root, remote, allow_local_remote, env_check, summary)
+                    if not is_local and not publish_allowed and not harness_seams:
+                        step = "approval"
+                        summary["nextActions"].append("AWX_PUBLISH_APPROVED=1 승인 후 다시 실행하세요.")
+                        raise git_ship.ShipError(git_ship.EXIT_POLICY, "publish-approval-required")
                     if not is_local and (was_local or urls != previous_urls):
                         step = "auth"
                         _one_click_auth(g, root, remote, auth_check, summary)
@@ -1484,7 +1557,8 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
             remote_sha = _ls_remote_sha_bounded(
                 g, root, remote, summary["branch"], retries=2 if max_retries > 0 else 0)
             relation = "동일" if local_sha == remote_sha else ("SHA 다름" if remote_sha else "원격 브랜치 없음")
-            summary.update(localSha=local_sha, remoteSha=remote_sha, remoteComparison=relation)
+            summary.update(localSha=local_sha, remoteSha=remote_sha, remoteAtScope=remote_sha,
+                           remoteComparison=relation)
             step = "scope"
             _update_ship_stage(lock, step)
             _emit("[5/8] 반영 가능한 핵심 소스를 탐색하고 제외·보호 규칙을 검사합니다...")
@@ -1785,7 +1859,7 @@ def plan_only(root, git_exe, out=print):
         f"보류 {len(holds)}개 · 인덱스에서 뺄 {drop_staged}개 · "
         f"push 대상 {st['branch']} (앞 {_ab(st['ahead'])} / "
         f"뒤 {_ab(st['behind'])}) ==")
-    _hold_lines(holds, out, root=root)
+    _hold_lines(holds, out)
     return 0
 
 
@@ -1817,17 +1891,25 @@ def main(argv=None):
     args = build_arg_parser().parse_args(argv)
     _force_utf8()
     root = os.path.abspath(args.root)
-    git_exe = resolve_git_exe(args.git_exe)
+    explicit_git = args.git_exe if args.git_exe is not None else os.environ.get("AWX_GIT_EXE")
+    try:
+        git_exe = resolve_git_exe(explicit_git)
+        if explicit_git and git_ship_env._run(git_exe, None, ["--version"]).returncode != 0:
+            raise OSError("explicit Git executable failed")
+    except (OSError, subprocess.TimeoutExpired):
+        print("GIT_UNAVAILABLE: --git-exe 또는 AWX_GIT_EXE 실행 파일을 확인하세요.")
+        return git_ship.EXIT_POLICY
     if args.command:
         return git_tools_cli.dispatch(args, git_exe)
     if args.one_click:
-        return one_click_ship_flow(_OneClickGit(root, git_exe), root, plan_only=args.plan_only)
+        return one_click_ship_flow(_OneClickGit(root, git_exe), root, plan_only=args.plan_only,
+                                   non_interactive=args.non_interactive)
     if args.menu:
         g = git_ship.Git(root, git_exe)
         try:
             if args.menu == "6":
                 return 0 if pending_main_flow(g)["ok"] else git_ship.EXIT_POLICY
-            return release_main_flow(g, root, plan_only=args.plan_only or not _interactive_ok(args))
+            return release_main_flow(g, root, plan_only=args.plan_only or _agent_session() or not _interactive_ok(args))
         except git_ship.ShipError as e:
             print(f"main 반영 확인 실패: {e.message}")
             return e.code
@@ -1838,8 +1920,18 @@ def main(argv=None):
             print(f"git 상태를 읽지 못했어요: {e.message}")
             return e.code
     if args.auto:
-        return auto_ship_flow(git_ship.Git(root, git_exe), root, input_fn=lambda _p: "")
-    if not _interactive_ok(args):
+        g = git_ship.Git(root, git_exe)
+        if not _publish_allowed(args.non_interactive):
+            try:
+                urls = _ship_remote_urls(g, "origin")
+            except git_ship.ShipError as e:
+                print(e.message)
+                return e.code
+            if not _local_bare_remote(g, Path(root), urls):
+                print("publish-approval-required: AWX_PUBLISH_APPROVED=1")
+                return git_ship.EXIT_POLICY
+        return auto_ship_flow(g, root, input_fn=lambda _p: "")
+    if _agent_session() or not _interactive_ok(args):
         print(USAGE)
         return 2
     g = git_ship.Git(root, git_exe)

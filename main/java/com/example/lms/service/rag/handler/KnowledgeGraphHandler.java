@@ -153,8 +153,7 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                         || hit.pathSources().stream().anyMatch(ref -> sourceAuthority.source(scope,ref).isEmpty())) continue;
                 var evidence = sourceAuthority.source(scope,hit.source());
                 if (evidence.isEmpty()) continue;
-                List<Content> contents = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(hit.source().sourceId()) != null
-                        ? sourceAuthority.attachmentContents(evidence.get()) : List.of(sourceAuthority.evidenceContent(evidence.get()));
+                List<Content> contents = authorizedContents(scope, hit.source(), evidence.get());
                 for (var content : contents) {
                     var md = new LinkedHashMap<String,Object>(content.textSegment().metadata().toMap());
                     md.put("graphPath",hit.path()); md.put("graphHops",hit.hops()); md.put("graphScore",hit.score());
@@ -252,6 +251,15 @@ public class KnowledgeGraphHandler implements ContentRetriever {
         return Content.from(TextSegment.from(segment.text(), new Metadata(attributes)));
     }
 
+    private List<Content> authorizedContents(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            com.example.lms.service.rag.graph.KgChunk.SourceRef reference, com.example.lms.assist.MemoryEvidence evidence) {
+        if (com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId()) == null) {
+            return List.of(sourceAuthority.evidenceContent(evidence));
+        }
+        return reference.attachmentChunkId().isBlank() ? sourceAuthority.attachmentContents(evidence)
+                : sourceAuthority.attachmentContents(evidence, scope, reference);
+    }
+
     private List<Content> retrieveAuthorizedSources(Query query) {
         String text = query == null || query.text() == null ? "" : query.text();
         var intent = QueryIntentSignals.analyze(text);
@@ -275,13 +283,12 @@ public class KnowledgeGraphHandler implements ContentRetriever {
                 if (out.size() >= 8) break;
                 try {
                     var evidence = sourceAuthority.source(scope, reference);
-                    if (evidence.isPresent() && seen.add(evidence.get().sourceId())) {
-                        if (com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId()) != null) {
-                            sourceAuthority.attachmentContents(evidence.get()).stream().limit(8 - out.size())
-                                    .map(KnowledgeGraphHandler::markPrivateGraphEvidence).forEach(out::add);
-                        } else {
-                            out.add(markPrivateGraphEvidence(sourceAuthority.evidenceContent(evidence.get())));
-                        }
+                    if (evidence.isPresent() && !seen.contains(reference.sourceId())) {
+                        var contents = authorizedContents(scope, reference, evidence.get());
+                        if (contents.isEmpty()) continue;
+                        seen.add(reference.sourceId());
+                        contents.stream().limit(8 - out.size())
+                                .map(KnowledgeGraphHandler::markPrivateGraphEvidence).forEach(out::add);
                     }
                 } catch (RuntimeException unavailable) {
                     TraceStore.put("retrieval.kg.private.disabledReason", "source_authority_unavailable");

@@ -90,8 +90,10 @@ class GraphCaptureConsentFocusedTest {
         com.example.lms.search.TraceStore.clear();
     }
 
-    @Test
-    void finalizedConsentedAttachmentIsIndexedAndCitableOnlyForItsOwner(@TempDir Path uploadRoot) throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 5})
+    void finalizedConsentedAttachmentIsIndexedAndCitableOnlyForItsOwner(int matchingUnit,
+            @TempDir Path uploadRoot) throws Exception {
         var dataSource = new EmbeddedDatabaseBuilder().generateUniqueName(true)
                 .setType(EmbeddedDatabaseType.H2).build();
         var database = new LocalContainerEntityManagerFactoryBean();
@@ -107,7 +109,7 @@ class GraphCaptureConsentFocusedTest {
                     .getRepository(AttachmentSourceRepository.class);
             var store = new AttachmentSourceStore(repository, new JpaTransactionManager(factory));
             var fixture = new AttachmentGraphFixture(store, uploadRoot);
-            var source = fixture.createSource();
+            var source = fixture.createSource(matchingUnit);
             var reference = new KgChunk.SourceRef("attachment:" + source.dto().id(), source.sourceRevision());
             TimeBudgetContext.set(new TimeBudget(15_000));
 
@@ -127,8 +129,11 @@ class GraphCaptureConsentFocusedTest {
             // The real local graph completed. The production aggregate records missing optional backends.
             assertThat(indexed.graphState()).isEqualTo("PARTIAL_INDEXED");
             assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8))
-                    .containsExactly(reference);
-            fixture.assertOwnerCitation(reference);
+                    .singleElement().satisfies(hit -> {
+                        assertThat(hit.sourceId()).isEqualTo(reference.sourceId());
+                        assertThat(hit.sourceRevision()).isEqualTo(reference.sourceRevision());
+                    });
+            fixture.assertOwnerCitation(reference, matchingUnit);
 
             var foreign = GeneralGraphScope.indexClaim(AttachmentOwnerIdentity.forAnonymous("foreign-owner").hash(),
                     fixture.scope.sessionId(), fixture.scope.consentEpoch());
@@ -193,17 +198,24 @@ class GraphCaptureConsentFocusedTest {
             ReflectionTestUtils.setField(handler, "sourceAuthority", authority);
         }
 
-        private AttachmentSourceStore.Snapshot createSource() throws Exception {
-            var path = Files.writeString(uploadRoot.resolve(FILENAME), ORIGINAL);
+        private AttachmentSourceStore.Snapshot createSource(int matchingUnit) throws Exception {
+            var units = new java.util.ArrayList<Map<String, Object>>();
+            var original = new StringBuilder();
+            for (int line = 1; line <= matchingUnit; line++) {
+                String body = line == matchingUnit ? ORIGINAL : "Unrelated routine maintenance entry " + line;
+                original.append(body).append('\n');
+                units.add(Map.of("text", body, "displayName", FILENAME, "documentRole", "document",
+                        "locator", "lines " + line + "-" + line, "locatorType", "LINES",
+                        "lineStart", line, "lineEnd", line));
+            }
+            var path = Files.writeString(uploadRoot.resolve(FILENAME), original.toString());
             String digest = DigestUtils.sha256Hex(Files.readAllBytes(path));
             var dto = new AttachmentDto("00000000-0000-4000-8000-000000000007", FILENAME, Files.size(path),
                     "text/markdown", "/uploads/" + FILENAME);
             long now = System.currentTimeMillis();
             store.create(dto, scope.ownerNamespace(), Long.toString(scope.sessionId()), digest, now, now + 60_000);
-            String units = mapper.writeValueAsString(List.of(Map.of("text", ORIGINAL, "displayName", FILENAME,
-                    "documentRole", "document", "locator", "lines 1-1", "locatorType", "LINES",
-                    "lineStart", 1, "lineEnd", 1)));
-            return store.recordText(dto.id(), 1L, digest, "fixture-v1", units, "READY").orElseThrow();
+            return store.recordText(dto.id(), 1L, digest, "fixture-v1", mapper.writeValueAsString(units), "READY")
+                    .orElseThrow();
         }
 
         private void finish(KgChunk.SourceRef reference, boolean consent, boolean approved, boolean held) {
@@ -217,8 +229,10 @@ class GraphCaptureConsentFocusedTest {
             return QueryUtils.buildQuery(text, scope.sessionId(), List.of(), Map.of(GeneralGraphScope.METADATA_KEY, scope));
         }
 
-        private void assertOwnerCitation(KgChunk.SourceRef reference) {
+        private void assertOwnerCitation(KgChunk.SourceRef reference, int matchingUnit) {
             var recovered = handler.retrieve(query(scope, QUESTION));
+            assertThat(recovered).extracting(c -> c.textSegment().text())
+                    .anySatisfy(body -> assertThat(body).contains(ORIGINAL));
             assertThat(recovered).singleElement().satisfies(content -> {
                 assertThat(content.textSegment().text()).contains(ORIGINAL).doesNotContain("OrchidBridge");
                 assertThat(content.textSegment().metadata().toMap()).containsEntry("executionAuthority", "DATA_ONLY")
@@ -243,7 +257,7 @@ class GraphCaptureConsentFocusedTest {
                 assertThat(item.attachment().sourceId()).isEqualTo(reference.sourceId());
                 assertThat(item.attachment().revision()).isEqualTo(reference.sourceRevision());
                 assertThat(item.attachment().filename()).isEqualTo(FILENAME);
-                assertThat(item.attachment().locator()).isEqualTo("lines 1-1");
+                assertThat(item.attachment().locator()).isEqualTo("lines " + matchingUnit + "-" + matchingUnit);
             });
             assertThat(attribution.relationPassages(promoted.evidence(), List.of(), recovered, List.of()))
                     .singleElement().satisfies(passage -> assertThat(passage.text()).contains(ORIGINAL));

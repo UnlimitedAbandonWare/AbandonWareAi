@@ -85,6 +85,36 @@ class AttributionNaturalQueryTest {
     }
 
     @Test
+    void recentKoreanFeatureQueryKeepsExactEnglishPublisherReleaseNotes() {
+        String question = "언리얼 엔진에서 우선순위별로 꽤 괜찮은 기능이 무엇인가요? 최근 나온 것으로요.";
+        String announcement = "https://www.unrealengine.com/news/unreal-engine-5-8-is-now-available";
+        String documentation = "https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-8-release-notes";
+        String wrongVersion = documentation.replace("5-8-release-notes", "5-7-release-notes");
+        String mirror = documentation.replace("dev.epicgames.com", "dev.epicgames.example.org");
+        String passage = "Title: Unreal Engine 5.8 Release Notes\n\n"
+                + "Iris is production-ready and uses a replication system for networked games.";
+        Content old = webDoc(announcement, "언리얼 엔진 5.8은 최근 나온 월드 빌딩과 식생 제작 기능을 제공합니다.");
+        TraceStore.put("rag.dynamic.route", "dynamic");
+
+        var result = serviceWithThreshold(0.20).promoteForPromptDetailed(question,
+                List.of(old, webDoc(mirror, passage), webDoc(wrongVersion, passage), webDoc(documentation, passage)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+
+        assertEquals(List.of("W1", "W4"), result.evidence().stream().map(RagEvidenceMetadata::marker).toList());
+        assertEquals(List.of(announcement, documentation),
+                result.evidence().stream().map(RagEvidenceMetadata::source).toList());
+        assertFalse(com.example.lms.service.rag.auth.DomainProfileLoader.matchesLocalizedReleaseDocumentation(
+                "다른 엔진의 최근 기능을 알려 주세요", documentation, passage));
+
+        String pinnedVersion = "언리얼 엔진 5.6에서 최근 나온 기능 중 무엇을 먼저 추천하나요?";
+        var pinned = serviceWithThreshold(0.20).promoteForPromptDetailed(pinnedVersion,
+                List.of(webDoc(announcement.replace("5-8", "5-6"), "언리얼 엔진 5.6에서 최근 나온 기능과 추천 기준입니다."),
+                        webDoc(documentation, passage)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertFalse(pinned.evidence().stream().anyMatch(item -> documentation.equals(item.source())));
+    }
+
+    @Test
     void priorTurnNasaMissionSurvivesParticlesAndKeepsOnlyMatchingOfficialSource() {
         String question = "NASA의 아르테미스 I 임무, 목적이 뭐야? NASA 공식 출처 알려줘.";
         String support = "NASA used Artemis I to test the Orion spacecraft before crewed flights.";

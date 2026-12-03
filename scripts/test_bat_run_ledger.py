@@ -59,6 +59,36 @@ class BatRunLedgerTest(unittest.TestCase):
         self.assertIn("[REDACTED]", r["args"])
         self.assertEqual(r["head"], "abc1234")
 
+    def test_comma_semicolon_secret_redaction_args_error_summary_failure_reason(self):
+        cases = {
+            "password=abc,123;def ERR_01": "password=[REDACTED] ERR_01",
+            "token=abc,123;def ERR_02": "token=[REDACTED] ERR_02",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(brl._redact(raw, 300), expected)
+
+        rc = brl.main([
+            "append", "--phase", "end", "--bat", "Redact-Edge.bat",
+            "--args", "password=pwA,comma42;semiB token=tokC,comma99;semiD ERR_01",
+            "--exit", "9",
+            "--error-summary", "password=pwA,comma42;semiB ERR_02",
+            "--failure-reason", "token=tokC,comma99;semiD ERR_03"])
+        self.assertEqual(rc, 0)
+        row = _load(self.tmp)[0]
+        self.assertEqual(row["args"],
+                         "password=[REDACTED] token=[REDACTED] ERR_01")
+        self.assertEqual(row["errorSummary"], "password=[REDACTED] ERR_02")
+        self.assertEqual(row["failureReason"], "token=[REDACTED] ERR_03")
+        combined = "\n".join([row["args"], row["errorSummary"], row["failureReason"]])
+        for fragment in ("pwA", "comma42", "semiB", "tokC", "comma99", "semiD"):
+            self.assertNotIn(fragment, combined)
+
+    def test_preflight_cmd_has_zero_cmdcmdline_secret_sink(self):
+        preflight = os.path.join(HERE, "bat_policy_preflight.cmd")
+        with io.open(preflight, encoding="utf-8") as f:
+            src = f.read().lower()
+        self.assertEqual(src.count("cmdcmdline"), 0)
+
     def test_caller_rules(self):
         self.assertEqual(brl.detect_caller({"AWX_CALLER": "qa"}), "qa")
         self.assertEqual(brl.detect_caller({"DEVIN": "1"}), "devin")
@@ -249,6 +279,30 @@ class BatRunLedgerTest(unittest.TestCase):
         begins = [r for r in rows if r["phase"] == "begin"]
         self.assertEqual(begins[0]["bat"], "fake.bat")
         self.assertIn("arg1", begins[0]["args"])
+
+    def test_hook_redacts_unquoted_comma_semicolon_secret_args(self):
+        hook = os.path.join(HERE, "bat_run_hook.cmd")
+        bat = os.path.join(self.tmp, "secret-edge.bat")
+        with io.open(bat, "w", newline="\r\n") as f:
+            f.write("@echo off\r\n"
+                    "call \"%s\" begin \"%%~nx0\" %%*\r\n" % hook +
+                    "call \"%s\" end \"%%~nx0\" 0\r\n" % hook +
+                    "exit /b 0\r\n")
+        env = dict(os.environ, AWX_BATRUN_DIR=self.tmp, AWX_CALLER="test")
+        cmdexe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                              "System32", "cmd.exe")
+        p = subprocess.run([cmdexe, "/c", bat,
+                            "password=pwA,comma42;semiB",
+                            "token=tokC,comma99;semiD", "ERR_01"],
+                           capture_output=True, env=env)
+        self.assertEqual(p.returncode, 0)
+        rows = _load(self.tmp)
+        self.assertEqual(sorted(r["phase"] for r in rows), ["begin", "end"])
+        begin = [r for r in rows if r["phase"] == "begin"][0]
+        self.assertIn("arg1=[REDACTED]", begin["args"])
+        for fragment in ("password", "token", "pwA", "comma42", "semiB",
+                         "tokC", "comma99", "semiD"):
+            self.assertNotIn(fragment.lower(), begin["args"].lower())
 
     def test_hook_noop_without_python_path(self):
         """Missing python -> hook still exits 0 (no interference)."""

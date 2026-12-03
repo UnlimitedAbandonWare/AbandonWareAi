@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -56,6 +57,45 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
         late = agy_fleet_hook.managed_pre(ROOT, dict(payload, invocationNum=3))
         self.assertIn("yield to Codex", late["injectSteps"][0]["ephemeralMessage"])
         self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(payload, invocationNum=4)), {})
+
+    def test_bounded_support_uses_local_tools_without_fleet_handoff(self):
+        requests = (
+            "Fix the local MCP tool connection in this workspace",
+            "모든 MCP 연결 상태 확인",
+            "로컬 서버 18180 상태를 확인하고 이 프로젝트의 런처를 복구해 주세요.",
+            "Improve a small repo-local diagnostic tool and verify it",
+        )
+        for request in requests:
+            with self.subTest(request=request):
+                event = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-support",
+                         "lastUserInput": request, "invocationNum": 0}
+                note = agy_fleet_hook.managed_pre(ROOT, event)["injectSteps"][0]["ephemeralMessage"]
+                self.assertIn("agy_turn_cockpit", note)
+                self.assertIn("agy_batch_slice", note)
+                self.assertIn("check_live=true", note)
+                self.assertNotIn("agy_fleet_launch", note)
+                self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(event, invocationNum=3)), {})
+                hold = agy_fleet_hook.managed_pre(ROOT, dict(event, invocationNum=4, scopeChanged=True))
+                self.assertIn("yield to Codex", hold["injectSteps"][0]["ephemeralMessage"])
+
+    def test_support_terms_do_not_take_over_product_or_provider_denials(self):
+        event = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-mixed", "invocationNum": 0}
+        cases = (
+            {"lastUserInput": "Fix the MCP link and refactor product source across services"},
+            {"lastUserInput": "Check MCP and rewrite all Java services"},
+            {"lastUserInput": "MCP 연결 확인 후 애플리케이션 서비스 전부 다시 구현"},
+            {"lastUserInput": "MCP 연결을 확인한 다음 모든 스프링 서비스를 재작성해 주세요."},
+            {"lastUserInput": "MCP 연결 상태 확인", "access": "read-only", "authority": " production "},
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                note = agy_fleet_hook.managed_pre(ROOT, dict(event, **fields))["injectSteps"][0]["ephemeralMessage"]
+                self.assertIn("handoff_only=true", note)
+        for code in (401, 403, 429):
+            denied = dict(event, lastUserInput=f"MCP returned HTTP {code}; do not delegate.")
+            note = agy_fleet_hook.managed_pre(ROOT, denied)["injectSteps"][0]["ephemeralMessage"]
+            self.assertIn("Do not replay", note)
+            self.assertNotIn("agy_fleet_launch", note)
 
     def test_low_advisory_opt_in_extends_to_invocation_five_once(self):
         payload = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-low-advisory",
@@ -197,6 +237,42 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
                 self.assertFalse(agy_fleet_mcp.agy_fleet_pulse(f"commander:{root / 'outside.json'}")["ok"])
                 run.assert_not_called()
 
+    def test_commander_cursor_uses_shared_decision_and_is_read_only(self):
+        import devin_fleet_supervisor_helper as supervisor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "data/agent-handoff/devin-fleet/fixture.fleet-progress.json"
+            manifest.parent.mkdir(parents=True)
+            selector = f"commander:{manifest.relative_to(root).as_posix()}"
+            state = {"schema": agy_fleet_mcp.progress.SCHEMA, "executionOwner": "codex",
+                     "jobs": {"fixture": {"stage": "ACTIVE", "state": "PENDING", "run_id": "example"}}}
+            manifest.write_text(json.dumps(state), encoding="utf-8")
+            heartbeat = {"manifest": str(manifest), "status": "RUNNING", "pidAlive": True,
+                         "stale": False, "ageSec": 5, "intervalSec": 80}
+            with patch.object(agy_fleet_mcp, "ROOT", root), \
+                    patch.object(supervisor, "read_supervisor_state", return_value=heartbeat), \
+                    patch.object(agy_fleet_mcp, "_run_script") as run:
+                first = agy_fleet_mcp.agy_fleet_pulse(selector, decision_since="")
+                self.assertEqual(first["pollAfterSec"], 80)
+                self.assertEqual(first["counts"]["running"], 0)
+                self.assertEqual(first["counts"]["pending"], 1)
+                second = agy_fleet_mcp.agy_fleet_pulse(selector, decision_since=first["cursor"])
+                self.assertEqual(second, {"ok": True, "changed": False, "cursor": first["cursor"]})
+                heartbeat["stale"] = True
+                changed = agy_fleet_mcp.agy_fleet_pulse(selector, decision_since=first["cursor"])
+                self.assertEqual(changed["nextAction"], "RECONCILE_SUPERVISOR")
+                run.assert_not_called()
+
+    def test_managed_worktree_override_is_rejected_before_dispatch(self):
+        with patch.object(agy_fleet_mcp, "_run_script") as run, \
+                patch.object(agy_fleet_mcp.progress, "start_handoff") as start:
+            result = agy_fleet_mcp.agy_fleet_launch("fixture.plan.json", manifest_path="fixture.fleet-progress.json",
+                                                    worktree_root="outside-worktree")
+        self.assertEqual(result, {"ok": False, "reason": "progress-worktree-must-be-in-plan"})
+        run.assert_not_called()
+        start.assert_not_called()
+
     def test_first_supervisor_heartbeat_binds_manifest_before_advancing(self):
         progress = agy_fleet_mcp.progress
         with tempfile.TemporaryDirectory() as td:
@@ -280,6 +356,62 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
             self.assertLessEqual(len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")), 800)
             replay = agy_fleet_mcp.agy_fleet_sol_packet(ids, 12000)
             self.assertEqual(result["resumeHash"], replay["resumeHash"])
+
+    def test_evidence_batch_omits_only_the_requested_suffix_at_the_wire_limit(self):
+        ids = [f"20261203-000000-omitted-fixture-{index:06x}" for index in range(20)]
+        rows = [{"run_id": run_id, "state": "DONE", "accepted": True} for run_id in reversed(ids)]
+        evidence = {"ok": True, "resultAvailable": True, "summary": "verified", "verification": {}}
+        with patch.object(agy_fleet_mcp, "ds") as ds, \
+                patch.object(agy_fleet_mcp, "_fleet_evidence", return_value=evidence):
+            ds.batch_status.return_value = {"runs": rows}
+            capped = agy_fleet_mcp.agy_fleet_evidence_batch(ids, 800)
+            full = agy_fleet_mcp.agy_fleet_sol_packet(ids, 12000)
+
+        prefix = [entry["runId"] for entry in capped["packets"]]
+        self.assertGreater(len(prefix), 0)
+        self.assertGreater(capped["omitted"], 0)
+        self.assertEqual(prefix, ids[:len(prefix)])
+        self.assertEqual(capped["omitted"], len(ids) - len(prefix))
+        self.assertLessEqual(len(json.dumps(capped, ensure_ascii=False, indent=2).encode("utf-8")), 800)
+        self.assertEqual([entry["runId"] for entry in full["packets"]], ids)
+        self.assertEqual(full["omitted"], 0)
+        self.assertEqual(capped["resumeHash"], full["resumeHash"])
+
+    def test_sol_batch_loads_each_result_once_without_discarded_diagnostics(self):
+        ids = ["20261203-000000-batch-fixture-aaaaaa", "20261203-000000-batch-fixture-bbbbbb"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "fixture.py"
+            payload = b"# measured result\n"
+            source.write_bytes(payload)
+            rows = []
+            for run_id, state in zip(ids, ("DONE", "PENDING")):
+                run_dir = root / run_id
+                run_dir.mkdir()
+                (run_dir / "result.json").write_text(json.dumps({
+                    "status": "DONE", "summary": "fixture accepted", "accepted": True,
+                    "changedFiles": [source.name], "sha256": hashlib.sha256(payload).hexdigest(),
+                }), encoding="utf-8")
+                rows.append({"run_id": run_id, "state": state, "accepted": state == "DONE",
+                             "result_dir": str(run_dir)})
+            with patch.object(agy_fleet_mcp, "ROOT", root), patch.object(agy_fleet_mcp, "ds") as ds, \
+                    patch.object(agy_fleet_mcp.pkt, "load_result", wraps=agy_fleet_mcp.pkt.load_result) as load, \
+                    patch.object(agy_fleet_mcp.pkt, "atif_summary") as atif, \
+                    patch.object(agy_fleet_mcp.rebalancer, "_locate_via_devin_sub_ledger") as ledger, \
+                    patch.object(agy_fleet_mcp, "_fleet_native_trace") as trace, \
+                    patch.object(agy_fleet_mcp, "_retain_experience") as experience:
+                ds.batch_status.return_value = {"runs": rows}
+                result = agy_fleet_mcp.agy_fleet_sol_packet(ids)
+            ds.batch_status.assert_called_once_with(ids)
+            self.assertEqual(load.call_count, 2)
+            for probe in (atif, ledger, trace, experience):
+                probe.assert_not_called()
+            self.assertEqual([packet["runId"] for packet in result["packets"]], ids)
+            self.assertEqual([packet["state"] for packet in result["packets"]], ["DONE", "PENDING"])
+            for packet in result["packets"]:
+                self.assertTrue(packet["evidenceAvailable"])
+                self.assertEqual(packet["verification"]["verificationStatus"], "verified")
+                self.assertEqual(packet["summary"], "fixture accepted")
 
     def test_agy_fleet_pulse_reuses_the_rebalancer_snapshot(self):
         with tempfile.TemporaryDirectory() as td:
@@ -603,6 +735,27 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
                 self.assertFalse(res_hold["ok"])
                 self.assertEqual(res_hold["status"], "HOLD")
                 self.assertEqual(res_hold["reason"], "supervisor-start-unavailable")
+
+    def test_new_managed_launch_defaults_to_codex_and_preserves_an_existing_legacy_owner(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            directory = root / "data" / "agent-handoff" / "devin-fleet"
+            directory.mkdir(parents=True)
+            plan = directory / "support.plan.json"
+            manifest = directory / "support.fleet-progress.json"
+            plan.write_text("{}", encoding="utf-8")
+            with patch.object(agy_fleet_mcp, "ROOT", root), \
+                    patch.object(agy_fleet_mcp, "_run_script",
+                                 return_value={"ok": True, "status": "CONTINUE", "jobs": {}}) as run, \
+                    patch.object(agy_fleet_mcp.progress, "start_handoff", side_effect=OSError("unavailable")):
+                result = agy_fleet_mcp.agy_fleet_launch(str(plan), manifest_path=str(manifest))
+                self.assertIn("--handoff-only", run.call_args.args[1])
+                self.assertEqual(result["status"], "HOLD")
+
+                manifest.write_text(json.dumps({"schema": agy_fleet_mcp.progress.SCHEMA,
+                                                "executionOwner": "agy"}), encoding="utf-8")
+                agy_fleet_mcp.agy_fleet_launch(str(plan), manifest_path=str(manifest))
+                self.assertNotIn("--handoff-only", run.call_args.args[1])
 
     def test_pulse_preserves_review_detail_and_rejects_unsupported_schema(self):
         with tempfile.TemporaryDirectory() as td:

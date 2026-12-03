@@ -5,6 +5,7 @@ import com.example.lms.util.QueryTypeHeuristics;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.policy.GrokPromotionDiscovery;
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.ensemble.PreparedContextPacket;
 import com.example.lms.ensemble.SampledCandidate;
 import com.example.lms.trace.SafeRedactor;
@@ -18,6 +19,7 @@ import com.example.lms.domain.enums.VisionMode;
 import com.example.lms.guard.GuardProfile;
 import com.example.lms.service.ChatHistoryService.RecentHistoryTurn;
 import com.example.lms.service.FollowUpTopicCarryoverHelper;
+import com.example.lms.service.NoEvidenceChatFallback;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.domain.enums.AnswerMode;
 import com.example.lms.domain.enums.MemoryMode;
@@ -1143,6 +1145,24 @@ public class StandardPromptBuilder implements PromptBuilder {
 
         sb.append(sectionSpecBlock);
 
+        if (adaptiveDepth && !retrievalOffDirectMode && !futureTech && citableEvidenceAvailable
+                && ctx.conversationScope() == com.example.lms.service.ChatConversationContext.Scope.DEFAULT
+                && (ctx.queryDomain() == null || ctx.queryDomain().isLowRisk())
+                && answerMode != AnswerMode.FACT && ctx.guardProfile() != GuardProfile.SAFE
+                && ctx.guardProfile() != GuardProfile.STRICT
+                && SearchDecisionService.hasRecencyIntent(safeQuery)
+                && NoEvidenceChatFallback.isFeatureSelectionRequest(safeQuery)
+                && ctx.evidence().stream().anyMatch(item -> item != null && "WEB".equals(item.kind())
+                        && item.marker() != null && !item.marker().isBlank() && item.source() != null)) {
+            sb.append("""
+
+                    ### CURRENT FEATURE RECOMMENDATIONS
+                    - Use a short ranked list of up to four supported items in place of the default sections, tables, or minimum length.
+                    - Start each item with literal Markdown prefixes `1. `, `2. ` and so on. Keep the number, complete fact, and citation on the same line. Use a standalone factual sentence with the specific product and feature names from the cited passage and no separate item heading. Put the current web citation marker before the final punctuation.
+                    - Check version and release state separately against the same passage. State each only when it is established for that feature, retaining any experimental, preview, or platform qualification. Prefer specific named features in the publisher's release notes.
+                    - Explain the ordering as your recommendation in one short note about general adoption criteria. Keep new factual claims out of that note and omit features whose details cannot be confirmed.
+                    """);
+        }
 
 
         // [FUTURE_TECH FIX] Unreleased / rumor product mode (web-first, no refusal-only answers)
@@ -1173,8 +1193,9 @@ public class StandardPromptBuilder implements PromptBuilder {
                 + "\". Do NOT commit to a single homonym, foreign-language dictionary translation, or fictional character/team "
                 + "solely from pretraining knowledge. State what cannot be confirmed in the user's language. "
                 + "An alternative spelling, alias, translation, or transcription may help explain the uncertainty; "
-                + "present these only as possibilities when useful. Ask one brief clarifying question, such as the original spelling "
-                + "or where the name appeared. Do not guess attributes, cite URLs, or claim that a search completed.\n";
+                + "present these only as possibilities when useful. Use clues already supplied in the question, conversation, "
+                + "or attachment observations. Ask a brief clarifying question only if an essential clue is still missing after "
+                + "permitted research. Do not guess attributes, invent URLs, or claim that a search completed.\n";
     }
 
     private static void appendUnresolvedEntityDisambiguationRule(StringBuilder sb, PromptContext ctx) {

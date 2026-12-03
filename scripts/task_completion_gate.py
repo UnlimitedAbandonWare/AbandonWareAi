@@ -549,7 +549,7 @@ def next_recovery_probe(root, binding, used):
     if doc["taskStatus"] != "active" or not matches_contract(binding, doc):
         return None
     for item in doc["remaining"]:
-        if not isinstance(item, dict) or work_status(item) in {"BLOCKED", "COMPLETED"}:
+        if not isinstance(item, dict) or work_status(item) == "COMPLETED" or has_external_evidence(item):
             continue
         probe = item.get("nextProbe")
         if not isinstance(probe, dict):

@@ -3,6 +3,9 @@ package com.example.lms.service;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.orchestration.OrchestrationHints;
+import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.rag.detector.QueryRiskClassifier;
+import com.example.lms.service.rag.detector.RiskBand;
 import com.example.lms.search.SearchQueryConstraints;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.guard.GuardContextHolder;
@@ -172,7 +175,21 @@ final class ChatWebRetrievalStep {
             TraceStore.inc("rag.dynamic.searchCalls");
             fused = hybrid.retrieve(hasPlan ? queries : request.planned(), plateLimit, sessionIdLong, metaHints);
         }
-        if (approvedToolWebEvidence != null || prefetched.isEmpty()) return fused;
+        if (approvedToolWebEvidence != null) return fused;
+        if (prefetched.isEmpty()) {
+            if (request.useWebOnly() && !forceLightSearchMode && route == DynamicRagRoute.WEB_SEARCH_RAG
+                    && queries.size() == 1 && fused != null && !fused.isEmpty()) {
+                var operands = comparisonOperands(finalQuery);
+                if (operands.size() == 2) {
+                    var missing = operands.stream()
+                            .filter(operand -> fused.stream().noneMatch(doc -> mentionsWithLocator(doc, operand)))
+                            .toList();
+                    return recoverComparisonGap(request, primaryQuery, primaryQuery, fused, operands, missing,
+                            webSearchRetriever, optionalFallback);
+                }
+            }
+            return fused;
+        }
         TraceStore.put("retrieval.web.matchedPrefetch.used", true);
         if (fused == null || fused.isEmpty()) return prefetched;
         return mergePrefetch(prefetched, fused, comparisonOperands, missingOperands, plateLimit);
@@ -188,7 +205,14 @@ final class ChatWebRetrievalStep {
     private static List<Content> recoverComparisonGap(Request request, String primaryQuery, String prefetchQuery,
             List<Content> prefetched, List<ScopedEntity> operands, List<ScopedEntity> missing,
             ContentRetriever webSearch, BooleanSupplier optionalFallback) {
-        if (operands.size() != 2 || missing.size() != 1 || request.limit() < 2) return prefetched;
+        if (operands.size() != 2 || missing.size() > 1 || request.limit() < 2) return prefetched;
+        WebSearchRetriever authorityRetriever = webSearch instanceof WebSearchRetriever standard ? standard : null;
+        ScopedEntity authorityTarget = missing.isEmpty()
+                ? missingOfficialOperand(request, prefetched, operands, authorityRetriever) : null;
+        boolean authorityGap = authorityTarget != null;
+        if (missing.isEmpty() && !authorityGap) return prefetched;
+        ScopedEntity target = authorityGap ? authorityTarget : missing.get(0);
+        if (authorityGap) TraceStore.put("rag.dynamic.comparisonAuthorityGap", true);
         var hints = request.hints();
         var metadata = request.metadata();
         var guard = GuardContextHolder.get();
@@ -198,6 +222,9 @@ final class ChatWebRetrievalStep {
                 || (guard != null && (guard.isOfficialOnly() || guard.getDomainProfile() != null))
                 || Boolean.parseBoolean(Objects.toString(metadata.get("officialOnly"), "false"))
                 || metadata.get("domainProfile") != null
+                || terminalComparisonProviderReceipt()
+                || "live".equals(TraceStore.get("web.codex.control"))
+                || "only".equals(TraceStore.get("web.codex.control"))
                 // The standard retriever cannot enforce an explicitly pinned prefetch scope.
                 || !canonicalScopeValues(metadata.get("webProviders")).isEmpty()
                 || !canonicalScopeValues(metadata.get("webFilterScope")).isEmpty()
@@ -206,7 +233,8 @@ final class ChatWebRetrievalStep {
             return prefetched;
         }
 
-        String alternate = missing.get(0).searchTerms();
+        String alternate = target.searchTerms();
+        if (authorityGap) alternate += target.name().matches("(?s).*\\p{IsHangul}.*") ? " 공식 자료" : " official sources";
         if (logicalQuery(alternate).equals(logicalQuery(primaryQuery))
                 || logicalQuery(alternate).equals(logicalQuery(prefetchQuery))
                 || !SearchQueryConstraints.preserves(request.query(), alternate)
@@ -241,14 +269,23 @@ final class ChatWebRetrievalStep {
         TimeBudgetContext.set(current == null ? new TimeBudget(budget) : current.cappedTo(budget));
         TraceStore.putInternal("web.answerReserveMs", 0L);
         try {
-            ChatRunExecutionContext.reportRagStage("search_expansion_started", "missing comparison operand");
-            var found = searchWeb(query, false, null, webSearch);
-            if (found == null || found.stream().noneMatch(doc -> mentionsWithLocator(doc, missing.get(0)))) {
-                TraceStore.put("rag.dynamic.comparisonGapSearch", "no_complement");
+            ChatRunExecutionContext.reportRagStage("search_expansion_started",
+                    authorityGap ? "missing official comparison evidence" : "missing comparison operand");
+            List<Content> found;
+            if (authorityGap) {
+                TraceStore.inc("rag.dynamic.searchCalls");
+                found = authorityRetriever.retrieveComparisonAuthority(query).stream()
+                        .filter(doc -> mentionsWithLocator(doc, target))
+                        .filter(authorityRetriever::isCleanOfficialComparisonSource).toList();
+            } else {
+                found = searchWeb(query, false, null, webSearch);
+            }
+            if (found == null || found.stream().noneMatch(doc -> mentionsWithLocator(doc, target))) {
+                TraceStore.put("rag.dynamic.comparisonGapSearch", authorityGap ? "authority_not_found" : "no_complement");
                 return prefetched;
             }
-            TraceStore.put("rag.dynamic.comparisonGapSearch", "recovered");
-            return mergePrefetch(prefetched, found, operands, missing, request.limit());
+            TraceStore.put("rag.dynamic.comparisonGapSearch", authorityGap ? "authority_recovered" : "recovered");
+            return mergePrefetch(prefetched, found, operands, List.of(target), request.limit());
         } catch (java.util.concurrent.CancellationException cancelled) {
             throw cancelled;
         } catch (RuntimeException unavailable) {
@@ -261,6 +298,39 @@ final class ChatWebRetrievalStep {
         }
     }
 
+    private static ScopedEntity missingOfficialOperand(Request request, List<Content> prefetched,
+            List<ScopedEntity> operands, WebSearchRetriever retriever) {
+        var intent = QueryIntentSignals.analyze(request.query());
+        var guard = GuardContextHolder.get();
+        if (retriever == null || !intent.comparisonOnly() || intent.hasNegationOrException()
+                || org.springframework.util.StringUtils.hasText(intent.conditionQualifier())
+                || QueryRiskClassifier.classify(request.query(), null) == RiskBand.HIGH
+                || (guard != null && guard.isSensitiveTopic())) {
+            return null;
+        }
+        try {
+            if (!retriever.comparisonSourcesUncertain(prefetched)) return null;
+            var official = prefetched.stream().filter(retriever::isCleanOfficialComparisonSource).toList();
+            return operands.stream()
+                    .filter(operand -> official.stream().noneMatch(doc -> mentionsWithLocator(doc, operand)))
+                    .findFirst().orElse(null);
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            TraceStore.put("rag.dynamic.comparisonGapSearch", "authority_unavailable");
+            return null;
+        }
+    }
+
+    private static boolean terminalComparisonProviderReceipt() {
+        return List.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.openai.attempt.runs", "web.exa.runs")
+                .stream().map(TraceStore::get)
+                .flatMap(value -> value instanceof List<?> records ? records.stream() : java.util.stream.Stream.empty())
+                .filter(Map.class::isInstance).map(Map.class::cast)
+                .map(record -> Objects.toString(record.get("httpStatus"), ""))
+                .anyMatch(status -> status.equals("401") || status.equals("403") || status.equals("429"));
+    }
+
     private static boolean webHardDown(OrchestrationHints hints) {
         return hints.isWebRateLimited()
                 || Boolean.TRUE.equals(TraceStore.get("web.hardDown"))
@@ -268,7 +338,9 @@ final class ChatWebRetrievalStep {
                 || Boolean.TRUE.equals(TraceStore.get("orch.webRateLimited"))
                 || TraceStore.getLong("web.await.skipped.count") >= 2
                 || List.of("webSearch.providerFailureClass", "webSearch.failureClass", "web.failureClass",
-                        "web.naver.failureClass", "web.brave.failureReason", "web.brave.httpStatus").stream()
+                        "web.naver.failureClass", "web.brave.failureReason", "web.brave.httpStatus",
+                        "web.analyze.plannedSearch.failureReason", "web.analyze.partialSearch.failureReason",
+                        "web.analyze.fallbackSearch.failureReason").stream()
                         .map(key -> Objects.toString(TraceStore.get(key), "").toLowerCase(Locale.ROOT))
                         .anyMatch(status -> status.contains("auth") || status.contains("rate_limit")
                                 || status.contains("rate-limit") || status.matches("(?:http-)?(?:401|403|429)"));
@@ -288,7 +360,8 @@ final class ChatWebRetrievalStep {
                     .findFirst();
             if (complementary.isPresent()) {
                 var carried = prefetched.stream().filter(doc -> comparisonOperands.stream()
-                        .anyMatch(entity -> mentionsWithLocator(doc, entity))).findFirst().orElse(prefetched.get(0));
+                        .anyMatch(entity -> !missingOperands.contains(entity) && mentionsWithLocator(doc, entity)))
+                        .findFirst().orElse(prefetched.get(0));
                 TraceStore.put("rag.dynamic.comparisonEvidenceRecovered", true);
                 return java.util.stream.Stream.concat(java.util.stream.Stream.of(carried, complementary.get()),
                         java.util.stream.Stream.concat(prefetched.stream(), fused.stream()))

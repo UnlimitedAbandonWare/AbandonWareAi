@@ -93,14 +93,15 @@ class FleetProgressTests(unittest.TestCase):
                                             on_finding={"from": "first", "code": "missing-proof"}))
         self.assertEqual(self.advance()[0], 2)
 
-    def test_finding_followup_skips_if_another_dependency_fails(self):
+    def test_finding_followup_holds_when_another_required_dependency_fails(self):
         self.write_plan(task("first"), task("required"), task("successor", after=["required"],
                         on_finding={"from": "first", "code": "missing-proof"}))
         self.advance()
         self.complete("required", accepted=False, state="FAILED")
         _, report = self.advance()
         self.assertEqual(report["jobs"]["first"]["stage"], "ACTIVE")
-        self.assertEqual(report["jobs"]["successor"]["stage"], "SKIPPED")
+        self.assertEqual(report["jobs"]["successor"]["stage"], "DEPENDENCY_HOLD")
+        self.assertEqual(report["jobs"]["successor"]["dependencyHolds"], ["required"])
         self.assertNotIn("successor", self.dispatched)
 
     def test_campaign_launch_stops_at_the_actual_process_boundary(self):
@@ -511,6 +512,14 @@ def load_rec(rid):
                 "allowed_paths": ["scripts/edit.py"], "registrationBinding": binding}
         self.assertEqual(progress.lookup_registrations({"edit": spec}, bridge), {"edit": rid})
         self.assertEqual(progress.lookup_registrations({"edit": {**spec, "registrationBinding": {}}}, bridge), {})
+        native_spec = {**spec, "requireNativeDevin": True, "model": "swe-2-1-max"}
+        self.assertEqual(progress.lookup_registrations({"edit": native_spec}, bridge), {})
+        bridge.write_text(bridge.read_text(encoding="utf-8").replace(
+            "'access': 'edit'", "'requireNativeDevin': True, 'access': 'edit'"), encoding="utf-8")
+        self.assertEqual(progress.lookup_registrations({"edit": native_spec}, bridge), {})
+        bridge.write_text(bridge.read_text(encoding="utf-8").replace(
+            "'access': 'edit'", "'requestedModel': 'swe-2-1-max', 'access': 'edit'"), encoding="utf-8")
+        self.assertEqual(progress.lookup_registrations({"edit": native_spec}, bridge), {"edit": rid})
 
     def test_unconfirmed_registration_reaches_hold_without_duplicate(self):
         self.write_plan(task("first"), task("next", after=["first"]))
@@ -875,7 +884,7 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.assertEqual(result[1]["reason"], "use-advance-for-progress-plan")
         self.assertEqual(self.dispatched, [])
 
-    def test_confirmed_failure_activates_only_the_preapproved_repair(self):
+    def test_confirmed_failure_starts_repair_but_requires_original_acceptance_for_dependents(self):
         self.write_plan(task("validate"), task("repair", on_failure=["validate"]),
                         task("success", after=["validate"]))
         self.advance()
@@ -885,7 +894,10 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.complete("repair")
         result = self.advance()[1]
         self.assertEqual((result["status"], result["jobs"]["success"]["stage"]),
-                         ("READY_FOR_REVIEW", "SKIPPED"))
+                         ("HOLD", "DEPENDENCY_HOLD"))
+        self.assertEqual(result["jobs"]["success"]["dependencyHolds"], ["validate"])
+        self.assertEqual(result["jobs"]["repair"]["stage"], "PASS")
+        self.assertEqual(result["jobs"]["validate"]["stage"], "FAIL")
 
     def test_rate_limit_and_unaccepted_done_cannot_launch_dependents(self):
         self.write_plan(task("limited"), task("unaccepted"), task("repair", on_failure=["limited"]),
@@ -1127,6 +1139,49 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.assertTrue(out["finalization"]["ok"])
         sup_doc = json.loads((mf.with_name(mf.name + ".supervisor") / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(sup_doc["cycle"], 6)
+
+    def test_finalize_preserves_manifest_advanced_during_review(self):
+        import devin_fleet_supervisor_helper as sup
+
+        path = self.root / "competing.fleet-progress.json"
+        old = {"schema": progress.SCHEMA, "jobs": {"job": {"run_id": "before"}}}
+        new = {"schema": progress.SCHEMA, "jobs": {"job": {"run_id": "new-tick-run"}}}
+        path.write_text(json.dumps(old), encoding="utf-8")
+
+        summarize = sup.summarize_progress_jobs
+
+        def complete_review(jobs):
+            path.write_text(json.dumps(new), encoding="utf-8")
+            return summarize(jobs)
+
+        with patch.object(sup, "summarize_progress_jobs", side_effect=complete_review):
+            code, result = sup.finalize_progress_manifest(path)
+
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), new)
+        self.assertEqual((code, result["reason"]), (1, "manifest-changed"))
+        nonfile = self.root / "directory.fleet-progress.json"
+        nonfile.mkdir()
+        self.assertEqual(sup.finalize_progress_manifest(nonfile),
+                         (1, {"ok": False, "reason": "manifest_not_found"}))
+
+    def test_finalize_busy_manifest_does_not_verify_runtime_tickets(self):
+        from unittest.mock import Mock
+        import devin_fleet_supervisor_helper as sup
+
+        path = self.root / "held.fleet-progress.json"
+        manifest = {"schema": progress.SCHEMA, "solReview": {"stage": "PASS"},
+                    "jobs": {"job": {"stage": "PASS", "state": "DONE", "run_id": "r1",
+                                     "access": "edit", "released": True, "verifyTicketId": "ticket-1"}}}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        verifier = Mock()
+        store = sup.coord.Store(path.with_name(path.name + ".lock"))
+
+        with store.mutex():
+            code, result = sup.finalize_progress_manifest(path, verify_chat=True, orch_mod=verifier)
+
+        self.assertEqual((code, result["reason"]), (1, "manifest-finalize-busy"))
+        verifier.run_verify_cycle.assert_not_called()
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), manifest)
 
     def test_d1_through_d5_handoff_and_finalize_guards(self):
         from unittest import mock

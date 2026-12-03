@@ -66,3 +66,9 @@ def test_exact_status_counts_execution_delivery_and_acceptance_separately(tmp_pa
     complete_prior = {**data, "observed": data["requested"]}
     complete = metrics.compare_metrics(report(complete_prior), report(later))["exactStatus"]
     assert complete["stageCounts"]["accepted"]["delta"] == 1
+
+    disjoint = {**later, "cohortSha256": "another-cohort"}
+    mismatch = metrics.compare_metrics(report(complete_prior), report(disjoint))["exactStatus"]
+    assert mismatch["sameRegistrationCohort"] is False
+    assert mismatch["stageCounts"]["accepted"] == {"before": 1, "after": 2, "delta": None}
+    assert mismatch["ratesPct"]["acceptedPerRegistrationPct"]["delta"] is None

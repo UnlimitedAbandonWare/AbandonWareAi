@@ -76,7 +76,7 @@ public class GraphRagChunkingService {
                     // Every entity is an exact original span. No injected NER/model call in this lane.
                     var entities=names.stream().filter(piece::contains).limit(8)
                         .map(name->new KgChunk.KgEntity(name,"ENTITY","general",0.55d)).toList();
-                    var chunk=new KgChunk(stableId("attachment",sid,piece,reference.sourceId(),chunks.size()),
+                    var chunk=new KgChunk(attachmentChunkId(sid,piece,reference.sourceId(),chunks.size()),
                         sid,piece,entities,coOccurrenceRelations(entities),"general",confidenceFor(entities),
                         Instant.now(),"ATTACHMENT","BRAIN_STATE","CONVERSATION","brain_state")
                         .withSource(scope,original.get());
@@ -926,6 +926,10 @@ public class GraphRagChunkingService {
     }
 
     private List<String> splitToBrainSize(String text) {
+        return splitToBrainSize(text, properties);
+    }
+
+    static List<String> splitToBrainSize(String text, BrainStateProperties properties) {
         if (!StringUtils.hasText(text)) {
             return List.of();
         }
@@ -1110,6 +1114,10 @@ public class GraphRagChunkingService {
         String material = safeSession(sessionId) + "|" + normalizeSourceTag(sourceTag) + "|" + index + "|"
                 + BrainStateText.hash12(text);
         return prefix + ":" + DigestUtils.sha1Hex(material);
+    }
+
+    static String attachmentChunkId(String sessionId, String text, String sourceId, int index) {
+        return stableId("attachment", sessionId, text, sourceId, index);
     }
 
     private static void traceSuppressed(String stage, Exception ex) {

@@ -1,6 +1,6 @@
 # Unified Agent Observation & Command System (`Agent Eye`)
 
-> Updated: 2026-12-02 KST · Schema: `awx.agent-eye.v1` / `awx.agent-eye.delta.v1` / `awx.agent-eye.admission.v1` / `awx.agent-eye.server-guard.v1`
+> Updated: 2026-12-03 KST · Schema: `awx.agent-eye.v1` / `awx.agent-eye.delta.v1` / `awx.agent-eye.admission.v1` / `awx.agent-eye.server-guard.v1`
 
 ## 1. Architecture Overview ("에이전트 공통의 눈")
 
@@ -34,6 +34,10 @@ var/agent-eye/latest_snapshot.json  +  var/agent-eye/history/seq_NNNNNN.json
 | `scripts/agent_obs_cli.py` | Standalone `-B` CLI (`summary`, `admission`, `agent`, `task`, `port`, `delta`, `server-guard`, `verify-restart`) |
 
 ## 3. MCP & CLI Query Usage
+
+A recent SOL artifact directory with a matching live Codex output path projects `RUNNING`. Collectors hash the output path before trimming the command line. With no matching process, a nonempty result projects `RETURNED`, and an unconfirmed result remains `DELIVERY_UNKNOWN`. Independent verification supplies acceptance for returned work.
+
+For a Devin run awaiting late result publication, the rebalancer retains the original registration ID and returns `RECONCILE_DELIVERY`. Legacy completion holds the claim until the result is published and treats duplicate status rows for one ID as unobserved. Read that exact status again when a new result receipt appears. Use the [Desktop command map](../../UAW.txt) for the intervention and handoff sequence.
 
 - **MCP (`agy_fleet`, 10-tool invariant preserved)**:
   - `agy_turn_cockpit(focus="eye:summary")`

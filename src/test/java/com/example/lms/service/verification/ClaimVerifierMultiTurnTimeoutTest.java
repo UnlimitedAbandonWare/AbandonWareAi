@@ -9,6 +9,8 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
@@ -202,6 +204,70 @@ class ClaimVerifierMultiTurnTimeoutTest {
             assertTrue(result.retainedSupportedSubset());
             assertFalse(result.acceptedForMemory());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ordinaryPartialListKeepsExactCitationsAtTheirOriginalRanks(boolean overflow) {
+        String third = "Alpha uses the insulated assembly. [W2](https://example.org/assembly)";
+        String rejected = "Alpha includes a power generator. [W1](https://example.org/alpha)";
+        String draft = (overflow ? "General introduction.\n".repeat(17) : "")
+                + "1. " + CITED_DRAFT + "\n2. " + rejected + "\n3. " + third;
+        AtomicInteger calls = new AtomicInteger();
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                calls.incrementAndGet();
+                return reply(overflow ? "{\"verdicts\":[true,false,true]}"
+                        : "{\"verdicts\":[false,true,false,false,false,true],"
+                                + "\"replacements\":[null,null,null,null,null,null]}");
+            }
+        };
+
+        var result = new ClaimVerifierService(judge, null)
+                .verifyOrdinaryAttributedSubset(QUESTION, draft, "answer-model", rebindingPassages());
+
+        assertEquals(1, calls.get());
+        assertTrue(result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        assertEquals("**1.** " + CITED_DRAFT + "\n\n**3.** " + third, result.verifiedAnswer());
+    }
+
+    @Test
+    void ordinaryPartialListKeepsVerifiedIntroductionAndOriginalRanks() {
+        String intro = "Alpha is included in the product lineup. [W1](https://example.org/alpha)";
+        String third = "Alpha uses the insulated assembly. [W2](https://example.org/assembly)";
+        String rejected = "Alpha includes a power generator. [W1](https://example.org/alpha)";
+        String draft = intro + "\n\n1. " + CITED_DRAFT + "\n2. " + rejected + "\n3. " + third;
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                return reply("{\"verdicts\":[true,false,true,false,false,false,true]}");
+            }
+        };
+
+        var result = new ClaimVerifierService(judge, null)
+                .verifyOrdinaryAttributedSubset(QUESTION, draft, "answer-model", rebindingPassages());
+
+        assertTrue(result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(intro + "\n\n**1.** " + CITED_DRAFT + "\n\n**3.** " + third, result.verifiedAnswer());
+    }
+
+    @Test
+    void ordinaryPartialListLeavesAmbiguousRepeatedClaimUnranked() {
+        String rejected = "Alpha includes a power generator. [W1](https://example.org/alpha)";
+        String draft = "1. " + CITED_DRAFT + "\n2. " + rejected + "\n\n" + CITED_DRAFT;
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                return reply("{\"verdicts\":[false,true,false,false,true]}");
+            }
+        };
+
+        var result = new ClaimVerifierService(judge, null)
+                .verifyOrdinaryAttributedSubset(QUESTION, draft, "answer-model", rebindingPassages());
+
+        assertTrue(result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        assertEquals(CITED_DRAFT + " " + CITED_DRAFT, result.verifiedAnswer());
     }
 
     @Test

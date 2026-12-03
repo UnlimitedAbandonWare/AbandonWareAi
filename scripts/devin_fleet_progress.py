@@ -77,6 +77,10 @@ for name, spec in json.load(sys.stdin).items():
                 and record.get("workIdentity") == identity and record.get("access") == access
                 and sorted(record.get("allowedPaths") or []) == sorted(paths)
                 and record.get("campaign") == spec.get("campaign")
+                and (spec.get("requireNativeDevin") is not True or (
+                    record.get("requireNativeDevin") is True and not record.get("fallback")
+                    and (spec.get("model") not in bridge["ALLOWED_MODELS"]
+                         or record.get("requestedModel") == spec["model"])))
                 and record.get("workBinding") == spec["registrationBinding"] and not record.get("dryRun")):
             ids.add(rid)
     if len(ids) == 1:
@@ -155,9 +159,13 @@ def is_progress_path(path):
     return str(path).lower().endswith(".fleet-progress.json")
 
 
-def has_progress_tasks(tasks):
-    fields = {"after", "dependsOn", "depends_on", "on_failure", "existing_run_id"}
-    return any(isinstance(task, dict) and fields.intersection(task) for task in tasks)
+def has_progress_tasks(plan):
+    tasks = plan.get("tasks", []) if isinstance(plan, dict) else plan
+    if isinstance(plan, dict) and plan.get("workspaceRoot"):
+        return True
+    fields = {"after", "dependsOn", "depends_on", "on_failure", "on_finding", "existing_run_id", "executionContracts"}
+    return any(isinstance(task, dict) and (fields.intersection(task) or task.get("requireNativeDevin") is True)
+               for task in tasks)
 
 
 def add_parser(subparsers):
@@ -266,6 +274,10 @@ def observe_native_review(state, job, row, reason, deadline, root, bridge):
 def load_plan(path, fleet, namespace):
     data = path.read_bytes()
     doc = json.loads(data.decode("utf-8-sig"))
+    return hashlib.sha256(data).hexdigest(), *normalize_plan(doc, fleet, namespace)
+
+
+def normalize_plan(doc, fleet, namespace, **validation_options):
     raw = doc.get("tasks") if isinstance(doc, dict) else doc
     if not isinstance(raw, list) or not 1 <= len(raw) <= fleet.MAX_WORKERS:
         raise ValueError("plan-missing-tasks")
@@ -323,10 +335,11 @@ def load_plan(path, fleet, namespace):
             seen_worktrees.add(wt_key)
         specs.append(spec_row)
     ancestors = dependency_closure(dependencies)
-    norms, issues, conflicts = fleet.validate_plan(specs, auto_route=True)
+    norms, issues, conflicts = fleet.validate_plan(specs, **{"auto_route": True, **validation_options})
     if issues:
         raise ValueError("fleet-plan-invalid")
     names = [task["worker"] for task in raw]
+    validate_execution_contracts(raw, norms, ancestors)
     for norm in norms:
         index = norm["index"]
         if names[index] in findings:
@@ -340,7 +353,25 @@ def load_plan(path, fleet, namespace):
         if first not in ancestors[second] and second not in ancestors[first]:
             raise ValueError("concurrent-edit-scope-overlap")
     ordered = order_workers_for_launch(norms)
-    return hashlib.sha256(data).hexdigest(), [(names[n["index"]], n) for n in ordered], dependencies, seeds
+    return [(names[n["index"]], n) for n in ordered], dependencies, seeds
+
+
+def validate_execution_contracts(raw, norms, ancestors):
+    groups = {}
+    for spec in norms:
+        task = raw[spec["index"]]
+        tags = task.get("executionContracts", [])
+        if not isinstance(tags, list) or any(not isinstance(tag, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", tag)
+                                             for tag in tags):
+            raise ValueError("execution-contract-id-invalid")
+        name = task["worker"]
+        for tag in set(tags):
+            group = groups.setdefault(tag, [])
+            writes = spec["access"] == "edit"
+            if any((writes or other_writes) and other not in ancestors[name] and name not in ancestors[other]
+                   for other, other_writes in group):
+                raise ValueError("execution-contract-requires-dependency")
+            group.append((name, writes))
 
 
 def dependency_closure(dependencies):
@@ -448,6 +479,9 @@ def recover_registrations(jobs, specs, fleet):
             uncertain[name]["goal"] = job["registrationGoal"]
         if spec.get("campaign"):
             uncertain[name]["campaign"] = spec["campaign"]
+        if spec.get("requireNativeDevin") is True:
+            uncertain[name]["requireNativeDevin"] = True
+            uncertain[name]["model"] = spec.get("model")
     if not uncertain:
         return changed
     found = lookup_registrations(uncertain, fleet.offload.DEVIN_SUB)
@@ -579,6 +613,15 @@ def receipt_outcome(status, receipt, expected):
     return None
 
 
+def receipt_checklist_mismatch(receipt, expected):
+    result = receipt.get("result_json")
+    checks = result.get("acceptance") if isinstance(result, dict) else None
+    return (receipt.get("ok") is True and isinstance(checks, list) and bool(checks)
+            and all(isinstance(row, dict) and row.get("result") == "PASS"
+                    and isinstance(row.get("evidence"), str) and row["evidence"].strip() for row in checks)
+            and sorted(str(row.get("check") or "").strip() for row in checks) != sorted(expected))
+
+
 def _path_key(path):
     return os.path.normcase(os.path.normpath(str(path))).replace("\\", "/").rstrip("/")
 
@@ -707,6 +750,8 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
                 if fld in row and row.get(fld) is not None:
                     job[fld] = row[fld]
         job.pop("blockerReason", None)
+        if job.get("failureClass") == "ACCEPTANCE_CHECKLIST_MISMATCH":
+            job.pop("failureClass")
         if classify_on and row:
             from scripts.orch.dyn import resilience_governor as gov
             diag = gov.classify_failure({**job, **row})
@@ -747,6 +792,9 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
         job["stage"] = "REVIEW" if row.get("returned") is True else "NO_RESULT"
         receipt = receipts.get(rid, {})
         outcome = receipt_outcome(row, receipt, specs[name]["acceptance"])
+        if outcome is None and receipt_checklist_mismatch(receipt, specs[name]["acceptance"]):
+            job.update(blockerReason="acceptance-checklist-mismatch", failureClass="ACCEPTANCE_CHECKLIST_MISMATCH")
+            continue
         if recovery is not None and outcome != "PASS":
             if prepare_replacement(path, job, row, receipt, recovery, fleet.REPO_ROOT,
                                    spec=specs[name], jobs=jobs, state=state, fleet=fleet):
@@ -838,19 +886,35 @@ def result_digest(result):
     return hashlib.sha256(raw).hexdigest()
 
 
+def finding_allows(job, finding, jobs):
+    if finding is None:
+        return True
+    parent = jobs[finding["from"]]
+    rid, digest = parent.get("run_id"), parent.get("resultSha256")
+    return bool(parent["stage"] == "PASS" and rid and digest and job.get("activatedBy") == {
+        "run_id": rid, "resultSha256": digest, "code": finding["code"],
+    })
+
+
 def materialize_findings(jobs, specs, fleet):
     waiting = []
     for name, spec in specs:
         finding, job = spec.get("on_finding"), jobs[name]
-        if not finding or job.get("activatedBy") or job["stage"] not in {"READY", "AWAITING_FINDING"}:
+        if (not finding or job.get("run_id")
+                or job["stage"] not in {"READY", "AWAITING_FINDING", "DEPENDENCY_HOLD"}):
             continue
-        parent_stage = jobs[finding["from"]]["stage"]
+        parent = jobs[finding["from"]]
+        parent_stage = parent["stage"]
+        job.pop("activatedBy", None)
         if parent_stage in {"FAIL", "SKIPPED"}:
             job["stage"] = "SKIPPED"
             continue
-        job["stage"] = "AWAITING_FINDING"
+        if job["stage"] != "DEPENDENCY_HOLD":
+            job["stage"] = "AWAITING_FINDING"
         if parent_stage == "PASS":
-            waiting.append((name, finding))
+            job["blockerReason"] = "finding-receipt-unconfirmed"
+            if parent.get("run_id") and parent.get("resultSha256"):
+                waiting.append((name, finding))
     if not waiting:
         return
     ids = {jobs[finding["from"]]["run_id"] for _, finding in waiting}
@@ -868,6 +932,7 @@ def materialize_findings(jobs, specs, fleet):
         codes = result.get("finding_codes", [])
         if not isinstance(codes, list):
             continue
+        jobs[name].pop("blockerReason", None)
         if finding["code"] in codes:
             jobs[name].update(stage="READY", activatedBy={"run_id": rid, "resultSha256": digest,
                                                          "code": finding["code"]})
@@ -934,14 +999,29 @@ def enqueue_runtime(job, result, store, fleet):
     return None
 
 
-def ready(job, dependencies, jobs):
-    if job["stage"] not in {"READY", "AWAITING_FINDING"}:
+def _deps_satisfied(job, deps, jobs, *, finding=None):
+    mismatches = {ref: (expected, jobs[ref]["stage"]) for ref, expected in deps.items()
+                  if jobs[ref]["stage"] != expected}
+    if job.get("run_id") or job["stage"] not in {"READY", "AWAITING_FINDING", "DEPENDENCY_HOLD"}:
+        return not mismatches
+    if any(actual in FINISHED and (ref == (finding or {}).get("from") or expected == "FAIL" or actual == "SKIPPED")
+           for ref, (expected, actual) in mismatches.items()):
+        job.update(stage="SKIPPED")
+        job.pop("dependencyHolds", None)
+    elif required := sorted(ref for ref, (expected, actual) in mismatches.items()
+                            if expected == "PASS" and actual in {"FAIL", "DEPENDENCY_HOLD", "SOL_DELIVERY_HOLD"}):
+        job.update(stage="DEPENDENCY_HOLD", dependencyHolds=required)
+    elif job["stage"] == "DEPENDENCY_HOLD":
+        job.update(stage="READY")
+        job.pop("dependencyHolds", None)
+    return not mismatches
+
+
+def ready(job, dependencies, jobs, *, finding=None):
+    if job["stage"] not in {"READY", "AWAITING_FINDING", "DEPENDENCY_HOLD"}:
         return False
-    if any(jobs[ref]["stage"] in FINISHED and jobs[ref]["stage"] != expected
-           for ref, expected in dependencies.items()):
-        job["stage"] = "SKIPPED"
-        return False
-    return job["stage"] == "READY" and all(jobs[ref]["stage"] == expected for ref, expected in dependencies.items())
+    return (_deps_satisfied(job, dependencies, jobs, finding=finding)
+            and job["stage"] == "READY" and finding_allows(job, finding, jobs))
 
 
 def runtime_admission_limit(args, max_slots):
@@ -988,7 +1068,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
         cb_eval = cb.evaluate(live_capacity=state.get("devinRecoveryState"))
         state["circuitBreaker"] = cb_eval
         if cb_eval.get("circuitState") == "OPEN" or int(cb_eval.get("admitCap") or 0) <= 0:
-            return any(ready(jobs[n], dependencies[n], jobs) for n, _ in specs)
+            return any(ready(jobs[n], dependencies[n], jobs, finding=spec.get("on_finding"))
+                       for n, spec in specs)
         ceiling = min(ceiling, int(cb_eval["admitCap"]))
     slots = ceiling - occupied
     half_open = cb is not None and cb_eval.get("circuitState") == "HALF_OPEN"
@@ -1009,11 +1090,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             ordered_specs = specs
     for name, spec in ordered_specs:
         job = jobs[name]
-        if running_scope_overlap(job, jobs):
-            continue
-        if not ready(job, dependencies[name], jobs) or slots <= 0:
-            continue
-        if "on_finding" in spec and not job.get("activatedBy"):
+        if (not ready(job, dependencies[name], jobs, finding=spec.get("on_finding"))
+                or running_scope_overlap(job, jobs) or slots <= 0):
             continue
         if time.monotonic() + 2 * CALL_SEC > deadline:
             yielded = True
@@ -1082,7 +1160,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
                 break
         elif result.get("reason") == "campaign_registration_unavailable":
             job.update(stage="READY", blockerReason=result["reason"])
-        elif result.get("reason") in {"work_scope_unproven", "work_binding_conflict", "campaign_ownership_conflict"}:
+        elif outcome in {"work_scope_unproven", "work_binding_conflict", "campaign_ownership_conflict",
+                         "native_devin_registration_conflict", "native_devin_ticker_revision_unconfirmed"}:
             job.update(stage="REGISTRATION_HOLD", blockerReason=result["reason"])
         else:
             # A registration without a usable receipt may already exist.
@@ -1096,7 +1175,7 @@ def running_scope_overlap(job, jobs):
     if job["stage"] != "READY" or job["access"] != "edit":
         return False
     # A terminal edit with missing evidence still owns its paths.
-    return any(other["access"] == "edit" and other["stage"] not in FINISHED | {"READY"}
+    return any(other["access"] == "edit" and other["stage"] not in FINISHED | {"READY", "DEPENDENCY_HOLD"}
                and any(coord.overlap(a.lower(), b.lower())
                        for a in job["allowed_paths"] for b in other["allowed_paths"])
                for other in jobs.values())
@@ -1159,13 +1238,6 @@ def bind_campaign(path, plan, signature, fleet, persisted):
     return binding
 
 
-def _deps_satisfied(job, deps, jobs):
-    if any(jobs[ref]["stage"] in FINISHED and jobs[ref]["stage"] != expected for ref, expected in deps.items()):
-        job["stage"] = "SKIPPED"
-        return False
-    return all(jobs[ref]["stage"] == expected for ref, expected in deps.items())
-
-
 def _record_sol_fallback_outcome(job, elig, fb_res, s62, native_row):
     ver = fb_res.get("verification") or {}
     w_res = fb_res.get("workerResult") or {}
@@ -1176,7 +1248,11 @@ def _record_sol_fallback_outcome(job, elig, fb_res, s62, native_row):
     job["verdict"] = None if delivery_hold else ("PASS" if fb_res["stage"] == "PASS" else "FAIL")
     job["released"] = not delivery_hold
     job["blockerReason"] = None if fb_res["stage"] == "PASS" else fb_res.get("reason")
-    job["resultSha256"] = result_digest(w_res or ver)
+    if delivery_hold and re.fullmatch(r"timeout_after_[0-9]+s|sol_delivery_unreconciled:Timeout(?:Error|Expired)",
+                                      str(fb_res.get("reason") or "")):
+        job["failureClass"] = "LOCAL_WAIT_TIMEOUT"
+    if (w_res or ver) and not (fb_res.get("verifyOnly") and job.get("resultSha256")):
+        job["resultSha256"] = result_digest(w_res or ver)
     job.pop("solFallbackPid", None)
     job["solFallback"] = {
         "failureClass": elig["failureClass"], "model": w_res.get("model") or s62.SOL62_MODEL,
@@ -1198,6 +1274,15 @@ def _record_sol_fallback_outcome(job, elig, fb_res, s62, native_row):
             "independentSession": bool(ver.get("independentSession")),
             "sessionDir": ver.get("sessionDir") or "", "threadId": ver.get("threadId") or "",
         }
+
+
+def _invoke_sol_unit(invoke, unit, active_jobs):
+    try:
+        return invoke(unit, active_jobs)
+    except Exception as exc:
+        # The provider or its child may already have started. Keep ownership until reconciled.
+        return {"stage": "SOL_DELIVERY_HOLD", "state": "DELIVERY_UNKNOWN",
+                "reason": f"sol_delivery_unreconciled:{type(exc).__name__}"}
 
 
 def _sol_execution_waves(units):
@@ -1231,7 +1316,9 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
         deps = dependencies.get(name) or {}
         if job["stage"] in FINISHED:
             continue
-        if not _deps_satisfied(job, deps, jobs) or running_scope_overlap(job, jobs):
+        finding = spec.get("on_finding")
+        if (not _deps_satisfied(job, deps, jobs, finding=finding)
+                or not finding_allows(job, finding, jobs) or running_scope_overlap(job, jobs)):
             continue
         native_row = (native_rows or {}).get(job.get("run_id"), {})
         elig = s62.classify_fallback_eligibility(
@@ -1329,20 +1416,14 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
         save(path, state)
         if len(wave) == 1:
             unit = wave[0]
-            record_result(unit, invoke(unit, jobs), previous_jobs)
+            record_result(unit, _invoke_sol_unit(invoke, unit, jobs), previous_jobs)
         else:
             started = time.monotonic()
             active_snapshot = deepcopy(jobs)
             with ThreadPoolExecutor(max_workers=len(wave)) as pool:
-                futures = {pool.submit(invoke, deepcopy(unit), active_snapshot): unit for unit in wave}
+                futures = {pool.submit(_invoke_sol_unit, invoke, deepcopy(unit), active_snapshot): unit for unit in wave}
                 for future in as_completed(futures):
-                    unit = futures[future]
-                    try:
-                        result = future.result()
-                    except Exception as exc:
-                        unit["job"].update(stage="SOL_DELIVERY_HOLD", blockerReason=f"sol_delivery_unreconciled:{type(exc).__name__}")
-                    else:
-                        record_result(unit, result, previous_jobs)
+                    record_result(futures[future], future.result(), previous_jobs)
                     save(path, state)
             state["lastSolWave"] = {"admitted": len(wave), "elapsedSec": round(time.monotonic() - started, 3)}
         changed = True
@@ -1433,6 +1514,8 @@ def tick(path, args, fleet):
             save(path, state)
         native_rows = collect(path, jobs, dict(specs), fleet, state, deadline, recovery)
         materialize_findings(jobs, specs, fleet)
+        for name, spec in specs:
+            ready(jobs[name], dependencies[name], jobs, finding=spec.get("on_finding"))
         if handoff_ref is not None and not handoff_is_active(fleet.REPO_ROOT, path, handoff_ref):
             state["recoveryStatus"] = "handoff-checkpoint-inactive"
             save(path, state)
@@ -1542,7 +1625,7 @@ def report(path, state):
             "supervisor": sup_state,
             "jobs": {name: {key: job[key] for key in
                       ("stage", "run_id", "state", "started", "modelSeen", "verifyTicketId", "resultSha256",
-                       "context", "contextStatus", "verdict", "released", "blockerReason",
+                       "context", "contextStatus", "verdict", "released", "blockerReason", "dependencyHolds", "failureClass",
                        "nativeRateLimitReview", "nativeDevin", "executor", "solFallback", "sol2Verification")
                       if key in job} for name, job in jobs.items()}}
 

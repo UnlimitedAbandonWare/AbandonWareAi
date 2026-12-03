@@ -11,6 +11,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import git_ship_report as report
 
@@ -230,6 +231,87 @@ class WriteShipReceiptTest(unittest.TestCase):
             self.assertEqual(prior, success_file.read_bytes())
             report.write_ship_receipt(root, {**failure, "error": "next failure"})
             self.assertEqual(snapshot, json.loads(target.read_bytes())["lastSuccessfulShip"])
+
+    def test_unique_scope_counts_deduplicate_overlapping_scope_rows(self):
+        summary = sample_summary()
+        summary["excluded"] = [
+            {"path": "scripts/blocked.py", "reason": "secret-scan:api-key"},
+            {"path": "scripts/blocked.py", "reason": "junk-scan:cache"},
+            {"path": "scripts/quarantined.py", "reason": "quarantined:bulk-delete-wave"},
+        ]
+        summary["holds"] = {
+            "scripts/held.py": ["foreign-lease"],
+            "scripts/quarantined.py": ["quarantined:bulk-delete-wave"],
+        }
+        summary["quarantined"] = {"scripts/quarantined.py": "quarantined:bulk-delete-wave"}
+        summary["remainingChanges"] = ["scripts/held.py", "scripts/quarantined.py"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = json.loads(report.write_ship_receipt(tmp, summary).read_text(encoding="utf-8"))
+
+        self.assertEqual(2, receipt["excludedCount"])
+        self.assertEqual(2, len(receipt["excluded"]))
+        self.assertEqual({"excluded": 1, "held": 1, "quarantined": 1, "total": 3},
+                         receipt["uniqueScopeCounts"])
+        blocked = next(row for row in receipt["excluded"] if row["path"] == "scripts/blocked.py")
+        self.assertIn("secret-scan:api-key", blocked["reason"])
+        self.assertIn("junk-scan:cache", blocked["reason"])
+
+    def test_failed_and_report_write_failed_runs_preserve_last_success(self):
+        failure = {"failedStep": "verify", "error": "verify-failed"}
+        real_write_json = report._write_json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report.write_ship_receipt(root, sample_summary())
+            success_file = root / report.LAST_SUCCESS_JSON
+            prior = success_file.read_bytes()
+
+            report.write_ship_receipt(root, failure)
+            self.assertEqual(prior, success_file.read_bytes())
+            failed_file = root / report.LAST_FAILED_ATTEMPT_JSON
+            failed_doc = json.loads(failed_file.read_text(encoding="utf-8"))
+            self.assertEqual(LOCAL_SHA, failed_doc["lastSuccessfulShip"]["commitSha"])
+
+            failures = []
+
+            def flaky_write(target, receipt, **kwargs):
+                if Path(target).name == "last-ship.json" and not failures:
+                    failures.append(str(target))
+                    raise OSError("simulated report write failure")
+                return real_write_json(target, receipt, **kwargs)
+
+            with mock.patch.object(report, "_write_json", side_effect=flaky_write):
+                with self.assertRaisesRegex(OSError, "simulated report write failure"):
+                    report.write_ship_receipt(root, sample_summary())
+            self.assertEqual(prior, success_file.read_bytes())
+            failed_doc = json.loads(failed_file.read_text(encoding="utf-8"))
+            self.assertEqual("receipt-write-failed", failed_doc["outcome"])
+            self.assertEqual("report", failed_doc["failedStep"])
+            self.assertEqual("receipt-write-failed", failed_doc["error"])
+            self.assertEqual(LOCAL_SHA, failed_doc["lastSuccessfulShip"]["commitSha"])
+
+    def test_main_receipt_dir_keeps_shared_report_keys_and_easy_receipt_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            easy_target = report.write_ship_receipt(root, sample_summary())
+            easy_before = easy_target.read_bytes()
+
+            main_target = report.write_ship_receipt(
+                root, sample_summary(), receipt_dir=report.MAIN_SHIP_DIR)
+
+            self.assertEqual(root / report.MAIN_LAST_SHIP_JSON, main_target)
+            self.assertEqual(Path("var") / "git-ship-main" / "last-ship.json", report.MAIN_LAST_SHIP_JSON)
+            self.assertEqual(easy_before, easy_target.read_bytes())
+            self.assertTrue((root / report.MAIN_LAST_SUCCESS_JSON).is_file())
+            self.assertTrue((root / report.LAST_SUCCESS_JSON).is_file())
+            easy_receipt = json.loads(easy_target.read_text(encoding="utf-8"))
+            main_receipt = json.loads(main_target.read_text(encoding="utf-8"))
+            self.assertEqual(set(easy_receipt), set(main_receipt))
+            self.assertEqual([], [key for key in report.LEGACY_KEYS if key not in main_receipt])
+            for key in ("uniqueScopeCounts", "publicationStatus", "outcome",
+                        "domainCounts", "remainingChanges", "nextActions"):
+                self.assertIn(key, main_receipt)
+            self.assertEqual(easy_receipt["uniqueScopeCounts"], main_receipt["uniqueScopeCounts"])
 
     def test_failed_attempt_can_create_missing_last_ship_and_migrate_legacy_success(self):
         failure = {"failedStep": "lock", "error": "ship-lock-timeout"}

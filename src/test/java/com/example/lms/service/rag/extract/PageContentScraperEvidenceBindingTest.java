@@ -10,6 +10,33 @@ import static org.mockito.Mockito.*;
 
 class PageContentScraperEvidenceBindingTest {
     @Test
+    void sameRequestDoesNotReplayAnAccessFailureAfterAnotherDocumentTimesOut() throws Exception {
+        com.example.lms.search.TraceStore.clear();
+        try {
+            String deniedUrl = "https://example.org/notes/one";
+            String otherUrl = "https://example.org/notes/two";
+            Connection denied = mock(Connection.class, RETURNS_SELF);
+            Connection other = mock(Connection.class, RETURNS_SELF);
+            doThrow(new org.jsoup.HttpStatusException("test", 403, deniedUrl)).when(denied).execute();
+            doThrow(new java.net.SocketTimeoutException("test")).when(other).execute();
+            var scraper = new PageContentScraper() {
+                @Override protected Connection openConnection(String target) {
+                    return otherUrl.equals(target) ? other : denied;
+                }
+                @Override protected void validatePublicTarget(URI target) { }
+            };
+
+            assertTrue(scraper.fetchEvidencePage(deniedUrl, 1500, false).stopAfterAccessFailure());
+            assertFalse(scraper.fetchEvidencePage(otherUrl, 1500, false).stopAfterAccessFailure());
+            assertTrue(scraper.fetchEvidencePage(deniedUrl + "/", 1500, false).stopAfterAccessFailure());
+            verify(denied).execute();
+            verify(other).execute();
+        } finally {
+            com.example.lms.search.TraceStore.clear();
+        }
+    }
+
+    @Test
     void readsAndBindsOnlyTheNamedNormativeChapterBeforePromptClipping() {
         com.example.lms.search.TraceStore.clear();
         try {
@@ -140,6 +167,7 @@ class PageContentScraperEvidenceBindingTest {
             @Override protected void validatePublicTarget(URI target) { }
         };
         for (int status : new int[] {401, 403, 429, 404}) {
+            com.example.lms.search.TraceStore.clear();
             doThrow(new org.jsoup.HttpStatusException("test", status, url)).when(connection).execute();
             var result = scraper.fetchEvidencePage(url, 1_000, false);
             assertNull(result.text());
