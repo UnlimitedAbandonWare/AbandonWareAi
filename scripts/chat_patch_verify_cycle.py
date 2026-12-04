@@ -911,6 +911,12 @@ def step_browser(ctx):
             argv += ['--expected-build-id', str(ctx['health_build_id'])]
     if cfg.get('with_chat_smoke'):
         argv.append('--with-chat-smoke')
+    if cfg.get('browser_user_data_dir'):
+        argv += ['--user-data-dir', str(cfg['browser_user_data_dir'])]
+    if cfg.get('browser_channel'):
+        argv += ['--browser-channel', str(cfg['browser_channel'])]
+    if cfg.get('require_operator_auth'):
+        argv.append('--require-operator-auth')
     res = ctx['run'](argv, 300, cfg['root'])
     doc = json_body(res['stdout'])
     ctx['browser'] = doc
@@ -1093,7 +1099,8 @@ def build_config(args):
            'browser_dir': root / 'var/chat-browser-verify',
            'build_root': root / 'build'}
     for key in ('target', 'verify_only', 'dry_run', 'skip_unchanged', 'role',
-                'store', 'project_cache_dir', 'gradle_timeout', 'with_chat_smoke', 'trace_live_model'):
+                'store', 'project_cache_dir', 'gradle_timeout', 'with_chat_smoke', 'trace_live_model',
+                'browser_user_data_dir', 'browser_channel', 'require_operator_auth'):
         cfg[key] = getattr(args, key)
     cfg['tests'] = tuple(args.test or ())
     cfg['expected_packaged_sha'] = args.expected_packaged_sha
@@ -1171,6 +1178,12 @@ def build_parser():
                    help='reuse a prior verified build whose jar still matches')
     p.add_argument('--with-chat-smoke', action='store_true',
                    help='also send a synthetic composer prompt in browser verify')
+    p.add_argument('--browser-user-data-dir',
+                   help='reuse this repository-var browser profile in browser verify')
+    p.add_argument('--browser-channel', choices=('chrome', 'msedge'),
+                   help='use this installed browser channel in browser verify')
+    p.add_argument('--require-operator-auth', action='store_true',
+                   help='require browser verify to prove an operator-authenticated session')
     p.add_argument('--trace-live-model',
                    help='gate main promotion on three real replies and stored traces using an approved OAuth model')
     p.add_argument('--audited-candidate', help='promote an existing locally audited candidate by handoff task ID')

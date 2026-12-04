@@ -171,6 +171,47 @@ def _gc_history_ring(history_dir: Path, keep: int = HISTORY_RING_MAX) -> int:
     return removed
 
 
+UNCONFIRMED_CAPACITY_REASONS = frozenset({
+    "state_unconfirmed",
+    "snapshot_unavailable",
+    "unsupported_snapshot",
+})
+
+
+def _read_provider_capacity(repo_root: Path) -> dict[str, Any]:
+    """Read dispatcher capacity, marking any synthesized ceiling as unconfirmed."""
+    try:
+        import sys
+        scripts_dir = str((repo_root / "scripts").resolve())
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import devin_fleet_supervisor_helper as sup_helper
+        cap = sup_helper.read_live_dispatcher_capacity()
+        if not isinstance(cap, dict) or not cap:
+            raise ValueError("empty_dispatcher_capacity")
+    except Exception:
+        return {
+            "effectiveModelCap": 20,
+            "configuredCap": 20,
+            "reason": "default_fallback",
+            "capacityConfirmed": False,
+            "capacitySource": "default_fallback",
+            "stateUnconfirmed": True,
+        }
+    out = dict(cap)
+    reason = str(out.get("reason") or "")
+    if "capacityConfirmed" not in out:
+        out["capacityConfirmed"] = (
+            not bool(out.get("stateUnconfirmed"))
+            and reason not in UNCONFIRMED_CAPACITY_REASONS
+        )
+    out.setdefault(
+        "capacitySource",
+        "dispatcher" if out["capacityConfirmed"] else "unconfirmed_dispatcher_state",
+    )
+    return out
+
+
 def build_live_snapshot(
     repo_root: Path,
     *,
@@ -197,17 +238,8 @@ def build_live_snapshot(
         1 for t in linked["tasks"]
         if t.get("canonicalState") in ("VERIFYING", "RETURNED")
     )
-    # Read live dispatcher capacity if helper is available
-    prov_cap: dict[str, Any] = {}
-    try:
-        import sys
-        scripts_dir = str(repo_root / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import devin_fleet_supervisor_helper as sup_helper
-        prov_cap = sup_helper.read_live_dispatcher_capacity()
-    except Exception:
-        prov_cap = {"effectiveModelCap": 20, "reason": "default_fallback"}
+    # Read live dispatcher capacity if helper is available; synthesized ceilings stay explicit.
+    prov_cap = _read_provider_capacity(repo_root)
 
     observed_headless = sum(
         1 for row in raw_procs.values()
@@ -224,6 +256,11 @@ def build_live_snapshot(
     # Native admission also counts launch reservations that are absent from the OS sample.
     admission["providerObservedHeadless"] = observed_headless
     admission["providerHeadroomIsUpperBound"] = True
+    admission["capacityConfirmed"] = bool(prov_cap.get("capacityConfirmed", True))
+    admission["capacitySource"] = str(prov_cap.get("capacitySource") or "dispatcher")
+    admission["providerCapIsAssumedCeiling"] = not admission["capacityConfirmed"]
+    if not admission["capacityConfirmed"]:
+        admission["capacityFallbackReason"] = str(prov_cap.get("reason") or "unconfirmed_capacity")
     sol_models = inspect_registered_sol_models()
 
     seq = int(prev_seq) + 1
@@ -499,6 +536,7 @@ def query_eye(
         "admission": {
             "mode": adm.get("mode"), "constraint": adm.get("constraintSource"),
             "effectiveSlots": adm.get("effectiveSlots"), "action": adm.get("recommendedAction"),
+            "capacityConfirmed": adm.get("capacityConfirmed"), "capacitySource": adm.get("capacitySource"),
             "cpuPct": (adm.get("hostMetrics") or {}).get("cpuPercent"), "freeRamGB": (adm.get("hostMetrics") or {}).get("freeRamGB"),
         },
         "loadAttribution": snap.get("loadAttribution"), "canonicalStateCounts": active_counts,

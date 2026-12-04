@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // codex_browser_agent -- bounded /chat browser-test orchestrator for Codex.
 // Runs the suites in configs/codex-browser-agent-suites.json in order:
 //   smoke -> golden -> fault -> fullapp -> gesture -> trace.
@@ -60,11 +60,39 @@ function validateUrlSmokeTarget(raw) {
   return raw;
 }
 
+const SURFACES_CONFIG = path.join(ROOT, 'configs', 'browser-developer-surfaces.json');
+
+function validateCdpUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || /[\s\\]/.test(raw)) throw Error('invalid_cdp_url');
+  let u;
+  try { u = new URL(raw); } catch { throw Error('invalid_cdp_url'); }
+  if (u.protocol !== 'http:' || !LOOPBACK_EXPLICIT_HOSTS.has(u.hostname.toLowerCase()) || !u.port
+      || u.username || u.password || u.pathname !== '/' || u.search || u.hash) throw Error('invalid_cdp_url');
+  return u.origin;
+}
+
+function surfaceContracts() {
+  const data = JSON.parse(fs.readFileSync(SURFACES_CONFIG, 'utf8'));
+  if (data.schema !== 'awx.browser-developer-surfaces.v1' || !data.surfaces) throw Error('invalid_surface_contract');
+  return data;
+}
+
+function resolveSurface(surfaceId, url) {
+  if (surfaceId == null) return null;
+  const data = surfaceContracts();
+  const row = data.surfaces[surfaceId];
+  if (!row) throw Error('unknown_surface');
+  const finalPath = new URL(url).pathname;
+  if (!Array.isArray(row.paths) || !row.paths.includes(finalPath)) throw Error('surface_url_mismatch');
+  return { id: surfaceId, contractVersion: data.contractVersion || 1, ...row };
+}
+
 function parseArgs(argv) {
   const a = { base: 'http://127.0.0.1:18180', dryRun: false, only: null,
     maxCalls: null, ledger: DEFAULT_LEDGER, run: null, suites: DEFAULT_SUITES, headful: false,
     offlineSynthetic: false, compareEvidence: null, evidenceStage: 'UNSPECIFIED',
-    urlSmoke: null, expectText: null, userDataDir: null, storageState: null, browserChannel: null };
+    urlSmoke: null, expectText: null, userDataDir: null, storageState: null, browserChannel: null,
+    cdpUrl: null, surface: null, out: null, screenshot: null };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--base') a.base = argv[++i];
@@ -83,6 +111,10 @@ function parseArgs(argv) {
     else if (k === '--user-data-dir') a.userDataDir = argv[++i];
     else if (k === '--storage-state') a.storageState = argv[++i];
     else if (k === '--browser-channel') a.browserChannel = argv[++i];
+    else if (k === '--cdp-url') a.cdpUrl = argv[++i];
+    else if (k === '--surface') a.surface = argv[++i];
+    else if (k === '--out') a.out = argv[++i];
+    else if (k === '--screenshot') a.screenshot = argv[++i];
     else throw Error('unknown_arg:' + k);
   }
   const url = new URL(a.base);
@@ -93,6 +125,17 @@ function parseArgs(argv) {
   if (a.urlSmoke != null) a.urlSmoke = validateUrlSmokeTarget(a.urlSmoke);
   if (a.userDataDir != null) a.userDataDir = validateVarDescendant(a.userDataDir, 'user_data_dir');
   if (a.storageState != null) a.storageState = validateVarDescendant(a.storageState, 'storage_state', true);
+  if (a.cdpUrl != null) a.cdpUrl = validateCdpUrl(a.cdpUrl);
+  if (a.out != null) a.out = validateVarDescendant(a.out, 'out', true);
+  if (a.screenshot != null) {
+    a.screenshot = validateVarDescendant(a.screenshot, 'screenshot');
+    if (!/\.(?:png|jpe?g|webp)$/i.test(a.screenshot)) throw Error('invalid_screenshot');
+  }
+  if ([a.userDataDir, a.storageState, a.cdpUrl].filter(Boolean).length > 1) throw Error('session_option_conflict');
+  if (a.surface != null) {
+    if (!/^[a-z0-9][a-z0-9._-]{0,48}$/.test(a.surface)) throw Error('invalid_surface');
+    if (a.urlSmoke != null) a.surfaceContract = resolveSurface(a.surface, a.urlSmoke);
+  }
   if (a.browserChannel != null && !ALLOWED_BROWSER_CHANNELS.has(a.browserChannel)) throw Error('invalid_browser_channel');
   if (a.maxCalls != null && (!Number.isInteger(a.maxCalls) || a.maxCalls < 0 || a.maxCalls > 25))
     throw Error('invalid_max_calls');
@@ -842,25 +885,34 @@ async function urlSmoke(opts) {
   const channels = opts.browserChannel
     ? [opts.browserChannel]
     : ['chrome', 'msedge'];
+  const sessionMode = opts.cdpUrl ? 'cdp' : opts.userDataDir ? 'persistent-profile' : opts.storageState ? 'storage-state' : 'anonymous';
   let browser = null;
   let ctx = null;
   let usedChannel = null;
-  for (const ch of channels) {
+  if (opts.cdpUrl) {
     try {
-      if (opts.userDataDir) {
-        fs.mkdirSync(opts.userDataDir, { recursive: true });
-        ctx = await chromium.launchPersistentContext(opts.userDataDir, {
-          channel: ch, headless: !opts.headful, args: ['--disable-gpu'], serviceWorkers: 'block', timeout: 20000,
-        });
-      } else {
-        browser = await chromium.launch({ channel: ch, headless: !opts.headful, args: ['--disable-gpu'], timeout: 20000 });
-        ctx = await browser.newContext(opts.storageState
-          ? { storageState: opts.storageState, serviceWorkers: 'block' }
-          : { serviceWorkers: 'block' });
-      }
-      usedChannel = ch;
-      break;
-    } catch { /* try next channel */ }
+      browser = await chromium.connectOverCDP({ endpointURL: opts.cdpUrl, timeout: 20000 });
+      ctx = browser.contexts()[0] || await browser.newContext({ serviceWorkers: 'block' });
+      usedChannel = opts.browserChannel || 'chrome';
+    } catch { ctx = null; }
+  } else {
+    for (const ch of channels) {
+      try {
+        if (opts.userDataDir) {
+          fs.mkdirSync(opts.userDataDir, { recursive: true });
+          ctx = await chromium.launchPersistentContext(opts.userDataDir, {
+            channel: ch, headless: !opts.headful, args: ['--disable-gpu'], serviceWorkers: 'block', timeout: 20000,
+          });
+        } else {
+          browser = await chromium.launch({ channel: ch, headless: !opts.headful, args: ['--disable-gpu'], timeout: 20000 });
+          ctx = await browser.newContext(opts.storageState
+            ? { storageState: opts.storageState, serviceWorkers: 'block' }
+            : { serviceWorkers: 'block' });
+        }
+        usedChannel = ch;
+        break;
+      } catch { /* try next channel */ }
+    }
   }
   if (!ctx) {
     emit({ verdict: 'FAIL', check: 'local-url', targetSha256, reason: 'browser_launch_failed', generations: 0 });
@@ -882,18 +934,76 @@ async function urlSmoke(opts) {
     const finalParsed = new URL(page.url());
     const finalPath = finalParsed.pathname;
     const originMatched = finalParsed.origin === expectedOrigin;
+    const surface = opts.surfaceContract || null;
+    const expectedPath = surface && Array.isArray(surface.paths) ? surface.paths[0] : new URL(targetUrl).pathname;
+    const authRequired = Boolean(surface && surface.auth && surface.auth.required);
+    const selectorResults = {};
+    if (surface) {
+      for (const selector of surface.requiredSelectors || []) {
+        const attached = await page.locator(selector).count().catch(() => 0) > 0;
+        const visible = attached ? await page.locator(selector).first().isVisible().catch(() => false) : false;
+        selectorResults[selector] = { attached, visible };
+      }
+    }
+    const ready = { selector: surface && surface.ready ? surface.ready.selector : null, text: surface && surface.ready ? surface.ready.text ?? null : null, exact: Boolean(surface && surface.ready && surface.ready.exact), met: null };
+    if (ready.selector) {
+      try {
+        const el = page.locator(ready.selector).first();
+        await el.waitFor({ state: 'visible', timeout: surface.ready.timeoutMs || 5000 });
+        const text = (await el.innerText().catch(() => '')).trim();
+        ready.observedText = text.slice(0, 160);
+        ready.met = ready.text == null ? true : ready.exact ? text === ready.text : text.includes(ready.text);
+      } catch {
+        ready.met = false;
+      }
+    }
+    const cookies = await ctx.cookies(targetUrl).catch(() => []);
+    const localStorageCount = await page.evaluate(() => window.localStorage.length).catch(() => 0);
+    const sessionStorageCount = await page.evaluate(() => window.sessionStorage.length).catch(() => 0);
+    const sessionEvidence = {
+      sessionCookieCount: Array.isArray(cookies) ? cookies.length : 0,
+      localStorageCount: Number.isInteger(localStorageCount) ? localStorageCount : 0,
+      sessionStorageCount: Number.isInteger(sessionStorageCount) ? sessionStorageCount : 0,
+    };
+    const sessionEvidencePresent = sessionEvidence.sessionCookieCount > 0
+      || sessionEvidence.localStorageCount > 0 || sessionEvidence.sessionStorageCount > 0;
     const authState = !originMatched
       ? 'PERMISSION_REQUIRED'
       : (httpStatus === 401 || httpStatus === 403 || LOGIN_PATH_RE.test(finalPath))
         ? 'REAUTH_REQUIRED'
-        : httpStatus === 200 ? 'REUSE_VALID' : 'SESSION_UNVERIFIED';
+        : httpStatus === 429
+          ? 'AUTH_HOLD'
+          : httpStatus === 200 && finalPath === expectedPath
+            ? (sessionMode !== 'anonymous' && sessionEvidencePresent
+              ? 'REUSE_VALID'
+              : (authRequired ? 'SESSION_UNVERIFIED' : 'ANONYMOUS_LOOPBACK'))
+            : 'SESSION_UNVERIFIED';
     const bodyText = await page.evaluate(() => (document.body && document.body.innerText || '').trim()).catch(() => '');
     const domVisible = bodyText.length > 0;
     const expectedTextFound = opts.expectText != null ? bodyText.includes(opts.expectText) : null;
-    const pass = originMatched && httpStatus === 200 && authState === 'REUSE_VALID' && domVisible
+    const missingSelectors = Object.entries(selectorResults).filter(([, v]) => !v.visible).map(([k]) => k);
+    const pathMatched = surface ? surface.paths.includes(finalPath) : finalPath === expectedPath;
+    const forbiddenFinalPathMatched = Boolean(surface && surface.forbiddenFinalPath && finalPath === surface.forbiddenFinalPath);
+    const contractChecks = {
+      pass: Boolean(!surface || (pathMatched && missingSelectors.length === 0 && ready.met !== false && !forbiddenFinalPathMatched)),
+      surface: surface ? surface.id : null,
+      selectors: selectorResults,
+      missingSelectors,
+      ready,
+      pathMatched,
+      forbiddenFinalPathMatched,
+    };
+    let screenshotPath = null;
+    if (opts.screenshot) {
+      await page.screenshot({ path: opts.screenshot, fullPage: true }).catch(() => null);
+      screenshotPath = path.relative(ROOT, opts.screenshot).replace(/\\/g, '/');
+    }
+    const acceptableAuth = authState === 'REUSE_VALID' || (!authRequired && authState === 'ANONYMOUS_LOOPBACK');
+    const pass = originMatched && httpStatus === 200 && acceptableAuth && domVisible
       && consoleErrorCount === 0 && pageErrorCount === 0
-      && (expectedTextFound === null || expectedTextFound === true);
-    emit({
+      && (expectedTextFound === null || expectedTextFound === true)
+      && contractChecks.pass;
+    const result = {
       verdict: pass ? 'PASS' : 'FAIL',
       check: 'local-url',
       targetSha256,
@@ -906,10 +1016,21 @@ async function urlSmoke(opts) {
       consoleErrorCount,
       pageErrorCount,
       channel: usedChannel,
-      profileDirConfigured: Boolean(opts.userDataDir || opts.storageState),
-      profileReused: Boolean(originMatched && pass && (opts.userDataDir || opts.storageState)),
+      surface: surface ? surface.id : null,
+      contractVersion: surface ? surface.contractVersion : null,
+      contractChecks,
+      sessionMode,
+      sessionEvidence,
+      screenshot: screenshotPath,
+      profileDirConfigured: sessionMode !== 'anonymous',
+      profileReused: Boolean(sessionMode !== 'anonymous' && authState === 'REUSE_VALID'),
       generations: 0,
-    });
+    };
+    emit(result);
+    if (opts.out) {
+      fs.mkdirSync(path.dirname(opts.out), { recursive: true });
+      fs.writeFileSync(opts.out, JSON.stringify(result, null, 2) + '\n', 'utf8');
+    }
     return pass ? 0 : 1;
   } finally {
     if (browser) await browser.close().catch(() => {});

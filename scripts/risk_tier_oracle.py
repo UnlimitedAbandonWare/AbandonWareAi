@@ -254,6 +254,14 @@ def classify_cmd_risk(root: Path, cmd: str, paths: list[str] | None = None) -> d
             "paths": path_rows[:8],
         }
     if not path_rows:
+        if re.search(r"\b(?:remove-item|rmdir|erase|format-volume)\b|(?:^|\s|;|&|\|)(?:del|rm)\b", raw, re.I):
+            return {
+                "tier": MEDIUM,
+                "reason": "destructive-command-unscoped",
+                "fastPath": False,
+                "requiresQuiescence": False,
+                "paths": [],
+            }
         return {
             "tier": LOW,
             "reason": "no-protected-targets",

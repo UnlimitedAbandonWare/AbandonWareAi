@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -166,6 +167,15 @@ def _count_commander_candidates(root: Path, coord_dir: Path) -> dict[str, int]:
     return {"openCandidates": open_candidates, "reservedRuns": reserved_runs}
 
 
+def _import_supervisor_helper() -> Any:
+    """Import the flat scripts helper reliably when this module is used as scripts.orch.*."""
+    scripts_dir = str((REPO_ROOT / "scripts").resolve())
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from scripts import devin_fleet_supervisor_helper as sup  # noqa: E402
+    return sup
+
+
 def read_unified_devin_capacity(
     repo_root: Path | None = None,
     *,
@@ -180,7 +190,7 @@ def read_unified_devin_capacity(
     c_dir = Path(store_dir) if store_dir else (root / "var" / "central-coord")
     s_dir = Path(sub_dir) if sub_dir else Path(os.environ.get("DEVIN_SUB_ROOT") or DEVIN_SUB_DIR_DEFAULT)
 
-    from scripts import devin_fleet_supervisor_helper as sup  # noqa: E402
+    sup = _import_supervisor_helper()
     base = sup.read_live_dispatcher_capacity(dispatch_dir=d_dir)
     cd = _read_json(d_dir / "ratelimit-cooldown.json")
     drain = _read_json(d_dir / "recovery-drain.json")
@@ -192,6 +202,9 @@ def read_unified_devin_capacity(
     eff_cap = int(base.get("effectiveModelCap") or 0)
     ceiling = int(base.get("configuredCap") or base.get("ceiling") or 20)
     reason = str(base.get("reason") or "configured_ceiling")
+    capacity_confirmed = not bool(base.get("stateUnconfirmed")) and reason not in {
+        "state_unconfirmed", "snapshot_unavailable", "unsupported_snapshot",
+    }
     auth_blocked = bool(base.get("admission", {}).get("authHold") or reason == "auth_hold")
     recovery = base.get("recovery") if isinstance(base.get("recovery"), dict) else {}
     probe_pending = bool(recovery.get("probePending")) or bool(drain.get("probe"))
@@ -228,9 +241,11 @@ def read_unified_devin_capacity(
 
     return {
         "schema": "awx.passive-capacity.v1",
+        "ok": True,
         "model": str(base.get("model") or "swe-2-1-max"),
         "configuredCeiling": ceiling,
         "effectiveCap": eff_cap,
+        "capacityConfirmed": capacity_confirmed,
         "occupied": occupied,
         "osHeadlessCount": os_headless,
         "actionableHeadroom": headroom,

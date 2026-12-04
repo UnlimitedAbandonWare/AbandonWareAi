@@ -13,7 +13,7 @@ if __package__ in (None, ""):
 from selfimprove.classify import RULES, assist_unknown, catalog
 from selfimprove.collect import collect
 from selfimprove.common import bounded, digest, events, inspect_json_artifact, output_lock, read_json, utc, write_json, write_text
-from selfimprove.measure import measure, measure_signals
+from selfimprove.measure import measure, measure_signals, signal_trial_binding
 from selfimprove.prescribe import compile_signal_candidates, prescribe
 from selfimprove.signals import classify_target_zone
 from selfimprove.verdict import verdict
@@ -656,6 +656,20 @@ def _activate_fluid_cas_candidate(root, output, candidate, config, *, guard_brea
     return action
 
 
+def _preserved_signal_binding(raw):
+    """Keep trial/target binding across signals.validate's whitelist normalization."""
+    try:
+        trial_id, target_id = signal_trial_binding(raw)
+    except (ValueError, TypeError):
+        return {}
+    out = {}
+    if trial_id:
+        out["trialId"] = trial_id
+    if target_id:
+        out["targetId"] = target_id
+    return out
+
+
 def _load_or_ingest_signals(output, *, signal_events=None, max_events=500):
     sig_path = output / "signals.jsonl"
     existing = []
@@ -679,9 +693,11 @@ def _load_or_ingest_signals(output, *, signal_events=None, max_events=500):
             sig_mod = None
         new_lines = []
         for raw in list(signal_events)[:max_events]:
+            binding = _preserved_signal_binding(raw)
             ev = sig_mod.validate(raw) if (sig_mod and hasattr(sig_mod, "validate")) else raw
             if not isinstance(ev, dict) or not ev.get("eventId"):
                 continue
+            ev.update(binding)
             if ev["eventId"] in seen_ids:
                 continue
             seen_ids.add(ev["eventId"])
@@ -692,6 +708,56 @@ def _load_or_ingest_signals(output, *, signal_events=None, max_events=500):
             prior = sig_path.read_text(encoding="utf-8", errors="replace") if sig_path.is_file() else ""
             write_text(sig_path, prior + "\n".join(new_lines) + "\n")
     return existing, added
+
+
+def _active_trial_measurement_id(target_id, trial):
+    if isinstance(trial, dict):
+        for key in ("trialId", "candidateId"):
+            value = trial.get(key)
+            if isinstance(value, str) and _CAS_LABEL_RE.fullmatch(value):
+                return value
+    return str(target_id)
+
+
+def _strict_trial_harm_measurements(all_signals, active_trials, *, min_pairs, min_pairs_per_stratum):
+    measurements = {}
+    harm_targets = []
+    for target_id, trial in (active_trials or {}).items():
+        trial_id = _active_trial_measurement_id(target_id, trial)
+        measured = measure_signals(
+            all_signals, output=None, trial_id=trial_id, target_id=target_id,
+            strict_binding=True, min_pairs=min_pairs,
+            min_pairs_per_stratum=min_pairs_per_stratum)
+        measurements[target_id] = {
+            "trialId": trial_id,
+            "verdict": measured.get("verdict"),
+            "matchedPairs": measured.get("matchedPairs"),
+            "coverageMet": (measured.get("coverageThreshold") or {}).get("met"),
+            "foreignEvents": (measured.get("binding") or {}).get("foreignEvents"),
+        }
+        if measured.get("verdict") == "HARM_DETECTED":
+            harm_targets.append(target_id)
+    return harm_targets, measurements
+
+
+def _legacy_single_trial_harm_fallback(measured, active_trials):
+    """Preserve legacy unbound-signal behavior only when one trial owns unbound breaches."""
+    if len(active_trials or {}) != 1:
+        return []
+    sole, sole_trial = next(iter(active_trials.items()))
+    active_trial_id = _active_trial_measurement_id(sole, sole_trial)
+    details = [d for d in (measured.get("guardBreachDetails") or []) if isinstance(d, dict)]
+    bound_targets = {str(d.get("targetId")) for d in details if d.get("targetId")}
+    bound_trials = {str(d.get("trialId")) for d in details if d.get("trialId")}
+    binding = measured.get("binding") or {}
+    matched_trials = {str(t) for t in (binding.get("matchedTrialIds") or []) if t}
+    if bound_targets and sole not in bound_targets:
+        return []
+    if bound_trials and active_trial_id not in bound_trials:
+        return []
+    if matched_trials and active_trial_id not in matched_trials and int(binding.get("unboundEvents") or 0) == 0:
+        return []
+    return [sole]
 
 
 def run_scheduled_loop(root, output, config, *, signal_events=None, proposals=None, min_pairs=12, min_pairs_per_stratum=3, rollback_on_breach=True, collect_live=False, dyn_capability=False):
@@ -742,8 +808,22 @@ def run_scheduled_loop(root, output, config, *, signal_events=None, proposals=No
         if isinstance(raw, dict) and classify_target_zone(raw.get("targetId"), raw.get("kind")) == "fixed_core":
             zone_gating["fixedCoreDenied"] += 1
     cas_owner = config.get("casTrialOwner") or "selfimprove-scheduled-loop"
-    if rollback_on_breach and measured["verdict"] == "HARM_DETECTED" and config.get("rollbackOnGuardFail", True):
-        for tid, trial in list(active_trials.items()):
+    trial_measurements = {}
+    harm_targets = []
+    if rollback_on_breach and active_trials and config.get("rollbackOnGuardFail", True):
+        harm_targets, trial_measurements = _strict_trial_harm_measurements(
+            all_signals, active_trials, min_pairs=min_pairs,
+            min_pairs_per_stratum=min_pairs_per_stratum)
+        if measured["verdict"] == "HARM_DETECTED" and not harm_targets:
+            harm_targets = _legacy_single_trial_harm_fallback(measured, active_trials)
+        if measured["verdict"] == "HARM_DETECTED" and active_trials and not harm_targets:
+            actions.append({"action": "ROLLBACK_ATTRIBUTION_REQUIRED",
+                            "reason": "harm_trial_unattributed",
+                            "activeTrials": sorted(active_trials)[:8]})
+        for tid in harm_targets:
+            trial = active_trials.get(tid)
+            if not isinstance(trial, dict):
+                continue
             tx_id = str(trial.get("txId") or "")
             action = {"action": "ROLLED_BACK", "targetId": tid, "txId": trial.get("txId"), "reason": "guard_breach"}
             if tx_id.startswith("cas-"):
@@ -763,8 +843,9 @@ def run_scheduled_loop(root, output, config, *, signal_events=None, proposals=No
                 active_trials.pop(tid, None)
                 action["rollbackStatus"] = "ADVISORY_REMOVED"
             actions.append(action)
-        write_json(output / "active_trials.json", active_trials)
-    elif promo_enabled and measured["verdict"] == "IMPROVED":
+        if harm_targets:
+            write_json(output / "active_trials.json", active_trials)
+    if not harm_targets and promo_enabled and measured["verdict"] == "IMPROVED":
         for cand in compiled["candidates"]:
             if not cand["activationReady"] or cand["targetId"] not in sinks:
                 continue
@@ -803,6 +884,7 @@ def run_scheduled_loop(root, output, config, *, signal_events=None, proposals=No
         "compiledCount": compiled["compiledCount"],
         "promotionEnabled": promo_enabled,
         "zoneGating": zone_gating,
+        "trialMeasurements": trial_measurements,
         "actions": actions,
     }
     if dyn_summary is not None:

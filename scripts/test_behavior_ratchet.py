@@ -194,6 +194,18 @@ class RatchetTest(unittest.TestCase):
         code, _ = self.run_cmd("check", "--json")
         self.assertEqual(code, 1)
 
+    def test_parent_directory_lease_covers_child_file(self):
+        self.write("nested/app.yaml", "search-mode: 'AUTO'\n")
+        cfg2 = {"entries": [{"id": "n.search", "kind": "present", "file": "nested/app.yaml",
+                             "pattern": "search-mode: 'AUTO'"}]}
+        self.write("configs/behavior-ratchet.json", json.dumps(cfg2))
+        self.run_cmd("update")
+        self.write("nested/app.yaml", "search-mode: 'OFF'\n")
+        self.lease(["nested"])
+        code, s = self.states()
+        self.assertEqual(code, 0)
+        self.assertEqual(s["n.search"], "IN_FLIGHT")
+
 
 if __name__ == "__main__":
     unittest.main()

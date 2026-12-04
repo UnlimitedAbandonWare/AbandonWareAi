@@ -421,10 +421,62 @@ def source_lease_status(root):
     return json.loads(result.stdout)['sourceLeases']
 
 
-def lease_blocks(root, changed, recover=False, context=None):
+def lease_target_classes(row, context=None):
+    targets = row.get('targetPaths')
+    if not isinstance(targets, list) or not targets:
+        return {'unknownScope'}
+    build_inputs = {path.lower() for path in cycle.BUILD_INPUT_FILES}
+    overlapping = [target for target in targets
+                   if not isinstance(target, str)
+                   or cycle.conflicting_writer(context or {}, {'paths': [target]})]
+    classes = set()
+    for target in overlapping:
+        text = str(target).replace('\\', '/').lower().removeprefix('./').strip('/')
+        if not text:
+            classes.add('unknownScope')
+        elif any(text == tree or text.startswith(tree + '/') for tree in TREES):
+            classes.add('applicationSource')
+        elif text in {'src/test', 'src/chatuittest'} or text.startswith(('src/test/', 'src/chatuittest/')):
+            classes.add('testSource')
+        elif text in build_inputs or text.startswith('gradle/'):
+            classes.add('buildInput')
+        elif text in {'start-rag.bat', 'close-rag.bat', 'forcerestart-rag.bat'} or text.startswith(
+                ('run/g2-runtime/', '__patch_drop__/', 'scripts/')):
+            classes.add('runtimeOrTooling')
+        else:
+            classes.add('other')
+    return classes or {'unknownScope'}
+
+
+def lease_blocker_summary(rows, context=None):
+    now = lease_flow.utcnow()
+    classes = {}
+    for row in rows:
+        for name in lease_target_classes(row, context=context):
+            classes[name] = classes.get(name, 0) + 1
+    owner_states = [str(row.get('ownerState') or 'unknown').lower() for row in rows]
+    return {'overlappingLeases': len(rows),
+            'overlappingTargetClasses': dict(sorted(classes.items())),
+            'counts': {'dead': sum(state == 'dead' for state in owner_states),
+                       'unknown': sum(state not in {'alive', 'dead'} for state in owner_states),
+                       'liveHeartbeat': sum(lease_flow.heartbeat_live(row, now) for row in rows)}}
+
+
+def lease_scan_unavailable_summary():
+    return {'overlappingLeases': None, 'overlappingTargetClasses': {},
+            'counts': {'dead': None, 'unknown': None, 'liveHeartbeat': None},
+            'scan': 'unavailable'}
+
+
+def lease_blocks(root, changed, recover=False, context=None, summary=None):
     def blockers():
         return [row for row in source_lease_status(root) if cycle.conflicting_writer(
             context or {}, {'paths': row.get('targetPaths')})]
+
+    def publish(value):
+        if summary is not None:
+            summary.clear()
+            summary.update(value)
 
     try:
         rows = blockers()
@@ -442,8 +494,10 @@ def lease_blocks(root, changed, recover=False, context=None):
             reclaim_for_rollout(root, unbound)
         if recover and (dead or unbound):
             rows = blockers()
+        publish(lease_blocker_summary(rows, context=context))
         return bool(rows)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        publish(lease_scan_unavailable_summary())
         return True
 
 
@@ -1106,12 +1160,15 @@ def tick(root, state_path, now, browser_verify_flag=None):
         refresh.save(state_path, {**state, 'browserVerify': True} if verify else state)
         return {'status': 'SYNCHRONIZED_FROM_CYCLE', 'target': target,
                 'cycleId': synced_cycle, 'changedFiles': len(changed)}
-    source_blocked = source_claims or lease_blocks(root, {name.lower() for name in changed}, recover=True)
+    lease_summary = {}
+    lease_blocked = lease_blocks(root, {name.lower() for name in changed}, recover=True,
+                                 summary=lease_summary)
+    source_blocked = source_claims or lease_blocked
     if target == 'main' and not pending and (source_blocked or remaining or signature == state.get('lastAttempt')):
         if intent := static_intent(root, state, current, changed, journal_coverage, control):
             return start_static(root, state_path, state, intent)
     if source_blocked:
-        return {**queued, 'status': 'WAITING_FOR_SOURCE_LEASE'}
+        return {**queued, 'status': 'WAITING_FOR_SOURCE_LEASE', 'blockerSummary': lease_summary}
     if control['portAuth']:
         return {**queued, 'status': 'WAITING_FOR_PORT_AUTHORITY'}
     if remaining:

@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="_csrf" content="__RB_CSRF_TOKEN__">
+    <meta name="_csrf_header" content="__RB_CSRF_HEADER__">
+    <title>Rule Breaker · AbandonWareAi</title>
+    <link rel="stylesheet" href="__RB_CONTEXT_PATH__/css/rule-breaker-console.css">
+    <script defer src="__RB_CONTEXT_PATH__/js/rule-breaker-console.js"></script>
+</head>
+<body data-chat-scope="__RB_CHAT_SCOPE__">
+<header class="topbar">
+    <a class="home" href="__RB_CONTEXT_PATH__/index">AbandonWareAi</a>
+    <button id="refresh-status" type="button" class="service-state" aria-label="연결 상태 새로고침">
+        <span class="state-dot"></span><span id="engine-state">연결 확인 중</span>
+    </button>
+</header>
+<main class="shell">
+    <header class="hero">
+        <h1>Rule Breaker</h1>
+        <p>세 분기의 실행 근거와 최종 판정을 한곳에서 확인하세요.</p>
+    </header>
+    <div class="layout">
+        <section class="card work" aria-label="작업 실행">
+            <div class="switch" aria-label="실행 방식">
+                <button id="run-mode" type="button" aria-pressed="true">Rule Breaker 실행</button>
+                <button id="chat-mode" type="button" aria-pressed="false">Ollama 대화</button>
+            </div>
+            <form id="composer">
+                <label for="goal" id="goal-label">작업 지시</label>
+                <textarea id="goal" name="goal" rows="5" maxlength="8000" required
+                          placeholder="해결할 문제와 기대하는 결과를 적어 주세요."></textarea>
+                <div id="run-settings">
+                    <details class="context">
+                        <summary>참고 맥락</summary>
+                        <textarea id="context" aria-label="참고 맥락" rows="3" maxlength="8000"></textarea>
+                    </details>
+                    <div class="options">
+                        <label>실행 설정
+                            <select id="execution">
+                                <option value="dry">계획 및 검토</option>
+                                <option value="live" disabled>작업 사본에서 테스트</option>
+                            </select>
+                        </label>
+                        <label>검증 분기
+                            <select id="verification">
+                                <option value="local">로컬 검증</option>
+                                <option value="auto">Rule Breaker 기본 경로</option>
+                            </select>
+                        </label>
+                        <label>최대 반복
+                            <select id="iterations">
+                                <option>1</option><option>2</option><option>3</option>
+                                <option>4</option><option>5</option><option>6</option>
+                            </select>
+                        </label>
+                    </div>
+                </div>
+                <div id="chat-settings" class="options" hidden>
+                    <label>모델<select id="model" aria-label="모델"></select></label>
+                    <button id="clear-chat" class="secondary" type="button">새 대화</button>
+                </div>
+                <div class="actions">
+                    <span id="feedback" role="status" aria-live="polite"></span>
+                    <button id="submit" type="submit" disabled>실행</button>
+                </div>
+            </form>
+            <section id="chat-view" class="output" aria-label="대화 기록" hidden></section>
+            <section id="run-view" class="output" aria-label="실행 결과" hidden>
+                <div class="output-header"><h2>실행 결과</h2><span id="run-status" role="status"></span></div>
+                <code id="run-id"></code>
+                <ol id="progress" class="progress" aria-label="분기별 진행"></ol>
+                <p id="final-verification" hidden></p>
+                <pre id="answer" hidden></pre>
+                <div class="actions recovery">
+                    <button id="reconnect" type="button" class="secondary" hidden>진행 다시 연결</button>
+                    <button id="retry" type="button" class="secondary" hidden>같은 지시로 새 실행</button>
+                </div>
+            </section>
+        </section>
+        <aside class="sidebar">
+            <section class="card side-panel" aria-label="Rule Breaker 모델">
+                <h2>분기 모델</h2>
+                <dl class="branch-models">
+                    <div><dt><span class="role-icon positive">+</span>탐색</dt><dd id="positive-model">확인 중</dd></div>
+                    <div><dt><span class="role-icon neutral">=</span>구현</dt><dd id="neutral-model">확인 중</dd></div>
+                    <div><dt><span class="role-icon negative">−</span>검증</dt><dd id="negative-model">확인 중</dd></div>
+                </dl>
+            </section>
+            <section class="card side-panel" aria-label="실행 기록">
+                <h2>실행 기록</h2>
+                <p id="empty-history">이 세션의 실행 기록이 여기에 표시됩니다.</p>
+                <ul id="history"></ul>
+            </section>
+        </aside>
+    </div>
+</main>
+</body>
+</html>

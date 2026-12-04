@@ -62,6 +62,7 @@ export function parseArgs(argv) {
   const a = { url: null, out: null, screenshot: false, chatSmoke: false, requireExecutionTrace: true,
     requireHealthOk: true, allowHealthWarn: false, verifyModals: true,
     traceLiveModel: null, userDataDir: null, storageState: null, cdpUrl: null, browserChannel: null,
+    requireOperatorAuth: false,
     bootJar: null, expectedJsSha: null, expectedCssSha: null, expectedAssetShas: {},
     expectedBuildId: null, timeoutMs: 30000, smokeTimeoutMs: 90000 };
   for (let i = 0; i < argv.length; i++) {
@@ -79,6 +80,7 @@ export function parseArgs(argv) {
     else if (k === '--storage-state') a.storageState = argv[++i];
     else if (k === '--cdp-url') a.cdpUrl = argv[++i];
     else if (k === '--browser-channel') a.browserChannel = argv[++i];
+    else if (k === '--require-operator-auth') a.requireOperatorAuth = true;
     else if (k === '--boot-jar') a.bootJar = argv[++i];
     else if (k === '--expected-js-sha') a.expectedJsSha = argv[++i];
     else if (k === '--expected-css-sha') a.expectedCssSha = argv[++i];
@@ -104,6 +106,7 @@ export function parseArgs(argv) {
   if (a.browserChannel != null && !ALLOWED_CHANNELS.has(a.browserChannel)) throw new Error('invalid_browser_channel');
   const sessionModes = [a.userDataDir, a.storageState, a.cdpUrl].filter(Boolean).length;
   if (sessionModes > 1) throw new Error('session_option_conflict');
+  if (a.requireOperatorAuth && sessionModes !== 1) throw new Error('operator_auth_not_configured');
   if (a.expectedJsSha != null && !HEX64.test(a.expectedJsSha)) throw new Error('invalid_--expected-js-sha');
   if (a.expectedCssSha != null && !HEX64.test(a.expectedCssSha)) throw new Error('invalid_--expected-css-sha');
   if (a.expectedBuildId != null && !BUILD_ID_RE.test(a.expectedBuildId)) throw new Error('invalid_--expected-build-id');
@@ -266,6 +269,63 @@ async function probeAssets(urls, observed, expected, report) {
       }
     } catch (e) { row.result = 'TRANSPORT_ERROR'; report.errors.push('asset:' + p + ':' + redact(e.message, 80)); }
   }
+}
+
+const AUTH_COOKIE_RE = /^(?:JSESSIONID|SESSION|__Host-session|operator_session|admin_session|remember-me)$/i;
+
+function explicitOperatorIdentity(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  if (parsed.authenticated === false || parsed.operatorAuthenticated === false) return false;
+  if (parsed.authenticated === true || parsed.operatorAuthenticated === true || parsed.admin === true) return true;
+  if (typeof parsed.principal === 'string' && parsed.principal.trim()) return true;
+  if (typeof parsed.username === 'string' && parsed.username.trim()) return true;
+  return false;
+}
+
+async function probeOperatorIdentity(ctx, page, origin, navResp) {
+  let domObserved = false;
+  try {
+    domObserved = await page.evaluate(() => Boolean(
+      document.body?.dataset?.operatorAuthenticated === 'true'
+      || document.querySelector('meta[name="operator-authenticated"]')?.getAttribute('content') === 'true'
+    ));
+  } catch { domObserved = false; }
+  if (domObserved) return { serverObserved: true, reauthRequired: false, probePath: 'dom-meta' };
+  const hdrAuth = navResp && typeof navResp.headers === 'function'
+    ? String((navResp.headers() || {})['x-operator-authenticated'] || '').toLowerCase() === 'true'
+    : false;
+  if (hdrAuth) return { serverObserved: true, reauthRequired: false, probePath: 'response-header' };
+  if (!ctx?.request || typeof ctx.request.get !== 'function') {
+    return { serverObserved: false, reauthRequired: false, probePath: null };
+  }
+  for (const probePath of ['/api/auth/session', '/api/diagnostics/display']) {
+    try {
+      const probe = await ctx.request.get(origin + probePath, {
+        headers: { 'cache-control': 'no-cache' },
+        maxRedirects: 0,
+        failOnStatusCode: false,
+        timeout: 8000,
+      });
+      const status = probe.status();
+      if (status === 401 || status === 403 || status === 429 || (status >= 300 && status < 400)) {
+        return { serverObserved: false, reauthRequired: true, authHold: status === 429, probePath };
+      }
+      if (status !== 200) continue;
+      const bodyText = ((await probe.body?.()) || Buffer.alloc(0)).toString('utf8').trim();
+      let parsed = null;
+      try { parsed = bodyText ? JSON.parse(bodyText) : null; } catch { parsed = null; }
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.authenticated === false || parsed.operatorAuthenticated === false) {
+          return { serverObserved: false, reauthRequired: true, authHold: false, probePath };
+        }
+        if (explicitOperatorIdentity(parsed)) {
+          return { serverObserved: true, reauthRequired: false, authHold: false, probePath };
+        }
+        return { serverObserved: false, reauthRequired: false, authHold: false, probePath };
+      }
+    } catch { /* probe unavailable */ }
+  }
+  return { serverObserved: false, reauthRequired: false, authHold: false, probePath: null };
 }
 
 async function probeHeartbeat(ctx, origin, expectedBuildId, report, opts = {}) {
@@ -750,21 +810,66 @@ export async function verifyChatPage(opts, deps = {}) {
     const final = new URL(page.url());
     report.navigation.finalPath = final.pathname;
     if (sessionMode) {
+      if (report.navigation.httpStatus === 429) {
+        report.operatorAuth = {
+          status: 'AUTH_HOLD',
+          mode: sessionMode,
+          sessionReused: false,
+          nonAdmin: true,
+        };
+        report.errors.push('navigation_http_429');
+        report.verdict = 'FAIL';
+        report.exitCode = 3;
+        return report;
+      }
       const originMismatch = final.origin !== opts.target.origin;
       const needsReauth = originMismatch || report.navigation.httpStatus === 401 || report.navigation.httpStatus === 403
         || LOGIN_REDIRECT_RE.test(final.pathname || '/');
-      report.operatorAuth = {
-        status: needsReauth ? 'REAUTH_REQUIRED' : 'SESSION_REUSED',
-        mode: sessionMode,
-        sessionReused: true,
-        nonAdmin: true,
-      };
       if (needsReauth) {
+        report.operatorAuth = {
+          status: 'REAUTH_REQUIRED',
+          mode: sessionMode,
+          sessionReused: true,
+          nonAdmin: true,
+        };
         report.errors.push(originMismatch ? 'operator_cross_origin_redirect' : 'operator_reauth_required');
         report.verdict = 'FAIL';
         report.exitCode = 3;
         return report;
       }
+      let cookieNames = [];
+      let cookieRead = false;
+      if (typeof ctx.cookies === 'function') {
+        try {
+          cookieNames = (await ctx.cookies([opts.target.origin])).map(c => String(c?.name || '')).filter(Boolean);
+          cookieRead = true;
+        } catch { cookieRead = false; }
+      }
+      const sessionCookies = cookieNames.filter(name => AUTH_COOKIE_RE.test(name));
+      const identity = await probeOperatorIdentity(ctx, page, opts.target.origin, resp);
+      const confirmed = Boolean(cookieRead && sessionCookies.length > 0 && identity.serverObserved);
+      report.operatorAuth = {
+        status: confirmed ? 'SESSION_REUSED' : (identity.authHold ? 'AUTH_HOLD' : (identity.reauthRequired ? 'REAUTH_REQUIRED' : 'UNAUTHENTICATED')),
+        mode: sessionMode,
+        sessionReused: confirmed,
+        nonAdmin: true,
+        cookieRead,
+        cookieCount: cookieNames.length,
+        sessionCookieCount: sessionCookies.length,
+        serverObserved: identity.serverObserved,
+      };
+      if (opts.requireOperatorAuth && !confirmed) {
+        report.errors.push(identity.authHold ? 'operator_auth_hold' : (identity.reauthRequired ? 'operator_reauth_required' : 'operator_auth_unverified'));
+        report.verdict = 'FAIL';
+        report.exitCode = 3;
+        return report;
+      }
+    }
+    if (report.navigation.httpStatus === 401 || report.navigation.httpStatus === 403 || report.navigation.httpStatus === 429) {
+      report.errors.push('navigation_http_' + report.navigation.httpStatus);
+      report.verdict = 'FAIL';
+      report.exitCode = 3;
+      return report;
     }
     if (report.navigation.httpStatus === 200 && final.origin === opts.target.origin
         && final.pathname === opts.target.pathname) {

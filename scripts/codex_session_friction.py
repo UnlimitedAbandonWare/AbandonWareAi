@@ -94,7 +94,7 @@ FILENAME_DATE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T")
 # --- CommandExecution(item_completed) per-script friction --------------------
 SCRIPT_NAME_RE = re.compile(
     r"(scripts[\\/][\w.\-]+\.(?:py|ps1|cmd|bat)|__patch_drop__[\\/][\w.\-]+\.(?:py|ps1)"
-    r"|[\w.\-]+\.(?:bat|cmd))\b", re.IGNORECASE)
+    r"|run[\\/]g2-runtime[\\/]manage\.py|[\w.\-]+\.(?:bat|cmd))\b", re.IGNORECASE)
 INTERACTIVE_CMD_RE = re.compile(
     r"read-host|press any key|계속하려면|아무 키|\bchoice\b|set /p|cmd\s*/c\s*pause"
     r"|(?:^|[;&|])\s*pause\b|pause\.exe", re.IGNORECASE)
@@ -129,10 +129,30 @@ SPRING_CYCLE_TOOLS = {
     "start-rag.bat": "restartReload", "close-rag.bat": "restartReload",
     "reload-rag.bat": "restartReload", "dev_reload.ps1": "restartReload",
     "smoke_isolated_jar.py": "smokeIsolatedJar",
+    "chat_patch_verify_cycle.py": "deployCycle",
+    "vibe_chat_refresh.py": "deployCycle",
+    "vibe_chat_autorefresh.py": "deployCycle",
+    "run/g2-runtime/manage.py": "restartReload",
+    "rag_reflect_orchestrator.py": "reflectionOrchestrator",
+    "rag_reflection_queue.py": "reflectionQueue",
+    "rag_reflection_verifier.py": "reflectionVerify",
+    "browser_verify_receipt.py": "browserVerifyReceipt",
 }
+SPRING_CYCLE_PATH_TOOLS = {
+    key.replace("\\", "/").lower(): value
+    for key, value in SPRING_CYCLE_TOOLS.items() if "/" in key or "\\" in key
+}
+SPRING_CYCLE_BASENAME_TOOLS = {
+    key.lower(): value for key, value in SPRING_CYCLE_TOOLS.items()
+    if "/" not in key and "\\" not in key
+}
+SPRING_CYCLE_CATEGORIES = tuple(sorted(set(SPRING_CYCLE_TOOLS.values())))
+SPRING_CYCLE_STATUS_ACTIONS = frozenset(("status", "peek", "check-window"))
+SPRING_CYCLE_DRY_RUN_FLAGS = frozenset(("--dry-run", "-whatif"))
 
 # --- SOL 6.2 token-to-work amplification --------------------------------------
-POLL_CALL_NAMES = frozenset(("wait", "wait_agent", "sleep"))
+POLL_CALL_NAMES = frozenset(
+    ("wait", "wait_agent", "sleep", "devin_sub_wait", "devin_sub_wait_batch"))
 DOC_PATH_RE = re.compile(
     r"([\w.\-/\\]*[\w.\-]+\.(?:md|markdown|txt|adoc|rst|log))\b", re.IGNORECASE)
 DOC_READ_CMD_RE = re.compile(
@@ -184,11 +204,93 @@ def command_family(command):
     return TOOL_FAMILIES.get(re.sub(r"\.(?:exe|cmd|bat)$", "", head), "other")
 
 
+RG_READONLY_PIPELINE_HEADS = frozenset((
+    "select-object", "select", "where-object", "where",
+    "measure-object", "measure", "convertfrom-json"))
+
+
+def _split_pipeline_segments(text):
+    """Split a shell line on unquoted single pipe characters.
+
+    Returns None when a shell '||' operator (or another ambiguous pipe shape)
+    is present. Quotes and PowerShell backtick escapes are honored so regex
+    literals containing '|' do not look like pipeline boundaries."""
+    segments = []
+    buf = []
+    quote = None
+    invalid = False
+    saw_pipe = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = None
+            elif ch == "`" and quote == '"' and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "|":
+            adjacent = ((i + 1 < n and text[i + 1] == "|")
+                        or (i > 0 and text[i - 1] == "|"))
+            if adjacent:
+                invalid = True
+            segments.append("".join(buf))
+            buf = []
+            saw_pipe = True
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    if invalid or not saw_pipe and len(segments) != 1:
+        return None
+    return segments
+
+
+def _readonly_pipeline_head(text):
+    """Return (rg head segment, saw-read-only-pipeline), or (None, True).
+
+    Only a fixed set of non-writing PowerShell pipeline consumers is treated
+    as part of the search. Any other downstream stage keeps the old
+    conservative no-match behavior."""
+    segments = _split_pipeline_segments(str(text))
+    if segments is None:
+        return None, True
+    if len(segments) == 1:
+        return segments[0], False
+    for segment in segments[1:]:
+        if not segment.strip() or re.search(r"[\r\n;&<>`$()%!]", segment):
+            return None, True
+        words = _shell_words(segment)
+        while words and _unquote_arg(words[0]).lower() in ("&", "."):
+            words.pop(0)
+        if not words:
+            return None, True
+        head = ntpath.basename(_unquote_arg(words[0])).lower().removesuffix(".exe")
+        if head not in RG_READONLY_PIPELINE_HEADS:
+            return None, True
+    return segments[0], True
+
+
 def _rg_search(command):
-    """Extract a single rg invocation without treating shell pipelines as rg."""
+    """Extract one rg search, including a read-only PowerShell pipeline."""
     if not command:
         return None
     executable = ntpath.basename(str(command[0])).lower().removesuffix(".exe")
+    pipeline = False
     if executable == "rg":
         args = command[1:]
         faithful_exit = True
@@ -205,6 +307,9 @@ def _rg_search(command):
             if forwarding is not None:
                 faithful_exit = True
                 text = text[:forwarding.start()]
+            text, pipeline = _readonly_pipeline_head(text)
+            if text is None:
+                return None
         if re.search(r"[\r\n;&|<>`$()%!]", text.lstrip().removeprefix("&")):
             return None
         head = COMMAND_HEAD.match(text)
@@ -216,7 +321,7 @@ def _rg_search(command):
         args = _shell_words(text[head.end():])
     else:
         return None
-    return args, faithful_exit
+    return args, faithful_exit, pipeline
 
 
 def is_plain_rg_search(command):
@@ -224,7 +329,7 @@ def is_plain_rg_search(command):
     invocation = _rg_search(command)
     if invocation is None:
         return False
-    args, faithful_exit = invocation
+    args, faithful_exit, _pipeline = invocation
     for arg in args:
         bare = _unquote_arg(arg).lower()
         if bare == "--quiet" or re.fullmatch(r"-[a-z]*q[a-z]*", bare):
@@ -315,6 +420,20 @@ def _redact(text):
 
 def _norm_script_name(match):
     return match.group(1).replace("/", "\\").lower()
+
+
+def _valid_script_match(text, match):
+    """Filter path-ambiguous regex hits inside one command word.
+
+    The G2 manager has a generic manage.py basename; accept only the canonical
+    relative path (optionally ./-prefixed) or an absolute/UNC path ending in
+    run/g2-runtime/manage.py, not a nested relative lookalike."""
+    if _norm_script_name(match) != "run\\g2-runtime\\manage.py":
+        return True
+    prefix = str(text)[:match.start()].replace("\\", "/").lstrip("&")
+    if prefix in ("", "./"):
+        return True
+    return bool(re.match(r"^(?:[A-Za-z]:/|//)", prefix))
 
 
 def _unquote_arg(token):
@@ -468,12 +587,15 @@ def _head_script_names(head_raw):
     for m in SCRIPT_NAME_RE.finditer(text):
         if re.fullmatch(r"[&\\/.:\w-]*", text[: m.start()]) is None:
             continue
-        names.append(_norm_script_name(m))
+        if _valid_script_match(text, m):
+            names.append(_norm_script_name(m))
     return names
 
 
 def _names_in_word(word):
-    return [_norm_script_name(m) for m in SCRIPT_NAME_RE.finditer(_unquote_arg(word))]
+    text = _unquote_arg(word)
+    return [_norm_script_name(m) for m in SCRIPT_NAME_RE.finditer(text)
+            if _valid_script_match(text, m)]
 
 
 # 인터프리터 플래그 표: 값이 따로 오는 스위치(다음 단어를 건너뛴다).
@@ -755,14 +877,48 @@ def _new_script_row():
             "failure_classes": Counter(), "failure_samples": []}
 
 
-def _record_spring_cycle(rows, session, command, names, blame_names, family, failed, kpi_state=None):
-    categories = {SPRING_CYCLE_TOOLS.get(ntpath.basename(name)) for name in names} - {None}
-    failures = {SPRING_CYCLE_TOOLS.get(ntpath.basename(name)) for name in blame_names} - {None}
+def spring_cycle_rows():
+    return {name: {"calls": 0, "failures": 0, "retries": 0}
+            for name in SPRING_CYCLE_CATEGORIES}
+
+
+def _spring_cycle_base_category(name):
+    normalized = str(name).replace("\\", "/").lower().lstrip("./")
+    if normalized in SPRING_CYCLE_PATH_TOOLS:
+        return SPRING_CYCLE_PATH_TOOLS[normalized]
+    return SPRING_CYCLE_BASENAME_TOOLS.get(ntpath.basename(normalized))
+
+
+def _spring_cycle_command_mode(command):
+    words = []
+    for piece, _sep in _shell_pieces(str(command or "")):
+        words.extend(_unquote_arg(word).strip().lower()
+                     for word in _shell_words(piece))
+    if any(word in SPRING_CYCLE_DRY_RUN_FLAGS or word.startswith("--dry-run=")
+           for word in words):
+        return "DryRun"
+    if any(word in SPRING_CYCLE_STATUS_ACTIONS for word in words):
+        return "Status"
+    return ""
+
+
+def _record_spring_cycle(rows, session, command, names, blame_names, family, failed,
+                         kpi_state=None, observations=None):
+    categories = {_spring_cycle_base_category(name) for name in names} - {None}
+    failures = {_spring_cycle_base_category(name) for name in blame_names} - {None}
     if family == "gradle":
         categories.add("gradle")
         if failed and "gradle" not in failures and len(_shell_pieces(command)) == 1:
             failures.add("gradle")
     if not categories:
+        return
+    mode = _spring_cycle_command_mode(command)
+    if mode:
+        if observations is not None:
+            for category in categories:
+                row = observations.setdefault(category + mode, {"calls": 0, "failures": 0})
+                row["calls"] += 1
+                row["failures"] += int(failed and category in failures)
         return
     # Keep one prior failure fingerprint per category and session. Intervening
     # diagnostics preserve it, while a different invocation of that tool clears it.
@@ -842,6 +998,8 @@ def record_command_exec(payload, item, out, session):
         if invocation is not None:
             counters = out.setdefault("counters", Counter())
             counters["rg_match_empty"] += 1
+            if invocation[2]:
+                counters["rg_pipeline_no_match"] += 1
             if _verified_native_rg_no_match(cmd_list, invocation[0], item, payload):
                 counters["no_match"] += 1
             else:
@@ -899,7 +1057,8 @@ def record_command_exec(payload, item, out, session):
     if spring_cycle is not None:
         _record_spring_cycle(spring_cycle, session, names_text, names, blame_names,
                              family_name, failed,
-                             kpi_state=out.get("spring_cycle_kpi_state"))
+                             kpi_state=out.get("spring_cycle_kpi_state"),
+                             observations=out.get("spring_cycle_observations"))
     if not names:
         _close_repeat_run(session, out)
         session["last_call"] = None
@@ -1242,12 +1401,23 @@ def classify_record(rec, out, session):
             record_command_exec(payload, item, out, session)
             return
         if item.get("type") == "CollabAgentToolCall":
-            out.setdefault("counters", Counter())["collab_tool_calls"] += 1
+            counters = out.setdefault("counters", Counter())
+            counters["collab_tool_calls"] += 1
+            if str(item.get("tool") or "").casefold() == "wait":
+                counters["collab_wait_calls"] += 1
+            else:
+                counters["collab_delegation_calls"] += 1
             return
         if item.get("type") == "McpToolCall":
             server = item.get("server", "?")
             tool = item.get("tool", "?")
-            out.setdefault("mcp_calls_by_family", Counter())[mcp_server_family(server)] += 1
+            family = mcp_server_family(server)
+            out.setdefault("mcp_calls_by_family", Counter())[family] += 1
+            out.setdefault("mcp_tool_calls", Counter())["%s.%s" % (server, tool)] += 1
+            if family == "delegation":
+                key = ("delegation_action_calls" if "delegate" in str(tool).casefold()
+                       else "delegation_coordination_calls")
+                out.setdefault("counters", Counter())[key] += 1
             session["mcp_calls"] = session.get("mcp_calls", 0) + 1
             failed = (item.get("status") == "failed"
                       or (isinstance(item.get("result"), dict)
@@ -1413,11 +1583,11 @@ def _observe_bounded_records(data, out, mcp_families):
         outcome["total"] += 1
         if kind == "CommandExecution":
             previous_failed = session["exec_failed"]
-            previous_no_match = out["counters"]["no_match"]
+            previous_no_match = out["counters"]["rg_match_empty"]
             record_command_exec(payload, item, out, session)
             if session["exec_failed"] != previous_failed:
                 outcome["failed"] += 1
-            elif out["counters"]["no_match"] != previous_no_match:
+            elif out["counters"]["rg_match_empty"] != previous_no_match:
                 outcome["neutral"] += 1
             elif item.get("status") == "completed":
                 outcome["succeeded"] += 1
@@ -1457,10 +1627,10 @@ def _bounded_summary_tail(path, tail_bytes, known):
                     "repeat_runs": 0, "repeat_extra_calls": 0, "interactive_waits": 0, "encoding_errors": 0}
     partial = {"script_calls": script_calls, "counters": counters, "tool_summary": defaultdict(_new_script_row),
                "outcomes": Counter(),
-               "spring_cycle": {name: {"calls": 0, "failures": 0, "retries": 0}
-                                for name in set(SPRING_CYCLE_TOOLS.values())},
+               "spring_cycle": spring_cycle_rows(),
                "spring_cycle_kpi_state": {name: {"retryCalls": 0, "retrySuccesses": 0}
-                                          for name in set(SPRING_CYCLE_TOOLS.values())}}
+                                          for name in SPRING_CYCLE_CATEGORIES},
+               "spring_cycle_observations": {}}
     mcp = defaultdict(lambda: {"calls": 0, "failed": 0})
     _observe_bounded_records(data, partial, mcp)
     scripts = script_calls.pop("by_script")
@@ -1469,6 +1639,7 @@ def _bounded_summary_tail(path, tail_bytes, known):
     return {"bytes": amount, "counters": {key: value for key, value in counters.items() if value},
             "script_calls": script_calls, "outcomes": dict(partial["outcomes"]),
             "spring_cycle": partial["spring_cycle"], "spring_cycle_kpi_state": partial["spring_cycle_kpi_state"],
+            "spring_cycle_observations": partial["spring_cycle_observations"],
             "tools": {name: _summary_metrics(row) for name, row in partial["tool_summary"].items()},
             "scripts": known_rows,
             "mcp": dict(mcp)}
@@ -1481,6 +1652,11 @@ def _known_summary_scripts(repo):
             rel = path.relative_to(repo).as_posix().lower()
             if SCRIPT_NAME_RE.fullmatch(rel) and path.is_file():
                 names.add(rel)
+    manager = repo / "run" / "g2-runtime" / "manage.py"
+    if manager.is_file():
+        rel = manager.relative_to(repo).as_posix().lower()
+        if SCRIPT_NAME_RE.fullmatch(rel):
+            names.add(rel)
     return names
 
 
@@ -1504,8 +1680,8 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
 
     collected = {"script_calls": dict.fromkeys(("commands", "failed", "repeat_extra_calls"), 0),
                  "outcomes": dict.fromkeys(("total", "succeeded", "failed", "neutral"), 0),
-                 "spring_cycle": {name: {"calls": 0, "failures": 0, "retries": 0}
-                                  for name in sorted(set(SPRING_CYCLE_TOOLS.values()))},
+                 "spring_cycle": spring_cycle_rows(),
+                 "spring_cycle_observations": {},
                  "tools": {}, "scripts": {}, "mcp": {}, "counters": {}}
     selected = heapq.nlargest(max_files, candidates())
     opened = 0
@@ -1528,6 +1704,11 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
     spring_cycle_kpi_state = collected.get("spring_cycle_kpi_state", {})
     mcp_families = collected["mcp"]
     out["counters"].update(collected["counters"])
+    rg_counters = collected.get("counters", {})
+    rg_no_match = {"emptyExit1": rg_counters.get("rg_match_empty", 0),
+                   "verifiedNative": rg_counters.get("no_match", 0),
+                   "unverifiedExit1": rg_counters.get("rg_exit1_unverified", 0),
+                   "readOnlyPipeline": rg_counters.get("rg_pipeline_no_match", 0)}
     return {
         "schemaVersion": "awx.codex-tool-summary.v1", "generatedAtUtc": out["generatedAtUtc"],
         "window": {"since": start.isoformat(), "through": end.isoformat(),
@@ -1537,10 +1718,12 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
                    "bytesRead": collected.get("bytes", 0)},
         "analysisExecution": cache.report(),
         "toolOutcomes": tool_outcomes(**collected["outcomes"]),
+        "rgNoMatch": rg_no_match,
         "commands": scripts["commands"], "failed": scripts["failed"],
         "repeatExtraCalls": scripts["repeat_extra_calls"],
         "springDevCycle": spring_cycle,
         "springDevCycleKpis": spring_dev_cycle_kpis(spring_cycle, spring_cycle_kpi_state),
+        "springDevCycleObservations": collected.get("spring_cycle_observations", {}),
         "roleTaskFitSignals": _role_task_fit_signals(collected["tools"], mcp_families, spring_cycle),
         "mcpToolFamilies": dict(sorted(mcp_families.items())),
         "toolFamilies": {name: stats(row) for name, row in sorted(
@@ -1551,15 +1734,50 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
     }
 
 
+def delegation_metrics(out):
+    """Separate delegated-work creation from coordination/status waiting.
+
+    Legacy aggregate keys remain available, but the action numerator no longer
+    treats status/result/wait calls or CollabAgentToolCall(tool='wait') as new
+    delegated work."""
+    counters = out.get("counters") or Counter()
+    mcp_total = (out.get("mcp_calls_by_family") or Counter()).get("delegation", 0)
+    mcp_action = counters.get("delegation_action_calls", 0)
+    mcp_coordination = counters.get("delegation_coordination_calls", 0)
+    if not mcp_action and not mcp_coordination:
+        # Hand-built legacy accumulators only have the family total. Preserve
+        # the historical interpretation for those callers; freshly scanned
+        # records always carry at least one granular bucket.
+        mcp_action = mcp_total
+    spawn = (out.get("spawn_agent") or {}).get("total", 0)
+    collab_total = counters.get("collab_tool_calls", 0)
+    collab_wait = counters.get("collab_wait_calls", 0)
+    collab_delegate = counters.get("collab_delegation_calls", 0)
+    if not collab_wait and not collab_delegate:
+        collab_delegate = collab_total
+    action = mcp_action + spawn + collab_delegate
+    coordination = mcp_coordination + collab_wait
+    return {"actionCalls": action, "coordinationCalls": coordination,
+            "mcpDelegationCalls": mcp_total,
+            "mcpDelegationActionCalls": mcp_action,
+            "mcpDelegationCoordinationCalls": mcp_coordination,
+            "spawnAgentCalls": spawn,
+            "collabToolCalls": collab_total,
+            "collabDelegationCalls": collab_delegate,
+            "collabWaitCalls": collab_wait}
+
+
 def sol_amplification(out, since=None):
     """스캔 누적치로 SOL-vs-Devin 토큰-대-작업 증폭 지표를 계산한다(None=표본 없음)."""
     sessions = list((out.get("sessions") or {}).values())
     sc = out.get("script_calls") or {}
     commands, failed = sc.get("commands", 0), sc.get("failed", 0)
-    mcp_deleg = (out.get("mcp_calls_by_family") or Counter()).get("delegation", 0)
-    spawn = (out.get("spawn_agent") or {}).get("total", 0)
-    collab = (out.get("counters") or Counter()).get("collab_tool_calls", 0)
-    delegate_calls = mcp_deleg + spawn + collab
+    delegation = delegation_metrics(out)
+    mcp_deleg = delegation["mcpDelegationCalls"]
+    spawn = delegation["spawnAgentCalls"]
+    collab = delegation["collabToolCalls"]
+    delegate_calls = delegation["actionCalls"]
+    coordination_calls = delegation["coordinationCalls"]
     trunc = out.get("truncated_output") or {}
     trunc_sum = sum(trunc.get("token_counts") or [])
     total_tokens = sum(s.get("tokens", 0) for s in sessions)
@@ -1584,6 +1802,8 @@ def sol_amplification(out, since=None):
                               if commands else None),
         "truncated_tokens_pct": (round(100.0 * trunc_sum / total_tokens, 2)
                                   if total_tokens else None),
+        "delegation_coordination_ratio": (round(coordination_calls / commands, 4)
+                                          if commands else None),
         "doc_reread_bytes": reread_bytes,
         "startup_lag_sec": {
             "total": round(lag_total, 2),
@@ -1597,6 +1817,12 @@ def sol_amplification(out, since=None):
                 "mcpDelegationCalls": mcp_deleg,
                 "spawnAgentCalls": spawn,
                 "collabToolCalls": collab,
+                "mcpDelegationActionCalls": delegation["mcpDelegationActionCalls"],
+                "mcpDelegationCoordinationCalls": delegation["mcpDelegationCoordinationCalls"],
+                "collabDelegationCalls": delegation["collabDelegationCalls"],
+                "collabWaitCalls": delegation["collabWaitCalls"],
+                "delegationActionCalls": delegate_calls,
+                "delegationCoordinationCalls": coordination_calls,
                 "localCommands": commands,
                 "delegationSharePct": (
                     round(100.0 * delegate_calls / (delegate_calls + commands), 2)

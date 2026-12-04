@@ -275,6 +275,27 @@ def owner_probe(entry):
     return result
 
 
+def session_visibility(entry, now=None, stale_after_sec=900):
+    now = now or utc_now()
+    if not isinstance(entry, dict):
+        return {"bound": False, "state": "unbound", "freshness": "missing", "ageSec": None, "staleAfterSec": int(stale_after_sec)}
+    ownership = entry.get("ownership") or {}
+    try:
+        pid = int(ownership.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    bound = pid > 0
+    state = str(ownership.get("ownerState") or ("unknown" if bound else "unbound"))[:40]
+    if not bound:
+        state = "unbound"
+    stamp = parse_iso(entry.get("heartbeatAtUtc") or entry.get("updatedAtUtc") or entry.get("registeredAtUtc"))
+    if stamp is not None and stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    age = max(0, int((now - stamp).total_seconds())) if stamp is not None else None
+    freshness = "unknown" if age is None else ("fresh" if age <= int(stale_after_sec) else "stale")
+    return {"bound": bound, "state": state, "freshness": freshness, "ageSec": age, "staleAfterSec": int(stale_after_sec)}
+
+
 class Store:
     """Own shared-vision store with byte-range mutex and atomic state writes."""
 
@@ -1215,10 +1236,15 @@ def build_snapshot(root: Path, store: Store, state=None, domain_map=None):
             merged[name] = normalize_agent(name, registered)
         else:
             merged[name] = merge_agent_entry(merged[name], registered)
+    session_states = {"bound": 0, "unbound": 0, "fresh": 0, "stale": 0, "unknown": 0}
     for name, entry in merged.items():
         if entry.get("editingFiles"):
             merge_unique(entry["domains"], infer_domains(entry.get("editingFiles"), domain_map, entry.get("domains")), 40)
         sync_agent_aliases(entry)
+        visibility = session_visibility(entry)
+        entry["session"] = visibility
+        session_states["bound" if visibility["bound"] else "unbound"] += 1
+        session_states[visibility["freshness"] if visibility["freshness"] in ("fresh", "stale") else "unknown"] += 1
     conflicts = compute_conflicts(merged)
     snap = {
         "schemaVersion": SNAPSHOT_SCHEMA,
@@ -1240,6 +1266,7 @@ def build_snapshot(root: Path, store: Store, state=None, domain_map=None):
             "agents": len(merged),
             "conflicts": len(conflicts),
             "activeJobs": sum(1 for e in merged.values() if entry_active(e)),
+            "sessionStates": session_states,
         },
     }
     return redact(snap)
@@ -1560,6 +1587,7 @@ def cmd_digest(store, args):
         doc = default_state()
     snapshot = build_snapshot(Path(args.root), store, state=doc)
     entry, git, _inbox_count, conflicts = digest_payload(snapshot, agent)
+    session = (entry or {}).get("session") or session_visibility(entry)
     inbox_path = store.inbox_dir / f"{agent}.jsonl"
     try:
         inbox_count = sum(1 for _ in inbox_path.open("r", encoding="utf-8")) if inbox_path.is_file() else 0
@@ -1579,6 +1607,7 @@ def cmd_digest(store, args):
             "dirty": git.get("dirtyCount"),
             "conflicts": len(conflicts),
             "inbox": inbox_count,
+            "session": session,
         }
         payload = json_utf8_fit(compact, max_bytes)
         sys.stdout.write(payload)
@@ -1602,10 +1631,11 @@ def cmd_digest(store, args):
                 f"fail={one_line(failure.get('reason')) or '-'} help={int(bool(failure.get('helpNeeded')))} "
                 f"receipt={'y' if (entry.get('completion') or {}).get('verificationReceipt') else 'n'} "
                 f"head={(git.get('head') or '-')[:12]} dirty={git.get('dirtyCount')} "
-                f"conflicts={len(conflicts)} inbox={inbox_count}"
+                f"conflicts={len(conflicts)} inbox={inbox_count} "
+                f"sess={session.get('state')}/{session.get('freshness')}/{session.get('ageSec') if session.get('ageSec') is not None else '-'}"
             )
         else:
-            payload = f"SVH {agent} unknown files=0[] domains=- locks=0 pid=- bt=000 fail=- help=0 receipt=n head={(git.get('head') or '-')[:12]} dirty={git.get('dirtyCount')} conflicts=0 inbox={inbox_count}"
+            payload = f"SVH {agent} unknown files=0[] domains=- locks=0 pid=- bt=000 fail=- help=0 receipt=n head={(git.get('head') or '-')[:12]} dirty={git.get('dirtyCount')} conflicts=0 inbox={inbox_count} sess={session.get('state')}/{session.get('freshness')}/-"
     sys.stdout.write(utf8_fit(payload, max_bytes))
     return None, 0
 

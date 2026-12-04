@@ -16,6 +16,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.orch.contracts import CENSOR_KINDS, TelemetryObservation, infer_task_class, now_utc_iso  # noqa: E402
+from scripts.agy_desktop_session_patterns import (  # noqa: E402
+    DEFAULT_MARKS as AGY_DEFAULT_MARKS,
+    registrations as agy_registrations,
+    transcript_stat as agy_transcript_stat,
+)
 
 try:
     from scripts.devin_atif_telemetry import parse_atif_file  # noqa: E402
@@ -244,9 +249,35 @@ def _collect_devin(limit: int, sub_runs_dir: Path | None, dd_runs_dir: Path | No
     return out
 
 
+def _verification_outcome(*containers: Any) -> bool | None:
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in ("verification", "verifier", "acceptance"):
+            nested = container.get(key)
+            if not isinstance(nested, dict):
+                continue
+            for field in ("accepted", "passed", "ok", "success"):
+                if isinstance(nested.get(field), bool):
+                    return nested[field]
+            for field in ("status", "state", "verdict", "result"):
+                value = str(nested.get(field) or "").strip().upper()
+                if value in ("PASS", "PASSED", "ACCEPTED", "VERIFIED"):
+                    return True
+                if value in ("FAIL", "FAILED", "REJECTED"):
+                    return False
+        for key in ("accepted", "verifierPassed", "verifier_passed", "verificationPassed"):
+            if isinstance(container.get(key), bool):
+                return container[key]
+    return None
+
+
 def _codex_event(obj: dict[str, Any], st: dict[str, Any]) -> None:
     st["last_ts"], st["first_ts"] = (obj.get("timestamp") or st["last_ts"]), (st["first_ts"] or obj.get("timestamp"))
     t, p = obj.get("type"), obj.get("payload")
+    verified = _verification_outcome(obj, p)
+    if verified is not None:
+        st["verifier_passed"] = verified
     if not isinstance(p, dict):
         return
     if t == "session_meta":
@@ -286,12 +317,21 @@ def _parse_codex_rollout(path: Path) -> TelemetryObservation | None:
     if not st["first_ts"] and not st["steps"] and st["completes"] == 0:
         return None
     censor = "rate_limit" if st["saw_rl"] else ("none" if st["completes"] > 0 or st["starts"] == 0 else "infra_hold")
-    accepted = None if censor != "none" else (st["completes"] >= max(1, st["starts"]))
+    completed = st["completes"] >= max(1, st["starts"])
+    verifier_passed = st.get("verifier_passed")
+    if censor != "none":
+        accepted = None
+    elif verifier_passed is not None:
+        accepted = verifier_passed
+    elif completed:
+        accepted = None
+    else:
+        accepted = False
     return TelemetryObservation(
         source_kind=st["source_kind"], agent_id=_redact_str(f"codex:{st['model']}"), model=_redact_str(st["model"]),
         task_class=infer_task_class(st["access"], ()), access=st["access"],
-        state=("RATE_LIMITED" if st["saw_rl"] else ("DONE" if accepted else "INCOMPLETE")),
-        accepted=accepted, censor_kind=censor,
+        state=("RATE_LIMITED" if st["saw_rl"] else ("FAILED" if verifier_passed is False else ("DONE" if completed else "INCOMPLETE"))),
+        accepted=accepted, censor_kind=censor, verifier_passed=verifier_passed,
         exec_sec=round(st["dur_ms"] / 1000.0, 3) if st["dur_ms"] is not None else _dur_sec(st["first_ts"], st["last_ts"]),
         steps=st["steps"] or None, total_tokens=st["tok_tot"],
         cache_hit_pct=round(100.0 * st["tok_ca"] / st["tok_in"], 1) if st["tok_in"] > 0 else None,
@@ -309,8 +349,12 @@ def _collect_codex(limit: int, codex_dir: Path | None) -> list[TelemetryObservat
 def _parse_agy_transcript(path: Path) -> TelemetryObservation | None:
     model, access, first_ts, last_ts, tok_in, tok_out, tok_ca, steps = "unknown", "read-only", None, None, 0, 0, 0, 0
     saw_done = saw_err = saw_rl = hot_loop = False
+    verifier_passed = None
     hashes: list[str] = []
     for obj in _iter_jsonl(path):
+        verified = _verification_outcome(obj)
+        if verified is not None:
+            verifier_passed = verified
         ts = obj.get("created_at")
         first_ts, last_ts = (first_ts or ts), (ts or last_ts)
         st = str(obj.get("status") or "").upper()
@@ -332,26 +376,51 @@ def _parse_agy_transcript(path: Path) -> TelemetryObservation | None:
     if steps == 0 and not saw_err:
         return None
     censor = "rate_limit" if saw_rl else "none"
-    accepted = None if censor != "none" else (False if saw_err and not saw_done else (True if saw_done else None))
+    if censor != "none":
+        accepted = None
+    elif verifier_passed is not None:
+        accepted = verifier_passed
+    elif saw_err and not saw_done:
+        accepted = False
+    else:
+        accepted = None
     in_total = tok_in + tok_ca
     cache_pct = min(100.0, round(100.0 * tok_ca / in_total, 1)) if in_total > 0 else None
     tot_tok = (in_total + tok_out) if (in_total + tok_out) > 0 else None
     return TelemetryObservation(
         source_kind="agy", agent_id=_redact_str(f"agy:{model}"), model=_redact_str(model),
         task_class=infer_task_class(access, ()), access=access,
-        state=("RATE_LIMITED" if saw_rl else ("DONE" if accepted else ("ERROR" if saw_err else "UNKNOWN"))),
-        accepted=accepted, censor_kind=censor, exec_sec=_dur_sec(first_ts, last_ts), steps=steps or None,
+        state=("RATE_LIMITED" if saw_rl else ("FAILED" if verifier_passed is False else ("DONE" if saw_done else ("ERROR" if saw_err else "UNKNOWN")))),
+        accepted=accepted, censor_kind=censor, verifier_passed=verifier_passed,
+        exec_sec=_dur_sec(first_ts, last_ts), steps=steps or None,
         total_tokens=tot_tok,
         cache_hit_pct=cache_pct,
         hot_loop=hot_loop, observed_at_utc=_ts_iso(last_ts or first_ts, path),
     )
 
 
-def _collect_agy(limit: int, agy_dir: Path | None) -> list[TelemetryObservation]:
+def _collect_agy(limit: int, agy_dir: Path | None, marks_dir: Path | None = None) -> list[TelemetryObservation]:
     if limit <= 0 or agy_dir is None or not agy_dir.is_dir():
         return []
-    cands = [p for pat in ("*/.system_generated/logs/transcript.jsonl", "brain/*/.system_generated/logs/transcript.jsonl", "*/transcript.jsonl") for p in agy_dir.glob(pat)]
-    return [o for f in sorted(set(cands), key=lambda p: p.stat().st_mtime, reverse=True)[:limit] if (o := _parse_agy_transcript(f)) is not None]
+    marks = Path(marks_dir) if marks_dir is not None else AGY_DEFAULT_MARKS
+    try:
+        conversations = sorted(set(agy_registrations(marks)))
+    except OSError:
+        return []
+    registered: list[tuple[int, Path]] = []
+    for conversation in conversations:
+        path = info = None
+        for brain_root in (agy_dir, agy_dir / "brain"):
+            try:
+                path, info = agy_transcript_stat(brain_root, conversation)
+                break
+            except OSError:
+                continue
+        if path is None or info is None:
+            continue
+        registered.append((info.st_mtime_ns, path))
+    registered.sort(key=lambda row: row[0], reverse=True)
+    return [o for _mtime, f in registered[:limit] if (o := _parse_agy_transcript(f)) is not None]
 
 
 def load_observations_jsonl(path: Path) -> list[TelemetryObservation]:
@@ -370,15 +439,15 @@ def load_observations_jsonl(path: Path) -> list[TelemetryObservation]:
 def collect_multi_agent_telemetry(
     limit_devin: int = 500, limit_codex: int = 40, limit_agy: int = 60, *,
     sub_runs_dir: Path | None = None, dd_runs_dir: Path | None = None,
-    codex_dir: Path | None = None, agy_dir: Path | None = None,
+    codex_dir: Path | None = None, agy_dir: Path | None = None, agy_marks_dir: Path | None = None,
 ) -> list[TelemetryObservation]:
-    """Collect redacted observations across Devin, Codex, and Antigravity stores."""
+    """Collect redacted observations across Devin, Codex, and registered Antigravity stores."""
     home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
     s_dir = sub_runs_dir if sub_runs_dir is not None else (home / "grokbot-tools" / "devin-sub" / "runs")
     d_dir = dd_runs_dir if dd_runs_dir is not None else (home / "grokbot-tools" / "devin-dispatch" / "runs")
     c_dir = codex_dir if codex_dir is not None else (Path(os.environ["CODEX_HOME"]) / "sessions" if os.environ.get("CODEX_HOME") else home / ".codex" / "sessions")
     a_dir = agy_dir if agy_dir is not None else (home / ".gemini" / "antigravity" / "brain")
-    return _collect_devin(limit_devin, s_dir, d_dir) + _collect_codex(limit_codex, c_dir) + _collect_agy(limit_agy, a_dir)
+    return _collect_devin(limit_devin, s_dir, d_dir) + _collect_codex(limit_codex, c_dir) + _collect_agy(limit_agy, a_dir, agy_marks_dir)
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float | None:

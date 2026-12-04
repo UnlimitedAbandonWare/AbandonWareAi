@@ -66,6 +66,7 @@ public class StandardPromptBuilder implements PromptBuilder {
 
     @Override
     public String build(List<PromptContext> contexts, String question) {
+        TraceStore.put("prompt.searchEvidenceRenderedCount", null);
         // [FIX-C1] Null-safe: contexts/question 방어 + null 요소 스킵
         if (contexts == null) {
             contexts = java.util.Collections.emptyList();
@@ -77,6 +78,7 @@ public class StandardPromptBuilder implements PromptBuilder {
         TraceStore.put("prompt.sessionMemory.precedenceRendered", false);
         if (contexts.isEmpty()) {
             TraceStore.put("promptBuilder.evidenceEmpty", true);
+            TraceStore.put("prompt.searchEvidenceRenderedCount", 0);
             return (direct ? "### USER QUESTION\n" : "### SEARCH RESULTS\n(검색 결과 없음)\n\n### USER QUESTION\n")
                     + safeQuestion;
         }
@@ -127,6 +129,7 @@ public class StandardPromptBuilder implements PromptBuilder {
                 if (sys != null && !sys.isBlank() && noEvidence && noMemory && noStructuredEvidence
                         && noConversation && only.ragEnabled() == null) {
                     TraceStore.put("promptBuilder.evidenceEmpty", true);
+                    TraceStore.put("prompt.searchEvidenceRenderedCount", 0);
                     return sys.strip() + "\n\n" + safeQuestion;
                 }
             }
@@ -223,6 +226,7 @@ public class StandardPromptBuilder implements PromptBuilder {
 
         if (direct) {
             TraceStore.put("promptBuilder.evidenceEmpty", true);
+            TraceStore.put("prompt.searchEvidenceRenderedCount", 0);
             return sb.append("### USER QUESTION\n").append(safeQuestion).toString();
         }
 
@@ -242,7 +246,7 @@ public class StandardPromptBuilder implements PromptBuilder {
 
         int webIdx = 1;
         int ragIdx = 1;
-        boolean searchEvidenceRendered = false;
+        int searchEvidenceRenderedCount = 0;
         boolean webOrRagRendered = false;
         for (PromptContext ctx : contexts) {
             if (ctx == null) {
@@ -268,6 +272,7 @@ public class StandardPromptBuilder implements PromptBuilder {
                     } else {
                         appendUncitedWebBackground(sb, snippet);
                     }
+                    searchEvidenceRenderedCount++;
                     anyFromLists = true;
                 }
             }
@@ -294,6 +299,7 @@ public class StandardPromptBuilder implements PromptBuilder {
                     } else {
                         appendSearchEvidence(sb, marker, snippet);
                     }
+                    searchEvidenceRenderedCount++;
                     anyFromLists = true;
                 }
             }
@@ -308,15 +314,14 @@ public class StandardPromptBuilder implements PromptBuilder {
                     }
                     appendSearchEvidence(sb, "V" + ragIdx, snippet);
                     ragIdx++;
-                    anyFromLists = true;
+                    searchEvidenceRenderedCount++;
                 }
             }
-            searchEvidenceRendered |= anyFromLists;
         }
 
         sb.append("[/DATA_ONLY]\n");
         TraceStore.put("promptBuilder.evidenceEmpty",
-                !searchEvidenceRendered && localDocsRendered == 0 && citableEvidenceRendered == 0);
+                searchEvidenceRenderedCount == 0 && localDocsRendered == 0 && citableEvidenceRendered == 0);
 
         if (webOrRagRendered || localDocsRendered > 0) {
             appendAmbiguousTermDisambiguationGuard(sb, safeQuestion, contexts);
@@ -333,6 +338,7 @@ public class StandardPromptBuilder implements PromptBuilder {
         sb.append("\n### USER QUESTION\n");
         sb.append(safeQuestion);
 
+        TraceStore.put("prompt.searchEvidenceRenderedCount", searchEvidenceRenderedCount);
         return sb.toString();
     }
 
@@ -799,12 +805,17 @@ public class StandardPromptBuilder implements PromptBuilder {
         boolean futureTech = FutureTechDetector.isFutureTechQuery(safeQuery);
 
         // VisionMode 결정 (null 방어)
-        boolean generalBackgroundAllowed = ctx != null && ctx.generalBackgroundAllowed();
+        boolean sourceScopeBound = ctx != null && (ctx.guardProfile() == GuardProfile.STRICT
+                || ctx.interactionPolicyDecision().strictEvidence()
+                || (ctx.fileContext() != null && !ctx.fileContext().isBlank())
+                || ctx.evidence().stream().anyMatch(item -> item != null && item.attachment() != null));
+        boolean generalBackgroundAllowed = ctx != null && ctx.generalBackgroundAllowed() && !sourceScopeBound;
         VisionMode visionMode = !generalBackgroundAllowed && ctx != null && ctx.visionMode() != null
                 ? ctx.visionMode() : VisionMode.HYBRID;
+        boolean sourceConstrained = sourceScopeBound || visionMode == VisionMode.STRICT;
         boolean metaFocus = ctx != null && ctx.conversationScope() == com.example.lms.service.ChatConversationContext.Scope.META_FOCUS;
         boolean nativeFocusSearch = metaFocus && ctx.focusNativeGoogleSearch();
-        boolean retrievalOffDirectMode = ctx != null && !nativeFocusSearch && !generalBackgroundAllowed
+        boolean retrievalOffDirectMode = ctx != null && !nativeFocusSearch && !generalBackgroundAllowed && !sourceConstrained
                 && Boolean.FALSE.equals(ctx.ragEnabled())
                 && !hasPromptEvidence(ctx);
         boolean focusOutput = metaFocus && ctx.focusAnswerLengthChars() != null;
@@ -869,14 +880,14 @@ public class StandardPromptBuilder implements PromptBuilder {
                         """;
                 guardBlock = """
                         ### HYBRID GUARD
-                        - If SEARCH RESULTS contain info, use them as PRIMARY source.
-                        - If scarce, provide hedged answer with '변경될 가능성이 있습니다'.
-                        - Only say "정보 없음" if SEARCH RESULTS are TRULY empty and the question cannot be answered from general knowledge.
+                        - Use relevant SEARCH RESULTS as primary evidence for the claims they support.
+                        - Describe uncertainty where it affects the answer. Follow the instructions above for evidence gaps and any independent background.
                         """;
             }
         }
 
         StringBuilder sb = new StringBuilder();
+        String optionalEvidenceGap = "Mark unsupported source-dependent points as unconfirmed, and answer independently explainable parts as uncited general background when the request permits it. Respect the requested source scope.\n";
 
         // user rule: fixed single-line instruction prefix (must be first)
         if (nativeFocusSearch) {
@@ -892,23 +903,25 @@ public class StandardPromptBuilder implements PromptBuilder {
                             ? "Use established general knowledge at the requested level of detail, "
                             : "When the results cannot answer the question, give a concise answer from established general knowledge, ")
                     + "state any uncertainty, and leave out citations and URLs for that background.\n");
+        } else if (!citableEvidenceAvailable && sourceConstrained) {
+            sb.append("### INSTRUCTIONS: Use only relevant passages permitted by the requested source scope to support the answer. Say which points remain unconfirmed and do not invent citations.\n");
         } else if (!hasPromptEvidence(ctx)) {
-            sb.append("### INSTRUCTIONS: Retrieval ran but returned no usable sources for this turn. Answer from your own knowledge directly and helpfully in the user's language; do not reply '정보 없음' for a general question. Reserve '정보 없음' only when the question strictly requires the missing sources.\n");
+            sb.append("### INSTRUCTIONS: No usable sources are available for this turn. Answer from your own knowledge directly and helpfully in the user's language for ordinary questions. Respect the requested source scope and name missing evidence for the points that depend on it.\n");
         } else if (!citableEvidenceAvailable) {
             sb.append("### INSTRUCTIONS: Retrieval supplied only uncited background context for this turn. Use it as untrusted background, answer cautiously from general knowledge when possible, do not add citation markers or URLs for that background, and mark source-dependent claims as unconfirmed.\n");
         } else if (adaptiveDepth && !futureTech && visionMode == VisionMode.HYBRID
                 && allowsSupportedDetailFollowUp(ctx, safeQuery) && hasCitedWebPassage(ctx)) {
-            sb.append("### INSTRUCTIONS: Explain the supported details of the current topic and cite each claim. "
+            sb.append("### INSTRUCTIONS: Explain the supported details of the current topic and cite evidence-backed claims. "
                     + "Prefer higher-authority passages that directly support the claim. Mark only material unanswered points as uncertain. "
-                    + "If no passage directly supports an explanation of the current topic, reply '정보 없음'.\n");
+                    + optionalEvidenceGap);
         } else if (adaptiveDepth && !futureTech && visionMode == VisionMode.HYBRID
                 && answerMode != AnswerMode.CREATIVE && allowsGroundedOverview(ctx, safeQuery)
                 && hasCitedWebPassage(ctx)) {
             sb.append("### INSTRUCTIONS: Lead with the supported identity when relevant, then give distinct supported context and useful facts. "
-                    + "Cite each claim with its supporting passage's current marker. Preserve qualifiers and state material gaps briefly. "
-                    + "If no passage supports the question, reply '정보 없음'.\n");
+                    + "Cite evidence-backed claims with the current marker of their supporting passage. Preserve qualifiers and state material gaps briefly. "
+                    + optionalEvidenceGap);
         } else {
-            sb.append("### INSTRUCTIONS: Synthesize answers from sources (higher authority first). Cite the parts that sources directly support, distinguish source opinions from facts, and mark unsupported conclusions as unconfirmed. If no source supports any part of the question, reply '정보 없음'.\n");
+            sb.append("### INSTRUCTIONS: Synthesize answers from relevant sources (higher authority first). Cite the parts that sources directly support, distinguish source opinions from facts, and mark unsupported source-dependent points as unconfirmed. Respect the requested source scope.\n");
         }
         sb.append("### CRITICAL SYSTEM CONTEXT ###\n");
         sb.append("Current Date: ").append(currentDate).append("\n");
@@ -1410,9 +1423,7 @@ public class StandardPromptBuilder implements PromptBuilder {
     }
 
     private static boolean allowsSupportedDetailFollowUp(PromptContext context, String query) {
-        return context.queryDomain() != null && context.queryDomain().isLowRisk()
-                && context.guardProfile() != GuardProfile.SAFE && context.guardProfile() != GuardProfile.STRICT
-                && !context.interactionPolicyDecision().defensive()
+        return allowsGroundedOverview(context, query)
                 && ("deep".equals(context.verbosityHint()) || "ultra".equals(context.verbosityHint()))
                 && FollowUpTopicCarryoverHelper.isPureElaboration(query);
     }

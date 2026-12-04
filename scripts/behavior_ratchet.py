@@ -107,6 +107,16 @@ def canon(rel):
     return str(rel).replace("\\", "/").strip("/").lower()
 
 
+def _path_leased(rel: str, leased: set[str]) -> bool:
+    c = canon(rel)
+    if not c:
+        return False
+    return any(
+        c == target or c.startswith(target + "/") or target.startswith(c + "/")
+        for target in leased if target
+    )
+
+
 def live_leased_paths(root: Path, now=None):
     """Canonical (lowercase) target paths of unexpired source-edit leases."""
     now = now or _dt.datetime.now(_dt.timezone.utc)
@@ -219,7 +229,7 @@ def evaluate(root: Path, entry, lock, leased, flags=None):
         raise RatchetError(f"bad-kind:{eid}:{kind}")
 
     res["files"] = files
-    under_lease = sorted(f for f in files if canon(f) in leased)
+    under_lease = sorted(f for f in files if _path_leased(f, leased))
     res["leased"] = under_lease
     pending_as = entry.get("pendingAs")
     promoted = bool((flags or {}).get(entry.get("promoteFlag") or "", False))

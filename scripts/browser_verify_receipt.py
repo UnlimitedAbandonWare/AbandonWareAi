@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record observed browser checks and plan a manual Desktop continuation."""
+"""Record observed browser checks and validate contract-bound browser receipts."""
 from __future__ import annotations
 
 import argparse
@@ -15,13 +15,23 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = "awx.browser-verify-receipt.v1"
+SCHEMA_V1 = "awx.browser-verify-receipt.v1"
+SCHEMA = "awx.browser-verify-receipt.v2"
 RECEIPTS = Path("var/browser-verify-receipts")
 PROFILES = Path("var/vibe-browser-profiles")
+SURFACE_CONFIG = ROOT / "configs" / "browser-developer-surfaces.json"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 ALLOWED_ORIGINS = {"https://abandonwareai.kro.kr"}
-CLIENTS = ("codex-desktop", "antigravity-desktop", "playwright-persistent", "codex-chrome")
-AUTH_MODES = ("REUSE_VALID", "REAUTH_REQUIRED", "ANONYMOUS_LOOPBACK", "PROTO_OPEN_OBSERVE")
+CLIENTS = (
+    "codex-desktop", "antigravity-desktop", "playwright-persistent", "codex-chrome",
+    "playwright-cdp", "vibe-browser-session",
+)
+AUTH_MODES = (
+    "REUSE_VALID", "REAUTH_REQUIRED", "ANONYMOUS_LOOPBACK", "PROTO_OPEN_OBSERVE",
+    "SESSION_UNVERIFIED", "AUTH_HOLD",
+)
+EXPLICIT_SESSION_MODES = ("persistent-profile", "storage-state", "cdp")
+SESSION_MODES = (*EXPLICIT_SESSION_MODES, "anonymous")
 DESKTOP_AGENTS = {"codex-desktop": "codex", "antigravity-desktop": "agy"}
 BLOCKERS = (
     "extension_unavailable", "origin_not_in_allowlist", "iab_auth_missing",
@@ -101,19 +111,52 @@ def check_label(label: str) -> str:
     return label
 
 
-def screenshot_metadata(root: Path, name: str) -> dict:
+def _workspace_file_metadata(root: Path, name: str, *, suffixes: tuple[str, ...], label: str) -> dict:
     try:
         path = (root / name).resolve(strict=True)
         relative = path.relative_to(root.resolve())
     except (OSError, ValueError, RuntimeError):
-        raise ValueError("invalid-screenshot-path") from None
-    if (path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp")
+        raise ValueError("invalid-" + label + "-path") from None
+    if (path.suffix.lower() not in suffixes
             or not all(CHECK_LABEL.fullmatch(piece) for piece in relative.parts)
             or credential_path(relative.as_posix()) or not path.is_file()):
-        raise ValueError("invalid-screenshot-path")
+        raise ValueError("invalid-" + label + "-path")
     with path.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     return {"path": relative.as_posix(), "sha256": digest}
+
+
+def screenshot_metadata(root: Path, name: str) -> dict:
+    return _workspace_file_metadata(root, name, suffixes=(".png", ".jpg", ".jpeg", ".webp"), label="screenshot")
+
+
+def artifact_metadata(root: Path, name: str) -> dict:
+    return _workspace_file_metadata(root, name, suffixes=(".json",), label="artifact")
+
+
+def surface_contract_version() -> int:
+    try:
+        data = json.loads(SURFACE_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 1
+    return data.get("contractVersion") if type(data.get("contractVersion")) is int else 1
+
+
+def surface_contracts() -> dict:
+    try:
+        data = json.loads(SURFACE_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = data.get("surfaces")
+    return rows if isinstance(rows, dict) else {}
+
+
+def surface_for_path(path: str) -> str | None:
+    matches = []
+    for surface_id, row in surface_contracts().items():
+        if path in (row.get("paths") or []):
+            matches.append(surface_id)
+    return matches[0] if len(matches) == 1 else None
 
 
 def receipt_directory(root: Path) -> Path:
@@ -147,6 +190,14 @@ def write_receipt(root: Path, row: dict) -> Path:
 def record(root: Path, args: argparse.Namespace) -> dict:
     url = parse_browser_url(args.url)
     run_id = safe_name(args.run_id) if args.run_id else "browser-" + uuid4().hex[:16]
+    final_path = args.final_path or url.path or "/"
+    if args.surface is not None:
+        validate_surface = safe_name(args.surface)
+        if validate_surface not in surface_contracts():
+            raise ValueError("surface-unknown")
+    contract_version = args.contract_version
+    if contract_version is None and args.surface is not None:
+        contract_version = surface_contract_version()
     row = {
         "schema": SCHEMA,
         "runId": run_id,
@@ -160,7 +211,16 @@ def record(root: Path, args: argparse.Namespace) -> dict:
         "consoleErrors": args.console_errors,
         "pageErrors": args.page_errors,
         "restartPersistenceVerified": args.restart_persistence_verified,
+        "surface": args.surface,
+        "contractVersion": contract_version,
+        "sessionMode": args.session_mode,
+        "channel": args.channel,
+        "profileReused": bool(args.profile_reused),
+        "finalPath": final_path,
+        "originMatched": bool(args.origin_matched),
     }
+    if args.artifact is not None:
+        row["artifact"] = artifact_metadata(root, args.artifact)
     if args.screenshot is not None:
         row["screenshot"] = screenshot_metadata(root, args.screenshot)
     path = write_receipt(root, row)
@@ -179,12 +239,122 @@ def missing_checks(row: dict, url: SplitResult) -> list[str]:
         isinstance(label, str) and check_label(label) != REDACTED for label in checks
     ):
         reasons.append("functional-check-missing")
-    if row["authMode"] == "ANONYMOUS_LOOPBACK" and url.hostname not in LOOPBACK:
+    if row.get("authMode") == "ANONYMOUS_LOOPBACK" and url.hostname not in LOOPBACK:
         reasons.append("anonymous-outside-loopback")
     return reasons
 
 
-def validate(root: Path, run_id: str | None = None, expected_url: str | None = None) -> dict:
+def _validate_v1(root: Path, row: dict, path: Path, expected: str | None, *,
+                 strict_contract: bool) -> dict:
+    try:
+        url = parse_browser_url(row["url"])
+        if row["url"] != receipt_url(url) or (expected and row["url"] != expected):
+            return {"verdict": "FAIL", "reasons": ["receipt-url-mismatch"], "schemaVersion": "v1"}
+        if "screenshot" in row and row["screenshot"] != screenshot_metadata(
+            root, row["screenshot"]["path"]
+        ):
+            return {"verdict": "FAIL", "reasons": ["screenshot-mismatch"], "schemaVersion": "v1"}
+    except (KeyError, TypeError, ValueError, OSError):
+        return {"verdict": "FAIL", "reasons": ["invalid-receipt"], "schemaVersion": "v1"}
+    if strict_contract:
+        return {"verdict": "FAIL", "runId": path.stem,
+                "reasons": ["v1-receipt-contract-unverifiable"], "schemaVersion": "v1"}
+    if row["authMode"] == "REAUTH_REQUIRED":
+        return {"verdict": "REAUTH_REQUIRED", "runId": path.stem,
+                "reasons": ["authentication-expired"], "schemaVersion": "v1"}
+    reasons = missing_checks(row, url)
+    return {"verdict": "FAIL" if reasons else "PASS", "runId": path.stem,
+            "reasons": reasons, "schemaVersion": "v1"}
+
+
+def _parse_receipt_time(value) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _validate_v2_contract(root: Path, row: dict, url: SplitResult, *,
+                          expected_surface: str | None, max_age_sec: float | None,
+                          require_restart_persistence: bool,
+                          allow_channels: list[str] | None) -> list[str]:
+    reasons: list[str] = []
+    contracts = surface_contracts()
+    surface = row.get("surface")
+    contract = contracts.get(surface) if isinstance(surface, str) else None
+    if not isinstance(surface, str) or not surface:
+        reasons.append("surface-missing")
+    elif contract is None:
+        reasons.append("surface-unknown")
+    if expected_surface and surface != expected_surface:
+        reasons.append("surface-mismatch")
+
+    if type(row.get("contractVersion")) is not int or row.get("contractVersion") < 1:
+        reasons.append("contract-version-missing")
+    if row.get("sessionMode") not in SESSION_MODES:
+        reasons.append("session-mode-invalid")
+    if row.get("channel") not in ("chrome", "msedge"):
+        reasons.append("channel-missing")
+    elif row.get("channel") != "chrome" and row.get("channel") not in (allow_channels or []):
+        reasons.append("channel-not-chrome")
+    if type(row.get("profileReused")) is not bool:
+        reasons.append("profile-reused-missing")
+    if row.get("originMatched") is not True:
+        reasons.append("origin-mismatch")
+    if type(row.get("finalPath")) is not str or not row.get("finalPath", "").startswith("/"):
+        reasons.append("final-path-missing")
+
+    if contract is not None:
+        paths = contract.get("paths") or []
+        if row.get("finalPath") not in paths:
+            reasons.append("final-path-mismatch")
+        if (url.path or "/") not in paths:
+            reasons.append("receipt-url-surface-mismatch")
+        auth = contract.get("auth") or {}
+        auth_required = bool(auth.get("required"))
+        if row.get("authMode") == "REUSE_VALID":
+            if row.get("sessionMode") not in EXPLICIT_SESSION_MODES or row.get("profileReused") is not True:
+                reasons.append("reuse-valid-profile-proof-missing")
+        elif row.get("authMode") == "PROTO_OPEN_OBSERVE":
+            if url.hostname not in LOOPBACK or not auth.get("protoOpenObserveAllowed"):
+                reasons.append("proto-open-not-allowed")
+        elif auth_required or row.get("authMode") != "ANONYMOUS_LOOPBACK":
+            reasons.append("auth-mode-insufficient")
+        if auth_required and row.get("authMode") not in ("REUSE_VALID", "PROTO_OPEN_OBSERVE"):
+            reasons.append("protected-surface-auth-missing")
+
+    artifact = row.get("artifact")
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
+        reasons.append("artifact-missing")
+    else:
+        try:
+            if artifact != artifact_metadata(root, artifact["path"]):
+                reasons.append("artifact-mismatch")
+        except (KeyError, TypeError, ValueError, OSError):
+            reasons.append("artifact-mismatch")
+
+    if max_age_sec is not None:
+        observed = _parse_receipt_time(row.get("recordedUtc"))
+        if observed is None:
+            reasons.append("receipt-age-unverified")
+        else:
+            age = (datetime.now(timezone.utc) - observed).total_seconds()
+            if age < -5 or age > max_age_sec:
+                reasons.append("receipt-stale")
+    if require_restart_persistence and row.get("restartPersistenceVerified") is not True:
+        reasons.append("restart-persistence-missing")
+    return reasons
+
+
+def validate(root: Path, run_id: str | None = None, expected_url: str | None = None, *,
+             expected_surface: str | None = None, max_age_sec: float | None = None,
+             require_restart_persistence: bool = False,
+             allow_channels: list[str] | None = None) -> dict:
     directory = receipt_directory(root)
     expected = receipt_url(parse_browser_url(expected_url)) if expected_url else None
     if run_id is not None:
@@ -198,25 +368,42 @@ def validate(root: Path, run_id: str | None = None, expected_url: str | None = N
         return {"verdict": "FAIL", "reasons": ["invalid-receipt-path"]}
     try:
         row = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(row, dict) or row.get("schema") != SCHEMA
-                or row.get("runId") != safe_name(path.stem)
-                or row.get("client") not in CLIENTS or row.get("authMode") not in AUTH_MODES
+        if not isinstance(row, dict) or row.get("runId") != safe_name(path.stem):
+            raise ValueError("invalid-receipt")
+        if row.get("schema") == SCHEMA_V1:
+            if (row.get("client") not in CLIENTS or row.get("authMode") not in AUTH_MODES
+                    or row.get("elevated") is not False
+                    or type(row.get("restartPersistenceVerified")) is not bool):
+                raise ValueError("invalid-receipt")
+            strict = bool(expected_surface or max_age_sec is not None or require_restart_persistence)
+            return _validate_v1(root, row, path, expected, strict_contract=strict)
+        if row.get("schema") != SCHEMA:
+            raise ValueError("invalid-receipt")
+        if (row.get("client") not in CLIENTS or row.get("authMode") not in AUTH_MODES
                 or row.get("elevated") is not False
                 or type(row.get("restartPersistenceVerified")) is not bool):
             raise ValueError("invalid-receipt")
         url = parse_browser_url(row["url"])
         if row["url"] != receipt_url(url) or (expected and row["url"] != expected):
-            return {"verdict": "FAIL", "reasons": ["receipt-url-mismatch"]}
+            return {"verdict": "FAIL", "reasons": ["receipt-url-mismatch"], "schemaVersion": "v2"}
         if "screenshot" in row and row["screenshot"] != screenshot_metadata(
             root, row["screenshot"]["path"]
         ):
-            return {"verdict": "FAIL", "reasons": ["screenshot-mismatch"]}
+            return {"verdict": "FAIL", "reasons": ["screenshot-mismatch"], "schemaVersion": "v2"}
     except (KeyError, TypeError, ValueError, OSError):
         return {"verdict": "FAIL", "reasons": ["invalid-receipt"]}
     if row["authMode"] == "REAUTH_REQUIRED":
         return {"verdict": "REAUTH_REQUIRED", "runId": path.stem, "reasons": ["authentication-expired"]}
     reasons = missing_checks(row, url)
-    return {"verdict": "FAIL" if reasons else "PASS", "runId": path.stem, "reasons": reasons}
+    reasons.extend(_validate_v2_contract(
+        root, row, url,
+        expected_surface=expected_surface,
+        max_age_sec=max_age_sec,
+        require_restart_persistence=require_restart_persistence,
+        allow_channels=allow_channels,
+    ))
+    return {"verdict": "FAIL" if reasons else "PASS", "runId": path.stem,
+            "reasons": reasons, "schemaVersion": "v2"}
 
 
 def handoff_plan(args: argparse.Namespace) -> dict:
@@ -224,14 +411,28 @@ def handoff_plan(args: argparse.Namespace) -> dict:
     if credential_path(url.path):
         raise ValueError("credential-bearing-url")
     target = receipt_url(url)
-    profile = (PROFILES / safe_name(args.profile)).as_posix()
+    surface = args.surface or surface_for_path(url.path or "/")
+    profile = safe_name(args.profile)
+    profile_path = (PROFILES / profile).as_posix()
     sender = DESKTOP_AGENTS[args.from_client]
     recipient = "agy" if sender == "codex" else "codex"
+    shot = Path("var") / "browser-verify" / ((surface or profile) + ".png")
+    run_id = safe_name(args.task_id) + "-verify"
+    command = [
+        "python", "-B", "scripts/vibe_browser_session.py", "verify-session",
+        "--url", target,
+        "--profile", profile,
+        "--screenshot", shot.as_posix(),
+        "--receipt-run-id", run_id,
+        "--verify-persistence",
+    ]
+    if surface:
+        command.extend(["--surface", surface])
     checklist = [
         "Match the task ID, revision, changed files, and last verification evidence.",
         "Use an eligible signed-in browser profile with normal user privileges.",
         "Resolve real reauthentication, new access, or sensitive actions in the official user interface.",
-        "Check HTTP 200, changed functionality, and console/page error counts; record and validate a fresh receipt.",
+        "Check HTTP 200, surface readiness, console/page error counts, artifact hashes, and restart persistence; validate a fresh v2 receipt.",
     ]
     return {
         "verdict": "PLANNED",
@@ -239,10 +440,11 @@ def handoff_plan(args: argparse.Namespace) -> dict:
         "toClient": next(client for client, agent in DESKTOP_AGENTS.items() if agent == recipient),
         "reason": args.reason,
         "requiresAdmin": False,
+        "surface": surface,
         "fallback": {
             "statusCommand": ["python", "-B", "scripts/vibe_browser_session.py", "status"],
-            "command": ["node", "scripts/codex_browser_agent.js", "--url-smoke", target,
-                        "--user-data-dir", profile],
+            "command": command,
+            "profile": profile_path,
             "requiresExistingAuthorization": True,
         },
         "continuation": {
@@ -280,16 +482,30 @@ def make_parser() -> argparse.ArgumentParser:
     rec.add_argument("--console-errors", required=True, type=int)
     rec.add_argument("--page-errors", required=True, type=int)
     rec.add_argument("--screenshot", help="sanitized screenshot inside the workspace")
+    rec.add_argument("--artifact", help="browser report JSON inside the workspace")
+    rec.add_argument("--surface", help="surface id from configs/browser-developer-surfaces.json")
+    rec.add_argument("--contract-version", type=int, default=None)
+    rec.add_argument("--session-mode", choices=SESSION_MODES, default=None)
+    rec.add_argument("--channel", choices=("chrome", "msedge"), default=None)
+    rec.add_argument("--profile-reused", action="store_true")
+    rec.add_argument("--final-path")
+    rec.add_argument("--origin-matched", action="store_true")
     rec.add_argument("--restart-persistence-verified", action="store_true")
     verify = commands.add_parser("validate")
     verify.add_argument("--run-id")
     verify.add_argument("--url", help="expected origin and route for this receipt")
+    verify.add_argument("--surface", help="expected surface id")
+    verify.add_argument("--max-age-sec", type=float)
+    verify.add_argument("--require-restart-persistence", action="store_true")
+    verify.add_argument("--allow-channel", action="append", default=[],
+                        choices=("chrome", "msedge"), help="explicitly permitted non-default channel")
     plan = commands.add_parser("handoff-plan")
     plan.add_argument("--from-client", choices=tuple(DESKTOP_AGENTS), required=True)
     plan.add_argument("--reason", choices=BLOCKERS, required=True)
     plan.add_argument("--url", required=True)
     plan.add_argument("--task-id", required=True)
     plan.add_argument("--profile", default="local-dev")
+    plan.add_argument("--surface")
     return parser
 
 
@@ -301,7 +517,13 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
                 raise ValueError("negative-error-count")
             result = record(root, args)
         elif args.command == "validate":
-            result = validate(root, args.run_id, args.url)
+            result = validate(
+                root, args.run_id, args.url,
+                expected_surface=args.surface,
+                max_age_sec=args.max_age_sec,
+                require_restart_persistence=args.require_restart_persistence,
+                allow_channels=args.allow_channel,
+            )
         else:
             result = handoff_plan(args)
     except ValueError as exc:

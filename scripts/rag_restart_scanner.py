@@ -152,6 +152,21 @@ def git_paths(repo):
     return paths
 
 
+def resolved_path_text(value, base=None):
+    text = str(value or "").strip().strip('"')
+    if not text:
+        return None
+    try:
+        path = Path(text)
+        if not path.is_absolute():
+            if base is None:
+                return None
+            path = Path(base) / path
+        return str(path.resolve()).lower().replace("\\", "/")
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def process_probe(pid, record, repo, target, port):
     alive = pid_alive(pid)
     result = {"pidAlive": alive, "cmdLineMatched": None}
@@ -161,11 +176,25 @@ def process_probe(pid, record, repo, target, port):
         proc = psutil.Process(pid)
         if proc.name().lower() not in {"java", "java.exe", "javaw.exe"}:
             return {**result, "cmdLineMatched": False}
-        args = [arg.lower().replace("\\", "/") for arg in proc.cmdline()]
-        argfile = str(record.get("argfile") or "").lower().replace("\\", "/")
-        managed = argfile and any(
-            arg == "@" + argfile or (arg.startswith("@") and argfile.endswith("/" + arg[1:]))
-            for arg in args)
+        raw_args = proc.cmdline()
+        args = [arg.lower().replace("\\", "/") for arg in raw_args]
+        argfile = resolved_path_text(record.get("argfile"), repo)
+        try:
+            cwd = proc.cwd()
+        except (OSError, psutil.Error):
+            cwd = None
+        managed = False
+        if argfile:
+            for index, arg in enumerate(args):
+                token = str(raw_args[index]).strip().strip('"')
+                if not arg.startswith("@") or not token.startswith("@"):
+                    continue
+                legacy = (arg == "@" + argfile
+                          or argfile.endswith("/" + arg[1:]))
+                resolved = resolved_path_text(token[1:], cwd)
+                if legacy or (resolved and resolved == argfile):
+                    managed = True
+                    break
         root = repo.as_posix().lower()
         direct = ("com.example.lms.lmsapplication" in args
                   and any(root in arg for arg in args)
@@ -422,7 +451,7 @@ def agent_and_lock_state(repo, state, now, pid_probe, classifier, classify_launc
     if mapping(central.get("portAuth")):
         locks.append(lock_row("port_auth", central_path, central["portAuth"], now, pid_probe))
     locks.extend((operation,
-        file_lock(state / "rag-launcher/lifecycle.lock", "lifecycle", now, pid_probe, classify_launcher),
+        file_lock(state / "rag-launcher/lifecycle.lock", "lifecycle", now, pid_probe, classify_launcher, byte_lock=True),
         file_lock(state / "central-coord/port-authority.lock", "port_authority", now, pid_probe, byte_lock=True)))
     buckets = {"reclaimableLocks": [], "liveLocks": [], "ambiguousLocks": []}
     names = {"reclaimable": "reclaimableLocks", "live": "liveLocks", "HOLD_AMBIGUOUS": "ambiguousLocks"}

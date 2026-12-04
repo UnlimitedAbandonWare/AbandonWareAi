@@ -149,9 +149,10 @@ test('ARCH-05: risk transitions survive the actual prompt ledger truncation', ()
   assert.strictEqual(iters[0].failureAnalysis.length, 900, 'persisted analysis is unchanged');
 });
 
-for (const result of ['failed', 'unparsed', 'ok']) {
+for (const result of ['failed', 'unparsed', 'malformed', 'ok']) {
   test(`ARCH-01: configured final verification must complete successfully (${result})`, async () => {
-    const final = brOut('negative', result === 'unparsed' ? null : { risks: [] });
+    const final = brOut('negative', result === 'unparsed' ? null : { risks: result === 'malformed' ? [{}] : [] });
+    Object.assign(final.llm, { provider: 'codex-oauth', model: 'gpt-6.2-sol@ultra' });
     if (result === 'failed') final.llm.ok = false;
     const br = {
       positive: async () => ({ out: brOut('positive', { candidates: [] }), hits: [] }),
@@ -162,9 +163,148 @@ for (const result of ['failed', 'unparsed', 'ok']) {
     const svc = new SelfFixLoopService(mkCfg({ finalVerifyWithSol: true }), br, { judge: () => verdict('accept') }, gate, {}, metrics(), gpu);
     const out = await svc.execute(run);
     assert.strictEqual(out.status, result === 'ok' ? 'accepted' : 'escalated');
-    if (result !== 'ok') assert.strictEqual(out.error, 'final_verify_unavailable');
+    if (result === 'malformed') assert.strictEqual(out.error, 'final_verify_invalid_schema');
+    else if (result !== 'ok') assert.strictEqual(out.error, 'final_verify_unavailable');
   });
 }
+
+test('a failed workspace-relative edit is corrected and the final SOL review receives the tested state', async (t) => {
+  const { ArbiterService } = require('../dist/arbiter/arbiter.service');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-loop-workspace-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true }));
+  fs.mkdirSync(path.join(cwd, 'src'));
+  fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'subtract');
+  const run = mkRun();
+  run.task.workdir = cwd;
+  run.task.maxIterations = 2;
+  let reviewCount = 0;
+  let written = [];
+  const br = {
+    positive: async () => ({ out: brOut('positive', { candidates: [{ id: 'P1', idea: 'repair add' }] }), hits: [] }),
+    neutral: async (task, goal, ledger, candidates, critique, files, hint) => {
+      assert.match(files, /### src\/add\.js\nsubtract/);
+      if (ledger.length) assert.match(hint, /nested\/workspace\/src\/add\.js/);
+      const file = ledger.length ? '.\\src\\add.js' : 'nested/workspace/src/add.js';
+      const alias = process.platform === 'win32' ? 'src/../src/ADD.js' : 'src/../src/add.js';
+      const filesToWrite = ledger.length ? [{ path: alias, content: 'old alias' }] : [];
+      filesToWrite.push({ path: file, content: 'add' });
+      return brOut('neutral', { chosen: ['P1'], plan: 'fix add', files: filesToWrite });
+    },
+    failureAnalysis: async () => ({ text: 'Use the file read by the test', llm: llm() }),
+    negative: async (task, goal, ledger, solution, evidence, localOnly, final) => {
+      const result = brOut('negative', { risks: [] });
+      if (final) {
+        reviewCount++;
+        assert.match(evidence, /test ok=true exit=0/);
+        assert.deepStrictEqual(solution.files.find(file => file.path === 'src/add.js'), { path: 'src/add.js', content: 'add' });
+        assert.ok(!solution.files.some(file => file.content === 'old alias'));
+        Object.assign(result.llm, { provider: 'codex-oauth', model: 'gpt-6.2-sol@ultra' });
+      }
+      return result;
+    },
+  };
+  const sandbox = {
+    prepare: () => cwd,
+    apply: (dir, files) => (written = files.map(file => file.path)),
+    run: async () => ({ kind: 'test', ok: written.includes('src/add.js'), exitCode: Number(!written.includes('src/add.js')), summary: '' }),
+  };
+  const svc = new SelfFixLoopService(mkCfg({ finalVerifyWithSol: true }), br, new ArbiterService(), gate, sandbox, metrics(), gpu);
+  const out = await svc.execute(run);
+  assert.deepStrictEqual(out.iterations[0].verdict.evidence[0].appliedPaths, ['nested/workspace/src/add.js']);
+  assert.strictEqual(out.iterations[0].verdict.decision, 'revise');
+  assert.strictEqual(out.status, 'accepted');
+  assert.strictEqual(out.solVerified, true);
+  assert.strictEqual(reviewCount, 1);
+});
+
+test('one malformed review retries on the same provider and a second malformed review stays invalid', async () => {
+  const { BranchesService } = require('../dist/branches/branches.service');
+  const cfg = mkCfg();
+  const calls = [];
+  let correct = true;
+  const codex = {
+    complete: async (persona, prompt) => {
+      calls.push(prompt);
+      const content = correct && calls.length === 2 ? '{"risks":[]}' : '{"risks":[{}]}';
+      return { ...llm(), provider: 'codex-oauth', content };
+    },
+  };
+  const branches = new BranchesService(cfg, {}, codex, {}, {});
+  const review = (remaining = 900_000) => branches.negative(mkRun().task, 'goal', [], null, 'test ok=true exit=0', false, true, Date.now() + remaining);
+  assert.deepStrictEqual((await review()).parsed, { risks: [] });
+  assert.strictEqual(calls.length, 2);
+  assert.match(calls[1], /did not match the required JSON format/);
+  calls.length = 0;
+  correct = false;
+  const malformed = await review();
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(malformed.parsed, null);
+  assert.strictEqual(malformed.parseError, 'json_format_error:negative_risks_schema');
+  calls.length = 0;
+  assert.strictEqual((await review(-10)).parsed, null);
+  assert.strictEqual(calls.length, 1, 'a correction that cannot fit the remaining window is skipped');
+});
+
+test('an Ollama format correction expires while waiting for its listener and sends no HTTP request', async () => {
+  const { OllamaProvider } = require('../dist/llm/ollama.provider');
+  const fetch = global.fetch;
+  const provider = new OllamaProvider();
+  let requests = 0;
+  let release;
+  let started;
+  const generationStarted = new Promise(resolve => { started = resolve; });
+  const firstGeneration = new Promise(resolve => { release = resolve; });
+  const responseSchema = { type: 'object', properties: { result: { type: 'string' } } };
+  global.fetch = async (url, init) => {
+    requests++;
+    if (url.endsWith('/api/ps')) return Response.json({ models: [] });
+    assert.deepStrictEqual(JSON.parse(init.body).format, responseSchema);
+    started();
+    await firstGeneration;
+    return Response.json({ message: { content: '{}' } });
+  };
+  try {
+    const options = { baseUrl: 'http://127.0.0.1:11438', model: 'fixture', temperature: 0, json: responseSchema };
+    const first = provider.chat([], options);
+    await generationStarted;
+    const queued = provider.chat([], { ...options, deadline: Date.now() + 5 });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    release();
+    await first;
+    assert.strictEqual((await queued).error, 'run_budget_exceeded');
+    assert.strictEqual(requests, 2);
+  } finally {
+    release();
+    global.fetch = fetch;
+  }
+});
+
+test('the implementation sees workspace paths and a response schema without the host test command', async () => {
+  const { BranchesService } = require('../dist/branches/branches.service');
+  const cfg = mkCfg();
+  const calls = [];
+  const model = { model: 'fixture', baseUrl: 'http://127.0.0.1:11438', temperature: 0 };
+  Object.assign(cfg.cfg.agents, { positive: model, neutral: model });
+  const branches = new BranchesService(cfg, { chat: async (messages, options) => {
+    calls.push({ messages, options });
+    return llm();
+  } }, {}, {}, {});
+  const task = { ...mkRun().task, testCommand: 'node "C:/fixture/external-assert.cjs"' };
+  const evidence = { kind: 'test', ok: false, exitCode: 1, summary: 'Expected 5\n    at Object.<anonymous> (C:/fixture/external-assert.cjs:5:1)' };
+  const prior = { n: 1, verdict: { ...verdict('revise'), evidence: [evidence] } };
+  await branches.positive(task, 'fix the root file', [prior], false);
+  await branches.neutral(task, 'fix the root file', [prior], null, null, '### add.js\noriginal');
+  await branches.failureAnalysis('fix the root file', prior);
+  await branches.neutral({ ...task, mode: 'dry', testCommand: undefined }, 'review the root file', [], null, null, '');
+  assert.ok(!JSON.stringify(calls).includes('external-assert.cjs'));
+  assert.ok(evidence.summary.includes('external-assert.cjs'));
+  assert.match(calls[1].messages[1].content, /### add\.js/);
+  assert.match(calls[1].messages[1].content, /Expected 5/);
+  assert.strictEqual(calls[1].options.json.properties.chosen.type, 'array');
+  assert.ok(calls[1].options.json.required.includes('files'));
+  assert.ok(!calls[3].options.json.required.includes('files'));
+  assert.deepStrictEqual(calls[1].options.json.properties.files.items.required, ['path', 'content']);
+});
 
 test('NO-RETRY-429: OAuth error followed by local negative fallback HTTP 429 escalates immediately without calling failureAnalysis or iter 2', async () => {
   const { BranchesService } = require('../dist/branches/branches.service');

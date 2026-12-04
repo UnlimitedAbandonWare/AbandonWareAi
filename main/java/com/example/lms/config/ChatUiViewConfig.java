@@ -41,31 +41,28 @@ public class ChatUiViewConfig {
         private ChatUiResourceViewResolver(boolean guestDemoEnabled) {
             CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html", guestDemoEnabled);
         }
-        private static final View SETTINGS = new ClasspathHtmlView("templates/settings.html");
-        private static final View MODEL_SETTINGS = new ClasspathHtmlView("templates/model-settings.html");
-        private static final View LOGIN = new ClasspathHtmlView("templates/login.html");
-        private static final View INDEX = new ClasspathHtmlView("templates/index.html");
-        private static final View DASHBOARD = new ClasspathHtmlView("templates/dashboard.html");
-        private static final View HARMONY_DASHBOARD = new ClasspathHtmlView("templates/harmony-dashboard.html");
-        private static final View DEBUG_EVENTS = new ClasspathHtmlView("templates/debug-events.html");
-        private static final View TRACE_SNAPSHOTS = new ClasspathHtmlView("templates/trace-snapshots.html");
-        private static final View PIPELINE_STATUS = new ClasspathHtmlView("templates/pipeline-status.html");
+        private static final Map<String, View> STATIC_VIEWS = Map.ofEntries(
+                Map.entry("settings", new ClasspathHtmlView("templates/settings.html")),
+                Map.entry("model-settings", new ClasspathHtmlView("templates/model-settings.html")),
+                Map.entry("login", new ClasspathHtmlView("templates/login.html")),
+                Map.entry("index", new ClasspathHtmlView("templates/index.html")),
+                Map.entry("dashboard", new ClasspathHtmlView("templates/dashboard.html")),
+                Map.entry("harmony-dashboard", new ClasspathHtmlView("templates/harmony-dashboard.html")),
+                Map.entry("debug-events", new ClasspathHtmlView("templates/debug-events.html")),
+                Map.entry("trace-snapshots", new ClasspathHtmlView("templates/trace-snapshots.html")),
+                Map.entry("pipeline-status", new ClasspathHtmlView("templates/pipeline-status.html")),
+                Map.entry("brain-state", new ClasspathHtmlView("templates/brain-state.html")),
+                Map.entry("learning-data", new ClasspathHtmlView("templates/learning-data.html")),
+                Map.entry("vector-diagnostics", new ClasspathHtmlView("templates/vector-diagnostics.html")),
+                Map.entry("langgraph-contamination", new ClasspathHtmlView("templates/langgraph-contamination.html"))
+        );
 
         @Override
         public View resolveViewName(String viewName, Locale locale) {
-            return switch (viewName) {
-                case "chat-ui" -> CHAT_UI;
-                case "settings" -> SETTINGS;
-                case "model-settings" -> MODEL_SETTINGS;
-                case "login" -> LOGIN;
-                case "index" -> INDEX;
-                case "dashboard" -> DASHBOARD;
-                case "harmony-dashboard" -> HARMONY_DASHBOARD;
-                case "debug-events" -> DEBUG_EVENTS;
-                case "trace-snapshots" -> TRACE_SNAPSHOTS;
-                case "pipeline-status" -> PIPELINE_STATUS;
-                default -> null;
-            };
+            if ("chat-ui".equals(viewName)) {
+                return CHAT_UI;
+            }
+            return STATIC_VIEWS.get(viewName);
         }
 
         @Override
@@ -104,6 +101,9 @@ public class ChatUiViewConfig {
             }
             response.setCharacterEncoding(StandardCharsets.UTF_8.name());
             response.setContentType(MediaType.TEXT_HTML_VALUE);
+            response.setHeader("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate");
+            response.setHeader("Pragma", "no-cache");
+            response.setDateHeader("Expires", 0);
             String html = StreamUtils.copyToString(resource.getInputStream(), StandardCharsets.UTF_8);
             if ("templates/chat-ui.html".equals(path)) {
                 html = renderChatUiHtml(html, model, request, guestDemoEnabled);
@@ -113,7 +113,9 @@ public class ChatUiViewConfig {
                 html = renderModelSettingsHtml(html, model, request);
             } else if ("templates/index.html".equals(path) || "templates/dashboard.html".equals(path)) {
                 html = html.replace("        <!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
-            } else if ("templates/debug-events.html".equals(path) || "templates/settings.html".equals(path)) {
+            } else if ("templates/debug-events.html".equals(path)
+                    || "templates/settings.html".equals(path)
+                    || "templates/langgraph-contamination.html".equals(path)) {
                 html = renderCsrfMeta(html, model, request);
             }
             response.getWriter().write(html);

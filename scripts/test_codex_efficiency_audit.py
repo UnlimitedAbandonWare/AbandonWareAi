@@ -137,6 +137,8 @@ def make_tool_wait_fixture_dir(root):
         _mcp_item("devin_sub", "devin_sub_status"),
         _mcp_item("devin_sub", "devin_sub_status"),
         _mcp_item("devin_sub", "devin_sub_delegate"),
+        _mcp_item("devin_sub", "devin_sub_wait"),
+        _mcp_item("devin_sub", "devin_sub_wait_batch"),
         _mcp_item("browser", "navigate"),
     ])
     return d
@@ -247,18 +249,80 @@ class ToolWaitReportTest(unittest.TestCase):
 
     def test_mcp_tool_families_counter(self):
         fams = self.report["mcpToolFamilies"]
-        self.assertEqual(fams["delegation"], 3)
+        self.assertEqual(fams["delegation"], 5)
         self.assertEqual(fams["browser"], 1)
 
     def test_wait_batch_vs_serial(self):
         wb = self.report["waitBreakdown"]
-        self.assertEqual(wb["totalCalls"], 5)
+        self.assertEqual(wb["totalCalls"], 7)
         self.assertEqual(wb["serial"]["calls"], 3)
-        self.assertEqual(wb["batch"]["calls"], 2)
-        self.assertEqual(wb["batch"]["byName"],
-                         {"sleep": 1, "wait_agent": 1})
+        self.assertEqual(wb["batch"]["calls"], 4)
+        self.assertEqual(wb["batch"]["byName"], {
+            "devin_sub_wait": 1, "devin_sub_wait_batch": 1,
+            "sleep": 1, "wait_agent": 1,
+        })
+        self.assertEqual(wb["serialWait"]["calls"], 5)
+        self.assertEqual(wb["serialWait"]["byName"],
+                         {"devin_sub_wait": 1, "wait": 3, "wait_agent": 1})
+        self.assertEqual(wb["batchWait"]["calls"], 1)
+        self.assertEqual(wb["batchWait"]["byName"], {"devin_sub_wait_batch": 1})
+        self.assertEqual(wb["localBackoff"]["calls"], 1)
+        self.assertEqual(wb["localBackoff"]["byName"], {"sleep": 1})
         self.assertEqual(wb["serial"]["distinctCells"], 2)
         self.assertEqual(wb["serial"]["repollCalls"], 1)
+        self.assertEqual(wb["serialWait"]["distinctCells"], 2)
+        self.assertEqual(wb["serialWait"]["repollCalls"], 1)
+
+
+class SpringAndDelegationReportTest(unittest.TestCase):
+    def test_report_contains_modern_spring_dev_cycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().strftime("%Y-%m-%d")
+            _write_rollout(Path(tmp), "rollout-%sT10-30-00-spring.jsonl" % today, [
+                _exec("t1", "python -B scripts/chat_patch_verify_cycle.py --target main"),
+                _exec("t1", "python -B run/g2-runtime/manage.py promote"),
+                _exec("t2", "python -B scripts/rag_reflect_orchestrator.py run"),
+                _exec("t2", "python -B scripts/rag_reflection_queue.py enqueue"),
+                _exec("t3", "python -B scripts/rag_reflection_verifier.py --json proof.json"),
+                _exec("t3", "python -B scripts/browser_verify_receipt.py validate --receipt r.json"),
+            ])
+            report = audit.build_report(Path(tmp), days=3, max_files=24,
+                                        top=10, repo_root=REPO)
+        rows = report["springDevCycle"]
+        self.assertEqual(rows["deployCycle"]["calls"], 1)
+        self.assertEqual(rows["restartReload"]["calls"], 1)
+        self.assertEqual(rows["reflectionOrchestrator"]["calls"], 1)
+        self.assertEqual(rows["reflectionQueue"]["calls"], 1)
+        self.assertEqual(rows["reflectionVerify"]["calls"], 1)
+        self.assertEqual(rows["browserVerifyReceipt"]["calls"], 1)
+        self.assertIn("byStage", report["springDevCycleKpis"])
+
+    def test_delegation_actions_exclude_waits_and_coordination(self):
+        def collab(tool):
+            return {"type": "event_msg",
+                    "payload": {"type": "item_completed",
+                                "item": {"type": "CollabAgentToolCall",
+                                         "tool": tool, "status": "completed"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().strftime("%Y-%m-%d")
+            _write_rollout(Path(tmp), "rollout-%sT10-40-00-delegation.jsonl" % today, [
+                _exec("t1", "python -B scripts/repeat_me.py"),
+                collab("wait"),
+                _mcp_item("devin_sub", "devin_sub_status"),
+                _mcp_item("devin_sub", "devin_sub_wait_batch"),
+                _mcp_item("devin_sub", "delegate_to_devin"),
+            ])
+            report = audit.build_report(Path(tmp), days=3, max_files=24,
+                                        top=10, repo_root=REPO)
+        delegation = report["solAmplification"]["detail"]["delegation"]
+        self.assertEqual(delegation["delegateCalls"], 1)
+        self.assertEqual(delegation["mcpDelegationCalls"], 3)
+        self.assertEqual(delegation["mcpDelegationActionCalls"], 1)
+        self.assertEqual(delegation["mcpDelegationCoordinationCalls"], 2)
+        self.assertEqual(delegation["collabWaitCalls"], 1)
+        self.assertEqual(report["offloadRoi"]["delegationCalls"], 1)
+        self.assertEqual(report["offloadRoi"]["delegationCoordinationCalls"], 3)
 
 
 class CliTest(unittest.TestCase):
@@ -290,7 +354,10 @@ class CliTest(unittest.TestCase):
             self.assertEqual(
                 data["mcpToolNames"]["devin_sub.devin_sub_status"], 2)
             self.assertEqual(data["waitBreakdown"]["serial"]["calls"], 3)
-            self.assertEqual(data["waitBreakdown"]["batch"]["calls"], 2)
+            self.assertEqual(data["waitBreakdown"]["batch"]["calls"], 4)
+            self.assertEqual(data["waitBreakdown"]["serialWait"]["calls"], 5)
+            self.assertEqual(data["waitBreakdown"]["batchWait"]["calls"], 1)
+            self.assertEqual(data["waitBreakdown"]["localBackoff"]["calls"], 1)
 
     def test_md_and_out(self):
         with tempfile.TemporaryDirectory() as tmp:

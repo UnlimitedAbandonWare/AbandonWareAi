@@ -71,6 +71,34 @@ class ScriptNamesTest(unittest.TestCase):
             "powershell -File __patch_drop__\\source_edit_session.ps1 -Action begin")
         self.assertEqual(names, ["__patch_drop__\\source_edit_session.ps1"])
 
+    def test_modern_deploy_reflection_and_path_qualified_manager_names(self):
+        names = friction.script_names(
+            "python -B scripts/chat_patch_verify_cycle.py --target main; "
+            "python -B scripts/vibe_chat_refresh.py; "
+            "python -B scripts/vibe_chat_autorefresh.py tick; "
+            "python -B run/g2-runtime/manage.py status; "
+            "python -B scripts/rag_reflect_orchestrator.py run; "
+            "python -B scripts/rag_reflection_queue.py status; "
+            "python -B scripts/rag_reflection_verifier.py --json out.json; "
+            "python -B scripts/browser_verify_receipt.py validate --receipt r.json")
+        self.assertEqual(names, [
+            "scripts\\chat_patch_verify_cycle.py",
+            "scripts\\vibe_chat_refresh.py",
+            "scripts\\vibe_chat_autorefresh.py",
+            "run\\g2-runtime\\manage.py",
+            "scripts\\rag_reflect_orchestrator.py",
+            "scripts\\rag_reflection_queue.py",
+            "scripts\\rag_reflection_verifier.py",
+            "scripts\\browser_verify_receipt.py",
+        ])
+
+    def test_arbitrary_nested_manage_py_is_not_extracted(self):
+        self.assertEqual(friction.script_names("python tools/manage.py status"), [])
+        self.assertEqual(friction.script_names("python scripts/nested/manage.py status"), [])
+        self.assertEqual(friction.script_names("python tools/run/g2-runtime/manage.py status"), [])
+        self.assertEqual(friction.script_names("python ./run/g2-runtime/manage.py status"),
+                         [r"run\g2-runtime\manage.py"])
+
 
 class RecordExecTest(unittest.TestCase):
     def test_rg_empty_is_counted_separately_from_failures(self):
@@ -290,6 +318,28 @@ class CompoundAttributionTest(unittest.TestCase):
         self.assertEqual(sess["exec_failed"], 1)
         self.assertFalse(out.get("counters", {}).get("rg_match_empty"))
 
+    def test_readonly_pipeline_rg_exit1_is_neutral_no_match(self):
+        out, sess = _fresh_out(), _fresh_session()
+        out["tool_summary"] = collections.defaultdict(friction._new_script_row)
+        item = _exec_event(
+            "t", "rg -n 'missing' scripts | Select-Object -First 3",
+            status="failed", exit_code=1)["payload"]["item"]
+        friction.record_command_exec({}, item, out, sess)
+        self.assertEqual(sess["exec_failed"], 0)
+        self.assertEqual(out["tool_summary"]["rg"]["failed"], 0)
+        self.assertEqual(out["counters"]["rg_match_empty"], 1)
+        self.assertEqual(out["counters"]["rg_pipeline_no_match"], 1)
+        self.assertEqual(out["counters"]["rg_exit1_unverified"], 1)
+
+    def test_write_pipeline_rg_exit1_is_not_neutralized(self):
+        out, sess = _fresh_out(), _fresh_session()
+        item = _exec_event(
+            "t", "rg -n 'missing' scripts | Out-File out.txt",
+            status="failed", exit_code=1)["payload"]["item"]
+        friction.record_command_exec({}, item, out, sess)
+        self.assertEqual(sess["exec_failed"], 1)
+        self.assertFalse(out.get("counters", {}).get("rg_match_empty"))
+
     def test_is_plain_rg_search_forwarding_variants(self):
         self.assertTrue(friction.is_plain_rg_search(
             ["pwsh.exe", "-Command", "rg -n x y"]))
@@ -302,9 +352,15 @@ class CompoundAttributionTest(unittest.TestCase):
              "rg --no-messages x y; exit $LASTEXITCODE"]))
         self.assertTrue(friction.is_plain_rg_search(
             ["cmd.exe", "/c", "rg --no-messages x y"]))
-        self.assertFalse(friction.is_plain_rg_search(
+        self.assertTrue(friction.is_plain_rg_search(
             ["pwsh.exe", "-Command",
              "rg -n x y | Select-Object -First 3"]))
+        self.assertTrue(friction.is_plain_rg_search(
+            ["pwsh.exe", "-Command",
+             "rg -n x y | Where-Object { } | Measure-Object"]))
+        self.assertFalse(friction.is_plain_rg_search(
+            ["pwsh.exe", "-Command",
+             "rg -n x y | Out-File out.txt"]))
 
 
 class TokenUsageRecordTest(unittest.TestCase):
@@ -677,6 +733,28 @@ class EndToEndCliTest(unittest.TestCase):
             })
             self.assertNotIn("private-", body)
 
+    def test_tool_summary_separates_readonly_pipeline_rg_no_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().isoformat()
+            self._write_session(tmp, f"rollout-{today}T00-00-00-rg.jsonl", [
+                _exec_event("t", "rg -n 'missing' scripts | Select-Object -First 3",
+                            status="failed", exit_code=1),
+            ])
+            output = Path(tmp) / "report.json"
+            self.assertEqual(friction.main([
+                "--tool-summary", "--sessions-dir", tmp, "--repo-root", tmp,
+                "--json-out", str(output),
+            ]), 0)
+            result = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(result["toolOutcomes"]["neutral"], 1)
+            self.assertEqual(result["toolOutcomes"]["failed"], 0)
+            self.assertEqual(result["toolFamilies"]["rg"]["failed"], 0)
+            self.assertEqual(result["rgNoMatch"], {
+                "emptyExit1": 1, "verifiedNative": 0,
+                "unverifiedExit1": 1, "readOnlyPipeline": 1,
+            })
+            self.assertEqual(result["diagnostics"]["rg_pipeline_no_match"], 1)
+
     def test_tool_summary_preserves_a_complete_first_tail_row(self):
         with tempfile.TemporaryDirectory() as tmp:
             event = _exec_event("t", "rg fixture")
@@ -754,10 +832,10 @@ class SolAmplificationTest(unittest.TestCase):
                         encoding="utf-8")
         return path
 
-    def _mcp_event(self, server, status="completed"):
+    def _mcp_event(self, server, status="completed", tool="delegate_to_devin"):
         return {"type": "event_msg", "payload": {"type": "item_completed",
                 "item": {"type": "McpToolCall", "server": server,
-                         "tool": "probe", "status": status,
+                         "tool": tool, "status": status,
                          "result": {"isError": status == "failed",
                                     "content": []}}}}
 
@@ -844,6 +922,36 @@ class SolAmplificationTest(unittest.TestCase):
             self.assertAlmostEqual(amp["task_success_rate"], 1.0)
             self.assertEqual(amp["detail"]["success"]["commandSuccessRate"], 0.6667)
             self.assertEqual(amp["detail"]["startupPoll"]["pollCalls"], 2)
+
+    def test_collab_wait_and_mcp_coordination_are_not_delegation_actions(self):
+        def collab(tool):
+            return {"type": "event_msg",
+                    "payload": {"type": "item_completed",
+                                "item": {"type": "CollabAgentToolCall",
+                                         "tool": tool, "status": "completed"}}}
+
+        out, sess = _fresh_out(), _fresh_session()
+        for rec in (
+                collab("wait"),
+                self._mcp_event("devin_sub", tool="devin_sub_status"),
+                self._mcp_event("devin_sub", tool="devin_sub_wait_batch"),
+                self._mcp_event("devin_sub", tool="delegate_to_devin")):
+            friction.classify_record(rec, out, sess)
+        out["sessions"] = {"s.jsonl": sess}
+        out["truncated_output"] = {"count": 0, "token_counts": []}
+        out["spawn_agent"] = {"total": 0, "by_type": {}}
+        out["task_started"] = 0
+        out["task_complete"] = 0
+        amp = friction.sol_amplification(out)
+        delegation = amp["detail"]["delegation"]
+        self.assertEqual(delegation["delegateCalls"], 1)
+        self.assertEqual(delegation["mcpDelegationCalls"], 3)
+        self.assertEqual(delegation["mcpDelegationActionCalls"], 1)
+        self.assertEqual(delegation["mcpDelegationCoordinationCalls"], 2)
+        self.assertEqual(delegation["collabToolCalls"], 1)
+        self.assertEqual(delegation["collabDelegationCalls"], 0)
+        self.assertEqual(delegation["collabWaitCalls"], 1)
+        self.assertEqual(delegation["delegationCoordinationCalls"], 3)
 
     def test_standard_report_embeds_sol_amplification(self):
         with tempfile.TemporaryDirectory() as tmp:

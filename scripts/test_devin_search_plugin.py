@@ -89,6 +89,78 @@ class DevinSearchPluginTests(unittest.TestCase):
                 self.assertEqual(doc["providerErrors"]["exa_api"], "timeout")
                 self.assertEqual(doc["providerErrors"]["gemini_google_search"], "empty")
 
+    def test_research_deadline_and_no_retry_classification(self):
+        output = {
+            "trace": {"devinBudgetSeconds": 45},
+            "facets": [
+                {"route": "fallback", "reason": "devin_deadline_exceeded", "runId": "run-1", "runState": "RUNNING"},
+                {"route": "fallback", "reason": "devin_rate_limited", "runId": "run-2", "runState": "PENDING"},
+                {"route": "fallback", "reason": "devin_auth_failed", "runId": "run-3", "runState": "FAILED"},
+            ],
+        }
+        annotated = sp.annotate_research_output(output)
+        deadline, rate_limited, auth_failed = annotated["facets"]
+        self.assertEqual(deadline["deadlineClass"], "deadline_exceeded")
+        self.assertEqual(deadline["fallbackClass"], "async_deadline_fallback")
+        self.assertTrue(deadline["asyncFallback"])
+        self.assertEqual(deadline["retryPolicy"], "no_redelegation_poll_existing_run_id")
+        self.assertEqual(rate_limited["fallbackClass"], "no_retry_rate_limit")
+        self.assertFalse(rate_limited["asyncFallback"])
+        self.assertEqual(rate_limited["retryPolicy"], "stop_no_retry_429_quota")
+        self.assertEqual(auth_failed["fallbackClass"], "no_retry_auth")
+        self.assertEqual(auth_failed["retryPolicy"], "stop_no_retry_401_403")
+        policy = annotated["trace"]["deadlinePolicy"]
+        self.assertEqual(policy["blockingBudgetSeconds"], 45)
+        self.assertEqual(policy["devinTypicalCompletionSeconds"], {"min": 180, "max": 300})
+        self.assertEqual(policy["onAuthOrRateLimit"], "stop_no_retry_401_403_429")
+        self.assertEqual(annotated["trace"]["asyncDeadlineFallbacks"], 1)
+        self.assertEqual(annotated["trace"]["noRetryStopFacets"], 2)
+
+    def test_passive_capacity_helper_imports_under_package_name(self):
+        from scripts.orch.passive_capacity import _import_supervisor_helper
+        self.assertTrue(hasattr(_import_supervisor_helper(), "read_live_dispatcher_capacity"))
+
+    def test_snapshot_default_capacity_fallback_is_explicitly_unconfirmed(self):
+        from scripts.orch.eye import snapshot_bus
+        with mock.patch("devin_fleet_supervisor_helper.read_live_dispatcher_capacity", side_effect=RuntimeError("capacity down")):
+            cap = snapshot_bus._read_provider_capacity(Path(self.tmp.name))
+        self.assertEqual(cap["effectiveModelCap"], 20)
+        self.assertEqual(cap["reason"], "default_fallback")
+        self.assertFalse(cap["capacityConfirmed"])
+        self.assertEqual(cap["capacitySource"], "default_fallback")
+
+    def test_snapshot_admission_exposes_unconfirmed_capacity_fallback(self):
+        from scripts.orch.eye import snapshot_bus
+        linked = {
+            "entities": [], "tasks": [], "solSessions": [], "devinSub": {}, "coordinator": {},
+            "canonicalStateCounts": {}, "conflicts": [], "directives": [],
+        }
+        capacity = {
+            "effectiveModelCap": 20,
+            "reason": "default_fallback",
+            "capacityConfirmed": False,
+            "capacitySource": "default_fallback",
+        }
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(snapshot_bus, "read_coordinator_readonly", lambda _root: {}),
+            mock.patch.object(snapshot_bus, "collect_port_table", lambda *args, **kwargs: {"ports": []}),
+            mock.patch.object(snapshot_bus, "link_and_classify_workspace", lambda **kwargs: linked),
+            mock.patch.object(snapshot_bus, "inspect_registered_sol_models", lambda: {
+                "sol62Available": True, "sol61Available": True, "fetchedAt": "",
+            }),
+            mock.patch.object(snapshot_bus, "_read_provider_capacity", return_value=capacity),
+        ):
+            snap = snapshot_bus.build_live_snapshot(Path(td), raw_collector_fn=lambda: {
+                "processes": {},
+                "hostMetrics": {"cpuPercent": 20.0, "freeRamGB": 32.0, "diskBusyPercent": 1.0},
+            })
+        admission = snap["admission"]
+        self.assertFalse(admission["capacityConfirmed"])
+        self.assertEqual(admission["capacitySource"], "default_fallback")
+        self.assertEqual(admission["capacityFallbackReason"], "default_fallback")
+        self.assertTrue(admission["providerCapIsAssumedCeiling"])
+
 
 if __name__ == "__main__":
     unittest.main()

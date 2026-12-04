@@ -153,6 +153,21 @@ class ClaimAndEntityVerificationNaturalTest {
         assertEquals(List.of("새빛"), validator.findUnsupportedEntities("새빛으로 진행할 수 있다.", evidence));
     }
 
+    @Test
+    void translatedMeasurementAndQuotationLabelsDoNotBecomeUnverifiedNames() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Atlas has a test sensor with a 47-millisecond sampling period.",
+                "Cedar has a test panel with a height of 26 centimeters.");
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "Atlas 센서의 샘플링 간격은 47밀리초입니다. 인용하는 문장은 다음과 같습니다. [D1]", evidence));
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "Cedar 장치의 높이는 26센티미터입니다. 원문을 인용합니다. [D2]", evidence));
+        assertEquals(List.of("Boreal"), validator.findUnsupportedEntities(
+                "Boreal 센서의 샘플링 주기는 47밀리초입니다. [D1]", evidence));
+        assertEquals(List.of("새빛"), validator.findUnsupportedEntities(
+                "새빛은 같은 간격으로 측정합니다. [D1]", evidence));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"Spring Boot 3.3 라인의 최신 패치 버전은 3.3.13입니다.",
             "공식 릴리스는 Spring Boot 3.3.13입니다.", "패치는 3.3.13입니다.",

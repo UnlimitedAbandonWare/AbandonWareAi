@@ -35,6 +35,10 @@ EVIDENCE_TOKEN_RE = re.compile(
     re.I)
 RUNTIME_CLAIM_RE = re.compile(r"\b(running|runtime|live|onGlasses|current\s+PID|freshness)\b", re.I)
 RUNTIME_EVIDENCE_RE = re.compile(r"runtime|freshness|PID\s*\d+|runId|18180|wear|dev\b", re.I)
+PARTIAL_RE = re.compile(r"\bPARTIAL\b", re.I)
+NOT_RUN_RE = re.compile(r"\bNOT[_ -]?RUN\b|\bnot\s+run\b", re.I)
+DONE_WORD_RE = re.compile(r"\bDone\b|완료", re.I)
+PENALTY_STAGES = ["mild_review", "strategy_change", "reassign", "relax_verified_fix"]
 
 # DEMO1-DEVIN-QUARANTINE-ANTIPATTERN-RAILS-20260929 §3: a Done claim that cites
 # an evidence *path* (test file, GATE result, handoff artifact) must point at a
@@ -48,20 +52,91 @@ EVIDENCE_PATH_RE = re.compile(
     r"(?:py|ps1|js|bat|sh|md|json|jsonl|txt|log))(?![\w.-])")
 
 
-def lint_text(text: str, root: Path | None = None) -> list[str]:
+def inspect_text(text: str, root: Path | None = None) -> tuple[list[str], dict]:
+    """Classify claim deficiencies without turning honest PARTIAL uncertainty into Done fraud.
+
+    A bare completion claim still needs an evidence token on its own line. A
+    multiline PARTIAL report is different: the PARTIAL header and scoped
+    verified/GREEN item lines may rely on evidence listed in the report body
+    when unfinished checks are explicitly marked NOT_RUN. Unbounded Done/완료
+    claims stay strict even inside such a report.
+    """
     reasons = []
     blocked = max_push_done_guard.claim_blocked(text)
     reasons += [f"claim-text:{b}" for b in blocked]
-    lines = [ln for ln in text.splitlines() if CLAIM_RE.search(ln)]
-    for ln in lines:
-        if not EVIDENCE_TOKEN_RE.search(ln):
-            reasons.append("done-claim-no-evidence-token")
-            break
+    deficiencies = []
+    for phrase in blocked:
+        deficiencies.append({
+            "code": f"forbidden-claim-phrase:{phrase}",
+            "line": 0,
+            "tier": "reassign",
+            "blocking": True,
+        })
+    claim_lines = [(idx, ln) for idx, ln in enumerate(text.splitlines(), 1)
+                   if CLAIM_RE.search(ln)]
+    has_evidence_anywhere = bool(EVIDENCE_TOKEN_RE.search(text))
+    has_completed_item_evidence = any(
+        EVIDENCE_TOKEN_RE.search(ln) and not NOT_RUN_RE.search(ln)
+        for ln in text.splitlines())
+    has_not_run = bool(NOT_RUN_RE.search(text))
+    has_partial = any(PARTIAL_RE.search(ln) for _, ln in claim_lines)
+    honest_partial_context = has_partial and has_completed_item_evidence and has_not_run
+    blocking_missing_evidence = False
+    for idx, ln in claim_lines:
+        if EVIDENCE_TOKEN_RE.search(ln):
+            continue
+        if NOT_RUN_RE.search(ln) and not PARTIAL_RE.search(ln):
+            # "Done check: NOT_RUN" is unfinished-work accounting, not a Done claim.
+            continue
+        if honest_partial_context and not DONE_WORD_RE.search(ln):
+            deficiencies.append({
+                "code": "partial-multiline-evidence-deferred",
+                "line": idx,
+                "tier": "mild_review",
+                "blocking": False,
+            })
+            continue
+        deficiencies.append({
+            "code": "done-claim-no-evidence-token",
+            "line": idx,
+            "tier": "strategy_change",
+            "blocking": True,
+        })
+        blocking_missing_evidence = True
+        break
+    if blocking_missing_evidence:
+        reasons.append("done-claim-no-evidence-token")
     if root is not None:
         for m in EVIDENCE_PATH_RE.finditer(text):
-            rel = m.group(1).rstrip(".,;:)\"'")
+            rel = m.group(1).rstrip(".,;)\"'")
             if not (root / rel).exists():
                 reasons.append(f"evidence-path-missing:{rel}")
+                deficiencies.append({
+                    "code": "evidence-path-missing",
+                    "line": 0,
+                    "path": rel,
+                    "tier": "reassign",
+                    "blocking": True,
+                })
+    tier_counts = {stage: sum(1 for d in deficiencies if d.get("tier") == stage)
+                   for stage in PENALTY_STAGES}
+    detail = {
+        "claimDeficiencies": deficiencies[:12],
+        "claimDeficiencySummary": {
+            "blocking": sum(1 for d in deficiencies if d.get("blocking")),
+            "mildReview": tier_counts["mild_review"],
+            "tierCounts": tier_counts,
+            "penaltyStages": PENALTY_STAGES,
+            "honestPartialContext": honest_partial_context,
+            "evidenceAnywhere": has_evidence_anywhere,
+            "completedItemEvidence": has_completed_item_evidence,
+        },
+    }
+    return reasons, detail
+
+
+def lint_text(text: str, root: Path | None = None) -> list[str]:
+    reasons, _detail = inspect_text(text, root)
     return reasons
 
 
@@ -125,7 +200,9 @@ def main(argv=None) -> int:
     detail: dict = {}
     root = Path(args.root).resolve()
     if args.text:
-        reasons += lint_text(args.text, root)
+        text_reasons, text_detail = inspect_text(args.text, root)
+        reasons += text_reasons
+        detail.update(text_detail)
         detail["textLinted"] = True
         detail["evidencePathsChecked"] = True
     if args.task:

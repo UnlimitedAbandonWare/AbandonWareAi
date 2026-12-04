@@ -23,13 +23,13 @@ export class CodexOAuthProvider {
   private readonly log = new Logger('CodexOAuth');
   constructor(private readonly cfg: RbConfigService, @Optional() private readonly deps: CodexOAuthDeps = {}) {}
 
-  gate(): { ok: boolean; info: string; cap?: boolean } {
+  gate(timeoutMs = 60_000): { ok: boolean; info: string; cap?: boolean } {
     const gs = this.cfg.cfg.codex.gateScript;
     // SEC-08: no gate script => refuse closed. Codex must never run ungated.
     if (process.platform !== 'win32' || !fs.existsSync(gs)) return { ok: false, info: 'gate_not_present' };
     const ps = `. '${gs}'; $r = Assert-PcCodexSlot; $r | ConvertTo-Json -Compress`;
     try {
-      const r = (this.deps.spawnSyncFn || spawnSync)('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 60_000 });
+      const r = (this.deps.spawnSyncFn || spawnSync)('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: timeoutMs });
       if (r.error || r.status !== 0) return { ok: false, info: 'gate_unreadable' };
       const j = JSON.parse((r.stdout || '').trim().split(/\r?\n/).pop() || '{}');
       const cap = j.reason === 'pc_codex_cap';
@@ -41,36 +41,43 @@ export class CodexOAuthProvider {
   }
 
   /** Poll the gate while it reports pc_codex_cap: every 30s, up to codex.gateWaitSec (default 600), then codex_gate_timeout. */
-  private async waitForGate(): Promise<{ ok: boolean; info: string }> {
+  private async waitForGate(deadline = Infinity): Promise<{ ok: boolean; info: string }> {
     const waitMs = ((this.cfg.cfg.codex as { gateWaitSec?: number }).gateWaitSec ?? 600) * 1000;
     const sleep = this.deps.sleep || ((ms: number) => new Promise((r) => setTimeout(r, ms)));
     let waited = 0;
     for (;;) {
-      const g = this.gate();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { ok: false, info: 'run_budget_exceeded' };
+      const g = this.gate(Math.min(60_000, remaining));
       if (g.ok) return { ok: true, info: g.info };
       if (!g.cap) return { ok: false, info: `codex_gate_refused ${g.info}` };
       if (waited >= waitMs) return { ok: false, info: 'codex_gate_timeout' };
-      const step = Math.min(30_000, waitMs - waited);
+      const step = Math.min(30_000, waitMs - waited, Math.max(0, deadline - Date.now()));
       await sleep(step);
       waited += step;
     }
   }
 
   /** Precheck: codex must be logged in via ChatGPT OAuth. Never reads auth.json — asks the CLI only. */
-  private loginIsChatGpt(): boolean {
+  private loginIsChatGpt(timeoutMs: number): boolean {
     try {
       const r = (this.deps.spawnSyncFn || spawnSync)(this.cfg.cfg.codex.bin, ['login', 'status'], {
-        encoding: 'utf8', timeout: 15_000, shell: process.platform === 'win32', windowsHide: true,
+        encoding: 'utf8', timeout: timeoutMs, shell: process.platform === 'win32', windowsHide: true,
       });
       return /chatgpt/i.test(`${r.stdout || ''}\n${r.stderr || ''}`);
     } catch { return false; }
   }
 
-  async complete(system: string, prompt: string, model: string, effort: string, cwd?: string): Promise<LlmResult> {
+  async complete(system: string, prompt: string, model: string, effort: string, cwd?: string, deadline = Infinity): Promise<LlmResult> {
     const t0 = Date.now();
-    const g = await this.waitForGate();
+    const g = await this.waitForGate(deadline);
     if (!g.ok) return this.fail(model, t0, g.info);
-    if (!this.loginIsChatGpt()) return this.fail(model, t0, 'codex_not_chatgpt_login');
+    const loginTime = Math.min(15_000, deadline - Date.now());
+    if (loginTime <= 0) return this.fail(model, t0, 'run_budget_exceeded');
+    const loggedIn = this.loginIsChatGpt(loginTime);
+    const execTime = Math.min(this.cfg.cfg.codex.timeoutSec * 1000, deadline - Date.now());
+    if (execTime <= 0) return this.fail(model, t0, 'run_budget_exceeded');
+    if (!loggedIn) return this.fail(model, t0, 'codex_not_chatgpt_login');
     const outFile = path.join(os.tmpdir(), `rb-codex-${process.pid}-${Date.now()}.txt`);
     const args = ['exec', '--skip-git-repo-check', '-m', model, '-c', `model_reasoning_effort="${effort}"`, '-s', 'read-only', '--output-last-message', outFile, '-'];
     if (cwd) args.splice(1, 0, '-C', cwd);
@@ -78,7 +85,7 @@ export class CodexOAuthProvider {
     return new Promise<LlmResult>((resolve) => {
       const child = (this.deps.spawnFn || spawn)(this.cfg.cfg.codex.bin, args, { shell: process.platform === 'win32', windowsHide: true, env: { ...process.env, RB_NESTED: '1' } });
       let stderr = '';
-      const timer = setTimeout(() => { child.kill(); }, this.cfg.cfg.codex.timeoutSec * 1000);
+      const timer = setTimeout(() => { child.kill(); }, execTime);
       child.stderr.on('data', (d) => { stderr += d.toString(); if (stderr.length > 20000) stderr = stderr.slice(-20000); });
       child.stdout.on('data', () => undefined);
       child.on('close', (code) => {
@@ -87,7 +94,7 @@ export class CodexOAuthProvider {
         try { content = fs.readFileSync(outFile, 'utf8'); fs.unlinkSync(outFile); } catch { /* no output */ }
         // Do not retry on 401/403/429/usage-limit (user rule). Classify from codex's error lines only —
         // token-usage lines and prompt echoes mentioning e.g. "fix the 429 error" must not trigger this.
-        if (this.isAuthOrRateLimit(stderr) && !content) { resolve(this.fail(model, t0, 'codex_auth_or_rate_limit_no_retry')); return; }
+        if (this.isAuthOrRateLimit(stderr)) { resolve(this.fail(model, t0, 'codex_auth_or_rate_limit_no_retry')); return; }
         if (code !== 0 && !content) { resolve(this.fail(model, t0, `codex_exit_${code}`)); return; }
         const usage = this.parseUsage(stderr, input, content);
         resolve({ provider: 'codex-oauth', model: `${model}@${effort}`, content, latencyMs: Date.now() - t0, ok: true, usage });

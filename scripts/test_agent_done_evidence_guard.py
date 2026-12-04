@@ -113,11 +113,52 @@ def main() -> int:
             "Done: exit=0, plain prose name notes.md not a path")
         cases.append(("bare-filename-not-flagged", code == 0, out))
 
+        honest_partial = ("PARTIAL\n"
+                          "- scoped pytest: PASS exit=0\n"
+                          "- browser verification: NOT_RUN\n")
+        code, out = run_guard("--root", str(troot), "--text", honest_partial)
+        cases.append(("honest-multiline-partial-not-overblocked", code == 0 and
+                      out.get("detail", {}).get("claimDeficiencySummary", {}).get("honestPartialContext") is True, out))
+
+        no_evidence_partial = "PARTIAL\n- browser verification: NOT_RUN\n"
+        code, out = run_guard("--root", str(troot), "--text", no_evidence_partial)
+        cases.append(("partial-without-completed-evidence-still-blocked", code == 2 and
+                      "done-claim-no-evidence-token" in out.get("reasons", []), out))
+
+        unbounded_done_inside_partial = honest_partial + "- Done overall\n"
+        code, out = run_guard("--root", str(troot), "--text", unbounded_done_inside_partial)
+        cases.append(("unbounded-done-inside-partial-still-blocked", code == 2 and
+                      "done-claim-no-evidence-token" in out.get("reasons", []), out))
+
     failed = [name for name, ok, _ in cases if not ok]
     for name, ok, out in cases:
         print(f"{'PASS' if ok else 'FAIL'} {name} :: {json.dumps(out, ensure_ascii=False)[:160]}")
     print(f"{len(cases) - len(failed)}/{len(cases)} cases behaved")
     return 1 if failed else 0
+
+
+def test_honest_multiline_partial_not_overblocked_pytest():
+    with tempfile.TemporaryDirectory() as tmp:
+        text = ("PARTIAL\n"
+                "- scoped pytest: PASS exit=0\n"
+                "- browser verification: NOT_RUN\n")
+        code, out = run_guard("--root", tmp, "--text", text)
+        assert code == 0, out
+        assert out["detail"]["claimDeficiencySummary"]["honestPartialContext"] is True
+        assert out["detail"]["claimDeficiencySummary"]["blocking"] == 0
+
+
+def test_bare_done_and_evidenceless_partial_still_blocked_pytest():
+    with tempfile.TemporaryDirectory() as tmp:
+        code, out = run_guard("--root", tmp, "--text", "Done")
+        assert code == 2, out
+        code, out = run_guard("--root", tmp, "--text", "PARTIAL\n- browser verification: NOT_RUN\n")
+        assert code == 2, out
+        assert "done-claim-no-evidence-token" in out["reasons"]
+        code, out = run_guard("--root", tmp, "--text",
+                              "PARTIAL\n- browser verification: NOT_RUN exit=0\n")
+        assert code == 2, out
+        assert out["detail"]["claimDeficiencySummary"]["completedItemEvidence"] is False
 
 
 if __name__ == "__main__":

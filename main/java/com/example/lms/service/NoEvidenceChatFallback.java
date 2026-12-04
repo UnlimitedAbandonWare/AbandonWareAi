@@ -138,9 +138,12 @@ public final class NoEvidenceChatFallback {
         if (snapshot == null) {
             return Boolean.TRUE.equals(request.getUseVerification());
         }
-        return java.util.stream.Stream.of(snapshot.request(), snapshot.user(), snapshot.admin())
-                .filter(Objects::nonNull)
-                .anyMatch(tier -> Boolean.TRUE.equals(tier.get("useVerification")));
+        Object turnValue = snapshot.request() == null ? null : snapshot.request().get("useVerification");
+        if (turnValue instanceof Boolean requested) {
+            return requested;
+        }
+        // A saved user preference can guide optional checks without imposing a turn-level evidence requirement.
+        return snapshot.admin() != null && Boolean.TRUE.equals(snapshot.admin().get("useVerification"));
     }
 
     public static boolean permitsDynamicDirectAnswer(ChatRequestDto request) {

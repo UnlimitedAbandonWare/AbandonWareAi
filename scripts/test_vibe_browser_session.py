@@ -134,7 +134,12 @@ class BrowserSessionTest(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_auth_state_transitions(self):
-        self.assertEqual(session.evaluate_auth_state(status_code=200, final_url='/dashboard'), 'REUSE_VALID')
+        self.assertEqual(session.evaluate_auth_state(status_code=200, final_url='/dashboard'), 'SESSION_UNVERIFIED')
+        self.assertEqual(session.evaluate_auth_state(status_code=200, final_url='/dashboard', loopback=True), 'ANONYMOUS_LOOPBACK')
+        self.assertEqual(session.evaluate_auth_state(status_code=200, final_url='/dashboard', session_mode='persistent-profile'), 'SESSION_UNVERIFIED')
+        self.assertEqual(session.evaluate_auth_state(status_code=200, final_url='/dashboard', session_mode='persistent-profile', session_evidence_present=True), 'REUSE_VALID')
+        self.assertEqual(session.evaluate_auth_state(status_code=200, final_url='/dashboard', loopback=True, auth_required=True), 'SESSION_UNVERIFIED')
+        self.assertEqual(session.evaluate_auth_state(status_code=429), 'AUTH_HOLD')
         for status in (401, 403):
             self.assertEqual(session.evaluate_auth_state(status_code=status), 'REAUTH_REQUIRED')
         for url in ('/login', '/signin/', '/auth/login?next=/dashboard'):
@@ -159,6 +164,58 @@ class BrowserSessionTest(unittest.TestCase):
             self.assertEqual(result['runtime'], 'ANTIGRAVITY_MANUAL')
             self.assertEqual(result['persistent_runtime'], 'PLAYWRIGHT_CHROME')
 
+    def test_surface_contract_and_truthful_session_classification(self):
+        surface = session.get_surface_contract('debug-studio')
+        selectors = {sel: {'attached': True, 'visible': True} for sel in surface['requiredSelectors']}
+        base = {
+            'status': 'OK', 'channel': 'chrome', 'httpStatus': 200,
+            'finalOrigin': 'http://127.0.0.1:18180', 'finalPath': '/debug/studio',
+            'domVisible': True, 'expectedTextFound': None,
+            'consoleErrors': 0, 'pageErrors': 0,
+            'selectorResults': selectors,
+            'ready': {'selector': '#question-form', 'met': True},
+            'forbiddenFinalPathMatched': False,
+            'sessionEvidence': {'cookieCount': 0, 'localStorageCount': 0, 'sessionStorageCount': 0},
+        }
+        with patch.object(session, 'run_browser', return_value=dict(base)):
+            res = session.verify_session('http://127.0.0.1:18180/debug/studio', profile='default', surface='debug-studio')
+        self.assertEqual(res['authState'], 'ANONYMOUS_LOOPBACK')
+        self.assertEqual(res['verdict'], 'PASS')
+        self.assertTrue(res['contractChecks']['pass'])
+
+        admin = session.get_surface_contract('admin-dashboard')
+        admin_fake = dict(base)
+        admin_fake['finalPath'] = '/admin/dashboard'
+        admin_fake['selectorResults'] = {sel: {'attached': True, 'visible': True} for sel in admin['requiredSelectors']}
+        admin_fake['ready'] = {'selector': '#diagnosticBadge', 'met': True}
+        with patch.object(session, 'run_browser', return_value=dict(admin_fake)):
+            res2 = session.verify_session('http://127.0.0.1:18180/admin/dashboard', profile='default', surface='admin-dashboard')
+        self.assertEqual(res2['authState'], 'SESSION_UNVERIFIED')
+        self.assertEqual(res2['verdict'], 'FAIL')
+        admin_fake['sessionEvidence'] = {'cookieCount': 1, 'authCookieCount': 1, 'localStorageCount': 0, 'sessionStorageCount': 0}
+        with patch.object(session, 'run_browser', return_value=dict(admin_fake)):
+            res_cookie_only = session.verify_session('http://127.0.0.1:18180/admin/dashboard', profile='default', surface='admin-dashboard')
+        self.assertEqual(res_cookie_only['authState'], 'SESSION_UNVERIFIED')
+        self.assertFalse(res_cookie_only['profileReused'])
+        self.assertEqual(res_cookie_only['verdict'], 'FAIL')
+
+        admin_fake['sessionEvidence'] = {'cookieCount': 1, 'authCookieCount': 1, 'serverOperatorObserved': True, 'localStorageCount': 0, 'sessionStorageCount': 0}
+        with patch.object(session, 'run_browser', return_value=dict(admin_fake)):
+            res3 = session.verify_session('http://127.0.0.1:18180/admin/dashboard', profile='default', surface='admin-dashboard')
+        self.assertEqual(res3['authState'], 'REUSE_VALID')
+        self.assertTrue(res3['profileReused'])
+        self.assertEqual(res3['verdict'], 'PASS')
+
+    def test_surface_and_cdp_reject_out_of_scope_inputs(self):
+        with self.assertRaises(session.SessionError) as mismatch:
+            session.resolve_surface_for_url(session.classify_url('http://127.0.0.1:18180/index'), 'admin-dashboard')
+        self.assertEqual(mismatch.exception.status, 'SURFACE_URL_MISMATCH')
+        for cdp in ('http://example.test:9222/', 'http://127.0.0.1:9222/devtools', 'https://127.0.0.1:9222/'):
+            with self.subTest(cdp=cdp):
+                with self.assertRaises(session.SessionError):
+                    session.validate_cdp_loopback_url(cdp)
+        self.assertEqual(session.validate_cdp_loopback_url('http://127.0.0.1:9222/'), 'http://127.0.0.1:9222')
+
     def test_cross_origin_redirect_is_rejected_even_with_http_200(self):
         fake = {
             'status': 'OK',
@@ -175,6 +232,70 @@ class BrowserSessionTest(unittest.TestCase):
             res = session.verify_session('http://localhost:3000/dashboard', profile='default')
         self.assertEqual(res['authState'], 'PERMISSION_REQUIRED')
         self.assertFalse(res['originMatched'])
+
+    def test_local_storage_does_not_forge_reuse_vibe_open_preserved_and_receipt_failure_fails_verdict(self):
+        admin = session.get_surface_contract('admin-dashboard')
+        selectors = {sel: {'attached': True, 'visible': True} for sel in admin['requiredSelectors']}
+        ls_only = {
+            'status': 'OK', 'channel': 'chrome', 'httpStatus': 200,
+            'finalOrigin': 'http://127.0.0.1:18190', 'finalPath': '/admin/dashboard',
+            'domVisible': True, 'expectedTextFound': None,
+            'consoleErrors': 0, 'pageErrors': 0,
+            'selectorResults': selectors,
+            'ready': {'selector': '#diagnosticBadge', 'met': True},
+            'forbiddenFinalPathMatched': False,
+            'sessionEvidence': {'cookieCount': 0, 'authCookieCount': 0, 'localStorageCount': 3, 'sessionStorageCount': 1},
+        }
+        with patch.object(session, 'run_browser', return_value=dict(ls_only)):
+            res_ls = session.verify_session('http://127.0.0.1:18190/admin/dashboard', profile='default', surface='admin-dashboard')
+        self.assertEqual(res_ls['authState'], 'SESSION_UNVERIFIED')
+        self.assertFalse(res_ls['profileReused'])
+        self.assertEqual(res_ls['verdict'], 'FAIL')
+
+        vibe_open_fake = dict(ls_only)
+        vibe_open_fake['sessionEvidence'] = {'cookieCount': 1, 'authCookieCount': 1, 'serverOperatorObserved': True, 'localStorageCount': 1, 'sessionStorageCount': 0}
+        with patch.object(session, 'run_browser', return_value=dict(vibe_open_fake)):
+            res_vo = session.verify_session('http://127.0.0.1:18190/admin/dashboard', profile='default', surface='admin-dashboard', proto_open_observe=True)
+        self.assertEqual(res_vo['authState'], 'PROTO_OPEN_OBSERVE')
+        self.assertFalse(res_vo['profileReused'])
+        self.assertEqual(res_vo['verdict'], 'PASS')
+
+        with patch.object(session, 'run_browser', return_value=dict(vibe_open_fake)), \
+                patch.object(session, '_record_verification_receipt', return_value={
+                    'record': {'verdict': 'PASS'},
+                    'validation': {'verdict': 'FAIL', 'reasons': ['artifact-hash-mismatch']},
+                }):
+            res_bad_rec = session.verify_session(
+                'http://127.0.0.1:18190/admin/dashboard', profile='default', surface='admin-dashboard',
+                receipt_run_id='fixture-bad-receipt')
+        self.assertEqual(res_bad_rec['verdict'], 'FAIL')
+        self.assertIn('receipt-validation-failed', res_bad_rec['failureReasons'])
+
+    def test_verify_persistence_stops_on_first_401_403_429_without_second_run(self):
+        admin = session.get_surface_contract('admin-dashboard')
+        selectors = {sel: {'attached': True, 'visible': True} for sel in admin['requiredSelectors']}
+        authed_200 = {
+            'status': 'OK', 'channel': 'chrome', 'httpStatus': 200,
+            'finalOrigin': 'http://127.0.0.1:18190', 'finalPath': '/admin/dashboard',
+            'domVisible': True, 'expectedTextFound': None,
+            'consoleErrors': 0, 'pageErrors': 0,
+            'selectorResults': selectors,
+            'ready': {'selector': '#diagnosticBadge', 'met': True},
+            'forbiddenFinalPathMatched': False,
+            'sessionEvidence': {'cookieCount': 1, 'authCookieCount': 1, 'serverOperatorObserved': True, 'localStorageCount': 0, 'sessionStorageCount': 0},
+        }
+        for code, expected_auth in ((401, 'REAUTH_REQUIRED'), (403, 'REAUTH_REQUIRED'), (429, 'AUTH_HOLD')):
+            first_terminal = dict(authed_200, httpStatus=code)
+            with patch.object(session, 'run_browser', side_effect=[first_terminal, dict(authed_200)]) as mocked:
+                res = session.verify_session(
+                    'http://127.0.0.1:18190/admin/dashboard',
+                    profile='default', surface='admin-dashboard', verify_persistence=True,
+                )
+            self.assertEqual(mocked.call_count, 1)
+            self.assertEqual(res['verdict'], 'FAIL')
+            self.assertEqual(res['authState'], expected_auth)
+            self.assertFalse(res['profileReused'])
+            self.assertFalse(res['persistence']['verified'])
 
 
 if __name__ == '__main__':

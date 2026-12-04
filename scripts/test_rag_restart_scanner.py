@@ -5,8 +5,10 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+import rag_restart_scanner as scanner
 from rag_restart_scanner import scan_restartability
 
 
@@ -97,6 +99,46 @@ class RagRestartScannerTests(unittest.TestCase):
         self.assertTrue(self.scan(skip_http=True)["canRestartNow"])
         self.assertEqual(path.read_bytes(), b"0")
         self.assertEqual(path.stat().st_mtime_ns, before)
+
+    def test_lifecycle_byte_lock_is_live_and_idle_mutex_is_not_ambiguous(self):
+        path = self.var / "rag-launcher/lifecycle.lock"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"0")
+        with path.open("rb+") as handle:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            result = self.scan(skip_http=True)
+            lifecycle = [lock for lock in result["expiredLocks"]["liveLocks"]
+                         if lock["kind"] == "lifecycle"]
+            self.assertEqual(lifecycle[0]["reason"], "byte_lock_held")
+            self.assertTrue(result["restartInProgress"])
+            self.assertNotIn("lock_ownership_unproven", result["blockingReasons"])
+        result = self.scan(skip_http=True)
+        self.assertFalse([lock for lock in result["expiredLocks"]["ambiguousLocks"]
+                          if lock["kind"] == "lifecycle"])
+        self.assertNotIn("lock_ownership_unproven", result["blockingReasons"])
+
+    def test_process_probe_resolves_relative_argfile_against_process_cwd(self):
+        run = self.root / "run/g2-runtime/runs/dev-20261204-000000-fixture"
+        cwd = run / "work"
+        cwd.mkdir(parents=True)
+        argfile = run / "java.args"
+        argfile.write_text('"-jar"\n"app.jar"\n', encoding="utf-8")
+        proc = Mock()
+        proc.name.return_value = "java.exe"
+        proc.cmdline.return_value = ["java.exe", "@../java.args"]
+        proc.cwd.return_value = str(cwd)
+        fake_psutil = SimpleNamespace(Process=lambda pid: proc, Error=Exception)
+        record = {"argfile": str(argfile)}
+        with patch.object(scanner, "psutil", fake_psutil), \
+                patch.object(scanner, "pid_alive", return_value=True):
+            result = scanner.process_probe(123, record, self.root, "dev", 18190)
+        self.assertTrue(result["pidAlive"])
+        self.assertTrue(result["cmdLineMatched"])
 
     def test_verify_queue_and_in_flight_probe_block(self):
         self.put("var/central-coord/state.json", {"verifyQueue": [{"state": "pending"}]})

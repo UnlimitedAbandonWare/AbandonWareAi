@@ -30,3 +30,41 @@ def test_missing_optional_recall_is_disclosed_at_pick(monkeypatch):
     assert result["missingPaths"] == ["scripts/git_experience_recall.py"]
     assert result["preflight"]["reason"] == "primary-missing"
     assert not result["verifiedExisting"]
+
+
+def test_orchestration_router_audit_intent_is_read_only():
+    from scripts import demo1_vibe_skill_router as vibe_router
+
+    root = Path(__file__).resolve().parents[1]
+    result = vibe_router.resolve(
+        vibe_router.load_index(root, vibe_router.DEFAULT_INDEX),
+        "design positive reward and tool-router reuse audit",
+        root,
+    )
+    assert result["intent"] == "orchestration-router-audit"
+    assert result["primary"] == "session-evidence-analysis"
+    assert result["access"] == "read-only"
+    assert result["executionStatus"] == "NOT_RUN"
+
+
+def test_positive_stats_tie_break_only_among_matched_vibe_intents(tmp_path):
+    from scripts import demo1_vibe_skill_router as vibe_router
+
+    for skill in ("alpha-skill", "beta-skill", "unmatched-skill"):
+        folder = tmp_path / ".agents" / "skills" / skill
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("---\nname: test\ndescription: test\n---\n", encoding="utf-8")
+    index = {
+        "intents": [
+            {"intent": "alpha", "match": ["samecue"], "primary_skill": "alpha-skill"},
+            {"intent": "beta", "match": ["samecue"], "primary_skill": "beta-skill"},
+            {"intent": "unmatched", "match": ["othercue"], "primary_skill": "unmatched-skill"},
+        ],
+        "families": {},
+        "fallback": {},
+    }
+    assert vibe_router.resolve(index, "samecue", tmp_path)["primary"] == "alpha-skill"
+    stats = {"skills": {"beta-skill": {"positiveBoost": 9}, "unmatched-skill": {"positiveBoost": 10}}}
+    result = vibe_router.resolve(index, "samecue", tmp_path, positive_stats=stats)
+    assert result["primary"] == "beta-skill"
+    assert result["positiveTieBreak"]["scope"] == "exact-score-tie-only"

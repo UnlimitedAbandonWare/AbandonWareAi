@@ -7037,7 +7037,9 @@ public class ChatApiController {
     private com.example.lms.service.rag.graph.BrainStateChatWorkflowAspect generalGraphCapture;
 
     private void restoreAttachmentSelection(ChatRequestDto request,ChatSession session,String username,String ownerKey){
-        if(request==null||session==null||hasAttachments(request)||generalGraphSourceAuthority==null)return;
+        if (request == null || hasAttachments(request)) return;
+        request.setAttachmentGraphConsent(false);
+        if (session == null || generalGraphSourceAuthority == null) return;
         if (explicitNamedWebDocument(request.getMessage())
                 || FollowUpTopicCarryoverHelper.hasExplicitTopicShift(request.getMessage(), null)) return;
         boolean literal = ChatAttachmentQuestionDetector.looksLikeAttachmentQuestion(request.getMessage());
@@ -7075,11 +7077,21 @@ public class ChatApiController {
             if(generalGraphSourceAuthority!=null&&!request.getUsedAttachmentSources().isEmpty())
                 generalGraphSourceAuthority.rememberAttachmentSelection(scope,request.getUsedAttachmentSources(),true);
             if(generalGraphCapture!=null)generalGraphCapture.captureFinalized(scope,userMessageId,assistantMessageId,
-                Boolean.TRUE.equals(request.getAttachmentGraphConsent())?request.getUsedAttachmentSources():java.util.List.of(),
-                memoryApproved);
+                explicitlyConsentedGraphAttachments(request), memoryApproved);
         } catch (RuntimeException unavailable) {
             TraceStore.put("retrieval.kg.brainState.capture.outcome", "failed");
         }
+    }
+
+    private static java.util.List<com.example.lms.service.rag.graph.KgChunk.SourceRef> explicitlyConsentedGraphAttachments(
+            ChatRequestDto request) {
+        if (!Boolean.TRUE.equals(request.getAttachmentGraphConsent()) || !hasAttachments(request)) {
+            return java.util.List.of();
+        }
+        return request.getUsedAttachmentSources().stream().filter(ref -> {
+            String id = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(ref.sourceId());
+            return id != null && request.getAttachmentIds().contains(id);
+        }).toList();
     }
 
     private void emitFinalizedUnderstanding(

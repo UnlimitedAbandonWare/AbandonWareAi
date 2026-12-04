@@ -108,6 +108,8 @@ await test('session options stay within repository var and CDP is loopback-only'
   assert.throws(() => parseArgs([...args, '--storage-state', 'var/../fixture.json']), /storage_state/);
   assert.throws(() => parseArgs([...args, '--cdp-url', 'http://127.0.0.1:9222', '--user-data-dir', profile]), /conflict/);
   assert.throws(() => parseArgs([...args, '--browser-channel', 'firefox']), /browser_channel/);
+  assert.throws(() => parseArgs([...args, '--require-operator-auth']), /operator_auth_not_configured/);
+  assert.equal(parseArgs([...args, '--require-operator-auth', '--user-data-dir', profile]).requireOperatorAuth, true);
 });
 
 await test('reused contexts classify login redirects and 401/403 without exposing URLs', async () => {
@@ -402,6 +404,97 @@ await test('heartbeat buildId: match PASS and mismatch FAIL', async () => {
     assert.equal(failRep.verdict, 'FAIL');
     assert.equal(failRep.heartbeat.match, false);
   } finally { server.close(); }
+});
+
+await test('require-operator-auth: fails logged-out or unverified fixtures and passes server-observed auth', async () => {
+  const stateDir = path.join(ROOT, SELF_TEST_DIR, 'auth-fixture');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const emptyState = path.join(stateDir, 'empty-state.json');
+  fs.writeFileSync(emptyState, JSON.stringify({ cookies: [], origins: [] }));
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+  });
+  try {
+    const loggedOut = await verifyChatPage(optsFor(base, {
+      storageState: path.relative(ROOT, emptyState), requireOperatorAuth: true,
+    }));
+    assert.equal(loggedOut.verdict, 'FAIL');
+    assert.equal(loggedOut.operatorAuth.status, 'UNAUTHENTICATED');
+    assert.equal(loggedOut.operatorAuth.sessionReused, false);
+    assert.equal(loggedOut.operatorAuth.cookieRead, true);
+    assert.equal(loggedOut.operatorAuth.sessionCookieCount, 0);
+    assert.ok(loggedOut.errors.includes('operator_auth_unverified'));
+  } finally { server.close(); }
+
+  const originHost = '127.0.0.1';
+  const authedState = path.join(stateDir, 'authed-state.json');
+  const srv = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+    '/api/auth/session': Buffer.from(JSON.stringify({ authenticated: true, username: 'operator-fixture' })),
+  });
+  try {
+    const port = Number(new URL(srv.base).port);
+    fs.writeFileSync(authedState, JSON.stringify({
+      cookies: [{ name: 'JSESSIONID', value: 'fixture-session', domain: originHost, path: '/', httpOnly: true }],
+      origins: [],
+    }));
+    const authed = await verifyChatPage(optsFor(srv.base, {
+      storageState: path.relative(ROOT, authedState), requireOperatorAuth: true,
+    }));
+    assert.equal(authed.verdict, 'PASS', JSON.stringify(authed));
+    assert.equal(authed.operatorAuth.status, 'SESSION_REUSED');
+    assert.equal(authed.operatorAuth.sessionReused, true);
+    assert.equal(authed.operatorAuth.serverObserved, true);
+    assert.equal(authed.operatorAuth.sessionCookieCount, 1);
+    assert.ok(port > 0);
+  } finally { srv.server.close(); }
+
+  const genericJsonState = path.join(stateDir, 'pref-cookie-state.json');
+  for (const statusCode of [403, 429]) {
+    let hitDiag = 0;
+    const srvFail = http.createServer((req, res) => {
+      const p = new URL(req.url, 'http://127.0.0.1').pathname;
+      if (p === '/chat') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(chatHtml()); return; }
+      if (p === '/js/chat.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); res.end(JS_BYTES); return; }
+      if (p === '/css/chat-style.css') { res.writeHead(200, { 'content-type': 'text/css' }); res.end(CSS_BYTES); return; }
+      if (p === '/api/auth/session') { res.writeHead(statusCode, { 'content-type': 'application/json' }); res.end('{"error":"blocked"}'); return; }
+      if (p === '/api/diagnostics/display') { hitDiag += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); return; }
+      res.writeHead(404); res.end('nf');
+    });
+    await new Promise(resolve => srvFail.listen(0, '127.0.0.1', resolve));
+    try {
+      const portFail = srvFail.address().port;
+      fs.writeFileSync(genericJsonState, JSON.stringify({
+        cookies: [{ name: 'chat_prefs', value: 'compact', domain: originHost, path: '/' }],
+        origins: [],
+      }));
+      const blockedRep = await verifyChatPage(optsFor(`http://127.0.0.1:${portFail}/chat`, {
+        storageState: path.relative(ROOT, genericJsonState), requireOperatorAuth: true,
+      }));
+      assert.equal(blockedRep.verdict, 'FAIL');
+      assert.equal(blockedRep.operatorAuth.status, statusCode === 429 ? 'AUTH_HOLD' : 'REAUTH_REQUIRED');
+      assert.equal(blockedRep.operatorAuth.sessionReused, false);
+      assert.equal(blockedRep.operatorAuth.sessionCookieCount, 0);
+      assert.equal(hitDiag, 0);
+    } finally { srvFail.close(); }
+  }
+
+  let postNavCalls = 0;
+  const page429 = { on() {}, goto: async () => ({ status: () => 429 }), url: () => 'http://127.0.0.1:18190/chat', close: async () => {} };
+  const ctx429 = {
+    newPage: async () => page429,
+    cookies: async () => { postNavCalls += 1; return [{ name: 'JSESSIONID', value: 'x' }]; },
+    request: { get: async () => { postNavCalls += 1; return { status: () => 200, body: async () => Buffer.from('{"authenticated":true}') }; } },
+  };
+  const rep429 = await verifyChatPage(optsFor('http://127.0.0.1:18190/chat', {
+    cdpUrl: 'http://127.0.0.1:9222', requireOperatorAuth: true,
+  }), {
+    chromium: { connectOverCDP: async () => ({ contexts: () => [ctx429], close: async () => {} }) },
+  });
+  assert.equal(rep429.verdict, 'FAIL');
+  assert.equal(rep429.operatorAuth.status, 'AUTH_HOLD');
+  assert.equal(rep429.operatorAuth.sessionReused, false);
+  assert.equal(postNavCalls, 0);
 });
 
 // Pure compare coverage: no Playwright, no URL — runs under `node --test` too.
