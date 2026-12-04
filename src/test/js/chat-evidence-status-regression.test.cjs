@@ -208,3 +208,42 @@ test('positive pipeline.webCount without provider rows does not report zero sear
   const rail = renderEvidenceRail([], null, ctx);
   assert.doesNotMatch(rail.textContent, /검색 결과 없음/);
 });
+
+test('restored evidence and progress agree for rejected and passed answers with zero public citations', () => {
+  const { emptyEvidenceState } = loadEvidenceRail();
+  for (const [verification, release, expected, other] of [
+    ['rejected', 'REJECT', '답변 검증 미완료', '출처 연결 미완료'],
+    ['pass', 'UNVERIFIED', '출처 연결 미완료', '답변 검증 미완료'],
+    ['pass', 'HOLD', '출처 연결 미완료', '답변 검증 미완료']
+  ]) {
+    const context = observedRetrieval('OK', 8, {
+      'prompt.webCount': 3,
+      'finalAnswer.publicEvidenceCount': 0,
+      'finalAnswer.verificationStatus': verification,
+      'finalAnswer.releaseStatus': release,
+      'finalAnswer.evidenceReleaseState': 'metadata_incomplete',
+      'factVerifier.corrective.stopReason': verification === 'rejected' ? 'reverification_unknown' : 'not_run'
+    });
+    const transcript = new Element();
+    const assistant = new Element();
+    assistant.dataset.state = 'ready';
+    assistant.matches = selector => selector === '.message.assistant';
+    assistant.after = panel => transcript.append(panel);
+    transcript.append(assistant);
+    const window = {};
+    vm.runInNewContext(progress, {
+      window,
+      document: {
+        getElementById: id => id === 'chatWindow' ? transcript : null,
+        createElement: () => new Element(),
+        addEventListener() {}
+      },
+      MutationObserver: class { observe() {} }
+    });
+    window.AwxChatProgressView.restore(assistant, context);
+
+    assert.equal(emptyEvidenceState(context).badgeLabel, '검색 자료 확보 · ' + expected);
+    assert.match(transcript.lastElementChild.textContent, new RegExp('검색 자료 확보 · ' + expected));
+    assert.doesNotMatch(transcript.lastElementChild.textContent, new RegExp('검색 자료 확보 · ' + other));
+  }
+});

@@ -8,7 +8,7 @@ export interface ChatMsg { role: 'system' | 'user' | 'assistant'; content: strin
 
 export interface OllamaOpts extends GpuAdmissionOptions {
   baseUrl: string; model: string; temperature: number; topP?: number;
-  json?: boolean; timeoutMs?: number; keepAlive?: string; enforceGpuAdmission?: boolean;
+  json?: boolean | Record<string, unknown>; timeoutMs?: number; keepAlive?: string; enforceGpuAdmission?: boolean; deadline?: number;
 }
 
 export interface OllamaLlmResult extends LlmResult { loadDurationMs?: number }
@@ -72,8 +72,10 @@ export class OllamaProvider {
         // BranchesService passes the same messages to a fallback model on the same endpoint.
         const terminal = this.terminalRequests.get(msgs)?.get(baseUrl);
         if (terminal) throw terminal;
+        const remaining = (o.deadline ?? Infinity) - Date.now();
+        if (remaining <= 0) throw new Error('run_budget_exceeded');
         const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), o.timeoutMs ?? 300_000);
+        const timer = setTimeout(() => ctl.abort(), Math.min(o.timeoutMs ?? 300_000, remaining));
         try {
           const defaultEnforce = Boolean(this.gpu) && isLoopback && (url.port === '11437' || url.port === '11438');
           const enforce = o.enforceGpuAdmission ?? (
@@ -116,7 +118,7 @@ export class OllamaProvider {
             model: o.model, messages: msgs, stream: false, think: false, keep_alive: o.keepAlive ?? '10m',
             options: { temperature: o.temperature, top_p: o.topP ?? 0.9, num_ctx: o.numCtx ?? 8192 },
           };
-          if (o.json) body.format = 'json';
+          if (o.json) body.format = o.json === true ? 'json' : o.json;
           const j = await this.request(baseUrl, '/api/chat', ctl.signal, body);
           return {
             provider: 'ollama', model: o.model, content: j?.message?.content ?? '', latencyMs: Date.now() - t0, ok: true,

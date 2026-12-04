@@ -297,9 +297,12 @@ if (require.main === module) {
   for (const [provider, risks, status, verified, error] of [
     ['codex-oauth', undefined, 'escalated', false, 'final_verify_invalid_schema'],
     ['openai-compat', [], 'escalated', false, 'final_verify_sol_not_performed'],
-    ['codex-oauth', [null], 'accepted', true, undefined],
-    ['codex-oauth', [null, { id: 'N1', severity: 'critical', evidence: 'client.mjs:9: reproducible failure' }],
+    ['codex-oauth', [null], 'escalated', false, 'final_verify_invalid_schema'],
+    ['codex-oauth', [], 'accepted', true, undefined],
+    ['codex-oauth', [{ id: 'N1', claim: 'reproducible failure', severity: 'critical', evidence: 'client.mjs:9: reproducible failure' }],
       'escalated', true, 'final_verify_critical:N1'],
+    ['codex-oauth', [{ id: 'N2', claim: 'reproducible failure', severity: 'critical', repro: 'Run node client.mjs with invalid inputs' }],
+      'escalated', true, 'final_verify_critical:N2'],
   ]) {
     test('Final SOL verification enforces origin/schema/evidence: ' + (error || 'accepted'), async () => {
       const { out } = await runLiveFixture(nodeSpec(), {

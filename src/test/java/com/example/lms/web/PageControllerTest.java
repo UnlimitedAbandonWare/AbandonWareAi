@@ -1,5 +1,7 @@
 package com.example.lms.web;
 
+import com.example.lms.config.ChatUiViewConfig;
+import com.example.lms.config.WebMvcConfig;
 import com.example.lms.entity.CurrentModel;
 import com.example.lms.entity.ModelEntity;
 import com.example.lms.llm.DynamicChatModelFactory;
@@ -7,14 +9,27 @@ import com.example.lms.repository.CurrentModelRepository;
 import com.example.lms.repository.ModelEntityRepository;
 import com.example.lms.service.ModelSettingsService;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.mock.web.MockServletContext;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.ui.ExtendedModelMap;
 import org.springframework.ui.Model;
+import org.springframework.web.context.support.StaticWebApplicationContext;
+import org.springframework.web.servlet.View;
+import org.springframework.web.servlet.ViewResolver;
+import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
+import org.springframework.web.servlet.handler.SimpleUrlHandlerMapping;
+import org.springframework.web.servlet.resource.ResourceHttpRequestHandler;
 
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -93,5 +108,65 @@ class PageControllerTest {
         assertEquals("chat-ui", controller.chatUi(chatModel, null));
         assertEquals("gemma4:26b", chatModel.getAttribute("currentModel"));
         verify(warmupFactory).requestModelWarmup("gemma4:26b");
+    }
+
+    @Test
+    void developerAdminViewsResolveWithExplicitNoStoreHeadersAndOpsGatewayLinks() throws Exception {
+        ViewResolver resolver = new ChatUiViewConfig().chatUiResourceViewResolver();
+        for (String viewName : List.of(
+                "index", "dashboard", "debug-events",
+                "brain-state", "learning-data", "vector-diagnostics", "langgraph-contamination")) {
+            View view = resolver.resolveViewName(viewName, Locale.ROOT);
+            assertNotNull(view, "Missing view mapping for " + viewName);
+            MockHttpServletRequest request = new MockHttpServletRequest("GET", "/" + viewName);
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            view.render(Map.of(), request, response);
+            assertEquals("no-cache, no-store, max-age=0, must-revalidate", response.getHeader("Cache-Control"));
+            assertEquals("no-cache", response.getHeader("Pragma"));
+            String body = response.getContentAsString();
+            assertFalse(body.isBlank(), "Empty rendered HTML for " + viewName);
+            if ("index".equals(viewName)) {
+                assertTrue(body.contains("href=\"/index\">Ops Gateway</a>"));
+                assertFalse(body.contains("href=\"/\">Ops Gateway</a>"));
+            } else if ("dashboard".equals(viewName) || "debug-events".equals(viewName)) {
+                assertTrue(body.contains("href=\"/index\""));
+            }
+        }
+    }
+
+    @Test
+    void rootRedirectsToChatWhileIndexServesOpsGateway() {
+        ModelEntityRepository modelRepo = mock(ModelEntityRepository.class);
+        CurrentModelRepository currentRepo = mock(CurrentModelRepository.class);
+        ModelSettingsService settingsService = mock(ModelSettingsService.class);
+        DynamicChatModelFactory warmupFactory = mock(DynamicChatModelFactory.class);
+        PageController controller = controller(modelRepo, currentRepo, settingsService, warmupFactory);
+        assertEquals("redirect:/chat", controller.home());
+        assertEquals("index", controller.dashboard(new ExtendedModelMap(), null));
+        assertEquals("dashboard", controller.showAdminDashboard());
+    }
+
+    @Test
+    void staticUiResourceHandlersEnforceNoCacheRevalidation() {
+        StaticWebApplicationContext appContext = new StaticWebApplicationContext();
+        MockServletContext servletContext = new MockServletContext();
+        appContext.setServletContext(servletContext);
+        appContext.refresh();
+        ResourceHandlerRegistry registry = new ResourceHandlerRegistry(appContext, servletContext);
+        WebMvcConfig config = new WebMvcConfig(null);
+        ReflectionTestUtils.setField(config, "uploadDir", "uploads");
+        ReflectionTestUtils.setField(config, "uploadPublicPrefix", "/uploads/");
+        config.addResourceHandlers(registry);
+
+        SimpleUrlHandlerMapping mapping = (SimpleUrlHandlerMapping) ReflectionTestUtils.invokeMethod(registry, "getHandlerMapping");
+        assertNotNull(mapping);
+        Map<String, ?> handlers = mapping.getUrlMap();
+        for (String pattern : List.of("/js/**", "/css/**", "/images/**", "/assets/**")) {
+            ResourceHttpRequestHandler handler = (ResourceHttpRequestHandler) handlers.get(pattern);
+            assertNotNull(handler, "Missing handler for " + pattern);
+            assertNotNull(handler.getCacheControl(), "Missing cacheControl for " + pattern);
+            assertTrue(handler.getCacheControl().getHeaderValue().contains("no-cache"));
+            assertTrue(handler.getCacheControl().getHeaderValue().contains("must-revalidate"));
+        }
     }
 }

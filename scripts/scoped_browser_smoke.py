@@ -15,6 +15,7 @@ import json
 import re
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -34,6 +35,8 @@ HERE = Path(__file__).resolve().parent
 SCHEMA = "awx.scoped-browser-smoke.v1"
 REGISTRY_PATH = Path("scripts") / "port_reload" / "port_registry.json"
 BROWSER_VERIFIER = "scripts/chat_public_browser_verify.mjs"
+VIBE_VERIFIER = "scripts/vibe_browser_session.py"
+SURFACE_CONFIG_PATH = Path("configs") / "browser-developer-surfaces.json"
 PUBLIC_CHAT_URL = "https://abandonwareai.kro.kr/chat"
 DEV_CHAT_URL = "http://127.0.0.1:18190/chat"
 PYTHON_WORKER_HEALTH_URL = "http://127.0.0.1:18310/healthz"
@@ -174,6 +177,72 @@ def classify_changed_paths(changed_paths: Sequence[str], root: Path) -> tuple[li
             if row.path not in lane_paths[row.lane]:
                 lane_paths[row.lane].append(row.path)
     return rows, lane_paths, invalid
+
+
+def load_surface_registry(root: Path = ROOT) -> dict:
+    path = Path(root) / SURFACE_CONFIG_PATH
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if data.get("schema") != "awx.browser-developer-surfaces.v1" or not isinstance(data.get("surfaces"), dict):
+        raise ValueError("invalid browser surface registry")
+    return data
+
+
+def surface_row(root: Path, surface: str) -> tuple[str, dict, dict]:
+    value = str(surface or "").strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,48}", value):
+        raise ValueError("invalid surface id")
+    registry = load_surface_registry(root)
+    row = registry["surfaces"].get(value)
+    if not isinstance(row, dict):
+        raise ValueError("unknown surface: " + value)
+    return value, row, registry
+
+
+def surface_base_url(registry: dict, target_name: str) -> str:
+    base = str(registry.get("defaultLoopbackBaseUrl") or "http://127.0.0.1:18180").rstrip("/")
+    if target_name == "dev" and base.endswith(":18180"):
+        base = base[:-5] + "18190"
+    return base
+
+
+def surface_target(surface: str, *, root: Path = ROOT, target_name: str = "main") -> dict:
+    surface_id, row, registry = surface_row(root, surface)
+    url = surface_base_url(registry, target_name) + (row.get("paths") or ["/"])[0]
+    run_id = "scoped-" + safe_name(surface_id)
+    profile = row.get("profile") or surface_id
+    out = "var/browser-verify/{}-scoped.json".format(safe_name(surface_id))
+    shot = "var/browser-verify/{}-scoped.png".format(safe_name(surface_id))
+    command = [
+        "python", "-B", VIBE_VERIFIER, "verify-session",
+        "--url", url,
+        "--surface", surface_id,
+        "--profile", profile,
+        "--out", out,
+        "--screenshot", shot,
+        "--receipt-run-id", run_id,
+        "--verify-persistence",
+    ]
+    return {
+        "id": "developer-surface:{}".format(surface_id),
+        "lane": "developer-surface",
+        "kind": "browser",
+        "url": url,
+        "surface": surface_id,
+        "contractVersion": registry.get("contractVersion", 1),
+        "expectedStatus": 200,
+        "serviceId": "meta-display-spring" if target_name == "main" else "spring-dev",
+        "registryService": None,
+        "verifier": VIBE_VERIFIER,
+        "command": command,
+        "browserCommand": command,
+        "probeEligible": True,
+        "browserEligible": True,
+        "mutatesPort": False,
+        "requiresAdmin": False,
+        "selection": "declarative-developer-surface",
+        "reason": "Developer surfaces use vibe_browser_session.py with the declarative selector/readiness contract; /chat remains chat_public_browser_verify scoped",
+        "alternates": [],
+    }
 
 
 def browser_command(url: str, lane: str, target: str) -> list[str]:
@@ -383,7 +452,8 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
                target_name: str = "main", root: Path = ROOT, dry_run: bool = True,
                next_port: int = NEXT_DEFAULT_PORT, next_route: str = "auto",
                static_mode: str = "auto", dev_url: str | None = None,
-               profile: str | None = None) -> dict:
+               profile: str | None = None, surface: str | None = None,
+               execution_mode: str | None = None) -> dict:
     if target_name not in ("main", "dev"):
         raise ValueError("target_name must be 'main' or 'dev'")
     if next_route not in ("auto", "chat", "ops-preview"):
@@ -396,6 +466,9 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
     if dev_url is not None:
         dev_target = local_dev_target(dev_url, "local-dev" if profile is None else profile)
     root = Path(root).resolve()
+    surface_verification_target = None
+    if surface is not None:
+        surface_verification_target = surface_target(surface, root=root, target_name=target_name)
     registry = load_port_registry(root)
     path_inputs, positional_layers = split_positional_layers(changed_paths)
     explicit_layers = normalize_explicit_layers([*positional_layers, *layers])
@@ -409,7 +482,9 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
             next_port=next_port, next_route=next_route, static_mode=static_mode)
         if dev_target is not None:
             targets.append(dev_target)
-        if changed_paths or explicit_layers or dev_target is not None:
+        if surface_verification_target is not None:
+            targets.append(surface_verification_target)
+        if changed_paths or explicit_layers or dev_target is not None or surface_verification_target is not None:
             scope_status = "declared" if targets else "no-scoped-target"
         else:
             scope_status = "undeclared"
@@ -419,10 +494,12 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
             lanes.append(lane)
     if dev_target is not None and not invalid:
         lanes.append(dev_target["lane"])
+    if surface_verification_target is not None and not invalid:
+        lanes.append(surface_verification_target["lane"])
     return {
         "schema": SCHEMA,
         "generatedUtc": utc_now(),
-        "mode": "dry-run" if dry_run else "probe",
+        "mode": execution_mode or ("dry-run" if dry_run else "probe"),
         "dryRun": bool(dry_run),
         "target": target_name,
         "scopeStatus": scope_status,
@@ -433,6 +510,7 @@ def build_plan(changed_paths: Sequence[str] = (), *, layers: Sequence[str] = (),
             "nextPort": validate_next_port(next_port),
             "nextRoute": next_route,
             "staticMode": static_mode,
+            "surface": surface,
         },
         "classification": rows,
         "lanes": lanes,
@@ -560,6 +638,87 @@ def probe_targets(plan: dict, *, timeout: float = 2.5, opener: Callable | None =
     return results
 
 
+def run_browser_target(target: dict, *, timeout: float = 90.0, runner: Callable | None = None) -> dict:
+    result = {
+        "id": target.get("id"),
+        "lane": target.get("lane"),
+        "kind": target.get("kind"),
+        "surface": target.get("surface"),
+        "verdict": "FAIL",
+        "attempts": 0,
+        "exitCode": None,
+        "errorKind": None,
+        "error": None,
+    }
+    command = list(target.get("browserCommand") or target.get("command") or [])
+    if not target.get("browserEligible") or not command:
+        result["verdict"] = "SKIPPED"
+        result["errorKind"] = "not-a-browser-target"
+        return result
+    runner = subprocess.run if runner is None else runner
+    try:
+        result["attempts"] = 1
+        proc = runner(command, cwd=str(ROOT), capture_output=True, text=True,
+                      encoding="utf-8", errors="replace", timeout=timeout)
+        result["exitCode"] = proc.returncode
+        lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+        payload = None
+        for line in reversed(lines[-3:]):
+            try:
+                payload = json.loads(line)
+                break
+            except ValueError:
+                continue
+        result["authState"] = payload.get("authState") if isinstance(payload, dict) else None
+        result["surfaceContract"] = payload.get("surface") if isinstance(payload, dict) else None
+        receipt = payload.get("receipt") if isinstance(payload, dict) else None
+        receipt_required = "--receipt-run-id" in command
+        if isinstance(receipt, dict):
+            receipt_ok = (
+                (receipt.get("record") or {}).get("verdict") in ("RECORDED", "PASS")
+                and (receipt.get("validation") or {}).get("verdict") == "PASS"
+            )
+        else:
+            receipt_ok = not receipt_required
+        if proc.returncode == 0 and isinstance(payload, dict) and payload.get("verdict") == "PASS" and receipt_ok:
+            result["verdict"] = "PASS"
+        elif proc.returncode == 0 and isinstance(payload, dict) and payload.get("verdict") == "PASS" and not receipt_ok:
+            result["errorKind"] = "receipt-validation-failed"
+            result["error"] = "receipt validation failed or missing"
+        else:
+            result["errorKind"] = "browser-verifier-failed"
+            err = (proc.stderr or "").strip() or (lines[-1] if lines else "")
+            result["error"] = compact(err) if err else None
+    except subprocess.TimeoutExpired:
+        result["errorKind"] = "timeout"
+        result["error"] = "TimeoutExpired"
+    except (OSError, ValueError) as exc:
+        result["errorKind"] = "launch-error"
+        result["error"] = type(exc).__name__
+    return result
+
+
+def run_browser_targets(plan: dict, *, timeout: float = 90.0, runner: Callable | None = None) -> list[dict]:
+    return [run_browser_target(target, timeout=timeout, runner=runner)
+            for target in plan.get("targets", [])]
+
+
+def apply_browser_results(plan: dict, results: Sequence[dict]) -> dict:
+    plan["browserResults"] = list(results)
+    browser_results = [row for row in results if row.get("verdict") != "SKIPPED"]
+    if not plan.get("targets"):
+        plan["verdict"] = "NO_TARGET"
+    elif not browser_results:
+        plan["verdict"] = "NO_BROWSER_TARGET"
+    elif all(row.get("verdict") == "PASS" for row in browser_results):
+        plan["verdict"] = "PASS"
+    else:
+        plan["verdict"] = "FAIL"
+    plan["counts"]["browsered"] = len(browser_results)
+    plan["counts"]["browserPassed"] = sum(1 for row in browser_results if row.get("verdict") == "PASS")
+    return plan
+
+
 def apply_probe_results(plan: dict, results: Sequence[dict]) -> dict:
     plan["probeResults"] = list(results)
     http_results = [row for row in results if row.get("verdict") != "SKIPPED"]
@@ -607,11 +766,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="spring-static primary check selection (devwatch is non-HTTP)")
     parser.add_argument("--dev-url", help="loopback URL for a local homepage or dashboard")
     parser.add_argument("--profile", help="dedicated local profile name (default: local-dev)")
+    parser.add_argument("--surface", help="developer surface id from configs/browser-developer-surfaces.json")
     parser.add_argument("--timeout", type=float, default=2.5,
                         help="single HTTP probe timeout seconds (default: 2.5)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="plan only; this is also the default")
     mode.add_argument("--probe", action="store_true", help="perform one safe read-only HTTP GET per target")
+    mode.add_argument("--browser", action="store_true", help="execute planned bounded browser verifier commands")
     parser.add_argument("--root", default=str(ROOT), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.timeout < 0.2 or args.timeout > 30:
@@ -637,18 +798,21 @@ def main(argv: Sequence[str] | None = None, *, opener: Callable | None = None) -
             print(json.dumps({"schema": SCHEMA, "verdict": "ERROR", "error": str(exc)}))
             return 2
     probe_mode = bool(args.probe)
+    browser_mode = bool(args.browser)
     try:
         plan = build_plan(
             paths,
             layers=args.layer,
             target_name=args.target_name,
             root=Path(args.root),
-            dry_run=not probe_mode,
+            dry_run=not (probe_mode or browser_mode),
             next_port=args.next_port,
             next_route=args.next_route,
             static_mode=args.static_mode,
             dev_url=args.dev_url,
             profile=args.profile,
+            surface=args.surface,
+            execution_mode="browser" if browser_mode else ("probe" if probe_mode else "dry-run"),
         )
     except ValueError as exc:
         print(json.dumps({"schema": SCHEMA, "verdict": "ERROR", "error": str(exc)}))
@@ -656,10 +820,13 @@ def main(argv: Sequence[str] | None = None, *, opener: Callable | None = None) -
     if probe_mode:
         results = probe_targets(plan, timeout=args.timeout, opener=opener)
         plan = apply_probe_results(plan, results)
+    if browser_mode:
+        results = run_browser_targets(plan)
+        plan = apply_browser_results(plan, results)
     print(json.dumps(plan, ensure_ascii=False, indent=1))
     if plan["scopeStatus"] == "input-path-blocked":
         return 2
-    if probe_mode:
+    if probe_mode or browser_mode:
         return 0 if plan["verdict"] == "PASS" else 3
     return 0
 

@@ -66,6 +66,24 @@ class SessionAnalysisHookTest(unittest.TestCase):
         self.assertIn('SESSION_ANALYSIS:', self.run_hook(
             'Please quantify the tool usage in recent Codex sessions.'))
 
+    def test_antigravity_requests_route_the_registered_summary(self):
+        for prompt in ("Review the recent Antigravity sessions.",
+                       "Antigravity의 작업 방식에서 문제점을 찾아 줘.",
+                       "Codex·Antigravity 세션 분석을 해 줘."):
+            with self.subTest(prompt=prompt):
+                context = self.run_hook(prompt)
+                self.assertIn("SESSION_ANALYSIS:", context)
+                self.assertIn("registered Antigravity", context)
+        for prompt in ("Do not review Antigravity sessions.",
+                       "Explain how to analyze Antigravity sessions.",
+                       "Antigravity 세션을 분석하지 마. Antigravity의 작업 방식에서 문제점을 찾아 줘.",
+                       "Antigravity 세션을 보지 마. Antigravity의 작업 방식에서 문제점을 찾아 줘.",
+                       "Antigravity의 작업 방식에서 문제점을 찾지 마.",
+                       "세션 기록과 실제 소스를 비교하지 마.",
+                       "Open Antigravity and fix the test."):
+            with self.subTest(prompt=prompt):
+                self.assertNotIn("SESSION_ANALYSIS:", self.run_hook(prompt))
+
     def test_korean_analysis_connective_with_browser_setup(self):
         self.assertIn("SESSION_ANALYSIS:", self.run_hook(
             "코덱스 세션을 분석하여 자주 쓰는 도구를 선별하고 브라우저도 준비해 줘."

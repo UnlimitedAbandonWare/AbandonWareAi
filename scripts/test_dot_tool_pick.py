@@ -3590,5 +3590,71 @@ class E05FallbackSubstRecipeRouteTest(unittest.TestCase):
                          warm["uawDynamic"]["rankedSkills"])
 
 
+class RouterFallbackReportingTests(unittest.TestCase):
+    def test_atf_fallback_uses_root_first_signature_and_reports_router_metadata(self):
+        import agent_tool_find as atf
+        ask = "design positive reward and tool-router reuse audit"
+        calls = []
+
+        def fake_find(root, query, agent=None):
+            calls.append((root, query, agent))
+            return {
+                "toolId": "fixture-tool", "verifiedExisting": True,
+                "command": "python -B scripts/fixture_tool.py", "syntaxHint": "fixture syntax",
+            }
+
+        with mock.patch.object(atf, "find", side_effect=fake_find):
+            result = picker.pick(ROOT, ask, for_agent="codex")
+        self.assertEqual(calls[0][0], ROOT)
+        self.assertEqual(calls[0][1], ask)
+        self.assertEqual(calls[0][2], "codex")
+        self.assertEqual(result["intent"], "fixture-tool")
+        self.assertEqual(result["matchStatus"], "static-no-match-atf-hit")
+        self.assertEqual(result["routerFallback"]["agentToolFind"]["status"], "hit")
+        self.assertIn("orchestration-router-audit", result["routerFallback"].get("intent", ""))
+        self.assertEqual(result["routerFallback"]["access"], "read-only")
+
+    def test_atf_error_and_final_no_match_are_unambiguous(self):
+        import agent_tool_find as atf
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(atf, "find", side_effect=TypeError("wrong order regression")):
+                result = picker.pick(Path(directory), "zzzq no static trigger")
+        self.assertIsNone(result["intent"])
+        self.assertEqual(result["matchStatus"], "static-and-atf-no-match")
+        self.assertEqual(result["routerFallback"]["agentToolFind"]["status"], "error")
+        self.assertEqual(result["routerFallback"]["agentToolFind"]["errorType"], "TypeError")
+        self.assertEqual(result["routerFallback"]["executionStatus"], "NOT_RUN")
+
+    def test_router_fallback_supplies_pattern_reuse_stats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            index_dir = root / ".agents"
+            index_dir.mkdir(parents=True)
+            for skill in ("alpha-skill", "beta-skill"):
+                sdir = index_dir / "skills" / skill
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text("# " + skill + "\n", encoding="utf-8")
+            (index_dir / "skills-intent-index.yaml").write_text(json.dumps({
+                "schemaVersion": 1,
+                "families": {},
+                "default_forbid_families": [],
+                "intents": [
+                    {"intent": "alpha-tie", "match": ["tieprobe"], "primary_skill": "alpha-skill"},
+                    {"intent": "beta-tie", "match": ["tieprobe"], "primary_skill": "beta-skill"},
+                ],
+                "fallback": {"primary_skill": "alpha-skill"},
+            }), encoding="utf-8")
+            strat_path = root / "data" / "agent-handoff" / "orch-dynamic" / "allocation_strategy.json"
+            strat_path.parent.mkdir(parents=True)
+            strat_path.write_text(json.dumps({
+                "schema": "awx.orch.allocation-strategy.v1",
+                "patternReuse": {"skills": {"beta-skill": {"positiveBoost": 8.0, "verifiedWins": 2}}},
+            }), encoding="utf-8")
+            meta = picker._vibe_router_fallback(root, "tieprobe", "python -B scripts/demo1_vibe_skill_router.py resolve tieprobe", "test")
+        self.assertEqual(meta["intent"], "beta-tie")
+        self.assertEqual(meta["primary"], "beta-skill")
+        self.assertEqual(meta["positiveTieBreak"]["weight"], 8.0)
+
+
 if __name__ == "__main__":
     unittest.main()

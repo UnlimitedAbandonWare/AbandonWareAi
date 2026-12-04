@@ -165,6 +165,51 @@ class RiskTierOracleTests(unittest.TestCase):
         self.assertEqual(med["riskTier"], "MEDIUM")
         self.assertEqual(high["riskTier"], "HIGH")
 
+    def test_high_risk_writer_does_not_freeze_disjoint_medium_ticket(self):
+        cfg = dict(cv.DEFAULTS)
+        cfg["source_quiet_seconds"] = 900
+        state = cv.empty_state()
+        now = datetime.now(timezone.utc)
+        state["writers"]["w-java"] = {
+            "editBatchId": "w-java",
+            "agent": "codex",
+            "state": "EDITING",
+            "begunAtUtc": now.isoformat(),
+            "heartbeatAtUtc": now.isoformat(),
+            "changedPaths": ["main/java/com/example/App.java"],
+        }
+        state["lastSourceChangeAtUtc"] = now.isoformat()
+        state["lastSourcePaths"] = ["main/java/com/example/App.java"]
+        state["tickets"]["t-disjoint-script"] = {
+            "ticketId": "t-disjoint-script",
+            "state": "WAITING_FOR_RUNNER",
+            "scope": ["scripts/bar.py"],
+            "requestedAtUtc": now.isoformat(),
+        }
+        state["tickets"]["t-compile"] = {
+            "ticketId": "t-compile",
+            "state": "WAITING_FOR_RUNNER",
+            "scope": ["scripts/bar.py"],
+            "compileReuse": True,
+            "requestedAtUtc": now.isoformat(),
+        }
+        state["runners"]["r1"] = {
+            "runnerId": "r1",
+            "pid": __import__("os").getpid(),
+            "heartbeatAtUtc": now.isoformat(),
+        }
+        cv.refresh_ticket_states(state, now, cfg)
+        self.assertEqual(state["tickets"]["t-disjoint-script"]["riskTier"], "MEDIUM")
+        self.assertEqual(state["tickets"]["t-disjoint-script"]["deferReason"], "eligible-queued")
+        self.assertEqual(state["tickets"]["t-compile"]["riskTier"], "HIGH")
+        self.assertEqual(state["tickets"]["t-compile"]["deferReason"], "writers-active")
+
+    def test_unscoped_destructive_command_is_not_low_fast_path(self):
+        res = rto.classify_cmd_risk(self.root, "Remove-Item foo.txt", [])
+        self.assertEqual(res["tier"], rto.MEDIUM)
+        self.assertFalse(res["fastPath"])
+        self.assertEqual(res["reason"], "destructive-command-unscoped")
+
 
 if __name__ == "__main__":
     unittest.main()

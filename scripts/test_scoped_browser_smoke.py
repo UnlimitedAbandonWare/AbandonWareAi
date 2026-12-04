@@ -265,6 +265,31 @@ class ScopedBrowserSmokeTests(unittest.TestCase):
             ],
         )
 
+    def test_developer_surface_routes_to_vibe_browser_session_contract(self):
+        plan = self.mod.build_plan(root=ROOT, dry_run=True, surface="debug-studio")
+        target = self.target(plan, "developer-surface:debug-studio")
+        self.assertEqual(target["url"], "http://127.0.0.1:18180/debug/studio")
+        self.assertEqual(target["verifier"], "scripts/vibe_browser_session.py")
+        self.assertTrue(target["browserEligible"])
+        self.assertIn("--surface", target["command"])
+        self.assertIn("--verify-persistence", target["command"])
+        self.assertIn("scripts/vibe_browser_session.py", target["command"])
+        self.assertEqual(plan["inputs"]["surface"], "debug-studio")
+
+        dev = self.mod.build_plan(root=ROOT, dry_run=True, surface="admin-dashboard", target_name="dev")
+        self.assertEqual(dev["targets"][0]["url"], "http://127.0.0.1:18190/admin/dashboard")
+        with self.assertRaises(ValueError):
+            self.mod.build_plan(root=ROOT, dry_run=True, surface="missing-surface")
+
+    def test_browser_mode_is_separate_from_http_probe(self):
+        args = self.mod.parse_args(["--browser", "--surface", "debug-studio"])
+        self.assertTrue(args.browser)
+        self.assertFalse(args.probe)
+        plan = self.mod.build_plan(root=ROOT, dry_run=False, surface="debug-studio", execution_mode="browser")
+        self.assertEqual(plan["mode"], "browser")
+        self.assertFalse(plan["dryRun"])
+        self.assertEqual(plan["verdict"], "PLANNED")
+
     def test_dev_url_rejects_external_credentials_and_orphan_profile(self):
         with self.assertRaises(ValueError):
             self.mod.build_plan(root=ROOT, dry_run=True, profile="dash-dev")
@@ -276,6 +301,23 @@ class ScopedBrowserSmokeTests(unittest.TestCase):
             with self.subTest(bad_url=bad_url):
                 with self.assertRaises(ValueError):
                     self.mod.build_plan(root=ROOT, dry_run=True, dev_url=bad_url)
+
+    def test_run_browser_target_fails_when_receipt_validation_fails(self):
+        import types
+        target = self.mod.surface_target("debug-studio", root=ROOT, target_name="dev")
+
+        def fake_runner(_cmd, **_kwargs):
+            payload = {
+                "verdict": "PASS",
+                "authState": "ANONYMOUS_LOOPBACK",
+                "surface": "debug-studio",
+                "receipt": {"record": {"verdict": "PASS"}, "validation": {"verdict": "FAIL"}},
+            }
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(payload) + "\n", stderr="")
+
+        res = self.mod.run_browser_target(target, runner=fake_runner)
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(res["errorKind"], "receipt-validation-failed")
 
 
 if __name__ == "__main__":

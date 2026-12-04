@@ -264,7 +264,9 @@
     const delivery = {
       NOT_REQUESTED: "근거 미요청",
       NO_RAW_RESULTS: "원시 결과 없음",
+      NOT_OBSERVED: "근거 전달 미관측",
       FILTERED_BEFORE_PROMPT: "프롬프트 전 필터링",
+      PROMPT_CONTEXT_WITHOUT_PROMOTION: "프롬프트 맥락 입력 · 인용 근거 미승격",
       PROMOTED_WITHHELD_AT_RELEASE: "승격됨 · 릴리스 보류",
       DELIVERED_TO_ANSWER: "답변 근거 전달"
     }[summary.evidenceDeliveryState];

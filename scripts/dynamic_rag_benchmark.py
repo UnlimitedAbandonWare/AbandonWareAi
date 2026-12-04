@@ -17,6 +17,7 @@ from statistics import mean
 BASELINE = (Path(__file__).resolve().parents[1] / "data/agent-handoff/devin-fleet"
             / "dynamic-rag-before-baseline-20261201.json")
 NOT_OBSERVED = "NOT_OBSERVED"
+OBSERVED_ROUTE = "observedRoute"
 DIRECT_FIELDS = {
     "searchCalls": "rag.dynamic.searchCalls",
     "dedupedCount": "rag.dynamic.dedupedCount",
@@ -103,6 +104,13 @@ def flag(value):
     return int(value) if type(value) is bool else None
 
 
+def observed_identity(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if value.lower() not in ("", "unknown", "none", "not_observed", "unavailable") else None
+
+
 def observations(row):
     # The live and history envelopes can both supply the per-answer receipt.
     fields = (row.get("turnTrace") or {}).get("fields") or {}
@@ -134,14 +142,33 @@ def observations(row):
     metrics["reuseInvalidated"] = (
         flag(observed["reuseInvalidated"]) if "reuseInvalidated" in observed else reuse_invalidated
     )
+    metrics[OBSERVED_ROUTE] = tuple(observed_identity(observed.get(field))
+                                    for field in ("observedProvider", "observedModel"))
     return metrics
 
 
-def compare(before, after):
-    paired = sorted(before.keys() & after.keys())
+def compare(before, after, *, require_observed_route_match=False):
+    paired = []
+    route_mismatch = 0
+    route_missing = 0
+    for key in sorted(before.keys() & after.keys()):
+        routes = zip(before[key].get(OBSERVED_ROUTE, (None, None)),
+                     after[key].get(OBSERVED_ROUTE, (None, None)))
+        identities = list(routes)
+        if any(left and right and left != right for left, right in identities):
+            route_mismatch += 1
+            continue
+        if any(not left or not right for left, right in identities):
+            route_missing += 1
+            if require_observed_route_match:
+                continue
+        paired.append(key)
+
     metrics = next(iter(before.values()))
     summaries = {}
     for metric in metrics:
+        if metric == OBSERVED_ROUTE:
+            continue
         pairs = [(before[key][metric], after[key][metric]) for key in paired
                  if before[key][metric] is not None and after[key][metric] is not None]
         summaries[metric] = {
@@ -156,6 +183,9 @@ def compare(before, after):
         "schema": "awx.dynamic-rag-benchmark.v1",
         "deltaDefinition": "mean(after - before) across observed pairs; flags are rates",
         "pairedScenarios": len(paired),
+        "routeMismatchScenarios": route_mismatch,
+        "routeMissingScenarios": route_missing,
+        "requireObservedRouteMatch": require_observed_route_match,
         "beforeOnlyScenarios": len(before.keys() - after.keys()),
         "afterOnlyScenarios": len(after.keys() - before.keys()),
         "metrics": summaries,
@@ -167,9 +197,12 @@ def main(argv=None):
     parser.add_argument("--before", type=Path, default=BASELINE)
     parser.add_argument("--after", type=Path, required=True)
     parser.add_argument("--output", type=Path, help="write aggregate JSON to this file")
+    parser.add_argument("--require-observed-route-match", action="store_true",
+                        help="exclude pairs lacking a matching observed provider and model in both arms")
     args = parser.parse_args(argv)
     try:
-        report = compare(read_measurements(args.before), read_measurements(args.after))
+        report = compare(read_measurements(args.before), read_measurements(args.after),
+                         require_observed_route_match=args.require_observed_route_match)
         output = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.output:
             args.output.write_text(output, encoding="utf-8")

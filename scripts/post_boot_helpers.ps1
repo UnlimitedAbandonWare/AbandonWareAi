@@ -3,6 +3,7 @@
 param(
     [switch]$Run,
     [switch]$DryRun,
+    [switch]$Headless,
     [string]$ConfigPath = '',
     [string[]]$Helper = @(),
     [string]$TaskXmlRoot = '',
@@ -85,13 +86,13 @@ function Find-ProcessesByCommandLine([string]$ProcessName, [array]$Needles) {
     $cleanNeedles = @($Needles | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($cleanNeedles.Count -eq 0) { return @() }
     if ([string]::IsNullOrWhiteSpace($ProcessName)) {
-        $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
     } else {
         $escapedName = $ProcessName.Replace("'", "''")
-        $processes = @(Get-CimInstance Win32_Process -Filter "Name='$escapedName'" -ErrorAction SilentlyContinue)
+        $processes = @(Get-CimInstance Win32_Process -Filter "Name='$escapedName'" -ErrorAction Stop)
     }
 
-    $matches = @()
+    $matchedProcesses = @()
     foreach ($process in $processes) {
         $commandLine = [string]$process.CommandLine
         if ([string]::IsNullOrWhiteSpace($commandLine)) { continue }
@@ -100,20 +101,43 @@ function Find-ProcessesByCommandLine([string]$ProcessName, [array]$Needles) {
         foreach ($needle in $cleanNeedles) {
             $comparableNeedle = ConvertTo-ComparableText ([string]$needle)
             if ($comparableNeedle.Length -eq 0) { continue }
-            if (-not $comparableCommandLine.Contains($comparableNeedle)) {
+            $pattern = '(?:^|[\\"\s])' + [regex]::Escape($comparableNeedle) + '(?=["\s]|$)'
+            if ($comparableCommandLine -notmatch $pattern) {
                 $allNeedlesPresent = $false
                 break
             }
         }
         if ($allNeedlesPresent) {
-            $matches += [pscustomobject]@{
+            $matchedProcesses += [pscustomobject]@{
                 pid = [int]$process.ProcessId
-                commandLine = $commandLine
-                executablePath = [string]$process.ExecutablePath
             }
         }
     }
-    return @($matches)
+    return @($matchedProcesses)
+}
+
+function Find-HelperProcessesFallback([string]$ProcessName, [string[]]$Needles) {
+    $processIds = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($ProcessName)) -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    if ($processIds.Count -eq 0) { return }
+    $python = Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $probe = @'
+import json, os, psutil, sys
+pids = [int(value) for value in sys.argv[1].split(',')]
+needles = [os.path.normcase(value) for value in sys.argv[2:]]
+matches = []
+for pid in pids:
+    try:
+        args = [os.path.normcase(value) for value in psutil.Process(pid).cmdline()]
+    except psutil.NoSuchProcess:
+        continue
+    if needles and all(any(arg == needle or arg.endswith('\\' + needle) for arg in args) for needle in needles):
+        matches.append(pid)
+print(json.dumps(matches))
+'@
+    $result = @($probe | & $python.Source -I -B - ($processIds -join ',') @Needles 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1) { throw 'helper-process-inspection-failed' }
+    $matchedIds = $result[0] | ConvertFrom-Json
+    foreach ($processId in $matchedIds) { [pscustomobject]@{ pid = [int]$processId } }
 }
 
 function Get-XmlNodeText([xml]$Document, [System.Xml.XmlNamespaceManager]$NamespaceManager, [string]$XPath) {
@@ -200,7 +224,10 @@ function Get-ScheduledTaskFacts([string]$TaskName, [string]$ProbeRoot) {
         return $facts
     }
 
-    $output = & schtasks.exe /query /tn $TaskName /xml 2>$null
+    try { $output = & schtasks.exe /query /tn $TaskName /xml 2>$null } catch {
+        $missing.probeError = 'schtasks-query-unavailable'
+        return $missing
+    }
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
         $missing.probeError = 'schtasks-query-exit-' + [string]$exitCode
@@ -334,21 +361,42 @@ function Get-TaskContractDefects([object]$HelperDef, [object]$Facts) {
     return $defects
 }
 
+function Invoke-LockedProcessHelper([object]$Service, [object]$HelperDef, [string]$Mode, [string]$Root, [string]$ShortcutFolder) {
+    if ($Mode -eq 'DryRun') { return Invoke-ProcessHelper $Service $HelperDef $Mode $Root $ShortcutFolder }
+    $safeId = ([string]$Service.id -replace '[^A-Za-z0-9_.-]', '_')
+    $mutex = [System.Threading.Mutex]::new($false, ('Global\PostBootHelperLaunch_' + $safeId))
+    $acquired = $false
+    try {
+        try { $acquired = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) {
+            return [ordered]@{ id = $Service.id; name = $Service.name; kind = 'pythonw-process'; action = 'reused'; reasonCode = 'ALREADY_RUNNING'; ok = $true; mutated = $false; spawned = $false; reused = $true; pid = 0; windowless = $true }
+        }
+        return Invoke-ProcessHelper $Service $HelperDef $Mode $Root $ShortcutFolder
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
 function Invoke-ProcessHelper([object]$Service, [object]$HelperDef, [string]$Mode, [string]$Root, [string]$ShortcutFolder) {
     $serviceId = [string](Get-ObjectProperty $Service 'id')
     $executable = Resolve-HelperPath ([string](Get-ObjectProperty $HelperDef 'executable')) $Root
     $scriptPath = Resolve-HelperPath ([string](Get-ObjectProperty $HelperDef 'script')) $Root
-    $workingDirectory = Resolve-HelperPath ([string](Get-ObjectProperty $HelperDef 'workingDirectory')) $Root
+    $directoryValue = [string](Get-ObjectProperty $HelperDef 'workingDirectory')
+    if ([string]::IsNullOrWhiteSpace($directoryValue)) { $directoryValue = [string](Get-ObjectProperty $Service 'workingDirectory') }
+    $workingDirectory = if ($directoryValue.Trim()) { Resolve-ConfigPath (Expand-HelperText $directoryValue $Root) $Root } else { '' }
     $processName = [string](Get-ObjectProperty $HelperDef 'processName')
     if ([string]::IsNullOrWhiteSpace($processName)) {
         $processName = [IO.Path]::GetFileName($executable)
     }
 
     $needles = @(Get-ObjectArray (Get-ObjectProperty $HelperDef 'commandLineMustInclude'))
-    if ($needles.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($scriptPath)) {
-        $needles = @([IO.Path]::GetFileName($scriptPath))
+    if ($scriptPath -and $scriptPath -notin $needles) { $needles += $scriptPath }
+    $matchingProcesses = @()
+    $inspectionFailed = $false
+    try { $matchingProcesses = @(Find-ProcessesByCommandLine $processName $needles) } catch {
+        try { $matchingProcesses = @(Find-HelperProcessesFallback $processName $needles) } catch { $inspectionFailed = $true }
     }
-    $matchingProcesses = @(Find-ProcessesByCommandLine $processName $needles)
     $alreadyRunning = ($matchingProcesses.Count -gt 0)
 
     $shortcutContract = Get-ObjectProperty $HelperDef 'startupShortcut'
@@ -357,10 +405,12 @@ function Invoke-ProcessHelper([object]$Service, [object]$HelperDef, [string]$Mod
 
     $executablePresent = Test-PlainExecutableAvailable $executable
     $scriptPresent = (-not [string]::IsNullOrWhiteSpace($scriptPath)) -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)
-    $workingDirectoryPresent = [string]::IsNullOrWhiteSpace($workingDirectory) -or (Test-Path -LiteralPath $workingDirectory -PathType Container)
+    $workingDirectoryPresent = [bool]($workingDirectory -and (Test-Path -LiteralPath $workingDirectory -PathType Container))
 
     if ($alreadyRunning) {
         $plannedAction = 'reuse-existing'
+    } elseif ($inspectionFailed) {
+        $plannedAction = 'hold-unverified-process'
     } elseif (-not $executablePresent) {
         $plannedAction = 'hold-missing-executable'
     } elseif (-not $scriptPresent) {
@@ -412,6 +462,8 @@ function Invoke-ProcessHelper([object]$Service, [object]$HelperDef, [string]$Mod
 
     if ($alreadyRunning) {
         $row['action'] = 'reused'
+        $row['reasonCode'] = 'ALREADY_RUNNING'
+        $row['ok'] = $true
         $row['reused'] = $true
         $row['pid'] = [int]$matchingProcesses[0].pid
         return $row
@@ -424,12 +476,12 @@ function Invoke-ProcessHelper([object]$Service, [object]$HelperDef, [string]$Mod
     $argumentLine = (@($argumentValues | ForEach-Object { Quote-ProcessArgument $_ }) -join ' ')
     $startParameters = @{
         FilePath = $executable
+        WorkingDirectory = $workingDirectory
         WindowStyle = 'Hidden'
         PassThru = $true
         ErrorAction = 'Stop'
     }
     if (-not [string]::IsNullOrWhiteSpace($argumentLine)) { $startParameters['ArgumentList'] = $argumentLine }
-    if (-not [string]::IsNullOrWhiteSpace($workingDirectory)) { $startParameters['WorkingDirectory'] = $workingDirectory }
     $process = Start-Process @startParameters
     if ($null -eq $process -or $process.Id -le 0) {
         throw ('helper-launch-no-process: ' + $serviceId)
@@ -560,7 +612,7 @@ try {
         $helperDef = Get-ObjectProperty $service 'helper'
         $kind = [string](Get-ObjectProperty $helperDef 'kind')
         if ($kind -eq 'pythonw-process') {
-            $rows += Invoke-ProcessHelper $service $helperDef $mode $projectRoot $StartupFolder
+            $rows += Invoke-LockedProcessHelper $service $helperDef $mode $projectRoot $StartupFolder
         } elseif ($kind -eq 'scheduled-task') {
             $rows += Invoke-TaskHelper $service $helperDef $TaskXmlRoot $StartupFolder
         }
@@ -591,8 +643,10 @@ try {
 
     Write-HelpersOutput ([ordered]@{
         status = $status
+        reasonCode = if ($status -eq 'READY_REUSED') { 'ALREADY_RUNNING' } else { '' }
         mode = $mode
         dryRun = ($mode -eq 'DryRun')
+        headless = [bool]$Headless
         configPath = $ConfigPath
         selectedHelpers = @($selectedServices | ForEach-Object { [string](Get-ObjectProperty $_ 'id') })
         helpers = @($rows)

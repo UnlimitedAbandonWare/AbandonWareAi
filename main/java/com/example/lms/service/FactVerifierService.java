@@ -5,6 +5,8 @@ package com.example.lms.service;
 import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
+import com.example.lms.guard.GuardProfile;
 import com.example.lms.service.verification.VerifierJsonReply;
 import com.example.lms.llm.TimedChatModelCaller;
 import com.example.lms.nlp.QueryIntentSignals;
@@ -14,6 +16,7 @@ import com.example.lms.util.FutureTechDetector;
 import com.example.lms.util.QueryTypeHeuristics.ScopedEntity;
 import com.example.lms.domain.enums.SourceCredibility;
 import com.example.lms.service.ner.NamedEntityExtractor;
+import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.rag.guard.EvidenceGate;
 import com.example.lms.service.rag.auth.DomainProfileLoader;
 import com.example.lms.service.rag.extract.PageContentScraper;
@@ -111,6 +114,9 @@ public class FactVerifierService {
     private static final int EVIDENCE_EXCERPT_LIMIT = 1_600;
     private static final int OFFICIAL_HEADING_LIMIT = 120;
     private static final Pattern OFFICIAL_PASSAGE_TERM = Pattern.compile("[\\p{L}\\p{M}\\p{N}]{2,}");
+    private static final Pattern EXPLICIT_CLAIM_VERIFICATION = Pattern.compile(
+            "(?iu)\\b(?:verify|validate)\\s+(?:(?:each|every|all|the|these)\\s+)?(?:claims?|facts?|statements?)\\b"
+                    + "|검증\\s*(?:해|하라|해서|하여)");
     private static final Set<String> OFFICIAL_QUESTION_WORDS = Set.of(
             "an", "and", "are", "did", "do", "does", "for", "from", "how", "in", "is", "it", "of", "on",
             "or", "the", "that", "this", "to", "was", "were", "what", "when", "where", "which", "with");
@@ -236,6 +242,19 @@ public class FactVerifierService {
         """;
 
     private static final Pattern BARE_ATTRIBUTED_MARKER = Pattern.compile("\\[(W[1-9][0-9]*)\\](?!\\s*\\()");
+    private static final Pattern MENTIONED_WEB_HOST = Pattern.compile(
+            "(?i)(?<![a-z0-9_.-])((?:[a-z0-9-]+\\.)+[a-z]{2,63})(?![a-z0-9_-]|\\.[a-z0-9-])"
+                    + "(\\.?(?:/|:[0-9]|#[^\\s]|\\?[^\\s?]))?");
+    private static final Pattern SINGLE_OFFICIAL_PAGE_EXCLUSIONS = Pattern.compile(
+            "(?iu)\\b(?:two|three|multiple|both|independent|latest|newest|current|compare|versus)\\b"
+                    + "|\\b(?:[2-9]|[1-9][0-9]+|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen)\\s+"
+                    + "(?:(?:distinct|independent|different|separate|official|authoritative|primary|reliable)\\s+)*"
+                    + "(?:pages?|sources?|documents?|references?|citations?)\\b"
+                    + "|\\b(?:another|additional|second|distinct|different|separate)\\s+(?:official\\s+)?(?:pages?|sources?|documents?)\\b"
+                    + "|공식\\s*(?:원문|출처|자료)\\s*(?:두|2)\\s*(?:곳|개|건)"
+                    + "|(?:두|세|네|다섯|여섯|일곱|여덟|아홉|열|[2-9]|[1-9][0-9]+|복수|별도|추가|서로\\s*다른)"
+                    + "\\s*(?:공식\\s*)?(?:원문|출처|자료)"
+                    + "|독립|최신|비교|복수|두\\s*(?:곳|건|출처)|엄격하게|/strict\\b");
 
     /** 하위호환: (question, context, memory, draft, model) */
     public String verify(String question, String context, String memory, String draft, String model) {
@@ -536,6 +555,20 @@ public class FactVerifierService {
         return verifyAttributedRepair(question, draft, model, sources, state, false);
     }
 
+    private static boolean permitsUncitedConceptExplanation(String question) {
+        var guard = GuardContextHolder.getOrDefault();
+        var interactionPolicy = guard.getInteractionPolicyDecision();
+        String normalizedQuestion = Objects.toString(question, "").toLowerCase(Locale.ROOT);
+        return !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && !guard.isOfficialOnly()
+                && guard.getRequestGuardProfile() != GuardProfile.STRICT
+                && !"STRICT".equalsIgnoreCase(guard.getMode()) && !"STRICT".equalsIgnoreCase(guard.getHeaderMode())
+                && !normalizedQuestion.contains("/strict") && !normalizedQuestion.contains("엄격하게")
+                && !EXPLICIT_CLAIM_VERIFICATION.matcher(normalizedQuestion).find()
+                && !interactionPolicy.defensive() && !interactionPolicy.strictEvidence()
+                && QueryIntentSignals.analyze(question).hasTimelessDefinitionCue()
+                && !SearchDecisionService.hasExplicitEvidenceSearchIntent(question);
+    }
+
     private String verifyInternal(String question, String context, String memory, String draft, String model,
                                   boolean isFollowUp, int attempt, VerificationState state) {
         if (!StringUtils.hasText(draft)) {
@@ -557,8 +590,16 @@ public class FactVerifierService {
         }
         ComparisonEvidence comparison = null;
         boolean checkDetachedSubset = false;
+        boolean checkOfficialOriginal = false;
         Map<String, ClaimVerifierService.WebPassage> entityRepairSources = Map.of();
-        if (namedEntityValidator != null && !state.currentRecommendationRepairAllowed) {
+        // An uncited explanation can reach the existing unknown outcome without a lexical comparison to no source.
+        boolean sourceIndependentDraft = !StringUtils.hasText(sourceContext) && !isFollowUp
+                && risk != RiskBand.HIGH && !state.officialCitationRequired
+                && ordinaryPassages.isEmpty() && state.promotedWebSources.isEmpty() && state.externalFactSources.isEmpty()
+                && permitsUncitedConceptExplanation(question)
+                && !UNBOUND_CORRECTION_REFERENCE.matcher(draft).find()
+                && !ADDITIONAL_ATTRIBUTED_LINK.matcher(draft).find();
+        if (namedEntityValidator != null && !state.currentRecommendationRepairAllowed && !sourceIndependentDraft) {
             state.terminalStage = "entity_validation";
             // Recognize a previously mentioned entity here. The evidence checks below still require sources.
             List<String> knownEntitiesContext = new ArrayList<>();
@@ -584,23 +625,29 @@ public class FactVerifierService {
                 }
             }
             if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && entityRepairSources.isEmpty()) {
-                log.warn("[Verify] Unsupported entities detected by validator");
-                if (attempt < MAX_HEALING_RETRIES) {
-                    List<String> missingEntities = vr.getMissingEntities();
-                    if (!missingEntities.isEmpty()) {
-                        String healed = correctiveRegenerate(question, sourceContext, draft, missingEntities,
-                                "unsupported_entity", state);
-                        if (!sameCandidate(draft, healed)) {
-                            String reverified = verifyInternal(
-                                    question, context, memory, healed, model, isFollowUp, attempt + 1, state);
-                            return StringUtils.hasText(healed)
-                                    ? retainPriorDecisionIfUnknown(reverified, "정보 없음", "rejected", state)
-                                    : reverified;
+                // A snippet can omit an entity in its admitted original. Require a complete bound verdict below.
+                checkOfficialOriginal = attempt == 0 && "ready".equals(officialRecoveryGate(state, risk))
+                        && allowsBoundOfficialRecovery(isFollowUp, risk, state)
+                        && singleBoundOfficialMarker(question, draft, state.promotedWebSources) != null;
+                if (!checkOfficialOriginal) {
+                    log.warn("[Verify] Unsupported entities detected by validator");
+                    if (attempt < MAX_HEALING_RETRIES) {
+                        List<String> missingEntities = vr.getMissingEntities();
+                        if (!missingEntities.isEmpty()) {
+                            String healed = correctiveRegenerate(question, sourceContext, draft, missingEntities,
+                                    "unsupported_entity", state);
+                            if (!sameCandidate(draft, healed)) {
+                                String reverified = verifyInternal(
+                                        question, context, memory, healed, model, isFollowUp, attempt + 1, state);
+                                return StringUtils.hasText(healed)
+                                        ? retainPriorDecisionIfUnknown(reverified, "정보 없음", "rejected", state)
+                                        : reverified;
+                            }
                         }
                     }
+                    state.reject("rejected");
+                    return "정보 없음";
                 }
-                state.reject("rejected");
-                return "정보 없음";
             }
         }
 
@@ -728,9 +775,10 @@ public class FactVerifierService {
 
         var normativeSource = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question);
         if (metaMismatch) {
-            String recovered = normativeSource == null
+            String recovered = normativeSource == null && !checkOfficialOriginal
                     ? verifyMismatchedOfficialContext(question, draft, model, isFollowUp, risk, state) : null;
             if (recovered != null) return recovered;
+            if (checkOfficialOriginal) state.releaseBlocked = true;
             state.reject("rejected");
             return "정보 없음";
         }
@@ -817,9 +865,12 @@ public class FactVerifierService {
         }
         if ((metaInsufficient || contextCanAnswer) && "ready".equals(officialRecoveryGate)) {
             state.partialReleaseBlocked = true;
+            String citedMarker = allowsBoundOfficialRecovery(isFollowUp, risk, state)
+                    ? singleBoundOfficialMarker(question, draft, state.promotedWebSources) : null;
             var freshSources = state.sourceTrustUncertain
                     ? fetchOfficialRepairSources(trustedRecoveryCandidates, question, true, false)
-                    : fetchOfficialRepairSources(state.promotedWebSources, question);
+                    : fetchOfficialRepairSources(officialRepairCandidates(state.promotedWebSources, false, citedMarker),
+                            question, false, false);
             boolean vettedOfficialPair = officialRepairCandidates(freshSources, true).size() == 2;
             if (state.sourceTrustUncertain && freshSources.size() == 2) {
                 // The exact claim check below sees only these independently hydrated official documents.
@@ -828,6 +879,32 @@ public class FactVerifierService {
             }
             String citedDraft = metaInsufficient && freshSources.size() == 2
                     ? bindRepairMarkers(normalizeRepairCitationSpacing(draft, freshSources), freshSources) : null;
+            // Judge a complete draft against its cited official document before considering the two-source repair.
+            if (citedMarker != null
+                    && !Boolean.TRUE.equals(TraceStore.get("factVerifier.attributedRepair.hydrationStoppedOnAccessFailure"))) {
+                var citedSource = freshSources.get(citedMarker);
+                if (citedSource != null && evidenceGate.hasSufficientCoverage(question, List.of(citedSource.excerpt()),
+                        List.of(), List.of(), false)) {
+                    var citedSources = Map.of(citedMarker, citedSource);
+                    String bound = bindRepairMarkers(normalizeRepairCitationSpacing(draft, citedSources), citedSources);
+                    if (hasBoundRepairCitations(citedSources, bound, 1) && ClaimVerifierService.canVerifyAttributedSubset(bound)) {
+                        String checked = verifyBoundExternalFact(question, bound, model, citedSources, state, true);
+                        if (state.attributedRepairAccepted && !state.releaseBlocked) {
+                            state.verifiedOfficialPassages = citedSources;
+                        }
+                        return checked;
+                    }
+                }
+                // If the direct draft cannot be judged, a rewritten answer still needs complete exact attribution.
+                String corrected = verifyAlternateOfficialOriginal(question, draft, model, state, freshSources, citedMarker);
+                if (corrected != null) return corrected;
+            }
+            if (checkOfficialOriginal) {
+                state.releaseBlocked = true;
+                state.reject(Boolean.TRUE.equals(TraceStore.get("factVerifier.attributedRepair.hydrationStoppedOnAccessFailure"))
+                        ? "unknown" : "insufficient");
+                return draft;
+            }
             String verified;
             if (citedDraft != null && hasBoundRepairCitations(freshSources, citedDraft, 2)) {
                 verified = verifyBoundExternalFact(question, citedDraft, model, freshSources, state, true);
@@ -847,6 +924,11 @@ public class FactVerifierService {
                 state.verifiedOfficialPassages = Map.copyOf(freshSources);
             }
             return verified;
+        }
+        if (checkOfficialOriginal) {
+            state.releaseBlocked = true;
+            state.reject(state.failSoft ? "unknown" : "rejected");
+            return "정보 없음";
         }
         if (checkDetachedSubset) {
             String supported = verifyInitialOrdinarySubset(
@@ -1250,6 +1332,20 @@ public class FactVerifierService {
             boolean partial = allowSubset && ("PARTIAL".equals(corrected.status()) || (independentComparison && complete));
             if (!partial && !complete) {
                 log.info("[AttributedCorrection] replyStatus={}", corrected.status());
+                if (officialPair && "INSUFFICIENT".equals(corrected.status())) {
+                    String citedDraft = bindRepairMarkers(normalizeRepairCitationSpacing(draft, sources), sources);
+                    if (hasBoundRepairCitations(sources, citedDraft, minimumCitedDocuments)
+                            && ClaimVerifierService.canVerifyAttributedSubset(citedDraft)) {
+                        String checked = verifyBoundExternalFact(question, citedDraft, model, sources, state, true);
+                        state.attributedRepairStop = Objects.toString(TraceStore.get("factVerifier.corrective.stopReason"),
+                                state.attributedRepairStop);
+                        if (state.attributedRepairAccepted) {
+                            state.releaseBlocked = false;
+                            return checked;
+                        }
+                        return draft;
+                    }
+                }
                 state.attributedRepairStop = "source_recheck_correction_insufficient";
                 state.reject("insufficient");
                 return draft;
@@ -1352,6 +1448,68 @@ public class FactVerifierService {
         return verified;
     }
 
+    private static boolean allowsBoundOfficialRecovery(boolean isFollowUp, RiskBand risk, VerificationState state) {
+        var guard = GuardContextHolder.getOrDefault();
+        var policy = guard.getInteractionPolicyDecision();
+        return !state.sourceTrustUncertain && !isFollowUp && !state.releaseBlocked && !state.failSoft
+                && risk != RiskBand.HIGH && !guard.isHighRiskQuery() && guard.getRequestGuardProfile() != GuardProfile.STRICT
+                && !"STRICT".equalsIgnoreCase(guard.getMode()) && !"STRICT".equalsIgnoreCase(guard.getHeaderMode())
+                && !policy.defensive() && !policy.strictEvidence();
+    }
+
+    private String verifyAlternateOfficialOriginal(String question, String draft, String model, VerificationState state,
+            Map<String, ClaimVerifierService.WebPassage> freshSources, String citedMarker) {
+        var alternate = officialRepairCandidates(freshSources, true).stream()
+                .filter(entry -> !entry.getKey().equals(citedMarker))
+                .filter(entry -> matchesRequestedOfficialHost(question, java.net.URI.create(entry.getValue().url())))
+                .filter(entry -> evidenceGate.hasSufficientCoverage(question, List.of(entry.getValue().excerpt()),
+                        List.of(), List.of(), false))
+                .findFirst();
+        if (alternate.isEmpty()) return null;
+        var source = alternate.get();
+        var passages = Map.of(source.getKey(), source.getValue());
+        String corrected = verifyAttributedRepair(question, draft, model, passages, state, true, false);
+        if (state.attributedRepairAccepted && !state.releaseBlocked) state.verifiedOfficialPassages = passages;
+        return corrected;
+    }
+
+    private static boolean matchesRequestedOfficialHost(String question, java.net.URI locator) {
+        return "https".equalsIgnoreCase(locator.getScheme()) && locator.getHost() != null
+                && MENTIONED_WEB_HOST.matcher(question).results().allMatch(mention -> mention.group(2) == null
+                        && locator.getHost().equalsIgnoreCase(mention.group(1)));
+    }
+
+    private String singleBoundOfficialMarker(String question, String draft,
+            Map<String, ClaimVerifierService.WebPassage> promoted) {
+        if (!StringUtils.hasText(question) || !StringUtils.hasText(draft)
+                || question.contains("://")
+                || com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question) != null
+                || SINGLE_OFFICIAL_PAGE_EXCLUSIONS.matcher(question).find()) {
+            return null;
+        }
+        var signals = QueryIntentSignals.analyze(question);
+        if (signals.comparisonDetected() || signals.hasNegationOrException() || signals.hasRecencyCue()
+                || signals.hasStalenessRecheckCue() || signals.hasTimeSensitiveFactCue()) return null;
+        String normalized = normalizeRepairCitationSpacing(draft, promoted);
+        var markers = Stream.concat(ATTRIBUTED_WEB_CITATION.matcher(normalized).results(),
+                BARE_ATTRIBUTED_MARKER.matcher(normalized).results()).map(match -> match.group(1)).distinct().toList();
+        if (markers.size() != 1) return null;
+        String marker = markers.get(0);
+        var source = promoted.get(marker);
+        if (source == null || !StringUtils.hasText(source.url())) return null;
+        try {
+            var uri = java.net.URI.create(source.url());
+            if (matchesRequestedOfficialHost(question, uri)
+                    && officialRepairCandidates(Map.of(marker, source), true).size() == 1
+                    && hasBoundRepairCitations(Map.of(marker, source), bindRepairMarkers(normalized, promoted), 1)) {
+                return marker;
+            }
+        } catch (IllegalArgumentException invalidUrl) {
+            return null;
+        }
+        return null;
+    }
+
     private static String officialRecoveryGate(VerificationState state, RiskBand risk) {
         if (!state.officialCitationRequired) return "official_citation_not_required";
         if (!state.officialPageFetchAllowed) return "page_fetch_not_allowed";
@@ -1374,10 +1532,17 @@ public class FactVerifierService {
 
     private List<Map.Entry<String, ClaimVerifierService.WebPassage>> officialRepairCandidates(
             Map<String, ClaimVerifierService.WebPassage> passages, boolean requireIndependentAuthority) {
+        return officialRepairCandidates(passages, requireIndependentAuthority, null);
+    }
+
+    private List<Map.Entry<String, ClaimVerifierService.WebPassage>> officialRepairCandidates(
+            Map<String, ClaimVerifierService.WebPassage> passages, boolean requireIndependentAuthority, String citedMarker) {
         if (sourcePageScraper == null || sourceDomainProfiles == null) return List.of();
         var candidates = new ArrayList<Map.Entry<String, ClaimVerifierService.WebPassage>>(3);
         var documents = new ArrayList<java.net.URI>(3);
-        for (var entry : passages.entrySet().stream().sorted(Map.Entry.comparingByKey()).toList()) {
+        var citationOrder = Comparator.comparingInt((String marker) -> marker.equals(citedMarker) ? 0 : 1)
+                .thenComparing(Comparator.naturalOrder());
+        for (var entry : passages.entrySet().stream().sorted(Map.Entry.comparingByKey(citationOrder)).toList()) {
             String url = entry.getValue().url();
             if (!sourceDomainProfiles.isAllowedByProfile(url, "official")) continue;
             // A broad official profile can also match a vendor's community subdomain.

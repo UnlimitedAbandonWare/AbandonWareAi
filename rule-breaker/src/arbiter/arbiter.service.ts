@@ -17,6 +17,13 @@ const EV_PROCEDURE = /(repro|재현|steps?\b|command\b|exit\s*code|observed)/i;
 const EV_PLACEHOLDER = /^(?:(?:unknown|none|null|undefined|n\/a|todo|tbd|[?.-]+)[\s,;:]*)+$/i;
 const hasText = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
 
+export function validNegativeOutput(value: NegativeOut | null | undefined): value is NegativeOut {
+  return Array.isArray(value?.risks) && value.risks.every((r) => r && hasText(r.id) && hasText(r.claim) &&
+    ['low', 'med', 'high', 'critical'].includes(r.severity) &&
+    (r.evidence == null || typeof r.evidence === 'string') &&
+    (r.repro == null || typeof r.repro === 'string'));
+}
+
 /** Parsed JSON is not schema validation; distinguish a valid empty critique from missing fields. */
 function invalidBranches(x: ArbiterInput): string[] {
   const invalid: string[] = [];
@@ -24,17 +31,14 @@ function invalidBranches(x: ArbiterInput): string[] {
       !x.pos.candidates.every((c) => c && hasText(c.id) && hasText(c.idea))) invalid.push('pos');
   if (!hasText(x.neu?.plan) || !Array.isArray(x.neu?.chosen) || !x.neu.chosen.length ||
       !x.neu.chosen.every(hasText)) invalid.push('neu');
-  if (!Array.isArray(x.neg?.risks) || !x.neg.risks.every((r) => r && hasText(r.id) && hasText(r.claim) &&
-      ['low', 'med', 'high', 'critical'].includes(r.severity) &&
-      (r.evidence == null || typeof r.evidence === 'string') &&
-      (r.repro == null || typeof r.repro === 'string'))) invalid.push('neg');
+  if (!validNegativeOutput(x.neg)) invalid.push('neg');
   return invalid;
 }
 
 /** ARCH-03: a veto needs substance — evidence >=16 chars carrying a file:line pointer or a
  *  repro/procedure form; a non-trivial `repro` field also qualifies. Anything weaker is discounted,
  *  not blocking (keeps the evidence-less-opposition discount while denying vacuous strings a veto). */
-function qualifyingEvidence(r: Risk): boolean {
+export function qualifyingEvidence(r: Risk): boolean {
   const ev = r.evidence == null ? '' : String(r.evidence).trim();
   const repro = r.repro == null ? '' : String(r.repro).trim();
   if (repro.length >= 8 && !EV_PLACEHOLDER.test(repro)) return true;

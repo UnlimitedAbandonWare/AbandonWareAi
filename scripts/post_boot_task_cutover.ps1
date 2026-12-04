@@ -381,17 +381,60 @@ function Invoke-InstallerSchedulerAudit {
     return $payload
 }
 
+function Get-CutoverSchedulerError([System.Management.Automation.ErrorRecord]$ErrorRecord) {
+    $code = $ErrorRecord.Exception.HResult -band 4294967295L
+    $errorId = $ErrorRecord.FullyQualifiedErrorId
+    if ($code -eq 2147943140L -or $errorId -match '\b0x800702E4\b') { return 'elevation_required' }
+    if ($ErrorRecord.CategoryInfo.Category -eq 'PermissionDenied' -or
+        $ErrorRecord.Exception -is [UnauthorizedAccessException] -or
+        $code -in @(2147942405L, 2147749891L) -or $errorId -match '\b0x(?:80070005|80041003)\b') {
+        return 'access_denied'
+    }
+    if ($errorId -match '^CmdletizationQuery_NotFound|\b0x80070002\b' -or $code -eq 2147942402L) {
+        return 'missing'
+    }
+    return 'scheduler_error'
+}
+
+function Get-CutoverTask([string]$Name) {
+    try {
+        return Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction Stop
+    } catch {
+        if ((Get-CutoverSchedulerError $_) -eq 'missing') { return $null }
+        throw
+    }
+}
+
+function Get-CutoverPermissionGuidance([string]$Status) {
+    if ($Status -eq 'elevation_required') {
+        return 'Review an elevated -DryRun, then run -Apply in the same elevated PowerShell session.'
+    }
+    return 'Run an elevated -DryRun to confirm task access before -Apply. If access is still denied, review the task permissions and any prior cutover backup manifest.'
+}
+
 function Invoke-CutoverDryRun([array]$TaskEntries, [array]$ShortcutEntries, [array]$ProtectedNames, [array]$HealthServices, [string]$ProjectRoot, [string]$Folder) {
     $health = Get-CanonicalHealthReport $HealthServices
     $taskPlans = @()
     foreach ($entry in $TaskEntries) {
         $name = [string](Get-ObjectProperty $entry 'name')
-        $task = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+        try {
+            $task = Get-CutoverTask $name
+            if ($null -ne $task) { $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop }
+        } catch {
+            $status = Get-CutoverSchedulerError $_
+            if ($status -notin @('access_denied', 'elevation_required')) { throw }
+            $taskPlans += [ordered]@{
+                name = $name
+                plannedAction = $status
+                eligible = $false
+                reason = (Get-CutoverPermissionGuidance $status)
+            }
+            continue
+        }
         if ($null -eq $task) {
             $taskPlans += [ordered]@{ name = $name; plannedAction = 'missing'; eligible = $false; reason = 'task not present' }
             continue
         }
-        $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop
         $eligibility = Get-TaskEligibility $entry $task $info $ProjectRoot
         $planned = if (-not $eligibility.eligible) { 'skip-unconfirmed' } elseif (-not $task.Settings.Enabled) { 'already-disabled' } else { 'disable' }
         $taskPlans += [ordered]@{
@@ -467,44 +510,53 @@ function Invoke-CutoverApply([array]$TaskEntries, [array]$ShortcutEntries, [arra
                 xmlBackup = ''
                 xmlSha256 = ''
             }
-            $task = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
-            if ($null -ne $task) {
-                $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop
-                $xml = Export-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
-                $xmlPath = Join-Path $context.tasksDir ($name + '.xml')
-                Write-XmlAtomic -Path $xmlPath -Xml ([string]$xml)
-                $record['xmlBackup'] = $xmlPath
-                $record['xmlSha256'] = Get-FileSha256 $xmlPath
-                $record['wasEnabled'] = [bool]$task.Settings.Enabled
-                $eligibility = Get-TaskEligibility $entry $task $info $ProjectRoot
-                $record['evidence'] = $eligibility.evidence
-                if (-not $eligibility.eligible) {
-                    $record['action'] = 'skipped-unconfirmed'
-                    $record['reason'] = $eligibility.reason
-                } elseif (-not $task.Settings.Enabled) {
-                    $record['action'] = 'already-disabled'
-                    $record['reason'] = 'task was already disabled; no scheduler mutation needed'
-                } else {
-                    try {
+            $schedulerOperation = $true
+            try {
+                $task = Get-CutoverTask $name
+                if ($null -ne $task) {
+                    $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop
+                    $xml = Export-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+                    $schedulerOperation = $false
+                    $xmlPath = Join-Path $context.tasksDir ($name + '.xml')
+                    Write-XmlAtomic -Path $xmlPath -Xml ([string]$xml)
+                    $record['xmlBackup'] = $xmlPath
+                    $record['xmlSha256'] = Get-FileSha256 $xmlPath
+                    $record['wasEnabled'] = [bool]$task.Settings.Enabled
+                    $rollbackPolicy = [string](Get-ObjectProperty $entry 'rollbackPolicy')
+                    if (-not [string]::IsNullOrWhiteSpace($rollbackPolicy)) {
+                        $record['rollbackPolicy'] = $rollbackPolicy
+                    }
+                    $eligibility = Get-TaskEligibility $entry $task $info $ProjectRoot
+                    $record['evidence'] = $eligibility.evidence
+                    if (-not $eligibility.eligible) {
+                        $record['action'] = 'skipped-unconfirmed'
+                        $record['reason'] = $eligibility.reason
+                    } elseif (-not $task.Settings.Enabled) {
+                        $record['action'] = 'already-disabled'
+                        $record['reason'] = 'task was already disabled; no scheduler mutation needed'
+                    } else {
+                        $schedulerOperation = $true
                         Disable-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop | Out-Null
-                        $readback = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
-                        if ($readback.Settings.Enabled) { throw "disable-readback-failed: $name" }
+                        $schedulerOperation = $false
                         $record['action'] = 'disabled'
                         $record['reason'] = [string](Get-ObjectProperty $entry 'reason')
-                    } catch {
-                        $errMsg = [string]$_.Exception.Message
-                        if ($errMsg -match 'Access is denied|0x80070005|UnauthorizedAccess') {
-                            $record['action'] = 'skipped-permission-denied'
-                            $record['reason'] = 'admin-owned-task-requires-elevation'
-                        } else {
-                            throw
-                        }
                     }
                 }
+            } catch {
+                if (-not $schedulerOperation) { throw }
+                $status = Get-CutoverSchedulerError $_
+                if ($status -notin @('access_denied', 'elevation_required')) { throw }
+                $record['action'] = 'skipped-permission-denied'
+                $record['schedulerStatus'] = $status
+                $record['reason'] = Get-CutoverPermissionGuidance $status
             }
             [void]$taskRecords.Add($record)
             $manifest['tasks'] = @($taskRecords)
             Save-CutoverManifest $manifest $context.manifestPath
+            if ($record['action'] -eq 'disabled') {
+                $readback = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+                if ($readback.Settings.Enabled) { throw "disable-readback-failed: $name" }
+            }
         }
 
         foreach ($entry in $ShortcutEntries) {
@@ -599,6 +651,17 @@ function Resolve-RollbackManifestPath([string]$BaseStateRoot, [string]$Requested
     throw "rollback-manifest-not-found: $BaseStateRoot"
 }
 
+function Test-CutoverRollbackExcludedTask([string]$TaskName, [object]$Row, [string]$XmlBackup) {
+    if ($TaskName -match '(?i)antigravity|^AgyAutoTrigger') { return $true }
+    if ([string](Get-ObjectProperty $Row 'rollbackPolicy') -eq 'keep-disabled') { return $true }
+    if (-not [string]::IsNullOrWhiteSpace($XmlBackup) -and (Test-Path -LiteralPath $XmlBackup -PathType Leaf)) {
+        $xmlText = Get-Content -LiteralPath $XmlBackup -Raw -Encoding Unicode -ErrorAction SilentlyContinue
+        if (-not $xmlText) { $xmlText = Get-Content -LiteralPath $XmlBackup -Raw -ErrorAction SilentlyContinue }
+        if ($xmlText -match '(?i)antigravity|AgyAutoTrigger') { return $true }
+    }
+    return $false
+}
+
 function Invoke-CutoverRollback([array]$HealthServices, [string]$Folder, [string]$BaseStateRoot, [string]$RequestedBackupRoot, [string]$RequestedManifestPath) {
     $healthBefore = Get-CanonicalHealthReport $HealthServices
     $manifestPath = Resolve-RollbackManifestPath $BaseStateRoot $RequestedBackupRoot $RequestedManifestPath
@@ -623,10 +686,22 @@ function Invoke-CutoverRollback([array]$HealthServices, [string]$Folder, [string
             continue
         }
         $xmlBackup = [string](Get-ObjectProperty $row 'xmlBackup')
+        if (Test-CutoverRollbackExcludedTask $name $row $xmlBackup) {
+            $existing = Get-CutoverTask $name
+            if ($null -ne $existing -and [bool]$existing.Settings.Enabled) {
+                Disable-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop | Out-Null
+            }
+            $taskResults += [ordered]@{
+                name = $name
+                action = 'skipped-antigravity-account-protection'
+                reason = 'Antigravity tasks are never registered or re-enabled during cutover rollback'
+            }
+            continue
+        }
         $expectedHash = [string](Get-ObjectProperty $row 'xmlSha256')
         if (-not (Test-Path -LiteralPath $xmlBackup -PathType Leaf)) { throw "rollback-task-xml-missing: $name" }
         if ($expectedHash -and (Get-FileSha256 $xmlBackup) -ne $expectedHash) { throw "rollback-task-xml-hash-mismatch: $name" }
-        $existing = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+        $existing = Get-CutoverTask $name
         if ($null -eq $existing) {
             $xmlText = Get-Content -LiteralPath $xmlBackup -Raw
             Register-ScheduledTask -TaskPath '\' -TaskName $name -Xml $xmlText -Force -ErrorAction Stop | Out-Null

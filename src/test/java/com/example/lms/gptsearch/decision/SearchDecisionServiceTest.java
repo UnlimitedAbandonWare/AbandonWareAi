@@ -93,6 +93,32 @@ class SearchDecisionServiceTest {
     }
 
     @Test
+    void routesKoreanRequestsToCiteAnExternalOriginalSource() {
+        for (String query : List.of(
+                "Python 공식 PEP 8의 Indentation 절은 단계당 공백 몇 칸을 권장합니까? peps.python.org 원문을 본문에 인용해 주세요.",
+                "재귀 함수가 뭐야? docs.example.org 원문을 본문에 인용해 줘.",
+                "관측 기준 기간을 알려 주세요. 공식 자료를 본문에서 인용하세요.")) {
+            var decision = decisions.decideForPublicChat(query, 5);
+            assertTrue(decision.shouldSearch(), query);
+            assertTrue(SearchDecisionService.hasExplicitEvidenceSearchIntent(query), query);
+            assertFalse(decisions.decide(query, SearchMode.OFF, null, 5).shouldSearch(), query);
+        }
+    }
+
+    @Test
+    void leavesQuotedProvidedAndNoSearchKoreanCitationCommandsLocal() {
+        for (String query : List.of(
+                "다음 문장을 영어로 번역해줘: peps.python.org 원문을 본문에 인용해 주세요.",
+                "이 문장이 무슨 뜻이야? \"peps.python.org 원문을 본문에 인용해 주세요.\"",
+                "제공한 원문을 본문에 인용해 주세요.",
+                "검색하지 말고 재귀를 설명해줘. peps.python.org 원문을 본문에 인용해 주세요.",
+                "peps.python.org 원문을 본문에 인용하지 말고 설명해 주세요.")) {
+            assertFalse(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
+            assertFalse(SearchDecisionService.hasExplicitEvidenceSearchIntent(query), query);
+        }
+    }
+
+    @Test
     void routesAnExplicitOfficialDocumentWithoutAnExtraSearchCommand() {
         String url = "https://science.nasa.gov/mars/moons/";
         String query = "Read " + url + " and answer in one sentence: what are the names of the two moons of Mars? "

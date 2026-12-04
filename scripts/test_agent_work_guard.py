@@ -486,6 +486,99 @@ class TraceEvidence(unittest.TestCase):
         self.assertEqual(1, result["stages"]["ps1"]["missingPair"])
 
 
+class InaccessibleRetryTracking(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "main" / "java").mkdir(parents=True)
+        self.ledger = str(self.root / "ledger.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def post_failure(self, cmd, call_id, output="HTTP 429 rate_limit"):
+        event = {"hook_event_name": "PostToolUse", "tool_name": "exec",
+                 "tool_input": {"command": cmd}, "tool_use_id": call_id,
+                 "tool_response": {"success": False, "error": output}}
+        return g.hook(self.root, event, self.ledger)
+
+    def test_auth_status_classification_avoids_documented_false_positive(self):
+        self.assertEqual(g.INACCESSIBLE_CAUSE, g.cause_from_output("HTTP 429"))
+        self.assertEqual(g.INACCESSIBLE_CAUSE, g.cause_from_output("remote: HTTP 401 Unauthorized"))
+        self.assertEqual(g.INACCESSIBLE_CAUSE, g.cause_from_output(
+            "requests.exceptions.HTTPError: 403 Client Error: Forbidden for url"))
+        self.assertEqual(g.INACCESSIBLE_CAUSE, g.cause_from_output("API Error: exceeded your rate limit"))
+        self.assertEqual("", g.cause_from_output("fixture documentation mentions HTTP 429 handling"))
+        self.assertEqual("", g.cause_from_output("AssertionError: expected PASS got FAIL"))
+        self.assertEqual("", g.cause_from_output("Permission denied: cannot open local file"))
+
+    def test_nonread_inaccessible_retry_blocks_stable_url_but_search_create_stay_free(self):
+        cmd = "python scripts/api_probe.py --url https://api.example.test/v1/items?first=1"
+        payload, code = self.post_failure(cmd, "rate-0")
+        self.assertEqual(0, code)
+        mutated = "python scripts/api_probe.py --url https://api.example.test/v1/items?second=2"
+        verdict = g.verdict_for_cmd(self.root, mutated, self.ledger, agent="devin", actor="root")
+        self.assertEqual("block", verdict["decision"], verdict)
+        self.assertEqual("inaccessible-tool-retry", verdict["reason"], verdict)
+        self.assertEqual("allow", g.verdict_for_cmd(self.root, "rg -n Foo main/java", self.ledger)["decision"])
+        self.assertEqual("allow", g.verdict_for_cmd(self.root, "New-Item -ItemType File main/java/New.java", self.ledger)["decision"])
+
+    def test_evidence_delta_hash_resets_inaccessible_streak(self):
+        cmd = "python scripts/api_probe.py --url https://api.example.test/v1/items"
+        target = g.inaccessible_target_for_cmd(self.root, cmd)
+        row = g.record(self.root, target, "fail", g.INACCESSIBLE_CAUSE, self.ledger,
+                       agent="devin", actor="root", call_id="old-0",
+                       evidence_delta_hash="delta-old-1")
+        self.assertEqual(1, row["fails"])
+        self.assertTrue(row["blocked"])
+        verdict = g.verdict_for_cmd(self.root, cmd, self.ledger, agent="devin", actor="root",
+                                    evidence_delta_hash="delta-new-2")
+        self.assertEqual("allow", verdict["decision"], verdict)
+        row = g.record(self.root, target, "fail", g.INACCESSIBLE_CAUSE, self.ledger,
+                       agent="devin", actor="root", call_id="new-0",
+                       evidence_delta_hash="delta-new-2")
+        self.assertEqual(1, row["fails"])
+        self.assertTrue(row["blocked"])
+        verdict_after = g.verdict_for_cmd(self.root, cmd, self.ledger, agent="devin", actor="root",
+                                          evidence_delta_hash="delta-new-2")
+        self.assertEqual("block", verdict_after["decision"], verdict_after)
+        redirect_cmd = cmd + " > var/api_out.txt"
+        verdict_redirect = g.verdict_for_cmd(self.root, redirect_cmd, self.ledger, agent="devin", actor="root",
+                                             evidence_delta_hash="delta-new-2")
+        self.assertEqual("block", verdict_redirect["decision"], verdict_redirect)
+        self.assertEqual("inaccessible-tool-retry", verdict_redirect["reason"], verdict_redirect)
+
+    def test_first_valid_delta_hash_can_reset_legacy_unhashed_streak_once(self):
+        cmd = "python scripts/api_probe.py --url https://api.example.test/v1/legacy"
+        target = g.inaccessible_target_for_cmd(self.root, cmd)
+        for index in range(3):
+            g.record(self.root, target, "fail", g.INACCESSIBLE_CAUSE, self.ledger,
+                     agent="devin", actor="root", call_id="legacy-%d" % index)
+        self.assertEqual("block", g.verdict_for_cmd(self.root, cmd, self.ledger,
+                                                    agent="devin", actor="root")["decision"])
+        verdict = g.verdict_for_cmd(self.root, cmd, self.ledger, agent="devin", actor="root",
+                                    evidence_delta_hash="legacy-new-delta")
+        self.assertEqual("allow", verdict["decision"], verdict)
+        second = g.verdict_for_cmd(self.root, cmd, self.ledger, agent="devin", actor="root",
+                                   evidence_delta_hash="legacy-new-delta")
+        self.assertEqual("allow", second["decision"], second)
+
+
+class FailureCatalogContract(unittest.TestCase):
+    def test_tiered_modes_and_exemptions_exist(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        doc = yaml.safe_load((root / "configs" / "agent-failure-mode-catalog.yaml").read_text(encoding="utf-8"))
+        stages = ["mild_review", "strategy_change", "reassign", "relax_verified_fix"]
+        self.assertEqual(stages, doc["penaltyModel"]["penaltyStages"])
+        self.assertIn("search", doc["penaltyModel"]["exemptions"]["freeExploration"])
+        modes = {m["id"]: m for m in doc["modes"]}
+        for mode_id in ("redundant_verified_recheck", "inaccessible_tool_retry", "unvalidated_edit_churn"):
+            self.assertIn(mode_id, modes)
+            self.assertEqual(stages, modes[mode_id]["penaltyStages"])
+            self.assertIn("exemptions", modes[mode_id]["penalty"])
+
+
 class Status(unittest.TestCase):
     def test_status_shape(self):
         row = g.hook_status(Path("."))

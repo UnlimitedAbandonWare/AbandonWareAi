@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import random
+import re
 from .common import read_json, write_json, write_text
 
 SIGNAL_SCHEMA = "awx.selfimprove-signal.v1"
@@ -46,9 +47,63 @@ def _stratum_key(ev):
     )
 
 
+_BINDING_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,127}$")
+
+
+def _binding_atom(value, field):
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str) or not _BINDING_RE.fullmatch(value.strip()):
+        raise ValueError("invalid-" + field)
+    return value.strip()
+
+
+def _binding_values(ev, names):
+    containers = [ev]
+    if isinstance(ev.get("match"), dict):
+        containers.append(ev["match"])
+    if isinstance(ev.get("metrics"), dict):
+        containers.append(ev["metrics"])
+    values = []
+    for container in containers:
+        for name in names:
+            value = container.get(name)
+            if value in (None, ""):
+                continue
+            atom = _binding_atom(value, "binding")
+            if atom not in values:
+                values.append(atom)
+    return values
+
+
+def _single_binding(values, field):
+    if len(values) > 1:
+        raise ValueError("conflicting-" + field)
+    return values[0] if values else ""
+
+
+def signal_trial_binding(ev):
+    """Return canonical (trialId, targetId) binding carried by a signal.
+
+    Bindings may be top-level, inside match, or inside metrics. Explicit
+    trialId wins; candidateId is only a fallback because active_trials rows key
+    CAS work by candidate. Empty means legacy/unbound; malformed or conflicting
+    non-empty values are hard invalid so foreign evidence cannot silently
+    contaminate a trial measurement.
+    """
+    if not isinstance(ev, dict):
+        return "", ""
+    explicit_trials = _binding_values(ev, ("trialId", "trial_id"))
+    candidate_trials = [] if explicit_trials else _binding_values(ev, ("candidateId", "candidate_id"))
+    trial = _single_binding(explicit_trials or candidate_trials, "trial-binding")
+    target = _single_binding(_binding_values(ev, ("targetId", "target_id")), "target-binding")
+    return trial, target
+
+
 def _pair_key(ev):
     match = ev.get("match") if isinstance(ev.get("match"), dict) else {}
     host, task_class = _stratum_key(ev)
+    trial_id, target_id = signal_trial_binding(ev)
     return (
         str(match.get("matchId") or ev.get("matchId") or ""),
         host,
@@ -57,6 +112,8 @@ def _pair_key(ev):
         str(match.get("policyHash") or ""),
         str(match.get("resourceState") or ""),
         str(match.get("expectedReceiptsHash") or ""),
+        trial_id,
+        target_id,
     )
 
 
@@ -190,8 +247,24 @@ def _evaluate_guards(ctrl_events, treat_events):
     return guards, breaches, c, t
 
 
-def measure_signals(events, output=None, *, trial_id="default", primary_metric="completion_rate", control_arm="control", treatment_arm="treatment", seed_hex=None, min_pairs=12, min_pairs_per_stratum=3, bootstrap_resamples=2000):
+def measure_signals(events, output=None, *, trial_id="default", primary_metric="completion_rate",
+                    control_arm="control", treatment_arm="treatment", seed_hex=None, min_pairs=12,
+                    min_pairs_per_stratum=3, bootstrap_resamples=2000, target_id=None,
+                    strict_binding=False):
+    """Measure matched control/treatment pairs without cross-trial contamination.
+
+    The coverage gate is part of the verdict, not advisory metadata: harm or
+    improvement is never declared from fewer than min_pairs matched pairs or
+    less than min_pairs_per_stratum in any observed stratum. When target_id is
+    supplied with strict_binding, only pairs explicitly bound to that target
+    (and not to a conflicting trial) are eligible; foreign trial evidence is
+    isolated rather than treated as incompatible local evidence.
+    """
+    requested_trial = _binding_atom(str(trial_id or ""), "trial-binding")
+    requested_target = _binding_atom(str(target_id or ""), "target-binding") if target_id else ""
     incompatible, by_pair = [], {}
+    foreign_events = 0
+    unbound_events = 0
     for ev in list(events or []):
         ok, reason = _is_compatible(ev)
         if not ok:
@@ -201,24 +274,61 @@ def measure_signals(events, output=None, *, trial_id="default", primary_metric="
         if arm not in (control_arm, treatment_arm):
             incompatible.append({"eventId": ev.get("eventId"), "reason": "unknown_arm"})
             continue
-        pk = _pair_key(ev)
+        try:
+            pk = _pair_key(ev)
+        except ValueError as exc:
+            incompatible.append({"eventId": ev.get("eventId"), "reason": str(exc)})
+            continue
         if not pk[0]:
             incompatible.append({"eventId": ev.get("eventId"), "reason": "missing_match_id"})
+            continue
+        ev_trial, ev_target = pk[7], pk[8]
+        if not ev_trial and not ev_target:
+            unbound_events += 1
+        selected = True
+        if strict_binding:
+            if requested_target and ev_target != requested_target:
+                selected = False
+            if (requested_trial not in ("", "default")
+                    and ev_trial != requested_trial):
+                selected = False
+        else:
+            if requested_target and ev_target and ev_target != requested_target:
+                selected = False
+            if (requested_trial not in ("", "default") and ev_trial
+                    and ev_trial != requested_trial):
+                selected = False
+        if not selected:
+            foreign_events += 1
             continue
         by_pair.setdefault(pk, {control_arm: [], treatment_arm: []})[arm].append(ev)
 
     paired_ctrl, paired_treat, unmatched, strata_counts, deltas, pair_ids = [], [], [], {}, [], []
     higher_better = primary_metric in _HIGHER_IS_BETTER or primary_metric not in _LOWER_IS_BETTER
     ctrl_vals, treat_vals = [], []
+    breach_details = []
+
+    def add_breach_detail(breach, scope, pk=None, stratum=""):
+        detail = {"breach": breach, "scope": scope}
+        if pk is not None:
+            detail.update({"matchId": pk[0], "host": pk[1], "taskClass": pk[2],
+                           "trialId": pk[7] or None, "targetId": pk[8] or None})
+        if stratum:
+            detail["stratum"] = stratum
+        if detail not in breach_details:
+            breach_details.append(detail)
+
     for pk, arms in sorted(by_pair.items()):
         c_list, t_list = arms[control_arm], arms[treatment_arm]
         if not c_list or not t_list:
-            unmatched.append({"matchId": pk[0], "hasControl": bool(c_list), "hasTreatment": bool(t_list)})
+            unmatched.append({"matchId": pk[0], "hasControl": bool(c_list), "hasTreatment": bool(t_list),
+                              "trialId": pk[7] or None, "targetId": pk[8] or None})
             continue
         c_scores = [v for e in c_list for v, ok in (_metric_value(e, primary_metric),) if ok and v is not None]
         t_scores = [v for e in t_list for v, ok in (_metric_value(e, primary_metric),) if ok and v is not None]
         if not c_scores or not t_scores:
-            unmatched.append({"matchId": pk[0], "reason": "primary_metric_unavailable"})
+            unmatched.append({"matchId": pk[0], "reason": "primary_metric_unavailable",
+                              "trialId": pk[7] or None, "targetId": pk[8] or None})
             continue
         c_mean = sum(c_scores) / len(c_scores)
         t_mean = sum(t_scores) / len(t_scores)
@@ -231,8 +341,14 @@ def measure_signals(events, output=None, *, trial_id="default", primary_metric="
         strata_counts[sk] = strata_counts.get(sk, 0) + 1
         paired_ctrl.extend(c_list)
         paired_treat.extend(t_list)
+        _, pair_breaches, _, _ = _evaluate_guards(c_list, t_list)
+        for breach in pair_breaches:
+            add_breach_detail(breach, "pair", pk=pk)
 
-    seed = seed_hex or hashlib.sha256(json.dumps({"trialId": trial_id, "primaryMetric": primary_metric, "pairIds": pair_ids}, sort_keys=True).encode("utf-8")).hexdigest()
+    seed_payload = {"trialId": trial_id, "primaryMetric": primary_metric, "pairIds": pair_ids}
+    if requested_target:
+        seed_payload["targetId"] = requested_target
+    seed = seed_hex or hashlib.sha256(json.dumps(seed_payload, sort_keys=True).encode("utf-8")).hexdigest()
     bootstrap = _paired_bootstrap_ci(deltas, seed, resamples=bootstrap_resamples)
     guards, breaches, ctrl_sum, treat_sum = _evaluate_guards(paired_ctrl, paired_treat)
     per_stratum = {}
@@ -245,28 +361,42 @@ def measure_signals(events, output=None, *, trial_id="default", primary_metric="
         for b in s_breaches:
             if b not in breaches:
                 breaches.append(b)
+            add_breach_detail(b, "stratum", stratum=sk)
+    for b in breaches:
+        add_breach_detail(b, "aggregate")
 
     coverage_ok = len(deltas) >= min_pairs and bool(strata_counts) and all(cnt >= min_pairs_per_stratum for cnt in strata_counts.values())
     threshold = 0.05 if primary_metric in _HIGHER_IS_BETTER else 0.10
     if incompatible and not deltas:
         verdict = "INCOMPATIBLE"
-    elif breaches:
-        verdict = "HARM_DETECTED"
     elif not coverage_ok:
         verdict = "INSUFFICIENT_COVERAGE"
+    elif breaches:
+        verdict = "HARM_DETECTED"
     elif bootstrap["excludesNoImprovement"] and (bootstrap["meanDelta"] or 0.0) >= threshold:
         verdict = "IMPROVED"
     else:
         verdict = "NO_IMPROVEMENT"
 
+    matched_pair_set = set(pair_ids)
+    matched_trial_ids = sorted({pk[7] for pk in by_pair if pk[7] and pk[0] in matched_pair_set})
     result = {
         "schemaVersion": "awx.selfimprove-measure-signals.v1",
         "trialId": trial_id,
+        "targetId": requested_target or None,
         "primaryMetric": primary_metric,
         "matchedPairs": len(deltas),
         "unmatchedPairs": len(unmatched),
         "incompatibleCount": len(incompatible),
         "incompatible": incompatible[:20],
+        "binding": {
+            "strict": bool(strict_binding),
+            "requestedTrialId": requested_trial or None,
+            "requestedTargetId": requested_target or None,
+            "matchedTrialIds": matched_trial_ids,
+            "foreignEvents": foreign_events,
+            "unboundEvents": unbound_events,
+        },
         "controlSummary": ctrl_sum,
         "treatmentSummary": treat_sum,
         "controlPrimaryMean": (round(sum(ctrl_vals) / len(ctrl_vals), 6) if ctrl_vals else None),
@@ -275,6 +405,7 @@ def measure_signals(events, output=None, *, trial_id="default", primary_metric="
         "perStratum": per_stratum,
         "guards": guards,
         "guardBreaches": breaches,
+        "guardBreachDetails": breach_details[:32],
         "coverageThreshold": {"minPairs": min_pairs, "minPairsPerStratum": min_pairs_per_stratum, "met": coverage_ok},
         "verdict": verdict,
         "causal_effect": "NOT_PROVEN",

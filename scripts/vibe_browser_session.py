@@ -20,6 +20,7 @@ import socket
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -28,6 +29,10 @@ PROFILE_ROOT = REPO_ROOT / "var" / "vibe-browser-profiles"
 ALLOWLIST_PATH = Path.home() / ".gemini" / "antigravity" / "browserAllowlist.txt"
 LOCK_NAME = ".vibe-profile.lock.json"
 SCHEMA = "awx.vibe-browser-session.v1"
+SURFACE_CONFIG_PATH = REPO_ROOT / "configs" / "browser-developer-surfaces.json"
+SURFACE_CONTRACT_SCHEMA = "awx.browser-developer-surfaces.v1"
+EXPLICIT_SESSION_MODES = {"persistent-profile", "storage-state", "cdp"}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 SURFACE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,48}$")
 DEVICE_NAME_RE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
@@ -254,6 +259,129 @@ def classify_url(url: str, *, allowlist_path: Path | None = None) -> dict[str, A
     }
 
 
+def load_surface_contract(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or SURFACE_CONFIG_PATH
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SessionError("INVALID_SURFACE_CONTRACT", "surface-contract-unreadable") from exc
+    if not isinstance(data, dict) or data.get("schema") != SURFACE_CONTRACT_SCHEMA:
+        raise SessionError("INVALID_SURFACE_CONTRACT", "surface-contract-schema")
+    rows = data.get("surfaces")
+    if not isinstance(rows, dict) or not rows:
+        raise SessionError("INVALID_SURFACE_CONTRACT", "surface-contract-empty")
+    validated: dict[str, Any] = {}
+    for surface_id, row in rows.items():
+        validate_surface(surface_id)
+        if not isinstance(row, dict) or not isinstance(row.get("paths"), list) or not row["paths"]:
+            raise SessionError("INVALID_SURFACE_CONTRACT", "surface-paths-missing")
+        paths = []
+        for item in row["paths"]:
+            if not isinstance(item, str) or not item.startswith("/") or any(ch.isspace() for ch in item):
+                raise SessionError("INVALID_SURFACE_CONTRACT", "surface-path-invalid")
+            paths.append(item)
+        selectors = row.get("requiredSelectors")
+        if not isinstance(selectors, list) or not all(isinstance(sel, str) and sel.startswith("#") for sel in selectors):
+            raise SessionError("INVALID_SURFACE_CONTRACT", "surface-selectors-invalid")
+        copied = dict(row)
+        copied["paths"] = paths
+        copied["requiredSelectors"] = list(selectors)
+        copied["id"] = surface_id
+        validated[surface_id] = copied
+    return {
+        "schema": data["schema"],
+        "contractVersion": data.get("contractVersion") if type(data.get("contractVersion")) is int else 1,
+        "surfaces": validated,
+        "path": path,
+    }
+
+
+def get_surface_contract(surface_id: str, *, config_path: Path | None = None) -> dict[str, Any]:
+    validate_surface(surface_id)
+    contract = load_surface_contract(config_path)
+    row = contract["surfaces"].get(surface_id)
+    if row is None:
+        raise SessionError("UNKNOWN_SURFACE", "surface-not-in-contract")
+    result = dict(row)
+    result["contractVersion"] = contract["contractVersion"]
+    return result
+
+
+def infer_surface_for_path(path: str, *, config_path: Path | None = None) -> str | None:
+    matches = []
+    for surface_id, row in load_surface_contract(config_path)["surfaces"].items():
+        if path in row["paths"]:
+            matches.append(surface_id)
+    return matches[0] if len(matches) == 1 else None
+
+
+def resolve_surface_for_url(
+    url_info: dict[str, Any],
+    surface_id: str | None,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any] | None:
+    if surface_id is None:
+        return None
+    row = get_surface_contract(surface_id, config_path=config_path)
+    if url_info["path"] not in row["paths"]:
+        raise SessionError("SURFACE_URL_MISMATCH", "surface-path-mismatch")
+    scope = row.get("scope")
+    classification = url_info["classification"]
+    if scope in ("loopback", "loopback-only") and classification != "LOOPBACK_DEV_AUTO":
+        raise SessionError("SURFACE_SCOPE_MISMATCH", "surface-requires-loopback")
+    if scope == "loopback-or-approved-public" and classification not in ("LOOPBACK_DEV_AUTO", "APPROVED_PUBLIC_SURFACE"):
+        raise SessionError("SURFACE_SCOPE_MISMATCH", "surface-scope-not-approved")
+    return row
+
+
+def validate_var_output_path(raw: str, *, suffixes: set[str], label: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise SessionError("UNSAFE_PATH", "invalid-" + label)
+    parts = raw.replace("\\", "/").split("/")
+    if parts[0] != "var" or len(parts) < 2 or ".." in parts or any(not part for part in parts):
+        raise SessionError("UNSAFE_PATH", label + "-must-stay-under-var")
+    target = (REPO_ROOT / raw).resolve()
+    var_root = (REPO_ROOT / "var").resolve()
+    try:
+        target.relative_to(var_root)
+    except ValueError as exc:
+        raise SessionError("UNSAFE_PATH", label + "-must-stay-under-var") from exc
+    if target.suffix.lower() not in suffixes:
+        raise SessionError("UNSAFE_PATH", "invalid-" + label + "-suffix")
+    _assert_no_reparse_chain(var_root, target)
+    return target
+
+
+def validate_cdp_loopback_url(cdp_url: str | None) -> str | None:
+    if not cdp_url:
+        return None
+    try:
+        scheme, host, port, path = _parse_and_validate_url(cdp_url)
+    except SessionError as exc:
+        raise SessionError("CDP_REJECTED", "cdp-url-invalid") from exc
+    netloc = urlsplit(cdp_url).netloc
+    raw_host = netloc.split("]", 1)[0][1:] if netloc.startswith("[") else netloc.split(":", 1)[0]
+    if scheme != "http" or raw_host.lower() not in LOOPBACK_HOSTS or port is None or not (1 <= port <= 65535) or path not in ("", "/"):
+        raise SessionError("CDP_REJECTED", "cdp-url-not-loopback-root")
+    return "http://" + raw_host.lower() + ":" + str(port)
+
+
+def surface_public_contract(surface: dict[str, Any] | None) -> dict[str, Any] | None:
+    if surface is None:
+        return None
+    return {
+        "id": surface["id"],
+        "contractVersion": surface.get("contractVersion", 1),
+        "paths": list(surface.get("paths") or []),
+        "requiredSelectors": list(surface.get("requiredSelectors") or []),
+        "ready": dict(surface.get("ready") or {}),
+        "forbiddenFinalPath": surface.get("forbiddenFinalPath"),
+        "receiptCheck": surface.get("receiptCheck"),
+        "auth": dict(surface.get("auth") or {}),
+    }
+
+
 def storage_state_metadata(profile_dir: Path) -> dict[str, Any]:
     state_file = profile_dir / "storageState.json"
     try:
@@ -374,6 +502,10 @@ def evaluate_auth_state(
     permission_required: bool = False,
     action: str = "",
     profile_locked: bool = False,
+    session_mode: str = "anonymous",
+    loopback: bool = False,
+    auth_required: bool = False,
+    session_evidence_present: bool = False,
 ) -> str:
     if profile_locked:
         return "PROFILE_LOCKED"
@@ -383,12 +515,17 @@ def evaluate_auth_state(
         return "PERMISSION_REQUIRED"
     if status_code in (401, 403):
         return "REAUTH_REQUIRED"
+    if status_code == 429:
+        return "AUTH_HOLD"
     if final_url:
         path = urlsplit(final_url).path if "://" in final_url or final_url.startswith("/") else "/" + final_url
         if LOGIN_PATH_RE.match(path or "/"):
             return "REAUTH_REQUIRED"
     if status_code == 200:
-        return "REUSE_VALID"
+        if session_mode in EXPLICIT_SESSION_MODES and session_evidence_present:
+            return "REUSE_VALID"
+        if loopback and not auth_required:
+            return "ANONYMOUS_LOOPBACK"
     return "SESSION_UNVERIFIED"
 
 
@@ -502,18 +639,29 @@ async function main() {
     console.log(JSON.stringify({ status: 'PLAYWRIGHT_UNAVAILABLE' }));
     process.exit(2);
   }
-  let ctx;
-  const channels = cfg.channel ? [cfg.channel, cfg.channel === 'chrome' ? 'msedge' : 'chrome'] : ['chrome', 'msedge'];
+  let ctx = null;
+  let browser = null;
   let usedChannel = null;
   let lastErr = null;
-  for (const ch of channels) {
+  const headless = cfg.headful ? false : true;
+  if (cfg.cdpUrl) {
     try {
-      ctx = await chromium.launchPersistentContext(cfg.profileDir, {
-        channel: ch, headless: true, args: ['--disable-gpu'], serviceWorkers: 'block', timeout: 20000
-      });
-      usedChannel = ch;
-      break;
+      browser = await chromium.connectOverCDP(cfg.cdpUrl);
+      const contexts = typeof browser.contexts === 'function' ? browser.contexts() : [];
+      ctx = contexts[0] || await browser.newContext({ serviceWorkers: 'block' });
+      usedChannel = 'chrome';
     } catch (e) { lastErr = e; }
+  } else {
+    const channels = cfg.channel ? [cfg.channel, cfg.channel === 'chrome' ? 'msedge' : 'chrome'] : ['chrome', 'msedge'];
+    for (const ch of channels) {
+      try {
+        ctx = await chromium.launchPersistentContext(cfg.profileDir, {
+          channel: ch, headless, args: ['--disable-gpu'], serviceWorkers: 'block', timeout: 20000
+        });
+        usedChannel = ch;
+        break;
+      } catch (e) { lastErr = e; }
+    }
   }
   if (!ctx) {
     console.log(JSON.stringify({ status: 'BROWSER_LAUNCH_FAILED', reason: String(lastErr && lastErr.name || 'launch_failed') }));
@@ -528,9 +676,102 @@ async function main() {
     const resp = await page.goto(cfg.url, { waitUntil: 'domcontentloaded', timeout: 25000 });
     const httpStatus = resp ? resp.status() : null;
     const finalParsed = new URL(page.url());
+    const contract = cfg.contract || null;
+    const selectorResults = {};
+    if (contract && Array.isArray(contract.requiredSelectors)) {
+      for (const selector of contract.requiredSelectors) {
+        let attached = false;
+        let visible = false;
+        try {
+          const found = await page.waitForSelector(selector, { state: 'attached', timeout: 5000 }).catch(() => null);
+          attached = Boolean(found);
+          if (attached) {
+            visible = await page.evaluate(sel => {
+              const el = document.querySelector(sel);
+              return Boolean(el && (el.offsetParent || el.getClientRects().length));
+            }, selector).catch(() => false);
+          }
+        } catch {}
+        selectorResults[selector] = { attached, visible };
+      }
+    }
+    let ready = null;
+    if (contract && contract.ready && contract.ready.selector) {
+      const spec = contract.ready;
+      const timeout = Number.isFinite(spec.timeoutMs) ? Math.max(1000, Math.min(30000, spec.timeoutMs)) : 10000;
+      let met = false;
+      let actualText = null;
+      try {
+        if (typeof spec.text === 'string') {
+          met = await page.waitForFunction(({ selector, text, exact }) => {
+            const el = document.querySelector(selector);
+            if (!el) return false;
+            const value = (el.textContent || '').trim();
+            return exact === false ? value.includes(text) : value === text;
+          }, { selector: spec.selector, text: spec.text, exact: spec.exact !== false }, { timeout }).then(() => true, () => false);
+        } else {
+          const state = spec.state === 'attached' ? 'attached' : 'visible';
+          met = await page.waitForSelector(spec.selector, { state, timeout }).then(() => true, () => false);
+        }
+        actualText = await page.evaluate(sel => {
+          const el = document.querySelector(sel);
+          return el ? (el.textContent || '').trim().slice(0, 80) : null;
+        }, spec.selector).catch(() => null);
+      } catch {}
+      ready = { selector: spec.selector, expectedText: typeof spec.text === 'string' ? spec.text : null,
+        actualText, met };
+    }
     const bodyText = await page.evaluate(() => (document.body && document.body.innerText || '').trim());
     const domVisible = bodyText.length > 0;
     const expectedTextFound = cfg.expectText ? bodyText.includes(cfg.expectText) : null;
+    let sessionCookieCount = null;
+    let authCookieCount = null;
+    let serverOperatorObserved = false;
+    try {
+      if (typeof ctx.cookies === 'function') {
+        const cookieList = await ctx.cookies(cfg.url);
+        sessionCookieCount = cookieList.length;
+        authCookieCount = cookieList.filter(c => c && /^(?:JSESSIONID|SESSION|__Host-session|operator_session|admin_session|remember-me)$/i.test(String(c.name || ''))).length;
+      }
+    } catch {}
+    try {
+      let domAuth = false;
+      if (typeof page.evaluate === 'function') {
+        domAuth = await page.evaluate(() => Boolean(
+          document.body?.dataset?.operatorAuthenticated === 'true'
+          || document.querySelector('meta[name="operator-authenticated"]')?.getAttribute('content') === 'true'
+        ));
+      }
+      if (domAuth) {
+        serverOperatorObserved = true;
+      } else if (ctx && ctx.request && typeof ctx.request.get === 'function') {
+        const baseOrigin = new URL(cfg.url).origin;
+        for (const p of ['/api/auth/session', '/api/diagnostics/display']) {
+          try {
+            const r = await ctx.request.get(baseOrigin + p, {
+              headers: { 'cache-control': 'no-cache' }, maxRedirects: 0, failOnStatusCode: false, timeout: 5000
+            });
+            const st = r.status();
+            if (st === 401 || st === 403 || st === 429 || (st >= 300 && st < 400)) break;
+            if (st !== 200) continue;
+            const txt = ((await r.body()) || Buffer.alloc(0)).toString('utf8').trim();
+            const j = txt ? JSON.parse(txt) : null;
+            if (j && (j.authenticated === true || j.operatorAuthenticated === true || j.admin === true
+                || (typeof j.principal === 'string' && j.principal.trim())
+                || (typeof j.username === 'string' && j.username.trim()))) {
+              serverOperatorObserved = true;
+            }
+            break;
+          } catch {}
+        }
+      }
+    } catch {}
+    let localStorageCount = null;
+    let sessionStorageCount = null;
+    try {
+      localStorageCount = await page.evaluate(() => window.localStorage.length);
+      sessionStorageCount = await page.evaluate(() => window.sessionStorage.length);
+    } catch {}
     let screenshotSha256 = null;
     if (cfg.screenshotPath) {
       fs.mkdirSync(path.dirname(cfg.screenshotPath), { recursive: true });
@@ -540,6 +781,7 @@ async function main() {
     console.log(JSON.stringify({
       status: 'OK',
       channel: usedChannel,
+      sessionMode: cfg.cdpUrl ? 'cdp' : 'persistent-profile',
       httpStatus,
       finalOrigin: finalParsed.origin,
       finalPath: finalParsed.pathname,
@@ -548,9 +790,14 @@ async function main() {
       consoleErrors,
       pageErrors,
       screenshotSha256,
+      selectorResults,
+      ready,
+      forbiddenFinalPathMatched: contract && contract.forbiddenFinalPath ? finalParsed.pathname === contract.forbiddenFinalPath : false,
+      sessionEvidence: { cookieCount: sessionCookieCount, authCookieCount, serverOperatorObserved, localStorageCount, sessionStorageCount },
     }));
   } finally {
-    await ctx.close();
+    if (browser) await browser.close().catch(() => {});
+    else if (ctx) await ctx.close().catch(() => {});
   }
 }
 main().catch(err => {
@@ -569,6 +816,9 @@ def run_browser(
     expect_text: str | None = None,
     screenshot_path: Path | None = None,
     timeout_sec: int = 45,
+    cdp_url: str | None = None,
+    surface: dict[str, Any] | None = None,
+    headful: bool = False,
 ) -> dict[str, Any]:
     node = shutil.which("node")
     if not node:
@@ -580,6 +830,9 @@ def run_browser(
         "repoRoot": str(repo_root),
         "expectText": expect_text,
         "screenshotPath": str(screenshot_path) if screenshot_path else None,
+        "cdpUrl": cdp_url,
+        "contract": surface_public_contract(surface),
+        "headful": bool(headful),
     }
     try:
         proc = subprocess.run(
@@ -604,6 +857,163 @@ def run_browser(
         return {"status": "BROWSER_ERROR"}
 
 
+def classify_observed_auth(
+    *,
+    status_code: int | None,
+    final_url: str = "",
+    origin_matched: bool = True,
+    expected_path: str | None = None,
+    session_mode: str = "anonymous",
+    surface: dict[str, Any] | None = None,
+    loopback: bool = False,
+    proto_open_observe: bool = False,
+    session_evidence_present: bool = False,
+) -> str:
+    if not origin_matched:
+        return "PERMISSION_REQUIRED"
+    final_path = urlsplit(final_url).path if "://" in final_url else (final_url or "/")
+    if status_code in (401, 403) or LOGIN_PATH_RE.match(final_path or "/"):
+        return "REAUTH_REQUIRED"
+    if status_code == 429:
+        return "AUTH_HOLD"
+    if status_code != 200:
+        return "SESSION_UNVERIFIED"
+    if expected_path and final_path != expected_path:
+        return "SESSION_UNVERIFIED"
+    # VIBE_OPEN observation must stay preserved even when local storage or cookies exist.
+    if proto_open_observe and loopback:
+        return "PROTO_OPEN_OBSERVE"
+    if session_mode in EXPLICIT_SESSION_MODES and session_evidence_present:
+        return "REUSE_VALID"
+    auth_required = bool((surface or {}).get("auth", {}).get("required"))
+    if loopback and not auth_required:
+        return "ANONYMOUS_LOOPBACK"
+    return "SESSION_UNVERIFIED"
+
+
+def session_evidence_present(browser_result: dict[str, Any]) -> bool:
+    """Require both real auth/session cookies AND server-observed operator identity."""
+    evidence = browser_result.get("sessionEvidence") or {}
+    if evidence.get("serverOperatorObserved") is not True:
+        return False
+    auth_cookies = evidence.get("authCookieCount")
+    if type(auth_cookies) is int:
+        return auth_cookies > 0
+    for key in ("sessionCookieCount", "cookieCount"):
+        value = evidence.get(key)
+        if type(value) is int and value > 0:
+            return True
+    return False
+
+
+def evaluate_surface_contract(surface: dict[str, Any] | None, browser_result: dict[str, Any]) -> dict[str, Any]:
+    if surface is None:
+        return {"pass": True, "surface": None, "selectors": {}, "ready": None,
+                "pathMatched": None, "forbiddenFinalPathMatched": False, "missingSelectors": []}
+    raw_selectors = browser_result.get("selectorResults") or {}
+    selectors: dict[str, bool] = {}
+    missing: list[str] = []
+    for selector in surface.get("requiredSelectors") or []:
+        row = raw_selectors.get(selector)
+        if isinstance(row, dict):
+            ok = bool(row.get("visible", row.get("attached")))
+        else:
+            ok = bool(row)
+        selectors[selector] = ok
+        if not ok:
+            missing.append(selector)
+    ready_spec = surface.get("ready") or {}
+    ready_observed = browser_result.get("ready") or {}
+    ready_met = True if not ready_spec.get("selector") else bool(ready_observed.get("met"))
+    path_matched = browser_result.get("finalPath") in (surface.get("paths") or [])
+    forbidden_hit = bool(browser_result.get("forbiddenFinalPathMatched")) or (
+        bool(surface.get("forbiddenFinalPath")) and browser_result.get("finalPath") == surface.get("forbiddenFinalPath")
+    )
+    passed = bool(path_matched and not missing and ready_met and not forbidden_hit)
+    return {
+        "pass": passed,
+        "surface": surface.get("id"),
+        "contractVersion": surface.get("contractVersion", 1),
+        "selectors": selectors,
+        "missingSelectors": missing,
+        "ready": ready_observed,
+        "pathMatched": path_matched,
+        "forbiddenFinalPathMatched": forbidden_hit,
+        "receiptCheck": surface.get("receiptCheck"),
+    }
+
+
+def _write_session_report(report: dict[str, Any], out_path: str) -> str:
+    target = validate_var_output_path(out_path, suffixes={".json"}, label="out")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target.relative_to(REPO_ROOT).as_posix()
+
+
+def _receipt_module():
+    try:
+        import browser_verify_receipt as module  # type: ignore
+        return module
+    except ImportError:
+        from scripts import browser_verify_receipt as module  # type: ignore
+        return module
+
+
+def _validate_receipt_run_id(run_id: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id or ""):
+        raise SessionError("INVALID_ARGS", "invalid-receipt-run-id")
+    return run_id
+
+
+def _record_verification_receipt(
+    *,
+    root: Path,
+    run_id: str,
+    report: dict[str, Any],
+    artifact_path: str,
+    surface: dict[str, Any] | None,
+    session_mode: str,
+    verify_persistence: bool,
+) -> dict[str, Any]:
+    bvr = _receipt_module()
+    channel = report.get("channel")
+    args = SimpleNamespace(
+        run_id=run_id,
+        url=report["url"],
+        client="playwright-cdp" if session_mode == "cdp" else "vibe-browser-session",
+        auth_mode=report.get("authState") if report.get("authState") in bvr.AUTH_MODES else "SESSION_UNVERIFIED",
+        check=[(surface or {}).get("receiptCheck") or "browser-session-observed"],
+        http_status=report.get("httpStatus") if type(report.get("httpStatus")) is int else 0,
+        console_errors=report.get("consoleErrors") if type(report.get("consoleErrors")) is int else -1,
+        page_errors=report.get("pageErrors") if type(report.get("pageErrors")) is int else -1,
+        screenshot=report.get("screenshot", {}).get("path") if isinstance(report.get("screenshot"), dict) else None,
+        artifact=artifact_path,
+        surface=(surface or {}).get("id"),
+        contract_version=(surface or {}).get("contractVersion"),
+        session_mode=session_mode,
+        channel=channel,
+        profile_reused=bool(report.get("profileReused")),
+        final_path=report.get("finalPath"),
+        origin_matched=bool(report.get("originMatched")),
+        restart_persistence_verified=bool(report.get("restartPersistenceVerified")),
+    )
+    try:
+        record_result = bvr.record(root, args)
+    except ValueError as exc:
+        return {"record": {"verdict": "FAIL", "reasons": [str(exc)]},
+                "validation": {"verdict": "FAIL", "reasons": ["receipt-record-failed"]}}
+    validation = bvr.validate(
+        root,
+        run_id,
+        report["url"],
+        expected_surface=(surface or {}).get("id"),
+        max_age_sec=60,
+        require_restart_persistence=verify_persistence,
+        allow_channels=["msedge"] if channel == "msedge" else [],
+    )
+    return {"record": record_result, "validation": validation}
+
+
 def verify_session(
     url: str,
     *,
@@ -612,46 +1022,184 @@ def verify_session(
     channel: str = "chrome",
     owner: str = "verify-session",
     out_path: str | None = None,
+    surface: str | None = None,
+    cdp_url: str | None = None,
+    screenshot: str | None = None,
+    receipt_run_id: str | None = None,
+    verify_persistence: bool = False,
+    proto_open_observe: bool = False,
+    headful: bool = False,
 ) -> dict[str, Any]:
     url_info = classify_url(url)
     if url_info["classification"] == "EXTERNAL_APPROVAL_REQUIRED":
         return {
             "schema": SCHEMA,
             "status": "PERMISSION_REQUIRED",
+            "verdict": "FAIL",
             "authState": "PERMISSION_REQUIRED",
             "urlPolicy": url_info,
             "non_admin": not is_admin(),
         }
-    acq = acquire_profile(profile, owner=owner, purpose="verify-session")
-    if acq["status"] != "ACQUIRED":
-        return {
-            "schema": SCHEMA,
-            "status": "PROFILE_LOCKED",
-            "authState": "PROFILE_LOCKED",
-            "profile": profile,
-            "non_admin": not is_admin(),
-        }
+    surface_row = resolve_surface_for_url(url_info, surface)
+    cdp_clean = validate_cdp_loopback_url(cdp_url)
+    if receipt_run_id is not None:
+        _validate_receipt_run_id(receipt_run_id)
+    screenshot_path: Path | None = None
+    screenshot_rel: str | None = None
+    if screenshot:
+        if screenshot in ("auto", "1", "true"):
+            stem = surface or profile or "browser"
+            screenshot = f"var/browser-verify/{stem}-screenshot.png"
+        screenshot_path = validate_var_output_path(screenshot, suffixes=IMAGE_SUFFIXES, label="screenshot")
+        screenshot_rel = screenshot_path.relative_to(REPO_ROOT).as_posix()
+
+    session_mode = "cdp" if cdp_clean else "persistent-profile"
+    acquired = False
+    if not cdp_clean:
+        acq = acquire_profile(profile, owner=owner, purpose="verify-session")
+        if acq["status"] != "ACQUIRED":
+            return {
+                "schema": SCHEMA,
+                "status": "PROFILE_LOCKED",
+                "verdict": "FAIL",
+                "authState": "PROFILE_LOCKED",
+                "profile": profile,
+                "non_admin": not is_admin(),
+            }
+        acquired = True
     pdir = profile_path(profile, create=False)
+    runs: list[dict[str, Any]] = []
     try:
-        res = run_browser(pdir, url, channel=channel, repo_root=REPO_ROOT, expect_text=expect_text)
+        first = run_browser(
+            pdir,
+            url,
+            channel=channel,
+            repo_root=REPO_ROOT,
+            expect_text=expect_text,
+            screenshot_path=screenshot_path,
+            cdp_url=cdp_clean,
+            surface=surface_row,
+            headful=headful,
+        )
+        runs.append(first)
+        first_terminal = (
+            first.get("status") != "OK"
+            or first.get("httpStatus") in (401, 403, 429)
+            or bool(first.get("finalOrigin") and first.get("finalOrigin") != url_info["origin"])
+            or bool(LOGIN_PATH_RE.match(urlsplit(first.get("finalPath") or "").path or "/"))
+        )
+        if verify_persistence and not cdp_clean and not first_terminal:
+            second = run_browser(
+                pdir,
+                url,
+                channel=channel,
+                repo_root=REPO_ROOT,
+                expect_text=expect_text,
+                screenshot_path=screenshot_path,
+                cdp_url=None,
+                surface=surface_row,
+                headful=headful,
+            )
+            runs.append(second)
     finally:
-        release_profile(profile, owner=owner)
+        if acquired:
+            release_profile(profile, owner=owner)
+
+    res = next(
+        (
+            r for r in runs
+            if r.get("status") != "OK"
+            or r.get("httpStatus") in (401, 403, 429)
+            or bool(r.get("finalOrigin") and r.get("finalOrigin") != url_info["origin"])
+            or bool(LOGIN_PATH_RE.match(urlsplit(r.get("finalPath") or "").path or "/"))
+        ),
+        runs[-1] if runs else {"status": "BROWSER_ERROR"},
+    )
     final_origin = res.get("finalOrigin")
     cross_origin = bool(final_origin and final_origin != url_info["origin"])
-    auth_state = (
-        "PERMISSION_REQUIRED" if cross_origin
-        else evaluate_auth_state(
-            status_code=res.get("httpStatus"),
-            final_url=res.get("finalPath") or "",
-        )
+    expected_path = (surface_row.get("paths") or [url_info["path"]])[0] if surface_row else url_info["path"]
+    auth_state = classify_observed_auth(
+        status_code=res.get("httpStatus"),
+        final_url=res.get("finalPath") or "",
+        origin_matched=not cross_origin,
+        expected_path=expected_path,
+        session_mode=session_mode if res.get("status") == "OK" else "anonymous",
+        surface=surface_row,
+        loopback=url_info["classification"] == "LOOPBACK_DEV_AUTO",
+        proto_open_observe=proto_open_observe,
+        session_evidence_present=session_evidence_present(res),
     ) if res.get("status") == "OK" else "SESSION_UNVERIFIED"
+    contract = evaluate_surface_contract(surface_row, res)
+
+    def run_auth_state(row: dict[str, Any]) -> str:
+        row_cross = bool(row.get("finalOrigin") and row.get("finalOrigin") != url_info["origin"])
+        return classify_observed_auth(
+            status_code=row.get("httpStatus"),
+            final_url=row.get("finalPath") or "",
+            origin_matched=not row_cross,
+            expected_path=expected_path,
+            session_mode=session_mode if row.get("status") == "OK" else "anonymous",
+            surface=surface_row,
+            loopback=url_info["classification"] == "LOOPBACK_DEV_AUTO",
+            proto_open_observe=proto_open_observe,
+            session_evidence_present=session_evidence_present(row),
+        ) if row.get("status") == "OK" else "SESSION_UNVERIFIED"
+
+    persistence = {"requested": bool(verify_persistence), "verified": False}
+    if verify_persistence:
+        if cdp_clean:
+            persistence["reason"] = "cdp-restart-not-independent"
+        elif len(runs) >= 2:
+            second = runs[-1]
+            persistence.update({
+                "verified": run_auth_state(second) == "REUSE_VALID" and second.get("httpStatus") == 200,
+                "runs": len(runs),
+                "secondRunAuthState": run_auth_state(second),
+            })
+        else:
+            persistence["reason"] = "second-run-not-executed"
+
+    auth_required = bool((surface_row or {}).get("auth", {}).get("required"))
+    acceptable_auth = (
+        auth_state == "REUSE_VALID"
+        or auth_state == "PROTO_OPEN_OBSERVE"
+        or (not auth_required and auth_state == "ANONYMOUS_LOOPBACK")
+    )
+    failure_reasons: list[str] = []
+    if res.get("status") != "OK":
+        failure_reasons.append("browser-not-ok")
+    if res.get("httpStatus") != 200:
+        failure_reasons.append("http-status-not-200")
+    if cross_origin:
+        failure_reasons.append("origin-mismatch")
+    if not res.get("domVisible"):
+        failure_reasons.append("dom-not-visible")
+    if res.get("expectedTextFound") is False:
+        failure_reasons.append("expected-text-missing")
+    if res.get("consoleErrors") != 0 or res.get("pageErrors") != 0:
+        failure_reasons.append("browser-errors-present")
+    if not contract.get("pass"):
+        failure_reasons.append("surface-contract-not-met")
+    if not acceptable_auth:
+        failure_reasons.append("auth-state-insufficient:" + auth_state)
+    if verify_persistence and not persistence.get("verified"):
+        failure_reasons.append("restart-persistence-unverified")
+
+    screenshot_meta = None
+    if screenshot_rel:
+        screenshot_meta = {"path": screenshot_rel, "sha256": res.get("screenshotSha256")}
     report = {
         "schema": SCHEMA,
         "checkedUtc": _utc_now(),
         "status": res.get("status", "BROWSER_ERROR"),
+        "verdict": "PASS" if not failure_reasons else "FAIL",
+        "failureReasons": failure_reasons,
         "profile": profile,
         "url": url_info["origin"] + url_info["path"],
         "urlClassification": url_info["classification"],
+        "surface": surface_row.get("id") if surface_row else None,
+        "contractVersion": surface_row.get("contractVersion") if surface_row else None,
+        "contractChecks": contract,
         "originMatched": not cross_origin if final_origin else None,
         "authState": auth_state,
         "httpStatus": res.get("httpStatus"),
@@ -661,17 +1209,121 @@ def verify_session(
         "consoleErrors": res.get("consoleErrors"),
         "pageErrors": res.get("pageErrors"),
         "channel": res.get("channel"),
+        "sessionMode": session_mode,
+        "profileReused": session_mode in EXPLICIT_SESSION_MODES and auth_state == "REUSE_VALID",
+        "restartPersistenceVerified": bool(persistence.get("verified")),
+        "persistence": persistence,
+        "browserRuns": [
+            {
+                "status": row.get("status"),
+                "httpStatus": row.get("httpStatus"),
+                "finalPath": row.get("finalPath"),
+                "authState": run_auth_state(row),
+                "consoleErrors": row.get("consoleErrors"),
+                "pageErrors": row.get("pageErrors"),
+            }
+            for row in runs
+        ],
+        "screenshot": screenshot_meta,
+        "screenshotSha256": res.get("screenshotSha256"),
+        "sessionEvidence": res.get("sessionEvidence"),
         "non_admin": not is_admin(),
         "storageState": storage_state_metadata(pdir),
     }
-    if out_path:
-        target = (REPO_ROOT / out_path).resolve()
-        var_root = (REPO_ROOT / "var").resolve()
-        if not target.is_relative_to(var_root) or target.suffix.lower() != ".json":
-            raise SessionError("UNSAFE_PATH", "out-must-be-under-var-json")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    artifact_rel = None
+    if out_path or receipt_run_id:
+        if out_path is None:
+            out_path = f"var/browser-verify-receipts/artifacts/{receipt_run_id}.json"
+        artifact_rel = _write_session_report(report, out_path)
+        report["artifact"] = {"path": artifact_rel}
+    if receipt_run_id:
+        report["receipt"] = _record_verification_receipt(
+            root=REPO_ROOT,
+            run_id=receipt_run_id,
+            report=report,
+            artifact_path=artifact_rel,
+            surface=surface_row,
+            session_mode=session_mode,
+            verify_persistence=verify_persistence,
+        )
+        rec_ok = (report["receipt"].get("record") or {}).get("verdict") in ("RECORDED", "PASS")
+        val_ok = (report["receipt"].get("validation") or {}).get("verdict") == "PASS"
+        if not (rec_ok and val_ok):
+            if "receipt-validation-failed" not in report["failureReasons"]:
+                report["failureReasons"].append("receipt-validation-failed")
+            report["verdict"] = "FAIL"
     return report
+
+
+_NODE_ENROLL_SCRIPT = r"""
+const path = require('node:path');
+const { createRequire } = require('node:module');
+async function main() {
+  const cfg = JSON.parse(process.argv[1]);
+  const req = createRequire(cfg.repoRoot + path.sep + 'package.json');
+  let chromium;
+  for (const mod of ['playwright', 'playwright-core', path.join(cfg.repoRoot, 'var', 'input-verify', 'node_modules', 'playwright-core')]) {
+    try { ({ chromium } = req(mod)); break; } catch {}
+  }
+  if (!chromium) { console.log(JSON.stringify({ status: 'PLAYWRIGHT_UNAVAILABLE' })); process.exit(2); }
+  const ctx = await chromium.launchPersistentContext(cfg.profileDir, {
+    channel: cfg.channel, headless: false, args: ['--disable-gpu'], timeout: 20000
+  });
+  const page = ctx.pages()[0] || await ctx.newPage();
+  await page.goto(cfg.url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
+  console.log(JSON.stringify({ status: 'ENROLLMENT_BROWSER_OPEN', note: 'complete the official sign-in in the opened browser; close it when done' }));
+  await new Promise(resolve => {
+    const timer = setTimeout(resolve, cfg.timeoutMs);
+    ctx.on('close', () => { clearTimeout(timer); resolve(); });
+  });
+  await ctx.close().catch(() => {});
+}
+main().catch(err => { console.log(JSON.stringify({ status: 'BROWSER_ERROR', errorClass: err && err.name || 'Error' })); process.exit(1); });
+"""
+
+
+def enroll_profile(
+    url: str,
+    *,
+    profile: str,
+    channel: str = "chrome",
+    owner: str = "enroll-profile",
+    timeout_sec: int = 600,
+) -> dict[str, Any]:
+    url_info = classify_url(url)
+    if url_info["classification"] == "EXTERNAL_APPROVAL_REQUIRED":
+        raise SessionError("URL_REJECTED", "enrollment-url-not-approved")
+    acq = acquire_profile(profile, owner=owner, purpose="manual-enrollment")
+    if acq["status"] != "ACQUIRED":
+        return {"status": "PROFILE_LOCKED", "profile": profile}
+    node = shutil.which("node")
+    if not node:
+        release_profile(profile, owner=owner)
+        return {"status": "NODE_UNAVAILABLE"}
+    pdir = profile_path(profile, create=False)
+    try:
+        proc = subprocess.run(
+            [node, "-e", _NODE_ENROLL_SCRIPT, json.dumps({
+                "repoRoot": str(REPO_ROOT), "profileDir": str(pdir), "url": url,
+                "channel": channel, "timeoutMs": min(max(timeout_sec, 30), 1800) * 1000,
+            })],
+            cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=min(max(timeout_sec, 30), 1800) + 10,
+        )
+        lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        try:
+            result = json.loads(lines[-1]) if lines else {"status": "BROWSER_ERROR"}
+        except ValueError:
+            result = {"status": "BROWSER_ERROR"}
+        result["profile"] = profile
+        result["urlClassification"] = url_info["classification"]
+        result["storageState"] = storage_state_metadata(pdir)
+        return result
+    except subprocess.TimeoutExpired:
+        return {"status": "BROWSER_TIMEOUT", "profile": profile}
+    finally:
+        release_profile(profile, owner=owner)
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -712,7 +1364,21 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--expect-text", default=None)
     ver.add_argument("--channel", choices=("chrome", "msedge"), default="chrome")
     ver.add_argument("--out", default=None)
+    ver.add_argument("--surface", default=None)
+    ver.add_argument("--cdp-url", default=None)
+    ver.add_argument("--screenshot", nargs="?", const="auto", default=None)
+    ver.add_argument("--receipt-run-id", default=None)
+    ver.add_argument("--verify-persistence", action="store_true")
+    ver.add_argument("--proto-open-observe", action="store_true")
+    ver.add_argument("--headful", action="store_true")
     ver.add_argument("--json", action="store_true")
+
+    enr = sub.add_parser("enroll-profile")
+    enr.add_argument("--url", required=True)
+    enr.add_argument("--profile", required=True)
+    enr.add_argument("--channel", choices=("chrome", "msedge"), default="chrome")
+    enr.add_argument("--timeout-sec", type=int, default=600)
+    enr.add_argument("--json", action="store_true")
     return p
 
 
@@ -739,8 +1405,23 @@ def main(argv: list[str] | None = None) -> int:
                 expect_text=args.expect_text,
                 channel=args.channel,
                 out_path=args.out,
+                surface=args.surface,
+                cdp_url=args.cdp_url,
+                screenshot=args.screenshot,
+                receipt_run_id=args.receipt_run_id,
+                verify_persistence=args.verify_persistence,
+                proto_open_observe=args.proto_open_observe,
+                headful=args.headful,
             )
-            code = 0 if res.get("status") == "OK" and res.get("authState") == "REUSE_VALID" else 1
+            code = 0 if res.get("verdict") == "PASS" else 1
+        elif args.command == "enroll-profile":
+            res = enroll_profile(
+                args.url,
+                profile=args.profile,
+                channel=args.channel,
+                timeout_sec=args.timeout_sec,
+            )
+            code = 0 if res.get("status") in ("ENROLLMENT_BROWSER_OPEN", "BROWSER_ERROR") or res.get("storageState") else 1
         else:
             res = {"status": "INVALID_ARGS"}
             code = 2

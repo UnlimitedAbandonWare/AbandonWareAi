@@ -5,8 +5,8 @@ import * as path from 'path';
 import { Evidence, FileChange, IterationRecord, NegativeOut, RbTask, RunRecord } from '../contracts/types';
 import { compressIters, riskStates } from './ledger';
 import { RbConfigService } from '../config/rb-config.service';
-import { BranchesService } from '../branches/branches.service';
-import { ArbiterService } from '../arbiter/arbiter.service';
+import { BranchesService, modelEvidence } from '../branches/branches.service';
+import { ArbiterService, qualifyingEvidence, validNegativeOutput } from '../arbiter/arbiter.service';
 import { SecretGateService } from '../policy/secret-gate.service';
 import { LocalGatekeeper } from '../policy/local-gatekeeper';
 import { classifyFailureCause } from '../policy/api-task-classifier';
@@ -38,6 +38,7 @@ export class SelfFixLoopService {
     const applied = new Map<string, string>(); // ARCH-04: cumulative patch state carried across iterations
     const seenFailures = new Set<string>();
     let correction: { signature: string; hint: string } | undefined;
+    let workspaceHint: string | undefined;
     const tracker = this.gpu.track(2000);
     run.solVerified = 'not_run';
     delete run.failureCategory;
@@ -67,7 +68,8 @@ export class SelfFixLoopService {
         if (/\bollama_no_retry\b/i.test(it.positive?.llm?.error || '')) { run.status = 'escalated'; run.error = it.positive.llm.error; break; }
         // (=) neutral implement — sees original files plus the cumulative patch state (ARCH-04)
         const files = this.relevantFiles(task) + this.cumulativeBlock(applied);
-        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, correction?.hint), deadline);
+        const hint = [correction?.hint, workspaceHint].filter(Boolean).join('\n');
+        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, hint || undefined), deadline);
         const { files: proposed, addressedRisks } = it.neutral.parsed || {};
         if (proposed !== undefined && (!Array.isArray(proposed) ||
           proposed.some((f) => !f || typeof f.content !== 'string'))) {
@@ -88,24 +90,39 @@ export class SelfFixLoopService {
           else {
             const dir = this.sandbox.prepare(run.runId, n, task.workdir);
             const candidate = new Map(applied);
+            const pathKey = (name: string) => process.platform === 'win32' ? name.toLowerCase() : name;
+            const knownPaths = new Map([...candidate.keys()].map((name) => [pathKey(name), name]));
             for (const f of neuParsed?.files || []) {
               if (typeof f.path !== 'string' || !f.path.trim()) patchErrors.push('missing_file_path');
-              else candidate.set(f.path, f.content);
+              else {
+                const name = path.posix.normalize(f.path.replace(/\\/g, '/'));
+                const key = pathKey(name);
+                const previous = knownPaths.get(key);
+                if (previous !== undefined && previous !== name) candidate.delete(previous);
+                candidate.set(name, f.content);
+                knownPaths.set(key, name);
+              }
             }
             const cumulative: FileChange[] = [...candidate].map(([path, content]) => ({ path, content }));
             const written = this.sandbox.apply(dir, cumulative);
             if (written.length < cumulative.length) patchErrors.push('missing_file_path:patch_rejected');
+            applied.clear();
             for (const p of written) applied.set(p, candidate.get(p)!);
-            evidence.push({ kind: 'static', ok: written.length > 0, summary: `applied ${written.length} file(s) cumulatively: ${written.join(', ')}` });
+            const patchEvidence: Evidence & { appliedPaths: string[] } = {
+              kind: 'static', ok: written.length > 0, appliedPaths: written,
+              summary: `applied ${written.length} file(s) cumulatively: ${written.join(', ')}`,
+            };
+            evidence.push(patchEvidence);
             const remainSec = Math.max(1, Math.min(300, Math.floor((deadline - Date.now()) / 1000)));
-            evidence.push(await this.withBudget(() => this.sandbox.run(task.testCommand!, dir, remainSec), deadline));
+            const test = await this.withBudget(() => this.sandbox.run(task.testCommand!, dir, remainSec), deadline);
+            evidence.push(test);
+            workspaceHint = test.ok ? undefined : `The sandbox test failed. Files actually written relative to the workspace root: ${JSON.stringify(written.slice(0, 25))}. Match these against the exact ### headings in WORKSPACE FILES before revising. Update the file the test uses and keep the test unchanged.`;
           }
         } else {
           evidence.push({ kind: 'static', ok: !!neuParsed, summary: neuParsed ? 'neutral output parsed' : `neutral parse error: ${it.neutral?.parseError}` });
         }
         // (-) negative critique with execution evidence
-        const evSum = evidence.map((e) => `${e.kind} ok=${e.ok} exit=${e.exitCode ?? '-'}\n${e.summary}`).join('\n---\n');
-        it.negative = await this.withBudget(() => this.br.negative(task, goal, priors, neuParsed, evSum, remoteFenced), deadline);
+        it.negative = await this.withBudget(() => this.br.negative(task, goal, priors, neuParsed, this.evidenceSummary(evidence), remoteFenced, false, deadline), deadline);
         this.emitBranch(run.runId, n, it.negative); lastNeg = it.negative?.parsed || null;
         if (/\bollama_no_retry\b/i.test(it.negative?.llm?.error || '')) { run.status = 'escalated'; run.error = it.negative.llm.error; break; }
         if (/no_retry|auth_or_rate/.test(it.negative?.llm?.error || '')) remoteFenced = true;
@@ -138,7 +155,12 @@ export class SelfFixLoopService {
           run.status = 'escalated';
           run.error = `final_verify_sol_not_performed:${priorRemoteNoRetry}`;
         } else {
-          run.finalVerify = await this.withBudget(() => this.br.negative(task, goal, compressIters(run.iterations), last?.neutral?.parsed || null, 'final review of accepted solution', false, true), deadline);
+          const solution = last?.neutral?.parsed ?? null;
+          const verifiedSolution = solution && task.mode === 'live' && task.workdir && task.testCommand
+            ? { ...solution, files: [...applied].map(([path, content]) => ({ path, content })) }
+            : solution;
+          const evidence = this.evidenceSummary(last?.verdict?.evidence ?? []);
+          run.finalVerify = await this.withBudget(() => this.br.negative(task, goal, compressIters(run.iterations), verifiedSolution, evidence, false, true, deadline), deadline);
           this.recordFinalVerification(run, run.finalVerify);
         }
       }
@@ -163,7 +185,7 @@ export class SelfFixLoopService {
     let error: string | undefined;
     run.solVerified = false;
     if (!llm.ok || !parsed) error = 'final_verify_unavailable';
-    else if (!Array.isArray(parsed.risks)) error = 'final_verify_invalid_schema';
+    else if (!validNegativeOutput(parsed)) error = 'final_verify_invalid_schema';
     else if (String(llm.provider || '').startsWith('ollama-local-negative')) {
       run.solVerified = 'local_fallback_only';
       error = 'final_verify_sol_not_performed';
@@ -173,10 +195,14 @@ export class SelfFixLoopService {
       error = 'final_verify_sol_not_performed';
     } else {
       run.solVerified = true;
-      const critical = parsed.risks.filter((r) => r && r.severity === 'critical' && r.evidence);
+      const critical = parsed.risks.filter((r) => r.severity === 'critical' && (r.evidence || qualifyingEvidence(r)));
       if (critical.length) error = `final_verify_critical:${critical.map((r) => r.id).join(',')}`;
     }
     if (error) { run.status = 'escalated'; run.error = error; }
+  }
+
+  private evidenceSummary(evidence: Evidence[]): string {
+    return evidence.map((e) => `${e.kind} ok=${e.ok} exit=${e.exitCode ?? '-'}\n${modelEvidence(e)}`).join('\n---\n');
   }
 
   private failureSignature(it: IterationRecord, applied: Map<string, string>): string {
@@ -265,7 +291,7 @@ export class SelfFixLoopService {
         if (e.isDirectory()) walk(p, depth + 1);
         else if (e.isFile() && /\.(ts|tsx|js|mjs|cjs|json|java|kt|kts|gradle|py|ps1|yml|yaml|properties|xml|md)$/.test(e.name) &&
           fs.statSync(p).size < 12000 && budget > 0) {
-          const rel = path.relative(task.workdir!, p); const c = fs.readFileSync(p, 'utf8');
+          const rel = path.relative(task.workdir!, p).split(path.sep).join('/'); const c = fs.readFileSync(p, 'utf8');
           const red = this.gate.redact(c).text; out.push(`### ${rel}\n${red}`); budget -= red.length;
         }
       }

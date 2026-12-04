@@ -14,11 +14,19 @@ import re
 import stat
 import time
 
+try:
+    from .session_evidence_cache import AnalysisCache, CACHE_DIR, merge_counts, tool_outcomes
+except ImportError:
+    from session_evidence_cache import AnalysisCache, CACHE_DIR, merge_counts, tool_outcomes
+
 
 DEFAULT_MARKS = Path.home() / "grokbot-tools/toolkit-targeter/state/agy-desktop-workspaces"
 BRAIN_PATH = Path(".gemini", "antigravity", "brain")
 TRANSCRIPT_PATH = Path(".system_generated", "logs", "transcript.jsonl")
-MARK_NAME = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\.json|\.mark)?", re.I)
+UUID_NAME = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+MARK_NAME = re.compile(rf"({UUID_NAME})(?:\.json|\.mark)?", re.I)
+TURN_TICKET_NAME = re.compile(rf"{UUID_NAME}(?:\.\d+)?\.turn", re.I)
+UUID_DIR_NAME = re.compile(UUID_NAME, re.I)
 USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 TOOL_NAMES = (
     "ask_question", "browser_subagent", "edit_file", "find_by_name", "grep_search",
@@ -71,18 +79,25 @@ def plain_stat(path: Path) -> os.stat_result:
     return info
 
 
-def registrations(marks: Path):
+def registrations(marks: Path, coverage: dict | None = None):
     seen = set()
     with os.scandir(directory(marks)) as entries:
         for entry in entries:
             match = MARK_NAME.fullmatch(entry.name)
-            if not match:
+            turn_ticket = TURN_TICKET_NAME.fullmatch(entry.name)
+            if not match and not turn_ticket:
                 continue
             try:
                 if not stat.S_ISREG(plain_stat(Path(entry.path)).st_mode):
                     continue
             except OSError:
                 continue
+            if turn_ticket:
+                if coverage is not None:
+                    coverage["turnTicketFiles"] += 1
+                continue
+            if coverage is not None:
+                coverage["markFiles"] += 1
             conversation = match[1].lower()
             if conversation not in seen:
                 seen.add(conversation)
@@ -98,9 +113,46 @@ def transcript_stat(brain: Path, conversation: str) -> tuple[Path, os.stat_resul
     return path, info
 
 
-def eligible_files(marks: Path, brain: Path | None, cutoff_ns: int, counts: dict):
+def empty_coverage() -> dict:
+    return {
+        "brainUuidDirs": 0,
+        "brainDirsWithTranscript": 0,
+        "brainRecentTranscripts": 0,
+        "markFiles": 0,
+        "turnTicketFiles": 0,
+    }
+
+
+def brain_coverage(brain: Path | None, cutoff_ns: int) -> dict:
+    coverage = empty_coverage()
+    if brain is None:
+        return coverage
     try:
-        for conversation in registrations(marks):
+        with os.scandir(directory(brain)) as entries:
+            for entry in entries:
+                if not UUID_DIR_NAME.fullmatch(entry.name):
+                    continue
+                try:
+                    if not stat.S_ISDIR(plain_stat(Path(entry.path)).st_mode):
+                        continue
+                except OSError:
+                    continue
+                coverage["brainUuidDirs"] += 1
+                try:
+                    _path, info = transcript_stat(brain, entry.name)
+                except OSError:
+                    continue
+                coverage["brainDirsWithTranscript"] += 1
+                if info.st_mtime_ns >= cutoff_ns:
+                    coverage["brainRecentTranscripts"] += 1
+    except OSError:
+        pass
+    return coverage
+
+
+def eligible_files(marks: Path, brain: Path | None, cutoff_ns: int, counts: dict, coverage: dict | None = None):
+    try:
+        for conversation in registrations(marks, coverage):
             counts["registered"] += 1
             if brain is None:
                 continue
@@ -262,7 +314,7 @@ def read_tail(path: Path, expected: os.stat_result, limit: int, counts: dict) ->
         count_record(line, counts, seen, pending)
 
 
-def aggregate(marks: Path, days: int, max_files: int, max_bytes: int) -> dict:
+def empty_counts() -> dict:
     counts = dict.fromkeys(COUNTERS, 0)
     counts["tool_calls"] = dict.fromkeys(TOOL_NAMES, 0)
     counts["other_tool_calls"] = dict.fromkeys(("mcp_prefixed", "unclassified", "missing_name"), 0)
@@ -273,21 +325,51 @@ def aggregate(marks: Path, days: int, max_files: int, max_bytes: int) -> dict:
     counts["planner_usage"] = {"records": 0, **{field: {"sum": 0, "records": 0}
                                                for field in USAGE_FIELDS}}
     counts["request_categories"] = dict.fromkeys((*CATEGORIES, "other"), 0)
+    return counts
+
+
+def _transcript_counts(path, info, max_bytes):
+    counts = empty_counts()
+    read_tail(path, info, max_bytes, counts)
+    return counts if counts["read"] else None
+
+
+def aggregate(marks: Path, days: int, max_files: int, max_bytes: int, cache_dir=None) -> dict:
+    counts = empty_counts()
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    cache = AnalysisCache(cache_dir, "antigravity", revision, max_bytes, byte_field="bytes_read")
     cutoff_ns = time.time_ns() - days * 86_400_000_000_000
     try:
         brain = directory(Path.home() / BRAIN_PATH)
     except (OSError, RuntimeError):
         brain = None
         counts["brain_unavailable"] = 1
+    coverage = brain_coverage(brain, cutoff_ns)
     selected = heapq.nlargest(
-        max_files, eligible_files(marks, brain, cutoff_ns, counts), key=lambda row: row[:2]
+        max_files, eligible_files(marks, brain, cutoff_ns, counts, coverage), key=lambda row: row[:2]
     )
     counts["selected"] = len(selected)
     for _, _, path, info in selected:
-        read_tail(path, info, max_bytes, counts)
+        row = cache.collect(path, info, lambda file: _transcript_counts(file, info, max_bytes))
+        if row is None:
+            counts["read_errors"] += 1
+        else:
+            merge_counts(counts, row)
     declared = sum(counts["tool_calls"].values()) + sum(counts["other_tool_calls"].values())
-    matched = sum(sum(statuses.values()) for statuses in counts["tool_step_statuses"].values())
+    statuses = tuple(counts["tool_step_statuses"].values())
+    matched = sum(sum(row.values()) for row in statuses)
     counts["tool_declarations_without_step"] = declared - matched
+    counts["toolOutcomes"] = tool_outcomes(declared, sum(row.get("done", 0) for row in statuses),
+                                          sum(row.get("error", 0) for row in statuses))
+    counts.update(coverage)
+    counts["validRegisteredConversations"] = counts["registered"]
+    counts["unregisteredRecentTranscriptsUpperBound"] = max(
+        0, counts["brainRecentTranscripts"] - counts["eligible"]
+    )
+    counts["projectRelevantUnregistered"] = "unknown-not-inspected"
+    counts["window"] = {"days": days, "maxFiles": max_files, "tailBytesPerFile": max_bytes,
+                        "selectionBasis": "transcript-mtime"}
+    counts["analysisExecution"] = cache.report()
     return counts
 
 
@@ -308,11 +390,15 @@ def main() -> int:
         "--max-bytes-per-file", type=int, default=524288,
         help="tail byte limit per selected file (1-8388608)",
     )
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument("--incremental", action="store_true", help="reuse bounded local aggregate cache")
+    cache_options.add_argument("--cache-dir", type=Path, help="use a separate aggregate cache directory")
     args = parser.parse_args()
     if not (1 <= args.days <= 365 and 1 <= args.max_files <= 200 and
             1 <= args.max_bytes_per_file <= 8388608):
         parser.error("out of range")
-    print(json.dumps(aggregate(args.marks_dir, args.days, args.max_files, args.max_bytes_per_file)))
+    cache_dir = CACHE_DIR if args.incremental else args.cache_dir
+    print(json.dumps(aggregate(args.marks_dir, args.days, args.max_files, args.max_bytes_per_file, cache_dir)))
     return 0
 
 

@@ -7,12 +7,12 @@
   'use strict';
 
   const MAX_COUNT = 1000000;
-  const DELIVERY_STATES = new Set(['NOT_REQUESTED', 'NO_RAW_RESULTS', 'FILTERED_BEFORE_PROMPT', 'PROMOTED_WITHHELD_AT_RELEASE', 'DELIVERED_TO_ANSWER']);
+  const DELIVERY_STATES = new Set(['NOT_REQUESTED', 'NOT_OBSERVED', 'NO_RAW_RESULTS', 'FILTERED_BEFORE_PROMPT', 'PROMPT_CONTEXT_WITHOUT_PROMOTION', 'PROMOTED_WITHHELD_AT_RELEASE', 'DELIVERED_TO_ANSWER']);
   const CODEX_MODES = new Set(['live', 'cached', 'indexed', 'disabled', 'off']);
   const CODEX_CONTROLS = new Set(['auto', 'live', 'indexed', 'off', 'only']);
   const CODEX_REASONS = new Set(['VERIFIED_OK', 'CLIENT_CANCELLED', 'BUDGET_EXHAUSTED', 'PROVIDER_BUSY', 'PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'POLICY_SKIPPED', 'NO_RELEVANT_EVIDENCE']);
   const LEGACY_REASONS = new Set(['VERIFIED_OK', 'CLIENT_CANCELLED', 'BUDGET_EXHAUSTED', 'PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'POLICY_SKIPPED']);
-  const SUBSYSTEM_STATES = new Set(['VERIFIED_OK', 'SKIPPED_BY_POLICY', 'EXECUTED_NO_EVIDENCE', 'EXECUTION_FAILED', 'AUTH_OR_QUOTA_LIMITED', 'RECOVERED_BY_FALLBACK', 'PARTIAL_WITH_RESIDUAL_FAILURE']);
+  const SUBSYSTEM_STATES = new Set(['VERIFIED_OK', 'SKIPPED_BY_POLICY', 'EXECUTED_NO_EVIDENCE', 'EXECUTION_FAILED', 'AUTH_OR_QUOTA_LIMITED', 'RECOVERED_BY_FALLBACK', 'PARTIAL_WITH_RESIDUAL_FAILURE', 'BUDGET_EXHAUSTED', 'PROVIDER_BUSY']);
   const SUBSYSTEM_KEYS = ['overallState', 'legacyWebState', 'codexWebState', 'vectorRagState', 'graphRagState', 'agentOrchState'];
   const CONTRIBUTING_LANES = new Set(['CODEX_WEB', 'LEGACY_WEB', 'OPENAI_WEB', 'VECTOR_RAG', 'GRAPH_RAG', 'LOCAL_DOCS', 'DIRECT_MODEL']);
   const FUSION_METHODS = { RRF: 'RRF', WEIGHTED_RRF: '가중 RRF', SOFTMAX: 'Softmax', FLATTEN_FALLBACK: '순서대로 합치기' };
@@ -278,17 +278,28 @@
 
   function validateVectorRow(row) {
     const idOk = typeof row?.executionId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.executionId);
-    let outcome = ['OK', 'ZERO', 'FILTER_ZERO', 'ERROR', 'NOT_RUN', 'UNKNOWN'].includes(row?.outcome) ? row.outcome : 'UNKNOWN';
+    if (!idOk) return { issue: 'MISSING_EXECUTION_ID' };
+    if (row.bindingVerified !== true) return { issue: 'UNVERIFIED_BINDING' };
+    const outcome = row.outcome;
     const att = observedCount(row?.storeAttempts), res = observedCount(row?.storeResponses);
     const raw = observedCount(row?.rawMatchCount), kept = observedCount(row?.keptCount);
-    if (!idOk || row?.bindingVerified !== true || att === null || res === null || res > att
-        || (['OK', 'ZERO', 'FILTER_ZERO'].includes(outcome) && (raw === null || kept === null || kept > raw || res === 0 || res !== att))
+    const completed = ['OK', 'ZERO', 'FILTER_ZERO'].includes(outcome);
+    if (row.storeAttempts == null || row.storeResponses == null
+        || (completed && (row.rawMatchCount == null || row.keptCount == null))) {
+      return { issue: 'MISSING_COUNTS' };
+    }
+    if (att === null || res === null || (completed && (raw === null || kept === null))) {
+      return { issue: 'INVALID_RECEIPT' };
+    }
+    if (outcome === 'UNKNOWN') return { issue: 'UNKNOWN_OUTCOME' };
+    if ((!completed && !['ERROR', 'NOT_RUN'].includes(outcome)) || res > att
+        || (completed && (kept > raw || res === 0 || res !== att))
         || (outcome === 'OK' && kept <= 0) || (outcome === 'ZERO' && (raw !== 0 || kept !== 0))
         || (outcome === 'FILTER_ZERO' && (raw <= 0 || kept !== 0))
         || (outcome === 'NOT_RUN' && att !== 0) || (outcome === 'ERROR' && (att === 0 || res !== 0))) {
-      outcome = 'UNKNOWN';
+      return { issue: 'INVALID_RECEIPT' };
     }
-    return { id: row?.executionId || '', outcome, raw, kept, sig: `${outcome}:${raw}:${kept}` };
+    return { id: row.executionId, outcome, raw, kept, sig: `${outcome}:${att}:${res}:${raw}:${kept}` };
   }
 
   function projectVectorLane(prev, fields, requested) {
@@ -296,16 +307,22 @@
       const cur = prev?.lanes?.vector;
       return cur ? Object.freeze({ ...cur, requested }) : Object.freeze({
         requested, outcome: requested === false ? 'DISABLED_BY_REQUEST' : 'NOT_OBSERVED',
-        evidenceLevel: 'not_observed', hasConflict: false, returnedCount: null, keptCount: null
+        evidenceLevel: 'not_observed', hasConflict: false, receiptIssues: Object.freeze([]), returnedCount: null, keptCount: null
       });
     }
     const list = Array.isArray(fields.vectorRetrievals) ? fields.vectorRetrievals.slice(0, 32) : [];
     const seen = new Map();
-    let hasConflict = false;
+    const conflicts = new Set();
+    const issues = new Set();
     for (const raw of list) {
       const r = validateVectorRow(raw);
-      if (r.outcome === 'UNKNOWN' || (seen.has(r.id) && seen.get(r.id).sig !== r.sig)) {
-        hasConflict = true;
+      if (r.issue) {
+        issues.add(r.issue);
+        continue;
+      }
+      if (conflicts.has(r.id)) continue;
+      if (seen.has(r.id) && seen.get(r.id).sig !== r.sig) {
+        conflicts.add(r.id);
         seen.delete(r.id);
       } else {
         seen.set(r.id, r);
@@ -313,12 +330,13 @@
     }
     const valid = [...seen.values()];
     const first = valid[0] || null;
+    const hasConflict = conflicts.size > 0;
     const outcome = requested === false ? 'DISABLED_BY_REQUEST'
-      : (hasConflict ? 'UNKNOWN' : (first?.outcome || 'NOT_OBSERVED'));
+      : (hasConflict ? 'UNKNOWN' : (first?.outcome || (issues.size ? 'UNKNOWN' : 'NOT_OBSERVED')));
     const evidenceLevel = ['OK', 'ZERO', 'FILTER_ZERO'].includes(outcome) ? 'receipt_observed'
-      : (valid.length || hasConflict ? 'summary_only' : 'not_observed');
+      : (list.length ? 'summary_only' : 'not_observed');
     return Object.freeze({
-      requested, outcome, evidenceLevel, hasConflict,
+      requested, outcome, evidenceLevel, hasConflict, receiptIssues: Object.freeze([...issues]),
       returnedCount: valid.length === 1 && !hasConflict ? first.raw : null,
       keptCount: valid.length === 1 && !hasConflict ? first.kept : null
     });
@@ -612,18 +630,15 @@
           && ['OK', 'CACHE_HIT'].includes(row?.outcome)
           && observedCount(row?.keptCount) > 0);
         const codexPositive = observedCount(codex.contributedCount) > 0 || codex.deliveryState === 'DELIVERED_TO_ANSWER';
-        if (laneStates.some(subsystemFailed) || rows.some((row) => row?.outcome === 'FAIL_SOFT')) {
+        if (web?.requested === false || web?.outcome === 'DISABLED_BY_REQUEST') {
+          state = 'skipped';
+          evidence.push('web.disabled');
+        } else if (laneStates.some(subsystemFailed) || rows.some((row) => row?.outcome === 'FAIL_SOFT')) {
           state = 'detached_failed';
           evidence.push(laneStates.some(subsystemFailed) ? 'subsystem.failure' : 'searchRows.FAIL_SOFT');
         } else if (laneStates.some(subsystemFallback) || codex.rescuedLegacy === true) {
           state = 'fallback_active';
           evidence.push(codex.rescuedLegacy === true ? 'codex.rescuedLegacy' : 'subsystem.RECOVERED_BY_FALLBACK');
-        } else if (web?.requested === false || web?.outcome === 'DISABLED_BY_REQUEST' || laneStates.some(subsystemSkipped)
-            || (rows.length > 0 && rows.every((row) => row?.outcome === 'SKIPPED'))) {
-          state = 'skipped';
-          if (web?.requested === false || web?.outcome === 'DISABLED_BY_REQUEST') evidence.push('web.disabled');
-          else if (laneStates.some(subsystemSkipped)) evidence.push('subsystem.SKIPPED_BY_POLICY');
-          else evidence.push('searchRows.SKIPPED');
         } else if (positiveRows || codexPositive) {
           state = 'docked';
           if (positiveRows) evidence.push('searchRows.kept');
@@ -634,9 +649,19 @@
           if (receiptRows.length > 0) evidence.push('searchRows.receipt');
           if (codex.searchObserved === true) evidence.push('codex.searchObserved');
           if (laneStates.includes('EXECUTED_NO_EVIDENCE')) evidence.push('subsystem.EXECUTED_NO_EVIDENCE');
+        } else if (laneStates.includes('PROVIDER_BUSY') || codex.reason === 'PROVIDER_BUSY') {
+          state = 'active';
+          evidence.push('subsystem.PROVIDER_BUSY');
         } else if (rows.some((row) => row?.evidenceLevel === 'start_observed') || codex.invoked === true) {
           state = 'active';
           evidence.push(rows.some((row) => row?.evidenceLevel === 'start_observed') ? 'web.startObserved' : 'codex.invoked');
+        } else if (subsystemSkipped(states.legacyWebState) && subsystemSkipped(states.codexWebState)) {
+          state = 'skipped';
+          evidence.push('subsystem.SKIPPED_BY_POLICY');
+        } else if (rows.length > 0 && rows.every((row) => row?.outcome === 'SKIPPED')
+            && laneStates.every(subsystemSkipped) && (!codex.mode || ['off', 'disabled'].includes(codex.mode))) {
+          state = 'skipped';
+          evidence.push('searchRows.SKIPPED');
         }
       } else if (def.id === 'vector') {
         if (subsystemFailed(states.vectorRagState) || vector?.outcome === 'ERROR') {

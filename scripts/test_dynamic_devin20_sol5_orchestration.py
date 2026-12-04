@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -424,6 +425,53 @@ def test_cross_fleet_atomic_sol_cap_and_no_mask_429(env):
     assert sum(1 for r in res_list if r.get("accepted") is True) == 4
     assert sum(1 for r in res_list if r.get("reason") == "sol62_pool_cap_reached") == 1
     assert peak_v[0] == 1
+
+
+# 10. Additive verified-win pattern reuse: dedupe, decay, and strict admission
+def test_pattern_reuse_verified_wins_dedupe_decay_and_additive_strategy(tmp_path):
+    now = datetime.now(timezone.utc)
+    traces = tmp_path / "fleet-traces"
+    run_dir = traces / "run-a"
+    run_dir.mkdir(parents=True)
+
+    def receipt(run_id, attempt, days, **overrides):
+        row = {
+            "run_id": run_id, "attempt_id": attempt, "outcome": "ok", "accepted": True,
+            "acceptanceStatus": "PASS", "verifierPassed": True, "selected_tools": ["playwright"],
+            "task_class": "analysis_readonly", "capability": "browser_verify", "access": "read-only",
+            "surface": "browser", "verifier_surface": "browser", "browserVerified": True,
+            "evidence_ref": "artifact/r1/result.json:1",
+            "observedAtUtc": (now - timedelta(days=days)).isoformat(),
+        }
+        row.update(overrides)
+        return row
+
+    recent = receipt("r1", 1, 7)
+    rows = [
+        recent, dict(recent), receipt("r2", 1, 28),
+        receipt("r3", 1, 2, state="NEEDS_CONFIRM"),
+        receipt("r4", 1, 2, state="DONE", accepted=None, acceptanceStatus=None, verifierPassed=None),
+        receipt("r5", 1, 0, accepted=None, acceptanceStatus=None, verifierPassed=None, role="sol-verifier"),
+    ]
+    (run_dir / "trace.json").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    reuse = alloc._collect_pattern_reuse(traces, now=now)
+    assert reuse["schema"] == alloc.PATTERN_REUSE_SCHEMA
+    assert reuse["receiptsRead"] == 6
+    assert reuse["duplicateReceiptsSkipped"] == 1
+    assert reuse["unverifiedReceiptsSkipped"] == 2
+    assert reuse["verifiedReceipts"] == 3
+    arm = reuse["arms"]["tool:playwright"]
+    assert arm["verifiedWins"] == 3
+    assert arm["effectiveWins"] == pytest.approx((0.5 ** 0.5) + (0.5 ** 2.0) + 1.0, rel=1e-3)
+    assert 0.0 < arm["positiveBoost"] <= 18.0
+    assert arm["evidenceRefs"] == ["artifact/r1/result.json:1"]
+    assert len(arm["contexts"]) == 1
+
+    store = CapabilityStore(store_path=tmp_path / "capability_store.json")
+    strategy = alloc.derive_allocation_strategy(store, traces_dir=traces)
+    assert strategy["schema"] == alloc.STRATEGY_SCHEMA
+    assert "taskClasses" in strategy and "effortPolicies" in strategy
+    assert strategy["patternReuse"]["arms"]["tool:playwright"]["verifiedWins"] == 3
 
 
 def test_file_and_function_budgets():

@@ -19,6 +19,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime as dt
 import glob
 import json
@@ -238,6 +239,16 @@ SERVICES: tuple[ServiceSpec, ...] = (
         runtime_receipt="run/g2-runtime/dev.json",
     ),
     _spec(
+        key="rule-breaker",
+        label="Rule Breaker 18290",
+        tier=2,
+        required=True,
+        ports=(18290,),
+        exe_names=("node.exe",),
+        command_any=("dist/main.js",),
+        http=(HttpProbeSpec("rule-breaker-health", "http://127.0.0.1:18290/health"),),
+    ),
+    _spec(
         key="grok-bot",
         label="Grok Bot",
         tier=2,
@@ -348,6 +359,20 @@ SERVICES: tuple[ServiceSpec, ...] = (
         startup_grace_sec=180,
     ),
     _spec(
+        key="ollama-gpu-11437",
+        label="Ollama RTX3060 instance 11437",
+        tier=3,
+        required=False,
+        ports=(11437,),
+        exe_names=("ollama.exe",),
+        command_any=("serve",),
+        http=(
+            HttpProbeSpec("ollama-tags", "http://127.0.0.1:11437/api/tags", json_expectations=(("models", JSON_PRESENT),)),
+            HttpProbeSpec("ollama-ps", "http://127.0.0.1:11437/api/ps", json_expectations=(("models", JSON_PRESENT),)),
+        ),
+        on_demand=True,
+    ),
+    _spec(
         key="ollama-gpu-11438",
         label="Ollama RTX3090 instance 11438",
         tier=3,
@@ -358,6 +383,16 @@ SERVICES: tuple[ServiceSpec, ...] = (
         http=(HttpProbeSpec("ollama-tags", "http://127.0.0.1:11438/api/tags", json_expectations=(("models", JSON_PRESENT),)),),
         on_demand=True,
         startup_grace_sec=180,
+    ),
+    _spec(
+        key="neo4j-local",
+        label="Neo4j local 7687/7474",
+        tier=3,
+        required=False,
+        ports=(7687, 7474),
+        exe_names=("java.exe", "javaw.exe"),
+        command_any=("CommunityEntryPoint",),
+        on_demand=True,
     ),
     _spec(
         key="awx-mcp-http",
@@ -583,16 +618,57 @@ def _cim_process_rows(timeout: float = 8.0) -> list[dict[str, Any]]:
     return rows
 
 
+def _windows_tcp_listeners(ports: set[int]) -> list[dict[str, Any]]:
+    # A single unfiltered snapshot includes IPv4 and IPv6. Keep its full output,
+    # since a busy host can exceed the diagnostic command runner's excerpt limit.
+    try:
+        completed = subprocess.run(
+            ["netstat.exe", "-ano"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProbeUnavailable("netstat-query-timeout") from exc
+    except OSError as exc:
+        raise ProbeUnavailable(f"netstat-query-{type(exc).__name__}") from exc
+    if completed.returncode != 0 or not completed.stdout.strip():
+        raise ProbeUnavailable("netstat-query-empty-or-failed")
+
+    rows: list[dict[str, Any]] = []
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 5 or fields[0] != "TCP" or fields[3] != "LISTENING":
+            continue
+        address, separator, port_text = fields[1].rpartition(":")
+        if not separator or not address:
+            continue
+        try:
+            port, pid = int(port_text), int(fields[4])
+        except ValueError:
+            continue
+        if port in ports:
+            rows.append({"port": port, "address": address.strip("[]"), "pid": pid})
+    return rows
+
+
 class SystemProbe:
     """Live system adapter.  Tests replace this object with a fake."""
 
-    def __init__(self, psutil_module: Any = None) -> None:
+    def __init__(self, psutil_module: Any = None, root: Path | None = None) -> None:
         self.psutil = psutil_module if psutil_module is not None else psutil
+        self.root = Path(root) if root is not None else REPO_ROOT
         self._cim_cache: dict[int, dict[str, Any]] = {}
 
     def listeners(self, ports: Iterable[int]) -> list[dict[str, Any]]:
         if self.psutil is None:
-            raise ProbeUnavailable("psutil-unavailable")
+            if os.name != "nt":
+                raise ProbeUnavailable("psutil-unavailable")
+            return _windows_tcp_listeners({int(port) for port in ports})
         wanted = {int(port) for port in ports}
         try:
             connections = self.psutil.net_connections(kind="tcp")
@@ -610,17 +686,60 @@ class SystemProbe:
                 continue
         return rows
 
+    def _java_cwd_from_g2_runtime(self, record: Mapping[str, Any]) -> str | None:
+        """Read-only PID+exe+creation-time verified cwd fallback for managed g2-runtime JVMs."""
+        try:
+            pid = int(record.get("pid") or 0)
+            rec_ct = float(record.get("create_time") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        rec_exe = norm_text(str(record.get("exe") or ""))
+        if pid <= 0 or rec_ct <= 0.0 or not rec_exe:
+            return None
+        g2_dir = self.root / "run" / "g2-runtime"
+        for filename in ("main.json", "dev.json"):
+            receipt_path = g2_dir / filename
+            if not receipt_path.is_file():
+                continue
+            try:
+                meta = json.loads(receipt_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, Mapping):
+                continue
+            try:
+                meta_pid = int(meta.get("pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if meta_pid != pid or norm_text(str(meta.get("exe") or "")) != rec_exe:
+                continue
+            created_raw = re.sub(r"(\.\d{6})\d+(?=Z|[+-]|$)", r"\1", str(meta.get("created") or ""))
+            meta_ct = parse_cim_date(created_raw)
+            if meta_ct is None or abs(meta_ct - rec_ct) > 2.0:
+                continue
+            cwd = str(meta.get("cwd") or "").strip()
+            if cwd and "g2-runtime\\runs\\" in norm_text(cwd):
+                return cwd
+        return None
+
     def _augment_java_cwd(self, record: dict[str, Any]) -> None:
         """Fill cwd only for Java owners; dev uses a relative @../java.args command."""
-        if self.psutil is None or record.get("cwd"):
+        if record.get("cwd"):
             return
         executable = exe_basename(str(record.get("exe") or record.get("name") or ""))
         if executable not in {"java.exe", "javaw.exe"}:
             return
-        try:
-            record["cwd"] = self.psutil.Process(int(record["pid"])).cwd()
-        except Exception as exc:  # noqa: BLE001
-            record.setdefault("errors", {})["cwd"] = type(exc).__name__
+        if self.psutil is not None:
+            try:
+                record["cwd"] = self.psutil.Process(int(record["pid"])).cwd()
+            except Exception as exc:  # noqa: BLE001
+                record.setdefault("errors", {})["cwd"] = type(exc).__name__
+        if not record.get("cwd"):
+            fallback_cwd = self._java_cwd_from_g2_runtime(record)
+            if fallback_cwd:
+                record["cwd"] = fallback_cwd
+                if isinstance(record.get("errors"), dict):
+                    record["errors"].pop("cwd", None)
 
     def process(self, pid: int) -> dict[str, Any] | None:
         if not pid:
@@ -700,10 +819,29 @@ class SystemProbe:
 
     def boot_time(self) -> float | None:
         if self.psutil is None:
-            return None
+            return self._windows_boot_time() if os.name == "nt" else None
         try:
             return float(self.psutil.boot_time())
         except Exception:
+            return None
+
+    def _windows_boot_time(self) -> float | None:
+        script = "(Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime | ConvertTo-Json -Compress"
+        outcome = self.run_command(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
+        if outcome["exitCode"] == 0:
+            try:
+                boot_time = parse_cim_date(json.loads(outcome["stdout"]))
+            except ValueError:
+                boot_time = None
+            if boot_time is not None:
+                return boot_time
+
+        # Restricted Windows sessions can deny CIM while exposing native uptime.
+        try:
+            get_tick_count = ctypes.WinDLL("kernel32").GetTickCount64
+            get_tick_count.restype = ctypes.c_uint64
+            return time.time() - get_tick_count() / 1000.0
+        except (AttributeError, OSError):
             return None
 
     def tcp_connect(self, host: str, port: int, timeout: float = 0.75) -> dict[str, Any]:
@@ -2399,6 +2537,20 @@ def evaluate_listener_port(
     return result
 
 
+def _rule_breaker_health_problems(payload: Any) -> list[str]:
+    if not isinstance(payload, Mapping):
+        return ["rule-breaker-health-json-invalid"]
+    problems = []
+    if "ready" in payload and payload["ready"] is not True:
+        problems.append("rule-breaker-not-ready")
+    for role in ("positive", "neutral"):
+        path = f"ollama.{role}.ps"
+        present, ps = dotted_get(payload, path)
+        if present and (not isinstance(ps, Mapping) or ps.get("error") or not isinstance(ps.get("models"), list)):
+            problems.append(f"rule-breaker-{path}-unhealthy")
+    return problems
+
+
 def evaluate_http_probe(spec: ServiceSpec, http_spec: HttpProbeSpec, probe: SystemProbe, cold: bool, skip_reason: str | None) -> dict[str, Any]:
     if skip_reason:
         return {"name": http_spec.name, "url": http_spec.url, "status": "not_run", "reason": skip_reason}
@@ -2411,7 +2563,7 @@ def evaluate_http_probe(spec: ServiceSpec, http_spec: HttpProbeSpec, probe: Syst
         "elapsedMs": outcome.get("elapsedMs"),
         "errorKind": outcome.get("errorKind"),
         "error": outcome.get("error"),
-        "bodyExcerpt": outcome.get("bodyExcerpt"),
+        "bodyExcerpt": None if spec.key == "rule-breaker" else outcome.get("bodyExcerpt"),
     }
     if spec.key == "memhub" and isinstance(outcome.get("json"), Mapping):
         json_doc = outcome["json"]
@@ -2441,6 +2593,8 @@ def evaluate_http_probe(spec: ServiceSpec, http_spec: HttpProbeSpec, probe: Syst
         return result
 
     json_problems = []
+    if spec.key == "rule-breaker":
+        json_problems.extend(_rule_breaker_health_problems(outcome.get("json")))
     for dotted, expected in http_spec.json_expectations:
         present, value = dotted_get(outcome.get("json"), dotted)
         if not present:
@@ -2501,7 +2655,7 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
     all_processes = context["allProcesses"]
 
     matching_processes = [proc for proc in all_processes if process_matches(spec, proc)]
-    if spec.key in {"ollama-main-11434", "ollama-gpu-11438"}:
+    if spec.key in {"ollama-main-11434", "ollama-gpu-11437", "ollama-gpu-11438"}:
         owned_pids = {
             int(row.get("pid") or 0)
             for port in spec.ports

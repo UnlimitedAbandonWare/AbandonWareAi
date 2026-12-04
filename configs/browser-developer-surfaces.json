@@ -1,0 +1,138 @@
+{
+  "schema": "awx.browser-developer-surfaces.v1",
+  "contractVersion": 1,
+  "defaultLoopbackBaseUrl": "http://127.0.0.1:18180",
+  "surfaces": {
+    "ops-index": {
+      "paths": ["/index"],
+      "scope": "loopback",
+      "profile": "spring-admin",
+      "auth": {
+        "required": true,
+        "sessionModes": ["persistent-profile", "storage-state", "cdp"],
+        "protoOpenObserveAllowed": true
+      },
+      "requiredSelectors": [
+        "#refreshBtn",
+        "#sampleTotal",
+        "#quarantineTotal",
+        "#failureTotal",
+        "#evidenceRate",
+        "#legacyCandidateTotal",
+        "#diagnosticBadge"
+      ],
+      "ready": {
+        "selector": "#diagnosticBadge",
+        "text": "live",
+        "exact": true,
+        "timeoutMs": 15000
+      },
+      "forbiddenFinalPath": "/login",
+      "receiptCheck": "ops-index-live-diagnostics"
+    },
+    "admin-dashboard": {
+      "paths": ["/admin/dashboard"],
+      "scope": "loopback",
+      "profile": "spring-admin",
+      "auth": {
+        "required": true,
+        "sessionModes": ["persistent-profile", "storage-state", "cdp"],
+        "protoOpenObserveAllowed": true
+      },
+      "requiredSelectors": [
+        "#refreshBtn",
+        "#overview",
+        "#sampleTotal",
+        "#quarantineTotal",
+        "#failureTotal",
+        "#evidenceRate",
+        "#diagnosticBadge",
+        "#rawJson"
+      ],
+      "ready": {
+        "selector": "#diagnosticBadge",
+        "text": "live endpoints",
+        "exact": true,
+        "timeoutMs": 20000
+      },
+      "forbiddenFinalPath": "/login",
+      "receiptCheck": "admin-dashboard-live-endpoints"
+    },
+    "rag-ops-cockpit": {
+      "paths": ["/admin/rag-ops-cockpit"],
+      "scope": "loopback",
+      "profile": "spring-admin",
+      "auth": {
+        "required": true,
+        "sessionModes": ["persistent-profile", "storage-state", "cdp"],
+        "protoOpenObserveAllowed": true
+      },
+      "requiredSelectors": [
+        "#refreshBtn",
+        "#overview",
+        "#sampleTotal",
+        "#quarantineTotal",
+        "#failureTotal",
+        "#evidenceRate",
+        "#diagnosticBadge",
+        "#rawJson"
+      ],
+      "ready": {
+        "selector": "#diagnosticBadge",
+        "text": "live endpoints",
+        "exact": true,
+        "timeoutMs": 20000
+      },
+      "forbiddenFinalPath": "/login",
+      "receiptCheck": "rag-ops-cockpit-live-endpoints"
+    },
+    "debug-studio": {
+      "paths": ["/debug/studio"],
+      "scope": "loopback-only",
+      "profile": "debug-studio",
+      "auth": {
+        "required": false,
+        "sessionModes": ["anonymous", "persistent-profile", "cdp"],
+        "protoOpenObserveAllowed": true
+      },
+      "requiredSelectors": [
+        "#question-form",
+        "#question",
+        "#ask",
+        "#display-form",
+        "#display-text",
+        "#send-display",
+        "#debug-log"
+      ],
+      "ready": {
+        "selector": "#question-form",
+        "state": "visible",
+        "timeoutMs": 10000
+      },
+      "forbiddenFinalPath": "/login",
+      "receiptCheck": "debug-studio-rendered"
+    },
+    "chat-basic": {
+      "paths": ["/chat"],
+      "scope": "loopback-or-approved-public",
+      "profile": "chat-op",
+      "auth": {
+        "required": false,
+        "sessionModes": ["anonymous", "persistent-profile", "storage-state", "cdp"],
+        "protoOpenObserveAllowed": true
+      },
+      "requiredSelectors": [
+        "#chatForm",
+        "#messageInput",
+        "#sendBtn"
+      ],
+      "ready": {
+        "selector": "#chatForm",
+        "state": "visible",
+        "timeoutMs": 10000
+      },
+      "forbiddenFinalPath": "/login",
+      "receiptCheck": "chat-basic-rendered"
+    }
+  }
+}

@@ -83,7 +83,8 @@
       "name": "AgyAutoTriggerTick",
       "action": "disable",
       "condition": "always",
-      "reason": "retired Antigravity auto-trigger dependency per post-boot queue migration"
+      "rollbackPolicy": "keep-disabled",
+      "reason": "retired Antigravity auto-trigger dependency per post-boot queue migration; never re-enable on rollback"
     },
     {
       "name": "AiDealWatcher-TlsGateway",
@@ -122,6 +123,11 @@
       "name": "AWX MCP HTTP.lnk",
       "action": "quarantine",
       "reason": "duplicate visible Startup shortcut for an on-demand MCP HTTP helper"
+    },
+    {
+      "name": "Ollama Unified E.lnk",
+      "action": "quarantine",
+      "reason": "duplicate visible Startup shortcut for the unified Ollama endpoint"
     }
   ],
   "protectedStartupShortcuts": [
@@ -138,6 +144,7 @@
     "copy and hash-verify every Startup .lnk before moving it to quarantine",
     "never delete a Scheduled Task or Startup shortcut during cutover",
     "never touch Caddy, OpenAI Codex.lnk, or StickyNotes.lnk",
-    "rollback restores only entries that this script changed, using the manifest preimage state"
+    "never register or re-enable Antigravity tasks (including AgyAutoTriggerTick) during rollback",
+    "rollback restores only eligible entries that this script changed, using the manifest preimage state"
   ]
 }

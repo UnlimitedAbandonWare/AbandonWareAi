@@ -181,6 +181,20 @@ def _read_devin_sub_summary(tools_root: Path) -> dict[str, Any]:
     }
 
 
+def _live_rate_limit_active(dispatch_dir: Path | None) -> bool:
+    """Use the dispatcher's current account/model cooldown decision."""
+    scripts_dir = str(Path(__file__).resolve().parents[2])
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from devin_fleet_supervisor_helper import read_live_dispatcher_capacity
+
+        capacity = read_live_dispatcher_capacity(dispatch_dir=dispatch_dir)
+    except (ImportError, OSError, TypeError, ValueError, OverflowError):
+        return False
+    return capacity.get("reason") in {"account_cooldown_wait", "model_cooldown_wait"}
+
+
 def _collect_fleet_tasks(repo_root: Path, raw_processes: dict[int, dict[str, Any]], coord_doc: dict[str, Any]) -> list[dict[str, Any]]:
     fleet_dir = repo_root / "data" / "agent-handoff" / "devin-fleet"
     if not fleet_dir.is_dir():
@@ -302,7 +316,8 @@ def link_and_classify_workspace(
     tools_root: Path | None = None,
 ) -> dict[str, Any]:
     """Link OS process trees with coordinator claims, leases, fleet tasks, and conflicts."""
-    t_root = tools_root or Path(os.environ.get("AWX_TOOLS_ROOT", str(Path.home() / "grokbot-tools")))
+    configured_tools_root = os.environ.get("AWX_TOOLS_ROOT")
+    t_root = tools_root or Path(configured_tools_root or (Path.home() / "grokbot-tools"))
     coord_doc = read_coordinator_readonly(repo_root)
     devin_sub_info = _read_devin_sub_summary(t_root)
     tasks = _collect_fleet_tasks(repo_root, raw_processes, coord_doc)
@@ -381,7 +396,13 @@ def link_and_classify_workspace(
         if ent["canonicalState"] == "IDLE":
             state_counts["IDLE"] += 1
 
-    directives = _build_directives(state_counts, conflicts, devin_sub_info, coord_doc)
+    dispatch_dir = t_root / "devin-dispatch" if tools_root or configured_tools_root else None
+    directives = _build_directives(
+        state_counts, conflicts, devin_sub_info, coord_doc,
+        live_rate_limit_active=(
+            state_counts["RATE_LIMITED"] > 0 and _live_rate_limit_active(dispatch_dir)
+        ),
+    )
     return {
         "entities": enriched_entities,
         "tasks": tasks,
@@ -404,6 +425,8 @@ def _build_directives(
     conflicts: list[dict[str, Any]],
     devin_sub_info: dict[str, Any],
     coord_doc: dict[str, Any],
+    *,
+    live_rate_limit_active: bool = False,
 ) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     if conflicts:
@@ -412,7 +435,7 @@ def _build_directives(
         out.append({"action": "RECONCILE_DELIVERY_UNKNOWN", "reason": "reconcile_exact_run_id_before_replacement"})
     if counts.get("RETURNED", 0) > 0:
         out.append({"action": "DISPATCH_INDEPENDENT_VERIFIER", "reason": "returned_work_requires_independent_acceptance"})
-    if counts.get("RATE_LIMITED", 0) > 0:
+    if live_rate_limit_active and counts.get("RATE_LIMITED", 0) > 0:
         out.append({"action": "REROUTE_ELIGIBLE_TO_SOL_NO_429_RETRY", "reason": "provider_rate_limit_active"})
     if counts.get("UNRESPONSIVE", 0) > 0:
         out.append({"action": "COMPACT_HANDOFF_FRESH_SESSION", "reason": "confirmed_multi_sample_stall"})

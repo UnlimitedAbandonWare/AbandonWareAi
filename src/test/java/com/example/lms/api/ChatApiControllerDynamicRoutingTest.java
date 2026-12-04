@@ -189,8 +189,11 @@ class ChatApiControllerDynamicRoutingTest {
         assertTrue(NoEvidenceChatFallback.permitsDynamicDirectAnswer(factoryOnly));
 
         assertFalse(NoEvidenceChatFallback.permitsDynamicDirectAnswer(withVerificationSettings(enabled, empty, empty)));
-        assertFalse(NoEvidenceChatFallback.permitsDynamicDirectAnswer(withVerificationSettings(empty, enabled, empty)));
+        assertTrue(NoEvidenceChatFallback.permitsDynamicDirectAnswer(withVerificationSettings(empty, enabled, empty)));
         assertFalse(NoEvidenceChatFallback.permitsDynamicDirectAnswer(withVerificationSettings(empty, empty, enabled)));
+        var disabled = Map.<String, Object>of("useVerification", false);
+        assertTrue(NoEvidenceChatFallback.permitsDynamicDirectAnswer(withVerificationSettings(disabled, enabled, enabled)));
+        assertFalse(NoEvidenceChatFallback.permitsDynamicDirectAnswer(withVerificationSettings(enabled, disabled, disabled)));
         assertFalse(NoEvidenceChatFallback.permitsDynamicDirectAnswer(ChatRequestDto.builder()
                 .message("Explain recursion in programming.").useVerification(true).build()));
     }

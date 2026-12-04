@@ -168,6 +168,8 @@ REPO_ARCH_HINTS = (
     "spring-boot", "devin", "docs.devin.ai", "gradle",
 )
 NO_RETRY_ERRORS = frozenset({"auth_failed", "rate_limited"})
+RESEARCH_NO_RETRY_REASONS = frozenset({"devin_auth_failed", "devin_rate_limited"})
+RESEARCH_DEVIN_COMPLETION_RANGE_SEC = (180, 300)
 
 
 def _normalize_error_reason(raw: Optional[str]) -> str:
@@ -189,6 +191,108 @@ def _normalize_error_reason(raw: Optional[str]) -> str:
     if "network" in s:
         return "network"
     return "unavailable"
+
+
+def classify_research_facet(facet: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify bounded research fallback states without implying a retry or endless wait."""
+    route = str(facet.get("route") or "")
+    reason = str(facet.get("reason") or "")
+    run_state = str(facet.get("runState") or "").upper()
+    has_run_id = bool(facet.get("runId"))
+
+    if route in {"devin", "cache", "plan"}:
+        return {
+            "deadlineClass": "not_deadline",
+            "fallbackClass": "none",
+            "asyncFallback": False,
+            "retryPolicy": "not_applicable",
+            "operatorHint": "Inspect the reported sources; no fallback retry is implied.",
+        }
+    if reason == "devin_auth_failed":
+        return {
+            "deadlineClass": "not_deadline",
+            "fallbackClass": "no_retry_auth",
+            "asyncFallback": False,
+            "retryPolicy": "stop_no_retry_401_403",
+            "operatorHint": "Stop this provider path and use the host fallback once; do not re-delegate.",
+        }
+    if reason == "devin_rate_limited":
+        return {
+            "deadlineClass": "not_deadline",
+            "fallbackClass": "no_retry_rate_limit",
+            "asyncFallback": False,
+            "retryPolicy": "stop_no_retry_429_quota",
+            "operatorHint": "Stop this provider path and use the host fallback once; do not re-delegate.",
+        }
+    if reason == "devin_deadline_exceeded":
+        if has_run_id:
+            state_note = run_state or "UNOBSERVED"
+            return {
+                "deadlineClass": "deadline_exceeded",
+                "fallbackClass": "async_deadline_fallback",
+                "asyncFallback": True,
+                "retryPolicy": "no_redelegation_poll_existing_run_id",
+                "operatorHint": (
+                    "Use the fallback tool now; the existing run may finish later "
+                    f"(state={state_note}). Poll that runId instead of registering a duplicate."
+                ),
+            }
+        return {
+            "deadlineClass": "deadline_exceeded",
+            "fallbackClass": "deadline_unregistered_fallback",
+            "asyncFallback": False,
+            "retryPolicy": "no_automatic_retry",
+            "operatorHint": "Use the fallback tool now; no registered Devin run was observed.",
+        }
+    if reason == "devin_timeout":
+        return {
+            "deadlineClass": "bridge_timeout",
+            "fallbackClass": "bridge_timeout_fallback",
+            "asyncFallback": has_run_id,
+            "retryPolicy": "no_automatic_retry",
+            "operatorHint": "Use the fallback tool once; preserve any existing runId for later polling.",
+        }
+    return {
+        "deadlineClass": "not_deadline",
+        "fallbackClass": "sync_fallback" if route == "fallback" else "unclassified",
+        "asyncFallback": False,
+        "retryPolicy": "no_automatic_retry",
+        "operatorHint": "Use the declared fallback once and report the unresolved reason truthfully.",
+    }
+
+
+def annotate_research_output(output: Dict[str, Any]) -> Dict[str, Any]:
+    """Add explicit bounded-deadline and async-fallback metadata to a research receipt."""
+    facets_in = output.get("facets") if isinstance(output, dict) else []
+    rows = []
+    async_deadline_count = 0
+    deadline_count = 0
+    no_retry_count = 0
+    for facet in facets_in if isinstance(facets_in, list) else []:
+        row = dict(facet) if isinstance(facet, dict) else {}
+        row.update(classify_research_facet(row))
+        async_deadline_count += 1 if row.get("asyncFallback") is True else 0
+        deadline_count += 1 if row.get("deadlineClass") in {"deadline_exceeded", "bridge_timeout"} else 0
+        no_retry_count += 1 if row.get("reason") in RESEARCH_NO_RETRY_REASONS else 0
+        rows.append(row)
+    trace = dict(output.get("trace") or {})
+    budget_seconds = trace.get("devinBudgetSeconds")
+    trace["waitPolicy"] = "bounded_async_fallback"
+    trace["deadlinePolicy"] = {
+        "blockingBudgetSeconds": budget_seconds,
+        "devinTypicalCompletionSeconds": {
+            "min": RESEARCH_DEVIN_COMPLETION_RANGE_SEC[0],
+            "max": RESEARCH_DEVIN_COMPLETION_RANGE_SEC[1],
+        },
+        "onDeadline": "use_fallback_now_and_poll_existing_run_id",
+        "onAuthOrRateLimit": "stop_no_retry_401_403_429",
+    }
+    trace["deadlineFallbacks"] = deadline_count
+    trace["asyncDeadlineFallbacks"] = async_deadline_count
+    trace["noRetryStopFacets"] = no_retry_count
+    output["trace"] = trace
+    output["facets"] = rows
+    return output
 
 
 def check_status() -> Dict[str, Any]:
@@ -684,7 +788,8 @@ def main() -> int:
                             help="Short rewritten public question; repeat for distinct investigation facets")
     p_research.add_argument("--depth", choices=("quick", "parallel", "deep"), default="quick")
     p_research.add_argument("--recent", action="store_true", help="Use a 15-minute freshness window")
-    p_research.add_argument("--budget", type=int, help="Seconds to wait before returning a fallback action")
+    p_research.add_argument("--budget", type=int,
+                            help="Bounded seconds to wait before an async fallback action; existing runIds are preserved")
     p_research.add_argument("--dry-run", action="store_true", help="Plan without dispatch, network, or cache writes")
     p_research.add_argument("--model", default=None,
                             help="Explicit legacy Free switchback (swe-2-max or swe-2-flash-max); "
@@ -733,6 +838,7 @@ def main() -> int:
         except ValueError as error:
             print(str(error), file=sys.stderr)
             return 2
+        output = annotate_research_output(output)
         if args.host == "antigravity":
             for facet in output["facets"]:
                 if "fallbackTool" in facet:

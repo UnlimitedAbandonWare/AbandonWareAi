@@ -1,4 +1,5 @@
 """Regression tests for the session probe's local process and receipt evidence."""
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -7,7 +8,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
-from unittest.mock import Mock
+import unittest
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -35,6 +37,137 @@ def current_ticker():
     }
 
 
+def install_ticker(sub_root):
+    sub_root.mkdir(parents=True, exist_ok=True)
+    (sub_root / "devin_sub.py").touch()
+    return sub_root / "tick-runtime.json"
+
+
+class TickerHealthTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.tools = Path(stack.enter_context(TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, {"AWX_TOOLS_ROOT": str(self.tools)}))
+        os.environ.pop("DEVIN_SUB_ROOT", None)
+        self.sub = self.tools / "devin-sub"
+        self.runtime = install_ticker(self.sub)
+        self.watch = install_dispatcher(self.tools) / "last-watch.json"
+        write_receipt(self.watch, {"actions": []})
+        self.runs = self.sub / "runs"
+        self.runs.mkdir()
+
+    def write_index(self, ids=()):
+        write_receipt(self.sub / "active_index.json", {
+            "version": 5, "ids": list(ids), "sig": self.runs.stat().st_mtime_ns,
+        })
+
+    def write_run(self, state, *, verifies=()):
+        record = self.runs / "fixture-run" / "sub-run.json"
+        write_receipt(record, {"id": "fixture-run", "state": state, "verifies": list(verifies)})
+        self.write_index(["fixture-run"])
+        return record
+
+    def test_idle_clean_exit_is_healthy(self):
+        self.write_index()
+        row = ensure._check_devin_sub_receipt()
+        self.assertEqual(row["status"], "healthy")
+        self.assertEqual(row["detail"], "ticker-idle-clean")
+        self.assertFalse(row["tickerProcessLive"])
+        self.assertFalse(row["busyRunsPresent"])
+        self.assertTrue(row["tickerOrchestrationPositive"])
+        self.assertEqual(row["orchestrationSource"], "last-watch-json")
+
+    def test_live_runtime_pid_is_healthy(self):
+        pid = os.getpid()
+        ticker = current_ticker()
+        if os.name == "nt":
+            ticker["pidStart"] = ensure._pid_start_ticks_fast(pid)
+            self.assertIsNotNone(ticker["pidStart"])
+        self.write_run("RUNNING")
+        write_receipt(self.runtime, ticker)
+        row = ensure._check_devin_sub_receipt()
+        self.assertEqual(row["status"], "healthy")
+        self.assertEqual(row["detail"], f"tickRuntimePid={pid};alive=true")
+
+    def test_unindexed_small_queue_is_checked(self):
+        self.assertEqual(ensure._check_devin_sub_receipt()["detail"], "ticker-idle-clean")
+        self.write_run("PENDING")
+        (self.sub / "active_index.json").unlink()
+        row = ensure._check_devin_sub_receipt()
+        self.assertEqual(row["status"], "down")
+        self.assertTrue(row["busyRunsPresent"])
+
+    def test_missing_runtime_with_busy_work_is_down(self):
+        for state in ("RUNNING", "DISPATCHING", "PENDING"):
+            with self.subTest(state=state):
+                self.write_run(state)
+                row = ensure._check_devin_sub_receipt()
+                self.assertEqual(row["status"], "down")
+                self.assertTrue(row["busyRunsPresent"])
+
+    def test_dead_runtime_pid_with_busy_work_is_down(self):
+        self.write_run("PENDING")
+        write_receipt(self.runtime, {"pid": 12345})
+        with patch.object(ensure, "_pid_alive_fast", return_value=False):
+            row = ensure._check_devin_sub_receipt()
+        self.assertEqual(row["status"], "down")
+        self.assertEqual(row["detail"], "tickRuntimePid=12345;alive=false")
+
+    def test_missing_ticker_script_is_down_even_with_live_pid(self):
+        self.write_index()
+        (self.sub / "devin_sub.py").unlink()
+        for have_runtime in (False, True):
+            with self.subTest(have_runtime=have_runtime):
+                if have_runtime:
+                    write_receipt(self.runtime, current_ticker())
+                row = ensure._check_devin_sub_receipt()
+                self.assertEqual(row["status"], "down")
+                self.assertEqual(row["detail"], "devin-sub-script-missing")
+
+    def test_idle_requires_positive_orchestration_and_current_index(self):
+        self.write_index()
+        for payload in ({"unrelated": True}, {"actions": []}):
+            with self.subTest(payload=payload):
+                write_receipt(self.watch, payload)
+                if "actions" in payload:
+                    stale = time.time() - ensure.LATEST_RECEIPT_MAX_AGE_SEC - 1
+                    os.utime(self.watch, (stale, stale))
+                self.assertEqual(ensure._check_devin_sub_receipt()["status"], "down")
+        write_receipt(self.watch, {"actions": []})
+        (self.runs / "unindexed-run").mkdir()
+        self.assertEqual(ensure._check_devin_sub_receipt()["status"], "down")
+
+    def test_idle_watch_must_be_within_post_boot_freshness_window(self):
+        self.write_index()
+        now = time.time()
+        for age in (14 * 60, 16 * 60, -6 * 60):
+            with self.subTest(watch_age_seconds=age):
+                stamp = now - age
+                os.utime(self.watch, (stamp, stamp))
+                row = ensure._check_devin_sub_receipt()
+                expected = "ticker-idle-clean" if age == 14 * 60 else "ticker-orchestration-unverified"
+                self.assertEqual(row["detail"], expected)
+
+    def test_active_replica_and_verifier_prevent_idle(self):
+        record = self.write_run("DONE")
+        write_receipt(record.with_suffix(".json.replica"), {
+            "id": "fixture-run", "state": "DONE", "storageRevision": 1,
+            "verifies": [{"state": "RUNNING"}],
+        })
+        row = ensure._check_devin_sub_receipt()
+        self.assertEqual(row["status"], "down")
+        self.assertTrue(row["busyRunsPresent"])
+
+    def test_missing_config_or_malformed_runtime_cannot_prove_idle(self):
+        self.write_index()
+        (self.watch.parent / "dispatch.config.json").unlink()
+        self.assertEqual(ensure._check_devin_sub_receipt()["detail"], "dispatcher-config-missing")
+        install_dispatcher(self.tools)
+        self.runtime.write_text("{", encoding="utf-8")
+        self.assertEqual(ensure._check_devin_sub_receipt()["detail"], "tick-runtime-unreadable")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Win32 process handle semantics")
 def test_exited_process_with_retained_handle_is_down():
     with subprocess.Popen(
@@ -59,7 +192,7 @@ def test_live_pid_requires_matching_creation_ticks():
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 creation time comparison")
 def test_ticker_rejects_pid_reuse_in_legacy_kst_receipt(tools_root):
-    path = tools_root / "devin-sub" / "tick-runtime.json"
+    path = install_ticker(tools_root / "devin-sub")
     write_receipt(path, {"pid": os.getpid(), "startedAt": "2000-01-01 00:00:00 KST"})
 
     row = ensure._check_devin_sub_receipt()
@@ -70,7 +203,7 @@ def test_ticker_rejects_pid_reuse_in_legacy_kst_receipt(tools_root):
 @pytest.mark.skipif(os.name != "nt", reason="Win32 FILETIME identity")
 @pytest.mark.parametrize("field", ["pidStart", "startTicks"])
 def test_ticker_compares_exact_creation_identity(tools_root, field):
-    path = tools_root / "devin-sub" / "tick-runtime.json"
+    path = install_ticker(tools_root / "devin-sub")
     start = ensure._pid_start_ticks_fast(os.getpid())
     assert start is not None
     write_receipt(path, {**current_ticker(), field: start})
@@ -85,7 +218,7 @@ def test_ticker_compares_exact_creation_identity(tools_root, field):
 def test_ticker_uses_canonical_default_with_or_without_catalog(tools_root, monkeypatch):
     monkeypatch.delenv("AWX_TOOLS_ROOT")
     monkeypatch.setattr(ensure.Path, "home", lambda: tools_root)
-    write_receipt(tools_root / "grokbot-tools" / "devin-sub" / "tick-runtime.json", current_ticker())
+    write_receipt(install_ticker(tools_root / "grokbot-tools" / "devin-sub"), current_ticker())
     assert ensure._check_devin_sub_receipt()["status"] == "healthy"
 
     catalog = Mock()
@@ -95,9 +228,9 @@ def test_ticker_uses_canonical_default_with_or_without_catalog(tools_root, monke
 
 
 def test_explicit_ticker_root_wins_over_tools_default(tools_root, monkeypatch):
-    write_receipt(tools_root / "devin-sub" / "tick-runtime.json", {"pid": "invalid"})
+    write_receipt(install_ticker(tools_root / "devin-sub"), {"pid": "invalid"})
     override = tools_root / "override"
-    write_receipt(override / "tick-runtime.json", current_ticker())
+    write_receipt(install_ticker(override), current_ticker())
     monkeypatch.setenv("DEVIN_SUB_ROOT", f" {override} ")
 
     assert ensure._check_devin_sub_receipt()["status"] == "healthy"
@@ -120,7 +253,7 @@ def install_dispatcher(tools_root):
 
 def test_live_ticker_supersedes_cached_dispatcher_failure(tools_root, monkeypatch):
     install_dispatcher(tools_root)
-    write_receipt(tools_root / "devin-sub" / "tick-runtime.json", current_ticker())
+    write_receipt(install_ticker(tools_root / "devin-sub"), current_ticker())
     write_receipt(tools_root / "var" / "post-boot-recovery" / "latest.json", {
         "stages": [{"name": "health", "detail": {"statuses": {"devin-dispatcher": "down"}}}],
     })

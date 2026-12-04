@@ -162,6 +162,11 @@ public class SearchDecisionService {
             "(?:^|[.!?]\\h*|\\band\\h+)(?:please\\h+)?(?:cite|show|include)\\h+(?:the\\h+)?official\\h+"
                     + "(?:[\\p{L}\\p{N}][\\p{L}\\p{N}'’&.-]{0,30}\\h+){0,4}"
                     + "(?:web\\h+page|website|page|link)\\b");
+    private static final Pattern KOREAN_OFFICIAL_PAGE_CITATION = Pattern.compile(
+            "(?:^|[.!?。！？]\\s*)(?:그리고\\h+)?"
+                    + "(?:(?:https?://)?(?:[a-z0-9][a-z0-9-]{0,62}\\.)+[a-z]{2,24}(?:/\\S*)?\\h+(?:공식\\h*)?원문"
+                    + "|공식\\h*(?:원문|문서|자료|출처|페이지|웹사이트))(?:을|를)?\\h*"
+                    + "(?:본문(?:에|에서)\\h+)?인용(?:해\\h*(?:줘|주세요)|하세요)(?=$|[\\s.!?。！？])");
     private static final String BARE_ENTITY_WORD = "[A-Z][a-z]{1,23}(?:[A-Z][a-z]{1,23})?";
     private static final Pattern BARE_ENGLISH_ENTITY = Pattern.compile(BARE_ENTITY_WORD
             + "(?:[ \\t]+" + BARE_ENTITY_WORD + "){1,3}[ \\t]+(?:" + BARE_ENTITY_WORD + "|[A-Z]{2,8})");
@@ -279,17 +284,18 @@ public class SearchDecisionService {
                         && !priorAttribute && !intent.hasStalenessRecheckCue();
                 DefinitionIntent definition = selfContained || volatileFact ? DefinitionIntent.NONE
                         : classifyDefinition(query, intent.normalizedQuery(), inferSearchFromGeneralQuestion);
+                boolean officialPageCitation = !selfContained && hasOfficialPageCitationIntent(query, q);
                 Freshness freshness = volatileFact ? Freshness.VOLATILE_FACT
-                        : selfContained || definition == DefinitionIntent.GENERAL_CONCEPT
+                        : selfContained || (definition == DefinitionIntent.GENERAL_CONCEPT && !officialPageCitation)
                                 ? Freshness.STABLE_KNOWLEDGE : Freshness.UNSPECIFIED;
                 boolean namedSubject = QueryTypeHeuristics.recommendationEntityQuestion(query) != null
                         || QueryTypeHeuristics.scopedEntityQuestion(query) != null
                         || (admitBareEntity && isBareEnglishEntity(query))
                         || (!selfContained && !stableConcept && hasExternalTechnicalDocIntent(query, q));
                 boolean publicEvidence = PUBLIC_EVIDENCE_INTENT.matcher(q).find();
-                boolean explicitLookup = hasExplicitDocumentLookupIntent(query) || (sessionContext
+                boolean explicitLookup = officialPageCitation || hasExplicitDocumentLookupIntent(query) || (sessionContext
                         ? hasSessionWebCommand(query)
-                        : hasExplicitWebLookupIntent(q) || hasOfficialPageCitationIntent(query, q));
+                        : hasExplicitWebLookupIntent(q));
                 var selection = DynamicRagRoutePolicy.select(intent, freshness, definition,
                         explicitLookup, hasFactVerificationIntent(q) || publicEvidence,
                         namedSubject, hasLocalOrRecommendationIntent(q), sessionContext,
@@ -369,24 +375,28 @@ public class SearchDecisionService {
     }
 
     private static boolean hasOfficialPageCitationIntent(String query, String lowerCase) {
-        if (!OFFICIAL_PAGE_CITATION.matcher(lowerCase).find()) return false;
-        String command = unquotedSearchCommand(query);
-        return OFFICIAL_PAGE_CITATION.matcher(command).find() && !SESSION_WEB_PROHIBITION.matcher(command).find();
+        // Analyze the Korean source command before sentence normalization can split a bare host at its dots.
+        boolean korean = query != null && KOREAN_OFFICIAL_PAGE_CITATION.matcher(query.toLowerCase(Locale.ROOT)).find();
+        if (!korean && !OFFICIAL_PAGE_CITATION.matcher(lowerCase).find()) return false;
+        String command = unquotedSearchCommand(query, korean);
+        return !SESSION_WEB_PROHIBITION.matcher(command).find()
+                && !KOREAN_SEARCH_PROHIBITION.matcher(command).find()
+                && (OFFICIAL_PAGE_CITATION.matcher(command).find() || KOREAN_OFFICIAL_PAGE_CITATION.matcher(command).find());
     }
 
     private static boolean hasExplicitDocumentLookupIntent(String query) {
         return WebSearchRetriever.requestsOfficialDocument(query)
-                && !SESSION_WEB_PROHIBITION.matcher(unquotedSearchCommand(query)).find();
+                && !SESSION_WEB_PROHIBITION.matcher(unquotedSearchCommand(query, false)).find();
     }
 
     private static boolean hasSessionWebCommand(String query) {
-        String command = unquotedSearchCommand(query);
+        String command = unquotedSearchCommand(query, false);
         return SESSION_WEB_COMMAND.matcher(command).find() && !SESSION_WEB_PROHIBITION.matcher(command).find();
     }
 
-    private static String unquotedSearchCommand(String query) {
+    private static String unquotedSearchCommand(String query, boolean preservePunctuation) {
         var normalized = com.example.lms.nlp.KoreanQueryNormalizer.normalize(query);
-        String command = normalized.normalized();
+        String command = preservePunctuation ? normalized.raw() : normalized.normalized();
         for (String span : normalized.protectedSpans().values()) {
             if ("\"'“‘「『`~".indexOf(span.charAt(0)) >= 0) command = command.replace(span, " ");
         }

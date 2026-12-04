@@ -268,5 +268,81 @@ class FleetAutoRouteIntegrationTests(unittest.TestCase):
         self.assertEqual(cap_state["admissionSource"], "test-src")
 
 
+class PositiveToolReuseTests(unittest.TestCase):
+    def candidate(self, **overrides):
+        row = {
+            "id": "playwright", "probe_status": "available", "configured": True,
+            "allowed_scope": "read-only", "suitability": 70, "est_latency_ms": 0,
+            "est_token_overhead": 0, "cost_tier": "free", "transport": "test",
+        }
+        row.update(overrides)
+        return row
+
+    def test_positive_boost_is_capped_contextual_and_post_eligibility(self):
+        task = {"capability": "browser_verify", "access": "read-only", "surface": "browser"}
+        history = {"tool:playwright": {
+            "positiveBoost": 40.0, "capability": "browser_verify", "surface": "browser",
+            "access": "read-only", "evidenceRefs": ["trace/r1/result.json:1"],
+        }}
+        base, eligible, _ = router.score_candidate_tool(self.candidate(), task=task, history=None)
+        boosted, boosted_eligible, _ = router.score_candidate_tool(self.candidate(), task=task, history=history)
+        self.assertTrue(eligible and boosted_eligible)
+        self.assertEqual(round(boosted - base, 2), router.POSITIVE_BOOST_TRIAL_CAP)
+
+        wrong_context = {"capability": "code_edit", "access": "read-only", "task_class": "python_script_edit"}
+        wrong, wrong_eligible, _ = router.score_candidate_tool(self.candidate(), task=wrong_context, history=history)
+        self.assertTrue(wrong_eligible)
+        self.assertEqual(wrong, base)
+
+        blocked, blocked_eligible, reason = router.score_candidate_tool(
+            self.candidate(probe_status="429"), task=task, history=history)
+        self.assertEqual((blocked, blocked_eligible, reason), (-1000.0, False, "non_retryable_429"))
+
+    def test_needs_confirm_unverified_done_and_duplicate_receipts_get_zero_or_one_win(self):
+        task = {"capability": "browser_verify", "access": "read-only", "surface": "browser"}
+        base = router.score_candidate_tool(self.candidate(), task=task, history=None)[0]
+        for bad in (
+            {"state": "NEEDS_CONFIRM", "accepted": True, "acceptanceStatus": "PASS", "positiveBoost": 8},
+            {"state": "DONE", "positiveBoost": 8},
+        ):
+            score = router.score_candidate_tool(self.candidate(), task=task, history={"playwright": bad})[0]
+            self.assertEqual(score, base)
+
+        receipt = {
+            "run_id": "r1", "attempt_id": 1, "accepted": True, "acceptanceStatus": "PASS",
+            "capability": "browser_verify", "surface": "browser", "access": "read-only",
+        }
+        history = {"playwright": {"receipts": [receipt, dict(receipt)]}}
+        score = router.score_candidate_tool(self.candidate(), task=task, history=history)[0]
+        self.assertEqual(round(score - base, 2), 3.0)
+
+        combined = {"playwright": {"positiveBoost": 4.0, "capability": "browser_verify", "receipts": [receipt]}}
+        combined_score = router.score_candidate_tool(self.candidate(), task=task, history=combined)[0]
+        self.assertEqual(round(combined_score - base, 2), 4.0)
+
+    def test_tool_route_rows_expose_positive_audit_metadata(self):
+        task = {"capability": "browser_verify", "access": "read-only", "surface": "browser"}
+        history = {"tool:playwright": {
+            "positiveBoost": 5.0, "capability": "browser_verify", "surface": "browser",
+            "access": "read-only", "evidenceRefs": ["artifact/result.json:3"],
+        }}
+        plan = router.resolve_tool_route(task, registry=[self.candidate()], history=history)
+        self.assertEqual(plan["primary"]["positiveBoost"], 5.0)
+        self.assertEqual(plan["primary"]["positiveBoostSource"], "aggregate")
+        self.assertEqual(plan["primary"]["positiveEvidenceRefs"], ["artifact/result.json:3"])
+
+    def test_allocator_nested_context_shape_is_matched_before_boosting(self):
+        nested = {"arms": {"tool:playwright": {"positiveBoost": 9.0, "contexts": {"k": {
+            "context": {"capability": "browser_verify", "access": "read-only", "surface": "browser"},
+            "positiveBoost": 9.0, "evidenceRefs": ["trace/r1/evidence.json:2"],
+        }}}}}
+        browser_task = {"capability": "browser_verify", "access": "read-only", "surface": "browser"}
+        edit_task = {"capability": "code_edit", "access": "read-only", "task_class": "python_script_edit"}
+        base_browser = router.score_candidate_tool(self.candidate(), task=browser_task)[0]
+        base_edit = router.score_candidate_tool(self.candidate(), task=edit_task)[0]
+        self.assertEqual(round(router.score_candidate_tool(self.candidate(), task=browser_task, history=nested)[0] - base_browser, 2), 9.0)
+        self.assertEqual(router.score_candidate_tool(self.candidate(), task=edit_task, history=nested)[0], base_edit)
+
+
 if __name__ == "__main__":
     unittest.main()

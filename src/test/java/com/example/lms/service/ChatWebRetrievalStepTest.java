@@ -179,6 +179,55 @@ class ChatWebRetrievalStepTest {
     }
 
     @Test
+    void terminalProviderReceiptStopsRemainingBranchesAndRetainsEvidence() {
+        String question = "Sensor battery capacity";
+        var request = new ChatWebRetrievalStep.Request(question, List.of(question, "Sensor battery voltage"),
+                9, 42L, Map.of("rag.dynamic.route", DynamicRagRoute.WEB_SEARCH_RAG),
+                OrchestrationHints.builder().allowWeb(true).build(), false, null, true, false);
+
+        for (int status : List.of(200, 401, 403, 429)) {
+            TraceStore.clear();
+            var calls = new AtomicInteger();
+            var result = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), null, q -> {
+                if (calls.incrementAndGet() == 1) {
+                    TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", status)));
+                    return FOUND;
+                }
+                return List.of(Content.from("second branch evidence"));
+            }, () -> false);
+
+            int expected = status == 200 ? 2 : 1;
+            assertEquals(expected, calls.get(), "provider receipt " + status);
+            assertEquals(expected, result.size(), "retained result count for receipt " + status);
+            assertSame(FOUND.get(0), result.get(0));
+        }
+    }
+
+    @Test
+    void standardSearchOnlyFollowsAnalyzeWhenReceiptIsNonterminal() {
+        String question = "Sensor battery capacity";
+        var request = new ChatWebRetrievalStep.Request(question, List.of(question), 9, 42L,
+                Map.of("rag.dynamic.route", DynamicRagRoute.WEB_SEARCH_RAG, "searchMode", "FORCE_DEEP"),
+                OrchestrationHints.builder().allowWeb(true).build(), false, null, true, false);
+
+        for (int status : List.of(200, 401, 403, 429)) {
+            TraceStore.clear();
+            var standardCalls = new AtomicInteger();
+            var result = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"), q -> {
+                TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", status)));
+                return List.of();
+            }, q -> {
+                standardCalls.incrementAndGet();
+                return FOUND;
+            }, () -> false);
+
+            int expected = status == 200 ? 1 : 0;
+            assertEquals(expected, standardCalls.get(), "provider receipt " + status);
+            assertEquals(expected, result.size());
+        }
+    }
+
+    @Test
     void logicallyEquivalentButInexactQueryDoesNotReusePrefetch() {
         String prepared = "Sensor   battery capacity";
         var metadata = validPrefetchMetadata(prepared,

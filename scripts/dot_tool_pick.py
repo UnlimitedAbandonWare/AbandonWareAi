@@ -3316,6 +3316,61 @@ def _uaw_field(root: Path, keys, chosen: Optional[str] = None,
     return info
 
 
+def _load_positive_stats(root: Path) -> dict:
+    """Read cached patternReuse positive stats cleanly without scanning raw traces."""
+    try:
+        try:
+            from orch.dyn.adaptive_allocator import load_allocation_strategy
+        except ImportError:
+            from scripts.orch.dyn.adaptive_allocator import load_allocation_strategy  # type: ignore
+        strategy = load_allocation_strategy(repo_root=Path(root))
+        reuse = strategy.get("patternReuse") if isinstance(strategy, dict) else None
+        return reuse if isinstance(reuse, dict) else {}
+    except Exception:
+        return {}
+
+
+def _vibe_router_fallback(root: Path, ask: str, router_cmd: str, reason: str) -> dict:
+    """Resolve the read-only vibe-router fallback in-process, fail-soft and auditably."""
+    meta = {
+        "reason": reason,
+        "command": router_cmd,
+        "status": "not_run",
+        "executionStatus": "NOT_RUN",
+        "via": "command",
+    }
+    try:
+        try:
+            import demo1_vibe_skill_router as vibe_router
+        except ImportError:
+            from scripts import demo1_vibe_skill_router as vibe_router
+        index_path = Path(root) / vibe_router.DEFAULT_INDEX
+        if not index_path.is_file():
+            meta["status"] = "unavailable"
+            meta["errorType"] = "index-missing"
+            return meta
+        positive_stats = _load_positive_stats(Path(root))
+        resolved = vibe_router.resolve(
+            vibe_router.load_index(root, vibe_router.DEFAULT_INDEX),
+            ask,
+            root,
+            positive_stats=positive_stats or None,
+        )
+        if isinstance(resolved, dict):
+            meta["status"] = "error" if resolved.get("status") == "error" else "resolved"
+            meta["via"] = resolved.get("via") or ("error" if resolved.get("status") == "error" else "match")
+            for key in ("intent", "primary", "optional", "score", "access", "readOnly", "notes", "reason", "positiveTieBreak"):
+                if key in resolved and resolved.get(key) is not None:
+                    meta[key] = resolved.get(key)
+            if resolved.get("status") == "error":
+                meta["errorType"] = resolved.get("reason") or "router-error"
+        return meta
+    except Exception as exc:
+        meta["status"] = "error"
+        meta["errorType"] = type(exc).__name__
+        return meta
+
+
 def pick(root: Path, ask: str, for_agent: Optional[str] = None,
          uaw_cached_only: bool = True) -> dict:
     # [WHY 2026-11-10] fail-soft: 비문자열 ask는 빈 ask로 강등해 no-match
@@ -3339,9 +3394,10 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
     if not scored:
         # [WHY 2026-11-10] Zero-Miss Fallback: agent_tool_find 2차 탐색으로
         # intent: None 탈락 방지 및 에이전트 도구 원스톱 제공
+        atf_error = None
         try:
             import agent_tool_find as atf
-            found = atf.find(ask, root=root, agent=for_agent)
+            found = atf.find(root, ask, agent=for_agent)
             if found and found.get("toolId") and found.get("verifiedExisting"):
                 tool_id = found["toolId"]
                 cmd = _resolve_ask_cmd(found["command"], ask)
@@ -3367,10 +3423,15 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
                     "missingPaths": [],
                     "syntaxHint": found.get("syntaxHint") or cmd,
                     "bridge": "agent_tool_find",
+                    "matchStatus": "static-no-match-atf-hit",
+                    "routerFallback": {
+                        **_vibe_router_fallback(root, ask, _resolve_ask_cmd(ROUTER_FALLBACK, ask), "static-no-match-atf-hit"),
+                        "agentToolFind": {"status": "hit", "toolId": tool_id},
+                    },
                     **({"uawDynamic": uaw_dyn} if uaw_dyn else {}),
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            atf_error = type(exc).__name__
 
         # [WHY 2026-10-25] Firepower-first routing: on a no-match ask, probe the
         # fallback ladder once and surface the first runnable command instead
@@ -3380,9 +3441,13 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
                                     for e in TRIGGERS],
                              cached_only=uaw_cached_only)
         router_cmd = _resolve_ask_cmd(ROUTER_FALLBACK, ask)
+        router_fallback = _vibe_router_fallback(root, ask, router_cmd, "static-and-atf-no-match")
+        router_fallback["agentToolFind"] = ({"status": "error", "errorType": atf_error} if atf_error else {"status": "no-verified-tool-match"})
         return {
             "schemaVersion": SCHEMA, "ask": ask[:200], "intent": None,
             "skill": None, "priority": "unranked", "frequencyRank": 99,
+            "matchStatus": "static-and-atf-no-match",
+            "routerFallback": router_fallback,
             "primaryCommand": router_cmd,
             "routeMode": _route_mode(router_cmd),
             "fallbacks": [_resolve_ask_cmd(SCAN_FALLBACK, ask),

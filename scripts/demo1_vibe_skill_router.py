@@ -746,7 +746,36 @@ def _invariant_guards(index):
     return list((index.get("auto_promote") or {}).get("invariant_guards") or [])
 
 
-def resolve(index, user_text, root="."):
+def _positive_weight(entry, positive_stats):
+    """Bounded optional positive-evidence weight used only as an exact-score tie-breaker."""
+    def number(value):
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    def value_weight(value):
+        if isinstance(value, dict):
+            direct = number(value.get("positiveBoost") or value.get("positive_boost") or value.get("boost"))
+            if direct:
+                return direct
+            return 3.0 * number(value.get("firstPassVerifiedWins") or value.get("verifiedWins"))
+        return number(value)
+    names = [entry.get("intent"), entry.get("primary_skill"), entry.get("optional_skill")]
+    names.extend(f"skill:{name}" for name in (entry.get("primary_skill"), entry.get("optional_skill")) if name)
+    weight = value_weight({"positiveBoost": entry.get("positiveBoost"), "verifiedWins": entry.get("verifiedWins")})
+    if isinstance(positive_stats, dict):
+        sources = [positive_stats]
+        for key in ("intents", "skills", "arms"):
+            if isinstance(positive_stats.get(key), dict):
+                sources.append(positive_stats[key])
+        for source in sources:
+            for name in names:
+                if name in source:
+                    weight = max(weight, value_weight(source.get(name)))
+    return min(10.0, max(0.0, weight))
+
+
+def resolve(index, user_text, root=".", positive_stats=None):
     text = _norm(_recommendation_text(user_text, index))
     families = index.get("families") or {}
     defaults = index.get("default_forbid_families") or []
@@ -771,7 +800,11 @@ def resolve(index, user_text, root="."):
     # any scored explicit intent outranks generic intents regardless of score
     # (e.g. "PatchDrop" must not lose to source-write's `patch` substring).
     pool = [pair for pair in scored if pair[1].get("explicit")] or scored
-    best = max(pool, key=lambda pair: pair[0])[1] if pool else None
+    positive_weights = {id(entry): _positive_weight(entry, positive_stats) for _, entry in pool}
+    best_pair = max(pool, key=lambda pair: (pair[0], positive_weights.get(id(pair[1]), 0.0))) if pool else None
+    best = best_pair[1] if best_pair else None
+    positive_weight = positive_weights.get(id(best), 0.0) if best else 0.0
+    positive_tie = bool(best_pair and positive_weight > 0 and sum(1 for score_, _entry in pool if score_ == best_pair[0]) > 1)
     score = max((s for s, _ in scored), default=0)
     soft_score = 0
 
@@ -868,6 +901,11 @@ def resolve(index, user_text, root="."):
         "redirects": {},
         "notes": best.get("notes"),
     }
+    for key in ("access", "executionStatus", "readOnly", "evidenceRequirements"):
+        if key in best:
+            result[key] = best[key]
+    if positive_tie:
+        result["positiveTieBreak"] = {"weight": positive_weight, "cap": 10.0, "scope": "exact-score-tie-only"}
     if tier != "tier0_light":
         result["tier"] = tier
         result["tierSignals"] = tier_hits

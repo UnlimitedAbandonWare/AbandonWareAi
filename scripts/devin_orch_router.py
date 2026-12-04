@@ -40,6 +40,7 @@ _DOC_CFG_RE = re.compile(r"(?:\.md$|\.txt$|\.ya?ml$|^docs/|^\.agents/)", re.I)
 
 NON_RETRYABLE_STATUSES = frozenset({"auth_failed", "rate_limited", "401", "403", "429", "quota"})
 UNAVAILABLE_STATUSES = frozenset({"unavailable", "not_configured"})
+POSITIVE_BOOST_TRIAL_CAP = 10.0
 
 # Baseline tool characteristics: (suitability, est_latency_ms, est_token_overhead, cost_tier, scope)
 _TOOL_PRIORS: dict[str, tuple[int, int, int, str, str]] = {
@@ -167,6 +168,151 @@ def _load_registry_candidates(capability: str, scope: str | None = None, registr
     return ([_normalize_candidate(cid) for cid in fallback_ids], False)
 
 
+def _float_or_zero(value) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _positive_history_entry(history: dict | None, cid: str) -> dict:
+    if not isinstance(history, dict):
+        return {}
+    sources = []
+    if isinstance(history.get("arms"), dict):
+        sources.append(history["arms"])
+    sources.append(history)
+    for source in sources:
+        for key in (cid, f"tool:{cid}", f"provider:{cid}", f"executor:{cid}"):
+            row = source.get(key)
+            if isinstance(row, dict):
+                return row
+    return {}
+
+
+def _field(row: dict, *names: str, default=""):
+    for name in names:
+        if row.get(name) is not None:
+            return row.get(name)
+    return default
+
+
+def _positive_entry_suppressed(row: dict) -> bool:
+    state = str(row.get("state") or "").upper()
+    outcome = str(row.get("outcome") or "").lower()
+    status = str(_field(row, "acceptanceStatus", "acceptance_status")).upper()
+    if state == "NEEDS_CONFIRM" or outcome in {"fail", "failed", "error", "timeout", "hold", "partial"}:
+        return True
+    if row.get("accepted") is False or _field(row, "verifierPassed", "verifier_passed") is False:
+        return True
+    if status and status != "PASS":
+        return True
+    verified = row.get("accepted") is True or _field(row, "verifierPassed", "verifier_passed") is True or status == "PASS"
+    return bool(state == "DONE" and not verified)
+
+
+def _browserish(value: str) -> bool:
+    text = str(value or "").lower()
+    return any(word in text for word in ("browser", "ui", "gui", "playwright", "screenshot", "dom"))
+
+
+def _positive_context_matches(row: dict, task: dict | None) -> bool:
+    if isinstance(row.get("context"), dict):
+        flattened = dict(row["context"])
+        flattened.update({key: value for key, value in row.items() if key != "context"})
+        row = flattened
+    task = task or {}
+    capability = _infer_capability(task)
+    task_access = str(task.get("access") or "read-only").lower()
+    task_surface = str(_field(task, "surface", "uiSurface", default="") or "").lower()
+    task_class = str(_field(task, "task_class", "taskClass", default="") or "").lower()
+    failure = str(_field(task, "failureSignature", "failure_signature", "failureClass", default="") or "").lower()
+    unknown = {"", "unknown", "none", "null", "all"}
+    row_cap = str(row.get("capability") or "").lower()
+    if row_cap and row_cap not in unknown and row_cap != capability:
+        return False
+    row_access = str(row.get("access") or "").lower()
+    if row_access and row_access not in unknown and row_access != task_access:
+        return False
+    row_surface = str(_field(row, "surface", "verifier_surface", "verifierSurface", default="") or "").lower()
+    if row_surface and row_surface not in unknown:
+        if _browserish(row_surface):
+            if not (_browserish(capability) or _browserish(task_surface)):
+                return False
+        elif not task_surface or row_surface != task_surface:
+            return False
+    row_class = str(_field(row, "task_class", "taskClass", default="") or "").lower()
+    if row_class and row_class not in unknown and (not task_class or row_class != task_class):
+        return False
+    row_failure = str(_field(row, "failureSignature", "failure_signature", "failureClass", default="") or "").lower()
+    if row_failure and row_failure not in unknown and (not failure or row_failure != failure):
+        return False
+    if row.get("browserVerified") is True or row.get("browser_verified") is True:
+        return _browserish(capability) or _browserish(task_surface)
+    if (row.get("lowRework") is True or row.get("low_rework") is True) and "edit" in row_access:
+        return task_access == "edit"
+    if row.get("rootCauseFixed") is True or row.get("root_cause_fixed") is True:
+        if row_failure and failure:
+            return row_failure == failure
+        return bool(row_class and task_class and row_class == task_class)
+    return True
+
+
+def _positive_rows(entry: dict, task: dict | None) -> list[dict]:
+    contexts = entry.get("contexts")
+    rows = [r for r in contexts.values() if isinstance(r, dict)] if isinstance(contexts, dict) else [entry]
+    return [row for row in rows if _positive_context_matches(row, task)]
+
+
+def _positive_receipt_verified(receipt: dict) -> bool:
+    if _positive_entry_suppressed(receipt):
+        return False
+    status = str(_field(receipt, "acceptanceStatus", "acceptance_status")).upper()
+    return bool(receipt.get("accepted") is True and (status == "PASS" or _field(receipt, "verifierPassed", "verifier_passed") is True))
+
+
+def _positive_adjustment(cid: str, task: dict | None, history: dict | None) -> dict:
+    zero = {"positiveBoost": 0.0, "positiveBoostCap": POSITIVE_BOOST_TRIAL_CAP, "positiveEvidenceRefs": [], "positiveBoostSource": "none", "positiveContextCount": 0}
+    entry = _positive_history_entry(history, cid)
+    if not entry or _positive_entry_suppressed(entry):
+        return zero
+    rows = _positive_rows(entry, task)
+    if not rows:
+        return zero
+    refs: list[str] = []
+    for row in rows:
+        for ref in (row.get("evidenceRefs") or row.get("evidence_refs") or []):
+            if isinstance(ref, str) and ref and ref not in refs:
+                refs.append(ref)
+    aggregate_values = [_float_or_zero(_field(row, "positiveBoost", "positive_boost", default=0.0)) for row in rows]
+    if any(value > 0 for value in aggregate_values):
+        boost = sum(aggregate_values)
+        source = "aggregate"
+    else:
+        receipts = entry.get("receipts") if isinstance(entry.get("receipts"), list) else []
+        seen: set[tuple[str, str]] = set()
+        wins = 0
+        for receipt in receipts:
+            if not isinstance(receipt, dict) or not _positive_receipt_verified(receipt) or not _positive_context_matches(receipt, task):
+                continue
+            key = (str(receipt.get("run_id") or receipt.get("runId") or ""), str(receipt.get("attempt_id") or receipt.get("attemptId") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            wins += 1
+        if wins:
+            boost = 3.0 * wins
+            source = "receipts"
+        else:
+            count = _float_or_zero(_field(entry, "firstPassVerifiedWins", "verifiedWins", default=0.0))
+            boost = 3.0 * count if count > 0 else 0.0
+            source = "verified-count" if count > 0 else "none"
+    boost = min(POSITIVE_BOOST_TRIAL_CAP, max(0.0, boost))
+    if boost <= 0.0:
+        return zero
+    return {"positiveBoost": round(boost, 2), "positiveBoostCap": POSITIVE_BOOST_TRIAL_CAP, "positiveEvidenceRefs": refs[:3], "positiveBoostSource": source, "positiveContextCount": len(rows)}
+
+
 def score_candidate_tool(candidate: dict, task: dict | None = None, history: dict | None = None) -> tuple[float, bool, str]:
     """Return (score, eligible, skip_reason) using availability, suitability, latency, tokens, cost, and history."""
     cand = _normalize_candidate(candidate)
@@ -196,6 +342,8 @@ def score_candidate_tool(candidate: dict, task: dict | None = None, history: dic
         score -= 15.0
     failures = int(((history or {}).get(cid) or {}).get("failures") or 0)
     score -= float(failures * 18)
+    positive = _positive_adjustment(cid, task, history)
+    score += float(positive["positiveBoost"])
     return (round(score, 2), True, "")
 
 
@@ -240,6 +388,11 @@ def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None =
             "est_token_overhead": cand["est_token_overhead"],
             "score": score,
         }
+        positive = _positive_adjustment(cand["id"], task, history) if eligible else {"positiveBoost": 0.0, "positiveEvidenceRefs": [], "positiveBoostSource": "blocked", "positiveContextCount": 0}
+        row["positiveBoost"] = positive["positiveBoost"]
+        row["positiveBoostSource"] = positive.get("positiveBoostSource", "none")
+        if positive.get("positiveEvidenceRefs"):
+            row["positiveEvidenceRefs"] = positive["positiveEvidenceRefs"]
         if cand.get("provider"):
             row["provider"] = cand["provider"]
         if eligible:

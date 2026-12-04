@@ -562,6 +562,36 @@ test("inline citation popovers frame answer excerpts and clamp their measured po
   assert.equal(popover.style["--citation-anchor-x"], "140px");
 });
 
+test("graph attachment citations show the same source location after restoration", () => {
+  const answerText = "The relay feeds the controller [V1].";
+  const evidence = [{ marker: "V1", kind: "KG", title: "relations.txt", attachment: {
+    sourceId: "attachment:aa2f3f20-09a2-41af-a154-097704ee2950", filename: "relations.txt", revision: 2,
+    role: "DATA_ONLY", locator: "L2-3:10-48"
+  } }];
+
+  for (const restored of [false, true]) {
+    const doc = createDocument();
+    const graph = create({ document: doc });
+    const { answer, body } = addAnswer(doc, answerText);
+    if (restored) {
+      answer.dataset.sessionId = "44";
+      answer.dataset.turnId = "901";
+      assert.equal(graph.restore(answer, { sessionId: 44, turnId: 901, evidence, answerText }).status, "ready");
+    } else {
+      finalizeEvidence(graph, answer, evidence, answerText);
+    }
+    const control = body.querySelector('[data-role="inline-citation"]');
+    const popover = body.querySelector('.citation-popover');
+    assert.equal(control.localName, "button");
+    assert.equal(control.getAttribute("popovertarget"), popover.id);
+    assert.match(popover.getAttribute("aria-label"), /relations\.txt/);
+    const location = popover.querySelector('[data-role="citation-source-location"]');
+    assert.equal(location?.textContent, "L2-3:10-48");
+    assert.equal(popover.querySelector("a"), null);
+    assert.doesNotMatch(attributeTrail(popover), /aa2f3f20/);
+  }
+});
+
 test("WeakMap ownership keeps answer evidence isolated and raw run identity out of the DOM", () => {
   const doc = createDocument();
   const graph = create({ document: doc });

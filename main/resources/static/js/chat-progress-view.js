@@ -715,8 +715,10 @@
     const verificationStatus = typeof facts?.['finalAnswer.verificationStatus'] === 'string'
       ? facts['finalAnswer.verificationStatus'].toLowerCase() : '';
     const searchSucceeded = providerHit || (promptWebCount ?? 0) > 0 || (citableCount ?? 0) > 0;
-    const verificationIncomplete = searchSucceeded && publicEvidenceCount === 0
+    const citationLinkIncomplete = searchSucceeded && publicEvidenceCount === 0 && verificationStatus === 'pass';
+    const verificationIncomplete = searchSucceeded && publicEvidenceCount === 0 && !citationLinkIncomplete
       && (facts?.['finalAnswer.releaseStatus'] === 'UNVERIFIED'
+        || facts?.['finalAnswer.releaseStatus'] === 'REJECT'
         || ['partial', 'insufficient', 'unknown', 'fail_soft', 'rejected', 'inconsistent'].includes(verificationStatus));
     const verifiedComplete = searchSucceeded && publicEvidenceCount > 0
       && facts?.['finalAnswer.releaseStatus'] === 'APPROVE'
@@ -731,6 +733,7 @@
       [evidenceFallback, '근거 폴백', 'strike'],
       [degraded && !evidenceFallback, '근거만 반환', 'bypass'],
       [held, '답변 보류', 'strike'],
+      [citationLinkIncomplete, '검색 자료 확보 · 출처 연결 미완료', 'bypass'],
       [verificationIncomplete, '검색 자료 확보 · 답변 검증 미완료', 'bypass'],
       [verifiedComplete, '검색 근거 검증 완료', ''],
       [searchFailed, '검색 호출 실패', 'bypass'],
@@ -749,7 +752,8 @@
       badge.textContent = text;
       view.badges.append(badge);
     }
-    const attention = held || degraded || fallback || evidenceFallback || searchFailed || methodFailed || verificationIncomplete;
+    const attention = held || degraded || fallback || evidenceFallback || searchFailed || methodFailed
+      || verificationIncomplete || citationLinkIncomplete;
     view.panel.classList.toggle('chat-mechanism-attention', attention);
     if (!view.restored && !view.disclosureSet && attention) {
       view.disclosureSet = true;

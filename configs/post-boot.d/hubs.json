@@ -5,6 +5,8 @@
     "excluded": ["Antigravity"],
     "comment": "Antigravity IDE and CLI are started only by the user in the official app. Keep them out of hubs, scheduled-task recovery, and health probes. This owner never accesses or reuses Antigravity OAuth state."
   },
+  "overlapPolicy": "Use one delayed logon trigger per hub and MultipleInstancesPolicy IgnoreNew. Keep boot and time triggers out of the replacement tasks to prevent the overlap seen in legacy tasks with result 0x800710E0. Check hub health and attach to an existing launcher before attempting a start.",
+  "note": "Each launcher.workingDirectory sets the scheduled action's Start in directory and is passed through when the recovery loader observes the owner-managed hub.",
   "projectRoot": "C:\\AbandonWare\\demo-1\\demo-1\\src",
   "owner": {
     "script": "scripts\\post_boot_hubs_ctl.ps1",

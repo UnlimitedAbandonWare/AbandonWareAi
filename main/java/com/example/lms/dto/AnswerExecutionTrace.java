@@ -110,8 +110,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             Map.entry("chat.subsystem.agentOrchState", SUBSYSTEM_STATES),
             Map.entry("web.codex.control", Set.of("auto", "live", "indexed", "off", "only")),
             Map.entry("web.codex.mode", Set.of("live", "cached", "indexed", "disabled", "off")),
-            Map.entry("chat.evidence.deliveryState", Set.of("NOT_REQUESTED", "NO_RAW_RESULTS",
-                    "FILTERED_BEFORE_PROMPT", "PROMOTED_WITHHELD_AT_RELEASE", "DELIVERED_TO_ANSWER")),
+            Map.entry("chat.evidence.deliveryState", Set.of("NOT_REQUESTED", "NOT_OBSERVED", "NO_RAW_RESULTS",
+                    "FILTERED_BEFORE_PROMPT", "PROMPT_CONTEXT_WITHOUT_PROMOTION",
+                    "PROMOTED_WITHHELD_AT_RELEASE", "DELIVERED_TO_ANSWER")),
             Map.entry("chat.subsystem.codexReason", Set.of("VERIFIED_OK", "CLIENT_CANCELLED",
                     "BUDGET_EXHAUSTED", "PROVIDER_BUSY", "PROVIDER_ERROR", "AUTH_OR_QUOTA", "POLICY_SKIPPED",
                     "NO_RELEVANT_EVIDENCE")),
@@ -178,6 +179,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "webSearch.namedOfficialChapterFetch",
             "webSearch.namedOfficialPassageSupplement",
             "prompt.citableEvidenceCount", "prompt.webCount", "prompt.ragCount", "prompt.localDocsCount",
+            "prompt.searchEvidenceRenderedCount",
             "attachment.media.frameCount",
             "rag.evidence.promotion.candidateCount", "rag.evidence.promotion.citableLocatorCount",
             "rag.evidence.promotion.distinctCitableLocatorCount", "rag.evidence.promotion.filteredCandidateCount",
@@ -265,6 +267,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "webSearch.queryAliasDenied", "chat.search.light.requested", "chat.search.queryPlanReused",
             "search.augment.queryExpanded", "search.augment.freshnessChecked", "search.augment.reexplored");
     private static final Set<String> TYPED_LONG_FACTS = Set.of(
+            "prompt.searchEvidenceRenderedCount",
             "chat.citableAlias.repromotions",
             "attachment.media.frameCount",
             "embed.apiLane.attempts", "rerank.cutoff.dropped", "rag.evidence.appendix.dedupedCount",

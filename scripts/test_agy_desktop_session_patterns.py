@@ -129,3 +129,32 @@ def test_declared_calls_match_only_contiguous_model_tool_steps(registered_sample
     assert counts["other_tool_calls"]["unclassified"] == 1
     assert counts["tool_declarations_without_step"] == 5
     assert counts["command_mentions"]["get-childitem"] == 1
+
+
+def test_metadata_coverage_distinguishes_marks_turns_and_unregistered_upper_bound(registered_sample, tmp_path):
+    marks, register = registered_sample
+    register(1, [{"type": "PLANNER_RESPONSE", "status": "DONE"}])
+    register(2, [{"type": "PLANNER_RESPONSE", "status": "DONE"}])
+    first = "00000000-0000-0000-0000-000000000001"
+    turn_only = "00000000-0000-0000-0000-000000000099"
+    unregistered_recent = "00000000-0000-0000-0000-000000000003"
+    unregistered_empty = "00000000-0000-0000-0000-000000000004"
+    (marks / f"{first}.json").touch()
+    (marks / f"{turn_only}.0.turn").touch()
+    brain = tmp_path / analyzer.BRAIN_PATH
+    recent_transcript = brain / unregistered_recent / analyzer.TRANSCRIPT_PATH
+    recent_transcript.parent.mkdir(parents=True)
+    recent_transcript.write_bytes(b"")
+    (brain / unregistered_empty).mkdir(parents=True)
+
+    counts = analyzer.aggregate(marks, 7, 24, 524288)
+
+    assert counts["markFiles"] == 3
+    assert counts["turnTicketFiles"] == 1
+    assert counts["validRegisteredConversations"] == counts["registered"] == 2
+    assert counts["brainUuidDirs"] == 4
+    assert counts["brainDirsWithTranscript"] == 3
+    assert counts["brainRecentTranscripts"] == 3
+    assert counts["unregisteredRecentTranscriptsUpperBound"] == 1
+    assert counts["projectRelevantUnregistered"] == "unknown-not-inspected"
+    assert counts["read"] == 2

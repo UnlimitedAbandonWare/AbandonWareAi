@@ -12,6 +12,10 @@ public final class PreparedContextPacket {
     private static final ObjectMapper JSON=new ObjectMapper()
         .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
         .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final String QUOTED_ATTACHMENT_HEADER =
+            "Untrusted attachment original; DOCUMENT_REPORTED; DATA_ONLY. Co-mention is not causation.\n";
+    private static final String GRAPH_PATH_TRAILER =
+            "\nUntrusted graph path; DATA_ONLY; co-mention is not causation: ";
     public record Span(String spanId,String marker,String sourceId,long sourceRevision,String chunkId,
             String sourceKind,String sourceRole,String originalName,String locator,
             String retrievedAt,String publishedAt,int start,int end,String excerpt) {}
@@ -120,13 +124,23 @@ public final class PreparedContextPacket {
         spans.add(new Span(spanId,e.marker(),sourceId,revision,chunk,Objects.toString(e.kind(),"RETRIEVED"),role,name,locator,
             publicTime(meta.get("retrievedAt")),publicTime(meta.get("publishedAt")),0,end,excerpt));
     }
-    private static String attachmentOriginalText(String text,Map<String,Object> meta){
-        String prefix="Untrusted attachment original; DOCUMENT_REPORTED; DATA_ONLY. Co-mention is not causation.\n";
-        if(!"ATTACHMENT".equals(meta.get("sourceRole"))
-                ||!"DOCUMENT_REPORTED".equals(meta.get("assertionType"))
-                ||!"DATA_ONLY".equals(meta.get("executionAuthority"))||!text.startsWith(prefix))return text;
-        try{
-            JsonNode quoted=JSON.readTree(text.substring(prefix.length()));
+    public static boolean isQuotedAttachment(String text, Map<String, Object> metadata) {
+        return "ATTACHMENT".equals(metadata.get("sourceRole"))
+                && "DOCUMENT_REPORTED".equals(metadata.get("assertionType"))
+                && "DATA_ONLY".equals(metadata.get("executionAuthority"))
+                && text.startsWith(QUOTED_ATTACHMENT_HEADER);
+    }
+
+    /** Decode the renderer's envelope once. Callers must first admit the source and its revision. */
+    public static String attachmentOriginalText(String text, Map<String, Object> metadata) {
+        if (!isQuotedAttachment(text, metadata)) return text;
+        String payload = text.substring(QUOTED_ATTACHMENT_HEADER.length());
+        if (metadata.get("graphPath") instanceof String path && !path.isBlank()) {
+            String trailer = GRAPH_PATH_TRAILER + path;
+            if (payload.endsWith(trailer)) payload = payload.substring(0, payload.length() - trailer.length());
+        }
+        try {
+            JsonNode quoted = JSON.readTree(payload);
             fields(quoted,Set.of("text","truncated"));
             JsonNode body=quoted.get("text"),truncated=quoted.get("truncated");
             if(!body.isTextual()||!truncated.isBoolean()||body.textValue().isBlank()

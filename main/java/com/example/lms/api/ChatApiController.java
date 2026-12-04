@@ -3490,25 +3490,6 @@ public class ChatApiController {
                     sink.tryEmitNext(sse(ChatStreamEvent.thought("Preparing response...")));
                 }
 
-                // 3) Status and thought events
-                // Broadcast both status and thought updates so that the UI can display the
-                // same message in the status line and the thought process panel. Each
-                // call to status() is immediately followed by a corresponding call to
-                // thought() with the same message to satisfy the requirement of
-                // streaming thought events for every step of the agent work.
-                if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.status("Searching knowledge base...")));
-                }
-                if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.thought("Searching knowledge base...")));
-                }
-                if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.status("Searching external web...")));
-                }
-                if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.thought("Searching external web...")));
-                }
-
                 // 4) web search decision
                 // ???롪틵???? 嶺뚣끉裕뉏펺?useWebSearch ????뗥윜?__finalUseWeb)?띠럾? true???굿??롪틵???嶺뚮ㅄ維獄?쑚泥? OFF?띠럾? ?熬곣뫀鍮????異???臾먮뺄??類ｋ펲.
                 // 嶺뚳퐘維? 嶺뚯쉶?꾣룇???롪퍔???__finalUseWeb??false???????롪틵?????節띉????紐꾩끋??類ｋ펲.
@@ -7056,7 +7037,9 @@ public class ChatApiController {
     private com.example.lms.service.rag.graph.BrainStateChatWorkflowAspect generalGraphCapture;
 
     private void restoreAttachmentSelection(ChatRequestDto request,ChatSession session,String username,String ownerKey){
-        if(request==null||session==null||hasAttachments(request)||generalGraphSourceAuthority==null)return;
+        if (request == null || hasAttachments(request)) return;
+        request.setAttachmentGraphConsent(false);
+        if (session == null || generalGraphSourceAuthority == null) return;
         if (explicitNamedWebDocument(request.getMessage())
                 || FollowUpTopicCarryoverHelper.hasExplicitTopicShift(request.getMessage(), null)) return;
         boolean literal = ChatAttachmentQuestionDetector.looksLikeAttachmentQuestion(request.getMessage());
@@ -7094,11 +7077,21 @@ public class ChatApiController {
             if(generalGraphSourceAuthority!=null&&!request.getUsedAttachmentSources().isEmpty())
                 generalGraphSourceAuthority.rememberAttachmentSelection(scope,request.getUsedAttachmentSources(),true);
             if(generalGraphCapture!=null)generalGraphCapture.captureFinalized(scope,userMessageId,assistantMessageId,
-                Boolean.TRUE.equals(request.getAttachmentGraphConsent())?request.getUsedAttachmentSources():java.util.List.of(),
-                memoryApproved);
+                explicitlyConsentedGraphAttachments(request), memoryApproved);
         } catch (RuntimeException unavailable) {
             TraceStore.put("retrieval.kg.brainState.capture.outcome", "failed");
         }
+    }
+
+    private static java.util.List<com.example.lms.service.rag.graph.KgChunk.SourceRef> explicitlyConsentedGraphAttachments(
+            ChatRequestDto request) {
+        if (!Boolean.TRUE.equals(request.getAttachmentGraphConsent()) || !hasAttachments(request)) {
+            return java.util.List.of();
+        }
+        return request.getUsedAttachmentSources().stream().filter(ref -> {
+            String id = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(ref.sourceId());
+            return id != null && request.getAttachmentIds().contains(id);
+        }).toList();
     }
 
     private void emitFinalizedUnderstanding(

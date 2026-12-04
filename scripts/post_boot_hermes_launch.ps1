@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$DryRun,
+    [switch]$Headless,
     [string]$PythonwPath = '',
     [string]$HermesHome = '',
     [string]$WorkingDirectory = '',
@@ -38,18 +39,15 @@ function Read-GatewayPidFile([string]$Path) {
     $record = [pscustomobject]@{
         present = $false
         pid = 0
-        argv = @()
         parseError = ''
-        rawLength = 0
     }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $record }
 
     $record.present = $true
     try {
         $text = [IO.File]::ReadAllText($Path)
-        $record.rawLength = $text.Length
     } catch {
-        $record.parseError = 'pid-file-read-failed: ' + $_.Exception.Message
+        $record.parseError = 'pid-file-read-failed'
         return $record
     }
     if ([string]::IsNullOrWhiteSpace($text)) {
@@ -57,15 +55,12 @@ function Read-GatewayPidFile([string]$Path) {
         return $record
     }
 
-    $jsonError = ''
     $parsed = $null
     $jsonParsed = $false
     try {
         $parsed = $text | ConvertFrom-Json -ErrorAction Stop
         $jsonParsed = $true
-    } catch {
-        $jsonError = $_.Exception.Message
-    }
+    } catch { }
 
     if ($jsonParsed) {
         $pidValue = Get-ObjectProperty $parsed 'pid'
@@ -73,68 +68,84 @@ function Read-GatewayPidFile([string]$Path) {
         if ($null -ne $pidValue) {
             try { $record.pid = [int]$pidValue } catch { }
         }
-        $argvValue = Get-ObjectProperty $parsed 'argv'
-        if ($null -ne $argvValue) {
-            $record.argv = @($argvValue | ForEach-Object { [string]$_ })
-        }
     }
     if ($record.pid -le 0) {
         $match = [regex]::Match($text, '^\s*(\d{1,10})\s*$')
-        if ($match.Success) { $record.pid = [int]$match.Groups[1].Value }
+        $parsedPid = 0
+        if ($match.Success -and [int]::TryParse($match.Groups[1].Value, [ref]$parsedPid)) { $record.pid = $parsedPid }
     }
     if ($record.pid -le 0) {
-        $record.parseError = if ($jsonError) { 'pid-file-parse-failed: ' + $jsonError } else { 'pid-file-no-pid' }
+        $record.parseError = 'pid-file-no-valid-pid'
     }
     return $record
 }
 
-function Get-ProcessIdentity([int]$ProcessId) {
-    $identity = [pscustomobject]@{
-        exists = $false
-        commandLine = ''
-        commandLineAvailable = $false
-        executablePath = ''
-        probeError = ''
-    }
-    if ($ProcessId -le 0) { return $identity }
+function Get-GatewayProcessEvidence([int]$ProcessId, [string]$Executable, [string]$Directory) {
+    $name = [IO.Path]::GetFileName($Executable).Replace("'", "''")
+    $filter = if ($ProcessId -gt 0) { "ProcessId = $ProcessId" } else { "Name = '$name'" }
 
     try {
-        $process = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = " + $ProcessId) -ErrorAction Stop
-        if ($null -ne $process) {
-            $identity.exists = $true
-            if ($null -ne $process.CommandLine) {
-                $identity.commandLine = [string]$process.CommandLine
-                $identity.commandLineAvailable = -not [string]::IsNullOrWhiteSpace($identity.commandLine)
+        foreach ($process in @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop)) {
+            $line = [string]$process.CommandLine
+            $sameExecutable = ($process.ExecutablePath -eq $Executable -or $line -match ('^\s*"?' + [regex]::Escape($Executable) + '(?:"|\s|$)'))
+            if ($ProcessId -le 0 -and -not $sameExecutable) { continue }
+            $isGateway = Test-GatewayCommandLine $line
+            if ($ProcessId -le 0 -and $isGateway) {
+                Get-GatewayProcessEvidenceFallback ([int]$process.ProcessId) $Executable $Directory
+            } else {
+                [pscustomobject]@{ pid = [int]$process.ProcessId; readable = -not [string]::IsNullOrWhiteSpace($line); gateway = $isGateway }
             }
-            if ($null -ne $process.ExecutablePath) { $identity.executablePath = [string]$process.ExecutablePath }
         }
     } catch {
-        $identity.probeError = $_.Exception.Message
-        try {
-            $fallback = Get-Process -Id $ProcessId -ErrorAction Stop
-            if ($null -ne $fallback) { $identity.exists = $true }
-        } catch { }
+        Get-GatewayProcessEvidenceFallback $ProcessId $Executable $Directory
     }
-    return $identity
+}
+
+function Get-GatewayProcessEvidenceFallback([int]$ProcessId, [string]$Executable, [string]$Directory) {
+    $python = Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    # psutil is the host's process-inspection fallback when CIM is unavailable.
+    # Return identity flags only, so process arguments never leave the probe.
+    $probe = @'
+import json, os, psutil, sys
+pid, target, directory = int(sys.argv[1]), os.path.normcase(sys.argv[2]), sys.argv[3][4:]
+rows = []
+for proc in (psutil.Process(pid),) if pid and psutil.pid_exists(pid) else (() if pid else psutil.process_iter(['name'])):
+    try:
+        if not pid and (proc.info.get('name') or '').lower() != os.path.basename(target):
+            continue
+        args = proc.cmdline()
+        if not pid and target not in (os.path.normcase(proc.exe()), os.path.normcase(args[0]) if args else ''):
+            continue
+        module = args[1:5] == ['-m', 'hermes_cli.main', 'gateway', 'run']
+        script = len(args) >= 4 and os.path.normcase(args[1]).endswith('hermes_cli\\main.py') and args[2:4] == ['gateway', 'run']
+        gateway = module or script
+        if gateway and directory:
+            gateway = os.path.normcase(os.path.normpath(proc.cwd())) == os.path.normcase(os.path.normpath(directory))
+        rows.append(dict(pid=proc.pid, readable=bool(args), gateway=gateway))
+    except psutil.NoSuchProcess:
+        continue
+    except psutil.AccessDenied:
+        if pid or (proc.info.get('name') or '').lower() == os.path.basename(target):
+            rows.append(dict(pid=proc.pid, readable=False, gateway=False))
+print(json.dumps(rows))
+'@
+    $result = @($probe | & $python.Source -I -B - $ProcessId $Executable ('cwd:' + $Directory) 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1) { throw 'hermes-process-inspection-failed' }
+    $rows = $result[0] | ConvertFrom-Json
+    foreach ($row in $rows) { $row }
 }
 
 function Test-GatewayCommandLine([string]$CommandLine) {
     if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
-    $normalized = $CommandLine.ToLowerInvariant()
-    $hasModule = ($normalized -match 'hermes_cli\.main\b') -or ($normalized -match 'hermes_cli[\\/]main\.py\b')
-    $hasGateway = ($normalized -match '\bgateway\b')
-    $hasRun = ($normalized -match '\brun\b')
-    return ($hasModule -and $hasGateway -and $hasRun)
+    return ($CommandLine -match '^\s*(?:"[^"]+"|\S+)\s+(?:-m\s+"?hermes_cli\.main"?|"?[^"\r\n]*hermes_cli[\\/]main\.py"?)\s+"?gateway"?\s+"?run"?(?=\s|$)')
 }
 
-function Get-GatewayPidStatus([string]$Path) {
+function Get-GatewayPidStatus([string]$Path, [string]$Executable) {
     $record = Read-GatewayPidFile $Path
     $status = [pscustomobject]@{
         state = 'absent'
         pid = $record.pid
         present = $record.present
-        commandLine = ''
-        executablePath = ''
         detail = ''
     }
     if (-not $record.present) { return $status }
@@ -144,15 +155,17 @@ function Get-GatewayPidStatus([string]$Path) {
         return $status
     }
 
-    $process = Get-ProcessIdentity $record.pid
-    $status.commandLine = $process.commandLine
-    $status.executablePath = $process.executablePath
-    if (-not $process.exists) {
+    try { $process = Get-GatewayProcessEvidence $record.pid $Executable } catch {
+        $status.state = 'live-unverified'
+        $status.detail = 'process-inspection-failed'
+        return $status
+    }
+    if ($null -eq $process) {
         $status.state = 'not-running'
         return $status
     }
-    if ($process.commandLineAvailable) {
-        if (Test-GatewayCommandLine $process.commandLine) {
+    if ($process.readable) {
+        if ($process.gateway) {
             $status.state = 'live-gateway'
         } else {
             $status.state = 'foreign-commandline'
@@ -161,10 +174,12 @@ function Get-GatewayPidStatus([string]$Path) {
     }
 
     $status.state = 'live-unverified'
-    $status.detail = if ($process.probeError) { $process.probeError } else { 'process command line unavailable' }
+    $status.detail = 'process command line unavailable'
     return $status
 }
 
+$mutex = $null
+$acquired = $false
 try {
     $localAppData = [string]$env:LOCALAPPDATA
     if ([string]::IsNullOrWhiteSpace($localAppData)) {
@@ -197,13 +212,36 @@ try {
         $PidFile = Resolve-LauncherPath $PidFile
     }
 
-    $pidStatus = Get-GatewayPidStatus $PidFile
+    if (-not $DryRun) {
+        $hash = [System.Security.Cryptography.SHA256]::Create()
+        try { $scope = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($PidFile.ToUpperInvariant()))) } finally { $hash.Dispose() }
+        $mutex = [System.Threading.Mutex]::new($false, ('Global\PostBootHermesLaunch_' + $scope))
+        try { $acquired = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) {
+            Write-LauncherOutput @{ status = 'ALREADY_RUNNING'; reasonCode = 'ALREADY_RUNNING'; action = 'attach-launch-active'; dryRun = $false; headless = [bool]$Headless; spawned = $false; mutated = $false }
+            exit 0
+        }
+    }
+
+    $pidStatus = Get-GatewayPidStatus $PidFile $PythonwPath
+    $gatewayPid = 0
+    $inspectionFailed = $false
+    if ($pidStatus.state -eq 'live-gateway') {
+        $gatewayPid = $pidStatus.pid
+    } elseif ($pidStatus.state -ne 'live-unverified') {
+        try {
+            $candidates = @(Get-GatewayProcessEvidence 0 $PythonwPath $WorkingDirectory)
+            $gateway = $candidates | Where-Object { $_.gateway } | Select-Object -First 1
+            if ($null -ne $gateway) { $gatewayPid = $gateway.pid }
+            $inspectionFailed = @($candidates | Where-Object { -not $_.readable }).Count -gt 0
+        } catch { $inspectionFailed = $true }
+    }
     $executablePresent = Test-Path -LiteralPath $PythonwPath -PathType Leaf
     $workingDirectoryPresent = Test-Path -LiteralPath $WorkingDirectory -PathType Container
 
-    if ($pidStatus.state -eq 'live-gateway') {
+    if ($gatewayPid -gt 0) {
         $plannedAction = 'reuse-existing-gateway'
-    } elseif ($pidStatus.state -eq 'live-unverified') {
+    } elseif ($pidStatus.state -eq 'live-unverified' -or $inspectionFailed) {
         $plannedAction = 'hold-unverified-pid'
     } elseif (-not $executablePresent) {
         $plannedAction = 'missing-executable'
@@ -223,6 +261,7 @@ try {
         status = 'PLANNED'
         action = $plannedAction
         dryRun = [bool]$DryRun
+        headless = [bool]$Headless
         mutated = $false
         spawned = $false
         reused = $false
@@ -245,21 +284,22 @@ try {
         $output.status = 'DRY_RUN'
         $output.wouldLaunch = ($plannedAction -eq 'launch')
         $output.wouldReuse = ($plannedAction -eq 'reuse-existing-gateway')
-        if ($pidStatus.state -eq 'live-gateway') { $output.pid = $pidStatus.pid }
+        if ($gatewayPid -gt 0) { $output.pid = $gatewayPid }
         Write-LauncherOutput $output
         exit 0
     }
 
     if ($plannedAction -eq 'reuse-existing-gateway') {
         $output.status = 'REUSED'
+        $output.reasonCode = 'ALREADY_RUNNING'
         $output.reused = $true
-        $output.pid = $pidStatus.pid
+        $output.pid = $gatewayPid
         Write-LauncherOutput $output
         exit 0
     }
     if ($plannedAction -eq 'hold-unverified-pid') {
         $output.status = 'HOLD'
-        $output.error = 'pid-file-live-process-unverified'
+        $output.error = 'gateway-process-unverified'
         Write-LauncherOutput $output
         exit 2
     }
@@ -290,4 +330,7 @@ try {
         error = $_.Exception.Message
     })
     exit 1
+} finally {
+    if ($acquired) { $mutex.ReleaseMutex() }
+    if ($null -ne $mutex) { $mutex.Dispose() }
 }

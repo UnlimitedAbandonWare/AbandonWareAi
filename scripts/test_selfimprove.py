@@ -25,7 +25,7 @@ from selfimprove.classify import classify, catalog
 from selfimprove.common import output_lock, utc
 from selfimprove.prescribe import prescribe
 from selfimprove.verdict import adjudicate, verdict
-from selfimprove.measure import measure
+from selfimprove.measure import measure, measure_signals
 from selfimprove.run import main
 
 NOW = datetime(2026, 10, 11, 3, tzinfo=timezone.utc)
@@ -921,6 +921,153 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(rolled["rollbackStatus"], "ROLLED_BACK")
         self.assertEqual(trial_path.read_bytes(), preimage.read_bytes())
         self.assertNotEqual(trial_path.read_bytes(), baseline_bytes)
+        self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), {})
+
+    def bound_outcome_events(self, target_id, trial_id, prefix, *, control_pass, treatment_pass, count=3):
+        rows = []
+        for index in range(count):
+            mid = f"{prefix}-{index}"
+            for arm, passed in (("control", control_pass), ("treatment", treatment_pass)):
+                rows.append({"schemaVersion": "awx.selfimprove-signal.v1", "eventId": f"{arm}-{mid}",
+                             "signalId": "task_outcome", "arm": arm,
+                             "match": {"matchId": mid, "host": "codex", "taskClass": "orch", "workloadHash": "w", "policyHash": "p"},
+                             "metrics": {"admitted": 1, "terminal": 1, "outcome": "PASS" if passed else "FAIL",
+                                          "receiptBacked": passed, "targetId": target_id, "trialId": trial_id}})
+        return rows
+
+    def test_measure_signals_trial_target_binding_prevents_cross_trial_false_pairs(self):
+        control_only = [e for e in self.bound_outcome_events(
+            "fluid.target_a", "trial-a", "cross", control_pass=True, treatment_pass=True, count=1) if e["arm"] == "control"]
+        treatment_only = [e for e in self.bound_outcome_events(
+            "fluid.target_b", "trial-b", "cross", control_pass=True, treatment_pass=True, count=1) if e["arm"] == "treatment"]
+        result = measure_signals(control_only + treatment_only, min_pairs=1, min_pairs_per_stratum=1,
+                                 bootstrap_resamples=50)
+        self.assertEqual(result["matchedPairs"], 0)
+        self.assertEqual(result["unmatchedPairs"], 2)
+        self.assertEqual(result["verdict"], "INSUFFICIENT_COVERAGE")
+
+    def test_strict_binding_excludes_prior_trial_on_same_target(self):
+        events = self.bound_outcome_events("fluid.target_a", "trial-old", "prior",
+                                           control_pass=True, treatment_pass=False, count=1)
+        result = measure_signals(events, trial_id="trial-new", target_id="fluid.target_a",
+                                 strict_binding=True, min_pairs=1, min_pairs_per_stratum=1,
+                                 bootstrap_resamples=50)
+        self.assertEqual(result["matchedPairs"], 0)
+        self.assertEqual(result["binding"]["foreignEvents"], len(events))
+        self.assertEqual(result["verdict"], "INSUFFICIENT_COVERAGE")
+
+    def test_measure_signals_coverage_gate_prevents_small_sample_harm_false_positive(self):
+        events = self.bound_outcome_events("fluid.target_a", "trial-a", "small",
+                                           control_pass=True, treatment_pass=False, count=1)
+        result = measure_signals(events, trial_id="trial-a", target_id="fluid.target_a", strict_binding=True,
+                                 min_pairs=2, min_pairs_per_stratum=1, bootstrap_resamples=50)
+        self.assertEqual(result["verdict"], "INSUFFICIENT_COVERAGE")
+        self.assertNotEqual(result["verdict"], "HARM_DETECTED")
+        self.assertFalse(result["coverageThreshold"]["met"])
+
+    def test_harm_rolls_back_only_bound_matching_trial_and_preserves_unrelated_active(self):
+        from selfimprove.run import run_scheduled_loop
+        target = "fluid.batch_and_compact"
+        proposal = {"targetId": target, "kind": "fluid_parameter", "beforeRevision": 1,
+                    "proposal": {"briefProfile": "compact", "readyBatchLimit": 8,
+                                 "contextWeights": {"fixed": 35, "fluid": 45, "exp": 20}},
+                    "evidenceIds": ["e1", "e2", "e3"], "sessionIds": ["s1", "s2"],
+                    "controlHash": "ctrl", "canaryHash": "canary", "score": 2.0}
+        cfg = {"promotionEnabled": True, "authorizedSinks": [target], "rollbackOnGuardFail": True}
+        improved = run_scheduled_loop(self.root, self.out, cfg, signal_events=self.paired_outcome_events(False, True, "iso-imp"),
+                                      proposals=[proposal], min_pairs=3, min_pairs_per_stratum=1)
+        self.assertEqual(improved["measureVerdict"], "IMPROVED")
+        committed = next(row for row in improved["actions"] if row["action"] == "CAS_COMMITTED")
+        active = json.loads((self.out / "active_trials.json").read_text(encoding="utf-8"))
+        trial_id = active[target]["candidateId"]
+        active["fluid.unrelated"] = {"txId": "tx-unrelated", "candidateId": "cand-unrelated"}
+        (self.out / "active_trials.json").write_text(json.dumps(active), encoding="utf-8")
+        (self.out / "signals.jsonl").unlink()
+        harm = self.bound_outcome_events(target, trial_id, "iso-harm", control_pass=True, treatment_pass=False, count=3)
+        harmed = run_scheduled_loop(self.root, self.out, cfg, signal_events=harm, proposals=[],
+                                    min_pairs=3, min_pairs_per_stratum=1)
+        self.assertEqual(harmed["measureVerdict"], "HARM_DETECTED")
+        rolled_targets = [a["targetId"] for a in harmed["actions"] if a["action"] == "ROLLED_BACK"]
+        self.assertEqual(rolled_targets, [target])
+        after = json.loads((self.out / "active_trials.json").read_text(encoding="utf-8"))
+        self.assertNotIn(target, after)
+        self.assertIn("fluid.unrelated", after)
+        self.assertEqual((self.root / committed["path"]).read_bytes(),
+                         (self.out / "cas_trials" / "preimages" / (committed["txId"] + ".txt")).read_bytes())
+
+    def test_unbound_harm_with_multiple_active_trials_is_attribution_required_not_mass_rollback(self):
+        from selfimprove.run import run_scheduled_loop
+        self.out.mkdir(parents=True, exist_ok=True)
+        active = {"fluid.one": {"txId": "tx-one"}, "fluid.two": {"txId": "tx-two"}}
+        (self.out / "active_trials.json").write_text(json.dumps(active), encoding="utf-8")
+        harmed = run_scheduled_loop(self.root, self.out, {"promotionEnabled": False, "rollbackOnGuardFail": True},
+                                    signal_events=self.paired_outcome_events(True, False, "unbound-harm"),
+                                    proposals=[], min_pairs=3, min_pairs_per_stratum=1)
+        self.assertEqual(harmed["measureVerdict"], "HARM_DETECTED")
+        self.assertTrue(any(a["action"] == "ROLLBACK_ATTRIBUTION_REQUIRED" for a in harmed["actions"]))
+        self.assertFalse(any(a["action"] == "ROLLED_BACK" for a in harmed["actions"]))
+        self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), active)
+
+    def test_harmful_active_trial_rolls_back_when_unrelated_sparse_pair_causes_global_insufficient_coverage(self):
+        from selfimprove.run import run_scheduled_loop
+        target = "fluid.batch_and_compact"
+        proposal = {"targetId": target, "kind": "fluid_parameter", "beforeRevision": 1,
+                    "proposal": {"briefProfile": "compact", "readyBatchLimit": 8,
+                                 "contextWeights": {"fixed": 35, "fluid": 45, "exp": 20}},
+                    "evidenceIds": ["e1", "e2", "e3"], "sessionIds": ["s1", "s2"],
+                    "controlHash": "ctrl", "canaryHash": "canary", "score": 2.0}
+        cfg = {"promotionEnabled": True, "authorizedSinks": [target], "rollbackOnGuardFail": True}
+        run_scheduled_loop(self.root, self.out, cfg, signal_events=self.paired_outcome_events(False, True, "cov-imp"),
+                           proposals=[proposal], min_pairs=3, min_pairs_per_stratum=1)
+        active = json.loads((self.out / "active_trials.json").read_text(encoding="utf-8"))
+        trial_id = active[target]["candidateId"]
+        (self.out / "signals.jsonl").unlink()
+        harm_events = self.bound_outcome_events(target, trial_id, "cov-harm", control_pass=True, treatment_pass=False, count=12)
+        sparse_other = self.bound_outcome_events("fluid.other", "trial-other", "sparse-other", control_pass=True, treatment_pass=True, count=1)
+        for ev in sparse_other:
+            ev["match"]["host"] = "rare-host"
+        harmed = run_scheduled_loop(self.root, self.out, cfg, signal_events=harm_events + sparse_other,
+                                    proposals=[], min_pairs=12, min_pairs_per_stratum=3)
+        self.assertEqual(harmed["measureVerdict"], "INSUFFICIENT_COVERAGE")
+        rolled_targets = [a["targetId"] for a in harmed["actions"] if a["action"] == "ROLLED_BACK"]
+        self.assertEqual(rolled_targets, [target])
+        self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), {})
+
+    def test_legacy_fallback_skips_prior_trial_breach_on_same_target(self):
+        from selfimprove.run import run_scheduled_loop
+        self.out.mkdir(parents=True, exist_ok=True)
+        target = "fluid.batch_and_compact"
+        active = {target: {"txId": "tx-current", "candidateId": "cand-current"}}
+        (self.out / "active_trials.json").write_text(json.dumps(active), encoding="utf-8")
+        prior_breach = self.bound_outcome_events(target, "trial-old", "prior-harm", control_pass=True, treatment_pass=False, count=3)
+        harmed = run_scheduled_loop(self.root, self.out, {"promotionEnabled": False, "rollbackOnGuardFail": True},
+                                    signal_events=prior_breach, proposals=[], min_pairs=3, min_pairs_per_stratum=1)
+        self.assertEqual(harmed["measureVerdict"], "HARM_DETECTED")
+        self.assertTrue(any(a["action"] == "ROLLBACK_ATTRIBUTION_REQUIRED" for a in harmed["actions"]))
+        self.assertFalse(any(a["action"] == "ROLLED_BACK" for a in harmed["actions"]))
+        self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), active)
+
+    def test_harmful_active_trial_rolls_back_when_offsetting_trial_yields_global_no_improvement(self):
+        from selfimprove.run import run_scheduled_loop
+        target = "fluid.batch_and_compact"
+        proposal = {"targetId": target, "kind": "fluid_parameter", "beforeRevision": 1,
+                    "proposal": {"briefProfile": "compact", "readyBatchLimit": 8,
+                                 "contextWeights": {"fixed": 35, "fluid": 45, "exp": 20}},
+                    "evidenceIds": ["e1", "e2", "e3"], "sessionIds": ["s1", "s2"],
+                    "controlHash": "ctrl", "canaryHash": "canary", "score": 2.0}
+        cfg = {"promotionEnabled": True, "authorizedSinks": [target], "rollbackOnGuardFail": True}
+        run_scheduled_loop(self.root, self.out, cfg, signal_events=self.paired_outcome_events(False, True, "off-imp"),
+                           proposals=[proposal], min_pairs=3, min_pairs_per_stratum=1)
+        active = json.loads((self.out / "active_trials.json").read_text(encoding="utf-8"))
+        trial_id = active[target]["candidateId"]
+        (self.out / "signals.jsonl").unlink()
+        harm_events = self.bound_outcome_events(target, trial_id, "off-harm", control_pass=True, treatment_pass=False, count=12)
+        offset_events = self.bound_outcome_events("fluid.other", "trial-offset", "off-pos", control_pass=False, treatment_pass=True, count=12)
+        harmed = run_scheduled_loop(self.root, self.out, cfg, signal_events=harm_events + offset_events,
+                                    proposals=[], min_pairs=12, min_pairs_per_stratum=3)
+        self.assertEqual(harmed["measureVerdict"], "NO_IMPROVEMENT")
+        rolled_targets = [a["targetId"] for a in harmed["actions"] if a["action"] == "ROLLED_BACK"]
+        self.assertEqual(rolled_targets, [target])
         self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), {})
 
 

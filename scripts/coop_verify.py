@@ -305,18 +305,27 @@ def refresh_ticket_states(state: dict, now: datetime, cfg: dict):
     quiet_ok = quiet_satisfied(state, now, cfg)
     has_runner = runner_alive(state, now, cfg)
     all_writers = active + suspect + blocked
-    writer_high_risk = any(
+    writer_high_risk_all = any(
         _scope_is_high_risk(w.get("changedPaths") or []) for w in all_writers
     )
     for ticket in state["tickets"].values():
         if ticket.get("state") not in TICKET_OPEN:
             continue
         scope = ticket.get("scope") or []
+        overlap_writer_high_risk = (
+            writer_high_risk_all
+            if not scope
+            else any(
+                _scope_is_high_risk(w.get("changedPaths") or [])
+                and (not (w.get("changedPaths") or []) or scope_overlaps(w.get("changedPaths") or [], scope))
+                for w in all_writers
+            )
+        )
         high_risk = bool(
             ticket.get("compileProduce")
             or ticket.get("compileReuse")
             or _scope_is_high_risk(scope)
-            or writer_high_risk
+            or overlap_writer_high_risk
         )
         ticket["riskTier"] = "HIGH" if high_risk else "MEDIUM"
         rel_active = [w for w in active + suspect if _writer_affects_ticket(w, scope, high_risk)]

@@ -75,6 +75,10 @@ public class RagEvidenceAttributionService {
             "(?<![\\p{L}\\p{N}])([가-힣]{2,24})[ \\t]*\\(([A-Z][A-Za-z]{2,31})\\)");
     private static final Pattern COVERAGE_QUERY_TOKEN = Pattern.compile(
             "[\\p{L}\\p{N}]+(?:[._+#-][\\p{L}\\p{N}]+)*");
+    private static final Pattern TRAILING_ATTACHMENT_QUOTE_REQUEST = Pattern.compile(
+            "(?iu)(?<=[.!?。！？])\\s+(?:근거\\s*문장을?\\s*(?:짧게\\s*)?인용해\\s*(?:주세요|줘)"
+                    + "|(?:please\\s+)?quote\\s+the\\s+(?:supporting|relevant)\\s+sentence"
+                    + "(?:\\s+and\\s+cite\\s+the\\s+document\\s+inline)?)\\s*[.!。！]?\\s*\\z");
     private static final Pattern MODEL_CODE = Pattern.compile(
             "(?iu)(?<![\\p{L}\\p{N}])([a-z]{1,10})[-_ ]?(\\d{1,8}[a-z]{0,5})(?![a-z0-9.])");
     private static final Pattern EVIDENCE_DIRECTIVE = Pattern.compile(
@@ -85,6 +89,9 @@ public class RagEvidenceAttributionService {
     private static final Pattern KOREAN_PARTICLE_SUFFIX = Pattern.compile(
             "(?:으로서|으로써|에서|에게|한테|께서|이랑|하고|처럼|보다|부터|까지|조차|마저|밖에|대로|으로|랑"
                     + "|은|는|이|가|을|를|의|에|께|도|만|로|와|과)$");
+    private static final Pattern KOREAN_IDENTITY_QUESTION = Pattern.compile(
+            "^([가-힣]{2,32}?(?:[ \\t]+[가-힣]{2,24}?){0,3})(?:이|가|은|는)?[ \\t]+"
+                    + "(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠|무엇인가요|무엇입니까)[?.!？！。]*$");
     private static final Set<String> COVERAGE_QUERY_NOISE = Set.of(
             "누구", "누구냐", "누구야", "누구인가", "누구인가요", "누가", "무엇", "뭐", "뭐야", "뭐냐", "뭐지",
             "뭐예요", "뭐에요", "뭔가요", "뭐죠", "뭐임", "뭔데", "어디", "언제", "어떻게", "어떤", "왜",
@@ -335,10 +342,19 @@ public class RagEvidenceAttributionService {
                 && !guard.isOfficialOnly() && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()));
         String relevanceQuery = parsedAliases != null && !hasAcceptedAliases ? parsedAliases.anchors() : question;
         List<Candidate> relevant = filteredCitableCandidates(question, candidates);
-        if (dynamic && javaSource == null && nasaMission == null && !followUp
+        boolean filterByAnchor = dynamic && javaSource == null && nasaMission == null && !followUp
                 && !hasAcceptedAliases
-                && !strictNamedOfficialEvidencePrompt(question)) {
-            relevant = relevant.stream().filter(candidate -> sharesCoverageAnchor(relevanceQuery, candidate)).toList();
+                && !strictNamedOfficialEvidencePrompt(question);
+        var identity = filterByAnchor && !singleAttachmentScope && domain != null && domain.isLowRisk()
+                && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && !guard.isOfficialOnly()
+                && parsedAliases == null && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()))
+                ? koreanIdentityAnchor(relevanceQuery) : null;
+        if (filterByAnchor) {
+            relevant = identity == null
+                    ? relevant.stream().filter(candidate -> sharesCoverageAnchor(relevanceQuery, candidate)).toList()
+                    : relevant.stream().filter(Candidate::explicitSource)
+                            .filter(candidate -> identity.bodyMatcher(candidate.text).find())
+                            .toList();
         }
         List<Candidate> coverageCandidates = !dynamic && javaSource == null && nasaMission == null
                 ? candidates : relevant;
@@ -349,7 +365,8 @@ public class RagEvidenceAttributionService {
             if ("VECTOR".equals(candidate.metadata.kind()) || "KG".equals(candidate.metadata.kind())) {
                 vectorLines.add(coveragePassage(candidate.text));
             } else {
-                kbLines.add(coveragePassage(candidate.text));
+                kbLines.add(identity == null ? coveragePassage(candidate.text)
+                        : identity.bodyMatcher(candidate.text).replaceAll(identity.name()));
             }
         }
 
@@ -366,9 +383,18 @@ public class RagEvidenceAttributionService {
             int singleSourceMinimum = callerCitationMin == null ? 1 : Math.max(1, callerCitationMin);
             boolean autoDefaultPlan = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
             var aliases = hasAcceptedAliases ? parsedAliases : null;
+            boolean singleAttachmentOnly = singleAttachmentScope && !candidates.isEmpty()
+                    && candidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
+                            && c.metadata.attachment() != null)
+                    && candidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
             if (aliases == null) {
+                // A separate quotation instruction controls the answer format, not attachment relevance.
+                String coverageQuery = singleAttachmentOnly && domain != null && domain.isLowRisk()
+                        && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && relevanceQuery != null
+                        ? TRAILING_ATTACHMENT_QUOTE_REQUEST.matcher(relevanceQuery).replaceFirst("") : relevanceQuery;
                 evidencePassed = evidenceGate == null ? (!dynamic || !relevant.isEmpty()) : evidenceGate.hasSufficientCoverage(
-                        lexicalCoverageQuestion(relevanceQuery), vectorLines, List.of(), kbLines,
+                        identity == null ? lexicalCoverageQuestion(coverageQuery) : identity.name(),
+                        vectorLines, List.of(), kbLines,
                         followUp, domain == null ? QueryDomain.GENERAL : domain);
             }
             filteredCandidates = relevant;
@@ -401,12 +427,9 @@ public class RagEvidenceAttributionService {
                                 .map(line -> line.replace("아르테미스", "Artemis")).toList(),
                         followUp, domain);
             }
-            boolean singleOwnedSource = singleAttachmentScope && domain != null && domain != QueryDomain.SENSITIVE
+            boolean singleOwnedSource = singleAttachmentOnly && domain != null && domain != QueryDomain.SENSITIVE
                     && !guard.isHighRiskQuery()
-                    && !filteredCandidates.isEmpty() && filteredCandidates.size() == candidates.size()
-                    && filteredCandidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
-                            && c.metadata.attachment() != null)
-                    && filteredCandidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
+                    && filteredCandidates.size() == candidates.size();
             boolean corroborationRequested = false;
             if (singleOwnedSource) {
                 String originalQuestion = guard.getUserQuery() == null ? question : guard.getUserQuery();
@@ -1190,6 +1213,24 @@ public class RagEvidenceAttributionService {
         String text = java.text.Normalizer.normalize(passage, java.text.Normalizer.Form.NFKC)
                 .replace('‐', '-').replace('‑', '-').replace('–', '-');
         return MODEL_CODE.matcher(text).replaceAll("$1$2");
+    }
+
+    private record KoreanIdentityAnchor(String name, Pattern mention) {
+        Matcher bodyMatcher(String text) {
+            return mention.matcher(coveragePassage(URL_IN_TEXT.matcher(text).replaceAll("\n")));
+        }
+    }
+
+    private static KoreanIdentityAnchor koreanIdentityAnchor(String question) {
+        Matcher identity = KOREAN_IDENTITY_QUESTION.matcher(coveragePassage(question).strip());
+        if (!identity.matches()) return null;
+        String name = identity.group(1).replaceAll("[ \\t]+", "");
+        if (name.length() < 4 || name.length() > 32) return null;
+        // Use the full name in both gates. Allow spacing within it, never across lines or punctuation.
+        String spelling = String.join("\\h*", name.split(""));
+        Pattern mention = Pattern.compile("(?<![\\p{L}\\p{N}])" + spelling
+                + "(?=(?:으로|에서|에게|이랑|은|는|이|가|을|를|의|에|도|만|로|와|과)?(?![\\p{L}\\p{N}]))");
+        return new KoreanIdentityAnchor(name, mention);
     }
 
     private static boolean sharesCoverageAnchor(String question, Candidate candidate) {

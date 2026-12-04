@@ -317,6 +317,32 @@ class SharedVisionOrchestrationTests(unittest.TestCase):
         digest = json.loads(payload)
         self.assertEqual((digest["agent"], digest["taskId"], digest["head"]), ("sol", "persist", HEAD[:12]))
         self.assertIn(PATH, digest["files"])
+        self.assertEqual(digest["session"]["state"], "alive")
+        self.assertTrue(digest["session"]["bound"])
+        self.assertEqual(digest["session"]["freshness"], "fresh")
+        self.assertIsInstance(digest["session"]["ageSec"], int)
+
+    def test_digest_and_snapshot_expose_unbound_session_freshness_within_budget(self):
+        self.hub_cli("register", "--agent", "loose", "--task-id", "unbound-task", "--pid", "0")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = hub.main(["digest", "--root", str(self.root), "--store", str(self.vision.dir),
+                             "--json", "--for", "loose", "--max-bytes", "900"])
+        self.assertEqual(code, 0)
+        payload = stdout.getvalue()
+        self.assertLessEqual(len(payload.encode("utf-8")), 900)
+        digest = json.loads(payload)
+        self.assertEqual(digest["session"]["state"], "unbound")
+        self.assertFalse(digest["session"]["bound"])
+        self.assertEqual(digest["session"]["freshness"], "fresh")
+        self.assertIsInstance(digest["session"]["ageSec"], int)
+
+        with self.vision.mutex(read_only=True):
+            doc = self.vision.load()
+        snapshot = hub.build_snapshot(self.root, self.vision, state=doc)
+        self.assertEqual(snapshot["agents"]["loose"]["session"]["state"], "unbound")
+        self.assertEqual(snapshot["metrics"]["sessionStates"]["unbound"], 1)
+        self.assertEqual(snapshot["metrics"]["sessionStates"]["fresh"], 1)
 
     def test_pre_integration_blocks_stale_commit_and_preimage_independently(self):
         relative = PATH.lower()

@@ -109,6 +109,10 @@ def _fresh_accumulator():
                          "encoding_errors": 0, "interactive_samples": [],
                          "long_runs": [], "by_script": defaultdict(friction._new_script_row)},
         "tool_summary": defaultdict(friction._new_script_row),
+        "spring_cycle": friction.spring_cycle_rows(),
+        "spring_cycle_kpi_state": {name: {"retryCalls": 0, "retrySuccesses": 0}
+                                   for name in friction.SPRING_CYCLE_CATEGORIES},
+        "spring_cycle_observations": {},
     }
 
 
@@ -173,8 +177,11 @@ def _tool_wait_record(rec, path_name, st):
         item = payload.get("item")
         if isinstance(item, dict) and item.get("type") == "McpToolCall":
             server = str(item.get("server") or "?")
-            st["names"]["%s.%s" % (server, item.get("tool") or "?")] += 1
+            tool = str(item.get("tool") or "?")
+            st["names"]["%s.%s" % (server, tool)] += 1
             st["fams"][friction.mcp_server_family(server)] += 1
+            if tool in ("devin_sub_wait", "devin_sub_wait_batch"):
+                st["waits"][tool] += 1
 
 
 def _tool_wait_feed(line, path_name, st):
@@ -188,17 +195,35 @@ def _tool_wait_feed(line, path_name, st):
 
 def _tool_wait_result(st):
     names, fams, waits = st["names"], st["fams"], st["waits"]
-    serial = waits.get("wait", 0)
-    batch = {k: waits[k] for k in sorted(waits) if k != "wait"}
+    # Legacy aliases keep the original contract: serial meant only function
+    # wait(), while batch collected every other polling/backoff primitive.
+    legacy_serial_row = {"calls": waits.get("wait", 0),
+                         "distinctCells": len(st["cells"]),
+                         "repollCalls": st["repolls"]}
+    legacy_batch = {k: waits[k] for k in sorted(waits) if k != "wait"}
+    legacy_batch_row = {"calls": sum(legacy_batch.values()), "byName": legacy_batch}
+
+    serial_names = ("wait", "wait_agent", "devin_sub_wait")
+    batch_names = ("devin_sub_wait_batch",)
+    backoff_names = ("sleep",)
+    serial = {k: waits[k] for k in serial_names if waits.get(k)}
+    batch = {k: waits[k] for k in batch_names if waits.get(k)}
+    backoff = {k: waits[k] for k in backoff_names if waits.get(k)}
+    serial_row = {"calls": sum(serial.values()), "byName": serial,
+                  "distinctCells": len(st["cells"]), "repollCalls": st["repolls"]}
+    batch_row = {"calls": sum(batch.values()), "byName": batch}
+    backoff_row = {"calls": sum(backoff.values()), "byName": backoff}
     return {"mcpToolFamilies": dict(sorted(fams.items())),
             "mcpToolNames": dict(names.most_common()),
             "waitBreakdown": {"totalCalls": sum(waits.values()),
-                              "batch": {"calls": sum(batch.values()),
-                                        "byName": batch},
-                              "serial": {"calls": serial,
-                                         "distinctCells": len(st["cells"]),
-                                         "repollCalls": st["repolls"]},
-                              "basis": "serial=wait(cell_id); batch=wait_agent+sleep"}}
+                              "batch": dict(legacy_batch_row),
+                              "serial": dict(legacy_serial_row),
+                              "batchWait": dict(batch_row),
+                              "serialWait": dict(serial_row),
+                              "localBackoff": backoff_row,
+                              "basis": "legacy serial=wait,batch=non-wait; "
+                                       "serialWait=wait+wait_agent+devin_sub_wait; "
+                                       "batchWait=devin_sub_wait_batch; localBackoff=sleep"}}
 
 
 def _tail_window(fh, tail_kib):
@@ -408,9 +433,8 @@ def offload_sections(out, amp, top):
                                                  * est_per_call)})
         if len(candidates) >= top:
             break
-    delegate = (out["mcp_calls_by_family"].get("delegation", 0)
-                + out["spawn_agent"]["total"]
-                + out["counters"].get("collab_tool_calls", 0))
+    delegation = friction.delegation_metrics(out)
+    delegate = delegation["actionCalls"]
     success = ((amp or {}).get("detail") or {}).get("success") or {}
     roi = {"delegationCalls": delegate, "localCommands": commands,
            "delegationRatioObserved": (amp or {}).get("delegation_ratio"),
@@ -418,6 +442,8 @@ def offload_sections(out, amp, top):
                                         / (delegate + commands), 2)
                                   if (delegate + commands) else None),
            "repeatExtraCalls": sc["repeat_extra_calls"],
+           "delegationActionCalls": delegation["actionCalls"],
+           "delegationCoordinationCalls": delegation["coordinationCalls"],
            "estTokensPerCall": (round(est_per_call, 1)
                                 if sessions_with_tokens else None),
            "sessionsWithTokens": sessions_with_tokens,
@@ -1076,6 +1102,11 @@ def build_report(sessions_dir, days, max_files, top, repo_root=None,
         skill_friction=ctx["uaw"])
     report["offloadCandidates"], report["offloadRoi"] = offload_sections(
         out, amp, top)
+    spring_cycle = out.get("spring_cycle") or friction.spring_cycle_rows()
+    report["springDevCycle"] = spring_cycle
+    report["springDevCycleKpis"] = friction.spring_dev_cycle_kpis(
+        spring_cycle, out.get("spring_cycle_kpi_state", {}))
+    report["springDevCycleObservations"] = out.get("spring_cycle_observations", {})
     report.update(ctx["wait"])
     report["solAmplification"] = {k: amp.get(k) for k in (
         "sessionsMeasured", "delegation_ratio", "truncated_tokens_pct",

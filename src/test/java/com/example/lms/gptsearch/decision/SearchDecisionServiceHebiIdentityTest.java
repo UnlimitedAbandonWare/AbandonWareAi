@@ -17,6 +17,18 @@ class SearchDecisionServiceHebiIdentityTest {
 
     private final SearchDecisionService decisions = new SearchDecisionService();
 
+    @Test
+    void keepsExplicitScopeWhenHangulLocativeTouchesLatinName() {
+        for (String query : List.of("나루토에서Hebi가 뭐야?", "나루토에서의Hebi가 뭐야?")) {
+            var scoped = QueryTypeHeuristics.scopedEntityQuestion(query);
+            assertNotNull(scoped, query);
+            assertEquals("나루토 Hebi", scoped.searchTerms());
+            assertFalse(QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition(query), query);
+            assertTrue(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
+        }
+        assertTrue(QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition("Hebi가 뭐야?"));
+    }
+
     @AfterEach
     void clearTrace() {
         TraceStore.clear();

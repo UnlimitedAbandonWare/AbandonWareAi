@@ -26,6 +26,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from awx_paths import resolve as _awx_resolve
 
@@ -33,6 +34,7 @@ SCHEMA = "awx.agent-work-guard.v2"
 # repo.root is derived from this checkout or AWX_ROOT, not the registry.
 CANONICAL = _awx_resolve("repo.root", registry={})
 RETRY_LIMIT = 3
+INACCESSIBLE_RETRY_LIMIT = 1
 LEDGER_TTL_S = 24 * 3600
 LEDGER_MAX = 200
 SNIP = 160
@@ -55,6 +57,25 @@ CREATE_VERBS = frozenset({
 })
 PAGER_VERBS = frozenset({"more", "less"})
 REDIRECT_RE = re.compile(r"(?:^|\s)[12]?>>?(?!&)")
+INACCESSIBLE_CAUSE = "inaccessible"
+INACCESSIBLE_RE = re.compile(
+    r"(?im)(?:^\s*HTTP(?:/[\d.]+)?\s+(?:401|403|429)\b"
+    r"|^\s*(?:401|403|429)\s+(?:Unauthorized|Forbidden|Too Many Requests)\b"
+    r"|\bHTTP\s+Error\s+(?:401|403|429)\b"
+    r"|\b(?:401|403|429)\s+(?:Unauthorized|Forbidden|Too Many Requests)\b"
+    r"|\b(?:401|403|429)\s+(?:Client\s+Error|Server\s+Error)\s*[:\-–—]?\s*"
+    r"(?:Unauthorized|Forbidden|Too Many Requests)\b"
+    r"|\bstatus(?:\s+code)?\s*[:=]\s*(?:401|403|429)\b"
+    r"|\b(?:error|failed|failure|response|returned|receipt|reason)\s*[:=]?\s*HTTP\s+(?:401|403|429)\b"
+    r"|\brate[-_ ]?limit(?:ed)?\s+(?:exceeded|error)\b"
+    r"|\bexceeded\s+(?:the\s+|your\s+|a\s+)?rate[-_ ]?limit\b)"
+)
+EVIDENCE_DELTA_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{5,127}$")
+EVIDENCE_DELTA_TEXT_RE = re.compile(
+    r"(?im)^\s*(?:evidenceDeltaHash|evidence_delta_hash|noveltyDeltaHash|"
+    r"novelty_delta_hash|noveltyHash|novelty_hash|deltaHash|evidenceHash)"
+    r"\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_.:/+-]{5,127})\s*$"
+)
 _SEG_SPLIT_RE = re.compile(r"(?:\|\|?|&&|;|\r?\n)+")
 _LEAD_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
 _WRAPPER_CMD_RE = re.compile(
@@ -250,6 +271,8 @@ def cause_from_output(text: str) -> str:
     if "exec_command failed: CreateProcess" in s \
             or re.search(r"(?i)CreateProcess[^\n]{0,40}(reject|error|fail)", s):
         return "createprocess"
+    if INACCESSIBLE_RE.search(s):
+        return INACCESSIBLE_CAUSE
     if re.search(r"Exit code:\s*[1-9]", s):
         return "nonzero"
     return ""
@@ -398,8 +421,99 @@ def entry_key(agent: str, actor: str, rel: str, cause: str) -> str:
     ])
 
 
+def clean_evidence_delta_hash(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if EVIDENCE_DELTA_VALUE_RE.fullmatch(text) else ""
+
+
+def evidence_delta_hash_from_event(event: dict, output: str = "") -> str:
+    """Extract an explicit novelty/evidence delta token without copying prose."""
+    names = (
+        "evidenceDeltaHash", "evidence_delta_hash", "noveltyDeltaHash",
+        "novelty_delta_hash", "noveltyHash", "novelty_hash", "deltaHash",
+        "evidenceHash",
+    )
+
+    def walk(obj, depth=0):
+        if depth > 3 or not isinstance(obj, dict):
+            return ""
+        for key in names:
+            found = clean_evidence_delta_hash(obj.get(key))
+            if found:
+                return found
+        for value in obj.values():
+            if isinstance(value, dict):
+                found = walk(value, depth + 1)
+                if found:
+                    return found
+        return ""
+
+    found = walk(event)
+    if found:
+        return found
+    match = EVIDENCE_DELTA_TEXT_RE.search(output or "")
+    return clean_evidence_delta_hash(match.group(1)) if match else ""
+
+
+def inaccessible_target_for_cmd(root: Path, cmd: str) -> str:
+    """Stable retry target for auth/quota failures; strips URL query/userinfo."""
+    for match in re.finditer(r"(?i)\bhttps?://[^\s\"'`<>]+", cmd or ""):
+        raw = match.group(0).rstrip(".,;)]}\"'")
+        try:
+            parts = urlsplit(raw)
+            host = (parts.hostname or "").lower()
+            if host:
+                try:
+                    if parts.port:
+                        host += ":%d" % parts.port
+                except ValueError:
+                    pass
+                path = parts.path or "/"
+                return ("url:" + host + path)[:SNIP]
+        except ValueError:
+            continue
+    files = files_in_cmd(cmd)
+    if files:
+        hit = classify_path(root, files[0])
+        return (hit.get("relative") or hit.get("input") or files[0])[:SNIP]
+    normalized = " ".join((cmd or "").split())
+    return "cmdhash:" + hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+
+
+def reset_retry_on_evidence_delta(root: Path, rel: str, cause: str,
+                                  agent="unknown", actor="root", ledger=None,
+                                  evidence_delta_hash="") -> bool:
+    """Relax one streak when the caller carries a genuinely different delta hash."""
+    delta = clean_evidence_delta_hash(evidence_delta_hash)
+    if not rel or not delta:
+        return False
+    path = ledger_path(root, ledger)
+    data = load_ledger(path)
+    key = entry_key(agent, actor, rel, cause)
+    row = data["entries"].get(key)
+    if not row:
+        return False
+    prior = clean_evidence_delta_hash(row.get("evidenceDeltaHash"))
+    if prior == delta:
+        return False
+    row["evidenceDeltaHash"] = delta
+    row["fails"] = 0
+    row["reset"] = "evidence-delta"
+    changed = True
+    row["at"] = time.time()
+    data["entries"][key] = row
+    save_ledger(path, data)
+    return changed
+
+
+def _retry_limit_for(cause: str) -> int:
+    return INACCESSIBLE_RETRY_LIMIT if (cause or "") == INACCESSIBLE_CAUSE else RETRY_LIMIT
+
+
 def record(root: Path, rel: str, result: str, cause: str, ledger=None,
-           agent="unknown", actor="root", call_id="") -> dict:
+           agent="unknown", actor="root", call_id="", evidence_delta_hash="") -> dict:
     path = ledger_path(root, ledger)
     data = load_ledger(path)
     k = entry_key(agent, actor, rel, cause or "other")
@@ -407,9 +521,19 @@ def record(root: Path, rel: str, result: str, cause: str, ledger=None,
         return {"recorded": False, "reason": "empty"}
     now = time.time()
     row = data["entries"].get(k) or {"fails": 0, "ok": 0, "at": now, "cause": cause}
+    row_cause = row.get("cause") or cause or "other"
     if call_id and row.get("lastCallId") == call_id:
         return {"recorded": False, "reason": "duplicate-call", "fails": row["fails"],
-                "blocked": int(row.get("fails") or 0) >= RETRY_LIMIT}
+                "blocked": int(row.get("fails") or 0) >= _retry_limit_for(row_cause)}
+    delta = clean_evidence_delta_hash(evidence_delta_hash)
+    evidence_delta_reset = False
+    if delta:
+        prior_delta = clean_evidence_delta_hash(row.get("evidenceDeltaHash"))
+        if prior_delta != delta:
+            row["fails"] = 0
+            row["reset"] = "evidence-delta"
+            evidence_delta_reset = True
+        row["evidenceDeltaHash"] = delta
     if result == "ok":
         row["fails"] = 0
         row["ok"] = int(row.get("ok") or 0) + 1
@@ -424,9 +548,11 @@ def record(root: Path, rel: str, result: str, cause: str, ledger=None,
         row["lastCallId"] = call_id[:80]
     data["entries"][k] = row
     save_ledger(path, data)
+    limit = _retry_limit_for(row.get("cause") or cause)
     return {"recorded": True, "relative": rel[:SNIP], "fails": row["fails"],
-            "blocked": row["fails"] >= RETRY_LIMIT, "agent": agent,
-            "actor": actor, "cause": row.get("cause")}
+            "blocked": row["fails"] >= limit, "agent": agent,
+            "actor": actor, "cause": row.get("cause"),
+            "evidenceDeltaReset": evidence_delta_reset}
 
 
 def reset_missing_if_exists(root: Path, rel: str, agent: str, actor: str,
@@ -454,9 +580,10 @@ def check_retry(root: Path, rel: str, ledger=None, agent="unknown",
     k = entry_key(agent, actor, rel, cause)
     row = data["entries"].get(k) or {}
     fails = int(row.get("fails") or 0)
+    resolved_cause = row.get("cause") or cause
     return {"relative": rel[:SNIP], "fails": fails,
-            "blocked": fails >= RETRY_LIMIT,
-            "cause": row.get("cause") or cause,
+            "blocked": fails >= _retry_limit_for(resolved_cause),
+            "cause": resolved_cause,
             "agent": agent, "actor": actor}
 
 
@@ -761,13 +888,16 @@ def next_for(reason: str, rel: str) -> str:
     if reason == "same-target-retry":
         return ("same path+cause failed 3 times — fix the file or the cause, "
                 "then read once; do not mutate the one-liner")
+    if reason in ("inaccessible", "inaccessible-tool-retry"):
+        return ("401/403/429 are terminal for this target — preserve the receipt, "
+                "do not replay it; use only an approved alternate route or a real evidence delta")
     if reason == "parser":
         return "run a .ps1/.py file via -File; do not retry a broken inline command"
     return "stop retrying this path until the cause changes"
 
 
 def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
-                    actor="root") -> dict:
+                    actor="root", evidence_delta_hash="") -> dict:
     try:
         import risk_tier_oracle
     except ImportError:
@@ -778,6 +908,28 @@ def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
     risk = risk_tier_oracle.classify_cmd_risk(root, cmd, files)
     retry = []
     block = None
+    inaccessible_rel = inaccessible_target_for_cmd(root, cmd)
+    if evidence_delta_hash:
+        reset_retry_on_evidence_delta(root, inaccessible_rel, INACCESSIBLE_CAUSE,
+                                      agent, actor, ledger, evidence_delta_hash)
+    inaccessible_retry = check_retry(root, inaccessible_rel, ledger, agent, actor,
+                                     INACCESSIBLE_CAUSE)
+    if inaccessible_retry.get("fails") or inaccessible_retry.get("blocked"):
+        retry.append(inaccessible_retry)
+    if inaccessible_retry.get("blocked"):
+        return {
+            "schemaVersion": SCHEMA,
+            "decision": "block",
+            "intent": intent,
+            "riskTier": risk["tier"],
+            "fastPath": False,
+            "reason": "inaccessible-tool-retry",
+            "next": next_for("inaccessible-tool-retry", inaccessible_rel),
+            "paths": hits[:8],
+            "retries": retry[:8],
+            "agent": agent,
+            "actor": actor,
+        }
     if intent == "create":
         return {"schemaVersion": SCHEMA, "decision": "allow", "intent": intent,
                 "riskTier": risk["tier"], "fastPath": risk["fastPath"],
@@ -786,7 +938,8 @@ def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
         return {"schemaVersion": SCHEMA, "decision": "allow", "intent": intent,
                 "riskTier": risk["tier"], "fastPath": True,
                 "reason": "", "next": "", "paths": hits[:8], "retries": []}
-    for h in hits:
+
+    for h in hits if not block else ():
         rel = h.get("relative") or h.get("input")
         if h.get("class") == "doubled_src" and intent == "read":
             block = h
@@ -801,17 +954,34 @@ def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
         if rel:
             # Reset missing-streaks once the file exists.
             reset_missing_if_exists(root, rel, agent, actor, ledger)
+            if evidence_delta_hash:
+                reset_retry_on_evidence_delta(root, rel, "missing", agent, actor,
+                                              ledger, evidence_delta_hash)
             r = check_retry(root, rel, ledger, agent, actor, "missing")
             if not r.get("blocked"):
+                if evidence_delta_hash:
+                    reset_retry_on_evidence_delta(root, rel, "parser", agent, actor,
+                                                  ledger, evidence_delta_hash)
                 r = check_retry(root, rel, ledger, agent, actor, "parser")
             retry.append(r)
+            if not r.get("blocked"):
+                if evidence_delta_hash:
+                    reset_retry_on_evidence_delta(root, rel, INACCESSIBLE_CAUSE,
+                                                  agent, actor, ledger,
+                                                  evidence_delta_hash)
+                inaccessible_file_retry = check_retry(root, rel, ledger, agent, actor,
+                                                      INACCESSIBLE_CAUSE)
+                if inaccessible_file_retry.get("fails") or inaccessible_file_retry.get("blocked"):
+                    retry.append(inaccessible_file_retry)
+                    r = inaccessible_file_retry
             if r.get("blocked") and intent == "read":
                 # If missing-streak but file now exists, already reset.
                 if r.get("cause") == "missing" and h.get("exists"):
                     continue
-                block = {"class": "retry_loop", "reason": "same-target-retry",
-                         "relative": rel, "next": next_for(r.get("cause") or
-                                                           "same-target-retry", rel)}
+                reason = ("inaccessible-tool-retry" if r.get("cause") == INACCESSIBLE_CAUSE
+                          else "same-target-retry")
+                block = {"class": "retry_loop", "reason": reason,
+                         "relative": rel, "next": next_for(reason, rel)}
                 break
     return {
         "schemaVersion": SCHEMA,
@@ -902,19 +1072,32 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
             cause = cause_from_output(out)
             failed = bool(cause)
             hidden = failed and envelope_claims_success(event)
+            evidence_delta_hash = evidence_delta_hash_from_event(event, out)
             recorded = []
-            # Count only read-intent failures so create/search/tests do not
-            # poison the retry ledger.
+            recorded_inaccessible = set()
+            # Count read-intent failures per path; terminal auth/quota failures
+            # additionally get a stable target so non-read API/tool retries are
+            # tracked without poisoning free local search/create exploration.
             if cmd_intent(cmd) == "read":
                 for f in files_in_cmd(cmd):
                     h = classify_path(root, f)
                     rel = h.get("relative") or h.get("input")
                     if failed:
                         recorded.append(record(root, rel, "fail", cause, ledger,
-                                               agent, actor, call_id))
+                                               agent, actor, call_id,
+                                               evidence_delta_hash=evidence_delta_hash))
+                        if cause == INACCESSIBLE_CAUSE:
+                            recorded_inaccessible.add((rel or "").casefold())
                     else:
                         recorded.append(record(root, rel, "ok", cause or "ok",
-                                               ledger, agent, actor, call_id))
+                                               ledger, agent, actor, call_id,
+                                               evidence_delta_hash=evidence_delta_hash))
+            if failed and cause == INACCESSIBLE_CAUSE:
+                inaccessible_rel = inaccessible_target_for_cmd(root, cmd)
+                if inaccessible_rel.casefold() not in recorded_inaccessible:
+                    recorded.append(record(root, inaccessible_rel, "fail", cause, ledger,
+                                           agent, actor, call_id,
+                                           evidence_delta_hash=evidence_delta_hash))
             elif hidden:
                 # P11 trap: envelope says completed but the output carries an
                 # error signature on a non-read command. No per-path streak is
@@ -923,7 +1106,8 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
                 # not invisible to the next turn.
                 recorded.append(record(root, "__p11__", "fail",
                                        "p11-hidden:" + cause, ledger,
-                                       agent, actor, call_id))
+                                       agent, actor, call_id,
+                                       evidence_delta_hash=evidence_delta_hash))
             payload = None if agent == "grok" else emit_payload(agent, False, "", "")
             if payload is not None:
                 payload["recorded"] = recorded
@@ -968,7 +1152,8 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
                                        cmd.encode("utf-8")).hexdigest(),
                                    "elapsedMs": int((time.time() - started) * 1000)})
                 return payload, 2
-        verdict = verdict_for_cmd(root, cmd, ledger, agent, actor)
+        verdict = verdict_for_cmd(root, cmd, ledger, agent, actor,
+                                  evidence_delta_hash=evidence_delta_hash_from_event(event))
         if verdict["decision"] == "block":
             payload = emit_payload(agent, True, verdict["reason"],
                                    verdict["next"], verdict)
@@ -1126,6 +1311,7 @@ def main(argv=None) -> int:
     p.add_argument("--agent", default="unknown")
     p.add_argument("--actor", default="root")
     p.add_argument("--ledger")
+    p.add_argument("--evidence-delta-hash", default="")
     p.add_argument("--findings-file")
     p.add_argument("--target", choices=("main", "dev"), default="main")
     p.add_argument("--reflection-evidence", type=Path)
@@ -1143,7 +1329,8 @@ def main(argv=None) -> int:
                          ensure_ascii=True))
         return 0
     if a.action == "check":
-        verdict = verdict_for_cmd(root, a.cmd or "", a.ledger, a.agent, a.actor)
+        verdict = verdict_for_cmd(root, a.cmd or "", a.ledger, a.agent, a.actor,
+                                  evidence_delta_hash=a.evidence_delta_hash)
         print(json.dumps(verdict, ensure_ascii=True))
         return 2 if verdict["decision"] == "block" else 0
     if a.action == "reflection":
@@ -1159,7 +1346,8 @@ def main(argv=None) -> int:
             print(json.dumps({"status": "error", "reason": "path-and-result-required"}))
             return 2
         print(json.dumps(record(root, a.path[0], a.result, a.reason or "other",
-                                a.ledger, a.agent, a.actor), ensure_ascii=True))
+                                a.ledger, a.agent, a.actor,
+                                evidence_delta_hash=a.evidence_delta_hash), ensure_ascii=True))
         return 0
     if a.action == "advise":
         findings = []

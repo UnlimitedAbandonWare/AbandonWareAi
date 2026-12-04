@@ -148,6 +148,22 @@ test('non-error line containing 429 (tokens used) is not auth-classified', async
   assert.strictEqual(r.error, 'codex_exit_1');
 });
 
+test('partial output from a failed 429 is unusable and carries the no-retry marker', async () => {
+  const { deps, calls } = makeDeps({ execSeq: [{ code: 1, stderr: 'ERROR HTTP 429 Too Many Requests\n', outContent: '{' }] });
+  const r = await run(new CodexOAuthProvider(makeCfg(), deps));
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.error, 'codex_auth_or_rate_limit_no_retry');
+  assert.strictEqual(calls.exec, 1);
+});
+
+test('an expired correction cannot start the Codex gate or CLI', async () => {
+  const { deps, calls } = makeDeps();
+  const r = await new CodexOAuthProvider(makeCfg(), deps).complete('system', 'prompt', 'gpt-6.2-sol', 'ultra', undefined, Date.now() - 10);
+  assert.strictEqual(r.error, 'run_budget_exceeded');
+  assert.strictEqual(calls.gate, 0);
+  assert.strictEqual(calls.exec, 0);
+});
+
 test('login status API key (not ChatGPT) => codex_not_chatgpt_login', async () => {
   const { deps, calls } = makeDeps({ loginOut: 'Logged in using an API key\n' });
   const p = new CodexOAuthProvider(makeCfg(), deps);

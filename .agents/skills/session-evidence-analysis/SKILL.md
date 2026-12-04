@@ -1,32 +1,80 @@
 ---
 name: session-evidence-analysis
-description: Quantify Codex session logs locally when asked to read, review, or analyze sessions. Use bounded aggregate counts and report missing coverage.
+description: Analyze local Codex and registered Antigravity Desktop sessions, reconcile session claims with source and Git, and diagnose repeated tool, handoff, or Devin fleet failures before measuring changes.
 ---
 
-# Codex session evidence
+# Session evidence and development review
 
-For an explicit request to read or analyze Codex sessions, run the two commands in
-`docs/kb/SESSION-CLI-QUICKSTART.md` first. Adjust the time range and session root
-when the user supplies them. Use the aggregate outputs to choose at most one
-follow-up inspection that can resolve the question.
+Work from the demo-1 checkout. Pick the lanes and the acceptance checks that
+answer the request. Stop before scanning when `AWX_SESSION_ANALYSIS_DISABLE=1`,
+the user opts out, or the request asks only for help or an example.
 
-- Report the window, eligible and selected files, files read, tail cuts, invalid
-  records, unpaired calls/outputs, and token snapshot coverage.
-- Report document mentions, paired UTF-8 output bytes, and cumulative tokens
-  with their own units. A mention is a proxy for possible reads. Multiple
-  document labels can share the bytes from one call.
-- Report command failures as failed/completed command events for the sampled
-  files. Treat repeated script mentions and matching failure signatures as
-  leads. Verify the relevant command or contract before recommending a fix.
-- For tool selection comparisons, join the exact task or request to its outcome
-  receipt. Track executed calls, selected evidence, elapsed time and accepted
-  results separately. Compare the same inputs, budget, cache condition and
-  acceptance criteria. An unlinked call or queued run provides coverage only.
-- For a tool handoff, preserve the original task or request identity, the
-  last verified artifact and the outstanding check. Compare rework and
-  evidence losses only when both sides of the handoff can be matched.
-- Keep commands, prompt/response text, session IDs, and raw rollouts local.
-  Use aggregate numbers, known repo paths, and structured failure classes.
-- Honor a request to skip metrics or `AWX_SESSION_ANALYSIS_DISABLE=1`.
-  The Windows prompt hook supplies the instruction and the receiving agent runs
-  the commands. Help and example prompts do not require a scan.
+## Collect one bounded snapshot per selected client
+
+```powershell
+python -B scripts/codex_session_friction.py --tool-summary --days 3 --max-files 24 --tail-kib 1024 --incremental
+python -B scripts/agy_desktop_session_patterns.py --days 7 --max-files 24 --max-bytes-per-file 1048576 --incremental
+```
+
+- **Codex** uses rollout filename dates. Report completed command and MCP events,
+  failure classes, recorded command durations, repeated script calls and duplicate IDs.
+  Use `codex_efficiency_audit.py --json --days 3 --max-files 24` as a separate
+  local diagnostic when compaction, waiting, repeat failures or document reads
+  are the question. Share selected aggregate fields. See
+  [CLI quickstart](../../../docs/kb/SESSION-CLI-QUICKSTART.md) for read proxies and
+  token-snapshot coverage. A task completion event does not prove acceptance.
+- **Antigravity** selects registered demo-1 transcripts by modification time.
+  Report declared calls, positional step matches by status, missing matches,
+  and repeated identical arguments for supported tools. A `RUNNING` status is
+  an observation with an unknown eventual outcome. If a short window has no
+  eligible files, report it and use a clearly labeled older sample when relevant.
+  Use the official client and manual handoff for native actions.
+- **Fleet** uses `python -B scripts/fleet_fallback_metrics.py baseline --exact-status
+  --run-id <id> --out-dir <local-dir>` on the original IDs. Repeat `--run-id` for
+  the same registration cohort. Report queued, native start, return, accepted,
+  rework and queue wait with their own denominators. Ambiguous exact-ID rows
+  reduce coverage. Use accepted work and matched timing for any efficiency claim.
+
+Keep raw prompts, outputs, private paths, native session and tool IDs local.
+Share counts, coverage, timing, hashes and structured failure classes. Report
+cumulative tokens only from observed snapshots with coverage if requested.
+Leave account charges, unobserved usage and work durations unknown.
+The common `toolOutcomes` rates use only decided outcomes. Codex observes
+completed event records and Antigravity observes declarations and positional
+matches, so keep their denominators separate.
+
+## Compare evidence, source and outcomes
+
+1. Choose the strongest repeated pattern and one falsifying check. Record the
+   sample window, limits, clipped files, missing outcomes and whether the
+   observation is a count or a proxy. Keep tool durations separate from elapsed
+   session time and use overlapping timestamped intervals for any concurrency claim.
+2. Join through the same task, run and exact validated artifact. For an Orchestra
+   continuation, run `python -B scripts/orchestra_resume.py check --receipt <file>
+   --expect-sha256 <sender-sha256>`. For a Codex handoff use
+   `python -B scripts/codex_work_checkpoint.py status --run <checkpoint>` and
+   independently verify the linked source. Use `git --no-optional-locks diff
+   --numstat --no-ext-diff <recorded-commit> HEAD -- <scoped-paths>` and then diff
+   `HEAD` to the working tree over the same paths. Recheck the captured postimage
+   SHA-256. With missing links, report what can be observed and mark attribution
+   or continuity as unknown. Filename mentions alone establish neither a write
+   nor its author.
+3. Prioritize by reproducible impact and time lost. Keep an existing execution
+   with its owner. Use `demo1-swe21-sol-orchestrator` only for distinct work that
+   merits a managed assignment, with verified task scope and acceptance checks.
+   Make the smallest authorized patch after reproducing the issue. Verify it with
+   a fresh check and an independent reviewer where needed. Keep the original run,
+   the last verified result and the remaining checks through a context restart.
+4. Compare under the same input, acceptance criteria and budget. Save both
+   aggregate outputs as UTF-8 JSON. To measure cache effectiveness, collect once
+   without `--incremental`, then twice with it. Compare the uncached and warm
+   samples using `python -B scripts/session_evidence_cache.py <before> <after>`.
+   It checks a common input fingerprint, complete reads for the selected files,
+   and aggregate equality before reporting physical bytes, files parsed and time.
+   Elapsed time is measured inside the collector. A warm cache measures saved
+   analysis I/O and processing. Measure downstream
+   acceptance and rework separately for any workflow change.
+5. Keep the verified result or the next falsifying check in the existing task
+   checkpoint. The local cache lives under `var/session-evidence/cache/`.
+   Each stable file is saved independently. On a change, the bounded tail is
+   recomputed for that file; unchanged contributions survive interrupted runs.

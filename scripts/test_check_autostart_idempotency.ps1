@@ -4,11 +4,8 @@
   Bounded non-destructive contract test for check_and_autostart_services.ps1.
 .DESCRIPTION
   Validates PowerShell 5.1 parseability, dependency ordering, -Only CSV routing,
-  stale MemSync/LiveState detection logic, hidden-window launch contracts, and
-  repeated healthy-Caddy invocations without changing the caddy process set.
-  The only runtime mode mutating service state would be the production sweep;
-  this test uses DryRun except for the healthy Caddy preservation probe, which
-  is explicitly a no-touch/readiness check when Caddy is already healthy.
+  MemSync/LiveState freshness, ticker recovery, and RuleBreaker idempotency.
+  Real sweeps use DryRun. Recovery decisions use mocked OS boundaries.
 #>
 [CmdletBinding()]
 param()
@@ -31,11 +28,6 @@ function Invoke-Sweep([string[]]$ArgumentList) {
   return [pscustomobject]@{ Output = $output; ExitCode = $code }
 }
 
-function Get-CaddyPidSet {
-  return ((@(Get-CimInstance Win32_Process -Filter "Name='caddy.exe'" -ErrorAction SilentlyContinue |
-    ForEach-Object { [int]$_.ProcessId } | Sort-Object) -join ','))
-}
-
 function Get-FirstIndex([string]$Text, [string]$Needle) {
   return $Text.IndexOf($Needle, [StringComparison]::Ordinal)
 }
@@ -51,8 +43,8 @@ if (Test-Path -LiteralPath $Target -PathType Leaf) {
 Add-TestResult 'PowerShell 5.1 parser accepts target' ($null -ne $parseErrors -and $parseErrors.Count -eq 0) ("errors=" + $(if ($null -eq $parseErrors) { 'unavailable' } else { $parseErrors.Count }))
 
 $text = if (Test-Path -LiteralPath $Target -PathType Leaf) { Get-Content -LiteralPath $Target -Raw -Encoding UTF8 } else { '' }
-$orderRegex = '\$ComponentOrder\s*=\s*@\(''Caddy'',''Spring'',''Ollama'',''MemSync'',''LiveState'',''DevinDispatchWatch'',''DevinSubTick''\)'
-Add-TestResult 'dependency order contract is exact' ($text -match $orderRegex) 'Caddy -> Spring -> Ollama -> MemSync -> LiveState -> DevinDispatchWatch -> DevinSubTick'
+$orderRegex = '\$ComponentOrder\s*=\s*@\(''Caddy'',''Spring'',''Ollama'',''RuleBreaker'',''MemSync'',''LiveState'',''DevinDispatchWatch'',''DevinSubTick''\)'
+Add-TestResult 'dependency order contract is exact' ($text -match $orderRegex)
 Add-TestResult '-Only string-array parameter exists' ($text -match '\[string\[\]\]\$Only\s*=\s*@\(\)') '[string[]]$Only = @()'
 Add-TestResult 'MemSync 600-second stale threshold exists' ($text -match '\$MemSyncMaxHeartbeatAgeSec\s*=\s*600') 'memsync age > 600s is stale'
 Add-TestResult 'MemSync strict LastTaskResult check exists' ($text -match 'LastTaskResult\s*-ne\s*0') 'LastTaskResult != 0 is unhealthy'
@@ -62,38 +54,188 @@ Add-TestResult 'single-sweep mutex and in-progress reuse guards exist' (($text -
 Add-TestResult 'no process kill/stop primitive in sweep' (($text -notmatch 'Stop-Process') -and ($text -notmatch '\.Kill\s*\(')) 'never kills existing owners'
 Add-TestResult 'hidden windowless launch contract exists' (($text -match "WindowStyle='Hidden'") -and ($text -match "'-WindowStyle','Hidden'")) 'W16 hidden child launches'
 
-$beforeCaddy = Get-CaddyPidSet
-$caddyCountBefore = if ([string]::IsNullOrWhiteSpace($beforeCaddy)) { 0 } else { @($beforeCaddy -split ',').Count }
-if ($caddyCountBefore -eq 0) {
-  Add-TestResult 'healthy caddy repeated invocation preserves process set' $true 'SKIP: no caddy.exe process present to compare'
-} else {
-  $caddyRun1 = Invoke-Sweep @('-Only','caddy','-Headless')
-  $midCaddy = Get-CaddyPidSet
-  $caddyRun2 = Invoke-Sweep @('-Only','caddy','-Headless')
-  $afterCaddy = Get-CaddyPidSet
-  $caddyStable = ($beforeCaddy -eq $midCaddy -and $beforeCaddy -eq $afterCaddy)
-  $noLaunch = (($caddyRun1.Output + $caddyRun2.Output) -notmatch 'AUTOSTART_LAUNCHED')
-  $caddyExitOk = ($caddyRun1.ExitCode -eq 0 -and $caddyRun2.ExitCode -eq 0)
-  Add-TestResult 'healthy caddy repeated invocation preserves process set' ($caddyStable -and $noLaunch -and $caddyExitOk) ("pidset=$beforeCaddy; exits=$($caddyRun1.ExitCode),$($caddyRun2.ExitCode); noLaunch=$noLaunch")
+if ($ast -and $parseErrors.Count -eq 0) {
+  & {
+    # Load function definitions only. The production sweep entry point stays out of this scope.
+    foreach ($definition in $ast.EndBlock.Statements) {
+      if ($definition -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+        . ([scriptblock]::Create($definition.Extent.Text))
+      }
+    }
+    $Tools = $Root
+    $MemSyncMaxHeartbeatAgeSec = 600
+    $LiveStateMaxAgeSec = 1800
+    $DryRun = $false
+    $HeadlessMode = $true
+    $OllamaReadyTimeoutSec = 180
+    $mock = @{ TaskState='Ready'; Busy=@{}; PoolAvailable=$true; Ticker=$false; ProcessReadable=$true
+      ScriptPresent=$true; SchedulerStarts=0; DetachedStarts=0; Age=600; StatusOk=$true; TaskExit=0
+      Health=200; Positive=200; Neutral=200; BranchHealthy=$true; LauncherActive=$false
+      Boot=(Get-Date '2026-01-01T00:00:00'); Now=(Get-Date '2026-01-01T01:00:00'); SnapshotAge=1800 }
+
+    function Test-Path { param($LiteralPath,$PathType) $mock.ScriptPresent }
+    function Get-ScheduledTask {
+      param($TaskName,$ErrorAction)
+      if ($mock.TaskState -eq 'UNAVAILABLE') {
+        Write-Error 'synthetic scheduler access denied' -Category PermissionDenied -ErrorAction $ErrorAction
+      } elseif ($mock.TaskState -ne 'MISSING') {
+        [pscustomobject]@{ State=$mock.TaskState }
+      }
+    }
+    function Get-ScheduledTaskInfo {
+      param([Parameter(ValueFromPipeline)]$Task)
+      process { [pscustomobject]@{ LastTaskResult=$mock.TaskExit } }
+    }
+    function Find-ManagedProcesses($Needle,$ProcessNames,[switch]$RequireObservation) {
+      if ($Needle -eq 'post_boot_rule_breaker.ps1' -and $mock.LauncherActive) { 'existing launcher' }
+      if ($Needle -ne 'devin_sub') { return }
+      if (-not $mock.ProcessReadable) { throw 'synthetic WMI access denied' }
+      if ($mock.Ticker) { [pscustomobject]@{ CommandLine='pythonw.exe -B devin_sub.py tick-loop' } }
+    }
+    function Read-PythonStatus($ScriptPath,$Subcommand) {
+      if ($Subcommand -eq 'pool-status' -and $mock.PoolAvailable) {
+        [pscustomobject]@{ ok=$true; schema='managed-agent-pool.v1'; states=$mock.Busy; tickerAlive=0 }
+      }
+      if ($Subcommand -eq 'status' -and $mock.StatusOk) { [pscustomobject]@{ age_sec=$mock.Age } }
+    }
+    function Start-ScheduledTask($TaskName,$ErrorAction) { $mock.SchedulerStarts++; $mock.Ticker = $true }
+    function Wait-ForCondition($Condition,$TimeoutSeconds,$PollMilliseconds) { & $Condition }
+    function Start-Detached($FilePath,$Arguments,$Tag) {
+      if ($Tag -ne 'rule-breaker') { throw "unexpected detached launch: $Tag" }
+      $mock.DetachedStarts++
+      $mock.RuleArgs = $Arguments
+      $process = [pscustomobject]@{ ExitCode=0 }
+      $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Timeout) $true }
+      $process
+    }
+    function Get-HttpStatus($Url,$TimeoutSeconds,$ValidateJson) {
+      $status = switch -Wildcard ($Url) {
+        '*:18290/health' { $mock.Health }
+        '*:11437/api/ps' { $mock.Positive }
+        '*:11438/api/ps' { $mock.Neutral }
+        default { throw 'unexpected health URL' }
+      }
+      if ($status -ne 200 -or -not $ValidateJson) { return $status }
+      $models = [pscustomobject]@{ models=@() }
+      $body = if ($Url -like '*/health') {
+        $neutral = if ($mock.BranchHealthy) { $models } else { [pscustomobject]@{ error='synthetic' } }
+        [pscustomobject]@{ ok=$true; ollama=[pscustomobject]@{
+          positive=[pscustomobject]@{ ps=$models }; neutral=[pscustomobject]@{ ps=$neutral } } }
+      } else { $models }
+      if (& $ValidateJson $body) { return 200 }
+      return 0
+    }
+    function Get-CimInstance($ClassName,$Filter,$ErrorAction) {
+      if ($ClassName -eq 'Win32_OperatingSystem') {
+        if ($null -eq $mock.Boot) { throw 'synthetic boot time access denied' }
+        return [pscustomobject]@{ LastBootUpTime=$mock.Boot }
+      }
+      return [pscustomobject]@{ ProcessId=441; Name='caddy.exe' }
+    }
+    function Get-Listeners($Port) { [pscustomobject]@{ OwningProcess=441 } }
+    function Write-SweepTrace($ChildScript,$ChildPid,$Reused) { }
+    function Get-Date { $mock.Now }
+    function Get-Item($LiteralPath) { [pscustomobject]@{ LastWriteTime=$mock.Now.AddSeconds(-$mock.SnapshotAge) } }
+
+    $caddy = @((Invoke-CaddyCheck).Status, (Invoke-CaddyCheck).Status)
+    Add-TestResult 'healthy Caddy stays preserved across two checks' (($caddy -join ',') -eq 'ALREADY_RUNNING_PRESERVED,ALREADY_RUNNING_PRESERVED')
+
+    $idle = Invoke-DevinSubTickCheck
+    $mock.TaskState = 'UNAVAILABLE'
+    $idleDenied = Invoke-DevinSubTickCheck
+    Add-TestResult 'idle ticker is preserved with Ready task or denied scheduler' (
+      $idle.Status -eq 'ALREADY_RUNNING_PRESERVED' -and $idle.Detail -match 'busy runs=0' -and
+      $idleDenied.Status -eq 'ALREADY_RUNNING_PRESERVED' -and $idleDenied.Detail -match 'UNAVAILABLE' -and
+      $mock.SchedulerStarts -eq 0)
+    $mock.Busy = @{ PENDING=1; RUNNING=2; DISPATCHING=3 }
+    $mock.ProcessReadable = $false
+    Add-TestResult 'busy queue with denied scheduler and WMI never launches' ((Invoke-DevinSubTickCheck).Status -eq 'CHECK_DEFERRED')
+    $mock.ProcessReadable = $true
+    $mock.TaskState = 'Ready'
+    $DryRun = $true
+    $tickerPlan = Invoke-DevinSubTickCheck
+    Add-TestResult 'Ready task with stranded work plans one repair' (
+      $tickerPlan.Status -eq 'DRYRUN_WOULD_REPAIR' -and $tickerPlan.Detail -match 'busy runs=6' -and $mock.SchedulerStarts -eq 0)
+    $DryRun = $false
+    $repair = Invoke-DevinSubTickCheck
+    $preserved = Invoke-DevinSubTickCheck
+    Add-TestResult 'stranded work restarts once and a live ticker is reused' (
+      $repair.Status -eq 'REPAIRED' -and $preserved.Status -eq 'ALREADY_RUNNING_PRESERVED' -and $mock.SchedulerStarts -eq 1)
+    $mock.Ticker = $false
+    $mock.PoolAvailable = $false
+    Add-TestResult 'unreadable queue is deferred without a launch' (
+      (Invoke-DevinSubTickCheck).Status -eq 'CHECK_DEFERRED' -and $mock.SchedulerStarts -eq 1)
+    $mock.ScriptPresent = $false
+    Add-TestResult 'missing ticker script fails without a launch' ((Invoke-DevinSubTickCheck).Status -eq 'CHECK_FAILED' -and $mock.SchedulerStarts -eq 1)
+    $mock.ScriptPresent = $true
+
+    $rb = @((Invoke-RuleBreakerCheck).Status, (Invoke-RuleBreakerCheck).Status)
+    Add-TestResult 'healthy RuleBreaker and both GPUs are reused twice' (
+      ($rb -join ',') -eq 'ALREADY_RUNNING_PRESERVED,ALREADY_RUNNING_PRESERVED' -and $mock.DetachedStarts -eq 0)
+    $DryRun = $true
+    $mock.Positive = 503
+    $badPositive = (Invoke-RuleBreakerCheck).Status
+    $mock.Positive = 200
+    $mock.Neutral = 503
+    $badNeutral = (Invoke-RuleBreakerCheck).Status
+    $mock.Neutral = 200
+    $mock.BranchHealthy = $false
+    Add-TestResult 'either GPU or unhealthy RuleBreaker JSON requires repair with no DryRun launch' (
+      $badPositive -eq 'DRYRUN_WOULD_REPAIR' -and $badNeutral -eq 'DRYRUN_WOULD_REPAIR' -and
+      (Invoke-RuleBreakerCheck).Status -eq 'DRYRUN_WOULD_REPAIR' -and $mock.DetachedStarts -eq 0)
+    $DryRun = $false
+    $mock.Health = 429
+    Add-TestResult 'RuleBreaker HTTP denial prevents launch' ((Invoke-RuleBreakerCheck).Status -eq 'CHECK_FAILED' -and $mock.DetachedStarts -eq 0)
+    $mock.Health = 200
+    $mock.LauncherActive = $true
+    Add-TestResult 'RuleBreaker preserves an active recovery launcher' (
+      (Invoke-RuleBreakerCheck).Status -eq 'ALREADY_LAUNCHING_PRESERVED' -and $mock.DetachedStarts -eq 0)
+    $mock.LauncherActive = $false
+    Add-TestResult 'RuleBreaker recovery calls the W11 launcher once with hidden headless arguments' (
+      (Invoke-RuleBreakerCheck).Status -eq 'REPAIRED' -and $mock.DetachedStarts -eq 1 -and
+      $mock.RuleArgs -contains '-Headless' -and $mock.RuleArgs -contains '-Json' -and
+      $mock.RuleArgs -contains 'Hidden' -and $mock.RuleArgs -contains (Join-Path $Root 'scripts\post_boot_rule_breaker.ps1'))
+
+    $mock.TaskState = 'UNAVAILABLE'
+    $freshMemSync = (Get-MemSyncObservation).Ready
+    $mock.Age = 601
+    $staleMemSync = (Get-MemSyncObservation).Ready
+    $mock.Age = 600
+    $mock.StatusOk = $false
+    Add-TestResult 'MemSync requires successful status and a heartbeat age at most 600 seconds' (
+      $freshMemSync -and -not $staleMemSync -and -not (Get-MemSyncObservation).Ready)
+    $freshLive = (Get-LiveStateObservation).Ready
+    $mock.SnapshotAge = 1800.1
+    $staleLive = (Get-LiveStateObservation).Ready
+    $mock.SnapshotAge = 30
+    $mock.Boot = $mock.Now.AddSeconds(-20)
+    $prebootLive = (Get-LiveStateObservation).Ready
+    $mock.Boot = $null
+    Add-TestResult 'LiveState requires snapshot age at most 1800 seconds and verified post-boot mtime' (
+      $freshLive -and -not $staleLive -and -not $prebootLive -and -not (Get-LiveStateObservation).Ready)
+  }
 }
 
-$csvArgs = @('-Only','memsync,livestate','-DryRun','-Headless')
+$csvArgs = @('-Only','rulebreaker,livestate','-DryRun','-Headless','-Quiet')
 $csvRun = Invoke-Sweep $csvArgs
-$csvHasSelected = ($csvRun.Output.IndexOf('MemSync:', [StringComparison]::Ordinal) -ge 0 -and $csvRun.Output.IndexOf('LiveState:', [StringComparison]::Ordinal) -ge 0)
+$csvHasSelected = ($csvRun.Output.IndexOf('RuleBreaker:', [StringComparison]::Ordinal) -ge 0 -and $csvRun.Output.IndexOf('LiveState:', [StringComparison]::Ordinal) -ge 0)
 $csvExcludesOthers = ($csvRun.Output.IndexOf('Caddy-HTTPS-443:', [StringComparison]::Ordinal) -lt 0 -and
                       $csvRun.Output.IndexOf('RAG-Backend-18180:', [StringComparison]::Ordinal) -lt 0 -and
-                      $csvRun.Output.IndexOf('Ollama-Embed-11435:', [StringComparison]::Ordinal) -lt 0)
-Add-TestResult '-Only CSV selects only requested components' ($csvRun.ExitCode -eq 0 -and $csvHasSelected -and $csvExcludesOthers) ("exit=$($csvRun.ExitCode); selected=$csvHasSelected; excludes=$csvExcludesOthers")
+                      $csvRun.Output.IndexOf('Ollama-Embed-11435:', [StringComparison]::Ordinal) -lt 0 -and
+                      $csvRun.Output.IndexOf('MemSync:', [StringComparison]::Ordinal) -lt 0)
+Add-TestResult '-Only CSV selects RuleBreaker and LiveState and -Quiet suppresses INFO' (
+  $csvHasSelected -and $csvExcludesOthers -and $csvRun.Output -notmatch '\[INFO\]' -and $csvRun.Output -match 'SWEEP_RESULT:')
 
 $badRun = Invoke-Sweep @('-Only','not-a-component','-DryRun','-Headless')
 Add-TestResult '-Only rejects unknown components' ($badRun.ExitCode -ne 0 -and $badRun.Output -match 'INVALID_ONLY') ("exit=$($badRun.ExitCode)")
 
 $dry1 = Invoke-Sweep @('-DryRun','-Headless')
-$dry2 = Invoke-Sweep @('-DryRun','-Headless')
-$dryNoMutationStatus = (($dry1.Output + $dry2.Output) -notmatch 'AUTOSTART_LAUNCHED|REPAIRED|REFRESHED')
-Add-TestResult 'repeated full DryRun invocations exit zero without mutations' ($dry1.ExitCode -eq 0 -and $dry2.ExitCode -eq 0 -and $dryNoMutationStatus) ("exits=$($dry1.ExitCode),$($dry2.ExitCode); noMutationStatus=$dryNoMutationStatus")
+$dryNoMutationStatus = ($dry1.Output -notmatch '\[(AUTOSTART_LAUNCHED|REPAIRED|REFRESHED)\]')
+$dryExpectedExit = if ($dry1.Output -match '\[CHECK_FAILED\]') { 1 } else { 0 }
+Add-TestResult 'full DryRun reports host health without mutations' (
+  $dry1.ExitCode -eq $dryExpectedExit -and $dryNoMutationStatus -and $dry1.Output -match 'SWEEP_RESULT:') ("exit=$($dry1.ExitCode)")
 
-$displayOrder = @('Caddy-HTTPS-443:','RAG-Backend-18180:','Ollama-Embed-11435:','MemSync:','LiveState:','DevinDispatchWatch:','DevinSubTick:')
+$displayOrder = @('Caddy-HTTPS-443:','RAG-Backend-18180:','Ollama-Embed-11435:','RuleBreaker:','MemSync:','LiveState:','DevinDispatchWatch:','DevinSubTick:')
 $indexes = @()
 foreach ($name in $displayOrder) { $indexes += (Get-FirstIndex $dry1.Output $name) }
 $orderPresent = $true

@@ -542,6 +542,21 @@ class CycleCliTest(unittest.TestCase):
             self.assertEqual(step['status'], 'NOT_RUN')
             self.assertEqual(step['reason'], 'script-missing')
 
+    def test_browser_session_options_are_forwarded_to_chat_verifier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, verify_only=True, extra=[
+                '--browser-user-data-dir', 'var/vibe-browser-profiles/chat-op',
+                '--browser-channel', 'chrome', '--require-operator-auth'])
+            runner = FakeRunner(base_handler(tmp))
+            receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={})
+            self.assertEqual(receipt['verdict'], 'PASS')
+            node = runner.find('chat_public_browser_verify')[0]
+            self.assertEqual(node[node.index('--user-data-dir') + 1],
+                             'var/vibe-browser-profiles/chat-op')
+            self.assertEqual(node[node.index('--browser-channel') + 1], 'chrome')
+            self.assertIn('--require-operator-auth', node)
+            self.assertNotIn('--browser-user-data-dir', node)
+
     def test_skip_build_if_unchanged_reuses_matching_jar(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(tmp, target='main',

@@ -312,10 +312,12 @@
 
   function codexVisualState(codex) {
     if (!codex || typeof codex !== 'object') return 'unseen';
-    if (['PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'BUDGET_EXHAUSTED', 'PROVIDER_BUSY'].includes(codex.reason)) return 'detached_failed';
+    if (['PROVIDER_ERROR', 'AUTH_OR_QUOTA'].includes(codex.reason)) return 'detached_failed';
     if (codex.rescuedLegacy === true) return 'fallback_active';
     if (['off', 'disabled'].includes(codex.control) || ['off', 'disabled'].includes(codex.mode)) return 'skipped';
     if (codex.deliveryState === 'DELIVERED_TO_ANSWER' || (finiteCount(codex.contributedCount) ?? 0) > 0) return 'docked';
+    if (codex.reason === 'PROVIDER_BUSY') return 'active';
+    if (codex.reason === 'BUDGET_EXHAUSTED') return 'unseen';
     if (codex.mode === 'indexed' && codex.searchObserved !== true) return (finiteCount(codex.sourcesCount) ?? 0) > 0 ? 'docked' : 'skipped';
     if (codex.searchObserved === true || codex.invoked === true) return 'active';
     if (codex.mode === 'cached' && (finiteCount(codex.sourcesCount) ?? 0) > 0) return 'docked';
@@ -1180,9 +1182,12 @@
     if (id === 'web') {
       const w = proj.lanes?.web;
       if (w?.outcome === 'DISABLED_BY_REQUEST') return { state: 'skipped', text: '요청 꺼짐' };
-      if (w?.codex?.mode === 'indexed' && w?.codex?.searchObserved !== true) return { state: 'unobserved', text: '인덱스 · 검색 미관측' };
       if (w?.evidenceLevel === 'receipt_observed') return { state: 'observed', text: '검색 관측' };
       if (w?.evidenceLevel === 'cache_observed') return { state: 'observed', text: '캐시 사용' };
+      const webStates = [proj.subsystems?.states?.legacyWebState, proj.subsystems?.states?.codexWebState, w?.codex?.reason];
+      if (webStates.includes('PROVIDER_BUSY')) return { state: 'unobserved', text: '공급자 처리 중' };
+      if (webStates.includes('BUDGET_EXHAUSTED')) return { state: 'attention', text: '요청 예산 소진' };
+      if (w?.codex?.mode === 'indexed' && w?.codex?.searchObserved !== true) return { state: 'unobserved', text: '인덱스 · 검색 미관측' };
       return { state: 'unobserved', text: '미관측' };
     }
     if (id === 'vector') {
@@ -1195,6 +1200,7 @@
         }
         return { state: 'observed', text: '영수증 관측 · 집계 미관측' };
       }
+      if (v?.receiptIssues?.length) return { state: 'unobserved', text: '영수증 확인 불가' };
       return { state: 'unobserved', text: '미관측' };
     }
     if (id === 'graph') {
@@ -1297,10 +1303,18 @@
       const w = proj.lanes?.web;
       addRow('웹 경로', w?.outcome === 'DISABLED_BY_REQUEST' ? '사용자 요청 꺼짐' : w?.evidenceLevel === 'receipt_observed' ? '실시간 검색 관측' : '실시간 검색 미관측');
       if (w?.codex?.mode) addRow('Codex 모드', w.codex.mode === 'indexed' && !w.codex.searchObserved ? '인덱스 모드 · 실시간 검색 미관측' : w.codex.mode);
-      if (w?.codex?.deliveryState) addRow('근거 전달', w.codex.deliveryState === 'PROMOTED_WITHHELD_AT_RELEASE' ? '공개 보류 · 답변 미전달' : w.codex.deliveryState);
+      const deliveryState = w?.codex?.deliveryState;
+      const deliveryLabels = { PROMOTED_WITHHELD_AT_RELEASE: '공개 보류 · 답변 미전달',
+        PROMPT_CONTEXT_WITHOUT_PROMOTION: '프롬프트 맥락 입력 · 인용 근거 미승격',
+        NOT_OBSERVED: '근거 전달 미관측' };
+      if (deliveryState) addRow('근거 전달', deliveryLabels[deliveryState] || deliveryState);
     } else if (id === 'vector') {
       const v = proj.lanes?.vector;
-      addRow('벡터 검색', v?.hasConflict ? '영수증 불일치 (표시 보류)' : (v?.outcome || '미관측'));
+      addRow('벡터 검색', v?.hasConflict ? '같은 실행의 영수증 충돌 (집계 보류)' : (v?.outcome || '미관측'));
+      const issueLabels = { MISSING_EXECUTION_ID: '실행 ID 확인 불가', UNVERIFIED_BINDING: '요청 연결 미확인',
+        MISSING_COUNTS: '건수 미확인', INVALID_RECEIPT: '영수증 값 검증 실패', UNKNOWN_OUTCOME: '실행 결과 미확인' };
+      const issues = (v?.receiptIssues || []).filter(issue => Object.hasOwn(issueLabels, issue)).map(issue => issueLabels[issue]);
+      if (issues.length) addRow('영수증 확인 불가', issues.join(' · '));
       if (v?.returnedCount != null && v?.keptCount != null) {
         addRow('저장소 반환/채택', `${v.returnedCount}건 / ${v.keptCount}건`);
       } else if (v?.evidenceLevel === 'receipt_observed') {

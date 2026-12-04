@@ -31,6 +31,7 @@
 | DB/H2 조회·테이블·행 | `python -B scripts/db_agent.py preset nova-focus\|lens-settings\|counts` (`tables`/`query "<sql>"`/`verify-admin`) | `demo1-db-agent-cli` |
 | 채널 읽기·ACK/DONE | `python C:\Users\nninn\grokbot-tools\channel\chan.py tail` / `append --from dot --to grok --kind ACK\|ASK\|DONE\|INFO --item "<300자>"` (대체: `data/agent-handoff/DOT_OUTBOX.md`) | — |
 | Devin offload·큐 | `powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1 -Brief <path>` | `demo1-devin-directive-loop` |
+| 개발 surface 브라우저 검증 | `node scripts/codex_browser_agent.js --url-smoke <loopback-url>` → `python -B scripts/browser_verify_receipt.py record --surface <surface-id> ...` → `python -B scripts/browser_verify_receipt.py validate --surface <surface-id>`; surface 계약은 `configs/browser-developer-surfaces.json` | `demo1-vibe-browser-auth` |
 | Meta Display/18180 재기동·검증 | `.\Close-Meta-Display.bat; .\Start-Meta-Display.bat; .\Verify-Meta-Display.bat` (순서 고정, FREE) | `demo1-chat-deploy-verify` |
 | Focus Gemini/Luna 라이브 스모크 | `powershell -NoProfile -ExecutionPolicy Bypass -File data\agent-handoff\daily-live-check-20261024b\run-smoke-gemini2.ps1` | — (`dot_tool_pick` 일치) |
 | 파일 scope lease | `python -B scripts/agent_scope_lease.py who` → `check`/`claim --agent codex --task <id> --topic <t> --path <p> --ttl 90`/`verify --task <id>`/`done --task <id>` | — (`agent_scope_lease.py`) |
@@ -90,7 +91,7 @@
 | Get-Content/Test-Path/Get-FileHash 루프 N회 | `python -B scripts/codex_batch_exec.py --slice PATH:START[:END] [--slices-json f] --exists p1 p2 --hashes p3 --compact` (slice ≤24, paths ≤100, 비밀 경로 자동 제외) |
 | 세션 시작 probe 5회+(preflight·cockpit·lease·tool_pick·memsync) | `python -B scripts/codex_turn_start_cli.py --ask "<작업>" --for codex [--for-codemode] [--check-live]` (기본 ≤25줄 요약, 관측 전용 — lease claim은 `agent_scope_lease.py` 별도) |
 | Devin fleet 수동 dispatch·status·finalize | `python -B scripts/devin_fleet_orchestrate.py validate --plan plan.json --auto-route` → `launch --plan plan.json --auto-route --manifest m.json` → `status --manifest m.json [--watch]` → `finalize --manifest m.json --verify-chat --rollup --sol-digest digest.md` (+ `reallocate --manifest m.json`) |
-| Antigravity 공개 웹 검색 | `python -B scripts/devin_search_plugin.py research --host antigravity --query "<public question>"`. 영수증의 미해결 항목은 `search_web`으로 연결한다. |
+| Antigravity 공개 웹 검색 | `python -B scripts/devin_search_plugin.py research --host antigravity --query "<public question>"`. 미해결·`async_deadline_fallback` 항목은 `fallbackTool`(`search_web`)을 지금 1회 실행하고 같은 `runId`만 나중에 관측한다. 401/403/429는 재시도 금지. |
 | 기존 실행 인수 | [SWE-2.1과 Sol 인수 절차](DEMO1-SWE21-SOL-ORCHESTRATION.md)에 따라 정확한 실행 ID로 등록·착수·완료 증거를 확인한다. |
 
 ### F3. 결정적 폴백 매트릭스 (`classify_failure_action`; 401/403/429·유료 폴백 금지)

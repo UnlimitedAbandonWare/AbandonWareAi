@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -23,6 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import agent_scope_lease
 import central_exec_coordinator as central_coord
 import devin_fleet_progress as fleet_progress
 import work_journal
@@ -57,6 +59,10 @@ CANONICAL_INTERRUPTED = "INTERRUPTED_BY_REBOOT"
 CANONICAL_DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
 CANONICAL_FAILED = "FAILED"
 CANONICAL_HOLD_NO_RETRY = "HOLD_NO_RETRY"
+CANONICAL_PENDING = "CHECKPOINT_PENDING"
+PRE_BOOT_DELIVERY_UNKNOWN = "PRE_BOOT_DELIVERY_UNKNOWN"
+DELIVERY_UNKNOWN_POST_BOOT = "DELIVERY_UNKNOWN_POST_BOOT"
+EXPIRED_STALE_LEASE = "EXPIRED_STALE_LEASE"
 CANONICAL_STATES = frozenset({
     CANONICAL_COMPLETED,
     CANONICAL_ACTIVE_LIVE,
@@ -64,6 +70,7 @@ CANONICAL_STATES = frozenset({
     CANONICAL_DELIVERY_UNKNOWN,
     CANONICAL_FAILED,
     CANONICAL_HOLD_NO_RETRY,
+    CANONICAL_PENDING,
 })
 RUN_ACTIVE_STATES = frozenset({"PENDING", "QUEUED", "DISPATCHING", "RUNNING", "ACTIVE"})
 RUN_SUCCESS_STATES = frozenset({"DONE", "PASS", "PASSED", "COMPLETED", "COMPLETE", "OK"})
@@ -84,6 +91,21 @@ def utc_now() -> datetime:
 
 def utc_iso(value: datetime | None = None) -> str:
     return (value or utc_now()).isoformat()
+
+
+def detect_boot_time() -> tuple[datetime | None, str | None]:
+    try:
+        import psutil
+
+        boot = datetime.fromtimestamp(psutil.boot_time(), timezone.utc)
+        if boot <= utc_now():
+            return boot, "psutil"
+    except (ImportError, OSError, RuntimeError, ValueError, OverflowError):
+        pass
+    # The coordinator reads Windows uptime with a 64-bit GetTickCount64.
+    # Sample wall time at the uptime read, independent of inventory duration.
+    boot = central_coord.windows_last_boot_time(utc_now())
+    return boot, "GetTickCount64" if boot is not None else None
 
 
 def clean_text(value: Any, limit: int = 180) -> str:
@@ -166,11 +188,32 @@ def coerce_pid(value: Any) -> int:
 
 
 def entry_time_evidence(entry: dict[str, Any]) -> datetime | None:
-    for key in ("updatedAt", "startedAt", "registrationStartedAt", "acquiredAt", "enqueuedAt", "createdAt"):
-        stamp = parse_time_text(entry.get(key))
-        if stamp is not None:
-            return stamp
-    return None
+    stamps = (parse_time_text(entry.get(key)) for key in (
+        "updatedAt", "updatedAtUtc", "startedAt", "startedAtUtc", "registrationStartedAt",
+        "acquiredAt", "enqueuedAt", "createdAt", "endedAt"))
+    return max((stamp for stamp in stamps if stamp is not None), default=None)
+
+
+def boot_relation(stamp: datetime | None, boot: datetime | None) -> str:
+    if stamp is None or boot is None:
+        return "UNKNOWN"
+    return "PRE_BOOT" if stamp < boot else "POST_BOOT"
+
+
+def combined_boot_relation(rows: list[dict[str, Any]], fallback: str = "UNKNOWN") -> str:
+    relations = {row.get("bootRelation") for row in rows} | {fallback}
+    if "POST_BOOT" in relations:
+        return "POST_BOOT"
+    return "PRE_BOOT" if "PRE_BOOT" in relations else "UNKNOWN"
+
+
+def boot_classification(canonical: str, relation: str) -> str:
+    if canonical == CANONICAL_DELIVERY_UNKNOWN:
+        if relation == "PRE_BOOT":
+            return PRE_BOOT_DELIVERY_UNKNOWN
+        if relation == "POST_BOOT":
+            return DELIVERY_UNKNOWN_POST_BOOT
+    return canonical
 
 
 def probe_entry(entry: dict[str, Any], cache: dict[tuple[Any, ...], dict[str, Any]]) -> dict[str, Any]:
@@ -418,8 +461,9 @@ def make_file_observer(root: Path):
 def claim_matches_job(claim: dict[str, Any], worker: str, run_id: str | None) -> bool:
     if not isinstance(claim, dict):
         return False
-    if run_id and str(claim.get("runId") or claim.get("run_id") or "") == run_id:
-        return True
+    claim_run_id = str(claim.get("runId") or claim.get("run_id") or "")
+    if claim_run_id:
+        return claim_run_id == run_id
     return bool(worker and str(claim.get("worker") or "") == worker)
 
 
@@ -576,7 +620,8 @@ def _json_doc_or_empty(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def native_evidence_row(root: Path, directory: Path, kind: str,
-                        cache: dict[tuple[Any, ...], dict[str, Any]], now: datetime) -> dict[str, Any] | None:
+                        cache: dict[tuple[Any, ...], dict[str, Any]], now: datetime,
+                        boot: datetime | None) -> dict[str, Any] | None:
     manifest_doc: dict[str, Any] = {}
     manifest_info: dict[str, Any] | None = None
     manifest_name = None
@@ -609,9 +654,9 @@ def native_evidence_row(root: Path, directory: Path, kind: str,
         mtime = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
     except OSError:
         mtime = None
-    updated = (manifest_doc.get("updatedAt") or manifest_doc.get("endedAt") or
-               manifest_doc.get("startedAt") or meta_doc.get("startedAt") or mtime)
-    age = seconds_since(updated, now)
+    stamp = entry_time_evidence(primary_doc) or entry_time_evidence(meta_doc)
+    age = seconds_since(stamp or mtime, now)
+    relation = boot_relation(stamp, boot)
     pid_value = coerce_pid(manifest_doc.get("pid") or meta_doc.get("pid"))
     pid_ref = pid_reference(kind, str(primary_doc.get("worker") or primary_doc.get("id") or run_id or "native-run"),
                             {**primary_doc, "pid": pid_value}, cache) if pid_value else None
@@ -625,15 +670,13 @@ def native_evidence_row(root: Path, directory: Path, kind: str,
     fresh = age is not None and 0 <= age <= NATIVE_ACTIVE_FRESH_SEC
     pid_blocking = bool(pid_ref and pid_ref.get("blocking"))
     pid_dead = bool(pid_ref and pid_ref.get("dead"))
-    boot = central_coord.windows_last_boot_time(now)
-    stamp = parse_time_text(updated)
-    preboot = bool(boot is not None and stamp is not None and stamp < boot - timedelta(seconds=5))
-    interrupted_by_reboot = bool(
-        active_declared and preboot and (pid_dead or not pid_value))
-    live = bool(pid_blocking or (active_declared and fresh))
+    preboot = relation == "PRE_BOOT"
+    interrupted_by_reboot = active_declared and preboot and not unknown_declared and not pid_blocking
+    live = bool((pid_ref and pid_ref.get("live")) or (
+        active_declared and not unknown_declared and relation == "POST_BOOT" and not pid_dead))
     ambiguous = bool(
         not terminal and not interrupted_by_reboot
-        and (unknown_declared or (active_declared and not live)))
+        and (unknown_declared or ((pid_blocking or active_declared) and not live)))
     state_evidence = bool(manifest_info is not None or result_doc)
 
     evidence_paths = []
@@ -663,6 +706,7 @@ def native_evidence_row(root: Path, directory: Path, kind: str,
         "interruptedByReboot": interrupted_by_reboot,
         "stateEvidence": state_evidence,
         "preBootEvidence": preboot,
+        "bootRelation": relation,
         "fresh": fresh,
         "ageSeconds": round(age, 3) if age is not None else None,
         "live": live,
@@ -678,7 +722,7 @@ def native_evidence_row(root: Path, directory: Path, kind: str,
 
 
 def scan_native_run_dirs(root: Path, cache: dict[tuple[Any, ...], dict[str, Any]],
-                         now: datetime) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+                         now: datetime, boot: datetime | None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Scan bounded native devin-sub/dispatch run directories as evidence only."""
     root_path = Path(root).resolve()
     tools_root = Path(os.environ.get("AWX_TOOLS_ROOT", str(Path.home() / "grokbot-tools")))
@@ -708,7 +752,7 @@ def scan_native_run_dirs(root: Path, cache: dict[tuple[Any, ...], dict[str, Any]
             errors.append(info["error"])
         for row_dir in rows:
             try:
-                row = native_evidence_row(root_path, row_dir, kind, cache, now)
+                row = native_evidence_row(root_path, row_dir, kind, cache, now, boot)
             except Exception as exc:
                 errors.append(clean_text(f"{exc.__class__.__name__}:native-evidence-failed", limit=120))
                 continue
@@ -729,10 +773,13 @@ def scan_native_run_dirs(root: Path, cache: dict[tuple[Any, ...], dict[str, Any]
 
 
 def canonical_job_state(stage: str, state_text: str, checkpoint_state: str,
-                        boundary: str | None, finished: bool) -> str:
+                        boundary: str | None, finished: bool, relation: str,
+                        active_evidence: bool) -> str:
     state_upper = normalized_state_text(state_text)
     stage_upper = normalized_state_text(stage)
-    if checkpoint_state in {"ACTIVE_DUPLICATE_GUARD", "BLOCKED_FOREIGN_CLAIM"}:
+    if checkpoint_state == "ACTIVE_DUPLICATE_GUARD":
+        return CANONICAL_ACTIVE_LIVE if active_evidence else CANONICAL_DELIVERY_UNKNOWN
+    if checkpoint_state == "BLOCKED_FOREIGN_CLAIM":
         return CANONICAL_ACTIVE_LIVE
     if boundary or checkpoint_state == "HOLD_NO_RETRY" or stage_upper in NO_AUTO_RESUME_STAGES:
         return CANONICAL_HOLD_NO_RETRY
@@ -745,11 +792,11 @@ def canonical_job_state(stage: str, state_text: str, checkpoint_state: str,
         return CANONICAL_DELIVERY_UNKNOWN
     if checkpoint_state in {"INVALID"} or state_upper in {"FAILED", "BLOCKED"} or stage_upper == "FAIL":
         return CANONICAL_FAILED
-    return CANONICAL_INTERRUPTED
+    return CANONICAL_INTERRUPTED if relation == "PRE_BOOT" else CANONICAL_PENDING
 
 
 def canonical_simple_state(granular_state: str, *, terminal: bool = False,
-                           failed: bool = False) -> str:
+                           failed: bool = False, relation: str = "UNKNOWN") -> str:
     if granular_state in {"ACTIVE_DUPLICATE_GUARD", "BLOCKED_FOREIGN_CLAIM"}:
         return CANONICAL_ACTIVE_LIVE
     if granular_state == "HOLD_NO_RETRY":
@@ -760,7 +807,7 @@ def canonical_simple_state(granular_state: str, *, terminal: bool = False,
         return CANONICAL_FAILED
     if granular_state == CANONICAL_DELIVERY_UNKNOWN:
         return CANONICAL_DELIVERY_UNKNOWN
-    return CANONICAL_INTERRUPTED
+    return CANONICAL_INTERRUPTED if relation == "PRE_BOOT" else CANONICAL_PENDING
 
 
 def canonical_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -785,11 +832,13 @@ def aggregate_fleet_canonical(jobs: list[dict[str, Any]], granular_state: str,
         return CANONICAL_DELIVERY_UNKNOWN
     if CANONICAL_HOLD_NO_RETRY in states:
         return CANONICAL_HOLD_NO_RETRY
-    if final_incomplete or CANONICAL_INTERRUPTED in states or granular_state == "FINALIZATION_INCOMPLETE":
+    if CANONICAL_INTERRUPTED in states:
         return CANONICAL_INTERRUPTED
+    if granular_state == "FINALIZATION_INCOMPLETE" or CANONICAL_PENDING in states:
+        return CANONICAL_PENDING
     if CANONICAL_FAILED in states or granular_state == "COMPLETE_WITH_FAILURES":
         return CANONICAL_FAILED
-    return CANONICAL_COMPLETED if granular_state == "COMPLETE" else CANONICAL_INTERRUPTED
+    return CANONICAL_COMPLETED if not final_incomplete else CANONICAL_PENDING
 
 
 def terminal_evidence_run_ids(run_evidence: dict[str, list[dict[str, Any]]]) -> set[str]:
@@ -806,13 +855,13 @@ def terminal_evidence_run_ids(run_evidence: dict[str, list[dict[str, Any]]]) -> 
 
 def central_claim_rows(doc: dict[str, Any] | None, now: datetime,
                        cache: dict[tuple[Any, ...], dict[str, Any]],
+                       boot: datetime | None,
                        terminal_run_ids: set[str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     rows: list[dict[str, Any]] = []
     live_rows: list[dict[str, Any]] = []
     pid_rows: list[dict[str, Any]] = []
     if not isinstance(doc, dict):
         return rows, live_rows, pid_rows
-    boot = central_coord.windows_last_boot_time(now)
     for index, claim in enumerate(doc.get("claims") or []):
         if not isinstance(claim, dict):
             continue
@@ -848,10 +897,13 @@ def central_claim_rows(doc: dict[str, Any] | None, now: datetime,
             "active": live,
             "acquiredAt": clean_text(claim.get("acquiredAt") or "", limit=80),
             "expiresAt": clean_text(claim.get("expiresAt") or "", limit=80),
-            "runId": clean_text(claim.get("runId") or "", limit=120) or None,
+            "runId": claim_run_id,
             "taskId": clean_text(claim.get("taskId") or "", limit=120) or None,
         }
-        row["canonicalState"] = CANONICAL_ACTIVE_LIVE if live else CANONICAL_INTERRUPTED
+        relation = boot_relation(entry_time_evidence(claim), boot)
+        row["bootRelation"] = relation
+        row["canonicalState"] = (CANONICAL_ACTIVE_LIVE if live else
+                                 canonical_simple_state("RESUMABLE", relation=relation))
         row["ownershipProtection"] = "active-coordinator-claim" if live else "inactive-or-unproven-claim"
         rows.append(row)
         if live:
@@ -877,10 +929,8 @@ def foreign_claim_conflicts(worker: str, paths: list[str], live_claims: list[dic
                             self_run_id: str | None = None) -> list[dict[str, Any]]:
     conflicts = []
     for claim in live_claims:
-        same_owner = claim.get("worker") == worker
         same_task = self_task_id and claim.get("taskId") == self_task_id
-        same_run = self_run_id and claim.get("runId") == self_run_id
-        if same_owner or same_task or same_run:
+        if same_task or claim_matches_job(claim, worker, self_run_id):
             continue
         claim_paths = list(claim.get("pathsAll") or [])
         if overlap_any(paths, claim_paths):
@@ -901,7 +951,8 @@ def no_retry_boundary(job: dict[str, Any]) -> str | None:
 def fleet_job_row(name: str, job: dict[str, Any], live_claims: list[dict[str, Any]],
                   cache: dict[tuple[Any, ...], dict[str, Any]], *, observe_file=None,
                   all_claims: list[dict[str, Any]] | None = None,
-                  run_evidence: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+                  run_evidence: dict[str, list[dict[str, Any]]] | None = None,
+                  boot: datetime | None = None) -> dict[str, Any]:
     stage = str(job.get("stage") or "UNKNOWN")
     state_text = str(job.get("state") or "")
     worker = clean_text(job.get("worker") or name, limit=140)
@@ -920,6 +971,13 @@ def fleet_job_row(name: str, job: dict[str, Any], live_claims: list[dict[str, An
     native_live = any(row.get("live") is True for row in evidence_rows)
     native_ambiguous = any(row.get("ambiguous") is True for row in evidence_rows)
     native_terminal = any(row.get("terminal") is True for row in evidence_rows)
+    job_relation = boot_relation(entry_time_evidence(job), boot)
+    relation = combined_boot_relation(evidence_rows, job_relation)
+    delivery_unknown = state_is_unknown(normalized_state_text(state_text)) or stage in {
+        "UNOBSERVED", "SUBMITTING", "HOLD_REVIEW_DELIVERY_UNKNOWN"}
+    post_boot_active = (job_relation == "POST_BOOT" and not native_terminal and not delivery_unknown
+                        and not manual_stage and not boundary and not (ref and ref.get("dead"))
+                        and (state_is_active(normalized_state_text(state_text)) or stage == "ACTIVE"))
     native_paths = []
     for evidence in evidence_rows:
         for evidence_path in evidence.get("evidencePaths") or [evidence.get("path")]:
@@ -938,16 +996,18 @@ def fleet_job_row(name: str, job: dict[str, Any], live_claims: list[dict[str, An
     if finished:
         status = "TERMINAL"
         reasons.append("terminal-stage")
-    elif pid_reason or native_live:
+    elif pid_reason or native_live or post_boot_active:
         status = "ACTIVE_DUPLICATE_GUARD"
         if pid_reason:
             reasons.append(pid_reason)
         if native_live:
             reasons.append("native-run-active-live")
+        if post_boot_active:
+            reasons.append("post-boot-active-checkpoint")
     elif boundary:
         status = "HOLD_NO_RETRY"
         reasons.append("no-retry-boundary:" + str(boundary))
-    elif native_ambiguous and not native_terminal:
+    elif delivery_unknown or (native_ambiguous and not native_terminal):
         status = CANONICAL_DELIVERY_UNKNOWN
         reasons.append("native-run-delivery-unconfirmed")
     elif manual_stage:
@@ -962,11 +1022,15 @@ def fleet_job_row(name: str, job: dict[str, Any], live_claims: list[dict[str, An
             reasons.append("existing-source-edits-protected")
         if ownership.get("ownershipUnproven"):
             reasons.append("file-ownership-unproven")
+    elif run_id and not native_terminal and (not evidence_rows or relation != "PRE_BOOT"):
+        status = CANONICAL_DELIVERY_UNKNOWN
+        reasons.append("run-completion-or-preboot-evidence-needed")
     else:
         status = "RESUMABLE"
         reasons.append("unfinished-stage:" + stage[:48])
 
-    canonical = canonical_job_state(stage, state_text, status, boundary, finished)
+    canonical = canonical_job_state(stage, state_text, status, boundary, finished, relation,
+                                    native_live or post_boot_active or pid_reason == "active-pid-live")
     return {
         "name": clean_text(name, limit=120),
         "worker": worker,
@@ -982,6 +1046,8 @@ def fleet_job_row(name: str, job: dict[str, Any], live_claims: list[dict[str, An
         "unfinished": not finished,
         "checkpointState": status,
         "canonicalState": canonical,
+        "bootRelation": relation,
+        "bootClassification": boot_classification(canonical, relation),
         "resumable": status == "RESUMABLE",
         "reasons": reasons[:MAX_REASONS],
         "pid": ref,
@@ -1005,7 +1071,8 @@ def fleet_job_row(name: str, job: dict[str, Any], live_claims: list[dict[str, An
 def fleet_file_row(path: Path, root: Path, live_claims: list[dict[str, Any]],
                    cache: dict[tuple[Any, ...], dict[str, Any]], *, observe_file=None,
                    all_claims: list[dict[str, Any]] | None = None,
-                   run_evidence: dict[str, list[dict[str, Any]]] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                   run_evidence: dict[str, list[dict[str, Any]]] | None = None,
+                   boot: datetime | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     fleet_id = path.name[:-len(".fleet-progress.json")]
     info = read_json_object(path)
     row: dict[str, Any] = {
@@ -1052,7 +1119,7 @@ def fleet_file_row(path: Path, root: Path, live_claims: list[dict[str, Any]],
             continue
         job_row = fleet_job_row(
             name, job, live_claims, cache, observe_file=observe_file,
-            all_claims=all_claims, run_evidence=run_evidence)
+            all_claims=all_claims, run_evidence=run_evidence, boot=boot)
         jobs.append(job_row)
         if job_row.get("pid"):
             pid_rows.append(job_row["pid"])
@@ -1098,11 +1165,14 @@ def fleet_file_row(path: Path, root: Path, live_claims: list[dict[str, Any]],
         resumable = False
 
     canonical_fleet = aggregate_fleet_canonical(jobs, state, final_incomplete)
+    relation = combined_boot_relation([job for job in jobs if job.get("canonicalState") == canonical_fleet])
     active_pids = [job["pid"] for job in jobs if isinstance(job.get("pid"), dict) and job["pid"].get("blocking")]
     row.update(
         schema=doc.get("schema"),
         state=state,
         canonicalState=canonical_fleet,
+        bootRelation=relation,
+        bootClassification=boot_classification(canonical_fleet, relation),
         canonicalCounts=canonical_counts(jobs),
         resumable=resumable,
         unfinished=bool(unfinished_rows) or final_incomplete,
@@ -1129,7 +1199,8 @@ def fleet_file_row(path: Path, root: Path, live_claims: list[dict[str, Any]],
 def collect_fleets(root: Path, live_claims: list[dict[str, Any]],
                    cache: dict[tuple[Any, ...], dict[str, Any]], *, observe_file=None,
                    all_claims: list[dict[str, Any]] | None = None,
-                   run_evidence: dict[str, list[dict[str, Any]]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+                   run_evidence: dict[str, list[dict[str, Any]]] | None = None,
+                   boot: datetime | None = None) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
     directory = root / FLEET_DIR_REL
     info: dict[str, Any] = {
         "path": display_path(directory, root),
@@ -1154,7 +1225,7 @@ def collect_fleets(root: Path, live_claims: list[dict[str, Any]],
     for path in paths[:MAX_FLEET_FILES]:
         row, refs = fleet_file_row(
             path, root, live_claims, cache, observe_file=observe_file,
-            all_claims=all_claims, run_evidence=run_evidence)
+            all_claims=all_claims, run_evidence=run_evidence, boot=boot)
         rows.append(row)
         pid_rows.extend(refs)
     info["filesScanned"] = len(rows)
@@ -1162,7 +1233,8 @@ def collect_fleets(root: Path, live_claims: list[dict[str, Any]],
 
 
 def collect_verify_queue(doc: dict[str, Any] | None, live_claims: list[dict[str, Any]],
-                         cache: dict[tuple[Any, ...], dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+                         cache: dict[tuple[Any, ...], dict[str, Any]],
+                         boot: datetime | None) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
     rows: list[dict[str, Any]] = []
     pid_rows: list[dict[str, Any]] = []
     tickets = doc.get("verifyQueue") if isinstance(doc, dict) else []
@@ -1187,12 +1259,14 @@ def collect_verify_queue(doc: dict[str, Any] | None, live_claims: list[dict[str,
         else:
             state = "RESUMABLE"
         postimages = ticket.get("postimages")
+        relation = boot_relation(entry_time_evidence(ticket), boot)
         rows.append({
             "type": "verifyQueue",
             "id": clean_text(ticket.get("id") or "-", limit=140),
             "worker": worker,
             "state": state,
-            "canonicalState": canonical_simple_state(state),
+            "canonicalState": canonical_simple_state(state, relation=relation),
+            "bootRelation": relation,
             "resumable": state == "RESUMABLE",
             "unfinished": True,
             "reasons": reasons[:MAX_REASONS],
@@ -1212,7 +1286,8 @@ def collect_verify_queue(doc: dict[str, Any] | None, live_claims: list[dict[str,
     return rows, summary, pid_rows
 
 
-def collect_active_journals(root: Path, live_claims: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def collect_active_journals(root: Path, live_claims: list[dict[str, Any]],
+                            boot: datetime | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     base = root / JOURNAL_BASE_REL
     info: dict[str, Any] = {
         "path": JOURNAL_BASE_REL,
@@ -1247,6 +1322,7 @@ def collect_active_journals(root: Path, live_claims: list[dict[str, Any]]) -> tu
             reasons.append("foreign-active-claim-overlap")
         else:
             state = "RESUMABLE"
+        relation = boot_relation(entry_time_evidence(journal), boot)
         rows.append({
             "type": "workJournal",
             "id": clean_text(task_id or "-", limit=140),
@@ -1254,7 +1330,8 @@ def collect_active_journals(root: Path, live_claims: list[dict[str, Any]]) -> tu
             "status": clean_text(journal.get("status") or "in_progress", limit=40),
             "result": clean_text(journal.get("result") or "", limit=60) or None,
             "state": state,
-            "canonicalState": canonical_simple_state(state),
+            "canonicalState": canonical_simple_state(state, relation=relation),
+            "bootRelation": relation,
             "resumable": state == "RESUMABLE",
             "unfinished": True,
             "reasons": reasons[:MAX_REASONS],
@@ -1335,6 +1412,14 @@ def protection_action(canonical_state: str, resume_allowed: bool) -> str:
     return "reconcile-file-ownership-before-resume"
 
 
+def next_action(canonical_state: str) -> str:
+    if canonical_state == CANONICAL_DELIVERY_UNKNOWN:
+        return "reconcile-status"
+    if canonical_state in {CANONICAL_ACTIVE_LIVE, CANONICAL_HOLD_NO_RETRY}:
+        return "hold"
+    return "inspect"
+
+
 def build_run_inventory(root: Path, fleet_rows: list[dict[str, Any]],
                         run_evidence: dict[str, list[dict[str, Any]]],
                         central_claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1360,8 +1445,15 @@ def build_run_inventory(root: Path, fleet_rows: list[dict[str, Any]],
         linked = links.get(run_id, [])
         jobs = [entry["job"] for entry in linked]
         evidence_rows = list(run_evidence.get(run_id) or [])
+        relation = combined_boot_relation(evidence_rows + jobs)
+        workers = sorted({str(job.get("worker") or "") for job in jobs if job.get("worker")})
+        active_claims = [claim for claim in central_claims if claim.get("active") is True and (
+            claim.get("runId") == run_id or (not claim.get("runId") and claim.get("worker") in workers))]
+        verified_claim_owner = any(claim.get("runId") == run_id and claim.get("ownerState") == "alive"
+                                   for claim in active_claims)
         active_evidence = any(row.get("live") is True for row in evidence_rows)
-        active_jobs = any(row.get("checkpointState") == "ACTIVE_DUPLICATE_GUARD" for row in jobs)
+        active_jobs = any(row.get("checkpointState") == "ACTIVE_DUPLICATE_GUARD"
+                          and row.get("canonicalState") == CANONICAL_ACTIVE_LIVE for row in jobs)
         unknown_evidence = any(row.get("ambiguous") is True for row in evidence_rows)
         interrupted_evidence = any(row.get("interruptedByReboot") is True for row in evidence_rows)
         state_evidence = any(row.get("stateEvidence") is True for row in evidence_rows)
@@ -1376,7 +1468,7 @@ def build_run_inventory(root: Path, fleet_rows: list[dict[str, Any]],
         success = any(job_has_success(row) for row in jobs) or any(evidence_has_success(row) for row in evidence_rows)
         failure = any(job_has_failure(row) for row in jobs) or any(evidence_has_failure(row) for row in evidence_rows)
         terminal_evidence = success or failure or any(row.get("terminal") is True for row in evidence_rows)
-        active = active_evidence or active_jobs
+        active = active_evidence or active_jobs or verified_claim_owner
         conflicting_terminal = (success and failure) or (active and terminal_evidence)
 
         reasons: list[str] = []
@@ -1401,19 +1493,13 @@ def build_run_inventory(root: Path, fleet_rows: list[dict[str, Any]],
         elif missing_state_evidence:
             canonical = CANONICAL_DELIVERY_UNKNOWN
             reasons.append("native-state-evidence-missing")
-        elif interrupted_evidence:
+        elif interrupted_evidence and relation == "PRE_BOOT":
             canonical = CANONICAL_INTERRUPTED
-            reasons.append("preboot-active-run-owner-dead")
+            reasons.append("preboot-active-run-no-live-owner")
         else:
-            canonical = CANONICAL_INTERRUPTED
-            reasons.append("inactive-unfinished-run-evidence")
+            canonical = CANONICAL_DELIVERY_UNKNOWN
+            reasons.append("unfinished-run-delivery-unconfirmed")
 
-        workers = sorted({str(job.get("worker") or "") for job in jobs if job.get("worker")})
-        matching_claims = [
-            claim for claim in central_claims
-            if str(claim.get("runId") or "") == run_id or str(claim.get("worker") or "") in workers
-        ]
-        active_claims = [claim for claim in matching_claims if claim.get("active") is True]
         foreign_conflicts = [conflict for job in jobs for conflict in (job.get("foreignClaimConflicts") or [])]
         ownership_required = any((job.get("fileOwnership") or {}).get("protectionRequired") for job in jobs)
         existing_edits = any((job.get("fileOwnership") or {}).get("existingSourceEdits") for job in jobs)
@@ -1476,6 +1562,9 @@ def build_run_inventory(root: Path, fleet_rows: list[dict[str, Any]],
             "state": normalized_state_text((evidence_rows[0] or {}).get("state") if evidence_rows else None,
                                            (jobs[0] or {}).get("state") if jobs else None) or None,
             "canonicalState": canonical,
+            "bootRelation": relation,
+            "bootClassification": boot_classification(canonical, relation),
+            "nextAction": next_action(canonical),
             "resumable": resume_allowed,
             "unfinished": canonical not in {CANONICAL_COMPLETED, CANONICAL_FAILED},
             "reasons": reasons[:MAX_REASONS],
@@ -1516,6 +1605,8 @@ def plan_item_from_run(row: dict[str, Any]) -> dict[str, Any]:
         "runId": row.get("runId"),
         "exactRunId": row.get("exactRunId"),
         "canonicalState": row.get("canonicalState"),
+        "bootClassification": row.get("bootClassification"),
+        "nextAction": row.get("nextAction"),
         "action": row.get("resumeAction"),
         "resumeAllowed": bool(row.get("resumable")),
         "evidencePaths": list(row.get("evidencePaths") or [])[:MAX_PATHS_IN_OUTPUT],
@@ -1546,7 +1637,8 @@ def build_unbound_fleet_job_items(fleet_rows: list[dict[str, Any]]) -> list[dict
                 protections.append("delivery-unknown-no-duplicate")
             if job.get("canonicalState") == CANONICAL_HOLD_NO_RETRY:
                 protections.append("no-retry-boundary")
-            allowed = bool(job.get("resumable") and job.get("canonicalState") == CANONICAL_INTERRUPTED
+            canonical = str(job.get("canonicalState") or "")
+            allowed = bool(job.get("resumable") and canonical in {CANONICAL_PENDING, CANONICAL_INTERRUPTED}
                            and not ownership.get("protectionRequired"))
             material = {
                 "type": "fleetJob",
@@ -1568,7 +1660,9 @@ def build_unbound_fleet_job_items(fleet_rows: list[dict[str, Any]]) -> list[dict
                 "runId": None,
                 "exactRunId": None,
                 "canonicalState": job.get("canonicalState"),
-                "action": protection_action(str(job.get("canonicalState") or ""), allowed),
+                "bootClassification": job.get("bootClassification") or canonical,
+                "nextAction": next_action(canonical),
+                "action": protection_action(canonical, allowed),
                 "resumeAllowed": allowed,
                 "evidencePaths": evidence_paths,
                 "duplicatePreventionHash": stable_json_sha256(material),
@@ -1585,13 +1679,13 @@ def build_unbound_fleet_job_items(fleet_rows: list[dict[str, Any]]) -> list[dict
 
 
 def build_simple_plan_item(row: dict[str, Any], item_type: str) -> dict[str, Any]:
-    canonical = str(row.get("canonicalState") or CANONICAL_INTERRUPTED)
+    canonical = str(row.get("canonicalState") or CANONICAL_PENDING)
     protections: list[str] = []
     if row.get("state") == "ACTIVE_DUPLICATE_GUARD":
         protections.append("active-pid-or-native-run")
     if row.get("foreignClaimConflicts"):
         protections.append("foreign-active-claim-overlap")
-    allowed = bool(row.get("resumable") and canonical == CANONICAL_INTERRUPTED)
+    allowed = bool(row.get("resumable") and canonical in {CANONICAL_PENDING, CANONICAL_INTERRUPTED})
     material = {
         "type": item_type,
         "id": row.get("id"),
@@ -1606,6 +1700,8 @@ def build_simple_plan_item(row: dict[str, Any], item_type: str) -> dict[str, Any
         "runId": None,
         "exactRunId": None,
         "canonicalState": canonical,
+        "bootClassification": boot_classification(canonical, str(row.get("bootRelation") or "UNKNOWN")),
+        "nextAction": next_action(canonical),
         "action": protection_action(canonical, allowed),
         "resumeAllowed": allowed,
         "evidencePaths": evidence,
@@ -1627,8 +1723,9 @@ def build_resume_plan(report: dict[str, Any]) -> dict[str, Any]:
         CANONICAL_DELIVERY_UNKNOWN: 1,
         CANONICAL_HOLD_NO_RETRY: 2,
         CANONICAL_INTERRUPTED: 3,
-        CANONICAL_FAILED: 4,
-        CANONICAL_COMPLETED: 5,
+        CANONICAL_PENDING: 4,
+        CANONICAL_FAILED: 5,
+        CANONICAL_COMPLETED: 6,
     }
     # Date-prefixed run IDs sort newest-first before the stable protection
     # priority pass, so compact/truncated views keep current writers first.
@@ -1645,6 +1742,9 @@ def build_resume_plan(report: dict[str, Any]) -> dict[str, Any]:
         "protected": sum(1 for row in all_items if not row.get("resumeAllowed")),
         "activeLive": sum(1 for row in all_items if row.get("canonicalState") == CANONICAL_ACTIVE_LIVE),
         "deliveryUnknown": sum(1 for row in all_items if row.get("canonicalState") == CANONICAL_DELIVERY_UNKNOWN),
+        "preBootDeliveryUnknown": sum(1 for row in all_items if row.get("bootClassification") == PRE_BOOT_DELIVERY_UNKNOWN),
+        "deliveryUnknownPostBoot": sum(1 for row in all_items if row.get("bootClassification") == DELIVERY_UNKNOWN_POST_BOOT),
+        "pendingCheckpoints": sum(1 for row in all_items if row.get("canonicalState") == CANONICAL_PENDING),
         "holdNoRetry": sum(1 for row in all_items if row.get("canonicalState") == CANONICAL_HOLD_NO_RETRY),
         "completed": sum(1 for row in all_items if row.get("canonicalState") == CANONICAL_COMPLETED),
         "failed": sum(1 for row in all_items if row.get("canonicalState") == CANONICAL_FAILED),
@@ -1677,14 +1777,19 @@ def compact_plan_lines(plan: dict[str, Any], *, max_rows: int = 24) -> list[str]
     counts = plan.get("counts") or {}
     lines = [
         "RESUME_PLAN items={items} resumeAllowed={resumeAllowed} protected={protected} "
-        "activeLive={activeLive} deliveryUnknown={deliveryUnknown} holdNoRetry={holdNoRetry} sha256={sha}".format(
+        "activeLive={activeLive} deliveryUnknown={deliveryUnknown} holdNoRetry={holdNoRetry} sha256={sha} "
+        "preBootDeliveryUnknown={preBoot} deliveryUnknownPostBoot={postBoot} interrupted={interrupted}".format(
             items=counts.get("items", 0), resumeAllowed=counts.get("resumeAllowed", 0),
             protected=counts.get("protected", 0), activeLive=counts.get("activeLive", 0),
             deliveryUnknown=counts.get("deliveryUnknown", 0), holdNoRetry=counts.get("holdNoRetry", 0),
-            sha=str(plan.get("planSha256") or "")[:16])
+            sha=str(plan.get("planSha256") or "")[:16],
+            preBoot=counts.get("preBootDeliveryUnknown", 0),
+            postBoot=counts.get("deliveryUnknownPostBoot", 0),
+            interrupted=counts.get("interrupted", 0))
     ]
     for row in (plan.get("items") or [])[:max_rows]:
-        lines.append("PLAN {} {} runId={} canonical={} action={} resumeAllowed={} hash={}".format(
+        lines.append("PLAN {} {} runId={} canonical={} action={} resumeAllowed={} hash={} "
+                     "bootClassification={} nextAction={}".format(
             row.get("type") or "item",
             clean_text(row.get("id") or "-", limit=100),
             clean_text(row.get("exactRunId") or row.get("runId") or "-", limit=120),
@@ -1692,6 +1797,8 @@ def compact_plan_lines(plan: dict[str, Any], *, max_rows: int = 24) -> list[str]
             row.get("action") or "none",
             str(bool(row.get("resumeAllowed"))).lower(),
             str(row.get("duplicatePreventionHash") or "")[:16],
+            row.get("bootClassification") or "UNKNOWN",
+            row.get("nextAction") or "inspect",
         ))
     if len(plan.get("items") or []) > max_rows:
         lines.append("MORE_PLAN_ITEMS={}".format(len(plan.get("items") or []) - max_rows))
@@ -1719,6 +1826,8 @@ def build_receipt(report: dict[str, Any]) -> dict[str, Any]:
             "devinSubTickRuntime": {"path": tick_input.get("path"), "sha256": tick_input.get("sha256"),
                                     "exists": tick_input.get("exists")},
             "nativeRuns": inputs.get("nativeRuns"),
+            "sourceLeases": inputs.get("sourceLeases"),
+            "bootTime": inputs.get("bootTime"),
         },
         "resumePlan": {"schema": plan.get("schema"), "sha256": plan.get("planSha256"),
                        "counts": plan.get("counts"), "readOnly": plan.get("readOnly")},
@@ -1730,16 +1839,56 @@ def write_json_atomic(path: Path, doc: dict[str, Any]) -> dict[str, Any]:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True).encode("utf-8") + b"\n"
-    temporary = target.with_name(target.name + ".tmp-" + str(os.getpid()))
+    temporary = None
     try:
-        temporary.write_bytes(encoded)
+        with NamedTemporaryFile(dir=target.parent, prefix=target.name + ".", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
         os.replace(temporary, target)
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
     return {"path": str(target).replace("\\", "/"), "bytes": len(encoded), "sha256": sha256_bytes(encoded)}
+
+
+def validate_receipt_destination(path: Path, report: dict[str, Any]) -> None:
+    root = Path(report["root"])
+    inputs = report["inputs"]
+    protected = [root / CENTRAL_STATE_REL.parent, root / FLEET_DIR_REL, root / JOURNAL_BASE_REL]
+    protected.extend(root / "__patch_drop__" / name for name in (
+        "source-edit-locks", "source-edit-heartbeats", "source-edit-scopes"))
+    protected.extend(Path(row["path"]) for row in inputs["nativeRuns"]["roots"] if row["enabled"])
+    protected.append(Path(inputs["devinSubTickRuntime"]["path"]))
+    if any(path.resolve().is_relative_to(item.resolve()) for item in protected):
+        raise ValueError("receipt-overlaps-checkpoint-input")
+
+
+def collect_source_lease_summary(root: Path) -> dict[str, Any]:
+    counts = {CANONICAL_ACTIVE_LIVE: 0, EXPIRED_STALE_LEASE: 0, "UNVERIFIED_LEASE": 0}
+    classes = {"live": CANONICAL_ACTIVE_LIVE, "stale": EXPIRED_STALE_LEASE}
+    try:
+        # The normal status cache may write a snapshot. Read the live rows without it.
+        leases = agent_scope_lease.fast_lease_summary(root, use_cache=False)
+    except (agent_scope_lease.ScopeError, OSError, ValueError):
+        return {"classificationCounts": None, "error": "lease-evidence-unavailable"}
+    for row in leases["sourceLeases"]:
+        lifecycle = agent_scope_lease.lease_lifecycle(row)
+        counts[classes.get(lifecycle, "UNVERIFIED_LEASE")] += 1
+    return {"classificationCounts": counts, "error": None}
+
+
+def summary_next_actions(summary: dict[str, Any], central_error: str | None) -> dict[str, str]:
+    expired = summary["expiredLeases"]
+    lease_action = "hold" if expired is None else "reclaim-dry-run" if expired else "inspect"
+    queue_action = "reconcile-status" if summary["verifyQueuePending"] else "inspect"
+    return {
+        "expiredLeases": lease_action,
+        "verifyQueuePending": "hold" if central_error else queue_action,
+        "resumableFleets": "inspect" if summary["resumableFleets"] or not summary["unfinishedFleets"] else "hold",
+    }
 
 
 def collect_resumable_checkpoints(root=None) -> dict:
@@ -1750,17 +1899,18 @@ def collect_resumable_checkpoints(root=None) -> dict:
     credentials, preimage/postimage maps, or raw journal text.
     """
     root_path = Path(root).resolve() if root is not None else ROOT
+    boot, boot_source = detect_boot_time()
     now = utc_now()
     cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     observe_file = make_file_observer(root_path)
-    run_evidence, native_info = scan_native_run_dirs(root_path, cache, now)
+    run_evidence, native_info = scan_native_run_dirs(root_path, cache, now, boot)
 
     central_path = root_path / CENTRAL_STATE_REL
     central_info = read_json_object(central_path)
     central_doc = central_info.get("doc") if isinstance(central_info.get("doc"), dict) else None
     claim_rows, live_claims, central_pid_rows = central_claim_rows(
-        central_doc, now, cache, terminal_run_ids=terminal_evidence_run_ids(run_evidence))
+        central_doc, now, cache, boot, terminal_run_ids=terminal_evidence_run_ids(run_evidence))
     raw_claims = central_doc.get("claims") if isinstance(central_doc, dict) and isinstance(central_doc.get("claims"), list) else []
 
     tick_path = Path(os.environ.get(TICK_RUNTIME_ENV, str(DEFAULT_TICK_RUNTIME)))
@@ -1768,9 +1918,10 @@ def collect_resumable_checkpoints(root=None) -> dict:
 
     fleet_rows, fleet_info, fleet_pid_rows = collect_fleets(
         root_path, live_claims, cache, observe_file=observe_file,
-        all_claims=raw_claims, run_evidence=run_evidence)
-    verify_rows, verify_summary, verify_pid_rows = collect_verify_queue(central_doc, live_claims, cache)
-    journal_rows, journal_info = collect_active_journals(root_path, live_claims)
+        all_claims=raw_claims, run_evidence=run_evidence, boot=boot)
+    verify_rows, verify_summary, verify_pid_rows = collect_verify_queue(central_doc, live_claims, cache, boot)
+    journal_rows, journal_info = collect_active_journals(root_path, live_claims, boot)
+    lease_info = collect_source_lease_summary(root_path)
     run_rows = build_run_inventory(root_path, fleet_rows, run_evidence, claim_rows)
 
     native_pid_rows = [
@@ -1808,6 +1959,8 @@ def collect_resumable_checkpoints(root=None) -> dict:
         "runsTracked": len(run_rows),
         "resumableRuns": sum(1 for row in run_rows if row.get("resumable")),
         "verifyPending": len(verify_rows),
+        "verifyQueuePending": len(verify_rows),
+        "expiredLeases": (lease_info.get("classificationCounts") or {}).get(EXPIRED_STALE_LEASE),
         "resumableVerifyTickets": sum(1 for row in verify_rows if row.get("resumable")),
         "activeJournals": len(journal_rows),
         "resumableJournals": sum(1 for row in journal_rows if row.get("resumable")),
@@ -1819,6 +1972,7 @@ def collect_resumable_checkpoints(root=None) -> dict:
         "canonicalCounts": canonical_all,
         "canonicalByType": canonical_by_type,
     }
+    summary["nextActions"] = summary_next_actions(summary, central_info.get("error"))
 
     report = {
         "schema": SCHEMA,
@@ -1826,6 +1980,8 @@ def collect_resumable_checkpoints(root=None) -> dict:
         "root": str(root_path).replace("\\", "/"),
         "summary": summary,
         "inputs": {
+            "bootTime": {"bootAtUtc": utc_iso(boot) if boot is not None else None, "source": boot_source},
+            "sourceLeases": lease_info,
             "fleetProgress": fleet_info,
             "centralState": {
                 "path": display_path(central_path, root_path),
@@ -1882,6 +2038,15 @@ def compact_lines(report: dict[str, Any], *, max_rows: int = 24) -> list[str]:
                 "activeJournals", "resumableJournals", "checkpointCount", "resumableCheckpoints",
                 "activeOrUnverifiedPids")})
     ]
+    actions = summary.get("nextActions") or {}
+    inputs = report.get("inputs") or {}
+    lines[0] += (" expiredLeases={} verifyQueuePending={} leaseAction={} verifyQueueAction={} fleetAction={} "
+                 "bootSource={} nativeRunScanTruncated={}".format(
+        summary.get("expiredLeases") if summary.get("expiredLeases") is not None else "unknown",
+        summary.get("verifyQueuePending", 0), actions.get("expiredLeases", "hold"),
+        actions.get("verifyQueuePending", "hold"), actions.get("resumableFleets", "hold"),
+        (inputs.get("bootTime") or {}).get("source") or "unknown",
+        str(bool((inputs.get("nativeRuns") or {}).get("truncated"))).lower()))
     checkpoints = report.get("checkpoints") or []
     for row in checkpoints[:max_rows]:
         reason_text = ",".join(str(reason) for reason in (row.get("reasons") or [])[:3]) or "-"
@@ -1921,8 +2086,10 @@ def main(argv: list[str] | None = None) -> int:
     report = collect_resumable_checkpoints(args.root)
     if args.export_receipt:
         try:
+            destination = Path(args.export_receipt)
+            validate_receipt_destination(destination, report)
             receipt = build_receipt(report)
-            report["receiptExport"] = write_json_atomic(Path(args.export_receipt), receipt)
+            report["receiptExport"] = write_json_atomic(destination, receipt)
         except (OSError, ValueError) as exc:
             print(json.dumps({
                 "status": "error",

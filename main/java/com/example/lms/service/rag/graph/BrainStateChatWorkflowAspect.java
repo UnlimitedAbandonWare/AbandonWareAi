@@ -79,7 +79,9 @@ public class BrainStateChatWorkflowAspect {
                 || !properties.getIndexing().isCaptureChatWorkflow()) {
             return;
         }
-        if (!memoryApproved) {
+        var attachments = consentedAttachments == null ? java.util.List.<KgChunk.SourceRef>of()
+                : java.util.List.copyOf(consentedAttachments).stream().distinct().limit(16).toList();
+        if (!memoryApproved && attachments.isEmpty()) {
             TraceStore.put("retrieval.kg.brainState.capture.skipped", "memory_decision_denied_or_missing");
             return;
         }
@@ -94,7 +96,6 @@ public class BrainStateChatWorkflowAspect {
             return;
         }
         try {
-            var attachments=java.util.List.copyOf(consentedAttachments).stream().distinct().limit(16).toList();
             var run = ChatRunExecutionContext.current();
             var requestBudget = TimeBudgetContext.get();
             if (requestBudget == null) requestBudget = ChatRunExecutionContext.requestDeadline();
@@ -105,7 +106,7 @@ public class BrainStateChatWorkflowAspect {
                     () -> run == null || run.permitsFinalizedAttachmentCapture(assistantMessageId);
             captureExecutor.execute(ContextPropagation.wrap(
                     () -> {
-                        capture(scope,userMessageId,assistantMessageId);
+                        if (memoryApproved) capture(scope, userMessageId, assistantMessageId);
                          for (var reference : attachments) {
                              String skipReason = attachmentCaptureSkipReason(attachmentBudget, captureAllowed);
                              if (skipReason != null) {

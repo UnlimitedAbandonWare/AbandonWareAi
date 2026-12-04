@@ -213,6 +213,26 @@ class AutoRefreshTest(unittest.TestCase):
         self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
         self.build.assert_not_called()
 
+    def test_waiting_tick_records_redacted_blocker_summary(self):
+        self.change()
+        self.completion()
+        summary = {'overlappingLeases': 1,
+                   'overlappingTargetClasses': {'applicationSource': 1},
+                   'counts': {'dead': 0, 'unknown': 1, 'liveHeartbeat': 0}}
+
+        def blocked(*args, **kwargs):
+            if kwargs.get('summary') is not None:
+                kwargs['summary'].update(dict(summary))
+            return True
+
+        self.writer.side_effect = blocked
+        result = auto.recorded_tick(self.root, self.state, now=self.epoch + 50)
+        self.assertEqual(result['status'], 'WAITING_FOR_SOURCE_LEASE')
+        self.assertEqual(result['blockerSummary'], summary)
+        recorded = auto.refresh.read(self.root / 'last-tick.json')
+        self.assertEqual(recorded['blockerSummary'], summary)
+        self.assertNotIn('targetPaths', json.dumps(recorded['blockerSummary']))
+
     def test_manual_stop_defers_main_build_until_user_starts(self):
         self.change()
         self.completion()
@@ -1092,6 +1112,34 @@ class PinnedReleaseTest(unittest.TestCase):
 
 
 class TurnEvidenceTest(unittest.TestCase):
+    def test_lease_blocker_summary_counts_overlap_classes_without_owner_or_path_leak(self):
+        future = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        rows = [
+            {'status': 'active', 'ownerState': 'unknown', 'ownerProcessId': 0,
+             'heartbeatState': 'valid', 'expiresAtUtc': future,
+             'targetPaths': ['main/java/com/example/FactVerifierService.java'], 'leaseId': 'live-heartbeat'},
+            {'status': 'active', 'ownerState': 'unknown', 'ownerProcessId': 0,
+             'heartbeatState': 'absent', 'targetPaths': ['src/test/java/FooTest.java'],
+             'leaseId': 'active-unknown'},
+            {'status': 'active', 'ownerState': 'alive', 'ownerProcessId': 123,
+             'heartbeatState': 'absent', 'targetPaths': ['main/resources/static/css/chat-main.css'],
+             'leaseId': 'live-owner'},
+            {'status': 'expired', 'ownerState': 'dead', 'ownerProcessId': 0,
+             'heartbeatState': 'absent', 'targetPaths': ['build.gradle.kts'], 'leaseId': 'dead-id'},
+        ]
+        summary = {}
+        with patch.object(auto, 'source_lease_status', return_value=rows), \
+             patch.object(auto, 'reclaim_for_rollout') as run:
+            self.assertTrue(auto.lease_blocks(Path.cwd(), set(), recover=True, summary=summary))
+        run.assert_called_once_with(Path.cwd(), ['dead-id'], require_dead=True)
+        self.assertEqual(summary['overlappingLeases'], 4)
+        self.assertEqual(summary['overlappingTargetClasses'],
+                         {'applicationSource': 2, 'buildInput': 1, 'testSource': 1})
+        self.assertEqual(summary['counts'], {'dead': 1, 'unknown': 2, 'liveHeartbeat': 1})
+        encoded = json.dumps(summary)
+        for sensitive in ('FactVerifierService', 'FooTest', 'chat-main.css', 'live-heartbeat', 'dead-id'):
+            self.assertNotIn(sensitive, encoded)
+
     def test_automatic_recovery_offers_only_proven_old_unbound_expiry_to_native_registry(self):
         old = datetime.fromtimestamp(time.time() - auto.lease_flow.UNBOUND_STALE_GRACE_FLOOR_SECONDS - 120,
                                      timezone.utc).isoformat()

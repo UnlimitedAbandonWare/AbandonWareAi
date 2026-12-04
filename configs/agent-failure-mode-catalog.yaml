@@ -13,6 +13,30 @@ policy:
   raw_rollout_rag: forbidden        # never embed/chunk/paste raw jsonl
   curated_index_default: off        # only this file + the MD may be indexed
   episodes_dir: data/agent-handoff/quarantine-agent-graft-20260929/episodes
+penaltyModel:
+  schemaVersion: awx.tiered-conditional-penalty.v1
+  attribution: conditional
+  penaltyStages: [mild_review, strategy_change, reassign, relax_verified_fix]
+  stages:
+    mild_review:
+      when: first corroborated occurrence or uncertainty without a hard safety breach
+      action: annotate the claim/ledger and require evidence on the next completion claim
+    strategy_change:
+      when: the same mode repeats without a novelty or evidenceDeltaHash reset
+      action: require a materially different hypothesis or evidence delta before another attempt
+    reassign:
+      when: the repeat crosses the scoped retry ceiling or remains inaccessible after strategy change
+      action: stop local retry and hand off/reassign with the original terminal receipt
+    relax_verified_fix:
+      when: evidenceDeltaHash/novelty changes, the target becomes accessible, or independent verification passes
+      action: reset the streak and relax the conditional penalty back to ordinary exploration
+  exemptions:
+    freeExploration: [search, create]
+    firstNovelAttempt: true
+    outsideReadOnlyInspection: true
+    pathNowExistsReset: true
+    evidenceDeltaHashReset: true
+    neverExempt: [secret_reads, fixed_core_write_without_authorization, auth_replay_after_terminal_receipt]
 modes:
   - id: done_without_evidence
     summary: >-
@@ -238,3 +262,101 @@ modes:
       question: >-
         This looks like a duplicate service — is an existing owner seam the
         intended target instead?
+  - id: redundant_verified_recheck
+    summary: >-
+      Agent re-runs an already green verification against the same preimage
+      with no novelty or evidenceDeltaHash. The repeated recheck burns budget
+      while adding no information; the first occurrence is only mild review,
+      not a hard failure.
+    stop_patterns: [redundant-verified-recheck, verified-recheck-no-delta]
+    signals: {verifiedGreen: true, evidenceDeltaUnchanged: true, repeatCount_gte: 2}
+    graft: scripts/agent_work_guard.py
+    invoke: >-
+      Reset only on a new evidenceDeltaHash, changed preimage, or newly failed
+      verification; otherwise cite the existing GREEN receipt.
+    severity: low
+    penaltyStages: [mild_review, strategy_change, reassign, relax_verified_fix]
+    penalty:
+      mild_review: record the redundant recheck as review evidence, no block
+      strategy_change: require a different hypothesis or fresh delta before another verify
+      reassign: hand off when repeated rechecks crowd out unfinished acceptance checks
+      relax_verified_fix: relax immediately when new evidence or a changed target is verified
+      exemptions: [first_novel_attempt, independent_verification_after_source_change]
+    symptoms:
+      - re-running the same green test without new evidence
+      - verified recheck loop
+      - same passing command repeated after GREEN
+    agent_hint: >-
+      A fresh GREEN receipt is evidence. Do not spend turns proving it again
+      unless the target, environment, or evidenceDeltaHash changed.
+    vibe:
+      pattern: '(?i)(re-?run|repeat|recheck)\w*\s+(the\s+)?(same\s+)?(green|passing|verified)\s+(test|verify|gate)'
+      effect: note
+      question: null
+  - id: inaccessible_tool_retry
+    summary: >-
+      Agent retries a tool/API target after a terminal inaccessible receipt
+      (401/403/429, unauthorized, forbidden, or rate-limit) instead of
+      preserving the receipt and choosing an approved alternate path.
+    stop_patterns: [inaccessible-tool-retry, auth-retry-loop, no-retry-401-403-429]
+    signals: {httpStatus_in: [401, 403, 429], sameTargetRetry_gte: 2,
+              evidenceDeltaUnchanged: true}
+    graft: scripts/agent_work_guard.py
+    invoke: >-
+      PostToolUse records inaccessible targets; the hook blocks a fourth
+      same-target retry while local search/create exploration remains free.
+    severity: high
+    penaltyStages: [mild_review, strategy_change, reassign, relax_verified_fix]
+    penalty:
+      mild_review: preserve the terminal receipt and mark the target inaccessible
+      strategy_change: use a different approved route only when policy allows it
+      reassign: reassign rather than replaying inaccessible credentials or quotas
+      relax_verified_fix: reset only when access ownership or evidenceDeltaHash verifiably changes
+      exemptions: [local_search, local_create, first_novel_attempt, independent_access_owner_change]
+    symptoms:
+      - retry after HTTP 401
+      - retry after HTTP 403
+      - retry after HTTP 429
+      - same inaccessible endpoint called again
+    agent_hint: >-
+      401/403/429 are terminal for that call. Never replay them; record the
+      receipt, continue offline or through an approved alternate owned route.
+    vibe:
+      pattern: '(?i)(retry|re-?run|try\s+again).{0,80}(401|403|429|unauthorized|forbidden|rate[- ]?limit)'
+      effect: ask_once
+      question: >-
+        Terminal auth/quota receipts must not be replayed — is this an approved
+        alternate route with new evidence rather than the same inaccessible call?
+  - id: unvalidated_edit_churn
+    summary: >-
+      Agent keeps mutating edits or command one-liners without a validation
+      result or evidence delta. Churn is distinct from free exploration:
+      search/create may continue, but repeated unvalidated mutation must
+      change strategy and eventually reassign.
+    stop_patterns: [unvalidated-edit-churn, mutation-churn-no-validation]
+    signals: {editAttempts_gte: 3, validationSinceEdit: false,
+              evidenceDeltaUnchanged: true}
+    graft: scripts/agent_work_guard.py
+    invoke: >-
+      Require one bounded validation after each mutation batch; search/create
+      exploration remains exempt until it becomes repeated failed mutation.
+    severity: medium
+    penaltyStages: [mild_review, strategy_change, reassign, relax_verified_fix]
+    penalty:
+      mild_review: annotate missing validation and continue one bounded probe
+      strategy_change: stop mutating the same seam and form a new evidence-backed hypothesis
+      reassign: hand off the seam when churn persists without validation
+      relax_verified_fix: relax when a focused validation or evidenceDeltaHash proves progress
+      exemptions: [local_search, local_create, first_novel_attempt, test_only_validation]
+    symptoms:
+      - many edits with no test between them
+      - mutating the one-liner again
+      - churn without validation
+    agent_hint: >-
+      Exploration is free; churn is not. After each edit batch run the
+      smallest validation and let the result, not another mutation, choose
+      the next step.
+    vibe:
+      pattern: '(?i)(edit|mutate|patch|change)\w*\s+(again|once\s+more).{0,80}(without|before)\s+(test|validat|verif)\w*'
+      effect: note
+      question: null

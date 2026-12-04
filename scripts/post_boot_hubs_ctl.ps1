@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$DryRun,
+    [switch]$Headless,
     [switch]$Apply,
     [switch]$Rollback,
     [switch]$Ensure,
@@ -384,7 +385,7 @@ function New-ReplacementTaskXml([object]$Hub, [object]$Contract, [string]$Script
     if ([string]::IsNullOrWhiteSpace($delay)) { $delay = 'PT30S' }
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     if ([string]::IsNullOrWhiteSpace($identity)) { $identity = $env:USERNAME }
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Supervise -Only "{1}" -ConfigPath "{2}"' -f $ScriptPath, $name, $ResolvedConfigPath
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Headless -Supervise -Only "{1}" -ConfigPath "{2}"' -f $ScriptPath, $name, $ResolvedConfigPath
     $powershell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
     $description = 'post-boot owner-supervised ' + $name + '; health-first attach, dependency ordering, bounded restart guard, windowless single-logon trigger'
     $lines = @(
@@ -549,28 +550,80 @@ function Test-HubHealth([object]$Hub, [bool]$AllowStaticHealth) {
     return [pscustomobject]@{ name = $name; kind = $kind; healthy = $false; statusCode = 0; authHold = $false; detail = "unsupported health kind $kind"; processes = @() }
 }
 
-function Find-ProcessesByCommandLine([array]$Needles, [string]$ProcessName) {
+function Get-HubListenerOwners([string]$Url) {
+    $uri = [uri]$Url
+    if (-not $uri.IsLoopback) { throw 'hub-listener-requires-loopback-url' }
+    try {
+        Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq $uri.Port } | ForEach-Object { [int]$_.OwningProcess }
+        return
+    } catch { }
+    $lines = @(& (Join-Path $env:SystemRoot 'System32\netstat.exe') -ano)
+    if ($LASTEXITCODE -ne 0) { throw 'hub-listener-probe-failed' }
+    # A TCP listener has an unspecified remote endpoint at port zero on IPv4 or IPv6.
+    foreach ($line in $lines) {
+        if ($line -match '^\s*TCP\s+\S+:(\d+)\s+(?:0\.0\.0\.0|\[::\]):0\s+\S+\s+(\d+)\s*$') {
+            if ([int]$Matches[1] -eq $uri.Port) { [int]$Matches[2] }
+        }
+    }
+}
+
+function Find-HubProcessesFallback([string[]]$Needles, [string]$ProcessName) {
+    $python = Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $probe = @'
+import json, os, psutil, sys
+name = sys.argv[1][5:].lower()
+needles = tuple(os.path.normcase(needle) for needle in sys.argv[2:])
+known = {'powershell.exe', 'pwsh.exe', 'python.exe', 'pythonw.exe', 'node.exe'}
+matches = []
+for proc in psutil.process_iter(['name']):
+    executable = (proc.info.get('name') or '').lower()
+    if executable not in ({name} if name else known):
+        continue
+    try:
+        args = [os.path.normcase(arg) for arg in proc.cmdline()]
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        continue
+    if not any(arg.endswith('post_boot_hubs_ctl.ps1') for arg in args):
+        if any(arg == needle or arg.endswith('\\' + needle) for arg in args for needle in needles):
+            matches.append(proc.pid)
+print(json.dumps(matches))
+'@
+    $result = @($probe | & $python.Source -I -B - ('name:' + $ProcessName) @Needles 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1) { throw 'hub-process-inspection-failed' }
+    $processIds = $result[0] | ConvertFrom-Json
+    foreach ($processId in $processIds) {
+        [pscustomobject]@{ ProcessId = [int]$processId }
+    }
+}
+
+function Find-ProcessesByCommandLine([array]$Needles, [string]$ProcessName, [switch]$StrictProbe) {
     $cleanNeedles = @($Needles | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($cleanNeedles.Count -eq 0) { return @() }
-    if ([string]::IsNullOrWhiteSpace($ProcessName)) {
-        $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    } else {
-        $escapedName = $ProcessName.Replace("'", "''")
-        $processes = @(Get-CimInstance Win32_Process -Filter "Name='$escapedName'" -ErrorAction SilentlyContinue)
+    $probeErrorAction = if ($StrictProbe) { 'Stop' } else { 'SilentlyContinue' }
+    try {
+        if ([string]::IsNullOrWhiteSpace($ProcessName)) {
+            $processes = @(Get-CimInstance Win32_Process -ErrorAction $probeErrorAction)
+        } else {
+            $escapedName = $ProcessName.Replace("'", "''")
+            $processes = @(Get-CimInstance Win32_Process -Filter "Name='$escapedName'" -ErrorAction $probeErrorAction)
+        }
+    } catch {
+        return Find-HubProcessesFallback $cleanNeedles $ProcessName
     }
-    $matches = @()
+    $matchedProcesses = @()
     foreach ($process in $processes) {
         $commandLine = [string]$process.CommandLine
         if ([string]::IsNullOrWhiteSpace($commandLine)) { continue }
         if ($commandLine.IndexOf('post_boot_hubs_ctl.ps1', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }
         foreach ($needle in $cleanNeedles) {
-            if ($commandLine.IndexOf([string]$needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                $matches += $process
+            $pattern = '(?:^|[\\"\s])' + [regex]::Escape(([string]$needle).Replace('/', '\')) + '(?=["\s]|$)'
+            if ($commandLine.Replace('/', '\') -match $pattern) {
+                $matchedProcesses += $process
                 break
             }
         }
     }
-    return $matches
+    return $matchedProcesses
 }
 
 function Test-HubLauncherRunning([object]$Hub) {
@@ -578,15 +631,24 @@ function Test-HubLauncherRunning([object]$Hub) {
     $needles = @(Get-ObjectArray (Get-ObjectProperty $launcher 'processMatchAny'))
     $processName = ''
     $health = Get-ObjectProperty $Hub 'health'
-    if ((Get-ObjectProperty $health 'kind') -eq 'process') { $processName = [string](Get-ObjectProperty $health 'processName') }
-    $matches = @(Find-ProcessesByCommandLine -Needles $needles -ProcessName $processName)
+    $kind = Get-ObjectProperty $health 'kind'
+    if ((Get-ObjectProperty $Hub 'name') -eq 'MemHub') {
+        $workingDirectory = Resolve-OwnerPath ([string](Get-ObjectProperty $launcher 'workingDirectory')) $root
+        if ($workingDirectory) { $needles += Join-Path $workingDirectory 'dist\src\main.js' }
+    }
+    if ($kind -eq 'process') {
+        $processName = [string](Get-ObjectProperty $health 'processName')
+        $needles += [string](Get-ObjectProperty $health 'commandLineContains')
+    }
+    $matches = @(Find-ProcessesByCommandLine -Needles $needles -ProcessName $processName -StrictProbe:($kind -ne 'static'))
     return [pscustomobject]@{ running = ($matches.Count -gt 0); processIds = @($matches | ForEach-Object { $_.ProcessId }); matchCount = $matches.Count }
 }
 
 function Resolve-OwnerPath([string]$Path, [string]$ProjectRoot) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
-    if ([IO.Path]::IsPathRooted($Path)) { return (Get-NormalizedPath $Path) }
-    return (Get-NormalizedPath (Join-Path $ProjectRoot $Path))
+    $expanded = [Environment]::ExpandEnvironmentVariables($Path)
+    if ([IO.Path]::IsPathRooted($expanded)) { return (Get-NormalizedPath $expanded) }
+    return (Get-NormalizedPath (Join-Path $ProjectRoot $expanded))
 }
 
 function Get-RestartGuardIntegration([object]$Config, [string]$ProjectRoot) {
@@ -616,6 +678,7 @@ function Invoke-WindowlessProcessCapture([string]$FilePath, [array]$Arguments, [
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $FilePath
     $startInfo.Arguments = $argumentLine
+    $startInfo.WorkingDirectory = $root
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
@@ -626,20 +689,20 @@ function Invoke-WindowlessProcessCapture([string]$FilePath, [array]$Arguments, [
     } catch {
         return [pscustomobject]@{ started = $false; timedOut = $false; exitCode = 2; stdout = ''; stderr = ''; error = $_.Exception.Message }
     }
-    $exited = $process.WaitForExit($TimeoutSeconds * 1000)
-    if (-not $exited) {
-        try { $process.Kill() } catch { }
-        try { $process.WaitForExit() } catch { }
-        $stdoutTimeout = $process.StandardOutput.ReadToEnd()
-        $stderrTimeout = $process.StandardError.ReadToEnd()
-        return [pscustomobject]@{ started = $true; timedOut = $true; exitCode = 2; stdout = $stdoutTimeout; stderr = $stderrTimeout; error = 'process-timeout' }
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch { }
+            return [pscustomobject]@{ started = $true; timedOut = $true; exitCode = 2; stdout = ''; stderr = ''; error = 'process-timeout' }
+        }
+        return [pscustomobject]@{ started = $true; timedOut = $false; exitCode = [int]$process.ExitCode; stdout = $stdout.Result; stderr = $stderr.Result; error = '' }
+    } finally {
+        $process.Dispose()
     }
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
-    return [pscustomobject]@{ started = $true; timedOut = $false; exitCode = [int]$process.ExitCode; stdout = $stdout; stderr = $stderr; error = '' }
 }
 
-function Invoke-RestartGuardCli([array]$Arguments, [int]$TimeoutSeconds = 10) {
+function Invoke-PostBootPython([array]$Arguments, [int]$TimeoutSeconds = 10) {
     $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
     if ($null -eq $pythonCommand) {
         return [pscustomobject]@{ started = $false; timedOut = $false; exitCode = 2; stdout = ''; stderr = ''; error = 'python-not-found'; json = $null }
@@ -674,7 +737,7 @@ function Get-CentralRestartGuardDecision([object]$Hub, [object]$Guard, [object]$
         '--healthy-reset-seconds', [string]$healthyResetSeconds,
         'authorize', '--service', $name, '--json', '--reason', 'post_boot_hubs_owner'
     )
-    $completed = Invoke-RestartGuardCli $args 10
+    $completed = Invoke-PostBootPython $args 10
     $decision = $completed.json
     if (($completed.exitCode -in @(0, 3, 4)) -and $null -ne $decision) {
         $retry = Get-ObjectProperty $decision 'retry'
@@ -718,7 +781,7 @@ function Record-CentralRestartGuardFailure([object]$Hub, [object]$Guard, [object
         '--healthy-reset-seconds', [string]$healthyResetSeconds,
         'failure', '--service', $name, '--json', '--exit-code', '1', '--reason', $reason
     )
-    return (Invoke-RestartGuardCli $args 10)
+    return (Invoke-PostBootPython $args 10)
 }
 
 function Record-CentralRestartGuardHealthy([object]$Hub, [object]$Guard, [object]$Config, [string]$ProjectRoot) {
@@ -735,7 +798,7 @@ function Record-CentralRestartGuardHealthy([object]$Hub, [object]$Guard, [object
         '--healthy-reset-seconds', [string]$healthyResetSeconds,
         'healthy', '--service', $name, '--json'
     )
-    return (Invoke-RestartGuardCli $args 10)
+    return (Invoke-PostBootPython $args 10)
 }
 
 function Get-OsBootId() {
@@ -902,17 +965,76 @@ function Start-HubLauncher([object]$Hub) {
     if (-not (Test-WindowlessLauncher $launcher)) { throw 'launcher-not-windowless' }
     $execute = [string](Get-ObjectProperty $launcher 'execute')
     $arguments = [string](Get-ObjectProperty $launcher 'arguments')
-    $workingDirectory = [string](Get-ObjectProperty $launcher 'workingDirectory')
+    $workingDirectory = Resolve-OwnerPath ([string](Get-ObjectProperty $launcher 'workingDirectory')) $root
+    if (-not $workingDirectory -or -not (Test-Path -LiteralPath $workingDirectory -PathType Container)) {
+        throw 'hub-launcher-working-directory-missing'
+    }
     $startArgs = @{
         FilePath = $execute
+        WorkingDirectory = $workingDirectory
         WindowStyle = 'Hidden'
         PassThru = $true
         ErrorAction = 'Stop'
     }
     if (-not [string]::IsNullOrWhiteSpace($arguments)) { $startArgs['ArgumentList'] = $arguments }
-    if (-not [string]::IsNullOrWhiteSpace($workingDirectory)) { $startArgs['WorkingDirectory'] = $workingDirectory }
     $process = Start-Process @startArgs
     return $process
+}
+
+function Invoke-OpenClawGateway([string]$Mode, [string]$ProjectRoot) {
+    $taskName = 'OpenClaw Gateway'
+    $mutex = [System.Threading.Mutex]::new($false, 'Global\PostBootHubLaunch_OpenClaw_Gateway')
+    $acquired = $false
+    $plan = [ordered]@{ status = 'ALREADY_RUNNING'; mode = $Mode; service = $taskName; reasonCode = 'ALREADY_RUNNING'; mutated = $false; exitCode = 0 }
+    try {
+        if ($Mode -eq 'Ensure') {
+            $acquired = Try-EnterHubMutex $mutex
+            if (-not $acquired) { return $plan }
+        }
+        $config = Get-Content -LiteralPath (Join-Path $ProjectRoot 'configs\post-boot.d\openclaw.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $service = @($config.services | Where-Object { $_.id -eq 'openclaw-gateway' })[0]
+        $workingDirectory = Resolve-OwnerPath $service.launcher.workingDirectory $ProjectRoot
+        $plan.workingDirectory = $workingDirectory
+        $snapshot = Get-HubTaskSnapshot $taskName ''
+        if ($snapshot.present -and $snapshot.state -eq 'Running' -and $Mode -eq 'Ensure') { return $plan }
+
+        $probe = Invoke-PostBootPython @('-B', (Resolve-OwnerPath $service.probe.script $ProjectRoot), '--json') 30
+        $serviceProbe = Get-ObjectProperty $probe.json 'service'
+        $probeStatus = [string](Get-ObjectProperty $serviceProbe 'status')
+        $plan.probeStatus = $probeStatus
+        $launchStatus = Get-ObjectProperty (Get-ObjectProperty $probe.json 'launchContract') 'status'
+        $processCount = [int](Get-ObjectProperty $serviceProbe 'matchingProcessCount')
+        $readyToStart = ($probe.exitCode -eq 0 -and $probeStatus -eq 'on_demand_inactive' -and $launchStatus -eq 'pass' -and $processCount -eq 0)
+        $readyToStart = $readyToStart -and $snapshot.present -and $snapshot.enabled -and $snapshot.state -eq 'Ready' -and
+            $workingDirectory -and (Test-Path -LiteralPath $workingDirectory -PathType Container) -and
+            [IO.Path]::IsPathRooted($snapshot.actionWorkingDirectory) -and (Get-NormalizedPath $snapshot.actionWorkingDirectory) -eq $workingDirectory -and
+            $snapshot.multipleInstancesPolicy -eq 'IgnoreNew' -and (Get-NormalizedPath $snapshot.actionCommand) -eq (Get-NormalizedPath $service.scheduledTask.action.execute) -and
+            $snapshot.actionArguments -eq $service.scheduledTask.action.arguments
+        $running = ($probeStatus -eq 'healthy' -or ($probeStatus -in @('cold_start_pending', 'on_demand_inactive') -and $processCount -gt 0) -or ($snapshot.present -and $snapshot.state -eq 'Running'))
+        $plan.reasonCode = if ($running) { 'ALREADY_RUNNING' } elseif ($readyToStart) { 'TASK_READY' } else { 'OPENCLAW_LAUNCH_HOLD' }
+        if ($Mode -eq 'DryRun') {
+            $plan.status = 'DRY_RUN'
+            $plan.wouldLaunch = $readyToStart
+        } elseif ($running) {
+            return $plan
+        } elseif ($readyToStart) {
+            try {
+                Start-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction Stop
+                $plan.status = 'START_REQUESTED'
+                $plan.mutated = $true
+            } catch {
+                if ((Get-ObjectProperty (Get-HubTaskSnapshot $taskName '') 'state') -ne 'Running') { throw }
+                $plan.reasonCode = 'ALREADY_RUNNING'
+            }
+        } else {
+            $plan.status = 'HOLD'
+            $plan.exitCode = 2
+        }
+        return $plan
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 
 function Get-HubMap([array]$Hubs) {
@@ -930,9 +1052,33 @@ function Get-DependencyHealthFailures([object]$Hub, [hashtable]$HubMap, [bool]$A
             continue
         }
         $health = Test-HubHealth $dependency $AllowStaticHealth
-        if (-not [bool]$health.healthy) { $failures += ([string]$dependencyName + ':' + [string]$health.detail) }
+        if (-not $health.healthy -or -not (Get-HubLaunchPresence $dependency $health).healthy) {
+            $failures += ([string]$dependencyName + ':' + [string]$health.detail)
+        }
     }
     return $failures
+}
+
+function Get-HubLaunchPresence([object]$Hub, [object]$Health) {
+    $healthConfig = Get-ObjectProperty $Hub 'health'
+    if ($Health.kind -eq 'static') {
+        return @{ healthy = [bool]$Health.healthy; running = $false; blocked = $false; detail = '' }
+    }
+    try {
+        $owners = @()
+        if ($Health.kind -eq 'http') { $owners = @(Get-HubListenerOwners ([string]$healthConfig.url) | Select-Object -Unique) }
+        $launcher = Test-HubLauncherRunning $Hub
+        $unverified = @($owners | Where-Object { $_ -notin $launcher.processIds }).Count -gt 0
+        if ($unverified) { return @{ healthy = $false; running = $false; blocked = $true; detail = 'listener-owner-unverified' } }
+        $healthy = [bool]$Health.healthy -and ($Health.kind -ne 'http' -or $owners.Count -gt 0)
+        return @{ healthy = $healthy; running = [bool]$launcher.running; blocked = $false; detail = 'verified launcher or listener process already present' }
+    } catch {
+        return @{ healthy = $false; running = $false; blocked = $true; detail = 'listener-or-process-inspection-failed' }
+    }
+}
+
+function Try-EnterHubMutex([System.Threading.Mutex]$Mutex) {
+    try { return $Mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { return $true }
 }
 
 function Invoke-HubEnsurePass([array]$SelectedHubs, [array]$AllHubs, [object]$Config, [string]$BaseStateRoot) {
@@ -942,12 +1088,37 @@ function Invoke-HubEnsurePass([array]$SelectedHubs, [array]$AllHubs, [object]$Co
     $allowStaticHealth = ($null -ne $testMode -and [bool](Get-ObjectProperty $testMode 'allowStaticHealth'))
     $results = @()
     foreach ($hub in $SelectedHubs) {
+        $results += Invoke-LockedHubCheck $hub $hubMap $guard $BaseStateRoot $Config $allowStaticHealth
+    }
+    return $results
+}
+
+function Invoke-LockedHubCheck([object]$Hub, [hashtable]$HubMap, [object]$Guard, [string]$BaseStateRoot, [object]$Config, [bool]$AllowStaticHealth) {
+    $name = [string](Get-ObjectProperty $Hub 'name')
+    $safeName = $name -replace '[^A-Za-z0-9_.-]', '_'
+    $mutex = [System.Threading.Mutex]::new($false, ('Global\PostBootHubLaunch_' + $safeName))
+    $acquired = $false
+    try {
+        $acquired = Try-EnterHubMutex $mutex
+        if (-not $acquired) {
+            return [pscustomobject]@{ name = $name; action = 'attach-launch-active'; healthy = $false; reasonCode = 'ALREADY_RUNNING'; detail = 'launch check already in progress'; processId = 0; dependsOn = @($Hub.dependsOn) }
+        }
+        return Invoke-HubCheck $Hub $HubMap $Guard $BaseStateRoot $Config $AllowStaticHealth
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Invoke-HubCheck([object]$Hub, [hashtable]$HubMap, [object]$Guard, [string]$BaseStateRoot, [object]$Config, [bool]$AllowStaticHealth) {
         $name = [string](Get-ObjectProperty $hub 'name')
         $health = Test-HubHealth $hub $allowStaticHealth
+        $presence = @{ healthy = $false }
+        if (-not $health.authHold) { $presence = Get-HubLaunchPresence $hub $health }
         $action = ''
         $detail = [string]$health.detail
         $processId = 0
-        if ([bool]$health.healthy) {
+        if ($presence.healthy) {
             Update-HubHealthyState $hub $guard $BaseStateRoot $Config | Out-Null
             $action = 'attach-healthy'
         } elseif ([bool](Get-ObjectProperty $health 'authHold')) {
@@ -967,10 +1138,12 @@ function Invoke-HubEnsurePass([array]$SelectedHubs, [array]$AllHubs, [object]$Co
             $action = 'auth-hold'
             $detail = "fatal HTTP $statusCode auth/quota hold (no retry): " + [string]$health.detail
         } else {
-            $launcherRunning = Test-HubLauncherRunning $hub
-            if ([bool]$launcherRunning.running) {
+            if ($presence.blocked) {
+                $action = 'restart-hold'
+                $detail = $presence.detail
+            } elseif ($presence.running) {
                 $action = 'attach-starting'
-                $detail = 'launcher process already present; no duplicate start: ' + (($launcherRunning.processIds) -join ',')
+                $detail = $presence.detail
             } else {
                 $dependencyFailures = @(Get-DependencyHealthFailures $hub $hubMap $allowStaticHealth)
                 if ($dependencyFailures.Count -gt 0) {
@@ -998,24 +1171,24 @@ function Invoke-HubEnsurePass([array]$SelectedHubs, [array]$AllHubs, [object]$Co
                 }
             }
         }
-        $results += [pscustomobject]@{
+        return [pscustomobject]@{
             name = $name
             action = $action
-            healthy = [bool]$health.healthy
+            healthy = $presence.healthy
+            reasonCode = if ($action -in @('attach-healthy', 'attach-starting')) { 'ALREADY_RUNNING' } else { '' }
             detail = $detail
             processId = $processId
             dependsOn = @(Get-ObjectArray (Get-ObjectProperty $hub 'dependsOn'))
         }
-    }
-    return $results
 }
 
 function Invoke-HubEnsure([array]$SelectedHubs, [array]$AllHubs, [object]$Config, [string]$BaseStateRoot) {
     $results = @(Invoke-HubEnsurePass $SelectedHubs $AllHubs $Config $BaseStateRoot)
     return [ordered]@{
         status = 'ENSURE_OK'
+        reasonCode = if (@($results | Where-Object { $_.reasonCode -ne 'ALREADY_RUNNING' }).Count -eq 0) { 'ALREADY_RUNNING' } else { '' }
         mode = 'Ensure'
-        mutated = $true
+        mutated = @($results | Where-Object { $_.action -notin @('attach-launch-active', 'attach-starting', 'blocked-dependency') }).Count -gt 0
         healthFirstAttachCount = @($results | Where-Object { $_.action -eq 'attach-healthy' }).Count
         dependencyBlockedCount = @($results | Where-Object { $_.action -eq 'blocked-dependency' }).Count
         restartHeldCount = @($results | Where-Object { $_.action -eq 'restart-hold' }).Count
@@ -1037,10 +1210,11 @@ function Invoke-HubSupervise([array]$SelectedHubs, [array]$AllHubs, [object]$Con
     $mutex = New-Object System.Threading.Mutex($false, $mutexName)
     $acquired = $false
     try {
-        $acquired = $mutex.WaitOne(0)
+        $acquired = Try-EnterHubMutex $mutex
         if (-not $acquired) {
             return [ordered]@{
                 status = 'SUPERVISOR_ALREADY_ACTIVE'
+                reasonCode = 'ALREADY_RUNNING'
                 mode = 'Supervise'
                 hub = $name
                 action = 'attach-supervisor-active'
@@ -1081,6 +1255,7 @@ function Invoke-HubDryRun([array]$SelectedHubs, [object]$Config, [string]$Script
         $snapshot = Get-HubTaskSnapshot $taskName $MockPath
         $assessment = Get-HubTaskAssessment $hub $snapshot $contract
         $health = Test-HubHealth $hub $allowStaticHealth
+        $workingDirectory = Resolve-OwnerPath ([string](Get-ObjectProperty (Get-ObjectProperty $hub 'launcher') 'workingDirectory')) $ProjectRoot
         $replacementXml = New-ReplacementTaskXml $hub $contract $ScriptPath $ResolvedConfigPath $ProjectRoot
         $replacementFacts = Get-TaskFactsFromXmlText $replacementXml
         $replacementCompliance = Test-ReplacementCompliance $replacementFacts $hub $contract
@@ -1089,6 +1264,8 @@ function Invoke-HubDryRun([array]$SelectedHubs, [object]$Config, [string]$Script
             taskName = $taskName
             dependsOn = @(Get-ObjectArray (Get-ObjectProperty $hub 'dependsOn'))
             health = [ordered]@{ healthy = [bool]$health.healthy; detail = [string]$health.detail }
+            launcherWorkingDirectory = $workingDirectory
+            launcherWorkingDirectoryPresent = [bool]($workingDirectory -and (Test-Path -LiteralPath $workingDirectory -PathType Container))
             present = [bool]$assessment.present
             state = [string]$assessment.state
             triggerTypes = @($assessment.triggerTypes)
@@ -1259,6 +1436,13 @@ function Invoke-HubRollback([string]$BaseStateRoot, [string]$RequestedBackupRoot
 }
 
 try {
+    if ($Only -eq 'OpenClaw Gateway') {
+        if ($mode -notin @('DryRun', 'Ensure')) { throw 'openclaw-supports-only-dryrun-or-ensure' }
+        $openClawResult = Invoke-OpenClawGateway $mode $root
+        $openClawResult.headless = [bool]$Headless
+        Write-HubOutput $openClawResult
+        exit $openClawResult.exitCode
+    }
     Assert-PlainPath $ConfigPath
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { throw "config-missing: $ConfigPath" }
     $resolvedConfigPath = Get-NormalizedPath $ConfigPath
@@ -1296,6 +1480,7 @@ try {
         Invoke-HubDryRun $selectedHubs $config $scriptPath $resolvedConfigPath $root $MockSchedulerPath
     }
     $result['configPath'] = $resolvedConfigPath
+    $result['headless'] = [bool]$Headless
     $result['dependencyOrder'] = @($allOrderedHubs | ForEach-Object { [string](Get-ObjectProperty $_ 'name') })
     Write-HubOutput $result
     exit 0

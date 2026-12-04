@@ -90,6 +90,23 @@ class GraphCaptureConsentFocusedTest {
         com.example.lms.search.TraceStore.clear();
     }
 
+    @Test void consentedSourceCaptureDoesNotIngestGeneratedMemory() {
+        var scope = scope();
+        var chunker = mock(GraphRagChunkingService.class);
+        var aspect = new BrainStateChatWorkflowAspect(new BrainStateProperties(), chunker, Runnable::run);
+        ReflectionTestUtils.setField(aspect, "sourceAuthority", authority);
+        String id = "00000000-0000-4000-8000-000000000007";
+        var reference = new KgChunk.SourceRef("attachment:" + id, 2L);
+        when(authority.authorizeAttachmentCollection(scope, id, 2L, true)).thenReturn(true);
+        try {
+            aspect.captureFinalized(scope, 13L, 14L, List.of(reference), false);
+            verify(chunker).ingestAttachmentSource(eq(scope), eq(reference), any(), any());
+            verify(chunker, never()).ingestFinalizedTurn(any(), any(), anyLong());
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {1, 5})
     void finalizedConsentedAttachmentIsIndexedAndCitableOnlyForItsOwner(int matchingUnit,
@@ -114,14 +131,14 @@ class GraphCaptureConsentFocusedTest {
             TimeBudgetContext.set(new TimeBudget(15_000));
 
             fixture.finish(reference, true, true, true);
-            fixture.finish(reference, true, false, false);
             fixture.finish(reference, false, true, false);
+            fixture.finish(reference, true, false, false, List.of());
             assertThat(store.find(source.dto().id()).orElseThrow().consentEpoch()).isZero();
             assertThat(store.find(source.dto().id()).orElseThrow().graphState()).isEqualTo("NOT_INDEXED");
             assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8)).isEmpty();
 
             long started = System.nanoTime();
-            fixture.finish(reference, true, true, false);
+            fixture.finish(reference, true, false, false);
             long readyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
             var indexed = store.find(source.dto().id()).orElseThrow();
             assertThat(indexed.sourceRevision()).isEqualTo(2L);
@@ -219,8 +236,15 @@ class GraphCaptureConsentFocusedTest {
         }
 
         private void finish(KgChunk.SourceRef reference, boolean consent, boolean approved, boolean held) {
+            finish(reference, consent, approved, held,
+                    List.of(GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId())));
+        }
+
+        private void finish(KgChunk.SourceRef reference, boolean consent, boolean approved, boolean held,
+                List<String> selected) {
             TraceStore.put("finalAnswer.memorySaveAllowed", approved);
-            var request = ChatRequestDto.builder().message(QUESTION).attachmentGraphConsent(consent).build();
+            var request = ChatRequestDto.builder().message(QUESTION).attachmentGraphConsent(consent)
+                    .attachmentIds(selected).build();
             request.bindUsedAttachmentSources(List.of(reference));
             ReflectionTestUtils.invokeMethod(controller, "captureFinalizedGraph", request, scope, 13L, 14L, held);
         }

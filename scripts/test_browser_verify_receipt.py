@@ -26,21 +26,30 @@ class BrowserVerifyReceiptTests(unittest.TestCase):
         return code, json.loads(raw), raw
 
     def test_record_and_validate_pass_with_screenshot(self):
-        shot = self.root / "var" / "shots" / "dashboard.png"
+        shot = self.root / "var" / "shots" / "chat.png"
         shot.parent.mkdir(parents=True)
         shot.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-bytes")
+        artifact = self.root / "var" / "artifacts" / "chat-report.json"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text('{"verdict":"PASS"}\n', encoding="utf-8")
         code, rec, _ = self.run_cli(
             "record",
-            "--run-id", "run-dash-01",
-            "--url", "http://127.0.0.1:3000/dashboard?token=secret-token-value",
-            "--client", "playwright-persistent",
-            "--auth-mode", "REUSE_VALID",
-            "--check", "dashboard-rendered",
-            "--check", "widget-submit-ok",
+            "--run-id", "run-chat-01",
+            "--url", "http://127.0.0.1:18180/chat?token=secret-token-value",
+            "--client", "vibe-browser-session",
+            "--auth-mode", "ANONYMOUS_LOOPBACK",
+            "--check", "chat-basic-rendered",
             "--http-status", "200",
             "--console-errors", "0",
             "--page-errors", "0",
-            "--screenshot", "var/shots/dashboard.png",
+            "--screenshot", "var/shots/chat.png",
+            "--artifact", "var/artifacts/chat-report.json",
+            "--surface", "chat-basic",
+            "--contract-version", "1",
+            "--session-mode", "anonymous",
+            "--channel", "chrome",
+            "--final-path", "/chat",
+            "--origin-matched",
             "--restart-persistence-verified",
         )
         self.assertEqual(code, 0)
@@ -48,13 +57,14 @@ class BrowserVerifyReceiptTests(unittest.TestCase):
         saved = (self.root / rec["receipt"]).read_text(encoding="utf-8")
         self.assertNotIn("secret-token-value", saved)
         data = json.loads(saved)
-        self.assertEqual(data["url"], "http://127.0.0.1:3000/dashboard")
+        self.assertEqual(data["url"], "http://127.0.0.1:18180/chat")
         self.assertFalse(data["elevated"])
         self.assertTrue(data["restartPersistenceVerified"])
         self.assertIn("sha256", data["screenshot"])
 
         vcode, val, _ = self.run_cli(
-            "validate", "--run-id", "run-dash-01", "--url", "http://127.0.0.1:3000/dashboard"
+            "validate", "--run-id", "run-chat-01", "--url", "http://127.0.0.1:18180/chat",
+            "--surface", "chat-basic", "--max-age-sec", "60", "--require-restart-persistence"
         )
         self.assertEqual(vcode, 0)
         self.assertEqual(val["verdict"], "PASS")
@@ -140,7 +150,7 @@ class BrowserVerifyReceiptTests(unittest.TestCase):
         self.assertEqual(p1["toClient"], "antigravity-desktop")
         self.assertFalse(p1["requiresAdmin"])
         self.assertTrue(p1["continuation"]["manualOpen"])
-        self.assertIn("scripts/codex_browser_agent.js", p1["fallback"]["command"])
+        self.assertIn("scripts/vibe_browser_session.py", p1["fallback"]["command"])
         self.assertIn("--to", p1["continuation"]["signalCommand"])
         self.assertIn("agy", p1["continuation"]["signalCommand"])
 
