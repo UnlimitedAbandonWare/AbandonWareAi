@@ -10,9 +10,9 @@ description: "Use when running or judging the end-to-end /chat deploy-verify cyc
 ## 4단계 요약
 
 1. **변경 분석·신선도·후보 검증** — 로컬 개발 사이클은 단일 진입점 `python -B scripts/codex_triage_cli.py spring cycle-dry-run --paths <changed> --port <N> --json`으로 `ChangeClassifier` 등급(`NONE/STATIC/SPRING`), 입력 지문 재사용(`artifactReuse.reuseAllowed`), `jarVerdict` vs `classesVerdict`를 먼저 확인한다. `build_freshness_probe.py --warn-only`의 exit `0`은 진단용일 뿐이며 실제 신선도 판정은 `freshnessPassed == true`(`--artifact-kind jar`)로만 인정한다. 격리 검증은 `agent_port_lease.py acquire` + `python -B scripts/smoke_isolated_jar.py`(임시 포트)로 수행하고, 중앙 `/chat` 릴리스만 `python -B scripts/chat_patch_verify_cycle.py`를 사용한다(전체 `:test` 단독 실행 금지).
-2. **포트 소유주 확인·재기동** — `python -B scripts/codex_triage_cli.py spring port-owner --port <N> --json`으로 타 에이전트 리스 여부를 먼저 확인한 뒤, `python -B scripts/safe_service_port_ctl.py`(임시 리스 포트 종료는 `--owner <id> --allow-leased-port`, 운영 `18180` 교체가 필요한 경우에만 `run/g2-runtime/manage.py` identity-verified owner 교체)로 처리한다. `caddy.exe`는 `NEVER_RESTART` — 건드리지 않는다.
+2. **포트 소유주 확인·재기동** — `python -B scripts/codex_triage_cli.py spring port-owner --port <N> --json`은 `18180` 같은 보호 포트를 포함해 타 에이전트 리스와 `protectedPort` 여부를 읽기 전용으로 확인한다(`plan`/`freshness`/`cycle-dry-run`은 비보호 개발·후보·임시 포트 전용). `python -B scripts/safe_service_port_ctl.py`(임시 리스 포트 종료는 `--owner <id> --allow-leased-port`, 운영 `18180` 교체가 필요한 경우에만 `run/g2-runtime/manage.py` identity-verified owner 교체)로 처리한다. `caddy.exe`는 `NEVER_RESTART` — 건드리지 않는다.
 3. **액추에이터 헬스** — `http://127.0.0.1:18181/actuator/health`와 `/actuator/info` `buildId`(loopback 전용)를 `manage.py status` 수령인(`main.json`, `current.json`)과 대조한다. `503`은 degraded로 기록하고 `UP`으로 재기재하지 않는다.
-4. **라이브 브라우저 검증** — `node scripts/chat_public_browser_verify.mjs`: `https://abandonwareai.kro.kr/chat`을 실브라우저(Playwright)로 확인한다. 모델 선택은 `demo1-test-model-policy`를 따른다.
+4. **라이브 브라우저 검증** — `node scripts/chat_public_browser_verify.mjs --url https://abandonwareai.kro.kr/chat --out var/chat-browser-verify/public/report.json --boot-jar $mainJar --expected-build-id $mainBuildId`(`$mainJar`/`$mainBuildId`는 `manage.py attest-main` 기준; 개발 `18190` 검증은 아래 §26–39 절차 사용): `freshness.fresh === true`와 `heartbeat.match === true`를 함께 검증한다. 모델 선택은 `demo1-test-model-policy`를 따른다.
 
 ## 불변 조건
 
