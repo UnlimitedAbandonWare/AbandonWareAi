@@ -108,6 +108,11 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             Map.entry("chat.subsystem.vectorRagState", SUBSYSTEM_STATES),
             Map.entry("chat.subsystem.graphRagState", SUBSYSTEM_STATES),
             Map.entry("chat.subsystem.agentOrchState", SUBSYSTEM_STATES),
+            Map.entry("chat.agentOrch.executedAgents", Set.of("", "nova-core")),
+            Map.entry("chat.agentOrch.stage", Set.of("skipped", "defense_verify")),
+            Map.entry("chat.agentOrch.verifyVerdict", Set.of("PASS", "PARTIAL", "FAILED", "SKIPPED")),
+            Map.entry("chat.agentOrch.roleSwapReason", Set.of("agent_ineligible", "prompt_agent_reentry",
+                    "limited_evidence", "verification_failed", "http_401", "http_403", "http_429")),
             Map.entry("web.codex.control", Set.of("auto", "live", "indexed", "off", "only")),
             Map.entry("web.codex.mode", Set.of("live", "cached", "indexed", "disabled", "off")),
             Map.entry("chat.evidence.deliveryState", Set.of("NOT_REQUESTED", "NOT_OBSERVED", "NO_RAW_RESULTS",
@@ -128,6 +133,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "rag.dynamic.route", "rag.dynamic.routeReason", "rag.dynamic.escalated", "rag.dynamic.escalationReason",
             "rag.dynamic.kgActivated", "rag.dynamic.kgReason", "rag.dynamic.earlyStopped", "rag.dynamic.dedupedCount",
             "rag.dynamic.reuseOutcome", "rag.dynamic.searchCalls", "rag.dynamic.duplicateSearchSuppressed",
+            "rag.dynamic.agentCalls", "chat.agentOrch.executedAgents", "chat.agentOrch.stage",
+            "chat.agentOrch.verifyVerdict", "chat.agentOrch.synergyApplied", "chat.agentOrch.roleSwapReason",
+            "chat.agentOrch.cooldownNonRetryable",
             "rag.dynamic.comparisonGapSearch", "rag.dynamic.comparisonAuthorityGap",
             "rag.dynamic.comparisonAuthorityProvider", "rag.dynamic.comparisonAuthorityProviderMethodObserved",
             "rag.dynamic.comparisonAuthorityProviderOutcome",
@@ -248,6 +256,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "chat.citableAlias.attempted",
             "rag.dynamic.escalated", "rag.dynamic.kgActivated", "rag.dynamic.earlyStopped",
             "rag.dynamic.duplicateSearchSuppressed", "rag.stream.liveStreamed",
+            "chat.agentOrch.synergyApplied", "chat.agentOrch.cooldownNonRetryable",
             "rag.dynamic.comparisonAuthorityGap", "rag.dynamic.comparisonAuthorityProviderMethodObserved",
             "web.codex.enabled", "web.codex.invoked", "web.codex.searchCallObserved",
             "web.codex.rescuedLegacyFailure", "chat.subsystem.novaAnalyzeTimedOut",
@@ -687,6 +696,10 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
     }
 
     private static Object safe(String key, Object value) {
+        if ("rag.dynamic.agentCalls".equals(key)) {
+            Long count = nonNegativeLong(value);
+            return count != null && count <= 1 ? count : null;
+        }
         if ("retrieval.order.executions".equals(key)) return retrievalOrderExecutions(value);
         if ("factVerifier.comparisonTrust".equals(key)) return comparisonTrust(value);
         if ("factVerifier.entityCheck.first".equals(key) || "factVerifier.entityCheck.last".equals(key)) {

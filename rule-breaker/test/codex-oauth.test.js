@@ -196,3 +196,25 @@ test('gate stdout unparseable => gate_unreadable, stderr never leaks (SEC-07)', 
   assert.strictEqual(g.ok, false);
   assert.ok(!g.info.includes('RBDEMO_GATE_123456'), `gate info leaked stderr: ${g.info}`);
 });
+
+test('Codex timeout rejects a late success and discards its output file', async () => {
+  const { deps } = makeDeps();
+  let file;
+  let stopRequests = 0;
+  deps.spawnFn = (_cmd, args) => {
+    const child = fakeChild();
+    file = args[args.indexOf('--output-last-message') + 1];
+    child.kill = () => {
+      stopRequests++;
+      fs.writeFileSync(file, '{"decision":"accept"}');
+      child.emit('close', 0);
+    };
+    return child;
+  };
+  const result = await run(new CodexOAuthProvider(makeCfg({ timeoutSec: 0.015 }), deps));
+  assert.strictEqual(stopRequests, 1);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.error, 'codex_exec_timeout');
+  assert.strictEqual(result.content, '');
+  assert.strictEqual(fs.existsSync(file), false);
+});

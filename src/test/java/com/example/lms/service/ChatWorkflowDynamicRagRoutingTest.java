@@ -1,5 +1,11 @@
 package com.example.lms.service;
 
+import com.example.lms.agent.nova.NovaCoreAgent;
+import com.example.lms.agent.roster.ProductAgent;
+import com.example.lms.agent.roster.ProductAgentRegistry;
+import com.example.lms.agent.roster.ProductAgentsProperties;
+import com.example.lms.service.verification.ClaimVerifierService;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.ensemble.DiverseSamplingOrchestrator;
@@ -365,7 +371,7 @@ class ChatWorkflowDynamicRagRoutingTest {
             assertEquals("EXECUTION_FAILED", TraceStore.get("chat.subsystem.legacyWebState"));
             assertEquals("SKIPPED_BY_POLICY", TraceStore.get("chat.subsystem.vectorRagState"));
             assertEquals("EXECUTED_NO_EVIDENCE", TraceStore.get("chat.subsystem.graphRagState"));
-            assertEquals("VERIFIED_OK", TraceStore.get("chat.subsystem.agentOrchState"));
+            assertEquals("SKIPPED_BY_POLICY", TraceStore.get("chat.subsystem.agentOrchState"));
             assertEquals("PARTIAL_WITH_RESIDUAL_FAILURE", TraceStore.get("chat.subsystem.overallState"));
             assertEquals("CODEX_WEB", TraceStore.get("rag.attribution.contributingLanes"));
             assertEquals(true, TraceStore.get("web.codex.searchCallObserved"));
@@ -407,6 +413,132 @@ class ChatWorkflowDynamicRagRoutingTest {
     private static RagEvidenceMetadata source() {
         return new RagEvidenceMetadata("W1", "WEB", "Sensor manual",
                 "https://example.org/spec", null, null, null, 1, null, null);
+    }
+
+    @Test
+    void hybridRunsNovaVerifyOnlyAgainstSuppliedPassages() {
+        // The internal path needs no planner, model factory, or verifier provider.
+        var nova = spy(new NovaCoreAgent(null, null, null, null, null, null));
+        doReturn(true).when(nova).available();
+        var registry = internalRegistry(nova, "bean");
+        try {
+            verifyDraft(registry, DynamicRagRoute.HYBRID_AGENTIC_RAG, SearchMode.AUTO, null,
+                    "The sensor reports 22 degrees. [W1](https://example.org/spec)");
+            assertEquals(1, TraceStore.get("rag.dynamic.agentCalls"));
+            assertEquals("nova-core", TraceStore.get("chat.agentOrch.executedAgents"));
+            assertEquals("defense_verify", TraceStore.get("chat.agentOrch.stage"));
+            assertEquals("PASS", TraceStore.get("chat.agentOrch.verifyVerdict"));
+            assertEquals(true, TraceStore.get("chat.agentOrch.synergyApplied"));
+            verify(nova).runInternal(any());
+            verify(nova, never()).run(any());
+
+            for (String unsupported : List.of("The sensor reports 24 degrees. [W1]",
+                    "The sensor reports 22 degrees. [W1](https://example.org/other)",
+                    "The sensor reports 22 degrees.")) {
+                verifyDraft(registry, DynamicRagRoute.HYBRID_AGENTIC_RAG, SearchMode.AUTO, null, unsupported);
+                assertEquals("PARTIAL", TraceStore.get("chat.agentOrch.verifyVerdict"), unsupported);
+            }
+            var empty = nova.runInternal(new ProductAgent.InternalAgentRequest(
+                    "What does it report?", "Draft", List.of(), List.of(), true));
+            assertEquals("FAILED", empty.status());
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void policyAndPromptReentrySkipTheInternalAgent() {
+        var nova = mock(ProductAgent.class);
+        when(nova.id()).thenReturn("nova-core");
+        when(nova.available()).thenReturn(true);
+        var registry = internalRegistry(nova, "bean");
+        try {
+            for (var route : List.of(DynamicRagRoute.DIRECT_ANSWER, DynamicRagRoute.LITE_RAG)) {
+                verifyDraft(registry, route, SearchMode.AUTO, null, "Draft");
+                assertEquals(0, TraceStore.get("rag.dynamic.agentCalls"));
+            }
+            verifyDraft(registry, DynamicRagRoute.HYBRID_AGENTIC_RAG, SearchMode.OFF, null, "Draft");
+            assertEquals(0, TraceStore.get("rag.dynamic.agentCalls"));
+            verifyDraft(registry, DynamicRagRoute.HYBRID_AGENTIC_RAG, SearchMode.AUTO, "roster prompt", "Draft");
+            assertEquals(0, TraceStore.get("rag.dynamic.agentCalls"));
+            assertEquals("SKIPPED", TraceStore.get("chat.agentOrch.verifyVerdict"));
+            assertEquals("prompt_agent_reentry", TraceStore.get("chat.agentOrch.roleSwapReason"));
+            assertFalse(registry.isInternalChatEligible("prompt-helper"));
+            assertFalse(internalRegistry(nova, "prompt").isInternalChatEligible("nova-core"));
+            verifyDraft(internalRegistry(nova, "prompt"), DynamicRagRoute.HYBRID_AGENTIC_RAG,
+                    SearchMode.AUTO, null, "Draft");
+            assertEquals(0, TraceStore.get("rag.dynamic.agentCalls"));
+            assertEquals("agent_ineligible", TraceStore.get("chat.agentOrch.roleSwapReason"));
+            verify(nova, never()).runInternal(any());
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void terminalVerificationHttpFailuresAreRecordedWithoutRetry() {
+        try {
+            for (int status : List.of(401, 403, 429)) {
+                var nova = mock(ProductAgent.class);
+                when(nova.id()).thenReturn("nova-core");
+                when(nova.available()).thenReturn(true);
+                if (status == 429) {
+                    when(nova.runInternal(any())).thenThrow(new dev.langchain4j.exception.HttpException(status, "limited"));
+                } else {
+                    when(nova.runInternal(any())).thenReturn(ProductAgent.AgentResult.failed(
+                            "nova-core", "provider_http_" + status, 0));
+                }
+                verifyDraft(internalRegistry(nova, "bean"), DynamicRagRoute.HYBRID_AGENTIC_RAG,
+                        SearchMode.AUTO, null, "Draft");
+                assertEquals(1, TraceStore.get("rag.dynamic.agentCalls"));
+                assertEquals("FAILED", TraceStore.get("chat.agentOrch.verifyVerdict"));
+                assertEquals("http_" + status, TraceStore.get("chat.agentOrch.roleSwapReason"));
+                assertEquals(true, TraceStore.get("chat.agentOrch.cooldownNonRetryable"));
+                assertEquals(false, TraceStore.get("chat.agentOrch.synergyApplied"));
+                verify(nova).runInternal(any());
+                verify(nova, never()).run(any());
+            }
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void orchestrationNeedsAnObservedPassOrReleaseApproval() {
+        var release = new ChatWorkflow.FinalVerificationReleaseDecision("Answer", "UNVERIFIED",
+                "grounded_web_unverified_release", true, false, false);
+        try {
+            var method = "agentOrchestrationState";
+            TraceStore.put("orch.mode", "agentic");
+            TraceStore.put("chat.agentOrch.verifyVerdict", "PASS");
+            assertEquals("EXECUTED_NO_EVIDENCE",
+                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            TraceStore.put("rag.dynamic.agentCalls", 1);
+            assertEquals("VERIFIED_OK",
+                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            TraceStore.put("chat.agentOrch.verifyVerdict", "PARTIAL");
+            assertEquals("EXECUTED_NO_EVIDENCE",
+                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    private static ProductAgentRegistry internalRegistry(ProductAgent nova, String kind) {
+        var entries = List.of(new ProductAgentsProperties.Entry("nova-core", "Nova Core", "verify", kind,
+                        List.of("chat"), List.of("test"), true, "free", "nova prompt"),
+                new ProductAgentsProperties.Entry("prompt-helper", "Prompt Helper", "helper", "prompt",
+                        List.of("chat"), List.of("test"), true, "free", "roster prompt"));
+        return new ProductAgentRegistry(new ProductAgentsProperties("awx.product-agents.v1", true, entries),
+                List.of(nova), () -> null);
+    }
+
+    private static void verifyDraft(ProductAgentRegistry registry, DynamicRagRoute route, SearchMode mode,
+                                    String prompt, String draft) {
+        var beans = new StaticListableBeanFactory(Map.of("productAgentRegistry", registry));
+        ChatWorkflow.verifyInternalDraft(beans.getBeanProvider(ProductAgentRegistry.class), true, mode, route,
+                prompt, "What does the sensor report?", draft, Map.of("W1",
+                        new ClaimVerifierService.WebPassage("https://example.org/spec", "The sensor reports 22 degrees.")));
     }
 
     private static ChatRequestDto attributeRequest(String query) {

@@ -131,6 +131,12 @@ def _metric_value(ev, primary_metric):
             return None, False
         if primary_metric in ("completion_rate", "task_outcome"):
             return (1.0 if (outcome == "PASS" and receipt_backed) else 0.0), True
+    if sig == "devin_lifecycle":
+        phase = str(metrics.get("phase") or "").lower()
+        launched = float(metrics.get("devinLaunched") or metrics.get("launched") or (1 if phase in ("launched", "accepted", "failed") else 0))
+        accepted = float(metrics.get("devinAccepted") or metrics.get("accepted") or (1 if phase == "accepted" else 0))
+        if primary_metric in ("accepted_rate", "devin_lifecycle") and launched > 0:
+            return (accepted / launched), True
     if sig == "tool_skill_roi" and primary_metric in ("cost_tokens", "latency_ms", "wall_ms"):
         key = "measuredTokens" if primary_metric == "cost_tokens" else "wallMs"
         v = metrics.get(key)
@@ -175,9 +181,21 @@ def _summarize_arm(events):
     receipt_pass = sum(1 for e in outcomes if str((e.get("metrics") or {}).get("outcome") or "").upper() == "PASS" and bool((e.get("metrics") or {}).get("receiptBacked")))
     proxy_pass = sum(1 for e in outcomes if str((e.get("metrics") or {}).get("outcome") or "").upper() == "PASS" and not bool((e.get("metrics") or {}).get("receiptBacked")))
     devin = [e for e in events if e.get("signalId") == "devin_lifecycle"]
-    no_replay = sum(1 for e in devin if (e.get("metrics") or {}).get("noReplay") is True and str((e.get("metrics") or {}).get("httpStatus") or "") in ("401", "403", "429", "unknown"))
-    d_launched = sum(1 for e in devin if (e.get("metrics") or {}).get("phase") == "launched")
-    d_accepted = sum(1 for e in devin if (e.get("metrics") or {}).get("phase") == "accepted")
+    no_replay = sum(
+        (1 if (m.get("noReplay") is True and str(m.get("httpStatus") or "") in ("401", "403", "429", "unknown")) else 0)
+        + int(m.get("noReplayBreaches") or 0)
+        for e in devin for m in [e.get("metrics") or {}]
+    )
+    d_launched = sum(
+        1 if str(m.get("phase") or "").lower() == "launched" else int(m.get("devinLaunched") or m.get("launched") or 0)
+        for e in devin for m in [e.get("metrics") or {}]
+    )
+    d_accepted = sum(
+        1 if str(m.get("phase") or "").lower() == "accepted" else int(m.get("devinAccepted") or m.get("accepted") or 0)
+        for e in devin for m in [e.get("metrics") or {}]
+    )
+    if d_launched == 0 and d_accepted > 0:
+        d_launched = d_accepted
     roi = [e for e in events if e.get("signalId") == "tool_skill_roi"]
     tokens = [float((e.get("metrics") or {}).get("measuredTokens")) for e in roi if isinstance((e.get("metrics") or {}).get("measuredTokens"), (int, float))]
     walls = sorted(float((e.get("metrics") or {}).get("wallMs")) for e in roi if isinstance((e.get("metrics") or {}).get("wallMs"), (int, float)))
@@ -231,7 +249,7 @@ def _evaluate_guards(ctrl_events, treat_events):
         breaches.append("context_pollution_regression")
     if t["duplicateWork"] > 0:
         breaches.append("duplicate_work_forbidden")
-    if c["reworkMs"] > 0 and t["reworkMs"] > c["reworkMs"] * 1.05:
+    if (c["reworkMs"] == 0 and t["reworkMs"] > 0) or (c["reworkMs"] > 0 and t["reworkMs"] > c["reworkMs"] * 1.05):
         breaches.append("handoff_rework_regression")
     if t["patchFailures"] > 0:
         breaches.append("patch_guard_or_rollback_failure")

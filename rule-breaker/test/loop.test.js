@@ -29,6 +29,27 @@ const metrics = () => { const events = []; return { events, emit(e) { events.pus
 const gpu = { track: () => ({ stop: async () => ({}) }) };
 const mkRun = () => ({ runId: 'r1', task: { id: 't1', goal: 'g', workdir: '/w', testCommand: 'npm test', mode: 'live', source: 'cli', createdAt: '' }, status: 'queued', iterations: [], startedAt: new Date().toISOString() });
 
+test('sandbox timeout stops orchestration before critique or another verification attempt', async () => {
+  let critiques = 0;
+  const branches = {
+    positive: async () => ({ out: brOut('positive', { candidates: [{ id: 'P1', idea: 'fix A' }] }), hits: [] }),
+    neutral: async () => brOut('neutral', { chosen: ['P1'], plan: 'fix A', files: [{ path: 'A.ts', content: 'A1' }] }),
+    negative: async () => { critiques++; return brOut('negative', { risks: [] }); },
+  };
+  const sandbox = {
+    prepare: () => 'iter-1',
+    apply: () => ['A.ts'],
+    run: async () => ({ kind: 'test', ok: false, exitCode: null, timedOut: true, summary: 'test_timeout' }),
+  };
+  const loop = new SelfFixLoopService(mkCfg({ finalVerifyWithSol: true }), branches,
+    { judge: () => verdict('accept') }, gate, sandbox, metrics(), gpu);
+  const result = await loop.execute(mkRun());
+  assert.equal(critiques, 0);
+  assert.equal(result.status, 'escalated');
+  assert.equal(result.error, 'test_timeout');
+  assert.equal(result.solVerified, 'not_run');
+});
+
 test('ARCH-04: iteration N continues on cumulative fixes, not the original workdir', async () => {
   const appliedCalls = []; const neutralFiles = [];
   const sandbox = {

@@ -299,41 +299,279 @@ def _pack_stale(root: Path) -> bool:
         return True
 
 
-def _fleet_metrics(root: Path, fleet_paths: list[Path] | None = None) -> dict:
+def _file_sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _resolve_artifact_path(root: Path, raw: object) -> Path | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = Path(raw.strip())
+    return p if p.is_absolute() else (root / p)
+
+
+def _canon_claim_path(raw: object) -> str:
+    return str(raw or "").strip().replace("\\", "/").lstrip("./").rstrip("/").lower()
+
+
+def _claim_paths_overlap(a: str, b: str) -> bool:
+    return bool(a and b and (a == b or a.startswith(b + "/") or b.startswith(a + "/")))
+
+
+def _handoff_overlap_duplicates(claims: object) -> int:
+    if not isinstance(claims, list):
+        return 0
+    worker_paths = []
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        worker = str(claim.get("worker") or claim.get("id") or "").strip()
+        paths = sorted({_canon_claim_path(p) for p in (claim.get("paths") or []) if _canon_claim_path(p)})
+        if worker and paths:
+            worker_paths.append((worker, paths))
+    if len(worker_paths) < 2:
+        return 0
+    overlaps = 0
+    counted_workers: set[str] = set()
+    for i, (w_i, p_i) in enumerate(worker_paths):
+        for w_j, p_j in worker_paths[i + 1:]:
+            if w_i == w_j:
+                continue
+            if any(_claim_paths_overlap(a, b) for a in p_i for b in p_j):
+                if w_j not in counted_workers:
+                    counted_workers.add(w_j)
+                    overlaps += 1
+    return overlaps
+
+
+def _native_acceptance_valid(result_doc: object) -> bool:
+    if not isinstance(result_doc, dict):
+        return False
+    if str(result_doc.get("status") or "").upper() not in ("DONE", "PASS"):
+        return False
+    acceptance = result_doc.get("acceptance")
+    if isinstance(acceptance, list) and acceptance:
+        for row in acceptance:
+            if not isinstance(row, dict):
+                return False
+            verdict = str(row.get("result") or row.get("status") or row.get("verdict") or "").upper()
+            if verdict != "PASS" or not str(row.get("evidence") or "").strip():
+                return False
+    return True
+
+
+def _rate(num: int, den: int) -> float:
+    return round(num / den, 4) if den > 0 else 0.0
+
+
+def _collect_fleet_and_rework(root: Path, fleet_paths: list[Path] | None = None) -> tuple[dict, dict]:
     if fleet_paths is None:
         df_dir = root / "data/agent-handoff/devin-fleet"
-        names = ("orch-stabilize-w1.json", "orch-stabilize-w2-b1.json", "orch-stabilize-w2-b2-bridge.json", "post-boot-20261127.json")
-        fleet_paths = [df_dir / n for n in names if (df_dir / n).is_file()]
-    req = launched = term = ret = acc = rl = unconf = 0
+        if df_dir.is_dir():
+            candidates = sorted(
+                df_dir.glob("*.fleet-progress.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:10]
+        else:
+            candidates = []
+        fleet_paths = candidates
+    else:
+        fleet_paths = [Path(p) for p in fleet_paths]
+
+    manifest_pairs: list[tuple[str, str]] = []
+    receipt_tuples: list[tuple[str, ...]] = []
+    d_req = d_launched = d_collected = d_term = d_acc = 0
+    s_att = s_collected = s_conc = s_acc = s_hold = 0
+    rl = unconf = miss_dispatch = miss_accept = 0
+    failover_ms = sol_worker_ms = sol_verify_ms = rework_receipts = miss_rework = 0
+    seen_rework_dirs: set[str] = set()
+
     for p in fleet_paths:
+        if not p.is_file():
+            continue
+        m_sha = _file_sha256(p)
+        manifest_pairs.append((p.name, m_sha))
         doc = read_json(p, {})
-        for w in (doc.get("workers") or []):
-            if not isinstance(w, dict):
-                continue
-            req += 1
-            st = str(w.get("state") or w.get("status") or "").upper()
-            if st != "PENDING":
-                launched += 1
-            if st in ("DONE", "NEEDS_CONFIRM", "FAILED", "RATE_LIMITED", "BLOCKED") or w.get("terminal"):
-                term += 1
-            if w.get("status") == "DONE" or st == "DONE":
-                ret += 1
-            if w.get("accepted"):
-                acc += 1
-            elif st == "DONE" or w.get("acceptanceStatus") == "PASS":
-                unconf += 1
-            if "rate_limit" in str(w.get("reason") or "").lower() or st == "RATE_LIMITED":
+        if not isinstance(doc, dict):
+            continue
+        entries: list[tuple[str, dict, bool]] = []
+        if isinstance(doc.get("jobs"), dict):
+            for name, row in doc["jobs"].items():
+                if isinstance(row, dict):
+                    entries.append((str(name), row, False))
+        elif isinstance(doc.get("workers"), list):
+            for idx, row in enumerate(doc["workers"]):
+                if isinstance(row, dict):
+                    entries.append((str(row.get("id") or row.get("name") or idx), row, True))
+
+        for name, row, is_legacy in entries:
+            job_inst_id = hashlib.sha256(f"{m_sha}:{name}".encode("utf-8")).hexdigest()[:16]
+            sol_fb = row.get("solFallback") if isinstance(row.get("solFallback"), dict) else None
+            is_sol = (str(row.get("executor") or "") == "sol62_fallback") or sol_fb is not None
+            stage = str(row.get("stage") or "").upper()
+            st = str(row.get("state") or row.get("status") or "").upper()
+            reason = str(row.get("reason") or row.get("holdReason") or "").lower()
+            if "rate_limit" in reason or st == "RATE_LIMITED":
                 rl += 1
-    return {
-        "requested": req,
-        "launched": launched,
-        "terminal": term,
-        "returned": ret,
-        "accepted": acc,
+
+            if is_sol:
+                art_dir = _resolve_artifact_path(root, (sol_fb or {}).get("artifactDir"))
+                handoff_p = (art_dir / "handoff.json") if art_dir else None
+                res_p = (art_dir / "result.json") if art_dir else None
+                ver_p = (art_dir / "verify-sol2.json") if art_dir else None
+                has_handoff = bool(handoff_p and handoff_p.is_file())
+                has_res = bool(res_p and res_p.is_file())
+                has_ver = bool(ver_p and ver_p.is_file())
+                if has_handoff or has_res:
+                    s_att += 1
+                else:
+                    miss_dispatch += 1
+                if has_handoff:
+                    receipt_tuples.append((job_inst_id, "handoff.json", _file_sha256(handoff_p)))
+                if has_res:
+                    s_collected += 1
+                    receipt_tuples.append((job_inst_id, "result.json", _file_sha256(res_p)))
+                if has_ver:
+                    receipt_tuples.append((job_inst_id, "verify-sol2.json", _file_sha256(ver_p)))
+                ver_doc = read_json(ver_p, {}) if has_ver else {}
+                res_doc = read_json(res_p, {}) if has_res else {}
+                if stage in ("PASS", "FAIL"):
+                    s_conc += 1
+                if stage == "SOL_DELIVERY_HOLD":
+                    s_hold += 1
+                sol_ok = (
+                    stage == "PASS"
+                    and isinstance(ver_doc, dict)
+                    and ver_doc.get("ok") is True
+                    and str(ver_doc.get("verdict") or "").upper() == "PASS"
+                    and ver_doc.get("independentSession") is True
+                    and bool(ver_doc.get("evidence"))
+                )
+                if sol_ok:
+                    s_acc += 1
+                elif has_res:
+                    unconf += 1
+                if stage == "PASS" and not sol_ok:
+                    miss_accept += 1
+
+                if (row.get("continuityHandoffId") or has_handoff) and art_dir is not None:
+                    dir_key = str(art_dir.resolve())
+                    if dir_key not in seen_rework_dirs:
+                        seen_rework_dirs.add(dir_key)
+                        rework_receipts += 1
+                        if isinstance(res_doc, dict) and has_res:
+                            failover_ms += int(round(1000.0 * float(res_doc.get("failoverLatencySec") or 0.0)))
+                            sol_worker_ms += int(round(1000.0 * float(res_doc.get("durationSec") or 0.0)))
+                        else:
+                            miss_rework += 1
+                        if isinstance(ver_doc, dict) and has_ver:
+                            sol_verify_ms += int(round(1000.0 * float(ver_doc.get("durationSec") or 0.0)))
+                        else:
+                            miss_rework += 1
+                continue
+
+            # Native Devin (v1 or legacy)
+            d_req += 1
+            run_id = str(row.get("run_id") or "").strip()
+            res_p = (root / "data/agent-handoff/devin-sub" / run_id / "result.json") if run_id else None
+            has_res = bool(res_p and res_p.is_file())
+            if is_legacy:
+                launched = bool(run_id or row.get("delegated"))
+            else:
+                devin_dir = str(row.get("devin_run_dir") or "").strip()
+                launched = bool(run_id and (row.get("registrationStartedAt") or devin_dir or has_res))
+            if launched:
+                d_launched += 1
+            if run_id:
+                r_sha = _file_sha256(res_p) if has_res else ""
+                receipt_tuples.append(("native", run_id, r_sha))
+            elif row.get("registrationStartedAt"):
+                miss_dispatch += 1
+            if has_res:
+                d_collected += 1
+            if st in ("DONE", "FAILED", "NEEDS_CONFIRM") or (is_legacy and row.get("terminal")):
+                d_term += 1
+            res_doc = read_json(res_p, {}) if has_res else {}
+            expected_sha = str(row.get("resultSha256") or "").lower()
+            canon_sha = hashlib.sha256(
+                json.dumps(res_doc, sort_keys=True, ensure_ascii=True).encode("utf-8")
+            ).hexdigest().lower() if has_res and isinstance(res_doc, dict) else ""
+            sha_ok = (not expected_sha) or (has_res and expected_sha in (_file_sha256(res_p).lower(), canon_sha))
+            native_ok = (
+                (stage == "PASS" and has_res and sha_ok and _native_acceptance_valid(res_doc))
+                if not is_legacy
+                else bool(row.get("accepted"))
+            )
+            if native_ok:
+                d_acc += 1
+            elif has_res or st == "DONE":
+                unconf += 1
+            if stage == "PASS" and not native_ok:
+                miss_accept += 1
+
+    receipt_tuples.sort()
+    cohort_hash = (
+        hashlib.sha256(json.dumps(receipt_tuples, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+        if receipt_tuples
+        else ""
+    )
+    manifest_pairs.sort()
+    manifest_hash = (
+        hashlib.sha256(json.dumps(manifest_pairs, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+        if manifest_pairs
+        else ""
+    )
+    total_launched = d_launched + s_att
+    total_acc = d_acc + s_acc
+    fleet_doc = {
+        "requested": d_req + s_att,
+        "launched": total_launched,
+        "terminal": d_term + s_conc,
+        "returned": d_collected + s_collected,
+        "accepted": total_acc,
         "rateLimited": rl,
         "unconfirmed": unconf,
-        "fleets": len(fleet_paths),
+        "fleets": len(manifest_pairs),
+        "devinRequested": d_req,
+        "devinLaunched": d_launched,
+        "devinCollected": d_collected,
+        "devinTerminal": d_term,
+        "devinAccepted": d_acc,
+        "solAttempts": s_att,
+        "solCollected": s_collected,
+        "solConclusive": s_conc,
+        "solAccepted": s_acc,
+        "solDeliveryHold": s_hold,
+        "acceptedRateLaunched": _rate(total_acc, total_launched),
+        "devinAcceptedRateLaunched": _rate(d_acc, d_launched),
+        "devinAcceptedRateTerminal": _rate(d_acc, d_term),
+        "solAcceptedRateAttempts": _rate(s_acc, s_att),
+        "solAcceptedRateConclusive": _rate(s_acc, s_conc),
+        "missingDispatchReceipts": miss_dispatch,
+        "missingAcceptanceReceipts": miss_accept,
+        "receiptItemCount": len(receipt_tuples),
+        "receiptCohortHash": cohort_hash or "no_receipts",
+        "fleetManifestHash": manifest_hash or "no_manifests",
+        "receiptStatus": "ok" if receipt_tuples else "no_receipts",
     }
+    rework_doc = {
+        "failoverMs": failover_ms,
+        "solWorkerMs": sol_worker_ms,
+        "solVerifyMs": sol_verify_ms,
+        "reworkMs": failover_ms + sol_worker_ms + sol_verify_ms,
+        "reworkReceipts": rework_receipts,
+        "missingReworkReceipts": miss_rework,
+    }
+    return fleet_doc, rework_doc
+
+
+def _fleet_metrics(root: Path, fleet_paths: list[Path] | None = None) -> dict:
+    fleet_doc, _ = _collect_fleet_and_rework(root, fleet_paths=fleet_paths)
+    return fleet_doc
 
 
 def collect_seven_signals(
@@ -356,20 +594,23 @@ def collect_seven_signals(
     wb = audit.get("waitBreakdown") or {}
     roi = audit.get("offloadRoi") or {}
 
+    fleet_doc, rework_doc = _collect_fleet_and_rework(root, fleet_paths=fleet_paths)
     base_match = {
         "matchId": match_id or f"live-{utc().strftime('%Y%m%d%H%M')}",
         "host": host,
         "taskClass": "orch",
-        "workloadHash": workload_hash or _sha16({"cmd": totals.get("commands", 0), "tok": totals.get("sessionTokens", 0)}),
+        "workloadHash": workload_hash or _sha16({"cmd": totals.get("commands", 0), "tok": totals.get("sessionTokens", 0), "manifests": fleet_doc.get("fleetManifestHash")}),
         "policyHash": "swe21-max-free",
         "resourceState": "ready",
-        "expectedReceiptsHash": "live-local",
+        "expectedReceiptsHash": fleet_doc["receiptCohortHash"],
     }
 
     stop_rows = _read_jsonl_tail(out / "stop-receipts.jsonl", limit=64)
     stop_ok = any(r.get("corruptArtifacts", 1) == 0 and not r.get("partial") for r in stop_rows)
     coord = read_json(root / "var/central-coord/state.json", {})
-    claims = len(coord.get("claims") or []) if isinstance(coord, dict) else 0
+    raw_claims = coord.get("claims") or [] if isinstance(coord, dict) else []
+    claims = len(raw_claims)
+    dup_work = _handoff_overlap_duplicates(raw_claims)
     vqueue = len(coord.get("verifyQueue") or []) if isinstance(coord, dict) else 0
     toggles_path = out / "toggles.json"
     tog_bytes = toggles_path.stat().st_size if toggles_path.is_file() else 0
@@ -402,7 +643,7 @@ def collect_seven_signals(
             "receiptBacked": bool(stop_ok),
             "commandSuccessRate": float(roi.get("commandSuccessRate") or 0.0),
         }),
-        ("devin_lifecycle", _fleet_metrics(root, fleet_paths=fleet_paths)),
+        ("devin_lifecycle", fleet_doc),
         ("tool_skill_roi", {
             "measuredTokens": int(totals.get("sessionTokens") or 0),
             "commands": int(totals.get("commands") or 0),
@@ -429,8 +670,13 @@ def collect_seven_signals(
         ("handoff_synergy", {
             "activeClaims": claims,
             "verifyQueue": vqueue,
-            "duplicateWork": 0 if claims == 0 else claims,
-            "reworkMs": 0,
+            "duplicateWork": dup_work,
+            "reworkMs": rework_doc["reworkMs"],
+            "failoverMs": rework_doc["failoverMs"],
+            "solWorkerMs": rework_doc["solWorkerMs"],
+            "solVerifyMs": rework_doc["solVerifyMs"],
+            "reworkReceipts": rework_doc["reworkReceipts"],
+            "missingReworkReceipts": rework_doc["missingReworkReceipts"],
             "delegationRatio": float(roi.get("delegationRatioObserved") or 0.0),
         }),
         ("patch_effect", {

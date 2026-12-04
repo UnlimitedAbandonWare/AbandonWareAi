@@ -153,6 +153,8 @@ import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.SearchDecisionService;
+import com.example.lms.agent.roster.ProductAgent;
+import com.example.lms.agent.roster.ProductAgentRegistry;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.util.HashUtil;
 import com.example.lms.telemetry.MlaBreadcrumb;
@@ -640,6 +642,8 @@ public class ChatWorkflow {
     private ChatUsageLedger chatUsageLedger;
     @Autowired(required = false)
     private ChatPreferenceService chatPreferenceService;
+    @Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<ProductAgentRegistry> productAgentRegistries;
     @Autowired(required = false)
     private LocalLlmSmokeHistoryDiagnosticsService localLlmSmokeHistoryDiagnosticsService;
     @Autowired(required = false)
@@ -1549,6 +1553,7 @@ public class ChatWorkflow {
         } catch (Exception ignore) {
             ChatWorkflowTraceSuppressions.traceSuppressed("traceStore.clear", ignore);
         }
+        recordInternalVerification(false, "SKIPPED", null, false);
         if (requestTimelineIdBeforeTraceClear != null) {
             TraceStore.putInternal(
                     ModelRuntimeHealthTracker.REQUEST_TIMELINE_TRACE_KEY,
@@ -5750,6 +5755,11 @@ public class ChatWorkflow {
             citableEvidence = citableEvidence.stream().filter(item -> "WEB".equals(item.kind())
                     && boundAnswer.contains("[" + item.marker() + "](" + item.source() + ")")).toList();
         }
+        DynamicRagRoute verificationRoute = dynamicRoute != DynamicRagRoute.DIRECT_ANSWER
+                && DynamicRagRoute.HYBRID_AGENTIC_RAG.name().equals(TraceStore.get("rag.dynamic.route"))
+                ? DynamicRagRoute.HYBRID_AGENTIC_RAG : dynamicRoute;
+        verifyInternalDraft(productAgentRegistries, useWeb && !dynamicDirectAnswer, req.getSearchMode(),
+                verificationRoute, req.getSystemPrompt(), userQuery, out, verifierWebSources);
         FinalVerificationReleaseDecision releaseDecision = attachmentLookupProven
                 ? new FinalVerificationReleaseDecision(attachmentPartial
                                 ? attachmentLookup + "\n\n외부 출처가 필요한 부분은 확인하지 못했습니다." : attachmentLookup,
@@ -11675,23 +11685,96 @@ public class ChatWorkflow {
                 && RagEvidenceAttributionService.isGraphEvidence(doc.textSegment().metadata().toMap());
     }
 
+    static void verifyInternalDraft(org.springframework.beans.factory.ObjectProvider<ProductAgentRegistry> registries,
+            boolean shouldSearch, com.example.lms.gptsearch.dto.SearchMode mode, DynamicRagRoute route, String systemPrompt,
+            String question, String draft, Map<String, ClaimVerifierService.WebPassage> passages) {
+        if (!shouldSearch || mode == com.example.lms.gptsearch.dto.SearchMode.OFF || route == null || !route.requiresIndependentVerify()
+                || !StringUtils.hasText(draft)) {
+            recordInternalVerification(false, "SKIPPED", null, false);
+            return;
+        }
+        ProductAgent agent;
+        try {
+            var registry = registries == null ? null : registries.getIfAvailable();
+            if (registry != null && registry.isPromptAgentInvocation(systemPrompt)) {
+                recordInternalVerification(false, "SKIPPED", "prompt_agent_reentry", false);
+                return;
+            }
+            agent = registry != null && registry.isInternalChatEligible("nova-core")
+                    ? registry.find("nova-core").orElse(null) : null;
+        } catch (RuntimeException unavailable) {
+            agent = null;
+        }
+        if (agent == null) {
+            recordInternalVerification(false, "SKIPPED", "agent_ineligible", false);
+            return;
+        }
+        var evidence = passages.entrySet().stream().limit(12)
+                .map(entry -> new ProductAgent.EvidenceInput(entry.getKey(), null,
+                        entry.getValue().url(), entry.getValue().excerpt())).toList();
+        var request = new ProductAgent.InternalAgentRequest(question, draft, evidence, route.agentRoles(), true);
+        String verdict = "FAILED";
+        String reason = "verification_failed";
+        try {
+            var result = agent.runInternal(request);
+            if (result != null && result.ok()) {
+                verdict = "OK".equals(result.status()) && "PASS".equals(result.trace().get("verifyVerdict"))
+                        ? "PASS" : "PARTIAL";
+                reason = "PARTIAL".equals(verdict) ? "limited_evidence" : null;
+            } else if (result != null) {
+                reason = internalVerificationFailure(route, result.reasonCode());
+            }
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            recordInternalVerification(true, verdict, reason, false);
+            throw cancelled;
+        } catch (RuntimeException failure) {
+            var classified = com.example.lms.llm.LlmErrorClassifier.classify(failure);
+            Integer httpStatus = failure instanceof org.springframework.web.client.HttpStatusCodeException http
+                    ? Integer.valueOf(http.getStatusCode().value()) : classified.statusCode();
+            reason = internalVerificationFailure(route, Objects.toString(httpStatus, classified.code()));
+        }
+        recordInternalVerification(true, verdict, reason, isAuthOrQuota(reason));
+    }
+
+    private static String internalVerificationFailure(DynamicRagRoute route, String reason) {
+        for (int code : route.cooldownNonRetryable()) {
+            if (Set.of("http_" + code, "provider_http_" + code, Integer.toString(code))
+                    .contains(Objects.toString(reason, ""))) return "http_" + code;
+        }
+        return "verification_failed";
+    }
+
+    private static void recordInternalVerification(boolean executed, String verdict, String reason, boolean cooldown) {
+        TraceStore.put("rag.dynamic.agentCalls", executed ? 1 : 0);
+        TraceStore.put("chat.agentOrch.executedAgents", executed ? "nova-core" : "");
+        TraceStore.put("chat.agentOrch.stage", executed ? "defense_verify" : "skipped");
+        TraceStore.put("chat.agentOrch.verifyVerdict", verdict);
+        TraceStore.put("chat.agentOrch.synergyApplied", executed && !"FAILED".equals(verdict));
+        TraceStore.put("chat.agentOrch.roleSwapReason", reason);
+        TraceStore.put("chat.agentOrch.cooldownNonRetryable", cooldown ? true : null);
+    }
+
     private static SubsystemState agentOrchestrationState(FinalVerificationReleaseDecision release,
             boolean delivered, boolean fallback) {
         var tools = subsystemReceipts("tool.invoke.receipts");
-        boolean limited = isAuthOrQuota(release.reasonCode()) || tools.stream()
+        boolean limited = Boolean.TRUE.equals(TraceStore.get("chat.agentOrch.cooldownNonRetryable"))
+                || isAuthOrQuota(release.reasonCode()) || tools.stream()
                 .anyMatch(row -> isAuthOrQuota(row.get("reason")) || isAuthOrQuota(row.get("httpStatus"))
                         || isAuthOrQuota(row.get("status")));
-        boolean failed = tools.stream().anyMatch(row -> Set.of("FAIL", "ERROR", "EXECUTION_FAILED")
+        Object verdict = TraceStore.get("chat.agentOrch.verifyVerdict");
+        boolean failed = "FAILED".equals(verdict)
+                || tools.stream().anyMatch(row -> Set.of("FAIL", "ERROR", "EXECUTION_FAILED")
                 .contains(Objects.toString(row.get("status"), "")));
         if (limited) return SubsystemState.AUTH_OR_QUOTA_LIMITED;
         if (!delivered) return SubsystemState.EXECUTION_FAILED;
         if (failed) return fallback ? SubsystemState.PARTIAL_WITH_RESIDUAL_FAILURE : SubsystemState.EXECUTION_FAILED;
         if (fallback) return SubsystemState.RECOVERED_BY_FALLBACK;
-        if ("APPROVE".equals(release.releaseStatus()) || "UNVERIFIED".equals(release.releaseStatus())
-                || !tools.isEmpty() || StringUtils.hasText(Objects.toString(TraceStore.get("orch.mode"), ""))) {
+        boolean agentExecuted = TraceStore.get("rag.dynamic.agentCalls") instanceof Number count && count.longValue() > 0;
+        if ("APPROVE".equals(release.releaseStatus()) || !tools.isEmpty() || (agentExecuted && "PASS".equals(verdict))) {
             return SubsystemState.VERIFIED_OK;
         }
-        return SubsystemState.SKIPPED_BY_POLICY;
+        return agentExecuted || StringUtils.hasText(Objects.toString(TraceStore.get("orch.mode"), ""))
+                ? SubsystemState.EXECUTED_NO_EVIDENCE : SubsystemState.SKIPPED_BY_POLICY;
     }
 
     private static String contributingLanes(List<RagEvidenceMetadata> evidence, List<Content> webDocs, boolean freshWeb,

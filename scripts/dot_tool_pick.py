@@ -64,6 +64,7 @@ DEFAULT_ROOT = SCRIPTS.parent
 # [WHY 2026-11-11] uaw-dynamic-skill-bridge: 정적 키워드 점수와 볼츠만 동적
 # 점수의 결합 비율 (p * 후보수 * 계수 → 균등 분포 시 계수만큼 가산).
 UAW_BLEND = 0.5
+MAX_SKILL_LOADOUT = 3
 
 CHAN = r"C:\Users\nninn\grokbot-tools\channel\chan.py"
 DISPATCH = r"C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1"
@@ -3204,6 +3205,100 @@ def _frontmatter_ok(path: Path) -> bool:
     return found["name"] and found["description"]
 
 
+def _skill_info(root: Path, name: str) -> dict:
+    md = _skill_md(root, name)
+    try:
+        exists = md.is_file()
+    except OSError:
+        exists = False
+    return {"name": name,
+            "path": str(md.relative_to(root)).replace("\\", "/"),
+            "exists": exists,
+            "frontmatterOk": exists and _frontmatter_ok(md)}
+
+
+def _dedupe_skill_names(values) -> list:
+    out, seen = [], set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        name = value.strip()
+        key = name.casefold()
+        if name and key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
+def _router_fallback_loadout(router_fallback: dict,
+                             max_skills: int = MAX_SKILL_LOADOUT) -> dict:
+    empty = {"skills": [], "droppedSkills": [], "requiredOverflow": [],
+             "maxSkills": max_skills, "status": "unresolved"}
+    if not isinstance(router_fallback, dict) or router_fallback.get("status") != "resolved":
+        return empty
+    guards = router_fallback.get("guards") or []
+    if isinstance(guards, str):
+        guard_values = [guards]
+    elif isinstance(guards, (list, tuple)):
+        guard_values = list(guards)
+    else:
+        guard_values = []
+    required = _dedupe_skill_names([router_fallback.get("primary"), *guard_values])
+    required_overflow = required[max_skills:]
+    skills = required[:max_skills]
+    dropped = []
+    seen = {name.casefold() for name in required}
+    for name in _dedupe_skill_names([router_fallback.get("optional")]):
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(skills) < max_skills:
+            skills.append(name)
+        else:
+            dropped.append(name)
+    return {"skills": skills, "droppedSkills": dropped,
+            "requiredOverflow": required_overflow, "maxSkills": max_skills,
+            "status": "unsatisfiable-required-over-max" if required_overflow else "ok"}
+
+
+def _router_fallback_route(root: Path, router_fallback: dict) -> dict:
+    route = {"intent": None, "skill": None, "public": {},
+             "missingPaths": [], "verifiedExisting": True}
+    if not isinstance(router_fallback, dict) or router_fallback.get("status") != "resolved":
+        return route
+    intent = router_fallback.get("intent")
+    if isinstance(intent, str) and intent.strip():
+        route["intent"] = intent.strip()
+    primary = router_fallback.get("primary")
+    primary_name = primary.strip() if isinstance(primary, str) and primary.strip() else None
+    if primary_name:
+        route["skill"] = _skill_info(root, primary_name)
+    loadout = _router_fallback_loadout(router_fallback)
+    if not (loadout["skills"] or loadout["droppedSkills"] or loadout["requiredOverflow"]):
+        return route
+    for name in loadout["skills"]:
+        if primary_name and name.casefold() == primary_name.casefold():
+            info = route["skill"]
+        else:
+            info = _skill_info(root, name)
+        if not info["exists"]:
+            route["missingPaths"].append(info["path"])
+            route["verifiedExisting"] = False
+        if not info["frontmatterOk"]:
+            route["verifiedExisting"] = False
+    summary = {"source": "routerFallback", "maxSkills": loadout["maxSkills"],
+               "skillCount": len(loadout["skills"]),
+               "droppedSkills": list(loadout["droppedSkills"]),
+               "status": loadout["status"]}
+    if loadout["requiredOverflow"]:
+        summary["requiredOverflow"] = list(loadout["requiredOverflow"])
+    route["public"] = {"skillLoadout": list(loadout["skills"]),
+                       "loadoutDropped": list(loadout["droppedSkills"]),
+                       "loadoutSummary": summary}
+    return route
+
+
 # [WHY 2026-10-25] The 2-tool selector prioritizes active scope claims:
 # recommendations are backed by real file probes, so verifiedExisting reports
 # measured availability instead of being assumed True on a no-match ask.
@@ -3358,7 +3453,7 @@ def _vibe_router_fallback(root: Path, ask: str, router_cmd: str, reason: str) ->
         if isinstance(resolved, dict):
             meta["status"] = "error" if resolved.get("status") == "error" else "resolved"
             meta["via"] = resolved.get("via") or ("error" if resolved.get("status") == "error" else "match")
-            for key in ("intent", "primary", "optional", "score", "access", "readOnly", "notes", "reason", "positiveTieBreak"):
+            for key in ("intent", "primary", "optional", "guards", "score", "access", "readOnly", "notes", "reason", "positiveTieBreak"):
                 if key in resolved and resolved.get(key) is not None:
                     meta[key] = resolved.get(key)
             if resolved.get("status") == "error":
@@ -3403,30 +3498,33 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
                 uaw_dyn = _uaw_field(root, [tool_id],
                                      cached_only=uaw_cached_only)
                 safe_ask = " ".join(ask.split()).replace('"', "'")[:60]
+                router_fallback = {
+                    **_vibe_router_fallback(root, ask, _resolve_ask_cmd(ROUTER_FALLBACK, ask), "static-no-match-atf-hit"),
+                    "agentToolFind": {"status": "hit", "toolId": tool_id},
+                }
+                router_route = _router_fallback_route(root, router_fallback)
                 return {
                     "schemaVersion": SCHEMA,
                     "ask": ask[:200],
-                    "intent": tool_id,
+                    "intent": router_route["intent"] or tool_id,
                     "triggerId": f"atf-{tool_id}",
                     "priority": "tier2-high-freq",
                     "frequencyRank": 15,
-                    "skill": None,
+                    "skill": router_route["skill"],
                     "primaryCommand": cmd,
                     "routeMode": _route_mode(cmd),
                     "fallbacks": [
                         f"python -B scripts/agent_tool_find.py \"{safe_ask}\"",
                         _resolve_ask_cmd(ROUTER_FALLBACK, ask),
                     ],
-                    "verifiedExisting": True,
+                    "verifiedExisting": router_route["verifiedExisting"],
                     "executionStatus": "NOT_RUN",
-                    "missingPaths": [],
+                    "missingPaths": list(dict.fromkeys(router_route["missingPaths"])),
                     "syntaxHint": found.get("syntaxHint") or cmd,
                     "bridge": "agent_tool_find",
                     "matchStatus": "static-no-match-atf-hit",
-                    "routerFallback": {
-                        **_vibe_router_fallback(root, ask, _resolve_ask_cmd(ROUTER_FALLBACK, ask), "static-no-match-atf-hit"),
-                        "agentToolFind": {"status": "hit", "toolId": tool_id},
-                    },
+                    "routerFallback": router_fallback,
+                    **router_route["public"],
                     **({"uawDynamic": uaw_dyn} if uaw_dyn else {}),
                 }
         except Exception as exc:
@@ -3442,9 +3540,16 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
         router_cmd = _resolve_ask_cmd(ROUTER_FALLBACK, ask)
         router_fallback = _vibe_router_fallback(root, ask, router_cmd, "static-and-atf-no-match")
         router_fallback["agentToolFind"] = ({"status": "error", "errorType": atf_error} if atf_error else {"status": "no-verified-tool-match"})
-        return {
-            "schemaVersion": SCHEMA, "ask": ask[:200], "intent": None,
-            "skill": None, "priority": "unranked", "frequencyRank": 99,
+        router_route = _router_fallback_route(root, router_fallback)
+        missing_paths = list(dict.fromkeys([
+            *(fallback.get("missingPaths") or []),
+            *router_route["missingPaths"],
+        ]))
+        verified_existing = bool(fallback.get("verifiedExisting")) and router_route["verifiedExisting"]
+        out = {
+            "schemaVersion": SCHEMA, "ask": ask[:200],
+            "intent": router_route["intent"],
+            "skill": router_route["skill"], "priority": "unranked", "frequencyRank": 99,
             "matchStatus": "static-and-atf-no-match",
             "routerFallback": router_fallback,
             "primaryCommand": router_cmd,
@@ -3452,10 +3557,14 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
             "fallbacks": [_resolve_ask_cmd(SCAN_FALLBACK, ask),
                           "python -B scripts/dot_tool_pick.py --table"],
             **fallback,
+            **router_route["public"],
             **({"uawDynamic": uaw_dyn} if uaw_dyn else {}),
             "syntaxHint": (fallback["preflight"]["nextCommand"] or
                            fallback["preflight"]["nextAction"]),
         }
+        out["verifiedExisting"] = verified_existing
+        out["missingPaths"] = missing_paths
+        return out
     # [WHY 2026-11-11] uaw-dynamic-skill-bridge: 정적 점수에 볼츠만 동적
     # 가중치를 결합한다. 브릿지 실패 시 uaw_dyn=None 으로 정적 순위 그대로.
     # Exact Spring-cycle actions outrank generic build/port routes and preserve their safety flags.
@@ -3481,17 +3590,10 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
     skill_info = None
     skill_ok = True
     if skill_name:
-        md = _skill_md(root, skill_name)
         # [WHY 2026-11-10] is_file 1회 probe + OSError fail-soft — 깨진 root
         # 나 잠긴 경로에서도 pick이 죽지 않고 존재 없음으로 분류한다.
-        try:
-            exists = md.is_file()
-        except OSError:
-            exists = False
-        skill_ok = exists and _frontmatter_ok(md)
-        skill_info = {"name": skill_name,
-                      "path": str(md.relative_to(root)).replace("\\", "/"),
-                      "exists": exists, "frontmatterOk": skill_ok}
+        skill_info = _skill_info(root, skill_name)
+        skill_ok = skill_info["frontmatterOk"]
     missing = []
     # Optional integrations are reported by pick when absent during rollout.
     for p in [*(entry.get("check") or []), *entry.get("optionalCheck", [])]:

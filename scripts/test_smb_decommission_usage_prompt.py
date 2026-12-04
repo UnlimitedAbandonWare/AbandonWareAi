@@ -199,7 +199,9 @@ class SmbUsagePromptContractTest(unittest.TestCase):
 
     def test_retired_prompt_fixture_keeps_its_original_contract_and_provenance(self):
         self.assertFalse(LIVE_PROMPT.exists())
-        self.assertEqual(ARCHIVE_SHA256, hashlib.sha256(ARCHIVE.read_bytes()).hexdigest())
+        # Compare the Git blob while accounting for the checkout's newline conversion.
+        canonical = ARCHIVE.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(ARCHIVE_SHA256, hashlib.sha256(canonical).hexdigest())
         self.assertEqual([], audit_prompt(self.text))
 
     def test_audit_detects_stale_snapshot_counts(self):

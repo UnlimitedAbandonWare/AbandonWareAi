@@ -86,16 +86,24 @@ export class CodexOAuthProvider {
     return new Promise<LlmResult>((resolve) => {
       const child = (this.deps.spawnFn || spawn)(this.cfg.cfg.codex.bin, args, { shell: process.platform === 'win32', windowsHide: true, env: { ...process.env, RB_NESTED: '1' } });
       let stderr = '';
-      const timer = setTimeout(() => { child.kill(); }, execTime);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill(); } catch { /* close still owns result collection */ }
+      }, execTime);
       child.stderr.on('data', (d) => { stderr += d.toString(); if (stderr.length > 20000) stderr = stderr.slice(-20000); });
       child.stdout.on('data', () => undefined);
       child.on('close', (code) => {
         clearTimeout(timer);
         let content = '';
-        try { content = fs.readFileSync(outFile, 'utf8'); fs.unlinkSync(outFile); } catch { /* no output */ }
+        try {
+          if (!timedOut) content = fs.readFileSync(outFile, 'utf8');
+          fs.unlinkSync(outFile);
+        } catch { /* no output */ }
         // Do not retry on 401/403/429/usage-limit (user rule). Classify from codex's error lines only —
         // token-usage lines and prompt echoes mentioning e.g. "fix the 429 error" must not trigger this.
         if (this.isAuthOrRateLimit(stderr)) { resolve(this.fail(model, t0, 'codex_auth_or_rate_limit_no_retry')); return; }
+        if (timedOut) { resolve(this.fail(model, t0, 'codex_exec_timeout')); return; }
         if (code !== 0 && !content) { resolve(this.fail(model, t0, `codex_exit_${code}`)); return; }
         const usage = this.parseUsage(stderr, input, content);
         resolve({ provider: 'codex-oauth', model: `${model}@${effort}`, content, latencyMs: Date.now() - t0, ok: true, usage });

@@ -15,9 +15,9 @@
 <header class="settings-header"><a class="brand" href="/chat">AbandonWare <b>AI</b></a><a href="/chat">대화로 돌아가기 ↗</a></header>
 <main class="settings-layout">
   <div class="settings-intro"><p class="eyebrow">WORKSPACE PREFERENCES</p><h1>설정</h1><p>새 대화에서 사용할 AI와 참고자료를 선택하세요.</p></div>
-  <nav class="settings-tabs" aria-label="설정 영역"><a th:if="${adminCodexAuth}" href="#chatgpt-connection">ChatGPT 연결 관리</a><a href="#browser-settings">새 대화 기본값</a><a href="#developer-tools">개발자 도구</a></nav>
+  <nav class="settings-tabs" aria-label="설정 영역"><a data-admin-codex-auth href="#chatgpt-connection">ChatGPT 연결 관리</a><a href="#browser-settings">새 대화 기본값</a><a href="#developer-tools">개발자 도구</a></nav>
   <section class="settings-card" id="chatgpt-connection" aria-labelledby="connection-heading"
-      th:if="${adminCodexAuth}"
+      data-admin-codex-auth
       data-connection-status-url="/api/chatgpt-oauth/recovery"
       data-connection-start-url="/api/chatgpt-oauth/recovery/start"
       data-connection-operations-url="/api/chatgpt-oauth/recovery/operations">

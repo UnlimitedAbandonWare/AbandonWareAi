@@ -48,7 +48,12 @@ final class NovaFocusState {
                 @com.fasterxml.jackson.annotation.JsonIgnore NovaFocusAnswer.ModelOutcome modelOutcome,Gesture gesture,Luna luna,String requestId,
                 @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String failedQuestionText,
                 @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Boolean failedQuestionRetryable,
-                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Boolean cameraMode) {
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Boolean cameraMode,
+                @com.fasterxml.jackson.annotation.JsonIgnore LensHeadline lensHeadline) {
+        private record LensHeadline(String text) {}
+        View(String server,String activation,String turn,long version,long answerVersion,boolean active,String phase,String draft,String question,String answer,String target,String ticket,long idle,String reason,NovaFocusSettings.Presentation presentation,boolean truncated,boolean more,int length,com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer grounding,boolean complete,NovaFocusAnswer.ModelOutcome outcome,Gesture gesture,Luna luna,String requestId,String failedQuestionText,Boolean failedQuestionRetryable,Boolean cameraMode){
+            this(server,activation,turn,version,answerVersion,active,phase,draft,question,answer,target,ticket,idle,reason,presentation,truncated,more,length,grounding,complete,outcome,gesture,luna,requestId,failedQuestionText,failedQuestionRetryable,cameraMode,null);
+        }
         View(String server,String activation,String turn,long version,long answerVersion,boolean active,String phase,String draft,String question,String answer,String target,String ticket,long idle,String reason,NovaFocusSettings.Presentation presentation,boolean truncated,boolean more,int length,com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer grounding,boolean complete,NovaFocusAnswer.ModelOutcome outcome,Gesture gesture,Luna luna,String requestId,String failedQuestionText,Boolean failedQuestionRetryable){
             this(server,activation,turn,version,answerVersion,active,phase,draft,question,answer,target,ticket,idle,reason,presentation,truncated,more,length,grounding,complete,outcome,gesture,luna,requestId,failedQuestionText,failedQuestionRetryable,null);
         }
@@ -83,9 +88,11 @@ final class NovaFocusState {
             this(server,activation,turn,version,answerVersion,active,phase,draft,question,answer,target,ticket,idle,reason,presentation,truncated,more,8000,null,true,null,null,null);
         }
         @Override public String toString(){return "NovaFocusView[redacted]";}
-        // [WHY 2026-10-25] JSON "answerText"는 항상 displayText를 통과 — 직렬화 경로에서도 raw 텍스트가 새지 않도록 공개 경계를 강제한다.
+        // An internal lens value already passed displayText before the grapheme-safe cut.
         @com.fasterxml.jackson.annotation.JsonProperty("answerText")
-        public String publicAnswerText(){return NovaFocusAnswerService.displayText(answerText,answerComplete);}
+        public String publicAnswerText(){
+            return lensHeadline == null ? NovaFocusAnswerService.displayText(answerText,answerComplete) : lensHeadline.text();
+        }
         @com.fasterxml.jackson.annotation.JsonProperty("answerPrefixStable")
         public boolean answerPrefixStable(){return !answerComplete;}
         // [WHY 2026-10-25] 모든 공개 target에 displayText 프로젝션 적용 — clipped는 실제 answerTruncated만 반영하고 modelOutcome·grounding은 lens/wire 모두에서 null로 둔다.
@@ -93,8 +100,9 @@ final class NovaFocusState {
             String visible=NovaFocusAnswerService.displayText(answerText,answerComplete);
             boolean lens="lens".equals(surface);
             String headline=lens?NovaFocusAnswerService.lensHeadline(visible,answerComplete):visible;
+            var projection=lens?new LensHeadline(headline):null;
             boolean lensClipped=lens&&visible!=null&&visible.codePointCount(0,visible.length())>NovaFocusAnswerService.LENS_HEADLINE_LIMIT;
-            return new View(serverInstanceId,activationId,turnId,stateVersion,answerVersion,active,phase,draftText,questionText,headline,renderTarget,renderTarget.equals(surface)?renderReceiptTicket:null,idleRemainingMs,reason,presentation,answerTruncated||lensClipped,hasMoreOnFold||lensClipped,answerLengthChars,null,answerComplete,null,gesture,luna,requestId,failedQuestionText,failedQuestionRetryable,cameraMode);}
+            return new View(serverInstanceId,activationId,turnId,stateVersion,answerVersion,active,phase,draftText,questionText,headline,renderTarget,renderTarget.equals(surface)?renderReceiptTicket:null,idleRemainingMs,reason,presentation,answerTruncated||lensClipped,hasMoreOnFold||lensClipped,answerLengthChars,null,answerComplete,null,gesture,luna,requestId,failedQuestionText,failedQuestionRetryable,cameraMode,projection);}
     }
     /** 안경 손짓 선택 전달 단위 — pick은 TTL 안에만 노출되고 seq가 Fold의 중복 실행을 막는다. */
     record Gesture(String pick,long seq,boolean enabled){}

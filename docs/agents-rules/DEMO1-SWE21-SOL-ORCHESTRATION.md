@@ -12,6 +12,8 @@ For an explicitly prioritized, unstarted read-only P2 run, the installed bridge 
 
 For a pending run with zero attempts and no dispatch receipt, inspect current queue order and admission evidence before attributing a delay. A pool-wide warning applies to an individual run only when its receipt ties the warning to that run. Local pending expiry is recorded as `BLOCKED` with reason `stale_pending_expired`. For a confirmed stop, record the specific cause, last accepted checkpoint, and work still needed. Keep any independently assigned SOL or Devin recovery outcome linked to the original ID and preserve that ID's native result.
 
+<a id="december-2026-promotion-and-command-ownership"></a>
+
 ## Desktop command ownership and December 2026 admission
 
 Codex Desktop leads local session history analysis, rule reconciliation, agent allocation, source integration, and local and browser acceptance. Use the installed Desktop completion contract and existing managed queue under the same task and run IDs. The user can select Antigravity to lead planning in its official client. In that case, carry the existing Orchestra signal and task checkpoint into Codex for execution and integration.

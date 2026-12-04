@@ -431,7 +431,7 @@ function Invoke-RbRecovery($Receipt, [switch]$Observe, [IO.FileStream]$Lock) {
     $owner = Get-RbPortOwner $Receipt.server.port 'node'
     if ($owner.state -ne 'vacant') { Wait-RbServer $Receipt $null $deadline; return }
     if ([DateTime]::UtcNow -ge $deadline) { $Receipt.status = 'START_TIMED_OUT'; return }
-    $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop).Path
+    $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Path
     $child = Start-RbChild 'node' $node ('"' + $rbEntry + '"') $Lock
     $Receipt.actions += 'start-node'
     Wait-RbServer $Receipt $child $deadline

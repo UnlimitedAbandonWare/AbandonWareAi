@@ -30,9 +30,10 @@ UUID_DIR_NAME = re.compile(UUID_NAME, re.I)
 USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 TOOL_NAMES = (
     "ask_question", "browser_subagent", "edit_file", "find_by_name", "grep_search",
-    "list_dir", "list_plugin_accounts", "manage_task", "read_file", "read_url_content",
-    "replace_file_content", "run_command", "schedule", "search_web", "update_focus", "view_file", "write_file",
-    "write_to_file",
+    "invoke_subagent", "list_dir", "list_plugin_accounts", "manage_subagents", "manage_task",
+    "read_file", "read_url_content", "replace_file_content", "run_command", "run_workflow",
+    "schedule", "search_web", "send_message", "update_focus", "update_steps", "view_file",
+    "write_file", "write_to_file",
 )
 COMMAND_FAMILIES = ("agy", "codex", "devin", "get-childitem", "git", "gradle", "gradlew", "node",
                     "powershell", "pwsh", "pytest", "python", "rg")
@@ -273,6 +274,13 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
                 usage[field]["sum"] += value
     count_tool_step(step, counts, pending)
     declared = count_tools(step.get("tool_calls"), counts, seen)
+    if step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL":
+        tb = counts["turn_batching"]
+        tb["planner_turns"] += 1
+        if len(declared) >= 2:
+            tb["multi_tool_turns"] += 1
+        if len(declared) > tb["max_calls_in_turn"]:
+            tb["max_calls_in_turn"] = len(declared)
     index = step.get("step_index")
     if step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL" and type(index) is int:
         pending.extend(enumerate(declared, index + 1))
@@ -324,6 +332,7 @@ def empty_counts() -> dict:
     counts["records_with_error_status"] = 0
     counts["planner_usage"] = {"records": 0, **{field: {"sum": 0, "records": 0}
                                                for field in USAGE_FIELDS}}
+    counts["turn_batching"] = {"planner_turns": 0, "multi_tool_turns": 0, "max_calls_in_turn": 0}
     counts["request_categories"] = dict.fromkeys((*CATEGORIES, "other"), 0)
     return counts
 

@@ -95,6 +95,7 @@ def _fresh_accumulator():
     """friction.scan_file/classify_record 가 요구하는 집계 버킷(main() 과 동일 키)."""
     return {
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "desktopProjection": friction._desktop_projection_counts(),
         "bytes_scanned": 0, "compactions": 0, "wait_calls": 0, "js_calls": 0,
         "poll_calls": 0, "doc_read_calls": 0, "task_started": 0, "task_complete": 0,
         "mcp_calls_by_family": Counter(),
@@ -585,6 +586,23 @@ class _ExperienceReuse:
                 "estTokensSaved": doc_tokens + failure_tokens}
 
 
+def _collect_script_ref(refs_counter, rec, session):
+    payload = rec.get("payload") if isinstance(rec, dict) else None
+    if rec.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "item_completed":
+        return
+    item = payload.get("item")
+    if not isinstance(item, dict) or item.get("type") != "CommandExecution":
+        return
+    cmd_list = item.get("command") or []
+    if not isinstance(cmd_list, list):
+        cmd_list = [cmd_list] if isinstance(cmd_list, str) else []
+    refs = friction._script_refs_in_text(friction._command_names_text(cmd_list))
+    if refs:
+        cwd = item.get("cwd") or payload.get("cwd") or session.get("_cwd")
+        cwd = cwd if isinstance(cwd, str) else None
+        refs_counter.update((name, path, cwd) for name, path in set(refs))
+
+
 class _SinglePassCollector:
     """rollout JSONL 을 파일당 1회 스트리밍으로 읽어 네 소비자
     (friction/tool_wait/read_stats/uaw)의 원시 집계를 동시에 모은다.
@@ -626,6 +644,7 @@ class _SinglePassCollector:
         self.entries = []
         self.by_key = {}
         self.audit_entries = []
+        self.script_refs = Counter()
         self.lines_scanned = 0
         self.coverage = {"tail_kib": tail_kib, "clipped_files": 0, "observed_files": 0}
 
@@ -708,6 +727,7 @@ class _SinglePassCollector:
         roles = e["roles"]
         if "friction" in roles:
             e["session"] = _friction_session(e["audit"].name)
+            e["projection"] = friction._desktop_projection_counts()
             self.reuse.start_session()
         if "uaw" in roles and self.uaw_alive:
             e["uaw_m"] = {"mentions": Counter(), "friction": 0, "refused": 0,
@@ -727,6 +747,8 @@ class _SinglePassCollector:
             if "uaw" in roles and self.uaw_alive and e["uaw_m"] is not None:
                 e["uaw_m"]["error"] = True
             return
+        if "friction" in roles:
+            self.out["opened_files"] = self.out.get("opened_files", 0) + 1
         try:
             with fh:
                 end, clipped = _tail_window(fh, self.coverage["tail_kib"])
@@ -750,6 +772,7 @@ class _SinglePassCollector:
             return
         if "friction" in roles:
             friction._close_repeat_run(e["session"], self.out)
+            friction.merge_counts(self.out["desktopProjection"], e["projection"])
         if ("read_stats" in roles and not self.rs_dead
                 and e["rs_calls"] is not None):
             self._rs_finish_file(e)
@@ -789,6 +812,10 @@ class _SinglePassCollector:
             else:
                 rec = parsed
             session = e["session"]
+            if is_dict and e.get("projection") is not None:
+                friction._observe_desktop_projection(rec, e["projection"])
+            if is_dict:
+                _collect_script_ref(self.script_refs, rec, session)
             calls_before, failed_before = session["exec_calls"], session["exec_failed"]
             friction.classify_record(rec, self.out, session)
             payload = rec.get("payload")
@@ -1013,7 +1040,8 @@ class _SinglePassCollector:
             stats = None
         return {"out": self.out, "stats": stats,
                 "uaw": self._uaw_report(),
-                "wait": _tool_wait_result(self.tw), "reuse": self.reuse.result()}
+                "wait": _tool_wait_result(self.tw), "reuse": self.reuse.result(),
+                "script_refs": self.script_refs}
 
 
 def collect_single_pass(sessions_dir, days, max_files, files=None, top=10,
@@ -1077,7 +1105,9 @@ def build_report(sessions_dir, days, max_files, top, repo_root=None,
     ctx = collect_single_pass(sessions_dir, days, max_files, files, top, tail_kib)
     report["coverage"] = {**ctx["coverage"], "eligible_audit_files": matched}
     out = ctx["out"]
-    friction.missing_script_report(out, Path(repo_root or REPO_ROOT))
+    if ctx.get("script_refs"):
+        out["script_calls"]["_script_refs"] = ctx["script_refs"]
+    missing = friction.missing_script_report(out, Path(repo_root or REPO_ROOT))
     amp = friction.sol_amplification(out)
     sc = out["script_calls"]
     total_tokens = sum(s.get("tokens", 0)
@@ -1107,6 +1137,9 @@ def build_report(sessions_dir, days, max_files, top, repo_root=None,
     report["springDevCycleKpis"] = friction.spring_dev_cycle_kpis(
         spring_cycle, out.get("spring_cycle_kpi_state", {}))
     report["springDevCycleObservations"] = out.get("spring_cycle_observations", {})
+    report["desktopProjection"] = out["desktopProjection"]
+    report["pathScopes"] = sc.get("pathScopes", {})
+    report["missingScripts"] = missing
     report.update(ctx["wait"])
     report["solAmplification"] = {k: amp.get(k) for k in (
         "sessionsMeasured", "delegation_ratio", "truncated_tokens_pct",

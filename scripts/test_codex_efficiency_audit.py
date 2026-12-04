@@ -656,6 +656,22 @@ class D09RegressionTest(unittest.TestCase):
         self.assertEqual(success["duplicateTaskCompletes"], 1)
         self.assertEqual(success["unpairedTaskCompletions"], 1)
 
+    def test_report_exposes_desktop_projection_and_path_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().strftime("%Y-%m-%d")
+            _write_rollout(Path(tmp), "rollout-%sT10-00-00-proj.jsonl" % today, [
+                _exec("p1", "python -B scripts/nonexistent_demo_script.py --flag"),
+                _mcp_item("devin_sub", "devin_sub_status", status="completed"),
+            ])
+            rep = audit.build_report(Path(tmp), days=3, max_files=24, top=10, repo_root=REPO)
+        proj = rep["desktopProjection"]
+        self.assertEqual(proj["files"], 1)
+        self.assertEqual(proj["commandRecords"]["recorded"], 1)
+        self.assertEqual(proj["commandRecords"]["completed"], 1)
+        self.assertEqual(proj["mcpToolRecords"]["recorded"], 1)
+        self.assertEqual(rep["pathScopes"]["repoMissing"], 1)
+        self.assertIn("scripts/nonexistent_demo_script.py", rep["missingScripts"])
+
 
 if __name__ == "__main__":
     unittest.main()

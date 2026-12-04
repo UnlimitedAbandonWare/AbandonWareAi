@@ -746,21 +746,22 @@ public class NovaFocusAnswerService implements NovaFocusAnswer {
 
     /** Bound the sanitized model summary before it enters the lens wire payload. */
     static String lensHeadline(String text, boolean complete) {
-        if (text == null) return null;
+        if (text == null || text.isBlank()) return text;
         String headline = LENS_ADDRESS.matcher(text).replaceAll(" ").strip();
         if (headline.isBlank()) return complete ? "표시할 핵심 답변이 없습니다." : "";
         int length = headline.codePointCount(0, headline.length());
-        if (complete && length <= LENS_HEADLINE_LIMIT) return headline;
-        if (!complete && length < LENS_HEADLINE_LIMIT) return headline + "\n";
+        int prefixLimit = LENS_HEADLINE_LIMIT - 1;
+        if (length <= (complete ? LENS_HEADLINE_LIMIT : prefixLimit)) return headline;
         var clusters = DISPLAY_GRAPHEME.matcher(headline);
         int points = 0;
         int end = 0;
         while (clusters.find()) {
             points += headline.codePointCount(clusters.start(), clusters.end());
-            if (points >= LENS_HEADLINE_LIMIT) break;
+            if (points > prefixLimit) break;
             end = clusters.end();
         }
-        return headline.substring(0, end).stripTrailing() + (complete ? "\u2026" : "\n");
+        // Reserve the terminal ellipsis cell without ever emitting a provisional delimiter.
+        return headline.substring(0, end).stripTrailing() + (complete ? "\u2026" : "");
     }
 
     /** Plain lens projection; known evidence fallbacks also use this before Fold publication. */

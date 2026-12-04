@@ -455,7 +455,8 @@ public class ChatRunRegistry {
         AtomicBoolean owner = new AtomicBoolean(false);
         AtomicBoolean retryableConflict = new AtomicBoolean(false);
         Run run = runs.compute(sessionId, (id, existing) -> {
-            if (existing == null || (isTerminal(existing.status) && !existing.deletionFence)) {
+            if (existing == null || (isTerminal(existing.status) && !existing.deletionFence
+                    && !cancelledWorkerStillRunning(existing))) {
                 Run created = new Run(id, Sinks.many().replay().limit(replayCapacity), clock.getAsLong(), newAcceptedRunBudget());
                 created.workerLifecycle = new WorkerLifecycle(created);
                 if (existing != null) {
@@ -508,9 +509,19 @@ public class ChatRunRegistry {
         public boolean enter() {
             synchronized (run.gate) {
                 if (state != 0) return false;
-                state = 1;
-                workerThread = Thread.currentThread();
-                return true;
+                if (isInFlight(run.status)) {
+                    state = 1;
+                    workerThread = Thread.currentThread();
+                    return true;
+                }
+            }
+            cancelBeforeStart();
+            return false;
+        }
+
+        private boolean isRunning() {
+            synchronized (run.gate) {
+                return state == 1;
             }
         }
 
@@ -1692,6 +1703,10 @@ public class ChatRunRegistry {
         return status == Status.DONE || status == Status.CANCELLED;
     }
 
+    private static boolean cancelledWorkerStillRunning(Run run) {
+        return run.status == Status.CANCELLED && run.workerLifecycle != null && run.workerLifecycle.isRunning();
+    }
+
     private void touchProgress(Run run) {
         long nowMillis = clock.getAsLong();
         if (nowMillis > run.lastProgressMillis) {
@@ -1739,7 +1754,7 @@ public class ChatRunRegistry {
         }
         synchronized (expectedRun.gate) {
             if (!isTerminal(expectedRun.status) || expectedRun.terminalWriteInProgress
-                    || expectedRun.terminalEvictionScheduled) {
+                    || expectedRun.terminalEvictionScheduled || cancelledWorkerStillRunning(expectedRun)) {
                 return;
             }
         }

@@ -240,6 +240,21 @@
       const value = facts?.["chat.subsystem." + key];
       if (subsystemLabels.has(value)) (summary.subsystems ??= {})[key] = value;
     }
+    if (facts && Object.hasOwn(facts, "chat.agentOrch.stage")) {
+      const agent = facts["chat.agentOrch.executedAgents"] === "nova-core" ? "nova-core" : null;
+      const stage = facts["chat.agentOrch.stage"];
+      const verdict = facts["chat.agentOrch.verifyVerdict"];
+      const synergy = facts["chat.agentOrch.synergyApplied"];
+      const reason = facts["chat.agentOrch.roleSwapReason"];
+      summary.agentVerification = [
+        agent,
+        ["defense_verify", "skipped"].includes(stage) ? stage : null,
+        ["PASS", "PARTIAL", "FAILED", "SKIPPED"].includes(verdict) ? verdict : null,
+        typeof synergy === "boolean" ? "교차 검증 " + (synergy ? "예" : "아니요") : null,
+        ["agent_ineligible", "prompt_agent_reentry", "limited_evidence", "verification_failed",
+          "http_401", "http_403", "http_429"].includes(reason) ? reason : null
+      ].filter(Boolean).join(" · ");
+    }
     const control = facts?.["web.codex.control"];
     if (["auto", "live", "indexed", "off", "only"].includes(control)) summary.codexControl = control;
     const mode = facts?.["web.codex.mode"];
@@ -506,6 +521,7 @@
     if (stages.length) state.overview.textContent += " · " + stages.join(" / ");
     const codex = codexSearchLabel(summary);
     if (codex) state.overview.textContent += " · Codex 검색: " + codex;
+    if (summary.agentVerification) state.overview.textContent += " · 에이전트 검증: " + summary.agentVerification;
     const overall = summary.subsystems?.overallState;
     if (subsystemLabels.has(overall)) state.overview.textContent += " · 하위상태: " + subsystemLabels.get(overall);
     if (summary.novaAnalyzeTimedOut) state.overview.textContent += " · NovaAnalyze: 시간 초과";

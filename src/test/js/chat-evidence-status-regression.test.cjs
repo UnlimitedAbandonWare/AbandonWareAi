@@ -159,7 +159,12 @@ test('restored trace distinguishes skipped correction from terminal verification
       'factVerifier.corrective.firstStage': 'not_run',
       'factVerifier.corrective.firstReason': 'not_run',
       'factVerifier.terminalStage': 'meta_check',
-      'factVerifier.terminalReason': 'insufficient'
+      'factVerifier.terminalReason': 'insufficient',
+      'rag.dynamic.agentCalls': 1,
+      'chat.agentOrch.executedAgents': 'nova-core',
+      'chat.agentOrch.stage': 'defense_verify',
+      'chat.agentOrch.verifyVerdict': 'PARTIAL',
+      'chat.agentOrch.synergyApplied': true
     } }
   });
 
@@ -168,6 +173,9 @@ test('restored trace distinguishes skipped correction from terminal verification
   assert.match(trace, /교정 시작 사유 미실행/);
   assert.match(trace, /검증 종료 단계 meta_check/);
   assert.match(trace, /검증 종료 결과 insufficient/);
+  assert.match(trace, /nova-core/);
+  assert.match(trace, /defense_verify/);
+  assert.match(trace, /PARTIAL/);
   assert.doesNotMatch(trace, /첫 검증 문제 단계 not_run/);
 });
 

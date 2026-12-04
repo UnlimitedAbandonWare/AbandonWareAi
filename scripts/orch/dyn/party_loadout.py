@@ -134,7 +134,7 @@ def select_loadout(
     reg = _safe_registry(registry)
     tclass = task.task_class
     base_skills = _TASK_SKILLS.get(tclass, ("demo1-staged-method",)) if stage == "burst_attack" else _STAGE_SKILLS.get(stage, ("demo1-staged-method",))
-    skills = tuple(base_skills[:3])
+    skills = tuple(dict.fromkeys(str(s).strip() for s in base_skills if str(s).strip()))[:3]
     mcp_tools, cli_tools, search_bridge, mem_bridges, verify_cmd = _stage_tools(task, stage, reg)
 
     loadout_id = f"{agent_family}:{stage}:{tclass}"
@@ -255,6 +255,7 @@ def _build_stage_plan(
             worker=task.worker, title=task.title, goal=task.goal, access="read-only",
             priority=task.priority, difficulty="low", task_class="analysis_readonly",
             allowed_paths=task.allowed_paths[:2],
+            metadata=dict(task.metadata),
         )
         if stage in ("pre_support", "recirculate")
         else task

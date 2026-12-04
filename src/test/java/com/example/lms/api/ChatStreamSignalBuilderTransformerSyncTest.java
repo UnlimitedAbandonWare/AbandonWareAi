@@ -33,8 +33,27 @@ class ChatStreamSignalBuilderTransformerSyncTest {
         assertThat(block(blocks, "route").reason()).contains("DIRECT_ANSWER");
         assertThat(block(blocks, "retrieve").status()).isEqualTo("skipped");
         assertThat(block(blocks, "retrieve").reason()).isEqualTo("direct_answer");
-        assertThat(ids(blocks)).doesNotContain("rewrite", "compress", "rerank");
+        assertThat(ids(blocks)).doesNotContain("rewrite", "compress", "rerank", "agent-verify");
         assertThat(block(blocks, "recover").status()).isEqualTo("skipped");
+    }
+
+    @Test
+    void agentVerificationBlocksRequireRealInvocationAndAnAllowlistedVerdict() {
+        var meta = baseMeta();
+        meta.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        meta.put("chat.agentOrch.executedAgents", "nova-core");
+        meta.put("chat.agentOrch.stage", "defense_verify");
+        meta.put("chat.agentOrch.verifyVerdict", "FAILED");
+        meta.put("chat.agentOrch.synergyApplied", false);
+        meta.put("chat.agentOrch.roleSwapReason", "http_429");
+        assertThat(ids(blocksFor(meta, "complete", null))).doesNotContain("agent-verify");
+        meta.put("rag.dynamic.agentCalls", 1);
+        var publicBlocks = ChatStreamSignalBuilder.projectPublicTransformerBlocks(blocksFor(meta, "complete", null));
+        assertThat(block(publicBlocks, "agent-verify").status()).isEqualTo("warn");
+        assertThat(block(publicBlocks, "agent-verify").reason())
+                .isEqualTo("nova-core:defense_verify:FAILED:synergy_off:http_429");
+        meta.put("chat.agentOrch.verifyVerdict", "private verdict");
+        assertThat(ids(blocksFor(meta, "complete", null))).doesNotContain("agent-verify");
     }
 
     @Test

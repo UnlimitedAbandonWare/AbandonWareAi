@@ -57,6 +57,20 @@ public final class ProductAgentRegistry {
                 ? Optional.of(agents.get(id)) : Optional.empty();
     }
 
+    public boolean isInternalChatEligible(String id) {
+        if (!"nova-core".equals(id)) return false;
+        var definition = definitions.get(id);
+        // Prompt agents call continueChat and must never be selected by the chat workflow.
+        return properties.enabled() && definition != null && definition.enabled()
+                && "bean".equals(definition.kind()) && definition.surfaces().contains("chat")
+                && isAvailable(agents.get(id));
+    }
+
+    public boolean isPromptAgentInvocation(String systemPrompt) {
+        return systemPrompt != null && definitions.values().stream()
+                .anyMatch(entry -> "prompt".equals(entry.kind()) && systemPrompt.equals(entry.systemPrompt()));
+    }
+
     boolean supports(String id, String surface) {
         return definitions.containsKey(id) && definitions.get(id).surfaces().contains(surface);
     }

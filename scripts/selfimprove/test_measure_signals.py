@@ -101,6 +101,81 @@ class MeasureSignalsTests(unittest.TestCase):
         self.assertEqual(res["treatmentSummary"]["receiptCompletion"]["numerator"], 0)
         self.assertNotEqual(res["verdict"], "IMPROVED")
 
+    def test_signals_v1_fleet_receipts_rework_and_overlap_duplicate_work(self):
+        import json
+        from selfimprove.signals import collect_seven_signals
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "data/agent-handoff/devin-fleet").mkdir(parents=True, exist_ok=True)
+            (root / "data/agent-handoff/devin-sub/run-1").mkdir(parents=True, exist_ok=True)
+            sol_dir = root / "data/agent-handoff/devin-fleet/sol62-fallback/m1/d02"
+            sol_dir.mkdir(parents=True, exist_ok=True)
+            (root / "var/central-coord").mkdir(parents=True, exist_ok=True)
+
+            n_res = {
+                "status": "DONE",
+                "acceptance": [{"check": "ok", "result": "PASS", "evidence": "pytest 3/3"}],
+            }
+            (root / "data/agent-handoff/devin-sub/run-1/result.json").write_text(
+                json.dumps(n_res), encoding="utf-8"
+            )
+            import hashlib
+            canon_sha = hashlib.sha256(json.dumps(n_res, sort_keys=True, ensure_ascii=True).encode("utf-8")).hexdigest()
+
+            (sol_dir / "handoff.json").write_text(json.dumps({"id": "ho-1"}), encoding="utf-8")
+            (sol_dir / "result.json").write_text(
+                json.dumps({"ok": True, "status": "DONE", "failoverLatencySec": 1.5, "durationSec": 4.25}),
+                encoding="utf-8",
+            )
+            (sol_dir / "verify-sol2.json").write_text(
+                json.dumps({"ok": True, "verdict": "PASS", "independentSession": True, "evidence": ["verified"], "durationSec": 2.25}),
+                encoding="utf-8",
+            )
+            manifest = {
+                "jobs": {
+                    "d01": {"stage": "PASS", "state": "DONE", "run_id": "run-1", "registrationStartedAt": "t0", "resultSha256": canon_sha},
+                    "d02": {"executor": "sol62_fallback", "stage": "PASS", "state": "DONE", "continuityHandoffId": "ho-1", "solFallback": {"artifactDir": str(sol_dir)}},
+                    "d03": {"stage": "READY", "state": "READY", "run_id": None},
+                }
+            }
+            (root / "data/agent-handoff/devin-fleet/m1.fleet-progress.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            # Disjoint claims -> duplicateWork must stay 0; overlapping workers -> 1.
+            (root / "var/central-coord/state.json").write_text(
+                json.dumps({
+                    "claims": [
+                        {"worker": "w1", "paths": ["scripts/a.py"]},
+                        {"worker": "w2", "paths": ["scripts/b.py"]},
+                    ],
+                    "verifyQueue": [],
+                }),
+                encoding="utf-8",
+            )
+            sigs_disjoint = {s["signalId"]: s for s in collect_seven_signals(root)}
+            self.assertNotEqual(sigs_disjoint["devin_lifecycle"]["match"]["expectedReceiptsHash"], "live-local")
+            self.assertEqual(sigs_disjoint["devin_lifecycle"]["metrics"]["devinAccepted"], 1)
+            self.assertEqual(sigs_disjoint["devin_lifecycle"]["metrics"]["solAccepted"], 1)
+            self.assertEqual(sigs_disjoint["handoff_synergy"]["metrics"]["duplicateWork"], 0)
+            self.assertEqual(sigs_disjoint["handoff_synergy"]["metrics"]["failoverMs"], 1500)
+            self.assertEqual(sigs_disjoint["handoff_synergy"]["metrics"]["solWorkerMs"], 4250)
+            self.assertEqual(sigs_disjoint["handoff_synergy"]["metrics"]["solVerifyMs"], 2250)
+            self.assertEqual(sigs_disjoint["handoff_synergy"]["metrics"]["reworkMs"], 8000)
+
+            (root / "var/central-coord/state.json").write_text(
+                json.dumps({
+                    "claims": [
+                        {"worker": "w1", "paths": ["scripts/shared/a.py"]},
+                        {"worker": "w2", "paths": ["scripts/shared"]},
+                    ],
+                    "verifyQueue": [],
+                }),
+                encoding="utf-8",
+            )
+            sigs_overlap = {s["signalId"]: s for s in collect_seven_signals(root)}
+            self.assertEqual(sigs_overlap["handoff_synergy"]["metrics"]["duplicateWork"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

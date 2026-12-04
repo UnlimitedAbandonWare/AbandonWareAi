@@ -102,3 +102,18 @@ def test_groq_api_rejected_by_router():
     res = sr.route_task(spec, snapshots=_snaps())
     assert res["ok"] is False
     assert res["errorClass"] == ErrorClass.GROQ_API_FORBIDDEN.value
+
+
+def test_korean_complex_and_protected_chat_routes_to_sol():
+    spec = SubagentTaskSpec(
+        goal="웹 에이전트 아키텍처 설계 및 ChatWorkflow 교차 검증",
+        access="edit",
+        allowed_paths=["main/java/com/example/lms/service/ChatWorkflow.java"],
+        difficulty="high",
+    )
+    res = sr.route_task(spec, snapshots=_snaps(devin_ok=True, grok_ok=True, sol_ok=True))
+    assert res["ok"] is True
+    assert res["provider"] == "sol"
+    assert res["effort"] == "high"
+    assert res["cooldownNonRetryable"] == [401, 403, 429]
+    assert res["skipped"].get("devin") == "protected_edit_scope_sol_only"

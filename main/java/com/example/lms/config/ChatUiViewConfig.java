@@ -113,8 +113,17 @@ public class ChatUiViewConfig {
                 html = renderModelSettingsHtml(html, model, request);
             } else if ("templates/index.html".equals(path) || "templates/dashboard.html".equals(path)) {
                 html = html.replace("        <!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
+            } else if ("templates/settings.html".equals(path)) {
+                var document = Jsoup.parse(html);
+                document.outputSettings().prettyPrint(false);
+                var controls = document.select("[data-admin-codex-auth]");
+                if (Boolean.TRUE.equals(model.get("adminCodexAuth"))) {
+                    controls.removeAttr("data-admin-codex-auth");
+                } else {
+                    controls.remove();
+                }
+                html = renderCsrfMeta(document.outerHtml(), model, request);
             } else if ("templates/debug-events.html".equals(path)
-                    || "templates/settings.html".equals(path)
                     || "templates/langgraph-contamination.html".equals(path)) {
                 html = renderCsrfMeta(html, model, request);
             }

@@ -320,7 +320,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         try {
             var buckets = bucketRules(owner, ip, true);
             if (demoAdmission()) {
-                var decision = turnWindow().tryAcquire(null, null, rollingRules(owner), buckets);
+                var decision = turnWindow().tryAcquire(null, null, List.of(), buckets);
                 if (!decision.accepted()) throw new RateRejection(decision.scope(), decision.retryAfterMs());
             } else {
                 var decision = distributedAdmission(buckets, "unused", "unused", "unused", false);
