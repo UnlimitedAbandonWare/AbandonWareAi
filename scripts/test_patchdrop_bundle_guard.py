@@ -23,7 +23,7 @@ def run(*args):
 
 def make_bundle(drop: Path, slug="topic-a", node="desktop",
                 schema="patchdrop-producer-v3", patch_text=PATCH,
-                files=None):
+                files=None, active_patch=None):
     node_dir = drop / node
     node_dir.mkdir(parents=True, exist_ok=True)
     parts = {}
@@ -38,7 +38,8 @@ def make_bundle(drop: Path, slug="topic-a", node="desktop",
                 "files": files if files is not None
                 else [{"path": "main/java/X.java", "headOid": "0" * 40,
                        "worktreeSha256": "1" * 64}],
-                "activePatch": f"{slug}.patch", "emptyPatch": False}
+                "activePatch": patch.name if active_patch is None else active_patch,
+                "emptyPatch": False}
     mpath = node_dir / f"{slug}.manifest.json"
     mpath.write_text(json.dumps(manifest), encoding="utf-8")
     sha = node_dir / f"{slug}.sha256.txt"
@@ -89,6 +90,17 @@ class PatchdropBundleGuardTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["verdict"], "apply-ok")
         self.assertEqual(out["checks"]["inventory"], "READY")
+
+    def test_active_patch_must_name_the_checked_patch(self):
+        inv = make_inventory(self.tmp)
+        for name in ("other.patch", "Topic-a.patch", ""):
+            with self.subTest(active_patch=name):
+                bundle = make_bundle(self.drop, active_patch=name)
+                code, out = run("check", "--bundle", str(bundle),
+                                "--patchdrop-root", str(self.drop),
+                                "--inventory-file", str(inv))
+                self.assertEqual(code, 5, out)
+                self.assertEqual(out["verdict"], "reject:active-patch-mismatch")
 
     def test_inventory_required_blocks_apply(self):
         bundle = make_bundle(self.drop)

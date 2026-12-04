@@ -14,6 +14,19 @@ SCRIPT = ROOT / "scripts" / "dot_tool_pick.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import dot_tool_pick as picker
 
+
+class ScopedReportRouteTest(unittest.TestCase):
+    def test_report_path_keeps_one_format_check(self):
+        report = "data/agent-handoff/devin-fixture/report.md"
+        result = picker.pick(ROOT, f"handoff report check for {report} only")
+        self.assertIn(f'--report "{report}"', result["primaryCommand"])
+        self.assertEqual(result["fallbacks"], [])
+
+    def test_managed_result_uses_exact_run_id(self):
+        result = picker.pick(ROOT, "handoff report for devin result run-id example-run only")
+        self.assertEqual(result["intent"], "devin-result")
+        self.assertEqual(result["primaryCommand"], "python -B scripts/devin_runner.py result example-run")
+
 # [WHY 2026-11-25] Hermetic speed: every pick() consults
 # uaw_dynamic_skill_bridge.rank_skills, which on a cold cache rescans up to
 # 60 rollout files under ~/.codex/sessions (~5s; FallbackPreflightTest's
@@ -382,6 +395,13 @@ class RecipeTest(unittest.TestCase):
         code, out = run("--recipe", "Restart 18180")
         self.assertEqual(code, 0, out)
         self.assertIn("dot_bat_run.py meta-restart", out)
+
+    def test_brief_recipe_keeps_verification_scoped_to_the_brief(self):
+        code, out = run("--recipe", "brief-check", "--json")
+        self.assertEqual(code, 0, out)
+        recipe = json.loads(out)
+        self.assertIn("devin_brief_lint.py <brief-file>", recipe["command"])
+        self.assertEqual(recipe["fallbacks"], [])
 
     def test_recipe_list_covers_all_ids(self):
         code, out = run("--recipe", "list")

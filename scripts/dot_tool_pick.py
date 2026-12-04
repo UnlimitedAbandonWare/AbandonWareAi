@@ -1490,7 +1490,6 @@ RECIPES = {
                     "brief-linter"],
         "command": "python -B scripts/devin_brief_lint.py <brief-file>",
         "why": "PASTE 지시서 넣기 전 SWE-2 적합 lint",
-        "fallbacks": ["python -B scripts/devin_report_gate.py --root ."],
     },
     "parallel-preflight": {
         "aliases": ["preflight", "parallel", "lane-preflight", "lanes",
@@ -3462,8 +3461,22 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
     # Exact Spring-cycle actions outrank generic build/port routes and preserve their safety flags.
     spring_entry = min((item for item in scored if item[2].get("springAction")),
                        key=lambda item: item[1], default=None)
+    handoff = next((item[2] for item in scored if item[2]["id"] == "handoff-report"), None)
+    scoped_entry = None
+    if handoff is not None:
+        run_id = re.search(r"(?:--run-id|\brun[-_ ]?id|실행\s*id)[\s:=]+['\"]?([a-z0-9][a-z0-9_.-]{0,119})\b",
+                           ask, re.I)
+        report = re.search(r"(?<![\w./])(data/agent-handoff/(?:codex-autonomy/)?devin-[a-z0-9_.-]+/report\.md)\b",
+                           ask.replace("\\", "/"), re.I)
+        if run_id:
+            managed = next(item for item in TRIGGERS if item["id"] == "devin-result")
+            scoped_entry = {**managed, "primary": managed["primary"].replace("<sub-run-id>", run_id.group(1))}
+        elif report:
+            scoped_entry = {**handoff, "primary": f'python -B scripts/devin_report_gate.py --report "{report.group(1)}"',
+                            "fallbacks": [], "check": ["scripts/devin_report_gate.py"],
+                            "syntax": "devin_report_gate.py --report <repo-relative-report.md> (report format check)"}
     scored, uaw_dyn = _uaw_reweight(root, scored, cached_only=uaw_cached_only)
-    entry = (spring_entry or scored[0])[2]
+    entry = scoped_entry or (spring_entry or scored[0])[2]
     skill_name = entry.get("skill")
     skill_info = None
     skill_ok = True
@@ -3504,7 +3517,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
 
     primary_cmd = entry["primary"]
     # Keep exact Devin commands and the trailer route's message-file dry run.
-    if for_agent and not spring_entry and entry_id not in {"devin-dispatch", "devin-result", "git-experience-trailers"}:
+    if for_agent and not spring_entry and not scoped_entry and entry_id not in {"devin-dispatch", "devin-result", "git-experience-trailers"}:
         try:
             import agent_tool_find as atf
             for t in atf.TOOLS:

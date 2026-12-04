@@ -4,11 +4,14 @@ import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.guard.GuardProfile;
 import com.example.lms.prompt.PromptBuilder;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.chat.ChatRunRegistry;
+import com.example.lms.service.guard.GuardContext;
+import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.ner.NamedEntityExtractor;
 import com.example.lms.service.rag.guard.EvidenceGate;
 import com.example.lms.service.verification.ClaimVerifierService;
@@ -59,6 +62,65 @@ class FactVerifierFollowUpRecoveryTest {
     void clear() {
         TimeBudgetContext.clear();
         TraceStore.clear();
+        GuardContextHolder.clear();
+    }
+
+    @Test
+    void missingSourceCannotEstablishAnEntityMismatchOrWriteKnowledge() {
+        String question = "What is a Bloom filter and when is it useful?";
+        String draft = "A Bloom filter is a probabilistic set-membership test.";
+        var judge = mock(ChatModel.class);
+        var classifier = mock(FactStatusClassifier.class);
+        var claims = mock(ClaimVerifierService.class);
+        var entities = mock(NamedEntityValidator.class);
+        when(entities.validateAnswerEntities(eq(draft), anyList()))
+                .thenReturn(new NamedEntityValidator.ValidationResult(true, List.of()));
+        var service = verifier(judge, classifier, claims);
+        ReflectionTestUtils.setField(service, "namedEntityValidator", entities);
+
+        var noSource = service.verifyDetailed(question, "", "", draft, "answer-model", false);
+        assertEquals(draft, noSource.answer());
+        assertEquals("unknown", noSource.status());
+        assertFalse(noSource.outcomeKnown());
+        assertFalse(noSource.acceptedForMemory());
+        verifyNoInteractions(entities, claims, judge);
+
+        var ordinary = ChatWorkflow.applyFinalVerificationReleaseGate(noSource.answer(), true, noSource.status(),
+                noSource.outcomeKnown(), noSource.acceptedForMemory(), true, noSource.releaseBlocked());
+        assertEquals("verification_unknown_release", ordinary.reasonCode());
+        assertTrue(ordinary.releaseAllowed());
+        assertFalse(ordinary.knowledgeWriteAllowed());
+
+        var sourceRequired = ChatWorkflow.applyFinalVerificationReleaseGate(noSource.answer(), true, noSource.status(),
+                noSource.outcomeKnown(), noSource.acceptedForMemory(), false, noSource.releaseBlocked());
+        assertFalse(sourceRequired.releaseAllowed());
+
+        var mismatch = service.verifyDetailed(question, CONTEXT, "", draft, "answer-model", false);
+        assertEquals("rejected", mismatch.status());
+        assertTrue(mismatch.outcomeKnown());
+        assertFalse(mismatch.acceptedForMemory());
+
+        var currentFact = service.verifyDetailed("What is the current official price?", "", "", draft,
+                "answer-model", false);
+        assertEquals("rejected", currentFact.status());
+
+        String attributedDraft = draft + " [W1](https://example.test/unconfirmed)";
+        when(entities.validateAnswerEntities(eq(attributedDraft), anyList()))
+                .thenReturn(new NamedEntityValidator.ValidationResult(true, List.of()));
+        var unsupportedAttribution = service.verifyDetailed(question, "", "", attributedDraft, "answer-model", false);
+        assertEquals("rejected", unsupportedAttribution.status());
+
+        for (String explicit : List.of("/strict " + question, question + " Verify each claim.")) {
+            var explicitResult = service.verifyDetailed(explicit, "", "", draft, "answer-model", false);
+            assertEquals("rejected", explicitResult.status(), explicit);
+            assertFalse(explicitResult.acceptedForMemory());
+        }
+
+        var strict = new GuardContext();
+        strict.setRequestGuardProfile(GuardProfile.STRICT);
+        GuardContextHolder.set(strict);
+        var strictResult = service.verifyDetailed(question, "", "", draft, "answer-model", false);
+        assertEquals("rejected", strictResult.status());
     }
 
     @Test
@@ -81,6 +143,36 @@ class FactVerifierFollowUpRecoveryTest {
             assertTrue(result.outcomeKnown());
             assertTrue(result.acceptedForMemory());
             assertFalse(result.releaseBlocked());
+        }
+    }
+
+    @Test
+    void completeCurrentClaimVerdictSurvivesAStandaloneLexicalCoverageMiss() {
+        for (String scenario : List.of("supported", "rejected", "unavailable", "strict")) {
+            TraceStore.clear();
+            var guard = new GuardContext();
+            if ("strict".equals(scenario)) guard.setRequestGuardProfile(GuardProfile.STRICT);
+            GuardContextHolder.set(guard);
+            var claims = mock(ClaimVerifierService.class);
+            boolean allSupported = !List.of("rejected", "unavailable").contains(scenario);
+            when(claims.verifyClaims(CONTEXT, SUPPORTED, "answer-model")).thenReturn(
+                    new ClaimVerifierService.VerificationResult(SUPPORTED,
+                            "rejected".equals(scenario) ? List.of(SUPPORTED) : List.of(),
+                            !"unavailable".equals(scenario), allSupported));
+            var classifier = mock(FactStatusClassifier.class);
+            when(classifier.classify(QUESTION, CONTEXT, SUPPORTED, "answer-model"))
+                    .thenReturn(FactVerificationStatus.PASS);
+            var service = verifier(consistentJudge(), classifier, claims);
+            ReflectionTestUtils.setField(service, "entityExtractor",
+                    (NamedEntityExtractor) ignored -> List.of("TEST-17"));
+            var coverage = (EvidenceGate) ReflectionTestUtils.getField(service, "evidenceGate");
+            when(coverage.hasSufficientCoverage(eq(QUESTION), any(), any(), any(), eq(false)))
+                    .thenReturn(false);
+
+            var result = service.verifyDetailed(QUESTION, CONTEXT, "", SUPPORTED, "answer-model", false);
+
+            assertEquals("supported".equals(scenario), result.acceptedForMemory(), scenario);
+            verify(claims).verifyClaims(CONTEXT, SUPPORTED, "answer-model");
         }
     }
 
@@ -1155,6 +1247,313 @@ class FactVerifierFollowUpRecoveryTest {
     @Test
     void officialHydrationUsesThirdDocumentAfterEmptyBody() {
         assertOfficialHydration(false, List.of("W2", "W3"));
+    }
+
+    @Test
+    void onlyAnExplicitSingleOfficialPageGoesDirectlyToTheCompleteClaimJudge() {
+        String question = "Search the official Spring Boot documentation on docs.spring.io for Spring Boot 3.3 system requirements. "
+                + "What is the minimum Java version? Answer in one sentence and cite the official requirements page inline.";
+        String primary = "https://docs.spring.io/spring-boot/3.3/system-requirements.html";
+        String secondary = "https://www.oracle.com/example/supported-requirements";
+        assertSingleOfficialDraft(question, primary, secondary, true, true);
+        assertSingleOfficialDraft(question.replace("the official requirements page inline", "two independent official sources"),
+                primary, secondary, true, false);
+        for (String pair : List.of("2 distinct official sources", "2 different official sources", "공식 출처 2개")) {
+            assertSingleOfficialDraft(question.replace("system requirements.", "system requirements using " + pair + "."),
+                    primary, secondary, true, false);
+        }
+        assertSingleOfficialDraft(question.replace("Java version?", "Java version today?"),
+                primary, secondary, true, false);
+        assertSingleOfficialDraft(question, secondary, primary, true, false);
+        assertSingleOfficialDraft(question, primary, secondary, false, true);
+        var strict = new GuardContext();
+        strict.setRequestGuardProfile(GuardProfile.STRICT);
+        GuardContextHolder.set(strict);
+        assertSingleOfficialDraft(question, primary, secondary, true, false);
+    }
+
+    @Test
+    void boundOfficialClaimsCanBeJudgedWithoutAWrittenPublisherAddress() {
+        String primary = "https://docs.spring.io/spring-boot/3.3/system-requirements.html";
+        String secondary = "https://www.oracle.com/example/supported-requirements";
+        String english = "What minimum Java version does Spring Boot 3.3 need? Cite an official source.";
+        String korean = "Spring Boot 3.3의 최소 자바 버전은 무엇인가요? 공식 출처를 붙여 주세요.";
+        assertSingleOfficialDraft(english, primary, secondary, true, true);
+        assertSingleOfficialDraft(korean, primary, secondary, true, true);
+        assertSingleOfficialDraft(english + " Is the source docs.spring.io?", primary, secondary, true, true);
+        assertSingleOfficialDraft(english, primary, secondary, false, true);
+        assertSingleOfficialDraft(korean + " 두 공식 출처를 확인해 주세요.", primary, secondary, true, false);
+        assertSingleOfficialDraft(english + " Verify against a separate official source.", primary, secondary, true, false);
+        assertSingleOfficialDraft(english + " Use https://docs.spring.io/spring-boot/3.3/another-page.html.",
+                primary, secondary, true, false);
+        assertSingleOfficialDraft(korean + " docs.oracle.com만 사용해 주세요.", primary, secondary, true, false);
+        for (String locator : List.of("docs.oracle.com.", "docs.oracle.com/reference.",
+                "docs.spring.io/other-page.", "docs.spring.io./other-page", "docs.spring.io:8443.",
+                "docs.spring.io?download", "docs.spring.io#_section")) {
+            assertSingleOfficialDraft(english + " Use " + locator, primary, secondary, true, false);
+        }
+    }
+
+    @Test
+    void oneHydratedOfficialDocumentCanSupportItsOwnCompleteCitation() {
+        String primary = "https://docs.spring.io/spring-boot/3.3/system-requirements.html";
+        String secondary = "https://www.oracle.com/example/supported-requirements";
+        String question = "What minimum Java version does Spring Boot 3.3 need? Cite an official source.";
+        var missingSecondary = new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage("", false);
+        assertSingleOfficialDraft(question, primary, secondary, true, true, missingSecondary);
+        assertSingleOfficialDraft(question, primary, secondary, false, true, missingSecondary);
+        for (String requirement : List.of("Verify against two official sources.", "Cite four official sources.",
+                "Cite at least 2 authoritative sources.", "네 공식 출처를 인용해 주세요.")) {
+            assertSingleOfficialDraft(question + " " + requirement, primary, secondary, true, false, missingSecondary);
+        }
+        var blockedSecondary = new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage("", true);
+        assertSingleOfficialDraft(question, primary, secondary, true, false, blockedSecondary);
+    }
+
+    @Test
+    void hydrationPreservesTheDraftMarkerAcrossTheCandidateLimitAndDocumentDeduplication() {
+        String citedUrl = "https://docs.spring.io/spring-boot/3.3/system-requirements.html";
+        String other = "https://www.oracle.com/example/supported-requirements";
+        String question = "What minimum Java version does Spring Boot 3.3 need? Cite an official source.";
+        var missing = new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage("", false);
+        assertSingleOfficialDraft(question, citedUrl, other, true, true, missing,
+                List.of(other, "https://docs.spring.io/announcements", "https://docs.spring.io/maintenance"));
+        assertSingleOfficialDraft(question, citedUrl, other, true, true, missing,
+                List.of(citedUrl, other, "https://docs.spring.io/maintenance"));
+    }
+
+    @Test
+    void aSnippetEntityMismatchStillRequiresTheCitedOriginalToSupportTheCompleteClaim() {
+        String citedUrl = "https://docs.spring.io/spring-boot/3.3/system-requirements.html";
+        String other = "https://www.oracle.com/example/supported-requirements";
+        String question = "What minimum Java version does Spring Boot 3.3 need? Find and cite an official source.";
+        var missing = new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage("", false);
+        assertSingleOfficialDraft(question, citedUrl, other, true, true, missing, List.of(), true);
+        assertSingleOfficialDraft(question, citedUrl, other, false, true, missing, List.of(), true);
+        var covered = new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(
+                "Spring Boot 3.3 requires at least Java 17.", false);
+        assertSingleOfficialDraft(question, citedUrl, other, true, false, covered, List.of(), true, "MISMATCH");
+    }
+
+    @Test
+    void canCorrectToAnAdmittedOriginalWhenTheDraftCitedAnUnrelatedOfficialPage() {
+        assertAlternateOfficialOriginal(false);
+    }
+
+    @Test
+    void checksTheAlternateOriginalWhenTheCitedDraftHasAnUnboundClaim() {
+        assertAlternateOfficialOriginal(true);
+    }
+
+    @Test
+    void rebuildsAMixedCitationDraftFromItsOnlyAdmittedOfficialOriginal() {
+        String question = "What is the maximum chamber pressure? Cite an official source.";
+        String fact = "The maximum chamber pressure is 40 kilopascals.";
+        String primary = "https://authority.example/spec";
+        String forum = "https://forum.example/pressure";
+        String guide = "https://guide.example/pressure";
+        String original = fact + " [W1](" + primary + ")";
+        String draft = fact + " [W1] [W2] [W3]";
+        var admitted = Map.of("W1", new ClaimVerifierService.WebPassage(primary, "Pressure specification."),
+                "W2", new ClaimVerifierService.WebPassage(forum, "Discussion of pressure."),
+                "W3", new ClaimVerifierService.WebPassage(guide, "Guide to pressure limits."));
+
+        for (String scenario : List.of("supported", "contradicted", "wrong_url", "unknown_marker", "strict", "two_sources")) {
+            TraceStore.clear();
+            var guard = new GuardContext();
+            if ("strict".equals(scenario)) guard.setRequestGuardProfile(GuardProfile.STRICT);
+            GuardContextHolder.set(guard);
+            String query = "two_sources".equals(scenario) ? question + " Verify against two official sources." : question;
+            String candidate = switch (scenario) {
+                case "wrong_url" -> draft.replace("[W2]", "[W2](" + primary + ")");
+                case "unknown_marker" -> draft.replace("[W2]", "[W9]");
+                default -> draft;
+            };
+            var judge = mock(ChatModel.class);
+            when(judge.chat(anyList())).thenAnswer(invocation -> {
+                List<ChatMessage> messages = invocation.getArgument(0);
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("SOURCES BY MARKER:")) {
+                    assertTrue(prompt.contains(primary));
+                    assertFalse(prompt.contains(forum));
+                    assertFalse(prompt.contains(guide));
+                    return reply("{\"status\":\"CORRECTED\",\"content\":\"" + fact + " [W1]\"}");
+                }
+                return reply("{\"verdict\":\"INSUFFICIENT\"}");
+            });
+            var claims = mock(ClaimVerifierService.class);
+            boolean accepted = "supported".equals(scenario);
+            var verifiedPassage = Map.of("W1", new ClaimVerifierService.WebPassage(primary, fact));
+            when(claims.verifyCompleteDraft(query, original, "answer-model", verifiedPassage)).thenReturn(
+                    new ClaimVerifierService.VerificationResult(original, accepted ? List.of() : List.of(fact), true, accepted));
+            var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+            var analyzer = (SourceAnalyzerService) ReflectionTestUtils.getField(service, "sourceAnalyzer");
+            when(analyzer.analyze("", primary)).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+            var scraper = mock(com.example.lms.service.rag.extract.PageContentScraper.class);
+            when(scraper.fetchEvidencePage(primary, 1_000, false)).thenReturn(
+                    new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(fact, false));
+            var profiles = mock(com.example.lms.service.rag.auth.DomainProfileLoader.class);
+            when(profiles.isAllowedByProfile(primary, "official")).thenReturn(true);
+            ReflectionTestUtils.setField(service, "sourceDomainProfiles", profiles);
+            ReflectionTestUtils.setField(service, "sourcePageScraper", scraper);
+            TimeBudgetContext.set(new TimeBudget(25_000));
+
+            var result = service.verifyDetailed(query, "Pressure specifications and discussion.", "", candidate,
+                    "answer-model", false, admitted, true, true);
+
+            assertEquals(accepted, result.attributedRepairAccepted(), scenario);
+            assertEquals(accepted, result.acceptedForMemory(), scenario);
+            if (accepted) assertEquals(original, result.answer());
+            if (accepted || "contradicted".equals(scenario)) {
+                verify(claims).verifyCompleteDraft(query, original, "answer-model", verifiedPassage);
+            } else {
+                verifyNoInteractions(claims);
+            }
+        }
+    }
+
+    private static void assertAlternateOfficialOriginal(boolean hasUnboundClaim) {
+        String question = "What minimum Java version does Spring Boot 3.3 need? Cite an official source.";
+        String unrelatedUrl = "https://docs.spring.io/announcements";
+        String requirementsUrl = "https://docs.spring.io/spring-boot/3.3/system-requirements.html";
+        String fact = "Spring Boot 3.3 requires at least Java 17.";
+        String bound = fact + " [W2](" + requirementsUrl + ")";
+        var judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("Cite both distinct documents")) {
+                    return reply("{\"status\":\"INSUFFICIENT\",\"content\":\"Insufficient evidence\"}");
+                }
+                if (prompt.contains("exact source marker [Wn]")) {
+                    return reply("{\"status\":\"CORRECTED\",\"content\":\"" + fact + " [W2]\"}");
+                }
+                return reply("{\"verdict\":\"CONSISTENT\"}");
+            }
+        };
+        var claims = mock(ClaimVerifierService.class);
+        when(claims.verifyCompleteDraft(eq(question), eq(bound), eq("answer-model"), anyMap()))
+                .thenReturn(new ClaimVerifierService.VerificationResult(bound, List.of(), true, true));
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        var sourceAnalyzer = (SourceAnalyzerService) ReflectionTestUtils.getField(service, "sourceAnalyzer");
+        when(sourceAnalyzer.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        var scraper = mock(com.example.lms.service.rag.extract.PageContentScraper.class);
+        String unrelatedText = "Watch the next developer conference talk.";
+        when(scraper.fetchEvidencePage(eq(unrelatedUrl), anyInt(), eq(false)))
+                .thenReturn(new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(unrelatedText, false));
+        when(scraper.fetchEvidencePage(eq(requirementsUrl), anyInt(), eq(false)))
+                .thenReturn(new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(fact, false));
+        var profiles = mock(com.example.lms.service.rag.auth.DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(anyString(), eq("official"))).thenReturn(true);
+        ReflectionTestUtils.setField(service, "sourcePageScraper", scraper);
+        ReflectionTestUtils.setField(service, "sourceDomainProfiles", profiles);
+        var coverage = (EvidenceGate) ReflectionTestUtils.getField(service, "evidenceGate");
+        if (!hasUnboundClaim) {
+            when(coverage.hasSufficientCoverage(eq(question), eq(List.of(unrelatedText)), any(), any(), eq(false)))
+                    .thenReturn(false);
+        }
+        String draft = fact + " [W1]";
+        if (hasUnboundClaim) {
+            draft += "\nIt also guarantees compatibility with every higher version.";
+            assertFalse(ClaimVerifierService.canVerifyAttributedSubset(draft.replace("[W1]", "[W1](" + unrelatedUrl + ")")));
+        }
+        var result = service.verifyDetailed(question, fact, "", draft, "answer-model", false,
+                Map.of("W1", new ClaimVerifierService.WebPassage(unrelatedUrl, unrelatedText),
+                        "W2", new ClaimVerifierService.WebPassage(requirementsUrl, fact)), true, true);
+        verify(claims).verifyCompleteDraft(eq(question), eq(bound), eq("answer-model"),
+                argThat(passages -> passages.size() == 1 && requirementsUrl.equals(passages.get("W2").url())));
+        assertEquals(bound, result.answer());
+        assertEquals(List.of("W2"), List.copyOf(result.verifiedOfficialPassages().keySet()));
+        assertFalse(result.releaseBlocked());
+    }
+
+    private static void assertSingleOfficialDraft(String question, String citedUrl, String secondUrl,
+            boolean judgeSupports, boolean shouldJudge) {
+        assertSingleOfficialDraft(question, citedUrl, secondUrl, judgeSupports, shouldJudge,
+                new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(
+                        "Spring Boot 3.3 requires at least Java 17.", false));
+    }
+
+    private static void assertSingleOfficialDraft(String question, String citedUrl, String secondUrl,
+            boolean judgeSupports, boolean shouldJudge,
+            com.example.lms.service.rag.extract.PageContentScraper.EvidencePage secondaryPage) {
+        assertSingleOfficialDraft(question, citedUrl, secondUrl, judgeSupports, shouldJudge, secondaryPage, List.of());
+    }
+
+    private static void assertSingleOfficialDraft(String question, String citedUrl, String secondUrl,
+            boolean judgeSupports, boolean shouldJudge,
+            com.example.lms.service.rag.extract.PageContentScraper.EvidencePage secondaryPage,
+            List<String> rankedBeforeCitation) {
+        assertSingleOfficialDraft(question, citedUrl, secondUrl, judgeSupports, shouldJudge,
+                secondaryPage, rankedBeforeCitation, false);
+    }
+
+    private static void assertSingleOfficialDraft(String question, String citedUrl, String secondUrl,
+            boolean judgeSupports, boolean shouldJudge,
+            com.example.lms.service.rag.extract.PageContentScraper.EvidencePage secondaryPage,
+            List<String> rankedBeforeCitation, boolean limitedSnippet) {
+        assertSingleOfficialDraft(question, citedUrl, secondUrl, judgeSupports, shouldJudge,
+                secondaryPage, rankedBeforeCitation, limitedSnippet, "CONSISTENT");
+    }
+
+    private static void assertSingleOfficialDraft(String question, String citedUrl, String secondUrl,
+            boolean judgeSupports, boolean shouldJudge,
+            com.example.lms.service.rag.extract.PageContentScraper.EvidencePage secondaryPage,
+            List<String> rankedBeforeCitation, boolean limitedSnippet, String metaVerdict) {
+        String fact = "Spring Boot 3.3 requires at least Java 17.";
+        String marker = "W" + (rankedBeforeCitation.size() + 1);
+        String draft = fact + " [" + marker + "]";
+        String bound = draft + "(" + citedUrl + ")";
+        var correctionCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("Cover each requested fact.")) {
+                    correctionCalls.incrementAndGet();
+                    return reply("{\"status\":\"INSUFFICIENT\",\"content\":\"Insufficient evidence\"}");
+                }
+                return reply("{\"verdict\":\"" + metaVerdict + "\"}");
+            }
+        };
+        var claims = mock(ClaimVerifierService.class);
+        String excerpt = limitedSnippet ? "Minimum runtime version is documented." : fact;
+        var citedPassage = new ClaimVerifierService.WebPassage(citedUrl, excerpt);
+        when(claims.verifyCompleteDraft(eq(question), eq(bound), eq("answer-model"), anyMap()))
+                .thenReturn(new ClaimVerifierService.VerificationResult(bound,
+                        judgeSupports ? List.of() : List.of("unsupported claim"), true, judgeSupports));
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        if (limitedSnippet) ReflectionTestUtils.setField(service, "namedEntityValidator",
+                new com.example.lms.service.verification.NamedEntityValidator());
+        var sourceAnalyzer = mock(SourceAnalyzerService.class);
+        when(sourceAnalyzer.analyze(anyString(), anyString()))
+                .thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", sourceAnalyzer);
+        var scraper = mock(com.example.lms.service.rag.extract.PageContentScraper.class);
+        when(scraper.fetchEvidencePage(anyString(), anyInt(), eq(false))).thenReturn(secondaryPage);
+        when(scraper.fetchEvidencePage(eq(citedUrl), anyInt(), eq(false)))
+                .thenReturn(new com.example.lms.service.rag.extract.PageContentScraper.EvidencePage(fact, false));
+        var profiles = mock(com.example.lms.service.rag.auth.DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(anyString(), eq("official"))).thenReturn(true);
+        ReflectionTestUtils.setField(service, "sourcePageScraper", scraper);
+        ReflectionTestUtils.setField(service, "sourceDomainProfiles", profiles);
+
+        Map<String, ClaimVerifierService.WebPassage> promoted = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < rankedBeforeCitation.size(); i++) {
+            promoted.put("W" + (i + 1), new ClaimVerifierService.WebPassage(rankedBeforeCitation.get(i), fact));
+        }
+        promoted.put(marker, citedPassage);
+        if (rankedBeforeCitation.isEmpty()) promoted.put("W2", new ClaimVerifierService.WebPassage(secondUrl, fact));
+        var result = service.verifyDetailed(question, excerpt + "\n" + citedUrl + "\n" + secondUrl,
+                "", draft, "answer-model", false, promoted, true, true);
+
+        verify(claims, times(shouldJudge ? 1 : 0)).verifyCompleteDraft(eq(question), eq(bound), eq("answer-model"),
+                argThat(passages -> passages.size() == 1 && passages.containsKey(marker)
+                        && citedUrl.equals(passages.get(marker).url())));
+        boolean metaMismatch = "MISMATCH".equals(metaVerdict);
+        if (metaMismatch) verifyNoInteractions(scraper, claims);
+        assertEquals(!shouldJudge && !metaMismatch && !secondaryPage.text().isBlank() ? 1 : 0, correctionCalls.get());
+        assertEquals(shouldJudge && judgeSupports, result.attributedRepairAccepted());
+        assertEquals(!(shouldJudge && judgeSupports), result.releaseBlocked());
+        assertEquals(shouldJudge && judgeSupports ? 1 : 0, result.verifiedOfficialPassages().size());
     }
 
     @Test

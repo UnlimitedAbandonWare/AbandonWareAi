@@ -148,6 +148,41 @@ class ChatWorkflowCitationLaneReleaseTest {
     }
 
     @Test
+    void ragOnlyAcceptsTheExactPromotedGraphAttachmentButNotAnotherRevisionOrMissingWeb() {
+        var ragOnly = new ChatWorkflow.RetrievalReleaseContract(
+                true, false, true, false, true, false, false, true);
+        var attachment = new RagEvidenceMetadata.AttachmentProvenance(
+                "attachment:aa2f3f20-09a2-41af-a154-097704ee2950", 1L, "relations.txt", "DATA_ONLY", "chunk:1");
+        var graph = new RagEvidenceMetadata("V1", "KG", "relations.txt", null, null,
+                null, null, 1, null, null, attachment);
+        var promotion = new RagEvidenceAttributionService.PromotionResult(
+                RagEvidenceAttributionService.PromotionStatus.PROMOTED,
+                RagEvidenceAttributionService.PromotionReason.PROMOTED,
+                List.of(graph), 0, 0, 1, 1, 0, 0);
+        var receipts = new ChatWorkflow.RetrievalLaneReceipts(ChatWorkflow.LaneOutcome.MISSING,
+                ChatWorkflow.LaneOutcome.NOT_REQUESTED, ChatWorkflow.LaneOutcome.EVIDENCE_AVAILABLE);
+        var state = ChatWorkflow.deriveEvidenceReleaseState(promotion, List.of(graph), false, ragOnly, receipts);
+        assertEquals(ChatWorkflow.EvidenceReleaseState.EVIDENCE_PRESENT, state);
+        var approved = new ChatWorkflow.FinalVerificationReleaseDecision(
+                "A connects to B. [V1]", "APPROVE", "verification_accepted", true, false, true, List.of(graph));
+        assertEquals(approved, ChatWorkflow.applyEvidenceReleasePolicy(
+                approved, state, false, false, false, promotion, ragOnly, receipts));
+
+        var otherRevision = new RagEvidenceMetadata.AttachmentProvenance(
+                attachment.sourceId(), 2L, attachment.filename(), attachment.role(), attachment.locator());
+        var replaced = new RagEvidenceMetadata("V1", "KG", "relations.txt", null, null,
+                null, null, 1, null, null, otherRevision);
+        var untyped = new RagEvidenceMetadata("V1", "KG", "relations.txt", null, null,
+                null, null, 1, null, null);
+        for (var item : List.of(replaced, untyped)) {
+            assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE,
+                    ChatWorkflow.deriveEvidenceReleaseState(promotion, List.of(item), false, ragOnly, receipts));
+        }
+        assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE,
+                ChatWorkflow.deriveEvidenceReleaseState(promotion, List.of(graph), false, mixedContract(), receipts));
+    }
+
+    @Test
     void ragOnlyStrictOwnerScopedAndEvidenceOnlyHoldsArePreserved() {
         var ragOnly = new ChatWorkflow.RetrievalReleaseContract(
                 true, false, true, false, true, false, false, true);

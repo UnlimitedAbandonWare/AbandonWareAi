@@ -22,11 +22,41 @@ This skill owns only the work-type allowlist and the per-plugin contract.
 
 | Work type | On | Off / limited |
 | --- | --- | --- |
-| Display / voice / reconnect | Superpowers, Browser (only Display·phone-test·assistId/epoch repro named by the goal), Computer (Fold/console only), AWX (on build failure), GitHub (auxiliary), GLM assist (post-patch rebuttal; per `$demo1-glm-route-guard`) | admin/HOLD forced repro as a fixture, Ads, Supabase unless the goal names it, Sites sprawl |
-| Jev / AI Gateway | Superpowers, Vercel (auth·env·quota·evaluate docs only), Exa (official docs only), AWX, GLM assist (`$demo1-glm-route-guard`) | Vercel deploys/config changes, Ads, Browser admin repro |
-| Chat / RAG / Security | Superpowers, Browser (only that goal's HOLD/backend/admin scenario), GitHub (related diff), Exa (Spring Security official docs), AWX, GLM assist (`$demo1-glm-route-guard`) | Vercel when unrelated, Meta Wearables |
-| General Java edit | Superpowers, AWX, GitHub, GLM assist (`$demo1-glm-route-guard`), Computer (only if a Windows UI fact is decision-changing) | Browser is never mandatory |
+| Display / voice / reconnect | Superpowers, Browser (only Display·phone-test·assistId/epoch repro named by the goal), Computer (Fold/console only), Meta Wearables (`metaWearables` remote MCP only for device/app facts named by the goal), AWX (`awx-shared` MCP on build failure), GitHub (auxiliary), GLM assist (post-patch rebuttal; per `$demo1-glm-route-guard`) | admin/HOLD forced repro as a fixture, Ads, Supabase unless the goal names it, Sites sprawl |
+| Jev / AI Gateway | Superpowers, Vercel (auth·env·quota·evaluate docs only), Exa (`exa` remote MCP; official docs only), AWX (`awx-shared` MCP), GLM assist (`$demo1-glm-route-guard`) | Vercel deploys/config changes, Ads, Browser admin repro |
+| Chat / RAG / Security | Superpowers, Browser (only that goal's HOLD/backend/admin scenario), GitHub (related diff), Exa (`exa` remote MCP; Spring Security official docs), AWX (`awx-shared` MCP), GLM assist (`$demo1-glm-route-guard`) | Vercel when unrelated, Meta Wearables outside Display/device work |
+| General Java edit | Superpowers, AWX (`awx-shared` MCP), GitHub, GLM assist (`$demo1-glm-route-guard`), Computer (only if a Windows UI fact is decision-changing) | Browser is never mandatory |
 | Google Drive .docx 원본 편집(이력서·경력기술서) | Browser (Drive '편집하기' 탭) | 사본·다운로드·빈 문서 우회 금지 — 전 절차는 `$demo1-gdrive-docx-inplace-edit` |
+
+### Presence lane key (machine-checked)
+
+`scripts/codex_plugin_presence.py::skill_lanes()` reads lane labels only from
+bullet headings that start `- **...`; keep these labels verbatim and aligned
+with the matrix above. Remote MCP `configured/verified` means only that the
+endpoint shape is valid — never authorization, pairing, login, or a successful
+call.
+
+- **Superpowers** — process support only.
+- **Browser** — allowed UI/auth reproduction only.
+- **Computer** — last-resort local UI only.
+- **GitHub** — auxiliary SHA/diff evidence only.
+- **Exa / web research** — `exa` remote MCP when configured; official documentation only.
+- **Vercel** — Jev/AI Gateway env/quota/docs only.
+- **AWX Control Tower** — current transport is `awx-shared` MCP; legacy
+  `awx-control-tower` is disabled compatibility input, not a lane to revive.
+- **Meta Wearables** — `metaWearables` remote MCP only for named Display/device work.
+- **GLM assist** — `glm_agent` MCP after `$demo1-glm-route-guard`.
+- **Supabase** — off unless named; read-only.
+- **Sites / Plugin Management / Data / Visualize / Ads Manager** — off unless
+  the goal names the lane.
+
+`devin_sub` and `agy_fleet` are managed delegation/fleet MCP lanes, not plugin
+lanes in the matrix: use them only for scoped, verifiable assignments through
+the existing queue; exact existing run IDs first, no duplicate launch while an
+item is PENDING/RUNNING, batch status/wait where available, and keep
+writer/reviewer separation. They never expand file ownership, auth, Git,
+spend, or deployment authority.
+
 ## 상용구 vs 직접 요구 우선순위 (VIBE_OPEN)
 
 붙여넣은 플러그인 역할 상용구(위 "Work type → plugin lanes"·per-plugin 계약의
@@ -82,9 +112,9 @@ rollouts — identical catalog with/without the pasted roles paragraph; Exa and
 GitHub connector calls completed in mention-free sessions). Do not paste or
 request a mention line. If a lane's tool is genuinely not exposed in the
 session, still do not ask for a mention — record `UNAVAILABLE(미노출)` in the
-report block and take the fallback lane (`glm_agent` MCP for GLM, local
-`awx-control-tower` MCP for AWX, web search for spec lookups, direct checks
-otherwise). Note `codex exec`/headless sessions mount a reduced catalog —
+report block and take the fallback lane (`glm_agent` MCP for GLM, `awx-shared`
+MCP for AWX — legacy `awx-control-tower` stays disabled — web search for spec
+lookups, direct checks otherwise). Note `codex exec`/headless sessions mount a reduced catalog —
 judge plugin exposure on Desktop/vscode sessions.
 
 - 브라우저로 /chat을 시험할 때 모델 선택은 `demo1-codex-browser-agent` / `demo1-test-model-policy`를 따른다.

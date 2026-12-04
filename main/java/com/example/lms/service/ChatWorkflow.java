@@ -1737,7 +1737,10 @@ public class ChatWorkflow {
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_LIGHT
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_DEEP
                 && (req.getAttachmentIds() == null || req.getAttachmentIds().isEmpty())
-                && (NoEvidenceChatFallback.isExplicitGeneralConceptOnly(userQuery) || dynamicAutoGeneralExplanation);
+                && (NoEvidenceChatFallback.isExplicitGeneralConceptOnly(userQuery) || dynamicAutoGeneralExplanation
+                        || (!interactionPolicyDecision.strictEvidence() && gctx.getRequestGuardProfile() != GuardProfile.STRICT
+                                && !"STRICT".equalsIgnoreCase(gctx.getHeaderMode())
+                                && allowsRetrievalOffConceptExplanation(req, userQuery)));
         final boolean sessionMaterialRecall = recallSessionId != null && recallSessionId.equals(req.getSessionId())
                 && StringUtils.hasText(req.getVerifiedRequestOwnerHash())
                 && !evidenceScopeBound && !evidenceReleaseRequired && !interactionPolicyDecision.defensive()
@@ -1967,7 +1970,7 @@ public class ChatWorkflow {
                 "근거", "증거", "자료", "링크");
         boolean generalBackgroundAllowed = dynamicAutoText && !externalFactIntent
                 && !Boolean.TRUE.equals(req.getOfficialSourcesOnly()) && !StringUtils.hasText(req.getDomainProfile())
-                && !Boolean.TRUE.equals(llmReq.getUseVerification())
+                && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq)
                 && !strictRequestedVision
                 && !interactionPolicyDecision.strictEvidence() && !interactionPolicyDecision.defensive()
                 && !ChatRunExecutionContext.isProviderOriginalTextRequired()
@@ -3222,7 +3225,8 @@ public class ChatWorkflow {
         }
         var vectorStage = ChatVectorRetrievalStep.run(
                 new ChatVectorRetrievalStep.Request(finalQuery, useRag, useWeb, ragOnlyHybridCompleted,
-                        topDocs, preLlmRetrievalBudgetLow, () -> optionalWorkAllowed("vector"), forceLightSearchMode,
+                        topDocs, preLlmRetrievalBudgetLow, () -> optionalWorkAllowed("vector"),
+                        forceLightSearchMode && !retrievalReleaseContract.ragRequired(),
                         () -> req.getSessionId(), domain, () -> mapDomainToTile(domain), sig, vectorHints),
                 () -> ragSvc.asContentRetriever(pineconeIndexName));
         List<dev.langchain4j.rag.content.Content> vectorDocs = vectorStage.documents();
@@ -3380,12 +3384,15 @@ public class ChatWorkflow {
                 && !evidenceScopeBound && !interactionPolicyDecision.defensive()
                 && !evidenceAwareGuard.requiresRetrievedEvidenceQuarantine(interactionPolicyDecision)
                 && !searchBlockedBeforeEvidence && hints != null && hints.isAllowWeb()
-                && !hints.isWebRateLimited() && !Boolean.TRUE.equals(TraceStore.get("web.hardDown"))
+                && !hints.isWebRateLimited()
                 && (gctx == null || (!gctx.isSensitiveTopic() && !gctx.planBool("privacy.boundary.block-web-search", false)))
                 && (env == null || !env.getProperty("privacy.boundary.block-web-search", Boolean.class, false))
                 && !privateSearchQuery(evidenceQuery);
+        List<Content> escalatedGraphDocs = List.of();
         if (mayEscalateLite) {
-            promptWebDocs = escalateLiteEvidence(req, evidenceQuery, promptWebDocs, metaHints, useRag, sessionIdLong);
+            var escalated = escalateLiteEvidence(req, evidenceQuery, promptWebDocs, metaHints, useRag, sessionIdLong);
+            promptWebDocs = escalated.web();
+            escalatedGraphDocs = escalated.graph();
         }
         if (useWeb && !explicitNoAdditionalSearch && !reusePriorWebEvidence
                 && !retrievalReleaseContract.explicitDirectOff() && requestedJavaSource != null) {
@@ -3394,6 +3401,11 @@ public class ChatWorkflow {
             if (supplemented != null) promptWebDocs = List.of(supplemented);
         }
         List<Content> promptVectorDocs = useRag ? filterPromptEligibleSelfAsk(vectorDocs) : null;
+        if (!escalatedGraphDocs.isEmpty()) {
+            promptVectorDocs = Stream.concat(
+                    promptVectorDocs == null ? Stream.empty() : promptVectorDocs.stream(),
+                    escalatedGraphDocs.stream()).distinct().toList();
+        }
         java.util.Set<String> interactionSuspectEvidenceIds = gctx == null
                 ? java.util.Set.of()
                 : gctx.getInteractionSuspectEvidenceIds();
@@ -4999,7 +5011,7 @@ public class ChatWorkflow {
                 && !hasPriorTurnContext && !verifierFollowUp && !reusePriorWebEvidence
                 && recommendationFacetPattern(explicitRecommendation) == null
                 && !interactionPolicyDecision.defensive() && !interactionPolicyDecision.strictEvidence()
-                && !Boolean.TRUE.equals(llmReq.getUseVerification()) && !strictRequestedVision
+                && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq) && !strictRequestedVision
                 && !Boolean.TRUE.equals(req.getOfficialSourcesOnly()) && !StringUtils.hasText(req.getDomainProfile())
                 && !ChatRunExecutionContext.isProviderOriginalTextRequired() && citableEvidence.isEmpty()
                 && verifierWebSources.isEmpty() && (promptVectorDocs == null || promptVectorDocs.isEmpty())
@@ -5343,9 +5355,9 @@ public class ChatWorkflow {
         String generalBackground = candidateOnlyBackground && publisherExcerpt.isEmpty() && !recoverWeakDraft
                 && citableEvidence.isEmpty() && usableUncitedBackground(draft)
                 ? draft : null;
-        if (candidateOnlyBackground && publisherExcerpt.isEmpty() && generalBackground == null
-                && com.example.lms.util.QueryTypeHeuristics.isDefinitional(userQuery)
-                && optionalWorkAllowed("general_background")) {
+        ChatRequestDto backgroundRequest = llmReq;
+        java.util.function.Supplier<String> generateUncitedBackground = () -> {
+            if (!optionalWorkAllowed("general_background")) return null;
             // Generate a clean answer without reusing a deferred or cited draft.
             var backgroundContext = PromptContext.builder()
                     .userQuery(userQuery).queryDomain(queryDomain).domain(domain)
@@ -5357,19 +5369,24 @@ public class ChatWorkflow {
                     promptBuilder.buildInstructions(backgroundContext), userQuery);
             var backgroundSuccess = new AtomicReference<LlmCallSuccess>();
             try {
-                String backgroundDraft = callWithRetryReportingSuccess(model, backgroundMessages, llmReq,
+                String backgroundDraft = callWithRetryReportingSuccess(model, backgroundMessages, backgroundRequest,
                         backgroundSuccess::set, true, vp.targetTokenBudgetOut(), mainDecision);
                 LlmCallSuccess observedBackground = backgroundSuccess.get();
                 if (observedBackground != null && usableUncitedBackground(backgroundDraft)) {
-                    generalBackground = backgroundDraft;
                     primarySuccessRef.set(observedBackground);
-                    modelUsed = observedBackground.modelId();
+                    return backgroundDraft;
                 }
             } catch (CancellationException cancelled) {
                 throw cancelled;
             } catch (RuntimeException unavailable) {
                 ChatWorkflowTraceSuppressions.traceSuppressed("llm.generalBackground", unavailable);
             }
+            return null;
+        };
+        if (candidateOnlyBackground && publisherExcerpt.isEmpty() && generalBackground == null
+                && QueryTypeHeuristics.isDefinitional(userQuery)) {
+            generalBackground = generateUncitedBackground.get();
+            if (generalBackground != null) modelUsed = primarySuccessRef.get().modelId();
         }
         boolean releasedGeneralBackground = generalBackground != null;
         if (releasedGeneralBackground) {
@@ -5568,7 +5585,7 @@ public class ChatWorkflow {
                     && !recoverWeakDraft && !allowAttributedRepair && !boundRecommendationRequired
                     && recommendationSources.isEmpty() && currentOfficialSources.isEmpty() && !verifyCurrentDefinition;
             var officialSubsetPassages = new LinkedHashMap<String, ClaimVerifierService.WebPassage>();
-            if (verifyOrdinarySubsetCitations && !verifierFollowUp && !citableAliasProviderTerminal()
+            if (verifyOrdinarySubsetCitations && !verifierFollowUp && !hasTerminalWebSearchStatus()
                     && promptDomainProfiles != null
                     && (mixedVisualWebSubset || currentReleaseSearchQuery(userQuery) != null)) {
                 ordinaryCitedPassages.forEach((marker, passage) -> {
@@ -5820,7 +5837,12 @@ public class ChatWorkflow {
                         && promotionResult.status() == RagEvidenceAttributionService.PromotionStatus.PROMOTED,
                 requireVerifiedEvidence, evidenceScopeBound);
         boolean tryBlankExcerpt = "final_answer_blank".equals(releaseDecision.reasonCode())
-                && ordinaryWebExcerptAllowed && !evidenceReleaseRequired;
+                && ordinaryTopicSearch && webExcerptPolicyAllows
+                && !requireVerifiedEvidence && !finalVerificationReleaseBlocked
+                && !strictRequestedVision && requestedAnswerMode != AnswerMode.FACT
+                && !"STRICT".equalsIgnoreCase(req.getMode())
+                && !"STRICT".equalsIgnoreCase(GuardContextHolder.getOrDefault().getGuardLevel())
+                && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq);
         if (!recoverWeakDraft && (queryDomain.isLowRisk() || queryDomain == QueryDomain.STUDY)
                 && !"HIGH".equals(detectRisk(userQuery))
                 && (!"final_answer_blank".equals(releaseDecision.reasonCode()) || tryBlankExcerpt)) {
@@ -5863,6 +5885,32 @@ public class ChatWorkflow {
                     true,
                     false,
                     false);
+        }
+        var backgroundGuard = GuardContextHolder.getOrDefault();
+        // The automatic plan limits which sources retrieval can use, even for an uncited explanation.
+        boolean officialAnswerPlan = backgroundGuard.isOfficialOnly()
+                && !Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
+        if (!releasedGeneralBackground && verifyAnswer && ordinaryTopicSearch && webExcerptPolicyAllows
+                && forceLightSearchMode && queryDomain.isLowRisk() && !"HIGH".equals(riskLevel)
+                && !requireVerifiedEvidence && !evidenceScopeBound && !ragEvidenceOnly && !searchBlockedBeforeEvidence
+                && !strictRequestedVision && !officialCitationIntent && !explicitEvidenceTerms
+                && !"FACT".equalsIgnoreCase(req.getMode()) && !"STRICT".equalsIgnoreCase(req.getMode())
+                && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq)
+                && !backgroundGuard.isSensitiveTopic() && !backgroundGuard.isHighRiskQuery()
+                && !officialAnswerPlan && backgroundGuard.getRequestGuardProfile() != GuardProfile.STRICT
+                && !"STRICT".equalsIgnoreCase(backgroundGuard.getGuardLevel())
+                && !SearchDecisionService.hasExplicitEvidenceSearchIntent(userQuery)
+                && QueryIntentSignals.analyze(userQuery).hasTimelessDefinitionCue()
+                && !liteWebEscalationBlocked() && !finalVerificationReleaseBlocked && finalVerificationOutcomeKnown
+                && isUnresolvedConceptInsufficiency(releaseDecision, finalVerificationStatus)) {
+            generalBackground = generateUncitedBackground.get();
+            releasedGeneralBackground = generalBackground != null;
+            if (releasedGeneralBackground) {
+                modelUsed = primarySuccessRef.get().modelId();
+                finalAnswerFallbackApplied = true;
+                finalAnswerMemoryDeniedByPolicy = true;
+                citableEvidence = List.of();
+            }
         }
         if (releasedGeneralBackground) {
             String note = containsHangul(userQuery)
@@ -5941,7 +5989,7 @@ public class ChatWorkflow {
                 evidenceScopeBound,
                 promotionResult,
                 finalRetrievalReleaseContract,
-                finalLaneReceipts);
+                finalLaneReceipts, citableEvidence);
         if (retainedOfficialVerificationAccepted && !evidenceReleaseRequired && !evidenceScopeBound
                 && !lateUnattributedEvidenceAdded && !draftRecoveryAccepted
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_LIGHT
@@ -6101,7 +6149,7 @@ public class ChatWorkflow {
             String expectedBody = topicSubsetAccepted ? topicPartialBody : verifiedBoundBody;
             if ((boundRecommendationAccepted || boundExternalFactAccepted || topicSubsetAccepted || currentDefinitionAccepted)
                     && releaseDecision.releaseAllowed()
-                    && (citableEvidence.isEmpty() || !out.strip().equals(expectedBody.strip()))) {
+                    && (citableEvidence.isEmpty() || !matchesSanitizedVerifiedBody(expectedBody, out))) {
                 releaseDecision = insufficientFinalVerificationEvidence();
                 out = releaseDecision.content();
                 citableEvidence = List.of();
@@ -6296,6 +6344,9 @@ public class ChatWorkflow {
         int retrievedCount = (topDocs == null ? 0 : topDocs.size())
                 + (vectorDocs == null ? 0 : vectorDocs.size()) + (directPublisherChapter ? 1 : 0);
         int citableCount = citableEvidence == null ? 0 : citableEvidence.size();
+        boolean presentationRequiresVerification = (verifyAnswer
+                && !"general_background_without_verified_evidence".equals(releaseDecision.reasonCode()))
+                || isProvisionalRelease(releaseDecision);
         recordModelRequestTimelinePhase("final_boundary", SafeRedactor.hashValue(out), "none");
         com.example.lms.orchestration.control.RagControlRuntimeAdapter.capturePresentationInput(
                 new com.example.lms.orchestration.control.RagControlRuntimeAdapter.RuntimeInput(
@@ -6307,7 +6358,7 @@ public class ChatWorkflow {
                         finalVerificationAcceptedForMemory,
                         (!subjectGuidance && releaseDecision.evidencePolicyApplied()) || !releaseDecision.releaseAllowed(),
                         true,
-                        verifyAnswer || isProvisionalRelease(releaseDecision))
+                        presentationRequiresVerification)
                         .withNonModelRelease(releaseDecision.reasonCode(), out)
                         .withVerificationUnknownRelease(isVerificationUnknownRelease(releaseDecision)
                                 && !evidenceReleaseRequired));
@@ -7948,8 +7999,18 @@ public class ChatWorkflow {
 
     static List<RagEvidenceMetadata> retainVerifiedSubsetCitations(String verifiedBody,
             String renderedBody, List<RagEvidenceMetadata> citableEvidence) {
-        return verifiedBody != null && verifiedBody.strip().equals(renderedBody.strip())
+        return matchesSanitizedVerifiedBody(verifiedBody, renderedBody)
                 ? retainVerifiedSubsetCitations(renderedBody, citableEvidence) : List.of();
+    }
+
+    private static boolean matchesSanitizedVerifiedBody(String verifiedBody, String renderedBody) {
+        if (!StringUtils.hasText(verifiedBody) || !StringUtils.hasText(renderedBody)
+                || OutputSanitizer.isMissingBodyNotice(renderedBody)) {
+            return false;
+        }
+        String rendered = renderedBody.strip();
+        return rendered.equals(verifiedBody.strip()) || rendered.equals(
+                new OutputSanitizer().sanitize(verifiedBody).content().strip());
     }
 
     private static List<RagEvidenceMetadata> retainVerifiedSubsetCitations(String body,
@@ -8038,6 +8099,18 @@ public class ChatWorkflow {
             String header = citation == null ? "[" + sourceLabel + "]"
                     : "[" + citation.getKey() + "] " + citation.getValue();
             String text = doc.textSegment().text().strip();
+            if ("VECTOR".equals(source)) {
+                var metadata = doc.textSegment().metadata().toMap();
+                if (com.example.lms.ensemble.PreparedContextPacket.isQuotedAttachment(text, metadata)) {
+                    if (!admittedVectorMarkers.contains(vectorMarker)) continue;
+                    try {
+                        String original = com.example.lms.ensemble.PreparedContextPacket.attachmentOriginalText(text, metadata);
+                        text = RagEvidenceAttributionService.stripEvidenceDirectives(original.replace("\u0000", ""));
+                    } catch (IllegalArgumentException malformedEnvelope) {
+                        continue;
+                    }
+                }
+            }
             rows.add(new EvidenceRow(header, text, citation));
             totalChars += header.length() + Math.min(text.length(), 1_200) + 2;
         }
@@ -8090,16 +8163,27 @@ public class ChatWorkflow {
         if (docs == null || docs.isEmpty()) {
             return;
         }
+        List<StandardPromptBuilder.LocalDocumentBlock> renderedAttachments = null;
         int count = 0;
-        for (dev.langchain4j.data.document.Document doc : docs) {
+        for (var doc : docs) {
             if (doc == null) {
                 continue;
             }
             count++;
             var provenance = RagEvidenceMetadata.AttachmentProvenance.from(doc.metadata().toMap());
-            String header = provenance == null
-                    ? "[" + source + "]" : "[D" + count + "] " + provenance.label();
-            appendVerifierEvidenceText(evidence, header, doc.text());
+            if (provenance == null) {
+                appendVerifierEvidenceText(evidence, "[" + source + "]", doc.text());
+            } else {
+                if (renderedAttachments == null) {
+                    renderedAttachments = StandardPromptBuilder.localDocumentBlocks(List.of(docs));
+                }
+                String marker = "[D" + count + "] ";
+                // Attachments use the same sanitized text and ordinal as generation.
+                renderedAttachments.stream()
+                        .filter(block -> provenance.equals(block.provenance()) && block.attribution().startsWith(marker))
+                        .filter(block -> block.renderedLength() <= 8_000 - evidence.length())
+                        .findFirst().ifPresent(block -> evidence.append(block.attribution()).append(block.body()).append('\n'));
+            }
             if (count >= 8 || evidence.length() >= 8_000) {
                 return;
             }
@@ -9592,11 +9676,18 @@ public class ChatWorkflow {
         return hasCitableWebPassage(docs) && !com.example.lms.service.rag.SelfAskSearchBudget.needsExpansion(query, docs);
     }
 
-    private List<Content> escalateLiteEvidence(ChatRequestDto request, String query, List<Content> current,
+    record LiteEvidence(List<Content> web, List<Content> graph) {
+        private static LiteEvidence webOnly(List<Content> web) {
+            return new LiteEvidence(web, List.of());
+        }
+    }
+
+    private LiteEvidence escalateLiteEvidence(ChatRequestDto request, String query, List<Content> current,
             Map<String, Object> originalMetadata, boolean allowRag, Long sessionId) {
-        if (sufficientDynamicEvidence(query, current) || webSearchRetriever == null) return current;
+        if (sufficientDynamicEvidence(query, current) || webSearchRetriever == null
+                || liteWebEscalationBlocked()) return LiteEvidence.webOnly(current);
         long budget = Math.min(1_500L, optionalWorkBudgetMillis());
-        if (budget < 600L) return current;
+        if (budget < 600L) return LiteEvidence.webOnly(current);
         throwIfCancelled(sessionId);
         recordDynamicEscalation(DynamicRagRoute.WEB_SEARCH_RAG, "lite_evidence_insufficient");
         List<Content> fresh;
@@ -9606,14 +9697,14 @@ public class ChatWorkflow {
             throw cancelled;
         } catch (RuntimeException failure) {
             ChatWorkflowTraceSuppressions.traceSuppressed("dynamicRouting.webEscalation", failure);
-            return current;
+            return LiteEvidence.webOnly(current);
         }
         var scoped = filterRequestScopedOfficialPromptWebDocs(
                 request, originalMetadata, query, filterPromptEligibleSelfAsk(fresh), "dynamic_web");
         current = mergeCitableWebPassages(current, scoped);
         budget = Math.min(1_500L, optionalWorkBudgetMillis());
         if (sufficientDynamicEvidence(query, current) || budget < 600L || !allowRag || hybridRetriever == null
-                || Boolean.TRUE.equals(TraceStore.get("web.hardDown"))) return current;
+                || liteWebEscalationBlocked()) return LiteEvidence.webOnly(current);
         throwIfCancelled(sessionId);
         recordDynamicEscalation(DynamicRagRoute.HYBRID_AGENTIC_RAG, "web_evidence_insufficient");
         var metadata = new HashMap<>(originalMetadata);
@@ -9631,11 +9722,41 @@ public class ChatWorkflow {
             throw cancelled;
         } catch (RuntimeException failure) {
             ChatWorkflowTraceSuppressions.traceSuppressed("dynamicRouting.hybridEscalation", failure);
-            return current;
+            return LiteEvidence.webOnly(current);
         }
+        var eligible = filterPromptEligibleSelfAsk(hybrid);
+        if (eligible == null || eligible.isEmpty()) return LiteEvidence.webOnly(current);
+        var scope = request.getGeneralGraphScope();
+        List<Content> graph = List.of();
+        if (scope != null && scope.memoryEnabled() && scope.matchesSession(sessionId)
+                && scope == metadata.get(com.example.lms.service.rag.graph.GeneralGraphScope.METADATA_KEY)) {
+            graph = eligible.stream().filter(ChatWorkflow::isPrivateHybridGraphPassage).distinct().toList();
+        }
+        // A private graph quote may contain a URL. Route it before looking for public locators.
         scoped = filterRequestScopedOfficialPromptWebDocs(
-                request, metadata, query, filterPromptEligibleSelfAsk(hybrid), "dynamic_hybrid");
-        return mergeCitableWebPassages(current, scoped);
+                request, metadata, query,
+                eligible.stream().filter(doc -> !isGraphPassage(doc) && !hasPrivateGraphSource(doc)).toList(),
+                "dynamic_hybrid");
+        return new LiteEvidence(mergeCitableWebPassages(current, scoped), graph);
+    }
+
+    private static boolean hasPrivateGraphSource(Content doc) {
+        if (doc == null || doc.textSegment() == null || doc.textSegment().metadata() == null) return false;
+        Object source = doc.textSegment().metadata().toMap().get("source");
+        return "general_graph_evidence".equals(source) || "attachment".equals(source);
+    }
+
+    private static boolean isPrivateHybridGraphPassage(Content doc) {
+        if (!isGraphPassage(doc) || !hasPrivateGraphSource(doc)) return false;
+        var metadata = doc.textSegment().metadata().toMap();
+        return com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.isPrivateSourceId(
+                        Objects.toString(metadata.get("sourceId"), null))
+                && metadata.get("sourceRevision") instanceof Number revision && revision.longValue() > 0;
+    }
+
+    private static boolean liteWebEscalationBlocked() {
+        return Boolean.TRUE.equals(TraceStore.get("web.hardDown"))
+                || hasTerminalWebSearchStatus() || WebSearchRetriever.hasTerminalProviderReceipt();
     }
 
     private static void recordDynamicEscalation(DynamicRagRoute route, String reason) {
@@ -10347,7 +10468,9 @@ public class ChatWorkflow {
                 .anyMatch(item -> "WEB".equals(item.kind()));
         boolean ragPresent = evidence.stream()
                 .filter(Objects::nonNull)
-                .anyMatch(item -> "VECTOR".equals(item.kind()) || "LOCAL_DOC".equals(item.kind()));
+                .anyMatch(item -> "VECTOR".equals(item.kind()) || "LOCAL_DOC".equals(item.kind())
+                        || ("KG".equals(item.kind()) && item.attachment() != null
+                                && promotionResult.evidence().contains(item)));
         boolean webSatisfied = !safeContract.webRequested() || webPresent || webEmptyTerminal;
         boolean ragSatisfied = !safeContract.ragRequested() || ragPresent || ragEmptyTerminal;
         boolean ragRequiredForRelease = safeContract.ragRequired()
@@ -10613,7 +10736,7 @@ public class ChatWorkflow {
         if (privateSearchQuery(query) || com.example.lms.search.SearchQueryConstraints.hasConstraints(query)) {
             traceCitableAliasSkip("constraints"); return null;
         }
-        if (citableAliasProviderTerminal()) {
+        if (hasTerminalWebSearchStatus()) {
             traceCitableAliasSkip("provider_terminal"); return null;
         }
         var selected = !aliasGap || Boolean.TRUE.equals(TraceStore.get("selectedTerms.fallback")) ? null
@@ -10635,7 +10758,7 @@ public class ChatWorkflow {
             var aliasDocs = filterPromptEligibleSelfAsk(retrievePublicGap(selected.query(), budgetMs,
                     selected.releaseNotes() ? "checking official release notes" : "citable alias search"));
             ChatRunExecutionContext.throwIfCancelled();
-            if (citableAliasProviderTerminal()) {
+            if (hasTerminalWebSearchStatus()) {
                 TraceStore.put("chat.citableAlias.terminal", true);
                 TraceStore.put("chat.citableAlias.lastOutcome", "provider_terminal");
                 return null;
@@ -10672,7 +10795,7 @@ public class ChatWorkflow {
                             .collect(java.util.stream.Collectors.toSet());
                     var supplemental = webSearchRetriever.supplementAdmittedReleaseNotes(query, merged, aliasDocs, admittedUrls,
                             citableRecoveryBudgetMillis(true));
-                    if (supplemental != null && !citableAliasProviderTerminal()) {
+                    if (supplemental != null && !hasTerminalWebSearchStatus()) {
                         String originOutcome = java.util.Objects.toString(
                                 TraceStore.get(WebSearchRetriever.RELEASE_FEATURE_ORIGIN_OUTCOME), "");
                         String committedOutcome = switch (originOutcome) {
@@ -10757,7 +10880,7 @@ public class ChatWorkflow {
         }
     }
 
-    private static boolean citableAliasProviderTerminal() {
+    private static boolean hasTerminalWebSearchStatus() {
         for (String key : List.of("webSearch.providerFailureClass", "webSearch.failureClass", "web.failureClass",
                 "web.naver.failureClass", "web.brave.failureReason", "web.brave.httpStatus")) {
             String value = String.valueOf(TraceStore.get(key));
@@ -10919,6 +11042,20 @@ public class ChatWorkflow {
             RagEvidenceAttributionService.PromotionResult promotionResult,
             RetrievalReleaseContract contract,
             RetrievalLaneReceipts receipts) {
+        return applyEvidenceReleasePolicy(base, state, evidenceReleaseRequired, explicitDirectOff,
+                evidenceScopeBound, promotionResult, contract, receipts, base.releasedEvidence());
+    }
+
+    static FinalVerificationReleaseDecision applyEvidenceReleasePolicy(
+            FinalVerificationReleaseDecision base,
+            EvidenceReleaseState state,
+            boolean evidenceReleaseRequired,
+            boolean explicitDirectOff,
+            boolean evidenceScopeBound,
+            RagEvidenceAttributionService.PromotionResult promotionResult,
+            RetrievalReleaseContract contract,
+            RetrievalLaneReceipts receipts,
+            List<RagEvidenceMetadata> finalEvidence) {
         Objects.requireNonNull(base, "base");
         Objects.requireNonNull(state, "state");
         if (!base.releaseAllowed()) {
@@ -10937,9 +11074,13 @@ public class ChatWorkflow {
                         || state == EvidenceReleaseState.CONFIRMED_EMPTY)) {
             return scopeBoundHold(promotionResult, contract);
         }
-        boolean requiredMixedRagEmpty = contract != null && contract.webRequired() && contract.ragRequired()
-                && receipts != null && receipts.ragConfirmedEmpty();
-        if (state == EvidenceReleaseState.METADATA_INCOMPLETE && (evidenceReleaseRequired || requiredMixedRagEmpty)) {
+        boolean unfulfilledMixedEvidence = contract != null && contract.webRequired() && contract.ragRequired()
+                && receipts != null && receipts.ragConfirmedEmpty()
+                && !("verification_accepted".equals(base.reasonCode()) && receipts.web() == LaneOutcome.EVIDENCE_AVAILABLE
+                        && promotionResult != null && promotionResult.status() == RagEvidenceAttributionService.PromotionStatus.PROMOTED
+                        && retainVerifiedSubsetCitations(base.content(), finalEvidence).stream()
+                                .anyMatch(promotionResult.evidence()::contains));
+        if (state == EvidenceReleaseState.METADATA_INCOMPLETE && (evidenceReleaseRequired || unfulfilledMixedEvidence)) {
             return new FinalVerificationReleaseDecision(
                     "evidence_needed: attribution unavailable / verify retrieval evidence",
                     "HOLD",
@@ -11084,6 +11225,13 @@ public class ChatWorkflow {
         return returnedFlag || afterCount > beforeCount;
     }
 
+    static boolean isUnresolvedConceptInsufficiency(FinalVerificationReleaseDecision release, String status) {
+        return "verification_insufficient_guidance".equals(release.reasonCode())
+                && "insufficient".equals(status)
+                && "meta_check".equals(TraceStore.get("factVerifier.terminalStage"))
+                && "INSUFFICIENT".equals(TraceStore.get("factVerifier.meta.status"));
+    }
+
     private static boolean usableUncitedBackground(String draft) {
         return !EvidenceAwareGuard.looksStructurallyEmpty(draft)
                 && !EvidenceAwareGuard.looksNoEvidenceTemplate(draft)
@@ -11167,6 +11315,17 @@ public class ChatWorkflow {
                 && NoEvidenceChatFallback.permitsDynamicDirectAnswer(request);
     }
 
+    static boolean allowsRetrievalOffConceptExplanation(ChatRequestDto request, String question) {
+        return request.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.OFF
+                && Boolean.FALSE.equals(request.getUseRag())
+                && !NoEvidenceChatFallback.hasExplicitUseVerification(request)
+                && !"FACT".equalsIgnoreCase(request.getMode()) && !"STRICT".equalsIgnoreCase(request.getMode())
+                && !Boolean.TRUE.equals(request.getOfficialSourcesOnly()) && !StringUtils.hasText(request.getDomainProfile())
+                && !StringUtils.hasText(request.getImageBase64())
+                && QueryIntentSignals.analyze(question).hasTimelessDefinitionCue()
+                && !SearchDecisionService.hasExplicitEvidenceSearchIntent(question);
+    }
+
     private static Map<String, Object> requestSearchTraceBeforeClear() {
         var facts = new LinkedHashMap<String, Object>();
         Object control = TraceStore.get("web.codex.control");
@@ -11248,14 +11407,25 @@ public class ChatWorkflow {
         boolean hasEvidenceDelivered = evidence != null && !evidence.isEmpty();
         Object rawPromoted = TraceStore.get("rag.evidence.promotion.promotedCount");
         long promotedCount = rawPromoted instanceof Number n ? n.longValue() : 0L;
+        long promptWebCount = observedCount(TraceStore.get("prompt.webCount"));
+        long promptRagCount = observedCount(TraceStore.get("prompt.ragCount"));
+        boolean promptContextObserved = promptWebCount > 0 || promptRagCount > 0;
+        boolean emptyPromptObserved = promptWebCount == 0 && promptRagCount == 0;
         Object rawCodexCount = TraceStore.get("web.codex.sourcesCount");
         boolean rawCodexObserved = rawCodexCount instanceof Number n && n.longValue() > 0L;
+        var legacyRaw = useWeb ? observedLegacyRawSearchResults() : List.<Long>of();
         boolean rawEvidenceObserved = rawCodexObserved || !webDocs.isEmpty() || observedOpenAiRawEvidence()
-                || (vectorDocs != null && !vectorDocs.isEmpty());
+                || legacyRaw.stream().anyMatch(count -> count > 0) || (vectorDocs != null && !vectorDocs.isEmpty());
+        boolean emptyRawObserved = !useRag && codex == SubsystemState.SKIPPED_BY_POLICY
+                && legacy == SubsystemState.EXECUTED_NO_EVIDENCE && !legacyRaw.isEmpty()
+                && legacyRaw.stream().allMatch(count -> count == 0)
+                && subsystemReceipts("web.openai.attempt.runs").isEmpty();
         String deliveryState = !useWeb && !useRag ? "NOT_REQUESTED"
                 : hasEvidenceDelivered ? "DELIVERED_TO_ANSWER"
                 : promotedCount > 0L ? "PROMOTED_WITHHELD_AT_RELEASE"
-                : rawEvidenceObserved ? "FILTERED_BEFORE_PROMPT" : "NO_RAW_RESULTS";
+                : promptContextObserved ? "PROMPT_CONTEXT_WITHOUT_PROMOTION"
+                : emptyPromptObserved && rawEvidenceObserved ? "FILTERED_BEFORE_PROMPT"
+                : emptyPromptObserved && emptyRawObserved ? "NO_RAW_RESULTS" : "NOT_OBSERVED";
         TraceStore.put("chat.evidence.deliveryState", deliveryState);
         TraceStore.put("rag.attribution.contributingLanes", delivered
                 ? contributingLanes(evidence, webDocs, freshWeb, codex, legacy, beforeCompression) : null);
@@ -11270,6 +11440,47 @@ public class ChatWorkflow {
         Object requestHash = TraceStore.searchCorrelation(TraceStore.context()).get("requestId");
         return requestHash != null && rows.stream().anyMatch(row -> requestHash.equals(row.get("requestId"))
                 && ChatWorkflowRequestTraceEnvelope.openAiSearchReturnedEvidence(row));
+    }
+
+    private static List<Long> observedLegacyRawSearchResults() {
+        Object requestId = TraceStore.searchCorrelation(TraceStore.context()).get("requestId");
+        if (requestId == null) return List.of();
+        return List.of("web.brave.attempt.runs", "web.naver.filter.runs", "web.exa.attempt.runs",
+                        "web.tavily.attempt.runs", "web.serpapi.attempt.runs").stream()
+                .flatMap(key -> subsystemReceipts(key).stream())
+                .filter(row -> requestId.equals(row.get("requestId")))
+                .filter(row -> Boolean.TRUE.equals(row.get("clientAttemptObserved"))
+                        || Boolean.TRUE.equals(row.get("providerReceiptObserved"))
+                        || Boolean.TRUE.equals(row.get("cacheHit")))
+                .map(ChatWorkflow::parsedLegacyRawCount).toList();
+    }
+
+    // Keep unknown attempts in the aggregate so a successful empty response cannot mask a failure or cache reuse.
+    private static long parsedLegacyRawCount(Map<?, ?> row) {
+        if (Boolean.TRUE.equals(row.get("cacheHit")) || !Boolean.TRUE.equals(row.get("providerReceiptObserved"))
+                || observedCount(row.get("httpStatus")) != 200) return -1;
+        String provider = Objects.toString(row.get("provider"), "");
+        String outcome = Objects.toString(row.get("outcome"), "");
+        long count = observedCount(row.get("naver".equals(provider) ? "rawCount" : "returnedCount"));
+        return switch (provider) {
+            case "brave" -> "OK".equals(outcome) && (count > 0 || "true_zero".equals(row.get("failureReason")))
+                    ? count : -1;
+            case "naver" -> switch (Objects.toString(row.get("failureClass"), "")) {
+                case "TRUE_ZERO" -> count == 0 ? 0 : -1;
+                case "NONE", "FILTER_ZERO" -> count > 0 ? count : -1;
+                default -> -1;
+            };
+            case "exa" -> switch (outcome) {
+                case "TRUE_ZERO" -> count == 0 ? 0 : -1;
+                case "OK", "FILTER_ZERO" -> count > 0 ? count : -1;
+                default -> -1;
+            };
+            default -> -1;
+        };
+    }
+
+    private static long observedCount(Object value) {
+        return value instanceof Number count && count.longValue() >= 0 ? count.longValue() : -1;
     }
 
     private static List<Map<?, ?>> subsystemReceipts(String key) {

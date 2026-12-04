@@ -179,8 +179,12 @@ def cmd_check(args) -> tuple[dict, int]:
         return {"schemaVersion": SCHEMA, "verdict": "reject:empty-patch",
                 "slug": slug, "checks": checks}, 5
 
-    # 6. whitelist + thresholds
+    # 6. patch identity, whitelist, and thresholds
     patch_path = node_dir / (slug + ".patch")
+    if manifest.get("activePatch") != patch_path.name:
+        return {"schemaVersion": SCHEMA,
+                "verdict": "reject:active-patch-mismatch", "slug": slug,
+                "checks": checks}, 5
     paths = [f.get("path") for f in manifest.get("files") or []
              if isinstance(f, dict) and f.get("path")] or _patch_paths(patch_path)
     checks["targetPaths"] = paths

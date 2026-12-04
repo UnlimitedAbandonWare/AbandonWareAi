@@ -696,6 +696,36 @@ class EndToEndCliTest(unittest.TestCase):
             self.assertNotIn("private-", body)
             self.assertEqual(result["knownScriptMentions"], {})
 
+    def test_tool_summary_reports_desktop_projection_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().isoformat()
+            self._write_session(tmp, f"rollout-{today}T00-00-00-mixed.jsonl", [
+                _exec_event("t", "git status"),
+                {"type": "commandExecution", "status": "completed", "command": "private-command"},
+                {"type": "commandExecution", "status": "failed", "aggregatedOutput": "private-output"},
+                {"type": "commandExecution", "status": "inProgress"},
+                {"type": "mcpToolCall", "status": "failed", "server": "private-server"},
+                {"type": "contextCompaction"},
+            ])
+            self._write_session(tmp, f"rollout-{today}T00-10-00-desktop.jsonl", [
+                {"type": "userMessage", "text": "private-message"},
+            ])
+            output = Path(tmp) / "report.json"
+            self.assertEqual(friction.main([
+                "--tool-summary", "--sessions-dir", tmp, "--repo-root", tmp,
+                "--json-out", str(output),
+            ]), 0)
+            body = output.read_text(encoding="utf-8")
+            result = json.loads(body)
+            self.assertEqual(result["commands"], 1)
+            self.assertEqual(result["desktopProjection"], {
+                "files": 2,
+                "commandRecords": {"recorded": 3, "completed": 1, "failed": 1},
+                "mcpToolRecords": {"recorded": 1, "completed": 0, "failed": 1},
+                "compactionRecords": 1,
+            })
+            self.assertNotIn("private-", body)
+
     def test_tool_summary_counts_completed_mcp_families_without_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             today = date.today().isoformat()

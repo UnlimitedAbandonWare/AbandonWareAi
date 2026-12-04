@@ -25,11 +25,26 @@ export class SelfFixLoopService {
               private readonly gate: SecretGateService, private readonly sandbox: SandboxRunnerService,
               private readonly metrics: MetricsService, private readonly gpu: GpuSamplerService) {}
 
-  persist(run: RunRecord): void {
-    fs.writeFileSync(this.cfg.dataPath('runs', `${run.runId}.json`), JSON.stringify(run, null, 1), 'utf8');
+  persist(run: RunRecord & { localAnalysis?: true }): void {
+    const file = this.cfg.dataPath('runs', `${run.runId}.json`);
+    const payload = JSON.stringify(run, null, 1);
+    if (!run.localAnalysis) {
+      fs.writeFileSync(file, payload, 'utf8');
+      return;
+    }
+    // A restart must see a complete receipt, even if it interrupts a status update.
+    const pending = `${file}.tmp`;
+    const fd = fs.openSync(pending, 'w');
+    try {
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(pending, file);
   }
 
-  async execute(run: RunRecord): Promise<RunRecord> {
+  async execute(run: RunRecord & { localAnalysis?: true }): Promise<RunRecord> {
     const task = run.task; const L = this.cfg.cfg.loop;
     const maxIt = Math.min(task.maxIterations || L.maxIterations, 8);
     const t0 = Date.now(); // ARCH-06: whole-run wall-clock budget (config loop.runBudgetMs, default 30 min)
@@ -45,12 +60,22 @@ export class SelfFixLoopService {
     run.status = 'running'; this.persist(run);
     this.metrics.emit({ runId: run.runId, type: 'run_start', data: { source: task.source, mode: task.mode, hasTest: !!task.testCommand } });
     try {
+      if (run.localAnalysis && !(['positive', 'neutral'] as const).every((branch) => {
+        const agent = this.cfg.cfg.agents[branch];
+        try {
+          const url = new URL(agent.baseUrl || '');
+          return agent.provider === 'ollama' && url.protocol === 'http:' &&
+            ['127.0.0.1', '[::1]'].includes(url.hostname);
+        } catch { return false; }
+      })) {
+        run.status = 'blocked'; run.error = 'local_provider_required'; return run;
+      }
       const { decision: g } = new LocalGatekeeper(this.gate).evaluateTask(task); run.gate = g;
       this.metrics.emit({ runId: run.runId, type: 'gate', data: { sensitive: g.sensitive, allowed: g.allowed, needsUserOk: g.needsUserOk, reasons: g.reasons } });
       if (!g.allowed) { run.status = 'blocked'; run.error = g.reasons.join('; '); return run; }
       if (g.needsUserOk) { run.status = 'blocked'; run.error = `needs_user_ok: ${g.reasons.join('; ')}`; return run; }
       if (g.sensitive) {
-        const op = await this.withBudget(() => this.br.localPermissionOpinion(g.redactedGoal), deadline);
+        const op = await this.withBudget(() => this.br.localPermissionOpinion(g.redactedGoal, deadline), deadline);
         this.metrics.emit({ runId: run.runId, type: 'gate', data: { localGatekeeper: op.allow, reason: op.reason.slice(0, 300) } });
         if (/\bollama_no_retry\b/i.test(op.llm?.error || '')) { run.status = 'escalated'; run.error = op.llm.error; return run; }
         if (!op.allow) { run.status = 'blocked'; run.error = `local_gatekeeper_denied: ${op.reason}`; return run; }
@@ -63,13 +88,13 @@ export class SelfFixLoopService {
         const it: IterationRecord = { n }; run.iterations.push(it);
         const priors = compressIters(run.iterations.slice(0, -1)); // ARCH-05: bounded ledger view w/ risk-state line
         // (+) positive explore — web search only with redacted text, never for sensitive tasks
-        const p = await this.withBudget(() => this.br.positive(task, goal, priors, !g.sensitive), deadline);
+        const p = await this.withBudget(() => this.br.positive(task, goal, priors, !g.sensitive && !run.localAnalysis, deadline), deadline);
         it.positive = p.out; this.emitBranch(run.runId, n, it.positive);
         if (/\bollama_no_retry\b/i.test(it.positive?.llm?.error || '')) { run.status = 'escalated'; run.error = it.positive.llm.error; break; }
         // (=) neutral implement — sees original files plus the cumulative patch state (ARCH-04)
         const files = this.relevantFiles(task) + this.cumulativeBlock(applied);
         const hint = [correction?.hint, workspaceHint].filter(Boolean).join('\n');
-        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, hint || undefined), deadline);
+        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, hint || undefined, deadline), deadline);
         const { files: proposed, addressedRisks } = it.neutral.parsed || {};
         if (proposed !== undefined && (!Array.isArray(proposed) ||
           proposed.some((f) => !f || typeof f.content !== 'string'))) {
@@ -142,7 +167,7 @@ export class SelfFixLoopService {
         if (it.verdict.decision === 'escalate') { run.status = 'escalated'; break; }
         correction = seenFailures.has(signature) ? { signature, hint: this.repeatedFailureHint(it) } : undefined;
         seenFailures.add(signature);
-        const fa = await this.withBudget(() => this.br.failureAnalysis(goal, it, correction?.hint), deadline);
+        const fa = await this.withBudget(() => this.br.failureAnalysis(goal, it, correction?.hint, deadline), deadline);
         if (/\bollama_no_retry\b/i.test(fa?.llm?.error || '')) { run.status = 'escalated'; run.error = fa.llm.error; break; }
         it.failureAnalysis = [correction?.hint, fa.text].filter(Boolean).join('\n');
       }

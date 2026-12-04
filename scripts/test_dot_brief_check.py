@@ -71,6 +71,15 @@ class BriefCase(unittest.TestCase):
         self.assertIn("VERDICT: PASS", r.stdout)
         self.assertIn("targets=3/3", r.stdout)
 
+    def test_explicit_write_scope_excludes_read_only_references_from_lease_scan(self):
+        scan = self.repo / "scripts/lease_conflict_autoflow.py"
+        scan.write_text("import json, sys\nprint(json.dumps({'blockedTargets': sys.argv[sys.argv.index('--targets')+1:]}))\n",
+                        encoding="utf-8")
+        text = GOOD_BRIEF + "\n- files_write: scripts/work_journal.py\n\n## Reference only\n- main/java/com/example/lms/service/FactVerifierService.java\n"
+        result = self.run_check(text, "--json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["lease"]["blocked"], ["scripts/work_journal.py"])
+
     def execution_contract(self):
         route = {"route": "chatgpt-oauth:gpt-5.6-luna",
                  "classification": "remote-oauth", "evidence": "catalog:1"}

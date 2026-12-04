@@ -2,6 +2,7 @@ package com.example.lms.service;
 
 import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.orchestration.OrchestrationSignals;
+import com.example.lms.search.RequestTrace;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.rag.QueryUtils;
@@ -85,6 +86,7 @@ final class ChatVectorRetrievalStep {
 
     private static Result skipped(List<Content> topDocs, String reason) {
         com.example.lms.service.rag.LangChainRAGService.observeVectorSkip(reason);
+        RequestTrace.emit("retrieval", "vector_skipped", "reason=" + reason);
         return new Result(List.of(), topDocs, "vector_skipped");
     }
 }

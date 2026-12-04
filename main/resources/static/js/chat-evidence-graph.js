@@ -369,7 +369,10 @@
     }
     if (!source.cited) inspector.append(element('p', '본문 인용 위치 미확인'));
     inspector.append(element('p', '원문 발췌 미제공', 'citation-excerpt-note'));
-    if (/^줄 \d+(?:–\d+)?$/.test(source.locator)) inspector.appendChild(element('p', source.locator));
+    const attachmentLocation = source.sourceType === 'attachment'
+      ? source.locator.match(/(?:^|#)(L\d+-\d+:\d+-\d+|P\d+|chunk:\d+)(?: json:.*)?$/)?.[1] : '';
+    const location = attachmentLocation || (/^줄 \d+(?:–\d+)?$/.test(source.locator) ? source.locator : '');
+    if (location) inspector.appendChild(element('p', location, 'citation-source-location'));
     if (includeOriginal && source.url) inspector.appendChild(sourceOriginal(source));
     if (source.classification) {
       const facts = element('details', '', 'source-technical');

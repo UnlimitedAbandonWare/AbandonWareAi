@@ -451,11 +451,13 @@ def check_brief(text: str, root: Path, do_lease: bool):
                 soft_anti.append(name)
     lease = {"status": "skipped", "reason": "disabled", "blocked": []}
     if do_lease:
+        from orch.intent.intent import brief_paths
+
         paths = sorted({c for t in targets for c in t["candidates"]
                         if (root / c).is_file()} |
                        {t["display"] for t in targets
                         if t["kind"] == "path" and (root / t["display"]).is_file()})
-        lease = lease_scan(root, paths)
+        lease = lease_scan(root, brief_paths(text, undeclared=paths))
     dispatch = dispatch_lint(text)
     hold_without_wait = bool(LEASE_HOLD_RE.search(text)
                              and not LEASE_WAIT_RE.search(text))

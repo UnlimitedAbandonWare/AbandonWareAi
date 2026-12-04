@@ -132,6 +132,28 @@ class PluginUsageLintTests(unittest.TestCase):
         self.assertIn("openai-key", res["secretPatterns"])
         self.assertNotIn(fake, proc_safe(res))
 
+    def test_secret_canaries_never_appear_in_usage_diagnostics(self):
+        marker = "SyntheticCanary"
+        fake = "sk-" + marker + "X" * 18
+        cases = {
+            "glm-valid": f"GLM=USED(2/3, marker ok, {fake})",
+            "glm-bad-status": f"GLM={fake}",
+            "glm-malformed": f"- GLM {fake}",
+            "plugin-valid": f"- Plugin: USED({fake})",
+            "plugin-bad-status": f"- Plugin: {fake}",
+            "plugin-malformed": f"- Plugin {fake}",
+            "plugin-name": f"- Plugin {fake}: USED",
+        }
+        for case, line in cases.items():
+            with self.subTest(case=case):
+                code, res = run_lint(GOOD.replace("- Browser: NOT_USED", line))
+                self.assertEqual(code, 3)
+                self.assertEqual(res["verdict"], "SECRET")
+                self.assertIn("openai-key", res["secretPatterns"])
+                serialized = proc_safe(res)
+                self.assertFalse(fake in serialized or marker in serialized,
+                                 "usage diagnostics echoed a canary or its truncated marker")
+
     def test_task_owned_artifact_filename_is_not_a_secret(self):
         code, res = run_lint(GOOD + "Evidence: data/task-owned-diff-summary.json\n")
         self.assertEqual(code, 0, res)
@@ -168,6 +190,12 @@ class PluginUsageLintTests(unittest.TestCase):
         code, res = run_lint(path="no/such/report-zzz.md")
         self.assertEqual(code, 4)
         self.assertEqual(res["verdict"], "NO_INPUT")
+
+    def test_missing_file_diagnostic_does_not_echo_path(self):
+        fake = "sk-" + "MissingFileCanary" + "X" * 18
+        code, res = run_lint(path=f"no/such/{fake}.md")
+        self.assertEqual(code, 4)
+        self.assertFalse(fake in proc_safe(res), "missing-file diagnostic echoed the path")
 
     def test_empty_report_is_format_error(self):
         code, res = run_lint("   \n")

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -36,6 +37,21 @@ class IntentRegistryTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['goal'], '운영 도구 확인')
         self.assertIn('first', (path.parent / 'BOARD.md').read_text(encoding='utf-8'))
         self.assertEqual(row['files_write'], ['scripts/example.py'])
+
+    def test_board_keeps_closed_history_without_scoring_it_as_a_peer(self):
+        owner = self.declare('owner', '--write', 'scripts/real.py')
+        archived = [dict(owner, session_id=f'closed-{index:02d}', status='DONE')
+                    for index in range(25)]
+        stale = dict(owner, session_id='stale', stale=True)
+        with patch.object(self.intent, 'findings_for', wraps=self.intent.findings_for) as findings:
+            self.intent.board(self.root, [owner, stale, *archived])
+        self.assertTrue(findings.call_args_list)
+        self.assertTrue(all(call.args[1] == [owner] for call in findings.call_args_list))
+        board = (self.root / 'BOARD.md').read_text(encoding='utf-8')
+        archive = (self.root / 'BOARD_ARCHIVE.md').read_text(encoding='utf-8')
+        self.assertIn('owner', board)
+        self.assertIn('closed-24', board)
+        self.assertIn('closed-00', archive)
 
     def test_brief_execution_goal_replaces_intake_label_and_keeps_barrier_strict(self):
         brief = self.root / 'brief.txt'

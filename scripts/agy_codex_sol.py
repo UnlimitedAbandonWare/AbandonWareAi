@@ -65,6 +65,9 @@ ALLOWED_ROLES = ("sol-architect", "sol-verifier", "general")
 ALLOWED_SANDBOXES = ("read-only", "workspace-write")
 DEFAULT_TIMEOUT_SEC = 600
 PC_CODEX_CAP = 999  # PC-wide concurrent live codex exec threshold (user 2026-11-16/18: effectively unlimited)
+ROLLOUT_SEARCH_MAX_FILES = 96
+ROLLOUT_READ_MAX_BYTES = 1048576
+THREAD_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 ROLE_TOOLS = {
     "sol-architect": ["codex.exec", "design", "code-generation", "refactor"],
@@ -329,6 +332,213 @@ def _extract_observed_model(events_file: Path) -> str:
                         best_model = candidate.strip()
                     break
     return best_model
+
+
+def _turn_failure_detail(ev: Dict[str, Any]) -> str:
+    containers = [ev]
+    for key in ("error", "msg", "payload", "response"):
+        value = ev.get(key)
+        if isinstance(value, dict):
+            containers.append(value)
+        elif key == "error" and isinstance(value, str) and value.strip():
+            return value
+    for container in containers:
+        for key in ("message", "reason", "detail", "error_message", "error"):
+            value = container.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
+def _normalize_turn_failed_reason(detail: str) -> str:
+    text = re.sub(r"\s+", " ", str(detail or "")).strip()
+    text = _redact_line(text).strip()
+    if len(text) > 180:
+        text = text[:177].rstrip() + "..."
+    return f"turn_failed: {text}" if text else "turn_failed"
+
+
+def _extract_unresolved_turn_failed(events_file: Path) -> str:
+    """Return a normalized reason when the latest terminal turn event is turn.failed."""
+    if not events_file.is_file():
+        return ""
+    pending: Optional[str] = None
+    for line in events_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip().startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("type") or "").strip().lower()
+        if ev_type == "turn.failed":
+            pending = _normalize_turn_failed_reason(_turn_failure_detail(ev))
+        elif ev_type == "turn.completed":
+            pending = None
+    return pending or ""
+
+
+def _codex_sessions_root() -> Path:
+    override = os.environ.get("AGY_CODEX_SESSIONS_DIR")
+    if override:
+        return Path(override)
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        return Path(codex_home) / "sessions"
+    return Path.home() / ".codex" / "sessions"
+
+
+def _iter_rollout_files(sessions_root: Path, max_files: int = ROLLOUT_SEARCH_MAX_FILES) -> List[Path]:
+    files_out: List[Path] = []
+    try:
+        if not sessions_root.is_dir():
+            return files_out
+    except OSError:
+        return files_out
+    try:
+        for current, dirs, files in os.walk(sessions_root):
+            dirs[:] = sorted((name for name in dirs if not name.startswith(".")), reverse=True)
+            for name in sorted(files, reverse=True):
+                if not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                    continue
+                path = Path(current) / name
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                except OSError:
+                    continue
+                files_out.append(path)
+                if len(files_out) >= max_files:
+                    return files_out
+    except OSError:
+        pass
+    return files_out
+
+
+def _rollout_meta_matches(path: Path, thread_id: str) -> bool:
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(16384).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in head.splitlines()[:32]:
+        if '"session_meta"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "session_meta":
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        if payload.get("id") == thread_id or payload.get("thread_id") == thread_id or row.get("thread_id") == thread_id:
+            return True
+    return False
+
+
+def _uuid_v7_rollout_dates(thread_id: str) -> List[dt.date]:
+    compact = thread_id.replace("-", "")
+    if len(compact) != 32 or compact[12] != "7":
+        return []
+    try:
+        epoch_ms = int(compact[:12], 16)
+        utc = dt.datetime.fromtimestamp(epoch_ms / 1000, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return []
+    days = set()
+    for seed in (utc.date(), utc.astimezone().date()):
+        for offset in (-1, 0, 1):
+            days.add(seed + dt.timedelta(days=offset))
+    return sorted(days, reverse=True)
+
+
+def _find_dated_rollout_file(thread_id: str, sessions_root: Path) -> Optional[Path]:
+    for day in _uuid_v7_rollout_dates(thread_id):
+        folder = sessions_root / str(day.year) / f"{day.month:02d}" / f"{day.day:02d}"
+        try:
+            matches = [
+                path for path in folder.glob(f"rollout-*{thread_id}.jsonl")
+                if path.is_file() and not path.is_symlink()
+            ]
+        except OSError:
+            continue
+        if matches:
+            return matches[0]
+    return None
+
+
+def _find_rollout_file(thread_id: str, sessions_root: Optional[Path] = None) -> Optional[Path]:
+    thread_id = str(thread_id or "").strip()
+    if not THREAD_ID_RE.fullmatch(thread_id):
+        return None
+    root = sessions_root or _codex_sessions_root()
+    dated = _find_dated_rollout_file(thread_id, root)
+    if dated is not None:
+        return dated
+    candidates = _iter_rollout_files(root)
+    for path in candidates:
+        if thread_id in path.name:
+            return path
+    for path in candidates:
+        if _rollout_meta_matches(path, thread_id):
+            return path
+    return None
+
+
+def _read_rollout_bounded(path: Path, max_bytes: int = ROLLOUT_READ_MAX_BYTES) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            if size <= max_bytes:
+                return stream.read().decode("utf-8", errors="replace")
+            head_budget = (max_bytes * 3) // 4
+            head_parts: List[bytes] = []
+            head_read = 0
+            while head_read < head_budget:
+                line = stream.readline(head_budget - head_read)
+                if not line:
+                    break
+                head_parts.append(line)
+                head_read += len(line)
+            tail_budget = max_bytes - head_budget
+            stream.seek(max(0, size - tail_budget))
+            tail = stream.read(tail_budget)
+        head = b"".join(head_parts)
+        return head.decode("utf-8", errors="replace") + "\n" + tail.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _extract_rollout_turn_context_model(thread_id: str) -> Tuple[str, str]:
+    """Bounded read-only fallback to the matching rollout file's turn_context.model."""
+    path = _find_rollout_file(thread_id)
+    if path is None:
+        return "", ""
+    model = ""
+    for line in _read_rollout_bounded(path).splitlines():
+        if '"turn_context"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "turn_context":
+            continue
+        containers = []
+        if isinstance(row.get("payload"), dict):
+            containers.append(row["payload"])
+        if isinstance(row.get("turn_context"), dict):
+            containers.append(row["turn_context"])
+        containers.append(row)
+        for container in containers:
+            candidate = container.get("model")
+            if isinstance(candidate, str) and candidate.strip():
+                model = candidate.strip()
+    if not model:
+        return "", ""
+    return model, f"rollout:{path}"
 
 
 def write_temp_prompt(prompt_text: str, tag: str = "task") -> Path:
@@ -696,13 +906,29 @@ def execute_codex_sol(
         thread_id = session_id or _extract_thread_id(events_file)
         checkpoint = _vision_checkpoint(thread_id, proposal, session_dir, exit_code, timed_out) if thread_id else None
         vision_receipt = {"visionCheckpoint": checkpoint} if checkpoint else {}
-        observed_model = _extract_observed_model(events_file)
+        stdout_observed_model = _extract_observed_model(events_file)
+        turn_context_model = ""
+        turn_context_model_source = ""
+        if not stdout_observed_model and thread_id:
+            turn_context_model, turn_context_model_source = _extract_rollout_turn_context_model(thread_id)
+        observed_model = stdout_observed_model or turn_context_model
+        observed_model_source = (
+            "stdout_events" if stdout_observed_model
+            else "rollout_turn_context" if turn_context_model
+            else "not_observed"
+        )
+        turn_failed_reason = _extract_unresolved_turn_failed(events_file)
+        run_ok = exit_code == 0 and not timed_out and not turn_failed_reason
+        failure_reason = turn_failed_reason or (f"exit_code_{exit_code}" if exit_code != 0 else "")
 
         meta = {
-            "ok": exit_code == 0 and not timed_out,
+            "ok": run_ok,
             "action": action,
             "model": model,
             "observedModel": observed_model,
+            "observedModelSource": observed_model_source,
+            "turnContextModel": turn_context_model,
+            "turnContextModelSource": turn_context_model_source,
             "requestedEffort": effort,
             "effort": resolved_effort,
             "role": role,
@@ -717,6 +943,8 @@ def execute_codex_sol(
             "lastMessageChars": len(last_message),
             **vision_receipt,
         }
+        if turn_failed_reason:
+            meta["reason"] = turn_failed_reason
         (session_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
         if timed_out:
@@ -742,6 +970,9 @@ def execute_codex_sol(
                 "timedOut": True,
                 "model": model,
                 "observedModel": observed_model,
+                "observedModelSource": observed_model_source,
+                "turnContextModel": turn_context_model,
+                "turnContextModelSource": turn_context_model_source,
                 "effort": resolved_effort,
                 "threadId": thread_id,
                 "exitCode": exit_code,
@@ -762,14 +993,17 @@ def execute_codex_sol(
             fallback_chain=[model],
             claim_gen=active_count + 1,
             duration_ms=int(duration * 1000),
-            outcome="ok" if exit_code == 0 else "error",
-            failure_reason="" if exit_code == 0 else f"exit_code_{exit_code}",
+            outcome="ok" if run_ok else "error",
+            failure_reason=failure_reason,
             evidence_ref=str(session_dir),
         )
-        return {
-            "ok": exit_code == 0,
+        result = {
+            "ok": run_ok,
             "model": model,
             "observedModel": observed_model,
+            "observedModelSource": observed_model_source,
+            "turnContextModel": turn_context_model,
+            "turnContextModelSource": turn_context_model_source,
             "effort": resolved_effort,
             "role": role,
             "fleetId": fleet_id,
@@ -781,6 +1015,9 @@ def execute_codex_sol(
             "durationSec": round(duration, 2),
             **vision_receipt,
         }
+        if failure_reason:
+            result["reason"] = failure_reason
+        return result
 
     except Exception as e:
         duration = (dt.datetime.now() - start_time).total_seconds()

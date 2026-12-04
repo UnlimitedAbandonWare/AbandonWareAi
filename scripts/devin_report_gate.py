@@ -225,10 +225,35 @@ def render_markdown(result: dict) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Check Devin report.md ledgers")
     parser.add_argument("--root", default=".")
+    parser.add_argument("--report", help="Check only this repository-relative Devin handoff report")
     parser.add_argument("--hours", type=float, default=2.0)
     parser.add_argument("--json", dest="json_path", default="")
     parser.add_argument("--md", dest="md_path", default="")
     args = parser.parse_args(argv)
+    if args.report:
+        root = Path(args.root).resolve()
+        relative = Path(args.report)
+        ledger = relative.parent
+        parents = ledger.parent.as_posix()
+        if (relative.is_absolute() or relative.drive or relative.name.casefold() != "report.md"
+                or not re.fullmatch(r"devin-[A-Za-z0-9_.-]+", ledger.name)
+                or parents not in {"data/agent-handoff", "data/agent-handoff/codex-autonomy"}):
+            parser.error("--report requires a repository-relative Devin handoff report.md")
+        if args.md_path or args.json_path:
+            parser.error("--report writes its format verdict to stdout")
+        report = root / relative
+        try:
+            if report.resolve(strict=True) != report or not report.is_file():
+                raise ValueError("redirected report")
+            with report.open("rb") as stream:
+                content = stream.read(READ_CAP + 1)
+            if len(content) > READ_CAP:
+                raise ValueError("report size exceeds the format check limit")
+        except (OSError, ValueError):
+            parser.error("--report file unavailable, redirected, or oversized")
+        result = _judge(content.decode("utf-8", errors="replace").lstrip("\ufeff"))
+        print(json.dumps({"schema": SCHEMA, "scope": "report-format", **result}, ensure_ascii=False))
+        return 0 if result["ok"] else 1
     result = scan(Path(args.root), args.hours)
     print("scanned=%s skipped=%s checked=%s ok=%s problems=%s blockedNoRetry=%s" % (
         result["scanned"], result["skipped"], result["checked"], result["ok"],

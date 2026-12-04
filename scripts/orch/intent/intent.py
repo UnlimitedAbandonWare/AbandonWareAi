@@ -223,8 +223,10 @@ def findings_for(mine, rows):
 def board(directory, rows):
     def cell(value):
         return str(value).replace('|', '\\|').replace('\n', ' ').replace('\r', ' ')
-    rows = sorted(rows, key=lambda row: (-sum(f['kind'] == 'CONFLICT' for f in findings_for(row, rows)), row['started_at'], row['session_id']))
+    # Closed and stale peers never affect conflict scoring. The full ledger
+    # is still included in the published board and archive.
     open_rows = [r for r in rows if r['status'] in OPEN and not r['stale']]
+    rows = sorted(rows, key=lambda row: (-sum(f['kind'] == 'CONFLICT' for f in findings_for(row, open_rows)), row['started_at'], row['session_id']))
     closed_rows = [r for r in rows if r not in open_rows]
     # Keep open rows plus at most the newest 15 closed/stale rows on BOARD.md to prevent context bloat;
     # full historical closed/stale entries remain archived in BOARD_ARCHIVE.md.
@@ -234,7 +236,7 @@ def board(directory, rows):
     visible_rows = [r for r in rows if r in open_rows or r in recent_closed]
     header = ['# Session Intent Board', '', 'Generated; plans only. Existing source leases remain authoritative.', '', '| Session | Agent | Status | Risk | Goal | Write paths | Outputs |', '|---|---|---|---|---|---|---|']
     def render_row(row):
-        kinds = sorted({f['kind'] for f in findings_for(row, rows)}) if row['status'] in OPEN and not row['stale'] else []
+        kinds = sorted({f['kind'] for f in findings_for(row, open_rows)}) if row['status'] in OPEN and not row['stale'] else []
         values = [row['session_id'], row['agent'], 'STALE' if row['stale'] else row['status'], ','.join(kinds) or '-', row['goal'], ', '.join(row['files_write']), ', '.join(row['outputs'])]
         return '| ' + ' | '.join(cell(v) for v in values) + ' |'
     lines = header + [render_row(r) for r in visible_rows]
@@ -254,12 +256,13 @@ def read_input(path):
     return path, path.read_text(encoding='utf-8-sig')
 
 
-def brief_paths(text):
-    selected, in_allowed = [], False
+def brief_paths(text, *, undeclared=None):
+    selected, in_allowed, declared = [], False, False
     for line in text.splitlines():
         allowed = bool(re.search(r'수정\s*허용|변경\s*허용|files_write|allowed_write_paths|FILES_TOUCHED|쓰기\s*(?:범위|대상)', line, re.I))
         if allowed:
             in_allowed = True
+            declared = True
         elif re.match(r'\s*(?:#{1,6}\s|[-*]\s[^`]*(?:금지|보호|비용|규칙)|W\d+\.)', line):
             in_allowed = False
         if not in_allowed:
@@ -282,6 +285,8 @@ def brief_paths(text):
                 continue
         if allowed and re.match(r'\s*[-*]\s', line):
             in_allowed = False  # Inline allowlist does not absorb subsequent prose.
+    if not declared and undeclared is not None:
+        return undeclared
     selected = list(dict.fromkeys(selected))
     try:
         from scripts.orch.plan import allowed_paths

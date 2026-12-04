@@ -405,6 +405,30 @@ def check_live(url, timeout):
                 "ms": round((time.monotonic() - start) * 1000)}
 
 
+def tool_pick_route(doc):
+    if not isinstance(doc, dict):
+        return {"intent": None, "skill": None, "routeSource": "none"}
+    raw_skill = doc.get("skill")
+    if isinstance(raw_skill, dict):
+        skill = raw_skill.get("name")
+    elif isinstance(raw_skill, str):
+        skill = raw_skill.strip() or None
+    else:
+        skill = None
+    intent = doc.get("intent")
+    source = "static" if skill else "none"
+    fallback = doc.get("routerFallback")
+    if (raw_skill is None and isinstance(fallback, dict)
+            and fallback.get("status") == "resolved"):
+        primary = str(fallback.get("primary") or "").strip()
+        if primary:
+            skill = primary
+            source = "router-fallback"
+            if not intent:
+                intent = fallback.get("intent")
+    return {"intent": intent, "skill": skill, "routeSource": source}
+
+
 def check_tool_pick(root, ask, for_agent=None, uaw_cached_only=True):
     """In-process dot_tool_pick digest — same pick as the CLI, no subprocess."""
     try:
@@ -426,11 +450,12 @@ def check_tool_pick(root, ask, for_agent=None, uaw_cached_only=True):
         return {"status": "warn", "reason": type(exc).__name__}
     if not isinstance(doc, dict):
         return {"status": "warn", "reason": "pick-returned-non-dict"}
-    skill = doc.get("skill")
+    route = tool_pick_route(doc)
     row = {"status": "ok",
-           "intent": doc.get("intent"),
+           "intent": route["intent"],
            "triggerId": doc.get("triggerId"),
-           "skill": skill.get("name") if isinstance(skill, dict) else None,
+           "skill": route["skill"],
+           "routeSource": route["routeSource"],
            "primaryCommand": str(doc.get("primaryCommand") or "")[:160],
            "routeMode": doc.get("routeMode"),
            "verifiedExisting": bool(doc.get("verifiedExisting")),
@@ -555,8 +580,9 @@ def _line_session(c):
 def _line_tool_pick(c):
     if c.get("status") != "ok":
         return "tool-pick    WARN %s" % (c.get("reason") or "?")
-    return "tool-pick    OK   intent=%s skill=%s | %s" % (
+    return "tool-pick    OK   intent=%s skill=%s src=%s | %s" % (
         c.get("intent") or "-", c.get("skill") or "-",
+        c.get("routeSource") or "none",
         (c.get("primaryCommand") or "-")[:140])
 
 

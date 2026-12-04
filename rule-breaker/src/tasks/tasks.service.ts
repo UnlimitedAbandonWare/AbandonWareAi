@@ -31,13 +31,65 @@ export class TasksService implements OnModuleInit {
   onModuleInit(): void { this.recover(); }
 
   submit(input: Partial<RbTask> & { goal: string; nested?: boolean }): RunRecord {
+    return this.enqueue(input);
+  }
+
+  submitLocalAnalysis(requestId: string, goal: string): RunRecord {
+    const runId = `rb-local-${requestId}`;
+    try {
+      return this.get(runId);
+    } catch (err) {
+      if (!(err instanceof NotFoundException)) throw err;
+    }
+    return this.enqueue({ goal, mode: 'dry', source: 'api', requester: 'local-analysis',
+      maxIterations: 1, negativeProvider: 'local' }, runId);
+  }
+
+  localAnalysisReceipt(runId: string) {
+    const run: RunRecord & { localAnalysis?: true } = this.get(runId);
+    if (!run.localAnalysis) throw new NotFoundException();
+    const { status, finishedAt } = run;
+    if (!finishedAt) return { runId, status: status === 'queued' ? 'queued' : 'running' };
+    const last = run.iterations.at(-1);
+    const reasons = ['queue_full', 'queue_wait_timeout', 'interrupted', 'local_provider_required'];
+    const errors = [run.error, last?.positive?.llm.error, last?.neutral?.llm.error, last?.negative?.llm.error]
+      .filter(Boolean).join(' ');
+    let reason = reasons.find((code) => code === run.error);
+    if (!reason && status !== 'accepted') {
+      if (/ollama_no_retry:HTTP 429/.test(errors)) reason = 'provider_rate_limit';
+      else if (/ollama_no_retry:HTTP (401|403)/.test(errors)) reason = 'provider_auth';
+      else if (/timeout|aborted|run_budget_exceeded/i.test(errors)) reason = 'model_timeout';
+      else if (errors && status !== 'blocked') reason = 'model_error';
+    }
+    const candidates = last?.positive?.llm?.ok ? last.positive.parsed?.candidates : undefined;
+    const risks = last?.negative?.llm?.ok ? last.negative.parsed?.risks : undefined;
+    const truncate = (value: string, limit: number) => value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+    const section = (title: string, lines: unknown[]) => {
+      const summaries = lines.flatMap((value) => typeof value === 'string' && value.trim()
+        ? [`- ${truncate(this.gate.redact(value).text.replace(/\s+/g, ' ').trim(), 145)}`] : []);
+      return summaries.length ? [title, ...summaries].join('\n') : '';
+    };
+    const details = [
+      section('검토한 후보', Array.isArray(candidates) ? candidates.slice(0, 2).map((item) => item?.idea) : []),
+      section('반례 및 검증 관점', Array.isArray(risks) ? risks.slice(0, 2).map((item) => item?.claim) : []),
+    ].filter(Boolean);
+    const plan = last?.neutral?.parsed?.plan;
+    const recommendation = typeof plan === 'string' ? truncate(this.gate.redact(plan).text, details.length ? 700 : 1400) : '';
+    return { runId, status, finishedAt, reason, plan: [recommendation, ...details].filter(Boolean).join('\n\n') || undefined };
+  }
+
+  private enqueue(input: Partial<RbTask> & { goal: string; nested?: boolean }, localRunId?: string): RunRecord {
     const task: RbTask = {
       id: randomUUID(), goal: input.goal, context: input.context, workdir: input.workdir, testCommand: input.testCommand,
       mode: input.mode === 'live' ? 'live' : 'dry', maxIterations: input.maxIterations, source: input.source || 'api',
       requester: input.requester, negativeProvider: input.nested === true ? 'local' : input.negativeProvider || 'auto', createdAt: new Date().toISOString(),
     };
     this.maskTask(task); // SEC-06: never persist raw secrets
-    const run: RunRecord = { runId: `rb-${Date.now().toString(36)}-${task.id.slice(0, 6)}`, task, status: 'queued', iterations: [], startedAt: new Date().toISOString() };
+    const run: RunRecord & { localAnalysis?: true } = {
+      runId: localRunId || `rb-${Date.now().toString(36)}-${task.id.slice(0, 6)}`,
+      task, status: 'queued', iterations: [], startedAt: new Date().toISOString(),
+      ...(localRunId ? { localAnalysis: true } : {}),
+    };
     if (input.nested === true) {
       if (this.nestedActive + this.queue.filter((r) => this.nestedIds.has(r.runId) && r.status === 'queued').length >= this.nestedMax) {
         return this.reject(run, 'nested_wait_deadlock');
@@ -46,7 +98,9 @@ export class TasksService implements OnModuleInit {
       return run;
     }
     if (this.queue.filter((r) => !this.nestedIds.has(r.runId)).length >= this.queueMax) return this.reject(run, 'queue_full');
-    this.persistSafe(run); this.queue.push(run); setImmediate(() => this.pump());
+    if (localRunId) this.loop.persist(run); // Persist the stable receipt before starting work.
+    else this.persistSafe(run);
+    this.queue.push(run); setImmediate(() => this.pump());
     return run;
   }
   wait(runId: string): Promise<RunRecord> {

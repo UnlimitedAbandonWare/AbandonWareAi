@@ -132,5 +132,35 @@ class PostToolUseHints(unittest.TestCase):
                     {"exit_code": 2, "stderr": "some other error"})
 
 
+class PostToolUseRegistration(unittest.TestCase):
+    def test_codex_posttooluse_wires_recovery_once_with_unique_status(self):
+        cfg = json.loads((ROOT / ".codex" / "hooks.json").read_text(
+            encoding="utf-8-sig"))
+        groups = [group for group in cfg["hooks"].get("PostToolUse", [])
+                  if group.get("matcher") == "^Bash$"]
+        self.assertEqual(1, len(groups))
+        hooks = groups[0].get("hooks") or []
+        self.assertTrue(any("agent_work_guard.py" in str(hook.get("commandWindows", ""))
+                            for hook in hooks))
+        recovery = [hook for hook in hooks
+                    if "tool_recovery.py" in str(hook.get("commandWindows", ""))]
+        self.assertEqual(1, len(recovery))
+        hook = recovery[0]
+        self.assertEqual("python3 -B .codex/hooks/tool_recovery.py",
+                         hook.get("command"))
+        command_windows = str(hook.get("commandWindows", ""))
+        self.assertTrue(command_windows.startswith("python -B "))
+        self.assertTrue(command_windows.endswith(".codex\\hooks\\tool_recovery.py"))
+        self.assertEqual(5, hook.get("timeout"))
+        self.assertGreaterEqual(hook.get("additionalContextLimit", 0), 256)
+        statuses = []
+        for groups_for_event in cfg["hooks"].values():
+            for group in groups_for_event:
+                for wired in group.get("hooks") or []:
+                    if wired.get("statusMessage"):
+                        statuses.append(wired["statusMessage"])
+        self.assertEqual(1, statuses.count(hook.get("statusMessage")))
+
+
 if __name__ == "__main__":
     unittest.main()

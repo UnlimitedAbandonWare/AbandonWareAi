@@ -4,6 +4,7 @@
 > - Codex(gpt-6.2-sol, effort auto high/ultra)는 Devin과 **동시에 상시** 쓴다: 쓰기 세션 최대 3(파일 비겹침 lease) + 읽기 전용 판정 1. 끝나면 다음 브리프로 새 세션을 돌려가며 연다(rotation). dot 세션 재사용 강제 없음 (2026-11-19 SOL 6.2 승격).
 > - 유지: 파일 비겹침 lease·hot file writer 1명·push/merge/git 쓰기 금지·비가역 삭제 금지·비밀 열람 금지·401/403/429 재시도 금지·모델 경보/self-heal·120분 체크포인트 푸터.
 > - 실제 한도: 공급자 주간 한도(used_percent)·크레딧이 바닥나면 그때만 Devin 단독으로 돌아간다(우리 규칙이 아니라 공급자 한도). 되돌리기: 이 블록 삭제 또는 *.bak-codexrot-20261101 복원.
+> - 범위 명확화(2026-12-04): 위 '쓰기 3 + 판정 1'은 상시 standing default다. 사용자·정본 계획이 명시한 multi-SOL campaign allocation(예: SOL 5 역할 배정)은 해당 campaign 범위 안에서 이 기본값보다 우선한다. 아래 만료된 MAX-WINDOW의 '쓰기 1+판정 1'과 §2의 과거 '최대 2' 문구는 standing cap으로 읽지 않는다.
 > **[MAX-WINDOW 2026-10-18 15:25 ~ 19:25 KST — 사용자 확정, 19:25 KST에 자동 만료]** <!-- MAX-WINDOW-20261018 -->
 > 이 4시간 동안 Codex gpt-6.1-sol 사용 한도가 해제됐다(Astra는 한도 소진이 빨라 쓰지 않음). 창 안에서는 아래 §1 effort 줄·§2 'Codex는 가끔/리셋 뒤에만'·§3 비용 순서의 'Codex 크레딧(가끔)'보다 이 블록이 우선한다.
 > - 모델: [갱신 15:45 KST, MODEL-ALERT, 2026-11-19 SOL 6.2 승격] dispatcher 기본 모델은 **영구 gpt-6.2-sol**(Desktop 번들 codex.exe). Astra = `-Model gpt-6-astra`(또는 `gpt-6.2-astra`, 명시 시에만). 과거 6.1 고정 와전은 교정됨 → **5.6이나 6.1로 내려가지 않음**. 거절·무응답이면 `codex_selfheal.ps1`이 번들 exe 전환/npm @latest 후 같은 모델로 1회 재시도하고 `[MODEL-AUTOFIX]`/`[MODEL-AUTOFIX-FAILED]`, 실제 모델≠요청은 `[MODEL-MISMATCH]` 경보(run meta·채널·`var\grokbot-codex-runs\MODEL_ALERT.txt`).

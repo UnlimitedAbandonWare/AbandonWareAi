@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import typing
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -338,6 +339,71 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
     def test_agy_batch_slice_malformed_list_is_a_structured_error(self):
         result = agy_fleet_mcp.agy_batch_slice(slices='["bad"')
         self.assertEqual(result, {"ok": False, "error": "invalid_batch_inputs"})
+
+    def test_agy_batch_slice_nullable_inputs_are_annotated_optional(self):
+        hints = typing.get_type_hints(agy_fleet_mcp.agy_batch_slice)
+        for name in ("slices", "exists", "hashes"):
+            self.assertEqual(hints[name], typing.Optional[typing.Union[list[str], str]])
+
+    def test_codex_owned_sol_fallback_override_mismatch_is_rejected_without_advance_or_supervisor(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fleet_dir = root / "data/agent-handoff/devin-fleet"
+            fleet_dir.mkdir(parents=True)
+            plan = fleet_dir / "fixture.plan.json"
+            manifest = fleet_dir / "fixture.fleet-progress.json"
+            plan.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+            manifest.write_text(json.dumps({
+                "schema": agy_fleet_mcp.progress.SCHEMA,
+                "plan": str(plan),
+                "planSha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+                "executionOwner": "codex",
+                "slots": 20,
+                "solFallbackPolicy": {"enabled": True, "maxConcurrent": 2,
+                                       "reserveVerifierSlots": 1, "dynamicPool": True,
+                                       "enableBundling": False},
+                "jobs": {},
+            }), encoding="utf-8")
+            with patch.object(agy_fleet_mcp, "ROOT", root), \
+                    patch.object(agy_fleet_mcp, "_run_script") as run, \
+                    patch.object(agy_fleet_mcp.progress, "report") as report, \
+                    patch.object(agy_fleet_mcp.progress, "start_handoff") as start:
+                reply = agy_fleet_mcp.agy_fleet_launch(
+                    str(plan), manifest_path=str(manifest), auto_sol_fallback=True, max_sol_fallback=3)
+        self.assertEqual(reply, {"ok": False, "reason": "manifest-plan-or-settings-changed"})
+        run.assert_not_called()
+        report.assert_not_called()
+        start.assert_not_called()
+
+    def test_codex_owned_sol_fallback_override_is_normalized_before_comparison(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fleet_dir = root / "data/agent-handoff/devin-fleet"
+            fleet_dir.mkdir(parents=True)
+            plan = fleet_dir / "fixture.plan.json"
+            manifest = fleet_dir / "fixture.fleet-progress.json"
+            plan.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+            manifest.write_text(json.dumps({
+                "schema": agy_fleet_mcp.progress.SCHEMA,
+                "plan": str(plan),
+                "planSha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+                "executionOwner": "codex",
+                "slots": 20,
+                "solFallbackPolicy": {"enabled": True, "maxConcurrent": 4,
+                                       "reserveVerifierSlots": 1, "dynamicPool": True,
+                                       "enableBundling": False},
+                "jobs": {},
+            }), encoding="utf-8")
+            with patch.object(agy_fleet_mcp, "ROOT", root), \
+                    patch.object(agy_fleet_mcp, "_run_script") as run, \
+                    patch.object(agy_fleet_mcp.progress, "report", return_value={"ok": True, "status": "HOLD"}) as report, \
+                    patch.object(agy_fleet_mcp.progress, "start_handoff") as start:
+                reply = agy_fleet_mcp.agy_fleet_launch(
+                    str(plan), manifest_path=str(manifest), auto_sol_fallback=True, max_sol_fallback=99)
+        self.assertEqual(reply, {"ok": True, "status": "HOLD"})
+        report.assert_called_once()
+        run.assert_not_called()
+        start.assert_not_called()
 
     def test_evidence_batch_exact_lookup_and_unicode_budget(self):
         ids = ["20261126-153000-fake-run-id-aaaaaa", "20261126-153000-fake-run-id-bbbbbb"]

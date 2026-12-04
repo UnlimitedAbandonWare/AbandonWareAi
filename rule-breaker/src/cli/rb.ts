@@ -2,6 +2,8 @@
 /* Rule Breaker CLI — used by Devin / Codex / Antigravity / DOT / Hermes as a sub-agent entrypoint.
    rb health | rb run --goal "..." [--workdir D --test "npm test" --live --source codex --max 3 --local-negative] [--no-wait]
    rb get <runId> | rb metrics | rb smoke | rb mcp (JSON-RPC stdio server for MCP clients) */
+import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
 const BASE = process.env.RB_URL || 'http://127.0.0.1:18290';
 
 export interface CliArgs { cmd?: string; positional: string[]; opts: Record<string, string | true> }
@@ -26,6 +28,21 @@ async function call(method: string, p: string, body?: unknown) {
   const t = await r.text();
   if (!r.ok) throw new Error(`HTTP ${r.status} ${p}`);
   try { return JSON.parse(t); } catch { return t; }
+}
+
+async function callLocalAnalysis(route: string, body?: { requestId: string; goal: string }) {
+  const url = new URL(BASE);
+  if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) || !url.port ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('Rule Breaker analysis requires a literal loopback RB_URL');
+  }
+  const response = await fetch(new URL(`/runs/local-analysis${route}`, url), {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+    redirect: 'error', signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error(`Rule Breaker analysis HTTP ${response.status}`);
+  return response.json();
 }
 function brief(run: any) {
   const last = run.iterations?.[run.iterations.length - 1];
@@ -53,6 +70,26 @@ async function main() {
   if (cmd === 'health') return console.log(JSON.stringify(await call('GET', '/health'), null, 1));
   if (cmd === 'metrics') return console.log(JSON.stringify(await call('GET', '/metrics/summary'), null, 1));
   if (cmd === 'get') return console.log(JSON.stringify(await call('GET', `/runs/${positional[0]}`), null, 1));
+  if (cmd === 'analyze') {
+    if (process.env.RB_NESTED === '1') throw new Error('Nested local analysis is disabled');
+    const file = arg('goal-file');
+    if (!file) throw new Error('A bounded --goal-file is required');
+    const stats = statSync(file);
+    if (!stats.isFile() || stats.size > 8192) throw new Error('A bounded --goal-file is required');
+    const goal = readFileSync(file, 'utf8').trim();
+    if (!goal || Buffer.byteLength(goal) > 8192) throw new Error('A bounded --goal-file is required');
+    const requestId = randomUUID().replace(/-/g, '');
+    try {
+      return console.log(JSON.stringify(await callLocalAnalysis('', { requestId, goal }), null, 1));
+    } catch (err) {
+      throw new Error(`rb-local-${requestId}: ${err instanceof Error ? err.message : 'submission unknown'}`);
+    }
+  }
+  if (cmd === 'analysis-get') {
+    const runId = positional[0];
+    if (!/^rb-local-[0-9a-f]{32}$/.test(runId || '')) throw new Error('A local analysis run ID is required');
+    return console.log(JSON.stringify(await callLocalAnalysis(`/${runId}`), null, 1));
+  }
   if (cmd === 'mcp') {
     const { serveMcpStdio } = require('./mcp-stdio') as typeof import('./mcp-stdio');
     return serveMcpStdio({ base: BASE });
@@ -68,7 +105,7 @@ async function main() {
     console.log(JSON.stringify(wait ? (flag('full') ? r : brief(r)) : r, null, 1));
     process.exit(wait ? (r?.status === 'accepted' ? 0 : 1) : (['failed', 'error', 'blocked', 'escalated'].includes(r?.status) ? 1 : 0));
   }
-  console.log('usage: rb health | rb run --goal "..." [--workdir D --test CMD --live --source devin|codex|antigravity|dot|hermes --max N --local-negative --no-wait --full] | rb get <runId> | rb metrics | rb smoke | rb mcp');
+  console.log('usage: rb health | rb run --goal "..." [--workdir D --test CMD --live --source devin|codex|antigravity|dot|hermes --max N --local-negative --no-wait --full] | rb get <runId> | rb analyze --goal-file FILE | rb analysis-get RUN_ID | rb metrics | rb smoke | rb mcp');
 }
 if (require.main === module) {
   main().catch((e) => { console.error(String(e?.message || e)); process.exit(1); });

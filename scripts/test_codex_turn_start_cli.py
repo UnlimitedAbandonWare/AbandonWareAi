@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_turn_start_cli as cli  # noqa: E402
@@ -71,6 +72,16 @@ class TurnStartReportTest(unittest.TestCase):
         ctx = cp.get("ctxPack") or {}
         self.assertIn(ctx.get("check"),
                       ("FRESH", "STALE", "MISSING", "unknown"))
+
+
+def test_turn_start_cockpit_collect_disables_queue_index():
+    with patch.object(cli, "_mod") as load_module:
+        cockpit = load_module.return_value
+        cockpit.paths_default.return_value = {"dispatch": ROOT}
+        cockpit.collect.return_value = {}
+        cli.check_cockpit(ROOT, ROOT)
+
+    cockpit.collect.assert_called_once_with({"dispatch": ROOT}, queue_index=False)
 
 
 class TurnStartDevinModelsTest(unittest.TestCase):
@@ -259,6 +270,59 @@ class TurnStartCliFlagsTest(unittest.TestCase):
                     self.assertIn("route:", ctx)
                 else:
                     self.assertNotIn("route:", ctx)
+
+    def test_hook_user_prompt_router_fallback_route_source_and_no_prompt_leak(self):
+        from unittest.mock import patch
+        import dot_tool_pick
+        secret_prompt = "PRIVATE_CANARY_TOKEN_999 asset preservation inventory"
+        pick_doc = {
+            "intent": None,
+            "skill": None,
+            "routerFallback": {
+                "status": "resolved",
+                "intent": "goal-asset-preservation",
+                "primary": "demo1-goal-asset-preservation",
+            },
+        }
+        with patch.object(dot_tool_pick, "pick", return_value=pick_doc):
+            snap = cli.collect_hook_snapshot(
+                ROOT, Path.home() / ".codex", [], "user-prompt",
+                ask=secret_prompt)
+        route = snap["route"]
+        self.assertEqual(route["intent"], "goal-asset-preservation")
+        self.assertEqual(route["skill"], "demo1-goal-asset-preservation")
+        self.assertEqual(route["routeSource"], "router-fallback")
+        self.assertNotIn(secret_prompt, json.dumps(route, ensure_ascii=False))
+
+        raw = cli.render_hook_payload("user-prompt", snap)
+        self.assertLessEqual(len(raw.encode("utf-8")), cli.HOOK_STDOUT_MAX_BYTES)
+        ctx = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("route:", ctx)
+        self.assertIn("skill=demo1-goal-asset-preservation", ctx)
+        self.assertIn("src=router-fallback", ctx)
+        self.assertNotIn(secret_prompt, ctx)
+
+    def test_hook_user_prompt_static_skill_is_name_and_source_static(self):
+        from unittest.mock import patch
+        import dot_tool_pick
+        pick_doc = {
+            "intent": "db-check",
+            "skill": {"name": "demo1-db-agent-cli"},
+        }
+        with patch.object(dot_tool_pick, "pick", return_value=pick_doc):
+            snap = cli.collect_hook_snapshot(
+                ROOT, Path.home() / ".codex", [], "user-prompt", ask="lmsdb")
+        self.assertEqual(snap["route"]["skill"], "demo1-db-agent-cli")
+        self.assertEqual(snap["route"]["routeSource"], "static")
+
+    def test_for_codemode_router_fallback_skill_under_900_bytes(self):
+        rc, out = _run_main([
+            "--ask", "asset preservation inventory", "--for-codemode",
+            "--skip-memsync"])
+        self.assertEqual(0, rc)
+        self.assertIn("pick skill=demo1-goal-asset-preservation", out)
+        self.assertIn("src=router-fallback", out)
+        self.assertLessEqual(len(out.encode("utf-8")), 900)
 
     def test_clip_utf8_lines_handles_multibyte_boundaries(self):
         long_kr = "한글테스트_" * 100

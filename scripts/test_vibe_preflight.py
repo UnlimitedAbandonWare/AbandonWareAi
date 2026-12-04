@@ -178,6 +178,54 @@ class DigestFlagTests(unittest.TestCase):
             self.assertIn("tool-pick    OK   intent=db-check", out2)
             self.assertIn("active-pack  OK   FRESH", out2)
 
+    def test_tool_pick_router_fallback_surfaces_resolved_primary(self):
+        import dot_tool_pick
+        doc = {
+            "intent": None,
+            "triggerId": None,
+            "skill": None,
+            "primaryCommand": "python -B scripts/demo1_vibe_skill_router.py resolve \"asset preservation inventory\"",
+            "routeMode": "read-only",
+            "verifiedExisting": False,
+            "executionStatus": "NOT_RUN",
+            "routerFallback": {
+                "status": "resolved",
+                "intent": "goal-asset-preservation",
+                "primary": "demo1-goal-asset-preservation",
+            },
+        }
+        with unittest.mock.patch.object(dot_tool_pick, "pick", return_value=doc):
+            row = vp.check_tool_pick(ROOT, "asset preservation inventory")
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["intent"], "goal-asset-preservation")
+        self.assertEqual(row["skill"], "demo1-goal-asset-preservation")
+        self.assertEqual(row["routeSource"], "router-fallback")
+        self.assertEqual(row["primaryCommand"], doc["primaryCommand"])
+        self.assertEqual(row["executionStatus"], "NOT_RUN")
+
+    def test_tool_pick_route_source_static_and_none(self):
+        import dot_tool_pick
+        static_doc = {
+            "intent": "db-check",
+            "skill": {"name": "demo1-db-agent-cli"},
+            "primaryCommand": "python -B scripts/db_agent.py preset counts",
+        }
+        with unittest.mock.patch.object(dot_tool_pick, "pick", return_value=static_doc):
+            row = vp.check_tool_pick(ROOT, "lmsdb")
+        self.assertEqual(row["skill"], "demo1-db-agent-cli")
+        self.assertEqual(row["routeSource"], "static")
+
+        unresolved_doc = {
+            "intent": None,
+            "skill": None,
+            "primaryCommand": "python -B scripts/demo1_vibe_skill_router.py resolve \"x\"",
+            "routerFallback": {"status": "not_run", "primary": "demo1-unused"},
+        }
+        with unittest.mock.patch.object(dot_tool_pick, "pick", return_value=unresolved_doc):
+            row = vp.check_tool_pick(ROOT, "x")
+        self.assertIsNone(row["skill"])
+        self.assertEqual(row["routeSource"], "none")
+
     def test_active_pack_stale_and_skip_defaults(self):
         with tempfile.TemporaryDirectory() as td:
             tmp, home = Path(td) / "root", Path(td) / "home"

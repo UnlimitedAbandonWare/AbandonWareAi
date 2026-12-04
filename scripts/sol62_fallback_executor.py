@@ -74,6 +74,14 @@ _AMBIGUOUS_REASON_RE = re.compile(
     re.I,
 )
 _RESULT_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+_ABS_WIN_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:file:///+[A-Za-z]:[\\/]|[A-Za-z]:(?:\\|/(?!/)))[^\s\"'`<>|)\],;]+|\\\\[^\s\"'`<>|)\],;]+"
+)
+_ABS_POSIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/\-])/(?:[A-Za-z0-9._-]+(?:/[^\s\"'`<>|)\],;]*)+|(?:home|Users|tmp|var|etc|opt|usr|root|private|Volumes|mnt|srv|proc|sys|dev)\b)"
+)
+_SAFE_SESSION_REF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_WORKER_FINDINGS_EXCERPT_LIMIT = 1800
 
 
 def _utc_now() -> str:
@@ -723,15 +731,60 @@ def _build_worker_prompt(handoff: dict[str, Any]) -> str:
     )
 
 
+def _redact_verifier_text(text: str) -> str:
+    cleaned = str(trace_mod.redact_text(text) or "")
+    cleaned = _ABS_WIN_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    cleaned = _ABS_POSIX_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    return cleaned
+
+
+def _redact_verifier_obj(val: Any) -> Any:
+    redacted = trace_mod.redact_obj(val)
+    if isinstance(redacted, str):
+        return _redact_verifier_text(redacted)
+    if isinstance(redacted, list):
+        return [_redact_verifier_obj(item) for item in redacted]
+    if isinstance(redacted, dict):
+        return {k: _redact_verifier_obj(v) for k, v in redacted.items()}
+    return redacted
+
+
+def _safe_verifier_session_dir(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return "unknown"
+    redacted = _redact_verifier_text(text)
+    if redacted != text or "[REDACTED]" in redacted or "[REDACTED_PATH]" in redacted:
+        return redacted
+    if _SAFE_SESSION_REF_RE.fullmatch(text) and ".." not in text:
+        return text
+    return "[REDACTED_PATH]"
+
+
+def _worker_findings_excerpt(worker_out: dict[str, Any]) -> str:
+    raw = str(worker_out.get("lastMessage") or "").strip()
+    if not raw:
+        return "(no worker findings in lastMessage)"
+    redacted = _redact_verifier_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+    if len(redacted) <= _WORKER_FINDINGS_EXCERPT_LIMIT:
+        return redacted
+    suffix = "\n… [truncated]"
+    return redacted[:max(0, _WORKER_FINDINGS_EXCERPT_LIMIT - len(suffix))].rstrip() + suffix
+
+
 def _build_verifier_prompt(handoff: dict[str, Any], worker_out: dict[str, Any], worker_result: dict[str, Any]) -> str:
     checks = "\n".join(f"- {c}" for c in handoff["acceptance"])
+    findings_excerpt = _worker_findings_excerpt(worker_out)
+    safe_session_dir = _safe_verifier_session_dir(worker_out.get("sessionDir"))
+    safe_result = _redact_verifier_obj(worker_result)
     return (
         f"# SOL 6.2 #2 Independent Verification: {handoff['worker']}\n"
         "READ-ONLY VERIFICATION: Do NOT modify any repository file, do NOT commit, do NOT invoke Devin.\n"
-        f"- Worker SessionDir: {worker_out.get('sessionDir') or 'unknown'}\n"
+        f"- Worker SessionDir: {safe_session_dir}\n"
         f"- Allowed Scope: {json.dumps(handoff['allowedPaths'])}\n"
         f"- Base Commit: {handoff['baseCommit'] or 'unknown'}\n"
-        f"- Worker Claimed Result:\n{json.dumps(trace_mod.redact_obj(worker_result), ensure_ascii=False, indent=2)[:2400]}\n\n"
+        f"- Worker Claimed Result:\n{json.dumps(safe_result, ensure_ascii=False, indent=2)[:2400]}\n\n"
+        f"## Worker Findings Excerpt (redacted; worker claims are not evidence)\n{findings_excerpt}\n\n"
         f"## Acceptance Checks to Independently Verify\n{checks}\n\n"
         "Inspect the LIVE workspace files and run the acceptance check(s) independently. "
         "Mark PASS only if all checks pass on live files with concrete evidence.\n"

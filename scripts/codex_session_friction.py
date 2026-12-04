@@ -1549,6 +1549,28 @@ def spring_dev_cycle_kpis(rows, state):
             "totals": totals, "byStage": by_stage}
 
 
+def _desktop_projection_counts():
+    return {"files": 0, "compactionRecords": 0,
+            "commandRecords": {"recorded": 0, "completed": 0, "failed": 0},
+            "mcpToolRecords": {"recorded": 0, "completed": 0, "failed": 0}}
+
+
+def _observe_desktop_projection(record, counts):
+    kind = record.get("type")
+    if kind in ("commandExecution", "mcpToolCall"):
+        counts["files"] = 1
+        tools = counts["commandRecords" if kind == "commandExecution" else "mcpToolRecords"]
+        tools["recorded"] += 1
+        status = record.get("status")
+        if status in ("completed", "failed"):
+            tools[status] += 1
+    elif kind == "contextCompaction":
+        counts["files"] = 1
+        counts["compactionRecords"] += 1
+    elif kind in ("agentMessage", "userMessage", "fileChange"):
+        counts["files"] = 1
+
+
 def _observe_bounded_records(data, out, mcp_families):
     session = {"exec_calls": 0, "exec_failed": 0}
     completed = set()
@@ -1556,6 +1578,7 @@ def _observe_bounded_records(data, out, mcp_families):
         if not line.strip():
             continue
         record = decode_record(line, out, warn=False)
+        _observe_desktop_projection(record, out["desktopProjection"])
         payload = record.get("payload")
         if record.get("type") == "compacted":
             out["counters"]["compaction_records"] += 1
@@ -1626,6 +1649,7 @@ def _bounded_summary_tail(path, tail_bytes, known):
     script_calls = {"by_script": defaultdict(_new_script_row), "commands": 0, "failed": 0,
                     "repeat_runs": 0, "repeat_extra_calls": 0, "interactive_waits": 0, "encoding_errors": 0}
     partial = {"script_calls": script_calls, "counters": counters, "tool_summary": defaultdict(_new_script_row),
+               "desktopProjection": _desktop_projection_counts(),
                "outcomes": Counter(),
                "spring_cycle": spring_cycle_rows(),
                "spring_cycle_kpi_state": {name: {"retryCalls": 0, "retrySuccesses": 0}
@@ -1637,6 +1661,7 @@ def _bounded_summary_tail(path, tail_bytes, known):
     known_rows = {name.replace("\\", "/"): _summary_metrics(row) for name, row in scripts.items()
                   if name.replace("\\", "/") in known}
     return {"bytes": amount, "counters": {key: value for key, value in counters.items() if value},
+            "desktopProjection": partial["desktopProjection"],
             "script_calls": script_calls, "outcomes": dict(partial["outcomes"]),
             "spring_cycle": partial["spring_cycle"], "spring_cycle_kpi_state": partial["spring_cycle_kpi_state"],
             "spring_cycle_observations": partial["spring_cycle_observations"],
@@ -1679,6 +1704,7 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
                     out["counters"]["unreadable_files"] += 1
 
     collected = {"script_calls": dict.fromkeys(("commands", "failed", "repeat_extra_calls"), 0),
+                 "desktopProjection": _desktop_projection_counts(),
                  "outcomes": dict.fromkeys(("total", "succeeded", "failed", "neutral"), 0),
                  "spring_cycle": spring_cycle_rows(),
                  "spring_cycle_observations": {},
@@ -1718,6 +1744,7 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
                    "bytesRead": collected.get("bytes", 0)},
         "analysisExecution": cache.report(),
         "toolOutcomes": tool_outcomes(**collected["outcomes"]),
+        "desktopProjection": collected["desktopProjection"],
         "rgNoMatch": rg_no_match,
         "commands": scripts["commands"], "failed": scripts["failed"],
         "repeatExtraCalls": scripts["repeat_extra_calls"],

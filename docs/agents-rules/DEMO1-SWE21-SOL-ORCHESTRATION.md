@@ -12,11 +12,15 @@ For an explicitly prioritized, unstarted read-only P2 run, the installed bridge 
 
 For a pending run with zero attempts and no dispatch receipt, inspect current queue order and admission evidence before attributing a delay. A pool-wide warning applies to an individual run only when its receipt ties the warning to that run. Local pending expiry is recorded as `BLOCKED` with reason `stale_pending_expired`. For a confirmed stop, record the specific cause, last accepted checkpoint, and work still needed. Keep any independently assigned SOL or Devin recovery outcome linked to the original ID and preserve that ID's native result.
 
-## December 2026 promotion and command ownership
+## Desktop command ownership and December 2026 admission
 
-Until the earlier of the SWE-2.1 Max Free cutoff and December 9 KST end of day, Antigravity is the preferred planning and coordination surface when the user has not named another lead. The user operates it through the official client. Use the existing Orchestra signal to hand execution and integration to the Codex Desktop owner of the plan. The promotion ends at 17:00 KST on December 9 under the currently published terms. Model admission still requires the account CLI catalog to report Free. If availability, entitlement or the deadline changes, reassess the lead and capacity with current evidence. Keep the existing plan and results. The standing dispatcher policy fences expired offers and requires current Free entitlement for a legacy model. [Devin Desktop and CLI model terms](https://docs.devin.ai/desktop/models)
+Codex Desktop leads local session history analysis, rule reconciliation, agent allocation, source integration, and local and browser acceptance. Use the installed Desktop completion contract and existing managed queue under the same task and run IDs. The user can select Antigravity to lead planning in its official client. In that case, carry the existing Orchestra signal and task checkpoint into Codex for execution and integration.
 
-## Antigravity commander
+The December 2026 SWE-2.1 Max promotion has a recorded cutoff of 17:00 KST on December 9. The account CLI catalog and the dispatcher admission rules determine Free entitlement and available capacity at execution. Preserve the existing plan and results across a change in entitlement. [Devin Desktop and CLI model terms](https://docs.devin.ai/desktop/models)
+
+<a id="antigravity-commander"></a>
+
+## User-led Antigravity planning
 
 1. Antigravity sets scope, priority and acceptance through the manual Orchestra signal and task ID. The first SOL 6.2 session owns architecture, the task graph, the manifest and integration. It can directly implement critical work in its scope. The second SOL 6.2 session independently checks results and regressions. Assign up to 20 disjoint Devin tasks as dependencies and live admission permit.
 2. Bind the reviewed plan once using `agy_fleet_launch(..., handoff_only=true)` with the task checkpoint and its sibling plan and manifest. The managed handoff defaults to one SOL executor and one reserved verifier. Use `requireNativeDevin: true` where acceptance explicitly requires a native result, including review anchors bound to that result hash. Other eligible work can continue during a hold on the anchor. Preserve existing manifests and accepted receipts.

@@ -64,7 +64,8 @@ export class CodexOAuthProvider {
       const r = (this.deps.spawnSyncFn || spawnSync)(this.cfg.cfg.codex.bin, ['login', 'status'], {
         encoding: 'utf8', timeout: timeoutMs, shell: process.platform === 'win32', windowsHide: true,
       });
-      return /chatgpt/i.test(`${r.stdout || ''}\n${r.stderr || ''}`);
+      return !r.error && r.status === 0 && `${r.stdout || ''}\n${r.stderr || ''}`
+        .split(/\r?\n/).some((line) => /^Logged in using ChatGPT$/i.test(line.trim()));
     } catch { return false; }
   }
 
