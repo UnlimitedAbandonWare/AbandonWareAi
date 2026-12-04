@@ -5,6 +5,73 @@ import json
 import fleet_fallback_metrics as metrics
 
 
+def test_conflicting_exact_rows_cannot_accept_one_registration():
+    records = {"test-run": {"difficulty": "low"}}
+    rows = [
+        {"run_id": "test-run", "state": "PENDING"},
+        {"run_id": "test-run", "state": "DONE", "started": True, "returned": True, "accepted": True},
+    ]
+    for batch in (rows, list(reversed(rows)), [rows[1], rows[1]]):
+        report = metrics.summarize_exact_status(records, batch, now=0)
+        assert report["requested"] == 1
+        assert report["observed"] == 0
+        assert report["ambiguousRunIds"] == 1
+        assert report["acceptedPerRegistrationPct"] == 0
+
+
+def test_latency_delta_requires_same_runs_with_usable_timestamps():
+    records = {run_id: {"createdAt": "2026-12-02T00:00:00Z"} for run_id in ("a", "b")}
+
+    def report(timed_id, seconds):
+        rows = [dict(run_id=run_id, state="DONE", started=True, returned=True, accepted=True)
+                for run_id in records]
+        match = next(row for row in rows if row["run_id"] == timed_id)
+        match["startedAt"] = match["endedAt"] = f"2026-12-02T00:00:{seconds:02}Z"
+        return {"subRuns": {"exactStatus": metrics.summarize_exact_status(records, rows, now=0)}}
+
+    baseline = report("a", 10)
+    disjoint = metrics.compare_metrics(baseline, report("b", 20))["exactStatus"]
+    matched = metrics.compare_metrics(baseline, report("a", 20))["exactStatus"]
+    for metric in ("queueToStartSec", "intakeToEndSecForAccepted"):
+        assert disjoint["latencyMedianSec"][metric]["delta"] is None
+        assert matched["latencyMedianSec"][metric]["delta"] == 10
+
+
+def test_exact_native_start_requires_explicit_launch_evidence():
+    records = {run_id: {} for run_id in ("wrapper", "native", "alternate", "older")}
+    rows = [
+        {"run_id": "wrapper", "state": "RUNNING", "started": True, "nativeStarted": False},
+        {"run_id": "native", "state": "DONE", "started": True, "nativeStarted": True,
+         "returned": True, "accepted": True},
+        {"run_id": "alternate", "state": "DONE", "started": True, "nativeStarted": False,
+         "fallbackProvider": "sol", "returned": True},
+        {"run_id": "older", "state": "RUNNING", "started": True},
+    ]
+    report = metrics.summarize_exact_status(records, rows, now=0)
+    assert report["nativeStartPerRegistrationPct"] == 25
+    assert report["nativeStartEvidence"] == {"reported": 3, "confirmed": 1}
+    assert report["returnedPerStartedPct"] == 50
+    assert report["acceptedPerReturnedPct"] == 50
+
+    legacy_rows = [{key: value for key, value in row.items() if key != "nativeStarted"} for row in rows]
+    legacy = metrics.summarize_exact_status(records, legacy_rows, now=0)
+    assert legacy["nativeStartPerRegistrationPct"] is None
+
+    fully_reported = metrics.summarize_exact_status(
+        records, [*rows[:3], {**rows[3], "nativeStarted": False}], now=0,
+    )
+    old_report = {key: value for key, value in fully_reported.items() if key != "nativeStartEvidence"}
+    old_report["nativeStartPerRegistrationPct"] = 75
+
+    def compare(prior, current):
+        return metrics.compare_metrics({"subRuns": {"exactStatus": prior}},
+                                       {"subRuns": {"exactStatus": current}})["exactStatus"]["ratesPct"]
+
+    assert compare(old_report, fully_reported)["nativeStartPerRegistrationPct"]["delta"] is None
+    assert compare(report, fully_reported)["nativeStartPerRegistrationPct"]["delta"] is None
+    assert compare(fully_reported, fully_reported)["nativeStartPerRegistrationPct"]["delta"] == 0
+
+
 def test_sub_run_report_counts_only_accepted_completions(tmp_path):
     runs = tmp_path / "runs"
     receipts = [
@@ -38,7 +105,8 @@ def test_exact_status_counts_execution_delivery_and_acceptance_separately(tmp_pa
             "id": run_id, "difficulty": level, "createdAt": "2026-12-02T00:00:00Z",
         }), encoding="utf-8")
     rows = [
-        {"run_id": "started", "state": "DONE", "started": True, "returned": True, "accepted": False,
+        {"run_id": "started", "state": "DONE", "started": True, "nativeStarted": True,
+         "returned": True, "accepted": False,
          "startedAt": "2026-12-02T00:00:10Z"},
         {"run_id": "pending", "state": "PENDING", "reason": "model_cooldown_wait"},
         {"run_id": "fallback", "state": "DONE", "fallbackProvider": "junie",

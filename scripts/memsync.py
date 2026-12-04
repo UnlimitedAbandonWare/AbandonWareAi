@@ -12,7 +12,9 @@ Commands
   ack    --agent AGENT --id ID[,ID] [--session TAG] --verdict agree|disagree|question
   print  --agent AGENT [--session TAG]    show peer progress and unread entries
   progress --agent AGENT --session TAG --task TAG --event TAG --if-version N --text "..."
-  status                           heartbeat + counts (json)
+  status                           heartbeat + journal validation (json)
+  repair-journal                   back up and repair a provably invalid tail or stamp
+  tick/status --auto-repair-corrupt attempt the same repair before retrying
 AGENT is grok, devin, dot, or codex (an alias for dot).
 Sources merged each tick (byte-offset tail, dedupe by hash):
   DOT_OUTBOX.md (dot), GROK_INBOX_FOR_DOT.md (grok), FOR_GROK.md (devin/ops),
@@ -23,6 +25,9 @@ Grok session change: --session TAG change | 'sess=TAG' in a GrokBot channel line
 Env overrides: MEMSYNC_REPO, MEMSYNC_CHANNEL, MEMSYNC_HOME, MEMSYNC_TEMP, MEMSYNC_NO_CHANNEL=1
 """
 import argparse, datetime as dt, errno, glob, hashlib, json, os, random, re, subprocess, sys, tempfile, time
+import io
+import uuid
+import zipfile
 
 VERSION = "1.1.1"
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -128,7 +133,7 @@ def wr_atomic(path, text):
             os.close(fd)  # fdopen failed -> fd still ours; do not leak it
             raise
         with f:
-            f.write(text.encode("utf-8"))
+            f.write(text.encode("utf-8") if isinstance(text, str) else text)
             f.flush()
             os.fsync(f.fileno())
         # Windows sharing violations (editor/AV/indexer) are transient; bounded retry with jitter
@@ -472,34 +477,65 @@ def parse_ts(s):
 
 
 # ---------------------------------------------------------------- journal
+class JournalCorrupt(Exception):
+    """A redacted diagnostic. Journal line indexes are one-based."""
+
+    def __init__(self, reason, index=None, key=None, *, duplicate_revision=False):
+        super().__init__(reason)
+        self.diagnostic = {"reason": reason, "index": index, "key": key}
+        self.duplicate_revision = duplicate_revision
+
+
+def _read_optional_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
 class Journal:
-    def __init__(self, p):
+    def __init__(self, p, raw=None):
         self.p = p
+        self.raw = _read_optional_bytes(p.journal) if raw is None else raw
         self.entries = []
+        self.line_numbers = []
+        self.errors = []
         self.ids = set()
         self.session_ids = set()
-        self.corrupt = False
-        try:
-            with open(p.journal, "rb") as f:
-                lines = f.read().split(b"\n")
-        except FileNotFoundError:
-            lines = []
-        for line in lines:
+        last_parsed = 0
+        for index, line in enumerate((self.raw or b"").split(b"\n"), 1):
             if not line.strip():
                 continue
             try:
                 e = json.loads(line)
-                if not isinstance(e, dict) or not all(isinstance(e.get(k), str)
-                    for k in ("id", "agent", "kind", "ts", "text")):
-                    raise ValueError("invalid entry shape")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self.errors.append(JournalCorrupt("malformed_json", index, "journal"))
+                continue
             except (ValueError, RecursionError):
-                self.corrupt = True
+                self.errors.append(JournalCorrupt("invalid_entry", index, "journal"))
+                continue
+            last_parsed = index
+            if not isinstance(e, dict) or not all(isinstance(e.get(k), str)
+                    for k in ("id", "agent", "kind", "ts", "text")):
+                self.errors.append(JournalCorrupt("invalid_entry", index, "journal"))
                 continue
             self.entries.append(e)
+            self.line_numbers.append(index)
             self.ids.add(e["id"])
             if isinstance(e.get("session"), str):
                 self.session_ids.add((e["session"], e["id"]))
+        self.errors = [
+            JournalCorrupt("malformed_json_tail", error.diagnostic["index"], "journal")
+            if error.diagnostic["reason"] == "malformed_json"
+            and error.diagnostic["index"] > last_parsed else error
+            for error in self.errors
+        ]
         self.new = []
+
+    @property
+    def corrupt(self):
+        return bool(self.errors)
 
     def add(self, agent, kind, text, src, ref=None, session=None, force_id=None, at=None, *, experience=None):
         text = norm(_experience_text(text) if (experience is not None or src == "note") else redact(text))
@@ -1086,6 +1122,10 @@ def _materialize(p, st, j):
 # ---------------------------------------------------------------- commands
 def load_state(p):
     st = jload(p.state, {})
+    return _state_defaults(st)
+
+
+def _state_defaults(st):
     if not isinstance(st, dict):
         st = {}
     for key in ("offsets", "acked", "agents"):
@@ -1098,34 +1138,138 @@ PROGRESS_ATTEMPTS = 4
 PROGRESS_LOCK_WAIT = 0.2
 
 
-class JournalCorrupt(Exception):
-    """The journal cannot establish a trustworthy revision."""
+def _stamp_count(stamp):
+    if isinstance(stamp, list) and stamp and type(stamp[0]) is int:
+        return stamp[0]
+    return None
 
 
-def _progress_index(j, st):
-    stamp = st.get("projection")
-    if j.corrupt or (isinstance(stamp, list) and len(stamp) == 2 and type(stamp[0]) is int
-                     and (stamp[0] > len(j.entries) or (
-                         stamp[0] > 0 and j.entries[stamp[0] - 1]["id"] != stamp[1]
-                     ))):
-        raise JournalCorrupt
+def _check_stamp(j, st, field):
+    if field not in st:
+        return
+    stamp = st[field]
+    count = _stamp_count(stamp)
+    if (count is None or len(stamp) != 2 or not 0 <= count <= len(j.entries)
+            or stamp[1] != (j.entries[count - 1]["id"] if count else None)):
+        raise JournalCorrupt("projection_stamp_mismatch", count, field)
+
+
+def _progress_index(j, st, *, quarantine=None):
+    if quarantine is None and j.corrupt:
+        raise j.errors[0]
     revisions, events = {}, {}
-    for e in j.entries:
+    for index, e in zip(j.line_numbers, j.entries):
         if e.get("src") != "progress":
             continue
-        try:
-            key = (e["task"], e["agent"], e["session"])
-            event, revision, payload = e["event"], e["revision"], e["payloadHash"]
-            if (not all(isinstance(v, str) and TAG.fullmatch(v) for v in (*key, event))
-                    or e["agent"] not in PROGRESS_AGENTS or event in events
-                    or type(revision) is not int or revision != revisions.get(key, 0) + 1
-                    or not isinstance(payload, str) or not re.fullmatch(r"[0-9a-f]{64}", payload)):
-                raise JournalCorrupt
-        except KeyError as ex:
-            raise JournalCorrupt from ex
-        revisions[key] = revision
-        events[event] = e
+        key = (e.get("task"), e["agent"], e.get("session"))
+        event, revision, payload = e.get("event"), e.get("revision"), e.get("payloadHash")
+        if (not all(isinstance(v, str) and TAG.fullmatch(v) and redact(v) == v for v in (*key, event))
+                or e["agent"] not in PROGRESS_AGENTS):
+            raise JournalCorrupt("invalid_progress_key", index, "progress")
+        current = revisions.get(key, 0)
+        previous = events.get(event)
+        repeated = type(revision) is int and 0 < revision <= current
+        if not isinstance(payload, str) or not re.fullmatch(r"[0-9a-f]{64}", payload):
+            raise JournalCorrupt("invalid_payload_hash", index, key)
+        if previous is not None:
+            original = (previous["task"], previous["agent"], previous["session"],
+                        previous["revision"], previous["payloadHash"])
+            same_attempt = repeated and original == (*key, revision, payload)
+            error = JournalCorrupt("duplicate_event", index, key, duplicate_revision=same_attempt)
+        elif type(revision) is not int or revision != current + 1:
+            error = JournalCorrupt("non_sequential_revision", index, key, duplicate_revision=repeated)
+        else:
+            revisions[key] = revision
+            events[event] = e
+            continue
+        if quarantine is not None and error.duplicate_revision:
+            quarantine.append(error)
+        else:
+            raise error
+    _check_stamp(j, st, "projection")
     return revisions, events
+
+
+def _validate_journal(j, st):
+    _progress_index(j, st)
+    _promo_index(j, st)
+
+
+def _repair_plan(p, j, st):
+    """Return the retained bytes, original suffix, rejected rows and stamp error."""
+    rejected = list(j.errors)
+    for error in rejected:
+        if error.diagnostic["reason"] != "malformed_json_tail":
+            raise error
+    _progress_index(j, {}, quarantine=rejected)
+    retained, suffix = j, b""
+    if rejected:
+        indexes = {error.diagnostic["index"] for error in rejected}
+        first = min(indexes)
+        if any(index > first and index not in indexes for index in j.line_numbers):
+            raise min(rejected, key=lambda error: error.diagnostic["index"])
+        lines = j.raw.split(b"\n")
+        retained = Journal(p, b"\n".join(lines[:first - 1] + [b""]))
+        suffix = b"\n".join(lines[first - 1:])
+    _promo_index(retained, {})
+    stamp_error = None
+    for field in ("projection", "promoProjection"):
+        try:
+            _check_stamp(retained, st, field)
+        except JournalCorrupt as error:
+            count = error.diagnostic["index"]
+            if count is not None and count > len(retained.entries):
+                raise  # The stamp could describe missing committed history.
+            stamp_error = stamp_error or error
+    return retained, suffix, rejected, stamp_error
+
+
+def _repair_backup(p, journal_bytes, state_bytes):
+    # Publish both byte-exact preimages together. An absent input has no archive member.
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as backup:
+        for path, data in ((p.journal, journal_bytes), (p.state, state_bytes)):
+            if data is not None:
+                backup.writestr(os.path.basename(path), data)
+    basename = "journal-repair-" + now().strftime("%Y%m%dT%H%M%S.%f%z")
+    path = os.path.join(p.dir, f"{basename}-{uuid.uuid4().hex}.zip")
+    wr_atomic(path, archive.getvalue())
+    return path
+
+
+def _repair_command(p):
+    receipt = {"status": "clean", "backupPath": None, "quarantinePath": None,
+               "quarantinedCount": 0, "stampRebuilt": False}
+    try:
+        with Lock(p.lock):
+            j = Journal(p)
+            state_bytes = _read_optional_bytes(p.state)
+            try:
+                st = json.loads(state_bytes) if state_bytes is not None else {}
+                if not isinstance(st, dict):
+                    raise ValueError
+            except (ValueError, RecursionError) as error:
+                raise JournalCorrupt("invalid_state", key="state") from error
+            retained, suffix, rejected, stamp_error = _repair_plan(p, j, st)
+            if not rejected and not stamp_error:
+                return 0, receipt
+            receipt["backupPath"] = _repair_backup(p, j.raw, state_bytes)
+            if rejected:
+                quarantine = receipt["backupPath"] + ".quarantine.jsonl"
+                wr_atomic(quarantine, suffix)
+                receipt["quarantinePath"] = quarantine
+                wr_atomic(p.journal, retained.raw)
+                receipt["quarantinedCount"] = len(rejected)
+            if stamp_error:
+                _materialize(p, _state_defaults(st), retained)
+                receipt["stampRebuilt"] = True
+            diagnostic = min(rejected, key=lambda error: error.diagnostic["index"]) if rejected else stamp_error
+            return 0, {**receipt, "status": "repaired", **diagnostic.diagnostic}
+    except JournalCorrupt as error:
+        return 5, {**receipt, "status": "blocked", **error.diagnostic}
+    except (LockBusy, OSError) as error:
+        reason = "storage_busy" if isinstance(error, LockBusy) or _contended(error) else "storage_io"
+        return 5, {**receipt, "status": "error", "reason": reason}
 
 
 def _progress_result(ns, expected, current, reason, attempt, *, status="conflict"):
@@ -1188,42 +1332,35 @@ def _promo_proposal_hash(op, target_id, promo_kind, candidate_id, text, payload,
 
 
 def _promo_index(j, st):
-    stamp = st.get("promoProjection")
-    if j.corrupt or (isinstance(stamp, list) and len(stamp) == 2 and type(stamp[0]) is int
-                     and (stamp[0] > len(j.entries) or (
-                         stamp[0] > 0 and j.entries[stamp[0] - 1]["id"] != stamp[1]
-                     ))):
-        raise JournalCorrupt
+    if j.corrupt:
+        raise j.errors[0]
     revisions, prepared, finalized, by_target = {}, {}, {}, {}
-    for e in j.entries:
+    for index, e in zip(j.line_numbers, j.entries):
         if e.get("src") != "promo":
             continue
-        try:
-            tx_id = e["txId"]
-            target_id = e["targetId"]
-            action = e["action"]
-            proposal_hash = e["proposalHash"]
-            before_rev = e["beforeRevision"]
-            rev = e["revision"]
-            if (not TAG.fullmatch(tx_id) or not TAG.fullmatch(target_id)
-                    or action not in ("PREPARED", "COMMITTED", *PROMO_END_ACTIONS)
-                    or not isinstance(proposal_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", proposal_hash)
-                    or type(before_rev) is not int or before_rev < 0
-                    or type(rev) is not int or rev < 0):
-                raise JournalCorrupt
-        except (KeyError, TypeError) as ex:
-            raise JournalCorrupt from ex
+        tx_id, target_id, action = e.get("txId"), e.get("targetId"), e.get("action")
+        proposal_hash, before_rev, rev = e.get("proposalHash"), e.get("beforeRevision"), e.get("revision")
+        if (not all(isinstance(v, str) and TAG.fullmatch(v) and redact(v) == v for v in (tx_id, target_id))
+                or action not in ("PREPARED", "COMMITTED", *PROMO_END_ACTIONS)):
+            raise JournalCorrupt("invalid_promotion_key", index, "promotion")
+        if not isinstance(proposal_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", proposal_hash):
+            raise JournalCorrupt("invalid_payload_hash", index, target_id)
+        if type(before_rev) is not int or before_rev < 0 or type(rev) is not int or rev < 0:
+            raise JournalCorrupt("non_sequential_revision", index, target_id)
         if action == "PREPARED":
             if tx_id in prepared:
-                raise JournalCorrupt
+                raise JournalCorrupt("duplicate_event", index, target_id)
             prepared[tx_id] = e
         else:
             current_rev = revisions.get(target_id, 0)
-            if tx_id in finalized or before_rev != current_rev or rev != current_rev + 1:
-                raise JournalCorrupt
+            if tx_id in finalized:
+                raise JournalCorrupt("duplicate_event", index, target_id)
+            if before_rev != current_rev or rev != current_rev + 1:
+                raise JournalCorrupt("non_sequential_revision", index, target_id)
             revisions[target_id] = rev
             finalized[tx_id] = e
             by_target.setdefault(target_id, []).append(e)
+    _check_stamp(j, st, "promoProjection")
     return revisions, prepared, finalized, by_target
 
 
@@ -1456,8 +1593,8 @@ def _promo_tx(p, *, agent, op, tx_id, target_id, promo_kind, candidate_id, if_re
                 current_revision=next_rev, receipt={k: commit_e.get(k) for k in ("id", "txId", "targetId", "action", "revision", "proposalHash", "ts")},
                 projection=proj,
             )
-    except JournalCorrupt:
-        return 5, _promo_result(tx_id, target_id, "error", "journal_corrupt")
+    except JournalCorrupt as error:
+        return 5, {**_promo_result(tx_id, target_id, "error", "journal_corrupt"), "diagnostic": error.diagnostic}
     except (LockBusy, OSError) as ex:
         retryable = isinstance(ex, LockBusy) or _contended(ex)
         reason = "storage_busy" if retryable else {errno.EACCES: "access_denied", errno.EPERM: "access_denied", errno.ENOSPC: "disk_full"}.get(ex.errno, "storage_io")
@@ -1526,8 +1663,9 @@ def _progress(p, ns):
                     and current > expected and attempt < PROGRESS_ATTEMPTS):
                 return 4, result
             expected = current  # Safe only for explicitly opted-in append-only progress.
-        except JournalCorrupt:
-            return 5, _progress_result(ns, expected, None, "journal_corrupt", attempt, status="error")
+        except JournalCorrupt as error:
+            result = _progress_result(ns, expected, None, "journal_corrupt", attempt, status="error")
+            return 5, {**result, "diagnostic": error.diagnostic}
         except (LockBusy, OSError) as ex:
             retryable = isinstance(ex, LockBusy) or _contended(ex)
             if not retryable or attempt == PROGRESS_ATTEMPTS:
@@ -1547,7 +1685,7 @@ def tick(p, agent="auto", session=None, quiet=False, print_digest=False):
         st = load_state(p)
         first = not os.path.exists(p.journal)
         j = Journal(p)
-        _progress_index(j, st)  # Keep the last-good projection if the journal regressed.
+        _validate_journal(j, st)  # Keep the last-good projection if the journal regressed.
         sessions = []
         counts = {"outbox": merge_outbox(p, st, j), "inbox": merge_inbox(p, st, j),
                   "channel": merge_channel(p, st, j, sessions), "for_grok": merge_for_grok(p, st, j),
@@ -1591,6 +1729,31 @@ def tick(p, agent="auto", session=None, quiet=False, print_digest=False):
     return hb
 
 
+def _status(p):
+    st = load_state(p)
+    _validate_journal(Journal(p), st)
+    hb = jload(p.heartbeat, {})
+    hb["age_sec"] = int(time.time() - hb.get("epoch", 0)) if hb else None
+    hb["flag"] = os.path.exists(p.flag)
+    return (0 if hb.get("age_sec") is not None and hb["age_sec"] < 900 else 3), hb
+
+
+def _journal_result(run, p, auto_repair):
+    try:
+        return run()
+    except JournalCorrupt as error:
+        if not auto_repair:
+            return 5, {"status": "error", **error.diagnostic}
+    rc, repair = _repair_command(p)
+    if rc:
+        return rc, repair
+    try:
+        rc, result = run()
+    except JournalCorrupt as error:
+        return 5, {"status": "error", **error.diagnostic, "repair": repair}
+    return rc, {**result, "repair": repair}
+
+
 class _ProgressParser(argparse.ArgumentParser):
     def error(self, message):
         # argparse includes the rejected value in some messages.
@@ -1605,6 +1768,7 @@ def main(argv=None):
     agents = (*AGENTS, "codex")
     a = sub.add_parser("tick"); a.add_argument("--agent", default="auto", choices=("auto", *agents))
     a.add_argument("--session", type=_safe_tag); a.add_argument("--print", action="store_true"); a.add_argument("--quiet", action="store_true")
+    a.add_argument("--auto-repair-corrupt", action="store_true", help="Back up and repair eligible journal corruption")
     a = sub.add_parser("note"); a.add_argument("--agent", required=True, choices=agents)
     a.add_argument("--kind", default="NOTE", type=_safe_tag); a.add_argument("--text", required=True)
     a.add_argument("--session", type=_safe_tag)
@@ -1650,7 +1814,9 @@ def main(argv=None):
     a.add_argument("--receipt-ref", default=None)
     a.add_argument("--phase", default="auto", choices=("auto", "prepare", "commit"))
     a = sub.add_parser("promotions"); a.add_argument("--json", action="store_true")
-    sub.add_parser("status")
+    a = sub.add_parser("status")
+    a.add_argument("--auto-repair-corrupt", action="store_true", help="Back up and repair eligible journal corruption")
+    sub.add_parser("repair-journal", help="Back up and repair an eligible corrupt tail or projection stamp")
     ns = ap.parse_args(args)
     if getattr(ns, "agent", None) == "codex":
         ns.agent = "dot"
@@ -1686,13 +1852,12 @@ def main(argv=None):
         try:
             with Lock(p.lock, wait=PROMO_LOCK_WAIT):
                 j, st = Journal(p), load_state(p)
-                _progress_index(j, st)
-                _promo_index(j, st)
+                _validate_journal(j, st)
                 proj = build_promotion_projection(j)
             out(json.dumps(proj, ensure_ascii=False, indent=1))
             return 0
-        except JournalCorrupt:
-            out(json.dumps({"status": "error", "reason": "journal_corrupt"}, ensure_ascii=False))
+        except JournalCorrupt as error:
+            out(json.dumps({"status": "error", "reason": "journal_corrupt", "diagnostic": error.diagnostic}))
             return 5
         except (LockBusy, OSError) as ex:
             out(json.dumps({"status": "error", "reason": "storage_busy" if isinstance(ex, LockBusy) else "storage_io"}, ensure_ascii=False))
@@ -1703,10 +1868,12 @@ def main(argv=None):
         return rc
     if ns.cmd in (None, "tick"):
         agent = getattr(ns, "agent", "auto")
+
+        def run_tick():
+            return 0, tick(p, agent, getattr(ns, "session", None), print_digest=getattr(ns, "print", False))
+
         try:
-            hb = tick(p, agent, getattr(ns, "session", None), print_digest=getattr(ns, "print", False))
-        except SystemExit:
-            raise
+            rc, hb = _journal_result(run_tick, p, getattr(ns, "auto_repair_corrupt", False))
         except Exception as ex:
             log(p, "tick ERROR %r" % ex)
             raise
@@ -1714,17 +1881,23 @@ def main(argv=None):
         try:
             if dig is not None:
                 sys.stdout.buffer.write(dig.encode("utf-8"))
-            elif not getattr(ns, "quiet", False):
+                if "repair" in hb:
+                    print(json.dumps(hb["repair"]), file=sys.stderr)
+            elif rc or "repair" in hb or not getattr(ns, "quiet", False):
                 sys.stdout.buffer.write((json.dumps(hb, ensure_ascii=False) + "\n").encode("utf-8"))
             sys.stdout.buffer.flush()
         except (BrokenPipeError, OSError, ValueError):
             pass  # reader closed the pipe early (e.g. | Select -First); state is already saved
-        return 0
+        return rc
     if ns.cmd in ("note", "ack"):
         with Lock(p.lock):
             j = Journal(p)
             st = load_state(p)
-            _progress_index(j, st)
+            try:
+                _validate_journal(j, st)
+            except JournalCorrupt as error:
+                out(json.dumps({"status": "error", **error.diagnostic}))
+                return 5
             if ns.cmd == "note":
                 experience = None
                 if ns.commit or ns.pattern or ns.pitfall:
@@ -1754,12 +1927,13 @@ def main(argv=None):
                       else _digest(p, st, j, ns.agent, ns.session, projection))
         sys.stdout.buffer.write(digest.encode("utf-8"))
         return 0
-    if ns.cmd == "status":
-        hb = jload(p.heartbeat, {})
-        hb["age_sec"] = int(time.time() - hb.get("epoch", 0)) if hb else None
-        hb["flag"] = os.path.exists(p.flag)
-        out(json.dumps(hb, ensure_ascii=False, indent=1))
-        return 0 if hb.get("age_sec") is not None and hb["age_sec"] < 900 else 3
+    if ns.cmd in ("status", "repair-journal"):
+        if ns.cmd == "status":
+            rc, result = _journal_result(lambda: _status(p), p, ns.auto_repair_corrupt)
+        else:
+            rc, result = _repair_command(p)
+        out(json.dumps(result, ensure_ascii=False, indent=1))
+        return rc
     return 1
 
 

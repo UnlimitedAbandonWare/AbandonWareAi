@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,14 @@ LATEST_RECEIPT_MAX_AGE_SEC = 30 * 60
 OAUTH_RECEIPT_MAX_AGE_SEC = 30 * 60
 MEMSYNC_RECEIPT_MAX_AGE_SEC = 30 * 60
 LIVESTATE_RECEIPT_MAX_AGE_SEC = 24 * 3600
+DEVIN_IDLE_PROBE_BUDGET_SEC = 0.12
+# Match post_boot_health.py's dispatch watch freshness window and clock skew tolerance.
+DEVIN_WATCH_MAX_AGE_SEC = 15 * 60
+DEVIN_WATCH_FUTURE_TOLERANCE_SEC = 5 * 60
+DEVIN_RECEIPT_MAX_BYTES = 256 * 1024
+DEVIN_ACTIVE_INDEX_VERSION = 5
+DEVIN_UNINDEXED_RUN_LIMIT = 32
+DEVIN_BUSY_STATES = {"RUNNING", "DISPATCHING", "PENDING"}
 HOLD_STATES = {"HOLD_MANUAL_STOP", "HOLD_FATAL"}
 POSITIVE_RECEIPT_STATUSES = {
     "attached", "done", "fresh", "healthy", "ok", "ready", "recovered", "running", "success", "up",
@@ -350,12 +359,139 @@ def _pid_create_epoch_fast(pid):
     return None if ticks is None else (ticks - WIN32_EPOCH_OFFSET_TICKS) / 10_000_000.0
 
 
+def _read_devin_receipt(path):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(DEVIN_RECEIPT_MAX_BYTES + 1)
+        if len(raw) <= DEVIN_RECEIPT_MAX_BYTES:
+            payload = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(payload, dict):
+                return payload
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _devin_run_needs_ticker(record, now):
+    if record["state"] in DEVIN_BUSY_STATES:
+        return True
+    verifies = record.get("verifies") or []
+    if isinstance(verifies, list) and any(isinstance(item, dict) and item.get("state") == "RUNNING" for item in verifies):
+        return True
+    # The worker also stays up for a ten-minute late-verdict publication window.
+    if (record["state"] == "NEEDS_CONFIRM" and record.get("verdict") == "PID_GONE_NO_VERDICT"
+            and record.get("reason") in (None, "", "rate_limit_no_replay") and record.get("runDir")):
+        ended = _parse_receipt_epoch(record.get("endedAt"))
+        return ended is not None and 0 <= now - ended < 600
+    return False
+
+
+def _devin_records_busy(runs, ids, now, deadline, limit=None):
+    for count, rid in enumerate(ids):
+        if time.monotonic() >= deadline or (limit is not None and count >= limit):
+            return None
+        if not isinstance(rid, str) or not rid or rid in {".", ".."} or any(c in rid for c in "/\\:"):
+            return None
+        run_dir = runs / rid
+        versions = (_read_devin_receipt(run_dir / "sub-run.json"), _read_devin_receipt(run_dir / "sub-run.json.replica"))
+        valid = [record for record in versions if record and record.get("id") == rid
+                 and isinstance(record.get("state"), str) and type(record.get("storageRevision", 0)) is int]
+        current = max(valid, key=lambda record: record.get("storageRevision", 0), default=None)
+        if current is None:
+            return None
+        if _devin_run_needs_ticker(current, now):
+            return True
+    return False
+
+
+def _devin_state_stamp(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return -1  # The index writer also uses -1 before the run directory exists.
+
+
+def _devin_state_busy(sub_root, now, deadline):
+    runs = sub_root / "runs"
+    index_path = sub_root / "active_index.json"
+    signature = _devin_state_stamp(runs)
+    index_mtime = _devin_state_stamp(index_path)
+    index = _read_devin_receipt(index_path) or {}
+    ids = index.get("ids")
+    if index.get("version") == DEVIN_ACTIVE_INDEX_VERSION and index.get("sig") == signature and isinstance(ids, list):
+        busy = _devin_records_busy(runs, ids, now, deadline)
+    elif signature == -1:
+        busy = False
+    else:
+        # A new or small queue can be checked directly while its index is unavailable.
+        with os.scandir(runs) as entries:
+            ids = (entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+            busy = _devin_records_busy(runs, ids, now, deadline, limit=DEVIN_UNINDEXED_RUN_LIMIT)
+    if busy is False and (signature != _devin_state_stamp(runs) or index_mtime != _devin_state_stamp(index_path)):
+        return None
+    return busy
+
+
+def _probe_idle_devin_sub(sub_root, deadline):
+    row = {"status": "down", "probe": "receipt", "detail": "ticker-queue-unverified",
+           "tickerProcessLive": False, "busyRunsPresent": None, "tickerOrchestrationPositive": False}
+    dispatch = sub_root.parent / "devin-dispatch"
+    now = time.time()
+    try:
+        if not (dispatch / "dispatch.config.json").is_file():
+            return dict(row, detail="dispatcher-config-missing")
+        busy = _devin_state_busy(sub_root, now, deadline)
+        if busy is None:
+            return row
+        row["busyRunsPresent"] = busy
+        if busy:
+            return dict(row, detail="tick-runtime-missing-with-busy-runs")
+        if time.monotonic() >= deadline:
+            return row
+    except (OSError, OverflowError):
+        return row
+
+    watch_path = dispatch / "last-watch.json"
+    try:
+        watch_age = now - watch_path.stat().st_mtime
+    except OSError:
+        return dict(row, detail="ticker-orchestration-unverified")
+    if not -DEVIN_WATCH_FUTURE_TOLERANCE_SEC <= watch_age <= DEVIN_WATCH_MAX_AGE_SEC:
+        return dict(row, detail="ticker-orchestration-unverified")
+    if not isinstance((_read_devin_receipt(watch_path) or {}).get("actions"), list):
+        return dict(row, detail="ticker-orchestration-unverified")
+    return dict(row, status="healthy", detail="ticker-idle-clean", tickerOrchestrationPositive=True,
+                orchestrationSource="last-watch-json", orchestrationAgeSeconds=round(max(0.0, watch_age), 1))
+
+
+def _check_idle_devin_sub(sub_root):
+    # A delayed filesystem read must not hold up Agent Eye or require a child process.
+    deadline = time.monotonic() + DEVIN_IDLE_PROBE_BUDGET_SEC
+    rows = []
+    worker = Thread(target=lambda: rows.append(_probe_idle_devin_sub(sub_root, deadline)), daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if rows:
+        return rows[0]
+    return {"status": "down", "probe": "receipt", "detail": "ticker-idle-probe-timeout",
+            "tickerProcessLive": False, "busyRunsPresent": None, "tickerOrchestrationPositive": False}
+
+
 def _check_devin_sub_receipt():
     env_sub = os.environ.get("DEVIN_SUB_ROOT", "").strip()
     sub_root = Path(env_sub) if env_sub else _default_tools_root() / "devin-sub"
-    payload = _read_json(sub_root / "tick-runtime.json")
+    runtime = sub_root / "tick-runtime.json"
+    payload = _read_devin_receipt(runtime)
     if payload is None:
-        return {"status": "down", "probe": "receipt", "detail": "tick-runtime-missing"}
+        try:
+            runtime.stat()
+        except FileNotFoundError:
+            if not (sub_root / "devin_sub.py").is_file():
+                return {"status": "down", "probe": "receipt", "detail": "devin-sub-script-missing"}
+            return _check_idle_devin_sub(sub_root)
+        except OSError:
+            pass
+        return {"status": "down", "probe": "receipt", "detail": "tick-runtime-unreadable"}
     pid = payload.get("pid")
     if type(pid) is str:
         try:
@@ -391,6 +527,8 @@ def _check_devin_sub_receipt():
                     "probe": "receipt",
                     "detail": "tickRuntimePid=%d;alive=false;pidReused=%s" % (pid, "true" if create_epoch is not None else "unverified"),
                 }
+        if not (sub_root / "devin_sub.py").is_file():
+            return {"status": "down", "probe": "receipt", "detail": "devin-sub-script-missing"}
     return {
         "status": "healthy" if alive else "down",
         "probe": "receipt",
@@ -401,7 +539,7 @@ def _check_devin_sub_receipt():
 def _check_devin_dispatcher_receipt(latest, latest_age, now_epoch, sub):
     disp_dir = _default_tools_root() / "devin-dispatch"
     cfg_ok = (disp_dir / "dispatch.config.json").is_file() and (disp_dir / "devin_dispatch.ps1").is_file()
-    if cfg_ok and sub["status"] == "healthy":
+    if cfg_ok and sub["status"] == "healthy" and sub.get("tickerProcessLive", True):
         return {
             "status": "healthy",
             "probe": "receipt",
@@ -429,7 +567,7 @@ def _check_latest_receipt(service, latest, latest_age):
     return row
 
 
-def _evaluate_services(root, specs, timeout_sec, now_epoch):
+def _evaluate_services(root, specs, timeout_sec, now_epoch, *, ticker=None):
     endpoints = []
     for spec in specs:
         if spec.kind == "tcp":
@@ -440,8 +578,7 @@ def _evaluate_services(root, specs, timeout_sec, now_epoch):
     latest_path = Path(root) / "var" / "post-boot-recovery" / "latest.json"
     latest = _read_json(latest_path)
     latest_age = _receipt_age_seconds(latest or {}, latest_path, now_epoch) if latest is not None else None
-    ticker = None
-    if any(spec.kind == "devin-sub-ticker" or spec.name == "devin-dispatcher" for spec in specs):
+    if ticker is None and any(spec.kind == "devin-sub-ticker" or spec.name == "devin-dispatcher" for spec in specs):
         ticker = _check_devin_sub_receipt()
 
     rows = []
@@ -626,7 +763,8 @@ def ensure_environment(root=None, ensure=False, refresh_meta=False, timeout_sec=
         catalog_mode = "static-fast"
         if not rows or any(row.get("status") != "healthy" for row in rows):
             specs = _service_specs(root_path)
-            rows = _evaluate_services(root_path, specs, timeout_sec, now_epoch)
+            ticker = next((row for row in rows if row["kind"] == "devin-sub-ticker"), None)
+            rows = _evaluate_services(root_path, specs, timeout_sec, now_epoch, ticker=ticker)
             catalog_mode = "recovery-catalog"
         holds = _guard_holds(root_path, [row["id"] for row in rows])
         for row in rows:

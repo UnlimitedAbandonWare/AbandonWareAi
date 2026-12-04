@@ -257,6 +257,27 @@ class AttributionNaturalQueryTest {
     }
 
     @Test
+    void dynamicIdentityCoverageKeepsOnlyTheCompleteKoreanNameWithEitherSpacing() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String first = "https://example.org/overview";
+        String second = "https://example.net/facility";
+        var web = List.of(
+                webDoc(first, "별빛 시민회관은 문화 행사 장소입니다."),
+                webDoc(second, "별빛 시민회관은 시민을 위한 시설입니다."),
+                webDoc("https://example.edu/unrelated", "별빛 전망대와 다른 지역 시민회관이 행사에 참여합니다."),
+                webDoc("https://example.com/longer", "별빛시민회관길은 도로 이름입니다."),
+                webDoc("https://example.edu/fragmented", "별빛 https://example.org/link 시민회관"),
+                Content.from("별빛시민회관은 문화 행사 장소입니다."));
+
+        for (String question : List.of("별빛시민회관이 뭐냐?", "별빛 시민회관이 뭐냐?")) {
+            var result = service.promoteForPromptDetailed(question, web, List.of(), List.of(), QueryDomain.GENERAL, false);
+            assertEquals(5, result.webCitableLocatorCount());
+            assertEquals(List.of(first, second), result.evidence().stream().map(RagEvidenceMetadata::source).toList());
+        }
+    }
+
+    @Test
     void punctuationCannotReuseOneOccurrenceAcrossTwoAnchorGroups() {
         var result = serviceWithThreshold(0.55).promoteForPromptDetailed("젯슨(Jetson) Jetson.Jetson",
                 List.of(webDoc("https://example.org/spec", "Jetson is described in the specification.")),
@@ -292,6 +313,54 @@ class AttributionNaturalQueryTest {
         var held = service.promoteForPromptDetailed(question, web, List.of(), List.of(), QueryDomain.GENERAL, false);
         assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, held.reason());
         assertEquals(List.of(), held.evidence());
+    }
+
+    @Test
+    void scopedAttachmentCoverageExcludesASeparateQuotationInstruction() {
+        String question = "첨부한 문서에 따르면 Atlas 테스트 센서의 샘플링 간격은 몇 밀리초인가요? 근거 문장을 짧게 인용해 주세요.";
+        var local = List.of(Document.from(
+                "Fictional instrument acceptance record\nThe Atlas test sensor sampling interval is 47 milliseconds.",
+                Metadata.from(Map.of("source", "attachment",
+                        "sourceId", "attachment:00000000-0000-0000-0000-000000000001",
+                        "sourceRevision", 1L, "displayName", "calibration.txt",
+                        "documentRole", "reference", "locator", "line 2"))));
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        var productGate = serviceWithThreshold(0.20);
+
+        var unrelated = productGate.promoteForPromptDetailed(question.replace("Atlas", "Comet"),
+                List.of(), List.of(), local, QueryDomain.GENERAL, false, true);
+        assertTrue(unrelated.evidence().isEmpty());
+        var unscoped = productGate.promoteForPromptDetailed(question,
+                List.of(), List.of(), local, QueryDomain.GENERAL, false, false);
+        assertTrue(unscoped.evidence().isEmpty());
+        String additionalQuestion = question.replace("인용해 주세요.", "인용하고 스펙트럼 정합성 기준값도 알려 주세요.");
+        var mixed = productGate.promoteForPromptDetailed(additionalQuestion,
+                List.of(), List.of(), local, QueryDomain.GENERAL, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED, mixed.reason());
+
+        var scoped = productGate.promoteForPromptDetailed(question,
+                List.of(), List.of(), local, QueryDomain.GENERAL, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionStatus.PROMOTED, scoped.status());
+        assertEquals(1, scoped.evidence().size());
+        assertEquals("D1", scoped.evidence().get(0).marker());
+
+        var vector = contentWithMetadata("unrelated-vector", "The sparrow enclosure uses oak.",
+                Map.of("filePath", "fixtures/sparrow.md"));
+        var mixedLanes = productGate.promoteForPromptDetailed(question,
+                List.of(), List.of(vector), local, QueryDomain.GENERAL, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED, mixedLanes.reason());
+
+        requireTwoSources();
+        var corroboration = productGate.promoteForPromptDetailed(question,
+                List.of(), List.of(), local, QueryDomain.GENERAL, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, corroboration.reason());
+
+        var guard = GuardContext.defaultContext();
+        guard.setUserQuery("두 개의 독립 출처로 확인해 주세요. " + question);
+        GuardContextHolder.set(guard);
+        var explicitCorroboration = productGate.promoteForPromptDetailed(question,
+                List.of(), List.of(), local, QueryDomain.GENERAL, false, true);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, explicitCorroboration.reason());
     }
 
     @Test

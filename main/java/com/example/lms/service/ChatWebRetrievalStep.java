@@ -180,7 +180,8 @@ final class ChatWebRetrievalStep {
                         continue;
                     }
                     if (com.example.lms.service.guard.PIISanitizer.containsPrivateData(branch)) continue;
-                    if (Boolean.TRUE.equals(TraceStore.get("web.hardDown"))) break;
+                    if (Boolean.TRUE.equals(TraceStore.get("web.hardDown"))
+                            || WebSearchRetriever.hasTerminalProviderReceipt()) break;
                     var qObj = QueryUtils.buildQuery(branch, sessionIdLong, null, metaHints);
                     var results = searchWeb(qObj, route != DynamicRagRoute.LITE_RAG && shouldUseAnalyzeWeb(metaHints),
                             analyzeWebSearchRetriever, webSearchRetriever);
@@ -398,6 +399,7 @@ final class ChatWebRetrievalStep {
             } catch (RuntimeException failure) {
                 ChatWorkflowTraceSuppressions.traceSuppressed("retrieval.analyzeWeb", failure);
             }
+            if (WebSearchRetriever.hasTerminalProviderReceipt()) return List.of();
         }
         TraceStore.inc("rag.dynamic.searchCalls");
         return standard.retrieve(query);

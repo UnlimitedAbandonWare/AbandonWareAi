@@ -53,9 +53,10 @@ public class NamedEntityValidator {
             "(?<![\\p{L}\\p{N}_])(?<name>[\\p{L}\\p{N}_][\\p{L}\\p{N}_·+&#'’-]{1,29}?)"
                     + "(?=(?<particle>이랑|랑|으로|보다|처럼|에서|에게|한테|은|는|이|가|을|를|과|와|로|의)"
                     + "(?![\\p{L}\\p{N}_]))");
-    private static final Pattern WEB_CITATION_SYNTAX = Pattern.compile(
-            "(?<![\\\\`])\\[W[1-9][0-9]{0,3}\\](?:\\(https?://[^\\s()]+\\)|(?!\\())"
-                    + "(?=\\h*(?:\\[W[1-9]|[|.,;:!?（(。！？]|\\R|\\z))");
+    private static final Pattern ANSWER_CITATION_SYNTAX = Pattern.compile(
+            "(?<![\\\\`])(?:\\[W[1-9][0-9]{0,3}\\](?:\\(https?://[^\\s()]+\\)|(?!\\())"
+                    + "|\\[[DV][1-9][0-9]{0,3}\\](?!\\())"
+                    + "(?=\\h*(?:\\[[WVD][1-9]|[|.,;:!?（(。！？]|\\R|\\z))");
     private static final String DOTTED_VERSION = "[vV]?\\d+\\.\\d+(?:\\.\\d+)*";
     private static final Pattern VERSION_VALUE = Pattern.compile(DOTTED_VERSION);
     private static final String KOREAN_COPULA = "입니다|이다|이에요|예요";
@@ -109,7 +110,7 @@ public class NamedEntityValidator {
     }
 
     public List<String> extractEntities(String text) {
-        var intent = QueryIntentSignals.analyze(text);
+        var intent = QueryIntentSignals.analyze(claimText(text));
         var entities = answerModels(intent);
         entities.addAll(comparisonEntities(intent));
         entities.addAll(properNounEntities(intent.normalizedQuery(), true));
@@ -173,8 +174,7 @@ public class NamedEntityValidator {
         if (answer == null || answer.isBlank()) {
             return List.of();
         }
-        // Citation binding checks the original answer separately. Only scan the claim text for names.
-        var intent = QueryIntentSignals.analyze(WEB_CITATION_SYNTAX.matcher(answer).replaceAll(" "));
+        var intent = QueryIntentSignals.analyze(claimText(answer));
         var models = answerModels(intent);
         var operands = comparisonEntities(intent);
         var properNouns = properNounEntities(intent.normalizedQuery(), true);
@@ -210,6 +210,11 @@ public class NamedEntityValidator {
             traceEntityCheck(checked.size(), checked.size() - missing.size(), excerpts.size(), missing);
         }
         return new ArrayList<>(missing);
+    }
+
+    private static String claimText(String answer) {
+        // Citation binding checks the original answer. Citation markers are not names.
+        return answer == null ? null : ANSWER_CITATION_SYNTAX.matcher(answer).replaceAll(" ");
     }
 
     private static void traceEntityCheck(int checked, int matched, int evidenceInputs, Set<String> missing) {
@@ -273,9 +278,10 @@ public class NamedEntityValidator {
             List<String> requested) {
         LinkedHashSet<String> substitutes = new LinkedHashSet<>();
         if (answer != null && !answer.isBlank()) {
-            collectMismatchedComparisonOperands(comparisonEntities(QueryIntentSignals.analyze(answer)), requested, substitutes);
-            explicitSubstitutionCandidates(answer, question, requested, substitutes);
-            for (String candidate : properNounEntities(answer, true)) {
+            String claim = claimText(answer);
+            collectMismatchedComparisonOperands(comparisonEntities(QueryIntentSignals.analyze(claim)), requested, substitutes);
+            explicitSubstitutionCandidates(claim, question, requested, substitutes);
+            for (String candidate : properNounEntities(claim, true)) {
                 if (!containsEntity(requested, candidate) && !mentionedInText(question, candidate)) {
                     addMissing(substitutes, candidate);
                 }

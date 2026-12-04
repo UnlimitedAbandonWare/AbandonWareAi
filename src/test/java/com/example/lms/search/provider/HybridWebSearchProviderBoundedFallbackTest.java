@@ -54,6 +54,40 @@ import static org.mockito.Mockito.when;
 class HybridWebSearchProviderBoundedFallbackTest {
 
     @Test
+    void siteFilterHostNamesDoNotSatisfyPublicEvidenceFloor() {
+        TraceStore.putInternal("web.publicLight", true);
+        var brave = usableBrave();
+        var naver = usableNaver();
+        String query = "site:atlas.example.org 아틀라스 카르몬";
+        String boilerplate = "Atlas Example official homepage\nURL: https://atlas.example.org/";
+        String about = "Atlas Example organization homepage\nURL: https://atlas.example.org/about";
+        String subject = "아틀라스 카르몬 공식 안내\nURL: https://atlas.example.org/entity";
+        assertFalse(HybridWebSearchProvider.hasSufficientPublicCoverage(query, List.of(boilerplate, about), 3));
+        when(brave.search(query, 3)).thenReturn(List.of(boilerplate, about));
+        var trace = new NaverSearchService.SearchTrace();
+        trace.outcomeClass = "NONE";
+        when(naver.searchWithTraceSync(eq(query), eq(3), any(Duration.class)))
+                .thenReturn(new NaverSearchService.SearchResult(List.of(subject), trace));
+
+        var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+        assertEquals(List.of(subject), result);
+        verify(brave).searchWithMeta(query, 3);
+        verify(naver).searchWithTraceSync(eq(query), eq(3), any(Duration.class));
+    }
+
+    @Test
+    void publicCoverageRequiresBothTheSubjectAndTheRequestedHost() {
+        String query = "SITE:atlas.example.org 아틀라스 카르몬";
+        String scoped = "아틀라스 카르몬 공식 안내\nURL: https://docs.atlas.example.org/entity";
+        String unrelatedHost = "아틀라스 카르몬 공식 안내\nURL: https://unrelated.example.net/entity";
+        String deceptiveHost = "아틀라스 카르몬 공식 안내\nURL: https://notatlas.example.org/entity";
+        assertTrue(HybridWebSearchProvider.hasSufficientPublicCoverage(query, List.of(scoped), 1));
+        assertFalse(HybridWebSearchProvider.hasSufficientPublicCoverage(query, List.of(unrelatedHost), 1));
+        assertFalse(HybridWebSearchProvider.hasSufficientPublicCoverage(query, List.of(deceptiveHost), 1));
+    }
+
+    @Test
     void publicLightRetainsFourDistinctLocatorsAcrossProvidersWhenFourAreRequired() {
         TraceStore.putInternal("web.publicLight", true);
         var guard = GuardContext.defaultContext();

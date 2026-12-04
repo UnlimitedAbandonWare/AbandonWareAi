@@ -18,11 +18,13 @@ if not defined AWX_SPLIT_BUILD_OUTPUTS set "AWX_SPLIT_BUILD_OUTPUTS=1"
 if not defined AWX_BUILD_HOST_ID set "AWX_BUILD_HOST_ID=desktop"
 
 set "ARG=%~1"
+if /I "%~1"=="env" goto collect_mode_args
 if "%ARG%"=="" (
     set "IS_INTERACTIVE=1"
     goto menu_loop
 )
 
+:collect_mode_args
 set "IS_INTERACTIVE=0"
 REM  Collect args after the mode keyword into VIBE_ARGS (note: %* never
 REM  reflects shift in cmd.exe, so remaining args must be rebuilt by loop).
@@ -36,6 +38,7 @@ set "VIBE_ARGS=%VIBE_ARGS% %1"
 shift
 goto collect_args
 :collect_done
+if /i "%ARG%"=="env"      goto run_env
 if /i "%ARG%"=="dot"      goto run_dot
 if /i "%ARG%"=="d"        goto run_dot
 if /i "%ARG%"=="1"        goto run_dot
@@ -88,6 +91,7 @@ exit /b 0
 :print_usage
 echo Usage: Vibe.bat [dot ^| grok ^| grokcli ^| devin ^| check ^| max ^| rag ^| new-dot ^| new-grok ^| desktop ^| help]
 echo        Extra args after the mode are forwarded to the agent launcher.
+echo        Vibe.bat env [recover ^| start ^| status ^| start-missing ^| resume ^| autostart ^| help] [flags]
 exit /b 0
 
 :menu_loop
@@ -130,6 +134,10 @@ if /i "%CHOICE%"=="g" goto new_window_grok
 if /i "%CHOICE%"=="s" goto make_desktop_shortcut
 if /i "%CHOICE%"=="q" goto end
 goto menu_loop
+
+:run_env
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0scripts\post_boot_env_ctl.ps1"%VIBE_ARGS%
+exit /b %ERRORLEVEL%
 
 :run_dot
 echo.

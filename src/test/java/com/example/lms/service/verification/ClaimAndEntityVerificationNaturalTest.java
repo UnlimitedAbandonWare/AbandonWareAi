@@ -97,6 +97,20 @@ class ClaimAndEntityVerificationNaturalTest {
     }
 
     @Test
+    void localCitationMarkersArePresentationMetadataForEntityChecks() {
+        var validator = new NamedEntityValidator();
+        String sentence = "Orchid relay uses 37 watts.";
+        var rawExcerpt = List.of(sentence);
+        assertEquals(List.of(), validator.findUnsupportedEntities(sentence, rawExcerpt));
+        assertEquals(List.of(), validator.findUnsupportedEntities(sentence + " [D1]", List.of("[D1]\n" + sentence)));
+        assertEquals(List.of(), validator.findUnsupportedEntities(sentence + " [D1][V2]", rawExcerpt));
+        assertEquals(List.of("Orchid"), validator.extractEntities(sentence + " [W1] [D1] [V2]"));
+        assertTrue(validator.findUnsupportedEntities("Cedar relay uses 37 watts. [D1]", rawExcerpt).contains("Cedar"));
+        assertTrue(validator.findUnsupportedEntities("D1 relay uses 37 watts.", rawExcerpt).contains("D1"));
+        assertTrue(validator.findUnsupportedEntities(sentence + " \\[D1]", rawExcerpt).contains("D1"));
+    }
+
+    @Test
     void releaseAttributionAndCopulaKeepTheExactVersionUnderReview() {
         var validator = new NamedEntityValidator();
         var evidence = List.of("Spring Boot 3.3.13 is the current patch release.");

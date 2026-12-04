@@ -14,6 +14,11 @@ import re
 import stat
 import time
 
+try:
+    from .session_evidence_cache import AnalysisCache, CACHE_DIR, merge_counts, tool_outcomes
+except ImportError:
+    from session_evidence_cache import AnalysisCache, CACHE_DIR, merge_counts, tool_outcomes
+
 
 DEFAULT_MARKS = Path.home() / "grokbot-tools/toolkit-targeter/state/agy-desktop-workspaces"
 BRAIN_PATH = Path(".gemini", "antigravity", "brain")
@@ -262,7 +267,7 @@ def read_tail(path: Path, expected: os.stat_result, limit: int, counts: dict) ->
         count_record(line, counts, seen, pending)
 
 
-def aggregate(marks: Path, days: int, max_files: int, max_bytes: int) -> dict:
+def empty_counts() -> dict:
     counts = dict.fromkeys(COUNTERS, 0)
     counts["tool_calls"] = dict.fromkeys(TOOL_NAMES, 0)
     counts["other_tool_calls"] = dict.fromkeys(("mcp_prefixed", "unclassified", "missing_name"), 0)
@@ -273,6 +278,19 @@ def aggregate(marks: Path, days: int, max_files: int, max_bytes: int) -> dict:
     counts["planner_usage"] = {"records": 0, **{field: {"sum": 0, "records": 0}
                                                for field in USAGE_FIELDS}}
     counts["request_categories"] = dict.fromkeys((*CATEGORIES, "other"), 0)
+    return counts
+
+
+def _transcript_counts(path, info, max_bytes):
+    counts = empty_counts()
+    read_tail(path, info, max_bytes, counts)
+    return counts if counts["read"] else None
+
+
+def aggregate(marks: Path, days: int, max_files: int, max_bytes: int, cache_dir=None) -> dict:
+    counts = empty_counts()
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    cache = AnalysisCache(cache_dir, "antigravity", revision, max_bytes, byte_field="bytes_read")
     cutoff_ns = time.time_ns() - days * 86_400_000_000_000
     try:
         brain = directory(Path.home() / BRAIN_PATH)
@@ -284,10 +302,20 @@ def aggregate(marks: Path, days: int, max_files: int, max_bytes: int) -> dict:
     )
     counts["selected"] = len(selected)
     for _, _, path, info in selected:
-        read_tail(path, info, max_bytes, counts)
+        row = cache.collect(path, info, lambda file: _transcript_counts(file, info, max_bytes))
+        if row is None:
+            counts["read_errors"] += 1
+        else:
+            merge_counts(counts, row)
     declared = sum(counts["tool_calls"].values()) + sum(counts["other_tool_calls"].values())
-    matched = sum(sum(statuses.values()) for statuses in counts["tool_step_statuses"].values())
+    statuses = tuple(counts["tool_step_statuses"].values())
+    matched = sum(sum(row.values()) for row in statuses)
     counts["tool_declarations_without_step"] = declared - matched
+    counts["toolOutcomes"] = tool_outcomes(declared, sum(row.get("done", 0) for row in statuses),
+                                          sum(row.get("error", 0) for row in statuses))
+    counts["window"] = {"days": days, "maxFiles": max_files, "tailBytesPerFile": max_bytes,
+                        "selectionBasis": "transcript-mtime"}
+    counts["analysisExecution"] = cache.report()
     return counts
 
 
@@ -308,11 +336,15 @@ def main() -> int:
         "--max-bytes-per-file", type=int, default=524288,
         help="tail byte limit per selected file (1-8388608)",
     )
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument("--incremental", action="store_true", help="reuse bounded local aggregate cache")
+    cache_options.add_argument("--cache-dir", type=Path, help="use a separate aggregate cache directory")
     args = parser.parse_args()
     if not (1 <= args.days <= 365 and 1 <= args.max_files <= 200 and
             1 <= args.max_bytes_per_file <= 8388608):
         parser.error("out of range")
-    print(json.dumps(aggregate(args.marks_dir, args.days, args.max_files, args.max_bytes_per_file)))
+    cache_dir = CACHE_DIR if args.incremental else args.cache_dir
+    print(json.dumps(aggregate(args.marks_dir, args.days, args.max_files, args.max_bytes_per_file, cache_dir)))
     return 0
 
 

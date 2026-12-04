@@ -1,21 +1,49 @@
 package com.example.lms.prompt;
 
+import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.ensemble.PreparedContextPacket;
+import com.example.lms.search.TraceStore;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StandardPromptBuilderEvidenceTest {
     private final StandardPromptBuilder builder = new StandardPromptBuilder();
+
+    @AfterEach
+    void clearTrace() {
+        TraceStore.clear();
+    }
+
+    @Test
+    void recordsOnlySearchEvidenceRenderedIntoThePrompt() {
+        String fact = "prompt.searchEvidenceRenderedCount";
+        var web = Content.from(TextSegment.from("An independent web passage"));
+        var rag = Content.from(TextSegment.from("An independent vector passage"));
+        var context = PromptContext.builder().userQuery("What is supported?").ragEnabled(true)
+                .web(List.of(web)).rag(List.of(rag))
+                .localDocs(List.of(attachment("11111111-1111-1111-1111-111111111111", 1, "owned.md", "Private passage")))
+                .build();
+
+        String prompt = builder.build(context);
+        assertTrue(prompt.contains("An independent web passage"));
+        assertTrue(prompt.contains("An independent vector passage"));
+        assertEquals(2L, AnswerExecutionTrace.capture(TraceStore.getAll(), null, true, 1L).facts().get(fact));
+
+        builder.build(context.toBuilder().web(List.of()).rag(List.of()).build());
+        assertEquals(0L, AnswerExecutionTrace.capture(TraceStore.getAll(), null, true, 1L).facts().get(fact));
+    }
 
     @Test
     void preparedSelectionKeepsBothOwnedOriginalsInTheCitationVerifierBlock() {

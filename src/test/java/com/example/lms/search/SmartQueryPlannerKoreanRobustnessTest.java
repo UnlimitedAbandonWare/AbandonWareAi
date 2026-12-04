@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -63,6 +64,21 @@ class SmartQueryPlannerKoreanRobustnessTest {
         assertFalse(planned.isEmpty());
         assertEveryQueryContains(planned, "Python 3.12", "Java 21", "under high concurrency");
         assertNoCanonicalDuplicates(planned);
+    }
+
+    @Test
+    void cappedComparisonKeepsFocusedVariantsAndUsesSpareCapacityForBroadRecall() {
+        String prompt = "A와 B 속도 비용 비교해 줘";
+        List<String> variants = List.of("A B 종합 후기", "A B 실측 speed", "A B 연간 cost");
+
+        List<String> capped = SmartQueryPlanner.preserveCriticalQueryTerms(prompt, variants, 3);
+        List<String> uncapped = SmartQueryPlanner.preserveCriticalQueryTerms(prompt, variants, 4);
+
+        assertEquals(3, capped.size());
+        assertEveryQueryContains(List.of(capped.get(0)), "A", "B", "속도", "비용");
+        assertEquals(variants.subList(1, 3), capped.subList(1, 3));
+        assertEquals(variants, uncapped.subList(1, 4));
+        assertNoCanonicalDuplicates(capped);
     }
 
     @Test

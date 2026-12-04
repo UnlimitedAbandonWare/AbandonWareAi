@@ -6,6 +6,12 @@ const vm = require('node:vm');
 const css = fs.readFileSync('main/resources/static/css/chat-style.css', 'utf8');
 const template = fs.readFileSync('main/resources/templates/chat-ui.html', 'utf8');
 
+test('debug SSE does not announce search without a typed execution signal', () => {
+  const controller = fs.readFileSync('main/java/com/example/lms/api/ChatApiController.java', 'utf8');
+  assert.doesNotMatch(controller, /ChatStreamEvent\.(?:status|thought)\("Searching (?:knowledge base|external web)\.\.\."\)/);
+  assert.match(controller, /"web", "web_search_running"/);
+});
+
 test('pending bubble has one compact waiting label and a decorative spinner', () => {
   assert.match(css, /content:\s*"Planning"/);
   assert.match(css, /\.message\.assistant\[data-state="pending"\]::after\s*\{[^}]*animation:/s);

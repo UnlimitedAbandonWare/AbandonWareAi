@@ -13,7 +13,7 @@
     <link rel="stylesheet" href="/css/chat-workspace.css?v=awx-interface-followup-20261203c">
     <link rel="stylesheet" href="/css/chat-signature-layer.css?v=chat-reading-20261128">
     <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
-    <link rel="stylesheet" href="/css/chat-orchestration.css?v=awx-interface-20261203">
+    <link rel="stylesheet" href="/css/chat-orchestration.css?v=transformer-block-20261204">
     <script defer src="/js/fetch-wrapper.js"></script>
     <script defer src="/js/brain-state-ui.js"></script>
     <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
@@ -417,6 +417,10 @@
                     </div>
                     <details class="rag-intro__details">
                         <summary>
+                            <span class="rag-intro__nameplate">
+                                <strong lang="en">Transformer Block</strong>
+                                <span lang="en">Dynamic RAG Orchestration</span>
+                            </span>
                             <span class="rag-intro__stage" aria-hidden="true">
                                 <span class="rag-cube">
                                     <span class="rag-cube__axis"></span>
@@ -425,16 +429,37 @@
                                     <span class="rag-cube__layer rag-cube__layer--route"></span>
                                     <span class="rag-cube__core"></span>
                                 </span>
-                                <span class="rag-cube__point rag-cube__point--web"></span>
-                                <span class="rag-cube__point rag-cube__point--vector"></span>
-                                <span class="rag-cube__point rag-cube__point--graph"></span>
+                                <span class="rag-cube__network">
+                                    <span class="rag-cube__branch rag-cube__branch--web"></span>
+                                    <span class="rag-cube__branch rag-cube__branch--vector"></span>
+                                    <span class="rag-cube__branch rag-cube__branch--graph"></span>
+                                    <span class="rag-cube__branch rag-cube__branch--alternate"></span>
+                                </span>
+                                <span class="rag-cube__port rag-cube__port--input">질문</span>
+                                <span class="rag-cube__port rag-cube__port--output">답변 문맥</span>
                             </span>
-                            <span class="rag-intro__disclosure">검색 구조 살펴보기<span aria-hidden="true">↗</span></span>
+                            <span class="rag-intro__disclosure">구조와 탐색 시연<span aria-hidden="true">⌄</span></span>
                         </summary>
-                        <div class="rag-intro__details-grid">
-                            <article class="rag-intro__card"><h3>질문과 경로</h3><p>질문에 따라 Self-Ask가 배경·관계·반례를 살피고, 웹·문서·그래프 중 필요한 검색 경로를 고릅니다.</p></article>
-                            <article class="rag-intro__card"><h3>근거와 문맥</h3><p>여러 경로의 근거를 모아 순서를 조정하고, 문서와 기억에서 필요한 문맥을 압축할 수 있습니다.</p></article>
-                            <article class="rag-intro__card"><h3>답변과 출처</h3><p>답변 아래에서 실제 호출 경로, 인용된 출처, 관측된 실패나 복구를 확인할 수 있습니다.</p></article>
+                        <div class="rag-intro__walkthrough">
+                            <fieldset class="rag-intro__phases" aria-describedby="rag-demo-note">
+                                <legend>개념 시연</legend>
+                                <p id="rag-demo-note">단계를 선택해 탐색 전략의 변화를 살펴보세요. 실제 검색과 복구는 각 답변의 실행 지도에 표시됩니다.</p>
+                                <div class="rag-intro__choices">
+                                    <label><input type="radio" name="rag-demo-phase" value="exploit" checked aria-describedby="rag-demo-exploit"><span>정밀 탐색</span></label>
+                                    <label><input type="radio" name="rag-demo-phase" value="explore" aria-describedby="rag-demo-explore"><span>범위 확장</span></label>
+                                    <label><input type="radio" name="rag-demo-phase" value="feedback" aria-describedby="rag-demo-feedback"><span>전략 조정</span></label>
+                                    <label><input type="radio" name="rag-demo-phase" value="refinement" aria-describedby="rag-demo-refinement"><span>근거 정제</span></label>
+                                    <label><input type="radio" name="rag-demo-phase" value="reset" aria-describedby="rag-demo-reset"><span>기준 복귀</span></label>
+                                </div>
+                                <div class="rag-intro__phase-copy">
+                                    <p id="rag-demo-exploit"><strong lang="en">EXPLOIT</strong> 근거가 충분하면 이미 유효한 후보 주변을 좁게 탐색합니다.</p>
+                                    <p id="rag-demo-explore"><strong lang="en">EXPLORE</strong> 근거가 부족하면 검색 범위와 후보를 넓힙니다. 확률적 전략은 같은 기준에서 다른 후보도 시험할 수 있습니다.</p>
+                                    <p id="rag-demo-feedback"><strong lang="en">Feedback</strong> 이전 후보의 평가 결과를 바탕으로 다음 후보를 조정합니다. 결정론적 규칙은 같은 입력과 상태에서 같은 선택을 합니다.</p>
+                                    <p id="rag-demo-refinement"><strong lang="en">Refinement</strong> 선택한 경로에서 모은 근거를 재정렬하거나 문맥을 압축해 답변에 필요한 정보를 좁힙니다.</p>
+                                    <p id="rag-demo-reset"><strong lang="en">RESET</strong> 후보 평가가 반복해서 나빠지면 기준 전략으로 돌아갈 수 있습니다.</p>
+                                </div>
+                            </fieldset>
+                            <p class="rag-intro__comparison">LLM 내부의 트랜스포머 블록은 자기 주의·순방향 신경망·잔차 연결·정규화로 표현을 정제합니다. 여기서 큐브가 보여 주는 범위는 앱의 RAG 오케스트레이션입니다. 질문에 따라 Self-Ask가 보조 질문을 만들고, 필요한 웹·문서·그래프 검색 경로를 선택할 수 있습니다. 내부 경로와 문맥이 달라져도 질문에서 답변으로 이어지는 틀은 유지됩니다.</p>
                         </div>
                     </details>
                 </section>

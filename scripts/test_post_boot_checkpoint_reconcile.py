@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Focused tests for post-boot checkpoint state reconciliation."""
+import ctypes
 import io
 import json
 import os
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -45,9 +46,13 @@ class PostBootCheckpointReconcileTests(unittest.TestCase):
         self.pid_patcher = mock.patch.object(coord, "pid_state", side_effect=fake_pid_state)
         self.pid_patcher.start()
         self.addCleanup(self.pid_patcher.stop)
+        self.windows_boot_clock = coord.windows_last_boot_time
         self.boot_patcher = mock.patch.object(coord, "windows_last_boot_time", return_value=self.boot)
         self.boot_patcher.start()
         self.addCleanup(self.boot_patcher.stop)
+        self.psutil_patcher = mock.patch.dict(sys.modules, {"psutil": None})
+        self.psutil_patcher.start()
+        self.addCleanup(self.psutil_patcher.stop)
         self.write_central()
         self.write_json(self.tick_path, {"pid": None, "startedAt": self.fresh, "indexVersion": 1})
 
@@ -204,6 +209,105 @@ class PostBootCheckpointReconcileTests(unittest.TestCase):
         item = self.plan_item(report, run_id)
         self.assertFalse(item["resumeAllowed"])
         self.assertEqual(run_id, item["exactRunId"])
+
+    def test_boot_boundary_separates_active_runs_from_unknown_delivery(self):
+        just_before = (self.boot - timedelta(seconds=1)).isoformat()
+        after = (self.boot + timedelta(minutes=1)).isoformat()
+        self.pid_states[4123] = ("alive", 12345)
+        cases = {
+            "run-preboot-active": ("RUNNING", just_before, None, "INTERRUPTED_BY_REBOOT"),
+            "run-at-boot-active": ("RUNNING", self.boot.isoformat(), None, "ACTIVE_LIVE"),
+            "run-postboot-active": ("RUNNING", after, None, "ACTIVE_LIVE"),
+            "run-verified-live": ("RUNNING", self.preboot, 4123, "ACTIVE_LIVE"),
+            "run-preboot-unknown": ("DELIVERY_UNKNOWN", just_before, None, "PRE_BOOT_DELIVERY_UNKNOWN"),
+            "run-postboot-unknown": ("DELIVERY_UNKNOWN", after, None, "DELIVERY_UNKNOWN_POST_BOOT"),
+            "run-postboot-dead": ("RUNNING", after, 4124, "DELIVERY_UNKNOWN_POST_BOOT"),
+        }
+        for run_id, (state, updated_at, pid, _) in cases.items():
+            self.write_native_run(run_id, state=state, pid=pid, pid_start=12345, updated_at=updated_at)
+        self.write_fleet("fleet-postboot", {"alpha": self.job(
+            "alpha", "ACTIVE", started=True, startedAt=after)})
+
+        report = self.collect()
+        for run_id, (_, _, _, expected) in cases.items():
+            with self.subTest(run_id=run_id):
+                row = self.run_row(report, run_id)
+                canonical = "DELIVERY_UNKNOWN" if "DELIVERY_UNKNOWN" in expected else expected
+                self.assertEqual(canonical, row["canonicalState"])
+                self.assertEqual(expected, row["bootClassification"])
+                item = self.plan_item(report, run_id)
+                self.assertEqual(expected, item["bootClassification"])
+                self.assertEqual(expected == "INTERRUPTED_BY_REBOOT", item["resumeAllowed"])
+        self.assertEqual("ACTIVE_LIVE", report["fleets"][0]["canonicalState"])
+
+    def test_missing_psutil_uses_windows_ticks_once_per_report(self):
+        uptime_ms = 5_000_000_000
+        now = self.boot + timedelta(milliseconds=uptime_ms)
+        ticks = mock.Mock(return_value=uptime_ms)
+        self.write_native_run("run-tick-preboot", updated_at=self.preboot)
+        self.write_native_run("run-tick-postboot", updated_at=self.boot.isoformat())
+        with mock.patch.object(resume, "utc_now", return_value=now), \
+             mock.patch.object(coord, "windows_last_boot_time", wraps=self.windows_boot_clock), \
+             mock.patch.object(ctypes, "windll", mock.Mock(kernel32=mock.Mock(GetTickCount64=ticks)), create=True), \
+             mock.patch.object(coord.os, "name", "nt"):
+            report = self.collect()
+        ticks.assert_called_once_with()
+        self.assertIs(ctypes.c_uint64, ticks.restype)
+        self.assertEqual(self.boot.isoformat(), report["inputs"]["bootTime"]["bootAtUtc"])
+        self.assertEqual("GetTickCount64", report["inputs"]["bootTime"]["source"])
+        self.assertEqual("INTERRUPTED_BY_REBOOT", self.run_row(report, "run-tick-preboot")["canonicalState"])
+        self.assertEqual("ACTIVE_LIVE", self.run_row(report, "run-tick-postboot")["canonicalState"])
+
+    def test_summary_and_exact_id_plan_leave_lease_queue_and_run_inputs_intact(self):
+        locks = self.base / "__patch_drop__" / "source-edit-locks"
+        for topic, expiry in (("w18-expired", self.preboot), ("w18-active", "2999-01-01T00:00:00+00:00")):
+            self.write_json(locks / (topic + ".lock") / "lease.json", {"expiresAtUtc": expiry})
+        run_id = "run-w18-pending"
+        live_id = run_id + "-live"
+        worker = "shared-worker"
+        self.write_central(
+            claims=[self.claim(worker, ["scripts/gamma.py"], run_id=live_id)],
+            verify_queue=[{"id": "verify-w18", "state": "pending"}, {"id": "verified-w18", "state": "verified"}],
+        )
+        self.write_native_run(run_id, state="DELIVERY_UNKNOWN")
+        self.write_native_run(live_id, updated_at=self.fresh)
+        self.write_fleet("fleet-w18-runs", {"alpha": self.job("alpha", "ACTIVE", run_id=run_id, worker=worker)})
+        self.write_fleet("fleet-w18-ready", {"beta": self.job("beta")})
+        before = {p.relative_to(self.base): p.read_bytes() for p in self.base.rglob("*") if p.is_file()}
+
+        report = self.collect()
+        summary = report["summary"]
+        self.assertEqual(1, summary["expiredLeases"])
+        self.assertEqual(1, summary["verifyQueuePending"])
+        self.assertEqual(summary["verifyPending"], summary["verifyQueuePending"])
+        self.assertEqual(1, summary["resumableFleets"])
+        self.assertEqual({"expiredLeases": "reclaim-dry-run", "verifyQueuePending": "reconcile-status",
+                          "resumableFleets": "inspect"}, summary["nextActions"])
+        self.assertEqual(1, report["inputs"]["sourceLeases"]["classificationCounts"]["EXPIRED_STALE_LEASE"])
+        self.assertEqual(1, report["inputs"]["sourceLeases"]["classificationCounts"]["ACTIVE_LIVE"])
+        self.assertFalse(self.run_row(report, run_id)["activeClaims"])
+        for exact_id, action in ((run_id, "reconcile-status"), (live_id, "hold")):
+            item = self.plan_item(report, exact_id)
+            self.assertEqual(exact_id, item["exactRunId"])
+            self.assertEqual(action, item["nextAction"])
+            self.assertFalse(item["resumeAllowed"])
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            self.assertEqual(0, resume.main(["--root", str(self.base), "--compact", "--plan-resume"]))
+        self.assertIn("expiredLeases=1", stream.getvalue())
+        self.assertIn("verifyQueuePending=1", stream.getvalue())
+        after = {p.relative_to(self.base): p.read_bytes() for p in self.base.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+
+    def test_receipt_export_rejects_live_state_paths(self):
+        state = self.central_path()
+        before = state.read_bytes()
+        nonexistent_lease = self.base / "__patch_drop__" / "source-edit-locks" / "new.lock" / "lease.json"
+        for target in (state, self.tick_path, nonexistent_lease):
+            with self.subTest(target=target.name), redirect_stderr(io.StringIO()):
+                self.assertEqual(2, resume.main(["--root", str(self.base), "--export-receipt", str(target)]))
+        self.assertEqual(before, state.read_bytes())
+        self.assertFalse(nonexistent_lease.parent.exists())
 
     def test_existing_source_edit_and_unproven_file_ownership_block_automatic_resume(self):
         target = self.base / "scripts" / "alpha.py"

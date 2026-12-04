@@ -539,14 +539,40 @@ public class SmartQueryPlanner {
                 }
             }
         }
+        boolean preferComparisonAxes = cap > 1 && candidates.size() > cap
+                && critical.comparison && critical.axes.size() > 1;
+        Map<String, String> originalByRepaired = preferComparisonAxes ? new LinkedHashMap<>() : Map.of();
         List<String> repaired = new ArrayList<>();
         for (String candidate : candidates) {
             String fixed = critical.repair(candidate);
             if (!fixed.isBlank()) {
                 repaired.add(fixed);
+                if (preferComparisonAxes) {
+                    originalByRepaired.putIfAbsent(stripListDecoration(fixed), candidate);
+                }
             }
         }
-        return dedupeEquivalentQueries(repaired, cap);
+        if (!preferComparisonAxes) {
+            return dedupeEquivalentQueries(repaired, cap);
+        }
+
+        List<String> distinct = dedupeEquivalentQueries(repaired, repaired.size());
+        if (distinct.size() <= cap) {
+            return distinct;
+        }
+        List<String> prioritized = new ArrayList<>();
+        List<String> broad = new ArrayList<>();
+        prioritized.add(distinct.get(0));
+        for (String query : distinct.subList(1, distinct.size())) {
+            var candidateAxes = QueryIntentSignals.analyze(originalByRepaired.get(query)).comparisonAxes();
+            if (candidateAxes.stream().anyMatch(critical.axes::contains)) {
+                prioritized.add(query);
+            } else {
+                broad.add(query);
+            }
+        }
+        prioritized.addAll(broad);
+        return new ArrayList<>(prioritized.subList(0, cap));
     }
 
     static List<String> dedupeEquivalentQueries(List<String> queries, int maxQueries) {

@@ -75,6 +75,12 @@ def _latency_summary(values: list[float]) -> dict[str, Any]:
     }
 
 
+def _exact_latency_summary(durations):
+    return {**_latency_summary(list(durations.values())),
+            "timingCohortSha256": hashlib.sha256("\n".join(sorted(durations)).encode()).hexdigest()
+            if durations else None}
+
+
 def _rate(num: int, den: int) -> float | None:
     if den <= 0:
         return None
@@ -107,11 +113,21 @@ def _is_sol_verified_pass(rec: dict[str, Any]) -> bool:
 
 def summarize_exact_status(records, rows, now):
     """One observation per registration. Unknown timing and outcomes stay uncovered."""
-    by_id = {row.get("run_id"): row for row in rows if row.get("state") != "UNKNOWN"}
+    by_id, seen, ambiguous = {}, set(), set()
+    for row in rows:
+        run_id = row.get("run_id")
+        if not isinstance(run_id, str) or run_id not in records:
+            continue
+        if run_id in seen:
+            ambiguous.add(run_id)
+            by_id.pop(run_id, None)
+        elif row.get("state") and row["state"] != "UNKNOWN":
+            by_id[run_id] = row
+        seen.add(run_id)
     lanes: dict[str, Counter] = {}
     difficulty: dict[str, Counter] = {}
-    waits = []
-    accepted_ends = []
+    waits = {}
+    accepted_ends = {}
     pending_ages = []
     hold_classes: Counter = Counter()
     from scripts.orch.dyn.resilience_governor import classify_failure
@@ -136,9 +152,9 @@ def summarize_exact_status(records, rows, now):
             for stage in ("started", "returned", "accepted"):
                 bucket[stage] += row.get(stage) is True
         if row.get("started") is True and created and started and started >= created:
-            waits.append(started - created)
+            waits[run_id] = started - created
         if row.get("accepted") is True and created and ended and ended >= created:
-            accepted_ends.append(ended - created)
+            accepted_ends[run_id] = ended - created
         if row.get("state") == "PENDING" and created and now >= created:
             pending_ages.append(now - created)
         if row.get("state") not in {"DONE", "RUNNING"}:
@@ -148,16 +164,23 @@ def summarize_exact_status(records, rows, now):
     started = sum(bucket["started"] for bucket in lanes.values())
     returned = sum(bucket["returned"] for bucket in lanes.values())
     accepted = sum(bucket["accepted"] for bucket in lanes.values())
+    native_start = {
+        "reported": sum(type(row.get("nativeStarted")) is bool for row in by_id.values()),
+        "confirmed": sum(row.get("nativeStarted") is True for row in by_id.values()),
+    }
     return {
-        "requested": len(records), "observed": len(records.keys() & by_id.keys()),
+        "requested": len(records), "observed": len(by_id), "ambiguousRunIds": len(ambiguous),
         "cohortSha256": hashlib.sha256("\n".join(sorted(records)).encode()).hexdigest(),
-        "nativeStartPerRegistrationPct": _rate(lanes.get("devin", {}).get("started", 0), len(records)),
+        "nativeStartEvidence": native_start,
+        "nativeStartPerRegistrationPct": (
+            _rate(native_start["confirmed"], len(records)) if native_start["reported"] else None
+        ),
         "returnedPerStartedPct": _rate(returned, started),
         "acceptedPerRegistrationPct": _rate(accepted, len(records)),
         "acceptedPerReturnedPct": _rate(accepted, returned),
         "byProvider": lanes, "byProviderAndDifficulty": difficulty,
-        "queueToStartSec": _latency_summary(waits),
-        "intakeToEndSecForAccepted": _latency_summary(accepted_ends),
+        "queueToStartSec": _exact_latency_summary(waits),
+        "intakeToEndSecForAccepted": _exact_latency_summary(accepted_ends),
         "pendingAgeSec": _latency_summary(pending_ages), "holdClasses": hold_classes,
     }
 
@@ -565,19 +588,32 @@ def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
                 change = round(current - prior, 3)
             return {"before": prior, "after": current, "delta": change}
 
+        def latency_delta(key):
+            prior, current = prior_exact[key], next_exact[key]
+            cohort = prior.get("timingCohortSha256")
+            comparable = bool(cohort and cohort == current.get("timingCohortSha256"))
+            row = exact_delta(prior.get("medianSec"), current.get("medianSec"))
+            if not comparable:
+                row["delta"] = None
+            return {**row, "sameTimingCohort": comparable,
+                    "beforeCount": prior.get("count"), "afterCount": current.get("count")}
+
+        rates = {key: exact_delta(prior_exact.get(key), next_exact.get(key))
+                 for key in ("nativeStartPerRegistrationPct", "returnedPerStartedPct",
+                             "acceptedPerRegistrationPct", "acceptedPerReturnedPct")}
+        if any((row.get("nativeStartEvidence") or {}).get("reported") != row["requested"]
+               for row in (prior_exact, next_exact)):
+            rates["nativeStartPerRegistrationPct"]["delta"] = None
         comparison["exactStatus"] = {
             "sameRegistrationCohort": same_cohort,
             "beforeCoverage": {key: prior_exact[key] for key in ("requested", "observed", "cohortSha256")},
             "afterCoverage": {key: next_exact[key] for key in ("requested", "observed", "cohortSha256")},
-            "ratesPct": {key: exact_delta(prior_exact.get(key), next_exact.get(key))
-                         for key in ("nativeStartPerRegistrationPct", "returnedPerStartedPct",
-                                     "acceptedPerRegistrationPct", "acceptedPerReturnedPct")},
+            "ratesPct": rates,
             "stageCounts": {stage: exact_delta(*[
                 sum(lane.get(stage, 0) for lane in row["byProvider"].values()) for row in (prior_exact, next_exact)
             ]) for stage in ("started", "returned", "accepted")},
-            "latencyMedianSec": {key: exact_delta(*[
-                row[key].get("medianSec") for row in (prior_exact, next_exact)
-            ]) for key in ("queueToStartSec", "intakeToEndSecForAccepted")},
+            "latencyMedianSec": {key: latency_delta(key)
+                                 for key in ("queueToStartSec", "intakeToEndSecForAccepted")},
         }
     return comparison
 

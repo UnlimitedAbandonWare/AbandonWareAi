@@ -7,10 +7,11 @@
     1. Caddy HTTPS reverse proxy      (port 443)
     2. Spring Boot RAG backend        (port 18180)
     3. Ollama Tier 1 embedding        (port 11435)
-    4. MemSync shared memory          (GrokDotMemSync heartbeat + scheduler result)
-    5. Live-State snapshot            (Get-LiveState.ps1 freshness)
-    6. DevinDispatchWatch             (scheduled watch or live -Watch process)
-    7. DevinSubTick                   (persistent devin_sub tick loop)
+    4. RuleBreaker                    (port 18290 and GPU Ollama 11437/11438)
+    5. MemSync shared memory          (memsync.py status and heartbeat age)
+    6. Live-State snapshot            (Get-LiveState.ps1 freshness)
+    7. DevinDispatchWatch             (scheduled watch or live -Watch process)
+    8. DevinSubTick                   (devin_sub queue and live tick loop)
 
   Every stage waits for readiness before the next stage is evaluated. Running
   healthy processes are reused and never killed. A component is launched only
@@ -24,11 +25,11 @@
   Force W16 hidden windowless behavior for child launches.
 .PARAMETER Only
   Optional comma-separated component filter. Accepted names include caddy,
-  spring/rag, ollama, memsync, livestate, devindispatchwatch/dispatcher, and
+  spring/rag, ollama, rulebreaker, memsync, livestate, devindispatchwatch/dispatcher, and
   devinsubtick/subtick.
 .OUTPUTS
   Lines tagged ALREADY_RUNNING_PRESERVED / ALREADY_LAUNCHING_PRESERVED /
-  AUTOSTART_LAUNCHED / REFRESHED / REPAIRED / SKIPPED_NESTED / CHECK_FAILED /
+  AUTOSTART_LAUNCHED / REFRESHED / REPAIRED / SKIPPED_NESTED / CHECK_FAILED / CHECK_DEFERRED /
   DRYRUN_WOULD_START / DRYRUN_WOULD_REPAIR plus SWEEP_RESULT.
   Machine-readable copy: var\autostart-sweep\last-sweep.json
 #>
@@ -46,7 +47,7 @@ $Tools = 'C:\Users\nninn\grokbot-tools'
 $LogDir = Join-Path $Root 'var\autostart-sweep'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
-$ComponentOrder = @('Caddy','Spring','Ollama','MemSync','LiveState','DevinDispatchWatch','DevinSubTick')
+$ComponentOrder = @('Caddy','Spring','Ollama','RuleBreaker','MemSync','LiveState','DevinDispatchWatch','DevinSubTick')
 $MemSyncMaxHeartbeatAgeSec = 600
 $LiveStateMaxAgeSec = 1800
 $CaddyReadyTimeoutSec = 60
@@ -74,7 +75,7 @@ function Write-SweepTrace([string]$ChildScript, [int]$ChildPid = 0, [bool]$Reuse
 }
 
 function Send-SweepFailureAlert([string]$Reason) {
-  if (-not $HeadlessMode -or $env:AWX_SUPPRESS_UI_ALERTS -eq '1') { return }
+  if ($DryRun -or -not $HeadlessMode -or $env:AWX_SUPPRESS_UI_ALERTS -eq '1') { return }
   try {
     $env:AWX_LAUNCH_ALERT_BODY = [string]$Reason
     $alertCmd = '-NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show($env:AWX_LAUNCH_ALERT_BODY,''AWX autostart sweep failed'',''OK'',''Error'')"'
@@ -153,7 +154,7 @@ function Wait-ForCondition([scriptblock]$Condition, [int]$TimeoutSeconds, [int]$
   }
 }
 
-function Get-HttpStatus([string]$Url, [int]$TimeoutSeconds = 3) {
+function Get-HttpStatus([string]$Url, [int]$TimeoutSeconds = 3, [scriptblock]$ValidateJson) {
   $response = $null
   $request = $null
   try {
@@ -165,6 +166,12 @@ function Get-HttpStatus([string]$Url, [int]$TimeoutSeconds = 3) {
     $request.Method = 'GET'
     try { $response = $request.GetResponse() } catch [Net.WebException] { $response = $_.Exception.Response }
     if ($null -eq $response) { return 0 }
+    if ($ValidateJson -and [int]$response.StatusCode -eq 200) {
+      $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
+      try { $body = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
+      finally { $reader.Dispose() }
+      if (-not (& $ValidateJson $body)) { return 0 }
+    }
     return [int]$response.StatusCode
   } catch {
     return 0
@@ -174,8 +181,9 @@ function Get-HttpStatus([string]$Url, [int]$TimeoutSeconds = 3) {
   }
 }
 
-function Find-ManagedProcesses([string]$Needle, [string[]]$ProcessNames) {
-  $rows = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+function Find-ManagedProcesses([string]$Needle, [string[]]$ProcessNames, [switch]$RequireObservation) {
+  $errorAction = if ($RequireObservation) { 'Stop' } else { 'SilentlyContinue' }
+  $rows = @(Get-CimInstance Win32_Process -ErrorAction $errorAction | Where-Object {
     $_.ProcessId -ne $PID -and
     ($ProcessNames.Count -eq 0 -or $ProcessNames -contains $_.Name) -and
     $_.CommandLine -and
@@ -205,7 +213,12 @@ function Test-FileLocked([string]$Path) {
 }
 
 function Get-TaskSnapshot([string]$TaskName) {
-  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  $task = $null
+  $state = 'MISSING'
+  try { $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
+  catch {
+    if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { $state = 'UNAVAILABLE' }
+  }
   $info = $null
   if ($null -ne $task) {
     try { $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop } catch { $info = $null }
@@ -220,7 +233,7 @@ function Get-TaskSnapshot([string]$TaskName) {
     Exists = ($null -ne $task)
     Task = $task
     Info = $info
-    State = if ($null -ne $task) { [string]$task.State } else { 'MISSING' }
+    State = if ($null -ne $task) { [string]$task.State } else { $state }
     Enabled = $enabled
     LastTaskResult = if ($null -ne $info) { [int64]$info.LastTaskResult } else { $null }
     LastRunTime = if ($null -ne $info) { $info.LastRunTime } else { $null }
@@ -241,6 +254,7 @@ function ConvertTo-CanonicalComponent([string]$Token) {
     'caddy'='Caddy'; 'caddy-https-443'='Caddy'; 'https'='Caddy'; '443'='Caddy'
     'spring'='Spring'; 'rag'='Spring'; 'backend'='Spring'; 'rag-backend-18180'='Spring'; '18180'='Spring'
     'ollama'='Ollama'; 'embed'='Ollama'; 'embedding'='Ollama'; 'ollama-embed-11435'='Ollama'; '11435'='Ollama'
+    'rulebreaker'='RuleBreaker'; 'rule-breaker'='RuleBreaker'; '18290'='RuleBreaker'
     'memsync'='MemSync'; 'memory'='MemSync'; 'grokdotmemsync'='MemSync'
     'livestate'='LiveState'; 'live-state'='LiveState'; 'live_state'='LiveState'
     'devindispatchwatch'='DevinDispatchWatch'; 'devin-dispatch-watch'='DevinDispatchWatch'; 'devin-dispatch'='DevinDispatchWatch'; 'devindispatcher'='DevinDispatchWatch'; 'devin-dispatcher'='DevinDispatchWatch'; 'dispatcher'='DevinDispatchWatch'; 'watch'='DevinDispatchWatch'
@@ -364,38 +378,32 @@ function Test-OllamaRecoveryActive {
   return (Test-FileLocked $lockPath)
 }
 
+function Read-PythonStatus([string]$ScriptPath, [string]$Subcommand) {
+  $python = Get-Command 'python' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $python) { return }
+  try {
+    $output = & $python.Source -B $ScriptPath $Subcommand 2>$null
+    if ($LASTEXITCODE -eq 0) {
+      ($output -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+    }
+  } catch { }
+}
+
 function Get-MemSyncObservation {
   $snapshot = Get-TaskSnapshot 'GrokDotMemSync'
-  $heartbeatPath = Join-Path $Root 'data\agent-handoff\shared-memory\heartbeat.json'
-  $heartbeatAgeSec = $null
-  $heartbeatExists = Test-Path -LiteralPath $heartbeatPath -PathType Leaf
-  if ($heartbeatExists) {
-    try {
-      $hb = Get-Content -LiteralPath $heartbeatPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-      $epoch = [int64]$hb.epoch
-      if ($epoch -gt 0) {
-        $heartbeatAgeSec = [Math]::Max(0, [int64]([DateTimeOffset]::Now.ToUnixTimeSeconds() - $epoch))
-      }
-    } catch { }
-    if ($null -eq $heartbeatAgeSec) {
-      try { $heartbeatAgeSec = [Math]::Max(0, [int64]((Get-Date) - (Get-Item -LiteralPath $heartbeatPath).LastWriteTime).TotalSeconds) } catch { }
-    }
-  }
-  $stale = ($null -eq $heartbeatAgeSec -or $heartbeatAgeSec -gt $MemSyncMaxHeartbeatAgeSec)
-  $lastResultBad = ($null -eq $snapshot.LastTaskResult -or [int64]$snapshot.LastTaskResult -ne 0)
+  $status = Read-PythonStatus (Join-Path $Root 'scripts\memsync.py') 'status'
+  $heartbeatAgeSec = $status.age_sec
+  $stale = ($null -eq $heartbeatAgeSec -or $heartbeatAgeSec -lt 0 -or $heartbeatAgeSec -gt $MemSyncMaxHeartbeatAgeSec)
+  $lastResultBad = ($null -ne $snapshot.LastTaskResult -and [int64]$snapshot.LastTaskResult -ne 0)
   $reasons = @()
-  if (-not $snapshot.Exists) { $reasons += 'task-missing' }
   if ($snapshot.Exists -and -not $snapshot.Enabled) { $reasons += 'task-disabled' }
-  if ($stale) { $reasons += $(if ($null -eq $heartbeatAgeSec) { 'heartbeat-missing' } else { "heartbeat-age-${heartbeatAgeSec}s-gt-${MemSyncMaxHeartbeatAgeSec}s" }) }
-  if ($lastResultBad) { $reasons += ("LastTaskResult=" + $(if ($null -eq $snapshot.LastTaskResult) { 'unknown' } else { [string]$snapshot.LastTaskResult })) }
+  if ($null -eq $status) { $reasons += 'memsync-status-failed' }
+  elseif ($stale) { $reasons += 'heartbeat-age-missing-or-out-of-range' }
+  if ($lastResultBad) { $reasons += "LastTaskResult=$($snapshot.LastTaskResult)" }
   return [pscustomobject]@{
     Task = $snapshot
-    HeartbeatPath = $heartbeatPath
-    HeartbeatExists = $heartbeatExists
     HeartbeatAgeSec = $heartbeatAgeSec
-    Stale = $stale
-    LastResultBad = $lastResultBad
-    Ready = ($snapshot.Exists -and $snapshot.Enabled -and -not $stale -and -not $lastResultBad)
+    Ready = ($reasons.Count -eq 0)
     Reasons = $reasons
   }
 }
@@ -408,7 +416,7 @@ function Get-LiveStateObservation {
   if ($exists) {
     try {
       $mtime = (Get-Item -LiteralPath $lsMd).LastWriteTime
-      $ageSec = [Math]::Max(0, [int]((Get-Date) - $mtime).TotalSeconds)
+      $ageSec = [Math]::Max(0, [Math]::Ceiling(((Get-Date) - $mtime).TotalSeconds))
     } catch { }
   }
   $boot = $null
@@ -417,6 +425,7 @@ function Get-LiveStateObservation {
   $tooOld = ($null -eq $ageSec -or $ageSec -gt $LiveStateMaxAgeSec)
   $reasons = @()
   if (-not $exists) { $reasons += 'LIVE_STATE.md-missing' }
+  if ($null -eq $boot) { $reasons += 'boot-time-unavailable' }
   if ($olderThanBoot) { $reasons += 'mtime-before-LastBootUpTime' }
   if ($tooOld) { $reasons += $(if ($null -eq $ageSec) { 'age-unknown' } else { "age-${ageSec}s-gt-${LiveStateMaxAgeSec}s" }) }
   return [pscustomobject]@{
@@ -425,7 +434,7 @@ function Get-LiveStateObservation {
     LastWriteTime = $mtime
     AgeSec = $ageSec
     BootTime = $boot
-    Ready = ($exists -and -not $olderThanBoot -and -not $tooOld)
+    Ready = ($exists -and $null -ne $boot -and -not $olderThanBoot -and -not $tooOld)
     Reasons = $reasons
   }
 }
@@ -449,17 +458,31 @@ function Get-DevinDispatchWatchObservation {
 function Get-DevinSubTickObservation {
   $subRoot = Join-Path $Tools 'devin-sub'
   $subPy = Join-Path $subRoot 'devin_sub.py'
+  $scriptExists = Test-Path -LiteralPath $subPy -PathType Leaf
   $snapshot = Get-TaskSnapshot 'DevinSubTick'
-  $pythonRows = @(Find-ManagedProcesses 'devin_sub' @('python.exe','pythonw.exe'))
-  $tickLoop = @($pythonRows | Where-Object { $_.CommandLine -match 'tick-loop' })
-  $ensureRows = @($pythonRows | Where-Object { $_.CommandLine -match 'ensure_ticker' })
+  $tickCount = $null
+  $ensureCount = 0
+  $busyCount = $null
+  try {
+    $pythonRows = @(Find-ManagedProcesses 'devin_sub' @('python.exe','pythonw.exe') -RequireObservation)
+    $tickCount = @($pythonRows | Where-Object { $_.CommandLine -match 'devin_sub\.py"?\s+tick-loop(?:\s|$)' }).Count
+    $ensureCount = @($pythonRows | Where-Object { $_.CommandLine -match '\bensure_ticker\b' }).Count
+  } catch { }
+  if ($scriptExists -and -not ($tickCount -gt 0)) {
+    $pool = Read-PythonStatus $subPy 'pool-status'
+    if ($pool.ok -eq $true -and $pool.schema -eq 'managed-agent-pool.v1' -and $null -ne $pool.states) {
+      $busyCount = [long]$pool.states.DISPATCHING + [long]$pool.states.RUNNING + [long]$pool.states.PENDING
+      if ($pool.tickerAlive -gt 0) { $tickCount = 1 }
+    }
+  }
   return [pscustomobject]@{
     ScriptPath = $subPy
-    ScriptExists = (Test-Path -LiteralPath $subPy -PathType Leaf)
+    ScriptExists = $scriptExists
     Task = $snapshot
-    TickProcessCount = $tickLoop.Count
-    EnsureProcessCount = $ensureRows.Count
-    Ready = ((Test-Path -LiteralPath $subPy -PathType Leaf) -and ($tickLoop.Count -gt 0 -or $ensureRows.Count -gt 0 -or $snapshot.State -eq 'Running'))
+    TickProcessCount = $tickCount
+    EnsureProcessCount = $ensureCount
+    BusyCount = $busyCount
+    Ready = ($scriptExists -and ($tickCount -gt 0 -or $busyCount -eq 0))
   }
 }
 
@@ -626,11 +649,78 @@ function Invoke-OllamaCheck {
   }
 }
 
+function Get-RuleBreakerHealth {
+  $status = Get-HttpStatus 'http://127.0.0.1:18290/health' -ValidateJson {
+    param($body)
+    if ($body -isnot [pscustomobject]) { return $false }
+    foreach ($field in @('ready','ok')) {
+      $property = $body.PSObject.Properties[$field]
+      if ($null -ne $property -and ($property.Value -isnot [bool] -or -not $property.Value)) { return $false }
+    }
+    foreach ($branch in @($body.ollama.positive.ps, $body.ollama.neutral.ps)) {
+      if ($branch -isnot [pscustomobject] -or $branch.PSObject.Properties['error'] -or $branch.models -isnot [array]) {
+        return $false
+      }
+    }
+    return $true
+  }
+  if ($status -in @(401,403,429)) { return 'BLOCKED' }
+  foreach ($port in @(11437,11438)) {
+    $ollamaStatus = Get-HttpStatus "http://127.0.0.1:$port/api/ps" -ValidateJson {
+      param($body)
+      return ($body -is [pscustomobject] -and -not $body.PSObject.Properties['error'] -and $body.models -is [array])
+    }
+    if ($ollamaStatus -in @(401,403,429)) { return 'BLOCKED' }
+    if ($ollamaStatus -ne 200) { $status = $ollamaStatus }
+  }
+  if ($status -eq 200) { return 'READY' }
+  return 'UNHEALTHY'
+}
+
+function Invoke-RuleBreakerCheck {
+  $component = 'RuleBreaker'
+  $health = 'RuleBreaker /health on 18290 and Ollama on 11437/11438'
+  $observed = Get-RuleBreakerHealth
+  if ($observed -eq 'READY') {
+    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' "$health are healthy; existing owners preserved")
+  }
+  if ($observed -eq 'BLOCKED') {
+    return (New-ResultRow $component 'CHECK_FAILED' 'a RuleBreaker or Ollama health endpoint returned HTTP 401, 403, or 429')
+  }
+
+  $launcher = Join-Path $Root 'scripts\post_boot_rule_breaker.ps1'
+  if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+    return (New-ResultRow $component 'CHECK_FAILED' 'post_boot_rule_breaker.ps1 missing and RuleBreaker health checks did not pass')
+  }
+  if (@(Find-ManagedProcesses 'post_boot_rule_breaker.ps1' @('powershell.exe','pwsh.exe')).Count -gt 0) {
+    return (New-ResultRow $component 'ALREADY_LAUNCHING_PRESERVED' 'existing post_boot_rule_breaker.ps1 recovery owner observed')
+  }
+  if ($DryRun) {
+    return (New-ResultRow $component 'DRYRUN_WOULD_REPAIR' "would invoke post_boot_rule_breaker.ps1 once and verify $health")
+  }
+  try {
+    $shell = Join-Path $PSHOME 'powershell.exe'
+    $launchArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$launcher,'-Json')
+    if ($HeadlessMode) { $launchArgs += '-Headless' }
+    $p = Start-Detached $shell $launchArgs 'rule-breaker'
+    if (-not $p.WaitForExit($OllamaReadyTimeoutSec * 1000)) {
+      return (New-ResultRow $component 'CHECK_FAILED' "RuleBreaker recovery launcher is still running; inspect $LogDir")
+    }
+    # The canonical launcher exits zero only for STARTED or ALREADY_RUNNING in recovery mode.
+    if ($p.ExitCode -eq 0) {
+      return (New-ResultRow $component 'REPAIRED' "recovery launcher confirmed $health")
+    }
+    return (New-ResultRow $component 'CHECK_FAILED' "RuleBreaker recovery launcher exited $($p.ExitCode); inspect $LogDir")
+  } catch {
+    return (New-ResultRow $component 'CHECK_FAILED' 'post_boot_rule_breaker.ps1 recovery could not be launched')
+  }
+}
+
 function Invoke-MemSyncCheck {
   $component = 'MemSync'
   $obs = Get-MemSyncObservation
   if ($obs.Ready) {
-    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' ("GrokDotMemSync {0}; heartbeat age {1}s <= ${MemSyncMaxHeartbeatAgeSec}s; LastTaskResult=0" -f $obs.Task.State, $obs.HeartbeatAgeSec))
+    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' ("memsync.py status exited 0; heartbeat age {0}s <= ${MemSyncMaxHeartbeatAgeSec}s; task {1}" -f $obs.HeartbeatAgeSec, $obs.Task.State))
   }
 
   $msPy = Join-Path $Root 'scripts\memsync.py'
@@ -638,19 +728,22 @@ function Invoke-MemSyncCheck {
     return (New-ResultRow $component 'CHECK_FAILED' "memsync.py missing: $msPy")
   }
   if (-not $obs.Task.Exists) {
+    if ($obs.Task.State -eq 'UNAVAILABLE') {
+      return (New-ResultRow $component 'CHECK_DEFERRED' ("GrokDotMemSync scheduler observation unavailable; " + ($obs.Reasons -join ', ')))
+    }
     return (New-ResultRow $component 'CHECK_FAILED' 'scheduled task GrokDotMemSync missing; automatic recreation is not owned by this sweep')
   }
 
   if ($obs.Task.State -eq 'Running' -and -not $DryRun) {
     $becameReady = Wait-ForCondition { (Get-MemSyncObservation).Ready } $ServiceTaskReadyTimeoutSec 1000
     if ($becameReady) {
-      return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' 'running GrokDotMemSync task completed with fresh heartbeat and LastTaskResult=0')
+      return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' 'running GrokDotMemSync task recovered to a fresh memsync.py status')
     }
   }
 
   $reasonText = ($obs.Reasons -join ', ')
   if ($DryRun) {
-    return (New-ResultRow $component 'DRYRUN_WOULD_REPAIR' ("would enable/start GrokDotMemSync once and wait for heartbeat age <= ${MemSyncMaxHeartbeatAgeSec}s plus LastTaskResult=0; current: $reasonText"))
+    return (New-ResultRow $component 'DRYRUN_WOULD_REPAIR' ("would enable/start GrokDotMemSync once and wait for a successful memsync.py status with heartbeat age <= ${MemSyncMaxHeartbeatAgeSec}s; current: $reasonText"))
   }
 
   try {
@@ -658,13 +751,13 @@ function Invoke-MemSyncCheck {
       Enable-ScheduledTask -TaskName 'GrokDotMemSync' -ErrorAction Stop | Out-Null
     }
     $nowObs = Get-MemSyncObservation
-    if ($nowObs.Task.State -ne 'Running') {
+    if (-not $nowObs.Ready -and $nowObs.Task.State -ne 'Running') {
       Start-ScheduledTask -TaskName 'GrokDotMemSync' -ErrorAction Stop
     }
     $ready = Wait-ForCondition { (Get-MemSyncObservation).Ready } $ServiceTaskReadyTimeoutSec 1000
     if ($ready) {
       $after = Get-MemSyncObservation
-      return (New-ResultRow $component 'REPAIRED' ("GrokDotMemSync recovered; heartbeat age {0}s; LastTaskResult=0" -f $after.HeartbeatAgeSec))
+      return (New-ResultRow $component 'REPAIRED' ("GrokDotMemSync recovered; memsync.py status exited 0; heartbeat age {0}s" -f $after.HeartbeatAgeSec))
     }
     $after = Get-MemSyncObservation
     return (New-ResultRow $component 'CHECK_FAILED' ("GrokDotMemSync still unhealthy after one scheduler recovery; " + (($after.Reasons) -join ', ')))
@@ -744,53 +837,59 @@ function Invoke-DevinDispatchWatchCheck {
 function Invoke-DevinSubTickCheck {
   $component = 'DevinSubTick'
   $obs = Get-DevinSubTickObservation
-  if ($obs.Ready) {
-    $detail = "tickLoopProc={0}; ensureProc={1}; task {2}" -f $obs.TickProcessCount, $obs.EnsureProcessCount, $obs.Task.State
-    if ($obs.TickProcessCount -gt 1) { $detail += '; pre-existing duplicate tick loops observed but left untouched' }
-    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' ($detail + '; no new tick process launched'))
-  }
   if (-not $obs.ScriptExists) {
     return (New-ResultRow $component 'CHECK_FAILED' "devin_sub.py missing: $($obs.ScriptPath)")
   }
+  if ($obs.TickProcessCount -gt 0) {
+    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' ("live tick-loop processes={0}; task {1}; existing processes preserved" -f $obs.TickProcessCount, $obs.Task.State))
+  }
+  if ($obs.BusyCount -eq 0) {
+    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' ("queue idle (busy runs=0); task {0}; tick-loop can exit cleanly" -f $obs.Task.State))
+  }
+  if ($null -eq $obs.BusyCount -or $null -eq $obs.TickProcessCount -or $obs.Task.State -eq 'UNAVAILABLE') {
+    return (New-ResultRow $component 'CHECK_DEFERRED' ("queue, ticker, or scheduler observation unavailable; busy runs={0}; task {1}" -f $obs.BusyCount, $obs.Task.State))
+  }
   if ($DryRun) {
     if ($obs.Task.Exists) {
-      return (New-ResultRow $component 'DRYRUN_WOULD_REPAIR' ("would enable/start DevinSubTick once and wait for a live tick-loop; task state={0}; tickLoopProc={1}" -f $obs.Task.State, $obs.TickProcessCount))
+      return (New-ResultRow $component 'DRYRUN_WOULD_REPAIR' ("busy runs={0}; no live tick-loop; would recover via DevinSubTick task (state={1})" -f $obs.BusyCount, $obs.Task.State))
     }
-    return (New-ResultRow $component 'DRYRUN_WOULD_START' 'DevinSubTick task missing; would launch one devin_sub.py tick-loop fallback process')
+    return (New-ResultRow $component 'DRYRUN_WOULD_START' "busy runs=$($obs.BusyCount); task missing; would launch one tick-loop fallback")
   }
 
   try {
     if ($obs.Task.Exists) {
       if (-not $obs.Task.Enabled) { Enable-ScheduledTask -TaskName 'DevinSubTick' -ErrorAction Stop | Out-Null }
       $current = Get-DevinSubTickObservation
-      if ($current.Task.State -ne 'Running' -and $current.TickProcessCount -eq 0 -and $current.EnsureProcessCount -eq 0) {
+      if ($current.Ready) {
+        return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' 'queue became idle or a live tick-loop appeared before the scheduler launch')
+      }
+      if ($current.Task.Exists -and $current.BusyCount -gt 0 -and $current.TickProcessCount -eq 0 -and
+          $current.Task.State -ne 'Running' -and $current.EnsureProcessCount -eq 0) {
         Start-ScheduledTask -TaskName 'DevinSubTick' -ErrorAction Stop
       }
-      $ready = Wait-ForCondition { (Get-DevinSubTickObservation).Ready } $ServiceTaskReadyTimeoutSec 1000
-      if ($ready) {
-        $after = Get-DevinSubTickObservation
-        return (New-ResultRow $component 'REPAIRED' ("DevinSubTick recovered; tickLoopProc={0}; ensureProc={1}" -f $after.TickProcessCount, $after.EnsureProcessCount))
+    } else {
+      $pythonw = Get-Command 'pythonw.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if (-not $pythonw) {
+        return (New-ResultRow $component 'CHECK_FAILED' 'busy runs without a live ticker; DevinSubTick task and pythonw.exe are unavailable')
       }
-      $after = Get-DevinSubTickObservation
-      return (New-ResultRow $component 'CHECK_FAILED' ("DevinSubTick did not produce a live tick-loop; state={0}; LastTaskResult={1}" -f $after.Task.State, $after.Task.LastTaskResult))
+      if ($obs.EnsureProcessCount -eq 0) {
+        [void](Start-Detached $pythonw.Source @('-B',$obs.ScriptPath,'tick-loop') 'devin-sub-tick' (Split-Path -Parent $obs.ScriptPath))
+      }
     }
-
-    $pythonw = Get-Command 'pythonw.exe' -ErrorAction SilentlyContinue
-    if (-not $pythonw) { $pythonw = Get-Command 'pythonw' -ErrorAction SilentlyContinue }
-    if (-not $pythonw) {
-      return (New-ResultRow $component 'CHECK_FAILED' 'DevinSubTick task missing and pythonw is unavailable for fallback launch')
+    if (Wait-ForCondition { (Get-DevinSubTickObservation).Ready } $ServiceTaskReadyTimeoutSec 1000) {
+      return (New-ResultRow $component 'REPAIRED' 'a live tick-loop appeared or the queue drained during recovery')
     }
-    $subRoot = Split-Path -Parent $obs.ScriptPath
-    $p = Start-Detached $pythonw.Source @('-B',$obs.ScriptPath,'tick-loop') 'devin-sub-tick' $subRoot
-    Start-Sleep -Seconds 2
-    $after = Get-DevinSubTickObservation
-    if ($after.TickProcessCount -gt 0) {
-      return (New-ResultRow $component 'AUTOSTART_LAUNCHED' ("devin_sub.py tick-loop fallback launched pid {0}" -f $p.Id))
-    }
-    return (New-ResultRow $component 'CHECK_FAILED' ("fallback tick-loop pid {0} exited or did not register within 2s" -f $p.Id))
   } catch {
-    return (New-ResultRow $component 'CHECK_FAILED' ("DevinSubTick recovery failed: {0}" -f $_.Exception.Message))
+    # The queue may have drained or another owner may have started during recovery.
   }
+  $after = Get-DevinSubTickObservation
+  if ($after.Ready) {
+    return (New-ResultRow $component 'ALREADY_RUNNING_PRESERVED' 'a live tick-loop appeared or the queue drained during recovery')
+  }
+  if ($after.BusyCount -gt 0 -and $after.TickProcessCount -eq 0) {
+    return (New-ResultRow $component 'CHECK_FAILED' ("busy runs={0} still lack a live tick-loop after recovery; task {1}" -f $after.BusyCount, $after.Task.State))
+  }
+  return (New-ResultRow $component 'CHECK_DEFERRED' 'unable to verify queue or ticker after recovery attempt')
 }
 
 Log-Msg 'INFO' '=== Demo-1 Core Services Health & Autostart Sweep ==='
@@ -817,6 +916,7 @@ try {
         'Caddy' { $row = Invoke-CaddyCheck }
         'Spring' { $row = Invoke-SpringCheck }
         'Ollama' { $row = Invoke-OllamaCheck }
+        'RuleBreaker' { $row = Invoke-RuleBreakerCheck }
         'MemSync' { $row = Invoke-MemSyncCheck }
         'LiveState' { $row = Invoke-LiveStateCheck }
         'DevinDispatchWatch' { $row = Invoke-DevinDispatchWatchCheck }
@@ -830,13 +930,15 @@ try {
     $recovered = @($results | Where-Object { $_.Status -in @('AUTOSTART_LAUNCHED','REPAIRED','REFRESHED') }).Count
     $skipped   = @($results | Where-Object { $_.Status -in @('SKIPPED_NESTED','SKIPPED_CONCURRENT') }).Count
     $dryRows   = @($results | Where-Object { $_.Status -in @('DRYRUN_WOULD_START','DRYRUN_WOULD_REPAIR') }).Count
+    $deferred  = @($results | Where-Object { $_.Status -eq 'CHECK_DEFERRED' }).Count
     $failed    = @($results | Where-Object { $_.Status -eq 'CHECK_FAILED' }).Count
 
     $verdict = if ($failed -gt 0) { 'FAILURES_PRESENT' }
+               elseif ($deferred -gt 0) { 'OBSERVATION_DEFERRED' }
                elseif ($DryRun -and $dryRows -gt 0) { 'DRYRUN_WOULD_RECOVER' }
                elseif ($recovered -gt 0) { 'RECOVERY_LAUNCHED' }
                else { 'ALL_PRESERVED' }
-    Log-Msg 'INFO' ("Summary: {0} preserved, {1} recovered/launched, {2} skipped-nested/concurrent, {3} dryrun-recoverable, {4} failed" -f $preserved, $recovered, $skipped, $dryRows, $failed)
+    Log-Msg 'INFO' ("Summary: {0} preserved, {1} recovered/launched, {2} skipped-nested/concurrent, {3} dryrun-recoverable, {4} failed, {5} deferred" -f $preserved, $recovered, $skipped, $dryRows, $failed, $deferred)
     Write-Output "SWEEP_RESULT: $verdict"
     if ($failed -gt 0) {
       $failedNames = @($results | Where-Object { $_.Status -eq 'CHECK_FAILED' } | ForEach-Object { $_.Component }) -join ', '

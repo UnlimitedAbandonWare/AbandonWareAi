@@ -4,7 +4,7 @@ The orchestrator owns ordering, condition gates, and receipts while integrating
 the sibling boot-aware bounded restart guard when it is available.  Service
 mutation is delegated to the existing canonical launchers
 (``desktop_vibe_recovery.py``, ``check_and_autostart_services.ps1``,
-``chatgpt_oauth_keepalive.py``, and the Grok Telegram recovery script); this
+``post_boot_oauth_keepalive.ps1``, and the Grok Telegram recovery script); this
 module never edits those tools and never reads credential material.
 """
 
@@ -15,14 +15,18 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
 import tempfile
+from time import monotonic, sleep
+from urllib.parse import urlsplit
 
 
 SCHEMA = "awx.post-boot-recovery.v1"
@@ -39,7 +43,12 @@ TELEGRAM_HEARTBEAT = TELEGRAM_LAUNCH_DIR / "Test-GrokTelegramHeartbeat.ps1"
 RETRY_WINDOW_SECONDS = 30 * 60
 DEFAULT_MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 15
+DEFAULT_MAX_WAIT_SEC = 45
+MAX_WAIT_SEC = 60
+UNIX_EPOCH_TICKS = 621355968000000000
 SUCCESS_STATUSES = {"ATTACHED", "RECOVERED"}
+OBSERVATION_STATUSES = {"OBSERVED", "INACTIVE_ON_DEMAND"}
+FATAL_HTTP_CODES = {401, 403, 429}
 FATAL_REASON_PARTS = (
     "401", "403", "429", "unauthorized", "forbidden", "rate_limited",
     "reauth_required", "access_blocked", "credential_missing", "invalid_grant",
@@ -78,6 +87,8 @@ class ServiceSpec:
     working_dir: str = ""
     tier: str = ""
     start_policy: str = ""
+    observe_only: bool = False
+    http_path: str = ""
 
 
 _BUILTIN_DROPIN_ALIASES = frozenset({
@@ -105,12 +116,21 @@ def _extract_dropin_services(path):
     doc = read_json_object(path)
     if not isinstance(doc, dict):
         return []
+    if doc.get("schema") == "post-boot-hubs-owner/v1" and isinstance(doc.get("hubs"), list):
+        # The scheduled hub controller owns startup, dependency checks and retries.
+        return [dict(hub, enabled=True, ownerManaged=True) for hub in doc["hubs"] if isinstance(hub, dict)]
+    if doc.get("tier") == "mixed" and isinstance(doc.get("endpoints"), list):
+        # The shared command targets the embedding port; it cannot launch the other endpoints.
+        return [dict(endpoint, ports=[endpoint.get("port")], launcher=doc.get("launcher"), ownerManaged=True)
+                for endpoint in doc["endpoints"] if isinstance(endpoint, dict) and doc.get("enabled") is True]
     if isinstance(doc.get("services"), list):
         if doc.get("schema") != "post-boot-startup-dropin/v1":
             return []
         return [item for item in doc["services"] if isinstance(item, dict)]
     if isinstance(doc.get("id"), str) or isinstance(doc.get("name"), str):
         return [doc]
+    if path.stem == "rule-breaker" and doc.get("launcher"):
+        return [{"name": path.stem, "enabled": True, **doc}]
     return []
 
 
@@ -129,6 +149,92 @@ def _normalize_ports_tuple(raw_ports):
         if isinstance(port_val, int) and not isinstance(port_val, bool) and 1 <= port_val <= 65535:
             ports.append(port_val)
     return tuple(ports)
+
+
+def _dropin_argv(value):
+    if isinstance(value, str):
+        try:
+            # Keep Windows path separators and quoted arguments from owner manifests.
+            value = [part.strip('"\'') for part in shlex.split(value, posix=False)]
+        except ValueError:
+            return ()
+    if isinstance(value, list) and value and all(isinstance(part, str) and part.strip() for part in value):
+        return tuple(value)
+    return ()
+
+
+def _dropin_launcher(raw):
+    launcher = raw.get("launcher")
+    if not isinstance(launcher, dict):
+        return _dropin_argv(raw.get("command")) or _dropin_argv(launcher), raw.get("workingDirectory")
+    work_dir = raw.get("workingDirectory") or launcher.get("workingDirectory")
+    command = _dropin_argv(raw.get("command")) or _dropin_argv(launcher.get("command"))
+    if command:
+        return command, work_dir
+    args = _dropin_argv(launcher.get("arguments", launcher.get("args")))
+    executable = launcher.get("execute") or launcher.get("executable")
+    script = launcher.get("script")
+    if isinstance(executable, str) and executable:
+        return (executable, *args), work_dir
+    if isinstance(script, str) and script:
+        if any(arg.lower() == "-file" for arg in args):
+            return (windows_shell(), *args), work_dir
+        return (script, *args), work_dir
+    return (), work_dir
+
+
+def _dropin_http(raw):
+    health = raw.get("health")
+    url = health.get("url") if isinstance(health, dict) else None
+    if not isinstance(url, str):
+        return (), ""
+    try:
+        endpoint = urlsplit(url)
+        if endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1" and endpoint.port:
+            return (endpoint.port,), endpoint.path or "/"
+    except ValueError:
+        pass
+    return (), ""
+
+
+def _dropin_spec(raw, root, name, active_ports, builtin_names, targeted, post_boot, include_on_demand):
+    tier = raw.get("tier") or ""
+    start_policy = raw.get("startPolicy") or ""
+    on_demand = tier in ON_DEMAND_TIERS or str(start_policy).lower() in {"on-demand", "on-task"}
+    if not post_boot and on_demand and not (include_on_demand or targeted):
+        return None
+    if tier not in {"tier1_critical", "tier2_high"} and not targeted and not (
+        post_boot and (on_demand or raw.get("ownerManaged"))
+    ):
+        return None
+    http_ports, http_path = _dropin_http(raw)
+    ports = _normalize_ports_tuple(raw.get("ports")) or http_ports
+    raw_command, work_dir = _dropin_launcher(raw)
+    conditions = raw.get("conditions") if isinstance(raw.get("conditions"), dict) else {}
+    if not raw_command or conditions.get("windowless") is False:
+        return None
+    command = tuple(_expand_project_vars(part, root) for part in raw_command)
+    if "antigravity" in name.lower() or any("antigravity" in arg.lower() for arg in command):
+        return None
+    reserved = name in builtin_names or bool(active_ports.intersection(ports))
+    if reserved and not (post_boot and (name in builtin_names or on_demand or raw.get("ownerManaged"))):
+        return None
+    observe_only = reserved or raw.get("ownerManaged") or not ports or (on_demand and not targeted)
+    if observe_only and not post_boot and not include_on_demand:
+        return None
+    retry = raw.get("retry") if isinstance(raw.get("retry"), dict) else {}
+    try:
+        max_attempts = max(1, min(10, int(retry.get("maxAttempts", DEFAULT_MAX_ATTEMPTS))))
+    except (TypeError, ValueError):
+        max_attempts = DEFAULT_MAX_ATTEMPTS
+    return ServiceSpec(
+        name=name, stage="bridges" if raw.get("phase") == "bridges" else "services",
+        kind="http" if http_path else "tcp" if ports else "observed", recovery="dropin-command",
+        ports=ports, critical=(tier == "tier1_critical" and not observe_only), max_attempts=max_attempts,
+        requires_network=bool(conditions.get("requiresNetwork")), requires_auth=bool(conditions.get("requiresAuth")),
+        command=command, working_dir=_expand_project_vars(work_dir or root, root), tier=tier,
+        start_policy=start_policy, observe_only=bool(observe_only), http_path=http_path,
+    )
 
 
 def normalize_service_names(service_names):
@@ -153,7 +259,8 @@ def load_manifest_dropins(root, existing_specs=(), selected_services=None, inclu
     dropin_dirs = (root / "configs" / "post-boot.d", root / "configs" / "startup.d")
     selected = normalize_service_names(selected_services)
 
-    covered_names = {spec.name for spec in existing_specs} | set(_BUILTIN_DROPIN_ALIASES)
+    builtin_names = {spec.name for spec in existing_specs} | _BUILTIN_DROPIN_ALIASES
+    covered_names = set()
     covered_ports = {port for spec in existing_specs for port in spec.ports}
     extra = []
     for dropin_dir in dropin_dirs:
@@ -164,65 +271,30 @@ def load_manifest_dropins(root, existing_specs=(), selected_services=None, inclu
                 service_id = raw.get("id") if isinstance(raw.get("id"), str) else raw.get("name")
                 if not isinstance(service_id, str) or not service_id or service_id in covered_names:
                     continue
+                post_boot = dropin_dir.name == "post-boot.d"
                 if selected and service_id not in selected:
                     continue
                 if raw.get("enabled") is not True:
                     continue
-                tier = raw.get("tier") if isinstance(raw.get("tier"), str) else ""
-                start_policy = raw.get("startPolicy") if isinstance(raw.get("startPolicy"), str) else ""
-                on_demand = tier in ON_DEMAND_TIERS or start_policy.lower() == "on-demand"
-                targeted = service_id in selected
-                if on_demand and not (include_on_demand or targeted):
+                spec = _dropin_spec(raw, root, service_id, covered_ports, builtin_names,
+                                    service_id in selected, post_boot, include_on_demand)
+                if spec is None:
                     continue
-                if tier not in {"tier1_critical", "tier2_high"} and not targeted:
-                    continue
-                ports = _normalize_ports_tuple(raw.get("ports"))
-                if not ports or any(port in covered_ports for port in ports):
-                    continue
-                raw_cmd = raw.get("command")
-                if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(part, str) and part for part in raw_cmd):
-                    continue
-                conditions = raw.get("conditions") if isinstance(raw.get("conditions"), dict) else {}
-                if conditions.get("windowless") is False:
-                    continue
-                retry = raw.get("retry") if isinstance(raw.get("retry"), dict) else {}
-                try:
-                    max_attempts = int(retry.get("maxAttempts", DEFAULT_MAX_ATTEMPTS))
-                except (TypeError, ValueError):
-                    max_attempts = DEFAULT_MAX_ATTEMPTS
-                max_attempts = max(1, min(10, max_attempts))
-                stage = "bridges" if raw.get("phase") == "bridges" else "services"
-                work_dir = raw.get("workingDirectory")
-                resolved_dir = _expand_project_vars(work_dir, root) if isinstance(work_dir, str) and work_dir else str(root)
-                command = tuple(_expand_project_vars(part, root) for part in raw_cmd)
                 covered_names.add(service_id)
-                covered_ports.update(ports)
-                extra.append(ServiceSpec(
-                    name=service_id,
-                    stage=stage,
-                    kind="tcp",
-                    recovery="dropin-command",
-                    ports=ports,
-                    requires_network=bool(conditions.get("requiresNetwork", False)),
-                    requires_auth=bool(conditions.get("requiresAuth", False)),
-                    critical=(tier == "tier1_critical"),
-                    max_attempts=max_attempts,
-                    command=command,
-                    working_dir=resolved_dir,
-                    tier=tier,
-                    start_policy=start_policy,
-                ))
+                if not spec.observe_only:
+                    covered_ports.update(spec.ports)
+                extra.append(spec)
     return tuple(extra)
 
 
 def default_specs():
     return (
         ServiceSpec("caddy-https-443", "services", "tcp", "desktop-proxy", (443,), critical=True),
-        ServiceSpec("rag-backend-18180", "services", "tcp", "desktop-main", (18180,), critical=True),
+        ServiceSpec("rag-backend-18180", "services", "http", "desktop-main", (18180,), critical=True, http_path="/chat"),
         ServiceSpec("ollama-embed-11435", "services", "tcp", "ollama-11435", (11435,), critical=True),
-        ServiceSpec("spring-dev", "services", "tcp", "desktop-dev", (18190,), critical=False, max_attempts=2),
+        ServiceSpec("spring-dev", "services", "http", "desktop-dev", (18190,), max_attempts=2, http_path="/chat"),
         ServiceSpec("memsync", "services", "core-memsync", "core-sweep"),
-        ServiceSpec("livestate", "services", "core-livestate", "core-sweep"),
+        ServiceSpec("livestate", "services", "core-livestate", "livestate-refresh"),
         ServiceSpec("devin-dispatcher", "services", "core-devin", "core-sweep"),
         ServiceSpec("chatgpt-oauth-keepalive", "services", "oauth", "oauth-run", requires_network=True),
         ServiceSpec("devin-sub-ticker", "bridges", "devin-sub-ticker", "devin-sub-ticker", requires_network=True, requires_auth=True),
@@ -362,6 +434,16 @@ def boot_id_from_windows(runner=run_child, cwd=ROOT):
     if result.returncode or not marker.isascii() or not marker.isdecimal():
         raise ValueError("boot-marker-unavailable")
     return int(marker)
+
+
+def dry_run_boot_id():
+    # The runtime-state audit uses this OS uptime fallback when CIM is restricted.
+    from post_boot_runtime_state import system_boot_time
+
+    boot = system_boot_time()
+    if boot is None:
+        raise ValueError("boot-marker-unavailable")
+    return UNIX_EPOCH_TICKS + round(boot * 10_000_000)
 
 
 def _prune_attempts(entry, now, window_seconds=RETRY_WINDOW_SECONDS):
@@ -980,6 +1062,17 @@ def tcp_open(port, host="127.0.0.1", timeout=0.75):
         return False
 
 
+def loopback_http_status(port, path, timeout=0.75):
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", path)
+        return connection.getresponse().status
+    except (OSError, HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
 def probe_network():
     override = os.environ.get("POST_BOOT_RECOVER_NETWORK", "").strip().lower()
     if override in {"up", "down", "unknown"}:
@@ -1033,24 +1126,56 @@ def _powershell_json(runner, command, timeout, cwd):
     return result, json_from_stdout(result.stdout)
 
 
-def probe_core(spec, root, runner):
-    if spec.name == "livestate":
-        live = tools_root() / "live-state" / "LIVE_STATE.md"
-        try:
-            age = (utc_now() - datetime.fromtimestamp(live.stat().st_mtime, timezone.utc)).total_seconds()
-        except OSError:
-            return {"status": "down", "detail": "live-state-missing"}
-        return {"status": "healthy" if age < 24 * 3600 else "down", "detail": "ageSeconds=%d" % age}
+def probe_livestate(boot_time, clock):
+    live = tools_root() / "live-state" / "LIVE_STATE.md"
+    try:
+        modified = live.stat().st_mtime
+    except OSError:
+        return {"status": "down", "detail": "live-state-missing"}
+    if boot_time is None:
+        return {"status": "unknown", "detail": "boot-time-unavailable"}
+    age = clock().timestamp() - modified
+    if modified < boot_time:
+        return {"status": "down", "detail": "live-state-pre-boot"}
+    return {"status": "healthy" if 0 <= age <= 1800 else "down", "detail": "ageSeconds=%d" % age}
 
-    if spec.name == "memsync":
-        if not (Path(root) / "scripts" / "memsync.py").is_file():
-            return {"status": "down", "detail": "memsync-script-missing"}
-        command = (
-            "$t=Get-ScheduledTask -TaskName 'GrokDotMemSync' -ErrorAction SilentlyContinue; "
-            "$state=if($null -eq $t){'MISSING'}else{[string]$t.State}; "
-            "[pscustomobject]@{exists=($null -ne $t);state=$state} | ConvertTo-Json -Compress"
-        )
-    elif spec.name == "devin-dispatcher":
+
+def probe_memsync(root, runner):
+    script = Path(root) / "scripts" / "memsync.py"
+    if not script.is_file():
+        return {"status": "down", "detail": "memsync-script-missing"}
+    command = (
+        "$t=Get-ScheduledTask -TaskName 'GrokDotMemSync' -ErrorAction SilentlyContinue; "
+        "$i=if($t){$t | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue}; "
+        "[pscustomobject]@{exists=($null -ne $t);state=[string]$t.State;"
+        "lastTaskResult=$i.LastTaskResult} | ConvertTo-Json -Compress"
+    )
+    result = runner([sys.executable, "-B", str(script), "status"], 15, root)
+    heartbeat = json_from_stdout(result.stdout)
+    age = heartbeat.get("age_sec") if isinstance(heartbeat, dict) else None
+    task_result, task = _powershell_json(runner, command, 15, root)
+    task = task if isinstance(task, dict) else {}
+    last_result = task.get("lastTaskResult")
+    fresh = result.returncode == 0 and type(age) is int and 0 <= age <= 900
+    task_ok = (task_result.returncode == 0 and task.get("exists") is True
+               and task.get("state") in {"Ready", "Running"} and type(last_result) is int and last_result == 0)
+    return {
+        "status": "healthy" if fresh and task_ok else "down",
+        "detail": "heartbeatAgeSeconds=%s;statusExitCode=%d;lastTaskResult=%s" % (
+            age if type(age) is int else None, result.returncode,
+            last_result if type(last_result) is int else None,
+        ),
+    }
+
+
+def probe_core(spec, root, runner, boot_time=None, clock=utc_now):
+    if spec.name == "livestate":
+        return probe_livestate(boot_time, clock)
+    try:
+        if spec.name == "memsync":
+            return probe_memsync(root, runner)
+        if spec.name != "devin-dispatcher":
+            return {"status": "unknown", "detail": "core-probe-undefined"}
         command = (
             "$t=Get-ScheduledTask -TaskName 'DevinDispatchWatch' -ErrorAction SilentlyContinue; "
             "$state=if($null -eq $t){'MISSING'}else{[string]$t.State}; "
@@ -1059,19 +1184,12 @@ def probe_core(spec, root, runner):
             "-and $_.CommandLine.IndexOf('-Watch',[StringComparison]::OrdinalIgnoreCase) -ge 0 }); "
             "[pscustomobject]@{state=$state;watchProcesses=$p.Count} | ConvertTo-Json -Compress"
         )
-    else:
-        return {"status": "unknown", "detail": "core-probe-undefined"}
-
-    try:
         result, payload = _powershell_json(runner, command, 15, root)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "unknown", "detail": exc.__class__.__name__}
     if result.returncode or not isinstance(payload, dict):
         return {"status": "unknown", "detail": "core-probe-unreadable", "exitCode": result.returncode}
-    if spec.name == "memsync":
-        healthy = payload.get("state") in {"Ready", "Running"}
-    else:
-        healthy = payload.get("state") in {"Ready", "Running"} or int(payload.get("watchProcesses") or 0) > 0
+    healthy = payload.get("state") in {"Ready", "Running"} or int(payload.get("watchProcesses") or 0) > 0
     return {"status": "healthy" if healthy else "down", "detail": json.dumps(payload, sort_keys=True)}
 
 
@@ -1080,6 +1198,8 @@ def probe_oauth(root, runner):
     raw_status = raw.get("status", "unknown")
     reason = raw.get("reason", "none")
     detail = "oauthStatus=%s;reason=%s" % (raw_status, reason)
+    if raw_status != "healthy" and (fatal_reason_from_text(detail) or raw_status in {"reauth_required", "access_blocked"}):
+        return {"status": "down", "detail": detail, "fatalReason": "oauth-user-or-policy-hold"}
     if raw_status == "healthy":
         status = "healthy"
     elif raw_status in {"not_run", "reauth_required", "access_blocked", "transient"}:
@@ -1135,13 +1255,16 @@ def telegram_hold_decision(now=None):
     if not isinstance(now, datetime):
         now = utc_now()
     run_dir = telegram_run_dir()
-    if run_dir is None or not run_dir.is_dir():
-        return {"action": "none", "reason": None, "kind": None, "expiresAtUtc": None, "records": []}
     records = []
-    for name in ("bridge-hold.json", "bridge-hold.json.pending"):
-        path = run_dir / name
-        if path.is_file():
-            records.append(_telegram_hold_record(path, now))
+    try:
+        if run_dir is not None and run_dir.is_dir():
+            for name in ("bridge-hold.json", "bridge-hold.json.pending"):
+                path = run_dir / name
+                if path.is_file():
+                    records.append(_telegram_hold_record(path, now))
+    except OSError:
+        if not any(row["action"] == "fatal" for row in records):
+            return {"action": "wait", "reason": "hold_unreadable", "kind": "transient", "records": records}
     if not records:
         return {"action": "none", "reason": None, "kind": None, "expiresAtUtc": None, "records": []}
     selected = None
@@ -1204,10 +1327,11 @@ def pid_alive(pid, runner=run_child, cwd=ROOT):
 
 
 def probe_devin_sub_ticker(root, runner, pid_probe=None):
-    runtime_path = devin_sub_root() / "tick-runtime.json"
+    ticker_root = devin_sub_root()
+    runtime_path = ticker_root / "tick-runtime.json"
     doc = read_json_object(runtime_path)
     if not isinstance(doc, dict):
-        return {"status": "down", "detail": "tick-runtime-missing"}
+        return probe_devin_sub_idle(ticker_root, runner, root)
     try:
         pid = int(doc.get("pid"))
     except (TypeError, ValueError):
@@ -1223,6 +1347,56 @@ def probe_devin_sub_ticker(root, runner, pid_probe=None):
         "status": "healthy" if alive else "down",
         "detail": "tickRuntimePid=%d;alive=%s" % (pid, str(alive).lower()),
     }
+
+
+def probe_devin_sub_idle(ticker_root, runner, root):
+    script = ticker_root / "devin_sub.py"
+    dispatch = tools_root() / "devin-dispatch"
+    if not script.is_file() or read_json_object(dispatch / "dispatch.config.json") is None:
+        return {"status": "down", "detail": "ticker-required-files-missing-or-invalid"}
+    try:
+        result = runner([sys.executable, "-B", str(script), "pool-status"], 10, ticker_root)
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    if result is not None:
+        fatal = fatal_reason_from_text(result.stderr or "")
+        if fatal:
+            return {"status": "down", "detail": fatal, "fatalReason": fatal}
+        payload = json_from_stdout(result.stdout)
+        if result.returncode == 0 and isinstance(payload, dict) and payload.get("ok") is True:
+            if payload.get("tickerAlive"):
+                return {"status": "healthy", "detail": "pool-status-live"}
+            account = payload.get("devin")
+            if isinstance(account, dict) and account.get("accountPaused") is True:
+                return {"status": "unknown", "detail": "pool-account-paused", "deferRecovery": True}
+            states, busy = payload.get("states"), payload.get("busy")
+            if isinstance(states, dict) and all(type(count) is int and count >= 0 for count in states.values()):
+                # The pool counts active records, including rows with running verifiers.
+                busy = bool(busy) or any(states.values())
+            if isinstance(busy, (bool, list)):
+                return {"status": "down" if busy else "healthy",
+                        "detail": "busy-no-live-ticker" if busy else "idle-clean"}
+    return probe_idle_orchestration(dispatch / "last-watch.json", root, runner)
+
+
+def probe_idle_orchestration(watch, root, runner):
+    try:
+        fresh = 0 <= utc_now().timestamp() - watch.stat().st_mtime <= 900
+    except OSError:
+        fresh = False
+    if fresh and isinstance(read_json_object(watch), dict):
+        return {"status": "unknown", "detail": "pool-unreadable-dispatch-watch-fresh", "deferRecovery": True}
+    command = (
+        "$t=Get-ScheduledTask -TaskName 'DevinSubTick' -ErrorAction SilentlyContinue; "
+        "[pscustomobject]@{state=[string]$t.State} | ConvertTo-Json -Compress"
+    )
+    try:
+        result, task = _powershell_json(runner, command, 10, root)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "down", "detail": "ticker-orchestration-unavailable"}
+    if result.returncode == 0 and isinstance(task, dict) and task.get("state") in {"Ready", "Running"}:
+        return {"status": "unknown", "detail": "pool-unreadable-scheduler-available", "deferRecovery": True}
+    return {"status": "down", "detail": "ticker-orchestration-unavailable"}
 
 
 def probe_telegram(root, runner):
@@ -1249,11 +1423,21 @@ def probe_telegram(root, runner):
 
 
 def probe_spec(spec, context):
+    timeout = context.get("probe_timeout", 0.75)
+    if spec.kind == "http":
+        code = loopback_http_status(spec.ports[0], spec.http_path, timeout=timeout)
+        result = {"status": "healthy" if code == 200 else "down", "detail": "loopbackHttp=%s" % code}
+        if code in FATAL_HTTP_CODES:
+            result["fatalReason"] = "http_%d" % code
+        return result
     if spec.kind == "tcp":
-        missing = [port for port in spec.ports if not tcp_open(port)]
+        deadline = monotonic() + timeout
+        missing = [port for port in spec.ports if not tcp_open(port, timeout=max(0, deadline - monotonic()))]
         return {"status": "healthy" if not missing else "down", "detail": "closedPorts=%s" % missing}
+    if spec.kind == "observed":
+        return {"status": "unknown", "detail": "no-port-readiness-probe"}
     if spec.kind.startswith("core-"):
-        return probe_core(spec, context["root"], context["runner"])
+        return probe_core(spec, context["root"], context["runner"], context.get("boot_time"), context.get("clock", utc_now))
     if spec.kind == "oauth":
         return probe_oauth(context["root"], context["runner"])
     if spec.kind == "telegram":
@@ -1272,7 +1456,11 @@ def normalize_probe(value):
     if status not in {"healthy", "down", "unknown"}:
         status = "unknown"
     detail = value.get("detail", value.get("reason", "probe"))
-    return {"status": status, "detail": detail}
+    result = {"status": status, "detail": detail}
+    for key in ("fatalReason", "deferRecovery"):
+        if key in value:
+            result[key] = value[key]
+    return result
 
 
 def safe_probe(spec, context):
@@ -1314,13 +1502,24 @@ def recovery_argv(spec, root):
             return None, 0, "core-autostart-sweep-missing"
         return [
             windows_shell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-            "-File", str(script), "-Headless", "-Quiet",
+            "-WindowStyle", "Hidden", "-File", str(script), "-Headless", "-Quiet", "-Only", spec.name,
         ], 180, None
+    if spec.recovery == "livestate-refresh":
+        script = tools_root() / "live-state" / "Get-LiveState.ps1"
+        if not script.is_file():
+            return None, 0, "live-state-launcher-missing"
+        return [
+            windows_shell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden", "-File", str(script),
+        ], 90, None
     if spec.recovery == "oauth-run":
-        script = Path(root) / "scripts" / "chatgpt_oauth_keepalive.py"
+        script = root / "scripts" / "post_boot_oauth_keepalive.ps1"
         if not script.is_file():
             return None, 0, "oauth-keepalive-missing"
-        return [sys.executable, "-B", str(script), "--run"], 120, None
+        return [
+            windows_shell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden", "-File", str(script), "-Run",
+        ], 150, None
     if spec.recovery == "telegram-recovery":
         if not TELEGRAM_RECOVERY.is_file():
             return None, 0, "telegram-recovery-launcher-missing"
@@ -1386,12 +1585,26 @@ def execute_recovery(spec, context):
     }
 
 
+def fatal_reason_from_text(text):
+    lowered = text.lower()
+    # Receipt timestamps and hashes can contain these digits incidentally.
+    http_code = re.search(
+        r'\b(?:http(?:/\d+(?:\.\d+)?|[_ -]?(?:status|access-boundary))?[\s"_:=-]*|status(?:[_ -]?code)?[\s"_:=]*)'
+        r'(401|403|429)\b|^\s*(401|403|429)\s*$', lowered, re.MULTILINE,
+    )
+    if http_code:
+        return http_code.group(1) or http_code.group(2)
+    for part in FATAL_REASON_PARTS:
+        if not part.isdecimal() and part in lowered:
+            return part
+    return None
+
+
 def failure_reason(spec, outcome):
     text = "%s\n%s" % (outcome.get("stdout", ""), outcome.get("stderr", ""))
-    lowered = text.lower()
-    for part in FATAL_REASON_PARTS:
-        if part in lowered:
-            return part, True
+    fatal = fatal_reason_from_text(text)
+    if fatal:
+        return fatal, True
     if outcome.get("launcherMissing"):
         return outcome.get("stderr") or "launcher-missing", False
     if outcome.get("exitCode") == 124:
@@ -1420,17 +1633,59 @@ def _base_service_result(spec, before):
     }
 
 
+def wait_for_readiness(spec, context, max_wait_sec):
+    deadline = monotonic() + max_wait_sec
+    probe_context = dict(context)
+    while True:
+        probe_context["probe_timeout"] = max(0, min(0.75, deadline - monotonic())) if max_wait_sec else 0.75
+        observed = safe_probe(spec, probe_context)
+        remaining = deadline - monotonic()
+        if observed["status"] == "healthy" or observed.get("fatalReason") or remaining <= 0:
+            return observed
+        sleep(min(0.25, remaining))
+
+
+def launcher_pending(spec, outcome):
+    if spec.recovery not in {"desktop-main", "desktop-dev"} and not (
+        spec.recovery == "dropin-command" and 18290 in spec.ports
+    ):
+        return False
+    if outcome.get("exitCode") == 0:
+        return True
+    receipt = json_from_stdout(outcome.get("stdout"))
+    return isinstance(receipt, dict) and receipt.get("status") in {"WAIT", "ALREADY_IN_PROGRESS", "START_PENDING"}
+
+
+def record_fatal_hold(result, retry, name, reason):
+    retry.latch_fatal(name, reason)
+    result.update(status="HELD", reason=reason, action="fatal-hold", guardStatus="HOLD_FATAL")
+
+
 def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, watchdog_tick=False):
     results = OrderedDict()
     pending = []
     for spec in [item for item in specs if item.stage == stage]:
+        hold = retry.hold_info(spec.name)
+        if hold and (hold.get("state") == "HOLD_FATAL" or hold.get("fatal") is True):
+            row = _base_service_result(spec, {"status": "unknown", "detail": "fatal-hold"})
+            row.update(status="HELD", reason=hold.get("reason"), action="fatal-hold",
+                       guardStatus="HOLD_FATAL", hold=dict(hold))
+            results[spec.name] = row
+            continue
         before = safe_probe(spec, context)
         result = _base_service_result(spec, before)
         results[spec.name] = result
-        if before["status"] == "healthy":
-            result["status"] = "ATTACHED"
-            result["action"] = "attach-if-alive"
-            retry.record_success(spec.name)
+        if spec.observe_only:
+            on_demand = spec.tier in ON_DEMAND_TIERS or spec.start_policy in {"on-demand", "on-task"}
+            result["status"] = ("ATTACHED" if before["status"] == "healthy" else
+                                "INACTIVE_ON_DEMAND" if on_demand else "OBSERVED")
+            result["action"] = "observe-only"
+            continue
+        probe_fatal = before.get("fatalReason")
+        if spec.kind == "oauth" and before["status"] != "healthy" and fatal_reason_from_text(str(before["detail"])):
+            probe_fatal = "oauth-user-or-policy-hold"
+        if probe_fatal:
+            record_fatal_hold(result, retry, spec.name, probe_fatal)
             continue
 
         if spec.kind == "telegram":
@@ -1452,15 +1707,15 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, wat
                 result["telegramHold"] = hold_decision
                 continue
 
-        if spec.kind == "oauth" and before.get("detail"):
-            detail = str(before.get("detail")).lower()
-            if any(part in detail for part in ("reauth_required", "access_blocked", "invalid_grant", "credential_missing")):
-                retry.latch_fatal(spec.name, "oauth-user-or-policy-hold")
-                result["status"] = "HELD"
-                result["reason"] = "oauth-user-or-policy-hold"
-                continue
+        if before["status"] == "healthy":
+            result["status"] = "ATTACHED"
+            result["action"] = "attach-if-alive"
+            retry.record_success(spec.name)
+            continue
+        if before.get("deferRecovery"):
+            result.update(status="BACKOFF_WAIT", action="await-orchestration-evidence", reason=before["detail"])
+            continue
 
-        hold = retry.hold_info(spec.name)
         if hold:
             result["hold"] = dict(hold)
             if hold.get("state") == "HOLD_MANUAL_STOP" or hold.get("manual") is True:
@@ -1488,7 +1743,8 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, wat
 
     groups = OrderedDict()
     for spec, before, result in pending:
-        group_key = ("dropin-command:" + spec.name) if spec.recovery == "dropin-command" else spec.recovery
+        independent = spec.recovery in {"dropin-command", "core-sweep"}
+        group_key = (spec.recovery, spec.name if independent else None)
         groups.setdefault(group_key, []).append((spec, before, result))
 
     for _group_key, group in groups.items():
@@ -1523,7 +1779,13 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, wat
         outcome = execute_recovery(representative, context)
         reason, fatal = failure_reason(representative, outcome)
         for spec, before, result in authorized:
-            after = safe_probe(spec, context)
+            wait = not fatal and launcher_pending(spec, outcome)
+            if fatal:
+                after = {"status": "unknown", "detail": "launcher-fatal-hold"}
+            elif wait:
+                after = wait_for_readiness(spec, context, context.get("max_wait_sec", DEFAULT_MAX_WAIT_SEC))
+            else:
+                after = safe_probe(spec, context)
             result["probeAfter"] = after
             result["recovery"] = {
                 "kind": spec.recovery,
@@ -1538,15 +1800,21 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, wat
                 result["status"] = "HELD"
                 result["reason"] = reason
                 result["action"] = "fatal-hold"
+                result["guardStatus"] = "HOLD_FATAL"
+                continue
+            if after.get("fatalReason"):
+                record_fatal_hold(result, retry, spec.name, after["fatalReason"])
                 continue
             if after["status"] == "healthy":
                 result["status"] = "RECOVERED"
                 result["action"] = "canonical-launcher"
                 retry.record_success(spec.name)
                 continue
-            if outcome.get("exitCode") == 0:
+            if wait or outcome.get("exitCode") == 0:
                 result["status"] = "START_PENDING"
                 result["action"] = "canonical-launcher"
+                if wait:
+                    result["reason"] = "readiness-deadline-exceeded"
                 continue
 
             failure_event = retry.record_failure(spec.name, "FAILED", reason, outcome=outcome)
@@ -1559,6 +1827,7 @@ def ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, wat
                 result["status"] = "HELD"
                 result["reason"] = reason
                 result["action"] = "fatal-hold"
+                result["guardStatus"] = "HOLD_FATAL"
                 continue
             if result["attemptsInWindow"] >= spec.max_attempts:
                 retry.latch_retry_exhausted(spec.name)
@@ -1599,7 +1868,7 @@ def compute_overall(specs, service_results, dry_run):
     for spec in specs:
         row = service_results.get(spec.name, {})
         status = row.get("status")
-        if status in SUCCESS_STATUSES:
+        if status in SUCCESS_STATUSES or status in OBSERVATION_STATUSES:
             continue
         if spec.critical:
             bad_critical.append(spec.name)
@@ -1610,6 +1879,27 @@ def compute_overall(specs, service_results, dry_run):
     if bad_other:
         return "PARTIAL"
     return "DONE"
+
+
+def run_runtime_state(root, runner, boot_time, dry_run):
+    mode = "dry-run" if dry_run else "apply"
+    script = root / "scripts" / "post_boot_runtime_state.py"
+    if boot_time is None or not script.is_file():
+        return {"status": "SKIPPED", "mode": mode, "reason": "runtime-state-target-or-boot-time-unavailable"}
+    argv = [sys.executable, "-B", str(script), "--" + mode, "--root", str(root),
+            "--boot-time", str(boot_time)]
+    try:
+        result = runner(argv, 45, root)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": "FAILED", "mode": mode, "reason": type(exc).__name__}
+    payload = json_from_stdout(result.stdout)
+    summary = payload.get("summary") if isinstance(payload, dict) else None
+    if result.returncode != 0 or not isinstance(summary, dict) or payload.get("status") != "OK":
+        return {"status": "FAILED", "mode": mode, "exitCode": result.returncode}
+    counts = {key: summary[key] for key in ("targets", "existing", "stale", "corrupt", "planned", "mutated", "errors")
+              if type(summary.get(key)) is int}
+    return {"status": "PARTIAL" if counts.get("errors") else "DONE", "mode": mode,
+            "exitCode": result.returncode, "summary": counts}
 
 
 def load_checkpoint_resume_module(root):
@@ -1708,12 +1998,15 @@ def run_recovery(
     watchdog_tick=False,
     pid_probe=None,
     include_on_demand=False,
+    max_wait_sec=DEFAULT_MAX_WAIT_SEC,
 ):
     """Execute the deterministic DAG and write var/post-boot-recovery/latest.json."""
     state_dir = Path(state_dir)
     root = Path(root)
     runner = runner or run_child
     clock = clock or utc_now
+    if not 0 <= max_wait_sec <= MAX_WAIT_SEC:
+        raise ValueError("max-wait-sec-out-of-range")
     selected_services = normalize_service_names(service_names)
     if specs is None:
         base_specs = tuple(default_specs())
@@ -1723,7 +2016,8 @@ def run_recovery(
             selected_services=selected_services,
             include_on_demand=include_on_demand,
         )
-        specs = base_specs + dropin_specs
+        base_names = {spec.name for spec in base_specs}
+        specs = base_specs + tuple(spec for spec in dropin_specs if spec.name not in base_names)
     else:
         specs = tuple(specs)
         dropin_specs = ()
@@ -1738,13 +2032,22 @@ def run_recovery(
         store = None
         retry = None
         boot_id = None
+        runtime_state = {}
         fatal_stage_error = None
 
         try:
-            boot_id = boot_probe() if boot_probe is not None else boot_id_from_windows(runner, root)
+            boot_source = "LastBootUpTime.UTC.Ticks"
+            try:
+                boot_id = boot_probe() if boot_probe is not None else boot_id_from_windows(runner, root)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                if not dry_run or boot_probe is not None:
+                    raise
+                boot_id = dry_run_boot_id()
+                boot_source = "OS-uptime-estimate"
             if type(boot_id) is not int or boot_id <= 0:
                 raise ValueError("boot-marker-invalid")
-            stages.append(stage_row("boot_id", "DONE", {"bootId": boot_id, "source": "LastBootUpTime.UTC.Ticks"}))
+            boot_time = (boot_id - UNIX_EPOCH_TICKS) / 10_000_000 if boot_id > UNIX_EPOCH_TICKS else None
+            stages.append(stage_row("boot_id", "DONE", {"bootId": boot_id, "source": boot_source, "bootTime": boot_time}))
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             fatal_stage_error = "boot-id-unavailable:%s" % exc.__class__.__name__
             stages.append(stage_row("boot_id", "BLOCKED", {"error": fatal_stage_error}))
@@ -1758,6 +2061,7 @@ def run_recovery(
                 "desktop_vibe_recovery.py": (root / "scripts" / "desktop_vibe_recovery.py").is_file(),
                 "check_and_autostart_services.ps1": (root / "scripts" / "check_and_autostart_services.ps1").is_file(),
                 "chatgpt_oauth_keepalive.py": (root / "scripts" / "chatgpt_oauth_keepalive.py").is_file(),
+                "post_boot_oauth_keepalive.ps1": (root / "scripts" / "post_boot_oauth_keepalive.ps1").is_file(),
             }
             env_status = "DONE" if root.is_dir() else "BLOCKED"
             stages.append(stage_row("env", env_status, {
@@ -1784,16 +2088,20 @@ def run_recovery(
                 "networkReconnected": network_reconnected,
             }))
 
+            runtime_state = run_runtime_state(root, runner, boot_time, dry_run)
             ports = ports_snapshot(specs)
-            stages.append(stage_row("locks_ports", "DONE", {
+            locks_status = "PARTIAL" if runtime_state["status"] in {"FAILED", "PARTIAL"} else "DONE"
+            stages.append(stage_row("locks_ports", locks_status, {
                 "singleInstanceLock": "acquired",
                 "bootState": str(state_dir / "boot-state.json"),
                 "restartGuardState": str(state_dir / "restart-guard-state.json"),
                 "retryIntegration": retry.integration,
+                "runtimeState": runtime_state,
                 "ports": ports,
             }))
 
-            context = {"root": root, "runner": runner, "probe_hook": probe_hook, "clock": clock, "pid_probe": pid_probe}
+            context = {"root": root, "runner": runner, "probe_hook": probe_hook, "clock": clock,
+                       "pid_probe": pid_probe, "boot_time": boot_time, "max_wait_sec": max_wait_sec}
             for stage in ("services", "bridges"):
                 rows = ensure_stage_specs(stage, specs, context, retry, network, auth, dry_run, watchdog_tick=watchdog_tick)
                 service_results.update(rows)
@@ -1804,11 +2112,17 @@ def run_recovery(
 
             health = OrderedDict()
             for spec in specs:
-                health[spec.name] = safe_probe(spec, context)
-            healthy_count = sum(1 for row in health.values() if row.get("status") == "healthy")
-            stages.append(stage_row("health", "DONE" if healthy_count == len(specs) else "PARTIAL", {
-                "healthy": healthy_count, "total": len(specs),
-                "statuses": {name: row.get("status") for name, row in health.items()},
+                row = service_results[spec.name]
+                if row.get("guardStatus") == "HOLD_FATAL":
+                    health[spec.name] = "held"
+                elif spec.observe_only or row.get("status") == "BACKOFF_WAIT":
+                    health[spec.name] = row["probeBefore"]["status"]
+                else:
+                    health[spec.name] = safe_probe(spec, context)["status"]
+            actionable = [health[spec.name] for spec in specs if not spec.observe_only]
+            healthy_count = actionable.count("healthy")
+            stages.append(stage_row("health", "DONE" if healthy_count == len(actionable) else "PARTIAL", {
+                "healthy": healthy_count, "total": len(actionable), "statuses": health,
             }))
 
             manual = [name for name, row in service_results.items() if row.get("status") in {"HELD", "GATED_AUTH", "MANUAL_STOPPED"}]
@@ -1838,6 +2152,8 @@ def run_recovery(
 
         finished = clock()
         overall = "BLOCKED" if fatal_stage_error else compute_overall(specs, service_results, dry_run)
+        if overall == "DONE" and runtime_state.get("status") in {"FAILED", "PARTIAL"}:
+            overall = "PARTIAL"
         service_rows = OrderedDict(
             (name, row) for name, row in service_results.items() if row.get("stage") == "services"
         )
@@ -1907,6 +2223,8 @@ def main(argv=None):
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="receipt/state directory (default: var/post-boot-recovery)")
     parser.add_argument("--compact", action="store_true", help="print one-line JSON instead of indented JSON")
     parser.add_argument("--watchdog-tick", action="store_true", help="run one backoff-aware watchdog recovery tick")
+    parser.add_argument("--max-wait-sec", type=int, default=DEFAULT_MAX_WAIT_SEC,
+                        help="maximum readiness wait per supported launcher (0–60 seconds)")
     parser.add_argument("--service", action="append", default=[], help="service id to target; repeat or comma-separate for more than one")
     parser.add_argument("--mark-manual-stop", action="store_true", help="record the targeted service as manually stopped")
     parser.add_argument("--clear-manual-stop", action="store_true", help="clear a manual-stop hold for the targeted service")
@@ -1945,6 +2263,7 @@ def main(argv=None):
             dry_run=args.dry_run,
             service_names=selected,
             watchdog_tick=args.watchdog_tick,
+            max_wait_sec=args.max_wait_sec,
         )
     except LockUnavailable:
         payload = {"schemaVersion": SCHEMA, "status": "ALREADY_RUNNING", "reason": "single-instance-lock-held"}
@@ -1956,7 +2275,16 @@ def main(argv=None):
         return 3
     indent = None if args.compact else 2
     print(json.dumps(receipt, ensure_ascii=True, indent=indent, sort_keys=True))
-    return 0 if receipt.get("status") in {"DONE", "DRY_RUN"} else 2
+    if receipt.get("status") in {"DONE", "DRY_RUN"}:
+        return 0
+    rows = [*receipt.get("services", {}).values(), *receipt.get("bridges", {}).values()]
+    only_optional_holds = bool(rows) and all(
+        row["status"] in SUCCESS_STATUSES | OBSERVATION_STATUSES
+        or (row["stage"] == "bridges" and not row["critical"] and row.get("guardStatus") == "HOLD_FATAL")
+        for row in rows
+    )
+    locks_partial = any(stage["name"] == "locks_ports" and stage["status"] == "PARTIAL" for stage in receipt["stages"])
+    return 0 if receipt["status"] == "PARTIAL" and only_optional_holds and not locks_partial else 2
 
 
 if __name__ == "__main__":

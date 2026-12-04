@@ -35,7 +35,8 @@ public final class QueryTypeHeuristics {
             "(?:^|\\h)(?:사내|교내|내부|비공개|(?:우리|저희|내|당사)\\h*(?:회사|팀|학교|기관|조직|프로젝트)"
                     + "|(?:회사|팀|학교|기관|조직)\\h+내)");
     private static final Pattern SCOPED_ENTITY_QUESTION = Pattern.compile(
-            "^([\\p{L}\\p{N}·+.#@/_-]{2,40}?(?:[ \\t]+[\\p{L}\\p{N}·+.#@/_-]{1,24}){0,3})(?:에서의|에서|에)[ \\t]+"
+            "^([\\p{L}\\p{N}·+.#@/_-]{2,40}?(?:[ \\t]+[\\p{L}\\p{N}·+.#@/_-]{1,24}){0,3})"
+                    + "(?:(?:에서의|에서|에)[ \\t]+|(?:에서의|에서)(?=[A-Za-z]))"
                     + "([\\p{L}\\p{N}·+.#@/_-]{2,40}?(?:[ \\t]+[\\p{L}\\p{N}·+.#@/_-]{1,24}?){0,3})(?:이|가|은|는)?[ \\t]+"
                     + "(?:(?:이?란[ \\t]+)?(?:뭐냐|뭐야|뭐예요|뭐에요|뭔가요|뭔지|뭐죠|누구냐|누구야|누구예요|누구인가요|누군가요|무엇인가요|무엇이야|무엇이냐|무엇입니까|누구입니까)"
                     + "|(?<typed>(?:어떤|무슨)[ \\t]+" + TYPED_ENTITY
@@ -401,6 +402,9 @@ public final class QueryTypeHeuristics {
                     || hasExcludedScopeOrTopicShift(question, organizationIntent)) {
                 return null;
             }
+        }
+        if (scopedEntityQuestion(question) != null) {
+            return null;
         }
         String name = match.group(1).replaceAll("[ \\t]+", " ");
         String normalized = name.toLowerCase(Locale.ROOT);

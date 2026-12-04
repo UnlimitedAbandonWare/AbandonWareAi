@@ -88,3 +88,29 @@ def test_duplicate_scenario_ids_fail_instead_of_overwriting_one_turn(tmp_path):
     path = write(tmp_path / "after.json", [{"id": "duplicate"}, {"scenarioId": "duplicate"}])
     with pytest.raises(ValueError, match="duplicate measurement ID"):
         read_measurements(path)
+
+
+def test_pairs_distinguish_matched_mismatched_and_unobserved_model_routes(tmp_path):
+    route = {"observedProvider": "oauth", "observedModel": "observed-model"}
+    before = write(tmp_path / "before.json", [
+        {"id": key, "wallMs": 100, **route}
+        for key in ("match", "different-model", "different-provider", "requested-only")
+    ])
+    after = write(tmp_path / "after.json", [
+        {"id": "match", "wallMs": 90, "turnTrace": {"fields": {"executionTrace": {"facts": route}}}},
+        {"id": "different-model", "wallMs": 900, **{**route, "observedModel": "other"}},
+        {"id": "different-provider", "wallMs": 800, **{**route, "observedProvider": "other"}},
+        {"id": "requested-only", "wallMs": 60, "requestedModel": route["observedModel"],
+         "observedProvider": route["observedProvider"]},
+    ])
+    default = compare(read_measurements(before), read_measurements(after))
+    assert default["pairedScenarios"] == 2
+    assert default["routeMismatchScenarios"] == 2
+    output = tmp_path / "strict.json"
+    assert main(["--before", str(before), "--after", str(after), "--output", str(output),
+                 "--require-observed-route-match"]) == 0
+    strict = json.loads(output.read_text(encoding="utf-8"))
+    assert strict["pairedScenarios"] == 1
+    assert strict["routeMissingScenarios"] == 1
+    assert strict["metrics"]["totalLatencyMs"]["delta"] == -10
+    assert strict["metrics"]["totalLatencyMs"]["afterObserved"] == 4

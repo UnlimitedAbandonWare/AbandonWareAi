@@ -1,5 +1,6 @@
 package com.example.lms.prompt;
 
+import com.example.lms.domain.enums.VisionMode;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.guard.GuardProfile;
 import com.example.lms.rag.model.QueryDomain;
@@ -77,6 +78,59 @@ class StandardPromptBuilderNonCitableContextTest {
 
     private static Content web(String url, String text) {
         return Content.from(TextSegment.from(text, Metadata.from("url", url)));
+    }
+
+    @Test
+    void ordinaryOverviewKeepsUsefulIndependentExplanationWithUnrelatedOrPartialEvidence() {
+        String query = "What is a Bloom filter and when is it useful?";
+        String url = "https://example.test/reference";
+        var base = PromptContext.builder().userQuery(query).queryDomain(QueryDomain.GENERAL)
+                .ragEnabled(true).build();
+
+        assertTrue(builder.buildInstructions(base).contains("Answer from your own knowledge"));
+        for (String passage : List.of("A bowerbird decorates its nest.",
+                "A Bloom filter is a probabilistic membership test.")) {
+            var context = base.toBuilder().web(List.of(web(url, passage))).evidence(List.of(evidence("W1", url)))
+                    .build();
+            String instructions = builder.buildInstructions(context);
+            assertTrue(instructions.contains("answer independently explainable parts as uncited general background"));
+            assertTrue(instructions.contains("Cite evidence-backed claims with the current marker of their supporting passage"));
+            assertFalse(instructions.contains("reply '정보 없음'"));
+        }
+    }
+
+    @Test
+    void sourceBoundPromptKeepsUnsupportedPointsUnconfirmed() {
+        String url = "https://example.test/reference";
+        var context = PromptContext.builder().userQuery("Use only this source to explain Bloom filters.")
+                .queryDomain(QueryDomain.GENERAL).guardProfile(GuardProfile.STRICT).visionMode(VisionMode.STRICT)
+                .web(List.of(web(url, "A bowerbird decorates its nest."))).evidence(List.of(evidence("W1", url)))
+                .build();
+
+        String instructions = builder.buildInstructions(context);
+        assertTrue(instructions.contains("Respect the requested source scope"));
+        assertTrue(instructions.contains("mark unsupported source-dependent points as unconfirmed"));
+        assertTrue(instructions.contains("Do NOT fabricate information not present in the snippets"));
+        assertFalse(instructions.contains("as uncited general background"));
+
+        String noSourceInstructions = builder.buildInstructions(context.toBuilder()
+                .ragEnabled(true).web(List.of()).evidence(List.of()).build());
+        assertTrue(noSourceInstructions.contains("Use only relevant passages permitted by the requested source scope"));
+        assertFalse(noSourceInstructions.contains("Answer from your own knowledge"));
+    }
+
+    @Test
+    void fileScopedElaborationWithWebEvidenceDoesNotGrantIndependentBackground() {
+        String url = "https://example.test/reference";
+        var context = PromptContext.builder().userQuery("Tell me more")
+                .queryDomain(QueryDomain.GENERAL).verbosityHint("deep").fileContext("Confine this turn to the attachment.")
+                .web(List.of(web(url, "An unrelated web passage."))).evidence(List.of(evidence("W1", url)))
+                .generalBackgroundAllowed(true).build();
+
+        String instructions = builder.buildInstructions(context);
+        assertTrue(instructions.contains("Respect the requested source scope"));
+        assertFalse(instructions.contains("as uncited general background"));
+        assertFalse(instructions.contains("Answer the general question directly"));
     }
 
     @Test

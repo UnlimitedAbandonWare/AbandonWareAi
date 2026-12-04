@@ -2183,6 +2183,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private static final java.util.regex.Pattern PUBLIC_EVIDENCE_URL = java.util.regex.Pattern.compile("https?://[^\\s<>\\]\\)]+", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern PUBLIC_EVIDENCE_SITE_OPERATOR =
+            java.util.regex.Pattern.compile("(?i)(?<!\\S)site:(\\S+)");
 
     static boolean hasSufficientPublicWebCoverage(String query, List<String> snippets, int topK) {
         if (query == null || query.matches("(?isu).*(?:최신|오늘|최근|현재|공식|latest|today|recent|current|official|site:).*")) {
@@ -2203,7 +2205,13 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     private static java.util.stream.Stream<String> matchingPublicEvidence(String query, List<String> snippets) {
         if (snippets == null || snippets.isEmpty() || query == null) return java.util.stream.Stream.empty();
-        var tokens = java.util.Arrays.stream(extractKeywords(query).toLowerCase(Locale.ROOT)
+        var siteOperator = PUBLIC_EVIDENCE_SITE_OPERATOR.matcher(query);
+        List<String> siteHosts = siteOperator.results().map(match -> {
+            String site = match.group(1);
+            return snippetHost(site.contains("://") ? site : "https://" + site);
+        }).distinct().toList();
+        String topicQuery = siteOperator.replaceAll(" ");
+        var tokens = java.util.Arrays.stream(extractKeywords(topicQuery).toLowerCase(Locale.ROOT)
                         .split("[^\\p{L}\\p{N}]+"))
                 .filter(term -> term.length() >= 2);
         if (containsHangul(query)) {
@@ -2214,6 +2222,11 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         var terms = tokens.distinct().toList();
         if (terms.isEmpty()) return java.util.stream.Stream.empty();
         return snippets.stream().filter(java.util.Objects::nonNull).distinct().filter(snippet -> {
+            if (!siteHosts.isEmpty()) {
+                String sourceHost = snippetHost(lightSourceUrl(snippet));
+                if (sourceHost.isEmpty() || siteHosts.stream().noneMatch(host -> !host.isEmpty()
+                        && (sourceHost.equals(host) || sourceHost.endsWith("." + host)))) return false;
+            }
             String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ").toLowerCase(Locale.ROOT);
             String[] words = text.split("[^\\p{L}\\p{N}-]+");
             return terms.stream().filter(term -> termMatchesSnippet(term, text, words))

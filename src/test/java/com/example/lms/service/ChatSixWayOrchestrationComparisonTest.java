@@ -602,7 +602,7 @@ class ChatSixWayOrchestrationComparisonTest {
                         "verification_accepted", true, false, false),
                 false, false, true);
         assertThat(TraceStore.get("chat.subsystem.codexWebState")).isEqualTo("BUDGET_EXHAUSTED");
-        assertThat(TraceStore.get("chat.evidence.deliveryState")).isEqualTo("NO_RAW_RESULTS");
+        assertThat(TraceStore.get("chat.evidence.deliveryState")).isEqualTo("NOT_OBSERVED");
     }
 
     @Test

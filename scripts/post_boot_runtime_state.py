@@ -2,7 +2,7 @@
 """Boot-aware runtime PID, lock, and JSON state self-healer.
 
 The tool audits post-reboot residue in Grok active sessions, the g2 runtime
-state directory, Hermes/Ollama PID files, and var/autostart-sweep JSON files.
+state directory, Hermes/Ollama PID files, sweep reports, and the prior receipt.
 It is deliberately conservative:
 
 * dry-run is the default; --apply is required for every persistent repair;
@@ -10,8 +10,9 @@ It is deliberately conservative:
   is proven to predate the current OS boot;
 * g2 runtime JSON is mutated only while operation.lock is proven unheld and
   held by this healer for the mutation window;
+* operation.lock is preserved, even when unheld and older than the boot;
 * non-terminal g2 transaction recovery state is never quarantined;
-* run/g2-runtime/manage.py is never read for mutation and never written;
+* run/g2-runtime/manage.py is never read or written;
 * receipts contain paths, hashes, PID numbers, timestamps, and reason codes,
   never command lines or session payload values.
 """
@@ -24,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -48,6 +50,7 @@ _CREATED_KEYS = {'created', 'starttime', 'pidstart', 'processcreated'}
 _TIMESTAMP_KEYS = {
     'created', 'createdat', 'started', 'startedat', 'starttime', 'time',
     'updatedat', 'lastseen', 'lastactivityat', 'acquiredat', 'pidstart', 'processcreated',
+    'generatedat',
 }
 
 
@@ -199,6 +202,7 @@ class ByteLock:
         if self.handle is not None:
             return True
         try:
+            mutation_path_guard(self.path)
             if not self.path.is_file() or self.path.stat().st_size < 1:
                 return False
             self.handle = open(self.path, 'r+b')
@@ -262,6 +266,7 @@ def probe_byte_lock(path: Path) -> Dict[str, Any]:
 
 
 def sha256_file(path: Path) -> str:
+    mutation_path_guard(path)
     digest = hashlib.sha256()
     with open(path, 'rb') as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b''):
@@ -278,10 +283,16 @@ def _is_forbidden_manage_py(path: Path) -> bool:
 
 
 def mutation_path_guard(path: Path) -> None:
-    if _is_forbidden_manage_py(path):
-        raise RuntimeError('manage-py-mutation-forbidden')
-    if path.is_symlink():
-        raise RuntimeError('symlink-mutation-forbidden')
+    if _is_forbidden_manage_py(path) or _is_forbidden_manage_py(path.resolve()):
+        raise RuntimeError('manage-py-access-forbidden')
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise RuntimeError('linked-path-access-forbidden')
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise RuntimeError('hardlink-access-forbidden')
 
 
 def _safe_label(value: str, limit: int = 120) -> str:
@@ -343,15 +354,6 @@ def archive_bytes(path: Path, payload: bytes, archive_root: Path, stamp: str,
     return {'path': str(dest), 'sha256': digest}
 
 
-def read_handle_bytes(handle) -> bytes:
-    position = handle.tell()
-    try:
-        handle.seek(0)
-        return handle.read()
-    finally:
-        handle.seek(position)
-
-
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
     mutation_path_guard(path)
     path = Path(path)
@@ -377,20 +379,24 @@ def atomic_write_json(path: Path, value: Any) -> None:
 
 
 def quarantine_file(path: Path, archive_root: Path, stamp: str, target_id: str,
-                    expected_sha256: Optional[str]) -> Dict[str, str]:
+                    expected_sha256: Optional[str], *, mtime_ns: Optional[int] = None) -> Dict[str, str]:
     path = Path(path)
     mutation_path_guard(path)
-    if expected_sha256 and sha256_file(path) != expected_sha256:
-        raise RuntimeError('file-changed-during-audit')
+    verify_snapshot(path, expected_sha256, mtime_ns)
     archived = archive_file(path, archive_root, stamp, target_id, expected_sha256)
-    if expected_sha256 and sha256_file(path) != expected_sha256:
-        raise RuntimeError('file-changed-after-archive')
+    verify_snapshot(path, expected_sha256, mtime_ns)
     path.unlink()
     return archived
 
 
+def verify_snapshot(path: Path, digest: Optional[str], mtime_ns: Optional[int]) -> None:
+    if (digest and sha256_file(path) != digest) or (mtime_ns is not None and path.stat().st_mtime_ns != mtime_ns):
+        raise RuntimeError('file-changed-since-audit')
+
+
 def read_json_blob(path: Path) -> Dict[str, Any]:
     path = Path(path)
+    mutation_path_guard(path)
     with path.open('rb') as handle:
         snapshot = os.fstat(handle.fileno())
         raw = handle.read(MAX_JSON_BYTES + 1)
@@ -400,7 +406,7 @@ def read_json_blob(path: Path) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         'ok': False, 'bom': False, 'corrupt': True, 'data': None, 'raw': raw,
         'sha256': sha256_bytes(raw), 'size': len(raw), 'error': None,
-        'nulBytes': raw.count(b'\x00'), 'mtime': snapshot.st_mtime,
+        'nulBytes': raw.count(b'\x00'), 'mtime': snapshot.st_mtime, 'mtimeNs': snapshot.st_mtime_ns,
     }
     try:
         text = raw.decode('utf-8')
@@ -466,11 +472,13 @@ def extract_timestamps(record: Mapping[str, Any]) -> List[float]:
     return out
 
 
-def file_boot_boundary(path: Path, record: Optional[Mapping[str, Any]], boot_time: Optional[float]) -> Tuple[bool, str, Dict[str, Any]]:
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return False, 'mtime-unavailable', {}
+def file_boot_boundary(path: Path, record: Optional[Mapping[str, Any]], boot_time: Optional[float],
+                       *, mtime: Optional[float] = None) -> Tuple[bool, str, Dict[str, Any]]:
+    if mtime is None:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return False, 'mtime-unavailable', {}
     times = extract_timestamps(record or {})
     detail: Dict[str, Any] = {'mtime': utc_iso(mtime)}
     if times:
@@ -666,7 +674,6 @@ def audit_active_sessions(paths: RuntimePaths, apply: bool, boot_time: float,
     if not path.exists():
         return row
     try:
-        mutation_path_guard(path)
         blob = read_json_blob(path)
     except (OSError, RuntimeError) as exc:
         row.update({'status': 'unreadable', 'reason': type(exc).__name__})
@@ -676,7 +683,7 @@ def audit_active_sessions(paths: RuntimePaths, apply: bool, boot_time: float,
     file_mtime = blob['mtime']
 
     data_for_boundary = blob['data'] if isinstance(blob['data'], Mapping) else None
-    preboot, boundary_reason, boundary_detail = file_boot_boundary(path, data_for_boundary, boot_time)
+    preboot, boundary_reason, boundary_detail = file_boot_boundary(path, data_for_boundary, boot_time, mtime=file_mtime)
     row['preboot'] = preboot
     row['bootProof'] = boundary_reason
     if boundary_detail:
@@ -693,8 +700,7 @@ def audit_active_sessions(paths: RuntimePaths, apply: bool, boot_time: float,
             return row
         try:
             archived = archive_bytes(path, blob['raw'], paths.archive_root, stamp, row['id'])
-            if sha256_file(path) != blob['sha256']:
-                raise RuntimeError('file-changed-after-archive')
+            verify_snapshot(path, blob['sha256'], blob['mtimeNs'])
             atomic_write_json(path, [])
             row.update({
                 'status': 'corrupt-json-healed', 'action': 'repaired', 'mutated': True,
@@ -757,8 +763,7 @@ def audit_active_sessions(paths: RuntimePaths, apply: bool, boot_time: float,
 
     try:
         archived = archive_bytes(path, blob['raw'], paths.archive_root, stamp, row['id'])
-        if sha256_file(path) != blob['sha256']:
-            raise RuntimeError('file-changed-after-archive')
+        verify_snapshot(path, blob['sha256'], blob['mtimeNs'])
         stale_set = set(stale_indexes)
         new_entries = [entry for index, entry in enumerate(entries) if index not in stale_set]
         if container_key and isinstance(data, dict):
@@ -787,7 +792,6 @@ def audit_json_pid_target(target_id: str, path: Path, service_hint: str,
     if not path.exists():
         return row
     try:
-        mutation_path_guard(path)
         blob = read_json_blob(path)
     except (OSError, RuntimeError) as exc:
         row.update({'status': 'unreadable', 'reason': type(exc).__name__})
@@ -796,7 +800,7 @@ def audit_json_pid_target(target_id: str, path: Path, service_hint: str,
         return row
 
     data = blob['data'] if isinstance(blob['data'], Mapping) else None
-    preboot, boundary_reason, boundary_detail = file_boot_boundary(path, data, boot_time)
+    preboot, boundary_reason, boundary_detail = file_boot_boundary(path, data, boot_time, mtime=blob['mtime'])
     row['preboot'] = preboot
     row['bootProof'] = boundary_reason
     if boundary_detail:
@@ -817,7 +821,8 @@ def audit_json_pid_target(target_id: str, path: Path, service_hint: str,
             row['reason'] = 'corrupt-json-preboot'
         else:
             try:
-                archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'])
+                archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'],
+                                           mtime_ns=blob['mtimeNs'])
                 row.update({'action': 'quarantined', 'mutated': True,
                             'reason': 'corrupt-json-preboot', 'archivePath': archived['path']})
             except Exception as exc:
@@ -867,7 +872,8 @@ def audit_json_pid_target(target_id: str, path: Path, service_hint: str,
         row['reason'] = 'proven-' + evidence['status'] + '-preboot'
         return row
     try:
-        archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'])
+        archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'],
+                                   mtime_ns=blob['mtimeNs'])
         row.update({'action': 'archived', 'mutated': True,
                     'reason': 'proven-' + evidence['status'] + '-preboot',
                     'archivePath': archived['path']})
@@ -944,8 +950,7 @@ def audit_plain_pid_file(target_id: str, path: Path, service_hint: str,
     return row
 
 
-def audit_operation_lock(path: Path, paths: RuntimePaths, apply: bool, boot_time: float,
-                         stamp: str, lock_state: str, held_lock: Optional[ByteLock]) -> Dict[str, Any]:
+def audit_operation_lock(path: Path, boot_time: Optional[float], lock_state: str) -> Dict[str, Any]:
     path = Path(path)
     row = base_row('g2-operation-lock', path, 'byte-lock')
     if not path.exists():
@@ -972,46 +977,7 @@ def audit_operation_lock(path: Path, paths: RuntimePaths, apply: bool, boot_time
         row['reason'] = 'lock-state-' + lock_state
         return row
 
-    try:
-        raw_bytes: Optional[bytes] = None
-        if held_lock is not None and held_lock.handle is not None:
-            raw_bytes = read_handle_bytes(held_lock.handle)
-            raw_sha = sha256_bytes(raw_bytes)
-        else:
-            raw_sha = sha256_file(path)
-    except (OSError, RuntimeError) as exc:
-        row.update({'status': 'unreadable', 'reason': type(exc).__name__})
-        return row
-    row['sha256'] = raw_sha[:16]
-    row['reason'] = ''
-    if not preboot:
-        row['status'] = 'ok'
-        _mark_unprebooted(row, boundary_reason)
-        return row
-
-    row['status'] = 'stale-lock-preboot'
-    if not apply:
-        row['action'] = 'would-repair'
-        row['reason'] = 'preboot-unheld-byte-lock'
-        return row
-    try:
-        if held_lock is None or held_lock.handle is None:
-            raise RuntimeError('runtime-lock-not-held-by-healer')
-        handle = held_lock.handle
-        before = raw_bytes if raw_bytes is not None else read_handle_bytes(handle)
-        archived = archive_bytes(path, before, paths.archive_root, stamp, row['id'])
-        if read_handle_bytes(handle) != before:
-            raise RuntimeError('file-changed-after-archive')
-        handle.seek(0)
-        handle.write(b'0')
-        handle.truncate(1)
-        handle.flush()
-        os.fsync(handle.fileno())
-        row.update({'action': 'repaired', 'mutated': True,
-                    'reason': 'preboot-unheld-byte-lock-normalized',
-                    'archivePath': archived['path']})
-    except Exception as exc:
-        _mutation_error(row, exc)
+    row.update(status='ok', reason='coordination-lock-preserved')
     return row
 
 
@@ -1025,8 +991,11 @@ def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, st
         row.update({'exists': True, 'status': 'not-directory', 'reason': 'expected-directory'})
         return [row]
     try:
-        files = sorted((p for p in root.rglob('*.json') if p.is_file()), key=lambda p: str(p).lower())
-    except OSError as exc:
+        mutation_path_guard(root)
+        latest = root / 'last-sweep.json'
+        files = sorted((p for p in root.rglob('*.json') if p.is_file()),
+                       key=lambda path: (path != latest, str(path).lower()))
+    except (OSError, RuntimeError) as exc:
         row = base_row('autostart-sweep', root, 'json-directory')
         row.update({'exists': True, 'status': 'unreadable', 'reason': type(exc).__name__})
         return [row]
@@ -1041,7 +1010,8 @@ def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, st
         target_id = 'autostart-sweep:' + rel
         row = base_row(target_id, path, 'sweep-json')
         try:
-            mutation_path_guard(path)
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise RuntimeError('sweep-path-outside-root')
             blob = read_json_blob(path)
         except (OSError, RuntimeError) as exc:
             row.update({'status': 'unreadable', 'reason': type(exc).__name__})
@@ -1050,10 +1020,20 @@ def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, st
         if _json_read_limited(row, blob):
             rows.append(row)
             continue
-        preboot, boundary_reason, _detail = file_boot_boundary(path, None, boot_time)
+        data = blob['data'] if isinstance(blob['data'], Mapping) else None
+        preboot, boundary_reason, _detail = file_boot_boundary(path, data, boot_time, mtime=blob['mtime'])
         row['preboot'] = preboot
         row['bootProof'] = boundary_reason
-        if blob['ok'] and not blob['bom']:
+        if path == latest and blob['ok'] and preboot:
+            row.update(status='stale-sweep-preboot', reason='sweep-report-predates-boot', action='would-archive')
+            if apply:
+                try:
+                    archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'],
+                                               mtime_ns=blob['mtimeNs'])
+                    row.update(action='archived', mutated=True, archivePath=archived['path'])
+                except Exception as exc:
+                    _mutation_error(row, exc)
+        elif blob['ok'] and not blob['bom']:
             row['status'] = 'ok'
             row['reason'] = 'valid-json'
         elif blob['ok'] and blob['bom']:
@@ -1066,8 +1046,7 @@ def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, st
             else:
                 try:
                     archived = archive_bytes(path, blob['raw'], paths.archive_root, stamp, target_id)
-                    if sha256_file(path) != blob['sha256']:
-                        raise RuntimeError('file-changed-after-archive')
+                    verify_snapshot(path, blob['sha256'], blob['mtimeNs'])
                     atomic_write_json(path, blob['data'])
                     row.update({'action': 'repaired', 'mutated': True,
                                 'reason': 'bom-json-canonicalized', 'archivePath': archived['path']})
@@ -1082,7 +1061,8 @@ def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, st
                 row['reason'] = 'corrupt-json-preboot'
             else:
                 try:
-                    archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'])
+                    archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'],
+                                               mtime_ns=blob['mtimeNs'])
                     row.update({'action': 'quarantined', 'mutated': True,
                                 'reason': 'corrupt-json-preboot', 'archivePath': archived['path']})
                 except Exception as exc:
@@ -1097,6 +1077,51 @@ def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, st
         row.update({'exists': True, 'status': 'truncated', 'reason': 'max-files-' + str(MAX_SWEEP_FILES)})
         rows.append(row)
     return rows
+
+
+def audit_previous_receipt(paths: RuntimePaths, apply: bool, boot_time: Optional[float],
+                           stamp: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    path = paths.receipt
+    row = base_row('post-boot-runtime-state:' + path.name, path, 'runtime-receipt')
+    if not path.exists():
+        return row, None
+    try:
+        blob = read_json_blob(path)
+        if _json_read_limited(row, blob):
+            return row, None
+        data = blob['data'] if isinstance(blob['data'], Mapping) else None
+        preboot, proof, _ = file_boot_boundary(path, data, boot_time, mtime=blob['mtime'])
+        row.update(status='ok', reason='receipt-retained', preboot=preboot, bootProof=proof)
+        if preboot:
+            row.update(status='stale-receipt-preboot', reason='receipt-predates-boot', action='would-archive')
+            if apply:
+                archived = archive_bytes(path, blob['raw'], paths.archive_root, stamp, row['id'])
+                row.update(action='archived', archivePath=archived['path'])
+        return row, blob
+    except (OSError, RuntimeError) as exc:
+        _mutation_error(row, exc)
+        return row, None
+
+
+def validate_runtime_paths(paths: RuntimePaths, apply: bool, persist_receipt: bool) -> None:
+    g2_dirs = {paths.g2_runtime.resolve(), (paths.root / 'run' / 'g2-runtime').resolve()}
+    state_files = (paths.grok_active_sessions, paths.hermes_pid, paths.ollama_pid)
+    sweep = paths.sweep_dir.resolve()
+    if any(path.resolve().is_relative_to(g2) for g2 in g2_dirs for path in state_files) or any(
+        sweep.is_relative_to(g2) or g2.is_relative_to(sweep) for g2 in g2_dirs
+    ):
+        raise RuntimeError('state-path-overlaps-g2-runtime')
+    if not persist_receipt:
+        return
+    receipt = paths.receipt.resolve()
+    state_dirs = (*g2_dirs, sweep, paths.archive_root.resolve())
+    if not apply:
+        state_dirs += ((paths.root / 'var' / 'post-boot-runtime-state').resolve(),)
+    if any(receipt == path.resolve() for path in state_files) or any(
+        receipt.is_relative_to(path) for path in state_dirs
+    ):
+        raise RuntimeError('receipt-overlaps-runtime-state')
+    mutation_path_guard(paths.receipt)
 
 
 def write_receipt(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1130,6 +1155,8 @@ def run_audit(paths: RuntimePaths, apply: bool = False, boot_time: Optional[floa
         archive_root=Path(paths.archive_root),
         receipt=Path(paths.receipt),
     )
+    persist_receipt = apply or write_dry_run_receipt
+    validate_runtime_paths(paths, apply, persist_receipt)
     probe = probe_pid or globals()['probe_pid']
     boot = float(boot_time) if boot_time is not None else system_boot_time()
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -1139,6 +1166,7 @@ def run_audit(paths: RuntimePaths, apply: bool = False, boot_time: Optional[floa
     lock_state = 'missing'
     lock_unheld = False
 
+    rows.append(audit_active_sessions(paths, apply, boot, probe, stamp))
     try:
         if apply:
             if operation_path.exists() and not operation_path.is_symlink():
@@ -1158,25 +1186,33 @@ def run_audit(paths: RuntimePaths, apply: bool = False, boot_time: Optional[floa
             lock_state = lock_probe_state
             lock_unheld = lock_probe_state == 'unheld'
 
-        rows.append(audit_active_sessions(paths, apply, boot, probe, stamp))
         rows.append(audit_json_pid_target(
             'g2-candidate', paths.g2_runtime / 'candidate.json', 'g2', paths, apply,
             boot, probe, stamp, require_lock=True, lock_unheld=lock_unheld, transaction=False))
         rows.append(audit_json_pid_target(
             'g2-transaction', paths.g2_runtime / 'transaction.json', 'g2', paths, apply,
             boot, probe, stamp, require_lock=True, lock_unheld=lock_unheld, transaction=True))
-        rows.append(audit_operation_lock(operation_path, paths, apply, boot, stamp,
-                                         lock_probe_state, held_lock))
-        rows.append(audit_json_pid_target(
-            'hermes-gateway-pid', paths.hermes_pid, 'hermes', paths, apply,
-            boot, probe, stamp, require_lock=False, lock_unheld=True, transaction=False))
-        rows.append(audit_plain_pid_file(
-            'ollama-pid', paths.ollama_pid, 'ollama', paths, apply,
-            boot, probe, stamp))
-        rows.extend(audit_autostart_sweep(paths, apply, boot, stamp))
+        rows.append(audit_operation_lock(operation_path, boot, lock_probe_state))
     finally:
         if held_lock is not None:
             held_lock.release()
+    rows.append(audit_json_pid_target(
+        'hermes-gateway-pid', paths.hermes_pid, 'hermes', paths, apply, boot, probe, stamp))
+    rows.append(audit_plain_pid_file('ollama-pid', paths.ollama_pid, 'ollama', paths, apply, boot, probe, stamp))
+    rows.extend(audit_autostart_sweep(paths, apply, boot, stamp))
+    previous, snapshot = audit_previous_receipt(paths, apply, boot, stamp)
+    rows.append(previous)
+    if persist_receipt:
+        try:
+            if snapshot is not None:
+                verify_snapshot(paths.receipt, snapshot['sha256'], snapshot['mtimeNs'])
+            elif previous['status'] != 'missing' or paths.receipt.exists():
+                raise RuntimeError('receipt-snapshot-unproven')
+            previous['mutated'] = previous['action'] == 'archived'
+        except (OSError, RuntimeError) as exc:
+            if previous['status'] not in ('unreadable', 'mutation-error'):
+                _mutation_error(previous, exc)
+            persist_receipt = False
 
     receipt: Dict[str, Any] = {
         'schema': SCHEMA,
@@ -1185,16 +1221,18 @@ def run_audit(paths: RuntimePaths, apply: bool = False, boot_time: Optional[floa
         'bootTime': utc_iso(boot) if boot is not None else None,
         'root': str(paths.root),
         'psutilAvailable': psutil is not None,
+        'receiptWritten': persist_receipt,
         'redaction': 'receipt contains paths, file hashes, pids, timestamps, and reason codes only; command lines and session payload values are omitted',
         'safety': {
             'managePyTouched': False,
+            'operationLockPreserved': True,
             'g2MutationRequiresUnheldOperationLock': True,
             'nonTerminalTransactionPreserved': True,
         },
         'summary': summarize(rows),
         'targets': rows,
     }
-    if apply or write_dry_run_receipt:
+    if persist_receipt:
         write_receipt(paths.receipt, receipt)
     return receipt
 
@@ -1229,7 +1267,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument('--ollama-pid', type=Path, default=None)
     parser.add_argument('--sweep-dir', type=Path, default=None)
     parser.add_argument('--archive-root', type=Path, default=None)
-    parser.add_argument('--receipt', type=Path, default=None, help='write a receipt here, including in dry-run')
+    parser.add_argument('--receipt', type=Path, default=None, help='write a receipt here; use a separate output path in dry-run')
     parser.add_argument('--boot-time', default=None, help='ISO/epoch boot boundary override for tests')
     parser.add_argument('--json', action='store_true', help='print the full redacted receipt')
     return parser
@@ -1263,7 +1301,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     compact = {
         'status': 'OK',
         'mode': receipt['mode'],
-        'receipt': str(paths.receipt) if args.apply or args.receipt is not None else None,
+        'receipt': str(paths.receipt) if receipt['receiptWritten'] else None,
         'summary': receipt['summary'],
     }
     if args.json:

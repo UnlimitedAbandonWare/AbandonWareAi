@@ -1,4 +1,12 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
+<#
+.PARAMETER IncludeWatchdog
+AWX-PostBootRecovery runs the backoff-aware watchdog every five minutes by
+default. Use -IncludeWatchdog:$false to opt out. Custom task names opt in.
+.PARAMETER IncludeRuleBreaker
+Also plan or register AWX-RuleBreakerEnsure at logon +25 seconds. The main
+AWX-PostBootRecovery task already loads configs/post-boot.d/rule-breaker.json.
+#>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
@@ -6,6 +14,7 @@ param(
     [switch]$Rollback,
     [switch]$AuditAll,
     [switch]$IncludeWatchdog,
+    [switch]$IncludeRuleBreaker,
     [switch]$EnsureDevinSubLogon,
     [ValidateNotNullOrEmpty()]
     [string]$TaskName = 'AWX-PostBootRecovery',
@@ -31,7 +40,10 @@ $script:PostBootInstallerMutation = [ordered]@{
     auditTask = $false
     auditBackup = $false
     auditBackupPath = ''
+    ruleBreakerTask = $false
+    ruleBreakerBackupPath = ''
 }
+$watchdogEnabled = if ($PSBoundParameters.ContainsKey('IncludeWatchdog')) { [bool]$IncludeWatchdog } else { $TaskName -eq 'AWX-PostBootRecovery' }
 
 function Write-InstallerOutput([object]$Object) {
     [Console]::Out.WriteLine(($Object | ConvertTo-Json -Compress -Depth 12))
@@ -73,6 +85,12 @@ function Resolve-PythonwPath([string]$RequestedPath) {
         throw "pythonw-not-found: $expanded"
     }
 
+    $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($env:LOCALAPPDATA) { $localAppData = $env:LOCALAPPDATA }
+    if ($localAppData) {
+        $hermes = Join-Path $localAppData 'hermes\hermes-agent\venv\Scripts\pythonw.exe'
+        if (Test-Path -LiteralPath $hermes -PathType Leaf) { return [IO.Path]::GetFullPath($hermes) }
+    }
     $command = Get-Command pythonw.exe -ErrorAction SilentlyContinue
     if ($null -ne $command -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
         return [IO.Path]::GetFullPath($command.Source)
@@ -124,34 +142,14 @@ function Get-ScheduledTriggerTypeName([object]$Trigger) {
     return (($className -replace '^MSFT_Task', '') -replace 'Trigger$', '')
 }
 
-function New-InstallerTriggerPlanRow {
-    param(
-        [object]$Trigger,
-        [string]$TaskUser
-    )
-
-    $type = Get-ScheduledTriggerTypeName $Trigger
-    $row = [ordered]@{
-        type = $type
-        cimClass = [string]$Trigger.CimClass.CimClassName
-        enabled = [bool](Get-ObjectProperty $Trigger 'Enabled')
+function Get-InstallerTask([string]$Name) {
+    try {
+        return Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -match '^CmdletizationQuery_NotFound|\b0x80070002\b' -or
+            $_.Exception -is [System.IO.FileNotFoundException]) { return $null }
+        throw
     }
-    $delay = [string](Get-ObjectProperty $Trigger 'Delay')
-    if (-not [string]::IsNullOrWhiteSpace($delay)) { $row.delay = $delay }
-    if ($type -eq 'AtLogOn') {
-        $triggerUser = [string](Get-ObjectProperty $Trigger 'UserId')
-        if ([string]::IsNullOrWhiteSpace($triggerUser)) { $triggerUser = $TaskUser }
-        $row.user = $triggerUser
-    }
-    $repetition = Get-ObjectProperty $Trigger 'Repetition'
-    $interval = [string](Get-ObjectProperty $repetition 'Interval')
-    if (-not [string]::IsNullOrWhiteSpace($interval)) {
-        $row.repetition = [ordered]@{
-            interval = $interval
-            duration = [string](Get-ObjectProperty $repetition 'Duration')
-        }
-    }
-    return $row
 }
 
 function New-PostBootTriggerSet {
@@ -169,9 +167,14 @@ function New-PostBootTriggerSet {
     return @($logonTrigger, $repeatTrigger)
 }
 
-function Get-DevinSubLogonPlan([string]$TaskUser) {
+function Get-DevinSubLogonPlan([string]$TaskUser, [bool]$IsDryRun) {
     $devinSubTaskName = 'DevinSubTick'
-    $task = Get-ScheduledTask -TaskPath '\' -TaskName $devinSubTaskName -ErrorAction SilentlyContinue
+    $task = $null
+    $lookupStatus = 'observed'
+    try { $task = Get-InstallerTask $devinSubTaskName } catch {
+        if (-not $IsDryRun) { throw }
+        $lookupStatus = 'unavailable'
+    }
     $present = ($null -ne $task)
     $hasLogonTrigger = $false
     $hasFiveMinuteRepetition = $false
@@ -188,6 +191,7 @@ function Get-DevinSubLogonPlan([string]$TaskUser) {
     return [ordered]@{
         taskName = $devinSubTaskName
         present = $present
+        lookupStatus = $lookupStatus
         user = $TaskUser
         triggerCount = $triggerCount
         hasLogonTrigger = $hasLogonTrigger
@@ -212,19 +216,18 @@ function New-PostBootTaskPlan {
     )
 
     $recoverScript = Join-Path $ProjectRoot 'scripts\post_boot_recover.py'
-    $recoverScriptRelative = 'scripts/post_boot_recover.py'
-    $actionArguments = '-B "{0}"' -f $recoverScriptRelative
+    $actionScript = if ($Name -eq 'AWX-PostBootRecovery') { $recoverScript } else { 'scripts/post_boot_recover.py' }
+    $actionArguments = '-B "{0}"' -f $actionScript
     if ($IncludeWatchdogTrigger) {
         $actionArguments = '{0} --watchdog-tick' -f $actionArguments
     }
-    $triggers = @(New-PostBootTriggerSet -TaskUser $TaskUser -IncludeWatchdogTrigger $IncludeWatchdogTrigger)
-    $trigger = $triggers[0]
-    $settings = New-ScheduledTaskSettingsSet -Hidden `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -MultipleInstances IgnoreNew -StartWhenAvailable `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes $LimitMinutes)
-
-    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction SilentlyContinue
+    # Plan construction must work even when the scheduler CIM provider is unavailable.
+    $existing = $null
+    $lookupStatus = 'observed'
+    try { $existing = Get-InstallerTask $Name } catch {
+        if ($Mode -eq 'Apply') { throw }
+        $lookupStatus = 'unavailable'
+    }
     $plan = [ordered]@{
         status = $(if ($Mode -eq 'Apply') { 'APPLY_PENDING' } else { 'DRY_RUN' })
         mode = $Mode
@@ -233,6 +236,7 @@ function New-PostBootTaskPlan {
         recoverScript = $recoverScript
         recoverScriptPresent = (Test-Path -LiteralPath $recoverScript -PathType Leaf)
         existingTaskPresent = ($null -ne $existing)
+        existingTaskLookupStatus = $lookupStatus
         action = [ordered]@{
             execute = $Pythonw
             arguments = $actionArguments
@@ -243,35 +247,35 @@ function New-PostBootTaskPlan {
             type = 'AtLogOn'
             user = $TaskUser
             delay = 'PT15S'
-            startWhenAvailable = [bool]$settings.StartWhenAvailable
+            startWhenAvailable = $true
         }
         settings = [ordered]@{
-            multipleInstances = [string]$settings.MultipleInstances
-            hidden = [bool]$settings.Hidden
-            allowStartIfOnBatteries = (-not [bool]$settings.DisallowStartIfOnBatteries)
-            dontStopIfGoingOnBatteries = (-not [bool]$settings.StopIfGoingOnBatteries)
-            startWhenAvailable = [bool]$settings.StartWhenAvailable
-            executionTimeLimit = [string]$settings.ExecutionTimeLimit
+            multipleInstances = 'IgnoreNew'
+            hidden = $true
+            allowStartIfOnBatteries = $true
+            dontStopIfGoingOnBatteries = $true
+            startWhenAvailable = $true
+            executionTimeLimit = [System.Xml.XmlConvert]::ToString((New-TimeSpan -Minutes $LimitMinutes))
             executionTimeLimitMinutes = $LimitMinutes
             runLevel = 'Limited'
         }
         taskDefinition = [ordered]@{
-            triggerObject = [string]$trigger.CimClass.CimClassName
-            settingsObject = [string]$settings.CimClass.CimClassName
+            triggerObject = 'MSFT_TaskLogonTrigger'
+            settingsObject = 'MSFT_TaskSettings'
         }
+        ruleBreakerCoverage = 'AWX-PostBootRecovery loads configs/post-boot.d/rule-breaker.json'
     }
     if ($IncludeWatchdogTrigger) {
-        $triggerRows = @()
-        foreach ($triggerItem in $triggers) {
-            $triggerRows += New-InstallerTriggerPlanRow -Trigger $triggerItem -TaskUser $TaskUser
-        }
-        $plan['triggers'] = $triggerRows
+        $plan['triggers'] = @(
+            [ordered]@{ type = 'AtLogOn'; cimClass = 'MSFT_TaskLogonTrigger'; enabled = $true; delay = 'PT15S'; user = $TaskUser }
+            [ordered]@{ type = 'Time'; cimClass = 'MSFT_TaskTimeTrigger'; enabled = $true; repetition = [ordered]@{ interval = 'PT5M'; duration = '' } }
+        )
     }
     return $plan
 }
 
 function Save-ExistingTaskBackup([string]$Name, [string]$ProjectRoot, [string]$BackupKind = 'primary') {
-    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction SilentlyContinue
+    $existing = Get-InstallerTask $Name
     if ($null -eq $existing) { return '' }
     $backupDir = Join-Path $ProjectRoot 'var\post-boot-recovery\installer-backups'
     [void][IO.Directory]::CreateDirectory($backupDir)
@@ -285,6 +289,8 @@ function Save-ExistingTaskBackup([string]$Name, [string]$ProjectRoot, [string]$B
     if ($BackupKind -eq 'devinSub') {
         $script:PostBootInstallerMutation.devinSubBackup = $true
         $script:PostBootInstallerMutation.devinSubBackupPath = $backupPath
+    } elseif ($BackupKind -eq 'ruleBreaker') {
+        $script:PostBootInstallerMutation.ruleBreakerBackupPath = $backupPath
     } else {
         $script:PostBootInstallerMutation.backup = $true
         $script:PostBootInstallerMutation.backupPath = $backupPath
@@ -319,10 +325,10 @@ function Test-RegisteredTaskReadback([object]$Task, [object]$Plan, [bool]$Expect
     $registeredTriggers = @($Task.Triggers)
     $logonTriggers = @($registeredTriggers | Where-Object { (Get-ScheduledTriggerTypeName $_) -eq 'AtLogOn' })
     if ($logonTriggers.Count -ne 1) { $errors += 'logon-trigger-count-not-one' }
-    if ($logonTriggers.Count -ge 1 -and [string](Get-ObjectProperty $logonTriggers[0] 'Delay') -ne 'PT15S') { $errors += 'logon-trigger-delay-not-PT15S' }
+    if ($logonTriggers.Count -ge 1 -and [string](Get-ObjectProperty $logonTriggers[0] 'Delay') -ne $Plan.trigger.delay) { $errors += ('logon-trigger-delay-not-' + $Plan.trigger.delay) }
     $pt5mTriggers = @($registeredTriggers | Where-Object {
         $repetition = Get-ObjectProperty $_ 'Repetition'
-        [string](Get-ObjectProperty $repetition 'Interval') -eq 'PT5M'
+        (Get-ScheduledTriggerTypeName $_) -eq 'Time' -and $_.Enabled -and [string](Get-ObjectProperty $repetition 'Interval') -eq 'PT5M'
     })
     if ($ExpectWatchdogTrigger) {
         if ($registeredTriggers.Count -ne 2) { $errors += 'watchdog-trigger-count-not-two' }
@@ -632,13 +638,17 @@ function Get-PbtTaskSnapshot([string]$TaskName, [string]$MockPath) {
         $facts | Add-Member -NotePropertyName name -NotePropertyValue $TaskName
         $facts | Add-Member -NotePropertyName xml -NotePropertyValue $xmlText
         $facts | Add-Member -NotePropertyName state -NotePropertyValue ([string](Get-ObjectProperty $entry 'state'))
-        $facts | Add-Member -NotePropertyName lastTaskResult -NotePropertyValue 0
+        $facts | Add-Member -NotePropertyName lastTaskResult -NotePropertyValue (Get-ObjectProperty $entry 'lastTaskResult')
         $entryEnabled = Get-ObjectProperty $entry 'enabled'
         if ($null -ne $entryEnabled) { $facts.enabled = [bool]$entryEnabled }
         return $facts
     }
 
-    $task = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue
+    try {
+        $task = Get-InstallerTask $TaskName
+    } catch {
+        return [pscustomobject]@{ present = $false; name = $TaskName; lookupStatus = 'unavailable' }
+    }
     if ($null -eq $task) {
         return [pscustomobject]@{ present = $false; name = $TaskName }
     }
@@ -648,7 +658,7 @@ function Get-PbtTaskSnapshot([string]$TaskName, [string]$MockPath) {
     $facts | Add-Member -NotePropertyName name -NotePropertyValue $TaskName
     $facts | Add-Member -NotePropertyName xml -NotePropertyValue $xmlText
     $facts | Add-Member -NotePropertyName state -NotePropertyValue ([string]$task.State)
-    $facts | Add-Member -NotePropertyName lastTaskResult -NotePropertyValue 0
+    $facts | Add-Member -NotePropertyName lastTaskResult -NotePropertyValue $null
     try {
         $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop
         $facts.lastTaskResult = [int64]$info.LastTaskResult
@@ -687,11 +697,33 @@ function Get-PbtAuditTargetSpecs {
         [pscustomobject]@{ name = 'MemHubWaveRunner'; requireLogon = $true; expectedLogonDelay = 'PT2M'; normalizeSettings = $true; requireWorkingDirectory = $true; requireExecutionPolicyBypass = $true; overlapRepair = $true; missingIsDrift = $false; repairWhenPresent = $true }
         [pscustomobject]@{ name = 'AWX-OAuthKeepalive'; requireLogon = $true; expectedLogonDelay = ''; normalizeSettings = $true; requireWorkingDirectory = $true; requireExecutionPolicyBypass = $true; overlapRepair = $false; missingIsDrift = $false; repairWhenPresent = $true }
         [pscustomobject]@{ name = 'AWX_ChatGPT_OAuth_Keepalive'; requireLogon = $false; expectedLogonDelay = ''; normalizeSettings = $false; requireWorkingDirectory = $false; requireExecutionPolicyBypass = $false; overlapRepair = $false; missingIsDrift = $false; repairWhenPresent = $false }
+        [pscustomobject]@{ name = 'Hermes_Gateway'; requireWorkingDirectory = $true; repairWhenPresent = $false }
+        [pscustomobject]@{ name = 'Demo1-ElevatedReload'; repairWhenPresent = $false }
+        [pscustomobject]@{ name = 'AWX-RuleBreakerEnsure'; requireLogon = $true; expectedLogonDelay = 'PT25S'; requireWorkingDirectory = $true; repairWhenPresent = $false }
     )
 }
 
 function Add-PbtStringOnce([System.Collections.ArrayList]$List, [string]$Value) {
     if (-not $List.Contains($Value)) { [void]$List.Add($Value) }
+}
+
+function Get-PbtTaskResultClass([string]$Name, [object]$Snapshot, [int]$EnabledTriggerCount) {
+    $result = Get-ObjectProperty $Snapshot 'lastTaskResult'
+    if ($null -eq $result) { return 'not_observed' }
+    $code = [int64]$result -band 4294967295L
+    if ($code -eq 0) { return 'success' }
+    if ($code -eq 2147946720L -and
+        $Name -in @('MemHub', 'MemHubWaveRunner', 'GrokBot-RationaleHub') -and
+        $EnabledTriggerCount -gt 1 -and $Snapshot.enabled -and
+        $Snapshot.state -eq 'Running' -and $Snapshot.multipleInstancesPolicy -eq 'IgnoreNew') {
+        return 'benign_ignorenew_collision'
+    }
+    if ($code -in (267008..267016)) { return 'scheduler_status' }
+    return 'failure'
+}
+
+function Test-PbtAbsoluteActionPath([string]$Path) {
+    return ([Environment]::ExpandEnvironmentVariables($Path.Trim('"')) -match '^(?:[A-Za-z]:[\\/]|\\\\)')
 }
 
 function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectRoot) {
@@ -700,10 +732,13 @@ function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectR
     $repairOperations = New-Object System.Collections.ArrayList
     $present = [bool](Get-ObjectProperty $Snapshot 'present')
     if (-not $present) {
-        if ([bool](Get-ObjectProperty $Spec 'missingIsDrift')) { Add-PbtStringOnce $defects 'task-missing' }
+        $lookupUnavailable = (Get-ObjectProperty $Snapshot 'lookupStatus') -eq 'unavailable'
+        if ($lookupUnavailable) { Add-PbtStringOnce $defects 'scheduler-lookup-unavailable' }
+        elseif ([bool](Get-ObjectProperty $Spec 'missingIsDrift')) { Add-PbtStringOnce $defects 'task-missing' }
         return [ordered]@{
             name = $name
             present = $false
+            lookupStatus = if ($lookupUnavailable) { 'unavailable' } else { 'missing' }
             state = ''
             enabled = $false
             defects = @($defects)
@@ -720,6 +755,41 @@ function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectR
     $triggerTypes = @(Get-PbtObjectArray (Get-ObjectProperty $Snapshot 'triggerTypes'))
     $logonDelays = @(Get-PbtObjectArray (Get-ObjectProperty $Snapshot 'logonDelays'))
     $actions = @(Get-PbtObjectArray (Get-ObjectProperty $Snapshot 'actions'))
+    $enabledTriggers = @($Snapshot.triggers | Where-Object { $_.enabled })
+    $notices = @()
+    $triggerClassification = 'scheduled'
+    if ($enabledTriggers.Count -eq 0) {
+        $triggerClassification = if ($triggerTypes.Count -eq 0) { 'no_triggers' } else { 'no_enabled_triggers' }
+        if ($name -eq 'Demo1-ElevatedReload' -and $triggerTypes.Count -eq 0) {
+            $notices += 'Manual/on-demand task.'
+        }
+    }
+    if ($name -eq 'GrokTelegramBridge-Recovery') {
+        $notices += 'HOLD_FATAL requires manual investigation. Do not auto-retry while the fatal hold is active.'
+    }
+    if ($name -eq 'AWX-PostBootRecovery') {
+        $watchdogTriggers = @($enabledTriggers | Where-Object { $_.type -eq 'TimeTrigger' -and $_.repetitionInterval -eq 'PT5M' })
+        $watchdogActions = @($actions | Where-Object {
+            $_.arguments -match '^(?i)\s*-B\s+(?:"[^"]+"|\S+)\s+--watchdog-tick(?:\s|$)'
+        })
+        if ($watchdogTriggers.Count -eq 0 -or $watchdogActions.Count -eq 0) {
+            Add-PbtStringOnce $defects 'missing-watchdog'
+        }
+        foreach ($action in $actions) {
+            $scriptPath = ''
+            if ($action.arguments -match '^(?i)\s*-B\s+(?:"([^"]+)"|(\S+))') {
+                $scriptPath = $Matches[1] + $Matches[2]
+            }
+            if (-not (Test-PbtAbsoluteActionPath $action.execute) -or
+                ($scriptPath -and -not (Test-PbtAbsoluteActionPath $scriptPath)) -or
+                ($action.workingDirectory -and -not (Test-PbtAbsoluteActionPath $action.workingDirectory))) {
+                Add-PbtStringOnce $defects 'relative-action-path'
+            }
+        }
+        if ($defects.Contains('missing-watchdog') -or $defects.Contains('relative-action-path')) {
+            $notices += 'Use install_post_boot_task.ps1 -Apply for the full AWX-PostBootRecovery definition.'
+        }
+    }
     if ([bool](Get-ObjectProperty $Spec 'requireLogon')) {
         if ([int](Get-ObjectProperty $Snapshot 'logonTriggerCount') -lt 1) {
             Add-PbtStringOnce $defects 'missing-logon-trigger'
@@ -793,7 +863,7 @@ function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectR
             workingDirectoryEmpty = [bool](Get-ObjectProperty $action 'workingDirectoryEmpty')
         }
     }
-    $needsRepair = ($defects.Count -gt 0 -and [bool](Get-ObjectProperty $Spec 'repairWhenPresent'))
+    $needsRepair = ($repairOperations.Count -gt 0 -and [bool](Get-ObjectProperty $Spec 'repairWhenPresent'))
     return [ordered]@{
         name = $name
         present = $true
@@ -803,6 +873,8 @@ function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectR
         repairOperations = @($repairOperations)
         needsRepair = $needsRepair
         triggerTypes = $triggerTypes
+        triggerClassification = $triggerClassification
+        notices = $notices
         logonDelays = $logonDelays
         settings = [ordered]@{
             startWhenAvailable = [string](Get-ObjectProperty $Snapshot 'startWhenAvailableText')
@@ -812,6 +884,7 @@ function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectR
         }
         actions = $actionRows
         lastTaskResult = (Get-ObjectProperty $Snapshot 'lastTaskResult')
+        lastTaskResultClassification = (Get-PbtTaskResultClass $name $Snapshot $enabledTriggers.Count)
     }
 }
 
@@ -1105,6 +1178,21 @@ function New-PbtRepairBackupContext([string]$ProjectRoot, [string]$RequestedBack
     return [pscustomobject]@{ backupDir = $backupDir; tasksDir = $tasksDir; manifestPath = (Join-Path $backupDir 'manifest.json') }
 }
 
+function Test-PbtAccessDeniedError([object]$ErrorRecord) {
+    if ($null -eq $ErrorRecord) { return $false }
+    $ex = $ErrorRecord.Exception
+    while ($null -ne $ex) {
+        if ($ex -is [System.UnauthorizedAccessException]) { return $true }
+        try {
+            if ($ex.HResult -eq -2147024891) { return $true }
+        } catch { }
+        $msg = [string]$ex.Message
+        if ($msg -match 'Access is denied|0x80070005|UnauthorizedAccess|액세스가 거부되었습니다') { return $true }
+        $ex = $ex.InnerException
+    }
+    return $false
+}
+
 function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [string]$RequestedBackupRoot, [string]$MockPath) {
     $taskRows = @($AuditBefore['tasks'])
     $rowsToRepair = @($taskRows | Where-Object { [bool]$_['needsRepair'] -and [bool]$_['present'] })
@@ -1117,6 +1205,8 @@ function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [strin
             backupDir = ''
             manifestPath = ''
             tasks = @()
+            permissionDeniedTasks = @()
+            elevationHint = ''
             unrepairableDrift = $unrepairableRows
             detail = 'no present repairable drift; missing tasks are reported but never created by AuditAll repair'
         }
@@ -1129,6 +1219,8 @@ function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [strin
 
     $context = New-PbtRepairBackupContext $ProjectRoot $RequestedBackupRoot
     $records = [System.Collections.ArrayList]::new()
+    $permissionDenied = [System.Collections.ArrayList]::new()
+    $repairedCount = 0
     $manifest = [ordered]@{
         schema = 'post-boot-task-repair-manifest/v1'
         status = 'in-progress'
@@ -1138,6 +1230,7 @@ function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [strin
         backupDir = $context.backupDir
         mockScheduler = (-not [string]::IsNullOrWhiteSpace($MockPath))
         tasks = @()
+        permissionDeniedTasks = @()
     }
     Write-PbtJsonAtomic -Path $context.manifestPath -Object $manifest
     $script:PostBootInstallerMutation.auditBackup = $true
@@ -1159,10 +1252,34 @@ function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [strin
             $repair = Repair-PbtTaskXmlText ([string]$before.xml) $spec $ProjectRoot $disableDuplicate
             $repairedFacts = Get-PbtTaskFactsFromXmlText ([string]$repair.xml)
             if (Test-PbtFactsAntigravity $repairedFacts) { throw "antigravity-task-registration-refused: $name" }
-            Register-PbtTaskXml $name ([string]$repair.xml) $MockPath
+            try {
+                Register-PbtTaskXml $name ([string]$repair.xml) $MockPath
+            } catch {
+                if (Test-PbtAccessDeniedError $_) {
+                    [void]$permissionDenied.Add($name)
+                    $deniedRecord = [ordered]@{
+                        name = $name
+                        action = 'skipped-permission-denied'
+                        reason = 'elevation-required'
+                        defectsBefore = @($row['defects'])
+                        operations = @()
+                        xmlBackup = $xmlBackup
+                        xmlSha256 = $xmlHash
+                        wasEnabled = [bool](Get-ObjectProperty $before 'enabled')
+                        error = 'access-denied-elevation-required'
+                    }
+                    [void]$records.Add($deniedRecord)
+                    $manifest['tasks'] = @($records)
+                    $manifest['permissionDeniedTasks'] = @($permissionDenied)
+                    Write-PbtJsonAtomic -Path $context.manifestPath -Object $manifest
+                    continue
+                }
+                throw
+            }
             $readback = Get-PbtTaskSnapshot $name $MockPath
             $problems = @(Test-PbtRepairedTaskCompliance $readback $spec $disableDuplicate)
             if ($problems.Count -gt 0) { throw "repair-readback-failed: $name " + ($problems -join ',') }
+            $repairedCount++
             $record = [ordered]@{
                 name = $name
                 action = $(if ($disableDuplicate -and @($row['defects']).Count -eq 1) { 'disabled-duplicate' } else { 'repaired' })
@@ -1176,7 +1293,7 @@ function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [strin
             $manifest['tasks'] = @($records)
             Write-PbtJsonAtomic -Path $context.manifestPath -Object $manifest
         }
-        $manifest['status'] = 'completed'
+        $manifest['status'] = if ($permissionDenied.Count -gt 0 -and $repairedCount -eq 0) { 'permission_denied' } elseif ($permissionDenied.Count -gt 0) { 'completed_partial' } else { 'completed' }
         $manifest['completedAtUtc'] = (Get-Date).ToUniversalTime().ToString('o')
         Write-PbtJsonAtomic -Path $context.manifestPath -Object $manifest
     } catch {
@@ -1187,13 +1304,17 @@ function Invoke-PbtAuditApply([object]$AuditBefore, [string]$ProjectRoot, [strin
     }
 
     $auditAfter = Get-PbtAuditReport $ProjectRoot $MockPath
+    $applyStatus = if ($permissionDenied.Count -gt 0 -and $repairedCount -eq 0) { 'APPLY_PERMISSION_DENIED' } elseif ($permissionDenied.Count -gt 0) { 'APPLY_PARTIAL' } else { 'APPLY_OK' }
+    $elevationHint = if ($permissionDenied.Count -gt 0) { 'Run install_post_boot_task.ps1 -AuditAll -Apply from an elevated PowerShell prompt to repair elevated/protected tasks.' } else { '' }
     return [ordered]@{
-        status = 'APPLY_OK'
+        status = $applyStatus
         mode = 'AuditAllApply'
-        mutated = $true
+        mutated = ($repairedCount -gt 0)
         backupDir = $context.backupDir
         manifestPath = $context.manifestPath
         tasks = @($records)
+        permissionDeniedTasks = @($permissionDenied)
+        elevationHint = $elevationHint
         unrepairableDrift = $unrepairableRows
         auditAfter = $auditAfter
     }
@@ -1254,6 +1375,54 @@ function Invoke-PbtAuditRollback([string]$ProjectRoot, [string]$RequestedBackupR
     }
 }
 
+function New-RuleBreakerPlan([string]$ProjectRoot, [string]$TaskUser, [bool]$IsDryRun) {
+    $name = 'AWX-RuleBreakerEnsure'
+    $launcher = Join-Path $ProjectRoot 'scripts\post_boot_rule_breaker.ps1'
+    $lookupStatus = 'observed'
+    $existing = $null
+    try { $existing = Get-InstallerTask $name } catch {
+        if (-not $IsDryRun) { throw }
+        $lookupStatus = 'unavailable'
+    }
+    $plan = [ordered]@{
+        taskName = $name
+        launcher = $launcher
+        launcherPresent = (Test-Path -LiteralPath $launcher -PathType Leaf)
+        existingTaskPresent = ($null -ne $existing)
+        existingTaskLookupStatus = $lookupStatus
+        action = [ordered]@{
+            execute = (Join-Path $PSHOME 'powershell.exe')
+            arguments = ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Headless' -f $launcher)
+            workingDirectory = $ProjectRoot
+        }
+        trigger = [ordered]@{ type = 'AtLogOn'; user = $TaskUser; delay = 'PT25S' }
+        alreadySatisfied = $false
+    }
+    if ($null -ne $existing) {
+        $plan.alreadySatisfied = (@(Test-RegisteredTaskReadback $existing $plan).Count -eq 0 -and
+            $existing.Settings.Enabled -and [string]$existing.Principal.UserId -eq $TaskUser -and
+            [string]$existing.Principal.RunLevel -eq 'Limited')
+    }
+    return $plan
+}
+
+function Register-RuleBreakerTask([object]$Plan, [object]$Settings, [object]$Principal) {
+    if ($Plan.alreadySatisfied) { return }
+    $name = $Plan.taskName
+    $projectRoot = $Plan.action.workingDirectory
+    $Plan['backupPath'] = Save-ExistingTaskBackup -Name $name -ProjectRoot $projectRoot -BackupKind 'ruleBreaker'
+    $action = New-ScheduledTaskAction -Execute $Plan.action.execute -Argument $Plan.action.arguments -WorkingDirectory $projectRoot
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $Plan.trigger.user
+    $trigger.Delay = $Plan.trigger.delay
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $Settings -Principal $Principal `
+        -Description 'Optional Rule Breaker logon ensure. AWX-PostBootRecovery also loads the rule-breaker drop-in.' -Force | Out-Null
+    $script:PostBootInstallerMutation.ruleBreakerTask = $true
+    $check = Get-InstallerTask $name
+    $errors = @(Test-RegisteredTaskReadback $check $Plan)
+    if ($errors.Count -gt 0) { throw ('rule-breaker-register-readback-failed: ' + ($errors -join ', ')) }
+    $Plan['registered'] = $true
+}
+
 function Invoke-PostBootInstaller {
     $selectedModes = @()
     if ($DryRun) { $selectedModes += 'DryRun' }
@@ -1262,6 +1431,9 @@ function Invoke-PostBootInstaller {
     if ($selectedModes.Count -gt 1) { throw 'mode-conflict: choose only one of -DryRun, -Apply, or -Rollback' }
     if ($TaskName.IndexOf('\') -ge 0 -or $TaskName.IndexOf('/') -ge 0) {
         throw 'task-name-path-separator-refused'
+    }
+    if ($IncludeRuleBreaker -and ($AuditAll -or $Rollback -or $TaskName -eq 'AWX-RuleBreakerEnsure')) {
+        throw 'include-rule-breaker-mode-conflict'
     }
     $mode = if ($Apply) { 'Apply' } elseif ($Rollback) { 'Rollback' } else { 'DryRun' }
     $rootPath = Resolve-ProjectRoot $Root
@@ -1285,10 +1457,13 @@ function Invoke-PostBootInstaller {
 
     $pythonw = Resolve-PythonwPath $PythonwPath
     $taskUser = Resolve-TaskUser $User
-    $plan = New-PostBootTaskPlan -Mode $mode -Name $TaskName -ProjectRoot $rootPath -Pythonw $pythonw -TaskUser $taskUser -IncludeWatchdogTrigger ([bool]$IncludeWatchdog) -LimitMinutes $ExecutionTimeLimitMinutes
+    $plan = New-PostBootTaskPlan -Mode $mode -Name $TaskName -ProjectRoot $rootPath -Pythonw $pythonw -TaskUser $taskUser -IncludeWatchdogTrigger $watchdogEnabled -LimitMinutes $ExecutionTimeLimitMinutes
+    if ($IncludeRuleBreaker) {
+        $plan['ruleBreakerEnsure'] = New-RuleBreakerPlan $rootPath $taskUser ($mode -eq 'DryRun')
+    }
     $devinSubPlan = $null
     if ($EnsureDevinSubLogon) {
-        $devinSubPlan = Get-DevinSubLogonPlan $taskUser
+        $devinSubPlan = Get-DevinSubLogonPlan $taskUser ($mode -eq 'DryRun')
         $plan['devinSubLogon'] = $devinSubPlan
     }
 
@@ -1300,14 +1475,21 @@ function Invoke-PostBootInstaller {
     if (-not $plan.recoverScriptPresent) {
         throw "recover-script-missing: $($plan.recoverScript); install only after scripts/post_boot_recover.py exists"
     }
+    if ($IncludeRuleBreaker -and -not $plan.ruleBreakerEnsure.launcherPresent) {
+        throw "rule-breaker-launcher-missing: $($plan.ruleBreakerEnsure.launcher)"
+    }
     if ($EnsureDevinSubLogon) {
         if (-not [bool]$devinSubPlan.present) { throw 'devinsubtick-missing' }
         if (-not [bool]$devinSubPlan.hasFiveMinuteRepetition) { throw 'devinsubtick-pt5m-repetition-missing' }
     }
 
+    if ($TaskName -match 'antigravity|^AgyAutoTriggerTick$' -or
+        $plan.action.execute -match 'antigravity' -or $rootPath -match 'antigravity') {
+        throw "antigravity-task-registration-refused: $TaskName"
+    }
     $backupPath = Save-ExistingTaskBackup -Name $TaskName -ProjectRoot $rootPath
     $action = New-ScheduledTaskAction -Execute $pythonw -Argument ([string]$plan.action.arguments) -WorkingDirectory $rootPath
-    $triggers = @(New-PostBootTriggerSet -TaskUser $taskUser -IncludeWatchdogTrigger ([bool]$IncludeWatchdog))
+    $triggers = @(New-PostBootTriggerSet -TaskUser $taskUser -IncludeWatchdogTrigger $watchdogEnabled)
     $settings = New-ScheduledTaskSettingsSet -Hidden `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew -StartWhenAvailable `
@@ -1323,7 +1505,7 @@ function Invoke-PostBootInstaller {
     $script:PostBootInstallerMutation.task = $true
 
     $check = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction Stop
-    $readbackErrors = @(Test-RegisteredTaskReadback -Task $check -Plan $plan -ExpectWatchdogTrigger ([bool]$IncludeWatchdog))
+    $readbackErrors = @(Test-RegisteredTaskReadback -Task $check -Plan $plan -ExpectWatchdogTrigger $watchdogEnabled)
     if ($readbackErrors.Count -gt 0) {
         throw ('register-readback-failed: ' + ($readbackErrors -join ', '))
     }
@@ -1334,6 +1516,9 @@ function Invoke-PostBootInstaller {
         $devinSubPlan['hasLogonTrigger'] = $true
         $devinSubPlan['mutationNeeded'] = $false
         $devinSubPlan['alreadySatisfied'] = $true
+    }
+    if ($IncludeRuleBreaker) {
+        Register-RuleBreakerTask $plan.ruleBreakerEnsure $settings $principal
     }
 
     $plan.status = 'APPLY_OK'
@@ -1356,7 +1541,7 @@ try {
 } catch {
     $errorOutput = [ordered]@{
         status = 'ERROR'
-        mutated = [bool]($script:PostBootInstallerMutation.task -or $script:PostBootInstallerMutation.backup -or $script:PostBootInstallerMutation.devinSubTask -or $script:PostBootInstallerMutation.devinSubBackup -or $script:PostBootInstallerMutation.auditTask -or $script:PostBootInstallerMutation.auditBackup)
+        mutated = [bool]($script:PostBootInstallerMutation.task -or $script:PostBootInstallerMutation.backup -or $script:PostBootInstallerMutation.devinSubTask -or $script:PostBootInstallerMutation.devinSubBackup -or $script:PostBootInstallerMutation.auditTask -or $script:PostBootInstallerMutation.auditBackup -or $script:PostBootInstallerMutation.ruleBreakerTask -or $script:PostBootInstallerMutation.ruleBreakerBackupPath)
         taskMutated = [bool]$script:PostBootInstallerMutation.task
         backupMutated = [bool]$script:PostBootInstallerMutation.backup
         backupPath = [string]$script:PostBootInstallerMutation.backupPath
@@ -1369,6 +1554,10 @@ try {
         $errorOutput['devinSubTaskMutated'] = [bool]$script:PostBootInstallerMutation.devinSubTask
         $errorOutput['devinSubBackupMutated'] = [bool]$script:PostBootInstallerMutation.devinSubBackup
         $errorOutput['devinSubBackupPath'] = [string]$script:PostBootInstallerMutation.devinSubBackupPath
+    }
+    if ($IncludeRuleBreaker) {
+        $errorOutput['ruleBreakerTaskMutated'] = $script:PostBootInstallerMutation.ruleBreakerTask
+        $errorOutput['ruleBreakerBackupPath'] = $script:PostBootInstallerMutation.ruleBreakerBackupPath
     }
     Write-InstallerOutput $errorOutput
     exit 1

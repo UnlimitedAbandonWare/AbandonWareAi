@@ -1,0 +1,14 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "id": "rule-breaker",
+  "enabled": true,
+  "tier": "tier2_high",
+  "ports": [18290, 11437, 11438],
+  "launcher": "scripts/post_boot_rule_breaker.ps1",
+  "command": ["scripts/post_boot_rule_breaker.ps1", "-Headless", "-Json"],
+  "healthUrl": "http://127.0.0.1:18290/health",
+  "workingDirectory": "C:/AbandonWare/rule-breaker",
+  "dependsOn": [],
+  "conditions": { "windowless": true },
+  "accountProtection": { "excluded": ["Antigravity"] }
+}

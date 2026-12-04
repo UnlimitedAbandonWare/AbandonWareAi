@@ -34,6 +34,11 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    from .session_evidence_cache import AnalysisCache, CACHE_DIR, digest, merge_counts, plain_file_stat, tool_outcomes
+except ImportError:
+    from session_evidence_cache import AnalysisCache, CACHE_DIR, digest, merge_counts, plain_file_stat, tool_outcomes
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(errors="replace")
@@ -1374,8 +1379,116 @@ def spring_dev_cycle_kpis(rows, state):
             "totals": totals, "byStage": by_stage}
 
 
-def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out):
+def _observe_bounded_records(data, out, mcp_families):
+    session = {"exec_calls": 0, "exec_failed": 0}
+    completed = set()
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        record = decode_record(line, out, warn=False)
+        payload = record.get("payload")
+        if record.get("type") == "compacted":
+            out["counters"]["compaction_records"] += 1
+        if record.get("type") != "event_msg" or not isinstance(payload, dict):
+            continue
+        if payload.get("type") in ("task_started", "task_complete", "turn_aborted"):
+            out["counters"][payload["type"]] += 1
+        item = payload.get("item")
+        if payload.get("type") != "item_completed" or not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind not in ("CommandExecution", "McpToolCall"):
+            continue
+        item_id = item.get("id")
+        turn = payload.get("turn_id")
+        if isinstance(item_id, str) and item_id:
+            signature = (turn if isinstance(turn, str) else None, kind, item_id)
+            if signature in completed:
+                out["counters"]["duplicate_completed_items"] += 1
+                continue
+            completed.add(signature)
+        else:
+            out["counters"]["completed_items_without_id"] += 1
+        outcome = out["outcomes"]
+        outcome["total"] += 1
+        if kind == "CommandExecution":
+            previous_failed = session["exec_failed"]
+            previous_no_match = out["counters"]["no_match"]
+            record_command_exec(payload, item, out, session)
+            if session["exec_failed"] != previous_failed:
+                outcome["failed"] += 1
+            elif out["counters"]["no_match"] != previous_no_match:
+                outcome["neutral"] += 1
+            elif item.get("status") == "completed":
+                outcome["succeeded"] += 1
+        else:
+            row = mcp_families[mcp_server_family(item.get("server"))]
+            result = item.get("result")
+            row["calls"] += 1
+            failed = item.get("status") == "failed" or (isinstance(result, dict) and result.get("isError") is True)
+            row["failed"] += int(failed)
+            outcome["failed"] += int(failed)
+            outcome["succeeded"] += int(not failed and item.get("status") == "completed")
+    _close_repeat_run(session, out)
+
+
+def _summary_metrics(row):
+    return {"calls": row["calls"], "failed": row["failed"],
+            "wall_seconds": row["wall_seconds"], "max_wall_seconds": row["max_wall_seconds"],
+            "failure_classes": dict(row["failure_classes"])}
+
+
+def _bounded_summary_tail(path, tail_bytes, known):
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            offset = max(0, size - tail_bytes)
+            boundary = int(offset > 0)
+            stream.seek(offset - boundary)
+            data = stream.read(tail_bytes + boundary)
+    except OSError:
+        return None
+    amount = len(data)
+    counters = Counter()
+    if boundary:
+        counters["tail_cut_files"] += 1
+        _, _, data = data.partition(b"\n")
+    script_calls = {"by_script": defaultdict(_new_script_row), "commands": 0, "failed": 0,
+                    "repeat_runs": 0, "repeat_extra_calls": 0, "interactive_waits": 0, "encoding_errors": 0}
+    partial = {"script_calls": script_calls, "counters": counters, "tool_summary": defaultdict(_new_script_row),
+               "outcomes": Counter(),
+               "spring_cycle": {name: {"calls": 0, "failures": 0, "retries": 0}
+                                for name in set(SPRING_CYCLE_TOOLS.values())},
+               "spring_cycle_kpi_state": {name: {"retryCalls": 0, "retrySuccesses": 0}
+                                          for name in set(SPRING_CYCLE_TOOLS.values())}}
+    mcp = defaultdict(lambda: {"calls": 0, "failed": 0})
+    _observe_bounded_records(data, partial, mcp)
+    scripts = script_calls.pop("by_script")
+    known_rows = {name.replace("\\", "/"): _summary_metrics(row) for name, row in scripts.items()
+                  if name.replace("\\", "/") in known}
+    return {"bytes": amount, "counters": {key: value for key, value in counters.items() if value},
+            "script_calls": script_calls, "outcomes": dict(partial["outcomes"]),
+            "spring_cycle": partial["spring_cycle"], "spring_cycle_kpi_state": partial["spring_cycle_kpi_state"],
+            "tools": {name: _summary_metrics(row) for name, row in partial["tool_summary"].items()},
+            "scripts": known_rows,
+            "mcp": dict(mcp)}
+
+
+def _known_summary_scripts(repo):
+    names = set()
+    for directory in (repo, repo / "scripts", repo / "__patch_drop__"):
+        for path in directory.glob("*"):
+            rel = path.relative_to(repo).as_posix().lower()
+            if SCRIPT_NAME_RE.fullmatch(rel) and path.is_file():
+                names.add(rel)
+    return names
+
+
+def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cache_dir=None):
     eligible = 0
+    known = _known_summary_scripts(repo)
+    revision = digest([hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), sorted(known)])
+    cache = AnalysisCache(cache_dir, "codex", revision, tail_bytes)
 
     def candidates():
         nonlocal eligible
@@ -1383,60 +1496,26 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out):
             day = file_date(path, warn=False)
             if day is not None and start <= day <= end:
                 try:
-                    if not path.is_symlink():
-                        modified = path.stat().st_mtime_ns
-                        eligible += 1
-                        yield (modified, path)
+                    info = plain_file_stat(path)
+                    eligible += 1
+                    yield info.st_mtime_ns, path, info
                 except OSError:
                     out["counters"]["unreadable_files"] += 1
 
-    out["tool_summary"] = defaultdict(_new_script_row)
-    spring_cycle = {name: {"calls": 0, "failures": 0, "retries": 0}
-                    for name in sorted(set(SPRING_CYCLE_TOOLS.values()))}
-    spring_cycle_kpi_state = {name: {"retryCalls": 0, "retrySuccesses": 0}
-                              for name in spring_cycle}
-    out["spring_cycle"] = spring_cycle
-    out["spring_cycle_kpi_state"] = spring_cycle_kpi_state
-    mcp_families = defaultdict(lambda: {"calls": 0, "failed": 0})
+    collected = {"script_calls": dict.fromkeys(("commands", "failed", "repeat_extra_calls"), 0),
+                 "outcomes": dict.fromkeys(("total", "succeeded", "failed", "neutral"), 0),
+                 "spring_cycle": {name: {"calls": 0, "failures": 0, "retries": 0}
+                                  for name in sorted(set(SPRING_CYCLE_TOOLS.values()))},
+                 "tools": {}, "scripts": {}, "mcp": {}, "counters": {}}
     selected = heapq.nlargest(max_files, candidates())
     opened = 0
-    for _, path in selected:
-        try:
-            with path.open("rb") as stream:
-                size = stream.seek(0, 2)
-                offset = max(0, size - tail_bytes)
-                boundary = int(offset > 0)
-                stream.seek(offset - boundary)
-                data = stream.read(tail_bytes + boundary)
-        except OSError:
+    for _, path, info in selected:
+        row = cache.collect(path, info, lambda file: _bounded_summary_tail(file, tail_bytes, known))
+        if row is None:
             out["counters"]["unreadable_files"] += 1
             continue
         opened += 1
-        out["bytes_scanned"] += len(data)
-        if boundary:
-            out["counters"]["tail_cut_files"] += 1
-            _, _, data = data.partition(b"\n")
-        session = {"exec_calls": 0, "exec_failed": 0, "_file": path.name}
-        for line in data.splitlines():
-            if not line.strip():
-                continue
-            record = decode_record(line, out, warn=False)
-            payload = record.get("payload")
-            if (record.get("type") != "event_msg" or not isinstance(payload, dict)
-                    or payload.get("type") != "item_completed"):
-                continue
-            item = payload.get("item")
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "CommandExecution":
-                record_command_exec(payload, item, out, session)
-            elif item.get("type") == "McpToolCall":
-                row = mcp_families[mcp_server_family(item.get("server"))]
-                result = item.get("result")
-                row["calls"] += 1
-                row["failed"] += int(item.get("status") == "failed"
-                                     or (isinstance(result, dict) and result.get("isError") is True))
-        _close_repeat_run(session, out)
+        merge_counts(collected, row)
 
     def stats(row):
         return {"calls": row["calls"], "failed": row["failed"],
@@ -1444,26 +1523,30 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out):
                 "maxWallSeconds": round(row["max_wall_seconds"], 2),
                 "failureClasses": dict(row["failure_classes"])}
 
-    scripts = out["script_calls"]
-    known = ((name.replace("\\", "/"), row) for name, row in scripts["by_script"].items()
-             if (repo / name.replace("\\", "/")).is_file())
+    scripts = collected["script_calls"]
+    spring_cycle = collected["spring_cycle"]
+    spring_cycle_kpi_state = collected.get("spring_cycle_kpi_state", {})
+    mcp_families = collected["mcp"]
+    out["counters"].update(collected["counters"])
     return {
         "schemaVersion": "awx.codex-tool-summary.v1", "generatedAtUtc": out["generatedAtUtc"],
         "window": {"since": start.isoformat(), "through": end.isoformat(),
                    "maxFiles": max_files, "tailBytesPerFile": tail_bytes,
                    "eligibleFiles": eligible,
                    "selectedFiles": len(selected), "openedFiles": opened,
-                   "bytesRead": out["bytes_scanned"]},
+                   "bytesRead": collected.get("bytes", 0)},
+        "analysisExecution": cache.report(),
+        "toolOutcomes": tool_outcomes(**collected["outcomes"]),
         "commands": scripts["commands"], "failed": scripts["failed"],
         "repeatExtraCalls": scripts["repeat_extra_calls"],
         "springDevCycle": spring_cycle,
         "springDevCycleKpis": spring_dev_cycle_kpis(spring_cycle, spring_cycle_kpi_state),
-        "roleTaskFitSignals": _role_task_fit_signals(out["tool_summary"], mcp_families, spring_cycle),
+        "roleTaskFitSignals": _role_task_fit_signals(collected["tools"], mcp_families, spring_cycle),
         "mcpToolFamilies": dict(sorted(mcp_families.items())),
         "toolFamilies": {name: stats(row) for name, row in sorted(
-            out["tool_summary"].items(), key=lambda pair: (-pair[1]["calls"], pair[0]))},
+            collected["tools"].items(), key=lambda pair: (-pair[1]["calls"], pair[0]))},
         "knownScriptMentions": {name: stats(row) for name, row in heapq.nlargest(
-            25, known, key=lambda pair: (pair[1]["calls"], pair[0]))},
+            25, collected["scripts"].items(), key=lambda pair: (pair[1]["calls"], pair[0]))},
         "diagnostics": dict(out["counters"]),
     }
 
@@ -1577,7 +1660,13 @@ def main(argv=None):
                     help="SOL-vs-Devin amplification section only (also embedded in the standard report)")
     ap.add_argument("--max-files", type=int, default=24, help="newest file limit for --tool-summary")
     ap.add_argument("--tail-kib", type=int, default=1024, help="per-file read limit for --tool-summary")
+    cache_options = ap.add_mutually_exclusive_group()
+    cache_options.add_argument("--incremental", action="store_true", help="reuse bounded local aggregate cache")
+    cache_options.add_argument("--cache-dir", type=Path, help="use a separate aggregate cache directory")
     args = ap.parse_args(argv)
+    cache_dir = CACHE_DIR if args.incremental else args.cache_dir
+    if cache_dir is not None and not args.tool_summary:
+        ap.error("aggregate caching requires --tool-summary")
 
     root = Path(args.sessions_dir)
     since = parse_since(args.since)
@@ -1618,7 +1707,7 @@ def main(argv=None):
         end = date.today() + timedelta(days=1)
         start = since or date.today() - timedelta(days=args.days - 1)
         write_report(bounded_tool_report(root, Path(args.repo_root), start, end,
-                                         args.max_files, args.tail_kib * 1024, out), args)
+                                         args.max_files, args.tail_kib * 1024, out, cache_dir), args)
         return 0
     files = [p for p in root.rglob("*.jsonl") if p.is_file()]
     out["files_scanned"] = len(files)

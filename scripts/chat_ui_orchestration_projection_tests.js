@@ -328,3 +328,76 @@ test('S05: rejects free-form untrusted reason and countScope strings via token a
   assert.equal(proj.planStages[1].reason, null);
   assert.equal(proj.lanes.web.rows[0].countScope, null);
 });
+
+test('web assembly preserves observed execution when a different lane is skipped', () => {
+  const { buildMechanismProjection } = require(PROJECTION_PATH);
+  const brave = { provider: 'brave', outcome: 'OK', returnedCount: 4, afterFilterCount: 4,
+    clientAttemptObserved: true, providerReceiptObserved: true };
+  const cases = [
+    ['VERIFIED_OK', 'SKIPPED_BY_POLICY', [brave], {}, 'docked'],
+    ['SKIPPED_BY_POLICY', 'VERIFIED_OK', [], { 'web.codex.contributedCount': 2 }, 'docked'],
+    ['SKIPPED_BY_POLICY', 'SKIPPED_BY_POLICY', [], {}, 'skipped'],
+    ['EXECUTION_FAILED', 'VERIFIED_OK', [brave], {}, 'detached_failed'],
+    ['VERIFIED_OK', 'SKIPPED_BY_POLICY', [{ ...brave, outcome: 'CACHE_HIT', cacheHit: true }], {}, 'docked'],
+    ['SKIPPED_BY_POLICY', 'PROVIDER_BUSY', [], {}, 'active'],
+  ];
+  for (const [legacy, codex, searches, extra, expected] of cases) {
+    const trace = { facts: { 'chat.subsystem.legacyWebState': legacy, 'chat.subsystem.codexWebState': codex, ...extra }, searches };
+    const live = buildMechanismProjection(null, {}, { webRequested: true, executionTrace: trace });
+    const restored = buildMechanismProjection(null, {}, { webRequested: true, executionTrace: trace }, { rebind: true });
+    assert.equal(live.blockAssembly.byId.web.state, expected, `${legacy}/${codex}`);
+    assert.equal(restored.blockAssembly.byId.web.state, expected);
+  }
+  const disabled = buildMechanismProjection(null, {}, { webRequested: false, executionTrace: { searches: [brave] } });
+  assert.equal(disabled.blockAssembly.byId.web.state, 'skipped');
+  const skippedRows = ['brave', 'naver'].map(provider => ({ provider, outcome: 'SKIPPED' }));
+  const older = buildMechanismProjection(null, {}, { webRequested: true, executionTrace: { searches: skippedRows } });
+  assert.equal(older.blockAssembly.byId.web.state, 'skipped');
+  const started = buildMechanismProjection(null, {}, { webRequested: true, executionTrace: {
+    searches: skippedRows, facts: { 'web.codex.invoked': true },
+  } });
+  assert.equal(started.blockAssembly.byId.web.state, 'active');
+});
+
+test('subsystem status allowlist preserves budget and provider state across rebind', () => {
+  const { buildMechanismProjection } = require(PROJECTION_PATH);
+  const fields = { executionTrace: { facts: {
+    'chat.subsystem.legacyWebState': 'BUDGET_EXHAUSTED',
+    'chat.subsystem.codexWebState': 'PROVIDER_BUSY',
+    'chat.subsystem.vectorRagState': 'some arbitrary diagnostic',
+  } } };
+  const live = buildMechanismProjection(null, {}, fields);
+  assert.equal(live.subsystems.states.legacyWebState, 'BUDGET_EXHAUSTED');
+  assert.equal(live.subsystems.states.codexWebState, 'PROVIDER_BUSY');
+  assert.equal(live.subsystems.states.vectorRagState, undefined);
+  assert.deepEqual(buildMechanismProjection(null, {}, fields, { rebind: true }).subsystems, live.subsystems);
+});
+
+test('vector receipts separate incomplete observations from conflicting executions', () => {
+  const { buildMechanismProjection } = require(PROJECTION_PATH);
+  const good = { executionId: '11111111-1111-1111-1111-111111111111', bindingVerified: true,
+    outcome: 'OK', storeAttempts: 1, storeResponses: 1, rawMatchCount: 3, keptCount: 2 };
+  const project = (...vectorRetrievals) => buildMechanismProjection(null, {}, { vectorRetrievals }).lanes.vector;
+  assert.equal(project().outcome, 'NOT_OBSERVED');
+  for (const [partial, issue] of [[{ executionId: null }, 'MISSING_EXECUTION_ID'],
+    [{ bindingVerified: false }, 'UNVERIFIED_BINDING'], [{ storeResponses: null }, 'MISSING_COUNTS'],
+    [{ keptCount: 4 }, 'INVALID_RECEIPT']]) {
+    const vector = project({ ...good, ...partial });
+    assert.equal(vector.outcome, 'UNKNOWN');
+    assert.equal(vector.hasConflict, false);
+    assert.deepEqual(vector.receiptIssues, [issue]);
+  }
+  const conflict = project(good, { ...good, keptCount: 1 }, good);
+  assert.equal(conflict.hasConflict, true);
+  assert.equal(conflict.keptCount, null);
+  const distinct = project(good, { ...good, executionId: '22222222-2222-2222-2222-222222222222' });
+  assert.equal(distinct.hasConflict, false);
+  assert.equal(distinct.evidenceLevel, 'receipt_observed');
+  assert.equal(distinct.keptCount, null);
+  const mixed = project(good, { ...good, bindingVerified: false });
+  assert.equal(mixed.hasConflict, false);
+  assert.equal(mixed.keptCount, 2);
+  for (const keptCount of [-1, 1.1, 1000001]) {
+    assert.deepEqual(project({ ...good, keptCount }).receiptIssues, ['INVALID_RECEIPT']);
+  }
+});

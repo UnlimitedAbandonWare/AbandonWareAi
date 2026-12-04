@@ -5,6 +5,8 @@
     "excluded": ["Antigravity"],
     "comment": "Antigravity IDE and CLI are started only by the user in the official app. Keep them out of services, launch commands, and readiness probes. This owner never accesses or reuses Antigravity OAuth state."
   },
+  "overlapPolicy": "Keep one owner task per scheduled helper. Avoid redundant boot, logon, and time triggers, and keep MultipleInstancesPolicy set to IgnoreNew to suppress overlapping runs. If Task Scheduler returns 0x800710E0, verify the owner and trigger configuration before retrying.",
+  "note": "The service workingDirectory is the drop-in launcher's starting directory. For scheduled helpers, helper.action.workingDirectory records the scheduled action's Start in directory. For a process-owned helper, helper.workingDirectory records the process start directory.",
   "services": [
     {
       "id": "sandboxdoctor",

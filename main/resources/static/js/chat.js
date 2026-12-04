@@ -5695,6 +5695,8 @@ function finalVerificationIncompleteWithZeroPublicCitations(facts) {
   const metaStatus = String(facts["factVerifier.meta.status"] || "").toUpperCase();
   return verificationStatus === "insufficient"
     || verificationStatus === "partial"
+    || verificationStatus === "rejected"
+    || releaseStatus === "REJECT"
     || releaseStatus === "UNVERIFIED"
     || releaseStatus === "HOLD"
     || releaseReason.startsWith("verification_insufficient")
