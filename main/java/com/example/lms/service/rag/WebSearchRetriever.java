@@ -862,6 +862,31 @@ public class WebSearchRetriever implements ContentRetriever {
                 && !urls.find() && !REQUEST_DOCUMENT_NEGATED.matcher(query).find();
     }
 
+    public Content fetchUserSelectedDocument(java.net.URI source, long remainingMs, Map<String, Object> metadata) {
+        if (pageScraper == null || privacySearchBlocked() || hasPinnedDocumentFetchScope(metadata)) return null;
+        var guard = GuardContextHolder.get();
+        if (comparisonSourceProfiles != null
+                && (!documentMatchesProfile(source.toString(), guard == null ? null : guard.getDomainProfile())
+                    || !documentMatchesProfile(source.toString(), metadata == null ? null : metadata.get("domainProfile")))) {
+            TraceStore.put("web.origin.fetchOutcome", "POLICY_BLOCKED");
+            return null;
+        }
+        if (remainingMs < 500L) {
+            TraceStore.put("web.origin.fetchOutcome", "BUDGET_EXHAUSTED");
+            return null;
+        }
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        if (Thread.currentThread().isInterrupted()
+                || TraceStore.putIfAbsent("web.origin.started", true) != null) return null;
+        var page = pageScraper.fetchRequestedPage(source, (int) Math.min(remainingMs, 2_500L));
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        TraceStore.put("web.origin.fetchAttempts", page.attempts());
+        TraceStore.put("web.origin.fetchOutcome", page.outcome());
+        if (page.passage() == null) return null;
+        TraceStore.putInternal("web.origin.boundLocator", com.example.lms.util.HashUtil.sha256(page.locator()));
+        return toWebContent(page.passage(), page.locator(), "requested_document", page.title());
+    }
+
     public Content fetchRequestedOfficialDocument(String query, long remainingWebMs, Map<String, Object> metadata) {
         if (!Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive")) || privacySearchBlocked()
                 || pageScraper == null || comparisonSourceProfiles == null || query == null

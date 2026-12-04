@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AbandonWareAi · 개발 확인</title>
+    <style>
+        :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+        body { max-width: 68rem; padding: 2rem 1.25rem; margin: auto; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { text-align: left; padding: .7rem; border-bottom: 1px solid GrayText; }
+        code, td { overflow-wrap: anywhere; }
+        button { font: inherit; padding: .5rem .8rem; }
+    </style>
+</head>
+<body>
+<nav><a href="/chat">AbandonWareAi 채팅</a></nav>
+<main>
+    <h1>개발 확인</h1>
+    <p>실행 빌드 <strong id="build">미관측</strong></p>
+    <p>Git 커밋 <code id="commit">미관측</code></p>
+    <div style="overflow-x:auto">
+        <table>
+            <caption>서버별 마지막 관측</caption>
+            <thead><tr><th>환경</th><th>접속 주소</th><th>상태</th><th>PID</th><th>실행 빌드</th></tr></thead>
+            <tbody id="servers"></tbody>
+        </table>
+    </div>
+    <h2>갱신</h2>
+    <dl>
+        <dt>최근 결과</dt><dd id="result" role="status">미관측</dd>
+        <dt>최근 적용 시각</dt><dd id="applied">미관측</dd>
+        <dt>다음 갱신 시각</dt><dd id="next">미관측</dd>
+        <dt>남은 시간</dt><dd id="countdown">미관측</dd>
+        <dt>직전 빌드</dt><dd id="previous">미관측</dd>
+        <dt>DEV 검증 기록</dt><dd id="dev-cycle">미관측</dd>
+    </dl>
+    <form method="post" action="/preview/refresh">
+        <!-- CSRF_INPUT -->
+        <button id="refresh" type="submit">갱신 요청</button>
+        <span role="status" id="refresh-queued" hidden>갱신 요청 대기 중</span>
+    </form>
+    <h2>오류 제보</h2>
+    <p>영상에 이 페이지의 실행 빌드와 채팅 답변의 실행 트레이스 ID를 함께 남겨 주세요.</p>
+</main>
+<script>
+    const byId = id => document.getElementById(id);
+    const put = (id, value) => { byId(id).textContent = value ?? '미관측'; };
+    let ticker;
+    async function loadStatus() {
+        const began = performance.now();
+        const response = await fetch('/preview/status', { cache: 'no-store' });
+        if (!response.ok) throw new Error('status-unavailable');
+        const status = await response.json();
+        const { deployment } = status;
+        put('build', status.runningBuild);
+        put('commit', status.runningCommit);
+        put('result', deployment.result);
+        put('applied', deployment.appliedAt);
+        put('next', deployment.nextAt);
+        put('previous', deployment.previousBuild);
+        put('dev-cycle', deployment.devCycle);
+        byId('refresh').disabled = status.refreshQueued;
+        byId('refresh-queued').hidden = !status.refreshQueued;
+        const rows = (deployment.servers || []).map(server => {
+            const row = document.createElement('tr');
+            for (const value of [server.role, server.url, server.health, server.pid, server.buildId]) {
+                row.insertCell().textContent = value ?? '미관측';
+            }
+            return row;
+        });
+        byId('servers').replaceChildren(...rows);
+        const due = Date.parse(deployment.nextAt);
+        if (!Number.isFinite(due)) return;
+        const observed = performance.now();
+        const render = () => {
+            const elapsed = performance.now() - observed + (observed - began) / 2;
+            const seconds = Math.max(0, Math.ceil((due - status.now - elapsed) / 1000));
+            put('countdown', `${Math.floor(seconds / 3600)}시간 ${Math.floor(seconds % 3600 / 60)}분 ${seconds % 60}초`);
+        };
+        clearInterval(ticker);
+        render();
+        ticker = setInterval(render, 1000);
+    }
+    const refreshStatus = () => loadStatus().catch(() => put('result', '상태를 불러오지 못했습니다.'));
+    refreshStatus();
+    setInterval(refreshStatus, 30000);
+</script>
+</body>
+</html>

@@ -433,8 +433,10 @@ class ChatWorkflowDynamicRagRoutingTest {
             verify(nova, never()).run(any());
 
             for (String unsupported : List.of("The sensor reports 24 degrees. [W1]",
+                    "The sensor reports 22 degrees. [W1]",
                     "The sensor reports 22 degrees. [W1](https://example.org/other)",
-                    "The sensor reports 22 degrees.")) {
+                    "The sensor reports 22 degrees.",
+                    "가".repeat(4000) + " [W1](https://example.org/spec)")) {
                 verifyDraft(registry, DynamicRagRoute.HYBRID_AGENTIC_RAG, SearchMode.AUTO, null, unsupported);
                 assertEquals("PARTIAL", TraceStore.get("chat.agentOrch.verifyVerdict"), unsupported);
             }
@@ -498,6 +500,20 @@ class ChatWorkflowDynamicRagRoutingTest {
                 verify(nova).runInternal(any());
                 verify(nova, never()).run(any());
             }
+            var wrappedNova = mock(ProductAgent.class);
+            when(wrappedNova.id()).thenReturn("nova-core");
+            when(wrappedNova.available()).thenReturn(true);
+            when(wrappedNova.runInternal(any())).thenThrow(new RuntimeException("wrapper",
+                    org.springframework.web.client.HttpClientErrorException.create(
+                            org.springframework.http.HttpStatus.FORBIDDEN, "Forbidden",
+                            org.springframework.http.HttpHeaders.EMPTY, new byte[0], null)));
+            verifyDraft(internalRegistry(wrappedNova, "bean"), DynamicRagRoute.HYBRID_AGENTIC_RAG,
+                    SearchMode.AUTO, null, "Draft");
+            assertEquals(1, TraceStore.get("rag.dynamic.agentCalls"));
+            assertEquals("http_403", TraceStore.get("chat.agentOrch.roleSwapReason"));
+            assertEquals(true, TraceStore.get("chat.agentOrch.cooldownNonRetryable"));
+            verify(wrappedNova).runInternal(any());
+            verify(wrappedNova, never()).run(any());
         } finally {
             TraceStore.clear();
         }
@@ -517,6 +533,9 @@ class ChatWorkflowDynamicRagRoutingTest {
             assertEquals("VERIFIED_OK",
                     ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
             TraceStore.put("chat.agentOrch.verifyVerdict", "PARTIAL");
+            assertEquals("EXECUTED_NO_EVIDENCE",
+                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            TraceStore.put("tool.invoke.receipts", List.of(Map.of()));
             assertEquals("EXECUTED_NO_EVIDENCE",
                     ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
         } finally {

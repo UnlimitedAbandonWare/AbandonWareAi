@@ -1,22 +1,20 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Install / confirm / uninstall the 'AWX-Chat-Source-Refresh' scheduled task.
+  Install, confirm, or uninstall the DEV or private PREVIEW refresh task.
 
 .DESCRIPTION
   Registers a per-user (Interactive logon, RunLevel Limited) Task Scheduler
-  entry that ticks the chat auto-refresh worker once per minute:
+  entry that ticks the selected refresh worker once per minute:
 
       pythonw.exe -B <root>\scripts\vibe_chat_autorefresh.py tick
 
-  Install order is always baseline first, registration second:
+  DEV initializes its independent baseline before task registration:
 
-      python.exe -B <root>\scripts\vibe_chat_autorefresh.py initialize --target <dev|main>
+      python.exe -B <root>\scripts\vibe_chat_autorefresh.py initialize-dev
 
-  initialize is idempotent: an existing baseline for the same target reports
-  ALREADY_INITIALIZED and is never reset. -Target selects which managed
-  runtime the worker refreshes; the choice is persisted in the worker state
-  file (var\chat-vibe-refresh\automatic\state.json), not in the task action.
+  PREVIEW uses AWX-Preview-Refresh and preview_runtime.py. Its worker manages
+  the configured KST windows and checks for an owner refresh request.
 
   If a task named AWX-Chat-Source-Refresh already exists with the expected
   action and principal it is confirmed in place - no re-register, baseline
@@ -31,14 +29,14 @@
 param(
     [switch]$Uninstall,
     [switch]$WhatIf,
-    [ValidateSet('dev', 'main')]
+    [ValidateSet('dev', 'preview')]
     [string]$Target = 'dev',
     [string]$Root = ''
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$TaskName = 'AWX-Chat-Source-Refresh'
+$TaskName = if ($Target -eq 'preview') { 'AWX-Preview-Refresh' } else { 'AWX-Chat-Source-Refresh' }
 $TaskDir = '\'
 
 if ([string]::IsNullOrWhiteSpace($Root)) {
@@ -47,7 +45,9 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
     $Root = Split-Path -Parent $scriptDir
 }
 $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-$worker = Join-Path $rootPath 'scripts\vibe_chat_autorefresh.py'
+$workerName = if ($Target -eq 'preview') { 'preview_runtime.py' } else { 'vibe_chat_autorefresh.py' }
+$worker = Join-Path $rootPath ('scripts\' + $workerName)
+$initAction = if ($Target -eq 'preview') { 'status' } else { 'initialize-dev' }
 if (-not (Test-Path -LiteralPath $worker)) { Write-Error "worker not found: $worker"; exit 2 }
 
 function Resolve-OnPathOrSibling([string]$Name, [string]$SiblingOf) {
@@ -119,7 +119,7 @@ if ($WhatIf) {
     Write-Output 'Settings : MultipleInstances=IgnoreNew, ExecutionTimeLimit=PT45M'
     Write-Output "Action   : `"$pythonw`" $actionArg"
     Write-Output "WorkDir  : $rootPath"
-    Write-Output "Baseline : `"$python`" -B `"$worker`" initialize --target $Target"
+    Write-Output "Baseline : `"$python`" -B `"$worker`" $initAction"
     if ($existing) {
         if (Test-ExpectedTask $existing) { Write-Output 'Existing : matching task present -> would CONFIRM only' }
         else { Write-Output 'Existing : foreign identity -> would REFUSE to overwrite (exit 3)' }
@@ -137,7 +137,7 @@ if ($existing -and -not (Test-ExpectedTask $existing)) {
 # Baseline first: idempotent, keeps an existing same-target baseline untouched.
 Push-Location -LiteralPath $rootPath
 try {
-    $initOut = & $python -B $worker initialize --target $Target 2>&1
+    $initOut = & $python -B $worker $initAction 2>&1
     $initExit = $LASTEXITCODE
 } finally {
     Pop-Location
@@ -157,7 +157,7 @@ $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontS
 $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskPath $TaskDir -TaskName $TaskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $principal `
-    -Description 'demo-1 chat auto-refresh worker (scripts\vibe_chat_autorefresh.py tick, 1-minute)' | Out-Null
+    -Description ('demo-1 ' + $Target + ' refresh worker (1-minute tick)') | Out-Null
 
 $check = Get-ScheduledTask -TaskPath $TaskDir -TaskName $TaskName -ErrorAction Stop
 if (-not (Test-ExpectedTask $check)) { Write-Error 'registered task failed identity readback'; exit 1 }

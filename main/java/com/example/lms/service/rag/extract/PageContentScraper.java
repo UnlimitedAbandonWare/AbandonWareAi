@@ -25,6 +25,15 @@ import java.util.concurrent.TimeUnit;
 
 @Component
 public class PageContentScraper {
+    private final RequestedSourcePageReader requestedSourceReader = new RequestedSourcePageReader();
+
+    public record RequestedPage(String outcome, String locator, String title, String passage, int attempts) {}
+
+    public RequestedPage fetchRequestedPage(URI locator, int timeoutMs) {
+        var result = requestedSourceReader.read(locator, timeoutMs);
+        return new RequestedPage(result.outcome().name(), result.locator() == null ? null : result.locator().toString(),
+                result.title(), result.passage(), result.attempts());
+    }
     private static final Logger log = LoggerFactory.getLogger(PageContentScraper.class);
     private static final int MAX_REDIRECTS = 5;
     private static final java.util.regex.Pattern GENSHIN_NEWS = java.util.regex.Pattern.compile(
@@ -379,7 +388,7 @@ public class PageContentScraper {
                 && java.util.Objects.equals(admitted.getRawQuery(), target.getRawQuery());
     }
 
-    private static String extractBodyText(Document doc) {
+    static String extractBodyText(Document doc) {
         if (doc.body() == null) {
             return doc.text();
         }

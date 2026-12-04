@@ -368,7 +368,7 @@ def route_task(
         if pid in excluded:
             skipped[pid] = "excluded_prior_failure"
             continue
-        if is_protected_edit and pid == "devin":
+        if is_protected_edit and pid != "sol":
             skipped[pid] = "protected_edit_scope_sol_only"
             continue
         if allowed_set is not None and pid not in allowed_set:

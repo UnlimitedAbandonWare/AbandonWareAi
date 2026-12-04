@@ -611,18 +611,26 @@ class AutoRefreshTest(unittest.TestCase):
         self.completion()
         self.assertEqual(self.tick()['status'], 'PASS')
 
-    def test_main_only_tick_invocation_keeps_single_target_receipt_shape(self):
+    def test_scheduled_tick_refuses_main_only_baseline(self):
         stdout = io.StringIO()
         with patch.object(auto, 'STATE', self.state), \
              patch.object(auto.refresh, 'ROOT', self.root), \
              patch.object(sys, 'argv', ['vibe_chat_autorefresh.py', 'tick']), \
              contextlib.redirect_stdout(stdout):
-            self.assertEqual(auto.main(), 0)
-        combined = json.loads(stdout.getvalue())
-        self.assertEqual((combined['status'], combined['target']), ('NO_CHANGE', 'main'))
-        self.assertNotIn('results', combined)
-        self.assertTrue(self.state.with_name('last-tick.json').is_file())
+            self.assertEqual(auto.main(), 1)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual((result['status'], result['target']), ('DEV_BASELINE_UNAVAILABLE', 'dev'))
+        self.assertFalse(self.state.with_name('last-tick.json').exists())
         self.assertFalse(self.state.with_name('last-tick-dev.json').exists())
+        self.build.assert_not_called()
+
+    def test_scheduled_tick_uses_only_dev_when_both_baselines_exist(self):
+        dev_state = auto.dev_state_path(self.state)
+        auto.initialize(self.root, dev_state, 'dev', self.epoch)
+        result = auto.scheduled_dev_tick(self.root, self.state, self.epoch)
+        self.assertEqual((result['status'], result['target']), ('NO_CHANGE', 'dev'))
+        self.assertTrue(self.state.with_name('last-tick-dev.json').is_file())
+        self.assertFalse(self.state.with_name('last-tick.json').exists())
         self.build.assert_not_called()
 
     def test_initialize_dev_action_preserves_main_baseline_and_is_idempotent(self):

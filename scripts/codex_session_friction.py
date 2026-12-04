@@ -95,6 +95,8 @@ FILENAME_DATE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T")
 SCRIPT_NAME_RE = re.compile(
     r"(scripts[\\/][\w.\-]+\.(?:py|ps1|cmd|bat)|__patch_drop__[\\/][\w.\-]+\.(?:py|ps1)"
     r"|run[\\/]g2-runtime[\\/]manage\.py|[\w.\-]+\.(?:bat|cmd))\b", re.IGNORECASE)
+SCRIPT_PATH_RE = re.compile(r"(?:[A-Za-z]:)?[\\/]*(?:[\w .()&-]+[\\/])*[\w .()&-]+\.(?:py|ps1|cmd|bat)",
+                            re.IGNORECASE)
 INTERACTIVE_CMD_RE = re.compile(
     r"read-host|press any key|계속하려면|아무 키|\bchoice\b|set /p|cmd\s*/c\s*pause"
     r"|(?:^|[;&|])\s*pause\b|pause\.exe", re.IGNORECASE)
@@ -577,25 +579,15 @@ def _command_kind(head_raw):
     return None
 
 
-def _head_script_names(head_raw):
-    """명령 헤드 토큰 자체가 스크립트 경로일 때만 호출로 인정한다.
-
-    'rg x scripts\\a.py'처럼 공백을 포함한 인용 복합 문자열은 매치 앞부분이
-    경로 접두어로만 구성되지 않아 mention으로 걸러진다."""
-    text = _unquote_arg(head_raw)
-    names = []
-    for m in SCRIPT_NAME_RE.finditer(text):
-        if re.fullmatch(r"[&\\/.:\w-]*", text[: m.start()]) is None:
-            continue
-        if _valid_script_match(text, m):
-            names.append(_norm_script_name(m))
-    return names
-
-
-def _names_in_word(word):
-    text = _unquote_arg(word)
-    return [_norm_script_name(m) for m in SCRIPT_NAME_RE.finditer(text)
-            if _valid_script_match(text, m)]
+def _script_refs_in_word(word):
+    """Keep the literal invocation path alongside its legacy aggregation label."""
+    path = _unquote_arg(word)
+    if not SCRIPT_PATH_RE.fullmatch(path):
+        return []
+    for match in SCRIPT_NAME_RE.finditer(path):
+        if match.end() == len(path) and _valid_script_match(path, match):
+            return [(_norm_script_name(match), path)]
+    return [(None, path)]
 
 
 # 인터프리터 플래그 표: 값이 따로 오는 스위치(다음 단어를 건너뛴다).
@@ -610,7 +602,7 @@ _INTERP_VALUE_FLAGS = {
 }
 
 
-def _names_in_text(text, depth=0):
+def _script_refs_in_text(text, depth=0):
     """명령 문자열 전체에서 호출된 스크립트명을 뽑는다(세퍼레이터·재귀 인식)."""
     if depth > 3 or not text:
         return []
@@ -619,30 +611,30 @@ def _names_in_text(text, depth=0):
         # ')' '}' 조각은 부모 인자 연속/키워드이므로 새 호출이 아니다.
         if sep in (")", "}"):
             continue
-        names += _simple_command_names(piece, depth)
+        names += _simple_command_refs(piece, depth)
     return names
 
 
-def _simple_command_names(piece, depth):
+def _simple_command_refs(piece, depth):
     """단순 명령 하나(세퍼레이터 없음)에서 호출 스크립트명을 뽑는다."""
     words = _shell_words(piece)
     while words and _unquote_arg(words[0]).lower() in ("&", ".", "&&", "||"):
         words.pop(0)
     if not words:
         return []
-    names = _head_script_names(words[0])
+    names = _script_refs_in_word(words[0])
     kind = _command_kind(words[0])
     if kind is None:
         low = _unquote_arg(words[0]).lower()
         if low in ("iex", "invoke-expression"):
-            return names + _names_in_text(
+            return names + _script_refs_in_text(
                 " ".join(_unquote_arg(w) for w in words[1:]), depth + 1)
         if low in ("call", "start"):
             for w in words[1:]:
                 wl = _unquote_arg(w).lower()
                 if wl.startswith("-") or wl.startswith("/"):
                     continue
-                return names + _names_in_word(w)
+                return names + _script_refs_in_word(w)
         return names
     value_flags = _INTERP_VALUE_FLAGS[kind]
     i = 1
@@ -650,31 +642,31 @@ def _simple_command_names(piece, depth):
         wl = _unquote_arg(words[i]).lower()
         if wl == "--":
             if i + 1 < len(words):
-                names += _names_in_word(words[i + 1])
+                names += _script_refs_in_word(words[i + 1])
             return names
         if kind == "python" and wl in ("-c", "-m"):
             return names
         if kind == "powershell":
             if wl in ("-command", "-c"):
-                return names + _names_in_text(
+                return names + _script_refs_in_text(
                     " ".join(_unquote_arg(w) for w in words[i + 1:]), depth + 1)
             if wl in ("-encodedcommand", "-ec"):
                 return names
             if wl == "-file":
                 if i + 1 < len(words):
-                    names += _names_in_word(words[i + 1])
+                    names += _script_refs_in_word(words[i + 1])
                 return names
         if kind == "cmd" and wl in ("/c", "/k"):
-            return names + _names_in_text(
+            return names + _script_refs_in_text(
                 " ".join(_unquote_arg(w) for w in words[i + 1:]), depth + 1)
         if kind == "sh" and wl in ("-c", "-lc", "-ic"):
-            return names + _names_in_text(
+            return names + _script_refs_in_text(
                 " ".join(_unquote_arg(w) for w in words[i + 1:]), depth + 1)
         if wl.startswith("-") or (kind == "cmd" and len(wl) > 1 and wl.startswith("/")):
             i += 2 if wl in value_flags else 1
             continue
         # 첫 번째 위치 인자 = 실행 스크립트; 이후 인자는 그 스크립트의 argv(mention).
-        names += _names_in_word(words[i])
+        names += _script_refs_in_word(words[i])
         return names
     return names
 
@@ -685,25 +677,20 @@ def script_names(command_text):
     인터프리터 인자(python -B, pwsh -File)·호출 연산자(.\\, &, .) 위치의
     스크립트만 호출로 인정하고, rg/Get-Content/git diff 등의 인자로 언급된
     경로는 제외한다. 복합 명령(; && || | () {})은 세그먼트별로 해석한다."""
-    names = []
-    seen = set()
-    for name in _names_in_text(command_text):
-        if name in seen:
-            continue
-        seen.add(name)
-        names.append(name)
-    return names
+    return list(dict.fromkeys(name for name, _ in _script_refs_in_text(command_text) if name))
 
 
 def _command_names_text(cmd_list):
     """스크립트 호출 추출용 명령 표면: 셸 -Command/-c//c 페이로드 또는 argv join."""
-    if not cmd_list:
-        return ""
+    if len(cmd_list) <= 1:
+        return str(cmd_list[0]) if cmd_list else ""
     first = ntpath.basename(str(cmd_list[0])).lower().removesuffix(".exe")
     if first in ("powershell", "pwsh", "cmd") and len(cmd_list) > 1 \
             and str(cmd_list[-2]).lower() in ("-command", "-c", "/c"):
         return str(cmd_list[-1])
-    return " ".join(str(arg) for arg in cmd_list)
+    words = map(str, cmd_list)
+    return " ".join(f'"{word}"' if re.search(r"\s", word) and word == _unquote_arg(word)
+                    and '"' not in word else word for word in words)
 
 
 def _failure_blame_names(text):
@@ -736,7 +723,7 @@ def _failure_blame_names(text):
         for piece, sep in seg:
             if sep in (")", "}"):
                 continue
-            names += _simple_command_names(piece, 0)
+            names.extend(name for name, _ in _simple_command_refs(piece, 0) if name)
         seg_names.append(names)
     n = len(segs)
     if n == 0:
@@ -975,7 +962,13 @@ def record_command_exec(payload, item, out, session):
         cmd_list = [cmd_list] if isinstance(cmd_list, str) else []
     cmd_text = str(cmd_list[-1]) if cmd_list else ""
     names_text = _command_names_text(cmd_list)
-    names = script_names(names_text)
+    refs = _script_refs_in_text(names_text)
+    names = list(dict.fromkeys(name for name, _ in refs if name))
+    if refs and summary is None:
+        cwd = item.get("cwd") or payload.get("cwd") or session.get("_cwd")
+        cwd = cwd if isinstance(cwd, str) else None
+        st.setdefault("_script_refs", Counter()).update(
+            (name, path, cwd) for name, path in set(refs))
     failed = item.get("status") == "failed"
     dur = item.get("duration") or {}
     try:
@@ -1118,24 +1111,60 @@ def repo_script_index(repo_root):
     return index
 
 
-def missing_script_report(out, repo_root):
-    """호출됐는데 디스크에 없는 scripts\\/*, __patch_drop__\\/*, *.bat 목록+추천."""
-    root = Path(repo_root)
-    index = repo_script_index(repo_root)
-    missing = {}
-    for name, row in out["script_calls"]["by_script"].items():
-        rel = name.replace("\\", "/")
-        if rel.startswith(("scripts/", "__patch_drop__/")):
-            exists = (root / rel).is_file()
-        elif rel.lower().endswith((".bat", ".cmd")):
-            exists = (root / rel).is_file() or (root / rel.split("/")[-1]).is_file()
+def _script_path_scope(root, path, cwd):
+    """Resolve a literal script path against recorded CWD and the current checkout."""
+    if "/" not in path and "\\" not in path and not ntpath.splitdrive(path)[0]:
+        return "pathLookup", None
+    # A Windows checkout path from an imported log cannot address a POSIX repo.
+    if os.name != "nt" and (ntpath.splitdrive(path)[0]
+                            or (cwd and ntpath.splitdrive(cwd)[0])):
+        return "external", None
+    target = Path(path.replace("\\", "/"))
+    if not target.is_absolute():
+        workdir = Path(cwd.replace("\\", "/")) if cwd else None
+        if workdir is not None and workdir.is_absolute():
+            target = workdir / target
+        elif not cwd and not target.anchor and target.parts[0].lower() in ("scripts", "__patch_drop__"):
+            # Older rollouts omit CWD for canonical repo-relative invocations.
+            target = root / target
         else:
-            continue
-        if not exists:
+            return "unresolved", None
+    if not target.is_absolute():
+        return "unresolved", None
+    try:
+        # Avoid filesystem probes outside the checkout, including foreign paths.
+        rel = Path(os.path.abspath(target)).relative_to(root)
+        target.resolve().relative_to(root)
+        return ("repoPresent" if target.is_file() else "repoMissing"), rel.as_posix()
+    except ValueError:
+        return "external", None
+    except (OSError, RuntimeError):
+        return "unresolved", None
+
+
+def missing_script_report(out, repo_root):
+    """Report missing checkout paths and aggregate invocation scopes without external paths."""
+    root = Path(repo_root).resolve()
+    scripts = out["script_calls"]
+    scopes = dict.fromkeys(("repoMissing", "repoPresent", "external", "pathLookup", "unresolved"), 0)
+    missing = Counter()
+    by_label = defaultdict(set)
+    for (name, path, cwd), calls in scripts.get("_script_refs", {}).items():
+        scope, rel = _script_path_scope(root, path, cwd)
+        scopes[scope] += calls
+        if name:
+            by_label[name].add(scope)
+        if scope == "repoMissing":
+            missing[rel] += calls
+    for name, row in scripts["by_script"].items():
+        if by_label[name] == {"repoMissing"}:
             row["missing_on_disk"] = True
-            missing[rel] = {"calls": row["calls"],
-                            "suggested": index.get(rel.split("/")[-1].lower(), [])[:3]}
-    return missing
+        else:
+            row.pop("missing_on_disk", None)
+    scripts["pathScopes"] = scopes
+    index = repo_script_index(root) if missing else {}
+    return {rel: {"calls": calls, "suggested": index.get(Path(rel).name.lower(), [])[:3]}
+            for rel, calls in sorted(missing.items())}
 
 
 def masked_hold_sample(line_bytes):
@@ -1338,6 +1367,8 @@ def classify_record(rec, out, session):
     payload = rec.get("payload")
     if not isinstance(payload, dict):
         payload = {}
+    if rtype in ("session_meta", "turn_context") and isinstance(payload.get("cwd"), str):
+        session["_cwd"] = payload["cwd"]
     ts = _parse_ts(rec.get("timestamp"))
     if ts is not None:
         first = session.get("_first_ts")
@@ -1449,12 +1480,16 @@ def scan_file(path, out, samples_max):
     except OSError as exc:
         out["errors"].append("%s: %s" % (path.name, exc))
         return session
+    projection = _desktop_projection_counts() if "desktopProjection" in out else None
+    out["opened_files"] = out.get("opened_files", 0) + 1
     with stream:
         for line in stream:
             if not line.strip():
                 continue
             out["bytes_scanned"] += len(line)
             rec = decode_record(line, out)
+            if projection is not None:
+                _observe_desktop_projection(rec, projection)
             classify_record(rec, out, session)
             payload = rec.get("payload")
             if not (rec.get("type") == "response_item" and isinstance(payload, dict)
@@ -1489,6 +1524,8 @@ def scan_file(path, out, samples_max):
             for m in TRUNC_LEN_RE.finditer(line):
                 out["truncated_length"]["count"] += 1
                 out["truncated_length"]["bytes_sum"] += int(m.group(1))
+    if projection is not None:
+        merge_counts(out["desktopProjection"], projection)
     _close_repeat_run(session, out)
     return session
 
@@ -1549,26 +1586,52 @@ def spring_dev_cycle_kpis(rows, state):
             "totals": totals, "byStage": by_stage}
 
 
-def _desktop_projection_counts():
+def _projection_record_counts():
     return {"files": 0, "compactionRecords": 0,
             "commandRecords": {"recorded": 0, "completed": 0, "failed": 0},
             "mcpToolRecords": {"recorded": 0, "completed": 0, "failed": 0}}
 
 
+DESKTOP_COMPLETED_TYPES = {
+    "CommandExecution": "commandExecution", "McpToolCall": "mcpToolCall",
+    "ContextCompaction": "contextCompaction", "AgentMessage": "agentMessage",
+    "UserMessage": "userMessage", "FileChange": "fileChange",
+}
+
+
+def _desktop_projection_counts():
+    return {**_projection_record_counts(), "sources": {
+        source: _projection_record_counts() for source in ("topLevel", "event_msg.item_completed")}}
+
+
 def _observe_desktop_projection(record, counts):
+    """Count observed projection records in either envelope, without copying payloads."""
     kind = record.get("type")
-    if kind in ("commandExecution", "mcpToolCall"):
-        counts["files"] = 1
-        tools = counts["commandRecords" if kind == "commandExecution" else "mcpToolRecords"]
-        tools["recorded"] += 1
-        status = record.get("status")
-        if status in ("completed", "failed"):
-            tools[status] += 1
-    elif kind == "contextCompaction":
-        counts["files"] = 1
-        counts["compactionRecords"] += 1
-    elif kind in ("agentMessage", "userMessage", "fileChange"):
-        counts["files"] = 1
+    source = "topLevel"
+    if kind == "event_msg":
+        payload = record.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "item_completed":
+            return
+        record = payload.get("item")
+        if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+            return
+        kind = DESKTOP_COMPLETED_TYPES.get(record["type"])
+        source = "event_msg.item_completed"
+    if kind not in DESKTOP_COMPLETED_TYPES.values():
+        return
+    status = record.get("status")
+    result = record.get("result")
+    if kind == "mcpToolCall" and isinstance(result, dict) and result.get("isError") is True:
+        status = "failed"
+    for group in (counts, counts["sources"][source]):
+        group["files"] = 1
+        if kind == "contextCompaction":
+            group["compactionRecords"] += 1
+        elif kind in ("commandExecution", "mcpToolCall"):
+            tools = group["commandRecords" if kind == "commandExecution" else "mcpToolRecords"]
+            tools["recorded"] += 1
+            if status in ("completed", "failed"):
+                tools[status] += 1
 
 
 def _observe_bounded_records(data, out, mcp_families):
@@ -1738,10 +1801,12 @@ def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out, cach
     return {
         "schemaVersion": "awx.codex-tool-summary.v1", "generatedAtUtc": out["generatedAtUtc"],
         "window": {"since": start.isoformat(), "through": end.isoformat(),
+                   "dateSource": "rollout-filename-date", "selection": "newest-mtime",
                    "maxFiles": max_files, "tailBytesPerFile": tail_bytes,
                    "eligibleFiles": eligible,
                    "selectedFiles": len(selected), "openedFiles": opened,
                    "bytesRead": collected.get("bytes", 0)},
+        "source": {"format": "codex-rollout-jsonl", "readMode": "bounded-tail"},
         "analysisExecution": cache.report(),
         "toolOutcomes": tool_outcomes(**collected["outcomes"]),
         "desktopProjection": collected["desktopProjection"],
@@ -1927,6 +1992,7 @@ def main(argv=None):
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "sessionsDir": str(root), "days": args.days,
         "files_scanned": 0, "files_matched": 0, "bytes_scanned": 0,
+        "desktopProjection": _desktop_projection_counts(),
         "compactions": 0, "wait_calls": 0, "js_calls": 0,
         "poll_calls": 0, "doc_read_calls": 0,
         "task_started": 0, "task_complete": 0,
@@ -1951,35 +2017,39 @@ def main(argv=None):
             error["path"] = str(root)
         print(json.dumps(error))
         return 2
+    today = date.today()
+    horizon = today + timedelta(days=1)
     if args.tool_summary:
         if not (1 <= args.max_files <= 100 and 1 <= args.tail_kib <= 4096
                 and args.max_files * (args.tail_kib * 1024 + 1) <= 64 * 1024 * 1024):
             ap.error("--tool-summary requires 1–100 files, 1–4096 KiB per file, and at most 64 MiB total")
         if (args.since is not None and since is None) or not 1 <= args.days <= 3650:
             ap.error("invalid date window for --tool-summary")
-        end = date.today() + timedelta(days=1)
-        start = since or date.today() - timedelta(days=args.days - 1)
-        write_report(bounded_tool_report(root, Path(args.repo_root), start, end,
+        start = since or today - timedelta(days=args.days - 1)
+        write_report(bounded_tool_report(root, Path(args.repo_root), start, horizon,
                                          args.max_files, args.tail_kib * 1024, out, cache_dir), args)
         return 0
     files = [p for p in root.rglob("*.jsonl") if p.is_file()]
     out["files_scanned"] = len(files)
-    horizon = date.today() + timedelta(days=1)
+    start = since or today - timedelta(days=args.days - 1)
     for path in files:
-        if since is not None:
-            d = file_date(path)
-            if d is None or not (since <= d <= horizon):
-                continue
-        elif not file_in_window(path, args.days):
+        day = file_date(path)
+        if day is None or not (start <= day <= horizon):
             continue
         out["files_matched"] += 1
         session = scan_file(path, out, args.samples)
         out["sessions"][path.name] = session
 
+    window = {"since": start.isoformat(), "through": horizon.isoformat(),
+              "dateSource": "rollout-filename-date", "selection": "all-matches",
+              "eligibleFiles": out["files_matched"], "selectedFiles": out["files_matched"],
+              "openedFiles": out.get("opened_files", 0), "bytesRead": out["bytes_scanned"]}
+    source = {"format": "codex-rollout-jsonl", "readMode": "full-file"}
     amp = sol_amplification(out, since)
     if args.sol_amplification:
         write_report({"schemaVersion": "awx.sol-amplification-report.v1",
                       "generatedAtUtc": out["generatedAtUtc"],
+                      "window": window, "source": source,
                       "sessionsDir": out["sessionsDir"], "days": out["days"],
                       "since": since.isoformat() if since else None,
                       "files_scanned": out["files_scanned"],
@@ -2016,6 +2086,7 @@ def main(argv=None):
             by_script[name]["missingOnDisk"] = True
     report = {
         "generatedAtUtc": out["generatedAtUtc"],
+        "window": window, "source": source, "desktopProjection": out["desktopProjection"],
         "sessionsDir": out["sessionsDir"], "days": out["days"],
         "files_scanned": out["files_scanned"],
         "files_matched": out["files_matched"],
@@ -2055,6 +2126,7 @@ def main(argv=None):
                        "encodingErrors": sc["encoding_errors"]},
             "byScript": by_script,
             "missingScripts": missing,
+            "pathScopes": sc["pathScopes"],
             "interactiveSamples": sc["interactive_samples"],
             "longRuns": sc["long_runs"]},
         "errors": out["errors"][:20],

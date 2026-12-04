@@ -428,13 +428,7 @@
       const priorScope = ownerScope?.dataset.rescueOwnerScopeId;
       if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
       try {
-        const settings = JSON.parse(win.sessionStorage.getItem('chat.controlSettings') || 'null');
-        draft = settings;
-        if (settings && settings.source !== 'factory' && settings.source !== 'catalog-default') {
-          for (const key of KEYS) {
-            if (controls[key] && key !== 'googleSearchRescueEnabled' && Object.hasOwn(settings, key)) edited.add(key);
-          }
-        }
+        draft = JSON.parse(win.sessionStorage.getItem('chat.controlSettings') || 'null');
       } catch { /* malformed stored controls grant no preference override */ }
       const fresh = freshSession();
       if (fresh) { gate('loading'); message('server-loading','서버 개인 설정 확인 중'); }
@@ -443,6 +437,16 @@
         const value = await readPreferences(win);
         if (ticket !== generation || sessionIdentity() !== session) return;
         baseline = value;
+        if (value.ownerScopeId) controls.model.dataset.awxControlSettingsOwnerScopeId = value.ownerScopeId;
+        else delete controls.model.dataset.awxControlSettingsOwnerScopeId;
+        const draftMatches = Boolean(value.ownerScopeId && draft?.ownerScopeId === value.ownerScopeId
+          && draft.sessionId === session);
+        if (draftMatches && draft.source === 'user' && !edited.size) {
+          for (const key of KEYS) {
+            if (controls[key] && key !== 'googleSearchRescueEnabled' && Object.hasOwn(draft, key)) edited.add(key);
+          }
+          doc.dispatchEvent(new win.CustomEvent('awx:control-settings-owner-verified', { detail:draft }));
+        }
         applyTrace(value.overrides.chatTraceEnabled);
         if (trace) trace.disabled = !value.ownerScopeId;
         // A new chat resets the toggle to defaultChecked (chat.js), so the
@@ -466,18 +470,21 @@
           rescue.dataset.rescueExplicit = 'true';
           edited.add('googleSearchRescueEnabled');
         }
-        doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified'));
+        doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified', {
+          detail:{ignoreControlDraft:Boolean(draft && !draftMatches && !edited.size)}
+        }));
         if (!fresh || !freshSession()) { gate(requestedState); return; }
         pending = Object.fromEntries(KEYS.filter(key => controls[key] && !edited.has(key) && Object.hasOwn(value.effective,key)).map(key => [key,value.effective[key]]));
         applyAvailable();
       } catch { if (ticket === generation && sessionIdentity() === session) {
         if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
+        delete controls.model.dataset.awxControlSettingsOwnerScopeId;
         if (rescue && !edited.has('googleSearchRescueEnabled')) delete rescue.dataset.rescueExplicit;
         baseline = null;
         if (trace) trace.disabled = true;
         gate(freshSession() ? 'error' : 'ready');
         if (save) save.disabled = true;
-        doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified'));
+        doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified', { detail:{ignoreControlDraft:true} }));
         message('server-unavailable','개인 설정을 확인하지 못했습니다 · 저장은 서버 재확인 후 가능합니다.');
       } }
     }

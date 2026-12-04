@@ -1,0 +1,100 @@
+package com.example.lms.service.rag.extract;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import org.junit.jupiter.api.Test;
+
+class RequestedSourcePageReaderTest {
+    @Test
+    void selectsTheExplicitGithubRepositoryInAKoreanFollowUp() {
+        String repository = "https://github.com/example/project";
+        String request = " 저장소 링크를 참고해서 공개 구조와 확인 가능한 한계를 구분해 설명해 줘.";
+        assertEquals(URI.create(repository), RequestedSourceUrl.fromQuery("그리고 " + repository + request));
+        assertEquals(URI.create(repository), RequestedSourceUrl.fromQuery(repository + request));
+        assertEquals(URI.create(repository), RequestedSourceUrl.fromQuery("read " + repository));
+        assertNull(RequestedSourceUrl.fromQuery("그리고 " + repository + " 저장소 링크를 참고하지 말고 설명해 줘."));
+        assertNull(RequestedSourceUrl.fromQuery("그리고 https://example.org/docs" + request));
+        assertNull(RequestedSourceUrl.fromQuery("그리고 " + repository + " https://github.com/example/other" + request));
+    }
+
+    @Test
+    void readsRepositoryDefaultReadmeAndBindsItsActualLocator() {
+        var seen = new AtomicReference<String>();
+        var reader = fixture(200, "application/json", """
+                {"name":"README.md","encoding":"base64","content":"RmFjdHVhbCBib2R5Lg==",
+                 "html_url":"https://github.com/example/project/blob/trunk/README.md"}
+                """, seen);
+        var result = reader.read(URI.create("https://github.com/example/project"), 1000);
+        assertEquals("https://api.github.com/repos/example/project/readme", seen.get());
+        assertEquals(RequestedSourcePageReader.Outcome.FETCHED, result.outcome());
+        assertEquals("https://github.com/example/project/blob/trunk/README.md", result.locator().toString());
+        assertEquals("Factual body.", result.passage());
+    }
+
+    @Test
+    void readsTheSelectedBlobAsRawTextAndCitesTheBlob() {
+        var seen = new AtomicReference<String>();
+        var locator = URI.create("https://github.com/example/project/blob/release/guide/Notes.md");
+        var result = fixture(200, "text/plain", "# Original notes\nOriginal wording.", seen).read(locator, 1000);
+        assertEquals("https://raw.githubusercontent.com/example/project/release/guide/Notes.md", seen.get());
+        assertEquals(locator, result.locator());
+        assertEquals("# Original notes\nOriginal wording.", result.passage());
+    }
+
+    @Test
+    void extractsTheVisibleOfficialDocumentAndRetainsItsLocator() {
+        var locator = URI.create("https://docs.example.org/guide");
+        var result = fixture(200, "text/html", """
+                <title>Official guide</title><nav>Navigation</nav>
+                <main><article><h1>Guide</h1><p>Bound fact.</p><p hidden>Hidden data.</p></article></main>
+                """, new AtomicReference<>()).read(locator, 1000);
+        assertEquals(locator, result.locator());
+        assertEquals("Official guide", result.title());
+        assertEquals("Guide Bound fact.", result.passage());
+    }
+
+    @Test
+    void failuresNeverReturnEvidence() {
+        var locator = URI.create("https://docs.example.org/guide");
+        for (var entry : List.of(401, 403, 404, 429)) {
+            var result = fixture(entry, "text/plain", "secondary page", new AtomicReference<>()).read(locator, 1000);
+            assertNotEquals(RequestedSourcePageReader.Outcome.FETCHED, result.outcome());
+            assertNull(result.passage());
+            assertEquals(1, result.attempts());
+        }
+        var oversized = fixture(200, "text/plain", "a".repeat(256 * 1024 + 1), new AtomicReference<>()).read(locator, 1000);
+        assertEquals(RequestedSourcePageReader.Outcome.RESPONSE_TOO_LARGE, oversized.outcome());
+    }
+
+    @Test
+    void validatesTheAddressesGivenToTheConnectionAndRestrictsRedirects() throws Exception {
+        var publicIp = InetAddress.getByAddress(new byte[]{8, 8, 8, 8});
+        assertEquals(List.of(publicIp), RequestedSourcePageReader.publicAddresses(List.of(publicIp)));
+        assertThrows(UnknownHostException.class, () -> RequestedSourcePageReader.publicAddresses(
+                List.of(publicIp, InetAddress.getLoopbackAddress())));
+        URI original = URI.create("https://docs.example.org/guide");
+        assertEquals(URI.create("https://docs.example.org/guide/"), RequestedSourcePageReader.redirectTarget(original, "/guide/"));
+        assertNull(RequestedSourcePageReader.redirectTarget(original, "https://example.net/other"));
+        assertNull(RequestedSourcePageReader.redirectTarget(original, "http://docs.example.org/guide"));
+    }
+
+    private static RequestedSourcePageReader fixture(int status, String type, String body, AtomicReference<String> seen) {
+        var client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            seen.set(chain.request().url().toString());
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("fixture").header("Content-Type", type)
+                    .body(ResponseBody.create(body, MediaType.get(type))).build();
+        }).build();
+        return new RequestedSourcePageReader(client);
+    }
+}

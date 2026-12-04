@@ -67,6 +67,16 @@ class ChatWebRetrievalStepTest {
     }
 
     @Test
+    void skipsUnboundIndexSnippetWhenSelectedDocumentReadWasUnavailable() {
+        String question = "https://docs.example.org/guide 분석";
+        var retriever = mock(WebSearchRetriever.class);
+        var unrelated = webPassage("Search snippet", "https://example.net/index-summary");
+        var result = ChatWebRetrievalStep.run(request(question, false, null, false, Map.of()),
+                (q, k, s, m) -> List.of(unrelated), null, retriever, () -> false);
+        assertEquals(List.of(), result);
+    }
+
+    @Test
     void exactOriginUsesManagedBudgetAndKeepsExplicitPlanCeiling() {
         String question = "Use https://www.nist.gov/pml/data to answer from the official document.";
         var document = webPassage("Official measurement data", "https://www.nist.gov/pml/data");

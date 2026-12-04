@@ -578,6 +578,49 @@ class MissingScriptTest(unittest.TestCase):
                 out["script_calls"]["by_script"]["scripts\\missing_tool.ps1"]
                 ["missing_on_disk"])
 
+    def test_missing_counts_use_invocation_path_and_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            external = Path(tmp) / "external tools"
+            (repo / "scripts" / "nested").mkdir(parents=True)
+            (external / "scripts").mkdir(parents=True)
+            (repo / "scripts" / "present.cmd").touch()
+            (repo / "present.cmd").touch()
+            (external / "scripts" / "same.cmd").touch()
+            out, sess = _fresh_out(), _fresh_session()
+            cases = [
+                (f'& "{external / "scripts" / "same.cmd"}"', str(repo), None),
+                ("scripts/same.cmd", str(external), None),
+                ("same.cmd", str(repo), None),
+                ("scripts/same.cmd", str(repo), None),
+                ("./nested/absent.py", None, str(repo / "scripts")),
+                (["python", str(repo / "scripts" / "missing script.py")], None, None),
+                ("./present.cmd", str(repo / "scripts" / "nested"), None),
+                ("./present.cmd", str(repo / "scripts"), None),
+                ("../present.cmd", str(repo / "scripts"), None),
+                ("./unknown.cmd", None, None),
+            ]
+            for command, cwd, payload_cwd in cases:
+                payload = _exec_event("t", command)["payload"]
+                if isinstance(command, list):
+                    payload["item"]["command"] = command
+                payload["item"]["cwd"] = cwd
+                payload["cwd"] = payload_cwd
+                friction.record_command_exec(payload, payload["item"], out, sess)
+
+            missing = friction.missing_script_report(out, repo)
+            self.assertEqual({name: row["calls"] for name, row in missing.items()}, {
+                "scripts/same.cmd": 1,
+                "scripts/nested/absent.py": 1,
+                "scripts/missing script.py": 1,
+                "scripts/nested/present.cmd": 1,
+            })
+            self.assertEqual(out["script_calls"]["pathScopes"], {
+                "repoMissing": 4, "repoPresent": 2, "external": 2, "pathLookup": 1, "unresolved": 1,
+            })
+            self.assertFalse(
+                out["script_calls"]["by_script"]["scripts\\same.cmd"].get("missing_on_disk"))
+
 
 class EndToEndCliTest(unittest.TestCase):
     def test_decoded_string_tool_output_preserves_reason_counters(self):
@@ -625,6 +668,16 @@ class EndToEndCliTest(unittest.TestCase):
             self.assertEqual(report["scriptCalls"]["totals"]["failed"], 1)
             self.assertIn("truncated_output", report)  # 기존 키 유지
             self.assertEqual(report["scriptCalls"]["since"], "2026-10-09")
+            self.assertEqual(report["window"]["since"], "2026-10-09")
+            self.assertEqual(report["window"]["dateSource"], "rollout-filename-date")
+            self.assertEqual(report["window"]["openedFiles"], 1)
+            self.assertEqual(report["source"]["readMode"], "full-file")
+            self.assertEqual(report["scriptCalls"]["pathScopes"], {
+                "repoMissing": 0, "repoPresent": 2, "external": 0, "pathLookup": 0, "unresolved": 0,
+            })
+            self.assertEqual(report["desktopProjection"]["commandRecords"], {
+                "recorded": 2, "completed": 1, "failed": 1,
+            })
 
     def test_days_window_still_works(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -710,6 +763,12 @@ class EndToEndCliTest(unittest.TestCase):
             self._write_session(tmp, f"rollout-{today}T00-10-00-desktop.jsonl", [
                 {"type": "userMessage", "text": "private-message"},
             ])
+            self._write_session(tmp, f"rollout-{today}T00-20-00-native.jsonl", [
+                {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                    "type": "McpToolCall", "status": "completed", "result": {"isError": True},
+                    "server": "private-native-server",
+                }}},
+            ])
             output = Path(tmp) / "report.json"
             self.assertEqual(friction.main([
                 "--tool-summary", "--sessions-dir", tmp, "--repo-root", tmp,
@@ -718,12 +777,18 @@ class EndToEndCliTest(unittest.TestCase):
             body = output.read_text(encoding="utf-8")
             result = json.loads(body)
             self.assertEqual(result["commands"], 1)
-            self.assertEqual(result["desktopProjection"], {
-                "files": 2,
-                "commandRecords": {"recorded": 3, "completed": 1, "failed": 1},
-                "mcpToolRecords": {"recorded": 1, "completed": 0, "failed": 1},
-                "compactionRecords": 1,
-            })
+            self.assertEqual(result["window"]["dateSource"], "rollout-filename-date")
+            self.assertEqual(result["source"]["readMode"], "bounded-tail")
+            projection = result["desktopProjection"]
+            self.assertEqual(projection["files"], 3)
+            self.assertEqual(projection["commandRecords"], {"recorded": 4, "completed": 2, "failed": 1})
+            self.assertEqual(projection["mcpToolRecords"], {"recorded": 2, "completed": 0, "failed": 2})
+            self.assertEqual(projection["compactionRecords"], 1)
+            sources = projection["sources"]
+            self.assertEqual(sources["topLevel"]["files"], 2)
+            self.assertEqual(sources["topLevel"]["commandRecords"]["recorded"], 3)
+            self.assertEqual(sources["event_msg.item_completed"]["files"], 2)
+            self.assertEqual(sources["event_msg.item_completed"]["commandRecords"]["recorded"], 1)
             self.assertNotIn("private-", body)
 
     def test_tool_summary_counts_completed_mcp_families_without_payloads(self):

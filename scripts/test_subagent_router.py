@@ -117,3 +117,10 @@ def test_korean_complex_and_protected_chat_routes_to_sol():
     assert res["effort"] == "high"
     assert res["cooldownNonRetryable"] == [401, 403, 429]
     assert res["skipped"].get("devin") == "protected_edit_scope_sol_only"
+    assert res["skipped"].get("grok") == "protected_edit_scope_sol_only"
+    assert res["fallbackChain"] == []
+
+    blocked = sr.route_task(spec, snapshots=_snaps(devin_ok=True, grok_ok=True, sol_ok=False))
+    assert blocked["ok"] is False
+    assert blocked["provider"] is None
+    assert blocked["fallbackChain"] == []

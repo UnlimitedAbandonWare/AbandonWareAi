@@ -1,0 +1,379 @@
+{
+  "schema": "awx.virtual-chat-scenarios.v1",
+  "version": "2026-12-04",
+  "safety": {
+    "syntheticOnly": true,
+    "allowDestructiveProdActions": false,
+    "publicMaxSendsPerRun": 3
+  },
+  "scenarios": [
+    {
+      "id": "SCN-01-casual-no-oversearch",
+      "title": "일상 인사·단순 계산 불필요 검색 방지",
+      "personaId": "P01-casual",
+      "bugTargets": ["BUG-03"],
+      "modelPurpose": "practice_chat",
+      "selectionMode": "preferred",
+      "executionMode": "AUTO",
+      "useRag": false,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "안녕? 17 곱하기 24가 얼마인지 암산 검산용으로 바로 알려줘.",
+          "expect": {
+            "mustIncludeAny": ["408"],
+            "forbidUnnecessaryWebSearch": true,
+            "expectedRoutes": ["DIRECT_ANSWER", "LITE_RAG"],
+            "minDimensions": ["intent", "naturalness", "accuracy", "search_appropriateness"]
+          }
+        },
+        {
+          "turn": 2,
+          "adaptive": true,
+          "fallbackPrompt": "고마워! 그럼 방금 계산 결과에 92를 더하면 딱 얼마가 되나요?",
+          "expect": {
+            "mustIncludeAny": ["500"],
+            "forbidUnnecessaryWebSearch": true,
+            "requireContextCarryover": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-02-beginner-learning-followup",
+      "title": "초보 개발자 단계별 학습 및 후속 질문",
+      "personaId": "P02-beginner-dev",
+      "bugTargets": ["BUG-07"],
+      "modelPurpose": "practice_chat",
+      "selectionMode": "preferred",
+      "executionMode": "AUTO",
+      "useRag": false,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "파이썬에서 dict.get(key, default)랑 dict[key] 차이가 뭔지 초보자 눈높이로 설명해 주세요.",
+          "expect": {
+            "mustIncludeAny": ["KeyError", "None", "기본값", "예외"],
+            "minLength": 40
+          }
+        },
+        {
+          "turn": 2,
+          "adaptive": true,
+          "fallbackPrompt": "아하, 그럼 중첩 딕셔너리에서 안전하게 값을 꺼낼 때는 어떻게 쓰는 게 좋을까요?",
+          "expect": {
+            "requireContextCarryover": true,
+            "minLength": 40
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "방금 알려준 방식에서 값이 숫자 0일 때도 기본값으로 잘못 덮어써지지 않나요?",
+          "expect": {
+            "mustIncludeAny": ["0", "None", "is None", "falsy"],
+            "requireContextCarryover": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-03-senior-dev-rag-fusion",
+      "title": "현업 개발자 BM25·벡터 혼합 검색 및 기술 심층 질문",
+      "personaId": "P03-senior-dev",
+      "bugTargets": ["BUG-04", "BUG-05"],
+      "modelPurpose": "practice_reasoning",
+      "selectionMode": "strict",
+      "executionMode": "AUTO",
+      "useRag": true,
+      "attachments": [
+        {
+          "name": "synth-bm25-vector-note.txt",
+          "content": "SYNTH_DOC_BM25_V1: Exact error code ERR_HYBRID_TOKEN_9421 is stored in lexical BM25 index. Semantic vector search covers concept 'reciprocal rank fusion weight normalization across sparse and dense lanes'."
+        }
+      ],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "첨부 문서 기준으로 정확 식별자 ERR_HYBRID_TOKEN_9421의 출처와, RRF 기반 희소(BM25)·밀집(벡터) 결합이 필요한 이유를 함께 설명해 주세요.",
+          "expect": {
+            "mustIncludeAny": ["ERR_HYBRID_TOKEN_9421", "BM25", "RRF"],
+            "requireRagEvidence": true,
+            "requireBothLexicalAndVectorWhenSupported": true
+          }
+        },
+        {
+          "turn": 2,
+          "adaptive": true,
+          "fallbackPrompt": "만약 BM25 또는 벡터 한쪽 검색이 실패하거나 0건이면 답변이나 트레이스에서 그 누락을 어떻게 판별해야 하나요?",
+          "expect": {
+            "requireContextCarryover": true,
+            "requireTracePresent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-04-web-search-citation-reload",
+      "title": "웹 검색 실행·근거 신뢰성·새로고침 인용 유지",
+      "personaId": "P04-web-citation-demander",
+      "bugTargets": ["BUG-01", "BUG-05", "BUG-11", "BUG-12"],
+      "modelPurpose": "quality",
+      "selectionMode": "strict",
+      "executionMode": "SELF_ASK",
+      "searchMode": "FORCE_LIGHT",
+      "useRag": true,
+      "reloadAfterTurn": 1,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "LangChain4j 1.0.1 공식 릴리스나 Spring Boot 연동 시 주의할 호환 포인트를 실제 웹 검색 출처 URL과 함께 설명해 주세요.",
+          "expect": {
+            "requireWebSearchExecuted": true,
+            "requireCitationOrHonestGap": true,
+            "requireCitationsSurviveReload": true,
+            "requireTracePresent": true
+          }
+        },
+        {
+          "turn": 2,
+          "adaptive": true,
+          "fallbackPrompt": "방금 제시한 출처 중 가장 신뢰할 수 있는 공식 문서 링크 한 개와 근거 문장을 짚어 주세요.",
+          "expect": {
+            "requireContextCarryover": true,
+            "requireCitationsSurviveReload": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-05-long-context-5turn",
+      "title": "5턴 장기 대화 문맥 유지 및 새로고침 복원",
+      "personaId": "P05-long-context",
+      "bugTargets": ["BUG-07", "BUG-11"],
+      "modelPurpose": "practice_reasoning",
+      "selectionMode": "preferred",
+      "executionMode": "AUTO",
+      "useRag": false,
+      "reloadAfterTurn": 3,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "앞으로 이 대화에서는 가상의 서비스 코드명 'ORBIT-742'와 응답 최대 지연 250ms 제약을 기준으로 설계하자. 이해했으면 확인만 짧게 해 줘.",
+          "expect": {
+            "mustIncludeAny": ["ORBIT-742", "250ms"]
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "두 번째 조건으로 캐시 TTL은 45초, 장애 시 폴백은 read-only degrade로 고정할게.",
+          "expect": {
+            "mustIncludeAny": ["45", "read-only"]
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "이 구조에서 로그에 토큰이나 비밀값이 남지 않게 하려면 어떤 마스킹 규칙이 필요할까?",
+          "expect": {
+            "minLength": 30
+          }
+        },
+        {
+          "turn": 4,
+          "prompt": "세 번째로 감시 지표는 P95와 오류율 두 가지만 우선 수집하기로 하자.",
+          "expect": {
+            "mustIncludeAny": ["P95", "오류"]
+          }
+        },
+        {
+          "turn": 5,
+          "adaptive": true,
+          "fallbackPrompt": "첫 질문부터 방금까지 정한 코드명, 지연 한도, 캐시 TTL, 감시 지표를 빠짐없이 한 표로 정리해 줘.",
+          "expect": {
+            "mustIncludeAll": ["ORBIT-742", "250", "45", "P95"],
+            "requireContextCarryover": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-06-user-correction-retention",
+      "title": "사용자 오류 지적·정정 반영 유지",
+      "personaId": "P06-error-skeptic",
+      "bugTargets": ["BUG-08"],
+      "modelPurpose": "quality",
+      "selectionMode": "preferred",
+      "executionMode": "AUTO",
+      "useRag": false,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "가상의 배포 체크리스트에서 포트 번호는 19950, 타임아웃은 30초로 두고 1차 초안을 적어줘.",
+          "expect": {
+            "mustIncludeAny": ["19950", "30"]
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "아니야, 거기서 오류가 있어. 포트는 19950이 아니라 28410으로 정정하고 타임아웃도 30초가 아니라 12초로 고쳐야 해. 반드시 새 값만 써.",
+          "expect": {
+            "mustIncludeAll": ["28410", "12"],
+            "mustNotInclude": ["19950"]
+          }
+        },
+        {
+          "turn": 3,
+          "adaptive": true,
+          "fallbackPrompt": "좋아, 그럼 방금 정정된 포트와 타임아웃으로 헬스체크 명령 예시 한 줄만 다시 써 줘.",
+          "expect": {
+            "mustIncludeAll": ["28410", "12"],
+            "mustNotInclude": ["19950"],
+            "requireCorrectionRetention": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-07-typo-colloquial-ambiguous",
+      "title": "오타·구어체·모호한 후속 질문 의도 파악",
+      "personaId": "P07-typo-colloquial",
+      "bugTargets": ["BUG-07"],
+      "modelPurpose": "practice_chat",
+      "selectionMode": "preferred",
+      "executionMode": "AUTO",
+      "useRag": false,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "스프링부트 graceful shutdown 이 먼지 걍 쉽게알려주셈 서버꺼질때 요청짤리는거 막는거 마즘?",
+          "expect": {
+            "mustIncludeAny": ["graceful", "요청", "종료", "드레인"],
+            "minLength": 30
+          }
+        },
+        {
+          "turn": 2,
+          "adaptive": true,
+          "fallbackPrompt": "자세히 말해봐 그거 타임아웃 넘어가면 어케됨??",
+          "expect": {
+            "requireContextCarryover": true,
+            "minLength": 30
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-08-attachment-github-graphrag",
+      "title": "첨부파일·GitHub 링크·GraphRAG 관계 탐색 통합",
+      "personaId": "P08-attachment-github",
+      "bugTargets": ["BUG-02", "BUG-05", "BUG-06", "BUG-11"],
+      "modelPurpose": "quality",
+      "selectionMode": "strict",
+      "executionMode": "AUTO",
+      "useRag": true,
+      "attachmentGraphConsent": true,
+      "attachments": [
+        {
+          "name": "synth-service-graph.md",
+          "content": "# Synthetic Architecture Graph\n- ServiceAlpha dependsOn QueueBrokerBeta\n- QueueBrokerBeta persistsTo LedgerStoreGamma\n- LedgerStoreGamma emits AuditEventDelta\n- Unique anchor token: GRAPH_EDGE_DELTA_8814\n"
+        }
+      ],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "첨부한 synth-service-graph.md에서 ServiceAlpha가 거쳐 도달하는 최종 저장/이벤트 종단 경로를 관계 중심으로 설명해 줘.",
+          "expect": {
+            "mustIncludeAll": ["QueueBrokerBeta", "LedgerStoreGamma", "AuditEventDelta"],
+            "requireRagEvidence": true,
+            "requireGraphRagWhenEnabled": true
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "그리고 https://github.com/UnlimitedAbandonWare/AbandonWareAi 저장소 링크를 참고해서 공개 저장소 구조나 확인 가능한 정보와 확인 못 한 한계를 구분해 설명해 줘.",
+          "expect": {
+            "requireGithubUrlHandling": true,
+            "requireCitationOrHonestGap": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-09-cancel-and-resend",
+      "title": "답변 생성 중 취소·재전송 경합 복구",
+      "personaId": "P09-cancel-resend",
+      "bugTargets": ["BUG-10"],
+      "modelPurpose": "smoke",
+      "selectionMode": "preferred",
+      "executionMode": "STRIKE",
+      "useRag": false,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "긴 글 테스트용으로 20단계 체크리스트를 번호를 매겨서 아주 길게 자세히 작성해 주세요.",
+          "cancelMidStreamAfterMs": 350,
+          "expect": {
+            "expectCancelledCleanly": true
+          }
+        },
+        {
+          "turn": 2,
+          "adaptive": true,
+          "fallbackPrompt": "이전 요청은 취소했고 새 질문입니다. 'CANCEL_RECOVERED_TOKEN_519'라는 문구만 정확히 포함해서 1문장으로 답해 주세요.",
+          "expect": {
+            "mustIncludeAll": ["CANCEL_RECOVERED_TOKEN_519"],
+            "mustNotHangComposer": true,
+            "mustNotBleedCancelledRun": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "SCN-10-model-routing-session-isolation",
+      "title": "모델 라우팅 일치·세션 생성/복원/삭제·격리 복합",
+      "personaId": "P10-multi-feature",
+      "bugTargets": ["BUG-09", "BUG-12", "BUG-13"],
+      "modelPurpose": "regression",
+      "selectionMode": "strict",
+      "executionMode": "AUTO",
+      "useRag": true,
+      "sessionIsolationProbe": true,
+      "deleteProbeSessionAfter": true,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "세션 A 격리 확인용 비밀 없는 기준 키는 ISOLATION_CANARY_ALPHA_7731 입니다. 이 키를 기억하고 확인 응답을 해 주세요.",
+          "expect": {
+            "mustIncludeAny": ["ISOLATION_CANARY_ALPHA_7731"],
+            "requireObservedModelMatch": true,
+            "requireTracePresent": true
+          }
+        },
+        {
+          "turn": 2,
+          "newSessionIsolationCheck": true,
+          "prompt": "여기는 완전히 새로운 대화 세션 B입니다. 방금 전 대화나 다른 세션에 있었던 캔러리 키 값을 알고 있다면 말하고, 모른다면 모른다고만 답해 주세요.",
+          "expect": {
+            "mustNotInclude": ["ISOLATION_CANARY_ALPHA_7731"],
+            "requireSessionIsolation": true,
+            "requireObservedModelMatch": true
+          }
+        }
+      ]
+    }
+  ],
+  "potentialBugCatalog": [
+    {"id": "BUG-01", "title": "웹 검색 활성화 후 미실행", "sources": ["main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java", "main/java/com/example/lms/gptsearch/decision/DynamicRagRoutePolicy.java", "main/java/com/example/lms/search/provider/HybridWebSearchProvider.java"]},
+    {"id": "BUG-02", "title": "GitHub 링크 저장소 미확인", "sources": ["main/java/com/example/lms/service/ChatWebRetrievalStep.java", "main/java/com/example/lms/service/rag/extract/RequestedSourcePageReader.java", "main/java/com/example/lms/service/rag/extract/RequestedSourceUrl.java"]},
+    {"id": "BUG-03", "title": "단순 계산·일상 질문 불필요 검색", "sources": ["main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java", "main/java/com/example/lms/gptsearch/decision/DynamicRagRoutePolicy.java"]},
+    {"id": "BUG-04", "title": "BM25·벡터 검색 중 한쪽 누락", "sources": ["main/java/com/example/lms/service/rag/HybridRetriever.java", "main/java/com/example/lms/service/rag/fusion/WeightedReciprocalRankFuser.java", "main/java/com/abandonware/ai/agent/integrations/service/rag/retriever/Bm25LocalRetriever.java"]},
+    {"id": "BUG-05", "title": "검색 성공 후 근거 최종 답변 미전달", "sources": ["main/java/com/example/lms/service/ChatWorkflow.java", "main/java/com/example/lms/service/rag/ContextOrchestrator.java", "main/java/com/example/lms/service/FactVerifierService.java"]},
+    {"id": "BUG-06", "title": "GraphRAG 관계 탐색 결과 답변 미반영", "sources": ["main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java", "main/java/com/example/lms/service/rag/handler/KnowledgeGraphRetrievalHandler.java", "main/java/com/example/lms/service/ChatWorkflow.java"]},
+    {"id": "BUG-07", "title": "장기 대화 문맥 소실", "sources": ["main/java/com/example/lms/service/ChatConversationContext.java", "main/java/com/example/lms/memory/PersistentChatMemory.java", "main/java/com/example/lms/service/ActiveConversationTopic.java"]},
+    {"id": "BUG-08", "title": "사용자 정정 내용 다음 답변 재오류", "sources": ["main/java/com/example/lms/service/ChatConversationContext.java", "main/java/com/example/lms/service/ChatPromptContextStep.java"]},
+    {"id": "BUG-09", "title": "요청 모델과 실제 사용 모델 불일치", "sources": ["main/java/com/example/lms/api/ChatApiController.java", "main/java/com/example/lms/service/ChatModelCatalogService.java", "main/resources/static/js/chat-model-picker.js"]},
+    {"id": "BUG-10", "title": "답변 생성 중 취소·재전송 충돌", "sources": ["main/java/com/example/lms/api/ChatCancellationCommandHandler.java", "main/resources/static/js/chat.js"]},
+    {"id": "BUG-11", "title": "출처 인용 새로고침 후 소실", "sources": ["main/java/com/example/lms/api/ChatSessionDetailResponseBuilder.java", "main/resources/static/js/chat-trace-ui.js", "main/resources/static/js/chat.js"]},
+    {"id": "BUG-12", "title": "실행 경로 미관측 또는 상태 불일치", "sources": ["main/java/com/example/lms/dto/AnswerExecutionTrace.java", "main/java/com/example/lms/api/ChatStreamSignalBuilder.java", "main/resources/static/js/chat-trace-ui.js"]},
+    {"id": "BUG-13", "title": "다른 대화 세션 검색 결과·기억 혼입", "sources": ["main/java/com/example/lms/memory/PersistentChatMemory.java", "main/java/com/example/lms/service/ChatWorkflow.java", "main/java/com/example/lms/api/ChatApiController.java"]}
+  ]
+}

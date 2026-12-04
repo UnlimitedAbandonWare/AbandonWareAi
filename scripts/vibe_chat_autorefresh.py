@@ -594,6 +594,20 @@ def tick_entrypoint(root, state_path, now, browser_verify_flag=None):
             for path in tick_state_paths(state_path)]
 
 
+def scheduled_dev_state(state_path):
+    for path in (dev_state_path(state_path), state_path):
+        if path.is_file() and refresh.read(path).get('target') == 'dev':
+            return path
+    return None
+
+
+def scheduled_dev_tick(root, state_path, now, browser_verify_flag=None):
+    dev = scheduled_dev_state(state_path)
+    if dev is None:
+        return {'status': 'DEV_BASELINE_UNAVAILABLE', 'target': 'dev', 'checkedAtEpoch': int(now)}
+    return recorded_tick(root, dev, now, browser_verify_flag=browser_verify_flag)
+
+
 def combined_tick_result(results):
     if len(results) == 1:
         return results[0]
@@ -1265,7 +1279,7 @@ def main():
     init.add_argument('--target', choices=('dev', 'main'), required=True)
     actions.add_parser('initialize-dev',
                        help='initialize the optional independent local 18190 dev baseline')
-    actions.add_parser('tick').add_argument('--with-browser-verify', action='store_true',
+    actions.add_parser('tick', help='refresh the DEV baseline only').add_argument('--with-browser-verify', action='store_true',
                                             help='include the central browser proof summary in the worker receipt')
     pin = actions.add_parser('queue-audited', help='resume one pinned main JAR through the existing tick')
     for option in ('candidate', 'sha256', 'manifest-sha256', 'incumbent-sha256', 'not-before', 'model'):
@@ -1281,7 +1295,9 @@ def main():
             cli.error('invalid-wake-turn')
         marker = refresh.STATE / args.session / (args.turn + '.wake.json')
         try:
-            result = wake_after_turn(refresh.ROOT, STATE, args.session, args.turn)
+            dev = scheduled_dev_state(STATE)
+            result = (wake_after_turn(refresh.ROOT, dev, args.session, args.turn) if dev else
+                      {'status': 'DEV_BASELINE_UNAVAILABLE', 'target': 'dev'})
         except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             result = {'status': 'WAKE_FAILED', 'reason': type(error).__name__}
         refresh.save(marker, {**result, 'checkedAtEpoch': time.time()})
@@ -1300,12 +1316,11 @@ def main():
         elif args.action == 'disarm-audited':
             result = disarm_audited(STATE, args.candidate)
         else:
-            results = tick_entrypoint(refresh.ROOT, STATE, time.time(),
-                                      browser_verify_flag=args.with_browser_verify or None)
-            result = combined_tick_result(results)
+            result = scheduled_dev_tick(refresh.ROOT, STATE, time.time(),
+                                        browser_verify_flag=args.with_browser_verify or None)
         print(json.dumps(result))
         if args.action == 'tick':
-            return int(any(row['status'] in TERMINAL_FAILURES for row in results))
+            return int(result['status'] in TERMINAL_FAILURES or result['status'] == 'DEV_BASELINE_UNAVAILABLE')
         return int(result['status'] == 'FAIL')
 
 

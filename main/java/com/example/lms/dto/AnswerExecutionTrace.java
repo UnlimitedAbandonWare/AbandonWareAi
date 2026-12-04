@@ -115,6 +115,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                     "limited_evidence", "verification_failed", "http_401", "http_403", "http_429")),
             Map.entry("web.codex.control", Set.of("auto", "live", "indexed", "off", "only")),
             Map.entry("web.codex.mode", Set.of("live", "cached", "indexed", "disabled", "off")),
+            Map.entry("web.origin.fetchOutcome", Set.of("FETCHED", "NOT_FOUND", "AUTH_OR_ACCESS", "RATE_LIMIT",
+                    "TIMEOUT", "NETWORK_ERROR", "POLICY_BLOCKED", "RESPONSE_TOO_LARGE", "UNSUPPORTED_CONTENT",
+                    "EMPTY_DOCUMENT", "HTTP_ERROR", "BUDGET_EXHAUSTED")),
             Map.entry("chat.evidence.deliveryState", Set.of("NOT_REQUESTED", "NOT_OBSERVED", "NO_RAW_RESULTS",
                     "FILTERED_BEFORE_PROMPT", "PROMPT_CONTEXT_WITHOUT_PROMOTION",
                     "PROMOTED_WITHHELD_AT_RELEASE", "DELIVERED_TO_ANSWER")),
@@ -129,6 +132,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             Map.entry("chat.search.freshnessStateBefore", FRESHNESS_STATES));
     private static final List<String> FACTS = List.of(
             "requestedModel", "observedModel", "observedProvider", "routeId", "observedReason",
+            "web.origin.fetchOutcome", "web.origin.fetchAttempts",
             "retrieval.order.executions",
             "rag.dynamic.route", "rag.dynamic.routeReason", "rag.dynamic.escalated", "rag.dynamic.escalationReason",
             "rag.dynamic.kgActivated", "rag.dynamic.kgReason", "rag.dynamic.earlyStopped", "rag.dynamic.dedupedCount",
@@ -277,6 +281,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "search.augment.queryExpanded", "search.augment.freshnessChecked", "search.augment.reexplored");
     private static final Set<String> TYPED_LONG_FACTS = Set.of(
             "prompt.searchEvidenceRenderedCount",
+            "web.origin.fetchAttempts",
             "chat.citableAlias.repromotions",
             "attachment.media.frameCount",
             "embed.apiLane.attempts", "rerank.cutoff.dropped", "rag.evidence.appendix.dedupedCount",

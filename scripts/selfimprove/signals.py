@@ -353,13 +353,14 @@ def _native_acceptance_valid(result_doc: object) -> bool:
     if str(result_doc.get("status") or "").upper() not in ("DONE", "PASS"):
         return False
     acceptance = result_doc.get("acceptance")
-    if isinstance(acceptance, list) and acceptance:
-        for row in acceptance:
-            if not isinstance(row, dict):
-                return False
-            verdict = str(row.get("result") or row.get("status") or row.get("verdict") or "").upper()
-            if verdict != "PASS" or not str(row.get("evidence") or "").strip():
-                return False
+    if not isinstance(acceptance, list) or not acceptance:
+        return False
+    for row in acceptance:
+        if not isinstance(row, dict):
+            return False
+        verdict = str(row.get("result") or row.get("status") or row.get("verdict") or "").upper()
+        if verdict != "PASS" or not str(row.get("evidence") or "").strip():
+            return False
     return True
 
 
@@ -444,7 +445,8 @@ def _collect_fleet_and_rework(root: Path, fleet_paths: list[Path] | None = None)
                 if stage == "SOL_DELIVERY_HOLD":
                     s_hold += 1
                 sol_ok = (
-                    stage == "PASS"
+                    (has_handoff or has_res)
+                    and stage == "PASS"
                     and isinstance(ver_doc, dict)
                     and ver_doc.get("ok") is True
                     and str(ver_doc.get("verdict") or "").upper() == "PASS"
@@ -486,9 +488,8 @@ def _collect_fleet_and_rework(root: Path, fleet_paths: list[Path] | None = None)
                 launched = bool(run_id and (row.get("registrationStartedAt") or devin_dir or has_res))
             if launched:
                 d_launched += 1
-            if run_id:
-                r_sha = _file_sha256(res_p) if has_res else ""
-                receipt_tuples.append(("native", run_id, r_sha))
+            if run_id and has_res:
+                receipt_tuples.append(("native", run_id, _file_sha256(res_p)))
             elif row.get("registrationStartedAt"):
                 miss_dispatch += 1
             if has_res:

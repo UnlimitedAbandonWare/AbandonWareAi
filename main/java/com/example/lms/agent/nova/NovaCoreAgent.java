@@ -15,6 +15,7 @@ import dev.langchain4j.rag.content.Content;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,7 +82,8 @@ public class NovaCoreAgent implements ProductAgent {
         String draft = request.draftAnswer();
         int supported = 0;
         int unsupported = 0;
-        if (draft.length() <= INTERNAL_DRAFT_LIMIT) {
+        boolean draftTooLarge = draft.getBytes(StandardCharsets.UTF_8).length > INTERNAL_DRAFT_LIMIT;
+        if (!draftTooLarge) {
             for (String line : CLAIM_BREAK.split(draft)) {
                 if (normalizeClaim(line).isEmpty()) continue;
                 if (hasCitedSupport(line, sources)) supported++;
@@ -92,7 +94,7 @@ public class NovaCoreAgent implements ProductAgent {
         return new AgentResult(id(), pass ? "OK" : "PARTIAL", "", List.of(), null, null,
                 (System.nanoTime() - began) / 1_000_000, pass ? null : "limited_evidence",
                 Map.of("verifyVerdict", pass ? "PASS" : "PARTIAL", "supportedClaims", supported,
-                        "unsupportedClaims", unsupported, "inputLimitReached", draft.length() > INTERNAL_DRAFT_LIMIT));
+                        "unsupportedClaims", unsupported, "inputLimitReached", draftTooLarge));
     }
 
     private static boolean hasCitedSupport(String line, Map<String, EvidenceInput> sources) {
@@ -104,9 +106,10 @@ public class NovaCoreAgent implements ProductAgent {
         while (citations.find()) {
             var item = sources.get(citations.group(1));
             String url = citations.group(2);
-            if (item == null || (url != null && !url.equals(item.url()))) return false;
+            boolean itemHasUrl = item != null && item.url() != null && !item.url().isBlank();
+            if (item == null || (itemHasUrl ? !item.url().equals(url) : url != null)) return false;
             var snippet = item.snippet();
-            String boundedSnippet = snippet.substring(0, Math.min(snippet.length(), INTERNAL_SNIPPET_LIMIT));
+            String boundedSnippet = utf8Prefix(snippet, INTERNAL_SNIPPET_LIMIT);
             // A truncated sentence cannot establish support for the complete claim.
             var sentences = CLAIM_BREAK.split(boundedSnippet);
             int complete = sentences.length - (boundedSnippet.length() < snippet.length() ? 1 : 0);
@@ -115,6 +118,23 @@ public class NovaCoreAgent implements ProductAgent {
             }
         }
         return supported;
+    }
+
+    private static String utf8Prefix(String value, int maxBytes) {
+        if (value == null || value.isEmpty() || value.getBytes(StandardCharsets.UTF_8).length <= maxBytes) {
+            return value == null ? "" : value;
+        }
+        int used = 0;
+        int offset = 0;
+        while (offset < value.length()) {
+            int cp = value.codePointAt(offset);
+            int charCount = Character.charCount(cp);
+            int bytes = value.substring(offset, offset + charCount).getBytes(StandardCharsets.UTF_8).length;
+            if (used + bytes > maxBytes) break;
+            used += bytes;
+            offset += charCount;
+        }
+        return value.substring(0, offset);
     }
 
     private static String normalizeClaim(String value) {

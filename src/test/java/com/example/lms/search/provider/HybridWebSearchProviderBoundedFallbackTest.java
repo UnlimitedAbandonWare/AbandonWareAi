@@ -88,6 +88,30 @@ class HybridWebSearchProviderBoundedFallbackTest {
     }
 
     @Test
+    void publicLightRetainsSeparatePriceSourcesForBothComparisonOperands() {
+        TraceStore.putInternal("web.publicLight", true);
+        String query = "폴드6과 폴드7의 가격 차이를 말해봐";
+        String fold6 = "갤럭시 Z 폴드6 국내 256GB 출고가 2,229,700원\nURL: https://news.samsung.com/kr/fold6";
+        String fold7 = "갤럭시 Z 폴드 7 국내 256GB 출고가 2,379,300원\nURL: https://news.samsung.com/kr/fold7";
+        String unrelated = "갤럭시 Z 플립7 국내 256GB 출고가 1,485,000원\nURL: https://news.samsung.com/kr/flip7";
+        String otherGeneration = "갤럭시 Z 폴드70 국내 256GB 출고가 2,379,300원\nURL: https://example.org/fold70";
+        var naver = usableNaver();
+        var brave = usableBrave();
+        when(brave.search(query, 3)).thenReturn(List.of(fold6, unrelated));
+        var trace = new NaverSearchService.SearchTrace();
+        trace.outcomeClass = "NONE";
+        when(naver.searchWithTraceSync(eq(query), eq(3), any(Duration.class)))
+                .thenReturn(new NaverSearchService.SearchResult(List.of(fold7, otherGeneration), trace));
+
+        var result = publicLightResult(boundedProvider(naver, brave, null), query);
+
+        assertEquals(Set.of(fold6, fold7), Set.copyOf(result));
+        assertTrue(HybridWebSearchProvider.hasSufficientPublicCoverage(query, result, 3));
+        assertFalse(HybridWebSearchProvider.hasSufficientPublicCoverage(query,
+                List.of(fold6, fold6.replace("/fold6", "/fold6-copy")), 3));
+    }
+
+    @Test
     void publicLightRetainsFourDistinctLocatorsAcrossProvidersWhenFourAreRequired() {
         TraceStore.putInternal("web.publicLight", true);
         var guard = GuardContext.defaultContext();

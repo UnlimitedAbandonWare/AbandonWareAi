@@ -16,9 +16,11 @@ import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.rag.auth.DomainProfileLoader;
+import com.example.lms.service.rag.extract.RequestedSourceUrl;
 import com.example.lms.service.rag.guard.EvidenceGate;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.TraceContext;
+import com.example.lms.util.HashUtil;
 import com.example.lms.util.MetadataUtils;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.rag.content.Content;
@@ -295,6 +297,19 @@ public class RagEvidenceAttributionService {
                 .toList();
     }
 
+    private static boolean verifiedRequestedOriginal(String question, GuardContext guard, QueryDomain domain, boolean followUp,
+            List<Candidate> candidates) {
+        if (followUp || domain == QueryDomain.SENSITIVE || guard.isHighRiskQuery() || guard.isSensitiveTopic()
+                || guard.isOfficialOnly() || ChatRunExecutionContext.requiresStrictCitations()
+                || candidates.size() != 1 || !"FETCHED".equals(TraceStore.get("web.origin.fetchOutcome"))) return false;
+        var candidate = candidates.get(0);
+        String original = guard.getUserQuery() == null ? question : guard.getUserQuery();
+        return "WEB".equals(candidate.metadata.kind()) && candidate.explicitSource()
+                && candidate.metadata.source() != null
+                && RequestedSourceUrl.fromQuery(original) != null
+                && HashUtil.sha256(candidate.metadata.source()).equals(TraceStore.get("web.origin.boundLocator"));
+    }
+
     public PromotionResult promoteForPromptDetailed(
             String question,
             List<Content> webDocs,
@@ -349,7 +364,8 @@ public class RagEvidenceAttributionService {
                 && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && !guard.isOfficialOnly()
                 && parsedAliases == null && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()))
                 ? koreanIdentityAnchor(relevanceQuery) : null;
-        if (filterByAnchor) {
+        boolean requestedOriginal = verifiedRequestedOriginal(question, guard, domain, followUp, relevant);
+        if (filterByAnchor && !requestedOriginal) {
             relevant = identity == null
                     ? relevant.stream().filter(candidate -> sharesCoverageAnchor(relevanceQuery, candidate)).toList()
                     : relevant.stream().filter(Candidate::explicitSource)
@@ -387,7 +403,11 @@ public class RagEvidenceAttributionService {
                     && candidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
                             && c.metadata.attachment() != null)
                     && candidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
-            if (aliases == null) {
+            if (requestedOriginal) {
+                // The user supplied the exact document. Its identity is checked before the text reaches this gate.
+                // The citation and final claim checks still apply to the answer drawn from that passage.
+                evidencePassed = true;
+            } else if (aliases == null) {
                 // A separate quotation instruction controls the answer format, not attachment relevance.
                 String coverageQuery = singleAttachmentOnly && domain != null && domain.isLowRisk()
                         && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && relevanceQuery != null
@@ -398,7 +418,7 @@ public class RagEvidenceAttributionService {
                         followUp, domain == null ? QueryDomain.GENERAL : domain);
             }
             filteredCandidates = relevant;
-            if (javaSource == null && nasaMission == null) {
+            if (!requestedOriginal && javaSource == null && nasaMission == null) {
                 var matched = versionedPassages(question, filteredCandidates, followUp, domain);
                 if (matched.isPresent()) {
                     // An empty exact-version match is a veto, even if generic coverage passes.

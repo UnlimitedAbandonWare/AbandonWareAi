@@ -71,6 +71,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
 
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
+    @org.springframework.beans.factory.annotation.Autowired
+    private AttachmentSourceStore attachmentSources;
 
     private ChatSession lockedSession(Long sessionId) {
         ChatSession session = sessionRepository.findByIdForUpdate(sessionId).orElse(null);
@@ -603,7 +605,10 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     @Transactional
     public void deleteSession(Long id) {
         ChatSession session = lockedSession(id);
-        if (session != null) sessionRepository.delete(session);
+        if (session != null) {
+            attachmentSources.tombstoneLockedSession(session);
+            sessionRepository.delete(session);
+        }
         log.info("세션 {} 삭제 완료", id);
     }
 

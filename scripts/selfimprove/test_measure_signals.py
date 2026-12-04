@@ -176,6 +176,36 @@ class MeasureSignalsTests(unittest.TestCase):
             sigs_overlap = {s["signalId"]: s for s in collect_seven_signals(root)}
             self.assertEqual(sigs_overlap["handoff_synergy"]["metrics"]["duplicateWork"], 1)
 
+    def test_signals_rejects_uncollected_or_bare_done_and_verifier_only_fixtures(self):
+        import json
+        from selfimprove.signals import _collect_fleet_and_rework
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            sol_dir = root / "data/agent-handoff/devin-fleet/sol62-fallback/m2/d01"
+            sol_dir.mkdir(parents=True, exist_ok=True)
+            (root / "data/agent-handoff/devin-sub/bare-done").mkdir(parents=True, exist_ok=True)
+            (root / "data/agent-handoff/devin-sub/bare-done/result.json").write_text(
+                json.dumps({"status": "DONE"}), encoding="utf-8"
+            )
+            (sol_dir / "verify-sol2.json").write_text(
+                json.dumps({"ok": True, "verdict": "PASS", "independentSession": True, "evidence": ["x"]}),
+                encoding="utf-8",
+            )
+            manifest = root / "m2.fleet-progress.json"
+            manifest.write_text(json.dumps({
+                "jobs": {
+                    "s_only": {"executor": "sol62_fallback", "stage": "PASS", "solFallback": {"artifactDir": str(sol_dir)}},
+                    "n_missing": {"stage": "PASS", "state": "DONE", "run_id": "missing-run", "registrationStartedAt": "t0"},
+                    "n_bare": {"stage": "PASS", "state": "DONE", "run_id": "bare-done", "registrationStartedAt": "t0"},
+                }
+            }), encoding="utf-8")
+            fleet, _ = _collect_fleet_and_rework(root, fleet_paths=[manifest])
+            self.assertEqual(fleet["solAccepted"], 0)
+            self.assertEqual(fleet["devinAccepted"], 0)
+            self.assertEqual(fleet["devinCollected"], 1)
+            self.assertEqual(fleet["receiptItemCount"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

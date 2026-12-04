@@ -83,6 +83,21 @@ knobs for tests. run-once exit codes: `0` VERIFIED_PASS · `10` DEFERRED/QUIESCI
   no LLM calls in wait loops; no mass process kills; no glasses/runtime restart.
 - Verification never edits the source it measures.
 
+## Before-and-after Gradle regressions
+
+For a regression that compares two source revisions, pin the source and test
+hashes for each run. Use the same test assertions and arguments. Give each
+revision a different `-Pawx.buildHostId=<id>` with
+`-Pawx.splitBuildOutputs=true` and its own `--project-cache-dir`. In PowerShell,
+quote each complete `-Pawx.*` argument. If the older source needs restoring,
+compile it as an isolated input and preserve the shared worktree.
+
+Check the test's actual Gradle source set and fully qualified selector before
+running. Look for the selected class and method in that run's JUnit XML and
+record its exit and assertion result. A missing class, shared output or failed
+fixture setup cannot establish that a regression reproduced. Keep the XML
+receipts and the pinned inputs with the existing ticket or journal.
+
 ## Storage
 
 `data/agent-handoff/coop-verify/` — `state.json` (writers/tickets/runner,
