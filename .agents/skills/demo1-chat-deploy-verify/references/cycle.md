@@ -44,7 +44,7 @@
 
 ## 단계 4 — 라이브 공개 브라우저 검증
 
-표준 진입점: `node scripts/chat_public_browser_verify.mjs`
+표준 진입점: `node scripts/chat_public_browser_verify.mjs --url https://abandonwareai.kro.kr/chat --out var/chat-browser-verify/public/report.json --boot-jar <bootJar> --expected-build-id <buildId> --with-chat-smoke` (실모델 이력·스트림 추적 시 `--with-chat-smoke` 대신 `--trace-live-model <model>` 사용)
 
 - Playwright 실브라우저로 `https://abandonwareai.kro.kr/chat`을 연다. TLS/Caddy 경유 응답이 대상이다.
 - 확인 항목: 페이지 로드, 질문 전송·응답 수신(SSE 완료), `/api/chat/ui-heartbeat`의 `runtimeRelease.buildId`가 단계 3 `buildId`와 일치.

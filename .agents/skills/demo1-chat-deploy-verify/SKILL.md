@@ -38,7 +38,7 @@ description: "Use when running or judging the end-to-end /chat deploy-verify cyc
 
    `$devJar`와 `$devBuildId`에는 개발 런타임의 JAR 경로와 빌드 ID를 지정한다. `operatorAuth.status`가 `SESSION_REUSED`이면 브라우저 재실행 뒤 인증 재사용이 확인된다.
 
-4. 같은 증상을 같은 브라우저 동작으로 다시 실행한다. `chat_public_browser_verify.mjs`에 해당 개발 JAR, 빌드 ID와 개발 프로필을 전달한다. 필요한 경우 `--trace-live-model`과 `--require-operator-auth`로 정확한 모델, 실제 공급자, 스트리밍과 이력 복원을 확인한다. 검색·벡터·GraphRAG·융합은 요청에 귀속된 양의 관측값을, GitHub와 첨부는 요청에 귀속된 본문 근거와 인용을 확인한다. HTTP 200이나 모델 목록은 답변 성공으로 간주하지 않는다.
+4. 같은 증상을 같은 브라우저 동작으로 다시 실행한다. `chat_public_browser_verify.mjs`에 해당 개발 JAR, 빌드 ID와 개발 프로필을 전달한다. 필요한 경우 `--trace-live-model chatgpt-oauth:<model-id>`와 `--require-operator-auth`로 정확한 모델, 실제 공급자, 스트리밍과 이력 복원을 확인한다. 검색·벡터·GraphRAG·융합은 요청에 귀속된 양의 관측값을, GitHub와 첨부는 요청에 귀속된 본문 근거와 인용을 확인한다. HTTP 200이나 모델 목록은 답변 성공으로 간주하지 않는다.
 5. 운영 배포 승인 전에는 다음 명령으로 후보만 준비한다. `receipt.json`의 `preparedCandidate`에서 `jarSha256`, `incumbentSha256`, `manifestSha256`, `buildId`, 후보 브라우저 영수증을 확인한다. `build.sourceProvenance.headCommit`과 집중 테스트 결과를 함께 검토한다. 이 단계의 `PASS`는 후보 빌드·브라우저 검증을 의미하며, 실제 모델/RAG 시나리오 수락 근거는 같은 JAR에 귀속해 별도로 확인한다.
 
    ```powershell
@@ -55,6 +55,6 @@ description: "Use when running or judging the end-to-end /chat deploy-verify cyc
 
 ## 영속 브라우저 프로필 재사용 및 검증 영수증 연계
 
-- 기본 익명 공개 `/chat` 검증 외에 기존 로그인 세션 유지 확인이 필요한 경우 `node scripts/chat_public_browser_verify.mjs`에 `--user-data-dir var/vibe-browser-profiles/<surface>`(또는 `--storage-state`, 루프백 `--cdp-url`, `--browser-channel chrome`)를 비관리자 권한으로 전달해 `report.operatorAuth`(`SESSION_REUSED` / `REAUTH_REQUIRED`)를 관측한다.
+- 기본 익명 공개 `/chat` 검증 외에 기존 로그인 세션 유지 확인이 필요한 경우 `node scripts/chat_public_browser_verify.mjs`에 `--user-data-dir var/vibe-browser-profiles/<surface>`(또는 `--storage-state`, 루프백 `--cdp-url`)와 필요 시 `--browser-channel chrome`을 비관리자 권한으로 함께 전달해 `report.operatorAuth`(`SESSION_REUSED` / `REAUTH_REQUIRED`)를 관측한다.
 - 웹/UI 변경 검증 완료 시 `scripts/browser_verify_receipt.py record/validate` 영수증을 함께 남기고, 클라이언트 브라우저 장애 시 `handoff-plan`으로 Codex Desktop ↔ Antigravity Desktop 준법 인계를 수행한다. 공통 절차: [demo1-vibe-browser-auth](../demo1-vibe-browser-auth/SKILL.md).
 
