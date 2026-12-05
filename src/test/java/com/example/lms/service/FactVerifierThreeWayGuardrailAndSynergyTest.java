@@ -306,6 +306,66 @@ class FactVerifierThreeWayGuardrailAndSynergyTest {
         assertEquals(Boolean.TRUE, TraceStore.get("claimVerifier.ruleBreaker.contradicted"));
     }
 
+    @Test
+    void sol5CounterexamplesSubstringNumberPolaritySameUrlAndPresentationProjectionAreClosed() {
+        // 1) Substring number spoofing: "42" inside "142" must be rejected
+        var numSubstr = claimVerifier.evaluateDeterministicAlignment(
+                "API limit",
+                "The API allows 42 requests [W1](" + SPRING_URL + ").",
+                Map.of("W1", new WebPassage(SPRING_URL, "The API allows 142 requests per minute.")),
+                List.of(),
+                1);
+        assertFalse(numSubstr.aligned());
+        assertEquals("ungrounded_numeric_claim", numSubstr.reasonCode());
+
+        // 2) Polarity inversion: "allows 142" vs "prohibits 142" must be rejected
+        var polarityFlip = claimVerifier.evaluateDeterministicAlignment(
+                "API limit",
+                "The API allows 142 requests [W1](" + SPRING_URL + ").",
+                Map.of("W1", new WebPassage(SPRING_URL, "The API prohibits 142 requests per minute.")),
+                List.of(),
+                1);
+        assertFalse(polarityFlip.aligned());
+        assertEquals("polarity_inversion_unconfirmed", polarityFlip.reasonCode());
+
+        // 3) Two distinct excerpts pointing to the SAME canonical URL cannot count as 2 independent sources
+        var sameUrl = claimVerifier.evaluateDeterministicAlignment(
+                "Spring Boot virtual threads",
+                "Spring Boot 3.3 enables virtual threads [W1](" + SPRING_URL + "#sec1). "
+                        + "JEP 444 finalized virtual threads in JDK 21 [W2](" + SPRING_URL + "/#sec2).",
+                Map.of(
+                        "W1", new WebPassage(SPRING_URL + "#sec1", "Spring Boot 3.3 enables virtual threads via property."),
+                        "W2", new WebPassage(SPRING_URL + "/#sec2", "JEP 444 finalized virtual threads in JDK 21 runtime.")),
+                List.of(),
+                2);
+        assertFalse(sameUrl.aligned());
+        assertEquals("insufficient_distinct_source_urls", sameUrl.reasonCode());
+
+        // 4) Public trace round-trip (encode -> decode) + RagControlRuntimeAdapter presentation eligibility
+        TraceStore.clear();
+        TraceStore.put("factVerifier.releaseMode", "CONDITIONAL_TECHNICAL_FALLBACK");
+        TraceStore.put("factVerifier.auxiliaryVerifierStatus", "meta_malformed");
+        TraceStore.put("factVerifier.verifiedScope", "bound_citation_authority_reconstruction_verified");
+        TraceStore.put("finalAnswer.verificationStatus", "conditional_technical_fallback");
+        TraceStore.put("finalAnswer.releaseStatus", "UNVERIFIED");
+        TraceStore.put("finalAnswer.releaseReason", "verification_conditional_technical_fallback");
+        TraceStore.put("finalAnswer.memorySaveAllowed", false);
+        TraceStore.put("llm.requestTimeline.id", "tl-cond-01");
+
+        AnswerExecutionTrace captured = AnswerExecutionTrace.capture(TraceStore.getAll(), "chatgpt-oauth:gpt-5.6-sol", true, 40L);
+        AnswerExecutionTrace decoded = AnswerExecutionTrace.decode(captured.encode());
+        assertEquals("CONDITIONAL_TECHNICAL_FALLBACK", decoded.facts().get("factVerifier.releaseMode"));
+        assertEquals("verification_conditional_technical_fallback", decoded.facts().get("finalAnswer.releaseReason"));
+
+        var runtimeInput = new com.example.lms.orchestration.control.RagControlRuntimeAdapter.RuntimeInput(
+                true, 2, 2, false, true, false, false, true, true)
+                .withNonModelRelease("verification_conditional_technical_fallback",
+                        "Grounded claim [W1](" + SPRING_URL + ").");
+        assertEquals(
+                com.example.lms.orchestration.control.RagControlRuntimeAdapter.NonModelRelease.CONDITIONAL_TECHNICAL_FALLBACK,
+                runtimeInput.nonModelRelease());
+    }
+
     private static void assertNotConditionalRelease(FactVerifierService.DetailedVerificationResult res) {
         assertFalse("conditional_technical_fallback".equals(res.status()),
                 () -> "Expected block/reject but got conditional release: " + res);

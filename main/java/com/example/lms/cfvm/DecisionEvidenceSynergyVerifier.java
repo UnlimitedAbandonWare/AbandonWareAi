@@ -33,6 +33,15 @@ public final class DecisionEvidenceSynergyVerifier {
             Map<String, String> markerToExcerpt,
             Set<String> citedMarkers,
             int minDistinctContentSources) {
+        return verifyCitedExcerpts(decisionKey, markerToExcerpt, null, citedMarkers, minDistinctContentSources);
+    }
+
+    public static SynergyAuditResult verifyCitedExcerpts(
+            String decisionKey,
+            Map<String, String> markerToExcerpt,
+            Map<String, String> markerToLocator,
+            Set<String> citedMarkers,
+            int minDistinctContentSources) {
         if (decisionKey == null || decisionKey.isBlank()
                 || markerToExcerpt == null || markerToExcerpt.isEmpty()
                 || citedMarkers == null || citedMarkers.isEmpty()) {
@@ -52,6 +61,7 @@ public final class DecisionEvidenceSynergyVerifier {
         List<Map<String, Object>> relationRows = new ArrayList<>();
         Set<String> relationIds = new LinkedHashSet<>();
         List<Long> citedHashes = new ArrayList<>();
+        Set<String> distinctLocators = new LinkedHashSet<>();
         int nearDupes = 0;
         int idx = 0;
         for (String marker : citedMarkers) {
@@ -61,6 +71,12 @@ public final class DecisionEvidenceSynergyVerifier {
                     "relationId", relId,
                     "decisionId", decisionKey,
                     "evidenceId", marker));
+            if (markerToLocator != null) {
+                String canonicalLoc = canonicalizeLocator(markerToLocator.get(marker));
+                if (canonicalLoc != null) {
+                    distinctLocators.add(canonicalLoc);
+                }
+            }
             String excerpt = markerToExcerpt.get(marker);
             if (excerpt != null && !excerpt.isBlank()) {
                 long fp = SimHash64.localitySensitive64(excerpt);
@@ -96,8 +112,12 @@ public final class DecisionEvidenceSynergyVerifier {
 
         List<String> reasons = new ArrayList<>(summary.reasonCodes());
         reasons.remove("reconstructable");
+        int requiredDistinct = Math.max(1, minDistinctContentSources);
         int distinctCount = citedHashes.size();
-        if (distinctCount < Math.max(1, minDistinctContentSources)) {
+        if (markerToLocator != null && distinctLocators.size() < requiredDistinct) {
+            reasons.add("insufficient_distinct_source_urls");
+        }
+        if (distinctCount < requiredDistinct) {
             reasons.add("insufficient_distinct_simhash_sources");
         }
         boolean passed = reasons.isEmpty()
@@ -111,5 +131,22 @@ public final class DecisionEvidenceSynergyVerifier {
                 distinctCount,
                 nearDupes,
                 List.copyOf(reasons));
+    }
+
+    private static String canonicalizeLocator(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return null;
+        String trimmed = rawUrl.trim();
+        int hashIdx = trimmed.indexOf('#');
+        if (hashIdx >= 0) trimmed = trimmed.substring(0, hashIdx);
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String scheme = uri.getScheme() == null ? "https" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(java.util.Locale.ROOT);
+            String path = uri.getPath() == null ? "" : uri.getPath().replaceAll("/+$", "");
+            String query = uri.getRawQuery() == null || uri.getRawQuery().isBlank() ? "" : "?" + uri.getRawQuery();
+            return host.isEmpty() ? trimmed.toLowerCase(java.util.Locale.ROOT) : scheme + "://" + host + path + query;
+        } catch (IllegalArgumentException ex) {
+            return trimmed.replaceAll("/+$", "").toLowerCase(java.util.Locale.ROOT);
+        }
     }
 }
