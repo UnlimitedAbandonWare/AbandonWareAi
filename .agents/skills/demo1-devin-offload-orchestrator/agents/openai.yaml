@@ -1,6 +1,6 @@
 interface:
   display_name: "Demo1 Devin Offload Orchestrator"
-  short_description: "Offload repeatable scoped tasks to swe-2-1-max Devin workers (legacy swe-2-max preserved)"
-  default_prompt: "Use $demo1-devin-offload-orchestrator to delegate repeatable scoped code/doc/test tasks to swe-2-1-max (legacy swe-2-max/swe-2-flash-max switchable) Devin workers through scripts/devin_offload_cli.py: plan-check the batch for scope-disjoint allowed_paths, delegate, batch-status poll, then collect-results."
+  short_description: "Offload repeatable scoped tasks to eligible managed Devin workers"
+  default_prompt: "Use $demo1-devin-offload-orchestrator and scripts/devin_offload_cli.py. Check disjoint file scopes and current Free admission, delegate eligible tasks, then poll and collect results by exact run ID."
 policy:
   allow_implicit_invocation: true
