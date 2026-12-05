@@ -346,6 +346,16 @@ class FactVerifierThreeWayGuardrailAndSynergyTest {
         assertFalse(verbSubstitution.aligned());
         assertEquals("insufficient_lexical_grounding", verbSubstitution.reasonCode());
 
+        var longSentenceVerbSubstitution = claimVerifier.evaluateDeterministicAlignment(
+                "Gateway maintenance policy",
+                "The regional gateway caches requests during scheduled maintenance [W1](" + SPRING_URL + ").",
+                Map.of("W1", new WebPassage(SPRING_URL,
+                        "The regional gateway throttles requests during scheduled maintenance.")),
+                List.of(),
+                1);
+        assertFalse(longSentenceVerbSubstitution.aligned());
+        assertEquals("insufficient_lexical_grounding", longSentenceVerbSubstitution.reasonCode());
+
         // 3) Two distinct excerpts pointing to the SAME canonical URL cannot count as 2 independent sources
         var sameUrl = claimVerifier.evaluateDeterministicAlignment(
                 "Spring Boot virtual threads",
