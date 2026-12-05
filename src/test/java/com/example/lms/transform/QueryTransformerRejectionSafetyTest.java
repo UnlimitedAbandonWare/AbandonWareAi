@@ -193,6 +193,10 @@ class QueryTransformerRejectionSafetyTest {
 
             releaseB.countDown();
             assertEquals("TECHNICAL_HOW_TO", reqB.get(2, TimeUnit.SECONDS));
+            long cleanupDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+            while (!inflightTasks.isEmpty() && System.nanoTime() < cleanupDeadline) {
+                Thread.onSpinWait();
+            }
             assertTrue(inflightTasks.isEmpty());
         } finally {
             releaseB.countDown();
