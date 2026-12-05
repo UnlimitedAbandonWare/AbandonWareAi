@@ -13,7 +13,7 @@ public final class ModelSelectionException extends IllegalArgumentException {
             "local_capacity_exceeded", "gpu_device_lost", "model_circuit_open",
             "model_request_invalid", "request_cancelled",
             "paid_model_override_required", "model_auto_blocked_stale",
-            "chat_oauth_required", "chat_oauth_only_transport_rejected");
+            "chat_oauth_required", "chat_oauth_only_transport_rejected", "chatgpt_oauth_not_configured");
     private static final LlmGatewayFailureClassifier CLASSIFIER = new LlmGatewayFailureClassifier();
     private final String code;
     private final boolean visionPreflight;
@@ -41,13 +41,13 @@ public final class ModelSelectionException extends IllegalArgumentException {
     public static String failureCategory(String code) {
         return switch (code == null ? "" : code) {
             case "provider_unauthorized", "chat_oauth_required", "chat_oauth_only_transport_rejected",
-                    "paid_model_override_required" -> "AUTH_ERROR";
+                    "chatgpt_oauth_not_configured", "paid_model_override_required" -> "AUTH_ERROR";
             case "rate_limited", "quota_exceeded", "model_circuit_open" -> "PROVIDER_RATE_LIMIT";
             case "model_unavailable", "protocol_unsupported", "provider_not_configured",
                     "model_request_invalid", "model_auto_blocked_stale" -> "MODEL_UNSUPPORTED";
             case "local_model_store_unavailable", "local_capacity_exceeded", "gpu_device_lost",
                     "backend_timeout", "backend_unavailable", "request_cancelled" -> "LOCAL_EXECUTION_ERROR";
-            default -> "MODEL_UNSUPPORTED";
+            default -> (code != null && code.startsWith("chatgpt_oauth_")) ? "AUTH_ERROR" : "MODEL_UNSUPPORTED";
         };
     }
     public static String failureCategory(Throwable failure) {
@@ -57,7 +57,7 @@ public final class ModelSelectionException extends IllegalArgumentException {
     public String userMessage() { return userMessage(code); }
     public static String userMessage(String code) {
         return switch (code == null ? "" : code) {
-            case "chat_oauth_required", "chat_oauth_only_transport_rejected" ->
+            case "chat_oauth_required", "chat_oauth_only_transport_rejected", "chatgpt_oauth_not_configured" ->
                     "이 화면의 답변과 보조 LLM 생성에는 ChatGPT OAuth 연결이 필요합니다. 연결 상태를 확인해 주세요.";
             case "rate_limited", "quota_exceeded" -> "요청이 많아 답변을 받지 못했어요. 잠시 후 다시 시도해 주세요.";
             case "backend_timeout" -> "시간 안에 답변을 받지 못했어요. 잠시 후 다시 시도해 주세요.";
@@ -89,7 +89,9 @@ public final class ModelSelectionException extends IllegalArgumentException {
                 return new ModelSelectionException("local_capacity_exceeded");
             }
             String policyReason = oauthOnlyPolicyReason(current);
-            if (policyReason != null) return new ModelSelectionException(policyReason);
+            if (policyReason != null) {
+                return new ModelSelectionException(CODES.contains(policyReason) ? policyReason : "chat_oauth_required");
+            }
             if (current.getCause() == current) break;
             current = current.getCause();
         }
@@ -132,9 +134,18 @@ public final class ModelSelectionException extends IllegalArgumentException {
     }
 
     private static String oauthOnlyPolicyReason(Throwable failure) {
+        if (failure instanceof com.example.lms.llm.gateway.LlmResponseTerminalException terminal) {
+            String reason = terminal.reasonCode();
+            if (reason != null && (reason.startsWith("chatgpt_oauth_")
+                    || "chat_oauth_required".equals(reason)
+                    || "chat_oauth_only_transport_rejected".equals(reason))) {
+                return reason;
+            }
+        }
         if (failure instanceof LlmGatewayException gateway) {
             String reason = gateway.reasonCode();
-            if ("chat_oauth_required".equals(reason) || "chat_oauth_only_transport_rejected".equals(reason)) {
+            if ("chat_oauth_required".equals(reason) || "chat_oauth_only_transport_rejected".equals(reason)
+                    || "chatgpt_oauth_not_configured".equals(reason)) {
                 return reason;
             }
         }

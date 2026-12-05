@@ -328,6 +328,24 @@ class FactVerifierThreeWayGuardrailAndSynergyTest {
         assertFalse(polarityFlip.aligned());
         assertEquals("polarity_inversion_unconfirmed", polarityFlip.reasonCode());
 
+        // 2b) Antonym verb replacement ("allows 142" vs "denies 142" or " limits 142") must also be rejected
+        var denyFlip = claimVerifier.evaluateDeterministicAlignment(
+                "API limit",
+                "The API allows 142 requests [W1](" + SPRING_URL + ").",
+                Map.of("W1", new WebPassage(SPRING_URL, "The API denies 142 requests per minute.")),
+                List.of(),
+                1);
+        assertFalse(denyFlip.aligned());
+
+        var verbSubstitution = claimVerifier.evaluateDeterministicAlignment(
+                "API limit",
+                "The API caches 142 requests [W1](" + SPRING_URL + ").",
+                Map.of("W1", new WebPassage(SPRING_URL, "The API throttles 142 requests per minute.")),
+                List.of(),
+                1);
+        assertFalse(verbSubstitution.aligned());
+        assertEquals("insufficient_lexical_grounding", verbSubstitution.reasonCode());
+
         // 3) Two distinct excerpts pointing to the SAME canonical URL cannot count as 2 independent sources
         var sameUrl = claimVerifier.evaluateDeterministicAlignment(
                 "Spring Boot virtual threads",

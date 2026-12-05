@@ -235,6 +235,11 @@ class ChatRequestModelPreservationAndFallbackReasonTest {
         assertEquals("MODEL_UNSUPPORTED",
                 ModelSelectionException.failure(new LlmGatewayException("404", LlmFailureClass.MODEL_MISSING, "model_not_found"))
                         .failureCategory());
+        assertEquals("AUTH_ERROR",
+                ModelSelectionException.failure(ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured"))
+                        .failureCategory());
+        assertEquals("chatgpt_oauth_not_configured",
+                ModelSelectionException.streamFailureCode(ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured")));
         var localSat = ModelSelectionException.failure(new RejectedExecutionException("executor queue full"));
         assertEquals("local_capacity_exceeded", localSat.code());
         assertEquals("LOCAL_EXECUTION_ERROR", localSat.failureCategory());

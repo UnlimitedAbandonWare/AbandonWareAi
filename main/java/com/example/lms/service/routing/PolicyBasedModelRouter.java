@@ -793,6 +793,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
             TraceStore.put("ml.router.requestedModelHash", SafeRedactor.hashValue(requested));
             return selected;
         } catch (RuntimeException failure) {
+            com.example.lms.llm.gateway.LlmResponseTerminalException.rethrowIfPresent(failure);
             var classified = com.example.lms.llm.ModelSelectionException.failure(failure);
             // Construction has no backend invocation. Preserve explicit/typed reasons,
             // including wrapped selection exceptions, but name an unknown build failure accurately.
