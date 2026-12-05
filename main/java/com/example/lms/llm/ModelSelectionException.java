@@ -36,6 +36,23 @@ public final class ModelSelectionException extends IllegalArgumentException {
     }
     public boolean isSelectionExhausted() { return selectionExhausted; }
     public String code() { return code; }
+    /** Canonical 4-way failure category distinguishing auth, provider limit, model support, and local execution. */
+    public String failureCategory() { return failureCategory(code); }
+    public static String failureCategory(String code) {
+        return switch (code == null ? "" : code) {
+            case "provider_unauthorized", "chat_oauth_required", "chat_oauth_only_transport_rejected",
+                    "paid_model_override_required" -> "AUTH_ERROR";
+            case "rate_limited", "quota_exceeded", "model_circuit_open" -> "PROVIDER_RATE_LIMIT";
+            case "model_unavailable", "protocol_unsupported", "provider_not_configured",
+                    "model_request_invalid", "model_auto_blocked_stale" -> "MODEL_UNSUPPORTED";
+            case "local_model_store_unavailable", "local_capacity_exceeded", "gpu_device_lost",
+                    "backend_timeout", "backend_unavailable", "request_cancelled" -> "LOCAL_EXECUTION_ERROR";
+            default -> "MODEL_UNSUPPORTED";
+        };
+    }
+    public static String failureCategory(Throwable failure) {
+        return failure(failure).failureCategory();
+    }
     /** Short public-safe Korean line paired with the categorical code. */
     public String userMessage() { return userMessage(code); }
     public static String userMessage(String code) {
@@ -68,6 +85,9 @@ public final class ModelSelectionException extends IllegalArgumentException {
         Throwable current = failure;
         for (int depth = 0; current != null && depth < 20; depth++) {
             if (current instanceof ModelSelectionException known) return known;
+            if (current instanceof java.util.concurrent.RejectedExecutionException) {
+                return new ModelSelectionException("local_capacity_exceeded");
+            }
             String policyReason = oauthOnlyPolicyReason(current);
             if (policyReason != null) return new ModelSelectionException(policyReason);
             if (current.getCause() == current) break;

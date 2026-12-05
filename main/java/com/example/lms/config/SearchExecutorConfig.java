@@ -7,11 +7,14 @@ import org.springframework.context.annotation.Configuration;
 
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Configuration
 public class SearchExecutorConfig {
@@ -28,6 +31,12 @@ public class SearchExecutorConfig {
 
     @Value("${search.executor.io.keep-alive-seconds:60}")
     private long searchIoKeepAliveSeconds;
+
+    @Value("${search.executor.cpu.workers:0}")
+    private int searchCpuWorkers = 0;
+
+    @Value("${search.executor.cpu.queue-capacity:128}")
+    private int searchCpuQueueCapacity = 128;
 
     @Value("${rag.graph.executor.workers:4}")
     private int ragGraphWorkers = 4;
@@ -85,17 +94,39 @@ public class SearchExecutorConfig {
 
     /**
      * Executor for CPU-heavy search operations.
+     * Uses a bounded queue + fail-fast AbortPolicy consistent with P6 Principle 2.
      */
     @Bean(name = "searchExecutor", destroyMethod = "shutdown")
     public ExecutorService searchExecutor() {
-        ExecutorService delegate = java.util.concurrent.Executors.newFixedThreadPool(
-                Math.max(2, Runtime.getRuntime().availableProcessors()),
-                r -> {
-                    Thread t = new Thread(r);
-                    t.setName("search-exec-" + t.getId());
-                    t.setDaemon(true);
-                    return t;
-                });
+        int workers = searchCpuWorkers > 0
+                ? Math.min(64, searchCpuWorkers)
+                : Math.max(2, Runtime.getRuntime().availableProcessors());
+        int queueCapacity = Math.min(4096, Math.max(0, searchCpuQueueCapacity));
+        java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger();
+        ThreadFactory threadFactory = r -> {
+            Thread t = new Thread(r, "search-exec-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        };
+        BlockingQueue<Runnable> queue = queueCapacity == 0
+                ? new SynchronousQueue<>()
+                : new ArrayBlockingQueue<>(queueCapacity);
+        ExecutorService delegate = new ThreadPoolExecutor(
+                workers,
+                workers,
+                0L,
+                TimeUnit.MILLISECONDS,
+                queue,
+                threadFactory,
+                new ThreadPoolExecutor.AbortPolicy()) {
+            @Override
+            protected void beforeExecute(Thread t, Runnable r) {
+                if (t.isInterrupted()) {
+                    Thread.interrupted();
+                }
+                super.beforeExecute(t, r);
+            }
+        };
         return new ContextAwareExecutorService(delegate);
     }
 
@@ -180,7 +211,43 @@ public class SearchExecutorConfig {
         int max = Math.max(core + 1, Math.max(core, searchIoMaxSize));
         long keepAlive = Math.max(0L, searchIoKeepAliveSeconds);
 
-        BlockingQueue<Runnable> q = (cap == 0) ? new SynchronousQueue<>() : new ArrayBlockingQueue<>(cap);
+        AtomicReference<ThreadPoolExecutor> poolRef = new AtomicReference<>();
+        final class EagerBoundedQueue extends ArrayBlockingQueue<Runnable> {
+            EagerBoundedQueue(int capacity) {
+                super(capacity);
+            }
+
+            @Override
+            public boolean offer(Runnable runnable) {
+                ThreadPoolExecutor pool = poolRef.get();
+                // Scale workers from core -> max BEFORE buffering into the bounded queue so
+                // outer orchestration tasks (Zero100, NovaAnalyze, SelfAsk, ExtremeZ) waiting on
+                // nested HybridWebSearchProvider submissions on searchIoExecutor cannot deadlock.
+                if (pool != null && pool.getPoolSize() < pool.getMaximumPoolSize()
+                        && pool.getActiveCount() >= pool.getPoolSize()) {
+                    return false;
+                }
+                return super.offer(runnable);
+            }
+
+            boolean offerBounded(Runnable runnable) {
+                return super.offer(runnable);
+            }
+        }
+
+        EagerBoundedQueue eagerQueue = (cap == 0) ? null : new EagerBoundedQueue(cap);
+        BlockingQueue<Runnable> q = (cap == 0) ? new SynchronousQueue<>() : eagerQueue;
+        RejectedExecutionHandler rejectionHandler = (eagerQueue == null)
+                ? new ThreadPoolExecutor.AbortPolicy()
+                : (runnable, executor) -> {
+                    if (!executor.isShutdown() && eagerQueue.offerBounded(runnable)) {
+                        if (executor.isShutdown() && eagerQueue.remove(runnable)) {
+                            throw new RejectedExecutionException("Executor shut down during queue handoff");
+                        }
+                        return;
+                    }
+                    throw new RejectedExecutionException("Task " + runnable + " rejected from " + executor);
+                };
 
         ThreadPoolExecutor ex = new ThreadPoolExecutor(
                 core,
@@ -189,7 +256,7 @@ public class SearchExecutorConfig {
                 TimeUnit.SECONDS,
                 q,
                 tf,
-                new ThreadPoolExecutor.AbortPolicy()
+                rejectionHandler
         ) {
             @Override
             protected void beforeExecute(Thread t, Runnable r) {
@@ -200,6 +267,7 @@ public class SearchExecutorConfig {
                 super.beforeExecute(t, r);
             }
         };
+        poolRef.set(ex);
 
         ex.allowCoreThreadTimeOut(true);
         return new ContextAwareExecutorService(ex);

@@ -26,6 +26,20 @@ public class CliSearchBridge {
     public CliSearchBridge(Environment env) { this.env = env; }
     public boolean enabled() { return env.getProperty("gemini.search.cli-fallback.enabled", Boolean.class, false); }
 
+    Path resolveScriptPath() {
+        String configured = env.getProperty("gemini.search.cli-script", "scripts/gemini_search_worker.py");
+        Path candidate = Path.of(configured == null || configured.isBlank()
+                ? "scripts/gemini_search_worker.py"
+                : configured.trim());
+        if (!candidate.isAbsolute()) {
+            String rootProp = env.getProperty("awx.project-root", "");
+            if (rootProp != null && !rootProp.isBlank()) {
+                candidate = Path.of(rootProp.trim()).resolve(candidate);
+            }
+        }
+        return candidate.toAbsolutePath().normalize();
+    }
+
     /** Launch at most one worker; never print captured output or error text. */
     public SearchFallbackChain.Answer search(String query, String model, Duration budget) {
         if (!enabled()) return SearchFallbackChain.Answer.failed("cli_disabled", false, false);
@@ -34,7 +48,7 @@ public class CliSearchBridge {
         Process process = null;
         Path stdout = null, stderr = null;
         try {
-            Path script = Path.of("scripts", "gemini_search_worker.py").toAbsolutePath().normalize();
+            Path script = resolveScriptPath();
             if (!Files.isRegularFile(script) || Files.isSymbolicLink(script))
                 return SearchFallbackChain.Answer.failed("cli_script_missing", false, false);
             stdout = Files.createTempFile("gemini-search-", ".json");

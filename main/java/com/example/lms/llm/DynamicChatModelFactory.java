@@ -408,6 +408,15 @@ public class DynamicChatModelFactory {
                 && !requestedModel.equals(route)) {
             throw new ModelSelectionException("model_unavailable");
         }
+        if (requestedModel != null && !requestedModel.isBlank()
+                && !java.util.Set.of("auto", "llmrouter.auto").contains(requestedModel)
+                && !route.equals(requestedModel)
+                && !route.equals(ChatGptOAuthRegistration.route(requestedModel))) {
+            com.example.lms.search.TraceStore.put("llm.gateway.fallbackReason", "preferred_model_unavailable");
+            com.example.lms.search.TraceStore.put("fallbackReason", "preferred_model_unavailable");
+            com.example.lms.search.TraceStore.put("fallbackCount", 1);
+            com.example.lms.search.TraceStore.put("modelFailureCategory", "MODEL_UNSUPPORTED");
+        }
         return route;
     }
 

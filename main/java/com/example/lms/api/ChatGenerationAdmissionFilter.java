@@ -70,6 +70,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     // Retain explicit demo rolling-window overrides alongside the token buckets.
     @Value("${chat.admission.turn-window.per-minute:0}") private int turnPerMinute;
     @Value("${chat.admission.private-development:false}") private boolean privateDevelopment;
+    @Value("${chat.admission.private-development-allowed-ports:18190}") private String privateDevelopmentAllowedPorts = "18190";
     @Value("${chat.admission.turn-window.hourly-enabled:false}") private boolean turnHourlyEnabled;
     @Value("${chat.admission.turn-window.per-hour:10}") private int turnPerHour = 10;
     @Value("${chat.admission.turn-window.max-keys:8192}") private int turnMaxKeys = 8192;
@@ -99,10 +100,38 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
             throw new IllegalStateException("chat_admission_invalid_limits");
         if (privateDevelopment && (environment == null
                 || !environment.acceptsProfiles(org.springframework.core.env.Profiles.of("local & !prod"))
-                || !"18190".equals(environment.getProperty("server.port"))
+                || !isAllowedPrivateDevPort(environment.getProperty("server.port"))
                 || !Set.of("127.0.0.1", "::1").contains(environment.getProperty("server.address", "")))) {
             throw new IllegalStateException("chat_admission_private_development_requires_local_18190");
         }
+    }
+
+    boolean isAllowedPrivateDevPort(String rawPort) {
+        if (rawPort == null || rawPort.isBlank()) {
+            return false;
+        }
+        String candidate = rawPort.trim();
+        if (!isValidPortToken(candidate)) {
+            return false;
+        }
+        String spec = (privateDevelopmentAllowedPorts == null || privateDevelopmentAllowedPorts.isBlank())
+                ? "18190"
+                : privateDevelopmentAllowedPorts;
+        for (String token : spec.split(",")) {
+            String trimmed = token.trim();
+            if (isValidPortToken(trimmed) && trimmed.equals(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidPortToken(String token) {
+        if (token == null || !token.matches("[1-9][0-9]{0,4}")) {
+            return false;
+        }
+        int port = Integer.parseInt(token);
+        return port >= 1 && port <= 65535;
     }
     @Override protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = path(request);

@@ -805,15 +805,19 @@ public class QueryTransformer {
 
         timeoutMs = applyMinLiveBudgetCap(timeoutMs);
 
+        java.util.concurrent.atomic.AtomicBoolean createdNew = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicReference<Future<?>> createdTaskRef = new java.util.concurrent.atomic.AtomicReference<>();
         CompletableFuture<String> fut = joinedInflight != null ? joinedInflight : inflight.computeIfAbsent(flightKey, p -> {
+            createdNew.set(true);
             CompletableFuture<String> created = new CompletableFuture<>();
             ExecutorService ex = (llmFastExecutor != null) ? llmFastExecutor : ForkJoinPool.commonPool();
+            FutureTask<Void> task = null;
 
             try {
                 // Keep the cancellable handle owned by QueryTransformer. Executor bean wrappers
                 // intentionally shield submit() futures from interrupts, while execute() still
                 // preserves their context propagation around this FutureTask.
-                FutureTask<Void> task = new FutureTask<>(ContextPropagation.wrap(() -> {
+                task = new FutureTask<>(ContextPropagation.wrap(() -> {
                     try {
                         String out = runLLM(prompt);
                         created.complete(out == null ? "" : out);
@@ -827,17 +831,17 @@ public class QueryTransformer {
                         created.complete("");
                     }
                 }), null);
-                inflightTasks.put(p, task);
-                ex.execute(task);
+                final FutureTask<Void> ownedTask = task;
+                createdTaskRef.set(ownedTask);
+                inflightTasks.put(p, ownedTask);
+                ex.execute(ownedTask);
                 // ✅ UAW: Force Kill (좀비 inflight 강제 차단)
                 long killMs = Math.max(1L, inflightTimeoutMs);
                 CompletableFuture.runAsync(ContextPropagation.wrap(() -> {
                     if (created.isDone())
                         return;
-                    Future<?> toCancel = inflightTasks.get(p);
-                    if (toCancel != null) {
-                        toCancel.cancel(true);
-                    }
+                    ownedTask.cancel(true);
+                    inflightTasks.remove(p, ownedTask);
 
                     // MERGE_HOOK:PROJ_AGENT::QT_FORCEKILL_MARKSOFT_V1
                     // QueryTransformer는 옵션 전처리 단계이므로 force-kill을 aux-down으로 과대 승격하지 않는다.
@@ -860,21 +864,49 @@ public class QueryTransformer {
                     }
                     created.complete("");
                 }), CompletableFuture.delayedExecutor(killMs, TimeUnit.MILLISECONDS));
+            } catch (java.util.concurrent.RejectedExecutionException rex) {
+                if (task != null) {
+                    inflightTasks.remove(p, task);
+                }
+                AuxDownTracker.markSoft("query-transformer:cachedLlm", "local-saturation");
+                try {
+                    TraceStore.put("aux.queryTransformer", "local-saturation");
+                    TraceStore.put("aux.queryTransformer.localSaturation", true);
+                } catch (Throwable ignore) {
+                    traceSuppressed("localSaturation.trace");
+                }
+                created.complete("");
             } catch (Exception e) {
-                TraceStore.put("qtx.suppressed.forceKillSchedule", true);
+                if (task != null) {
+                    inflightTasks.remove(p, task);
+                }
+                try {
+                    TraceStore.put("qtx.suppressed.forceKillSchedule", true);
+                } catch (Throwable ignore) {
+                    traceSuppressed("forceKillSchedule.trace");
+                }
                 created.complete("");
             }
+            return created;
+        });
 
-            // ✅ Single-flight 유지 + 백그라운드 완료 시 캐시에 남겨 다음 요청 가속
-            created.whenComplete((r, e) -> {
-                inflight.remove(p, created);
-                inflightTasks.remove(p);
+        // Register completion cleanup OUTSIDE computeIfAbsent so synchronous completion
+        // (e.g. local executor rejection or inline test executor) never triggers
+        // ConcurrentHashMap Recursive update while the bin ReservationNode is held.
+        // Conditional 2-arg remove(flightKey, owned) prevents a delayed prior cleanup
+        // from evicting a successor request's task handle on the same key (SOL #5 C3 check).
+        if (createdNew.get()) {
+            fut.whenComplete((r, e) -> {
+                inflight.remove(flightKey, fut);
+                Future<?> owned = createdTaskRef.get();
+                if (owned != null) {
+                    inflightTasks.remove(flightKey, owned);
+                }
                 if (r != null && !r.isBlank()) {
                     llmCache.put(cacheKey, r);
                 }
             });
-            return created;
-        });
+        }
 
         try {
             String out = fut.get(timeoutMs + 200L, TimeUnit.MILLISECONDS);

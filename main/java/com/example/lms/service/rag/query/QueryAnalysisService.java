@@ -214,6 +214,16 @@ public class QueryAnalysisService {
             Thread.currentThread().interrupt();
             log.warn("[QueryAnalysis] Interrupted while analyzing query; owned task cancellation requested");
             return QueryAnalysisResult.empty(userQuery);
+        } catch (java.util.concurrent.RejectedExecutionException rex) {
+            try {
+                TraceStore.putIfAbsent("queryAnalysis.bypassed", "true");
+                TraceStore.putIfAbsent("queryAnalysis.reason", "local-saturation");
+                TraceStore.put("queryAnalysis.localSaturation", true);
+            } catch (RuntimeException ignore) {
+                // best-effort trace
+            }
+            log.warn("[AWX][query-analysis] local executor saturated failureReason={} errorType={} queryHash12={} queryLength={}",
+                    "local-saturation", safeErrorType(rex), SafeRedactor.hash12(userQuery), userQuery == null ? 0 : userQuery.length());
         } catch (Exception e) {
             log.warn("[AWX][query-analysis] analysis failed failureReason={} errorType={} queryHash12={} queryLength={}",
                     "analysis-error", safeErrorType(e), SafeRedactor.hash12(userQuery), userQuery == null ? 0 : userQuery.length());
