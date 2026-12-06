@@ -54,6 +54,23 @@ import static org.mockito.Mockito.when;
 class HybridWebSearchProviderBoundedFallbackTest {
 
     @Test
+    void publicLightKeepsHiringResultsWhenColloquialTermsDifferFromPostingLanguage() {
+        TraceStore.putInternal("web.publicLight", true);
+        String query = "site:jobs.example.org 현재 RAG쪽 일자리 많냐?";
+        var brave = usableBrave();
+        String posting = "RAG개발 백엔드 엔지니어 채용\nURL: https://jobs.example.org/posting/123";
+        String tutorial = "RAG 파이프라인 개념과 예제\nURL: https://jobs.example.org/blog/123";
+        String unrelated = "회계 담당자 채용\nURL: https://jobs.example.org/posting/456";
+        String substringOnly = "Storage 엔지니어 채용\nURL: https://jobs.example.org/posting/678";
+        String differentSource = "RAG 백엔드 엔지니어 모집\nURL: https://other.example.org/posting/123";
+        assertFalse(HybridWebSearchProvider.hasSufficientPublicCoverage(query, List.of(substringOnly), 1));
+        org.mockito.Mockito.doReturn(com.example.lms.service.web.BraveSearchResult.ok(
+                List.of(tutorial, unrelated, substringOnly, differentSource, posting), 0)).when(brave).searchWithMeta(query, 3);
+
+        assertEquals(List.of(posting), publicLightResult(boundedProvider(null, brave, null), query));
+    }
+
+    @Test
     void siteFilterHostNamesDoNotSatisfyPublicEvidenceFloor() {
         TraceStore.putInternal("web.publicLight", true);
         var brave = usableBrave();

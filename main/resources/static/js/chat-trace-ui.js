@@ -213,9 +213,18 @@
       if (typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(value)
         && !/^(sk-|AIza|eyJ)/.test(value)) summary[key] = value;
     }
-    for (const key of ["prompt.citableEvidenceCount", "finalAnswer.publicEvidenceCount"]) {
+    for (const key of ["prompt.citableEvidenceCount", "finalAnswer.publicEvidenceCount",
+      "rag.lineage.retrievedCount", "rag.lineage.graphRetrievedCount", "rag.lineage.promptEvidenceCount",
+      "execution.events.count"]) {
       const count = observedCount(facts?.[key] ?? fields?.[key]);
       if (count !== null) summary[key] = String(count);
+    }
+    if (typeof facts?.["rag.lineage.silentDrop"] === "boolean") {
+      summary.lineageSilentDrop = facts["rag.lineage.silentDrop"];
+    }
+    if (typeof facts?.["rag.lineage.status"] === "string"
+      && /^[A-Z0-9_]{2,40}$/.test(facts["rag.lineage.status"])) {
+      summary.lineageStatus = facts["rag.lineage.status"];
     }
     if (Array.isArray(receipt?.stages)) {
       const controller = receipt.stages.find(row => row?.stage === "stream_delivery"
@@ -534,6 +543,13 @@
     const codex = codexSearchLabel(summary);
     if (codex) state.overview.textContent += " · Codex 검색: " + codex;
     if (summary.agentVerification) state.overview.textContent += " · 에이전트 검증: " + summary.agentVerification;
+    if (summary.lineageStatus) {
+      state.overview.textContent += " · 근거 계보: " + summary.lineageStatus
+        + (summary.lineageSilentDrop === true ? " (누락 감지)" : "");
+    }
+    if (summary["execution.events.count"] != null) {
+      state.overview.textContent += " · 실행 이벤트: " + summary["execution.events.count"] + "건";
+    }
     const overall = summary.subsystems?.overallState;
     if (subsystemLabels.has(overall)) state.overview.textContent += " · 하위상태: " + subsystemLabels.get(overall);
     if (summary.novaAnalyzeTimedOut) state.overview.textContent += " · NovaAnalyze: 시간 초과";
@@ -550,6 +566,7 @@
       mergeOverviewFields(summary, fields);
       mergeCompression(summary, fields);
       if (fields?.executionTrace?.facts) summary.executionTrace = fields.executionTrace;
+      if (Array.isArray(fields?.executionEvents)) summary.executionEvents = fields.executionEvents.slice(0, 32);
       if (Array.isArray(fields?.traceEvidence)) summary.traceEvidence = fields.traceEvidence.slice(0, 16);
       const projector = window.AwxChatMechanismProjection;
       if (projector?.buildMechanismProjection) {

@@ -1,7 +1,7 @@
 # Three-zone orchestration architecture (Fixed Core / Fluid Adaptive / Experimental Sandbox)
 schemaVersion: awx.orchestration-zones.v1
-updatedKst: "2026-11-28"
-architectureSource: data/agent-handoff/orch-stabilize-20261127/SOL1_MASTER_DESIGN.md
+updatedKst: "2026-12-06"
+architectureSource: docs/ops/adaptive-arch-20261206/FINAL_REPORT.md
 
 zones:
   fixed_core:

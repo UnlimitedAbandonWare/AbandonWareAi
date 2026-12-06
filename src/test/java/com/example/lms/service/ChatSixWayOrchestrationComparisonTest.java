@@ -152,8 +152,10 @@ class ChatSixWayOrchestrationComparisonTest {
         assertThat(released.content()).contains("버튜버/아티스트");
 
         var webDocs = List.of(
-                Content.from(TextSegment.from("헤비 개요 설명", Metadata.from(Map.of("url", legacyCitation.source())))),
-                Content.from(TextSegment.from("Hebi guide", Metadata.from(Map.of("url", codexCitation.source())))));
+                Content.from(TextSegment.from(bounded.snippets().get(0),
+                        Metadata.from(Map.of("url", legacyCitation.source())))),
+                Content.from(TextSegment.from(bounded.snippets().get(1),
+                        Metadata.from(Map.of("url", codexCitation.source())))));
         ChatWorkflow.recordAnswerSubsystemStates(true, true, List.of(), List.of(), webDocs,
                 true, evidence, released, false, false, true);
 
@@ -292,6 +294,29 @@ class ChatSixWayOrchestrationComparisonTest {
                 .containsEntry("chat.subsystem.overallState", "PARTIAL_WITH_RESIDUAL_FAILURE")
                 .containsEntry("web.codex.rescuedLegacyFailure", true)
                 .containsEntry("rag.attribution.contributingLanes", "CODEX_WEB");
+    }
+
+    @Test
+    void vectorSeparatesSkippedUnobservedAndCompletedEmpty() {
+        var release = new ChatWorkflow.FinalVerificationReleaseDecision("답변", "APPROVE",
+                "verification_passed", true, false, true);
+        for (var test : Map.of("NOT_RUN", "SKIPPED_BY_POLICY", "ZERO", "EXECUTED_NO_EVIDENCE",
+                "FILTER_ZERO", "EXECUTED_NO_EVIDENCE", "UNKNOWN", "", "missing", "").entrySet()) {
+            String outcome = test.getKey();
+            var receipt = new java.util.LinkedHashMap<String, Object>();
+            receipt.put("outcome", outcome);
+            receipt.put("storeAttempts", "NOT_RUN".equals(outcome) ? 0 : 1);
+            receipt.put("storeResponses", "NOT_RUN".equals(outcome) || "UNKNOWN".equals(outcome) ? 0 : 1);
+            if ("ZERO".equals(outcome) || "FILTER_ZERO".equals(outcome)) {
+                receipt.put("rawMatchCount", "ZERO".equals(outcome) ? 0 : 3);
+                receipt.put("keptCount", 0);
+            }
+            TraceStore.put("vector.retrieval.executions.v1", "missing".equals(outcome) ? null : List.of(receipt));
+            ChatWorkflow.recordAnswerSubsystemStates(false, true, List.of(), List.of(), List.of(),
+                    false, List.of(), release, false, false, true);
+            assertThat(TraceStore.get("chat.subsystem.vectorRagState")).as(outcome)
+                    .isEqualTo(test.getValue().isEmpty() ? null : test.getValue());
+        }
     }
 
     @Test

@@ -254,3 +254,37 @@ def test_journal_scanner_diagnostic_stderr_does_not_pollute_recall(tmp_path, git
     experience.recall(tmp_path, targets="src/retriever.py")
 
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("phrase", ["fixture not passed", "never passed", "not green", "never verified"])
+def test_negated_pass_phrases_never_mark_rows_verified(tmp_path, git_rows, phrase):
+    row = git_row("a")
+    row["trailers"] = {"Acceptance": [phrase]}
+    git_rows.append(row)
+
+    result = experience.recall(tmp_path, targets="src/retriever.py")
+
+    assert "verified" not in result["entries"][0]
+
+
+def test_dedupe_provenance_collapses_same_commit_summaries_and_ranks_verified_first(tmp_path, git_rows, monkeypatch):
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    verified_row = git_row("a", day=1)
+    verified_row["trailers"] = {"Acceptance": ["verified-by-pytest"]}
+    unverified_newer = git_row("b", day=2)
+    git_rows.extend([verified_row, unverified_newer])
+    monkeypatch.setattr(experience, "recent_journals", lambda *args, **kwargs: [{
+        "taskId": "jrn-a",
+        "purpose": "Repair retrieval journal copy",
+        "result": "verified",
+        "events": [{"text": f"AUTO:committed={sha_a}"}],
+        "plannedScope": ["src/retriever.py"],
+        "updatedAtUtc": "2026-01-03T00:00:00+00:00",
+    }])
+    write_memsync(tmp_path, "Repair retrieval memsync copy", commits=[sha_a])
+
+    deduped = experience.recall(tmp_path, targets="src/retriever.py", dedupe_provenance=True)
+    assert [r["ref"] for r in deduped["entries"]] == [sha_a, sha_b]
+    assert deduped["entries"][0]["dedupCollapsedCount"] == 2
+

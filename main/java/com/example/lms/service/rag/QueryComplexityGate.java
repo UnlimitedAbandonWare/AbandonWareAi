@@ -79,17 +79,19 @@ public class QueryComplexityGate {
             }
         }
 
-        // (A) 매우 짧거나 직접 검색 연산자 포함 → SIMPLE
-        // 길이 임계치 24 → 16: 짧은 키워드성 질의는 SIMPLE 취급
-        if (s.length() <= 16 || DIRECT_SEARCH.matcher(s).find()) {
+        // (A) 다중 의문문('?' 2개 이상)은 길이나 직접 검색 키워드와 무관하게 복합 질의로 분류 (d09 R-GATE-DIVERGENCE 해소)
+        long questionMarks = s.chars().filter(ch -> ch == '?' || ch == '？').count();
+        if (questionMarks >= 2) {
+            return Level.COMPLEX;
+        }
+        boolean multi = MULTI_CLAUSE.matcher(s).find();
+        if (s.length() <= 16 || (DIRECT_SEARCH.matcher(s).find() && !multi && s.length() <= 48)) {
             return Level.SIMPLE;
         }
 
         // (B) 구어체 힌트, 다수의 WH 힌트, 혹은 다중 문장 분절 → COMPLEX
         int hintHits = (int) COLLOQUIAL_HINTS.stream().filter(s::contains).count();
         int whHits   = (int) WH_WORDS.stream().filter(s::contains).count();
-        boolean multi = MULTI_CLAUSE.matcher(s).find()
-                || s.chars().filter(ch -> ch == '?').count() >= 2;
 
         if (hintHits >= 1 || whHits >= 2 || multi) {
             return Level.COMPLEX;

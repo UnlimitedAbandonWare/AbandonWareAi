@@ -268,7 +268,7 @@ Set-Location C:\\AbandonWare\\demo-1\\demo-1\\src
 외부 API: 0회 (실호출 0)
 ledger: {ledger_path}
 SSOT: DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61 준수 (우선순위: 1순위 AUTH > 2순위 API > 3순위 로컬 하네스)
-Model: swe-2-max (max-token-saturation: 최소 8192 토큰 이상 깊은 추론)
+Model policy: Use the managed Free Devin model selected by the dispatcher.
 
 ## 한 줄 목표
 [Devin Fleet 7 - Worker {wid}] {title}

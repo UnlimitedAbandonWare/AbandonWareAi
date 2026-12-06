@@ -61,7 +61,17 @@ public class GeneralGraphVectorGate {
         if (gate == null || requested == null || !requested.memoryEnabled()) return Optional.empty();
         GeneralGraphScope stored = claim(meta);
         if (stored == null || !stored.indexNamespace().equals(requested.indexNamespace())) return Optional.empty();
-        return gate.current(requested, meta).map(gate.authority::evidenceContent);
+        return gate.current(requested, meta).flatMap(evidence -> gate.project(requested, evidence, meta));
+    }
+
+    private Optional<Content> project(GeneralGraphScope scope, MemoryEvidence evidence, Map<String, Object> meta) {
+        if (GeneralGraphSourceAuthority.sourceAttachmentId(evidence.sourceId()) == null) {
+            return Optional.of(authority.evidenceContent(evidence));
+        }
+        String chunkId = value(meta, VectorMetaKeys.META_CHUNK_ID);
+        if (chunkId.isBlank()) return Optional.empty();
+        var reference = new KgChunk.SourceRef(evidence.sourceId(), evidence.sourceRevision(), chunkId);
+        return authority.attachmentContents(evidence, scope, reference).stream().findFirst();
     }
 
     private Optional<MemoryEvidence> current(GeneralGraphScope scope, Map<String, Object> meta) {

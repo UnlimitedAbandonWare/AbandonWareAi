@@ -33,6 +33,7 @@ DEFAULT_CAP = 3072
 MAX_LINE = 120
 MAX_SUMMARY = 240
 MAX_RECEIPTS = 8
+MAX_LINE_DIGITS = 12
 ATIF_EXPORT_MAX_BYTES = 8 * 1024 * 1024
 
 SECRET_RE = re.compile(
@@ -50,7 +51,7 @@ SECRET_LINE_RE = re.compile(
     r"api[_-]?key|secret|passwd|password|-----BEGIN [A-Z ]*PRIVATE KEY",
     re.I,
 )
-LINE_REF_RE = re.compile(r"(?P<path>[\w.\-/\\]+\.\w{1,8}):(?P<line>\d+)")
+LINE_REF_RE = re.compile(r"(?P<path>[\w.\-/\\]+\.\w{1,8}):(?P<line>[\d\u00b2\u00b3\u00b9]+)")
 EXIT_RE = re.compile(r"(?:->\s*)?exit(?:\s+code)?\s+(-?\d+)", re.I)
 
 
@@ -116,15 +117,19 @@ def find_anchor_line(lines, anchor_text, declared_line):
     return None
 
 
-def evidence_line_ref(result, fname):
+def evidence_line_raw(result, fname):
     name = fname.replace("\\", "/").split("/")[-1].lower()
     for ev in result.get("evidence") or []:
         if not isinstance(ev, str):
             continue
         for m in LINE_REF_RE.finditer(ev):
             if m.group("path").replace("\\", "/").lower().endswith(name):
-                return int(m.group("line"))
+                return m.group("line")
     return None
+
+
+def evidence_line_ref(result, fname):
+    return _parse_positive_line_no(evidence_line_raw(result, fname))
 
 
 def make_excerpt(lines, center, radius):
@@ -137,6 +142,19 @@ def make_excerpt(lines, center, radius):
             {"n": n, "t": safe_line(lines[n - 1])} for n in range(start, end + 1)
         ],
     }
+
+
+def _parse_positive_line_no(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= 10**MAX_LINE_DIGITS else None
+    if isinstance(value, str):
+        s = value.strip()
+        if 1 <= len(s) <= MAX_LINE_DIGITS and s.isascii() and s.isdigit():
+            n = int(s)
+            return n if n >= 1 else None
+    return None
 
 
 def file_entry(fname, repo_root, run_dir, result, radius):
@@ -154,13 +172,18 @@ def file_entry(fname, repo_root, run_dir, result, radius):
         return entry
     entry["lineCount"] = len(lines)
     anchor_text = result.get("anchor") or ""
-    declared = result.get("line") or evidence_line_ref(result, fname)
-    center = find_anchor_line(lines, anchor_text, int(declared) if declared else None)
-    if center is None:
-        center = min(len(lines), int(declared or 1))
+    raw_declared = result.get("line") if result.get("line") is not None else evidence_line_raw(result, fname)
+    declared_int = _parse_positive_line_no(raw_declared)
+    raw_declared_invalid = (raw_declared is not None and raw_declared != "" and declared_int is None)
+    found_center = (
+        None
+        if raw_declared_invalid
+        else find_anchor_line(lines, anchor_text, declared_int)
+    )
+    center = min(len(lines), declared_int or 1) if found_center is None else found_center
     entry["excerpt"] = make_excerpt(lines, center, radius)
     entry["anchorVerified"] = bool(
-        anchor_text and declared and center == int(declared)
+        anchor_text and declared_int is not None and found_center is not None and found_center == declared_int
     )
     return entry
 
@@ -189,16 +212,35 @@ def verify_packet(packet, result):
     files = packet["changedFiles"]
     missing = [f["path"] for f in files if f.get("missing")]
     declared_sha = (result.get("sha256") or "").lower()
+    postimages = result.get("postimages") if isinstance(result.get("postimages"), dict) else (
+        result.get("fileSha256") if isinstance(result.get("fileSha256"), dict) else None
+    )
     sha_match = None
-    if declared_sha and files:
-        sha_match = any(f.get("sha256") == declared_sha for f in files)
+    if postimages:
+        norm_post = {str(k).replace("\\", "/").strip("/"): str(v or "").lower() for k, v in postimages.items()}
+        if files and all(f["path"] in norm_post for f in files) and len(norm_post) == len(files):
+            sha_match = all(not f.get("missing") and f.get("sha256") == norm_post[f["path"]] for f in files)
+        else:
+            sha_match = False
+    elif declared_sha and files:
+        # Require ALL changed files to match declared_sha (prevents 1-of-2 partial hash match returning True)
+        sha_match = all(not f.get("missing") and f.get("sha256") == declared_sha for f in files)
     if result.get("declaredSha256Match") is False:
         sha_match = False
+    anchors = [f for f in files if "anchorVerified" in f]
+    anchors_ok = all(f["anchorVerified"] for f in anchors) if anchors else None
+    anchor_claim_present = bool(
+        result.get("anchor")
+        or result.get("line") is not None
+        or "anchor" in result
+        or "line" in result
+        or any(evidence_line_raw(result, f["path"]) is not None for f in files if not f.get("missing"))
+    )
+    explicit_anchor_failed = bool(anchor_claim_present and anchors_ok is False)
     blocked = result.get("accepted") is False or sha_match is False
     verification_status = "blocked" if blocked else "unverified"
-    if not blocked and result.get("accepted") is True and sha_match is True and not missing:
+    if not blocked and result.get("accepted") is True and sha_match is True and not missing and not explicit_anchor_failed:
         verification_status = "verified"
-    anchors = [f for f in files if "anchorVerified" in f]
     return {
         "filesOk": not missing,
         "missingFiles": missing,
@@ -206,7 +248,7 @@ def verify_packet(packet, result):
         "acceptanceBlocked": blocked,
         "verificationStatus": verification_status,
         "anchorsChecked": len(anchors),
-        "anchorsOk": all(f["anchorVerified"] for f in anchors) if anchors else None,
+        "anchorsOk": anchors_ok,
     }
 
 

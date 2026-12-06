@@ -14,10 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from devin_free_model_policy import managed_model_id
 from devin_offload_cli import RUN_ID_RE, TERMINAL_STATES, run_devin_sub
 
 SCHEMA = "awx.public-web-research.v1"
-MODEL = "swe-2-max"
+MODEL = managed_model_id()
 MAX_WORKERS = 20
 BUDGETS = {"quick": 45, "parallel": 90, "deep": 120}
 SOURCE_TYPES = {"official-doc", "official-release", "upstream-repository", "primary-research", "official-data"}

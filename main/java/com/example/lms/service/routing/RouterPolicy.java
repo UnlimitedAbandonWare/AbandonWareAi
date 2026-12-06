@@ -30,6 +30,9 @@ public class RouterPolicy {
     @Value("${router.moe.tokens-threshold:280}")
     private int tokensThreshold;
 
+    @Value("${router.moe.legacy-token-only-promotion:false}")
+    private boolean legacyTokenOnlyPromotion;
+
     /**
      * Complexity threshold for MOE promotion.  Complexity scores in the
      * range [0,1] above this value trigger an upgrade.
@@ -115,16 +118,15 @@ public class RouterPolicy {
         if (s == null) {
             return false;
         }
-        // Check per-metric thresholds.  Promotion occurs when any of the
-        // individual heuristics exceed their respective thresholds.  Note
-        // that complexity is no longer used directly for promotion; the
-        // combined evidence/uncertainty heuristics provide a more robust
-        // signal.  Complexity remains tunable via the property but is
-        // ignored here to simplify routing.
+        // Check per-metric thresholds. The token cap requires a complexity
+        // or evidence signal unless legacy token-only promotion is enabled.
         if (s == null) {
             return false;
         }
-        if (s.maxTokens() >= tokensThreshold) {
+        boolean tokenCombinationSignal = s.complexity() >= complexityThreshold
+                || s.theta() >= webEvidenceThreshold;
+        if (tokensThreshold <= s.maxTokens()
+                && (legacyTokenOnlyPromotion || tokenCombinationSignal)) {
             return true;
         }
         if (s.uncertainty() >= uncertaintyThreshold) {

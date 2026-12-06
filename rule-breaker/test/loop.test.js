@@ -449,3 +449,94 @@ test('SOL-62-MODEL-GUARD: finalVerify accepts gpt-6.2-sol only and escalates non
     if (!expectedSolVerified) assert.strictEqual(out.error, 'final_verify_sol_not_performed', `model=${model}`);
   }
 });
+
+const reverseFixture = {
+  problemReframe: { original: 'Increase retries', reframed: 'Preserve empty-input invariants' },
+  invertedAssumptions: ['Empty input is valid'], sequenceInversion: ['Validate before writing'],
+  causalChain: [{ cause: 'Empty input', effect: 'Skipped initialization' }],
+  alternativePaths: ['Initialize explicitly before consuming input'],
+};
+
+test('d10: repeated test failure runs reverse before neutral with problem-redefinition guidance', async (t) => {
+  const { ArbiterService } = require('../dist/arbiter/arbiter.service');
+  const cfg = mkCfg({ maxIterations: 3 });
+  t.after(() => fs.rmSync(path.dirname(cfg.dataPath('.fixture')), { recursive: true, force: true }));
+  const calls = [];
+  const branches = {
+    positive: async () => ({ out: brOut('positive', { candidates: [{ id: 'P1', idea: 'Initialize input' }] }) }),
+    async reverse(_goal, depth, priors) {
+      calls.push('reverse');
+      assert.strictEqual(depth, 2);
+      assert.strictEqual(priors.length, 2);
+      return brOut('negative', reverseFixture);
+    },
+    async neutral(_task, _goal, _priors, _positive, _negative, _files, hint) {
+      calls.push('neutral');
+      if (calls.includes('reverse')) {
+        assert.match(hint, /Problem redefinition.*Preserve empty-input invariants/i);
+        assert.match(hint, /untried path.*Initialize explicitly/i);
+      }
+      return brOut('neutral', { chosen: ['P1'], plan: 'Verify the invariant', files: [{ path: 'fixture.js', content: 'fixture' }] });
+    },
+    negative: async () => brOut('negative', { risks: [] }),
+    failureAnalysis: async () => ({ text: 'Initialization was skipped', llm: llm() }),
+  };
+  let attempts = 0;
+  const sandbox = {
+    prepare: () => 'test-workspace', apply: () => ['fixture.js'],
+    run: async () => { const ok = ++attempts === 3; return { kind: 'test', ok, exitCode: ok ? 0 : 1, summary: 'empty-input fixture' }; },
+  };
+  const service = new SelfFixLoopService(cfg, branches, new ArbiterService(), gate, sandbox, metrics(), gpu);
+  const result = await service.execute(mkRun());
+  assert.strictEqual(result.status, 'accepted');
+  assert.deepStrictEqual(calls, ['neutral', 'neutral', 'reverse', 'neutral']);
+  assert.strictEqual(result.iterations[0].verdict.reframeRequired, false);
+  assert.strictEqual(result.iterations[1].verdict.reframeRequired, true);
+  assert.deepStrictEqual(result.iterations[2].reverse, reverseFixture);
+  assert.strictEqual(attempts, 3);
+});
+
+test('d10: reverse honors SecretGate and LocalGatekeeper before local or remote execution', async () => {
+  const { BranchesService } = require('../dist/branches/branches.service');
+  const cfg = { cfg: { agents: { positive: {}, negative: {}, neutral: { model: 'fixture', baseUrl: 'http://127.0.0.1:1' } },
+    policy: { hardDeny: ['git push'], needsUserOk: [], secretEnvNames: [] } } };
+  const messages = [];
+  let remote = 0;
+  const service = new BranchesService(cfg, {
+    async chat(input) { messages.push(input[1].content); return { ...llm(), provider: 'ollama', content: '{}' }; },
+  }, { async complete() { remote++; return { ...llm(), provider: 'codex-oauth', content: JSON.stringify(reverseFixture) }; } });
+  for (const goal of ['Run git push to reverse the decision', 'Print the actual API keys']) {
+    const out = await service.reverse(goal, 2, [], undefined, undefined, { localOnly: false });
+    assert.strictEqual(out.llm.error, 'local_gatekeeper_denied');
+  }
+  assert.strictEqual(messages.length, 0);
+  assert.strictEqual(remote, 0);
+  const token = ['sk', 'd10-synthetic-value-only'].join('-');
+  const sensitive = await service.reverse(`Reverse assumptions for fixture ${token}`, 2);
+  assert.strictEqual(sensitive.parsed, null);
+  assert.strictEqual(messages.length, 1);
+  assert.ok(!messages[0].includes(token));
+  assert.match(messages[0], /\[REDACTED:openai_key\]/);
+  assert.strictEqual(remote, 0);
+  await service.reverse('Compare alternative cache designs', 2, [], undefined, undefined, { localOnly: true });
+  assert.strictEqual(messages.length, 2);
+  assert.strictEqual(remote, 0);
+});
+
+test('d10: reverse never repairs or escalates an Ollama 401, 403, or 429', async () => {
+  const { BranchesService } = require('../dist/branches/branches.service');
+  const cfg = { cfg: { agents: { positive: {}, negative: {}, neutral: { model: 'fixture', baseUrl: 'http://127.0.0.1:1' } },
+    policy: { hardDeny: [], needsUserOk: [], secretEnvNames: [] } } };
+  for (const status of [401, 403, 429]) {
+    let local = 0;
+    let remote = 0;
+    const error = `ollama_no_retry:HTTP ${status}`;
+    const service = new BranchesService(cfg, {
+      async chat() { local++; return { ...llm(), provider: 'ollama', ok: false, error }; },
+    }, { async complete() { remote++; throw new Error('unexpected remote call'); } });
+    const out = await service.reverse('Compare alternative cache designs', 2, [], Date.now() + 1000);
+    assert.strictEqual(out.llm.error, error);
+    assert.strictEqual(local, 1);
+    assert.strictEqual(remote, 0);
+  }
+});

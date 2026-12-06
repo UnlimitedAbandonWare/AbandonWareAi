@@ -1,0 +1,932 @@
+package com.example.lms.gptsearch.decision;
+
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.CandidateTier;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.Complexity;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.ConditionalRule;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.Coverage;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.DecisionSource;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.ForbiddenAction;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.Intent;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.OutputFormat;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.Purpose;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.ReasoningEffort;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.RecordCategory;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TimeScope;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.Verbosity;
+import com.example.lms.gptsearch.dto.SearchMode;
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import com.example.lms.nlp.QueryIntentSignals;
+import com.example.lms.service.FollowUpTopicCarryoverHelper;
+import com.example.lms.service.NoEvidenceChatFallback;
+import com.example.lms.service.guard.PIISanitizer;
+import com.example.lms.service.guard.SensitiveTopicDetector;
+import dev.langchain4j.data.message.SystemMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.request.ChatRequest;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Constraint-based dynamic routing engine implementing:
+ * <ol>
+ *   <li>10-way session record provenance classification &amp; {@code /chat} anti-developer-bias fencing</li>
+ *   <li>Bounded Korean phonetic/ASR normalization &amp; right-most inline self-repair</li>
+ *   <li>Personal experiential vs. external current time-scope disambiguation</li>
+ *   <li>3-way GraphRAG separation (general concept vs. external trend/research vs. internal homepage architecture)</li>
+ *   <li>6-level priority conflict resolution:
+ *       {@code P1 Security/Auth > P2 Explicit User Prohibition/Shape > P3 Fact/Tool Gate > P4 Completeness > P5 Model Fitness > P6 Latency/Cost}</li>
+ *   <li>Optional OpenAI Structured Outputs refinement clamped strictly by P1–P3 deterministic invariants</li>
+ * </ol>
+ */
+@Service
+public class ConstraintRoutingResolver {
+
+    @FunctionalInterface
+    public interface StructuredRoutingPort {
+        RoutingConstraintDecision evaluateStructured(String rawQuery, String normalizedQuery);
+    }
+
+    // --- 1. Phonetic / Korean ASR & Typo Normalization (applied only outside protected spans) ---
+    private static final List<Map.Entry<Pattern, String>> PHONETIC_ASR_RULES = List.of(
+            Map.entry(Pattern.compile("(?iu)그래프\\s*(?:그\\s*)?(?:레그|래그)(?![림리])"), "GraphRAG"),
+            Map.entry(Pattern.compile("(?iu)오픈\\s*에이\\s*아이"), "OpenAI"),
+            Map.entry(Pattern.compile("(?iu)랭\\s*체인\\s*(?:포\\s*제이|4j)"), "LangChain4j"),
+            Map.entry(Pattern.compile("(?iu)쿠버\\s*네틱스"), "Kubernetes"),
+            Map.entry(Pattern.compile("(?iu)자바\\s*스크립드"), "JavaScript"),
+            Map.entry(Pattern.compile("(?iu)타입\\s*스크립드"), "TypeScript"),
+            Map.entry(Pattern.compile("(?iu)포스트\\s*그레스\\s*큐엘"), "PostgreSQL"),
+            Map.entry(Pattern.compile("(?iu)(?<![가-힣A-Za-z])에이\\s*피\\s*아이(?![가-힣A-Za-z])"), "API")
+    );
+    private static final Pattern PROTECTED_URL_OR_PATH = Pattern.compile(
+            "(?iu)(?:https?://\\S+|(?:[A-Za-z]:\\\\|/(?:Users|home|var|etc|opt|src|main|test)/)\\S+)");
+    private static final Pattern QUOTED_OR_CODE_SPAN = Pattern.compile(
+            "(?is)(?:```.*?```|`[^`\\r\\n]+`|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|「[^」\\r\\n]*」|『[^』\\r\\n]*』)");
+    private static final Pattern NEGATED_VERBOSITY_PHRASE = Pattern.compile(
+            "(?iu)(?:짧게|간단히|간결하게|핵심만|요약해서|자세히|자세하게|상세히|상세하게|깊게|길게|구체적으로)"
+                    + "\\s*(?:(?:설명|답변|작성|정리|요약|말)?\\s*하지\\s*(?:말고|마(?:요|세요)?|않고)|말고)");
+    private static final Pattern NEGATED_FORMAT_PHRASE = Pattern.compile(
+            "(?iu)(?:(?:비교표|테이블|표|목록|리스트|불릿|번호\\s*목록|JSON)(?:로|으로)?\\s*"
+                    + "(?:(?:작성|정리|요약|만들|출력|표시)?\\s*하지\\s*(?:말고|마(?:요|세요)?|않고)|말고|없이(?!\\s*글로))|"
+                    + "(?:비교표|테이블|표|번호\\s*목록|목록|리스트|불릿)(?:은|는|을|를)?\\s*취소하고)");
+    private static final Pattern EXPLICIT_NO_PRIOR_CONTEXT = Pattern.compile(
+            "(?iu)(?:이전\\s*대화|앞선\\s*대화|직전\\s*대화|다른\\s*대화의\\s*자료)(?:나\\s*첨부)?(?:는|은|를|을)?\\s*"
+                    + "(?:참조|참고|사용|가져오)(?:하)?(?:지|진)\\s*(?:말고|마(?:요|세요)?|않고)");
+
+    // --- 2. 10-Category Session Provenance & Anti-Developer-Bias Patterns ---
+    private static final Pattern CLI_INJECTED_BLOCK = Pattern.compile(
+            "(?is)^\\s*(?:<environment_context>|<permissions\\s+instructions>|<collaboration_mode>|"
+                    + "#\\s*AGENTS\\.md\\s+instructions|<INSTRUCTIONS>|<USER_REQUEST>|<SYSTEM_MESSAGE>|"
+                    + "\\{\"type\"\\s*:\\s*\"(?:turn_context|session_meta)\")");
+    private static final Pattern ROLLOUT_ECHO_MARKER = Pattern.compile(
+            "(?is)^\\s*\\{\"timestamp\".*\"type\"\\s*:\\s*\"response_item\".*\"role\"\\s*:\\s*\"user\"");
+    private static final Pattern INTER_AGENT_DELEGATION = Pattern.compile(
+            "(?is)(?:COMMON_RULES\\s*:|QUESTION_EXECUTION\\s*:|subdealer-brief|\\[통합\\s*지휘서\\]|"
+                    + "SOL\\s*6\\.[12]\\s*(?:Thinking|×)|Devin\\s*×\\s*\\d+|PASTE_BRIEF|지시서\\s*작성)");
+    private static final Pattern BENCHMARK_SYNTHETIC = Pattern.compile(
+            "(?iu)(?:ISOLATION_CANARY_|\\[devin-test\\]|\\[benchmark-case\\]|VIRTUAL_USER_PROBE)");
+    private static final Pattern INTERNAL_HEARTBEAT = Pattern.compile(
+            "(?iu)^\\s*(?:AGENT_VISIBLE_DEBUG_HEARTBEAT|NO_NEW_ACTION|intent\\s+heartbeat)");
+    private static final Pattern TOOL_OUTPUT_PAYLOAD = Pattern.compile(
+            "(?is)^\\s*(?:Command exited with code\\s+\\d+|Traceback \\(most recent call last\\):|"
+                    + ">\\s*Task\\s+:[A-Za-z0-9_:-]+|BUILD\\s+(?:SUCCESSFUL|FAILED)\\s+in\\s+\\d+)");
+    private static final Pattern SESSION_CONTINUATION = Pattern.compile(
+            "(?iu)^\\s*(?:이어서\\s*해\\s*(?:줘|주세요)|계속\\s*진행해\\s*(?:줘|주세요)|아까\\s*하던\\s*거\\s*마저)\\s*[.!?]*$");
+    private static final Pattern EXPLICIT_SOURCE_MUTATION = Pattern.compile(
+            "(?iu)(?:(?:소스|파일|코드|클래스|메서드)(?:를|을)?\\s*(?:직접\\s*)?(?:수정해|고쳐|패치해|구현해|바꿔|작성해서\\s*반영)|"
+                    + "(?:edit|modify|patch|refactor)\\s+(?:the\\s+)?(?:file|source|code|class)\\b)");
+    private static final Pattern EXPLICIT_NO_SOURCE_MUTATION = Pattern.compile(
+            "(?iu)(?:코드\\s*(?:수정|변경)\\s*(?:없이|하지\\s*말고|금지)|"
+                    + "(?:소스|파일|저장소|리포지토리)(?:는|은|를|을)?\\s*(?:건드리지|수정하지|바꾸지)\\s*말고|"
+                    + "실제\\s*(?:파일|소스|코드)\\s*(?:수정|변경)\\s*없이|"
+                    + "(?:without|do\\s+not|don['’]t)\\s+(?:modify(?:ing)?|edit(?:ing)?|touch(?:ing)?|chang(?:e|ing))\\s+"
+                    + "(?:any\\s+)?(?:code|files?|source))");
+
+    // --- 3. Personal Experiential vs. External Current Recency ---
+    private static final Pattern PERSONAL_EXPERIENTIAL_STATE = Pattern.compile(
+            "(?iu)(?:기분|마음|컨디션|피곤|힘들|우울|슬프|외로|불안|짜증|스트레스|번아웃|잠이\\s*안|불면|"
+                    + "고민이\\s*있|위로|공감|심심|배고프|배고파|출출|입맛|"
+                    + "(?:저녁|점심|아침|야식|메뉴|밥|식사)(?:에|으로|로)?\\s*(?:뭐|뭘|무엇을)\\s*(?:먹|해\\s*먹)|"
+                    + "(?:저녁|점심|아침|야식).{0,24}(?:메뉴|요리|반찬).{0,16}(?:추천|골라|알려)|"
+                    + "뭘\\s*먹으면\\s*좋을까|뭐\\s*먹지|"
+                    + "오늘\\s*(?:종일\\s*|하루\\s*)?(?:너무|진짜|참|좀|많이)?\\s*(?:힘들|고단|지치|지쳤|바빴|기운이\\s*없))");
+    private static final Pattern EXTERNAL_FACT_OVERRIDE_IN_PERSONAL = Pattern.compile(
+            "(?iu)(?:뉴스|주가|환율|금리|날씨|속보|출시|버전|가격|요금|발표|논문|벤치마크|순위|법률|개정|"
+                    + "검색해|찾아봐|찾아서|공식\\s*문서|출처|https?://|맛집\\s*추천|근처)");
+
+    // --- 4. Casual / Social / Story / Capability / Self-Contained Translation ---
+    private static final Pattern ASSISTANT_IDENTITY_OR_CAPABILITY = Pattern.compile(
+            "(?iu)^(?:(?:안녕(?:하세요|하십니까)?|하이|헬로|반가워(?:요)?)[\\s,.!~]+)?(?:너는?|넌|당신은?|이\\s*챗봇은?|여기\\s*AI는?)?\\s*"
+                    + "(?:뭐\\s*하는\\s*(?:AI|에이아이|챗봇|봇|모델|서비스)|누구(?:야|예요|세요|니|인가요)|정체가\\s*뭐|"
+                    + "(?:뭐|무엇을|어떤\\s*(?:일|것|기능)을?)\\s*(?:할|도와줄|해\\s*줄)\\s*수\\s*있(?:어(?:요)?|나요|습니까|니))"
+                    + "[\\s?!.~。！？]*$");
+    private static final Pattern CASUAL_COMPANIONSHIP_OR_STORY = Pattern.compile(
+            "(?iu)^(?:그냥\\s*(?:너랑|당신이랑|잠깐)?\\s*(?:이야기|얘기|대화|수다)(?:하고\\s*싶|나누고\\s*싶|좀\\s*하자|할래)|"
+                    + "(?:심심한데|지루한데|잠이\\s*안\\s*오는데)?\\s*(?:짧고\\s*)?(?:재미있는|재밌는|웃긴|힐링되는|따뜻한)\\s*"
+                    + "(?:이야기|얘기|동화|농담|유머)(?:\\s*하나만?)?\\s*(?:해\\s*(?:줘|주세요)|들려\\s*(?:줘|주세요))|"
+                    + "고마워(?:요)?[,\\s]*덕분에\\s*[가-힣\\s]{2,30}|"
+                    + "수고했어(?:요)?|좋은\\s*하루\\s*보내(?:세요|요)?)[\\s.!?~。！？]*$");
+    private static final Pattern SELF_CONTAINED_NATURAL_TRANSLATION = Pattern.compile(
+            "(?isu)^(?:(?:다음|이|아래)\\s*(?:문장|구문|표현|글|영어\\s*문장|한국어\\s*문장)(?:을|를)?\\s*"
+                    + "(?:자연스러운\\s*)?(?:비즈니스\\s*)?(?:영어|한국어|일본어|중국어|우리말)로\\s*"
+                    + "(?:번역|바꿔|작성|고쳐)\\s*(?:해\\s*)?(?:줘|주세요)\\s*[:：]\\s*.+|"
+                    + "[\"'“‘「『][^\"'”’」』]{2,300}[\"'”’」』]\\s*(?:을|를|이라는\\s*문장을|라는\\s*표현을)?\\s*"
+                    + "(?:자연스러운\\s*)?(?:비즈니스\\s*)?(?:영어|한국어|일본어|중국어|우리말)로\\s*"
+                    + "(?:번역|바꿔)\\s*(?:해\\s*)?(?:줘|주세요)[\\s.!?]*)$");
+
+    // --- 5. Multi-Turn Coreference / Correction / Formatting Follow-Up ---
+    private static final Pattern SESSION_LOCAL_REPAIR_OR_FOLLOWUP = Pattern.compile(
+            "(?iu)^(?:(?:아까|방금|직전(?:에)?|위에서|앞에서)\\s*(?:말한|설명한|정리한|답한|알려준|보여준)\\s*"
+                    + "(?:내용|것|거|답변|부분|항목|방법|표|목록)(?:에서|을|를|은|는)?\\s*.*|"
+                    + "(?:첫|두|세|네|\\d+)\\s*번째\\s*(?:방법|항목|이유|장점|단점|단계|대안|선택지)(?:은|는|이|가|만|도)?\\s*"
+                    + "(?:뭐야|뭔데|어떻게|왜|더\\s*자세히|설명해|알려줘|\\?+).*|"
+                    + "아니[,\\s]*(?:내가\\s*말한\\s*건|그게\\s*아니라|그\\s*뜻이\\s*아니라).*)");
+
+    // --- 6. Internal Homepage / AbandonWareAi Architecture vs. General Concept ---
+    private static final Pattern INTERNAL_HOMEPAGE_SCOPE = Pattern.compile(
+            "(?iu)(?:이\\s*(?:홈페이지|사이트|서비스|웹앱|챗봇|시스템|프로젝트)|여기\\s*(?:홈페이지|사이트|챗봇)|"
+                    + "AbandonWareAi|어밴던웨어\\s*AI)");
+    private static final Pattern INTERNAL_RELATION_OR_GRAPH_CUE = Pattern.compile(
+            "(?iu)(?:GraphRAG|그래프\\s*래그|지식\\s*그래프|관계\\s*탐색|멀티홉|파이프라인|라우팅|아키텍처|연결|작동|동작|"
+                    + "실행\\s*트레이스|근거\\s*계보|근거\\s*검증|공유하는지|내부\\s*기준)");
+    private static final Pattern MULTI_HOP_CHAIN_STRUCTURE = Pattern.compile(
+            "(?iu)(?:공급망\\s*의존|밸류체인\\s*의존|의존\\s*(?:관계|구조).*(?:단계별|연결|분석|추적)|"
+                    + "인과\\s*관계(?:를)?\\s*(?:추적|분석|연결))");
+
+    // --- 7. Conditional Search & Prohibitions ---
+    private static final Pattern CONDITIONAL_SEARCH_CUE = Pattern.compile(
+            "(?iu)(?:(?:잘\\s*모르겠으면|확실하지\\s*않으면|근거(?:가)?\\s*부족하면)\\s*"
+                    + "(?:그때만\\s*|필요할\\s*때만\\s*|모르면\\s*)?(?:찾아|검색|확인)\\s*(?:해\\s*)?(?:봐|줘|보|해)?|"
+                    + "if\\s+you(?:'re|\\s+are)\\s+not\\s+sure[,\\s]+(?:search|look\\s+it\\s+up))");
+    private static final Pattern EXPLICIT_SEARCH_OPTIONAL = Pattern.compile(
+            "(?iu)(?:웹\\s*|외부\\s*)?검색(?:은|이)?\\s*선택(?:이(?:야|에요)|입니다|[.,!\\s]|$)");
+    private static final Pattern EXPLICIT_SEARCH_UNNEEDED_DISCLAIMER = Pattern.compile(
+            "(?iu)(?:외부\\s*검색이\\s*(?:꼭\\s*)?필요한\\s*(?:주제|질문)(?:는|은)\\s*아니(?:야|에요)|"
+                    + "(?:외부\\s*)?검색(?:은|이|도|을)?\\s*필요(?:는|가)?\\s*없(?:어|어요|습니다))");
+    private static final Pattern EXPLICIT_SEARCH_PROHIBITION = Pattern.compile(
+            "(?iu)(?:(?:외부\\s*|웹\\s*|인터넷(?:에서)?\\s*|추가\\s*)?(?:검색|조회|탐색|브라우징)(?:은|을|도|이)?\\s*"
+                    + "(?:절대\\s*|전혀\\s*|일절\\s*)?(?:(?:하)?(?:지|진)\\s*(?:말고|마(?:요|세요)?|않고)|없이|금지)|"
+                    + "(?:외부\\s*|웹\\s*|인터넷(?:에서)?\\s*)(?:찾아보|찾아)(?:지|진)\\s*(?:말고|마(?:요|세요)?|않고)|"
+                    + "(?:do\\s+not|don['’]t|without)\\s+(?:brows(?:e|ing)|(?:web\\s+)?search(?:ing)?))");
+    private static final Pattern EXPLICIT_SEARCH_REQUIRED = Pattern.compile(
+            "(?iu)(?:(?:웹\\s*|외부\\s*)?검색(?:은|이)?\\s*필수|반드시\\s*(?:웹\\s*|외부\\s*)?검색|"
+                    + "검색해서|검색해\\s*보|찾아서|찾아봐|찾아보|웹에서\\s*(?:확인|찾아)|"
+                    + "최신\\s*(?:뉴스|연구|논문|동향|가격|버전|릴리스|벤치마크|순위|자료|정보|사례|데이터|근거|소식)|"
+                    + "공식\\s*(?:문서|발표|사이트|페이지|웹사이트|홈페이지).*(?:확인|인용|기반|찾아)|"
+                    + "기상청에서\\s*확인|"
+                    + "요즘\\s+[A-Za-z가-힣0-9_+.-]{2,}\\s*(?:성능|동향|추세|트렌드|평가|반응|가격|점유율))");
+
+    // --- 8. Right-Most Inline Self-Repair for Verbosity & Format ---
+    private static final Pattern BRIEF_TOKEN = Pattern.compile(
+            "(?iu)(?:짧게|짧은\\s*(?:글|줄글|문단|답변|요약|설명|불릿)|간단히|간결하게|핵심만|요약해(?:서|\\s*줘|\\s*주세요)?|"
+                    + "(?:한|두|세|[1-5])\\s*(?:문장|줄)(?:로|만|이내로)?|"
+                    + "(?:한|두|세|[1-5])\\s*(?:문단|단계)(?:으로|로)?\\s*(?:간단히|요약|알려|설명|말해|풀어))");
+    private static final Pattern DETAILED_TOKEN = Pattern.compile(
+            "(?iu)(?:자세히|자세하게|상세히|상세하게|깊게|심층적으로|길게|구체적으로|가능한\\s*모든\\s*방법)");
+    private static final Pattern ESSENTIAL_COVERAGE_TOKEN = Pattern.compile(
+            "(?iu)(?:중요한\\s*(?:건|것|내용|핵심)(?:은|도)?\\s*(?:빼먹지|빠뜨리지|다\\s*포함|모두)|"
+                    + "핵심\\s*근거(?:는|도)?\\s*빠짐없이|빠짐없이\\s*비교)");
+    private static final Pattern TABLE_TOKEN = Pattern.compile(
+            "(?iu)(?:비교표로|표로|테이블로|표\\s*형식으로|\\bmarkdown\\s+table\\b|\\bin\\s+a\\s+table\\b)");
+    private static final Pattern PROSE_TOKEN = Pattern.compile(
+            "(?iu)(?:줄글로|산문으로|문단으로|표\\s*없이\\s*글로)");
+    private static final Pattern STEPS_TOKEN = Pattern.compile(
+            "(?iu)(?:번호\\s*매겨서|단계별로|순서대로\\s*\\d*|1\\.|체크리스트로)");
+    private static final Pattern BULLETS_TOKEN = Pattern.compile(
+            "(?iu)(?:불릿으로|글머리\\s*기호로|목록으로|리스트로)");
+    private static final Pattern JSON_TOKEN = Pattern.compile(
+            "(?iu)(?:JSON\\s*(?:형식|포맷|객체|형태|구조)?(?:으로|로)|\\bas\\s+json\\b)");
+    private static final Pattern REPAIR_PIVOT = Pattern.compile(
+            "(?iu)(?:아니(?:야|요)?\\s*(?:다시\\s*)?|말고\\s*(?:그냥\\s*|다시\\s*)?|그것보단\\s*|취소하고\\s*)");
+
+    private static final Pattern MULTI_INTENT_CONNECTOR = Pattern.compile(
+            "(?iu)(?:그리고\\s+.{4,}(?:알려|설명|비교|정리|추천|분석|작성)|"
+                    + "또한\\s+.{4,}(?:알려|설명|비교|정리)|"
+                    + "아울러\\s+.{4,}|"
+                    + "(?:말해|설명해|비교해)\\s*주는데\\s+.{4,}(?:찾아|검색|확인|비교|정리)|"
+                    + "[?？]\\s*[^?？]{1,80}[?？])");
+    private static final Pattern AMBIGUOUS_UNDERSPECIFIED = Pattern.compile(
+            "(?iu)^(?:그거\\s*좀\\s*어떻게\\s*해\\s*봐|알아서\\s*좋은\\s*걸로\\s*해\\s*줘|이거\\s*왜\\s*안\\s*돼\\??)\\s*$");
+
+    /**
+     * Classifies raw session/log payloads into the 10 §7.1 record categories so
+     * CLI-injected wrappers and developer directives never pollute visitor routing.
+     */
+    public static RecordCategory classifyRecordCategory(String rawPayload, boolean duplicateRolloutEcho) {
+        if (duplicateRolloutEcho) {
+            return RecordCategory.DUPLICATE_ROLLOUT_ECHO;
+        }
+        if (rawPayload == null || rawPayload.isBlank()) {
+            return RecordCategory.HUMAN_CASUAL_CHAT;
+        }
+        String trimmed = rawPayload.strip();
+        if (ROLLOUT_ECHO_MARKER.matcher(trimmed).find()) {
+            return RecordCategory.DUPLICATE_ROLLOUT_ECHO;
+        }
+        if (INTERNAL_HEARTBEAT.matcher(trimmed).find()) {
+            return RecordCategory.INTERNAL_HEARTBEAT_PROBE;
+        }
+        if (CLI_INJECTED_BLOCK.matcher(trimmed).find()) {
+            return RecordCategory.CLI_SYSTEM_INJECTED;
+        }
+        if (TOOL_OUTPUT_PAYLOAD.matcher(trimmed).find()) {
+            return RecordCategory.TOOL_OUTPUT_PAYLOAD;
+        }
+        if (BENCHMARK_SYNTHETIC.matcher(trimmed).find()) {
+            return RecordCategory.BENCHMARK_SYNTHETIC;
+        }
+        if (INTER_AGENT_DELEGATION.matcher(trimmed).find()) {
+            return RecordCategory.INTER_AGENT_DELEGATION;
+        }
+        if (SESSION_CONTINUATION.matcher(trimmed).matches()) {
+            return RecordCategory.SESSION_CONTINUATION;
+        }
+        if (EXPLICIT_SOURCE_MUTATION.matcher(trimmed).find() && !EXPLICIT_NO_SOURCE_MUTATION.matcher(trimmed).find()) {
+            return RecordCategory.HUMAN_DEV_DIRECTIVE;
+        }
+        String normalized = normalizePhoneticAsr(trimmed);
+        if (isPersonalExperientialTurn(normalized)
+                || NoEvidenceChatFallback.isCasualGreetingOnly(normalized)
+                || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
+                || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches()) {
+            return RecordCategory.HUMAN_CASUAL_CHAT;
+        }
+        return RecordCategory.HUMAN_TECH_CONCEPT;
+    }
+
+    /**
+     * Applies bounded Korean ASR/phonetic repair only outside quoted/code/URL/path protected spans.
+     */
+    public static String normalizePhoneticAsr(String query) {
+        if (query == null || query.isBlank()) {
+            return query == null ? "" : query;
+        }
+        KoreanQueryNormalizer.NormalizedQuery norm = KoreanQueryNormalizer.normalize(query);
+        String working = query;
+        Map<String, String> protectedSpans = norm.protectedSpans();
+        int idx = 0;
+        List<Map.Entry<String, String>> masks = new ArrayList<>();
+        for (String span : protectedSpans.values()) {
+            if (span != null && !span.isEmpty()) {
+                String lowerSpan = span.toLowerCase(Locale.ROOT);
+                if ("\"'“‘「『`~".indexOf(span.charAt(0)) >= 0
+                        || lowerSpan.startsWith("http://") || lowerSpan.startsWith("https://")) {
+                    String token = "__ASR_MASK_" + (idx++) + "__";
+                    working = working.replace(span, token);
+                    masks.add(Map.entry(token, span));
+                }
+            }
+        }
+        Matcher urlPathMatcher = PROTECTED_URL_OR_PATH.matcher(working);
+        StringBuilder sb = new StringBuilder();
+        while (urlPathMatcher.find()) {
+            String span = urlPathMatcher.group();
+            String token = "__ASR_MASK_" + (idx++) + "__";
+            masks.add(Map.entry(token, span));
+            urlPathMatcher.appendReplacement(sb, Matcher.quoteReplacement(token));
+        }
+        urlPathMatcher.appendTail(sb);
+        working = sb.toString();
+        for (var rule : PHONETIC_ASR_RULES) {
+            working = rule.getKey().matcher(working).replaceAll(rule.getValue());
+        }
+        for (var mask : masks) {
+            working = working.replace(mask.getKey(), mask.getValue());
+        }
+        return working;
+    }
+
+    public static boolean isPersonalExperientialTurn(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String normalized = normalizePhoneticAsr(query.strip());
+        return PERSONAL_EXPERIENTIAL_STATE.matcher(normalized).find()
+                && !EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find();
+    }
+
+    public static boolean isSelfContainedVisitorTurn(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String normalized = normalizePhoneticAsr(query.strip());
+        if (EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find()) {
+            return false;
+        }
+        return isPersonalExperientialTurn(normalized)
+                || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
+                || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches()
+                || SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches();
+    }
+
+    public static boolean isSessionLocalFollowUpOrRepair(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String normalized = normalizePhoneticAsr(query.strip());
+        if (EXPLICIT_SEARCH_REQUIRED.matcher(normalized).find()
+                || EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find()) {
+            return false;
+        }
+        if (FollowUpTopicCarryoverHelper.startsNewTopic(normalized)) {
+            String afterReset = normalized.replaceFirst(
+                    "(?iu)^(?:됐고[,\\s]*|그건\\s*됐고[,\\s]*|그건\\s*그렇고[,\\s]*)?"
+                            + "(?:다른\\s*(?:이야기|얘기|주제)(?:로)?\\s*(?:하자|해\\s*보자|바꾸자)?[.,!\\s]*)", "").strip();
+            return afterReset.isEmpty() || isSelfContainedVisitorTurn(afterReset);
+        }
+        return SESSION_LOCAL_REPAIR_OR_FOLLOWUP.matcher(normalized).matches();
+    }
+
+    public static boolean isInternalHomepageArchitectureQuery(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String normalized = normalizePhoneticAsr(query.strip());
+        if (MULTI_HOP_CHAIN_STRUCTURE.matcher(normalized).find()) {
+            return true;
+        }
+        return INTERNAL_HOMEPAGE_SCOPE.matcher(normalized).find()
+                && (INTERNAL_RELATION_OR_GRAPH_CUE.matcher(normalized).find()
+                        || normalized.contains("차이") || normalized.contains("구조") || normalized.contains("기능"));
+    }
+
+    /** Strips quoted meta-mentions and code spans so quoted tokens never leak into format/verbosity directives. */
+    public static String stripQuotedAndCodeSpans(String query) {
+        if (query == null || query.isEmpty()) {
+            return "";
+        }
+        return QUOTED_OR_CODE_SPAN.matcher(query).replaceAll(" ").strip();
+    }
+
+    /** Resolves right-most inline self-repair for verbosity ("길게 아니 짧게" -> BRIEF). */
+    public static Verbosity resolveVerbosityWithInlineRepair(String query) {
+        if (query == null || query.isBlank()) {
+            return Verbosity.STANDARD;
+        }
+        String unquoted = stripQuotedAndCodeSpans(query);
+        if (unquoted.isBlank()) {
+            return Verbosity.STANDARD;
+        }
+        String s = NEGATED_VERBOSITY_PHRASE.matcher(unquoted).replaceAll(" ").strip();
+        int fullBrief = lastMatchEnd(BRIEF_TOKEN, s);
+        int fullDetailed = lastMatchEnd(DETAILED_TOKEN, s);
+        if (fullBrief >= 0 && fullDetailed >= 0) {
+            String tail = rightmostRepairedSegment(s);
+            int lastBrief = lastMatchEnd(BRIEF_TOKEN, tail);
+            int lastDetailed = lastMatchEnd(DETAILED_TOKEN, tail);
+            if (lastBrief >= 0 || lastDetailed >= 0) {
+                return lastBrief >= lastDetailed ? Verbosity.BRIEF : Verbosity.DETAILED;
+            }
+        }
+        if (fullBrief < 0 && fullDetailed < 0) {
+            return Verbosity.STANDARD;
+        }
+        return fullBrief >= fullDetailed ? Verbosity.BRIEF : Verbosity.DETAILED;
+    }
+
+    /** Resolves right-most inline self-repair for output structure ("표 말고 줄글로 아니 다시 표로" -> TABLE). */
+    public static OutputFormat resolveOutputFormatWithInlineRepair(String query, boolean isComparison, boolean isTransform) {
+        if (query == null || query.isBlank()) {
+            return OutputFormat.PROSE;
+        }
+        String unquoted = stripQuotedAndCodeSpans(query);
+        String s = NEGATED_FORMAT_PHRASE.matcher(unquoted).replaceAll(" ").strip();
+        int tablePos = lastMatchEnd(TABLE_TOKEN, s);
+        int prosePos = lastMatchEnd(PROSE_TOKEN, s);
+        int stepsPos = lastMatchEnd(STEPS_TOKEN, s);
+        int bulletsPos = lastMatchEnd(BULLETS_TOKEN, s);
+        int jsonPos = lastMatchEnd(JSON_TOKEN, s);
+
+        int maxPos = Math.max(tablePos, Math.max(prosePos, Math.max(stepsPos, Math.max(bulletsPos, jsonPos))));
+        if (maxPos >= 0) {
+            if (maxPos == jsonPos) return OutputFormat.JSON;
+            if (maxPos == tablePos) return OutputFormat.TABLE;
+            if (maxPos == prosePos) return OutputFormat.PROSE;
+            if (maxPos == stepsPos) return OutputFormat.NUMBERED_STEPS;
+            return OutputFormat.BULLETS;
+        }
+        if (isTransform) return OutputFormat.EXACT_TRANSFORM;
+        if (isComparison) return OutputFormat.COMPARISON;
+        return OutputFormat.PROSE;
+    }
+
+    private static String rightmostRepairedSegment(String text) {
+        Matcher m = REPAIR_PIVOT.matcher(text);
+        int lastEnd = -1;
+        while (m.find()) {
+            lastEnd = m.end();
+        }
+        return lastEnd >= 0 && lastEnd < text.length() ? text.substring(lastEnd) : text;
+    }
+
+    private static int lastMatchEnd(Pattern pattern, String text) {
+        Matcher m = pattern.matcher(text);
+        int end = -1;
+        while (m.find()) {
+            end = m.end();
+        }
+        return end;
+    }
+
+    public RoutingConstraintDecision resolveForPublicChat(String rawQuery, SearchMode searchMode) {
+        return resolve(rawQuery, searchMode, false, null);
+    }
+
+    /**
+     * Full 6-tier priority resolution with optional Structured LLM refinement clamped by P1–P3 hard gates.
+     */
+    public RoutingConstraintDecision resolve(
+            String rawQuery,
+            SearchMode searchMode,
+            boolean surfaceAllowsMutation,
+            StructuredRoutingPort optionalStructuredPort) {
+        String safeRaw = rawQuery == null ? "" : rawQuery.strip();
+        RecordCategory recordCategory = classifyRecordCategory(safeRaw, false);
+        KoreanDiscourseRepairAnalyzer.DiscourseAnalysis discourse = KoreanDiscourseRepairAnalyzer.analyze(safeRaw);
+        String normalized = discourse.cleanedQuery().isEmpty() ? normalizePhoneticAsr(safeRaw) : discourse.cleanedQuery();
+        QueryIntentSignals.IntentSignalResult signals = QueryIntentSignals.analyze(normalized);
+        String lower = signals.normalizedQuery().toLowerCase(Locale.ROOT);
+
+        Set<ForbiddenAction> forbidden = new LinkedHashSet<>();
+        Set<ConditionalRule> conditionals = new LinkedHashSet<>();
+        List<String> reasons = new ArrayList<>();
+        List<String> priorityResolutions = new ArrayList<>();
+
+        conditionals.add(ConditionalRule.PRESERVE_CONSTRAINTS_ON_FALLBACK);
+        forbidden.add(ForbiddenAction.PAID_UNBOUNDED_RETRY);
+        forbidden.add(ForbiddenAction.INTERNAL_DIAGNOSTIC_LEAK);
+
+        // --- Priority Level 1: Service Auth, Privacy/PII, Surface Mutation Boundary ---
+        boolean privateOrSensitive = PIISanitizer.containsPrivateData(safeRaw)
+                || SensitiveTopicDetector.isSensitiveText(safeRaw);
+        boolean explicitNoMutation = EXPLICIT_NO_SOURCE_MUTATION.matcher(normalized).find();
+        boolean requestsMutation = EXPLICIT_SOURCE_MUTATION.matcher(normalized).find() && !explicitNoMutation;
+        boolean sourceMutationAllowed = surfaceAllowsMutation && requestsMutation && !explicitNoMutation;
+        if (!sourceMutationAllowed) {
+            forbidden.add(ForbiddenAction.SOURCE_MUTATION);
+            if (!surfaceAllowsMutation) {
+                forbidden.add(ForbiddenAction.DEVELOPER_BIAS_ESCALATION);
+            }
+            if (explicitNoMutation) {
+                priorityResolutions.add("P2_EXPLICIT_NO_SOURCE_MUTATION_ENFORCED");
+            } else if (requestsMutation && !surfaceAllowsMutation) {
+                priorityResolutions.add("P1_PUBLIC_SURFACE_BLOCKS_SOURCE_MUTATION");
+            }
+        }
+
+        // --- Priority Level 2: Explicit User Prohibitions & Output Length/Format ---
+        String withoutNegatedPriorContext = EXPLICIT_NO_PRIOR_CONTEXT.matcher(normalized).replaceAll(" ").strip();
+        boolean searchOffMode = searchMode == SearchMode.OFF;
+        boolean internalOnlyScope = discourse.internalOnlyRequested();
+        boolean bothRagAndGraph = discourse.bothRagAndGraphRagRequested();
+        boolean explicitNoSearch = searchOffMode
+                || internalOnlyScope
+                || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(withoutNegatedPriorContext)
+                || EXPLICIT_SEARCH_PROHIBITION.matcher(withoutNegatedPriorContext).find();
+        boolean forceSearchMode = searchMode == SearchMode.FORCE_LIGHT || searchMode == SearchMode.FORCE_DEEP;
+
+        boolean isTransform = SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches()
+                || SearchDecisionService.isSelfContainedPublicTask(withoutNegatedPriorContext);
+        boolean isComparison = discourse.contrastiveComparison()
+                || signals.hasExternalComparisonCue()
+                || normalized.contains("비교") || normalized.contains("차이") || lower.contains(" vs ");
+        Verbosity verbosity = discourse.resolvedVerbosity();
+        OutputFormat outputFormat = discourse.resolvedFormat();
+        Coverage coverage = discourse.resolvedCoverage();
+
+        // --- Priority Level 3: Factness, Temporal Scope, 3-Way GraphRAG, Session Context ---
+        boolean personalExperiential = isPersonalExperientialTurn(normalized);
+        boolean casualOrSocial = NoEvidenceChatFallback.isCasualGreetingOnly(normalized)
+                || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
+                || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches();
+        boolean internalHomepage = isInternalHomepageArchitectureQuery(normalized) || internalOnlyScope || bothRagAndGraph;
+        boolean conditionalSearch = CONDITIONAL_SEARCH_CUE.matcher(normalized).find() && !explicitNoSearch;
+        // Decouple prior-turn reference (contextRequired) from session-local no-search!
+        boolean sessionFollowUp = discourse.hasPriorTurnReference()
+                || discourse.targetNarrowedToOrdinal()
+                || isSessionLocalFollowUpOrRepair(withoutNegatedPriorContext)
+                || (FollowUpTopicCarryoverHelper.isFollowUpQuery(withoutNegatedPriorContext)
+                        && hasSurfaceAnaphoraOrShortEllipsis(withoutNegatedPriorContext));
+        boolean topicReset = discourse.explicitTopicReset() || FollowUpTopicCarryoverHelper.startsNewTopic(normalized);
+        if (topicReset) {
+            sessionFollowUp = false;
+            reasons.add("EXPLICIT_TOPIC_RESET");
+        }
+
+        boolean explicitOptionalSearch = EXPLICIT_SEARCH_OPTIONAL.matcher(normalized).find();
+        boolean explicitConceptNoSearchDisclaimer = EXPLICIT_SEARCH_UNNEEDED_DISCLAIMER.matcher(normalized).find()
+                || FollowUpTopicCarryoverHelper.isSessionAliasDeclaration(withoutNegatedPriorContext)
+                || NoEvidenceChatFallback.isSessionMemoryOnly(withoutNegatedPriorContext);
+        String withoutConditionalSearchCue = EXPLICIT_SEARCH_PROHIBITION.matcher(
+                CONDITIONAL_SEARCH_CUE.matcher(normalized).replaceAll(" ")).replaceAll(" ");
+        boolean externalVolatile = !personalExperiential && !casualOrSocial && !internalOnlyScope
+                && !isTransform && !explicitConceptNoSearchDisclaimer && !explicitOptionalSearch
+                && (discourse.additiveFreshSearchRequested()
+                        || EXPLICIT_SEARCH_REQUIRED.matcher(withoutConditionalSearchCue).find()
+                        || (!internalHomepage && SearchDecisionService.hasExplicitEvidenceSearchIntent(withoutConditionalSearchCue)));
+
+        TimeScope timeScope = personalExperiential ? TimeScope.PERSONAL_EXPERIENTIAL
+                : externalVolatile ? TimeScope.EXTERNAL_CURRENT
+                : (casualOrSocial || isTransform) ? TimeScope.NONE
+                : TimeScope.HISTORICAL_STABLE;
+
+        TriConstraint webConstraint;
+        TriConstraint ragConstraint = TriConstraint.OPTIONAL;
+        TriConstraint graphConstraint = TriConstraint.OPTIONAL;
+        boolean evidenceRequired = false;
+        boolean uncertaintyDisclosure = false;
+
+        if (privateOrSensitive) {
+            webConstraint = TriConstraint.FORBIDDEN;
+            forbidden.add(ForbiddenAction.WEB_SEARCH);
+            priorityResolutions.add("P1_PRIVACY_SENSITIVE_BLOCKS_EXTERNAL_SEARCH");
+            reasons.add("PRIVATE_OR_SENSITIVE_INPUT");
+        } else if (explicitNoSearch) {
+            webConstraint = TriConstraint.FORBIDDEN;
+            forbidden.add(ForbiddenAction.WEB_SEARCH);
+            if (internalOnlyScope || bothRagAndGraph) {
+                ragConstraint = TriConstraint.REQUIRED;
+                if (bothRagAndGraph || INTERNAL_RELATION_OR_GRAPH_CUE.matcher(normalized).find()) {
+                    graphConstraint = TriConstraint.REQUIRED;
+                }
+                evidenceRequired = true;
+                reasons.add("INTERNAL_ONLY_EVIDENCE_SCOPE");
+                priorityResolutions.add("P2_INTERNAL_ONLY_BLOCKS_EXTERNAL_WEB_ALLOWS_INTERNAL_RAG");
+            } else {
+                reasons.add("USER_EXPLICIT_NO_SEARCH");
+                if (externalVolatile) {
+                    uncertaintyDisclosure = true;
+                    conditionals.add(ConditionalRule.DISCLOSE_UNCERTAINTY_WHEN_NO_SEARCH);
+                    priorityResolutions.add("P2_USER_NO_SEARCH_OVERRIDES_P3_VOLATILE_WITH_UNCERTAINTY_DISCLOSURE");
+                } else {
+                    priorityResolutions.add("P2_USER_NO_SEARCH_ENFORCED");
+                }
+            }
+        } else if (bothRagAndGraph) {
+            webConstraint = externalVolatile ? TriConstraint.REQUIRED : TriConstraint.OPTIONAL;
+            ragConstraint = TriConstraint.REQUIRED;
+            graphConstraint = TriConstraint.REQUIRED;
+            evidenceRequired = true;
+            reasons.add("EXPLICIT_DUAL_VECTOR_AND_GRAPHRAG_REQUIRED");
+            priorityResolutions.add("P2_DUAL_RAG_AND_GRAPHRAG_ENFORCED");
+        } else if (forceSearchMode || (externalVolatile && !internalHomepage)) {
+            webConstraint = TriConstraint.REQUIRED;
+            if (signals.hasMultiHopRelationCue()
+                    || normalized.matches("(?is).*(?:의존\\s*관계|모순점.*관계|연결\\s*관계|지식\\s*그래프).*")) {
+                ragConstraint = TriConstraint.REQUIRED;
+                graphConstraint = TriConstraint.REQUIRED;
+            }
+            evidenceRequired = true;
+            reasons.add(forceSearchMode ? "USER_FORCED_SEARCH_MODE" : "EXTERNAL_CURRENT_OR_VERIFIED_EVIDENCE_REQUIRED");
+            priorityResolutions.add("P3_MANDATORY_EXTERNAL_WEB_SEARCH");
+        } else if (internalHomepage) {
+            boolean alsoNeedsWeb = EXPLICIT_SEARCH_REQUIRED.matcher(withoutConditionalSearchCue).find();
+            webConstraint = alsoNeedsWeb ? TriConstraint.REQUIRED
+                    : (conditionalSearch ? TriConstraint.CONDITIONAL : TriConstraint.FORBIDDEN);
+            if (webConstraint == TriConstraint.CONDITIONAL) {
+                conditionals.add(ConditionalRule.SEARCH_IF_UNCERTAIN);
+            } else if (webConstraint == TriConstraint.FORBIDDEN) {
+                forbidden.add(ForbiddenAction.WEB_SEARCH);
+            }
+            ragConstraint = TriConstraint.REQUIRED;
+            boolean needsGraph = INTERNAL_RELATION_OR_GRAPH_CUE.matcher(normalized).find();
+            graphConstraint = needsGraph ? TriConstraint.REQUIRED : TriConstraint.OPTIONAL;
+            evidenceRequired = true;
+            reasons.add(needsGraph ? "INTERNAL_HOMEPAGE_GRAPHRAG_REQUIRED" : "INTERNAL_HOMEPAGE_RAG_REQUIRED");
+            priorityResolutions.add("P3_INTERNAL_GROUNDING_REQUIRED");
+        } else if (conditionalSearch) {
+            webConstraint = TriConstraint.CONDITIONAL;
+            conditionals.add(ConditionalRule.SEARCH_IF_UNCERTAIN);
+            reasons.add("CONDITIONAL_SEARCH_ON_UNCERTAINTY");
+        } else if (personalExperiential || casualOrSocial || isTransform || explicitConceptNoSearchDisclaimer
+                || discourse.targetNarrowedToOrdinal() || isSessionLocalFollowUpOrRepair(normalized)) {
+            webConstraint = TriConstraint.FORBIDDEN;
+            graphConstraint = TriConstraint.FORBIDDEN;
+            forbidden.add(ForbiddenAction.INTERNAL_GRAPH_SEARCH);
+            reasons.add(personalExperiential ? "PERSONAL_EXPERIENTIAL_NO_SEARCH" : "SELF_CONTAINED_CONVERSATIONAL_TURN");
+        } else {
+            webConstraint = TriConstraint.OPTIONAL;
+            // Mentioning "GraphRAG" as a general concept must NOT trigger internal graph traversal (§3.2).
+            if (normalized.toLowerCase(Locale.ROOT).contains("graphrag") && !internalHomepage) {
+                graphConstraint = TriConstraint.FORBIDDEN;
+                forbidden.add(ForbiddenAction.INTERNAL_GRAPH_SEARCH);
+                reasons.add("CONCEPTUAL_GRAPHRAG_BLOCKS_UNNECESSARY_INTERNAL_GRAPH");
+            } else {
+                reasons.add("STABLE_CONCEPT_OPTIONAL_SEARCH");
+            }
+        }
+
+        // --- Priority Level 4 & 5: Intent, Complexity, Multi-Intent, Decoupled Tier & Effort ---
+        boolean multiIntent = MULTI_INTENT_CONNECTOR.matcher(normalized).find() || signals.compound();
+        boolean underspecified = AMBIGUOUS_UNDERSPECIFIED.matcher(normalized).matches() && !sessionFollowUp;
+        if (underspecified) {
+            conditionals.add(ConditionalRule.CLARIFY_IF_UNSAFE_OR_AMBIGUOUS);
+        }
+
+        Intent intent = determineIntent(
+                personalExperiential, casualOrSocial, normalized, explicitNoMutation, sourceMutationAllowed,
+                internalHomepage, externalVolatile, isComparison, multiIntent, underspecified, sessionFollowUp);
+        Purpose purpose = determinePurpose(intent, isComparison, externalVolatile, internalHomepage, underspecified);
+        Complexity complexity = determineComplexity(intent, normalized, multiIntent, isComparison, externalVolatile);
+
+        // Decouple reasoning effort from output verbosity (§9.2 & §6 Level 4 vs Level 5):
+        // e.g., "짧게 설명해 줘" on a HIGH-complexity comparison keeps MEDIUM/HIGH effort!
+        ReasoningEffort effort = switch (complexity) {
+            case HIGH -> ReasoningEffort.HIGH;
+            case MEDIUM -> ReasoningEffort.MEDIUM;
+            case LOW -> (coverage == Coverage.ALL_REQUESTED_ESSENTIALS ? ReasoningEffort.MEDIUM : ReasoningEffort.LOW);
+        };
+        if (verbosity == Verbosity.BRIEF && complexity == Complexity.HIGH) {
+            priorityResolutions.add("P4_BRIEF_VERBOSITY_PRESERVES_HIGH_REASONING_EFFORT");
+        }
+
+        CandidateTier tier = switch (complexity) {
+            case HIGH -> CandidateTier.STRONG;
+            case MEDIUM -> CandidateTier.BALANCED;
+            case LOW -> (intent == Intent.CASUAL_SOCIAL || intent == Intent.TEXT_TRANSFORM)
+                    ? CandidateTier.FAST : CandidateTier.BALANCED;
+        };
+
+        boolean toolRequired = webConstraint == TriConstraint.REQUIRED
+                || ragConstraint == TriConstraint.REQUIRED
+                || graphConstraint == TriConstraint.REQUIRED;
+        boolean verificationRequired = evidenceRequired
+                || (complexity == Complexity.HIGH && webConstraint != TriConstraint.FORBIDDEN);
+        double failureRisk = estimateFailureRisk(complexity, externalVolatile, explicitNoSearch, multiIntent);
+
+        RoutingConstraintDecision deterministic = new RoutingConstraintDecision(
+                intent,
+                purpose,
+                complexity,
+                timeScope,
+                sessionFollowUp && !topicReset,
+                multiIntent,
+                toolRequired,
+                webConstraint,
+                ragConstraint,
+                graphConstraint,
+                sourceMutationAllowed,
+                evidenceRequired,
+                uncertaintyDisclosure,
+                verificationRequired,
+                verbosity,
+                outputFormat,
+                coverage,
+                tier,
+                effort,
+                failureRisk,
+                conditionals,
+                forbidden,
+                reasons.isEmpty() ? List.of("DEFAULT_CONSTRAINT_RESOLUTION") : reasons,
+                priorityResolutions,
+                recordCategory,
+                normalized,
+                DecisionSource.DETERMINISTIC_CONSTRAINT
+        );
+
+        // Optional Structured LLM refinement for ambiguous/hybrid cases, strictly clamped by P1–P3!
+        if (optionalStructuredPort != null && shouldConsultStructuredPort(deterministic)) {
+            try {
+                RoutingConstraintDecision llmProposal = optionalStructuredPort.evaluateStructured(safeRaw, normalized);
+                if (llmProposal != null) {
+                    RoutingConstraintDecision clamped = clampStructuredProposalWithHardConstraints(deterministic, llmProposal);
+                    if (ConstraintLifecycleTracker.validateStructuredSemantics(clamped).valid()) {
+                        return clamped;
+                    }
+                    throw new IllegalArgumentException("Structured proposal failed post-clamp semantic validation");
+                }
+            } catch (RuntimeException ignoredFallback) {
+                return new RoutingConstraintDecision(
+                        deterministic.intent(), deterministic.purpose(), deterministic.complexity(),
+                        deterministic.freshnessScope(), deterministic.contextRequired(), deterministic.multiIntent(),
+                        deterministic.toolRequired(), deterministic.webSearchConstraint(), deterministic.ragConstraint(),
+                        deterministic.graphRagConstraint(), deterministic.sourceMutationAllowed(),
+                        deterministic.evidenceRequired(), deterministic.uncertaintyDisclosureRequired(),
+                        deterministic.verificationRequired(), deterministic.verbosity(), deterministic.outputFormat(),
+                        deterministic.coverage(), deterministic.candidateTier(), deterministic.reasoningEffort(),
+                        deterministic.estimatedFailureRisk(), deterministic.conditionalRules(),
+                        deterministic.forbiddenActions(), deterministic.decisionReasons(),
+                        deterministic.priorityResolutions(), deterministic.recordCategory(),
+                        deterministic.normalizedAnalysisQuery(), DecisionSource.FALLBACK_DETERMINISTIC);
+            }
+        }
+        return deterministic;
+    }
+
+    private static boolean shouldConsultStructuredPort(RoutingConstraintDecision base) {
+        return base.complexity() != Complexity.LOW
+                || base.multiIntent()
+                || base.webSearchConstraint() == TriConstraint.OPTIONAL
+                || base.webSearchConstraint() == TriConstraint.CONDITIONAL;
+    }
+
+    /**
+     * Clamps an OpenAI Structured Outputs routing proposal so Priority Levels 1–3
+     * (security, explicit user prohibitions/format/length, mandatory fact/tool gates)
+     * can NEVER be weakened or overridden by model autonomy.
+     */
+    public static RoutingConstraintDecision clampStructuredProposalWithHardConstraints(
+            RoutingConstraintDecision hardBase,
+            RoutingConstraintDecision llmProposal) {
+        Objects.requireNonNull(hardBase, "hardBase");
+        Objects.requireNonNull(llmProposal, "llmProposal");
+
+        TriConstraint clampedWeb = switch (hardBase.webSearchConstraint()) {
+            case REQUIRED, FORBIDDEN -> hardBase.webSearchConstraint();
+            case CONDITIONAL -> llmProposal.webSearchConstraint() == TriConstraint.REQUIRED
+                    ? TriConstraint.REQUIRED : TriConstraint.CONDITIONAL;
+            case OPTIONAL -> llmProposal.webSearchConstraint() == TriConstraint.FORBIDDEN
+                    ? TriConstraint.OPTIONAL : llmProposal.webSearchConstraint();
+        };
+        TriConstraint clampedRag = hardBase.ragConstraint() == TriConstraint.REQUIRED
+                || hardBase.ragConstraint() == TriConstraint.FORBIDDEN
+                ? hardBase.ragConstraint() : llmProposal.ragConstraint();
+        TriConstraint clampedGraph = hardBase.graphRagConstraint() == TriConstraint.REQUIRED
+                || hardBase.graphRagConstraint() == TriConstraint.FORBIDDEN
+                ? hardBase.graphRagConstraint() : llmProposal.graphRagConstraint();
+
+        boolean clampedMutation = hardBase.sourceMutationAllowed() && llmProposal.sourceMutationAllowed();
+        boolean clampedEvidence = hardBase.evidenceRequired() || clampedWeb == TriConstraint.REQUIRED
+                || clampedRag == TriConstraint.REQUIRED;
+        boolean clampedTool = clampedWeb == TriConstraint.REQUIRED
+                || clampedRag == TriConstraint.REQUIRED
+                || clampedGraph == TriConstraint.REQUIRED;
+
+        Set<ForbiddenAction> mergedForbidden = new LinkedHashSet<>(hardBase.forbiddenActions());
+        mergedForbidden.addAll(llmProposal.forbiddenActions());
+        if (clampedWeb == TriConstraint.REQUIRED) {
+            mergedForbidden.remove(ForbiddenAction.WEB_SEARCH);
+        }
+
+        List<String> mergedReasons = new ArrayList<>(hardBase.decisionReasons());
+        for (String r : llmProposal.decisionReasons()) {
+            if (!mergedReasons.contains(r) && mergedReasons.size() < 8) {
+                mergedReasons.add(r);
+            }
+        }
+
+        KoreanDiscourseRepairAnalyzer.DiscourseAnalysis explicitCheck =
+                KoreanDiscourseRepairAnalyzer.analyze(hardBase.normalizedAnalysisQuery());
+        Verbosity finalVerbosity = (explicitCheck.verbosityExplicit() || hardBase.verbosity() != Verbosity.STANDARD)
+                ? hardBase.verbosity() : llmProposal.verbosity();
+        OutputFormat finalFormat = (explicitCheck.formatExplicit() || hardBase.outputFormat() != OutputFormat.PROSE)
+                ? hardBase.outputFormat() : llmProposal.outputFormat();
+
+        return new RoutingConstraintDecision(
+                llmProposal.intent(),
+                llmProposal.purpose(),
+                maxEnum(hardBase.complexity(), llmProposal.complexity()),
+                hardBase.freshnessScope() != TimeScope.HISTORICAL_STABLE
+                        ? hardBase.freshnessScope() : llmProposal.freshnessScope(),
+                hardBase.contextRequired() || llmProposal.contextRequired(),
+                hardBase.multiIntent() || llmProposal.multiIntent(),
+                clampedTool,
+                clampedWeb,
+                clampedRag,
+                clampedGraph,
+                clampedMutation,
+                clampedEvidence,
+                hardBase.uncertaintyDisclosureRequired(),
+                hardBase.verificationRequired() || llmProposal.verificationRequired(),
+                finalVerbosity,
+                finalFormat,
+                hardBase.coverage(),
+                maxEnum(hardBase.candidateTier(), llmProposal.candidateTier()),
+                maxEnum(hardBase.reasoningEffort(), llmProposal.reasoningEffort()),
+                Math.max(hardBase.estimatedFailureRisk(), llmProposal.estimatedFailureRisk()),
+                hardBase.conditionalRules(),
+                mergedForbidden,
+                mergedReasons,
+                hardBase.priorityResolutions(),
+                hardBase.recordCategory(),
+                hardBase.normalizedAnalysisQuery(),
+                DecisionSource.HYBRID_RULE_PLUS_STRUCTURED_LLM
+        );
+    }
+
+    /** Creates a StructuredRoutingPort backed by any LangChain4j 1.0.1 ChatModel supporting JSON Schema. */
+    public static StructuredRoutingPort createLangChain4jStructuredPort(ChatModel model) {
+        Objects.requireNonNull(model, "model");
+        return (rawQuery, normalizedQuery) -> {
+            ChatRequest req = ChatRequest.builder()
+                    .messages(
+                            SystemMessage.from("Analyze the user request and return ONLY a strict JSON object matching "
+                                    + "routing_constraint_decision. Separate casual tone from factual verification needs. "
+                                    + "Never allow source_mutation_allowed unless explicitly requested on an authorized dev surface."),
+                            UserMessage.from(normalizedQuery == null || normalizedQuery.isBlank() ? rawQuery : normalizedQuery))
+                    .responseFormat(RoutingConstraintDecision.toLangChain4jResponseFormat())
+                    .temperature(0.0)
+                    .maxOutputTokens(450)
+                    .build();
+            var resp = model.chat(req);
+            if (resp == null || resp.aiMessage() == null || resp.aiMessage().hasToolExecutionRequests()) {
+                throw new IllegalArgumentException("Structured routing rejected non-text/tool response");
+            }
+            if (resp.finishReason() != null
+                    && resp.finishReason() != dev.langchain4j.model.output.FinishReason.STOP) {
+                throw new IllegalArgumentException("Structured routing rejected non-STOP finishReason: " + resp.finishReason());
+            }
+            String json = resp.aiMessage().text();
+            return RoutingConstraintDecision.fromStrictJson(json, normalizedQuery);
+        };
+    }
+
+    private static Intent determineIntent(
+            boolean personal, boolean casual, String normalized, boolean explicitNoMutation,
+            boolean mutationAllowed, boolean internalHomepage, boolean externalVolatile,
+            boolean isComparison, boolean multiIntent, boolean underspecified, boolean sessionFollowUp) {
+        if (underspecified) return Intent.AMBIGUOUS_NEEDS_CLARIFICATION;
+        if (mutationAllowed) return Intent.CODE_MUTATION_REQUEST;
+        if (explicitNoMutation) return Intent.CODE_EXPLANATION_NO_MUTATION;
+        if (personal) return Intent.EMPATHY_SUPPORT;
+        if (CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches()
+                && (normalized.contains("이야기") || normalized.contains("동화") || normalized.contains("농담"))) {
+            return Intent.CREATIVE_STORY;
+        }
+        if (casual) return Intent.CASUAL_SOCIAL;
+        if (SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches()) return Intent.TEXT_TRANSFORM;
+        if (internalHomepage) return Intent.INTERNAL_SYSTEM_ARCHITECTURE;
+        if (multiIntent) return Intent.MULTI_INTENT;
+        if (isComparison) return Intent.TECHNICAL_COMPARISON;
+        if (externalVolatile) return Intent.CURRENT_FACT_OR_NEWS;
+        if (isSessionLocalFollowUpOrRepair(normalized) || (sessionFollowUp && normalized.length() <= 32)) {
+            return Intent.SESSION_FOLLOWUP;
+        }
+        if (normalized.matches("(?is).*(?:코드|함수|알고리즘|아키텍처|메모리|트랜잭션|스레드|인덱스|쿼리|API|RAG|LLM|Java|Python|Spring).*")) {
+            return Intent.TECHNICAL_EXPLANATION;
+        }
+        return Intent.GENERAL_CONCEPT;
+    }
+
+    private static Purpose determinePurpose(
+            Intent intent, boolean isComparison, boolean externalVolatile,
+            boolean internalHomepage, boolean underspecified) {
+        if (underspecified) return Purpose.CLARIFY;
+        if (intent == Intent.CODE_MUTATION_REQUEST) return Purpose.MUTATE_SOURCE;
+        if (intent == Intent.TEXT_TRANSFORM) return Purpose.TRANSFORM;
+        if (intent == Intent.CASUAL_SOCIAL || intent == Intent.EMPATHY_SUPPORT || intent == Intent.CREATIVE_STORY) {
+            return Purpose.CONVERSATIONAL_REPLY;
+        }
+        if (internalHomepage) return Purpose.INTERNAL_GROUNDING;
+        if (isComparison) return Purpose.COMPARE;
+        if (externalVolatile) return Purpose.VERIFY_CURRENT_FACT;
+        return Purpose.EXPLAIN;
+    }
+
+    private static Complexity determineComplexity(
+            Intent intent, String normalized, boolean multiIntent, boolean isComparison, boolean externalVolatile) {
+        if (intent == Intent.CASUAL_SOCIAL || intent == Intent.EMPATHY_SUPPORT || intent == Intent.TEXT_TRANSFORM) {
+            return Complexity.LOW;
+        }
+        if (isComparison || multiIntent
+                || normalized.matches("(?is).*(?:가능한\\s*모든\\s*방법|트레이드오프|심층|내부\\s*동작\\s*원리|아키텍처.*비교|원인과\\s*해결|장단점.*비교).*")
+                || normalized.length() >= 110) {
+            return Complexity.HIGH;
+        }
+        if (externalVolatile || intent == Intent.INTERNAL_SYSTEM_ARCHITECTURE
+                || intent == Intent.TECHNICAL_EXPLANATION || intent == Intent.CODE_EXPLANATION_NO_MUTATION
+                || normalized.length() >= 42) {
+            return Complexity.MEDIUM;
+        }
+        return Complexity.LOW;
+    }
+
+    private static double estimateFailureRisk(
+            Complexity complexity, boolean externalVolatile, boolean explicitNoSearch, boolean multiIntent) {
+        double risk = switch (complexity) {
+            case LOW -> 0.08;
+            case MEDIUM -> 0.28;
+            case HIGH -> 0.52;
+        };
+        if (externalVolatile) risk += 0.22;
+        if (externalVolatile && explicitNoSearch) risk += 0.18;
+        if (multiIntent) risk += 0.10;
+        return Math.min(0.95, risk);
+    }
+
+    private static boolean hasSurfaceAnaphoraOrShortEllipsis(String normalized) {
+        if (normalized == null || normalized.isBlank()) {
+            return false;
+        }
+        if (normalized.length() <= 30) {
+            return true;
+        }
+        return normalized.matches("(?is).*(?:(?<![가-힣A-Za-z0-9])(?:이|그|저|해당)\\s+[가-힣]{1,12}"
+                + "|(?<![가-힣A-Za-z0-9])(?:그거|이거|저거|그것|이것|전자|후자|아까|방금|직전|위에서|앞에서|그럼|그러면|그리고\\s*그)"
+                + "|\\b(?:it|this|that|they|them|former|latter)\\b).*");
+    }
+
+    private static <E extends Enum<E>> E maxEnum(E a, E b) {
+        return a.ordinal() >= b.ordinal() ? a : b;
+    }
+}

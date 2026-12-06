@@ -188,6 +188,8 @@ def detect_role(env, override):
 def candidate_role_rejection(cfg, role):
     if cfg.get('audited_candidate') and role != 'coordinator':
         return 'audited-candidate-requires-coordinator'
+    if (cfg.get('prepare_only') or cfg.get('promote_prepared')) and role != 'coordinator':
+        return 'prepared-candidate-requires-coordinator'
     return None
 
 def mark(ctx, name, status, reason=None, evidence=None):
@@ -328,11 +330,16 @@ def writer_check(ctx, step):
         rows = [row for row in rows if row.get('leaseId') != held['leaseId']]
     source_conflicts = [row for row in rows if conflicting_writer(ctx, {'paths': row.get('targetPaths')})]
     if source_conflicts:
-        fail(ctx, step, 'active-writer', {
+        active_n = sum(row.get('status') == 'active' for row in source_conflicts)
+        expired_n = sum(row.get('status') == 'expired' for row in source_conflicts)
+        reason = 'active-writer' if active_n > 0 else ('expired-source-lease' if expired_n > 0 else 'active-writer')
+        evidence = {
             'layer': 'source-edit-lease', 'blockingCount': len(source_conflicts),
-            'activeCount': sum(row.get('status') == 'active' for row in source_conflicts),
-            'expiredCount': sum(row.get('status') == 'expired' for row in source_conflicts),
-        })
+            'activeCount': active_n, 'expiredCount': expired_n,
+        }
+        if active_n == 0 and expired_n > 0:
+            evidence['recoveryHint'] = 'python -B scripts/agent_scope_lease.py reclaim --dry-run'
+        fail(ctx, step, reason, evidence)
     coop_cli = cfg['root'] / 'scripts/coop_verify.py'
     if coop_cli.is_file() and coop_cli.stat().st_size > 0:
         cdoc, crc = run_json_tool(ctx, [PY, '-B', str(coop_cli), 'status'])
@@ -662,8 +669,65 @@ def audited_candidate(ctx, step):
             **({'classOverlay': overlay} if overlay else {})}
 
 
+def prepared_candidate(ctx, step):
+    from chat_static_release import plain
+
+    cfg = ctx['cfg']
+    root = cfg['root']
+    receipt_path = cfg['state_dir'] / 'cycles' / cfg['promote_prepared'] / 'receipt.json'
+    try:
+        receipt = read_json(plain(root, receipt_path))
+        build, proof = receipt['build'], receipt['preparedCandidate']
+        digest, manifest = cfg['expected_jar_sha256'], cfg['expected_manifest_sha256']
+        if (receipt['schema'] != SCHEMA or receipt['cycleId'] != cfg['promote_prepared']
+                or receipt['target'] != 'main' or receipt['mode'] != 'prepare-only'
+                or receipt['verdict'] != 'PASS' or receipt['rollout'] is not None
+                or proof['jarSha256'] != digest or build['sha256'] != digest
+                or proof['manifestSha256'] != manifest
+                or proof['incumbentSha256'] != cfg['expected_incumbent_sha256']
+                or build['tests'] <= 0 or build['testIdentitySchema'] != 1
+                or not set(GATE_TESTS) <= set(build['observedSelectors'])):
+            raise ValueError('receipt')
+        staged = root / 'run/g2-runtime/releases' / ('boot-' + digest[:20])
+        jar = plain(root, staged / 'app.jar')
+        provenance = build['sourceProvenance']
+        if (provenance['archiveCommit'] != provenance['headCommit']
+                or archive_source_proof(jar, provenance['headCommit']) != (digest, provenance)
+                or sha256_file(plain(root, staged / 'manifest.json')) != manifest):
+            raise ValueError('staged archive')
+        report = candidate_browser_report(cfg, proof['browserReport'], provenance['archiveBuildId'])
+        if sha256_file(report) != proof['browserReportSha256']:
+            raise ValueError('browser report')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
+        fail(ctx, step, 'prepared-candidate-evidence-invalid', type(error).__name__)
+    if checked_build_source(ctx, step) != (build['sourceSha256'], build['packagedDigestsSha256'],
+                                           provenance['headCommit']):
+        fail(ctx, step, 'prepared-candidate-source-changed')
+    return {**build, 'jar': str(jar)}
+
+
+def candidate_browser_report(cfg, report_path, build_id):
+    from chat_static_release import plain
+
+    report = Path(report_path)
+    if (report.parent != cfg['browser_dir'] or not report.is_absolute()
+            or not re.fullmatch(r'candidate-[A-Za-z0-9.-]+\.json', report.name)):
+        raise ValueError('browser report path')
+    report = plain(cfg['root'], report)
+    browser = read_json(report)
+    if (browser['verdict'] != 'PASS' or browser['url'] != 'http://127.0.0.1:19950/chat'
+            or browser['heartbeat']['match'] is not True or browser['freshness']['fresh'] is not True
+            or browser['heartbeat']['runtimeRelease']['buildId'] != build_id):
+        raise ValueError('browser build proof')
+    return report
+
+
 def step_build(ctx):
     cfg = ctx['cfg']
+    if cfg.get('promote_prepared'):
+        ctx['build'] = prepared_candidate(ctx, 'build')
+        mark(ctx, 'build', 'PASS', 'prepared-candidate', {'sha256': ctx['build']['sha256'][:12]})
+        return
     if intent := cfg.get('static_overlay'):
         from chat_static_release import StaticReleaseError, prepare
         started = datetime.now(timezone.utc).isoformat()
@@ -767,6 +831,14 @@ def step_candidate(ctx):
     if need(ctx, 'candidate', 'manage.py'):
         return
     build = ctx['build']
+    cfg = ctx['cfg']
+    if cfg.get('promote_prepared'):
+        mark(ctx, 'candidate', 'PASS', 'prepared-browser-proof')
+        return
+    if cfg.get('prepare_only'):
+        provenance = build['sourceProvenance']
+        if provenance['archiveCommit'] != provenance['headCommit']:
+            fail(ctx, 'candidate', 'candidate-commit-unproven')
     from vibe_chat_autorefresh import protected_name
     try:
         with ZipFile(build['jar']) as jar:
@@ -774,10 +846,36 @@ def step_candidate(ctx):
                 fail(ctx, 'candidate', 'protected-archive-entry-present')
     except (OSError, BadZipFile):
         fail(ctx, 'candidate', 'verified-archive-unreadable')
-    intent = ctx['cfg'].get('static_overlay')
-    flags = ('--browser-verify',) if intent else ()
+    intent = cfg.get('static_overlay')
+    flags = ('--browser-verify',) if intent or cfg.get('prepare_only') else ()
     doc, rc = manage(ctx, 'candidate', '--boot-jar', build['jar'], '--sha256', build['sha256'], *flags)
     if rc == 0 and doc.get('candidatePassed'):
+        if cfg.get('prepare_only'):
+            from chat_static_release import plain
+            proof = doc.get('browserVerify') or {}
+            sha = build['sha256']
+            provenance = build['sourceProvenance']
+            incumbent, status = manage(ctx, 'attest-main', timeout=45)
+            try:
+                incumbent_sha = incumbent.get('jarSha256') or ''
+                if (status or not re.fullmatch(r'[0-9a-f]{64}', incumbent_sha)
+                        or proof.get('verdict') != 'PASS' or proof.get('jarSha256') != sha
+                        or proof.get('buildId') != provenance['archiveBuildId']):
+                    raise ValueError('candidate identity')
+                report = candidate_browser_report(cfg, proof['report'], provenance['archiveBuildId'])
+                root = cfg['root']
+                release = root / 'run/g2-runtime/releases' / ('boot-' + sha[:20])
+                if archive_source_proof(plain(root, release / 'app.jar'), provenance['headCommit']) != (sha, provenance):
+                    raise ValueError('staged archive')
+                ctx['prepared_candidate'] = {'jarSha256': sha, 'incumbentSha256': incumbent_sha,
+                    'buildId': provenance['archiveBuildId'], 'browserReport': str(report),
+                    'browserReportSha256': sha256_file(report),
+                    'manifestSha256': sha256_file(plain(root, release / 'manifest.json'))}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
+                fail(ctx, 'candidate', 'prepared-candidate-evidence-invalid', type(error).__name__)
+            if checked_build_source(ctx, 'candidate') != (build['sourceSha256'], build['packagedDigestsSha256'],
+                                                            provenance['headCommit']):
+                fail(ctx, 'candidate', 'source-changed-during-build')
         if intent:
             from chat_static_release import asset_proven, plain
             proof = doc.get('browserVerify') or {}
@@ -813,6 +911,9 @@ def step_rollout(ctx):
     elif ctx.get('audited_build'):
         if audited_candidate(ctx, 'rollout') != build:
             fail(ctx, 'rollout', 'audited-candidate-changed')
+    elif cfg.get('promote_prepared'):
+        if prepared_candidate(ctx, 'rollout') != build:
+            fail(ctx, 'rollout', 'prepared-candidate-changed')
     elif checked_build_source(ctx, 'rollout') != (
             build['sourceSha256'], build['packagedDigestsSha256'], build['sourceProvenance']['headCommit']):
         fail(ctx, 'rollout', 'source-changed-during-build')
@@ -838,7 +939,7 @@ def step_rollout(ctx):
         flags += ('--with-chat-smoke',)
     if cfg.get('trace_live_model'):
         flags += ('--trace-live-model', cfg['trace_live_model'])
-    if ctx.get('audited_build') or intent:
+    if ctx.get('audited_build') or cfg.get('promote_prepared') or intent:
         flags += ('--require-exact-jar',)
     if intent:
         flags += ('--require-static-style', intent['path'] + '=' + intent['after'])
@@ -907,8 +1008,13 @@ def step_browser(ctx):
             '--screenshot']
     if (ctx.get('build') or {}).get('jar'):
         argv += ['--boot-jar', ctx['build']['jar']]
-        if ctx.get('health_build_id'):
-            argv += ['--expected-build-id', str(ctx['health_build_id'])]
+        expected_bid = (
+            ((ctx['build'].get('sourceProvenance') or {}).get('archiveBuildId'))
+            or ctx['build'].get('buildId')
+            or ctx.get('health_build_id')
+        )
+        if expected_bid:
+            argv += ['--expected-build-id', str(expected_bid)]
     if cfg.get('with_chat_smoke'):
         argv.append('--with-chat-smoke')
     if cfg.get('browser_user_data_dir'):
@@ -920,6 +1026,13 @@ def step_browser(ctx):
     res = ctx['run'](argv, 300, cfg['root'])
     doc = json_body(res['stdout'])
     ctx['browser'] = doc
+    report_doc = read_json(out) if out.is_file() else {}
+    fresh_blk = report_doc.get('freshness') if isinstance(report_doc, dict) else None
+    hb_blk = report_doc.get('heartbeat') if isinstance(report_doc, dict) else None
+    if isinstance(fresh_blk, dict) and fresh_blk.get('fresh') is False:
+        fail(ctx, 'browser', 'browser-stale-assets', {'exit': res['exit'], 'freshness': fresh_blk})
+    if isinstance(hb_blk, dict) and hb_blk.get('match') is False:
+        fail(ctx, 'browser', 'browser-heartbeat-mismatch', {'exit': res['exit'], 'heartbeat': hb_blk})
     if res['exit'] == 0 and doc.get('verdict') == 'PASS':
         mark(ctx, 'browser', 'PASS', evidence={'report': doc.get('out')})
         return
@@ -993,8 +1106,8 @@ def finalize(ctx):
         'schema': SCHEMA, 'cycleId': cfg['cycle_id'], 'target': cfg['target'],
         'expectedPackagedSha': cfg.get('expected_packaged_sha'),
         'staticOverlay': cfg.get('static_overlay'),
-        'role': ctx.get('role'), 'mode': 'verify-only' if cfg['verify_only']
-        else 'full', 'verdict': ctx['verdict'],
+        'role': ctx.get('role'), 'mode': 'verify-only' if cfg['verify_only'] else
+        'prepare-only' if cfg.get('prepare_only') else 'full', 'verdict': ctx['verdict'],
         'classification': ctx['classification'],
         'delegatedTicket': ctx.get('delegated'), 'steps': steps,
         'build': ctx.get('build'), 'rollout': ctx.get('rollout'),
@@ -1003,6 +1116,8 @@ def finalize(ctx):
         'startedAt': ctx['startedAt'],
         'finishedAt': datetime.now(timezone.utc).isoformat(),
         'receiptPath': str(cfg['cycle_dir'] / 'receipt.json')}
+    if ctx.get('prepared_candidate') and ctx['verdict'] == 'PASS':
+        ctx['receipt']['preparedCandidate'] = ctx['prepared_candidate']
     if ctx['verdict'] == 'FAIL':
         with contextlib.suppress(OSError):
             ctx['receipt']['failureBundlePath'] = collect_failure_bundle(ctx)
@@ -1036,15 +1151,22 @@ def run_cycle(cfg, runner=None, http=None, env=None):
             else:
                 step_writer_check(ctx)
                 with freeze_rollout_sources(ctx):
-                    ctx['verify_pending'] = matching_verify_tickets(ctx)
+                    if not (cfg.get('prepare_only') or cfg.get('promote_prepared')):
+                        ctx['verify_pending'] = matching_verify_tickets(ctx)
                     if cfg['target'] == 'main' and cfg.get('tickets') and not set(cfg['tickets']) <= set(ctx['verify_pending']):
                         fail(ctx, 'verify-queue', 'requested-tickets-unmatched')
                     for name, func in zip(GATED, handlers):
-                        if ctx.get('mutations_blocked'):
+                        if cfg.get('prepare_only') and name == 'rollout':
+                            mark(ctx, name, 'SKIPPED', 'prepare-only')
+                        elif ctx.get('mutations_blocked'):
                             mark(ctx, name, 'SKIPPED', ctx['mutations_blocked'])
                         else:
                             func(ctx)
-        if ctx.get('delegated'):
+        if cfg.get('prepare_only'):
+            skip_steps(ctx, ('health', 'browser'), 'prepare-only-use-candidate-browser')
+            if not ctx.get('prepared_candidate'):
+                fail(ctx, 'candidate-receipt', 'prepared-candidate-proof-missing')
+        elif ctx.get('delegated'):
             skip_steps(ctx, ('health', 'browser'), 'delegated-to-coordinator')
         elif cfg['target'] == 'main' and ctx.get('rollout'):
             proof = ctx['rollout'].get('browserVerify') or {}
@@ -1054,8 +1176,11 @@ def run_cycle(cfg, runner=None, http=None, env=None):
                 fail(ctx, 'browser', 'transaction-public-proof-missing')
             ctx['browser'] = proof
             if proof['jarSha256'] != ctx['build']['sha256'] and (ctx.get('audited_build') or cfg.get('static_overlay')
+                    or cfg.get('promote_prepared')
                     or ctx['rollout'].get('artifactMatch') != 'equivalent-content'):
                 fail(ctx, 'browser', 'transaction-public-jar-mismatch')
+            if cfg.get('promote_prepared') and proof['buildId'] != ctx['build']['sourceProvenance']['archiveBuildId']:
+                fail(ctx, 'browser', 'transaction-public-build-id-mismatch')
             if ctx.get('audited_build') and proof['buildId'] != ctx['build']['buildId']:
                 fail(ctx, 'browser', 'transaction-public-build-id-mismatch')
             if intent := cfg.get('static_overlay'):
@@ -1100,7 +1225,8 @@ def build_config(args):
            'build_root': root / 'build'}
     for key in ('target', 'verify_only', 'dry_run', 'skip_unchanged', 'role',
                 'store', 'project_cache_dir', 'gradle_timeout', 'with_chat_smoke', 'trace_live_model',
-                'browser_user_data_dir', 'browser_channel', 'require_operator_auth'):
+                'browser_user_data_dir', 'browser_channel', 'require_operator_auth',
+                'prepare_only', 'promote_prepared'):
         cfg[key] = getattr(args, key)
     cfg['tests'] = tuple(args.test or ())
     cfg['expected_packaged_sha'] = args.expected_packaged_sha
@@ -1134,12 +1260,16 @@ def plan(cfg, env=None):
                                        ports=list(range(target['web'], target['web'] + 3)))
     else:
         by_name['port-inspect'].update(tool='safe_service_port_ctl.py', port=target['web'])
-    if cfg['audited_candidate']:
+    if cfg.get('promote_prepared'):
+        by_name['build'].update(preparedCandidate=cfg['promote_prepared'], expectedJarSha256=cfg['expected_jar_sha256'])
+    elif cfg['audited_candidate']:
         by_name['build'].update(auditedCandidate=cfg['audited_candidate'], expectedJarSha256=cfg['expected_jar_sha256'])
     else:
         by_name['build'].update(command=gradlew_argv(cfg) if mutating else None, tool='gradlew.bat')
     by_name['candidate'].update(tool='run/g2-runtime/manage.py')
-    by_name['rollout'].update(tool='run/g2-runtime/manage.py', action=target['action'] if mutating else None)
+    rollout = mutating and not cfg.get('prepare_only')
+    by_name['rollout'].update(tool='run/g2-runtime/manage.py', run=rollout,
+                              action=target['action'] if rollout else None)
     authority_action = 'enqueue-verify' if delegated else ('acquire-port-auth' if mutating else None)
     steps.insert(0, {'name': 'authority', 'run': authority,
                      'action': authority_action,
@@ -1148,7 +1278,7 @@ def plan(cfg, env=None):
     if rejection:
         preflight['reason'] = rejection
     steps.insert(0, preflight)
-    verify = not rejection and not delegated
+    verify = not rejection and not delegated and not cfg.get('prepare_only')
     steps += [{'name': 'health', 'run': verify,
                'url': f"http://127.0.0.1:{target['mgmt']}/actuator/health"},
               {'name': 'browser', 'run': verify, 'url': target['url'],
@@ -1157,6 +1287,7 @@ def plan(cfg, env=None):
                'path': str(cfg['cycle_dir'] / 'receipt.json')}]
     return {'schema': SCHEMA, 'dryRun': True, 'cycleId': cfg['cycle_id'],
             'target': cfg['target'], 'verifyOnly': cfg['verify_only'], 'role': role,
+            'prepareOnly': cfg.get('prepare_only', False),
             'selectors': list(cfg['selectors']),
             'skipBuildIfUnchanged': cfg['skip_unchanged'],
             'helpersPresent': {n: (cfg['root'] / 'scripts' / n).is_file()
@@ -1187,9 +1318,11 @@ def build_parser():
     p.add_argument('--trace-live-model',
                    help='gate main promotion on three real replies and stored traces using an approved OAuth model')
     p.add_argument('--audited-candidate', help='promote an existing locally audited candidate by handoff task ID')
-    p.add_argument('--expected-jar-sha256', help='pin the immutable staged archive for --audited-candidate')
-    p.add_argument('--expected-incumbent-sha256', help='pin the selected main archive for --audited-candidate')
-    p.add_argument('--expected-manifest-sha256', help='pin the staged launch manifest for --audited-candidate')
+    p.add_argument('--prepare-only', action='store_true', help='build and browser-verify without changing main')
+    p.add_argument('--promote-prepared', metavar='CYCLE_ID', help='promote an approved prepare-only cycle without rebuilding')
+    p.add_argument('--expected-jar-sha256', help='pin the immutable staged archive')
+    p.add_argument('--expected-incumbent-sha256', help='pin the selected main archive')
+    p.add_argument('--expected-manifest-sha256', help='pin the staged launch manifest')
     p.add_argument('--expected-packaged-sha', help=argparse.SUPPRESS)
     p.add_argument('--ticket', action='append', help=argparse.SUPPRESS)
     for name, extra in (('cycle-id', {}), ('store', {}), ('root', {}),
@@ -1215,16 +1348,27 @@ def validated_args(parser, argv):
     if model and (cfg['target'] != 'main' or cfg['verify_only'] or cfg['with_chat_smoke']
                   or not re.fullmatch(r'chatgpt-oauth:[A-Za-z0-9._-]{1,96}', model)):
         parser.error('--trace-live-model requires a main promotion and an OAuth model')
-    candidate = cfg['audited_candidate']
+    prepared = cfg['promote_prepared']
+    if cfg['prepare_only'] and (cfg['target'] != 'main' or cfg['verify_only'] or cfg['ticket']
+            or cfg['audited_candidate'] or prepared or model or cfg['with_chat_smoke']
+            or cfg['browser_user_data_dir'] or cfg['require_operator_auth'] or cfg['browser_channel']):
+        parser.error('--prepare-only requires an isolated main candidate without rollout or session options')
+    if prepared and (cfg['audited_candidate'] or not cfg['expected_incumbent_sha256']
+                     or not cfg['expected_manifest_sha256'] or cfg['require_operator_auth']
+                     or cfg['browser_user_data_dir'] or cfg['browser_channel']):
+        parser.error('--promote-prepared requires all three hashes and the managed public browser')
+    candidate = cfg['audited_candidate'] or prepared
     expected = cfg['expected_jar_sha256']
     if (bool(candidate) != bool(expected) or (candidate and (
             cfg['target'] != 'main' or cfg['verify_only'] or cfg['ticket'] or cfg['expected_packaged_sha']
             or cfg['test'] or cfg['skip_unchanged'] or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', candidate)
             or not re.fullmatch(r'[0-9a-f]{64}', expected)))):
-        parser.error('--audited-candidate requires a pinned main candidate without build or ticket options')
+        parser.error('candidate promotion requires a pinned main candidate without build or ticket options')
     for pin in ('expected_incumbent_sha256', 'expected_manifest_sha256'):
         if cfg[pin] and (not candidate or not re.fullmatch(r'[0-9a-f]{64}', cfg[pin])):
-            parser.error('--' + pin.replace('_', '-') + ' requires a pinned audited candidate')
+            parser.error('--' + pin.replace('_', '-') + ' requires a pinned candidate')
+    if cfg['prepare_only'] and cfg['cycle_id'] and not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', cfg['cycle_id']):
+        parser.error('--prepare-only requires a valid cycle ID')
     return args
 
 
@@ -1236,11 +1380,13 @@ def main(argv=None, runner=None, http=None, env=None):
         return 0
     receipt = run_cycle(cfg, runner=runner, http=http, env=env)
     queue = receipt.get('verifyQueueResolved') or {}
-    print(json.dumps({'verdict': receipt['verdict'],
-                      'classification': receipt['classification'],
-                      'receipt': receipt['receiptPath'],
-                      'verifiedTicketIds': queue.get('resolvedIds', []) if queue.get('verdict') == 'verified' else []},
-                     ensure_ascii=True))
+    summary = {'verdict': receipt['verdict'], 'classification': receipt['classification'],
+               'receipt': receipt['receiptPath'],
+               'verifiedTicketIds': queue.get('resolvedIds', []) if queue.get('verdict') == 'verified' else []}
+    if cfg.get('prepare_only'):
+        summary.update(mode=receipt['mode'], rollout=receipt['rollout'],
+                       preparedCandidate=receipt.get('preparedCandidate'))
+    print(json.dumps(summary, ensure_ascii=True))
     return 0 if receipt['verdict'] == 'PASS' else 3
 
 if __name__ == '__main__':

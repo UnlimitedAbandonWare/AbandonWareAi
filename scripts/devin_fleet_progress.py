@@ -20,6 +20,7 @@ import central_exec_coordinator as coord
 from devin_orch_router import order_workers_for_launch
 import fleet_context_policy as context_policy
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "devin-fleet-progress/v1"
 ACTIVE = {"PENDING", "DISPATCHING", "RUNNING"}
 FINISHED = {"PASS", "FAIL", "SKIPPED"}
@@ -57,32 +58,60 @@ def boundary_reason(signal):
 
 REGISTRATION_READER = """
 import json
+import os
 import runpy
 import sys
 
 bridge = runpy.run_path(sys.argv[1])
 ledger = bridge["ledger_get"]()
 hash_spec = bridge["spec_hash"]
+runs_entries = None
+recent_cache = None
 found = {}
 for name, spec in json.load(sys.stdin).items():
     paths, access = spec["allowed_paths"], spec["access"]
     identity = bridge["work_identity"](spec["goal"], paths, spec["acceptance"], access)
     hashes = {hash_spec(spec["goal"], paths, spec["acceptance"], access, model)
               for model in ("", *bridge["ALLOWED_MODELS"])}
+    def _matches(record, rid):
+        return bool(
+            record and record.get("id") == rid and record.get("hash") in hashes
+            and record.get("workIdentity") == identity and record.get("access") == access
+            and sorted(record.get("allowedPaths") or []) == sorted(paths)
+            and record.get("campaign") == spec.get("campaign")
+            and (spec.get("requireNativeDevin") is not True or (
+                record.get("requireNativeDevin") is True and not record.get("fallback")
+                and (spec.get("model") not in bridge["ALLOWED_MODELS"]
+                     or record.get("requestedModel") == spec["model"])))
+            and record.get("workBinding") == spec["registrationBinding"] and not record.get("dryRun")
+        )
     ids = set()
     keys = {identity, *hashes}
     for rid in {ledger[key] for key in keys if ledger.get(key)}:
         record = bridge["load_rec"](rid)
-        if (record and record.get("id") == rid and record.get("hash") in hashes
-                and record.get("workIdentity") == identity and record.get("access") == access
-                and sorted(record.get("allowedPaths") or []) == sorted(paths)
-                and record.get("campaign") == spec.get("campaign")
-                and (spec.get("requireNativeDevin") is not True or (
-                    record.get("requireNativeDevin") is True and not record.get("fallback")
-                    and (spec.get("model") not in bridge["ALLOWED_MODELS"]
-                         or record.get("requestedModel") == spec["model"])))
-                and record.get("workBinding") == spec["registrationBinding"] and not record.get("dryRun")):
+        if _matches(record, rid):
             ids.add(rid)
+    if not ids and isinstance(bridge.get("RUNS"), str) and os.path.isdir(bridge["RUNS"]):
+        if runs_entries is None:
+            runs_entries = os.listdir(bridge["RUNS"])
+        suffixes = tuple("-" + h[:6] for h in hashes if isinstance(h, str) and len(h) >= 6)
+        for rid in runs_entries:
+            if suffixes and rid.endswith(suffixes):
+                record = bridge["load_rec"](rid)
+                if _matches(record, rid):
+                    ids.add(rid)
+    if not ids:
+        if recent_cache is None:
+            if callable(bridge.get("_recent_recs")):
+                recent_cache = bridge["_recent_recs"](250) or []
+            elif callable(bridge.get("all_recs")):
+                recent_cache = bridge["all_recs"]() or []
+            else:
+                recent_cache = []
+        for record in recent_cache:
+            rid = record.get("id") if isinstance(record, dict) else None
+            if isinstance(rid, str) and _matches(record, rid):
+                ids.add(rid)
     if len(ids) == 1:
         found[name] = ids.pop()
 print(json.dumps(found))
@@ -180,7 +209,8 @@ def add_parser(subparsers):
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--max-interval", type=int, default=120)
     parser.add_argument("--auto-finalize", action="store_true", help="run SOL/finalize automatically once terminal")
-    parser.add_argument("--agy-intake", action="store_true", help="one Antigravity intake tick; Codex owns continuation")
+    parser.add_argument("--agy-intake", action="store_true", help="one Antigravity intake tick; Codex or AGY owns continuation")
+    parser.add_argument("--execution-owner", choices=("codex", "agy"), help="explicit manifest execution owner")
     parser.add_argument("--handoff-only", action="store_true", help="bind the plan without running the intake tick")
     parser.add_argument("--take-handoff", action="store_true", help="run one local Codex supervisor for an already bound plan")
     parser.add_argument("--handoff-ref", help=argparse.SUPPRESS)
@@ -216,6 +246,9 @@ def recovery_binding(path, args, state, jobs, fleet):
         raise ValueError("fleet-recovery-binding-changed")
     if review and review not in jobs:
         raise ValueError("sol-review-task-invalid")
+    if not (path.parent / "state.md").is_file():
+        # agy5: instruction_ref is a codex-autonomy continuity contract; say so instead of FileNotFoundError.
+        raise ValueError("instruction-ref-requires-codex-autonomy-checkpoint")
     checkpoint = (path.parent / "state.md").resolve(strict=True)
     if (checkpoint.parent != path.parent or path.parent.parent !=
             (fleet.REPO_ROOT / "data/agent-handoff/codex-autonomy").resolve()):
@@ -271,10 +304,147 @@ def observe_native_review(state, job, row, reason, deadline, root, bridge):
             review["state"] = "NATIVE_TIMEOUT_HOLD"
 
 
+class _BoundDeps(dict):
+    """Dependency map carrying pinned campaign identity for non-mutating cross-wave resolution."""
+
+    def __init__(
+        self,
+        mapping=(),
+        *,
+        campaign_state_path: str = "",
+        campaign_id: str = "",
+        wave_id: str = "",
+        task_name: str = "",
+        min_revision: int = 1,
+        plan_sha256: str = "",
+    ):
+        super().__init__(mapping)
+        self.campaign_state_path = campaign_state_path
+        self.campaign_id = campaign_id
+        self.wave_id = wave_id
+        self.task_name = task_name
+        self.min_revision = min_revision
+        self.plan_sha256 = plan_sha256
+
+
+def _campaign_task_satisfied(tid: str, tasks: dict) -> bool:
+    t = tasks.get(tid)
+    if not isinstance(t, dict):
+        return False
+    st = t.get("stage")
+    if st in {"PASS", "SKIPPED", "RESOLVED_BY_CODEX_SUBDEALER"}:
+        return True
+    if st == "FAIL":
+        return any(
+            isinstance(rt, dict)
+            and rt.get("stage") in {"PASS", "RESOLVED_BY_CODEX_SUBDEALER"}
+            and tid in (rt.get("on_failure") or [])
+            for rt in tasks.values()
+        )
+    return False
+
+
+def _load_campaign_tasks_for_deps(deps) -> dict:
+    raw_path = str(getattr(deps, "campaign_state_path", "") or "").strip()
+    expected_cid = str(getattr(deps, "campaign_id", "") or "").strip()
+    expected_wid = str(getattr(deps, "wave_id", "") or "").strip()
+    expected_task = str(getattr(deps, "task_name", "") or "").strip()
+    expected_rev = int(getattr(deps, "min_revision", 1) or 1)
+    expected_sha = str(getattr(deps, "plan_sha256", "") or "").strip()
+    if not raw_path or not expected_cid or not expected_wid:
+        return {}
+    cand = Path(raw_path)
+    import agy_continuous_engine as _ace
+    allowed_roots = {
+        Path(_ace.DEFAULT_CAMPAIGNS_ROOT).resolve(),
+        (REPO_ROOT / "data" / "agent-handoff" / "agy-campaigns").resolve(),
+    }
+    if not cand.is_absolute():
+        cand = (REPO_ROOT.resolve() / cand).resolve()
+    else:
+        cand = cand.resolve()
+    if not any(cand.is_relative_to(r) for r in allowed_roots):
+        return {}
+    if cand.name != "campaign.json" or cand.parent.name != expected_cid or not cand.is_file():
+        return {}
+    try:
+        doc = json.loads(cand.read_text(encoding="utf-8-sig"))
+        if not isinstance(doc, dict) or doc.get("schema") != "awx.agy-continuous-campaign.v1":
+            return {}
+        if doc.get("campaignId") != expected_cid or int(doc.get("directiveRevision") or 0) < expected_rev:
+            return {}
+        waves = doc.get("waves")
+        if not isinstance(waves, list):
+            return {}
+        w_entry = next((w for w in waves if isinstance(w, dict) and w.get("waveId") == expected_wid), None)
+        if not isinstance(w_entry, dict):
+            return {}
+        if expected_task and expected_task not in (w_entry.get("taskIds") or []):
+            return {}
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or w_entry.get("planSha256") != expected_sha:
+            return {}
+        tasks = doc.get("tasks")
+        return tasks if isinstance(tasks, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _resolve_dep_actual_stage(ref: str, deps, jobs: dict) -> str:
+    if ref in jobs and not str(ref).startswith("crosswave:"):
+        return str(jobs[ref].get("stage") or "DEPENDENCY_HOLD")
+    if not str(ref).startswith("crosswave:"):
+        return "DEPENDENCY_HOLD"
+    parts = str(ref).split(":", 3)
+    kind = parts[1] if len(parts) >= 3 else "after"
+    target = parts[2] if len(parts) >= 3 else parts[1]
+    camp_tasks = _load_campaign_tasks_for_deps(deps)
+
+    if kind == "finding" and len(parts) == 4:
+        req_code = parts[3]
+        if target in jobs:
+            j_parent = jobs[target]
+            pst = str(j_parent.get("stage") or "")
+            if pst in {"FAIL", "SKIPPED"}:
+                return "SKIPPED"
+            if pst != "PASS":
+                return "DEPENDENCY_HOLD"
+            if isinstance(j_parent.get("findingCodes"), list):
+                return "PASS" if req_code in j_parent["findingCodes"] else "SKIPPED"
+        c_parent = camp_tasks.get(target)
+        if not isinstance(c_parent, dict):
+            return "DEPENDENCY_HOLD"
+        if c_parent.get("stage") == "SKIPPED":
+            return "SKIPPED"
+        if not _campaign_task_satisfied(target, camp_tasks):
+            return "DEPENDENCY_HOLD"
+        codes = list(c_parent.get("findingCodes") or [])
+        for rt in camp_tasks.values():
+            if isinstance(rt, dict) and target in (rt.get("on_failure") or []) and rt.get("stage") in {"PASS", "RESOLVED_BY_CODEX_SUBDEALER"}:
+                codes.extend(rt.get("findingCodes") or [])
+        return "PASS" if req_code in codes else "SKIPPED"
+
+    c_target = camp_tasks.get(target)
+    if not isinstance(c_target, dict):
+        return "DEPENDENCY_HOLD"
+    if kind == "fail":
+        if _campaign_task_satisfied(target, camp_tasks):
+            return "PASS"
+        if c_target.get("stage") == "FAIL":
+            return "FAIL"
+        return "DEPENDENCY_HOLD"
+    # kind == "after"
+    if c_target.get("stage") == "SKIPPED":
+        return "SKIPPED"
+    if _campaign_task_satisfied(target, camp_tasks):
+        return "PASS"
+    return "DEPENDENCY_HOLD"
+
+
 def load_plan(path, fleet, namespace):
     data = path.read_bytes()
     doc = json.loads(data.decode("utf-8-sig"))
-    return hashlib.sha256(data).hexdigest(), *normalize_plan(doc, fleet, namespace)
+    sig = hashlib.sha256(data).hexdigest()
+    return sig, *normalize_plan(doc, fleet, namespace, plan_sha256=sig)
 
 
 def normalize_plan(doc, fleet, namespace, **validation_options):
@@ -282,6 +452,16 @@ def normalize_plan(doc, fleet, namespace, **validation_options):
     if not isinstance(raw, list) or not 1 <= len(raw) <= fleet.MAX_WORKERS:
         raise ValueError("plan-missing-tasks")
     workspace_root = str(doc.get("workspaceRoot") or "").strip() if isinstance(doc, dict) else ""
+    campaign_state_path = str(doc.get("campaignStatePath") or "").strip() if isinstance(doc, dict) else ""
+    campaign_id = str(doc.get("campaignId") or "").strip() if isinstance(doc, dict) else ""
+    wave_id = str(doc.get("waveId") or "").strip() if isinstance(doc, dict) else ""
+    plan_sha256 = str(validation_options.pop("plan_sha256", "") or "").strip()
+    min_rev = 1
+    if isinstance(doc, dict):
+        iref = str(doc.get("instructionRef") or "")
+        m_rev = re.search(r":rev(\d+):", iref)
+        if m_rev:
+            min_rev = max(1, int(m_rev.group(1)))
     if workspace_root:
         ws_path = Path(workspace_root)
         if not ws_path.is_absolute() or ws_path.resolve().is_relative_to(fleet.REPO_ROOT.resolve()):
@@ -289,6 +469,7 @@ def normalize_plan(doc, fleet, namespace, **validation_options):
     specs, dependencies, seeds, findings = [], {}, {}, {}
     seen_ci = set()
     seen_worktrees = set()
+    raw_names = {t.get("worker") for t in raw if isinstance(t, dict) and isinstance(t.get("worker"), str)}
     for task in raw:
         name = task.get("worker") if isinstance(task, dict) else None
         if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", name)
@@ -298,12 +479,39 @@ def normalize_plan(doc, fleet, namespace, **validation_options):
         import devin_fleet_supervisor_helper as sup_helper
         after = sup_helper.normalize_task_dependencies(task)
         repair = task.get("on_failure", [])
-        if any(not isinstance(group, list) or any(not isinstance(ref, str) for ref in group)
-               for group in (after, repair)) or set(after) & set(repair):
+        cross_after = task.get("crossWaveAfter", [])
+        cross_fail = task.get("crossWaveOnFailure", [])
+        cross_unmet = task.get("crossWaveUnsatisfied", [])
+        if (any(not isinstance(group, list) or any(not isinstance(ref, str) or not ref.strip() for ref in group)
+                for group in (after, repair, cross_after, cross_fail, cross_unmet)) or set(after) & set(repair)):
             raise ValueError("dependency-invalid")
         if after and "after" not in task:
             task = {**task, "after": after}
-        dependencies[name] = {ref: "PASS" for ref in after} | {ref: "FAIL" for ref in repair}
+        c_finding = task.get("campaignFindingGate")
+        if c_finding is not None:
+            if (not isinstance(c_finding, dict) or set(c_finding) != {"from", "code"}
+                    or not all(isinstance(v, str) and v.strip() for v in c_finding.values())):
+                raise ValueError("dependency-invalid")
+        dep_map = (
+            {ref: "PASS" for ref in after}
+            | {ref: "FAIL" for ref in repair}
+            | {f"crosswave:after:{ref.strip()}": "PASS" for ref in cross_after}
+            | {f"crosswave:fail:{ref.strip()}": "FAIL" for ref in cross_fail}
+        )
+        if c_finding is not None:
+            f_from, f_code = c_finding["from"].strip(), c_finding["code"].strip()
+            if f_from in raw_names:
+                dep_map[f_from] = "PASS"
+            dep_map[f"crosswave:finding:{f_from}:{f_code}"] = "PASS"
+        dependencies[name] = _BoundDeps(
+            dep_map,
+            campaign_state_path=campaign_state_path,
+            campaign_id=campaign_id,
+            wave_id=wave_id,
+            task_name=name,
+            min_revision=min_rev,
+            plan_sha256=plan_sha256,
+        )
         if "on_finding" in task:
             finding = task["on_finding"]
             if (task.get("access") != "read-only" or task.get("allowed_paths") or task.get("allow")
@@ -381,7 +589,7 @@ def dependency_closure(dependencies):
         if name not in dependencies or name in visiting:
             raise ValueError("dependency-missing-or-cyclic")
         if name not in ancestors:
-            refs = set(dependencies[name])
+            refs = {r for r in dependencies[name] if not str(r).startswith("crosswave:")}
             ancestors[name] = refs.union(*(visit(ref, visiting | {name}) for ref in refs))
         return ancestors[name]
 
@@ -460,10 +668,10 @@ def recover_registrations(jobs, specs, fleet):
     uncertain, changed = {}, False
     for name, spec in specs:
         job = jobs[name]
-        passive_campaign_recovery = (spec.get("campaign") and job["stage"] == "REGISTRATION_HOLD"
-                                     and job.get("blockerReason") == "registration_id_unconfirmed"
-                                     and job.get("receiptLookups", 0) < RECEIPT_LOOKUP_LIMIT + 4)
-        if job["stage"] != "SUBMITTING" and not passive_campaign_recovery:
+        passive_hold_recovery = (job["stage"] == "REGISTRATION_HOLD"
+                                 and job.get("blockerReason") == "registration_id_unconfirmed"
+                                 and job.get("receiptLookups", 0) < RECEIPT_LOOKUP_LIMIT + 4)
+        if job["stage"] != "SUBMITTING" and not passive_hold_recovery:
             continue
         if job.get("receiptLookupVersion") != RECEIPT_LOOKUP_VERSION:
             job.update(receiptLookupVersion=RECEIPT_LOOKUP_VERSION, receiptLookups=0)
@@ -519,7 +727,7 @@ def retry_unavailable_review(path, state, fleet, review, pair, expected_sha):
                                           "--result-sha256", expected_sha])
 
 
-def advance_sol_review(path, state, fleet):
+def advance_sol_review(path, state, fleet, receipts):
     """Use the managed bridge's independent verification on a pinned result."""
     name = state.get("solReviewTask")
     if not name or state.get("reviewReceiptGaps") or not ready_for_review(state["jobs"]):
@@ -532,9 +740,13 @@ def advance_sol_review(path, state, fleet):
     review = state.setdefault("solReview", {"run_id": rid, "stage": "READY"})
     if review.get("run_id") != rid or review["stage"] == "STOP_NO_REPLAY":
         return
-    reply = fleet.run_devin_sub(["result", "--max-chars", "0", *run_id_args([rid])],
-                                fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
-    receipt = exact_rows(reply.get("results"), {rid}).get(rid, {})
+    if anchor.get("executor") == "sol62_fallback":
+        # Fallback anchors are excluded from the native batch.
+        reply = fleet.run_devin_sub(["result", "--max-chars", "0", *run_id_args([rid])],
+                                    fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
+        receipt = exact_rows(reply.get("results"), {rid}).get(rid, {})
+    else:
+        receipt = receipts.get(rid, {})
     if receipt.get("state") != "DONE" or result_digest(receipt.get("result_json")) != anchor.get("resultSha256"):
         return
     reviews = [row for row in receipt.get("verifies", []) if isinstance(row, dict)]
@@ -815,8 +1027,18 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
                 continue
         job.update(stage=outcome, resultSha256=result_digest(receipt["result_json"]),
                    resultDir=row.get("result_dir"), modelSeen=row.get("modelSeen"))
-        if cb is not None and outcome == "PASS":
-            cb.record_success(worker=name)
+        if outcome == "PASS":
+            if cb is not None:
+                cb.record_success(worker=name)
+            repo_root = getattr(fleet, "REPO_ROOT", None)
+            if isinstance(repo_root, (str, Path)):
+                try:
+                    from scripts.orch import trace_reuse_index as _tri
+                    _tri.record_verified_pass(
+                        spec=specs[name], job=job, repo_root=Path(repo_root), manifest_path=path,
+                    )
+                except Exception:
+                    pass
     return rows
 
 
@@ -952,7 +1174,7 @@ def recheck_review_receipts(jobs, fleet, pending_review=None):
     passed = {job["run_id"]: name for name, job in jobs.items()
               if job["stage"] == "PASS" and job.get("executor") != "sol62_fallback" and job.get("run_id")}
     if not passed:
-        return []
+        return [], {}
     argv = ["result", "--max-chars", "0", *run_id_args(passed)]
     reply = fleet.run_devin_sub(argv, fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
     receipts = exact_rows(reply.get("results"), passed)
@@ -963,7 +1185,7 @@ def recheck_review_receipts(jobs, fleet, pending_review=None):
                 or receipt.get("state") != "DONE"
                 or result_digest(receipt.get("result_json")) != jobs[name].get("resultSha256")):
             absent.append(name)
-    return absent
+    return absent, receipts
 
 
 def release_edit(path, job, receipt, state, fleet, runtime):
@@ -1000,16 +1222,22 @@ def enqueue_runtime(job, result, store, fleet):
 
 
 def _deps_satisfied(job, deps, jobs, *, finding=None):
-    mismatches = {ref: (expected, jobs[ref]["stage"]) for ref, expected in deps.items()
-                  if jobs[ref]["stage"] != expected}
+    mismatches = {}
+    for ref, expected in deps.items():
+        actual = _resolve_dep_actual_stage(ref, deps, jobs)
+        if actual != expected:
+            mismatches[ref] = (expected, actual)
     if job.get("run_id") or job["stage"] not in {"READY", "AWAITING_FINDING", "DEPENDENCY_HOLD"}:
         return not mismatches
     if any(actual in FINISHED and (ref == (finding or {}).get("from") or expected == "FAIL" or actual == "SKIPPED")
            for ref, (expected, actual) in mismatches.items()):
         job.update(stage="SKIPPED")
         job.pop("dependencyHolds", None)
-    elif required := sorted(ref for ref, (expected, actual) in mismatches.items()
-                            if expected == "PASS" and actual in {"FAIL", "DEPENDENCY_HOLD", "SOL_DELIVERY_HOLD"}):
+    elif required := sorted(
+        ref for ref, (expected, actual) in mismatches.items()
+        if (expected == "PASS" and actual in {"FAIL", "DEPENDENCY_HOLD", "SOL_DELIVERY_HOLD"})
+        or (str(ref).startswith("crosswave:fail:") and actual == "DEPENDENCY_HOLD")
+    ):
         job.update(stage="DEPENDENCY_HOLD", dependencyHolds=required)
     elif job["stage"] == "DEPENDENCY_HOLD":
         job.update(stage="READY")
@@ -1052,7 +1280,10 @@ def _ensure_gongsa_runtime_dirs(state, spec, job, fleet):
     job["laneDir"] = str(lane_info.get("laneDir") or "")
 
 
-def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=None, admission_limit=None):
+def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=None, admission_limit=None,
+           *, fair_share_gate=None):
+    import devin_fleet_supervisor_helper as sup_helper
+
     occupied = sum(
         job["stage"] in {"ACTIVE", "UNOBSERVED", "SUBMITTING"} and job.get("executor") != "sol62_fallback"
         for job in jobs.values()
@@ -1061,6 +1292,27 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
     eff_cap = int((state.get("devinRecoveryState") or {}).get("effectiveModelCap") or 0)
     if state.get("devinRecoveryState", {}).get("recovered") and eff_cap > 0:
         ceiling = min(ceiling, eff_cap)
+    eff_fs_gate = None
+    if fair_share_gate is not False and sup_helper.fair_share_enabled() and sup_helper.fair_share_mode() == "C":
+        if isinstance(fair_share_gate, dict):
+            eff_fs_gate = fair_share_gate
+        else:
+            fs_prev = state.get("fairShare") if isinstance(state.get("fairShare"), dict) else {}
+            gate_cap = eff_cap or int(fs_prev.get("capacity") or 0) or (
+                admission_limit if admission_limit is not None else state["slots"]
+            )
+            eff_fs_gate = {
+                "capacity": int(gate_cap),
+                "peers_fn": None,
+                "headless_fn": (
+                    sup_helper.read_observed_headless
+                    if sup_helper._canonical_handoff_root(Path(path).resolve()) else (lambda: None)
+                ),
+                "group": state.get("orchestrationSession") or state.get("campaignId"),
+                "lease_store": state.get("store"),
+                "specs_by_name": dict(specs),
+                "now_fn": None,
+            }
     _cb_obj, ledger = _governor_and_ledger(state) if _resilience_active(state) else (None, None)
     cb = _cb_obj if _circuit_active(state) else None
     cb_eval = state.get("circuitBreaker") or {}
@@ -1090,6 +1342,9 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             ordered_specs = specs
     for name, spec in ordered_specs:
         job = jobs[name]
+        if job["stage"] == "READY" and spec.get("modelBlocked"):
+            job["blockerReason"] = spec["modelBlocked"]
+            continue
         if (not ready(job, dependencies[name], jobs, finding=spec.get("on_finding"))
                 or running_scope_overlap(job, jobs) or slots <= 0):
             continue
@@ -1122,6 +1377,29 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             job.update(stage="REGISTRATION_HOLD", blockerReason="work_scope_unproven")
             save(path, state)
             continue
+        if eff_fs_gate is not None:
+            now_fn = eff_fs_gate.get("now_fn")
+            peers_fn = eff_fs_gate.get("peers_fn")
+            headless_fn = eff_fs_gate.get("headless_fn")
+            seat_doc = sup_helper.fleet_fair_share(
+                path,
+                jobs,
+                int(eff_fs_gate["capacity"]),
+                slots=state["slots"],
+                peers=peers_fn() if callable(peers_fn) else None,
+                group=eff_fs_gate.get("group"),
+                observed_headless=headless_fn() if callable(headless_fn) else None,
+                own_running=sup_helper.supervisor_running(path),
+                dependencies=dependencies,
+                specs_by_name=eff_fs_gate.get("specs_by_name"),
+                lease_store=eff_fs_gate.get("lease_store"),
+                now_epoch=now_fn() if callable(now_fn) else None,
+                claim_seat=True,
+            )
+            state["fairShare"] = seat_doc
+            if not seat_doc.get("seatClaimed"):
+                yielded = True
+                break
         if half_open and not cb.mark_probe_dispatched(name):
             yielded = True
             continue
@@ -1168,6 +1446,21 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             job["stage"] = "SUBMITTING"
             slots -= 1
         save(path, state)
+    if eff_fs_gate is not None:
+        now_fn = eff_fs_gate.get("now_fn")
+        try:
+            sup_helper.sync_fair_share_inflight(
+                path,
+                jobs,
+                slots=state["slots"],
+                dependencies=dependencies,
+                specs_by_name=eff_fs_gate.get("specs_by_name"),
+                lease_store=eff_fs_gate.get("lease_store"),
+                group=eff_fs_gate.get("group"),
+                now_epoch=now_fn() if callable(now_fn) else None,
+            )
+        except Exception:
+            pass
     return yielded
 
 
@@ -1480,7 +1773,17 @@ def tick(path, args, fleet):
                 "dynamicPool": bool(getattr(args, "dynamic_sol_pool", False)),
                 "enableBundling": bundling,
             }
-        desired_owner = "codex" if (handoff_only or getattr(args, "take_handoff", False) or not agy_intake) else "agy"
+        explicit_owner = getattr(args, "execution_owner", None)
+        if handoff_only:
+            desired_owner = "codex"
+        elif explicit_owner in ("codex", "agy"):
+            desired_owner = explicit_owner
+        elif agy_intake:
+            desired_owner = "agy"
+        elif state.get("executionOwner") == "agy":
+            desired_owner = "agy"
+        else:
+            desired_owner = "codex"
         if handoff_only:
             if state.get("executionOwner") != "codex" or not state.get("awaitingFirstTick") or bind_sol_policy:
                 state.update(executionOwner="codex", awaitingFirstTick=True, plan=str(Path(args.plan).resolve()))
@@ -1516,6 +1819,8 @@ def tick(path, args, fleet):
         materialize_findings(jobs, specs, fleet)
         for name, spec in specs:
             ready(jobs[name], dependencies[name], jobs, finding=spec.get("on_finding"))
+            if jobs[name]["stage"] == "READY" and spec.get("modelBlocked"):
+                jobs[name]["blockerReason"] = spec["modelBlocked"]
         if handoff_ref is not None and not handoff_is_active(fleet.REPO_ROOT, path, handoff_ref):
             state["recoveryStatus"] = "handoff-checkpoint-inactive"
             save(path, state)
@@ -1529,7 +1834,14 @@ def tick(path, args, fleet):
         if _resilience_active(state):
             import devin_fleet_supervisor_helper as sup_helper
             cap_fn = getattr(args, "_devin_capacity_fn", None) or getattr(fleet, "devin_capacity_fn", None)
-            devin_cap = cap_fn() if cap_fn else sup_helper.read_live_dispatcher_capacity()
+            ready_models = {spec["model"] for name, spec in specs
+                            if jobs[name]["stage"] == "READY" and spec.get("model") and not spec.get("modelBlocked")}
+            if cap_fn:
+                devin_cap = cap_fn()
+            elif len(ready_models) == 1:
+                devin_cap = sup_helper.read_live_dispatcher_capacity(model=ready_models.pop())
+            else:
+                devin_cap = sup_helper.read_live_dispatcher_capacity()
             cap_val = int(devin_cap.get("effectiveModelCap") or 0)
             state["devinRecoveryState"] = {
                 "effectiveModelCap": cap_val,
@@ -1561,6 +1873,46 @@ def tick(path, args, fleet):
                     peer_doc = peer_fn() or {}
                     peer_occupied = int(peer_doc.get("devinOccupied") or 0)
                 cap_payload = {**devin_cap, "globalScope": True} if devin_cap else {"effectiveModelCap": state["slots"], "globalScope": False}
+                # agy5 B1: the dispatcher cap is global, so bound this fleet by its cross-session fair share.
+                fair_ceiling = None
+                fair_share_gate = False
+                if devin_cap and not getattr(args, "_skip_fair_share", False) and sup_helper.fair_share_enabled():
+                    try:
+                        peer_fleets_fn = getattr(args, "_peer_fleets_fn", None)
+                        if isinstance(plan_doc, dict) and plan_doc.get("campaignId") and not state.get("campaignId"):
+                            state["campaignId"] = str(plan_doc["campaignId"])  # lets peers group this session's waves
+                        in_canonical_root = bool(sup_helper._canonical_handoff_root(Path(path).resolve()))
+                        headless_fn = getattr(args, "_observed_headless_fn", None) or (
+                            sup_helper.read_observed_headless if in_canonical_root else (lambda: None))
+                        fs_lease_store = getattr(args, "_fair_share_lease_store", None) or state.get("store")
+                        now_fn = getattr(args, "_now_epoch_fn", None)
+                        fair_doc = sup_helper.fleet_fair_share(
+                            path, jobs, int(devin_cap.get("effectiveModelCap") or 0), slots=state["slots"],
+                            peers=peer_fleets_fn() if peer_fleets_fn else None,
+                            group=state.get("orchestrationSession") or state.get("campaignId"),
+                            observed_headless=headless_fn(),
+                            own_running=sup_helper.supervisor_running(path),
+                            dependencies=dependencies,
+                            specs_by_name=dict(specs),
+                            lease_store=fs_lease_store,
+                            now_epoch=now_fn() if callable(now_fn) else None)
+                        fair_ceiling = fair_doc["ceiling"]
+                        if sup_helper.fair_share_mode() == "C":
+                            fair_share_gate = {
+                                "capacity": int(devin_cap.get("effectiveModelCap") or 0),
+                                "peers_fn": peer_fleets_fn,
+                                "headless_fn": headless_fn,
+                                "group": state.get("orchestrationSession") or state.get("campaignId"),
+                                "lease_store": fs_lease_store,
+                                "specs_by_name": dict(specs),
+                                "now_fn": now_fn,
+                            }
+                        if (state.get("hostBudget") or {}).get("fairShareBinding"):
+                            prev_eff = None  # only a fairness-bound (healthy-host) tick is exempt from the ramp
+                    except Exception as exc:  # fail open to the previous single-fleet behaviour
+                        fair_doc = {"schema": "awx.fleet-fair-share.v1", "enabled": False,
+                                    "error": type(exc).__name__}
+                    state["fairShare"] = fair_doc
                 host_fn = getattr(args, "_host_resources_fn", None) or sup_helper.sample_host_resources
                 host_budget = sup_helper.compute_dynamic_devin_budget(
                     admission_limit or state["slots"],
@@ -1569,34 +1921,39 @@ def tick(path, args, fleet):
                     pending_ready,
                     prev_effective_slots=prev_eff,
                     peer_occupied=peer_occupied,
+                    fair_share_ceiling=fair_ceiling,
                 )
                 state["hostBudget"] = host_budget
                 eff_slots = int(host_budget.get("effectiveSlots") or 0)
                 if eff_slots <= 0:
                     state["budgetYielded"] = pending_ready > 0
-                    native_admission_hold = host_budget["reason"]
+                    # A fair-share defer is not a capacity outage: keep READY work for Devin, no SOL takeover.
+                    native_admission_hold = None if host_budget["reason"] == "fair_share_wait" else host_budget["reason"]
                 else:
                     eff_limit = eff_slots if admission_limit is None else min(admission_limit, eff_slots)
                     state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                     dependencies, fleet, deadline, handoff_ref,
-                                                    admission_limit=eff_limit)
+                                                    admission_limit=eff_limit, fair_share_gate=fair_share_gate)
             else:
+                fair_share_gate = None
                 state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, handoff_ref,
-                                                admission_limit=admission_limit)
+                                                admission_limit=admission_limit, fair_share_gate=fair_share_gate)
         if devin_cap is not None and not agy_intake:
             advanced = apply_sol62_fallback_tick(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, devin_cap, args=args,
                                                 native_rows=native_rows, native_admission_hold=native_admission_hold)
             if advanced and eff_limit is not None and time.monotonic() + 2 * CALL_SEC <= deadline:
                 state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
-                                                dependencies, fleet, deadline, handoff_ref, admission_limit=eff_limit)
+                                                dependencies, fleet, deadline, handoff_ref, admission_limit=eff_limit,
+                                                fair_share_gate=fair_share_gate)
         review = state.get("solReview") or {}
         pending_review = review.get("run_id") if review.get("stage") in {
             "SUBMITTING", "ACTIVE", "HOLD_REVIEW_EVIDENCE"} else None
-        state["reviewReceiptGaps"] = recheck_review_receipts(jobs, fleet, pending_review) if ready_for_review(jobs) else []
+        gaps, review_receipts = recheck_review_receipts(jobs, fleet, pending_review) if ready_for_review(jobs) else ([], {})
+        state["reviewReceiptGaps"] = gaps
         if recovery is not None and time.monotonic() + CALL_SEC < deadline:
-            advance_sol_review(path, state, fleet)
+            advance_sol_review(path, state, fleet, review_receipts)
         save(path, state)
     return state
 
@@ -1736,28 +2093,52 @@ def take_handoff(path, args, fleet):
         prev_sig, idle_streak, last_prog = None, 0, sup_helper.utc_now_iso()
         code, result = 0, {"status": "HOLD"}
         for cycle in range(1, max_cycles + 1):
-            code, result = advance(args, fleet)
-            jobs = result.get("jobs") or {}
-            detailed = result.get("detailedCounts") or sup_helper.summarize_progress_jobs(jobs)
-            iv, prev_sig, idle_streak, reason = sup_helper.compute_dynamic_interval(
-                detailed, jobs, str(result.get("status") or ""), prev_sig, idle_streak,
-                min_sec=max(2, int(args.interval or 60)), max_sec=max(int(args.interval or 60), max_iv),
-            )
-            if idle_streak == 0:
-                last_prog = sup_helper.utc_now_iso()
-            if not code and result.get("status") == "READY_FOR_REVIEW" and getattr(args, "auto_finalize", False):
-                fin_code, fin_out = sup_helper.finalize_progress_manifest(
-                    path, rollup=bool(getattr(args, "rollup", False)), repo_root=fleet.REPO_ROOT, orch_mod=fleet,
+            try:
+                code, result = advance(args, fleet)
+                jobs = result.get("jobs") or {}
+                detailed = result.get("detailedCounts") or sup_helper.summarize_progress_jobs(jobs)
+                fs_wait = bool(
+                    sup_helper.fair_share_enabled()
+                    and sup_helper.fair_share_mode() == "C"
+                    and int(((result.get("devinRecoveryState") or {}).get("effectiveModelCap")) or 0) > 0
                 )
-                result["finalization"] = fin_out
-                if fin_code:
-                    code = fin_code
+                iv, prev_sig, idle_streak, reason = sup_helper.compute_dynamic_interval(
+                    detailed, jobs, str(result.get("status") or ""), prev_sig, idle_streak,
+                    min_sec=max(2, int(args.interval or 60)), max_sec=max(int(args.interval or 60), max_iv),
+                    fair_share_waiting=fs_wait, jitter_key=path.name,
+                )
+                if idle_streak == 0:
+                    last_prog = sup_helper.utc_now_iso()
+                if not code and result.get("status") == "READY_FOR_REVIEW" and getattr(args, "auto_finalize", False):
+                    fin_code, fin_out = sup_helper.finalize_progress_manifest(
+                        path, rollup=bool(getattr(args, "rollup", False)), repo_root=fleet.REPO_ROOT, orch_mod=fleet,
+                    )
+                    result["finalization"] = fin_out
+                    if fin_code:
+                        code = fin_code
+            except Exception as exc:
+                err_text = f"{type(exc).__name__}:{str(exc)[:160]}"
+                try:
+                    sup_helper.write_supervisor_heartbeat(
+                        supervisor.state_path, manifest_path=str(path), status="ERROR",
+                        cycle=cycle, interval_sec=max(2, int(args.interval or 60)), counts={},
+                        idle_streak=idle_streak, wait_reason="supervisor_exception",
+                        next_action="reconcile_supervisor", state_hash=prev_sig or "error",
+                        last_progress_utc=last_prog, extra={"lastErrorReason": err_text},
+                    )
+                except OSError:
+                    pass
+                raise
+            hb_status = "RUNNING" if (not code and result.get("status") == "CONTINUE") else str(result.get("status", "ERROR"))
+            hb_extra = None
+            if code or hb_status == "ERROR":
+                hb_extra = {"lastErrorReason": str(result.get("reason") or f"exit_{code}")[:160]}
             sup_helper.write_supervisor_heartbeat(
                 supervisor.state_path, manifest_path=str(path),
-                status="RUNNING" if (not code and result.get("status") == "CONTINUE") else str(result.get("status", "ERROR")),
+                status=hb_status,
                 cycle=cycle, interval_sec=iv, counts=detailed, idle_streak=idle_streak,
                 wait_reason=reason, next_action="advance_or_verify", state_hash=prev_sig,
-                last_progress_utc=last_prog,
+                last_progress_utc=last_prog, extra=hb_extra,
             )
             remaining = overall_deadline - time.monotonic()
             if code or result.get("status") != "CONTINUE" or not total_watch or remaining <= 0 or cycle >= max_cycles:
@@ -1790,9 +2171,15 @@ def advance(args, fleet):
                 return 0, current
             jobs = current.get("jobs") or {}
             counts = current.get("detailedCounts") or sup_helper.summarize_progress_jobs(jobs)
+            fs_wait = bool(
+                sup_helper.fair_share_enabled()
+                and sup_helper.fair_share_mode() == "C"
+                and int(((current.get("devinRecoveryState") or {}).get("effectiveModelCap")) or 0) > 0
+            )
             iv, prev_sig, idle_streak, _ = sup_helper.compute_dynamic_interval(
                 counts, jobs, str(current.get("status") or ""), prev_sig, idle_streak,
                 min_sec=min_iv, max_sec=max_iv,
+                fair_share_waiting=fs_wait, jitter_key=path.name,
             )
             time.sleep(min(iv, remaining))
             if time.monotonic() >= deadline:

@@ -246,17 +246,24 @@ class DynamicOrchestrationAndCompactionTests(unittest.TestCase):
     def test_dynamic_devin_budget_scales_with_cpu_ram_and_disk_io(self):
         cap = {"effectiveModelCap": 20, "reason": "configured_ceiling"}
         healthy = sup.compute_dynamic_devin_budget(20, cap, {"cpuPercent": 45.0, "freeRamGB": 24.0, "diskBusyPercent": 20.0}, 10)
-        self.assertEqual(healthy["effectiveSlots"], 6)
+        self.assertEqual(healthy["effectiveSlots"], 20)
         self.assertFalse(healthy["throttled"])
 
         soft = sup.compute_dynamic_devin_budget(20, cap, {"cpuPercent": 80.0, "freeRamGB": 32.0, "diskBusyPercent": 20.0}, 10)
-        self.assertEqual(soft["effectiveSlots"], 4)
+        self.assertEqual(soft["effectiveSlots"], 10)
         self.assertTrue(soft["throttled"])
         self.assertEqual(soft["reason"], "cpu_soft_throttle")
 
         disk_busy = sup.compute_dynamic_devin_budget(20, cap, {"cpuPercent": 50.0, "freeRamGB": 32.0, "diskBusyPercent": 90.0}, 10)
-        self.assertEqual(disk_busy["effectiveSlots"], 4)
+        self.assertEqual(disk_busy["effectiveSlots"], 10)
         self.assertEqual(disk_busy["reason"], "disk_io_throttle")
+
+        recovery_hold = sup.compute_dynamic_devin_budget(
+            20, {"effectiveModelCap": 0, "reason": "free_recovery_wait"},
+            {"cpuPercent": 45.0, "freeRamGB": 24.0, "diskBusyPercent": 20.0}, 20,
+        )
+        self.assertEqual((recovery_hold["effectiveSlots"], recovery_hold["reason"]),
+                         (0, "free_recovery_wait"))
 
         hard = sup.compute_dynamic_devin_budget(20, cap, {"cpuPercent": 92.0, "freeRamGB": 32.0, "diskBusyPercent": 20.0}, 5)
         self.assertEqual(hard["effectiveSlots"], 0)

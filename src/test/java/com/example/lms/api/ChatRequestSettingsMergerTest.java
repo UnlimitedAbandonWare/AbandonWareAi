@@ -67,6 +67,26 @@ class ChatRequestSettingsMergerTest {
     }
 
     @Test
+    void sessionRagSettingDoesNotCreateExplicitRetrievalIntent() {
+        var factory = factoryProps();
+        var inherited = ChatRequestDto.builder().useRag(true).build();
+        inherited.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(
+                Map.of(), Map.of(), Map.of(), factory.values()));
+        var resolved = ChatRequestSettingsMerger.resolve(inherited, Map.of(), Map.of(), factory, log());
+
+        assertEquals(Boolean.TRUE, resolved.request().getUseRag());
+        assertEquals("SESSION", resolved.sources().get("useRag"));
+        assertNull(resolved.request().getRetrievalRequestIntent().rag());
+        for (boolean enabled : List.of(true, false)) {
+            var explicit = ChatRequestDto.builder().useRag(enabled).build();
+            explicit.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(
+                    Map.of(), Map.of(), Map.of("useRag", enabled), factory.values()));
+            var explicitResolved = ChatRequestSettingsMerger.resolve(explicit, Map.of(), Map.of(), factory, log());
+            assertEquals(enabled, explicitResolved.request().getRetrievalRequestIntent().rag());
+        }
+    }
+
+    @Test
     void alwaysSearchNaverBravePreservesOmissionNullAndExplicitBoolean() throws Exception {
         var mapper = new ObjectMapper();
         for (String json : List.of("{}", "{\"alwaysSearchNaverBrave\":null}")) {

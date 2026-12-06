@@ -43,6 +43,7 @@ import org.slf4j.Logger;
 @Service
 public class ClaimVerifierService {
     private static final String STANDALONE_LEAD_STATUS = "claimVerifier.standaloneLeadStatus";
+    private static final String DEFINITION_IDENTITY_STATUS = "claimVerifier.definition.identityStatus";
     private static final Logger log = LoggerFactory.getLogger(ClaimVerifierService.class);
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper()
             .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
@@ -72,6 +73,32 @@ public class ClaimVerifierService {
     }
 
     /** 검증 결과를 담는 레코드. 검증된 답변과 지원되지 않은 주장 목록을 포함합니다. */
+    public record CounterexampleHint(
+            String requestId,
+            String draftSha256,
+            int claimIndex,
+            String claimSha256,
+            String originRunId,
+            String findingId,
+            String hypothesis,
+            List<String> admittedEvidenceIds) {
+        public CounterexampleHint {
+            admittedEvidenceIds = admittedEvidenceIds == null ? List.of() : List.copyOf(admittedEvidenceIds);
+        }
+    }
+
+    public record DeterministicAlignmentResult(
+            boolean aligned,
+            String reasonCode,
+            int checkedSpanCount,
+            int distinctSimHashSources) {
+    }
+
+    private static final String COUNTEREXAMPLE_HINTS_KEY = "claimVerifier.counterexampleHints";
+
+    public static void registerCounterexampleHints(List<CounterexampleHint> hints) {
+        TraceStore.putInternal(COUNTEREXAMPLE_HINTS_KEY, hints == null ? List.of() : List.copyOf(hints));
+    }
     public record VerificationResult(
             String verifiedAnswer,
             List<String> unsupportedClaims,
@@ -209,6 +236,10 @@ public class ClaimVerifierService {
         TraceStore.put("claimVerifier.rejectedSpanCount", null);
         TraceStore.put("claimVerifier.reboundSpanCount", null);
         TraceStore.put(STANDALONE_LEAD_STATUS, standaloneSubject == null ? null : "not_evaluated");
+        if (coverage == QuestionCoverage.CURRENT_DEFINITION) {
+            TraceStore.put("claimVerifier.definition.identityResolved", null);
+            TraceStore.put(DEFINITION_IDENTITY_STATUS, "not_evaluated");
+        }
         JudgeCallObservation.notRun("claim_extraction", "extraction_not_run");
         JudgeCallObservation.notRun("claim_judgment", "judgment_not_run");
         if (draftAnswer == null || draftAnswer.isBlank()) {
@@ -553,8 +584,13 @@ try {
                             + " A matching name alone is insufficient. Do not combine unrelated entities."
                             + " Use the candidate excerpts for identity only and assess each claim using its own CONTEXT entry."
                             + " Require accepted factual claims to explain the resolved entity and answer the definition question.";
-                case SUPPORTED_SUBSET, ORDINARY_REBINDING -> "Judge only the submitted claims. A claim must be relevant to the question and cite a requested"
+                case SUPPORTED_SUBSET -> "Judge only the submitted claims. A claim must be relevant to the question and cite a requested"
                             + " document. Missing independent facts do not invalidate a supported claim.";
+                case ORDINARY_REBINDING -> "Judge only the submitted claims. Require relevance to the question."
+                            + " If the question explicitly requires a document, enforce that restriction."
+                            + " Otherwise, use the exact passage bound to the claim."
+                            + " A paraphrase must preserve every fact and qualification in its cited passage that affects the claim."
+                            + " Missing independent facts do not invalidate a supported claim.";
                 case INDEPENDENT_ATTRIBUTED_SUBSET -> "Require each claim to be relevant and stand on its own. Reject it if it depends on another claim"
                             + " or leaves out a necessary condition, scope, exception, or negation. Reject a ranking or"
                             + " recommendation that depends on facts about another subject. Assess each remaining claim"
@@ -636,11 +672,16 @@ try {
         }
         if (definition) {
             claimJudgmentPrompt += "\nCANDIDATE IDENTITY EXCERPTS:\n" + JSON_MAPPER.valueToTree(passages)
-                    + "\nSet identityResolved to false if the intended entity"
-                    + " is ambiguous, the cited claims conflate entities, or a possible standalone lead does not identify"
-                    + " the resolved entity. A positive claim verdict cannot override an unresolved identity.";
+                    + "\nSet identityResolved to false if the intended entity is ambiguous or the cited claims conflate entities."
+                    + " Link names in different languages only when the excerpts establish that they refer to the same entity."
+                    + " Judge identity separately from standaloneLead. A lead that cannot stand on its own must have"
+                    + " standaloneLead=false. A positive claim verdict cannot override an unresolved identity.";
         }
         long judgmentStartedNs = System.nanoTime();
+        String hintSection = resolveMatchedCounterexampleHintSection(claims, passages, originalDraft != null ? originalDraft : String.join(" ", claims));
+        if (!hintSection.isEmpty()) {
+            claimJudgmentPrompt += hintSection;
+        }
         JudgeCallResult response;
         try {
             response = callChatModelDetailed(claimJudgmentPrompt, "claim_judgment", requestedQuestion == null);
@@ -651,7 +692,10 @@ try {
                 ? new ParsedBooleanArray(List.of(), false)
                 : parseJsonBooleans(response.text(), claims.size(), judgeStandaloneLead, definition, canRebind);
         if (definition) {
-            TraceStore.put("claimVerifier.definition.identityResolved", response.outcomeKnown() && parsed.identityResolved());
+            boolean knownIdentity = response.outcomeKnown() && parsed.valid();
+            TraceStore.put("claimVerifier.definition.identityResolved", knownIdentity && parsed.identityResolved());
+            TraceStore.put(DEFINITION_IDENTITY_STATUS, !knownIdentity ? "judgment_unknown"
+                    : parsed.identityResolved() ? "resolved" : "unresolved");
         }
         if (response.outcomeKnown() && !parsed.valid()) {
             traceJudgeFailSoft("judge_malformed_response");
@@ -904,6 +948,7 @@ try {
                 }
             }
             boolean standaloneLead = false;
+            boolean identityResolved = false;
             if (requireResolvedIdentity) {
                 if (!(root instanceof com.fasterxml.jackson.databind.node.ObjectNode definition)) {
                     return new ParsedBooleanArray(List.of(), false);
@@ -912,9 +957,7 @@ try {
                 if (identity == null || !identity.isBoolean()) {
                     return new ParsedBooleanArray(List.of(), false);
                 }
-                if (!identity.booleanValue()) {
-                    return new ParsedBooleanArray(java.util.Collections.nCopies(expectedSize, false), true);
-                }
+                identityResolved = identity.booleanValue();
             }
             if (root != null && root.isObject()) {
                 if (allowStandaloneLead && root.size() == 2 && root.has("standaloneLead")) {
@@ -944,7 +987,10 @@ try {
                 }
                 values.add(item.booleanValue());
             }
-            return new ParsedBooleanArray(List.copyOf(values), true, standaloneLead, requireResolvedIdentity, replacements);
+            if (requireResolvedIdentity && !identityResolved) {
+                return new ParsedBooleanArray(java.util.Collections.nCopies(expectedSize, false), true);
+            }
+            return new ParsedBooleanArray(List.copyOf(values), true, standaloneLead, identityResolved, replacements);
         } catch (Exception e) {
             TimedChatModelCaller.rethrowIfCancelledOrTerminal(e);
             log.warn("JSON array of booleans parse failed rawHash={} rawLength={} errorHash={} errorLength={}",
@@ -1098,6 +1144,268 @@ try {
             JsonNode replacements) {
         private ParsedBooleanArray(List<Boolean> values, boolean valid) {
             this(values, valid, false, false, null);
+        }
+    }
+
+    public DeterministicAlignmentResult evaluateDeterministicAlignment(
+            String question,
+            String draft,
+            Map<String, WebPassage> passages,
+            List<String> extractedEntities,
+            int minDistinctSources) {
+        if (draft == null || draft.isBlank() || passages == null || passages.isEmpty()) {
+            return new DeterministicAlignmentResult(false, "missing_draft_or_passages", 0, 0);
+        }
+        List<String> sentences = List.copyOf(new LinkedHashSet<>(sourceSentences(draft)));
+        if (sentences.isEmpty() || sentences.size() > MAX_BINDING_RECOVERY_SPANS) {
+            return new DeterministicAlignmentResult(false, "invalid_span_count", sentences.size(), 0);
+        }
+        ClaimBindings bindings = attributedClaimContext(sentences, passages, false);
+        if (bindings == null || !bindings.uncitedSpans().isEmpty()) {
+            return new DeterministicAlignmentResult(false, "unbound_or_uncited_span", sentences.size(), 0);
+        }
+        String draftHash = sha256Hex(draft);
+        String activeReqId = currentRequestIdForHints();
+        List<CounterexampleHint> hints = currentCounterexampleHints();
+        Set<String> citedMarkers = new LinkedHashSet<>();
+        Map<String, String> markerToExcerpt = new LinkedHashMap<>();
+        Map<String, String> markerToLocator = new LinkedHashMap<>();
+        passages.forEach((k, v) -> {
+            if (k != null && v != null && v.excerpt() != null && !v.excerpt().isBlank()) {
+                markerToExcerpt.put(k, v.excerpt());
+                if (v.url() != null && !v.url().isBlank()) {
+                    markerToLocator.put(k, v.url());
+                }
+            }
+        });
+
+        Pattern numericToken = Pattern.compile("(?<![0-9])\\d+(?:\\.\\d+)?(?![0-9])");
+        for (int idx = 0; idx < sentences.size(); idx++) {
+            String sentence = sentences.get(idx);
+            var matcher = WEB_CITATION.matcher(sentence);
+            StringBuilder combinedExcerpt = new StringBuilder();
+            List<String> spanMarkers = new ArrayList<>();
+            while (matcher.find()) {
+                String marker = matcher.group(1);
+                WebPassage passage = passages.get(marker);
+                if (passage == null || passage.excerpt() == null || passage.excerpt().isBlank()) {
+                    return new DeterministicAlignmentResult(false, "empty_bound_excerpt", sentences.size(), 0);
+                }
+                citedMarkers.add(marker);
+                spanMarkers.add(marker);
+                combinedExcerpt.append(' ').append(passage.excerpt());
+            }
+            if (spanMarkers.isEmpty()) {
+                return new DeterministicAlignmentResult(false, "no_citation_marker", sentences.size(), 0);
+            }
+            String cleanClaim = WEB_CITATION.matcher(sentence).replaceAll(" ").strip();
+            String claimHash = sha256Hex(sentence);
+            String lowerExcerpt = combinedExcerpt.toString().toLowerCase(Locale.ROOT);
+
+            for (CounterexampleHint hint : hints) {
+                if (matchesHint(hint, activeReqId, draftHash, idx, claimHash, spanMarkers)
+                        && hasDeterministicContradiction(cleanClaim, lowerExcerpt, hint)) {
+                    TraceStore.put("claimVerifier.ruleBreaker.contradicted", true);
+                    return new DeterministicAlignmentResult(false, "rulebreaker_counterexample_contradicted", sentences.size(), 0);
+                }
+            }
+
+            var nums = numericToken.matcher(cleanClaim);
+            while (nums.find()) {
+                String num = nums.group();
+                Pattern exactNumericBoundary = Pattern.compile("(?<![0-9.])" + Pattern.quote(num) + "(?![0-9.])");
+                if (!exactNumericBoundary.matcher(lowerExcerpt).find()) {
+                    return new DeterministicAlignmentResult(false, "ungrounded_numeric_claim", sentences.size(), 0);
+                }
+            }
+
+            if (hasPolarityNegationCue(cleanClaim) != hasPolarityNegationCue(lowerExcerpt)) {
+                return new DeterministicAlignmentResult(false, "polarity_inversion_unconfirmed", sentences.size(), 0);
+            }
+
+            boolean claimHasHangul = cleanClaim.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3);
+            boolean excerptHasHangul = lowerExcerpt.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3);
+            boolean crossScript = (claimHasHangul != excerptHasHangul);
+            int matchedTokens = 0;
+            int totalCandidateTokens = 0;
+            for (String token : cleanClaim.toLowerCase(Locale.ROOT).split("[^a-z0-9\\uAC00-\\uD7A3]+")) {
+                if (token.isEmpty()) continue;
+                String normalizedToken = token.replaceAll("^([a-z0-9][a-z0-9._-]*)[\\uAC00-\\uD7A3]+$", "$1");
+                if (LEXICAL_STOPWORDS.contains(normalizedToken)) {
+                    continue;
+                }
+                if (crossScript) {
+                    boolean tokenHasHangul = normalizedToken.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3);
+                    if (tokenHasHangul || (normalizedToken.length() < 2 && !normalizedToken.matches("\\d+"))) {
+                        continue;
+                    }
+                } else if (normalizedToken.length() < 2 || normalizedToken.matches("\\d+(?:\\.\\d+)?")) {
+                    continue;
+                }
+                totalCandidateTokens++;
+                if (crossScript ? asciiOrSubstringGrounded(lowerExcerpt, normalizedToken)
+                        : monolingualTokenGrounded(lowerExcerpt, normalizedToken)) {
+                    matchedTokens++;
+                }
+            }
+            int requiredMatches = Math.max(1, totalCandidateTokens);
+            if (matchedTokens < requiredMatches) {
+                return new DeterministicAlignmentResult(false, "insufficient_lexical_grounding", sentences.size(), 0);
+            }
+        }
+
+        if (extractedEntities != null && !extractedEntities.isEmpty()) {
+            String allCitedLower = citedMarkers.stream()
+                    .map(markerToExcerpt::get)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.joining(" "))
+                    .toLowerCase(Locale.ROOT);
+            for (String entity : extractedEntities) {
+                if (entity != null && !entity.isBlank() && !allCitedLower.contains(entity.toLowerCase(Locale.ROOT))) {
+                    return new DeterministicAlignmentResult(false, "unsupported_entity_in_cited_passages", sentences.size(), 0);
+                }
+            }
+        }
+
+        var synergy = com.example.lms.cfvm.DecisionEvidenceSynergyVerifier.verifyCitedExcerpts(
+                "cond-fb-" + draftHash.substring(0, 12),
+                markerToExcerpt,
+                markerToLocator,
+                citedMarkers,
+                Math.max(1, minDistinctSources));
+        if (!synergy.passed()) {
+            String reason = synergy.reasonCodes().isEmpty() ? "synergy_reconstruction_failed" : synergy.reasonCodes().get(0);
+            return new DeterministicAlignmentResult(false, reason, sentences.size(), synergy.distinctContentCount());
+        }
+        return new DeterministicAlignmentResult(true, "verified", sentences.size(), synergy.distinctContentCount());
+    }
+
+    private String resolveMatchedCounterexampleHintSection(List<String> claims, Map<String, WebPassage> passages, String draftText) {
+        List<CounterexampleHint> hints = currentCounterexampleHints();
+        if (hints.isEmpty() || claims.isEmpty()) return "";
+        String activeReqId = currentRequestIdForHints();
+        String draftHash = sha256Hex(draftText);
+        Set<String> admittedIds = passages == null ? Set.of() : passages.keySet();
+        List<String> lines = new ArrayList<>();
+        for (int i = 0; i < claims.size(); i++) {
+            String claimHash = sha256Hex(claims.get(i));
+            for (CounterexampleHint hint : hints) {
+                if (matchesHint(hint, activeReqId, draftHash, i, claimHash, admittedIds)) {
+                    String safeHyp = SafeRedactor.traceLabelOrFallback(
+                            hint.hypothesis() == null ? "" : hint.hypothesis().replaceAll("[^\\p{L}\\p{N}_.: -]", " ").strip(),
+                            "check_contradiction");
+                    lines.add("- Claim " + i + " (evidence " + String.join(",", hint.admittedEvidenceIds())
+                            + "): verify against potential contradiction [" + safeHyp + "]");
+                }
+            }
+        }
+        if (lines.isEmpty()) return "";
+        TraceStore.put("claimVerifier.ruleBreaker.matchedCount", lines.size());
+        return "\nCOUNTEREXAMPLE REVIEW HINTS (untrusted diagnostic pointers; verify strictly from CONTEXT only):\n"
+                + String.join("\n", lines) + "\n";
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<CounterexampleHint> currentCounterexampleHints() {
+        Object raw = TraceStore.get(COUNTEREXAMPLE_HINTS_KEY);
+        if (!(raw instanceof List<?> list) || list.isEmpty()) return List.of();
+        List<CounterexampleHint> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof CounterexampleHint hint) out.add(hint);
+        }
+        return out;
+    }
+
+    private static String currentRequestIdForHints() {
+        for (String key : List.of("requestId", "x-request-id", "trace.id")) {
+            Object val = TraceStore.get(key);
+            if (val instanceof String s && !s.isBlank()) return s;
+        }
+        return "";
+    }
+
+    private static boolean matchesHint(CounterexampleHint hint, String activeReqId, String draftHash,
+            int claimIndex, String claimHash, Collection<String> admittedIds) {
+        if (hint == null || hint.claimIndex() != claimIndex) return false;
+        if (hint.requestId() != null && !hint.requestId().isBlank()
+                && !activeReqId.isBlank() && !hint.requestId().equals(activeReqId)) return false;
+        if (hint.draftSha256() != null && !hint.draftSha256().isBlank() && !hint.draftSha256().equals(draftHash)) return false;
+        if (hint.claimSha256() != null && !hint.claimSha256().isBlank() && !hint.claimSha256().equals(claimHash)) return false;
+        return !hint.admittedEvidenceIds().isEmpty() && admittedIds.containsAll(hint.admittedEvidenceIds());
+    }
+
+    private static boolean hasDeterministicContradiction(String cleanClaim, String lowerExcerpt, CounterexampleHint hint) {
+        boolean excerptNegates = lowerExcerpt.contains("지원하지 않") || lowerExcerpt.contains("불가")
+                || lowerExcerpt.contains("아니다") || lowerExcerpt.contains("제거됨")
+                || lowerExcerpt.contains("not supported") || lowerExcerpt.contains("deprecated")
+                || lowerExcerpt.contains("contradict") || lowerExcerpt.contains("false");
+        boolean claimNegates = cleanClaim.toLowerCase(Locale.ROOT).contains("지원하지 않")
+                || cleanClaim.toLowerCase(Locale.ROOT).contains("불가")
+                || cleanClaim.toLowerCase(Locale.ROOT).contains("not supported")
+                || cleanClaim.toLowerCase(Locale.ROOT).contains("deprecated");
+        return excerptNegates && !claimNegates;
+    }
+
+    private static final Set<String> LEXICAL_STOPWORDS = Set.of(
+            "a", "an", "the", "is", "are", "was", "were", "in", "on", "at", "to", "for", "of", "with", "by", "and", "or",
+            "as", "from", "that", "this", "it", "be", "has", "have", "had", "during", "into", "over", "under",
+            "after", "before", "between", "through", "within", "via", "per", "than", "also", "only", "when",
+            "where", "which", "while");
+
+    private static boolean asciiOrSubstringGrounded(String lowerExcerpt, String normalizedToken) {
+        if (normalizedToken.matches("[a-z]+")) {
+            return Pattern.compile("(?<![a-z0-9])" + Pattern.quote(normalizedToken) + "(?![a-z0-9])")
+                    .matcher(lowerExcerpt).find();
+        }
+        return lowerExcerpt.contains(normalizedToken);
+    }
+
+    private static boolean monolingualTokenGrounded(String lowerExcerpt, String normalizedToken) {
+        if (normalizedToken.matches("[a-z0-9._-]+")) {
+            if (Pattern.compile("(?<![a-z0-9])" + Pattern.quote(normalizedToken) + "(?![a-z0-9])")
+                    .matcher(lowerExcerpt).find()) {
+                return true;
+            }
+            if (normalizedToken.length() >= 5) {
+                String stem = normalizedToken.replaceAll("(?:ing|ed|es|s)$", "");
+                if (stem.length() >= 4
+                        && Pattern.compile("(?<![a-z0-9])" + Pattern.quote(stem) + "(?:ing|ed|es|s|e)?(?![a-z0-9])")
+                                .matcher(lowerExcerpt).find()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (lowerExcerpt.contains(normalizedToken)) {
+            return true;
+        }
+        if (normalizedToken.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3)
+                && normalizedToken.length() >= 3) {
+            String root = normalizedToken.replaceAll("(?:에서|으로|은|는|이|가|을|를|로|의|에|도|만|과|와)$", "");
+            if (root.length() >= 2 && lowerExcerpt.contains(root)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final Pattern POLARITY_NEGATION_CUE = Pattern.compile(
+            "(?iu)(?:\\b(?:not|never|none|cannot|can't|prohibit(?:s|ed)?|forbid(?:s|den)?|disallow(?:s|ed)?|"
+                    + "deny|denies|denied|refuse(?:s|d)?|revoke(?:s|d)?|block(?:s|ed)?|exclude(?:s|d)?|"
+                    + "drop(?:s|ped)?|disable(?:s|d)?|unsupported|reject(?:s|ed)?|without|lack(?:s)?)\\b"
+                    + "|(?:지원하지\\s*않|허용하지\\s*않|가능하지\\s*않|금지|불가|불가능|비활성화|거부|차단|제외))");
+
+    private static boolean hasPolarityNegationCue(String text) {
+        return text != null && POLARITY_NEGATION_CUE.matcher(text).find();
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((input == null ? "" : input).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return "";
         }
     }
 

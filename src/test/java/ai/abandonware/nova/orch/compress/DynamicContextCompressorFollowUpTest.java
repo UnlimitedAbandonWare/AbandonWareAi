@@ -42,4 +42,39 @@ class DynamicContextCompressorFollowUpTest {
         assertFalse(compressed.contains(OutputSanitizer.MISSING_BODY_NOTICE));
         assertFalse(compressed.contains("The answer body was blank"));
     }
+
+    @Test
+    void preservesUserCorrectionOverSupersededMemoryAndKeepsBidirectionalRelationPassages() {
+        DynamicContextCompressor compressor = new DynamicContextCompressor(new NovaOrchestrationProperties());
+        String filler = java.util.stream.IntStream.range(0, 22)
+                .mapToObj(i -> "대화 배경 보조 설명 " + i + " — 캐시 만료 실험 보조 로그입니다.")
+                .collect(java.util.stream.Collectors.joining("\n"));
+        String memory = String.join("\n",
+                "Recent turns:",
+                "User: Redis 기준으로 캐시 설정 설명해줘",
+                "Assistant: Redis RDB/AOF 설정 요약입니다.",
+                filler,
+                "User: 정정: Redis가 아니라 PostgreSQL 기준으로 트랜잭션 설정을 기억해 줘.",
+                "Assistant: 확인했습니다. PostgreSQL 트랜잭션 기준으로 답변하겠습니다.");
+
+        String compressed = compressor.compressMemoryForPrompt("그 설정에서 격리 수준은 어떻게 돼?", memory);
+        assertTrue(compressed.contains("PostgreSQL"));
+
+        var supportSeg = dev.langchain4j.data.segment.TextSegment.from(
+                "Shared specification paragraph covering MVCC snapshot visibility.",
+                dev.langchain4j.data.document.Metadata.from(java.util.Map.of(
+                        "url", "https://postgresql.org/docs/current/mvcc-intro.html",
+                        "relation_direction", "SUPPORT")));
+        var refuteSeg = dev.langchain4j.data.segment.TextSegment.from(
+                "Shared specification paragraph covering MVCC snapshot visibility.",
+                dev.langchain4j.data.document.Metadata.from(java.util.Map.of(
+                        "url", "https://postgresql.org/docs/current/mvcc-intro.html",
+                        "relation_direction", "REFUTE")));
+        var composed = compressor.composeForPrompt(
+                "PostgreSQL MVCC 제약 조건",
+                java.util.List.of(dev.langchain4j.rag.content.Content.from(supportSeg),
+                        dev.langchain4j.rag.content.Content.from(refuteSeg)),
+                java.util.List.of());
+        assertEquals(2, composed.web().size(), "Same-locator SUPPORT and REFUTE relation lanes must not collapse");
+    }
 }

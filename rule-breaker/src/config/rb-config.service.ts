@@ -1,6 +1,53 @@
 import { Injectable } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { ModelTier } from '../contracts/types';
+import {
+  applyModelRoutingEscalation,
+  MODEL_ROUTING_BASE_TIER,
+  ModelRoutingSignals,
+  ModelRoutingWork,
+  normalizeModelRoutingWork,
+} from '../policy/api-task-classifier';
+
+export interface ModelTierRouteConfig {
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  reasoningEffort?: string;
+}
+
+export interface ModelRoutingConfig {
+  work?: Partial<Record<ModelRoutingWork, ModelTier>>;
+  tiers?: Partial<Record<ModelTier, ModelTierRouteConfig>>;
+  local?: ModelTierRouteConfig;
+  mid?: ModelTierRouteConfig;
+  high?: ModelTierRouteConfig;
+}
+
+export interface ResolvedModelRoute {
+  tier: ModelTier;
+  executionTier: ModelTier;
+  work?: ModelRoutingWork;
+  escalationTriggers: string[];
+  localExecutionReason?: 'local_only_high_tier_fence';
+  provider: string;
+  model: string;
+  baseUrl?: string;
+  temperature: number;
+  topP?: number;
+  numCtx?: number;
+  reasoningEffort?: string;
+  secondaryModel?: string;
+  nonRetryStatuses: [401, 403, 429];
+  retryOnAuthOrRateLimit: false;
+  authOrRateLimitPolicy: 'no_retry';
+  fallbackEnabled: false;
+  paidAutoFallback: false;
+  fallbacks: [];
+  localOnly: boolean;
+  neverUse: ['groq', 'duckduckgo'];
+}
 
 export interface AgentCfg {
   role: string; provider: string; model: string; baseUrl?: string; temperature: number; topP?: number;
@@ -13,6 +60,41 @@ export interface RbConfig {
   agents: { positive: AgentCfg; negative: AgentCfg; neutral: AgentCfg };
   policy: { hardDeny: string[]; needsUserOk: string[]; secretEnvNames: string[] };
   codex: { bin: string; gateScript: string; timeoutSec: number };
+  modelRouting?: ModelRoutingConfig;
+  routing?: ModelRoutingConfig;
+}
+
+function isModelTier(value: unknown): value is ModelTier {
+  return value === 'local' || value === 'mid' || value === 'high';
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function retiredRoutingValue(value: string): boolean {
+  const lower = value.toLowerCase();
+  return lower.includes('groq') || lower.includes('duckduckgo') || lower.includes('qwen3-coder');
+}
+
+function safeProvider(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-z][a-z0-9._-]*$/i.test(value) && !retiredRoutingValue(value) ? value : undefined;
+}
+
+function safeRoutingModel(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-z\d][a-z\d._/-]*(?::[a-z\d][a-z\d._-]*)?$/i.test(value) && !retiredRoutingValue(value) ? value : undefined;
+}
+
+function safeReasoningEffort(value: unknown): string | undefined {
+  return typeof value === 'string' && /^(?:low|medium|high|ultra)$/i.test(value) ? value : undefined;
+}
+
+function safeLoopbackHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ? value : undefined;
+  } catch { return undefined; }
 }
 
 @Injectable()
@@ -58,6 +140,103 @@ export class RbConfigService {
     if (numCtx !== undefined) neutral.numCtx = numCtx;
     if (process.env.RB_PORT) this.cfg.port = Number(process.env.RB_PORT);
   }
+
+  /** Canonical tier for a routing workload; malformed or missing routing config falls back to safe local/mid/high defaults. */
+  modelTierForWork(workOrTier: string, signals: ModelRoutingSignals = {}): ModelTier {
+    if (isModelTier(workOrTier)) return workOrTier;
+    const work = normalizeModelRoutingWork(workOrTier) ?? 'classification';
+    return applyModelRoutingEscalation(this.modelRoutingWorkTiers()[work], signals).tier;
+  }
+
+  /** Resolve a workload or explicit tier to concrete provider/model settings without enabling paid fallback chains. */
+  modelRoute(workOrTier: string, options: { localOnly?: boolean; signals?: ModelRoutingSignals } = {}): ResolvedModelRoute {
+    if (isModelTier(workOrTier)) return this.modelRouteForTier(workOrTier, options);
+    const work = normalizeModelRoutingWork(workOrTier) ?? 'classification';
+    const escalated = applyModelRoutingEscalation(this.modelRoutingWorkTiers()[work], options.signals);
+    return {
+      ...this.modelRouteForTier(escalated.tier, options),
+      work,
+      escalationTriggers: escalated.triggers,
+    };
+  }
+
+  modelRouteForTier(tier: ModelTier, options: { localOnly?: boolean } = {}): ResolvedModelRoute {
+    const localOnly = !!options.localOnly;
+    const executionTier: ModelTier = localOnly && tier === 'high' ? 'mid' : tier;
+    const agents = this.cfg.agents;
+    const agent = executionTier === 'local' ? agents.positive : executionTier === 'mid' ? agents.neutral : agents.negative;
+    const override = this.modelRouteOverride(executionTier);
+    const provider = safeProvider(override.provider) ?? agent.provider;
+    const model = safeRoutingModel(override.model) ?? agent.model;
+    const overrideUrl = provider === 'ollama' ? safeLoopbackHttpUrl(override.baseUrl) : undefined;
+    const baseUrl = overrideUrl ?? agent.baseUrl;
+    const reasoningEffort = safeReasoningEffort(override.reasoningEffort) ?? agent.reasoningEffort;
+    const secondaryModel = executionTier === 'mid' ? safeRoutingModel(agent.fallbackModel) : undefined;
+    return {
+      tier,
+      executionTier,
+      escalationTriggers: [],
+      ...(localOnly && tier === 'high' ? { localExecutionReason: 'local_only_high_tier_fence' as const } : {}),
+      provider,
+      model,
+      ...(baseUrl ? { baseUrl } : {}),
+      temperature: agent.temperature,
+      ...(agent.topP !== undefined ? { topP: agent.topP } : {}),
+      ...(agent.numCtx !== undefined ? { numCtx: agent.numCtx } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(secondaryModel ? { secondaryModel } : {}),
+      nonRetryStatuses: [401, 403, 429],
+      retryOnAuthOrRateLimit: false,
+      authOrRateLimitPolicy: 'no_retry',
+      fallbackEnabled: false,
+      paidAutoFallback: false,
+      fallbacks: [],
+      localOnly,
+      neverUse: ['groq', 'duckduckgo'],
+    };
+  }
+
+  modelRoutingView(): unknown {
+    return {
+      work: this.modelRoutingWorkTiers(),
+      tiers: {
+        local: this.modelRouteForTier('local'),
+        mid: this.modelRouteForTier('mid'),
+        high: this.modelRouteForTier('high'),
+      },
+      nonRetryStatuses: [401, 403, 429],
+      retryOnAuthOrRateLimit: false,
+      authOrRateLimitPolicy: 'no_retry',
+      paidAutoFallback: false,
+      neverUse: ['groq', 'duckduckgo'],
+    };
+  }
+
+  private rawModelRouting(): Record<string, unknown> {
+    const raw = (this.cfg as RbConfig & { modelRouting?: unknown; routing?: unknown }).modelRouting
+      ?? (this.cfg as RbConfig & { routing?: unknown }).routing;
+    return isObject(raw) ? raw : {};
+  }
+
+  private modelRouteOverride(tier: ModelTier): ModelTierRouteConfig {
+    const raw = this.rawModelRouting();
+    const tiers = isObject(raw.tiers) ? raw.tiers : {};
+    const override = tiers[tier] ?? raw[tier];
+    return isObject(override) ? override as ModelTierRouteConfig : {};
+  }
+
+  private modelRoutingWorkTiers(): Record<ModelRoutingWork, ModelTier> {
+    const merged = { ...MODEL_ROUTING_BASE_TIER };
+    const work = this.rawModelRouting().work;
+    if (isObject(work)) {
+      for (const [key, value] of Object.entries(work)) {
+        const normalized = normalizeModelRoutingWork(key);
+        if (normalized && isModelTier(value)) merged[normalized] = value;
+      }
+    }
+    return merged;
+  }
+
   private neutralModel(value: unknown): string | undefined {
     if (typeof value !== 'string' || !/^[a-z\d][a-z\d._/-]*(?::[a-z\d][a-z\d._-]*)?$/i.test(value)) return undefined;
     const parts = value.toLowerCase().split(/[/:]/);
@@ -83,6 +262,7 @@ export class RbConfigService {
     const a = this.cfg.agents;
     return {
       name: this.cfg.name, port: this.cfg.port, loop: this.cfg.loop, profile: this.profile,
+      modelRouting: this.modelRoutingView(),
       agents: Object.fromEntries(Object.entries(a).map(([k, v]) => [k, {
         role: v.role, provider: v.provider, model: v.model, baseUrl: v.baseUrl, temperature: v.temperature, numCtx: v.numCtx,
         reasoningEffort: v.reasoningEffort, webSearch: v.webSearch,

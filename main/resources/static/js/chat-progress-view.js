@@ -49,12 +49,388 @@
   const generationReentryPhases = new Set(['preparing', 'waitingForModel', 'generating']);
   const views = new WeakMap();
   const turns = new WeakMap();
+  const executionLedgers = new WeakMap();
   const completed = new WeakSet();
   const stageSections = new WeakMap();
   let candidate;
   let currentLabel;
   let labelSequence = 0;
   let syncingPending = false;
+
+  const executionEventTypes = new Set([
+    'TASK_STARTED', 'PLAN_UPDATED', 'SEARCH_STARTED', 'EVIDENCE_FOUND',
+    'TOOL_STARTED', 'TOOL_COMPLETED', 'TOOL_FAILED', 'FILE_CHANGED',
+    'VALIDATION_STARTED', 'VALIDATION_COMPLETED', 'TASK_COMPLETED', 'TASK_CANCELLED'
+  ]);
+  const lifecycleLabels = new Map([
+    ['PLANNED', '계획됨'], ['STARTED', '실행 중'], ['WAITING', '결과 대기'],
+    ['COMPLETED', '완료'], ['FAILED', '실패'], ['CANCELLED', '중단됨'],
+    ['SKIPPED', '생략'], ['PERSISTED', '저장 완료'], ['EPHEMERAL', '임시 응답']
+  ]);
+
+  function getOrCreateExecutionLedger(bubble) {
+    let ledger = executionLedgers.get(bubble);
+    if (!ledger) {
+      ledger = {
+        seenKeys: new Set(),
+        evictedKeys: new Set(),
+        events: [],
+        localOrder: 0,
+        route: null,
+        latestNarration: null
+      };
+      executionLedgers.set(bubble, ledger);
+    }
+    return ledger;
+  }
+
+  function sanitizeExecutionSignal(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const eventType = boundedText(raw.eventType, 40);
+    if (!eventType || !executionEventTypes.has(eventType)) return null;
+    const seq = boundedCount(raw.seq);
+    const taskIdHash = boundedText(raw.taskIdHash, 80);
+    const actorId = boundedText(raw.actorId, 80) || 'system';
+    const lifecycleState = boundedText(raw.lifecycleState, 24) || 'STARTED';
+    const stage = boundedText(raw.stage, 64);
+    const reasonCode = boundedText(raw.reasonCode, 64);
+    const opIdHash = boundedText(raw.operationIdHash ?? raw.opIdHash, 80);
+    const targetPath = boundedText(raw.targetPath, 160);
+    const changeKind = boundedText(raw.changeKind, 24);
+    const preSha256 = boundedText(raw.preSha256, 64);
+    const postSha256 = boundedText(raw.postSha256, 64);
+    const evidenceCount = boundedCount(raw.count ?? raw.evidenceCount);
+    const durationMs = boundedCount(raw.durationMs);
+    const verdict = boundedText(raw.verdict, 40);
+    let narration = boundedText(raw.narration, 200);
+    if (narration && /(?:sk-[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{16,}|eyJ[A-Za-z0-9_-]{16,}|Bearer\s+\S+)/.test(narration)) {
+      narration = null;
+    }
+    return {
+      eventType, seq, taskIdHash, actorId, lifecycleState, stage, reasonCode,
+      opIdHash, targetPath, changeKind, preSha256, postSha256, evidenceCount, durationMs, verdict, narration
+    };
+  }
+
+  const PINNED_UI_MILESTONES = new Set([
+    'TASK_STARTED', 'PLAN_UPDATED', 'EVIDENCE_FOUND', 'FILE_CHANGED',
+    'TOOL_FAILED', 'VALIDATION_COMPLETED', 'TASK_COMPLETED', 'TASK_CANCELLED'
+  ]);
+
+  function recordExecutionSignal(bubble, rawSignal) {
+    if (!bubble) return { ledger: null, added: false };
+    const signal = sanitizeExecutionSignal(rawSignal);
+    if (!signal) return { ledger: null, added: false };
+    const ledger = getOrCreateExecutionLedger(bubble);
+    // Merge pre-persistence and final TASK_COMPLETED into the same logical slot
+    if (signal.eventType === 'TASK_COMPLETED' && ledger.events.length > 0) {
+      const prevIdx = ledger.events.findIndex(e => e.eventType === 'TASK_COMPLETED');
+      if (prevIdx >= 0) {
+        const prev = ledger.events[prevIdx];
+        if (prev.verdict === signal.verdict && prev.evidenceCount === signal.evidenceCount) {
+          return { ledger, added: false };
+        }
+        signal._order = prev._order;
+        ledger.events[prevIdx] = signal;
+        recomputeOrderedLedgerState(ledger);
+        return { ledger, added: true };
+      }
+    }
+    const dedupeKey = signal.seq != null && signal.seq > 0
+      ? `${signal.taskIdHash || 'run'}:${signal.seq}:${signal.eventType}:${signal.opIdHash || signal.actorId || ''}:${signal.lifecycleState || ''}`
+      : `${signal.eventType}:${signal.actorId}:${signal.opIdHash || ''}:${signal.targetPath || ''}:${signal.lifecycleState}`;
+    if (ledger.seenKeys.has(dedupeKey)) return { ledger, added: false };
+    const wasEvicted = ledger.evictedKeys.delete(dedupeKey);
+    if (wasEvicted && ledger.localOmittedCount > 0) {
+      ledger.localOmittedCount -= 1;
+    }
+    ledger.seenKeys.add(dedupeKey);
+    signal._dedupeKey = dedupeKey;
+    signal._order = ++ledger.localOrder;
+    ledger.events.push(signal);
+    if (ledger.events.length > 64) {
+      let evictIdx = -1;
+      for (let i = 1; i < ledger.events.length - 1; i++) {
+        if (!PINNED_UI_MILESTONES.has(ledger.events[i].eventType)) {
+          evictIdx = i;
+          break;
+        }
+      }
+      const [evicted] = ledger.events.splice(evictIdx > 0 ? evictIdx : 1, 1);
+      if (evicted?._dedupeKey) {
+        ledger.seenKeys.delete(evicted._dedupeKey);
+        ledger.evictedKeys.add(evicted._dedupeKey);
+      }
+      ledger.localOmittedCount = (ledger.localOmittedCount || 0) + 1;
+    }
+    ledger.events.sort((a, b) => {
+      const aSeq = a.seq != null && a.seq > 0 ? a.seq : Number.MAX_SAFE_INTEGER;
+      const bSeq = b.seq != null && b.seq > 0 ? b.seq : Number.MAX_SAFE_INTEGER;
+      if (aSeq !== bSeq) return aSeq - bSeq;
+      if (a._order !== b._order) return a._order - b._order;
+      return String(a.actorId).localeCompare(String(b.actorId));
+    });
+    recomputeOrderedLedgerState(ledger);
+    return { ledger, added: true };
+  }
+
+  function recomputeOrderedLedgerState(ledger) {
+    if (!ledger || !Array.isArray(ledger.events)) return;
+    let route = null;
+    let latestNarration = null;
+    let latestPlanRevision = null;
+    for (const ev of ledger.events) {
+      if (ev.eventType === 'PLAN_UPDATED' && ev.verdict) {
+        route = ev.verdict;
+        if (ev.narration && ev.verdict !== 'DIRECT_ANSWER') {
+          latestPlanRevision = ev.narration;
+        }
+      }
+      if (ev.narration && !(route === 'DIRECT_ANSWER' && ev.eventType === 'PLAN_UPDATED')) {
+        latestNarration = ev.narration;
+      }
+    }
+    ledger.route = route;
+    ledger.latestNarration = latestNarration;
+    ledger.latestPlanRevision = latestPlanRevision;
+  }
+
+  function summarizeExecutionLedger(ledger) {
+    const out = {
+      route: ledger?.route || null,
+      narration: ledger?.latestNarration || null,
+      planRevision: ledger?.latestPlanRevision || null,
+      actors: new Map(),
+      operations: [],
+      files: [],
+      validations: [],
+      searches: 0,
+      evidenceTotal: 0,
+      cancelled: false,
+      detachedExpired: false,
+      subtaskCounts: { completed: 0, inFlight: 0, retried: 0, failed: 0 },
+      adoptedActors: [],
+      retriedActors: [],
+      omittedCount: Math.max(Number(ledger?.serverOmittedCount || 0), Number(ledger?.localOmittedCount || 0))
+    };
+    if (!ledger || !Array.isArray(ledger.events)) return out;
+    const opByKey = new Map();
+    const actorHistory = new Map();
+    for (const ev of ledger.events) {
+      if (ev.actorId && ev.actorId !== 'chat:turn' && ev.actorId !== 'chat:planner' && ev.actorId !== 'system') {
+        out.actors.set(ev.actorId, ev.lifecycleState);
+      }
+      if (ev.eventType === 'SEARCH_STARTED') {
+        out.searches += 1;
+      } else if (ev.eventType === 'EVIDENCE_FOUND' && ev.evidenceCount != null) {
+        out.evidenceTotal = Math.max(out.evidenceTotal, ev.evidenceCount);
+      } else if (ev.eventType === 'TOOL_STARTED' || ev.eventType === 'TOOL_COMPLETED' || ev.eventType === 'TOOL_FAILED') {
+        const key = ev.opIdHash || `${ev.actorId}:${ev.seq || ev._order}`;
+        const existing = opByKey.get(key) || {
+          key, actorId: ev.actorId, state: ev.lifecycleState, reasonCode: null,
+          verdict: null, durationMs: null, evidenceCount: null, retriedAfterFailure: false
+        };
+        existing.state = ev.lifecycleState;
+        if (ev.verdict) existing.verdict = ev.verdict;
+        if (ev.reasonCode) existing.reasonCode = ev.reasonCode;
+        if (ev.durationMs != null) existing.durationMs = ev.durationMs;
+        if (ev.evidenceCount != null) existing.evidenceCount = ev.evidenceCount;
+        if (!opByKey.has(key)) {
+          const priorOps = actorHistory.get(ev.actorId) || [];
+          if (priorOps.some(p => p.state === 'FAILED' || p.state === 'SKIPPED')) {
+            existing.retriedAfterFailure = true;
+          }
+          priorOps.push(existing);
+          actorHistory.set(ev.actorId, priorOps);
+          opByKey.set(key, existing);
+          out.operations.push(existing);
+        }
+      } else if (ev.eventType === 'FILE_CHANGED' && ev.targetPath) {
+        out.files.push(ev);
+      } else if (ev.eventType === 'VALIDATION_STARTED' || ev.eventType === 'VALIDATION_COMPLETED') {
+        const key = ev.opIdHash || `verify:${ev.actorId}`;
+        const existing = out.validations.find(v => v.key === key);
+        if (existing) {
+          existing.state = ev.lifecycleState;
+          if (ev.verdict) existing.verdict = ev.verdict;
+          if (ev.reasonCode) existing.reasonCode = ev.reasonCode;
+          if (ev.durationMs != null) existing.durationMs = ev.durationMs;
+        } else {
+          out.validations.push({
+            key, actorId: ev.actorId, state: ev.lifecycleState,
+            verdict: ev.verdict || null, reasonCode: ev.reasonCode || null, durationMs: ev.durationMs
+          });
+        }
+      } else if (ev.eventType === 'TASK_CANCELLED') {
+        if (ev.verdict === 'detached_guard_expired') out.detachedExpired = true;
+        else out.cancelled = true;
+      }
+    }
+    for (const [actorId, ops] of actorHistory.entries()) {
+      const latest = ops[ops.length - 1];
+      const hadPriorFailure = ops.length > 1 && ops.slice(0, -1).some(o => o.state === 'FAILED' || o.state === 'SKIPPED');
+      if (hadPriorFailure) {
+        out.subtaskCounts.retried += 1;
+        out.retriedActors.push(actorId);
+        if (latest.state === 'STARTED' || latest.state === 'RUNNING' || latest.state === 'WAITING') {
+          out.subtaskCounts.inFlight += 1;
+        } else if (latest.state === 'COMPLETED' || latest.state === 'PARTIAL') {
+          out.adoptedActors.push(actorId);
+        }
+      } else if (latest.state === 'COMPLETED' || latest.state === 'PARTIAL') {
+        out.subtaskCounts.completed += 1;
+        out.adoptedActors.push(actorId);
+      } else if (latest.state === 'STARTED' || latest.state === 'RUNNING' || latest.state === 'WAITING') {
+        out.subtaskCounts.inFlight += 1;
+      } else if (latest.state === 'FAILED') {
+        out.subtaskCounts.failed += 1;
+      }
+    }
+    return out;
+  }
+
+  function formatActorLabel(actorId) {
+    if (!actorId) return '시스템';
+    if (actorId.startsWith('agent:')) return '에이전트 ' + actorId.slice(6);
+    if (actorId.startsWith('tool:')) return '도구 ' + actorId.slice(5);
+    if (actorId === 'retrieval:graph_rag') return 'GraphRAG 탐색';
+    if (actorId === 'retrieval:rag') return '자료 검색';
+    if (actorId === 'retrieval:public_evidence') return '출처 연결';
+    return actorId;
+  }
+
+  function createCodexExecutionDock() {
+    const commentary = document.createElement('p');
+    commentary.className = 'chat-codex-commentary';
+    commentary.dataset.codexCommentary = '';
+    commentary.hidden = true;
+    const dock = document.createElement('details');
+    dock.className = 'chat-codex-live-exec';
+    dock.dataset.codexExecutionDock = '';
+    dock.hidden = true;
+    const dockSummary = document.createElement('summary');
+    dockSummary.textContent = '실행 내역';
+    const actorStrip = document.createElement('div');
+    actorStrip.className = 'chat-codex-actors';
+    actorStrip.dataset.codexActors = '';
+    const opList = document.createElement('dl');
+    opList.className = 'chat-codex-ops';
+    opList.dataset.codexOps = '';
+    dock.append(dockSummary, actorStrip, opList);
+    return { commentary, dock, dockSummary, actorStrip, opList };
+  }
+
+  function syncLiveExecutionView(view, ledger) {
+    if (!view?.codexUi || !ledger) return;
+    const digest = summarizeExecutionLedger(ledger);
+    const { commentary, dock, dockSummary, actorStrip, opList } = view.codexUi;
+    const quietDirect = digest.route === 'DIRECT_ANSWER'
+      && digest.operations.length === 0
+      && digest.files.length === 0
+      && digest.validations.length === 0
+      && digest.searches === 0;
+    if (!quietDirect && digest.narration) {
+      if (commentary.textContent !== digest.narration) commentary.textContent = digest.narration;
+      commentary.hidden = false;
+    } else {
+      commentary.hidden = true;
+    }
+    const hasActivity = digest.operations.length > 0
+      || digest.files.length > 0
+      || digest.validations.length > 0
+      || digest.searches > 0
+      || digest.evidenceTotal > 0
+      || digest.cancelled
+      || digest.detachedExpired;
+    if (!hasActivity || quietDirect) {
+      dock.hidden = true;
+      return;
+    }
+    const summaryParts = [digest.omittedCount > 0 ? '관측된 작업' : '실행 내역'];
+    if (digest.operations.length > 0) {
+      summaryParts.push(`도구·에이전트 ${digest.operations.length}건`);
+    }
+    const sc = digest.subtaskCounts;
+    if (sc.completed > 0 || sc.inFlight > 0 || sc.retried > 0) {
+      const subParts = [];
+      if (sc.completed > 0) subParts.push(`완료 ${sc.completed}`);
+      if (sc.inFlight > 0) subParts.push(`진행 중 ${sc.inFlight}`);
+      if (sc.retried > 0) subParts.push(`보존 후 재처리 ${sc.retried}`);
+      summaryParts.push(subParts.join(' · '));
+    }
+    if (digest.searches > 0) summaryParts.push(`탐색 ${digest.searches}회`);
+    if (digest.evidenceTotal > 0) summaryParts.push(`근거 ${digest.evidenceTotal}건`);
+    if (digest.files.length > 0) summaryParts.push(`변경 파일 ${digest.files.length}건`);
+    if (digest.validations.length > 0) summaryParts.push(`검증 ${digest.validations.length}건`);
+    if (digest.cancelled) summaryParts.push('사용자 중단 반영');
+    if (digest.detachedExpired) summaryParts.push('연결 유예 만료');
+    const nextSummaryText = summaryParts.join(' · ');
+    const renderSig = JSON.stringify({
+      s: nextSummaryText,
+      a: Array.from(digest.actors.entries()),
+      o: digest.operations.length,
+      f: digest.files.length,
+      v: digest.validations.length,
+      om: digest.omittedCount
+    });
+    if (view.codexUi._lastSig === renderSig) {
+      dock.hidden = false;
+      return;
+    }
+    view.codexUi._lastSig = renderSig;
+    dockSummary.textContent = nextSummaryText;
+    actorStrip.replaceChildren();
+    for (const [actorId, stateCode] of digest.actors.entries()) {
+      const pill = document.createElement('span');
+      pill.className = 'chat-codex-actor-pill';
+      pill.dataset.actorId = actorId;
+      pill.dataset.lifecycle = stateCode;
+      if (digest.retriedActors.includes(actorId)) pill.dataset.actorRetried = 'true';
+      const retrySuffix = digest.retriedActors.includes(actorId) ? ' (재처리)' : '';
+      pill.textContent = `${formatActorLabel(actorId)} · ${lifecycleLabels.get(stateCode) || stateCode}${retrySuffix}`;
+      actorStrip.append(pill);
+    }
+    opList.replaceChildren();
+    if (digest.operations.length > 0) {
+      detailRow(opList, '도구 및 에이전트 실행', digest.operations.slice(0, 8).map(op => {
+        const parts = [formatActorLabel(op.actorId), lifecycleLabels.get(op.state) || op.state];
+        if (op.evidenceCount != null && op.evidenceCount > 0) parts.push(`근거 ${op.evidenceCount}건`);
+        if (op.durationMs != null) parts.push(formatLatency(op.durationMs));
+        if (op.state === 'FAILED' && op.reasonCode) parts.push(`사유 ${op.reasonCode}`);
+        return parts.filter(Boolean).join(' · ');
+      }));
+    }
+    if (digest.files.length > 0) {
+      detailRow(opList, '실제 변경된 파일', digest.files.slice(0, 8).map(file => {
+        if (file.preSha256 || file.postSha256) {
+          const pre = file.preSha256 ? file.preSha256.slice(0, 8) : '신규';
+          const post = file.postSha256 ? file.postSha256.slice(0, 8) : '변경';
+          return `${file.targetPath} (${pre} → ${post})`;
+        }
+        return file.changeKind ? `${file.targetPath} (${file.changeKind})` : file.targetPath;
+      }));
+    }
+    if (digest.validations.length > 0) {
+      detailRow(opList, '검증 상태', digest.validations.slice(0, 4).map(v => {
+        const parts = [formatActorLabel(v.actorId), v.verdict || (lifecycleLabels.get(v.state) || v.state)];
+        if (v.durationMs != null) parts.push(formatLatency(v.durationMs));
+        if (v.reasonCode && v.verdict !== 'PASS') parts.push(v.reasonCode);
+        return parts.filter(Boolean).join(' · ');
+      }));
+    }
+    if (digest.adoptedActors.length >= 2 || digest.actors.has('agent:synthesis')) {
+      detailRow(opList, '총괄 합성 요약', [
+        `채택된 하위 작업: ${digest.adoptedActors.map(formatActorLabel).join(', ')}`,
+        ...(digest.retriedActors.length > 0
+          ? [`보존 후 재처리: ${digest.retriedActors.map(formatActorLabel).join(', ')}`]
+          : [])
+      ]);
+    }
+    if (digest.omittedCount > 0) {
+      detailRow(opList, '기록 압축 안내', [`기록 압축으로 실행 이벤트 ${digest.omittedCount}건 생략`]);
+    }
+    dock.hidden = false;
+  }
 
   function createProgressDetails() {
     const details = document.createElement('details');
@@ -98,14 +474,17 @@
     preview.setAttribute('aria-label', '수신한 자료 미리보기');
     preview.hidden = true;
     const { details, history } = createProgressDetails();
+    const codexUi = createCodexExecutionDock();
     row.querySelector('[data-wait-label]').after(status);
-    row.append(title, stop, list, preview, details);
+    row.append(title, stop, codexUi.commentary, list, preview, codexUi.dock, details);
     row.dataset.chatProgressView = '';
     const view = { row, status, items, order: -1, phase: '', step: '',
-      observed: new Set(), attached: false, bubble, preview, history, stop, composerStop,
+      observed: new Set(), attached: false, bubble, preview, history, stop, composerStop, codexUi,
       display: {}, bodyVisible: false, preBodyGeneration: false, generationInterlude: false, liveBlocks: null };
     views.set(row, view);
     turns.set(bubble, view);
+    const existingLedger = executionLedgers.get(bubble);
+    if (existingLedger) syncLiveExecutionView(view, existingLedger);
     try { window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view); } catch {}
     return view;
   }
@@ -334,6 +713,172 @@
     if (titles.length) observeDisplay(bubble, 'sources');
   }
 
+  function observeExecutionEvent(bubble, rawSignal) {
+    if (!bubble || !transcript.contains(bubble)) return;
+    const { ledger, added } = recordExecutionSignal(bubble, rawSignal);
+    if (!ledger || !added) return;
+    if (bubble.dataset.state === 'pending') {
+      const view = pendingView(bubble);
+      if (view) {
+        syncLiveExecutionView(view, ledger);
+        const latest = ledger.events[ledger.events.length - 1];
+        if (latest?.narration && !(ledger.route === 'DIRECT_ANSWER' && latest.eventType === 'PLAN_UPDATED')) {
+          recordStep(view, latest.narration);
+        }
+      }
+    } else {
+      const existing = stageSections.get(bubble);
+      if (existing) renderCompletedExecutionLedger(existing, ledger, existing.lastSummary);
+    }
+  }
+
+  function restoreExecutionEvents(bubble, events, meta = null) {
+    if (!bubble) return;
+    let ledger = Array.isArray(events) && events.length ? null : executionLedgers.get(bubble);
+    let anyAdded = false;
+    if (Array.isArray(events)) {
+      for (const item of events.slice(0, 64)) {
+        const res = recordExecutionSignal(bubble, item);
+        if (res.ledger) ledger = res.ledger;
+        if (res.added) anyAdded = true;
+      }
+    }
+    if (meta && typeof meta === 'object') {
+      ledger = ledger || getOrCreateExecutionLedger(bubble);
+      const omitted = receiptCount(meta.omittedExecutionEventCount ?? meta.omittedCount);
+      if (omitted != null && ledger.serverOmittedCount !== omitted) {
+        ledger.serverOmittedCount = omitted;
+        anyAdded = true;
+      }
+      if (typeof meta.terminalCause === 'string' && meta.terminalCause && ledger.terminalCause !== meta.terminalCause) {
+        ledger.terminalCause = meta.terminalCause;
+        ledger.terminalCategory = typeof meta.terminalCategory === 'string' ? meta.terminalCategory : null;
+        anyAdded = true;
+      }
+    }
+    if (!ledger || !anyAdded) return;
+    if (bubble.dataset.state === 'pending') {
+      const view = pendingView(bubble);
+      if (view) syncLiveExecutionView(view, ledger);
+    } else {
+      const existing = stageSections.get(bubble);
+      if (existing) renderCompletedExecutionLedger(existing, ledger, existing.lastSummary);
+    }
+  }
+
+  function renderCompletedExecutionLedger(view, ledger, summary) {
+    if (!view?.panel) return;
+    const traceEvents = Array.isArray(summary?.executionTrace?.executionEvents)
+      ? summary.executionTrace.executionEvents
+      : (Array.isArray(summary?.executionEvents) ? summary.executionEvents : []);
+    if (traceEvents.length > 0) {
+      for (const ev of traceEvents) {
+        const res = recordExecutionSignal(view.assistant, ev);
+        if (res.ledger) ledger = res.ledger;
+      }
+    }
+    if (!ledger || !ledger.events.length) return;
+    const facts = summary?.executionTrace?.facts || {};
+    const traceOmitted = receiptCount(facts['execution.events.omittedCount']);
+    if (traceOmitted != null) {
+      ledger.serverOmittedCount = Math.max(Number(ledger.serverOmittedCount || 0), traceOmitted);
+    }
+    const digest = summarizeExecutionLedger(ledger);
+    const silentDrop = facts['rag.lineage.silentDrop'] === true;
+    const quietDirect = digest.route === 'DIRECT_ANSWER'
+      && digest.operations.length === 0
+      && digest.files.length === 0
+      && digest.validations.length === 0
+      && !silentDrop
+      && digest.omittedCount === 0;
+    if (quietDirect) return;
+    let section = view.panel.querySelector('[data-codex-mechanism-ledger]');
+    if (!section) {
+      section = document.createElement('dl');
+      section.className = 'chat-codex-mechanism-ledger';
+      section.dataset.codexMechanismLedger = '';
+      if (view.execution?.parentElement === view.panel) view.execution.after(section);
+      else view.panel.append(section);
+    }
+    section.replaceChildren();
+    if (digest.narration) {
+      detailRow(section, '작업 판단 요약', [digest.narration]);
+    }
+    if (digest.planRevision && digest.planRevision !== digest.narration) {
+      detailRow(section, '근거 기반 계획 보강', [digest.planRevision]);
+    }
+    if (digest.adoptedActors.length > 0 || digest.retriedActors.length > 0 || digest.subtaskCounts.failed > 0) {
+      const synthLines = [];
+      if (digest.adoptedActors.length > 0) {
+        synthLines.push(`채택한 결과: ${digest.adoptedActors.map(formatActorLabel).join(', ')}`);
+      }
+      if (digest.retriedActors.length > 0) {
+        synthLines.push(`유효 결과 보존 후 재처리: ${digest.retriedActors.map(formatActorLabel).join(', ')}`);
+      }
+      if (digest.subtaskCounts.failed > 0) {
+        synthLines.push(`미채택/실패 하위 작업: ${digest.subtaskCounts.failed}건`);
+      }
+      detailRow(section, '총괄 합성 요약', synthLines);
+    }
+    if (digest.actors.size > 0) {
+      detailRow(section, '실행 주체별 상태', Array.from(digest.actors.entries()).map(
+        ([actorId, stateCode]) => `${formatActorLabel(actorId)} · ${lifecycleLabels.get(stateCode) || stateCode}`
+      ));
+    }
+    if (digest.operations.length > 0) {
+      detailRow(section, '도구·하위 에이전트 결과', digest.operations.slice(0, 8).map(op => {
+        const parts = [formatActorLabel(op.actorId), lifecycleLabels.get(op.state) || op.state];
+        if (op.evidenceCount != null && op.evidenceCount > 0) parts.push(`근거 ${op.evidenceCount}건`);
+        if (op.durationMs != null) parts.push(formatLatency(op.durationMs));
+        if (op.state === 'FAILED' && op.reasonCode) parts.push(`사유 ${op.reasonCode}`);
+        return parts.filter(Boolean).join(' · ');
+      }));
+    }
+    if (digest.files.length > 0) {
+      detailRow(section, '검증된 파일 변경', digest.files.slice(0, 8).map(file => {
+        if (file.preSha256 || file.postSha256) {
+          const pre = file.preSha256 ? file.preSha256.slice(0, 8) : '신규';
+          const post = file.postSha256 ? file.postSha256.slice(0, 8) : '변경';
+          return `${file.targetPath} (${pre} → ${post})`;
+        }
+        return file.changeKind ? `${file.targetPath} (${file.changeKind})` : file.targetPath;
+      }));
+    }
+    if (digest.validations.length > 0) {
+      detailRow(section, '실행 검증 판정', digest.validations.slice(0, 4).map(v => {
+        const parts = [formatActorLabel(v.actorId), v.verdict || (lifecycleLabels.get(v.state) || v.state)];
+        if (v.durationMs != null) parts.push(formatLatency(v.durationMs));
+        if (v.reasonCode && v.verdict !== 'PASS') parts.push(v.reasonCode);
+        return parts.filter(Boolean).join(' · ');
+      }));
+    }
+    if (typeof facts['rag.lineage.status'] === 'string') {
+      const rCount = receiptCount(facts['rag.lineage.retrievedCount']) ?? 0;
+      const gCount = receiptCount(facts['rag.lineage.graphRetrievedCount']) ?? 0;
+      const gDeliv = receiptCount(facts['rag.lineage.graphDeliveredCount']) ?? 0;
+      const pCount = receiptCount(facts['rag.lineage.promptEvidenceCount']) ?? 0;
+      const fCount = receiptCount(facts['finalAnswer.publicEvidenceCount']) ?? 0;
+      const brokenStage = typeof facts['rag.lineage.firstBrokenStage'] === 'string' ? facts['rag.lineage.firstBrokenStage'] : null;
+      const recoveryAct = typeof facts['rag.lineage.recoveryAction'] === 'string' ? facts['rag.lineage.recoveryAction'] : null;
+      const lineageLines = [
+        `탐색 ${rCount}건${gCount > 0 ? ` (GraphRAG ${gCount}건)` : ''} → 프롬프트 ${pCount}건 → 최종 출처 ${fCount}건${gDeliv > 0 ? ` (GraphRAG 반영 ${gDeliv}건)` : ''}`
+      ];
+      if (brokenStage && brokenStage !== 'NONE') {
+        lineageLines.push(`최초 단절 단계: ${brokenStage}`);
+      }
+      if (recoveryAct && recoveryAct !== 'none') {
+        lineageLines.push(`계보 복구·보류 조치: ${recoveryAct}`);
+      }
+      if (silentDrop) {
+        lineageLines.push(`경고: 근거 계보 누락 (${facts['rag.lineage.dropReason'] || 'lineage_incomplete'})`);
+      }
+      detailRow(section, 'RAG·GraphRAG 근거 계보', lineageLines);
+    }
+    if (digest.omittedCount > 0) {
+      detailRow(section, '기록 압축 안내', [`기록 압축으로 실행 이벤트 ${digest.omittedCount}건 생략`]);
+    }
+  }
+
   // Stream callbacks carry the assistant node which owns the event.
   function observe(bubble, code) {
     if (!transcript.contains(bubble) || bubble.dataset.state !== 'pending') return;
@@ -476,6 +1021,14 @@
     'chatApi.web.prefetch.stream.providerQueryLength': '검색어 길이',
     'web.await.events.count': '검색 대기 기록 수', 'web.await.events.nonOk.count': '비정상 검색 대기 기록 수',
     'tool.invoke.receiptCount': '도구 호출 기록 수',
+    'execution.events.count': '실행 이벤트 기록 수',
+    'rag.lineage.retrievedCount': '탐색 단계 확보 근거 수',
+    'rag.lineage.graphRetrievedCount': 'GraphRAG 확보 근거 수',
+    'rag.lineage.promptEvidenceCount': '프롬프트 전달 근거 수',
+    'rag.lineage.silentDrop': '근거 전달 누락 감지',
+    'rag.lineage.graphDropped': 'GraphRAG 근거 누락 감지',
+    'rag.lineage.status': '근거 계보 판정',
+    'rag.lineage.dropReason': '근거 누락 사유',
     inputTokens: '제공자가 보고한 입력 토큰', outputTokens: '제공자가 보고한 출력 토큰',
     totalTokens: '제공자가 보고한 전체 토큰', serverElapsedMs: '서버에서 답변 준비까지 (ms)'
   };
@@ -580,6 +1133,7 @@
       );
     }
     updateTimeline(view, summary);
+    renderCompletedExecutionLedger(view, executionLedgers.get(view.assistant), summary);
     updateSummaryBadges(view, summary);
     window.AwxChatMechanismMap?.syncAnswerMap?.(view.assistant, view, summary, {
       restored: Boolean(view.restored), legacyUnobserved: Boolean(view.legacyUnobserved)
@@ -734,6 +1288,10 @@
       && !['partial', 'insufficient', 'unknown', 'fail_soft', 'rejected', 'inconsistent', 'not_run'].includes(verificationStatus);
 
     const compression = summary.memoryCompression;
+    const lineageDrop = facts?.['rag.lineage.silentDrop'] === true;
+    const ledgerDigest = typeof summarizeExecutionLedger === 'function' && typeof executionLedgers !== 'undefined'
+      ? summarizeExecutionLedger(executionLedgers.get(view.assistant))
+      : { operations: [], files: [] };
     const badges = [
       [strategy === 'STRIKE', '빠른 경로', 'strike'],
       [strategy === 'SELF_ASK', '추가 확인 전략', ''],
@@ -742,6 +1300,9 @@
       [evidenceFallback, '근거 폴백', 'strike'],
       [degraded && !evidenceFallback, '근거만 반환', 'bypass'],
       [held, '답변 보류', 'strike'],
+      [lineageDrop, '근거 계보 누락 감지', 'bypass'],
+      [ledgerDigest.operations.length > 0, '도구·에이전트 실행 ' + ledgerDigest.operations.length + '건', ''],
+      [ledgerDigest.files.length > 0, '파일 변경 ' + ledgerDigest.files.length + '건', ''],
       [citationLinkIncomplete, '검색 자료 확보 · 출처 연결 미완료', 'bypass'],
       [verificationIncomplete, '검색 자료 확보 · 답변 검증 미완료', 'bypass'],
       [verifiedComplete, '검색 근거 검증 완료', ''],
@@ -762,7 +1323,7 @@
       view.badges.append(badge);
     }
     const attention = held || degraded || fallback || evidenceFallback || searchFailed || methodFailed
-      || verificationIncomplete || citationLinkIncomplete;
+      || verificationIncomplete || citationLinkIncomplete || lineageDrop;
     view.panel.classList.toggle('chat-mechanism-attention', attention);
     if (!view.restored && !view.disclosureSet && attention) {
       view.disclosureSet = true;
@@ -1168,7 +1729,10 @@
     return true;
   }
 
-  window.AwxChatProgressView = { capture, observe, observeBlocks, observeDisplay, presentSources, announce, restore, open };
+  window.AwxChatProgressView = {
+    capture, observe, observeBlocks, observeDisplay, observeExecutionEvent,
+    restoreExecutionEvents, presentSources, announce, restore, open
+  };
   document.addEventListener('brain-state:answer', showMechanism);
 
   const observer = new MutationObserver(() => pendingView());

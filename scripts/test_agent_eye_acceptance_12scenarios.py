@@ -335,6 +335,54 @@ def test_scenario_07_server_restart_contention_and_verification(tmp_path: Path, 
     )
     assert post_ok["ok"] is True and post_ok["decision"] == "POST_RESTART_VERIFIED" and post_ok["buildFreshnessVerified"] is True
 
+    # G2 runtime role manifest joins with release manifest.json using ISO 100ns FILETIME matching
+    rel_dir = tmp_path / "run" / "g2-runtime" / "releases" / "boot-aabbcc"
+    rel_dir.mkdir(parents=True)
+    (rel_dir / "manifest.json").write_text(json.dumps({"kind": "verified-boot-jar", "jarSha256": "b" * 64, "buildId": "bid-g2"}), encoding="utf-8")
+    (tmp_path / "run" / "g2-runtime" / "dev.json").write_text(json.dumps({
+        "role": "dev", "port": 18190, "pid": 5353, "created": "2026-12-04T14:36:11.3297210Z",
+        "release": str(rel_dir), "ready": True,
+    }), encoding="utf-8")
+    from scripts.orch.eye.port_server_guard import _iso_to_filetime_ticks
+    ticks_dev = _iso_to_filetime_ticks("2026-12-04T14:36:11.3297210Z")
+    monkeypatch.setattr(wnc, "list_win32_tcp_connections", lambda: [
+        {"port": 18190, "pid": 5353, "status": "LISTEN"},
+        {"port": 18191, "pid": 5353, "status": "LISTEN"},
+        {"port": 18192, "pid": 5353, "status": "LISTEN"},
+    ])
+    dev_raw = {5353: {"pid": 5353, "name": "java.exe", "cmdline": f"java -jar {rel_dir}/app.jar", "startTicks": ticks_dev + 10, "uid": f"5353:{ticks_dev + 10}"}}
+    dev_table = psg.collect_port_table(dev_raw, tmp_path)["ports"]
+    dev_row = next(r for r in dev_table if r["port"] == 18190)
+    assert dev_row["runtimeManifest"] is not None
+    assert dev_row["runtimeManifest"]["jarSha256"] == "b" * 64
+    assert dev_row["runtimeManifest"]["buildId"] == "bid-g2"
+    for sib_port in (18191, 18192):
+        sib_row = next(r for r in dev_table if r["port"] == sib_port)
+        assert sib_row["runtimeManifest"] is not None
+        assert sib_row["runtimeManifest"]["jarSha256"] == "b" * 64
+        assert sib_row["runtimeManifest"]["buildId"] == "bid-g2"
+        assert sib_row["repoOwned"] is True
+
+    # Foreign PID listening on sibling 18191 must never inherit dev manifest
+    monkeypatch.setattr(wnc, "list_win32_tcp_connections", lambda: [
+        {"port": 18190, "pid": 5353, "status": "LISTEN"},
+        {"port": 18191, "pid": 8888, "status": "LISTEN"},
+    ])
+    sib_foreign_raw = {
+        **dev_raw,
+        8888: {"pid": 8888, "name": "java.exe", "cmdline": "java -jar C:/foreign/other.jar", "startTicks": 777, "uid": "8888:777"},
+    }
+    sib_foreign_table = psg.collect_port_table(sib_foreign_raw, tmp_path)["ports"]
+    assert next(r for r in sib_foreign_table if r["port"] == 18191)["runtimeManifest"] is None
+    # Mixed listeners on same port must mark mixedOwners and withhold repoOwned
+    monkeypatch.setattr(wnc, "list_win32_tcp_connections", lambda: [
+        {"port": 18190, "pid": 5353, "status": "LISTEN"},
+        {"port": 18190, "pid": 9999, "status": "LISTEN"},
+    ])
+    mixed_table = psg.collect_port_table(dev_raw, tmp_path)["ports"]
+    mixed_row = next(r for r in mixed_table if r["port"] == 18190)
+    assert mixed_row["mixedOwners"] is True and mixed_row["repoOwned"] is False and mixed_row["runtimeManifest"] is None
+
 
 # Scenario 8: Multiple sessions requesting overlapping file/workspace scopes & duplicate run conflicts
 def test_scenario_08_overlapping_workspace_claims_and_duplicate_runs(tmp_path: Path):
@@ -555,3 +603,47 @@ def test_scenario_12_returned_verifying_completed_and_model_preservation():
     synth_key = "sk-" + "DummyFixtureRedactionCheck123456"
     red = redact_argv(["python", "app.py", f"--api-key={synth_key}", "Authorization: Bearer tok_abcdef123456"])
     assert synth_key not in red and "tok_abcdef123456" not in red
+
+
+def test_scenario_07_restart_scanner_ignores_exited_verify_queue_and_expired_leases(tmp_path: Path):
+    import rag_restart_scanner
+    var_dir = tmp_path / "var"
+    coord_dir = var_dir / "central-coord"
+    coord_dir.mkdir(parents=True)
+    (coord_dir / "state.json").write_text(json.dumps({
+        "verifyQueue": [{"taskId": "vq-dead", "pid": 999991, "state": "pending"}],
+        "claims": [],
+    }), encoding="utf-8")
+    probes = {
+        "process": lambda pid: None,
+        "pid_alive": lambda pid: False,
+        "port": lambda _port: {"portBound": False, "pid": None, "listenerPids": []},
+        "http": lambda _port: None,
+        "in_flight": lambda _port: 0,
+        "git": lambda _repo: [],
+        "build": lambda _repo, _rt: [],
+    }
+    report = rag_restart_scanner.scan_restartability(
+        repo_root=tmp_path, state_root=var_dir, target="main", skip_http=True, probes=probes
+    )
+    assert report["schema"] == "awx.rag_restart_scan.v1"
+    assert report["canRestartNow"] is True
+    assert report["inFlightRequests"]["verifyPending"] == 0
+    assert report["inFlightRequests"]["verifyPendingIgnoredDeadPid"] == 1
+    assert report["recommendedState"] == "RESTART_READY"
+
+    (coord_dir / "state.json").write_text(json.dumps({
+        "verifyQueue": [{"taskId": "vq-dead", "pid": 999991, "state": "pending"}],
+        "claims": [{
+            "id": "claim-expired",
+            "agent": "codex",
+            "paths": ["main/java/com/example/lms/api/ChatApiController.java"],
+            "expiresAt": "2020-01-01T00:00:00+00:00",
+        }],
+    }), encoding="utf-8")
+    expired_report = rag_restart_scanner.scan_restartability(
+        repo_root=tmp_path, state_root=var_dir, target="main", skip_http=True, probes=probes
+    )
+    assert expired_report["otherAgents"]["blockingAgents"] == []
+    assert len(expired_report["reclaimableLocks"]) == 1
+    assert expired_report["recommendedState"] == "EXPIRED_LOCK_RECLAIMABLE"

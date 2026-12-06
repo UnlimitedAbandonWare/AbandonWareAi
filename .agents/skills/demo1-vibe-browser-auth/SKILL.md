@@ -25,8 +25,11 @@ python -B scripts/vibe_browser_session.py status --url http://127.0.0.1:3000/das
 # 2) 로컬 개발 홈페이지/대시보드 접속 + DOM/콘솔/세션 상태 실측 (LLM 호출 0회)
 node scripts/codex_browser_agent.js --url-smoke http://127.0.0.1:3000/dashboard --user-data-dir var/vibe-browser-profiles/local-dev --browser-channel chrome
 
-# (공개/운영 /chat 영속 프로필 검증 시)
-node scripts/chat_public_browser_verify.mjs --url http://127.0.0.1:18180/chat --out var/chat-browser-verify/run/report.json --user-data-dir var/vibe-browser-profiles/chat-op --browser-channel chrome
+# (공개/운영 /chat 영속 프로필 검증 시 — dev 18190은 chat-dev-18190, candidate 19950은 chat-candidate-19950 분리 사용)
+node scripts/chat_public_browser_verify.mjs --url http://127.0.0.1:18190/chat --out var/chat-browser-verify/dev/report.json --boot-jar $devJar --expected-build-id $devBuildId --user-data-dir var/vibe-browser-profiles/chat-dev-18190 --browser-channel chrome
+
+# (표면별 freshness.fresh === true 및 heartbeat.match === true 일치 필수; 운영 18180은 attest-main 기준 $mainJar/$mainBuildId로 승인 후 read-only/검증 전용으로만 대조, 로그인 재사용 확인 시 --require-operator-auth 추가)
+node scripts/chat_public_browser_verify.mjs --url https://abandonwareai.kro.kr/chat --out var/chat-browser-verify/run/report.json --boot-jar $mainJar --expected-build-id $mainBuildId --user-data-dir var/vibe-browser-profiles/chat-op --browser-channel chrome
 
 # 3) 브라우저 검증 영수증 기록 및 완료 게이트 통과 확인 (누락 시 완료 금지)
 python -B scripts/browser_verify_receipt.py record --run-id <run-id> --url http://127.0.0.1:3000/dashboard --client playwright-persistent --auth-mode REUSE_VALID --check dashboard-rendered --http-status 200 --console-errors 0 --page-errors 0

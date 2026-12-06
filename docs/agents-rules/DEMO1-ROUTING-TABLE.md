@@ -70,20 +70,21 @@
 
 ### F1. Task-Nature × Difficulty × Priority → 모델
 - **SWE-2.1 Max 무료 프로모션 기간(~`2026-12-09 17:00 KST`, `paidFallback=false`)**: 탐색·웹검색·원인추적·구현·테스트·보고 전 작업의 기본 Devin 모델은 **`swe-2-1-max`** (`reasoningEffort=max`, `devin models list` Free 확인 필수, 최대 20기). Ultrafast(`*-lightning`) 및 Cloud(`--cloud`) 세션과 유료 자동 폴백은 차단한다. 만료 24시간 전 알림 후 만료 시 공식 정책 재확인 전까지 중단한다.
-- **보존된 레거시 Free 스위치백 표**. 전환 시 모델별 Free 자격·가용량을 확인한다. 실제 429를 받은 실행은 같은 ID로 결과를 회수하고, 대기 중에는 Sol이 독립 작업을 수행한다.
+- **계정별 무료 자격**. 현재 선택기의 `Free` 표시와 실제 차감 증거를 함께 기록한다. 공개 프로모션과 계정 표시가 다르면 `managedLocalModel.accountFreeEvidence`에서 모델별로 확인한다. 동일 계정·모델의 정밀 일간/주간 카운터, 정산된 추가 비용, 공급자의 추가 과금 차단, 확인 영수증과 재검토 시각이 확보되면 재배정을 허용한다. 과거 종료일 뒤에도 최신 검증으로 재등록할 수 있다. 차감 또는 과금이 관측되면 해당 모델의 무료 배정만 중단한다.
+- **용량과 재시도**. 계정 전체 복구 중에는 일반 신규 시작을 0으로 본다. 모델별 제한이 확인되면 조건을 충족한 다른 모델을 신규 작업에 배정할 수 있다. 이미 401/403/429를 받은 실행은 원래 ID로 상태를 회수한다.
 
-| 작업 성격 | difficulty | priority | 프로모션 활성 기본 모델 | 보존 레거시 Free 모델 |
-|---|---|---|---|---|
-| 읽기 전용 조사·웹검색·문서/설정 단일 파일 | low | any | `swe-2-1-max` | `swe-2-flash-max` |
-| 단일 scoped 편집(문서·cfg) | medium | P1–P3 | `swe-2-1-max` | `swe-2-flash-max` |
-| P0 critical/blocker 또는 high 난이도 편집 | high | P0 | `swe-2-1-max` | `swe-2-max` |
-| 복합 편집·Java/빌드/오케스트레이터 경로(≥2 allowed_paths 또는 heavy path) | high | any | `swe-2-1-max` | `swe-2-max` |
-| Codex 소스 품질·핵심 아키텍처·독립 검수·설계 | — | — | Codex SOL 6.2 `gpt-6.2-sol`(ultra) — D절·역할 SSOT 우선 | Codex SOL 6.2 |
-| task `model` 필드 명시 | — | — | 명시값 우선(`*-lightning`/Cloud/유료 모델 차단) | 명시값 우선 |
+| 작업 성격 | difficulty | priority | 실행 배정 |
+|---|---|---|---|
+| 읽기 전용 조사·웹검색·문서/설정 단일 파일 | low | any | 관리형 Free 모델 또는 자격이 확인된 Junie Lite |
+| 단일 scoped 편집(문서·cfg) | medium | P1–P3 | 관리형 Free 모델과 범위별 편집권 |
+| P0 critical/blocker 또는 high 난이도 편집 | high | P0 | SOL 6.2 판단, Free 디스패처의 현재 입장 한도 내 실행 |
+| 복합 편집·Java/빌드/오케스트레이터 경로(≥2 allowed_paths 또는 heavy path) | high | any | SOL 6.2 통합, 파일이 겹치지 않는 작업을 관리형 큐에 배정 |
+| Codex 소스 품질·핵심 아키텍처·독립 검수·설계 | — | — | Codex SOL 6.2 `gpt-6.2-sol` |
+| task `model` 필드 명시 | — | — | 현재 관리형 Free 모델만 허용. 만료 또는 권한 불명은 신규 실행 보류 |
 
 - difficulty 추론 순서: `difficulty` 명시값(low/medium/high) > access `read*` → low > allowed_paths ≥2 또는 heavy(`.java`·`main/java/`·`pom.xml`·`build.gradle`·`devin_dispatch`·`devin_sub`·`central_exec_coordinator`·`orchestrate`) → high > 전부 문서/설정(`.md`/`.txt`/`.yaml`·`docs/`·`.agents/`) → low > else medium.
 - priority 정규화: `P0..P3`·`critical/high/normal(medium)/low`·`0..9` → `0..9` (edit P1, read-only P2).
-- launch 순서(`order_workers_for_launch`): P0 우선 → edit 우선 → index. fleet 기본 배치 `MAX_WORKERS=20`. 공용 풀 목표 `standingTargetDevin=20`, `configuredCeiling`은 `LIVE_STATE.md` §1의 현재 디스패처 설정, `admission`은 CPU·여유 RAM·공급자 쿨다운·비겹침 범위에 따라 실제로 허용되는 출격량이다.
+- launch 순서(`order_workers_for_launch`)는 우선순위와 계획 순서를 따른다. 배치의 20개 작업은 관리 목표다. 실제 시작량은 디스패처의 공급자 쿨다운, CPU·RAM과 소유 범위 검사로 결정한다.
 
 ### F2. 배치 CLI 대체 (반복 호출 1회화)
 | 반복 패턴 | 대체 명령(복붙 가능) |
@@ -98,7 +99,7 @@
 | 상태/사유 | action | target | retrySafe |
 |---|---|---|---|
 | DONE + accepted | KEEP_ACCEPTED | none | no |
-| launch 전 cooldown 대기(`model_cooldown_wait`/`free_capacity_wait`/`free_recovery_wait`/`ratelimit_cooldown`), pid·run_dir 없음 | FALLBACK_MODEL_PRELAUNCH | 검증된 Free 레거시 (`swe-2-max` → `swe-2-flash-max`, 유료 금지) | yes |
+| launch 전 cooldown 대기(`model_cooldown_wait`/`free_capacity_wait`/`free_recovery_wait`/`ratelimit_cooldown`), pid·run_dir 없음 | WAIT_IN_FLIGHT | 관리형 큐에서 동일 ID 대기. 별도 대체 실행은 미착수와 소유권 확인 뒤 승인된 경로에 인계 | no |
 | verdict RATE_LIMITED 또는 사유에 `401`/`403`/`429`/`ratelimit`/`rate_limit` | HOLD_RATELIMIT_NEEDS_CONFIRM | codex-sol-or-user-confirm | **no — 보고 후 중지** |
 | `claim_conflict`/lease/scope 사유 | RECLAIM_STALE_LEASE_OR_RESCOPE | `agent_scope_lease_reclaim` | yes |
 | PENDING/RUNNING/DISPATCHING | WAIT_IN_FLIGHT | `devin_sub_wait_batch` | no(대기) |

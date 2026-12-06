@@ -713,4 +713,45 @@ class ChatWebRetrievalStepTest {
         return new ChatWebRetrievalStep.Request(query, List.of(query), 9, 42L, metadata, hints,
                 lowBudget, approved, false, lightMode);
     }
+
+    @Test
+    void standardWebFailureFailsSoftWithoutBlockingAutoTurn() {
+        var hints = OrchestrationHints.builder().allowWeb(true).build();
+        var req = new ChatWebRetrievalStep.Request("재귀 함수가 뭐야?", List.of("재귀 함수가 뭐야?"), 4, 42L,
+                Map.of("rag.dynamic.route", DynamicRagRoute.LITE_RAG), hints, false, null, true, true);
+        var failing = (dev.langchain4j.rag.content.retriever.ContentRetriever) q -> {
+            throw new IllegalStateException("search timeout");
+        };
+        var out = ChatWebRetrievalStep.run(req, (q, k, s, m) -> List.of(), null, failing, () -> false);
+        assertEquals(List.of(), out);
+        assertEquals(Boolean.TRUE, TraceStore.get("retrieval.web.failedSoftly"));
+    }
+
+    @Test
+    void applyFallbackSkipsSecondarySearchOnTerminalProviderReceiptAndPropagatesCancellation() {
+        var hints = OrchestrationHints.builder().allowWeb(true).build();
+        var req = new ChatWebRetrievalStep.Request("PostgreSQL MVCC", List.of("PostgreSQL MVCC"), 4, 42L,
+                new HashMap<>(Map.of("rag.dynamic.route", DynamicRagRoute.GRAPH_RAG, "searchMode", "FORCE_DEEP")),
+                hints, false, null, false, false);
+
+        // 1) Terminal 429 receipt recorded during primary/analyze prevents fallback cascade
+        TraceStore.clear();
+        TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", 429)));
+        var fallbackCalls = new AtomicInteger();
+        var out429 = ChatWebRetrievalStep.run(req, (q, k, s, m) -> List.of(),
+                q -> { fallbackCalls.incrementAndGet(); return FOUND; },
+                q -> { fallbackCalls.incrementAndGet(); return FOUND; },
+                () -> true);
+        assertEquals(List.of(), out429);
+        assertEquals(0, fallbackCalls.get());
+        assertEquals("terminalProviderReceipt", TraceStore.get("fallback.webOnly.skipped.reason"));
+
+        // 2) CancellationException inside fallback propagates instead of being swallowed
+        TraceStore.clear();
+        var cancel = new java.util.concurrent.CancellationException("request cancelled");
+        org.junit.jupiter.api.Assertions.assertSame(cancel,
+                org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                        () -> ChatWebRetrievalStep.run(req, (q, k, s, m) -> List.of(),
+                                null, q -> { throw cancel; }, () -> true)));
+    }
 }

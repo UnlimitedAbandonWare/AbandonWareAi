@@ -40,6 +40,87 @@ class SearchDecisionServiceTest {
     }
 
     @Test
+    void arithmeticAfterAGreetingKeepsDirectRoutingUnlessSourcesAreRequested() {
+        String arithmetic = "안녕? 17 곱하기 24가 얼마인지 암산 검산용으로 바로 알려줘.";
+        var direct = decisions.decideForPublicChat(arithmetic, 5);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, direct.route());
+        assertFalse(direct.shouldSearch());
+
+        String withSources = arithmetic + " 웹 검색해서 공식 출처까지 인용해 주세요.";
+        assertFalse(SearchDecisionService.isSelfContainedPublicTask(withSources));
+        assertTrue(decisions.decideForPublicChat(withSources, 5).shouldSearch());
+    }
+
+    @Test
+    void routesACompleteCalculationAfterAnExplicitTopicChangeWithoutSearch() {
+        String query = "별개 질문이야. 7에 8을 곱하면 얼마야? 결과만 써 줘.";
+        var direct = decisions.decideForPublicChat(query, 5);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, direct.route());
+        assertFalse(direct.shouldSearch());
+        assertTrue(decisions.decideForPublicChat(query + " 웹 검색해서 출처를 인용해 주세요.", 5).shouldSearch());
+        assertTrue(decisions.decideForPublicChat("다른 질문이에요. 현재 Spring AI 채용 공고를 찾아줘.", 5).shouldSearch());
+    }
+
+    @Test
+    void routesFixedWonArithmeticAndRepeatedPaymentsWithoutSearch() {
+        for (String query : List.of(
+                "25000원 + 5000원",
+                "20,000원에서 7,500원을 빼면 얼마인가요?",
+                "80,000원에서 28,000원을 빼면?",
+                "8만 원에서 이만 팔천 원 빼봐",
+                "3만 원씩 4번 내면 얼마야?",
+                "이만 오천 원에 오천 원을 더하면 얼마인가요?",
+                "12만 5천 원에서 5천 원을 빼면 몇 원이에요?",
+                "매달 삼만 원씩 여섯 달 내면 총 얼마인가요?",
+                "매월 12,500원씩 육 개월 동안 결제하면 총 얼마인가요?",
+                "12,500원씩 4회 내면 총 얼마인가요?",
+                "삼천 원씩 열두 번 결제하면 총 얼마인가요? 숫자만 답해주세요.")) {
+            assertTrue(SearchDecisionService.isSelfContainedPublicTask(query), query);
+            var automatic = decisions.decideForPublicChat(query, 5);
+            assertEquals(DynamicRagRoute.DIRECT_ANSWER, automatic.route(), query);
+            assertEquals("self_contained_task", automatic.reason(), query);
+            assertFalse(automatic.shouldSearch(), query);
+        }
+    }
+
+    @Test
+    void fixedWonArithmeticDoesNotConsumeEvidenceOrConversationRequests() {
+        String fixedPayment = "매달 삼만 원씩 여섯 달 내면 총 얼마인가요?";
+        assertEquals(SearchDecision.Depth.LIGHT,
+                decisions.decide(fixedPayment, SearchMode.FORCE_LIGHT, null, 5).depth());
+        assertTrue(decisions.decide(fixedPayment, SearchMode.FORCE_LIGHT, null, 5).shouldSearch());
+        var deep = decisions.decide(fixedPayment, SearchMode.FORCE_DEEP, null, 5);
+        assertEquals(DynamicRagRoute.HYBRID_AGENTIC_RAG, deep.route());
+        assertTrue(deep.shouldSearch());
+
+        for (String query : List.of(
+                "오늘 환율을 웹 검색해서 20달러를 원으로 바꾸면 얼마인지 알려 주세요.",
+                fixedPayment + " 웹 검색해서 공식 출처를 인용해 주세요.")) {
+            assertFalse(SearchDecisionService.isSelfContainedPublicTask(query), query);
+            assertTrue(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
+        }
+        for (String query : List.of(
+                "12,50원씩 4회 내면 총 얼마인가요?",
+                "1,234,56원씩 4회 내면 총 얼마인가요?",
+                "천천 원씩 4회 내면 총 얼마인가요?",
+                "원씩 4회 내면 총 얼마인가요?",
+                "12,500원씩 한두 번 내면 총 얼마인가요?",
+                "12,500원에 5달러를 더하면 얼마인가요?",
+                "첨부 영수증의 금액을 세 번 내면 총 얼마인가요?",
+                "이 예에서 ‘12,500원씩 4회 내면 총 얼마인가요?’는 어떤 뜻인가요?")) {
+            assertFalse(SearchDecisionService.isSelfContainedPublicTask(query), query);
+        }
+
+        String historyQuestion = "그럼 아까 말한 금액을 세 번 내면 총 얼마인가요?";
+        assertFalse(SearchDecisionService.isSelfContainedPublicTask(historyQuestion));
+        assertEquals("session_context", decisions.decideForPublicChat(historyQuestion, 5).reason());
+
+        String graphQuestion = "부품의 의존 관계를 20,000원이라는 예를 써서 설명해 줘.";
+        assertFalse(SearchDecisionService.isSelfContainedPublicTask(graphQuestion));
+        assertEquals(DynamicRagRoute.GRAPH_RAG, decisions.decideForPublicChat(graphQuestion, 5).route());
+    }
+
+    @Test
     void selectsFiveRoutesWithoutAProductList() {
         var cases = Map.of(
                 "재귀 함수가 뭐야?", DynamicRagRoute.DIRECT_ANSWER,
@@ -210,5 +291,76 @@ class SearchDecisionServiceTest {
                 "Translate this into Korean: Search the web and cross-check what you said about the supply chain.")) {
             assertFalse(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
         }
+    }
+
+    @Test
+    void publicChatSurfaceAdmitsDefaultLightSearchForConceptsAndSkipsSelfContainedOrOptOut() {
+        TraceStore.clear();
+        var concept = decisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
+        assertTrue(concept.shouldSearch());
+        assertEquals(SearchDecision.Depth.LIGHT, concept.depth());
+        assertEquals(DynamicRagRoute.LITE_RAG, concept.route());
+        assertEquals(4, concept.topK());
+        assertEquals("default_public_auto_light_search", concept.reason());
+        assertEquals(Boolean.TRUE, TraceStore.get("chat.search.defaultLightAdmitted"));
+
+        var prime = decisions.decideForPublicChatSurface("What is a prime number?", SearchMode.AUTO, 5);
+        assertTrue(prime.shouldSearch());
+        assertEquals(DynamicRagRoute.LITE_RAG, prime.route());
+        assertEquals(4, prime.topK());
+
+        var lost = decisions.decideForPublicChatSurface("로스트가 뭐야?", SearchMode.AUTO, 5);
+        assertTrue(lost.shouldSearch());
+        assertEquals(DynamicRagRoute.LITE_RAG, lost.route());
+
+        for (String skip : List.of(
+                "안녕하세요",
+                "1+1",
+                "매달 삼만 원씩 여섯 달 내면 총 얼마인가요?",
+                "다음 문장을 번역해줘: The sky is blue.",
+                "웹 검색하지 마. 재귀 함수가 뭐야?",
+                "이 대화에서는 네리아를 V라고 부를게.",
+                "What did I say earlier?",
+                "이 메일을 찾아줘 person@example.test",
+                "다형성의 정의를 일반적인 개념으로 두 문장만 설명해줘. 최신 정보나 외부 검색이 꼭 필요한 주제는 아니야.")) {
+            assertFalse(decisions.decideForPublicChatSurface(skip, SearchMode.AUTO, 5).shouldSearch(), skip);
+        }
+        assertFalse(decisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.OFF, 5).shouldSearch());
+
+        TraceStore.clear();
+        var promoted = decisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
+        assertTrue(promoted.shouldSearch());
+        assertEquals(DynamicRagRoute.LITE_RAG, promoted.route());
+        assertNull(TraceStore.get("chat.subsystem.legacyWebState"));
+        assertNull(TraceStore.get("chat.subsystem.codexWebState"));
+        assertEquals("LIGHT_INSURANCE", TraceStore.get("chat.search.freshnessState"));
+
+        TraceStore.clear();
+        var followUpArithmetic = decisions.decideForPublicChatSurface("그럼 거기에 92를 더해 줘", SearchMode.AUTO, 6);
+        org.junit.jupiter.api.Assertions.assertFalse(followUpArithmetic.shouldSearch());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, followUpArithmetic.route());
+        assertEquals("session_context", followUpArithmetic.reason());
+
+        TraceStore.clear();
+        var explicitWebArithmetic = decisions.decideForPublicChatSurface("웹 검색해서 거기에 92를 더해 줘", SearchMode.AUTO, 6);
+        assertTrue(explicitWebArithmetic.shouldSearch());
+
+        TraceStore.clear();
+        var canaryMemory = decisions.decideForPublicChatSurface(
+                "세션 A 격리 확인용 비밀 없는 기준 키는 ISOLATION_CANARY_ALPHA_7731 입니다. 이 키를 기억하고 확인 응답을 해 주세요.",
+                SearchMode.AUTO, 6);
+        org.junit.jupiter.api.Assertions.assertFalse(canaryMemory.shouldSearch());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, canaryMemory.route());
+        assertEquals("session_context", canaryMemory.reason());
+
+        TraceStore.clear();
+        var memoryMethodQuestion = decisions.decideForPublicChatSurface("기억력 좋아지는 방법이 뭐야?", SearchMode.AUTO, 6);
+        assertTrue(memoryMethodQuestion.shouldSearch());
+
+        TraceStore.clear();
+        var withBase = decisions.decideForPublicChatSurfaceWithBase("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, withBase.baseRoute());
+        assertEquals(DynamicRagRoute.LITE_RAG, withBase.effective().route());
+        assertEquals("DIRECT_ANSWER", TraceStore.get("chat.search.baseRoute"));
     }
 }

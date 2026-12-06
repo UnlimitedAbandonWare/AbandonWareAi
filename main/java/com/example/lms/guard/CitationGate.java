@@ -76,8 +76,11 @@ public class CitationGate {
         TraceStore.put("guard.legacyCitation.officialCount", Math.max(0, officialCount));
         TraceStore.put("guard.legacyCitation.requiredCount", Math.max(0, minCount));
         TraceStore.put("guard.legacyCitation.requireOfficial", requireOfficial);
-        TraceStore.put("gate.citation.count", Math.max(0, sourceCount));
-        TraceStore.put("gate.citation.passed", pass);
-        TraceStore.put("gate.hypernova.override", false);
+        // Preserve canonical service.guard.CitationGate trace keys when already recorded on this turn.
+        if (TraceStore.get("guard.citation.decision") == null) {
+            TraceStore.put("gate.citation.count", Math.max(0, sourceCount));
+            TraceStore.put("gate.citation.passed", pass);
+            TraceStore.put("gate.hypernova.override", false);
+        }
     }
 }

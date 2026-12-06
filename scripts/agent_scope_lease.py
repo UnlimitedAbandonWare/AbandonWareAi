@@ -1380,6 +1380,24 @@ def iter_claims(root: Path):
             yield doc
 
 
+STALE_JOURNAL_STRICT_HOURS = 24.0
+
+
+def _journal_age_hours(journal: dict) -> float | None:
+    from datetime import datetime, timezone
+
+    raw = str(journal.get("updatedAtUtc") or journal.get("startedAtUtc") or "").strip()
+    if not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - stamp).total_seconds() / 3600.0)
+    except ValueError:
+        return None
+
+
 def advisories_for(root: Path, paths, features, exclude_task=None):
     candidates = []
     for raw in paths or []:
@@ -1388,8 +1406,13 @@ def advisories_for(root: Path, paths, features, exclude_task=None):
             candidates.append(c)
     feats = {str(f).strip().casefold() for f in (features or []) if str(f).strip()}
     out = []
+    open_claim_tasks = set()
     for claim in iter_claims(root):
-        if claim.get("released") or claim.get("taskId") == exclude_task:
+        if claim.get("released"):
+            continue
+        if claim.get("taskId"):
+            open_claim_tasks.add(claim.get("taskId"))
+        if claim.get("taskId") == exclude_task:
             continue
         owned = [t.get("path") for t in claim.get("targets", []) if isinstance(t, dict)]
         owned += list(claim.get("reservePaths") or [])
@@ -1402,16 +1425,30 @@ def advisories_for(root: Path, paths, features, exclude_task=None):
                         "agent": claim.get("agent"), "topic": claim.get("topic"),
                         "ownerId": claim.get("ownerId"), "paths": hits,
                         "features": hit_feats, "regions": regions,
-                        "purpose": claim.get("purpose")})
+                        "purpose": claim.get("purpose"), "blockingStrict": True})
     for journal in iter_journals(root):
-        if journal.get("taskId") == exclude_task:
+        j_task = journal.get("taskId")
+        if j_task == exclude_task:
             continue
         scope = [canon_or_none(s) for s in journal.get("plannedScope", [])]
         hits = sorted({x for x in candidates for y in scope if x and y and overlap(x, y)})
         if hits:
-            out.append({"kind": "journal-scope-overlap", "taskId": journal.get("taskId"),
-                        "agent": journal.get("agent"), "paths": hits,
-                        "purpose": str(journal.get("purpose"))[:200]})
+            age_h = _journal_age_hours(journal)
+            has_claim = bool(j_task and j_task in open_claim_tasks)
+            is_stale_unclaimed = (age_h is not None and age_h > STALE_JOURNAL_STRICT_HOURS and not has_claim)
+            entry = {
+                "kind": "stale-journal-scope-overlap" if is_stale_unclaimed else "journal-scope-overlap",
+                "taskId": j_task,
+                "agent": journal.get("agent"),
+                "paths": hits,
+                "purpose": str(journal.get("purpose"))[:200],
+                "blockingStrict": not is_stale_unclaimed,
+            }
+            if age_h is not None:
+                entry["ageHours"] = round(age_h, 1)
+            if is_stale_unclaimed:
+                entry["staleCandidate"] = True
+            out.append(entry)
     return out
 
 
@@ -1558,7 +1595,11 @@ def cmd_check(root: Path, args) -> int:
             }
     result["advisories"] = advisories_for(root, args.path or [], args.feature or [],
                                          exclude_task=args.task)
-    if result["advisories"] and args.strict:
+    strict_blocking = [
+        adv for adv in result["advisories"]
+        if adv.get("blockingStrict", adv.get("kind") != "stale-journal-scope-overlap")
+    ]
+    if strict_blocking and args.strict:
         result["allowed"] = False
         exit_code = 7
     if exit_code == 7 and goal_paths:

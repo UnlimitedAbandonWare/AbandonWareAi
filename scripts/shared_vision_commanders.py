@@ -1,4 +1,4 @@
-"""Four Desktop commander slots for the Shared Vision hub."""
+"""Six Desktop commander slots (Antigravity 3 + Codex 3) for the Shared Vision hub."""
 from __future__ import annotations
 
 import argparse
@@ -358,14 +358,15 @@ def handoff_details(doc, args, actor):
             raise HubError("unsafe-orchestra-store")
         signal, _ = load_signal(store, orchestra)
         parent = load_signal(store, signal["parentId"])[0] if signal.get("parentId") else None
-        target_family = "agy" if args.to == "agy-01" else "codex"
+        target_family = args.to.split("-", 1)[0]
+        sender_family = args.slot.split("-", 1)[0]
         render_continuation(target_family, signal, parent)
         scopes = task["paths"]
         signal_paths = [scope_path(raw, ROOT) for raw in signal["files"]]
-        if (signal.get("fromTask") != args.task or signal.get("from") != args.slot.split("-")[0]
+        if (signal.get("fromTask") != args.task or signal.get("from") != sender_family
                 or any(not any(path == scope or path.startswith(scope + "/") for scope in scopes) for path in signal_paths)):
             raise HubError("orchestra-handoff-mismatch", 3)
-    elif "agy-01" in (args.slot, args.to):
+    elif args.slot.split("-", 1)[0] != args.to.split("-", 1)[0]:
         raise HubError("orchestra-continuation-required", 3)
     if not args.confirmed or not args.next_check or not args.evidence:
         raise HubError("handoff-checkpoint-required")

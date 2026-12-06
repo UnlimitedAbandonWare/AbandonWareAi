@@ -45,7 +45,7 @@ public class DynamicContextCompressor {
 
     private static final Logger log = LoggerFactory.getLogger(DynamicContextCompressor.class);
     private static final java.util.regex.Pattern SESSION_ASSIGNMENT_LINE = java.util.regex.Pattern.compile(
-            "(?iu)^User:.*(?:기억\\s*해\\s*(?:줘|주세요)|정정\\s*해\\s*(?:줘|주세요))");
+            "(?iu)^User:.*(?:기억\\s*해\\s*(?:줘|주세요)|정정\\s*해\\s*(?:줘|주세요)|정정(?:합니다)?\\s*[:：])");
 
     private static final String COMPOSER_VERSION = "ablation-spread-v2";
     private static final String COMPRESSED_PASS_DONE = "compressed_pass_done";
@@ -327,7 +327,7 @@ public class DynamicContextCompressor {
             List<ScoredContent> baselineSelected = selectBalanced(scored, keepN, inputWebCount > 0, inputRagCount > 0);
             AnchorProbeHandler.Selection anchorProbe = anchorProbeHandler.select(scored, baselineSelected, cfg,
                     inputWebCount > 0, inputRagCount > 0);
-            List<ScoredContent> selected = anchorProbe.selected();
+            List<ScoredContent> selected = ensureRefuteCandidateSurvived(scored, anchorProbe.selected());
             boolean anchorProbeApplied = anchorProbe.applied() && !anchorProbe.failSoft();
             List<Content> outWeb = new ArrayList<>();
             List<Content> outRag = new ArrayList<>();
@@ -396,8 +396,22 @@ public class DynamicContextCompressor {
             double threshold = clamp01(cfg.getMemoryContaminationThreshold());
             String anchor = anchorFrom(query);
 
-            boolean assignmentMemory = java.util.Arrays.stream(rawLines)
-                    .anyMatch(line -> SESSION_ASSIGNMENT_LINE.matcher(line == null ? "" : line.trim()).find());
+            Map<String, Integer> supersededBeforeIndex = new LinkedHashMap<>();
+            Set<Integer> verifiedSubjectCorrectionLines = new java.util.HashSet<>();
+            for (int i = 0; i < rawLines.length; i++) {
+                String probe = rawLines[i] == null ? "" : rawLines[i].trim();
+                if (probe.regionMatches(true, 0, "User:", 0, 5)) {
+                    String userBody = probe.substring(5).trim();
+                    var parsedCorr = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(userBody);
+                    if (parsedCorr != null && parsedCorr.excluded() != null && !parsedCorr.excluded().isBlank()) {
+                        supersededBeforeIndex.put(parsedCorr.excluded().toLowerCase(), i);
+                        verifiedSubjectCorrectionLines.add(i);
+                    }
+                }
+            }
+            boolean assignmentMemory = !verifiedSubjectCorrectionLines.isEmpty()
+                    || java.util.Arrays.stream(rawLines)
+                            .anyMatch(line -> SESSION_ASSIGNMENT_LINE.matcher(line == null ? "" : line.trim()).find());
             List<MemoryLine> candidates = new ArrayList<>();
             int dropped = 0;
             double contaminationMax = 0.0d;
@@ -407,19 +421,32 @@ public class DynamicContextCompressor {
                     continue;
                 }
                 double contamination = memoryLineContaminationScore(line);
+                boolean supersededLine = false;
+                String lowerLine = line.toLowerCase();
+                for (var sup : supersededBeforeIndex.entrySet()) {
+                    if (i < sup.getValue() && lowerLine.contains(sup.getKey())) {
+                        supersededLine = true;
+                        break;
+                    }
+                }
+                if (supersededLine) {
+                    contamination = Math.min(0.60d, contamination + 0.45d);
+                }
                 contaminationMax = Math.max(contaminationMax, contamination);
                 if (contamination >= Math.max(0.65d, threshold + 0.25d)) {
                     dropped++;
                     continue;
                 }
                 boolean anchorHit = containsAnchor(line, anchor);
-                boolean assignmentLine = SESSION_ASSIGNMENT_LINE.matcher(line).find();
+                boolean assignmentLine = verifiedSubjectCorrectionLines.contains(i)
+                        || SESSION_ASSIGNMENT_LINE.matcher(line).find();
                 double score = (assignmentLine ? 3.0d : 0.0d)
                         + (anchorHit ? 2.0d : 0.0d)
                         + (assignmentMemory && (line.equals("Conversation summary:")
                             || line.equals("Important session memory:") || line.equals("Recent turns:"))
                                 ? 4.0d : isMemoryHeaderLine(line) ? 0.65d : 0.0d)
                         + Math.min(0.35d, line.length() / 600.0d)
+                        - (supersededLine ? 2.5d : 0.0d)
                         - contamination;
                 candidates.add(new MemoryLine(i, assignmentLine ? trimMemoryLine(line, 366) : clipMemoryLine(line),
                         score, contamination));
@@ -551,7 +578,8 @@ public class DynamicContextCompressor {
                     continue;
                 }
 
-                out.add(isAlreadyCompressed(c) ? c : rebuild(c, trimText(text, a, perDocChars, windowChars), text, a));
+                out.add(isAlreadyCompressed(c) ? c : rebuild(c, trimEvidence(c, text, a, perDocChars, windowChars),
+                        text, a));
                 if (!host.isBlank()) {
                     perHostCount.put(host, perHostCount.getOrDefault(host, 0) + 1);
                 }
@@ -791,6 +819,9 @@ public class DynamicContextCompressor {
             addBestBucket(scored, "web", selected, seen);
             addBestBucket(scored, "rag", selected, seen);
         }
+        if (keepN >= 2 && selected.size() < keepN) {
+            addBestRefuteCandidate(scored, selected, seen);
+        }
         for (ScoredContent candidate : scored) {
             if (selected.size() >= keepN) {
                 break;
@@ -804,6 +835,47 @@ public class DynamicContextCompressor {
                 .thenComparing(ScoredContent::bucket)
                 .thenComparingInt(ScoredContent::bucketIndex));
         return selected;
+    }
+
+    private static void addBestRefuteCandidate(
+            List<ScoredContent> scored,
+            List<ScoredContent> selected,
+            Set<ScoredContent> seen) {
+        for (ScoredContent candidate : scored) {
+            if (isRefuteScoredCandidate(candidate) && seen.add(candidate)) {
+                selected.add(candidate);
+                return;
+            }
+        }
+    }
+
+    private static List<ScoredContent> ensureRefuteCandidateSurvived(
+            List<ScoredContent> scored,
+            List<ScoredContent> selected) {
+        if (selected == null || selected.size() < 2 || scored == null || scored.isEmpty()) {
+            return selected;
+        }
+        if (selected.stream().anyMatch(DynamicContextCompressor::isRefuteScoredCandidate)) {
+            return selected;
+        }
+        ScoredContent bestRefute = scored.stream()
+                .filter(DynamicContextCompressor::isRefuteScoredCandidate)
+                .findFirst()
+                .orElse(null);
+        if (bestRefute == null) {
+            return selected;
+        }
+        List<ScoredContent> patched = new ArrayList<>(selected);
+        patched.set(patched.size() - 1, bestRefute);
+        return patched;
+    }
+
+    private static boolean isRefuteScoredCandidate(ScoredContent candidate) {
+        if (candidate == null || candidate.content() == null) {
+            return false;
+        }
+        String direction = value(metadataOf(candidate.content()), "relation_direction");
+        return "REFUTE".equalsIgnoreCase(direction);
     }
 
     private static void addBestBucket(
@@ -875,7 +947,7 @@ public class DynamicContextCompressor {
         if (!isAlreadyCompressed(original)) {
             int perDocChars = Math.max(80, cfg != null ? cfg.getMaxCharsPerContent() : 800);
             int windowChars = Math.max(0, cfg != null ? cfg.getAnchorWindowChars() : 220);
-            newText = trimText(text, anchor, perDocChars, windowChars);
+            newText = trimEvidence(original, text, anchor, perDocChars, windowChars);
             if (!Objects.equals(newText, text)) {
                 putOriginalFingerprint(meta, text);
                 meta.put("_nova.compressed", "true");
@@ -2061,6 +2133,12 @@ public class DynamicContextCompressor {
         return null;
     }
 
+    private static String trimEvidence(Content source, String text, String anchor, int maxChars, int anchorWindowChars) {
+        // The prompt and verifier must see the same contiguous passage from the fetched origin.
+        String origin = com.example.lms.prompt.StandardPromptBuilder.requestedSourceExcerpt(source);
+        return origin != null ? origin : trimText(text, anchor, maxChars, anchorWindowChars);
+    }
+
     private static String trimText(String text, String anchor, int maxChars, int anchorWindowChars) {
         if (text == null) {
             return "";
@@ -2200,7 +2278,7 @@ public class DynamicContextCompressor {
         Map<String, Object> provenance = new LinkedHashMap<>();
         for (String key : List.of("url", "source", "locator", "graphPath", "sourceId", "sourceRevision",
                 "officialAnchor", "official_anchor", "doc_id", "docId", "chunk_id", "parent_doc_id",
-                "revision", "bodyHash", "retrievedAt", "_nova.origHash")) {
+                "revision", "bodyHash", "retrievedAt", "_nova.origHash", "relation_direction")) {
             Object item = meta.get(key);
             if (item != null) {
                 provenance.put(key, item);

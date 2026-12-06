@@ -148,6 +148,24 @@ class RagRestartScannerTests(unittest.TestCase):
         self.assertEqual(result["inFlightRequests"]["verifyPending"], 1)
         self.assertEqual(result["inFlightRequests"]["activeCount"], 2)
 
+    def test_verify_queue_exited_submitter_pid_is_ignored(self):
+        self.put("var/central-coord/state.json", {
+            "verifyQueue": [
+                {"id": "vq-dead", "state": "pending", "pid": 999999},
+                {"id": "vq-live", "state": "pending", "pid": 123},
+            ]
+        })
+        result = self.scan()
+        self.assertEqual(result["inFlightRequests"]["verifyPending"], 1)
+        self.assertEqual(result["inFlightRequests"]["verifyPendingIgnoredDeadPid"], 1)
+        self.put("var/central-coord/state.json", {
+            "verifyQueue": [{"id": "vq-dead", "state": "pending", "pid": 999999}]
+        })
+        clean = self.scan()
+        self.assertEqual(clean["inFlightRequests"]["verifyPending"], 0)
+        self.assertFalse(clean["inFlightRequests"]["blocking"])
+        self.assertEqual(clean["recommendedState"], "RESTART_READY")
+
     def test_live_build_makes_java_test_edits_related(self):
         self.put("var/central-coord/state.json", {"claims": [self.claim(["src/test/java/FooTest.java"])]})
         self.assertTrue(self.scan(skip_http=True)["canRestartNow"])
@@ -193,6 +211,43 @@ class RagRestartScannerTests(unittest.TestCase):
         self.assertEqual(result["recommendedState"], "RESTART_IN_PROGRESS")
         self.assertTrue(result["restartInProgress"])
         self.assertEqual(result["restartReservations"]["queuedReflections"], 1)
+
+    def test_coop_writer_with_reused_pid_born_after_heartbeat_is_reclaimable(self):
+        import subprocess, sys
+        node_like = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            earlier = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            self.put("data/agent-handoff/coop-verify/state.json", {
+                "writers": {
+                    "stale-writer": {
+                        "editBatchId": "stale-writer",
+                        "agent": "sol4",
+                        "state": "CHECKPOINT",
+                        "ownerPid": node_like.pid,
+                        "heartbeatAtUtc": earlier,
+                        "changedPaths": ["main/java/Fixture.java"],
+                    }
+                }
+            })
+            # Real OS probe (drop pid_alive override so real pid_identity runs)
+            real_probes = {
+                "process": lambda pid: {"pidAlive": False, "cmdLineMatched": None},
+                "port": Mock(return_value={"portBound": False}),
+                "http": Mock(return_value=None),
+                "build": lambda *_: [],
+                "in_flight": lambda port: 0,
+            }
+            result = scan_restartability(repo_root=self.root, state_root=self.var,
+                                         changed_paths=[], probes=real_probes, skip_http=True)
+            self.assertEqual(result["otherAgents"]["blockingAgents"], [])
+            reclaimed = [row for row in result["reclaimableLocks"] if row["kind"] == "coop_writer"]
+            self.assertEqual(len(reclaimed), 1)
+            self.assertEqual(reclaimed[0]["reason"], "owner_pid_reused")
+            self.assertEqual(result["recommendedState"], "EXPIRED_LOCK_RECLAIMABLE")
+        finally:
+            if node_like.poll() is None:
+                node_like.kill()
+                node_like.wait(timeout=5)
 
 
 if __name__ == "__main__":

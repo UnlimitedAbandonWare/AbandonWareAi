@@ -344,7 +344,7 @@ $results = @(foreach ($brief in $briefs) {
         if ($conflict) {
             [pscustomobject]@{ Status = 'REJECTED'; Reason = $conflict; RunId = '' }
         } else {
-            $reply = @(python -X utf8 -B $sub submit-brief $brief.Brief --model swe-2-max)
+            $reply = @(python -X utf8 -B $sub submit-brief $brief.Brief)
             Get-DispatchReceipt -OutputLines $reply -ExitCode $LASTEXITCODE
         }
     }

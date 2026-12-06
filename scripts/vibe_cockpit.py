@@ -548,14 +548,14 @@ def sec_http(url):
                 "ms": int((time.monotonic() - t0) * 1000)}
 
 
-def collect(paths, now=None, queue_index=True):
+def collect(paths, now=None, queue_index=True, probe_chat=True):
     now = now if now is not None else time.time()
     hand = paths["handoff"]
     with ThreadPoolExecutor(max_workers=64) as pool:
-        f_http = pool.submit(sec_http, paths["chat_url"])
+        f_http = pool.submit(sec_http, paths["chat_url"]) if probe_chat else None
         leases = sec_leases(paths["root"], hand, now, pool=pool)
         queue = sec_queue(paths, now, pool=pool, index=queue_index)
-        chat = f_http.result()
+        chat = f_http.result() if f_http is not None else {"status": "not-run"}
     return {
         "now": datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
         "live_state": sec_live_state(hand, now),
@@ -575,12 +575,15 @@ def _one(val):
 
 def render(d, elapsed_ms):
     c, q, m, l = d["codex"], d["queue"], d["memsync"], d["leases"]
-    if d["chat"]["ok"]:
-        chat = f"HTTP {d['chat']['code']} ({d['chat']['ms']}ms)"
-    elif "code" in d["chat"]:
-        chat = f"ERR HTTP {d['chat']['code']} ({d['chat']['ms']}ms)"
+    chat_info = d.get("chat") or {}
+    if chat_info.get("status") == "not-run":
+        chat = "not-run"
+    elif chat_info.get("ok"):
+        chat = f"HTTP {chat_info['code']} ({chat_info['ms']}ms)"
+    elif "code" in chat_info:
+        chat = f"ERR HTTP {chat_info['code']} ({chat_info['ms']}ms)"
     else:
-        chat = f"DOWN {d['chat'].get('error')} ({d['chat'].get('ms')}ms)"
+        chat = f"DOWN {chat_info.get('error')} ({chat_info.get('ms')}ms)"
     states = " ".join(f"{_one(k)}={v}" for k, v in sorted(q["states"].items())) or "-"
     lines = [
         f"vibe-cockpit {d['now']} KST-local | {elapsed_ms}ms | read-only",
@@ -617,6 +620,8 @@ def main(argv=None):
     ap.add_argument("--url", help="chat health URL (default: http://127.0.0.1:18180/chat)")
     ap.add_argument("--no-queue-index", action="store_true",
                     help="cold rescan of devin-sub runs (ignore/skip index)")
+    ap.add_argument("--no-chat", action="store_true",
+                    help="skip the live 18180 /chat HTTP probe")
     args = ap.parse_args(argv)
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -626,7 +631,7 @@ def main(argv=None):
     if args.url:
         paths["chat_url"] = args.url
     t0 = time.monotonic()
-    data = collect(paths, queue_index=not args.no_queue_index)
+    data = collect(paths, queue_index=not args.no_queue_index, probe_chat=not args.no_chat)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     if args.json:
         data["elapsed_ms"] = elapsed_ms

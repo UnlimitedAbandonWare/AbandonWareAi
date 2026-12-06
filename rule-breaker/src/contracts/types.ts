@@ -4,6 +4,27 @@ export type TaskSource = 'api' | 'cli' | 'devin' | 'codex' | 'antigravity' | 'do
 export type RunMode = 'dry' | 'live';
 export type Severity = 'low' | 'med' | 'high' | 'critical';
 
+export type AnalysisAxis =
+  | 'positive'
+  | 'negative'
+  | 'counterexample'
+  | 'reverse'
+  | 'causal'
+  | 'alternative'
+  | 'cross_verify'
+  | 'synthesis';
+
+export type ModelTier = 'local' | 'mid' | 'high';
+
+export interface EscalationReceipt {
+  fromTier: ModelTier;
+  toTier: ModelTier;
+  reason: string;
+  ts: string;
+  axis?: AnalysisAxis;
+  iteration?: number;
+}
+
 export interface RbTask {
   id: string;
   goal: string;
@@ -44,6 +65,14 @@ export interface BranchOutput<T = unknown> {
 
 export interface PositiveOut { candidates: Candidate[] }
 export interface NegativeOut { risks: Risk[]; blocking?: string[] }
+export interface ReverseOut {
+  invertedAssumptions: string[];
+  sequenceInversion: string[];
+  causalChain: { cause: string; effect: string; evidence?: string }[];
+  problemReframe: { original: string; reframed: string };
+  alternativePaths: string[];
+}
+
 export interface NeutralOut {
   chosen: string[];
   addressedRisks?: string[];
@@ -80,6 +109,9 @@ export interface IterationRecord {
   negative?: BranchOutput<NegativeOut>;
   verdict?: Verdict;
   failureAnalysis?: string;
+  axes?: AnalysisAxis[];
+  reverse?: ReverseOut;
+  modelTier?: ModelTier;
 }
 
 export interface GateDecision {
@@ -112,6 +144,8 @@ export interface RunRecord {
   error?: string;
   solVerified?: SolVerifyStatus;
   failureCategory?: FailureCategory;
+  modelTier?: ModelTier;
+  escalations?: EscalationReceipt[];
 }
 
 export interface MetricEvent {

@@ -1,5 +1,7 @@
 package com.example.lms.vector;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import jakarta.annotation.PreDestroy;
@@ -33,6 +35,7 @@ public final class InMemoryVectorSnapshots implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(InMemoryVectorSnapshots.class);
     private static final int MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024;
     private static final String FORMAT = "awx-vector-memory-v1";
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final String directory;
     private final EmbeddingFingerprint fingerprint;
     private final Map<String, OpenSnapshot> stores = new HashMap<>();
@@ -103,11 +106,42 @@ public final class InMemoryVectorSnapshots implements AutoCloseable {
             if (payload.length > MAX_SNAPSHOT_BYTES) {
                 return fallback;
             }
-            var restored = InMemoryEmbeddingStore.fromJson(new String(payload, StandardCharsets.UTF_8));
+            var restored = InMemoryEmbeddingStore.fromJson(snapshotStoreJson(payload));
             return restored == null ? fallback : restored;
         } catch (IOException | RuntimeException corrupt) {
             log.warn("[vector-snapshot] state=restore_failed errorType={}", corrupt.getClass().getSimpleName());
             return fallback;
+        }
+    }
+
+    private static String snapshotStoreJson(byte[] payload) throws IOException {
+        var store = JSON.readTree(payload);
+        for (var entry : store.path("entries")) {
+            if (entry.path("embedding") instanceof ObjectNode embedding) {
+                // FingerprintAwareEmbeddingStore already stamps the producer on the segment.
+                // The vendor decoder reconstructs the base Embedding, which only has a vector.
+                embedding.remove("producer");
+            }
+        }
+        return JSON.writeValueAsString(store);
+    }
+
+    /** Commits already-written IDs in this owned writer before its caller records durable readiness. */
+    public synchronized boolean checkpoint(String scope, java.util.Set<String> confirmedIds) {
+        OpenSnapshot snapshot = stores.get(scope);
+        if (snapshot == null || confirmedIds == null || confirmedIds.isEmpty()) return false;
+        try {
+            byte[] payload = serialize(snapshot);
+            var entries = JSON.readTree(payload).path("entries");
+            var missing = new java.util.HashSet<>(confirmedIds);
+            for (var entry : entries) missing.remove(entry.path("id").asText());
+            if (!missing.isEmpty()) return false;
+            save(snapshot, payload);
+            return true;
+        } catch (IOException | RuntimeException unavailable) {
+            log.warn("[vector-snapshot] scope={} state=checkpoint_failed errorType={}",
+                    scope, unavailable.getClass().getSimpleName());
+            return false;
         }
     }
 
@@ -116,7 +150,7 @@ public final class InMemoryVectorSnapshots implements AutoCloseable {
     public synchronized void close() {
         stores.forEach((scope, snapshot) -> {
             try (FileChannel owner = snapshot.owner()) {
-                save(snapshot);
+                save(snapshot, serialize(snapshot));
             } catch (IOException | RuntimeException unavailable) {
                 log.warn("[vector-snapshot] scope={} state=save_failed errorType={}",
                         scope, unavailable.getClass().getSimpleName());
@@ -125,11 +159,15 @@ public final class InMemoryVectorSnapshots implements AutoCloseable {
         stores.clear();
     }
 
-    private static void save(OpenSnapshot snapshot) throws IOException {
+    private static byte[] serialize(OpenSnapshot snapshot) throws IOException {
         byte[] payload = snapshot.store().serializeToJson().getBytes(StandardCharsets.UTF_8);
         if (payload.length > MAX_SNAPSHOT_BYTES - 128) {
             throw new IOException("snapshot_size_limit");
         }
+        return payload;
+    }
+
+    private static void save(OpenSnapshot snapshot, byte[] payload) throws IOException {
         Path temporary = Files.createTempFile(snapshot.file().getParent(), "vector-snapshot-", ".tmp");
         try {
             try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE);

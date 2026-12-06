@@ -257,7 +257,7 @@ public class RuleBreakEvaluator {
         TraceStore.put("rulebreak.decision.policy", policy.name());
       }
       if (requestId != null) {
-        TraceStore.put("rulebreak.decision.requestId", requestId);
+        TraceStore.put("rulebreak.decision.requestIdHash12", SafeRedactor.hash12(requestId));
       }
       if (sessionId != null) {
         TraceStore.put("rulebreak.decision.sessionIdHash12", SafeRedactor.hash12(sessionId));

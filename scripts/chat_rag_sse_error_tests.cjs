@@ -11,7 +11,8 @@ const start = source.indexOf('const observed={answer,evidence:sourceTitles.join'
 const end = source.indexOf('\n        const verdict=judge', start);
 assert(start >= 0 && end > start, 'scenario observation seam missing');
 const observe = compileFunction(`return async ({answer,sourceTitles,webSourceLinked,trace,modelStatus,firstBodyMs,
-  observedModel,scenarioEntry,observedProvider,options,normId,page,captures,startCapture}) => {
+  observedModel,scenarioEntry,observedProvider,options,normId,page,captures,startCapture,
+  releaseAllowed=true,releaseReason=null,meta={},traceProof=null}) => {
   ${source.slice(start, end)}
   return observed;
 }`)();

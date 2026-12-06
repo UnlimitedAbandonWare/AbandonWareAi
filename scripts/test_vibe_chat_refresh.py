@@ -87,6 +87,53 @@ class RuntimeRefreshTest(unittest.TestCase):
             self.assertEqual(manager.boot_content(jars[0]), manager.boot_content(jars[1]))
             self.assertNotEqual(manager.boot_content(jars[0]), manager.boot_content(jars[2]))
 
+    def test_dev_retains_healthy_process_only_for_exact_verified_archive(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            previous = base / 'old'
+            previous.mkdir()
+            old_archive = previous / 'app.jar'
+            new_archive = base / 'new.jar'
+            for index, jar in enumerate((old_archive, new_archive)):
+                with ZipFile(jar, 'w') as archive:
+                    archive.writestr('BOOT-INF/classes/git.properties',
+                                     f'awx.build.id=run-{index}\ngit.commit.id=a\n')
+                    archive.writestr('BOOT-INF/classes/static/chat.js', 'same')
+            old_hash = manager.digest(old_archive)
+            new_hash = manager.digest(new_archive)
+            self.assertNotEqual(old_hash, new_hash)
+            self.assertEqual(manager.boot_content(old_archive), manager.boot_content(new_archive))
+
+            old = {'pid': 1, 'release': str(previous), 'ready': True}
+            new = {'pid': 2, 'checks': {'aggregateHealth': {'http': 200, 'status': 'UP'}}}
+            destination = base / 'new'
+            for source, expected in ((old_archive, old_hash), (new_archive, new_hash)):
+                with self.subTest(source=source.name), patch.object(manager, 'BASE', base), \
+                        patch.object(manager, 'checked_boot_jar', return_value=source), \
+                        patch.object(manager, 'verify_release', return_value={
+                            'kind': manager.BOOT_KIND, 'jarSha256': old_hash}), \
+                        patch.object(manager, 'process'), patch.object(manager, 'same', return_value=True), \
+                        patch.object(manager, 'stage_boot_jar', return_value=destination) as stage, \
+                        patch.object(manager, 'candidate') as candidate, patch.object(manager, 'stop') as stop, \
+                        patch.object(manager, 'start', return_value=new.copy()) as start, \
+                        patch.object(manager, 'ready', return_value=new):
+                    manager.save(base / 'dev.json', old)
+                    result = manager.refresh_dev(str(source), expected, manager.now())
+
+                    if expected == old_hash:
+                        self.assertEqual(result['pid'], old['pid'])
+                        stage.assert_not_called()
+                        candidate.assert_not_called()
+                        start.assert_not_called()
+                        stop.assert_not_called()
+                    else:
+                        self.assertEqual(result['pid'], new['pid'])
+                        stage.assert_called_once_with(source, expected)
+                        candidate.assert_called_once_with(destination, local_refresh=True)
+                        start.assert_called_once_with('dev', destination)
+                        stop.assert_called_once_with(old)
+                        self.assertEqual(manager.read(base / 'dev.json')['pid'], new['pid'])
+
     def test_candidate_failure_keeps_old_dev_process(self):
         with TemporaryDirectory() as temp, patch.object(manager, 'BASE', Path(temp)), \
                 patch.object(manager, 'checked_boot_jar', return_value=Path(temp) / 'new.jar'), \

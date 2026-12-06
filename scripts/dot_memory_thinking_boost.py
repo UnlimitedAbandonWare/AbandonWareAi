@@ -70,8 +70,8 @@ SYNONYMS = {
     "restart": ["재시작", "재기동", "18180"], "18180": ["restart", "재시작"],
     "g2": ["576x288", "even", "even realities"],
     "576x288": ["g2", "even"], "even": ["g2", "576x288"],
-    "devin": ["swe-2-1-max", "swe-2-max", "dispatch", "데빈"], "데빈": ["devin", "swe-2-1-max", "swe-2-max", "dispatch"],
-    "swe-2-1-max": ["devin", "데빈", "swe-2-max"], "swe-2-max": ["devin", "데빈", "swe-2-1-max"], "dispatch": ["devin", "데빈"],
+    "devin": ["swe-2-1-max", "dispatch", "데빈"], "데빈": ["devin", "swe-2-1-max", "dispatch"],
+    "swe-2-1-max": ["devin", "데빈"], "dispatch": ["devin", "데빈"],
     # vibe/codex 작업 한<->영 확장
     "코덱스": ["codex"], "codex": ["코덱스"],
     "바이브": ["vibe"], "vibe": ["바이브"],
@@ -345,7 +345,7 @@ def _report_records(base, root, terms, now):
     return hits
 
 
-def recall(query, limit=5, root=ROOT, now=None):
+def recall(query, limit=5, root=ROOT, now=None, *, for_prompt=False):
     """8-Tier 통합 회상: [{tier,kind,ref,when,line,score}] 내림차순."""
     terms = expand_terms(query)
     if not terms:
@@ -362,6 +362,9 @@ def recall(query, limit=5, root=ROOT, now=None):
     hits += _ctx_records(base, terms, now)
     hits += _shared_records(base, terms, now)
     hits += _codex_session_records(base, terms, now)
+    if for_prompt:
+        inactive = re.compile(r"(?i)(?<![\w-])swe[ -]2[ -](?:flash(?:[ -]max)?|max)(?![\w-])")
+        hits = [hit for hit in hits if not inactive.search(hit["line"])]
     hits.sort(key=lambda h: (-h["score"], h["when"]))
     return hits[: max(1, int(limit))]
 
@@ -384,7 +387,7 @@ def think(task, root=ROOT, now=None):
     task = str(task or "").strip()
     if not task:
         return None
-    mem = recall(task, limit=3, root=root, now=now)
+    mem = recall(task, limit=3, root=root, now=now, for_prompt=True)
     return {
         "task": task,
         "t0_intent": ("이번 턴 종료 후 참이어야 할 상태: '%s' — 사용자 문장을 "

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""agy_fanout.py - Antigravity work request -> 2 Devin (swe-2-max) + 1 Codex SOL 6.1 ultra, REALLY started.
+"""agy_fanout.py - manual work handoff to managed Devin and Codex.
 
 Why this exists (2026-11-13, Grok Bot, user pt1u):
   `agy_devin.py launch` called from Antigravity's run_command produced run dirs with only PROMPT/meta
@@ -153,7 +153,7 @@ def devin_brief(jid, lane, request, files):
          "owner: agy",
          "출처: Antigravity 작업 요청 fan-out | job %s | lane %s/3 | %s" % (jid, lane, kst()),
          "- Project Root: %s" % REPO, "Set-Location %s" % REPO,
-         "외부 API: 0회 (실호출 0)", "EFFORT: max (swe-2-max)",
+         "외부 API: 0회 (실호출 0)", "EFFORT: max (managed Devin policy)",
          "ledger: %s\\" % out.replace("/", "\\"), "",
          "## 0. 한 줄 목표",
          ("[분석/보고 레인] " if lane == "A" else "[구현 레인] ") + first, "",
@@ -570,7 +570,7 @@ def cmd_launch(a):
 
 def devin_submit_argv(brief, dry_run=False):
     return [sys.executable, "-B", str(DEVIN_SUB_CLI), "submit-brief", str(brief),
-            "--model", "swe-2-max", "--wait-start", "120"] + (["--dry-run"] if dry_run else [])
+            "--model", "auto", "--wait-start", "120"] + (["--dry-run"] if dry_run else [])
 
 
 def run_lanes(a, request, files, only, h, jid, job, epoch):

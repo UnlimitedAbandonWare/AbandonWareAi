@@ -219,4 +219,22 @@ class RuleBreakEvaluatorTest {
         assertNull(ctx.getTokenHash(), "auto activation must not mint a token hash");
         assertFalse(ctx.toString().contains("synthetic-session-do-not-log"));
     }
+
+    @Test
+    void hashesRequestIdInDecisionTraceWhilePreservingInProcessCorrelation() {
+        RuleBreakEvaluator evaluator = new RuleBreakEvaluator();
+        ReflectionTestUtils.setField(evaluator, "defaultTtl", 60);
+
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-RuleBreak-Sensitive", "1");
+        request.addHeader("X-Request-Id", "req-private-sentinel-98765");
+
+        RuleBreakContext ctx = evaluator.evaluateAutoActivation(request);
+        assertTrue(ctx.isActive());
+        assertEquals("req-private-sentinel-98765", ctx.getRequestId());
+        assertNull(TraceStore.get("rulebreak.decision.requestId"));
+        assertEquals(com.example.lms.trace.SafeRedactor.hash12("req-private-sentinel-98765"),
+                TraceStore.get("rulebreak.decision.requestIdHash12"));
+        assertFalse(String.valueOf(TraceStore.getByPrefix("rulebreak.")).contains("req-private-sentinel-98765"));
+    }
 }

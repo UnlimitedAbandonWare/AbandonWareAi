@@ -218,3 +218,13 @@ test('Codex timeout rejects a late success and discards its output file', async 
   assert.strictEqual(result.content, '');
   assert.strictEqual(fs.existsSync(file), false);
 });
+
+test('prompt echo mentioning 429 rate limit error on a clean exit-0 run preserves the valid JSON answer', async () => {
+  const echoedStderr = 'user prompt:\n- 중단조건: HTTP 429 rate limit error 발생 시 즉시 중단\ntokens used: 1820\n';
+  const validJson = '{"answer":"서울 리전 기준 2문장 요약입니다.","review":"정상"}';
+  const { deps, calls } = makeDeps({ execSeq: [{ code: 0, stderr: echoedStderr, outContent: validJson }] });
+  const r = await run(new CodexOAuthProvider(makeCfg(), deps));
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.content, validJson);
+  assert.strictEqual(calls.exec, 1);
+});

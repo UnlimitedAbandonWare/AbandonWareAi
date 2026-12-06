@@ -11,11 +11,12 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
+import stat
 import sys
 import uuid
 
 import awx_paths
+from git_branch_context import run_git
 from log_redact import redact_text
 
 JOURNAL_LIMIT = 4 * 1024 * 1024
@@ -25,6 +26,13 @@ JSON_LIMIT = 64 * 1024
 MD_LIMIT = 12 * 1024
 TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
+CHECKOUT_PATH_RE = re.compile(
+    r"(?:scripts|main/java|src/test|docs)/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*"
+    r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|java|js|mjs|cjs|ts|md)\Z")
+GIT_HEAD_RE = re.compile(r"[0-9a-f]{40,64}\Z")
+HANDOFF_SCHEMAS = ("awx.task-handoff-input.v1", "awx.task-handoff-input.v2")
+CHECKOUT_LIMIT = 16
+CHECKOUT_FILE_LIMIT = 2 * 1024 * 1024
 
 
 class ContextError(Exception):
@@ -56,7 +64,7 @@ def safe_path(base, name):
     parts = value.split("/")
     if not value or value.startswith("/") or ":" in value or any(p in ("", ".", "..") for p in parts):
         raise ContextError("unsafe-relative-path")
-    if any(p.casefold().startswith((".env", ".secrets")) for p in parts):
+    if any(p.casefold().startswith((".env", ".secrets")) or p.casefold() == "auth.json" for p in parts):
         raise ContextError("protected-path")
     if Path(value).suffix.lower() in (".pem", ".key", ".p12", ".pfx", ".jks", ".db"):
         raise ContextError("protected-path")
@@ -140,6 +148,8 @@ def evidence_row(root, name, receipt, code, bindings, valid=True, tier=None):
 
 
 def handoff_input_path(root, directory, name=None):
+    if name is not None and name.replace("\\", "/").rsplit("/", 1)[-1] != "handoff-input.json":
+        raise ContextError("handoff-input-filename-required")
     path = safe_path(root, name) if name is not None else safe_path(directory, "handoff-input.json")
     if path.name != "handoff-input.json":
         raise ContextError("handoff-input-filename-required")
@@ -156,6 +166,93 @@ def request_revision(value):
     if not isinstance(value, str) or not re.fullmatch(r"r(?:0|[1-9][0-9]{0,17})", value):
         raise ContextError("handoff-input-revision-contract: expected task-local rN")
     return int(value[1:])
+
+
+def checkout_paths(names):
+    if (not isinstance(names, list) or not 1 <= len(names) <= CHECKOUT_LIMIT
+            or any(not isinstance(name, str) or len(name) > 200 or not CHECKOUT_PATH_RE.fullmatch(name)
+                   or any(re.search(r"(?i)(?:secret|credential|token|password|private[_-]?key)", part)
+                          for part in name.split("/")) for name in names)
+            or len({name.casefold() for name in names}) != len(names)):
+        raise ContextError("checkout-path-scope")
+    return sorted(names)
+
+
+def git_value(root, *args):
+    code, value, _ = run_git(root, list(args), timeout=5)
+    if code:
+        raise ContextError("checkout-git-unavailable")
+    return value
+
+
+def checkout_revision(root):
+    head = git_value(root, "rev-parse", "--verify", "HEAD").strip()
+    branch = git_value(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if not GIT_HEAD_RE.fullmatch(head) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", branch):
+        raise ContextError("checkout-ref-not-portable")
+    return {"head": head, "branch": None if branch == "HEAD" else branch}
+
+
+def checkout_file_hash(root, name):
+    path = safe_path(root, name)
+    for entry in (path, *path.parents):
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ContextError("checkout-reparse-path")
+        if entry == root:
+            break
+    if not path.is_file() or path.stat().st_size > CHECKOUT_FILE_LIMIT:
+        raise ContextError("checkout-file-unavailable")
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        raw = stream.read(CHECKOUT_FILE_LIMIT + 1)
+        after = os.fstat(stream.fileno())
+    if len(raw) > CHECKOUT_FILE_LIMIT or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ContextError("checkout-file-changed")
+    return sha(raw)
+
+
+def capture_checkout(root, names):
+    root = Path(root).resolve()
+    names = checkout_paths(names)
+    if any(os.environ.get(key) for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS",
+    )):
+        raise ContextError("checkout-git-namespace-override")
+    # The Desktop injects credential and HTTP policy for Git. Local reads do not use these sections.
+    count = os.environ.get("GIT_CONFIG_COUNT", "0")
+    if not re.fullmatch(r"[0-9]{1,3}", count) or any(
+        not re.fullmatch(r"(?:credential\..+|http\..+|safe\.directory)",
+                         os.environ.get(f"GIT_CONFIG_KEY_{index}", "").casefold())
+        for index in range(int(count))
+    ):
+        raise ContextError("checkout-git-config-override")
+    if Path(git_value(root, "rev-parse", "--show-toplevel").strip()).resolve() != root:
+        raise ContextError("checkout-root-mismatch")
+    revision = checkout_revision(root)
+    staged = git_value(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", *names)
+    entries = [entry.partition("\t") for entry in staged.split("\0") if entry]
+    if (len(entries) != len(names) or sorted(name for _, _, name in entries) != names
+            or any(not re.fullmatch(r"100(?:644|755) [0-9a-f]{40,64} 0", meta) for meta, _, _ in entries)):
+        raise ContextError("checkout-target-not-tracked-regular-file")
+    try:
+        files = {name: checkout_file_hash(root, name) for name in names}
+    except OSError:
+        raise ContextError("checkout-file-unavailable") from None
+    if revision != checkout_revision(root):
+        raise ContextError("checkout-ref-changed", 10)
+    return dict(revision, files=files)
+
+
+def require_current_checkout(root, expected, targets):
+    if (not isinstance(expected, dict) or set(expected) != {"head", "branch", "files"}
+            or not isinstance(expected["files"], dict) or checkout_paths(targets) != sorted(expected["files"])
+            or any(not isinstance(value, str) or not SHA_RE.fullmatch(value)
+                   for value in expected["files"].values())):
+        raise ContextError("checkout-target-binding-invalid")
+    if capture_checkout(root, targets) != expected:
+        raise ContextError("checkout-STALE: refresh selected scope in Desktop", 10)
 
 
 def handoff_metadata(root, directory, task, name, sources):
@@ -188,7 +285,7 @@ def handoff_metadata(root, directory, task, name, sources):
                     or set(previous_binding) != {"revision", "revisionSequence", "sourceRefSha256", "requestSha256", "scope"}
                     or type(previous_binding["revisionSequence"]) is not int
                     or request_revision(previous_binding["revision"]) != previous_binding["revisionSequence"]
-                    or previous_binding["scope"] != "TASK_DECLARATION"
+                    or previous_binding["scope"] not in ("TASK_DECLARATION", "CHECKOUT_DECLARATION")
                     or any(value is not None and (not isinstance(value, str) or not SHA_RE.fullmatch(value))
                            for value in (previous_binding["sourceRefSha256"], previous_binding["requestSha256"]))):
                 raise ContextError("handoff-history-binding-invalid")
@@ -243,8 +340,10 @@ def handoff_metadata(root, directory, task, name, sources):
             raise ContextError("handoff-input-list-bounds")
         return [text(item) for item in items]
 
-    fields(value, ("schemaVersion", "taskId", "request", "denials"))
-    if value["schemaVersion"] != "awx.task-handoff-input.v1" or value["taskId"] != task:
+    schema = value.get("schemaVersion") if isinstance(value, dict) else None
+    bound = schema == HANDOFF_SCHEMAS[1]
+    fields(value, ("schemaVersion", "taskId", "request", "denials") + (("checkout",) if bound else ()))
+    if schema not in HANDOFF_SCHEMAS or value["taskId"] != task:
         raise ContextError("handoff-input-task-or-schema-mismatch")
     request = value["request"]
     scalar_fields = ("sourceRef", "revision", "summary", "role")
@@ -252,10 +351,17 @@ def handoff_metadata(root, directory, task, name, sources):
     fields(request, scalar_fields + list_fields)
     result["request"] = {key: text(request[key]) for key in scalar_fields}
     result["request"].update({key: texts(request[key]) for key in list_fields})
+    if bound:
+        require_current_checkout(root, value["checkout"], request["targets"])
+        result["checkout"] = value["checkout"]
+    fingerprint = [request, value["checkout"]] if bound else request
     current_binding = {"revision": request["revision"], "revisionSequence": request_revision(request["revision"]),
                        "sourceRefSha256": sha(encoded(request["sourceRef"])),
-                       "requestSha256": sha(encoded(request)), "scope": "TASK_DECLARATION"}
+                       "requestSha256": sha(encoded(fingerprint)),
+                       "scope": "CHECKOUT_DECLARATION" if bound else "TASK_DECLARATION"}
     if previous_binding is not None:
+        if not bound and previous_binding["scope"] == "CHECKOUT_DECLARATION":
+            raise ContextError("handoff-input-checkout-required")
         if current_binding["revisionSequence"] < previous_binding["revisionSequence"]:
             raise ContextError("handoff-input-STALE: task revision regressed")
         if (current_binding["revisionSequence"] == previous_binding["revisionSequence"]
@@ -316,6 +422,12 @@ def handoff_freshness(root, task, document):
             result["state"] = "FRESH" if absent else "STALE"
         else:
             result["state"] = "FRESH" if not absent and len(raw) <= JSON_LIMIT and sha(raw) == expected else "STALE"
+        if "checkout" in facts:
+            result["scope"] = "RECORDED_INPUT_AND_CHECKOUT"
+            try:
+                require_current_checkout(root, facts["checkout"], facts["request"]["targets"])
+            except (ContextError, KeyError, TypeError):
+                result["state"] = "STALE"
     except (OSError, ContextError, ValueError, TypeError):
         pass
     return result
@@ -541,6 +653,25 @@ def validate_revision(directory, manifest):
             raise ContextError("CORRUPT", 20)
 
 
+def previous_relay_revision(root, task, result):
+    """Reuse an identical bound import while holding the existing build lock."""
+    if "checkout" not in result["handoff"]:
+        return None
+    try:
+        _, previous = load_current(root, task)
+    except ContextError as exc:
+        if exc.code == 4:
+            return None
+        raise
+
+    def comparable(document):
+        payload = {key: value for key, value in document.items() if key != "builtAtUtc"}
+        payload["handoff"] = {key: value for key, value in payload["handoff"].items() if key != "denialHistory"}
+        return payload
+
+    return previous if comparable(result) == comparable(previous) else None
+
+
 def publish(root, task, collect_result):
     directory = locations(root, task)[3]
     context = safe_path(directory, "context")
@@ -559,6 +690,13 @@ def publish(root, task, collect_result):
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(lock_owner)
         result = collect_result()
+        facts = result["handoff"]
+        if "checkout" in facts:
+            previous = previous_relay_revision(root, task, result)
+            if previous is not None:
+                if handoff_freshness(root, task, result)["state"] != "FRESH":
+                    raise ContextError("handoff-input-changed-before-publish", 10)
+                return previous
         numbers = [int(p.name[1:]) for p in context.iterdir() if re.fullmatch(r"r[0-9]{6}", p.name)]
         number = max(numbers, default=0) + 1
         if number > 999999:
@@ -579,6 +717,9 @@ def publish(root, task, collect_result):
         temporary.rename(context / revision)
         pointer = context / (".current-" + uuid.uuid4().hex + ".tmp")
         _write_file(pointer, encoded({"revision": revision, "manifestSha256": sha(manifest_bytes)}))
+        if "checkout" in facts and handoff_freshness(root, task, result)["state"] != "FRESH":
+            pointer.unlink()
+            raise ContextError("handoff-input-changed-before-publish", 10)
         os.replace(pointer, context / "current.json")
         return result
     finally:
@@ -643,6 +784,65 @@ def verify(root, task):
         return {"state": "CORRUPT", "exitCode": 20, "changed": []}
 
 
+def refresh_pass(row, applicability):
+    if row["state"] not in ("VERIFIED_PASS", "STALE_PASS"):
+        return row
+    if False in applicability:
+        return dict(row, state="STALE_PASS", currentApplicable=False)
+    if applicability and all(value is True for value in applicability):
+        return dict(row, state="VERIFIED_PASS", currentApplicable=True)
+    return dict(row, state="UNKNOWN", currentApplicable=None)
+
+
+def current_view(root, task, document):
+    checks = {entry["id"]: binding(Path(root).resolve(), entry["path"], entry["sha256"], entry["absent"])
+              for entry in document["bindings"]}
+    rows = [refresh_pass(row, [checks.get(key, {}).get("currentApplicable") for key in row.get("bindingIds", [])])
+            for row in document["verification"]]
+    stale = sorted({item["path"] for item in checks.values() if item["currentApplicable"] is False})
+    state = "STALE_PASS" if any(row["state"] == "STALE_PASS" for row in rows) else "EVIDENCE_ONLY"
+    # Stored revisions remain immutable snapshots. Only the live view gets current labels.
+    current_checks = stale or ["Run the task's focused verification; reported text alone is not proof."]
+    refreshed = [dict(entry, currentApplicable=checks[entry["id"]]["currentApplicable"]) for entry in document["bindings"]]
+    return dict(document, verification=rows, bindings=refreshed, state=state, nextCheck=current_checks,
+                handoffFreshness=handoff_freshness(root, task, document))
+
+
+def relay_card(root, task, targets):
+    locations(root, task)
+    checkout = capture_checkout(root, targets)
+    card = {"schemaVersion": "awx.task-context-relay.v1", "taskId": task,
+            "checkout": checkout, "authority": "ADVISORY_ONLY", "delivery": "LOCAL_ARTIFACT",
+            "request": None, "verification": None}
+    try:
+        revision, document = load_current(root, task)
+    except ContextError as exc:
+        if exc.code != 4:
+            raise
+        require_current_checkout(root, checkout, targets)
+        return card
+    facts = document["handoff"]
+    request = facts.get("requestBinding")
+    accepted_checkout = facts.get("checkout")
+    if (facts.get("status") == "RECORDED" and request and isinstance(accepted_checkout, dict)
+            and set(accepted_checkout["files"]) == set(checkout["files"])):
+        card["request"] = {key: request[key] for key in ("revision", "requestSha256")}
+        card["request"]["freshness"] = ("FRESH" if accepted_checkout == checkout
+                                         and handoff_freshness(root, task, document)["state"] == "FRESH" else "STALE")
+    counts = dict.fromkeys(("VERIFIED_PASS", "STALE_PASS", "FAILED", "NOT_RUN", "UNKNOWN"), 0)
+    # Only receipt rows whose complete declared input scope is in this card are exportable.
+    bindings = {entry["id"]: entry for entry in document["bindings"]}
+    for row in document["verification"]:
+        ids = row.get("bindingIds", [])
+        if ids and all(bindings.get(key, {}).get("path") in checkout["files"] for key in ids):
+            applicable = [checkout["files"][bindings[key]["path"]] == bindings[key]["sha256"] for key in ids]
+            counts[refresh_pass(row, applicable)["state"]] += 1
+    card["verification"] = {"revision": revision.name, "contextSha256": sha(encoded(document)),
+                            "scopedCounts": counts, "incomplete": document["truncated"]}
+    require_current_checkout(root, checkout, targets)
+    return card
+
+
 def list_contexts(root, since_hours=None, limit=20):
     if limit <= 0:
         return []
@@ -680,7 +880,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=os.environ.get("AWX_ROOT", str(Path(__file__).resolve().parents[1])))
     commands = parser.add_subparsers(dest="command", required=True)
-    for action in ("build", "show", "verify", "list"):
+    for action in ("build", "show", "verify", "list", "relay"):
         sub = commands.add_parser(action)
         sub.add_argument("--root", default=argparse.SUPPRESS)
         sub.add_argument("--json", action="store_true")
@@ -694,6 +894,9 @@ def main(argv=None):
         if action == "list":
             sub.add_argument("--since-hours", type=float)
             sub.add_argument("--limit", type=int, default=20)
+        if action == "relay":
+            sub.add_argument("--path", action="append", required=True,
+                             help="Explicit tracked repository-relative file (repeat for each target)")
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
@@ -702,9 +905,11 @@ def main(argv=None):
                            handoff_input=args.handoff_input)
             print(encoded(result).decode("utf-8").rstrip() if args.json else markdown(result), end="\n" if args.json else "")
         elif args.command == "show":
-            directory, document = load_current(args.root, args.task)
-            display = dict(document, handoffFreshness=handoff_freshness(args.root, args.task, document))
+            _, document = load_current(args.root, args.task)
+            display = current_view(args.root, args.task, document)
             sys.stdout.write(encoded(display).decode("utf-8") if args.json else markdown(display))
+        elif args.command == "relay":
+            sys.stdout.write(encoded(relay_card(args.root, args.task, args.path)).decode("utf-8"))
         elif args.command == "verify":
             result = verify(args.root, args.task)
             print(json.dumps(result, ensure_ascii=True) if args.json else result["state"])

@@ -49,6 +49,8 @@ EVIDENCE_TIERS = ("확인됨", "보고됨", "공식", "추론", "evidence_needed
 STATUSES = ("new", "routed", "in-progress", "done", "hold", "dropped")
 STORE_PARTS = ("inbox", "outbox", "archive")
 GIT_MEMORY_RESTORE_REQUIRED = "git-memory-requires-pinned-restore"
+NATIVE_ROLES = ("coordinate", "direct", "measure", "main-orchestrator", "sub-dealer")
+NATIVE_MODES = ("standalone", "orchestrator", "surgical-subdealer")
 
 # Fields inherited verbatim from awx.parallel-handoff.v1 (fixtures/
 # parallel_lanes/handoff-packet-example.json). Kept so a signal can be
@@ -100,6 +102,8 @@ def signal_id(payload):
     }
     if payload.get("continuation") is True:
         identity.update(continuation=True, fromTask=payload.get("fromTask"), notes=payload.get("notes"))
+        if "nativeProfile" in payload:
+            identity["nativeProfile"] = payload["nativeProfile"]
     canon = json.dumps(identity, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:12]
 
@@ -116,6 +120,18 @@ def git_memory_only(sig):
             and summary.startswith(("event=source_verified; commit=", "event=ack; commit=")))
 
 
+def valid_native_profile(sig):
+    profile = sig.get("nativeProfile")
+    return (sig.get("continuation") is True and sig.get("from") in ("codex", "agy")
+            and sig.get("kind") in ("codex-brief", "patch-report", "verify-finding", "amplified")
+            and isinstance(sig.get("files"), list) and bool(sig["files"])
+            and "methodPolicy" not in sig
+            and isinstance(profile, dict) and set(profile) == {"role", "mode", "requestedModel"}
+            and profile["role"] in NATIVE_ROLES and profile["mode"] in NATIVE_MODES
+            and isinstance(profile["requestedModel"], str)
+            and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,95}", profile["requestedModel"]) is not None)
+
+
 def validate_signal(sig):
     if not isinstance(sig, dict):
         return ["signal-not-object"]
@@ -126,6 +142,8 @@ def validate_signal(sig):
         for field in ("fromTask", "notes"):
             if not isinstance(sig.get(field), str) or not sig[field].strip():
                 errs.append("continuation-field-required:" + field)
+    if "nativeProfile" in sig and not valid_native_profile(sig):
+        errs.append("invalid-native-profile")
     if sig.get("schemaVersion") != SCHEMA:
         errs.append("schemaVersion!=" + SCHEMA)
     if sig.get("from") not in AGENTS:
@@ -197,6 +215,9 @@ def blank_signal(args):
     }
     if getattr(args, "continuation", False):
         sig["continuation"] = True
+    if getattr(args, "native_role", None):
+        sig["nativeProfile"] = {"role": args.native_role, "mode": args.native_mode,
+                                "requestedModel": args.native_model}
     sig["id"] = signal_id(sig)
     return sig
 
@@ -564,6 +585,9 @@ def main():
                         help="new: read summary/notes from a text or PASTE file")
     parser.add_argument("--continuation", action="store_true",
                         help="new: bind a development handoff ID to its task and resume notes")
+    parser.add_argument("--native-role", choices=NATIVE_ROLES, help="native Antigravity responsibility")
+    parser.add_argument("--native-mode", choices=NATIVE_MODES, help="requested official client mode")
+    parser.add_argument("--native-model", help="requested model, or planner in Orchestrator mode")
     parser.add_argument("--from", dest="sender", default="user", choices=AGENTS)
     parser.add_argument("--from-task", dest="from_task", default=None)
     parser.add_argument("--from-chat", dest="from_chat", default=None)
@@ -588,6 +612,10 @@ def main():
     args = parser.parse_args()
     if args.continuation and args.action != "new":
         parser.error("--continuation requires new")
+    native_fields = (args.native_role, args.native_mode, args.native_model)
+    if any(field is not None for field in native_fields) and not (
+            all(native_fields) and args.continuation and args.to == "agy"):
+        parser.error("native role, mode and model require a continuation to agy")
 
     if args.text_file:
         body = Path(args.text_file).read_text(encoding="utf-8-sig")

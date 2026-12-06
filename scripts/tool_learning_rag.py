@@ -291,7 +291,7 @@ def spec_body(sess: dict, folder_rel: str, sid: str) -> str:
         if sess["digest"]:
             inputs.append(f"- digest (5-line summary): {sess['digest']}")
         inputs.append(f"- dispatcher verdict: {sess['verdict']}; brief name: {sess['brief_name']}")
-        agent_note = "Devin CLI worker (swe-2-1-max Free promo / switchable legacy swe-2-max, headless)."
+        agent_note = "Managed Devin CLI worker. Require the approved Free promotion and verified account tier."
     else:
         inputs = [f"- codex rollout (READ-ONLY, {sess['src_mb']} MB - never read in full): {sess['source']}",
                   f"- digest (read this first): {sess['digest']}",

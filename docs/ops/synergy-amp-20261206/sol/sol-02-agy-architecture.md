@@ -1,0 +1,32 @@
+# SOL 2 — Antigravity Desktop 세션·도구·자동 실행 구조 심층 분석
+
+- **slot**: `sol-02-agy-architecture` (`sol-architect`)
+- **ok**: `True` | **requestedModel**: `gpt-6.2-sol` | **observedModel**: `gpt-6.2-sol`
+- **threadId**: `01a246d0-bcc0-7253-acf1-6dec22796712` | **elapsedSec**: `385.67`
+- **sessionDir**: `C:\AbandonWare\demo-1\demo-1\src\data\agent-handoff\agy-codex\20261206-002654-sol-02-agy-architecture-mgmouktn`
+
+---
+
+# SOL 2 · Antigravity Desktop 읽기 전용 설계 검토
+
+**등록 누락은 공식 Desktop 훅에서 보완하고, MCP는 프로젝트 플러그인 한 곳에서 제공하며, 완료 식별자와 작업 안내는 각각 중복을 억제하는 구조를 권장합니다.** 지정 커밋 `8d3e5bb3464c`와 현재 HEAD `34c9f5ee38e1`의 요청 대상 파일은 동일했습니다. 작업 트리에는 마커 등록과 CLI 중복 방지 등의 추가 변경이 있어 해당 부분은 현재 작업 트리의 줄 번호로 인용했습니다. 파일 변경과 Desktop 실동작 검증은 수행하지 않았습니다.
+
+## 공식 커스터마이징과 계정 경계
+
+- **Rules**는 `AGENTS.md`와 `.agents/rules/`에서 작업 범위와 제약을 전달합니다. **Skills**는 이름·설명을 먼저 노출하고 필요할 때 `SKILL.md`를 읽거나 사용자가 `/스킬명`으로 호출합니다. **Plugins**는 활성 상태에서 Rules·Skills·Hooks·MCP를 함께 제공합니다. Desktop은 프로젝트 및 사용자 설정에서 이 구성 요소를 발견합니다. [공식 Rules](https://antigravity.google/docs/rules/) · [공식 Skills](https://antigravity.google/docs/skills/) · [공식 검색 경로](https://antigravity.google/docs/customization-discovery/) · [저장소 plugin.json:2](/C:/AbandonWare/demo-1/demo-1/src/.agents/plugins/demo1-agy-fleet-orchestrator/plugin.json:2)
+- **Hooks**는 공식 클라이언트가 수명주기 이벤트마다 호출하는 JSON 입출력 지점입니다. `SessionStart`는 세션 시작에, `PreInvocation`은 모델 호출 전에, `Stop`은 실행 루프 종료에 동작합니다. **MCP**는 등록된 도구를 제공하며 기본값은 스키마 지연 로딩입니다. 번들 MCP는 플러그인 이름으로 네임스페이스가 붙습니다. [공식 Hooks](https://antigravity.google/docs/hooks/#supported-events) · [공식 MCP](https://antigravity.google/docs/mcp/#tool-loading-lazy-vs-eager) · [공식 플러그인 명세](https://antigravity.google/docs/build-plugins/#manifest-file-pluginjson)
+- **계정 보호**는 사용자가 공식 클라이언트에서 직접 연 세션을 전제로 합니다. 외부 프로세스의 Antigravity 하위 실행, OAuth 재사용, 프록시·계정 전환, 열린 창에 자동 입력·제출은 금지됩니다. Antigravity 검토 문서는 `orchestra_paste.py --id <signal-id> --agent agy`로 준비하고 사용자가 직접 엽니다. 외부 실행은 기존 Devin·Codex/SOL 큐를 사용합니다. MCP의 `execution_owner="agy"`는 작업 소유권 값이며, 새 Antigravity 세션을 열 권한을 부여하지 않습니다. [AGENTS.md:120](/C:/AbandonWare/demo-1/demo-1/src/AGENTS.md:120) · [플러그인 계정 규칙:9](/C:/AbandonWare/demo-1/demo-1/src/.agents/plugins/demo1-agy-fleet-orchestrator/rules/AGENTS.md:9) · [agy_fleet_mcp.py:340](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_mcp.py:340)
+
+## 네 가지 최소 수정안
+
+1. **마커 등록과 전사 탐색.** 메타데이터 재집계에서 마커 17개, 최근 등록 전사 13개, 전체 최근 전사 102개를 재확인했습니다. `0.1275`는 `13/102`이며, 89개는 미등록 demo-1 전사의 **상한**입니다. 기존 `Stop` 등록기는 KST 11–18시와 단일 워크스페이스로 제한됩니다. 작업 트리의 새 등록기는 `SessionStart` 시점에 전사가 아직 없으면 건너뛰고, `PreInvocation`에서는 프롬프트 검증 뒤에 도달합니다. **등록 함수 하나를 재사용**해 `PreInvocation`의 프롬프트 검증 앞에서 등록을 시도하고, 공식 `Stop`에 등록 전용 호출을 추가해 늦게 생성된 전사를 받습니다. 훅의 `transcriptPath`를 정규화해 demo-1 루트와 UUID에 대응하는 예상 경로에 대조하고, 일반 파일·비재분석 경로를 확인한 뒤 빈 `.mark`만 원자적으로 생성합니다. 기존 UUID·`.json`·`.mark`는 UUID 하나로 집계하고 `.turn`은 별도 집계합니다. 수락 조건은 **시작 시 전사가 없어도 `Stop` 후 마커 하나**, 다른 프로젝트나 링크 경로에서는 **0개**입니다. [워크스페이스 hooks.json:14](/C:/AbandonWare/demo-1/demo-1/src/.agents/hooks.json:14) · [기존 등록기:31](D:/auto/auto-reinforce/register_agy_night_session.py:31) · [agy_fleet_hook.py:91](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_hook.py:91) · [agy_fleet_hook.py:273](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_hook.py:273) · [agy_desktop_session_patterns.py:83](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_desktop_session_patterns.py:83) · [비율 산식:390](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_desktop_session_patterns.py:390)
+
+2. **MCP 이중 등록.** 전역과 플러그인의 `mcpServers.agy_fleet`가 **같은 실행 파일과 인자**를 사용하는 것을 확인했습니다. 프로젝트 플러그인을 정본으로 삼고, 적용 시 전역의 해당 키 하나만 비활성화합니다. 플러그인 도구의 실제 표시 이름은 네임스페이스가 붙을 수 있으므로, 기존 안내의 서버 이름은 Desktop에 표시된 등록명에 맞춥니다. 수락 조건은 **공식 Desktop에서 활성 서버 하나**, 읽기 전용 `agy_turn_cockpit` 호출 성공입니다. 이번 검토에서 확인한 범위는 설정의 중복 선언입니다. [전역 mcp_config.json:10](/C:/Users/nninn/.gemini/config/mcp_config.json:10) · [플러그인 mcp_config.json:3](/C:/AbandonWare/demo-1/demo-1/src/.agents/plugins/demo1-agy-fleet-orchestrator/mcp_config.json:3) · [agy_fleet_mcp.py:52](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_mcp.py:52) · [공식 Desktop MCP 관리](https://antigravity.google/docs/mcp/#antigravity-app)
+
+3. **`PreInvocation` 완료 식별 문구 중복.** 같은 합성 이벤트로 `announce_agy()`를 두 번 호출하자 두 번 모두 문구를 반환했습니다. `invocationNum == 0`과 `agy_key()` 검증 **직후**, 문구 생성 **직전**에 완료 식별자 전용 `O_CREAT | O_EXCL` 스탬프를 둡니다. 기존 CLI 스탬프와 이름공간을 분리하고, 대화·실행 해시·`invocationNum`·`initialNumSteps`를 짧은 중복 억제 키로 사용합니다. 기존 `agy_key()`와 `Stop` 바인딩은 그대로 사용합니다. 수락 조건은 **동시 재전달에서 문구 한 번**, 같은 문장을 다시 입력한 새 턴에서는 **다시 한 번**입니다. Desktop에서 중복 전달을 일으킨 상위 원인은 미확인입니다. [hooks.json:24](/C:/AbandonWare/demo-1/demo-1/src/.agents/hooks.json:24) · [task_completion_gate.py:247](/C:/AbandonWare/demo-1/demo-1/src/scripts/task_completion_gate.py:247) · [agy_fleet_hook.py:156](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_hook.py:156)
+
+4. **`managed_pre()`의 500B 미만 안내.** 자격증명 처리, 공급자 거절, 옵트아웃, 권한·범위 이탈 검사를 먼저 적용합니다. 이후 첫 호출에서 명확한 의도에 한해 **스킬 또는 읽기 도구 하나**를 제안합니다. 좁은 문서·설계는 `/agy-light-work`, 알려진 파일 구간은 `agy_batch_slice`, 기존 작업 장애는 `agy_fleet_pulse`의 확인된 상태와 커서를 재사용합니다. 미사용 도구는 실제 활성 목록에 있고 요청에 맞을 때만 제안합니다. 소스 근거는 HEAD·파일 해시가 일치할 때 재사용합니다. 안내는 허용된 코드와 도구명만 담아 공식 `systemMessage`로 만들고, 직렬화한 **전체 UTF-8 JSON이 500B 미만**일 때만 반환합니다. 같은 안내는 상태가 바뀔 때까지 반복하지 않습니다. 별도로 합성 `Stop`에서 **429가 관리형 supervisor 시작 분기에 진입**하는 것을 확인했습니다. `AGY_NO_HANDOFF`에 429를 추가해 해당 이벤트를 접수 근거로만 남기는 것이 계정 보호 계약에 맞습니다. 수락 조건은 **안내 한 건, 499B 이하, 원문·자동 실행 0건**, 그리고 **401/403/429에서 supervisor 시작 0건**입니다. [agy_fleet_hook.py:270](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_hook.py:270) · [agy_fleet_mcp.py:261](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_mcp.py:261) · [agy_fleet_mcp.py:490](/C:/AbandonWare/demo-1/demo-1/src/scripts/agy_fleet_mcp.py:490) · [task_completion_gate.py:41](/C:/AbandonWare/demo-1/demo-1/src/scripts/task_completion_gate.py:41) · [Stop 분기:711](/C:/AbandonWare/demo-1/demo-1/src/scripts/task_completion_gate.py:711)
+
+기준선의 13개 전사에서 결과가 확정된 도구 호출은 **2,024건**, 성공률은 **98.76%**였습니다. `call_mcp_tool` 선언은 **116건**, 멀티도구 턴 비율은 **51.23%**, 관측된 프롬프트 캐시 비율은 **96.38%**였습니다. 적용 후에는 같은 기간·표본 제한으로 재측정하고, 신규 적격 세션의 등록률과 같은 결과를 얻는 데 필요한 도구 호출 수를 비교하면 됩니다. [기준선 JSON:1](/C:/AbandonWare/demo-1/demo-1/src/var/session-evidence/agy_patterns_baseline_20261206.json:1)
+
+`LOOP_CHECKS: 6/6` (읽기 전용 설계 검토)

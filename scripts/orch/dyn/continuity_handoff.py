@@ -66,18 +66,85 @@ def _scoped_hashes(paths: list[str], repo_root: Path) -> dict[str, str]:
     return out
 
 
+def _strict_epoch_or_none(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        return None
+    return val
+
+
+def _packet_strict_epoch(pkt: Any) -> int | None:
+    if not isinstance(pkt, dict):
+        return None
+    has_top = "instructionEpoch" in pkt and pkt.get("instructionEpoch") is not None
+    ti = pkt.get("taskIdentity")
+    if ti is not None and not isinstance(ti, dict):
+        return None
+    has_ti = isinstance(ti, dict) and "instructionEpoch" in ti and ti.get("instructionEpoch") is not None
+    if not has_top and not has_ti:
+        return 1
+    if has_top and has_ti:
+        p_top = _strict_epoch_or_none(pkt.get("instructionEpoch"))
+        p_ti = _strict_epoch_or_none(ti.get("instructionEpoch"))
+        return p_top if (p_top is not None and p_top == p_ti) else None
+    raw_ep = pkt.get("instructionEpoch") if has_top else ti.get("instructionEpoch")
+    return _strict_epoch_or_none(raw_ep)
+
+
+def _task_identity_dict(pkt: Any) -> dict[str, Any]:
+    ti = pkt.get("taskIdentity") if isinstance(pkt, dict) else None
+    return ti if isinstance(ti, dict) else {}
+
+
+def _packet_epoch_shape(pkt: dict[str, Any]) -> tuple[Any, ...]:
+    has_top = "instructionEpoch" in pkt and pkt.get("instructionEpoch") is not None
+    top_v = pkt.get("instructionEpoch") if has_top else None
+    ti = _task_identity_dict(pkt)
+    has_ti = "instructionEpoch" in ti and ti.get("instructionEpoch") is not None
+    ti_v = ti.get("instructionEpoch") if has_ti else None
+    return (has_top, type(top_v), top_v, has_ti, type(ti_v), ti_v)
+
+
+def _coerce_epoch(val: Any, default: int = 1) -> int:
+    parsed = _strict_epoch_or_none(val)
+    return parsed if parsed is not None else default
+
+
 def filter_remaining_acceptance(
     acceptance: list[str], completed_checks: list[Any] | None = None,
     *, base_commit: str = "", postimages: dict[str, str] | None = None,
+    instruction_epoch: int | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Reuse only independently verified checks bound to the current source snapshot."""
+    """Reuse only independently verified checks bound to the current source snapshot and strict int instructionEpoch."""
+    if instruction_epoch is not None:
+        req_ep = _strict_epoch_or_none(instruction_epoch)
+        if req_ep is None:
+            return [], [str(chk).strip() for chk in (acceptance or []) if str(chk).strip()]
+    else:
+        req_ep = None
     done_set: set[str] = set()
     for item in completed_checks or []:
-        if (isinstance(item, dict) and item.get("result") == "PASS" and item.get("check")
-                and item.get("independentSession") is True and item.get("evidence")
-                and base_commit and item.get("baseCommit") == base_commit
-                and item.get("postimageSha256") == postimages):
-            done_set.add(str(item["check"]).strip())
+        if not (
+            isinstance(item, dict)
+            and item.get("result") == "PASS"
+            and item.get("check")
+            and item.get("independentSession") is True
+            and item.get("evidence")
+            and base_commit
+            and item.get("baseCommit") == base_commit
+            and item.get("postimageSha256") == postimages
+        ):
+            continue
+        if req_ep is not None:
+            # Unversioned (`None`/omitted) defaults to epoch 1; any non-int (`"2"`, `True`, `0`, `-1`) is rejected
+            if "instructionEpoch" not in item or item.get("instructionEpoch") is None:
+                eff_item_ep = 1
+            else:
+                eff_item_ep = _strict_epoch_or_none(item.get("instructionEpoch"))
+                if eff_item_ep is None:
+                    continue
+            if eff_item_ep != req_ep:
+                continue
+        done_set.add(str(item["check"]).strip())
     completed: list[str] = []
     remaining: list[str] = []
     for chk in acceptance or []:
@@ -153,8 +220,12 @@ def _compress_handoff_context(
     allowed: list[str], base_commit: str, postimages: dict[str, str], changed_files: list[dict[str, str]],
     failure_reason: str, failed_approaches: list[str], done_checks: list[str], remaining_checks: list[str],
     acceptance: list[str], eff_next: str, telemetry: dict[str, Any] | None, retry_len: int,
+    instruction_epoch: int | None = None,
 ) -> tuple[str, str]:
+    valid_ep = _strict_epoch_or_none(instruction_epoch)
     evidence = [f"file: {p} (sha256:{d[:12]})" for p, d in list(postimages.items())[:4]]
+    if valid_ep is not None:
+        evidence.insert(0, f"epoch={valid_ep}")
     if done_checks:
         evidence.insert(0, "done_checks=" + "|".join(done_checks[:3]))
     if telemetry and telemetry.get("recent_tools_tail"):
@@ -165,7 +236,10 @@ def _compress_handoff_context(
         "hashes": postimages, "verifiedArtifacts": changed_files, "failedApproaches": failed_approaches,
         "remaining": remaining_checks or acceptance[:3], "nextCheck": eff_next, "acceptance": acceptance[:6],
     }, limit=reset_plan.COMPRESSED_CONTEXT_LIMIT)
-    seed = json.dumps([direction, fleet_id, job_id, old_run_id, sorted(postimages.items()), retry_len], sort_keys=True)
+    seed_items: list[Any] = [direction, fleet_id, job_id, old_run_id, base_commit, sorted(postimages.items()), retry_len]
+    if valid_ep is not None:
+        seed_items.append(valid_ep)
+    seed = json.dumps(seed_items, sort_keys=True)
     return "ho-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16], compressed
 
 
@@ -175,8 +249,9 @@ def build_handoff_packet(
     plan_worker: dict[str, Any] | None = None, packet: dict[str, Any] | None = None,
     telemetry: dict[str, Any] | None = None, repo_root: Path = _REPO_ROOT,
     completed_checks: list[Any] | None = None, next_step: str = "", lease_released: bool = False,
+    instruction_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Build redacted bidirectional handoff packet covering all 7 continuity dimensions."""
+    """Build redacted bidirectional handoff packet covering all 7 continuity dimensions + instructionEpoch."""
     pw, s, diag = dict(plan_worker or {}), dict(status_row or {}), dict(diagnosis or {})
     wid = str(worker_entry.get("worker") or pw.get("worker") or job_id)
     old_run_id = str(s.get("run_id") or worker_entry.get("run_id") or "")
@@ -184,10 +259,25 @@ def build_handoff_packet(
     access = str(pw.get("access") or worker_entry.get("access") or ("edit" if allowed else "read-only"))
     acceptance = list(pw.get("acceptance") or worker_entry.get("acceptance") or ["Verify target behavior -> exit 0"])
     goal = str(pw.get("goal") or worker_entry.get("goal") or f"Complete remaining work for {wid}.")
+    if instruction_epoch is not None:
+        eff_epoch = _strict_epoch_or_none(instruction_epoch)
+        epoch_invalid = eff_epoch is None
+    elif worker_entry.get("instructionEpoch") is not None:
+        eff_epoch = _strict_epoch_or_none(worker_entry.get("instructionEpoch"))
+        epoch_invalid = eff_epoch is None
+    elif pw.get("instructionEpoch") is not None:
+        eff_epoch = _strict_epoch_or_none(pw.get("instructionEpoch"))
+        epoch_invalid = eff_epoch is None
+    else:
+        eff_epoch = 1
+        epoch_invalid = False
     base_commit, postimages = _current_head(repo_root), _scoped_hashes(allowed, repo_root)
-    done_checks, remaining_checks = filter_remaining_acceptance(
-        acceptance, completed_checks, base_commit=base_commit, postimages=postimages,
-    )
+    if epoch_invalid:
+        done_checks, remaining_checks = [], [str(chk).strip() for chk in (acceptance or []) if str(chk).strip()]
+    else:
+        done_checks, remaining_checks = filter_remaining_acceptance(
+            acceptance, completed_checks, base_commit=base_commit, postimages=postimages, instruction_epoch=eff_epoch,
+        )
     preimages = dict(worker_entry.get("preimageSha256") or postimages)
     changed_files = _normalize_changed_files(packet, postimages)
     completed_steps = _extract_completed_steps(worker_entry, packet)
@@ -200,13 +290,15 @@ def build_handoff_packet(
     eff_next = next_step or (f"Run check: {remaining_checks[0]}" if remaining_checks else "Run final acceptance check")
     handoff_id, compressed = _compress_handoff_context(
         direction, fleet_id, job_id, wid, old_run_id, goal, allowed, base_commit, postimages,
-        changed_files, failure_reason, failed_approaches, done_checks, remaining_checks, acceptance, eff_next, telemetry, len(retry_history),
+        changed_files, failure_reason, failed_approaches, done_checks, remaining_checks, acceptance, eff_next,
+        telemetry, len(retry_history), eff_epoch,
     )
     ownership = _build_ownership_guard(direction, worker_entry, pw, allowed, lease_released, s)
     valid_verif = (packet or {}).get("verification") or worker_entry.get("sol2Verification") or {"state": s.get("state") or worker_entry.get("state") or "UNKNOWN", "accepted": bool(s.get("accepted") or worker_entry.get("accepted"))}
     raw_doc = {
         "schema": HANDOFF_SCHEMA, "handoffId": handoff_id, "fleetId": fleet_id, "createdAtUtc": _utc_now(), "direction": direction,
-        "taskIdentity": {"taskId": job_id, "worker": wid, "originalRunId": old_run_id, "direction": direction, "allowedPaths": allowed, "access": access, "priority": pw.get("priority", worker_entry.get("priority", 2)), "difficulty": pw.get("difficulty", worker_entry.get("difficulty", "medium"))},
+        "instructionEpoch": 0 if epoch_invalid else (eff_epoch if eff_epoch is not None else 1),
+        "taskIdentity": {"taskId": job_id, "worker": wid, "originalRunId": old_run_id, "direction": direction, "allowedPaths": allowed, "access": access, "priority": pw.get("priority", worker_entry.get("priority", 2)), "difficulty": pw.get("difficulty", worker_entry.get("difficulty", "medium")), "instructionEpoch": 0 if epoch_invalid else (eff_epoch if eff_epoch is not None else 1)},
         "progressState": {"goal": goal, "stage": worker_entry.get("stage") or "READY", "state": s.get("state") or worker_entry.get("state") or "READY", "progressSummary": completed_steps[0] if completed_steps else "", "completedSteps": completed_steps, "completedChecks": done_checks},
         "verifiedWork": {"changedFiles": changed_files, "baseCommit": base_commit, "preimageSha256": preimages, "postimageSha256": postimages, "validVerifications": valid_verif},
         "failureContext": {"failureClass": failure_class, "failureReason": failure_reason, "failedApproaches": failed_approaches, "retryHistory": retry_history[-10:]},
@@ -310,19 +402,48 @@ class ContinuityLedger:
             return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
         if not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA:
             return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
-        doc.setdefault("handoffs", {})
-        doc.setdefault("byJob", {})
+        if not isinstance(doc.get("handoffs"), dict):
+            doc["handoffs"] = {}
+        if not isinstance(doc.get("byJob"), dict):
+            doc["byJob"] = {}
         return doc
 
     def record_handoff(self, packet: dict[str, Any]) -> dict[str, Any]:
-        hid = str(packet.get("handoffId") or "")
+        if not isinstance(packet, dict):
+            raise ValueError("packet_dict_required")
+        hid_raw = packet.get("handoffId")
+        hid = hid_raw if isinstance(hid_raw, str) else str(hid_raw or "")
         if not hid:
             raise ValueError("handoffId_required")
-        key = f"{packet.get('fleetId') or 'default'}:{(packet.get('taskIdentity') or {}).get('taskId') or ''}"
+        key = f"{packet.get('fleetId') or 'default'}:{_task_identity_dict(packet).get('taskId') or ''}"
+        incoming_epoch = _packet_strict_epoch(packet)
         with self._lock_store.mutex():
             doc = self._load_unlocked()
-            doc["handoffs"][hid] = trace_mod.redact_obj(packet)
-            doc["byJob"][key] = hid
+            redacted = trace_mod.redact_obj(packet)
+            if _packet_strict_epoch(redacted) != incoming_epoch:
+                incoming_epoch = None
+            existing_same_id = doc["handoffs"].get(hid)
+            if isinstance(existing_same_id, dict):
+                existing_epoch = _packet_strict_epoch(existing_same_id)
+                existing_key = f"{existing_same_id.get('fleetId') or 'default'}:{_task_identity_dict(existing_same_id).get('taskId') or ''}"
+                if (
+                    incoming_epoch is None
+                    or existing_epoch is None
+                    or incoming_epoch != existing_epoch
+                    or _packet_epoch_shape(existing_same_id) != _packet_epoch_shape(redacted)
+                    or existing_key != key
+                    or existing_same_id.get("verifiedWork") != redacted.get("verifiedWork")
+                ):
+                    raise ValueError(f"conflicting_handoff_id:{hid}")
+            if incoming_epoch is None:
+                return packet
+            cur_hid = doc["byJob"].get(key)
+            cur_pkt = doc["handoffs"].get(cur_hid) if isinstance(cur_hid, str) and cur_hid else None
+            cur_epoch = (_packet_strict_epoch(cur_pkt) or 0) if isinstance(cur_pkt, dict) else 0
+            doc["handoffs"][hid] = redacted
+            # Monotonic instructionEpoch fence: malformed (`None`) or older epochs never update `byJob` (even on empty ledger)
+            if incoming_epoch >= cur_epoch:
+                doc["byJob"][key] = hid
             doc["updatedAtUtc"] = _utc_now()
             _atomic_write_json(self.ledger_path, doc)
         return packet
@@ -331,10 +452,16 @@ class ContinuityLedger:
         key = f"{fleet_id or 'default'}:{job_id}"
         with self._lock_store.mutex():
             doc = self._load_unlocked()
-            hid = handoff_id or doc["byJob"].get(key)
+            hid = handoff_id if isinstance(handoff_id, str) and handoff_id else doc["byJob"].get(key)
+            if not isinstance(hid, str) or not hid:
+                return None
             packet = doc["handoffs"].get(hid)
-            if (isinstance(packet, dict) and packet.get("fleetId") == fleet_id
-                    and (packet.get("taskIdentity") or {}).get("taskId") == job_id):
+            if (
+                isinstance(packet, dict)
+                and _packet_strict_epoch(packet) is not None
+                and packet.get("fleetId") == fleet_id
+                and _task_identity_dict(packet).get("taskId") == job_id
+            ):
                 return packet
             return None
 

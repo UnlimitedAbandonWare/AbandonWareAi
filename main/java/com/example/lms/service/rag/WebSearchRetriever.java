@@ -887,6 +887,55 @@ public class WebSearchRetriever implements ContentRetriever {
         return toWebContent(page.passage(), page.locator(), "requested_document", page.title());
     }
 
+    /** Read one already indexed publisher document without another search provider call. */
+    public List<Content> hydratePublisherPassage(String question, List<Content> results, long remainingWebMs,
+            Map<String, Object> metadata) {
+        var guard = GuardContextHolder.get();
+        if (question == null || results == null || results.isEmpty() || pageScraper == null || privacySearchBlocked()
+                || hasPinnedDocumentFetchScope(metadata) || hasTerminalProviderReceipt()
+                || (guard != null && (guard.isSensitiveTopic() || guard.isHighRiskQuery()))
+                || com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question) != null) return results;
+        long timeout = Math.min(remainingWebMs, TimeBudgetContext.capOptionalWaitMillis(1_600L, 4_000L));
+        if (timeout < 500L) return results;
+
+        String[] anchors = java.util.Arrays.stream(queryTerms(question)).filter(term -> term.length() >= 3)
+                .distinct().toArray(String[]::new);
+        for (int i = 0; i < Math.min(3, results.size()); i++) {
+            Content hit = results.get(i);
+            if (hit == null || !isCleanOfficialComparisonSource(hit)) continue;
+            var hitMeta = hit.textSegment().metadata();
+            if (List.of("requested_document", "official_document").contains(
+                    java.util.Objects.toString(hitMeta.getString("provider"), ""))
+                    || java.util.stream.Stream.of("codexAdopted", "openaiAdopted", "sameUrlConflict", "corroborated",
+                            "publisherOriginExcerpt").anyMatch(key -> "true".equals(hitMeta.getString(key)))) continue;
+            String url = RagEvidenceAttributionService.publicContentSourceUrl(hit);
+            var locator = url == null ? null : java.net.URI.create(url);
+            if (locator == null || !PageContentScraper.sameEvidenceDocument(locator, locator)
+                    || !documentMatchesProfile(url, guard == null ? null : guard.getDomainProfile())
+                    || !documentMatchesProfile(url, metadata == null ? null : metadata.get("domainProfile"))
+                    || queryMatchCount(anchors, hit.textSegment().text() + " "
+                            + java.util.Objects.toString(hitMeta.getString("title"), "")) < 2) continue;
+
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            if (Thread.currentThread().isInterrupted()
+                    || TraceStore.putIfAbsent("web.origin.publisherAttempted", true) != null) return results;
+            var page = pageScraper.fetchRequestedPage(locator, (int) timeout);
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            if (page == null || !"FETCHED".equals(page.outcome()) || !url.equals(page.locator())
+                    || page.passage() == null) return results;
+            String passage = selectRequestedDocumentPassage(question, page.passage(), 1_200);
+            if (passage.isEmpty()) return results;
+
+            var original = toWebContent(passage, url, hitMeta.getString("provider"), page.title());
+            original.textSegment().metadata().put("publisherOriginExcerpt", "true");
+            var enriched = new java.util.ArrayList<>(results);
+            enriched.set(i, original);
+            TraceStore.put("web.origin.publisherHydrated", true);
+            return java.util.Collections.unmodifiableList(enriched);
+        }
+        return results;
+    }
+
     public Content fetchRequestedOfficialDocument(String query, long remainingWebMs, Map<String, Object> metadata) {
         if (!Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive")) || privacySearchBlocked()
                 || pageScraper == null || comparisonSourceProfiles == null || query == null
@@ -929,7 +978,7 @@ public class WebSearchRetriever implements ContentRetriever {
             return null;
         }
 
-        String passage = selectRequestedDocumentPassage(question, page.text());
+        String passage = selectRequestedDocumentPassage(question, page.text(), 480);
         if (passage.isEmpty()) {
             log.debug("[RequestedOfficialDocument] outcome=passage_unmatched");
             return null;
@@ -944,7 +993,7 @@ public class WebSearchRetriever implements ContentRetriever {
             "(?iu)\\b(?:price[sd]?|pricing|fees?|costs?|rates?)\\b|가격|비용|요금|수수료|단가");
     private static final Pattern DOCUMENT_CURRENCY_AMOUNT = Pattern.compile("\\p{Sc}\\h*\\d[\\d.,]*");
 
-    private static String selectRequestedDocumentPassage(String question, String body) {
+    private static String selectRequestedDocumentPassage(String question, String body, int windowChars) {
         var terms = java.util.Arrays.stream(queryTerms(question)).filter(term -> term.length() >= 3)
                 .distinct().map(Pattern::quote).toList();
         if (terms.size() < 2) return "";
@@ -963,7 +1012,7 @@ public class WebSearchRetriever implements ContentRetriever {
             int nextLineBreak = body.indexOf('\n', start);
             if (start > 0 && body.charAt(start - 1) != '\n'
                     && nextLineBreak >= 0 && nextLineBreak < cursor.start()) start = nextLineBreak + 1;
-            int end = Math.min(body.length(), start + (comparesCosts ? 720 : 480));
+            int end = Math.min(body.length(), start + (comparesCosts ? Math.max(720, windowChars) : windowChars));
             while (end < body.length() && end > cursor.end() && !Character.isWhitespace(body.charAt(end))) end--;
             int lastLineBreak = body.lastIndexOf('\n', end - 1);
             if (end < body.length() && body.charAt(end) != '\n' && lastLineBreak >= cursor.end()) end = lastLineBreak;

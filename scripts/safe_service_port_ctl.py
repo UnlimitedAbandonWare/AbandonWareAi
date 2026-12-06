@@ -15,7 +15,7 @@ this repo -- a port number or a process name is never proof:
 Foreign listeners are refused with exit 3 and are never signaled. stop-owned
 re-verifies pid+creationDate+commandHash inside the exclusive
 var/central-coord/port-authority.lock before every signal; graceful taskkill
-first, taskkill /F only after the grace period.
+without /T first, handle-verified termination + verified descendant cleanup on force.
 Exit codes: 0 ok | 1 error | 2 usage | 3 refused | 4 timeout/lock-busy
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ RUNTIME_NEEDLE = 'run\\g2-runtime'
 RUNS_DIR = REPO_ROOT / 'run' / 'g2-runtime' / 'runs'
 MANAGED_PORTS = frozenset({18180, 18181, 18182, 18190, 18191, 18192, 19950})
 JAVA_NAMES = frozenset({'java', 'java.exe', 'javaw', 'javaw.exe'})
+PROTECTED_IMAGE_NAMES = frozenset({'caddy', 'caddy.exe'})
 ARGFILE_RE = re.compile(r'@(?:"([^"]+)"|(\S+))')
 JAR_RE = re.compile(r'-jar[\s"\']+(?:"([^"]+)"|\'([^\']+)\'|([^\s"\']+))')
 DECLARED_PORT_RE = re.compile(r'--(?:server|management\.server|netty)\.port=["\']?(\d+)')
@@ -108,11 +109,330 @@ def get_process(pid):
             'commandHash': hashlib.sha256(cmd.encode('utf-8')).hexdigest() if cmd else ''}
 
 
+def _win32_image_basename(handle, k):
+    import ctypes
+    from ctypes import wintypes
+    if not hasattr(k, 'QueryFullProcessImageNameW'):
+        return ''
+    k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    buf = ctypes.create_unicode_buffer(520)
+    size = wintypes.DWORD(len(buf))
+    if not k.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+        return ''
+    return Path(buf.value).name.lower()
+
+
+def _win32_last_error(k):
+    import ctypes
+    err = ctypes.get_last_error()
+    if err == 0 and not isinstance(k, ctypes.CDLL) and callable(getattr(k, 'GetLastError', None)):
+        try:
+            return int(k.GetLastError())
+        except (TypeError, ValueError):
+            return err
+    return err
+
+
+def _open_verified_pin(pid, expected_iso, tolerance_ticks=100):
+    """Open SYNCHRONIZE handle verifying image and creation FILETIME to pin PID until exit."""
+    if os.name != 'nt' or int(pid or 0) <= 0 or not expected_iso:
+        return None, 'unpinned', None
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.OpenProcess(0x101000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    if not h:
+        err = _win32_last_error(k)
+        return (None, 'already-exited', None) if err == 87 else (None, 'identity-unproven', None)
+    try:
+        img = _win32_image_basename(h, k)
+        if img in PROTECTED_IMAGE_NAMES:
+            k.CloseHandle(h)
+            return None, 'protected-image-refused', None
+        if not img and k.WaitForSingleObject(h, 0) != 0:
+            k.CloseHandle(h)
+            return None, 'identity-unproven', None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(h, *map(ctypes.byref, times)):
+            k.CloseHandle(h)
+            return None, 'identity-unproven', None
+        actual = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        target_ticks = _iso_to_filetime_ticks(expected_iso)
+        if target_ticks is None or abs(actual - int(target_ticks)) > int(tolerance_ticks):
+            k.CloseHandle(h)
+            return None, 'pid-reused-refused', None
+        if k.WaitForSingleObject(h, 0) == 0:
+            k.CloseHandle(h)
+            return None, 'already-exited', actual
+        return h, 'pinned', actual
+    except Exception:
+        k.CloseHandle(h)
+        raise
+
+
+def _close_handle(h):
+    if h is None or os.name != 'nt':
+        return
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle(h)
+
+
+def _wait_handle_exited(h, timeout_ms=0):
+    if h is None or os.name != 'nt':
+        return False
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    return k.WaitForSingleObject(h, int(timeout_ms)) == 0
+
+
+def _terminate_verified_pid(pid, *, expected_ticks=None, expected_iso=None, tolerance_ticks=0):
+    if os.name != 'nt' or int(pid or 0) <= 0:
+        return None, 'non-nt'
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.TerminateProcess.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.OpenProcess(0x101001, False, int(pid))
+    if not h:
+        err = _win32_last_error(k)
+        if err == 87:  # ERROR_INVALID_PARAMETER: process no longer exists
+            return 0, 'already-exited'
+        return 3, 'identity-unproven'
+    try:
+        img = _win32_image_basename(h, k)
+        if img in PROTECTED_IMAGE_NAMES:
+            return 3, 'protected-image-refused'
+        if not img and k.WaitForSingleObject(h, 0) != 0:
+            return 3, 'identity-unproven'
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(h, *map(ctypes.byref, times)):
+            return 3, 'identity-unproven'
+        actual = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        target_ticks = expected_ticks if expected_ticks is not None else _iso_to_filetime_ticks(expected_iso)
+        if target_ticks is None or abs(actual - int(target_ticks)) > int(tolerance_ticks):
+            return 3, 'pid-reused-refused'
+        if k.WaitForSingleObject(h, 0) == 0:
+            return 0, 'already-exited'
+        if not k.TerminateProcess(h, 1):
+            return 1, 'terminate-failed'
+        waited = k.WaitForSingleObject(h, 5000)
+        return (0, 'terminated') if waited == 0 else (4, 'terminate-timeout')
+    finally:
+        k.CloseHandle(h)
+
+
 def stop_pid(pid, force):
+    p = get_process(pid) if os.name == 'nt' else None
+    if p is not None and Path(p.get('exe') or p.get('name') or '').name.lower() in PROTECTED_IMAGE_NAMES:
+        return 3, 'protected-image-refused'
+    if os.name == 'nt':
+        if p is None:
+            if _win32_start_ticks(pid) is None:
+                return 0, 'already-exited'
+            return 3, 'identity-unproven'
+        if not p.get('created'):
+            return 3, 'identity-unproven'
+        descendants = _capture_descendants(pid, p['created']) if force else []
+        if force:
+            rc, msg = _terminate_verified_pid(pid, expected_iso=p['created'], tolerance_ticks=100)
+            if rc == 0 and descendants:
+                child_res = _terminate_verified_descendants(descendants, force=True)
+                if _surviving_descendants(descendants, child_res):
+                    return 4, 'descendant-terminate-timeout'
+            return rc, msg
+        root_ticks = _iso_to_filetime_ticks(p['created'])
+        actual_ticks = _win32_start_ticks(pid)
+        if root_ticks is None or actual_ticks is None or abs(actual_ticks - root_ticks) > 100:
+            return 3, 'pid-reused-refused'
+    # Graceful Windows / non-nt stop: never invoke unfiltered taskkill /T.
     cmd = ['taskkill', '/PID', str(int(pid))] + (['/F'] if force else [])
     r = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace',
                        creationflags=CREATE_NO_WINDOW)
     return r.returncode, (r.stdout or '') + (r.stderr or '')
+
+
+def _iso_to_filetime_ticks(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = re.fullmatch(r'(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?', raw.strip())
+    if not m:
+        return None
+    date_part, time_part, frac_part, tz_part = m.groups()
+    tz = '+00:00' if (tz_part or 'Z') == 'Z' else tz_part
+    try:
+        from datetime import timezone
+        dt = datetime.fromisoformat(f'{date_part}T{time_part}{tz}').astimezone(timezone.utc)
+    except ValueError:
+        return None
+    whole = int(dt.replace(microsecond=0).timestamp())
+    sub = int(((frac_part or '') + '0000000')[:7])
+    return whole * 10_000_000 + sub + 116444736000000000
+
+
+def _win32_start_ticks(pid):
+    if os.name != 'nt' or int(pid or 0) <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.OpenProcess(0x1000, False, int(pid))
+    if not h:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(h, *map(ctypes.byref, times)):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        k.CloseHandle(h)
+
+
+def _capture_descendants(root_pid, root_created):
+    """Snapshot real Windows descendants before signaling root; ignores protected images."""
+    if os.name != 'nt' or int(root_pid or 0) <= 0:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
+            ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),
+            ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
+            ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', ctypes.c_long),
+            ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260),
+        ]
+
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k.Process32FirstW.restype = wintypes.BOOL
+    k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k.Process32NextW.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    root_ticks = _iso_to_filetime_ticks(root_created)
+    actual_root = _win32_start_ticks(root_pid)
+    if root_ticks is not None and (actual_root is None or abs(actual_root - root_ticks) > 100):
+        return []
+    base_ticks = actual_root or root_ticks
+    snap = k.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    children_by_parent = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok_row = k.Process32FirstW(snap, ctypes.byref(entry))
+        while ok_row:
+            children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(
+                (int(entry.th32ProcessID), str(entry.szExeFile or ''))
+            )
+            ok_row = k.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k.CloseHandle(snap)
+
+    out, seen, queue = [], {int(root_pid)}, [(int(root_pid), base_ticks)]
+    while queue:
+        parent_pid, parent_ticks = queue.pop(0)
+        for child_pid, child_name in children_by_parent.get(parent_pid, ()):
+            if child_pid <= 4 or child_pid in seen:
+                continue
+            if Path(child_name).name.lower() in PROTECTED_IMAGE_NAMES:
+                continue
+            cticks = _win32_start_ticks(child_pid)
+            if cticks is None or (parent_ticks is not None and cticks < parent_ticks):
+                continue
+            seen.add(child_pid)
+            out.append({'pid': child_pid, 'startTicks': cticks, 'name': child_name})
+            queue.append((child_pid, cticks))
+    return out
+
+
+def _terminate_verified_descendants(descendants, force):
+    if os.name != 'nt' or not descendants:
+        return []
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.TerminateProcess.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    results = []
+    for child in reversed(descendants):
+        cpid, expected_ticks = int(child['pid']), child['startTicks']
+        if Path(child.get('name') or '').name.lower() in PROTECTED_IMAGE_NAMES:
+            results.append({'pid': cpid, 'result': 'protected-image-skipped'})
+            continue
+        h = k.OpenProcess(0x101001, False, cpid)  # QUERY_LIMITED | SYNCHRONIZE | TERMINATE
+        if not h:
+            err = _win32_last_error(k)
+            results.append({'pid': cpid, 'result': 'already-exited' if err == 87 else 'identity-unproven'})
+            continue
+        try:
+            img = _win32_image_basename(h, k)
+            if img in PROTECTED_IMAGE_NAMES:
+                results.append({'pid': cpid, 'result': 'protected-image-skipped'})
+                continue
+            if not img and k.WaitForSingleObject(h, 0) != 0:
+                results.append({'pid': cpid, 'result': 'identity-unproven'})
+                continue
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k.GetProcessTimes(h, *map(ctypes.byref, times)):
+                results.append({'pid': cpid, 'result': 'identity-unproven'})
+                continue
+            actual = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            if actual != int(expected_ticks):
+                results.append({'pid': cpid, 'result': 'pid-reused-skipped'})
+                continue
+            if k.WaitForSingleObject(h, 0) == 0:
+                results.append({'pid': cpid, 'result': 'exited'})
+                continue
+            if force:
+                k.TerminateProcess(h, 1)
+                waited = k.WaitForSingleObject(h, 5000)
+                results.append({'pid': cpid, 'result': 'terminated' if waited == 0 else 'timeout'})
+            else:
+                results.append({'pid': cpid, 'result': 'still-running'})
+        finally:
+            k.CloseHandle(h)
+    return results
 
 
 @contextlib.contextmanager
@@ -288,6 +608,8 @@ def _short(path):
 def evaluate_ownership(proc, port):
     ev = []
     name, exe = (proc.get('name') or '').lower(), (proc.get('exe') or '').lower()
+    if Path(name).name in PROTECTED_IMAGE_NAMES or (exe and Path(exe).name in PROTECTED_IMAGE_NAMES):
+        return {'owned': False, 'protected': True, 'evidence': ['protected-never-restart-image']}
     if name not in JAVA_NAMES and not any(exe.endswith('\\' + j) for j in JAVA_NAMES):
         return {'owned': False, 'evidence': ['not-a-java-launcher']}
     cmd, ncmd = proc.get('commandLine') or '', _norm(proc.get('commandLine'))
@@ -351,27 +673,152 @@ def _port_lease_allows(report, owner, allow_leased_port, lease_dir):
     return True
 
 
-def _stop_one(pid, ident, grace, before_signal):
+_PENDING_DESCENDANTS = {}
+
+
+def _surviving_descendants(descendants, child_res):
+    failed = [c for c in (child_res or ()) if isinstance(c, dict)
+              and c.get('result') in ('still-running', 'timeout', 'terminate-failed', 'identity-unproven')]
+    if not failed:
+        return []
+    bad_pids = {int(c['pid']) for c in failed if c.get('pid') is not None}
+    kept = [d for d in (descendants or ()) if isinstance(d, dict) and int(d.get('pid') or 0) in bad_pids]
+    return kept if kept else list(descendants or ())
+
+
+def _pending_descendants_file(port):
+    return REPO_ROOT / 'var' / 'central-coord' / f'pending-descendants-{int(port)}.json'
+
+
+def _pending_key(port):
+    return (str(REPO_ROOT), int(port))
+
+
+def _load_pending_descendants(port):
+    path = _pending_descendants_file(port)
+    try:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding='utf-8-sig'))
+            if isinstance(raw, list):
+                return [dict(d) for d in raw if isinstance(d, dict) and d.get('pid') is not None]
+    except (OSError, ValueError):
+        pass
+    return [dict(d) for d in (_PENDING_DESCENDANTS.get(_pending_key(port)) or ())
+            if isinstance(d, dict) and d.get('pid') is not None]
+
+
+def _save_pending_descendants(port, descendants):
+    key = _pending_key(port)
+    cleaned = [dict(d) for d in (descendants or ()) if isinstance(d, dict) and d.get('pid') is not None]
+    path = _pending_descendants_file(port)
+    if not cleaned:
+        _PENDING_DESCENDANTS.pop(key, None)
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cleaned, ensure_ascii=False) + '\n', encoding='utf-8')
+        _PENDING_DESCENDANTS.pop(key, None)
+    except OSError:
+        _PENDING_DESCENDANTS[key] = cleaned
+
+
+def _merge_descendant_records(first, second):
+    merged = []
+    seen = set()
+    for d in list(first or ()) + list(second or ()):
+        if not isinstance(d, dict) or d.get('pid') is None:
+            continue
+        sig = (int(d['pid']), int(d.get('startTicks') or 0))
+        if sig not in seen:
+            seen.add(sig)
+            merged.append(dict(d))
+    return merged
+
+
+def _stop_one(pid, ident, grace, before_signal, port=None, out_remaining=None):
     actions = []
-    for force in (False, True):
-        cur = get_process(pid)
-        if cur is None:
-            actions.append({'pid': pid, 'result': 'already-exited'}); return 'stopped', actions
-        if _identity(cur) != ident:
-            actions.append({'pid': pid, 'result': 'identity-changed-refused'}); return 'refused', actions
-        if not before_signal():
+    descendants = _capture_descendants(pid, ident[1])
+
+    def finish_descendants():
+        if not descendants:
+            return True
+        child_res = _terminate_verified_descendants(descendants, force=True)
+        actions.extend({'pid': c['pid'], 'childResult': c['result']} for c in child_res)
+        surviving = _surviving_descendants(descendants, child_res)
+        if surviving and out_remaining is not None:
+            out_remaining[:] = surviving
+        return not surviving
+
+    pin_h = None
+    pin_ticks = None
+    real_win_ctl = (
+        os.name == 'nt'
+        and getattr(get_process, '__module__', '') == __name__
+        and getattr(stop_pid, '__module__', '') == __name__
+    )
+    if real_win_ctl:
+        pin_h, pin_state, pin_ticks = _open_verified_pin(pid, ident[1], tolerance_ticks=100)
+        if pin_state in ('protected-image-refused', 'pid-reused-refused', 'identity-unproven'):
+            actions.append({'pid': pid, 'result': pin_state})
             return 'refused', actions
-        rc, out = stop_pid(pid, force)
-        actions.append({'pid': pid, 'signal': 'taskkill' + (' /F' if force else ''), 'rc': rc})
-        o = (out or '').lower()
-        if rc != 0 and not force and ('force' in o or 'terminated' in o or 'denied' in o): continue
-        deadline = time.monotonic() + grace
-        while time.monotonic() < deadline:
-            if get_process(pid) is None:
-                actions.append({'pid': pid, 'result': 'exited'}); return 'stopped', actions
-            time.sleep(0.5)
-        if force: return 'timeout', actions
-    return 'timeout', actions
+        if pin_state == 'already-exited':
+            ok_desc = finish_descendants()
+            actions.append({'pid': pid, 'result': 'already-exited'})
+            return ('stopped' if ok_desc else 'timeout'), actions
+
+    try:
+        for force in (False, True):
+            if pin_h is not None and _wait_handle_exited(pin_h, 0):
+                ok_desc = finish_descendants()
+                actions.append({'pid': pid, 'result': 'already-exited'})
+                return ('stopped' if ok_desc else 'timeout'), actions
+            cur = get_process(pid)
+            if cur is None:
+                ok_desc = finish_descendants()
+                actions.append({'pid': pid, 'result': 'already-exited'})
+                return ('stopped' if ok_desc else 'timeout'), actions
+            if _identity(cur) != ident:
+                actions.append({'pid': pid, 'result': 'identity-changed-refused'})
+                return 'refused', actions
+            if not before_signal():
+                return 'refused', actions
+            if port is not None and real_win_ctl:
+                live_pids = list_listeners(port)
+                if pid not in live_pids and not live_pids:
+                    pass  # listener already closed while root process still terminating
+                elif any(lp != pid for lp in live_pids):
+                    actions.append({'pid': pid, 'result': 'foreign-listener-refused', 'listeners': live_pids})
+                    return 'refused', actions
+            if force and pin_h is not None and pin_ticks is not None and getattr(stop_pid, '__module__', '') == __name__:
+                rc, out = _terminate_verified_pid(pid, expected_ticks=pin_ticks, tolerance_ticks=0)
+            else:
+                rc, out = stop_pid(pid, force)
+            actions.append({'pid': pid, 'signal': 'taskkill' + (' /F' if force else ''), 'rc': rc})
+            if force and rc in (3,):
+                return 'refused', actions
+            o = (out or '').lower()
+            if rc != 0 and not force and ('force' in o or 'terminated' in o or 'denied' in o):
+                continue
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                exited = _wait_handle_exited(pin_h, 250) if pin_h is not None else (get_process(pid) is None)
+                if exited:
+                    ok_desc = finish_descendants()
+                    actions.append({'pid': pid, 'result': 'exited'})
+                    return ('stopped' if ok_desc else 'timeout'), actions
+                if pin_h is None:
+                    time.sleep(0.5)
+            if force:
+                finish_descendants()
+                return 'timeout', actions
+        return 'timeout', actions
+    finally:
+        _close_handle(pin_h)
 
 
 def stop_owned(port, dry_run, grace, lock_wait, *, owner=None, allow_leased_port=False,
@@ -384,8 +831,38 @@ def stop_owned(port, dry_run, grace, lock_wait, *, owner=None, allow_leased_port
         return rep, EXIT_REFUSED
     insp = inspect_port(port)
     rep['inspect'] = insp
+    pending = _load_pending_descendants(port) if port in MANAGED_PORTS else []
     if not insp['listeners'] and port in MANAGED_PORTS:
-        rep['verdict'] = 'already-free'; return rep, EXIT_OK
+        if not pending:
+            rep['verdict'] = 'already-free'; return rep, EXIT_OK
+        if dry_run:
+            rep.update(verdict='dry-run-pending-descendants',
+                       pendingDescendants=[{'pid': d.get('pid')} for d in pending])
+            return rep, EXIT_OK
+        try:
+            with acquire_lock(lock_wait) as lock_path:
+                rep['lock'] = lock_path
+                if not lease_allows():
+                    return rep, EXIT_REFUSED
+                live = inspect_port(port)
+                if not live['listeners']:
+                    child_res = _terminate_verified_descendants(pending, force=True)
+                    rep['actions'].extend({'pid': c['pid'], 'childResult': c['result']} for c in child_res)
+                    surviving = _surviving_descendants(pending, child_res)
+                    _save_pending_descendants(port, surviving)
+                    final = inspect_port(port)
+                    rep['inspect'] = final
+                    if surviving or final['listeners']:
+                        if surviving:
+                            rep['pendingDescendants'] = surviving
+                        rep['verdict'] = 'stop-incomplete'
+                        return rep, EXIT_TIMEOUT
+                    rep['verdict'] = 'stopped'
+                    return rep, EXIT_OK
+                insp = live
+                rep['inspect'] = insp
+        except LockBusy:
+            rep['verdict'] = 'lock-busy'; return rep, EXIT_TIMEOUT
     if not insp['owned']:
         rep['verdict'] = 'refused-foreign'; return rep, EXIT_REFUSED
     snap = {p['pid']: _identity(p) for p in insp['processes']}
@@ -409,17 +886,37 @@ def stop_owned(port, dry_run, grace, lock_wait, *, owner=None, allow_leased_port
             if dry_run:
                 rep.update(verdict='dry-run-verified-owned', inspect=live)
                 return rep, EXIT_OK
+            if any(not ident[1] or not ident[2] for ident in snap.values()):
+                rep.update(verdict='refused-identity-unproven', inspect=live)
+                return rep, EXIT_REFUSED
             status = 'stopped'
+            remaining_desc = []
             for pid, ident in snap.items():
-                status, acts = _stop_one(pid, ident, grace, lease_allows)
+                one_remaining = []
+                status, acts = _stop_one(pid, ident, grace, lease_allows, port=port, out_remaining=one_remaining)
                 rep['actions'].extend(acts)
+                remaining_desc = _merge_descendant_records(remaining_desc, one_remaining)
                 if status != 'stopped': break
             if rep.get('verdict') == 'refused-port-lease':
                 return rep, EXIT_REFUSED
+            if status != 'refused' and pending:
+                seen_sigs = {(int(d['pid']), int(d.get('startTicks') or 0)) for d in remaining_desc}
+                extra_pending = [d for d in pending if (int(d['pid']), int(d.get('startTicks') or 0)) not in seen_sigs]
+                if extra_pending:
+                    extra_res = _terminate_verified_descendants(extra_pending, force=True)
+                    rep['actions'].extend({'pid': c['pid'], 'childResult': c['result']} for c in extra_res)
+                    remaining_desc = _merge_descendant_records(
+                        remaining_desc, _surviving_descendants(extra_pending, extra_res))
             final = inspect_port(port)
             rep['inspect'] = final
-            if status == 'stopped' and not final['listeners']:
+            if status == 'stopped' and not remaining_desc and not final['listeners']:
+                if port in MANAGED_PORTS:
+                    _save_pending_descendants(port, [])
                 rep['verdict'] = 'stopped'; return rep, EXIT_OK
+            if status != 'refused' and port in MANAGED_PORTS:
+                _save_pending_descendants(port, remaining_desc)
+            if remaining_desc:
+                rep['pendingDescendants'] = remaining_desc
             rep['verdict'] = 'refused-identity-changed' if status == 'refused' else 'stop-incomplete'
             return rep, EXIT_REFUSED if status == 'refused' else EXIT_TIMEOUT
     except LockBusy:

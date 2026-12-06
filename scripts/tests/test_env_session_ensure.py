@@ -316,6 +316,49 @@ class EnvSessionEnsureTest(unittest.TestCase):
         ensure.assert_called_once_with(ensure=True, refresh_meta=True, timeout_sec=0.5)
         self.assertEqual('HEALTHY', json.loads(out.getvalue())['status'])
 
+    def test_dedupes_oauth_and_excludes_on_demand_and_observed_from_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_oauth(root)
+            write_latest(root, {'Ollama-11434': 'down', 'MemHubWaveRunner': 'unknown'})
+            write_guard(root, {'grok-telegram-bridge': {'status': 'HOLD_FATAL', 'hold': {'state': 'HOLD_FATAL', 'fatal': True}}})
+            specs = [
+                service('chatgpt-oauth-keepalive', kind='oauth', critical=False),
+                service('chatgpt-oauth-keepalive', kind='observed', critical=True),
+                types.SimpleNamespace(name='Ollama-11434', kind='http', ports=(11434,), critical=False, stage='services', tier='tier3_on_demand', start_policy='on-demand', observe_only=True),
+                types.SimpleNamespace(name='sandboxdoctor', kind='observed', ports=(), critical=False, stage='services', tier='tier4_on_task', start_policy='on-task', observe_only=True),
+                types.SimpleNamespace(name='MemHubWaveRunner', kind='observed', ports=(), critical=False, stage='services', tier='', start_policy='', observe_only=True),
+                service('grok-telegram-bridge', kind='telegram', critical=False, stage='bridges'),
+            ]
+            with mock.patch.object(ese, '_service_specs', return_value=tuple(specs)):
+                result = ese.ensure_environment(root=root, ensure=True)
+            oauth_rows = [row for row in result['services'] if row['id'] == 'chatgpt-oauth-keepalive']
+            self.assertEqual(1, len(oauth_rows))
+            self.assertEqual([], result['downServices'])
+            self.assertEqual([], result['unknownServices'])
+            self.assertEqual(['grok-telegram-bridge'], result['heldServices'])
+            self.assertEqual('HELD', result['status'])
+            self.assertFalse(result['recovery']['spawned'])
+            by_id = {row['id']: row for row in result['services']}
+            self.assertEqual('on_demand_inactive', by_id['Ollama-11434']['status'])
+            self.assertEqual('on_task_inactive', by_id['sandboxdoctor']['status'])
+            self.assertEqual('observed', by_id['MemHubWaveRunner']['status'])
+            self.assertEqual('no-port-readiness-probe', by_id['MemHubWaveRunner']['detail'])
+
+            write_oauth(root, age_seconds=2 * 3600)
+            pt6h_specs = [service('chatgpt-oauth-keepalive', kind='oauth', critical=True)]
+            with mock.patch.object(ese, '_service_specs', return_value=tuple(pt6h_specs)):
+                mid_cycle = ese.ensure_environment(root=root, ensure=False)
+            self.assertEqual('HEALTHY', mid_cycle['status'])
+            self.assertEqual([], mid_cycle['downServices'])
+
+            write_oauth(root, age_seconds=ese.OAUTH_RECEIPT_MAX_AGE_SEC + 60)
+            with mock.patch.object(ese, '_service_specs', return_value=tuple(pt6h_specs)):
+                expired = ese.ensure_environment(root=root, ensure=False)
+            self.assertEqual('DEGRADED', expired['status'])
+            self.assertEqual(['chatgpt-oauth-keepalive'], expired['downServices'])
+            self.assertEqual('oauth-receipt-stale', expired['services'][0]['detail'])
+
 
 class AgyFleetBannerTest(unittest.TestCase):
     def env_payload(self, down=()):

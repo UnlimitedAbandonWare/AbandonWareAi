@@ -1492,10 +1492,10 @@ def recovery_argv(spec, root):
             "-WindowStyle", "Hidden", "-File", str(script), "-Run", "-Port", "11435",
         ], 150, None
     if spec.recovery == "desktop-dev":
-        script = Path(root) / "scripts" / "vibe_chat_autorefresh.py"
+        script = Path(root) / "run" / "g2-runtime" / "manage.py"
         if not script.is_file():
             return None, 0, "desktop-dev-launcher-missing"
-        return [sys.executable, "-B", str(script), "initialize-dev"], 180, None
+        return [sys.executable, "-B", str(script), "ensure-dev"], 180, None
     if spec.recovery == "core-sweep":
         script = Path(root) / "scripts" / "check_and_autostart_services.ps1"
         if not script.is_file():

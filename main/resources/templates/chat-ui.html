@@ -10,8 +10,8 @@
     <link rel="stylesheet" href="/css/chat-style.css?v=chat-style-20261019b">
     <link rel="stylesheet" href="/css/chat-trace.css?v=selective-trace-20261127">
     <link rel="stylesheet" href="/css/chat-display-bridge.css?v=interview-absorb-20261001">
-    <link rel="stylesheet" href="/css/chat-workspace.css?v=awx-interface-followup-20261203c">
-    <link rel="stylesheet" href="/css/chat-signature-layer.css?v=chat-reading-20261128">
+    <link rel="stylesheet" href="/css/chat-workspace.css?v=home-hub-20261206b">
+    <link rel="stylesheet" href="/css/chat-signature-layer.css?v=home-hub-20261206c">
     <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
     <link rel="stylesheet" href="/css/chat-orchestration.css?v=transformer-block-20261204">
     <script defer src="/js/fetch-wrapper.js"></script>
@@ -31,6 +31,7 @@
   <script defer src="/js/chat-progress-view.js?v=awx-interface-followup-20261203"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-display-bridge.js?v=interview-absorb-20261001"></script>
+  <script defer src="/js/chat-device-hub.js?v=home-hub-20261206c"></script>
   <script defer src="/js/chat-model-picker.js?v=chat-send-fix-20261202"></script>
   <script defer src="/js/chat-mobile-continuity.js?v=chat-send-fix-20261202"></script>
 </head>
@@ -47,9 +48,15 @@
     <span id="chatSessionTitle" class="workspace-session-title" hidden></span>
     <button id="modelBrowserTrigger" class="model-browser-trigger" type="button" aria-haspopup="dialog" aria-controls="modelBrowser" aria-labelledby="chatModelLabel chatRequestedModel"><span id="chatModelLabel" class="sr-only">요청 모델 선택</span><span id="chatRequestedModel" data-current-model th:text="${currentModel}">모델 선택</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
     <nav class="app-menu-bar" aria-label="채팅 메뉴">
+        <button id="deviceHubTrigger" class="device-hub-trigger" type="button" aria-haspopup="dialog" aria-controls="deviceHubDialog" aria-label="기기 및 안경 허브" data-testid="device-hub-trigger">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="8" height="6" rx="2"/><rect x="14" y="9" width="8" height="6" rx="2"/><path d="M10 11h4M2 11V8.5A1.5 1.5 0 0 1 3.5 7H5m17 4V8.5A1.5 1.5 0 0 0 20.5 7H19"/></svg>
+            <span class="device-hub-trigger__label--desktop">기기 · 안경</span>
+            <span class="device-hub-trigger__label--mobile">기기</span>
+        </button>
         <details class="admin-tools workspace-menu">
             <summary class="workspace-icon" aria-label="더보기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
             <div class="admin-tools-menu">
+                <button id="deviceHubMenuOpen" type="button" data-menu-action="open-device-hub" aria-haspopup="dialog" aria-controls="deviceHubDialog">기기 · 안경 통합 허브 <kbd>Alt+G</kbd></button>
                 <a href="/settings" data-menu-action="open-settings">운영 설정 · 로그인</a>
                 <a href="/settings#chatgpt-connection" target="_blank" rel="noopener">ChatGPT 연결 관리</a>
                 <a href="/assets/swimming/index.html" target="_blank" rel="noopener">수영 시안 (새 탭)</a>
@@ -62,7 +69,6 @@
                 <a href="/model-settings" data-menu-action="open-model-settings" data-admin-surface="protected" data-admin-diagnostics aria-label="Open protected Model settings console" title="Open protected Model settings console">Models</a>
                 <div id="chatOpsMenuStatus" role="status" data-admin-diagnostics></div>
                 <a class="sign-in-link" href="/login" hidden>운영자 로그인</a>
-                <a href="/assets/g2-display/index.html?mode=browser">G2 미리보기 · 대화 기록</a>
             </div>
         </details>
     </nav>
@@ -72,6 +78,64 @@
     <div class="sidebar-body">
         <button id="newChatBtn" class="new-chat-action" type="button" data-testid="chat-new-chat-button"><span aria-hidden="true">＋</span> 새 대화</button>
         <div class="session-mode-list" data-session-mode-list aria-label="내 대화 기록" aria-live="polite"></div>
+    </div>
+</dialog>
+<dialog id="deviceHubDialog" class="chat-drawer device-hub-drawer" aria-labelledby="deviceHubTitle" data-testid="device-hub-dialog">
+    <div class="device-hub-panel">
+        <header class="chat-drawer-heading device-hub-heading">
+            <div>
+                <p class="device-hub-kicker">UNIFIED COMPANION ACCESS</p>
+                <h2 id="deviceHubTitle">기기 · 스마트 안경 통합 허브</h2>
+            </div>
+            <form method="dialog"><button class="workspace-icon" type="submit" aria-label="기기 허브 닫기" data-device-hub-close autofocus><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></form>
+        </header>
+        <p id="deviceHubStatus" class="device-hub-status" role="status" aria-live="polite" data-device-hub-state="static">모든 링크는 새 탭에서 열려 현재 채팅·스트리밍이 유지됩니다. 웹 접속 가능 상태와 실제 안경·휴대폰 연결 여부는 구분하여 표시합니다.</p>
+        <div class="device-hub-grid" id="deviceHubLinks">
+            <section class="device-hub-card" data-device-group="mrbd" aria-labelledby="deviceHubMrbdTitle">
+                <div class="device-hub-card__head">
+                    <h3 id="deviceHubMrbdTitle">Meta Ray-Ban Display · Fold6</h3>
+                    <span class="device-hub-badge" data-badge-tone="ready">웹·서버 구현됨</span>
+                </div>
+                <p class="device-hub-card__desc">Galaxy Z Fold6 실시간 한국어 수음·제어, 6자리 안경 페어링, 600×600 컬러 HUD 수신 및 표시 설정에 바로 접속합니다.</p>
+                <a class="device-hub-primary" data-device-hub-link="mrbd-fold6-main" href="/assets/display/index.html" target="_blank" rel="noopener noreferrer">
+                    <span><strong>AWX Lens · Fold6 메인 제어 홈</strong><small>폴드6 수음 · 자동 힌트 · 안경 연결 주소 · G2 QR 호환</small></span>
+                    <span aria-hidden="true">↗</span>
+                </a>
+                <ul class="device-hub-sublinks" aria-label="Meta Ray-Ban Display 및 Fold6 세부 경로">
+                    <li><a data-device-hub-link="mrbd-lens-settings" href="/assets/display/index.html#lens-display" target="_blank" rel="noopener noreferrer"><span>MRBD 안경 표시 · 줄예산 설정</span><small>웹 구현됨</small></a></li>
+                    <li><a data-device-hub-link="fold6-companion" href="/assets/display/companion.html" target="_blank" rel="noopener noreferrer"><span>Galaxy Z Fold6 간소화 수음 · 6자리 페어링</span><small>페어링 구현됨</small></a></li>
+                    <li><a data-device-hub-link="mrbd-receiver-preview" href="/assets/display/meta/index.html?preview=1" target="_blank" rel="noopener noreferrer"><span>MRBD 600×600 수신 화면 미리보기</span><small>브라우저 미리보기</small></a></li>
+                    <li><a data-device-hub-link="mrbd-conversate" href="/conversate" target="_blank" rel="noopener noreferrer"><span>Conversate 실시간 대화 보조</span><small>로그인 필요</small></a></li>
+                </ul>
+            </section>
+            <section class="device-hub-card" data-device-group="even-g2" aria-labelledby="deviceHubG2Title">
+                <div class="device-hub-card__head">
+                    <h3 id="deviceHubG2Title">Even Realities G2</h3>
+                    <span class="device-hub-badge" data-badge-tone="ready">/api/chat/sync 연동됨</span>
+                </div>
+                <p class="device-hub-card__desc">Even AI 에이전트 등록(<code>awxe_</code> 토큰 발급·연결 테스트), 양안 576×288 가상 렌즈 테스트 화면 및 무로그인 질문 허브에 접근합니다.</p>
+                <a class="device-hub-primary" data-device-hub-link="even-g2-connect" href="/assets/g2-connect/index.html" target="_blank" rel="noopener noreferrer">
+                    <span><strong>Even G2 메인 연결 · 토큰 · 연결 테스트 홈</strong><small>Even AI Add Agent 주소 복사 · 토큰 발급 · 답변 글자수 설정</small></span>
+                    <span aria-hidden="true">↗</span>
+                </a>
+                <ul class="device-hub-sublinks" aria-label="Even Realities G2 세부 경로">
+                    <li><a data-device-hub-link="even-g2-test" href="/assets/g2-display/index.html?mode=browser" target="_blank" rel="noopener noreferrer"><span>Even G2 테스트 · 양안 576×288 가상 렌즈</span><small>시뮬레이터 구현됨</small></a></li>
+                    <li><a data-device-hub-link="even-g2-hub" href="/assets/g2-hub/index.html?hangul=bitmap#source=g2" target="_blank" rel="noopener noreferrer"><span>Even G2 무로그인 질문 웹앱 허브</span><small>실기기 표시는 SDK 필요</small></a></li>
+                    <li><a data-device-hub-link="even-g2-draft" href="/assets/g2-agent/index.html" target="_blank" rel="noopener noreferrer"><span>Even G2 에이전트 연결 프로필 초안</span><small>브라우저 초안 보관</small></a></li>
+                </ul>
+            </section>
+            <section class="device-hub-card device-hub-card--wide" data-device-group="companion" aria-labelledby="deviceHubCompanionTitle">
+                <div class="device-hub-card__head">
+                    <h3 id="deviceHubCompanionTitle">스마트폰 음성 · 전체 서비스 개요</h3>
+                    <span class="device-hub-badge" data-badge-tone="neutral">통합 연결</span>
+                </div>
+                <ul class="device-hub-sublinks device-hub-sublinks--inline" aria-label="음성 및 서비스 개요 경로">
+                    <li><a data-device-hub-link="dabark-voice" href="/assets/dabark/index.html" target="_blank" rel="noopener noreferrer"><span>다바크 (Dabark) 스마트폰 음성 대화</span><small>음성·텍스트 구현됨 ↗</small></a></li>
+                    <li><a data-device-hub-link="services-overview" href="/assets/services/index.html" target="_blank" rel="noopener noreferrer"><span>AbandonWare AI 서비스 개요 홈</span><small>아키텍처·포털 ↗</small></a></li>
+                </ul>
+                <p class="device-hub-note">구현 경계 안내: 서버 어댑터(<code>/api/display/conversate</code>, <code>/api/chat/sync</code>)와 웹 화면은 구현되어 있으나, 실제 안경 렌즈 표시·BLE 전달은 물리 기기 및 Meta AI / Even 앱 연결 시 동작합니다. G2에서 개발용 코딩 에이전트를 원격 지휘하는 기능은 아직 연결되지 않았습니다.</p>
+            </section>
+        </div>
     </div>
 </dialog>
 <main class="chat-layout">

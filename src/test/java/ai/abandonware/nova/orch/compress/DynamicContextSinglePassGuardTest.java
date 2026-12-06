@@ -235,6 +235,35 @@ class DynamicContextSinglePassGuardTest {
         assertEquals("true", String.valueOf(metadata(freshOut).get("compressed_pass_done")));
     }
 
+    @Test
+    void composeKeepsTheBoundedPublisherAndRequestedOriginWindowsContiguous() {
+        NovaOrchestrationProperties props = new NovaOrchestrationProperties();
+        var cfg = props.getRagCompressor();
+        cfg.setTargetChars(80);
+        cfg.setMaxCharsPerContent(180);
+        cfg.setAnchorWindowChars(120);
+        cfg.setMinDocs(1);
+        cfg.setMaxDocs(4);
+        cfg.setMaxContents(4);
+        cfg.setAnchorProbeEnabled(false);
+        cfg.setDynamicGateEnabled(false);
+        var compressor = new DynamicContextCompressor(props);
+        String url = "https://docs.example.org/public/project";
+        String purpose = "Atlas mirrors approved manifests for independent review.";
+        String source = "Atlas project overview. " + "General information about deployment patterns. ".repeat(11)
+                + purpose + " Ordinary project notes. ".repeat(15) + " Atlas index and catalog.";
+        for (String originKey : List.of("publisherOriginExcerpt", "provider")) {
+            Map<String, Object> metadata = provenance(url, "readme#overview", "Document/readme");
+            metadata.put(originKey, "provider".equals(originKey) ? "requested_document" : "true");
+            var composed = compressor.composeForPrompt("Atlas index catalog",
+                    List.of(content(source, metadata)), List.of());
+            assertTrue(composed.decision().activated());
+            assertEquals(source, findByUrl(composed.web(), url).textSegment().text());
+            assertEquals(source, compressor.compress("Atlas index catalog", List.of(content(source, metadata)),
+                    4, 180, 120).get(0).textSegment().text());
+        }
+    }
+
     private static Content content(String text, Map<String, Object> metadata) {
         return Content.from(TextSegment.from(text, Metadata.from(metadata)));
     }

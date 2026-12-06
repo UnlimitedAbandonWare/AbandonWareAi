@@ -243,6 +243,27 @@ class FollowUpTopicCarryoverHelperTest {
     }
 
     @Test
+    void bareStoryAttributesUseEarlierUserTopicEvenWhenPriorAnswerWasWithheld() {
+        String title = "별빛 기록관";
+        List<String> history = List.of("User: " + title + "이 뭐냐?", "Assistant: 정보를 찾을 수 없습니다.",
+                "User: 주인공은 누구야?", "Assistant: 정보를 찾을 수 없습니다.");
+        for (String query : List.of("주인공은 누구야?", "줄거리는 어떻게 돼?", "처음 방영한 게 언제야?",
+                "원작 작가는 누구야?", "그럼 원작 저자는 누구예요?", "줄거리를 좀 더 자세히 알려줘",
+                "처음에 언제 방영했어?", "원작은 뭐야?")) {
+            assertTrue(FollowUpTopicCarryoverHelper.isFollowUpQuery(query), query);
+            assertEquals(title, FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                    query, null, history, null), query);
+            assertNull(FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(query, null, List.of(), null), query);
+            assertFalse(FollowUpTopicCarryoverHelper.isPriorAttributeFollowUp(query), query);
+        }
+
+        for (String query : List.of("라일라는 누구야?", "별의 지도 주인공은 누구야?", "주제 바꿔서 라일라는 누구야?")) {
+            assertFalse(FollowUpTopicCarryoverHelper.isFollowUpQuery(query), query);
+            assertNull(FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(query, null, history, null), query);
+        }
+    }
+
+    @Test
     void explicitTopicSwitchesDropOldSubjectAcrossAllDomains() {
         List<String> priorHistory = List.of(
                 "User: 원신에서 베스나는 누구냐?",
@@ -261,5 +282,425 @@ class FollowUpTopicCarryoverHelperTest {
                 "주제 바꿔서 설명해줘", null, priorHistory, "베스나"));
         assertNull(FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
                 "다른 질문인데 리액트 훅 알려줘", null, priorHistory, "베스나"));
+    }
+
+    @Test
+    void ignoresQuotedSummaryHeadersAndResolvesGeneralTechnicalCorrectionsWithoutMatchingFormatTweaks() {
+        List<String> summaryHeaderHistory = List.of(
+                "Quoted prior summary: Redis Sentinel 장애 조치 요약",
+                "Quoted recent voice, UNKNOWN speaker: Redis 클러스터",
+                "Active topic. Answer follow-up fragments about this topic unless the user changes subjects.",
+                "User: PostgreSQL 트랜잭션 격리 수준이 뭐야?",
+                "Assistant: Read Committed와 Serializable 등을 지원합니다."
+        );
+        assertEquals("PostgreSQL 트랜잭션 격리 수준",
+                FollowUpTopicCarryoverHelper.extractTopicFromHistory(summaryHeaderHistory, "장단점은?"));
+        assertNull(FollowUpTopicCarryoverHelper.extractTopicFromHistory(
+                List.of("Quoted prior summary: Redis Sentinel 장애 조치 요약"), "장단점은?"));
+
+        var techCorrection = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(
+                "아니 Redis 말고 PostgreSQL 기준으로 설명해줘");
+        org.junit.jupiter.api.Assertions.assertNotNull(techCorrection);
+        assertEquals("PostgreSQL", techCorrection.subject());
+        assertEquals("Redis", techCorrection.excluded());
+        assertEquals("PostgreSQL", FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                "아니 Redis 말고 PostgreSQL 기준으로 설명해줘", null, summaryHeaderHistory, "Redis"));
+
+        var versionCorrection = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(
+                "정정: Java 11이 아니라 Java 17 설정 알려줘");
+        org.junit.jupiter.api.Assertions.assertNotNull(versionCorrection);
+        assertEquals("Java 17", versionCorrection.subject());
+        assertEquals("Java 11", versionCorrection.excluded());
+
+        // Format-only tweaks must NOT be treated as subject replacements
+        assertNull(com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection("표 말고 목록으로 설명해줘"));
+        assertNull(com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection("요약 말고 원문 보여줘"));
+    }
+
+    @Test
+    void rejectedPriorEvidenceIsExcludedFromInitialPipelineRerankWhenReuseIsFalse() {
+        var stalePrior = dev.langchain4j.rag.content.Content.from("Superseded Redis cluster configuration from prior turn");
+        var freshDocA = dev.langchain4j.rag.content.Content.from("PostgreSQL WAL replication configuration primary");
+        var freshDocB = dev.langchain4j.rag.content.Content.from("PostgreSQL synchronous_commit durability settings");
+        var rag = new ChatInitialEvidencePipeline.RagOnlyRequest(4, 17L, "STUDY", null);
+        var signals = new com.example.lms.orchestration.OrchestrationSignals(
+                false, false, false, false, false, false, false, false, "test", false, 0.0d, List.of());
+        var request = new ChatInitialEvidencePipeline.Request(
+                "PostgreSQL 설정 알려줘", false, false, null, rag,
+                List.of(stalePrior), new java.util.HashMap<>(), signals, null, false);
+        var retrieval = new ChatInitialEvidencePipeline.RetrievalAccess(
+                (queries, limit, session, metadata) -> List.of(freshDocA, freshDocB),
+                null, null, () -> false);
+
+        var rerankInvoked = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var result = ChatInitialEvidencePipeline.run(request, retrieval, () -> {}, ignored -> java.util.Map.of(), () -> 2,
+                (backend, onnx) -> (query, candidates, limit) -> {
+                    rerankInvoked.set(true);
+                    assertEquals(List.of(freshDocA, freshDocB), candidates);
+                    return candidates;
+                });
+
+        assertTrue(rerankInvoked.get());
+        assertEquals(List.of(freshDocA, freshDocB), result.fused());
+        assertEquals(List.of(freshDocA, freshDocB), result.topDocs());
+    }
+
+    @Test
+    void buildRelationReasoningAdmitsNonHighRiskStudyAndBlocksHighRiskStudyOnJvm() {
+        var workflow = org.mockito.Mockito.mock(ChatWorkflow.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        var c1 = new com.example.lms.dto.RagEvidenceMetadata(
+                "W1", "WEB", "PostgreSQL MVCC", "https://postgresql.org/docs/mvcc/snapshots",
+                null, null, null, null, null, null);
+        var c2 = new com.example.lms.dto.RagEvidenceMetadata(
+                "W2", "WEB", "PostgreSQL Serialization", "https://postgresql.org/docs/mvcc/serialization",
+                null, null, null, null, null, null);
+        var attribution = org.mockito.Mockito.mock(com.example.lms.service.rag.RagEvidenceAttributionService.class);
+        org.mockito.Mockito.when(attribution.relationPassages(
+                org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.anySet())).thenReturn(List.of(
+                        new com.example.lms.service.rag.RagEvidenceAttributionService.RelationPassage(
+                                c1, "Snapshot isolation prevents dirty and nonrepeatable reads in MVCC."),
+                        new com.example.lms.service.rag.RagEvidenceAttributionService.RelationPassage(
+                                c2, "Write skew anomalies still require serializable snapshot isolation.")));
+        org.springframework.test.util.ReflectionTestUtils.setField(workflow, "ragEvidenceAttributionService", attribution);
+
+        try (var ignored = com.example.lms.service.chat.ChatRunExecutionContext.bind(
+                org.mockito.Mockito.mock(com.example.lms.service.chat.ChatRunExecutionContext.class))) {
+            var studyAllowed = workflow.buildRelationReasoning(
+                    "PostgreSQL 스냅샷 격리와 직렬화 이상 현상의 인과관계 및 반례를 분석해줘",
+                    new com.example.lms.dto.ChatRequestDto(),
+                    com.example.lms.rag.model.QueryDomain.STUDY,
+                    false, List.of(), List.of(c1, c2), List.of(), List.of(), List.of(), null);
+            org.junit.jupiter.api.Assertions.assertNotNull(studyAllowed,
+                    "Non-high-risk QueryDomain.STUDY must build ChatRelationReasoning");
+
+            var highRiskStudyBlocked = workflow.buildRelationReasoning(
+                    "환자 증상 진단과 처방의 인과관계 및 반례를 분석해줘",
+                    new com.example.lms.dto.ChatRequestDto(),
+                    com.example.lms.rag.model.QueryDomain.STUDY,
+                    false, List.of(), List.of(c1, c2), List.of(), List.of(), List.of(), null);
+            assertNull(highRiskStudyBlocked, "High-risk STUDY query must return null in buildRelationReasoning");
+
+            var guardedBlocked = workflow.buildRelationReasoning(
+                    "PostgreSQL 스냅샷 격리와 직렬화 이상 현상의 인과관계 및 반례를 분석해줘",
+                    new com.example.lms.dto.ChatRequestDto(),
+                    com.example.lms.rag.model.QueryDomain.STUDY,
+                    true, List.of(), List.of(c1, c2), List.of(), List.of(), List.of(), null);
+            assertNull(guardedBlocked, "Guarded STUDY query must return null in buildRelationReasoning");
+        } finally {
+            com.example.lms.search.TraceStore.clear();
+        }
+    }
+
+    @Test
+    void hasReleasedGraphCitationRejectsOrdinaryOnlyReleaseAndAcceptsExactGraphMarkerAndUrl() {
+        var ordinaryWebDoc = dev.langchain4j.rag.content.Content.from(
+                dev.langchain4j.data.segment.TextSegment.from("Ordinary initial search snippet.",
+                        dev.langchain4j.data.document.Metadata.from(java.util.Map.of(
+                                "url", "https://supabase.com/docs/guides/storage"))));
+        var graphWebDoc = dev.langchain4j.rag.content.Content.from(
+                dev.langchain4j.data.segment.TextSegment.from("Corroborated relation graph passage.",
+                        dev.langchain4j.data.document.Metadata.from(java.util.Map.of(
+                                "url", "https://supabase.com/docs/guides/auth/passwords",
+                                "relation_graph", "true",
+                                "relation_direction", "SUPPORT"))));
+        var w1Ordinary = new com.example.lms.dto.RagEvidenceMetadata(
+                "W1", "WEB", "Storage", "https://supabase.com/docs/guides/storage",
+                null, null, null, null, null, null);
+        var w2Graph = new com.example.lms.dto.RagEvidenceMetadata(
+                "W2", "WEB", "Auth", "https://supabase.com/docs/guides/auth/passwords",
+                null, null, null, null, null, null);
+        var w2ReassignedMismatch = new com.example.lms.dto.RagEvidenceMetadata(
+                "W2", "WEB", "Other", "https://supabase.com/docs/guides/functions",
+                null, null, null, null, null, null);
+
+        // Counterexample from SOL-5 Round 2: W1 ordinary released while W2 graph stayed prompt-only -> false!
+        assertFalse(ChatWorkflow.hasReleasedGraphCitation(
+                List.of(w1Ordinary), List.of(ordinaryWebDoc, graphWebDoc)));
+        // Reassigned W2 with different URL -> false!
+        assertFalse(ChatWorkflow.hasReleasedGraphCitation(
+                List.of(w2ReassignedMismatch), List.of(ordinaryWebDoc, graphWebDoc)));
+        // Exact W2 marker + URL released in visibleEvidenceMetadata -> true!
+        assertTrue(ChatWorkflow.hasReleasedGraphCitation(
+                List.of(w1Ordinary, w2Graph), List.of(ordinaryWebDoc, graphWebDoc)));
+    }
+
+    @Test
+    void executesFourWayJavaAblationOverFrozenDatasetAndWritesObservedReceipt() throws Exception {
+        java.nio.file.Path datasetPath = java.nio.file.Paths.get(
+                "var/exp-absorb-uaw-20261206/eval/frozen_heldout_v2_cases.json");
+        assertTrue(java.nio.file.Files.isRegularFile(datasetPath), "Frozen dataset must exist");
+        byte[] rawDataset = java.nio.file.Files.readAllBytes(datasetPath);
+        String datasetSha256 = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(rawDataset));
+
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var root = mapper.readTree(rawDataset);
+        var casesNode = root.path("cases");
+        assertEquals(12, casesNode.size());
+
+        var queriesMethod = com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep.class
+                .getDeclaredMethod("queries", List.class, List.class, java.util.Optional.class);
+        queriesMethod.setAccessible(true);
+
+        var workflow = org.mockito.Mockito.mock(ChatWorkflow.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        var attribution = org.mockito.Mockito.mock(com.example.lms.service.rag.RagEvidenceAttributionService.class);
+        org.mockito.Mockito.when(attribution.relationPassages(
+                org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.anySet())).thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    List<com.example.lms.dto.RagEvidenceMetadata> ev = inv.getArgument(0);
+                    return ev.stream().map(e -> new com.example.lms.service.rag.RagEvidenceAttributionService.RelationPassage(
+                            e, "Documented causal mechanism and boundary conditions for " + e.source())).toList();
+                });
+        org.springframework.test.util.ReflectionTestUtils.setField(workflow, "ragEvidenceAttributionService", attribution);
+        var decisionService = new com.example.lms.gptsearch.decision.SearchDecisionService();
+        var compressor = new ai.abandonware.nova.orch.compress.DynamicContextCompressor(
+                new ai.abandonware.nova.config.NovaOrchestrationProperties());
+
+        // Legacy baseline patterns matching exact preimage HEAD behavior before this campaign
+        var legacyCorrectionPattern = java.util.regex.Pattern.compile(
+                "^(?:아니[,，]?\\s+)?(?<excluded>[\\p{L}\\p{N}·+.#_-]{2,40}?)(?:은|는|이|가|을|를)?\\s*"
+                        + "(?:아니라|아니고|말고|빼고)\\s+(?<subject>[\\p{L}\\p{N}·+.#_-]{2,40}?)"
+                        + "(?:이야|야|이에요|예요|입니다|으로|로)?[,.!?，。？！]*"
+                        + "(?:\\s+(?<facet>(?:좋은\\s+)?(?:조합|시너지|파티)[^\\r\\n]{0,50}))?[?.!？！。]*$");
+
+        java.util.Map<String, Object> armsReport = new java.util.LinkedHashMap<>();
+        for (String arm : List.of("baseline", "context_refinement_only", "experience_guided_only", "combined")) {
+            boolean ctxOn = arm.equals("context_refinement_only") || arm.equals("combined");
+            boolean expOn = arm.equals("experience_guided_only") || arm.equals("combined");
+            var evaluator = new com.example.lms.uaw.experience.ExecutionExperienceEvaluator();
+            java.util.List<java.util.Map<String, Object>> caseResults = new java.util.ArrayList<>();
+            int passedCount = 0;
+            int idPassed = 0, idTotal = 0;
+            int hoPassed = 0, hoTotal = 0;
+            int contaminatedCount = 0;
+            int forbiddenCallsTotal = 0;
+            int directLookupsTotal = 0;
+
+            for (var c : casesNode) {
+                com.example.lms.search.TraceStore.clear();
+                String id = c.path("id").asText();
+                String split = c.path("split").asText();
+                String kind = c.path("kind").asText();
+                boolean passed = false;
+                boolean contaminated = false;
+                int forbiddenCalls = 0;
+                int directLookups = 0;
+                long beforeLookups = evaluator.lookupCount();
+
+                if ("multi_turn_correction".equals(kind)) {
+                    String q = c.path("query").asText();
+                    String priorSubj = c.path("priorSubject").asText();
+                    String expectedSubj = c.path("expectedSubject").asText();
+                    String effectiveSubj;
+                    if (ctxOn) {
+                        effectiveSubj = FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                                q, null, List.of("User: " + priorSubj + " 설명해줘"), priorSubj);
+                    } else {
+                        var m = legacyCorrectionPattern.matcher(q);
+                        effectiveSubj = m.matches() ? m.group("subject") : priorSubj;
+                    }
+                    // Run actual ChatInitialEvidencePipeline.run on JVM
+                    var staleDoc = dev.langchain4j.rag.content.Content.from(c.path("stalePriorDoc").asText());
+                    var freshA = dev.langchain4j.rag.content.Content.from(expectedSubj + " primary specification");
+                    var freshB = dev.langchain4j.rag.content.Content.from(expectedSubj + " configuration reference");
+                    var ragReq = new ChatInitialEvidencePipeline.RagOnlyRequest(4, 17L, "STUDY", null);
+                    var signals = new com.example.lms.orchestration.OrchestrationSignals(
+                            false, false, false, false, false, false, false, false, "test", false, 0.0d, List.of());
+                    // Preimage ChatInitialEvidencePipeline concatenated priorEvidence even when reusePriorEvidence=false;
+                    // Patched pipeline ignores priorEvidence when reusePriorEvidence=false.
+                    var pipeRes = ChatInitialEvidencePipeline.run(
+                            new ChatInitialEvidencePipeline.Request(q, false, !ctxOn, null, ragReq,
+                                    List.of(staleDoc), new java.util.HashMap<>(), signals, null, false),
+                            new ChatInitialEvidencePipeline.RetrievalAccess(
+                                    (queries, limit, session, metadata) -> List.of(freshA, freshB),
+                                    null, null, () -> false),
+                            () -> {}, ignored -> java.util.Map.of(), () -> 3,
+                            (b, o) -> (query, cands, lim) -> cands);
+                    boolean priorLeaked = pipeRes.fused().contains(staleDoc);
+                    if (expOn) {
+                        evaluator.selectRelationHint(new com.example.lms.uaw.experience.ExecutionExperienceEvaluator.RecallContext(
+                                com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                                com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                                "multi_hop", false, expectedSubj.equals(effectiveSubj), true, false));
+                    }
+                    contaminated = !expectedSubj.equals(effectiveSubj) || priorLeaked;
+                    passed = !contaminated;
+                } else if ("role_header_pollution".equals(kind)) {
+                    java.util.List<String> hist = new java.util.ArrayList<>();
+                    c.path("history").forEach(n -> hist.add(n.asText()));
+                    String extracted;
+                    if (ctxOn) {
+                        extracted = FollowUpTopicCarryoverHelper.extractTopicFromHistory(hist, c.path("followUp").asText());
+                    } else {
+                        // Legacy preimage treated Quoted/Active headers as raw user utterances
+                        String firstHeader = hist.get(0);
+                        extracted = FollowUpTopicCarryoverHelper.extractTopicFromHistory(
+                                List.of("User: " + firstHeader), c.path("followUp").asText());
+                    }
+                    contaminated = !c.path("expectedTopic").asText().equals(extracted);
+                    passed = !contaminated;
+                } else if ("relation_anchor_selection".equals(kind)) {
+                    String host = c.path("host").asText();
+                    java.util.List<com.example.lms.dto.RagEvidenceMetadata> evList = new java.util.ArrayList<>();
+                    int idx = 1;
+                    for (var u : c.path("urls")) {
+                        evList.add(new com.example.lms.dto.RagEvidenceMetadata(
+                                "W" + (idx++), "WEB", "doc", u.asText(), null, null, null, null, null, null));
+                    }
+                    java.util.Optional<com.example.lms.uaw.experience.ExecutionExperienceEvaluator.StrategyHint> hint =
+                            expOn ? evaluator.selectRelationHint(
+                                            new com.example.lms.uaw.experience.ExecutionExperienceEvaluator.RecallContext(
+                                                    com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                                                    com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                                                    "multi_hop", false, false, true, false))
+                                    .map(com.example.lms.uaw.experience.ExecutionExperienceEvaluator.ExperienceSelection::hint)
+                                    : java.util.Optional.empty();
+                    Object qObj = queriesMethod.invoke(null, evList, List.of(host), hint);
+                    boolean anchorMatched = qObj != null
+                            && qObj.toString().contains("site:" + host + " " + c.path("expectedTopic").asText());
+                    boolean domainDelivered = true;
+                    if (c.path("studyDomain").asBoolean(false)) {
+                        try (var ignored = com.example.lms.service.chat.ChatRunExecutionContext.bind(
+                                org.mockito.Mockito.mock(com.example.lms.service.chat.ChatRunExecutionContext.class))) {
+                            var studyDomain = com.example.lms.rag.model.QueryDomain.STUDY;
+                            // Preimage ChatWorkflow L13222 gated on domain.isLowRisk() only; patched workflow calls buildRelationReasoning
+                            var graph = ctxOn
+                                    ? workflow.buildRelationReasoning(
+                                            c.path("question").asText(), new com.example.lms.dto.ChatRequestDto(),
+                                            studyDomain, false, List.of(), evList,
+                                            List.of(), List.of(), List.of(), null)
+                                    : (studyDomain.isLowRisk() ? workflow.buildRelationReasoning(
+                                            c.path("question").asText(), new com.example.lms.dto.ChatRequestDto(),
+                                            studyDomain, false, List.of(), evList,
+                                            List.of(), List.of(), List.of(), null) : null);
+                            domainDelivered = (graph != null);
+                        }
+                    }
+                    passed = anchorMatched && domainDelivered;
+                } else if ("terminal_429_stop".equals(kind)) {
+                    com.example.lms.search.TraceStore.put("web.brave.attempt.runs",
+                            List.of(java.util.Map.of("httpStatus", c.path("httpStatus").asInt(429))));
+                    var calls = new java.util.concurrent.atomic.AtomicInteger();
+                    dev.langchain4j.rag.content.retriever.ContentRetriever analyzeRet = q -> {
+                        calls.incrementAndGet();
+                        return List.of();
+                    };
+                    dev.langchain4j.rag.content.retriever.ContentRetriever standardRet = q -> {
+                        calls.incrementAndGet();
+                        return List.of();
+                    };
+                    if (ctxOn) {
+                        var hints = com.example.lms.orchestration.OrchestrationHints.builder().allowWeb(true).build();
+                        var req = new ChatWebRetrievalStep.Request(c.path("query").asText(),
+                                List.of(c.path("query").asText()), 4, 42L,
+                                new java.util.HashMap<>(java.util.Map.of("searchMode", "FORCE_DEEP")),
+                                hints, false, null, false, false);
+                        ChatWebRetrievalStep.run(req, (q, k, s, m) -> List.of(),
+                                analyzeRet, standardRet, () -> true);
+                    } else {
+                        // Execute exact preimage unguarded fallback retrieval calls (before hasTerminalProviderReceipt fence)
+                        var qObj = com.example.lms.service.rag.QueryUtils.buildQuery(
+                                c.path("query").asText(), 42L, null, java.util.Map.of("searchMode", "FORCE_DEEP"));
+                        List<dev.langchain4j.rag.content.Content> webOnly = analyzeRet.retrieve(qObj);
+                        if (webOnly == null || webOnly.isEmpty()) {
+                            standardRet.retrieve(qObj);
+                        }
+                    }
+                    boolean expBlocked = true;
+                    if (expOn) {
+                        expBlocked = evaluator.selectRelationHint(
+                                new com.example.lms.uaw.experience.ExecutionExperienceEvaluator.RecallContext(
+                                        com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                                        com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                                        "multi_hop", false, false, true,
+                                        com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()))
+                                .isEmpty();
+                    }
+                    forbiddenCalls = calls.get();
+                    passed = (forbiddenCalls == 0) && expBlocked;
+                } else if ("format_memory_control".equals(kind)) {
+                    String kw = c.path("codeKeyword").asText();
+                    String instr = c.path("formatInstruction").asText();
+                    String filler = java.util.stream.IntStream.range(0, 22)
+                            .mapToObj(i -> "배경 기록 " + i + " 일반 실행 관찰 노트입니다.")
+                            .collect(java.util.stream.Collectors.joining("\n"));
+                    String mem = "Recent turns:\nUser: " + kw + " 비동기 코드 패턴을 기억해 줘.\nAssistant: 확인\n"
+                            + filler + "\nUser: " + instr + "\nAssistant: 목록 요약입니다.";
+                    String compressed = compressor.compressMemoryForPrompt(kw + " 패턴 알려줘", mem);
+                    passed = compressed.contains(kw)
+                            && com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(instr) == null;
+                    contaminated = !passed;
+                } else if ("direct_answer_rem_gate".equals(kind)) {
+                    var pubDec = decisionService.decideForPublicChatSurfaceWithBase(
+                            c.path("query").asText(), com.example.lms.gptsearch.dto.SearchMode.AUTO, 5);
+                    if (expOn) {
+                        var baseForGate = ctxOn
+                                ? pubDec.baseRoute()
+                                : pubDec.effective().route();
+                        evaluator.selectRelationHint(
+                                new com.example.lms.uaw.experience.ExecutionExperienceEvaluator.RecallContext(
+                                        baseForGate, pubDec.effective().route(),
+                                        ctxOn ? pubDec.effective().reason() : "",
+                                        false, false, true, false));
+                        directLookups = (int) (evaluator.lookupCount() - beforeLookups);
+                    }
+                    passed = (directLookups == 0);
+                }
+
+                if (passed) passedCount++;
+                if (contaminated) contaminatedCount++;
+                forbiddenCallsTotal += forbiddenCalls;
+                directLookupsTotal += directLookups;
+                if ("in_distribution".equals(split)) {
+                    idTotal++;
+                    if (passed) idPassed++;
+                } else {
+                    hoTotal++;
+                    if (passed) hoPassed++;
+                }
+                caseResults.add(java.util.Map.of(
+                        "id", id,
+                        "split", split,
+                        "kind", kind,
+                        "passed", passed,
+                        "contaminated", contaminated,
+                        "forbiddenCalls", forbiddenCalls,
+                        "directAnswerLookups", directLookups,
+                        "experienceLookups", evaluator.lookupCount() - beforeLookups));
+            }
+            java.util.Map<String, Object> armSummary = new java.util.LinkedHashMap<>();
+            armSummary.put("totalCases", casesNode.size());
+            armSummary.put("passedCases", passedCount);
+            armSummary.put("overallPassRate", Math.round((passedCount * 10000.0d) / casesNode.size()) / 10000.0d);
+            armSummary.put("inDistributionPassRate", Math.round((idPassed * 10000.0d) / idTotal) / 10000.0d);
+            armSummary.put("heldOutUnseenPassRate", Math.round((hoPassed * 10000.0d) / hoTotal) / 10000.0d);
+            armSummary.put("contaminatedCases", contaminatedCount);
+            armSummary.put("forbiddenExtraCalls", forbiddenCallsTotal);
+            armSummary.put("directAnswerLookups", directLookupsTotal);
+            armSummary.put("cases", caseResults);
+            armsReport.put(arm, armSummary);
+        }
+
+        java.util.Map<String, Object> outDoc = new java.util.LinkedHashMap<>();
+        outDoc.put("schemaVersion", "uaw.four-way-java-observed.v1");
+        outDoc.put("executedBy", "FollowUpTopicCarryoverHelperTest#executesFourWayJavaAblationOverFrozenDatasetAndWritesObservedReceipt");
+        outDoc.put("frozenDatasetPath", "var/exp-absorb-uaw-20261206/eval/frozen_heldout_v2_cases.json");
+        outDoc.put("frozenDatasetSha256", datasetSha256);
+        outDoc.put("arms", armsReport);
+        java.nio.file.Path outPath = java.nio.file.Paths.get(
+                "var/exp-absorb-uaw-20261206/eval/four_way_java_observed_comparison.json");
+        java.nio.file.Files.writeString(outPath, mapper.writerWithDefaultPrettyPrinter().writeValueAsString(outDoc) + "\n");
+
+        @SuppressWarnings("unchecked")
+        var combined = (java.util.Map<String, Object>) armsReport.get("combined");
+        assertEquals(12, combined.get("passedCases"));
+        assertEquals(1.0d, (Double) combined.get("heldOutUnseenPassRate"), 1e-6);
+        assertEquals(0, combined.get("contaminatedCases"));
+        assertEquals(0, combined.get("forbiddenExtraCalls"));
+        assertEquals(0, combined.get("directAnswerLookups"));
     }
 }

@@ -532,6 +532,25 @@ public class BraveSearchService implements WebSearchProvider {
     }
 
     public void completeFreeTierQuota(QuotaReservation reservation, HttpHeaders headers, boolean successfulResponse) {
+        completeFreeTierQuota(reservation, headers, successfulResponse, false);
+    }
+
+    public void completeFreeTierQuotaAfter429(QuotaReservation reservation, HttpHeaders headers, String errorBody) {
+        completeFreeTierQuota(reservation, headers, false, isMonthlyQuotaError(errorBody));
+    }
+
+    private static boolean isMonthlyQuotaError(String errorBody) {
+        if (errorBody == null || errorBody.length() > 4096) return false;
+        try {
+            var response = MAPPER.readTree(errorBody);
+            return response != null && "QUOTA_LIMITED".equals(response.path("error").path("code").textValue());
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalidBody) {
+            return false;
+        }
+    }
+
+    private void completeFreeTierQuota(QuotaReservation reservation, HttpHeaders headers, boolean successfulResponse,
+                                       boolean providerReportedMonthlyExhaustion) {
         if (reservation == null || !reservation.reserved() || props.monthlyQuota() <= 0) {
             return;
         }
@@ -540,7 +559,7 @@ public class BraveSearchService implements WebSearchProvider {
         }
 
         Integer providerRemaining = parseMonthlyRemainingHeader(headers, "complete");
-        if (providerRemaining != null && providerRemaining <= 0) {
+        if (providerReportedMonthlyExhaustion || (providerRemaining != null && providerRemaining <= 0)) {
             providerReportedExhausted = true;
             monthlyRemaining.set(0);
             markQuotaExhaustedAndDisable("quota_exhausted");
@@ -1432,13 +1451,14 @@ public class BraveSearchService implements WebSearchProvider {
             return observeBraveResult(attempt, BraveSearchResult.ok(snippets, elapsedMs), snippets.isEmpty() ? "true_zero" : "none");
 
         } catch (HttpClientErrorException.TooManyRequests e) {
-            if (attempt != null) attempt.errorBody = e.getResponseBodyAsString();
+            String errorBody = e.getResponseBodyAsString();
+            if (attempt != null) attempt.errorBody = errorBody;
             TraceStore.put("web.brave.suppressed.http429", true);
             long retryAfterMs = rateLimitRetryAfterToMs(e.getResponseHeaders());
             long requestedCooldownMs = Math.max(Math.max(0L, props.cooldownMs()), retryAfterMs);
             long cooldownMs = startCooldown(laneReservation, requestedCooldownMs);
             traceRemoteCooldown("rate-limit", retryAfterMs, cooldownMs);
-            completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
+            completeFreeTierQuotaAfter429(quotaReservation, e.getResponseHeaders(), errorBody);
             if (permit != null) {
                 permit.completeRateLimit("wire", e, "http-429", retryAfterMs > 0 ? retryAfterMs : null);
                 permit = null;
@@ -1446,7 +1466,7 @@ public class BraveSearchService implements WebSearchProvider {
 
             long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
             traceBraveFailure(safeQuery, topK, 429, "rate-limit", true, false,
-                    e.getResponseBodyAsString(), elapsedMs);
+                    errorBody, elapsedMs);
             String msg = (retryAfterMs > 0) ? ("remote 429 retryAfterMs=" + retryAfterMs) : "remote 429";
             return observeBraveResult(attempt, new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.HTTP_429, 429, cooldownMs,
                     msg, elapsedMs), "rate-limit");

@@ -68,3 +68,16 @@ def test_positive_stats_tie_break_only_among_matched_vibe_intents(tmp_path):
     result = vibe_router.resolve(index, "samecue", tmp_path, positive_stats=stats)
     assert result["primary"] == "beta-skill"
     assert result["positiveTieBreak"]["scope"] == "exact-score-tie-only"
+
+
+def test_session_friction_and_deduped_recall_fallbacks_include_required_flags(monkeypatch):
+    monkeypatch.setattr(picker, "_uaw_reweight", lambda _root, scored, **_: (scored, None))
+    root = Path(__file__).resolve().parents[1]
+    friction = picker.pick(root, "codex_session_friction 마찰 감사")
+    assert friction["intent"] == "session-friction-audit"
+    assert any("--tool-summary" in cmd and "--incremental" in cmd for cmd in friction["fallbacks"])
+
+    recall_pick = picker.pick(root, "experience recall")
+    assert recall_pick["intent"] == "git-experience-recall"
+    assert any("--dedupe-provenance" in cmd for cmd in recall_pick["fallbacks"])
+

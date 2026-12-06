@@ -21,6 +21,8 @@ import com.example.lms.service.ChatHistoryService.RecentHistoryTurn;
 import com.example.lms.service.FollowUpTopicCarryoverHelper;
 import com.example.lms.service.NoEvidenceChatFallback;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.rag.extract.RequestedSourceUrl;
+import com.example.lms.util.HashUtil;
 import com.example.lms.domain.enums.AnswerMode;
 import com.example.lms.domain.enums.MemoryMode;
 import com.example.lms.guard.ConversationFrameV1;
@@ -897,12 +899,12 @@ public class StandardPromptBuilder implements PromptBuilder {
         } else if (ctx != null && ctx.unresolvedEntityIdentity() && !citableEvidenceAvailable) {
             sb.append(unresolvedEntityIdentityNoEvidenceInstructions(ctx));
         } else if (generalBackgroundAllowed) {
-            sb.append("### INSTRUCTIONS: Answer the general question directly in the user's language. "
-                    + "Use and cite retrieved passages only when their marker is listed in CITABLE EVIDENCE METADATA and directly supports a claim. "
+            sb.append("### INSTRUCTIONS: Answer the general question directly and helpfully in the user's language. "
+                    + "Use and cite retrieved passages ONLY when their marker is listed in CITABLE EVIDENCE METADATA and directly supports a claim you make — omit unused sources and URLs. "
                     + (Boolean.FALSE.equals(ctx.ragEnabled())
                             ? "Use established general knowledge at the requested level of detail, "
-                            : "When the results cannot answer the question, give a concise answer from established general knowledge, ")
-                    + "state any uncertainty, and leave out citations and URLs for that background.\n");
+                                : "When search results are empty, failed, or do not directly cover the question, give a concise answer from established general knowledge rather than refusing with evidence_needed alone, ")
+                        + "state any uncertainty clearly, and leave out citations and URLs for that background.\n");
         } else if (!citableEvidenceAvailable && sourceConstrained) {
             sb.append("### INSTRUCTIONS: Use only relevant passages permitted by the requested source scope to support the answer. Say which points remain unconfirmed and do not invent citations.\n");
         } else if (!hasPromptEvidence(ctx)) {
@@ -1195,8 +1197,61 @@ public class StandardPromptBuilder implements PromptBuilder {
 
         if (ctx != null) {
             sb.append(com.example.lms.prompt.pose.ModelLoadoutResolver.renderInstructions(ctx.resolvedLoadout()));
+            appendBareDocumentInstructions(sb, ctx, safeQuery);
+            appendActiveConstraintDirectives(sb);
         }
         return sb.toString();
+    }
+
+    private static void appendActiveConstraintDirectives(StringBuilder sb) {
+        String outputFormat = Objects.toString(TraceStore.get("chat.routing.constraint.outputFormat"), "");
+        String coverage = Objects.toString(TraceStore.get("chat.routing.constraint.coverage"), "");
+        boolean uncertaintyDisclosure = Boolean.TRUE.equals(TraceStore.get("chat.routing.constraint.uncertaintyDisclosure"));
+        boolean noMutation = Boolean.TRUE.equals(TraceStore.get("chat.routing.constraint.noSourceMutation"));
+
+        List<String> lines = new ArrayList<>();
+        if ("TABLE".equals(outputFormat)) {
+            lines.add("- Honor the user's final format choice: present the core answer using a clean Markdown table.");
+        } else if ("NUMBERED_STEPS".equals(outputFormat)) {
+            lines.add("- Honor the user's final format choice: organize the core answer as a numbered step-by-step list.");
+        } else if ("JSON".equals(outputFormat)) {
+            lines.add("- Honor the user's final format choice: return valid JSON matching the user's request.");
+        }
+        if ("ALL_REQUESTED_ESSENTIALS".equals(coverage)) {
+            lines.add("- Even when keeping the response concise, include all essential decision criteria and caveats requested by the user.");
+        }
+        if (uncertaintyDisclosure) {
+            lines.add("- External search was explicitly disabled for a time-sensitive topic: clearly state temporal/verification limits instead of asserting unverified current facts.");
+        }
+        if (noMutation) {
+            lines.add("- Do NOT claim or attempt repository file modifications; provide explanation/guidance only.");
+        }
+        if (!lines.isEmpty()) {
+            sb.append("\n### ACTIVE TURN CONSTRAINTS\n");
+            for (String line : lines) {
+                sb.append(line).append('\n');
+            }
+        }
+    }
+
+    private static void appendBareDocumentInstructions(StringBuilder instructions, PromptContext context, String query) {
+        String input = query.strip();
+        if (!input.matches("(?i)https?://\\S+") || RequestedSourceUrl.fromQuery(input) == null
+                || context.evidence().size() != 1) return;
+        RagEvidenceMetadata source = context.evidence().get(0);
+        if (source == null || !"WEB".equals(source.kind()) || source.source() == null || source.marker() == null
+                || !("FETCHED".equals(Objects.toString(TraceStore.get("web.origin.fetchOutcome"))))
+                || !HashUtil.sha256(source.source()).equals(TraceStore.get("web.origin.boundLocator"))) return;
+
+        TraceStore.put("prompt.requestedDocumentOverview", true);
+        instructions.append("""
+
+                ### USER-SUPPLIED DOCUMENT
+                - When the user enters only a URL, give a short overview of the selected document. This scope takes priority over the optional section outline and minimum length.
+                - Identify its title and explain its stated purpose in one or two plain factual sentences. If the purpose is not explicit, give only what the passage establishes.
+                - Cite the supplied passage directly after each factual sentence. Use only information explicitly stated there.
+                - Omit inferred architecture, implementation, status, features, comparisons, and suggested next actions.
+                """);
     }
 
     private static String unresolvedEntityIdentityNoEvidenceInstructions(PromptContext ctx) {
@@ -1206,7 +1261,8 @@ public class StandardPromptBuilder implements PromptBuilder {
                 + "\". Do NOT commit to a single homonym, foreign-language dictionary translation, or fictional character/team "
                 + "solely from pretraining knowledge. State what cannot be confirmed in the user's language. "
                 + "An alternative spelling, alias, translation, or transcription may help explain the uncertainty; "
-                + "present these only as possibilities when useful. Use clues already supplied in the question, conversation, "
+                + "present these only as possibilities when useful, and briefly summarize likely distinct meanings labeled as unconfirmed rather than returning a bare refusal. "
+                + "Use clues already supplied in the question, conversation, "
                 + "or attachment observations. Ask a brief clarifying question only if an essential clue is still missing after "
                 + "permitted research. Do not guess attributes, invent URLs, or claim that a search completed.\n";
     }
@@ -1506,6 +1562,22 @@ public class StandardPromptBuilder implements PromptBuilder {
         }
     }
 
+    /** Uses one contiguous origin window for generation and verification. */
+    public static String requestedSourceExcerpt(Content content) {
+        var segment = content.textSegment();
+        var metadata = segment.metadata();
+        if (!"requested_document".equals(metadata.getString("provider"))
+                && !"true".equals(metadata.getString("publisherOriginExcerpt"))) {
+            return null;
+        }
+        String text = RagEvidenceAttributionService.stripEvidenceDirectives(segment.text()).strip();
+        int end = Math.min(1_200, text.length());
+        if (end < text.length() && Character.isSurrogatePair(text.charAt(end - 1), text.charAt(end))) {
+            end--;
+        }
+        return text.substring(0, end).stripTrailing();
+    }
+
     private static String safeWebSnippet(Content content, PromptContext context, int webIndex) {
         if (content == null || context == null || context.evidence() == null) {
             return safeSnippet(content);
@@ -1520,6 +1592,12 @@ public class StandardPromptBuilder implements PromptBuilder {
                 return safeSnippet(content);
             }
             boolean locatorRendered = promotedWebCitation(content, context, webIndex) != null;
+            if (locatorRendered) {
+                String exactExcerpt = requestedSourceExcerpt(content);
+                if (exactExcerpt != null) {
+                    return exactExcerpt;
+                }
+            }
             String text = segment.text().strip();
             String trailer = "\n\n[출처] " + url;
             if (locatorRendered && text.endsWith(trailer)) {

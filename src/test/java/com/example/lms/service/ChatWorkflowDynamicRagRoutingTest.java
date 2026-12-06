@@ -325,7 +325,7 @@ class ChatWorkflowDynamicRagRoutingTest {
                 "verification_insufficient_guidance", true, false, false);
         var hold = new ChatWorkflow.FinalVerificationReleaseDecision("Claim binding unresolved", "HOLD",
                 "claim_source_binding_unresolved", false, false, false);
-        String draft = "The sensor measures humidity using a capacitive element that changes with moisture.";
+        String draft = "The sensor measures humidity using a capacitive element that changes with moisture [W1].";
         String question = "How does the sensor work?";
         try {
             for (var base : List.of(insufficient, hold)) {

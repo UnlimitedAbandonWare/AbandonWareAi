@@ -15,8 +15,9 @@ def _wire_bytes(packet):
 
 @pytest.fixture
 def cockpit(monkeypatch):
-    for name in ("preflight", "scope_lease", "cockpit", "memsync", "checkpoint"):
+    for name in ("preflight", "scope_lease", "memsync", "checkpoint"):
         monkeypatch.setattr(cli, f"check_{name}", lambda *args: {"status": "ok"})
+    monkeypatch.setattr(cli, "check_cockpit", lambda root, codex_home, *, probe_chat=True: {"status": "ok"})
     recall = Mock(return_value={"matches": [{"commitSha": "a" * 40}]})
     monkeypatch.setitem(sys.modules, "git_experience_recall", Mock(recall=recall))
     # Replace the subprocess boundary so the unit fixture controls both the

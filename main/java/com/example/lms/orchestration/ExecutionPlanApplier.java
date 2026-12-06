@@ -40,6 +40,9 @@ public class ExecutionPlanApplier {
         return plan;
     }
 
+    private static final String MANAGED_KEYS_SLOT = "__executionPlan.managedKeys";
+    private static final String CALLER_ORIGINALS_SLOT = "__executionPlan.callerOriginals";
+
     private StrategyConflictResolver.Signals deriveSignals(
             GuardContext ctx,
             OrchestrationSignals orchestrationSignals) {
@@ -55,28 +58,56 @@ public class ExecutionPlanApplier {
                 || traceDouble("extremez.risk.contradictionScore", 0.0d) >= CONTRADICTION_THRESHOLD
                 || traceDouble("rag.contradiction.score", 0.0d) >= CONTRADICTION_THRESHOLD;
 
+        // Do not read routing.trigger.highRiskTail here: StrategyConflictResolver writes that trace key itself,
+        // which otherwise self-latches highRiskTail across subsequent stage re-evaluations.
         boolean highRiskTail = (orchestrationSignals != null && orchestrationSignals.highRisk())
                 || (ctx != null && ctx.isHighRiskQuery())
-                || traceBool("highRiskTail")
-                || traceBool("routing.trigger.highRiskTail");
+                || traceBool("highRiskTail");
 
         return new StrategyConflictResolver.Signals(lowRecall, lowAuthority, contradiction, highRiskTail);
     }
 
+    @SuppressWarnings("unchecked")
     private static void applyOverrides(GuardContext ctx, ExecutionPlan plan, DualGearPolicy.Decision gearDecision) {
         if (ctx == null || plan == null) {
             return;
         }
+
+        java.util.Map<String, Object> rawOverrides = ctx.getPlanOverrides();
+        Object prevManagedObj = rawOverrides.get(MANAGED_KEYS_SLOT);
+        if (prevManagedObj instanceof java.util.Set<?> prevManaged) {
+            for (Object keyObj : new java.util.ArrayList<>(prevManaged)) {
+                if (keyObj instanceof String k) {
+                    rawOverrides.remove(k);
+                }
+            }
+        }
+        java.util.Map<String, Object> callerOriginals;
+        Object prevOriginalsObj = rawOverrides.get(CALLER_ORIGINALS_SLOT);
+        if (prevOriginalsObj instanceof java.util.Map<?, ?> prevOriginals) {
+            callerOriginals = new java.util.concurrent.ConcurrentHashMap<>();
+            for (var entry : prevOriginals.entrySet()) {
+                if (entry.getKey() instanceof String k && entry.getValue() != null) {
+                    rawOverrides.put(k, entry.getValue());
+                    callerOriginals.put(k, entry.getValue());
+                }
+            }
+        } else {
+            callerOriginals = new java.util.concurrent.ConcurrentHashMap<>();
+        }
+        java.util.Set<String> managedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        rawOverrides.put(MANAGED_KEYS_SLOT, managedKeys);
+        rawOverrides.put(CALLER_ORIGINALS_SLOT, callerOriginals);
 
         ctx.putPlanOverride("executionPlan.primaryMode", plan.primaryMode().name());
         ctx.putPlanOverride("executionPlan.triggers", plan.triggers());
         ctx.putPlanOverride("executionPlan.stages", plan.stages());
         ctx.putPlanOverride("routing.executionPlan.primaryMode", plan.primaryMode().name());
 
-        plan.knobs().forEach(ctx::putPlanOverride);
-        applyDualGear(ctx, gearDecision);
+        plan.knobs().forEach((k, v) -> putManaged(ctx, managedKeys, callerOriginals, k, v));
+        applyDualGear(ctx, managedKeys, callerOriginals, gearDecision);
         if (plan.primaryMode() != ExecutionPlan.PrimaryMode.NORMAL) {
-            ctx.putPlanOverride("cancelShield.breadcrumb", true);
+            putManaged(ctx, managedKeys, callerOriginals, "cancelShield.breadcrumb", true);
         }
 
         ctx.putPlanOverride("extremeZ.enabled", plan.extremeZEnabled());
@@ -87,26 +118,28 @@ public class ExecutionPlanApplier {
         ctx.putPlanOverride("hypernova.executionPlan", plan.hypernovaEnabled());
 
         if (plan.extremeZEnabled()) {
-            ctx.putPlanOverride("extremeZ.skipWhenStrikeMode", false);
-            ctx.putPlanOverride("extremeZ.skipWhenWebRateLimited", false);
-            ctx.putPlanOverride("extremeZ.skipWhenAuxDown", false);
-            putMax(ctx, "extremeZ.maxSubQueries", 8);
-            putMax(ctx, "expand.queryBurst.count", 6);
-            putMax(ctx, "extremeZ.maxMergedDocs", 24);
-            putMax(ctx, "extremeZ.budgetMs", 2200);
+            // Respect strike-mode, 429 web rate-limit, and aux-down circuit breakers even in ExtremeZ mode.
+            putMaxManaged(ctx, managedKeys, callerOriginals, "extremeZ.maxSubQueries", 8);
+            putMaxManaged(ctx, managedKeys, callerOriginals, "expand.queryBurst.count", 6);
+            putMaxManaged(ctx, managedKeys, callerOriginals, "extremeZ.maxMergedDocs", 24);
+            putMaxManaged(ctx, managedKeys, callerOriginals, "extremeZ.budgetMs", 2200);
         }
 
         if (plan.overdriveEnabled()) {
-            ctx.putPlanOverride("overdrive.aggressive", true);
-            ctx.putPlanOverride("overdrive.reason", "executionPlan");
+            putManaged(ctx, managedKeys, callerOriginals, "overdrive.aggressive", true);
+            putManaged(ctx, managedKeys, callerOriginals, "overdrive.reason", "executionPlan");
         }
 
         if (plan.hypernovaEnabled()) {
-            ctx.putPlanOverride("gateChain.highRiskTail.strict", true);
+            putManaged(ctx, managedKeys, callerOriginals, "gateChain.highRiskTail.strict", true);
         }
     }
 
-    private static void applyDualGear(GuardContext ctx, DualGearPolicy.Decision gearDecision) {
+    private static void applyDualGear(
+            GuardContext ctx,
+            java.util.Set<String> managedKeys,
+            java.util.Map<String, Object> callerOriginals,
+            DualGearPolicy.Decision gearDecision) {
         if (ctx == null || gearDecision == null) {
             return;
         }
@@ -115,14 +148,43 @@ public class ExecutionPlanApplier {
         ctx.putPlanOverride("dualGear.baseline.topP", gearDecision.baselineGear().topP());
         ctx.putPlanOverride("dualGear.gachaVariants", gearDecision.gachaVariants());
         if (!gearDecision.gachaVariants().isEmpty()) {
-            ctx.putPlanOverride("queryBurst.gachaVariants", gearDecision.gachaVariants());
-            ctx.putPlanOverride("extremeZ.gachaVariants", gearDecision.gachaVariants());
+            putManaged(ctx, managedKeys, callerOriginals, "queryBurst.gachaVariants", gearDecision.gachaVariants());
+            putManaged(ctx, managedKeys, callerOriginals, "extremeZ.gachaVariants", gearDecision.gachaVariants());
         }
     }
 
-    private static void putMax(GuardContext ctx, String key, int floor) {
+    private static void putManaged(
+            GuardContext ctx,
+            java.util.Set<String> managedKeys,
+            java.util.Map<String, Object> callerOriginals,
+            String key,
+            Object value) {
+        if (key == null || key.isBlank() || value == null) {
+            return;
+        }
+        Object existingVal = ctx.getPlanOverrides().get(key);
+        if (existingVal == null) {
+            managedKeys.add(key);
+        } else if (!managedKeys.contains(key)) {
+            callerOriginals.putIfAbsent(key, existingVal);
+        }
+        ctx.putPlanOverride(key, value);
+    }
+
+    private static void putMaxManaged(
+            GuardContext ctx,
+            java.util.Set<String> managedKeys,
+            java.util.Map<String, Object> callerOriginals,
+            String key,
+            int floor) {
+        Object existingVal = ctx.getPlanOverrides().get(key);
         int existing = ctx.planInt(key, Integer.MIN_VALUE);
         if (existing == Integer.MIN_VALUE || existing < floor) {
+            if (existingVal == null) {
+                managedKeys.add(key);
+            } else if (!managedKeys.contains(key)) {
+                callerOriginals.putIfAbsent(key, existingVal);
+            }
             ctx.putPlanOverride(key, floor);
         }
     }

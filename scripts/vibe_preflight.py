@@ -416,16 +416,20 @@ def tool_pick_route(doc):
     else:
         skill = None
     intent = doc.get("intent")
-    source = "static" if skill else "none"
     fallback = doc.get("routerFallback")
-    if (raw_skill is None and isinstance(fallback, dict)
-            and fallback.get("status") == "resolved"):
-        primary = str(fallback.get("primary") or "").strip()
-        if primary:
-            skill = primary
-            source = "router-fallback"
-            if not intent:
-                intent = fallback.get("intent")
+    match_status = str(doc.get("matchStatus") or "").strip()
+    primary = str(fallback.get("primary") or "").strip() if isinstance(fallback, dict) else ""
+    fallback_resolved = (isinstance(fallback, dict) and fallback.get("status") == "resolved"
+                         and bool(primary))
+    fallback_owned = fallback_resolved and (
+        raw_skill is None
+        or (match_status in ("static-no-match-atf-hit", "static-and-atf-no-match")
+            and skill == primary)
+    )
+    if fallback_owned:
+        return {"intent": intent or fallback.get("intent"),
+                "skill": primary, "routeSource": "router-fallback"}
+    source = "static" if skill else "none"
     return {"intent": intent, "skill": skill, "routeSource": source}
 
 

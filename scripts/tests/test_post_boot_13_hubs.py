@@ -447,6 +447,116 @@ class TestPostBoot13Hubs(unittest.TestCase):
                     server.server_close()
                     thread.join(timeout=2)
 
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_waverunner_heartbeat_corroborates_s4u_access_limit_and_rejects_finished_or_stale(self):
+        import datetime as dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            hub_dir = base / 'waverunner'
+            (hub_dir / 'data').mkdir(parents=True, exist_ok=True)
+            (hub_dir / 'logs').mkdir(parents=True, exist_ok=True)
+            state_path = hub_dir / 'data' / 'wave-runner.state.json'
+            log_path = hub_dir / 'logs' / 'wave-runner.log'
+            write_json(state_path, {'items': {'D01': {'status': 'DONE'}}, 'final': ''})
+            now_local = dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            log_path.write_text(f"{now_local} D01 not started: already_ran\n", encoding='utf-8')
+
+            hub = behavior_hub('MemHubWaveRunner', False, base)
+            hub['health'] = {
+                'kind': 'process',
+                'processName': 'powershell.exe',
+                'commandLineContains': 'pb13-waverunner-not-in-procs-' + uuid.uuid4().hex,
+                'required': True,
+                'simulatedProcesses': [{'ProcessId': 7488, 'CommandLine': None}],
+                'heartbeatStatePath': 'data\\wave-runner.state.json',
+                'heartbeatLogPath': 'logs\\wave-runner.log',
+                'heartbeatMaxAgeSeconds': 300,
+            }
+            hub['launcher']['workingDirectory'] = str(hub_dir)
+            config_path = write_behavior_config(base / 'hubs.json', base, [hub], max_attempts=2)
+            state = base / 'state'
+
+            dry_fresh = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, dry_fresh.returncode, dry_fresh.stderr + dry_fresh.stdout)
+            self.assertTrue(self.output_json(dry_fresh)['hubs'][0]['health']['healthy'])
+
+            fresh = self.run_ctl(['-Ensure', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, fresh.returncode, fresh.stderr + fresh.stdout)
+            fresh_payload = self.output_json(fresh)
+            self.assertEqual('attach-healthy', fresh_payload['results'][0]['action'])
+            self.assertTrue(fresh_payload['results'][0]['healthy'])
+            self.assertEqual(0, fresh_payload['startedCount'])
+
+            # Readable non-matching CommandLine must stay unhealthy even if heartbeat is fresh.
+            hub['health']['simulatedProcesses'] = [{'ProcessId': 7488, 'CommandLine': 'powershell.exe -File unrelated.ps1'}]
+            write_behavior_config(config_path, base, [hub], max_attempts=2)
+            visible_mismatch = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, visible_mismatch.returncode, visible_mismatch.stderr + visible_mismatch.stdout)
+            self.assertFalse(self.output_json(visible_mismatch)['hubs'][0]['health']['healthy'])
+
+            # Restore Null CommandLine visibility limitation, then verify all invalid heartbeat shapes are rejected.
+            hub['health']['simulatedProcesses'] = [{'ProcessId': 7488, 'CommandLine': None}]
+            write_behavior_config(config_path, base, [hub], max_attempts=2)
+
+            write_json(state_path, {})
+            empty_state = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, empty_state.returncode, empty_state.stderr + empty_state.stdout)
+            self.assertFalse(self.output_json(empty_state)['hubs'][0]['health']['healthy'])
+
+            for bad_items in ('not-an-object', [{'id': 1}], [{'id': 1}, {'id': 2}]):
+                write_json(state_path, {'items': bad_items, 'final': ''})
+                bad_items_res = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+                self.assertEqual(0, bad_items_res.returncode, bad_items_res.stderr + bad_items_res.stdout)
+                self.assertFalse(self.output_json(bad_items_res)['hubs'][0]['health']['healthy'], bad_items)
+
+            for terminal_flag in ('DONE', 'BLOCKED'):
+                write_json(state_path, {'items': {'D01': {'status': 'DONE'}}, 'final': terminal_flag})
+                final_res = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+                self.assertEqual(0, final_res.returncode, final_res.stderr + final_res.stdout)
+                self.assertFalse(self.output_json(final_res)['hubs'][0]['health']['healthy'])
+
+            write_json(state_path, {'items': {'D01': {'status': 'DONE'}}, 'final': ''})
+            try:
+                import psutil
+                boot_local = dt.datetime.fromtimestamp(psutil.boot_time())
+            except Exception:
+                boot_local = dt.datetime(1980, 1, 2)
+            old_local = (boot_local - dt.timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
+            log_path.write_text(f"{old_local} D01 not started: already_ran\n", encoding='utf-8')
+            old_log = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, old_log.returncode, old_log.stderr + old_log.stdout)
+            self.assertFalse(self.output_json(old_log)['hubs'][0]['health']['healthy'])
+
+            log_path.write_text(f"{now_local} D01 not started: already_ran\n", encoding='utf-8')
+            hub['health']['simulateCimBootDenied'] = True
+            write_behavior_config(config_path, base, [hub], max_attempts=2)
+            cim_fallback = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, cim_fallback.returncode, cim_fallback.stderr + cim_fallback.stdout)
+            self.assertTrue(self.output_json(cim_fallback)['hubs'][0]['health']['healthy'])
+            hub['health']['simulateCimBootDenied'] = False
+            write_behavior_config(config_path, base, [hub], max_attempts=2)
+
+            log_path.unlink()
+            missing_log = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, missing_log.returncode, missing_log.stderr + missing_log.stdout)
+            self.assertFalse(self.output_json(missing_log)['hubs'][0]['health']['healthy'])
+
+            finished_local = (dt.datetime.now() + dt.timedelta(seconds=2)).strftime('%Y-%m-%d %H:%M:%S')
+            log_path.write_text(f"{finished_local} finished: wave DONE\n", encoding='utf-8')
+            finished = self.run_ctl(['-Ensure', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, finished.returncode, finished.stderr + finished.stdout)
+            finished_payload = self.output_json(finished)
+            self.assertEqual('started', finished_payload['results'][0]['action'])
+            self.assertEqual(1, finished_payload['startedCount'])
+
+            stale_time = os.path.getmtime(state_path) - 900
+            os.utime(state_path, (stale_time, stale_time))
+            log_path.write_text(f"{now_local} D01 not started: already_ran\n", encoding='utf-8')
+            stale = self.run_ctl(['-DryRun', '-Only', 'MemHubWaveRunner', '-ConfigPath', config_path, '-StateRoot', state])
+            self.assertEqual(0, stale.returncode, stale.stderr + stale.stdout)
+            self.assertFalse(self.output_json(stale)['hubs'][0]['health']['healthy'])
+
 
 if __name__ == '__main__':
     unittest.main()

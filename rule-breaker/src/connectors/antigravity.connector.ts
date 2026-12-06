@@ -1,5 +1,6 @@
 import { AgentConnector } from './connector.types';
 import { RbTask } from '../contracts/types';
+import { sanitizeCorrelationId } from './codex.connector';
 
 const MAX_ITER_CAP = 4; // Antigravity inbound is bounded tighter than the global default.
 
@@ -20,7 +21,17 @@ export class AntigravityConnector implements AgentConnector {
     };
   }
 
-  normalize(body: Record<string, unknown>): Partial<RbTask> & { goal: string } {
+  describeOrchestrationBoundary() {
+    return {
+      role: 'commander_intake_only' as const,
+      childSpawnAllowed: false,
+      authReuseAllowed: false,
+      maxIterationsCap: MAX_ITER_CAP,
+    };
+  }
+
+  normalize(body: Record<string, unknown>): Partial<RbTask> & { goal: string; requestId?: string } {
+    const requestId = sanitizeCorrelationId(body.requestId);
     return {
       goal: String(body.goal || ''),
       context: body.context as string | undefined,
@@ -30,6 +41,7 @@ export class AntigravityConnector implements AgentConnector {
       maxIterations: clampMaxIterations(body.maxIterations),
       requester: (body.requester as string) || 'antigravity',
       source: 'antigravity',
+      ...(requestId ? { requestId } : {}),
     };
   }
 }

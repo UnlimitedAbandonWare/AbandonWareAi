@@ -137,16 +137,112 @@ public final class ChatRunExecutionContext {
     }
 
     private java.util.function.Consumer<ChatStreamEvent.StatusSignal> ragObserver;
+    private volatile java.util.function.Consumer<ChatStreamEvent.ExecutionEventSignal> executionEventObserver;
+    private final java.util.Set<String> emittedRagStageCodes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final java.util.Set<String> DEDUPED_RAG_STAGE_CODES = java.util.Set.of(
+            "source_search_started", "search_expansion_started");
 
     public void observeRagStages(java.util.function.Consumer<ChatStreamEvent.StatusSignal> observer) {
         ragObserver = Objects.requireNonNull(observer);
     }
 
+    public void observeExecutionEvents(java.util.function.Consumer<ChatStreamEvent.ExecutionEventSignal> observer) {
+        executionEventObserver = Objects.requireNonNull(observer);
+    }
+
+    public boolean claimRagStageOnce(String stageCode) {
+        return claimRagStageOnce(stageCode, "default");
+    }
+
+    public boolean claimRagStageOnce(String stageCode, String lane) {
+        if (stageCode == null || stageCode.isBlank()) {
+            return false;
+        }
+        String normLane = (lane == null || lane.isBlank()) ? "default" : lane.strip();
+        return emittedRagStageCodes.add(stageCode + "|" + normLane);
+    }
+
+    private static String inferRagStageLane(String code, String message) {
+        if ("search_expansion_started".equals(code)) {
+            return (message == null || message.isBlank()) ? "expansion" : message.strip();
+        }
+        if (message != null && !message.isBlank() && !"source search started".equalsIgnoreCase(message.strip())) {
+            String lower = message.strip().toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("vector")) return "vector";
+            if (lower.contains("graph")) return "graph";
+            if (lower.contains("web")) return "web";
+        }
+        try {
+            return StackWalker.getInstance().walk(frames -> frames
+                    .limit(8)
+                    .map(StackWalker.StackFrame::getClassName)
+                    .filter(cn -> !cn.endsWith("ChatRunExecutionContext"))
+                    .map(cn -> {
+                        if (cn.endsWith("ChatVectorRetrievalStep")) return "vector";
+                        if (cn.endsWith("ChatInitialEvidencePipeline") || cn.endsWith("ChatWebRetrievalStep")) return "initial_web_or_rag";
+                        if (cn.endsWith("ChatRelationEvidenceStep")) return "graph";
+                        int dot = cn.lastIndexOf('.');
+                        return dot >= 0 ? cn.substring(dot + 1) : cn;
+                    })
+                    .findFirst()
+                    .orElse("default"));
+        } catch (Throwable ignore) {
+            return "default";
+        }
+    }
+
     public static void reportRagStage(String code, String message) {
+        reportRagStage(code, inferRagStageLane(code, message), message);
+    }
+
+    public static void reportRagStage(String code, String lane, String message) {
         var run = current();
         if (run != null && run.ragObserver != null && run.permitsEmission()) {
+            if (code != null && DEDUPED_RAG_STAGE_CODES.contains(code) && !run.claimRagStageOnce(code, lane)) {
+                try {
+                    com.example.lms.search.TraceStore.put("rag.dynamic.duplicateSearchSuppressed", true);
+                } catch (Throwable ignore) {
+                    // Fail-soft if TraceStore is unbound on background status callback.
+                }
+                return;
+            }
             run.ragObserver.accept(ChatStreamEvent.StatusSignal.of("rag_inspector", code, message, null, null, false));
         }
+    }
+
+    public void reportExecution(ChatStreamEvent.ExecutionEventSignal signal) {
+        if (signal == null || !permitsEmission() || isCancellationRequested()) {
+            return;
+        }
+        var observer = executionEventObserver;
+        if (observer != null) {
+            observer.accept(signal);
+        } else {
+            registry.recordExecutionEventOnly(this, signal, false);
+        }
+    }
+
+    public static void reportExecutionEvent(ChatStreamEvent.ExecutionEventSignal signal) {
+        var run = current();
+        if (run != null) {
+            run.reportExecution(signal);
+        }
+    }
+
+    public java.util.List<java.util.Map<String, Object>> executionEventsTrace() {
+        return registry.executionEventsTrace(this);
+    }
+
+    public ChatRunRegistry.ExecutionLedgerSnapshot executionLedgerSnapshot() {
+        return registry.executionLedgerSnapshot(this);
+    }
+
+    public String taskIdHash() {
+        return registry.taskIdHash(this);
+    }
+
+    public ServerSentEvent<ChatStreamEvent> stampStreamFrame(ServerSentEvent<ChatStreamEvent> frame, boolean allowCommitting) {
+        return registry.stampStreamFrame(this, frame, allowCommitting);
     }
 
     /** Server-only Native delivery requirement; absent for ordinary chat runs. */

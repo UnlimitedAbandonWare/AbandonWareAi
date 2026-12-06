@@ -29,8 +29,7 @@
         },
         {
           "turn": 2,
-          "adaptive": true,
-          "fallbackPrompt": "고마워! 그럼 방금 계산 결과에 92를 더하면 딱 얼마가 되나요?",
+          "prompt": "고마워! 그럼 방금 계산 결과에 92를 더하면 딱 얼마가 되나요?",
           "expect": {
             "mustIncludeAny": ["500"],
             "forbidUnnecessaryWebSearch": true,

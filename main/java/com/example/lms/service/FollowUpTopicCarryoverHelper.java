@@ -100,15 +100,26 @@ public final class FollowUpTopicCarryoverHelper {
     private static final Pattern REFERENCE_REJECTION = Pattern.compile(
             "^(?:아니(?:요)?[\\s,，]+)?(?:" + KOREAN_COREFERENCE + "|그\\s*(?:방법|선택지|조건))"
                     + "\\h*(?:말고|빼고|제외(?:\\h*하고)?)[\\s.!?！。？]*$");
-    // Contrast and replacement language alone does not end the topic.
+    // Contrast and replacement language alone ("표 말고 줄글로 바꿔 줘") does not end the topic,
+    // whereas explicit conversational topic-reset prefixes ("됐고, 다른 이야기 하자") do.
     private static final Pattern EXPLICIT_TOPIC_RESET = Pattern.compile(
-            "(?iu)^(?:(?:(?:새(?:로운)?|다른)\\s+주제|화제\\s+전환"
-                    + "|(?:new|different|unrelated)\\s+topic|switch\\s+topics?)(?=$|\\s*[:：,.!?])"
-                    + "|(?:(?:새(?:로운)?|다른)\\s+주제로|주제(?:를)?\\s+바꿔(?:서)?)(?=$|[\\s:：,.!?]))");
+            "(?iu)^(?:(?:됐고[,\\s]+|그건\\s*됐고[,\\s]+|이제\\s*그만\\s*하고[,\\s]+)?"
+                    + "(?:(?:새(?:로운)?|다른)\\s+(?:주제|이야기|얘기|질문)|화제\\s+전환"
+                    + "|(?:new|different|unrelated)\\s+topic|switch\\s+topics?)"
+                    + "(?:(?=$|\\s*[:：,.!?])|\\s*(?:하자|해\\s*보자|할게|물어볼게)(?=$|[\\s:：,.!?]))"
+                    + "|(?:(?:새(?:로운)?|다른)\\s+주제로|주제(?:를)?\\s+바꿔(?:서)?|화제(?:를)?\\s+바꿔(?:서)?)(?=$|[\\s:：,.!?]))");
     private static final Pattern BARE_ELLIPTICAL_FOLLOWUP_PATTERN = Pattern.compile(
             "^[^?!.]{2,20}(?:은|는|도)\\s*\\?+$");
     private static final Pattern BARE_RECOMMENDATION_FOLLOWUP = Pattern.compile(
             "^(?:(?:그럼|그러면)\\s+)?(조합|파티|시너지|무기)(?:은|는|도)?\\s*[?？！!。]*$");
+    private static final Pattern BARE_STORY_ATTRIBUTE = Pattern.compile(
+            "^(?:(?:그럼|그러면)\\s+)?(?:"
+                    + "(?:주인공|원작\\s*(?:작가|저자))(?:은|는|이|가)?\\s+누구(?:야|냐|예요|인가요|인가|니)?"
+                    + "|줄거리(?:(?:는|가)?\\s+어떻게\\s+돼(?:요)?|(?:를)?\\s+(?:좀\\s+)?(?:더\\s+)?자세히\\s+알려줘(?:요)?)"
+                    + "|원작은\\s+(?:뭐|무엇)(?:야|냐|예요|이에요|인가요)"
+                    + "|처음\\s+(?:방영|공개|개봉|연재)\\s*한\\s*(?:게|건|것은)\\s+언제(?:야|냐|예요|인가요|인가|니)?"
+                    + "|처음(?:에)?\\s+언제\\s+(?:방영|공개|개봉|연재)\\s*(?:했어(?:요)?|했나요))"
+                    + "[\\s.!?！。？]*$");
     private static final Pattern PUNCT_SPLIT_CHECK = Pattern.compile("[,;:()\\[\\]{}/\\\\|]+");
     private static final Pattern TECH_IDENTIFIER_PATTERN = Pattern.compile(
             "(?:^@[A-Za-z_][A-Za-z0-9_]*$|^[a-z]+[A-Z][A-Za-z0-9]*$|^[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*$|"
@@ -289,6 +300,10 @@ public final class FollowUpTopicCarryoverHelper {
         return signals != null && signals.hasPriorEntityAttributeCue() && !signals.hasStalenessRecheckCue();
     }
 
+    static boolean isBareStoryAttributeFollowUp(String query) {
+        return BARE_STORY_ATTRIBUTE.matcher(stripMarkdownAndCitations(query)).matches();
+    }
+
     /** Follow-up that asks whether a prior fact is still current and therefore requires fresh evidence. */
     public static boolean isStalenessRecheckFollowUp(String query) {
         var signals = analyzeIntent(stripMarkdownAndCitations(normalize(query)));
@@ -363,7 +378,8 @@ public final class FollowUpTopicCarryoverHelper {
         if (carried.isBlank()) {
             return false;
         }
-        if (isPureElaboration(topicText) || containsTopic(topicText, carried)) {
+        if (isPureElaboration(topicText) || BARE_STORY_ATTRIBUTE.matcher(topicText).matches()
+                || containsTopic(topicText, carried)) {
             return false;
         }
         String strong = extractStrongNewTopic(topicText);
@@ -851,7 +867,8 @@ public final class FollowUpTopicCarryoverHelper {
             return null;
         }
         String work = stripMarkdownAndCitations(normalize(text));
-        if (work.isBlank() || isPureElaboration(work) || isAcknowledgement(work)) {
+        if (work.isBlank() || isPureElaboration(work) || isAcknowledgement(work)
+                || BARE_STORY_ATTRIBUTE.matcher(work).matches()) {
             return null;
         }
         var correction = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(work);
@@ -1217,12 +1234,15 @@ public final class FollowUpTopicCarryoverHelper {
         if (t.isEmpty()) {
             return null;
         }
-        for (String prefix : new String[] {"User:", "Prior user:"}) {
+        for (String prefix : new String[] {"User:", "Prior user:", "Opening request:", "Later user instruction:"}) {
             if (t.regionMatches(true, 0, prefix, 0, prefix.length())) {
                 return t.substring(prefix.length()).trim();
             }
         }
-        for (String role : new String[] {"Assistant:", "Prior assistant:", "System:", "Bot:", "Model:", "AI:"}) {
+        for (String role : new String[] {
+                "Assistant:", "Prior assistant:", "System:", "Bot:", "Model:", "AI:",
+                "Quoted prior summary:", "Quoted recent voice", "Active topic."
+        }) {
             if (t.regionMatches(true, 0, role, 0, role.length())) {
                 return null;
             }

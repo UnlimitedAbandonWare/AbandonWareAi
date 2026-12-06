@@ -105,36 +105,106 @@ if ($Action -eq 'Start') {
     }
     $gate.ReleaseMutex(); $gate.Dispose()
     New-Item -ItemType Directory -Force -Path $mcpLogDir | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $stamp = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmssfff'), $PID
     $outLog = Join-Path $mcpLogDir "$stamp.mcp-http.out.log"
     $errLog = Join-Path $mcpLogDir "$stamp.mcp-http.err.log"
     $launchAt = Get-Date
+    $launcherPid = 0
     try {
         $env:AWX_MCP_LAUNCH_LOG = $outLog
-        $started = Start-Process -FilePath $powerShell -ArgumentList $arguments -WorkingDirectory $taskRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+        $wmiCmd = '"{0}" {1}' -f $powerShell, $arguments
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $wmiCmd; CurrentDirectory = $taskRoot } -ErrorAction SilentlyContinue
+        if ($null -ne $cim -and [int]$cim.ReturnValue -eq 0 -and $cim.ProcessId) {
+            $launcherPid = [int]$cim.ProcessId
+        } else {
+            $started = Start-Process -FilePath $powerShell -ArgumentList $arguments -WorkingDirectory $taskRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            $launcherPid = [int]$started.Id
+        }
     } catch {
         Write-McpLaunchTrace -ChildScript 'start_awx_mcp_http.ps1 -Action Run' -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -ErrorMessage $_.Exception.Message -LogPath $errLog
         Send-McpFailureAlert ("start_awx_mcp_http -Action Start failed: " + $_.Exception.Message)
         throw
-    } finally { Remove-Item Env:AWX_MCP_LAUNCH_LOG -ErrorAction SilentlyContinue }
-    Write-McpLaunchTrace -ChildScript 'start_awx_mcp_http.ps1 -Action Run' -ChildPid $started.Id -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -LogPath $outLog
-    [ordered]@{status='launched_verification_required';launcherPid=$started.Id;outLog=$outLog;errLog=$errLog} | ConvertTo-Json
+    } finally {
+        Remove-Item Env:AWX_MCP_LAUNCH_LOG -ErrorAction SilentlyContinue
+    }
+    $verifiedListenerPid = 0
+    $deadline = (Get-Date).AddSeconds(12)
+    while ((Get-Date) -lt $deadline) {
+        $readyConn = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+        if ($readyConn.Count) {
+            try {
+                $probeReq = [System.Net.HttpWebRequest]::Create(('http://127.0.0.1:{0}/.well-known/oauth-protected-resource/mcp' -f $Port))
+                $probeReq.Method = 'GET'
+                $probeReq.Host = 'abandonwareai.kro.kr'
+                $probeReq.Proxy = $null
+                $probeReq.Timeout = 1500
+                $probeReq.ReadWriteTimeout = 1500
+                $probeResp = [System.Net.HttpWebResponse]$probeReq.GetResponse()
+                $code = [int]$probeResp.StatusCode
+                $probeResp.Close()
+                if ($code -eq 200) {
+                    $candPid = [int]$readyConn[0].OwningProcess
+                    $ownedByLaunch = $false
+                    $curPid = $candPid
+                    for ($hop = 0; $hop -lt 6 -and $curPid -gt 0; $hop++) {
+                        if ($curPid -eq $launcherPid) {
+                            $ownedByLaunch = $true
+                            break
+                        }
+                        $procInfo = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $curPid) -ErrorAction SilentlyContinue
+                        if ($null -eq $procInfo) { break }
+                        $nextPid = [int]$procInfo.ParentProcessId
+                        if ($nextPid -le 0 -or $nextPid -eq $curPid) { break }
+                        $curPid = $nextPid
+                    }
+                    if (-not $ownedByLaunch) {
+                        Write-McpLaunchTrace -ChildScript 'awx_mcp_http_server.py' -ChildPid $candPid -Reused $true -LogPath ''
+                        Write-Output ('port{0}_already_owned_no_process_started' -f $Port); exit 0
+                    }
+                    $verifiedListenerPid = $candPid
+                    break
+                }
+            } catch { }
+        }
+        if ($launcherPid -gt 0 -and -not (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 150
+            $lateConn = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+            if (-not $lateConn.Count) {
+                $dur = [long]((Get-Date) - $launchAt).TotalMilliseconds
+                Write-McpLaunchTrace -ChildScript 'start_awx_mcp_http.ps1 -Action Run' -ChildPid $launcherPid -DurationMs $dur -ErrorMessage 'awx_mcp_start_child_exited' -LogPath $errLog
+                Send-McpFailureAlert 'start_awx_mcp_http -Action Start failed: awx_mcp_start_child_exited'
+                throw 'awx_mcp_start_child_exited'
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($verifiedListenerPid -le 0) {
+        $dur = [long]((Get-Date) - $launchAt).TotalMilliseconds
+        Write-McpLaunchTrace -ChildScript 'start_awx_mcp_http.ps1 -Action Run' -ChildPid $launcherPid -DurationMs $dur -ErrorMessage 'awx_mcp_start_readiness_timeout' -LogPath $errLog
+        Send-McpFailureAlert 'start_awx_mcp_http -Action Start failed: awx_mcp_start_readiness_timeout'
+        throw 'awx_mcp_start_readiness_timeout'
+    }
+    Write-McpLaunchTrace -ChildScript 'start_awx_mcp_http.ps1 -Action Run' -ChildPid $verifiedListenerPid -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -LogPath $outLog
+    [ordered]@{status='started_verified';port=$Port;launcherPid=$launcherPid;listenerPid=$verifiedListenerPid;outLog=$outLog;errLog=$errLog} | ConvertTo-Json
     exit 0
 }
 $mutex = [Threading.Mutex]::new($false, $mutexName)
 $acquired = $false
 $runClock = [Diagnostics.Stopwatch]::StartNew()
 try {
-    $acquired = $mutex.WaitOne(0)
-    if (-not $acquired -or $listener.Count) { throw ('port{0}_or_launcher_already_owned' -f $Port) }
+    try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+    $postLockListener = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    if (-not $acquired -or $postLockListener.Count) { throw ('port{0}_or_launcher_already_owned' -f $Port) }
     $ownerCredential = Import-Clixml -LiteralPath $credentialPath
     $env:AWX_MCP_OWNER_KEY = $ownerCredential.GetNetworkCredential().Password
     $env:AWX_MCP_PUBLIC_URL = 'https://abandonwareai.kro.kr'
     $env:AWX_MCP_OAUTH_STATE_PATH = Join-Path $stateRoot 'oauth-state.bin'
     # Preserve any explicit API key, tool allowlist and exact callback configuration.
-    & $Python -B -X utf8 $serverPath --port $Port
+    if (-not (Test-Path -LiteralPath $mcpLogDir -PathType Container)) { New-Item -ItemType Directory -Force -Path $mcpLogDir | Out-Null }
+    $runLog = Join-Path $mcpLogDir ('{0}-{1}.mcp-http.run.log' -f (Get-Date -Format 'yyyyMMdd-HHmmssfff'), $PID)
+    & $Python -B -X utf8 $serverPath --port $Port *>> $runLog
     if ($LASTEXITCODE -ne 0) { throw 'awx_http_process_failed' }
-    Write-McpLaunchTrace -ChildScript 'awx_mcp_http_server.py' -ChildPid $PID -ExitCode 0 -DurationMs $runClock.ElapsedMilliseconds -LogPath ([string]$env:AWX_MCP_LAUNCH_LOG)
+    Write-McpLaunchTrace -ChildScript 'awx_mcp_http_server.py' -ChildPid $PID -ExitCode 0 -DurationMs $runClock.ElapsedMilliseconds -LogPath $runLog
 } catch {
     Write-McpLaunchTrace -ChildScript 'awx_mcp_http_server.py' -ChildPid $PID -ExitCode $(if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { $null }) -DurationMs $runClock.ElapsedMilliseconds -ErrorMessage $_.Exception.Message -LogPath ([string]$env:AWX_MCP_LAUNCH_LOG)
     Send-McpFailureAlert ("start_awx_mcp_http -Action Run failed: " + $_.Exception.Message)

@@ -120,3 +120,147 @@ test('gpu sampler: warn event on 3060>10500 / 3090>22000, edge-triggered', () =>
   g.checkThresholds(over); // crossing again -> re-emit index 0
   assert.strictEqual(emitted.length, 3);
 });
+
+const benchmarkSince = '2026-12-01T00:00:00Z';
+const benchmarkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-kpi-'));
+const benchmarkSvc = new MetricsService({ dataPath: (...parts) => path.join(benchmarkRoot, ...parts) });
+fs.mkdirSync(path.join(benchmarkRoot, 'runs'));
+fs.mkdirSync(path.join(benchmarkRoot, 'metrics'));
+test.after(() => fs.rmSync(benchmarkRoot, { recursive: true, force: true }));
+const benchmarkRuns = [
+  ['local', 'accepted', [100, 2], [[T('pass', true)], []]],
+  ['mid', 'accepted', [200, 2], [[{ kind: 'test', ok: true }], []]],
+  ['high', 'accepted', [300, 1], [[]]],
+  ['local', 'error', [400, 1], [[]]],
+  ['mid', 'error', [500, 0], []],
+  ['high', 'running', [600, 0], []],
+].map(([tier, status, [duration, count], evidence], index) => {
+  const iterations = Array.from({ length: count }, (_, n) => ({
+    ...it(n + 1, [], evidence[n], count > 1 ? ['test_failed(check): exit 1'] : []),
+    modelTier: tier,
+  }));
+  return {
+    ...run(`benchmark-${index}`, status, benchmarkSince, iterations, {}),
+    modelTier: tier,
+    finishedAt: status === 'running' ? undefined : new Date(Date.parse(benchmarkSince) + duration).toISOString(),
+  };
+});
+benchmarkRuns[0].iterations[0].verdict.confirmedRisks = ['R1'];
+benchmarkRuns[0].iterations[0].verdict.discountedRisks = ['R2', 'R3'];
+benchmarkRuns[0].iterations[0].verdict.reframeRequired = true;
+benchmarkRuns[0].iterations[0].reverse = {};
+benchmarkRuns[0].escalations = [{ fromTier: 'mid', toTier: 'local', reason: 'fixture', ts: benchmarkSince }];
+benchmarkRuns[0].solVerified = true;
+benchmarkRuns[1].solVerified = 'local_fallback_only';
+benchmarkRuns[1].failureCategory = 'gpu_resource_block';
+benchmarkRuns[2].solVerified = false;
+benchmarkRuns[2].failureCategory = 'budget_exceeded';
+benchmarkRuns[3].error = 'run_cancelled';
+benchmarkRuns[3].failureCategory = 'provider_rate_limited';
+benchmarkRuns[3].iterations[0].negative.llm.error = 'http_429_no_retry';
+benchmarkRuns[4].error = 'interrupted';
+benchmarkRuns[4].failureCategory = 'provider_auth_denied';
+for (const r of benchmarkRuns) {
+  fs.writeFileSync(path.join(benchmarkRoot, 'runs', `${r.runId}.json`), JSON.stringify(r));
+}
+const reverseCall = { runId: benchmarkRuns[0].runId, type: 'branch',
+  data: { n: 1, branch: 'reverse', model: 'hermes4:14b-q5', provider: 'ollama', promptTokens: 7, completionTokens: 3 } };
+benchmarkSvc.maxEventLogBytes = 1;
+benchmarkSvc.emit(reverseCall);
+benchmarkSvc.emit(reverseCall); // overlap across the active and rotated logs
+
+test('d19: all eight KPI dimensions preserve denominators, historical baseline and evidence gaps', () => {
+  const k = benchmarkSvc.kpiReport({ sinceIso: benchmarkSince, runSource: 'harness' });
+  assert.equal(Object.keys(k).length, 8);
+  for (const result of Object.values(k)) {
+    assert.ok('numerator' in result && 'denominator' in result && 'baseline' in result);
+    assert.ok('source' in result && 'observationWindow' in result);
+  }
+  assert.equal(k.telegramReplySuccessRate.source, 'NOT_OBSERVED');
+  assert.equal(k.telegramReplySuccessRate.denominator, null);
+  assert.equal(k.telegramReplySuccessRate.baseline.rate, 0.153);
+  assert.equal(k.telegramReplySuccessRate.baseline.sendStartedAmbiguous.rate, 0.035);
+  assert.equal(k.requestStallAndAckLatency.source, 'NOT_OBSERVED');
+  assert.equal(k.requestStallAndAckLatency.baseline.rate, 0.659);
+  assert.equal(k.requestStallAndAckLatency.ackLatency.p95Ms, null);
+  assert.equal(k.totalTurnaroundTime.source, 'harness');
+  assert.equal(k.totalTurnaroundTime.observationWindow.sinceIso, benchmarkSince);
+  assert.equal(k.totalTurnaroundTime.denominator, 5);
+  assert.equal(k.totalTurnaroundTime.p50Ms, 300);
+  assert.equal(k.totalTurnaroundTime.p95Ms, 500);
+  assert.equal(k.totalTurnaroundTime.byModelTier.local.meanMs, 250);
+  assert.equal(k.totalTurnaroundTime.byModelTier.mid.meanMs, 350);
+  assert.equal(k.totalTurnaroundTime.byModelTier.high.meanMs, 300);
+  assert.equal(k.verifiedProblemResolutionRate.rate, 0.5);
+  assert.equal(k.verifiedProblemResolutionRate.dryOrAdvisoryCompletion.rate, 0.333);
+  assert.equal(k.counterexampleDefectCatchRate.rate, 0.167);
+  assert.equal(k.counterexampleDefectCatchRate.overGuardDiscountRate.rate, 0.667);
+  assert.equal(k.modelTierEfficiency.reworkRate.rate, 0.333);
+  assert.equal(k.modelTierEfficiency.reframeActivationCount, 1);
+  assert.equal(k.modelTierEfficiency.recordedReverseCalls, 1);
+  assert.equal(k.modelTierEfficiency.byModelTier.local.escalations, 1);
+  assert.equal(k.modelTierEfficiency.byModelTier.local.reworkRate.rate, 0.5);
+  assert.equal(k.modelTierEfficiency.byModelTier.local.averageIterations, 1.5);
+  assert.deepStrictEqual(k.modelTierEfficiency.byModelTier.mid.tokens, { prompt: 127, completion: 51 });
+  assert.deepStrictEqual(k.modelTierEfficiency.byModelTier.high.tokens, { prompt: 180, completion: 54 });
+  assert.equal(k.modelTierEfficiency.byModelTier.high.calls, 6);
+  for (const key of ['provider_rate_limited', 'provider_auth_denied', 'gpu_resource_block', 'budget_exceeded']) {
+    assert.equal(k.agentCollaborationHealth[key], 1);
+  }
+  assert.deepStrictEqual(k.agentCollaborationHealth.solVerified,
+    { true: 1, false: 1, local_fallback_only: 1, not_run: 3 });
+  assert.equal(k.agentCollaborationHealth.retryAmplification.source, 'NOT_OBSERVED');
+  assert.equal(k.agentCollaborationHealth.retryAmplification.rate, null);
+  assert.equal(k.agentCollaborationHealth.retryAmplification.zeroRetryVerified, null);
+  assert.equal(k.faultAndRestartRecoveryRate.rate, 0.8);
+  assert.equal(k.faultAndRestartRecoveryRate.finished, 5);
+  assert.equal(k.faultAndRestartRecoveryRate.cancelled, 1);
+  assert.equal(k.faultAndRestartRecoveryRate.restartInterrupted, 1);
+  assert.equal(k.faultAndRestartRecoveryRate.atomicPersistenceRecovery.source, 'NOT_OBSERVED');
+  assert.equal(k.faultAndRestartRecoveryRate.duplicateSendSuppression.source, 'NOT_OBSERVED');
+});
+
+test('d19: supplied observations are attributed and empty windows do not imply success', () => {
+  const telegramObserved = { sent: 8, queuedOrRunning: 2, deliveryUnknown: 1, totalValid: 12,
+    ackLatenciesMs: [60, 20, 40, NaN, -1], turnaroundMs: [25, 50] };
+  const k = benchmarkSvc.kpiReport({ sinceIso: benchmarkSince, telegramObserved: { ...telegramObserved, source: 'live' },
+    operationalObserved: { source: 'harness', retryAudit: { fencedFailures: 4, retried: 0 },
+      atomicPersistence: { recovered: 2, attempts: 3 } } });
+  assert.equal(k.telegramReplySuccessRate.source, 'live');
+  assert.equal(k.telegramReplySuccessRate.rate, 0.667);
+  assert.equal(k.requestStallAndAckLatency.rate, 0.167);
+  assert.equal(k.requestStallAndAckLatency.ackLatency.denominator, 3);
+  assert.equal(k.requestStallAndAckLatency.p50Ms, 40);
+  assert.equal(k.requestStallAndAckLatency.p95Ms, 60);
+  assert.equal(k.totalTurnaroundTime.denominator, 7);
+  assert.equal(k.totalTurnaroundTime.telegram.denominator, 2);
+  assert.equal(k.totalTurnaroundTime.byModelTier.high.denominator, 1);
+  assert.equal(k.faultAndRestartRecoveryRate.duplicateSendSuppression.numerator, 1);
+  assert.equal(k.faultAndRestartRecoveryRate.atomicPersistenceRecovery.rate, 0.667);
+  assert.equal(k.agentCollaborationHealth.retryAmplification.rate, 0);
+  assert.equal(k.agentCollaborationHealth.retryAmplification.source, 'harness');
+  assert.equal(k.agentCollaborationHealth.retryAmplification.zeroRetryVerified, true);
+  const replayed = benchmarkSvc.kpiReport({ operationalObserved: { retryAudit: { fencedFailures: 2, retried: 1 } } });
+  assert.equal(replayed.agentCollaborationHealth.retryAmplification.rate, 0.5);
+  assert.equal(replayed.agentCollaborationHealth.retryAmplification.zeroRetryVerified, false);
+  const empty = benchmarkSvc.kpiReport({ sinceIso: '9999-01-01', telegramObserved,
+    telegramBaseline: { sent: 1, receivedStuck: 2, sendStartedAmbiguous: 0, total: 4 } });
+  assert.equal(empty.telegramReplySuccessRate.source, 'harness');
+  assert.equal(empty.telegramReplySuccessRate.baseline.rate, 0.25);
+  assert.equal(empty.totalTurnaroundTime.source, 'harness');
+  assert.equal(empty.totalTurnaroundTime.byModelTier.local.p95Ms, null);
+  assert.equal(empty.verifiedProblemResolutionRate.rate, null);
+});
+
+test('d19: agent mix is deterministic and requires repeated causes for earlier reverse', () => {
+  const k = benchmarkSvc.kpiReport({ sinceIso: benchmarkSince, runSource: 'harness' });
+  assert.deepStrictEqual(benchmarkSvc.recommendAgentMix(k).map((r) => r.action),
+    ['tighten_qualifying_evidence', 'isolate_provider_lane']);
+  const efficiency = k.modelTierEfficiency;
+  efficiency.reworkRate.rate = 0.5;
+  assert.deepStrictEqual(benchmarkSvc.recommendAgentMix(k).map((r) => r.action),
+    ['tighten_qualifying_evidence', 'activate_reverse_earlier', 'isolate_provider_lane']);
+  efficiency.repeatedCauseRunCount = 0;
+  assert.equal(benchmarkSvc.recommendAgentMix(k).some((r) => r.action === 'activate_reverse_earlier'), false);
+  assert.deepStrictEqual(benchmarkSvc.recommendAgentMix(benchmarkSvc.kpiReport({ sinceIso: '9999-01-01' })), []);
+});

@@ -2,17 +2,23 @@ package com.example.lms.service.rag.extract;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.GZIPOutputStream;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class RequestedSourcePageReaderTest {
     @Test
@@ -25,6 +31,23 @@ class RequestedSourcePageReaderTest {
         assertNull(RequestedSourceUrl.fromQuery("그리고 " + repository + " 저장소 링크를 참고하지 말고 설명해 줘."));
         assertNull(RequestedSourceUrl.fromQuery("그리고 https://example.org/docs" + request));
         assertNull(RequestedSourceUrl.fromQuery("그리고 " + repository + " https://github.com/example/other" + request));
+    }
+
+    @Test
+    void selectsASingleExplicitOriginalForAKoreanQuestion() {
+        String source = "https://spring.io/blog/2025/06/19/spring-boot-3-3-13-available-now/";
+        String question = "Spring Boot 3.3.x 오픈소스 지원을 마무리한 릴리스 버전과 그 발표에서 권장한 업그레이드 라인을 알려 주세요.";
+        assertEquals(URI.create(source), RequestedSourceUrl.fromQuery(
+                source + " 원문을 참고해서 다음 질문에 답해 줘. " + question));
+        assertNull(RequestedSourceUrl.fromQuery(source + " 원문을 참고하지 말고 다음 질문에 답해 줘. " + question));
+        assertNull(RequestedSourceUrl.fromQuery(source + " 원문을 참고해서 다음 질문에 답해 줘. " + question
+                + " https://example.org/second"));
+        assertNull(RequestedSourceUrl.fromQuery(source + "https://example.org/second"
+                + " 원문을 참고해서 다음 질문에 답해 줘. " + question));
+        assertNull(RequestedSourceUrl.fromQuery(source + " 원문을 참고해서 다음 질문에 답해 줘. ..."));
+        assertNull(RequestedSourceUrl.fromQuery("http://localhost/private 원문을 참고해서 다음 질문에 답해 줘. " + question));
+        assertNull(RequestedSourceUrl.fromQuery("링크가 이거야. " + source
+                + " 원문을 참고해서 다음 질문에 답해 줘. " + question));
     }
 
     @Test
@@ -63,6 +86,52 @@ class RequestedSourcePageReaderTest {
         assertEquals("Guide Bound fact.", result.passage());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void extractsFactsFromLargerHtmlWithinItsMediaBudget(boolean compressed) throws IOException {
+        var locator = URI.create("https://docs.example.org/spring-release");
+        String html = "<title></title><meta name='og:title' content='Spring Boot 3.3.13'><script>" + "x".repeat(396_000)
+                + "</script><main><article><h1>Spring Boot 3.3.13</h1><time>June 19, 2025</time>"
+                + "<p>Upgrade to Spring Boot 3.4.x or 3.5.x.</p></article></main>";
+
+        var result = htmlFixture(html, compressed).read(locator, 1000);
+
+        assertEquals(RequestedSourcePageReader.Outcome.FETCHED, result.outcome());
+        assertEquals(locator, result.locator());
+        assertEquals("Spring Boot 3.3.13", result.title());
+        assertEquals("Spring Boot 3.3.13 June 19, 2025 Upgrade to Spring Boot 3.4.x or 3.5.x.", result.passage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsHtmlBeyondTheWireOrDecodedBudget(boolean compressed) throws IOException {
+        String html = "<main>This prefix must never become evidence.</main><script>" + "x".repeat(512 * 1024)
+                + "</script>";
+
+        var result = htmlFixture(html, compressed).read(URI.create("https://docs.example.org/guide"), 1000);
+
+        assertEquals(RequestedSourcePageReader.Outcome.RESPONSE_TOO_LARGE, result.outcome());
+        assertNull(result.locator());
+        assertNull(result.passage());
+        assertEquals(1, result.attempts());
+    }
+
+    @Test
+    void rejectsAnAmbiguousListOfContentEncodings() {
+        var client = new OkHttpClient.Builder().addInterceptor(chain -> new Response.Builder()
+                .request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
+                .header("Content-Type", "text/html")
+                .addHeader("Content-Encoding", "br").addHeader("Content-Encoding", "identity")
+                .body(ResponseBody.create("<main>Ambiguous encoding.</main>", MediaType.get("text/html")))
+                .build()).build();
+
+        var result = new RequestedSourcePageReader(client).read(URI.create("https://docs.example.org/guide"), 1000);
+
+        assertEquals(RequestedSourcePageReader.Outcome.UNSUPPORTED_CONTENT, result.outcome());
+        assertNull(result.locator());
+        assertNull(result.passage());
+    }
+
     @Test
     void failuresNeverReturnEvidence() {
         var locator = URI.create("https://docs.example.org/guide");
@@ -89,11 +158,28 @@ class RequestedSourcePageReaderTest {
     }
 
     private static RequestedSourcePageReader fixture(int status, String type, String body, AtomicReference<String> seen) {
+        return fixture(status, type, body.getBytes(StandardCharsets.UTF_8), null, seen);
+    }
+
+    private static RequestedSourcePageReader htmlFixture(String html, boolean compressed) throws IOException {
+        byte[] body = html.getBytes(StandardCharsets.UTF_8);
+        if (!compressed) return fixture(200, "text/html", body, null, new AtomicReference<>());
+        var output = new ByteArrayOutputStream();
+        try (var gzip = new GZIPOutputStream(output)) {
+            gzip.write(body);
+        }
+        return fixture(200, "text/html", output.toByteArray(), "gzip", new AtomicReference<>());
+    }
+
+    private static RequestedSourcePageReader fixture(int status, String type, byte[] body, String contentEncoding,
+            AtomicReference<String> seen) {
         var client = new OkHttpClient.Builder().addInterceptor(chain -> {
             seen.set(chain.request().url().toString());
-            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+            var builder = new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                     .code(status).message("fixture").header("Content-Type", type)
-                    .body(ResponseBody.create(body, MediaType.get(type))).build();
+                    .body(ResponseBody.create(body, MediaType.get(type)));
+            if (contentEncoding != null) builder.header("Content-Encoding", contentEncoding);
+            return builder.build();
         }).build();
         return new RequestedSourcePageReader(client);
     }

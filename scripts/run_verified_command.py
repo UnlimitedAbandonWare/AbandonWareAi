@@ -689,7 +689,11 @@ def write_run_record(record, report):
     deadline = time.monotonic() + 2
     while True:
         try:
-            temporary.write_text(payload, encoding="utf-8")
+            # A replacement can survive a power loss while buffered content does not.
+            with temporary.open("w", encoding="utf-8") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
             temporary.replace(record)
             return
         except PermissionError:

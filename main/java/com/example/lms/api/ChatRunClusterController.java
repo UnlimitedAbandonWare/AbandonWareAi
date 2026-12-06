@@ -23,8 +23,9 @@ public final class ChatRunClusterController {
     @PostMapping(value="/attach",produces=MediaType.TEXT_EVENT_STREAM_VALUE)
     public ResponseEntity<Flux<ServerSentEvent<ChatStreamEvent>>> attach(@RequestBody ChatRunCluster.Command command,@RequestHeader HttpHeaders headers) {
         cluster.authorizePeer("attach",command,headers);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(registry.attachInteractiveExact(command.sessionId(),command.runToken())
-                .orElseThrow(ChatRunOwnerDirectory::unavailable));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
+                registry.attachInteractiveExact(command.sessionId(), command.runToken(), command.effectiveAfterSeq())
+                        .orElseThrow(ChatRunOwnerDirectory::unavailable));
     }
     @PostMapping("/state")
     public ResponseEntity<ChatRunRegistry.RunView> state(@RequestBody ChatRunCluster.Command command,@RequestHeader HttpHeaders headers) {

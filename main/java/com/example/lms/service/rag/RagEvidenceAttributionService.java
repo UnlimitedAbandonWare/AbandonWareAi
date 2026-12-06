@@ -92,8 +92,13 @@ public class RagEvidenceAttributionService {
             "(?:으로서|으로써|에서|에게|한테|께서|이랑|하고|처럼|보다|부터|까지|조차|마저|밖에|대로|으로|랑"
                     + "|은|는|이|가|을|를|의|에|께|도|만|로|와|과)$");
     private static final Pattern KOREAN_IDENTITY_QUESTION = Pattern.compile(
-            "^([가-힣]{2,32}?(?:[ \\t]+[가-힣]{2,24}?){0,3})(?:이|가|은|는)?[ \\t]+"
+            "^([가-힣]{1,32}?(?:[ \\t]+[가-힣]{1,24}?){0,3})(?:이|가|은|는)?[ \\t]+"
                     + "(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠|무엇인가요|무엇입니까)[?.!？！。]*$");
+    private static final Pattern DETACHED_IDENTITY_PARTICLE = Pattern.compile("^(.+?)[ \\t]+([이가은는])$");
+    private static final Pattern AMBIGUOUS_IDENTITY = Pattern.compile("(?!)");
+    private static final String TITLE_START = "(?<![\\p{L}\\p{N}])";
+    private static final String TITLE_END = "(?![\\p{L}\\p{N}])";
+    private static final String TITLE_PARTICLES = "(?:으로|에서|에게|이랑|은|는|이|가|을|를|의|에|도|만|로|와|과)";
     private static final Set<String> COVERAGE_QUERY_NOISE = Set.of(
             "누구", "누구냐", "누구야", "누구인가", "누구인가요", "누가", "무엇", "뭐", "뭐야", "뭐냐", "뭐지",
             "뭐예요", "뭐에요", "뭔가요", "뭐죠", "뭐임", "뭔데", "어디", "언제", "어떻게", "어떤", "왜",
@@ -299,8 +304,12 @@ public class RagEvidenceAttributionService {
 
     private static boolean verifiedRequestedOriginal(String question, GuardContext guard, QueryDomain domain, boolean followUp,
             List<Candidate> candidates) {
+        // The automatic safe plan's publisher preference has already been applied to the origin.
+        boolean advisoryOfficialPreference = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"))
+                && "safe.v1".equals(TraceStore.get("plan.id"));
         if (followUp || domain == QueryDomain.SENSITIVE || guard.isHighRiskQuery() || guard.isSensitiveTopic()
-                || guard.isOfficialOnly() || ChatRunExecutionContext.requiresStrictCitations()
+                || (guard.isOfficialOnly() && !advisoryOfficialPreference) || "STRICT".equalsIgnoreCase(guard.getGuardLevel())
+                || ChatRunExecutionContext.requiresStrictCitations() || strictNamedOfficialEvidencePrompt(question)
                 || candidates.size() != 1 || !"FETCHED".equals(TraceStore.get("web.origin.fetchOutcome"))) return false;
         var candidate = candidates.get(0);
         String original = guard.getUserQuery() == null ? question : guard.getUserQuery();
@@ -353,7 +362,7 @@ public class RagEvidenceAttributionService {
         boolean hasAcceptedAliases = parsedAliases != null && !parsedAliases.alternates().isEmpty()
                 && evidenceGate != null && javaSource == null && nasaMission == null
                 && !followUp && !singleAttachmentScope
-                && domain != null && domain.isLowRisk() && !guard.isHighRiskQuery() && !guard.isSensitiveTopic()
+                && isLowOrStudyNonHighRisk(domain, guard)
                 && !guard.isOfficialOnly() && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()));
         String relevanceQuery = parsedAliases != null && !hasAcceptedAliases ? parsedAliases.anchors() : question;
         List<Candidate> relevant = filteredCitableCandidates(question, candidates);
@@ -363,7 +372,7 @@ public class RagEvidenceAttributionService {
         var identity = filterByAnchor && !singleAttachmentScope && domain != null && domain.isLowRisk()
                 && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && !guard.isOfficialOnly()
                 && parsedAliases == null && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()))
-                ? koreanIdentityAnchor(relevanceQuery) : null;
+                ? koreanIdentityAnchor(relevanceQuery, relevant) : null;
         boolean requestedOriginal = verifiedRequestedOriginal(question, guard, domain, followUp, relevant);
         if (filterByAnchor && !requestedOriginal) {
             relevant = identity == null
@@ -372,6 +381,8 @@ public class RagEvidenceAttributionService {
                             .filter(candidate -> identity.bodyMatcher(candidate.text).find())
                             .toList();
         }
+        boolean identityAnchorRejected = identity != null && !requestedOriginal
+                && webCitableLocatorCount > 0 && relevant.isEmpty();
         List<Candidate> coverageCandidates = !dynamic && javaSource == null && nasaMission == null
                 ? candidates : relevant;
         for (Candidate candidate : coverageCandidates) {
@@ -403,7 +414,15 @@ public class RagEvidenceAttributionService {
                     && candidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
                             && c.metadata.attachment() != null)
                     && candidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
-            if (requestedOriginal) {
+            boolean singleUnscopedLocalAttachment = !candidates.isEmpty()
+                    && webCandidateCount == 0 && vectorCandidateCount == 0
+                    && candidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
+                            && c.metadata.attachment() != null)
+                    && candidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
+            if (identityAnchorRejected) {
+                // Distinguish an identity filter veto from missing locators for the caller's scoped recovery.
+                evidencePassed = false;
+            } else if (requestedOriginal) {
                 // The user supplied the exact document. Its identity is checked before the text reaches this gate.
                 // The citation and final claim checks still apply to the answer drawn from that passage.
                 evidencePassed = true;
@@ -416,6 +435,12 @@ public class RagEvidenceAttributionService {
                         identity == null ? lexicalCoverageQuestion(coverageQuery) : identity.name(),
                         vectorLines, List.of(), kbLines,
                         followUp, domain == null ? QueryDomain.GENERAL : domain);
+                if (!evidencePassed && (singleAttachmentOnly || singleUnscopedLocalAttachment)
+                        && (domain == null || domain != QueryDomain.SENSITIVE)
+                        && !guard.isHighRiskQuery() && !guard.isSensitiveTopic()
+                        && sharesExactTechnicalIdentifier(coverageQuery, candidates.get(0).text)) {
+                    evidencePassed = true;
+                }
             }
             filteredCandidates = relevant;
             if (!requestedOriginal && javaSource == null && nasaMission == null) {
@@ -424,8 +449,7 @@ public class RagEvidenceAttributionService {
                     // An empty exact-version match is a veto, even if generic coverage passes.
                     filteredCandidates = matched.get();
                     evidencePassed = !filteredCandidates.isEmpty() && (evidencePassed
-                            || (domain != null && domain.isLowRisk()
-                            && !GuardContextHolder.getOrDefault().isHighRiskQuery()
+                            || (isLowOrStudyNonHighRisk(domain, GuardContextHolder.getOrDefault())
                             && candidates.stream().allMatch(candidate -> "WEB".equals(candidate.metadata.kind()))));
                 } else if (aliases != null) {
                     // Grouped coverage must come from each explicit candidate it makes eligible.
@@ -447,11 +471,12 @@ public class RagEvidenceAttributionService {
                                 .map(line -> line.replace("아르테미스", "Artemis")).toList(),
                         followUp, domain);
             }
-            boolean singleOwnedSource = singleAttachmentOnly && domain != null && domain != QueryDomain.SENSITIVE
-                    && !guard.isHighRiskQuery()
-                    && filteredCandidates.size() == candidates.size();
-            boolean corroborationRequested = false;
-            if (singleOwnedSource) {
+                boolean singleOwnedSource = (singleAttachmentOnly || singleUnscopedLocalAttachment)
+                        && domain != null && domain != QueryDomain.SENSITIVE
+                        && !guard.isHighRiskQuery()
+                        && filteredCandidates.size() == candidates.size();
+                boolean corroborationRequested = false;
+                if (singleOwnedSource) {
                 String originalQuestion = guard.getUserQuery() == null ? question : guard.getUserQuery();
                 corroborationRequested = originalQuestion != null
                         && INDEPENDENT_SOURCES.matcher(originalQuestion).find();
@@ -466,8 +491,7 @@ public class RagEvidenceAttributionService {
                     citationMin = Math.max(2, citationMin);
                 }
             }
-            if (javaSource != null && domain != null && domain.isLowRisk()
-                    && !GuardContextHolder.getOrDefault().isHighRiskQuery()) {
+            if (javaSource != null && isLowOrStudyNonHighRisk(domain, GuardContextHolder.getOrDefault())) {
                 // One requested normative document can supply the excerpt. The claim gate still verifies the answer.
                 citationMin = singleSourceMinimum;
             }
@@ -479,8 +503,8 @@ public class RagEvidenceAttributionService {
             filteredDistinctLocatorCount = sources.size();
             boolean explicitOfficial = (!autoDefaultPlan && guard.isOfficialOnly())
                     || strictNamedOfficialEvidencePrompt(question);
-            boolean singleCodexSource = domain != null && domain.isLowRisk()
-                    && !guard.isHighRiskQuery() && !explicitOfficial
+            boolean singleCodexSource = isLowOrStudyNonHighRisk(domain, guard)
+                    && !explicitOfficial
                     && (callerCitationMin == null || autoDefaultPlan)
                     && Boolean.TRUE.equals(TraceStore.get("web.codex.searchCallObserved"))
                     && evidencePassed && filteredDistinctLocatorCount >= 1
@@ -570,7 +594,16 @@ public class RagEvidenceAttributionService {
         }
 
         boolean explicitMarkers = !usedMarkers.isEmpty();
-        int limit = explicitMarkers ? MAX_APPENDIX_LINES : 3;
+        if (!explicitMarkers) {
+            try {
+                TraceStore.put("rag.evidence.appendix.count", 0);
+                TraceStore.put("rag.evidence.appendix.mode", "skipped_no_body_markers");
+            } catch (Throwable ignore) {
+                log.debug("[RagEvidenceAttributionService] fail-soft stage={}", "appendix.trace");
+            }
+            return answer;
+        }
+        int limit = MAX_APPENDIX_LINES;
         Set<String> matchedMarkers = new LinkedHashSet<>();
         Set<String> seenLocators = new LinkedHashSet<>();
         Set<String> seenLocatorlessMarkers = new LinkedHashSet<>();
@@ -1088,15 +1121,22 @@ public class RagEvidenceAttributionService {
      * 플래그가 없으면 부분 근거라도 답변을 잠그지 않도록 바닥을 1로 완화한다.
      * 고위험 질의나 비저위험 도메인, 명시적 플랜 오버라이드는 기존 엄격 기준을 유지한다.
      */
+    private static boolean isLowOrStudyNonHighRisk(QueryDomain domain, GuardContext guard) {
+        return domain != null
+                && (domain.isLowRisk() || domain == QueryDomain.STUDY)
+                && (guard == null || (!guard.isHighRiskQuery() && !guard.isSensitiveTopic()));
+    }
+
     private static int effectiveMinCitations(QueryDomain domain) {
         int strict = strictMinCitations();
         try {
             GuardContext ctx = GuardContextHolder.getOrDefault();
-            boolean highRisk = ctx != null && ctx.isHighRiskQuery();
+            boolean highRisk = ctx != null && (ctx.isHighRiskQuery() || ctx.isSensitiveTopic());
             boolean autoDefaultPlan = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
             boolean explicitMin = !autoDefaultPlan && ctx != null && ctx.getMinCitations() != null && ctx.getMinCitations() > 0;
             if (!highRisk && (!explicitMin || (autoDefaultPlan && domain != QueryDomain.SENSITIVE))
-                    && ((domain != null && domain.isLowRisk()) || (autoDefaultPlan && domain != QueryDomain.SENSITIVE))) {
+                    && ((domain != null && (domain.isLowRisk() || domain == QueryDomain.STUDY))
+                            || (autoDefaultPlan && domain != QueryDomain.SENSITIVE))) {
                 return Math.min(strict, 1);
             }
         } catch (Throwable ignore) {
@@ -1241,16 +1281,66 @@ public class RagEvidenceAttributionService {
         }
     }
 
-    private static KoreanIdentityAnchor koreanIdentityAnchor(String question) {
+    private static KoreanIdentityAnchor koreanIdentityAnchor(String question, List<Candidate> sources) {
         Matcher identity = KOREAN_IDENTITY_QUESTION.matcher(coveragePassage(question).strip());
         if (!identity.matches()) return null;
-        String name = identity.group(1).replaceAll("[ \\t]+", "");
+        String writtenName = identity.group(1);
+        String name = writtenName.replaceAll("[ \\t]+", "");
         if (name.length() < 4 || name.length() > 32) return null;
+
+        Matcher detached = DETACHED_IDENTITY_PARTICLE.matcher(writtenName);
+        if (detached.matches() && name.length() > 4) {
+            return resolveDetachedIdentity(name, detached.group(2), sources);
+        }
+        return exactKoreanIdentity(name);
+    }
+
+    private static KoreanIdentityAnchor exactKoreanIdentity(String name) {
         // Use the full name in both gates. Allow spacing within it, never across lines or punctuation.
         String spelling = String.join("\\h*", name.split(""));
-        Pattern mention = Pattern.compile("(?<![\\p{L}\\p{N}])" + spelling
-                + "(?=(?:으로|에서|에게|이랑|은|는|이|가|을|를|의|에|도|만|로|와|과)?(?![\\p{L}\\p{N}]))");
+        Pattern mention = Pattern.compile(TITLE_START + spelling + "(?=" + TITLE_PARTICLES + "?" + TITLE_END + ")");
         return new KoreanIdentityAnchor(name, mention);
+    }
+
+    private static KoreanIdentityAnchor resolveDetachedIdentity(String name, String last, List<Candidate> sources) {
+        String shorter = name.substring(0, name.length() - last.length());
+        var shortIdentity = exactKoreanIdentity(shorter);
+        String stem = String.join("\\h*", shorter.split(""));
+        String complete = stem + "\\h*" + last;
+        // An attached particle on the short title is ambiguous in prose. Seek a visible
+        // word boundary, a standalone or quoted title, or a particle after the longer title.
+        var literalIdentity = new KoreanIdentityAnchor(name, Pattern.compile(TITLE_START + stem + "\\h+"
+                + last + "(?=" + TITLE_PARTICLES + "?" + TITLE_END + ")|(?<=[\"'“‘「『])" + complete
+                + "(?=[\"'”’」』])|" + TITLE_START + complete + "(?=" + TITLE_PARTICLES + TITLE_END + ")"
+                + "|(?m:^\\h*" + complete + "\\h*$)"));
+        boolean literalFound = false;
+        boolean shorterFound = false;
+        for (Candidate source : sources) {
+            if (!source.explicitSource()) continue;
+            Matcher literal = literalIdentity.bodyMatcher(source.text);
+            literalFound |= literal.find();
+            shorterFound |= shortIdentity.mention().matcher(literal.replaceAll("\n")).find();
+            if (literalFound && shorterFound) return new KoreanIdentityAnchor(name, AMBIGUOUS_IDENTITY);
+        }
+        return literalFound ? literalIdentity : shortIdentity;
+    }
+
+    private static final Pattern EXACT_TECHNICAL_IDENTIFIER = Pattern.compile(
+            "(?<![A-Za-z0-9_])[A-Z0-9]{2,}(?:[_-][A-Z0-9]+)+(?![A-Za-z0-9_])");
+
+    private static boolean sharesExactTechnicalIdentifier(String query, String body) {
+        if (query == null || query.isBlank() || body == null || body.isBlank()) {
+            return false;
+        }
+        Matcher matcher = EXACT_TECHNICAL_IDENTIFIER.matcher(query);
+        while (matcher.find()) {
+            String code = matcher.group();
+            if (Pattern.compile("(?<![\\p{L}\\p{N}_])" + Pattern.quote(code) + "(?![\\p{L}\\p{N}_])")
+                    .matcher(body).find()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean sharesCoverageAnchor(String question, Candidate candidate) {
@@ -1271,7 +1361,9 @@ public class RagEvidenceAttributionService {
                 && DomainProfileLoader.matchesLocalizedReleaseDocumentation(
                         question, candidate.metadata.source(), candidate.text)) return true;
         if ("WEB".equals(candidate.metadata.kind())
-                && Boolean.TRUE.equals(com.example.lms.search.TraceStore.get("web.codex.searchCallObserved"))) {
+                && (Boolean.TRUE.equals(com.example.lms.search.TraceStore.get("web.codex.searchCallObserved"))
+                        || (!REQUESTED_VERSION.matcher(question).find()
+                                && !SearchQueryConstraints.hasConstraints(question)))) {
             for (String anchor : tokens) {
                 for (String variant : com.example.lms.search.provider.HybridWebSearchProvider
                         .romanizedSubjectVariants(anchor)) {

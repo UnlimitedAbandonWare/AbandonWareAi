@@ -26,7 +26,19 @@ import java.util.*;
 @Component
 @ConditionalOnProperty(name="chat.cluster.enabled",havingValue="true")
 public final class ChatRunCluster {
-    public record Command(Long sessionId, String runToken) { }
+    public record Command(
+            Long sessionId,
+            String runToken,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Long afterSeq) {
+        public Command(Long sessionId, String runToken) {
+            this(sessionId, runToken, null);
+        }
+
+        public long effectiveAfterSeq() {
+            return afterSeq == null || afterSeq <= 0L ? 0L : afterSeq;
+        }
+    }
     public record Accepted(boolean accepted) { }
     private static final Set<String> ACTIONS=Set.of("attach","cancel","ready","final","recovery","state","delete");
     private static final String TIME="X-Chat-Peer-Time", NONCE="X-Chat-Peer-Nonce", SIGNATURE="X-Chat-Peer-Signature";
@@ -71,12 +83,19 @@ public final class ChatRunCluster {
                 .maxConnections(maxStreams).pendingAcquireMaxCount(64).pendingAcquireTimeout(Duration.ofSeconds(1)).build();
         controlConnections=reactor.netty.resources.ConnectionProvider.builder("chat-owner-control")
                 .maxConnections(16).pendingAcquireMaxCount(32).pendingAcquireTimeout(Duration.ofSeconds(1)).build();
-        http=client(controlConnections);streamHttp=client(streamConnections);
+        http=controlClient(controlConnections);streamHttp=streamClient(streamConnections);
     }
-    private static WebClient client(reactor.netty.resources.ConnectionProvider connections) {
+    private static WebClient controlClient(reactor.netty.resources.ConnectionProvider connections) {
         return WebClient.builder().clientConnector(new ReactorClientHttpConnector(HttpClient.create(connections)
                 .option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS,1500)
                 .responseTimeout(Duration.ofSeconds(2)).followRedirect(false)))
+                .codecs(c->c.defaultCodecs().maxInMemorySize(2*1024*1024)).build();
+    }
+    private static WebClient streamClient(reactor.netty.resources.ConnectionProvider connections) {
+        return WebClient.builder().clientConnector(new ReactorClientHttpConnector(HttpClient.create(connections)
+                .option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS,1500)
+                .doOnConnected(conn->conn.addHandlerLast(new io.netty.handler.timeout.ReadTimeoutHandler(6,java.util.concurrent.TimeUnit.SECONDS)))
+                .followRedirect(false)))
                 .codecs(c->c.defaultCodecs().maxInMemorySize(2*1024*1024)).build();
     }
     @jakarta.annotation.PreDestroy public void close() {
@@ -87,13 +106,17 @@ public final class ChatRunCluster {
     public ChatRunOwnerDirectory directory(){return directory;}
     private static void validate(String action, Command command) {
         if(!ACTIONS.contains(action) || command==null || command.sessionId()==null || command.sessionId()<1
-                || command.runToken()==null || !command.runToken().matches("[a-f0-9-]{36}"))
+                || command.runToken()==null || !command.runToken().matches("[a-f0-9-]{36}")
+                || (command.afterSeq()!=null && command.afterSeq()<0L))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"run_identity_invalid");
     }
     private byte[] mac(String action,Command command,String time,String nonce) {
         try {
             var mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(secret,"HmacSHA256"));
-            return mac.doFinal((action+"\n"+command.sessionId()+"\n"+command.runToken()+"\n"+time+"\n"+nonce).getBytes(StandardCharsets.UTF_8));
+            String payload=command.afterSeq()!=null
+                    ? ("v2\n"+action+"\n"+command.sessionId()+"\n"+command.runToken()+"\n"+command.afterSeq()+"\n"+time+"\n"+nonce)
+                    : (action+"\n"+command.sessionId()+"\n"+command.runToken()+"\n"+time+"\n"+nonce);
+            return mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
         } catch(java.security.GeneralSecurityException impossible){throw new IllegalStateException("chat_cluster_crypto_unavailable");}
     }
     HttpHeaders sign(String action, Command command) {
@@ -138,11 +161,14 @@ public final class ChatRunCluster {
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(command);
     }
     public Optional<Flux<ServerSentEvent<ChatStreamEvent>>> attach(Long session,String token) {
-        return remote(session,token).map(peer -> Flux.defer(() -> request(peer,"attach",new Command(session,token))
+        return attach(session,token,0L);
+    }
+    public Optional<Flux<ServerSentEvent<ChatStreamEvent>>> attach(Long session,String token,long afterSeq) {
+        Long cursor=afterSeq>0L?afterSeq:null;
+        return remote(session,token).map(peer -> Flux.defer(() -> request(peer,"attach",new Command(session,token,cursor))
                 .exchangeToFlux(response -> response.statusCode().is2xxSuccessful()
                         ? response.bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<ChatStreamEvent>>() {})
                         : response.releaseBody().thenMany(Flux.error(ChatRunOwnerDirectory.unavailable()))))
-                .timeout(Duration.ofSeconds(3))
                 .onErrorMap(failure -> ChatRunOwnerDirectory.unavailable()));
     }
     public boolean control(String action,Long session,String token) {

@@ -502,7 +502,16 @@ def lease_blocks(root, changed, recover=False, context=None, summary=None):
 
 
 def reclaim_for_rollout(root, lease_ids, require_dead=False):
+    wanted = set(lease_ids)
     report = lease_flow.scan_report(root, cycle.full_fence_paths())
+    if report['sessionStatusObserved'] and not (wanted <= {row['leaseId'] for row in report['overlappingLeases']}):
+        try:
+            extra = [p for row in source_lease_status(root) if row.get('leaseId') in wanted
+                     for p in (row.get('targetPaths') or ()) if isinstance(p, str)]
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+            extra = []
+        if extra:
+            report = lease_flow.scan_report(root, list(dict.fromkeys((*cycle.full_fence_paths(), *extra))))
     if not report['sessionStatusObserved']:
         raise RuntimeError('lease-owner-status-unavailable')
     rows = [row for row in report['overlappingLeases']

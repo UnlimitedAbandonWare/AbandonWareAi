@@ -6,13 +6,21 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot 'post_boot_rule_breaker.ps1'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$syncDeploy = Join-Path $projectRoot 'rule-breaker\ops\sync-deploy.ps1'
 $powershell = Join-Path $PSHOME 'powershell.exe'
 
 function Assert-Rb([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
-foreach ($file in @($launcher, $PSCommandPath)) {
+function Get-RbJsonProperty($Target, [string]$Name) {
+    if ($null -eq $Target) { return $null }
+    $property = $Target.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+foreach ($file in @($launcher, $syncDeploy, $PSCommandPath)) {
     $tokens = $null
     $errors = $null
     [void][Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
@@ -27,6 +35,15 @@ Assert-Rb ($plan.schema -eq 'awx.rule-breaker-post-boot/v1' -and $plan.status -e
 Assert-Rb ($plan.ollama.positive.port -eq 11437 -and $plan.ollama.positive.context -eq 16384) 'Positive Ollama plan is invalid'
 Assert-Rb ($plan.ollama.neutral.port -eq 11438 -and $plan.ollama.neutral.context -eq 8192) 'Neutral Ollama plan is invalid'
 Assert-Rb ($plan.server.port -eq 18290 -and $plan.health.url -eq 'http://127.0.0.1:18290/health') 'Server plan is invalid'
+$dryRouteReadiness = Get-RbJsonProperty $plan 'routeReadiness'
+Assert-Rb ($null -ne $dryRouteReadiness) 'DryRun receipt must report route readiness'
+$dryRoutes = Get-RbJsonProperty $dryRouteReadiness 'routes'
+$dryLocal = Get-RbJsonProperty $dryRoutes '/runs/local-analysis'
+$dryTelegram = Get-RbJsonProperty $dryRoutes '/runs/telegram-chat'
+Assert-Rb ($null -ne $dryLocal -and $null -ne $dryTelegram) 'DryRun route readiness must include both required routes'
+Assert-Rb ($dryLocal.method -eq 'POST' -and $dryTelegram.method -eq 'POST') 'Route readiness probes must use POST validation probes'
+Assert-Rb ($dryLocal.probe -eq 'invalid-body-validation-no-submit' -and $dryTelegram.probe -eq 'invalid-body-validation-no-submit') 'Route readiness probes must not submit a run'
+Assert-Rb (@($plan.actions).Count -eq 0) 'DryRun attempted a mutation'
 Write-Output 'PASS DryRun JSON contract'
 
 $statusOutput = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $launcher -StatusOnly
@@ -34,6 +51,14 @@ Assert-Rb (@($statusOutput).Count -eq 1) 'StatusOnly must emit one JSON receipt 
 $status = $statusOutput | ConvertFrom-Json
 Assert-Rb ($status.schema -eq $plan.schema -and $status.statusOnly -and -not $status.dryRun) 'StatusOnly receipt structure is invalid'
 Assert-Rb (@($status.actions).Count -eq 0) 'StatusOnly attempted a mutation'
+$statusRouteReadiness = Get-RbJsonProperty $status 'routeReadiness'
+Assert-Rb ($null -ne $statusRouteReadiness) 'StatusOnly receipt must report route readiness'
+$statusRoutes = Get-RbJsonProperty $statusRouteReadiness 'routes'
+$statusLocal = Get-RbJsonProperty $statusRoutes '/runs/local-analysis'
+$statusTelegram = Get-RbJsonProperty $statusRoutes '/runs/telegram-chat'
+Assert-Rb ($null -ne $statusLocal -and $null -ne $statusTelegram) 'StatusOnly route readiness must include both required routes'
+Assert-Rb ($statusLocal.probe -eq 'invalid-body-validation-no-submit' -and $statusTelegram.probe -eq 'invalid-body-validation-no-submit') 'StatusOnly probes must not submit a run'
+Assert-Rb (-not [string]::IsNullOrWhiteSpace([string]$statusLocal.readiness) -and -not [string]::IsNullOrWhiteSpace([string]$statusTelegram.readiness)) 'StatusOnly route readiness states must be populated'
 Write-Output 'PASS StatusOnly JSON contract'
 
 . $launcher
@@ -98,18 +123,29 @@ Write-Output 'PASS Exclusive file lock, pending child identity, and atomic recei
 # Mock only OS/HTTP/launch boundaries. The workflow and readiness checks run as shipped.
 $script:nodeState = 'owned'
 $script:healthy = $true
+$script:localRouteStatus = 400
+$script:telegramRouteStatus = 400
 $script:launchCount = 0
+$script:routeProbeRecords = @()
 function Get-RbPortOwner($Port, $Kind) {
     if ($Kind -eq 'node') { return [pscustomobject]@{ state = $script:nodeState; pid = 200 } }
     return [pscustomobject]@{ state = 'owned'; pid = $Port }
 }
-function Get-RbHttp($Url) {
+function Get-RbHttp($Url, $Method = 'GET', $Headers = $null, $Payload = $null) {
     if ($Url -like '*/api/ps') {
-        return [pscustomobject]@{ statusCode = 200; body = [pscustomobject]@{ models = @() } }
+        return [pscustomobject]@{ statusCode = 200; body = [pscustomobject]@{ models = @() }; invalidJson = $false; transportError = $null }
+    }
+    if ($Url -like '*/runs/local-analysis' -or $Url -like '*/runs/telegram-chat') {
+        $script:routeProbeRecords += [pscustomobject]@{ url = $Url; method = $Method; headers = $Headers; payload = $Payload }
+        $code = $script:localRouteStatus
+        if ($Url -like '*/runs/telegram-chat') { $code = $script:telegramRouteStatus }
+        return [pscustomobject]@{ statusCode = $code; body = $null; invalidJson = $false; transportError = $null }
     }
     return [pscustomobject]@{
         statusCode = 200
         body = [pscustomobject]@{ ready = $script:healthy; ollama = $sampleHealth.ollama }
+        invalidJson = $false
+        transportError = $null
     }
 }
 function Start-RbChild { $script:launchCount++; throw 'Unexpected process start under mock' }
@@ -120,13 +156,32 @@ foreach ($expected in @('ALREADY_RUNNING', 'ALREADY_RUNNING', 'FOREIGN_LISTENER'
     Invoke-RbRecovery $receipt -Observe:$false
     Assert-Rb ($receipt.status -eq $expected) "Expected $expected but got $($receipt.status)"
 }
+$telegramProbes = @($script:routeProbeRecords | Where-Object { $_.url -like '*/runs/telegram-chat' })
+Assert-Rb ($telegramProbes.Count -ge 2) 'Telegram route validation probe was not exercised'
+Assert-Rb (@($telegramProbes | Where-Object { $_.method -ne 'POST' -or $_.payload -ne '{}' }).Count -eq 0) 'Telegram route probe must use an empty invalid JSON body'
+$probeHeaders = $telegramProbes[0].headers
+Assert-Rb ($probeHeaders -is [hashtable] -and [string]$probeHeaders['x-rb-cancel-capability'] -match '^[0-9a-f]{64}$') 'Telegram route probe must carry a format-valid cancellation capability'
+$localProbes = @($script:routeProbeRecords | Where-Object { $_.url -like '*/runs/local-analysis' })
+Assert-Rb ($localProbes.Count -ge 2 -and @($localProbes | Where-Object { $_.method -ne 'POST' -or $_.payload -ne '{}' }).Count -eq 0) 'Local-analysis route probe must use POST with an empty invalid body'
+
 $script:nodeState = 'owned'
+$script:healthy = $true
+$script:telegramRouteStatus = 404
+$staleRouteReceipt = New-RbReceipt
+Invoke-RbRecovery $staleRouteReceipt -Observe
+Assert-Rb ($staleRouteReceipt.status -eq 'NOT_READY') 'A healthy server missing telegram-chat must report NOT_READY'
+$staleRoutes = Get-RbProperty (Get-RbProperty $staleRouteReceipt 'routeReadiness') 'routes'
+$staleLocal = Get-RbProperty $staleRoutes '/runs/local-analysis'
+$staleTelegram = Get-RbProperty $staleRoutes '/runs/telegram-chat'
+Assert-Rb ($staleLocal.readiness -eq 'ready' -and $staleTelegram.readiness -eq 'not_found' -and -not $staleTelegram.routePresent) 'Missing TelegramChatController route must be classified as not_found'
+$script:telegramRouteStatus = 400
+
 $script:healthy = $false
 $receipt = New-RbReceipt
 Invoke-RbRecovery $receipt -Observe
 Assert-Rb ($receipt.status -eq 'NOT_READY') 'An owned unhealthy server must report NOT_READY'
 Assert-Rb ($script:launchCount -eq 0) 'Idempotency or foreign-owner check attempted a launch'
-Write-Output 'PASS Idempotency, foreign owner refusal, and unhealthy owner status'
+Write-Output 'PASS Idempotency, foreign owner refusal, route readiness, and unhealthy owner status'
 
 foreach ($blockedCode in @(401, 403, 429)) {
     $script:blockedHttpCode = $blockedCode
@@ -207,6 +262,30 @@ $foreignNodeBlockedReceipt = New-RbReceipt
 Invoke-RbRecovery $foreignNodeBlockedReceipt -Observe:$false
 Assert-Rb ($foreignNodeBlockedReceipt.status -eq 'FOREIGN_LISTENER' -and (Get-RbProperty $foreignNodeBlockedReceipt 'httpStatus') -eq 401) 'Foreign node plus neutral 401 must propagate top-level httpStatus=401'
 Write-Output 'PASS Ollama and Health 401/403/429 terminal HTTP status propagation'
+
+. $syncDeploy
+Assert-Rb ($flags -contains 'rb.config.json*' -and $flags -contains '.env*') 'sync-deploy must preserve runtime rb.config.json and .env files'
+$fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('awx-rb-deploy-artifacts-' + [guid]::NewGuid())
+try {
+    $goodDist = Join-Path $fixtureRoot 'good-dist'
+    $badDist = Join-Path $fixtureRoot 'bad-dist'
+    foreach ($dist in @($goodDist, $badDist)) {
+        $tasksDir = Join-Path $dist 'tasks'
+        [void][IO.Directory]::CreateDirectory($tasksDir)
+        [IO.File]::WriteAllText((Join-Path $tasksDir 'runs.controller.js'), 'createLocalAnalysis; (0, common_1.Post)(''local-analysis'');', [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $tasksDir 'tasks.module.js'), 'require("./telegram-chat.controller"); RunsController; TelegramChatController;', [Text.UTF8Encoding]::new($false))
+    }
+    [IO.File]::WriteAllText((Join-Path (Join-Path $goodDist 'tasks') 'telegram-chat.controller.js'), 'TelegramChatController; (0, common_1.Controller)(''runs/telegram-chat'');', [Text.UTF8Encoding]::new($false))
+    Assert-Rb (@(Get-RbDeployRouteArtifactFailures $goodDist).Count -eq 0) 'Complete route artifacts must pass sync-deploy verification'
+    $badFailures = @(Get-RbDeployRouteArtifactFailures $badDist)
+    Assert-Rb ($badFailures.Count -gt 0 -and (($badFailures -join ';') -match 'TelegramChatController')) 'Missing telegram-chat artifacts must fail sync-deploy verification'
+    $assertFailed = $false
+    try { [void](Assert-RbDeployRouteArtifacts $badDist) } catch { $assertFailed = $true }
+    Assert-Rb $assertFailed 'Assert-RbDeployRouteArtifacts must throw for a stale dist missing TelegramChatController'
+} finally {
+    if (Test-Path -LiteralPath $fixtureRoot) { [IO.Directory]::Delete($fixtureRoot, $true) }
+}
+Write-Output 'PASS sync-deploy route artifact verification and config exclusions'
 
 $dropinPath = Join-Path $projectRoot 'configs\post-boot.d\rule-breaker.json'
 $dropin = Get-Content -LiteralPath $dropinPath -Raw -Encoding UTF8 | ConvertFrom-Json

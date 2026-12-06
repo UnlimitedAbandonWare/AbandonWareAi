@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""devin_offload_cli.py - Sol 6.2 -> swe-2-max Devin offload helper.
+"""devin_offload_cli.py - Sol 6.2 -> managed Devin offload helper.
 
 Compact wrapper over grokbot-tools/devin-sub/devin_sub.py so Codex/Sol can
 delegate repeatable scoped code/doc/test tasks to Devin workers without
@@ -131,8 +131,8 @@ def validate_task(task):
             **({"requireNativeDevin": True} if t.get("requireNativeDevin") is True else {})}
     if t.get("model") is not None and str(t.get("model")).strip():
         m = str(t.get("model")).strip()
-        if m not in ("auto", "swe-2-1-max", "swe-2-max", "swe-2-flash-max"):
-            issues.append("model must be auto|swe-2-1-max|swe-2-max|swe-2-flash-max")
+        if m not in ("auto", "swe-2-1-max"):
+            issues.append("model must be auto or the active managed Devin model")
         else:
             norm["model"] = m
     if t.get("priority") is not None:

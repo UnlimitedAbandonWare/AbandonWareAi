@@ -16,6 +16,7 @@ CLI examples:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -42,10 +43,17 @@ except ImportError:  # pragma: no cover - reported as a runtime dependency error
     psutil = None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PROTECTED_PORTS = frozenset({80, 443, 18180, 18181, 18190})
+PROTECTED_PORTS = frozenset({
+    80, 443,
+    18180, 18181, 18182,
+    18190, 18191, 18192,
+    19950, 19951, 19952,
+    25080, 25081, 25082, 25083,
+})
 READ_ONLY_PORTS = frozenset({18310})
 MUTATION_FORBIDDEN_PORTS = PROTECTED_PORTS | READ_ONLY_PORTS
 DEFAULT_IDENTITY_TOLERANCE_S = 2.0
+DEFAULT_PORT_LOCK_TIMEOUT_S = 30.0
 AUTH_STATUSES = frozenset({401, 403, 429})
 
 SECRET_MASK_RE = re.compile(
@@ -446,8 +454,93 @@ def wait_for_port_drain(port: int, timeout: float = 10.0) -> dict:
     return {"ok": True, "port": port_value, "drained": True}
 
 
-def stop_verified_worker(
-    port: int,
+@contextmanager
+def port_operation_lock(port: int, timeout_s: float = DEFAULT_PORT_LOCK_TIMEOUT_S):
+    """Per-port byte-range single-flight lock preventing concurrent start/stop/restart races."""
+    port_value = ensure_mutable_port(port)
+    lock_dir = PROJECT_ROOT / "var" / "python-workerctl" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"port-{port_value}.lock"
+    handle = open(lock_path, "a+b")
+    locked = False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() < 1:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + max(0.1, float(timeout_s))
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise WorkerCtlError(
+                            "port-lock-busy",
+                            f"port {port_value} lifecycle lock is busy",
+                            {"port": port_value, "timeoutS": float(timeout_s)},
+                        )
+                    time.sleep(0.02)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _validate_start_inputs(
+    port_value: int,
+    command: Sequence[str],
+    log_dir: Optional[os.PathLike | str],
+    label: Optional[str],
+    health_url: Optional[str],
+) -> tuple[list[str], Path, Path, str]:
+    if isinstance(command, (str, bytes)) or not command:
+        raise WorkerCtlError("invalid-command", "command must be a non-empty argv sequence")
+    argv = [str(part) for part in command]
+    if not _pythonish_executable(argv[0]):
+        raise WorkerCtlError(
+            "not-python-command",
+            "worker start command must invoke a Python interpreter directly",
+            {"executable": os.path.basename(argv[0])},
+        )
+    log_root = Path(log_dir) if log_dir is not None else PROJECT_ROOT / "var" / "python-workerctl"
+    try:
+        log_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WorkerCtlError(
+            "log-dir-unwritable",
+            f"cannot create worker log directory {log_root}: {exc}",
+            {"logDir": str(log_root), "errorType": type(exc).__name__},
+        )
+    safe_label = _sanitize_label(label or f"worker-{port_value}")
+    stdout_path = log_root / f"{safe_label}.stdout.log"
+    stderr_path = log_root / f"{safe_label}.stderr.log"
+    url = health_url or f"http://127.0.0.1:{port_value}/healthz"
+    validate_loopback_url(url)
+    return argv, stdout_path, stderr_path, url
+
+
+def _stop_verified_worker_locked(
+    port_value: int,
     *,
     expected_pid: Optional[int],
     expected_create_time: Optional[float],
@@ -455,7 +548,6 @@ def stop_verified_worker(
     timeout: float = 10.0,
     tolerance_s: float = DEFAULT_IDENTITY_TOLERANCE_S,
 ) -> dict:
-    port_value = ensure_mutable_port(port)
     if expected_pid is None or expected_create_time is None or not _clean_tokens(cmd_contains):
         raise WorkerCtlError(
             "identity-required",
@@ -517,6 +609,33 @@ def stop_verified_worker(
         "termination": termination,
         "portDrained": bool(drain["drained"]),
     }
+
+
+def stop_verified_worker(
+    port: int,
+    *,
+    expected_pid: Optional[int],
+    expected_create_time: Optional[float],
+    cmd_contains: Iterable[str],
+    timeout: float = 10.0,
+    tolerance_s: float = DEFAULT_IDENTITY_TOLERANCE_S,
+) -> dict:
+    port_value = ensure_mutable_port(port)
+    if expected_pid is None or expected_create_time is None or not _clean_tokens(cmd_contains):
+        raise WorkerCtlError(
+            "identity-required",
+            "stop requires expected_pid, expected_create_time, and at least one command-line token",
+            {"port": port_value},
+        )
+    with port_operation_lock(port_value):
+        return _stop_verified_worker_locked(
+            port_value,
+            expected_pid=expected_pid,
+            expected_create_time=expected_create_time,
+            cmd_contains=cmd_contains,
+            timeout=timeout,
+            tolerance_s=tolerance_s,
+        )
 
 
 def _sanitize_label(label: str) -> str:
@@ -616,27 +735,17 @@ def _started_owner_identity(port: int, proc: subprocess.Popen, argv: Sequence[st
     return identity
 
 
-def start_worker(
-    command: Sequence[str],
+def _start_worker_locked(
+    port_value: int,
+    argv: list[str],
+    stdout_path: Path,
+    stderr_path: Path,
+    url: str,
     *,
-    port: int,
-    log_dir: Optional[os.PathLike | str] = None,
-    label: Optional[str] = None,
     cwd: Optional[os.PathLike | str] = None,
-    health_url: Optional[str] = None,
     health_timeout: float = 10.0,
     env: Optional[Mapping[str, str]] = None,
 ) -> dict:
-    port_value = ensure_mutable_port(port)
-    if isinstance(command, (str, bytes)) or not command:
-        raise WorkerCtlError("invalid-command", "command must be a non-empty argv sequence")
-    argv = [str(part) for part in command]
-    if not _pythonish_executable(argv[0]):
-        raise WorkerCtlError(
-            "not-python-command",
-            "worker start command must invoke a Python interpreter directly",
-            {"executable": os.path.basename(argv[0])},
-        )
     existing = listener_rows(port_value)
     if existing:
         raise WorkerCtlError(
@@ -644,20 +753,6 @@ def start_worker(
             f"port {port_value} already has a listener; use restart with a verified identity",
             {"port": port_value, "listeners": existing},
         )
-    log_root = Path(log_dir) if log_dir is not None else PROJECT_ROOT / "var" / "python-workerctl"
-    try:
-        log_root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise WorkerCtlError(
-            "log-dir-unwritable",
-            f"cannot create worker log directory {log_root}: {exc}",
-            {"logDir": str(log_root), "errorType": type(exc).__name__},
-        )
-    safe_label = _sanitize_label(label or f"worker-{port_value}")
-    stdout_path = log_root / f"{safe_label}.stdout.log"
-    stderr_path = log_root / f"{safe_label}.stderr.log"
-    url = health_url or f"http://127.0.0.1:{port_value}/healthz"
-    validate_loopback_url(url)
     merged_env = None
     if env is not None:
         merged_env = os.environ.copy()
@@ -701,6 +796,34 @@ def start_worker(
     }
 
 
+def start_worker(
+    command: Sequence[str],
+    *,
+    port: int,
+    log_dir: Optional[os.PathLike | str] = None,
+    label: Optional[str] = None,
+    cwd: Optional[os.PathLike | str] = None,
+    health_url: Optional[str] = None,
+    health_timeout: float = 10.0,
+    env: Optional[Mapping[str, str]] = None,
+) -> dict:
+    port_value = ensure_mutable_port(port)
+    argv, stdout_path, stderr_path, url = _validate_start_inputs(
+        port_value, command, log_dir, label, health_url
+    )
+    with port_operation_lock(port_value):
+        return _start_worker_locked(
+            port_value,
+            argv,
+            stdout_path,
+            stderr_path,
+            url,
+            cwd=cwd,
+            health_timeout=health_timeout,
+            env=env,
+        )
+
+
 def restart_worker(
     port: int,
     command: Sequence[str],
@@ -718,35 +841,39 @@ def restart_worker(
     env: Optional[Mapping[str, str]] = None,
 ) -> dict:
     port_value = ensure_mutable_port(port)
-    owners = listener_pids(port_value)
-    if len(owners) > 1:
-        raise WorkerCtlError(
-            "ambiguous-port-owner",
-            f"port {port_value} has multiple distinct listener PIDs; refusing to choose one",
-            {"port": port_value, "owners": owners},
-        )
-    if owners:
-        stopped = stop_verified_worker(
-            port_value,
-            expected_pid=expected_pid,
-            expected_create_time=expected_create_time,
-            cmd_contains=cmd_contains,
-            timeout=stop_timeout,
-            tolerance_s=tolerance_s,
-        )
-    else:
-        stopped = {"ok": True, "port": port_value, "state": "port-free", "portDrained": True}
-    started = start_worker(
-        command,
-        port=port_value,
-        log_dir=log_dir,
-        label=label,
-        cwd=cwd,
-        health_url=health_url,
-        health_timeout=health_timeout,
-        env=env,
+    argv, stdout_path, stderr_path, url = _validate_start_inputs(
+        port_value, command, log_dir, label, health_url
     )
-    return {"ok": True, "port": port_value, "stopped": stopped, "started": started}
+    with port_operation_lock(port_value):
+        owners = listener_pids(port_value)
+        if len(owners) > 1:
+            raise WorkerCtlError(
+                "ambiguous-port-owner",
+                f"port {port_value} has multiple distinct listener PIDs; refusing to choose one",
+                {"port": port_value, "owners": owners},
+            )
+        if owners:
+            stopped = _stop_verified_worker_locked(
+                port_value,
+                expected_pid=expected_pid,
+                expected_create_time=expected_create_time,
+                cmd_contains=cmd_contains,
+                timeout=stop_timeout,
+                tolerance_s=tolerance_s,
+            )
+        else:
+            stopped = {"ok": True, "port": port_value, "state": "port-free", "portDrained": True}
+        started = _start_worker_locked(
+            port_value,
+            argv,
+            stdout_path,
+            stderr_path,
+            url,
+            cwd=cwd,
+            health_timeout=health_timeout,
+            env=env,
+        )
+        return {"ok": True, "port": port_value, "stopped": stopped, "started": started}
 
 
 def status_report(port: int, health_url: Optional[str] = None, timeout: float = 2.0) -> dict:

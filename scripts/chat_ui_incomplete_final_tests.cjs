@@ -32,6 +32,8 @@ function harness() {
   assistant.dataset.state = 'pending';
   const context = vm.createContext({
     window: {}, document: { createElement: node, createTextNode: text => ({ textContent: text }) },
+    assistantStreamTextBuffers: new WeakMap(), pendingStreamRenderFrames: new WeakMap(),
+    assistantStreamRenderState: new WeakMap(), nowMs: () => 0,
     state: {}, dom: { streamStatus: node() }, assistantReasoningStates: new WeakMap(),
     visibleFinalRuns: new WeakMap(), finalizedAnswerUnderstanding: new WeakSet(),
     answerUnderstanding: new WeakMap(), requestedAnswerUnderstanding: new WeakSet(),
@@ -63,6 +65,9 @@ function harness() {
   });
   const functions = ['filterAssistantReasoningChunk', 'stripAssistantReasoningBlocks',
     'appendTextWithBreaks', 'renderAssistantAnswer', 'markAssistantAnswerReady',
+    'rememberAssistantStreamText', 'cancelScheduledStreamRender', 'recordClientStreamMetric',
+    'flushScheduledStreamRender', 'scheduleStreamRender', 'clearAssistantStreamTextBuffer',
+    'authoritativeFinalAnswerText', 'enhanceAnswerPresentation',
     'renderAssistantFinalAnswer', 'chatFailureMessage', 'renderChatFailureNotice',
     'applyChatFailureState', 'setCoreStatus', 'normalizeMessageTurnId', 'renderAnswerUnderstanding', 'renderChatEvent'];
   vm.runInContext(functions.map(activeFunction).join('\n'), context);

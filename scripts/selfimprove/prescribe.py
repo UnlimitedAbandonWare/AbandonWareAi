@@ -196,8 +196,17 @@ def compile_signal_candidates(proposals, measurement=None, output=None, *, exist
     """Compile validated signal-backed proposals into bounded, deduplicated candidates."""
     cap = max(1, min(5, int(max_candidates)))
     active_targets = set(existing_trials or ())
-    meas_verdict = (measurement or {}).get("verdict") if isinstance(measurement, dict) else None
-    meas_breaches = list((measurement or {}).get("guardBreaches") or []) if isinstance(measurement, dict) else []
+    meas_dict = measurement if isinstance(measurement, dict) else {}
+    meas_verdict = meas_dict.get("verdict")
+    meas_breaches = list(meas_dict.get("guardBreaches") or [])
+    meas_target_verdicts = meas_dict.get("targetVerdicts") if isinstance(meas_dict.get("targetVerdicts"), dict) else None
+    meas_bound_targets: set[str] | None = None
+    if isinstance(meas_dict.get("measuredTargets"), (list, tuple, set)):
+        meas_bound_targets = {str(x).strip() for x in meas_dict.get("measuredTargets") if str(x).strip()}
+    elif isinstance(meas_dict.get("targetId"), str) and meas_dict.get("targetId").strip():
+        meas_bound_targets = {meas_dict["targetId"].strip()}
+    elif isinstance(meas_dict.get("binding"), dict) and str(meas_dict["binding"].get("targetId") or "").strip():
+        meas_bound_targets = {str(meas_dict["binding"]["targetId"]).strip()}
     by_target_hash = {}
     contradicted_targets = set()
     rejected = []
@@ -256,7 +265,18 @@ def compile_signal_candidates(proposals, measurement=None, output=None, *, exist
             "evidenceIds": evidence_ids,
         }
         cid = digest(json.dumps(cid_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))[:24]
-        activation_ready = bool((not explicit_corr) and meas_verdict == "IMPROVED" and not meas_breaches)
+        if meas_target_verdicts is not None:
+            t_entry = meas_target_verdicts.get(target_id)
+            if isinstance(t_entry, dict):
+                target_improved = (t_entry.get("verdict") == "IMPROVED" and not list(t_entry.get("guardBreaches") or []))
+            else:
+                target_improved = (t_entry == "IMPROVED" and not meas_breaches)
+        elif meas_bound_targets is not None:
+            target_improved = (target_id in meas_bound_targets) and (meas_verdict == "IMPROVED") and (not meas_breaches)
+        else:
+            # Unbound global measurement may only auto-ready when exactly 1 distinct target is compiled.
+            target_improved = (len(valid_items) == 1) and (meas_verdict == "IMPROVED") and (not meas_breaches)
+        activation_ready = bool((not explicit_corr) and target_improved)
         candidates.append({
             "schemaVersion": "awx.selfimprove-candidate.v1",
             "candidateId": cid,

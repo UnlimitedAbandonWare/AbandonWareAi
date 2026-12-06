@@ -29,7 +29,6 @@ from scripts.orch.contracts import (  # noqa: E402
 )
 from scripts.orch.dyn import adaptive_allocator  # noqa: E402
 from scripts.orch.dyn.capability import CapabilityStore  # noqa: E402
-from scripts.orch.dyn.jev_wire import JevOrchClient, default_orchestration_questions  # noqa: E402
 from scripts.orch.dyn.pacing_hazard import compare_execution_modes, evaluate_swap_hazard  # noqa: E402
 from scripts.orch.dyn.party_loadout import compose_party, select_loadout  # noqa: E402
 from scripts.orch.dyn.telemetry import (  # noqa: E402
@@ -140,12 +139,13 @@ def _load_profiles_map(store_path: Path | None, primary_model: str) -> dict[str,
 
 
 def _jev_probs_for_task(
-    client: JevOrchClient,
+    client: Any,
     desc: TaskDescriptor,
     profs: dict[str, AgentCapabilityProfile],
 ) -> dict[str, float]:
-    if client.mode == "off":
+    if client is None or getattr(client, "mode", "off") == "off":
         return {}
+    from scripts.orch.dyn.jev_wire import default_orchestration_questions
     state = {
         "task_class": desc.task_class,
         "access": desc.access,
@@ -171,7 +171,7 @@ def _compose_one_task(
     primary_model: str,
     profs: dict[str, AgentCapabilityProfile],
     qs: dict[str, Any],
-    client: JevOrchClient,
+    client: Any,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     raw_model = str((raw_t or {}).get("model") or "").strip() if isinstance(raw_t, dict) else ""
     preserved_model = primary_model if raw_model in ("", "auto", "default") else raw_model
@@ -224,7 +224,11 @@ def enhance_fleet_validation(
         mock_srv = JevOrchMockServer()
         endpoint = mock_srv.url
     try:
-        client = JevOrchClient(mode=jev_mode, endpoint=endpoint)
+        if jev_mode == "off":
+            client = None
+        else:
+            from scripts.orch.dyn.jev_wire import JevOrchClient
+            client = JevOrchClient(mode=jev_mode, endpoint=endpoint)
         party_plans, loadouts, rankings = [], {}, []
         for raw_t, desc in zip(tasks, descs):
             p_dict, lo_dict, rank_row = _compose_one_task(raw_t, desc, primary_model, profs, qs, client)
@@ -385,6 +389,7 @@ def record_fleet_outcomes_to_store(
     *,
     store_path: Path | None = None,
     repo_root: Path | None = None,
+    refresh_strategy: bool = True,
 ) -> dict[str, Any]:
     """Convert terminal/accepted fleet receipts into TelemetryObservations and update CapabilityStore."""
     entries = manifest.get("workers") if isinstance(manifest.get("workers"), list) else (manifest.get("runs") if isinstance(manifest.get("runs"), list) else [])
@@ -413,7 +418,7 @@ def record_fleet_outcomes_to_store(
     strategy_path = None
     if store_path is not None and observations:
         store.save()
-        if repo_root is not None:
+        if repo_root is not None and refresh_strategy:
             adaptive_allocator.refresh_allocation_strategy(store, repo_root=Path(repo_root))
             strategy_path = str(Path(repo_root) / adaptive_allocator.STRATEGY_REL_PATH)
     return {
@@ -424,6 +429,7 @@ def record_fleet_outcomes_to_store(
         "observations": [o.to_dict() for o in observations],
         "store_path": str(store_path) if store_path is not None else None,
         "strategy_path": strategy_path,
+        "strategy_refreshed": bool(strategy_path is not None),
     }
 
 
@@ -432,26 +438,39 @@ def record_progress_outcomes_to_store(
     *,
     store_path: Path | None = None,
     repo_root: Path = ROOT,
+    refresh_strategy: bool = True,
 ) -> dict[str, Any]:
     """Ingest terminal devin-fleet-progress/v1 jobs (Devin & SOL 6.2) into CapabilityStore."""
     jobs = progress_doc.get("jobs") if isinstance(progress_doc.get("jobs"), dict) else {}
     workers: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
+    synthetic_skipped = 0
     for jid, jrow in jobs.items():
         if not isinstance(jrow, dict):
             continue
         stage = str(jrow.get("stage") or "").upper()
         if stage not in ("PASS", "FAIL"):
             continue
-        rid = jrow.get("run_id") or f"progress-{jid}"
-        w_entry = {**jrow, "worker": jrow.get("worker") or jid, "run_id": rid, "terminal": True,
+        raw_rid = str(jrow.get("run_id") or "").strip()
+        if not raw_rid or raw_rid.startswith("progress-"):
+            synthetic_skipped += 1
+            continue
+        w_entry = {**jrow, "worker": jrow.get("worker") or jid, "run_id": raw_rid, "terminal": True,
                    "accepted": (stage == "PASS"), "acceptanceStatus": "PASS" if stage == "PASS" else "FAIL"}
         workers.append(w_entry)
-        by_id[rid] = {"run_id": rid, "state": "DONE" if stage == "PASS" else "FAILED", "terminal": True,
-                      "accepted": (stage == "PASS"), "acceptanceStatus": "PASS" if stage == "PASS" else "FAIL",
-                      "modelSeen": jrow.get("modelSeen"), "reason": jrow.get("blockerReason") or ""}
+        by_id[raw_rid] = {"run_id": raw_rid, "state": "DONE" if stage == "PASS" else "FAILED", "terminal": True,
+                          "accepted": (stage == "PASS"), "acceptanceStatus": "PASS" if stage == "PASS" else "FAIL",
+                          "modelSeen": jrow.get("modelSeen"), "reason": jrow.get("blockerReason") or ""}
     eff_store = Path(store_path) if store_path is not None else (Path(repo_root) / "data" / "agent-handoff" / "orch-dynamic" / "capability_store.json")
-    return record_fleet_outcomes_to_store({"workers": workers}, by_id, store_path=eff_store, repo_root=repo_root)
+    res = record_fleet_outcomes_to_store(
+        {"workers": workers},
+        by_id,
+        store_path=eff_store,
+        repo_root=repo_root,
+        refresh_strategy=refresh_strategy,
+    )
+    res["syntheticSkipped"] = synthetic_skipped
+    return res
 
 
 def _safe_target(target_id: str) -> str:

@@ -23,13 +23,26 @@ PROTOCOL_SCHEMA = "awx.shared-vision.commander-signal.v2"
 PIPE_SCHEMA = "awx.pipe-wakeup.v1"
 
 COMMANDER_SLOTS: dict[str, tuple[str, int, int]] = {
-    "agy-01": ("Antigravity Desktop 01", 2, 20),
-    "codex-01": ("Codex Desktop 01", 2, 20),
-    "codex-02": ("Codex Desktop 02", 2, 20),
-    "codex-03": ("Codex Desktop 03", 2, 20),
+    "agy-01": ("Antigravity A — Infra & Env Stabilization", 2, 20),
+    "agy-02": ("Antigravity B — Source Dev & Agent Command", 2, 20),
+    "agy-03": ("Antigravity C — Unified Verification & Harmony", 1, 20),
+    "codex-01": ("Codex Desktop 01 — Architecture & Integration", 2, 20),
+    "codex-02": ("Codex Desktop 02 — Core Source & Harness", 2, 20),
+    "codex-03": ("Codex Desktop 03 — Verification & Regression", 1, 20),
+}
+COMMANDER_ROLE_PROFILES: dict[str, dict[str, Any]] = {
+    "agy-01": {"role": "infra-env", "focus": ["server-port-process", "mcp-powershell-bat-python", "post-boot-recovery", "build-refresh-guard"]},
+    "agy-02": {"role": "source-command", "focus": ["source-analysis-edit", "devin-sol-dispatch", "codex-scope-sync", "shared-tools-skills"]},
+    "agy-03": {"role": "verify-harmony", "focus": ["fleet-observation", "interference-audit", "independent-verify", "main-reflection-kpi"]},
+    "codex-01": {"role": "arch-integrate", "focus": ["architecture", "queue-ownership", "patch-integration"]},
+    "codex-02": {"role": "core-harness", "focus": ["application-source", "focused-harness", "worktree-lanes"]},
+    "codex-03": {"role": "verify-regress", "focus": ["regression-suites", "browser-verify", "evidence-reconcile"]},
 }
 COMMANDER_CANDIDATE_CAP = 20
-GLOBAL_CANDIDATE_CAP = 80
+GLOBAL_CANDIDATE_CAP = 120
+GLOBAL_DEVIN_EXECUTION_CAP = 20
+GLOBAL_SOL62_SESSION_TARGET = 5
+ANTIGRAVITY_ULTRA_UNIT_CAP = 28
 
 CANONICAL_13_SIGNALS: tuple[str, ...] = (
     "REQUEST",
@@ -349,6 +362,53 @@ def _active_execution_count(conn: sqlite3.Connection, provider: str | None = Non
     return int(row["cnt"]) if row else 0
 
 
+def _ultra_unit_usage(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Compute non-double-counted Antigravity Ultra 28-unit pool usage.
+
+    Counts distinct active Antigravity commander sessions (up to 3: agy-01..03)
+    plus distinct active child/worker executions without double-charging a parent
+    task and its nested child subagent when the parent has no separate execution run.
+    """
+    active_agy_slots: set[str] = set()
+    for crow in conn.execute("SELECT slot, status, instance FROM commanders WHERE slot LIKE 'agy-%'"):
+        st = str(crow["status"] or "").upper()
+        if crow["instance"] and st in {"READY", "CLAIMED", "WORKING", "WAITING", "RUNNING", "HEARTBEAT"}:
+            active_agy_slots.add(str(crow["slot"]))
+    placeholders = ",".join("?" for _ in ACTIVE_EXECUTION_STATES)
+    exec_rows = conn.execute(
+        f"SELECT task_id, root_commander, native_run_id, exec_key FROM execution_runs WHERE state IN ({placeholders})",
+        tuple(ACTIVE_EXECUTION_STATES),
+    ).fetchall()
+    parent_map = {
+        str(r["task_id"]): str(r["parent_task_id"] or "")
+        for r in conn.execute("SELECT task_id, parent_task_id FROM tasks")
+    }
+    exec_task_ids = {str(r["task_id"]) for r in exec_rows}
+    parents_with_active_children = {
+        parent_map[tid] for tid in exec_task_ids if parent_map.get(tid) in exec_task_ids
+    }
+    unique_exec_units: set[str] = set()
+    for r in exec_rows:
+        tid = str(r["task_id"])
+        native_id = str(r["native_run_id"] or "").strip()
+        # If a parent placeholder and its child both appear without distinct native run IDs, charge only the leaf execution.
+        if tid in parents_with_active_children and not native_id:
+            continue
+        unit_key = f"native:{native_id}" if native_id else f"task:{tid}"
+        unique_exec_units.add(unit_key)
+    used = len(active_agy_slots) + len(unique_exec_units)
+    return {
+        "unitCap": ANTIGRAVITY_ULTRA_UNIT_CAP,
+        "usedUnits": used,
+        "remainingUnits": max(0, ANTIGRAVITY_ULTRA_UNIT_CAP - used),
+        "activeAgyCommanders": len(active_agy_slots),
+        "activeSubagentExecutions": len(unique_exec_units),
+        "sol62Target": GLOBAL_SOL62_SESSION_TARGET,
+        "devinExecutionCap": GLOBAL_DEVIN_EXECUTION_CAP,
+        "doubleCountPrevented": True,
+    }
+
+
 def _next_signal_id(conn: sqlite3.Connection) -> str:
     row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS mx FROM signals").fetchone()
     nxt = (int(row["mx"]) if row else 0) + 1
@@ -485,14 +545,20 @@ def sync_v1_doc(store_dir: Path, doc: dict[str, Any]) -> None:
         conn.close()
 
 
-def _resolve_live_devin_cap(explicit_cap: int | None) -> tuple[int, str]:
+def _resolve_live_devin_cap(explicit_cap: int | None, active_exec: int = 0) -> tuple[int, str]:
     if explicit_cap is not None:
-        return max(0, int(explicit_cap)), "explicit_cap"
+        raw_cap = max(0, int(explicit_cap))
+        available = max(0, min(GLOBAL_DEVIN_EXECUTION_CAP, raw_cap - max(0, int(active_exec))))
+        return available, "explicit_cap_clamped_20" if raw_cap - max(0, int(active_exec)) > GLOBAL_DEVIN_EXECUTION_CAP else "explicit_cap"
     try:
         from scripts.orch.passive_capacity import read_unified_devin_capacity  # type: ignore
 
         cap_doc = read_unified_devin_capacity()
-        return max(0, int(cap_doc.get("actionableHeadroom") or 0)), str(cap_doc.get("blockerReason") or "passive_capacity")
+        headroom = max(0, int(cap_doc.get("actionableHeadroom") or 0))
+        reason = str(cap_doc.get("blockerReason") or "passive_capacity")
+        if headroom <= 0:
+            return 0, reason
+        return max(0, min(GLOBAL_DEVIN_EXECUTION_CAP, headroom)), reason
     except Exception:
         return 0, "unconfirmed_default_fail_closed"
 
@@ -632,7 +698,21 @@ def emit_v2_signal(
                 merged_mod = mod
                 merged_cons = cons
 
-            # Enforce 4x20=80 candidate pool whenever creating/reactivating a non-terminal candidate row.
+            # Prevent duplicate multi-commander dispatch on the same logical taskKey.
+            merged_bnd_check = {**(json.loads(task_row["binding_json"] or "{}") if task_row else {}), **bnd}
+            task_key_val = str(merged_bnd_check.get("taskKey") or "").strip()
+            if task_key_val and norm_kind in ("REQUEST", "RESERVED", "RUNNING"):
+                for other in conn.execute(
+                    "SELECT task_id, owner_slot, state, binding_json FROM tasks WHERE task_id != ?",
+                    (task_id,),
+                ):
+                    if str(other["state"]).upper() in TERMINAL_CANDIDATE_STATES:
+                        continue
+                    other_bnd = json.loads(other["binding_json"] or "{}")
+                    if str(other_bnd.get("taskKey") or "").strip() == task_key_val:
+                        raise ProtocolError(f"duplicate-task-key:{other['owner_slot']}", 3)
+
+            # Enforce 6x20=120 candidate pool whenever creating/reactivating a non-terminal candidate row.
             cand_row = conn.execute("SELECT * FROM candidate_reservations WHERE task_id = ?", (task_id,)).fetchone()
             usage = _candidate_usage(conn)
             if norm_kind not in TERMINAL_CANDIDATE_STATES and not (norm_kind == "COMPLETED" and terminal_complete):
@@ -665,14 +745,19 @@ def emit_v2_signal(
                     elif http_st == 429 and not retry_at:
                         raise ProtocolError("rate-limit-cooldown-active", 3)
                 if not existing_exec:
-                    if prov_name == "devin":
-                        cap, cap_reason = _resolve_live_devin_cap(live_execution_cap)
-                    else:
-                        cap = int(live_execution_cap) if live_execution_cap is not None else 4
-                        cap_reason = "explicit_or_provider_default"
                     active_exec = _active_execution_count(conn, prov_name)
-                    if active_exec >= cap:
-                        raise ProtocolError(f"execution-headroom-exhausted:{cap_reason}", 3)
+                    if prov_name == "devin":
+                        avail_slots, cap_reason = _resolve_live_devin_cap(live_execution_cap, active_exec=active_exec)
+                        if avail_slots <= 0:
+                            raise ProtocolError(f"execution-headroom-exhausted:{cap_reason}", 3)
+                    else:
+                        cap = int(live_execution_cap) if live_execution_cap is not None else GLOBAL_SOL62_SESSION_TARGET
+                        cap_reason = "explicit_or_provider_default"
+                        if active_exec >= cap:
+                            raise ProtocolError(f"execution-headroom-exhausted:{cap_reason}", 3)
+                    ultra_usage = _ultra_unit_usage(conn)
+                    if ultra_usage["usedUnits"] >= ANTIGRAVITY_ULTRA_UNIT_CAP:
+                        raise ProtocolError("antigravity-ultra-unit-cap-exceeded:28", 3)
 
             old_ver = int(task_row["state_version"]) if task_row else 0
             old_epoch = int(task_row["ownership_epoch"]) if task_row else 1
@@ -813,31 +898,45 @@ def emit_v2_signal(
                     (now_iso, exec_key),
                 )
             elif norm_kind in ("RESERVED", "RUNNING", "THROTTLED", "UNKNOWN", "COMPLETED", "FAILED", "CANCELLED"):
-                prev_exec = conn.execute("SELECT boot_id FROM execution_runs WHERE exec_key = ?", (exec_key,)).fetchone()
-                existing_boot = str(prev_exec["boot_id"]) if prev_exec and prev_exec["boot_id"] else ""
-                eff_boot_id = str(bnd.get("bootId") or "").strip() or existing_boot
-                if not eff_boot_id and norm_kind in ("RESERVED", "RUNNING"):
-                    eff_boot_id = f"host-pid-{os.getpid()}"
-                exec_state = new_state
-                conn.execute(
-                    """
-                    INSERT INTO execution_runs(exec_key, task_id, attempt, provider, root_commander, owner_slot,
-                        state, reservation_id, native_run_id, native_session_id, boot_id, pid, started_at_utc, updated_at_utc)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(exec_key) DO UPDATE SET
-                        state=excluded.state,
-                        native_run_id=CASE WHEN excluded.native_run_id != '' THEN excluded.native_run_id ELSE execution_runs.native_run_id END,
-                        native_session_id=CASE WHEN excluded.native_session_id != '' THEN excluded.native_session_id ELSE execution_runs.native_session_id END,
-                        boot_id=CASE WHEN excluded.boot_id != '' THEN excluded.boot_id ELSE execution_runs.boot_id END,
-                        updated_at_utc=excluded.updated_at_utc
-                    """,
-                    (
-                        exec_key, task_id, attempt_num, prov_name, root_cmd, owner_slot,
-                        exec_state, str(bnd.get("reservationId") or ""),
-                        str(bnd.get("nativeRunId") or ""), str(bnd.get("nativeSessionId") or ""),
-                        eff_boot_id, int(bnd.get("pid") or 0), now_iso, now_iso,
-                    ),
-                )
+                prev_exec = conn.execute(
+                    "SELECT boot_id, native_run_id, native_session_id FROM execution_runs WHERE exec_key = ?",
+                    (exec_key,),
+                ).fetchone()
+                if prev_exec is not None or norm_kind in ("RESERVED", "RUNNING"):
+                    native_run_id = str(bnd.get("nativeRunId") or "")
+                    native_session_id = str(bnd.get("nativeSessionId") or "")
+                    if prev_exec and any(
+                        incoming and stored and incoming != stored
+                        for incoming, stored in (
+                            (native_run_id, prev_exec["native_run_id"]),
+                            (native_session_id, prev_exec["native_session_id"]),
+                        )
+                    ):
+                        raise ProtocolError("execution-identity-conflict", 3)
+                    existing_boot = str(prev_exec["boot_id"]) if prev_exec and prev_exec["boot_id"] else ""
+                    eff_boot_id = str(bnd.get("bootId") or "").strip() or existing_boot
+                    if not eff_boot_id and norm_kind in ("RESERVED", "RUNNING"):
+                        eff_boot_id = f"host-pid-{os.getpid()}"
+                    exec_state = new_state
+                    conn.execute(
+                        """
+                        INSERT INTO execution_runs(exec_key, task_id, attempt, provider, root_commander, owner_slot,
+                            state, reservation_id, native_run_id, native_session_id, boot_id, pid, started_at_utc, updated_at_utc)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(exec_key) DO UPDATE SET
+                            state=excluded.state,
+                            native_run_id=CASE WHEN excluded.native_run_id != '' THEN excluded.native_run_id ELSE execution_runs.native_run_id END,
+                            native_session_id=CASE WHEN excluded.native_session_id != '' THEN excluded.native_session_id ELSE execution_runs.native_session_id END,
+                            boot_id=CASE WHEN excluded.boot_id != '' THEN excluded.boot_id ELSE execution_runs.boot_id END,
+                            updated_at_utc=excluded.updated_at_utc
+                        """,
+                        (
+                            exec_key, task_id, attempt_num, prov_name, root_cmd, owner_slot,
+                            exec_state, str(bnd.get("reservationId") or ""),
+                            native_run_id, native_session_id,
+                            eff_boot_id, int(bnd.get("pid") or 0), now_iso, now_iso,
+                        ),
+                    )
                 if reconcile_unknown:
                     conn.execute(
                         "UPDATE execution_runs SET state = ?, updated_at_utc = ? WHERE task_id = ? AND state = 'UNKNOWN'",
@@ -1060,6 +1159,7 @@ def get_symmetric_protocol_status(store_dir: Path, *, since_seq: int = 0) -> dic
         ).fetchall()
         signals = [json.loads(r["envelope_json"]) for r in sig_rows]
         active_exec = _active_execution_count(conn)
+        ultra_pool = _ultra_unit_usage(conn)
         conn.execute("COMMIT;")
     finally:
         conn.close()
@@ -1069,6 +1169,8 @@ def get_symmetric_protocol_status(store_dir: Path, *, since_seq: int = 0) -> dic
         "revision": rev,
         "candidates": usage,
         "activeExecutions": active_exec,
+        "ultraPool": ultra_pool,
+        "commanderProfiles": dict(COMMANDER_ROLE_PROFILES),
         "canonicalSignals": list(CANONICAL_13_SIGNALS),
         "commanders": cmd_rows,
         "tasks": tasks_out,

@@ -2,7 +2,7 @@
 > 확정: 2026-11-10 사용자 결정 SSOT, 2026-11-16 관리형 큐 단일화, 2026-11-19 SOL 6.2 승격(와전 교정)
 
 ## 1. 3대 에이전트 핵심 역할 분담
-1. **Devin (`swe-2-1-max` · legacy `swe-2-max`/`swe-2-flash-max` switchable preserved)**:
+1. **Devin (active managed Free model per `swe21_policy.py`)**:
    - **모델 및 과금 방어**: 무료 프로모션 기간(`2026-12-09 17:00 KST`까지) 기본 하위 모델은 `swe-2-1-max` (`reasoningEffort: "max"`). Ultrafast(`*-lightning`)·유료 Cloud(`--cloud`)·유료 모델 자동 폴백은 차단하며, 만료 24시간 전 알림 및 만료 시 공식 정책 재확인(`swe21_policy.py`)을 거친다.
    - **담당**: 대규모 소스 탐색·웹검색·디버깅·패치·테스트·보고서 작성, 외부 API 파이프라인 연동, 서버 운용 (Start-RAG, 18180, 18190, Caddy 프록시).
    - **동시성**: 풀 목표 `standingTargetDevin=20`. `configuredCeiling`은 `LIVE_STATE.md` §1의 디스패처 설정을 따르며 `admission`은 CPU·여유 RAM·공급자 쿨다운·비겹침 범위로 판단한다.

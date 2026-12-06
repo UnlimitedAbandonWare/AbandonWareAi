@@ -358,6 +358,9 @@ TRIGGERS = [
         "intent": "git-experience-recall",
         "skill": "demo1-git-readonly-safe",
         "primary": 'python -B scripts/git_experience_recall.py --ask "<query>" --limit 3 --compact',
+        "fallbacks": [
+            'python -B scripts/git_experience_recall.py --ask "<query>" --limit 3 --dedupe-provenance --compact',
+        ],
         "optionalCheck": ["scripts/git_experience_recall.py"],
         "syntax": "Use scoped experience recall before scanning repository history.",
     },
@@ -1127,14 +1130,21 @@ TRIGGERS = [
         "skill": "demo1-chat-deploy-verify",
         "primary": "python -B scripts/chat_patch_verify_cycle.py --target main",
         "fallbacks": [
+            "python -B scripts/codex_triage_cli.py spring port-owner --port 18180 --json",
+            "python -B run/g2-runtime/manage.py status",
+            "python -B scripts/chat_patch_verify_cycle.py --target dev",
+            "python -B scripts/chat_patch_verify_cycle.py --target main --prepare-only",
             "python -B scripts/chat_patch_verify_cycle.py --target main --verify-only",
-            "python -B scripts/safe_service_port_ctl.py inspect --port 18180 --json",
+            "python -B scripts/central_exec_coordinator.py status --read-only",
             "node scripts/chat_public_browser_verify.mjs --url https://abandonwareai.kro.kr/chat --out var/chat-browser-verify/manual/report.json --screenshot",
         ],
         "check": ["scripts/chat_patch_verify_cycle.py",
+                  "scripts/codex_triage_cli.py",
+                  "run/g2-runtime/manage.py",
+                  "scripts/central_exec_coordinator.py",
                   "scripts/safe_service_port_ctl.py",
                   "scripts/chat_public_browser_verify.mjs"],
-        "syntax": ("chat_patch_verify_cycle.py --target main (빌드+테스트->소유자확인->후보검증->안전교체->actuator->공개 /chat 검증 원스톱)"),
+        "syntax": ("generic plan: codex_triage_cli.py spring cycle-dry-run; explicit port check: spring port-owner --port 18180 --json + manage.py status + central_exec_coordinator.py status --read-only; dev 반영=--target dev; main 후보=--target main --prepare-only; 공개 승인 승격=--target main"),
     },
     {
         "id": "devin-offload-orchestrate",
@@ -1253,7 +1263,7 @@ TRIGGERS = [
         "primary": ("python -B scripts/codex_efficiency_audit.py "
                     "--days <N> --json"),
         "fallbacks": [
-            "python -B scripts/codex_session_friction.py --days <N> --pretty",
+            "python -B scripts/codex_session_friction.py --days <N> --tool-summary --incremental --pretty",
             "python -B scripts/codex_session_read_stats.py --days <N> --top 15 --json",
         ],
         "check": ["scripts/codex_efficiency_audit.py",
@@ -2925,9 +2935,14 @@ RECIPES = {
         "aliases": ["chat-deploy-verify", "deploy-verify", "chat-deploy",
                     "chat-cycle-verify"],
         "command": "python -B scripts/chat_patch_verify_cycle.py --target main",
-        "why": ("/chat 통합 배포-검증 사이클 — writer확인→분리빌드/테스트→포트소유자→candidate 19950→안전교체→actuator→공개 /chat 검증"),
+        "why": ("/chat 통합 배포-검증 사이클 — generic planning(spring cycle-dry-run), 명시적 포트/런타임 확인(spring port-owner, manage.py status, coord status --read-only), dev 반영(--target dev), 후보 준비(--target main --prepare-only), 승인 후 main 승격(--target main)"),
         "fallbacks": [
+            "python -B scripts/codex_triage_cli.py spring port-owner --port 18180 --json",
+            "python -B run/g2-runtime/manage.py status",
+            "python -B scripts/chat_patch_verify_cycle.py --target dev",
+            "python -B scripts/chat_patch_verify_cycle.py --target main --prepare-only",
             "python -B scripts/chat_patch_verify_cycle.py --target main --verify-only",
+            "python -B scripts/central_exec_coordinator.py status --read-only",
             "node scripts/chat_public_browser_verify.mjs --url https://abandonwareai.kro.kr/chat --out var/chat-browser-verify/manual/report.json --screenshot",
         ],
     },
@@ -2968,7 +2983,7 @@ RECIPES = {
         "why": ("세션 마찰·효율·읽기 지표 1회 bounded 감사 — 반복 루프 금지, "
                 "집계 수치만 보고"),
         "fallbacks": ["python -B scripts/codex_session_friction.py "
-                      "--days 3 --pretty"],
+                      "--days 3 --tool-summary --incremental --pretty"],
     },
     "git-inspect": {
         "aliases": ["git-readonly", "git-readonly-safe", "safe-git",

@@ -254,6 +254,17 @@ def agy_key(root, event):
     return session, hashlib.sha256((session + "\0" + prompt).encode()).hexdigest()
 
 
+def _intake_prehook_duplicate(root, event, ttl_sec=3.0, now_fn=None):
+    session = str(event.get("conversationId") or "").strip()
+    inv = event.get("invocationNum")
+    prompt = str(event.get("lastUserInput") or "")
+    if not session or type(inv) is not int:
+        return False
+    from awx_auto_trigger_engine import dedupe_hook_fire
+    p_hash = hashlib.sha256(prompt.encode("utf-8", "ignore")).hexdigest()[:24]
+    return dedupe_hook_fire(root, "agy-intake", session, f"{inv}:{p_hash}", ttl_sec=ttl_sec, now_fn=now_fn)
+
+
 def announce_agy(root, event):
     key = agy_key(root, event) if event.get("invocationNum") == 0 else None
     if key is None:
@@ -829,7 +840,7 @@ def main(argv=None):
             if not isinstance(event, dict):
                 raise ValueError("completion-hook-event-invalid")
             if args.command == "agy-intake":
-                output = announce_agy(root, event)
+                output = {} if _intake_prehook_duplicate(root, event) else announce_agy(root, event)
             elif args.command == "codex-resume":
                 output = resume_codex(root, event)
             elif args.command == "codex-resume-prompt":

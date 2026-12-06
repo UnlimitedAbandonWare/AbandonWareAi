@@ -183,7 +183,8 @@ class PlanningTests(unittest.TestCase):
         tag = f"fleet7-sol62-w{w['id']}-{w['role_key']}"
         self.assertIn(f"# PASTE_DEVIN_{tag}", brief)
         self.assertIn(f"data\\agent-handoff\\devin-{tag}\\", brief)
-        self.assertIn("Model: swe-2-max", brief)
+        self.assertIn("managed Free Devin model selected by the dispatcher", brief)
+        self.assertNotIn("Model: swe-2-max", brief)
         self.assertIn(orch.STANDARD_SKILL_PRESET.split()[0], brief)
         self.assertIn("[ANTI-STOP]", brief)
         self.assertIn(w["title"], brief)

@@ -18,7 +18,15 @@ import java.util.TreeMap;
 /** Bounded, answer-scoped operational facts. Never project arbitrary trace metadata. */
 @JsonInclude(JsonInclude.Include.NON_EMPTY)
 public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, Object>> stages,
-        List<Map<String, Object>> searches, List<Map<String, Object>> tools, List<Map<String, Object>> modelAttempts) {
+        List<Map<String, Object>> searches, List<Map<String, Object>> tools, List<Map<String, Object>> modelAttempts,
+        List<Map<String, Object>> executionEvents) {
+    public AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, Object>> stages,
+            List<Map<String, Object>> searches, List<Map<String, Object>> tools, List<Map<String, Object>> modelAttempts) {
+        this(facts, stages, searches, tools, modelAttempts, List.of());
+    }
+    public AnswerExecutionTrace {
+        executionEvents = executionEvents == null ? List.of() : List.copyOf(executionEvents);
+    }
     public static final String KEY = "chat.answer.executionTrace";
     private static final String PROMOTION_REASON = "rag.evidence.promotion.disabledReason";
     private static final String INITIAL_PROMOTION_REASON = "chat.citableAlias.initialPromotionReason";
@@ -37,7 +45,10 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "aux_llm_down", "cheap_search_mode", "interrupted", "budget_expired");
     private static final String ATTRIBUTED_REPAIR_STOP = "factVerifier.attributedRepair.stopReason";
     private static final String STANDALONE_LEAD_STATUS = "claimVerifier.standaloneLeadStatus";
+    private static final String DEFINITION_IDENTITY_STATUS = "claimVerifier.definition.identityStatus";
     private static final String JUDGMENT_INVALID_SHAPE = "claimVerifier.judgment.invalidShape";
+    private static final Set<String> DEFINITION_IDENTITY_STATUSES = Set.of("not_evaluated", "resolved", "unresolved",
+            "judgment_unknown");
     private static final Set<String> STANDALONE_LEAD_STATUSES = Set.of("not_evaluated", "no_eligible_paragraph",
             "judgment_unavailable", "complete_answer_supported", "claim_rejected", "independence_rejected",
             "approved", "post_check_rejected");
@@ -47,7 +58,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "source_recheck_citation_invalid", "source_recheck_claim_rejected", "source_recheck_judge_unknown",
             "source_recheck_correction_invalid", "source_recheck_correction_insufficient",
             "source_recheck_correction_empty", "source_recheck_correction_unavailable",
-            "source_recheck_budget_insufficient", "source_recheck_unconfirmed");
+            "source_recheck_budget_insufficient", "source_recheck_unconfirmed",
+            "source_recheck_conditional_technical_fallback");
     private static final Set<String> FRESHNESS_STATES = Set.of("NOT_APPLICABLE", "BASELINE_GROUNDED",
             "FRESH_VERIFIED", "CACHED_REUSED", "CONFLICT_DETECTED", "UNVERIFIED_RECENCY");
     private static final List<String> PHASE_METRICS = List.of(
@@ -129,9 +141,34 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             Map.entry("chat.search.transformReason", Set.of("unchanged", "query_rewrite", "entity_identity_lookup")),
             Map.entry("chat.search.volatilityClass", Set.of("STABLE_KNOWLEDGE", "PERIODIC_UPDATE", "VOLATILE_FACT")),
             Map.entry("chat.search.freshnessState", FRESHNESS_STATES),
-            Map.entry("chat.search.freshnessStateBefore", FRESHNESS_STATES));
+            Map.entry("chat.search.freshnessStateBefore", FRESHNESS_STATES),
+            Map.entry("rag.lineage.verdict", Set.of("VERIFIED_LINEAGE", "CONTEXT_ONLY", "WITHHELD_BY_POLICY",
+                    "WITHHELD_UNATTRIBUTED_SUBSET", "PROMPT_EVIDENCE_GAP", "PROMOTION_EVIDENCE_GAP",
+                    "FINAL_EVIDENCE_GAP", "GRAPH_EVIDENCE_DROPPED", "LINEAGE_MISMATCH", "NOT_APPLICABLE")),
+            Map.entry("rag.lineage.status", Set.of("VERIFIED_END_TO_END", "LINEAGE_INCOMPLETE",
+                    "WITHDRAWN_BY_POLICY", "WITHHELD_UNATTRIBUTED_SUBSET", "NO_EXTERNAL_RETRIEVAL")),
+            Map.entry("rag.lineage.dropReason", Set.of("none", "retrieved_dropped_before_prompt",
+                    "prompt_evidence_not_promoted", "graph_evidence_dropped_before_answer",
+                    "retrieved_missing_from_final_answer", "final_evidence_unlinked_to_prompt",
+                    "combined_subset_unattributed_withheld")),
+            Map.entry("rag.lineage.firstBrokenStage", Set.of("NONE", "UNOBSERVED", "RETRIEVAL", "PRE_PROMPT_FILTER",
+                    "PROMOTION", "PROMPT_RENDER", "VERIFICATION_RELEASE", "PUBLIC_FREEZE")),
+            Map.entry("rag.lineage.recoveryAction", Set.of("none", "retained_exact_subset_citations",
+                    "retained_verified_subset_citations", "withheld_combined_unattributed")),
+            Map.entry("relationReasoning.expandSkipReason", Set.of("none", "privacy_or_rate_limited",
+                    "insufficient_input", "insufficient_budget", "brave_unavailable", "missing_search_budget",
+                    "no_public_evidence_gap", "no_query_or_pair_budget")),
+            Map.entry("guard.citation.qualitative.status", Set.of("NOT_APPLICABLE", "EMPTY_OR_UNGROUNDED",
+                    "SUPPORTED", "PARTIAL_SUPPORT", "LOW_PRECISION")),
+            Map.entry("chat.run.terminalCategory", Set.of("NONE", "CANCELLATION", "TRANSPORT",
+                    "PROVIDER", "DEADLINE", "RESULT")),
+            Map.entry("chat.run.terminalCause", Set.of("USER_CANCELLED", "DETACHED_GUARD_EXPIRED",
+                    "TRANSPORT_DISCONNECTED", "PROVIDER_AUTH_401", "PROVIDER_FORBIDDEN_403",
+                    "PROVIDER_RATE_LIMIT_429", "LOCAL_WAIT_EXPIRED", "LATE_AFTER_DEADLINE",
+                    "PERSISTENCE_FAILED", "VALIDATION_OR_EVIDENCE_HELD", "TASK_ERROR")));
     private static final List<String> FACTS = List.of(
-            "requestedModel", "observedModel", "observedProvider", "routeId", "observedReason",
+            "requestedModel", "selectedModel", "observedModel", "observedProvider", "routeId", "observedReason",
+            "modelFailureCategory", "factVerifier.releaseMode", "factVerifier.auxiliaryVerifierStatus", "factVerifier.verifiedScope",
             "web.origin.fetchOutcome", "web.origin.fetchAttempts",
             "retrieval.order.executions",
             "rag.dynamic.route", "rag.dynamic.routeReason", "rag.dynamic.escalated", "rag.dynamic.escalationReason",
@@ -176,7 +213,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "factVerifier.meta.status", "factVerifier.ordinaryExact.draftBound", "factVerifier.comparisonRecovery",
             "factVerifier.comparisonTrust",
             "factVerifier.entityCheck.first", "factVerifier.entityCheck.last", "factVerifier.entityCoverage",
-            ATTRIBUTED_REPAIR_STOP, STANDALONE_LEAD_STATUS, JUDGMENT_INVALID_SHAPE,
+            ATTRIBUTED_REPAIR_STOP, STANDALONE_LEAD_STATUS, DEFINITION_IDENTITY_STATUS, JUDGMENT_INVALID_SHAPE,
             "chat.llm.authOnly", "chat.llm.oauthTransports", "chat.llm.oauthResponses", "chat.llm.rejectedTransports",
             "chat.llm.oauth.draft", "chat.llm.oauth.verification", "chat.llm.oauth.query", "chat.llm.oauth.context",
             "chat.llm.oauth.repair", "chat.llm.oauth.expansion", "chat.llm.oauth.other",
@@ -234,6 +271,11 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "relationReasoning.depth", "relationReasoning.preparationMillis", "relationReasoning.hypothesis1",
             "relationReasoning.hypothesis2", "relationReasoning.hypothesis3",
             "relationReasoning.supportSearch", "relationReasoning.refuteSearch", "relationReasoning.searchMillis",
+            "relationReasoning.expandSkipReason",
+            "guard.citation.qualitative.status", "guard.citation.qualitative.factualClaims",
+            "guard.citation.qualitative.supportedClaims", "guard.citation.qualitative.totalMarkers",
+            "guard.citation.qualitative.supportedMarkers", "guard.citation.qualitative.distinctHosts",
+            "factVerifier.partialConflictDisclosed",
             "relationReasoning.connection1", "relationReasoning.connection2",
             "relationReasoning.connection3", "relationReasoning.connection4",
             "search.augment.requestedModel", "search.augment.actualModel", "search.augment.provider",
@@ -242,6 +284,13 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "search.augment.reexplored",
             "search.rescue.requestedModel", "search.rescue.actualModel", "search.rescue.provider",
             "search.rescue.fallbackReason", "search.rescue.grokSunsetState",
+            "rag.lineage.retrievedCount", "rag.lineage.graphRetrievedCount", "rag.lineage.promptEvidenceCount",
+            "rag.lineage.promptCitableCount", "rag.lineage.finalPublicCount", "rag.lineage.graphDeliveredCount",
+            "rag.lineage.verdict", "rag.lineage.silentDrop", "rag.lineage.graphDropped",
+            "rag.lineage.status", "rag.lineage.dropReason", "rag.lineage.firstBrokenStage",
+            "rag.lineage.recoveryAction", "rag.lineage.unattributedCombinedSubset",
+            "chat.run.terminalCategory", "chat.run.terminalCause",
+            "execution.events.totalCount", "execution.events.omittedCount", "execution.terminalSeq",
             "inputTokens", "outputTokens", "totalTokens", "serverElapsedMs");
     private static final List<String> RETRIEVAL_PHASE_FACTS = List.of(
             "web.codex.latencyMs", "chat.search.originalQueryLen", "chat.search.transformedQueryLen",
@@ -278,7 +327,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "chatApi.web.prefetch.identityMatch", "webSearch.prefetch.identityMatch",
             "web.evidenceSupplier.planAllowed", "web.evidenceSupplier.budgetAllowed",
             "webSearch.queryAliasDenied", "chat.search.light.requested", "chat.search.queryPlanReused",
-            "search.augment.queryExpanded", "search.augment.freshnessChecked", "search.augment.reexplored");
+            "search.augment.queryExpanded", "search.augment.freshnessChecked", "search.augment.reexplored",
+            "rag.lineage.silentDrop", "rag.lineage.graphDropped", "rag.lineage.unattributedCombinedSubset",
+            "factVerifier.partialConflictDisclosed");
     private static final Set<String> TYPED_LONG_FACTS = Set.of(
             "prompt.searchEvidenceRenderedCount",
             "web.origin.fetchAttempts",
@@ -311,11 +362,17 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "rag.pipeline.finalization.latencyMs", "prompt.targetOutputTokens",
             "rag.stream.firstModelTokenMs", "rag.stream.firstSseTokenSentMs", "rag.stream.chunkCount",
             "rag.pipeline.preparation.intent_decision.latencyMs", "rag.pipeline.preparation.web_search.latencyMs",
-            "rag.pipeline.preparation.vector_graph.latencyMs", "rag.pipeline.preparation.rerank.latencyMs");
+            "rag.pipeline.preparation.vector_graph.latencyMs", "rag.pipeline.preparation.rerank.latencyMs",
+            "rag.lineage.retrievedCount", "rag.lineage.graphRetrievedCount", "rag.lineage.promptEvidenceCount",
+            "rag.lineage.promptCitableCount", "rag.lineage.finalPublicCount", "rag.lineage.graphDeliveredCount",
+            "execution.events.totalCount", "execution.events.omittedCount", "execution.terminalSeq",
+            "guard.citation.qualitative.factualClaims", "guard.citation.qualitative.supportedClaims",
+            "guard.citation.qualitative.totalMarkers", "guard.citation.qualitative.supportedMarkers",
+            "guard.citation.qualitative.distinctHosts");
     private static final Set<String> TYPED_LABEL_FACTS = Set.of(
             "embed.apiLane.fallbackCategory", "embed.apiLane.fallbackReason", "embed.apiLane.servingProvider",
             "rerank.api.model", "rerank.chain.backend", "rerank.api.disabledReason");
-    private static final Set<String> MODELS = Set.of("requestedModel", "observedModel", "rerank.api.model");
+    private static final Set<String> MODELS = Set.of("requestedModel", "selectedModel", "observedModel", "rerank.api.model");
     private static final List<String> STAGE_FIELDS = List.of("seq", "stage", "step", "component", "status",
             "durationMs", "returnedCount", "queryHash", "queryLen", "failureAction", "reason");
     private static final List<String> SEARCH_FIELDS = List.of("engine", "provider", "stage", "step", "cause", "outcome",
@@ -341,21 +398,39 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
     private static final List<String> TOOL_FIELDS = List.of("tool", "status", "durationMs", "reason");
     private static final List<String> MODEL_ATTEMPT_FIELDS = List.of("sequence", "lane", "outcome", "terminal",
             "failureClass", "attemptObserved", "deliveryObserved", "observedAtElapsedMs");
+    private static final int EXECUTION_EVENT_ROW_LIMIT = 16;
 
     public static AnswerExecutionTrace capture(Map<String, Object> trace, String requestedModel,
             boolean ragUsed, long elapsedMs) {
         var observed = new LinkedHashMap<>(trace);
-        if (requestedModel != null) observed.put("requestedModel", requestedModel);
+        if (trace.get("llm.model.requestedExplicit") instanceof String explicit && !explicit.isBlank()) {
+            observed.put("requestedModel", explicit);
+        } else if (requestedModel != null) {
+            observed.put("requestedModel", requestedModel);
+        }
         observed.put("ragUsed", ragUsed);
         observed.put("serverElapsedMs", elapsedMs);
         var toolRows = trace.get("tool.invoke.receipts");
         if (toolRows instanceof List<?> rows && !rows.isEmpty()) {
             observed.put("tool.invoke.receiptCount", rows.size());
         }
+        var rawExecEvents = trace.get("chat.execution.events.v1");
+        var projectedExecEvents = executionEventRows(rawExecEvents);
+        Long explicitExecTotal = nonNegativeLong(
+                trace.getOrDefault("execution.events.totalCount", trace.get("chat.execution.events.totalCount")));
+        if (rawExecEvents instanceof List<?> allExec && (!allExec.isEmpty() || explicitExecTotal != null)) {
+            long effectiveTotal = Math.max(explicitExecTotal == null ? 0L : explicitExecTotal, (long) allExec.size());
+            observed.put("execution.events.totalCount", effectiveTotal);
+            observed.put("execution.events.omittedCount", Math.max(0L, effectiveTotal - projectedExecEvents.size()));
+        } else if (explicitExecTotal != null && explicitExecTotal > 0L) {
+            observed.put("execution.events.totalCount", explicitExecTotal);
+            observed.put("execution.events.omittedCount", Math.max(0L, explicitExecTotal - projectedExecEvents.size()));
+        }
         var receipt = new AnswerExecutionTrace(publicFacts(observed),
                 stageRows(trace.get("orch.events.v1")),
                 searchRows(trace), rows(toolRows, TOOL_FIELDS, 8),
-                rows(trace.get("llm.requestAttempt.summary.v1"), MODEL_ATTEMPT_FIELDS, 8));
+                rows(trace.get("llm.requestAttempt.summary.v1"), MODEL_ATTEMPT_FIELDS, 8),
+                projectedExecEvents);
         // The same bounded receipt is sent live and can be persisted.
         while (receipt.encode() == null) {
             var withoutOptionalFacts = withoutOptionalPhaseFacts(receipt, true);
@@ -365,18 +440,109 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             } else if (!receipt.stages().isEmpty()) {
                 receipt = new AnswerExecutionTrace(receipt.facts(),
                         receipt.stages().subList(0, receipt.stages().size() - 1), receipt.searches(), receipt.tools(),
-                        receipt.modelAttempts());
-            } else if (!receipt.searches().isEmpty() || !receipt.tools().isEmpty() || !receipt.modelAttempts().isEmpty()) {
-                receipt = new AnswerExecutionTrace(receipt.facts(), List.of(), List.of(), List.of(), List.of());
+                        receipt.modelAttempts(), receipt.executionEvents());
+            } else if (receipt.executionEvents().size() > 4) {
+                var trimmedEvents = evictOneExecutionEventRow(receipt.executionEvents());
+                var facts = new LinkedHashMap<>(receipt.facts());
+                Long total = nonNegativeLong(facts.get("execution.events.totalCount"));
+                if (total != null) {
+                    facts.put("execution.events.omittedCount", Math.max(0L, total - trimmedEvents.size()));
+                }
+                receipt = new AnswerExecutionTrace(Collections.unmodifiableMap(facts), List.of(), receipt.searches(),
+                        receipt.tools(), receipt.modelAttempts(), trimmedEvents);
+            } else if (!receipt.searches().isEmpty() || !receipt.tools().isEmpty()
+                    || !receipt.modelAttempts().isEmpty() || !receipt.executionEvents().isEmpty()) {
+                var facts = new LinkedHashMap<>(receipt.facts());
+                Long total = nonNegativeLong(facts.get("execution.events.totalCount"));
+                if (total != null) {
+                    facts.put("execution.events.omittedCount", total);
+                }
+                receipt = new AnswerExecutionTrace(Collections.unmodifiableMap(facts), List.of(), List.of(), List.of(), List.of(), List.of());
             } else {
                 // The allowlist bounds the field count, but long valid labels can still exceed the JSON byte limit.
                 var facts = new LinkedHashMap<>(receipt.facts());
                 var names = new ArrayList<>(facts.keySet());
                 facts.remove(names.get(names.size() - 1));
-                receipt = new AnswerExecutionTrace(Collections.unmodifiableMap(facts), List.of(), List.of(), List.of(), List.of());
+                receipt = new AnswerExecutionTrace(Collections.unmodifiableMap(facts), List.of(), List.of(), List.of(), List.of(), List.of());
             }
         }
         return receipt;
+    }
+
+    private static List<Map<String, Object>> executionEventRows(Object raw) {
+        if (!(raw instanceof List<?> items) || items.isEmpty()) return List.of();
+        var valid = new ArrayList<Map<String, Object>>();
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> row)) continue;
+            var out = new LinkedHashMap<String, Object>();
+            Long seq = nonNegativeLong(row.get("seq"));
+            if (seq != null) out.put("seq", seq);
+            String eventType = row.get("eventType") instanceof String et
+                    && ChatStreamEvent.ExecutionEventSignal.ALLOWED_EVENT_TYPES.contains(et) ? et : null;
+            if (eventType == null) continue;
+            out.put("eventType", eventType);
+            if (row.get("lifecycleState") instanceof String ls
+                    && ChatStreamEvent.ExecutionEventSignal.ALLOWED_LIFECYCLE_STATES.contains(ls)) {
+                out.put("lifecycleState", ls);
+            }
+            for (String key : List.of("actorId", "operationIdHash", "verdict")) {
+                if (row.get(key) instanceof String v && v.matches("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+                        && v.equals(SafeRedactor.traceLabel(v.replace(':', '.')))) {
+                    out.put(key, v);
+                }
+            }
+            for (String key : List.of("count", "durationMs")) {
+                Long n = nonNegativeLong(row.get(key));
+                if (n != null) out.put(key, n);
+            }
+            if (row.get("targetPath") instanceof String tp) {
+                String safePath = ChatStreamEvent.ExecutionEventSignal.sanitizeWorkspacePath(tp);
+                if (safePath != null) out.put("targetPath", safePath);
+            }
+            if (row.get("changeKind") instanceof String ck
+                    && ChatStreamEvent.ExecutionEventSignal.ALLOWED_CHANGE_KINDS.contains(ck)) {
+                out.put("changeKind", ck);
+            }
+            if (row.get("narration") instanceof String nar) {
+                String safeNarration = ChatStreamEvent.ExecutionEventSignal.sanitizeNarration(nar);
+                if (safeNarration != null) {
+                    out.put("narration", safeNarration.length() <= 120 ? safeNarration : safeNarration.substring(0, 120));
+                }
+            }
+            valid.add(Collections.unmodifiableMap(out));
+        }
+        if (valid.size() <= EXECUTION_EVENT_ROW_LIMIT) return List.copyOf(valid);
+        var working = new ArrayList<Map<String, Object>>(valid);
+        while (working.size() > EXECUTION_EVENT_ROW_LIMIT) {
+            working = new ArrayList<>(evictOneExecutionEventRow(working));
+        }
+        return List.copyOf(working);
+    }
+
+    private static final Set<String> TRACE_PINNED_MILESTONES = Set.of(
+            "TASK_STARTED", "PLAN_UPDATED", "EVIDENCE_FOUND", "FILE_CHANGED",
+            "TOOL_FAILED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
+
+    private static List<Map<String, Object>> evictOneExecutionEventRow(List<Map<String, Object>> rows) {
+        if (rows.size() <= 1) return List.of();
+        int lastIdx = rows.size() - 1;
+        int evictIdx = -1;
+        // First evict oldest non-milestone intermediate progress row (preserving opening & terminal rows)
+        for (int i = 1; i < lastIdx; i++) {
+            String et = java.util.Objects.toString(rows.get(i).get("eventType"), "");
+            if (!TRACE_PINNED_MILESTONES.contains(et)) {
+                evictIdx = i;
+                break;
+            }
+        }
+        if (evictIdx < 0) {
+            evictIdx = 1;
+        }
+        var copy = new ArrayList<Map<String, Object>>(rows.size() - 1);
+        for (int i = 0; i < rows.size(); i++) {
+            if (i != evictIdx) copy.add(rows.get(i));
+        }
+        return List.copyOf(copy);
     }
 
     private static AnswerExecutionTrace withoutOptionalPhaseFacts(AnswerExecutionTrace receipt, boolean newMetrics) {
@@ -388,7 +554,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         if (newMetrics && facts.remove(JUDGMENT_INVALID_SHAPE) != null) removed = true;
         if (!removed) return receipt;
         return new AnswerExecutionTrace(Collections.unmodifiableMap(facts), receipt.stages(), receipt.searches(),
-                receipt.tools(), receipt.modelAttempts());
+                receipt.tools(), receipt.modelAttempts(), receipt.executionEvents());
     }
 
     private static List<Map<String, Object>> searchRows(Map<String, Object> trace) {
@@ -766,6 +932,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         if (STANDALONE_LEAD_STATUS.equals(key)) {
             return value instanceof String label && STANDALONE_LEAD_STATUSES.contains(label) ? label : null;
         }
+        if (DEFINITION_IDENTITY_STATUS.equals(key)) {
+            return value instanceof String label && DEFINITION_IDENTITY_STATUSES.contains(label) ? label : null;
+        }
         if (JUDGMENT_INVALID_SHAPE.equals(key)) {
             return value instanceof String label && JUDGMENT_INVALID_SHAPES.contains(label) ? label : null;
         }
@@ -788,6 +957,16 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         if ("factVerifier.meta.status".equals(key)) {
             return value instanceof String status && Set.of("not_run", "CONSISTENT", "MISMATCH",
                     "INSUFFICIENT", "CONFLICTING", "malformed").contains(status) ? status : null;
+        }
+        if ("modelFailureCategory".equals(key)) {
+            return value instanceof String cat && Set.of("AUTH_ERROR", "PROVIDER_RATE_LIMIT",
+                    "MODEL_UNSUPPORTED", "LOCAL_EXECUTION_ERROR").contains(cat) ? cat : null;
+        }
+        if ("factVerifier.releaseMode".equals(key)) {
+            if (!(value instanceof String mode)) return null;
+            String upper = mode.trim().toUpperCase(java.util.Locale.ROOT);
+            return Set.of("STANDARD_VERIFIED", "CONDITIONAL_TECHNICAL_FALLBACK", "REJECTED_SUBSTANTIVE").contains(upper)
+                    ? upper : null;
         }
         if ("chatgpt.oauth.generation.effortRequested".equals(key)) {
             return value instanceof String effort && Set.of("low", "medium").contains(effort) ? effort : null;
@@ -846,7 +1025,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             if (!facts.containsKey("serverElapsedMs")) return null;
             return new AnswerExecutionTrace(facts, rows(root.get("stages"), STAGE_FIELDS, 20),
                     rows(root.get("searches"), SEARCH_FIELDS, 12), rows(root.get("tools"), TOOL_FIELDS, 8),
-                    rows(root.get("modelAttempts"), MODEL_ATTEMPT_FIELDS, 8));
+                    rows(root.get("modelAttempts"), MODEL_ATTEMPT_FIELDS, 8),
+                    executionEventRows(root.get("executionEvents")));
         } catch (Exception invalid) {
             return null;
         }

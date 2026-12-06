@@ -98,10 +98,20 @@ class RuleBreakerConsoleController {
             status.put("ready", health.path("ready").asBoolean());
             status.put("positiveReady", health.path("positiveReady").asBoolean());
             status.put("neutralReady", health.path("neutralReady").asBoolean());
+            for (String key : List.of("negativeReady", "counterexampleReady", "reverseReady", "causalReady",
+                    "alternativeReady", "crossVerifyReady", "synthesisReady")) {
+                if (health.has(key)) status.put(key, health.path(key).asBoolean());
+            }
             var agents = client.engine("/config").path("agents");
-            status.put("branches", Map.of("positive", agents.path("positive").path("model").asText(),
-                    "neutral", agents.path("neutral").path("model").asText(),
-                    "negative", agents.path("negative").path("model").asText()));
+            var branches = new LinkedHashMap<String, Object>();
+            for (String role : List.of("positive", "neutral", "negative", "counterexample", "reverse", "causal",
+                    "alternative", "cross_verify", "synthesis")) {
+                String model = agents.path(role).path("model").asText();
+                if (!model.isBlank() || Set.of("positive", "neutral", "negative").contains(role)) {
+                    branches.put(role, model);
+                }
+            }
+            status.put("branches", branches);
         } catch (IOException e) {
             status.put("engineProblem", reason(e));
         }
@@ -237,9 +247,11 @@ class RuleBreakerConsoleController {
     }
 
     private RuleBreakerRunView readRun(String id) throws IOException {
-        var view = RuleBreakerRunView.from(client.engine("/runs/" + id));
-        if (!id.equals(view.runId())) throw new IOException("Mismatched Rule Breaker run ID");
-        return view;
+        var raw = client.engine("/runs/" + id);
+        if (raw == null || !raw.isObject() || !raw.path("runId").isTextual() || !id.equals(raw.path("runId").textValue())) {
+            throw new IOException("Mismatched Rule Breaker run ID");
+        }
+        return RuleBreakerRunView.from(raw);
     }
 
     private static void validateChat(ChatInput input) {

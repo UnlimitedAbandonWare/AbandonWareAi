@@ -38,6 +38,43 @@ class ChatStreamSignalBuilderTransformerSyncTest {
     }
 
     @Test
+    void unconfirmedVectorReceiptIsNeverAnExecutedEmptyResult() {
+        var meta = baseMeta();
+        meta.put("vector.retrieval.executions.v1", List.of(Map.of("outcome", "UNKNOWN", "storeAttempts", 1,
+                "storeResponses", 0)));
+        var snapshot = ChatStreamSignalBuilder.buildPipelineSnapshot(meta, null, null, null);
+        assertThat(snapshot.vectorRetrievals()).hasSize(1);
+        assertThat(snapshot.vectorRetrievals().get(0).outcome()).isEqualTo("UNKNOWN");
+
+        for (var pipeline : java.util.Arrays.asList(snapshot, null)) {
+            String lane = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    ChatStreamSignalBuilder.class, "vectorLaneState", meta, pipeline, 0);
+            assertThat(lane).isNull();
+        }
+    }
+
+    @Test
+    void unverifiedTerminalAnswerKeepsRecoveryWarningEvenWhenReleaseAndFallbackAreAllowed() {
+        var meta = baseMeta();
+        meta.put("rag.dynamic.route", "WEB_SEARCH_RAG");
+        meta.put("finalAnswer.verificationStatus", "not_run");
+        meta.put("finalAnswer.releaseStatus", "UNVERIFIED");
+        meta.put("finalAnswer.releaseReason", "evidence_unverified_release");
+        meta.put("finalAnswer.releaseAllowed", true);
+        meta.put("chat.subsystem.overallState", "RECOVERED_BY_FALLBACK");
+        meta.put(ChatStreamSignalBuilder.REQUEST_ATTEMPT_SUMMARY_KEY, List.of(
+                Map.of("trusted", true, "lane", "primary", "outcome", "failed", "terminal", "timeout",
+                        "attemptObserved", true, "deliveryObserved", false),
+                Map.of("trusted", true, "lane", "fallback", "outcome", "success", "terminal", "success",
+                        "attemptObserved", true, "deliveryObserved", true)));
+
+        var blocks = blocksFor(meta, "complete", null);
+
+        assertThat(block(blocks, "recover").status()).isEqualTo("warn");
+        assertThat(block(blocks, "recover").reason()).isEqualTo("evidence_unverified_release");
+    }
+
+    @Test
     void agentVerificationBlocksRequireRealInvocationAndAnAllowlistedVerdict() {
         var meta = baseMeta();
         meta.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");

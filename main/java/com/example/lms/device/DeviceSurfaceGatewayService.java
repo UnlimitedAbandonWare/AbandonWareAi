@@ -53,7 +53,70 @@ public class DeviceSurfaceGatewayService {
         out.put("sharedCorePipeline", List.of("chat-service", "rag-hybrid-retriever", "persistent-memory", "agent-tools"));
         out.put("surfaceCount", surfaces.size());
         out.put("surfaces", surfaces);
+        out.put("hubLinks", hubLinks());
         return Collections.unmodifiableMap(out);
+    }
+
+    /**
+     * Canonical, secret-free web navigation links exposed from the main /chat Device & Glasses Hub.
+     * Separates server/web readiness from physical glasses/phone hardware connection state.
+     */
+    public List<Map<String, Object>> hubLinks() {
+        return List.of(
+                hubLink("mrbd-fold6-main", "meta-rayban-display", "mrbd",
+                        "Meta Ray-Ban Display · Fold6 메인 제어",
+                        "/assets/display/index.html", "web_ready", true),
+                hubLink("mrbd-lens-settings", "meta-rayban-display", "mrbd",
+                        "MRBD 안경 표시 · 줄예산 설정",
+                        "/assets/display/index.html#lens-display", "web_ready", true),
+                hubLink("fold6-companion", "meta-rayban-display", "mrbd",
+                        "Galaxy Z Fold6 간소화 수음 · 페어링",
+                        "/assets/display/companion.html", "web_ready", true),
+                hubLink("mrbd-receiver-preview", "meta-rayban-display", "mrbd",
+                        "MRBD 600×600 수신 화면 미리보기",
+                        "/assets/display/meta/index.html?preview=1", "preview_ready", true),
+                hubLink("mrbd-conversate", "meta-rayban-display", "mrbd",
+                        "Conversate 실시간 대화 보조 (로그인 필요)",
+                        "/conversate", "auth_required", true),
+                hubLink("even-g2-connect", "even-g2", "even-g2",
+                        "Even G2 메인 연결 · 토큰 · 연결 테스트",
+                        "/assets/g2-connect/index.html", "agent_sync_ready", true),
+                hubLink("even-g2-test", "even-g2", "even-g2",
+                        "Even G2 테스트 · 양안 576×288 가상 렌즈",
+                        "/assets/g2-display/index.html?mode=browser", "simulator_ready", false),
+                hubLink("even-g2-hub", "even-g2", "even-g2",
+                        "Even G2 무로그인 질문 웹앱 허브",
+                        "/assets/g2-hub/index.html?hangul=bitmap#source=g2", "web_ready_sdk_optional", true),
+                hubLink("even-g2-draft", "even-g2", "even-g2",
+                        "Even G2 에이전트 연결 프로필 초안",
+                        "/assets/g2-agent/index.html", "local_draft_only", true),
+                hubLink("dabark-voice", "smartphone-dabark", "companion",
+                        "다바크 (Dabark) 스마트폰 음성 대화",
+                        "/assets/dabark/index.html", "web_ready", false),
+                hubLink("services-overview", "web-chat", "companion",
+                        "AbandonWare AI 서비스 개요 홈",
+                        "/assets/services/index.html", "web_ready", false)
+        );
+    }
+
+    private static Map<String, Object> hubLink(
+            String id,
+            String surfaceId,
+            String group,
+            String label,
+            String href,
+            String implementationState,
+            boolean hardwareRequiredForDeviceDisplay
+    ) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", id);
+        item.put("surfaceId", surfaceId);
+        item.put("group", group);
+        item.put("label", label);
+        item.put("href", href);
+        item.put("implementationState", implementationState);
+        item.put("hardwareRequiredForDeviceDisplay", hardwareRequiredForDeviceDisplay);
+        return Collections.unmodifiableMap(item);
     }
 
     public Optional<Map<String, Object>> publicSurface(String surfaceId) {

@@ -19,13 +19,18 @@ public class ModelBasedQueryComplexityClassifier implements QueryComplexityClass
     private static final Pattern DIGIT = Pattern.compile("\\d");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private static final Pattern CLAUSE_DELIM = Pattern.compile("[.!?;:/]+");
-    private static final Pattern LOGIC_OP = Pattern.compile(" and | or | vs |&&|\\|\\|", Pattern.CASE_INSENSITIVE);
-    private static final Pattern COMPLEX_KEYWORD = Pattern.compile("compare|analyze|explain", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LOGIC_OP = Pattern.compile(
+            " and | or | vs |&&|\\|\\||그리고|또한|아울러|동시에|반면", Pattern.CASE_INSENSITIVE);
+    private static final Pattern COMPLEX_KEYWORD = Pattern.compile(
+            "compare|analyze|explain|분석|설명해|원인|장단점|구조|동작\\s*원리|작동\\s*방식|트레이드오프|어떻게\\s*다르|왜\\s+",
+            Pattern.CASE_INSENSITIVE);
     // Mirrors QueryComplexityGate.COMPARISON_HINTS: comparison queries take the deep path.
-    private static final Pattern COMPARISON_HINT = Pattern.compile("vs|비교|차이", Pattern.CASE_INSENSITIVE);
-    // Mirrors QueryComplexityGate.DIRECT_SEARCH: keyword-style queries take the fast path.
+    private static final Pattern COMPARISON_HINT = Pattern.compile("vs|비교|차이|대비", Pattern.CASE_INSENSITIVE);
+    // Mirrors QueryComplexityGate.DIRECT_SEARCH: keyword-style queries take the fast path unless analytical/multi-clause.
     private static final Pattern DIRECT_SEARCH = Pattern.compile(
             "(?i)(site:|filetype:|\\binurl:|\\bintitle:|\".+\"|사양|스펙|가격|정의|다운로드|설치)");
+    private static final Pattern ANALYTICAL_OVERRIDE = Pattern.compile(
+            "(?iu)(?:분석|장단점|트레이드오프|원인|어떻게\\s*(?:계산|작동|동작|다르)|그리고\\s+.{4,}|[?？]\\s+[^?？]{5,}[?？])");
 
     // More than 24 whitespace-separated tokens require at least 25 + 24 = 49 chars;
     // shorter inputs can never trip the token-count signal and skip the split.
@@ -80,8 +85,16 @@ public class ModelBasedQueryComplexityClassifier implements QueryComplexityClass
         if (COMPARISON_HINT.matcher(s).find()) {
             return QueryComplexityGate.Level.COMPLEX;
         }
-        if (s.length() <= 16 || DIRECT_SEARCH.matcher(s).find()) {
+        long questionMarks = s.chars().filter(ch -> ch == '?' || ch == '？').count();
+        boolean analyticalOverride = ANALYTICAL_OVERRIDE.matcher(s).find() || questionMarks >= 2;
+        if (questionMarks >= 2) {
+            return QueryComplexityGate.Level.COMPLEX;
+        }
+        if (s.length() <= 16 || (DIRECT_SEARCH.matcher(s).find() && !analyticalOverride && s.length() <= 48)) {
             return QueryComplexityGate.Level.SIMPLE;
+        }
+        if (analyticalOverride && (LOGIC_OP.matcher(s).find() || COMPLEX_KEYWORD.matcher(s).find() || CLAUSE_DELIM.split(s).length >= 2)) {
+            return QueryComplexityGate.Level.COMPLEX;
         }
         // Cheap signals first; remaining signals can add at most +1 each, so the
         // early exits below are exact (never change the final verdict).

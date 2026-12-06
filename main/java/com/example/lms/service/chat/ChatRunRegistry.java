@@ -91,6 +91,13 @@ public class ChatRunRegistry {
         }
     }
 
+    public record ExecutionLedgerSnapshot(List<Map<String, Object>> events, int totalCount) {
+        public ExecutionLedgerSnapshot {
+            events = events == null ? List.of() : List.copyOf(events);
+            totalCount = Math.max(events.size(), totalCount);
+        }
+    }
+
     /** Redacted state projection for an already authorized exact-run request. */
     public record RunOutcomeView(
             String runIdentityHash,
@@ -107,7 +114,69 @@ public class ChatRunRegistry {
             int duplicateSuppressed,
             String terminalReason,
             int terminalEventCount,
-            long elapsedMs) { }
+            long elapsedMs,
+            long firstAvailableSeq,
+            long lastEventSeq,
+            long terminalSeq,
+            List<Map<String, Object>> executionEvents,
+            String terminalCategory,
+            String terminalCause,
+            int totalExecutionEventCount,
+            int omittedExecutionEventCount) {
+        public RunOutcomeView(
+                String runIdentityHash,
+                String generationOutcome,
+                boolean generationSucceeded,
+                boolean commitAttempted,
+                boolean commitAccepted,
+                boolean commitRejected,
+                boolean persisted,
+                int persistenceCount,
+                String finalEmitResult,
+                boolean finalDeliveryAccepted,
+                String finalDeliveryFailureReason,
+                int duplicateSuppressed,
+                String terminalReason,
+                int terminalEventCount,
+                long elapsedMs) {
+            this(runIdentityHash, generationOutcome, generationSucceeded, commitAttempted, commitAccepted,
+                    commitRejected, persisted, persistenceCount, finalEmitResult, finalDeliveryAccepted,
+                    finalDeliveryFailureReason, duplicateSuppressed, terminalReason, terminalEventCount,
+                    elapsedMs, 0L, 0L, 0L, List.of(), "NONE", null, 0, 0);
+        }
+        public RunOutcomeView(
+                String runIdentityHash,
+                String generationOutcome,
+                boolean generationSucceeded,
+                boolean commitAttempted,
+                boolean commitAccepted,
+                boolean commitRejected,
+                boolean persisted,
+                int persistenceCount,
+                String finalEmitResult,
+                boolean finalDeliveryAccepted,
+                String finalDeliveryFailureReason,
+                int duplicateSuppressed,
+                String terminalReason,
+                int terminalEventCount,
+                long elapsedMs,
+                long firstAvailableSeq,
+                long lastEventSeq,
+                long terminalSeq,
+                List<Map<String, Object>> executionEvents) {
+            this(runIdentityHash, generationOutcome, generationSucceeded, commitAttempted, commitAccepted,
+                    commitRejected, persisted, persistenceCount, finalEmitResult, finalDeliveryAccepted,
+                    finalDeliveryFailureReason, duplicateSuppressed, terminalReason, terminalEventCount,
+                    elapsedMs, firstAvailableSeq, lastEventSeq, terminalSeq, executionEvents,
+                    "NONE", null, executionEvents == null ? 0 : executionEvents.size(), 0);
+        }
+        public RunOutcomeView {
+            executionEvents = executionEvents == null ? List.of() : List.copyOf(executionEvents);
+            terminalCategory = terminalCategory == null || terminalCategory.isBlank() ? "NONE" : terminalCategory;
+            totalExecutionEventCount = Math.max(0, totalExecutionEventCount);
+            omittedExecutionEventCount = Math.max(0, omittedExecutionEventCount);
+        }
+    }
 
     public record PersistedAnswerReceipt(Long messageId, java.util.List<ChatStreamEvent.PlanStageSnapshot> planStages) {
         public PersistedAnswerReceipt {
@@ -196,6 +265,20 @@ public class ChatRunRegistry {
         final CountDownLatch cancellationComplete = new CountDownLatch(1);
         long cancellationAcceptedAtEpochMs;
         final Map<String, java.util.function.LongConsumer> cancellationObservers = new java.util.LinkedHashMap<>();
+        long nextFrameSeq;
+        long firstAvailableSeq;
+        long lastEventSeq;
+        long lastEvictedSeq;
+        long terminalSeq;
+        int totalExecutionEventCount;
+        ServerSentEvent<ChatStreamEvent> openingSessionFrame;
+        String terminalCategory = "NONE";
+        String terminalCause;
+        boolean detachedGuardTriggered;
+        final java.util.HashSet<Long> pendingStampedSeqs = new java.util.HashSet<>();
+        final java.util.LinkedHashSet<Long> finalizedStampedSeqs = new java.util.LinkedHashSet<>();
+        final java.util.ArrayDeque<ServerSentEvent<ChatStreamEvent>> retainedFrames = new java.util.ArrayDeque<>();
+        final java.util.ArrayList<ChatStreamEvent.ExecutionEventSignal> executionEvents = new java.util.ArrayList<>();
 
         Run(Long sessionId, Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink, long startedMillis) {
             this(sessionId, sink, startedMillis, null);
@@ -324,11 +407,11 @@ public class ChatRunRegistry {
 
     /** Capacity of the replay buffer when replaying past events on reattach. */
     @Value("${chat.resume.replay-capacity:512}")
-    int replayCapacity;
+    int replayCapacity = 512;
 
     /** Time-to-live for completed or cancelled runs (in seconds). */
     @Value("${chat.resume.ttl-seconds:300}")
-    int ttlSeconds;
+    int ttlSeconds = 300;
 
     /** Compatibility key: diagnostic idle age, never a nonterminal run deadline. */
     @Value("${chat.resume.inflight-idle-timeout-seconds:1800}")
@@ -758,12 +841,78 @@ public class ChatRunRegistry {
 
     /** Only HTTP consumers use this wrapper; internal replay bridges remain untracked. */
     public Optional<Flux<ServerSentEvent<ChatStreamEvent>>> attachInteractiveExact(Long sessionId, String runToken) {
+        return attachInteractiveExact(sessionId, runToken, 0L);
+    }
+
+    /**
+     * Attach to the exact token-addressed run with an optional contiguous frame cursor.
+     * When {@code afterSeq <= 0}, full retained replay is preserved; when {@code afterSeq > 0},
+     * the {@code session} capability frame is always preserved (so ready ACK disarms detachedGuard)
+     * and subsequent frames are filtered to {@code seq > afterSeq}.
+     */
+    public Optional<Flux<ServerSentEvent<ChatStreamEvent>>> attachInteractiveExact(
+            Long sessionId, String runToken, long afterSeq) {
         Run run = exactRun(sessionId, runToken);
-        if (run == null && cluster != null) return cluster.attach(sessionId, runToken);
+        if (run == null && cluster != null) return cluster.attach(sessionId, runToken, afterSeq);
         return run == null ? Optional.empty() : Optional.of(Flux.defer(() -> {
             InteractiveClient client = interactiveClient();
             client.bind(contextFor(run, false));
-            return interactiveSource(client, run.sink.asFlux());
+            Flux<ServerSentEvent<ChatStreamEvent>> replay;
+            synchronized (run.gate) {
+                List<ServerSentEvent<ChatStreamEvent>> buffered = List.copyOf(run.retainedFrames);
+                long snapshotLastSeq = run.lastEventSeq;
+                long snapshotNextSeq = run.nextFrameSeq;
+                long snapshotEvictedSeq = run.lastEvictedSeq;
+                java.util.Set<Long> snapshotPendingSeqs = java.util.Set.copyOf(run.pendingStampedSeqs);
+                ServerSentEvent<ChatStreamEvent> pinnedSession = run.openingSessionFrame;
+                boolean sessionInBuffer = buffered.stream().anyMatch(ev -> ev != null && "session".equals(ev.event()));
+                boolean sessionEvicted = pinnedSession != null && !sessionInBuffer;
+                boolean sessionInInitial = sessionInBuffer || sessionEvicted;
+                boolean cursorInWindow = afterSeq > 0L
+                        && afterSeq >= Math.max(1L, snapshotEvictedSeq)
+                        && afterSeq <= snapshotLastSeq;
+                boolean cursorGap = afterSeq > 0L && !cursorInWindow && snapshotLastSeq > 0L;
+
+                var initial = new java.util.ArrayList<ServerSentEvent<ChatStreamEvent>>(buffered.size() + 2);
+                if (cursorInWindow) {
+                    if (sessionEvicted) initial.add(pinnedSession);
+                    for (ServerSentEvent<ChatStreamEvent> ev : buffered) {
+                        if (ev != null && ("session".equals(ev.event()) || parseFrameSeq(ev.id()) > afterSeq)) {
+                            initial.add(ev);
+                        }
+                    }
+                } else if (cursorGap) {
+                    initial.add(ServerSentEvent.<ChatStreamEvent>builder(
+                                    ChatStreamEvent.status(new ChatStreamEvent.StatusSignal(
+                                            "recovery",
+                                            "resume_gap",
+                                            "일부 이전 스트림 구간이 만료되어 유지 중인 구간부터 복구합니다",
+                                            null, null, false)))
+                            .event("status")
+                            .build());
+                    if (sessionEvicted) initial.add(pinnedSession);
+                    initial.addAll(buffered);
+                } else {
+                    if (sessionEvicted) initial.add(pinnedSession);
+                    initial.addAll(buffered);
+                }
+                var deliveredSnapshotSet = java.util.Collections.newSetFromMap(
+                        new java.util.IdentityHashMap<ServerSentEvent<ChatStreamEvent>, Boolean>());
+                deliveredSnapshotSet.addAll(buffered);
+                Flux<ServerSentEvent<ChatStreamEvent>> liveTail = run.sink.asFlux()
+                        .filter(ev -> {
+                            if (ev == null || (sessionInInitial && "session".equals(ev.event()))) return false;
+                            long s = parseFrameSeq(ev.id());
+                            if (s > 0L) {
+                                boolean emittedAfterSnapshot = s > snapshotNextSeq || snapshotPendingSeqs.contains(s);
+                                if (!emittedAfterSnapshot) return false;
+                                return !cursorInWindow || s > afterSeq;
+                            }
+                            return !deliveredSnapshotSet.contains(ev);
+                        });
+                replay = Flux.concat(Flux.fromIterable(List.copyOf(initial)), liveTail);
+            }
+            return interactiveSource(client, replay);
         }));
     }
 
@@ -872,13 +1021,274 @@ public class ChatRunRegistry {
             if (!isInFlight(run.status) || !leaseValid(run)) {
                 return false;
             }
-            boolean emitted = run.sink.tryEmitNext(event).isSuccess();
+            if (event.comment() != null && event.data() == null && event.event() == null) {
+                boolean emittedComment = run.sink.tryEmitNext(event).isSuccess();
+                if (emittedComment) touchProgress(run);
+                return emittedComment;
+            }
+            long existingSeq = parseFrameSeq(event.id());
+            boolean preStamped = existingSeq > 0L;
+            if (preStamped && run.finalizedStampedSeqs.contains(existingSeq)) {
+                return false;
+            }
+            long prevNextSeq = run.nextFrameSeq;
+            ServerSentEvent<ChatStreamEvent> stamped = prepareFrameForEmitUnderGate(run, event, existingSeq);
+            if (stamped == null) {
+                return false;
+            }
+            long stampedSeq = parseFrameSeq(stamped.id());
+            if (preStamped) {
+                run.pendingStampedSeqs.remove(existingSeq);
+                recordFinalizedStampedSeqUnderGate(run, existingSeq);
+            }
+            boolean emitted = run.sink.tryEmitNext(stamped).isSuccess();
             if (emitted) {
-                if(event.data()!=null && event.data().pipelineSnapshot()!=null)
-                    run.routingPlan=com.example.lms.api.SettingsPlanProjection.fromPipeline(event.data().pipelineSnapshot());
-                touchProgress(run);
+                if (stampedSeq > 0L && stampedSeq != existingSeq) {
+                    recordFinalizedStampedSeqUnderGate(run, stampedSeq);
+                }
+                commitEmittedFrameUnderGate(run, stamped, stampedSeq);
+            } else if (!preStamped || stampedSeq != existingSeq) {
+                run.nextFrameSeq = prevNextSeq;
             }
             return emitted;
+        }
+    }
+
+    ServerSentEvent<ChatStreamEvent> stampStreamFrame(
+            ChatRunExecutionContext context,
+            ServerSentEvent<ChatStreamEvent> rawEvent,
+            boolean allowCommitting) {
+        if (rawEvent == null) return null;
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return null;
+        synchronized (run.gate) {
+            boolean allowed = run.status == Status.RUNNING || (allowCommitting && run.status == Status.COMMITTING);
+            if (!allowed || run.deletionFence || !leaseValid(run)) {
+                return null;
+            }
+            if (rawEvent.comment() != null && rawEvent.data() == null && rawEvent.event() == null) {
+                return rawEvent;
+            }
+            long existingSeq = parseFrameSeq(rawEvent.id());
+            if (existingSeq > 0L) {
+                return rawEvent;
+            }
+            // Reserve only the frame ID and bind seq/task onto the immutable payload.
+            // Do NOT advance lastEventSeq, firstAvailableSeq, terminalSeq, retainedFrames, or executionEvents
+            // until emit(...) confirms sink acceptance (commit-on-emit).
+            long seq = ++run.nextFrameSeq;
+            if (run.pendingStampedSeqs.size() >= 1024 && run.lastEvictedSeq > 0L) {
+                run.pendingStampedSeqs.removeIf(s -> s <= run.lastEvictedSeq);
+            }
+            run.pendingStampedSeqs.add(seq);
+            return buildStampedEventUnderGate(run, rawEvent, seq);
+        }
+    }
+
+    boolean recordExecutionEventOnly(
+            ChatRunExecutionContext context,
+            ChatStreamEvent.ExecutionEventSignal signal,
+            boolean allowCommitting) {
+        if (signal == null) return false;
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return false;
+        synchronized (run.gate) {
+            boolean allowed = run.status == Status.RUNNING || (allowCommitting && run.status == Status.COMMITTING);
+            if (!allowed || run.deletionFence || !leaseValid(run)) return false;
+            // Trace-only observations emit no SSE frame; never advance nextFrameSeq/firstAvailableSeq.
+            long traceSeq = run.lastEventSeq > 0L ? run.lastEventSeq : (run.totalExecutionEventCount + 1L);
+            appendExecutionEventUnderGate(run, signal.withSeqAndTask(traceSeq, SafeRedactor.hashValue(run.runId)));
+            touchProgress(run);
+            return true;
+        }
+    }
+
+    List<Map<String, Object>> executionEventsTrace(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (run == null) return List.of();
+        synchronized (run.gate) {
+            return executionEventsMapListUnderGate(run);
+        }
+    }
+
+    int totalExecutionEventsCount(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (run == null) return 0;
+        synchronized (run.gate) {
+            return run.totalExecutionEventCount;
+        }
+    }
+
+    public ExecutionLedgerSnapshot executionLedgerSnapshot(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (run == null) return new ExecutionLedgerSnapshot(List.of(), 0);
+        synchronized (run.gate) {
+            return new ExecutionLedgerSnapshot(executionEventsMapListUnderGate(run), run.totalExecutionEventCount);
+        }
+    }
+
+    public int totalExecutionEventsCountPublic(ChatRunExecutionContext context) {
+        return totalExecutionEventsCount(context);
+    }
+
+    String taskIdHash(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        return run == null ? null : SafeRedactor.hashValue(run.runId);
+    }
+
+    private ServerSentEvent<ChatStreamEvent> prepareFrameForEmitUnderGate(
+            Run run,
+            ServerSentEvent<ChatStreamEvent> event,
+            long existingSeq) {
+        if (event == null) return null;
+        if (existingSeq > 0L) {
+            if (existingSeq <= run.lastEventSeq) {
+                // Out-of-order pre-stamped arrival (e.g., N and N+1 reserved, N+1 emitted first):
+                // promote N to a fresh monotonic sequence (> lastEventSeq) so neither initial buffered
+                // replay nor liveTail nor client Last-Event-ID: N+1 can ever skip N.
+                long promotedSeq = ++run.nextFrameSeq;
+                return buildStampedEventUnderGate(run, event, promotedSeq);
+            }
+            if (existingSeq > run.nextFrameSeq) {
+                run.nextFrameSeq = existingSeq;
+            }
+            ChatStreamEvent data = event.data();
+            if (data != null && data.executionEvent() != null
+                    && (data.executionEvent().seq() == null || data.executionEvent().seq() != existingSeq)) {
+                return buildStampedEventUnderGate(run, event, existingSeq);
+            }
+            return event;
+        }
+        long seq = ++run.nextFrameSeq;
+        return buildStampedEventUnderGate(run, event, seq);
+    }
+
+    private static ServerSentEvent<ChatStreamEvent> buildStampedEventUnderGate(
+            Run run,
+            ServerSentEvent<ChatStreamEvent> event,
+            long seq) {
+        ChatStreamEvent data = event.data();
+        if (data != null && data.executionEvent() != null) {
+            ChatStreamEvent.ExecutionEventSignal bound = data.executionEvent()
+                    .withSeqAndTask(seq, SafeRedactor.hashValue(run.runId));
+            data = data.withExecutionEvent(bound);
+        }
+        return ServerSentEvent.<ChatStreamEvent>builder(data)
+                .id(Long.toString(seq))
+                .event(event.event() != null ? event.event() : (data != null ? data.type() : null))
+                .retry(event.retry())
+                .comment(event.comment())
+                .build();
+    }
+
+    private static void recordFinalizedStampedSeqUnderGate(Run run, long seq) {
+        if (seq <= 0L) return;
+        if (run.finalizedStampedSeqs.size() >= 2048) {
+            var it = run.finalizedStampedSeqs.iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        run.finalizedStampedSeqs.add(seq);
+    }
+
+    private void commitEmittedFrameUnderGate(
+            Run run,
+            ServerSentEvent<ChatStreamEvent> stamped,
+            long seq) {
+        if (seq > 0L && seq > run.lastEventSeq) {
+            run.lastEventSeq = seq;
+        }
+        if (stamped.comment() == null || stamped.data() != null || stamped.event() != null) {
+            int cap = Math.max(1, replayCapacity);
+            while (run.retainedFrames.size() >= cap) {
+                ServerSentEvent<ChatStreamEvent> evicted = run.retainedFrames.pollFirst();
+                long evictedSeq = evicted == null ? 0L : parseFrameSeq(evicted.id());
+                if (evictedSeq > run.lastEvictedSeq) {
+                    run.lastEvictedSeq = evictedSeq;
+                }
+            }
+            run.retainedFrames.addLast(stamped);
+            long minRetainedSeq = Long.MAX_VALUE;
+            for (ServerSentEvent<ChatStreamEvent> f : run.retainedFrames) {
+                long fs = parseFrameSeq(f.id());
+                if (fs > 0L && fs < minRetainedSeq) {
+                    minRetainedSeq = fs;
+                }
+            }
+            if (minRetainedSeq != Long.MAX_VALUE) {
+                run.firstAvailableSeq = minRetainedSeq;
+            } else if (seq > 0L && run.firstAvailableSeq == 0L) {
+                run.firstAvailableSeq = seq;
+            }
+        }
+        ChatStreamEvent data = stamped.data();
+        if (data != null) {
+            if (data.executionEvent() != null) {
+                appendExecutionEventUnderGate(run, data.executionEvent());
+            }
+            if ("final".equals(data.type()) && seq > 0L) {
+                run.terminalSeq = seq;
+            }
+            if ("session".equals(stamped.event()) || "session".equals(data.type())) {
+                run.openingSessionFrame = stamped;
+            }
+            if (data.pipelineSnapshot() != null) {
+                run.routingPlan = com.example.lms.api.SettingsPlanProjection.fromPipeline(data.pipelineSnapshot());
+            }
+        }
+        touchProgress(run);
+    }
+
+    private static final java.util.Set<String> PINNED_MILESTONE_EVENTS = java.util.Set.of(
+            "TASK_STARTED", "PLAN_UPDATED", "EVIDENCE_FOUND", "FILE_CHANGED",
+            "TOOL_FAILED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
+
+    private static void appendExecutionEventUnderGate(Run run, ChatStreamEvent.ExecutionEventSignal signal) {
+        if (signal == null) return;
+        // Deduplicate pre-persistence and final TASK_COMPLETED into a single terminal event slot anywhere in ledger.
+        if ("TASK_COMPLETED".equals(signal.eventType()) && !run.executionEvents.isEmpty()) {
+            for (int i = run.executionEvents.size() - 1; i >= 0; i--) {
+                if ("TASK_COMPLETED".equals(run.executionEvents.get(i).eventType())) {
+                    run.executionEvents.set(i, signal);
+                    return;
+                }
+            }
+        }
+        run.totalExecutionEventCount++;
+        if (run.executionEvents.size() >= 64) {
+            int evictIdx = -1;
+            for (int i = 1; i < run.executionEvents.size(); i++) {
+                if (!PINNED_MILESTONE_EVENTS.contains(run.executionEvents.get(i).eventType())) {
+                    evictIdx = i;
+                    break;
+                }
+            }
+            run.executionEvents.remove(evictIdx > 0 ? evictIdx : 1);
+        }
+        run.executionEvents.add(signal);
+    }
+
+    private static List<Map<String, Object>> executionEventsMapListUnderGate(Run run) {
+        if (run.executionEvents.isEmpty()) return List.of();
+        var rows = new java.util.ArrayList<Map<String, Object>>(run.executionEvents.size());
+        for (ChatStreamEvent.ExecutionEventSignal item : run.executionEvents) {
+            rows.add(item.toTraceMap());
+        }
+        return List.copyOf(rows);
+    }
+
+    private static long parseFrameSeq(String rawId) {
+        if (rawId == null || rawId.isBlank() || rawId.length() > 18) return 0L;
+        for (int i = 0; i < rawId.length(); i++) {
+            char c = rawId.charAt(i);
+            if (c < '0' || c > '9') return 0L;
+        }
+        try {
+            return Long.parseLong(rawId);
+        } catch (NumberFormatException invalid) {
+            return 0L;
         }
     }
 
@@ -1182,6 +1592,63 @@ public class ChatRunRegistry {
         }
     }
 
+    public boolean recordClassifiedTerminal(
+            ChatRunExecutionContext context,
+            String reason,
+            String category,
+            String cause) {
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return false;
+        synchronized (run.gate) {
+            if (!isInFlight(run.status) && run.status != Status.CANCELLING) return false;
+            if ("pending".equals(run.generationOutcome)) {
+                run.generationOutcome = "error".equals(reason) ? "failed" : boundedReason(reason, "unknown");
+            }
+            run.terminalReason = boundedReason(reason, "unknown");
+            applyTerminalClassificationUnderGate(run, reason, category, cause);
+            touchProgress(run);
+            return true;
+        }
+    }
+
+    private static void applyTerminalClassificationUnderGate(Run run, String reason, String explicitCategory, String explicitCause) {
+        if (explicitCause != null && !explicitCause.isBlank()) {
+            run.terminalCategory = explicitCategory != null && !explicitCategory.isBlank() ? explicitCategory : "RESULT";
+            run.terminalCause = explicitCause;
+            return;
+        }
+        if (run.terminalCause != null) return;
+        String r = reason == null ? "" : reason.toLowerCase(java.util.Locale.ROOT);
+        if (r.contains("unauthorized") || r.contains("auth_missing") || r.endsWith("_401") || "http_401".equals(r)) {
+            run.terminalCategory = "PROVIDER";
+            run.terminalCause = "PROVIDER_AUTH_401";
+        } else if (r.contains("forbidden") || r.endsWith("_403") || "http_403".equals(r)) {
+            run.terminalCategory = "PROVIDER";
+            run.terminalCause = "PROVIDER_FORBIDDEN_403";
+        } else if (r.contains("rate_limit") || r.contains("quota_exceeded") || r.endsWith("_429") || "http_429".equals(r)) {
+            run.terminalCategory = "PROVIDER";
+            run.terminalCause = "PROVIDER_RATE_LIMIT_429";
+        } else if (r.contains("late_after_deadline")) {
+            run.terminalCategory = "DEADLINE";
+            run.terminalCause = "LATE_AFTER_DEADLINE";
+        } else if (r.contains("deadline") || r.contains("timeout") || r.contains("wait_expired")) {
+            run.terminalCategory = "DEADLINE";
+            run.terminalCause = "LOCAL_WAIT_EXPIRED";
+        } else if (r.contains("transport_disconnect") || r.contains("client_disconnected")) {
+            run.terminalCategory = "TRANSPORT";
+            run.terminalCause = "TRANSPORT_DISCONNECTED";
+        } else if (r.contains("persistence_failed")) {
+            run.terminalCategory = "RESULT";
+            run.terminalCause = "PERSISTENCE_FAILED";
+        } else if (r.contains("validation") || r.contains("evidence_held") || r.contains("body_invalid")) {
+            run.terminalCategory = "RESULT";
+            run.terminalCause = "VALIDATION_OR_EVIDENCE_HELD";
+        } else if ("error".equals(r) || r.contains("failed")) {
+            run.terminalCategory = "RESULT";
+            run.terminalCause = "TASK_ERROR";
+        }
+    }
+
     boolean recordTerminalWithoutFinal(ChatRunExecutionContext context, String reason) {
         Run run = exactRun(context);
         if (!isOwner(run, context)) return false;
@@ -1191,6 +1658,7 @@ public class ChatRunRegistry {
                 run.generationOutcome = "error".equals(reason) ? "failed" : boundedReason(reason, "unknown");
             }
             run.terminalReason = boundedReason(reason, "unknown");
+            applyTerminalClassificationUnderGate(run, reason, null, null);
             touchProgress(run);
             return true;
         }
@@ -1576,6 +2044,17 @@ public class ChatRunRegistry {
                 return false;
             }
             run.status = Status.CANCELLING;
+            if (detachedGuard != null) {
+                run.detachedGuardTriggered = true;
+                run.terminalCategory = "TRANSPORT";
+                run.terminalCause = "DETACHED_GUARD_EXPIRED";
+            } else if (run.deletionFence) {
+                run.terminalCategory = "CANCELLATION";
+                run.terminalCause = "SESSION_DELETED";
+            } else if (run.terminalCause == null) {
+                run.terminalCategory = "CANCELLATION";
+                run.terminalCause = "USER_CANCELLED";
+            }
             clearDetachedGuard(run);
             run.cancellationAcceptedAtEpochMs = System.currentTimeMillis();
             log.info("[LLM_CANCEL_ACCEPTED] runHash={} observedAtEpochMs={} boundary=application_cancellation",
@@ -1623,17 +2102,66 @@ public class ChatRunRegistry {
                     run.terminalEventClaimed = true;
                     boolean terminalEvidenceEmitted = false;
                     for (ServerSentEvent<ChatStreamEvent> event : terminalEvidence) {
-                        terminalEvidenceEmitted |= run.sink.tryEmitNext(event).isSuccess();
+                        if (event == null) continue;
+                        long existingSeq = parseFrameSeq(event.id());
+                        long prevNextSeq = run.nextFrameSeq;
+                        ServerSentEvent<ChatStreamEvent> toEmit = prepareFrameForEmitUnderGate(run, event, existingSeq);
+                        long evSeq = toEmit == null ? 0L : parseFrameSeq(toEmit.id());
+                        if (existingSeq > 0L) {
+                            run.pendingStampedSeqs.remove(existingSeq);
+                            recordFinalizedStampedSeqUnderGate(run, existingSeq);
+                        }
+                        if (toEmit != null && run.sink.tryEmitNext(toEmit).isSuccess()) {
+                            terminalEvidenceEmitted = true;
+                            if (evSeq > 0L && evSeq != existingSeq) {
+                                recordFinalizedStampedSeqUnderGate(run, evSeq);
+                            }
+                            commitEmittedFrameUnderGate(run, toEmit, evSeq);
+                            if (evSeq > 0L) {
+                                run.terminalSeq = evSeq;
+                            }
+                        } else if (existingSeq <= 0L || evSeq != existingSeq) {
+                            run.nextFrameSeq = prevNextSeq;
+                        }
                     }
                     if (terminalEvidence.isEmpty()) {
+                        long prevNextSeq = run.nextFrameSeq;
+                        long cancelSeq = ++run.nextFrameSeq;
+                        String cancelCode = run.detachedGuardTriggered
+                                ? "detached_guard_expired"
+                                : (run.deletionFence ? "session_deleted" : "cancelled");
+                        String cancelNarration = run.detachedGuardTriggered
+                                ? "클라이언트 연결 유예 시간이 만료되어 스트림 작업을 정리했습니다."
+                                : (run.deletionFence
+                                        ? "세션 삭제 요청에 따라 실행 중인 작업을 종료했습니다."
+                                        : "사용자 중단 요청에 따라 작업을 종료했습니다.");
+                        ChatStreamEvent.ExecutionEventSignal cancelExecSignal =
+                                new ChatStreamEvent.ExecutionEventSignal(
+                                        "TASK_CANCELLED", "CANCELLED", "system", null,
+                                        SafeRedactor.hashValue(run.runId), cancelSeq,
+                                        System.currentTimeMillis(), null, null, cancelCode, null, null,
+                                        cancelNarration);
                         ChatStreamEvent.StatusSignal cancelledSignal = ChatStreamEvent.StatusSignal.of(
                                 "stream", "cancelled", "stream cancelled", null, null, true);
-                        ChatStreamEvent cancelledPayload = ChatStreamEvent.status(cancelledSignal);
+                        ChatStreamEvent cancelledPayload = ChatStreamEvent.status(cancelledSignal)
+                                .withExecutionEvent(cancelExecSignal);
                         ServerSentEvent<ChatStreamEvent> cancelledEvent =
                                 ServerSentEvent.<ChatStreamEvent>builder(cancelledPayload)
+                                        .id(Long.toString(cancelSeq))
                                         .event(cancelledPayload.type())
                                         .build();
                         terminalEvidenceEmitted = run.sink.tryEmitNext(cancelledEvent).isSuccess();
+                        if (terminalEvidenceEmitted) {
+                            recordFinalizedStampedSeqUnderGate(run, cancelSeq);
+                            commitEmittedFrameUnderGate(run, cancelledEvent, cancelSeq);
+                            run.terminalSeq = cancelSeq;
+                        } else {
+                            run.nextFrameSeq = prevNextSeq;
+                            long traceSeq = run.lastEventSeq > 0L ? run.lastEventSeq : (run.totalExecutionEventCount + 1L);
+                            appendExecutionEventUnderGate(
+                                    run,
+                                    cancelExecSignal.withSeqAndTask(traceSeq, SafeRedactor.hashValue(run.runId)));
+                        }
                     }
                     if (terminalEvidenceEmitted) {
                         run.terminalEventCount = 1;
@@ -1723,6 +2251,9 @@ public class ChatRunRegistry {
     }
 
     private static RunOutcomeView outcomeView(Run run) {
+        List<Map<String, Object>> retainedEvents = executionEventsMapListUnderGate(run);
+        int totalEvents = Math.max(retainedEvents.size(), run.totalExecutionEventCount);
+        int omittedEvents = Math.max(0, totalEvents - retainedEvents.size());
         return new RunOutcomeView(
                 SafeRedactor.hashValue(run.runId),
                 run.generationOutcome,
@@ -1738,7 +2269,15 @@ public class ChatRunRegistry {
                 run.duplicateSuppressed,
                 run.terminalReason,
                 run.terminalEventCount,
-                Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - run.outcomeStartedNanos)));
+                Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - run.outcomeStartedNanos)),
+                run.firstAvailableSeq,
+                run.lastEventSeq,
+                run.terminalSeq,
+                retainedEvents,
+                run.terminalCategory,
+                run.terminalCause,
+                totalEvents,
+                omittedEvents);
     }
 
     private static String boundedReason(String reason, String fallback) {

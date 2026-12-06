@@ -91,6 +91,16 @@ def decide(scan=None, *, target='main', build_failed=False, start_failed=False,
             'escalationCode': ESCALATION if escalated else None}
 
 
+RUNTIME_VAR_PATHS = (
+    'var/meta-display-db', 'var/central-coord', 'var/chat-vibe-refresh',
+    'var/rag-launcher', 'var/agent-port-lease', 'run/g2-runtime',
+)
+UNRELATED_PREFIXES = (
+    'docs', 'data', 'logs', '.agents', '.agent', 'tools',
+    'rule-breaker', 'src/test', 'src/chatuittest',
+)
+
+
 def path_impact(path):
     """Classify canonical scope, conservatively treating unknown scope as blocking."""
     if not isinstance(path, str):
@@ -99,11 +109,14 @@ def path_impact(path):
         path = canon(path)
     except CoordError:
         return 'unknown'
-    if any(overlap(path, prefix) for prefix in RUNTIME_PATHS) or path.startswith(
-            ('build.gradle', 'settings.gradle', 'app/build.gradle', 'app/settings.gradle')):
+    if (any(overlap(path, prefix) for prefix in (*RUNTIME_PATHS, *RUNTIME_VAR_PATHS))
+            or path.startswith(('build.gradle', 'settings.gradle', 'app/build.gradle', 'app/settings.gradle'))):
         return 'runtime'
-    if (path in ('docs', 'data/agent-handoff', 'uaw.txt', 'abandon_x.txt')
-            or path.startswith(('docs/', 'data/agent-handoff/')) or path.endswith('.md')
+    if (path in ('uaw.txt', 'abandon_x.txt')
+            or any(path == prefix or path.startswith(prefix + '/') for prefix in UNRELATED_PREFIXES)
+            or (path.startswith('var/') and not any(overlap(path, prefix) for prefix in RUNTIME_VAR_PATHS))
+            or (path.startswith('run/') and not overlap(path, 'run/g2-runtime'))
+            or (path.endswith('.md') and not path.startswith('main/resources/'))
             or (path.startswith('scripts/') and Path(path).suffix in
                 ('.py', '.ps1', '.cmd', '.bat', '.sh', '.js', '.mjs', '.cjs'))):
         return 'unrelated'

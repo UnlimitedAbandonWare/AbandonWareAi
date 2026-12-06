@@ -100,7 +100,7 @@ def make_cfg(tmp, target='dev', verify_only=False, extra=()):
     return cfg
 
 
-def base_handler(tmp, overrides=None, *, test_selectors=None):
+def base_handler(tmp, overrides=None, *, test_selectors=None, jar_commit='unknown'):
     overrides = overrides or {}
     lease = []
 
@@ -116,7 +116,7 @@ def base_handler(tmp, overrides=None, *, test_selectors=None):
                        if a.startswith('-Pawx.buildHostId='))
             out = Path(tmp) / 'build' / bid
             write_test_xml(out / 'test-results' / 'test', selectors=test_selectors)
-            write_jar(out / 'libs' / 'app-1.jar')
+            write_jar(out / 'libs' / 'app-1.jar', commit=jar_commit)
             return result(0, 'BUILD SUCCESSFUL')
         if 'check-role' in argv:
             return ok({'status': 'ok', 'allowed': True})
@@ -176,6 +176,76 @@ def http_up(url, timeout):
 
 
 class CycleCliTest(unittest.TestCase):
+    def test_prepare_rejects_archive_without_checkout_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, 'main', extra=('--prepare-only',))
+            runner = FakeRunner(base_handler(tmp))
+            receipt = cycle.run_cycle(cfg, runner, http_up, env={})
+            self.assertEqual(receipt['classification'], 'candidate-commit-unproven')
+            self.assertFalse(runner.find('manage.py', 'candidate'))
+            self.assertFalse(runner.find('manage.py', 'promote'))
+
+    def test_prepared_promotion_rejects_unhandled_public_auth_flags(self):
+        options = ('--target', 'main', '--promote-prepared', 'cycle-test',
+                   '--expected-jar-sha256', 'a' * 64, '--expected-incumbent-sha256', 'b' * 64,
+                   '--expected-manifest-sha256', 'c' * 64, '--require-operator-auth')
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+            cycle.validated_args(cycle.build_parser(), options)
+        self.assertEqual(result.exception.code, 2)
+
+    def test_prepare_then_promote_exact_candidate_without_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, 'main', extra=('--prepare-only',))
+            root = Path(tmp)
+            incumbent = 'b' * 64
+
+            def candidate(argv):
+                jar = Path(argv[argv.index('--boot-jar') + 1])
+                sha = cycle.sha256_file(jar)
+                staged = root / 'run/g2-runtime/releases' / f'boot-{sha[:20]}'
+                staged.mkdir(parents=True)
+                (staged / 'app.jar').write_bytes(jar.read_bytes())
+                cycle.save_json(staged / 'manifest.json', {'kind': 'verified-boot-jar', 'jarSha256': sha})
+                report = cfg['browser_dir'] / 'candidate-fixture.json'
+                cycle.save_json(report, {'verdict': 'PASS', 'url': 'http://127.0.0.1:19950/chat',
+                    'freshness': {'fresh': True}, 'heartbeat': {'match': True,
+                    'runtimeRelease': {'buildId': 'fixture'}}})
+                self.assertIn('--browser-verify', argv)
+                return ok({'candidatePassed': True, 'pid': 222, 'browserVerify': {
+                    'verdict': 'PASS', 'report': str(report), 'jarSha256': sha, 'buildId': 'fixture'}})
+
+            runner = FakeRunner(base_handler(tmp, {' candidate ': candidate,
+                'attest-main': lambda _: ok({'jarSha256': incumbent})}, jar_commit=HEAD))
+            output = io.StringIO()
+            with patch.object(cycle, 'build_config', return_value=cfg), contextlib.redirect_stdout(output):
+                code = cycle.main(['--target', 'main', '--prepare-only'], runner, http_up, env={})
+            self.assertEqual(code, 0)
+            summary = json.loads(output.getvalue())
+            prepared = cycle.read_json(Path(summary['receipt']))
+            self.assertEqual((prepared['mode'], prepared['verdict']), ('prepare-only', 'PASS'))
+            self.assertEqual(summary['mode'], prepared['mode'])
+            self.assertFalse(runner.find('manage.py', 'promote'))
+            self.assertFalse(runner.find('resolve-verify'))
+            self.assertIsNone(prepared['rollout'])
+            self.assertIsNone(summary['rollout'])
+            proof = prepared['preparedCandidate']
+            self.assertEqual(summary['preparedCandidate'], proof)
+            args = ('--promote-prepared', prepared['cycleId'], '--expected-jar-sha256', proof['jarSha256'],
+                    '--expected-incumbent-sha256', incumbent, '--expected-manifest-sha256', proof['manifestSha256'])
+            promotion = make_cfg(tmp, 'main', extra=args)
+            promotion['cycle_dir'] = cfg['cycle_dir'].with_name('promotion-test')
+            promoter = FakeRunner(base_handler(tmp))
+            released = cycle.run_cycle(promotion, promoter, http_up, env={})
+            self.assertEqual(released['verdict'], 'PASS')
+            self.assertFalse(promoter.find('gradlew.bat'))
+            self.assertTrue(promoter.find('manage.py', 'promote', '--require-exact-jar', proof['jarSha256']))
+
+            (cfg['browser_dir'] / 'candidate-fixture.json').write_text('{}', encoding='utf-8')
+            tampered = FakeRunner(base_handler(tmp))
+            rejected = cycle.run_cycle(promotion, tampered, http_up, env={})
+            self.assertEqual(rejected['classification'], 'prepared-candidate-evidence-invalid')
+            self.assertFalse(tampered.find('manage.py', 'promote'))
+
     def test_dry_run_audited_worker_is_blocked_before_queueing(self):
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
@@ -868,6 +938,49 @@ class CycleCliTest(unittest.TestCase):
             self.assertEqual(receipt['verdict'], 'PASS')
             self.assertTrue(runner.find('manage.py', 'refresh-dev'))
             self.assertFalse(runner.find('resolve-verify'))
+
+    def test_expired_source_leases_emit_distinct_reason_and_recovery_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, target='main')
+            leases = [
+                {'status': 'expired', 'targetPaths': ['main/java'], 'ownerId': 'stale-fixture'},
+            ]
+            runner = FakeRunner(base_handler(tmp, {'-Action status': lambda _: ok({'sourceLeases': leases})}))
+            receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={'AWX_EXEC_ROLE': 'coordinator'})
+            failure = next(step for step in receipt['steps'] if step['name'] == 'writer-check')
+            self.assertEqual(failure['reason'], 'expired-source-lease')
+            self.assertEqual(failure['evidence'], {
+                'layer': 'source-edit-lease',
+                'blockingCount': 1,
+                'activeCount': 0,
+                'expiredCount': 1,
+                'recoveryHint': 'python -B scripts/agent_scope_lease.py reclaim --dry-run',
+            })
+            self.assertFalse(runner.find('gradlew.bat'))
+
+    def test_browser_step_rejects_stale_assets_and_heartbeat_mismatch(self):
+        cases = (
+            ('stale', {'navigation': {'httpStatus': 200}, 'freshness': {'fresh': False}}, 'browser-stale-assets'),
+            ('heartbeat', {'navigation': {'httpStatus': 200}, 'freshness': {'fresh': True},
+                           'heartbeat': {'match': False}}, 'browser-heartbeat-mismatch'),
+        )
+        for label, payload, expected_reason in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                cfg = make_cfg(tmp, verify_only=True)
+                base = base_handler(tmp)
+
+                def handler(argv):
+                    if argv[0] == 'node' or any('chat_public_browser_verify' in str(x) for x in argv):
+                        out = Path(argv[argv.index('--out') + 1])
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        out.write_text(json.dumps(payload), encoding='utf-8')
+                        return ok({'verdict': 'PASS', 'exitCode': 0, 'out': str(out)})
+                    return base(argv)
+
+                receipt = cycle.run_cycle(cfg, runner=FakeRunner(handler), http=http_up, env={})
+                step = next(s for s in receipt['steps'] if s['name'] == 'browser')
+                self.assertEqual(step['status'], 'FAIL')
+                self.assertEqual(step['reason'], expected_reason)
 
 
 class ManagedRollbackTest(unittest.TestCase):

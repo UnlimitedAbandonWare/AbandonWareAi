@@ -83,7 +83,7 @@ public final class NoEvidenceChatFallback {
                 + " Compare time saved and performance on the same example before committing to a migration.";
     }
 
-    static boolean isSessionMemoryOnly(String query) {
+    public static boolean isSessionMemoryOnly(String query) {
         if (query == null || query.isBlank()
                 || !java.util.regex.Pattern.compile("(?:이|이번)\\s*(?:대화|세션)").matcher(query).find()) {
             return false;
@@ -164,6 +164,34 @@ public final class NoEvidenceChatFallback {
                 && !request.getMessage().stripLeading().regionMatches(true, 0, "evidence_needed:", 0, 16);
     }
 
+    /**
+     * Non-blocking release gate for ordinary {@code AUTO} concepts/ambiguous terms when retrieval yields
+     * no verified source, preserving strict holds for explicit verification/evidence-only/attachment scope.
+     */
+    public static boolean allowsNonBlockingAutoConceptRelease(
+            ChatRequestDto request, String query, boolean scopeBound, boolean evidenceRequired) {
+        if (scopeBound || evidenceRequired || officialEvidenceNeededIntent(query)) {
+            return false;
+        }
+        return permitsDynamicDirectAnswer(request);
+    }
+
+    /** Constructive conditional fallback for unqualified/ambiguous terms when model+search fail. */
+    public static String nonWithholdingAmbiguousTermFallback(String term, boolean korean) {
+        String label = term == null ? "" : term.strip();
+        if (korean) {
+            return (label.isBlank() ? "\uBB38\uC758\uD558\uC2E0 \uC6A9\uC5B4" : "\u2018" + label + "\u2019")
+                    + "\uB294 \uBB38\uB9E5\uC5D0 \uB530\uB77C \uC5EC\uB7EC \uB73B(\uC608: \uC77C\uBC18 \uC6A9\uC5B4\u00B7\uC74C\uC2DD/\uC870\uB9AC\u00B7\uAC8C\uC784/\uCF58\uD150\uCE20 \uB4F1)\uC73C\uB85C "
+                    + "\uC4F0\uC77C \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uD604\uC7AC \uC678\uBD80 \uADFC\uAC70 \uAC80\uC0C9\uACFC \uAE30\uBCF8 \uBAA8\uB378 \uC751\uB2F5\uC774 \uC5F0\uACB0\uB418\uC9C0 \uC54A\uC544 "
+                    + "\uD2B9\uC815 \uB300\uC0C1\uC73C\uB85C \uB2E8\uC815\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4(\uBBF8\uD655\uC778). "
+                    + "\uCC3E\uC73C\uC2DC\uB294 \uBD84\uC57C\uB098 \uB9E5\uB77D\uC744 \uC54C\uB824\uC8FC\uC2DC\uBA74 \uD574\uB2F9 \uAE30\uC900\uC73C\uB85C \uC790\uC138\uD788 \uC124\uBA85\uD574 \uB4DC\uB9AC\uACA0\uC2B5\uB2C8\uB2E4.";
+        }
+        return (label.isBlank() ? "This term" : "\"" + label + "\"")
+                + " can carry multiple distinct meanings depending on context (e.g., general vocabulary, food/cooking, game/media, or a specialized term). "
+                + "Because external verification and model generation were unavailable for this turn (unverified), I avoided locking into a single guess. "
+                + "Share the domain or context you have in mind for a targeted explanation.";
+    }
+
     public static boolean isExplicitNoAdditionalSearch(String query) {
         return query != null
                 && !java.util.regex.Pattern.compile("(?:검색|찾아)(?:\\s*해)?\\s*(?:줘|주세요)")
@@ -225,6 +253,10 @@ public final class NoEvidenceChatFallback {
         if (isGreeting(normalized)) {
             return "\uC548\uB155\uD558\uC138\uC694. " + LOCAL_FALLBACK_NOTICE
                     + " \uBB34\uC5C7\uC744 \uB3C4\uC640\uB4DC\uB9B4\uAE4C\uC694?";
+        }
+        String ambiguousTerm = com.example.lms.util.QueryTypeHeuristics.unqualifiedDefinitionName(normalized);
+        if (ambiguousTerm != null && !ambiguousTerm.isBlank()) {
+            return nonWithholdingAmbiguousTermFallback(ambiguousTerm, normalized.matches("(?s).*[\uAC00-\uD7A3].*"));
         }
         return LOCAL_FALLBACK_NOTICE
                 + " \uC9C8\uBB38\uC740 \uC811\uC218\uD588\uC2B5\uB2C8\uB2E4. "
@@ -406,11 +438,12 @@ public final class NoEvidenceChatFallback {
                 if (!(item instanceof Content doc)) continue;
                 String url = RagEvidenceAttributionService.publicContentSourceUrl(doc);
                 if (url == null || url.matches(".*[\\s<>()].*")) continue;
+                if (isArchivedOrStaleReleaseDoc(doc, url)) continue;
                 if (officialQuery != null) {
                     Set<String> sourceHost = new LinkedHashSet<>();
                     addOfficialEvidenceSourceHost(sourceHost, url);
                     if (!hasRequestedOfficialEvidence(officialQuery, sourceHost,
-                            missingExplicitOfficialDomains(officialQuery, sourceHost))) continue;
+                            missingExplicitOfficialDomains(officialQuery, sourceHost), subject)) continue;
                 }
                 var locators = metadata.stream()
                         .filter(source -> "WEB".equals(source.kind()) && url.equals(source.source())
@@ -524,9 +557,47 @@ public final class NoEvidenceChatFallback {
         return String.valueOf(candidate);
     }
 
+    private static final Pattern ARCHIVED_OR_STALE_RELEASE = Pattern.compile(
+            "(?iu)(?:\\b(?:archived|deprecated|obsolete|end[- ]of[- ](?:life|support)|historical(?:\\s+snapshot)?"
+                    + "|no\\s+longer\\s+(?:maintained|supported)|outdated|legacy\\s+(?:version|docs?|release))\\b"
+                    + "|/archive(?:d)?/|아카이브|보관본|지원\\s*종료|폐기됨"
+                    + "|\\b(?:archived|snapshot|updated|published|as\\s+of|released)\\b[^.\\n]{0,40}\\b(?:19\\d{2}|20(?:0\\d|1\\d|2[0-4]))\\b)");
+    private static final Pattern OFFICIAL_SOURCES_ONLY_DEMAND = Pattern.compile(
+            "(?iu)\\b(?:official\\s+sources?\\s+only|from\\s+official\\s+sources?\\s+only|cite\\s+official\\s+sources?\\s+only)\\b"
+                    + "|공식\\s*(?:출처|문서|근거)(?:\\s*만|만\\s*(?:사용|인용|참고))");
+    private static final Pattern NON_OFFICIAL_THIRD_PARTY_HOST = Pattern.compile(
+            "(?i)(?:third[-_]?party|mirror|unofficial|blog|forum|reddit\\.com|stackoverflow\\.com|medium\\.com|tistory\\.com|velog\\.io|quora\\.com)");
+
+    private static boolean isArchivedOrStaleReleaseDoc(Content doc, String url) {
+        if (url != null && ARCHIVED_OR_STALE_RELEASE.matcher(url).find()) {
+            return true;
+        }
+        String text = evidenceText(doc);
+        if (text != null && ARCHIVED_OR_STALE_RELEASE.matcher(text).find()) {
+            return true;
+        }
+        var segment = doc == null ? null : doc.textSegment();
+        var meta = segment == null ? null : segment.metadata();
+        if (meta == null) return false;
+        var map = meta.toMap();
+        if (Boolean.TRUE.equals(map.get("archived")) || "true".equalsIgnoreCase(Objects.toString(map.get("archived"), ""))
+                || Boolean.TRUE.equals(map.get("deprecated")) || "true".equalsIgnoreCase(Objects.toString(map.get("deprecated"), ""))
+                || "stale".equalsIgnoreCase(Objects.toString(map.get("freshnessState"), ""))
+                || "archived".equalsIgnoreCase(Objects.toString(map.get("freshnessState"), ""))) {
+            return true;
+        }
+        for (String dateKey : List.of("publishedAt", "publishedDate", "updatedAt", "year")) {
+            String v = Objects.toString(map.get(dateKey), "").trim();
+            if (!v.isBlank() && Pattern.compile("^(?:19\\d{2}|20(?:0\\d|1\\d|2[0-4]))(?:\\b|-)").matcher(v).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean officialEvidenceNeededIntent(String query) {
         String q = query == null ? "" : query.toLowerCase(Locale.ROOT);
-        if (q.contains("evidence_needed")) {
+        if (q.contains("evidence_needed") || OFFICIAL_SOURCES_ONLY_DEMAND.matcher(q).find()) {
             return true;
         }
         boolean namedOfficialTarget = q.contains("openai")
@@ -678,6 +749,14 @@ public final class NoEvidenceChatFallback {
             String query,
             Collection<String> officialSourceHosts,
             Collection<String> missingExplicitDomains) {
+        return hasRequestedOfficialEvidence(query, officialSourceHosts, missingExplicitDomains, null);
+    }
+
+    private static boolean hasRequestedOfficialEvidence(
+            String query,
+            Collection<String> officialSourceHosts,
+            Collection<String> missingExplicitDomains,
+            String explicitSubject) {
         String q = query == null ? "" : query.toLowerCase(Locale.ROOT);
         boolean needsOpenAi = q.contains("openai");
         boolean needsSupabase = q.contains("supabase");
@@ -686,7 +765,37 @@ public final class NoEvidenceChatFallback {
         }
         boolean hasOpenAi = hasDomainOrSubdomain(officialSourceHosts, "openai.com");
         boolean hasSupabase = hasDomainOrSubdomain(officialSourceHosts, "supabase.com");
-        return (!needsOpenAi || hasOpenAi) && (!needsSupabase || hasSupabase);
+        if ((needsOpenAi && !hasOpenAi) || (needsSupabase && !hasSupabase)) {
+            return false;
+        }
+        if (OFFICIAL_SOURCES_ONLY_DEMAND.matcher(q).find()
+                && requestedOfficialSourceDomains(q).isEmpty()
+                && !needsOpenAi && !needsSupabase) {
+            if (officialSourceHosts == null || officialSourceHosts.isEmpty()) {
+                return false;
+            }
+            String subject = explicitSubject;
+            if ((subject == null || subject.isBlank()) && query != null) {
+                var m = CURRENT_RELEASE_QUESTION.matcher(query);
+                if (m.find()) {
+                    subject = m.group("after") != null ? m.group("after")
+                            : (m.group("before") != null ? m.group("before") : m.group("ko"));
+                }
+            }
+            String subjectSlug = subject == null ? ""
+                    : subject.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
+            return officialSourceHosts.stream().anyMatch(host -> {
+                if (host == null || host.isBlank() || NON_OFFICIAL_THIRD_PARTY_HOST.matcher(host).find()) {
+                    return false;
+                }
+                if (!subjectSlug.isBlank()) {
+                    String hostSlug = host.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
+                    return hostSlug.contains(subjectSlug);
+                }
+                return true;
+            });
+        }
+        return true;
     }
 
     private static boolean hasDomainOrSubdomain(Collection<String> domains, String expectedDomain) {

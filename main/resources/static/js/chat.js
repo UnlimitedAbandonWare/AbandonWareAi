@@ -240,6 +240,7 @@ let sendMessageInFlight = false;
 let sendFailureNotice = "";
 let followUpComposerOpen = false;
 let queuedFollowUp = null;
+let lastAcknowledgedTerminalRun = null;
 let activeSessionId = null;
 let activeRunToken = null;
 let activeRunGeneration = 0;
@@ -377,12 +378,13 @@ const CHAT_FAILURE_BODY_CODES = new Set([
   "chat_admission_unavailable", "chat_plan_budget_unavailable", "session_quota_exceeded",
   "idempotency_duplicate", "idempotency_payload_mismatch",
   "answer_persistence_failed",
+  "chat_body_invalid",
   "run_active"
 ]);
 const CHAT_FAILURE_BODY_CODE_KEYS = ["reasonCode", "code", "error", "errorCode", "reason", "content"];
 const CHAT_FAILURE_STREAM_CODES = new Set([...CHAT_FAILURE_BODY_CODES,
   "run_not_found_or_replaced", "run_registry_unavailable", "bad_request", "run_active_before_dispatch",
-  "chatgpt_oauth_response_incomplete"]);
+  "invalid_attach_cursor", "chatgpt_oauth_response_incomplete"]);
 const CHAT_FAILURE_PROTOCOL_CODES = new Set(["sse_event_too_large", "malformed_terminal_event", "unexpected_content_type", "stream_incomplete"]);
 let chatAccessState = "checking";
 let chatModelCatalogReady = !document.getElementById("modelBrowser");
@@ -482,8 +484,11 @@ function classifyChatFailure(input = {}) {
     return chatFailureMeta("run_unresolved", true, status, code, "check_run");
   }
   if (code === "idempotency_duplicate" || code === "idempotency_payload_mismatch"
-    || code === "run_active" || code === "run_not_found_or_replaced") {
+    || code === "run_active" || code === "run_not_found_or_replaced" || code === "invalid_attach_cursor") {
     return chatFailureMeta("run_unresolved", false, status, code, "check_run");
+  }
+  if (code === "chat_body_invalid") {
+    return chatFailureMeta("validation_failed", false, status, code, "check_service");
   }
   if (code === "run_registry_unavailable") {
     return chatFailureMeta("service_unavailable", false, status, code, "check_service");
@@ -753,6 +758,7 @@ function createSseEventParser({
   let pendingCr = false;
   let eventType = "message";
   let dataLines = [];
+  let lastEventId = "";
   let eventUtf8Bytes = 0;
   let currentLineKind = "candidate";
   let currentDataValueStarted = false;
@@ -762,7 +768,9 @@ function createSseEventParser({
   function dispatch(out) {
     let event = null;
     if (dataLines.length > 0) {
-      event = { type: eventType || "message", data: dataLines.join("\n") };
+      event = lastEventId !== ""
+        ? { type: eventType || "message", data: dataLines.join("\n"), id: lastEventId }
+        : { type: eventType || "message", data: dataLines.join("\n") };
       out.push(event);
     }
     eventType = "message";
@@ -782,6 +790,12 @@ function createSseEventParser({
     const value = colon < 0 ? "" : sseFieldValue(line, field);
     if (field === "event") {
       eventType = value;
+      return;
+    }
+    if (field === "id") {
+      if (!value.includes("\0")) {
+        lastEventId = value;
+      }
       return;
     }
     if (field !== "data") return;
@@ -878,22 +892,29 @@ function isTerminalSseEventType(type) {
 
 function decodeSseEvent(event) {
   const eventType = event?.type || "message";
+  const lastEventId = typeof event?.id === "string" && event.id.length > 0 ? event.id : null;
   const namedTerminal = isTerminalSseEventType(eventType);
   try {
     const payload = JSON.parse(event?.data || "");
     const effectiveType = payload?.type || eventType;
     const conflictingTerminal = eventType !== "message" && eventType !== effectiveType
       && (namedTerminal || isTerminalSseEventType(effectiveType));
-    if (!conflictingTerminal) return { effectiveType, payload, malformedTerminal: false };
+    if (!conflictingTerminal) return { effectiveType, payload, malformedTerminal: false, lastEventId };
   } catch {
     if (!namedTerminal) {
-      return { effectiveType: eventType, payload: { type: eventType, data: event?.data || "" }, malformedTerminal: false };
+      return {
+        effectiveType: eventType,
+        payload: { type: eventType, data: event?.data || "" },
+        malformedTerminal: false,
+        lastEventId
+      };
     }
   }
   return {
     effectiveType: "stream_failed",
     payload: { type: "stream_failed", code: "malformed_terminal_event" },
-    malformedTerminal: true
+    malformedTerminal: true,
+    lastEventId
   };
 }
 
@@ -943,7 +964,15 @@ function rememberActiveRunIdentity(sessionId, runToken, understandingRequested) 
   }
   if (changed) {
     activeRunGeneration += 1;
+    const priorSelectionGen = sessionSelectionGeneration;
     invalidatePendingSessionSelectionForTranscriptOwnership();
+    if (typeof queuedFollowUp !== "undefined" && queuedFollowUp
+        && !queuedFollowUp.queuedRunToken && queuedFollowUp.queuedSelectionGen === priorSelectionGen
+        && (!queuedFollowUp.queuedSessionId || queuedFollowUp.queuedSessionId === sid)) {
+      queuedFollowUp.queuedRunToken = token;
+      queuedFollowUp.queuedSessionId = sid;
+      queuedFollowUp.queuedSelectionGen = sessionSelectionGeneration;
+    }
   }
   try {
     window.sessionStorage?.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify({
@@ -1546,7 +1575,8 @@ function currentControlSettings(source = "") {
     model: dom.modelSelect?.value || "",
     modelSelectionMode: dom.modelSelectionMode?.value || "strict",
     executionMode: dom.executionMode?.value || "AUTO",
-    useRag: dom.useRag?.checked !== false
+    useRag: dom.useRag?.checked !== false,
+    useRagExplicit: dom.useRag?.dataset.ragExplicit === "true"
   };
   if (source) settings.source = source;
   const ownerScopeId = dom.modelSelect?.dataset.awxControlSettingsOwnerScopeId;
@@ -1585,6 +1615,10 @@ function storedControlSettings() {
 function restoreStoredControlSettings(settings) {
   if (!settings) return false;
   localControlOverrideActive = settings.source === "user";
+  if (dom.useRag) {
+    if (settings.useRagExplicit === true) dom.useRag.dataset.ragExplicit = "true";
+    else delete dom.useRag.dataset.ragExplicit;
+  }
   const model = restoredSessionModel(settings);
   if (model && dom.modelSelect
       && !Array.from(dom.modelSelect.options || []).some((option) => option.value === model)) {
@@ -1614,7 +1648,11 @@ function resetControlSettingsToDefaults() {
   if (defaultSelectionMode) dom.modelSelectionMode.value = defaultSelectionMode.value;
   const defaultExecutionMode = defaultSelectOption(dom.executionMode);
   if (defaultExecutionMode) dom.executionMode.value = defaultExecutionMode.value;
-  if (dom.useRag) dom.useRag.checked = dom.useRag.defaultChecked !== false;
+  if (dom.useRag) {
+    dom.useRag.checked = dom.useRag.defaultChecked !== false;
+    delete dom.useRag.dataset.ragExplicit;
+    delete dom.useRag.dataset.ragInheritsSessionDefault;
+  }
   if (dom.understanding) dom.understanding.checked = false;
   if (dom.googleSearchRescue) {
     dom.googleSearchRescue.checked = dom.googleSearchRescue.defaultChecked === true;
@@ -1688,6 +1726,10 @@ function startNewChatSession() {
   restoredSessionHydrationGeneration += 1;
   forgetCurrentSessionId();
   if (dom.understanding) dom.understanding.checked = false;
+  if (dom.useRag) {
+    delete dom.useRag.dataset.ragExplicit;
+    delete dom.useRag.dataset.ragInheritsSessionDefault;
+  }
   if (dom.googleSearchRescue) {
     dom.googleSearchRescue.checked = dom.googleSearchRescue.defaultChecked === true;
     delete dom.googleSearchRescue.dataset.rescueExplicit;
@@ -1885,8 +1927,15 @@ function applyRestoredSessionSettings(detail = {}, options = {}) {
     dom.executionMode.value = restoredExecutionMode;
   }
   const restoredUseRag = restoredSessionBoolean(restoredSessionSetting(settings, "useRag", "use_rag"));
-  if (restoredUseRag !== null && dom.useRag) {
-    dom.useRag.checked = restoredUseRag;
+  if (dom.useRag) {
+    if (options.source !== "stored-controls") {
+      delete dom.useRag.dataset.ragExplicit;
+      if (restoredUseRag === null) dom.useRag.dataset.ragInheritsSessionDefault = "true";
+      else delete dom.useRag.dataset.ragInheritsSessionDefault;
+      dom.useRag.checked = restoredUseRag ?? (dom.useRag.defaultChecked !== false);
+    } else if (restoredUseRag !== null) {
+      dom.useRag.checked = restoredUseRag;
+    }
   }
 
   // 복원 자체는 렌더링만 한다 — persist는 명시 opt-in이며 현재 호출자는 모두 false다.
@@ -2177,7 +2226,7 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
       const response = await apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${sid}`), {
         headers: withChatCorrelationHeaders({}, expectedRun)
       });
-      if (!sameActiveRunIdentity(expectedRun)) return false;
+      if (!sameActiveRunIdentity(expectedRun) || response?.ok === false) return false;
       const runState = await response.json();
       if (!sameActiveRunIdentity(expectedRun)) return false;
       if (runState?.persisted === true) {
@@ -2219,6 +2268,16 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
         transcriptTail.dataset.state = "pending";
       }
       resumeAssistant.id = loaderId;
+      if ((Array.isArray(runState.executionEvents) && runState.executionEvents.length > 0)
+          || Number(runState.omittedExecutionEventCount) > 0) {
+        try {
+          window.AwxChatProgressView?.restoreExecutionEvents?.(resumeAssistant, runState.executionEvents || [], {
+            omittedExecutionEventCount: runState.omittedExecutionEventCount,
+            terminalCategory: runState.terminalCategory,
+            terminalCause: runState.terminalCause
+          });
+        } catch { /* Optional execution preload cannot block reload attach. */ }
+      }
       activeStreamAssistant = resumeAssistant;
       invalidatePendingSessionSelectionForTranscriptOwnership();
       syncSessionSelectionCapability();
@@ -2303,7 +2362,7 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
   const stateRequest = apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${expectedRun.sessionId}`), {
     headers: withChatCorrelationHeaders({}, expectedRun),
     signal: stateAbort.signal
-  }).then(response => sameActiveRunIdentity(expectedRun) ? response.json() : null);
+  }).then(response => sameActiveRunIdentity(expectedRun) && response?.ok !== false ? response.json() : null);
   let timeoutId;
   let runState;
   try {
@@ -2334,10 +2393,23 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
       if (exactAssistantId !== null) {
         recoveredAssistant.dataset.turnId = String(exactAssistantId);
         recoveredAssistant.dataset.sessionId = String(expectedRun.sessionId);
-        if (Array.isArray(runState.planStages)) {
+        if (Array.isArray(runState.planStages) || Array.isArray(runState.executionEvents)) {
           try {
-            window.AwxChatTraceUi?.upsertSummary?.(recoveredAssistant, { planStages: runState.planStages }, { restored: true });
+            window.AwxChatTraceUi?.upsertSummary?.(recoveredAssistant, {
+              planStages: Array.isArray(runState.planStages) ? runState.planStages : undefined,
+              executionEvents: Array.isArray(runState.executionEvents) ? runState.executionEvents : undefined
+            }, { restored: true });
           } catch { /* Optional observations must not delay the existing recovery ACK. */ }
+        }
+        if ((Array.isArray(runState.executionEvents) && runState.executionEvents.length > 0)
+            || Number(runState.omittedExecutionEventCount) > 0) {
+          try {
+            window.AwxChatProgressView?.restoreExecutionEvents?.(recoveredAssistant, runState.executionEvents || [], {
+              omittedExecutionEventCount: runState.omittedExecutionEventCount,
+              terminalCategory: runState.terminalCategory,
+              terminalCause: runState.terminalCause
+            });
+          } catch { /* Optional execution ledger restore cannot block recovery. */ }
         }
         void restorePersistedRunAnswer(expectedRun, restoredAnswer, exactAssistantId, recoveredAssistant)
           .catch(() => {}); // The exact receipt is optional for ACK and can also be restored from history.
@@ -2364,6 +2436,16 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
     if (typeof replayAssistant.replaceChildren === "function") replayAssistant.replaceChildren();
     else replayAssistant.textContent = "";
     if (replayAssistant.dataset) replayAssistant.dataset.ariaText = "";
+  }
+  if (replayAssistant && ((Array.isArray(runState?.executionEvents) && runState.executionEvents.length > 0)
+      || Number(runState?.omittedExecutionEventCount) > 0)) {
+    try {
+      window.AwxChatProgressView?.restoreExecutionEvents?.(replayAssistant, runState.executionEvents || [], {
+        omittedExecutionEventCount: runState.omittedExecutionEventCount,
+        terminalCategory: runState.terminalCategory,
+        terminalCause: runState.terminalCause
+      });
+    } catch { /* Optional execution preload cannot block attach replay. */ }
   }
   setCoreStatus("streaming", "recovering exact run");
   try {
@@ -7598,6 +7680,11 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     });
     return;
   }
+  if (payload?.executionEvent && type !== "execution_event") {
+    try {
+      window.AwxChatProgressView?.observeExecutionEvent?.(assistant, payload.executionEvent, { effectiveType: type });
+    } catch { /* Optional execution UI cannot interrupt streaming. */ }
+  }
   if (type === "token" || type === "message") {
     const bubble = assistant;
     const visibleText = filterAssistantReasoningChunk(payload.data || "", bubble);
@@ -7997,6 +8084,15 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     handleDebugFxSignal(payload);
     reconcileChatHarmonyRailFromDebugFx(payload, assistant);
     renderDebugFxTrace(payload, assistant);
+  } else if (type === "execution_event") {
+    const execSignal = payload?.executionEvent || payload;
+    try {
+      window.AwxChatProgressView?.observeExecutionEvent?.(assistant, execSignal, { effectiveType: type });
+    } catch { /* Optional execution UI cannot interrupt streaming. */ }
+    updateOrchestrationSignalBar({
+      streamStatus: "execution_event",
+      streamContext: execSignal?.eventType || "execution_event"
+    });
   } else if (type === "trace_html") {
     renderTraceHtml(payload, assistant);
   } else if (type === "error") {
@@ -8057,7 +8153,15 @@ async function acknowledgeExactRun(sessionId, runToken, phase = "ready") {
         signal: acknowledgementAbort.signal
       });
       const result = await response.json();
-      return result?.acknowledged === true;
+      const ackOk = result?.acknowledged === true;
+      if (ackOk && (phase === "final" || phase === "recovery")
+          && typeof lastAcknowledgedTerminalRun !== "undefined") {
+        lastAcknowledgedTerminalRun = {
+          sessionId: normalizeSessionIdValue(sessionId),
+          runToken: token
+        };
+      }
+      return ackOk;
     } catch {
       return false;
     }
@@ -8104,7 +8208,7 @@ async function exactRunStateForCancel(expectedRun, timeoutMs = SERVER_CANCEL_TIM
       const response = await apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${expectedRun.sessionId}`), {
         headers: withChatCorrelationHeaders({}, expectedRun)
       });
-      if (!sameActiveRunIdentity(expectedRun)) return null;
+      if (!sameActiveRunIdentity(expectedRun) || response?.ok === false) return null;
       const runState = await response.json();
       return sameActiveRunIdentity(expectedRun) ? runState : null;
     } catch {
@@ -8219,6 +8323,7 @@ async function reconcilePendingStopRequest(pending) {
       const response = await apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${receipt.sessionId}`), {
         headers: withChatCorrelationHeaders({ "Idempotency-Key": receipt.key }, { sessionId: receipt.sessionId })
       });
+      if (response?.ok === false) return null;
       return response.json();
     })();
     const runState = await Promise.race([stateTask, new Promise(resolve => {
@@ -8631,7 +8736,13 @@ async function sendMessage() {
     }
     if (sendMessageInFlight) {
       if (followUpComposerOpen && !queuedFollowUp && !isImagineCommand(text)) {
-        queuedFollowUp = { text, payload: snapshotChatSubmission(text) };
+        queuedFollowUp = {
+          text,
+          payload: snapshotChatSubmission(text),
+          queuedSessionId: normalizeSessionIdValue(state.currentSessionId),
+          queuedRunToken: normalizeRunToken(activeRunToken),
+          queuedSelectionGen: sessionSelectionGeneration
+        };
         dom.messageInput.value = "";
         dom.messageInput.disabled = true;
         try {
@@ -8648,12 +8759,20 @@ async function sendMessage() {
       const followUp = queuedFollowUp;
       queuedFollowUp = null;
       const currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
-      if (!completedSession || completedSession !== currentSessionId || !chatModelCatalogReady || chatSettingsBlockSend()) {
+      const sameQueuedOrigin = !followUp.queuedSessionId || followUp.queuedSessionId === completedSession;
+      const sameSelectionGen = followUp.queuedSelectionGen === undefined
+        || followUp.queuedSelectionGen === sessionSelectionGeneration;
+      const sameAckedRun = !followUp.queuedRunToken
+        || (lastAcknowledgedTerminalRun?.runToken === followUp.queuedRunToken
+            && lastAcknowledgedTerminalRun?.sessionId === completedSession);
+      if (!completedSession || completedSession !== currentSessionId || !sameQueuedOrigin
+          || !sameSelectionGen || !sameAckedRun || !chatModelCatalogReady || chatSettingsBlockSend()) {
         if (!dom.messageInput.value.trim()) dom.messageInput.value = followUp.text;
         syncSendButtonState();
         setStatusRailValue(dom.traceStatus, "후속 질문을 입력창에 보관했습니다");
         return;
       }
+      lastAcknowledgedTerminalRun = null;
       completedSession = await sendMessageUnlocked(followUp.text, followUp.payload);
     }
   } catch {
@@ -8678,11 +8797,14 @@ function modelSelectionPayload() {
 }
 
 function snapshotChatSubmission(text) {
+  const ragEnabled = dom.useRag?.checked !== false;
+  // A checked default enables adaptive routing. Only an explicit ON requires a RAG receipt.
+  const useRag = !ragEnabled || dom.useRag?.dataset.ragExplicit === "true" ? ragEnabled : undefined;
   return {
     message: text,
     question: text,
     ...modelSelectionPayload(),
-    useRag: dom.useRag?.checked ?? true,
+    useRag,
     understandingEnabled: dom.understanding?.checked === true,
     executionMode: dom.executionMode?.value || "AUTO"
   };
@@ -8752,7 +8874,7 @@ async function sendMessageUnlocked(text, payload) {
     try { window.AwxChatProgressView?.announce?.(""); } catch {}
     if (payload.understandingEnabled === true) requestedAnswerUnderstanding.add(assistant);
     assistant.id = loaderId;
-    assistant.dataset.ragRequested = String(payload.useRag);
+    if (typeof payload.useRag === "boolean") assistant.dataset.ragRequested = String(payload.useRag);
     if (typeof payload.model === "string") assistant.dataset.requestedModel = payload.model;
     assistant.dataset.executionModeRequested = payload.executionMode;
     try { suppressAnswerOnlyDiagnostics(assistant, draftText); } catch {}
@@ -8781,7 +8903,8 @@ async function sendMessageUnlocked(text, payload) {
     }); } catch {}
     try {
       setStatusRailValue(dom.searchStatus, "자동 판단");
-      setStatusRailValue(dom.ragStatus, `요청 ${payload.useRag ? "ON" : "OFF"}`);
+      const requestedRag = payload.useRag === undefined ? "기본값" : payload.useRag ? "ON" : "OFF";
+      setStatusRailValue(dom.ragStatus, `요청 ${requestedRag}`);
     } catch {}
     const imageCommand = isImagineCommand(text);
     followUpComposerOpen = !imageCommand && attachmentIds.length === 0;
@@ -8863,7 +8986,14 @@ async function sendMessageUnlocked(text, payload) {
             const recovered = await recoverExactRunAfterTransportLoss(expectedRun, loaderId);
             if (recovered) {
               clearDraft = true;
-              return;
+              const recoveryAcked = typeof lastAcknowledgedTerminalRun !== "undefined"
+                && lastAcknowledgedTerminalRun?.sessionId === expectedRun.sessionId
+                && lastAcknowledgedTerminalRun?.runToken === expectedRun.runToken;
+              if (recoveryAcked) {
+                clearMatchingUnconfirmedSubmissionFence(text, initialRequestSessionId, expectedRun.sessionId);
+                return expectedRun.sessionId;
+              }
+              return null;
             }
           } catch (recoveryError) {
             if (error?.name !== "TypeError") {
@@ -9217,6 +9347,11 @@ async function streamChat(payload, loaderId, options = {}) {
   try {
     const streamUrl = chatTraceRequestUrl(payload?.attach === true
       ? "/api/chat/stream?attach=true" : "/api/chat/stream");
+    const attachCursorHeader = payload?.attach === true
+      && Number.isSafeInteger(payload?.afterSeq)
+      && payload.afterSeq > 0
+      ? { "Last-Event-ID": String(payload.afterSeq) }
+      : {};
     const responsePromise = fetch(streamUrl, {
       method: "POST",
       headers: withChatCorrelationHeaders({
@@ -9225,6 +9360,7 @@ async function streamChat(payload, loaderId, options = {}) {
         "X-Chat-Run-Ack-Required": "1",
         "X-Awx-Chat-Surface": "chat",
         "X-Awx-Rag-Inspector": "true",
+        ...attachCursorHeader,
         ...admissionHeaders,
         ...streamServerBudgetHeaders(payload)
       }, { sessionId: payload.sessionId, runToken: payload.runToken }),
@@ -9343,6 +9479,13 @@ async function streamChat(payload, loaderId, options = {}) {
         terminalEventSeen = terminalEventSeen || effectiveType === "final" || cancelledStatus;
         if (streamAbortRequested()) throw streamAbortOrTransportDropError();
         if (isActiveStreamRenderTarget(assistant, currentStreamController)) {
+          if (decoded.lastEventId && /^[1-9]\d{0,17}$/.test(decoded.lastEventId) && assistant?.dataset) {
+            const incomingSeq = Number(decoded.lastEventId);
+            const prevSeq = Number(assistant.dataset.lastEventSeq || 0);
+            if (Number.isSafeInteger(incomingSeq) && incomingSeq >= prevSeq) {
+              assistant.dataset.lastEventSeq = decoded.lastEventId;
+            }
+          }
           updateRagProgress(cancelledStatus ? "cancelled" : effectiveType, eventPayload, statusSignal);
           renderChatEvent(eventPayload, assistant, effectiveType, exactFinalRun);
           if (effectiveType === "session" && assistant?.dataset) {
@@ -9879,7 +10022,10 @@ dom.sendBtn?.addEventListener("click", () => {
 dom.modelSelect?.addEventListener("change", handleControlChange);
 dom.modelSelectionMode?.addEventListener("change", handleControlChange);
 dom.executionMode?.addEventListener("change", handleControlChange);
-dom.useRag?.addEventListener("change", handleControlChange);
+dom.useRag?.addEventListener("change", () => {
+  if (dom.useRag.dataset.awxSettingsApplying !== "true") dom.useRag.dataset.ragExplicit = "true";
+  handleControlChange();
+});
 dom.googleSearchRescue?.addEventListener("change", () => {
   if (dom.googleSearchRescue.dataset.awxSettingsApplying === "true") return;
   dom.googleSearchRescue.dataset.rescueExplicit = "true";
@@ -9887,6 +10033,13 @@ dom.googleSearchRescue?.addEventListener("change", () => {
 });
 document.addEventListener("awx:control-settings-owner-verified", (event) => {
   restoreStoredControlSettings(event.detail);
+});
+document.addEventListener("awx:rag-owner-default-updated", () => {
+  const rag = dom.useRag;
+  if (rag?.dataset.ragInheritsSessionDefault !== "true" || rag.dataset.ragExplicit === "true"
+      || localControlOverrideActive || rag.checked === rag.defaultChecked) return;
+  rag.checked = rag.defaultChecked;
+  syncControlStatus({ persist: false });
 });
 document.addEventListener("awx:rescue-owner-verified", (event) => {
   if (!event.detail?.ignoreControlDraft) persistControlSettings(storedControlSettings()?.source);

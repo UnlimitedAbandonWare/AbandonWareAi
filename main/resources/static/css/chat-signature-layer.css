@@ -31,7 +31,7 @@
 
 @media (max-width: 520px) {
     .chat-app.chat-workspace .top-utility-bar {
-        grid-template-columns: 44px max-content minmax(44px, 1fr) 44px;
+        grid-template-columns: 44px max-content minmax(44px, 1fr) auto;
         gap: 0 6px;
         padding: 4px 8px;
     }

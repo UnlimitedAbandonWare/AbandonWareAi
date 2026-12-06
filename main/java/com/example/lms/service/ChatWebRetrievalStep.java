@@ -75,7 +75,15 @@ final class ChatWebRetrievalStep {
             List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
                     webSearchRetriever, optionalFallback);
             var results = applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
-            if (source == null) return results;
+            if (source == null) {
+                if (request.approvedEvidence() != null || request.hints() == null || !request.hints().isAllowWeb()
+                        || request.lowBudget() || request.hints().isStrikeMode() || request.hints().isBypassMode()
+                        || QueryRiskClassifier.classify(original, null) == RiskBand.HIGH
+                        || !(webSearchRetriever instanceof WebSearchRetriever standard)) return results;
+                List<Content> hydrated = standard.hydratePublisherPassage(
+                        original, results, documentBudget(request), request.metadata());
+                return hydrated == null || hydrated.isEmpty() ? results : hydrated;
+            }
             // Index snippets can diagnose availability, but cannot establish what the requested page contains.
             return results.stream().filter(result -> "official_document".equals(
                     result.textSegment().metadata().getString("provider"))
@@ -416,8 +424,19 @@ final class ChatWebRetrievalStep {
             }
             if (WebSearchRetriever.hasTerminalProviderReceipt()) return List.of();
         }
-        TraceStore.inc("rag.dynamic.searchCalls");
-        return standard.retrieve(query);
+        if (standard == null) return List.of();
+        try {
+            TraceStore.inc("rag.dynamic.searchCalls");
+            List<Content> retrieved = standard.retrieve(query);
+            return retrieved == null ? List.of() : retrieved;
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException failure) {
+            // Keep default web search fail-soft so LLM general-knowledge answers are never aborted.
+            ChatWorkflowTraceSuppressions.traceSuppressed("retrieval.standardWeb", failure);
+            TraceStore.put("retrieval.web.failedSoftly", true);
+            return List.of();
+        }
     }
 
     private static List<Content> applyFallback(Request request, List<Content> fused,
@@ -441,10 +460,11 @@ final class ChatWebRetrievalStep {
             ChatWorkflowTraceSuppressions.traceSuppressed("webHardDown.fallbackCheck", ignore); webHardDownNow = (hints != null && hints.isWebRateLimited());
         }
 
+        boolean terminalProviderReceipt = WebSearchRetriever.hasTerminalProviderReceipt();
         if (approvedToolWebEvidence == null
                 && !request.useWebOnly()
                 && !preLlmRetrievalBudgetLow && (fused == null || fused.isEmpty()) && hints != null && hints.isAllowWeb()
-                && !webHardDownNow && optionalFallback.getAsBoolean()) {
+                && !webHardDownNow && !terminalProviderReceipt && optionalFallback.getAsBoolean()) {
             try {
                 TraceStore.put("fallback.webOnly", true);
                 var qObj = QueryUtils.buildQuery(finalQuery, sessionIdLong, null, metaHints);
@@ -453,11 +473,15 @@ final class ChatWebRetrievalStep {
                     try {
                         TraceStore.inc("rag.dynamic.searchCalls");
                         webOnly = analyzeWebSearchRetriever.retrieve(qObj);
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
                     } catch (Exception e) {
                         TraceStore.put("fallback.webOnly.analyzeError", SafeRedactor.traceLabelOrFallback(e.getMessage(), ""));
                     }
                 }
-                if (webOnly == null || webOnly.isEmpty()) {
+                if ((webOnly == null || webOnly.isEmpty())
+                        && !WebSearchRetriever.hasTerminalProviderReceipt()
+                        && webSearchRetriever != null) {
                     TraceStore.inc("rag.dynamic.searchCalls");
                     webOnly = webSearchRetriever.retrieve(qObj);
                 }
@@ -465,13 +489,16 @@ final class ChatWebRetrievalStep {
                     fused = webOnly;
                     TraceStore.put("fallback.webOnly.count", webOnly.size());
                 }
+            } catch (java.util.concurrent.CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception e) {
                 TraceStore.put("fallback.webOnly.error", SafeRedactor.traceLabelOrFallback(e.getMessage(), ""));
             }
-        } else if ((fused == null || fused.isEmpty()) && webHardDownNow) {
+        } else if ((fused == null || fused.isEmpty()) && (webHardDownNow || terminalProviderReceipt)) {
             try {
                 TraceStore.put("fallback.webOnly.skipped", true);
-                TraceStore.put("fallback.webOnly.skipped.reason", "webHardDown");
+                TraceStore.put("fallback.webOnly.skipped.reason",
+                        terminalProviderReceipt ? "terminalProviderReceipt" : "webHardDown");
             } catch (Exception ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("fallback.webOnlySkippedTrace", ignore); }
         }
         return fused;

@@ -44,10 +44,27 @@ class TestSynonymExpansion(unittest.TestCase):
     def test_restart_g2_devin_groups(self):
         self.assertIn("18180", dict(boost.expand_terms("재시작")))
         self.assertIn("576x288", dict(boost.expand_terms("g2")))
-        self.assertIn("swe-2-max", dict(boost.expand_terms("devin")))
+        terms = dict(boost.expand_terms("devin"))
+        self.assertIn("swe-2-1-max", terms)
+        self.assertNotIn("swe-2-max", terms)
 
 
 class TestRecall(unittest.TestCase):
+    def test_explicit_history_is_available_without_injecting_it_into_prompts(self):
+        with tempfile.TemporaryDirectory() as root:
+            handoff = Path(root) / boost.HANDOFF
+            handoff.mkdir(parents=True)
+            (handoff / "DOT_MEMORY_LOG.md").write_text(
+                "- 2026-12-04 Devin dispatch recommends SWE-2 Max\n"
+                "- 2026-12-05 Devin dispatch uses SWE-2.1 Max\n",
+                encoding="utf-8",
+            )
+            recalled = boost.recall("devin dispatch", root=root)
+            injected = boost.think("devin dispatch", root=root)["memory_injection"]
+            self.assertTrue(any("SWE-2 Max" in row["line"] for row in recalled))
+            self.assertFalse(any("SWE-2 Max" in row["line"] for row in injected))
+            self.assertTrue(any("SWE-2.1 Max" in row["line"] for row in injected))
+
     def test_recall_returns_ranked_hits(self):
         hits = boost.recall("memory", limit=5, root=str(ROOT))
         self.assertTrue(hits, "memory 질의는 PACK/LOG를 반드시 맞춰야 한다")

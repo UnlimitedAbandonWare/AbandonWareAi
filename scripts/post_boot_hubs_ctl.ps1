@@ -505,6 +505,141 @@ function Get-HubTaskAssessment([object]$Hub, [object]$Snapshot, [object]$Contrac
     }
 }
 
+function Get-HubHostBootUtc([object]$Health) {
+    $simulateDenied = ($null -ne $Health -and [bool](Get-ObjectProperty $Health 'simulateCimBootDenied'))
+    if (-not $simulateDenied) {
+        try {
+            return (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
+        } catch { }
+    }
+    $python = Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $lines = @(& $python.Source -I -B -c "import datetime, psutil; print(datetime.datetime.fromtimestamp(psutil.boot_time(), datetime.timezone.utc).isoformat())" 2>$null)
+    $iso = ([string]($lines -join "`n")).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($iso)) {
+        throw 'host-boot-time-probe-failed'
+    }
+    return [DateTimeOffset]::Parse($iso, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+}
+
+function Test-HubProcessVisibilityLimited([string]$ProcessName, [object]$Health) {
+    if ($null -ne $Health -and [bool](Get-ObjectProperty $Health 'simulateProcessAccessDenied')) {
+        return $true
+    }
+    if ($null -ne $Health -and $null -ne $Health.PSObject.Properties['simulatedProcesses']) {
+        $processes = @(Get-ObjectArray (Get-ObjectProperty $Health 'simulatedProcesses'))
+        foreach ($process in $processes) {
+            if ([string]::IsNullOrWhiteSpace([string](Get-ObjectProperty $process 'CommandLine'))) {
+                return $true
+            }
+        }
+        return $false
+    }
+    try {
+        if ([string]::IsNullOrWhiteSpace($ProcessName)) {
+            $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        } else {
+            $escapedName = $ProcessName.Replace("'", "''")
+            $processes = @(Get-CimInstance Win32_Process -Filter "Name='$escapedName'" -ErrorAction Stop)
+        }
+        foreach ($process in $processes) {
+            if ([string]::IsNullOrWhiteSpace([string]$process.CommandLine)) {
+                return $true
+            }
+        }
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+function Test-WaveRunnerHeartbeat([object]$Hub, [object]$Health, [bool]$VisibilityLimited) {
+    $name = [string](Get-ObjectProperty $Hub 'name')
+    $configuredState = [string](Get-ObjectProperty $Health 'heartbeatStatePath')
+    if ($name -ne 'MemHubWaveRunner' -and [string]::IsNullOrWhiteSpace($configuredState)) {
+        return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = '' }
+    }
+    if (-not $VisibilityLimited) {
+        return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = '' }
+    }
+    $launcher = Get-ObjectProperty $Hub 'launcher'
+    $workingDirectory = Resolve-OwnerPath ([string](Get-ObjectProperty $launcher 'workingDirectory')) $root
+    $baseDir = if (-not [string]::IsNullOrWhiteSpace($workingDirectory)) { $workingDirectory } else { $root }
+    $stateRel = if ([string]::IsNullOrWhiteSpace($configuredState)) { 'data\wave-runner.state.json' } else { $configuredState }
+    $statePath = if ([IO.Path]::IsPathRooted($stateRel)) { Get-NormalizedPath $stateRel } else { Get-NormalizedPath (Join-Path $baseDir $stateRel) }
+    $configuredLog = [string](Get-ObjectProperty $Health 'heartbeatLogPath')
+    $logRel = if ([string]::IsNullOrWhiteSpace($configuredLog)) { 'logs\wave-runner.log' } else { $configuredLog }
+    $logPath = if ([IO.Path]::IsPathRooted($logRel)) { Get-NormalizedPath $logRel } else { Get-NormalizedPath (Join-Path $baseDir $logRel) }
+    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) {
+        return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = "wave-runner state missing: $statePath" }
+    }
+    if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) {
+        return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = "wave-runner log missing: $logPath" }
+    }
+    try {
+        $stateItem = Get-Item -LiteralPath $statePath -ErrorAction Stop
+        $rawState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($rawState) -or -not $rawState.TrimStart().StartsWith('{')) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner state missing root object' }
+        }
+        $stateObj = $rawState | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $stateObj -or ($stateObj -is [System.Array]) -or -not ($stateObj -is [pscustomobject])) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner state missing root object' }
+        }
+        $itemsProp = $stateObj.PSObject.Properties['items']
+        if ($null -eq $itemsProp -or $null -eq $itemsProp.Value -or ($itemsProp.Value -is [System.Array]) -or -not ($itemsProp.Value -is [pscustomobject])) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner state missing items object' }
+        }
+        $finalVal = ([string](Get-ObjectProperty $stateObj 'final')).Trim().ToUpperInvariant()
+        if ($finalVal -in @('DONE', 'BLOCKED')) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = "wave-runner state marked final=$finalVal" }
+        }
+        $bootUtc = Get-HubHostBootUtc $Health
+        if ($stateItem.LastWriteTimeUtc -lt $bootUtc) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner state predates boot' }
+        }
+        $maxAgeVal = Get-ObjectProperty $Health 'heartbeatMaxAgeSeconds'
+        $maxAge = if ($null -ne $maxAgeVal -and [int]$maxAgeVal -gt 0) { [int]$maxAgeVal } else { 300 }
+        $ageSec = [int][Math]::Round(([datetime]::UtcNow - $stateItem.LastWriteTimeUtc).TotalSeconds)
+        if ($ageSec -gt $maxAge -or $ageSec -lt -60) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = "wave-runner state stale age=${ageSec}s" }
+        }
+        $tailLines = @(Get-Content -LiteralPath $logPath -Tail 25 -Encoding UTF8 -ErrorAction Stop)
+        $latestLogUtc = $null
+        $finished = $false
+        foreach ($line in $tailLines) {
+            if ($line -match '^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$') {
+                $tsText = $Matches[1]
+                $msgText = $Matches[2]
+                try {
+                    $lineUtc = [datetime]::ParseExact($tsText, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal).ToUniversalTime()
+                    if ($null -eq $latestLogUtc -or $lineUtc -gt $latestLogUtc) {
+                        $latestLogUtc = $lineUtc
+                    }
+                    if ($lineUtc -ge $stateItem.LastWriteTimeUtc.AddSeconds(-5) -and $msgText -match '^\s*finished:') {
+                        $finished = $true
+                    }
+                } catch { }
+            }
+        }
+        if ($null -eq $latestLogUtc) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner log has no readable timestamped heartbeat entries' }
+        }
+        if ($latestLogUtc -lt $bootUtc) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner log entries predate boot' }
+        }
+        if ($finished) {
+            return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner log recorded finished after state write' }
+        }
+        return [pscustomobject]@{
+            healthy = $true
+            heartbeatCorroborated = $true
+            detail = "heartbeat corroborated, pid unverified (S4U/access-limited); stateAge=${ageSec}s"
+        }
+    } catch {
+        return [pscustomobject]@{ healthy = $false; heartbeatCorroborated = $false; detail = 'wave-runner heartbeat probe failed' }
+    }
+}
+
 function Test-HubHealth([object]$Hub, [bool]$AllowStaticHealth) {
     $name = [string](Get-ObjectProperty $Hub 'name')
     $health = Get-ObjectProperty $Hub 'health'
@@ -540,7 +675,16 @@ function Test-HubHealth([object]$Hub, [bool]$AllowStaticHealth) {
         $needle = [string](Get-ObjectProperty $health 'commandLineContains')
         $processName = [string](Get-ObjectProperty $health 'processName')
         $matches = @(Find-ProcessesByCommandLine -Needles @($needle) -ProcessName $processName)
-        return [pscustomobject]@{ name = $name; kind = $kind; healthy = ($matches.Count -gt 0); statusCode = 0; authHold = $false; detail = "process matches=$($matches.Count) $needle"; processes = @($matches | ForEach-Object { $_.ProcessId }) }
+        if ($matches.Count -gt 0) {
+            return [pscustomobject]@{ name = $name; kind = $kind; healthy = $true; statusCode = 0; authHold = $false; heartbeatCorroborated = $false; visibilityLimited = $false; detail = "process matches=$($matches.Count) $needle"; processes = @($matches | ForEach-Object { $_.ProcessId }) }
+        }
+        $visibilityLimited = Test-HubProcessVisibilityLimited $processName $health
+        $hb = Test-WaveRunnerHeartbeat $Hub $health $visibilityLimited
+        if ($hb.healthy) {
+            return [pscustomobject]@{ name = $name; kind = $kind; healthy = $true; statusCode = 0; authHold = $false; heartbeatCorroborated = $true; visibilityLimited = $true; detail = $hb.detail; processes = @() }
+        }
+        $detail = if (-not [string]::IsNullOrWhiteSpace($hb.detail)) { "process matches=0 $needle; $($hb.detail)" } else { "process matches=0 $needle" }
+        return [pscustomobject]@{ name = $name; kind = $kind; healthy = $false; statusCode = 0; authHold = $false; heartbeatCorroborated = $false; visibilityLimited = $visibilityLimited; detail = $detail; processes = @() }
     }
     if ($kind -eq 'static') {
         if (-not $AllowStaticHealth) { throw "static-health-not-allowed: $name" }
@@ -1063,6 +1207,9 @@ function Get-HubLaunchPresence([object]$Hub, [object]$Health) {
     $healthConfig = Get-ObjectProperty $Hub 'health'
     if ($Health.kind -eq 'static') {
         return @{ healthy = [bool]$Health.healthy; running = $false; blocked = $false; detail = '' }
+    }
+    if ($Health.kind -eq 'process' -and [bool](Get-ObjectProperty $Health 'heartbeatCorroborated')) {
+        return @{ healthy = $true; running = $true; blocked = $false; detail = [string]$Health.detail }
     }
     try {
         $owners = @()

@@ -32,8 +32,8 @@ class RuleBreakerClient {
 
     RuleBreakerClient(ObjectMapper mapper,
                       @Value("${awx.rule-breaker.console.engine-port:18290}") int enginePort,
-                      @Value("${awx.rule-breaker.console.ollama-port:11434}") int ollamaPort,
-                      @Value("${awx.rule-breaker.console.models:hermes4:14b-q5,hermes3:8b,qwen3.5:9b}") String models) {
+                      @Value("${awx.rule-breaker.console.ollama-port:11438}") int ollamaPort,
+                      @Value("${awx.rule-breaker.console.models:hermes4:14b-q5,hermes3:8b,qwen3.6-27b-coding:q4_k_m,qwen3.5:9b}") String models) {
         this.mapper = mapper;
         this.enginePort = port(enginePort);
         this.ollamaPort = port(ollamaPort);

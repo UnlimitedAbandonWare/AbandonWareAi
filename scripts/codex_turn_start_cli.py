@@ -61,6 +61,7 @@ HOOK_CONTEXT_MAX_BYTES = 1100
 HOOK_STDOUT_MAX_BYTES = 1197  # Reserve the Windows stdout line ending.
 CODEMODE_MAX_BYTES = 900
 GIT_EXPERIENCE_MAX_BYTES = 900
+JSON_MAX_BYTES = 8192
 ENV_PROBE_TIMEOUT_SEC = 0.2
 FIXED_CORE_LINES = (
     r"AWX fixed-core v1|root=C:\AbandonWare\demo-1\demo-1\src|surface=/chat:18180",
@@ -181,11 +182,14 @@ def check_preflight(root, codex_home, ask, for_agent, check_live, timeout,
            if isinstance(row, dict)
            and row.get("status") not in (None, "ok", "skip")]
     tp = checks.get("toolPick") or {}
-    return {"status": "warn" if bad else "ok",
-            "verdict": rep.get("verdict"), "warnChecks": bad,
-            "toolPick": {k: tp.get(k) for k in (
-                "status", "intent", "skill", "routeSource", "primaryCommand",
-                "routeMode", "executionStatus")}}
+    row = {"status": "warn" if bad else "ok",
+           "verdict": rep.get("verdict"), "warnChecks": bad,
+           "toolPick": {k: tp.get(k) for k in (
+               "status", "intent", "skill", "routeSource", "primaryCommand",
+               "routeMode", "executionStatus")}}
+    if check_live and isinstance(checks.get("live18180"), dict):
+        row["live18180"] = checks["live18180"]
+    return row
 
 
 def _target_decision(mod, root, targets, row):
@@ -321,7 +325,7 @@ def env_line(env):
         _clip(down_text, 56), recovery_text, env.get("elapsedMs", "-"))
 
 
-DEVIN_MODEL_NAMES = ("swe-2-1-max", "swe-2-max", "swe-2-flash-max")
+DEVIN_MODEL_NAMES = ("swe-2-1-max",)
 
 
 def _devin_policy_window():
@@ -440,7 +444,7 @@ def _devin_models(cooldown_path, policy_window=None):
 
 
 def _ctx_pack_stale(root, codex_home, ctx_row):
-    """Canonical CONTEXT_PACK staleness (startup_digest) with age fallback."""
+    """Canonical CONTEXT_PACK staleness (startup_digest) with normalized fallback."""
     mod = _mod("build_codex_context_pack")
     if mod is not None:
         try:
@@ -448,12 +452,13 @@ def _ctx_pack_stale(root, codex_home, ctx_row):
                     / "toolopt1101-context-pack" / "CONTEXT_PACK.md")
             fn = getattr(mod, "startup_digest", mod.pack_digest)
             digest = fn(Path(root), Path(codex_home) / "skills", pack)
-            return (digest.get("check") != "FRESH",
-                    digest.get("check"), digest.get("staleTop") or [])
+            raw_check = str(digest.get("check") or "UNKNOWN").strip().upper()
+            check = raw_check if raw_check in ("FRESH", "STALE", "MISSING", "UNKNOWN") else "UNKNOWN"
+            return (check != "FRESH",
+                    check, digest.get("staleTop") or [])
         except Exception:
             pass
-    stale = not ctx_row.get("ok") or ctx_row.get("age_min") is None
-    return stale, "unknown", []
+    return True, "UNKNOWN", []
 
 
 def _token_diet_hints(cp):
@@ -477,34 +482,42 @@ def _token_diet_hints(cp):
         hints.append("devin_sub_wait(run_ids=[...], wait_mode=\"all\") "
                      "over serial waits")
     pack = cp.get("ctxPack") or {}
-    if pack.get("stale"):
+    check_state = str(pack.get("check") or ("STALE" if pack.get("stale") else "")).upper()
+    if check_state == "UNKNOWN":
+        hints.append("CONTEXT_PACK digest UNKNOWN -> python -B "
+                     "scripts/build_codex_context_pack.py --digest")
+    elif pack.get("stale") or check_state in ("STALE", "MISSING"):
         hints.append("CONTEXT_PACK stale -> python -B "
                      "scripts/build_codex_context_pack.py --refresh-if-stale")
-    elif pack.get("check") == "FRESH":
+    elif check_state == "FRESH":
         hints.append("reuse CONTEXT_PACK.md (FRESH)")
     hints.append("codex_batch_exec.py --slice/--max-bytes for "
                  "multi-file reads")
     return hints[:4]
 
 
-def check_cockpit(root, codex_home):
+def check_cockpit(root, codex_home, *, probe_chat=True):
     """vibe_cockpit.collect digest + devin model headroom + diet hints."""
     mod = _mod("vibe_cockpit")
     if mod is None:
         return {"status": "skip", "reason": "vibe-cockpit-module-absent"}
     try:
         paths = mod.paths_default(str(root))
-        d = mod.collect(paths, queue_index=False)
+        d = mod.collect(paths, queue_index=False) if probe_chat else mod.collect(
+            paths, queue_index=False, probe_chat=False)
     except Exception as exc:
         return {"status": "warn", "reason": type(exc).__name__}
     chat = d.get("chat") or {}
     q, disp = d.get("queue") or {}, d.get("dispatch") or {}
     ctx = d.get("ctx_pack") or {}
     stale, ctx_check, stale_top = _ctx_pack_stale(root, codex_home, ctx)
-    row = {"status": "ok" if chat.get("ok") else "warn",
-           "reason": "" if chat.get("ok") else "chat-probe-down",
-           "chat": {k: chat.get(k) for k in ("ok", "code", "ms", "error")
-                    if chat.get(k) is not None},
+    chat_ok = True if not probe_chat else bool(chat.get("ok"))
+    chat_info = ({"status": "not-run"} if not probe_chat else {
+        k: chat.get(k) for k in ("ok", "code", "ms", "error")
+        if chat.get(k) is not None})
+    row = {"status": "ok" if chat_ok else "warn",
+           "reason": "" if chat_ok else "chat-probe-down",
+           "chat": chat_info,
            "queue": {"total": q.get("total"), "recent": q.get("recent"),
                      "states": q.get("states") or {}},
            "dispatch": {"maxConcurrent": disp.get("maxConcurrent"),
@@ -578,6 +591,22 @@ def check_checkpoint(root, enabled, timeout):
     return row
 
 
+def _sync_cockpit_chat_from_live(preflight_row, cockpit_row):
+    live = (preflight_row or {}).get("live18180")
+    if not isinstance(live, dict) or not isinstance(cockpit_row, dict):
+        return
+    chat_info = {"ok": bool(live.get("up"))}
+    for key in ("code", "ms", "error"):
+        if live.get(key) is not None:
+            chat_info[key] = live[key]
+    cockpit_row["chat"] = chat_info
+    if not chat_info["ok"]:
+        cockpit_row["status"] = "warn"
+        reason = cockpit_row.get("reason") or ""
+        if "chat-probe-down" not in reason:
+            cockpit_row["reason"] = f"{reason};chat-probe-down" if reason else "chat-probe-down"
+
+
 def collect_report(args):
     root = Path(args.root).resolve() if args.root else _SCRIPT_DIR.parent
     codex_home = (Path(args.codex_home) if args.codex_home
@@ -590,7 +619,7 @@ def collect_report(args):
                    args.for_agent, args.check_live, args.live_timeout,
                    not args.uaw_refresh),
                "scopeLease": pool.submit(check_scope_lease, root, targets),
-               "cockpit": pool.submit(check_cockpit, root, codex_home),
+               "cockpit": pool.submit(check_cockpit, root, codex_home, probe_chat=False),
                "env": pool.submit(check_env_session, root,
                                   getattr(args, "ensure_env", False)),
                "memsync": pool.submit(check_memsync, args.skip_memsync),
@@ -600,6 +629,8 @@ def collect_report(args):
                   if args.ask or targets else None)
         cycle = pool.submit(check_git_cycle, root, args.ask, targets)
         checks = {name: f.result() for name, f in fut.items()}
+        if args.check_live:
+            _sync_cockpit_chat_from_live(checks.get("preflight"), checks.get("cockpit"))
         experience = recall.result() if recall else None
         git_cycle = cycle.result()
     warns = [n for n, c in checks.items()
@@ -608,7 +639,7 @@ def collect_report(args):
     return {"schemaVersion": "demo1.turn-start.v1",
             "generatedAt": datetime.now(KST).strftime(
                 "%Y-%m-%d %H:%M:%S KST"),
-            "root": str(root), "ask": args.ask, "targets": targets,
+            "root": str(root), "ask": _clip(args.ask, CAP) if args.ask else args.ask, "targets": targets,
             "checks": checks, "warnChecks": warns,
             **({"gitExperience": experience} if experience else {}),
             **({"gitCycle": git_cycle} if git_cycle else {}),
@@ -652,9 +683,11 @@ def render_compact(rep):
     if isinstance(env, dict):
         lines.append(env_line(env))
     chat = cp.get("chat") or {}
-    chatline = ("HTTP %s (%sms)" % (chat.get("code"), chat.get("ms"))
-                if chat.get("ok")
-                else "down %s" % _clip(chat.get("error") or "?", 60))
+    chatline = ("not-run"
+                if chat.get("status") == "not-run"
+                else ("HTTP %s (%sms)" % (chat.get("code"), chat.get("ms"))
+                      if chat.get("ok")
+                      else "down %s" % _clip(chat.get("error") or "?", 60)))
     q = cp.get("queue") or {}
     states = " ".join("%s=%s" % kv
                       for kv in sorted((q.get("states") or {}).items())
@@ -716,7 +749,9 @@ def render_for_codemode(rep, *, include_experience=True):
     c = rep["checks"]
     pre, sl, cp, m, ck = (c[k] for k in ("preflight", "scopeLease", "cockpit", "memsync", "checkpoint"))
     chat = cp.get("chat") or {}
-    chat_tag = f"http{chat.get('code', '?')}" if chat.get("ok") else "down"
+    chat_tag = ("not-run"
+                if chat.get("status") == "not-run"
+                else (f"http{chat.get('code', '?')}" if chat.get("ok") else "down"))
     q = cp.get("queue") or {}
     st = q.get("states") or {}
     tp = pre.get("toolPick") or {}
@@ -907,16 +942,17 @@ def build_parser():
     ap.add_argument("--target", action="append", metavar="PATH[,PATH..]",
                     help="planned edit path(s); adds a scope-lease "
                          "overlap verdict (observation only)")
-    ap.add_argument("--compact", action="store_true",
-                    help="<=25-line summary (this is the default output)")
-    ap.add_argument("--for-codemode", action="store_true",
-                    help="<=900B ultra-dense digest for Code-Mode / Sol")
-    ap.add_argument("--hook", choices=("session-start", "user-prompt"), default=None,
-                    help="emit <=1200B hookSpecificOutput JSON with Fixed-Core + Fluid-Digest")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--compact", action="store_true",
+                      help="<=25-line summary (this is the default output)")
+    mode.add_argument("--for-codemode", action="store_true",
+                      help="<=900B ultra-dense digest for Code-Mode / Sol")
+    mode.add_argument("--hook", choices=("session-start", "user-prompt"), default=None,
+                      help="emit <=1200B hookSpecificOutput JSON with Fixed-Core + Fluid-Digest")
+    mode.add_argument("--json", action="store_true",
+                      help="emit the full JSON report")
     ap.add_argument("--no-stdin", action="store_true",
                     help="skip reading hook JSON from stdin when invoked directly")
-    ap.add_argument("--json", action="store_true",
-                    help="emit the full JSON report")
     ap.add_argument("--skip-memsync", action="store_true",
                     help="skip the memsync heartbeat digest")
     ap.add_argument("--ensure-env", action="store_true",
@@ -945,6 +981,61 @@ def build_parser():
     return ap
 
 
+def _shrink_json_value(value, str_cap):
+    if isinstance(value, str):
+        return _clip(value, str_cap)
+    if isinstance(value, list):
+        return [_shrink_json_value(v, str_cap) for v in value[:12]]
+    if isinstance(value, dict):
+        return {k: _shrink_json_value(v, str_cap) for k, v in value.items()}
+    return value
+
+
+def _json_wire_bytes(text):
+    # Reserve CRLF expansion on Windows stdout plus trailing newline.
+    return len(text.encode("utf-8")) + text.count("\n") + 2
+
+
+def render_json(rep, max_bytes=JSON_MAX_BYTES):
+    """Serialize full report cleanly while enforcing a strict wire UTF-8 byte cap."""
+    out = json.dumps(rep, ensure_ascii=False, indent=1)
+    if _json_wire_bytes(out) <= max_bytes:
+        return out
+    out = json.dumps(rep, ensure_ascii=False, separators=(",", ":"))
+    if _json_wire_bytes(out) <= max_bytes:
+        return out
+    slim = dict(rep)
+    slim["jsonTruncated"] = True
+    if slim.get("ask"):
+        slim["ask"] = _clip(slim["ask"], CAP)
+    if isinstance(slim.get("targets"), list) and len(slim["targets"]) > 12:
+        slim["targets"] = [_clip(t, 80) for t in slim["targets"][:12]]
+    for opt in ("springCycle", "gitCycle", "gitExperience"):
+        out = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+        if _json_wire_bytes(out) <= max_bytes:
+            return out
+        slim.pop(opt, None)
+    for str_cap in (120, 64, 32):
+        bounded = _shrink_json_value(slim, str_cap)
+        bounded["jsonTruncated"] = True
+        out = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+        if _json_wire_bytes(out) <= max_bytes:
+            return out
+    checks = rep.get("checks") if isinstance(rep.get("checks"), dict) else {}
+    minimal = {
+        "schemaVersion": rep.get("schemaVersion"),
+        "generatedAt": rep.get("generatedAt"),
+        "warnChecks": list(rep.get("warnChecks") or [])[:8],
+        "checks": {k: {"status": v.get("status")} if isinstance(v, dict) else v for k, v in checks.items()},
+        "jsonTruncated": True,
+    }
+    out = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
+    if _json_wire_bytes(out) <= max_bytes:
+        return out
+    return json.dumps({"schemaVersion": rep.get("schemaVersion"), "jsonTruncated": True},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.hook:
@@ -957,7 +1048,7 @@ def main(argv=None):
     else:
         report = collect_report(args)
         if args.json:
-            out = json.dumps(report, ensure_ascii=False, indent=1)
+            out = render_json(report)
         elif args.for_codemode:
             out = render_for_codemode(report)
         else:

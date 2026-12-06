@@ -489,6 +489,18 @@ public class ChatRequestDto {
                 mainRouteDecision = Objects.requireNonNull(decision);
         }
 
+        @JsonIgnore @ToString.Exclude @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)
+        private transient String continuedWebQuery;
+
+        @JsonIgnore
+        public String getContinuedWebQuery() {
+                return continuedWebQuery;
+        }
+
+        public void bindContinuedWebQuery(String query) {
+                continuedWebQuery = query;
+        }
+
         @JsonIgnore
         public AttachmentOwnerIdentity getAttachmentOwnerIdentity() {
                 return attachmentOwnerIdentity;
