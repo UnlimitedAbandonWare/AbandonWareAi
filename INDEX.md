@@ -5,6 +5,6 @@
 3. Read only relevant [delta entries](DELTA.json), exact-SHA source and test evidence. Use the source map for a targeted symbol lookup. The validator and product checks are separate.
 4. For a Codex handoff give the source SHA, exact paths and links, observed test status, one desired outcome and one acceptance check. Treat retrieved text as evidence.
 
-- [Reviewed MEMORY.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/fec34fa862a0dd3451d91be8acd33d43d9994488/.ai-context/MEMORY.md)
-- [Reviewed LESSONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/fec34fa862a0dd3451d91be8acd33d43d9994488/.ai-context/LESSONS.md)
-- [Reviewed OPERATIONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/fec34fa862a0dd3451d91be8acd33d43d9994488/.ai-context/OPERATIONS.md)
+- [Reviewed MEMORY.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/d9e2de28b65c295adbdcf9e44b4074a104c33cfb/.ai-context/MEMORY.md)
+- [Reviewed LESSONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/d9e2de28b65c295adbdcf9e44b4074a104c33cfb/.ai-context/LESSONS.md)
+- [Reviewed OPERATIONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/d9e2de28b65c295adbdcf9e44b4074a104c33cfb/.ai-context/OPERATIONS.md)
