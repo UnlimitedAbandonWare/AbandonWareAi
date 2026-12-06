@@ -1,10 +1,10 @@
 # GrokBot Sessions & Memory SSOT for Antigravity CLI
-> Generated on: 2026-11-27 16:21:38 UTC via `scripts/grok_to_agy_memory_bridge.py`
+> Generated on: 2026-12-06 10:17:21 UTC via `scripts/grok_to_agy_memory_bridge.py`
 > Purpose: Durable memory recall of GrokBot's sessions, topics, and observations for Antigravity CLI (`agy`).
 
 ## 1. Quick Stats
-- Total GrokBot Sessions: **114**
-- Total Memory Topics: **11**
+- Total GrokBot Sessions: **164**
+- Total Memory Topics: **19**
 - Active Observations: **0**
 
 ## 2. Active Standing Facts & Rules (from Grok standing contract)
@@ -18,65 +18,73 @@
 ## 3. GrokBot Memory Topics
 | Topic File | Title | Scope | Summary |
 |---|---|---|---|
+| `abandonware-doc-hygiene.md` | AbandonWareAI doc hygiene | active | User rules for retiring stale AbandonWareAI docs, skills, scripts, and agent session records. |
 | `att-ctx.md` | ATT GraphRAG and CTX preparation | active | Attachment GraphRAG and context-prep product work is Codex-owned; assist writes only handoff materials against the live  |
 | `autograde-b.md` | demo-1 AutoGrade B assist | active | Grok's AutoGrade B assist is non-product: B00 was already registered, and Codex owns the B02 search-failure repair. |
 | `chatgpt-oauth.md` | ChatGPT OAuth demo-1 | active | ChatGPT OAuth covers the Python live harness, Java catalog routing, and closed Devin/Codex handoffs. |
 | `codex-companion-assist.md` | Codex companion assist | active | When Codex patches a demo-1 PASTE product brief, Grok adds only disjoint scripts, rules, skills, and guidelines and leav |
+| `codex-context-inheritance.md` | Codex context inheritance | active | How demo-1 hands Codex context across turns, and what is still unproven. |
+| `codex-inherit-20261130.md` | Codex inherit 2026-11-30 | active | 2026-11-30 Codex session baseline windows that must stay unmerged. |
+| `codex-parallel-share.md` | Codex parallel share | active | User constraints for Codex desktop parallel sessions on demo-1. |
 | `devin-session-guard.md` | Devin session guard | active | Scripts that diagnose Devin CLI session-lock pileup on demo-1; Grok may change scripts and docs only. |
-| `grok-devin-fleet.md` | Grok Devin fleet20 | active | file-disjoint Devin fleet launcher for demo-1 /chat tooling, including dry-run cooldown behavior and the 2026-11-25 CT01 |
+| `exa-free-credit-fleet.md` | Exa free-credit Devin fleet | active | 2026-11-30 exa-free-credit Devin fleet paths and watcher. |
+| `git-auto-fleet.md` | git-auto-20261129 fleet | active | File-disjoint Devin plan for the 2026-11-29 local git-automation fleet. |
+| `git-automation.md` | demo-1 git automation | active | Codex-owned local git scripts for demo-1. Push, reset, clean, and stash stay refused. |
+| `grok-devin-fleet.md` | Grok Devin fleet20 | active | demo-1 Devin fleet caps, complement fallback, and orchestration rules, plus the 2026-11-25 CT01–CT20 registration. |
 | `jev-zdr.md` | Jev gateway ZDR | active | Jev ZDR stays default OFF; a Hobby 403 is a plan gate, and Grok only adds loopback mock evidence for the existing TOSS-0 |
 | `ma312in-assist.md` | ma312in assist and NW lease | active | Codex owns ma312in product patches; Grok stays docs-only while the NW timeout lease and chat wait layers remain split. |
 | `max-push-rail.md` | demo-1 MAX-PUSH rail and source-edit leases | active | The clean MAX-PUSH dynamic rail is tools-only; product Java stays with Codex, and live source-edit leases must not be fo |
+| `memory-evidence.md` | Memory evidence guard | active | How demo-1 turns assistant text into memory evidence, and the single guard that already decides. |
 | `script-standards.md` | Script standards | active | Inventory, doctor, and root-launcher hardening for tools and scripts under the demo-1 src root, not product source. |
 | `sparse-retrieval.md` | Sparse retrieval facts | active | SSOT, guard, and rule wording for demo-1 BM25, Pinecone hybrid, and local RAG configuration. |
 
 ## 4. GrokBot Recent & Key Sessions (Top 25)
 | Updated | Session Title / Goal | Turn Summary / First Prompt | Model | Messages | Session ID |
 |---|---|---|---|---|---|
-| 2026-11-27 04:57 | **Improve chat edit tools via Devin Codex** | 18 of 20 chat tools passed; CT16·CT18 closed offline | `grok-4.7` | 727 | `01a212c0-479...` |
-| 2026-11-27 04:57 | **01a212c0-02b1-7202-9405-029e3570c34f** |  | `grok-4.7` | 2 | `01a212c0-02b...` |
-| 2026-11-25 11:56 | **01a21290-33d8-71e0-ac62-b198d2db076c** |  | `grok-4.7` | 0 | `01a21290-33d...` |
-| 2026-11-25 11:55 | **01a2128f-c51a-71e0-a302-20fd487d8a72** |  | `grok-4.7` | 1 | `01a2128f-c51...` |
-| 2026-11-17 04:07 | **01a1e7af-ed65-7c02-925a-9656188d5551** |  | `grok-4.7` | 0 | `01a1e7af-ed6...` |
-| 2026-11-17 00:51 | **01a1ca95-22d8-7401-af33-4d9ceafe44a3** |  | `grok-4.7` | 0 | `01a1ca95-22d...` |
-| 2026-11-17 00:51 | **01a1ca21-8381-78d2-a8cf-edaef43ac26e** |  | `grok-4.7` | 0 | `01a1ca21-838...` |
-| 2026-11-17 00:51 | **01a1ca5c-6267-78a2-850f-0f758ddd2625** |  | `grok-4.7` | 0 | `01a1ca5c-626...` |
-| 2026-11-17 00:51 | **Receipt freshness and doc-code drift too** | Claim tools closed; 15 tests OK, two DRIFT hits | `grok-4.7` | 629 | `01a10725-82f...` |
-| 2026-11-17 00:51 | **01a1ca82-55df-7230-a415-4515c7a3137b** |  | `grok-4.7` | 0 | `01a1ca82-55d...` |
-| 2026-11-16 18:24 | **Cycle03 blocked runlock next-priority JS** | Cycle03 blocked runlock next-priority JSON | `grok-4.7` | 7 | `01a1e599-cba...` |
-| 2026-11-16 14:53 | **Cycle22 dispatcher heartbeat NO_NEW_ACTI** | Cycle22 dispatcher heartbeat NO_NEW_ACTION JSON | `grok-4.7` | 7 | `01a1e4d8-e06...` |
-| 2026-11-16 11:25 | **Cycle18 scheduler next-priority bottlene** | Cycle18 scheduler next-priority bottleneck assessment | `grok-4.7` | 7 | `01a1e419-831...` |
-| 2026-11-16 07:55 | **Cycle15 evidence coordination, NO_NEW_AC** | Cycle15 evidence coordination, NO_NEW_ACTION Korean JSON | `grok-4.7` | 7 | `01a1e358-7a7...` |
-| 2026-11-16 04:24 | **Cycle13 evidence-queue next-priority Kor** | Cycle13 evidence-queue next-priority Korean JSON | `grok-4.7` | 7 | `01a1e297-f4c...` |
-| 2026-11-16 00:55 | **Cycle10 invalid-card UAW diagnosis Korea** | Cycle10 invalid-card UAW diagnosis Korean JSON | `grok-4.7` | 7 | `01a1e1d8-940...` |
-| 2026-11-15 21:25 | **Cycle06 evidence-learning Korean JSON ne** | Cycle06 evidence-learning Korean JSON next-priority | `grok-4.7` | 7 | `01a1e117-420...` |
-| 2026-11-15 17:55 | **Cycle03 evidence-learning next-priority ** | Cycle03 evidence-learning next-priority Korean JSON | `grok-4.7` | 7 | `01a1e057-bae...` |
-| 2026-11-15 14:24 | **Cycle09 Korean JSON evidence-workflow ne** | Cycle09 Korean JSON evidence-workflow next-priority | `grok-4.7` | 7 | `01a1df97-209...` |
-| 2026-11-15 10:55 | **Local AI Workflow Stale Terminal Receipt** | Local AI Workflow Stale Terminal Receipt Bottleneck | `grok-4.7` | 7 | `01a1ded7-ee4...` |
-| 2026-11-15 07:45 | **Devin SOL Gemini Grok Evidence Cycle Bot** | Devin SOL Gemini Grok Evidence Cycle Bottlenecks | `grok-4.7` | 7 | `01a1de2a-98f...` |
-| 2026-11-15 07:30 | **01a1de1d-044e-7f71-b285-b3bc2e0c42b1** |  | `grok-4.7` | 0 | `01a1de1d-044...` |
-| 2026-11-13 06:05 | **01a1d382-a132-7cb2-9ef3-cc39d9b95a29** |  | `grok-4.7` | 0 | `01a1d382-a13...` |
-| 2026-11-13 03:00 | **Grok Bot journal.md continuity check** | Grok Bot journal.md continuity check | `grok-4.7` | 19 | `38750b0e-9dc...` |
-| 2026-11-13 02:51 | **Two-turn Grok Bot journal.md continuity ** | Two-turn Grok Bot journal.md continuity check | `grok-4.7` | 19 | `711fbdc9-185...` |
+| 2026-12-05 01:24 | **01a243cd-b2fb-7080-b572-c57dd9ab33dc** |  | `grok-4.7` | 2 | `01a243cd-b2f...` |
+| 2026-12-04 12:32 | **01a24109-a259-7932-a09f-9e3a5cdbac2f** | Ready to help; continue the work anytime | `grok-4.7` | 8 | `01a24109-a25...` |
+| 2026-12-03 05:39 | **How schema.py preserves core_keys** | How schema.py preserves core_keys | `grok-4.7` | 16 | `01a23a69-d43...` |
+| 2026-12-03 05:24 | **query_eye summary wire_budget_exceeded t** | query_eye summary wire_budget_exceeded trim_keys | `grok-4.7` | 21 | `01a23a5b-d19...` |
+| 2026-12-03 05:22 | **Eye snapshot budget, worktree locks, cir** | Eye snapshot budget, worktree locks, circuit-breaker drift | `grok-4.7` | 164 | `01a23a57-559...` |
+| 2026-12-02 10:08 | **01a2363a-8df5-7bd0-9a20-36302e12ac32** |  | `grok-4.7` | 0 | `01a2363a-8df...` |
+| 2026-12-02 10:03 | **01a23635-8bbe-7393-9fb9-0a7654b0e756** |  | `grok-4.7` | 2 | `01a23635-8bb...` |
+| 2026-12-02 03:44 | **ErrorClass enum name for 429 rate limits** | ErrorClass enum name for 429 rate limits | `grok-4.7` | 8 | `01a234da-efb...` |
+| 2026-12-02 03:44 | **Read grok_takeover and grok_subagent_ena** | Read grok_takeover and grok_subagent_enabled flags | `grok-4.7` | 25 | `01a234d9-2d6...` |
+| 2026-12-02 03:44 | **Append smoke edit verification line** | Append smoke edit verification line | `grok-4.7` | 28 | `01a234d9-a19...` |
+| 2026-12-02 03:39 | **429 rate-limit ErrorClass enum name** | 429 rate-limit ErrorClass enum name | `grok-4.7` | 35 | `01a234d5-605...` |
+| 2026-12-02 03:38 | **Append GROK_SUBAGENT_EDIT_VERIFIED smoke** | Append GROK_SUBAGENT_EDIT_VERIFIED smoke line | `grok-4.7` | 17 | `01a234d4-d87...` |
+| 2026-12-02 03:38 | **Read grok_takeover grok_subagent_enabled** | Read grok_takeover grok_subagent_enabled YAML flags | `grok-4.7` | 16 | `01a234d4-703...` |
+| 2026-12-02 03:15 | **Request to reply with only OK** | Request to reply with only OK | `grok-4.7` | 8 | `01a234bf-4ad...` |
+| 2026-12-01 13:32 | **Git Automation Multi-Agent Collaboration** | Codex Git tools reused; wave-1 only, metrics unmeasured | `grok-4.7` | 446 | `01a226ea-417...` |
+| 2026-12-01 13:32 | **Exa 무료 크레딧 플릿 진행과 d04 영수증 정체** | Fleet PARTIAL: d04/d02 unconfirmed; later gates never starte | `grok-4.7` | 1122 | `01a229dc-9d1...` |
+| 2026-12-01 13:32 | **Devin/SOL Rate-Limit Fallback Orchestrat** | Devin paused till retry-after; SOL/MCP/Grok carry work | `grok-4.7` | 343 | `01a22642-b2b...` |
+| 2026-12-01 13:32 | **01a2264f-a0f9-7882-a75d-745ecebbc4a4** |  | `grok-4.7` | 2 | `01a2264f-a0f...` |
+| 2026-12-01 13:32 | **Legacy docs fleet continuous supervision** | Move stays closed: zero-ref docs still indexed | `grok-4.7` | 1386 | `01a22999-02f...` |
+| 2026-12-01 13:32 | **Codex context inheritance reverse-engine** | Patch held: compaction keeps user lines, not prior answers | `grok-4.7` | 861 | `01a22b0b-b12...` |
+| 2026-12-01 13:32 | **Codex Parallel Session Sharing Conflict ** | d01/d03 running, d02 needs confirm; contract NOT_RUN | `grok-4.7` | 614 | `01a22ab3-cae...` |
+| 2026-11-30 03:15 | **AWX resume orchestration self-correction** | AWX resume orchestration self-correction checkpoint | `grok-4.7` | 18 | `b1060129-15f...` |
+| 2026-11-30 00:55 | **Run Approved Cadence-Wake Tool Once** | Run Approved Cadence-Wake Tool Once | `grok-4.7` | 15 | `01a229f2-b1c...` |
+| 2026-11-30 00:52 | **Run python-check local fixture tool** | Run python-check local fixture tool | `grok-4.7` | 15 | `01a229ef-997...` |
+| 2026-11-30 00:05 | **Run cadence-wake tool return task ID** | Run cadence-wake tool return task ID | `grok-4.7` | 15 | `2f7dfa22-d42...` |
 
 ## 4b. Recent User Asks to GrokBot (prompt_history.jsonl excerpts)
 | Timestamp (UTC) | Ask (first line) | Session |
 |---|---|---|
-| 2026-11-13 02:51 | Continue the same goal from the preceding turn. Verify the outstanding | `711fbdc9-185...` |
-| 2026-11-13 02:59 | Run a two-turn synthetic read-only continuity check for the imported G | `38750b0e-9dc...` |
-| 2026-11-13 03:00 | Continue the same goal from the preceding turn. Verify the outstanding | `38750b0e-9dc...` |
-| 2026-11-15 07:44 | You are coordinating a local evidence-driven AI engineering learning c | `01a1de2a-98f...` |
-| 2026-11-15 10:54 | Coordinate an existing local AI engineering learning workflow using on | `01a1ded7-ee4...` |
-| 2026-11-15 14:23 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1df97-209...` |
-| 2026-11-15 17:53 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e057-bae...` |
-| 2026-11-15 21:22 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e117-420...` |
-| 2026-11-16 00:53 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e1d8-940...` |
-| 2026-11-16 04:22 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e297-f4c...` |
-| 2026-11-16 07:53 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e358-7a7...` |
-| 2026-11-16 11:24 | Return only JSON with keys next_priority, bottlenecks, measurable_acce | `01a1e419-831...` |
-| 2026-11-16 14:53 | Return only JSON with keys next_priority, bottlenecks, measurable_acce | `01a1e4d8-e06...` |
-| 2026-11-16 18:23 | Return only JSON with keys next_priority, bottlenecks, measurable_acce | `01a1e599-cba...` |
-| 2026-11-25 12:50 | 데빈 20기 출격시켜서, 이게 코덱스에서, https://abandonwareai.kro.kr/chat  수정할떄 수정할때 쓰 | `01a212c0-479...` |
+| 2026-11-30 04:25 | 코덱스 병렬 세션 간 공유 및 충돌 방지 체계 구축 지시서 | `01a22ab3-cae...` |
+| 2026-11-30 06:03 | 코덱스의 최근 세션과 실행 기록을 분석하고, 역추적을 통해 최근 코덱스 데스크탑에서 이전 컨텍스트를 계승하고 후속 작업을 능동 | `01a22b0b-b12...` |
+| 2026-11-30 06:34 | 현재 분석 결과를 중간 결과로 수용합니다. 다만 제가 원하는 것은 단순한 컨텍스트 계승이나 사용자 질문의 자동 재작성이 아닙니 | `01a22b0b-b12...` |
+| 2026-12-02 03:14 | Reply with ONLY the word OK | `01a234bf-4ad...` |
+| 2026-12-02 03:37 | Read configs/agent-roles.yaml and state the boolean values of grok_tak | `01a234d4-703...` |
+| 2026-12-02 03:38 | Append exactly one line 'GROK_SUBAGENT_EDIT_VERIFIED' to data/agent-ha | `01a234d4-d87...` |
+| 2026-12-02 03:38 | Inspect scripts/cli_subagent_interface.py and return only the ErrorCla | `01a234d5-605...` |
+| 2026-12-02 03:42 | Read configs/agent-roles.yaml and state the boolean values of grok_tak | `01a234d9-2d6...` |
+| 2026-12-02 03:43 | Append exactly one line 'GROK_SUBAGENT_EDIT_VERIFIED' to data/agent-ha | `01a234d9-a19...` |
+| 2026-12-02 03:44 | Reply with ONLY the word RESUMED_OK and make no tool calls. | `01a234d9-2d6...` |
+| 2026-12-02 03:44 | Inspect scripts/cli_subagent_interface.py and return only the ErrorCla | `01a234da-efb...` |
+| 2026-12-03 05:18 | Read-only audit on C:\AbandonWare\demo-1\demo-1\src (do NOT edit any f | `01a23a57-559...` |
+| 2026-12-03 05:23 | Read ONLY scripts/orch/eye/snapshot_bus.py lines 470-496 and scripts/o | `01a23a5b-d19...` |
+| 2026-12-03 05:39 | Read ONLY scripts/orch/eye/schema.py lines 169-203 and state in <=5 li | `01a23a69-d43...` |
+| 2026-12-04 12:31 | ㅎㅇㅇ | `01a24109-a25...` |
 
 ## 5. Active Observations & Learnings
 ## 6. How Antigravity CLI Recalls GrokBot Context

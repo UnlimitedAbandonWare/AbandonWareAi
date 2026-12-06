@@ -108,3 +108,14 @@
 
 - **대체된 구 규칙**: (a) Antigravity를 읽기 전용 보조·단순 인계(`handoff_only=true` 강제, 12KB 프롬프트/3턴 강제 Codex 양보)로만 제한하던 구 보수/위임 기본값(`DEMO1-AGY-CONSERVATIVE.md` §8 기본 인계, `agy_fleet_hook.py` 12KB 일괄 강제 양보), (b) 배경 감독기 첫 틱에서 `executionOwner="agy"` 매니페스트를 `"codex"`로 덮어쓰던 소유권 전이(`devin_fleet_progress.py:1490`), (c) 편집 클레임 선점 후 반환된 `runId`를 코디네이터 클레임에 바인딩하지 않아 `pid=null` TTL 만료 시 발생하던 Late-Writer 덮어쓰기 공백(`central_exec_coordinator.py`, `devin_fleet_orchestrate.py`), (d) `jev_mode="off"`에서도 Jev 와이어 모듈을 즉시 임포트·초기화하던 결합(`scripts/orch/dyn/bridges.py:32`), (e) `orchestra_signal.py:valid_native_profile`의 `from=="codex"` 단방향 제한.
 - **현행 정본**: Antigravity Desktop = **연타형 메인 딜러·메인 오케스트레이터**(`scripts/agy_continuous_engine.py`, `execution_owner="agy"`), Codex Desktop = **30~40분 집중 패치·정밀 교정 서브 딜러**(`build_codex_subdealer_brief` `<1.6KB` + `absorb_codex_deltas` 비간섭 흡수), SOL 6.2(`gpt-6.2-sol` ×5) = 설계·패턴교정·회전복구·레거시감사(`#1~#4`) + 반례·최종 독립 수락 검증(`#5`), Devin(`swe-2-1-max` Free ×20) = 파일 비겹침 병렬 실행·동적 회전. 레거시 분류 정본: `configs/orchestration-legacy-registry.json`, 사전 이미지 백업: `data/agent-handoff/agy-main-reorg-20261205/preimages/`.
+
+## 2026-12-06 Antigravity Desktop 주력 지휘 모델 표기 정정 (`Argon·Neon → Carbon`, `agy-carbon-align-27275bae`)
+
+- **이름 정정 (`예전 이름 → 새 이름`)**: 과거 지침·신호 예시·기억에서 사용자의 주력 Antigravity Desktop 지휘 모델을 `Argon` 또는 `Neon`(`gemini-4-neon`)으로 잘못 지칭한 활성 기본값을 **`Carbon`(`Gemini 4 Carbon`, CLI/트랜스크립트 식별자 예: `gemini-4-carbon`, `gemini-4-carbon-high`)**으로 정정한다 (근거: 2026-12-06 사용자 최신 명시 정정 및 공식 세션 `transcript.jsonl` `PLANNER_RESPONSE.model="gemini-4-carbon-high"` 실측).
+- **적용 대상**: `docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md`(독립/인계 지휘 기본 모델 및 신호 예시), `GEMINI.md`(과거 작업별 모델·배분 문구의 적용 범위 명료화), `.agents/skills/demo1-agy-directive-writer/references/durable-facts.md`(신규 지시서 작성 포인터), `scripts/agy_fleet_hook.py`(Carbon 지휘 세션 진입 감지).
+- **원문 유지 항목 및 이유**:
+  1. 실제 과거 실행·인계 산출물(`data/agent-handoff/orchestra/inbox/agy/72d1ac689861.json` 등 해시 고정 신호) — 불변 콘텐츠 해시(`signal_id`) 및 당시 실행 사실 보존.
+  2. 명시적 모델 비교·평가 규칙(`DEMO1-SWE21-SOL-ORCHESTRATION.md` `Matched native comparison`: `Neon High vs Extra`, `Neon vs Carbon` 동일 effort 비교) 및 공식 모델표 사실(`antigravity.google/docs/models`의 `Neon`/`Hydrogen` `Extra`/`xhigh` 지원, `Argon` Enterprise 전용 표기) — 공식 사양 및 재현 기준 보존.
+  3. 작업 전용 워크플로(`.agent/workflows/devin-pool.md`의 공개 `/chat` Hydrogen 20역할 전용 절차) — 주력 모델 오기가 아닌 개별 워크플로 정의 보존.
+  4. 타 제품 동명 식별자(`scripts/vercel_graphrag_db_bridge.py`, `scripts/test_vercel_graphrag_db.py`의 `Vercel Postgres (Neon)`) — DB 제품명·코드 식별자 보존.
+- **적용 경계**: 개별 과제의 명시적 모델 선택과 실행 시점의 실제 계정 가용량(`LIVE_STATE.md`, `eye:admission`, 공식 피커)이 항상 우선한다. 특정 지시서의 배정 수량(예: `SOL 6.2 ×5, Devin ×20`), 참고 세션 사용 패턴(`40분~3시간`), 일시적 계정 한도는 영구 고정 상수로 묶어 저장하지 않는다.
