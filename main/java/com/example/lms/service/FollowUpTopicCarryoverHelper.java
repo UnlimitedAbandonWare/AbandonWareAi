@@ -1234,12 +1234,15 @@ public final class FollowUpTopicCarryoverHelper {
         if (t.isEmpty()) {
             return null;
         }
-        for (String prefix : new String[] {"User:", "Prior user:"}) {
+        for (String prefix : new String[] {"User:", "Prior user:", "Opening request:", "Later user instruction:"}) {
             if (t.regionMatches(true, 0, prefix, 0, prefix.length())) {
                 return t.substring(prefix.length()).trim();
             }
         }
-        for (String role : new String[] {"Assistant:", "Prior assistant:", "System:", "Bot:", "Model:", "AI:"}) {
+        for (String role : new String[] {
+                "Assistant:", "Prior assistant:", "System:", "Bot:", "Model:", "AI:",
+                "Quoted prior summary:", "Quoted recent voice", "Active topic."
+        }) {
             if (t.regionMatches(true, 0, role, 0, role.length())) {
                 return null;
             }

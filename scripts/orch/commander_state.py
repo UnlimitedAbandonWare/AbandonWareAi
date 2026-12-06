@@ -898,8 +898,21 @@ def emit_v2_signal(
                     (now_iso, exec_key),
                 )
             elif norm_kind in ("RESERVED", "RUNNING", "THROTTLED", "UNKNOWN", "COMPLETED", "FAILED", "CANCELLED"):
-                prev_exec = conn.execute("SELECT boot_id FROM execution_runs WHERE exec_key = ?", (exec_key,)).fetchone()
+                prev_exec = conn.execute(
+                    "SELECT boot_id, native_run_id, native_session_id FROM execution_runs WHERE exec_key = ?",
+                    (exec_key,),
+                ).fetchone()
                 if prev_exec is not None or norm_kind in ("RESERVED", "RUNNING"):
+                    native_run_id = str(bnd.get("nativeRunId") or "")
+                    native_session_id = str(bnd.get("nativeSessionId") or "")
+                    if prev_exec and any(
+                        incoming and stored and incoming != stored
+                        for incoming, stored in (
+                            (native_run_id, prev_exec["native_run_id"]),
+                            (native_session_id, prev_exec["native_session_id"]),
+                        )
+                    ):
+                        raise ProtocolError("execution-identity-conflict", 3)
                     existing_boot = str(prev_exec["boot_id"]) if prev_exec and prev_exec["boot_id"] else ""
                     eff_boot_id = str(bnd.get("bootId") or "").strip() or existing_boot
                     if not eff_boot_id and norm_kind in ("RESERVED", "RUNNING"):
@@ -920,7 +933,7 @@ def emit_v2_signal(
                         (
                             exec_key, task_id, attempt_num, prov_name, root_cmd, owner_slot,
                             exec_state, str(bnd.get("reservationId") or ""),
-                            str(bnd.get("nativeRunId") or ""), str(bnd.get("nativeSessionId") or ""),
+                            native_run_id, native_session_id,
                             eff_boot_id, int(bnd.get("pid") or 0), now_iso, now_iso,
                         ),
                     )

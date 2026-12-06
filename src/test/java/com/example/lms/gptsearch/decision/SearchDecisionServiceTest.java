@@ -356,5 +356,11 @@ class SearchDecisionServiceTest {
         TraceStore.clear();
         var memoryMethodQuestion = decisions.decideForPublicChatSurface("기억력 좋아지는 방법이 뭐야?", SearchMode.AUTO, 6);
         assertTrue(memoryMethodQuestion.shouldSearch());
+
+        TraceStore.clear();
+        var withBase = decisions.decideForPublicChatSurfaceWithBase("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, withBase.baseRoute());
+        assertEquals(DynamicRagRoute.LITE_RAG, withBase.effective().route());
+        assertEquals("DIRECT_ANSWER", TraceStore.get("chat.search.baseRoute"));
     }
 }

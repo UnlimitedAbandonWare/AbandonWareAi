@@ -18,9 +18,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
+
+STRICT_UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
+DEVIN_SEARCH_CMD_RE = re.compile(
+    r"(?:^|[;&|\r\n]\s*)(?:[\w./\\:\"-]*python[\w.-]*\s+(?:-[A-Za-z]+\s+)*)?"
+    r"[\w./\\:\"-]*devin_search_plugin\.py[\"']?\s+research\b",
+    re.I,
+)
+ECHO_SPOOF_RE = re.compile(r"^\s*(?:echo|write-output|write-host|printf)\b", re.I)
 
 TAIL_BYTES = 262144       # transcript 뒤쪽만 읽는다 (256 KiB)
 LOG_CAP_BYTES = 204800    # 선택 로그 상한 (200 KiB)
@@ -104,8 +113,8 @@ def _user_text(step) -> str:
     return ""
 
 
-def decide(payload) -> str:
-    """inject | skip_marker | skip_searched — 절대 예외를 던지지 않는다."""
+def decide(payload, state_dir=None) -> str:
+    """inject | skip_marker | skip_searched | skip_already_reminded — 절대 예외를 던지지 않는다."""
     try:
         transcript = payload.get("transcriptPath")
         if not transcript:
@@ -130,8 +139,28 @@ def decide(payload) -> str:
         markers = _user_text(steps[last_user]).lower()
         if any(marker in markers for marker in SKIP_MARKERS):
             return "skip_marker"
-        if _web_done(steps, last_user):
+        if _search_attempted(steps, last_user):
             return "skip_searched"
+        # UUID 실세션에서는 동일 USER_INPUT 턴당 PreInvocation 알림을 최대 1회로 제한해 250+회 중복 주입 차단
+        raw_conv = str(payload.get("conversationId") or "").strip()
+        if state_dir is not None and STRICT_UUID_RE.fullmatch(raw_conv):
+            u_step = steps[last_user]
+            turn_id = f"{u_step.get('step_index', last_user)}:{u_step.get('created_at', '')}"
+            pre_file = Path(state_dir) / f"pre-{raw_conv.lower()}.json"
+            try:
+                prev = json.loads(pre_file.read_bytes() or b"{}") if pre_file.exists() else {}
+            except (OSError, ValueError):
+                prev = {}
+            if isinstance(prev, dict) and prev.get("turn_id") == turn_id:
+                return "skip_already_reminded"
+            try:
+                Path(state_dir).mkdir(parents=True, exist_ok=True)
+                pre_file.write_text(
+                    json.dumps({"turn_id": turn_id, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
         return "inject"
     except Exception:
         return "inject"
@@ -165,6 +194,32 @@ def _turn_state(text: str) -> tuple[list, int]:
         if step.get("type") == "USER_INPUT":
             last_user = index
     return steps, last_user
+
+
+def _is_devin_search_plugin_call(call: dict) -> bool:
+    name = str(call.get("name", "")).lower()
+    if name not in {"run_command", "shell", "bash", "powershell"}:
+        return False
+    args = call.get("args") or call.get("arguments") or {}
+    if not isinstance(args, dict):
+        return False
+    cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
+    if not cmd or ECHO_SPOOF_RE.match(cmd):
+        return False
+    return DEVIN_SEARCH_CMD_RE.search(cmd) is not None
+
+
+def _search_attempted(steps, last_user: int) -> bool:
+    """True if native websearch OR `devin_search_plugin.py research` ran after `last_user`."""
+    if _web_done(steps, last_user):
+        return True
+    for step in steps[last_user + 1:]:
+        calls = step.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if isinstance(call, dict) and _is_devin_search_plugin_call(call):
+                    return True
+    return False
 
 
 def _web_done(steps, last_user: int) -> bool:
@@ -338,7 +393,8 @@ def main() -> int:
                 _emit({"decision": "continue", "reason": STOP_REASON}
                       if decision == "continue_citation" else {})
             else:
-                decision = decide(payload)
+                decision = decide(payload, _state_dir(
+                    str(state_dir) if state_dir else None))
                 _emit(OUT_INJECT if decision == "inject" else {})
         _log(decision, started)
     except Exception:

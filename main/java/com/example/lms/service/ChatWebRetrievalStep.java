@@ -460,10 +460,11 @@ final class ChatWebRetrievalStep {
             ChatWorkflowTraceSuppressions.traceSuppressed("webHardDown.fallbackCheck", ignore); webHardDownNow = (hints != null && hints.isWebRateLimited());
         }
 
+        boolean terminalProviderReceipt = WebSearchRetriever.hasTerminalProviderReceipt();
         if (approvedToolWebEvidence == null
                 && !request.useWebOnly()
                 && !preLlmRetrievalBudgetLow && (fused == null || fused.isEmpty()) && hints != null && hints.isAllowWeb()
-                && !webHardDownNow && optionalFallback.getAsBoolean()) {
+                && !webHardDownNow && !terminalProviderReceipt && optionalFallback.getAsBoolean()) {
             try {
                 TraceStore.put("fallback.webOnly", true);
                 var qObj = QueryUtils.buildQuery(finalQuery, sessionIdLong, null, metaHints);
@@ -472,11 +473,15 @@ final class ChatWebRetrievalStep {
                     try {
                         TraceStore.inc("rag.dynamic.searchCalls");
                         webOnly = analyzeWebSearchRetriever.retrieve(qObj);
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
                     } catch (Exception e) {
                         TraceStore.put("fallback.webOnly.analyzeError", SafeRedactor.traceLabelOrFallback(e.getMessage(), ""));
                     }
                 }
-                if ((webOnly == null || webOnly.isEmpty()) && webSearchRetriever != null) {
+                if ((webOnly == null || webOnly.isEmpty())
+                        && !WebSearchRetriever.hasTerminalProviderReceipt()
+                        && webSearchRetriever != null) {
                     TraceStore.inc("rag.dynamic.searchCalls");
                     webOnly = webSearchRetriever.retrieve(qObj);
                 }
@@ -484,13 +489,16 @@ final class ChatWebRetrievalStep {
                     fused = webOnly;
                     TraceStore.put("fallback.webOnly.count", webOnly.size());
                 }
+            } catch (java.util.concurrent.CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception e) {
                 TraceStore.put("fallback.webOnly.error", SafeRedactor.traceLabelOrFallback(e.getMessage(), ""));
             }
-        } else if ((fused == null || fused.isEmpty()) && webHardDownNow) {
+        } else if ((fused == null || fused.isEmpty()) && (webHardDownNow || terminalProviderReceipt)) {
             try {
                 TraceStore.put("fallback.webOnly.skipped", true);
-                TraceStore.put("fallback.webOnly.skipped.reason", "webHardDown");
+                TraceStore.put("fallback.webOnly.skipped.reason",
+                        terminalProviderReceipt ? "terminalProviderReceipt" : "webHardDown");
             } catch (Exception ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("fallback.webOnlySkippedTrace", ignore); }
         }
         return fused;

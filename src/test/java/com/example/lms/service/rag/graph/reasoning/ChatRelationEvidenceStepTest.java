@@ -118,4 +118,22 @@ class ChatRelationEvidenceStepTest {
     private static RagEvidenceMetadata citation(String marker, String url) {
         return new RagEvidenceMetadata(marker, "WEB", "private citation title", url, null, null, null, null, null, null);
     }
+
+    @Test
+    void corroboratedExperienceHintPrefersMultiLocatorOfficialAnchorOverLoneFirstUrl() {
+        var loneFirst = citation("W1", "https://supabase.com/docs/guides/storage");
+        var corroboratedA = citation("W2", "https://supabase.com/docs/guides/auth/passwords");
+        var corroboratedB = citation("W3", "https://supabase.com/docs/guides/auth/sessions");
+
+        var baseline = ChatRelationEvidenceStep.queries(
+                List.of(loneFirst, corroboratedA, corroboratedB), List.of(HOST));
+        assertThat(baseline.support()).isEqualTo("site:supabase.com storage design rationale requirements");
+
+        var guided = ChatRelationEvidenceStep.queries(
+                List.of(loneFirst, corroboratedA, corroboratedB),
+                List.of(HOST),
+                 java.util.Optional.of(com.example.lms.uaw.experience.ExecutionExperienceEvaluator.StrategyHint.PREFER_CORROBORATED_RELATION_ANCHOR));
+        assertThat(guided.support()).isEqualTo("site:supabase.com auth design rationale requirements");
+        assertThat(TraceStore.get("uaw.experience.applied")).isEqualTo(true);
+    }
 }

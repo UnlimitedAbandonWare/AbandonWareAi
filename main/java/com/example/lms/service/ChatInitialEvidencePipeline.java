@@ -43,7 +43,9 @@ final class ChatInitialEvidencePipeline {
     static Result run(Request request, RetrievalAccess retrieval, Runnable checkCancellation,
                       Function<String, Map<String, Set<String>>> rulesForQuery, IntSupplier defaultKeepN,
                       BiFunction<String, Boolean, CrossEncoderReranker> selectReranker) {
-        List<Content> fused = request.priorEvidence();
+        List<Content> admittedPriorEvidence = request.reusePriorEvidence() && request.priorEvidence() != null
+                ? request.priorEvidence() : List.of();
+        List<Content> fused = admittedPriorEvidence;
         Map<String, Object> metadata = request.metadata();
         // The RAG-only retrieval can replace metadata before the ranking step.
         boolean disableRerank = request.rerankDisabledByPlan()
@@ -53,8 +55,8 @@ final class ChatInitialEvidencePipeline {
             ChatRunExecutionContext.reportRagStage("source_search_started", "source search started");
             fused = ChatWebRetrievalStep.run(request.web(), retrieval.hybrid(), retrieval.analyzeWeb(),
                     retrieval.webSearch(), retrieval.optionalWebFallback());
-            if (!request.priorEvidence().isEmpty()) {
-                fused = java.util.stream.Stream.concat(fused.stream(), request.priorEvidence().stream())
+            if (!admittedPriorEvidence.isEmpty()) {
+                fused = java.util.stream.Stream.concat(fused.stream(), admittedPriorEvidence.stream())
                         .distinct().toList();
             }
         } else if (request.ragOnly() != null) {

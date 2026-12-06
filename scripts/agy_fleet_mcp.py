@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ import central_exec_coordinator as coord  # noqa: E402
 import devin_fleet_progress as progress  # noqa: E402
 import devin_fleet_rebalancer as rebalancer  # noqa: E402
 import devin_sol_evidence_packet as pkt  # noqa: E402
+import agy_fleet_mcp_core as mcp_core  # noqa: E402
 if __package__:
     from .codex_turn_start_cli import render_for_codemode
 else:
@@ -50,6 +52,8 @@ except ImportError:
 
 mcp = FastMCP("agy_fleet")
 _MODULE_MTIMES: dict[str, int] = {}
+_CORE_SHA256: str = ""
+_CORE_RELOAD_ERROR: str = ""
 _tool_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agy-mcp") if _mcp_sdk_path else None
 
 
@@ -67,7 +71,8 @@ def _register_tool(handler):
 
 
 def _record_initial_mtimes() -> None:
-    """Capture import-time mtimes so edits before the first tool call trigger reload."""
+    """Capture import-time mtimes and core SHA-256 so edits during long sessions hot-reload safely."""
+    global _CORE_SHA256
     for mod in (coord, progress, rebalancer, pkt):
         path_str = getattr(mod, "__file__", None)
         if not path_str:
@@ -76,13 +81,20 @@ def _record_initial_mtimes() -> None:
             _MODULE_MTIMES[path_str] = Path(path_str).stat().st_mtime_ns
         except OSError:
             continue
+    core_file = getattr(mcp_core, "__file__", None)
+    if core_file:
+        try:
+            _CORE_SHA256 = hashlib.sha256(Path(core_file).read_bytes()).hexdigest()
+        except OSError:
+            _CORE_SHA256 = ""
 
 
 _record_initial_mtimes()
 
 
 def _refresh_modules() -> None:
-    """Reload worker modules only when their underlying source file changed on disk."""
+    """Reload worker modules and atomically swap `mcp_core` after interface validation."""
+    global mcp_core, _CORE_SHA256, _CORE_RELOAD_ERROR
     for mod in (coord, progress, rebalancer, pkt):
         path_str = getattr(mod, "__file__", None)
         if not path_str:
@@ -95,6 +107,34 @@ def _refresh_modules() -> None:
         _MODULE_MTIMES[path_str] = mtime
         if prev is not None and mtime != prev:
             importlib.reload(mod)
+
+    core_file = getattr(mcp_core, "__file__", None)
+    if core_file:
+        try:
+            cur_sha = hashlib.sha256(Path(core_file).read_bytes()).hexdigest()
+        except OSError as exc:
+            _CORE_RELOAD_ERROR = f"core_unreadable:{type(exc).__name__}"
+            return
+        if cur_sha != _CORE_SHA256 or _CORE_RELOAD_ERROR:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("agy_fleet_mcp_core", core_file)
+            if spec is None or spec.loader is None:
+                _CORE_RELOAD_ERROR = "core_spec_unavailable"
+                return
+            cand = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(cand)
+                for req_fn in ("dispatch_continuity_selector", "commander_digest", "sentinel_delta_pulse"):
+                    if not callable(getattr(cand, req_fn, None)):
+                        raise AttributeError(f"missing_{req_fn}")
+            except Exception as exc:
+                # Preserve last known-good `mcp_core` for read queries; block mutations via `_CORE_RELOAD_ERROR`
+                _CORE_RELOAD_ERROR = f"{type(exc).__name__}:{str(exc)[:120]}"
+                return
+            sys.modules["agy_fleet_mcp_core"] = cand
+            mcp_core = cand
+            _CORE_SHA256 = cur_sha
+            _CORE_RELOAD_ERROR = ""
 
 
 def _resolve_repo_path(raw: str) -> Path:
@@ -148,11 +188,7 @@ def _run_script(
 
 def _coord_summary() -> dict[str, Any]:
     store = coord.Store(ROOT / "var" / "central-coord")
-    with store.mutex():
-        doc = store.load()
-        changed = coord.reap_stale(doc)
-        if changed.get("claimsReaped") or changed.get("portAuthReaped"):
-            store.save(doc)
+    doc = coord.read_status(store, read_only=True)
     claims = doc.get("claims") or []
     vqueue = doc.get("verifyQueue") or []
     pending_vq = [t for t in vqueue if t.get("state") == "pending"]
@@ -181,7 +217,14 @@ def _eye_dispatch_from_selector(selector: str, check_live: bool = False, cap_byt
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from scripts.orch.eye import query_eye
-    port_num = int(arg) if view in ("port", "server-guard") and arg.isdigit() else 0
+    if view in ("port", "server-guard"):
+        if not (arg.isascii() and arg.isdigit() and 1 <= len(arg) <= 5) or not (1 <= int(arg) <= 65535):
+            return {"ok": False, "error": f"invalid_eye_{view.replace('-', '_')}_port"}
+        port_num = int(arg)
+    else:
+        port_num = 0
+    if view == "delta" and arg and not (arg.isascii() and arg.isdigit() and len(arg) <= 12):
+        return {"ok": False, "error": "invalid_eye_delta_seq"}
     seq_num = int(arg) if view == "delta" and arg.isdigit() else 0
     res = query_eye(
         view,
@@ -197,9 +240,30 @@ def _eye_dispatch_from_selector(selector: str, check_live: bool = False, cap_byt
     return res
 
 
+def _campaign_dispatch_from_selector(selector: str) -> dict[str, Any] | None:
+    raw = str(selector or "").strip()
+    if not raw.lower().startswith("campaign:"):
+        return None
+    target = raw.split(":", 1)[1].strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", target):
+        return {"ok": False, "error": "invalid_campaign_selector"}
+    try:
+        import agy_continuous_engine as c_eng
+        return c_eng.campaign_pulse_digest(target)
+    except Exception as exc:
+        return {"ok": False, "error": f"campaign_unavailable:{type(exc).__name__}"}
+
+
 @_register_tool
 def agy_turn_cockpit(focus: str = "", target_paths: str = "", check_live: bool = False) -> dict[str, Any]:
-    """Return a <1.4KB cockpit packet including optional scoped Git experience (or 'eye:<view>' common observation)."""
+    """Return a <1.4KB cockpit packet including optional scoped Git experience (or 'eye:<view>' / 'campaign:<id>' / 'continuity:<binding>')."""
+    _refresh_modules()
+    cont_res = mcp_core.dispatch_continuity_selector(focus, ROOT, cap_bytes=COCKPIT_MAX_BYTES - 40)
+    if cont_res is not None:
+        return cont_res
+    camp_res = _campaign_dispatch_from_selector(focus)
+    if camp_res is not None:
+        return camp_res
     eye_res = _eye_dispatch_from_selector(focus, check_live=check_live, cap_bytes=COCKPIT_MAX_BYTES - 40)
     if eye_res is not None:
         return eye_res
@@ -314,10 +378,16 @@ def agy_fleet_launch(
     auto_sol_fallback: bool = False,
     max_sol_fallback: int = 2,
     worktree_root: str = "",
+    execution_owner: str = "",
 ) -> dict[str, Any]:
-    """Bind new managed manifests to Codex by default, or use the existing explicit launch mode."""
+    """Bind or advance managed manifests under Antigravity ('agy') or Codex ('codex') ownership."""
     _refresh_modules()
+    if _CORE_RELOAD_ERROR:
+        return {"ok": False, "status": "HOLD", "reason": "mcp-core-reload-failed", "detail": _CORE_RELOAD_ERROR}
     p = _resolve_repo_path(plan_path)
+    req_owner = str(execution_owner or "").strip().lower()
+    if req_owner and req_owner not in {"agy", "codex"}:
+        return {"ok": False, "reason": "invalid-execution-owner"}
     if progress.is_progress_path(manifest_path):
         if worktree_root.strip():
             return {"ok": False, "reason": "progress-worktree-must-be-in-plan"}
@@ -331,10 +401,15 @@ def agy_fleet_launch(
                              or p != p.resolve() or not p.name.endswith(".plan.json")):
             return {"ok": False, "reason": "codex-handoff-plan-scope"}
         kind, saved = _sniff_manifest_kind(manifest)
-        codex_owned = kind == "progress" and saved.get("executionOwner") == "codex"
+        codex_owned = kind == "progress" and saved.get("executionOwner") == "codex" and req_owner != "agy"
         if handoff_only is None:
-            handoff_only = auto_handoff and (codex_owned or not manifest.exists())
+            if req_owner == "agy":
+                handoff_only = False
+            else:
+                handoff_only = auto_handoff and (codex_owned or not manifest.exists())
         args = ["advance", "--plan", str(p), "--manifest", str(manifest), "--agy-intake"]
+        if req_owner:
+            args.extend(["--execution-owner", req_owner])
         if handoff_only:
             args.append("--handoff-only")
         requested_sol_policy = _normalized_sol_fallback_policy(max_sol_fallback) if auto_sol_fallback else None
@@ -358,7 +433,7 @@ def agy_fleet_launch(
             except (OSError, ValueError, KeyError, AttributeError, TypeError):
                 return {"ok": False, "reason": "progress-manifest-unreadable"}
         else:
-            result = _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=180))
+            result = _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=210))
         if auto_handoff and result.get("ok") and result.get("status") == "CONTINUE":
             try:
                 result["handoff"] = progress.start_handoff(ROOT, manifest)
@@ -369,7 +444,7 @@ def agy_fleet_launch(
                     result["status"] = "HOLD"
                     result["reason"] = "supervisor-start-unavailable"
         return result
-    if instruction_ref or sol_review_task or handoff_only or auto_sol_fallback:
+    if instruction_ref or sol_review_task or handoff_only or auto_sol_fallback or req_owner:
         return {"ok": False, "reason": "context-recovery-requires-progress-manifest"}
     args = ["launch", "--plan", str(p), "--max-workers", str(int(max_workers))]
     if fleet_id.strip():
@@ -406,37 +481,7 @@ def _progress_digest(response: dict[str, Any]) -> dict[str, Any]:
 
 def _commander_digest(path: Path, state: dict[str, Any]) -> dict[str, Any]:
     """Read a decision receipt from the existing manifest without advancing the fleet."""
-    if state.get("executionOwner") != "codex":
-        return {"ok": False, "reason": "commander-requires-codex-owner"}
-    report = progress.report(path, state)
-    supervisor = report.get("supervisor") or {}
-    age = supervisor.get("ageSec")
-    live = (supervisor.get("manifest") == str(path) and supervisor.get("status") == "RUNNING"
-            and supervisor.get("pidAlive") is True and supervisor.get("stale") is False
-            and type(age) is int and age >= 0)
-    status = report["status"]
-    finalization = state.get("finalization") or {}
-    review = report.get("solReview") or {}
-    if status == "READY_FOR_REVIEW":
-        accepted = (finalization.get("ok") is True and finalization.get("status") == "FINALIZED"
-                    and review.get("stage") == "PASS")
-        action = "REVIEW_FINAL_ACCEPTANCE" if accepted else "SOL_ACCEPTANCE_REQUIRED"
-    elif status == "CONTINUE":
-        action = "WAIT_FOR_DECISION" if live else "RECONCILE_SUPERVISOR"
-    else:
-        action = "REVIEW_BLOCKER"
-    counts = report["detailedCounts"]
-    jobs = report["jobs"].values()
-    return {
-        "ok": True, "manifest": path.relative_to(ROOT).as_posix(), "executionOwner": "codex",
-        "status": status, "nextAction": action, "supervisorRunning": live,
-        "reviewReceiptGaps": len(report.get("reviewReceiptGaps", [])),
-        "counts": {**{key: counts.get(key, 0) for key in
-                      ("total", "registered", "pending", "running", "terminal", "accepted",
-                       "satisfied", "unrepairedFailures", "blocked", "blocked4xx", "solFallbackPassed")},
-                   "started": sum(job.get("started") is True for job in jobs),
-                   "resultReceipts": sum(bool(job.get("resultSha256")) for job in jobs)},
-    }
+    return mcp_core.commander_digest(ROOT, path, state, progress)
 
 
 def _sniff_manifest_kind(m_path: Path) -> tuple[str, dict[str, Any] | None]:
@@ -463,6 +508,9 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
     commander = manifest_path.startswith("commander:")
     if decision_since is not None and not commander:
         return {"ok": False, "reason": "decision-cursor-requires-commander"}
+    camp_res = _campaign_dispatch_from_selector(manifest_path)
+    if camp_res is not None:
+        return camp_res
     eye_res = _eye_dispatch_from_selector(manifest_path, check_live=not compact, cap_bytes=2400 if compact else 6000)
     if eye_res is not None:
         return eye_res
@@ -484,6 +532,8 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
                 raise ValueError("manifest-schema-mismatch")
             if commander:
                 if decision_since is not None:
+                    if str(decision_since).startswith("sentinel:"):
+                        return mcp_core.sentinel_delta_pulse(ROOT, m_path, doc, str(decision_since).split(":", 1)[1].strip())
                     from devin_fleet_supervisor_helper import project_progress_manifest_digest
                     return project_progress_manifest_digest(m_path, decision_since=decision_since, document=doc)
                 return _commander_digest(m_path, doc)
@@ -720,13 +770,15 @@ def agy_fleet_finalize(
 ) -> dict[str, Any]:
     """Finalize a legacy or progress manifest or advance a pinned plan and collect its new receipts."""
     _refresh_modules()
+    if _CORE_RELOAD_ERROR:
+        return {"ok": False, "status": "HOLD", "reason": "mcp-core-reload-failed", "detail": _CORE_RELOAD_ERROR}
     m_path = _resolve_repo_path(manifest_path)
     if continuation_plan:
         if verify_chat or dry_run:
             return {"ok": False, "reason": "continuation-conflicting-options"}
         plan = _resolve_repo_path(continuation_plan)
         args = ["advance", "--plan", str(plan), "--manifest", str(m_path), "--agy-intake"]
-        return _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=180))
+        return _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=210))
     if not m_path.is_file():
         return {"ok": False, "error": f"manifest_not_found:{m_path}"}
     args = ["finalize", "--manifest", str(m_path), "--rollup"]

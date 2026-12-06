@@ -53,36 +53,37 @@ public final class QueryRiskClassifier {
             "암호", "암묵", "암기", "암산", "암시", "암실", "암석", "암벽", "암전", "암시장", "암표"
     };
 
-    private static final String[] TECH_DIAGNOSTIC_MARKERS = {
-            "서버", "네트워크", "시스템", "인프라", "클라이언트", "데이터베이스", "컨테이너", "노드",
-            "운영 진단", "운영진단", "성능 진단", "성능진단", "앱 진단", "앱진단", "웹 진단", "웹진단",
-            "디버그", "디버깅", "로그", "장애", "오류", "에러", "버그", "트레이스", "코드", "빌드",
-            "포트", "연결 진단", "연결진단", "파이프라인", "런타임", "응답 지연", "메모리 누수"
-    };
+    private static final Pattern SAFE_TECH_JINDAN_BEFORE = Pattern.compile(
+            "(?:(?:서버|시스템|네트워크|서비스|클라이언트|데이터베이스|컨테이너|노드|통신|접속|연결|인프라|운영|빌드|배포|앱|웹)\\s*장애"
+                    + "|서버|네트워크|시스템|인프라|클라이언트|데이터베이스|컨테이너|노드|운영|성능|보안|앱|웹"
+                    + "|디버그|디버깅|로그|오류|에러|버그|트레이스|코드|빌드|포트|연결|파이프라인|런타임|지연|누수)\\s*$"
+    );
     private static final String[] MEDICAL_CONTEXT_MARKERS = {
             "환자", "병명", "질환", "당뇨", "고혈압", "혈압", "혈당", "통증", "발열",
             "골절", "염증", "감염", "폐렴", "빈혈", "우울", "공황", "치매", "뇌졸중", "심근경색", "알레르기",
+            "비염", "축농증", "중이염", "위염", "장염", "간염", "관절염", "천식", "아토피", "대상포진", "디스크", "통풍", "갑상선",
             "검진", "검사 결과", "초기", "말기", "입원", "진료", "내과", "외과", "자가진단", "자가 진단"
     };
 
     private static final String[] FINANCIAL_OPTION_FUTURES_MARKERS = {
             "콜옵션", "풋옵션", "선물옵션", "스톡옵션", "바이너리옵션", "옵션거래", "선물거래",
-            "코스피", "코스닥", "나스닥", "국채", "원유", "금선물", "환율", "지수",
+            "코스피", "코스닥", "나스닥", "국채", "원유", "금선물", "환율", "지수", "외환", "통화", "금리",
             "만기", "행사가", "매수", "매도", "손익", "증거금", "레버리지", "파생", "체결", "호가", "거래",
-            "헤지", "프리미엄", "포지션", "차익"
+            "헤지", "프리미엄", "포지션", "차익", "시세"
     };
-    private static final String[] SAFE_OPTION_CONTEXT_MARKERS = {
-            "설정", "알림", "실행", "검색", "화면", "메뉴", "기능", "표시", "저장",
-            "빌드", "컴파일", "명령", "플래그", "파라미터", "인자", "속성", "선택",
-            "포장", "배송", "색상", "사이즈", "차량", "조합", "파티", "장비",
-            "그래픽", "사운드", "언어", "모델", "라우팅", "스레드", "인터페이스",
-            "앱 설정", "앱 옵션", "서버 설정", "서버 옵션", "브라우저 설정", "브라우저 옵션"
-    };
-    private static final String[] SAFE_GIFT_CONTEXT_MARKERS = {
-            "생일", "집들이", "기념일", "크리스마스", "명절", "추석", "설날",
-            "졸업", "입학", "결혼", "부모님", "친구", "선물 추천", "선물추천",
-            "선물 포장", "선물포장", "선물 세트", "선물세트", "선물하기", "선물용", "선물 상자", "답례"
-    };
+    private static final Pattern SAFE_UI_OPTION_BEFORE = Pattern.compile(
+            "(?:설정|알림|실행|검색|화면|메뉴|기능|표시|저장|빌드|컴파일|명령|플래그|파라미터|인자|속성|선택"
+                    + "|포장|배송|색상|사이즈|차량|조합|파티|장비|그래픽|사운드|언어|모델|라우팅|스레드|인터페이스)\\s*$"
+    );
+    private static final Pattern SAFE_UI_OPTION_AFTER = Pattern.compile(
+            "^\\s*(?:설정|창|메뉴|화면|버튼|목록|값|플래그|인자|파라미터)(?:$|[^가-힣a-z0-9]|[을를이가은는의에로과와도만])"
+    );
+    private static final Pattern SAFE_GIFT_BEFORE = Pattern.compile(
+            "(?:생일|집들이|기념일|크리스마스|명절|추석|설날|졸업|입학|결혼|부모님|친구|연말|승진|출산|답례)\\s*$"
+    );
+    private static final Pattern SAFE_GIFT_AFTER = Pattern.compile(
+            "^\\s*(?:추천|포장|세트|하기|용|상자|가게|고르기|준비)(?:$|[^가-힣a-z0-9]|[을를이가은는의에로과와도만해보])"
+    );
     private static final Pattern CLAUSE_BOUNDARY_PATTERN = Pattern.compile(
             "[,;/\\n.?!·|()\\[\\]]|\\s+(?:및|그리고|또는|혹은|아니면|반면)\\s+|[가-힣0-9a-z](?:과|와|이나|하고|하며|이고|며|지만)\\s+"
     );
@@ -208,27 +209,32 @@ public final class QueryRiskClassifier {
     }
 
     private static boolean isSafeJindanOccurrence(String q, int idx) {
-        String clause = localClauseAround(q, idx, 2, 20, 16);
+        String clause = localClauseAround(q, idx, 2, 24, 16);
         if (containsAny(q, MEDICAL_CONTEXT_MARKERS) || containsAny(clause, MEDICAL_CONTEXT_MARKERS)) {
             return false;
         }
-        return containsAny(clause, TECH_DIAGNOSTIC_MARKERS);
+        String prefix = q.substring(Math.max(0, idx - 24), idx);
+        return SAFE_TECH_JINDAN_BEFORE.matcher(prefix).find();
     }
 
     private static boolean isSafeOptionOccurrence(String q, int idx) {
-        String clause = localClauseAround(q, idx, 2, 20, 16);
+        String clause = localClauseAround(q, idx, 2, 24, 16);
         if (containsAny(clause, FINANCIAL_OPTION_FUTURES_MARKERS)) {
             return false;
         }
-        return containsAny(clause, SAFE_OPTION_CONTEXT_MARKERS);
+        String prefix = q.substring(Math.max(0, idx - 20), idx);
+        String suffix = q.substring(Math.min(q.length(), idx + 2), Math.min(q.length(), idx + 14));
+        return SAFE_UI_OPTION_BEFORE.matcher(prefix).find() || SAFE_UI_OPTION_AFTER.matcher(suffix).find();
     }
 
     private static boolean isSafeSunmulOccurrence(String q, int idx) {
-        String clause = localClauseAround(q, idx, 2, 20, 16);
+        String clause = localClauseAround(q, idx, 2, 24, 16);
         if (containsAny(clause, FINANCIAL_OPTION_FUTURES_MARKERS)) {
             return false;
         }
-        return containsAny(clause, SAFE_GIFT_CONTEXT_MARKERS);
+        String prefix = q.substring(Math.max(0, idx - 20), idx);
+        String suffix = q.substring(Math.min(q.length(), idx + 2), Math.min(q.length(), idx + 14));
+        return SAFE_GIFT_BEFORE.matcher(prefix).find() || SAFE_GIFT_AFTER.matcher(suffix).find();
     }
 
     private static String localClauseAround(String q, int idx, int tokenLen, int maxBefore, int maxAfter) {

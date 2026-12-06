@@ -518,16 +518,24 @@ public class SearchDecisionService {
         TraceStore.putIfAbsent("chat.search.freshnessState", "NOT_APPLICABLE");
     }
 
+    public record PublicChatDecision(SearchDecision effective, DynamicRagRoute baseRoute) {}
+
     /**
      * Public {@code /chat} {@link SearchMode#AUTO} entry with default 1-query light web search insurance
      * for non-trivial concepts, unfamiliar terms, and open questions while skipping greetings, arithmetic,
      * pure text transformations, private/session-local turns, and explicit search opt-outs.
      */
     public SearchDecision decideForPublicChatSurface(String query, SearchMode mode, Integer topK) {
+        return decideForPublicChatSurfaceWithBase(query, mode, topK).effective();
+    }
+
+    public PublicChatDecision decideForPublicChatSurfaceWithBase(String query, SearchMode mode, Integer topK) {
         ConstraintRoutingResolver resolver = new ConstraintRoutingResolver();
         RoutingConstraintDecision constraint = resolver.resolveForPublicChat(query, mode == null ? SearchMode.AUTO : mode);
         recordConstraintTrace(constraint);
         SearchDecision base = decide(query, mode, null, topK, false, false, false);
+        DynamicRagRoute baseRoute = base.route() == null ? DynamicRagRoute.DIRECT_ANSWER : base.route();
+        TraceStore.put("chat.search.baseRoute", baseRoute.name());
         // Priority Level 1 (PII/Sensitive) and Priority Level 2 (explicit turn-level no-search text)
         // override even FORCE_LIGHT / FORCE_DEEP so FORBIDDEN never returns shouldSearch=true.
         boolean privacyBlocked = query != null && (com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)
@@ -537,8 +545,8 @@ public class SearchDecisionService {
             traceDynamicRouteMetadata(DynamicRagRoute.DIRECT_ANSWER);
             recordSkippedWebSearchTrace();
             String blockReason = explicitTextOptOut ? "explicit_no_search_opt_out" : "self_contained_task";
-            return new SearchDecision(false, SearchDecision.Depth.LIGHT, base.providers(),
-                    base.topK(), blockReason, DynamicRagRoute.DIRECT_ANSWER, constraint);
+            return new PublicChatDecision(new SearchDecision(false, SearchDecision.Depth.LIGHT, base.providers(),
+                    base.topK(), blockReason, DynamicRagRoute.DIRECT_ANSWER, constraint), DynamicRagRoute.DIRECT_ANSWER);
         }
         if (mode != null && mode != SearchMode.AUTO) {
             if (!base.shouldSearch()) {
@@ -546,13 +554,13 @@ public class SearchDecisionService {
             } else {
                 traceDynamicRouteMetadata(base.route());
             }
-            return new SearchDecision(base.shouldSearch(), base.depth(), base.providers(),
-                    base.topK(), base.reason(), base.route(), constraint);
+            return new PublicChatDecision(new SearchDecision(base.shouldSearch(), base.depth(), base.providers(),
+                    base.topK(), base.reason(), base.route(), constraint), baseRoute);
         }
         if (base.shouldSearch()) {
             traceDynamicRouteMetadata(base.route());
-            return new SearchDecision(true, base.depth(), base.providers(),
-                    base.topK(), base.reason(), base.route(), constraint);
+            return new PublicChatDecision(new SearchDecision(true, base.depth(), base.providers(),
+                    base.topK(), base.reason(), base.route(), constraint), baseRoute);
         }
         if ((constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.REQUIRED
                 || constraint.ragConstraint() == RoutingConstraintDecision.TriConstraint.REQUIRED)
@@ -565,21 +573,21 @@ public class SearchDecisionService {
             String forcedReason = forcedRoute == DynamicRagRoute.GRAPH_RAG ? "multi_hop_relation"
                     : forcedRoute == DynamicRagRoute.WEB_SEARCH_RAG ? "current_or_verified_fact" : "bounded_factual_lookup";
             traceDynamicRouteMetadata(forcedRoute);
-            return new SearchDecision(true, forcedDepth, base.providers(),
-                    forcedRoute.limitTopK(base.topK()), forcedReason, forcedRoute, constraint);
+            return new PublicChatDecision(new SearchDecision(true, forcedDepth, base.providers(),
+                    forcedRoute.limitTopK(base.topK()), forcedReason, forcedRoute, constraint), baseRoute);
         }
         if (!shouldAdmitDefaultPublicAutoLightWebSearch(query, mode, base)) {
             traceDynamicRouteMetadata(base.route());
             recordSkippedWebSearchTrace();
-            return new SearchDecision(false, base.depth(), base.providers(),
-                    base.topK(), base.reason(), base.route(), constraint);
+            return new PublicChatDecision(new SearchDecision(false, base.depth(), base.providers(),
+                    base.topK(), base.reason(), base.route(), constraint), baseRoute);
         }
         int cappedTopK = Math.max(1, Math.min(DynamicRagRoute.LITE_RAG.limitTopK(base.topK()), 4));
         traceDynamicRouteMetadata(DynamicRagRoute.LITE_RAG);
         TraceStore.put("chat.search.defaultLightAdmitted", true);
         TraceStore.put("chat.search.freshnessState", "LIGHT_INSURANCE");
-        return new SearchDecision(true, SearchDecision.Depth.LIGHT, base.providers(),
-                cappedTopK, "default_public_auto_light_search", DynamicRagRoute.LITE_RAG, constraint);
+        return new PublicChatDecision(new SearchDecision(true, SearchDecision.Depth.LIGHT, base.providers(),
+                cappedTopK, "default_public_auto_light_search", DynamicRagRoute.LITE_RAG, constraint), baseRoute);
     }
 
     private static void recordConstraintTrace(RoutingConstraintDecision c) {

@@ -358,6 +358,9 @@ TRIGGERS = [
         "intent": "git-experience-recall",
         "skill": "demo1-git-readonly-safe",
         "primary": 'python -B scripts/git_experience_recall.py --ask "<query>" --limit 3 --compact',
+        "fallbacks": [
+            'python -B scripts/git_experience_recall.py --ask "<query>" --limit 3 --dedupe-provenance --compact',
+        ],
         "optionalCheck": ["scripts/git_experience_recall.py"],
         "syntax": "Use scoped experience recall before scanning repository history.",
     },
@@ -1260,7 +1263,7 @@ TRIGGERS = [
         "primary": ("python -B scripts/codex_efficiency_audit.py "
                     "--days <N> --json"),
         "fallbacks": [
-            "python -B scripts/codex_session_friction.py --days <N> --pretty",
+            "python -B scripts/codex_session_friction.py --days <N> --tool-summary --incremental --pretty",
             "python -B scripts/codex_session_read_stats.py --days <N> --top 15 --json",
         ],
         "check": ["scripts/codex_efficiency_audit.py",
@@ -2980,7 +2983,7 @@ RECIPES = {
         "why": ("세션 마찰·효율·읽기 지표 1회 bounded 감사 — 반복 루프 금지, "
                 "집계 수치만 보고"),
         "fallbacks": ["python -B scripts/codex_session_friction.py "
-                      "--days 3 --pretty"],
+                      "--days 3 --tool-summary --incremental --pretty"],
     },
     "git-inspect": {
         "aliases": ["git-readonly", "git-readonly-safe", "safe-git",

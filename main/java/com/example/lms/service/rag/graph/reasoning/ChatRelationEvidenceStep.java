@@ -10,6 +10,7 @@ import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.service.web.BraveSearchResult;
 import com.example.lms.service.web.BraveSearchService;
+import com.example.lms.uaw.experience.ExecutionExperienceEvaluator.StrategyHint;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
@@ -21,10 +22,14 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -40,7 +45,7 @@ public final class ChatRelationEvidenceStep {
     private static final long MAX_ROUND_MS = 1_500;
     private static final Set<String> PATH_SECTIONS = Set.of("docs", "documentation", "guide", "guides", "reference",
             "api", "manual", "support", "learn", "index", "html", "overview", "introduction", "latest",
-            "articles", "resources", "version", "release");
+            "articles", "resources", "version", "release", "en", "current", "tutorial", "tutorials", "javase");
 
     enum Outcome { FOUND, EMPTY, UNAVAILABLE, DEADLINE }
 
@@ -69,6 +74,12 @@ public final class ChatRelationEvidenceStep {
 
     public List<Content> expand(String question, String citationQuery, List<Content> input, List<String> officialHosts,
             RagEvidenceAttributionService attribution, long availableMillis) {
+        return expand(question, citationQuery, input, officialHosts, attribution, availableMillis, Optional::empty);
+    }
+
+    public List<Content> expand(String question, String citationQuery, List<Content> input, List<String> officialHosts,
+            RagEvidenceAttributionService attribution, long availableMillis,
+            Supplier<Optional<StrategyHint>> hintSupplier) {
         var guard = GuardContextHolder.get();
         if (blockWebSearch || guard != null && (guard.isSensitiveTopic() || guard.isWebRateLimited()
                 || guard.planBool("privacy.boundary.block-web-search", false))) {
@@ -81,6 +92,10 @@ public final class ChatRelationEvidenceStep {
         }
         if (availableMillis < 400 || attribution == null || Thread.currentThread().isInterrupted()) {
             TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "insufficient_budget");
+            return input;
+        }
+        if (com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "terminal_provider_receipt");
             return input;
         }
         if (!brave.isEnabled() || brave.isQuotaExhausted() || brave.isCoolingDown()) {
@@ -102,7 +117,8 @@ public final class ChatRelationEvidenceStep {
         }
         List<String> allowedHosts = officialHosts == null || officialHosts.isEmpty()
                 ? admittedHosts(citations, input) : officialHosts;
-        Queries queries = queries(citations, allowedHosts);
+        Optional<StrategyHint> activeHint = hintSupplier == null ? Optional.empty() : hintSupplier.get();
+        Queries queries = queries(citations, allowedHosts, activeHint);
         if (queries == null || !budget.tryRelationPair(queries.support(), queries.refute())) {
             TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "no_query_or_pair_budget");
             return input;
@@ -143,13 +159,30 @@ public final class ChatRelationEvidenceStep {
     }
 
     static Queries queries(List<RagEvidenceMetadata> evidence, List<String> officialHosts) {
+        return queries(evidence, officialHosts, Optional.empty());
+    }
+
+    static Queries queries(List<RagEvidenceMetadata> evidence, List<String> officialHosts, Optional<StrategyHint> hint) {
         if (evidence == null || officialHosts == null || officialHosts.isEmpty()) return null;
-        for (var citation : evidence) {
+        record AnchorCandidate(String host, String topic, int hostOrder, int firstIndex) {}
+        List<AnchorCandidate> ordered = new ArrayList<>();
+        Map<String, Set<String>> distinctLocatorsByAnchor = new LinkedHashMap<>();
+        Map<String, AnchorCandidate> firstByAnchor = new LinkedHashMap<>();
+        for (int idx = 0; idx < evidence.size(); idx++) {
+            var citation = evidence.get(idx);
             if (citation == null) continue;
             URI source = publicUri(citation.source());
             if (source == null || !"WEB".equals(citation.kind())) continue;
             String host = source.getHost().toLowerCase(Locale.ROOT);
-            if (officialHosts.stream().noneMatch(allowed -> allowed != null && host.equalsIgnoreCase(allowed.strip()))) continue;
+            int hostOrder = -1;
+            for (int h = 0; h < officialHosts.size(); h++) {
+                String allowed = officialHosts.get(h);
+                if (allowed != null && host.equalsIgnoreCase(allowed.strip())) {
+                    hostOrder = h;
+                    break;
+                }
+            }
+            if (hostOrder < 0) continue;
             String topic = Arrays.stream(source.getRawPath().toLowerCase(Locale.ROOT).split("/"))
                     .map(part -> part.replaceFirst("\\.(?:html?|md|aspx?)$", ""))
                     .filter(part -> part.matches("[a-z]{2,18}(?:-[a-z]{2,18}){0,2}"))
@@ -157,11 +190,32 @@ public final class ChatRelationEvidenceStep {
                             && !part.matches("(?:private|internal|secret|token|account|user)(?:-.*)?"))
                     .findFirst().orElse(null);
             if (topic == null) continue;
-            String scope = "site:" + host + " " + topic;
-            return new Queries(host, scope + " design rationale requirements",
-                    scope + " limitations exceptions known issues");
+            String anchorKey = host + "|" + topic;
+            String normalizedLocator = host + source.getRawPath().replaceAll("/+$", "").toLowerCase(Locale.ROOT);
+            distinctLocatorsByAnchor.computeIfAbsent(anchorKey, ignored -> new LinkedHashSet<>()).add(normalizedLocator);
+            if (!firstByAnchor.containsKey(anchorKey)) {
+                AnchorCandidate candidate = new AnchorCandidate(host, topic, hostOrder, idx);
+                firstByAnchor.put(anchorKey, candidate);
+                ordered.add(candidate);
+            }
         }
-        return null;
+        if (ordered.isEmpty()) return null;
+        AnchorCandidate defaultFirst = ordered.get(0);
+        AnchorCandidate chosen = defaultFirst;
+        if (hint != null && hint.orElse(null) == StrategyHint.PREFER_CORROBORATED_RELATION_ANCHOR && ordered.size() > 1) {
+            chosen = ordered.stream().max((a, b) -> {
+                int countA = distinctLocatorsByAnchor.getOrDefault(a.host() + "|" + a.topic(), Set.of()).size();
+                int countB = distinctLocatorsByAnchor.getOrDefault(b.host() + "|" + b.topic(), Set.of()).size();
+                if (countA != countB) return Integer.compare(countA, countB);
+                if (a.hostOrder() != b.hostOrder()) return Integer.compare(b.hostOrder(), a.hostOrder());
+                return Integer.compare(b.firstIndex(), a.firstIndex());
+            }).orElse(defaultFirst);
+            boolean changedOrder = !(chosen.host().equals(defaultFirst.host()) && chosen.topic().equals(defaultFirst.topic()));
+            TraceStore.put("uaw.experience.applied", changedOrder);
+        }
+        String scope = "site:" + chosen.host() + " " + chosen.topic();
+        return new Queries(chosen.host(), scope + " design rationale requirements",
+                scope + " limitations exceptions known issues");
     }
 
     private static List<String> admittedHosts(List<RagEvidenceMetadata> citations, List<Content> input) {

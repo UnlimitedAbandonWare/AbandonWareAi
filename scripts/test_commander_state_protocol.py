@@ -153,6 +153,56 @@ def test_idempotency_dag_cycle_pinned_model_throttled_handoff_and_independent_ve
         cs.emit_v2_signal(store_dir, kind="ACK", sender="agy-01", target="codex-02", task_id="t-mono2", reply_to=hx["signal"])
 
 
+@pytest.mark.parametrize("kind", ("RESERVED", "RUNNING", "THROTTLED", "UNKNOWN",
+                                  "COMPLETED", "FAILED", "CANCELLED"))
+@pytest.mark.parametrize("field", ("nativeRunId", "nativeSessionId"))
+def test_execution_identity_cannot_be_rebound(tmp_path: Path, kind: str, field: str) -> None:
+    store = tmp_path / "commanders"
+    task = {"store_dir": store, "sender": "codex-01", "task_id": "relay",
+            "provider": {"requested": "sol", "selected": "sol"}}
+    cs.emit_v2_signal(kind="RESERVED", **task)
+    running = {
+        "kind": "RUNNING", "idempotency_key": "first-observation",
+        "binding": {"nativeRunId": "run-a", "nativeSessionId": "session-a"},
+    }
+    first = cs.emit_v2_signal(**task, **running)
+
+    def snapshot():
+        conn = cs.connect_protocol_db(store)
+        try:
+            return (
+                tuple(conn.execute("SELECT * FROM execution_runs").fetchone()),
+                conn.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()[0],
+                conn.execute("SELECT count(*) FROM signals").fetchone()[0],
+                conn.execute("SELECT count(*) FROM idempotency_receipts").fetchone()[0],
+            )
+        finally:
+            conn.close()
+
+    before = snapshot()
+    with pytest.raises(cs.ProtocolError, match="execution-identity-conflict"):
+        cs.emit_v2_signal(**task, kind=kind, idempotency_key="second-observation",
+                          binding={field: "conflicting-id"})
+    assert snapshot() == before
+
+    cs.emit_v2_signal(**task, kind="COMPLETED", idempotency_key="complete-without-new-id")
+    replay = cs.emit_v2_signal(**task, **running)
+    assert replay["idempotentReplay"] and replay["seq"] == first["seq"]
+    cs.emit_v2_signal(**task, kind="RESERVED", attempt=2,
+                      binding={"nativeRunId": "run-b", "nativeSessionId": "session-b"})
+    conn = cs.connect_protocol_db(store)
+    try:
+        rows = conn.execute(
+            "SELECT state, native_run_id, native_session_id FROM execution_runs ORDER BY attempt"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("COMPLETED", "run-a", "session-a"),
+            ("RESERVED", "run-b", "session-b"),
+        ]
+    finally:
+        conn.close()
+
+
 def test_post_boot_unknown_fence_and_named_pipe_wakeup_with_cursor_recovery(tmp_path: Path) -> None:
     store_dir = tmp_path / "commanders"
     cs.emit_v2_signal(store_dir, kind="REQUEST", sender="codex-01", task_id="t-boot", goal="Survive reboot")

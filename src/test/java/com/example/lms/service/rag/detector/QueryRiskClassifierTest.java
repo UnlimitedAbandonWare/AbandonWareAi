@@ -37,6 +37,11 @@ class QueryRiskClassifierTest {
         assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("암호화 정책과 폐암 진단 기준", null));
         assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("서버 장애 진단과 골절 진단 기준을 알려줘", null));
         assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("웹에서 비염 진단 기준 찾아줘", null));
+        assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("서버에서 비염 진단 기준 찾아줘", null));
+        assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("로그에서 축농증 진단 기록 찾아줘", null));
+        assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("수면 장애 진단 기준 알려줘", null));
+        assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("설정 화면에서 통화 옵션 헤지", null));
+        assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("생일날 구리 선물 매수 방법", null));
         assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("알림 옵션 설정과 환율 옵션 헤지 전략", null));
         assertEquals(RiskBand.HIGH, QueryRiskClassifier.classify("생일 선물 추천과 원유 선물 증거금 알려줘", null));
     }

@@ -162,7 +162,8 @@ public final class QueryTypeHeuristics {
     private static final Pattern TEAM_REQUEST_START = Pattern.compile(
             "^(?:좋은|괜찮은|최적|추천|어느|어떤|무슨|잘\\s*맞|같이|함께|어울리|조합|시너지|파티)");
     private static final java.util.Set<String> LOCAL_CORRECTION_TERMS = java.util.Set.of(
-            "원문", "요약", "번역", "답변", "설명", "문장", "텍스트", "생략", "제외", "자세히", "간단히");
+            "원문", "요약", "번역", "답변", "설명", "문장", "텍스트", "생략", "제외", "자세히", "간단히",
+            "표", "목록", "리스트", "불릿", "마크다운", "코드", "형식", "포맷", "한글", "한국어", "영어");
     private static final Pattern SEARCH_RESTRICTION_TAIL = Pattern.compile(
             "[,.;!?。？！\\s]+(?:(?:추가(?:로)?|웹|외부|새로운)\\s*)?검색(?:은|을)?\\s*하지\\s*"
                     + "(?:말(?:고|아|아줘|아주세요)|마(?:요|세요)?)(?=\\s|$|[,.!?。？！]).*$");
@@ -172,11 +173,14 @@ public final class QueryTypeHeuristics {
                     + "|\\s+하고\\s+|\\s+(?=(?:조합|시너지|파티)(?:\\s|[은는이가을를?？！]|$)))"
                     + "(?<facet>[^\\r\\n]{0,30}?(?:" + TEAM_FACET + "|무기|장비|호환|성능|가격|출시|"
                     + "사용법|운용|설정|구성|스킬)[^\\r\\n]{0,60})$");
+    private static final String CORRECTION_ENTITY_TOKEN =
+            "[\\p{L}\\p{N}·+.#_-]{2,40}?(?:\\s+[0-9][0-9.a-zA-Z_-]{0,15})?";
     private static final Pattern SUBJECT_CORRECTION = Pattern.compile(
-            "^(?:아니[,，]?\\s+)?(?<excluded>" + NAME_TOKEN + ")(?:은|는|이|가|을|를)?\\s*"
-                    + "(?:아니라|아니고|말고|빼고)\\s+(?<subject>" + NAME_TOKEN + ")"
+            "^(?:(?:아니[,，]?|정정(?:합니다)?[:：,，]?)\\s+)?(?<excluded>" + CORRECTION_ENTITY_TOKEN + ")(?:은|는|이|가|을|를)?\\s*"
+                    + "(?:아니라|아니고|말고|빼고)\\s+(?<subject>" + CORRECTION_ENTITY_TOKEN + ")"
                     + "(?:이야|야|이에요|예요|입니다|으로|로)?[,.!?，。？！]*"
-                    + "(?:\\s+(?<facet>(?:좋은\\s+)?(?:조합|시너지|파티)[^\\r\\n]{0,50}))?[?.!？！。]*$");
+                    + "(?:\\s+(?<facet>(?:기준(?:으로)?\\s*)?(?:(?:좋은\\s+)?(?:조합|시너지|파티)"
+                    + "|설명|설정|구성|성능|가격|사용법|운용|차이|특징|장단점|예시|방법|호환|무기|장비|스킬)[^\\r\\n]{0,50}))?[?.!？！。]*$");
     private static final Pattern EXPLICIT_CREATIVE_REQUEST = Pattern.compile(
             "(?iu)(?:상상해서|상상해\\s*(?:줘|봐)|가상(?:의)?\\s*(?:대사|설정|이야기)|"
                     + "비공식\\s*(?:팀|컨셉)|창작해|\\b(?:fictional|invent|make up)\\b)");

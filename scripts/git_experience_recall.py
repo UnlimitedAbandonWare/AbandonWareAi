@@ -25,7 +25,7 @@ FRESHNESS_ORDER = {"current": 3, "unknown": 2, "drifted": 1, "deleted": 0}
 VERIFIED_RESULTS = {"verified"}
 VERIFIED_PAT = re.compile(r"\b(?:verified|pass(?:ed)?|green)\b", re.IGNORECASE)
 UNVERIFIED_PAT = re.compile(
-    r"\b(?:unverified|not[-_ ]verified|fail(?:ed)?|not_run|partial)\b",
+    r"\b(?:unverified|(?:not|never)[-_ ]+(?:verified|pass(?:ed)?|green)|fail(?:ed)?|not_run|partial)\b",
     re.IGNORECASE,
 )
 STALE_FRESHNESS = {"drifted", "deleted"}
@@ -195,9 +195,12 @@ def _memsync_rows(root, depth, commits):
         ref = _clean(entry.get("id"), 80)
         summary = _clean(entry.get("text"), 480)
         if ref and summary:
-            _, freshness = _linked_freshness(root, _commit_refs(entry.get("commits")), commits)
-            yield {"source": "memsync", "ref": ref, "summary": summary,
-                   "sourceFreshness": freshness, "paths": _paths(entry.get("files"))}, [], entry.get("ts")
+            linked, freshness = _linked_freshness(root, _commit_refs(entry.get("commits")), commits)
+            row = {"source": "memsync", "ref": ref, "summary": summary,
+                   "sourceFreshness": freshness, "paths": _paths(entry.get("files"))}
+            if linked:
+                row["commit"] = linked
+            yield row, [], entry.get("ts")
             count += 1
             if count >= depth:
                 break
@@ -228,7 +231,8 @@ def _rank(row, notes, at, targets, terms):
     notes.sort(key=note_score, reverse=True)
     if notes:
         row["details"] = _clean(" | ".join(notes), 480)
-    return (FRESHNESS_ORDER[row["sourceFreshness"]], path_hits, keyword_hits, _time(at))
+    verified_boost = int(bool(row.get("verified")) and row["sourceFreshness"] not in STALE_FRESHNESS)
+    return (FRESHNESS_ORDER[row["sourceFreshness"]], path_hits, keyword_hits, verified_boost, _time(at))
 
 
 def _json(result) -> str:
@@ -272,7 +276,43 @@ def _fit_rows(rows, unavailable, limit, max_bytes):
     return result
 
 
-def recall(root, *, ask='', targets=None, limit=5, max_bytes=1500, include_stale=True) -> dict:
+def _canonical_root_key(row) -> str:
+    commit = (row.get("commit") or (row["ref"] if row.get("source") == "git" else "") or "").strip().lower()
+    if commit:
+        return f"commit:{commit}"
+    return f"{row.get('source', 'unknown')}:{row.get('ref', '')}"
+
+
+def _dedupe_ranked_by_root(ranked):
+    source_priority = {"git": 3, "journal": 2, "memsync": 1}
+    grouped = {}
+    order_keys = []
+    counts = {}
+    for score, row in ranked:
+        key = _canonical_root_key(row)
+        counts[key] = counts.get(key, 0) + 1
+        if key not in grouped:
+            grouped[key] = (score, dict(row))
+            order_keys.append(key)
+            continue
+        prev_score, prev_row = grouped[key]
+        cur_pref = (int(bool(row.get("verified"))), source_priority.get(row.get("source"), 0), score)
+        old_pref = (int(bool(prev_row.get("verified"))), source_priority.get(prev_row.get("source"), 0), prev_score)
+        if cur_pref > old_pref:
+            grouped[key] = (max(prev_score, score), dict(row))
+    deduped = []
+    for key in order_keys:
+        score, row = grouped[key]
+        collapsed = counts[key] - 1
+        if collapsed > 0:
+            row["dedupCollapsedCount"] = collapsed
+        deduped.append((score, row))
+    deduped.sort(key=lambda item: item[0], reverse=True)
+    return deduped
+
+
+def recall(root, *, ask='', targets=None, limit=5, max_bytes=1500, include_stale=True,
+           dedupe_provenance=False) -> dict:
     """Return ranked evidence rows using the UTF-8 size of the JSON representation."""
     if type(limit) is not int or not 0 <= limit <= 100:
         raise ValueError("limit must be 0..100")
@@ -306,6 +346,8 @@ def recall(root, *, ask='', targets=None, limit=5, max_bytes=1500, include_stale
         if score is not None:
             ranked.append((score, row))
     ranked.sort(key=lambda item: item[0], reverse=True)
+    if dedupe_provenance:
+        ranked = _dedupe_ranked_by_root(ranked)
     return _fit_rows([row for _, row in ranked], unavailable, limit, max_bytes)
 
 
@@ -365,6 +407,8 @@ def main(argv=None) -> int:
     parser.add_argument("--target", action="append")
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--max-bytes", type=int, help="UTF-8 budget (JSON 1500, compact 250)")
+    parser.add_argument("--dedupe-provenance", action="store_true",
+                        help="collapse git/journal/memsync rows sharing one canonical commit")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--json", action="store_true", help="emit JSON (default)")
     modes.add_argument("--compact", action="store_true", help="emit a short text digest")
@@ -372,7 +416,8 @@ def main(argv=None) -> int:
     try:
         size = args.max_bytes if args.max_bytes is not None else 250 if args.compact else 1500
         result = recall(args.root, ask=args.ask, targets=args.target, limit=args.limit,
-                        max_bytes=max(1500, size) if args.compact else size)
+                        max_bytes=max(1500, size) if args.compact else size,
+                        dedupe_provenance=args.dedupe_provenance)
         if size < 2:
             raise ValueError("max_bytes must be at least 2")
     except (inspect_git.Denied, ValueError) as exc:

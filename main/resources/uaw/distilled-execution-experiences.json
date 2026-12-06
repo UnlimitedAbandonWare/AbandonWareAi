@@ -1,0 +1,377 @@
+{
+  "schemaVersion": "uaw.distilled-experience.v1",
+  "generatedAtUtc": "2026-12-06T08:11:10.852204+00:00",
+  "baseCommit": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+  "corpusSummaryRef": "var/exp-absorb-uaw-20261206/baseline/empirical_session_corpus_summary.json",
+  "eightStageContract": [
+    "problemContext",
+    "informationDiscovery",
+    "strategyAndToolChoice",
+    "intermediateCheck",
+    "failureRecoveryOrPivot",
+    "finalVerification",
+    "reuseConditions",
+    "exclusionConditions"
+  ],
+  "positiveStrategies": [
+    {
+      "experienceId": "EXP-CHAT-REL-001",
+      "claimKind": "POSITIVE_STRATEGY",
+      "conditionKey": "public_relation_evidence_gap",
+      "strategyCode": "PREFER_CORROBORATED_RELATION_ANCHOR",
+      "surface": "chat_runtime",
+      "era": "2026-11..12_disciplined",
+      "origin": {
+        "sourceKind": "sol",
+        "rawId": "sol-03:01a24a50-deef-7d93-b7d7-3c367d22fe07",
+        "canonicalExecutionId": "agy-exp-uaw-20261206:relation-corroboration",
+        "commitSha": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "복합 인과·비교 질문에서 초기 웹 근거만으로는 공개 인용 간 지지·반례 연결이 부족할 때 첫 번째 단일 URL만 임의 선택하면 노이즈 문서를 기준으로 후속 관계 검색이 낭비됨.",
+        "informationDiscovery": "초기 검색에서 확보된 RagEvidenceMetadata 목록과 허용 공식 호스트 목록에서 정규화된 호스트·토픽별 독립 공개 locator 수를 먼저 집계함.",
+        "strategyAndToolChoice": "관계 그래프 갭(hasPublicEvidenceGap)이 실제로 관측된 경우에만 복수 공개 출처가 교차 지지하는 (host, topic) 앵커를 우선 선택해 SUPPORT/REFUTE 1쌍 검색을 제출함.",
+        "intermediateCheck": "SelfAskSearchBudget.tryRelationPair 예산과 1,500ms 라운드 시간 상한을 통과하는지 확인하고 호스트 외 경로 파라미터·쿼리스트링은 제거함.",
+        "failureRecoveryOrPivot": "교차 지지 앵커가 없거나 시간 예산이 부족하면 즉시 기존 허용 호스트 첫 후보 또는 초기 근거 유지(fail-soft)로 복귀함.",
+        "finalVerification": "ChatRelationEvidenceStepTest 및 4원 통제 비교에서 추가 호출 0건으로 다중 출처 지지 앵커 선택률과 반례 보존율을 검증함.",
+        "reuseConditions": "baseRoute가 DIRECT_ANSWER가 아니고 웹 검색이 허용되며 초기 공개 근거가 2건 이상이면서 관계 그래프 증거 갭이 확인된 복합 질문.",
+        "exclusionConditions": "인사·단순 산술·번역·요약(DIRECT_ANSWER), 사용자 검색 금지(no-search/OFF), 명시적 주제 정정 진행 턴, Brave 비가용/쿨다운 상태."
+      },
+      "sourceBindings": [
+        {
+          "repoPath": "main/java/com/example/lms/service/rag/graph/reasoning/ChatRelationEvidenceStep.java",
+          "symbol": "ChatRelationEvidenceStep.queries",
+          "contractVersion": 1
+        },
+        {
+          "repoPath": "main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java",
+          "symbol": "SearchDecisionService.decideForPublicChatSurface",
+          "contractVersion": 1
+        }
+      ],
+      "stats": {
+        "independentPasses": 4.0,
+        "independentFailures": 0.0,
+        "verificationPrior": 0.92,
+        "recentUses30d": 3,
+        "meanEfficiencyGain": 0.84,
+        "pairedImprovementDelta": 0.22,
+        "toolCallsRatio": 0.2,
+        "latencyRatio": 0.18,
+        "tokenRatio": 0.15,
+        "baseRiskFloor": 0.06,
+        "lastVerifiedDays": 0.0
+      },
+      "tags": [
+        "graph_rag",
+        "corroboration",
+        "rem_gated",
+        "zero_extra_calls"
+      ]
+    },
+    {
+      "experienceId": "EXP-CHAT-CTX-002",
+      "claimKind": "POSITIVE_STRATEGY",
+      "conditionKey": "multi_turn_subject_correction_isolation",
+      "strategyCode": "ISOLATE_SUPERSEDED_PRIOR_EVIDENCE_AND_ROLE_HEADERS",
+      "surface": "chat_runtime",
+      "era": "2026-11..12_disciplined",
+      "origin": {
+        "sourceKind": "sol",
+        "rawId": "sol-02:01a24a50-daac-7750-be9e-22c9bdfabd2c",
+        "canonicalExecutionId": "agy-exp-uaw-20261206:carryover-isolation",
+        "commitSha": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "장기 대화에서 사용자가 'A 말고 B 기준으로 설명해줘'라고 주제를 정정하거나 요약 헤더('Quoted prior summary:')가 이력에 포함될 때 이전 턴 A의 증거·주제가 재유입되는 문제.",
+        "informationDiscovery": "FollowUpTopicCarryoverHelper 역할 접두사 파서, QueryTypeHeuristics 정정 패턴, ChatInitialEvidencePipeline priorEvidence 병합 경로를 교차 추적함.",
+        "strategyAndToolChoice": "비사용자 문맥 헤더를 사용자 발화 추출에서 배제하고, 정정 발화의 새 주제 B를 고정하며 reusePriorWebEvidence=false일 때 이전 웹 근거 병합을 차단함.",
+        "intermediateCheck": "표·목록·원문·요약 같은 출력 형식 교정어(LOCAL_CORRECTION_TERMS)는 주제 교체로 오판하지 않는지 경계 조건을 확인함.",
+        "failureRecoveryOrPivot": "교체 대상이 불명확한 부정 발화('아니 그게 아니라')는 이전 주제를 자동 상속하지 않고 현재 발화 범위만 유지함.",
+        "finalVerification": "FollowUpTopicCarryoverHelperTest, ChatInitialEvidencePipelineTest, DynamicContextCompressorFollowUpTest에서 정정 턴 및 후속 턴 오염 0건을 검증함.",
+        "reuseConditions": "멀티턴 대화 이력, 롤링 요약, 또는 이전 웹 검색 근거가 존재하는 후속·정정 발화.",
+        "exclusionConditions": "단일 턴 독립 질문이거나 코드/인용문 내부의 리터럴 비교 문구."
+      },
+      "sourceBindings": [
+        {
+          "repoPath": "main/java/com/example/lms/service/FollowUpTopicCarryoverHelper.java",
+          "symbol": "FollowUpTopicCarryoverHelper.userContentFromHistoryLine",
+          "contractVersion": 1
+        },
+        {
+          "repoPath": "main/java/com/example/lms/service/ChatInitialEvidencePipeline.java",
+          "symbol": "ChatInitialEvidencePipeline.run",
+          "contractVersion": 1
+        }
+      ],
+      "stats": {
+        "independentPasses": 5.0,
+        "independentFailures": 0.0,
+        "verificationPrior": 0.94,
+        "recentUses30d": 4,
+        "meanEfficiencyGain": 0.88,
+        "pairedImprovementDelta": 0.25,
+        "toolCallsRatio": 0.1,
+        "latencyRatio": 0.08,
+        "tokenRatio": 0.12,
+        "baseRiskFloor": 0.05,
+        "lastVerifiedDays": 0.0
+      },
+      "tags": [
+        "multi_turn",
+        "correction_boundary",
+        "context_rot_defense"
+      ]
+    },
+    {
+      "experienceId": "EXP-CHAT-WEB-003",
+      "claimKind": "POSITIVE_STRATEGY",
+      "conditionKey": "cause_separated_search_fallback",
+      "strategyCode": "FENCE_TERMINAL_RECEIPT_AND_PROPAGATE_CANCELLATION",
+      "surface": "chat_runtime",
+      "era": "2026-10..12_resilience",
+      "origin": {
+        "sourceKind": "sol",
+        "rawId": "sol-04:01a24a50-e39b-7980-8ca6-21ab43bebd60",
+        "canonicalExecutionId": "agy-exp-uaw-20261206:web-fallback-fence",
+        "commitSha": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "웹 검색 1차 경로가 빈 결과일 때 원인 구분 없이 applyFallback을 실행하면 401/403/429 영수증 뒤에도 재호출이 발생하고 CancellationException이 삼켜짐.",
+        "informationDiscovery": "ChatWebRetrievalStep.searchWeb(L413)과 applyFallback(L442)의 예외·종단 영수증 처리 비대칭을 대조함.",
+        "strategyAndToolChoice": "종단 공급자 영수증(401/403/429) 확인 시 fallback 진입 및 2차 검색을 즉시 중단하고, 취소 예외는 즉시 상위로 전파하며 일시적 빈 결과만 폴백을 허용함.",
+        "intermediateCheck": "TraceStore에 fallback.webOnly.skipped.reason=terminalProviderReceipt를 남겨 진단 가능성을 유지함.",
+        "failureRecoveryOrPivot": "웹 검색이 종단 차단된 경우 추가 외부 호출 없이 확보된 범위 또는 일반 지식 fail-soft 경로로 안전하게 전환함.",
+        "finalVerification": "ChatWebRetrievalStepTest에서 401/403/429 영수증 시 추가 검색 호출 0건 및 CancellationException 즉시 전파를 검증함.",
+        "reuseConditions": "하이브리드/1차 웹 검색 결과가 비어 있어 optional webOnly fallback 진입 여부를 판단하는 모든 요청.",
+        "exclusionConditions": "정상 200 응답의 단순 결과 부족(0건)으로 정당한 2차 검색이 허용된 경우."
+      },
+      "sourceBindings": [
+        {
+          "repoPath": "main/java/com/example/lms/service/ChatWebRetrievalStep.java",
+          "symbol": "ChatWebRetrievalStep.applyFallback",
+          "contractVersion": 1
+        }
+      ],
+      "stats": {
+        "independentPasses": 4.0,
+        "independentFailures": 0.0,
+        "verificationPrior": 0.95,
+        "recentUses30d": 2,
+        "meanEfficiencyGain": 0.9,
+        "pairedImprovementDelta": 0.24,
+        "toolCallsRatio": 0.05,
+        "latencyRatio": 0.05,
+        "tokenRatio": 0.05,
+        "baseRiskFloor": 0.04,
+        "lastVerifiedDays": 0.0
+      },
+      "tags": [
+        "429_zero_retry",
+        "cancellation_boundary",
+        "cause_separated_recovery"
+      ]
+    },
+    {
+      "experienceId": "EXP-TOOL-AUDIT-004",
+      "claimKind": "POSITIVE_STRATEGY",
+      "conditionKey": "bounded_session_friction_and_deduped_recall",
+      "strategyCode": "SINGLE_PASS_INCREMENTAL_SUMMARY_AND_PROVENANCE_DEDUPE",
+      "surface": "agent_tooling",
+      "era": "2026-11..12_disciplined",
+      "origin": {
+        "sourceKind": "git",
+        "rawId": "2fc0a09c",
+        "canonicalExecutionId": "commit:2fc0a09c",
+        "commitSha": "2fc0a09c",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "에이전트가 세션 분석이나 과거 경험 조회 시 전체 디렉터리 재귀 스캔이나 인자 누락 호출을 반복해 WinError 3 또는 exitCode=2 마찰을 유발함.",
+        "informationDiscovery": "Codex 1,476회 명령 및 Antigravity 638개 트랜스크립트의 도구 마찰·반복 호출 지표를 집계해 실패 원인을 분리함.",
+        "strategyAndToolChoice": "dot_tool_pick의 세션 마찰 폴백에 --tool-summary --incremental을 명시하고, git_experience_recall에 부정 판정('not passed') 차단과 선택적 원본 계보 중복 제거를 결합함.",
+        "intermediateCheck": "UTF-8 바이트 상한(max_bytes)과 기존 JSON 키 호환성(git/journal/memsync 엔트리 계약)이 깨지지 않는지 확인함.",
+        "failureRecoveryOrPivot": "메타데이터 인덱스나 Git 조회가 거부될 경우 unavailable 목록에 기록하고 빈 결과로 fail-soft 반환함.",
+        "finalVerification": "pytest scripts/test_git_experience_recall.py 및 scripts/test_dot_tool_pick_experience.py 통과로 검증함.",
+        "reuseConditions": "세션 마찰 감사, 과거 커밋·저널·memsync 경험 회상, 정적 도구 선택 동점 해소.",
+        "exclusionConditions": "원본 파일 바이트가 드리프트된 상태에서 검증 없이 과거 패치를 그대로 재적용하려는 시도."
+      },
+      "sourceBindings": [
+        {
+          "repoPath": "scripts/git_experience_recall.py",
+          "symbol": "recall",
+          "contractVersion": 1
+        },
+        {
+          "repoPath": "scripts/dot_tool_pick.py",
+          "symbol": "pick",
+          "contractVersion": 1
+        }
+      ],
+      "stats": {
+        "independentPasses": 6.0,
+        "independentFailures": 0.0,
+        "verificationPrior": 0.9,
+        "recentUses30d": 5,
+        "meanEfficiencyGain": 0.86,
+        "pairedImprovementDelta": 0.21,
+        "toolCallsRatio": 0.15,
+        "latencyRatio": 0.12,
+        "tokenRatio": 0.14,
+        "baseRiskFloor": 0.06,
+        "lastVerifiedDays": 0.0
+      },
+      "tags": [
+        "tool_roi",
+        "provenance_dedupe",
+        "friction_reduction"
+      ]
+    }
+  ],
+  "failureCounterexamples": [
+    {
+      "experienceId": "CEX-COLD-RECALL-001",
+      "claimKind": "FAILURE_COUNTEREXAMPLE",
+      "conditionKey": "public_relation_evidence_gap",
+      "strategyCode": "AVOID_UNCACHED_SUBPROCESS_OR_COLD_SCAN_IN_CHAT_TURN",
+      "surface": "chat_runtime",
+      "era": "2026-11..12_disciplined",
+      "counterexampleTriggers": [
+        "uncached_subprocess_lookup",
+        "direct_answer_route"
+      ],
+      "origin": {
+        "sourceKind": "git",
+        "rawId": "f8d89568",
+        "canonicalExecutionId": "commit:f8d89568",
+        "commitSha": "f8d89568",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "요청마다 캐시 없는 경험 스캔을 실행하면 정확도는 오르더라도 응답 지연이 급증함(실측 201ms -> 7,672ms, 38배 악화).",
+        "informationDiscovery": "커밋 f8d89568 벤치마크 영수증에서 cold git_experience_recall 호출 비용을 확인함.",
+        "strategyAndToolChoice": "런타임 /chat에서는 외부 프로세스나 디스크 스캔을 절대 호출하지 않고 불변 메모리 스냅샷 + REM 사전 게이트만 허용함.",
+        "intermediateCheck": "DIRECT_ANSWER 라우트에서 후보 평가 횟수 0회 및 복합 라우트 조회 지연 2ms 이하 확인.",
+        "failureRecoveryOrPivot": "스냅샷 미로드 또는 예산 초과 시 즉시 기존 기본 순서로 무비용 복귀함.",
+        "finalVerification": "ExecutionExperienceEvaluatorTest에서 DIRECT_ANSWER 평가 0회 및 메모리 조회 상수 시간 동작 확인.",
+        "reuseConditions": "모든 실시간 /chat 요청 경로의 경험 조회 가드.",
+        "exclusionConditions": "오프라인 배치 정제 스크립트(응답 지연 비민감 작업)."
+      }
+    },
+    {
+      "experienceId": "CEX-429-CASCADE-002",
+      "claimKind": "FAILURE_COUNTEREXAMPLE",
+      "conditionKey": "public_relation_evidence_gap",
+      "strategyCode": "BLOCK_EXPANSION_ON_RATE_LIMIT_OR_AUTH_FAILURE",
+      "surface": "chat_runtime",
+      "era": "2026-09..12_all",
+      "counterexampleTriggers": [
+        "provider_401_403_429",
+        "brave_quota_or_cooldown"
+      ],
+      "origin": {
+        "sourceKind": "sol",
+        "rawId": "sol-04:429-fence",
+        "canonicalExecutionId": "agy-exp-uaw-20261206:cex-429",
+        "commitSha": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "공급자 401/403/429 영수증이나 쿨다운 상태에서 경험 힌트로 추가 검색이나 폴백을 시도하면 쿼터 소진과 지연만 가중됨.",
+        "informationDiscovery": "ChatWebRetrievalStepTest 및 세션 코퍼스의 429 재시도 실패 사례를 대조함.",
+        "strategyAndToolChoice": "401/403/429 또는 공급자 쿨다운 감지 시 경험 전략 적용을 즉시 차단하고 INVALID(비귀속)로만 집계함.",
+        "intermediateCheck": "WebSearchRetriever.hasTerminalProviderReceipt() 및 GuardContext.isWebRateLimited() 확인.",
+        "failureRecoveryOrPivot": "추가 외부 호출 0건으로 기존 확보 근거만 사용하거나 유보 경로로 전환함.",
+        "finalVerification": "401/403/429 시 추가 호출 0건 및 경험 신뢰도 오염 0건 확인.",
+        "reuseConditions": "외부 검색/API 공급자를 호출하는 모든 런타임 및 도구 경로.",
+        "exclusionConditions": "로컬 순수 메모리 연산."
+      }
+    },
+    {
+      "experienceId": "CEX-STALE-CARRY-003",
+      "claimKind": "FAILURE_COUNTEREXAMPLE",
+      "conditionKey": "multi_turn_subject_correction_isolation",
+      "strategyCode": "NEVER_OVERRIDE_LIVE_USER_CORRECTION_WITH_PRIOR_EXPERIENCE",
+      "surface": "chat_runtime",
+      "era": "2026-10..12_resilience",
+      "counterexampleTriggers": [
+        "explicit_user_subject_correction",
+        "quoted_summary_header"
+      ],
+      "origin": {
+        "sourceKind": "sol",
+        "rawId": "sol-02:carryover-cex",
+        "canonicalExecutionId": "agy-exp-uaw-20261206:cex-carryover",
+        "commitSha": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "사용자가 직전 턴 주제를 명시적으로 부정·교체했는데도 이전 웹 근거(priorWebEvidence)나 과거 경험 습관을 우선하면 버린 주제가 답변에 재등장함.",
+        "informationDiscovery": "ChatWorkflow L3095 및 FollowUpTopicCarryoverHelper L1229 정적·동적 추적에서 재현됨.",
+        "strategyAndToolChoice": "명시적 정정 턴에서는 이전 웹 근거 병합과 경험 힌트 개입을 모두 차단하고 현재 사용자 정정 대상을 최우선 고정함.",
+        "intermediateCheck": "reusePriorWebEvidence == false일 때 ChatInitialEvidencePipeline 입력 priorEvidence 크기 0 확인.",
+        "failureRecoveryOrPivot": "대체 대상 없는 정정('아니 그게 아니라')은 이전 주제 상속을 끊고 현재 발화 범위로 축소함.",
+        "finalVerification": "멀티턴 정정 시나리오에서 이전 주제 A 재유입 0건 확인.",
+        "reuseConditions": "모든 멀티턴 후속·정정 발화 처리 경로.",
+        "exclusionConditions": "사용자가 명시적으로 이전 답변 요약을 요청한 recall 발화."
+      }
+    }
+  ],
+  "quarantinedOrRetired": [
+    {
+      "experienceId": "QRN-RETIRED-PROVIDER-001",
+      "claimKind": "QUARANTINED",
+      "conditionKey": "retired_provider_reference",
+      "strategyCode": "QUARANTINE_GROQ_AND_DUCKDUCKGO_LEGACY_PATTERNS",
+      "surface": "chat_runtime",
+      "era": "2026-05..10_legacy",
+      "quarantineReason": "retired_provider_groq_duckduckgo_forbidden_by_policy",
+      "origin": {
+        "sourceKind": "git",
+        "rawId": "era-2026-08-legacy",
+        "canonicalExecutionId": "legacy-era-retired-providers",
+        "commitSha": "",
+        "verified": false
+      },
+      "stages": {
+        "problemContext": "2026년 5~10월 초기 실험 기록에 남아 있는 퇴역 공급자(Groq API, DuckDuckGo) 우회 패턴이 무분별한 과거 세션 흡수 시 부활할 위험.",
+        "informationDiscovery": "AGENTS.md 영구 퇴역 가드 및 2026-08..10 커밋 코퍼스 대조를 통해 분리함.",
+        "strategyAndToolChoice": "퇴역 공급자 언급 경험은 제품 재사용 후보에서 영구 격리(QUARANTINED)하고 xAI Grok CLI와 Groq API를 엄격히 구분함.",
+        "intermediateCheck": "번들 검증기에서 퇴역 공급자 재활성화 전략 코드 유입 여부 점검.",
+        "failureRecoveryOrPivot": "현행 승인 공급자(Brave, 공식 문서 직접 열람, 승인된 OAuth/API 레인)만 사용함.",
+        "finalVerification": "번들 정합성 검사에서 활성 전략 내 퇴역 공급자 0건 확인.",
+        "reuseConditions": "재사용 금지(영구 격리 아카이브 전용).",
+        "exclusionConditions": "모든 활성 런타임 및 에이전트 실행 경로에서 사용 금지."
+      }
+    },
+    {
+      "experienceId": "QRN-SELF-CLAIM-002",
+      "claimKind": "QUARANTINED",
+      "conditionKey": "unverified_agent_self_report",
+      "strategyCode": "QUARANTINE_EXIT0_OR_TEXT_ONLY_PASS_CLAIMS",
+      "surface": "agent_tooling",
+      "era": "2026-08..12_all",
+      "quarantineReason": "missing_independent_verification_receipt_or_partial_journal",
+      "origin": {
+        "sourceKind": "journal",
+        "rawId": "codex-autonomy-partial-cohort",
+        "canonicalExecutionId": "journal-partial-1951-cohort",
+        "commitSha": "",
+        "verified": false
+      },
+      "stages": {
+        "problemContext": "4,449개 작업 저널 중 partial(1,951건) 또는 단순 'fixture not passed' / 자체 완료 선언만 있는 기록을 성공 경험으로 오인할 위험.",
+        "informationDiscovery": "d10 감사 및 common_verifier 원칙 1(자체 PASS 선언 불신) 대조로 확인함.",
+        "strategyAndToolChoice": "독립 검증 영수증과 현재 파일 해시 적합성이 없는 기록은 자동 재사용에서 제외하고 REVIEW_ONLY/QUARANTINED로 격리함.",
+        "intermediateCheck": "UNVERIFIED_PAT에 부정 구문('not passed', 'never verified')을 포함해 오탐 검증 마킹을 차단함.",
+        "failureRecoveryOrPivot": "검증 영수증이 확보된 동일 범위의 재검증 실행만 승격 허용함.",
+        "finalVerification": "test_git_experience_recall.py에서 부정 판정 문구의 verified 오탐 0건 확인.",
+        "reuseConditions": "재사용 금지(검증 영수증 확보 전까지 격리).",
+        "exclusionConditions": "모든 자동 전략 승격 및 직접 재사용 경로."
+      }
+    }
+  ]
+}

@@ -609,6 +609,8 @@ public class ChatWorkflow {
 
     @Autowired(required = false)
     private ChatRelationEvidenceStep relationEvidenceStep;
+    @Autowired(required = false)
+    private com.example.lms.uaw.experience.ExecutionExperienceEvaluator executionExperienceEvaluator;
     private final NineArtPlateGate nineArtPlateGate;
     private final PromptBuilder promptBuilder;
     private final ConversationFrameResolver conversationFrameResolver;
@@ -3092,7 +3094,9 @@ public class ChatWorkflow {
                 : null;
         var initialEvidence = ChatInitialEvidencePipeline.run(
                 new ChatInitialEvidencePipeline.Request(finalQuery, useWeb, reusePriorWebEvidence,
-                        webRetrievalRequest, ragOnlyRequest, priorWebEvidence, metaHints, sig, hints,
+                        webRetrievalRequest, ragOnlyRequest,
+                        reusePriorWebEvidence ? priorWebEvidence : List.of(),
+                        metaHints, sig, hints,
                         planHints != null && Boolean.FALSE.equals(planHints.useCrossEncoder())),
                 new ChatInitialEvidencePipeline.RetrievalAccess(
                         (queries, limit, session, metadata) -> hybridRetriever.retrieveAll(queries, limit, session, metadata),
@@ -3479,6 +3483,11 @@ public class ChatWorkflow {
                     interactionPolicyDecision,
                     "interactionPolicy.promptContainmentBreadcrumb");
         }
+        var selectedExperienceRef = new java.util.concurrent.atomic.AtomicReference<
+                com.example.lms.uaw.experience.ExecutionExperienceEvaluator.ExperienceSelection>();
+        int relationGraphAdded = 0;
+        long relationSearchMillis = 0L;
+        boolean relationDirectionIncomplete = false;
         if (relationEvidenceStep != null && useWeb && executionSelfAskEnabled && !explicitNoAdditionalSearch
                 && (!forceLightSearchMode || dynamicRoute != null && dynamicRoute.usesGraph())
                 && !reusePriorWebEvidence && !directPublisherChapter && !evidenceScopeBound
@@ -3492,14 +3501,49 @@ public class ChatWorkflow {
                     : List.of(requestedJavaSource.host());
             int beforeRelationCount = promptWebDocs == null ? 0 : promptWebDocs.size();
             try {
+                final DynamicRagRoute effectiveDynRoute = dynamicRoute;
+                final boolean explicitCorrectionTurn =
+                        com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(userQuery) != null;
                 var expanded = relationEvidenceStep.expand(userQuery, evidenceQuery, promptWebDocs, officialHosts,
-                        ragEvidenceAttributionService, optionalWorkBudgetMillis());
+                        ragEvidenceAttributionService, optionalWorkBudgetMillis(), () -> {
+                            if (executionExperienceEvaluator == null) {
+                                return Optional.empty();
+                            }
+                            DynamicRagRoute baseDynRoute = effectiveDynRoute;
+                            Object rawBaseRoute = TraceStore.get("chat.search.baseRoute");
+                            if (rawBaseRoute instanceof String baseName && !baseName.isBlank()) {
+                                try {
+                                    baseDynRoute = DynamicRagRoute.valueOf(baseName);
+                                } catch (IllegalArgumentException ignored) {
+                                    baseDynRoute = effectiveDynRoute;
+                                }
+                            }
+                            boolean defaultLightAdmitted = Boolean.TRUE.equals(TraceStore.get("chat.search.defaultLightAdmitted"));
+                            var sel = executionExperienceEvaluator.selectRelationHint(
+                                    new com.example.lms.uaw.experience.ExecutionExperienceEvaluator.RecallContext(
+                                            baseDynRoute,
+                                            effectiveDynRoute,
+                                            defaultLightAdmitted ? "default_public_auto_light_search" : "",
+                                            explicitNoAdditionalSearch,
+                                            explicitCorrectionTurn,
+                                            true,
+                                            WebSearchRetriever.hasTerminalProviderReceipt()));
+                            sel.ifPresent(selectedExperienceRef::set);
+                            return sel.map(com.example.lms.uaw.experience.ExecutionExperienceEvaluator.ExperienceSelection::hint);
+                        });
                 if (expanded != promptWebDocs) {
                     promptWebDocs = filterRequestScopedOfficialPromptWebDocs(
                             req, metaHints, evidenceQuery, expanded, "relation_followup");
                 }
                 int afterRelationCount = promptWebDocs == null ? 0 : promptWebDocs.size();
                 int graphAdded = Math.max(0, afterRelationCount - beforeRelationCount);
+                relationGraphAdded = graphAdded;
+                relationSearchMillis = Math.max(0L, TraceStore.getLong("relationReasoning.searchMillis"));
+                Object supState = TraceStore.get("relationReasoning.supportSearch");
+                Object refState = TraceStore.get("relationReasoning.refuteSearch");
+                relationDirectionIncomplete = WebSearchRetriever.hasTerminalProviderReceipt()
+                        || "UNAVAILABLE".equals(supState) || "UNAVAILABLE".equals(refState)
+                        || "DEADLINE".equals(supState) || "DEADLINE".equals(refState);
                 TraceStore.put("rag.lineage.graphRetrievedCount", graphAdded);
                 if (graphAdded > 0) {
                     List<String> relationUrls = (promptWebDocs == null ? List.<Content>of() : promptWebDocs).stream()
@@ -6493,6 +6537,33 @@ public class ChatWorkflow {
 
         throwIfCancelled(sessionIdLong);
         if (relationReasoning != null) relationReasoning.publish(visibleEvidenceMetadata);
+        var chosenExp = selectedExperienceRef.get();
+        if (chosenExp != null && executionExperienceEvaluator != null) {
+            boolean expApplied = Boolean.TRUE.equals(TraceStore.get("uaw.experience.applied"));
+            boolean incompleteOrRateLimited = relationDirectionIncomplete || WebSearchRetriever.hasTerminalProviderReceipt();
+            boolean bothDirectionsEmpty = "EMPTY".equals(TraceStore.get("relationReasoning.supportSearch"))
+                    && "EMPTY".equals(TraceStore.get("relationReasoning.refuteSearch"));
+            boolean verifiedGraphReleased = releaseDecision.releaseAllowed()
+                    && !isProvisionalRelease(releaseDecision)
+                    && relationGraphAdded > 0
+                    && hasReleasedGraphCitation(visibleEvidenceMetadata, promptWebDocs);
+            var expVerdict = (!expApplied || incompleteOrRateLimited)
+                    ? com.example.lms.uaw.experience.ExecutionExperienceEvaluator.OutcomeVerdict.INVALID
+                    : (verifiedGraphReleased
+                            ? com.example.lms.uaw.experience.ExecutionExperienceEvaluator.OutcomeVerdict.PASS
+                            : (bothDirectionsEmpty
+                                    ? com.example.lms.uaw.experience.ExecutionExperienceEvaluator.OutcomeVerdict.FAIL
+                                    : com.example.lms.uaw.experience.ExecutionExperienceEvaluator.OutcomeVerdict.INVALID));
+            double measuredEfficiency = verifiedGraphReleased
+                    ? Math.max(0.20d, Math.min(1.0d, 1.0d - (relationSearchMillis / 1_500.0d))) : 0.0d;
+            String runIdentity = String.valueOf(System.identityHashCode(ChatRunExecutionContext.current()))
+                    + ":" + String.valueOf(sessionIdLong) + ":" + SafeRedactor.hashValue(finalQuery);
+            executionExperienceEvaluator.observeOutcome(
+                    new com.example.lms.uaw.experience.ExecutionExperienceEvaluator.OutcomeReceipt(
+                            runIdentity, chosenExp.selectionId(), chosenExp.experienceId(),
+                            chosenExp.snapshotVersion(), chosenExp.hint(), expVerdict,
+                            expApplied, false, measuredEfficiency));
+        }
         int retrievedCount = (topDocs == null ? 0 : topDocs.size())
                 + (vectorDocs == null ? 0 : vectorDocs.size()) + (directPublisherChapter ? 1 : 0);
         int citableCount = citableEvidence == null ? 0 : citableEvidence.size();
@@ -11954,6 +12025,46 @@ public class ChatWorkflow {
                 || "true".equalsIgnoreCase(String.valueOf(meta.get("relation_graph")));
     }
 
+    static boolean hasReleasedGraphCitation(
+            java.util.List<RagEvidenceMetadata> visibleEvidenceMetadata,
+            java.util.List<Content> promptWebDocs) {
+        if (visibleEvidenceMetadata == null || visibleEvidenceMetadata.isEmpty()
+                || promptWebDocs == null || promptWebDocs.isEmpty()) {
+            return false;
+        }
+        java.util.Map<String, String> graphMarkerToSource = new java.util.HashMap<>();
+        int webRank = 0;
+        for (Content doc : promptWebDocs) {
+            if (doc == null) continue;
+            webRank++;
+            String stripped = doc.textSegment() == null ? null
+                    : RagEvidenceAttributionService.stripEvidenceDirectives(doc.textSegment().text());
+            if (stripped == null || stripped.isBlank()) continue;
+            if (isGraphPassage(doc)) {
+                Map<String, Object> meta = doc.textSegment().metadata() == null
+                        ? Map.of() : doc.textSegment().metadata().toMap();
+                Object rawUrl = meta.getOrDefault("url", meta.get("source"));
+                String cleanUrl = rawUrl instanceof String s
+                        ? RagEvidenceAttributionService.sanitizePublicUrl(s) : null;
+                if (cleanUrl != null) {
+                    graphMarkerToSource.put("W" + webRank, cleanUrl);
+                }
+            }
+        }
+        if (graphMarkerToSource.isEmpty()) {
+            return false;
+        }
+        for (RagEvidenceMetadata ev : visibleEvidenceMetadata) {
+            if (ev == null || ev.marker() == null || ev.source() == null) continue;
+            String expectedSource = graphMarkerToSource.get(ev.marker());
+            if (expectedSource != null
+                    && expectedSource.equals(RagEvidenceAttributionService.sanitizePublicUrl(ev.source()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static java.util.List<String> computeGraphPromotedMarkers(
             java.util.List<Content> promptWebDocs,
             java.util.List<RagEvidenceMetadata> citableEvidence) {
@@ -13214,12 +13325,14 @@ public class ChatWorkflow {
                 || PRIOR_SOURCE_RECAP.matcher(recap).matches();
     }
 
-    private ChatRelationReasoning buildRelationReasoning(String question, ChatRequestDto request,
+    ChatRelationReasoning buildRelationReasoning(String question, ChatRequestDto request,
             QueryDomain domain, boolean guarded, List<ChatHistoryService.RecentHistoryTurn> history,
             List<RagEvidenceMetadata> evidence, List<Content> web, List<Content> vector,
             List<dev.langchain4j.data.document.Document> local,
             com.example.lms.ensemble.PreparedContextPacket prepared) {
-        if (guarded || !domain.isLowRisk() || ChatRunExecutionContext.current() == null
+        if (guarded
+                || !(domain.isLowRisk() || (domain == QueryDomain.STUDY && !"HIGH".equals(detectRisk(question))))
+                || ChatRunExecutionContext.current() == null
                 || ChatRunExecutionContext.isProviderOriginalTextRequired() || !ChatRelationReasoning.mayAnalyze(question)
                 || com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(question)) return null;
         try {

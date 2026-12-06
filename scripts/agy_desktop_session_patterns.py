@@ -29,7 +29,7 @@ TURN_TICKET_NAME = re.compile(rf"{UUID_NAME}(?:\.\d+)?\.turn", re.I)
 UUID_DIR_NAME = re.compile(UUID_NAME, re.I)
 USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 TOOL_NAMES = (
-    "ask_question", "browser_subagent", "edit_file", "find_by_name", "grep_search",
+    "ask_question", "browser_subagent", "call_mcp_tool", "edit_file", "find_by_name", "grep_search",
     "invoke_subagent", "list_dir", "list_plugin_accounts", "manage_subagents", "manage_task",
     "read_file", "read_url_content", "replace_file_content", "run_command", "run_workflow",
     "schedule", "search_web", "send_message", "update_focus", "update_steps", "view_file",
@@ -53,6 +53,12 @@ COUNTERS = (
     "marks_unavailable", "brain_unavailable", "registered", "transcripts_unavailable",
     "eligible", "selected", "read", "read_errors", "bytes_read", "files_cut",
     "cut_records", "invalid_records", "user_steps",
+    "checkpoint_records", "system_message_records", "system_message_bytes",
+    "ephemeral_message_records", "hook_contradiction_records",
+)
+HOOK_YIELD_CONTRADICTION_RE = re.compile(r"\byield\s+to\s+Codex\b|\bhandoff_only\s*=\s*true\b", re.I)
+ORCHESTRATOR_INTENT_RE = re.compile(
+    r"Antigravity.{0,120}(?:지휘|오케스트레이터|직접\s*연구)|SOL\s*6\.[12].{0,80}(?:Devin|데빈)", re.I,
 )
 
 
@@ -239,7 +245,8 @@ def count_tool_step(step: dict, counts: dict, pending: deque[tuple[int, str]]) -
 
 
 def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
-                 pending: deque[tuple[int, str]]) -> None:
+                 pending: deque[tuple[int, str]], *, segment: dict | None = None,
+                 session_state: dict | None = None) -> None:
     if not line.strip():
         return
     try:
@@ -252,9 +259,28 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
         counts["invalid_records"] += 1
         pending.clear()
         return
-    if step.get("type") == "USER_INPUT" and step.get("source", "USER_EXPLICIT") == "USER_EXPLICIT":
+    line_len = len(line)
+    if segment is not None:
+        segment["total_bytes"] += line_len
+    stype = step.get("type")
+    if stype == "CHECKPOINT" and step.get("source") == "SYSTEM" and str(step.get("content") or "").lstrip().startswith("# Resuming from a compaction"):
+        counts["checkpoint_records"] += 1
+    elif stype == "SYSTEM_MESSAGE":
+        counts["system_message_records"] += 1
+        counts["system_message_bytes"] += line_len
+        if segment is not None:
+            segment["sys_bytes"] += line_len
+        if session_state is not None and session_state.get("orchestrator_intent") and HOOK_YIELD_CONTRADICTION_RE.search(str(step.get("content") or "")):
+            counts["hook_contradiction_records"] += 1
+    elif stype == "EPHEMERAL_MESSAGE":
+        counts["ephemeral_message_records"] += 1
+        if session_state is not None and session_state.get("orchestrator_intent") and HOOK_YIELD_CONTRADICTION_RE.search(str(step.get("content") or "")):
+            counts["hook_contradiction_records"] += 1
+    if stype == "USER_INPUT" and step.get("source", "USER_EXPLICIT") == "USER_EXPLICIT":
         counts["user_steps"] += 1
         request = user_text(step.get("content"))
+        if session_state is not None and ORCHESTRATOR_INTENT_RE.search(request):
+            session_state["orchestrator_intent"] = True
         matched = False
         for category, terms in CATEGORIES.items():
             if terms.search(request):
@@ -264,7 +290,9 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
             counts["request_categories"]["other"] += 1
     if step.get("status") == "ERROR":
         counts["records_with_error_status"] += 1
-    if step.get("type") == "PLANNER_RESPONSE":
+        if segment is not None:
+            segment["errors"] += 1
+    if stype == "PLANNER_RESPONSE":
         usage = counts["planner_usage"]
         usage["records"] += 1
         for field in USAGE_FIELDS:
@@ -273,8 +301,15 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
                 usage[field]["records"] += 1
                 usage[field]["sum"] += value
     count_tool_step(step, counts, pending)
+    prev_repeats = counts["repeated_identical_calls"]["read_file"] + counts["repeated_identical_calls"]["run_command"]
     declared = count_tools(step.get("tool_calls"), counts, seen)
-    if step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL":
+    new_repeats = (counts["repeated_identical_calls"]["read_file"] + counts["repeated_identical_calls"]["run_command"]) - prev_repeats
+    if segment is not None:
+        segment["repeats"] += new_repeats
+        segment["comparable_calls"] += sum(1 for d in declared if d in REPEATED_TOOLS)
+    if stype == "PLANNER_RESPONSE" and step.get("source") == "MODEL":
+        if segment is not None:
+            segment["turns"] += 1
         tb = counts["turn_batching"]
         tb["planner_turns"] += 1
         if len(declared) >= 2:
@@ -282,7 +317,7 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
         if len(declared) > tb["max_calls_in_turn"]:
             tb["max_calls_in_turn"] = len(declared)
     index = step.get("step_index")
-    if step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL" and type(index) is int:
+    if stype == "PLANNER_RESPONSE" and step.get("source") == "MODEL" and type(index) is int:
         pending.extend(enumerate(declared, index + 1))
 
 
@@ -318,8 +353,20 @@ def read_tail(path: Path, expected: os.stat_result, limit: int, counts: dict) ->
         data = data[newline + 1:] if newline >= 0 else b""
     seen: set[tuple[str, bytes]] = set()
     pending: deque[tuple[int, str]] = deque()
-    for line in io.BytesIO(data):
-        count_record(line, counts, seen, pending)
+    raw_lines = [ln for ln in io.BytesIO(data) if ln.strip()]
+    n_lines = len(raw_lines)
+    q1 = max(1, n_lines // 3)
+    q2 = max(2, (2 * n_lines) // 3)
+    seg_early = counts["segment_drift"]["early"]
+    seg_late = counts["segment_drift"]["late"]
+    session_state = {"orchestrator_intent": False}
+    for idx, line in enumerate(raw_lines):
+        seg = seg_early if idx < q1 else (seg_late if idx >= q2 else None)
+        count_record(line, counts, seen, pending, segment=seg, session_state=session_state)
+
+
+def _empty_segment() -> dict:
+    return {"turns": 0, "repeats": 0, "comparable_calls": 0, "errors": 0, "sys_bytes": 0, "total_bytes": 0}
 
 
 def empty_counts() -> dict:
@@ -334,6 +381,7 @@ def empty_counts() -> dict:
                                                for field in USAGE_FIELDS}}
     counts["turn_batching"] = {"planner_turns": 0, "multi_tool_turns": 0, "max_calls_in_turn": 0}
     counts["request_categories"] = dict.fromkeys((*CATEGORIES, "other"), 0)
+    counts["segment_drift"] = {"early": _empty_segment(), "late": _empty_segment()}
     return counts
 
 
@@ -367,19 +415,104 @@ def aggregate(marks: Path, days: int, max_files: int, max_bytes: int, cache_dir=
     declared = sum(counts["tool_calls"].values()) + sum(counts["other_tool_calls"].values())
     statuses = tuple(counts["tool_step_statuses"].values())
     matched = sum(sum(row.values()) for row in statuses)
+    done_total = sum(row.get("done", 0) for row in statuses)
+    err_total = sum(row.get("error", 0) for row in statuses)
     counts["tool_declarations_without_step"] = declared - matched
-    counts["toolOutcomes"] = tool_outcomes(declared, sum(row.get("done", 0) for row in statuses),
-                                          sum(row.get("error", 0) for row in statuses))
+    counts["toolOutcomes"] = tool_outcomes(declared, done_total, err_total)
     counts.update(coverage)
     counts["validRegisteredConversations"] = counts["registered"]
     counts["unregisteredRecentTranscriptsUpperBound"] = max(
         0, counts["brainRecentTranscripts"] - counts["eligible"]
     )
     counts["projectRelevantUnregistered"] = "unknown-not-inspected"
+    p_in = counts["planner_usage"]["input_tokens"]["sum"]
+    p_cache = counts["planner_usage"]["cache_read_tokens"]["sum"]
+    p_turns = counts["turn_batching"]["planner_turns"]
+    u_steps = counts["user_steps"]
+    seg_e = counts["segment_drift"]["early"]
+    seg_l = counts["segment_drift"]["late"]
+    early_rep = round(seg_e["repeats"] / seg_e["comparable_calls"], 4) if seg_e["comparable_calls"] > 0 else None
+    late_rep = round(seg_l["repeats"] / seg_l["comparable_calls"], 4) if seg_l["comparable_calls"] > 0 else None
+    early_err = round(seg_e["errors"] / seg_e["turns"], 4) if seg_e["turns"] > 0 else None
+    late_err = round(seg_l["errors"] / seg_l["turns"], 4) if seg_l["turns"] > 0 else None
+    counts["enduranceKpis"] = {
+        "confirmedDoneOverDeclaredRate": round(done_total / declared, 4) if declared > 0 else None,
+        "multiToolTurnShare": round(counts["turn_batching"]["multi_tool_turns"] / p_turns, 4) if p_turns > 0 else None,
+        "cacheShareOverInputPlusCache": round(p_cache / (p_cache + p_in), 4) if (p_cache + p_in) > 0 else None,
+        "observedTurnsPerUserStep": round(p_turns / u_steps, 2) if u_steps > 0 else None,
+        "tailCutBiasPresent": counts["files_cut"] > 0,
+        "registeredRecentShare": (
+            round(counts["eligible"] / counts["brainRecentTranscripts"], 4)
+            if counts["brainRecentTranscripts"] > 0 else None
+        ),
+        "checkpointCompactions": counts["checkpoint_records"],
+        "systemMessageByteShare": (
+            round(counts["system_message_bytes"] / counts["bytes_read"], 4)
+            if counts["bytes_read"] > 0 else None
+        ),
+        "hookContradictionCount": counts["hook_contradiction_records"],
+        "earlyRepeatRate": early_rep,
+        "lateRepeatRate": late_rep,
+        "repeatDriftRatio": round(late_rep / early_rep, 4) if (early_rep and late_rep is not None and early_rep > 0) else None,
+        "earlyErrorRate": early_err,
+        "lateErrorRate": late_err,
+        "errorDriftRatio": round(late_err / early_err, 4) if (early_err and late_err is not None and early_err > 0) else None,
+    }
     counts["window"] = {"days": days, "maxFiles": max_files, "tailBytesPerFile": max_bytes,
                         "selectionBasis": "transcript-mtime"}
     counts["analysisExecution"] = cache.report()
     return counts
+
+
+def reconcile_demo1_marks(
+    marks: Path,
+    brain: Path | None,
+    cutoff_ns: int,
+    repo_root: Path | None = None,
+) -> dict[str, int]:
+    """Safely create empty <uuid>.mark files for recent transcripts verified to anchor demo-1 workspace root."""
+    out = {"scanned": 0, "newlyRegistered": 0}
+    if brain is None:
+        return out
+    canon_root = (repo_root or Path(__file__).resolve().parents[1]).resolve()
+    needle_fwd = canon_root.as_posix().lower().encode("utf-8")
+    needle_bak = str(canon_root).lower().replace("\\", "\\\\").encode("utf-8")
+    needle_raw = str(canon_root).lower().encode("utf-8")
+    try:
+        marks_dir = directory(marks)
+    except OSError:
+        marks.mkdir(parents=True, exist_ok=True)
+        marks_dir = directory(marks)
+    existing = set(registrations(marks_dir))
+    try:
+        with os.scandir(directory(brain)) as entries:
+            for entry in entries:
+                conv = entry.name.lower()
+                if not UUID_DIR_NAME.fullmatch(conv) or conv in existing:
+                    continue
+                try:
+                    tpath, info = transcript_stat(brain, conv)
+                except OSError:
+                    continue
+                if info.st_mtime_ns < cutoff_ns:
+                    continue
+                out["scanned"] += 1
+                try:
+                    with tpath.open("rb") as fh:
+                        head_chunk = fh.read(65536).lower()
+                except OSError:
+                    continue
+                if any(n in head_chunk for n in (needle_fwd, needle_bak, needle_raw)):
+                    mark_file = marks_dir / f"{conv}.mark"
+                    try:
+                        fd = os.open(str(mark_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                        os.close(fd)
+                        out["newlyRegistered"] += 1
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return out
 
 
 def main() -> int:
@@ -399,6 +532,10 @@ def main() -> int:
         "--max-bytes-per-file", type=int, default=524288,
         help="tail byte limit per selected file (1-8388608)",
     )
+    parser.add_argument(
+        "--reconcile-demo1-marks", action="store_true",
+        help="register empty .mark files for recent transcripts verified to belong to this demo-1 root",
+    )
     cache_options = parser.add_mutually_exclusive_group()
     cache_options.add_argument("--incremental", action="store_true", help="reuse bounded local aggregate cache")
     cache_options.add_argument("--cache-dir", type=Path, help="use a separate aggregate cache directory")
@@ -406,6 +543,9 @@ def main() -> int:
     if not (1 <= args.days <= 365 and 1 <= args.max_files <= 200 and
             1 <= args.max_bytes_per_file <= 8388608):
         parser.error("out of range")
+    if args.reconcile_demo1_marks:
+        cutoff_ns = time.time_ns() - args.days * 86400 * 1_000_000_000
+        reconcile_demo1_marks(args.marks_dir, Path.home() / BRAIN_PATH, cutoff_ns)
     cache_dir = CACHE_DIR if args.incremental else args.cache_dir
     print(json.dumps(aggregate(args.marks_dir, args.days, args.max_files, args.max_bytes_per_file, cache_dir)))
     return 0
