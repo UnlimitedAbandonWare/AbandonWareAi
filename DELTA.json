@@ -1,4 +1,7 @@
 {
-".agents/skills/demo1-agy-directive-writer/references/durable-facts.md":{"status":"M"},
-"docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md":{"status":"M"}
+".agents/skills/adapt-antigravity-development/SKILL.md":{"status":"A"},
+".agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md":{"status":"M"},
+"docs/agents-rules/DEMO1-AGY-CONSERVATIVE.md":{"status":"M"},
+"docs/agents-rules/DEMO1-DEADLINE-SCOPE-JUDGMENT.md":{"status":"M"},
+"docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md":{"status":"M"}
 }
