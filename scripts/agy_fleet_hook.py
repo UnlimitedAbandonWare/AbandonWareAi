@@ -64,14 +64,15 @@ ULTRA_TEXT_HINT = re.compile(
     r"Antigravity.{0,160}(?:중심.{0,40})?(?:메인\s*(?:오케스트레이터|딜러|엔진)|총괄\s*지휘|연타형\s*메인|"
     r"(?:5\s*개?\s*세션\s*)?(?:병렬|통합)\s*지휘|"
     r"main\s+(?:orchestrator|dealer|engine)|continuous.{0,30}(?:orchestrator|dealer|engine))|"
-    r"Antigravity\s+Desktop.{0,140}(?:지휘서|직접\s*(?:연구|설계|적용|검증|지휘))|"
-    r"SOL\s*6\.[12].{0,90}(?:Devin|데빈)\s*\d+\s*개?.{0,40}(?:출격|배치)|"
-    r"\[agy[-_ ](?:main|lead|orchestrator|dealer)\]",
+    r"Antigravity\s+Desktop.{0,140}(?:지휘서|Carbon\s*지휘|주력\s*지휘\s*모델|직접\s*(?:연구|설계|적용|검증|지휘))|"
+    r"(?:주력\s*지휘\s*모델\s*Carbon.{0,90})?SOL\s*6\.[12].{0,90}(?:Devin|데빈)\s*\d+\s*개?.{0,40}(?:출격|배치|배정)|"
+    r"\[agy[-_ ](?:main|lead|orchestrator|dealer|carbon)\]",
     re.S | re.I,
 )
 DEFAULT_AGY_MARKS = Path.home() / "grokbot-tools" / "toolkit-targeter" / "state" / "agy-desktop-workspaces"
 ULTRA_ROLES = frozenset({
     "all-rounder", "commander", "main-orchestrator", "main-dealer",
+    "carbon-commander", "agy-carbon",
     "agy-main", "agy-01", "agy-02", "agy-03", "agy-04", "agy-05",
 })
 MAIN_ORCHESTRATOR_MODES = frozenset({"main", "agy-main", "continuous", "main-orchestrator", "main-dealer"})

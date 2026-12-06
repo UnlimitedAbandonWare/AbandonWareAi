@@ -4,8 +4,9 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from contextlib import ExitStack
-from functools import wraps
+from functools import lru_cache, wraps
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -199,6 +200,10 @@ def _dir_mtime(p: Path) -> float:
         return 0.0
 
 
+def _run_id_matches_dirname(run_id: str, dirname: str) -> bool:
+    return bool(run_id) and re.search(rf"(?:^|[_-]){re.escape(run_id)}(?:$|[_-])", dirname) is not None
+
+
 def locate_atif_export(
     status_row: dict[str, Any],
     runs_dir: Path | None = None,
@@ -211,9 +216,12 @@ def locate_atif_export(
     for key in ("devin_run_dir", "runDir", "run_dir"):
         raw = str(status_row.get(key) or "").strip()
         if raw:
-            cand = Path(raw) / "conversation.export"
+            pinned_dir = Path(raw)
+            cand = pinned_dir / "conversation.export"
             if cand.is_file():
                 return cand
+            if pinned_dir.is_dir():
+                return None
     run_id = str(status_row.get("run_id") or "").strip()
     if not run_id:
         return None
@@ -224,7 +232,7 @@ def locate_atif_export(
     base = runs_dir or TOOLS_RUNS
     if not base.is_dir():
         return None
-    matches = [p for name, p in _dispatch_runs_index(base).items() if run_id in name]
+    matches = [p for name, p in _dispatch_runs_index(base).items() if _run_id_matches_dirname(run_id, name)]
     for sub in sorted(matches, key=_dir_mtime, reverse=True):
         cand = sub / "conversation.export"
         if cand.is_file():
@@ -259,7 +267,7 @@ def _locate_live_run_dir(status_row: dict[str, Any], runs_dir: Path | None = Non
             pass
     base = runs_dir or TOOLS_RUNS
     if base.is_dir():
-        matches = [p for name, p in _dispatch_runs_index(base).items() if run_id in name]
+        matches = [p for name, p in _dispatch_runs_index(base).items() if _run_id_matches_dirname(run_id, name)]
         if matches:
             return sorted(matches, key=_dir_mtime, reverse=True)[0]
     return None
@@ -779,11 +787,605 @@ def _loop_alternative(signals):
     return ""
 
 
-def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, acceptance, goal, repo_root):
+MAX_DELEGATE_ACCEPTANCE = 8
+
+
+_REF_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?(?P<key>planRef|fullAcceptanceRef)\s*=")
+_CLIP_MARKER_RE = re.compile(r" \.\.\.\[(?P<sha6>[0-9a-f]{6})\]\.\.\. ")
+_SECTION_RANK = {
+    "BASE:": 1,
+    "CAUSE:": 2,
+    "EVIDENCE:": 2,
+    "HASHES:": 3,
+    "ARTIFACTS:": 4,
+    "DO-NOT-REPEAT:": 5,
+    "REMAINING:": 6,
+    "ACCEPTANCE:": 7,
+}
+
+
+_RENDER_CLIP_WIDTHS: tuple[int | None, ...] = (None, 240, 160, 96, 72, 60, 54, 48)
+_OMITTED_META_RE = re.compile(
+    r"- omittedAcceptance=\d+ \((?:nextCheckSig=(?P<nc_cnt>\d+):(?P<nc_sig>[0-9a-f]{8}); )?check fullAcceptance/planRef\)(?:\r\n|\r|\n|$)"
+)
+
+
+def _rendered_bullet_variants(raw_text: str) -> list[str]:
+    out: list[str] = []
+    for w in _RENDER_CLIP_WIDTHS:
+        cand = "- " + (raw_text if w is None else reset_plan._clip_non_exact(raw_text, w))
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+def _all_bullet_advances(text: str, pos: int, variants: list[str]) -> list[int]:
+    n = len(text)
+    out: list[int] = []
+    for cand in variants:
+        end = pos + len(cand)
+        if text.startswith(cand, pos) and (end == n or text[end] in ("\r", "\n")):
+            nxt = end + 2 if text.startswith("\r\n", end) else (end + 1 if end < n else end)
+            if nxt not in out:
+                out.append(nxt)
+    return out
+
+
+def _parse_remaining_block(
+    rem_body: str,
+    accept_list: list[str],
+    full_acc: list[str],
+    cmd_set: set[str],
+    *,
+    validate_only: bool = False,
+) -> tuple[bool, tuple[int, int, int], list[str]]:
+    clean_body = rem_body.rstrip("\r\n")
+    if not clean_body or clean_body == "[truncated]":
+        return True, (0, 0, 0), []
+    if not validate_only and "- nextCheck=" not in clean_body:
+        return True, (0, 0, 0), []
+    n = len(clean_body)
+    m_tr = re.search(r"(?:\r\n|\r|\n)(?=\[truncated\]\Z)", clean_body)
+    valid_ends: tuple[int, ...] = (n, m_tr.end()) if m_tr is not None else (n,)
+
+    @lru_cache(maxsize=None)
+    def _vars_for(raw_text: str) -> list[str]:
+        return _rendered_bullet_variants(raw_text)
+
+    @lru_cache(maxsize=None)
+    def _hyd_and_key(chk: str) -> tuple[str, str]:
+        hyd = reset_plan._rehydrate_cmd_str(chk, cmd_set)
+        return hyd, reset_plan._flatten_check_line(hyd)
+
+    acc_info = []
+    for chk in accept_list:
+        hyd, ck = _hyd_and_key(chk)
+        acc_info.append((chk, reset_plan.render_check_entry(hyd), ck))
+    accept_keys = {ck for _, _, ck in acc_info if ck}
+
+    nc_p2 = {
+        clean_body[m.end():m.end() + 2].split("\n", 1)[0].split("\r", 1)[0]
+        for m in re.finditer(r"(?:^|\r\n|\r|\n)- nextCheck=", clean_body)
+    }
+    ovf_p3 = {
+        clean_body[m.end():m.end() + 3].split("\n", 1)[0].split("\r", 1)[0]
+        for m in re.finditer(r"(?:^|\r\n|\r|\n)- overflow=", clean_body)
+    }
+    nc_candidates: list[tuple[str, str, str]] = []
+    ovf_candidates: list[tuple[str, str, str]] = []
+    for chk in full_acc:
+        lead = str(chk).strip(" \t\r\n")
+        if not lead:
+            continue
+        lead_first = lead.split("\n", 1)[0].split("\r", 1)[0]
+        in_nc = lead_first[:2] in nc_p2
+        in_ovf = lead_first[:3] in ovf_p3
+        if not in_nc and not in_ovf:
+            continue
+        hyd, ck = _hyd_and_key(chk)
+        if in_nc:
+            nc_candidates.append((chk, reset_plan.render_check_entry(f"nextCheck={hyd}"), ck))
+        if in_ovf and ck not in accept_keys:
+            ovf_candidates.append((chk, reset_plan.render_check_entry(f"overflow={hyd}"), ck))
+
+    @lru_cache(maxsize=None)
+    def _finish_tail(pos0: int, extra_nc_keys: frozenset[str]) -> int | None:
+        m_meta = _OMITTED_META_RE.match(clean_body, pos0)
+        p_start = m_meta.end() if m_meta else pos0
+        if p_start in valid_ends and not clean_body.startswith("- overflow=", p_start):
+            return 0
+        if not clean_body.startswith("- overflow=", p_start):
+            return None
+        dp: dict[int, int] = {p_start: 0}
+        for _, raw_ovf, ck in ovf_candidates:
+            if not raw_ovf or ck in extra_nc_keys:
+                continue
+            pref_ovf = "- " + raw_ovf[:12]
+            updates: dict[int, int] = {}
+            vars_o: list[str] | None = None
+            for p, cnt in dp.items():
+                if p < n and clean_body.startswith(pref_ovf, p):
+                    if vars_o is None:
+                        vars_o = _vars_for(raw_ovf)
+                    for nxt_p in _all_bullet_advances(clean_body, p, vars_o):
+                        if cnt + 1 > updates.get(nxt_p, -1):
+                            updates[nxt_p] = cnt + 1
+            for nxt_p, new_cnt in updates.items():
+                if new_cnt > dp.get(nxt_p, -1):
+                    dp[nxt_p] = new_cnt
+        for end_idx in valid_ends:
+            if end_idx in dp:
+                return dp[end_idx]
+        return None
+
+    g1_states: set[tuple[int, frozenset[str]]] = {(0, frozenset())}
+    for _, raw_c, ck in acc_info:
+        if not raw_c:
+            continue
+        nxt_states = set(g1_states)
+        vars_1 = _vars_for(raw_c)
+        for pos_cur, g1_keys in g1_states:
+            if ck not in g1_keys and pos_cur < n and clean_body.startswith("- ", pos_cur):
+                for nxt_p in _all_bullet_advances(clean_body, pos_cur, vars_1):
+                    nxt_states.add((nxt_p, g1_keys | {ck}))
+        g1_states = nxt_states
+
+    best_score: tuple[int, int, int] | None = None
+    best_nc: list[str] = []
+    work: list[tuple[int, frozenset[str], tuple[str, ...], frozenset[str]]] = [
+        (pos_cur, g1_keys, (), frozenset()) for pos_cur, g1_keys in g1_states
+    ]
+    seen_g2: set[tuple[int, frozenset[str], tuple[str, ...]]] = set()
+    while work and len(seen_g2) < 8192:
+        pos, g1_keys, nc_tup, nc_keys = work.pop()
+        state_key = (pos, g1_keys, nc_tup)
+        if state_key in seen_g2:
+            continue
+        seen_g2.add(state_key)
+        if pos < n and clean_body.startswith("- nextCheck=", pos):
+            by_nxt: dict[int, list[tuple[str, str]]] = {}
+            for chk, raw_nc, ck in nc_candidates:
+                if not raw_nc or ck in g1_keys or ck in nc_keys:
+                    continue
+                if not clean_body.startswith("- " + raw_nc[:12], pos):
+                    continue
+                for nxt_p in _all_bullet_advances(clean_body, pos, _vars_for(raw_nc)):
+                    if all(prev_ck != ck for _, prev_ck in by_nxt.get(nxt_p, ())):
+                        by_nxt.setdefault(nxt_p, []).append((chk, ck))
+            for nxt_p, matches in by_nxt.items():
+                if len(matches) <= 4:
+                    for m_chk, m_ck in matches:
+                        work.append((nxt_p, g1_keys, (*nc_tup, m_chk), nc_keys | {m_ck}))
+            continue
+        m_meta_chk = _OMITTED_META_RE.match(clean_body, pos)
+        if m_meta_chk is not None and m_meta_chk.group("nc_sig") is not None:
+            exp_tag = f"{m_meta_chk.group('nc_cnt')}:{m_meta_chk.group('nc_sig')}"
+            cur_tag = reset_plan.next_check_signature([_hyd_and_key(x)[0] for x in nc_tup])
+            if cur_tag != exp_tag:
+                continue
+        ovf_cnt = _finish_tail(pos, frozenset(nc_keys - accept_keys))
+        if ovf_cnt is None:
+            continue
+        acc_covered = len(g1_keys | (accept_keys & nc_keys))
+        total_covered = len(g1_keys) + len(nc_keys) + ovf_cnt
+        cand_score = (acc_covered, total_covered, -len(nc_tup))
+        if best_score is None or cand_score > best_score:
+            best_score = cand_score
+            best_nc = list(nc_tup)
+    if best_score is None:
+        return False, (0, 0, 0), []
+    return True, best_score, best_nc
+
+
+def _extract_next_checks_from_remaining(
+    rem_body: str,
+    accept_list: list[str],
+    full_acc: list[str],
+    cmd_set: set[str],
+) -> list[str]:
+    _, _, nc_out = _parse_remaining_block(rem_body, accept_list, full_acc, cmd_set)
+    return nc_out
+
+
+def _reconstruct_handoff_from_spec(
+    spec: dict[str, Any],
+    body_ctx: str,
+    ref_str: str,
+    expected_plan_ref: str,
+) -> dict[str, Any]:
+    full_acc = list(
+        spec.get("fullAcceptance")
+        or [*(spec.get("acceptance") or []), *(spec.get("omittedAcceptance") or [])]
+    )
+    prev_rid = spec.get("replaces")
+    goal_txt = None
+    alt_txt = None
+    base_commit = spec.get("baseCommit")
+    targets: list[str] = []
+    causes: list[str] = []
+    evidences: list[str] = []
+    hashes: list[str] = []
+    artifacts: list[str] = []
+    failed: list[str] = []
+    next_checks: list[str] = []
+    section = ""
+    grouped_lines: list[tuple[str, str]] = []
+    cur_sec = ""
+    cur_rank = 0
+    for raw_ln in body_ctx.splitlines():
+        s = raw_ln.strip()
+        if not s or s == "[truncated]" or (cur_sec in ("", "BASE:") and _REF_LINE_RE.match(raw_ln)):
+            continue
+        if raw_ln == s and s in _SECTION_RANK and _SECTION_RANK[s] > cur_rank:
+            if _SECTION_RANK[s] >= 6:
+                break
+            cur_sec = s
+            cur_rank = _SECTION_RANK[s]
+            continue
+        if cur_sec and not re.match(r"^\s*[-*]\s+", raw_ln) and grouped_lines and grouped_lines[-1][0] == cur_sec:
+            prev_sec, prev_raw = grouped_lines[-1]
+            grouped_lines[-1] = (prev_sec, prev_raw + "\n" + raw_ln)
+        else:
+            grouped_lines.append((cur_sec, raw_ln))
+    if not spec.get("nextCheck") and full_acc:
+        m_rem = re.search(r"(?:^|\r\n|\r|\n)REMAINING:[ \t]*(?:\r\n|\r|\n)", body_ctx)
+        if m_rem:
+            cmd_set_rec = set(spec.get("commandChecks") or ()) | reset_plan.collect_explicit_commands(spec)
+            acc_list = list((spec.get("acceptance") or full_acc)[:MAX_DELEGATE_ACCEPTANCE])
+            next_checks = _extract_next_checks_from_remaining(
+                body_ctx[m_rem.end():], acc_list, full_acc, cmd_set_rec,
+            )
+    for section, raw_ln in grouped_lines:
+        s = raw_ln.strip()
+        if not section:
+            if s.startswith("replaces="):
+                prev_rid = s[len("replaces="):].strip() or prev_rid
+            elif s.startswith("GOAL:"):
+                goal_txt = s[len("GOAL:"):].strip() or goal_txt
+            elif s.startswith("Alternative:"):
+                alt_txt = s[len("Alternative:"):].strip() or alt_txt
+            continue
+        item = re.sub(r"^\s*[-*]\s*", "", raw_ln).strip()
+        if section == "BASE:":
+            if item.startswith("baseCommit="):
+                base_commit = item[len("baseCommit="):].strip() or base_commit
+            elif item.startswith("target="):
+                t_val = item[len("target="):].strip()
+                if t_val:
+                    targets.append(t_val)
+        elif section == "CAUSE:":
+            causes.append(item)
+        elif section == "EVIDENCE:":
+            evidences.append(item)
+        elif section == "HASHES:":
+            hashes.append(item)
+        elif section == "ARTIFACTS:":
+            artifacts.append(item)
+        elif section == "DO-NOT-REPEAT:":
+            failed.append(item)
+    spec_next = spec.get("nextCheck")
+    eff_next = spec_next if spec_next else (next_checks[0] if len(next_checks) == 1 else (next_checks or None))
+    raw_goal = str(spec.get("goal") or "")
+    if raw_goal and (not goal_txt or _CLIP_MARKER_RE.search(goal_txt)):
+        stripped_goal = re.sub(
+            r"^(?:\[replaces=[^\]]*\]\s*Continue\s+\S+\s+cleanly\s+with\s+fresh\s+context:\s*)+",
+            "",
+            raw_goal,
+        )
+        if stripped_goal:
+            goal_txt = stripped_goal
+    return {
+        "previousRunId": prev_rid,
+        "goal": goal_txt,
+        "alternative": alt_txt,
+        "baseCommit": base_commit,
+        "planRef": expected_plan_ref or None,
+        "fullAcceptanceRef": ref_str,
+        "target": targets or list(spec.get("allowed_paths") or ([spec.get("worker")] if spec.get("worker") else [])),
+        "cause": causes or None,
+        "evidence": evidences or None,
+        "hashes": hashes or None,
+        "verifiedArtifacts": list(spec.get("verifiedArtifacts") or []) or artifacts or None,
+        "preservedPatches": spec.get("preservedPatches"),
+        "failedApproaches": list(spec.get("failedApproaches") or []) or failed or None,
+        "completedAcceptance": list(spec.get("completedAcceptance") or []),
+        "reopenedAcceptance": list(spec.get("reopenedAcceptance") or []),
+        "commandChecks": list(spec.get("commandChecks") or []),
+        "remaining": list((spec.get("acceptance") or full_acc)[:MAX_DELEGATE_ACCEPTANCE]),
+        "nextCheck": eff_next,
+        "acceptance": [],
+        "fullAcceptance": full_acc,
+    }
+
+
+_VALID_RECOVERY_HINTS = frozenset(
+    f"recoveryHint={cls}: {msg}" for cls, msg in SPRING_RECOVERY_HINTS.items()
+)
+
+
+def _is_isolation_trailer(line: str) -> bool:
+    if not line.startswith("Worktree isolation: "):
+        return False
+    try:
+        from devin_fleet_progress import isolated_worktree_attestation
+        return bool(isolated_worktree_attestation({"context": line}))
+    except ImportError:
+        return "worktreePath=" in line and "baseCommit=" in line
+
+
+def _split_context_tail(
+    body_ctx: str,
+    suffix: str,
+    *,
+    spec: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    if spec is not None and "contextSuffix" in spec:
+        known_sfx = str(spec.get("contextSuffix") or "")
+        if not known_sfx:
+            return body_ctx, ""
+        if body_ctx.endswith(known_sfx):
+            return body_ctx[:-len(known_sfx)], known_sfx
+    elif suffix and body_ctx.endswith(suffix):
+        return body_ctx[:-len(suffix)], suffix
+    phys = body_ctx.split("\n")
+    cands: list[tuple[str, str]] = [(body_ctx, "")]
+    if phys and _is_isolation_trailer(phys[-1].rstrip("\r")):
+        iso_ln = phys[-1].rstrip("\r")
+        rem1 = "\n".join(phys[:-1]).rstrip("\r")
+        cands.append((rem1, "\n" + iso_ln))
+        if len(phys) >= 2 and phys[-2].rstrip("\r") in _VALID_RECOVERY_HINTS:
+            hint_ln = phys[-2].rstrip("\r")
+            rem2 = "\n".join(phys[:-2]).rstrip("\r")
+            cands.append((rem2, "\n" + hint_ln + "\n" + iso_ln))
+    elif phys and phys[-1].rstrip("\r") in _VALID_RECOVERY_HINTS:
+        hint_ln = phys[-1].rstrip("\r")
+        rem1 = "\n".join(phys[:-1]).rstrip("\r")
+        cands.append((rem1, "\n" + hint_ln))
+    if len(cands) == 1:
+        return body_ctx, ""
+    if spec is None:
+        return cands[-1]
+    full_acc = list(
+        spec.get("fullAcceptance")
+        or [*(spec.get("acceptance") or []), *(spec.get("omittedAcceptance") or [])]
+    )
+    if not full_acc:
+        return cands[-1]
+    acc_list = list((spec.get("acceptance") or full_acc)[:MAX_DELEGATE_ACCEPTANCE])
+    cmd_set_rec = set(spec.get("commandChecks") or ()) | reset_plan.collect_explicit_commands(spec)
+    best_split: tuple[str, str] | None = None
+    best_rank: tuple[int, int, int] | None = None
+    for cand_body, cand_tail in cands:
+        m_rem = re.search(r"(?:^|\r\n|\r|\n)REMAINING:[ \t]*(?:\r\n|\r|\n)", cand_body)
+        if not m_rem:
+            continue
+        ok_parse, sc_parse, _ = _parse_remaining_block(
+            cand_body[m_rem.end():], acc_list, full_acc, cmd_set_rec, validate_only=True,
+        )
+        if ok_parse and (best_rank is None or sc_parse > best_rank):
+            best_rank = sc_parse
+            best_split = (cand_body, cand_tail)
+    return best_split if best_split is not None else cands[-1]
+
+
+def _extract_base_ref_lines(ctx_text: str) -> tuple[list[str], list[str]]:
+    plan_lines: list[str] = []
+    full_lines: list[str] = []
+    sec = ""
+    cur_rank = 0
+    for raw_ln in ctx_text.splitlines():
+        s = raw_ln.strip()
+        if not s or s == "[truncated]":
+            continue
+        if raw_ln == s and s in _SECTION_RANK and _SECTION_RANK[s] > cur_rank:
+            if _SECTION_RANK[s] > 1:
+                break
+            sec = s
+            cur_rank = _SECTION_RANK[s]
+            continue
+        if sec == "BASE:":
+            m_ref = _REF_LINE_RE.match(raw_ln)
+            if m_ref:
+                if m_ref.group("key") == "planRef":
+                    plan_lines.append(raw_ln)
+                else:
+                    full_lines.append(raw_ln)
+    return plan_lines, full_lines
+
+
+def _materialize_overflow_ref(spec: dict[str, Any], store_dir: Path) -> bool:
+    if not spec.get("omittedAcceptance"):
+        return True
+    tmp_path: Path | None = None
+    try:
+        rec_dir = Path(store_dir) / "recovery-specs"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        handoff = spec.get("recoveryHandoff")
+        suffix = str(spec.get("contextSuffix") or "")
+        expected_plan_ref = str(spec.get("planRef") or "").strip()
+        body_ctx = ""
+        iso_tail = ""
+        reconstructed_pre: dict[str, Any] | None = None
+        if not isinstance(handoff, dict):
+            body_ctx, iso_tail = _split_context_tail(str(spec.get("context") or ""), suffix, spec=spec)
+            reconstructed_pre = _reconstruct_handoff_from_spec(spec, body_ctx, "", expected_plan_ref)
+        eff_doc_next = spec.get("nextCheck") if isinstance(handoff, dict) else (
+            reconstructed_pre.get("nextCheck") if reconstructed_pre is not None else spec.get("nextCheck")
+        )
+        rec_doc: dict[str, Any] = {
+            "worker": spec.get("worker"),
+            "replaces": spec.get("replaces"),
+            "title": spec.get("title"),
+            "planRef": spec.get("planRef"),
+            "acceptance": spec.get("acceptance") or [],
+            "omittedAcceptance": spec.get("omittedAcceptance") or [],
+            "fullAcceptance": spec.get("fullAcceptance") or [],
+            "completedAcceptance": spec.get("completedAcceptance") or [],
+            "nextCheck": eff_doc_next,
+        }
+        if spec.get("failedApproaches"):
+            rec_doc["failedApproaches"] = list(spec["failedApproaches"])
+        if spec.get("verifiedArtifacts"):
+            rec_doc["verifiedArtifacts"] = list(spec["verifiedArtifacts"])
+        if spec.get("preservedPatches"):
+            rec_doc["preservedPatches"] = spec["preservedPatches"]
+        if spec.get("reopenedAcceptance"):
+            rec_doc["reopenedAcceptance"] = list(spec["reopenedAcceptance"])
+        if spec.get("commandChecks"):
+            rec_doc["commandChecks"] = list(spec["commandChecks"])
+        payload_text = json.dumps(rec_doc, ensure_ascii=False, indent=2)
+        digest12 = hashlib.sha256(
+            json.dumps(rec_doc, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:12]
+        safe_w = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(spec.get("worker") or "worker"))[:24] or "worker"
+        rec_path = rec_dir / f"{safe_w}-{digest12}.json"
+        tmp_path = rec_dir / f".{rec_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(payload_text)
+            fh.flush()
+        if json.loads(tmp_path.read_text(encoding="utf-8")) != rec_doc:
+            tmp_path.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_path, rec_path)
+        tmp_path = None
+        ref_str = str(rec_path)
+        if isinstance(handoff, dict):
+            new_ctx = reset_plan.build_compressed_context(
+                {**handoff, "planRef": expected_plan_ref or None, "fullAcceptanceRef": ref_str},
+                limit=reset_plan.COMPRESSED_CONTEXT_LIMIT - len(suffix),
+            ) + suffix
+        else:
+            reconstructed = {**(reconstructed_pre or {}), "fullAcceptanceRef": ref_str}
+            if eff_doc_next and not spec.get("nextCheck"):
+                spec["nextCheck"] = eff_doc_next
+            new_ctx = reset_plan.build_compressed_context(
+                reconstructed,
+                limit=reset_plan.COMPRESSED_CONTEXT_LIMIT - len(iso_tail),
+            ) + iso_tail
+        active_tail = suffix if isinstance(handoff, dict) else iso_tail
+        ctx_main = new_ctx[:-len(active_tail)] if (active_tail and new_ctx.endswith(active_tail)) else new_ctx
+        plan_ref_lines, full_ref_lines = _extract_base_ref_lines(ctx_main)
+        expected_plan_lines = [f"- planRef={expected_plan_ref}"] if expected_plan_ref else []
+        if (
+            not rec_path.is_file()
+            or json.loads(rec_path.read_text(encoding="utf-8")) != rec_doc
+            or full_ref_lines != [f"- fullAcceptanceRef={ref_str}"]
+            or plan_ref_lines != expected_plan_lines
+            or len(new_ctx) > reset_plan.COMPRESSED_CONTEXT_LIMIT
+        ):
+            return False
+        spec["fullAcceptanceRef"] = ref_str
+        spec["context"] = new_ctx
+        return True
+    except (OSError, ValueError):
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _neutral_completion_check(passed_set: set[str], old_run_id: str = "") -> list[str]:
+    for cand in (
+        "confirm final status and handoff -> exit 0",
+        "confirm clean handoff state -> exit 0",
+    ):
+        if cand not in passed_set:
+            return [cand]
+    tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(old_run_id or "next")).strip("-")[:24] or "next"
+    idx = 1
+    while True:
+        cand = f"confirm replacement handoff ({tag}-{idx}) -> exit 0"
+        if cand not in passed_set:
+            return [cand]
+        idx += 1
+
+
+def _explicit_live_non_pass(*srcs: Any) -> set[str]:
+    return reset_plan._explicit_non_pass_lines(*srcs)
+
+
+def _load_sidecar_ref(
+    worker: dict[str, Any],
+    pw: dict[str, Any],
+    *,
+    old_run_id: str = "",
+    plan_ref: str | None = None,
+    live_sources: tuple[Any, ...] = (),
+) -> dict[str, Any]:
+    if not isinstance(worker, dict):
+        return {}
+    ref = str(worker.get("fullAcceptanceRef") or worker.get("full_acceptance_ref") or "").strip()
+    if not ref:
+        return {}
+    expected_worker = str(worker.get("worker") or (pw or {}).get("worker") or "").strip()
+    if not expected_worker:
+        return {}
+    try:
+        p = Path(ref)
+        if not p.is_file():
+            return {}
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    doc_worker = str(doc.get("worker") or "").strip()
+    doc_replaces = str(doc.get("replaces") or "").strip()
+    if doc_worker != expected_worker or not doc_replaces:
+        return {}
+    m_d12 = re.search(r"-([0-9a-f]{12})\.json$", p.name)
+    if m_d12:
+        calc_d12 = hashlib.sha256(
+            json.dumps(doc, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:12]
+        if calc_d12 != m_d12.group(1):
+            return {}
+    expected_plan = str(plan_ref or (pw or {}).get("planRef") or worker.get("planRef") or "").strip()
+    doc_plan = str(doc.get("planRef") or "").strip()
+    if expected_plan and doc_plan and doc_plan != expected_plan:
+        return {}
+    hist = worker.get("replacementHistory") if isinstance(worker.get("replacementHistory"), list) else []
+    prior_att = worker.get("priorAttempt") if isinstance(worker.get("priorAttempt"), dict) else {}
+    lineage_rids = {
+        *(str(h.get("replacedRunId") or "").strip() for h in hist if isinstance(h, dict)),
+        *(str(h.get("newRunId") or "").strip() for h in hist if isinstance(h, dict)),
+        str(prior_att.get("run_id") or "").strip(),
+        str(old_run_id or "").strip(),
+    } - {""}
+    if hist or prior_att:
+        if doc_replaces not in lineage_rids:
+            return {}
+    elif doc_replaces not in lineage_rids:
+        has_inline_checks = any(
+            worker.get(k) for k in (*reset_plan._ALL_CHECK_KEYS, *reset_plan._COMPLETED_CHECK_KEYS, *reset_plan._REOPENED_CHECK_KEYS)
+        )
+        if has_inline_checks:
+            return {}
+    sc_cmd_set = reset_plan.collect_explicit_commands(doc, worker, pw, *live_sources)
+    live_open = reset_plan._explicit_non_pass_lines({"commandChecks": list(sc_cmd_set)}, worker, *live_sources)
+    if live_open and isinstance(doc.get("completedAcceptance"), list):
+        doc = {
+            **doc,
+            "completedAcceptance": [
+                c for c in doc["completedAcceptance"]
+                if reset_plan._item_check_key(reset_plan._rehydrate_item(c, sc_cmd_set)) not in live_open
+            ],
+        }
+    return doc
+
+
+def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, acceptance, goal, repo_root, *, plan_ref=None):
+    old_rid_hint = str(health.get("run_id") or worker.get("run_id") or "")
+    sidecar_doc = _load_sidecar_ref(
+        worker, pw, old_run_id=old_rid_hint, plan_ref=plan_ref,
+        live_sources=(status, packet or {}, health),
+    )
     hashes = _snapshot_allowed_paths(allowed, repo_root)
     evidence = [f"file: {path} (sha256:{digest[:12]})" for path, digest in list(hashes.items())[:4]]
     changed = (packet or {}).get("changedFiles")
-    artifacts = []
+    artifacts: list[Any] = []
     if isinstance(changed, list):
         names = [f.get("path") if isinstance(f, dict) else str(f) for f in changed[:4]]
         if any(names):
@@ -797,27 +1399,115 @@ def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, ac
                 artifacts.append(item)
                 if len(evidence) == 1:
                     evidence.append(f"file: {path} (sha256:{digest[:12]})")
+    prior_art_keys = ("verifiedArtifacts", "verified_artifacts", "artifacts", "verified_artifact_hashes")
+    seen_art = {ln for ln in (reset_plan._artifact_line(a) for a in artifacts) if ln}
+    for src in (status, packet or {}, pw, worker, sidecar_doc):
+        if not isinstance(src, dict):
+            continue
+        for ln in reset_plan._collect_fields(src, prior_art_keys, reset_plan._artifact_line):
+            if ln and ln not in seen_art:
+                seen_art.add(ln)
+                artifacts.append(ln)
     signals = health.get("signals") or []
     if signals:
         evidence.append("done: trigger=" + ",".join(signals[:4]))
     last_tools = (telemetry or {}).get("recent_tools_tail")
     if last_tools:
         evidence.append("done: last_tools=" + "|".join(last_tools[-3:]))
-    sources = (status, packet or {}, health, pw, worker)
+    sources = (status, packet or {}, health, pw, worker, sidecar_doc)
 
     def field(key):
-        return next((source[key] for source in sources if source.get(key)), None)
+        return next((source[key] for source in sources if isinstance(source, dict) and source.get(key)), None)
 
+    neutral_prev = str(worker.get("neutralFallback") or "").strip()
+    cmd_set = reset_plan.collect_explicit_commands(
+        {"acceptance": acceptance, "fullAcceptance": acceptance},
+        pw, sidecar_doc, worker, status, packet or {}, health,
+    )
+    passed_list = [
+        reset_plan._rehydrate_cmd_str(x, cmd_set)
+        for x in reset_plan._passed_check_list(
+            {"acceptance": acceptance, "fullAcceptance": acceptance, "commandChecks": list(cmd_set)},
+            pw, sidecar_doc, worker, status, packet or {}, health,
+        )
+    ]
+    passed_set = {reset_plan._flatten_check_line(x) for x in passed_list if reset_plan._flatten_check_line(x)}
+    reopened_set = reset_plan._explicit_non_pass_lines(
+        {"commandChecks": list(cmd_set)}, pw, sidecar_doc, worker, status, packet or {}, health,
+    ) - passed_set
+    neutral_key = reset_plan._flatten_check_line(neutral_prev)
+    excluded_set = passed_set | ({neutral_key} if (neutral_key and neutral_key not in reopened_set) else set())
+
+    def _hyd(it):
+        return reset_plan._rehydrate_item(it, cmd_set)
+
+    def _collect_open_from(srcs, keys):
+        out_items: list[str] = []
+        for src in srcs:
+            if not isinstance(src, dict):
+                continue
+            for k in keys:
+                out_items.extend(
+                    reset_plan._collect_lines(
+                        src.get(k),
+                        lambda it: reset_plan._non_pass_line(_hyd(it), excluded_set, reopened_set),
+                    )
+                )
+        return reset_plan._dedupe_check_lines([_hyd(x) for x in out_items])
+
+    all_check_srcs = (pw, worker, sidecar_doc, status, packet or {}, health)
+    open_acc_items = reset_plan._dedupe_check_lines([
+        *[
+            _hyd(ln) for it in acceptance
+            for ln in (
+                [reset_plan._non_pass_line(_hyd(it), excluded_set, reopened_set)]
+                if reset_plan._non_pass_line(_hyd(it), excluded_set, reopened_set)
+                else []
+            )
+        ],
+        *_collect_open_from(
+            all_check_srcs,
+            ("canonicalAcceptance", "canonical_acceptance", "fullAcceptance", "full_acceptance",
+             "acceptance", "omittedAcceptance", "omitted_acceptance"),
+        ),
+        *[
+            ln for ln in _collect_open_from(
+                all_check_srcs,
+                (*reset_plan._COMPLETED_CHECK_KEYS, *reset_plan._REOPENED_CHECK_KEYS),
+            )
+            if reset_plan._flatten_check_line(ln) in reopened_set
+        ],
+    ])
+    open_rem_items = _collect_open_from((status, packet or {}, health, pw, worker, sidecar_doc), reset_plan._REMAIN_KEYS)
+    open_next_items = _collect_open_from((status, packet or {}, health, pw, worker, sidecar_doc), ("nextCheck", "next_check"))
+    all_open = reset_plan._dedupe_check_lines([*open_acc_items, *open_rem_items, *open_next_items])
+
+    fallback_default = ["verify changed targets -> exit 0"]
+    old_rid = str(health.get("run_id") or worker.get("run_id") or "")
+    fallback_all_passed = _neutral_completion_check(passed_set, old_rid)
+    clean_next = open_next_items[0] if len(open_next_items) == 1 else (open_next_items or None)
+    if all_open:
+        eff_rem = list(all_open[:MAX_DELEGATE_ACCEPTANCE])
+    else:
+        eff_rem = fallback_all_passed if passed_set else fallback_default
+    eff_plan_ref = plan_ref or field("planRef")
     return {
         "previousRunId": health.get("run_id") or worker.get("run_id"),
         "goal": goal, "baseCommit": _current_head(repo_root),
+        "planRef": eff_plan_ref,
         "target": field("target") or allowed or [worker.get("worker") or pw.get("worker")],
         "cause": field("cause") or health.get("reason"), "evidence": evidence,
         "hashes": hashes, "verifiedArtifacts": artifacts,
         "preservedPatches": field("preservedPatches"),
         "failedApproaches": reset_plan.collect_failed_approaches(*sources),
-        "remaining": field("remaining") or field("remainingAcceptance") or acceptance[:5],
-        "nextCheck": field("nextCheck"), "acceptance": acceptance[:5],
+        "completedAcceptance": passed_list,
+        "reopenedAcceptance": [ln for ln in all_open if reset_plan._flatten_check_line(ln) in reopened_set],
+        "commandChecks": sorted(cmd_set) if cmd_set else [],
+        "remaining": eff_rem,
+        "nextCheck": clean_next,
+        "acceptance": [],
+        "fullAcceptance": list(all_open),
+        "combinedOpenAcceptance": list(all_open),
         "alternative": _loop_alternative(signals),
     }
 
@@ -831,18 +1521,13 @@ def build_replacement_spec(
     *,
     repo_root: Path = ROOT,
     plan_worker: dict[str, Any] | None = None,
+    plan_ref: str | None = None,
 ) -> dict[str, Any]:
     """Synthesize a bounded (<1200 char context) continuation spec for a fresh Devin session."""
     pw = plan_worker or {}
     wid = str(worker.get("worker") or pw.get("worker") or "")
     old_run_id = str(health.get("run_id") or worker.get("run_id") or "")
     allowed = list(pw.get("allowed_paths") or worker.get("allowed_paths") or [])
-    acceptance = list(pw.get("acceptance") or worker.get("acceptance") or ["verify changed targets -> exit 0"])
-    access = str(pw.get("access") or worker.get("access") or ("edit" if allowed else "read-only"))
-    priority = int(pw.get("priority") if pw.get("priority") is not None else worker.get("priority", 1))
-    difficulty = str(pw.get("difficulty") or worker.get("difficulty") or "medium")
-    target_model = managed_model_id()
-
     if packet is None and status_row:
         raw_rdir = str(status_row.get("devin_run_dir") or status_row.get("runDir") or "").strip()
         if raw_rdir and Path(raw_rdir).is_dir():
@@ -851,10 +1536,47 @@ def build_replacement_spec(
             except Exception:
                 packet = None
 
-    base_goal = str(pw.get("goal") or worker.get("goal") or f"Complete remaining acceptance items for {wid} cleanly.")
+    sidecar_doc = _load_sidecar_ref(
+        worker, pw, old_run_id=old_run_id, plan_ref=plan_ref,
+        live_sources=(status_row or {}, packet or {}, health),
+    )
+    neutral_prev = str(worker.get("neutralFallback") or "").strip()
+    neutral_key = reset_plan._flatten_check_line(neutral_prev)
+    canonical_sources = [
+        pw.get("canonicalAcceptance"),
+        worker.get("canonicalAcceptance"),
+        sidecar_doc.get("canonicalAcceptance"),
+        pw.get("fullAcceptance"),
+        worker.get("fullAcceptance") if not worker.get("canonicalAcceptance") else None,
+        sidecar_doc.get("fullAcceptance") if not (worker.get("canonicalAcceptance") or worker.get("fullAcceptance")) else None,
+        pw.get("acceptance"),
+        (
+            [
+                x for x in (worker.get("acceptance") or [])
+                if reset_plan._flatten_check_line(reset_plan._check_line(x)) != neutral_key
+            ]
+            if isinstance(worker.get("acceptance"), list) and not worker.get("canonicalAcceptance")
+            else None
+        ),
+    ]
+    canonical_raw = [it for src in canonical_sources if isinstance(src, list) for it in src]
+    acceptance = canonical_raw
+    access = str(pw.get("access") or worker.get("access") or ("edit" if allowed else "read-only"))
+    priority = int(pw.get("priority") if pw.get("priority") is not None else worker.get("priority", 1))
+    difficulty = str(pw.get("difficulty") or worker.get("difficulty") or "medium")
+    target_model = managed_model_id()
+
+    raw_base_goal = str(pw.get("goal") or worker.get("goal") or f"Complete remaining acceptance items for {wid} cleanly.")
+    base_goal = re.sub(
+        r"^(?:\[replaces=[^\]]*\]\s*Continue\s+\S+\s+cleanly\s+with\s+fresh\s+context:\s*)+",
+        "",
+        raw_base_goal,
+    )
     goal = f"[replaces={old_run_id}] Continue {wid} cleanly with fresh context: {base_goal}"[:650]
+    eff_plan_ref = str(plan_ref or pw.get("planRef") or worker.get("planRef") or sidecar_doc.get("planRef") or "").strip() or None
     handoff = _recovery_context(
         worker, pw, status_row or {}, health, packet, telemetry, allowed, acceptance, base_goal, repo_root,
+        plan_ref=eff_plan_ref,
     )
     try:
         from devin_fleet_progress import isolated_worktree_attestation
@@ -871,12 +1593,28 @@ def build_replacement_spec(
         handoff, limit=reset_plan.COMPRESSED_CONTEXT_LIMIT - len(suffix),
     ) + suffix
 
-    return {
+    completed_list = list(handoff.get("completedAcceptance") or [])
+    unfinished_acc = list(handoff.get("fullAcceptance") or [])
+    combined_open = list(handoff.get("combinedOpenAcceptance") or unfinished_acc)
+    cmd_set_top = set(handoff.get("commandChecks") or [])
+    canonical_all = reset_plan._dedupe_check_lines([
+        reset_plan._rehydrate_cmd_str(ln, cmd_set_top) for it in acceptance
+        for ln in ([reset_plan._check_line(it)] if reset_plan._check_line(it) else [])
+    ])
+    fallback_default = ["verify changed targets -> exit 0"]
+    fallback_all_passed = _neutral_completion_check(
+        set(completed_list) | {reset_plan._flatten_check_line(x) for x in completed_list},
+        old_run_id,
+    )
+    direct_source = combined_open if combined_open else (fallback_all_passed if completed_list else (canonical_all or fallback_default))
+    out_spec: dict[str, Any] = {
         "worker": wid,
         "replaces": old_run_id,
         "title": f"{wid}-r{int(worker.get('replaceCount', 0)) + 1}"[:60],
         "goal": goal,
-        "acceptance": acceptance[:5],
+        "acceptance": direct_source[:MAX_DELEGATE_ACCEPTANCE],
+        "fullAcceptance": list(unfinished_acc if (unfinished_acc or completed_list) else direct_source),
+        "canonicalAcceptance": canonical_all,
         "allowed_paths": allowed,
         "access": access,
         "model": target_model,
@@ -885,6 +1623,29 @@ def build_replacement_spec(
         "baseCommit": handoff["baseCommit"],
         "context": context,
     }
+    if completed_list:
+        out_spec["completedAcceptance"] = completed_list
+    if handoff.get("reopenedAcceptance"):
+        out_spec["reopenedAcceptance"] = list(handoff["reopenedAcceptance"])
+    if handoff.get("commandChecks"):
+        out_spec["commandChecks"] = list(handoff["commandChecks"])
+    if not combined_open and completed_list:
+        out_spec["neutralFallback"] = fallback_all_passed[0]
+    if eff_plan_ref:
+        out_spec["planRef"] = eff_plan_ref
+    if handoff.get("nextCheck"):
+        out_spec["nextCheck"] = handoff["nextCheck"]
+    if handoff.get("failedApproaches"):
+        out_spec["failedApproaches"] = list(handoff["failedApproaches"])
+    if handoff.get("verifiedArtifacts"):
+        out_spec["verifiedArtifacts"] = list(handoff["verifiedArtifacts"])
+    if handoff.get("preservedPatches"):
+        out_spec["preservedPatches"] = handoff["preservedPatches"]
+    if len(unfinished_acc) > MAX_DELEGATE_ACCEPTANCE:
+        out_spec["omittedAcceptance"] = list(unfinished_acc[MAX_DELEGATE_ACCEPTANCE:])
+        out_spec["recoveryHandoff"] = dict(handoff)
+        out_spec["contextSuffix"] = suffix
+    return out_spec
 
 
 def _manifest_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1117,16 +1878,81 @@ def _apply_respawn_to_worker(
     attempt_num = int(w.get("replaceCount", 0)) + 1
     new_rid = str(dres["run_id"])
     attempt_id = f"att-{attempt_num}-{new_rid[-6:]}"
-    w.setdefault("replacementHistory", []).append({
+    hist_entry: dict[str, Any] = {
         "replacedRunId": spec["replaces"],
         "newRunId": new_rid,
         "attemptId": attempt_id,
         "reason": reason,
         "replacedAt": _utc_now(),
-    })
+        "fullAcceptanceCount": len(spec.get("fullAcceptance") if "fullAcceptance" in spec else spec["acceptance"]),
+    }
+    if spec.get("completedAcceptance"):
+        hist_entry["completedAcceptance"] = list(spec["completedAcceptance"])
+    if spec.get("planRef"):
+        hist_entry["planRef"] = spec["planRef"]
+    if spec.get("nextCheck"):
+        nc_hist = spec["nextCheck"]
+        hist_entry["nextCheck"] = list(nc_hist) if isinstance(nc_hist, list) else nc_hist
+    w.setdefault("replacementHistory", []).append(hist_entry)
     w["run_id"] = new_rid
     w["attemptId"] = attempt_id
     w["model"] = spec["model"]
+    w["acceptance"] = list(spec["acceptance"])
+    w["fullAcceptance"] = list(spec.get("fullAcceptance") if "fullAcceptance" in spec else spec["acceptance"])
+    if spec.get("canonicalAcceptance"):
+        w["canonicalAcceptance"] = list(spec["canonicalAcceptance"])
+    if spec.get("completedAcceptance"):
+        w["completedAcceptance"] = list(spec["completedAcceptance"])
+    else:
+        w.pop("completedAcceptance", None)
+    for comp_key in reset_plan._COMPLETED_CHECK_KEYS:
+        if comp_key != "completedAcceptance":
+            w.pop(comp_key, None)
+    if spec.get("reopenedAcceptance"):
+        w["reopenedAcceptance"] = list(spec["reopenedAcceptance"])
+    else:
+        w.pop("reopenedAcceptance", None)
+    w.pop("reopened_acceptance", None)
+    if spec.get("commandChecks"):
+        w["commandChecks"] = list(spec["commandChecks"])
+    else:
+        w.pop("commandChecks", None)
+    if spec.get("omittedAcceptance"):
+        w["omittedAcceptance"] = list(spec["omittedAcceptance"])
+    else:
+        w.pop("omittedAcceptance", None)
+    w.pop("omitted_acceptance", None)
+    for rem_key in reset_plan._REMAIN_KEYS:
+        w.pop(rem_key, None)
+    if spec.get("nextCheck"):
+        nc_val = spec["nextCheck"]
+        w["nextCheck"] = list(nc_val) if isinstance(nc_val, list) else nc_val
+    else:
+        w.pop("nextCheck", None)
+    w.pop("next_check", None)
+    if spec.get("failedApproaches"):
+        w["failedApproaches"] = list(spec["failedApproaches"])
+    else:
+        w.pop("failedApproaches", None)
+    if spec.get("verifiedArtifacts"):
+        w["verifiedArtifacts"] = list(spec["verifiedArtifacts"])
+    else:
+        w.pop("verifiedArtifacts", None)
+    if spec.get("preservedPatches"):
+        w["preservedPatches"] = spec["preservedPatches"]
+    else:
+        w.pop("preservedPatches", None)
+    if spec.get("neutralFallback"):
+        w["neutralFallback"] = spec["neutralFallback"]
+    else:
+        w.pop("neutralFallback", None)
+    if spec.get("planRef"):
+        w["planRef"] = spec["planRef"]
+    if spec.get("fullAcceptanceRef"):
+        w["fullAcceptanceRef"] = spec["fullAcceptanceRef"]
+    else:
+        w.pop("fullAcceptanceRef", None)
+    w.pop("full_acceptance_ref", None)
     w["state"] = dres.get("state") or "PENDING"
     w["accepted"] = False
     w["terminal"] = False
@@ -1237,10 +2063,22 @@ def _respawn_entry(
             entry["ok"] = False
             entry["reason"] = "terminal_recorder_unconfirmed"
             return (entry, None)
+        if spec.get("omittedAcceptance"):
+            if not _materialize_overflow_ref(spec, store_dir):
+                entry["ok"] = False
+                entry["reason"] = "overflow_acceptance_persist_failed"
+                return (entry, None)
+            entry["contextLen"] = len(spec["context"])
         if not _release_terminal_write_lease(w, spec, store_dir):
             entry["ok"] = False
             entry["reason"] = "write_lease_release_failed"
             return (entry, None)
+    elif spec.get("omittedAcceptance"):
+        if not _materialize_overflow_ref(spec, store_dir):
+            entry["ok"] = False
+            entry["reason"] = "overflow_acceptance_persist_failed"
+            return (entry, None)
+        entry["contextLen"] = len(spec["context"])
     claim_worker = str((w.get("claim") or {}).get("worker") or spec["worker"])
     claim_obj = _bind_claim_with_run(handoff_claim_fn, spec["worker"], claim_worker, store_dir, spec["allowed_paths"], None)
     if spec["allowed_paths"] and not claim_obj and spec["access"] == "edit":
@@ -1282,6 +2120,19 @@ def _respawn_entry(
     return (entry, None)
 
 
+_CLEARABLE_RESPAWN_KEYS = (
+    "omittedAcceptance", "omitted_acceptance",
+    "neutralFallback",
+    "nextCheck", "next_check",
+    "fullAcceptanceRef", "full_acceptance_ref",
+    "failedApproaches", "verifiedArtifacts", "preservedPatches",
+    "commandChecks",
+    *reset_plan._COMPLETED_CHECK_KEYS,
+    *reset_plan._REOPENED_CHECK_KEYS,
+    *reset_plan._REMAIN_KEYS,
+)
+
+
 def _merge_respawns_to_manifest(manifest_path: Path, fallback_manifest: dict[str, Any], updates: dict[str, dict[str, Any]]) -> None:
     try:
         disk = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1297,6 +2148,9 @@ def _merge_respawns_to_manifest(manifest_path: Path, fallback_manifest: dict[str
                 continue
             if jrow.get("run_id") in (None, "", upd.get("origRunId")):
                 merged = {k: v for k, v in upd["worker"].items() if k != "jobId"}
+                for ck in _CLEARABLE_RESPAWN_KEYS:
+                    if ck not in merged:
+                        jrow.pop(ck, None)
                 jrow.update(merged)
     else:
         for dw in _manifest_entries(disk):
@@ -1305,6 +2159,9 @@ def _merge_respawns_to_manifest(manifest_path: Path, fallback_manifest: dict[str
             if not upd:
                 continue
             if dw.get("run_id") in (None, "", upd.get("origRunId")):
+                for ck in _CLEARABLE_RESPAWN_KEYS:
+                    if ck not in upd["worker"]:
+                        dw.pop(ck, None)
                 dw.update(upd["worker"])
     disk["updatedAt"] = _utc_now()
     manifest_path.write_text(json.dumps(disk, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1444,7 +2301,10 @@ def rebalance_fleet(
                     token_limit=token_limit, cache_min_pct=cache_min_pct, pid_alive_fn=pid_alive_fn,
                 )
                 if h_full["action"] == "COMPACT_AND_RESPAWN":
-                    spec = build_replacement_spec(w, s_row, h_full, tel, repo_root=repo_root, plan_worker=iso_pw)
+                    spec = build_replacement_spec(
+                        w, s_row, h_full, tel, repo_root=repo_root, plan_worker=iso_pw,
+                        plan_ref=str(manifest.get("plan") or manifest.get("planPath") or manifest_path) or None,
+                    )
                     entry, upd = _respawn_entry(
                         w, spec, h_full, apply=apply, store_dir=store_dir,
                         delegate_fn=delegate_fn, handoff_claim_fn=handoff_claim_fn,
@@ -1588,7 +2448,10 @@ def rebalance_fleet(
                 it.update(action="STOP_NO_RETRY", stopReason=h_full["stopReason"], readyToRespawn=False,
                           signals=h_full["signals"], reason=h_full["stopReason"])
                 continue
-            spec = build_replacement_spec(w, s_row, h_full, tel, repo_root=repo_root, plan_worker=pw)
+            spec = build_replacement_spec(
+                w, s_row, h_full, tel, repo_root=repo_root, plan_worker=pw,
+                plan_ref=str(manifest.get("plan") or manifest.get("planPath") or manifest_path) or None,
+            )
             max_rep = max(1, min(5, int(manifest.get("maxReplacements", 1) or 1)))
             entry, upd = _respawn_entry(
                 w, spec, h_full, apply=apply, store_dir=store_dir,

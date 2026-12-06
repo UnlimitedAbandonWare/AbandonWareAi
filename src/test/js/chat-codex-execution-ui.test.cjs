@@ -355,6 +355,120 @@ test('chat-progress-view stays quiet on DIRECT_ANSWER and renders live commentar
   assert.match(mechanism.textContent, /탐색 3건 \(GraphRAG 1건\) → 프롬프트 3건 → 최종 출처 0건/);
 });
 
+test('held answers show an unmatched search start as history on completion and restore', () => {
+  const { window, document, chatWindow, MiniElement } = createMiniDom();
+  const progress = window.AwxChatProgressView;
+  const summary = { executionTrace: {
+    facts: {
+      'finalAnswer.releaseStatus': 'HOLD',
+      'finalAnswer.releaseReason': 'claim_source_binding_unresolved',
+      'rag.lineage.status': 'WITHDRAWN_BY_POLICY'
+    },
+    executionEvents: [
+      { eventType: 'SEARCH_STARTED', seq: 1, actorId: 'retrieval:rag', lifecycleState: 'STARTED',
+        narration: '질문과 관련된 참고 자료를 탐색하고 있습니다.' },
+      { eventType: 'TASK_COMPLETED', seq: 2, actorId: 'chat:turn', lifecycleState: 'COMPLETED' }
+    ]
+  } };
+
+  const live = new MiniElement('div');
+  live.className = 'message assistant';
+  live.dataset.state = 'pending';
+  live.dataset.turnUiStartedAt = '100';
+  const wait = new MiniElement('div');
+  wait.className = 'chat-wait-progress';
+  const label = new MiniElement('span');
+  label.dataset.waitLabel = '';
+  wait.append(label);
+  live.append(wait);
+  chatWindow.append(live);
+  progress.observeExecutionEvent(live, summary.executionTrace.executionEvents[0]);
+  assert.match(live.textContent, /자료 검색 · 실행 중/);
+  live.dataset.state = 'ready';
+  progress.capture(live, summary);
+  document.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 0 } });
+
+  const restored = new MiniElement('div');
+  restored.className = 'message assistant';
+  restored.dataset.state = 'ready';
+  chatWindow.append(restored);
+  progress.restore(restored, summary);
+
+  for (const bubble of [live, restored]) {
+    const panel = bubble.nextElementSibling;
+    assert.ok(panel?.matches('[data-chat-mechanism]'));
+    assert.match(panel.textContent, /작업 당시 안내.*질문과 관련된 참고 자료를 탐색하고 있습니다\./);
+    assert.match(panel.textContent, /자료 검색 · 시작 기록 \(종료 미관측\)/);
+    assert.doesNotMatch(panel.textContent, /자료 검색 · (실행 중|완료)/);
+    assert.match(panel.textContent, /claim_source_binding_unresolved/);
+  }
+});
+
+test('search narration follows the current phase while original notices stay in progress history', () => {
+  const { window, chatWindow, MiniElement } = createMiniDom();
+  const progress = window.AwxChatProgressView;
+  const bubble = new MiniElement('div');
+  bubble.className = 'message assistant';
+  bubble.dataset.state = 'pending';
+  const wait = new MiniElement('div');
+  wait.className = 'chat-wait-progress';
+  const label = new MiniElement('span');
+  label.dataset.waitLabel = '';
+  wait.append(label);
+  bubble.append(wait);
+  chatWindow.append(bubble);
+  const first = { eventType: 'SEARCH_STARTED', seq: 1, actorId: 'retrieval:rag', lifecycleState: 'STARTED', operationIdHash: 'older',
+    verdict: 'source_search_started', narration: '초기 자료 탐색을 시작했습니다.' };
+  progress.observeExecutionEvent(bubble, first);
+  progress.observe(bubble, first.verdict);
+  const commentary = bubble.querySelector('[data-codex-commentary]');
+  const history = wait.querySelector('.chat-progress-details');
+  assert.equal(commentary.hidden, false);
+  for (const phase of ['answer_generation_started', 'search_verification_started']) {
+    progress.observe(bubble, phase);
+    assert.equal(commentary.hidden, true, phase);
+    assert.match(history.textContent, /초기 자료 탐색을 시작했습니다/);
+  }
+  const expansion = { ...first, seq: 2, operationIdHash: 'expansion', verdict: 'search_expansion_started',
+    narration: '추가 자료 탐색을 시작했습니다.' };
+  progress.observeExecutionEvent(bubble, expansion);
+  progress.observe(bubble, expansion.verdict);
+  assert.equal(commentary.hidden, false);
+  assert.equal(commentary.textContent, expansion.narration);
+  assert.match(history.textContent, /초기 자료 탐색을 시작했습니다.*추가 자료 탐색을 시작했습니다/);
+  progress.observeExecutionEvent(bubble, { eventType: 'EVIDENCE_FOUND', seq: 3, actorId: 'retrieval:rag',
+    lifecycleState: 'COMPLETED', operationIdHash: 'older' });
+  assert.equal(commentary.hidden, false, 'an older operation cannot close the active search');
+  progress.observeExecutionEvent(bubble, { eventType: 'EVIDENCE_FOUND', seq: 4, actorId: 'retrieval:rag',
+    lifecycleState: 'COMPLETED', operationIdHash: 'expansion' });
+  assert.equal(commentary.hidden, true, 'matching terminal evidence removes the active notice');
+  assert.match(history.textContent, /추가 자료 탐색을 시작했습니다/);
+});
+
+test('restored search state tracks the latest search operation and its own terminal evidence', () => {
+  const { window, chatWindow, MiniElement } = createMiniDom();
+  const progress = window.AwxChatProgressView;
+  const run = 'test-run';
+  const start = (seq, operationIdHash, narration) => ({ eventType: 'SEARCH_STARTED', seq, actorId: 'retrieval:rag',
+    lifecycleState: 'STARTED', taskIdHash: run, operationIdHash, narration });
+  const terminal = (seq, operationIdHash, lifecycleState) => ({
+    eventType: lifecycleState === 'CANCELLED' ? 'TASK_CANCELLED' : 'TASK_COMPLETED', seq, actorId: 'retrieval:rag',
+    lifecycleState, taskIdHash: run, operationIdHash });
+  const events = [start(1, 'a', '초기 검색'), start(2, 'b', '확장 검색'), terminal(3, 'a', 'COMPLETED')];
+  const turnCompleted = { eventType: 'TASK_COMPLETED', seq: 5, actorId: 'chat:turn', lifecycleState: 'COMPLETED', taskIdHash: run };
+  for (const [state, expected] of [[null, '시작 기록 (종료 미관측)'], ['COMPLETED', '완료'],
+    ['FAILED', '실패'], ['CANCELLED', '중단됨']]) {
+    const bubble = new MiniElement('div');
+    bubble.className = 'message assistant';
+    bubble.dataset.state = 'ready';
+    chatWindow.append(bubble);
+    const rows = state ? [...events, terminal(4, 'b', state), turnCompleted] : [...events, turnCompleted];
+    progress.restore(bubble, { executionTrace: { executionEvents: rows, facts: {} } });
+    assert.ok(bubble.nextElementSibling.textContent.includes('자료 검색 · ' + expected), String(state));
+    assert.match(bubble.nextElementSibling.textContent, /초기 검색.*확장 검색/);
+  }
+});
+
 test('Wave 2: out-of-order replay, subtask aggregation, synthesis card, omitted count, and GraphRAG firstBrokenStage', () => {
   const { window, document, chatWindow, MiniElement } = createMiniDom();
   const progress = window.AwxChatProgressView;

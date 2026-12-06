@@ -937,8 +937,16 @@ public class ChatWorkflow {
         }
 
         // 2. ?ъ슜??紐낆떆???붿껌 (硫붿떆吏 ???뱀닔 而ㅻ㎤??湲곕컲)
-        String userQuery = Optional.ofNullable(req.getMessage()).orElse("");
-        if (userQuery.contains("/strict") || userQuery.contains("엄격하게")) {
+        String userQuery = req == null ? "" : Optional.ofNullable(req.getMessage()).orElse("");
+        if ("HIGH".equalsIgnoreCase(riskLevel)
+                || domain == QueryDomain.SENSITIVE
+                || (domain == QueryDomain.STUDY
+                        && com.example.lms.nlp.QueryDomainClassifier.isEmploymentOrPolicyStudyQuery(userQuery))) {
+            return VisionMode.STRICT;
+        }
+        String reqMode = req == null ? "" : Optional.ofNullable(req.getMode()).orElse("");
+        if (userQuery.contains("/strict") || userQuery.contains("엄격하게")
+                || "STRICT".equalsIgnoreCase(reqMode)) {
             return VisionMode.STRICT;
         }
         if (userQuery.contains("/free") || userQuery.contains("자유롭게")) {
@@ -951,17 +959,81 @@ public class ChatWorkflow {
             if (lower.contains("zero_break") || lower.contains("hypernova")) {
                 return VisionMode.FREE;
             }
-            if (lower.contains("safe") || lower.contains("strict")) {
+            boolean autoDefault = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
+            if (lower.contains("strict") || (!autoDefault && lower.contains("safe"))) {
                 return VisionMode.STRICT;
             }
         }
-
-        // 4. ?꾨찓??湲곕컲 ?먮룞 寃곗젙
         return switch (domain) {
             case GAME, SUBCULTURE -> VisionMode.FREE;
-            case STUDY, SENSITIVE -> VisionMode.STRICT;
+            case SENSITIVE -> VisionMode.STRICT;
+            case STUDY -> VisionMode.HYBRID;
             default -> VisionMode.HYBRID;
         };
+    }
+
+    static VisionMode resolveVisionMode(QueryDomain domain,
+            String riskLevel,
+            ChatRequestDto req,
+            String planId,
+            boolean autoSelectedDefaultPlan) {
+        String userQuery = req == null ? "" : Optional.ofNullable(req.getMessage()).orElse("");
+        QueryDomain safeDomain = domain == null ? QueryDomain.GENERAL : domain;
+        if ("HIGH".equalsIgnoreCase(riskLevel)
+                || safeDomain == QueryDomain.SENSITIVE
+                || (safeDomain == QueryDomain.STUDY
+                        && com.example.lms.nlp.QueryDomainClassifier.isEmploymentOrPolicyStudyQuery(userQuery))) {
+            return VisionMode.STRICT;
+        }
+        String reqMode = req == null ? "" : Optional.ofNullable(req.getMode()).orElse("");
+        if (userQuery.contains("/strict") || userQuery.contains("엄격하게")
+                || "STRICT".equalsIgnoreCase(reqMode)) {
+            return VisionMode.STRICT;
+        }
+        if (userQuery.contains("/free") || userQuery.contains("자유롭게")) {
+            return VisionMode.FREE;
+        }
+        if (planId != null && !planId.isBlank()) {
+            String lower = planId.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("zero_break") || lower.contains("hypernova")) {
+                return VisionMode.FREE;
+            }
+            if (lower.contains("strict") || (!autoSelectedDefaultPlan && lower.contains("safe"))) {
+                return VisionMode.STRICT;
+            }
+        }
+        return switch (safeDomain) {
+            case GAME, SUBCULTURE -> VisionMode.FREE;
+            case SENSITIVE -> VisionMode.STRICT;
+            case STUDY -> VisionMode.HYBRID;
+            default -> VisionMode.HYBRID;
+        };
+    }
+
+    static boolean isExplicitStrictVisionRequest(QueryDomain domain,
+            String riskLevel,
+            ChatRequestDto req,
+            String headerMode) {
+        if ("HIGH".equalsIgnoreCase(riskLevel) || domain == QueryDomain.SENSITIVE) {
+            return true;
+        }
+        String userQuery = req == null ? "" : Optional.ofNullable(req.getMessage()).orElse("");
+        String reqMode = req == null ? "" : Optional.ofNullable(req.getMode()).orElse("");
+        if (userQuery.contains("/strict") || userQuery.contains("엄격하게")
+                || "STRICT".equalsIgnoreCase(reqMode)) {
+            return true;
+        }
+        if (domain == QueryDomain.STUDY
+                && com.example.lms.nlp.QueryDomainClassifier.isEmploymentOrPolicyStudyQuery(userQuery)) {
+            return true;
+        }
+        if (headerMode != null && !headerMode.isBlank()) {
+            String lower = headerMode.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("strict") || (!"s1".equals(lower) && lower.contains("safe"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void applyDefensiveInteractionContext(
@@ -1690,11 +1762,14 @@ public class ChatWorkflow {
 
         // Domain classification for this query
         QueryDomain queryDomain = queryDomainClassifier.classify(userQuery);
+        final boolean lowRiskOrAcademicStudy = queryDomain.isLowRisk()
+                || (queryDomain == QueryDomain.STUDY
+                        && !com.example.lms.nlp.QueryDomainClassifier.isEmploymentOrPolicyStudyQuery(userQuery));
 
         // AUTO eligibility does not make every enabled source necessary for this message.
         final boolean dynamicAutoText = req.getExecutionMode() == com.example.lms.domain.enums.ExecutionMode.AUTO
                 && req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO
-                && !evidenceReleaseRequired && !evidenceScopeBound && queryDomain.isLowRisk()
+                && !evidenceReleaseRequired && !evidenceScopeBound && lowRiskOrAcademicStudy
                 && !"HIGH".equals(detectRisk(userQuery))
                 && !"BLOCK".equals(TraceStore.get("blackbox.risk.routingDecision"))
                 && (req.getAttachmentIds() == null || req.getAttachmentIds().isEmpty())
@@ -1704,7 +1779,9 @@ public class ChatWorkflow {
                 && supplier.priorTurnEvidence() ? supplier : null;
         final var priorWebSnapshot = resolvePriorWebEvidence(req, evidenceRun, priorSupplier);
         final List<Content> priorWebEvidence = priorWebSnapshot.documents();
-        final boolean reusePriorWebEvidence = priorSupplier != null && hasReusablePriorWebEvidence(priorWebEvidence, req);
+        final boolean reusePriorWebEvidence = priorSupplier != null
+                && hasReusablePriorWebEvidence(priorWebEvidence, req)
+                && com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(userQuery) == null;
         long prepIntentStartedNs = System.nanoTime();
         var routingSignals = QueryIntentSignals.analyze(userQuery);
         String continuedWebQuery = dynamicAutoText && req.isUseWebSearch() && !explicitNoAdditionalSearch
@@ -1761,7 +1838,7 @@ public class ChatWorkflow {
         final boolean conceptExplanationDirectMode = interactionShortCircuitAllowed
                 && !evidenceReleaseRequired && !evidenceScopeBound
                 && !userQuery.stripLeading().toLowerCase(java.util.Locale.ROOT).startsWith("evidence_needed:")
-                && queryDomain.isLowRisk() && !"HIGH".equals(detectRisk(userQuery))
+                && lowRiskOrAcademicStudy && !"HIGH".equals(detectRisk(userQuery))
                 && !"BLOCK".equals(TraceStore.get("blackbox.risk.routingDecision"))
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_LIGHT
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_DEEP
@@ -1991,12 +2068,14 @@ public class ChatWorkflow {
         String riskLevel = detectRisk(userQuery);
         VisionMode requestedVisionMode = decideVision(queryDomain, riskLevel, req, gctx != null ? gctx.getPlanId() : null);
         VisionMode visionMode = interactionPolicyDecision.enforceVision(requestedVisionMode);
-        boolean strictRequestedVision = decideVision(queryDomain, riskLevel, req,
-                gctx == null ? null : gctx.getHeaderMode()) == VisionMode.STRICT;
+        boolean strictRequestedVision = isExplicitStrictVisionRequest(queryDomain, riskLevel, req,
+                gctx == null ? null : gctx.getHeaderMode());
         boolean explicitEvidenceTerms = containsAnySourceEvidenceTerm(sourceEvidenceSearchText(userQuery),
                 "official", "changelog", "release note", "latest", "current", "today",
                 "cite", "citation", "source", "evidence", "verif", "reference", "link",
-                "근거", "증거", "자료", "링크");
+                "증거", "자료", "링크")
+                || (userQuery.contains("근거")
+                        && !com.example.lms.gptsearch.decision.ConstraintRoutingResolver.isInternalHomepageArchitectureQuery(userQuery));
         boolean generalBackgroundAllowed = dynamicAutoText && !externalFactIntent
                 && !Boolean.TRUE.equals(req.getOfficialSourcesOnly()) && !StringUtils.hasText(req.getDomainProfile())
                 && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq)
@@ -2431,6 +2510,22 @@ public class ChatWorkflow {
             useWeb = false;
             useRag = false;
             TraceStore.put("retrieval.explicitNoAdditionalSearch", true);
+        }
+        if (req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO) {
+            var resolvedConstraint = (dynamicDecision != null && dynamicDecision.constraintDecision() != null)
+                    ? dynamicDecision.constraintDecision()
+                    : new com.example.lms.gptsearch.decision.ConstraintRoutingResolver()
+                            .resolveForPublicChat(userQuery, req.getSearchMode());
+            if (resolvedConstraint.webSearchConstraint()
+                    == com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint.FORBIDDEN) {
+                useWeb = false;
+                if (resolvedConstraint.ragConstraint()
+                                != com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint.REQUIRED
+                        && resolvedConstraint.decisionReasons().contains("USER_EXPLICIT_NO_SEARCH")) {
+                    useRag = false;
+                    TraceStore.put("retrieval.explicitNoAdditionalSearch", true);
+                }
+            }
         }
         final boolean reopeningPriorSearch = priorSupplier != null && !reusePriorWebEvidence;
         boolean privatePriorSearchQuery = reopeningPriorSearch && privateSearchQuery(finalQuery);
@@ -3593,9 +3688,16 @@ public class ChatWorkflow {
                     boolean wipedGraphVectorEvidence = promptVectorDocs != null
                             && promptVectorDocs.stream().anyMatch(ChatWorkflow::isGraphPassage)
                             && (candidateVectorDocs == null || candidateVectorDocs.stream().noneMatch(ChatWorkflow::isGraphPassage));
+                    boolean wipedGraphWebEvidence = promptWebDocs != null
+                            && promptWebDocs.stream().anyMatch(ChatWorkflow::isGraphPassage)
+                            && (candidateWebDocs == null || candidateWebDocs.stream().noneMatch(ChatWorkflow::isGraphPassage));
+                    boolean wipedRefuteWebEvidence = hasRefuteRelationPassage(promptWebDocs)
+                            && !hasRefuteRelationPassage(candidateWebDocs);
                     if ((hasCitableWebPassage(promptWebDocs) && !hasCitableWebPassage(candidateWebDocs))
                             || lostDistinctCorroboration
-                            || wipedGraphVectorEvidence) {
+                            || wipedGraphVectorEvidence
+                            || wipedGraphWebEvidence
+                            || wipedRefuteWebEvidence) {
                         TraceStore.put("prompt.context.composer.sourceLineageFallback", true);
                     } else {
                         promptWebDocs = candidateWebDocs;
@@ -4947,7 +5049,9 @@ public class ChatWorkflow {
                     }
                     EvidenceAwareGuard.GuardDecision decision = guard.guardWithEvidence(draftBeforeGuard, evidenceDocs,
                             2,
-                            interactionPolicyDecision.strictEvidence() ? VisionMode.STRICT : visionMode);
+                            interactionPolicyDecision.strictEvidence() ? VisionMode.STRICT
+                                    : (visionMode == VisionMode.STRICT && generalBackgroundAllowed && !evidenceScopeBound
+                                            ? VisionMode.HYBRID : visionMode));
 
                     // [TRACE] Record guard outcome in a structured form (fail-soft).
                     try {
@@ -5498,18 +5602,19 @@ public class ChatWorkflow {
             finalAnswerMemoryDeniedByPolicy = true;
         }
         // Candidate-only results cannot verify a general-knowledge draft.
-        boolean candidateOnlyBackground = generalBackgroundAllowed && useWeb && !explicitTwoOfficialSources
+        boolean candidateOnlyBackground = generalBackgroundAllowed && (useWeb || useRag) && !explicitTwoOfficialSources
                 && !verifyCurrentFeatureDraft
                 && characterDocument == null
                 && !finalAnswerGuardBlocked && !supportedSubsetSelected
-                && (recoverWeakDraft || FinalAnswerPostProcessor.isGuardEvidenceReport(out))
+                && (recoverWeakDraft || FinalAnswerPostProcessor.isGuardEvidenceReport(out)
+                        || (citableEvidence.isEmpty() && usableUncitedBackground(out)))
                 && primarySuccessRef.get() != null
                 && citableEvidence.stream().allMatch(item -> "WEB".equalsIgnoreCase(item.kind()))
                 && EvidenceAnswerComposer.supportedIdentityExcerpt(userQuery, promptWebDocs, citableEvidence).isEmpty()
                 && EvidenceAnswerComposer.supportedDescriptionExcerpt(userQuery, promptWebDocs, citableEvidence).isEmpty();
         var runForExcerpt = ChatRunExecutionContext.current();
         var publisherExcerpt = candidateOnlyBackground && webSearchRetriever != null && dynamicAutoText
-                && queryDomain.isLowRisk() && !"HIGH".equals(detectRisk(userQuery))
+                && lowRiskOrAcademicStudy && !"HIGH".equals(detectRisk(userQuery))
                 && !evidenceScopeBound && !evidenceReleaseRequired && !externalFactIntent
                 && !interactionPolicyDecision.defensive() && !interactionPolicyDecision.strictEvidence()
                 && !Boolean.TRUE.equals(req.getOfficialSourcesOnly()) && !StringUtils.hasText(req.getDomainProfile())
@@ -5522,8 +5627,9 @@ public class ChatWorkflow {
                 : Optional.<EvidenceAnswerComposer.SupportedExcerpt>empty();
         if (publisherExcerpt.isPresent()) verifyAnswer = false;
         String generalBackground = candidateOnlyBackground && publisherExcerpt.isEmpty() && !recoverWeakDraft
-                && citableEvidence.isEmpty() && usableUncitedBackground(draft)
-                ? draft : null;
+                && citableEvidence.isEmpty()
+                ? (usableUncitedBackground(out) ? out : (usableUncitedBackground(draft) ? draft : null))
+                : null;
         ChatRequestDto backgroundRequest = llmReq;
         java.util.function.Supplier<String> generateUncitedBackground = () -> {
             if (!optionalWorkAllowed("general_background")) return null;
@@ -5577,7 +5683,7 @@ public class ChatWorkflow {
         final boolean requireVerifiedEvidence = evidenceReleaseRequired
                 || officialCitationVerificationRequired || recoverWeakDraft;
         boolean ordinaryWebExcerptAllowed = dynamicAutoText && webExcerptPolicyAllows;
-        boolean verifiedSubsetReleaseAllowed = ordinaryTopicSearch && webExcerptPolicyAllows && queryDomain.isLowRisk()
+        boolean verifiedSubsetReleaseAllowed = ordinaryTopicSearch && webExcerptPolicyAllows && lowRiskOrAcademicStudy
                 && !"HIGH".equals(detectRisk(userQuery)) && !requireVerifiedEvidence && !evidenceScopeBound
                 && !priorFallbackApplied && !supportedSubsetSelected;
         boolean mixedVisualWebSubset = !visualInputs.isEmpty() && useWeb && !explicitNoAdditionalSearch
@@ -6067,8 +6173,28 @@ public class ChatWorkflow {
         // The automatic plan limits which sources retrieval can use, even for an uncited explanation.
         boolean officialAnswerPlan = backgroundGuard.isOfficialOnly()
                 && !Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
-        if (!releasedGeneralBackground && verifyAnswer && ordinaryTopicSearch && webExcerptPolicyAllows
-                && forceLightSearchMode && queryDomain.isLowRisk() && !"HIGH".equals(riskLevel)
+        boolean autoLightInsuranceAdmitted = Boolean.TRUE.equals(TraceStore.get("chat.search.defaultLightAdmitted"))
+                || (!useWeb && useRag && citableEvidence.isEmpty())
+                || (req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO
+                        && !externalFactIntent
+                        && (queryDomain == QueryDomain.STUDY
+                                || QueryIntentSignals.analyze(userQuery).hasTimelessDefinitionCue()
+                                || com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(userQuery) != null));
+        boolean exactFormatConceptAllowed = autoLightInsuranceAdmitted && !externalFactIntent
+                && !finalAnswerGuardBlocked && !interactionPolicyDecision.defensive()
+                && !interactionPolicyDecision.strictEvidence()
+                && !Boolean.TRUE.equals(req.getOfficialSourcesOnly()) && !StringUtils.hasText(req.getDomainProfile())
+                && !ChatRunExecutionContext.isProviderOriginalTextRequired()
+                && (answerRun == null || !answerRun.foldStreamingRequested())
+                && !finalAnswerPostProcessor.requiresWholeAnswer(userQuery);
+        boolean unconflictedBindingUnresolved = "claim_source_binding_unresolved".equals(releaseDecision.reasonCode())
+                && !"CONFLICTING".equals(TraceStore.get("factVerifier.meta.status"))
+                && !"MISMATCH".equals(TraceStore.get("factVerifier.meta.status"))
+                && !boundRecommendationRequired && !officialCitationVerificationRequired && !recoverWeakDraft;
+        if (!releasedGeneralBackground && verifyAnswer && ordinaryTopicSearch
+                && (webExcerptPolicyAllows || exactFormatConceptAllowed)
+                && (forceLightSearchMode || autoLightInsuranceAdmitted)
+                && lowRiskOrAcademicStudy && !"HIGH".equals(riskLevel)
                 && !requireVerifiedEvidence && !evidenceScopeBound && !ragEvidenceOnly && !searchBlockedBeforeEvidence
                 && !strictRequestedVision && !officialCitationIntent && !explicitEvidenceTerms
                 && !"FACT".equalsIgnoreCase(req.getMode()) && !"STRICT".equalsIgnoreCase(req.getMode())
@@ -6077,9 +6203,12 @@ public class ChatWorkflow {
                 && !officialAnswerPlan && backgroundGuard.getRequestGuardProfile() != GuardProfile.STRICT
                 && !"STRICT".equalsIgnoreCase(backgroundGuard.getGuardLevel())
                 && !SearchDecisionService.hasExplicitEvidenceSearchIntent(userQuery)
-                && QueryIntentSignals.analyze(userQuery).hasTimelessDefinitionCue()
-                && !liteWebEscalationBlocked() && !finalVerificationReleaseBlocked && finalVerificationOutcomeKnown
-                && isUnresolvedConceptInsufficiency(releaseDecision, finalVerificationStatus)) {
+                && (QueryIntentSignals.analyze(userQuery).hasTimelessDefinitionCue()
+                        || autoLightInsuranceAdmitted || queryDomain == QueryDomain.STUDY)
+                && !liteWebEscalationBlocked()
+                && ((!finalVerificationReleaseBlocked && finalVerificationOutcomeKnown
+                        && isUnresolvedConceptInsufficiency(releaseDecision, finalVerificationStatus))
+                        || (autoLightInsuranceAdmitted && unconflictedBindingUnresolved))) {
             generalBackground = generateUncitedBackground.get();
             releasedGeneralBackground = generalBackground != null;
             if (releasedGeneralBackground) {
@@ -6090,11 +6219,57 @@ public class ChatWorkflow {
             }
         }
         if (releasedGeneralBackground) {
-            String note = containsHangul(userQuery)
-                    ? "아래 설명은 일반 배경지식이며, 이번 검색 근거로 확인되지 않았습니다."
-                    : "This is general background. The retrieved sources did not verify it.";
-            releaseDecision = new FinalVerificationReleaseDecision(note + "\n\n" + generalBackground, "UNVERIFIED",
-                    "general_background_without_verified_evidence", true, false, false);
+            if (com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(userQuery)) {
+                releaseDecision = new FinalVerificationReleaseDecision(generalBackground, "UNVERIFIED",
+                        "general_background_without_verified_evidence", true, false, false);
+            } else {
+                String note = containsHangul(userQuery)
+                        ? "아래 설명은 일반 배경지식이며, 이번 검색 근거로 확인되지 않았습니다."
+                        : "This is general background. The retrieved sources did not verify it.";
+                releaseDecision = new FinalVerificationReleaseDecision(note + "\n\n" + generalBackground, "UNVERIFIED",
+                        "general_background_without_verified_evidence", true, false, false);
+            }
+        }
+        String compositeGeneralClause = !releasedGeneralBackground
+                && "verification_insufficient_guidance".equals(releaseDecision.reasonCode())
+                && lowRiskOrAcademicStudy && !"HIGH".equals(riskLevel)
+                && !requireVerifiedEvidence && !evidenceScopeBound && !ragEvidenceOnly && !searchBlockedBeforeEvidence
+                && !strictRequestedVision && !officialCitationIntent
+                && !"FACT".equalsIgnoreCase(req.getMode()) && !"STRICT".equalsIgnoreCase(req.getMode())
+                && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq)
+                && !backgroundGuard.isSensitiveTopic() && !backgroundGuard.isHighRiskQuery()
+                && !officialAnswerPlan && backgroundGuard.getRequestGuardProfile() != GuardProfile.STRICT
+                && !"STRICT".equalsIgnoreCase(backgroundGuard.getGuardLevel())
+                && !finalVerificationReleaseBlocked
+                && !"CONFLICTING".equals(TraceStore.get("factVerifier.meta.status"))
+                && !"MISMATCH".equals(TraceStore.get("factVerifier.meta.status"))
+                ? extractCompositeGeneralExplanationClause(userQuery) : null;
+        if (compositeGeneralClause != null && optionalWorkAllowed("general_background")) {
+            var compositeContext = PromptContext.builder()
+                    .userQuery(compositeGeneralClause).queryDomain(queryDomain).domain(domain)
+                    .verbosityHint(vp.hint()).minWordCount(vp.minWordCount())
+                    .targetTokenBudgetOut(vp.targetTokenBudgetOut()).sectionSpec(sections)
+                    .ragEnabled(false)
+                    .generalBackgroundAllowed(true).build();
+            var compositeMsgs = buildPostOrchestrationPromptMessages("general.composite_clause",
+                    promptBuilder.buildInstructions(compositeContext), compositeGeneralClause);
+            var compositeSuccess = new AtomicReference<LlmCallSuccess>();
+            try {
+                String clauseDraft = callWithRetryReportingSuccess(model, compositeMsgs, backgroundRequest,
+                        compositeSuccess::set, true, vp.targetTokenBudgetOut(), mainDecision);
+                if (compositeSuccess.get() != null && usableUncitedBackground(clauseDraft)) {
+                    primarySuccessRef.set(compositeSuccess.get());
+                    modelUsed = compositeSuccess.get().modelId();
+                    finalAnswerFallbackApplied = true;
+                    finalAnswerMemoryDeniedByPolicy = true;
+                    citableEvidence = List.of();
+                    releaseDecision = composeCompositeGeneralPartialRelease(clauseDraft, containsHangul(userQuery));
+                }
+            } catch (CancellationException cancelled) {
+                throw cancelled;
+            } catch (RuntimeException unavailable) {
+                ChatWorkflowTraceSuppressions.traceSuppressed("llm.compositeGeneralClause", unavailable);
+            }
         }
         if (publishedCharacterSource != null) {
             // Release only the attributed publication text, never a withheld model draft.
@@ -6134,7 +6309,7 @@ public class ChatWorkflow {
                             finalVerificationStatus, finalVerificationAcceptedForMemory, noRetrievedEvidence)
                     : releaseDecision;
             if (provisional == releaseDecision && (citableEvidence.isEmpty() || recoveredVerificationUnavailable)
-                    && queryDomain.isLowRisk() && !"HIGH".equals(detectRisk(userQuery))
+                    && lowRiskOrAcademicStudy && !"HIGH".equals(detectRisk(userQuery))
                     && !privateSearchQuery(userQuery)) {
                 provisional = provisionalFeatureRelease(releaseDecision, userQuery,
                         finalVerificationStatus, finalVerificationAcceptedForMemory, noRetrievedEvidence,
@@ -6191,7 +6366,7 @@ public class ChatWorkflow {
                     && !"STRICT".equalsIgnoreCase(req.getMode())
                     && !requireVerifiedEvidence
                     && !officialCitationIntent
-                    && queryDomain.isLowRisk()
+                    && lowRiskOrAcademicStudy
                     && !"HIGH".equals(riskLevel);
             var identityDecision = applyUnresolvedIdentityRelease(releaseDecision, unqualifiedEntityName,
                     currentDefinitionIdentityVerified, identityHasEvidence, allowAutoConceptIdentityRelease);
@@ -11572,7 +11747,48 @@ public class ChatWorkflow {
                 || "verification_insufficient_guidance".equals(release.reasonCode()))
                 && "insufficient".equals(status))
                 || ("verification_rejected".equals(release.reasonCode())
-                && "rejected".equals(status));
+                && "rejected".equals(status))
+                || ("claim_source_binding_unresolved".equals(release.reasonCode())
+                && ("insufficient".equals(status) || "partial".equals(status) || "unknown".equals(status)));
+    }
+
+    private static final Pattern COMPOSITE_CLAUSE_SPLITTER = Pattern.compile(
+            "(?iu)^(.{6,140}?(?:일반\\s*설명|기본\\s*원리|동작\\s*원리|개념|정의|의미|속성|차이)[^,;.!?\\n]{0,30}?"
+                    + "(?:설명해\\s*주고|정리해\\s*주고|알려\\s*주고|해\\s*주고))\\s*(?:,\\s*)?(?:그리고\\s+|또한\\s+|아울러\\s+)?"
+                    + "(.{4,140})$");
+    private static final Pattern COMPOSITE_VOLATILE_SECOND_CLAUSE = Pattern.compile(
+            "(?iu)(?:오늘|현재|지금|최신|실시간).{0,40}(?:값|수치|주가|환율|점수|요금|가격|현황|버전|금리)");
+
+    static String extractCompositeGeneralExplanationClause(String query) {
+        if (query == null || query.isBlank() || query.length() > 280) {
+            return null;
+        }
+        var m = COMPOSITE_CLAUSE_SPLITTER.matcher(query.strip());
+        if (!m.matches()) {
+            return null;
+        }
+        String firstClause = m.group(1).strip();
+        String secondClause = m.group(2).strip();
+        if (VOLATILE_CURRENT_CLAIM_QUERY.matcher(firstClause).find()
+                || !COMPOSITE_VOLATILE_SECOND_CLAUSE.matcher(secondClause).find()
+                || isHighRiskQueryText(query)) {
+            return null;
+        }
+        return firstClause;
+    }
+
+    static FinalVerificationReleaseDecision composeCompositeGeneralPartialRelease(String generalDraft, boolean korean) {
+        String boundaryNotice = korean
+                ? "[확인 범위 안내] 함께 요청하신 현재·실시간 수치(오늘 기준 값 등)는 구체적인 조회 대상이나 검증된 최신 1차 출처가 확보되지 않아 추정하지 않고 미확인으로 남깁니다."
+                : "[Verification Scope Notice] The requested current/live value could not be verified from an authoritative primary source and is left unverified rather than guessed.";
+        return new FinalVerificationReleaseDecision(
+                generalDraft.stripTrailing() + "\n\n" + boundaryNotice,
+                "UNVERIFIED",
+                "composite_general_with_unverified_current_notice",
+                true,
+                false,
+                false,
+                List.of());
     }
 
     private static boolean usableUncitedBackground(String draft) {
@@ -12023,6 +12239,18 @@ public class ChatWorkflow {
         Map<String, Object> meta = doc.textSegment().metadata().toMap();
         return RagEvidenceAttributionService.isGraphEvidence(meta)
                 || "true".equalsIgnoreCase(String.valueOf(meta.get("relation_graph")));
+    }
+
+    private static boolean hasRefuteRelationPassage(List<Content> docs) {
+        if (docs == null || docs.isEmpty()) return false;
+        for (Content doc : docs) {
+            if (doc == null || doc.textSegment() == null || doc.textSegment().metadata() == null) continue;
+            Object dir = doc.textSegment().metadata().toMap().get("relation_direction");
+            if ("REFUTE".equalsIgnoreCase(String.valueOf(dir)) || "CONFLICT".equalsIgnoreCase(String.valueOf(dir))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean hasReleasedGraphCitation(

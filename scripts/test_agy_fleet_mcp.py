@@ -909,6 +909,24 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
             self.assertIn("yield to Codex", agy_fleet_hook.managed_pre(
                 ROOT, dict(ok_event, invocationNum=3, scopeChanged=True))["injectSteps"][0]["ephemeralMessage"])
 
+    def test_carbon_commander_directive_uses_main_orchestrator_budget_and_tracks_sup_helper_reload(self):
+        long_carbon = (
+            "[초안] Antigravity Desktop의 Carbon 지휘 정정 및 조건부 배정·장기 세션 개선 지시서\n"
+            "이번 기준: 주력 지휘 모델 Carbon, SOL 6.2 5개, Devin 20개의 초기 배정.\n"
+            + ("가나다라마바사아자차카타파하\n" * 400)
+        )
+        self.assertGreater(len(long_carbon.encode("utf-8")), agy_fleet_hook.PROMPT_BUDGET_BYTES)
+        ev0 = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-carbon-cmd",
+               "lastUserInput": long_carbon, "invocationNum": 0}
+        first = agy_fleet_hook.managed_pre(ROOT, ev0)
+        self.assertIn("Main Orchestrator", first["injectSteps"][0]["ephemeralMessage"])
+        self.assertNotIn("yield to Codex", first["injectSteps"][0]["ephemeralMessage"])
+        for inv in (1, 3, 5):
+            self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(ev0, invocationNum=inv)), {})
+        sup_file = getattr(agy_fleet_mcp.sup_helper, "__file__", None)
+        self.assertIsNotNone(sup_file)
+        self.assertIn(sup_file, agy_fleet_mcp._MODULE_MTIMES)
+
 
 if __name__ == "__main__":
     unittest.main()

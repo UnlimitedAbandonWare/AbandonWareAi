@@ -8,6 +8,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const SRC = path.join(__dirname, "..");
 const RES = path.join(SRC, "main", "resources");
@@ -228,8 +229,11 @@ function storage() {
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly = false }) {
+function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly = false,
+  overrides = {}, sources = {}, surface, templateMode = "AUTO" }) {
   const doc = document_();
+  doc.body = node("body");
+  doc.body.dataset.chatSurface = surface;
   const place = (tag, id, init = {}) => {
     const el = node(tag);
     el.id = id;
@@ -254,28 +258,37 @@ function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly =
   const input = place("textarea", "messageInput", { value: "draft" });
   model.options = [{ value: "id-2" }, { value: "id-9" }];
   mode.options = ["preferred", "strict", "auto", "oauth_api"].map(value => ({ value }));
-  exec.options = ["AUTO", "STRIKE", "SELF_ASK"].map(value => ({ value }));
+  exec.options = ["AUTO", "STRIKE", "SELF_ASK"].map(value => ({ value, defaultSelected: value === templateMode }));
+  exec.value = templateMode;
   search.options = ["AUTO", "OFF", "FORCE_LIGHT", "FORCE_DEEP"].map(value => ({ value }));
   const sessionStorage = storage();
   const localStorage = storage();
   for (const [key, value] of Object.entries(sessionEntries)) sessionStorage.setItem(key, value);
   const calls = [];
   const snapshot = {
-    revision: 0, hash: "a".repeat(64), defaultsVersion: "test", overrides: {},
-    effective, factoryDefaults: effective,
-    sources: Object.fromEntries(Object.keys(effective).map(key => [key, "FACTORY"])),
+    revision: 0, hash: "a".repeat(64), defaultsVersion: "test", overrides: { ...overrides },
+    effective: { ...effective }, factoryDefaults: effective,
+    sources: { ...Object.fromEntries(Object.keys(effective).map(key => [key, "FACTORY"])), ...sources },
     ownerScopeId: scope
   };
   const win = {
     document: doc, sessionStorage, localStorage, Event, CustomEvent,
     addEventListener() {}, removeEventListener() {},
     fetch: async (url, options = {}) => {
-      calls.push({ url, method: options.method || "GET" });
+      const payload = options.body && JSON.parse(options.body);
+      calls.push({ url, method: options.method || "GET", payload });
+      if (options.method === "PATCH") {
+        Object.assign(snapshot.overrides, payload.set);
+        Object.assign(snapshot.effective, payload.set);
+        for (const key of Object.keys(payload.set)) snapshot.sources[key] = "USER";
+        snapshot.revision += 1;
+        snapshot.hash = "b".repeat(64);
+      }
       return { ok: true, redirected: false, json: async () => snapshot };
     }
   };
   return { doc, win, model, mode, exec, search, rag, rescue, naverBrave,
-    save, statusEl, send, input, sessionStorage, localStorage, calls };
+    save, statusEl, send, input, sessionStorage, localStorage, calls, snapshot };
 }
 
 function continuityHarness({ ownerScope = "scope-1", sessionId = null, record = null } = {}) {
@@ -317,6 +330,136 @@ function continuityHarness({ ownerScope = "scope-1", sessionId = null, record = 
 }
 
 // ---- Functional contract ----------------------------------------------------
+
+const homepage = {
+  scope: "e".repeat(64), surface: "web", templateMode: "SELF_ASK",
+  effective: { model: "id-2", modelSelectionMode: "preferred", executionMode: "AUTO", useRag: true }
+};
+
+function chooseExecution(h, value) {
+  h.exec.value = value;
+  h.exec.dispatchEvent({ type: "change", isTrusted: true });
+}
+
+test("the homepage keeps the template strategy when server AUTO is inherited and writes nothing on load", async () => {
+  assert.match(chatUi, /<option value="SELF_ASK" selected\b[^>]*>추가 검색<\/option>/);
+  const h = bridgeHarness(homepage);
+  assert.equal(h.exec.value, "SELF_ASK");
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.exec.value, "SELF_ASK");
+  assert.equal(h.model.dataset.awxSettingsReady, "ready");
+  assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+});
+
+test("explicit strategy values and compact AUTO take precedence over the homepage fallback", async () => {
+  for (const mode of ["AUTO", "STRIKE", "SELF_ASK"]) {
+    const h = bridgeHarness({ ...homepage, effective: { ...homepage.effective, executionMode: mode },
+      sources: { executionMode: "USER" }, overrides: { executionMode: mode } });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, mode);
+  }
+  for (const config of [{ sources: { executionMode: "ADMIN_DB" } },
+    { sources: { executionMode: "ADMIN_CONFIG" } }, { surface: "compact" }, { templateMode: "AUTO" }]) {
+    const h = bridgeHarness({ ...homepage, ...config });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, "AUTO");
+  }
+});
+
+test("a choice made during fetch is saved explicitly even when equal to inherited server AUTO", async () => {
+  const h = bridgeHarness(homepage);
+  const fetch = h.win.fetch;
+  let release;
+  h.win.fetch = async (...args) => {
+    await new Promise(resolve => { release = resolve; });
+    return fetch(...args);
+  };
+  installBridge(h.win);
+  chooseExecution(h, "AUTO");
+  h.win.fetch = fetch;
+  release();
+  await tick();
+  assert.equal(h.exec.value, "AUTO");
+  assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+  h.save.dispatchEvent({ type: "click" });
+  await tick();
+  assert.deepEqual(h.calls.filter(call => call.method === "PATCH").map(call => call.payload.set), [{ executionMode: "AUTO" }]);
+  h.save.dispatchEvent({ type: "click" });
+  await tick();
+  assert.equal(h.calls.filter(call => call.method === "PATCH").length, 1);
+  h.exec.value = "SELF_ASK";
+  h.doc.dispatchEvent({ type: "brain-state:session", detail: {} });
+  await tick();
+  assert.equal(h.exec.value, "AUTO");
+});
+
+test("only a valid user execution draft for the verified owner and current session is restored", async () => {
+  const draft = { source: "user", ownerScopeId: homepage.scope, sessionId: null, executionMode: "AUTO" };
+  for (const [patch, expected] of [[{}, "AUTO"], [{ ownerScopeId: undefined }, "SELF_ASK"],
+    [{ ownerScopeId: "a".repeat(64) }, "SELF_ASK"], [{ sessionId: "other" }, "SELF_ASK"],
+    [{ source: "composer" }, "SELF_ASK"], [{ executionMode: "invalid" }, "SELF_ASK"]]) {
+    const h = bridgeHarness({ ...homepage, sessionEntries: { "chat.controlSettings": JSON.stringify({ ...draft, ...patch }) } });
+    h.doc.addEventListener("awx:control-settings-owner-verified", event => {
+      if (h.exec.options.some(option => option.value === event.detail.executionMode)) h.exec.value = event.detail.executionMode;
+    });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, expected);
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+  }
+});
+
+test("an incidental execution value in a RAG draft neither masks inheritance nor becomes a personal override", async () => {
+  const draft = { source: "user", ownerScopeId: homepage.scope, sessionId: null,
+    executionMode: "AUTO", executionModeEdited: false, useRag: false };
+  const h = bridgeHarness({ ...homepage, sessionEntries: { "chat.controlSettings": JSON.stringify(draft) } });
+  h.doc.addEventListener("awx:control-settings-owner-verified", event => {
+    if (event.detail.executionMode) h.exec.value = event.detail.executionMode;
+    h.rag.checked = event.detail.useRag;
+  });
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.exec.value, "SELF_ASK");
+  h.save.dispatchEvent({ type: "click" });
+  await tick();
+  assert.deepEqual(h.calls.filter(call => call.method === "PATCH").map(call => call.payload.set), [{ useRag: false }]);
+});
+
+test("a faster RAG-only draft cannot block the reopened conversation's execution strategy", () => {
+  const start = chatSource.indexOf("function applyRestoredSessionSettings(");
+  const end = chatSource.indexOf("\n}", start) + 2;
+  for (const marker of [undefined, "true", "legacy"]) {
+    const executionMode = { value: "SELF_ASK", dataset: { executionModeEdited: marker } };
+    const sandbox = { dom: { executionMode }, localControlOverrideActive: true,
+      restoredSessionSetting: (settings, key) => settings[key], syncControlStatus() {} };
+    vm.runInNewContext(chatSource.slice(start, end), sandbox);
+    sandbox.applyRestoredSessionSettings({ settings: { executionMode: "STRIKE" } });
+    assert.equal(executionMode.value, marker ? "SELF_ASK" : "STRIKE");
+  }
+});
+
+test("an acknowledged fresh execution preference no longer masks a later personal reset", async () => {
+  for (const source of ["FACTORY", "ADMIN_DB"]) {
+    const h = bridgeHarness(homepage);
+    installBridge(h.win);
+    await tick();
+    chooseExecution(h, "AUTO");
+    h.sessionStorage.setItem("chat.controlSettings", JSON.stringify({ source: "user", ownerScopeId: homepage.scope,
+      sessionId: null, executionMode: "AUTO", executionModeEdited: true }));
+    h.save.dispatchEvent({ type: "click" });
+    await tick();
+    delete h.snapshot.overrides.executionMode;
+    h.snapshot.sources.executionMode = source;
+    h.snapshot.effective.executionMode = source === "FACTORY" ? "AUTO" : "STRIKE";
+    h.doc.dispatchEvent({ type: "awx:settings-retry" });
+    await tick();
+    assert.equal(h.exec.value, source === "FACTORY" ? "SELF_ASK" : "STRIKE");
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 1);
+  }
+});
 
 test("public session events use the hidden owner scope without repeating a verified preference read", async () => {
   const scope = "d".repeat(64);

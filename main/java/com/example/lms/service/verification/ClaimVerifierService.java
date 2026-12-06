@@ -771,12 +771,20 @@ try {
 
     private record ClaimBindings(String json, Set<Integer> uncitedSpans) {}
 
+    private static final Pattern FENCED_CODE_OPEN = Pattern.compile("^ {0,3}(`{3,}|~{3,})[^\\r\\n]*$");
+
     private static List<String> sourceSentences(String draft) {
         List<String> sentences = new ArrayList<>();
         var matches = CLAIM_BOUNDARY.matcher(draft);
+        BitSet fencedPositions = null;
         BitSet literalPositions = null;
         int start = 0;
         while (matches.find()) {
+            if (fencedPositions == null) fencedPositions = fencedCodePositions(draft);
+            int nextFenceBit = fencedPositions.nextSetBit(matches.start());
+            if (nextFenceBit >= 0 && nextFenceBit < matches.end()) {
+                continue;
+            }
             int wide = matches.start("wide");
             if (wide >= 0) {
                 if (literalPositions == null) literalPositions = protectedPositions(draft);
@@ -791,6 +799,56 @@ try {
         String tail = draft.substring(start).strip();
         if (!tail.isEmpty()) sentences.add(tail);
         return sentences;
+    }
+
+    private static BitSet fencedCodePositions(String draft) {
+        var positions = new BitSet();
+        if (draft == null || (!draft.contains("```") && !draft.contains("~~~"))) {
+            return positions;
+        }
+        int pos = 0;
+        int len = draft.length();
+        char openChar = 0;
+        int openLen = 0;
+        int fenceStart = -1;
+        while (pos < len) {
+            int lineEnd = pos;
+            while (lineEnd < len && draft.charAt(lineEnd) != '\n' && draft.charAt(lineEnd) != '\r') {
+                lineEnd++;
+            }
+            int nextPos = lineEnd;
+            if (lineEnd < len) {
+                nextPos = (draft.charAt(lineEnd) == '\r' && lineEnd + 1 < len && draft.charAt(lineEnd + 1) == '\n')
+                        ? lineEnd + 2 : lineEnd + 1;
+            }
+            String line = draft.substring(pos, lineEnd);
+            if (openChar == 0) {
+                var m = FENCED_CODE_OPEN.matcher(line);
+                if (m.matches()) {
+                    String fence = m.group(1);
+                    openChar = fence.charAt(0);
+                    openLen = fence.length();
+                    fenceStart = pos;
+                }
+            } else {
+                String trimmed = line.stripLeading();
+                int run = 0;
+                while (run < trimmed.length() && trimmed.charAt(run) == openChar) {
+                    run++;
+                }
+                if (run >= openLen) {
+                    positions.set(fenceStart, lineEnd);
+                    openChar = 0;
+                    openLen = 0;
+                    fenceStart = -1;
+                }
+            }
+            pos = nextPos;
+        }
+        if (openChar != 0 && fenceStart >= 0) {
+            positions.set(fenceStart, len);
+        }
+        return positions;
     }
 
     private static BitSet protectedPositions(String draft) {
@@ -862,12 +920,40 @@ try {
             return answer.append(draft, offset, draft.length()).toString();
         }
 
-        return sourceSentences(draft).stream()
-                .filter(sentence -> !sentence.isBlank())
-                .filter(sentence -> !unsupported.contains(sentence))
-                .map(sentence -> rebound.getOrDefault(sentence, sentence))
-                .collect(Collectors.joining(separator))
-                .trim();
+        StringBuilder rebuilt = new StringBuilder(draft.length());
+        int cursor = 0;
+        int lastKeptEnd = -1;
+        for (String sentence : sourceSentences(draft)) {
+            int start = draft.indexOf(sentence, cursor);
+            int end = start >= 0 ? start + sentence.length() : cursor;
+            if (start >= 0) {
+                cursor = end;
+            }
+            if (sentence.isBlank() || unsupported.contains(sentence)) {
+                continue;
+            }
+            if (!rebuilt.isEmpty()) {
+                if ("\n\n".equals(separator)) {
+                    rebuilt.append(separator);
+                } else if (lastKeptEnd >= 0 && start >= lastKeptEnd) {
+                    String gap = draft.substring(lastKeptEnd, start);
+                    if (PARAGRAPH_BOUNDARY.matcher(gap).find()) {
+                        rebuilt.append("\n\n");
+                    } else if (gap.indexOf('\n') >= 0 || gap.indexOf('\r') >= 0) {
+                        rebuilt.append('\n');
+                    } else {
+                        rebuilt.append(separator);
+                    }
+                } else {
+                    rebuilt.append(separator);
+                }
+            }
+            rebuilt.append(rebound.getOrDefault(sentence, sentence));
+            if (start >= 0) {
+                lastKeptEnd = end;
+            }
+        }
+        return rebuilt.toString().trim();
     }
 
     private static String safeUnsupportedClaim(String claim) {

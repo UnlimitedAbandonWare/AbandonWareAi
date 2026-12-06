@@ -16,7 +16,7 @@ artifacts, ranked by tier weight + recency:
 
 think: emits the DOT-THINKING-PROTOCOL T0 scaffold (Intent / Delta /
 Hypothesis+Falsification / Alternatives) plus a gpt-6.2-sol ultra directive
-and the top-3 recall hits injected as memory for the task.
+and up to three matching decisions from the current operational snapshot.
 
 Usage:
   python -B scripts/dot_memory_thinking_boost.py recall "<query>" [--limit N] [--json]
@@ -28,7 +28,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 HANDOFF = os.path.join("data", "agent-handoff")
@@ -39,6 +39,16 @@ LINE_MAX = 140
 _WS_RE = re.compile(r"\s+")          # _oneline / expand_terms 공용
 _DATE_RE = re.compile(r"(20\d\d-\d\d-\d\d)")  # T2 선두 날짜
 _MDATE_RE = re.compile(r"\[(\d\d)-(\d\d)\s+\d\d:\d\d\]")  # [MM-DD HH:MM] (T7)
+_LIVE_GENERATED = re.compile(r"^- Generated: \*\*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) KST\*\*(?: |$)")
+_LIVE_SECTIONS = {
+    "1. Devin": ("- model in dispatcher:", "- Real limits today:", "- Ordinary new Devin admission:"),
+    "2. Codex / SOL": ("- pc_codex_gate ", "- ~/.codex/config.toml:"),
+}
+_INACTIVE_DECISION = re.compile(
+    r"\bSUPERSEDED\b|\[(?:HISTORICAL|REVOKED|EXPIRED|UNVERIFIED|RESOLVED)\]"
+    r"|(?<![\w-])swe[ -]2[ -](?:flash(?:[ -]max)?|max)(?![\w-])",
+    re.IGNORECASE,
+)
 
 _USAGE = """usage: dot_memory_thinking_boost.py [-h] {recall,think} ...
 
@@ -345,12 +355,66 @@ def _report_records(base, root, terms, now):
     return hits
 
 
+def _live_prompt_records(base, terms, now):
+    """Use only the current fields owned by Get-LiveState.ps1."""
+    name = "LIVE_STATE.md"
+    cap = 20000
+    snapshot = _read_text(os.path.join(base, name), cap=cap)
+    if len(snapshot) == cap or not snapshot.endswith("\n"):
+        return []
+    lines = snapshot.splitlines()
+    if (len(lines) < 5 or not lines[0].startswith("# LIVE_STATE (demo-1)")
+            or lines[1] or lines[-2] != "## 7. Switch-time checklist"
+            or not lines[-1].startswith("1. ")):
+        return []
+    match = _LIVE_GENERATED.match(lines[2])
+    if not match or sum(line.startswith("- Generated:") for line in lines) != 1:
+        return []
+    try:
+        observed = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone(timedelta(hours=9))
+        )
+    except ValueError:
+        return []
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if not timedelta() <= now - observed <= timedelta(minutes=30):
+        return []
+
+    fields = {}
+    conflicts = set()
+    prefixes = ()
+    for number, line in enumerate(lines, 1):
+        if line.startswith("## "):
+            heading = line[3:].split(" (", 1)[0] if line.startswith("## 1. Devin (") else line[3:]
+            prefixes = _LIVE_SECTIONS.get(heading, ())
+        field = next((prefix for prefix in prefixes if line.startswith(prefix)), None)
+        if field is None or len(line) > 400 or _INACTIVE_DECISION.search(line):
+            continue
+        first = fields.setdefault(field, (number, line))
+        if first[1] != line:
+            conflicts.add(field)
+
+    hits = []
+    for field, (number, line) in fields.items():
+        score = _match_score(line, terms)
+        if score > 0 and field not in conflicts:
+            hits.append({"tier": 1, "kind": "live", "ref": f"{name}#L{number}",
+                         "when": observed.isoformat(), "line": line, "score": round(score, 2)})
+    return hits
+
+
 def recall(query, limit=5, root=ROOT, now=None, *, for_prompt=False):
-    """8-Tier 통합 회상: [{tier,kind,ref,when,line,score}] 내림차순."""
+    """Rank eight historical search tiers, or fresh live fields for automatic prompts."""
     terms = expand_terms(query)
     if not terms:
         return []
     base = os.path.join(root, HANDOFF)
+    if for_prompt:
+        hits = _live_prompt_records(base, terms, now or datetime.now(timezone.utc))
+        hits.sort(key=lambda hit: -hit["score"])
+        return hits[: max(1, int(limit))]
+
     pack = _read_text(os.path.join(base, "DOT_MEMORY_PACK.md"))
     log = _read_text(os.path.join(base, "DOT_MEMORY_LOG.md"), cap=400000)
     hits = _line_records(pack, 1, "pack", "DOT_MEMORY_PACK.md", 4.0, terms, now)
@@ -362,9 +426,6 @@ def recall(query, limit=5, root=ROOT, now=None, *, for_prompt=False):
     hits += _ctx_records(base, terms, now)
     hits += _shared_records(base, terms, now)
     hits += _codex_session_records(base, terms, now)
-    if for_prompt:
-        inactive = re.compile(r"(?i)(?<![\w-])swe[ -]2[ -](?:flash(?:[ -]max)?|max)(?![\w-])")
-        hits = [hit for hit in hits if not inactive.search(hit["line"])]
     hits.sort(key=lambda h: (-h["score"], h["when"]))
     return hits[: max(1, int(limit))]
 

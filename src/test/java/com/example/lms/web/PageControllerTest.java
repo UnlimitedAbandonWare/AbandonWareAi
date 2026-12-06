@@ -8,7 +8,9 @@ import com.example.lms.llm.DynamicChatModelFactory;
 import com.example.lms.repository.CurrentModelRepository;
 import com.example.lms.repository.ModelEntityRepository;
 import com.example.lms.service.ModelSettingsService;
+import org.jsoup.Jsoup;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
@@ -36,6 +38,27 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class PageControllerTest {
+
+    @Test
+    void homepageStrategyPreservesAnExplicitServerDefault() throws Exception {
+        ChatUiViewConfig config = new ChatUiViewConfig();
+        assertEquals("SELF_ASK", renderedExecutionMode(config, "web"));
+        assertEquals("AUTO", renderedExecutionMode(config, "compact"));
+        for (String configured : List.of("AUTO", "STRIKE", "SELF_ASK")) {
+            ReflectionTestUtils.invokeMethod(config, "bindChatExecutionMode",
+                    new MockEnvironment().withProperty("chat.defaults.execution-mode", configured));
+            assertEquals(configured, renderedExecutionMode(config, "web"));
+        }
+    }
+
+    private String renderedExecutionMode(ChatUiViewConfig config, String surface) throws Exception {
+        View view = config.chatUiResourceViewResolver().resolveViewName("chat-ui", Locale.ROOT);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        view.render(Map.of("chatSurface", surface), new MockHttpServletRequest(), response);
+        var selected = Jsoup.parse(response.getContentAsString()).select("#executionModeSelect option[selected]");
+        assertEquals(1, selected.size());
+        return selected.first().val();
+    }
 
     private static PageController controller(
             ModelEntityRepository modelRepo,

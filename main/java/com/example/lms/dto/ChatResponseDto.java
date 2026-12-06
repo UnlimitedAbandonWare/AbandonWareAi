@@ -166,7 +166,19 @@ public class ChatResponseDto {
 
     /** Fixed public status only; never project arbitrary trace values into the response. */
     public static String evidenceHintFrom(java.util.Map<String, Object> trace) {
-        Object value = trace == null ? null : trace.get("guard.citation.hint");
+        if (trace == null) {
+            return null;
+        }
+        if (!Boolean.TRUE.equals(trace.get("finalAnswer.evidenceReleaseRequired"))) {
+            Object status = trace.get("finalAnswer.releaseStatus");
+            Object reason = trace.get("finalAnswer.releaseReason");
+            if ("NOT_REQUIRED".equals(status)
+                    || "general_background_without_verified_evidence".equals(reason)
+                    || "composite_general_with_unverified_current_notice".equals(reason)) {
+                return null;
+            }
+        }
+        Object value = trace.get("guard.citation.hint");
         return value instanceof java.util.Map<?, ?> hint && "근거 없음".equals(hint.get("status"))
                 ? "근거 없음" : null;
     }

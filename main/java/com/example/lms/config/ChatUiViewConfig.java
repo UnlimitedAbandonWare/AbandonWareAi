@@ -1,11 +1,15 @@
 package com.example.lms.config;
 
+import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.entity.ModelEntity;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.core.env.Environment;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
 import org.springframework.security.web.csrf.CsrfToken;
@@ -30,16 +34,23 @@ import java.util.regex.Matcher;
 public class ChatUiViewConfig {
     @org.springframework.beans.factory.annotation.Value("${nova.guest-demo.enabled:false}")
     private boolean guestDemoEnabled;
+    private ExecutionMode configuredExecutionMode;
+
+    @Autowired
+    void bindChatExecutionMode(Environment environment) {
+        configuredExecutionMode = Binder.get(environment).bind("chat.defaults.execution-mode", ExecutionMode.class)
+                .orElse(null);
+    }
 
     @Bean
     public ViewResolver chatUiResourceViewResolver() {
-        return new ChatUiResourceViewResolver(guestDemoEnabled);
+        return new ChatUiResourceViewResolver(guestDemoEnabled, configuredExecutionMode);
     }
 
     private static final class ChatUiResourceViewResolver implements ViewResolver, Ordered {
         private final View CHAT_UI;
-        private ChatUiResourceViewResolver(boolean guestDemoEnabled) {
-            CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html", guestDemoEnabled);
+        private ChatUiResourceViewResolver(boolean guestDemoEnabled, ExecutionMode configuredExecutionMode) {
+            CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html", guestDemoEnabled, configuredExecutionMode);
         }
         private static final Map<String, View> STATIC_VIEWS = Map.ofEntries(
                 Map.entry("settings", new ClasspathHtmlView("templates/settings.html")),
@@ -75,15 +86,17 @@ public class ChatUiViewConfig {
         private final String path;
         private final ClassPathResource resource;
         private final boolean guestDemoEnabled;
+        private final ExecutionMode configuredExecutionMode;
 
         private ClasspathHtmlView(String path) {
-            this(path, false);
+            this(path, false, null);
         }
 
-        private ClasspathHtmlView(String path, boolean guestDemoEnabled) {
+        private ClasspathHtmlView(String path, boolean guestDemoEnabled, ExecutionMode configuredExecutionMode) {
             this.path = path;
             this.resource = new ClassPathResource(path);
             this.guestDemoEnabled = guestDemoEnabled;
+            this.configuredExecutionMode = configuredExecutionMode;
         }
 
         @Override
@@ -106,7 +119,7 @@ public class ChatUiViewConfig {
             response.setDateHeader("Expires", 0);
             String html = StreamUtils.copyToString(resource.getInputStream(), StandardCharsets.UTF_8);
             if ("templates/chat-ui.html".equals(path)) {
-                html = renderChatUiHtml(html, model, request, guestDemoEnabled);
+                html = renderChatUiHtml(html, model, request, guestDemoEnabled, configuredExecutionMode);
             } else if ("templates/login.html".equals(path)) {
                 html = renderLoginHtml(html, model, request);
             } else if ("templates/model-settings.html".equals(path)) {
@@ -134,7 +147,8 @@ public class ChatUiViewConfig {
                 String html,
                 Map<String, ?> model,
                 HttpServletRequest request,
-                boolean guestDemoEnabled) {
+                boolean guestDemoEnabled,
+                ExecutionMode configuredExecutionMode) {
             // This application deliberately uses classpath views (no Thymeleaf runtime).
             // Project the few server-owned values through an HTML parser, not regex conditions.
             var document = Jsoup.parse(html);
@@ -147,6 +161,11 @@ public class ChatUiViewConfig {
             }
             String surface = "compact".equals(model.get("chatSurface")) ? "compact" : "web";
             document.body().attr("data-chat-surface", surface);
+            ExecutionMode executionMode = "compact".equals(surface) ? ExecutionMode.AUTO : configuredExecutionMode;
+            if (executionMode != null) {
+                document.select("#executionModeSelect option").forEach(option ->
+                        option.attr("selected", executionMode.name().equals(option.val())));
+            }
             if (!Boolean.TRUE.equals(model.get("chatDiagnosticsEnabled"))) {
                 document.select("[data-admin-diagnostics]").remove();
             }

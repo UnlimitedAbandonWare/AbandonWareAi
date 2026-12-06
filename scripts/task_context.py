@@ -27,8 +27,11 @@ MD_LIMIT = 12 * 1024
 TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
 CHECKOUT_PATH_RE = re.compile(
-    r"(?:scripts|main/java|src/test|docs)/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*"
-    r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|java|js|mjs|cjs|ts|md)\Z")
+    r"(?:(?:scripts|main/java|src/test|docs)/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*"
+    r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|java|js|mjs|cjs|ts|md)"
+    r"|UAW\.txt"
+    r"|\.agents/(?:skills/[A-Za-z0-9_-][A-Za-z0-9_.-]*/SKILL\.md"
+    r"|rules/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.md))\Z")
 GIT_HEAD_RE = re.compile(r"[0-9a-f]{40,64}\Z")
 HANDOFF_SCHEMAS = ("awx.task-handoff-input.v1", "awx.task-handoff-input.v2")
 CHECKOUT_LIMIT = 16

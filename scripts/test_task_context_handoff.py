@@ -51,6 +51,7 @@ class HandoffMetadataTests(unittest.TestCase):
                "TEMP": str(self.root), "TMP": str(self.root), "PYTHONIOENCODING": "utf-8"}
         if hasattr(self, "fixture_branch"):
             env["RELAY_FIXTURE_BRANCH"] = self.fixture_branch
+            env["RELAY_FIXTURE_TARGET"] = self.fixture_target
         bootstrap = ("import os,runpy,sys\n"
                      "blocked=" + repr(str(self.root / "restricted/notes.md")) + "\n"
                      "def audit(event,args):\n"
@@ -63,7 +64,7 @@ class HandoffMetadataTests(unittest.TestCase):
                      "  if '--show-toplevel' in args: return 0,str(root),''\n"
                      "  if '--verify' in args: return 0,'a'*40,''\n"
                      "  if '--abbrev-ref' in args: return 0,os.environ['RELAY_FIXTURE_BRANCH'],''\n"
-                     "  if 'ls-files' in args: return 0,'100644 '+'1'*40+' 0\\tscripts/a.py\\0',''\n"
+                     "  if 'ls-files' in args: return 0,'100644 '+'1'*40+' 0\\t'+os.environ['RELAY_FIXTURE_TARGET']+'\\0',''\n"
                      "  raise RuntimeError('unexpected git command')\n"
                      " git_branch_context.run_git=fixture_git\n"
                      "sys.argv=sys.argv[1:]\n"
@@ -156,15 +157,16 @@ class HandoffMetadataTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["verification"][0]["state"], expected)
 
-    def bound_fixture(self):
+    def bound_fixture(self, path="scripts/a.py"):
         self.fixture_branch = "codex/synthetic"
-        target = self.root / "scripts/a.py"
-        target.parent.mkdir()
+        self.fixture_target = path
+        target = self.root / path
+        target.parent.mkdir(exist_ok=True)
         target.write_bytes(b"fictional source")
         self.input["schemaVersion"] = "awx.task-handoff-input.v2"
-        self.input["request"]["targets"] = ["scripts/a.py"]
+        self.input["request"]["targets"] = [path]
         self.input["checkout"] = {"head": "a" * 40, "branch": self.fixture_branch, "files": {
-            "scripts/a.py": hashlib.sha256(target.read_bytes()).hexdigest()}}
+            path: hashlib.sha256(target.read_bytes()).hexdigest()}}
         return target
 
     def relay(self, path="scripts/a.py"):
@@ -199,6 +201,33 @@ class HandoffMetadataTests(unittest.TestCase):
         self.assertEqual(json.loads(self.relay().stdout)["request"]["freshness"], "STALE")
         target.write_bytes(b"fictional source")
         self.assertEqual(json.loads(self.relay().stdout)["request"]["freshness"], "FRESH")
+
+    def test_uaw_checkout_binding_detects_same_head_drift(self):
+        target = self.bound_fixture("UAW.txt")
+        offer = self.relay("UAW.txt")
+        self.assertEqual(offer.returncode, 0, offer.stderr)
+        self.assertEqual(json.loads(offer.stdout)["checkout"], self.input["checkout"])
+        self.build()
+        current = self.directory / "context/current.json"
+        revision = current.read_bytes()
+        original = target.read_bytes()
+        target.write_bytes(b"revised fictional guidance")
+        rejected = self.cli("build", "--task", "taskA", "--json")
+        self.assertEqual(rejected.returncode, 10, rejected.stderr)
+        self.assertEqual(current.read_bytes(), revision)
+        self.assertEqual(json.loads(self.relay("UAW.txt").stdout)["request"]["freshness"], "STALE")
+
+        target.write_bytes(original)
+        result = json.loads(self.relay("UAW.txt").stdout)
+        self.assertEqual(result["request"]["freshness"], "FRESH")
+        self.assertEqual(result["authority"], "ADVISORY_ONLY")
+        self.assertEqual(result["delivery"], "LOCAL_ARTIFACT")
+        for path in ("uaw.txt", "UAW.txt.bak", "Abandon_X.txt", "./UAW.txt"):
+            with self.subTest(path=path):
+                rejected = self.relay(path)
+                self.assertEqual(rejected.returncode, 2)
+                self.assertIn("checkout-path-scope", rejected.stderr)
+                self.assertFalse(rejected.stdout)
 
     def test_stale_branch_and_unsafe_scope_are_rejected(self):
         self.bound_fixture()

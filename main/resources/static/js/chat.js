@@ -1579,6 +1579,8 @@ function currentControlSettings(source = "") {
     useRagExplicit: dom.useRag?.dataset.ragExplicit === "true"
   };
   if (source) settings.source = source;
+  const executionIntent = dom.executionMode?.dataset?.executionModeEdited;
+  if (source === "user" && executionIntent !== "legacy") settings.executionModeEdited = executionIntent === "true";
   const ownerScopeId = dom.modelSelect?.dataset.awxControlSettingsOwnerScopeId;
   if (ownerScopeId) {
     settings.ownerScopeId = ownerScopeId;
@@ -1615,6 +1617,15 @@ function storedControlSettings() {
 function restoreStoredControlSettings(settings) {
   if (!settings) return false;
   localControlOverrideActive = settings.source === "user";
+  if (dom.executionMode?.dataset) {
+    if (settings.executionMode && settings.executionModeEdited === undefined) {
+      dom.executionMode.dataset.executionModeEdited = "legacy";
+    } else if (settings.executionMode && settings.executionModeEdited === true) {
+      dom.executionMode.dataset.executionModeEdited = "true";
+    } else {
+      delete dom.executionMode.dataset.executionModeEdited;
+    }
+  }
   if (dom.useRag) {
     if (settings.useRagExplicit === true) dom.useRag.dataset.ragExplicit = "true";
     else delete dom.useRag.dataset.ragExplicit;
@@ -1641,13 +1652,18 @@ function defaultSelectOption(select) {
     || null;
 }
 
+function resetExecutionModeToDefault() {
+  const option = defaultSelectOption(dom.executionMode);
+  if (option) dom.executionMode.value = option.value;
+  if (dom.executionMode?.dataset) delete dom.executionMode.dataset.executionModeEdited;
+}
+
 function resetControlSettingsToDefaults() {
   const defaultModel = defaultSelectOption(dom.modelSelect);
   if (defaultModel) dom.modelSelect.value = defaultModel.value;
   const defaultSelectionMode = defaultSelectOption(dom.modelSelectionMode);
   if (defaultSelectionMode) dom.modelSelectionMode.value = defaultSelectionMode.value;
-  const defaultExecutionMode = defaultSelectOption(dom.executionMode);
-  if (defaultExecutionMode) dom.executionMode.value = defaultExecutionMode.value;
+  resetExecutionModeToDefault();
   if (dom.useRag) {
     dom.useRag.checked = dom.useRag.defaultChecked !== false;
     delete dom.useRag.dataset.ragExplicit;
@@ -1741,6 +1757,8 @@ function startNewChatSession() {
   // The next conversation rehydrates saved defaults through brain-state:session.
   // A snapshot of the previous conversation would be mistaken for a user edit.
   localControlOverrideActive = false;
+  resetExecutionModeToDefault();
+  syncControlStatus({ persist: false });
   try { window.sessionStorage?.removeItem(CONTROL_SETTINGS_STORAGE_KEY); }
   catch { /* storage is optional for conversation defaults */ }
   pendingAttachments.length = 0;
@@ -1901,10 +1919,17 @@ function applyRestoredSessionSettings(detail = {}, options = {}) {
       && dom.googleSearchRescue.dataset.rescueExplicit !== "true") {
     dom.googleSearchRescue.checked = settings.googleSearchRescueEnabled;
   }
+  const restoredExecutionMode = restoredSessionSetting(settings, "executionMode", "execution_mode");
+  if (dom.executionMode && ["AUTO", "STRIKE", "SELF_ASK"].includes(restoredExecutionMode)
+      && (options.source === "stored-controls" || !localControlOverrideActive
+          || !dom.executionMode.dataset?.executionModeEdited)) {
+    dom.executionMode.value = restoredExecutionMode;
+  }
   if (localControlOverrideActive && options.source !== "stored-controls") {
     syncControlStatus({ persist: false });
     return false;
   }
+  if (options.source !== "stored-controls" && dom.executionMode?.dataset) delete dom.executionMode.dataset.executionModeEdited;
   const restoredModel = restoredSessionModel(settings);
   const restoredMode = restoredSelectionMode(settings.modelSelectionMode);
   if (restoredMode && dom.modelSelectionMode) {
@@ -1922,10 +1947,6 @@ function applyRestoredSessionSettings(detail = {}, options = {}) {
     rememberPendingRestoredModelRoute(requestedModel, restoredMode, detail?.id ?? state.currentSessionId);
   }
 
-  const restoredExecutionMode = restoredSessionSetting(settings, "executionMode", "execution_mode");
-  if (dom.executionMode && ["AUTO", "STRIKE", "SELF_ASK"].includes(restoredExecutionMode)) {
-    dom.executionMode.value = restoredExecutionMode;
-  }
   const restoredUseRag = restoredSessionBoolean(restoredSessionSetting(settings, "useRag", "use_rag"));
   if (dom.useRag) {
     if (options.source !== "stored-controls") {
@@ -10021,7 +10042,10 @@ dom.sendBtn?.addEventListener("click", () => {
 
 dom.modelSelect?.addEventListener("change", handleControlChange);
 dom.modelSelectionMode?.addEventListener("change", handleControlChange);
-dom.executionMode?.addEventListener("change", handleControlChange);
+dom.executionMode?.addEventListener("change", (event) => {
+  if (event.isTrusted) dom.executionMode.dataset.executionModeEdited = "true";
+  handleControlChange();
+});
 dom.useRag?.addEventListener("change", () => {
   if (dom.useRag.dataset.awxSettingsApplying !== "true") dom.useRag.dataset.ragExplicit = "true";
   handleControlChange();
