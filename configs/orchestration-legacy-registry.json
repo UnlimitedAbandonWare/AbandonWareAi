@@ -1,0 +1,242 @@
+{
+  "schema": "awx.orchestration-legacy-registry.v1",
+  "updatedAtUtc": "2026-12-06T02:45:00+00:00",
+  "baseCommit": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
+  "auditedBy": [
+    "agy-main-orchestrator",
+    "sol-6.2-1:01a2460a-9780-7d00-957e-8ba55927364b",
+    "sol-6.2-4:01a2460a-97c7-7aa0-97d1-08ee86fcfec8"
+  ],
+  "architectureRoles": {
+    "mainOrchestrator": {
+      "agent": "Antigravity Desktop",
+      "engine": "scripts/agy_continuous_engine.py",
+      "mcp": "scripts/agy_fleet_mcp.py",
+      "responsibilities": [
+        "2-3h continuous multi-wave campaign command & patch accumulation",
+        "SOL 6.2 x5 + Devin <=20 dynamic allocation and rotation",
+        "Cross-module integration, atomic patch rollback, and wave compaction",
+        "Live Codex Sub-Dealer delta absorption and non-interference fencing"
+      ]
+    },
+    "subDealer": {
+      "agent": "Codex Desktop",
+      "bridge": "scripts/orchestra_signal.py + scripts/agy_continuous_engine.py:build_codex_subdealer_brief",
+      "responsibilities": [
+        "30-40m high-precision surgical patches and localized bug reproduction",
+        "Rapid user interactive feedback cycles and urgent hotfix recovery",
+        "Independent code review and fine-grained correction of Antigravity waves"
+      ]
+    },
+    "thinkingForce": {
+      "agent": "SOL 6.2 Thinking (gpt-6.2-sol x5)",
+      "bridge": "scripts/agy_codex_sol.py + scripts/sol62_fallback_executor.py",
+      "slots": {
+        "sol-1": "Main orchestrator architecture redesign",
+        "sol-2": "Codex vs Antigravity empirical work-pattern calibration",
+        "sol-3": "Execution, worker rotation, and crash/delivery recovery design",
+        "sol-4": "Legacy coupling, duplicate tools, and bottleneck audit",
+        "sol-5": "Adversarial counterexample review and independent final acceptance (edit=false)"
+      }
+    },
+    "parallelForce": {
+      "agent": "Devin CLI (swe-2-1-max Free x20)",
+      "bridge": "scripts/devin_fleet_orchestrate.py + scripts/devin_fleet_progress.py",
+      "billingGuard": "C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py (Free only; lightning/cloud/paid hard-blocked)"
+    }
+  },
+  "modules": [
+    {
+      "path": "scripts/agy_continuous_engine.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Antigravity continuous multi-wave attack engine, dynamic reprioritizer, atomic patch rollback, and Codex delta absorber",
+      "blastRadius": "New canonical main-dealer engine; exposed via CLI and agy_fleet MCP campaign:<id> selector"
+    },
+    {
+      "path": "scripts/agy_fleet_mcp.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Low-token stdio MCP conductor (10 tools) supporting both executionOwner='agy' and 'codex'",
+      "blastRadius": "Fixed-core MCP server; 42 unit tests in scripts/test_agy_fleet_mcp.py"
+    },
+    {
+      "path": "scripts/agy_fleet_hook.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "SessionStart & PreInvocation hook with Antigravity Main Orchestrator sovereignty mode (128KB budget) and CLI duplicate suppression",
+      "blastRadius": "Fixed-core IDE hook; preserves legacy Codex-support yield and advisory budgets"
+    },
+    {
+      "path": "scripts/devin_fleet_orchestrate.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Single canonical <=20 Devin fleet validator, launcher, and post-delegation runId claim binder",
+      "blastRadius": "Fixed-core entry point (<450 lines self-guarded); tested by scripts/test_devin_fleet_orchestrate.py"
+    },
+    {
+      "path": "scripts/devin_fleet_progress.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "DAG wave advancer, exact-ID collector, SOL 6.2 fallback coordinator, and crash-reason-recording detached supervisor",
+      "blastRadius": "Core progress engine; preserves executionOwner='agy' across background supervisor ticks"
+    },
+    {
+      "path": "scripts/central_exec_coordinator.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Centralized file-disjoint edit claim mutex, bind-edit-run Late-Writer fence, and central port/verify queue",
+      "blastRadius": "Fixed-core authority store under var/central-coord/"
+    },
+    {
+      "path": "scripts/orch/dyn/",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Canonical v2 dynamic allocator, pacing hazard, capability store, continuity handoff, resilience governor, and lazy-Jev bridges",
+      "blastRadius": "Imported by devin_fleet_orchestrate, devin_orch_router, devin_fleet_rebalancer, and sol62_fallback_executor"
+    },
+    {
+      "path": "scripts/orch/eye/",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Shared singleflight Win32 PID+FILETIME snapshot bus, hysteresis admission governor, and port server guard",
+      "blastRadius": "Imported by agy_fleet_mcp, agy_codex_sol, and agent_obs_cli"
+    },
+    {
+      "path": "scripts/orch/swap_hazard.py",
+      "disposition": "COMPAT_FACADE",
+      "replacement": "scripts/orch/dyn/pacing_hazard.py",
+      "rationale": "Adapts legacy worker/ATIF inputs onto dynamic pacing_hazard; keep intact for scripts/orch/test_swap_hazard.py"
+    },
+    {
+      "path": "scripts/orch/rebalance_dynamic_bridge.py",
+      "disposition": "COMPAT_FACADE",
+      "replacement": "scripts/orch/dyn/bridges.py",
+      "rationale": "Maps dynamic hazard decisions into legacy rebalancer contract; keep intact for scripts/orch/test_rebalance_dynamic_bridge.py"
+    },
+    {
+      "path": "scripts/orch/ablation_bench.py",
+      "disposition": "COMPAT_FACADE",
+      "replacement": "scripts/orch/dyn/ablation_bench.py",
+      "rationale": "Translates dynamic benchmark kernel into legacy CLI output shape; keep intact for scripts/orch/test_ablation_bench.py"
+    },
+    {
+      "path": "scripts/orch/agent_capability.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/orch/dyn/capability.py",
+      "rationale": "Zero managed-fleet callers; frozen as v1 reference for scripts/orch/test_agent_capability.py. Do not wire into new routes."
+    },
+    {
+      "path": "scripts/orch/calib_estimator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/orch/dyn/calib_bandit.py",
+      "rationale": "Superseded v1 empirical-Bayes estimator; frozen for historical tests only."
+    },
+    {
+      "path": "scripts/orch/ev_bandit.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/orch/dyn/calib_bandit.py",
+      "rationale": "Superseded v1 bandit; frozen for scripts/orch/test_ev_bandit.py."
+    },
+    {
+      "path": "scripts/orch/party_composer.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/orch/dyn/party_loadout.py",
+      "rationale": "Superseded v1 party composer; frozen as historical reference."
+    },
+    {
+      "path": "scripts/devin_fleet_sol62_orchestrator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/devin_fleet_orchestrate.py + scripts/agy_continuous_engine.py",
+      "rationale": "Self-deprecated Nov 2026 7-worker migration launcher; keep file only for 34 offline regression tests."
+    },
+    {
+      "path": "scripts/devin_4x_orchestrator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/devin_fleet_orchestrate.py",
+      "rationale": "Early 4-worker launcher; superseded by 20-worker DAG fleet orchestrator."
+    },
+    {
+      "path": "scripts/devin_codex_spooler_orchestrator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/agy_continuous_engine.py",
+      "rationale": "Standalone brief spooler; retired from new campaigns (clean subcommand deletes brief files)."
+    },
+    {
+      "path": "scripts/meo_orchestrator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/agy_continuous_engine.py",
+      "rationale": "Experimental prototype orchestrator; excluded from active dispatch."
+    },
+    {
+      "path": "scripts/stochastic_evolution_orchestrator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/orch/dyn/adaptive_allocator.py",
+      "rationale": "Experimental stochastic prototype; replaced by calibrated adaptive_allocator."
+    },
+    {
+      "path": "scripts/uam_mimic_orchestrator.py",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/agy_continuous_engine.py",
+      "rationale": "Historical mimic prototype; excluded from active routing."
+    },
+    {
+      "path": "scripts/orch/dyn/jev_wire.py (live external mode)",
+      "disposition": "DISABLED_CANCELLED",
+      "replacement": "None (Jev design cancelled in DEMO1-DEADLINE-SCOPE-JUDGMENT.md:31)",
+      "rationale": "Decoupled from eager import in scripts/orch/dyn/bridges.py when jev_mode=='off'. Offline/loopback fixtures retained solely for unit tests."
+    },
+    {
+      "path": "scripts/awx_auto_trigger_engine.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Unified 7-step auto-trigger & synergy router fusing deterministic YAML intents, UAW EWMA cache, local BM25 tool RAG, and focused test selection",
+      "blastRadius": "Invoked by Antigravity PreInvocation and Codex UserPromptSubmit hooks (<50ms fast-path)"
+    },
+    {
+      "path": "scripts/pc_power_boot_doctor.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "7-state PC power, Wake-on-LAN (EnablePME/FastStartup), pre-logon/post-logon, and dependency-ordered recovery readiness doctor",
+      "blastRadius": "Read-only companion to post_boot_recover.py and env_session_ensure.py"
+    },
+    {
+      "path": "scripts/ecosystem_synergy_quantifier.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "100-point rubric quantifier, 8-combo synergy evaluator, 6-tier legacy classifier, and Antigravity->selfimprove Stop receipt bridge",
+      "blastRadius": "Read-only CLI + bounded Stop receipt writer in var/selfimprove/"
+    },
+    {
+      "path": "ScheduledTasks: awx-oauth-refresh-aef5b5fde3, AWX_ChatGPT_OAuth_Keepalive",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "ScheduledTask: AWX-OAuthKeepalive (configs/post-boot.d/oauth.json)",
+      "rationale": "Duplicate OAuth keepalive triggers identified in 2026-12-06 snapshot; consolidate onto canonical AWX-OAuthKeepalive after receipt verification."
+    },
+    {
+      "path": "ScheduledTask: GrokBot-Devin10-SOL3-AutoChain",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "scripts/agy_continuous_engine.py + scripts/devin_fleet_orchestrate.py",
+      "rationale": "Uses superseded Devin-10 / SOL-3 caps (LIVE_STATE.md §6); retire new intake after draining active run IDs."
+    },
+    {
+      "path": "AgyAutoTriggerTick / external headless agy spawn",
+      "disposition": "DISABLED_CANCELLED",
+      "replacement": "Official user-operated Antigravity Desktop Main Orchestrator + managed devin_dispatch / agy_codex_sol",
+      "rationale": "Permanently disabled per Antigravity Account Protection (AGENTS.md:120-127)."
+    },
+    {
+      "path": "main/java/com/example/lms/service/guard/CitationGate.java",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Canonical CitationGate with ALCE-aligned qualitative claim-support recall, citation precision, host independence, and authority metrics",
+      "blastRadius": "Used across RagEvidenceAttributionService, ChatWorkflow, and MemoryReinforcementService"
+    },
+    {
+      "path": "main/java/com/example/lms/guard/CitationGate.java",
+      "disposition": "COMPAT_FACADE",
+      "replacement": "main/java/com/example/lms/service/guard/CitationGate.java",
+      "rationale": "Passive legacyCitationGate Spring bean; guarded so it never overwrites canonical gate.citation.* TraceStore keys."
+    },
+    {
+      "path": "main/java/com/abandonware/ai/gates/CitationGate.java",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "main/java/com/example/lms/service/guard/CitationGate.java",
+      "rationale": "Zero live callers; marked @Deprecated(since='2026-12', forRemoval=true) as RETIRE_CANDIDATE."
+    },
+    {
+      "path": "main/java/com/abandonware/ai/agent/integrations/guard/CitationGate.java",
+      "disposition": "DEPRECATED_HISTORICAL",
+      "replacement": "main/java/com/example/lms/service/guard/CitationGate.java",
+      "rationale": "Zero live callers; marked @Deprecated(since='2026-12', forRemoval=true) as RETIRE_CANDIDATE."
+    }
+  ]
+}

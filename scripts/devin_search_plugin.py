@@ -61,8 +61,7 @@ SCHEMA = "awx.devin-search-plugin.v1"
 SUCCESS_PROVIDERS = {"exa_api", "gemini_google_search"}
 
 DEFAULT_RESEARCH_MODEL = "swe-2-1-max"
-LEGACY_RESEARCH_MODELS = frozenset({"swe-2-max", "swe-2-flash-max"})
-ALLOWED_RESEARCH_MODELS = frozenset({DEFAULT_RESEARCH_MODEL, *LEGACY_RESEARCH_MODELS})
+ALLOWED_RESEARCH_MODELS = frozenset({DEFAULT_RESEARCH_MODEL})
 BLOCKED_RESEARCH_MODEL_RE = re.compile(r"(?:lightning|ultrafast|\bfast\b|--cloud|\bcloud\b|paid)", re.I)
 RESEARCH_MODEL_ENV = "DEVIN_SEARCH_RESEARCH_MODEL"
 
@@ -81,15 +80,14 @@ def _managed_research_model() -> str:
 
 
 def resolve_research_model(explicit_model: Optional[str] = None) -> str:
-    """Return the managed Free default or a validated explicit legacy switchback."""
+    """Return the managed Free model when omitted or explicitly selected."""
     candidate = explicit_model if explicit_model is not None else os.environ.get(RESEARCH_MODEL_ENV, "")
     candidate = candidate.strip().lower()
     if not candidate:
         return _managed_research_model()
     if candidate not in ALLOWED_RESEARCH_MODELS or BLOCKED_RESEARCH_MODEL_RE.search(candidate):
         raise ValueError(
-            "Research model must be the managed Free default or an explicit legacy Free switchback "
-            "(swe-2-max or swe-2-flash-max); paid, lightning, fast, and cloud routes are blocked."
+            "Research model must be the active managed Free model."
         )
     return candidate
 
@@ -792,8 +790,7 @@ def main() -> int:
                             help="Bounded seconds to wait before an async fallback action; existing runIds are preserved")
     p_research.add_argument("--dry-run", action="store_true", help="Plan without dispatch, network, or cache writes")
     p_research.add_argument("--model", default=None,
-                            help="Explicit legacy Free switchback (swe-2-max or swe-2-flash-max); "
-                                 f"default is managed_model_id() or {DEFAULT_RESEARCH_MODEL}; "
+                            help=f"Pin the active managed model (default {DEFAULT_RESEARCH_MODEL}); "
                                  f"env {RESEARCH_MODEL_ENV} is also honored")
     p_research.add_argument("--host", choices=("codex", "antigravity"), default="codex")
 

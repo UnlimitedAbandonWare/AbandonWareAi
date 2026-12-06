@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
     [ValidateRange(0,65535)][int]$Port = 0,
@@ -126,7 +126,15 @@ function Invoke-RagCoordStopGate {
     param([switch]$CheckOnly, [switch]$DryRun, [switch]$UserRequestedRestart)
     $preflight = Invoke-RagCoordPreflightStop -CheckOnly:$CheckOnly -DryRun:$DryRun -UserRequestedRestart:$UserRequestedRestart
     if ($preflight.deferred) {
-        Write-RagStage 'PREFLIGHT' 'DEFER' 'rag_server_coord preflight-stop DEFER_ACTIVE_AGENT'
+        $detailSummary = 'none'
+        if ($null -ne $preflight.document -and $preflight.document.PSObject.Properties['conflicts']) {
+            $items = @($preflight.document.conflicts | Select-Object -First 6 | ForEach-Object {
+                $parts = @([string]$_.kind, [string]$_.worker, [string]($(if ($_.claimId) { $_.claimId } elseif ($_.ticketId) { $_.ticketId } else { $_.reason })), [string]$_.ownerState, [string]$_.livenessReason) | Where-Object { $_ }
+                ($parts -join ':')
+            })
+            if ($items.Count -gt 0) { $detailSummary = ($items -join ',') }
+        }
+        Write-RagStage 'PREFLIGHT' 'DEFER' ('rag_server_coord preflight-stop ' + $preflight.reason + ' conflicts=' + $detailSummary)
         throw 'rag-active-agent-deferred'
     }
     if (-not $preflight.skipped -and -not $preflight.available) {

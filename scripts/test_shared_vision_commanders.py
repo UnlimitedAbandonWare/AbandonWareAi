@@ -42,8 +42,8 @@ class CommanderTests(unittest.TestCase):
         statuses = [self.run_cli("status") for _ in commanders.SLOTS]
         self.assertTrue(all(status["tasks"] == statuses[0]["tasks"] and status["revision"] == statuses[0]["revision"]
                             for status in statuses))
-        self.assertEqual(sum(row["defaultSol62"] for row in statuses[0]["sessions"].values()), 8)
-        self.assertEqual(sum(row["defaultDevin"] for row in statuses[0]["sessions"].values()), 80)
+        self.assertEqual(sum(row["defaultSol62"] for row in statuses[0]["sessions"].values()), 10)
+        self.assertEqual(sum(row["defaultDevin"] for row in statuses[0]["sessions"].values()), 120)
         self.assertTrue(all(r["counts"]["devin"] is None for r in statuses[0]["sessions"].values()))
         self.assertEqual(self.run_cli("inbox", "--slot", "codex-02")[0]["id"], request)
         ack = ("--task", "fixture-read", "--signal", request, "--receipt", "fixture-review-received")
@@ -204,6 +204,22 @@ class CommanderTests(unittest.TestCase):
         for scope in ("../outside", "main/.env", "main/CON", "main/..", "C:/tmp/file", "main/trailing."):
             self.run_cli(*self.args("claim", "codex-01", "--task", "fixture-path", "--goal", "Reject", "--path", scope), code=6)
         self.assertEqual(self.store.state_path.read_bytes(), before)
+
+    def test_six_slot_agy_peer_handoff_vs_cross_family_orchestra_fence(self):
+        self.assertEqual(set(commanders.SLOTS), {"agy-01", "agy-02", "agy-03", "codex-01", "codex-02", "codex-03"})
+        self.pulse("agy-01", "agy-02", "codex-01")
+        self.run_cli(*self.args("claim", "agy-01", "--task", "agy-peer-t1", "--read-only", "--goal", "Infra check"))
+        # Cross-family agy-01 -> codex-01 without --orchestra must fail with exit 3
+        self.run_cli(*self.args("send", "agy-01", "--kind", "HANDOFF", "--task", "agy-peer-t1",
+                                "--to", "codex-01", "--confirmed", "Infra checked",
+                                "--evidence", "ev-001", "--next-check", "python -B -V"), code=3)
+        # Intra-Antigravity agy-01 -> agy-02 succeeds with checkpoint + ACK + transfer
+        sig = self.run_cli(*self.args("send", "agy-01", "--kind", "HANDOFF", "--task", "agy-peer-t1",
+                                      "--to", "agy-02", "--confirmed", "Infra checked",
+                                      "--evidence", "ev-001", "--next-check", "python -B -V"))["signal"]
+        ack = self.run_cli(*self.args("ack", "agy-02", "--task", "agy-peer-t1", "--signal", sig, "--receipt", "ack-02"))["signal"]
+        self.run_cli(*self.args("transfer", "agy-01", "--task", "agy-peer-t1", "--signal", sig, "--ack", ack))
+        self.assertEqual(self.run_cli("status")["tasks"]["agy-peer-t1"]["owner"], "agy-02")
 
 
 if __name__ == "__main__":

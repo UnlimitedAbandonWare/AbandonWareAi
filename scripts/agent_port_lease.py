@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -27,6 +28,9 @@ from pathlib import Path
 
 SCHEMA = "awx.agent-port-lease.v1"
 TRACE_SCHEMA = "awx.agent-port-trace.v1"
+LAUNCH_RECEIPT_SCHEMA = "awx.launch-receipt.v1"
+PORT_INDEX_SCHEMA = "awx.agent-port-index.v1"
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 CONTRACT = (
     "port.acquire",
     "process.start",
@@ -36,7 +40,15 @@ CONTRACT = (
     "process.stop",
     "port.release",
 )
-PROTECTED_PORTS = frozenset({18180, 18181, 18182})
+PROTECTED_PORTS = frozenset({
+    80, 443, 3000,
+    11434, 11435,
+    18180, 18181, 18182,
+    18190, 18191, 18192,
+    18290, 18310, 18790,
+    19950, 19951, 19952,
+    25080, 25081, 25082, 25083,
+})
 DEFAULT_RANGE = (25000, 25999)
 ACTIVE_STATES = frozenset({"reserved", "starting", "running", "unhealthy"})
 RETRYABLE = frozenset({
@@ -106,6 +118,76 @@ def substitute(text, values):
 
 def new_id(prefix):
     return prefix + hashlib.sha256(os.urandom(16)).hexdigest()[:12]
+
+
+def _norm_exe_path(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    return os.path.normcase(os.path.abspath(text))
+
+
+def _norm_root_key(path):
+    return os.path.normcase(os.path.abspath(str(path))).replace("\\", "/").rstrip("/")
+
+
+def _is_link_or_reparse(st):
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _verify_jailed_regular_file(base_dir, raw_target):
+    try:
+        raw_str = str(raw_target or "").strip()
+        if not raw_str:
+            return None
+        norm_raw = raw_str.replace("\\", "/")
+        if any(seg == ".." for seg in norm_raw.split("/") if seg):
+            return None
+        base_abs = Path(os.path.abspath(str(base_dir)))
+        target_abs = Path(os.path.abspath(raw_str))
+        base_st = os.lstat(base_abs)
+    except (OSError, TypeError, ValueError):
+        return None
+    if _is_link_or_reparse(base_st) or not stat.S_ISDIR(base_st.st_mode):
+        return None
+    base_norm = os.path.normcase(str(base_abs)).rstrip("\\/")
+    target_norm = os.path.normcase(str(target_abs))
+    if not target_norm.startswith(base_norm + os.sep):
+        return None
+    rel = target_abs.as_posix()[len(base_abs.as_posix().rstrip("/")) + 1:]
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        return None
+    cur = base_abs
+    for idx, part in enumerate(parts):
+        if part in (".", "..") or ":" in part:
+            return None
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if _is_link_or_reparse(st):
+            return None
+        if idx < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+        elif not stat.S_ISREG(st.st_mode):
+            return None
+    try:
+        resolved_base = base_abs.resolve(strict=True)
+        resolved_cur = cur.resolve(strict=True)
+    except OSError:
+        return None
+    rb_norm = os.path.normcase(str(resolved_base)).rstrip("\\/")
+    rc_norm = os.path.normcase(str(resolved_cur))
+    if not rc_norm.startswith(rb_norm + os.sep):
+        return None
+    return cur
 
 
 def result(ok, cause=None, exit_code=0, **extra):
@@ -189,68 +271,236 @@ class AgentPortLease:
                     pass
             handle.close()
 
+    def _bind_probe(self, family, bind_host, port):
+        probe = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if os.name == "nt":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            probe.bind((bind_host, int(port)))
+            return probe
+        except BaseException:
+            probe.close()
+            raise
+
+    def _hold_exclusive_probes(self, port):
+        probes = []
+        try:
+            probes.append(self._bind_probe(socket.AF_INET, "0.0.0.0", port))
+            if getattr(socket, "has_ipv6", False):
+                try:
+                    probes.append(self._bind_probe(socket.AF_INET6, "::", port))
+                except OSError as exc:
+                    # Only fail if an IPv6 listener actually occupies the port;
+                    # hosts without IPv6 stack enabled report WSAEAFNOSUPPORT (10047).
+                    if getattr(exc, "winerror", None) not in (10047, 97):
+                        raise
+            return probes
+        except OSError:
+            for p in probes:
+                p.close()
+            return None
+
     def port_bindable(self, port):
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                if os.name == "nt":
-                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                # A wildcard bind covers loopback and wildcard listeners without
-                # consuming an ephemeral source port for a TCP connection.
-                probe.bind(("0.0.0.0", int(port)))
+            probes = self._hold_exclusive_probes(int(port))
+            if probes is None:
+                return False
+            for p in probes:
+                p.close()
             return True
         except OSError:
             # nmb1110: best-effort — probe contract: bind failure IS the answer
             # (port occupied), not a hidden error.
             return False
 
-    def listen_owner(self, port):
+    def _inspect_listeners(self, port):
+        if "listen_owners" in self.__dict__:
+            raw = self.listen_owners(port) or []
+            return True, sorted({int(x) for x in raw if x is not None})
+        if "listen_owner" in self.__dict__:
+            single = self.listen_owner(port)
+            return True, ([int(single)] if single is not None else [])
         if os.name != "nt":
-            return None
-        try:
-            completed = subprocess.run(
-                ["netstat", "-ano", "-p", "tcp"],
-                capture_output=True, timeout=5, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            _nmb_warn("listen_owner", exc)
-            return None
-        decoded = (completed.stdout or b"").decode("utf-8", errors="replace")
-        for line in decoded.splitlines():
-            if "LISTENING" not in line.upper():
-                continue
-            parts = line.split()
-            if len(parts) < 5 or not parts[1].endswith(":" + str(int(port))):
-                continue
+            return True, []
+        target_port = ":" + str(int(port))
+        pids = set()
+        for idx, proto in enumerate(("tcp", "tcpv6")):
             try:
-                return int(parts[-1])
-            except ValueError:
-                # nmb1110: one malformed row must not hide the real occupant.
-                continue
-        return None
+                completed = subprocess.run(
+                    ["netstat", "-ano", "-p", proto],
+                    capture_output=True, timeout=5, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if idx == 0:
+                    _nmb_warn("listen_owner", exc)
+                    return False, []
+                return False, sorted(pids)
+            rc = getattr(completed, "returncode", 0)
+            if isinstance(rc, int) and rc != 0:
+                return False, (sorted(pids) if idx > 0 else [])
+            decoded = (completed.stdout or b"").decode("utf-8", errors="replace")
+            for line in decoded.splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[3].upper() != "LISTENING" or not parts[1].endswith(target_port):
+                    continue
+                try:
+                    pids.add(int(parts[-1]))
+                except ValueError:
+                    continue
+        return True, sorted(pids)
 
-    def process_identity(self, pid):
+    def listen_owners(self, port):
+        if os.name != "nt":
+            return []
+        target_port = ":" + str(int(port))
+        pids = set()
+        for idx, proto in enumerate(("tcp", "tcpv6")):
+            try:
+                completed = subprocess.run(
+                    ["netstat", "-ano", "-p", proto],
+                    capture_output=True, timeout=5, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if idx == 0:
+                    _nmb_warn("listen_owner", exc)
+                    return []
+                continue
+            decoded = (completed.stdout or b"").decode("utf-8", errors="replace")
+            for line in decoded.splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[3].upper() != "LISTENING" or not parts[1].endswith(target_port):
+                    continue
+                try:
+                    pids.add(int(parts[-1]))
+                except ValueError:
+                    # nmb1110: one malformed row must not hide the real occupant.
+                    continue
+        return sorted(pids)
+
+    def _owned_pid_tree(self, root_pid, root_create_time=None):
+        """Return PIDs in the live descendant tree rooted at root_pid, creation-time fenced."""
+        owned = {int(root_pid)}
+        if os.name != "nt":
+            return owned
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel.Process32FirstW.restype = wintypes.BOOL
+        kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel.Process32NextW.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        snap = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return owned
+        by_parent = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok_row = kernel.Process32FirstW(snap, ctypes.byref(entry))
+            while ok_row:
+                by_parent.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                ok_row = kernel.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel.CloseHandle(snap)
+
+        base_ct = root_create_time
+        if base_ct is None:
+            ident = self.process_identity(root_pid)
+            base_ct = None if ident is None else ident.get("createTime")
+        queue = [(int(root_pid), base_ct)]
+        while queue:
+            ppid, pct = queue.pop(0)
+            for cpid in by_parent.get(ppid, ()):
+                if cpid <= 4 or cpid in owned:
+                    continue
+                c_ident = self.process_identity(cpid)
+                cct = None if c_ident is None else c_ident.get("createTime")
+                if cct is not None and (pct is None or int(cct) >= int(pct)):
+                    owned.add(cpid)
+                    queue.append((cpid, cct))
+        return owned
+
+    def listen_owner(self, port):
+        owners = self.listen_owners(port)
+        return owners[0] if owners else None
+
+    def _probe_process(self, pid):
         pid = int(pid)
+        if "process_identity" in self.__dict__:
+            ident = self.process_identity(pid)
+            if ident is None:
+                return {"status": "exited", "pid": pid, "createTime": None, "exe": None, "reason": "not-found"}
+            return {
+                "status": "alive",
+                "pid": pid,
+                "createTime": ident.get("createTime"),
+                "exe": _norm_exe_path(ident.get("exe")),
+                "reason": None,
+            }
         if pid <= 4 or pid == os.getpid():
-            return None
+            return {"status": "unknown", "pid": pid, "createTime": None, "exe": None, "reason": "protected-pid"}
         if os.name != "nt":
             try:
                 os.kill(pid, 0)
+            except ProcessLookupError:
+                return {"status": "exited", "pid": pid, "createTime": None, "exe": None, "reason": "no-such-pid"}
+            except PermissionError:
+                return {"status": "unknown", "pid": pid, "createTime": None, "exe": None, "reason": "access-denied"}
             except OSError:
-                # nmb1110: best-effort — None means "no provable live identity";
-                # callers treat it as not-alive only on the stop path.
-                return None
-            return {"pid": pid, "createTime": None}
+                return {"status": "exited", "pid": pid, "createTime": None, "exe": None, "reason": "oserror"}
+            return {"status": "alive", "pid": pid, "createTime": None, "exe": None, "reason": None}
         import ctypes
+        from ctypes import wintypes
+
         filetime = ctypes_filetime()
-        kernel = ctypes.windll.kernel32
-        handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.GetProcessTimes.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(filetime), ctypes.POINTER(filetime),
+            ctypes.POINTER(filetime), ctypes.POINTER(filetime),
+        ]
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        kernel.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel.OpenProcess(0x1000 | 0x00100000, False, pid)
         if not handle:
-            return None
+            err = ctypes.get_last_error()
+            if err == 87:
+                return {"status": "exited", "pid": pid, "createTime": None, "exe": None, "reason": "no-such-pid"}
+            return {
+                "status": "unknown", "pid": pid, "createTime": None, "exe": None,
+                "reason": "access-denied" if err == 5 else f"open-error-{err}",
+            }
         try:
-            # Retained handles keep exited processes queryable. Only a
-            # nonsignaled process (WAIT_TIMEOUT) has an active identity.
-            if kernel.WaitForSingleObject(handle, 0) != 0x102:
-                return None
+            wait_rc = kernel.WaitForSingleObject(handle, 0)
+            if wait_rc == 0x00000000:
+                return {"status": "exited", "pid": pid, "createTime": None, "exe": None, "reason": "signaled"}
+            if wait_rc != 0x00000102:
+                return {"status": "unknown", "pid": pid, "createTime": None, "exe": None, "reason": f"wait-{wait_rc}"}
             created, exited = filetime(), filetime()
             kernel_time, user_time = filetime(), filetime()
             ok = kernel.GetProcessTimes(
@@ -258,11 +508,113 @@ class AgentPortLease:
                 ctypes.byref(kernel_time), ctypes.byref(user_time),
             )
             if not ok:
-                return None
+                return {"status": "unknown", "pid": pid, "createTime": None, "exe": None, "reason": "times-failed"}
             create_time = (created.dwHighDateTime << 32) | created.dwLowDateTime
-            return {"pid": pid, "createTime": int(create_time)}
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            exe_norm = None
+            if kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                exe_norm = _norm_exe_path(buf.value)
+            return {
+                "status": "alive",
+                "pid": pid,
+                "createTime": int(create_time),
+                "exe": exe_norm,
+                "reason": None,
+            }
         finally:
             kernel.CloseHandle(handle)
+
+    def process_identity(self, pid):
+        pid = int(pid)
+        if pid <= 4 or pid == os.getpid():
+            return None
+        probe = self._probe_process(pid)
+        if probe.get("status") != "alive":
+            return None
+        out = {"pid": pid, "createTime": probe.get("createTime")}
+        if probe.get("exe"):
+            out["exe"] = probe["exe"]
+        return out
+
+    def _terminate_verified_tree_win32(self, root_pid, expected_ct, expected_exe=None):
+        import ctypes
+        from ctypes import wintypes
+
+        filetime = ctypes_filetime()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.GetProcessTimes.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(filetime), ctypes.POINTER(filetime),
+            ctypes.POINTER(filetime), ctypes.POINTER(filetime),
+        ]
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        kernel.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.TerminateProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+
+        access = 0x0001 | 0x1000 | 0x00100000
+        root_handle = kernel.OpenProcess(access, False, int(root_pid))
+        if not root_handle:
+            err = ctypes.get_last_error()
+            if err == 87:
+                return "already-exited"
+            return "access-denied"
+        child_handles = []
+        try:
+            wait_rc = kernel.WaitForSingleObject(root_handle, 0)
+            if wait_rc == 0:
+                return "already-exited"
+            if wait_rc != 0x0102:
+                return "access-denied"
+            created, exited = filetime(), filetime()
+            ktime, utime = filetime(), filetime()
+            if not kernel.GetProcessTimes(
+                root_handle, ctypes.byref(created), ctypes.byref(exited),
+                ctypes.byref(ktime), ctypes.byref(utime),
+            ):
+                return "access-denied"
+            actual_ct = int((created.dwHighDateTime << 32) | created.dwLowDateTime)
+            if actual_ct != int(expected_ct):
+                return "pid-reused"
+            if expected_exe:
+                buf = ctypes.create_unicode_buffer(32768)
+                size = wintypes.DWORD(len(buf))
+                if not kernel.QueryFullProcessImageNameW(root_handle, 0, buf, ctypes.byref(size)):
+                    return "identity-unproven"
+                if _norm_exe_path(buf.value) != _norm_exe_path(expected_exe):
+                    return "pid-reused"
+            descendants = [p for p in self._owned_pid_tree(root_pid, expected_ct) if int(p) != int(root_pid)]
+            for cpid in descendants:
+                if cpid <= 4 or cpid == os.getpid():
+                    continue
+                ch = kernel.OpenProcess(access, False, int(cpid))
+                if not ch:
+                    continue
+                if kernel.WaitForSingleObject(ch, 0) == 0x0102:
+                    cc, ce, ck, cu = filetime(), filetime(), filetime(), filetime()
+                    if kernel.GetProcessTimes(ch, ctypes.byref(cc), ctypes.byref(ce), ctypes.byref(ck), ctypes.byref(cu)):
+                        cct = int((cc.dwHighDateTime << 32) | cc.dwLowDateTime)
+                        if cct >= int(expected_ct):
+                            child_handles.append(ch)
+                            continue
+                kernel.CloseHandle(ch)
+            for ch in child_handles:
+                kernel.TerminateProcess(ch, 1)
+            kernel.TerminateProcess(root_handle, 1)
+            return "terminated-handle"
+        finally:
+            for ch in child_handles:
+                kernel.CloseHandle(ch)
+            kernel.CloseHandle(root_handle)
 
     def kill_process(self, pid):
         pid = int(pid)
@@ -351,12 +703,182 @@ class AgentPortLease:
     def _owned(self, lease, owner, session):
         return lease.get("owner") == owner and lease.get("session") == session
 
+    def _current_boot_ticks(self):
+        override = getattr(self, "_boot_ticks_override", None)
+        if override is not None:
+            return int(override)
+        if os.name == "nt":
+            try:
+                import ctypes
+                uptime_s = ctypes.windll.kernel32.GetTickCount64() / 1000.0
+                return int(round(time.time() - uptime_s))
+            except Exception:
+                return int(time.time())
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("btime "):
+                        return int(line.split()[1])
+        except OSError:
+            pass
+        return 0
+
+    def _same_boot(self, recorded, current):
+        if recorded is None or current is None:
+            return True
+        return abs(int(recorded) - int(current)) <= 10
+
+    def _same_process(self, pid, expected_create_time):
+        if not pid:
+            return False
+        ident = self.process_identity(int(pid))
+        if ident is None:
+            return False
+        if expected_create_time is not None and ident.get("createTime") is not None:
+            return int(ident["createTime"]) == int(expected_create_time)
+        return True
+
+    def _next_generation(self, logical_key):
+        key = str(logical_key or "default")
+        gen_path = self.store / "generations.json"
+        gen_path.parent.mkdir(parents=True, exist_ok=True)
+        counters = {}
+        if gen_path.is_file():
+            try:
+                data = json.loads(gen_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise LeaseError("generation-store-corrupt", 3) from exc
+            if not isinstance(data, dict):
+                raise LeaseError("generation-store-corrupt", 3)
+            for v in data.values():
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    raise LeaseError("generation-store-corrupt", 3)
+            counters = data
+        next_val = int(counters.get(key) or 0) + 1
+        counters[key] = next_val
+        tmp = gen_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(counters, ensure_ascii=True, indent=2), encoding="utf-8")
+        os.replace(tmp, gen_path)
+        return next_val
+
+    def _record_port_index(self, lease_id, port, owner, now):
+        idx_path = self.store / "port-index.json"
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {"schemaVersion": PORT_INDEX_SCHEMA, "entries": {}}
+        if idx_path.is_file():
+            try:
+                loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise LeaseError("port-index-corrupt", 3) from exc
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("entries", {}), dict):
+                raise LeaseError("port-index-corrupt", 3)
+            doc = loaded
+            doc.setdefault("entries", {})
+        doc["schemaVersion"] = PORT_INDEX_SCHEMA
+        doc["entries"][str(lease_id)] = {
+            "port": int(port),
+            "owner": str(owner),
+            "recordedAt": iso(now),
+        }
+        tmp = idx_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=True, indent=2), encoding="utf-8")
+        os.replace(tmp, idx_path)
+
+    def _quarantined_corrupt_ports(self):
+        folder = self.store / "leases"
+        if not folder.is_dir():
+            return set()
+        idx_entries = {}
+        idx_path = self.store / "port-index.json"
+        if idx_path.is_file():
+            try:
+                idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+                if isinstance(idx_doc, dict) and isinstance(idx_doc.get("entries"), dict):
+                    idx_entries = idx_doc["entries"]
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                pass
+        quarantined = set()
+        for path in sorted(folder.glob("apl-*.json")):
+            corrupt = False
+            raw_port = None
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(doc, dict):
+                    corrupt = True
+                else:
+                    raw_port = doc.get("port")
+                    if not doc.get("state") or not doc.get("leaseId") or raw_port is None or isinstance(raw_port, bool):
+                        corrupt = True
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                corrupt = True
+            if corrupt:
+                if raw_port is not None and not isinstance(raw_port, bool):
+                    try:
+                        p_int = int(raw_port)
+                        if 1 <= p_int <= 65535:
+                            quarantined.add(p_int)
+                    except (TypeError, ValueError):
+                        pass
+                idx_row = idx_entries.get(path.stem)
+                if isinstance(idx_row, dict) and idx_row.get("port") is not None:
+                    try:
+                        quarantined.add(int(idx_row["port"]))
+                    except (TypeError, ValueError):
+                        pass
+                continue
+            state_val = doc.get("state")
+            pid_val = doc.get("pid")
+            try:
+                p_doc = int(raw_port)
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= p_doc <= 65535:
+                continue
+            # Contradictory terminal record still carrying a PID or expired active record awaiting reap
+            if state_val in {"stopped", "released", "expired", "failed"} and pid_val is not None:
+                quarantined.add(p_doc)
+            elif state_val in {"starting", "running", "unhealthy"} and pid_val is not None and not self.holds_port(doc):
+                quarantined.add(p_doc)
+        return quarantined
+
+    def _sandbox_held_ports(self, now):
+        sandbox_file = self.store.parent / "multiagent-sandbox" / "allocations.json"
+        if not sandbox_file.is_file():
+            return set()
+        try:
+            doc = json.loads(sandbox_file.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise LeaseError("sandbox-store-unreadable", 3) from exc
+        if not isinstance(doc, dict):
+            raise LeaseError("sandbox-store-unreadable", 3)
+        held = set()
+        for alloc in doc.get("allocations") or []:
+            if not isinstance(alloc, dict):
+                continue
+            exp = parse_iso(alloc.get("expiresAt"))
+            if exp is not None and exp <= now:
+                continue
+            for p in alloc.get("ports") or []:
+                try:
+                    held.add(int(p))
+                except (TypeError, ValueError):
+                    continue
+        return held
+
+    def _check_expected_generation(self, lease, expected_generation):
+        if expected_generation is None:
+            return None
+        current = lease.get("generation")
+        if current is None or str(current) != str(expected_generation):
+            return result(False, "stale-generation", 3, lease=self._public_lease(lease))
+        return None
+
     def _public_lease(self, lease):
         now = utc_now()
         state = lease.get("state")
         if state in ACTIVE_STATES and not self.holds_port(lease, now):
             state = "expired"
-        return {
+        out = {
             "leaseId": lease.get("leaseId"),
             "owner": lease.get("owner"),
             "session": lease.get("session"),
@@ -372,9 +894,14 @@ class AgentPortLease:
             "logPath": lease.get("logPath"),
             "tracePath": "var/agent-port-lease/traces.jsonl",
         }
+        for opt in ("generation", "bootTicks", "logicalService", "taskId", "buildHash", "bindMode"):
+            if lease.get(opt) is not None:
+                out[opt] = lease.get(opt)
+        return out
 
     def acquire(self, owner, session, service="agent-server", port_range=DEFAULT_RANGE,
-                port=None, ttl_seconds=1800, extra_protected=()):
+                port=None, ttl_seconds=1800, extra_protected=(),
+                logical_service=None, task_id=None, build_hash=None):
         owner = require_id(owner, "owner")
         session = require_id(session, "session")
         service = require_id(service, "service")
@@ -396,6 +923,8 @@ class AgentPortLease:
                                   lease=self._public_lease(lease))
                 if self.holds_port(lease, now):
                     taken.add(int(lease["port"]))
+            taken.update(self._quarantined_corrupt_ports())
+            taken.update(self._sandbox_held_ports(now))
             skipped = []
             chosen = None
             candidates = [int(port)] if port is not None else list(range(int(lo), int(hi) + 1))
@@ -407,10 +936,17 @@ class AgentPortLease:
                     skipped.append({"port": candidate, "cause": "lease-held", "occupantPid": None})
                     continue
                 if not self.port_bindable(candidate):
+                    owner_overridden = "listen_owner" in self.__dict__ and "listen_owners" not in self.__dict__
+                    owners_found = (
+                        [x for x in [self.listen_owner(candidate)] if x is not None]
+                        if owner_overridden
+                        else self.listen_owners(candidate)
+                    )
                     skipped.append({
                         "port": candidate,
                         "cause": "occupied-foreign",
-                        "occupantPid": self.listen_owner(candidate),
+                        "occupantPid": owners_found[0] if owners_found else None,
+                        "occupantPids": owners_found,
                     })
                     continue
                 chosen = candidate
@@ -423,12 +959,19 @@ class AgentPortLease:
                     None, owner, session, service, port, None, "acquire", "refused", cause,
                 ))
                 return result(False, cause, 3, skipped=skipped[:20], owner=owner, session=session)
+            logic_key = logical_service or service
             lease = {
                 "schemaVersion": SCHEMA,
                 "leaseId": new_id("apl-"),
                 "owner": owner,
                 "session": session,
                 "service": service,
+                "logicalService": logic_key,
+                "generation": self._next_generation(logic_key),
+                "bootTicks": self._current_boot_ticks(),
+                "bindMode": "fixed" if port is not None else "reserved",
+                "taskId": task_id,
+                "buildHash": build_hash,
                 "port": chosen,
                 "pid": None,
                 "processCreateTime": None,
@@ -442,6 +985,7 @@ class AgentPortLease:
                 "argvRedacted": [],
                 "attempt": 1,
             }
+            self._record_port_index(lease["leaseId"], chosen, owner, now)
             self.save_lease(lease)
             trace = self.append_trace(self._trace(
                 lease, owner, session, service, chosen, None, "acquire", "ok", None,
@@ -483,15 +1027,19 @@ class AgentPortLease:
             raise LeaseError("owner-mismatch", 3)
         return lease
 
-    def release(self, owner, session, lease_id, *, expired_only=False):
+    def release(self, owner, session, lease_id, *, expired_only=False, expected_generation=None):
         try:
-            return self._release_owned(owner, session, lease_id, expired_only=expired_only)
+            return self._release_owned(owner, session, lease_id, expired_only=expired_only,
+                                       expected_generation=expected_generation)
         except LeaseError as exc:
             return result(False, exc.cause, exc.exit_code)
 
-    def _release_owned(self, owner, session, lease_id, *, expired_only=False):
+    def _release_owned(self, owner, session, lease_id, *, expired_only=False, expected_generation=None):
         with self.allocation_lock():
             lease = self._require_owned(lease_id, owner, session)
+            stale = self._check_expected_generation(lease, expected_generation)
+            if stale is not None:
+                return stale
             if lease.get("state") == "cleanup_pending":
                 return result(False, "cleanup-pending", 3, lease=self._public_lease(lease))
             if lease.get("state") in {"running", "starting", "unhealthy"} and lease.get("pid"):
@@ -515,11 +1063,14 @@ class AgentPortLease:
             ))
             return result(True, lease=self._public_lease(lease), traceId=trace["traceId"])
 
-    def heartbeat(self, owner, session, lease_id, ttl_seconds=1800):
+    def heartbeat(self, owner, session, lease_id, ttl_seconds=1800, expected_generation=None):
         if ttl_seconds < 30 or ttl_seconds > 86400:
             raise LeaseError("ttl-out-of-range")
         with self.allocation_lock():
             lease = self._require_owned(lease_id, owner, session)
+            stale = self._check_expected_generation(lease, expected_generation)
+            if stale is not None:
+                return stale
             if lease.get("state") not in ACTIVE_STATES:
                 return result(False, "lease-not-active", 3, lease=self._public_lease(lease))
             lease["expiresAt"] = iso(utc_now() + timedelta(seconds=int(ttl_seconds)))
@@ -533,6 +1084,7 @@ class AgentPortLease:
         pid = lease.get("pid")
         if not pid:
             lease["state"] = "stopped" if lease.get("state") != "released" else lease["state"]
+            lease["killAllowed"] = False
             lease["endedAt"] = iso(utc_now())
             self.save_lease(lease)
             trace = self.append_trace(self._trace(
@@ -541,10 +1093,11 @@ class AgentPortLease:
             ))
             return result(True, cause="process-missing", lease=self._public_lease(lease),
                           traceId=trace["traceId"])
-        live = self.process_identity(pid)
-        if live is None:
+        probe = self._probe_process(pid)
+        if probe.get("status") == "exited":
             lease["state"] = "stopped"
             lease["pid"] = None
+            lease["killAllowed"] = False
             lease["endedAt"] = iso(utc_now())
             lease["cause"] = "process-missing"
             self.save_lease(lease)
@@ -554,23 +1107,97 @@ class AgentPortLease:
             ))
             return result(True, cause="process-missing", lease=self._public_lease(lease),
                           traceId=trace["traceId"])
+        if probe.get("status") != "alive":
+            trace = self.append_trace(self._trace(
+                lease, owner, session, lease.get("service"), lease.get("port"), pid,
+                "stop", "refused", "process-identity-unknown", exception_type="process-identity-unknown",
+            ))
+            return result(False, "process-identity-unknown", 3,
+                          lease=self._public_lease(lease), traceId=trace["traceId"])
         expected = lease.get("processCreateTime")
-        if not lease.get("killAllowed") or expected is None or live.get("createTime") != expected:
+        if not lease.get("killAllowed") or expected is None or probe.get("createTime") != expected:
             cause = "identity-unproven" if not lease.get("killAllowed") or expected is None else "pid-reused"
             trace = self.append_trace(self._trace(
                 lease, owner, session, lease.get("service"), lease.get("port"), pid,
                 "stop", "refused", cause, exception_type=cause,
             ))
             return result(False, cause, 3, lease=self._public_lease(lease), traceId=trace["traceId"])
-        again = self.process_identity(pid)
-        if again is None or again.get("createTime") != expected:
+        expected_exe = lease.get("processExe")
+        if expected_exe:
+            live_exe = probe.get("exe")
+            if not live_exe:
+                trace = self.append_trace(self._trace(
+                    lease, owner, session, lease.get("service"), lease.get("port"), pid,
+                    "stop", "refused", "identity-unproven", exception_type="identity-unproven",
+                ))
+                return result(False, "identity-unproven", 3,
+                              lease=self._public_lease(lease), traceId=trace["traceId"])
+            if _norm_exe_path(expected_exe) != _norm_exe_path(live_exe):
+                trace = self.append_trace(self._trace(
+                    lease, owner, session, lease.get("service"), lease.get("port"), pid,
+                    "stop", "refused", "pid-reused", exception_type="pid-reused",
+                ))
+                return result(False, "pid-reused", 3,
+                              lease=self._public_lease(lease), traceId=trace["traceId"])
+        port = lease.get("port")
+        if port is not None:
+            complete, owners_found = self._inspect_listeners(int(port))
+            if not complete:
+                trace = self.append_trace(self._trace(
+                    lease, owner, session, lease.get("service"), port, pid,
+                    "stop", "refused", "listener-ownership-unproven",
+                    exception_type="listener-ownership-unproven",
+                ))
+                return result(False, "listener-ownership-unproven", 3,
+                              lease=self._public_lease(lease), traceId=trace["traceId"])
+            if owners_found:
+                owned_tree = self._owned_pid_tree(pid, expected)
+                foreign_listeners = [lp for lp in owners_found if lp not in owned_tree]
+                if foreign_listeners:
+                    trace = self.append_trace(self._trace(
+                        lease, owner, session, lease.get("service"), port, pid,
+                        "stop", "refused", "ambiguous-listener",
+                        exception_type="ambiguous-listener",
+                    ))
+                    return result(
+                        False, "ambiguous-listener", 3,
+                        lease=self._public_lease(lease), traceId=trace["traceId"],
+                        occupantPids=owners_found,
+                    )
+        again = self._probe_process(pid)
+        if again.get("status") == "exited":
+            lease["state"] = "stopped"
+            lease["pid"] = None
+            lease["killAllowed"] = False
+            lease["endedAt"] = iso(utc_now())
+            lease["cause"] = None
+            self.save_lease(lease)
             trace = self.append_trace(self._trace(
                 lease, owner, session, lease.get("service"), lease.get("port"), pid,
-                "stop", "refused", "pid-reused", exception_type="pid-reused",
+                "stop", "stopped", None,
             ))
-            return result(False, "pid-reused", 3, lease=self._public_lease(lease),
+            return result(True, lease=self._public_lease(lease), traceId=trace["traceId"], stoppedPid=pid)
+        if (again.get("status") != "alive"
+                or again.get("createTime") != expected
+                or (expected_exe and _norm_exe_path(again.get("exe")) != _norm_exe_path(expected_exe))):
+            cause = "process-identity-unknown" if again.get("status") != "alive" else "pid-reused"
+            trace = self.append_trace(self._trace(
+                lease, owner, session, lease.get("service"), lease.get("port"), pid,
+                "stop", "refused", cause, exception_type=cause,
+            ))
+            return result(False, cause, 3, lease=self._public_lease(lease),
                           traceId=trace["traceId"])
-        self.kill_process(pid)
+        if os.name == "nt" and "kill_process" not in self.__dict__:
+            term_outcome = self._terminate_verified_tree_win32(pid, expected, expected_exe)
+            if term_outcome in ("pid-reused", "identity-unproven", "access-denied"):
+                mapped = "process-identity-unknown" if term_outcome == "access-denied" else term_outcome
+                trace = self.append_trace(self._trace(
+                    lease, owner, session, lease.get("service"), lease.get("port"), pid,
+                    "stop", "refused", mapped, exception_type=mapped,
+                ))
+                return result(False, mapped, 3, lease=self._public_lease(lease), traceId=trace["traceId"])
+        else:
+            self.kill_process(pid)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and self.process_identity(pid) is not None:
             current = self.process_identity(pid)
@@ -597,19 +1224,22 @@ class AgentPortLease:
         ))
         return result(True, lease=self._public_lease(lease), traceId=trace["traceId"], stoppedPid=pid)
 
-    def stop(self, owner, session, lease_id):
+    def stop(self, owner, session, lease_id, expected_generation=None):
         try:
             with self.allocation_lock():
                 lease = self._require_owned(lease_id, owner, session)
+                stale = self._check_expected_generation(lease, expected_generation)
+                if stale is not None:
+                    return stale
                 return self._stop_locked(lease, owner, session)
         except LeaseError as exc:
             return result(False, exc.cause, exc.exit_code)
 
-    def close(self, owner, session, lease_id):
-        stopped = self.stop(owner, session, lease_id)
+    def close(self, owner, session, lease_id, expected_generation=None):
+        stopped = self.stop(owner, session, lease_id, expected_generation=expected_generation)
         if not stopped["ok"] and stopped.get("cause") not in {"process-missing"}:
             return stopped
-        released = self.release(owner, session, lease_id)
+        released = self.release(owner, session, lease_id, expected_generation=expected_generation)
         released["stopped"] = stopped
         return released
 
@@ -679,14 +1309,18 @@ class AgentPortLease:
         return "start-failed", "Exit_" + str(code)
 
     def start(self, owner, session, lease_id, argv, health_url="http://127.0.0.1:{port}/",
-              health_timeout=5, cwd=None):
+              health_timeout=5, cwd=None, expected_generation=None):
         if not argv or not all(isinstance(item, str) and item for item in argv):
             raise LeaseError("command-required")
         started_at = iso(utc_now())
         with self.allocation_lock():
             lease = self._require_owned(lease_id, owner, session)
+            stale = self._check_expected_generation(lease, expected_generation)
+            if stale is not None:
+                return stale
             if lease.get("state") != "reserved":
                 return result(False, "lease-not-reserved", 3, lease=self._public_lease(lease))
+            snap_gen = lease.get("generation")
             port = int(lease["port"])
             url = self._health_url(health_url, port)
             lease["state"] = "starting"
@@ -737,6 +1371,11 @@ class AgentPortLease:
         except OSError as exc:
             with self.allocation_lock():
                 lease = self.load_lease(lease_id)
+                if not self._owned(lease, owner, session):
+                    raise LeaseError("owner-mismatch", 3) from exc
+                stale_exc = self._check_expected_generation(lease, expected_generation)
+                if stale_exc is not None or lease.get("generation") != snap_gen:
+                    return result(False, "stale-generation", 3, lease=self._public_lease(lease))
                 lease["state"] = "failed"
                 lease["cause"] = "start-failed"
                 lease["endedAt"] = iso(utc_now())
@@ -751,13 +1390,37 @@ class AgentPortLease:
         identity = self.process_identity(proc.pid)
         with self.allocation_lock():
             lease = self.load_lease(lease_id)
-            lease["pid"] = int(proc.pid)
-            lease["processCreateTime"] = None if identity is None else identity.get("createTime")
-            lease["killAllowed"] = identity is not None and identity.get("createTime") is not None
-            lease["argvRedacted"] = [redact(item)[:180] for item in expanded]
-            lease["logPath"] = "var/agent-port-lease/logs/" + lease["leaseId"] + ".log"
-            self.save_lease(lease)
+            if self._owned(lease, owner, session) and lease.get("generation") == snap_gen:
+                lease["pid"] = int(proc.pid)
+                lease["processCreateTime"] = None if identity is None else identity.get("createTime")
+                lease["processExe"] = None if identity is None else identity.get("exe")
+                lease["killAllowed"] = identity is not None and identity.get("createTime") is not None
+                lease["argvRedacted"] = [redact(item)[:180] for item in expanded]
+                lease["logPath"] = "var/agent-port-lease/logs/" + lease["leaseId"] + ".log"
+                self.save_lease(lease)
         probe = self._wait_healthy(proc, url, float(health_timeout), lease_id)
+        if probe.get("ok") and os.name == "nt":
+            complete, observed_owners = self._inspect_listeners(port)
+            if not complete:
+                probe = {
+                    "ok": False,
+                    "cause": "listener-ownership-unproven",
+                    "exceptionType": "ListenerProbeIncomplete",
+                    "httpStatus": probe.get("httpStatus"),
+                }
+            elif observed_owners:
+                owned_pids = {int(proc.pid)}
+                if not all(p in owned_pids for p in observed_owners):
+                    owned_pids = self._owned_pid_tree(
+                        proc.pid, None if identity is None else identity.get("createTime")
+                    )
+                if not all(p in owned_pids for p in observed_owners):
+                    probe = {
+                        "ok": False,
+                        "cause": "foreign-port-hijack",
+                        "exceptionType": "ForeignListenerError",
+                        "httpStatus": probe.get("httpStatus"),
+                    }
         if proc.poll() is None:
             # Lease stop uses pid plus create time. Drop this handle so the
             # starter can exit without reaping a server that is still in use.
@@ -765,6 +1428,15 @@ class AgentPortLease:
         log_end = self._log_size(lease_id)
         with self.allocation_lock():
             lease = self.load_lease(lease_id)
+            if not self._owned(lease, owner, session):
+                raise LeaseError("owner-mismatch", 3)
+            stale_after = self._check_expected_generation(lease, expected_generation)
+            if stale_after is not None or lease.get("generation") != snap_gen:
+                if identity is not None and identity.get("createTime") is not None:
+                    live_now = self.process_identity(proc.pid)
+                    if live_now is not None and live_now.get("createTime") == identity.get("createTime"):
+                        self.kill_process(proc.pid)
+                return result(False, "stale-generation", 3, lease=self._public_lease(lease))
             end_status = "ok" if probe["ok"] else "failed"
             lease["state"] = "running" if probe["ok"] else "failed"
             lease["cause"] = probe.get("cause")
@@ -815,35 +1487,63 @@ class AgentPortLease:
                 return last
             time.sleep(0.1)
 
-    def health(self, owner, session, lease_id, health_url="http://127.0.0.1:{port}/", timeout=3):
-        lease = self._require_owned(lease_id, owner, session)
-        url = self._health_url(health_url, int(lease["port"]))
+    def health(self, owner, session, lease_id, health_url="http://127.0.0.1:{port}/", timeout=3,
+               expected_generation=None):
+        with self.allocation_lock():
+            lease = self._require_owned(lease_id, owner, session)
+            stale = self._check_expected_generation(lease, expected_generation)
+            if stale is not None:
+                return stale
+            snap_gen = lease.get("generation")
+            snap_pid = lease.get("pid")
+            snap_ct = lease.get("processCreateTime")
+            url = self._health_url(health_url, int(lease["port"]))
         probe = self.http_probe(url, float(timeout))
-        end_status = "ok" if probe["ok"] else ("timeout" if probe["cause"] == "timeout" else "failed")
-        trace = self.append_trace(self._trace(
-            lease, owner, session, lease.get("service"), lease.get("port"), lease.get("pid"),
-            "health", end_status, probe.get("cause"), http_status=probe.get("httpStatus"),
-            exception_type=probe.get("exceptionType"),
-        ))
-        if not probe["ok"] and lease.get("state") == "running":
-            with self.allocation_lock():
-                current = self.load_lease(lease_id)
-                if self._owned(current, owner, session) and current.get("state") == "running":
-                    current["state"] = "unhealthy"
-                    current["cause"] = probe.get("cause")
-                    self.save_lease(current)
-                    lease = current
-        return result(
-            probe["ok"], None if probe["ok"] else probe.get("cause"), 0 if probe["ok"] else 4,
-            lease=self._public_lease(lease), traceId=trace["traceId"],
-            httpStatus=probe.get("httpStatus"), exceptionType=probe.get("exceptionType"),
-        )
+        with self.allocation_lock():
+            current = self.load_lease(lease_id)
+            if not self._owned(current, owner, session):
+                raise LeaseError("owner-mismatch", 3)
+            stale_after = self._check_expected_generation(current, expected_generation)
+            if stale_after is not None:
+                return stale_after
+            if (current.get("generation") != snap_gen
+                    or current.get("pid") != snap_pid
+                    or current.get("processCreateTime") != snap_ct):
+                return result(False, "stale-generation", 3, lease=self._public_lease(current))
+            lease = current
+            end_status = "ok" if probe["ok"] else ("timeout" if probe["cause"] == "timeout" else "failed")
+            trace = self.append_trace(self._trace(
+                lease, owner, session, lease.get("service"), lease.get("port"), lease.get("pid"),
+                "health", end_status, probe.get("cause"), http_status=probe.get("httpStatus"),
+                exception_type=probe.get("exceptionType"),
+            ))
+            if not probe["ok"] and lease.get("state") == "running":
+                lease["state"] = "unhealthy"
+                lease["cause"] = probe.get("cause")
+                self.save_lease(lease)
+            return result(
+                probe["ok"], None if probe["ok"] else probe.get("cause"), 0 if probe["ok"] else 4,
+                lease=self._public_lease(lease), traceId=trace["traceId"],
+                httpStatus=probe.get("httpStatus"), exceptionType=probe.get("exceptionType"),
+            )
 
     def verify(self, owner, session, lease_id, argv=None, health_url="http://127.0.0.1:{port}/",
-               timeout=5):
-        lease = self._require_owned(lease_id, owner, session)
+               timeout=5, expected_generation=None):
+        with self.allocation_lock():
+            lease = self._require_owned(lease_id, owner, session)
+            stale = self._check_expected_generation(lease, expected_generation)
+            if stale is not None:
+                return stale
+            snap_gen = lease.get("generation")
+            snap_pid = lease.get("pid")
+            snap_ct = lease.get("processCreateTime")
         if not argv:
-            probed = self.health(owner, session, lease_id, health_url=health_url, timeout=timeout)
+            health_kwargs = {"health_url": health_url, "timeout": timeout}
+            if expected_generation is not None:
+                health_kwargs["expected_generation"] = expected_generation
+            probed = self.health(owner, session, lease_id, **health_kwargs)
+            if probed.get("cause") == "stale-generation":
+                return probed
             trace = self.append_trace(self._trace(
                 lease, owner, session, lease.get("service"), lease.get("port"), lease.get("pid"),
                 "verify", "ok" if probed["ok"] else "failed", probed.get("cause"),
@@ -879,6 +1579,18 @@ class AgentPortLease:
             return result(False, "verify-failed", 4, lease=self._public_lease(lease),
                           traceId=trace["traceId"], exceptionType=type(exc).__name__,
                           verifyMode="command")
+        with self.allocation_lock():
+            current = self.load_lease(lease_id)
+            if not self._owned(current, owner, session):
+                raise LeaseError("owner-mismatch", 3)
+            stale_after = self._check_expected_generation(current, expected_generation)
+            if stale_after is not None:
+                return stale_after
+            if (current.get("generation") != snap_gen
+                    or current.get("pid") != snap_pid
+                    or current.get("processCreateTime") != snap_ct):
+                return result(False, "stale-generation", 3, lease=self._public_lease(current))
+            lease = current
         ok = completed.returncode == 0
         cause = None if ok else "verify-failed"
         trace = self.append_trace(self._trace(
@@ -991,7 +1703,7 @@ class AgentPortLease:
             rows.append(self._public_lease(lease))
         return result(True, leases=rows, count=len(rows), store="var/agent-port-lease")
 
-    def reap(self, owner, session):
+    def reap(self, owner, session, expected_generation=None):
         owner = require_id(owner, "owner")
         session = require_id(session, "session")
         closed = []
@@ -1001,13 +1713,396 @@ class AgentPortLease:
                 continue
             if lease.get("state") not in ACTIVE_STATES or self.holds_port(lease):
                 continue
-            outcome = self.close(owner, session, lease["leaseId"])
+            outcome = self.close(owner, session, lease["leaseId"], expected_generation=expected_generation)
             (closed if outcome["ok"] else skipped).append({
                 "leaseId": lease["leaseId"],
                 "port": lease.get("port"),
                 "cause": outcome.get("cause"),
             })
         return result(True, closed=closed, skipped=skipped)
+
+    def issue_launch_receipt(self, owner, session, proc, port, service="agent-server",
+                             logical_service=None, task_id=None, build_hash=None, listener_pid=None):
+        owner = require_id(owner, "owner")
+        session = require_id(session, "session")
+        service = require_id(service, "service")
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise LeaseError("port-range")
+        if port in PROTECTED_PORTS:
+            return result(False, "protected-port", 3, owner=owner, session=session, port=port)
+        if not isinstance(proc, subprocess.Popen) or proc.poll() is not None:
+            return result(False, "process-missing", 3, owner=owner, session=session, port=port)
+        launcher_probe = self._probe_process(proc.pid)
+        if launcher_probe.get("status") != "alive" or launcher_probe.get("createTime") is None:
+            return result(False, "process-missing", 3, owner=owner, session=session, port=port)
+        owned_tree = self._owned_pid_tree(proc.pid, launcher_probe["createTime"])
+        complete, listeners = self._inspect_listeners(port)
+        if not complete:
+            return result(False, "listener-ownership-unproven", 3, owner=owner, session=session, port=port)
+        foreign_listeners = [lp for lp in listeners if lp not in owned_tree]
+        if foreign_listeners:
+            return result(False, "ambiguous-listener", 3, owner=owner, session=session,
+                          port=port, occupantPids=listeners)
+        if listener_pid is not None:
+            target_pid = int(listener_pid)
+            if target_pid not in owned_tree or target_pid not in listeners:
+                return result(False, "listener-pid-mismatch", 3, owner=owner, session=session,
+                              port=port, occupantPids=listeners)
+        else:
+            owned_listeners = [lp for lp in listeners if lp in owned_tree]
+            if len(owned_listeners) == 1:
+                target_pid = owned_listeners[0]
+            elif int(proc.pid) in owned_listeners:
+                target_pid = int(proc.pid)
+            elif len(owned_listeners) > 1:
+                return result(False, "ambiguous-listener", 3, owner=owner, session=session,
+                              port=port, occupantPids=listeners)
+            else:
+                return result(False, "listener-pid-mismatch", 3, owner=owner, session=session,
+                              port=port, occupantPids=listeners)
+        target_probe = self._probe_process(target_pid)
+        if target_probe.get("status") != "alive" or target_probe.get("createTime") is None:
+            return result(False, "process-missing", 3, owner=owner, session=session, port=port)
+        receipt_id = new_id("rcpt-")
+        rcpt_dir = self.store / "receipts"
+        rcpt_dir.mkdir(parents=True, exist_ok=True)
+        rcpt_path = rcpt_dir / (receipt_id + ".json")
+        receipt_doc = {
+            "schemaVersion": LAUNCH_RECEIPT_SCHEMA,
+            "receiptId": receipt_id,
+            "rootKey": _norm_root_key(self.root),
+            "owner": owner,
+            "session": session,
+            "service": service,
+            "logicalService": logical_service or service,
+            "taskId": task_id,
+            "buildHash": build_hash,
+            "port": port,
+            "pid": int(target_pid),
+            "launcherPid": int(proc.pid),
+            "pidStart": int(target_probe["createTime"]),
+            "launcherPidStart": int(launcher_probe["createTime"]),
+            "exe": target_probe.get("exe"),
+            "issuedAt": iso(utc_now()),
+        }
+        tmp = rcpt_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(receipt_doc, ensure_ascii=True, indent=2), encoding="utf-8")
+        os.replace(tmp, rcpt_path)
+        return result(
+            True, receiptId=receipt_id, receiptPath=str(rcpt_path),
+            receipt=receipt_doc, pid=int(target_pid), port=port,
+        )
+
+    def _load_trusted_launch_receipt(self, raw_receipt):
+        if isinstance(raw_receipt, dict) or not isinstance(raw_receipt, (str, os.PathLike)):
+            return None, "receipt-untrusted"
+        raw_text = str(raw_receipt).strip()
+        if not raw_text:
+            return None, "receipt-untrusted"
+        candidate = Path(raw_text)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        try:
+            root_st = os.lstat(self.root)
+        except OSError:
+            return None, "receipt-untrusted"
+        if _is_link_or_reparse(root_st) or not stat.S_ISDIR(root_st.st_mode):
+            return None, "receipt-untrusted"
+        receipts_dir = self.store / "receipts"
+        g2_dir = self.root / "run" / "g2-runtime"
+        jailed_path = None
+        kind = None
+        cand_norm = os.path.normcase(os.path.abspath(str(candidate)))
+        rcpt_base_norm = os.path.normcase(os.path.abspath(str(receipts_dir))).rstrip("\\/")
+        g2_base_norm = os.path.normcase(os.path.abspath(str(g2_dir))).rstrip("\\/")
+        if cand_norm.startswith(rcpt_base_norm + os.sep):
+            if not Path(cand_norm).name.startswith("rcpt-") or not Path(cand_norm).name.endswith(".json"):
+                return None, "receipt-untrusted"
+            # Walk EVERY ancestor component starting from self.root (including var/agent-port-lease/receipts)
+            jailed_path = _verify_jailed_regular_file(self.root, candidate)
+            if jailed_path is None:
+                try:
+                    exists_plain = os.path.lexists(candidate)
+                except OSError:
+                    exists_plain = False
+                return None, ("receipt-untrusted" if exists_plain else "receipt-invalid")
+            kind = "issued"
+        elif cand_norm.startswith(g2_base_norm + os.sep):
+            # Walk EVERY ancestor component starting from self.root (including run and run/g2-runtime)
+            jailed_path = _verify_jailed_regular_file(self.root, candidate)
+            if jailed_path is None:
+                try:
+                    exists_plain = os.path.lexists(candidate)
+                except OSError:
+                    exists_plain = False
+                return None, ("receipt-untrusted" if exists_plain else "receipt-invalid")
+            rel_g2 = jailed_path.relative_to(Path(os.path.abspath(str(g2_dir)))).as_posix()
+            if rel_g2 not in ("main.json", "dev.json", "candidate.json") and not (
+                rel_g2.startswith("runs/") and rel_g2.endswith("/process.json") and rel_g2.count("/") == 2
+            ):
+                return None, "receipt-untrusted"
+            kind = "g2-runtime"
+        else:
+            return None, "receipt-untrusted"
+        try:
+            st1 = os.lstat(jailed_path)
+            raw_bytes = jailed_path.read_bytes()
+            st2 = os.lstat(jailed_path)
+        except OSError:
+            return None, "receipt-invalid"
+        if (_is_link_or_reparse(st1) or _is_link_or_reparse(st2)
+                or st1.st_size != st2.st_size or st1.st_mtime_ns != st2.st_mtime_ns):
+            return None, "receipt-untrusted"
+        try:
+            doc = json.loads(raw_bytes.decode("utf-8-sig"))
+        except (UnicodeError, json.JSONDecodeError):
+            return None, "receipt-invalid"
+        if not isinstance(doc, dict):
+            return None, "receipt-invalid"
+        doc = dict(doc)
+        doc["_trustedKind"] = kind
+        doc["_trustedPath"] = str(jailed_path)
+        return doc, None
+
+    def register_bound(self, owner, session, port, pid, service="agent-server",
+                       ttl_seconds=1800, extra_protected=(), logical_service=None,
+                       task_id=None, build_hash=None, launch_receipt=None):
+        owner = require_id(owner, "owner")
+        session = require_id(session, "session")
+        service = require_id(service, "service")
+        port = int(port)
+        pid = int(pid)
+        if not 1 <= port <= 65535:
+            raise LeaseError("port-range")
+        if ttl_seconds < 30 or ttl_seconds > 86400:
+            raise LeaseError("ttl-out-of-range")
+        protected = set(PROTECTED_PORTS)
+        protected.update(int(item) for item in extra_protected)
+        if launch_receipt is None:
+            return result(False, "receipt-required", 3, port=port, owner=owner, session=session)
+        if port in protected:
+            self.append_trace(self._trace(
+                None, owner, session, service, port, pid, "register-bound", "refused", "protected-port",
+            ))
+            return result(False, "protected-port", 3, owner=owner, session=session, port=port)
+        receipt_doc, rcpt_err = self._load_trusted_launch_receipt(launch_receipt)
+        if rcpt_err is not None:
+            self.append_trace(self._trace(
+                None, owner, session, service, port, pid, "register-bound", "refused", rcpt_err,
+            ))
+            return result(False, rcpt_err, 3, port=port, owner=owner, session=session)
+        trusted_kind = receipt_doc.get("_trustedKind")
+        receipt_id = receipt_doc.get("receiptId") or Path(receipt_doc["_trustedPath"]).stem
+        if trusted_kind == "issued":
+            if (receipt_doc.get("schemaVersion") != LAUNCH_RECEIPT_SCHEMA
+                    or receipt_doc.get("rootKey") != _norm_root_key(self.root)
+                    or receipt_doc.get("owner") != owner
+                    or receipt_doc.get("session") != session):
+                return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+            if receipt_doc.get("taskId") is not None and task_id is not None and receipt_doc.get("taskId") != task_id:
+                return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+        elif trusted_kind == "g2-runtime":
+            if receipt_doc.get("role") not in ("main", "dev", "candidate") or not _norm_exe_path(receipt_doc.get("exe")):
+                return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+        try:
+            r_pid = int(receipt_doc.get("pid"))
+            r_port = int(receipt_doc.get("port"))
+            r_start = int(receipt_doc.get("pidStart"))
+        except (TypeError, ValueError):
+            return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+        with self.allocation_lock():
+            now = utc_now()
+            taken = set()
+            for existing in self.list_leases():
+                if (task_id and existing.get("state") in ACTIVE_STATES
+                        and self._owned(existing, owner, session)
+                        and existing.get("taskId") == task_id):
+                    if (int(existing.get("port") or -1) == port
+                            and int(existing.get("pid") or -1) == pid
+                            and r_pid == pid and r_port == port):
+                        if self._same_process(pid, existing.get("processCreateTime")):
+                            return result(True, lease=self._public_lease(existing),
+                                          duplicateDelivery=True, owner=owner, session=session, port=port)
+                    return result(False, "duplicate-task-conflict", 3,
+                                  lease=self._public_lease(existing), port=port)
+                if existing.get("state") in ACTIVE_STATES and existing.get("receiptId") == receipt_id:
+                    if (self._owned(existing, owner, session)
+                            and int(existing.get("port") or -1) == port
+                            and int(existing.get("pid") or -1) == pid
+                            and self._same_process(pid, existing.get("processCreateTime"))):
+                        return result(True, lease=self._public_lease(existing),
+                                      duplicateDelivery=True, owner=owner, session=session, port=port)
+                    return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+                if self.holds_port(existing, now):
+                    taken.add(int(existing["port"]))
+            if r_pid != pid or r_port != port:
+                return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+            taken.update(self._quarantined_corrupt_ports())
+            taken.update(self._sandbox_held_ports(now))
+            if port in taken:
+                self.append_trace(self._trace(
+                    None, owner, session, service, port, pid, "register-bound", "refused", "lease-held",
+                ))
+                return result(False, "lease-held", 3, owner=owner, session=session, port=port)
+            probe = self._probe_process(pid)
+            if probe.get("status") == "unknown":
+                self.append_trace(self._trace(
+                    None, owner, session, service, port, pid, "register-bound", "refused", "process-identity-unknown",
+                ))
+                return result(False, "process-identity-unknown", 3, owner=owner, session=session, port=port)
+            if probe.get("status") != "alive" or probe.get("createTime") is None:
+                self.append_trace(self._trace(
+                    None, owner, session, service, port, pid, "register-bound", "refused", "process-missing",
+                ))
+                return result(False, "process-missing", 3, owner=owner, session=session, port=port)
+            if r_start != int(probe["createTime"]):
+                return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+            r_exe = _norm_exe_path(receipt_doc.get("exe"))
+            live_exe = _norm_exe_path(probe.get("exe"))
+            if r_exe and (not live_exe or r_exe != live_exe):
+                return result(False, "receipt-mismatch", 3, owner=owner, session=session, port=port)
+            complete, owners_found = self._inspect_listeners(port)
+            if not complete:
+                self.append_trace(self._trace(
+                    None, owner, session, service, port, pid,
+                    "register-bound", "refused", "listener-ownership-unproven",
+                ))
+                return result(False, "listener-ownership-unproven", 3,
+                              owner=owner, session=session, port=port)
+            owned_tree = self._owned_pid_tree(pid, probe["createTime"])
+            if pid not in owners_found:
+                self.append_trace(self._trace(
+                    None, owner, session, service, port, pid, "register-bound", "refused", "listener-pid-mismatch",
+                ))
+                return result(False, "listener-pid-mismatch", 3,
+                              owner=owner, session=session, port=port, occupantPids=owners_found)
+            foreign_listeners = [lp for lp in owners_found if lp not in owned_tree]
+            if foreign_listeners:
+                self.append_trace(self._trace(
+                    None, owner, session, service, port, pid, "register-bound", "refused", "ambiguous-listener",
+                ))
+                return result(False, "ambiguous-listener", 3,
+                              owner=owner, session=session, port=port, occupantPids=owners_found)
+            logic_key = logical_service or service
+            lease = {
+                "schemaVersion": SCHEMA,
+                "leaseId": new_id("apl-"),
+                "owner": owner,
+                "session": session,
+                "service": service,
+                "logicalService": logic_key,
+                "generation": self._next_generation(logic_key),
+                "bootTicks": self._current_boot_ticks(),
+                "bindMode": "ephemeral",
+                "taskId": task_id,
+                "buildHash": build_hash,
+                "receiptId": receipt_id,
+                "port": port,
+                "pid": pid,
+                "processCreateTime": probe.get("createTime"),
+                "processExe": live_exe,
+                "killAllowed": True,
+                "state": "running",
+                "cause": None,
+                "startedAt": iso(now),
+                "endedAt": None,
+                "expiresAt": iso(now + timedelta(seconds=int(ttl_seconds))),
+                "logPath": None,
+                "argvRedacted": [],
+                "attempt": 1,
+            }
+            self._record_port_index(lease["leaseId"], port, owner, now)
+            self.save_lease(lease)
+            trace = self.append_trace(self._trace(
+                lease, owner, session, service, port, pid, "register-bound", "running", None,
+            ))
+            return result(
+                True, lease=self._public_lease(lease), traceId=trace["traceId"],
+                owner=owner, session=session, port=port,
+            )
+
+    def reap_stale(self, owner=None, session=None, expected_generation=None):
+        with self.allocation_lock():
+            now = utc_now()
+            cur_boot = self._current_boot_ticks()
+            folder = self.store / "leases"
+            reaped = []
+            preserved_cleanup = []
+            quarantined = []
+            skipped = []
+            if not folder.is_dir():
+                return result(True, reaped=reaped, preservedCleanupPending=preserved_cleanup,
+                              quarantined=quarantined, skipped=skipped)
+            for path in sorted(folder.glob("apl-*.json")):
+                try:
+                    lease = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                    quarantined.append({"file": path.name, "cause": "corrupt-lease", "error": type(exc).__name__})
+                    continue
+                if not isinstance(lease, dict):
+                    quarantined.append({"file": path.name, "cause": "corrupt-lease"})
+                    continue
+                if owner and lease.get("owner") != owner:
+                    continue
+                if session and lease.get("session") != session:
+                    continue
+                state = lease.get("state")
+                if state == "cleanup_pending":
+                    preserved_cleanup.append({
+                        "leaseId": lease.get("leaseId"),
+                        "port": lease.get("port"),
+                        "owner": lease.get("owner"),
+                    })
+                    continue
+                if state not in ACTIVE_STATES:
+                    continue
+                pid = lease.get("pid")
+                boot_mismatch = (lease.get("bootTicks") is not None
+                                 and not self._same_boot(lease.get("bootTicks"), cur_boot))
+                pid_dead = pid is not None and not self._same_process(pid, lease.get("processCreateTime"))
+                ttl_expired = not self.holds_port(lease, now)
+                if not (boot_mismatch or pid_dead or ttl_expired):
+                    continue
+                if expected_generation is not None:
+                    cur_gen = lease.get("generation")
+                    if cur_gen is None or str(cur_gen) != str(expected_generation):
+                        skipped.append({"leaseId": lease.get("leaseId"), "cause": "stale-generation"})
+                        continue
+                port = lease.get("port")
+                if port is not None:
+                    owner_overridden = "listen_owner" in self.__dict__ and "listen_owners" not in self.__dict__
+                    live_owners = (
+                        [x for x in [self.listen_owner(int(port))] if x is not None]
+                        if owner_overridden
+                        else self.listen_owners(int(port))
+                    )
+                    if live_owners:
+                        quarantined.append({
+                            "leaseId": lease.get("leaseId"),
+                            "port": port,
+                            "occupantPids": live_owners,
+                            "cause": "occupied-foreign",
+                        })
+                        continue
+                lease["state"] = "released"
+                lease["pid"] = None
+                lease["killAllowed"] = False
+                lease["endedAt"] = iso(now)
+                lease["cause"] = "stale-reaped"
+                self.save_lease(lease)
+                self.append_trace(self._trace(
+                    lease, lease.get("owner"), lease.get("session"), lease.get("service"),
+                    port, pid, "reap-stale", "released", "stale-reaped",
+                ))
+                reaped.append({
+                    "leaseId": lease.get("leaseId"),
+                    "port": port,
+                    "previousPid": pid,
+                    "reason": "boot-mismatch" if boot_mismatch else ("pid-dead" if pid_dead else "expired"),
+                })
+            return result(True, reaped=reaped, preservedCleanupPending=preserved_cleanup,
+                          quarantined=quarantined, skipped=skipped)
 
     def _record_cleanup_pending(self, owner, session, snapshot, exception_type=None,
                                 cause="verify-interrupted", phase="verify"):
@@ -1185,23 +2280,30 @@ class AgentPortLease:
         return self._public_lease(self._require_owned(lease_id, owner, session))
 
 
-def list_port_owners(store_dir: str | Path | None = None) -> list[dict]:
+def list_port_owners(store_dir: str | Path | None = None, *, include_v2: bool = False) -> list[dict]:
     """Read the ownership fields of leases that currently hold their ports."""
     tool = AgentPortLease(Path(__file__).resolve().parent.parent)
     if store_dir is not None:
         tool.store = Path(store_dir)
     now = utc_now()
     fields = ("port", "owner", "session", "service", "pid", "state", "leaseId")
-    return [
-        {**{key: lease.get(key) for key in fields}, "expiresAtUtc": lease.get("expiresAt")}
-        for lease in tool.list_leases()
-        if isinstance(lease, dict) and tool.holds_port(lease, now)
-    ]
+    v2_fields = ("generation", "logicalService", "bindMode", "buildHash", "bootTicks")
+    rows = []
+    for lease in tool.list_leases():
+        if not (isinstance(lease, dict) and tool.holds_port(lease, now)):
+            continue
+        row = {**{key: lease.get(key) for key in fields}, "expiresAtUtc": lease.get("expiresAt")}
+        if include_v2:
+            for key in v2_fields:
+                if lease.get(key) is not None:
+                    row[key] = lease.get(key)
+        rows.append(row)
+    return rows
 
 
-def lookup_port_owner(port: int, store_dir: str | Path | None = None) -> dict | None:
+def lookup_port_owner(port: int, store_dir: str | Path | None = None, *, include_v2: bool = False) -> dict | None:
     """Return the active lease's owner record, or None if the port is unleased."""
-    return next((row for row in list_port_owners(store_dir) if row["port"] == port), None)
+    return next((row for row in list_port_owners(store_dir, include_v2=include_v2) if row["port"] == port), None)
 
 
 def ctypes_filetime():
@@ -1223,6 +2325,8 @@ def parse_range(text):
 def build_parser():
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--root", default=".")
+    sub_shared = argparse.ArgumentParser(add_help=False)
+    sub_shared.add_argument("--root", default=argparse.SUPPRESS)
     parser = argparse.ArgumentParser(
         description="Lease a free loopback port for one agent session.", parents=[shared])
     sub = parser.add_subparsers(dest="action", required=True)
@@ -1231,45 +2335,52 @@ def build_parser():
         command.add_argument("--owner", required=True)
         command.add_argument("--session", required=True)
 
-    acquire = sub.add_parser("acquire", parents=[shared])
+    acquire = sub.add_parser("acquire", parents=[sub_shared])
     common(acquire)
     acquire.add_argument("--service", default="agent-server")
     acquire.add_argument("--range", default="")
     acquire.add_argument("--port", type=int)
     acquire.add_argument("--ttl-seconds", type=int, default=1800)
+    acquire.add_argument("--logical-service", default=None)
+    acquire.add_argument("--task-id", default=None)
+    acquire.add_argument("--build-hash", default=None)
 
     for name in ("release", "stop", "close", "heartbeat"):
-        command = sub.add_parser(name, parents=[shared])
+        command = sub.add_parser(name, parents=[sub_shared])
         common(command)
         command.add_argument("--lease", required=True)
+        command.add_argument("--expected-generation", default=None)
         if name == "heartbeat":
             command.add_argument("--ttl-seconds", type=int, default=1800)
         elif name == "release":
             command.add_argument("--expired-only", action="store_true",
                                  help="recheck lease expiry and port availability under the allocation lock")
 
-    start = sub.add_parser("start", parents=[shared])
+    start = sub.add_parser("start", parents=[sub_shared])
     common(start)
     start.add_argument("--lease", required=True)
     start.add_argument("--health-url", default="http://127.0.0.1:{port}/")
     start.add_argument("--health-timeout", type=float, default=5)
     start.add_argument("--cwd", default="")
+    start.add_argument("--expected-generation", default=None)
     start.add_argument("argv", nargs=argparse.REMAINDER)
 
-    health = sub.add_parser("health", parents=[shared])
+    health = sub.add_parser("health", parents=[sub_shared])
     common(health)
     health.add_argument("--lease", required=True)
     health.add_argument("--health-url", default="http://127.0.0.1:{port}/")
     health.add_argument("--timeout", type=float, default=3)
+    health.add_argument("--expected-generation", default=None)
 
-    verify = sub.add_parser("verify", parents=[shared])
+    verify = sub.add_parser("verify", parents=[sub_shared])
     common(verify)
     verify.add_argument("--lease", required=True)
     verify.add_argument("--health-url", default="http://127.0.0.1:{port}/")
     verify.add_argument("--timeout", type=float, default=5)
+    verify.add_argument("--expected-generation", default=None)
     verify.add_argument("argv", nargs=argparse.REMAINDER)
 
-    run = sub.add_parser("run", parents=[shared])
+    run = sub.add_parser("run", parents=[sub_shared])
     common(run)
     run.add_argument("--service", default="agent-server")
     run.add_argument("--range", default="")
@@ -1282,7 +2393,7 @@ def build_parser():
     run.add_argument("--cwd", default="")
     run.add_argument("argv", nargs=argparse.REMAINDER)
 
-    trace = sub.add_parser("trace", parents=[shared])
+    trace = sub.add_parser("trace", parents=[sub_shared])
     trace.add_argument("trace_action", choices=("add", "query"))
     trace.add_argument("--owner", default="")
     trace.add_argument("--session", default="")
@@ -1294,7 +2405,7 @@ def build_parser():
     trace.add_argument("--cause", default="")
     trace.add_argument("--phase", default="request")
 
-    diagnose = sub.add_parser("diagnose", parents=[shared])
+    diagnose = sub.add_parser("diagnose", parents=[sub_shared])
     diagnose.add_argument("diagnose_action", choices=("tail", "trace", "around"))
     diagnose.add_argument("--owner", default="")
     diagnose.add_argument("--session", default="")
@@ -1304,17 +2415,35 @@ def build_parser():
     diagnose.add_argument("--follow-seconds", type=float, default=0)
     diagnose.add_argument("--window-bytes", type=int, default=4000)
 
-    status = sub.add_parser("status", parents=[shared])
+    status = sub.add_parser("status", parents=[sub_shared])
     status.add_argument("--owner", default="")
     status.add_argument("--session", default="")
 
-    reap = sub.add_parser("reap", parents=[shared])
+    reap = sub.add_parser("reap", parents=[sub_shared])
     common(reap)
+    reap.add_argument("--expected-generation", default=None)
 
-    sub.add_parser("contract", parents=[shared])
-    owner_of = sub.add_parser("owner-of", parents=[shared], help="Read active port lease ownership")
+    reap_stale = sub.add_parser("reap-stale", parents=[sub_shared])
+    reap_stale.add_argument("--owner", default="")
+    reap_stale.add_argument("--session", default="")
+    reap_stale.add_argument("--expected-generation", default=None)
+
+    reg = sub.add_parser("register-bound", parents=[sub_shared])
+    common(reg)
+    reg.add_argument("--port", type=int, required=True)
+    reg.add_argument("--pid", type=int, required=True)
+    reg.add_argument("--service", default="agent-server")
+    reg.add_argument("--ttl-seconds", type=int, default=1800)
+    reg.add_argument("--logical-service", default=None)
+    reg.add_argument("--task-id", default=None)
+    reg.add_argument("--build-hash", default=None)
+    reg.add_argument("--launch-receipt", default=None)
+
+    sub.add_parser("contract", parents=[sub_shared])
+    owner_of = sub.add_parser("owner-of", parents=[sub_shared], help="Read active port lease ownership")
     owner_of.add_argument("--port", type=int, required=True)
     owner_of.add_argument("--store-dir", type=Path)
+    owner_of.add_argument("--v2", action="store_true", help="Include v2 generation/metadata fields")
     owner_of.add_argument("--json", action="store_true", help="Print JSON (the default)")
     return parser
 
@@ -1333,7 +2462,7 @@ def main(argv=None):
     if args.action == "owner-of":
         if not 1 <= args.port <= 65535:
             parser.error("--port must be between 1 and 65535")
-        owner = lookup_port_owner(args.port, args.store_dir or tool.store)
+        owner = lookup_port_owner(args.port, args.store_dir or tool.store, include_v2=bool(args.v2))
         print(json.dumps({"ok": True, "port": args.port, "leased": owner is not None, "owner": owner},
                          ensure_ascii=True))
         return 0
@@ -1345,29 +2474,36 @@ def main(argv=None):
             body = tool.acquire(
                 args.owner, args.session, service=args.service, port_range=parse_range(args.range),
                 port=args.port, ttl_seconds=args.ttl_seconds,
+                logical_service=args.logical_service, task_id=args.task_id, build_hash=args.build_hash,
             )
         elif args.action == "release":
-            body = tool.release(args.owner, args.session, args.lease, expired_only=args.expired_only)
+            body = tool.release(args.owner, args.session, args.lease, expired_only=args.expired_only,
+                                expected_generation=args.expected_generation)
         elif args.action == "heartbeat":
-            body = tool.heartbeat(args.owner, args.session, args.lease, ttl_seconds=args.ttl_seconds)
+            body = tool.heartbeat(args.owner, args.session, args.lease, ttl_seconds=args.ttl_seconds,
+                                  expected_generation=args.expected_generation)
         elif args.action == "stop":
-            body = tool.stop(args.owner, args.session, args.lease)
+            body = tool.stop(args.owner, args.session, args.lease,
+                             expected_generation=args.expected_generation)
         elif args.action == "close":
-            body = tool.close(args.owner, args.session, args.lease)
+            body = tool.close(args.owner, args.session, args.lease,
+                              expected_generation=args.expected_generation)
         elif args.action == "start":
             body = tool.start(
                 args.owner, args.session, args.lease, command_argv(args.argv),
                 health_url=args.health_url, health_timeout=args.health_timeout,
-                cwd=args.cwd or None,
+                cwd=args.cwd or None, expected_generation=args.expected_generation,
             )
         elif args.action == "health":
             body = tool.health(
                 args.owner, args.session, args.lease, health_url=args.health_url, timeout=args.timeout,
+                expected_generation=args.expected_generation,
             )
         elif args.action == "verify":
             body = tool.verify(
                 args.owner, args.session, args.lease, argv=command_argv(args.argv) or None,
                 health_url=args.health_url, timeout=args.timeout,
+                expected_generation=args.expected_generation,
             )
         elif args.action == "run":
             body = tool.run(
@@ -1398,7 +2534,17 @@ def main(argv=None):
         elif args.action == "status":
             body = tool.status(owner=args.owner or None, session=args.session or None)
         elif args.action == "reap":
-            body = tool.reap(args.owner, args.session)
+            body = tool.reap(args.owner, args.session, expected_generation=args.expected_generation)
+        elif args.action == "reap-stale":
+            body = tool.reap_stale(owner=args.owner or None, session=args.session or None,
+                                   expected_generation=args.expected_generation)
+        elif args.action == "register-bound":
+            body = tool.register_bound(
+                args.owner, args.session, args.port, args.pid,
+                service=args.service, ttl_seconds=args.ttl_seconds,
+                logical_service=args.logical_service, task_id=args.task_id,
+                build_hash=args.build_hash, launch_receipt=args.launch_receipt,
+            )
         else:
             raise LeaseError("unknown-action")
     except LeaseError as exc:

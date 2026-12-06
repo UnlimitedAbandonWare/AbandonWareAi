@@ -896,6 +896,7 @@ public class VectorStoreService {
 
     public static final class VectorRecordReceipt {
         private final java.util.concurrent.ConcurrentMap<ReceiptTarget,String> targets = new ConcurrentHashMap<>();
+        private final java.util.concurrent.CompletableFuture<Void> stored = new java.util.concurrent.CompletableFuture<>();
         private volatile boolean closed;
         private volatile String failure = "";
         public boolean durable() {
@@ -908,6 +909,15 @@ public class VectorStoreService {
         }
         public boolean policyExcluded() { return durable() && quarantinedTargetCount() > 0; }
         public java.util.Map<ReceiptTarget,String> targets() { return java.util.Map.copyOf(targets); }
+        public java.util.concurrent.CompletableFuture<Void> whenStored() {
+            signalStored();
+            return stored.copy();
+        }
+
+        private void signalStored() {
+            if (durable() && !policyExcluded()) stored.complete(null);
+        }
+
         public String reasonCode() {
             if (targets.containsValue("UNKNOWN_COMMIT")) return "UNKNOWN_COMMIT";
             if (!failure.isEmpty()) return failure;
@@ -922,6 +932,7 @@ public class VectorStoreService {
         for (ReceiptBinding binding : entry.receipts()) {
             binding.receipt().targets.computeIfPresent(binding.target(),
                     (key, old) -> "UNKNOWN_COMMIT".equals(old) || "stored".equals(old) ? old : state);
+            if ("stored".equals(state)) binding.receipt().signalStored();
         }
     }
 

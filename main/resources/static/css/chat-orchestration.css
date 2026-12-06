@@ -765,3 +765,116 @@ body.chat-app.chat-workspace[data-chat-surface="compact"] .rag-intro { grid-temp
     }
     body.chat-app.chat-workspace .rag-intro__stage { display: none; }
 }
+
+/* 6. Codex-Style Execution Commentary & Structured Activity Cards */
+body.chat-app.chat-workspace .chat-codex-commentary {
+    grid-column: 1 / -1;
+    margin: 4px 0 2px;
+    padding: 7px 11px;
+    border-inline-start: 3px solid var(--accent);
+    border-radius: 0 8px 8px 0;
+    background: var(--surface-soft);
+    color: var(--ink);
+    font-size: 13px;
+    line-height: 1.5;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+}
+body.chat-app.chat-workspace .chat-codex-live-exec {
+    grid-column: 1 / -1;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    margin: 4px 0;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface);
+    font-size: 12.5px;
+}
+body.chat-app.chat-workspace .chat-codex-live-exec > summary {
+    display: flex;
+    align-items: center;
+    min-block-size: 44px;
+    padding: 6px 12px;
+    cursor: pointer;
+    font-weight: 670;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+body.chat-app.chat-workspace .chat-codex-live-exec > summary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+body.chat-app.chat-workspace .chat-codex-actors {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 12px 8px;
+}
+body.chat-app.chat-workspace .chat-codex-actor-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--surface-soft);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-weight: 620;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+}
+body.chat-app.chat-workspace .chat-codex-actor-pill[data-lifecycle="STARTED"] {
+    border-color: var(--accent);
+    background: var(--tint);
+}
+body.chat-app.chat-workspace .chat-codex-actor-pill[data-lifecycle="FAILED"],
+body.chat-app.chat-workspace .chat-codex-actor-pill[data-lifecycle="CANCELLED"] {
+    border-color: var(--attention-ink);
+    background: var(--attention-surface);
+    color: var(--attention-ink);
+}
+body.chat-app.chat-workspace .chat-codex-actor-pill[data-actor-retried="true"] {
+    border-style: dashed;
+}
+body.chat-app.chat-workspace .chat-codex-ops,
+body.chat-app.chat-workspace .chat-codex-mechanism-ledger {
+    margin: 0;
+    padding: 8px 12px 10px;
+    border-block-start: 1px solid var(--line);
+    display: grid;
+    gap: 6px;
+    min-inline-size: 0;
+}
+body.chat-app.chat-workspace .chat-codex-ops dt,
+body.chat-app.chat-workspace .chat-codex-mechanism-ledger dt {
+    font-weight: 700;
+    font-size: 12px;
+    color: var(--ink);
+}
+body.chat-app.chat-workspace .chat-codex-ops dd,
+body.chat-app.chat-workspace .chat-codex-mechanism-ledger dd {
+    margin: 0;
+    display: grid;
+    gap: 3px;
+    color: var(--muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 390px) {
+    body.chat-app.chat-workspace .chat-codex-commentary {
+        padding: 6px 9px;
+        font-size: 12.5px;
+    }
+    body.chat-app.chat-workspace .chat-codex-live-exec > summary {
+        padding: 6px 9px;
+        font-size: 12px;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    body.chat-app.chat-workspace .chat-codex-commentary,
+    body.chat-app.chat-workspace .chat-codex-live-exec,
+    body.chat-app.chat-workspace .chat-codex-actor-pill {
+        animation: none !important;
+        transition: none !important;
+    }
+}

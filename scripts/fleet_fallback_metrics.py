@@ -7,6 +7,7 @@ from collections import Counter
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -618,6 +619,162 @@ def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
     return comparison
 
 
+NATIVE_MODES = ("standalone", "orchestrator", "managed-cli")
+NATIVE_EFFORTS = ("low", "medium", "high", "extra", "ultra", "max")
+NATIVE_EFFORT_FIELDS = (("effort", "observedEffort"), ("executorEffort", "observedExecutorEffort"))
+NATIVE_MEASURES = ("elapsedSec", "queueSec", "terminalSuccessPct", "interferenceCount",
+                   "delegations", "avoidableDelegations", "reworkCount", "retryCount",
+                   "penaltyDelaySec", "chargeMicros", "acceptedPerUsd", "acceptedPerWorkHour")
+
+
+def _native_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _native_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}", value) is not None
+
+
+def _native_observation(row, arm):
+    if row.get("status") not in ("ACCEPTED", "FAILED", "RETURNED"):
+        return False, False
+    attested = (_native_hash(row.get("receiptSha256")) and _native_hash(row.get("basisSha256"))
+                and row.get("observedModel") == arm["model"] and row.get("observedMode") == arm["mode"]
+                and row.get("observedExecutor") == arm.get("executor")
+                and all(row.get(observed) == arm[expected] for expected, observed in NATIVE_EFFORT_FIELDS
+                        if arm.get(expected) is not None))
+    accepted = (attested and row["status"] == "ACCEPTED" and _native_hash(row.get("acceptanceSha256"))
+                and _native_id(row.get("workerId")) and _native_id(row.get("verifierId"))
+                and row["workerId"] != row["verifierId"])
+    return attested, accepted
+
+
+def _native_values(row, accepted):
+    metrics = row.get("metrics", {})
+    if not isinstance(metrics, dict):
+        raise ValueError("invalid-native-metrics")
+    values = {}
+    observed = (*NATIVE_MEASURES[:2], *NATIVE_MEASURES[3:10], "terminalAttempts", "terminalPassed")
+    for key in observed:
+        value = metrics.get(key)
+        if value is None:
+            continue
+        if type(value) not in (float, int) or not 0 <= value <= 10**15 or not math.isfinite(value):
+            raise ValueError("invalid-native-measure")
+        if not key.endswith("Sec") and type(value) is not int:
+            raise ValueError("invalid-native-count")
+        values[key] = value
+    attempts, passed = values.get("terminalAttempts"), values.get("terminalPassed")
+    if attempts is not None and passed is not None:
+        if passed > attempts:
+            raise ValueError("invalid-native-terminal-counts")
+        values["terminalSuccessPct"] = _rate(passed, attempts)
+    if not _native_hash(row.get("chargeSha256")) or row.get("chargeCurrency") != "USD":
+        values.pop("chargeMicros", None)
+    if values.get("chargeMicros", 0) > 0:
+        values["acceptedPerUsd"] = int(accepted) * 10**6 / values["chargeMicros"]
+    # Native timers can support nanoseconds. Smaller values do not support a rate.
+    if values.get("elapsedSec", 0) >= 1e-9:
+        values["acceptedPerWorkHour"] = int(accepted) * 3600 / values["elapsedSec"]
+    return values
+
+
+def _native_arm_differences(packet):
+    left, right = packet["baseline"], packet["candidate"]
+    return {key for key in ("model", "mode", "executor", "effort", "executorEffort")
+            if left.get(key) != right.get(key)}
+
+
+def _native_cases(packet):
+    arms = ("baseline", "candidate")
+    if not isinstance(packet, dict) or packet.get("evidenceKind") not in ("synthetic", "native-receipts"):
+        raise ValueError("invalid-native-evidence-kind")
+    for name in arms:
+        arm = packet.get(name)
+        if not isinstance(arm, dict) or not _native_id(arm.get("model")) or arm.get("mode") not in NATIVE_MODES:
+            raise ValueError("invalid-native-arm")
+        if (arm["mode"] == "orchestrator" and not _native_id(arm.get("executor"))) or (
+                arm["mode"] != "orchestrator" and arm.get("executor") is not None):
+            raise ValueError("invalid-native-executor")
+        if any(arm.get(key) is not None and arm[key] not in NATIVE_EFFORTS for key, _ in NATIVE_EFFORT_FIELDS):
+            raise ValueError("invalid-native-effort")
+        if arm["mode"] != "orchestrator" and arm.get("executorEffort") is not None:
+            raise ValueError("invalid-native-executor-effort")
+    kind = packet.get("comparisonKind")
+    differences = _native_arm_differences(packet)
+    if kind not in ("model", "system", "effort") or (kind == "model" and differences - {"model"}):
+        raise ValueError("native-model-comparison-requires-same-mode")
+    if kind == "effort" and (differences != {"effort"} or any(
+            packet[name].get("effort") is None or (packet[name]["mode"] == "orchestrator"
+                                                  and packet[name].get("executorEffort") is None)
+            for name in arms)):
+        raise ValueError("native-effort-comparison-requires-fixed-pairing")
+    if not differences:
+        raise ValueError("native-arms-must-differ")
+    cases = packet.get("cases")
+    if not isinstance(cases, list) or not 1 <= len(cases) <= 250:
+        raise ValueError("invalid-native-cohort")
+    case_ids, run_ids = set(), set()
+    seen_receipts = {key: set() for key in ("receiptSha256", "acceptanceSha256")}
+    for case in cases:
+        if not isinstance(case, dict) or not _native_id(case.get("id")) or case["id"] in case_ids:
+            raise ValueError("invalid-or-duplicate-native-case")
+        case_ids.add(case["id"])
+        for name in arms:
+            row = case.get(name)
+            if not isinstance(row, dict) or row.get("status") not in ("NOT_RUN", "ACCEPTED", "FAILED", "RETURNED"):
+                raise ValueError("invalid-native-case-arm")
+            if row["status"] != "NOT_RUN":
+                if not _native_id(row.get("runId")) or row["runId"] in run_ids:
+                    raise ValueError("invalid-or-duplicate-native-run")
+                run_ids.add(row["runId"])
+                for key, seen in seen_receipts.items():
+                    fingerprint = row.get(key)
+                    if _native_hash(fingerprint):
+                        if fingerprint in seen and packet["evidenceKind"] == "native-receipts":
+                            raise ValueError("duplicate-native-receipt")
+                        seen.add(fingerprint)
+    return cases
+
+
+def compare_native(packet: dict[str, Any]) -> dict[str, Any]:
+    """Compare declared, sanitized receipts within a common frozen workload basis."""
+    cases = _native_cases(packet)
+    names = ("baseline", "candidate")
+    counts = {name: {"assigned": len(cases), "attested": 0, "accepted": 0, "notRun": 0} for name in names}
+    deltas = {key: [] for key in (*NATIVE_MEASURES, "acceptancePct")}
+    matched = 0
+    for case in cases:
+        rows = [case[name] for name in names]
+        flags = [_native_observation(row, packet[name]) for name, row in zip(names, rows)]
+        measured = [_native_values(row, accepted) if attested else {}
+                    for row, (attested, accepted) in zip(rows, flags)]
+        for name, row, (attested, accepted) in zip(names, rows, flags):
+            counts[name]["notRun"] += row["status"] == "NOT_RUN"
+            counts[name]["attested"] += attested
+            counts[name]["accepted"] += accepted
+        if (not all(attested and (row["status"] != "ACCEPTED" or accepted)
+                    for row, (attested, accepted) in zip(rows, flags))
+                or rows[0]["basisSha256"] != rows[1]["basisSha256"]):
+            continue
+        matched += 1
+        before, after = measured
+        deltas["acceptancePct"].append(100 * (int(flags[1][1]) - int(flags[0][1])))
+        for key in NATIVE_MEASURES:
+            if before.get(key) is not None and after.get(key) is not None:
+                deltas[key].append(after[key] - before[key])
+    return {"evidenceKind": packet["evidenceKind"], "comparisonKind": packet["comparisonKind"],
+            "receiptVerification": "caller-supplied-artifacts",
+            "matchedCases": matched, **{
+                name: {"model": packet[name]["model"], "mode": packet[name]["mode"],
+                       "executor": packet[name].get("executor"),
+                       **{key: packet[name][key] for key, _ in NATIVE_EFFORT_FIELDS if packet[name].get(key) is not None},
+                       "counts": counts[name],
+                       "acceptedPerAssignmentPct": _rate(counts[name]["accepted"], len(cases))} for name in names},
+            "paired": {key: {"pairs": len(values), "medianDelta": statistics.median(values) if values else None}
+                       for key, values in deltas.items()}}
+
+
 def render_baseline_md(report: dict[str, Any]) -> str:
     k = report["kpis"]
     sub = report["subRuns"]
@@ -692,7 +849,26 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--before", required=True)
     c.add_argument("--after", required=True)
     c.add_argument("--out-dir")
+    native = subp.add_parser("compare-native", help="compare matched native model or system receipts")
+    native.add_argument("--input", required=True, help="sanitized paired receipt JSON")
     args = ap.parse_args(argv)
+
+    if args.cmd == "compare-native":
+        try:
+            from codex_batch_exec import is_secret_path
+
+            path = Path(args.input).resolve(strict=True)
+            if path.suffix.lower() != ".json" or is_secret_path(args.input) or is_secret_path(str(path)):
+                raise ValueError("invalid-native-input-path")
+            if path.stat().st_size > 2 * 1024 * 1024:
+                raise ValueError("native-input-too-large")
+            report = compare_native(_load_json(path))
+        except OSError:
+            ap.error("native-input-unreadable")
+        except ValueError as error:
+            ap.error(str(error))
+        print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
+        return 0
 
     if args.cmd in ("baseline", "evaluate"):
         if args.exact_status and Path(args.sub_runs_dir).resolve() != DEFAULT_SUB_RUNS.resolve():

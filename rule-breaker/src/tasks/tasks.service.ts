@@ -2,7 +2,8 @@ import { ConflictException, Injectable, NotFoundException, OnModuleInit, Service
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'node:path';
-import { RbTask, RunRecord } from '../contracts/types';
+import { IterationRecord, ModelTier, RbTask, ReverseOut, Risk, RunRecord } from '../contracts/types';
+import { selectAxisPlan } from '../branches/branches.service';
 import { RunCancellation, SelfFixLoopService } from '../loop/self-fix-loop.service';
 import { RbConfigService } from '../config/rb-config.service';
 import { SecretGateService } from '../policy/secret-gate.service';
@@ -127,29 +128,37 @@ export class TasksService implements OnModuleInit {
 
   private telegramReceipt(run: StoredRun, runId = run.runId) {
     const { status, finishedAt } = run;
-    if (!finishedAt && this.cancellable.get(runId)?.signal.aborted) return { runId, status: 'cancelling' };
-    if (!finishedAt) return { runId, status: status === 'queued' ? 'queued' : 'running' };
-    const last = run.iterations.at(-1);
-    const reasons = ['queue_full', 'queue_wait_timeout', 'interrupted', 'local_provider_required', 'run_cancelled',
-      'cancel_cleanup_unverified', 'cancel_interrupted_cleanup_unverified'];
-    const approvedReasons = ['approved_patch_out_of_scope', 'approved_baseline_unverified',
-      'approved_checker_cleanup_unverified', 'final_verify_sol_not_performed'];
-    if (run.error && reasons.slice(-3).includes(run.error)) return { runId, status, finishedAt, reason: run.error };
-    const errors = [run.error, last?.positive?.llm.error, last?.neutral?.llm.error, last?.negative?.llm.error]
-      .filter(Boolean).join(' ');
-    let reason = [...reasons, ...(run.approvedWork ? approvedReasons : [])].find((code) => code === run.error);
-    if (!reason && status !== 'accepted') {
-      if (/ollama_no_retry:HTTP 429/.test(errors)) reason = 'provider_rate_limit';
-      else if (/ollama_no_retry:HTTP (401|403)/.test(errors)) reason = 'provider_auth';
-      else if (/timeout|aborted|run_budget_exceeded/i.test(errors)) reason = 'model_timeout';
-      else if (errors && status !== 'blocked') reason = 'model_error';
-    }
+    const iterations = this.iterationsOf(run);
+    const last = iterations.at(-1);
+    const cancelling = !finishedAt && this.cancellable.get(runId)?.signal.aborted === true;
+    const progressStage = this.progressStage(run, cancelling);
+    const maxIterations = this.receiptMaxIterations(run);
+    const modelTier = this.receiptModelTier(run, last);
+    const base = {
+      runId,
+      status: cancelling ? 'cancelling' : status === 'queued' ? 'queued' : 'running',
+      progressStage,
+      progress: {
+        stage: progressStage,
+        iteration: last?.n ?? 0,
+        completedIterations: iterations.filter((it) => !!it?.verdict).length,
+        ...(maxIterations !== undefined ? { maxIterations } : {}),
+      },
+      ...this.receiptSummaries(run),
+      ...(modelTier ? { modelTier } : {}),
+      solVerified: run.solVerified ?? 'not_run',
+    };
+    if (!finishedAt) return base;
+    const reason = this.receiptFailureReason(run, last);
+    const failureReason = reason || run.failureCategory;
     const candidates = last?.positive?.llm?.ok ? last.positive.parsed?.candidates : undefined;
     const risks = last?.negative?.llm?.ok ? last.negative.parsed?.risks : undefined;
-    const truncate = (value: string, limit: number) => value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
     const section = (title: string, lines: unknown[]) => {
-      const summaries = lines.flatMap((value) => typeof value === 'string' && value.trim()
-        ? [`- ${truncate(this.gate.redact(value).text.replace(/\s+/g, ' ').trim(), 145)}`] : []);
+      const summaries = lines.flatMap((value) => {
+        if (typeof value !== 'string' || !value.trim()) return [];
+        const text = this.cleanSummaryText(value, 145);
+        return text ? [`- ${text}`] : [];
+      });
       return summaries.length ? [title, ...summaries].join('\n') : '';
     };
     const details = [
@@ -157,12 +166,178 @@ export class TasksService implements OnModuleInit {
       section('반례 및 검증 관점', Array.isArray(risks) ? risks.slice(0, 2).map((item) => item?.claim) : []),
     ].filter(Boolean);
     const plan = last?.neutral?.parsed?.plan;
+    const truncate = (value: string, limit: number) => value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
     const recommendation = typeof plan === 'string' ? truncate(this.gate.redact(plan).text, details.length ? 700 : 1400) : '';
     const verified = run.approvedWork && run.solVerified === true && run.finalVerify ? {
       solVerified: true, provider: run.finalVerify.llm.provider, model: run.finalVerify.llm.model,
     } : undefined;
-    return { runId, status, finishedAt, reason, ...(verified ? { verified } : {}),
+    return { ...base, status, finishedAt, reason,
+      ...(failureReason ? { failureReason } : {}),
+      ...(run.failureCategory ? { failureCategory: run.failureCategory } : {}),
+      ...(verified ? { verified } : {}),
       plan: [recommendation, ...details].filter(Boolean).join('\n\n') || undefined };
+  }
+
+  private iterationsOf(run: StoredRun): IterationRecord[] {
+    return Array.isArray(run.iterations) ? run.iterations : [];
+  }
+
+  private progressStage(run: StoredRun, cancelling: boolean): string {
+    if (cancelling) return 'cancelling';
+    if (run.finishedAt) return 'finished';
+    if (run.status === 'queued') return 'queued';
+    const last = this.iterationsOf(run).at(-1);
+    if (!last) return 'positive';
+    if (run.finalVerify) return 'final_verify';
+    if (!last.positive) return 'positive';
+    if (!last.neutral) return 'neutral';
+    if (!last.negative) {
+      return run.task?.mode === 'live' && run.task?.workdir && run.task?.testCommand ? 'verification' : 'negative';
+    }
+    if (!last.verdict) return 'verdict';
+    if (run.status === 'accepted') return 'final_verify';
+    if (last.verdict.decision === 'revise' && !last.failureAnalysis) return 'failure_analysis';
+    return 'iteration_review';
+  }
+
+  private receiptMaxIterations(run: StoredRun): number | undefined {
+    const requested = Number(run.task?.maxIterations);
+    const configured = Number(this.cfg.cfg?.loop?.maxIterations);
+    const raw = Number.isFinite(requested) && requested > 0 ? requested
+      : Number.isFinite(configured) && configured > 0 ? configured : undefined;
+    return raw === undefined ? undefined : Math.min(Math.max(1, Math.floor(raw)), 8);
+  }
+
+  private receiptSummaries(run: StoredRun): { positiveSummary?: string; negativeSummary?: string; counterexampleSummary?: string; reverseSummary?: string } {
+    const iterations = this.iterationsOf(run);
+    const latestPositive = [...iterations].reverse().find((it) => Array.isArray(it.positive?.parsed?.candidates));
+    const latestNegative = [...iterations].reverse().find((it) => Array.isArray(it.negative?.parsed?.risks));
+    const candidates = latestPositive?.positive?.parsed?.candidates || [];
+    const risks = latestNegative?.negative?.parsed?.risks || [];
+    const blocking = latestNegative?.negative?.parsed?.blocking;
+    const positiveSummary = this.summaryLines(candidates.map((item) => item?.idea));
+    const negativeSummary = this.summaryLines([
+      ...risks.map((item) => item?.claim),
+      ...(Array.isArray(blocking) ? blocking : []),
+    ]);
+    const dedicatedCounterexamples = this.counterexampleRisks(iterations);
+    const counterexampleSource = dedicatedCounterexamples.length ? dedicatedCounterexamples
+      : risks.filter((risk) => (typeof risk?.repro === 'string' && !!risk.repro.trim()) || !!risk?.evidence);
+    const counterexampleSummary = this.summaryLines(counterexampleSource.map((risk) => {
+      const claim = typeof risk?.claim === 'string' ? risk.claim.trim() : '';
+      const repro = typeof risk?.repro === 'string' ? risk.repro.trim() : '';
+      if (!claim) return '';
+      if (repro) return `${claim}; repro: ${repro}`;
+      return risk?.evidence ? `${claim}; evidence-backed` : claim;
+    }));
+    const reverse = this.reverseOutput(iterations);
+    const reverseValues: string[] = [];
+    if (reverse) {
+      if (Array.isArray(reverse.invertedAssumptions)) reverseValues.push(...reverse.invertedAssumptions);
+      if (Array.isArray(reverse.sequenceInversion)) reverseValues.push(...reverse.sequenceInversion);
+      if (Array.isArray(reverse.causalChain)) {
+        for (const link of reverse.causalChain) {
+          if (typeof link?.cause === 'string' && typeof link?.effect === 'string') reverseValues.push(`${link.cause} -> ${link.effect}`);
+        }
+      }
+      if (typeof reverse.problemReframe?.reframed === 'string') reverseValues.push(`reframed: ${reverse.problemReframe.reframed}`);
+      if (Array.isArray(reverse.alternativePaths)) reverseValues.push(...reverse.alternativePaths);
+    }
+    const reverseSummary = this.summaryLines(reverseValues, 4);
+    return {
+      ...(positiveSummary ? { positiveSummary } : {}),
+      ...(negativeSummary ? { negativeSummary } : {}),
+      ...(counterexampleSummary ? { counterexampleSummary } : {}),
+      ...(reverseSummary ? { reverseSummary } : {}),
+    };
+  }
+
+  private reverseOutput(iterations: IterationRecord[]): ReverseOut | undefined {
+    for (const iteration of [...iterations].reverse()) {
+      const holder = iteration as unknown as Record<string, unknown>;
+      for (const key of ['reverse', 'reverseOut', 'reverseOutput'] as const) {
+        const reverse = this.reverseFromUnknown(holder[key]);
+        if (reverse) return reverse;
+      }
+    }
+    return undefined;
+  }
+
+  private reverseFromUnknown(value: unknown): ReverseOut | undefined {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const parsed = record.parsed && typeof record.parsed === 'object'
+      ? record.parsed as Record<string, unknown> : record;
+    const reverse = parsed as unknown as ReverseOut;
+    return Array.isArray(reverse.invertedAssumptions) || Array.isArray(reverse.sequenceInversion) ||
+      Array.isArray(reverse.causalChain) || !!reverse.problemReframe || Array.isArray(reverse.alternativePaths)
+      ? reverse : undefined;
+  }
+
+  private counterexampleRisks(iterations: IterationRecord[]): Risk[] {
+    for (const iteration of [...iterations].reverse()) {
+      const holder = iteration as unknown as Record<string, unknown>;
+      for (const key of ['counterexample', 'counterexamples', 'counterexampleOut', 'counterexamplesOut', 'counterexampleOutput'] as const) {
+        const risks = this.risksFromUnknown(holder[key]);
+        if (risks.length) return risks;
+      }
+    }
+    return [];
+  }
+
+  private risksFromUnknown(value: unknown): Risk[] {
+    const unwrap = (candidate: unknown): unknown[] => {
+      if (Array.isArray(candidate)) return candidate;
+      if (!candidate || typeof candidate !== 'object') return [];
+      const record = candidate as Record<string, unknown>;
+      const parsed = record.parsed && typeof record.parsed === 'object'
+        ? record.parsed as Record<string, unknown> : record;
+      if (Array.isArray(parsed.risks)) return parsed.risks;
+      if (Array.isArray(parsed.counterexamples)) return parsed.counterexamples;
+      return [];
+    };
+    return unwrap(value).filter((risk): risk is Risk =>
+      !!risk && typeof risk === 'object' && typeof (risk as Risk).claim === 'string');
+  }
+
+  private summaryLines(values: unknown[], maxItems = 3): string | undefined {
+    const lines = values.flatMap((value) => {
+      if (typeof value !== 'string') return [];
+      const text = this.cleanSummaryText(value, 145);
+      return text ? [`- ${text}`] : [];
+    }).slice(0, maxItems);
+    return lines.length ? lines.join('\n') : undefined;
+  }
+
+  private cleanSummaryText(value: string, limit: number): string {
+    const redacted = this.gate.redact(value).text.replace(/\s+/g, ' ').trim();
+    return redacted.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+  }
+
+  private receiptModelTier(run: StoredRun, last?: IterationRecord): ModelTier | undefined {
+    const explicit = run.modelTier ?? [...this.iterationsOf(run)].reverse().find((it) => it.modelTier)?.modelTier ?? last?.modelTier;
+    if (explicit === 'local' || explicit === 'mid' || explicit === 'high') return explicit;
+    if (!run.task?.goal) return undefined;
+    return selectAxisPlan(run.task.goal, 0, this.iterationsOf(run)).modelTier;
+  }
+
+  private receiptFailureReason(run: StoredRun, last?: IterationRecord): string | undefined {
+    const reasons = ['queue_full', 'queue_wait_timeout', 'interrupted', 'local_provider_required', 'run_cancelled',
+      'cancel_cleanup_unverified', 'cancel_interrupted_cleanup_unverified'];
+    const approvedReasons = ['approved_patch_out_of_scope', 'approved_baseline_unverified',
+      'approved_checker_cleanup_unverified', 'final_verify_sol_not_performed'];
+    const error = run.error || '';
+    let reason = [...reasons, ...(run.approvedWork ? approvedReasons : [])]
+      .find((code) => error === code || error.startsWith(`${code}:`));
+    const errors = [run.error, last?.positive?.llm.error, last?.neutral?.llm.error, last?.negative?.llm.error,
+      run.finalVerify?.llm.error].filter(Boolean).join(' ');
+    if (!reason && run.status !== 'accepted') {
+      if (/ollama_no_retry:HTTP 429/.test(errors)) reason = 'provider_rate_limit';
+      else if (/ollama_no_retry:HTTP (401|403)/.test(errors)) reason = 'provider_auth';
+      else if (/timeout|aborted|run_budget_exceeded/i.test(errors)) reason = 'model_timeout';
+      else if (errors && run.status !== 'blocked') reason = 'model_error';
+    }
+    return reason || run.failureCategory;
   }
 
   private enqueue(input: Partial<RbTask> & { goal: string; nested?: boolean }, localRunId?: string, cancelDigest?: string,

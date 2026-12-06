@@ -1,0 +1,106 @@
+# G30 final fleet-efficiency quantification — four-manifest snapshot
+
+Status: **PARTIAL as a fleet completion report; DONE as a measurement artifact**. The measured fleet is still moving: `g30-final-quantification-handoff` itself was RUNNING during measurement, one wave2 dependency verifier was PENDING/READY, and several baseline jobs remain unresolved. This document therefore reports a frozen snapshot, not a final causal victory claim.
+
+## 1. Measurement contract and evidence boundary
+
+- Snapshot: **2026-12-05 21:00:53 KST**.
+- Baseline arm (`SOL5+Devin20` label in the task): `agy-e310ed718d46b6eb64c47555` + `agy-5f92dfe3d6ea7d911ac58164`, 40 planned job rows.
+- Wave2 arm: `agy-8e4160d3f0ccfc52799535b4` + gap-only plan `agy-c272392c9de0b897812c119a`, 23 planned job rows.
+- Canonical task input: `data/agent-handoff/devin-fleet/agy-c272392c9de0b897812c119a.plan.json:4` says open jobs stay on their own manifests and this plan is gap-only; `:64-68` names the 14 metrics and the two acceptance rows.
+- The original master directive prose is not present as a repository file; g20 already recorded this at `data/agent-handoff/devin-sub/20261205-195239-read-only-devin-20-sol-07-using-cc452c/result.md:9`. Metric formulas below are therefore explicit operational formulas over manifest fields, not invented quotations of missing prose.
+- Input hashes at snapshot:
+  - e310 plan `ac3e5d549613360671244e381fd272540db85c253174307efe180442b02a167e`; progress `ad5b18bce069356d2c851cac861c1f38a170ae6defa027760f4d8eff2e57bcb9`
+  - 5f92 plan `61e7a8b170387685bc65c6c203aa953435d91b4ec7d69f872ded186a1a318b5d`; progress `6e51fa061624c13cedd4c22d900febc970acc89d24298f5d23ada38d08cb0e3e`
+  - 8e41 plan `34f23254537f71661aa755a5b728ad082e096fb60415c7743298d5d0ea67324d`; progress `08f30c531766b37b51fd8b35421ab2230764b3afec57b2de44096f94f5c534b3`
+  - c272 plan `9ca21436f846fb4f9ab5e16e7521632f11f2c39f44a460c35d5660ce63111923`; progress `edfb9960209feef41335b23af8b1fbe9836bc8047221dd274b4a857475049f86`
+- Measurement command: inline read-only `python -B -` aggregation over the four `.plan.json`/`.fleet-progress.json` files and artifact timestamps -> **exit 0** (`MEASURE_SNAPSHOT_KST 2026-12-05T21:00:53+09:00`).
+- Per-job terminal timestamps are mostly absent from manifests. g20 cites d19's limitation that exact hold durations are unavailable because stage-entry timestamps are absent (`.../cc452c/result.md:41`). For parallelism/utilization this report reconstructs execution occupancy from `registrationStartedAt`/`startedAt`, SOL fallback session-directory timestamps and durations, and final artifact/verification file mtimes. RUNNING rows are censored at the snapshot. This is a proxy, not a lossless event log.
+- No simple before/after causal claim is made: cohort size, task scope, launch time, admission pressure, dependency topology, fallback policy, and overlap differ.
+
+## 2. Cohort-condition differences that confound direct comparison
+
+| Condition | Baseline arm: e310 + 5f92 | Wave2 arm: 8e41 + c272 | Effect on comparison |
+| --- | --- | --- | --- |
+| Planned rows | 40 = 20+20 | 23 = 18+5 | Different denominator and work volume. |
+| Role design | Two broad concurrent fleets; e310 instruction is 5 SOL + 20 Devin, 5f92 instruction is 2 SOL + 20 Devin | 8e41 is a narrow second-wave remediation/verification fleet; c272 adds only gaps absent from all three prior manifests (`c272.plan.json:4`) | Wave2 is not the same work repeated. |
+| Launch window | first registration 16:00:12 KST; elapsed 5.01 h at snapshot | first registration 19:36:21 KST; elapsed 1.41 h at snapshot | Throughput and utilization use different censored windows. |
+| Fleet overlap | The two baseline fleets overlapped each other and competed for the same global Devin capacity | 8e41/c272 overlapped the still-open baseline tail; an unrelated port-engine fleet also began overlapping the wave2 tail at 20:28 (`docs/ops/port-engine-redesign-20261205/DIRECTIVE_CODEX.md:20-25`) | Neither arm is an isolated controlled experiment. |
+| Admission pressure | Baseline began when remote slots were already saturated/occupied; the rotation ledger says 16/20 remote slots were in use (`docs/ops/randomness-refinement-20261205/05-sol5-devin20-rotation-ledger.md:7-8`) | Wave2 launched after post-reboot recovery and with more native admissions available | Wait time and fallback mix are strongly confounded. |
+| SOL fallback policy | e310 `maxConcurrent=4,dynamicPool=true`; 5f92 `maxConcurrent=2,dynamicPool=true` | 8e41 and c272 `maxConcurrent=1,dynamicPool=false` | Cross-executor handoff exposure differs by design. |
+| Executor mix | 9 SOL fallback jobs in baseline | 1 SOL fallback job in wave2 | Handoff success rates have very different denominators. |
+| Dependency topology | 20 rows with `after` dependencies across the two baseline manifests | 9 rows with `after` dependencies | Synergy/dependency activation is not workload-matched. |
+| Access mix | Broad read-only plus edit/write implementation and harness jobs | Narrower P0 remediation/verification plus final measurement jobs | Regression risk and verification cost differ. |
+| Tree state | Same pinned branch/head family, but later plans explicitly acknowledge dirty-tree/foreign-edit conditions; 8e41 mentions foreign coordinator edits, c272 mentions 4107 dirty entries (`c272.plan.json:4`) | Same left column applies as a changing operand, not a clean static baseline | Source-level regression attribution is not clean. |
+| Recovery state | Both baseline manifests were post-reboot recovered, but with 4 unreconciled SOL rows in aggregate | Both wave2 manifests recovered, with 1 unreconciled SOL row in aggregate | Recovery numerators differ because exposure differed. |
+| Termination state at snapshot | Many dependency-held, review, delivery-unknown, failed, or running rows remain | Most rows are DONE, but d06/d26/d19/g30 remain open/nonterminal | Completion is a snapshot, not final arm outcome. |
+| Timestamp coverage | 28 reconstructable occupancy intervals, 3 started rows missing usable intervals | 21 reconstructable intervals, 1 started row missing usable interval | Parallelism/utilization are lower-confidence proxies. |
+
+## 3. Section-12-style 14 fleet-efficiency metrics
+
+Notation: `N` = planned job rows; `DONE` = manifest `state=="DONE"`; `ACC` = `acceptanceStatus=="PASS"`; `SHA` = non-empty `resultSha256`; `STARTED` = manifest `started=true`. Percentages are raw-count ratios, not causal effect sizes.
+
+| # | Metric and exact operational formula | Baseline raw counts / value | Wave2 raw counts / value | Condition-difference note |
+| ---: | --- | --- | --- | --- |
+| 1 | **Completion** = `DONE / N`; strict acceptance shown separately as `ACC / N` | **21/40 = 52.5%** DONE; **16/40 = 40.0%** ACC | **19/23 = 82.6%** DONE; **19/23 = 82.6%** ACC | Wave2 is smaller, later, and still censored; baseline includes many dependency-held rows. |
+| 2 | **Conflict / coordination ambiguity** = unique rows with `state in {NEEDS_CONFIRM,DELIVERY_UNKNOWN,REVIEW_UNCONFIRMED}` or `stage in {SOL_DELIVERY_HOLD,UNOBSERVED}` or blocker `sol_delivery_unreconciled/sol2_verify_FAIL`, divided by `N`. Dependency holds are not counted as conflicts. | **9/40 = 22.5%** | **1/23 = 4.3%** | Manifest has no explicit lease-conflict field, so this is the objective coordination-ambiguity proxy, not a file-conflict count. |
+| 3 | **Duplicate dispatch** = jobs with non-empty `retryHistory` / `N`; extra attempts are the sum of retry entries | **7/40 = 17.5%**, **7 extra attempts**, max 1 retry/job | **0/23 = 0.0%**, **0 extra attempts** | Baseline exposed to provider/session interruption; wave2 had no retryHistory rows at snapshot. |
+| 4 | **Effective parallelism** = maximum overlap of reconstructed active execution/occupancy intervals | **10 jobs** at 16:06:01 KST; 28 intervals usable, 3 missing | **10 jobs** at 19:53:58 KST; 21 intervals usable, 1 missing | Same maximum but different capacity context: baseline max came mostly from f5's first wave; wave2 max came from 8e41/c272 overlap. |
+| 5 | **Handoff success** = successful cross-executor fallback/continuity handoffs / handoff attempts. Attempt means `solFallback` or `continuityHandoffId`; success requires DONE plus PASS/independent verification evidence. | **3/9 = 33.3%** | **0/1 = 0.0%** | Denominators are tiny and policy-influenced. Wave2's single fallback (`d19`) remains UNCONFIRMED; lack of fallback need elsewhere is not a failure. |
+| 6 | **Wait time** = `startedAt - registrationStartedAt` seconds for rows having both fields; report n/median/mean/p95/max | n=27; median **90.9 s**, mean **1071.9 s**, p95 **5689.8 s**, max **6944.5 s** | n=20; median **39.5 s**, mean **61.9 s**, p95 **151.6 s**, max **171.9 s** | Baseline admission was capacity-saturated; global dispatcher evidence independently found reserve/capacity waits dominated (`data/agent-handoff/devin-sub/20261205-195143-read-only-devin-21-sol-07-from-d-b23102/result.md:21,28-39`). |
+| 7 | **Rework cost proxy** = retry extra attempts, fallback continuation jobs/minutes, and failed-or-unresolved rows. This is a count/minute lower-bound proxy, not billing cost. | **7** extra attempts; **9** fallback jobs consuming **126.59 fallback execution-min**; **10** failed/unresolved rows | **0** extra attempts; **1** fallback job consuming **5.43 fallback execution-min**; **1** failed/unresolved row | Prior-attempt native minutes are absent, so true rework cost is higher and unknowable from these manifests alone. Global dispatcher context: 19 extra attempts/11 runs and 18.58 min for one replaces chain (`d21 result.md:20,23`). |
+| 8 | **Synergy proxy** = dependency-ready activated rows / rows with `after`; a row counts only if all reconstructed dependency completion times precede its start. Dependent DONE is also shown. | **11/20 = 55.0%** dependency-ready activations; **4/20 = 20.0%** dependent rows DONE | **7/9 = 77.8%** dependency-ready activations; **6/9 = 66.7%** dependent rows DONE | This is dependency/evidence reuse only. It does not measure semantic synergy quality; c272 was explicitly designed as gap-only reuse. |
+| 9 | **Evidence delivery** = rows with non-empty `resultSha256` / `STARTED`; all-planned ratio in note | **26/27 = 96.3%** of started rows; 26/40 = 65.0% of planned | **19/20 = 95.0%** of started rows; 19/23 = 82.6% of planned | Hash presence proves artifact delivery only. It does not prove semantic acceptance; baseline ACC is lower than hash delivery. |
+| 10 | **Regression** = rows with state/stage/verdict/acceptance FAIL or blocker `sol2_verify_FAIL`, divided by `N` | **3/40 = 7.5%** | **0/23 = 0.0%** | Independent g28 later marked the d11 baseline matrix INVALIDATED after the intentional d10b behavior change, not a test-weakening rejection (`g28 result.md:21`). That source-level review is outside the manifest-state count. |
+| 11 | **Recovery** = `(preservedCompleted + recoveredInterruptedSol + preservedInFlightDevin) / (same + unreconciledSol)` from `lastRestartReconcile`; recovered manifest flags also shown | **21/25 = 84.0%**, 4 unreconciled; recovered flags **2/2 manifests** | **20/21 = 95.2%**, 1 unreconciled; recovered flags **2/2 manifests** | Post-reboot NUL-state recovery was real and previously verified (`docs/ops/randomness-refinement-20261205/13-post-reboot-recovery-receipt.md:6-11,20-23`). |
+| 12 | **Throughput** = `DONE / elapsed hours` from first registration to snapshot; `ACC/h` also shown | **4.19 DONE/h**; **3.19 ACC/h** over 5.01 h | **13.49 DONE/h**; **13.49 ACC/h** over 1.41 h | Not causally comparable: wave2 is short-window, smaller, gap-only, and still overlapping open baseline work. |
+| 13 | **Agent utilization** = sum reconstructed busy job-minutes / (20 global slots × elapsed minutes) | **903.35 busy-min**, **15.0%** | **356.87 busy-min**, **21.1%** | Denominator fixed at the shared global 20-slot provider cap, not the sum of manifest `slots` fields. Intervals include verification/occupancy approximation and miss rows without usable timestamps. |
+| 14 | **Self-correction** = verified recovered rows / self-correction opportunities, where opportunity means retryHistory, SOL fallback, or non-NONE failureClass; success requires DONE plus PASS/independent verification. Max retry count is the loop-bound signal. | **3/12 = 25.0%** verified self-corrections; max retries/job **1** | **0/1 = 0.0%** verified self-corrections; max retries/job **0** | Wave2 needed far fewer corrections, so 0/1 is not evidence of worse self-correction capability. d24 separately found product self-correction adoption paths can be self-certifiable (`d24 result.md:46-50`). |
+
+## 4. Per-manifest checkpoint table
+
+| Manifest | DONE/N | ACC/N | conflict proxy | retry extras | fallback jobs | max parallelism | median wait |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `agy-e310ed718d46b6eb64c47555` | 10/20 | 6/20 | 3/20 | 3 | 3 | 3 at 16:38:26 | 110.3 s |
+| `agy-5f92dfe3d6ea7d911ac58164` | 11/20 | 10/20 | 6/20 | 4 | 6 | 10 at 16:06:01 | 77.5 s |
+| `agy-8e4160d3f0ccfc52799535b4` | 15/18 | 15/18 | 1/18 | 0 | 1 | 9 at 19:42:14 | 51.8 s |
+| `agy-c272392c9de0b897812c119a` | 4/5 | 4/5 | 0/5 | 0 | 0 | 3 at 20:03:35 | 37.6 s |
+
+## 5. Section-14 acceptance checklist
+
+Artifact integrity command: inline SHA-256 comparison of the 12 docs and three JSON ledgers against `data/agent-handoff/randomness-refinement-20261205/deliverables-manifest.json` -> **exit 0; all 15 hashes matched**. That proves artifact integrity, not semantic sufficiency. Verdicts below therefore separate existence/hash from current evidence quality.
+
+| Section-14 item | Verdict | Evidence path and reason |
+| --- | --- | --- |
+| 01 historical randomness causality | **PASS** | `docs/ops/randomness-refinement-20261205/01-historical-randomness-causality.md`; hash matches manifest. The missing 2026-09 raw rollout interval is explicitly bounded rather than fabricated. |
+| 02 Codex session recovery ledger | **PASS** | `docs/ops/randomness-refinement-20261205/02-codex-session-recovery-ledger.md`; hash matches manifest. Recoverable vs unrecoverable intervals are distinguished. |
+| 03 component weight refinement catalog | **PARTIAL** | `docs/ops/randomness-refinement-20261205/03-component-weight-refinement-catalog.md`; hash matches, but d24 found key measured/promote inputs are caller-supplied or hard-coded rather than independently verified (`data/agent-handoff/devin-sub/20261205-195147-read-only-devin-24-sol-08-review-12eacc/result.md:25,46-50`). |
+| 04 seven-tier disposition matrix | **PARTIAL** | `docs/ops/randomness-refinement-20261205/04-seven-tier-disposition-matrix.md`; hash matches. g23 supplies a deterministic sensitivity matrix, but it is explicitly a harness sensitivity measurement, not live production causality (`docs/ops/randomness-refinement-20261205/wave2/g23-ablation-matrix.md:31-36`). |
+| 05 SOL5+Devin20 rotation ledger | **PARTIAL** | `docs/ops/randomness-refinement-20261205/05-sol5-devin20-rotation-ledger.md`; hash matches as a launch/binding ledger, but the fleet outcome remains incomplete: baseline completion is 21/40 with unresolved review/delivery/dependency rows. |
+| 06 conflict prevention and state recovery | **PARTIAL** | `docs/ops/randomness-refinement-20261205/06-conflict-prevention-and-state-recovery.md`; hash matches. Postboot recovery is verified, but g20 still finds design-conflict routing MISSING and repeated-failure/verify-fail edges PARTIAL (`g20 result.md:21,24,27,32-34`). |
+| 07 dynamic routing and authority matrix | **PARTIAL** | `docs/ops/randomness-refinement-20261205/07-dynamic-routing-and-authority-matrix.md`; hash matches. g20 maps many rules as existing, but design conflict remains missing and escalation normalization incomplete (`g20 result.md:32-34`). |
+| 08 search engine authority comparison | **PARTIAL** | `docs/ops/randomness-refinement-20261205/08-search-engine-authority-comparison.md`; hash matches. Offline/public-web evidence exists, but live multi-provider production benchmark remains separated as NOT_OBSERVED in the metric table (`09-before-after-12metrics-quantification.md:11-13`). |
+| 09 before/after 12-metric quantification | **PARTIAL** | `docs/ops/randomness-refinement-20261205/09-before-after-12metrics-quantification.md`; hash matches and g22 reproduced the values, but d24 shows the benchmark is self-referential and has an unconditional completion increment (`d24 result.md:25,48`). It must not be used as independent causal evidence. |
+| 10 source changes and git evidence | **PASS** | `docs/ops/randomness-refinement-20261205/10-source-changes-and-git-evidence.md`; hash matches. It accurately frames committed vs uncommitted/preserved evidence boundaries. |
+| 11 regression and independent verification | **PARTIAL** | `docs/ops/randomness-refinement-20261205/11-regression-and-independent-verification.md`; hash matches, but g28 later gives mixed verification: d08 and d10b `VERIFIED_PENDING_APPROVAL`, d11 matrix `INVALIDATED` by the intended post-patch behavior delta, and d05 initially NOT_RUN (`g28 result.md:20-23,37-38`). |
+| 12 open issues and next priorities | **PASS** | `docs/ops/randomness-refinement-20261205/12-open-issues-and-next-priorities.md`; hash matches and explicitly lists P0/P1 partial work at `:9-13` rather than hiding it. |
+| Supporting worker JSON ledgers | **PASS for integrity; PARTIAL for independent truth** | `historical-causality-and-recovery.json`, `three-stage-refinement-ledger.json`, `paired-12metrics-benchmark.json` all hash-match the manifest. The benchmark JSON inherits the self-referential limitation above. |
+
+No Section-14 row is **HOLD** solely because a file is missing: all 12 files and all three ledgers exist and match the manifest. The PARTIAL rows mean the artifact exists but its evidentiary strength or downstream acceptance is incomplete.
+
+## 6. Remaining work and owner
+
+| Remaining work | Owner / lane | Evidence state |
+| --- | --- | --- |
+| Reconcile baseline review/delivery rows: e310 d03/d04/d05/d14; f5 d04/d06/d14/d16; decide whether evidence is acceptable or replacement is needed | Codex supervisor owning each manifest; SOL verifier only for independent acceptance | States are `NEEDS_CONFIRM`, `DELIVERY_UNKNOWN`, `REVIEW_UNCONFIRMED`, `SOL_DELIVERY_HOLD`, or review without acceptance in the two baseline progress manifests. |
+| Decide repair/rejection path for failed baseline jobs e310 d15 and f5 d12/d18 | Codex supervisor + SOL reviewer; no automatic retry of 401/403/429 | Manifest regression count 3/40; blockers include `sol2_verify_FAIL`. |
+| Complete or prune dependency-held baseline rows d06/d08/d11/d16/d17/d19/d20 (e310) and d19/d20 (f5) only after exact dependency evidence is resolved | Codex supervisor; individual Devin workers remain file-scoped | `DEPENDENCY_HOLD` rows are still present; dependency activation is 11/20 baseline. |
+| Finish wave2 open rows: d06 lease-contention verification, d26 cascade verification, d19 fallback reconciliation, and g30 final manifest finalization | Codex supervisor; g30 owner is this worker for the current report only | At snapshot d06 was PENDING/ACTIVE, d26 READY, d19 REVIEW_UNCONFIRMED/SOL_DELIVERY_HOLD, g30 RUNNING. |
+| Re-audit d05 generation-CAS output now that the manifest has transitioned to DONE/PASS | g28/SOL independent verifier lane, not this document | g28 correctly marked d05 NOT_RUN while it was still ACTIVE (`g28 result.md:14,23`); later completion does not retroactively create independent audit evidence. |
+| Resolve RouterPolicy promotion baseline mismatch: either update the old matrix expectation intentionally or roll back/alter d10b after approval | Codex source owner + SOL verifier | d10b focused patch test passes, while the older matrix fails exactly the two intended token-only rows (`g28 result.md:21-22`). |
+| Add bounded repair routing after runtime verification failure and normalize repeated-failure fields; add design-conflict hold routing | Codex orchestrator maintainer; SOL architecture review before implementation | g20 marks design conflict MISSING and repeated-failure/verify-fail edges PARTIAL (`g20 result.md:21,24,27,32-34`). |
+| Replace or bound self-certifying adoption/benchmark inputs with independent verifier receipts before any product adoption claim | SOL architecture owner + Codex implementation owner | d24 lists HIGH severity self-certification and self-referential benchmark risks (`d24 result.md:46-50`) but also records mitigations at `:68`. |
+
+## 7. Bottom line
+
+Wave2 shows much higher snapshot completion, lower coordination ambiguity, zero duplicate dispatch, much shorter queue waits, zero manifest-state regressions, higher recovery reconciliation, higher throughput, and higher utilization. Those differences are **not proof that wave2 caused the improvement**, because wave2 is smaller, later, gap-only, less fallback-dependent, launched under different admission pressure, and measured over a shorter censored window. The strongest defensible claim is descriptive: under the stated snapshot and formulas, wave2's observed fleet efficiency is better on most operational counts, while baseline still carries most unresolved handoff/review/dependency debt.

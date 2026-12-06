@@ -1,8 +1,13 @@
 package com.example.lms.agent.roster;
 
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.dto.ChatStreamEvent;
+import com.example.lms.trace.SafeRedactor;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -16,6 +21,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletionService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
@@ -45,17 +51,23 @@ public final class MultiAgentRunService implements AutoCloseable {
     public RunResponse run(RunRequest input) {
         RunRequest request = validate(input);
         long started = System.nanoTime();
-        long deadline = started + TimeUnit.MILLISECONDS.toNanos(request.budgetMs());
+        ChatRunExecutionContext parentRun = ChatRunExecutionContext.current();
+        var parentBudget = ChatRunExecutionContext.requestDeadline();
+        long localDeadline = started + TimeUnit.MILLISECONDS.toNanos(request.budgetMs());
+        long deadline = parentBudget == null
+                ? localDeadline
+                : Math.min(localDeadline,
+                        started + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, parentBudget.remainingMillis())));
         var completion = new ExecutorCompletionService<AgentResult>(workers);
-        var pending = new LinkedHashMap<Future<AgentResult>, String>();
+        var pending = new LinkedHashMap<Future<AgentResult>, WorkerAttempt>();
         var results = new LinkedHashMap<String, AgentResult>();
         for (String id : request.agents()) {
-            submit(completion, pending, results, registry.find(id).orElseThrow(), agentRequest(request), deadline);
+            submit(completion, pending, results, registry.find(id).orElseThrow(), agentRequest(request), deadline, parentRun);
         }
-        String cancellationReason = collect(request.mode(), completion, pending, results, deadline);
-        cancelPending(pending, results, cancellationReason, started);
+        String cancellationReason = collect(request.mode(), completion, pending, results, deadline, started, parentRun);
+        cancelPending(pending, results, cancellationReason, started, parentRun);
         var ordered = request.agents().stream().map(results::get).toList();
-        Merged merged = "merge".equals(request.mode()) ? merge(ordered, request, deadline) : null;
+        Merged merged = "merge".equals(request.mode()) ? merge(ordered, request, deadline, parentRun) : null;
         long totalMs = elapsed(started);
         for (var result : ordered) {
             log.info("[AWX][agents] id={} status={} ms={}", result.agentId(), result.status(), result.latencyMs());
@@ -84,49 +96,130 @@ public final class MultiAgentRunService implements AutoCloseable {
         return new RunRequest(List.copyOf(input.agents()), input.message(), mode, surface, budgetMs);
     }
 
-    private void submit(CompletionService<AgentResult> completion, Map<Future<AgentResult>, String> pending,
-                        Map<String, AgentResult> results, ProductAgent agent, AgentRequest request, long deadline) {
+    private record WorkerAttempt(String agentId, String opHash, java.util.concurrent.atomic.AtomicBoolean startedEmitted) {}
+
+    private void submit(CompletionService<AgentResult> completion, Map<Future<AgentResult>, WorkerAttempt> pending,
+                        Map<String, AgentResult> results, ProductAgent agent, AgentRequest request, long deadline,
+                        ChatRunExecutionContext parentRun) {
+        String opHash = "hash:" + SafeRedactor.hash12(agent.id() + ":" + System.nanoTime());
+        var attempt = new WorkerAttempt(agent.id(), opHash, new java.util.concurrent.atomic.AtomicBoolean(false));
         try {
-            pending.put(completion.submit(() -> execute(agent, request, deadline)), agent.id());
+            pending.put(completion.submit(() -> execute(agent, request, deadline, parentRun, attempt)), attempt);
         } catch (RejectedExecutionException busy) {
             results.put(agent.id(), AgentResult.failed(agent.id(), "global_capacity_reached", 0));
         }
     }
 
-    private AgentResult execute(ProductAgent agent, AgentRequest request, long deadline) {
+    private AgentResult execute(ProductAgent agent, AgentRequest request, long deadline, ChatRunExecutionContext parentRun,
+                                WorkerAttempt attempt) {
         long started = System.nanoTime();
         if (!slots.tryAcquire()) return AgentResult.failed(agent.id(), "global_capacity_reached", 0);
+        Map<String, Object> previousTrace = TraceStore.context();
+        Map<String, String> previousMdc = MDC.getCopyOfContextMap();
+        TraceStore.installContext(new ConcurrentHashMap<>());
+        MDC.clear();
         try {
+            if (parentRun != null && parentRun.isCancellationRequested()) {
+                return skipped(agent.id(), "request_cancelled", elapsed(started));
+            }
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) return AgentResult.failed(agent.id(), "agent_timeout", elapsed(started));
             if (!agent.available()) return skipped(agent.id(), "agent_unavailable", elapsed(started));
+            reportAgentEvent(parentRun, "TOOL_STARTED", agent.id(), "STARTED", "agent_execution",
+                    "agent_started", attempt.opHash(), null, null, null, agent.id() + " 에이전트가 하위 분석을 시작했습니다.");
+            attempt.startedEmitted().set(true);
             var bounded = new AgentRequest(request.message(), request.history(), request.ownerHash(),
                     request.surface(), Duration.ofNanos(remaining), request.options());
             var result = agent.run(bounded);
-            if (result == null) return AgentResult.failed(agent.id(), "agent_empty_result", elapsed(started));
+            long tookMs = elapsed(started);
+            if (parentRun != null && parentRun.isCancellationRequested()) {
+                return skipped(agent.id(), "request_cancelled", tookMs);
+            }
+            if (System.nanoTime() > deadline) {
+                return AgentResult.failed(agent.id(), "agent_timeout", tookMs);
+            }
+            if (result == null) {
+                return AgentResult.failed(agent.id(), "agent_empty_result", tookMs);
+            }
             return new AgentResult(agent.id(), result.status(), result.text(), result.citations(), result.provider(),
-                    result.model(), elapsed(started), result.reasonCode(), result.trace());
+                    result.model(), tookMs, result.reasonCode(), result.trace());
         } catch (RuntimeException failure) {
             String reason = PromptAgent.failureReason(failure);
-            return AgentResult.failed(agent.id(), "provider_error".equals(reason) ? "agent_error" : reason, elapsed(started));
+            String normalized = "provider_error".equals(reason) ? "agent_error" : reason;
+            return AgentResult.failed(agent.id(), normalized, elapsed(started));
         } finally {
-            slots.release();
+            try {
+                TraceStore.installContext(previousTrace);
+                if (previousMdc == null) MDC.clear();
+                else MDC.setContextMap(previousMdc);
+            } finally {
+                slots.release();
+            }
+        }
+    }
+
+    private static void reportAgentEvent(ChatRunExecutionContext parentRun, String eventType, String agentId,
+                                         String lifecycleState, String stage, String reasonCode, String opHash,
+                                         Integer evidenceCount, Long durationMs, String verdict, String narration) {
+        if (parentRun == null) return;
+        try {
+            String effectiveVerdict = verdict != null ? verdict : reasonCode;
+            parentRun.reportExecution(new ChatStreamEvent.ExecutionEventSignal(
+                    eventType, lifecycleState, "agent:" + agentId, opHash, null, null,
+                    System.currentTimeMillis(), evidenceCount, durationMs, effectiveVerdict,
+                    null, null, narration));
+        } catch (RuntimeException ignored) {
+            // Telemetry never alters multi-agent execution outcomes.
         }
     }
 
     private String collect(String mode, CompletionService<AgentResult> completion,
-                           Map<Future<AgentResult>, String> pending, Map<String, AgentResult> results, long deadline) {
+                           Map<Future<AgentResult>, WorkerAttempt> pending, Map<String, AgentResult> results,
+                           long deadline, long started, ChatRunExecutionContext parentRun) {
         while (!pending.isEmpty()) {
             try {
+                if (parentRun != null && parentRun.isCancellationRequested()) return "request_cancelled";
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return "agent_timeout";
                 var completed = completion.poll(remaining, TimeUnit.NANOSECONDS);
                 if (completed == null) return "agent_timeout";
-                String id = pending.remove(completed);
+                WorkerAttempt attempt = pending.remove(completed);
+                String id = attempt.agentId();
                 AgentResult result;
                 try { result = completed.get(); }
                 catch (java.util.concurrent.ExecutionException failure) {
                     result = AgentResult.failed(id, "agent_error", 0);
+                }
+                long tookMs = elapsed(started);
+                if (parentRun != null && parentRun.isCancellationRequested()) {
+                    if (attempt.startedEmitted().get()) {
+                        reportAgentEvent(parentRun, "TOOL_FAILED", id, "CANCELLED", "agent_execution",
+                                "request_cancelled", attempt.opHash(), null, tookMs, "CANCELLED", null);
+                    }
+                    results.put(id, skipped(id, "request_cancelled", tookMs));
+                    return "request_cancelled";
+                }
+                if (System.nanoTime() > deadline) {
+                    if (attempt.startedEmitted().get()) {
+                        reportAgentEvent(parentRun, "TOOL_FAILED", id, "FAILED", "agent_execution",
+                                "agent_timeout", attempt.opHash(), null, tookMs, "LATE_AFTER_DEADLINE", null);
+                    }
+                    results.put(id, AgentResult.failed(id, "agent_timeout", tookMs));
+                    return "agent_timeout";
+                }
+                if (attempt.startedEmitted().get()) {
+                    int evidenceCount = result.citations() == null ? 0 : result.citations().size();
+                    if (result.ok()) {
+                        String state = "PARTIAL".equals(result.status()) ? "PARTIAL" : "COMPLETED";
+                        reportAgentEvent(parentRun, "TOOL_COMPLETED", id, state, "agent_execution",
+                                result.reasonCode(), attempt.opHash(), evidenceCount, result.latencyMs(), result.status(),
+                                id + " 에이전트 분석 결과를 채택했습니다.");
+                    } else {
+                        String state = "SKIPPED".equals(result.status()) ? "SKIPPED" : "FAILED";
+                        reportAgentEvent(parentRun, "TOOL_FAILED", id, state, "agent_execution",
+                                result.reasonCode() == null ? "agent_error" : result.reasonCode(), attempt.opHash(),
+                                evidenceCount, result.latencyMs(), result.status(), null);
+                    }
                 }
                 results.put(id, result);
                 if ("race".equals(mode) && "OK".equals(result.status())) return "race_cancelled";
@@ -138,30 +231,51 @@ public final class MultiAgentRunService implements AutoCloseable {
         return "agent_timeout";
     }
 
-    private void cancelPending(Map<Future<AgentResult>, String> pending, Map<String, AgentResult> results,
-                               String reason, long started) {
-        pending.forEach((future, id) -> {
+    private void cancelPending(Map<Future<AgentResult>, WorkerAttempt> pending, Map<String, AgentResult> results,
+                               String reason, long started, ChatRunExecutionContext parentRun) {
+        pending.forEach((future, attempt) -> {
             future.cancel(true);
+            String id = attempt.agentId();
+            long tookMs = elapsed(started);
+            if (attempt.startedEmitted().get()) {
+                String state = "agent_timeout".equals(reason) ? "FAILED"
+                        : ("request_cancelled".equals(reason) ? "CANCELLED" : "SKIPPED");
+                reportAgentEvent(parentRun, "TOOL_FAILED", id, state, "agent_execution",
+                        reason, attempt.opHash(), null, tookMs, reason, null);
+            }
             results.put(id, "agent_timeout".equals(reason)
-                    ? AgentResult.failed(id, reason, elapsed(started)) : skipped(id, reason, elapsed(started)));
+                    ? AgentResult.failed(id, reason, tookMs) : skipped(id, reason, tookMs));
         });
     }
 
-    private Merged merge(List<AgentResult> results, RunRequest request, long deadline) {
+    private Merged merge(List<AgentResult> results, RunRequest request, long deadline, ChatRunExecutionContext parentRun) {
         var usable = results.stream().filter(AgentResult::ok).filter(r -> !r.text().isBlank())
                 .sorted(Comparator.comparing((AgentResult r) -> "OK".equals(r.status())).reversed()
                         .thenComparing(Comparator.comparingInt((AgentResult r) -> r.citations().size()).reversed())
                         .thenComparing(AgentResult::agentId)).toList();
         var citations = usable.stream().flatMap(r -> r.citations().stream()).distinct().toList();
         var judge = registry.find("judge-merge");
-        if (!usable.isEmpty() && judge.isPresent() && System.nanoTime() < deadline) {
+        if (!usable.isEmpty() && judge.isPresent() && System.nanoTime() < deadline
+                && (parentRun == null || !parentRun.isCancellationRequested())) {
             var history = usable.stream().map(r -> Map.of("role", "assistant", "content", r.text())).toList();
+            String judgeOpHash = "hash:" + SafeRedactor.hash12("judge-merge:" + System.nanoTime());
+            var judgeAttempt = new WorkerAttempt("judge-merge", judgeOpHash, new java.util.concurrent.atomic.AtomicBoolean(false));
             try {
                 var future = workers.submit(() -> execute(judge.get(), new AgentRequest(request.message(), history,
-                        null, request.surface(), Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), Map.of()), deadline));
+                        null, request.surface(), Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), Map.of()),
+                        deadline, parentRun, judgeAttempt));
                 try {
                     var judged = future.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                    if (judged.ok() && !judged.text().isBlank()) return new Merged(judged.text(), citations, "judge-merge");
+                    if ((parentRun == null || !parentRun.isCancellationRequested())
+                            && System.nanoTime() <= deadline
+                            && judged.ok() && !judged.text().isBlank()) {
+                        if (judgeAttempt.startedEmitted().get()) {
+                            reportAgentEvent(parentRun, "TOOL_COMPLETED", "judge-merge", "COMPLETED", "agent_synthesis",
+                                    judged.reasonCode(), judgeOpHash, citations.size(), judged.latencyMs(), "MERGED",
+                                    "하위 에이전트 결과를 교차 검토하여 통합 결론을 합성했습니다.");
+                        }
+                        return new Merged(judged.text(), citations, "judge-merge");
+                    }
                 } finally { future.cancel(true); }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -169,6 +283,10 @@ public final class MultiAgentRunService implements AutoCloseable {
                      | RejectedExecutionException unavailable) {
                 // fail-soft: an unavailable or timed-out judge retains all completed agent results.
                 log.info("[AWX][agents] id=judge-merge status=SKIPPED reasonCode=judge_unavailable");
+            }
+            if (judgeAttempt.startedEmitted().get()) {
+                reportAgentEvent(parentRun, "TOOL_FAILED", "judge-merge", "SKIPPED", "agent_synthesis",
+                        "judge_unavailable", judgeOpHash, null, null, "SKIPPED", null);
             }
         }
         return new Merged(String.join("\n\n", usable.stream().map(AgentResult::text).distinct().toList()),

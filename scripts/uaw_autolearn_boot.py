@@ -18,6 +18,7 @@ from collections import Counter
 from unicodedata import normalize
 
 import uaw_web_evidence as refinement
+from devin_free_model_policy import managed_model_id
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "var" / "uaw-autolearn-boot"
@@ -210,6 +211,7 @@ def web_receipt(path, *, diagnostics=None):
             if prefix:
                 returned.add(key)
     model = str(agent.get("model_name", "")).lower().replace(" ", "-")
+    model = model.replace("swe-2.1-", "swe-2-1-", 1)
     returned.difference_update(failed)
     return model, {url for key, url in calls.items() if key in returned and isinstance(url, str)}, bool(searches & returned)
 
@@ -250,42 +252,21 @@ def grounding_reason(claim, abstract):
     return "" if grounded / len(content) >= GROUNDED_CLAIM_COVERAGE else "claim-not-grounded"
 
 
-def free_model(model="swe-2-max"):
-    if model == "swe-2-max":
-        family_uid = "swe-2"
-    elif model == "swe-2-flash-max":
-        family_uid = "swe-2-flash"
-    else:
+def free_model(model=None):
+    model = model or managed_model_id()
+    if model != managed_model_id():
         return False
-    cli = Path(os.environ["LOCALAPPDATA"]) / "Programs/Devin/resources/app/extensions/windsurf/devin/bin/devin.exe"
-    if model == "swe-2-flash-max":
-        auth = process([cli, "auth", "status"], timeout=20)
-        dispatch_reply(auth)
-        if auth.returncode or not re.search(r"^\s*Logged in\b", auth.stdout, re.I | re.M):
-            return False
-    result = process([cli, "models", "list", "--format", "json"], timeout=25)
-    catalog = dispatch_reply(result)
-    if result.returncode:
-        return False
-    matches = [
-        variant.get("cost_tier")
-        for family in catalog.get("families", [])
-        if family.get("family_uid") == family_uid
-        for variant in family.get("variants", [])
-        if variant.get("model_uid") == model
-    ]
-    return matches == ["Free"]
+    result = process([os.sys.executable, "-B", TOOLS / "devin-dispatch/swe21_policy.py",
+                      "check", "--model", model, "--no-write-alert"], timeout=25)
+    admission = dispatch_reply(result)
+    return (result.returncode == 0 and admission.get("ok") is True
+            and admission.get("requestedModel") == model and admission.get("isFree") is True)
 
 
 def dispatch_policy(*, research):
     """Check shared launch policy before handing off a new run."""
     try:
         load(TOOLS / "devin-dispatch/dispatch.config.json")
-        if research:
-            path = TOOLS / "devin-sub/devin_sub.config.json"
-            sub = load(path) if path.is_file() else {}
-            if sub.get("model", "swe-2-max") != "swe-2-max":
-                return "devin-model-not-free-pinned"
         dispatcher = ("devin-dispatch/devin_dispatch.ps1" if research
                       else "codex-dispatch/codex_dispatch.ps1")
         reply = process([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
@@ -300,7 +281,7 @@ def dispatch_policy(*, research):
     return ""
 
 
-def submit_devin(topic, date, cycle_id, retry=False, seen_papers=()):
+def submit_devin(topic, date, cycle_id, retry=False, seen_papers=(), *, model=None):
     if not CYCLE_FOLDER.fullmatch(cycle_id):
         raise ValueError("invalid-research-cycle")
     legacy = topic in LEGACY_SOURCES
@@ -338,6 +319,7 @@ def submit_devin(topic, date, cycle_id, retry=False, seen_papers=()):
     return dispatch_reply(process([
         os.sys.executable, "-B", TOOLS / "devin-sub/devin_sub.py", "delegate",
         "--access", "read-only", "--title", f"uaw-{topic}-{cycle_id}",
+        "--model", model or managed_model_id(),
         "--goal", goal, "--accept", "Native search and primary fetch support every returned card.",
     ], timeout=55))
 
@@ -931,7 +913,8 @@ def poll_research(state, state_path, *, expected_model="swe-2-max"):
                 else:
                     model, fetched, searched = observed
                     result = load(result_path)
-                    if model != expected_model or not searched or result.get("status") != "DONE":
+                    requested = job.get("requestedModel") or receipt.get("requestedModel") or expected_model
+                    if model != requested or not searched or result.get("status") != "DONE":
                         raise ValueError("source-observation-invalid")
                     cards, row_count, rejections = collect_cards(result, topic, state["day"], fetched, state)
                     job.update(candidateRows=row_count, rejections=rejections,
@@ -965,17 +948,18 @@ def dispatch_research(state, state_path, clock, verified):
                 return False
             verified = True
         state["reason"] = None
-        state["jobs"][topic] = {"phase": "reserved"}
+        requested_model = managed_model_id()
+        state["jobs"][topic] = {"phase": "reserved", "requestedModel": requested_model}
         save(state_path, state)
         reply = submit_devin(topic, state["day"], state["cycle"], topic in state.get("retryTopics", []),
-                             seen_papers=state.get("seenPapers", []))
+                             seen_papers=state.get("seenPapers", []), model=requested_model)
         run_id = reply.get("run_id", "")
         if THROTTLED.search(str(reply.get("reason", ""))):
             raise ProviderLimit("devin-provider-limit")
         if reply.get("ok") is not True or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
             retire(state, "delivery-unknown", "devin-dispatch-unconfirmed")
             return False
-        state["jobs"][topic] = {"phase": "submitted", "runId": run_id}
+        state["jobs"][topic] = {"phase": "submitted", "runId": run_id, "requestedModel": requested_model}
         save(state_path, state)
     return True
 

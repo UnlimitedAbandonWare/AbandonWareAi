@@ -193,8 +193,29 @@ def _is_gate_test_path(path: str, active_selectors: object = None) -> bool:
     )
 
 
+RUNTIME_VAR_PREFIXES = (
+    "var/meta-display-db",
+    "var/central-coord",
+    "var/chat-vibe-refresh",
+    "var/rag-launcher",
+    "var/agent-port-lease",
+)
+
+
 def _is_unrelated_nonblocking_path(path: str) -> bool:
-    if _under(path, "docs") or _under(path, "data") or _under(path, ".agents"):
+    if any(_under(path, prefix) for prefix in RUNTIME_VAR_PREFIXES):
+        return False
+    if (
+        _under(path, "docs")
+        or _under(path, "data")
+        or _under(path, "logs")
+        or (_under(path, "run") and not _under(path, "run/g2-runtime"))
+        or _under(path, ".agents")
+        or _under(path, ".agent")
+        or _under(path, "tools")
+        or _under(path, "rule-breaker")
+        or _under(path, "var")
+    ):
         return True
     if _under(path, "src/test/js"):
         return True

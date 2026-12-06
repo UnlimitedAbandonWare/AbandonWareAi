@@ -175,6 +175,55 @@ class TestPostBoot16McpHttp(unittest.TestCase):
             self.assertIsInstance(custom_payload['listenerCount'], int)
             self.assertNotIn('port80Listeners', custom_payload)
 
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_start_verifies_readiness_and_reuses_live_listener_on_ephemeral_port(self):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+
+        venv_py = Path(os.path.expanduser('~')) / 'AppData' / 'Local' / 'hermes' / 'hermes-agent' / 'venv' / 'Scripts' / 'python.exe'
+        py_bin = str(venv_py if venv_py.is_file() else Path(sys.executable))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cred_file = Path(tmp) / 'owner-key.xml'
+            mk_cred = (
+                "$sec = ConvertTo-SecureString ('A' * 40) -AsPlainText -Force;"
+                "$cred = New-Object System.Management.Automation.PSCredential('awx-owner', $sec);"
+                f"$cred | Export-Clixml -LiteralPath '{ps_quote(cred_file)}' -Encoding UTF8"
+            )
+            setup = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', mk_cred],
+                capture_output=True, text=True, timeout=15, cwd=str(ROOT),
+            )
+            self.assertEqual(0, setup.returncode, setup.stderr)
+
+            env = dict(os.environ, AWX_SUPPRESS_UI_ALERTS='1')
+            cmd = [
+                'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', str(SCRIPT), '-Action', 'Start', '-StateDirectory', tmp,
+                '-Python', py_bin, '-Port', str(port), '-Headless',
+            ]
+            started_pid = None
+            launcher_pid = None
+            try:
+                first = subprocess.run(cmd, capture_output=True, text=True, timeout=30, cwd=str(ROOT), env=env)
+                self.assertEqual(0, first.returncode, first.stderr + first.stdout)
+                payload = self.output_json(first)
+                self.assertEqual('started_verified', payload['status'])
+                self.assertEqual(port, payload['port'])
+                started_pid = int(payload['listenerPid'])
+                launcher_pid = int(payload['launcherPid'])
+                self.assertGreater(started_pid, 0)
+
+                second = subprocess.run(cmd, capture_output=True, text=True, timeout=15, cwd=str(ROOT), env=env)
+                self.assertEqual(0, second.returncode, second.stderr + second.stdout)
+                self.assertIn(f'port{port}_already_owned_no_process_started', second.stdout)
+            finally:
+                for pid in {started_pid, launcher_pid}:
+                    if pid and pid > 0:
+                        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, timeout=10)
+
 
 if __name__ == '__main__':
     unittest.main()

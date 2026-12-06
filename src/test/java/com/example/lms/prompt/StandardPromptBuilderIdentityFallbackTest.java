@@ -92,6 +92,24 @@ class StandardPromptBuilderIdentityFallbackTest {
 
         assertThat(instructions)
                 .contains("Use established general knowledge at the requested level of detail")
+                .contains("omit unused sources and URLs")
                 .doesNotContain("no verifiable evidence", "ENTITY IDENTITY DISAMBIGUATION");
+    }
+
+    @Test
+    void unresolvedEntityPromptAllowsConditionalPossibilitiesOverBareRefusal() {
+        var ctx = PromptContext.builder()
+                .userQuery("로스트가 뭐야?")
+                .unresolvedEntityIdentity(true)
+                .unresolvedEntityName("로스트")
+                .generalBackgroundAllowed(true)
+                .ragEnabled(true)
+                .build();
+
+        String instructions = builder.buildInstructions(ctx);
+
+        assertThat(instructions)
+                .contains("no verifiable evidence", "Do NOT commit to a single homonym",
+                        "likely distinct meanings labeled as unconfirmed rather than returning a bare refusal");
     }
 }

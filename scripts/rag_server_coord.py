@@ -490,16 +490,25 @@ def active_conflicts(doc, coord, root):
         hit, why = touches_rag(ticket_paths(ticket), coord, domains)
         if not hit:
             continue
-        state = 'unknown'
+        # Enqueued verification rows only record the submitter CLI's short-lived PID.
+        # Only count a pending row as an active conflict if a local pid is proven alive
+        # (and verified against start identity when available) or an active runId exists.
         if pid > 0:
+            disposition, live_reason = liveness({**ticket, 'pid': pid})
+            if disposition == 'reclaimable':
+                continue
             try:
                 state, _ = coord.pid_state(pid)
             except Exception:
                 state = 'unknown'
-        if state != 'exited':
-            conflicts.append({'kind': 'verifier', 'worker': str(ticket.get('worker') or ''),
-                              'ticketId': str(ticket.get('id') or ''), 'reason': 'pending-verifier-overlaps-rag-domain',
-                              'domain': why, 'pidState': state})
+            if state == 'exited' or (state == 'unknown' and disposition != 'live'):
+                continue
+        else:
+            state = 'unknown'
+            disposition, live_reason = 'HOLD_AMBIGUOUS', 'missing-ticket-pid'
+        conflicts.append({'kind': 'verifier', 'worker': str(ticket.get('worker') or ''),
+                          'ticketId': str(ticket.get('id') or ''), 'reason': 'pending-verifier-overlaps-rag-domain',
+                          'domain': why, 'pidState': state, 'ownerState': disposition, 'livenessReason': live_reason})
     return conflicts
 
 

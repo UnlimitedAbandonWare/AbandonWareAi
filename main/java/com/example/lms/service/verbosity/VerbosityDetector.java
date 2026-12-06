@@ -94,9 +94,19 @@ public class VerbosityDetector {
                     || NAME_OR_SINGLE_WORD_OUTPUT.matcher(query).find());
             if (boundedOutputRequest) hint = "brief";
             else if (ULTRA.matcher(query).find()) hint = "ultra";
+            else if (!conflictingCompactInstruction && !localSentenceLimit
+                    && DEEP.matcher(query).find() && BRIEF.matcher(query).find()) {
+                // Honor right-most inline self-repair ("자세히 설명해 줘, 아니 짧게 요약해 줘" -> brief; quoted/negated -> standard)
+                var repaired = com.example.lms.gptsearch.decision.ConstraintRoutingResolver.resolveVerbosityWithInlineRepair(query);
+                hint = switch (repaired) {
+                    case BRIEF -> "brief";
+                    case DETAILED -> "deep";
+                    case STANDARD -> "standard";
+                };
+            }
             else if (DEEP.matcher(query).find()
                     || FollowUpTopicCarryoverHelper.isMisspelledDetailedElaboration(query)) hint = "deep";
-	            else if (!conflictingCompactInstruction && !localSentenceLimit && BRIEF.matcher(query).find()) hint = "brief";
+            else if (!conflictingCompactInstruction && !localSentenceLimit && BRIEF.matcher(query).find()) hint = "brief";
         }
         int minWords = switch (hint) {
             case "brief" -> minBrief;

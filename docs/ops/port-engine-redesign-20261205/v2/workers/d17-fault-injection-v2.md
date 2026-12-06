@@ -1,0 +1,11 @@
+# D17 장애 주입 2차 — 기존 테스트 사각지대 경계 검증 (F15~F24 + 워커 적대적 행렬)
+- 실행 주체: `agy` 메인 오케스트레이터 통합 수행 (`d17-fault-injection-v2` 대기 슬롯 인수) + `D01~D07, D12` 적대적 하네스 재검증
+- 검증 결과 (`var/port-engine-poc/v2/wave2_benchmarks_faults_caddy.json`, `post_patch_devin_harnesses.json`):
+  - `F15` 비신뢰 dict/루트 외부 영수증 거부(`receipt-untrusted`): PASS (`D01` 비신뢰 `killAllowed` 0건)
+  - `F16` 복수 리스너 공존 시 등록·종료 거부(`ambiguous-listener`, kill 0회): PASS
+  - `F17` 불완전 리스너 스냅샷 거부(`listener-ownership-unproven`, kill 0회): PASS
+  - `F18` `ERROR_ACCESS_DENIED`(`process-identity-unknown`, `running` 유지) 및 `processExe` 불일치(`pid-reused`, kill 0회): PASS
+  - `F19` `health()`/`verify()`/`start()` 2단계 세대 펜싱 및 손상 `generations.json` 차단: PASS (`D03` 27/27 PASS)
+  - `F20` 7상태 분류 + `port-index.json` 포트 단위 격리 + 미색인 `{}` fail-closed: PASS (`D04` 7/7 PASS)
+  - `F21` 실제 Windows 디렉터리 정션(`mklink /J`) 탈출 차단(`D06` 15/15 PASS) + 합성 비밀 마스킹 22종(`D07` 22/22 PASS): PASS
+  - `F24` 격리 Caddy `If-Match` 412 + SSE 유지 + WebSocket 101 전환 + 502 즉시 롤백(2.67 ms): PASS (`D12` 6/6 PASS).

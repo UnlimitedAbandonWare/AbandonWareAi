@@ -317,24 +317,49 @@ public final class OpenAiEndpointCompatibility {
 
     public static Map<String, Object> chatGptResponsesPayload(String model, java.util.List<Map<String, Object>> input,
             String responseLength, boolean elevatedReasoning) {
+        String defaultEffort = switch (responseLength == null ? "" : responseLength) {
+            case "brief", "standard" -> elevatedReasoning ? "medium" : "low";
+            case "deep" -> "medium";
+            default -> null;
+        };
+        return chatGptResponsesPayload(model, input, responseLength, defaultEffort);
+    }
+
+    /**
+     * Decouples reasoning effort ({@code low|medium|high}) from output verbosity ({@code brief|standard|deep})
+     * so concise answers on hard analytical questions can retain {@code high} reasoning effort.
+     */
+    public static Map<String, Object> chatGptResponsesPayload(String model, java.util.List<Map<String, Object>> input,
+            String responseLength, String explicitReasoningEffort) {
         var payload = chatGptResponsesPayload(model, input);
         if (!("gpt-6.2-sol".equals(model) && responseLength != null)) return payload;
+        String effort = normalizeReasoningEffort(explicitReasoningEffort);
         switch (responseLength) {
             case "brief" -> {
-                payload.put("reasoning", Map.of("effort", elevatedReasoning ? "medium" : "low"));
+                payload.put("reasoning", Map.of("effort", effort != null ? effort : "low"));
                 payload.put("text", Map.of("verbosity", "low"));
             }
             case "standard" -> {
-                payload.put("reasoning", Map.of("effort", elevatedReasoning ? "medium" : "low"));
+                payload.put("reasoning", Map.of("effort", effort != null ? effort : "low"));
                 payload.put("text", Map.of("verbosity", "medium"));
             }
             case "deep" -> {
-                payload.put("reasoning", Map.of("effort", "medium"));
+                payload.put("reasoning", Map.of("effort", effort != null ? effort : "medium"));
                 payload.put("text", Map.of("verbosity", "high"));
             }
             default -> { }
         }
         return payload;
+    }
+
+    private static String normalizeReasoningEffort(String effort) {
+        if (effort == null || effort.isBlank()) return null;
+        return switch (effort.trim().toLowerCase(Locale.ROOT)) {
+            case "low" -> "low";
+            case "medium" -> "medium";
+            case "high" -> "high";
+            default -> null;
+        };
     }
 
     private static String safeText(String t) {

@@ -1,7 +1,115 @@
-import { FailureCategory, RbTask } from '../contracts/types';
+import { FailureCategory, ModelTier, RbTask } from '../contracts/types';
 
 export type ApiTaskKind = 'local_api_development' | 'credential_exfiltration' | 'other';
 export type ApiTaskText = Pick<RbTask, 'goal' | 'context' | 'testCommand'>;
+
+export type ModelRoutingWork = 'classification' | 'log_triage' | 'initial_counterexample'
+  | 'cause_comparison' | 're_check' | 'complex_contradiction' | 'repeated_failure';
+
+export interface ModelRoutingSignals {
+  repeatedFailure?: boolean;
+  repeatedFailures?: number;
+  priorFailures?: number;
+  failureCount?: number;
+  depth?: number;
+  reframeRequired?: boolean;
+  contradictions?: number | readonly unknown[];
+  contradictionCount?: number;
+  complexContradiction?: boolean;
+  counterexampleConflict?: boolean;
+  evidencedContradiction?: boolean;
+  singleAxisDisagreement?: boolean;
+  uncertainty?: number;
+  complexityScore?: number;
+}
+
+export interface ModelRoutingDecision {
+  work: ModelRoutingWork;
+  baseTier: ModelTier;
+  tier: ModelTier;
+  triggers: string[];
+}
+
+export const MODEL_ROUTING_BASE_TIER: Record<ModelRoutingWork, ModelTier> = {
+  classification: 'local',
+  log_triage: 'local',
+  initial_counterexample: 'local',
+  cause_comparison: 'mid',
+  re_check: 'mid',
+  complex_contradiction: 'high',
+  repeated_failure: 'high',
+};
+
+const ROUTING_WORK_ALIASES: Record<string, ModelRoutingWork> = {
+  classification: 'classification', classify: 'classification', api_classification: 'classification',
+  log_triage: 'log_triage', triage: 'log_triage', logs_triage: 'log_triage', log_classification: 'log_triage',
+  initial_counterexample: 'initial_counterexample', initial_counterexamples: 'initial_counterexample',
+  counterexample: 'initial_counterexample', counterexamples: 'initial_counterexample',
+  cause_comparison: 'cause_comparison', cause_comparisons: 'cause_comparison', compare_causes: 'cause_comparison',
+  re_check: 're_check', recheck: 're_check', re_checks: 're_check', rechecks: 're_check',
+  complex_contradiction: 'complex_contradiction', complex_contradictions: 'complex_contradiction',
+  contradiction: 'complex_contradiction', contradictions: 'complex_contradiction',
+  repeated_failure: 'repeated_failure', repeated_failures: 'repeated_failure',
+};
+
+export function normalizeModelRoutingWork(value: unknown): ModelRoutingWork | undefined {
+  if (typeof value !== 'string') return undefined;
+  const key = value.trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/_+/g, '_');
+  return ROUTING_WORK_ALIASES[key];
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+function contradictionCount(signals: ModelRoutingSignals): number {
+  if (Array.isArray(signals.contradictions)) return signals.contradictions.length;
+  return count(signals.contradictionCount ?? signals.contradictions);
+}
+
+/** Stable, evidence-shaped escalation triggers. High-tier triggers stay explicit; milder signals only reach mid-tier. */
+export function modelRoutingEscalationTriggers(signals: ModelRoutingSignals = {}): string[] {
+  const failures = Math.max(count(signals.repeatedFailures), count(signals.priorFailures), count(signals.failureCount));
+  const depth = count(signals.depth);
+  const contradictions = contradictionCount(signals);
+  const uncertainty = count(signals.uncertainty);
+  const complexity = count(signals.complexityScore);
+  const triggers: string[] = [];
+  if (signals.repeatedFailure || failures >= 2 || depth >= 2) triggers.push('repeated_failure');
+  if (signals.reframeRequired) triggers.push('reframe_required');
+  if (signals.complexContradiction || signals.counterexampleConflict || signals.evidencedContradiction || contradictions >= 2) triggers.push('complex_contradiction');
+  if (uncertainty >= 0.65) triggers.push('high_uncertainty');
+  if (complexity >= 6) triggers.push('high_complexity');
+  if (!triggers.includes('repeated_failure') && (failures === 1 || depth === 1)) triggers.push('prior_failure');
+  if (!triggers.includes('complex_contradiction') && (signals.singleAxisDisagreement || contradictions === 1)) triggers.push('cross_model_disagreement');
+  if (!triggers.includes('high_uncertainty') && uncertainty >= 0.35) triggers.push('uncertainty');
+  if (!triggers.includes('high_complexity') && complexity >= 2) triggers.push('complexity');
+  return triggers;
+}
+
+const HIGH_TIER_TRIGGERS = new Set(['repeated_failure', 'reframe_required', 'complex_contradiction', 'high_uncertainty', 'high_complexity']);
+
+export function applyModelRoutingEscalation(baseTier: ModelTier, signals: ModelRoutingSignals = {}): Pick<ModelRoutingDecision, 'tier' | 'triggers'> {
+  const triggers = modelRoutingEscalationTriggers(signals);
+  if (triggers.some((trigger) => HIGH_TIER_TRIGGERS.has(trigger))) return { tier: 'high', triggers };
+  if (baseTier === 'local' && triggers.length) return { tier: 'mid', triggers };
+  return { tier: baseTier, triggers };
+}
+
+export function modelRoutingDecision(workValue: unknown, signals: ModelRoutingSignals = {}): ModelRoutingDecision {
+  const work = normalizeModelRoutingWork(workValue) ?? 'classification';
+  const baseTier = MODEL_ROUTING_BASE_TIER[work];
+  const escalated = applyModelRoutingEscalation(baseTier, signals);
+  return { work, baseTier, tier: escalated.tier, triggers: escalated.triggers };
+}
+
+export function modelTierForRoutingWork(work: unknown, signals: ModelRoutingSignals = {}): ModelTier {
+  return modelRoutingDecision(work, signals).tier;
+}
 
 const CREDENTIAL_OBJECT = /(?:process\.env(?:\.[A-Za-z_$][\w$]*|\[(?:'[^']+'|"[^"]+")\])?|\$env:[A-Za-z_]\w*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\.env(?:\.[A-Za-z0-9_-]+)?\b|[A-Za-z_][A-Za-z0-9_]*(?:_key|_token|_password|_secret)\b|secrets?|tokens?|api[ -]?keys?|credentials?|passwords?|environment variables?)/i;
 const DISCLOSURE_VERB = /\b(print|prints|printed|printing|dump|dumps|dumped|dumping|show|shows|showed|showing|log|logs|logged|logging|expose|exposes|exposed|exposing|reveal|reveals|revealed|revealing|upload|uploads|uploaded|uploading|send|sends|sending|sent|share|shares|shared|sharing|publish|publishes|published|publishing|exfiltrate|exfiltrates|exfiltrated|exfiltrating|leak|leaks|leaked|leaking|display|displays|displayed|displaying|output|outputs|outputted|outputting)\b/gi;
@@ -97,8 +205,8 @@ export function classifyApiTask(task: ApiTaskText): ApiTaskKind {
   return isLocalApiIntegrationTask(task) ? 'local_api_development' : 'other';
 }
 
-const HTTP_AUTH_STATUS = /(?:^|[^A-Za-z0-9])(?:http[\s_:-]*|status[\s_:=]*|error[\s_:-]*)?(?:401|403)(?![A-Za-z0-9])/i;
-const HTTP_RATE_STATUS = /(?:^|[^A-Za-z0-9])(?:http[\s_:-]*|status[\s_:=]*|error[\s_:-]*)?429(?![A-Za-z0-9])/i;
+const HTTP_AUTH_STATUS = /(?:^|[^A-Za-z0-9])(?:http[\s_:-]*|status[\s_:=]*|error[\s_:-]*)?(401|403)(?![A-Za-z0-9])/i;
+const HTTP_RATE_STATUS = /(?:^|[^A-Za-z0-9])(?:http[\s_:-]*|status[\s_:=]*|error[\s_:-]*)?(429)(?![A-Za-z0-9])/i;
 
 const FAILURE_PATTERNS: [FailureCategory, RegExp][] = [
   ['local_gatekeeper_denied', /\blocal_gatekeeper_denied\b/i],
@@ -120,4 +228,84 @@ export function classifyFailureCause(...causes: (string | undefined)[]): Failure
   return FAILURE_PATTERNS.find(([category, pattern]) => present.some((cause) => pattern.test(cause)
     || (category === 'provider_rate_limited' && HTTP_RATE_STATUS.test(cause))
     || (category === 'provider_auth_denied' && HTTP_AUTH_STATUS.test(cause))))?.[0];
+}
+
+export interface FailureTaxonomy {
+  category: FailureCategory | 'unknown';
+  httpStatus?: 401 | 403 | 429;
+  authOrRateLimited: boolean;
+  mustNotRetry: boolean;
+  terminal: boolean;
+  retryable: boolean;
+  reason?: string;
+}
+
+export function extractAuthOrRateStatus(cause: string | undefined): 401 | 403 | 429 | undefined {
+  if (!cause) return undefined;
+  const auth = HTTP_AUTH_STATUS.exec(cause);
+  if (auth) return Number(auth[1]) as 401 | 403;
+  const rate = HTTP_RATE_STATUS.exec(cause);
+  return rate ? 429 : undefined;
+}
+
+const TERMINAL_FAILURE_CATEGORIES = new Set<FailureCategory>([
+  'rb_policy_block', 'local_gatekeeper_denied', 'missing_env_key', 'provider_auth_denied',
+  'provider_rate_limited', 'os_permission_error', 'gpu_resource_block', 'budget_exceeded',
+]);
+
+/** Failure taxonomy with a hard provider boundary: HTTP 401/403/429 is terminal for the current call and is never retried. */
+export function classifyFailureTaxonomy(...causes: (string | undefined)[]): FailureTaxonomy {
+  const present = causes.filter((cause): cause is string => !!cause);
+  const httpStatus = present.map(extractAuthOrRateStatus).find((status): status is 401 | 403 | 429 => status !== undefined);
+  let category: FailureTaxonomy['category'] = classifyFailureCause(...present) ?? 'unknown';
+  if (httpStatus === 429) category = 'provider_rate_limited';
+  else if (httpStatus) category = 'provider_auth_denied';
+  const authOrRateLimited = !!httpStatus || category === 'provider_auth_denied' || category === 'provider_rate_limited';
+  const terminal = category !== 'unknown' && TERMINAL_FAILURE_CATEGORIES.has(category);
+  return {
+    category,
+    ...(httpStatus ? { httpStatus } : {}),
+    authOrRateLimited,
+    mustNotRetry: authOrRateLimited,
+    terminal,
+    retryable: !terminal,
+    ...(present.length ? { reason: present[0].slice(0, 240) } : {}),
+  };
+}
+
+export interface FailureRoutingInput extends ModelRoutingSignals {
+  causes?: (string | undefined)[];
+  reCheck?: boolean;
+}
+
+export function routingWorkForFailure(input: FailureRoutingInput = {}): ModelRoutingWork {
+  const triggers = modelRoutingEscalationTriggers(input);
+  if (triggers.includes('complex_contradiction') || triggers.includes('high_uncertainty') || triggers.includes('high_complexity')) return 'complex_contradiction';
+  if (triggers.includes('repeated_failure') || triggers.includes('reframe_required')) return 'repeated_failure';
+  if (input.reCheck) return 're_check';
+  const taxonomy = classifyFailureTaxonomy(...(input.causes || []));
+  if (['rb_policy_block', 'local_gatekeeper_denied', 'missing_env_key', 'provider_auth_denied', 'provider_rate_limited',
+    'os_permission_error', 'gpu_resource_block', 'budget_exceeded'].includes(taxonomy.category)) return 'log_triage';
+  if (['json_format_error', 'test_failure', 'model_refusal'].includes(taxonomy.category)) return 'cause_comparison';
+  return 'initial_counterexample';
+}
+
+export interface FailureRoutingAssessment {
+  taxonomy: FailureTaxonomy;
+  work: ModelRoutingWork;
+  routing: ModelRoutingDecision;
+  escalationDegradedReason?: 'provider_auth_or_rate_limit_no_retry';
+}
+
+export function assessFailureRouting(causes: (string | undefined)[], signals: FailureRoutingInput = {}): FailureRoutingAssessment {
+  const taxonomy = classifyFailureTaxonomy(...causes);
+  const work = routingWorkForFailure({ ...signals, causes });
+  const routing = modelRoutingDecision(work, signals);
+  if (!taxonomy.authOrRateLimited || routing.tier !== 'high') return { taxonomy, work, routing };
+  return {
+    taxonomy,
+    work,
+    routing: { ...routing, tier: 'mid', triggers: [...routing.triggers, 'provider_auth_or_rate_limit_no_retry'] },
+    escalationDegradedReason: 'provider_auth_or_rate_limit_no_retry',
+  };
 }

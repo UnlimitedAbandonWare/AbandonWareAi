@@ -2,14 +2,14 @@ import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Evidence, FileChange, IterationRecord, NegativeOut, RbTask, RunRecord } from '../contracts/types';
-import { compressIters, riskStates } from './ledger';
+import { AnalysisAxis, Evidence, FileChange, IterationRecord, ModelTier, NegativeOut, ReverseOut, RbTask, RunRecord } from '../contracts/types';
+import { compressIters, failureReframeAssessment, problemRedefinitionGuidance, riskStates } from './ledger';
 import { RbConfigService } from '../config/rb-config.service';
-import { BranchesService, modelEvidence } from '../branches/branches.service';
+import { BranchesService, modelEvidence, selectAxisPlan } from '../branches/branches.service';
 import { ArbiterService, qualifyingEvidence, validNegativeOutput } from '../arbiter/arbiter.service';
 import { SecretGateService } from '../policy/secret-gate.service';
 import { LocalGatekeeper } from '../policy/local-gatekeeper';
-import { classifyFailureCause } from '../policy/api-task-classifier';
+import { applyModelRoutingEscalation, classifyFailureCause } from '../policy/api-task-classifier';
 import { SandboxRunnerService } from '../tools/sandbox-runner.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { GpuSamplerService } from '../metrics/gpu-sampler.service';
@@ -26,6 +26,9 @@ export class RunCancellation {
     if (this.signal.aborted) throw new Error('run_cancel_requested');
   }
 }
+
+const TIER_RANK: Record<ModelTier, number> = { local: 0, mid: 1, high: 2 };
+const AXIS_ORDER: AnalysisAxis[] = ['positive', 'negative', 'counterexample', 'reverse', 'causal', 'alternative', 'cross_verify', 'synthesis'];
 
 /**
  * Hermes self-fix loop: explore(+) -> implement(=) -> verify(tests) -> critique(-) -> arbitrate(evidence) -> analyze failure -> repeat.
@@ -66,6 +69,9 @@ export class SelfFixLoopService {
     const stage = <T>(begin: () => Promise<T>) => this.withBudget(begin, deadline, control);
     const applied = new Map<string, string>(); // ARCH-04: cumulative patch state carried across iterations
     const seenFailures = new Set<string>();
+    const reverseCoveredKeys = new Set<string>();
+    let reversePendingKey: string | undefined;
+    let reverseTriggerReasons: string[] = [];
     let correction: { signature: string; hint: string } | undefined;
     let workspaceHint: string | undefined;
     const tracker = this.gpu.track(2000);
@@ -108,14 +114,57 @@ export class SelfFixLoopService {
       for (let n = 1; n <= maxIt; n++) {
         if (Date.now() >= deadline) { run.status = 'escalated'; run.error = `run_budget_exceeded:${budgetMs}ms`; break; }
         const it: IterationRecord = { n }; run.iterations.push(it);
-        const priors = compressIters(run.iterations.slice(0, -1)); // ARCH-05: bounded ledger view w/ risk-state line
+        const priorIterations = run.iterations.slice(0, -1);
+        const priors = compressIters(priorIterations); // ARCH-05: bounded ledger view w/ risk-state line
+        const axisPlan = selectAxisPlan(goal, n - 1, priorIterations);
+        const pendingReverseKey = reversePendingKey;
+        const reverseWhy = reverseTriggerReasons;
+        reversePendingKey = undefined;
+        reverseTriggerReasons = [];
+        let reverseKey = pendingReverseKey;
+        let reverseReasons = reverseWhy;
+        if (reverseKey === undefined && axisPlan.axes.includes('reverse')) {
+          reverseKey = `axis:${[...seenFailures].sort().join('|')}`;
+          reverseReasons = ['axis_plan'];
+        }
+        const reverseRemoteFence = g.localOnly && axisPlan.escalateToHighTier;
+        const runReverse = reverseKey !== undefined && !reverseCoveredKeys.has(reverseKey) && !reverseRemoteFence;
+        if (runReverse) reverseCoveredKeys.add(reverseKey!);
+        const axes = this.axesForIteration(axisPlan.axes.filter((axis) => axis !== 'reverse' || !reverseRemoteFence), runReverse);
+        const routing = applyModelRoutingEscalation(axisPlan.modelTier, {
+          depth: n - 1,
+          failureCount: axisPlan.failureCount,
+          repeatedFailure: reverseReasons.includes('seenFailures'),
+          reframeRequired: reverseReasons.includes('arbiter_reframeRequired'),
+          uncertainty: axisPlan.uncertainty,
+          complexityScore: axisPlan.complexityScore,
+        });
+        this.recordAxisTelemetry(run, it, axes, routing.tier, [...reverseReasons, ...routing.triggers, ...axisPlan.reasons]);
         // (+) positive explore — web search only with redacted text, never for sensitive tasks
         const p = await stage(() => this.br.positive(task, goal, priors, !g.sensitive && !run.localAnalysis && !approved, deadline, control));
         it.positive = p.out; this.emitBranch(run.runId, n, it.positive);
         if (/\bollama_no_retry\b/i.test(it.positive?.llm?.error || '')) { run.status = 'escalated'; run.error = it.positive.llm.error; break; }
+        let reverseHint: string | undefined;
+        let reverseForArbiter: ReverseOut | undefined;
+        if (runReverse) {
+          const reverseMethod = (this.br as unknown as { reverse?: BranchesService['reverse'] }).reverse;
+          if (reverseMethod) {
+            const reverseOut = await stage(() => reverseMethod.call(this.br, goal, n - 1, priorIterations, deadline, control));
+            this.emitBranch(run.runId, n, reverseOut, 'reverse');
+            if (/\bollama_no_retry\b/i.test(reverseOut.llm?.error || '')) { run.status = 'escalated'; run.error = reverseOut.llm.error; break; }
+            if (/no_retry|auth_or_rate/.test(reverseOut.llm?.error || '')) remoteFenced = true;
+            if (reverseOut.parsed) {
+              it.reverse = reverseOut.parsed;
+              reverseForArbiter = reverseOut.parsed;
+              reverseHint = this.reverseProblemHint(reverseOut.parsed, priorIterations, reverseReasons);
+            } else {
+              reverseForArbiter = reverseOut as unknown as ReverseOut;
+            }
+          }
+        }
         // (=) neutral implement — sees original files plus the cumulative patch state (ARCH-04)
         const files = this.relevantFiles(task) + this.cumulativeBlock(applied);
-        const hint = [correction?.hint, workspaceHint].filter(Boolean).join('\n');
+        const hint = [reverseHint, correction?.hint, workspaceHint].filter(Boolean).join('\n');
         it.neutral = await stage(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, hint || undefined, deadline, control));
         const { files: proposed, addressedRisks } = it.neutral.parsed || {};
         if (proposed !== undefined && (!Array.isArray(proposed) ||
@@ -206,7 +255,7 @@ export class SelfFixLoopService {
         const parseErrors = [it.positive, it.neutral, it.negative]
           .filter((b) => b && (!b.llm.ok || !b.parsed)).map((b) => `${b!.branch}_parse:${b!.parseError}`);
         parseErrors.push(...patchErrors);
-        it.verdict = this.arb.judge({ iteration: n, maxIterations: maxIt, acceptScore: L.acceptScore, pos: it.positive?.parsed || null, neu: neuParsed, neg: it.negative?.parsed || null, evidence, hasTest: !!(task.mode === 'live' && task.testCommand && task.workdir), policyBlocked, parseErrors });
+        it.verdict = this.arb.judge({ iteration: n, maxIterations: maxIt, acceptScore: L.acceptScore, pos: it.positive?.parsed || null, neu: neuParsed, neg: it.negative?.parsed || null, evidence, hasTest: !!(task.mode === 'live' && task.testCommand && task.workdir), policyBlocked, parseErrors, reverse: reverseForArbiter, priorIterations });
         this.metrics.emit({ runId: run.runId, type: 'verdict', data: { n, decision: it.verdict.decision, score: it.verdict.score, failureCauses: it.verdict.failureCauses, confirmed: it.verdict.confirmedRisks, discounted: it.verdict.discountedRisks, riskStates: riskStates(run.iterations).map((s) => `${s.id}:${s.state}`), elapsedMs: Date.now() - t0, budgetMs } });
         this.persist(run);
         if (it.verdict.decision === 'accept') { run.status = 'accepted'; break; }
@@ -216,8 +265,21 @@ export class SelfFixLoopService {
           run.status = 'escalated'; run.error = 'repeated_failure_after_correction'; break;
         }
         if (it.verdict.decision === 'escalate') { run.status = 'escalated'; break; }
-        correction = seenFailures.has(signature) ? { signature, hint: this.repeatedFailureHint(it) } : undefined;
+        const reframeVerdict = it.verdict as IterationRecord['verdict'] & { reframeRequired?: boolean; repeatedFailureCauses?: string[] };
+        const repeatedFailure = seenFailures.has(signature);
+        const reframeRequired = reframeVerdict?.reframeRequired === true;
+        correction = repeatedFailure ? { signature, hint: this.repeatedFailureHint(it) } : undefined;
         seenFailures.add(signature);
+        if (repeatedFailure || reframeRequired) {
+          const repeatedCauses = reframeVerdict?.repeatedFailureCauses?.length
+            ? reframeVerdict.repeatedFailureCauses
+            : (reframeVerdict?.failureCauses || []);
+          const triggerKey = JSON.stringify([repeatedFailure ? signature : '', reframeRequired ? repeatedCauses : []]);
+          if (!reverseCoveredKeys.has(triggerKey)) {
+            reversePendingKey = triggerKey;
+            reverseTriggerReasons = [repeatedFailure ? 'seenFailures' : '', reframeRequired ? 'arbiter_reframeRequired' : ''].filter(Boolean);
+          }
+        }
         const fa = await stage(() => this.br.failureAnalysis(goal, it, correction?.hint, deadline, control));
         if (/\bollama_no_retry\b/i.test(fa?.llm?.error || '')) { run.status = 'escalated'; run.error = fa.llm.error; break; }
         it.failureAnalysis = [correction?.hint, fa.text].filter(Boolean).join('\n');
@@ -299,6 +361,45 @@ export class SelfFixLoopService {
     return JSON.stringify([[...(it.verdict?.failureCauses || [])].sort(), fileHash]);
   }
 
+  private axesForIteration(selected: AnalysisAxis[], reverseActive: boolean): AnalysisAxis[] {
+    const wanted = new Set(selected);
+    if (reverseActive) {
+      wanted.add('reverse');
+      wanted.add('causal');
+      wanted.add('alternative');
+    }
+    if (wanted.size > 1) wanted.add('synthesis');
+    return AXIS_ORDER.filter((axis) => wanted.has(axis));
+  }
+
+  private recordAxisTelemetry(run: RunRecord, it: IterationRecord, axes: AnalysisAxis[], tier: ModelTier, reasons: string[]): void {
+    it.axes = axes;
+    it.modelTier = tier;
+    const prior = run.modelTier;
+    if (!prior) {
+      run.modelTier = tier;
+      return;
+    }
+    if (TIER_RANK[tier] <= TIER_RANK[prior]) return;
+    run.modelTier = tier;
+    const axis = axes.includes('reverse') ? 'reverse' : axes.includes('causal') ? 'causal' : axes[axes.length - 1] || 'synthesis';
+    const reason = [...new Set(reasons.filter(Boolean))].slice(0, 8).join('+') || 'axis_plan';
+    run.escalations = [...(run.escalations || []), {
+      fromTier: prior, toTier: tier, reason, ts: new Date().toISOString(), axis, iteration: it.n,
+    }];
+  }
+
+  private reverseProblemHint(reverse: ReverseOut, priorIterations: IterationRecord[], reasons: string[]): string {
+    const repeated = failureReframeAssessment(priorIterations, [], reverse).repeatedCauses;
+    const causal = reverse.causalChain.slice(0, 3).map((link, index) =>
+      `Causal ${index + 1}: ${link.cause} -> ${link.effect}${link.evidence ? ` (evidence: ${link.evidence})` : ''}`);
+    return [
+      'Reverse problem-redefinition before neutral synthesis; preserve LocalGatekeeper, sandbox isolation, timeout fences, cancellation, and the configured test.',
+      ...problemRedefinitionGuidance(repeated.length ? repeated : reasons, reverse),
+      ...causal,
+    ].join('\n');
+  }
+
   private repeatedFailureHint(it: IterationRecord): string {
     const causes = it.verdict?.failureCauses || [];
     const prefix = 'Structural correction for an unchanged failure: ';
@@ -365,8 +466,8 @@ export class SelfFixLoopService {
     return parts.join('\n');
   }
 
-  private emitBranch(runId: string, n: number, b: { branch: string; llm: any; parsed: unknown; temperature: number }): void {
-    this.metrics.emit({ runId, type: 'branch', data: { n, branch: b.branch, provider: b.llm.provider, model: b.llm.model, ok: b.llm.ok, parsed: !!b.parsed, temperature: b.temperature, promptTokens: b.llm.usage.promptTokens, completionTokens: b.llm.usage.completionTokens, latencyMs: b.llm.latencyMs, error: b.llm.error } });
+  private emitBranch(runId: string, n: number, b: { branch: string; llm: any; parsed: unknown; temperature: number }, axis?: string): void {
+    this.metrics.emit({ runId, type: 'branch', data: { n, branch: axis || b.branch, provider: b.llm.provider, model: b.llm.model, ok: b.llm.ok, parsed: !!b.parsed, temperature: b.temperature, promptTokens: b.llm.usage.promptTokens, completionTokens: b.llm.usage.completionTokens, latencyMs: b.llm.latencyMs, error: b.llm.error } });
   }
 
   private relevantFiles(task: RbTask): string {

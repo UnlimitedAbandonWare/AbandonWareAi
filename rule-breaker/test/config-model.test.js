@@ -22,7 +22,8 @@ test('neutral: vramBudgetMiB <= 18000', () => {
 test('neutral: configured models are installed (ollama list)', (t) => {
   let out;
   try {
-    out = execSync('ollama list', { encoding: 'utf8', timeout: 20000 });
+    const env = { ...process.env, OLLAMA_HOST: neutral.baseUrl || process.env.OLLAMA_HOST || '' };
+    out = execSync('ollama list', { encoding: 'utf8', timeout: 20000, env });
   } catch {
     t.skip('ollama CLI unavailable');
     return;

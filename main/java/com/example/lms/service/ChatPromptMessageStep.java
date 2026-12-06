@@ -92,9 +92,7 @@ final class ChatPromptMessageStep {
         msgs.addAll(input.history().get());
         String userPreferences = promptBuilder.buildUserPreferences(ctx);
         if (!userPreferences.isBlank()) msgs.add(UserMessage.from(userPreferences));
-        // The original current question remains last; rewritten queries are retrieval inputs.
-
-        // ???ъ슜??吏덈Ц
+        // Retrieval rewrites do not replace the original question.
         msgs.add(input.currentQuestion().get());
         return new Result(msgs, instructionMessageIndex, conversationContextIndex, gctx);
     }

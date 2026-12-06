@@ -26,7 +26,12 @@ CANDIDATE_PORT = 25082
 MANAGER_PATH = ROOT / 'run/g2-runtime/manage.py'
 JAVA = Path('C:/jdk/jdk-17.0.13/bin/java.exe')
 SHA = re.compile(r'[0-9a-f]{64}')
+TERMINAL_PROVIDER_REASON = re.compile(r'(?:CHAT|PROVIDER)_HTTP_(?:401|403|429)')
 LOGIN_SECRET = 'AWX_PREVIEW_ADMIN_PASSWORD'
+PREVIEW_PROVIDER_BINDINGS = (
+    'CHATGPT_OAUTH_CREDENTIALS_FILE', 'CHATGPT_OAUTH_MODELS_FILE', 'CHATGPT_OAUTH_ACCOUNT_REF',
+    'CHATGPT_OAUTH_OWNER_HASH', 'GPT_SEARCH_BRAVE_API_KEY',
+)
 
 
 class PreviewError(RuntimeError):
@@ -150,9 +155,9 @@ def runtime_environment():
     if not os.environ.get(LOGIN_SECRET):
         raise PreviewError('OWNER_BOOTSTRAP_UNAVAILABLE')
     env['LMS_ADMIN_BOOTSTRAP_PASSWORD'] = os.environ[LOGIN_SECRET]
+    env['CHATGPT_OAUTH_REFRESH_ROOT'] = str(ROOT)
     env['APP_CONFIG_IMPORT'] = 'optional:classpath:application-llm.yaml'
-    for key in ('CHATGPT_OAUTH_CREDENTIALS_FILE', 'CHATGPT_OAUTH_MODELS_FILE', 'CHATGPT_OAUTH_ACCOUNT_REF',
-                'CHATGPT_OAUTH_OWNER_HASH', 'GPT_SEARCH_BRAVE_API_KEY'):
+    for key in PREVIEW_PROVIDER_BINDINGS:
         if value := os.environ.get('AWX_PREVIEW_' + key):
             env[key] = value
     return env
@@ -275,17 +280,29 @@ def chrome_verify(selection, port, directory, ui_only=False):
     witness = read(report)
     if (result.returncode or witness.get('buildId') != selection['buildId']
             or witness.get('status') != ('UI_ONLY_PASS' if ui_only else 'PASS')):
-        if re.fullmatch(r'(?:CHAT|PROVIDER)_HTTP_(?:401|403|429)', witness.get('reason', '')):
+        if TERMINAL_PROVIDER_REASON.fullmatch(witness.get('reason', '')):
             raise PreviewError(witness['reason'])
         raise PreviewError('PREVIEW_CHROME_GATE_FAILED')
     return witness
 
 
+def require_provider_available():
+    if (STATE / 'provider-hold.json').is_file():
+        raise PreviewError('PREVIEW_PROVIDER_AUTH_HOLD')
+
+
 def verify_candidate(selection, manager, ui_only=False):
+    if not ui_only:
+        require_provider_available()
     candidate = STATE / 'candidates' / (selection['sha256'] + '-' + uuid.uuid4().hex[:10])
     try:
         launch(selection, CANDIDATE_PORT, candidate, manager)
         return chrome_verify(selection, CANDIDATE_PORT, candidate, ui_only=ui_only)
+    except PreviewError as error:
+        reason = str(error)
+        if not ui_only and TERMINAL_PROVIDER_REASON.fullmatch(reason):
+            write(STATE / 'provider-hold.json', {'reason': reason, 'observedAt': now_text()})
+        raise
     finally:
         stop(candidate, CANDIDATE_PORT, manager)
 
@@ -313,8 +330,6 @@ def restore_database_preimage(directory, had_database):
 
 
 def activate(selection, previous, manager, rollback=False):
-    if not rollback and (STATE / 'provider-hold.json').is_file():
-        raise PreviewError('PREVIEW_PROVIDER_AUTH_HOLD')
     witness = verify_candidate(selection, manager, ui_only=rollback)
     if not rollback:
         rag_count = (witness.get('trace') or {}).get('ragCount')
@@ -379,16 +394,74 @@ def operation_lock():
 
 
 def observed_server(role, url, port, pid):
-    result = dict(role=role, url=url, pid=pid, health='UNAVAILABLE', observedAt=now_text())
+    result = dict(role=role, url=url, port=port, pid=pid, health='UNAVAILABLE', observedAt=now_text())
     try:
         _, raw = get(f'http://127.0.0.1:{port + 1}/actuator/health')
         _, info = get(f'http://127.0.0.1:{port + 1}/actuator/info')
         body = json.loads(info)
+        git_commit = ((body.get('git') or {}).get('commit') or {}).get('id')
+        if isinstance(git_commit, dict):
+            git_commit = git_commit.get('full')
         result.update(health=safe_identifier(json.loads(raw).get('status')),
-                      buildId=safe_identifier((body.get('awx') or {}).get('buildId')))
+                      buildId=safe_identifier((body.get('awx') or {}).get('buildId')),
+                      commit=safe_identifier(git_commit), buildAt=observed_time((body.get('build') or {}).get('time')))
     except (OSError, ValueError):
         pass
     return result
+
+
+def observed_time(value):
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.isoformat() if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def small_record(path, maximum):
+    try:
+        if path.resolve() == path and path.is_file() and path.stat().st_size <= maximum:
+            value = read(path)
+            if isinstance(value, dict):
+                return value
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def observed_devin_batch(run_ids):
+    root = Path.home() / 'grokbot-tools/devin-sub/runs'
+    counts = dict(registered=0, returned=0, accepted=0, alternate=0)
+    approved = set(run_id for run_id in run_ids[:20] if isinstance(run_id, str)
+                   and re.fullmatch(r'20\d{6}-\d{6}-preview-[a-z0-9-]{1,65}', run_id))
+    for run_id in approved:
+        record = small_record(root / run_id / 'sub-run.json', 128 * 1024)
+        if record.get('id') != run_id:
+            continue
+        counts['registered'] += 1
+        counts['returned'] += record.get('state') in ('NEEDS_CONFIRM', 'RETURNED', 'VERIFYING', 'COMPLETED', 'DONE')
+        counts['accepted'] += record.get('accepted') is True and record.get('acceptanceStatus') == 'PASS'
+        counts['alternate'] += bool(record.get('fallback'))
+    return counts
+
+
+def work_status():
+    work = small_record(STATE / 'work-status.json', 24 * 1024)
+    sol = work.get('solReturned')
+    entries = work.get('events')
+    run_ids = work.get('devinIds')
+    events = []
+    for item in (entries if isinstance(entries, list) else [])[:12]:
+        if not isinstance(item, dict):
+            continue
+        title, status = item.get('title'), item.get('status')
+        if isinstance(title, str) and 0 < len(title) <= 110 and status in ('PASS', 'HOLD', 'FAIL'):
+            events.append(dict(title=title, status=status, at=observed_time(item.get('at'))))
+    return dict(observedAt=now_text(), workUpdatedAt=observed_time(work.get('updatedAt')),
+                solReturned=sol if type(sol) is int and 0 <= sol <= 5 else None,
+                devin=observed_devin_batch(run_ids if isinstance(run_ids, list) else []), events=events)
 
 
 def refresh(action):
@@ -449,12 +522,17 @@ def refresh(action):
                 result['result'] = 'ROLLED_BACK' if action == 'rollback' else 'APPLIED'
         except PreviewError as error:
             result['result'] = str(error)
-            if re.fullmatch(r'(?:CHAT|PROVIDER)_HTTP_(?:401|403|429)', str(error)):
-                write(STATE / 'provider-hold.json', {'reason': str(error), 'observedAt': now_text()})
         except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
             result['result'] = 'PREVIEW_REFRESH_FAILED'
     result.update(appliedAt=selection.get('appliedAt'), previousBuild=(selection.get('previous') or {}).get('buildId'),
                   devCycle=selection.get('devCycle'))
+    result['work'] = work_status()
+    if action == 'tick':
+        names = (LOGIN_SECRET, *('AWX_PREVIEW_' + key for key in PREVIEW_PROVIDER_BINDINGS))
+        result['bindingPresence'] = {
+            'observedAt': now_text(),
+            'present': {name: bool(os.environ.get(name)) for name in names},
+        }
     result['servers'] = []
     for role, url, port in (('DEV', 'http://127.0.0.1:18190/chat', 18190),
                             ('PREVIEW', 'http://localhost:25080/chat', PORT),
@@ -514,9 +592,12 @@ def main():
         if args.action in ('verify-local', 'verify-live-local'):
             if args.jar is None or not args.sha256 or not args.jar.resolve().is_relative_to(ROOT):
                 cli.error('verify-local requires a project artifact and --sha256')
+            ui_only = args.action == 'verify-local'
+            if not ui_only:
+                require_provider_available()
             manager = runtime_manager()
             staged = stage(args.jar.resolve(), args.sha256, manager)
-            report = verify_candidate(staged, manager, ui_only=args.action == 'verify-local')
+            report = verify_candidate(staged, manager, ui_only=ui_only)
         else:
             report = refresh(args.action)
     print(json.dumps(report, ensure_ascii=True))

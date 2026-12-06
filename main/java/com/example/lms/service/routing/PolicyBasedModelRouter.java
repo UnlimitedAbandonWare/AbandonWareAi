@@ -515,12 +515,25 @@ public class PolicyBasedModelRouter implements ModelRouter {
             default -> 0.40;
         };
 
-        if (v == RouteSignal.Verbosity.VERBOSE || maxTok >= 1800) {
+        String constraintComplexity = java.util.Objects.toString(
+                TraceStore.get("chat.routing.constraint.complexity"), "");
+        if ("HIGH".equals(constraintComplexity)) {
+            // Preserve HIGH analytical complexity even when verbosity is BRIEF ("짧게 비교해 줘")
+            complexity = Math.max(complexity, 0.72);
+        } else if ("MEDIUM".equals(constraintComplexity)) {
+            complexity = Math.max(complexity, 0.52);
+        } else if ("LOW".equals(constraintComplexity)) {
+            // Do NOT inflate LOW-complexity casual empathy/transform merely because output is VERBOSE
+            complexity = Math.min(complexity, 0.45);
+        } else if (i != RouteSignal.Intent.REWRITE && (v == RouteSignal.Verbosity.VERBOSE || maxTok >= 1800)) {
             complexity = Math.max(complexity, 0.70);
         }
 
+        boolean verbosePromotesQuality = v == RouteSignal.Verbosity.VERBOSE
+                && !"LOW".equals(constraintComplexity)
+                && i != RouteSignal.Intent.REWRITE;
         RouteSignal.Preference pref = (highRisk || i == RouteSignal.Intent.LATEST_TECH
-                || v == RouteSignal.Verbosity.VERBOSE)
+                || verbosePromotesQuality)
                         ? RouteSignal.Preference.QUALITY
                         : RouteSignal.Preference.BALANCED;
 

@@ -1481,6 +1481,35 @@ class FrictionHardeningTest(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             self.assertEqual(json.loads(record.read_text())["runId"], "x")
 
+    def test_run_record_syncs_complete_payload_before_replacing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "run.json"
+            real_sync, real_replace = runner.os.fsync, Path.replace
+            steps = []
+
+            def sync(fd):
+                temporary = record.with_name("run.json.tmp")
+                self.assertEqual(json.loads(temporary.read_text(encoding="utf-8")), {"runId": "new"})
+                real_sync(fd)
+                steps.append("sync")
+
+            def replace(source, destination):
+                self.assertEqual(steps, ["sync"])
+                return real_replace(source, destination)
+
+            with patch.object(runner.os, "fsync", side_effect=sync), patch.object(Path, "replace", replace):
+                runner.write_run_record(record, {"runId": "new"})
+            self.assertEqual(runner.load_run(record.parent)["runId"], "new")
+
+    def test_run_record_sync_failure_keeps_last_published_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "run.json"
+            runner.write_run_record(record, {"runId": "previous"})
+            with patch.object(runner.os, "fsync", side_effect=OSError("synthetic sync failure")):
+                with self.assertRaisesRegex(OSError, "synthetic sync failure"):
+                    runner.write_run_record(record, {"runId": "new"})
+            self.assertEqual(runner.load_run(record.parent)["runId"], "previous")
+
     def test_run_record_replace_persistent_denial_still_surfaces(self):
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "run.json"

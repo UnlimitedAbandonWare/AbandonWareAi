@@ -71,21 +71,42 @@ public final class ChatRelationEvidenceStep {
             RagEvidenceAttributionService attribution, long availableMillis) {
         var guard = GuardContextHolder.get();
         if (blockWebSearch || guard != null && (guard.isSensitiveTopic() || guard.isWebRateLimited()
-                || guard.planBool("privacy.boundary.block-web-search", false))
-                || input == null || input.size() < 2 || availableMillis < 400
-                || attribution == null || Thread.currentThread().isInterrupted()
-                || !brave.isEnabled() || brave.isQuotaExhausted() || brave.isCoolingDown()) return input;
+                || guard.planBool("privacy.boundary.block-web-search", false))) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "privacy_or_rate_limited");
+            return input;
+        }
+        if (input == null || input.size() < 2) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "insufficient_input");
+            return input;
+        }
+        if (availableMillis < 400 || attribution == null || Thread.currentThread().isInterrupted()) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "insufficient_budget");
+            return input;
+        }
+        if (!brave.isEnabled() || brave.isQuotaExhausted() || brave.isCoolingDown()) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "brave_unavailable");
+            return input;
+        }
         var budget = SelfAskSearchBudget.current();
-        if (budget == null) return input;
+        if (budget == null) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "missing_search_budget");
+            return input;
+        }
 
         var citations = attribution.priorTurnCitableEvidence(citationQuery, input);
         var lanes = attribution.relationPassages(citations, input, List.of(), List.of());
         var graph = ChatRelationReasoning.build(question, List.of(), lanes);
-        if (graph == null || !graph.hasPublicEvidenceGap()) return input;
+        if (graph == null || !graph.hasPublicEvidenceGap()) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "no_public_evidence_gap");
+            return input;
+        }
         List<String> allowedHosts = officialHosts == null || officialHosts.isEmpty()
                 ? admittedHosts(citations, input) : officialHosts;
         Queries queries = queries(citations, allowedHosts);
-        if (queries == null || !budget.tryRelationPair(queries.support(), queries.refute())) return input;
+        if (queries == null || !budget.tryRelationPair(queries.support(), queries.refute())) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "no_query_or_pair_budget");
+            return input;
+        }
 
         long started = System.nanoTime();
         long roundMillis = Math.min(availableMillis, MAX_ROUND_MS);
@@ -94,14 +115,23 @@ public final class ChatRelationEvidenceStep {
         Future<Direction> support = null;
         Future<Direction> refute = null;
         try {
-            support = submit(queries.support(), queries.host(), deadline);
-            refute = submit(queries.refute(), queries.host(), deadline);
+            support = submit(queries.support(), queries.host(), "SUPPORT", deadline);
+            refute = submit(queries.refute(), queries.host(), "REFUTE", deadline);
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "none");
+            com.example.lms.service.chat.ChatRunExecutionContext.reportExecutionEvent(
+                    new com.example.lms.dto.ChatStreamEvent.ExecutionEventSignal(
+                            "SEARCH_STARTED", "STARTED", "retrieval:graph_rag", null, null, null,
+                            System.currentTimeMillis(), null, null, "relation_evidence_expand", null, null,
+                            "확보된 단서 사이의 관계 그래프 후속 근거를 탐색하고 있습니다."));
             Direction positive = await(support, deadline);
             Direction negative = await(refute, deadline);
             String trace = ChatRelationReasoning.TRACE;
             TraceStore.put(trace + "supportSearch", positive.outcome().name());
             TraceStore.put(trace + "refuteSearch", negative.outcome().name());
             return merge(input, positive.documents(), negative.documents());
+        } catch (java.util.concurrent.RejectedExecutionException rex) {
+            TraceStore.put(ChatRelationReasoning.TRACE + "expandSkipReason", "executor_rejected");
+            return input;
         } finally {
             deadline.cancel();
             if (support != null && !support.isDone()) support.cancel(true);
@@ -150,14 +180,14 @@ public final class ChatRelationEvidenceStep {
                 .map(URI::getHost).distinct().limit(4).toList();
     }
 
-    private Future<Direction> submit(String query, String host, TimeBudget deadline) {
+    private Future<Direction> submit(String query, String host, String direction, TimeBudget deadline) {
         var parent = TraceStore.context();
         var child = new ConcurrentHashMap<String, Object>();
         child.put(SelfAskSearchBudget.REQUEST_TRACE_KEY, SelfAskSearchBudget.current());
         child.put("web.boundedRoute", true);
         try {
             TraceStore.installContext(child);
-            return executor.submitCancellable(() -> search(query, host, deadline), null);
+            return executor.submitCancellable(() -> search(query, host, direction, deadline), null);
         } catch (RejectedExecutionException busy) {
             return null;
         } finally {
@@ -165,7 +195,7 @@ public final class ChatRelationEvidenceStep {
         }
     }
 
-    private Direction search(String query, String host, TimeBudget deadline) {
+    private Direction search(String query, String host, String direction, TimeBudget deadline) {
         if (deadline.expired() || Thread.currentThread().isInterrupted()) return new Direction(Outcome.DEADLINE);
         var previous = TimeBudgetContext.scopedBudget();
         try {
@@ -175,7 +205,7 @@ public final class ChatRelationEvidenceStep {
                 return new Direction(deadline.expired() ? Outcome.DEADLINE : Outcome.UNAVAILABLE);
             }
             List<Content> docs = result.snippets() == null ? List.of() : result.snippets().stream()
-                    .map(snippet -> asContent(snippet, host)).filter(java.util.Objects::nonNull)
+                    .map(snippet -> asContent(snippet, host, direction)).filter(java.util.Objects::nonNull)
                     .limit(RESULTS_PER_DIRECTION).toList();
             return new Direction(docs.isEmpty() ? Outcome.EMPTY : Outcome.FOUND, docs);
         } finally {
@@ -199,6 +229,10 @@ public final class ChatRelationEvidenceStep {
     }
 
     static Content asContent(String raw, String host) {
+        return asContent(raw, host, "SUPPORT");
+    }
+
+    static Content asContent(String raw, String host, String direction) {
         if (raw == null) return null;
         int locator = raw.lastIndexOf("\nURL: ");
         if (locator < 0) return null;
@@ -208,8 +242,16 @@ public final class ChatRelationEvidenceStep {
         String text = raw.substring(0, locator).strip();
         if (text.length() < 40) return null;
         String url = link.toASCIIString();
+        String normDir = "REFUTE".equalsIgnoreCase(direction) ? "REFUTE" : "SUPPORT";
         return Content.from(TextSegment.from(text.substring(0, Math.min(text.length(), 700)),
-                Metadata.from(Map.of("url", url, "source", url, "provider", "brave"))));
+                Metadata.from(Map.of(
+                        "url", url,
+                        "source", url,
+                        "provider", "brave",
+                        "relation_graph", "true",
+                        "relation_direction", normDir,
+                        "graphPath", "relation_graph:" + normDir.toLowerCase(Locale.ROOT),
+                        "retrieval_source", "relation_graph"))));
     }
 
     @SafeVarargs
@@ -218,21 +260,31 @@ public final class ChatRelationEvidenceStep {
         var texts = new HashSet<String>();
         var merged = new ArrayList<>(originals);
         for (Content doc : originals) {
-            seen.add(contentIdentity(doc));
+            String baseLocator = contentIdentity(doc);
+            seen.add(baseLocator + (isRefuteDirection(doc) ? "#REFUTE" : "#BASE"));
             texts.add(doc.textSegment().text().strip());
         }
         for (List<Content> branch : branches) {
             for (Content doc : branch) {
                 String locator = contentIdentity(doc);
+                String slotKey = locator + (isRefuteDirection(doc) ? "#REFUTE" : "#BASE");
                 String text = doc.textSegment().text().strip();
-                if (!seen.contains(locator) && !texts.contains(text)) {
-                    seen.add(locator);
+                if (!locator.isEmpty() && !seen.contains(slotKey) && !texts.contains(text)) {
+                    seen.add(slotKey);
                     texts.add(text);
                     merged.add(doc);
                 }
             }
         }
         return merged.size() == originals.size() ? originals : List.copyOf(merged);
+    }
+
+    private static boolean isRefuteDirection(Content doc) {
+        if (doc == null || doc.textSegment() == null || doc.textSegment().metadata() == null) {
+            return false;
+        }
+        Object dir = doc.textSegment().metadata().toMap().get("relation_direction");
+        return dir != null && "REFUTE".equalsIgnoreCase(String.valueOf(dir).strip());
     }
 
     public static boolean validSearchOutcome(Object value) {

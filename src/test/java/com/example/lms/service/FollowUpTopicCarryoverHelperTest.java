@@ -243,6 +243,27 @@ class FollowUpTopicCarryoverHelperTest {
     }
 
     @Test
+    void bareStoryAttributesUseEarlierUserTopicEvenWhenPriorAnswerWasWithheld() {
+        String title = "별빛 기록관";
+        List<String> history = List.of("User: " + title + "이 뭐냐?", "Assistant: 정보를 찾을 수 없습니다.",
+                "User: 주인공은 누구야?", "Assistant: 정보를 찾을 수 없습니다.");
+        for (String query : List.of("주인공은 누구야?", "줄거리는 어떻게 돼?", "처음 방영한 게 언제야?",
+                "원작 작가는 누구야?", "그럼 원작 저자는 누구예요?", "줄거리를 좀 더 자세히 알려줘",
+                "처음에 언제 방영했어?", "원작은 뭐야?")) {
+            assertTrue(FollowUpTopicCarryoverHelper.isFollowUpQuery(query), query);
+            assertEquals(title, FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                    query, null, history, null), query);
+            assertNull(FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(query, null, List.of(), null), query);
+            assertFalse(FollowUpTopicCarryoverHelper.isPriorAttributeFollowUp(query), query);
+        }
+
+        for (String query : List.of("라일라는 누구야?", "별의 지도 주인공은 누구야?", "주제 바꿔서 라일라는 누구야?")) {
+            assertFalse(FollowUpTopicCarryoverHelper.isFollowUpQuery(query), query);
+            assertNull(FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(query, null, history, null), query);
+        }
+    }
+
+    @Test
     void explicitTopicSwitchesDropOldSubjectAcrossAllDomains() {
         List<String> priorHistory = List.of(
                 "User: 원신에서 베스나는 누구냐?",

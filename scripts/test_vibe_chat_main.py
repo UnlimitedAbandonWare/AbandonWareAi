@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from unittest.mock import DEFAULT, patch
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 from test_vibe_chat_refresh import manager
@@ -417,6 +418,24 @@ class MainRefreshTest(unittest.TestCase):
         self.assertEqual((committed['pid'], committed['release']), (3, str(self.old_release)))
         self.assertNotIn('vibeBuildStartedAt', committed)
 
+    def test_mismatched_public_jar_rolls_back_before_commit(self):
+        def start(role, release, **_):
+            if release == self.new_release:
+                manager.save(self.base / 'main.json', self.new)
+                return self.new
+            return self.restored
+
+        self.mock['start'].side_effect = start
+        self.mock['same'].side_effect = (True, True, False, True)
+        self.mock['ready'].side_effect = (self.new, self.restored)
+        self.mock['run_browser_verify'].return_value = {'verdict': 'PASS', 'jarSha256': 'b' * 64}
+        self.mock['verify_release'].return_value['jarSha256'] = 'a' * 64
+        with self.assertRaisesRegex(RuntimeError, 'public-promotion-jar-mismatch'):
+            manager.promote(boot_jar='tested.jar', expected='a' * 64, build_started_at=self.build_time,
+                            browser_verify=True, require_exact_jar=True)
+        self.assertEqual(manager.read(self.base / 'current.json')['release'], str(self.old_release))
+        self.assertEqual(manager.read(self.base / 'transaction.json')['phase'], 'rolled-back')
+
     def promote_browser(self):
         return manager.promote(boot_jar='tested.jar', expected='sha',
                                build_started_at=self.build_time, browser_verify=True)
@@ -576,6 +595,19 @@ class BrowserVerifyHookTest(unittest.TestCase):
 
 
 class ChatAssetProofTest(unittest.TestCase):
+    def test_candidate_access_boundary_cannot_latch_main_recovery(self):
+        with TemporaryDirectory() as tmp, patch.object(manager, 'BASE', Path(tmp)):
+            boundary = HTTPError('http://127.0.0.1:19950/chat', 403, 'forbidden', {}, None)
+            with patch.object(manager.urllib.request, 'urlopen', side_effect=boundary):
+                with self.assertRaisesRegex(RuntimeError, 'http-access-boundary-403'):
+                    manager.fetch(19951, '/actuator/info')
+            with patch.object(manager.urllib.request, 'build_opener') as opener:
+                opener.return_value.open.side_effect = boundary
+                with self.assertRaisesRegex(RuntimeError, 'http-access-boundary-403'):
+                    manager.fetch_chat('/chat', 19950)
+            self.assertEqual(manager.read(Path(tmp) / 'candidate-access-boundary.json')['code'], 403)
+            self.assertFalse((Path(tmp) / 'access-boundary.json').exists())
+
     script_url = '/js/chat.js?v=release-2'
     content = b'chat asset'
 
@@ -730,6 +762,348 @@ class ChatAssetGateTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'required-chat-asset-invalid'):
                 manager.prove_chat_asset(None, release, self.page(refs))
             fetch.assert_not_called()
+
+
+class ManagedDescendantAndRecordTest(unittest.TestCase):
+    def test_launch_record_attaches_pid_start_and_release_jar_sha(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            run_dir = base / 'run-1'
+            run_dir.mkdir(parents=True)
+            argfile = run_dir / 'java.args'
+            argfile.write_text('-Dfoo=bar\n', encoding='utf-8')
+            manager.save(run_dir / 'process-meta.json', {'pid': 555, 'pidStart': 134000000000000000})
+            release = base / 'releases' / 'boot-abc'
+            release.mkdir(parents=True)
+            jar_sha = 'c' * 64
+            manager.save(release / 'manifest.json', {'kind': manager.BOOT_KIND, 'jarSha256': jar_sha})
+            rec = manager.launch_record(
+                'dev', run_dir, base, release, {'args': []},
+                intent={'argHash': 'h', 'started': '2026-12-05T00:00:00Z'},
+                receipt={'pid': 555, 'commandLine': 'java @java.args'},
+            )
+            self.assertEqual(rec['pidStart'], 134000000000000000)
+            self.assertEqual(rec['jarSha256'], jar_sha)
+            self.assertEqual(rec['releaseId'], 'boot-abc')
+
+    def test_stop_cleans_verified_descendants_after_root_exit(self):
+        desc = [{'pid': 9001, 'name': 'node.exe', 'startTicks': 12345}]
+        rec = {'pid': 8000, 'port': None, 'commandLine': 'java'}
+        with patch.object(manager, '_capture_descendants', return_value=desc), \
+                patch.object(manager, 'terminate_owned_process') as term_root, \
+                patch.object(manager, 'same', return_value=True), \
+                patch.object(manager, 'process', side_effect=[{'ProcessId': 8000}, None]), \
+                patch.object(manager, '_terminate_verified_descendants') as term_desc:
+            manager.stop(rec, graceful=False)
+        term_root.assert_called_once_with(rec, descendants=desc)
+        term_desc.assert_called_once_with(desc)
+
+    def test_stop_fails_when_descendant_cleanup_times_out_and_stop_main_cleans_descendants(self):
+        desc = [{'pid': 9001, 'name': 'node.exe', 'startTicks': 12345}]
+        rec = {'pid': 8000, 'port': None, 'commandLine': 'java'}
+        with patch.object(manager, '_capture_descendants', return_value=desc), \
+                patch.object(manager, 'terminate_owned_process'), \
+                patch.object(manager, 'same', return_value=True), \
+                patch.object(manager, 'process', side_effect=[{'ProcessId': 8000}, None]), \
+                patch.object(manager, '_terminate_verified_descendants',
+                             return_value=[{'pid': 9001, 'result': 'timeout'}]):
+            with self.assertRaises(RuntimeError) as ctx:
+                manager.stop(rec, graceful=False)
+            self.assertEqual(str(ctx.exception), 'owned-descendant-stop-timeout')
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            manager.save(base / 'main.json', {'pid': 8000, 'commandLine': 'java'})
+            with patch.object(manager, 'BASE', base), \
+                    patch.object(manager, 'main_port_owners', side_effect=[{18180: [8000]}, {18180: []}]), \
+                    patch.object(manager, 'process', side_effect=[{'ProcessId': 8000}, None]), \
+                    patch.object(manager, 'same', return_value=True), \
+                    patch.object(manager, '_capture_descendants', return_value=desc) as cap_desc, \
+                    patch.object(manager, 'private_console'), \
+                    patch.object(manager, '_terminate_verified_descendants',
+                                 return_value=[{'pid': 9001, 'result': 'terminated'}]) as term_desc:
+                res = manager.stop_main(dry_run=False)
+            self.assertTrue(res['stopped'])
+            cap_desc.assert_called_once()
+            term_desc.assert_called_once_with(desc)
+
+    def test_win32_terminate_verified_refuses_pid_reuse_and_protects_caddy(self):
+        import os, subprocess, sys
+        if os.name != 'nt':
+            self.skipTest('Windows handle termination test')
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        try:
+            ticks = manager._win32_start_ticks(proc.pid)
+            self.assertIsNotNone(ticks)
+            self.assertEqual(manager._win32_terminate_verified(proc.pid, expected_ticks=ticks + 1), 'pid-reused')
+            self.assertIsNone(proc.poll())
+            res = manager._terminate_verified_descendants([
+                {'pid': proc.pid, 'name': 'caddy.exe', 'startTicks': ticks},
+            ])
+            self.assertEqual(res, [{'pid': proc.pid, 'result': 'protected-image'}])
+            self.assertIsNone(proc.poll())
+            self.assertEqual(manager._win32_terminate_verified(proc.pid, expected_ticks=ticks), 'terminated')
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+class RetryDescendantCleanupTest(unittest.TestCase):
+    def test_stop_dev_retry_after_root_exit_and_descendant_timeout_fails_then_cleans_up(self):
+        desc = [{'pid': 9101, 'name': 'node.exe', 'startTicks': 44444}]
+        rec = {
+            'pid': 5100,
+            'role': 'dev',
+            'port': 18190,
+            'runId': 'dev-retry-1',
+            'created': '2026-12-05T00:00:00Z',
+            'commandLine': 'java',
+        }
+        root_alive = {'value': True}
+        live_proc = {'pid': 5100, 'created': '2026-12-05T00:00:00Z', 'commandLine': 'java'}
+        try:
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                state = base / 'dev.json'
+                manager.save(state, rec)
+                term_seq = [
+                    [{'pid': 9101, 'result': 'timeout'}],
+                    [{'pid': 9101, 'result': 'timeout'}],
+                    [{'pid': 9101, 'result': 'terminated'}],
+                ]
+
+                def kill_root(*_args, **_kwargs):
+                    root_alive['value'] = False
+                    return {'forced': False}
+
+                with patch.object(manager, 'BASE', base), \
+                        patch.object(manager, 'process', side_effect=lambda pid: live_proc if root_alive['value'] else None), \
+                        patch.object(manager, 'same', side_effect=lambda p, r: bool(p)), \
+                        patch.object(manager, 'private_console'), \
+                        patch.object(manager, 'dev_port_owners', return_value={18190: [], 18191: [], 18192: []}), \
+                        patch.object(manager, '_capture_descendants', return_value=desc), \
+                        patch.object(manager, 'terminate_owned_process', side_effect=kill_root), \
+                        patch.object(manager, '_terminate_verified_descendants',
+                                     side_effect=lambda ds: term_seq.pop(0)):
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_dev()
+                    self.assertFalse(root_alive['value'])
+                    self.assertEqual(manager.read(state).get('pendingDescendants'), desc)
+
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_dev()
+
+                    out = manager.stop_dev()
+                    self.assertTrue(out['stopped'])
+                    self.assertFalse(out['alreadyStopped'])
+                    self.assertTrue(out['cleanedPendingDescendants'])
+                    self.assertNotIn('pendingDescendants', manager.read(state))
+
+                    idle = manager.stop_dev()
+                    self.assertTrue(idle['alreadyStopped'])
+        finally:
+            manager._PENDING_DESCENDANTS_MEM.clear()
+
+    def test_stop_main_retry_after_root_exit_and_descendant_timeout_fails_then_cleans_up(self):
+        desc = [{'pid': 9202, 'name': 'node.exe', 'startTicks': 55555}]
+        rec = {
+            'pid': 5200,
+            'role': 'main',
+            'port': 18180,
+            'runId': 'main-retry-1',
+            'created': '2026-12-05T00:00:00Z',
+            'commandLine': 'java',
+            'ready': True,
+        }
+        root_alive = {'value': True}
+        live_proc = {'pid': 5200, 'created': '2026-12-05T00:00:00Z', 'commandLine': 'java'}
+        try:
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                state = base / 'main.json'
+                manager.save(state, rec)
+                term_seq = [
+                    [{'pid': 9202, 'result': 'timeout'}],
+                    [{'pid': 9202, 'result': 'timeout'}],
+                    [{'pid': 9202, 'result': 'terminated'}],
+                ]
+
+                def kill_root(*_args, **_kwargs):
+                    root_alive['value'] = False
+                    return {'forced': False}
+
+                with patch.object(manager, 'BASE', base), \
+                        patch.object(manager, 'process', side_effect=lambda pid: live_proc if root_alive['value'] else None), \
+                        patch.object(manager, 'same', side_effect=lambda p, r: bool(p)), \
+                        patch.object(manager, 'private_console'), \
+                        patch.object(manager, 'main_port_owners', return_value={18180: [], 18181: [], 18182: []}), \
+                        patch.object(manager, '_capture_descendants', return_value=desc), \
+                        patch.object(manager, 'terminate_owned_process', side_effect=kill_root), \
+                        patch.object(manager, '_terminate_verified_descendants',
+                                     side_effect=lambda ds: term_seq.pop(0)):
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_main(dry_run=False)
+                    self.assertFalse(root_alive['value'])
+                    self.assertEqual(manager.read(state).get('pendingDescendants'), desc)
+
+                    dry = manager.stop_main(dry_run=True)
+                    self.assertFalse(dry['stopped'])
+                    self.assertTrue(dry['wouldStop'])
+                    self.assertEqual(dry['pendingDescendants'], 1)
+
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_main(dry_run=False)
+
+                    out = manager.stop_main(dry_run=False)
+                    self.assertTrue(out['stopped'])
+                    self.assertFalse(out['alreadyStopped'])
+                    self.assertTrue(out['cleanedPendingDescendants'])
+                    self.assertNotIn('pendingDescendants', manager.read(state))
+
+                    idle = manager.stop_main(dry_run=False)
+                    self.assertTrue(idle['alreadyStopped'])
+        finally:
+            manager._PENDING_DESCENDANTS_MEM.clear()
+
+    def test_stop_main_force_fallback_descendant_timeout_persists_pending_and_cleans_on_retry(self):
+        desc = [{'pid': 9303, 'name': 'node.exe', 'startTicks': 66666}]
+        rec = {
+            'pid': 5300,
+            'role': 'main',
+            'port': 18180,
+            'runId': 'main-force-retry-1',
+            'created': '2026-12-05T00:00:00Z',
+            'commandLine': 'java',
+            'ready': True,
+        }
+        root_alive = {'value': True}
+        live_proc = {'pid': 5300, 'created': '2026-12-05T00:00:00Z', 'commandLine': 'java'}
+        try:
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                state = base / 'main.json'
+                manager.save(state, rec)
+                term_seq = [
+                    [{'pid': 9303, 'result': 'timeout'}],
+                    [{'pid': 9303, 'result': 'timeout'}],
+                    [{'pid': 9303, 'result': 'terminated'}],
+                ]
+
+                def force_kill_with_real_desc_check(r, descendants=None):
+                    root_alive['value'] = False
+                    manager._ensure_descendants_stopped(descendants)
+
+                with patch.object(manager, 'BASE', base), \
+                        patch.object(manager, 'process', side_effect=lambda pid: live_proc if root_alive['value'] else None), \
+                        patch.object(manager, 'same', side_effect=lambda p, r: bool(p)), \
+                        patch.object(manager, 'private_console'), \
+                        patch.object(manager, 'main_port_owners', return_value={18180: [], 18181: [], 18182: []}), \
+                        patch.object(manager, '_capture_descendants', return_value=desc), \
+                        patch.object(manager, 'terminate_owned_process', side_effect=force_kill_with_real_desc_check), \
+                        patch.object(manager, '_terminate_verified_descendants',
+                                     side_effect=lambda ds: term_seq.pop(0)):
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_main(dry_run=False, grace_seconds=0)
+                    self.assertFalse(root_alive['value'])
+                    self.assertEqual(manager.read(state).get('pendingDescendants'), desc)
+
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_main(dry_run=False)
+
+                    out = manager.stop_main(dry_run=False)
+                    self.assertTrue(out['stopped'])
+                    self.assertFalse(out['alreadyStopped'])
+                    self.assertTrue(out['cleanedPendingDescendants'])
+                    self.assertNotIn('pendingDescendants', manager.read(state))
+        finally:
+            manager._PENDING_DESCENDANTS_MEM.clear()
+
+    def test_descendant_cleanup_refuses_when_win32_image_lookup_fails(self):
+        import ctypes, os
+        if os.name != 'nt':
+            self.skipTest('Windows FILETIME check test')
+        fake_k = type('FakeKernel32', (), {})()
+        called_term = []
+        fake_k.OpenProcess = lambda *a: 123
+        fake_k.GetProcessTimes = lambda *a: 1
+        fake_k.WaitForSingleObject = lambda *a: 1
+        fake_k.QueryFullProcessImageNameW = lambda *a: 0
+        fake_k.TerminateProcess = lambda *a: called_term.append(a) or 1
+        fake_k.CloseHandle = lambda *a: 1
+        with patch.object(ctypes, 'WinDLL', return_value=fake_k):
+            res = manager._terminate_verified_descendants(
+                [{'pid': 77778, 'startTicks': 12345, 'name': 'node.exe'}],
+            )
+        self.assertEqual(res, [{'pid': 77778, 'result': 'identity-unproven'}])
+        self.assertEqual(called_term, [])
+
+    def test_stop_main_retains_identity_unproven_descendant_until_cleaned(self):
+        desc = [{'pid': 9404, 'name': 'node.exe', 'startTicks': 88888}]
+        rec = {
+            'pid': 5400,
+            'role': 'main',
+            'port': 18180,
+            'runId': 'main-unproven-1',
+            'created': '2026-12-05T00:00:00Z',
+            'commandLine': 'java',
+            'ready': True,
+        }
+        root_alive = {'value': True}
+        live_proc = {'pid': 5400, 'created': '2026-12-05T00:00:00Z', 'commandLine': 'java'}
+        try:
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                state = base / 'main.json'
+                manager.save(state, rec)
+                term_seq = [
+                    [{'pid': 9404, 'result': 'identity-unproven'}],
+                    [{'pid': 9404, 'result': 'terminated'}],
+                ]
+
+                def kill_root(*_args, **_kwargs):
+                    root_alive['value'] = False
+                    return {'forced': False}
+
+                with patch.object(manager, 'BASE', base), \
+                        patch.object(manager, 'process', side_effect=lambda pid: live_proc if root_alive['value'] else None), \
+                        patch.object(manager, 'same', side_effect=lambda p, r: bool(p)), \
+                        patch.object(manager, 'private_console'), \
+                        patch.object(manager, 'main_port_owners', return_value={18180: [], 18181: [], 18182: []}), \
+                        patch.object(manager, '_capture_descendants', return_value=desc), \
+                        patch.object(manager, 'terminate_owned_process', side_effect=kill_root), \
+                        patch.object(manager, '_terminate_verified_descendants',
+                                     side_effect=lambda ds: term_seq.pop(0)):
+                    with self.assertRaisesRegex(RuntimeError, 'owned-descendant-stop-timeout'):
+                        manager.stop_main(dry_run=False)
+                    self.assertEqual(manager.read(state).get('pendingDescendants'), desc)
+
+                    out = manager.stop_main(dry_run=False)
+                    self.assertTrue(out['stopped'])
+                    self.assertTrue(out['cleanedPendingDescendants'])
+                    self.assertNotIn('pendingDescendants', manager.read(state))
+        finally:
+            manager._PENDING_DESCENDANTS_MEM.clear()
+
+    def test_openprocess_access_denied_fails_closed_while_err87_is_already_exited(self):
+        import ctypes, os
+        from unittest.mock import Mock
+        if os.name != 'nt':
+            self.skipTest('Windows OpenProcess error code test')
+        child = [{'pid': 77780, 'name': 'node.exe', 'startTicks': 12345}]
+
+        def run_with_err(err_code):
+            fake_k = Mock()
+            fake_k.OpenProcess.return_value = 0
+            fake_k.GetLastError.return_value = err_code
+            with patch.object(ctypes, 'WinDLL', return_value=fake_k):
+                ctypes.set_last_error(0)
+                return manager._terminate_verified_descendants(child)
+
+        self.assertEqual(run_with_err(5), [{'pid': 77780, 'result': 'identity-unproven'}])
+        self.assertEqual(run_with_err(87), [{'pid': 77780, 'result': 'already-exited'}])
 
 
 if __name__ == '__main__':

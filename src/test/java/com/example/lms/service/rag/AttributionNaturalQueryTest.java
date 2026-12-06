@@ -278,6 +278,117 @@ class AttributionNaturalQueryTest {
     }
 
     @Test
+    void dynamicIdentityCoverageKeepsExactNameAcrossSingleSyllableSpacing() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String first = "https://example.org/repertoire";
+        String second = "https://example.net/catalog";
+        var web = List.of(
+                webDoc(first, "푸른 밤 극장(Blue Night Theatre)은 실내 공연을 여는 극장입니다."),
+                webDoc(second, "푸른밤극장은 소규모 연극을 상연합니다."),
+                webDoc("https://example.edu/guide", "푸른 전망대와 다른 지역의 극장이 별도 시설입니다."));
+
+        for (String question : List.of("푸른밤극장이 뭐냐?", "푸른 밤 극장이 뭐냐?")) {
+            var result = service.promoteForPromptDetailed(question, web, List.of(), List.of(),
+                    QueryDomain.GENERAL, false);
+
+            assertEquals(3, result.webCitableLocatorCount(), question);
+            assertEquals(List.of(first, second), result.evidence().stream().map(RagEvidenceMetadata::source).toList(),
+                    question);
+        }
+    }
+
+    @Test
+    void detachedParticleResolvesOnlyTheWholeTitleInSourceBodies() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String first = "https://example.org/repertoire";
+        String second = "https://example.net/catalog";
+        var web = List.of(
+                webDoc(first, "흰 구름 마을은 어린이 소설입니다."),
+                webDoc(second, "흰구름마을은 시골에서 벌어진 일을 다룹니다."),
+                webDoc("https://example.edu/guide", "흰 구름 전망대와 인근 마을은 다른 장소입니다."));
+
+        for (String question : List.of("흰 구름 마을이 뭐야?", "흰 구름 마을 이 뭐야?", "흰구름마을 은 뭐야?")) {
+            var result = service.promoteForPromptDetailed(question, web, List.of(), List.of(),
+                    QueryDomain.GENERAL, false);
+            assertEquals(List.of(first, second), result.evidence().stream().map(RagEvidenceMetadata::source).toList(),
+                    question);
+        }
+        var typo = service.promoteForPromptDetailed("흰 구룬 마을 이 뭐야?", web, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(List.of(), typo.evidence());
+    }
+
+    @Test
+    void detachedParticleDoesNotChooseBetweenTwoDocumentedTitles() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String question = "흰 구름 마을 이 뭐야?";
+        var shortTitle = List.of(webDoc("https://example.org/novel", "흰 구름 마을은 어린이 소설입니다."),
+                webDoc("https://example.net/novel", "흰구름마을은 시골 마을을 배경으로 합니다."));
+        var literalTitle = List.of(webDoc("https://example.org/film", "‘흰 구름 마을 이’는 단편 영화입니다."),
+                webDoc("https://example.net/film", "단편 영화 ‘흰 구름 마을 이’가 상영됩니다."));
+        var mixed = java.util.stream.Stream.concat(shortTitle.stream(), literalTitle.stream()).toList();
+
+        var literal = service.promoteForPromptDetailed(question, literalTitle, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(2, literal.evidence().size());
+
+        var ambiguous = service.promoteForPromptDetailed(question, mixed, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED, ambiguous.reason());
+        assertEquals(List.of(), ambiguous.evidence());
+    }
+
+    @Test
+    void detachedParticleDoesNotMistakeAStandaloneCompactTitleForTheShorterTitle() {
+        requireTwoSources();
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        String question = "흰 구름 마을 이 뭐야?";
+        var films = List.of(webDoc("https://example.org/film", "흰 구름 마을이\n단편 영화 소개입니다."),
+                webDoc("https://example.net/film", "흰구름마을이\n단편 영화 상영 정보입니다."));
+        var books = List.of(webDoc("https://example.org/novel", "흰 구름 마을이 주 무대인 어린이 소설입니다."),
+                webDoc("https://example.net/novel", "흰구름마을은 시골 마을을 배경으로 합니다."));
+
+        var literal = service.promoteForPromptDetailed(question, films, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(List.of("https://example.org/film", "https://example.net/film"),
+                literal.evidence().stream().map(RagEvidenceMetadata::source).toList());
+
+        var mixed = java.util.stream.Stream.concat(films.stream(), books.stream()).toList();
+        var ambiguous = service.promoteForPromptDetailed(question, mixed, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED, ambiguous.reason());
+        assertEquals(List.of(), ambiguous.evidence());
+    }
+
+    @Test
+    void dynamicIdentityRejectionRemainsDistinctFromMissingWebLocators() {
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        var coverage = mock(EvidenceGate.class);
+        when(coverage.hasSufficientCoverage("별빛시민회관", List.of(), List.of(), List.of(),
+                false, QueryDomain.GENERAL)).thenReturn(true);
+        var attribution = new RagEvidenceAttributionService(coverage, new CitationGate(false), null);
+        String question = "별빛 시민회관이 뭐냐?";
+        var wrongEntities = List.of(
+                webDoc("https://example.org/center", "Starlight Science Center hosts workshops."),
+                webDoc("https://example.net/road", "별빛시민회관길은 도로 이름입니다."));
+
+        var rejected = attribution.promoteForPromptDetailed(question, wrongEntities, List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY, rejected.status());
+        assertEquals(2, rejected.webCitableLocatorCount());
+        assertEquals(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED, rejected.reason());
+        assertEquals(List.of(), rejected.evidence());
+
+        var noLocator = attribution.promoteForPromptDetailed(question, List.of(), List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+        assertEquals(0, noLocator.webCitableLocatorCount());
+        assertEquals(RagEvidenceAttributionService.PromotionReason.NO_CITABLE_LOCATOR, noLocator.reason());
+    }
+
+    @Test
     void punctuationCannotReuseOneOccurrenceAcrossTwoAnchorGroups() {
         var result = serviceWithThreshold(0.55).promoteForPromptDetailed("젯슨(Jetson) Jetson.Jetson",
                 List.of(webDoc("https://example.org/spec", "Jetson is described in the specification.")),

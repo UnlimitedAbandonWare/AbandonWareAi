@@ -369,6 +369,48 @@ class SkillRoutingCasesTest(unittest.TestCase):
         self.assertGreater(len(names), 0)
         self.assertEqual(len(names), len(set(names)))
 
+    def test_default_index_has_zero_missing_skills(self):
+        installed = {p.parent.name for p in (ROOT / ".agents/skills").glob("*/SKILL.md") if p.is_file()}
+        refs: list[tuple[str, str]] = []
+        for fam_name, fam in (_INDEX.get("families") or {}).items():
+            for sk in (fam.get("skills") or []):
+                if sk:
+                    refs.append((f"family:{fam_name}", sk))
+        ap = _INDEX.get("auto_promote") or {}
+        for sk in (ap.get("invariant_guards") or []):
+            if sk:
+                refs.append(("auto_promote.invariant_guards", sk))
+        for tier_name in ("tier1_tactical", "tier2_strategic"):
+            t = ap.get(tier_name) or {}
+            for k in ("primary_skill", "optional_skill"):
+                if t.get(k):
+                    refs.append((f"auto_promote.{tier_name}.{k}", t[k]))
+        for sk in (_INDEX.get("direct_call_only") or []):
+            if sk:
+                refs.append(("direct_call_only", sk))
+        fb = _INDEX.get("fallback") or {}
+        for k in ("primary_skill", "optional_skill"):
+            if fb.get(k):
+                refs.append((f"fallback.{k}", fb[k]))
+        for item in (_INDEX.get("intents") or []):
+            iname = item.get("intent", "?")
+            for k in ("primary_skill", "optional_skill"):
+                if item.get(k):
+                    refs.append((f"intent:{iname}.{k}", item[k]))
+        missing = [(where, sk) for where, sk in refs if sk not in installed]
+        self.assertEqual(missing, [], f"Dangling skills in skills-intent-index.yaml: {missing}")
+        bs = route("brief sequencer")
+        self.assertNotEqual(bs.get("status"), "error")
+        self.assertIn(bs.get("primary"), installed)
+
+    def test_default_index_parses_with_builtin_mini_yaml_fallback(self):
+        raw_text = (ROOT / router.DEFAULT_INDEX).read_text(encoding="utf-8-sig")
+        mini_parsed = router._mini_yaml(raw_text)
+        self.assertIsInstance(mini_parsed, dict)
+        self.assertEqual(len(mini_parsed.get("intents") or []), len(_INDEX.get("intents") or []))
+        res = router.resolve(mini_parsed, "brief sequencer", ROOT)
+        self.assertEqual(res.get("primary"), "demo1-devin-source-orchestrator")
+
 
 class StackFitRoutingCasesTest(unittest.TestCase):
     def test_nest_introduction_routes_to_stack_fit(self):

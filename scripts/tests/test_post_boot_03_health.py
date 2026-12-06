@@ -645,6 +645,130 @@ class PostBoot03HealthEvaluationTest(unittest.TestCase):
         )
         self.assertEqual('aligned', aligned['alignment'])
 
+    def _devin_probe(self):
+        return FakeProbe(
+            [],
+            [],
+            {},
+            boot_age=10000.0,
+            scheduled_tasks={
+                'DevinDispatchWatch': {'exists': True, 'state': 'Ready', 'enabled': True, 'lastResult': 0},
+            },
+        )
+
+    def test_devin_healthy_idle_with_backlog_confirm_only_is_healthy(self):
+        probe = self._devin_probe()
+        pool = {
+            'ok': True,
+            'tickerAlive': 41360,
+            'states': {'NEEDS_CONFIRM': 184, 'DELIVERY_UNKNOWN': 59},
+            'activeByProvider': {},
+            'devin': {'hostActive': 0, 'accountPaused': False, 'nextEligibleAtUtc': None},
+        }
+        outcome = {'exitCode': 0, 'stdout': json.dumps(pool), 'stderr': '', 'elapsedMs': 5}
+        with mock.patch.object(pbh, 'run_probe_command', return_value=outcome):
+            report, service = self.build_one('devin', probe)
+        self.assertEqual(pbh.STATUS_HEALTHY, service['status'])
+        self.assertTrue(service.get('idleConfirmed'))
+        self.assertEqual(0, service['matchingProcessCount'])
+        self.assertEqual(0, pbh.compute_exit_code(report))
+
+    def test_devin_valid_pool_hold_is_auth_hold_not_process_missing(self):
+        now = time.time()
+        probe = self._devin_probe()
+        pool = {
+            'ok': True,
+            'tickerAlive': 41360,
+            'states': {'PENDING': 2},
+            'activeByProvider': {},
+            'devin': {'hostActive': 0, 'accountPaused': True, 'nextEligibleAtUtc': utc_iso(now + 120)},
+        }
+        outcome = {'exitCode': 0, 'stdout': json.dumps(pool), 'stderr': '', 'elapsedMs': 5}
+        with mock.patch.object(pbh, 'run_probe_command', return_value=outcome):
+            report, service = self.build_one('devin', probe)
+        self.assertEqual(pbh.STATUS_AUTH, service['status'])
+        self.assertEqual(pbh.USABILITY_AUTH_OR_RATE_HOLD, service['classification'])
+        self.assertEqual('devin-sub-pool-status', service['hold']['source'])
+        self.assertNotIn(service['status'], ('foreign_port_conflict', 'timeout', 'listener_missing', 'process_missing', 'http_error', 'identity_unverified', 'probe_error'))
+        self.assertEqual(2, pbh.compute_exit_code(report))
+
+    def test_devin_expired_hold_or_pool_error_stays_process_missing(self):
+        now = time.time()
+        probe = self._devin_probe()
+        expired_pending = {
+            'ok': True,
+            'tickerAlive': 41360,
+            'states': {'PENDING': 1},
+            'activeByProvider': {},
+            'devin': {'hostActive': 0, 'accountPaused': False, 'nextEligibleAtUtc': utc_iso(now - 60)},
+        }
+        for outcome in (
+            {'exitCode': 0, 'stdout': json.dumps(expired_pending), 'stderr': '', 'elapsedMs': 5},
+            {'exitCode': 1, 'stdout': '', 'stderr': 'failed', 'elapsedMs': 5},
+        ):
+            with mock.patch.object(pbh, 'run_probe_command', return_value=outcome):
+                report, service = self.build_one('devin', probe)
+            self.assertEqual(pbh.STATUS_PROCESS_MISSING, service['status'])
+            self.assertEqual(2, pbh.compute_exit_code(report))
+
+    def test_devin_queued_runnable_work_without_process_stays_process_missing(self):
+        probe = self._devin_probe()
+        pool = {
+            'ok': True,
+            'tickerAlive': 41360,
+            'states': {'DISPATCHING': 1},
+            'activeByProvider': {'devin': 0},
+            'devin': {'hostActive': 0, 'accountPaused': False, 'nextEligibleAtUtc': None},
+        }
+        outcome = {'exitCode': 0, 'stdout': json.dumps(pool), 'stderr': '', 'elapsedMs': 5}
+        with mock.patch.object(pbh, 'run_probe_command', return_value=outcome):
+            report, service = self.build_one('devin', probe)
+        self.assertEqual(pbh.STATUS_PROCESS_MISSING, service['status'])
+        self.assertEqual(2, pbh.compute_exit_code(report))
+
+    def test_devin_incomplete_invalid_or_expired_paused_pool_rejects_idle_and_hold(self):
+        now = time.time()
+        probe = self._devin_probe()
+        bad_payloads = [
+            {'ok': True},
+            {
+                'ok': True,
+                'states': {'PENDING': 0},
+                'activeByProvider': {},
+                'devin': {'hostActive': None, 'accountPaused': False, 'nextEligibleAtUtc': None},
+            },
+            {
+                'ok': True,
+                'states': {'PENDING': 'bad'},
+                'activeByProvider': {},
+                'devin': {'hostActive': 0, 'accountPaused': False, 'nextEligibleAtUtc': None},
+            },
+            {
+                'ok': True,
+                'states': {'PENDING': 0},
+                'activeByProvider': {},
+                'devin': {'hostActive': 0, 'accountPaused': True, 'nextEligibleAtUtc': utc_iso(now - 60)},
+            },
+            {
+                'ok': True,
+                'states': {'PENDING': 0},
+                'activeByProvider': {},
+                'devin': {'hostActive': None, 'accountPaused': False, 'nextEligibleAtUtc': utc_iso(now + 120)},
+            },
+            {
+                'ok': True,
+                'states': {'PENDING': 'bad'},
+                'activeByProvider': {},
+                'devin': {'hostActive': 0, 'accountPaused': False, 'nextEligibleAtUtc': utc_iso(now + 120)},
+            },
+        ]
+        for payload in bad_payloads:
+            outcome = {'exitCode': 0, 'stdout': json.dumps(payload), 'stderr': '', 'elapsedMs': 5}
+            with mock.patch.object(pbh, 'run_probe_command', return_value=outcome):
+                report, service = self.build_one('devin', probe)
+            self.assertEqual(pbh.STATUS_PROCESS_MISSING, service['status'], payload)
+            self.assertEqual(2, pbh.compute_exit_code(report))
+
 
 class PostBoot03CliTest(unittest.TestCase):
     def test_json_cli_output_is_machine_readable_and_tier_filter_selects(self):

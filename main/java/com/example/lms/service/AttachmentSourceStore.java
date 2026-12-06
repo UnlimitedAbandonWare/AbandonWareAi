@@ -185,6 +185,11 @@ public class AttachmentSourceStore {
         return Boolean.TRUE.equals(transactions.execute(tx->{
             var row=rows.findForUpdate(id).orElse(null);
             if(!matches(scope,row)||row.getSourceRevision()!=revision||row.getUnitsJson()==null)return false;
+            if (row.getConsentEpoch() != scope.consentEpoch()) {
+                row.setGraphState("NOT_INDEXED");
+                row.setVectorState("NOT_INDEXED");
+                row.setFailureReason("");
+            }
             row.setConsentEpoch(scope.consentEpoch());rows.saveAndFlush(row);return true;
         }));
     }
@@ -200,11 +205,17 @@ public class AttachmentSourceStore {
             return Optional.ofNullable(action.apply(snapshot(row)));
         });
     }
-    public void recordIndex(String id,long revision,String graph,String vector,String reason){
+    public void recordIndex(GeneralGraphScope scope, String id, long revision,
+                            String graph, String vector, String reason) {
         transactions.executeWithoutResult(tx->rows.findForUpdate(id).ifPresent(row->{
-            if(live(row)&&row.getSourceRevision()==revision){
-                row.setGraphState(graph);row.setVectorState(vector);row.setFailureReason(reason);rows.saveAndFlush(row);
+            if (!matches(scope, row) || row.getConsentEpoch() != scope.consentEpoch()
+                    || row.getSourceRevision() != revision || row.getUnitsJson() == null) return;
+            if (graph != null) row.setGraphState(graph);
+            if (vector != null && !("QUEUED".equals(vector) && "READY".equals(row.getVectorState()))) {
+                row.setVectorState(vector);
             }
+            if (reason != null) row.setFailureReason(reason);
+            rows.saveAndFlush(row);
         }));
     }
 }

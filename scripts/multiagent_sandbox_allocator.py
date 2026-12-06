@@ -49,6 +49,12 @@ CORE_SERVICE_PORTS = {
     18191: "interview/dev management",
     18192: "interview/dev netty",
     19950: "isolated candidate verification",
+    19951: "isolated candidate management",
+    19952: "isolated candidate netty",
+    25080: "private preview server",
+    25081: "private preview management",
+    25082: "private preview candidate server",
+    25083: "private preview candidate management",
 }
 FOREIGN_SHARED_PORTS = {
     80: "caddy http reverse proxy",
@@ -56,6 +62,7 @@ FOREIGN_SHARED_PORTS = {
     3000: "foreign node/dev tooling",
     11434: "ollama llm",
     11435: "ollama embedding",
+    18290: "node dist/main runtime",
     18310: "rationale hub",
     18790: "memhub / g2-preview conflict port",
 }
@@ -219,14 +226,46 @@ def validate_port_number(value: Any) -> int:
 
 
 def tcp_port_free(port: int, host: str = "127.0.0.1") -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if host != "127.0.0.1":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name == "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((host, int(port)))
+        except OSError:
+            return False
+        finally:
+            sock.close()
+        return True
+    probes: list[socket.socket] = []
     try:
-        sock.bind((host, int(port)))
-    except OSError:
-        return False
+        for family, bind_host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET, "127.0.0.1")):
+            s = socket.socket(family, socket.SOCK_STREAM)
+            if os.name == "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                s.bind((bind_host, int(port)))
+                s.close()
+            except OSError:
+                s.close()
+                return False
+        if getattr(socket, "has_ipv6", False):
+            s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            try:
+                if os.name == "nt":
+                    s6.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                if hasattr(socket, "IPV6_V6ONLY"):
+                    s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s6.bind(("::", int(port)))
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (10047, 97):
+                    return False
+            finally:
+                s6.close()
+        return True
     finally:
-        sock.close()
-    return True
+        for p in probes:
+            p.close()
 
 
 def worktree_name(worker: str) -> str:
@@ -420,16 +459,235 @@ class MultiAgentSandboxAllocator:
                  registry_path: Path | str | None = DEFAULT_REGISTRY,
                  ephemeral_start: int = EPHEMERAL_START,
                  ephemeral_end: int = EPHEMERAL_END,
-                 probe_system: bool = True):
+                 probe_system: bool = True,
+                 agent_lease_store: Path | str | None = None):
         self.store = AllocationStore(store)
         self.worktree_root = Path(worktree_root)
         self.central_store = Path(central_store) if central_store else None
         self.registry_path = Path(registry_path) if registry_path else None
+        if agent_lease_store is not None:
+            self.agent_lease_store: Path | None = Path(agent_lease_store)
+        elif Path(store).resolve() == DEFAULT_STORE.resolve():
+            self.agent_lease_store = REPO_ROOT / "var" / "agent-port-lease"
+        else:
+            self.agent_lease_store = Path(store).resolve().parent / "agent-port-lease"
         self.ephemeral_start = validate_port_number(ephemeral_start)
         self.ephemeral_end = validate_port_number(ephemeral_end)
         if self.ephemeral_start > self.ephemeral_end:
             raise AllocationError("ephemeral-range-invalid")
         self.probe_system = bool(probe_system)
+
+    @contextmanager
+    def _lease_alloc_lock(self):
+        """Acquire agent-port-lease alloc.lock AFTER store.mutex() (strict lock order)."""
+        if self.agent_lease_store is None:
+            yield
+            return
+        self.agent_lease_store.mkdir(parents=True, exist_ok=True)
+        lock_path = self.agent_lease_store / "alloc.lock"
+        handle = open(lock_path, "a+b")
+        locked = False
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() < 1:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise AllocationError("lease-lock-busy", 3)
+                        time.sleep(0.02)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                locked = True
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            handle.close()
+
+    def inspect_lease_store(self, now: datetime | None = None,
+                            probe_ports: list[int] | tuple[int, ...] = ()) -> dict[str, Any]:
+        """Classify agent-port-lease records and probed external listeners into all 7 canonical states."""
+        by_state: dict[str, list[dict[str, Any]]] = {
+            "active_in_use": [],
+            "released_clean": [],
+            "expired_pending_reap": [],
+            "cleanup_pending": [],
+            "corrupt_or_incomplete": [],
+            "occupied_external": [],
+            "ownership_unprovable": [],
+        }
+        held: dict[int, dict[str, Any]] = {}
+        seen_external: set[int] = set()
+
+        def _record_external_if_busy(port_num: int) -> bool:
+            if not self.probe_system or port_num in held or port_num in seen_external:
+                return False
+            if not tcp_port_free(port_num):
+                seen_external.add(port_num)
+                by_state["occupied_external"].append({
+                    "port": port_num,
+                    "owner": None,
+                    "leaseId": None,
+                    "state": "external-listener",
+                    "classification": "occupied_external",
+                })
+                return True
+            return False
+
+        if self.agent_lease_store is None:
+            for p_cand in probe_ports:
+                _record_external_if_busy(int(p_cand))
+            return {"held": held, "byState": by_state}
+        folder = self.agent_lease_store / "leases"
+        idx_path = self.agent_lease_store / "port-index.json"
+        idx_entries: dict[str, Any] = {}
+        if idx_path.is_file():
+            try:
+                idx_doc = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise AllocationError("lease-store-unreadable", 3) from exc
+            if not isinstance(idx_doc, dict) or not isinstance(idx_doc.get("entries", {}), dict):
+                raise AllocationError("lease-store-unreadable", 3)
+            idx_entries = idx_doc.get("entries") or {}
+        if not folder.is_dir():
+            for p_cand in probe_ports:
+                _record_external_if_busy(int(p_cand))
+            return {"held": held, "byState": by_state}
+        now = now or utc_now()
+        known_states = {
+            "reserved", "starting", "running", "unhealthy",
+            "stopped", "released", "expired", "failed", "cleanup_pending",
+        }
+
+        def _valid_port(raw: Any) -> int | None:
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                p_int = int(raw)
+            except (TypeError, ValueError):
+                return None
+            return p_int if 1 <= p_int <= 65535 else None
+
+        def _hold(port_num: int, owner_val: Any, lease_id_val: str, state_val: Any, category: str) -> None:
+            row = {
+                "port": port_num,
+                "owner": owner_val,
+                "leaseId": lease_id_val,
+                "state": state_val,
+                "classification": category,
+            }
+            by_state[category].append(row)
+            held[port_num] = row
+
+        for path in sorted(folder.glob("apl-*.json")):
+            stem = path.stem
+            idx_row = idx_entries.get(stem) if isinstance(idx_entries.get(stem), dict) else None
+            idx_port = _valid_port(idx_row.get("port")) if idx_row else None
+            idx_owner = idx_row.get("owner") if idx_row else None
+            try:
+                lease = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                if idx_port is not None:
+                    _hold(idx_port, idx_owner, stem, "corrupt", "corrupt_or_incomplete")
+                    continue
+                raise AllocationError("lease-store-unreadable", 3) from exc
+            if not isinstance(lease, dict):
+                if idx_port is not None:
+                    _hold(idx_port, idx_owner, stem, "corrupt", "corrupt_or_incomplete")
+                    continue
+                raise AllocationError("lease-store-unreadable", 3)
+
+            doc_port = _valid_port(lease.get("port"))
+            if idx_port is not None and doc_port is not None and idx_port != doc_port:
+                raise AllocationError("lease-store-unreadable", 3)
+
+            lease_id = lease.get("leaseId")
+            owner = lease.get("owner")
+            session = lease.get("session")
+            service = lease.get("service")
+            state = lease.get("state")
+
+            if state == "cleanup_pending":
+                eff_port = doc_port if doc_port is not None else idx_port
+                if eff_port is None:
+                    raise AllocationError("lease-store-unreadable", 3)
+                _hold(eff_port, owner or idx_owner, stem, state, "cleanup_pending")
+                continue
+
+            has_required = (
+                isinstance(lease_id, str) and lease_id == stem
+                and isinstance(owner, str) and bool(owner.strip())
+                and isinstance(session, str) and bool(session.strip())
+                and isinstance(service, str) and bool(service.strip())
+                and isinstance(state, str) and state in known_states
+                and doc_port is not None
+            )
+            if not has_required:
+                if idx_port is not None:
+                    _hold(idx_port, owner or idx_owner, stem, state or "corrupt", "corrupt_or_incomplete")
+                    continue
+                raise AllocationError("lease-store-unreadable", 3)
+
+            assert doc_port is not None
+            pid_val = lease.get("pid")
+            if state in {"stopped", "released", "expired"}:
+                if pid_val is not None:
+                    _hold(doc_port, owner, stem, state, "ownership_unprovable")
+                elif _record_external_if_busy(doc_port):
+                    pass
+                else:
+                    by_state["released_clean"].append({
+                        "port": doc_port, "owner": owner, "leaseId": stem,
+                        "state": state, "classification": "released_clean",
+                    })
+                continue
+
+            if state == "failed":
+                category = "ownership_unprovable" if pid_val is not None else "expired_pending_reap"
+                _hold(doc_port, owner, stem, state, category)
+                continue
+
+            # state in {"reserved", "starting", "running", "unhealthy"}
+            if state in {"running", "unhealthy"} and pid_val is None:
+                _hold(doc_port, owner, stem, state, "ownership_unprovable")
+                continue
+            exp = parse_iso(lease.get("expiresAt"))
+            if exp is not None and exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp is None:
+                _hold(doc_port, owner, stem, state, "ownership_unprovable")
+            elif exp <= now:
+                _hold(doc_port, owner, stem, state, "expired_pending_reap")
+            else:
+                _hold(doc_port, owner, stem, state, "active_in_use")
+
+        for p_cand in probe_ports:
+            _record_external_if_busy(int(p_cand))
+        return {"held": held, "byState": by_state}
+
+    def _active_lease_ports(self, now: datetime | None = None,
+                            probe_ports: list[int] | tuple[int, ...] = ()) -> dict[int, dict[str, Any]]:
+        return self.inspect_lease_store(now, probe_ports=probe_ports)["held"]
 
     def reserved_ports(self) -> dict[int, dict[str, Any]]:
         return default_reserved_ports(self.registry_path)
@@ -448,7 +706,9 @@ class MultiAgentSandboxAllocator:
         return sorted(set(ports))
 
     def _port_conflicts(self, doc: dict[str, Any], worker: str, ports: list[int],
-                        reserved: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+                        reserved: dict[int, dict[str, Any]],
+                        lease_held: dict[int, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        lease_held = lease_held or {}
         active_ports: dict[int, str] = {}
         for alloc in self._active_allocations(doc):
             if str(alloc.get("worker") or "") == worker:
@@ -457,19 +717,26 @@ class MultiAgentSandboxAllocator:
                 active_ports[int(port)] = str(alloc.get("worker") or "")
         conflicts = [{"reason": "port-allocated", "port": p, "owner": active_ports[p]}
                      for p in ports if p in active_ports]
+        conflicts += [{"reason": "lease-allocated", "port": p, "owner": lease_held[p].get("owner")}
+                      for p in ports if p in lease_held]
         conflicts += [{"reason": "reserved-port", "port": p,
                        "reserved": reserved[p]} for p in ports if p in reserved]
         if self.probe_system:
             conflicts += [{"reason": "port-system-busy", "port": p}
-                          for p in ports if p not in active_ports and p not in reserved
-                          and not tcp_port_free(p)]
+                          for p in ports if p not in active_ports and p not in lease_held
+                          and p not in reserved and not tcp_port_free(p)]
         return conflicts
 
     def _select_ports(self, doc: dict[str, Any], worker: str, explicit: list[int],
-                      port_count: int, owned: list[int], reserved: dict[int, dict[str, Any]]) -> tuple[list[int], list[dict[str, Any]]]:
-        owned_set = sorted(set(int(p) for p in owned))
+                      port_count: int, owned: list[int], reserved: dict[int, dict[str, Any]],
+                      lease_held: dict[int, dict[str, Any]] | None = None) -> tuple[list[int], list[dict[str, Any]]]:
+        lease_held = lease_held or {}
+        owned_set = [
+            p for p in sorted(set(int(p) for p in owned))
+            if p not in reserved and p not in lease_held
+        ]
         requested_new = [p for p in explicit if p not in owned_set]
-        conflicts = self._port_conflicts(doc, worker, requested_new, reserved)
+        conflicts = self._port_conflicts(doc, worker, requested_new, reserved, lease_held)
         if conflicts:
             return [], conflicts
         final = sorted(set(owned_set) | set(explicit))
@@ -477,6 +744,7 @@ class MultiAgentSandboxAllocator:
         if desired < len(final):
             desired = len(final)
         used = {int(p) for alloc in self._active_allocations(doc) for p in alloc.get("ports") or []}
+        used.update(lease_held.keys())
         while len(final) < desired:
             found = None
             for port in range(self.ephemeral_start, self.ephemeral_end + 1):
@@ -512,9 +780,11 @@ class MultiAgentSandboxAllocator:
                     "reason": str(err)}, err.code
         now = utc_now()
         try:
-            with self.store.mutex():
+            with self.store.mutex(), self._lease_alloc_lock():
                 doc = self.store.load()
                 reaped = reap_allocations(doc, now)
+                lease_diag = self.inspect_lease_store(now, probe_ports=explicit)
+                lease_held = lease_diag["held"]
                 existing = next((a for a in doc["allocations"] if a.get("worker") == worker), None)
                 if existing is not None:
                     old_run = str(existing.get("runId") or "")
@@ -531,7 +801,7 @@ class MultiAgentSandboxAllocator:
                             "conflicts": central_conflicts}, 7
                 owned = [int(p) for p in (existing or {}).get("ports") or []]
                 final_ports, port_conflicts = self._select_ports(
-                    doc, worker, explicit, int(port_count), owned, reserved)
+                    doc, worker, explicit, int(port_count), owned, reserved, lease_held)
                 if port_conflicts:
                     self.store.save(doc)
                     return {"schemaVersion": SCHEMA, "status": "conflict",
@@ -601,7 +871,7 @@ class MultiAgentSandboxAllocator:
             worker = require_worker_id(worker)
         except AllocationError as err:
             return {"schemaVersion": SCHEMA, "status": "error", "reason": str(err)}, err.code
-        with self.store.mutex():
+        with self.store.mutex(), self._lease_alloc_lock():
             doc = self.store.load()
             reap_allocations(doc)
             alloc = next((a for a in doc["allocations"] if a.get("worker") == worker), None)
@@ -623,15 +893,25 @@ class MultiAgentSandboxAllocator:
                     "wasHeld": bool(alloc), "released": released}, 0
 
     def status(self, include_reserved: bool = True) -> dict[str, Any]:
-        with self.store.mutex():
+        with self.store.mutex(), self._lease_alloc_lock():
             doc = self.store.load()
             reaped = reap_allocations(doc)
             if reaped:
                 self.store.save(doc)
+            try:
+                lease_diag = self.inspect_lease_store()
+                lease_summary: dict[str, Any] = {
+                    "ok": True,
+                    "heldPorts": len(lease_diag["held"]),
+                    "countsByState": {k: len(v) for k, v in lease_diag["byState"].items()},
+                }
+            except AllocationError as exc:
+                lease_summary = {"ok": False, "reason": str(exc)}
         out = dict(doc)
         out["store"] = str(self.store.dir)
         out["counts"] = {"allocations": len(doc.get("allocations") or []),
                          "portsAllocated": sum(len(a.get("ports") or []) for a in doc.get("allocations") or [])}
+        out["leaseStore"] = lease_summary
         if include_reserved:
             out["reservedPorts"] = _json_safe_port_map(self.reserved_ports())
         return out
@@ -640,6 +920,8 @@ class MultiAgentSandboxAllocator:
         doc = self.status(include_reserved=False)
         reserved = self.reserved_ports()
         issues: list[dict[str, Any]] = []
+        if not (doc.get("leaseStore") or {}).get("ok", True):
+            issues.append({"reason": doc["leaseStore"].get("reason") or "lease-store-unreadable"})
         seen_ports: dict[int, str] = {}
         seen_hosts: dict[str, str] = {}
         seen_worktrees: dict[str, str] = {}

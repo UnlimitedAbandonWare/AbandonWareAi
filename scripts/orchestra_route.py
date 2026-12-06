@@ -250,16 +250,21 @@ def overlap_warnings(root, store, sig):
                 other = load_json(path)
             except (OSError, ValueError):
                 continue
-            if other.get("id") == sig.get("id") or \
+            if not isinstance(other, dict) or other.get("id") == sig.get("id") or \
                     other.get("status") in ("done", "dropped", "archive"):
                 continue
+            if not isinstance(other.get("files"), list):
+                continue
             hits = sorted(mine & {f.replace("\\", "/").casefold()
-                                  for f in (other.get("files") or [])})
+                                  for f in other["files"] if isinstance(f, str)})
             if hits:
+                native = other.get("nativeProfile")
                 warnings.append({"type": "signal-overlap",
                                  "otherId": other.get("id"),
                                  "otherFrom": other.get("from"),
                                  "otherStatus": other.get("status"),
+                                 **({"otherNativeDirect": True} if isinstance(native, dict)
+                                    and native.get("role") == "direct" else {}),
                                  "files": hits,
                                  "suggestion": "같은 줄기로 묶거나 순서 정하기"})
     return warnings
@@ -394,6 +399,9 @@ def _grok_cli_auto_disabled(root, now=None):
 def decide(root, store, sig, rules, grokbot_absent=False, now=None):
     if git_memory_only(sig):
         return {"lane": "ASK_USER", "routable": False, "reasons": [GIT_MEMORY_RESTORE_REQUIRED]}
+    if "nativeProfile" in sig:
+        return {"lane": "ASK_USER", "routable": False,
+                "reasons": ["native-profile-requires-manual-continuation"]}
     chain = stem_signals(root, store, sig)
     text = " ".join(str(sig.get(k) or "") for k in ("summary", "notes"))
     reasons = []

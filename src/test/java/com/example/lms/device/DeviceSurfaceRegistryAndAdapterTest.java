@@ -305,6 +305,38 @@ class DeviceSurfaceRegistryAndAdapterTest {
         assertTrue(DeviceSurfaceKind.fromId(null).isEmpty());
     }
 
+    @Test
+    void gatewayPublicCatalogExposesCanonicalRedactedHubLinks() {
+        DeviceSurfaceGatewayService gateway = new DeviceSurfaceGatewayService();
+        Map<String, Object> catalog = gateway.publicCatalog();
+        assertEquals("awx.device-surfaces.v1", catalog.get("schemaVersion"));
+        assertEquals("/chat", catalog.get("primaryEndpoint"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> links = (List<Map<String, Object>>) catalog.get("hubLinks");
+        assertEquals(11, links.size());
+        List<String> ids = links.stream().map(m -> String.valueOf(m.get("id"))).toList();
+        assertTrue(ids.containsAll(List.of(
+                "mrbd-fold6-main",
+                "mrbd-lens-settings",
+                "fold6-companion",
+                "mrbd-receiver-preview",
+                "mrbd-conversate",
+                "even-g2-connect",
+                "even-g2-test",
+                "even-g2-hub",
+                "even-g2-draft",
+                "dabark-voice",
+                "services-overview")));
+        for (Map<String, Object> link : links) {
+            String href = String.valueOf(link.get("href"));
+            assertTrue(href.startsWith("/"), "Same-origin path expected: " + href);
+            assertFalse(String.valueOf(link.get("implementationState")).isBlank());
+            assertFalse(link.keySet().stream()
+                    .map(String::toLowerCase)
+                    .anyMatch(k -> k.contains("token") || k.contains("secret") || k.contains("key")));
+        }
+    }
+
     // ---------- helpers ----------
 
     private static DeviceSurfaceAdapter stubAdapter(String surfaceId, int priority) {

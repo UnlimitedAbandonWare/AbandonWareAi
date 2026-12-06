@@ -940,7 +940,7 @@ final class ChatStreamSignalBuilder {
                 }
                 ok |= "OK".equals(row.outcome());
                 error |= "ERROR".equals(row.outcome());
-                empty |= "ZERO".equals(row.outcome()) || "FILTER_ZERO".equals(row.outcome()) || "UNKNOWN".equals(row.outcome());
+                empty |= "ZERO".equals(row.outcome()) || "FILTER_ZERO".equals(row.outcome());
                 skipped |= "NOT_RUN".equals(row.outcome());
             }
             if (error && ok) {
@@ -976,7 +976,7 @@ final class ChatStreamSignalBuilder {
                 String outcome = safeString(row.get("outcome"));
                 ok |= "OK".equals(outcome);
                 error |= "ERROR".equals(outcome);
-                empty |= "ZERO".equals(outcome) || "FILTER_ZERO".equals(outcome) || "UNKNOWN".equals(outcome);
+                empty |= "ZERO".equals(outcome) || "FILTER_ZERO".equals(outcome);
                 skipped |= "NOT_RUN".equals(outcome);
             }
             if (error && ok) {
@@ -1244,6 +1244,9 @@ final class ChatStreamSignalBuilder {
                                                boolean observedFallbackRecovery, String boundaryFailure,
                                                String failure, String disabledReason, String debugReason,
                                                String copilotReason, String failureTag) {
+        if ("unverified".equals(lowerSafe(value(meta, "finalAnswer.releaseStatus")))) {
+            return "warn";
+        }
         if (observedFallbackRecovery) {
             return finalizing ? "active" : "done";
         }
@@ -1270,12 +1273,12 @@ final class ChatStreamSignalBuilder {
                                                String observedModelReason, String boundaryFailure, String failure,
                                                String disabledReason, String debugReason, String copilotReason,
                                                String failureTag) {
-        if (observedFallbackRecovery) {
-            return firstNonBlank(observedModelReason, "fallback_recovery");
-        }
         if ("warn".equals(status)) {
             return firstNonBlank(verificationReason(meta), boundaryFailure, failure, disabledReason,
                     debugReason, copilotReason, failureTag, "verification_or_recovery_failure");
+        }
+        if (observedFallbackRecovery) {
+            return firstNonBlank(observedModelReason, "fallback_recovery");
         }
         if ("done".equals(status)) {
             return firstNonBlank(verificationReason(meta), "verification_release_observed");

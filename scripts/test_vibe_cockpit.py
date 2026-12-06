@@ -314,6 +314,23 @@ class SolVerify2CockpitRegressionTest(unittest.TestCase):
             for marker in ("secretModel99", "sk-abcdef1234567890", "SYNTHETIC_SECRET_v1"):
                 self.assertNotIn(marker, blob)
 
+    def test_collect_can_skip_chat_http_probe_and_render_safely(self):
+        from scripts import vibe_cockpit as mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            paths = make_fixture(root, time.time())
+            with contextlib.ExitStack():
+                d = mod.collect(paths, now=time.time(), probe_chat=False)
+            self.assertEqual({"status": "not-run"}, d["chat"])
+            rendered = "\n".join(mod.render(d, 12))
+            self.assertIn("chat:18180   not-run", rendered)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.main(["--root", str(root), "--home", str(paths["codex_home"].parent),
+                               "--tools", str(root / "tools"), "--no-chat"])
+            self.assertEqual(0, rc)
+            self.assertIn("chat:18180   not-run", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

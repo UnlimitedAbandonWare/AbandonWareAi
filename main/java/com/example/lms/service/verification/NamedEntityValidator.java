@@ -60,16 +60,23 @@ public class NamedEntityValidator {
     private static final String DOTTED_VERSION = "[vV]?\\d+\\.\\d+(?:\\.\\d+)*";
     private static final Pattern VERSION_VALUE = Pattern.compile(DOTTED_VERSION);
     private static final String KOREAN_COPULA = "입니다|이다|이에요|예요";
-    private static final Pattern VERSION_LABEL_PREFIX = Pattern.compile(
-            "(?<![\\p{L}\\p{N}])" + DOTTED_VERSION + "(?:\\.\\h*[xX])?\\h+$");
+    private static final String VERSION_OR_BRANCH = DOTTED_VERSION + "(?:\\.\\h*[xX])?";
+    private static final Pattern VERSION_BRANCH_VALUE = Pattern.compile(VERSION_OR_BRANCH);
     private static final String VERSION_LABEL_PRODUCT = "(?:[A-Za-z][A-Za-z0-9_-]*\\h+){0,5}";
     private static final String VERSION_LABEL_MARKUP = "`{1,2}|\\*{1,2}";
+    private static final Pattern VERSION_LINE_VALUES = Pattern.compile("\\h+" + versionLineAtom("firstMarkup")
+            + "(?:\\h*(?:또는|와|과|[,/])\\h*" + versionLineAtom("nextMarkup") + "){0,3}"
+            + "(?=(?:" + KOREAN_COPULA + ")(?![\\p{L}\\p{N}])|[!?]|\\.(?![\\p{L}\\p{N}])|\\h*(?:\\R|\\z))");
+    private static final Pattern VERSION_LABEL_PREFIX = Pattern.compile(
+            "(?<![\\p{L}\\p{N}])" + DOTTED_VERSION + "(?:\\.\\h*[xX])?\\h+$");
     private static final Pattern VERSION_LABEL_VALUE = Pattern.compile("\\h+(?:"
             + VERSION_LABEL_PRODUCT + DOTTED_VERSION
             + "|" + VERSION_LABEL_PRODUCT + "(?<valueMarkup>" + VERSION_LABEL_MARKUP + ")" + DOTTED_VERSION + "\\k<valueMarkup>"
             + "|(?<fullMarkup>" + VERSION_LABEL_MARKUP + ")" + VERSION_LABEL_PRODUCT + DOTTED_VERSION + "\\k<fullMarkup>)"
             + "(?:\\h+\\(공식\\h+(?:발표|문서|릴리스\\h+노트)\\))?"
-            + "(?=(?:\\h+버전)?(?:" + KOREAN_COPULA + ")(?![\\p{L}\\p{N}])|\\.(?!\\d)|[!?]|\\h*(?:\\R|\\z))");
+            + "(?=(?:\\h+버전)?(?:" + KOREAN_COPULA + ")(?![\\p{L}\\p{N}])"
+            + "|(?:로|으로)\\h+(?:공개|발표|출시)되었(?:습니다|어요|다)(?![\\p{L}\\p{N}])"
+            + "|\\.(?!\\d)|[!?]|\\h*(?:\\R|\\z))");
     private static final Pattern ENTITY_EDGE_PUNCTUATION = Pattern.compile(
             "^[\\s\"'“”‘’`\\[\\](),.;:!?]+|[\\s\"'“”‘’`\\[\\](),.;:!?]+$");
     private static final Pattern VERBISH_ENDING = Pattern.compile(
@@ -86,10 +93,36 @@ public class NamedEntityValidator {
             "장치", "시스템", "서비스", "서버", "코드", "데이터", "문서", "파일", "프로젝트", "세션", "작업",
             // Measurement and attribution labels carry particles without naming an entity.
             "센서", "간격", "주기", "샘플링", "길이", "높이", "횟수", "단위", "수치", "인용", "문장", "원문",
-            "테스트", "검증", "확인", "사람", "누구", "무엇", "어디", "언제", "어떻게", "왜", "다음", "먼저",
+            "테스트", "검증", "확인", "지원", "발표", "업그레이드", "사람", "누구", "무엇", "어디", "언제", "어떻게", "왜", "다음", "먼저",
             "또한", "그리고", "하지만", "때문", "경우", "부분", "정도", "항목", "기준", "관점", "현재", "최근",
             "최신", "오늘", "여기", "저기", "그것", "이것", "저것", "전자", "후자", "중", "둘", "두", "하나",
             "가지", "개", "쪽", "위", "아래", "앞", "뒤", "동안");
+
+    private static final Pattern STRICT_TECHNICAL_CODE_OR_VERSION = Pattern.compile(
+            "(?:^\\d+\\.\\d+(?:\\.\\d+)*(?:\\.[xX])?$|^[vV]\\d+\\.\\d+(?:\\.\\d+)*(?:\\.[xX])?$"
+                    + "|.*[-_].*|.*\\d.*)");
+    private static final Pattern HANGUL_CHAR = Pattern.compile("\\p{IsHangul}");
+    private static final Pattern ASCII_LETTER = Pattern.compile("[A-Za-z]");
+    private static final Set<String> KOREAN_VERSION_LABELS = Set.of("라인", "릴리스", "패치");
+    private static final Set<String> ENGLISH_PROSE_TITLE_STOPWORDS = Set.of(
+            "for", "in", "on", "at", "by", "to", "of", "as", "if", "it", "its", "is", "are", "was", "were",
+            "be", "been", "being", "an", "or", "not", "but", "so", "yet", "nor", "no", "yes", "all", "any",
+            "some", "each", "every", "both", "few", "more", "most", "other", "such", "own", "same", "than",
+            "too", "very", "just", "only", "now", "then", "here", "there", "when", "where", "why", "how",
+            "what", "which", "who", "whom", "whose", "while", "during", "before", "after", "above", "below",
+            "between", "under", "over", "through", "into", "out", "about", "against", "within", "without",
+            "however", "therefore", "moreover", "furthermore", "additionally", "meanwhile", "consequently",
+            "nevertheless", "nonetheless", "specifically", "especially", "generally", "typically", "usually",
+            "actually", "basically", "essentially", "instead", "otherwise", "although", "though", "because",
+            "since", "unless", "until", "whether", "example", "examples", "note", "notes", "summary",
+            "conclusion", "overview", "step", "steps", "first", "second", "third", "finally", "key",
+            "feature", "features", "benefit", "benefits", "issue", "issues", "problem", "problems",
+            "result", "results", "value", "values", "type", "types", "method", "methods", "function",
+            "functions", "system", "systems", "model", "models", "data", "code", "file", "files",
+            "line", "lines", "list", "lists", "case", "cases", "part", "parts", "way", "ways",
+            "time", "times", "use", "uses", "used", "using", "make", "makes", "made", "take", "takes",
+            "give", "gives", "given", "find", "found", "show", "shows", "shown", "help", "helps",
+            "keep", "keeps", "return", "returns", "returned", "check", "checks", "checked");
 
     public static class ValidationResult {
         private final boolean entityMismatch;
@@ -372,11 +405,23 @@ public class NamedEntityValidator {
         return entities;
     }
 
+    private static String versionLineAtom(String markupGroup) {
+        return VERSION_LABEL_PRODUCT + "(?:" + VERSION_OR_BRANCH
+                + "|(?<" + markupGroup + ">" + VERSION_LABEL_MARKUP + ")" + VERSION_LABEL_PRODUCT
+                + VERSION_OR_BRANCH + "\\k<" + markupGroup + ">)";
+    }
+
     private static boolean addVersionFromLabel(String text, Matcher label, Set<String> entities) {
         String name = label.group("name");
         if ("라인".equals(name) || "계열".equals(name)) {
-            return VERSION_LABEL_PREFIX.matcher(text)
-                    .region(Math.max(0, label.start() - 40), label.start()).find();
+            if (VERSION_LABEL_PREFIX.matcher(text).region(Math.max(0, label.start() - 40), label.start()).find()) {
+                return true;
+            }
+            var branches = VERSION_LINE_VALUES.matcher(text).region(label.end("particle"), text.length());
+            if (!branches.lookingAt()) return false;
+            VERSION_BRANCH_VALUE.matcher(branches.group()).results()
+                    .forEach(version -> addPlausibleEntity(entities, MODEL_SPACING.matcher(version.group()).replaceAll("")));
+            return true;
         }
         if (!"릴리스".equals(name) && !"패치".equals(name)) return false;
         var assertion = VERSION_LABEL_VALUE.matcher(text).region(label.end("particle"), text.length());
@@ -455,8 +500,11 @@ public class NamedEntityValidator {
     private static boolean containsName(List<String> excerpts, String name) {
         String value = Pattern.quote(name);
         String boundary = WORD_END;
-        if (VERSION_VALUE.matcher(name).matches()) {
-            value = "v?" + Pattern.quote(Character.toLowerCase(name.charAt(0)) == 'v' ? name.substring(1) : name);
+        if (VERSION_BRANCH_VALUE.matcher(name).matches()) {
+            String version = Character.toLowerCase(name.charAt(0)) == 'v' ? name.substring(1) : name;
+            value = version.toLowerCase(Locale.ROOT).endsWith(".x")
+                    ? "v?" + Pattern.quote(version.substring(0, version.length() - 2)) + "\\.\\h*x"
+                    : "v?" + Pattern.quote(version);
             boundary = "(?![.+-][\\p{L}\\p{N}])(?:(?=(?:" + KOREAN_COPULA
                     + ")(?![\\p{L}\\p{N}_]))|" + WORD_END + ")";
         }
@@ -483,5 +531,50 @@ public class NamedEntityValidator {
 
     public ValidationResult validateAnswerEntitiesAgainstRequest(String question, String answer, List<String> evidence) {
         return validateAnswerEntities(question, answer, evidence);
+    }
+
+    /**
+     * Filters raw lexical mismatches before FactVerifierService rejects an ordinary answer early,
+     * keeping high-signal model IDs, versions, comparison operands, structured codes, and proper nouns
+     * while avoiding false rejections on ordinary Korean particle nouns and prose function words.
+     */
+    public static List<String> filterVerifierBlockingEntities(String question, String answer, List<String> missingEntities) {
+        if (missingEntities == null || missingEntities.isEmpty()) {
+            return List.of();
+        }
+        var answerIntent = QueryIntentSignals.analyze(claimText(answer));
+        var models = answerModels(answerIntent);
+        var requestedOperands = requestedComparisonOperands(question);
+        var answerOperands = comparisonEntities(answerIntent);
+        boolean hasComparisonContext = !requestedOperands.isEmpty() || !answerOperands.isEmpty()
+                || (question != null && question.matches("(?iu).*\\b(?:compare|versus|vs)\\b.*|.*비교.*"));
+        var kept = new LinkedHashSet<String>();
+        for (String raw : missingEntities) {
+            String candidate = cleanEntityCandidate(raw);
+            if (candidate.isBlank()) {
+                continue;
+            }
+            if (containsEntity(models, candidate)
+                    || VERSION_BRANCH_VALUE.matcher(candidate).matches()
+                    || VERSION_VALUE.matcher(candidate).matches()
+                    || KOREAN_VERSION_LABELS.contains(candidate)
+                    || containsEntity(answerOperands, candidate)
+                    || containsEntity(requestedOperands, candidate)) {
+                kept.add(candidate);
+                continue;
+            }
+            if (STRICT_TECHNICAL_CODE_OR_VERSION.matcher(candidate).matches()
+                    || (!HANGUL_CHAR.matcher(candidate).find() && ASCII_LETTER.matcher(candidate).find())) {
+                String lower = candidate.toLowerCase(Locale.ROOT);
+                if (!hasComparisonContext && ENGLISH_PROSE_TITLE_STOPWORDS.contains(lower)) {
+                    continue;
+                }
+                if (!hasComparisonContext && question != null && mentionedInText(question, candidate)) {
+                    continue;
+                }
+                kept.add(candidate);
+            }
+        }
+        return new ArrayList<>(kept);
     }
 }

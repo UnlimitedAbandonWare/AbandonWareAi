@@ -561,7 +561,12 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     @Override
     @Transactional(readOnly = true)
     public ChatSession getSessionForRequest(Long id) {
-        return id == null ? null : sessionRepository.findById(id).orElse(null);
+        ChatSession session = id == null ? null : sessionRepository.findById(id).orElse(null);
+        if (session != null) {
+            // Deferred request workers check ownership after this transaction closes.
+            org.hibernate.Hibernate.initialize(session.getAdministrator());
+        }
+        return session;
     }
 
     public ChatSession getSessionWithMessages(Long id) {

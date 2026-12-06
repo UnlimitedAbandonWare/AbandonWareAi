@@ -765,7 +765,9 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.assertEqual(self.advance()[1]["solReview"]["stage"], "ACTIVE")
         rid = run_id("work")
         self.receipts[rid].update(accepted=False, verifies=[{"k": 1, "state": "RUNNING"}])
+        calls_before = len(self.queried)
         self.assertEqual(self.advance()[1]["status"], "CONTINUE")
+        self.assertEqual([ids for kind, ids in self.queried[calls_before:] if kind == "result"], [[rid]])
         self.assertEqual([args for kind, args in self.queried if kind == "verify-run"], [[rid, "-n", "2"]])
         self.receipts[rid].update(accepted=True, verifies=[{"k": k, "state": "DONE", "accepted": True,
             "acceptanceStatus": "PASS", "requestedModel": "gpt-6.2-sol", "modelSeen": "gpt-6.2-sol",

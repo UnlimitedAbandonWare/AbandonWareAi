@@ -54,9 +54,9 @@ class ValidatePlanTests(unittest.TestCase):
         self.assertEqual(norms[2]["worker"], "ops-worker")
     def test_cap_guards_and_nondict(self):
         norms, issues, _ = fleet.validate_plan(
-            [VALID] * 21, max_workers=20)
+            [VALID] * 21, max_workers=40)
         self.assertIsNone(norms)
-        self.assertIn("max_workers", issues[0])
+        self.assertIn("max_workers 20", issues[0])
         _, issues, _ = fleet.validate_plan(["oops"])
         self.assertIn("not an object", issues[0])
         _, issues, _ = fleet.validate_plan(
@@ -179,7 +179,49 @@ class RollingAdmissionTests(unittest.TestCase):
         self.assertLess(cool["startsPerWindow"], base["startsPerWindow"])
         self.assertGreaterEqual(cool["windowSec"], base["windowSec"])
 class FreePoolAndIsolationTests(unittest.TestCase):
-    def test_free_pool_switchback_balances_and_blocks_paid_fallback(self):
+    def test_automatic_and_explicit_plans_use_canonical_alternate_eligibility(self):
+        with mock.patch.object(fleet, "managed_model_id", return_value="swe-2-1-max"), \
+                mock.patch.object(router, "managed_candidate_models", return_value=("swe-2-max",)):
+            tasks = [dict(VALID, worker="auto", model="auto"),
+                     dict(VALID, worker="pinned", model="swe-2-max", allowed_paths=["scripts/bar.py"])]
+            for auto_route in (False, True):
+                with self.subTest(auto_route=auto_route):
+                    norms, issues, conflicts = fleet.validate_plan(
+                        tasks, auto_route=auto_route, free_verifier=lambda model: model == "swe-2-max")
+                    self.assertEqual((issues, conflicts), ([], []))
+                    self.assertEqual({n["worker"]: n["model"] for n in norms},
+                                     {"auto": "swe-2-max", "pinned": "swe-2-max"})
+                    self.assertFalse(any(n.get("modelBlocked") for n in norms))
+
+    def test_validate_exposes_canonical_model_hold_without_delegating(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(fleet, "managed_model_id", return_value="swe-2-1-max"), \
+                mock.patch.object(router, "managed_candidate_models", return_value=("swe-2-max",)), \
+                mock.patch.object(router, "verified_free_models", return_value=[]), \
+                mock.patch.object(fleet, "run_devin_sub") as delegate:
+            plan = write_plan(td, [dict(VALID, model="auto")])
+            code, out = run_cli(["validate", "--plan", str(plan)])
+            self.assertEqual((code, out["ok"]), (1, False))
+            self.assertEqual(out["tasks"][0]["modelBlocked"], "outside_free_pool_blocked")
+            code, out = run_cli(["launch", "--plan", str(plan), "--dry-run",
+                                 "--manifest", str(Path(td) / "fleet.json")])
+            self.assertEqual((code, out["reason"]), (1, "model_admission_hold"))
+            delegate.assert_not_called()
+
+    @mock.patch.object(router, "managed_candidate_models", return_value=("swe-2-1-max", "swe-2-max"))
+    def test_unverified_pin_stays_on_hold_instead_of_using_primary(self, _eligible):
+        task = dict(VALID, model="swe-2-max")
+        for auto_route in (False, True):
+            with self.subTest(auto_route=auto_route):
+                norms, issues, conflicts = fleet.validate_plan(
+                    [task], auto_route=auto_route, free_verifier=lambda model: model == "swe-2-1-max")
+                self.assertEqual((issues, conflicts), ([], []))
+                self.assertEqual(norms[0]["model"], "swe-2-max")
+                self.assertEqual(norms[0]["modelBlocked"], "free_model_evidence_needed")
+
+    @mock.patch.object(router, "managed_candidate_models",
+                       return_value=("swe-2-1-max", "swe-2-max", "swe-2-flash-max"))
+    def test_free_pool_switchback_balances_and_blocks_paid_fallback(self, _eligible):
         tasks = [dict(VALID, title="fp-%d" % i, worker="fp-%d" % i,
                       allowed_paths=["scripts/fp_%d.py" % i]) for i in range(6)]
         qs = {"modelCap": {"swe-2-1-max": 1}, "modelRunning": {"swe-2-1-max": 1},

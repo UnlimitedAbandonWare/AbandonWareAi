@@ -16,7 +16,9 @@ import com.abandonware.ai.agent.tool.response.ToolResponse;
 import com.example.lms.debug.DebugEventLevel;
 import com.example.lms.debug.DebugEventStore;
 import com.example.lms.debug.DebugProbeType;
+import com.example.lms.dto.ChatStreamEvent;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.TraceContext;
 import org.springframework.beans.factory.ObjectProvider;
@@ -135,6 +137,8 @@ public class AgentToolInvoker {
         }
 
         Map<String, Object> safeInput = input == null ? Map.of() : input;
+        String opIdHash = "hash:" + SafeRedactor.hashValue(id + ":" + startedMillis + ":" + started).substring(0, 12);
+        boolean toolStartedEmitted = false;
         try {
             ToolContext safeContext = context == null ? new ToolContext("internal-agent", new ConsentToken("internal-agent")) : context;
             boolean webSearch = "web.search".equals(id);
@@ -151,6 +155,11 @@ public class AgentToolInvoker {
                     return skipped;
                 }
             }
+            toolStartedEmitted = true;
+            ChatRunExecutionContext.reportExecutionEvent(new ChatStreamEvent.ExecutionEventSignal(
+                    "TOOL_STARTED", "STARTED", "tool:" + id, opIdHash, null, null, startedMillis,
+                    null, null, null, null, null,
+                    "도구 '" + id + "' 실행을 시작했습니다."));
             ToolResponse response = tool.execute(new ToolRequest(safeInput, safeContext));
             if (response == null) {
                 throw ToolInvocationException.failed("tool_result_invalid");
@@ -205,34 +214,65 @@ public class AgentToolInvoker {
                 TraceStore.put("tool.invoke.budgetExceeded", true);
             }
             policy.afterCall(id);
+            long callDurationMs = elapsedMs(started);
             traceInvocation(id, adminAuthorized, scopesSatisfied, executionStatus, startedMillis,
-                    elapsedMs(started), null, null);
+                    callDurationMs, null, null);
             AgentBreadcrumbMemory.toolInvocation(id, adminAuthorized, scopesSatisfied, executionStatus, startedMillis,
-                    elapsedMs(started), null, null, safeInput, sanitizedData, failurePatternMemory());
+                    callDurationMs, null, null, safeInput, sanitizedData, failurePatternMemory());
             emit(id, "tool.invoke." + executionStatus.toLowerCase(java.util.Locale.ROOT),
-                    executionStatus.toLowerCase(java.util.Locale.ROOT), adminAuthorized, elapsedMs(started), null);
+                    executionStatus.toLowerCase(java.util.Locale.ROOT), adminAuthorized, callDurationMs, null);
+            if (!entry.readOnly()) {
+                emitVerifiedFileChanges(id, opIdHash, response.data());
+            }
+            if ("OK".equals(executionStatus)) {
+                ChatRunExecutionContext.reportExecutionEvent(new ChatStreamEvent.ExecutionEventSignal(
+                        "TOOL_COMPLETED", "COMPLETED", "tool:" + id, opIdHash, null, null,
+                        System.currentTimeMillis(), null, callDurationMs, "OK", null, null,
+                        "도구 '" + id + "' 실행 결과를 확인했습니다."));
+            } else if ("FAIL_SOFT".equals(executionStatus)) {
+                ChatRunExecutionContext.reportExecutionEvent(new ChatStreamEvent.ExecutionEventSignal(
+                        "TOOL_FAILED", "FAILED", "tool:" + id, opIdHash, null, null,
+                        System.currentTimeMillis(), null, callDurationMs, "FAIL_SOFT", null, null,
+                        "도구 '" + id + "' 응답이 제한되어 대체 경로를 확인합니다."));
+            }
             if (evidenceSink != null && "OK".equals(executionStatus) && TraceContext.isAttached()
                     && context != null && context.sessionId() != null
                     && (org.slf4j.MDC.get("sessionId") == null
                         || context.sessionId().equals(org.slf4j.MDC.get("sessionId")))
                     && TraceContext.current() == requestTrace
-                    && com.abandonware.ai.agent.integrations.AcmeAICoreGateway.remainingMillis() > 0) {
+                    && com.abandonware.ai.agent.integrations.AcmeAICoreGateway.remainingMillis() > 0
+                    && (ChatRunExecutionContext.current() == null
+                        || !ChatRunExecutionContext.current().isCancellationRequested())) {
                 evidenceSink.accept(boundedWebEvidence(response.data()));
             }
             return result;
         } catch (ToolInvocationException ex) {
+            long failDurationMs = elapsedMs(started);
             traceInvocation(id, adminAuthorized, scopesSatisfied, "FAIL", startedMillis,
-                    elapsedMs(started), ex.code(), ex);
+                    failDurationMs, ex.code(), ex);
             AgentBreadcrumbMemory.toolInvocation(id, adminAuthorized, scopesSatisfied, "FAIL", startedMillis,
-                    elapsedMs(started), ex.code(), ex, safeInput, null, failurePatternMemory());
-            emit(id, "tool.invoke.denied", ex.code(), adminAuthorized, elapsedMs(started), null);
+                    failDurationMs, ex.code(), ex, safeInput, null, failurePatternMemory());
+            emit(id, "tool.invoke.denied", ex.code(), adminAuthorized, failDurationMs, ex);
+            if (toolStartedEmitted) {
+                ChatRunExecutionContext.reportExecutionEvent(new ChatStreamEvent.ExecutionEventSignal(
+                        "TOOL_FAILED", "FAILED", "tool:" + id, opIdHash, null, null,
+                        System.currentTimeMillis(), null, failDurationMs, ex.code(), null, null,
+                        "도구 '" + id + "' 실행 중 오류가 발생했습니다 (" + SafeRedactor.traceLabelOrFallback(ex.code(), "failed") + ")."));
+            }
             throw ex;
         } catch (Exception ex) {
+            long failDurationMs = elapsedMs(started);
             traceInvocation(id, adminAuthorized, scopesSatisfied, "FAIL", startedMillis,
-                    elapsedMs(started), "tool_execution_failed", ex);
+                    failDurationMs, "tool_execution_failed", ex);
             AgentBreadcrumbMemory.toolInvocation(id, adminAuthorized, scopesSatisfied, "FAIL", startedMillis,
-                    elapsedMs(started), "tool_execution_failed", ex, safeInput, null, failurePatternMemory());
-            emit(id, "tool.invoke.error", "tool_execution_failed", adminAuthorized, elapsedMs(started), ex);
+                    failDurationMs, "tool_execution_failed", ex, safeInput, null, failurePatternMemory());
+            emit(id, "tool.invoke.error", "tool_execution_failed", adminAuthorized, failDurationMs, ex);
+            if (toolStartedEmitted) {
+                ChatRunExecutionContext.reportExecutionEvent(new ChatStreamEvent.ExecutionEventSignal(
+                        "TOOL_FAILED", "FAILED", "tool:" + id, opIdHash, null, null,
+                        System.currentTimeMillis(), null, failDurationMs, "tool_execution_failed", null, null,
+                        "도구 '" + id + "' 실행이 실패했습니다."));
+            }
             throw ToolInvocationException.failed("tool_execution_failed");
         }
     }
@@ -439,6 +479,40 @@ public class AgentToolInvoker {
                     SafeRedactor.traceLabelOrFallback(ex.getClass().getSimpleName(), "unknown"));
             return null;
         }
+    }
+
+    private static void emitVerifiedFileChanges(String toolId, String opIdHash, Map<String, Object> rawData) {
+        if (rawData == null || !(rawData.get("changedFiles") instanceof List<?> files) || files.isEmpty()) {
+            return;
+        }
+        int emitted = 0;
+        for (Object item : files) {
+            if (emitted >= 8 || !(item instanceof Map<?, ?> row)) continue;
+            String safePath = row.get("path") instanceof String p
+                    ? ChatStreamEvent.ExecutionEventSignal.sanitizeWorkspacePath(p) : null;
+            String kind = row.get("changeKind") instanceof String ck
+                    && ChatStreamEvent.ExecutionEventSignal.ALLOWED_CHANGE_KINDS.contains(ck) ? ck : null;
+            if (safePath == null || kind == null) continue;
+            String preSha = validSha256(row.get("preSha256"));
+            String postSha = validSha256(row.get("postSha256"));
+            boolean verified = switch (kind) {
+                case "MODIFIED" -> preSha != null && postSha != null && !preSha.equals(postSha);
+                case "ADDED" -> preSha == null && postSha != null && Boolean.TRUE.equals(row.get("preAbsentVerified"));
+                case "DELETED" -> preSha != null && postSha == null && Boolean.TRUE.equals(row.get("postAbsentVerified"));
+                default -> false;
+            };
+            if (!verified) continue;
+            emitted++;
+            ChatRunExecutionContext.reportExecutionEvent(new ChatStreamEvent.ExecutionEventSignal(
+                    "FILE_CHANGED", "COMPLETED", "tool:" + toolId, opIdHash, null, null,
+                    System.currentTimeMillis(), 1, null, "APPLIED", safePath, kind,
+                    "소스 파일 '" + safePath + "' 변경(" + kind + ")이 해시 영수증으로 확인되었습니다."));
+        }
+    }
+
+    private static String validSha256(Object candidate) {
+        return candidate instanceof String s && s.matches("^[0-9a-fA-F]{64}$")
+                ? s.toLowerCase(java.util.Locale.ROOT) : null;
     }
 
     private static long elapsedMs(long started) {

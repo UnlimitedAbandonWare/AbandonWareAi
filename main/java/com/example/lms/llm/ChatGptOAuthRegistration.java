@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -31,7 +32,7 @@ public class ChatGptOAuthRegistration {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final String RUNTIME_CONTRACT = runtimeContract();
     private final boolean enabled;
-    private final Path credentials, catalog;
+    private final Path credentials, catalog, refreshRoot;
     private final long refreshBufferSeconds;
     private final Clock clock;
     private final TokenRefresh refresh;
@@ -259,10 +260,12 @@ public class ChatGptOAuthRegistration {
             @Value("${chatgpt.oauth.enabled:false}") boolean enabled,
             @Value("${chatgpt.oauth.credentials-file:.secrets/chatgpt_oauth_credentials.json}") String credentials,
             @Value("${chatgpt.oauth.models-file:data/agent-handoff/chatgpt-oauth/models.json}") String catalog,
-            @Value("${chatgpt.oauth.refresh-buffer-seconds:300}") long refreshBufferSeconds) {
+            @Value("${chatgpt.oauth.refresh-buffer-seconds:300}") long refreshBufferSeconds,
+            @Value("${chatgpt.oauth.refresh-root:.}") String refreshRoot) {
         this.enabled = enabled;
         this.credentials = Path.of(credentials).toAbsolutePath().normalize();
         this.catalog = Path.of(catalog).toAbsolutePath().normalize();
+        this.refreshRoot = Path.of(refreshRoot).toAbsolutePath().normalize();
         this.refreshBufferSeconds = Math.max(0, refreshBufferSeconds);
         this.clock = Clock.systemUTC();
         this.refresh = this::refreshWithHarness;
@@ -272,6 +275,7 @@ public class ChatGptOAuthRegistration {
     public ChatGptOAuthRegistration(boolean enabled, Path credentials, Path catalog, long buffer,
             Clock clock, TokenRefresh refresh) {
         this.enabled = enabled; this.credentials = credentials; this.catalog = catalog;
+        this.refreshRoot = null;
         this.refreshBufferSeconds = Math.max(0, buffer); this.clock = clock; this.refresh = refresh;
     }
 
@@ -311,6 +315,9 @@ public class ChatGptOAuthRegistration {
     public String requiredChatRoute(String requested) {
         if (!ownerAllowed(RequestedModelSelection.ownerHash())) throw unavailable("chatgpt_oauth_owner_mismatch");
         if (available(requested)) return requested;
+        if (requested != null && !isRoute(requested) && validSlug(requested) && available(route(requested))) {
+            return route(requested);
+        }
         String automatic = automaticMainRoute();
         if (automatic != null) return automatic;
         String slug = preferredSolModel(models());
@@ -446,19 +453,18 @@ public class ChatGptOAuthRegistration {
     }
 
     private boolean refreshWithHarness(long timeoutMs) throws Exception {
-        // A custom credential path must never accidentally refresh a different real account.
-        Path canonical = Path.of(".secrets/chatgpt_oauth_credentials.json").toAbsolutePath().normalize();
-        Path harness = Path.of("scripts/chatgpt_oauth_flow.py").toAbsolutePath().normalize();
-        if (!canonical.equals(credentials) || !Files.isRegularFile(harness)) return false;
-        Path limitedHelper = Path.of("scripts/chatgpt_oauth_refresh_limited.ps1").toAbsolutePath().normalize();
+        Path harness = refreshHarness();
+        if (harness == null) return false;
+        Path limitedHelper = refreshRoot.resolve("scripts/chatgpt_oauth_refresh_limited.ps1");
         ProcessBuilder launch = elevatedProcess() && Files.isRegularFile(limitedHelper)
                 ? new ProcessBuilder("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                         "-File", limitedHelper.toString(),
-                        "-Root", Path.of(".").toAbsolutePath().normalize().toString())
+                        "-Root", refreshRoot.toString())
                 : new ProcessBuilder("python", "-B", harness.toString(),
-                        "--root", Path.of(".").toAbsolutePath().normalize().toString(),
+                        "--root", refreshRoot.toString(),
                         "--buffer", Long.toString(refreshBufferSeconds), "get-token");
         Process process = launch
+                .directory(refreshRoot.toFile())
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
@@ -468,6 +474,14 @@ public class ChatGptOAuthRegistration {
         } finally {
             if (process.isAlive()) process.destroyForcibly();
         }
+    }
+
+    Path refreshHarness() {
+        if (refreshRoot == null) return null;
+        // A custom credential path must never accidentally refresh a different real account.
+        Path canonical = refreshRoot.resolve(".secrets/chatgpt_oauth_credentials.json");
+        Path harness = refreshRoot.resolve("scripts/chatgpt_oauth_flow.py");
+        return canonical.equals(credentials) && Files.isRegularFile(harness, LinkOption.NOFOLLOW_LINKS) ? harness : null;
     }
 
     /** Elevated-token probe (High Mandatory Level SID): under an elevated JVM

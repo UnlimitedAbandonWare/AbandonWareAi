@@ -12,7 +12,7 @@ from scripts import codex_turn_start_cli as cli
 @pytest.fixture(autouse=True)
 def isolate_startup_checks(monkeypatch):
     for name in ("preflight", "scope_lease", "cockpit", "memsync", "checkpoint"):
-        monkeypatch.setattr(cli, f"check_{name}", lambda *args: {"status": "ok"})
+        monkeypatch.setattr(cli, f"check_{name}", lambda *args, **_kwargs: {"status": "ok"})
 
 
 @pytest.mark.parametrize(("flags", "ask", "targets"), [

@@ -9,6 +9,7 @@ import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -21,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class StandardPromptBuilderEvidenceTest {
     private final StandardPromptBuilder builder = new StandardPromptBuilder();
 
+    @BeforeEach
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
@@ -215,6 +217,33 @@ class StandardPromptBuilderEvidenceTest {
         assertTrue(prompt.contains("[V1]\n| Vector evidence\n| Next paragraph\n"));
         assertFalse(prompt.contains("[출처] " + url));
         assertTrue(prompt.endsWith("### USER QUESTION\nCompare the references"));
+    }
+
+    @Test
+    void preservesMiddleFactsInAnExplicitlyRequestedAndCitedWebDocument() {
+        String url = "https://spring.io/blog/2025/06/19/spring-boot-3-3-13-available-now";
+        String recommendation = "Upgrade to Spring Boot 3.4.x or 3.5.x.";
+        String body = "Spring Boot 3.3.13 ended open source support.\n" + "A".repeat(610)
+                + "\n" + recommendation + "\n" + "B".repeat(1_100);
+        var citation = new RagEvidenceMetadata("W1", "WEB", "Spring Boot 3.3.13", url,
+                null, null, null, null, null, null);
+        var mismatched = new RagEvidenceMetadata("W1", "WEB", "Different source", "https://spring.io/blog",
+                null, null, null, null, null, null);
+        Content requested = Content.from(TextSegment.from(body,
+                Metadata.from(Map.of("url", url, "provider", "requested_document"))));
+        Content searchResult = Content.from(TextSegment.from(body,
+                Metadata.from(Map.of("url", url, "provider", "brave"))));
+        var context = PromptContext.builder().web(List.of(requested)).evidence(List.of(citation)).build();
+        String question = "Which Spring Boot release ended support and which lines are recommended?";
+
+        String prompt = builder.build(List.of(context), question);
+        assertTrue(prompt.contains("[W1]\n| Spring Boot 3.3.13 ended open source support."));
+        assertTrue(prompt.contains("\n| " + recommendation));
+        assertFalse(prompt.contains("B".repeat(1_100)));
+        assertFalse(builder.build(List.of(context.toBuilder().web(List.of(searchResult)).build()), question)
+                .contains(recommendation));
+        assertFalse(builder.build(List.of(context.toBuilder().evidence(List.of(mismatched)).build()), question)
+                .contains(recommendation));
     }
 
     @Test

@@ -69,6 +69,90 @@ class ChatApiControllerMultiTurnPrefetchTest {
     }
 
     @Test
+    void aSupportedResearchFollowUpDoesNotNeedToRestateTheSearchTopic() {
+        String topic = "잡코리아에, 현재 rag쪽 일자리 많냐?";
+        for (String followUp : List.of("그걸 네가 찾아야 하잖아..", "rag공고 많나 찾아봐.", "집계해.",
+                "RAG가 핵심 업무인 공고와 우대사항에만 언급된 공고를 나눠 집계 해줘.")) {
+            assertTrue(ChatApiController.shouldUseWebForTurn(followUp, topic, SearchMode.AUTO, true, false), followUp);
+            assertFalse(ChatApiController.shouldUseWebForTurn(followUp, null, SearchMode.AUTO, true, false), followUp);
+            assertFalse(ChatApiController.shouldUseWebForTurn(followUp, topic, SearchMode.OFF, true, false), followUp);
+        }
+        assertFalse(ChatApiController.shouldUseWebForTurn("검색하지 말고 집계해.", topic, SearchMode.AUTO, true, false));
+        assertFalse(ChatApiController.shouldUseWebForTurn("RAG가 뭐야?", topic, SearchMode.AUTO, true, false));
+    }
+
+    @Test
+    void ownedResearchHistoryCarriesTheScopeAndKeepsCurrentInstructions() {
+        String first = "잡코리아에, 현재 rag쪽 일자리 많냐?";
+        var history = new java.util.ArrayList<ChatHistoryService.RecentHistoryTurn>();
+        history.add(new ChatHistoryService.RecentHistoryTurn(1L, "user", first, 0));
+        history.add(new ChatHistoryService.RecentHistoryTurn(2L, "assistant", "아직 확인되지 않았습니다.", 1));
+
+        long messageId = 3L;
+        for (String turn : List.of("그걸 네가 찾아야 하잖아..", "rag공고 많나 찾아봐.", "집계해.",
+                "RAG가 핵심 업무인 공고와 우대사항에만 언급된 공고를 나눠 집계 해줘.")) {
+            String searchQuery = ChatApiController.continuedWebQuery(history, turn);
+            assertTrue(searchQuery.startsWith(first), turn);
+            if (turn.contains("우대사항")) assertTrue(searchQuery.endsWith(turn));
+            var request = ChatRequestDto.builder().message(turn).build();
+            request.bindContinuedWebQuery(searchQuery);
+            var effective = ChatApiController.applyAutomaticSearch(request);
+            assertEquals(turn, effective.getMessage());
+            assertEquals(searchQuery, effective.getContinuedWebQuery());
+            assertTrue(effective.isUseWebSearch(), turn);
+            history.add(new ChatHistoryService.RecentHistoryTurn(messageId++, "user", turn, history.size()));
+        }
+
+        String newSite = ChatApiController.continuedWebQuery(history, "사람인도 찾아봐.");
+        assertTrue(newSite.startsWith("사람인에서"));
+        assertEquals(newSite, ChatApiController.continuedWebQuery(history, "그걸 사람인에서 찾아봐."));
+        assertTrue(newSite.contains("rag쪽 일자리"));
+        assertFalse(newSite.contains("잡코리아"));
+        assertNull(ChatApiController.continuedWebQuery(history, "부산 간호사 공고를 직급별로 집계해줘."));
+        assertNull(ChatApiController.continuedWebQuery(history, "검색하지 말고 집계해."));
+        assertNull(ChatApiController.continuedWebQuery(history, "https://example.org/list에서 찾아봐."));
+        history.add(new ChatHistoryService.RecentHistoryTurn(messageId, "user", "이제 다른 주제로 이야기하자.", history.size()));
+        assertNull(ChatApiController.continuedWebQuery(history, "집계해."));
+    }
+
+    @Test
+    void deicticCountRetainsOnlyTheOwnedResearchScope() {
+        String seed = "잡코리아에, 현재 RAG 관련 일자리가 많냐?";
+        String question = "그중 RAG가 주요업무인 공고는 몇 개야?";
+        var history = List.of(new ChatHistoryService.RecentHistoryTurn(1L, "user", seed, 0));
+
+        assertTrue(ChatApiController.shouldUseWebForTurn(question, seed, SearchMode.AUTO, true, false));
+        assertEquals(seed + " site:jobkorea.co.kr " + question, ChatApiController.continuedWebQuery(history, question));
+        assertNull(ChatApiController.continuedWebQuery(List.of(), question));
+        assertFalse(ChatApiController.shouldUseWebForTurn(question, seed, SearchMode.OFF, true, false));
+    }
+
+    @Test
+    void knownSourceComparisonAndExplicitNewScopeDoNotMixSites() {
+        String seed = "잡코리아에, 현재 RAG 관련 일자리가 많냐?";
+        String question = "사람인은 어때?";
+        var history = List.of(new ChatHistoryService.RecentHistoryTurn(1L, "user", seed, 0));
+
+        assertTrue(ChatApiController.shouldUseWebForTurn(question, seed, SearchMode.AUTO, true, false));
+        String switched = ChatApiController.continuedWebQuery(history, question);
+        assertEquals("사람인에서 현재 RAG 관련 일자리가 많냐? site:saramin.co.kr", switched);
+        assertNull(ChatApiController.continuedWebQuery(history, "리눅스는 어때?"));
+        assertNull(ChatApiController.continuedWebQuery(List.of(), question));
+        assertFalse(ChatApiController.shouldUseWebForTurn(question, seed, SearchMode.OFF, true, false));
+
+        var switchedHistory = List.of(history.get(0),
+                new ChatHistoryService.RecentHistoryTurn(2L, "user", question, 1));
+        assertEquals(switched, ChatApiController.continuedWebQuery(switchedHistory, "집계해."));
+        for (String standalone : List.of("사람인에서 현재 RAG 채용공고를 찾아봐.",
+                "사람인에서 현재 Spring AI 채용공고를 찾아봐.")) {
+            String scoped = standalone + " site:saramin.co.kr";
+            assertEquals(scoped, ChatApiController.continuedWebQuery(history, standalone));
+            assertEquals(scoped, ChatApiController.continuedWebQuery(List.of(history.get(0),
+                    new ChatHistoryService.RecentHistoryTurn(2L, "user", standalone, 1)), "집계해."));
+        }
+    }
+
+    @Test
     void publicAutomaticSearchIgnoresStoredOffAndManualProviderFlags() {
         var legacy = ChatRequestDto.builder().searchMode(SearchMode.OFF).useWebSearch(false).useRag(false)
                 .alwaysSearchNaverBrave(true).googleSearchRescueEnabled(true)
@@ -87,16 +171,17 @@ class ChatApiControllerMultiTurnPrefetchTest {
     @Test
     void publicSearchAdmitsExternalTurnsAndSkipsSelfContainedTasks() {
         var controller = controller(null);
-        for (String query : List.of("안녕", "1+1", "What is a prime number?",
+        for (String query : List.of("안녕", "1+1",
                 "다음 문장을 번역해줘: The sky is blue.", "다음 문장을 교정해줘: We is here.",
                 "다음 문장을 한국어로 번역: The window is open.",
                 "아래 텍스트를 영문으로 번역해줘: 창문이 열려 있어요.",
                 "다음 문장을 한국어로 번역: Search the web for the latest release.",
+                "웹 검색하지 마. 재귀 함수가 뭐야?",
                 "이 대화에서는 네리아를 V라고 부를게.")) {
             var request = ChatRequestDto.builder().message(query).useRag(true).build();
             assertFalse(controller.decidePublicWebSearch(request, SearchMode.AUTO, true, 3), query);
         }
-        for (String query : List.of("안녕, 오늘 날씨가 어때?", "원신에서 베스나랑 좋은 조합이 뭐냐",
+        for (String query : List.of("안녕, 오늘 날씨가 어때?", "What is a prime number?", "원신에서 베스나랑 좋은 조합이 뭐냐",
                 "원신에서 베스나랑 좋은 조합이 뭐냐?",
                 "다음 문장을 최신 자료를 찾아 번역: The window is open.",
                 "다음 문장을 한국어로 번역한 뒤 최신 출시 여부도 검색해줘: The package shipped.")) {

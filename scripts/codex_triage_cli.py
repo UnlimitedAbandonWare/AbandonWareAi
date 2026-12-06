@@ -311,10 +311,12 @@ def _spring_freshness(argv, timeout, *, artifact_kind=None, cache=None):
     if cache is not None:
         options.extend(["--fingerprint-cache", str(cache)])
     child = _spring_child(prefix + options, timeout)
+    legacy_fallback = False
     if options and child.returncode == 2:
         unsupported = child.stderr.partition("unrecognized arguments:")[2]
         if "--artifact-kind" in unsupported or "--fingerprint-cache" in unsupported:
             # The legacy probe exited during argument parsing, before probing.
+            legacy_fallback = True
             child = _spring_child(prefix, timeout)
     code, raw = _spring_child_json(child)
     verdicts = ("verdict", "artifactVerdict", "jarVerdict", "classesVerdict")
@@ -325,16 +327,21 @@ def _spring_freshness(argv, timeout, *, artifact_kind=None, cache=None):
     if type(raw.get("warnOnly")) is bool:
         report["warnOnly"] = raw["warnOnly"]
     if isinstance(raw.get("artifactReuse"), dict):
-        report["artifactReuse"] = {"reuseAllowed": raw["artifactReuse"].get("reuseAllowed") is True}
+        report["artifactReuse"] = {
+            "reuseAllowed": False if legacy_fallback else (raw["artifactReuse"].get("reuseAllowed") is True)
+        }
+    if legacy_fallback:
+        report["legacyFallback"] = True
     if "error" in raw and not report.get("verdict"):
         report["error"] = ("delegate_timeout" if code == 124 else "freshness_report_unavailable")
     return code, report
 
 
 def _spring_port_snapshot(port, owner, lease_dir):
-    from agent_port_lease import ID_RE, lookup_port_owner, redact
+    from agent_port_lease import ID_RE, PROTECTED_PORTS, lookup_port_owner, redact
     from safe_service_port_ctl import inspect_port
 
+    protected = port in PROTECTED_PORTS
     lease = lookup_port_owner(port, store_dir=lease_dir)
     lease_owner = lease.get("owner") if lease is not None else None
     foreign = lease is not None and (not owner or lease_owner != owner)
@@ -342,11 +349,16 @@ def _spring_port_snapshot(port, owner, lease_dir):
     verdict = report.get("verdict")
     pids = [pid for pid in report.get("listeners", []) if type(pid) is int and pid > 0]
     public_owner = redact(lease_owner) if isinstance(lease_owner, str) and ID_RE.fullmatch(lease_owner) else None
-    return {"port": port, "leased": lease is not None,
-            "leaseOwner": public_owner,
-            "foreignLease": foreign, "inspectVerdict": verdict if verdict in ("free", "owned", "foreign") else "unknown",
-            "owned": report.get("owned") is True, "pids": pids,
-            "safeToUse": not foreign and verdict == "free" and not pids}
+    snapshot = {
+        "port": port, "leased": lease is not None,
+        "leaseOwner": public_owner,
+        "foreignLease": foreign, "inspectVerdict": verdict if verdict in ("free", "owned", "foreign") else "unknown",
+        "owned": report.get("owned") is True, "pids": pids,
+        "safeToUse": not protected and not foreign and verdict == "free" and not pids,
+    }
+    if protected:
+        snapshot["protectedPort"] = True
+    return snapshot
 
 
 def _spring_port_owner(port, owner, lease_dir, timeout):
@@ -407,13 +419,22 @@ def _spring_cycle(args, timeout):
     if not dry_run:
         return 0, plan
     port_code, port_owner = _spring_port_owner(args.port, args.owner, None, timeout)
-    return code or port_code, {"dryRun": True, "plan": plan, "freshness": freshness, "portOwner": port_owner}
+    role = "dev" if int(args.port) == 18190 else ("candidate" if int(args.port) == 19950 else None)
+    browser_cmd = (
+        "python -B run/g2-runtime/manage.py verify-browser --role %s" % role
+        if role
+        else "node scripts/chat_public_browser_verify.mjs --url http://127.0.0.1:%d/chat --out var/chat-browser-verify/manual/%d.json" % (int(args.port), int(args.port))
+    )
+    return code or port_code, {
+        "dryRun": True, "plan": plan, "freshness": freshness, "portOwner": port_owner,
+        "browser": {"status": "NOT_RUN", "recommendedCommand": browser_cmd},
+    }
 
 
 def _spring_action(args, timeout):
     from agent_port_lease import PROTECTED_PORTS
 
-    if getattr(args, "port", None) in PROTECTED_PORTS:
+    if args.action != "port-owner" and getattr(args, "port", None) in PROTECTED_PORTS:
         result = {"error": "protected_port", "port": args.port}
         if args.action == "freshness":
             result["freshnessPassed"] = False

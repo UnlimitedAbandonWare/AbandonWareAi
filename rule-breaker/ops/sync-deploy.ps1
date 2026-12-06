@@ -41,6 +41,56 @@ function Assert-PlainDirectory([string]$Path) {
   }
 }
 
+function Get-RbDeployRouteArtifactFailures([string]$DistPath) {
+  $failures = [System.Collections.Generic.List[string]]::new()
+  if ([string]::IsNullOrWhiteSpace($DistPath) -or !(Test-Path -LiteralPath $DistPath -PathType Container)) {
+    $failures.Add("MissingDistDirectory:$DistPath")
+    return @($failures)
+  }
+  $checks = @(
+    @{
+      Rel = 'tasks\runs.controller.js'
+      Patterns = @('local-analysis')
+      Label = 'RunsController'
+    },
+    @{
+      Rel = 'tasks\telegram-chat.controller.js'
+      Patterns = @('TelegramChatController', 'runs/telegram-chat')
+      Label = 'TelegramChatController'
+    },
+    @{
+      Rel = 'tasks\tasks.module.js'
+      Patterns = @('RunsController', 'TelegramChatController')
+      Label = 'TasksModule'
+    }
+  )
+  foreach ($check in $checks) {
+    $file = Join-Path $DistPath $check.Rel
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+      $failures.Add("MissingArtifact:$($check.Label):$($check.Rel)")
+      continue
+    }
+    $content = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)
+    foreach ($pattern in $check.Patterns) {
+      if ($content -notmatch [regex]::Escape($pattern)) {
+        $failures.Add("MissingRouteToken:$($check.Label):$pattern")
+      }
+    }
+  }
+  return @($failures)
+}
+
+function Assert-RbDeployRouteArtifacts([string]$DistPath) {
+  $failures = @(Get-RbDeployRouteArtifactFailures $DistPath)
+  if ($failures.Count -gt 0) {
+    throw ("Rule Breaker route artifact verification failed for ${DistPath}: " + ($failures -join '; '))
+  }
+}
+
+if ($MyInvocation.InvocationName -eq '.') {
+  return
+}
+
 if (!$DryRun -and !$VerifyDeploy) {
   throw 'Use -DryRun to preview or -VerifyDeploy to sync and build the runtime copy.'
 }
@@ -76,6 +126,7 @@ try {
     if (!(Test-Path -LiteralPath (Join-Path $candidate 'main.js') -PathType Leaf)) {
       throw 'Build did not produce the candidate main.js.'
     }
+    Assert-RbDeployRouteArtifacts $candidate
     Install-VerifiedDist $candidate (Join-Path $dst 'dist') $backup
     $promoted = $true
   } finally {

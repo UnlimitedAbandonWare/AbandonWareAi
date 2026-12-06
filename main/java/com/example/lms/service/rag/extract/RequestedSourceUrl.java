@@ -11,6 +11,8 @@ public final class RequestedSourceUrl {
             + "(?:analy[sz]e|summarize|review|explain|describe|read|open)(?:\\s+(?:this|it|please))?"
             + "|(?:분석|요약|설명|읽어)(?:\\s*(?:해|해줘|해주세요|해\\s*줘|해\\s*주세요|줘|주세요))?)[.?!:]*");
     private static final Pattern FOLLOW_UP_PREFIX = Pattern.compile("그리고|이어서|그럼");
+    private static final Pattern ORIGINAL_QUESTION = Pattern.compile(
+            "(?s)원문을\\h+참고(?:해서|하여)\\h+다음\\h+질문에\\h+답해\\h*(?:줘|주세요)[.?!。]\\s+.*[\\p{L}\\p{N}].*");
     private static final Pattern REPOSITORY_FOLLOW_UP = Pattern.compile(
             "저장소\\h+링크를\\h+참고(?:해서|하여)\\h+.+(?:설명|정리|요약)해\\h*(?:줘|주세요)[.?!。]*");
 
@@ -28,6 +30,9 @@ public final class RequestedSourceUrl {
                 || before.isEmpty() && COMMAND.matcher(after).matches()
                 || after.isEmpty() && COMMAND.matcher(before).matches();
         if (command) return publicLocator(candidate);
+        if (before.isEmpty() && ORIGINAL_QUESTION.matcher(after).matches()) {
+            return URL.matcher(candidate).find(candidate.indexOf("://") + 3) ? null : publicLocator(candidate);
+        }
         if (!(before.isEmpty() || FOLLOW_UP_PREFIX.matcher(before).matches())
                 || !REPOSITORY_FOLLOW_UP.matcher(after).matches()) return null;
         URI locator = publicLocator(candidate);

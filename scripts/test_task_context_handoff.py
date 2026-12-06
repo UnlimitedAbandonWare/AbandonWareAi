@@ -49,12 +49,23 @@ class HandoffMetadataTests(unittest.TestCase):
         env = {"USERPROFILE": str(self.root), "PYTHONPATH": str(ROOT / "scripts"),
                "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"),
                "TEMP": str(self.root), "TMP": str(self.root), "PYTHONIOENCODING": "utf-8"}
+        if hasattr(self, "fixture_branch"):
+            env["RELAY_FIXTURE_BRANCH"] = self.fixture_branch
         bootstrap = ("import os,runpy,sys\n"
                      "blocked=" + repr(str(self.root / "restricted/notes.md")) + "\n"
                      "def audit(event,args):\n"
                      " if event=='open' and isinstance(args[0],(str,bytes)) and os.path.normcase(os.path.abspath(args[0]))==os.path.normcase(blocked): raise RuntimeError('denied target must not be opened')\n"
                      " if event in ('socket.connect','subprocess.Popen'): raise RuntimeError('metadata must not execute requests or children')\n"
                      "sys.addaudithook(audit)\n"
+                     "if 'RELAY_FIXTURE_BRANCH' in os.environ:\n"
+                     " import git_branch_context\n"
+                     " def fixture_git(root,args,timeout):\n"
+                     "  if '--show-toplevel' in args: return 0,str(root),''\n"
+                     "  if '--verify' in args: return 0,'a'*40,''\n"
+                     "  if '--abbrev-ref' in args: return 0,os.environ['RELAY_FIXTURE_BRANCH'],''\n"
+                     "  if 'ls-files' in args: return 0,'100644 '+'1'*40+' 0\\tscripts/a.py\\0',''\n"
+                     "  raise RuntimeError('unexpected git command')\n"
+                     " git_branch_context.run_git=fixture_git\n"
                      "sys.argv=sys.argv[1:]\n"
                      "runpy.run_path(sys.argv[0],run_name='__main__')\n")
         return subprocess.run([sys.executable, "-B", "-c", bootstrap, str(SOURCE), "--root", str(self.root), *args],
@@ -115,6 +126,106 @@ class HandoffMetadataTests(unittest.TestCase):
         handoff = json.loads(result.stdout).get("handoff", {})
         self.assertEqual(handoff.get("status"), "NOT_PROVIDED")
         self.assertEqual(handoff.get("authority"), "DECLARATIVE_ONLY")
+
+    def add_bound_receipt(self):
+        path = self.root / "source.py"
+        path.write_bytes(b"initial fixture\n")
+        store = self.root / "handoff/coop-verify"
+        (store / "receipts").mkdir(parents=True)
+        command = ["python", "synthetic.py"]
+        self.write(store / "state.json", {"tickets": {"safe-ticket": {
+            "taskId": "taskA", "ticketId": "safe-ticket", "verifyCommand": command,
+            "scope": ["source.py"], "receiptPath": "receipts/safe.json"}}})
+        entries = [{"path": "source.py", "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}]
+        manifest = {"entries": entries, "manifestSha256": hashlib.sha256(
+            json.dumps(entries, sort_keys=True, ensure_ascii=True).encode()).hexdigest()}
+        self.write(store / "receipts/safe.json", {
+            "schemaVersion": "awx.coop-verify.v1.receipt", "ticketId": "safe-ticket",
+            "cwd": str(self.root), "verifyCommand": command, "exitCode": 0,
+            "verdict": "VERIFIED_PASS", "inputManifestBefore": manifest,
+            "inputManifestAfter": manifest, "interferingWriters": []})
+        return path
+
+    def test_show_rechecks_receipt_after_source_change_and_restoration(self):
+        target = self.add_bound_receipt()
+        current = target.read_bytes()
+        self.assertEqual(self.build()["verification"][0]["state"], "VERIFIED_PASS")
+        for data, expected in ((b"changed fixture\n", "STALE_PASS"), (current, "VERIFIED_PASS")):
+            target.write_bytes(data)
+            result = self.cli("show", "--task", "taskA", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["verification"][0]["state"], expected)
+
+    def bound_fixture(self):
+        self.fixture_branch = "codex/synthetic"
+        target = self.root / "scripts/a.py"
+        target.parent.mkdir()
+        target.write_bytes(b"fictional source")
+        self.input["schemaVersion"] = "awx.task-handoff-input.v2"
+        self.input["request"]["targets"] = ["scripts/a.py"]
+        self.input["checkout"] = {"head": "a" * 40, "branch": self.fixture_branch, "files": {
+            "scripts/a.py": hashlib.sha256(target.read_bytes()).hexdigest()}}
+        return target
+
+    def relay(self, path="scripts/a.py"):
+        return self.cli("relay", "--task", "taskA", "--path", path)
+
+    def test_web_intake_and_metadata_only_return_share_task_and_request(self):
+        self.bound_fixture()
+        offer = self.relay()
+        self.assertEqual(offer.returncode, 0, offer.stderr)
+        self.assertEqual(json.loads(offer.stdout)["checkout"], self.input["checkout"])
+        self.build()
+        returned = self.relay()
+        self.assertEqual(returned.returncode, 0, returned.stderr)
+        result = json.loads(returned.stdout)
+        self.assertEqual(result["taskId"], "taskA")
+        self.assertEqual(result["authority"], "ADVISORY_ONLY")
+        self.assertEqual(result["delivery"], "LOCAL_ARTIFACT")
+        self.assertEqual(result["request"]["revision"], "r3")
+        self.assertEqual(result["request"]["freshness"], "FRESH")
+        for private in ("fictional source", "Review and report", "user-request-003", str(self.root)):
+            self.assertNotIn(private, returned.stdout)
+
+    def test_same_head_drift_blocks_import_and_preserves_last_projection(self):
+        target = self.bound_fixture()
+        self.build()
+        pointer = self.directory / "context/current.json"
+        before = pointer.read_bytes()
+        target.write_bytes(b"fictional dirty checkout")
+        rejected = self.cli("build", "--task", "taskA", "--json")
+        self.assertEqual(rejected.returncode, 10, rejected.stderr)
+        self.assertEqual(pointer.read_bytes(), before)
+        self.assertEqual(json.loads(self.relay().stdout)["request"]["freshness"], "STALE")
+        target.write_bytes(b"fictional source")
+        self.assertEqual(json.loads(self.relay().stdout)["request"]["freshness"], "FRESH")
+
+    def test_stale_branch_and_unsafe_scope_are_rejected(self):
+        self.bound_fixture()
+        self.input["checkout"]["branch"] = "codex/other"
+        self.write(self.input_path, self.input)
+        stale = self.cli("build", "--task", "taskA", "--json")
+        self.assertEqual(stale.returncode, 10, stale.stderr)
+        self.assertFalse((self.directory / "context/current.json").exists())
+        for path in ("scripts/../auth.json", "scripts/secret.py", "scripts/untracked.py"):
+            with self.subTest(path=path):
+                rejected = self.relay(path)
+                self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                self.assertFalse(rejected.stdout)
+
+    def test_exact_redelivery_reuses_revision_and_conflicting_text_does_not_publish(self):
+        self.bound_fixture()
+        self.build()
+        pointer = self.directory / "context/current.json"
+        before = pointer.read_bytes()
+        self.build()
+        self.assertEqual(pointer.read_bytes(), before)
+        self.input["request"]["summary"] = "Divergent request with the same revision"
+        self.write(self.input_path, self.input)
+        conflicting = self.cli("build", "--task", "taskA", "--json")
+        self.assertEqual(conflicting.returncode, 2, conflicting.stderr)
+        self.assertIn("CONFLICT", conflicting.stderr)
+        self.assertEqual(pointer.read_bytes(), before)
 
     def test_accept_pass_or_unknown_fields_cannot_become_authority(self):
         self.build()

@@ -25,6 +25,7 @@ for _p in (str(REPO_ROOT), str(SCRIPT_DIR)):
 import central_exec_coordinator as coord  # noqa: E402
 import devin_fleet_progress as progress  # noqa: E402
 import devin_fleet_rebalancer as reb  # noqa: E402
+import devin_fleet_supervisor_helper as supervisor  # noqa: E402
 import devin_orch_router as router  # noqa: E402
 import sol62_fallback_executor as s62  # noqa: E402
 from scripts.orch.dyn import continuity_handoff as ch  # noqa: E402
@@ -104,6 +105,43 @@ def test_01_normal_devin_parallel_20_and_hybrid_profile(env):
     assert pool["devinAdmitSlots"] == 20 and pool["solWorkerLimit"] == 0
     routes = [router.recommend_hybrid_route(t, pool_plan=pool, devin_circuit=cb_eval) for t in tasks]
     assert all(r["executor"] == "devin" and len(r["factors"]) == 8 for r in routes)
+
+
+@pytest.mark.parametrize("default_cap", [0, 12])
+def test_progress_probes_selected_model_and_skips_blocked_ready_work(env, monkeypatch, default_cap):
+    plan = env.tmp / "model.plan.json"
+    manifest = env.tmp / "model.fleet-progress.json"
+    tasks = [{"worker": name, "goal": "Run the scoped offline regression checks", "access": "read-only",
+              "allowed_paths": [], "acceptance": ["offline checks pass"]}
+             for name in ("held", "eligible")]
+    plan.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+    delegated = []
+    fleet = _make_fleet(env.repo, env.store, delegate_fn=lambda spec, _: delegated.append(spec["model"]) or
+                        {"ok": True, "run_id": "brief-111111111111111111111111", "state": "PENDING"})
+    validate = fleet.validate_plan
+
+    def plan_models(specs, auto_route=True):
+        norms, issues, conflicts = validate(specs, auto_route=auto_route)
+        norms[0]["modelBlocked"] = "outside_free_pool_blocked"
+        norms[1]["model"] = "swe-2-max"
+        return norms, issues, conflicts
+
+    observed = []
+
+    def capacity(*, model=None):
+        observed.append(model)
+        if model == "swe-2-max":
+            return {"effectiveModelCap": 12, "reason": "canonical_ramp"}
+        return {"effectiveModelCap": default_cap, "reason": "configured_primary"}
+
+    monkeypatch.setattr(fleet, "validate_plan", plan_models)
+    monkeypatch.setattr(supervisor, "read_live_dispatcher_capacity", capacity)
+    state = progress.tick(manifest, _progress_args(plan, manifest, auto_sol_fallback=False), fleet)
+    assert observed == ["swe-2-max"]
+    assert delegated == ["swe-2-max"]
+    assert state["jobs"]["held"]["stage"] == "READY"
+    assert state["jobs"]["held"]["blockerReason"] == "outside_free_pool_blocked"
+    assert state["jobs"]["eligible"]["stage"] == "ACTIVE"
 
 
 @pytest.mark.parametrize(("receipt", "expected_class"), [

@@ -200,3 +200,40 @@ class CycleTests(unittest.TestCase):
         code, report = invoke("cycle-dry-run", "--paths", "src/App.java", "--port", "18180")
         self.assertEqual((2, "protected_port"), (code, report["error"]))
         spawn.assert_not_called()
+
+    @patch.object(triage.subprocess, "run")
+    def test_port_owner_allows_protected_port_and_marks_unsafe(self, spawn):
+        spawn.return_value = child_result({"port": 18180, "safeToUse": False, "protectedPort": True})
+        code, report = invoke("port-owner", "--port", "18180", "--json")
+        self.assertEqual(0, code)
+        self.assertTrue(report["protectedPort"])
+        self.assertFalse(report["safeToUse"])
+
+    @patch("safe_service_port_ctl.inspect_port", return_value={"verdict": "free", "listeners": []})
+    @patch("agent_port_lease.lookup_port_owner", return_value=None)
+    def test_snapshot_marks_protected_port_unsafe(self, lookup, inspect):
+        snap = triage._spring_port_snapshot(18180, "this-agent", None)
+        self.assertTrue(snap["protectedPort"])
+        self.assertFalse(snap["safeToUse"])
+
+    @patch.object(triage.subprocess, "run")
+    def test_cycle_dry_run_includes_browser_plan_for_dev_and_candidate(self, spawn):
+        spawn.side_effect = [probe_result(True), child_result({"safeToUse": True, "port": 18190})]
+        code, report = invoke("cycle-dry-run", "--paths", "build.gradle.kts", "--port", "18190")
+        self.assertEqual(0, code)
+        self.assertEqual("NOT_RUN", report["browser"]["status"])
+        self.assertIn("verify-browser --role dev", report["browser"]["recommendedCommand"])
+
+    @patch.object(triage.subprocess, "run")
+    def test_freshness_rejects_reuse_on_legacy_fallback(self, spawn):
+        spawn.side_effect = [
+            subprocess.CompletedProcess([], 2, "", "unrecognized arguments: --artifact-kind"),
+            subprocess.CompletedProcess([], 0, json.dumps({
+                "verdict": "FRESH", "freshnessPassed": True, "exitCode": 0,
+                "artifactReuse": {"reuseAllowed": True},
+            }), ""),
+        ]
+        code, rep = triage._spring_freshness(["--port", "19950"], 10, artifact_kind="jar", cache="c.json")
+        self.assertEqual(0, code)
+        self.assertTrue(rep["legacyFallback"])
+        self.assertFalse(rep["artifactReuse"]["reuseAllowed"])

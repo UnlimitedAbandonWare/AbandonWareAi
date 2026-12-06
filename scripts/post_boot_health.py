@@ -1512,6 +1512,106 @@ def _positive_int_or_bool(value: Any) -> bool:
         return False
 
 
+def _cached_devin_orchestration(probe: SystemProbe, context: Any) -> dict[str, Any]:
+    if isinstance(context, dict) and "_devinOrchestration" in context:
+        return context["_devinOrchestration"]
+    orchestration = assess_devin_dispatch_orchestration(probe, context)
+    if isinstance(context, dict):
+        context["_devinOrchestration"] = orchestration
+    return orchestration
+
+
+def _cached_devin_pool_status(probe: SystemProbe, context: Any) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+    if isinstance(context, dict) and "_devinPoolStatus" in context:
+        return context["_devinPoolStatus"]
+    if not local_file_exists(DEVIN_SUB_PY):
+        bundle = ({"exitCode": None, "error": "launcher_missing", "stderr": ""}, None, "launcher_missing")
+    else:
+        outcome = run_probe_command(probe, [sys.executable, "-B", str(DEVIN_SUB_PY), "pool-status"], timeout=10.0)
+        payload, json_error = json_payload_from_command(outcome)
+        bundle = (outcome, payload, json_error)
+    if isinstance(context, dict):
+        context["_devinPoolStatus"] = bundle
+    return bundle
+
+
+def _strict_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def assess_devin_service_absence(probe: SystemProbe, context: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Distinguish healthy idle or confirmed provider hold from a missing/broken Devin runtime."""
+    now = float(context["now"])
+    orchestration = _cached_devin_orchestration(probe, context)
+    positive_sources = list(orchestration.get("positiveSources") or [])
+    if not positive_sources:
+        return None
+    outcome, payload, _json_error = _cached_devin_pool_status(probe, context)
+    if (
+        outcome.get("timeout")
+        or outcome.get("error")
+        or outcome.get("exitCode") != 0
+        or not isinstance(payload, Mapping)
+        or payload.get("ok") is not True
+    ):
+        return None
+    devin = payload.get("devin")
+    states = payload.get("states")
+    active_by_provider = payload.get("activeByProvider")
+    if not isinstance(devin, Mapping) or not isinstance(states, Mapping) or not isinstance(active_by_provider, Mapping):
+        return None
+    account_paused = devin.get("accountPaused")
+    if not isinstance(account_paused, bool):
+        return None
+    next_raw = devin.get("nextEligibleAtUtc")
+    next_epoch = parse_optional_epoch(next_raw) if next_raw is not None else None
+    if next_raw is not None and next_epoch is None:
+        return None
+    host_active = _strict_nonneg_int(devin.get("hostActive"))
+    if host_active is None:
+        return None
+    active_devin = 0
+    if "devin" in active_by_provider:
+        parsed_active = _strict_nonneg_int(active_by_provider.get("devin"))
+        if parsed_active is None:
+            return None
+        active_devin = parsed_active
+    runnable_queued = 0
+    for key in ("PENDING", "DISPATCHING", "SUBMITTING", "RUNNING"):
+        if key in states:
+            count = _strict_nonneg_int(states.get(key))
+            if count is None:
+                return None
+            runnable_queued += count
+    next_eligible_in_future = bool(next_epoch is not None and next_epoch > now + 5)
+    next_eligible_expired = bool(next_epoch is not None and next_epoch <= now)
+    if (account_paused and not next_eligible_expired) or next_eligible_in_future or text_has_auth_or_rate(outcome.get("stderr"), outcome.get("error")):
+        hold_reason = "accountPaused" if account_paused else "provider_cooldown_active"
+        return {
+            "status": STATUS_AUTH,
+            "summary": f"auth_or_rate_hold from devin-sub pool-status: {hold_reason}",
+            "hold": {
+                "state": STATUS_AUTH,
+                "source": "devin-sub-pool-status",
+                "reason": hold_reason,
+                "nextEligibleAtUtc": next_raw,
+            },
+            "orchestrationEvidence": orchestration,
+        }
+    if account_paused and next_eligible_expired:
+        return None
+    if host_active == 0 and active_devin == 0 and runnable_queued == 0:
+        return {
+            "status": STATUS_HEALTHY,
+            "summary": "healthy idle: 0 queued/active Devin runs with live orchestration (" + ",".join(positive_sources) + ")",
+            "idleConfirmed": True,
+            "orchestrationEvidence": orchestration,
+        }
+    return None
+
+
 def assess_devin_sub_ticker_usability(
     probe: SystemProbe,
     context: Mapping[str, Any],
@@ -1519,7 +1619,7 @@ def assess_devin_sub_ticker_usability(
 ) -> dict[str, Any]:
     now = float(context["now"])
     check = base_usability_check("devin-sub-ticker", "devin-sub ticker usability")
-    orchestration = dict(orchestration or assess_devin_dispatch_orchestration(probe, context))
+    orchestration = dict(orchestration or _cached_devin_orchestration(probe, context))
     positive_sources = list(orchestration.get("positiveSources") or [])
     check.update({
         "scriptPath": str(DEVIN_SUB_PY),
@@ -1532,8 +1632,7 @@ def assess_devin_sub_ticker_usability(
         check["detail"] = "devin_sub.py launcher missing"
         return check
     check["launcherExists"] = True
-    outcome = run_probe_command(probe, [sys.executable, "-B", str(DEVIN_SUB_PY), "pool-status"], timeout=10.0)
-    payload, json_error = json_payload_from_command(outcome)
+    outcome, payload, json_error = _cached_devin_pool_status(probe, context)
     check["exitCode"] = outcome.get("exitCode")
     check["elapsedMs"] = outcome.get("elapsedMs")
     check["jsonValid"] = payload is not None
@@ -2060,7 +2159,7 @@ def _safe_usability_check(key: str, label: str, fn: Any) -> dict[str, Any]:
 
 def assess_agent_usability(probe: SystemProbe, context: Mapping[str, Any]) -> dict[str, Any]:
     now = float(context["now"])
-    orchestration = assess_devin_dispatch_orchestration(probe, context)
+    orchestration = _cached_devin_orchestration(probe, context)
     checks = [
         _safe_usability_check("memsync", "memsync shared-memory freshness", lambda: assess_memsync_usability(probe, now)),
         _safe_usability_check("live-state", "LIVE_STATE.md post-boot freshness", lambda: assess_live_state_usability(probe, context)),
@@ -2711,6 +2810,11 @@ def evaluate_service(spec: ServiceSpec, probe: SystemProbe, context: Mapping[str
                 result["summary"] = "dispatch orchestration evidence: " + ",".join(dispatch_evidence["positiveSources"])
                 return result
         if not matching_processes:
+            if spec.key == "devin":
+                devin_absence = assess_devin_service_absence(probe, context)
+                if devin_absence is not None:
+                    result.update(devin_absence)
+                    return result
             if spec.required:
                 result["status"] = STATUS_COLD if cold else STATUS_PROCESS_MISSING
                 result["summary"] = "no matching process" + ("; boot/start grace still active" if cold else "")

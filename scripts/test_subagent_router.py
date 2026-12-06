@@ -74,12 +74,17 @@ def test_complex_architecture_routes_to_sol():
     assert res["model"] == "gpt-6.2-sol"
 
 
-def test_post_dec9_elastic_check_keeps_devin_if_live_free():
+def test_promo_window_and_post_dec9_recheck_guard():
+    during_promo = datetime(2026, 12, 8, 0, 0, tzinfo=timezone.utc)
     post = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
     free_cat = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Free"}]}]}
     paid_cat = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Paid"}]}]}
-    assert sr.evaluate_devin_elastic_status(now=post, catalog=free_cat)["ok"] is True
-    res_paid = sr.evaluate_devin_elastic_status(now=post, catalog=paid_cat)
+    res_during = sr.evaluate_devin_elastic_status(now=during_promo, catalog=free_cat)
+    assert res_during["ok"] is True and res_during["paidFallbackBlocked"] is True
+    res_post = sr.evaluate_devin_elastic_status(now=post, catalog=free_cat)
+    assert res_post["ok"] is False and res_post["paidFallbackBlocked"] is True
+    assert res_post.get("requiresPolicyRecheck") is True
+    res_paid = sr.evaluate_devin_elastic_status(now=during_promo, catalog=paid_cat)
     assert res_paid["ok"] is False and res_paid["paidFallbackBlocked"] is True
 
 
@@ -124,3 +129,34 @@ def test_korean_complex_and_protected_chat_routes_to_sol():
     assert blocked["ok"] is False
     assert blocked["provider"] is None
     assert blocked["fallbackChain"] == []
+
+
+def test_cli_status_flag_and_subcommand_alias_health(monkeypatch, capsys, tmp_path):
+    seen_roots: list[Path] = []
+
+    def _fake_snaps(root_path: Path, devin_state=None):
+        seen_roots.append(Path(root_path))
+        return _snaps()
+
+    monkeypatch.setattr(sr, "default_health_snapshots", _fake_snaps)
+
+    rc_flag = sr.main(["--status"])
+    out_flag = capsys.readouterr().out
+    assert rc_flag == 0
+    assert '"providers"' in out_flag
+    assert '"devin"' in out_flag
+    assert seen_roots[-1] == sr.REPO_ROOT
+
+    for argv in (
+        ["--root", str(tmp_path), "--status"],
+        ["--root", str(tmp_path), "status"],
+        ["status", "--root", str(tmp_path)],
+        ["--root", str(tmp_path), "health"],
+        ["--root", str(tmp_path), "route", "--goal", "check status root"],
+    ):
+        rc = sr.main(argv)
+        _ = capsys.readouterr().out
+        assert rc == 0
+        assert seen_roots[-1] == tmp_path
+
+

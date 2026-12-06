@@ -75,7 +75,15 @@ final class ChatWebRetrievalStep {
             List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
                     webSearchRetriever, optionalFallback);
             var results = applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
-            if (source == null) return results;
+            if (source == null) {
+                if (request.approvedEvidence() != null || request.hints() == null || !request.hints().isAllowWeb()
+                        || request.lowBudget() || request.hints().isStrikeMode() || request.hints().isBypassMode()
+                        || QueryRiskClassifier.classify(original, null) == RiskBand.HIGH
+                        || !(webSearchRetriever instanceof WebSearchRetriever standard)) return results;
+                List<Content> hydrated = standard.hydratePublisherPassage(
+                        original, results, documentBudget(request), request.metadata());
+                return hydrated == null || hydrated.isEmpty() ? results : hydrated;
+            }
             // Index snippets can diagnose availability, but cannot establish what the requested page contains.
             return results.stream().filter(result -> "official_document".equals(
                     result.textSegment().metadata().getString("provider"))
@@ -416,8 +424,19 @@ final class ChatWebRetrievalStep {
             }
             if (WebSearchRetriever.hasTerminalProviderReceipt()) return List.of();
         }
-        TraceStore.inc("rag.dynamic.searchCalls");
-        return standard.retrieve(query);
+        if (standard == null) return List.of();
+        try {
+            TraceStore.inc("rag.dynamic.searchCalls");
+            List<Content> retrieved = standard.retrieve(query);
+            return retrieved == null ? List.of() : retrieved;
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException failure) {
+            // Keep default web search fail-soft so LLM general-knowledge answers are never aborted.
+            ChatWorkflowTraceSuppressions.traceSuppressed("retrieval.standardWeb", failure);
+            TraceStore.put("retrieval.web.failedSoftly", true);
+            return List.of();
+        }
     }
 
     private static List<Content> applyFallback(Request request, List<Content> fused,
@@ -457,7 +476,7 @@ final class ChatWebRetrievalStep {
                         TraceStore.put("fallback.webOnly.analyzeError", SafeRedactor.traceLabelOrFallback(e.getMessage(), ""));
                     }
                 }
-                if (webOnly == null || webOnly.isEmpty()) {
+                if ((webOnly == null || webOnly.isEmpty()) && webSearchRetriever != null) {
                     TraceStore.inc("rag.dynamic.searchCalls");
                     webOnly = webSearchRetriever.retrieve(qObj);
                 }

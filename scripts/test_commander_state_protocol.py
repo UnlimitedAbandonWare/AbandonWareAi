@@ -205,7 +205,7 @@ def test_revision_fenced_views_never_regress(tmp_path: Path, monkeypatch: pytest
     proto = cs.get_symmetric_protocol_status(store_dir)
     dummy_view = {"revision": 10, "asOfUtc": proto["asOfUtc"], "sessions": {}, "tasks": {}, "signals": []}
     assert svc.publish_views(views_dir, dummy_view, proto_status=proto) == "published"
-    assert "Total | 8 / 80" in (views_dir / "AGENT_COORDINATION.txt").read_text(encoding="utf-8")
+    assert "Total | 10 / 120" in (views_dir / "AGENT_COORDINATION.txt").read_text(encoding="utf-8")
     assert (views_dir / "ORCHESTRATION_OVERVIEW.md").is_file()
     # Older revision must NOT overwrite newer view
     assert svc.publish_views(views_dir, {"revision": 1, "asOfUtc": proto["asOfUtc"], "sessions": {}, "tasks": {}, "signals": []}) == "skipped-stale-revision"
@@ -257,3 +257,31 @@ def test_sol2_remediation_heartbeat_empty_verified_allowlist_and_cross_attempt_u
         reason="remote_confirmed_failed", verification_evidence={"evidenceRef": "remote-rec-1"},
     )
     assert cs.emit_v2_signal(store_dir, kind="RESERVED", sender="codex-01", task_id="t-u1", attempt=2, live_execution_cap=5)["ok"] is True
+
+
+def test_six_commanders_ultra_28_non_double_count_and_taskkey_dedupe(tmp_path: Path) -> None:
+    store_dir = tmp_path / "commanders_3x3"
+    snap0 = cs.get_symmetric_protocol_status(store_dir)
+    assert set(snap0["commanders"].keys()) == {"agy-01", "agy-02", "agy-03", "codex-01", "codex-02", "codex-03"}
+    assert snap0["candidates"]["globalLimit"] == 120
+    assert snap0["ultraPool"]["unitCap"] == 28
+    assert snap0["ultraPool"]["doubleCountPrevented"] is True
+
+    # Cross-commander taskKey deduplication blocks duplicate dispatch across agy-02 and codex-01
+    cs.emit_v2_signal(store_dir, kind="REQUEST", sender="agy-02", task_id="agy-b-t1",
+                      goal="Fix port guard", binding={"taskKey": "logical-port-guard-01"})
+    with pytest.raises(cs.ProtocolError, match="duplicate-task-key:agy-02"):
+        cs.emit_v2_signal(store_dir, kind="REQUEST", sender="codex-01", task_id="codex-t1",
+                          goal="Duplicate port guard", binding={"taskKey": "logical-port-guard-01"})
+
+    # Parent + child subagent without separate parent native_run_id do NOT double-charge Ultra 28 pool
+    cs.emit_v2_signal(store_dir, kind="RESERVED", sender="agy-02", task_id="agy-b-t1",
+                      provider={"selected": "sol"}, live_execution_cap=10)
+    cs.emit_v2_signal(store_dir, kind="REQUEST", sender="subagent-w", task_id="agy-b-child1",
+                      parent_task_id="agy-b-t1", goal="Child check")
+    cs.emit_v2_signal(store_dir, kind="RESERVED", sender="agy-02", task_id="agy-b-child1",
+                      parent_task_id="agy-b-t1", provider={"selected": "sol"},
+                      binding={"nativeRunId": "sol-run-01"}, live_execution_cap=10)
+    snap1 = cs.get_symmetric_protocol_status(store_dir)
+    assert snap1["ultraPool"]["activeSubagentExecutions"] == 1
+

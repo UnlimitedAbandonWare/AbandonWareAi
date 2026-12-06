@@ -22,7 +22,7 @@
     <div style="overflow-x:auto">
         <table>
             <caption>서버별 마지막 관측</caption>
-            <thead><tr><th>환경</th><th>접속 주소</th><th>상태</th><th>PID</th><th>실행 빌드</th></tr></thead>
+            <thead><tr><th>환경</th><th>접속 주소</th><th>상태</th><th>PID</th><th>실행 빌드</th><th>빌드 시각</th></tr></thead>
             <tbody id="servers"></tbody>
         </table>
     </div>
@@ -33,6 +33,7 @@
         <dt>다음 갱신 시각</dt><dd id="next">미관측</dd>
         <dt>남은 시간</dt><dd id="countdown">미관측</dd>
         <dt>직전 빌드</dt><dd id="previous">미관측</dd>
+        <dt>마지막 승격 검사</dt><dd id="checked">미관측</dd>
         <dt>DEV 검증 기록</dt><dd id="dev-cycle">미관측</dd>
     </dl>
     <form method="post" action="/preview/refresh">
@@ -40,6 +41,14 @@
         <button id="refresh" type="submit">갱신 요청</button>
         <span role="status" id="refresh-queued" hidden>갱신 요청 대기 중</span>
     </form>
+    <h2>개발 기록</h2>
+    <p id="work-updated">미관측</p>
+    <ul id="work-events"></ul>
+    <h2>에이전트</h2>
+    <dl>
+        <dt>SOL 6.2 결과 회수</dt><dd id="sol-returned">미관측</dd>
+        <dt>Devin 배정의 실행 기록</dt><dd id="devin-counts">미관측</dd>
+    </dl>
     <h2>오류 제보</h2>
     <p>영상에 이 페이지의 실행 빌드와 채팅 답변의 실행 트레이스 ID를 함께 남겨 주세요.</p>
 </main>
@@ -57,6 +66,7 @@
         put('commit', status.runningCommit);
         put('result', deployment.result);
         put('applied', deployment.appliedAt);
+        put('checked', deployment.checkedAt);
         put('next', deployment.nextAt);
         put('previous', deployment.previousBuild);
         put('dev-cycle', deployment.devCycle);
@@ -64,12 +74,22 @@
         byId('refresh-queued').hidden = !status.refreshQueued;
         const rows = (deployment.servers || []).map(server => {
             const row = document.createElement('tr');
-            for (const value of [server.role, server.url, server.health, server.pid, server.buildId]) {
+            for (const value of [server.role, server.url, server.health, server.pid, server.buildId, server.buildAt]) {
                 row.insertCell().textContent = value ?? '미관측';
             }
             return row;
         });
         byId('servers').replaceChildren(...rows);
+        const work = deployment.work;
+        put('work-updated', work?.workUpdatedAt);
+        put('sol-returned', work?.solReturned);
+        const devin = work?.devin;
+        put('devin-counts', devin?.registered ? `${devin.registered}건 등록 · ${devin.returned}건 반환 · ${devin.alternate}건 대체 경로 · ${devin.accepted}건 수락` : null);
+        byId('work-events').replaceChildren(...(work?.events || []).map(event => {
+            const item = document.createElement('li');
+            item.textContent = [event.status, event.title, event.at].filter(Boolean).join(' · ');
+            return item;
+        }));
         const due = Date.parse(deployment.nextAt);
         if (!Number.isFinite(due)) return;
         const observed = performance.now();

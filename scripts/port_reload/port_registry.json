@@ -1,7 +1,7 @@
 {
   "schema": "awx.port-registry.v1",
-  "generated": "2026-11-10",
-  "source": "docs/agents-rules/PORT-AWARE-RELOAD-CONTRACT.md section 1",
+  "generated": "2026-12-05",
+  "source": "docs/agents-rules/PORT-AWARE-RELOAD-CONTRACT.md section 1; updated 2026-12-05 per SOL-05 WP5-7",
   "services": [
     {
       "id": "meta-display-spring",
@@ -16,7 +16,7 @@
       "restartPolicy": "RESTART_ALLOWED",
       "pathGlobs": [ "main\\java\\**", "main\\resources\\**.yml", "main\\resources\\**.yaml", "main\\resources\\**.properties" ],
       "verified": "VERIFIED",
-      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:10; netstat 2026-11-10 LISTEN 18180,18181 (18182 NOT_LISTENING); scripts/start_rag_stack.ps1:28,1012-1013,1213,1277"
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:10; netstat 2026-11-10 LISTEN 18180,18181 (2026-12-05 LISTEN 18180,18181,18182 PID 30908); scripts/start_rag_stack.ps1:28,1012-1013,1213,1277"
     },
     {
       "id": "ollama-llm",
@@ -113,6 +113,45 @@
       "pathGlobs": [],
       "verified": "UNKNOWN",
       "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:18; OUT_OF_SCOPE per contract"
+    },
+    {
+      "id": "spring-dev",
+      "ports": { "server": 18190, "management": 18191, "netty": 18192 },
+      "ownerScript": "python -B run/g2-runtime/manage.py ensure-dev",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [
+        { "url": "http://127.0.0.1:18190/chat", "expect": 200 },
+        { "url": "http://127.0.0.1:18191/actuator/health", "expect": 200 }
+      ],
+      "restartPolicy": "NEVER_KILL_FOREIGN",
+      "pathGlobs": [],
+      "verified": "VERIFIED",
+      "evidence": "run/g2-runtime/dev.json; 2026-12-05 LISTEN 18190,18191,18192 PID 3396; canonical owner run/g2-runtime/manage.py"
+    },
+    {
+      "id": "isolated-candidate",
+      "ports": { "server": 19950, "management": 19951, "netty": 19952 },
+      "ownerScript": "python -B run/g2-runtime/manage.py (candidate role)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [],
+      "restartPolicy": "NEVER_KILL_FOREIGN",
+      "pathGlobs": [],
+      "verified": "NOT_LISTENING",
+      "evidence": "run/g2-runtime/manage.py:11 candidate role ports 19950-19952; 2026-12-05 NOT_LISTENING"
+    },
+    {
+      "id": "private-preview",
+      "ports": { "server": 25080, "management": 25081, "candidateServer": 25082, "candidateManagement": 25083 },
+      "ownerScript": "python -B scripts/preview_runtime.py (var/private-preview/preview.lock)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [],
+      "restartPolicy": "NEVER_KILL_FOREIGN",
+      "pathGlobs": [],
+      "verified": "NOT_LISTENING",
+      "evidence": "scripts/preview_runtime.py:24-25 preview ports 25080-25083; 2026-12-05 NOT_LISTENING"
     }
   ]
 }

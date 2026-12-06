@@ -846,6 +846,69 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
             foreign.write_text(json.dumps({"schema": "other/v1", "jobs": {"j1": {}}, "workers": []}), encoding="utf-8")
             self.assertEqual(agy_fleet_mcp.agy_fleet_pulse(str(foreign))["reason"], "unsupported-manifest-schema")
 
+    def test_coord_summary_uses_read_only_and_eye_validates_port(self):
+        with patch.object(agy_fleet_mcp.coord, "read_status", return_value={
+            "claims": [{"worker": "w1"}], "verifyQueue": [], "portAuth": None
+        }) as read_status:
+            summary = agy_fleet_mcp._coord_summary()
+        read_status.assert_called_once()
+        self.assertTrue(read_status.call_args.kwargs.get("read_only"))
+        self.assertEqual(1, summary["activeClaims"])
+
+        bad = agy_fleet_mcp._eye_dispatch_from_selector("eye:server-guard:notaport")
+        self.assertFalse(bad["ok"])
+        self.assertEqual("invalid_eye_server_guard_port", bad["error"])
+
+        for bad_sel in (
+            "eye:port:" + ("9" * 2000),
+            "eye:port:" + ("한" * 600),
+            "eye:port:123456",
+            "eye:port:١٢٣",
+        ):
+            res = agy_fleet_mcp._eye_dispatch_from_selector(bad_sel)
+            self.assertFalse(res["ok"])
+            self.assertEqual("invalid_eye_port_port", res["error"])
+            self.assertLess(len(json.dumps(res, ensure_ascii=False).encode("utf-8")), 1400)
+
+        bad_zero = agy_fleet_mcp._eye_dispatch_from_selector("eye:port:0")
+        self.assertFalse(bad_zero["ok"])
+        self.assertEqual("invalid_eye_port_port", bad_zero["error"])
+
+    def test_ultra_all_rounder_and_safe_uuid_mark_registration(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            brain = base / "brain"
+            marks = base / "marks"
+            uid = "11111111-2222-3333-4444-555555555555"
+            tfile = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
+            tfile.parent.mkdir(parents=True)
+            tfile.write_text("{}\n", encoding="utf-8")
+
+            ok_event = {"workspacePaths": [str(ROOT)], "conversationId": uid,
+                        "lastUserInput": "Analyze and fix infra", "invocationNum": 0,
+                        "tier": "ultra", "agyRole": "agy-02"}
+            st = agy_fleet_hook.register_demo1_conversation_mark(ROOT, ok_event, marks_dir=marks, brain_dir=brain)
+            self.assertEqual(st, "registered")
+            self.assertEqual((marks / f"{uid}.mark").stat().st_size, 0)
+            self.assertEqual(agy_fleet_hook.register_demo1_conversation_mark(ROOT, ok_event, marks_dir=marks, brain_dir=brain),
+                             "already-registered")
+            self.assertEqual(agy_fleet_hook.register_demo1_conversation_mark(
+                ROOT, dict(ok_event, workspacePaths=[str(base)]), marks_dir=marks, brain_dir=brain), "foreign-workspace")
+
+            init_msg = agy_fleet_hook.managed_pre(ROOT, ok_event)["injectSteps"][0]["ephemeralMessage"]
+            self.assertIn("28-unit cap", init_msg)
+            # Without a bound .fleet-progress.json on disk, Ultra all-rounder does NOT prematurely yield at invocation 3
+            self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(ok_event, invocationNum=3)), {})
+            # Post-compaction <CONTEXT_SUMMARY> block >12KB does not trigger false prompt-budget yield spam
+            compacted = ("<CONTEXT_SUMMARY>\nAntigravity Ultra 올라운더\n"
+                         + ("y" * agy_fleet_hook.PROMPT_BUDGET_BYTES) + "\n</CONTEXT_SUMMARY>")
+            self.assertEqual(agy_fleet_hook.managed_pre(
+                ROOT, {"workspacePaths": [str(ROOT)], "conversationId": uid,
+                       "lastUserInput": compacted, "invocationNum": 4}), {})
+            # Forced scopeChanged still yields safely
+            self.assertIn("yield to Codex", agy_fleet_hook.managed_pre(
+                ROOT, dict(ok_event, invocationNum=3, scopeChanged=True))["injectSteps"][0]["ephemeralMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()

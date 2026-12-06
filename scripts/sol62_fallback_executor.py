@@ -191,6 +191,8 @@ def _downstream_counts(dependencies: dict[str, dict[str, str]] | None) -> dict[s
 def _devin_handoff_blocker(job: dict[str, Any], status: dict[str, Any]) -> str | None:
     if job.get("requireNativeDevin") is True:
         return "native_devin_acceptance_required"
+    if "campaign_ownership_conflict" in (job.get("blockerReason"), job.get("reason"), status.get("reason")):
+        return "campaign_ownership_conflict"
     run_id = job.get("run_id") or status.get("run_id")
     review = job.get("nativeRateLimitReview")
     if (run_id and isinstance(review, dict) and review.get("sourceRunId") == run_id
@@ -294,11 +296,7 @@ def classify_fallback_eligibility(
             "reason": "sol_fallback_exited_needs_independent_verify",
         })
 
-    if state in ("DONE", "NEEDS_CONFIRM") and s.get("returned") is True:
-        return _with_diag({"eligible": False, "decision": "AMBIGUOUS_HOLD", "failureClass": "AMBIGUOUS_IN_FLIGHT",
-                           "retryDevin": False, "reason": "review_returned_devin_result_first"})
-
-    if state == "NEEDS_CONFIRM" and reason == "fallback_exited" and fb_prov not in ("", "sol") and pid_alive is not True:
+    if state == "NEEDS_CONFIRM" and reason == "fallback_exited" and fb_prov not in ("", "sol") and pid_alive is not True and s.get("accepted") is not True:
         return _with_diag({
             "eligible": True,
             "decision": "EXECUTE_SOL62_FALLBACK",
@@ -306,6 +304,16 @@ def classify_fallback_eligibility(
             "retryDevin": False,
             "reason": f"non_sol_fallback_exited:{fb_prov}",
         })
+
+    rate_limit_stub = (
+        stage == "ACCESS_HOLD"
+        and bool(_PROVIDER_LIMIT_RE.search(combined))
+        and s.get("accepted") is not True
+        and s.get("nativeStarted") is not True
+    )
+    if state in ("DONE", "NEEDS_CONFIRM") and s.get("returned") is True and not rate_limit_stub:
+        return _with_diag({"eligible": False, "decision": "AMBIGUOUS_HOLD", "failureClass": "AMBIGUOUS_IN_FLIGHT",
+                           "retryDevin": False, "reason": "review_returned_devin_result_first"})
     started = bool(s.get("started") if "started" in s else job.get("started"))
     healthy_running = (
         state == "RUNNING"

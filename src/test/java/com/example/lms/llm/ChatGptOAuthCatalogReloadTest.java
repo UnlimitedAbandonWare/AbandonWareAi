@@ -25,6 +25,21 @@ class ChatGptOAuthCatalogReloadTest {
     Path tempDir;
 
     @Test
+    void refreshUsesOnlyTheCanonicalStoreOfTheConfiguredCheckout() throws IOException {
+        Path checkout = tempDir.toAbsolutePath().normalize();
+        Path harness = checkout.resolve("scripts/chatgpt_oauth_flow.py");
+        Files.createDirectories(harness.getParent());
+        Files.createFile(harness);
+        String catalog = checkout.resolve("catalog.json").toString();
+        Path supportedStore = checkout.resolve(".secrets/chatgpt_oauth_credentials.json");
+        var canonical = new ChatGptOAuthRegistration(true, supportedStore.toString(), catalog, 300, checkout.toString());
+        var custom = new ChatGptOAuthRegistration(true, checkout.resolve("custom.json").toString(), catalog, 300, checkout.toString());
+
+        assertThat(canonical.refreshHarness()).isEqualTo(harness);
+        assertThat(custom.refreshHarness()).isNull();
+    }
+
+    @Test
     void atomicallyReplacedCatalogIsVisibleOnNextResolveInSameJvm() throws Exception {
         Path credentials = tempDir.resolve("credentials.json");
         Path catalog = tempDir.resolve("models.json");

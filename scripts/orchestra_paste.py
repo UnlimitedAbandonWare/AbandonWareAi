@@ -17,7 +17,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from night_learning_recall import recall
-from orchestra_route import decide, next_agent
+from orchestra_route import decide, next_agent, overlap_warnings
 from orchestra_signal import GIT_MEMORY_RESTORE_REQUIRED, git_memory_only, iter_signals, secret_free, validate_signal
 
 SCHEMA = "awx.orchestra-paste.v1"
@@ -147,7 +147,7 @@ def check_current_continuation(root, store, sig):
                 raise ValueError("continuation-child-link-mismatch")
             linked[sid] = child
         elif (child.get("id") != sig["id"] and child.get("continuation") is True
-              and child.get("status") in {"new", "routed", "in-progress"}
+              and child.get("status") in ("new", "routed", "in-progress")
               and all(child.get(k) == sig[k] for k in ("parentId", "fromTask", "from"))):
             if validate_signal(child) or child["id"] != sid or sid in siblings:
                 raise ValueError("continuation-sibling-link-mismatch")
@@ -163,9 +163,48 @@ def check_current_continuation(root, store, sig):
             "taskId": sig["fromTask"], "signalStore": Path(store).as_posix()}
 
 
+def native_work_block(profile):
+    work = {
+        "coordinate": ("의존성을 정리하고 직접 처리할 범위를 먼저 선택합니다. "
+                       "독립 작업은 기존 관리 큐 담당자에게 하나의 계획으로 인계합니다."),
+        "direct": ("공식 세션에서 분석·수정·터미널 검증을 직접 맡습니다. "
+                   "수정 전 대상 파일 해시와 작업 범위 리스를 확인합니다."),
+        "measure": ("같은 입력과 수락 조건으로 읽기 전용 측정을 수행합니다. "
+                    "파일 변경과 작업 위임을 보류합니다."),
+    }
+    return (
+        "\n## Antigravity 실행 요청\n"
+        f"- 역할 `{profile['role']}` / 모드 `{profile['mode']}` / 희망 모델 `{profile['requestedModel']}`\n"
+        f"- {work[profile['role']]}\n"
+        "- 공식 모델 선택기와 현재 계정 가용성을 확인합니다. 모델을 사용할 수 없는 경우 사유를 기록하고 작업 소유권을 확인합니다.\n"
+        "- 범위와 부모 신호를 기존 `orchestra_resume.py freeze` / `check` 절차로 연결합니다. "
+        "로컬 검사와 결정론적 도구는 맡은 세션에서 실행합니다.\n"
+        "- 실제 모델, 플래너·실행자, 실행 영수증 및 미관측 값을 구분해 반환합니다. "
+        "적용 전에는 작성자와 다른 세션이 독립 검증합니다.\n"
+    )
+
+
+def check_native_scope(root, store, sig):
+    from orchestra_resume import safe_file
+
+    for name in sig["files"]:
+        safe_file(Path(root).resolve(), name)
+    if sig["nativeProfile"]["role"] == "direct" and any(
+            row["type"] == "lease-overlap" or row.get("otherStatus") == "in-progress"
+            or (row.get("otherNativeDirect") and row.get("otherStatus") in ("new", "routed"))
+            for row in overlap_warnings(root, store, sig)):
+        raise ValueError("native-continuation-scope-busy")
+
+
 def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None):
     """Render a manual development handoff using an existing Orchestra signal."""
     sender = validate_continuation(agent, sig, parent)
+    if "nativeProfile" in sig:
+        if root is None:
+            raise ValueError("native-continuation-root-required")
+        if not check_current_continuation(root, signal_store, sig)["current"]:
+            raise ValueError("native-continuation-not-current")
+        check_native_scope(root, signal_store, sig)
 
     context = "\n".join(
         f"- {field}: {json.dumps(sig[field], ensure_ascii=False)}"
@@ -177,6 +216,7 @@ def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, 
         "[개발 작업 수동 인계]\n" + signal_block(sig)
         + f"\n## 작업 연결\n- 이전 환경 {sender} / 받을 환경 {agent}\n{context}\n"
         + f"- signalStore: {json.dumps(signal_store, ensure_ascii=False)}\n"
+        + (native_work_block(sig["nativeProfile"]) if "nativeProfile" in sig else "")
         + "\n## 재개 기록\n" + sig["notes"].strip() + "\n"
         + (f"\n## 최근 개발 학습\n- {practice}\n" if practice else "")
         + "\n## 재개 확인\n"
@@ -193,6 +233,8 @@ def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, 
 
 
 def render(agent, sig, decision=None):
+    if "nativeProfile" in sig:
+        raise ValueError("native-profile-requires-manual-continuation")
     head = signal_block(sig)
     notes = (sig.get("notes") or "").strip()
     if "methodPolicy" in sig and agent in ("codex", "devin"):
@@ -327,6 +369,8 @@ def main():
             if args.check_current:
                 validate_continuation(args.agent, sig, parent)
                 current = check_current_continuation(args.root, signal_store, sig)
+                if "nativeProfile" in sig and current["current"]:
+                    check_native_scope(args.root, signal_store, sig)
                 print(json.dumps({"schemaVersion": SCHEMA, **current}, ensure_ascii=False))
                 return 0 if current["current"] else 1
             body = render_continuation(args.agent, sig, parent, signal_store=signal_store, root=args.root)
@@ -366,6 +410,8 @@ def main():
         }
         if args.continuation:
             receipt["signalStore"] = signal_store
+            if "nativeProfile" in sig:
+                receipt.update(nativeProfile=sig["nativeProfile"], observedModel=None)
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError) as exc:

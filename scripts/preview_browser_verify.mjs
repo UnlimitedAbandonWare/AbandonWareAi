@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import {
   ROOT, expectedAssetsFromJar, selectTraceModel, sha256,
 } from './chat_public_browser_verify.mjs';
@@ -61,11 +62,67 @@ async function proveAssets(page, base, jar) {
   return actual;
 }
 
-function parseFinal(text) {
-  const finals = text.replace(/\r\n/g, '\n').split('\n\n').filter(chunk => /^event: ?final$/m.test(chunk));
+export function parseFinal(text) {
+  const frames = text.replace(/\r\n/g, '\n').split('\n\n');
+  const dataOf = frame => frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+  for (const frame of frames.filter(chunk => /^event: ?error$/m.test(chunk))) {
+    const raw = dataOf(frame);
+    let detail = raw;
+    try { detail = JSON.parse(raw)?.data ?? raw; } catch { /* Plain SSE error text. */ }
+    const code = /^chatgpt_oauth_http_(401|403|429)$/.exec(detail);
+    if (code) throw new Error(`PROVIDER_HTTP_${code[1]}`);
+  }
+  const finals = frames.filter(chunk => /^event: ?final$/m.test(chunk));
   requireFact(finals.length === 1, 'FINAL_EVENT_COUNT_INVALID');
-  const data = finals[0].split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
-  return JSON.parse(data);
+  return JSON.parse(dataOf(finals[0]));
+}
+
+function officialGitStatusPage(value) {
+  return typeof value === 'string'
+    && /^https:\/\/(?:www\.)?git-scm\.com\/docs\/git-status(?:\/\d+\.\d+(?:\.\d+)?)?\/?(?:[?#][^\s]*)?$/i.test(value);
+}
+
+function explainsGitStatus(text) {
+  return typeof text === 'string'
+    && /\bgit\s+status\b/i.test(text)
+    && /working[ -]+(?:tree|directory)|worktree|작업\s*(?:트리|디렉터리|공간)/i.test(text)
+    && /\b(?:index|stag(?:e|ed|ing))\b|스테이징|인덱스|스테이지/i.test(text);
+}
+
+function officialCitations(final) {
+  if (typeof final?.data !== 'string' || !Array.isArray(final.evidence)) return [];
+  const prose = final.data.split(/^\s*#{1,6}\s+(?:sources|출처)\s*$/im, 1)[0];
+  return final.evidence.flatMap(item => {
+    const marker = /^(?:\[([A-Z]\d+)\]|([A-Z]\d+))$/i.exec(item?.marker || '');
+    if (!marker || item.kind !== 'WEB' || !officialGitStatusPage(item.source)) return [];
+    const id = (marker[1] || marker[2]).toUpperCase();
+    const citation = new RegExp(`(?<!\\\\)\\[${id}\\](?:\\(([^\\s)]+)\\))?`, 'gi');
+    return Array.from(prose.matchAll(citation), match => match[1]).some(link => !link || link === item.source)
+      ? [{ marker: id, href: new URL(item.source).href }] : [];
+  });
+}
+
+export function verifyOfficialWebAnswer(final, rendered) {
+  return explainsGitStatus(final?.data) && explainsGitStatus(rendered?.text)
+    && Array.isArray(rendered?.citations) && officialCitations(final).some(expected => rendered.citations.some(
+      actual => actual.marker === expected.marker && actual.href === expected.href));
+}
+
+async function renderedOfficialCitations(body, final) {
+  const citations = [];
+  for (const { marker, href } of officialCitations(final)) {
+    const inline = body.locator('a.answer-citation-link:visible').filter({ hasText: `[${marker}]` });
+    const urls = await inline.evaluateAll(nodes => nodes.map(node => node.href));
+    if (urls.includes(href)) { citations.push({ marker, href }); continue; }
+    const chip = body.locator(`.answer-citation[data-marker="[${marker}]"]`);
+    const control = chip.locator('button[popovertarget]:visible').first();
+    if (!await control.isVisible()) continue;
+    await control.click();
+    const original = chip.locator('.citation-popover:popover-open a.source-original:visible').first();
+    if (await original.isVisible() && await original.evaluate(node => node.href) === href) citations.push({ marker, href });
+    await control.press('Escape');
+  }
+  return citations;
 }
 
 async function requireSearchPreference(page, base) {
@@ -119,11 +176,20 @@ async function verifyAnswer(page, base, buildId, output) {
     page.locator('#sendBtn').click(),
   ]);
   progress.stage = 'stream-response';
-  modelPolicy('record', '--agent', 'codex', '--purpose', 'quality', '--model', MODEL,
-    '--run', RUN_ID, '--code', String(response.status()));
-  requireFact(response.ok(), `CHAT_HTTP_${response.status()}`);
-  requireFact(response.headers()['x-awx-preview-build'] === buildId, 'ANSWER_BUILD_MISMATCH');
-  const final = parseFinal(await response.text());
+  let recordedStatus = response.status();
+  let final;
+  try {
+    requireFact(response.ok(), `CHAT_HTTP_${response.status()}`);
+    requireFact(response.headers()['x-awx-preview-build'] === buildId, 'ANSWER_BUILD_MISMATCH');
+    final = parseFinal(await response.text());
+  } catch (error) {
+    const code = /^PROVIDER_HTTP_(401|403|429)$/.exec(error.message);
+    if (code) recordedStatus = Number(code[1]);
+    throw error;
+  } finally {
+    modelPolicy('record', '--agent', 'codex', '--purpose', 'quality', '--model', MODEL,
+      '--run', RUN_ID, '--code', String(recordedStatus));
+  }
   const facts = final.executionTrace?.facts;
   requireFact(['gpt-6.2-sol', MODEL].includes(facts?.observedModel)
     && ['chatgpt-oauth', 'chatgpt_oauth'].includes(facts?.observedProvider), 'ACTUAL_MODEL_MISMATCH');
@@ -141,7 +207,15 @@ async function verifyAnswer(page, base, buildId, output) {
   const answer = page.locator(`.message.assistant[data-answer-trace-turn-id="${final.traceTurnId}"][data-state="ready"]`);
   await answer.waitFor({ state: 'visible' });
   requireFact((await answer.innerText()).trim().length > 0, 'RENDERED_ANSWER_EMPTY');
-  const panel = page.locator('#chatWindow [data-chat-mechanism]:has([data-chat-execution-trace])').last();
+  const body = answer.locator('.chat-answer-body');
+  const bodyText = await body.innerText();
+  const citations = await renderedOfficialCitations(body, final);
+  progress.webProof = { terminalExplains: explainsGitStatus(final.data), renderedExplains: explainsGitStatus(bodyText),
+    officialCitations: officialCitations(final).length, renderedCitations: citations.length };
+  requireFact(verifyOfficialWebAnswer(final, { text: bodyText, citations }), 'OFFICIAL_WEB_ANSWER_UNVERIFIED');
+  trace.officialWebCitation = 'PASS';
+  const panel = answer.locator('xpath=following-sibling::*[not(contains(@class, "awx-trace-slot")) and not(contains(@class, "answer-provenance"))][1]')
+    .filter({ has: page.locator('[data-chat-execution-trace]') });
   const heading = panel.locator(':scope > summary');
   await heading.waitFor({ state: 'visible' });
   if (!await panel.evaluate(node => node.open)) await heading.click();
@@ -192,13 +266,17 @@ async function verify(port, buildId, jar, uiOnly, output) {
   }
 }
 
-const [port, buildId, output, jar, mode] = process.argv.slice(2);
-try {
-  const result = await verify(port, buildId, jar, mode === '--ui-only', output);
-  fs.writeFileSync(output, JSON.stringify(result), { encoding: 'utf-8', flag: 'w' });
-} catch (error) {
-  // Playwright failures can include locators, navigation details and content. Save only an allowlisted code.
-  const reason = /^[A-Z_0-9]{3,80}$/.test(error.message) ? error.message : 'CHROME_VERIFICATION_ERROR';
-  fs.writeFileSync(output, JSON.stringify({ status: 'FAIL', reason, ...progress }), { encoding: 'utf-8', flag: 'w' });
-  process.exitCode = 1;
+async function main() {
+  const [port, buildId, output, jar, mode] = process.argv.slice(2);
+  try {
+    const result = await verify(port, buildId, jar, mode === '--ui-only', output);
+    fs.writeFileSync(output, JSON.stringify(result), { encoding: 'utf-8', flag: 'w' });
+  } catch (error) {
+    // Playwright failures can include locators, navigation details and content. Save only an allowlisted code.
+    const reason = /^[A-Z_0-9]{3,80}$/.test(error.message) ? error.message : 'CHROME_VERIFICATION_ERROR';
+    fs.writeFileSync(output, JSON.stringify({ status: 'FAIL', reason, ...progress }), { encoding: 'utf-8', flag: 'w' });
+    process.exitCode = 1;
+  }
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

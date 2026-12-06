@@ -437,10 +437,19 @@ def route_task(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Conditional multi-agent subagent router")
+    ap.add_argument("--root", default=str(REPO_ROOT))
+    ap.add_argument(
+        "--status",
+        action="store_true",
+        help="Emit provider readiness snapshot (backward-compatible alias for 'health')",
+    )
     sp = ap.add_subparsers(dest="cmd")
 
     hl = sp.add_parser("health")
-    hl.add_argument("--root", default=str(REPO_ROOT))
+    hl.add_argument("--root", dest="sub_root", default=None)
+
+    st = sp.add_parser("status")
+    st.add_argument("--root", dest="sub_root", default=None)
 
     rt = sp.add_parser("route")
     rt.add_argument("--goal", required=True)
@@ -450,15 +459,16 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("--difficulty", default="medium")
     rt.add_argument("--exclude", action="append", default=[])
     rt.add_argument("--devin-saturated", action="store_true")
-    rt.add_argument("--root", default=str(REPO_ROOT))
+    rt.add_argument("--root", dest="sub_root", default=None)
 
     args = ap.parse_args(argv)
-    if args.cmd == "health":
-        snaps = default_health_snapshots(Path(args.root))
+    eff_root = Path(getattr(args, "sub_root", None) or args.root)
+    if args.status or args.cmd in ("health", "status"):
+        snaps = default_health_snapshots(eff_root)
         out = {"ok": True, "providers": {k: v.to_dict() for k, v in snaps.items()}}
     elif args.cmd == "route":
         d_state = {"saturated": True, "occupied": 20, "limit": 20, "reason": "slot_shortage"} if args.devin_saturated else None
-        snaps = default_health_snapshots(Path(args.root), devin_state=d_state)
+        snaps = default_health_snapshots(eff_root, devin_state=d_state)
         spec = SubagentTaskSpec(
             goal=args.goal,
             access=args.access,
@@ -466,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
             task_class=args.task_class,
             difficulty=args.difficulty,
         )
-        out = route_task(spec, snapshots=snaps, root=Path(args.root), exclude_providers=set(args.exclude))
+        out = route_task(spec, snapshots=snaps, root=eff_root, exclude_providers=set(args.exclude))
     else:
         ap.print_help()
         return 2

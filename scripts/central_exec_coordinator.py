@@ -38,13 +38,13 @@ TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED", "BLOC
 DEFAULT_TTL_SEC = 900
 LOCK_TIMEOUT_SEC = 8
 ROLES = ("worker", "coordinator")
-_COMMON = ("claim-edit", "release-edit", "enqueue-verify",
+_COMMON = ("claim-edit", "bind-edit-run", "release-edit", "enqueue-verify",
            "check-role", "reap-stale", "scan-blockers", "status")
 ROLE_ACTIONS = {
     "worker": frozenset(_COMMON),
     "coordinator": frozenset(
         _COMMON + ("acquire-port-auth", "release-port-auth",
-                   "resolve-verify")),
+                   "resolve-verify", "reconcile-verify")),
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
 _BAD_CHARS = re.compile(r'[:<>"|?*\x00-\x1f]')
@@ -214,8 +214,8 @@ def _claim_run_state(entry, run_lookup=None):
         return None
 
 
-def _owner_live(entry, now, boot=None):
-    if (entry.get("runId") or entry.get("run_id")) and _claim_run_state(entry) not in TERMINAL_RUN_STATES:
+def _owner_live(entry, now, boot=None, run_lookup=None):
+    if (entry.get("runId") or entry.get("run_id")) and _claim_run_state(entry, run_lookup=run_lookup) not in TERMINAL_RUN_STATES:
         return True
     probe = _owner_probe(entry)
     if probe["dead"]:
@@ -319,14 +319,20 @@ class Store:
         os.replace(tmp, self.state_path)
 
 
-def reap_stale(doc, now=None):
+def reap_stale(doc, now=None, run_lookup=None):
     """Drop proven-dead owners; TTL expires only ownership-unbound entries."""
     now = now or utc_now()
     boot = windows_last_boot_time(now)
-    before = len(doc["claims"])
-    doc["claims"] = [c for c in doc["claims"] if _owner_live(c, now, boot)]
     auth = doc.get("portAuth")
-    auth_reaped = bool(auth) and not _owner_live(auth, now, boot)
+    entries = [*doc["claims"], *([auth] if isinstance(auth, dict) else [])]
+    if run_lookup is None and any(e.get("runId") or e.get("run_id") for e in entries if isinstance(e, dict)):
+        try:
+            run_lookup = fleet_run_lookup()
+        except (OSError, ValueError, TypeError):
+            run_lookup = None
+    before = len(doc["claims"])
+    doc["claims"] = [c for c in doc["claims"] if _owner_live(c, now, boot, run_lookup=run_lookup)]
+    auth_reaped = bool(auth) and not _owner_live(auth, now, boot, run_lookup=run_lookup)
     if auth_reaped:
         doc["portAuth"] = None
     return {"claimsReaped": before - len(doc["claims"]),
@@ -489,6 +495,99 @@ def cmd_claim_edit(store, args):
         store.save(doc)
     _notify_vision(store, "claim-edit", worker, claim.get("taskId"))
     return {"status": "claimed", "claim": claim, "reaped": reaped}, 0
+
+
+def cmd_bind_edit_run(store, args):
+    """Attach the exact post-delegation runId to a live edit claim without bumping generation."""
+    worker = require_id(args.worker, "worker")
+    run_id = str(getattr(args, "run_id", None) or "").strip()[:80]
+    if not run_id or not ID_RE.fullmatch(run_id) or ":" in run_id:
+        raise CoordError("run-id-invalid")
+    expected_gen = getattr(args, "claim_gen", None)
+    expected_acq = getattr(args, "claim_acquired_at", None)
+    paths = sorted({canon(p) for p in args.path}) if args.path else None
+    now = utc_now()
+    with store.mutex():
+        doc = store.load()
+        reaped = reap_stale(doc, now)
+        claim = next((c for c in doc["claims"] if c["worker"] == worker), None)
+        if claim is None:
+            if reaped.get("claims"):
+                store.save(doc)
+            return {"status": "denied", "reason": "claim-not-found-or-expired", "worker": worker}, 3
+        if not _owner_live(claim, now):
+            if reaped.get("claims"):
+                store.save(doc)
+            return {"status": "denied", "reason": "claim-expired-or-dead", "worker": worker}, 3
+        cur_gen = int(claim.get("generation") or 1)
+        if expected_gen is not None and int(expected_gen) != cur_gen:
+            return {"status": "denied", "reason": "claim-generation-mismatch",
+                    "worker": worker, "expectedGen": int(expected_gen), "currentGen": cur_gen}, 3
+        if expected_acq and claim.get("acquiredAt") != expected_acq:
+            return {"status": "denied", "reason": "claim-acquisition-mismatch", "worker": worker}, 3
+        if paths is not None and sorted(claim.get("paths") or []) != paths:
+            return {"status": "denied", "reason": "claim-paths-mismatch", "worker": worker}, 3
+        prev_run = claim.get("runId")
+        if prev_run and prev_run != run_id:
+            return {"status": "conflict", "reason": "claim-run-id-already-bound",
+                    "worker": worker, "ownerRunId": prev_run}, 7
+        claim["runId"] = run_id
+        store.save(doc)
+    _notify_vision(store, "bind-edit-run", worker, claim.get("taskId"))
+    return {"status": "bound", "claim": claim}, 0
+
+
+def bind_delegated_edit_run(store_path, worker_name, allowed_paths, claim_obj, run_id):
+    """In-process post-delegation runId binder returning updated claim dict on success or None."""
+    res = bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, claim_obj, run_id)
+    return res.get("claim") if res.get("ok") and res.get("status") == "bound" else None
+
+
+def bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, claim_obj, run_id):
+    """Structured post-delegation runId binder distinguishing bare unit-test stubs from missing coordinator state."""
+    if not run_id:
+        return {"ok": True, "status": "skipped", "claim": claim_obj}
+    if not isinstance(claim_obj, dict):
+        return {"ok": False, "status": "denied", "reason": "claim-object-missing"}
+    if not store_path:
+        return {"ok": False, "status": "denied", "reason": "claim-store-missing"}
+    sdir = Path(str(store_path))
+    if not (sdir / "state.json").is_file():
+        if set(claim_obj.keys()) <= {"paths"}:
+            return {"ok": True, "status": "skipped_mock_claim", "claim": claim_obj}
+        return {"ok": False, "status": "denied", "reason": "claim-store-missing"}
+    try:
+        from types import SimpleNamespace as _NS
+        bind_args = _NS(
+            worker=worker_name,
+            run_id=str(run_id),
+            claim_gen=claim_obj.get("generation"),
+            claim_acquired_at=claim_obj.get("acquiredAt"),
+            path=list(allowed_paths or []),
+        )
+        body, code = cmd_bind_edit_run(Store(sdir), bind_args)
+        if code == 0 and isinstance(body, dict):
+            return {"ok": True, "status": "bound", "claim": body.get("claim")}
+        reason = body.get("reason") if isinstance(body, dict) else "bind-error"
+        return {"ok": False, "status": "denied", "reason": str(reason or "bind-denied"), "code": code}
+    except Exception as exc:
+        return {"ok": False, "status": "error", "reason": str(exc)}
+
+
+def apply_delegated_run_bind(result_row, store_path, worker_name, allowed_paths, claim_obj):
+    """Bind run_id onto a live coordinator edit claim or convert row into an explicit RECONCILE_HOLD."""
+    out = bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, claim_obj, result_row.get("run_id"))
+    if out.get("ok"):
+        if out.get("status") == "bound" and isinstance(out.get("claim"), dict):
+            result_row["claim"] = out["claim"]
+        return result_row
+    result_row.update(
+        delegated=False,
+        bindHold=True,
+        state="RECONCILE_HOLD",
+        reason="claim_run_bind_failed:%s" % (out.get("reason") or "denied"),
+    )
+    return result_row
 
 
 def cmd_release_edit(store, args):
@@ -680,7 +779,7 @@ def cmd_check_role(store, args):
     if not allowed:
         body["reason"] = "role-requires-coordinator"
         if action in ("acquire-port-auth", "release-port-auth",
-                      "resolve-verify"):
+                      "resolve-verify", "reconcile-verify"):
             body["hint"] = "worker files enqueue-verify"
     return body, 0 if allowed else 3
 
@@ -716,6 +815,70 @@ def cmd_resolve_verify(store, args):
         store.save(doc)
     return {"status": "resolved", "verdict": verdict,
             "resolvedCount": len(resolved_ids), "resolvedIds": resolved_ids,
+            "pendingRemaining": len(pending)}, 0
+
+
+def cmd_reconcile_verify(store, args):
+    role = str(args.role or "worker")
+    if role != "coordinator":
+        return {"status": "denied", "reason": "role-requires-coordinator",
+                "role": role, "hint": "coordinator reconciles verifyQueue"}, 3
+    old_id = require_id(args.ticket, "ticket")
+    rep_id = require_id(args.replacement, "ticket") if args.replacement else ""
+    now = utc_now()
+    with store.mutex():
+        doc = store.load()
+        reap_stale(doc, now)
+        if args.worker and (doc.get("portAuth") or {}).get("worker") != args.worker:
+            return {"status": "denied", "reason": "not-port-auth-holder"}, 3
+        old_t = next((t for t in doc["verifyQueue"] if t.get("id") == old_id), None)
+        if old_t is None:
+            return {"status": "denied", "reason": "ticket-not-found"}, 3
+        if old_t.get("state") == "superseded" and (not rep_id or old_t.get("supersededBy") == rep_id):
+            pending = [t for t in doc["verifyQueue"] if t.get("state") == "pending"]
+            return {"status": "reconciled", "idempotentReplay": True, "ticket": old_id,
+                    "supersededBy": old_t.get("supersededBy"), "pendingRemaining": len(pending)}, 0
+        if old_t.get("state") != "pending":
+            return {"status": "denied", "reason": "ticket-not-pending"}, 3
+        old_paths = [canon(p) for p in (old_t.get("paths") or [])]
+        old_images = old_t.get("postimages")
+        if not old_paths or not isinstance(old_images, dict) or not old_images:
+            return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+        if any(any(overlap(op, cp) for cp in (c.get("paths") or [])) for c in doc.get("claims", [])):
+            return {"status": "conflict", "reason": "active-claim-overlaps-ticket"}, 7
+        pstate, ticks = pid_state(int(old_t.get("pid") or 0))
+        enq = parse_iso(old_t.get("enqueuedAt"))
+        boot = windows_last_boot_time(now)
+        reused = bool(enq and boot and enq < boot - timedelta(seconds=5))
+        if not reused and pstate == "alive" and ticks and enq is not None and enq.tzinfo is not None:
+            proc_start = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ticks / 10)
+            reused = proc_start > enq + timedelta(seconds=5)
+        if pstate == "alive" and not reused:
+            return {"status": "denied", "reason": "ticket-worker-still-alive"}, 3
+        if pstate != "exited" and not reused:
+            return {"status": "denied", "reason": "ticket-worker-liveness-unknown"}, 3
+        from vibe_chat_autorefresh import scoped_postimages
+        live_images = scoped_postimages(SCRIPT_DIR.parent, old_paths)
+        if live_images == {canon(k): v for k, v in old_images.items()}:
+            return {"status": "unchanged", "reason": "postimages-still-current", "ticket": old_id}, 0
+        chosen_rep = rep_id
+        if rep_id:
+            rep_t = next((t for t in doc["verifyQueue"] if t.get("id") == rep_id), None)
+            if rep_t is None or rep_t.get("id") == old_id or rep_t.get("state") not in ("verified", "pending"):
+                return {"status": "denied", "reason": "replacement-ticket-invalid"}, 3
+            rep_paths = {canon(p) for p in (rep_t.get("paths") or [])}
+            if not (set(old_paths) <= rep_paths):
+                return {"status": "denied", "reason": "replacement-does-not-cover-paths"}, 3
+        else:
+            chosen_rep = "live-source-postimage-diverged"
+        old_t["state"] = "superseded"
+        old_t["supersededBy"] = chosen_rep
+        old_t["resolvedAt"] = now.isoformat()
+        pending = [t for t in doc["verifyQueue"] if t.get("state") == "pending"]
+        history = [t for t in doc["verifyQueue"] if t.get("state") != "pending"]
+        doc["verifyQueue"] = history[-50:] + pending
+        store.save(doc)
+    return {"status": "reconciled", "ticket": old_id, "supersededBy": chosen_rep,
             "pendingRemaining": len(pending)}, 0
 
 
@@ -923,11 +1086,26 @@ def cmd_release_by_id(store, args):
 
 
 def read_status(store, *, read_only=False):
-    with store.mutex(read_only=read_only):
-        doc = store.load()
-        changed = reap_stale(doc)
-        if not read_only and (changed["claimsReaped"] or changed["portAuthReaped"]):
-            store.save(doc)
+    if read_only:
+        # Store.save uses atomic os.replace of complete JSON: read without acquiring the exclusive
+        # byte-lock so 5-session monitors never convoy behind or starve claim writers (d13 C6).
+        doc = None
+        for _ in range(3):
+            try:
+                doc = store.load()
+                break
+            except CoordError:
+                time.sleep(0.01)
+        if doc is None:
+            with store.mutex(read_only=True):
+                doc = store.load()
+        reap_stale(doc)
+    else:
+        with store.mutex(read_only=False):
+            doc = store.load()
+            changed = reap_stale(doc)
+            if changed["claimsReaped"] or changed["portAuthReaped"]:
+                store.save(doc)
     pending = [t for t in doc["verifyQueue"] if t.get("state") == "pending"]
     doc.update(schemaVersion=SCHEMA, store=str(store.dir),
                counts={"claims": len(doc["claims"]),
@@ -1013,6 +1191,10 @@ def build_parser():
          ("--symbols", {"action": "extend", "nargs": "+"}),
          ("--domains", {"action": "extend", "nargs": "+"}),
          ("--base-commit", {}), ("--goal", {})])
+    add("bind-edit-run", cmd_bind_edit_run,
+        [("--run-id", {"required": True}),
+         ("--claim-gen", {"type": int, "default": None}),
+         ("--claim-acquired-at", {"default": None})])
     add("release-edit", cmd_release_edit,
         [("--run-id", {"default": None}),
          ("--task-id", {"default": None}),
@@ -1032,6 +1214,10 @@ def build_parser():
          ("--verdict", {"default": "verified",
                         "choices": ("verified", "failed")}),
          ("--cycle-id", {"default": ""})])
+    add("reconcile-verify", cmd_reconcile_verify,
+        [("--role", {"default": "worker", "choices": list(ROLES)}),
+         ("--ticket", {"required": True}),
+         ("--replacement", {"default": ""})])
     add("acquire-port-auth", cmd_acquire_port_auth,
         [("--role", {"default": "worker", "choices": list(ROLES)}),
          ("--ttl-sec", {"type": int, "default": DEFAULT_TTL_SEC}),

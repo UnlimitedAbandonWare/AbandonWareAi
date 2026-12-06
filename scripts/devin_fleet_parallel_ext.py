@@ -56,6 +56,7 @@ def _claim_row(n, store, ttl_sec, dry_run):
              "reason": "claim_exc:%s" % type(exc).__name__}
     r["claimStatus"] = c.get("status") or "error"
     r["claim"] = c.get("claim")
+    r["store"] = store
     if r["claimStatus"] != "claimed":
         r["reason"] = "claim_%s:%s" % (r["claimStatus"],
                                      c.get("reason") or "")
@@ -90,6 +91,9 @@ def _delegate_row(n, claim, dry_run, force, devin_sub):
              state=res.get("state"), reason=res.get("reason"))
     if isinstance(claim.get("claim"), dict) and claim["claim"].get("generation") is not None:
         r["claimGen"] = claim["claim"].get("generation")
+    if n["access"] == "edit" and not dry_run and r.get("delegated") and r.get("run_id"):
+        from central_exec_coordinator import apply_delegated_run_bind
+        apply_delegated_run_bind(r, claim.get("store"), n["worker"], n["allowed_paths"], r.get("claim"))
     return r
 
 def parallel_delegate(norms, claims=None, dry_run=False, force=False,

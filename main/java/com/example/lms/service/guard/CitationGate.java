@@ -240,4 +240,219 @@ public class CitationGate {
         return value == null ? 0 : value.length();
     }
 
+    private static final Pattern SENTENCE_SPLIT = Pattern.compile("(?<=[.!?。！？])\\s+|\\R+");
+    private static final Pattern INLINE_MARKER = Pattern.compile("\\[(W\\d+|V\\d+|D\\d+)]");
+    private static final Pattern NON_FACTUAL_PROMPT = Pattern.compile(
+            "(?iu)^\\s*(?:계산해|번역해|요약만|인사|안녕|코드\\s*포맷|정렬해|translate\\b|calculate\\b|compute\\s+\\d|hello\\b|hi\\b)");
+    private static final Pattern DISCLOSURE_LINE = Pattern.compile(
+            "(?iu)(?:※|\\b참고:|\\b주의:|상충|미확인|제한적으로\\s*안내|불확실)");
+    private static final Pattern CLAIM_TOKEN = Pattern.compile("[\\p{L}\\p{N}]{2,}");
+
+    /**
+     * ALCE-aligned qualitative citation assessment (claim-level recall, citation-level precision,
+     * host independence, authority ratio, and non-applicable / empty-answer separation).
+     */
+    public record QualitativeAssessment(
+            boolean citationApplicable,
+            String status,
+            int totalSentences,
+            int factualClaimSentences,
+            int citedClaimSentences,
+            int supportedClaimSentences,
+            int totalCitationMarkers,
+            int supportedCitationMarkers,
+            int distinctCitedSources,
+            int distinctHostCount,
+            int trustedCitedSources,
+            int contradictionDisclosedCount,
+            double citationRecall,
+            double citationPrecision,
+            double sourceIndependence,
+            double authorityRatio) {
+    }
+
+    public record CitedPassageInfo(String marker, String url, String excerpt, double authorityScore) {
+    }
+
+    public static boolean isCitationApplicableQuestion(String question, boolean externalEvidenceExpected) {
+        if (!externalEvidenceExpected) {
+            return false;
+        }
+        if (question == null || question.isBlank()) {
+            return false;
+        }
+        return !NON_FACTUAL_PROMPT.matcher(question).find();
+    }
+
+    public QualitativeAssessment evaluateQualitative(
+            String question,
+            String answer,
+            boolean externalEvidenceExpected,
+            java.util.Map<String, CitedPassageInfo> passageByMarker) {
+        boolean applicable = isCitationApplicableQuestion(question, externalEvidenceExpected);
+        if (!applicable) {
+            var res = new QualitativeAssessment(
+                    false, "NOT_APPLICABLE", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0.0d, 0.0d, 0.0d, 0.0d);
+            recordQualitativeTrace(res);
+            return res;
+        }
+        if (answer == null || answer.isBlank()) {
+            var res = new QualitativeAssessment(
+                    true, "EMPTY_OR_UNGROUNDED", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0.0d, 0.0d, 0.0d, 0.0d);
+            recordQualitativeTrace(res);
+            return res;
+        }
+
+        java.util.Map<String, CitedPassageInfo> safeMap = passageByMarker == null
+                ? java.util.Map.of()
+                : passageByMarker;
+        String[] rawSentences = SENTENCE_SPLIT.split(answer.strip());
+        int totalSentences = 0;
+        int factualClaims = 0;
+        int citedClaims = 0;
+        int supportedClaims = 0;
+        int totalMarkers = 0;
+        int supportedMarkers = 0;
+        int disclosureLines = 0;
+        java.util.Set<String> distinctLocators = new java.util.LinkedHashSet<>();
+        java.util.Set<String> distinctHosts = new java.util.LinkedHashSet<>();
+        java.util.Set<String> trustedLocators = new java.util.LinkedHashSet<>();
+
+        for (String raw : rawSentences) {
+            if (raw == null) continue;
+            String s = raw.strip();
+            if (s.isEmpty() || s.startsWith("### ") || s.startsWith("---")) continue;
+            if (s.startsWith("- [W") || s.startsWith("- [V") || s.startsWith("- [D")) continue;
+            totalSentences++;
+            if (DISCLOSURE_LINE.matcher(s).find()) {
+                disclosureLines++;
+                continue;
+            }
+            String claimBody = INLINE_MARKER.matcher(s).replaceAll(" ")
+                    .replaceAll("\\(https?://[^)\\s]+\\)", " ")
+                    .strip();
+            if (claimBody.length() < 4) continue;
+            factualClaims++;
+
+            java.util.List<String> sentenceMarkers = new java.util.ArrayList<>();
+            var m = INLINE_MARKER.matcher(s);
+            while (m.find()) {
+                sentenceMarkers.add(m.group(1));
+            }
+            if (sentenceMarkers.isEmpty()) {
+                continue;
+            }
+            citedClaims++;
+            boolean anySupportsClaim = false;
+            for (String marker : sentenceMarkers) {
+                totalMarkers++;
+                CitedPassageInfo info = safeMap.get(marker);
+                if (info == null) continue;
+                String loc = info.url() != null && !info.url().isBlank() ? info.url().strip() : marker;
+                distinctLocators.add(loc);
+                String host = extractHost(info.url());
+                if (!host.isEmpty()) distinctHosts.add(host);
+                if (info.authorityScore() >= 0.70d) {
+                    trustedLocators.add(loc);
+                }
+                if (passageSupportsSentence(claimBody, info.excerpt())) {
+                    supportedMarkers++;
+                    anySupportsClaim = true;
+                }
+            }
+            if (anySupportsClaim) {
+                supportedClaims++;
+            }
+        }
+
+        if (factualClaims == 0) {
+            var res = new QualitativeAssessment(
+                    true, "EMPTY_OR_UNGROUNDED", totalSentences, 0, 0, 0, totalMarkers, supportedMarkers,
+                    distinctLocators.size(), distinctHosts.size(), trustedLocators.size(), disclosureLines,
+                    0.0d, 0.0d, 0.0d, 0.0d);
+            recordQualitativeTrace(res);
+            return res;
+        }
+
+        double recall = (double) supportedClaims / factualClaims;
+        double precision = totalMarkers == 0 ? 0.0d : (double) supportedMarkers / totalMarkers;
+        int distinctCount = distinctLocators.size();
+        double independence = distinctCount == 0
+                ? 0.0d
+                : (distinctCount == 1
+                        ? 0.5d
+                        : Math.min(1.0d, (double) Math.max(1, distinctHosts.size()) / distinctCount));
+        double authorityRatio = distinctCount == 0 ? 0.0d : (double) trustedLocators.size() / distinctCount;
+        String status;
+        if (supportedClaims == 0) {
+            status = "EMPTY_OR_UNGROUNDED";
+        } else if (precision < 0.5d) {
+            status = "LOW_PRECISION";
+        } else if (recall < 1.0d) {
+            status = "PARTIAL_SUPPORT";
+        } else {
+            status = "SUPPORTED";
+        }
+        var res = new QualitativeAssessment(
+                true, status, totalSentences, factualClaims, citedClaims, supportedClaims,
+                totalMarkers, supportedMarkers, distinctCount, distinctHosts.size(),
+                trustedLocators.size(), disclosureLines, recall, precision, independence, authorityRatio);
+        recordQualitativeTrace(res);
+        return res;
+    }
+
+    private static final java.util.regex.Pattern NUMERIC_TOKEN = java.util.regex.Pattern.compile("\\d+(?:\\.\\d+)?");
+
+    private static boolean passageSupportsSentence(String claimSentence, String excerpt) {
+        if (claimSentence == null || excerpt == null || excerpt.isBlank()) {
+            return false;
+        }
+        String normClaim = claimSentence.toLowerCase(java.util.Locale.ROOT);
+        String normExcerpt = excerpt.toLowerCase(java.util.Locale.ROOT);
+        var numMatcher = NUMERIC_TOKEN.matcher(normClaim);
+        while (numMatcher.find()) {
+            String num = numMatcher.group();
+            if (!normExcerpt.contains(num)) {
+                return false;
+            }
+        }
+        var matcher = CLAIM_TOKEN.matcher(normClaim);
+        int tokens = 0;
+        int matched = 0;
+        while (matcher.find()) {
+            String tok = matcher.group();
+            if (tok.length() < 2) continue;
+            tokens++;
+            if (normExcerpt.contains(tok)) {
+                matched++;
+            }
+        }
+        return tokens > 0 && (matched >= 2 || (tokens == 1 && matched == 1));
+    }
+
+    private static String extractHost(String url) {
+        if (url == null || url.isBlank()) return "";
+        try {
+            java.net.URI uri = java.net.URI.create(url.strip());
+            return uri.getHost() == null ? "" : uri.getHost().toLowerCase(java.util.Locale.ROOT);
+        } catch (IllegalArgumentException ignore) {
+            return "";
+        }
+    }
+
+    private static void recordQualitativeTrace(QualitativeAssessment a) {
+        try {
+            TraceStore.put("guard.citation.qualitative.status", a.status());
+            TraceStore.put("guard.citation.qualitative.factualClaims", (long) a.factualClaimSentences());
+            TraceStore.put("guard.citation.qualitative.supportedClaims", (long) a.supportedClaimSentences());
+            TraceStore.put("guard.citation.qualitative.totalMarkers", (long) a.totalCitationMarkers());
+            TraceStore.put("guard.citation.qualitative.supportedMarkers", (long) a.supportedCitationMarkers());
+            TraceStore.put("guard.citation.qualitative.distinctHosts", (long) a.distinctHostCount());
+        } catch (Throwable ignore) {
+            log.debug("[CitationGate] fail-soft stage={}", "qualitative.trace");
+        }
+    }
+
 }

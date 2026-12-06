@@ -1447,6 +1447,74 @@ class FinalVerifierRuntimeContractTest {
     }
 
     @Test
+    void verifierPromptDoesNotReplaceTheAnswerPromptEvidenceReceipt() {
+        var service = verifier(mock(ChatModel.class), mock(FactStatusClassifier.class), mock(ClaimVerifierService.class));
+        var builder = new com.example.lms.prompt.StandardPromptBuilder();
+        ReflectionTestUtils.setField(service, "promptBuilder", builder);
+        var web = Content.from(TextSegment.from("The records assign identifier TEST-17."));
+        builder.build(PromptContext.builder().userQuery("What is the identifier?").ragEnabled(true)
+                .web(List.of(web)).build());
+        assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+
+        String prompt = ReflectionTestUtils.invokeMethod(service, "buildVerifierPrompt", "FACT_CORRECTION",
+                "Check the identifier.", new Object[0]);
+
+        assertTrue(prompt.contains("Check the identifier."));
+        assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"supported", "rejected", "rewritten", "unavailable"})
+    void genericTwoSourcePassChecksUnchangedDraftOnce(String verdict) {
+        String question = "What do both records say about the identifier and color?";
+        String firstUrl = "https://example.org/release";
+        String secondUrl = "https://example.org/notes";
+        String first = FIRST + " [W1](" + firstUrl + ")";
+        String draft = first + "\n\n" + SECOND + " [W2](" + secondUrl + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(firstUrl, FIRST),
+                "W2", new ClaimVerifierService.WebPassage(secondUrl, SECOND));
+        assertTrue(ClaimVerifierService.canVerifyAttributedSubset(draft));
+
+        AtomicInteger correctionCalls = new AtomicInteger();
+        ChatModel meta = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("CONSISTENT, MISMATCH, or INSUFFICIENT")) {
+                    return reply("{\"verdict\":\"CONSISTENT\"}");
+                }
+                correctionCalls.incrementAndGet();
+                return reply("invalid");
+            }
+        };
+        var classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(question, CONTEXT, draft, "answer-model")).thenReturn(FactVerificationStatus.PASS);
+        var claims = mock(ClaimVerifierService.class);
+        var judgment = switch (verdict) {
+            case "supported" -> new ClaimVerifierService.VerificationResult(draft, List.of(), true, true);
+            case "rejected" -> new ClaimVerifierService.VerificationResult(first, List.of(SECOND), true, false);
+            case "rewritten" -> new ClaimVerifierService.VerificationResult(first, List.of(), true, true);
+            default -> new ClaimVerifierService.VerificationResult(draft, List.of(), false, false);
+        };
+        when(claims.verifyCompleteDraft(question, draft, "answer-model", passages)).thenReturn(judgment);
+
+        var result = verifier(meta, classifier, claims).verifyDetailed(question, CONTEXT, "",
+                draft, "answer-model", false, passages, false, false);
+
+        verify(claims).verifyCompleteDraft(question, draft, "answer-model", passages);
+        verifyNoMoreInteractions(claims);
+        assertEquals(0, correctionCalls.get());
+        boolean supported = "supported".equals(verdict);
+        boolean unknown = "unavailable".equals(verdict);
+        assertEquals(supported ? "pass" : unknown ? "unknown" : "rejected", result.status());
+        assertEquals(!unknown, result.outcomeKnown());
+        assertEquals(supported, result.acceptedForMemory());
+        assertEquals(draft, result.answer());
+        assertEquals(supported, ChatWorkflow.applyFinalVerificationReleaseGate(result.answer(), true,
+                result.status(), result.outcomeKnown(), result.acceptedForMemory(), false,
+                result.releaseBlocked(), false).releaseAllowed());
+    }
+
+    @Test
     void failedCorrectionUsesOnlyIndependentlyCheckedWebClaims() {
         String firstUrl = "https://example.org/release";
         String secondUrl = "https://example.org/notes";

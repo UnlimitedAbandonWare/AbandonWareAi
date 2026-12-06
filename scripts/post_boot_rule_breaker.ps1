@@ -15,6 +15,42 @@ $rbRecoveryDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'var\post-boot-rec
 $rbHealthUrl = 'http://127.0.0.1:18290/health'
 $rbLogId = '{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfff'), $PID
 
+function Get-RbRouteProbeSpecs {
+    return @(
+        [pscustomobject]@{ path = '/runs/local-analysis'; method = 'POST'; headers = @{} },
+        [pscustomobject]@{
+            path = '/runs/telegram-chat'
+            method = 'POST'
+            headers = @{ 'x-rb-cancel-capability' = ('0' * 64) }
+        }
+    )
+}
+
+function New-RbRouteState([string]$Path, [string]$Method) {
+    [pscustomobject]@{
+        path = $Path
+        method = $Method
+        httpStatus = $null
+        routePresent = $false
+        readiness = 'unchecked'
+        probe = 'invalid-body-validation-no-submit'
+        detail = 'not_probed'
+    }
+}
+
+function New-RbRouteReadiness {
+    $routes = [pscustomobject]@{}
+    foreach ($spec in Get-RbRouteProbeSpecs) {
+        $routes | Add-Member -NotePropertyName $spec.path -NotePropertyValue (New-RbRouteState $spec.path $spec.method)
+    }
+    [pscustomobject]@{
+        ready = $false
+        ownerStable = $false
+        baseUrl = ($rbHealthUrl -replace '/health$', '')
+        routes = $routes
+    }
+}
+
 function New-RbReceipt {
     [pscustomobject]@{
         schema = 'awx.rule-breaker-post-boot/v1'
@@ -30,6 +66,7 @@ function New-RbReceipt {
         actions = @()
         server = [pscustomobject]@{ port = 18290; pid = $null; owner = 'unchecked' }
         health = [pscustomobject]@{ url = $rbHealthUrl; httpStatus = $null; ready = $false }
+        routeReadiness = New-RbRouteReadiness
         ollama = [pscustomobject]@{
             positive = [pscustomobject]@{ port = 11437; context = 16384; pid = $null; state = 'unchecked' }
             neutral = [pscustomobject]@{ port = 11438; context = 8192; pid = $null; state = 'unchecked' }
@@ -153,8 +190,25 @@ function Get-RbPortOwner([int]$Port, [string]$Kind) {
     return $result
 }
 
-function Get-RbHttp([string]$Url) {
-    $result = [pscustomobject]@{ statusCode = 0; body = $null }
+function Read-RbJsonBody($Response) {
+    $result = [pscustomobject]@{ body = $null; invalidJson = $false }
+    if ($null -eq $Response) { return $result }
+    $stream = $Response.GetResponseStream()
+    if ($null -eq $stream) { return $result }
+    $reader = [IO.StreamReader]::new($stream)
+    try {
+        $text = $reader.ReadToEnd()
+        if ($text.Length -gt 4096) { $result.invalidJson = $true; return $result }
+        try { $result.body = $text | ConvertFrom-Json -ErrorAction Stop }
+        catch { $result.invalidJson = $true }
+    } finally {
+        $reader.Dispose()
+    }
+    return $result
+}
+
+function Get-RbHttp([string]$Url, [string]$Method = 'GET', [hashtable]$Headers = $null, [string]$Payload = $null) {
+    $result = [pscustomobject]@{ statusCode = 0; body = $null; invalidJson = $false; transportError = $null }
     $response = $null
     try {
         $request = [Net.HttpWebRequest]::Create($Url)
@@ -162,18 +216,35 @@ function Get-RbHttp([string]$Url) {
         $request.AllowAutoRedirect = $false
         $request.Timeout = 2500
         $request.ReadWriteTimeout = 2500
+        $request.Method = $Method
+        if ($null -ne $Headers) {
+            foreach ($name in $Headers.Keys) { $request.Headers[$name] = [string]$Headers[$name] }
+        }
+        if (-not [string]::IsNullOrEmpty($Payload)) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($Payload)
+            $request.ContentType = 'application/json'
+            $request.ContentLength = $bytes.Length
+            $requestStream = $request.GetRequestStream()
+            try { $requestStream.Write($bytes, 0, $bytes.Length) }
+            finally { $requestStream.Dispose() }
+        }
         $response = $request.GetResponse()
         $result.statusCode = [int]$response.StatusCode
         if ($result.statusCode -eq 200) {
-            $reader = [IO.StreamReader]::new($response.GetResponseStream())
-            try { $result.body = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
-            finally { $reader.Dispose() }
+            $parsed = Read-RbJsonBody $response
+            $result.body = $parsed.body
+            $result.invalidJson = $parsed.invalidJson
         }
     } catch [Net.WebException] {
         if ($null -eq $response) { $response = $_.Exception.Response }
-        if ($null -ne $response) { $result.statusCode = [int]$response.StatusCode }
+        if ($null -ne $response) {
+            $result.statusCode = [int]$response.StatusCode
+        } else {
+            $result.transportError = if ($_.Exception.Status -eq [Net.WebExceptionStatus]::Timeout) { 'timeout' } else { 'network_error' }
+        }
     } catch {
         $result.body = $null
+        $result.transportError = 'network_error'
     } finally {
         if ($null -ne $response) { $response.Dispose() }
     }
@@ -201,6 +272,76 @@ function Test-RbHealth($Probe) {
         }
     }
     return $true
+}
+
+function Get-RbRouteProbeEntry($Spec, $Probe) {
+    $statusCode = [int]$Probe.statusCode
+    $entry = New-RbRouteState $Spec.path $Spec.method
+    $entry.httpStatus = $statusCode
+    $entry.routePresent = ($statusCode -ne 404 -and $statusCode -ne 0)
+    $transportError = Get-RbProperty $Probe 'transportError'
+    if ($transportError) {
+        $entry.detail = [string]$transportError
+        return $entry
+    }
+    if ($statusCode -in @(401, 403, 429)) {
+        $entry.routePresent = $true
+        $entry.readiness = 'auth_or_rate_limited'
+        $entry.detail = 'no_retry_required'
+        return $entry
+    }
+    if ($statusCode -eq 404) {
+        $entry.readiness = 'not_found'
+        $entry.detail = 'route_missing_or_hidden'
+        return $entry
+    }
+    if ($statusCode -eq 0) {
+        $entry.detail = 'network_error'
+        return $entry
+    }
+    if ($statusCode -eq 400) {
+        $entry.readiness = 'ready'
+        $entry.detail = 'input_validation_reached_without_run'
+    } elseif ($statusCode -in @(200, 201, 202)) {
+        $entry.readiness = 'unexpected_status'
+        $entry.detail = 'validation_probe_unexpectedly_accepted'
+    } elseif ($statusCode -in @(409, 503)) {
+        $entry.readiness = 'degraded'
+        $entry.detail = 'route_reached_but_busy'
+    } elseif ((Get-RbProperty $Probe 'invalidJson') -eq $true) {
+        $entry.readiness = 'invalid_response'
+        $entry.detail = 'non_json_or_oversized_response'
+    } else {
+        $entry.readiness = 'unexpected_status'
+        $entry.detail = 'unexpected_validation_status'
+    }
+    return $entry
+}
+
+function Update-RbRouteReadiness($Receipt) {
+    $state = New-RbRouteReadiness
+    $owner = Get-RbPortOwner $Receipt.server.port 'node'
+    $allReady = $true
+    foreach ($spec in Get-RbRouteProbeSpecs) {
+        if ($owner.state -ne 'owned') {
+            $entry = Get-RbProperty $state.routes $spec.path
+            if ($owner.state -eq 'vacant') { $entry.readiness = 'unreachable' } else { $entry.readiness = 'not_probed' }
+            $entry.detail = 'server_owner_' + $owner.state
+        } else {
+            $probe = Get-RbHttp ($state.baseUrl + $spec.path) $spec.method $spec.headers '{}'
+            $entry = Get-RbRouteProbeEntry $spec $probe
+            Set-RbProperty $state.routes $spec.path $entry
+        }
+        if ($entry.readiness -ne 'ready') { $allReady = $false }
+    }
+    $stable = $false
+    if ($owner.state -eq 'owned') {
+        $current = Get-RbPortOwner $Receipt.server.port 'node'
+        $stable = ($current.state -eq 'owned' -and $current.pid -eq $owner.pid)
+    }
+    Set-RbProperty $state 'ownerStable' $stable
+    $state.ready = ($allReady -and $stable)
+    Set-RbProperty $Receipt 'routeReadiness' $state
 }
 
 function Get-RbProperty($Target, [string]$Name) {
@@ -244,13 +385,34 @@ function Update-RbServer($Receipt) {
     $Receipt.server.pid = $owner.pid
     $Receipt.health.ready = $false
     $Receipt.health.httpStatus = $null
-    if ($owner.state -ne 'owned') { return }
+    if ($owner.state -ne 'owned') {
+        Update-RbRouteReadiness $Receipt
+        return
+    }
     $probe = Get-RbHttp $rbHealthUrl
     $Receipt.health.httpStatus = $probe.statusCode
+    Update-RbRouteReadiness $Receipt
     if (Test-RbHealth $probe) {
         $current = Get-RbPortOwner $Receipt.server.port 'node'
         $Receipt.health.ready = $current.state -eq 'owned' -and $current.pid -eq $owner.pid
     }
+}
+
+function Test-RbServerReady($Receipt) {
+    $routeReadiness = Get-RbProperty $Receipt 'routeReadiness'
+    return ($Receipt.health.ready -and $null -ne $routeReadiness -and [bool](Get-RbProperty $routeReadiness 'ready'))
+}
+
+function Get-RbRouteBlockedHttpStatus($Receipt) {
+    $routeReadiness = Get-RbProperty $Receipt 'routeReadiness'
+    if ($null -eq $routeReadiness) { return $null }
+    $routes = Get-RbProperty $routeReadiness 'routes'
+    foreach ($spec in Get-RbRouteProbeSpecs) {
+        $entry = Get-RbProperty $routes $spec.path
+        $code = Get-RbProperty $entry 'httpStatus'
+        if ($code -in @(401, 403, 429)) { return $code }
+    }
+    return $null
 }
 
 function Start-RbChild([string]$Label, [string]$Executable, [string]$Arguments, [IO.FileStream]$Lock) {
@@ -346,13 +508,19 @@ function Wait-RbServer($Receipt, $Child, [DateTime]$Deadline) {
             $Receipt.status = if ($Receipt.server.owner -eq 'foreign') { 'FOREIGN_LISTENER' } else { 'LISTENER_UNVERIFIED' }
             return
         }
-        if ($Receipt.health.ready) {
+        if (Test-RbServerReady $Receipt) {
             $Receipt.status = if ($null -eq $Child -or $Child.Id -ne $Receipt.server.pid) { 'ALREADY_RUNNING' } else { 'STARTED' }
             return
         }
         if ($Receipt.health.httpStatus -in @(401, 403, 429)) {
             Set-RbProperty $Receipt 'httpStatus' $Receipt.health.httpStatus
             $Receipt.status = 'HEALTH_HTTP_BLOCKED'
+            return
+        }
+        $routeBlocked = Get-RbRouteBlockedHttpStatus $Receipt
+        if ($null -ne $routeBlocked) {
+            Set-RbProperty $Receipt 'httpStatus' $routeBlocked
+            $Receipt.status = 'ROUTE_HTTP_BLOCKED'
             return
         }
         if ($null -ne $Child -and $Child.HasExited) { $Receipt.status = 'SERVER_EXITED'; return }
@@ -365,7 +533,8 @@ function Sync-RbBlockedHttpStatus($Receipt) {
     $candidates = @(
         (Get-RbProperty $Receipt.health 'httpStatus'),
         (Get-RbProperty $Receipt.ollama.positive 'httpStatus'),
-        (Get-RbProperty $Receipt.ollama.neutral 'httpStatus')
+        (Get-RbProperty $Receipt.ollama.neutral 'httpStatus'),
+        (Get-RbRouteBlockedHttpStatus $Receipt)
     )
     foreach ($code in $candidates) {
         if ($code -in @(401, 403, 429)) {
@@ -394,7 +563,7 @@ function Invoke-RbRecovery($Receipt, [switch]$Observe, [IO.FileStream]$Lock) {
             return
         }
     }
-    if ($Receipt.health.ready -and $Receipt.ollama.positive.state -eq 'ready' -and
+    if ((Test-RbServerReady $Receipt) -and $Receipt.ollama.positive.state -eq 'ready' -and
         $Receipt.ollama.neutral.state -eq 'ready') {
         $Receipt.status = 'ALREADY_RUNNING'
         return
@@ -402,6 +571,12 @@ function Invoke-RbRecovery($Receipt, [switch]$Observe, [IO.FileStream]$Lock) {
     if ($Receipt.health.httpStatus -in @(401, 403, 429)) {
         Set-RbProperty $Receipt 'httpStatus' $Receipt.health.httpStatus
         $Receipt.status = 'HEALTH_HTTP_BLOCKED'
+        return
+    }
+    $routeBlocked = Get-RbRouteBlockedHttpStatus $Receipt
+    if ($null -ne $routeBlocked) {
+        Set-RbProperty $Receipt 'httpStatus' $routeBlocked
+        $Receipt.status = 'ROUTE_HTTP_BLOCKED'
         return
     }
     if ($Observe) {
@@ -485,6 +660,8 @@ $ErrorActionPreference = 'Stop'
 $receipt = New-RbReceipt
 if ($DryRun) {
     $receipt.stage = 'plan'
+    try { Update-RbServer $receipt }
+    catch { Set-RbProperty $receipt 'inspectionError' $_.Exception.Message }
     $receipt.status = 'DRY_RUN'
 } elseif ($StatusOnly) {
     try { Invoke-RbRecovery $receipt -Observe }

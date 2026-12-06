@@ -5,17 +5,17 @@ description: 'SSOT symmetric visibility, 80-candidate global admission control, 
 
 # Symmetric Multi-Commander Orchestration & Routing (`demo-1`)
 
-Unifies multi-commander situational awareness across **Codex Desktop (`codex-01`, `codex-02`, `codex-03`)** and **Antigravity Desktop (`agy-01`)** without creating competing admission authorities or propagating polluted context.
+Unifies multi-commander situational awareness across **Codex Desktop (`codex-01`, `codex-02`, `codex-03`)** and **Antigravity Desktop (`agy-01` Infra/Env, `agy-02` Source/Command, `agy-03` Verify/Harmony; expandable to `agy-04` Trace/Knowledge, `agy-05` Runtime/Canary under 5-session operation)** without creating competing admission authorities, double-counting parent/subagent units, or propagating polluted context.
 
 ## 1. Consolidated Scope & External Skill Mapping
 
 - **External skill disposition**: `route-coding-agents` and `adapt-web-prompt-effort` do not exist in the local workspace or installed plugin catalog; their routing and effort-scaling rules are consolidated directly into this skill (`demo1-symmetric-vision`), `scripts/subagent_router.py`, and `scripts/demo1_vibe_skill_router.py`.
 - **Superseded overlapping local guidance**: Personal skills `continuous-devin-supervision`, `codex-local-session-ops`, `devin-research-delegation`, `status-refresh` (Codex) and `agy-auto-devin`, `agy-devin-runner`, `demo1-session-patrol`, `demo1-devin-dispatch-executor`, `demo1-memhub-ram-channel` (Antigravity) MUST read state and enforce admission through this single protocol rather than maintaining local caps or ad-hoc statuses.
 
-## 2. Candidate Pool (4 × 20 = 80) vs. Live Execution Cap
+## 2. Candidate Pool (6 × 20 = 120) vs. Live Execution Caps (Devin 20 · SOL 5 · Ultra 28)
 
-- Each commander owns up to **20 open Devin assignment candidates** (`80` total global pool across `codex-01..03` and `agy-01`).
-- **Strictly decoupled from live execution**: `80` candidates are queued assignments, NEVER concurrent spawns. Actual execution follows verified provider headroom from `scripts/orch/passive_capacity.py::read_unified_devin_capacity()`, `devin_dispatch.ps1`, and `scripts/orch/eye/snapshot_bus.py` (`agent_obs_cli.py summary --cap-bytes 1360`).
+- Each commander (`agy-01..03`, `codex-01..03`) owns up to **20 open Devin assignment candidates** (`120` total global candidate pool across all 6 commanders).
+- **Strictly decoupled from live execution**: `120` candidates are queued assignments, NEVER concurrent spawns. Global live Devin execution is capped at **20** (`passive_capacity.py::read_unified_devin_capacity()`, `devin_dispatch.ps1`), SOL 6.2 target is **5** sessions (`#1..#5`), and Antigravity Ultra enforces a **28-unit non-double-counted pool** (`ultraPool` in `commander_state.py`: `3` active `agy-*` commanders + `5` SOL + `20` Devin = `28`, never double-charging parent + child subagent, and blocking cross-commander duplicate `taskKey` dispatch).
 - **Recursive subagent fence**: Child subagents spawned inside a task (`devin_sub.py` `DEVIN_SUB_DEPTH <= 2` when explicitly permitted) charge the **same `rootCommander`** candidate slot and obey the same global admission cap.
 
 ## 3. Symmetric 11-Field Fact Contract & Anti-Pollution

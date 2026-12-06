@@ -327,7 +327,7 @@ public class DynamicContextCompressor {
             List<ScoredContent> baselineSelected = selectBalanced(scored, keepN, inputWebCount > 0, inputRagCount > 0);
             AnchorProbeHandler.Selection anchorProbe = anchorProbeHandler.select(scored, baselineSelected, cfg,
                     inputWebCount > 0, inputRagCount > 0);
-            List<ScoredContent> selected = anchorProbe.selected();
+            List<ScoredContent> selected = ensureRefuteCandidateSurvived(scored, anchorProbe.selected());
             boolean anchorProbeApplied = anchorProbe.applied() && !anchorProbe.failSoft();
             List<Content> outWeb = new ArrayList<>();
             List<Content> outRag = new ArrayList<>();
@@ -551,7 +551,8 @@ public class DynamicContextCompressor {
                     continue;
                 }
 
-                out.add(isAlreadyCompressed(c) ? c : rebuild(c, trimText(text, a, perDocChars, windowChars), text, a));
+                out.add(isAlreadyCompressed(c) ? c : rebuild(c, trimEvidence(c, text, a, perDocChars, windowChars),
+                        text, a));
                 if (!host.isBlank()) {
                     perHostCount.put(host, perHostCount.getOrDefault(host, 0) + 1);
                 }
@@ -791,6 +792,9 @@ public class DynamicContextCompressor {
             addBestBucket(scored, "web", selected, seen);
             addBestBucket(scored, "rag", selected, seen);
         }
+        if (keepN >= 2 && selected.size() < keepN) {
+            addBestRefuteCandidate(scored, selected, seen);
+        }
         for (ScoredContent candidate : scored) {
             if (selected.size() >= keepN) {
                 break;
@@ -804,6 +808,47 @@ public class DynamicContextCompressor {
                 .thenComparing(ScoredContent::bucket)
                 .thenComparingInt(ScoredContent::bucketIndex));
         return selected;
+    }
+
+    private static void addBestRefuteCandidate(
+            List<ScoredContent> scored,
+            List<ScoredContent> selected,
+            Set<ScoredContent> seen) {
+        for (ScoredContent candidate : scored) {
+            if (isRefuteScoredCandidate(candidate) && seen.add(candidate)) {
+                selected.add(candidate);
+                return;
+            }
+        }
+    }
+
+    private static List<ScoredContent> ensureRefuteCandidateSurvived(
+            List<ScoredContent> scored,
+            List<ScoredContent> selected) {
+        if (selected == null || selected.size() < 2 || scored == null || scored.isEmpty()) {
+            return selected;
+        }
+        if (selected.stream().anyMatch(DynamicContextCompressor::isRefuteScoredCandidate)) {
+            return selected;
+        }
+        ScoredContent bestRefute = scored.stream()
+                .filter(DynamicContextCompressor::isRefuteScoredCandidate)
+                .findFirst()
+                .orElse(null);
+        if (bestRefute == null) {
+            return selected;
+        }
+        List<ScoredContent> patched = new ArrayList<>(selected);
+        patched.set(patched.size() - 1, bestRefute);
+        return patched;
+    }
+
+    private static boolean isRefuteScoredCandidate(ScoredContent candidate) {
+        if (candidate == null || candidate.content() == null) {
+            return false;
+        }
+        String direction = value(metadataOf(candidate.content()), "relation_direction");
+        return "REFUTE".equalsIgnoreCase(direction);
     }
 
     private static void addBestBucket(
@@ -875,7 +920,7 @@ public class DynamicContextCompressor {
         if (!isAlreadyCompressed(original)) {
             int perDocChars = Math.max(80, cfg != null ? cfg.getMaxCharsPerContent() : 800);
             int windowChars = Math.max(0, cfg != null ? cfg.getAnchorWindowChars() : 220);
-            newText = trimText(text, anchor, perDocChars, windowChars);
+            newText = trimEvidence(original, text, anchor, perDocChars, windowChars);
             if (!Objects.equals(newText, text)) {
                 putOriginalFingerprint(meta, text);
                 meta.put("_nova.compressed", "true");
@@ -2059,6 +2104,12 @@ public class DynamicContextCompressor {
             }
         }
         return null;
+    }
+
+    private static String trimEvidence(Content source, String text, String anchor, int maxChars, int anchorWindowChars) {
+        // The prompt and verifier must see the same contiguous passage from the fetched origin.
+        String origin = com.example.lms.prompt.StandardPromptBuilder.requestedSourceExcerpt(source);
+        return origin != null ? origin : trimText(text, anchor, maxChars, anchorWindowChars);
     }
 
     private static String trimText(String text, String anchor, int maxChars, int anchorWindowChars) {

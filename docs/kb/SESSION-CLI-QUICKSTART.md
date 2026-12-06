@@ -52,7 +52,7 @@ Devin은 `--lane devin`을 사용한다. 수정 역할은 `--access edit`와 명
 ### Codex 데스크톱과 Antigravity의 관리형 큐
 
 2026-11-16 운영 전환 결정에 따라 demo-1의 자동 접수 및 모델 실행은 `devin_dispatch.ps1` 단일 관리형 대기열로 통합되었습니다.
-<!-- LIVESYNC-20261116 이 절과 역할표의 이전 Devin 최대 10개 표기는 14:47 KST 확정에 따라 999 무제한으로 복구되었습니다. 실제 상한 수치는 LIVE_STATE.md §0~2와 dispatch.config.json / pc_codex_gate.ps1이 이깁니다. 실질 게이트: 신규 런당 여유 RAM 4GB, rate-limit 쿨다운, 비겹침 파일 소유권. -->
+현재 설정과 시작 가능량은 `LIVE_STATE.md` §0~2 및 관리형 디스패처의 최신 입장 영수증에서 확인합니다. 계획의 요청 수와 시작 가능량은 별도로 기록합니다.
 | 역할 | 배정 | 담당 범위 |
 | --- | --- | --- |
 | Sol 6.2 첫 세션 | 1 | 설계·우선순위와 인수 기준 확정, 작업별 경로·검증 범위 지정, 큐 관제. |
@@ -60,9 +60,10 @@ Devin은 `--lane devin`을 사용한다. 수정 역할은 `--access edit`와 명
 | Sol 6.2 두 번째 세션 | 1 | 독립 반례 검사, 범위·해시·근거 확인, 통합 및 최종 판정. |
 
 20기를 요청한 작업도 실제 시작은 독립 작업 수, 현재 Free 모델·쿨다운, RAM·CPU와
-파일 소유권을 적용한 관리형 디스패처가 결정한다. Codex는 `devin_sub` MCP 배치나
-`devin_fleet_orchestrate.py`를, Antigravity는 등록된 `agy_fleet` 플러그인의
-동일 큐 진입점을 사용한다. MCP 없이 실행할 때에는 같은 큐의 CLI를 사용한다.
+파일 소유권을 적용한 관리형 디스패처가 결정한다. 외부 자동 배정은 기존 `devin_sub`,
+`devin_fleet_orchestrate.py` 또는 `agy_fleet`의 관리형 인계를 통해 같은 Devin·Codex
+실행 체계로 연결한다. 사용자가 공식 Antigravity 세션에서 Orchestra 인계서를 열고,
+받는 쪽은 원래 작업 ID와 인계 신호를 대조한다.
 이미 접수된 일은 기존 run ID로 조회한다. `PENDING`은 대기이며, 미관측 상태에서는
 기존 ID의 조회를 복구한 뒤에 재배정 여부를 판단한다. 실제 모델은 실행 영수증에서 확인한다.
 

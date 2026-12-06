@@ -227,6 +227,65 @@ def check_development_handoff(tmp, sig):
     check("failed development handoffs write no artifacts", len(list(out.iterdir())) == len(ids) + 1)
 
 
+def check_native_controller(tmp):
+    store, out = tmp / "native-store", tmp / "native-out"
+
+    def run(script, *args):
+        return subprocess.run([sys.executable, "-B", str(PASTE.with_name(script)), *args,
+                               "--store", str(store)], cwd=ROOT, capture_output=True, encoding="utf-8",
+                              errors="replace")
+
+    def register(model, task="paired-native-1", parent=None, scope="scripts/fixtures/orchestra/route-rules.json"):
+        return run("orchestra_signal.py", "new", "--continuation", "--from", "codex", "--to", "agy",
+                   "--from-task", task, "--kind", "codex-brief", "--summary", "Native work",
+                   "--notes", "Verify the local change", "--files", scope,
+                   "--native-role", "direct", "--native-mode", "standalone", "--native-model", model,
+                   *(["--parent", parent] if parent else []))
+
+    first = register("gemini-4-argon")
+    check("register native controller request", first.returncode == 0)
+    if first.returncode:
+        return
+    sid = json.loads(first.stdout)["id"]
+    check("native profile duplicates reuse same signal", json.loads(register("gemini-4-argon").stdout)["id"] == sid)
+    render_args = ("--id", sid, "--agent", "agy", "--outdir", str(out))
+    rendered = run("orchestra_paste.py", *render_args, "--continuation")
+    receipt = json.loads(rendered.stdout)
+    body = Path(receipt["pasteFile"]).read_text(encoding="utf-8") if rendered.returncode == 0 else ""
+    check("native brief is direct and records intent only", rendered.returncode == 0
+          and receipt["nativeProfile"]["requestedModel"] == "gemini-4-argon"
+          and receipt["observedModel"] is None and receipt["autoSent"] is False
+          and "독립 검증" in body and "agy_web_fuse.py" not in body)
+    check("native profile cannot render a normal brief", run("orchestra_paste.py", *render_args).returncode == 2)
+    routed = run("orchestra_route.py", "--id", sid, "--apply")
+    check("native profile cannot dispatch automatically", routed.returncode == 0
+          and json.loads(routed.stdout)["dispatchAllowed"] is False
+          and json.loads(routed.stdout)["applied"] is False)
+    second = register("gemini-4-neon")
+    check("native model change creates a different identity", second.returncode == 0
+          and json.loads(second.stdout)["id"] != sid)
+    check("parallel native ownership for the same task holds", run("orchestra_paste.py", *render_args,
+                                                                   "--continuation").returncode == 2)
+    task = "native-cross-parent"
+    parents = [json.loads(run("orchestra_signal.py", "new", "--from", "agy", "--to", "codex",
+                              "--from-task", task, "--summary", f"Incoming branch {index}").stdout)["id"]
+               for index in range(2)]
+    branch_path = "scripts/fixtures/orchestra/today-replay/route-results.json"
+    branches = [json.loads(register("gemini-4-argon", task, parent, branch_path).stdout)["id"] for parent in parents]
+    blocked = [run("orchestra_paste.py", "--id", sid, "--agent", "agy", "--continuation", option, *value)
+               for sid in branches for option, value in (("--outdir", [str(out)]), ("--check-current", []))]
+    check("direct scopes overlapping on distinct parent branches hold in both paths",
+          all(row.returncode == 2 and json.loads(row.stdout)["reason"] == "native-continuation-scope-busy"
+              for row in blocked))
+    stored = store / "inbox" / "agy" / f"{branches[0]}.json"
+    malformed = json.loads(stored.read_text(encoding="utf-8"))
+    malformed["status"] = {}
+    stored.write_text(json.dumps(malformed), encoding="utf-8")
+    invalid = run("orchestra_paste.py", "--id", branches[0], "--agent", "agy", "--continuation", "--outdir", str(out))
+    check("native malformed signal returns a structured error", invalid.returncode == 2
+          and "status-unknown" in json.loads(invalid.stdout)["reason"])
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="orch-paste-test-"))
     try:
@@ -283,6 +342,7 @@ def main():
         check("agy return format", "web-evidence" in agy_body)
         check_agy_paste_identity(tmp, sig)
         check_development_handoff(tmp, sig)
+        check_native_controller(tmp)
         devin_body = next((tmp / "out" / "devin").glob("PASTE_DEVIN_*")).read_text(encoding="utf-8")
         check("devin no-product rule", "제품 소스" in devin_body)
         research = render("devin", dict(sig, lane="DEVIN", kind="research-question"))

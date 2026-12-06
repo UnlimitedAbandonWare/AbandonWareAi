@@ -13,6 +13,7 @@ import re
 import socket
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -208,6 +209,23 @@ def pid_alive(pid):
     return {"alive": True, "exited": False}.get(coord.pid_state(pid)[0])
 
 
+def pid_identity(pid):
+    """Return ('alive'|'exited'|'unknown', start_ticks, created_utc) without killing or modifying state."""
+    state, ticks = coord.pid_state(pid)
+    created_utc = None
+    if state == "alive" and ticks:
+        try:
+            created_utc = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(ticks) // 10)
+        except (OverflowError, TypeError, ValueError):
+            created_utc = None
+    elif state == "alive" and psutil is not None:
+        try:
+            created_utc = datetime.fromtimestamp(psutil.Process(int(pid)).create_time(), tz=timezone.utc)
+        except (OSError, psutil.Error, ValueError, TypeError):
+            created_utc = None
+    return {"state": state, "ticks": ticks, "createdUtc": created_utc}
+
+
 def port_probe(port):
     if psutil is not None:
         try:
@@ -359,12 +377,46 @@ def byte_lock_held(path):
         return None
 
 
-def lock_row(kind, path, entry, now, pid_probe, run_lookup=None):
+def _entry_latest_timestamp(entry):
+    stamps = []
+    for key in ("heartbeatAtUtc", "lastSourceChangeAtUtc", "begunAtUtc",
+                "updatedAtUtc", "acquiredAtUtc", "createdAtUtc"):
+        parsed = coord.parse_iso(entry.get(key))
+        if parsed is not None and parsed.tzinfo is not None:
+            stamps.append(parsed)
+    return max(stamps) if stamps else None
+
+
+def lock_row(kind, path, entry, now, pid_probe, run_lookup=None, pid_identity_probe=None):
     pid = entry.get("pid", entry.get("ownerPid", entry.get("launcherPid", entry.get("ownerProcessId"))))
     disposition, reason = coord.inspect_claim_liveness(
         {**entry, "pid": pid}, now=now, pid_alive_fn=pid_probe, run_lookup=run_lookup)
+    pid_num = positive_int(pid)
+    host = str(entry.get("hostHash") or entry.get("ownerHostHash") or "").lower()
+    if (disposition == "live" and pid_num is not None and pid_identity_probe is not None
+            and (not host or host == coord.machine_host_hash())):
+        ident = pid_identity_probe(pid_num) or {}
+        state = ident.get("state")
+        if state == "exited":
+            disposition, reason = "reclaimable", "dead_pid"
+        elif state == "alive":
+            expected_ticks = None
+            for key in ("pidStart", "ownerPidStart", "startTicks"):
+                if entry.get(key) is not None:
+                    try:
+                        expected_ticks = int(entry[key])
+                    except (TypeError, ValueError):
+                        expected_ticks = None
+                    break
+            live_ticks = ident.get("ticks")
+            live_created = ident.get("createdUtc")
+            recorded_ts = _entry_latest_timestamp(entry)
+            if expected_ticks is not None and live_ticks is not None and int(live_ticks) != expected_ticks:
+                disposition, reason = "reclaimable", "owner_pid_reused"
+            elif live_created is not None and recorded_ts is not None and live_created > recorded_ts:
+                disposition, reason = "reclaimable", "owner_pid_reused"
     return {"kind": kind, "path": str(path), "id": entry.get("id") or entry.get("editBatchId"),
-            "pid": positive_int(pid), "classification": disposition, "reason": reason}
+            "pid": pid_num, "classification": disposition, "reason": reason}
 
 
 def file_lock(path, kind, now, pid_probe, classify_launcher=None, *, byte_lock=False):
@@ -422,7 +474,8 @@ def build_processes(repo):
     return builds
 
 
-def agent_and_lock_state(repo, state, now, pid_probe, classifier, classify_launcher, active_build, central, operation):
+def agent_and_lock_state(repo, state, now, pid_probe, classifier, classify_launcher, active_build, central, operation,
+                         pid_identity_probe=None):
     central_path = state / "central-coord/state.json"
     lookup = coord.fleet_run_lookup(repo / "data/agent-handoff/devin-fleet")
     sources = [(central_path, entry, "edit_claim") for entry in rows(central.get("claims"))]
@@ -436,7 +489,8 @@ def agent_and_lock_state(repo, state, now, pid_probe, classifier, classify_launc
             locks.append(file_lock(path, "coop_lock", now, pid_probe))
     agents = {"blockingAgents": [], "nonBlockingAgents": [], "ambiguousAgents": []}
     for path, entry, kind in sources:
-        lock = lock_row(kind, path, entry, now, pid_probe, lookup if kind == "edit_claim" else None)
+        lock = lock_row(kind, path, entry, now, pid_probe, lookup if kind == "edit_claim" else None,
+                        pid_identity_probe=pid_identity_probe)
         locks.append(lock)
         if lock["classification"] == "reclaimable":
             continue
@@ -460,15 +514,25 @@ def agent_and_lock_state(repo, state, now, pid_probe, classifier, classify_launc
     return agents, buckets
 
 
-def in_flight_requests(central, locks, port, probe):
-    pending = sum(str(row.get("state", "")).lower() == "pending" for row in rows(central.get("verifyQueue")))
+def in_flight_requests(central, locks, port, probe, pid_probe=None):
+    pending = 0
+    ignored_dead = 0
+    for row in rows(central.get("verifyQueue")):
+        if str(row.get("state", "")).lower() != "pending":
+            continue
+        pid = positive_int(row.get("pid"))
+        if pid is not None and pid_probe is not None and pid_probe(pid) is False:
+            ignored_dead += 1
+            continue
+        pending += 1
     held = any(lock["kind"] in {"port_auth", "port_authority"} for lock in
                locks["liveLocks"] + locks["ambiguousLocks"])
     # An established TCP connection alone cannot distinguish keepalive from chat streaming.
     observed = probe(port) if probe else None
     count = positive_int(mapping(observed).get("activeCount") if isinstance(observed, dict) else observed)
     return {"activeCount": count or 0, "activeCountObserved": observed is not None,
-            "portAuthHeld": held, "verifyPending": pending, "blocking": bool(count or pending or held)}
+            "portAuthHeld": held, "verifyPending": pending, "verifyPendingIgnoredDeadPid": ignored_dead,
+            "blocking": bool(count or pending or held)}
 
 
 def target_marker(row, target, port):
@@ -578,6 +642,7 @@ def scan_restartability(repo_root=ROOT, state_root=None, target="main", changed_
     probes = probes or {}
     now = coord.utc_now()
     pid_probe = probes.get("pid_alive", pid_alive)
+    pid_identity_probe = probes.get("pid_identity", None if "pid_alive" in probes else pid_identity)
     classifier = optional_hooks("rag_edit_impact_classifier", "classify_paths", "classify_path_detail")
     classify_launcher, = optional_hooks("rag_stale_lock_reclaimer", "classify_launcher_data")
     server = server_process(repo, runtime, target, port, skip_http, probes)
@@ -594,8 +659,9 @@ def scan_restartability(repo_root=ROOT, state_root=None, target="main", changed_
     coordinator_unreadable = central_path.exists() and (not isinstance(central_doc, dict)
                                                        or not isinstance(central.get("claims", []), list))
     agents, locks = agent_and_lock_state(repo, state, now, pid_probe, classifier, classify_launcher,
-                                        builds["blocking"], central, operation)
-    requests = in_flight_requests(central, locks, server["port"], probes.get("in_flight"))
+                                        builds["blocking"], central, operation,
+                                        pid_identity_probe=pid_identity_probe)
+    requests = in_flight_requests(central, locks, server["port"], probes.get("in_flight"), pid_probe=pid_probe)
     reservations = restart_reservations(state, target, server["port"], now, pid_probe, locks)
     recovery = recovery_readiness(repo, state, runtime, target, server, probes)
     recommendation, reasons = decision(server, builds, agents, requests, reservations, locks, coordinator_unreadable)

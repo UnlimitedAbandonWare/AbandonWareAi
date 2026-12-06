@@ -2269,6 +2269,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     private static final java.util.Set<String> KOREAN_SEARCH_REQUEST_WORDS = java.util.Set.of(
             "공식", "출처", "근거", "확인", "확인해", "주세요",
             "소개", "개요", "누구야", "누구냐", "누구인가요", "누구예요", "뭐야", "뭔가요", "뭐예요");
+    private static final Set<String> KOREAN_RECRUITMENT_TERMS = Set.of("일자리", "채용", "채용공고", "구인", "모집");
+    private static final java.util.regex.Pattern LATIN_HANGUL_BOUNDARY = java.util.regex.Pattern.compile(
+            "(?<=[A-Za-z])(?=[가-힣])");
 
     private static java.util.stream.Stream<String> matchingPublicEvidence(String query, List<String> snippets) {
         if (snippets == null || snippets.isEmpty() || query == null) return java.util.stream.Stream.empty();
@@ -2279,16 +2282,20 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }).distinct().toList();
         String topicQuery = siteOperator.replaceAll(" ");
         var priceOperands = publicPriceOperands(topicQuery);
-        var tokens = java.util.Arrays.stream(extractKeywords(topicQuery).toLowerCase(Locale.ROOT)
-                        .split("[^\\p{L}\\p{N}]+"))
+        String topicTerms = LATIN_HANGUL_BOUNDARY.matcher(extractKeywords(topicQuery).toLowerCase(Locale.ROOT))
+                .replaceAll(" ");
+        var tokens = java.util.Arrays.stream(topicTerms.split("[^\\p{L}\\p{N}]+"))
                 .filter(term -> term.length() >= 2);
         if (containsHangul(query)) {
             tokens = tokens.map(com.example.lms.service.FollowUpTopicCarryoverHelper::stripTrailingParticles)
                     .filter(term -> !KOREAN_SEARCH_REQUEST_WORDS.contains(term)
                             && !com.example.lms.service.FollowUpTopicCarryoverHelper.isNonTopicToken(term));
         }
-        var terms = tokens.distinct().toList();
+        var terms = tokens.filter(term -> term.length() >= 2)
+                .map(term -> KOREAN_RECRUITMENT_TERMS.contains(term) ? "채용" : term)
+                .distinct().toList();
         if (terms.isEmpty()) return java.util.stream.Stream.empty();
+        boolean recruitment = terms.contains("채용");
         return snippets.stream().filter(java.util.Objects::nonNull).distinct().filter(snippet -> {
             if (!siteHosts.isEmpty()) {
                 String sourceHost = snippetHost(lightSourceUrl(snippet));
@@ -2297,8 +2304,13 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             }
             String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ").toLowerCase(Locale.ROOT);
             String[] words = text.split("[^\\p{L}\\p{N}-]+");
+            List<String> latinWords = recruitment ? List.of(text.split("[^a-z0-9]+")) : List.of();
             return priceOperands.stream().anyMatch(operand -> matchesPublicPriceOperand(operand, snippet))
-                    || terms.stream().filter(term -> termMatchesSnippet(term, text, words))
+                    || terms.stream().filter(term -> {
+                        if ("채용".equals(term)) return KOREAN_RECRUITMENT_TERMS.stream().anyMatch(text::contains);
+                        if (recruitment && term.matches("[a-z]+")) return latinWords.contains(term);
+                        return termMatchesSnippet(term, text, words);
+                    })
                     .limit(2).count() >= Math.min(2, terms.size());
         });
     }

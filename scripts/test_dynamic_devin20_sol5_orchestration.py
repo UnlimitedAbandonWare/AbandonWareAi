@@ -108,6 +108,18 @@ def test_rate_limit_no_retry_reroutes_to_sol62_and_defers_leaf(env):
     assert rec["executor"] == "sol-6.2" and rec["retryAllowed"] is False
 
 
+@pytest.mark.parametrize("provider_reason", [None, "account_cooldown_wait"])
+def test_foreign_campaign_conflict_holds_sol_fallback_without_local_run_id(provider_reason):
+    capacity = {"reason": provider_reason, "effectiveModelCap": 0} if provider_reason else {}
+    job = {"stage": "REGISTRATION_HOLD", "blockerReason": "campaign_ownership_conflict"}
+    result = s62.classify_fallback_eligibility(job, devin_capacity=capacity)
+    assert result["eligible"] is False
+    assert result["reason"] == "campaign_ownership_conflict"
+
+    released = dict(job, blockerReason="sub_registration_owner_exited")
+    assert s62.classify_fallback_eligibility(released, devin_capacity=capacity)["eligible"] is True
+
+
 @pytest.mark.parametrize(("observed", "eligible"), [
     ({"state": "PENDING", "terminal": False, "holdSeconds": 900}, False),
     ({"state": "UNKNOWN"}, False),

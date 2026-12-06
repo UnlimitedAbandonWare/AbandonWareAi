@@ -100,3 +100,53 @@ test('arbiter S3: test exit failure cannot be hidden by ok=true', () => {
   const v = J({ hasTest: true, evidence: [{ kind: 'test', ok: true, exitCode: 1, summary: 'failed' }] });
   assert.notStrictEqual(v.decision, 'accept');
 });
+
+test('d10: lightweight lookups and Korean/English tradeoffs choose different axes', () => {
+  const { selectAxes, selectAxisPlan } = require('../dist/branches/branches.service');
+  for (const goal of ['안녕', 'What is HTTP 200?']) {
+    assert.deepStrictEqual(selectAxes(goal), ['positive']);
+    assert.strictEqual(selectAxisPlan(goal).modelTier, 'local');
+  }
+  for (const goal of ['캐시 설계의 트레이드오프와 대안을 비교해 줘.', 'Compare the tradeoffs and alternatives for cache design.']) {
+    const plan = selectAxisPlan(goal);
+    assert.deepStrictEqual(plan.axes, ['positive', 'negative', 'counterexample', 'alternative', 'synthesis']);
+    assert.strictEqual(plan.modelTier, 'mid');
+  }
+  const failing = selectAxisPlan('The result is uncertain and ambiguous. Why does the cache still fail?', 2, 2);
+  assert.deepStrictEqual(failing.axes, ['positive', 'negative', 'counterexample', 'reverse', 'causal', 'alternative', 'cross_verify', 'synthesis']);
+  assert.strictEqual(failing.modelTier, 'high');
+});
+
+test('d10: repeated failure across distinct iterations marks verdict for problem redefinition', () => {
+  const { failureReframeAssessment } = require('../dist/loop/ledger');
+  const cause = 'test_failed:exit=1';
+  const previous = [{ n: 1, verdict: { failureCauses: [cause, cause] } }];
+  assert.strictEqual(failureReframeAssessment(previous).reframeRequired, false);
+  const assessment = failureReframeAssessment(previous, [` ${cause.toUpperCase()} `]);
+  assert.strictEqual(assessment.reframeRequired, true);
+  assert.deepStrictEqual(assessment.occurrences, { [cause]: 2 });
+  const v = J({ iteration: 2, priorIterations: previous, parseErrors: [cause] });
+  assert.strictEqual(v.reframeRequired, true);
+  assert.deepStrictEqual(v.repeatedFailureCauses, [cause]);
+  assert.match(v.reframeGuidance.join(' '), /redefine the problem.*falsifiable check/i);
+  assert.notStrictEqual(v.decision, 'accept');
+});
+
+test('d10: green executed tests outrank placeholder repro while invalid reverse and evidenced risks still block', () => {
+  const green = { hasTest: true, evidence: [{ kind: 'test', ok: true, exitCode: 0, summary: 'fixture passed' }] };
+  const invalid = J({ ...green, reverse: {} });
+  assert.ok(invalid.failureCauses.includes('branch_invalid:reverse'));
+  assert.notStrictEqual(invalid.decision, 'accept');
+  const placeholder = { id: 'placeholder', claim: 'May drop a value', severity: 'critical', repro: 'unknown unknown' };
+  const speculative = J({ ...green, neg: { risks: [placeholder] } });
+  assert.strictEqual(speculative.decision, 'accept');
+  assert.deepStrictEqual(speculative.discountedRisks, ['placeholder']);
+  for (const risk of [
+    { id: 'location', claim: 'Missing empty-input case', severity: 'high', evidence: 'src/cache.ts:42 ignores empty input' },
+    { id: 'repro', claim: 'Cache drops empty input', severity: 'critical', repro: 'Run node test/cache.test.js with an empty input' },
+  ]) {
+    const v = J({ ...green, neg: { risks: [placeholder, risk] } });
+    assert.deepStrictEqual(v.confirmedRisks, [risk.id]);
+    assert.notStrictEqual(v.decision, 'accept');
+  }
+});

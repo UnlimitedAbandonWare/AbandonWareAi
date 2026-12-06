@@ -18,7 +18,9 @@ description: "Use when a user idea fans out across Grok Bot / agy / GPT Pro / De
 - 안 쓸 때: 단일 에이전트 단일 파일 작업, 제품 소스 직접 수정 요청
   (그건 해당 소스 스킬/lease 게이트로)
 
-## 역할표 (2026-10-03 사용자 지정)
+## 역할표 (2026-10-03 원본 보존 · 2026-12-06 메인 오케스트레이터 전환 정합)
+
+> **2026-12-05/06 현행 정본 우선 (`GEMINI.md` / `demo1-agy-fleet-commander`)**: 멀티웨이브 캠페인에서는 **Antigravity Desktop(최대 5세션)**이 메인 딜러·오케스트레이터(`executionOwner="agy"`), **Codex Desktop**이 30~40분 정밀 패치·재검토 서브 딜러(`<1.6KB` `subdealer-brief`), **SOL 6.2 Thinking(`gpt-6.2-sol` ×5)**이 설계·반례·독립 수락 검증(`#5` 구현 불참), **Devin(`swe-2-1-max` Free ≤20 전역 풀)**이 파일 비겹침 병렬 구현·분석을 담당한다. 아래 표는 수동 `PASTE_*` 신호·하위 호환 레인(`handoff_only=true`)에 그대로 유효하다.
 
 | 에이전트 | 역할 |
 |---|---|

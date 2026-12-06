@@ -349,6 +349,22 @@ class AgentPortLeaseTest(unittest.TestCase):
             payload = json.loads(completed.stdout.strip().splitlines()[-1])
             self.assertEqual(payload["owner"], "bat-owner")
 
+    @unittest.skipUnless(os.name == "nt", "Windows dual-stack netstat probe")
+    def test_listen_owners_detects_ipv6_wildcard_and_foreign_bind(self):
+        tcp4 = b"  TCP    0.0.0.0:18180        0.0.0.0:0              LISTENING       111\n"
+        tcp6 = b"  TCP    [::]:25444           [::]:0                 LISTENING       222\n"
+        from unittest.mock import patch
+        with patch.object(APL.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess(["netstat"], 0, tcp4),
+            subprocess.CompletedProcess(["netstat"], 0, tcp6),
+        ]):
+            self.assertEqual(self.rt.listen_owners(25444), [222])
+        with patch.object(APL.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess(["netstat"], 0, tcp4),
+            subprocess.CompletedProcess(["netstat"], 0, tcp6),
+        ]):
+            self.assertEqual(self.rt.listen_owner(18180), 111)
+
 
 if __name__ == "__main__":
     unittest.main()

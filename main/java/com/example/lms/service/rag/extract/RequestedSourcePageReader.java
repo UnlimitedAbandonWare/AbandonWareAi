@@ -2,6 +2,7 @@ package com.example.lms.service.rag.extract;
 
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.Proxy;
@@ -16,6 +17,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.Dns;
@@ -27,6 +29,7 @@ import org.jsoup.Jsoup;
 /** Reads user-selected public documents with a cumulative deadline and no ambient authentication. */
 final class RequestedSourcePageReader {
     private static final int MAX_BYTES = 256 * 1024;
+    private static final int MAX_HTML_BYTES = 512 * 1024;
     private static final int MAX_PASSAGE_CHARS = 12_000;
     private static final int MAX_REDIRECTS = 3;
     private static final Pattern REPO = Pattern.compile("/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?");
@@ -51,7 +54,8 @@ final class RequestedSourcePageReader {
     }
 
     record Result(Outcome outcome, URI locator, String title, String passage, int attempts) {}
-    private record Hop(int status, String location, String mediaType, byte[] body, boolean oversized) {}
+    private record Hop(int status, String location, String mediaType, byte[] body,
+            boolean oversized, boolean unsupportedEncoding) {}
 
     Result read(URI selected, int timeoutMs) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
@@ -110,7 +114,8 @@ final class RequestedSourcePageReader {
 
     private Hop get(URI target, long remainingMs) throws InterruptedException, ExecutionException, TimeoutException {
         var request = new Request.Builder().url(target.toASCIIString())
-                .header("User-Agent", "AbandonWareAi-public-document-reader").build();
+                .header("User-Agent", "AbandonWareAi-public-document-reader")
+                .header("Accept-Encoding", "gzip").build();
         var call = client.newCall(request);
         call.timeout().timeout(remainingMs, TimeUnit.MILLISECONDS);
         var received = new CompletableFuture<Hop>();
@@ -121,13 +126,7 @@ final class RequestedSourcePageReader {
 
             @Override public void onResponse(Call ignored, Response response) {
                 try (response) {
-                    var body = response.body();
-                    int status = response.code();
-                    boolean readBody = status >= 200 && status < 300 && body != null;
-                    boolean oversized = readBody && body.contentLength() > MAX_BYTES;
-                    byte[] bytes = readBody && !oversized ? body.byteStream().readNBytes(MAX_BYTES + 1) : new byte[0];
-                    received.complete(new Hop(status, response.header("Location"), response.header("Content-Type", ""),
-                            bytes, oversized || bytes.length > MAX_BYTES));
+                    received.complete(readHop(response));
                 } catch (IOException failure) {
                     received.completeExceptionally(failure);
                 }
@@ -140,17 +139,60 @@ final class RequestedSourcePageReader {
         }
     }
 
+    private static Hop readHop(Response response) throws IOException {
+        int status = response.code();
+        String location = response.header("Location");
+        String media = response.header("Content-Type", "").split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+        List<String> encodings = response.headers("Content-Encoding");
+        String encoding = encodings.isEmpty() ? "identity" : encodings.get(0).strip();
+        boolean gzip = "gzip".equalsIgnoreCase(encoding);
+        var body = response.body();
+        if (status < 200 || status >= 300 || body == null) {
+            return new Hop(status, location, media, new byte[0], false, false);
+        }
+        if (encodings.size() > 1 || (!gzip && !"identity".equalsIgnoreCase(encoding))) {
+            return new Hop(status, location, media, new byte[0], false, true);
+        }
+
+        int limit = isHtml(media) ? MAX_HTML_BYTES : MAX_BYTES;
+        if (body.contentLength() > limit) {
+            return new Hop(status, location, media, new byte[0], true, false);
+        }
+        // Explicit gzip negotiation lets the reader apply the same media budget before and after decoding.
+        byte[] wire = body.byteStream().readNBytes(limit + 1);
+        if (wire.length > limit) {
+            return new Hop(status, location, media, new byte[0], true, false);
+        }
+        byte[] decoded = wire;
+        if (gzip) {
+            try (var input = new GZIPInputStream(new ByteArrayInputStream(wire))) {
+                decoded = input.readNBytes(limit + 1);
+            }
+        }
+        return decoded.length > limit ? new Hop(status, location, media, new byte[0], true, false)
+                : new Hop(status, location, media, decoded, false, false);
+    }
+
+    private static boolean isHtml(String media) {
+        return media.equals("text/html") || media.equals("application/xhtml+xml");
+    }
+
     private static Result decode(URI selected, String repository, Hop hop, int attempts) {
         Outcome error = httpFailure(hop.status());
         if (error != null) return failed(error, attempts);
         if (hop.oversized()) return failed(Outcome.RESPONSE_TOO_LARGE, attempts);
+        if (hop.unsupportedEncoding()) return failed(Outcome.UNSUPPORTED_CONTENT, attempts);
         if (repository != null) return decodeReadme(repository, hop, attempts);
-        String media = hop.mediaType().split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+        String media = hop.mediaType();
         String passage = new String(hop.body(), StandardCharsets.UTF_8);
         String title = null;
-        if (media.equals("text/html") || media.equals("application/xhtml+xml")) {
+        if (isHtml(media)) {
             var doc = Jsoup.parse(passage);
             title = doc.title();
+            if (title.isBlank()) {
+                var metadataTitle = doc.selectFirst("head meta[property=og:title], head meta[name=og:title]");
+                if (metadataTitle != null) title = metadataTitle.attr("content");
+            }
             passage = PageContentScraper.extractBodyText(doc);
         } else if (!media.startsWith("text/") && !media.equals("application/json")) {
             return failed(Outcome.UNSUPPORTED_CONTENT, attempts);

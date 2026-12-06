@@ -713,4 +713,17 @@ class ChatWebRetrievalStepTest {
         return new ChatWebRetrievalStep.Request(query, List.of(query), 9, 42L, metadata, hints,
                 lowBudget, approved, false, lightMode);
     }
+
+    @Test
+    void standardWebFailureFailsSoftWithoutBlockingAutoTurn() {
+        var hints = OrchestrationHints.builder().allowWeb(true).build();
+        var req = new ChatWebRetrievalStep.Request("재귀 함수가 뭐야?", List.of("재귀 함수가 뭐야?"), 4, 42L,
+                Map.of("rag.dynamic.route", DynamicRagRoute.LITE_RAG), hints, false, null, true, true);
+        var failing = (dev.langchain4j.rag.content.retriever.ContentRetriever) q -> {
+            throw new IllegalStateException("search timeout");
+        };
+        var out = ChatWebRetrievalStep.run(req, (q, k, s, m) -> List.of(), null, failing, () -> false);
+        assertEquals(List.of(), out);
+        assertEquals(Boolean.TRUE, TraceStore.get("retrieval.web.failedSoftly"));
+    }
 }

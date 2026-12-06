@@ -2,8 +2,8 @@
 """Task routing, priority ordering, reallocation, and compact SOL digest helpers.
 
 Shared by `devin_offload_cli.py` and `devin_fleet_orchestrate.py` so both keep
-small line/function budgets while adding task-difficulty/priority model routing
-(`swe-2-max` vs `swe-2-flash-max`), compressed SOL evidence packets, and safe
+small line/function budgets while adding priority routing over eligible models,
+compressed SOL evidence packets, and safe
 failure reallocation (never auto-retrying 401/403/429).
 """
 from __future__ import annotations
@@ -16,18 +16,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
-    from devin_free_model_policy import managed_model_id, select_model
+    from devin_free_model_policy import (MANAGED_MODEL_FAMILIES, managed_cached_free_models,
+                                         managed_candidate_models, managed_model_id, select_model)
 except ImportError:
     try:
-        from scripts.devin_free_model_policy import managed_model_id, select_model
+        from scripts.devin_free_model_policy import (MANAGED_MODEL_FAMILIES, managed_cached_free_models,
+                                                     managed_candidate_models, managed_model_id, select_model)
     except ImportError:
+        MANAGED_MODEL_FAMILIES = {"swe-2-1-max": "swe-2-1"}
+        managed_cached_free_models = None
+        managed_candidate_models = None
         managed_model_id = None
         select_model = None
 
 PRIMARY_MODEL = "swe-2-1-max"
-HEAVY_MODEL = "swe-2-max"
-LIGHT_MODEL = "swe-2-flash-max"
-VALID_MODELS = (PRIMARY_MODEL, HEAVY_MODEL, LIGHT_MODEL)
+VALID_MODELS = tuple(MANAGED_MODEL_FAMILIES)
 FREE_POOL_MODELS = VALID_MODELS
 BLOCKED_MODEL_RE = re.compile(r"(?:lightning|ultrafast|\bfast\b|--cloud|\bcloud\b|paid)", re.I)
 PRIORITY_LABELS = {0: "P0", 1: "P1", 2: "P2", 3: "P3"}
@@ -60,8 +63,6 @@ _TOOL_PRIORS: dict[str, tuple[int, int, int, str, str]] = {
     "powershell": (55, 360, 220, "free", "edit"),
     "gpt-6.2-sol": (98, 90000, 1800, "auth", "edit"),
     "swe-2-1-max": (96, 300000, 2200, "free", "edit"),
-    "swe-2-max": (92, 320000, 2400, "free", "edit"),
-    "swe-2-flash-max": (85, 180000, 1200, "free", "edit"),
     "junie-lite": (82, 160000, 900, "free", "edit"),
     "grok-4.7": (86, 120000, 1100, "subscription", "edit"),
 }
@@ -73,9 +74,9 @@ _CAPABILITY_FALLBACKS: dict[str, tuple[str, ...]] = {
     "browser_verify": ("playwright", "antigravity_browser", "computer_use"),
     "ui_inspect": ("antigravity_browser", "playwright", "computer_use"),
     "script_exec": ("python", "node", "powershell"),
-    "architecture_judge": ("gpt-6.2-sol", "swe-2-1-max", "swe-2-max"),
-    "code_edit": ("swe-2-1-max", "swe-2-max", "swe-2-flash-max", "grok-4.7"),
-    "read_audit": ("swe-2-1-max", "swe-2-flash-max", "grok-4.7", "gpt-6.2-sol", "swe-2-max"),
+    "architecture_judge": ("gpt-6.2-sol", PRIMARY_MODEL),
+    "code_edit": (PRIMARY_MODEL, "grok-4.7"),
+    "read_audit": (PRIMARY_MODEL, "grok-4.7", "gpt-6.2-sol"),
 }
 
 
@@ -484,7 +485,8 @@ def model_policy_problem(model):
         return ""
     if BLOCKED_MODEL_RE.search(s):
         return "paid_cloud_lightning_blocked"
-    if s not in FREE_POOL_MODELS:
+    candidates = managed_candidate_models() if callable(managed_candidate_models) else (PRIMARY_MODEL,)
+    if s not in FREE_POOL_MODELS or s not in candidates:
         return "outside_free_pool_blocked"
     return ""
 
@@ -540,6 +542,9 @@ def managed_primary_model(primary=None):
             candidate = ""
     if candidate in FREE_POOL_MODELS and not model_policy_problem(candidate):
         return candidate
+    candidates = managed_candidate_models() if callable(managed_candidate_models) else (PRIMARY_MODEL,)
+    if candidates:
+        return candidates[0]
     return PRIMARY_MODEL
 
 
@@ -574,8 +579,19 @@ def _global_model_hold(queue_state, now=None):
     if isinstance(account, dict):
         if _boolish(account.get("active")) or _deadline_active(account.get("cooldownUntilUtc"), moment):
             return "account-cooldown-active"
+    admission = qs.get("admission")
+    nested_recovery = admission.get("recovery") if isinstance(admission, dict) else None
+    for recovery in (qs.get("recovery"), nested_recovery):
+        if not isinstance(recovery, dict):
+            continue
+        scope = recovery.get("probeScope") or recovery.get("scope")
+        if scope != "model" and (_boolish(recovery.get("probePending")) or
+                                 recovery.get("reason") in {"free_recovery_wait", "account_recovery_unconfirmed"}):
+            return "account-recovery-hold"
     text = " ".join(str(qs.get(k) or "") for k in (
         "accountState", "accountAdmissionState", "admissionState", "state", "reason"))
+    if re.search(r"free_recovery_wait|account_recovery_unconfirmed|account_state_unconfirmed", text, re.I):
+        return "account-recovery-hold"
     if re.search(r"(?:account|global|ratelimit|rate_limit)_(?:cooldown|capacity)(?:_wait)?|hard_blocked_all", text, re.I):
         return "global-cooldown-hold"
     return ""
@@ -603,31 +619,14 @@ def _default_free_model_cache():
 
 
 def verified_free_models(primary=None, cache_path=None, verifier=None):
-    """Return managed primary plus legacy switchbacks attested Free in the catalog cache."""
+    """Project the managed model's Free evidence. The dispatcher owns launch admission."""
     primary = managed_primary_model(primary)
-    ordered = [primary] + [m for m in FREE_POOL_MODELS if m != primary]
+    candidates = managed_candidate_models() if callable(managed_candidate_models) else (PRIMARY_MODEL,)
+    ordered = ([primary] if primary in candidates else []) + [m for m in candidates if m != primary]
     if verifier is not None:
         return [m for m in ordered if bool(verifier(m))]
     path = Path(cache_path or os.environ.get("AWX_FREE_MODEL_CACHE") or _default_free_model_cache())
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8-sig"))
-        entries = doc.get("models") if isinstance(doc, dict) else {}
-    except (OSError, ValueError, TypeError):
-        entries = {}
-    if not isinstance(entries, dict):
-        entries = {}
-    family = {PRIMARY_MODEL: "swe-2-1", HEAVY_MODEL: "swe-2", LIGHT_MODEL: "swe-2-flash"}
-    out = []
-    for model in ordered:
-        ent = entries.get(model)
-        if not isinstance(ent, dict):
-            if model == primary:
-                out.append(model)  # devin_sub/swe21_policy remains the primary admission authority
-            continue
-        if ent.get("free") is True and str(ent.get("costTier") or "") == "Free" and \
-                str(ent.get("familyUid") or family.get(model)) == family.get(model):
-            out.append(model)
-    return out
+    return managed_cached_free_models(ordered, path) if callable(managed_cached_free_models) else []
 
 
 def _int_map(raw):
@@ -653,7 +652,8 @@ def model_capacity_state(queue_state=None, primary=PRIMARY_MODEL):
             qs["admissionSource"] = cap_view["source"]
         except (ImportError, OSError, KeyError, TypeError, ValueError):
             pass
-    caps_raw = qs.get("modelCaps") or qs.get("modelCap") or qs.get("modelCapacity") or {}
+    caps_raw = next((qs[key] for key in ("modelCaps", "modelCap", "modelCapacity")
+                     if qs.get(key) is not None), {})
     if isinstance(caps_raw, (int, float, str)) and not isinstance(caps_raw, bool):
         try:
             caps_raw = {primary: int(caps_raw)}
@@ -689,7 +689,6 @@ def assign_free_pool_models(tasks, queue_state=None, primary=None, verifier=None
     state = model_capacity_state(qs, primary=primary)
     verified = verified_free_models(primary, cache_path=cache_path, verifier=verifier)
     verified = [m for m in verified if not model_policy_problem(m)]
-    verified_set = set(verified)
     global_hold = _global_model_hold(qs, now=now)
     local = {m: int(state["running"].get(m, 0)) for m in FREE_POOL_MODELS}
     out, assignments = [], {}
@@ -703,33 +702,11 @@ def assign_free_pool_models(tasks, queue_state=None, primary=None, verifier=None
             out.append(n)
             continue
         worker_key = str(n.get("worker") or n.get("title") or len(out))
-        explicit_switch = cur in (HEAVY_MODEL, LIGHT_MODEL) and cur != primary
-        if explicit_switch:
-            chosen, reason = cur, "explicit-verified-free"
-            if cur not in verified_set:
-                chosen, reason = primary, "explicit-free-unverified-primary-pending"
-            elif global_hold:
-                chosen, reason = primary, global_hold + "-explicit-primary-pending"
-            elif (cur in state["throttled"] or cur in state["saturated"]
-                    or _model_cooldown_hold(cur, qs, now=now)):
-                chosen, reason = primary, "explicit-model-cooldown-primary-pending"
-            else:
-                cap = state["caps"].get(cur)
-                if cap is not None and int(local.get(cur, 0)) >= cap:
-                    chosen, reason = primary, "explicit-model-capacity-primary-pending"
-            if chosen != cur:
-                n["requestedModel"] = cur
-            n["model"] = chosen
-            n["modelRouteReason"] = reason
-            local[chosen] = int(local.get(chosen, 0)) + 1
-            assignments[worker_key] = chosen
-            out.append(n)
-            continue
-        chosen = primary
-        reason = "primary-unthrottled"
+        chosen = cur if cur in verified and cur != primary else primary
+        reason = "explicit-verified-model" if chosen != primary else "primary-unthrottled"
         if global_hold:
             reason = global_hold + "-primary-pending"
-        elif state["primaryThrottled"]:
+        elif chosen == primary and state["primaryThrottled"]:
             candidates = []
             for model in verified:
                 if (model in state["throttled"] or model in state["saturated"]
@@ -1022,13 +999,15 @@ def infer_difficulty(task):
 
 def recommend_model(task, difficulty=None, priority=None, balance_flash=True,
                     primary=None, verifier=None, free_policy=None, free_catalog=None, now=None):
-    """Select the managed Free-policy model; explicit legacy pins remain subject to verification."""
+    """Select the managed Free-policy model using the task's priority and scope."""
     managed = resolve_managed_free_model(
         primary, free_policy=free_policy, free_catalog=free_catalog, now=now)
     raw_model = str((task or {}).get("model") or "").strip()
     if raw_model in VALID_MODELS:
+        if model_policy_problem(raw_model):
+            return raw_model, "explicit-managed-model-held"
         if verifier is not None and raw_model != managed and not bool(verifier(raw_model)):
-            return managed, "explicit-free-unverified-managed-primary"
+            return raw_model, "explicit-free-evidence-needed"
         return raw_model, "explicit"
     diff = difficulty or infer_difficulty(task)
     pri = parse_priority((task or {}).get("priority"), 2) if priority is None else priority
@@ -1057,6 +1036,8 @@ def route_task(task, balance_flash=True, registry=None, queue_state=None, histor
     out["difficulty"] = diff
     out["model"] = model
     out["routeReason"] = reason
+    if reason == "explicit-managed-model-held":
+        out["modelBlocked"] = model_policy_problem(model)
     if include_tool_route:
         out["toolRoute"] = resolve_tool_route(out, registry=registry, health_snapshot=queue_state, history=history)
     return out
@@ -1333,12 +1314,11 @@ def summarize_fleet_accounting(jobs) -> dict[str, int]:
 
 
 def order_workers_for_launch(norms):
-    """Sort workers by priority (P0 first), heavy edits before flash within tier, then index."""
+    """Sort workers by priority, then by their original plan order."""
     return sorted(
         list(norms),
         key=lambda n: (
             parse_priority(n.get("priority"), 2),
-            0 if (n.get("model") == HEAVY_MODEL and n.get("access") == "edit") else 1,
             int(n.get("index", 0)),
         ),
     )
@@ -1388,8 +1368,8 @@ def classify_failure_action(worker, status_row=None):
     if not run_id and not s.get("started") and not pid and not run_dir and re.search(
         r"model_cooldown_wait|free_capacity_wait|free_recovery_wait", reason, re.I
     ):
-        return {"worker": wid, "action": "FALLBACK_FLASH_PRELAUNCH", "retrySafe": True,
-                "target": LIGHT_MODEL, "reason": reason}
+        return {"worker": wid, "action": "WAIT_IN_FLIGHT", "retrySafe": False,
+                "target": "devin_sub_wait_batch", "reason": reason}
     if re.search(r"claim_conflict|lease|scope", reason, re.I):
         return {"worker": wid, "action": "RECLAIM_STALE_LEASE_OR_RESCOPE",
                 "retrySafe": not run_id, "target": "agent_scope_lease_reclaim", "reason": reason}

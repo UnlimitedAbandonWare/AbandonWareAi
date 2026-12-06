@@ -18,22 +18,29 @@ public class SearchDecision {
     private final int topK;
     private final String reason;
     private final DynamicRagRoute route;
+    private final RoutingConstraintDecision constraintDecision;
 
     public enum Depth { LIGHT, DEEP }
 
     public SearchDecision(boolean shouldSearch, Depth depth, List<ProviderId> providers, int topK, String reason) {
         this(shouldSearch, depth, providers, topK, reason, !shouldSearch ? DynamicRagRoute.DIRECT_ANSWER
-                : depth == Depth.DEEP ? DynamicRagRoute.HYBRID_AGENTIC_RAG : DynamicRagRoute.LITE_RAG);
+                : depth == Depth.DEEP ? DynamicRagRoute.HYBRID_AGENTIC_RAG : DynamicRagRoute.LITE_RAG, null);
     }
 
     public SearchDecision(boolean shouldSearch, Depth depth, List<ProviderId> providers, int topK,
                           String reason, DynamicRagRoute route) {
+        this(shouldSearch, depth, providers, topK, reason, route, null);
+    }
+
+    public SearchDecision(boolean shouldSearch, Depth depth, List<ProviderId> providers, int topK,
+                          String reason, DynamicRagRoute route, RoutingConstraintDecision constraintDecision) {
         this.shouldSearch = shouldSearch;
         this.depth = depth;
         this.providers = providers;
         this.topK = topK;
         this.reason = reason;
         this.route = route;
+        this.constraintDecision = constraintDecision;
     }
 
     public boolean shouldSearch() {
@@ -58,5 +65,9 @@ public class SearchDecision {
 
     public String reason() {
         return reason;
+    }
+
+    public RoutingConstraintDecision constraintDecision() {
+        return constraintDecision;
     }
 }

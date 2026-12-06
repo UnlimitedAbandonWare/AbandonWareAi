@@ -49,6 +49,9 @@ public final class QueryTypeHeuristics {
             "^((?=[\\p{L}\\p{N}-]*\\p{L})[\\p{L}\\p{N}][\\p{L}\\p{N}-]{1,31}?)(?:이|가|은|는)?[ \\t]+"
                     + "(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠|누구냐|누구야|누구예요|누구인가요|누군가요)"
                     + "[?.!？！。]*$");
+    private static final Pattern MULTIWORD_NAME_DEFINITION = Pattern.compile(
+            "^([\\p{L}][\\p{L}\\p{N}·-]{0,23}(?:\\h+[\\p{L}\\p{N}][\\p{L}\\p{N}·-]{0,23}){1,4})"
+                    + "\\h+(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠|무엇인가요)[?.!？！。]*$");
     private static final java.util.Set<String> TIMELESS_CONCEPT_NAMES = java.util.Map.ofEntries(
             java.util.Map.entry("heap", true), java.util.Map.entry("stack", true),
             java.util.Map.entry("queue", true), java.util.Map.entry("tree", true),
@@ -412,6 +415,25 @@ public final class QueryTypeHeuristics {
                 || LOCAL_LOOKUP_REFERENTS.contains(normalized)
                 || LOCAL_DEFINITION_REFERENTS.contains(normalized)
                 || isStopToken(normalized) ? null : name;
+    }
+
+    /** Extract a standalone title for the final verifier, which must also resolve it from current sources. */
+    public static String currentDefinitionSubject(String query) {
+        String singleName = unqualifiedDefinitionName(query);
+        if (singleName != null || query == null) return singleName;
+        var intent = QueryIntentSignals.analyze(query);
+        String question = intent.normalizedQuery().strip();
+        var match = MULTIWORD_NAME_DEFINITION.matcher(question);
+        if (!match.matches() || intent.hasRecencyCue() || intent.hasTimeSensitiveFactCue()
+                || hasExcludedScopeOrTopicShift(question, intent) || scopedEntityQuestion(question) != null
+                || CONTEXTUAL_ORGANIZATION_NAME.matcher(question).find()
+                || SCOPED_TYPED_PRIVATE_SCOPE.matcher(question).find()
+                || MULTI_ENTITY_CONJUNCTION.matcher(question).find()) return null;
+        String name = match.group(1).replaceAll("\\h+", " ");
+        String withoutParticle = name.replaceFirst("[이가은는]$", "");
+        return LOCAL_LOOKUP_SCOPE.matcher(name).matches() || LOCAL_LOOKUP_SCOPE.matcher(withoutParticle).matches()
+                || TIMELESS_CONCEPT_SUFFIX.matcher(name).find()
+                || TIMELESS_CONCEPT_SUFFIX.matcher(withoutParticle).find() ? null : name;
     }
 
     /** True when a bare definition question names a non-concept entity/brand/person/acronym. */

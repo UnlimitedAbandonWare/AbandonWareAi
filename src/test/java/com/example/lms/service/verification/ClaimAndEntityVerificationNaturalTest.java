@@ -3,6 +3,7 @@ package com.example.lms.service.verification;
 import com.example.lms.search.TraceStore;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.junit.jupiter.api.AfterEach;
@@ -197,6 +198,42 @@ class ClaimAndEntityVerificationNaturalTest {
     }
 
     @Test
+    void translatedReleaseAdviceChecksBranchesInsteadOfOrdinaryKoreanNouns() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Spring Boot 3.3.13 is the final open source release of Spring Boot 3.3.x. "
+                + "Users should upgrade to Spring Boot 3.4.x or 3.5.x.");
+        String answer = "Spring Boot 3.3.x의 오픈소스 지원을 마무리한 릴리스는 Spring Boot 3.3.13입니다. "
+                + "권장 업그레이드 라인은 3.4.x 또는 3.5.x입니다. [W1]";
+
+        assertEquals(List.of(), validator.findUnsupportedEntities(answer, evidence));
+        assertEquals(List.of(), validator.findUnsupportedEntities(
+                "공식 발표는 Spring Boot 3.4.x 또는 3.5.x로 업그레이드를 권장합니다. [W1]", evidence));
+        assertTrue(validator.findUnsupportedEntities(answer.replace("3.5.x입니다", "3.9.x입니다"), evidence)
+                .contains("3.9.x"));
+        assertTrue(validator.findUnsupportedEntities(answer, List.of(evidence.get(0).replace("3.5.x", "3.5.x-preview")))
+                .contains("3.5.x"));
+        assertTrue(validator.findUnsupportedEntities(answer.replace("Spring Boot 3.3.13", "Aurora Studio 3.3.13"), evidence)
+                .contains("Aurora Studio"));
+    }
+
+    @Test
+    void koreanReleaseAnnouncementKeepsTheConcreteVersionAndSubjectUnderReview() {
+        var validator = new NamedEntityValidator();
+        var evidence = List.of("Spring Boot 3.3.13 was released.");
+        String question = "공식 버전을 알려주세요.";
+        assertEquals(List.of(), validator.findUnsupportedEntities(question,
+                "Spring Boot 릴리스는 3.3.13으로 발표되었습니다.", evidence));
+        assertEquals(List.of(), validator.findUnsupportedEntities(question,
+                "공식 패치는 Spring Boot `3.3.13`으로 공개되었습니다.", evidence));
+        assertTrue(validator.findUnsupportedEntities(question,
+                "Spring Boot 릴리스는 9.9.9로 발표되었습니다.", evidence).contains("9.9.9"));
+        assertTrue(validator.findUnsupportedEntities(question,
+                "Aurora Studio 릴리스는 3.3.13으로 발표되었습니다.", evidence).contains("Aurora Studio"));
+        assertTrue(validator.findUnsupportedEntities(question,
+                "릴리스는 3.3.13으로 이동했습니다.", evidence).contains("릴리스"));
+    }
+
+    @Test
     void explicitVersionNounKeepsTheVersionAndProductUnderReview() {
         var validator = new NamedEntityValidator();
         var evidence = List.of("Spring Boot 3.3.13 available now.");
@@ -233,6 +270,34 @@ class ClaimAndEntityVerificationNaturalTest {
         assertTrue(result.outcomeKnown());
         assertTrue(result.retainedSupportedSubset());
         assertFalse(result.acceptedForMemory());
+        assertEquals(supported, result.verifiedAnswer());
+        assertEquals(List.of(unsupported), result.unsupportedClaims());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ordinaryClaimsUseTheirBoundPassageAndRespectExplicitSourceRestrictions(boolean sourceSpecified) {
+        var prompts = new java.util.ArrayList<String>();
+        ChatModel judge = new ChatModel() {
+            @Override
+            public ChatResponse chat(List<ChatMessage> messages) {
+                prompts.add(((UserMessage) messages.get(0)).singleText());
+                return ChatResponse.builder().aiMessage(AiMessage.from("{\"verdicts\":[true,false]}")).build();
+            }
+        };
+        String question = sourceSpecified ? "What resolution and refresh rate does " + SOURCE + " specify?"
+                : "What are Hanbit's display resolution and refresh rate?";
+        String supported = "한빛의 지원 해상도는 600x600이다." + CITATION;
+        String unsupported = "한빛의 화면은 120Hz를 지원한다." + CITATION;
+        var result = new ClaimVerifierService(judge, null).verifyOrdinaryAttributedSubset(
+                question, supported + "\n\n" + unsupported, "offline", PASSAGES);
+
+        assertEquals(1, prompts.size());
+        String prompt = prompts.get(0);
+        assertTrue(prompt.contains("If the question explicitly requires a document"));
+        assertTrue(prompt.contains("Otherwise, use the exact passage bound to the claim"));
+        assertTrue(prompt.contains("A paraphrase must preserve every fact and qualification"));
+        assertTrue(prompt.contains(question));
         assertEquals(supported, result.verifiedAnswer());
         assertEquals(List.of(unsupported), result.unsupportedClaims());
     }

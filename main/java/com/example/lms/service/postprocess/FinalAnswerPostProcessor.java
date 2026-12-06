@@ -158,48 +158,71 @@ public final class FinalAnswerPostProcessor {
             StringBuilder result = new StringBuilder(content.length());
             boolean cited = false;
             boolean appendix = false;
+            Set<String> citedMarkers = new HashSet<>();
             int from = 0;
             while (protectedSpans.find()) {
-                var prose = checkProse(content.substring(from, protectedSpans.start()), literalMarkers, appendix);
+                var prose = checkProse(content.substring(from, protectedSpans.start()), literalMarkers, appendix, cited, citedMarkers);
                 result.append(prose.content()).append(protectedSpans.group());
                 cited |= prose.hasProseCitation();
                 appendix |= SOURCE_APPENDIX.matcher(prose.content()).find();
                 from = protectedSpans.end();
             }
-            var prose = checkProse(content.substring(from), literalMarkers, appendix);
+            var prose = checkProse(content.substring(from), literalMarkers, appendix, cited, citedMarkers);
             return new CitationCheck(result.append(prose.content()).toString(), cited || prose.hasProseCitation());
         }
 
-        private CitationCheck checkProse(String prose, Set<String> literalMarkers, boolean inAppendix) {
+        private CitationCheck checkProse(String prose, Set<String> literalMarkers, boolean inAppendix,
+                boolean priorCited, Set<String> citedMarkers) {
             prose = REFERENCE_DEFINITION.matcher(prose).replaceAll("");
             var heading = SOURCE_APPENDIX.matcher(prose);
-            int appendix = inAppendix ? 0 : heading.find() ? heading.end() : prose.length();
+            int appendixStart = inAppendix ? 0 : heading.find() ? heading.start() : prose.length();
+            int appendix = inAppendix ? 0 : appendixStart < prose.length() ? heading.end() : prose.length();
             String body = prose.substring(0, appendix);
-            CitationCheck checked = checkLinks(body, literalMarkers, null);
+            CitationCheck checked = checkLinks(body, literalMarkers, null, citedMarkers);
             if (appendix == prose.length()) return checked;
+            boolean bodyCited = priorCited || checked.hasProseCitation();
             String appendixText = prose.substring(appendix);
             var rows = APPENDIX_ROW.matcher(appendixText);
-            StringBuilder result = new StringBuilder(checked.content());
+            StringBuilder keptRows = new StringBuilder();
+            StringBuilder result = new StringBuilder(checkLinks(
+                    prose.substring(0, bodyCited ? appendix : appendixStart), literalMarkers, null, null).content());
             int end = 0;
+            boolean hasRemainingAppendixContent = false;
             while (rows.find()) {
-                result.append(checkLinks(appendixText.substring(end, rows.start()), Set.of(), null).content());
+                String gap = checkLinks(appendixText.substring(end, rows.start()), Set.of(), null, null).content();
+                keptRows.append(gap);
+                if (!gap.isBlank()) hasRemainingAppendixContent = true;
                 String marker = rows.group(1);
-                String approved = sources.get(marker);
-                String row = checkLinks(rows.group(2), Set.of(), marker).content();
+                boolean markerCitedInBody = !citedMarkers.isEmpty() ? citedMarkers.contains(marker) : bodyCited;
+                String approved = bodyCited && markerCitedInBody ? sources.get(marker) : null;
+                String row = checkLinks(rows.group(2), Set.of(), approved == null ? null : marker, null).content();
                 row = APPENDIX_URL.matcher(row).replaceAll(match -> {
                     String url = match.group(2);
                     String destination = url.startsWith("<") && url.endsWith(">") ? url.substring(1, url.length() - 1) : url;
                     return Objects.equals(approved, destination) ? Matcher.quoteReplacement(match.group()) : "";
                 });
-                if (approved != null) result.append("- [").append(marker).append("] ");
-                if (!row.isBlank()) result.append(row.stripTrailing());
+                if (approved != null) {
+                    keptRows.append("- [").append(marker).append("] ");
+                    if (!row.isBlank()) keptRows.append(row.stripTrailing());
+                    hasRemainingAppendixContent = true;
+                }
                 end = rows.end();
             }
-            result.append(checkLinks(appendixText.substring(end), Set.of(), null).content());
+            String tail = checkLinks(appendixText.substring(end), Set.of(), null, null).content();
+            if (!tail.isBlank()) hasRemainingAppendixContent = true;
+            keptRows.append(tail);
+            if (!bodyCited && !hasRemainingAppendixContent) {
+                return new CitationCheck(result.toString().stripTrailing(), checked.hasProseCitation());
+            }
+            if (!bodyCited && !keptRows.toString().isBlank()) {
+                result.append(prose, appendixStart, appendix);
+            }
+            result.append(keptRows);
             return new CitationCheck(result.toString(), checked.hasProseCitation());
         }
 
-        private CitationCheck checkLinks(String text, Set<String> literals, String appendixMarker) {
+        private CitationCheck checkLinks(String text, Set<String> literals, String appendixMarker,
+                Set<String> citedMarkers) {
             StringBuilder result = new StringBuilder(text.length());
             var brackets = BRACKET.matcher(text);
             int end = 0;
@@ -221,6 +244,7 @@ public final class FinalAnswerPostProcessor {
                     if (source != null && source.equals(link.destination())) {
                         result.append(text, start, link.end());
                         cited = true;
+                        if (citedMarkers != null && boundMarker != null) citedMarkers.add(boundMarker);
                     } else result.append(inertLabel(label));
                     end = link.end();
                 } else if (link == null && reference.lookingAt()
@@ -231,6 +255,7 @@ public final class FinalAnswerPostProcessor {
                     if (source != null) {
                         result.append(text, start, suffix);
                         cited = true;
+                        if (citedMarkers != null && boundMarker != null) citedMarkers.add(boundMarker);
                     }
                 } else {
                     result.append(text, start, link == null ? suffix : link.end());

@@ -152,7 +152,7 @@ class AutoLearnTest(unittest.TestCase):
         return mocker.start()
 
     @staticmethod
-    def research_receipt(topic, day, cycle, retry=False, seen_papers=()):
+    def research_receipt(topic, day, cycle, retry=False, seen_papers=(), *, model=None):
         return {"ok": True, "run_id": f"fixture-{topic}-{cycle}"}
 
     def tick(self, state):
@@ -220,7 +220,7 @@ class AutoLearnTest(unittest.TestCase):
         results = [{"source_call_id": "s", "content": "Public results"},
                    {"source_call_id": "f", "content": "Public document"}]
         self.write(directory / "conversation.export",
-                   {"agent": {"model_name": "SWE-2 Max"},
+                   {"agent": {"model_name": "SWE-2.1 Max"},
                     "steps": [{"tool_calls": calls, "observation": {"results": results}}]})
         self.write(self.root / "data/agent-handoff/devin-sub" / run_id / "result.json",
                    {"status": "DONE", "evidenceCards": [row]})
@@ -289,7 +289,7 @@ class AutoLearnTest(unittest.TestCase):
     def test_concurrent_worker_respects_cycle_lock(self):
         started, release = threading.Event(), threading.Event()
 
-        def submit(topic, day, cycle, retry=False, seen_papers=()):
+        def submit(topic, day, cycle, retry=False, seen_papers=(), *, model=None):
             started.set()
             if not release.wait(5):
                 raise TimeoutError("fixture did not release launch")
@@ -811,7 +811,7 @@ class AutoLearnTest(unittest.TestCase):
             results = [{"source_call_id": "s", "content": "Public results"},
                        {"source_call_id": "f", "content": "Public document"}]
             self.write(directory / "conversation.export",
-                       {"agent": {"model_name": "SWE-2 Max"},
+                       {"agent": {"model_name": "SWE-2.1 Max"},
                         "steps": [{"tool_calls": calls, "observation": {"results": results}}]})
             self.write(self.root / "data/agent-handoff/devin-sub" / run_id / "result.json",
                        {"status": "DONE", "evidenceCards": rows})
@@ -889,7 +889,7 @@ class AutoLearnTest(unittest.TestCase):
                 workspace = Path(other)
                 started, release = threading.Event(), threading.Event()
 
-                def submit(topic, day, cycle, retry=False, seen_papers=()):
+                def submit(topic, day, cycle, retry=False, seen_papers=(), *, model=None):
                     started.set()
                     if not release.wait(5):
                         raise TimeoutError("fixture did not release launch")

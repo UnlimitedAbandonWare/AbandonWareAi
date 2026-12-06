@@ -2,6 +2,7 @@ package com.example.lms.service.rag.graph;
 
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.assist.MemoryEvidence;
 import com.example.lms.domain.ChatMessage;
 import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.search.TraceStore;
@@ -11,10 +12,12 @@ import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.ner.NamedEntityExtractor;
 import com.example.lms.service.rag.knowledge.UniversalContextLexicon;
 import com.example.lms.service.vector.DocumentChunkingService;
+import com.example.lms.vector.InMemoryVectorSnapshots;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -28,6 +31,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -53,6 +58,11 @@ public class GraphRagChunkingService {
     private GeneralGraphSourceAuthority sourceAuthority;
     @Autowired
     private com.example.lms.service.AttachmentSourceStore attachmentSources;
+    @Autowired(required = false)
+    private InMemoryVectorSnapshots vectorSnapshots;
+    @Autowired
+    @Qualifier("applicationTaskExecutor")
+    private Executor attachmentIndexExecutor;
 
     /** Only an explicitly consented, current typed source may enter the existing private indexes. */
     IngestReport ingestAttachmentSource(GeneralGraphScope scope, KgChunk.SourceRef reference,
@@ -92,21 +102,52 @@ public class GraphRagChunkingService {
             return IngestReport.disabled(sid,"attachment_units_invalid");
         }
         if(chunks.isEmpty())return IngestReport.disabled(sid,"attachment_no_body");
-        return sourceAuthority.withCurrentSource(scope,original.get(),current->{
+        String attachmentId = GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId());
+        List<VectorStoreService.VectorRecordReceipt> receipts = new ArrayList<>();
+        var result = sourceAuthority.withCurrentSource(scope,original.get(),current->{
             checkAttachmentCapture(budget, captureAllowed);
             Map<String,Object> backend=new LinkedHashMap<>();
             backend.put("meaningfulGate","source_verified");
             backend.put("semanticAttempts",0);
             backend.put("semanticExtraction","RULES_ONLY");
             var report = persistChunks(sid, "ATTACHMENT", chunks, BrainStateText.hash12(current.text()),
-                    backend, IngestOptions.defaults(), () -> checkAttachmentCapture(budget, captureAllowed));
-            String outcome=report.captureOutcome().toUpperCase(Locale.ROOT);
-            attachmentSources.recordIndex(GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId()),
-                reference.sourceRevision(),"SUCCEEDED".equals(outcome)?"READY":outcome,
+                    backend, IngestOptions.defaults(), () -> checkAttachmentCapture(budget, captureAllowed), receipts);
+            attachmentSources.recordIndex(scope, attachmentId, reference.sourceRevision(), report.attachmentGraphState(),
                 String.valueOf(report.backend().getOrDefault("vectorStatus","NOT_INDEXED")).toUpperCase(Locale.ROOT),
                 report.disabledReason());
             return report;
-        }).orElseGet(()->IngestReport.disabled(sid,"attachment_source_invalidated"));
+        });
+        result.ifPresent(report -> {
+            if (report.chunkCount() > 0 && receipts.size() == report.chunkCount()) {
+                trackAttachmentVectorWrites(scope, attachmentId, original.orElseThrow(), receipts);
+            }
+        });
+        return result.orElseGet(()->IngestReport.disabled(sid,"attachment_source_invalidated"));
+    }
+
+    private void trackAttachmentVectorWrites(GeneralGraphScope scope, String attachmentId, MemoryEvidence source,
+                                             List<VectorStoreService.VectorRecordReceipt> receipts) {
+        var completed = receipts.stream().map(VectorStoreService.VectorRecordReceipt::whenStored)
+                .toArray(CompletableFuture<?>[]::new);
+        CompletableFuture.allOf(completed).thenRunAsync(() -> {
+            var targets = receipts.stream().flatMap(receipt -> receipt.targets().keySet().stream()).toList();
+            boolean recognizedWriters = targets.stream().allMatch(target ->
+                    List.of("memory", "upstash", "pinecone").contains(target.writerId()));
+            Set<String> localIds = new LinkedHashSet<>();
+            targets.stream().filter(target -> "memory".equals(target.writerId()))
+                    .map(VectorStoreService.ReceiptTarget::id).forEach(localIds::add);
+            sourceAuthority.withCurrentSource(scope, source, current -> {
+                boolean persistent = recognizedWriters && (localIds.isEmpty()
+                        || vectorSnapshots != null && vectorSnapshots.checkpoint("routed", localIds));
+                attachmentSources.recordIndex(scope, attachmentId, current.sourceRevision(), null,
+                        persistent ? "READY" : "INDEXED", null);
+                return true;
+            });
+        }, attachmentIndexExecutor).exceptionally(failure -> {
+            log.warn("[AWX][rag-ingest][attachment-vector] status=state_write_failed failureClass={}",
+                    failure.getClass().getSimpleName());
+            return null;
+        });
     }
 
     private static void checkAttachmentCapture(TimeBudget budget, BooleanSupplier captureAllowed) {
@@ -357,12 +398,13 @@ public class GraphRagChunkingService {
             ChatRunExecutionContext.throwIfCancelled();
             TimeBudget budget = TimeBudgetContext.get();
             if (budget != null && budget.expired()) throw new CancellationException("attachment_budget_exhausted");
-        });
+        }, null);
     }
 
     private IngestReport persistChunks(String sessionId, String sourceTag, List<KgChunk> persistedChunks,
                                        String textHash, Map<String, Object> backend, IngestOptions options,
-                                       Runnable attachmentGuard) {
+                                       Runnable attachmentGuard,
+                                       List<VectorStoreService.VectorRecordReceipt> attachmentReceipts) {
         IngestOptions laneOptions = IngestOptions.safe(options);
         String normalizedSourceTag = normalizeSourceTag(sourceTag);
         if (persistedChunks.stream().anyMatch(c -> c == null || (!c.hasPrivateSource() && !c.isPublicManual()))) {
@@ -389,7 +431,7 @@ public class GraphRagChunkingService {
                 if ("ATTACHMENT".equals(normalizedSourceTag)) attachmentGuard.run();
                 vectorAttempts++;
                 try {
-                    enqueueVector(chunk, normalizedSourceTag, laneOptions);
+                    enqueueVector(chunk, normalizedSourceTag, laneOptions, attachmentReceipts);
                 } catch (Exception ex) {
                     traceSuppressed("vector.enqueue", ex);
                     vectorFailures++;
@@ -516,7 +558,8 @@ public class GraphRagChunkingService {
                 relationCount, neo4jWriteCount, textHash, disabledReason, backend);
     }
 
-    private void enqueueVector(KgChunk chunk, String sourceTag, IngestOptions options) {
+    private void enqueueVector(KgChunk chunk, String sourceTag, IngestOptions options,
+                               List<VectorStoreService.VectorRecordReceipt> attachmentReceipts) {
         if (chunk == null || vectorStoreService == null) {
             return;
         }
@@ -552,7 +595,13 @@ public class GraphRagChunkingService {
             meta.put("graphdb_manual_session_hash", BrainStateText.hash12(chunk.sessionId()));
             meta.put("raw_session_id_included", "false");
         }
-        vectorStoreService.enqueue(chunk.chunkId(), vectorSessionId, vectorText, meta);
+        if (attachmentReceipts == null) {
+            vectorStoreService.enqueue(chunk.chunkId(), vectorSessionId, vectorText, meta);
+        } else {
+            var receipt = vectorStoreService.enqueueWithReceipt(chunk.chunkId(), vectorSessionId, vectorText, meta);
+            if (receipt.targets().isEmpty()) throw new IllegalStateException(receipt.reasonCode());
+            attachmentReceipts.add(receipt);
+        }
     }
 
     private static String relationThumbnailVectorText(KgChunk chunk, Map<String, Object> meta) {
@@ -1166,6 +1215,14 @@ public class GraphRagChunkingService {
         public static IngestReport disabled(String sessionId, String reason) {
             return new IngestReport(false, safeSession(sessionId), "disabled", 0, 0, 0, 0, "",
                     reason, Map.of());
+        }
+
+        String attachmentGraphState() {
+            if (chunkCount > 0 && neo4jWriteCount == chunkCount && "written".equals(backend.get("neo4jStatus"))) {
+                return "READY";
+            }
+            return "succeeded".equals(captureOutcome()) ? "PARTIAL_INDEXED"
+                    : captureOutcome().toUpperCase(Locale.ROOT);
         }
 
         /** Queue acceptance and partial backend writes are not completed indexing. */

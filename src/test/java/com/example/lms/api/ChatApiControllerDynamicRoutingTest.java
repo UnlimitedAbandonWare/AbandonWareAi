@@ -208,12 +208,22 @@ class ChatApiControllerDynamicRoutingTest {
 
     @Test
     void directAndLiteSearchSettingsReachThePublicPrefetchDecision() {
-        var direct = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder().message("재귀 함수가 뭐야?").build());
-        assertFalse(direct.isUseWebSearch());
-        assertEquals(Boolean.FALSE, direct.getAlwaysSearchNaverBrave());
-        assertFalse(controller.decidePublicWebSearch(direct, SearchMode.AUTO, true, 5));
-        assertEquals("DIRECT_ANSWER", TraceStore.get("rag.dynamic.route"));
-        assertNotNull(TraceStore.get("rag.dynamic.routeReason"));
+        var greeting = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder().message("안녕하세요").build());
+        assertFalse(greeting.isUseWebSearch());
+        assertEquals(Boolean.FALSE, greeting.getAlwaysSearchNaverBrave());
+        assertFalse(controller.decidePublicWebSearch(greeting, SearchMode.AUTO, true, 5));
+
+        var optOut = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder().message("웹 검색하지 마. 재귀 함수가 뭐야?").build());
+        assertFalse(optOut.isUseWebSearch());
+        assertEquals(Boolean.FALSE, optOut.getAlwaysSearchNaverBrave());
+        assertFalse(controller.decidePublicWebSearch(optOut, SearchMode.AUTO, true, 5));
+
+        var lightConcept = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder().message("재귀 함수가 뭐야?").build());
+        assertTrue(lightConcept.isUseWebSearch());
+        assertEquals(Boolean.FALSE, lightConcept.getAlwaysSearchNaverBrave());
+        assertTrue(controller.decidePublicWebSearch(lightConcept, SearchMode.AUTO, true, 5));
+        assertEquals("LITE_RAG", TraceStore.get("rag.dynamic.route"));
+        assertEquals("default_public_auto_light_search", TraceStore.get("rag.dynamic.routeReason"));
 
         var lite = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
                 .message("What is the population of Tallinn?").build());
@@ -233,15 +243,47 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
-    void publicAutoConceptQueryWithUiUseWebSearchTrueStillRoutesToDirectAnswer() {
-        var routed = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
+    void publicAutoConceptQueryWithExplicitGeneralOnlyStaysDirectWhileDefaultConceptUsesLightSearch() {
+        var explicitOnly = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
+                .message("다형성의 정의를 일반적인 개념으로 두 문장만 설명해줘. 최신 정보나 외부 검색이 꼭 필요한 주제는 아니야.")
+                .searchMode(SearchMode.AUTO)
+                .useWebSearch(true)
+                .useRag(true)
+                .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, true))
+                .build());
+        assertFalse(explicitOnly.isUseWebSearch());
+        assertEquals(Boolean.FALSE, explicitOnly.getAlwaysSearchNaverBrave());
+
+        var lightRouted = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
                 .message("이진 탐색 트리와 해시 테이블의 시간 복잡도 차이를 간단히 설명해줘")
                 .searchMode(SearchMode.AUTO)
                 .useWebSearch(true)
                 .useRag(true)
                 .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, true))
                 .build());
-        assertFalse(routed.isUseWebSearch());
-        assertEquals(Boolean.FALSE, routed.getAlwaysSearchNaverBrave());
+        assertTrue(lightRouted.isUseWebSearch());
+        assertEquals(Boolean.FALSE, lightRouted.getAlwaysSearchNaverBrave());
+    }
+
+    @Test
+    void explicitUseVerificationDoesNotForceWebSearchForGreetingsOrArithmeticInAutoMode() {
+        for (String prompt : List.of("안녕하세요", "17 * 24는?", "17 곱하기 24는?")) {
+            var verifiedDirect = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
+                    .message(prompt)
+                    .searchMode(SearchMode.AUTO)
+                    .useVerification(true)
+                    .build());
+            assertFalse(verifiedDirect.isUseWebSearch(), "Expected direct answer without web prefetch for: " + prompt);
+            assertFalse(controller.decidePublicWebSearch(verifiedDirect, SearchMode.AUTO, true, 5),
+                    "Expected decidePublicWebSearch=false for: " + prompt);
+        }
+
+        var verifiedFactQuestion = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
+                .message("OpenAI 최신 공식 가격을 확인해 줘")
+                .searchMode(SearchMode.AUTO)
+                .useVerification(true)
+                .build());
+        assertTrue(verifiedFactQuestion.isUseWebSearch());
+        assertTrue(controller.decidePublicWebSearch(verifiedFactQuestion, SearchMode.AUTO, true, 5));
     }
 }

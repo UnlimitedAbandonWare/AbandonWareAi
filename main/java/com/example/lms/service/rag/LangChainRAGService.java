@@ -237,10 +237,6 @@ public class LangChainRAGService {
         final java.util.concurrent.atomic.AtomicInteger responses = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger();
         volatile boolean unconfirmed;
-        void finish(int raw, int kept, String failureClass) {
-            finish(raw, kept, failureClass, null);
-        }
-
         void finish(int raw, int kept, String failureClass, String skipReason) {
             int attempted = attempts.get(), received = responses.get();
             String outcome = attempted == 0 ? "NOT_RUN"
@@ -289,7 +285,12 @@ public class LangChainRAGService {
     private static void traceVectorRetrievalResult(VectorRetrievalObservation observation,
             int raw, int kept, String emptyReason, String failureClass) {
         traceVectorRetrievalResult(raw, kept, emptyReason, failureClass);
-        observation.finish(raw, kept, failureClass);
+        String skipReason = switch (failureClass) {
+            case "provider_disabled" -> "rag_disabled";
+            case "budget" -> "request_budget_low";
+            default -> null;
+        };
+        observation.finish(raw, kept, failureClass, skipReason);
     }
 
     private static void traceVectorFilterRelaxed(String key) {
@@ -411,7 +412,9 @@ public class LangChainRAGService {
         TraceStore.put("vector.budget.workerFinishedAtReturn", finished);
         if (!"completed".equals(reason)) {
             traceVectorRetrievalResult(0, 0, reason, "budget");
-            if (call == null || !call.started.get()) new VectorRetrievalObservation().finish(0, 0, "budget");
+            if (call == null || !call.started.get()) {
+                new VectorRetrievalObservation().finish(0, 0, "budget", "request_budget_low");
+            }
         }
     }
 

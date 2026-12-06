@@ -203,6 +203,14 @@ class DigestFlagTests(unittest.TestCase):
         self.assertEqual(row["primaryCommand"], doc["primaryCommand"])
         self.assertEqual(row["executionStatus"], "NOT_RUN")
 
+        for match_status in ("static-and-atf-no-match", "static-no-match-atf-hit"):
+            populated = dict(doc, intent="goal-asset-preservation", matchStatus=match_status,
+                             skill={"name": "demo1-goal-asset-preservation", "exists": True})
+            with unittest.mock.patch.object(dot_tool_pick, "pick", return_value=populated):
+                pop_row = vp.check_tool_pick(ROOT, "asset preservation inventory")
+            self.assertEqual(pop_row["skill"], "demo1-goal-asset-preservation")
+            self.assertEqual(pop_row["routeSource"], "router-fallback")
+
     def test_tool_pick_route_source_static_and_none(self):
         import dot_tool_pick
         static_doc = {

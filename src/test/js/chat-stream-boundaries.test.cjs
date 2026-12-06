@@ -519,6 +519,51 @@ test('explicit concurrent user Stop posts the exact cancel once after transport 
   assert.equal(s.observed.acks,0);
 });
 
+test('submissions distinguish inherited RAG from an explicit lane request',()=>{
+  const useRag = {checked:true,dataset:{}};
+  const context = vm.createContext({dom:{useRag},modelSelectionPayload:()=>({})});
+  loadFunctions(context,'snapshotChatSubmission');
+  const wire = () => JSON.parse(JSON.stringify(context.snapshotChatSubmission('synthetic question')));
+
+  assert.equal(Object.hasOwn(wire(),'useRag'),false,'checked defaults must leave the decision to the server');
+  useRag.dataset.ragExplicit = 'true';
+  assert.equal(wire().useRag,true,'an explicit ON requires the RAG lane');
+  useRag.checked = false;
+  assert.equal(wire().useRag,false,'an unchecked control disables RAG');
+});
+
+test('a restored conversation does not inherit a different conversation’s explicit RAG choice',()=>{
+  const useRag = {checked:true,dataset:{ragExplicit:'true'}};
+  const context = vm.createContext({
+    dom:{useRag}, modelSelectionPayload:()=>({}), localControlOverrideActive:false,
+    restoredSessionModel:()=>null, restoredSelectionMode:()=>null,
+    restoredSessionSetting:(settings,key)=>settings[key],
+    restoredSessionBoolean:value=>value ?? null, syncControlStatus(){}, markControlHydrationReady(){}
+  });
+  loadFunctions(context,'applyRestoredSessionSettings','snapshotChatSubmission');
+  context.applyRestoredSessionSettings({settings:{useRag:true}},{source:'session-list'});
+  const request = JSON.parse(JSON.stringify(context.snapshotChatSubmission('synthetic question')));
+  assert.equal(Object.hasOwn(request,'useRag'),false);
+});
+
+test('a legacy conversation inherits the owner RAG default when its stored setting is absent',()=>{
+  for (const ownerDefault of [true, false]) {
+    const useRag = {checked:!ownerDefault,defaultChecked:ownerDefault,dataset:{ragExplicit:'true'}};
+    const context = vm.createContext({
+      dom:{useRag}, modelSelectionPayload:()=>({}), localControlOverrideActive:false,
+      restoredSessionModel:()=>null, restoredSelectionMode:()=>null,
+      restoredSessionSetting:(settings,key)=>settings[key],
+      restoredSessionBoolean:value=>value ?? null, syncControlStatus(){}, markControlHydrationReady(){}
+    });
+    loadFunctions(context,'applyRestoredSessionSettings','snapshotChatSubmission');
+    context.applyRestoredSessionSettings({settings:{}},{source:'session-list'});
+    const request = JSON.parse(JSON.stringify(context.snapshotChatSubmission('synthetic question')));
+    assert.equal(useRag.checked,ownerDefault);
+    assert.equal(request.useRag,ownerDefault ? undefined : false);
+    assert.equal(useRag.dataset.ragExplicit,undefined);
+  }
+});
+
 test('submission retains its settings and context while previous cancellation is pending',async(t)=>{
   const harness=fs.readFileSync('scripts/chat_ui_stream_contract_tests.js','utf8');
   const fixtureEnd=harness.indexOf('const script = fs.readFileSync(');

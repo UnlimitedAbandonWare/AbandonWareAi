@@ -88,14 +88,12 @@ class DevinSearchPluginPolicyTests(unittest.TestCase):
         delegate = next(call for call in bridge.calls if call[0] == "delegate")
         self.assertEqual(delegate[delegate.index("--model") + 1], "swe-2-1-max")
 
-    def test_legacy_free_switchback_requires_explicit_operator_override(self):
+    def test_inactive_model_is_refused_even_when_explicitly_requested(self):
         for model in ("swe-2-max", "swe-2-flash-max"):
             with self.subTest(model=model):
                 rc, bridge, outputs = self.run_cli("--model", model)
-                self.assertEqual(rc, 0)
-                self.assertEqual(outputs[0]["trace"]["requestedModel"], model)
-                delegate = next(call for call in bridge.calls if call[0] == "delegate")
-                self.assertEqual(delegate[delegate.index("--model") + 1], model)
+                self.assertEqual(rc, 2)
+                self.assertFalse(bridge.calls)
 
     def test_paid_lightning_fast_cloud_and_unknown_models_are_blocked(self):
         blocked = (

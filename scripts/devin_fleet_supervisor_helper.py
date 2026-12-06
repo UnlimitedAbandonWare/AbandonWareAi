@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+import zlib
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -230,11 +231,24 @@ def compute_dynamic_interval(
     idle_streak: int,
     min_sec: int = 60,
     max_sec: int = 120,
+    *,
+    fair_share_waiting: bool = False,
+    jitter_key: str = "",
 ) -> tuple[int, str, int, str]:
-    """Adjust polling interval dynamically between 60s and 120s based on state changes."""
+    """Adjust polling interval dynamically between 60s and 120s based on state changes.
+
+    When ``fair_share_waiting`` is True (Mode C fair-share active with runnable READY demand and
+    positive provider capacity), uses a jittered 12-15s refill cadence to reclaim freed seats
+    quickly without speculative cap overshoot.
+    """
     lo = max(1, int(min_sec))
     hi = max(lo, int(max_sec))
     sig = state_signature(jobs, status)
+    if fair_share_waiting and (counts.get("ready", 0) > 0 or counts.get("submitting", 0) > 0):
+        jitter = (zlib.crc32(f"{jitter_key}:{sig}:{idle_streak}".encode("utf-8")) % 4) if jitter_key else 0
+        fast_iv = min(lo, max(2, 12 + int(jitter)))
+        next_streak = 0 if (prev_signature is None or sig != prev_signature) else int(idle_streak) + 1
+        return fast_iv, sig, next_streak, "fair_share_fast_refill"
     if prev_signature is not None and sig != prev_signature:
         return lo, sig, 0, "state_transition"
     streak = 0 if prev_signature is None else int(idle_streak) + 1
@@ -446,7 +460,7 @@ def project_progress_manifest_digest(manifest_path: Path, supervisor_path: Path 
                   and counts.get("unrepairedFailures", counts["failedVerdict"]) == 0)
     status = resolve_progress_status(doc, ready_done, stages)
     if decision_since is not None:
-        if doc.get("schema") != "devin-fleet-progress/v1" or doc.get("executionOwner") != "codex":
+        if doc.get("schema") != "devin-fleet-progress/v1" or doc.get("executionOwner") not in ("codex", "agy"):
             return {"ok": False, "reason": "decision-requires-codex-progress-manifest"}
         return _progress_decision(manifest_path, doc, jobs, counts, sup, status, decision_since)
     rows = []
@@ -755,7 +769,11 @@ def finalize_progress_manifest(
     if not dry_run and all_terminal:
         try:
             from scripts.orch.dyn import bridges as _dyn_bridges
-            _dyn_bridges.record_progress_outcomes_to_store(doc, repo_root=root)
+            # Record raw capability telemetry on terminal runs, but only refresh live allocation_strategy.json
+            # when finalization is receipt-verified (all_accepted and receipts_ok).
+            _dyn_bridges.record_progress_outcomes_to_store(
+                doc, repo_root=root, refresh_strategy=bool(ok)
+            )
         except Exception:
             pass
     out = {
@@ -895,8 +913,13 @@ def compute_dynamic_devin_budget(
     hysteresis_samples: list[dict[str, float]] | None = None,
     prev_throttled: bool | None = None,
     pending_p0_count: int = 0,
+    fair_share_ceiling: int | None = None,
 ) -> dict[str, Any]:
-    """Scale Devin concurrency dynamically by CPU, RAM, Disk I/O, hysteresis deadbands, and provider capacity."""
+    """Scale Devin concurrency dynamically by CPU, RAM, Disk I/O, hysteresis deadbands, and provider capacity.
+
+    ``fair_share_ceiling`` (agy5 B1) bounds this fleet's own in-flight ceiling by its cross-fleet
+    max-min share; ``None`` keeps the previous single-fleet behaviour exactly.
+    """
     req = max(1, min(FREE_MODEL_CEILING, int(requested_slots or FREE_MODEL_CEILING)))
     cap_doc = live_capacity if isinstance(live_capacity, dict) else {}
     host = host_resources if isinstance(host_resources, dict) else {}
@@ -909,6 +932,11 @@ def compute_dynamic_devin_budget(
         provider_headroom = max(0, min(provider_cap, FREE_MODEL_CEILING - peer))
     else:
         provider_headroom = max(0, provider_cap - peer)
+    fair_limited = False
+    if fair_share_ceiling is not None:
+        fair_cap = max(0, int(fair_share_ceiling))
+        if fair_cap < provider_headroom:
+            provider_headroom, fair_limited = fair_cap, True
 
     cpu = host.get("cpuPercent")
     ram = host.get("freeRamGB")
@@ -934,10 +962,11 @@ def compute_dynamic_devin_budget(
                 if float(ram) < min_free_ram_gb:
                     ram = min_free_ram_gb
 
-    ram_slots = FREE_MODEL_CEILING if ram is None else max(0, int(float(ram) // max(1.0, float(min_free_ram_gb))))
+    # Native admission rechecks the host-wide RAM floor before each start.
+    ram_slots = 0 if ram is not None and float(ram) < min_free_ram_gb else FREE_MODEL_CEILING
 
     adjustments: list[str] = []
-    if provider_headroom == 0:
+    if provider_headroom == 0 and not fair_limited:
         eff = 0
         reason = str(cap_doc.get("reason") or ("peer_pool_occupied" if provider_cap > 0 and peer > 0 else "provider_cap_zero"))
         throttled = True
@@ -948,6 +977,11 @@ def compute_dynamic_devin_budget(
     elif cpu is not None and float(cpu) >= float(cpu_hard):
         eff, reason, throttled = 0, "cpu_wait", True
         adjustments.append("SOL_62_TAKEOVER_P0" if pending_ready_count > 0 else "DEFER_ADMISSION_NO_DUPLICATE")
+    elif provider_headroom == 0:
+        # Host is healthy and peers hold the shared pool fairly: defer, never stampede SOL takeover.
+        # Real host/provider holds above keep precedence so their reason and fallback path stay visible.
+        eff, reason, throttled = 0, "fair_share_wait", True
+        adjustments.append("DEFER_ADMISSION_NO_DUPLICATE")
     elif cpu is None or ram is None:
         eff, reason, throttled = min(req, provider_headroom, ram_slots, 2), "host_metrics_unobserved", True
         adjustments.append("HOST_METRICS_UNOBSERVED_CAP")
@@ -963,7 +997,7 @@ def compute_dynamic_devin_budget(
             adjustments.append("STAGGER_WORKTREE_IO")
         else:
             eff, reason, throttled = bound, "headroom_ok", False
-            if peer > 0 and provider_headroom < min(req, ram_slots):
+            if (peer > 0 or fair_limited) and provider_headroom < min(req, ram_slots):
                 adjustments.append("SHARED_POOL_COEXISTENCE")
 
     if prev_effective_slots is not None and not throttled and eff > int(prev_effective_slots):
@@ -988,5 +1022,700 @@ def compute_dynamic_devin_budget(
         "freeRamGB": ram,
         "diskBusyPercent": disk,
         "recommendedRoleAdjustments": adjustments,
+        **({"fairShareCeiling": int(fair_share_ceiling), "fairShareLimited": fair_limited,
+            # True only when fairness (not host/provider pressure) set this tick's ceiling.
+            "fairShareBinding": bool(fair_limited and reason in {"fair_share_wait", "headroom_ok"}
+                                     and "GRADUAL_RAMP_UP" not in adjustments)}
+           if fair_share_ceiling is not None else {}),
     }
 
+
+# ---------------------------------------------------------------------------
+# agy5 B1: cross-fleet (cross-session) max-min fair share of the single Devin pool.
+# Every fleet supervisor computes the same deterministic allocation from the shared
+# fleet-progress files, so N concurrent Antigravity/Codex sessions converge on
+# ceil-free fair shares without a new queue, daemon, or dispatcher change.
+# ---------------------------------------------------------------------------
+FAIR_SHARE_ENV = "AWX_FLEET_FAIR_SHARE"
+FAIR_SHARE_MODE_ENV = "AWX_FLEET_FAIR_SHARE_MODE"
+PEER_FLEET_FRESH_SEC = 600
+EYE_SNAPSHOT_FRESH_SEC = 180
+FLEET_INFLIGHT_STAGES = frozenset({"ACTIVE", "UNOBSERVED", "SUBMITTING"})
+FAIR_SHARE_ROTATION_SEC = 600
+FAIR_SHARE_LEASE_TTL_SEC = 45.0
+_PEER_GLOBS = (
+    "devin-fleet/*.fleet-progress.json",
+    "codex-autonomy/*/*.fleet-progress.json",
+    "*/*.fleet-progress.json",
+    "agy-campaigns/*/waves/*.fleet-progress.json",
+)
+_SUPERVISOR_LIVE = frozenset({"RUNNING", "STARTING", "WAITING", "IDLE"})
+FAIR_SHARE_PREFETCH = 0  # Mode C: strict zero cap/epoch overshoot; fast refill replaces prefetch
+FAIR_SHARE_PREFETCH_MODE_B = 1  # Preserved V1 Mode B baseline for A/B/C comparison
+
+
+def fair_share_enabled() -> bool:
+    """Opt-in (default OFF) until SOL-5 live acceptance; set AWX_FLEET_FAIR_SHARE=1 to enable."""
+    return str(os.environ.get(FAIR_SHARE_ENV, "0")).strip().lower() in {"1", "on", "true", "yes"}
+
+
+def fair_share_mode() -> str:
+    """Return 'B' (V1 v4 static+prefetch) or 'C' (V2 dynamic runnable+LRU+lease, default)."""
+    raw = str(os.environ.get(FAIR_SHARE_MODE_ENV, "C")).strip().upper()
+    return "B" if raw == "B" else "C"
+
+
+def _job_deps_runnable(name: str, deps_map: dict[str, dict[str, str]] | None, jobs: dict[str, Any]) -> bool:
+    if not deps_map or name not in deps_map:
+        return True
+    req = deps_map.get(name) or {}
+    for ref, expected in req.items():
+        if str(ref).startswith("crosswave:"):
+            continue
+        parent = jobs.get(ref) if isinstance(jobs, dict) else None
+        actual = str((parent or {}).get("stage") or "").upper()
+        if actual != str(expected or "PASS").upper():
+            return False
+    return True
+
+
+def fleet_job_demand(
+    jobs: dict[str, Any] | None,
+    slots: int | None = None,
+    *,
+    dependencies: dict[str, dict[str, str]] | None = None,
+    specs_by_name: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, int]:
+    """Own in-flight Devin jobs, OS-running jobs, and runnable READY backlog.
+
+    - ``os_running`` excludes ``PENDING``, ``DISPATCHING``, and ``SUBMITTING`` jobs so queued
+      submissions are never subtracted from ``observed_headless`` when ``own_running`` is unknown.
+    - ``dependencies`` excludes downstream ``READY`` tasks whose parents have not yet satisfied
+      their required stage so non-runnable DAG tails never hoard capacity from runnable peers.
+    - ``p0_ready`` counts runnable critical-path / high-priority (priority <= 1) READY tasks.
+    """
+    inflight = os_running = ready = dep_blocked = p0_ready = served = 0
+    job_map = jobs or {}
+    dep_parents: set[str] = set()
+    if dependencies:
+        for child, refs in dependencies.items():
+            st_child = str((job_map.get(child) or {}).get("stage") or "").upper()
+            if st_child not in {"PASS", "SKIPPED", "FAIL"}:
+                for ref in (refs or {}):
+                    if not str(ref).startswith("crosswave:"):
+                        dep_parents.add(ref)
+    for name, job in job_map.items():
+        if not isinstance(job, dict):
+            continue
+        stage = job.get("stage")
+        if stage in FLEET_INFLIGHT_STAGES and job.get("executor") != "sol62_fallback":
+            inflight += 1
+            if stage == "ACTIVE":
+                if "state" in job:
+                    if str(job.get("state") or "").upper() == "RUNNING":
+                        os_running += 1
+                elif job.get("started") is not False:
+                    os_running += 1
+        elif stage == "READY":
+            if "model" in str(job.get("blockerReason") or "").lower():
+                continue
+            if job.get("dependencyHolds") or not _job_deps_runnable(str(name), dependencies, job_map):
+                dep_blocked += 1
+                continue
+            ready += 1
+            spec = (specs_by_name or {}).get(str(name)) or {}
+            prio = job.get("priority", spec.get("priority", 2))
+            try:
+                is_p0 = int(prio) <= 1
+            except (TypeError, ValueError):
+                is_p0 = False
+            if is_p0 or str(name) in dep_parents:
+                p0_ready += 1
+        elif job.get("started"):
+            served += 1
+    demand = inflight + ready
+    if slots:
+        demand = min(demand, max(inflight, int(slots)))
+    return {
+        "inflight": inflight,
+        "os_running": os_running,
+        "ready": ready,
+        "dep_blocked": dep_blocked,
+        "p0_ready": p0_ready,
+        "demand": demand,
+        "served": served,
+    }
+
+
+def _rotation_key(key: str, epoch: int) -> str:
+    return hashlib.sha256(f"{key}:{epoch}".encode("utf-8")).hexdigest()
+
+
+def fair_share_allocation(
+    capacity: int,
+    inflight: dict[str, int],
+    demand: dict[str, int],
+    *,
+    rotation_epoch: int | None = None,
+    served: dict[str, int] | None = None,
+    last_grant_seq: dict[str, int] | None = None,
+    p0_ready: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """Progressive filling without preemption.
+
+    When ``last_grant_seq`` is supplied (Mode C), ties break by monotonic LRU grant sequence
+    (guaranteeing every active group is served within <= N single-seat returns regardless of
+    historical solo borrow counts), then by runnable P0/critical-path presence, then stable id.
+    When ``last_grant_seq`` is None, preserves V1 ``served`` + optional ``rotation_epoch`` tie-breaking.
+    """
+    alloc = {k: max(0, int(inflight.get(k) or 0)) for k in demand}
+    want = {k: max(alloc[k], int(demand.get(k) or 0)) for k in demand}
+    srv = dict(served or {})
+    p0 = p0_ready or {}
+    tie = (lambda x: x) if rotation_epoch is None else (lambda x: _rotation_key(x, int(rotation_epoch)))
+    base_lgs = {k: max(0, int(last_grant_seq.get(k) or 0)) for k in demand} if last_grant_seq is not None else None
+    contested_winners: list[str] = []
+    remaining = max(0, int(capacity or 0)) - sum(alloc.values())
+    while remaining > 0:
+        cands = [k for k in want if alloc[k] < want[k]]
+        if not cands:
+            break
+        if base_lgs is not None:
+            k = min(
+                cands,
+                key=lambda x: (
+                    alloc[x],
+                    base_lgs.get(x, 0),
+                    -(1 if int(p0.get(x) or 0) > 0 else 0),
+                    tie(x),
+                ),
+            )
+            min_a = alloc[k]
+            tied_count = sum(1 for x in cands if alloc[x] == min_a)
+            if remaining < tied_count:
+                contested_winners.append(k)
+            alloc[k] += 1
+        else:
+            k = min(
+                cands,
+                key=lambda x: (
+                    alloc[x],
+                    int(srv.get(x) or 0),
+                    -(1 if int(p0.get(x) or 0) > 0 else 0),
+                    tie(x),
+                ),
+            )
+            alloc[k] += 1
+            srv[k] = int(srv.get(k) or 0) + 1
+        remaining -= 1
+    if last_grant_seq is not None and base_lgs is not None:
+        next_seq = max(base_lgs.values(), default=0)
+        for w in contested_winners:
+            next_seq += 1
+            base_lgs[w] = next_seq
+        last_grant_seq.update(base_lgs)
+    return alloc
+
+
+def supervisor_running(manifest: Path | str, *, fresh_sec: int = PEER_FLEET_FRESH_SEC,
+                       now_epoch: float | None = None) -> int | None:
+    """Native running count from the manifest's fresh live supervisor state, else None."""
+    import time as _time
+
+    m = Path(manifest)
+    st = m.with_name(m.name + ".supervisor") / "state.json"
+    try:
+        if (_time.time() if now_epoch is None else float(now_epoch)) - st.stat().st_mtime > fresh_sec:
+            return None
+        doc = json.loads(st.read_text(encoding="utf-8-sig")) or {}
+        if "pid" in doc and doc.get("pid") is not None and not pid_alive(doc.get("pid"), doc.get("pidStart")):
+            return None
+        counts = doc.get("counts") or {}
+        return max(0, int(counts.get("running") or 0))  # DISPATCHING has no PID yet: not OS-visible
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _supervisor_dead(manifest: Path) -> bool:
+    """True when the manifest's supervisor record has a dead PID or non-live status."""
+    st = manifest.with_name(manifest.name + ".supervisor") / "state.json"
+    try:
+        doc = json.loads(st.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False  # no supervisor record: rely on mtime freshness only
+    if not isinstance(doc, dict):
+        return False
+    if "pid" in doc and doc.get("pid") is not None:
+        if not pid_alive(doc.get("pid"), doc.get("pidStart")):
+            return True
+    status = str(doc.get("status") or "").upper()
+    return status not in _SUPERVISOR_LIVE
+
+
+def _canonical_handoff_root(manifest: Path) -> Path | None:
+    """data/agent-handoff root when ``manifest`` sits in a known live layout, else None (tests/tmp)."""
+    handoff = manifest.parent
+    while handoff.name and handoff.name != "agent-handoff" and handoff.parent != handoff:
+        handoff = handoff.parent
+    if handoff.name != "agent-handoff":
+        return None
+    try:
+        rel = manifest.relative_to(handoff)
+    except ValueError:
+        return None
+    return handoff if any(rel.match(pattern) and len(rel.parts) == len(Path(pattern).parts)
+                          for pattern in _PEER_GLOBS) else None
+
+
+def read_peer_fleet_demand(
+    self_path: Path | str,
+    roots: list[Path] | None = None,
+    *,
+    fresh_sec: int = PEER_FLEET_FRESH_SEC,
+    now_epoch: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Demand of other live fleets from their progress files (read-only).
+
+    Skips self, files older than ``fresh_sec``, unreadable files, idle fleets and fleets whose
+    supervisor record proves it stopped. ``roots`` are scanned flat (tests); by default the
+    ``data/agent-handoff`` tree is scanned with the known manifest layouts.
+    """
+    import time as _time
+
+    me = Path(self_path)
+    try:
+        me = me.resolve()
+    except OSError:
+        pass
+    now = _time.time() if now_epoch is None else float(now_epoch)
+    files: list[Path] = []
+    if roots is not None:
+        for root in roots:
+            files.extend(Path(root).glob("*.fleet-progress.json"))
+    else:
+        handoff = _canonical_handoff_root(me)
+        if handoff is None:
+            files.extend(me.parent.glob("*.fleet-progress.json"))
+        else:
+            for pattern in _PEER_GLOBS:
+                files.extend(handoff.glob(pattern))
+    peers: dict[str, dict[str, Any]] = {}
+    seen: set[Path] = set()
+    for f in files:
+        try:
+            rf = f.resolve()
+            if rf == me or rf in seen:
+                continue
+            seen.add(rf)
+            age = now - f.stat().st_mtime
+            if age > fresh_sec:
+                continue
+            doc = json.loads(f.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+            continue
+        dem = fleet_job_demand(doc["jobs"], doc.get("slots"))
+        if dem["demand"] <= 0 or _supervisor_dead(f):
+            continue
+        fid = fleet_identity(f)
+        group = str(doc.get("orchestrationSession") or doc.get("campaignId") or fid)
+        run = supervisor_running(f, fresh_sec=fresh_sec, now_epoch=now)
+        peers[fid] = {
+            **dem,
+            "running": dem["os_running"] if run is None else min(run, dem["inflight"]),
+            "group": group,
+            "ageSec": round(max(0.0, age), 1),
+        }
+    return peers
+
+
+def fleet_identity(manifest: Path | str) -> str:
+    """Collision-free fleet id: bare stem in devin-fleet, '<campaign>/waves:<stem>' for campaign
+    waves, else '<parent>:<stem>'."""
+    p = Path(manifest)
+    stem = p.name[: -len(".fleet-progress.json")] if p.name.endswith(".fleet-progress.json") else p.name
+    if p.parent.name in {"devin-fleet", ""}:
+        return stem
+    if p.parent.name == "waves":
+        return f"{p.parent.parent.name}/waves:{stem}"
+    return f"{p.parent.name}:{stem}"
+
+
+def read_observed_headless(snapshot_path: Path | str | None = None, *, fresh_sec: int = EYE_SNAPSHOT_FRESH_SEC,
+                           now_epoch: float | None = None) -> int | None:
+    """Headless Devin count from a fresh agent-eye snapshot (read-only); None when unavailable."""
+    import time as _time
+
+    p = Path(snapshot_path) if snapshot_path else Path(__file__).resolve().parent.parent / "var" / "agent-eye" / "snapshot.json"
+    try:
+        if (_time.time() if now_epoch is None else float(now_epoch)) - p.stat().st_mtime > fresh_sec:
+            return None
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+        val = (doc.get("admission") or {}).get("providerObservedHeadless")
+        return None if val is None else max(0, int(val))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _compute_group_member_ceiling(
+    *,
+    self_id: str,
+    self_group: str,
+    own: dict[str, int],
+    peers: dict[str, dict[str, Any]],
+    buffered: int,
+    epoch: int | None,
+    use_lgs: bool,
+    group_lgs: dict[str, int] | None,
+    member_lgs: dict[str, int] | None,
+) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
+    g_inflight: dict[str, int] = {self_group: own["inflight"]}
+    g_demand: dict[str, int] = {self_group: own["demand"]}
+    g_served: dict[str, int] = {self_group: own["served"]}
+    g_p0: dict[str, int] = {self_group: own.get("p0_ready", 0)}
+    members: dict[str, dict[str, tuple[int, int, int, int]]] = {
+        self_group: {self_id: (own["inflight"], own["demand"], own["served"], own.get("p0_ready", 0))}
+    }
+    for k, v in peers.items():
+        g = str(v.get("group") or k)
+        inf = max(0, int(v.get("inflight") or 0))
+        dem = max(inf, int(v.get("demand") or 0))
+        srv = max(0, int(v.get("served") or 0))
+        p0c = max(0, int(v.get("p0_ready") or 0))
+        g_inflight[g] = g_inflight.get(g, 0) + inf
+        g_demand[g] = g_demand.get(g, 0) + dem
+        g_served[g] = g_served.get(g, 0) + srv
+        g_p0[g] = g_p0.get(g, 0) + p0c
+        members.setdefault(g, {})[k] = (inf, dem, srv, p0c)
+    alloc = fair_share_allocation(
+        buffered,
+        g_inflight,
+        g_demand,
+        rotation_epoch=epoch,
+        served=g_served,
+        last_grant_seq=group_lgs if use_lgs else None,
+        p0_ready=g_p0 if use_lgs else None,
+    )
+    mine = members[self_group]
+    sub = fair_share_allocation(
+        alloc[self_group],
+        {k: v[0] for k, v in mine.items()},
+        {k: v[1] for k, v in mine.items()},
+        rotation_epoch=epoch,
+        served={k: v[2] for k, v in mine.items()},
+        last_grant_seq=member_lgs if use_lgs else None,
+        p0_ready={k: v[3] for k, v in mine.items()} if use_lgs else None,
+    )
+    ceiling = max(own["inflight"], min(own["demand"], sub[self_id]))
+    return int(ceiling), alloc, sub, g_demand
+
+
+def _lease_peer_alive(
+    fid: str,
+    frec: dict[str, Any],
+    live_peers: dict[str, dict[str, Any]],
+    leases_rec: dict[str, dict[str, Any]],
+    *,
+    peers_explicit: bool,
+) -> bool:
+    mpath_raw = str(frec.get("manifestPath") or "").strip()
+    if mpath_raw:
+        mp = Path(mpath_raw)
+        if _supervisor_dead(mp):
+            return False
+        if not peers_explicit and mp.is_file() and fid not in live_peers:
+            return False
+    spid = frec.get("supervisorPid")
+    if spid is not None and not pid_alive(spid):
+        return False
+    if fid not in live_peers and fid not in leases_rec:
+        return False
+    return True
+
+
+def sync_fair_share_inflight(
+    self_path: Path | str,
+    jobs: dict[str, Any],
+    *,
+    slots: int | None = None,
+    dependencies: dict[str, dict[str, str]] | None = None,
+    specs_by_name: dict[str, dict[str, Any]] | None = None,
+    lease_store: Path | str | None = None,
+    group: str | None = None,
+    now_epoch: float | None = None,
+) -> None:
+    """Release any unused fair-share seat reservation above actual in-flight jobs after submit()."""
+    if lease_store is None:
+        return
+    import time as _time
+
+    now = _time.time() if now_epoch is None else float(now_epoch)
+    self_id = fleet_identity(self_path)
+    self_group = str(group or self_id)
+    own = fleet_job_demand(jobs, slots, dependencies=dependencies, specs_by_name=specs_by_name)
+    store = coord.Store(Path(lease_store) / "fair_share_leases")
+    with store.mutex():
+        doc = _json_object_file(store.state_path)
+        if not doc and own["demand"] <= 0:
+            return
+        doc.setdefault("schema", "awx.fair-share-leases.v1")
+        fleets_rec = doc.get("fleets") if isinstance(doc.get("fleets"), dict) else {}
+        leases_rec = doc.get("leases") if isinstance(doc.get("leases"), dict) else {}
+        if own["demand"] > 0:
+            fleets_rec[self_id] = {
+                "group": self_group,
+                "manifestPath": str(Path(self_path)),
+                "supervisorPid": os.getpid(),
+                "inflight": own["inflight"],
+                "os_running": own["os_running"],
+                "ready": own["ready"],
+                "p0_ready": own["p0_ready"],
+                "demand": own["demand"],
+                "served": own["served"],
+                "updatedAtEpoch": now,
+            }
+        else:
+            fleets_rec.pop(self_id, None)
+        if own["inflight"] > 0:
+            leases_rec[self_id] = {
+                "group": self_group,
+                "ceiling": int(own["inflight"]),
+                "grantedAtEpoch": now,
+                "expiresAtEpoch": now + max(1.0, float(FAIR_SHARE_LEASE_TTL_SEC)),
+            }
+        else:
+            leases_rec.pop(self_id, None)
+        doc["fleets"] = fleets_rec
+        doc["leases"] = leases_rec
+        doc["updatedAtEpoch"] = now
+        _atomic_write_json(store.state_path, doc)
+
+
+def fleet_fair_share(
+    self_path: Path | str,
+    jobs: dict[str, Any],
+    capacity: int,
+    *,
+    slots: int | None = None,
+    peers: dict[str, dict[str, Any]] | None = None,
+    group: str | None = None,
+    observed_headless: int | None = None,
+    own_running: int | None = None,
+    rotation_epoch: int | None = None,
+    dependencies: dict[str, dict[str, str]] | None = None,
+    specs_by_name: dict[str, dict[str, Any]] | None = None,
+    lease_store: Path | str | None = None,
+    last_grant_seq: dict[str, int] | None = None,
+    mode: str | None = None,
+    now_epoch: float | None = None,
+    lease_ttl_sec: float = FAIR_SHARE_LEASE_TTL_SEC,
+    claim_seat: bool = False,
+) -> dict[str, Any]:
+    """Own in-flight ceiling from a no-preemption progressive fill over session groups.
+
+    Mode C (default) enforces:
+    1. Runnable-only demand (excludes dependency-blocked READY tails) + priority/critical-path tie-break.
+    2. Accurate OS-running external subtraction (PENDING/DISPATCHING never undercount external runs).
+    3. Zero cap/epoch overshoot (prefetch=0, no wall-clock 600s flip).
+    4. Monotonic LRU grant-sequence tie-breaking (<= N returns service guarantee even on skewed history).
+    5. Optional atomic byte-locked seat reservation ledger (``lease_store``) preventing concurrent
+       supervisor ticks with skewed peer views from claiming the same freed seat.
+    """
+    import time as _time
+
+    now = _time.time() if now_epoch is None else float(now_epoch)
+    eff_mode = (str(mode or fair_share_mode()).strip().upper() or "C")
+    is_mode_b = eff_mode == "B"
+    self_id = fleet_identity(self_path)
+    self_group = str(group or self_id)
+    cap = max(0, int(capacity or 0))
+    epoch = (int(now // FAIR_SHARE_ROTATION_SEC) if rotation_epoch is None else int(rotation_epoch)) if is_mode_b else rotation_epoch
+    own = fleet_job_demand(jobs, slots, dependencies=dependencies, specs_by_name=specs_by_name)
+    peers_explicit = peers is not None
+    seat_claimed: bool | None = None
+
+    if not is_mode_b and lease_store is not None:
+        store = coord.Store(Path(lease_store) / "fair_share_leases")
+        with store.mutex():
+            live_peers_raw = read_peer_fleet_demand(self_path, now_epoch=now) if not peers_explicit else peers
+            peers = {k: dict(v) for k, v in (live_peers_raw or {}).items() if k != self_id and isinstance(v, dict)}
+            mine_running = own["os_running"] if own_running is None else min(max(0, int(own_running)), own["inflight"])
+            known_running = mine_running + sum(
+                max(0, int(v.get("running", v.get("os_running", v.get("inflight"))) or 0)) for v in peers.values()
+            )
+            external = max(0, int(observed_headless) - known_running) if observed_headless is not None else 0
+            pool = max(0, cap - external)
+            prefetch = FAIR_SHARE_PREFETCH if pool > 0 else 0
+            buffered = pool + prefetch
+
+            doc = _json_object_file(store.state_path)
+            fleets_rec = doc.get("fleets") if isinstance(doc.get("fleets"), dict) else {}
+            leases_rec = doc.get("leases") if isinstance(doc.get("leases"), dict) else {}
+            group_lgs = {str(k): int(v) for k, v in (doc.get("lastGrantSeq") or {}).items() if isinstance(v, (int, float))}
+            member_lgs = {str(k): int(v) for k, v in (doc.get("memberGrantSeq") or {}).items() if isinstance(v, (int, float))}
+            if last_grant_seq:
+                for k, v in last_grant_seq.items():
+                    group_lgs.setdefault(str(k), int(v))
+            # Prune expired seat reservations first, then prune dead/excluded peers from both dicts
+            leases_rec = {
+                k: v for k, v in leases_rec.items()
+                if isinstance(v, dict) and float(v.get("expiresAtEpoch") or 0.0) > now
+            }
+            alive_fleets: dict[str, dict[str, Any]] = {}
+            for k, v in fleets_rec.items():
+                if not isinstance(v, dict) or (now - float(v.get("updatedAtEpoch") or 0.0)) > PEER_FLEET_FRESH_SEC:
+                    leases_rec.pop(k, None)
+                    continue
+                if k != self_id and not _lease_peer_alive(
+                    k, v, peers, leases_rec, peers_explicit=peers_explicit
+                ):
+                    leases_rec.pop(k, None)
+                    continue
+                alive_fleets[k] = v
+            fleets_rec = alive_fleets
+
+            merged_peers = dict(peers)
+            for fid, frec in fleets_rec.items():
+                if fid == self_id:
+                    continue
+                cur = dict(merged_peers.get(fid) or {})
+                obs_inf = int(cur.get("inflight") or 0) if fid in peers else 0
+                lease_inf = int((leases_rec.get(fid) or {}).get("ceiling") or 0)
+                rec_recent = (fid in leases_rec) or ((now - float(frec.get("updatedAtEpoch") or 0.0)) <= float(lease_ttl_sec))
+                rec_inf = int(frec.get("inflight") or 0) if rec_recent else 0
+                disk_inf = 0
+                if peers_explicit and fid in peers and not rec_recent:
+                    mpath_raw = str(frec.get("manifestPath") or "").strip()
+                    mp = Path(mpath_raw) if mpath_raw else None
+                    if mp is not None and mp.is_file() and not _supervisor_dead(mp):
+                        try:
+                            if (now - mp.stat().st_mtime) <= PEER_FLEET_FRESH_SEC:
+                                mp_doc = json.loads(mp.read_text(encoding="utf-8-sig"))
+                                if isinstance(mp_doc, dict) and isinstance(mp_doc.get("jobs"), dict):
+                                    disk_inf = fleet_job_demand(mp_doc["jobs"], mp_doc.get("slots"))["inflight"]
+                        except (OSError, ValueError):
+                            disk_inf = int(frec.get("inflight") or 0)
+                    else:
+                        disk_inf = int(frec.get("inflight") or 0)
+                eff_inf = max(obs_inf, lease_inf, rec_inf, disk_inf)
+                eff_dem = max(eff_inf, int(cur.get("demand") or 0), int(frec.get("demand") or 0))
+                if eff_dem <= 0:
+                    continue
+                merged_peers[fid] = {
+                    **cur,
+                    "group": str(cur.get("group") or frec.get("group") or fid),
+                    "inflight": eff_inf,
+                    "demand": eff_dem,
+                    "served": max(int(cur.get("served") or 0), int(frec.get("served") or 0)),
+                    "p0_ready": max(int(cur.get("p0_ready") or 0), int(frec.get("p0_ready") or 0)),
+                    "running": int(cur.get("running", frec.get("os_running", 0)) or 0),
+                }
+            prev_self_lease = int((leases_rec.get(self_id) or {}).get("ceiling") or 0)
+            lgs_work = dict(group_lgs)
+            mlgs_work = dict(member_lgs)
+            ceiling, alloc, sub, g_demand = _compute_group_member_ceiling(
+                self_id=self_id, self_group=self_group, own=own, peers=merged_peers,
+                buffered=buffered, epoch=epoch, use_lgs=True, group_lgs=lgs_work, member_lgs=mlgs_work,
+            )
+            # Hard invariant: total reserved seats across self + peers never exceed buffered pool
+            peer_reserved = sum(int(v.get("inflight") or 0) for v in merged_peers.values())
+            if ceiling > own["inflight"]:
+                max_avail = max(own["inflight"], buffered - peer_reserved)
+                ceiling = min(ceiling, max_avail)
+
+            recorded_inflight = own["inflight"]
+            if claim_seat:
+                needed = own["inflight"] + 1
+                seat_claimed = bool(
+                    own["ready"] > 0 and needed <= ceiling and (needed + peer_reserved) <= buffered
+                )
+                if seat_claimed:
+                    recorded_inflight = needed
+
+            fleets_rec[self_id] = {
+                "group": self_group,
+                "manifestPath": str(Path(self_path)),
+                "supervisorPid": os.getpid(),
+                "inflight": recorded_inflight,
+                "os_running": own["os_running"],
+                "ready": max(0, own["ready"] - (1 if seat_claimed else 0)),
+                "p0_ready": own["p0_ready"],
+                "demand": own["demand"],
+                "served": own["served"],
+                "updatedAtEpoch": now,
+            }
+            if ceiling > max(own["inflight"], prev_self_lease) and (not claim_seat or seat_claimed):
+                if lgs_work.get(self_group, 0) > group_lgs.get(self_group, 0):
+                    next_seq = max(group_lgs.values(), default=0) + 1
+                    group_lgs[self_group] = next_seq
+                if mlgs_work.get(self_id, 0) > member_lgs.get(self_id, 0):
+                    m_next = max(member_lgs.values(), default=0) + 1
+                    member_lgs[self_id] = m_next
+            if ceiling > own["inflight"] and (not claim_seat or seat_claimed):
+                leases_rec[self_id] = {
+                    "group": self_group,
+                    "ceiling": int(ceiling),
+                    "grantedAtEpoch": now,
+                    "expiresAtEpoch": now + max(1.0, float(lease_ttl_sec)),
+                }
+            elif recorded_inflight > own["inflight"]:
+                leases_rec[self_id] = {
+                    "group": self_group,
+                    "ceiling": int(recorded_inflight),
+                    "grantedAtEpoch": now,
+                    "expiresAtEpoch": now + max(1.0, float(lease_ttl_sec)),
+                }
+            else:
+                leases_rec.pop(self_id, None)
+            _atomic_write_json(store.state_path, {
+                "schema": "awx.fair-share-leases.v1",
+                "updatedAtEpoch": now,
+                "fleets": fleets_rec,
+                "leases": leases_rec,
+                "lastGrantSeq": group_lgs,
+                "memberGrantSeq": member_lgs,
+            })
+            peers = merged_peers
+    else:
+        if peers is None:
+            peers = read_peer_fleet_demand(self_path, now_epoch=now)
+        peers = {k: dict(v) for k, v in (peers or {}).items() if k != self_id and isinstance(v, dict)}
+        mine_running = own["os_running"] if own_running is None else min(max(0, int(own_running)), own["inflight"])
+        known_running = mine_running + sum(
+            max(0, int(v.get("running", v.get("os_running", v.get("inflight"))) or 0)) for v in peers.values()
+        )
+        external = max(0, int(observed_headless) - known_running) if observed_headless is not None else 0
+        pool = max(0, cap - external)
+        prefetch = (FAIR_SHARE_PREFETCH_MODE_B if is_mode_b else FAIR_SHARE_PREFETCH) if pool > 0 else 0
+        buffered = pool + prefetch
+        use_lgs = (not is_mode_b) and (last_grant_seq is not None)
+        ceiling, alloc, sub, g_demand = _compute_group_member_ceiling(
+            self_id=self_id, self_group=self_group, own=own, peers=peers,
+            buffered=buffered, epoch=epoch, use_lgs=use_lgs,
+            group_lgs=last_grant_seq, member_lgs=None,
+        )
+        if claim_seat:
+            peer_inf = sum(int(v.get("inflight") or 0) for v in peers.values())
+            needed = own["inflight"] + 1
+            seat_claimed = bool(own["ready"] > 0 and needed <= ceiling and (needed + peer_inf) <= buffered)
+
+    out_doc: dict[str, Any] = {
+        "schema": "awx.fleet-fair-share.v4" if is_mode_b else "awx.fleet-fair-share.v5",
+        "mode": "B" if is_mode_b else "C",
+        "enabled": True,
+        "capacity": cap,
+        "externalOccupied": external,
+        "prefetch": prefetch,
+        "self": {"id": self_id, "group": self_group, **own,
+                 "groupAllocation": alloc[self_group], "memberAllocation": sub[self_id]},
+        "activePeers": len(peers),
+        "activeGroups": sum(1 for d in g_demand.values() if d > 0),
+        "peerInflight": sum(int(v.get("inflight") or 0) for v in peers.values()),
+        "peerDemand": sum(int(v.get("demand") or 0) for v in peers.values()),
+        "rotationEpoch": epoch,
+        "ceiling": int(ceiling),
+    }
+    if seat_claimed is not None:
+        out_doc["seatClaimed"] = seat_claimed
+    return out_doc

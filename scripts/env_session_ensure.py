@@ -45,7 +45,8 @@ def _get_recovery_catalog():
 SCHEMA = "env-session-ensure/v1"
 FAST_SOCKET_TIMEOUT_CAP_SEC = 0.18
 LATEST_RECEIPT_MAX_AGE_SEC = 30 * 60
-OAUTH_RECEIPT_MAX_AGE_SEC = 30 * 60
+# Match post_boot_health.py OAUTH_RECEIPT_FRESH_SECONDS (8h) and AWX-OAuthKeepalive PT6H schedule.
+OAUTH_RECEIPT_MAX_AGE_SEC = 8 * 3600
 MEMSYNC_RECEIPT_MAX_AGE_SEC = 30 * 60
 LIVESTATE_RECEIPT_MAX_AGE_SEC = 24 * 3600
 DEVIN_IDLE_PROBE_BUDGET_SEC = 0.12
@@ -567,7 +568,15 @@ def _check_latest_receipt(service, latest, latest_age):
     return row
 
 
-def _evaluate_services(root, specs, timeout_sec, now_epoch, *, ticker=None):
+def _evaluate_services(root, specs, timeout_sec, now_epoch, *, ticker=None, oauth=None):
+    deduped = []
+    seen_ids = set()
+    for spec in specs:
+        if spec.name in seen_ids:
+            continue
+        seen_ids.add(spec.name)
+        deduped.append(spec)
+    specs = deduped
     endpoints = []
     for spec in specs:
         if spec.kind == "tcp":
@@ -595,7 +604,7 @@ def _evaluate_services(root, specs, timeout_sec, now_epoch, *, ticker=None):
             if checks:
                 row["elapsedMs"] = round(max(float(check.get("elapsedMs") or 0.0) for check in checks), 2)
         elif spec.name == "chatgpt-oauth-keepalive":
-            row = _check_oauth_receipt(root, now_epoch)
+            row = dict(oauth) if oauth is not None else _check_oauth_receipt(root, now_epoch)
         elif spec.name == "memsync":
             row = _check_memsync_receipt(root, now_epoch)
         elif spec.name == "livestate":
@@ -607,7 +616,20 @@ def _evaluate_services(root, specs, timeout_sec, now_epoch, *, ticker=None):
         else:
             row = _check_latest_receipt(spec.name, latest, latest_age)
         tier_name = getattr(spec, "tier", "")
-        tier = 1 if tier_name == "tier1_critical" or (not tier_name and getattr(spec, "critical", False)) else 2
+        tier = {"tier1_critical": 1, "tier3_on_demand": 3, "tier4_on_task": 4}.get(
+            tier_name, 1 if not tier_name and getattr(spec, "critical", False) else 2
+        )
+        policy = str(getattr(spec, "start_policy", "") or "").lower()
+        observe_only = bool(getattr(spec, "observe_only", False))
+        if spec.kind == "observed":
+            row.update(probe="none", detail="no-port-readiness-probe")
+        if row.get("status") != "healthy":
+            if tier == 4 or policy == "on-task":
+                row["status"] = "on_task_inactive"
+            elif tier == 3 or policy == "on-demand":
+                row["status"] = "on_demand_inactive"
+            elif observe_only or spec.kind == "observed":
+                row["status"] = "observed"
         row.update({
             "id": spec.name,
             "tier": tier,
@@ -764,17 +786,20 @@ def ensure_environment(root=None, ensure=False, refresh_meta=False, timeout_sec=
         if not rows or any(row.get("status") != "healthy" for row in rows):
             specs = _service_specs(root_path)
             ticker = next((row for row in rows if row["kind"] == "devin-sub-ticker"), None)
-            rows = _evaluate_services(root_path, specs, timeout_sec, now_epoch, ticker=ticker)
+            oauth = next((row for row in rows if row["id"] == "chatgpt-oauth-keepalive"), None)
+            rows = _evaluate_services(root_path, specs, timeout_sec, now_epoch, ticker=ticker, oauth=oauth)
             catalog_mode = "recovery-catalog"
         holds = _guard_holds(root_path, [row["id"] for row in rows])
         for row in rows:
             if row["id"] in holds:
                 row["hold"] = holds[row["id"]]
+                if row.get("status") != "healthy":
+                    row["status"] = "held"
 
         down = [row["id"] for row in rows if row.get("status") == "down"]
-        unknown = [row["id"] for row in rows if row.get("status") not in {"healthy", "down"}]
-        held_down = [row["id"] for row in rows if row.get("status") == "down" and row.get("hold")]
-        eligible_down = [row["id"] for row in rows if row.get("status") == "down" and not row.get("hold")]
+        classified = {"healthy", "down", "held", "observed", "on_demand_inactive", "on_task_inactive"}
+        unknown = [row["id"] for row in rows if row.get("status") not in classified]
+        held = [row["id"] for row in rows if row.get("status") == "held"]
         lock = _recover_lock_state(root_path)
         recovery = {"needed": bool(down), "spawned": False, "reason": "not-requested" if not ensure else "not-needed"}
 
@@ -784,9 +809,6 @@ def ensure_environment(root=None, ensure=False, refresh_meta=False, timeout_sec=
         elif down:
             if not ensure:
                 status = "DEGRADED"
-            elif not eligible_down:
-                status = "HELD"
-                recovery["reason"] = "all-down-services-held"
             elif lock.get("held"):
                 status = "RECOVERY_LOCKED"
                 recovery["reason"] = "recover-lock-%s" % lock.get("state", "held")
@@ -794,6 +816,9 @@ def ensure_environment(root=None, ensure=False, refresh_meta=False, timeout_sec=
                 recovery = _spawn_recovery(root_path)
                 recovery["needed"] = True
                 status = "RECOVERY_SPAWNED" if recovery.get("spawned") else "RECOVERY_ERROR"
+        elif held:
+            status = "HELD"
+            recovery["reason"] = "all-down-services-held"
         elif unknown:
             status = "UNKNOWN"
             recovery["reason"] = "probe-unknown-no-spawn"
@@ -815,11 +840,11 @@ def ensure_environment(root=None, ensure=False, refresh_meta=False, timeout_sec=
                 "healthy": sum(1 for row in rows if row.get("status") == "healthy"),
                 "down": len(down),
                 "unknown": len(unknown),
-                "held": len(held_down),
+                "held": len(held),
             },
             "downServices": down,
             "unknownServices": unknown,
-            "heldServices": held_down,
+            "heldServices": held,
             "lock": lock,
             "recovery": recovery,
             "services": rows,

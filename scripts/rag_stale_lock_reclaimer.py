@@ -925,6 +925,168 @@ def apply_runtime(root: Path, scanned_rows: Sequence[Mapping[str, Any]],
 
 
 # ---------------------------------------------------------------------------
+# Layer 5: coop-verify active writer entries with proven-dead ownerPid
+
+COOP_TERMINAL_STATES = frozenset({"RELEASED", "RECLAIMED", "CLOSED", "DONE", "CANCELLED", "CANCELED"})
+
+
+def scan_coop_verify(root: Path, probe: Probe = probe_process) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    state_path = Path(root) / "data" / "agent-handoff" / "coop-verify" / "state.json"
+    rows: List[Dict[str, Any]] = []
+    meta: Dict[str, Any] = {"entries": 0, "error": None}
+    if not state_path.is_file():
+        return rows, meta
+    data, raw, err = read_json(state_path)
+    if err or not isinstance(data, Mapping):
+        meta["error"] = err or "json-not-object"
+        return rows, meta
+    file_sha = sha256_bytes(raw)
+    writers = data.get("writers")
+    if not isinstance(writers, Mapping):
+        return rows, meta
+    for wid, entry in sorted(writers.items()):
+        if not isinstance(entry, Mapping):
+            continue
+        wstate = str(entry.get("state") or "").strip().upper()
+        if wstate in COOP_TERMINAL_STATES:
+            continue
+        row = base_row("coopVerify", "coop-writer", str(wid), state_path, root)
+        row.update(exists=True, sha256=canonical_fingerprint(entry), fileSha256=file_sha)
+        pid = positive_int(entry.get("ownerPid"))
+        if pid is None:
+            row.update(status="unproven", reason="missing-owner-pid")
+            rows.append(row)
+            continue
+        proc = probe(pid)
+        pstate = str(proc.get("state") or "unknown").lower()
+        row.update(pid=pid, ownerState=pstate)
+        if pstate in ("exited", "dead", "missing"):
+            row.update(status="stale", reason="dead_pid", reclaimable=True, action="would-reclaim")
+        elif pstate == "alive":
+            row.update(status="live", reason="owner-pid-live")
+        else:
+            row.update(status="unproven", reason="pid-state-unproven")
+        rows.append(row)
+    meta["entries"] = len(rows)
+    return rows, meta
+
+
+def apply_coop_verify(root: Path, scanned_rows: Sequence[Mapping[str, Any]],
+                      probe: Probe, stamp: str) -> List[Dict[str, Any]]:
+    coop_dir = Path(root) / "data" / "agent-handoff" / "coop-verify"
+    stray_byte_lock = coop_dir / "state.lock"
+    try:
+        if stray_byte_lock.is_file() and stray_byte_lock.read_bytes() == b"0":
+            stray_byte_lock.unlink()
+    except OSError:
+        pass
+    candidates = [dict(r) for r in scanned_rows
+                  if r.get("layer") == "coopVerify" and r.get("reclaimable")]
+    if not candidates:
+        return []
+    state_path = coop_dir / "state.json"
+    coop_lock = coop_dir / ".coop.lock"
+    actions: List[Dict[str, Any]] = []
+    coop_dir.mkdir(parents=True, exist_ok=True)
+    lock_handle = None
+    for attempt in range(2):
+        try:
+            lock_handle = coop_lock.open("xb")
+            try:
+                lock_handle.write(json.dumps({"pid": os.getpid(), "at": iso_now()}).encode("utf-8"))
+                lock_handle.flush()
+            except BaseException:
+                try:
+                    lock_handle.close()
+                except BaseException:
+                    pass
+                lock_handle = None
+                try:
+                    coop_lock.unlink()
+                except OSError:
+                    pass
+                raise
+            break
+        except FileExistsError:
+            holder_pid = None
+            try:
+                holder_doc = json.loads(coop_lock.read_bytes() or b"{}")
+                if isinstance(holder_doc, dict) and isinstance(holder_doc.get("pid"), int):
+                    holder_pid = holder_doc["pid"]
+            except (OSError, ValueError):
+                holder_pid = None
+            if (attempt == 0 and holder_pid and holder_pid > 0 and holder_pid != os.getpid()
+                    and str(probe(holder_pid).get("state") or "").lower() in ("exited", "dead", "missing")):
+                try:
+                    coop_lock.unlink()
+                    continue
+                except OSError:
+                    pass
+            for row in candidates:
+                actions.append({"layer": "coopVerify", "kind": row.get("kind"), "id": row.get("id"),
+                                "path": row.get("path"), "action": "skipped", "mutated": False,
+                                "reason": "coop-verify-lock-held"})
+            return actions
+    try:
+        data, raw, err = read_json(state_path)
+        if err or not isinstance(data, dict) or not isinstance(data.get("writers"), dict):
+            for row in candidates:
+                actions.append({"layer": "coopVerify", "kind": row.get("kind"), "id": row.get("id"),
+                                "path": row.get("path"), "action": "skipped", "mutated": False,
+                                "reason": err or "coop-state-unreadable"})
+            return actions
+        fresh_rows, _ = scan_coop_verify(root, probe)
+        fresh_by_id = {r.get("id"): r for r in fresh_rows}
+        archive_dir = Path(root) / "var" / "rag-stale-lock-reclaimer" / "quarantine"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive_file = archive_dir / f"coop-verify-{stamp}.json"
+        mutated_any = False
+        now_str = iso_now()
+        for row in candidates:
+            wid = str(row.get("id") or "")
+            action = {"layer": "coopVerify", "kind": row.get("kind"), "id": wid,
+                      "path": row.get("path"), "action": "skipped", "mutated": False,
+                      "reason": "entry-changed"}
+            fresh = fresh_by_id.get(wid)
+            if not fresh or fresh.get("sha256") != row.get("sha256"):
+                actions.append(action)
+                continue
+            if not fresh.get("reclaimable"):
+                action["reason"] = "no-longer-stale:" + str(fresh.get("reason"))
+                actions.append(action)
+                continue
+            entry = data["writers"].get(wid)
+            if not isinstance(entry, dict):
+                actions.append(action)
+                continue
+            if not mutated_any:
+                archive_file.write_bytes(raw)
+                mutated_any = True
+            entry["state"] = "RELEASED"
+            entry["endedAtUtc"] = entry.get("endedAtUtc") or now_str
+            entry["reclaimedAtUtc"] = now_str
+            entry["reclaimedReason"] = str(fresh.get("reason") or "dead_pid")
+            action.update(action="reclaimed", mutated=True, reason=fresh.get("reason"),
+                          archivePath=rel(Path(root), archive_file))
+            actions.append(action)
+        if mutated_any:
+            tmp_path = state_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, state_path)
+    finally:
+        if lock_handle is not None:
+            try:
+                lock_handle.close()
+            except BaseException:
+                pass
+        try:
+            coop_lock.unlink()
+        except OSError:
+            pass
+    return actions
+
+
+# ---------------------------------------------------------------------------
 # Combined scan/reclaim/report
 
 
@@ -962,7 +1124,8 @@ def scan_all(root: Path, grace_seconds: int = 120,
     lease_rows, lease_meta = scan_source_leases(root, grace_seconds)
     launcher_rows, launcher_meta = scan_launcher(root, probe)
     runtime_rows, runtime_meta = scan_runtime(root, probe, boot_time, listeners)
-    entries = _merge_layers(central_rows, lease_rows, launcher_rows, runtime_rows)
+    coop_rows, coop_meta = scan_coop_verify(root, probe)
+    entries = _merge_layers(central_rows, lease_rows, launcher_rows, runtime_rows, coop_rows)
     actions = [{"layer": r.get("layer"), "kind": r.get("kind"), "id": r.get("id"),
                 "path": r.get("path"), "action": "would-reclaim", "mutated": False,
                 "reason": r.get("reason")}
@@ -981,6 +1144,7 @@ def scan_all(root: Path, grace_seconds: int = 120,
             "sourceEditLeases": lease_meta,
             "launcher": launcher_meta,
             "runtime": runtime_meta,
+            "coopVerify": coop_meta,
         },
     }
 
@@ -1003,6 +1167,7 @@ def reclaim_all(root: Path, apply: bool = False, grace_seconds: int = 120,
     actions.extend(apply_source_leases(root, grace_seconds))
     actions.extend(apply_launcher(root, entries, probe, stamp))
     actions.extend(apply_runtime(root, entries, probe, boot_time, listeners, stamp))
+    actions.extend(apply_coop_verify(root, entries, probe, stamp))
     # Re-scan after mutation so the report is postimage truth, not the preimage plan.
     post = scan_all(root, grace_seconds, devin_roots, probe, boot_time, listeners)
     post.update({

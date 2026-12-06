@@ -342,6 +342,10 @@
     const INTENT_KEYS = new Set(['model', 'modelSelectionMode', 'googleSearchRescueEnabled', 'alwaysSearchNaverBrave']);
     function syncDefaultChecked(snapshotValue) {
       const effective = snapshotValue?.effective || {};
+      if (controls.useRag && typeof effective.useRag === 'boolean') {
+        controls.useRag.defaultChecked = effective.useRag;
+        doc.dispatchEvent(new win.CustomEvent('awx:rag-owner-default-updated'));
+      }
       if (rescue && typeof effective.googleSearchRescueEnabled === 'boolean')
         rescue.defaultChecked = effective.googleSearchRescueEnabled;
       if (naverBrave && typeof effective.alwaysSearchNaverBrave === 'boolean')

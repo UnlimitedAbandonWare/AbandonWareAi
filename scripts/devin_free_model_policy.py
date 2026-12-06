@@ -4,6 +4,7 @@ import json
 import os
 import re
 from datetime import datetime
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -36,6 +37,37 @@ def managed_model_settings(config_file=None):
 
 def managed_model_id():
     return managed_model_settings()[0] or DEFAULT_MANAGED_MODEL
+
+
+def _managed_runtime_policy():
+    root = Path(os.environ.get("USERPROFILE") or Path.home()) / "grokbot-tools/devin-dispatch"
+    spec = spec_from_file_location("managed_devin_eligibility", root / "swe21_policy.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Managed Devin policy unavailable")
+    policy = module_from_spec(spec)
+    spec.loader.exec_module(policy)
+    return policy
+
+
+def managed_candidate_models():
+    """Read the canonical eligibility projection without contacting Devin."""
+    try:
+        policy = _managed_runtime_policy()
+        configured = policy.load_managed_policy()
+        return tuple(model for model in policy.ALLOWED_MANAGED_MODELS
+                     if not policy.managed_eligibility(model, policy=configured)[0])
+    except (ImportError, OSError, ValueError):
+        return (DEFAULT_MANAGED_MODEL,)
+
+
+def managed_cached_free_models(models, cache_path):
+    try:
+        policy = _managed_runtime_policy()
+        entries = [(model, policy.read_cached_model_entry(model, cache_path=cache_path)) for model in models]
+    except (ImportError, OSError, ValueError):
+        return []
+    return [model for model, entry in entries if isinstance(entry, dict) and entry.get("free") is True
+            and entry.get("costTier") == "Free" and entry.get("familyUid") == MANAGED_MODEL_FAMILIES.get(model)]
 
 
 def exact_free_model(catalog, model):

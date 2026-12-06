@@ -58,8 +58,8 @@ class RouterUnitTests(unittest.TestCase):
             {"worker": "w1", "state": "PENDING", "pid": 0},
             {"state": "PENDING", "reason": "model_cooldown_wait", "pid": 0, "devin_run_dir": ""},
         )
-        self.assertEqual(prelaunch["action"], "FALLBACK_FLASH_PRELAUNCH")
-        self.assertTrue(prelaunch["retrySafe"])
+        self.assertEqual(prelaunch["action"], "WAIT_IN_FLIGHT")
+        self.assertFalse(prelaunch["retrySafe"])
 
         for reason in ("ratelimit_cooldown", "HTTP 429 rate limit", "401 unauthorized", "403 forbidden"):
             blocked = router.classify_failure_action(
@@ -68,7 +68,7 @@ class RouterUnitTests(unittest.TestCase):
             )
             self.assertEqual(blocked["action"], "HOLD_RATELIMIT_NEEDS_CONFIRM", reason)
             self.assertFalse(blocked["retrySafe"])
-            self.assertNotEqual(blocked["target"], router.LIGHT_MODEL)
+            self.assertNotEqual(blocked["target"], "swe-2-flash-max")
 
         admitted = {"worker": "w1-queued", "run_id": "r1", "state": "PENDING",
                     "reason": "model_cooldown_wait"}
@@ -96,31 +96,16 @@ class RouterUnitTests(unittest.TestCase):
         self.assertEqual(started_429["action"], "HOLD_RATELIMIT_NEEDS_CONFIRM")
         self.assertFalse(started_429["retrySafe"])
 
-    def test_free_pool_explicit_legacy_requires_verification_and_respects_holds(self):
+    def test_free_pool_blocks_inactive_models_with_free_evidence_and_preserves_holds(self):
         explicit = [{"worker": "legacy", "model": "swe-2-max"}]
-        out, _meta = router.assign_free_pool_models(
-            explicit, {}, primary="swe-2-1-max", verifier=lambda model: True)
-        self.assertEqual(out[0]["model"], "swe-2-max")
-        self.assertEqual(out[0]["modelRouteReason"], "explicit-verified-free")
-
-        out, _meta = router.assign_free_pool_models(
-            explicit, {}, primary="swe-2-1-max",
-            verifier=lambda model: model == "swe-2-1-max")
-        self.assertEqual(out[0]["model"], "swe-2-1-max")
-        self.assertEqual(out[0]["requestedModel"], "swe-2-max")
-        self.assertEqual(out[0]["modelRouteReason"], "explicit-free-unverified-primary-pending")
-
-        out, _meta = router.assign_free_pool_models(
-            explicit, {"throttledModels": ["swe-2-max"]},
-            primary="swe-2-1-max", verifier=lambda model: True)
-        self.assertEqual(out[0]["model"], "swe-2-1-max")
-        self.assertEqual(out[0]["modelRouteReason"], "explicit-model-cooldown-primary-pending")
-
-        out, _meta = router.assign_free_pool_models(
-            explicit, {"models": {"swe-2-max": {"cooldownUntilUtc": "2999-01-01T00:00:00Z"}}},
-            primary="swe-2-1-max", verifier=lambda model: True)
-        self.assertEqual(out[0]["model"], "swe-2-1-max")
-        self.assertEqual(out[0]["modelRouteReason"], "explicit-model-cooldown-primary-pending")
+        for queue in ({}, {"throttledModels": ["swe-2-max"]},
+                      {"models": {"swe-2-max": {"cooldownUntilUtc": "2999-01-01T00:00:00Z"}}}):
+            with self.subTest(queue=queue):
+                out, meta = router.assign_free_pool_models(
+                    explicit, queue, primary="swe-2-1-max", verifier=lambda model: True)
+                self.assertEqual(out[0]["model"], "swe-2-max")
+                self.assertEqual(out[0]["modelBlocked"], "outside_free_pool_blocked")
+                self.assertEqual(meta["assignments"], {})
 
         out, meta = router.assign_free_pool_models(
             [{"worker": "auto"}], {"account": {"cooldownUntilUtc": "2999-01-01T00:00:00Z"}},
@@ -132,14 +117,15 @@ class RouterUnitTests(unittest.TestCase):
             [{"worker": "auto-primary", "model": "swe-2-1-max"}],
             {"throttledModels": ["swe-2-1-max"]},
             primary="swe-2-1-max", verifier=lambda model: True)
-        self.assertEqual(auto_primary[0]["model"], "swe-2-max")
-        self.assertEqual(auto_primary[0]["modelRouteReason"], "free-pool-load-balance")
+        self.assertEqual(auto_primary[0]["model"], "swe-2-1-max")
+        self.assertEqual(auto_primary[0]["modelRouteReason"], "free-pool-exhausted-primary-pending")
 
         tasks = [{"worker": "auto"}, {"worker": "legacy-flash", "model": "swe-2-flash-max"}]
         out, meta = router.assign_free_pool_models(
             tasks, {"hardBlockedAllModels": True, "throttledModels": ["swe-2-1-max"]},
             primary="swe-2-1-max", verifier=lambda model: True)
-        self.assertEqual([n["model"] for n in out], ["swe-2-1-max", "swe-2-1-max"])
+        self.assertEqual(out[0]["model"], "swe-2-1-max")
+        self.assertEqual(out[1]["modelBlocked"], "outside_free_pool_blocked")
         self.assertEqual(meta["globalModelHold"], "hard-blocked-all-models")
         self.assertNotIn("swe-2-flash-max", meta["assignments"].values())
 
@@ -164,13 +150,27 @@ class RouterUnitTests(unittest.TestCase):
         model, _reason = router.recommend_model(
             {"access": "edit"}, primary="swe-2-1-max",
             free_policy=policy, free_catalog=catalog, now=now)
-        self.assertEqual(model, "swe-2-max")
+        self.assertEqual(model, "swe-2-1-max")
 
         model, reason = router.recommend_model(
             {"access": "edit", "model": "swe-2-max"}, primary="swe-2-1-max",
             verifier=lambda candidate: False)
-        self.assertEqual(model, "swe-2-1-max")
-        self.assertEqual(reason, "explicit-free-unverified-managed-primary")
+        self.assertEqual(model, "swe-2-max")
+        self.assertEqual(reason, "explicit-managed-model-held")
+
+    def test_reverified_model_can_take_new_work_only_outside_account_recovery(self):
+        tasks = [{"worker": "auto"}, {"worker": "pinned", "model": "swe-2-max"}]
+        caps = {"swe-2-1-max": 0, "swe-2-max": 1}
+        with mock.patch.object(router, "managed_candidate_models", return_value=("swe-2-1-max", "swe-2-max")):
+            out, _ = router.assign_free_pool_models(tasks[:1], {"modelCaps": caps}, verifier=lambda _: True)
+            self.assertEqual(out[0]["model"], "swe-2-max")
+            out, _ = router.assign_free_pool_models(tasks[1:], {"modelCaps": caps}, verifier=lambda _: True)
+            self.assertEqual(out[0]["model"], "swe-2-max")
+            self.assertEqual(out[0]["modelRouteReason"], "explicit-verified-model")
+            out, meta = router.assign_free_pool_models(
+                tasks[:1], {"modelCap": 0, "reason": "free_recovery_wait"}, verifier=lambda _: True)
+            self.assertEqual(out[0]["model"], "swe-2-1-max")
+            self.assertEqual(meta["globalModelHold"], "account-recovery-hold")
 
     def test_rolling_admission_clamps_negative_cooldown_and_hard_blocked_parallelism(self):
         tasks = [{"worker": "w%d" % i, "access": "read-only", "allowed_paths": []} for i in range(4)]

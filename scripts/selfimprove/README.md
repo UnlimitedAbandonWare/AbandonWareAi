@@ -1,5 +1,70 @@
 # Session failure loop
 
+## Desktop self-correction
+
+The local Codex Desktop task **Run AbandonWareAi self-correction tick** invokes one reconciliation:
+
+```powershell
+python -B scripts/selfimprove/desktop_cycle.py tick
+python -B scripts/selfimprove/desktop_cycle.py status
+```
+
+The native Desktop task runs hourly at the minute shown in the app and shares a
+per-project checkpoint. The installed form accepts a single minute per hour.
+Environment and admission are eligible every 30 minutes when triggered,
+with finer runtime observation already supplied by the Windows watchdog.
+Browser navigation and disclosure are due every hour,
+RAG fixtures and work recovery every two hours, stream regression every six
+hours, tool and outcome reviews daily, and source-map lint weekly. A late start
+checks each due lane once in the current UTC time slot. Windows boot recovery,
+runtime refresh, and the Devin dispatcher keep their established owners.
+
+1. **Observe and reproduce.** An incomplete or blocked probe records its actual
+   status. Confirm a defect on two consecutive observations before claiming a
+   case. The shell browser check reports `productQuality=NOT_RUN` and
+   `releaseIdentity=NOT_RUN`. Use the virtual-chat driver against an approved,
+   isolated candidate for streaming, useful retrieval, GitHub, GraphRAG,
+   citations and reload. Require positive request-bound evidence for stages the
+   scenario requires, and compare the exact same case before and after.
+2. **Claim and recover.** Run `desktop_cycle.py claim` once for a READY case.
+   Use its exact `taskId` with `work_journal.py open --task-id`, the named target
+   scope, and the existing checkpoint tool. Before acting on a CLAIMED case in
+   a later turn, reconcile its existing journal, own leases, source preimages,
+   and native delivery IDs. An unresolved submit stays held. Keep one manifest
+   and resume it with `devin_fleet_orchestrate.py advance`; cap that initial
+   analysis at one admitted worker. Use native Codex for difficult causal
+   analysis and a different SOL reviewer for acceptance. Maintain exact IDs and
+   use the managed Free-only gate. Specify `requireNativeDevin: true` in a
+   managed fleet plan when Devin is selected. When a finding clears before claim, close it
+   as an observation. Normal ticks require no delegation.
+3. **Fix and verify.** Reproduce the first failing boundary. Observe current
+   ownership and source preflight before a minimal repair. Make deterministic
+   tooling changes under an owned lease with backup and focused verification.
+   Keep product candidates in an isolated workspace with a leased development
+   port. For the main release candidate, use `chat_patch_verify_cycle.py
+   --target main --prepare-only` to prepare and verify before promotion.
+   Keep product edits and runtime-verification tickets out of the shared refresh
+   path pending production approval. Never use the current operational server
+   as a correction candidate. Preserve the author and independent receipts.
+4. **Close or escalate.** Use `desktop_cycle.py accept --task <id>
+   --acceptance-ref <claim.json>`. The claim names and hashes a bound `run.json`
+   and records `verificationKind`, `candidateId`, `runId`, `commandId`,
+   `verifierId`, and the candidate and test path/hash lists. The existing
+   [journal validator](../work_journal.py#L588) checks that claim, the author
+   check, current source application and independent verifier. Store the reproduced condition,
+   RED and GREEN results, run IDs, postimages, and reusable finding in that
+   task's journal. `desktop_cycle.py elevate --task <id> --reason <code>` stops
+   automatic attempts for that case after a failed verification, unclear
+   ownership, or provider/approval hold. Use `--help` for the reason codes.
+5. **Pause and measure.** `desktop_cycle.py pause` prevents further probes and
+   new claims; `resume` resumes normal observations without clearing provider
+   holds. `clear-hold --lane homepage` is an operator decision after fresh
+   authorization or a verified provider reset. Desktop Scheduled also offers
+   pause. Use the checkpoint counters for usable probe rate, suppressed repeat
+   detections, accepted cases, elapsed time from detection to acceptance and
+   recurrence. Keep the requested outcome weights (30/25/15/10/10/10) separate
+   until comparable product, intervention, effort and reuse cohorts are recorded.
+
 Run from `C:\AbandonWare\demo-1\demo-1\src`:
 
 ```powershell

@@ -347,5 +347,89 @@ class TurnStartSubprocessTest(unittest.TestCase):
             25)
 
 
+class TurnStartCockpitDietAndProbeTest(unittest.TestCase):
+    def test_ctx_pack_stale_and_unknown_diet_hints(self):
+        with patch.object(cli, "_mod", return_value=None):
+            stale, check, top = cli._ctx_pack_stale(ROOT, ROOT, {"ok": True, "age_min": 1})
+        self.assertEqual((True, "UNKNOWN", []), (stale, check, top))
+        unknown_hints = cli._token_diet_hints({"ctxPack": {"check": "UNKNOWN", "stale": True}})
+        self.assertTrue(any("--digest" in h for h in unknown_hints), unknown_hints)
+        missing_hints = cli._token_diet_hints({"ctxPack": {"check": "MISSING", "stale": True}})
+        self.assertTrue(any("--refresh-if-stale" in h for h in missing_hints), missing_hints)
+
+    def test_collect_report_skips_cockpit_http_get_when_probe_chat_false(self):
+        with patch.object(cli, "_mod") as load_mod:
+            cockpit = load_mod.return_value
+            cockpit.paths_default.return_value = {"dispatch": ROOT}
+            cockpit.collect.return_value = {"chat": {"status": "not-run"}}
+            row = cli.check_cockpit(ROOT, ROOT, probe_chat=False)
+        cockpit.collect.assert_called_once_with({"dispatch": ROOT}, queue_index=False, probe_chat=False)
+        self.assertEqual("ok", row["status"])
+        self.assertEqual({"status": "not-run"}, row["chat"])
+
+    def test_render_for_codemode_shows_not_run_without_check_live(self):
+        rc, out = _run_main(["--ask", "chat verify", "--for-codemode", "--skip-memsync"])
+        self.assertEqual(0, rc)
+        self.assertIn("chat=not-run", out)
+
+    def test_check_live_performs_single_http_probe_without_cockpit_duplicate(self):
+        import vibe_cockpit
+        import vibe_preflight
+
+        with patch.object(vibe_preflight, "check_live",
+                          return_value={"status": "ok", "up": True, "code": 200, "ms": 7}) as pre_live, \
+                patch.object(vibe_cockpit, "sec_http",
+                             side_effect=AssertionError("duplicate cockpit HTTP GET")) as cp_http, \
+                patch.object(cli, "check_env_session", return_value={"status": "ok", "state": "ok"}):
+            rep = cli.collect_report(_args("--ask", "chat verify", "--check-live", "--skip-memsync"))
+        pre_live.assert_called_once()
+        cp_http.assert_not_called()
+        self.assertEqual({"ok": True, "code": 200, "ms": 7}, rep["checks"]["cockpit"]["chat"])
+
+    def test_json_and_for_codemode_flags_are_mutually_exclusive(self):
+        with patch.object(cli, "collect_report", side_effect=AssertionError("must reject before collect")):
+            for argv in (["--json", "--for-codemode"], ["--for-codemode", "--json"]):
+                buf = io.StringIO()
+                err = io.StringIO()
+                with redirect_stdout(buf), patch.object(cli.sys, "stderr", err):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli.main(argv)
+                self.assertEqual(2, cm.exception.code)
+                self.assertEqual("", buf.getvalue())
+
+    def test_json_output_enforces_report_byte_cap(self):
+        rc, out = _run_main([
+            "--ask", "A" * 4000,
+            "--target", ",".join(f"scripts/file_{i}.py" for i in range(40)),
+            "--json", "--skip-memsync",
+        ])
+        self.assertEqual(0, rc)
+        self.assertLessEqual(len(out.encode("utf-8")), cli.JSON_MAX_BYTES)
+        doc = json.loads(out)
+        self.assertEqual("demo1.turn-start.v1", doc["schemaVersion"])
+        self.assertLessEqual(len(doc["ask"]), cli.CAP)
+
+        oversized = {
+            "schemaVersion": "demo1.turn-start.v1",
+            "generatedAt": "2026-12-05 00:00:00 KST",
+            "ask": "B" * 4000,
+            "targets": [f"scripts/path_{i}.py" for i in range(100)],
+            "checks": {"preflight": {"status": "warn", "detail": "C" * 12000}},
+            "warnChecks": ["preflight"],
+        }
+        bounded = cli.render_json(oversized)
+        self.assertLessEqual(len(bounded.encode("utf-8")), cli.JSON_MAX_BYTES)
+        parsed = json.loads(bounded)
+        self.assertTrue(parsed.get("jsonTruncated"))
+
+        edge = {"schemaVersion": "demo1.turn-start.v1", "pad": ""}
+        base_len = len(json.dumps(edge, ensure_ascii=False, indent=1).encode("utf-8"))
+        edge["pad"] = "x" * (cli.JSON_MAX_BYTES - base_len)
+        self.assertEqual(len(json.dumps(edge, ensure_ascii=False, indent=1).encode("utf-8")), cli.JSON_MAX_BYTES)
+        raw_out = cli.render_json(edge)
+        wire_crlf = (raw_out + "\n").replace("\n", "\r\n").encode("utf-8")
+        self.assertLessEqual(len(wire_crlf), cli.JSON_MAX_BYTES)
+
+
 if __name__ == "__main__":
     unittest.main()

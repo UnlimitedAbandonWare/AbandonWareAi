@@ -18,7 +18,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path: sys.path.insert(0, str(SCRIPT_DIR))
 import devin_offload_cli as offload  # noqa: E402
 import devin_fleet_progress as progress  # noqa: E402
-from central_exec_coordinator import DEFAULT_STORE, shared_vision_decisions  # noqa: E402
+from central_exec_coordinator import DEFAULT_STORE, apply_delegated_run_bind, shared_vision_decisions  # noqa: E402
 from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
 COORD = SCRIPT_DIR / "central_exec_coordinator.py"
 VERIFY_CYCLE = SCRIPT_DIR / "chat_patch_verify_cycle.py"
@@ -58,10 +58,15 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
                   auto_route=False, queue_state=None, free_verifier=None,
                   free_cache=None, isolation=None, coord_store=None):
     """Normalize every task; return (norms, issues, conflicts)."""
+    max_workers = min(MAX_WORKERS, max_workers)
     if len(tasks) > max_workers:
         return None, ["plan has %d tasks > max_workers %d" % (len(tasks), max_workers)], []
     import devin_orch_router as router
     primary_model = managed_model_id()
+    if router.model_policy_problem(primary_model):
+        verified = router.verified_free_models(primary_model, cache_path=free_cache, verifier=free_verifier)
+        if verified:
+            primary_model = verified[0]
     norms, issues, seen = [], [], {}
     for i, t in enumerate(tasks):
         if not isinstance(t, dict):
@@ -69,23 +74,22 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
             norms.append({"index": i, "worker": "%s-bad%d" % (fleet_id, i), "title": "", "goal": "", "context": "", "access": "read-only", "allowed_paths": [], "acceptance": []})
             continue
         raw_m = str(t.get("model") or "").strip().lower()
-        t_in = dict(t, model="auto") if raw_m == "swe-2-1-max" else t
+        # Fleet pins use the canonical policy below; the general offload CLI is narrower.
+        t_in = dict(t, model="auto") if raw_m in MANAGED_MODEL_FAMILIES or raw_m == "default" else t
         norm, probs = offload.validate_task(t_in)
         model_problem = router.model_policy_problem(raw_m)
         if model_problem:
             probs.append("model_" + model_problem)
-        if raw_m == "swe-2-1-max":
-            norm["model"] = "swe-2-1-max"
+        if raw_m in MANAGED_MODEL_FAMILIES:
+            norm["model"] = raw_m
         norm["worker"], norm["index"] = worker_id(t, i, fleet_id), i
         if auto_route:
-            norm = router.route_task(norm, include_tool_route=False)
+            norm = router.route_task(norm, primary=primary_model, include_tool_route=False)
         norm.update({k: t[k] for k in ("symbols", "domains", "baseCommit", "needsRestart") if k in t})
         if raw_m in ("", "auto", "default"):
             norm["model"] = primary_model
             if auto_route:
                 norm["routeReason"] = "shared-managed-model"
-        elif raw_m in MANAGED_MODEL_FAMILIES:
-            norm["model"] = raw_m
         if norm["worker"] in seen:
             probs.append("duplicate worker id %r (task[%d])" % (norm["worker"], seen[norm["worker"]]))
         seen[norm["worker"]] = i
@@ -95,7 +99,14 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
     if not iso.get("ok"):
         issues.append("worktree_isolation:" + (iso.get("reason") or "invalid"))
     if not issues:
-        norms, _free_meta = router.assign_free_pool_models(norms, queue_state=queue_state or {}, primary=primary_model, verifier=free_verifier, cache_path=free_cache)
+        norms, free_meta = router.assign_free_pool_models(norms, queue_state=queue_state or {}, primary=primary_model, verifier=free_verifier, cache_path=free_cache)
+        for norm in norms:
+            requested = str(tasks[norm["index"]].get("model") or "").strip().lower()
+            if requested in MANAGED_MODEL_FAMILIES and norm.get("model") != requested:
+                norm["model"] = requested
+                norm["modelRouteReason"] = "explicit-model-pending"
+                if requested != primary_model and requested not in free_meta["verifiedFreeModels"]:
+                    norm["modelBlocked"] = "free_model_evidence_needed"
         norms = [router.attach_isolation_context(n, iso) for n in norms]
         if auto_route:
             norms = router.order_workers_for_launch(norms)
@@ -154,13 +165,15 @@ def cmd_validate(args):
         norms, issues, conflicts = validate_plan(
             tasks, args.max_workers, auto_route=getattr(args, "auto_route", False),
             queue_state=qs, free_cache=getattr(args, "free_model_cache", None), isolation=iso)
-    ok = not issues and not conflicts
-    keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routeReason", "modelRouteReason")
-    out = {"ok": ok, "issues": issues, "conflicts": conflicts, "maxWorkers": args.max_workers,
+    held = {t["worker"]: t["modelBlocked"] for t in (norms or []) if t.get("modelBlocked")}
+    ok = not issues and not conflicts and not held
+    keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routeReason", "modelRouteReason", "modelBlocked")
+    out = {"ok": ok, "issues": issues, "conflicts": conflicts, "maxWorkers": min(MAX_WORKERS, args.max_workers),
            "taskCount": len(tasks), "tasks": [{k: t[k] for k in keys if k in t} for t in (norms or [])],
            "worktreeIsolation": iso,
            "freePool": {"primaryModel": managed_model_id(), "paidFallbackBlocked": True,
-                        "assignments": {t["worker"]: t.get("model") for t in (norms or [])}}}
+                        "assignments": {t["worker"]: t.get("model") for t in (norms or []) if t["worker"] not in held},
+                        "held": held}}
     if dependencies is not None:
         out["dependencies"] = dependencies
     if (b := _dyn_bridges()): b.attach_fleet_party_opt(out, norms or tasks, args)
@@ -193,6 +206,8 @@ def _claim_and_delegate(n, args):
              state=res.get("state"), reason=res.get("reason"))
     if isinstance(r.get("claim"), dict) and r["claim"].get("generation") is not None:
         r["claimGen"] = r["claim"].get("generation")
+    if n["access"] == "edit" and not args.dry_run and r.get("delegated") and r.get("run_id"):
+        apply_delegated_run_bind(r, args.store, n["worker"], n["allowed_paths"], r.get("claim"))
     return r
 def admission_clock(): return time.time()
 def admission_sleep(seconds): return time.sleep(seconds)
@@ -221,6 +236,9 @@ def cmd_launch(args):
     if issues or conflicts:
         return 1, {"ok": False, "reason": "validate_failed",
                    "issues": issues, "conflicts": conflicts}
+    held = {n["worker"]: n["modelBlocked"] for n in norms if n.get("modelBlocked")}
+    if held:
+        return 1, {"ok": False, "reason": "model_admission_hold", "held": held}
     pre_opt = {}
     if (b := _dyn_bridges()):
         try: b.attach_fleet_party_opt(pre_opt, norms, args)

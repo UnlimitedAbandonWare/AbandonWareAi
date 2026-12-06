@@ -12,6 +12,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AnswerExecutionTracePolicyFieldsTest {
     @Test
+    void restoresOnlyAllowlistedDefinitionIdentityOutcomes() {
+        String key = "claimVerifier.definition.identityStatus";
+        for (String label : java.util.List.of("not_evaluated", "resolved", "unresolved", "judgment_unknown")) {
+            var trace = AnswerExecutionTrace.capture(Map.of(key, label), null, true, 5L);
+            assertEquals(label, AnswerExecutionTrace.decode(trace.encode()).facts().get(key));
+        }
+        var rejected = AnswerExecutionTrace.capture(Map.of(key, "https://example.invalid/private"), null, true, 5L);
+        assertFalse(rejected.facts().containsKey(key));
+    }
+
+    @Test
     void restoresComparisonTrustCountsAndRejectsPrivateOrInconsistentDetails() {
         String key = "factVerifier.comparisonTrust";
         String gap = "rag.dynamic.comparisonGapSearch";

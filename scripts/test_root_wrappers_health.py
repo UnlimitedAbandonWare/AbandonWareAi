@@ -47,10 +47,7 @@ SKIPPED_TOP_LEVEL = {
     "var",
     "__patch_drop__",
 }
-KNOWN_OUT_OF_SCOPE_UNGUARDED = {
-    "Doctor-Agents.bat:tools/agents/doctor.mjs",
-    "Doctor-Agents.bat:tools/agents/skill-lint.mjs",
-}
+KNOWN_OUT_OF_SCOPE_UNGUARDED: set[str] = set()
 
 
 def read_text(path: Path) -> str:
@@ -194,8 +191,7 @@ def test_wrapper_target_extractor_covers_all_root_wrappers() -> None:
     assert "tools/local_dev/aw_dev.py" in extracted["aw-dev.ps1"]
     assert "scripts/script_doctor.py" in extracted["Doctor-Scripts.bat"]
     assert "scripts/verify_codex_recent_hotspots.py" in extracted["Verify-Codex-Hotspots.bat"]
-    assert "tools/agents/doctor.mjs" in extracted["Doctor-Agents.bat"]
-    assert "tools/agents/skill-lint.mjs" in extracted["Doctor-Agents.bat"]
+    assert "scripts/antigravity_skill_doctor.py" in extracted["Doctor-Agents.bat"]
 
 
 def test_aw_dev_missing_target_guard_static() -> None:
@@ -289,3 +285,34 @@ def test_doctor_and_hotspots_noninteractive_exit_forwarding(wrapper: str, invali
     assert invalid_result.returncode == invalid_exit, invalid_result.stdout
     assert "Press any key to continue" not in help_result.stdout
     assert "Press any key to continue" not in invalid_result.stdout
+
+
+def test_doctor_agents_and_tb_foreign_cwd_execution() -> None:
+    import json
+
+    env = noninteractive_env()
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    foreign_cwd = system_root / "System32"
+    if not foreign_cwd.is_dir():
+        foreign_cwd = ROOT.parent
+
+    doctor_result = run_process(["cmd.exe", "/c", str(ROOT / "Doctor-Agents.bat"), "--json"], cwd=foreign_cwd, env=env)
+    assert doctor_result.returncode == 0, doctor_result.stdout
+    payload = json.loads(doctor_result.stdout)
+    assert payload.get("ok") is True
+    assert "workspace" in (payload.get("summary") or {})
+
+    tb_doctor = run_process(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts" / "tb.ps1"), "doctor"],
+        cwd=foreign_cwd,
+        env=env,
+    )
+    assert tb_doctor.returncode == 0, tb_doctor.stdout
+
+    tb_trace = run_process(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts" / "tb.ps1"), "trace", "--help"],
+        cwd=foreign_cwd,
+        env=env,
+    )
+    assert tb_trace.returncode == 12, tb_trace.stdout
+    assert "tb: trace unavailable" in tb_trace.stdout

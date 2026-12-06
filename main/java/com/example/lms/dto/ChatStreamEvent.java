@@ -45,8 +45,24 @@ public record ChatStreamEvent(
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        ChatResponseDto.AnswerPersistence answerPersistence
+        ChatResponseDto.AnswerPersistence answerPersistence,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        ExecutionEventSignal executionEvent
 ) {
+        public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
+                Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
+                ScoreDeltaSignal scoreDelta, PipelineSnapshot pipelineSnapshot, DebugFxSignal debugFxSignal,
+                List<TransformerBlockSignal> transformerBlocks, SelectionEntropySignal selectionEntropySignal,
+                ChatResponseDto.GenerationTermination generationTermination, GenerationObservation observation,
+                String evidenceHint, com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue,
+                ChatResponseDto.AnswerPersistence answerPersistence) {
+                this(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId, learningContext,
+                        evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, observation,
+                        evidenceHint, googleSearchRescue, answerPersistence, null);
+        }
+
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
                 List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
@@ -57,14 +73,21 @@ public record ChatStreamEvent(
                 this(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId, learningContext,
                         evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
                         transformerBlocks, selectionEntropySignal, generationTermination, observation,
-                        evidenceHint, googleSearchRescue, null);
+                        evidenceHint, googleSearchRescue, null, null);
         }
 
         public ChatStreamEvent withAnswerPersistence(ChatResponseDto.AnswerPersistence persistence) {
                 return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
                         learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
                         transformerBlocks, selectionEntropySignal, generationTermination, observation,
-                        evidenceHint, googleSearchRescue, persistence);
+                        evidenceHint, googleSearchRescue, persistence, executionEvent);
+        }
+
+        public ChatStreamEvent withExecutionEvent(ExecutionEventSignal nextExecutionEvent) {
+                return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
+                        learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, observation,
+                        evidenceHint, googleSearchRescue, answerPersistence, nextExecutionEvent);
         }
 
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
@@ -80,7 +103,7 @@ public record ChatStreamEvent(
         public ChatStreamEvent withGoogleSearchRescue(com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult result) {
                 return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
                         learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot,
-                        debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination, observation, evidenceHint, result, answerPersistence);
+                        debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination, observation, evidenceHint, result, answerPersistence, executionEvent);
         }
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
@@ -106,7 +129,7 @@ public record ChatStreamEvent(
                 return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
                         learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot,
                         debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination,
-                        GenerationObservation.from(trace), ChatResponseDto.evidenceHintFrom(trace), googleSearchRescue, answerPersistence);
+                        GenerationObservation.from(trace), ChatResponseDto.evidenceHintFrom(trace), googleSearchRescue, answerPersistence, executionEvent);
         }
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
@@ -311,6 +334,122 @@ public record ChatStreamEvent(
         public static ChatStreamEvent understanding(String json) {
                 return new ChatStreamEvent("understanding", json, null, null, null, null, null, null,
                         LearningContextMetadata.empty(), List.of(), null, null, null, null, null, List.of());
+        }
+
+        public static ChatStreamEvent executionEvent(ExecutionEventSignal signal) {
+                String msg = signal == null ? null : signal.narration();
+                return new ChatStreamEvent("execution_event", msg, null, null, null, null, null, null,
+                        LearningContextMetadata.empty(), List.of(), null, null, null, null, null, List.of())
+                        .withExecutionEvent(signal);
+        }
+
+        /**
+         * Structured, redacted real-time agent execution event signal (Codex-style lifecycle & commentary).
+         * Never carries raw prompts, queries, tool arguments/outputs, private reasoning, secrets, or absolute paths.
+         */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        public record ExecutionEventSignal(
+                String eventType,
+                String lifecycleState,
+                String actorId,
+                String operationIdHash,
+                String taskIdHash,
+                Long seq,
+                Long occurredAtEpochMs,
+                Integer count,
+                Long durationMs,
+                String verdict,
+                String targetPath,
+                String changeKind,
+                String narration
+        ) {
+                public static final java.util.Set<String> ALLOWED_EVENT_TYPES = java.util.Set.of(
+                        "TASK_STARTED", "PLAN_UPDATED", "SEARCH_STARTED", "EVIDENCE_FOUND",
+                        "TOOL_STARTED", "TOOL_COMPLETED", "TOOL_FAILED", "FILE_CHANGED",
+                        "VALIDATION_STARTED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
+                public static final java.util.Set<String> ALLOWED_LIFECYCLE_STATES = java.util.Set.of(
+                        "PLANNED", "STARTED", "RUNNING", "WAITING", "COMPLETED", "PARTIAL", "FAILED", "CANCELLED", "SKIPPED");
+                public static final java.util.Set<String> ALLOWED_CHANGE_KINDS = java.util.Set.of(
+                        "ADDED", "MODIFIED", "DELETED");
+                private static final Pattern SAFE_ACTOR_OR_CODE = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$");
+                private static final Pattern SAFE_REL_PATH = Pattern.compile("^(?!/|[A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9_./-]{1,160}$");
+                private static final Pattern FORBIDDEN_TARGET_PATH = Pattern.compile("(?i)(?:^|/)(?:\\.env|\\.secret|auth\\.json|id_rsa|id_ed25519)|\\.(?:pem|key|pfx|p12|jks)$");
+
+                public ExecutionEventSignal {
+                        eventType = eventType != null && ALLOWED_EVENT_TYPES.contains(eventType) ? eventType : "PLAN_UPDATED";
+                        lifecycleState = lifecycleState != null && ALLOWED_LIFECYCLE_STATES.contains(lifecycleState) ? lifecycleState : "RUNNING";
+                        actorId = sanitizeToken(actorId, "orchestrator");
+                        operationIdHash = sanitizeOptionalToken(operationIdHash);
+                        taskIdHash = sanitizeOptionalToken(taskIdHash);
+                        seq = nonNegative(seq);
+                        occurredAtEpochMs = nonNegative(occurredAtEpochMs);
+                        count = nonNegative(count);
+                        durationMs = nonNegative(durationMs);
+                        verdict = sanitizeOptionalToken(verdict);
+                        targetPath = sanitizeWorkspacePath(targetPath);
+                        changeKind = changeKind != null && ALLOWED_CHANGE_KINDS.contains(changeKind) ? changeKind : null;
+                        narration = sanitizeNarration(narration);
+                }
+
+                public ExecutionEventSignal withSeqAndTask(long nextSeq, String nextTaskIdHash) {
+                        return new ExecutionEventSignal(
+                                eventType, lifecycleState, actorId, operationIdHash,
+                                nextTaskIdHash != null ? nextTaskIdHash : taskIdHash,
+                                nextSeq, occurredAtEpochMs != null ? occurredAtEpochMs : System.currentTimeMillis(),
+                                count, durationMs, verdict, targetPath, changeKind, narration);
+                }
+
+                public Map<String, Object> toTraceMap() {
+                        java.util.LinkedHashMap<String, Object> out = new java.util.LinkedHashMap<>();
+                        if (seq != null) out.put("seq", seq);
+                        out.put("eventType", eventType);
+                        out.put("lifecycleState", lifecycleState);
+                        if (actorId != null) out.put("actorId", actorId);
+                        if (operationIdHash != null) out.put("operationIdHash", operationIdHash);
+                        if (count != null) out.put("count", count.longValue());
+                        if (durationMs != null) out.put("durationMs", durationMs);
+                        if (verdict != null) out.put("verdict", verdict);
+                        if (targetPath != null) out.put("targetPath", targetPath);
+                        if (changeKind != null) out.put("changeKind", changeKind);
+                        if (narration != null) out.put("narration", narration);
+                        return Map.copyOf(out);
+                }
+
+                private static String sanitizeToken(String raw, String fallback) {
+                        String cleaned = clean(raw);
+                        if (cleaned == null || !SAFE_ACTOR_OR_CODE.matcher(cleaned).matches()
+                                || cleaned.matches("(?i)^(sk-|AIza|eyJ|gh[pousr]_).*")) {
+                                return fallback;
+                        }
+                        return cleaned;
+                }
+
+                private static String sanitizeOptionalToken(String raw) {
+                        return sanitizeToken(raw, null);
+                }
+
+                public static String sanitizeWorkspacePath(String raw) {
+                        if (raw == null) return null;
+                        String normalized = raw.trim().replace('\\', '/');
+                        while (normalized.startsWith("./")) normalized = normalized.substring(2);
+                        if (normalized.isEmpty()
+                                || !SAFE_REL_PATH.matcher(normalized).matches()
+                                || FORBIDDEN_TARGET_PATH.matcher(normalized).find()) {
+                                return null;
+                        }
+                        return normalized;
+                }
+
+                public static String sanitizeNarration(String raw) {
+                        String cleaned = cleanSignal(raw);
+                        if (cleaned == null || PIISanitizer.containsPrivateData(cleaned)) {
+                                return null;
+                        }
+                        if (!cleaned.equals(SafeRedactor.redact(cleaned))) {
+                                return null;
+                        }
+                        return cleaned.length() <= 160 ? cleaned : cleaned.substring(0, 160);
+                }
         }
 
         /**

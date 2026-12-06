@@ -74,6 +74,8 @@ def observed_test_build(base_url: str, mock: bool) -> dict[str, Any]:
     field = "awx"
     if target.hostname == PUBLIC_HOST:
         role, url, field = "MAIN", f"{base_url}/api/chat/ui-heartbeat", "runtimeRelease"
+    elif role is None and target.hostname in LOOPBACK_HOSTS and target.scheme == "http":
+        role, url, field = "LOOPBACK", f"{base_url}/api/chat/ui-heartbeat", "runtimeRelease"
     if role is None:
         return {"role": "LOOPBACK", "buildId": None}
     try:

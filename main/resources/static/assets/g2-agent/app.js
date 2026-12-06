@@ -32,7 +32,7 @@
     revision++;
     try {
       endpoint.value = config.createDraft(window.location.origin);
-      say('현재 사이트의 주소 초안입니다. demo1 중계 API가 아직 없어 사용할 수 없습니다. 저장 전 주소를 검토하세요.');
+      say('현재 사이트의 기본 연결 주소(/api/chat/sync) 초안을 채웠습니다. awxe_ 토큰은 G2 연결 홈에서 발급하며, 실제 안경 전달은 별도로 확인하세요.');
     } catch { say('현재 사이트에서 주소 초안을 만들 수 없습니다. 준비된 서버의 전체 연결 주소를 직접 입력하세요.'); }
   });
   byId('copy-endpoint').addEventListener('click', async () => {

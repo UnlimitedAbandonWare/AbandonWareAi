@@ -50,25 +50,36 @@ public final class ChatRequestSettingsMerger {
         normalizePairs(values, pairIntent, sources, original.containsKey("model") || original.containsKey("modelSelectionMode")
                 ? "REQUEST" : "SESSION");
         String modelSelectionMode = String.valueOf(values.get("modelSelectionMode"));
-        boolean pinnedExplicitOauthRequest = "oauth_api".equals(modelSelectionMode)
-                && "REQUEST".equals(sources.get("model"));
-        if (!"strict".equals(modelSelectionMode) && !pinnedExplicitOauthRequest
+        boolean explicitRequestModel = "REQUEST".equals(sources.get("model"))
+                && values.get("model") instanceof String reqModel
+                && !java.util.Set.of("auto", "llmrouter.auto").contains(reqModel);
+        if (explicitRequestModel) {
+            com.example.lms.search.TraceStore.put("llm.model.requestedExplicit", String.valueOf(values.get("model")));
+        }
+        if (!"strict".equals(modelSelectionMode) && !explicitRequestModel
                 && values.get("model") instanceof String model) {
             // Non-strict retirement fallback: retired 5.6 slugs inherited from stored tiers resolve
-            // to the admitted Sol ladder, while explicit REQUEST oauth_api selections remain pinned.
+            // to the admitted Sol ladder, while explicit REQUEST model selections remain pinned.
             String sol = ChatGptOAuthRegistration.DEFAULT_MAIN_MODEL;
             String preferredOauthRoute = factoryValues.get("model") instanceof String factoryModel
                     && ChatGptOAuthRegistration.isRoute(factoryModel)
                     ? factoryModel
                     : ChatGptOAuthRegistration.route(sol);
-            values.put("model", switch (model) {
+            String rewritten = switch (model) {
                 case "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-sol" ->
                         "oauth_api".equals(modelSelectionMode) ? ChatGptOAuthRegistration.route(sol)
                                 : preferredOauthRoute;
                 case "gpt-5.6-luna", "gpt-5.6-sol" -> sol;
                 case "openai:gpt-5.6-luna", "openai:gpt-5.6-sol" -> "openai:" + sol;
                 default -> model;
-            });
+            };
+            if (!rewritten.equals(model)) {
+                values.put("model", rewritten);
+                com.example.lms.search.TraceStore.put("llm.model.storedBeforeRewrite", model);
+                com.example.lms.search.TraceStore.put("llm.model.retirementRewritten", true);
+                com.example.lms.search.TraceStore.put("llm.gateway.fallbackReason", "stored_tier_retired_slug_normalized");
+                com.example.lms.search.TraceStore.put("fallbackReason", "stored_tier_retired_slug_normalized");
+            }
         }
         Map<String, Object> valid = com.example.lms.service.ChatPreferenceService.validate(values);
         ChatRequestDto normalized = ui.toBuilder().model((String) valid.get("model"))
@@ -91,7 +102,7 @@ public final class ChatRequestSettingsMerger {
                 .responseLanguage((String) valid.get("responseLanguage"))
                 .memoryMode((String) valid.get("memoryMode"))
                 .retrievalRequestIntent(ui.getRetrievalRequestIntent() != null ? ui.getRetrievalRequestIntent()
-                        : new ChatRequestDto.RetrievalRequestIntent(ui.getUseWebSearch(), ui.getUseRag()))
+                        : new ChatRequestDto.RetrievalRequestIntent(ui.getUseWebSearch(), (Boolean) original.get("useRag")))
                 .build();
         ChatRequestDto effective = merge(normalized, Map.of(), factory.getUseRag(), log,
                 !"FACTORY".equals(sources.get("temperature")),
