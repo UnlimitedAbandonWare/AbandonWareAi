@@ -299,6 +299,249 @@ class CliExecPatternsTest(unittest.TestCase):
         self.assertIn("sessions-dir-missing", buf.getvalue())
 
 
+def _session_meta(cwd=None, source="vscode", originator="Codex Desktop",
+                  thread_source="user"):
+    payload = {"id": "s-test", "originator": originator,
+               "thread_source": thread_source, "source": source}
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    return {"timestamp": _ts(), "type": "session_meta", "payload": payload}
+
+
+def _command_completed(status, output, exit_code=0, call_id=None):
+    item = {"id": "exec-test", "type": "CommandExecution", "status": status,
+            "exit_code": exit_code, "aggregated_output": output,
+            "command": ["cmd"], "stderr": "", "stdout": ""}
+    if call_id is not None:
+        item["call_id"] = call_id
+    return {"timestamp": _ts(), "type": "event_msg",
+            "payload": {"type": "item_completed", "item": item}}
+
+
+def _call_output(call_id, output, kind="function_call_output"):
+    return {"timestamp": _ts(), "type": "response_item",
+            "payload": {"type": kind, "call_id": call_id, "output": output}}
+
+
+def _run_summary(td, records_by_name, extra_args=None):
+    d = Path(td) / "sessions"
+    d.mkdir(exist_ok=True)
+    for name, records in records_by_name.items():
+        _write_jsonl(d, name, records)
+    out = Path(td) / "summary.json"
+    args = ["--sessions-dir", str(d), "--max-files", "10",
+            "--out", str(out)]
+    if extra_args:
+        args.extend(extra_args)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = miner.main(args)
+    return rc, json.loads(out.read_text(encoding="utf-8"))
+
+
+class FailureGatingRegressionTest(unittest.TestCase):
+    def test_rule_doc_prose_in_successful_output_not_errors(self):
+        prose = ("rules say no 429 retry; HTTP 403 is quoted; "
+                 "timeoutSec is a config key; os error 5 is mentioned")
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _fc_call("exec_command", json.dumps({"cmd": "echo ok"}),
+                         call_id="ok"),
+                _call_output("ok", prose)]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["totals"]["errorEvents"], 0)
+        self.assertEqual(rep["errors"]["byClass"], {})
+
+    def test_failed_command_scans_once_per_event_class(self):
+        output = ("status code 429\nstatus code 429\n403 Forbidden\n"
+                  "Access is denied. (os error 5)\noperation timed out")
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _command_completed("failed", output, exit_code=1)]})
+        self.assertEqual(rc, 0)
+        row = rep["sessions"][0]
+        self.assertEqual(row["commandFailures"], 1)
+        self.assertEqual(row["errorCounts"].get("rate_limit"), 1)
+        self.assertEqual(row["errorCounts"].get("auth_error"), 1)
+        self.assertEqual(row["errorCounts"].get("permission_denied"), 1)
+        self.assertEqual(row["errorCounts"].get("timeout"), 1)
+
+    def test_completed_command_output_not_scanned(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _command_completed("completed", "status code 429\n403 Forbidden",
+                                   exit_code=0)]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["totals"]["errorEvents"], 0)
+
+    def test_call_output_scans_only_failed_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = _fc_call("exec_command", json.dumps({"cmd": "false"}),
+                           call_id="bad")
+            bad["payload"]["status"] = "failed"
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                bad,
+                _call_output("bad", "status code 429"),
+                _fc_call("exec_command", json.dumps({"cmd": "echo ok"}),
+                         call_id="good"),
+                _call_output("good", "status code 429")],
+                })
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"].get("rate_limit"), 1)
+
+    def test_structured_exec_output_scans_only_nonzero_chunk(self):
+        def chunk(code, text):
+            return {"type": "input_text", "text": json.dumps({
+                "status": "fulfilled",
+                "value": {"exit_code": code, "output": text}})}
+        output = [chunk(1, "status code 429\nstatus code 429"),
+                  chunk(0, "status code 429")]
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _exec_call("await tools.exec_command({cmd:\"x\"})",
+                           call_id="wrapped"),
+                _call_output("wrapped", output,
+                             kind="custom_tool_call_output")],
+                })
+        self.assertEqual(rc, 0)
+        row = rep["sessions"][0]
+        self.assertEqual(rep["errors"]["byClass"].get("rate_limit"), 1)
+        self.assertEqual(row["execWrapperCalls"], 1)
+        self.assertEqual(rep["totals"]["execWrapperCalls"], 1)
+
+    def test_output_event_caps_same_class_across_structured_chunks(self):
+        def chunk(text):
+            return {"type": "input_text", "text": json.dumps({
+                "status": "fulfilled",
+                "value": {"exit_code": 1, "output": text}})}
+        output = [chunk("status code 429"), chunk("status code 429")]
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _exec_call("await tools.exec_command({cmd:\"x\"})",
+                           call_id="wrapped-cap"),
+                _call_output("wrapped-cap", output,
+                             kind="custom_tool_call_output")],
+                })
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"].get("rate_limit"), 1)
+
+    def test_mcp_failure_output_scanned_once(self):
+        item = {"id": "m1", "type": "McpToolCall", "status": "failed",
+                "server": "srv", "tool": "tool",
+                "result": {"isError": True, "content": [
+                    {"type": "text", "text": "403 Forbidden\n403 Forbidden"}]}}
+        rec = {"timestamp": _ts(), "type": "event_msg",
+               "payload": {"type": "item_completed", "item": item}}
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [rec]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"].get("auth_error"), 1)
+        self.assertEqual(rep["errors"]["byClass"].get("mcp_failure"), 1)
+
+
+class FailureGatingEdgeRegressionTest(unittest.TestCase):
+    def test_failed_command_rule_doc_prose_not_errors(self):
+        prose = ("rules say no 429 retry; HTTP 403 is quoted; "
+                 "timeoutSec is a config key; os error 5 is mentioned\n"
+                 "5. rg access denied (os error 5) under scratch dirs: "
+                 "add `--glob '!scratch/**'`; treat remaining os error 5 "
+                 "lines as noise, not failure.")
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _command_completed("failed", prose, exit_code=1)]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"], {})
+
+    def test_unmatched_output_not_scanned_even_with_nonzero_exit(self):
+        output = {"exit_code": 1, "output": "status code 429"}
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _call_output("orphan", output)]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["totals"]["errorEvents"], 0)
+
+    def test_output_scans_when_matching_terminal_exit_is_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _fc_call("exec_command", json.dumps({"cmd": "false"}),
+                         call_id="terminal"),
+                _command_completed("completed", "", exit_code=1,
+                                   call_id="terminal"),
+                _call_output("terminal", "status code 429")],
+                })
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"].get("rate_limit"), 1)
+
+    def test_direct_structured_output_nonzero_scanned_once(self):
+        output = {"exitCode": 1,
+                  "output": "status code 429\nstatus code 429"}
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _fc_call("exec_command", json.dumps({"cmd": "false"}),
+                         call_id="structured"),
+                _call_output("structured", output)],
+                })
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"].get("rate_limit"), 1)
+
+    def test_raw_output_nonzero_exit_text_scanned(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {"rollout-a.jsonl": [
+                _fc_call("exec_command", json.dumps({"cmd": "false"}),
+                         call_id="raw"),
+                _call_output("raw", "Exit code: 1\nstatus code 429")],
+                })
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["errors"]["byClass"].get("rate_limit"), 1)
+
+
+class ScopeAttributionRegressionTest(unittest.TestCase):
+    def test_session_meta_cwd_and_cohort_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, rep = _run_summary(td, {
+                "rollout-desktop.jsonl": [
+                    _session_meta(cwd=Path(td) / "repo" / "src",
+                                  source="vscode")],
+                "rollout-exec.jsonl": [
+                    _session_meta(cwd=Path(td) / "repo" / "src",
+                                  source="exec", originator="codex_exec")],
+                "rollout-subagent.jsonl": [
+                    _session_meta(cwd=Path(td) / "repo" / "src",
+                                  source={"subagent": {"id": "child"}},
+                                  thread_source="subagent")],
+                })
+        self.assertEqual(rc, 0)
+        cohorts = {row["file"]: row["cohort"] for row in rep["sessions"]}
+        self.assertEqual(cohorts["rollout-desktop.jsonl"], "desktop")
+        self.assertEqual(cohorts["rollout-exec.jsonl"], "exec")
+        self.assertEqual(cohorts["rollout-subagent.jsonl"], "subagent")
+        self.assertTrue(all(row["cwd"] for row in rep["sessions"]))
+
+    def test_filter_repo_root_uses_path_boundary_and_keeps_missing_cwd(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo" / "src"
+            sibling = Path(td) / "repo" / "src2"
+            repo.mkdir(parents=True)
+            sibling.mkdir(parents=True)
+            records = {
+                "rollout-inside.jsonl": [_session_meta(cwd=repo)],
+                "rollout-sibling.jsonl": [_session_meta(cwd=sibling)],
+                "rollout-legacy.jsonl": [_user_msg("legacy fixture")],
+            }
+            rc, rep = _run_summary(td, records, extra_args=[
+                "--filter-repo-root", "--repo-root", str(repo)])
+            rc2, rep2 = _run_summary(td, records,
+                                     extra_args=["--repo-root", str(repo)])
+        self.assertEqual(rc, 0)
+        selected = set(rep["window"]["selectedFiles"])
+        self.assertIn("rollout-inside.jsonl", selected)
+        self.assertIn("rollout-legacy.jsonl", selected)
+        self.assertNotIn("rollout-sibling.jsonl", selected)
+        self.assertEqual(rc2, 0)
+        self.assertIn("rollout-sibling.jsonl",
+                      set(rep2["window"]["selectedFiles"]))
+
+
 class LegacyReportRegressionTest(unittest.TestCase):
     def test_default_report_still_written(self):
         with tempfile.TemporaryDirectory() as td:

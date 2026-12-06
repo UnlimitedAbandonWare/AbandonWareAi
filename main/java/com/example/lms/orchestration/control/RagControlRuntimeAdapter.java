@@ -623,6 +623,7 @@ public final class RagControlRuntimeAdapter {
         VERIFIED_SUBSET("verification_supported_subset"),
         CITED_VERIFIED_SUBSET("verification_cited_supported_subset"),
         ATTRIBUTED_VERIFIED_SUBSET("verification_attributed_supported_subset"),
+        CONDITIONAL_TECHNICAL_FALLBACK("verification_conditional_technical_fallback"),
         PROVISIONAL_ANSWER("verification_provisional_answer"),
         SUBJECT_MISMATCH_GUIDANCE("answer_subject_mismatch"),
         SUBJECT_EVIDENCE_GUIDANCE("answer_subject_evidence_missing");
@@ -691,7 +692,8 @@ public final class RagControlRuntimeAdapter {
             boolean subsetWithMarkdownLink = kind == NonModelRelease.VERIFIED_SUBSET
                     && finalBody != null && finalBody.contains("](");
             boolean attributedSubsetWithoutLink = (kind == NonModelRelease.ATTRIBUTED_VERIFIED_SUBSET
-                    || kind == NonModelRelease.CITED_VERIFIED_SUBSET)
+                    || kind == NonModelRelease.CITED_VERIFIED_SUBSET
+                    || kind == NonModelRelease.CONDITIONAL_TECHNICAL_FALLBACK)
                     && (finalBody == null || !finalBody.contains("](https://"));
             if (kind == NonModelRelease.NONE || subsetWithMarkdownLink || attributedSubsetWithoutLink) {
                 return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
@@ -722,6 +724,10 @@ public final class RagControlRuntimeAdapter {
                 case ATTRIBUTED_VERIFIED_SUBSET, CITED_VERIFIED_SUBSET ->
                         verificationKnown && "partial".equals(status) && citableCount > 0
                         && Boolean.TRUE.equals(TraceStore.get("factVerifier.attributedRepair.accepted"));
+                case CONDITIONAL_TECHNICAL_FALLBACK ->
+                        verificationKnown && "conditional_technical_fallback".equals(status) && citableCount > 0
+                        && "CONDITIONAL_TECHNICAL_FALLBACK".equals(TraceStore.get("factVerifier.releaseMode"))
+                        && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
                 case INSUFFICIENT_EXCERPT, INSUFFICIENT_GUIDANCE ->
                         verificationKnown && "insufficient".equals(status);
                 case PROVISIONAL_ANSWER -> provisionalReleaseAuthorized(status);

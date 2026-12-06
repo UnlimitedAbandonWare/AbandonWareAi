@@ -1,10 +1,16 @@
 package com.example.lms.service;
 
 import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Pure literal answers for the workflow's direct-response path. */
 public final class DeterministicLiteralAnswers {
+
+    private static final Pattern KOREAN_NUMBER_ONLY_SUBTRACTION = Pattern.compile(
+            "([+-]?\\d{1,9})\\s*에서\\s*([+-]?\\d{1,9})\\s*(?:을|를)\\s*빼면\\s*"
+                    + "얼마(?:인가요|입니까|예요|야)?[?!.]*\\s*숫자\\s*만\\s*"
+                    + "(?:답|말해)\\s*(?:해\\s*)?(?:주세요|줘)[?!.]*");
 
     private DeterministicLiteralAnswers() {
     }
@@ -31,7 +37,13 @@ public final class DeterministicLiteralAnswers {
         if (numberOnlyNegated) {
             return null;
         }
-        java.util.regex.Matcher matcher = Pattern.compile(
+        Matcher subtraction = KOREAN_NUMBER_ONLY_SUBTRACTION.matcher(text.strip());
+        if (subtraction.matches()) {
+            long left = Long.parseLong(subtraction.group(1));
+            long right = Long.parseLong(subtraction.group(2));
+            return Long.toString(left - right);
+        }
+        Matcher matcher = Pattern.compile(
                 "(?<![\\p{L}\\p{N}.,+\\-*/^%\\u00d7xX])"
                 + "([+-]?\\d{1,9})\\s*([+\\u00d7xX*]|\\uB354\\uD558\\uAE30|\\uACF1\\uD558\\uAE30)\\s*([+-]?\\d{1,9})"
                         + "(?![\\p{N}A-Za-z+\\-*/^%\\u00d7xX]|[.,]\\d)")

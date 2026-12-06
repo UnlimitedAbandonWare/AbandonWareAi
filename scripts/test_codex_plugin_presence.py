@@ -50,8 +50,11 @@ def make_tree(base: Path) -> Path:
         f"AWX_TOKEN = \"{_secretish()}\"\n"
         '[mcp_servers."awx-control-tower"]\n'
         f"command = '{exe}'\n"
+        "enabled = false\n"
         '[mcp_servers.exa]\n'
         'url = "https://mcp.exa.example/sse"\n'
+        '[mcp_servers.metaWearables]\n'
+        'url = "https://meta.example.test/mcp"\n'
         '[mcp_servers."ghost-stdio"]\n'
         'command = "C:/no-such-dir-zzz/tool-zzz"\n'
         '[mcp_servers."bad-remote"]\n'
@@ -70,7 +73,7 @@ def make_tree(base: Path) -> Path:
             "- app-69ea4ed2cf7c8191b742ef3622479ddd:Search: (file: r6/app-69ea4ed2cf7c8191b742ef3622479ddd/4.0.1/skills/Search/SKILL.md)\n")
     rollout = (
         json.dumps({"type": "session_meta", "payload": {
-            "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+            "cwd": str(base),
             "timestamp": "2026-10-03T00:00:00Z"}}) + "\n"
         + json.dumps({"type": "world_state", "payload": {"state": {
             "host_skills": {"body": body}}}}) + "\n"
@@ -85,12 +88,16 @@ def make_tree(base: Path) -> Path:
         rollout, encoding="utf-8")
     other = (
         json.dumps({"type": "session_meta", "payload": {
-            "cwd": "C:\\other\\root", "timestamp": "2026-10-03T01:00:00Z"}})
+            "cwd": str(base.parent / "other"), "timestamp": "2026-10-03T01:00:00Z"}})
         + "\n")
     (sess_dir / "rollout-2026-10-03T01-00-00-bbbb.jsonl").write_text(
         other, encoding="utf-8")
     os.utime(sess_dir / "rollout-2026-10-03T01-00-00-bbbb.jsonl")
     return home
+
+
+def record(kind, **payload):
+    return json.dumps({"type": kind, "payload": payload}) + "\n"
 
 
 class PresenceTest(unittest.TestCase):
@@ -195,10 +202,131 @@ class PresenceTest(unittest.TestCase):
         self.assertEqual(by["Supabase"], "NOT_ENABLED")
 
     def test_latest_session_picks_demo1_cwd(self):
-        found = cp.find_latest_session(
-            self.home, "C:\\AbandonWare\\demo-1\\demo-1\\src")
+        found = cp.find_latest_session(self.home, str(self.dir))
         self.assertIsNotNone(found)
         self.assertIn("aaaa", found.name)
+
+    def make_rollout(self, name, cwd, mtime, **meta):
+        path = self.home / "sessions" / f"rollout-{name}.jsonl"
+        path.write_text(record("session_meta", cwd=str(cwd), **meta), encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_latest_session_requires_path_boundary(self):
+        root = self.dir / "src"
+        self.make_rollout("sibling-hyphen", self.dir / "src-copy", 104, source="vscode")
+        self.make_rollout("sibling-digit", self.dir / "src2", 103, source="cli")
+        self.make_rollout("ancestor", self.dir, 102, source="cli")
+        self.assertIsNone(cp.find_latest_session(self.home, str(root)))
+        child = self.make_rollout("child", root / "docs", 101, source="cli")
+        self.assertEqual(cp.find_latest_session(self.home, str(root / ".")), child)
+
+    def test_latest_session_prefers_interactive_and_surfaces_metadata(self):
+        root = self.dir / "src"
+        desktop = self.make_rollout("desktop", root, 101, source="vscode",
+                                    originator="Codex Desktop", cli_version="0.173.0-alpha.4.1")
+        self.make_rollout("exec-origin", root, 102, originator="codex_exec")
+        self.make_rollout("exec-source", root, 103, source="exec", originator="Codex Desktop")
+        subagent = self.make_rollout("subagent", root / "scripts", 104,
+                                     source={"subagent": {"thread_spawn": {"nickname": "private fixture"}}})
+        config = self.home / "config.toml"
+        skill = root / "SKILL.md"
+        sess = cp.build_report(root, self.home, config, skill, None)["latestSession"]
+        self.assertEqual(sess["file"], desktop.name)
+        self.assertEqual(sess["cliVersion"], "0.173.0-alpha.4.1")
+        self.assertEqual(sess["originator"], "Codex Desktop")
+        self.assertEqual(sess["threadSource"], "vscode")
+        self.assertTrue(sess["cwdExact"])
+        fallback = cp.build_report(root, self.home, config, skill, subagent)["latestSession"]
+        self.assertFalse(fallback["cwdExact"])
+        self.assertEqual(fallback["threadSource"], "subagent")
+        self.assertNotIn("private fixture", json.dumps(fallback))
+        # The shared fixtures are newer files outside this root. Within the
+        # newest three matching files there are only non-interactive rollouts.
+        self.assertEqual(cp.find_latest_session(self.home, str(root), limit=5), subagent)
+
+    def test_legacy_catalog_and_invocation(self):
+        sess = self.report()["latestSession"]
+        self.assertTrue(sess["hostSkills"])
+        self.assertEqual(sess["roots"], [
+            "app-69ea4ed2cf7c8191b742ef3622479ddd@openai-curated-remote",
+            "vercel@openai-curated-remote",
+        ])
+        self.assertEqual(sess["apps"], ["GitHub"])
+        self.assertEqual(sess["appsExposed"], [])
+        self.assertEqual(sess["mcpToolsExposed"], [])
+
+    def test_structured_catalog_and_tool_deltas(self):
+        path = self.dir / "structured.jsonl"
+        cached = "C:/fake/plugins/cache/market/"
+        removed = json.dumps(["host", "host", cached + "old/1/skills/SKILL.md"])
+        kept = json.dumps(["host", "host", (cached + "kept/1/SKILL.md").replace("/", "\\")])
+        added = json.dumps(["host", "host", cached + "new/1/SKILL.md"])
+        entry = {"fingerprint": "fixture-only", "shown": True}
+        full = record("world_state", full=True, state={
+            "host_skills": {
+                "roots": {"r14": cached + "superpowers/7.0.1/skills", "r15": cached + "former-root"},
+                "entries": {removed: entry, kept: entry, "bad-key": entry},
+                "usage": {"tokens": 10, "characters": 35},
+            },
+            "tools": {"mcp__codex_apps__github": {}, "mcp__codex_apps__google_drive": {},
+                      "mcp__exa": {}, "mcp__metaWearables__search": {}, "shell": {}},
+        })
+        delta = record("world_state", full=False, state={
+            "host_skills": {"roots": {"r15": cached + "replacement-root"},
+                            "entries": {removed: None, added: entry}},
+            "tools": {"mcp__codex_apps__github": None, "mcp__exa": None,
+                      "mcp__codex_apps__slack": {}},
+        })
+        invoked = record("event_msg", item={"server": "codex_apps", "appName": "GitHub",
+                                            "arguments": "private fixture"})
+        path.write_text(full + delta + record("world_state", full=False, state={
+            "host_skills": None, "tools": {"mcp__awx-shared": {}}}) + invoked, encoding="utf-8")
+        sess = cp.session_plugins(path)
+        self.assertTrue(sess["hostSkills"])
+        self.assertEqual(sess["roots"], ["kept@market", "new@market", "replacement-root@market",
+                                         "superpowers@market"])
+        self.assertEqual(sess["apps"], ["GitHub"])
+        self.assertEqual(sess["appsExposed"], ["google_drive", "slack"])
+        self.assertEqual(sess["mcpToolsExposed"], ["awx-shared", "metaWearables__search"])
+        for private in ("private fixture", "fixture-only", cached):
+            self.assertNotIn(private, json.dumps(sess))
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(record("world_state", full=True, state={
+                "host_skills": {"entries": {}}, "tools": {}}))
+        sess = cp.session_plugins(path)
+        self.assertTrue(sess["hostSkills"])
+        self.assertEqual(sess["roots"], [])
+        self.assertEqual(sess["apps"], ["GitHub"])
+        self.assertEqual(sess["appsExposed"], [])
+        self.assertEqual(sess["mcpToolsExposed"], [])
+
+    def test_empty_structured_skill_roots_are_observed(self):
+        path = self.dir / "roots-only.jsonl"
+        path.write_text(record("world_state", full=True, state={"host_skills": {"roots": {}}}),
+                        encoding="utf-8")
+        self.assertTrue(cp.session_plugins(path)["hostSkills"])
+
+    def test_mcp_lanes_separate_active_and_unusable_servers(self):
+        by = {r["lane"]: r for r in self.report()["lanes"]}
+        self.assertIn("mcp:exa", by["Exa"]["cacheHit"])
+        self.assertEqual(by["Meta Wearables"]["status"], "ENABLED")
+        self.assertEqual(by["Meta Wearables"]["cacheHit"], ["mcp:metaWearables"])
+        awx = by["AWX Control Tower"]
+        self.assertEqual(awx["status"], "ENABLED")
+        self.assertEqual(awx["cacheHit"], [
+            "dev-6aa5e6bf1a0881919e7aa85c05fa85f6@created-by-me-remote",
+            "mcp:awx-shared",
+        ])
+        self.assertEqual(awx["mcpUnusable"], ["awx-control-tower"])
+
+    def test_missing_skill_matrix_is_reported(self):
+        self.assertTrue(self.report()["skillMatrixMissing"])
+        skill = self.dir / "SKILL.md"
+        skill.write_text("- **Exa / web research**\n- **Unmapped lane**\n", encoding="utf-8")
+        rep = cp.build_report(self.dir, self.home, self.home / "config.toml", skill, None)
+        self.assertFalse(rep["skillMatrixMissing"])
+        self.assertEqual(rep["skillLanesMissing"], ["Unmapped lane"])
 
     def test_json_stdout_clean_utf8_no_noise(self):
         """`--json` emits BOM-free UTF-8 JSON on stdout, LF endings, and

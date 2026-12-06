@@ -17,6 +17,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class QueryIntentSignalsTest {
 
     @Test
+    void treatsAnUnqualifiedPriceDifferenceAsAStandaloneComparison() {
+        for (var operands : List.of(List.of("폴드6", "폴드7"), List.of("폴드 6", "폴드 7"),
+                List.of("Galaxy Z Fold6", "Galaxy Z Fold7"))) {
+            String question = operands.get(0) + "과 " + operands.get(1) + "의 가격 차이를 말해봐";
+            var intent = QueryIntentSignals.analyze(question);
+            assertEquals(operands, intent.comparisonOperands(), question);
+            assertTrue(intent.hasExternalComparisonCue(), question);
+            assertTrue(intent.comparisonOnly(), question);
+            assertFalse(QueryIntentSignals.analyze(question + ". 그리고 출시일도 알려줘.").comparisonOnly());
+        }
+    }
+
+    @Test
     void retainsBothProductNamesInParallelKoreanWebSearchPriceQuestions() {
         for (String question : List.of(
                 "OpenAI Responses API의 현재 Standard 웹 검색과 Anthropic Claude API 웹 검색은 각각 1,000회당 얼마야? 각 서비스의 공식 가격 또는 웹 검색 문서를 해당 주장 옆에 인용해 줘.",

@@ -7,7 +7,7 @@ OpenAI 모델, OAuth, 데이터 공유 혜택, 구독 크레딧, Responses 웹 �
 | 작업 | 우선 확인 | 대체와 선택 조건 |
 |---|---|---|
 | 동의한 사용자 위치 응답 | [LocationService](../../../main/java/com/example/lms/location/LocationService.java#L195) | 최근 좌표를 지도 링크와 함께 표시한다. 주소 변환이 비어 있을 때 좌표 응답으로 내려가며, 동의와 데이터 유효기간을 확인한다. |
-| 제품 채팅의 일반 검색 | [Brave](providers/search.md#brave-web), [Naver](providers/search.md#naver-web) | 기존 검색 계획과 표면·시간 예산을 따른다. [Tavily](providers/search.md#tavily-search)는 자격·호출 예산 및 응답 증거가 있을 때 원문 근거 보강에 사용한다. SerpApi는 엔진 결과가 필요하고 승인된 경우만 선택한다. |
+| 공개 `/chat` 프리페치의 [Hybrid 검색](../../../main/java/com/example/lms/search/provider/HybridWebSearchProvider.java#L73) | [Brave](providers/search.md#brave-web), [Naver](providers/search.md#naver-web) | Hybrid 검색은 요청의 검색 조건과 공급자 상태·시간 예산을 따른다. 별도 RAG 경로에서는 자격·호출 예산 및 응답 증거에 따라 [Tavily](providers/search.md#tavily-search)로 원문 근거를 보강한다. SerpApi는 엔진 결과가 필요하고 승인된 경우만 선택한다. |
 | 한국어 웹 문서, 지역 또는 시점 | [Naver 웹](providers/search.md#naver-web), [Brave](providers/search.md#brave-web) | Brave의 freshness·locale과 Naver 웹문서 응답 구조를 확인한다. |
 | 개발 문서·코드 검색 | [Exa REST](providers/search.md#exa-search), [Exa MCP](providers/agents.md#exa-mcp) | OpenAI 공식 문서는 [Docs MCP](providers/agents.md#openai-docs-mcp). 공개 저장소 구조는 [DeepWiki](providers/agents.md#deepwiki-mcp)를 사용하고 해당 소스 파일을 직접 대조한다. |
 | 신선도 및 권위가 필요한 검색 | Brave의 날짜·도메인 조건, Naver의 적절한 vertical, Exa의 date/domain 옵션 | 어떤 결과에 출처가 실제로 붙었는지 확인한다. 공급자 검색 기능을 프로젝트 어댑터가 전달하는지는 카드에서 확인한다. |

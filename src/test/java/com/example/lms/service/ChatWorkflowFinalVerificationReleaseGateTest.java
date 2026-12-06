@@ -78,6 +78,32 @@ import static org.mockito.Mockito.when;
 
 class ChatWorkflowFinalVerificationReleaseGateTest {
 
+    @Test
+    void retrievalOffCanExplainAConceptButDoesNotReplaceExplicitEvidence() {
+        String question = "What is a Bloom filter and when is it useful? Answer in English in two sentences.";
+        var request = ChatRequestDto.builder().message(question).searchMode(SearchMode.OFF).useRag(false).build();
+        assertTrue(ChatWorkflow.allowsRetrievalOffConceptExplanation(request, question));
+        assertFalse(ChatWorkflow.allowsRetrievalOffConceptExplanation(request, "What is the current official price?"));
+        assertFalse(ChatWorkflow.allowsRetrievalOffConceptExplanation(request, question + " Cite the official source."));
+        assertFalse(ChatWorkflow.allowsRetrievalOffConceptExplanation(request.toBuilder().mode("STRICT").build(), question));
+        assertFalse(ChatWorkflow.allowsRetrievalOffConceptExplanation(request.toBuilder().useVerification(true).build(), question));
+        assertFalse(ChatWorkflow.allowsRetrievalOffConceptExplanation(request.toBuilder().useRag(true).build(), question));
+    }
+
+    @Test
+    void keepsVerifiedSubsetAfterRemovingDiagnosticsWithoutAllowingClaimOrSourceChanges() {
+        String source = "https://example.com/manual";
+        var citation = new RagEvidenceMetadata("W1", "WEB", "Manual", source,
+                null, null, null, 1, null, null);
+        String body = "The supported limit is 40 [W1](" + source + ").";
+        String verified = body + "\n\n[DIAG: internal note]";
+        String rendered = new OutputSanitizer().sanitize(verified).content();
+        assertEquals(body, rendered.strip());
+        assertEquals(List.of(citation), ChatWorkflow.retainVerifiedSubsetCitations(verified, rendered, List.of(citation)));
+        assertEquals(List.of(), ChatWorkflow.retainVerifiedSubsetCitations(verified, body.replace("40", "80"), List.of(citation)));
+        assertEquals(List.of(), ChatWorkflow.retainVerifiedSubsetCitations(verified, body.replace("/manual", "/other"), List.of(citation)));
+    }
+
     @org.junit.jupiter.api.Test
     void sessionMaterialRecallKeepsMixedAndExplicitEvidenceRequestsOnTheirExistingPath() {
         var recall = ChatRequestDto.builder().sessionId(41L).memoryMode("HYBRID")
@@ -1296,6 +1322,28 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         assertFalse(decision.content().contains("Draft with an unresolved source binding"));
         assertFalse(decision.releaseAllowed());
         assertFalse(decision.knowledgeWriteAllowed());
+    }
+
+    @Test
+    void cleanBackgroundCandidateRequiresKnownMetaInsufficiencyAndRemainingGuidance() {
+        var withheld = ChatWorkflow.applyFinalVerificationReleaseGate("Unsupported exact claim.", true,
+                "insufficient", true, false);
+        var guidance = ChatWorkflow.applyInsufficientVerificationRelease(withheld,
+                "What is a Bloom filter and when is it useful?", List.of(), List.of(), false, false);
+        try {
+            TraceStore.put("factVerifier.terminalStage", "meta_check");
+            TraceStore.put("factVerifier.meta.status", "INSUFFICIENT");
+            assertTrue(ChatWorkflow.isUnresolvedConceptInsufficiency(guidance, "insufficient"));
+            assertFalse(ChatWorkflow.isUnresolvedConceptInsufficiency(guidance, "unknown"));
+            assertFalse(ChatWorkflow.isUnresolvedConceptInsufficiency(withheld, "insufficient"));
+            TraceStore.put("factVerifier.meta.status", "MISMATCH");
+            assertFalse(ChatWorkflow.isUnresolvedConceptInsufficiency(guidance, "insufficient"));
+            TraceStore.put("factVerifier.meta.status", "INSUFFICIENT");
+            TraceStore.put("factVerifier.terminalStage", "claim_verification");
+            assertFalse(ChatWorkflow.isUnresolvedConceptInsufficiency(guidance, "insufficient"));
+        } finally {
+            TraceStore.clear();
+        }
     }
 
     @Test
@@ -3571,6 +3619,160 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 assertFalse(String.valueOf(TraceStore.get("finalAnswer.releaseReason")).startsWith("verification_unavailable"));
             }
         } finally { clearWorkflowState(); }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"automatic-plan", "automatic-plan-optional-vector", "explicit-plan", "strict-guard", "contradiction",
+            "blank-auto", "blank-forced", "blank-forced-explicit-verification", "blank-forced-contradiction",
+            "blank-forced-fact", "blank-forced-strict-guard", "blank-forced-verifier-block"})
+    void ordinarySearchRecoversBackgroundOrAnIndependentlyBoundExcerpt(String variant) {
+        MemoryHoldFixture fixture = memoryHoldFixture();
+        ChatWorkflow workflow = fixture.workflow();
+        ReflectionTestUtils.setField(workflow, "env", new MockEnvironment());
+        ReflectionTestUtils.setField(workflow, "verificationEnabled", true);
+        ReflectionTestUtils.setField(workflow, "hybridTopK", 2);
+        for (String field : List.of("keepNBrief", "keepNStd", "keepNDeep", "keepNUltra")) {
+            ReflectionTestUtils.setField(workflow, field, 2);
+        }
+        var rag = mock(com.example.lms.service.rag.LangChainRAGService.class);
+        var vector = mock(dev.langchain4j.rag.content.retriever.ContentRetriever.class);
+        when(rag.asContentRetriever(nullable(String.class))).thenReturn(vector);
+        when(vector.retrieve(any())).thenReturn(List.of());
+        ReflectionTestUtils.setField(workflow, "ragSvc", rag);
+        ReflectionTestUtils.setField(workflow, "rescueCount", new java.util.concurrent.atomic.AtomicLong());
+        ReflectionTestUtils.setField(workflow, "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var plate = mock(com.example.lms.artplate.ArtPlateSpec.class);
+        when(plate.webTopK()).thenReturn(2);
+        when(plate.webBudgetMs()).thenReturn(2_000);
+        var plateGate = mock(com.example.lms.artplate.NineArtPlateGate.class);
+        when(plateGate.decide(any())).thenReturn(plate);
+        ReflectionTestUtils.setField(workflow, "nineArtPlateGate", plateGate);
+        ReflectionTestUtils.setField(workflow, "planHintApplier", new com.example.lms.plan.PlanHintApplier(
+                new org.springframework.core.io.DefaultResourceLoader()));
+        var preprocessor = (QueryContextPreprocessor) ReflectionTestUtils.getField(workflow, "qcPreprocessor");
+        when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
+
+        boolean optionalVector = "automatic-plan-optional-vector".equals(variant);
+        boolean blankAnswer = variant.startsWith("blank-");
+        String url = blankAnswer ? "https://example.org/characters/risena" : "https://example.org/planting";
+        String passage = blankAnswer ? "리세나는 모라의 서부 항로를 담당하는 선장이다."
+                : "Garden soil should be watered when it is dry.";
+        var profiles = mock(com.example.lms.service.rag.auth.DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(eq(url), anyString())).thenReturn(true);
+        ReflectionTestUtils.setField(workflow, "promptDomainProfiles", profiles);
+        var source = currentReleaseSource("W1", url);
+        when(fixture.attribution().promoteForPromptDetailed(anyString(), nullable(List.class),
+                nullable(List.class), anyList(), any(), anyBoolean()))
+                .thenReturn(promoted(List.of(source), 1, 1, 0, 0, 0, 0));
+        when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
+                .thenAnswer(call -> call.getArgument(0));
+        String background = "A Bloom filter tests whether an item may belong to a set. "
+                + "It is useful for avoiding expensive lookups when it reports that an item is absent.";
+        String draft = blankAnswer ? "The assistant initially proposed an unverified explanation about the character."
+                : "A Bloom filter is a database index that requires a fresh scan on every lookup. [W1]";
+        when(fixture.model().chat(anyList())).thenReturn(recordedReply(draft), recordedReply(background));
+        var verifier = mock(FactVerifierService.class, call -> {
+            if (call.getMethod().getReturnType() != FactVerifierService.DetailedVerificationResult.class) {
+                return org.mockito.Answers.RETURNS_DEFAULTS.answer(call);
+            }
+            TraceStore.put("factVerifier.terminalStage", "meta_check");
+            boolean contradicted = variant.endsWith("contradiction");
+            if ("blank-forced-verifier-block".equals(variant)) {
+                return new FactVerifierService.DetailedVerificationResult("", "unknown", false, false, false, true);
+            }
+            TraceStore.put("factVerifier.meta.status", contradicted ? "CONTRADICTED" : "INSUFFICIENT");
+            return new FactVerifierService.DetailedVerificationResult(blankAnswer ? "" : "The source does not establish the answer.",
+                    contradicted ? "rejected" : "insufficient", true, false, false, contradicted);
+        });
+        ReflectionTestUtils.setField(workflow, "verifier", verifier);
+
+        clearWorkflowState();
+        var guard = com.example.lms.service.guard.GuardContext.defaultContext();
+        if ("explicit-plan".equals(variant)) guard.setHeaderMode("safe");
+        if (variant.endsWith("strict-guard")) guard.setGuardLevel("STRICT");
+        GuardContextHolder.set(guard);
+        try {
+            String question = blankAnswer ? "모라에 리세나가 뭐냐" : "What is a Bloom filter and when is it useful?";
+            String mode = "blank-forced-fact".equals(variant) ? "FACT" : "BALANCED";
+            var request = ChatRequestDto.builder().message(question)
+                    .model("release-gate-recording-fake").maxTokens(256).mode(mode).polish(false).memoryMode("FULL")
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .searchMode("blank-auto".equals(variant) ? SearchMode.AUTO : SearchMode.FORCE_LIGHT)
+                    .useWebSearch(true).useRag(true)
+                    .useVerification("blank-forced-explicit-verification".equals(variant) ? Boolean.TRUE : null)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(
+                            true, optionalVector ? null : Boolean.TRUE)).build();
+            ChatResult result = workflow.continueChat(request,
+                    (ChatWorkflow.WebEvidenceSupplier) ignored -> List.of(releaseDoc(url, passage)));
+            assertTrue(guard.isOfficialOnly(), "the safe plan scopes retrieval to approved sources");
+            assertEquals("meta_check", TraceStore.get("factVerifier.terminalStage"),
+                    () -> "verification=" + TraceStore.get("finalAnswer.verificationStatus")
+                            + ", prompt.webCount=" + TraceStore.get("prompt.webCount"));
+            assertEquals(1, org.mockito.Mockito.mockingDetails(verifier).getInvocations().size());
+            assertFalse(result.content().contains(draft));
+            if ("blank-auto".equals(variant) || "blank-forced".equals(variant)) {
+                assertEquals("verification_insufficient_excerpt", TraceStore.get("finalAnswer.releaseReason"));
+                assertTrue(result.content().contains(passage));
+                assertTrue(result.content().contains("[W1](" + url + ")"));
+                assertEquals(List.of(source), result.evidenceMetadata());
+            } else if (blankAnswer) {
+                assertFalse(result.content().contains(passage));
+                assertTrue(result.evidenceMetadata().isEmpty());
+            } else if ("automatic-plan".equals(variant) || optionalVector) {
+                assertEquals("general_background_without_verified_evidence", TraceStore.get("finalAnswer.releaseReason"));
+                assertTrue(result.content().contains(background));
+                assertEquals("insufficient", TraceStore.get("finalAnswer.verificationStatus"));
+                assertTrue(result.evidenceMetadata().isEmpty());
+                if (optionalVector) {
+                    verifyNoInteractions(vector);
+                    assertEquals("web_evidence_ready", TraceStore.get("search.mode.lightVector.skipReason"));
+                } else {
+                    verify(vector).retrieve(any());
+                    assertNull(TraceStore.get("search.mode.lightVector.skipReason"));
+                }
+            } else {
+                assertFalse(result.content().contains(background));
+            }
+            assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @Test
+    void mixedSearchKeepsVerifiedWebAnswerWhenVectorHasNoResults() {
+        String url = "https://example.org/official";
+        var source = evidence("W1", "WEB", url, null);
+        var promotion = promoted(List.of(source), 1, 1, 0, 0, 0, 0);
+        var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, true, true, true, false);
+        var receipts = new ChatWorkflow.RetrievalLaneReceipts(ChatWorkflow.LaneOutcome.EVIDENCE_AVAILABLE,
+                ChatWorkflow.LaneOutcome.CONFIRMED_EMPTY, ChatWorkflow.LaneOutcome.NOT_REQUESTED);
+        var state = ChatWorkflow.deriveEvidenceReleaseState(promotion, List.of(source), false, contract, receipts);
+        assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE, state);
+
+        String body = "The official guide describes the lookup. [W1](" + url + ")";
+        var approved = new ChatWorkflow.FinalVerificationReleaseDecision(
+                body, "APPROVE", "verification_accepted", true, false, true, List.of(source));
+        var ordinary = ChatWorkflow.applyEvidenceReleasePolicy(
+                approved, state, false, false, false, promotion, contract, receipts);
+        assertTrue(ordinary.releaseAllowed());
+        assertEquals(body, ordinary.content());
+        assertEquals("UNVERIFIED", ordinary.releaseStatus());
+        assertFalse(ordinary.knowledgeWriteAllowed());
+
+        assertFalse(ChatWorkflow.applyEvidenceReleasePolicy(
+                approved, state, true, false, false, promotion, contract, receipts).releaseAllowed());
+        assertFalse(ChatWorkflow.applyEvidenceReleasePolicy(
+                approved, state, false, false, true, promotion, contract, receipts).releaseAllowed());
+        var unrelated = new ChatWorkflow.FinalVerificationReleaseDecision(
+                body.replace(url, "https://example.org/other"), "APPROVE", "verification_accepted",
+                true, false, true, List.of(source));
+        assertFalse(ChatWorkflow.applyEvidenceReleasePolicy(
+                unrelated, state, false, false, false, promotion, contract, receipts).releaseAllowed());
+        assertFalse(ChatWorkflow.applyEvidenceReleasePolicy(
+                approved, state, false, false, false, promotion, contract, receipts, List.of()).releaseAllowed());
     }
 
     @Test

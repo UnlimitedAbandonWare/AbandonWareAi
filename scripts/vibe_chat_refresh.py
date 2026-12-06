@@ -118,7 +118,7 @@ def begin(event):
                     'When you finish source edits that affect /chat, use '
                     'python -B scripts/vibe_chat_refresh.py build --on-stop '
                     'for final verification and automatic loopback refresh. '
-                    'Add --main only for a requested public rollout. '
+                    'Use --main to prepare a public release candidate for approval. '
                     'For read-only and unrelated turns, no refresh is needed.')
         return {'hookSpecificOutput': {
             'hookEventName': 'UserPromptSubmit',
@@ -414,7 +414,7 @@ def apply(verified):
         if target == 'main':
             validate_main_receipt(verified, receipt)
             argv = [sys.executable, '-B', str(ROOT / 'scripts/chat_patch_verify_cycle.py'),
-                    '--target', 'main', '--skip-build-if-unchanged']
+                    '--target', 'main', '--prepare-only', '--skip-build-if-unchanged']
         else:
             argv = [sys.executable, '-B', str(ROOT / 'run/g2-runtime/manage.py'), 'refresh-dev',
                     '--boot-jar', receipt['jar'], '--sha256', receipt['sha256'],
@@ -422,6 +422,10 @@ def apply(verified):
         result = subprocess.run(argv, cwd=ROOT, capture_output=True,
                                 encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW)
         outcome = json.loads(result.stdout)
+        if (target == 'main' and result.returncode == 0
+                and (outcome.get('mode') != 'prepare-only' or outcome.get('rollout') is not None
+                     or not outcome.get('preparedCandidate'))):
+            raise RuntimeError('prepared-candidate-proof-missing')
     except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
         reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         save(result_path, {'status': 'FAIL', 'reason': reason})
@@ -430,7 +434,8 @@ def apply(verified):
         raise RuntimeError(reason) from error
     report = {'status': 'FAIL' if result.returncode else 'PASS', 'target': target, 'runtime': outcome}
     if target == 'main':
-        report.update(requestedBuildSha256=receipt['sha256'], requestedFocusedTests=receipt['tests'])
+        report.update(mode='prepare-only', requestedBuildSha256=receipt['sha256'],
+                      requestedFocusedTests=receipt['tests'])
     else:
         report.update(sha256=receipt['sha256'], tests=receipt['tests'])
     save(result_path, report)
@@ -449,7 +454,7 @@ def main():
     check = actions.add_parser('build')
     check.add_argument('--test', action='append', dest='selectors')
     check.add_argument('--on-stop', action='store_true')
-    check.add_argument('--main', action='store_true', help='refresh public /chat on port 18180')
+    check.add_argument('--main', action='store_true', help='prepare a public /chat candidate for approval')
     for action in ('begin', 'stop'):
         actions.add_parser(action)
     actions.add_parser('apply').add_argument('receipt', type=Path)

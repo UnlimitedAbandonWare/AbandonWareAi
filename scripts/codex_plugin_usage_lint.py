@@ -75,25 +75,28 @@ def lint_text(text: str) -> dict:
         errors.append("missing-line:외부 API")
 
     m = USAGE_BLOCK_RE.search(text)
-    plugin_lines: list[str] = []
+    plugin_lines: list[tuple[int, str]] = []
     if not m:
         errors.append("missing-block:PLUGIN_USAGE")
     else:
         tail = text[m.end():].splitlines()
-        for line in tail:
+        first_line = text.count("\n", 0, m.end()) + 1
+        for line_no, line in enumerate(tail, first_line):
             if not line.strip():
                 if plugin_lines:
                     break
                 continue
             if line.lstrip().startswith("-") or GLM_BARE_RE.match(line):
-                plugin_lines.append(line)
+                plugin_lines.append((line_no, line))
             elif plugin_lines:
                 break
         if not plugin_lines:
             errors.append("empty-block:PLUGIN_USAGE")
 
     glm_seen = False
-    for line in plugin_lines:
+    # Diagnostics use line numbers and fixed tags. Input names and snippets
+    # can include secrets or truncated fragments that would evade redaction.
+    for line_no, line in plugin_lines:
         glm = GLM_EQ_RE.match(line)
         if glm:
             glm_seen = True
@@ -109,29 +112,29 @@ def lint_text(text: str) -> dict:
                 if not cnt:
                     errors.append("glm-used-no-count")
                 elif int(cnt.group(1)) > 3:
-                    errors.append(f"glm-over-budget:{cnt.group(1)}/3")
+                    errors.append(f"glm-over-budget:line{line_no}")
                 if "marker ok" not in rest.lower():
                     errors.append("glm-used-no-marker-ok")
             elif upper.startswith("NOT_RUN") or upper.startswith("UNAVAILABLE"):
                 if "(" not in rest or ")" not in rest:
                     errors.append("glm-no-reason")
             else:
-                errors.append(f"glm-bad-status:{rest[:24]}")
+                errors.append(f"glm-bad-status:line{line_no}")
             continue
         b = BULLET_RE.match(line)
         if not b:
-            errors.append(f"bad-line:{line.strip()[:40]}")
+            errors.append(f"bad-line:line{line_no}")
             continue
         name, rest = b.group("name").strip(), b.group("rest").strip()
         sm = STATUS_RE.match(rest.upper())
         if not sm:
-            errors.append(f"{name}:bad-status:{rest[:24]}")
+            errors.append(f"bad-status:line{line_no}")
             continue
         status = sm.group(1)
         if status in ("USED", "NOT_RUN", "UNAVAILABLE"):
             reason = rest[sm.end():].strip()
             if not (reason.startswith("(") and ")" in reason):
-                errors.append(f"{name}:{status}-no-reason")
+                errors.append(f"{status}-no-reason:line{line_no}")
         if name.upper() == "GLM":
             glm_seen = True
             if status == "USED":
@@ -139,7 +142,7 @@ def lint_text(text: str) -> dict:
                 if not cnt:
                     errors.append("glm-used-no-count")
                 elif int(cnt.group(1)) > 3:
-                    errors.append(f"glm-over-budget:{cnt.group(1)}/3")
+                    errors.append(f"glm-over-budget:line{line_no}")
                 if "marker ok" not in rest.lower():
                     errors.append("glm-used-no-marker-ok")
 
@@ -170,10 +173,10 @@ def main(argv=None) -> int:
     fp = Path(args.report)
     if not fp.is_file():
         payload = {"schemaVersion": SCHEMA, "verdict": "NO_INPUT",
-                   "errors": [f"file-not-found:{args.report}"],
+                   "errors": ["file-not-found"],
                    "warnings": [], "secretPatterns": []}
         print(json.dumps(payload, ensure_ascii=False) if args.json
-              else f"NO_INPUT file-not-found:{args.report}")
+              else "NO_INPUT file-not-found")
         return EXIT_NO_INPUT
     try:
         text = fp.read_text(encoding="utf-8-sig", errors="replace")

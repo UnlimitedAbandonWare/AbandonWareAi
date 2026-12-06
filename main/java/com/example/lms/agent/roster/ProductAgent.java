@@ -11,6 +11,15 @@ public interface ProductAgent {
 
     AgentResult run(AgentRequest request);
 
+    default AgentResult runInternal(InternalAgentRequest request) {
+        return AgentResult.failed(id(), "agent_unsupported", 0);
+    }
+
+    record EvidenceInput(String label, String title, String url, String snippet) { }
+
+    record InternalAgentRequest(String question, String draftAnswer, List<EvidenceInput> evidence,
+                                List<String> roles, boolean verifyOnly) { }
+
     default boolean available() {
         return true;
     }

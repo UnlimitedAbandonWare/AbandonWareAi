@@ -39,9 +39,9 @@ ROUTE_SCHEMA_FIELDS = {
     "loadPolicy",
     "status",
 }
+RETIRED_SMB_GOAL = ("standalone-prompt", "agent-prompts/codex_9h_smb_decommission_usage_optimization_goal.md")
 EXPECTED_ROUTES = {
-    ("standalone-prompt", "agent-prompts/codex_9h_smb_decommission_usage_optimization_goal.md"):
-        "agent-prompts/codex_9h_smb_decommission_usage_optimization_goal.md",
+    RETIRED_SMB_GOAL: "scripts/fixtures/prompts/codex_9h_smb_decommission_usage_optimization_goal.fixture.txt",
     ("prompt-pack", "demo1_p0_safe_patch_orchestrator"):
         "agent-prompts/agents/demo1_p0_safe_patch_orchestrator/system.md",
     ("skill", "demo1-source-edit-three-way-preflight"):
@@ -461,7 +461,7 @@ ROOT_DURABLE_HELPER_IDS = {
 }
 
 EXPECTED_PAIRED_ARTIFACTS = {
-    ('standalone-prompt', 'agent-prompts/codex_9h_smb_decommission_usage_optimization_goal.md'): '.agents/skills/demo1-codex-usage-triage/SKILL.md',
+    RETIRED_SMB_GOAL: 'data/agent-archive/skills/demo1-codex-usage-triage/SKILL.md',
     ('prompt-pack', 'demo1_p0_safe_patch_orchestrator'): '.agents/skills/demo1-autonomous-patch-conductor/SKILL.md',
     ('skill', 'demo1-source-edit-three-way-preflight'): '.agents/skills/demo1-source-edit-three-way-preflight/agents/openai.yaml',
     ('skill', 'demo1-macsrc-smb-direct-patch'): '.agents/skills/demo1-macsrc-smb-direct-patch/agents/openai.yaml',
@@ -893,7 +893,8 @@ def governance_error_codes(
                 add("MUTATION_GATE_ON_DEMAND")
             else:
                 add("ROUTE_LOAD_POLICY_MISMATCH")
-        if row.get("status") != "preserved":
+        expected_status = "archived" if identity == RETIRED_SMB_GOAL else "preserved"
+        if row.get("status") != expected_status:
             add("ROUTE_STATUS_NOT_PRESERVED")
 
         trigger = row.get("trigger")
@@ -1896,7 +1897,8 @@ class CodexInstructionGovernanceTest(unittest.TestCase):
                     else "on-demand",
                     by_identity[identity]["loadPolicy"],
                 )
-                self.assertEqual("preserved", by_identity[identity]["status"])
+                expected_status = "archived" if identity == RETIRED_SMB_GOAL else "preserved"
+                self.assertEqual(expected_status, by_identity[identity]["status"])
                 self.assertEqual(
                     EXPECTED_PAIRED_ARTIFACTS[identity],
                     by_identity[identity]["pairedArtifact"],
@@ -1940,7 +1942,11 @@ class CodexInstructionGovernanceTest(unittest.TestCase):
                     self.assertEqual(expected.resolve(), source.resolve())
                 elif kind == "standalone-prompt":
                     self.assertFalse(fragment, source_spec)
-                    self.assertEqual(canonical_id, source_spec)
+                    if (kind, canonical_id) == RETIRED_SMB_GOAL:
+                        self.assertEqual(EXPECTED_ROUTES[RETIRED_SMB_GOAL], source_spec)
+                        self.assertFalse((ROOT / canonical_id).exists())
+                    else:
+                        self.assertEqual(canonical_id, source_spec)
                 elif kind == "script/tool":
                     if fragment:
                         self.assertEqual(canonical_id, fragment)

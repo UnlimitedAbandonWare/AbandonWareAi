@@ -36,8 +36,13 @@ import devin_free_model_policy as free_pol  # noqa: E402
 import grok_cli_policy as grok_pol  # noqa: E402
 
 _SOL_COMPLEX_RE = re.compile(
-    r"\b(?:architect\w*|root[ _-]+cause|multi[ _-]+seam|cross[ _-]+script|complex[ _-]+design|"
-    r"(?:sol(?:[ _-]+6\.2)?|independent)[ _-]+(?:verif\w*|review\w*|audit))\b",
+    r"(?:\b(?:architect\w*|root[ _-]+cause|multi[ _-]+seam|cross[ _-]+script|complex[ _-]+design|"
+    r"(?:sol(?:[ _-]+6\.2)?|independent)[ _-]+(?:verif\w*|review\w*|audit))\b|"
+    r"아키텍처|근본\s*원인|교차\s*검증|독립\s*검증|전면\s*통합|구조\s*설계)",
+    re.I,
+)
+_PROTECTED_EDIT_RE = re.compile(
+    r"(?:^|/)(?:ChatWorkflow\.java|ChatStreamSignalBuilder\.java|ChatApiController\.java|main/resources/static/.*)$",
     re.I,
 )
 _SIMPLE_CLASS_RE = re.compile(
@@ -304,12 +309,20 @@ def route_task(
         _SOL_COMPLEX_RE.search(f"{spec.task_class} {spec.title} {spec.goal}")
         or spec.difficulty == "high" and any(w in spec.goal.lower() for w in ("architect", "root cause", "orchestr", "verify"))
     )
+    is_protected_edit = spec.access == "edit" and any(
+        _PROTECTED_EDIT_RE.search(str(p).replace("\\", "/")) for p in (spec.allowed_paths or [])
+    )
+    if is_protected_edit:
+        is_complex = True
     is_simple = bool(
-        spec.difficulty == "low"
-        or _SIMPLE_CLASS_RE.match(spec.task_class or "")
+        not is_complex
+        and (spec.difficulty == "low" or _SIMPLE_CLASS_RE.match(spec.task_class or ""))
     )
 
-    if is_complex:
+    if is_protected_edit:
+        preferred_order = ["sol", "grok", "junie", "devin"]
+        base_reason = "protected_edit_scope_sol_only"
+    elif is_complex:
         preferred_order = ["sol", "devin", "grok", "junie"]
         base_reason = "complex_design_or_verification"
     elif is_simple:
@@ -354,6 +367,9 @@ def route_task(
     for pid in ordered:
         if pid in excluded:
             skipped[pid] = "excluded_prior_failure"
+            continue
+        if is_protected_edit and pid != "sol":
+            skipped[pid] = "protected_edit_scope_sol_only"
             continue
         if allowed_set is not None and pid not in allowed_set:
             skipped[pid] = "provider_not_allowed"
@@ -404,10 +420,14 @@ def route_task(
         reason = f"conditional_fallback_from_grok:{skipped['grok']}"
 
     model = pinned_model if (pinned_model and not allow_switch) else (chosen_snap.models[0] if chosen_snap.models else "")
+    effort = "high" if is_complex else ("low" if is_simple else "medium")
     return {
         "ok": True,
         "provider": chosen,
         "model": model,
+        "effort": effort,
+        "cooldownNonRetryable": [401, 403, 429],
+        "cooldownSwitch": chosen != preferred_order[0],
         "reason": reason,
         "fallbackChain": eligible[1:],
         "skipped": skipped,

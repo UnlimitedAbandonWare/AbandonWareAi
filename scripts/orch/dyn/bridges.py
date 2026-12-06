@@ -301,13 +301,15 @@ def recommend_subagent_loadout(
     stage = "pre_support" if acc == "read-only" else "burst_attack"
     loadout = select_loadout(desc, "subagent", stage)
     lo_dict = loadout.to_dict()
-    if len(lo_dict.get("skills") or ()) >= 5:
-        lo_dict["skills"] = list(lo_dict["skills"][:3])
+    raw_skills = list(dict.fromkeys(str(s).strip() for s in (lo_dict.get("skills") or ()) if str(s).strip()))
+    dropped = raw_skills[3:]
+    lo_dict["skills"] = raw_skills[:3]
     out["loadout"] = lo_dict
     out["loadoutSummary"] = {
         "loadout_id": loadout.loadout_id,
         "skills": list(lo_dict["skills"]),
         "skill_count": len(lo_dict["skills"]),
+        "droppedSkills": dropped,
         "verify_cmd": loadout.verify_cmd,
         "roi_score": loadout.roi_score,
     }

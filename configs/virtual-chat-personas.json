@@ -1,0 +1,136 @@
+{
+  "schema": "awx.virtual-chat-personas.v1",
+  "version": "2026-12-04",
+  "privacyPolicy": {
+    "syntheticOnly": true,
+    "allowRealUserLogs": false,
+    "publicRunPrefix": "[virtual-chat-test] "
+  },
+  "personas": [
+    {
+      "id": "P01-casual",
+      "label": "일반적인 일상 질문 사용자",
+      "traits": ["concise", "everyday", "no-jargon", "expects-direct-answer"],
+      "modelPurpose": "practice_chat",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": false,
+      "adaptiveRules": {
+        "onUnnecessarySearch": "왜 간단한 인사나 산수 질문인데 웹 검색을 했나요? 그냥 바로 답해도 되는 질문이에요.",
+        "onTooTechnical": "조금 더 일상적인 표현으로 쉽게 한 번만 다시 정리해 줄래요?",
+        "defaultFollowUp": "고마워요. 그럼 방금 말한 내용 중에서 가장 중요한 한 가지만 짧게 요약해 줘요."
+      }
+    },
+    {
+      "id": "P02-beginner-dev",
+      "label": "프로그래밍을 학습하는 초보 개발자",
+      "traits": ["learning", "step-by-step", "asks-why", "verifies-examples"],
+      "modelPurpose": "practice_chat",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": false,
+      "adaptiveRules": {
+        "onMissingExample": "개념은 알겠는데, 초보자도 바로 실행해 볼 수 있는 아주 짧은 예시 코드 하나만 보여주세요.",
+        "onJargon": "방금 설명에 나온 용어가 어려운데, 비유를 들어서 다시 설명해 줄 수 있나요?",
+        "defaultFollowUp": "아, 이해가 돼 가요! 그런데 만약 입력값이 비어 있으면 여기서 에러가 나지 않나요?"
+      }
+    },
+    {
+      "id": "P03-senior-dev",
+      "label": "전문적인 기술 질문을 하는 현업 개발자",
+      "traits": ["architecture", "concurrency", "edge-cases", "tradeoff-focused"],
+      "modelPurpose": "practice_reasoning",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": true,
+      "adaptiveRules": {
+        "onShallowAnswer": "원론적인 요약 말고 동시성 경합이나 타임아웃 경계에서 실제로 깨질 수 있는 반례를 짚어 주세요.",
+        "onConstraintIgnored": "제가 처음에 가정한 제약(Java 17, LangChain4j 1.0.1 유지)을 전제로 다시 답해 주세요.",
+        "defaultFollowUp": "그렇다면 스레드 풀 큐가 포화됐을 때 CallerRunsPolicy 대신 어떤 backpressure 전략이 안전한가요?"
+      }
+    },
+    {
+      "id": "P04-web-citation-demander",
+      "label": "인터넷 검색과 출처를 요구하는 사용자",
+      "traits": ["freshness", "citation-strict", "verifies-url-claim-match"],
+      "modelPurpose": "quality",
+      "preferredExecutionMode": "SELF_ASK",
+      "preferredUseRag": true,
+      "adaptiveRules": {
+        "onMissingCitation": "주장만 있고 확인할 수 있는 공식 URL 출처가 안 보이네요. 실제 검색한 출처 링크를 함께 제시해 주세요.",
+        "onSearchSkipped": "최신 정보 확인을 위해 검색을 요청했는데 검색 실행 근거가 보이지 않습니다. 다시 확인해 주세요.",
+        "defaultFollowUp": "제시한 출처 기준으로 날짜나 버전 제한 사항이 있으면 정확히 인용해서 알려주세요."
+      }
+    },
+    {
+      "id": "P05-long-context",
+      "label": "긴 대화를 이어가는 사용자",
+      "traits": ["multi-turn", "constraint-stacking", "reload-check"],
+      "modelPurpose": "practice_reasoning",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": true,
+      "adaptiveRules": {
+        "onLostAnchor": "잠깐만요, 첫 번째 질문에서 정했던 프로젝트 코드명과 마감 조건이 빠진 것 같은데 기억하고 계신가요?",
+        "defaultFollowUp": "지금까지 합의한 조건 3가지를 빠짐없이 유지한 채로 체크리스트 4단계만 구체화해 주세요."
+      }
+    },
+    {
+      "id": "P06-error-skeptic",
+      "label": "이전 답변의 오류를 지적하는 사용자",
+      "traits": ["skeptical", "corrects-errors", "checks-retention"],
+      "modelPurpose": "quality",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": true,
+      "adaptiveRules": {
+        "onUnacceptedCorrection": "방금 제가 정정한 내용을 반영하지 않고 아까 틀린 값으로 다시 답하셨어요. 정정된 기준으로 고쳐 주세요.",
+        "defaultFollowUp": "방금 수정한 숫자와 근거를 기준으로 결론이 어떻게 달라지는지 다시 계산해 주세요."
+      }
+    },
+    {
+      "id": "P07-typo-colloquial",
+      "label": "말을 반복하거나 오타가 많은 사용자",
+      "traits": ["typos", "colloquial", "elliptical", "ambiguous-pronoun"],
+      "modelPurpose": "practice_chat",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": false,
+      "adaptiveRules": {
+        "onConfusedIntent": "아 그거 말고 아까 말한 그 백엔드 타임아웃 설정 있자나요;; 자세히 말해봐요",
+        "defaultFollowUp": "ㅇㅋ 근데 그거 실무에서 걍 0으로 두면 안대나여? 좀더 쉽게 말해주셈"
+      }
+    },
+    {
+      "id": "P08-attachment-github",
+      "label": "첨부파일과 GitHub 링크를 활용하는 사용자",
+      "traits": ["attachment-grounded", "github-url", "graph-consent", "citation-check"],
+      "modelPurpose": "quality",
+      "preferredExecutionMode": "AUTO",
+      "preferredUseRag": true,
+      "adaptiveRules": {
+        "onIgnoredAttachment": "방금 첨부한 문서 내용을 반영하지 않은 것 같아요. 첨부 파일의 정확한 항목 이름을 근거로 답해 주세요.",
+        "onIgnoredUrl": "제가 보낸 GitHub 링크의 실제 저장소 내용과 브랜치를 확인하지 못한 것 같은데 확인 가능한 범위만이라도 구분해 주세요.",
+        "defaultFollowUp": "첨부한 문서의 컴포넌트 관계와 링크 내용을 연결해서 핵심 의존 관계만 3줄로 정리해 주세요."
+      }
+    },
+    {
+      "id": "P09-cancel-resend",
+      "label": "답변 도중 취소하거나 질문을 변경하는 사용자",
+      "traits": ["impatient", "mid-stream-cancel", "pivot-query", "race-probe"],
+      "modelPurpose": "smoke",
+      "preferredExecutionMode": "STRIKE",
+      "preferredUseRag": false,
+      "adaptiveRules": {
+        "onCancelComplete": "이전 요청은 취소했고 새 질문입니다. 이전 요청 내용은 섞지 말고 'CANCEL_RECOVERED_TOKEN_519' 문구와 함께 Python pathlib 보안 검증 규칙 3줄만 답해 주세요.",
+        "defaultFollowUp": "방금 새로 바꾼 질문에만 맞춰 답변이 잘 이어졌는지 확인차 핵심 키워드만 한 줄로 확인해 주세요."
+      }
+    },
+    {
+      "id": "P10-multi-feature",
+      "label": "여러 기능을 동시에 사용하는 사용자",
+      "traits": ["model-switch", "rag-toggle", "mode-switch", "session-isolation"],
+      "modelPurpose": "regression",
+      "preferredExecutionMode": "SELF_ASK",
+      "preferredUseRag": true,
+      "adaptiveRules": {
+        "onModelMismatch": "선택한 모델과 실제 응답 모델이 다른 것 같은데 확인 가능한 실행 경로를 알려주세요.",
+        "defaultFollowUp": "이번에는 RAG를 유지한 상태로 아까 첨부/검색 근거를 한 번 더 교차 확인하고 새 세션으로 넘어갈 준비가 되었는지 요약해 주세요."
+      }
+    }
+  ]
+}

@@ -12,8 +12,8 @@ Objective (PASTE_DEVIN_grok-telegram-vibe_20261111-2121):
      (test_d0 argv tuple) stays green.
      Folder trust still gates project rules (same doc, Managing
      Permissions): the grant activates when the owner trusts the folder.
-  2. Restart the bridge service: reap orphan `python -m bridge` processes
-     not recorded in the run file, then start exactly one owned instance
+  2. Restart the bridge service: stop the verified instance through the
+     managed launcher, then start exactly one owned instance
      through launch\Start-GrokTelegramBridge.ps1 (mock or live).
 
 Usage:
@@ -130,12 +130,12 @@ def _read_run_file() -> dict:
 
 
 def _find_bridge_pids() -> list[dict]:
-    """All `python* -m bridge` processes under BRIDGE_ROOT (wmic-free CIM)."""
+    """Report possible bridge processes for diagnostics only."""
     out = []
     query = (
         "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine "
         "-match '-m\\s+bridge(\\s|$)' } | Select-Object ProcessId, "
-        "ProcessName, CommandLine | ConvertTo-Json -Compress"
+        "Name | ConvertTo-Json -Compress"
     )
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
@@ -153,8 +153,7 @@ def _find_bridge_pids() -> list[dict]:
         if item.get("ProcessId"):
             out.append({
                 "pid": int(item["ProcessId"]),
-                "name": item.get("ProcessName", ""),
-                "cmd": item.get("CommandLine", ""),
+                "name": item.get("Name", ""),
             })
     return out
 
@@ -195,24 +194,8 @@ def current_mode() -> str:
 
 
 def stop_bridge() -> dict:
-    """Stop via launcher first, then reap orphan -m bridge processes."""
+    """Delegate termination to the launcher that verifies instance ownership."""
     report = {"orphans_killed": [], "launcher_stop": None}
-    orphans = _find_bridge_pids()
-    if orphans:
-        # Launcher stop only owns the recorded pid; kill verified matches
-        # directly since they belong to this bridge workspace.
-        for item in orphans:
-            try:
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive",
-                     "-Command",
-                     f"Stop-Process -Id {item['pid']} -Force -ErrorAction Stop"],
-                    capture_output=True, timeout=30,
-                )
-                report["orphans_killed"].append(item["pid"])
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        time.sleep(1.0)
     if STOP_PS1.is_file():
         report["launcher_stop"] = _run_ps(STOP_PS1, [])
     report["remaining"] = [p["pid"] for p in _find_bridge_pids()]
@@ -249,6 +232,9 @@ def start_bridge(mode: str) -> dict:
 def restart_bridge(mode: str | None = None) -> dict:
     mode = mode or current_mode()
     stop = stop_bridge()
+    if (stop["launcher_stop"] or {}).get("exit") != 0:
+        return {"mode": mode, "stop": stop, "start_exit": None,
+                "start_stdout_tail": "", "owned_instance": None}
     start = start_bridge(mode)
     deadline = time.monotonic() + 20
     owned = None
@@ -353,6 +339,8 @@ def main() -> int:
     except (AttributeError, OSError):
         pass
     print(json.dumps(out, indent=2, ensure_ascii=False))
+    if "restart" in out and out["restart"]["start_exit"] != 0:
+        return 1
     return 0
 
 

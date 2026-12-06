@@ -15,12 +15,14 @@ import dev.langchain4j.rag.content.Content;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 
 /**
@@ -29,6 +31,12 @@ import java.util.stream.IntStream;
  */
 @Component
 public class NovaCoreAgent implements ProductAgent {
+    private static final int INTERNAL_DRAFT_LIMIT = 8_192;
+    private static final int INTERNAL_EVIDENCE_LIMIT = 12;
+    private static final int INTERNAL_SNIPPET_LIMIT = 4_096;
+    private static final Pattern LOCATOR = Pattern.compile(
+            "\\[((?:[WVKDL])?[0-9]{1,4})\\](?:\\((https?://[^\\s)]+)\\))?");
+    private static final Pattern CLAIM_BREAK = Pattern.compile("(?<=[.!?])\\s+(?!\\[)|\\R+");
     private final NovaCorePlanner planner;
     private final NovaCoreVerifier verifier;
     private final ObjectProvider<DynamicChatModelFactory> factories;
@@ -52,6 +60,86 @@ public class NovaCoreAgent implements ProductAgent {
     @Override
     public String id() {
         return "nova-core";
+    }
+
+    /** Checks extractive support against cited snippets without invoking retrieval or a model. */
+    @Override
+    public AgentResult runInternal(InternalAgentRequest request) {
+        long began = System.nanoTime();
+        if (request == null || !request.verifyOnly()) return AgentResult.failed(id(), "agent_unsupported", 0);
+        if (request.question() == null || request.question().isBlank()
+                || request.draftAnswer() == null || request.draftAnswer().isBlank()
+                || request.evidence() == null || request.evidence().isEmpty()) {
+            return AgentResult.failed(id(), "empty_verification_input", 0);
+        }
+        var sources = new LinkedHashMap<String, EvidenceInput>();
+        for (var item : request.evidence().stream().limit(INTERNAL_EVIDENCE_LIMIT).toList()) {
+            if (item != null && item.label() != null && item.snippet() != null && !item.snippet().isBlank()) {
+                sources.putIfAbsent(item.label(), item);
+            }
+        }
+        if (sources.isEmpty()) return AgentResult.failed(id(), "empty_verification_input", 0);
+        String draft = request.draftAnswer();
+        int supported = 0;
+        int unsupported = 0;
+        boolean draftTooLarge = draft.getBytes(StandardCharsets.UTF_8).length > INTERNAL_DRAFT_LIMIT;
+        if (!draftTooLarge) {
+            for (String line : CLAIM_BREAK.split(draft)) {
+                if (normalizeClaim(line).isEmpty()) continue;
+                if (hasCitedSupport(line, sources)) supported++;
+                else unsupported++;
+            }
+        }
+        boolean pass = supported > 0 && unsupported == 0;
+        return new AgentResult(id(), pass ? "OK" : "PARTIAL", "", List.of(), null, null,
+                (System.nanoTime() - began) / 1_000_000, pass ? null : "limited_evidence",
+                Map.of("verifyVerdict", pass ? "PASS" : "PARTIAL", "supportedClaims", supported,
+                        "unsupportedClaims", unsupported, "inputLimitReached", draftTooLarge));
+    }
+
+    private static boolean hasCitedSupport(String line, Map<String, EvidenceInput> sources) {
+        var citations = LOCATOR.matcher(line);
+        String claim = normalizeClaim(citations.replaceAll(""));
+        if (claim.isEmpty()) return false;
+        citations.reset();
+        boolean supported = false;
+        while (citations.find()) {
+            var item = sources.get(citations.group(1));
+            String url = citations.group(2);
+            boolean itemHasUrl = item != null && item.url() != null && !item.url().isBlank();
+            if (item == null || (itemHasUrl ? !item.url().equals(url) : url != null)) return false;
+            var snippet = item.snippet();
+            String boundedSnippet = utf8Prefix(snippet, INTERNAL_SNIPPET_LIMIT);
+            // A truncated sentence cannot establish support for the complete claim.
+            var sentences = CLAIM_BREAK.split(boundedSnippet);
+            int complete = sentences.length - (boundedSnippet.length() < snippet.length() ? 1 : 0);
+            for (int index = 0; index < complete; index++) {
+                supported |= claim.equals(normalizeClaim(sentences[index]));
+            }
+        }
+        return supported;
+    }
+
+    private static String utf8Prefix(String value, int maxBytes) {
+        if (value == null || value.isEmpty() || value.getBytes(StandardCharsets.UTF_8).length <= maxBytes) {
+            return value == null ? "" : value;
+        }
+        int used = 0;
+        int offset = 0;
+        while (offset < value.length()) {
+            int cp = value.codePointAt(offset);
+            int charCount = Character.charCount(cp);
+            int bytes = value.substring(offset, offset + charCount).getBytes(StandardCharsets.UTF_8).length;
+            if (used + bytes > maxBytes) break;
+            used += bytes;
+            offset += charCount;
+        }
+        return value.substring(0, offset);
+    }
+
+    private static String normalizeClaim(String value) {
+        return value.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}.,%+/-]+", " ")
+                .replaceAll("^[\\s.,-]+|[\\s.,-]+$", "");
     }
 
     /** Checks dependency presence without calling a provider. */

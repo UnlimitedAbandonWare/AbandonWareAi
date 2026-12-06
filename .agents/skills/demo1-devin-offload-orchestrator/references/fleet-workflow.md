@@ -4,7 +4,7 @@ Detail split from `SKILL.md` (`demo1-devin-offload-orchestrator`) to stay within
 
 ## 3. Free Model Rate Limits & Prompt Hygiene
 
-- Run only models verified Free in the local catalog. SWE-2.1 Max Free promo runs through `2026-12-09 17:00 KST` (`paidFallback=false`; legacy `swe-2-max` and `swe-2-flash-max` switchable preserved only when verified Free). Block Ultrafast (`*-lightning`), Cloud (`--cloud`), and paid auto-fallback. Narrow specs to core files/symbols to save queue slots and tokens.
+- Use the dispatcher policy and the live catalog to confirm Free eligibility. The published SWE-2.1 Max window ends at `2026-12-09 17:00 KST`. The policy can readmit a model using current account-bound proof and the live catalog. A catalog label alone leaves disputed billing pending. Use exact task IDs for recovery. Narrow specs to core files and symbols.
 - `devin_dispatch` verifies current Free eligibility, concurrency, stagger, CPU/RAM headroom, cooldowns, and edit ownership against `LIVE_STATE.md`. Register once and track by exact original `run_id`.
 - `model_cooldown_wait` / `free_capacity_wait` / `free_pacing_wait` / `free_recovery_wait` / `cpu_wait` / `wave_fenced` are normal `PENDING` admission states — not `BLOCKED` and not an excuse to switch models mid-flight.
 

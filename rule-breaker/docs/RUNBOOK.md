@@ -78,11 +78,12 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:18290/connectors/hermes/ru
 ## 6. Deploy canonical source -> runtime
 
 ```powershell
-powershell -NoProfile -File ops\sync-deploy.ps1 -DryRun   # robocopy /L preview
-powershell -NoProfile -File ops\sync-deploy.ps1           # copy + npm install + npm test at C:\AbandonWare\rule-breaker
+powershell -NoProfile -File ops\sync-deploy.ps1 -DryRun
 ```
 
-Copies `src\`, `ops\`, `personas\`, etc.; excludes `node_modules`, `dist`, `var`, `reviews` (`ops/sync-deploy.ps1:5`). Runtime state (`var/runs`, `var/metrics`) survives deploys.
+Use `-DryRun` to preview the root copy and source mirror. The explicit `-VerifyDeploy` path writes to the runtime installation, runs `npm install`, builds a staged `dist`, and checks for `main.js` before promotion. Run the regression suite against the intended artifact separately. The script preserves the installed configuration and runtime state. Use a separately retained, hash-verified backup for rollback after a successful promotion.
+
+Confirm approval, the runtime process owner, and an empty queue before activation. Verify the running artifact and the analysis route alongside `/health`. A query for an unknown valid-format analysis ID should return the controller's 404, and a bounded approved submission should return HTTP 202 and a readable receipt for the same run ID. The Telegram bridge requires its own live approval and managed HOLD review.
 
 ## 7. Data locations
 

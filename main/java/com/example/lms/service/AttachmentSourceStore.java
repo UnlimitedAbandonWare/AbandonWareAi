@@ -1,10 +1,13 @@
 package com.example.lms.service;
 
 import com.example.lms.domain.AttachmentSource;
+import com.example.lms.domain.ChatSession;
 import com.example.lms.dto.AttachmentDto;
 import com.example.lms.repository.AttachmentSourceRepository;
+import com.example.lms.repository.ChatSessionRepository;
 import com.example.lms.service.rag.graph.GeneralGraphScope;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import java.util.*;
@@ -13,8 +16,10 @@ import java.util.function.Function;
 /** Uses the application transaction manager, including the graph authority's session-row lock. */
 @Service
 public class AttachmentSourceStore {
+    private static final String LOCAL_DELETE_PENDING = "local_delete_pending";
     private final AttachmentSourceRepository rows;
     private final TransactionTemplate transactions;
+    @Autowired private ChatSessionRepository sessions;
     public AttachmentSourceStore(AttachmentSourceRepository rows,PlatformTransactionManager manager){
         this.rows=rows;this.transactions=new TransactionTemplate(manager);
     }
@@ -36,8 +41,11 @@ public class AttachmentSourceStore {
         if(owner==null||!owner.matches("[a-f0-9]{64}")||digest==null||!digest.matches("[a-f0-9]{64}"))
             throw new IllegalArgumentException("attachment_source_identity_missing");
         transactions.executeWithoutResult(tx->{
+            if (session != null) lockOwnedSession(session, owner).orElseThrow(
+                    () -> new IllegalStateException("attachment_session_unavailable"));
             if(rows.existsById(dto.id()))throw new IllegalStateException("attachment_source_exists");
-            var row=new AttachmentSource();row.setId(dto.id());row.setOwnerNamespace(owner);row.setSessionId(session);
+            var row=new AttachmentSource();row.setId(dto.id());row.setOwnerNamespace(owner);
+            row.setSessionId(session == null ? null : canonicalSessionId(session));
             row.setOriginalName(dto.name());row.setContentType(dto.contentType());row.setStorageLocator(dto.url());
             row.setSizeBytes(dto.size());row.setContentSha256(digest);row.setRetainedAt(retainedAt);row.setExpiresAt(expiresAt);
             rows.saveAndFlush(row);
@@ -62,18 +70,99 @@ public class AttachmentSourceStore {
     }
     public boolean bind(String id,String owner,String session){
         return Boolean.TRUE.equals(transactions.execute(tx->{
+            Optional<String> target = lockOwnedSession(session, owner);
+            if (target.isEmpty()) return false;
             var row=rows.findForUpdate(id).orElse(null);
-            if(!live(row)||!row.getOwnerNamespace().equals(owner)||session==null||session.isBlank()
-                    ||row.getSessionId()!=null&&!row.getSessionId().equals(session))return false;
-            row.setSessionId(session);rows.saveAndFlush(row);return true;
+            if(!live(row)||!row.getOwnerNamespace().equals(owner)
+                    ||row.getSessionId()!=null&&!target.get().equals(canonicalSessionId(row.getSessionId())))return false;
+            row.setSessionId(target.get());rows.saveAndFlush(row);return true;
         }));
     }
+
+    private static String canonicalSessionId(String supplied) {
+        if (supplied == null || supplied.length() > 128) return null;
+        try {
+            long parsed = Long.parseLong(supplied);
+            return parsed > 0 ? Long.toString(parsed) : null;
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
+    }
+
+    static boolean sameSessionId(String first, String second) {
+        String canonical = canonicalSessionId(first);
+        return canonical != null && canonical.equals(canonicalSessionId(second));
+    }
+
+    private Optional<String> lockOwnedSession(String session, String owner) {
+        String canonical = canonicalSessionId(session);
+        if (canonical == null || owner == null) return Optional.empty();
+        if (sessions == null) return Optional.of(canonical); // constructor-only storage fixtures
+        return sessions.findByIdForUpdate(Long.valueOf(canonical))
+                .filter(parent -> owner.equals(sessionOwner(parent)))
+                .map(parent -> canonical);
+    }
+
+    private static String sessionOwner(ChatSession session) {
+        String identity = session.getAdministrator() == null
+                ? session.getOwnerKey() : session.getAdministrator().getUsername();
+        if (identity == null || identity.isBlank()) return null;
+        return (session.getAdministrator() == null ? AttachmentOwnerIdentity.forAnonymous(identity)
+                : AttachmentOwnerIdentity.forAdministrator(identity)).hash();
+    }
+
+    /** The caller holds the conversation row lock in the history deletion transaction. */
+    public void tombstoneLockedSession(ChatSession parent) {
+        String owner = sessionOwner(parent);
+        if (owner == null) return;
+        String sessionId = parent.getId().toString();
+        transactions.executeWithoutResult(tx -> {
+            String cursor = "";
+            List<AttachmentSourceRepository.BoundSource> page;
+            do {
+                page = rows.findTop256ByOwnerNamespaceAndSessionIdIsNotNullAndTombstoneFalseAndIdGreaterThanOrderByIdAsc(
+                        owner, cursor);
+                for (var source : page) {
+                    if (!sessionId.equals(canonicalSessionId(source.getSessionId()))) continue;
+                    rows.findForUpdate(source.getId())
+                            .filter(row -> owner.equals(row.getOwnerNamespace())
+                                    && sessionId.equals(canonicalSessionId(row.getSessionId())))
+                            .ifPresent(row -> tombstoneRow(row, true));
+                }
+                if (!page.isEmpty()) cursor = page.get(page.size() - 1).getId();
+            } while (page.size() == 256);
+        });
+    }
+
     public void tombstone(String id){
-        transactions.executeWithoutResult(tx->rows.findForUpdate(id).ifPresent(row->{
-            if(!row.isTombstone()){
-                row.setTombstone(true);row.setSourceRevision(Math.addExact(row.getSourceRevision(),1));
-                row.setConsentEpoch(0);row.setUnitsJson(null);row.setTextState("DELETED");
-                row.setGraphState("INVALIDATED");row.setVectorState("INVALIDATED");rows.saveAndFlush(row);
+        transactions.executeWithoutResult(tx->rows.findForUpdate(id).ifPresent(row -> tombstoneRow(row, false)));
+    }
+
+    private void tombstoneRow(AttachmentSource row, boolean sessionDeleted) {
+        if (row.isTombstone()) return;
+        row.setTombstone(true);
+        row.setSourceRevision(Math.addExact(row.getSourceRevision(), 1));
+        row.setConsentEpoch(0);
+        row.setUnitsJson(null);
+        row.setTextState("DELETED");
+        row.setGraphState("INVALIDATED");
+        row.setVectorState("INVALIDATED");
+        if (sessionDeleted) row.setFailureReason(LOCAL_DELETE_PENDING);
+        rows.saveAndFlush(row);
+    }
+
+    public List<Snapshot> pendingLocalDeletes(String afterId) {
+        return transactions.execute(tx -> rows
+                .findTop256ByTombstoneTrueAndFailureReasonAndIdGreaterThanOrderByIdAsc(LOCAL_DELETE_PENDING, afterId)
+                .stream().map(AttachmentSourceStore::snapshot).toList());
+    }
+
+    public void completeLocalDelete(String id, long revision) {
+        transactions.executeWithoutResult(tx -> rows.findForUpdate(id).ifPresent(row -> {
+            if (row.isTombstone() && row.getSourceRevision() == revision
+                    && LOCAL_DELETE_PENDING.equals(row.getFailureReason())) {
+                row.setFailureReason("");
+                rows.saveAndFlush(row);
             }
         }));
     }

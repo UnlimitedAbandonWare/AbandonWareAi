@@ -2344,11 +2344,21 @@ public class NaverSearchService implements WebSearchProvider {
                 })
                 .onErrorResume(error -> {
                     NaverClassifiedFailure classified = findNaverClassifiedFailure(error);
+                    if (classified == null && isLocalSchedulingRejection(error)) {
+                        withTraceContext(callerTraceContext, () -> {
+                            traceNaverClassifiedOutcome("LOCAL_ADMISSION", false, true);
+                            return null;
+                        });
+                        return Mono.just(NaverAttemptOutcome.failure("LOCAL_ADMISSION"));
+                    }
                     String failureClass = classified == null
                             ? (isNaverTimeoutFailure(error) ? "TIMEOUT_OR_BUDGET" : "PROVIDER_ERROR")
                             : classified.failureClass;
                     if (classified == null) {
-                        traceNaverClassifiedOutcome(failureClass, true, true);
+                        withTraceContext(callerTraceContext, () -> {
+                            traceNaverClassifiedOutcome(failureClass, true, true);
+                            return null;
+                        });
                     }
                     return Mono.just(NaverAttemptOutcome.failure(failureClass));
                 });
@@ -2860,9 +2870,13 @@ public class NaverSearchService implements WebSearchProvider {
                         restoreInterruptFlag();
                     }
 
+                    boolean localRejection = isLocalSchedulingRejection(t);
                     if (permit != null) {
                         NightmareBreaker.FailureKind kind = NightmareBreaker.classify(t);
-                        if (kind == NightmareBreaker.FailureKind.INTERRUPTED) {
+                        if (localRejection) {
+                            // Local scheduler saturation never reached Naver; keep the provider breaker neutral.
+                            permit.completeAbandoned("local-admission", "scheduler_saturated");
+                        } else if (kind == NightmareBreaker.FailureKind.INTERRUPTED) {
                             permit.completeCancelled(t, "wire");
                         } else if (kind == NightmareBreaker.FailureKind.RATE_LIMIT) {
                             permit.completeRateLimit("wire", t, "rate-limit", null);
@@ -2881,7 +2895,7 @@ public class NaverSearchService implements WebSearchProvider {
                     withTraceContext(capturedTraceContext, () -> {
                         traceNaverFailure(query, fetch, naverHttpStatus(t), failureReason,
                                 isNaverRateLimited(t), isNaverTimeoutFailure(t), naverErrorBody(t), tookMs);
-                        traceNaverClassifiedOutcome(failureClass, true, true);
+                        traceNaverClassifiedOutcome(failureClass, !localRejection, true);
                         return null;
                     });
                     log.warn("[AWX][search][naver] api failed failureReason={} errorType={} queryHash={} queryLength={} tookMs={}",
@@ -3790,14 +3804,25 @@ public class NaverSearchService implements WebSearchProvider {
                 TraceStore.put("web.rateLimited", true);
             }
             traceNaverErrorBody(errorBody);
-            log.warn("[AWX][search][naver] provider failure failureReason={} httpStatus={} queryHash={} queryLength={} bodyHash={} bodyLength={} tookMs={}",
-                    safeReason,
-                    httpStatus > 0 ? httpStatus : "none",
-                    query == null ? "" : SafeRedactor.hashValue(query),
-                    query == null ? 0 : query.length(),
-                    errorBody == null || errorBody.isBlank() ? "" : SafeRedactor.hashValue(errorBody),
-                    errorBody == null ? 0 : errorBody.length(),
-                    Math.max(0L, tookMs));
+            if ("local-saturation".equals(safeReason)) {
+                log.warn("[AWX][search][naver] local scheduler saturation failureReason={} httpStatus={} queryHash={} queryLength={} bodyHash={} bodyLength={} tookMs={}",
+                        safeReason,
+                        httpStatus > 0 ? httpStatus : "none",
+                        query == null ? "" : SafeRedactor.hashValue(query),
+                        query == null ? 0 : query.length(),
+                        errorBody == null || errorBody.isBlank() ? "" : SafeRedactor.hashValue(errorBody),
+                        errorBody == null ? 0 : errorBody.length(),
+                        Math.max(0L, tookMs));
+            } else {
+                log.warn("[AWX][search][naver] provider failure failureReason={} httpStatus={} queryHash={} queryLength={} bodyHash={} bodyLength={} tookMs={}",
+                        safeReason,
+                        httpStatus > 0 ? httpStatus : "none",
+                        query == null ? "" : SafeRedactor.hashValue(query),
+                        query == null ? 0 : query.length(),
+                        errorBody == null || errorBody.isBlank() ? "" : SafeRedactor.hashValue(errorBody),
+                        errorBody == null ? 0 : errorBody.length(),
+                        Math.max(0L, tookMs));
+            }
         } catch (Exception ignore) {
             NaverTraceSuppressions.traceSuppressed("failure.trace", ignore);
         }
@@ -3922,6 +3947,9 @@ public class NaverSearchService implements WebSearchProvider {
         if ("cancelled".equals(safeReason)) {
             return "CANCELLED_NEUTRAL";
         }
+        if ("local-saturation".equals(safeReason)) {
+            return "LOCAL_ADMISSION";
+        }
         if (safeReason.contains("breaker") || safeReason.contains("cooldown")) {
             return "BREAKER_OR_COOLDOWN";
         }
@@ -3964,6 +3992,13 @@ public class NaverSearchService implements WebSearchProvider {
             if (type.contains("cancellationexception") || msg.contains("cancelled") || msg.contains("canceled")) return "cancelled";
             cur = cur.getCause();
         }
+        NaverClassifiedFailure classified = findNaverClassifiedFailure(t);
+        if (classified != null && "LOCAL_ADMISSION".equals(classified.failureClass)) {
+            return "local-saturation";
+        }
+        if (isLocalSchedulingRejection(t)) {
+            return "local-saturation";
+        }
         if (isNaverTimeoutFailure(t)) {
             return "timeout";
         }
@@ -3971,6 +4006,31 @@ public class NaverSearchService implements WebSearchProvider {
             return "http-error";
         }
         return "exception";
+    }
+
+    /** A local executor/scheduler refusal (no HTTP response in the chain) is not a provider fault. */
+    static boolean isLocalSchedulingRejection(Throwable t) {
+        Throwable cur = t;
+        for (int depth = 0; cur != null && depth < 16; depth++) {
+            if (cur instanceof WebClientResponseException) {
+                return false;
+            }
+            if (cur instanceof java.util.concurrent.RejectedExecutionException) {
+                return true;
+            }
+            Throwable next = cur.getCause();
+            cur = next == cur ? null : next;
+        }
+        return false;
+    }
+
+    static String naverFailureReasonForTest(Throwable t) {
+        return naverFailureReason(t);
+    }
+
+    static String classifyNaverFailureClassForTest(Throwable t) {
+        return classifyNaverFailureClass(naverHttpStatus(t), isNaverRateLimited(t), isNaverTimeoutFailure(t),
+                naverFailureReason(t));
     }
 
     private static String naverErrorBody(Throwable t) {

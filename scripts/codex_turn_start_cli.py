@@ -184,7 +184,7 @@ def check_preflight(root, codex_home, ask, for_agent, check_live, timeout,
     return {"status": "warn" if bad else "ok",
             "verdict": rep.get("verdict"), "warnChecks": bad,
             "toolPick": {k: tp.get(k) for k in (
-                "status", "intent", "skill", "primaryCommand",
+                "status", "intent", "skill", "routeSource", "primaryCommand",
                 "routeMode", "executionStatus")}}
 
 
@@ -494,7 +494,7 @@ def check_cockpit(root, codex_home):
         return {"status": "skip", "reason": "vibe-cockpit-module-absent"}
     try:
         paths = mod.paths_default(str(root))
-        d = mod.collect(paths)
+        d = mod.collect(paths, queue_index=False)
     except Exception as exc:
         return {"status": "warn", "reason": type(exc).__name__}
     chat = d.get("chat") or {}
@@ -627,9 +627,10 @@ def render_compact(rep):
                  pre.get("verdict") or "?", pre.get("status"),
                  ",".join(pre.get("warnChecks") or []) or "-")]
     tp = pre.get("toolPick") or {}
-    lines.append("tool-pick   intent=%s skill=%s exec=%s | run: %s" % (
+    lines.append("tool-pick   intent=%s skill=%s src=%s exec=%s | run: %s" % (
         _clip(tp.get("intent") or "-", 24),
         _clip(tp.get("skill") or "none", 40),
+        tp.get("routeSource") or "none",
         tp.get("executionStatus") or "-",
         _clip(tp.get("primaryCommand") or "-", 120)))
     lines.append("scope-lease status=%s active=%s expired=%s blocking=%s "
@@ -733,7 +734,7 @@ def render_for_codemode(rep, *, include_experience=True):
     env_tag = f" env={env.get('state')}" if env.get("state") else ""
     out = [
         f"cm-start verdict={pre.get('verdict') or '?'}{env_tag} chat={chat_tag} q={q.get('total', '-')}(run={st.get('RUNNING', 0)},pend={st.get('PENDING', 0)}) leases={sl.get('blocking', '-')}/{sl.get('expired', '-')}{t_str} ms={rep['elapsedMs']}",
-        f"pick skill={_clip(tp.get('skill') or 'none', 32)} | cmd={_clip(tp.get('primaryCommand') or '-', 110)}",
+        f"pick skill={_clip(tp.get('skill') or 'none', 32)} src={tp.get('routeSource') or 'none'} | cmd={_clip(tp.get('primaryCommand') or '-', 110)}",
         f"sync age={m.get('ageSec', '-')}s flag={m.get('grokFlag', '-')} | ckpt={ck.get('status')}:{_clip(ck.get('verdict') or ck.get('reason') or '-', 40)}",
         f"dvm={dm_tag} pick={dm.get('picked') or '-'}{fw_cm} diet={_clip('; '.join(diet), 150)}",
     ]
@@ -820,10 +821,14 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
         if mod_pick is not None:
             try:
                 pick = mod_pick.pick(Path(root), str(ask)[:512], for_agent=for_agent, uaw_cached_only=True)
-                route = {
-                    "intent": pick.get("intent") or "-",
-                    "skill": pick.get("skill") or "none",
-                }
+                vp_mod = _mod("vibe_preflight")
+                if vp_mod is not None:
+                    digest = vp_mod.tool_pick_route(pick)
+                    route = {
+                        "intent": digest.get("intent") or "-",
+                        "skill": digest.get("skill") or "none",
+                        "routeSource": digest.get("routeSource") or "none",
+                    }
             except Exception:
                 route = None
     snap = {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
@@ -872,7 +877,7 @@ def render_hook_payload(hook_mode, snap):
         fluid.append("target: %s(%s)" % ("ALLOW" if td.get("allowed") else "BLOCK", td.get("conflictingLeaseCount", 0)))
     rt = snap.get("route")
     if isinstance(rt, dict) and hook_mode == "user-prompt":
-        fluid.append("route: intent=%s skill=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36)))
+        fluid.append("route: intent=%s skill=%s src=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36), rt.get("routeSource") or "none"))
 
     fixed_block = "\n".join(FIXED_CORE_LINES)
     fixed_bytes = len(fixed_block.encode("utf-8"))

@@ -4,10 +4,53 @@ import com.example.lms.dto.ChatStreamEvent.PlanStageSnapshot;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class ChatRunAnswerReceiptFocusedTest {
+    @Test
+    void cancelledRunCannotBeReplacedBeforeWorkerExit() {
+        var scheduler = mock(ScheduledExecutorService.class);
+        var registry = new ChatRunRegistry(scheduler);
+        registry.replayCapacity = 16;
+        var firstRun = registry.beginOrJoin(17L).context();
+        var worker = registry.workerLifecycle(firstRun);
+        assertTrue(worker.enter());
+        try {
+            assertTrue(registry.cancelExact(17L, firstRun.clientToken()));
+            assertEquals(ChatRunRegistry.Status.CANCELLED,
+                    registry.describeExact(17L, firstRun.clientToken()).orElseThrow().status());
+
+            var contender = registry.beginOrJoin(17L);
+            assertFalse(contender.owner());
+            assertTrue(contender.retryableConflict());
+            assertTrue(contender.context().sameRun(firstRun));
+            verifyNoInteractions(scheduler);
+            assertTrue(registry.beginOrJoin(18L).owner());
+        } finally {
+            assertTrue(worker.exited());
+        }
+
+        var replacement = registry.beginOrJoin(17L);
+        assertTrue(replacement.owner());
+        assertFalse(replacement.context().sameRun(firstRun));
+    }
+
+    @Test
+    void cancelledBeforeWorkerEntryDoesNotBlockReplacementOrAdmitLateWorker() {
+        var registry = new ChatRunRegistry(mock(ScheduledExecutorService.class));
+        registry.replayCapacity = 16;
+        var firstRun = registry.beginOrJoin(17L).context();
+        var worker = registry.workerLifecycle(firstRun);
+
+        assertTrue(registry.cancelExact(17L, firstRun.clientToken()));
+        assertTrue(registry.beginOrJoin(17L).owner());
+        assertFalse(worker.enter());
+    }
+
     @Test
     void exactPersistedReceiptCannotBeReplacedOrReadThroughAnotherRun() {
         var registry = new ChatRunRegistry();

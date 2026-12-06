@@ -92,3 +92,17 @@ test('subsystem badges distinguish failure, partial success and fallback recover
     ['에이전트 · 대체 경로로 복구', 'compression']
   ]);
 });
+
+test('agent verification describes an observed run and ignores route intent alone', () => {
+  assert.doesNotMatch(overview({ executionTrace: { facts: {
+    'rag.dynamic.route': 'HYBRID_AGENTIC_RAG'
+  } } }), /nova-core|defense_verify/);
+  const text = overview({ executionTrace: { facts: {
+    'chat.agentOrch.executedAgents': 'nova-core',
+    'chat.agentOrch.stage': 'defense_verify',
+    'chat.agentOrch.verifyVerdict': 'FAILED',
+    'chat.agentOrch.synergyApplied': false,
+    'chat.agentOrch.roleSwapReason': 'http_429'
+  } } });
+  assert.match(text, /nova-core.*defense_verify.*FAILED.*http_429/);
+});

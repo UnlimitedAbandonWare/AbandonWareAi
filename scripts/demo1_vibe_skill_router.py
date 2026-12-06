@@ -531,7 +531,7 @@ def _recommendation_text(user_text, index):
         # A quote is a mention unless an affirmative command explicitly uses it.
         def quote(match):
             prefix, suffix = part[:match.start()], part[match.end():]
-            selected = re.search(r"\b(?:use|choose|select|invoke|run|call)\s*$", prefix, re.I)
+            selected = re.search(r"\b(?:use|using|choose|select|invoke|run|call)\s*$", prefix, re.I)
             selected = selected or re.match(r"\s*(?:을|를)?\s*(?:사용|선택|실행|호출)", suffix)
             return match.group() if selected else " "
         part = re.sub(r'"[^"\n]*"|(?<!\w)\'[^\'\n]*\'|`[^`\n]*`', quote, part)
@@ -674,6 +674,10 @@ def _finalize_skill_plan(root, result, families):
         result["guards"] = [guard for guard in result["guards"] if guard != result["primary"]]
     if result["optional"] == result["primary"] or result["optional"] in result.get("guards", []):
         result["optional"] = None
+    candidates = [s for s in (result["primary"], *result.get("guards", []), result["optional"]) if s]
+    if len(candidates) > 3:
+        result["skillLoadout"] = candidates[:3]
+        result["loadoutDropped"] = [*result.get("loadoutDropped", []), *candidates[3:]]
     if redirects or "redirects" in result:
         result["redirects"] = redirects
     return result

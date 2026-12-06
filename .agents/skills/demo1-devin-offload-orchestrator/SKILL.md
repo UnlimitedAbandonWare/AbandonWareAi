@@ -1,6 +1,6 @@
 ---
 name: demo1-devin-offload-orchestrator
-description: "Use when Sol 6.2/Codex offloads repeatable scoped code·doc·test tasks to Devin workers — devin_fleet_orchestrate.py validate/launch --auto-route (P0-P3 + swe-2-1-max promo default, legacy swe-2-max/swe-2-flash-max preserved), status/finalize --rollup --sol-digest, reallocate, MCP batch polling · 데빈 위임"
+description: "Use when Sol 6.2/Codex offloads scoped code, docs and tests through the managed Devin Free queue, live admission and exact-ID verification."
 ---
 
 # demo1 Devin Offload Orchestrator
@@ -19,7 +19,7 @@ description: "Use when Sol 6.2/Codex offloads repeatable scoped code·doc·test 
 
 ## Core Steps (1–2; Steps 3–5 in `references/fleet-workflow.md`)
 
-1. 작업을 spec 목록으로 분해한다 — 1 spec = 1 concern, `goal`(명령형·파일명, ≥15자), `acceptance`(1–8개 `cmd -> expected`), `allowed_paths`(edit 필수, repo-relative), `access`(`edit`|`read-only`), `worker`(안정 ID), `priority`(`P0`–`P3`), `difficulty`(`low|medium|high`), `model`(`swe-2-1-max`|`auto`; 레거시 `swe-2-max`/`swe-2-flash-max` 호환 유지).
+1. 작업을 spec 목록으로 분해한다. Spec에는 `goal`, `acceptance`, `allowed_paths`, `access`, `worker`, `priority`, `difficulty`를 넣는다. `model`은 `auto` 또는 현재 관리형 Free 모델을 지정한다. 정책 만료나 공급자 대기 시 같은 작업 ID와 검사 결과를 보존한다.
 2. 계획 검증 및 위임:
    - ≤3개·claim 불필요: `python -B scripts/devin_offload_cli.py plan-check --plan plan.json` -> `delegate --plan plan.json`
    - ≤20기 fleet: `python -B scripts/devin_fleet_orchestrate.py validate --plan plan.json --auto-route` -> `launch --plan plan.json --auto-route --manifest m.json` (`data/agent-handoff/devin-fleet/<fleetId>.json` 생성, edit 작업별 file-disjoint claim 획득).

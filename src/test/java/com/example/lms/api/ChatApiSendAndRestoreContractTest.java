@@ -11,6 +11,7 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
@@ -22,6 +23,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -59,13 +61,7 @@ class ChatApiSendAndRestoreContractTest {
                 new ChatRunRegistry.RunView(ChatRunRegistry.Status.CANCELLED, true, outcome, null)));
         var history = mock(ChatHistoryService.class);
         when(history.getSessionWithMessages(SESSION_ID)).thenReturn(userOnlySession());
-        var owners = mock(ClientOwnerKeyResolver.class);
-        when(owners.ownerKey()).thenReturn(OWNER_KEY);
-        var settings = mock(SettingsService.class);
-        when(settings.getAllSettings()).thenReturn(Map.of());
-        var controller = new ChatApiController(history, null, null, settings, null,
-                null, null, null, null, null, null, null, null, null, null, null,
-                mapper, null, runs, owners);
+        var controller = restoreController(history, runs);
 
         var response = controller.getSession(SESSION_ID, true, null);
 
@@ -80,6 +76,96 @@ class ChatApiSendAndRestoreContractTest {
             assertFalse(lowercaseJson.contains(forbidden.toLowerCase(Locale.ROOT)),
                     "Session detail must omit " + forbidden);
         }
+    }
+
+    @Test
+    void exactTerminalStateRestoresPersistedAnswerAndKeepsCancelledRunUnpersisted() {
+        long cancelledSessionId = 18L;
+        long answerId = 2L;
+        String answerText = "Synthetic persisted answer";
+
+        var completedSession = userOnlySession();
+        var answer = new ChatMessage(completedSession, "assistant", answerText);
+        answer.setId(answerId);
+        answer.setCreatedAt(CREATED_AT.plusSeconds(1));
+        completedSession.setMessages(List.of(completedSession.getMessages().get(0), answer));
+
+        var cancelledSession = userOnlySession();
+        cancelledSession.setId(cancelledSessionId);
+        cancelledSession.getMessages().get(0).setId(3L);
+
+        var history = mock(ChatHistoryService.class);
+        when(history.getSessionWithMessages(SESSION_ID)).thenReturn(completedSession);
+        when(history.getSessionWithMessages(cancelledSessionId)).thenReturn(cancelledSession);
+        when(history.getLastAssistantMessage(SESSION_ID)).thenReturn(Optional.of("Different assistant text"));
+        when(history.getLastAssistantMessage(cancelledSessionId)).thenReturn(Optional.of("Unrelated assistant text"));
+
+        var runs = new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs, "replayCapacity", 16);
+        ReflectionTestUtils.setField(runs, "ttlSeconds", 300);
+        try {
+            var controller = restoreController(history, runs);
+            var completed = runs.beginOrJoin(SESSION_ID).context();
+            assertTrue(completed.markGenerationSucceeded());
+            assertTrue(completed.tryBeginTranscriptCommit());
+            assertTrue(completed.markPersisted(answerId, List.of()));
+            assertTrue(completed.claimTerminalEvent("delivery_pending"));
+            assertTrue(completed.recordFinalEmit("ok", true));
+            assertTrue(runs.markDone(completed));
+
+            var cancelled = runs.beginOrJoin(cancelledSessionId).context();
+            assertTrue(runs.cancelExact(cancelledSessionId, cancelled.clientToken()));
+
+            var completedResponse = controller.state(SESSION_ID, false, completed.clientToken(), null);
+            assertEquals(HttpStatus.OK, completedResponse.getStatusCode());
+            var completedState = completedResponse.getBody();
+            assertNotNull(completedState);
+            assertEquals("done", completedState.get("runStatus"));
+            assertEquals(true, completedState.get("currentRun"));
+            assertEquals(true, completedState.get("terminal"));
+            assertEquals(true, completedState.get("persisted"));
+            assertEquals(answerText, completedState.get("lastAssistant"));
+            assertEquals(answerId, completedState.get("assistantMessageId"));
+            assertEquals(false, completedState.get("attachable"));
+
+            var cancelledResponse = controller.state(cancelledSessionId, false, cancelled.clientToken(), null);
+            assertEquals(HttpStatus.OK, cancelledResponse.getStatusCode());
+            var cancelledState = cancelledResponse.getBody();
+            assertNotNull(cancelledState);
+            assertEquals("cancelled", cancelledState.get("runStatus"));
+            assertEquals(true, cancelledState.get("currentRun"));
+            assertEquals(true, cancelledState.get("terminal"));
+            assertEquals(false, cancelledState.get("persisted"));
+            assertTrue(cancelledState.containsKey("lastAssistant"));
+            assertNull(cancelledState.get("lastAssistant"));
+            assertFalse(cancelledState.containsKey("assistantMessageId"));
+            assertEquals(true, cancelledState.get("attachable"));
+
+            var completedDetail = assertInstanceOf(ChatApiController.SessionDetail.class,
+                    controller.getSession(SESSION_ID, true, null).getBody());
+            assertEquals(List.of(QUESTION, answerText),
+                    completedDetail.messages().stream().map(ChatApiController.MessageDto::content).toList());
+            assertEquals(true, completedDetail.latestRunState().get("persisted"));
+
+            var cancelledDetail = assertInstanceOf(ChatApiController.SessionDetail.class,
+                    controller.getSession(cancelledSessionId, true, null).getBody());
+            assertEquals(List.of("user"),
+                    cancelledDetail.messages().stream().map(ChatApiController.MessageDto::role).toList());
+            assertEquals("cancelled", cancelledDetail.latestRunState().get("runStatus"));
+            assertEquals(false, cancelledDetail.latestRunState().get("persisted"));
+        } finally {
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    private ChatApiController restoreController(ChatHistoryService history, ChatRunRegistry runs) {
+        var owners = mock(ClientOwnerKeyResolver.class);
+        when(owners.ownerKey()).thenReturn(OWNER_KEY);
+        var settings = mock(SettingsService.class);
+        when(settings.getAllSettings()).thenReturn(Map.of());
+        return new ChatApiController(history, null, null, settings, null,
+                null, null, null, null, null, null, null, null, null, null, null,
+                mapper, null, runs, owners);
     }
 
     @Test

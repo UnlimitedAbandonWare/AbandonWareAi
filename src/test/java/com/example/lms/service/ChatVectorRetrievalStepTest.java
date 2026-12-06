@@ -1,10 +1,13 @@
 package com.example.lms.service;
 
 import com.example.lms.orchestration.OrchestrationSignals;
+import com.example.lms.search.RequestTrace;
 import com.example.lms.search.TraceStore;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.Map;
@@ -53,6 +56,19 @@ class ChatVectorRetrievalStepTest {
         assertNull(TraceStore.get("vector.retrieval.executions.v1"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,false,rag_disabled", "true,true,request_budget_low", "true,false,web_evidence_ready"})
+    void recordsSelectedSkipReasonInTheRequestEvents(boolean ragEnabled, boolean budgetLow, String reason) {
+        TraceStore.put(RequestTrace.ENABLED_KEY, true);
+        var result = ChatVectorRetrievalStep.run(
+                request(List.of(Content.from("Web evidence")), ragEnabled, false, budgetLow, () -> true),
+                () -> fail("skipped vector search created a retriever"));
+
+        assertEquals("vector_skipped", result.observation());
+        assertEquals(1, RequestTrace.events().stream()
+                .filter(line -> line.contains("|retrieval|vector_skipped|reason=" + reason + "|")).count());
+    }
+
     @Test
     void lightModeWithNoWebEvidenceCanStillLookUpVectors() {
         List<Content> retrieved = List.of(Content.from("Vector match"));
@@ -71,9 +87,15 @@ class ChatVectorRetrievalStepTest {
                                                           boolean ragOnlyCompleted,
                                                           boolean budgetLow,
                                                           BooleanSupplier optionalWorkAllowed) {
+        return request(webEvidence, true, ragOnlyCompleted, budgetLow, optionalWorkAllowed);
+    }
+
+    private static ChatVectorRetrievalStep.Request request(List<Content> webEvidence, boolean ragEnabled,
+                                                          boolean ragOnlyCompleted, boolean budgetLow,
+                                                          BooleanSupplier optionalWorkAllowed) {
         var signals = new OrchestrationSignals(false, false, false, false, false, false, false,
                 false, "fixture", false, 0.0, List.of());
-        return new ChatVectorRetrievalStep.Request("release notes", true, true, ragOnlyCompleted,
+        return new ChatVectorRetrievalStep.Request("release notes", ragEnabled, true, ragOnlyCompleted,
                 webEvidence, budgetLow, optionalWorkAllowed, true, () -> null, "software",
                 () -> "software", signals,
                 com.example.lms.orchestration.OrchestrationHints.builder().vecMinScore(0.70d).build());

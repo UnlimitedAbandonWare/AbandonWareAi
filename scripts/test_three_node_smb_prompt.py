@@ -8,7 +8,6 @@ PROMPT = ROOT / "agent-prompts" / "agents" / "demo1_three_node_smb_codex" / "sys
 
 REQUIRED = (
     "SMB_ACCESS",
-    "legacyCompatibilityInput=MACSRC_SMB_DIRECT",
     "guardedDirectMode=YDRIVE_SMB_GUARDED_DIRECT",
     "LOCAL_PRODUCER",
     "HOLD",
@@ -49,6 +48,8 @@ def has_explicit_mode_scope(normalized: str) -> bool:
 def audit_prompt(text: str) -> list[str]:
     violations = [f"missing:{marker}" for marker in REQUIRED if marker not in text]
     violations.extend(f"forbidden:{marker}" for marker in FORBIDDEN if marker in text)
+    if "MACSRC_SMB_DIRECT" in text:
+        violations.append("legacy_input_alias_in_prompt")
 
     if assignment_values(text, "defaultNotebookMode") != ["SMB_ACCESS"]:
         violations.append("default_notebook_mode_assignment")
@@ -115,6 +116,10 @@ class ThreeNodeSmbPromptContractTest(unittest.TestCase):
 
     def test_prompt_has_guarded_four_mode_policy(self):
         self.assertEqual([], audit_prompt(self.text))
+
+    def test_prompt_rejects_legacy_input_alias(self):
+        mutated = self.text + "\nlegacyCompatibilityInput=MACSRC_SMB_DIRECT\n"
+        self.assertIn("legacy_input_alias_in_prompt", audit_prompt(mutated))
 
     def test_audit_rejects_universal_direct_smb_edit_denial(self):
         mutated = self.text + "\nNo direct SMB source edits are permitted under any circumstances.\n"

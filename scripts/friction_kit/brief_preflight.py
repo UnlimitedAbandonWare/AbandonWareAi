@@ -8,6 +8,28 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from scripts.orch.intent import intent
 
+_ADMISSION_FAILURES = {
+    "central-claim-inventory-unavailable", "hardlink-path-refused",
+    "input-path-refused", "invalid-registry-record", "lease-inventory-unavailable",
+    "record-identity-mismatch", "registry-busy", "reparse-path-refused",
+    "resume-plan-mismatch", "session-already-declared", "session-not-found-or-ambiguous",
+}
+
+
+def failure_cause(error):
+    if isinstance(error, json.JSONDecodeError):
+        return "admission-schema-invalid"
+    if isinstance(error, ValueError) and str(error) in _ADMISSION_FAILURES:
+        return str(error)
+    if isinstance(error, FileNotFoundError):
+        return "admission-input-missing"
+    if isinstance(error, PermissionError):
+        return "admission-access-denied"
+    if isinstance(error, OSError):
+        return "admission-io-unavailable"
+    return "admission-input-invalid"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('brief')
@@ -25,8 +47,11 @@ def main(argv=None):
         command.append('--resume')
     try:
         result, code = intent.execute(intent.parser().parse_args(command))
-    except (ValueError,OSError,KeyError,TypeError):
-        result, code = {'status':'FAIL','reason':'preflight-unavailable'}, 1
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        mode = "resume" if args.register and args.resume else "register" if args.register else "probe"
+        result = {"status": "FAIL", "reason": "preflight-unavailable",
+                  "admissionMode": mode, "preflightCause": failure_cause(error)}
+        code = 1
     print(json.dumps(result,ensure_ascii=False))
     return code
 

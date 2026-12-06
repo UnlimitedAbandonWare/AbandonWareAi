@@ -3,6 +3,7 @@ import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.api.ChatApiController;
 import com.example.lms.assist.MemoryEvidence;
+import com.example.lms.domain.Administrator;
 import com.example.lms.domain.AttachmentSource;
 import com.example.lms.domain.ChatMessage;
 import com.example.lms.domain.ChatSession;
@@ -16,6 +17,8 @@ import com.example.lms.repository.ChatSessionRepository;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.AttachmentOwnerIdentity;
 import com.example.lms.service.AttachmentSourceStore;
+import com.example.lms.service.AttachmentService;
+import com.example.lms.service.ChatHistoryServiceImpl;
 import com.example.lms.service.guard.CitationGate;
 import com.example.lms.service.rag.QueryUtils;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
@@ -28,6 +31,9 @@ import org.apache.commons.codec.digest.DigestUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.beans.factory.annotation.AutowiredAnnotationBeanPostProcessor;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.data.jpa.repository.support.JpaRepositoryFactory;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
@@ -37,6 +43,8 @@ import org.springframework.orm.jpa.SharedEntityManagerCreator;
 import org.springframework.orm.jpa.persistenceunit.PersistenceManagedTypes;
 import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -164,6 +172,130 @@ class GraphCaptureConsentFocusedTest {
             TraceStore.clear();
             database.destroy();
             dataSource.shutdown();
+        }
+    }
+
+    @Test
+    void sessionErasureFencesLateAttachmentWorkAndPreservesTheOtherOwnerAcrossRestart(
+            @TempDir Path directory) throws Exception {
+        var bytes = "synthetic shared attachment body".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var digest = DigestUtils.sha256Hex(bytes);
+        var ownerA = AttachmentOwnerIdentity.forAnonymous("erasure-fixture-a");
+        var ownerB = AttachmentOwnerIdentity.forAnonymous("erasure-fixture-b");
+        Path uploadRoot = Files.createDirectory(directory.resolve("uploads"));
+        long sessionA;
+        AttachmentSourceStore.Snapshot a;
+        AttachmentSourceStore.Snapshot b;
+        String draftId;
+        try (var fixture = new AttachmentErasureDatabase(directory, uploadRoot)) {
+            sessionA = fixture.transactions.execute(status ->
+                    fixture.sessions.saveAndFlush(new ChatSession("A", "erasure-fixture-a", "ANON")).getId());
+            long sessionB = fixture.transactions.execute(status ->
+                    fixture.sessions.saveAndFlush(new ChatSession("B", "erasure-fixture-b", "ANON")).getId());
+            a = fixture.upload("+" + sessionA, ownerA, bytes);
+            b = fixture.upload(Long.toString(sessionB), ownerB, bytes);
+            draftId = fixture.upload(null, ownerA, bytes).dto().id();
+            assertThat(a.contentSha256()).isEqualTo(b.contentSha256());
+            assertThat(a.dto().url()).isNotEqualTo(b.dto().url());
+            assertThat(fixture.store.bind(a.dto().id(), ownerB.hash(), Long.toString(sessionB))).isFalse();
+
+            fixture.transactions.executeWithoutResult(status -> {
+                fixture.history.deleteSession(sessionA);
+                status.setRollbackOnly();
+            });
+            assertThat(fixture.store.find(a.dto().id())).isPresent();
+            fixture.transactions.executeWithoutResult(status -> fixture.history.deleteSession(sessionA));
+            org.junit.jupiter.api.Assertions.assertAll(
+                    () -> assertThat(fixture.sessions.findById(sessionA)).isEmpty(),
+                    () -> assertThat(fixture.store.find(a.dto().id())).isEmpty(),
+                    () -> assertThat(fixture.store.recordText(a.dto().id(), a.sourceRevision(), digest,
+                            "late-parser", "[]", "EXTRACTED")).isEmpty(),
+                    () -> assertThat(fixture.store.find(b.dto().id())).isPresent());
+        }
+
+        try (var restarted = new AttachmentErasureDatabase(directory, uploadRoot)) {
+            var deleted = restarted.store.deleted(a.dto().id()).orElseThrow();
+            assertThat(deleted.unitsJson()).isNull();
+            assertThat(deleted.sourceRevision()).isEqualTo(a.sourceRevision() + 1);
+            assertThat(restarted.store.bind(draftId, ownerA.hash(), Long.toString(sessionA))).isFalse();
+            assertThatThrownBy(() -> restarted.upload(Long.toString(sessionA), ownerA, bytes))
+                    .isInstanceOf(IllegalStateException.class);
+            restarted.attachments.evictExpiredAttachments();
+            restarted.attachments.evictExpiredAttachments();
+            assertThat(restarted.storage.resolveStoredPath(a.dto().url())).isEmpty();
+            assertThat(restarted.storage.resolveStoredPath(b.dto().url())).isPresent();
+            assertThat(restarted.store.find(b.dto().id())).isPresent();
+        }
+    }
+
+    @Test
+    void ownerCanDeleteIndividualAttachmentUsingEquivalentPositiveSessionId(@TempDir Path directory) throws Exception {
+        var owner = AttachmentOwnerIdentity.forAnonymous("erasure-fixture-alias");
+        byte[] bytes = "synthetic alias attachment".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Path uploads = Files.createDirectory(directory.resolve("uploads"));
+        try (var fixture = new AttachmentErasureDatabase(directory, uploads)) {
+            long sessionId = fixture.transactions.execute(status -> fixture.sessions.saveAndFlush(
+                    new ChatSession("alias", "erasure-fixture-alias", "ANON")).getId());
+            var source = fixture.upload("+" + sessionId, owner, bytes);
+            assertThat(fixture.attachments.deleteForSession(source.dto().id(), "+" + sessionId, owner)).isTrue();
+            assertThat(fixture.store.find(source.dto().id())).isEmpty();
+            assertThat(fixture.storage.resolveStoredPath(source.dto().url())).isEmpty();
+        }
+    }
+
+    private static final class AttachmentErasureDatabase implements AutoCloseable {
+        private final LocalContainerEntityManagerFactoryBean database = new LocalContainerEntityManagerFactoryBean();
+        private final ChatSessionRepository sessions;
+        private final AttachmentSourceStore store;
+        private final ChatHistoryServiceImpl history;
+        private final TransactionTemplate transactions;
+        private final LocalFileStorageService storage = new LocalFileStorageService();
+        private final AttachmentService attachments;
+
+        private AttachmentErasureDatabase(Path directory, Path uploads) {
+            database.setDataSource(new DriverManagerDataSource("jdbc:h2:file:" + directory.resolve("fixture"), "sa", ""));
+            database.setJpaVendorAdapter(new HibernateJpaVendorAdapter());
+            database.setManagedTypes(PersistenceManagedTypes.of(AttachmentSource.class.getName(),
+                    ChatSession.class.getName(), ChatMessage.class.getName(), Administrator.class.getName()));
+            database.setJpaPropertyMap(Map.of("hibernate.hbm2ddl.auto", "update"));
+            database.afterPropertiesSet();
+            var factory = Objects.requireNonNull(database.getObject());
+            var repositories = new JpaRepositoryFactory(SharedEntityManagerCreator.createSharedEntityManager(factory));
+            var manager = new JpaTransactionManager(factory);
+            // The standalone repositories share the same fixture transaction manager.
+            transactions = new TransactionTemplate(manager);
+            sessions = repositories.getRepository(ChatSessionRepository.class);
+            store = new AttachmentSourceStore(repositories.getRepository(AttachmentSourceRepository.class), manager);
+            history = new ChatHistoryServiceImpl(sessions, repositories.getRepository(ChatMessageRepository.class),
+                    null, new ObjectMapper(), null);
+            var beans = new DefaultListableBeanFactory();
+            beans.setAutowireCandidateResolver(
+                    new org.springframework.context.annotation.ContextAnnotationAutowireCandidateResolver());
+            beans.addEmbeddedValueResolver(new org.springframework.core.env.StandardEnvironment()::resolvePlaceholders);
+            beans.registerSingleton("attachmentSources", store);
+            beans.registerSingleton("chatSessions", sessions);
+            var autowire = new AutowiredAnnotationBeanPostProcessor();
+            autowire.setBeanFactory(beans);
+            autowire.processInjection(store);
+            autowire.processInjection(history);
+            ReflectionTestUtils.setField(storage, "rootDir", uploads.toString());
+            ReflectionTestUtils.setField(storage, "uploadPublicPrefix", "/uploads/");
+            attachments = new AttachmentService(storage, mock(com.example.lms.file.FileIngestionService.class));
+            autowire.processInjection(attachments);
+        }
+
+        private AttachmentSourceStore.Snapshot upload(String session, AttachmentOwnerIdentity owner, byte[] bytes) {
+            var files = List.<org.springframework.web.multipart.MultipartFile>of(
+                    new MockMultipartFile("file", "shared.txt", "text/plain", bytes));
+            var dto = (session == null ? attachments.saveAll(files, owner)
+                    : attachments.saveAll(files, session, owner)).get(0);
+            var uploaded = store.find(dto.id()).orElseThrow();
+            return store.recordText(dto.id(), uploaded.sourceRevision(), uploaded.contentSha256(),
+                    "fixture-parser", "[{}]", "EXTRACTED").orElseThrow();
+        }
+
+        @Override public void close() {
+            database.destroy();
         }
     }
 

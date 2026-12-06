@@ -125,6 +125,30 @@ class ChatApiControllerMultiTurnPrefetchTest {
     }
 
     @Test
+    void fixedWonArithmeticPreservesForcedAndScopedSearchAdmission() {
+        var controller = controller(null);
+        var request = ChatRequestDto.builder().message("매달 삼만 원씩 여섯 달 내면 총 얼마인가요?")
+                .searchMode(SearchMode.AUTO).useRag(true).build();
+        assertFalse(ChatApiController.applyAutomaticSearch(request).isUseWebSearch());
+        assertFalse(controller.decidePublicWebSearch(request, SearchMode.AUTO, true, 3));
+
+        var attached = request.toBuilder()
+                .attachmentIds(List.of("00000000-0000-4000-8000-000000000001")).build();
+        assertTrue(ChatApiController.applyAutomaticSearch(attached).isUseWebSearch());
+        assertTrue(controller.decidePublicWebSearch(attached, SearchMode.AUTO, true, 3));
+
+        for (SearchMode mode : List.of(SearchMode.FORCE_LIGHT, SearchMode.FORCE_DEEP)) {
+            var forced = request.toBuilder().searchMode(mode).build();
+            assertTrue(ChatApiController.applyAutomaticSearch(forced).isUseWebSearch());
+            assertTrue(controller.decidePublicWebSearch(forced, mode, true, 3));
+
+            var optedOut = forced.toBuilder().message(forced.getMessage() + " 검색하지 마세요.").build();
+            assertFalse(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    controller, "publicWebAllowed", optedOut, null)));
+        }
+    }
+
+    @Test
     void publicSearchProtectsUnredactedPrivateInputBeforePrefetch() {
         var controller = controller(null);
         for (String query : List.of("이 메일을 찾아줘 person@example.test", "내 전화는 010-1234-5678",

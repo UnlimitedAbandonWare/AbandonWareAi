@@ -40,7 +40,7 @@ Output: `{ok, issues[], conflicts[], tasks[{title,access,allowed_paths,acceptanc
 
 ## Plan fields (`devin_fleet_orchestrate.py`)
 
-Adds `worker` / `id`, `priority` (`P0`..`P3` / `critical|high|medium|low` / `0..9`; edit default `P1`, read-only `P2`), `difficulty` (`low|medium|high`), `model` (`auto|swe-2-1-max|swe-2-max|swe-2-flash-max`; `swe-2-1-max` active Free promo default through `2026-12-09 17:00 KST`; legacy `swe-2-max`/`swe-2-flash-max` switchable preserved; `*-lightning`/Cloud/paid auto-fallback blocked).
+Adds `worker` / `id`, `priority` (`P0`..`P3` / `critical|high|medium|low` / `0..9`; edit default `P1`, read-only `P2`), `difficulty` (`low|medium|high`), and `model` (`auto` or the dispatcher-approved Free model). Use `auto` to read the current policy at admission.
 
 ## Typical fan-out
 

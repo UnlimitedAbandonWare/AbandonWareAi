@@ -187,6 +187,17 @@
   function mergeAnswerObservations(summary, fields) {
     const receipt = fields?.executionTrace;
     const facts = receipt?.facts;
+    const originLabels = {
+      FETCHED: "원문 확보", NOT_FOUND: "문서 없음", AUTH_OR_ACCESS: "접근 제한", RATE_LIMIT: "호출 한도 초과",
+      TIMEOUT: "시간 초과", NETWORK_ERROR: "네트워크 오류", POLICY_BLOCKED: "조회 정책 차단",
+      RESPONSE_TOO_LARGE: "응답 크기 초과", UNSUPPORTED_CONTENT: "지원하지 않는 문서 형식",
+      EMPTY_DOCUMENT: "읽을 수 있는 원문 없음", HTTP_ERROR: "원문 서버 오류", BUDGET_EXHAUSTED: "조회 시간 예산 소진"
+    };
+    const origin = facts?.["web.origin.fetchOutcome"];
+    if (Object.hasOwn(originLabels, origin)) {
+      const attempts = observedCount(facts?.["web.origin.fetchAttempts"], 4);
+      summary.originFetch = originLabels[origin] + (attempts == null ? "" : " · 조회 시도 " + attempts + "회");
+    }
     for (const key of ["requestedModel", "observedModel"]) {
       const model = facts?.[key] ?? fields?.[key];
       if (typeof model === "string" && /^[A-Za-z0-9][A-Za-z0-9._/:@+\-]{0,199}$/.test(model)
@@ -239,6 +250,21 @@
     for (const key of subsystemNames.keys()) {
       const value = facts?.["chat.subsystem." + key];
       if (subsystemLabels.has(value)) (summary.subsystems ??= {})[key] = value;
+    }
+    if (facts && Object.hasOwn(facts, "chat.agentOrch.stage")) {
+      const agent = facts["chat.agentOrch.executedAgents"] === "nova-core" ? "nova-core" : null;
+      const stage = facts["chat.agentOrch.stage"];
+      const verdict = facts["chat.agentOrch.verifyVerdict"];
+      const synergy = facts["chat.agentOrch.synergyApplied"];
+      const reason = facts["chat.agentOrch.roleSwapReason"];
+      summary.agentVerification = [
+        agent,
+        ["defense_verify", "skipped"].includes(stage) ? stage : null,
+        ["PASS", "PARTIAL", "FAILED", "SKIPPED"].includes(verdict) ? verdict : null,
+        typeof synergy === "boolean" ? "교차 검증 " + (synergy ? "예" : "아니요") : null,
+        ["agent_ineligible", "prompt_agent_reentry", "limited_evidence", "verification_failed",
+          "http_401", "http_403", "http_429"].includes(reason) ? reason : null
+      ].filter(Boolean).join(" · ");
     }
     const control = facts?.["web.codex.control"];
     if (["auto", "live", "indexed", "off", "only"].includes(control)) summary.codexControl = control;
@@ -490,6 +516,7 @@
       " · RAG 실행: " + (summary.vectorRetrieval ?? "미관측") +
       (summary.retrievalFusion ? " · 검색 융합: " + summary.retrievalFusion : "") +
       " · 웹 요청: " + (summary.webRequested === false ? "OFF" : summary.webRequested === true ? "ON" : "미관측") +
+      (summary.originFetch ? " · 외부 원문: " + summary.originFetch : "") +
       " · 프롬프트 인용 가능 출처: " + promptSources + " · 최종 공개 출처: " + publicSources +
       " · 본문 인용 횟수: " + occurrences +
       (summary.guardPartialProse ? " · 가드: 본문 허용, 메모리 저장 제외" : "") +
@@ -506,6 +533,7 @@
     if (stages.length) state.overview.textContent += " · " + stages.join(" / ");
     const codex = codexSearchLabel(summary);
     if (codex) state.overview.textContent += " · Codex 검색: " + codex;
+    if (summary.agentVerification) state.overview.textContent += " · 에이전트 검증: " + summary.agentVerification;
     const overall = summary.subsystems?.overallState;
     if (subsystemLabels.has(overall)) state.overview.textContent += " · 하위상태: " + subsystemLabels.get(overall);
     if (summary.novaAnalyzeTimedOut) state.overview.textContent += " · NovaAnalyze: 시간 초과";

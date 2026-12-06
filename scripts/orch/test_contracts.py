@@ -70,6 +70,23 @@ class ContractsUnitTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "zdr_forbidden_on_hobby")
 
+    def test_task_descriptor_preserves_web_packet_and_loadout_caps_three_skills(self) -> None:
+        td = c.TaskDescriptor.normalize({
+            "worker": "w-web",
+            "title": "web packet task",
+            "goal": "route /chat",
+            "web_task_packet": {"schema": "awx.orch.web-task-packet.v1", "intent": "web_search", "effort": "high"},
+        })
+        self.assertEqual(td.metadata["web_task_packet"]["schema"], "awx.orch.web-task-packet.v1")
+        lo = c.WeaponArtifactLoadout.from_dict({
+            "loadout_id": "test",
+            "agent_family": "codex",
+            "stage": "burst_attack",
+            "task_class": "java_core_edit",
+            "skills": ["s1", "s2", "s1", "s3", "s4", "s5"],
+        })
+        self.assertEqual(lo.skills, ("s1", "s2", "s3"))
+
 
 if __name__ == "__main__":
     unittest.main()

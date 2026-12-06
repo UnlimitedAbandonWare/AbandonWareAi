@@ -2,6 +2,7 @@ import { Injectable, Optional } from '@nestjs/common';
 import { setTimeout as wait } from 'node:timers/promises';
 import { LlmResult } from '../contracts/types';
 import { RbConfigService } from '../config/rb-config.service';
+import type { RunCancellation } from '../loop/self-fix-loop.service';
 import { DEFAULT_WEIGHTS_MIB, GpuAdmissionOptions, GpuSamplerService } from '../metrics/gpu-sampler.service';
 
 export interface ChatMsg { role: 'system' | 'user' | 'assistant'; content: string }
@@ -9,6 +10,7 @@ export interface ChatMsg { role: 'system' | 'user' | 'assistant'; content: strin
 export interface OllamaOpts extends GpuAdmissionOptions {
   baseUrl: string; model: string; temperature: number; topP?: number;
   json?: boolean | Record<string, unknown>; timeoutMs?: number; keepAlive?: string; enforceGpuAdmission?: boolean; deadline?: number;
+  control?: RunCancellation;
 }
 
 export interface OllamaLlmResult extends LlmResult { loadDurationMs?: number }
@@ -69,6 +71,7 @@ export class OllamaProvider {
       if (gpuIndex !== undefined) keys.push('gpu:' + gpuIndex);
 
       return await serializeInference(keys, async () => {
+        o.control?.check();
         // BranchesService passes the same messages to a fallback model on the same endpoint.
         const terminal = this.terminalRequests.get(msgs)?.get(baseUrl);
         if (terminal) throw terminal;
@@ -76,6 +79,15 @@ export class OllamaProvider {
         if (remaining <= 0) throw new Error('run_budget_exceeded');
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), Math.min(o.timeoutMs ?? 300_000, remaining));
+        const post = async (endpoint: string, body: Record<string, unknown>) => {
+          o.control?.check();
+          // Keep the GPU serialization owner until the in-flight server response drains.
+          try { return await this.request(baseUrl, endpoint, ctl.signal, body); }
+          catch (error) {
+            if (o.control && !(error instanceof OllamaTerminalHttpError)) o.control.cleanupUnverified = true;
+            throw error;
+          }
+        };
         try {
           const defaultEnforce = Boolean(this.gpu) && isLoopback && (url.port === '11437' || url.port === '11438');
           const enforce = o.enforceGpuAdmission ?? (
@@ -103,7 +115,7 @@ export class OllamaProvider {
 
           const stale = (await inspect()).filter((model) => !target(model));
           if (stale.length) {
-            for (const { name } of stale) await this.request(baseUrl, '/api/generate', ctl.signal, { model: name, keep_alive: 0 });
+            for (const { name } of stale) await post('/api/generate', { model: name, keep_alive: 0 });
             const remaining = await this.verifyUnload(baseUrl, target, ctl.signal);
             if (enforce) {
               const result = await this.admission(baseUrl, gpuIndex!, o, () => Promise.resolve(remaining), ctl.signal);
@@ -119,7 +131,7 @@ export class OllamaProvider {
             options: { temperature: o.temperature, top_p: o.topP ?? 0.9, num_ctx: o.numCtx ?? 8192 },
           };
           if (o.json) body.format = o.json === true ? 'json' : o.json;
-          const j = await this.request(baseUrl, '/api/chat', ctl.signal, body);
+          const j = await post('/api/chat', body);
           return {
             provider: 'ollama', model: o.model, content: j?.message?.content ?? '', latencyMs: Date.now() - t0, ok: true,
             usage: { promptTokens: j?.prompt_eval_count ?? 0, completionTokens: j?.eval_count ?? 0, estimated: false },

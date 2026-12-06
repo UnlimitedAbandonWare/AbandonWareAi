@@ -14,6 +14,19 @@ SCRIPT = ROOT / "scripts" / "dot_tool_pick.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import dot_tool_pick as picker
 
+
+class ScopedReportRouteTest(unittest.TestCase):
+    def test_report_path_keeps_one_format_check(self):
+        report = "data/agent-handoff/devin-fixture/report.md"
+        result = picker.pick(ROOT, f"handoff report check for {report} only")
+        self.assertIn(f'--report "{report}"', result["primaryCommand"])
+        self.assertEqual(result["fallbacks"], [])
+
+    def test_managed_result_uses_exact_run_id(self):
+        result = picker.pick(ROOT, "handoff report for devin result run-id example-run only")
+        self.assertEqual(result["intent"], "devin-result")
+        self.assertEqual(result["primaryCommand"], "python -B scripts/devin_runner.py result example-run")
+
 # [WHY 2026-11-25] Hermetic speed: every pick() consults
 # uaw_dynamic_skill_bridge.rank_skills, which on a cold cache rescans up to
 # 60 rollout files under ~/.codex/sessions (~5s; FallbackPreflightTest's
@@ -382,6 +395,13 @@ class RecipeTest(unittest.TestCase):
         code, out = run("--recipe", "Restart 18180")
         self.assertEqual(code, 0, out)
         self.assertIn("dot_bat_run.py meta-restart", out)
+
+    def test_brief_recipe_keeps_verification_scoped_to_the_brief(self):
+        code, out = run("--recipe", "brief-check", "--json")
+        self.assertEqual(code, 0, out)
+        recipe = json.loads(out)
+        self.assertIn("devin_brief_lint.py <brief-file>", recipe["command"])
+        self.assertEqual(recipe["fallbacks"], [])
 
     def test_recipe_list_covers_all_ids(self):
         code, out = run("--recipe", "list")
@@ -3608,7 +3628,9 @@ class RouterFallbackReportingTests(unittest.TestCase):
         self.assertEqual(calls[0][0], ROOT)
         self.assertEqual(calls[0][1], ask)
         self.assertEqual(calls[0][2], "codex")
-        self.assertEqual(result["intent"], "fixture-tool")
+        self.assertEqual(result["intent"], "orchestration-router-audit")
+        self.assertEqual(result["triggerId"], "atf-fixture-tool")
+        self.assertEqual(result["skill"]["name"], "session-evidence-analysis")
         self.assertEqual(result["matchStatus"], "static-no-match-atf-hit")
         self.assertEqual(result["routerFallback"]["agentToolFind"]["status"], "hit")
         self.assertIn("orchestration-router-audit", result["routerFallback"].get("intent", ""))
@@ -3654,6 +3676,135 @@ class RouterFallbackReportingTests(unittest.TestCase):
         self.assertEqual(meta["intent"], "beta-tie")
         self.assertEqual(meta["primary"], "beta-skill")
         self.assertEqual(meta["positiveTieBreak"]["weight"], 8.0)
+
+
+class RouterFallbackPropagationTests(unittest.TestCase):
+    def write_skill(self, root, name):
+        skill_dir = root / ".agents" / "skills" / name
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: %s\ndescription: fixture %s\n---\n" % (name, name),
+            encoding="utf-8")
+
+    def write_router_fixture(self, root):
+        for name in ("fixture-primary", "fixture-optional",
+                     "fixture-guard-one", "fixture-guard-two"):
+            self.write_skill(root, name)
+        (root / ".agents" / "skills-intent-index.yaml").write_text(json.dumps({
+            "schemaVersion": 1,
+            "families": {},
+            "default_forbid_families": [],
+            "auto_promote": {
+                "subsystem_names": ["extremez", "overdrive"],
+                "tier2_strategic": {"signals": ["multi_subsystem"]},
+                "invariant_guards": ["fixture-guard-one", "fixture-guard-two"],
+            },
+            "intents": [{
+                "intent": "fixture-router-intent",
+                "match": ["zztie"],
+                "primary_skill": "fixture-primary",
+                "optional_skill": "fixture-optional",
+            }],
+            "fallback": {},
+        }), encoding="utf-8")
+        for rel in FallbackPreflightTest.PATHS:
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# fixture\n", encoding="utf-8")
+
+    def test_no_match_propagates_intent_primary_and_caps_loadout_at_three(self):
+        import agent_tool_find as atf
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_router_fixture(root)
+            with mock.patch.object(picker, "TRIGGERS", []), \
+                    mock.patch.object(atf, "find", return_value=None):
+                result = picker.pick(root, "zztie extremez overdrive")
+        self.assertEqual(result["matchStatus"], "static-and-atf-no-match")
+        self.assertEqual(result["intent"], "fixture-router-intent")
+        self.assertEqual(result["skill"]["name"], "fixture-primary")
+        self.assertTrue(result["skill"]["exists"], result)
+        self.assertTrue(result["skill"]["frontmatterOk"], result)
+        self.assertEqual(result["skillLoadout"],
+                         ["fixture-primary", "fixture-guard-one", "fixture-guard-two"])
+        self.assertLessEqual(len(result["skillLoadout"]), 3)
+        self.assertEqual(result["loadoutDropped"], ["fixture-optional"])
+        self.assertEqual(result["loadoutSummary"]["droppedSkills"], ["fixture-optional"])
+        self.assertTrue(result["verifiedExisting"], result)
+        self.assertEqual(result["missingPaths"], [])
+
+    def test_vibe_router_fallback_retains_guards_for_loadout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_router_fixture(root)
+            meta = picker._vibe_router_fallback(
+                root, "zztie extremez overdrive",
+                "python -B scripts/demo1_vibe_skill_router.py resolve zztie", "test")
+        self.assertEqual(meta["status"], "resolved")
+        self.assertEqual(meta["primary"], "fixture-primary")
+        self.assertEqual(meta["optional"], "fixture-optional")
+        self.assertEqual(meta["guards"], ["fixture-guard-one", "fixture-guard-two"])
+
+    def test_atf_hit_keeps_tool_bridge_but_promotes_specific_router_route(self):
+        import agent_tool_find as atf
+        ask = "zzzq atf router propagation"
+
+        def fake_find(root, query, agent=None):
+            return {"toolId": "generic-tool", "verifiedExisting": True,
+                    "command": "python -B scripts/fixture_tool.py",
+                    "syntaxHint": "fixture syntax"}
+
+        fallback = {"status": "resolved", "intent": "specific-router-intent",
+                    "primary": "session-evidence-analysis", "executionStatus": "NOT_RUN"}
+        with mock.patch.object(atf, "find", side_effect=fake_find), \
+                mock.patch.object(picker, "_vibe_router_fallback", return_value=fallback):
+            result = picker.pick(ROOT, ask, for_agent="codex")
+        self.assertEqual(result["matchStatus"], "static-no-match-atf-hit")
+        self.assertEqual(result["intent"], "specific-router-intent")
+        self.assertEqual(result["triggerId"], "atf-generic-tool")
+        self.assertEqual(result["primaryCommand"], "python -B scripts/fixture_tool.py")
+        self.assertEqual(result["skill"]["name"], "session-evidence-analysis")
+        self.assertEqual(result["skillLoadout"], ["session-evidence-analysis"])
+        self.assertTrue(result["verifiedExisting"], result)
+
+    def test_resolved_primary_without_intent_still_fills_top_level_skill(self):
+        import agent_tool_find as atf
+        fallback = {"status": "resolved", "primary": "session-evidence-analysis",
+                    "executionStatus": "NOT_RUN"}
+        with mock.patch.object(atf, "find", return_value=None), \
+                mock.patch.object(picker, "_vibe_router_fallback", return_value=fallback):
+            result = picker.pick(ROOT, "zzzq no static trigger")
+        self.assertIsNone(result["intent"])
+        self.assertEqual(result["skill"]["name"], "session-evidence-analysis")
+        self.assertEqual(result["skillLoadout"], ["session-evidence-analysis"])
+
+    def test_missing_router_primary_marks_pick_unverified(self):
+        import agent_tool_find as atf
+        fallback = {"status": "resolved", "intent": "missing-skill-intent",
+                    "primary": "definitely-missing-skill", "executionStatus": "NOT_RUN"}
+        with mock.patch.object(atf, "find", return_value=None), \
+                mock.patch.object(picker, "_vibe_router_fallback", return_value=fallback):
+            result = picker.pick(ROOT, "zzzq no static trigger")
+        self.assertEqual(result["intent"], "missing-skill-intent")
+        self.assertEqual(result["skill"]["name"], "definitely-missing-skill")
+        self.assertFalse(result["skill"]["exists"], result)
+        self.assertFalse(result["verifiedExisting"], result)
+        self.assertIn(".agents/skills/definitely-missing-skill/SKILL.md", result["missingPaths"])
+
+    def test_text_mode_uses_propagated_router_skill(self):
+        import agent_tool_find as atf
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_router_fixture(root)
+            buf = io.StringIO()
+            with mock.patch.object(picker, "TRIGGERS", []), \
+                    mock.patch.object(atf, "find", return_value=None), \
+                    redirect_stdout(buf):
+                code = picker.main(["zztie extremez overdrive", "--root", str(root), "--text"])
+        self.assertEqual(code, 0)
+        self.assertIn("intent=fixture-router-intent", buf.getvalue())
+        self.assertIn("skill=fixture-primary", buf.getvalue())
+        self.assertNotIn("skill=none", buf.getvalue())
 
 
 if __name__ == "__main__":

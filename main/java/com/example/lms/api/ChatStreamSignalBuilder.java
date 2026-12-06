@@ -18,7 +18,9 @@ final class ChatStreamSignalBuilder {
     static final String REQUEST_ATTEMPT_SUMMARY_KEY = "llm.requestAttempt.summary.v1";
     private static final int REQUEST_ATTEMPT_SUMMARY_CAPACITY = 8;
     private static final Set<String> PUBLIC_TRANSFORMER_IDS = Set.of(
-            "intake", "route", "rewrite", "retrieve", "compress", "rerank", "compose", "model", "recover");
+            "intake", "route", "rewrite", "retrieve", "compress", "rerank", "compose", "model", "agent-verify", "recover");
+    private static final String AGENT_VERIFY_SUMMARY = "nova-core:defense_verify:(PASS|PARTIAL|FAILED)"
+            + "(?::synergy_(?:on|off))?(?::(?:limited_evidence|verification_failed|http_401|http_403|http_429))?";
     private static final Set<String> PUBLIC_REWRITE_STATUSES = Set.of("done", "warn", "running");
 
     private static final System.Logger LOG = System.getLogger(ChatStreamSignalBuilder.class.getName());
@@ -598,12 +600,14 @@ final class ChatStreamSignalBuilder {
                     modelBlockStatus,
                     modelBlockReason,
                     6, modelTookMs));
+            int agentOffset = appendAgentVerification(blocks, meta, 7) ? 1 : 0;
+            gatewayOffset += agentOffset;
             if (gatewayObserved) {
                 blocks.add(block("gateway", "GPU / API Failover", "llm",
                         truthy(value(meta, "llm.gateway.fallback.succeeded")) || truthy(value(meta, "llm.localEndpoint.gpuRecoveryVerified")) ? "done" : "warn",
                         firstNonBlank(gatewayLabel(value(meta, "llm.localEndpoint.reason")),
                                 gatewayLabel(value(meta, "llm.gateway.fallback.skippedReason")), "health_unverified"),
-                        7, asLong(value(meta, "llm.localEndpoint.latencyMs"))));
+                        7 + agentOffset, asLong(value(meta, "llm.localEndpoint.latencyMs"))));
             }
             if (harmonyObserved) {
                 blocks.add(block("harmony", "Chat Harmony", "postprocess",
@@ -669,6 +673,7 @@ final class ChatStreamSignalBuilder {
                 modelBlockReason,
                 order++, modelTookMs));
 
+        if (appendAgentVerification(blocks, meta, order)) order++;
         blocks.add(block("recover", "Resilience", "recovery", recoveryBlockStatus, recoveryBlockReason, order, null));
         return List.copyOf(blocks);
     }
@@ -697,10 +702,37 @@ final class ChatStreamSignalBuilder {
                     && ("queued".equals(b.status()) || "skipped".equals(b.status()))) {
                 continue;
             }
+            if ("agent-verify".equals(id)) {
+                if (b.reason() != null && b.reason().matches(AGENT_VERIFY_SUMMARY)) {
+                    projected.add(agentVerificationBlock(b.reason(), projected.size()));
+                }
+                continue;
+            }
             projected.add(block(id, label, b.phase(), b.status(),
                     SafeRedactor.traceLabelOrFallback(b.reason(), "ok"), projected.size(), b.tookMs()));
         }
         return List.copyOf(projected);
+    }
+
+    private static boolean appendAgentVerification(List<ChatStreamEvent.TransformerBlockSignal> blocks,
+                                                    Map<String, Object> meta, int order) {
+        if (!countPositive(countValue(value(meta, "rag.dynamic.agentCalls")))
+                || !"nova-core".equals(value(meta, "chat.agentOrch.executedAgents"))
+                || !"defense_verify".equals(value(meta, "chat.agentOrch.stage"))) return false;
+        String reason = "nova-core:defense_verify:" + safeString(value(meta, "chat.agentOrch.verifyVerdict"));
+        if (value(meta, "chat.agentOrch.synergyApplied") instanceof Boolean synergy) {
+            reason += synergy ? ":synergy_on" : ":synergy_off";
+        }
+        String swap = safeString(value(meta, "chat.agentOrch.roleSwapReason"));
+        if (swap != null && (reason + ":" + swap).matches(AGENT_VERIFY_SUMMARY)) reason += ":" + swap;
+        if (!reason.matches(AGENT_VERIFY_SUMMARY)) return false;
+        blocks.add(agentVerificationBlock(reason, order));
+        return true;
+    }
+
+    private static ChatStreamEvent.TransformerBlockSignal agentVerificationBlock(String summary, int order) {
+        return block("agent-verify", "Agent Verification", "orchestration",
+                summary.startsWith("nova-core:defense_verify:PASS") ? "done" : "warn", summary, order, null);
     }
 
     private record RetrievalStage(String status, String reason) {}

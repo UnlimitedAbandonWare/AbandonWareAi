@@ -120,6 +120,10 @@ python -B scripts/codex_session_friction.py --tool-summary --days 3 --max-files 
 - `mcpToolFamilies`는 별도로 기록된 완료 MCP 이벤트를 유형별로 센다. 래퍼
   내부나 훅에서 발생한 호출은 별도 이벤트가 있을 때 집계된다. 모든 결과에서
   로그 원문, 명령 인수, 세션 식별자와 미분류 MCP 이름을 제외한다.
+- `desktopProjection`은 읽은 구간의 Desktop 표시용 레코드를 센다. `files`는
+  해당 형식이 관측된 파일 수다. 명령과 MCP의 `recorded` 중 `completed`와
+  `failed`에 들지 않은 레코드는 상태 미확정이다. 같은 실행의 이벤트 원본과
+  표시용 레코드가 함께 있을 수 있으므로 두 수치를 더하지 않는다.
 
 ## 소스 작업과 도구 선택
 

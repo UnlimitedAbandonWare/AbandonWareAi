@@ -15,12 +15,20 @@ public final class RequestedModelSelection {
     public static void begin(String model, String ownerHash, String preferredMainModel) {
         TraceStore.putInternal(KEY, model == null || model.isBlank() ? null : model.trim());
         TraceStore.putInternal(KEY + ".mainPreference", preferredMainModel);
+        TraceStore.putInternal(KEY + ".explicitRequest", null);
         TraceStore.putInternal(KEY + ".oauthApiOnly", null);
         TraceStore.putInternal(KEY + ".outputLimit", null);
         TraceStore.putInternal(KEY + ".mainDecision", null);
         TraceStore.putInternal(KEY + ".mainRole", null);
         TraceStore.putInternal(KEY + ".mainConstruction", null);
         TraceStore.putInternal(KEY + ".owner", ownerHash);
+    }
+    public static void markExplicitRequest(String model) {
+        TraceStore.putInternal(KEY + ".explicitRequest",
+                model == null || model.isBlank() ? null : model.trim());
+    }
+    public static boolean isExplicitRequest(String model) {
+        return model != null && model.equals(TraceStore.get(KEY + ".explicitRequest"));
     }
     public static boolean prefersMainModel(String model) {
         return model != null && model.equals(TraceStore.get(KEY + ".mainPreference"));

@@ -1,29 +1,46 @@
 package com.example.lms.gptsearch.decision;
 
 import com.example.lms.nlp.QueryIntentSignals.IntentSignalResult;
+import java.util.List;
+import java.util.Set;
 
 /** Chooses the least costly retrieval route that can satisfy the observed intent. */
 public final class DynamicRagRoutePolicy {
     private DynamicRagRoutePolicy() {}
 
     public enum DynamicRagRoute {
-        DIRECT_ANSWER(0, 0),
-        LITE_RAG(4, 1),
-        WEB_SEARCH_RAG(8, 2),
-        GRAPH_RAG(10, 3),
-        HYBRID_AGENTIC_RAG(12, 4);
+        DIRECT_ANSWER(0, 0, List.of(), false, false),
+        LITE_RAG(4, 1, List.of("pre_support", "burst_attack"), false, true),
+        WEB_SEARCH_RAG(8, 2, List.of("pre_support", "burst_attack", "recovery_swap"), false, true),
+        GRAPH_RAG(10, 3, List.of("pre_support", "burst_attack", "parallel_linkage", "recovery_swap"),
+                false, false),
+        HYBRID_AGENTIC_RAG(12, 4, List.of("pre_support", "burst_attack", "parallel_linkage", "defense_verify",
+                "recovery_swap", "recirculate"), true, false);
+
+        private static final Set<Integer> COOLDOWN_NON_RETRYABLE = Set.of(401, 403, 429);
 
         private final int maxTopK;
         private final int maxQueries;
+        private final List<String> agentRoles;
+        private final boolean requiresIndependentVerify;
+        private final boolean earlyStopOnSufficientEvidence;
 
-        DynamicRagRoute(int maxTopK, int maxQueries) {
+        DynamicRagRoute(int maxTopK, int maxQueries, List<String> agentRoles,
+                        boolean requiresIndependentVerify, boolean earlyStopOnSufficientEvidence) {
             this.maxTopK = maxTopK;
             this.maxQueries = maxQueries;
+            this.agentRoles = List.copyOf(agentRoles);
+            this.requiresIndependentVerify = requiresIndependentVerify;
+            this.earlyStopOnSufficientEvidence = earlyStopOnSufficientEvidence;
         }
 
         public int limitTopK(int requested) { return Math.min(maxTopK, Math.max(1, requested)); }
         public int maxQueries() { return maxQueries; }
         public boolean usesGraph() { return this == GRAPH_RAG || this == HYBRID_AGENTIC_RAG; }
+        public List<String> agentRoles() { return agentRoles; }
+        public boolean requiresIndependentVerify() { return requiresIndependentVerify; }
+        public boolean earlyStopOnSufficientEvidence() { return earlyStopOnSufficientEvidence; }
+        public Set<Integer> cooldownNonRetryable() { return COOLDOWN_NON_RETRYABLE; }
     }
 
     enum DefinitionIntent { NONE, GENERAL_CONCEPT, NAMED_SUBJECT }

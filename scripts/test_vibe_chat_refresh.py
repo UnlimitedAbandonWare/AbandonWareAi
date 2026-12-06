@@ -33,6 +33,23 @@ wrapper = load('vibe_refresh_wrapper', 'scripts/vibe_chat_refresh.py')
 
 
 class RuntimeRefreshTest(unittest.TestCase):
+    def test_stop_dev_preserves_selected_release_and_rejects_foreign_sibling(self):
+        recorded = {'role': 'dev', 'port': 18190, 'pid': 321, 'release': 'boot-dev'}
+        with TemporaryDirectory() as tmp, patch.object(manager, 'BASE', Path(tmp)), \
+                patch.object(manager, 'same', return_value=True), \
+                patch.object(manager, 'process'), patch.object(manager, 'stop') as stop, \
+                patch.object(manager, 'dev_port_owners') as ports:
+            state = Path(tmp) / 'dev.json'
+            manager.save(state, recorded)
+            ports.return_value = {18190: [321], 18191: [999], 18192: []}
+            with self.assertRaisesRegex(RuntimeError, 'dev-port-18191-foreign-owned'):
+                manager.stop_dev()
+            stop.assert_not_called()
+            ports.side_effect = [{18190: [321], 18191: [321], 18192: []}, {}]
+            self.assertTrue(manager.stop_dev()['stopped'])
+            stop.assert_called_once_with(recorded)
+            self.assertEqual(manager.read(state), recorded)
+
     def test_state_flush_failure_preserves_previous_checkpoint(self):
         with TemporaryDirectory() as temp:
             state = Path(temp) / 'state.json'
@@ -261,7 +278,7 @@ class RefreshHookTest(unittest.TestCase):
             wrapper.stop(event)
             launch.assert_not_called()
 
-    def test_apply_routes_explicit_main_through_central_cycle(self):
+    def test_apply_prepares_main_without_promoting_through_the_stop_hook(self):
         with TemporaryDirectory() as temp, patch.object(wrapper, 'STATE', Path(temp)), \
                 patch.object(wrapper.subprocess, 'run') as run_mock:
             build_id = 'restart-verify-vibe-chat-000000000001'
@@ -274,11 +291,19 @@ class RefreshHookTest(unittest.TestCase):
             self.assertEqual(wrapper.apply(receipt)['target'], 'dev')
             self.assertIn('refresh-dev', run_mock.call_args.args[0])
             wrapper.save(receipt, {**build, 'target': 'main'})
-            self.assertEqual(wrapper.apply(receipt)['target'], 'main')
+            run_mock.return_value = CompletedProcess([], 0, stdout=json.dumps({
+                'mode': 'prepare-only', 'verdict': 'PASS', 'rollout': None,
+                'preparedCandidate': {'jarSha256': 'b' * 64},
+            }))
+            outcome = wrapper.apply(receipt)
+            self.assertEqual(outcome['target'], 'main')
+            self.assertEqual(outcome['mode'], 'prepare-only')
+            self.assertIsNone(outcome['runtime']['rollout'])
             command = run_mock.call_args.args[0]
             self.assertTrue(command[2].endswith('chat_patch_verify_cycle.py'))
             self.assertIn('--target', command)
             self.assertIn('main', command)
+            self.assertIn('--prepare-only', command)
             self.assertNotIn('promote', command)
             wrapper.save(receipt, {**build, 'target': 'main', 'tests': 0})
             run_mock.reset_mock()
@@ -324,6 +349,12 @@ class RefreshHookTest(unittest.TestCase):
             run_mock.assert_not_called()
             wrapper.save(claim, build)
             run_mock.return_value = CompletedProcess([], 0, stdout='{"pid":12}')
+            with self.assertRaisesRegex(RuntimeError, 'prepared-candidate-proof-missing'):
+                wrapper.apply(claim)
+            run_mock.return_value = CompletedProcess([], 0, stdout=json.dumps({
+                'mode': 'prepare-only', 'verdict': 'PASS', 'rollout': None,
+                'preparedCandidate': {'jarSha256': 'b' * 64},
+            }))
             report = wrapper.apply(claim)
             self.assertEqual(report['target'], 'main')
             self.assertEqual(report['requestedBuildSha256'], build['sha256'])

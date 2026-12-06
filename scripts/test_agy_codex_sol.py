@@ -189,6 +189,69 @@ class TestAgyCodexSol(unittest.TestCase):
     @patch("subprocess.Popen")
     @patch("scripts.agy_codex_sol.get_active_codex_count")
     @patch("scripts.agy_codex_sol.resolve_codex_exe")
+    def test_execute_codex_sol_exit_zero_turn_failed_is_failure(self, mock_resolve, mock_count, mock_popen):
+        mock_resolve.return_value = Path(r"C:\bin\codex.exe")
+        mock_count.return_value = 0
+        mock_popen.return_value = _fake_proc(
+            stdout_bytes=b'{"type":"turn.failed","error":{"message":"provider  interrupted   stream"}}\n',
+            returncode=0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with patch("scripts.agy_codex_sol.HANDOFF_ROOT", Path(tmp_dir)):
+                res = execute_codex_sol("failing turn", action="test")
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["exitCode"], 0)
+                self.assertEqual(res["reason"], "turn_failed: provider interrupted stream")
+                meta = json.loads((Path(res["sessionDir"]) / "meta.json").read_text(encoding="utf-8"))
+                self.assertFalse(meta["ok"])
+                self.assertEqual(meta["reason"], res["reason"])
+
+    @patch("subprocess.Popen")
+    @patch("scripts.agy_codex_sol.get_active_codex_count")
+    @patch("scripts.agy_codex_sol.resolve_codex_exe")
+    def test_execute_codex_sol_rollout_turn_context_model_fallback(self, mock_resolve, mock_count, mock_popen):
+        mock_resolve.return_value = Path(r"C:\bin\codex.exe")
+        mock_count.return_value = 0
+        thread_id = "01a24006-a3b0-7700-8aa8-98c37f90fe8f"
+        mock_popen.return_value = _fake_proc(
+            stdout_bytes=(
+                json.dumps({"type": "thread.started", "thread_id": thread_id})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n"
+            ).encode("utf-8"),
+            returncode=0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            sessions = tmp / "sessions"
+            rollout_dir = sessions / "2026" / "12" / "04"
+            rollout_dir.mkdir(parents=True)
+            rollout = rollout_dir / f"rollout-2026-12-04T16-48-26-{thread_id}.jsonl"
+            rollout.write_text("\n".join([
+                json.dumps({"type": "session_meta", "payload": {"id": thread_id}}),
+                json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}),
+            ]) + "\n", encoding="utf-8")
+
+            with patch("scripts.agy_codex_sol.HANDOFF_ROOT", tmp / "handoff"), patch.dict(
+                os.environ, {"AGY_CODEX_SESSIONS_DIR": str(sessions)}
+            ):
+                res = execute_codex_sol("fallback model observation", action="test")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["turnContextModel"], "gpt-6.2-sol")
+                self.assertEqual(res["observedModel"], "gpt-6.2-sol")
+                self.assertEqual(res["observedModelSource"], "rollout_turn_context")
+                self.assertIn("rollout-2026-12-04T16-48-26-", res["turnContextModelSource"])
+                meta = json.loads((Path(res["sessionDir"]) / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["turnContextModel"], "gpt-6.2-sol")
+                self.assertEqual(meta["observedModel"], "gpt-6.2-sol")
+                self.assertEqual(meta["observedModelSource"], "rollout_turn_context")
+
+    @patch("subprocess.Popen")
+    @patch("scripts.agy_codex_sol.get_active_codex_count")
+    @patch("scripts.agy_codex_sol.resolve_codex_exe")
     def test_execute_codex_sol_same_second_keeps_receipts_isolated(self, mock_resolve, mock_count, mock_popen):
         mock_resolve.return_value = Path(r"C:\bin\codex.exe")
         mock_count.return_value = 0

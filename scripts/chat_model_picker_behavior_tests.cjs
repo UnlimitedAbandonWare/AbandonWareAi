@@ -211,9 +211,11 @@ function firstSessionHarness(settings = { source: "factory" }) {
   const session = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
   const context = vm.createContext({
     dom: { modelSelect: ui.select, modelSelectionMode: mode }, window: { sessionStorage: session },
-    CONTROL_SETTINGS_STORAGE_KEY: "chat.controlSettings", controlHydrationPhase: "READY",
+    CONTROL_SETTINGS_STORAGE_KEY: "chat.controlSettings", CURRENT_SESSION_STORAGE_KEY: "chat.currentSessionId",
+    controlHydrationPhase: "READY",
     ControlHydrationPhase: { READY: "READY" }, localControlOverrideActive: false,
-    setStatusRailValue() {}, setCurrentModelBadge() {}, searchModeRailValue: value => value
+    setStatusRailValue() {}, setCurrentModelBadge() {}, clearPendingRestoredModelRoute() {},
+    searchModeRailValue: value => value
   });
   vm.runInContext(chatSource.slice(chatSource.indexOf("function currentControlSettings("), chatSource.indexOf("function storedControlSettings("))
     + chatSource.slice(chatSource.indexOf("function requestedModelLabel("), chatSource.indexOf("function syncSendButtonState(")), context);
@@ -376,15 +378,19 @@ test("first-session list survives factory preferences arriving before catalog", 
   assert.equal(ui.select.dataset.awxSettingsReady, "ready");
 });
 
-test("chat factory initialization marks only newly created settings", () => {
-  const init = chatSource.slice(chatSource.indexOf("if (!restoreStoredControlSettings()) {"), chatSource.indexOf("setComposerBusy(false);", chatSource.indexOf("if (!restoreStoredControlSettings()) {")));
-  for (const restored of [false, true]) {
+test("chat initializes factory controls without stamping or restoring an unverified draft", () => {
+  const start = chatSource.search(/initializeContextSummary\(\);\r?\nresetControlSettingsToDefaults\(\);/);
+  assert.ok(start >= 0);
+  const init = chatSource.slice(start, chatSource.indexOf("setComposerBusy(false);", start));
+  for (const hasDraft of [false, true]) {
     const calls = [];
-    vm.runInNewContext(init, { restoreStoredControlSettings: () => restored,
-      resetControlSettingsToDefaults() {}, applySmokeProofControlDefaults: () => false,
+    vm.runInNewContext(init, { initializeContextSummary() {}, resetControlSettingsToDefaults() {},
+      storedControlSettings: () => hasDraft ? { source: "user" } : null,
+      restoreStoredControlSettings() { assert.fail("startup restored a draft before owner verification"); },
       syncControlStatus: options => calls.push(options) });
-    assert.equal(calls.length, restored ? 0 : 1);
-    if (!restored) assert.equal(calls[0].source, "factory");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].source, "factory");
+    assert.equal(calls[0].persist, !hasDraft);
   }
 });
 
@@ -499,6 +505,7 @@ test("new chat keeps explicit selection through server preference reapplication"
   installBridge({ document: ui.doc, sessionStorage: ui.session, localStorage: ui.storage,
     Event, CustomEvent, addEventListener() {}, fetch: async () => ({ ok: true, redirected: false,
       json: async () => ({ revision: 0, hash: null, defaultsVersion: "test", overrides: {},
+        ownerScopeId: verifiedPreferenceOwner,
         effective: { model: "id-1", modelSelectionMode: "auto" }, factoryDefaults: {}, sources: {} }) }) });
   ui.doc.dispatchEvent({ type: "chat:model-catalog", detail: { ready: true } });
   await new Promise(resolve => setImmediate(resolve));
@@ -512,7 +519,7 @@ test("new chat keeps explicit selection through server preference reapplication"
 
 test("stored user search OFF and RAG false survive late server defaults", async (t) => {
   const stored = { model: "id-2", modelSelectionMode: "strict", executionMode: "AUTO",
-    searchMode: "OFF", useRag: false, source: "user" };
+    searchMode: "OFF", useRag: false, source: "user", ownerScopeId: verifiedPreferenceOwner, sessionId: null };
   const ui = firstSessionHarness(stored);
   Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
   ui.mode.options = ["auto", "strict", "preferred"].map(value => ({ value }));
@@ -533,6 +540,7 @@ test("stored user search OFF and RAG false survive late server defaults", async 
   installBridge({ document: ui.doc, sessionStorage: ui.session, localStorage: ui.storage,
     Event, CustomEvent, addEventListener() {}, fetch: async () => (preferenceReads++, { ok: true, redirected: false,
       json: async () => ({ revision: 0, hash: null, defaultsVersion: "test", overrides: {},
+        ownerScopeId: verifiedPreferenceOwner,
         effective: { model: "id-1", modelSelectionMode: "preferred", executionMode: "AUTO", searchMode: "AUTO", useRag: true },
         factoryDefaults: {}, sources: {} }) }) });
   ui.doc.dispatchEvent({ type: "chat:model-catalog", detail: { ready: true } });
@@ -695,7 +703,7 @@ function bindCurrentRescueOwnerPersistence(ui) {
   ui.context.document = ui.doc;
   vm.runInContext(chatSource.slice(chatSource.indexOf("function storedControlSettings("),
     chatSource.indexOf("function restoreStoredControlSettings(")), ui.context);
-  const handler = chatSource.match(/^document\.addEventListener\("awx:rescue-owner-verified".+$/m)?.[0];
+  const handler = chatSource.match(/^document\.addEventListener\("awx:rescue-owner-verified"[\s\S]+?^\}\);$/m)?.[0];
   assert.ok(handler, "the current rescue owner persistence handler must be bound");
   vm.runInContext(handler, ui.context);
 }
@@ -726,6 +734,8 @@ test("rescue owner verification preserves explicit and unknown control provenanc
   ui.doc.dispatchEvent({ type: "awx:rescue-owner-verified" });
   assert.equal(JSON.parse(ui.session.getItem("chat.controlSettings")).source, undefined);
 });
+
+const verifiedPreferenceOwner = "b".repeat(64);
 
 function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPreferences) {
   const ui = firstSessionHarness(stored);
@@ -762,10 +772,23 @@ function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPref
   installBridge({ document: ui.doc, sessionStorage: ui.session, localStorage: ui.storage,
     Event, CustomEvent, addEventListener() {}, fetch: fetchPreferences || (async () => ({ ok: true, redirected: false,
       json: async () => ({ revision: 0, hash: null, defaultsVersion: "test", overrides, factoryDefaults: {},
+        ownerScopeId: verifiedPreferenceOwner,
         sources: Object.fromEntries(Object.keys(effective).map(key => [key, key in overrides ? "USER" : "FACTORY"])),
         effective }) })) });
   return ui;
 }
+
+test("an unscoped, foreign or other-conversation draft cannot override verified defaults", async () => {
+  for (const [ownerScopeId, sessionId] of [[undefined, null], ["a".repeat(64), null], [verifiedPreferenceOwner, "7"]]) {
+    const ui = inheritedPreferenceFixture({ source: "user", model: "id-2", modelSelectionMode: "strict",
+      useRag: false, ownerScopeId, sessionId },
+    { model: "id-fresh", modelSelectionMode: "preferred", useRag: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ui.select.value, "id-fresh");
+    assert.equal(ui.mode.value, "preferred");
+    assert.equal(ui.context.dom.useRag.checked, true);
+  }
+});
 
 test("refreshes inherited controls on reload before the first send", async () => {
   const first = inheritedPreferenceFixture({ source: "factory" },

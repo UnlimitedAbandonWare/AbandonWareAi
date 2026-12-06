@@ -4,6 +4,7 @@ import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.rag.extract.RequestedSourceUrl;
 import com.example.lms.service.rag.detector.QueryRiskClassifier;
 import com.example.lms.service.rag.detector.RiskBand;
 import com.example.lms.search.SearchQueryConstraints;
@@ -53,36 +54,50 @@ final class ChatWebRetrievalStep {
                              ContentRetriever webSearchRetriever, BooleanSupplier optionalFallback) {
         long webStartedNs = System.nanoTime();
         try {
+            var guard = GuardContextHolder.get();
+            String original = guard == null || guard.getUserQuery() == null || guard.getUserQuery().isBlank()
+                    ? request.query() : guard.getUserQuery();
+            var source = RequestedSourceUrl.fromQuery(original);
             if (request.approvedEvidence() == null && request.hints() != null && request.hints().isAllowWeb()
                     && !request.lowBudget() && !request.hints().isStrikeMode() && !request.hints().isBypassMode()
-                    && !request.hints().isWebRateLimited() && webSearchRetriever instanceof WebSearchRetriever standard) {
-                var guard = GuardContextHolder.get();
-                String original = guard == null || guard.getUserQuery() == null || guard.getUserQuery().isBlank()
-                        ? request.query() : guard.getUserQuery();
-                if (WebSearchRetriever.requestsOfficialDocument(original)) {
-                    Object budget = request.metadata() == null ? null : request.metadata().get("webBudgetMs");
-                    long remaining = budget instanceof Number value && value.longValue() > 0L
-                            ? value.longValue() : Long.MAX_VALUE;
-                    Object mode = request.metadata() == null ? null : request.metadata().get("searchMode");
-                    if ((ChatRunExecutionContext.current() != null || TimeBudgetContext.get() != null)
-                            && (mode == null || "AUTO".equalsIgnoreCase(mode.toString()))) {
-                        // This single requested origin is not an index fan-out. Apply the existing
-                        // exact-document limit and answer reserve against the active request and stage deadlines.
-                        Object planBudget = request.metadata() == null ? null : request.metadata().get("plan.webBudgetMs");
-                        long limit = planBudget instanceof Number value ? value.longValue() : Long.MAX_VALUE;
-                        remaining = Math.min(limit, TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
-                    }
-                    var document = standard.fetchRequestedOfficialDocument(original, remaining, request.metadata());
+                    && webSearchRetriever instanceof WebSearchRetriever standard) {
+                if (source != null) {
+                    var document = standard.fetchUserSelectedDocument(source, documentBudget(request), request.metadata());
+                    if (document != null) return List.of(document);
+                    Object outcome = TraceStore.get("web.origin.fetchOutcome");
+                    if (List.of("NOT_FOUND", "AUTH_OR_ACCESS", "RATE_LIMIT", "POLICY_BLOCKED").contains(
+                            Objects.toString(outcome, ""))) return List.of();
+                } else if (!request.hints().isWebRateLimited() && WebSearchRetriever.requestsOfficialDocument(original)) {
+                    var document = standard.fetchRequestedOfficialDocument(original, documentBudget(request), request.metadata());
                     if (document != null) return List.of(document);
                 }
             }
             List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
                     webSearchRetriever, optionalFallback);
-            return applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
+            var results = applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
+            if (source == null) return results;
+            // Index snippets can diagnose availability, but cannot establish what the requested page contains.
+            return results.stream().filter(result -> "official_document".equals(
+                    result.textSegment().metadata().getString("provider"))
+                    && source.toString().equals(RagEvidenceAttributionService.publicContentSourceUrl(result))).toList();
         } finally {
             long elapsedMs = Math.max(0L, (System.nanoTime() - webStartedNs) / 1_000_000L);
             TraceStore.put("rag.pipeline.preparation.web_search.latencyMs", elapsedMs);
         }
+    }
+
+    private static long documentBudget(Request request) {
+        var metadata = request.metadata() == null ? Map.<String, Object>of() : request.metadata();
+        Object mode = metadata.get("searchMode");
+        if ((ChatRunExecutionContext.current() != null || TimeBudgetContext.get() != null)
+                && (mode == null || "AUTO".equalsIgnoreCase(mode.toString()))) {
+            // Apply the exact-document limit and answer reserve against the active request and stage deadlines.
+            Object planBudget = metadata.get("plan.webBudgetMs");
+            long limit = planBudget instanceof Number value ? value.longValue() : Long.MAX_VALUE;
+            return Math.min(limit, TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
+        }
+        Object budget = metadata.get("webBudgetMs");
+        return budget instanceof Number value && value.longValue() > 0L ? value.longValue() : Long.MAX_VALUE;
     }
 
     private static List<Content> retrievePrimary(Request request, HybridLookup hybrid,

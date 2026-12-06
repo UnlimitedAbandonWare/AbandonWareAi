@@ -48,6 +48,7 @@ public class AttachmentService {
     @Autowired
     private AttachmentSourceStore durableStore;
     private final Map<String, AttachmentSourceStore.Snapshot> durableSnapshots = new ConcurrentHashMap<>();
+    private String pendingLocalDeleteCursor = "";
 
 
     /** Revalidate the exact server snapshot without reparsing, changing selection or granting collection. */
@@ -372,8 +373,11 @@ public class AttachmentService {
                 com.example.lms.search.TraceStore.put("attachment.delete.deniedReason", "missing_attachment");
                 return false;
             }
-            java.util.List<String> owned = sessionIndex.getOrDefault(sessionId, java.util.List.of());
-            if (!owned.contains(id)) {
+            var persisted = durableSnapshots.get(id);
+            boolean sessionMatches = persisted == null
+                    ? sessionIndex.getOrDefault(sessionId, List.of()).contains(id)
+                    : AttachmentSourceStore.sameSessionId(persisted.sessionId(), sessionId);
+            if (!sessionMatches) {
                 com.example.lms.search.TraceStore.put("attachment.delete.denied", true);
                 com.example.lms.search.TraceStore.put("attachment.delete.deniedReason", "session_mismatch");
                 return false;
@@ -1122,6 +1126,7 @@ public class AttachmentService {
 
     @Scheduled(fixedDelayString = "${attachments.retention.cleanup-interval-ms:300000}")
     public void evictExpiredAttachments() {
+        removeSessionDeletedFiles();
         EvictionOutcome outcome = evictExpiredWithOutcome(System.currentTimeMillis());
         if (outcome.metadataEvictedCount() > 0) {
             log.debug(
@@ -1130,6 +1135,22 @@ public class AttachmentService {
                     outcome.physicalDeletedCount(),
                     outcome.physicalDeleteFailedCount());
         }
+    }
+
+    private void removeSessionDeletedFiles() {
+        if (durableStore == null || storage == null) return;
+        var pending = durableStore.pendingLocalDeletes(pendingLocalDeleteCursor);
+        for (var snapshot : pending) {
+            var dto = snapshot.dto();
+            synchronized (metadataMutationLock) {
+                deleteMetadataLocked(dto.id(), false);
+            }
+            if (storage.deletePersisted(dto.url(), dto.size(), snapshot.contentSha256())) {
+                durableStore.completeLocalDelete(dto.id(), snapshot.sourceRevision());
+            }
+        }
+        // The next pass starts from the beginning after the final page, including any failed deletes.
+        pendingLocalDeleteCursor = pending.isEmpty() ? "" : pending.get(pending.size() - 1).dto().id();
     }
 
     private long retentionTtlMs() {

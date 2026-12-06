@@ -29,6 +29,27 @@ const metrics = () => { const events = []; return { events, emit(e) { events.pus
 const gpu = { track: () => ({ stop: async () => ({}) }) };
 const mkRun = () => ({ runId: 'r1', task: { id: 't1', goal: 'g', workdir: '/w', testCommand: 'npm test', mode: 'live', source: 'cli', createdAt: '' }, status: 'queued', iterations: [], startedAt: new Date().toISOString() });
 
+test('sandbox timeout stops orchestration before critique or another verification attempt', async () => {
+  let critiques = 0;
+  const branches = {
+    positive: async () => ({ out: brOut('positive', { candidates: [{ id: 'P1', idea: 'fix A' }] }), hits: [] }),
+    neutral: async () => brOut('neutral', { chosen: ['P1'], plan: 'fix A', files: [{ path: 'A.ts', content: 'A1' }] }),
+    negative: async () => { critiques++; return brOut('negative', { risks: [] }); },
+  };
+  const sandbox = {
+    prepare: () => 'iter-1',
+    apply: () => ['A.ts'],
+    run: async () => ({ kind: 'test', ok: false, exitCode: null, timedOut: true, summary: 'test_timeout' }),
+  };
+  const loop = new SelfFixLoopService(mkCfg({ finalVerifyWithSol: true }), branches,
+    { judge: () => verdict('accept') }, gate, sandbox, metrics(), gpu);
+  const result = await loop.execute(mkRun());
+  assert.equal(critiques, 0);
+  assert.equal(result.status, 'escalated');
+  assert.equal(result.error, 'test_timeout');
+  assert.equal(result.solVerified, 'not_run');
+});
+
 test('ARCH-04: iteration N continues on cumulative fixes, not the original workdir', async () => {
   const appliedCalls = []; const neutralFiles = [];
   const sandbox = {
@@ -243,6 +264,45 @@ test('one malformed review retries on the same provider and a second malformed r
   calls.length = 0;
   assert.strictEqual((await review(-10)).parsed, null);
   assert.strictEqual(calls.length, 1, 'a correction that cannot fit the remaining window is skipped');
+});
+
+test('a timed-out run cannot start its positive generation after the listener becomes free', async () => {
+  const { OllamaProvider } = require('../dist/llm/ollama.provider');
+  const { BranchesService } = require('../dist/branches/branches.service');
+  const model = { baseUrl: 'http://127.0.0.1:58137', model: 'fixture', temperature: 0.6 };
+  const cfg = mkCfg({ runBudgetMs: 50 });
+  cfg.cfg.agents.positive = model;
+  const provider = new OllamaProvider();
+  const service = new SelfFixLoopService(cfg, new BranchesService(cfg, provider, {}, {}, {}), {}, gate, {}, metrics(), gpu);
+  const fetch = global.fetch;
+  let generations = 0;
+  let release;
+  let started;
+  const held = new Promise(resolve => { release = resolve; });
+  const generationStarted = new Promise(resolve => { started = resolve; });
+  global.fetch = async url => {
+    if (url.endsWith('/api/ps')) return Response.json({ models: [] });
+    generations++;
+    if (generations === 1) {
+      started();
+      await held;
+    }
+    return Response.json({ message: { content: '{"candidates":[]}' } });
+  };
+  try {
+    const occupying = provider.chat([], model);
+    await generationStarted;
+    const run = await service.execute(mkRun());
+    assert.strictEqual(run.status, 'escalated');
+    assert.match(run.error, /run_budget_exceeded/);
+    release();
+    await occupying;
+    await provider.chat([], model);
+    assert.strictEqual(generations, 2, 'only the occupying and sentinel requests reach the listener');
+  } finally {
+    release();
+    global.fetch = fetch;
+  }
 });
 
 test('an Ollama format correction expires while waiting for its listener and sends no HTTP request', async () => {

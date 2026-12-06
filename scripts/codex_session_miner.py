@@ -15,6 +15,8 @@ Usage:
         [--max-files N]         (default: 5)
         [--out PATH]            (default: data/agent-handoff/codex-session-summary.json)
         [--repo-root PATH]      (default: parent of scripts/)
+        [--filter-repo-root]    (only sessions whose cwd is inside repo-root;
+                                 cwd-missing legacy fixtures stay eligible)
         [--pretty]
         [--exec-patterns]       Codex Desktop exec/js 패턴 집계 모드
         [--json]                exec-patterns 모드에서 Markdown 대신 JSON 출력
@@ -26,6 +28,7 @@ import argparse
 import hashlib
 import heapq
 import json
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -74,17 +77,36 @@ ERROR_SIGNATURES = {
         rb"lease-conflict|source-lease-drift|LeaseConflict|targetConflict", re.I),
     "index_lock": re.compile(rb"index\.lock|index-lock", re.I),
     "rate_limit": re.compile(
-        rb"\b429\b|rate[-_ ]?limit|Too Many Requests", re.I),
+        rb"\b429\s*[:=]?\s+Too Many Requests\b"
+        rb"|\b(?:status|error)(?:\s+code)?\s*[:=]?\s*429\b"
+        rb"|\brate[-_ ]?limited\b"
+        rb"|\brate[-_ ]?limit[^\n]{0,60}(?:exceeded|reached|error)"
+        rb"|\b(?:exceeded|reached|hit)[^\n]{0,40}rate[-_ ]?limit"
+        rb"|\bToo Many Requests\b", re.I),
     "auth_error": re.compile(
-        rb"\b40[13]\b|Unauthorized|\b403\b.*Forbidden|authentication failed", re.I),
+        rb"\b40[13]\s*[:=]?\s+(?:Unauthorized|Forbidden)\b"
+        rb"|\b(?:status|error)(?:\s+code)?\s*[:=]?\s*40[13]\b"
+        rb"|\bauthentication failed\b", re.I),
     "timeout": re.compile(
-        rb"timed? ?out|timeout exceeded|deadline exceeded", re.I),
+        rb"\btimed\s+out\b"
+        rb"|\btimeout\s+(?:exceeded|expired|error|after|waiting)\b"
+        rb"|\b(?:exceeded|hit|reached)\s+(?:the\s+)?timeout\b"
+        rb"|\bdeadline exceeded\b|\bTimeoutError\b|\btimeout exception\b", re.I),
     "permission_denied": re.compile(
-        rb"Access is denied|permission denied|os error 5|" + _DENY_WORD, re.I),
+        rb"Access is denied|permission denied|PermissionDenied|" + _DENY_WORD
+        + rb"|os error 5[^\n]{0,100}(?:access is denied|permission denied)"
+        + rb"|(?:access is denied|permission denied)[^\n]{0,100}os error 5", re.I),
     "stream_error": re.compile(
         rb"stream error|stream disconnected|error while streaming|econnreset", re.I),
 }
 TRUNC_TOKEN_RE = re.compile(rb"Warning: truncated output \(original token count: (\d+)\)")
+RULE_DOC_LINE_RE = re.compile(
+    rb"^\s*(?:\d+[.)]|[-*+]\s).*(?:`|(?:\b(?:add|use|treat)\b)"
+    rb"|(?:\brules?\b)|(?:\bnoise\b)|(?:\bnot failure\b)"
+    rb"|(?:\bnever retry\b)|(?:\bno\s+[^\n]{0,30}\bretry\b))"
+    rb"|\b(?:treat|consider)\b[^\n]{0,100}\b(?:noise|false positive|not failure)\b"
+    rb"|^\s*(?:rules?|docs?|instructions?)\s+(?:say|state|note)\b", re.I)
+EXIT_CODE_TEXT_RE = re.compile(r"\bexit[_ ]code\s*[:=]\s*(-?\d+)\b", re.I)
 
 SECRET_TEXT_RE = re.compile(
     r"(sk-[A-Za-z0-9_\-]{8,}|rt_[A-Za-z0-9_\-]{8,}|(api[_-]?key|token|secret|password)"
@@ -126,6 +148,15 @@ def parse_iso(s):
     try:
         return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
     except ValueError:
+        return None
+
+
+def _try_json(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
         return None
 
 
@@ -172,13 +203,16 @@ def msg_text(content):
 def new_session(path):
     return {"file": path.name, "size_bytes": 0, "session_id": None,
             "model_provider": None, "originator": None, "cli_version": None,
+            "cwd": None, "cohort": None, "exec_wrapper_calls": 0,
             "first_ts": None, "last_ts": None, "user_turns": 0,
             "latest_user_request": None, "_req_ts": None,
             "tool_calls": Counter(), "commands_run": 0, "command_failures": 0,
             "mcp_calls": 0, "mcp_failures": 0,
             "error_counts": Counter(), "compactions": 0,
             "wait_calls": 0, "trunc_warnings": 0, "long_runs": [],
-            "tokens": None, "parse_errors": 0}
+            "tokens": None, "parse_errors": 0,
+            "_call_ids": set(), "_failed_call_ids": set(),
+            "_failure_blob_hashes": set()}
 
 
 def note_ts(s, rec):
@@ -206,16 +240,31 @@ def note_user(s, content, ts):
             return
 
 
-def scan_error_text(s, out, blob):
-    """blob: bytes of one tool-output text. Update error counters."""
+def _without_rule_doc_lines(blob):
+    lines = (blob or b"").splitlines()
+    if not lines:
+        return blob or b""
+    kept = [line for line in lines if not RULE_DOC_LINE_RE.search(line)]
+    return b"\n".join(kept)
+
+
+def scan_error_text(s, out, blob, cap_classes=None):
+    """blob: bytes of one failed terminal event/output. Update error counters."""
+    blob = _without_rule_doc_lines(blob)
+    hits = []
     for klass, pat in ERROR_SIGNATURES.items():
-        hits = len(pat.findall(blob))
-        if hits:
-            s["error_counts"][klass] += hits
-            out["errors_by_class"][klass] += hits
+        if cap_classes is not None and klass in cap_classes:
+            continue
+        if pat.search(blob):
+            s["error_counts"][klass] += 1
+            out["errors_by_class"][klass] += 1
+            hits.append(klass)
+            if cap_classes is not None:
+                cap_classes.add(klass)
     for _ in TRUNC_TOKEN_RE.finditer(blob):
         s["trunc_warnings"] += 1
         out["errors_by_class"]["truncated_output"] += 1
+    return hits
 
 
 def add_sample(s, out, klass, text):
@@ -225,18 +274,205 @@ def add_sample(s, out, klass, text):
              "text": clip(_redact(text), MAX_SAMPLE)})
 
 
+def _call_identifier(obj):
+    if not isinstance(obj, dict):
+        return None
+    for key in ("call_id", "callId", "callID", "id"):
+        val = obj.get(key)
+        if val is not None and str(val):
+            return str(val)
+    return None
+
+
+def _remember_call(s, p):
+    cid = _call_identifier(p)
+    if not cid:
+        return
+    s["_call_ids"].add(cid)
+    if p.get("status") == "failed":
+        s["_failed_call_ids"].add(cid)
+
+
+def _mark_terminal_failure(s, item):
+    if not isinstance(item, dict):
+        return
+    for key in ("call_id", "callId", "callID"):
+        val = item.get(key)
+        if val is not None and str(val):
+            s["_failed_call_ids"].add(str(val))
+
+
+def _failure_hash(text):
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _remember_failure_texts(s, *texts):
+    for text in texts:
+        digest = _failure_hash(text)
+        if digest:
+            s["_failure_blob_hashes"].add(digest)
+
+
+def scan_failure_text(s, out, text, with_samples=False, cap_classes=None):
+    blob = _without_rule_doc_lines((text or "").encode("utf-8", "replace"))
+    hits = scan_error_text(s, out, blob, cap_classes=cap_classes)
+    if with_samples:
+        for klass in hits:
+            pat = ERROR_SIGNATURES[klass]
+            m = pat.search(blob)
+            frag = blob[max(0, m.start() - 60):m.end() + 60].decode(
+                "utf-8", "replace") if m else ""
+            add_sample(s, out, klass, frag)
+    return hits
+
+
+def _text_content(value, depth=0):
+    if depth > 4 or value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(part for part in
+                         (_text_content(v, depth + 1) for v in value) if part)
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        parts = []
+        for key in ("output", "error", "message", "stderr", "stdout",
+                    "aggregated_output", "content", "data"):
+            if key in value:
+                part = _text_content(value.get(key), depth + 1)
+                if part:
+                    parts.append(part)
+        return "\n".join(parts)
+    return ""
+
+
+def _int_or_none(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _failed_status(value):
+    return str(value or "").strip().lower() in (
+        "failed", "error", "errored", "rejected")
+
+
+def _segment_from_obj(obj):
+    if not isinstance(obj, dict):
+        return None
+    candidates = []
+    value = obj.get("value")
+    if isinstance(value, dict):
+        candidates.append((value, obj.get("status") or value.get("status")))
+    candidates.append((obj, obj.get("status")))
+    output_keys = ("output", "error", "stderr", "stdout", "aggregated_output",
+                   "content")
+    for data, status in candidates:
+        if ("exit_code" not in data and "exitCode" not in data
+                and not any(k in data for k in output_keys)):
+            continue
+        return {"text": _text_content(data),
+                "exit_code": _int_or_none(
+                    data.get("exit_code", data.get("exitCode"))),
+                "status_failed": _failed_status(status)}
+    return None
+
+
+def _raw_output_texts(output):
+    if isinstance(output, str):
+        return [output]
+    if isinstance(output, list):
+        texts = []
+        for part in output:
+            if isinstance(part, str):
+                texts.append(part)
+            elif isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                else:
+                    text = _text_content(part)
+                    if text:
+                        texts.append(text)
+        return texts
+    if isinstance(output, dict):
+        text = _text_content(output)
+        if text:
+            return [text]
+        return [json.dumps(output, ensure_ascii=False)]
+    return []
+
+
+def _output_segments(output, include_raw=False):
+    if isinstance(output, dict):
+        segment = _segment_from_obj(output)
+        if segment is not None:
+            return [segment]
+    structured = []
+    raw = []
+    for text in _raw_output_texts(output):
+        parsed = _try_json(text)
+        segment = _segment_from_obj(parsed) if parsed is not None else None
+        if segment is not None:
+            structured.append(segment)
+            continue
+        if not text:
+            continue
+        m = EXIT_CODE_TEXT_RE.search(text)
+        raw.append({"text": text,
+                    "exit_code": int(m.group(1)) if m else None,
+                    "status_failed": False})
+    if structured and include_raw:
+        return structured + raw
+    return structured or raw
+
+
+def handle_call_output(s, out, p):
+    cid = _call_identifier(p)
+    if not cid or cid not in s["_call_ids"]:
+        return
+    call_failed = cid in s["_failed_call_ids"]
+    output_cap_classes = set()
+    for segment in _output_segments(p.get("output"), include_raw=call_failed):
+        exit_code = segment.get("exit_code")
+        nonzero_exit = exit_code is not None and exit_code != 0
+        if not (call_failed or nonzero_exit or segment.get("status_failed")):
+            continue
+        digest = _failure_hash(segment.get("text"))
+        if digest and digest in s["_failure_blob_hashes"]:
+            continue
+        scan_failure_text(s, out, segment.get("text"), with_samples=True,
+                          cap_classes=output_cap_classes)
+
+
 def handle_command_item(s, out, item):
     s["commands_run"] += 1
     out["totals"]["commands"] += 1
+    exit_code = _int_or_none(item.get("exit_code", item.get("exitCode")))
+    if exit_code is not None and exit_code != 0:
+        _mark_terminal_failure(s, item)
     failed = item.get("status") == "failed"
     if failed:
         s["command_failures"] += 1
         out["totals"]["command_failed"] += 1
-        blob = (str(item.get("stderr") or "") + "\n"
-                + str(item.get("stdout") or item.get("aggregated_output") or ""))
-        scan_error_text(s, out, blob.encode("utf-8", "replace"))
+        _mark_terminal_failure(s, item)
+        stderr = str(item.get("stderr") or "")
+        stdout = str(item.get("stdout") or item.get("aggregated_output") or "")
+        blob = stderr + "\n" + stdout
+        _remember_failure_texts(s, stderr, stdout,
+                                str(item.get("aggregated_output") or ""), blob)
         first = next((ln.strip() for ln in blob.splitlines() if ln.strip()), "")
         add_sample(s, out, "command_failed", first)
+        scan_failure_text(s, out, blob, with_samples=True)
     dur = item.get("duration") or {}
     try:
         secs = float(dur.get("secs") or 0) + float(dur.get("nanos") or 0) / 1e9
@@ -251,15 +487,26 @@ def handle_mcp_item(s, out, item):
     s["mcp_calls"] += 1
     out["totals"]["mcp_calls"] += 1
     failed = (item.get("status") == "failed"
+              or item.get("isError") is True
               or (isinstance(item.get("result"), dict)
                   and item["result"].get("isError")))
     if failed:
         s["mcp_failures"] += 1
         out["totals"]["mcp_failed"] += 1
+        _mark_terminal_failure(s, item)
         s["error_counts"]["mcp_failure"] += 1
         out["errors_by_class"]["mcp_failure"] += 1
+        parts = []
+        for key in ("error", "output", "stderr", "stdout", "message"):
+            text = _text_content(item.get(key))
+            if text:
+                parts.append(text)
+        result_text = _text_content(item.get("result"))
+        if result_text:
+            parts.append(result_text)
         key = "%s.%s" % (item.get("server", "?"), item.get("tool", "?"))
         add_sample(s, out, "mcp_failure", key)
+        scan_failure_text(s, out, "\n".join(parts), with_samples=True)
 
 
 def handle_response_item(s, out, p):
@@ -271,20 +518,29 @@ def handle_response_item(s, out, p):
         name = p.get("name") or "?"
         s["tool_calls"][name] += 1
         out["tool_calls"][name] += 1
+        _remember_call(s, p)
+        if name == "exec":
+            s["exec_wrapper_calls"] += 1
+            out["totals"]["exec_wrapper_calls"] += 1
         if name == "wait":
             s["wait_calls"] += 1
             out["totals"]["wait_calls"] += 1
     elif t in ("function_call_output", "custom_tool_call_output"):
-        output = p.get("output", "")
-        blob = (output if isinstance(output, str)
-                else json.dumps(output, ensure_ascii=False)).encode("utf-8", "replace")
-        before = dict(s["error_counts"])
-        scan_error_text(s, out, blob)
-        for klass, pat in ERROR_SIGNATURES.items():
-            if s["error_counts"].get(klass, 0) > before.get(klass, 0):
-                m = pat.search(blob)
-                frag = blob[max(0, m.start() - 60):m.end() + 60].decode("utf-8", "replace") if m else ""
-                add_sample(s, out, klass, frag)
+        handle_call_output(s, out, p)
+
+
+def session_cohort(meta):
+    source = meta.get("source") if isinstance(meta, dict) else None
+    thread_source = str(meta.get("thread_source") or "").strip().lower()
+    originator = str(meta.get("originator") or "").strip().lower()
+    source_text = source.strip().lower() if isinstance(source, str) else ""
+    if isinstance(source, dict) and "subagent" in source:
+        return "subagent"
+    if thread_source == "subagent" or source_text == "subagent":
+        return "subagent"
+    if source_text == "exec" or originator == "codex_exec":
+        return "exec"
+    return "desktop"
 
 
 def handle_record(s, out, rec):
@@ -301,6 +557,9 @@ def handle_record(s, out, rec):
         s["model_provider"] = target.get("model_provider")
         s["originator"] = target.get("originator")
         s["cli_version"] = target.get("cli_version")
+        cwd = target.get("cwd")
+        s["cwd"] = str(cwd) if cwd else None
+        s["cohort"] = session_cohort(target)
     elif rtype == "compacted":
         s["compactions"] += 1
         out["totals"]["compactions"] += 1
@@ -360,6 +619,60 @@ def default_sessions_dir():
     return dated if dated.is_dir() else base
 
 
+def read_session_cwd(path, max_records=80):
+    try:
+        stream = open(path, "rb")
+    except OSError:
+        return None
+    with stream:
+        for idx, line in enumerate(stream):
+            if idx >= max_records:
+                break
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(rec, dict) or rec.get("type") != "session_meta":
+                continue
+            payload = rec.get("payload")
+            if isinstance(payload, dict) and payload.get("cwd"):
+                return str(payload.get("cwd"))
+            return None
+    return None
+
+
+def _norm_path_text(path):
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def path_within_boundary(path, boundary):
+    child = _norm_path_text(path)
+    root = _norm_path_text(boundary)
+    if not child or not root:
+        return False
+    try:
+        return os.path.commonpath((root, child)) == root
+    except ValueError:
+        return False
+
+
+def filter_eligible_repo_root(eligible, repo_root):
+    kept = []
+    filtered = 0
+    for pair in eligible:
+        cwd = read_session_cwd(pair[1])
+        if cwd is None or path_within_boundary(cwd, repo_root):
+            kept.append(pair)
+        else:
+            filtered += 1
+    return kept, filtered
+
+
 def session_row(s):
     dur = None
     if s["first_ts"] and s["last_ts"]:
@@ -372,6 +685,8 @@ def session_row(s):
         "durationSeconds": dur,
         "modelProvider": s["model_provider"], "originator": s["originator"],
         "cliVersion": s["cli_version"],
+        "cwd": s["cwd"], "cohort": s["cohort"],
+        "execWrapperCalls": s["exec_wrapper_calls"],
         "userTurns": s["user_turns"],
         "latestUserRequest": s["latest_user_request"],
         "toolCalls": dict(s["tool_calls"].most_common()),
@@ -575,15 +890,6 @@ def _js_exec_commands(text):
             if val:
                 cmds.append(val)
     return cmds
-
-
-def _try_json(text):
-    if not isinstance(text, str) or not text.strip():
-        return None
-    try:
-        return json.loads(text)
-    except (ValueError, TypeError):
-        return None
 
 
 def _collect_exec_texts(obj, depth=0):
@@ -979,6 +1285,8 @@ def main(argv=None):
     ap.add_argument("--out", default=None,
                     help="보고서 JSON 출력 경로 (exec-patterns 모드는 --out 지정 시에만 기록)")
     ap.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
+    ap.add_argument("--filter-repo-root", action="store_true",
+                    help="session_meta cwd가 repo-root 안에 있는 세션만 집계 (cwd 없음은 legacy로 허용)")
     ap.add_argument("--pretty", action="store_true")
     ap.add_argument("--exec-patterns", action="store_true",
                     help="Codex Desktop exec/js 패턴 집계 프로파일 모드")
@@ -997,7 +1305,8 @@ def main(argv=None):
            "error_samples": [],
            "totals": Counter(), "diagnostics": Counter()}
     out["totals"].update({"commands": 0, "command_failed": 0, "mcp_calls": 0,
-                          "mcp_failed": 0, "wait_calls": 0, "compactions": 0})
+                          "mcp_failed": 0, "wait_calls": 0, "compactions": 0,
+                          "exec_wrapper_calls": 0})
 
     if not root.is_dir():
         print(json.dumps({"status": "error", "reason": "sessions-dir-missing",
@@ -1014,6 +1323,11 @@ def main(argv=None):
                 eligible.append((path.stat().st_mtime_ns, path))
         except OSError:
             out["diagnostics"]["unreadable_files"] += 1
+    eligible_before_filter = len(eligible)
+    filtered_outside_repo = 0
+    if args.filter_repo_root:
+        eligible, filtered_outside_repo = filter_eligible_repo_root(
+            eligible, args.repo_root)
     selected = heapq.nlargest(max(1, max_files), eligible,
                               key=lambda pair: pair[0])
 
@@ -1034,6 +1348,8 @@ def main(argv=None):
         "sessionsDir": str(root),
         "window": {"maxFiles": max_files,
                    "eligibleFiles": len(eligible),
+                   "eligibleFilesBeforeRepoFilter": eligible_before_filter,
+                   "filteredOutsideRepoRoot": filtered_outside_repo,
                    "selectedFiles": [p.name for _, p in sorted(selected, key=lambda pair: pair[0])]},
         "latestUserRequest": (
             {"session": latest["session"],
@@ -1048,6 +1364,7 @@ def main(argv=None):
             "mcpFailed": out["totals"]["mcp_failed"],
             "waitCalls": out["totals"]["wait_calls"],
             "compactions": out["totals"]["compactions"],
+            "execWrapperCalls": out["totals"]["exec_wrapper_calls"],
             "errorEvents": sum(out["errors_by_class"].values())},
         "toolCalls": dict(out["tool_calls"].most_common()),
         "errors": {"byClass": dict(out["errors_by_class"].most_common()),

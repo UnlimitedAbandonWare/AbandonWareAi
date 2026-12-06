@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { RunCancellation } from '../loop/self-fix-loop.service';
 import { BranchOutput, Evidence, IterationRecord, LlmResult, NegativeOut, NeutralOut, PositiveOut, RbTask } from '../contracts/types';
 import { RbConfigService } from '../config/rb-config.service';
 import { OllamaProvider, ChatMsg } from '../llm/ollama.provider';
@@ -63,7 +64,7 @@ export class BranchesService {
     return { branch, llm, temperature, parsed: p.value, parseError: llm.ok ? p.error : llm.error };
   }
 
-  async positive(task: RbTask, goal: string, iters: IterationRecord[], allowWeb: boolean): Promise<{ out: BranchOutput<PositiveOut>; hits: WebHit[] }> {
+  async positive(task: RbTask, goal: string, iters: IterationRecord[], allowWeb: boolean, deadline?: number, control?: RunCancellation): Promise<{ out: BranchOutput<PositiveOut>; hits: WebHit[] }> {
     const a = this.cfg.cfg.agents.positive;
     let hits: WebHit[] = []; let webGated = '';
     if (allowWeb && a.webSearch) {
@@ -76,13 +77,13 @@ export class BranchesService {
       { role: 'system', content: this.cfg.persona('positive') },
       { role: 'user', content: `GOAL:\n${goal}\n\nVERIFICATION:\n${testContext(task)}\n\nWEB RESULTS:\n${hits.map((h) => `- ${h.title} <${h.url}> ${h.snippet}`).join('\n') || '(none)'}\n\nLEDGER (previous iterations):\n${ledger(iters)}\n\nGive ${this.cfg.cfg.loop.positiveCandidates} distinct candidates as JSON.` },
     ];
-    const llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.model, temperature: temp, topP: a.topP, numCtx: a.numCtx, json: true });
+    const llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.model, temperature: temp, topP: a.topP, numCtx: a.numCtx, json: true, deadline, control });
     const out = this.wrap<PositiveOut>('positive', llm, temp);
     if (webGated) out.llm.provider = `${out.llm.provider}${webGated}`;
     return { out, hits };
   }
 
-  async neutral(task: RbTask, goal: string, iters: IterationRecord[], pos: PositiveOut | null, neg: NegativeOut | null, files: string, correction?: string): Promise<BranchOutput<NeutralOut>> {
+  async neutral(task: RbTask, goal: string, iters: IterationRecord[], pos: PositiveOut | null, neg: NegativeOut | null, files: string, correction?: string, deadline?: number, control?: RunCancellation): Promise<BranchOutput<NeutralOut>> {
     const a = this.cfg.cfg.agents.neutral;
     const live = task.mode === 'live' && task.workdir;
     const fileInstructions = live
@@ -94,14 +95,15 @@ export class BranchesService {
       { role: 'user', content: `GOAL:\n${goal}\n\nMODE: ${task.mode}\n${fileInstructions}\n\nWORKSPACE FILES:\n${files || '(none)'}\n\nVERIFICATION:\n${testContext(task)}\n\nPOSITIVE CANDIDATES:\n${JSON.stringify(pos?.candidates || [], null, 1)}\n\nNEGATIVE RISKS (from previous verification):\n${JSON.stringify(neg?.risks || [], null, 1)}\n\nLEDGER:\n${ledger(iters)}\n\nReturn a JSON object with a plan and a chosen array of candidate IDs.` },
     ];
     if (correction) msgs.push({ role: 'user', content: correction });
-    let llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.model, temperature: a.temperature, topP: a.topP, numCtx: a.numCtx, json: schema, timeoutMs: 600_000 });
-    if (!llm.ok && a.fallbackModel && !/no_retry|auth_or_rate/.test(llm.error || '')) {
-      llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.fallbackModel, temperature: a.temperature, numCtx: a.numCtx, json: schema, timeoutMs: 600_000 });
+    let llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.model, temperature: a.temperature, topP: a.topP, numCtx: a.numCtx, json: schema, timeoutMs: 600_000, deadline, control });
+    control?.check();
+    if (!llm.ok && a.fallbackModel && Date.now() < (deadline ?? Infinity) && !/no_retry|auth_or_rate/.test(llm.error || '')) {
+      llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.fallbackModel, temperature: a.temperature, numCtx: a.numCtx, json: schema, timeoutMs: 600_000, deadline, control });
     }
     return this.wrap<NeutralOut>('neutral', llm, a.temperature);
   }
 
-  async negative(task: RbTask, goal: string, iters: IterationRecord[], neu: NeutralOut | null, evidenceSummary: string, localOnly: boolean, final = false, deadline?: number): Promise<BranchOutput<NegativeOut>> {
+  async negative(task: RbTask, goal: string, iters: IterationRecord[], neu: NeutralOut | null, evidenceSummary: string, localOnly: boolean, final = false, deadline?: number, control?: RunCancellation): Promise<BranchOutput<NegativeOut>> {
     const a = this.cfg.cfg.agents.negative;
     const rawBody = `${final ? 'FINAL INDEPENDENT VERIFICATION. ' : ''}GOAL:\n${goal}\n\nPROPOSED SOLUTION (neutral):\n${JSON.stringify({ plan: neu?.plan, chosen: neu?.chosen, files: (neu?.files || []).map((f) => ({ path: f.path, content: f.content.slice(0, 6000) })) }, null, 1)}\n\nEXECUTION EVIDENCE:\n${evidenceSummary || '(none)'}\n\nLEDGER:\n${ledger(iters)}\n\nLocal execution context: runs on the user's own Windows PC with the user's permissions. Secrets stay local and are redacted here.`;
     const persona = `${this.cfg.persona('negative')}\n\n${NEGATIVE_FORMAT}`;
@@ -116,14 +118,17 @@ export class BranchesService {
     let repairable = true;
     if (!localOnly && !gatedLocal && task.negativeProvider !== 'local') {
       request = (input, end) => this.codex.complete(persona, input, a.model, a.reasoningEffort || 'ultra', undefined, end);
-      llm = await request(body);
+      llm = await request(body, deadline);
+      if (control?.signal.aborted && !llm.ok) control.cleanupUnverified = true;
+      control?.check();
       for (const f of a.fallbacks || []) {
-        if (llm.ok) break;
+        if (control?.approvedWork || llm.ok || Date.now() >= (deadline ?? Infinity)) break;
         if (/no_retry|auth_or_rate/.test(llm.error || '')) break; // never retry 401/403/429 on another key route automatically
         if (this.api.available(f.keyEnv)) {
           repairable = false;
           request = (input) => this.api.chat([{ role: 'system', content: persona }, { role: 'user', content: input }], { ...f, temperature: a.temperature });
           llm = await request(body);
+          control?.check();
           // Compatibility API labels are configurable. Reserve independent verification labels for their own route.
           if (final && /^(?:codex-oauth$|mock$|ollama-local-negative)/.test(llm.provider)) {
             llm = { ...llm, provider: 'openai-compat:' + llm.provider };
@@ -136,16 +141,19 @@ export class BranchesService {
       const n = this.cfg.cfg.agents.neutral;
       const prev = llm?.error;
       repairable = true;
-      request = (input, end) => this.ollama.chat([{ role: 'system', content: persona }, { role: 'user', content: input }], { baseUrl: n.baseUrl!, model: n.model, temperature: 0.15, numCtx: n.numCtx, json: true, timeoutMs: 600_000, deadline: end });
-      llm = await request(body);
+      request = (input, end) => this.ollama.chat([{ role: 'system', content: persona }, { role: 'user', content: input }], { baseUrl: n.baseUrl!, model: n.model, temperature: 0.15, numCtx: n.numCtx, json: true, timeoutMs: 600_000, deadline: end, control });
+      llm = await request(body, deadline);
       if (prev) llm.error = llm.error ? `${llm.error};remote_failed:${prev}` : `remote_failed:${prev}`;
       const why = [localOnly ? 'localOnly' : '', gatedLocal ? `outbound_gate:${outboundHits.join(',')}` : ''].filter(Boolean).join('+');
       llm.provider = `ollama-local-negative${why ? `(${why})` : ''}`;
     }
+    control?.check();
     let out = this.wrap<NegativeOut>('negative', llm, a.temperature);
     if (repairable && llm.ok && !validNegativeOutput(out.parsed) && deadline !== undefined && Date.now() < deadline &&
         !/no_retry|auth_or_rate/.test(llm.error || '')) {
       const corrected = await request!(`${body}\n\nYour previous response did not match the required JSON format. Review the evidence again and return the complete JSON object.`, deadline);
+      if (control?.signal.aborted && !corrected.ok) control.cleanupUnverified = true;
+      control?.check();
       out = this.wrap<NegativeOut>('negative', { ...corrected, provider: llm.provider,
         latencyMs: llm.latencyMs + corrected.latencyMs, error: corrected.error || llm.error }, a.temperature);
     }
@@ -153,23 +161,23 @@ export class BranchesService {
     return out;
   }
 
-  async failureAnalysis(goal: string, it: IterationRecord, correction?: string): Promise<{ text: string; llm: LlmResult }> {
+  async failureAnalysis(goal: string, it: IterationRecord, correction?: string, deadline?: number, control?: RunCancellation): Promise<{ text: string; llm: LlmResult }> {
     const a = this.cfg.cfg.agents.neutral;
     const verdict = it.verdict && { ...it.verdict, evidence: it.verdict.evidence.map(e => ({ ...e, summary: modelEvidence(e) })) };
     const llm = await this.ollama.chat([
       { role: 'system', content: 'You are a root-cause analyst. In <=6 short lines: what failed, the evidence, the single most likely root cause, and the concrete change for the next iteration. No speculation without marking it.' + (correction ? `\n${correction}` : '') },
       { role: 'user', content: `GOAL: ${goal}\nVERDICT: ${JSON.stringify(verdict)}\nNEUTRAL PLAN: ${it.neutral?.parsed?.plan || it.neutral?.parseError}\nNEGATIVE: ${JSON.stringify(it.negative?.parsed?.risks || []).slice(0, 3000)}` },
-    ], { baseUrl: a.baseUrl!, model: a.model, temperature: 0.1, numCtx: 8192 });
+    ], { baseUrl: a.baseUrl!, model: a.model, temperature: 0.1, numCtx: 8192, deadline, control });
     return { text: llm.content.trim(), llm };
   }
 
   /** POSITIVE model as local gatekeeper: permission/feasibility opinion for sensitive tasks (advisory; hard rules win). */
-  async localPermissionOpinion(redactedGoal: string): Promise<{ allow: boolean; reason: string; llm: LlmResult }> {
+  async localPermissionOpinion(redactedGoal: string, deadline?: number, control?: RunCancellation): Promise<{ allow: boolean; reason: string; llm: LlmResult }> {
     const a = this.cfg.cfg.agents.positive;
     const llm = await this.ollama.chat([
       { role: 'system', content: 'You are the LOCAL gatekeeper on the user\'s own PC. Decide if this task can be done locally within the user\'s own permission scope without sending secrets outside. Allow authorized local API client, DTO, env-var name, timeout, and synthetic credential tests. A name or placeholder carries no credential value. Reply JSON {"allow":true|false,"reason":"...","localSteps":["..."]}.' },
       { role: 'user', content: redactedGoal },
-    ], { baseUrl: a.baseUrl!, model: a.model, temperature: 0.2, numCtx: 4096, json: true });
+    ], { baseUrl: a.baseUrl!, model: a.model, temperature: 0.2, numCtx: 4096, json: true, deadline, control });
     const p = extractJson<{ allow: boolean; reason: string }>(llm.content).value;
     return { allow: p?.allow !== false, reason: p?.reason || (llm.ok ? 'no_reason' : `gatekeeper_unavailable:${llm.error}`), llm };
   }

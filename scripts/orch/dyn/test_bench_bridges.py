@@ -225,6 +225,7 @@ class BridgesTests(unittest.TestCase):
             self.assertEqual(enriched["block"], base["block"])
             self.assertLessEqual(enriched["loadoutSummary"]["skill_count"], 3)
             self.assertLess(enriched["loadoutSummary"]["skill_count"], 5)
+            self.assertEqual(enriched["loadoutSummary"]["droppedSkills"], [])
 
     def test_record_fleet_outcomes_and_3zone_prescriptions(self) -> None:
         manifest = {

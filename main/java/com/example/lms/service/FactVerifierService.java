@@ -627,8 +627,8 @@ public class FactVerifierService {
             if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && entityRepairSources.isEmpty()) {
                 // A snippet can omit an entity in its admitted original. Require a complete bound verdict below.
                 checkOfficialOriginal = attempt == 0 && "ready".equals(officialRecoveryGate(state, risk))
-                        && allowsBoundOfficialRecovery(isFollowUp, risk, state)
-                        && singleBoundOfficialMarker(question, draft, state.promotedWebSources) != null;
+                        && allowsIndependentSourceRecovery(isFollowUp, risk, state)
+                        && boundOfficialRecoveryMarker(question, draft, state.promotedWebSources) != null;
                 if (!checkOfficialOriginal) {
                     log.warn("[Verify] Unsupported entities detected by validator");
                     if (attempt < MAX_HEALING_RETRIES) {
@@ -865,8 +865,8 @@ public class FactVerifierService {
         }
         if ((metaInsufficient || contextCanAnswer) && "ready".equals(officialRecoveryGate)) {
             state.partialReleaseBlocked = true;
-            String citedMarker = allowsBoundOfficialRecovery(isFollowUp, risk, state)
-                    ? singleBoundOfficialMarker(question, draft, state.promotedWebSources) : null;
+            String citedMarker = allowsIndependentSourceRecovery(isFollowUp, risk, state)
+                    ? boundOfficialRecoveryMarker(question, draft, state.promotedWebSources) : null;
             var freshSources = state.sourceTrustUncertain
                     ? fetchOfficialRepairSources(trustedRecoveryCandidates, question, true, false)
                     : fetchOfficialRepairSources(officialRepairCandidates(state.promotedWebSources, false, citedMarker),
@@ -887,8 +887,16 @@ public class FactVerifierService {
                         List.of(), List.of(), false)) {
                     var citedSources = Map.of(citedMarker, citedSource);
                     String bound = bindRepairMarkers(normalizeRepairCitationSpacing(draft, citedSources), citedSources);
-                    if (hasBoundRepairCitations(citedSources, bound, 1) && ClaimVerifierService.canVerifyAttributedSubset(bound)) {
-                        String checked = verifyBoundExternalFact(question, bound, model, citedSources, state, true);
+                    boolean singleSourceDraft = hasBoundRepairCitations(citedSources, bound, 1);
+                    if (!singleSourceDraft || ClaimVerifierService.canVerifyAttributedSubset(bound)) {
+                        String checked;
+                        if (singleSourceDraft) {
+                            checked = verifyBoundExternalFact(question, bound, model, citedSources, state, true);
+                        } else {
+                            // Build a new answer from the sole eligible original instead of relabeling mixed claims.
+                            state.externalFactRepairAllowed = true;
+                            checked = verifyAttributedRepair(question, draft, model, citedSources, state, true, false);
+                        }
                         if (state.attributedRepairAccepted && !state.releaseBlocked) {
                             state.verifiedOfficialPassages = citedSources;
                         }
@@ -974,10 +982,11 @@ public class FactVerifierService {
             TraceStore.put("factVerifier.classifier.skipReason", "current_definition_attributed_check");
             return repairRetainedTopic(question, draft, model, state, "current_definition");
         }
-        boolean maySkipClassification = !hasEnoughEvidence && contextCanAnswer && risk == RiskBand.LOW
+        boolean mayConfirmCoverageWithClaims = !hasEnoughEvidence && contextCanAnswer && risk != RiskBand.HIGH
                 && !isFollowUp && !state.officialCitationRequired && !state.failSoft && !state.sourceTrustUncertain
                 && !state.verifiedSubsetRecoveryAllowed && !state.attributedSubsetAllowed
                 && state.promotedWebSources.isEmpty();
+        boolean maySkipClassification = mayConfirmCoverageWithClaims && risk == RiskBand.LOW;
         List<String> draftEntities = maySkipClassification ? extractEntities(draft) : null;
         FactVerificationStatus status = FactVerificationStatus.INSUFFICIENT;
         if (draftEntities == null || !draftEntities.isEmpty()) {
@@ -1017,6 +1026,14 @@ public class FactVerifierService {
             var result = claimVerifier.verifyClaims(sourceContext, draft, model);
             state.releaseBlocked = result.releaseBlocked();
             state.terminalStage = "claim_verification";
+            // A lexical miss alone cannot reverse three independent positive checks on the unchanged answer.
+            if (mayConfirmCoverageWithClaims && entityCoverage == EntityCoverage.PRESENT
+                    && status == FactVerificationStatus.PASS && allowsIndependentSourceRecovery(isFollowUp, risk, state)
+                    && claimOutcomeKnown(result) && result.acceptedForMemory()
+                    && result.unsupportedClaims().isEmpty() && sameCandidate(draft, result.verifiedAnswer())) {
+                state.accept("pass", true, true);
+                return result.verifiedAnswer();
+            }
             state.reject(claimOutcomeKnown(result) ? "insufficient" : "unknown");
             return result.verifiedAnswer().isBlank() ? "정보 없음" : result.verifiedAnswer();
         }
@@ -1448,7 +1465,7 @@ public class FactVerifierService {
         return verified;
     }
 
-    private static boolean allowsBoundOfficialRecovery(boolean isFollowUp, RiskBand risk, VerificationState state) {
+    private static boolean allowsIndependentSourceRecovery(boolean isFollowUp, RiskBand risk, VerificationState state) {
         var guard = GuardContextHolder.getOrDefault();
         var policy = guard.getInteractionPolicyDecision();
         return !state.sourceTrustUncertain && !isFollowUp && !state.releaseBlocked && !state.failSoft
@@ -1479,7 +1496,7 @@ public class FactVerifierService {
                         && locator.getHost().equalsIgnoreCase(mention.group(1)));
     }
 
-    private String singleBoundOfficialMarker(String question, String draft,
+    private String boundOfficialRecoveryMarker(String question, String draft,
             Map<String, ClaimVerifierService.WebPassage> promoted) {
         if (!StringUtils.hasText(question) || !StringUtils.hasText(draft)
                 || question.contains("://")
@@ -1493,21 +1510,19 @@ public class FactVerifierService {
         String normalized = normalizeRepairCitationSpacing(draft, promoted);
         var markers = Stream.concat(ATTRIBUTED_WEB_CITATION.matcher(normalized).results(),
                 BARE_ATTRIBUTED_MARKER.matcher(normalized).results()).map(match -> match.group(1)).distinct().toList();
-        if (markers.size() != 1) return null;
-        String marker = markers.get(0);
-        var source = promoted.get(marker);
-        if (source == null || !StringUtils.hasText(source.url())) return null;
         try {
-            var uri = java.net.URI.create(source.url());
-            if (matchesRequestedOfficialHost(question, uri)
-                    && officialRepairCandidates(Map.of(marker, source), true).size() == 1
-                    && hasBoundRepairCitations(Map.of(marker, source), bindRepairMarkers(normalized, promoted), 1)) {
-                return marker;
+            if (markers.isEmpty() || !hasBoundRepairCitations(promoted, bindRepairMarkers(normalized, promoted), 1)) {
+                return null;
             }
+            var official = markers.stream().filter(marker -> {
+                var source = promoted.get(marker);
+                return matchesRequestedOfficialHost(question, java.net.URI.create(source.url()))
+                        && officialRepairCandidates(Map.of(marker, source), true).size() == 1;
+            }).limit(2).toList();
+            return official.size() == 1 ? official.get(0) : null;
         } catch (IllegalArgumentException invalidUrl) {
             return null;
         }
-        return null;
     }
 
     private static String officialRecoveryGate(VerificationState state, RiskBand risk) {

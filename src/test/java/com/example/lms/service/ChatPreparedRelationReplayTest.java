@@ -3,18 +3,31 @@ package com.example.lms.service;
 import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.ensemble.PreparedContextPacket;
+import com.example.lms.prompt.PromptBuilder;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.prompt.StandardPromptBuilder;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning;
+import com.example.lms.service.rag.guard.EvidenceGate;
+import com.example.lms.service.verification.ClaimVerifierService;
+import com.example.lms.service.verification.FactStatusClassifier;
+import com.example.lms.service.verification.FactVerificationStatus;
 import com.example.lms.service.verification.NamedEntityValidator;
+import com.example.lms.service.verification.SourceAnalyzerService;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,6 +38,13 @@ import java.util.UUID;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class ChatPreparedRelationReplayTest {
     private static final String QUESTION = "Explain the causal relationship.";
@@ -80,6 +100,48 @@ class ChatPreparedRelationReplayTest {
         var changedRevision = quotedGraphAttachment(3, previousLine + "\n" + relation);
         assertThat(ChatWorkflow.buildVerifierEvidenceContext(List.of(), List.of(changedRevision), List.of(), List.of(citation)))
                 .doesNotContain("[V1]", previousLine + "\n" + relation);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"INSUFFICIENT,false,false", "CONSISTENT,false,true", "CONSISTENT,true,false"})
+    void metaJudgeReceivesBoundOriginalAndClaimsStillDecideRelationDirection(
+            String metaVerdict, boolean reverse, boolean accepted) throws Exception {
+        String question = "In our conversation attachment, which device sends telemetry to the other?";
+        String sourceSentence = "ORCHID-37 sends telemetry to JUNIPER-42.";
+        String draft = (reverse ? "JUNIPER-42 sends telemetry to ORCHID-37." : sourceSentence) + " [V1]";
+        var original = quotedGraphAttachment(2, sourceSentence);
+        var provenance = RagEvidenceMetadata.AttachmentProvenance.from(original.textSegment().metadata().toMap());
+        var citation = new RagEvidenceMetadata("V1", "KG", provenance.filename(), null, null,
+                null, null, 1, null, "unavailable", provenance);
+        String evidence = ChatWorkflow.buildVerifierEvidenceContext(List.of(), List.of(original), List.of(), List.of(citation));
+        assertThat(new NamedEntityValidator().findUnsupportedEntities(draft, List.of(evidence))).isEmpty();
+
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenAnswer(invocation -> {
+            List<ChatMessage> messages = invocation.getArgument(0);
+            assertThat(messages.get(messages.size() - 1).toString())
+                    .contains(question, sourceSentence, "[V1]").doesNotContain("Prior unverified turn", "ATLAS-19");
+            return ChatResponse.builder().aiMessage(AiMessage.from("{\"verdict\":\"" + metaVerdict + "\"}")).build();
+        });
+        var classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(question, evidence, draft, "answer-model")).thenReturn(FactVerificationStatus.PASS);
+        var claims = mock(ClaimVerifierService.class);
+        when(claims.verifyClaims(evidence, draft, "answer-model")).thenReturn(reverse
+                ? new ClaimVerifierService.VerificationResult("", List.of(draft), true, false, true)
+                : new ClaimVerifierService.VerificationResult(draft, List.of(), true, true));
+        var prompts = mock(PromptBuilder.class);
+        when(prompts.build(any(PromptContext.class))).thenAnswer(call -> ((PromptContext) call.getArgument(0)).userQuery());
+        var coverage = mock(EvidenceGate.class);
+        when(coverage.hasSufficientCoverage(anyString(), any(), any(), any(), anyBoolean())).thenReturn(true);
+        var verifier = new FactVerifierService(judge, classifier, mock(SourceAnalyzerService.class), claims, coverage, prompts);
+        ReflectionTestUtils.setField(verifier, "factVerifyApiFirstEnabled", false);
+
+        var result = verifier.verifyDetailed(question, evidence, "Prior unverified turn", draft, "answer-model", true);
+
+        assertThat(TraceStore.get("factVerifier.meta.status")).isEqualTo(metaVerdict);
+        assertThat(result.acceptedForMemory()).isEqualTo(accepted);
+        if ("INSUFFICIENT".equals(metaVerdict)) verifyNoInteractions(classifier, claims);
+        else assertThat(TraceStore.get("factVerifier.terminalStage")).isEqualTo("claim_verification");
     }
 
     private static Content quotedGraphAttachment(int revision, String body) throws Exception {

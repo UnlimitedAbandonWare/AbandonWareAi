@@ -1121,6 +1121,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         if (callerMinimum != null && callerMinimum > 0) requestedFloor = callerMinimum;
         int citationFloor = Math.min(limit, requestedFloor);
         var recommendation = lightRecommendation(query, guard);
+        var priceOperands = publicPriceOperands(query);
+        var coveredPriceOperands = new java.util.HashSet<String>();
         boolean lite = liteSearchRequested();
         String route = dynamicSearchRoute();
         boolean deep = "GRAPH_RAG".equals(route) || "HYBRID_AGENTIC_RAG".equals(route)
@@ -1175,7 +1177,13 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 if (lite && !addDistinctSnippet(publicUrl == null ? uniqueBackgroundSnippets : uniqueSnippets, snippet)) {
                     continue;
                 }
-                if (key.startsWith("url:")) distinctLocators.add(key);
+                if (key.startsWith("url:")) {
+                    distinctLocators.add(key);
+                    if (!isLowTrustSnippet(snippet)) {
+                        priceOperands.stream().filter(operand -> matchesPublicPriceOperand(operand, snippet))
+                                .forEach(coveredPriceOperands::add);
+                    }
+                }
                 byLocator.putIfAbsent(key, Map.of("id", key, "snippet", snippet));
             }
             if (!byLocator.isEmpty()) ranked.add(List.copyOf(byLocator.values()));
@@ -1192,7 +1200,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 if (coveredDocuments.size() == namedDocuments.size() && citationFloorMet) break;
             } else if (singlePrimaryRequested) {
                 if (!coveredDocuments.isEmpty() && citationFloorMet) break;
-            } else if (citationFloorMet && ((!deep && !distinctLocators.isEmpty()) || (deep && ranked.size() >= 2
+            } else if (citationFloorMet && coveredPriceOperands.containsAll(priceOperands)
+                    && ((!deep && !distinctLocators.isEmpty()) || (deep && ranked.size() >= 2
                     && distinctLocators.size() >= Math.min(2, limit)))) {
                 if (lite && !healthyLightOutcome(run.outcome())) continue;
                 if (lite && i == 0 && !lightPrimarySufficient(provider, primaryDeduplicatedSnippets,
@@ -1209,14 +1218,27 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         if (topK <= 0 || fused.size() < topK) {
             int room = topK - fused.size();
-            var matches = com.example.lms.service.rag.fusion.RrfFusion.fuse(ranked, citationFloor > 1 ? 0 : room);
+            var matches = com.example.lms.service.rag.fusion.RrfFusion.fuse(ranked,
+                    citationFloor > 1 || !priceOperands.isEmpty() ? 0 : room);
             if (citationFloor > 1) {
                 // Keep citable URLs ahead of background context when a citation floor applies.
                 matches = matches.stream()
                         .sorted(java.util.Comparator.comparing(hit -> !hit.get("id").toString().startsWith("url:")))
-                        .limit(room).toList();
+                        .toList();
             }
-            fused.addAll(matches);
+            if (room >= priceOperands.size() && !priceOperands.isEmpty()) {
+                var priority = new java.util.LinkedHashSet<Map<String, Object>>();
+                for (String operand : priceOperands) {
+                    matches.stream().filter(hit -> hit.get("id").toString().startsWith("url:"))
+                            .filter(hit -> !isLowTrustSnippet((String) hit.get("snippet")))
+                            .filter(hit -> matchesPublicPriceOperand(operand, (String) hit.get("snippet")))
+                            .findFirst().ifPresent(priority::add);
+                }
+                priority.addAll(matches);
+                matches = List.copyOf(priority);
+            }
+            fused.addAll(topK <= 0 && citationFloor <= 1 ? matches
+                    : matches.stream().limit(Math.max(0, room)).toList());
         }
         List<String> merged = fused.stream().map(hit -> (String) hit.get("snippet")).toList();
         TraceStore.put("chat.search.light.candidates", candidates);
@@ -2179,24 +2201,69 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     public static boolean hasSufficientPublicCoverage(String query, List<String> snippets, int topK) {
-        return matchingPublicEvidence(query, snippets).limit(2).count() >= Math.min(2, Math.max(1, topK));
+        var operands = publicPriceOperands(query);
+        var matching = matchingPublicEvidence(query, snippets);
+        int minimum = Math.min(2, Math.max(1, topK));
+        if (operands.isEmpty()) return matching.limit(2).count() >= minimum;
+        var candidates = matching.toList();
+        return candidates.size() >= minimum && coversPriceOperands(operands, candidates);
     }
 
     private static final java.util.regex.Pattern PUBLIC_EVIDENCE_URL = java.util.regex.Pattern.compile("https?://[^\\s<>\\]\\)]+", java.util.regex.Pattern.CASE_INSENSITIVE);
     private static final java.util.regex.Pattern PUBLIC_EVIDENCE_SITE_OPERATOR =
             java.util.regex.Pattern.compile("(?i)(?<!\\S)site:(\\S+)");
+    private static final java.util.regex.Pattern PUBLIC_PRICE_CUE = java.util.regex.Pattern.compile(
+            "(?iu)가격|출고가|출시가|판매가|할인가|\\bpric(?:e|ing)\\b|\\d[\\d,.]*\\h*원|\\p{Sc}\\h*\\d");
+    private static final java.util.regex.Pattern MODEL_NUMBER_SPACE = java.util.regex.Pattern.compile("(?<=\\p{L})\\h+(?=\\d)");
+    private static final java.util.regex.Pattern NUMBERED_MODEL = java.util.regex.Pattern.compile(
+            "(?iu)(?<![\\p{L}\\p{N}])([\\p{IsHangul}]+|[a-z]+)(\\d+)(?=(?:은|는|이|가|을|를|의|와|과)?(?![\\p{L}\\p{N}]))");
+
+    private static List<String> publicPriceOperands(String query) {
+        if (query == null || !PUBLIC_PRICE_CUE.matcher(query).find()) return List.of();
+        var intent = com.example.lms.nlp.QueryIntentSignals.analyze(PUBLIC_EVIDENCE_SITE_OPERATOR.matcher(query).replaceAll(" "));
+        if (!intent.hasExternalComparisonCue() || intent.hasNegationOrException()
+                || intent.comparisonOperands().size() != 2 || !intent.comparisonAxes().contains("가격")) return List.of();
+        return intent.comparisonOperands().stream()
+                .map(operand -> MODEL_NUMBER_SPACE.matcher(operand.replaceFirst("(?<=\\d)의$", "")).replaceAll(""))
+                .toList();
+    }
+
+    private static boolean matchesPublicPriceOperand(String operand, String snippet) {
+        String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ");
+        if (!PUBLIC_PRICE_CUE.matcher(text).find()) return false;
+        String normalized = MODEL_NUMBER_SPACE.matcher(text).replaceAll("");
+        if (new QueryTypeHeuristics.ScopedEntity("", operand).isMentionedIn(normalized)) return true;
+        var expected = NUMBERED_MODEL.matcher(operand);
+        if (!expected.matches()) return false;
+        var model = NUMBERED_MODEL.matcher(normalized);
+        while (model.find()) {
+            if (expected.group(2).equals(model.group(2))
+                    && com.example.lms.service.rag.guard.EvidenceGate.matchesHangulLatinTransliteration(
+                            expected.group(1), model.group(1))) return true;
+        }
+        return false;
+    }
+
+    private static boolean coversPriceOperands(List<String> operands, List<String> snippets) {
+        return operands.stream().allMatch(operand -> snippets.stream().anyMatch(snippet -> matchesPublicPriceOperand(operand, snippet)));
+    }
 
     static boolean hasSufficientPublicWebCoverage(String query, List<String> snippets, int topK) {
         if (query == null || query.matches("(?isu).*(?:최신|오늘|최근|현재|공식|latest|today|recent|current|official|site:).*")) {
             // String snippets do not establish publication dates or authority for these requests.
             return false;
         }
-        long distinctSources = matchingPublicEvidence(query, snippets).map(snippet -> {
+        var matching = matchingPublicEvidence(query, snippets).filter(snippet -> {
             var url = PUBLIC_EVIDENCE_URL.matcher(snippet);
-            if (!url.find() || isLowTrustUrl(url.group().toLowerCase(Locale.ROOT))) return "";
+            return url.find() && !isLowTrustUrl(url.group().toLowerCase(Locale.ROOT));
+        }).toList();
+        long distinctSources = matching.stream().map(snippet -> {
+            var url = PUBLIC_EVIDENCE_URL.matcher(snippet);
+            if (!url.find()) return "";
             return com.example.lms.service.rag.fusion.UrlCanonicalKey.of(url.group());
         }).filter(key -> key.startsWith("url:")).distinct().limit(2).count();
-        return distinctSources >= Math.min(2, Math.max(1, topK));
+        return distinctSources >= Math.min(2, Math.max(1, topK))
+                && coversPriceOperands(publicPriceOperands(query), matching);
     }
 
     private static final java.util.Set<String> KOREAN_SEARCH_REQUEST_WORDS = java.util.Set.of(
@@ -2211,6 +2278,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             return snippetHost(site.contains("://") ? site : "https://" + site);
         }).distinct().toList();
         String topicQuery = siteOperator.replaceAll(" ");
+        var priceOperands = publicPriceOperands(topicQuery);
         var tokens = java.util.Arrays.stream(extractKeywords(topicQuery).toLowerCase(Locale.ROOT)
                         .split("[^\\p{L}\\p{N}]+"))
                 .filter(term -> term.length() >= 2);
@@ -2229,7 +2297,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             }
             String text = PUBLIC_EVIDENCE_URL.matcher(snippet).replaceAll(" ").toLowerCase(Locale.ROOT);
             String[] words = text.split("[^\\p{L}\\p{N}-]+");
-            return terms.stream().filter(term -> termMatchesSnippet(term, text, words))
+            return priceOperands.stream().anyMatch(operand -> matchesPublicPriceOperand(operand, snippet))
+                    || terms.stream().filter(term -> termMatchesSnippet(term, text, words))
                     .limit(2).count() >= Math.min(2, terms.size());
         });
     }

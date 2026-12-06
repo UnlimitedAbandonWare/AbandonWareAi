@@ -6,6 +6,7 @@ import com.example.lms.gptsearch.web.ProviderId;
 import com.example.lms.search.TraceStore;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -17,6 +18,25 @@ class SearchDecisionServiceTest {
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
+    }
+
+    @Test
+    void routesCompleteKoreanArithmeticDirectlyAndPreservesEvidenceRequests() {
+        String subtraction = "20에서 7을 빼면 얼마인가요? 숫자만 답해주세요.";
+        for (String query : List.of(subtraction, "-9.5에서 1.25를 빼면 얼마야?", "3에 5를 더하면 얼마인가요?")) {
+            var automatic = decisions.decideForPublicChat(query, 5);
+            assertEquals(DynamicRagRoute.DIRECT_ANSWER, automatic.route(), query);
+            assertFalse(automatic.shouldSearch(), query);
+        }
+        for (SearchMode mode : List.of(SearchMode.FORCE_LIGHT, SearchMode.FORCE_DEEP)) {
+            assertTrue(decisions.decide(subtraction, mode, null, 5).shouldSearch());
+        }
+        for (String query : List.of(
+                "20에서 7을 빼면 얼마인가요? 웹 검색해서 공식 출처를 인용해 주세요.",
+                "오늘 공식 금리에서 0.25를 빼면 얼마인가요?")) {
+            assertFalse(SearchDecisionService.isSelfContainedPublicTask(query), query);
+            assertTrue(decisions.decideForPublicChat(query, 5).shouldSearch(), query);
+        }
     }
 
     @Test
@@ -38,6 +58,39 @@ class SearchDecisionServiceTest {
             assertEquals(expected != DynamicRagRoute.DIRECT_ANSWER, decision.shouldSearch(), query);
             if (decision.shouldSearch()) assertTrue(decision.topK() <= expected.limitTopK(50));
         });
+    }
+
+    @Test
+    void directAnswerHasZeroExternalAgentRolesAndSearchOffRemainsImmutable() {
+        var direct = decisions.decideForPublicChat("What is an induction proof?", 20);
+        assertFalse(direct.shouldSearch());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, direct.route());
+        assertTrue(direct.route().agentRoles().isEmpty());
+        assertEquals(0, direct.route().maxQueries());
+        assertEquals(0, direct.route().limitTopK(20));
+
+        TraceStore.clear();
+        var off = decisions.decide("Verify the latest contradictions in the supply chain reports",
+                SearchMode.OFF, null, 7);
+        assertFalse(off.shouldSearch());
+        assertEquals(SearchDecision.Depth.LIGHT, off.depth());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, off.route());
+        assertEquals("Search disabled by user", off.reason());
+        assertEquals(7, off.topK());
+        assertFalse(TraceStore.getAll().containsKey("rag.dynamic.agentRoles"));
+    }
+
+    @Test
+    void exposesDynamicRouteSkillTriggerMetadataForAutoDecisions() {
+        var decision = decisions.decideForPublicChat(
+                "Verify the latest contradictions in the supply chain reports", 5);
+
+        assertEquals(DynamicRagRoute.HYBRID_AGENTIC_RAG, decision.route());
+        assertEquals(List.of("pre_support", "burst_attack", "parallel_linkage", "defense_verify",
+                "recovery_swap", "recirculate"), TraceStore.get("rag.dynamic.agentRoles"));
+        assertEquals(Boolean.TRUE, TraceStore.get("rag.dynamic.requiresIndependentVerify"));
+        assertEquals(Boolean.FALSE, TraceStore.get("rag.dynamic.earlyStopOnSufficientEvidence"));
+        assertEquals(Set.of(401, 403, 429), TraceStore.get("rag.dynamic.cooldownNonRetryable"));
     }
 
     @Test

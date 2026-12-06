@@ -20,15 +20,19 @@ import java.util.List;
 import java.util.Map;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -39,6 +43,8 @@ public final class SubagentFlowRunner implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(SubagentFlowRunner.class);
     private static final long DEFAULT_DEADLINE_MS = 15_000L;
     private static final long DEFAULT_TASK_TIMEOUT_MS = 10_000L;
+    private static final int DEFAULT_POOL_SIZE = 2;
+    private static final int DEFAULT_QUEUE_CAPACITY = 16;
 
     private final PlannerNode planner;
     private final SynthNode synth;
@@ -56,7 +62,7 @@ public final class SubagentFlowRunner implements AutoCloseable {
         this(new PlannerNode(), new SynthNode(), agentCore,
                 positiveLong(environment, "agent.subagent.deadline-ms", DEFAULT_DEADLINE_MS),
                 positiveLong(environment, "agent.subagent.task-timeout-ms", DEFAULT_TASK_TIMEOUT_MS),
-                Executors.newFixedThreadPool(2, daemonThreadFactory()));
+                boundedDefaultExecutor(environment));
     }
 
     public SubagentFlowRunner(PlannerNode planner,
@@ -101,18 +107,25 @@ public final class SubagentFlowRunner implements AutoCloseable {
             List<SubagentResult.Attempt> observed = new CopyOnWriteArrayList<>();
             long taskDeadline = Math.min(globalDeadline,
                     saturatingAdd(System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(taskTimeoutMs)));
-            Future<SubagentResult> future = completion.submit(
-                    () -> {
-                        TraceStore.clear();
-                        try {
-                            return agentCore.execute(task, attemptBudget, taskDeadline, observed::add);
-                        } finally {
+            try {
+                Future<SubagentResult> future = completion.submit(
+                        () -> {
                             TraceStore.clear();
-                        }
-                    });
-            pending.put(future, new TaskControl(task, taskDeadline, observed));
-            emitEvent(requestId, "subagent.dispatch", task.taskId(), task.role(), "none", "dispatched",
-                    LlmFailureClass.NONE, false, 0L, "closed", Map.of("ordinal", task.ordinal()));
+                            try {
+                                return agentCore.execute(task, attemptBudget, taskDeadline, observed::add);
+                            } finally {
+                                TraceStore.clear();
+                            }
+                        });
+                pending.put(future, new TaskControl(task, taskDeadline, observed));
+                emitEvent(requestId, "subagent.dispatch", task.taskId(), task.role(), "none", "dispatched",
+                        LlmFailureClass.NONE, false, 0L, "closed", Map.of("ordinal", task.ordinal()));
+            } catch (RejectedExecutionException saturated) {
+                completed.put(task.ordinal(), saturatedResult(task, started));
+                emitEvent(requestId, "subagent.rejected", task.taskId(), task.role(), "none", "rejected",
+                        LlmFailureClass.RATE_LIMIT_COOLDOWN, false, elapsedMs(started), "closed",
+                        Map.of("ordinal", task.ordinal(), "reasonCode", "queue_saturated"));
+            }
         }
 
         boolean interrupted = false;
@@ -376,6 +389,15 @@ public final class SubagentFlowRunner implements AutoCloseable {
                 attempts, elapsedMs(flowStarted));
     }
 
+    private static SubagentResult saturatedResult(SubagentTask task, long flowStarted) {
+        long elapsed = elapsedMs(flowStarted);
+        return new SubagentResult(task.requestId(), task.ordinal(), task.taskId(), task.role(),
+                SubagentResult.Status.FAILED, null, "none", LlmFailureClass.RATE_LIMIT_COOLDOWN,
+                List.of(new SubagentResult.Attempt("none", SubagentResult.AttemptOutcome.FAILED,
+                        LlmFailureClass.RATE_LIMIT_COOLDOWN, elapsed, false, "queue_saturated")),
+                elapsed);
+    }
+
     private static SubagentResult missingResult(SubagentTask task, long flowStarted) {
         return new SubagentResult(task.requestId(), task.ordinal(), task.taskId(), task.role(),
                 SubagentResult.Status.FAILED, null, "none", LlmFailureClass.UNKNOWN,
@@ -457,6 +479,33 @@ public final class SubagentFlowRunner implements AutoCloseable {
                 event, row.get("correlationId"), row.get("taskIdHash"), row.get("role"),
                 provider, status, Math.max(0L, elapsedMs), fallbackUsed,
                 errorClass == null ? "UNKNOWN" : errorClass.name(), circuitState);
+    }
+
+    private static ExecutorService boundedDefaultExecutor(Environment environment) {
+        int workers = (int) Math.min(32L, positiveLong(environment, "agent.subagent.pool-size", DEFAULT_POOL_SIZE));
+        int queueCap = nonNegativeInt(environment, "agent.subagent.queue-capacity", DEFAULT_QUEUE_CAPACITY, 512);
+        BlockingQueue<Runnable> queue = queueCap == 0
+                ? new SynchronousQueue<>()
+                : new ArrayBlockingQueue<>(queueCap);
+        return new ThreadPoolExecutor(
+                workers,
+                workers,
+                0L,
+                TimeUnit.MILLISECONDS,
+                queue,
+                daemonThreadFactory(),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    private static int nonNegativeInt(Environment environment, String key, int fallback, int maxCap) {
+        if (environment == null) {
+            return fallback;
+        }
+        Integer value = environment.getProperty(key, Integer.class);
+        if (value == null || value < 0) {
+            return fallback;
+        }
+        return Math.min(maxCap, value);
     }
 
     private static long positiveLong(Environment environment, String key, long fallback) {

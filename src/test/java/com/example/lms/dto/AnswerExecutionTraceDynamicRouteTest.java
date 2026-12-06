@@ -10,6 +10,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class AnswerExecutionTraceDynamicRouteTest {
     @Test
+    void capturesOnlyBoundedAgentOrchestrationFacts() {
+        var facts = AnswerExecutionTrace.capture(Map.of(
+                "rag.dynamic.agentCalls", 1,
+                "chat.agentOrch.executedAgents", "nova-core",
+                "chat.agentOrch.stage", "defense_verify",
+                "chat.agentOrch.verifyVerdict", "PARTIAL",
+                "chat.agentOrch.synergyApplied", true,
+                "chat.agentOrch.roleSwapReason", "limited_evidence",
+                "chat.agentOrch.draft", "private draft"), null, false, 0).facts();
+        assertThat(facts).containsEntry("rag.dynamic.agentCalls", 1L)
+                .containsEntry("chat.agentOrch.executedAgents", "nova-core")
+                .containsEntry("chat.agentOrch.stage", "defense_verify")
+                .containsEntry("chat.agentOrch.verifyVerdict", "PARTIAL")
+                .containsEntry("chat.agentOrch.synergyApplied", true)
+                .containsEntry("chat.agentOrch.roleSwapReason", "limited_evidence")
+                .doesNotContainKey("chat.agentOrch.draft");
+        assertThat(AnswerExecutionTrace.capture(Map.of(
+                "rag.dynamic.agentCalls", 2,
+                "chat.agentOrch.executedAgents", "prompt-helper",
+                "chat.agentOrch.stage", "private stage",
+                "chat.agentOrch.verifyVerdict", "invented",
+                "chat.agentOrch.cooldownNonRetryable", "true",
+                "chat.agentOrch.roleSwapReason", "private reason"), null, false, 0).facts())
+                .containsOnlyKeys("ragUsed", "serverElapsedMs");
+    }
+
+    @Test
     void preservesCanonicalSubsystemAndRedactedSearchObservations() {
         var facts = Map.<String, Object>ofEntries(
                 Map.entry("chat.subsystem.overallState", "PARTIAL_WITH_RESIDUAL_FAILURE"),

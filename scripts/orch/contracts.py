@@ -205,6 +205,7 @@ class TaskDescriptor:
     depends_on: tuple[str, ...] = ()
     repeated_failures: int = 0
     deadline_sec: float | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -232,6 +233,14 @@ class TaskDescriptor:
         diff = str(raw.get("difficulty") or default_diff).lower()
         if diff not in ("low", "medium", "high"):
             diff = "medium"
+        meta = dict(raw["metadata"]) if isinstance(raw.get("metadata"), dict) else {}
+        pkt = raw.get("web_task_packet") or raw.get("webTaskPacket") or meta.get("web_task_packet")
+        if isinstance(pkt, dict) and pkt:
+            meta["web_task_packet"] = {
+                k: pkt[k]
+                for k in ("schema", "taskKind", "intent", "searchMode", "effort", "packetSha256", "route")
+                if k in pkt
+            } or {"schema": str(pkt.get("schema") or "custom")}
         return cls(
             worker=worker,
             title=title,
@@ -246,6 +255,7 @@ class TaskDescriptor:
             depends_on=deps,
             repeated_failures=int(raw.get("repeatedFailures") or raw.get("repeated_failures") or 0),
             deadline_sec=float(raw["deadline_sec"]) if raw.get("deadline_sec") is not None else None,
+            metadata=meta,
         )
 
 
@@ -268,6 +278,9 @@ class WeaponArtifactLoadout:
     observed_success_rate: float = 0.5
     roi_score: float = 0.5
 
+    def __post_init__(self) -> None:
+        self.skills = tuple(dict.fromkeys(str(s).strip() for s in (self.skills or ()) if str(s).strip()))[:3]
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         for k in ("skills", "mcp_tools", "cli_tools", "memory_bridges"):
@@ -280,6 +293,8 @@ class WeaponArtifactLoadout:
         for k in ("skills", "mcp_tools", "cli_tools", "memory_bridges"):
             if k in data and isinstance(data[k], list):
                 data[k] = tuple(data[k])
+        if "skills" in data:
+            data["skills"] = tuple(dict.fromkeys(str(s).strip() for s in (data["skills"] or ()) if str(s).strip()))[:3]
         return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 

@@ -15,7 +15,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial, wraps
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -238,9 +238,9 @@ def agy_turn_cockpit(focus: str = "", target_paths: str = "", check_live: bool =
 
 @_register_tool
 def agy_batch_slice(
-    slices: Union[list[str], str] = None,  # type: ignore[assignment]
-    exists: Union[list[str], str] = None,  # type: ignore[assignment]
-    hashes: Union[list[str], str] = None,  # type: ignore[assignment]
+    slices: Optional[Union[list[str], str]] = None,
+    exists: Optional[Union[list[str], str]] = None,
+    hashes: Optional[Union[list[str], str]] = None,
     max_bytes: int = 2400,
 ) -> dict[str, Any]:
     """Batch multi-file slice/exists/hash checks via codex_batch_exec.py in one bounded call."""
@@ -289,6 +289,16 @@ def agy_fleet_validate(plan_path: str, auto_route: bool = True, max_workers: int
     return res
 
 
+def _normalized_sol_fallback_policy(max_sol_fallback: int) -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "maxConcurrent": min(4, max(1, int(max_sol_fallback))),
+        "reserveVerifierSlots": 1,
+        "dynamicPool": True,
+        "enableBundling": False,
+    }
+
+
 @_register_tool
 def agy_fleet_launch(
     plan_path: str,
@@ -327,8 +337,9 @@ def agy_fleet_launch(
         args = ["advance", "--plan", str(p), "--manifest", str(manifest), "--agy-intake"]
         if handoff_only:
             args.append("--handoff-only")
+        requested_sol_policy = _normalized_sol_fallback_policy(max_sol_fallback) if auto_sol_fallback else None
         if auto_sol_fallback:
-            args.extend(["--auto-sol-fallback", "--dynamic-sol-pool", "--max-sol-fallback", str(min(4, max(1, int(max_sol_fallback))))])
+            args.extend(["--auto-sol-fallback", "--dynamic-sol-pool", "--max-sol-fallback", str(requested_sol_policy["maxConcurrent"])])
         if not manifest.is_file() or max_workers != 20:
             args.extend(["--slots", str(int(max_workers))])
         if instruction_ref:
@@ -340,7 +351,8 @@ def agy_fleet_launch(
                 if (saved.get("plan") != str(p) or saved.get("planSha256") != hashlib.sha256(p.read_bytes()).hexdigest()
                         or (max_workers != 20 and saved.get("slots") != int(max_workers))
                         or (instruction_ref and saved.get("instructionRef") != instruction_ref)
-                        or (sol_review_task and saved.get("solReviewTask") != sol_review_task)):
+                        or (sol_review_task and saved.get("solReviewTask") != sol_review_task)
+                        or (requested_sol_policy is not None and saved.get("solFallbackPolicy") != requested_sol_policy)):
                     return {"ok": False, "reason": "manifest-plan-or-settings-changed"}
                 result = _progress_digest(progress.report(manifest, saved))
             except (OSError, ValueError, KeyError, AttributeError, TypeError):

@@ -2,6 +2,8 @@
 // oa-01: sandbox origin-preservation boundary (sol-01 ARCH-08/ARCH-09/ARCH-10, sol-02 SEC-04)
 const test = require('node:test');
 const assert = require('node:assert');
+const { EventEmitter, once } = require('node:events');
+const childProcess = require('node:child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -19,6 +21,43 @@ function workdirFixture(base) {
   fs.writeFileSync(path.join(wd, 'node_modules', 'pkg', 'keep.txt'), 'KEEP', 'utf8');
   return wd;
 }
+
+function mockChild(t) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = t.mock.fn(() => false);
+  t.mock.method(childProcess, 'spawn', () => child);
+  return child;
+}
+
+test('sandbox timeout settles once and a late successful exit cannot pass', async (t) => {
+  const child = mockChild(t);
+  child.kill = t.mock.fn(() => { child.emit('termination-requested'); return false; });
+  const deadline = once(child, 'termination-requested');
+  const result = svc('').run('fixture', '.', 0.01);
+  await deadline;
+  const beforeClose = await Promise.race([result, new Promise((resolve) => setImmediate(() => resolve(null)))]);
+  child.emit('close', 0);
+  const evidence = await result;
+  assert.equal(child.kill.mock.callCount(), 1);
+  assert.equal(evidence.ok, false);
+  assert.equal(evidence, beforeClose);
+  assert.equal(evidence.exitCode, null);
+  assert.match(evidence.summary, /^test_timeout\b/);
+});
+
+test('sandbox spawn failure settles without waiting for close', { timeout: 1000 }, async (t) => {
+  const child = mockChild(t);
+  const result = svc('').run('fixture', '.', 0.5);
+  assert.ok(child.listenerCount('error'));
+  child.emit('error', new Error('synthetic spawn failure'));
+  const evidence = await result;
+  assert.equal(evidence.ok, false);
+  assert.equal(evidence.exitCode, null);
+  assert.equal(evidence.summary, 'test_spawn_failed');
+  assert.equal(child.kill.mock.callCount(), 0);
+});
 
 test('sandbox: write to ../iter-10/x from iter-1 sandbox is denied', (t) => {
   const tmp = mkTmp(); t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));

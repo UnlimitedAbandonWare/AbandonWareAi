@@ -1,10 +1,13 @@
+import hashlib
 from pathlib import Path
 import re
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROMPT = ROOT / "agent-prompts" / "codex_9h_smb_decommission_usage_optimization_goal.md"
+LIVE_PROMPT = ROOT / "agent-prompts" / "codex_9h_smb_decommission_usage_optimization_goal.md"
+ARCHIVE = ROOT / "scripts/fixtures/prompts/codex_9h_smb_decommission_usage_optimization_goal.fixture.txt"
+ARCHIVE_SHA256 = "2dd28feedb0d2b6b630f7e6c246dd53a16189ceabd47c0cc0e0c43e1cee22a3e"
 
 
 def assignment_values(text: str, name: str) -> list[str]:
@@ -192,9 +195,13 @@ def audit_prompt(text: str) -> list[str]:
 class SmbUsagePromptContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.text = PROMPT.read_text(encoding="utf-8")
+        cls.text = ARCHIVE.read_text(encoding="utf-8")
 
-    def test_current_prompt_has_no_contract_violations(self):
+    def test_retired_prompt_fixture_keeps_its_original_contract_and_provenance(self):
+        self.assertFalse(LIVE_PROMPT.exists())
+        # Compare the Git blob while accounting for the checkout's newline conversion.
+        canonical = ARCHIVE.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(ARCHIVE_SHA256, hashlib.sha256(canonical).hexdigest())
         self.assertEqual([], audit_prompt(self.text))
 
     def test_audit_detects_stale_snapshot_counts(self):

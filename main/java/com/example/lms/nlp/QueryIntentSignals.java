@@ -100,6 +100,11 @@ public final class QueryIntentSignals {
                     + "(?:은|는|이|가)?\\h+(?:각각\\h+[^.!?]{0,38}?얼마[\\p{L}]*"
                     + "|(?:공식\\h+)?(?:가격|비용)(?:은|는|을|를)?\\h+비교(?:해|하)[\\p{L}]*"
                     + "(?:\\h+(?:줘|주세요))?)" + END);
+    private static final Pattern KO_PRICE_DIFFERENCE_PAIR = Pattern.compile(
+            "^(?<left>" + NAME + "?)(?:와|과)\\h+"
+                    + "(?<right>(?:" + WORD + "\\h+){0,7}" + WORD + "?)(?:의)?\\h+"
+                    + "가격\\h+차이(?:가|는|를)?(?:\\h+(?:말해\\h*(?:봐|줘|주세요)|알려\\h*(?:줘|주세요)"
+                    + "|얼마(?:야|인가요|예요)|뭐(?:야|예요)))?$");
     private static final Pattern AXIS_TAIL = Pattern.compile(
             "(?iu)(?:\\h+(?:" + AXIS_TERMS + ")" + PARTICLE + "?)+$");
     private static final String DOMAIN_SUFFIX = "(?:에서의|에서는|에서)";
@@ -459,6 +464,11 @@ public final class QueryIntentSignals {
     private static List<String> findPair(String text) {
         String sentences = VERSUS_DOT.matcher(text).replaceAll("vs");
         for (String clause : SENTENCE_SEPARATORS.split(sentences)) {
+            Matcher difference = KO_PRICE_DIFFERENCE_PAIR.matcher(clause.strip());
+            if (difference.matches()) {
+                List<String> matched = pair(difference.group("left"), difference.group("right"));
+                if (!matched.isEmpty()) return matched;
+            }
             Matcher prices = KO_WEB_SEARCH_PRICE_PAIR.matcher(clause.strip());
             if (prices.find()) {
                 String left = TRAILING_WEB_SEARCH_FACET.matcher(prices.group("left")).replaceFirst("");
@@ -486,6 +496,7 @@ public final class QueryIntentSignals {
             return false;
         }
         String clause = sentences[0].strip();
+        if (KO_PRICE_DIFFERENCE_PAIR.matcher(clause).matches()) return true;
         // A standalone operator leaves no boundary between a multiword name and trailing prose.
         if (operands.stream().anyMatch(name -> !WORD_PATTERN.matcher(name).matches())) {
             return false;

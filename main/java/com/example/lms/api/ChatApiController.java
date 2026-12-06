@@ -11,6 +11,7 @@ import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.ChatResponseDto;
 import com.example.lms.dto.ChatStreamEvent;
 import com.example.lms.dto.AnswerExecutionTrace;
+import com.example.lms.service.rag.extract.RequestedSourceUrl;
 import com.example.lms.dto.LearningContextMetadata;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.gptsearch.decision.SearchDecision;
@@ -3579,7 +3580,8 @@ public class ChatApiController {
                     if (reservePrefetchAnswerTime) {
                         TraceStore.putInternal("web.answerReserveMs", 5_000L);
                     }
-                if (allowWeb && !agentWebRequest && !__reusePriorWebForCall) {
+                if (allowWeb && !agentWebRequest && !__reusePriorWebForCall
+                        && !deferPrefetchForRequestedSource(dto.getMessage(), effectiveSearchMode)) {
                     try {
                         Long remainingMs = __capturedBudget == null ? null : __capturedBudget.remainingMillis();
                         long tookMs = Math.max(0L, (System.nanoTime() - __streamStartedNs) / 1_000_000L);
@@ -6217,10 +6219,12 @@ public class ChatApiController {
         NaverSearchService.SearchResult sr;
         try {
             TraceStore.installContext(controllerPrefetchContext);
-        sr = performSearch && !agentWebRequest && !__reusePriorWeb
+        final boolean controllerPrefetch = performSearch && !agentWebRequest
+                && !deferPrefetchForRequestedSource(dto.getMessage(), effectiveSearchMode);
+        sr = controllerPrefetch && !__reusePriorWeb
                 ? searchPrefetch(__providerSearchQuery, topKParam, automaticPublicSearch, __prefetchAnchorSubject != null)
                 : new NaverSearchService.SearchResult(List.of(), null);
-        if (performSearch && !agentWebRequest && sr != null) {
+        if (controllerPrefetch && sr != null) {
             List<String> rawSnips = prioritizeDomainEvidenceSnippets(dto.getMessage(), sr.snippets());
             rawSnips = completeNamedOfficialCoverageSnippets(
                     dto.getMessage(), rawSnips, topKParam, automaticPublicSearch, true);
@@ -6961,6 +6965,10 @@ public class ChatApiController {
         } catch (IllegalArgumentException malformed) {
             return false;
         }
+    }
+
+    private static boolean deferPrefetchForRequestedSource(String query, SearchMode mode) {
+        return mode == SearchMode.AUTO && RequestedSourceUrl.fromQuery(query) != null;
     }
 
     static ChatRequestDto applyAutomaticSearch(ChatRequestDto dto) {

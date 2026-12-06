@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -167,6 +168,10 @@ public class LocalFileStorageService implements FileStorageService {
 
     /** Resolve an issued-style locator through the configured root, without accepting local paths. */
     public java.util.Optional<Path> resolveStoredPath(String storedPath) {
+        return resolveStorageTarget(storedPath).filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS));
+    }
+
+    private java.util.Optional<Path> resolveStorageTarget(String storedPath) {
         try {
             String prefix=normalizedPublicPrefix();
             if(storedPath==null||!storedPath.startsWith(prefix))return java.util.Optional.empty();
@@ -179,8 +184,7 @@ public class LocalFileStorageService implements FileStorageService {
             Path realRoot=root.toRealPath();
             if(!realRoot.equals(root.toRealPath(LinkOption.NOFOLLOW_LINKS)))return java.util.Optional.empty();
             Path realTarget=realRoot.resolve(root.relativize(target)).normalize();
-            if(!realTarget.startsWith(realRoot)||hasUnsafeExistingComponent(realRoot,realTarget)
-                    ||!Files.isRegularFile(realTarget,LinkOption.NOFOLLOW_LINKS))return java.util.Optional.empty();
+            if(!realTarget.startsWith(realRoot)||hasUnsafeExistingComponent(realRoot,realTarget))return java.util.Optional.empty();
             return java.util.Optional.of(realTarget);
         }catch(IOException|RuntimeException unavailable){return java.util.Optional.empty();}
     }
@@ -188,15 +192,30 @@ public class LocalFileStorageService implements FileStorageService {
     /** A durable tombstone can restore the deletion claim after restart; bytes must still match it. */
     public boolean deletePersisted(String storedPath,long expectedSize,String expectedSha256) {
         if(expectedSha256==null||!expectedSha256.matches("[a-f0-9]{64}")
-                ||expectedSize<0||expectedSize>25*1048576L)return false;
-        var path=resolveStoredPath(storedPath);
-        if(path.isEmpty())return false;
-        try(var input=Files.newInputStream(path.get())){
-            byte[] bytes=input.readNBytes(Math.toIntExact(expectedSize)+1);
-            if(bytes.length!=expectedSize||!expectedSha256.equals(org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes)))return false;
-        }catch(IOException failure){return false;}
-        issuedStoredPaths.add(storedPath);
-        return delete(storedPath);
+                ||expectedSize<0||expectedSize>Math.max(maxBytes, AttachmentMediaFrames.MAX_VIDEO_BYTES))return false;
+        var resolved = resolveStorageTarget(storedPath);
+        if (resolved.isEmpty()) return false;
+        Path path = resolved.get();
+        try {
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return true;
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) != expectedSize) return false;
+            var digest = org.apache.commons.codec.digest.DigestUtils.getSha256Digest();
+            try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] buffer = new byte[16 * 1024];
+                long remaining = expectedSize;
+                while (remaining > 0) {
+                    int length = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                    if (length < 0) return false;
+                    digest.update(buffer, 0, length);
+                    remaining -= length;
+                }
+                if (input.read() != -1 || !expectedSha256.equals(HexFormat.of().formatHex(digest.digest()))) return false;
+            }
+            issuedStoredPaths.add(storedPath);
+            return delete(storedPath);
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
     }
     @Override
     public boolean delete(String storedPath) {

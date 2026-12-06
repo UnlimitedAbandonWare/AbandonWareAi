@@ -616,6 +616,15 @@
         ? [`${label}: ${value}`] : [];
     });
     detailRow(list, '6종 서브시스템 상태', subsystemLines);
+    detailRow(list, '에이전트 검증', labeledValues(receipt.facts, {
+      'rag.dynamic.agentCalls': '실행 횟수',
+      'chat.agentOrch.executedAgents': '실행 에이전트',
+      'chat.agentOrch.stage': '단계',
+      'chat.agentOrch.verifyVerdict': '판정',
+      'chat.agentOrch.synergyApplied': '교차 검증',
+      'chat.agentOrch.roleSwapReason': '제한 사유',
+      'chat.agentOrch.cooldownNonRetryable': '재시도 제한'
+    }));
     detailRow(list, '검증 및 공개 판정', labeledValues(receipt.facts, {
       'finalAnswer.verificationStatus': '주장 검증',
       'finalAnswer.evidenceReleaseState': '요청된 근거 확인',

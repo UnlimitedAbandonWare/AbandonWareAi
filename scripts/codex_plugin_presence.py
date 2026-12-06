@@ -36,6 +36,11 @@ import urllib.parse
 SCHEMA = "awx.codex-plugin-presence.v1"
 
 SKILL_LANE_RE = re.compile(r"^-\s+\*\*(.+?)\*\*")
+CACHE_PLUGIN_RE = re.compile(r"(?:^|/)plugins/cache/([\w.-]+)/([\w.-]+)(?:/|$)")
+META_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
+CLI_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?")
+MCP_PREFIX = "mcp__"
+APPS_PREFIX = "mcp__codex_apps__"
 
 # lane -> cache/plugin id candidates (names only; never values)
 LANES = [
@@ -58,7 +63,9 @@ LANES = [
 ]
 
 # lane -> MCP server names that already cover the lane locally
-LANE_MCP = {"GLM assist": ["glm_agent"],
+LANE_MCP = {"Exa": ["exa"],
+            "Meta Wearables": ["metaWearables"],
+            "GLM assist": ["glm_agent"],
             "AWX Control Tower": ["awx-control-tower", "awx-shared"]}
 
 # skill lane-header label -> declared lane (for split headers like
@@ -172,80 +179,165 @@ def list_cache(codex_home: Path) -> set:
     return out
 
 
-def find_latest_session(codex_home: Path, root_marker: str,
-                        limit: int = 400) -> Path | None:
-    base = codex_home / "sessions"
-    if not base.is_dir():
-        return None
-    files = sorted(base.rglob("rollout-*.jsonl"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
-    marker = root_marker.replace("/", "\\").lower()
-    for f in files:
+def _session_meta(path: Path) -> dict:
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace") as stream:
+            record = json.loads(stream.readline())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict) or record.get("type") != "session_meta":
+        return {}
+    payload = record.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def _session_cwd(meta: dict) -> Path | None:
+    cwd = meta.get("cwd")
+    if isinstance(cwd, str) and cwd and Path(cwd).is_absolute():
         try:
-            with f.open(encoding="utf-8", errors="replace") as fh:
-                head = fh.readline()
-            meta = json.loads(head).get("payload", {})
-            cwd = str(meta.get("cwd", ""))
-            if marker in cwd.replace("/", "\\").lower():
-                return f
-        except (OSError, json.JSONDecodeError, AttributeError):
-            continue
+            return Path(cwd).resolve()
+        except (OSError, RuntimeError, ValueError):
+            pass
     return None
 
 
-def session_plugins(session_path: Path) -> dict:
-    """Names only: skill-catalog plugin ids + codex_apps appNames + disabled ids."""
-    roots: set[str] = set()
+def _meta_label(value, pattern: re.Pattern = META_LABEL_RE) -> str:
+    return value if isinstance(value, str) and pattern.fullmatch(value) else ""
+
+
+def _thread_source(meta: dict) -> str:
+    source = meta.get("source")
+    if isinstance(source, dict) and "subagent" in source:
+        return "subagent"
+    return _meta_label(source)
+
+
+def find_latest_session(codex_home: Path, root_marker: str,
+                        limit: int = 400) -> Path | None:
+    root = Path(root_marker).resolve()
+    files = []
+    for path in (codex_home / "sessions").rglob("rollout-*.jsonl"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    fallback = None
+    for _, path in sorted(files, reverse=True)[:limit]:
+        meta = _session_meta(path)
+        cwd = _session_cwd(meta)
+        if cwd is None or not cwd.is_relative_to(root):
+            continue
+        source = _thread_source(meta).casefold()
+        originator = _meta_label(meta.get("originator")).casefold().replace("-", "_")
+        if source != "exec" and not source.startswith("subagent") and originator != "codex_exec":
+            return path
+        if fallback is None:
+            fallback = path
+    return fallback
+
+
+def _cache_plugin(path: str) -> str | None:
+    match = CACHE_PLUGIN_RE.search(path.replace("\\", "/"))
+    return f"{match[2]}@{match[1]}" if match else None
+
+
+def _legacy_plugins(body: str) -> set[str]:
+    paths = dict(re.findall(r"`(r\d+)`\s*=\s*`([^`]+)`", body))
+    skill_paths = list(paths.values())
+    for root, relative in re.findall(r"\(file: (r\d+)/([^)\s]+)", body):
+        if root in paths:
+            skill_paths.append(f"{paths[root].rstrip('/')}/{relative}")
+    return {plugin for path in skill_paths if (plugin := _cache_plugin(path))}
+
+
+def _entry_plugin(key: str) -> str | None:
+    try:
+        parts = json.loads(key)
+    except ValueError:
+        return None
+    if isinstance(parts, list) and len(parts) == 3 and isinstance(parts[2], str):
+        return _cache_plugin(parts[2])
+    return None
+
+
+def _apply_key_delta(keys: set[str], delta) -> None:
+    if isinstance(delta, dict):
+        for key, value in delta.items():
+            if value is None:
+                keys.discard(key)
+            else:
+                keys.add(key)
+
+
+def _session_records(session_path: Path):
+    try:
+        with session_path.open(encoding="utf-8-sig", errors="replace") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and isinstance(record.get("payload"), dict):
+                    yield record.get("type"), record["payload"]
+    except OSError:
+        return
+
+
+def session_plugins(session_path: Path | None) -> dict:
+    """Catalog and exposure from the current world state, plus invocation history."""
+    legacy_plugins: set[str] = set()
+    skill_roots: dict[str, str] = {}
+    skill_entries: set[str] = set()
+    tools: set[str] = set()
     apps: set[str] = set()
     disabled: set[str] = set()
     host_skills_seen = False
-    try:
-        fh = session_path.open(encoding="utf-8", errors="replace")
-    except OSError:
-        return {"roots": [], "apps": [], "disabled": [], "hostSkills": False}
-    with fh:
-        for line in fh:
-            try:
-                d = json.loads(line)
-            except json.JSONDecodeError:
+    records = _session_records(session_path) if session_path is not None else ()
+    for kind, payload in records:
+        if kind == "world_state":
+            state = payload.get("state")
+            if not isinstance(state, dict):
                 continue
-            p = d.get("payload")
-            if not isinstance(p, dict):
+            if payload.get("full") is True:
+                legacy_plugins.clear()
+                skill_roots.clear()
+                skill_entries.clear()
+                tools.clear()
+            _apply_key_delta(tools, state.get("tools"))
+            host = state.get("host_skills")
+            if not isinstance(host, dict):
                 continue
-            t = d.get("type")
-            if t == "world_state":
-                s = p.get("state")
-                if not isinstance(s, dict):
-                    continue
-                hs = s.get("host_skills")
-                body = hs.get("body") if isinstance(hs, dict) else None
-                if isinstance(body, str):
-                    host_skills_seen = True
-                    root_map: dict[str, str] = {}
-                    for m in re.finditer(r"`(r\d+)`\s*=\s*`([^`]+)`", body):
-                        rpath = m.group(2)
-                        mm = re.search(r"plugins/cache/([^/]+)/([^/]+)/",
-                                       rpath)
-                        if mm:
-                            root_map[m.group(1)] = mm.group(2) + "@" + mm.group(1)
-                            roots.add(root_map[m.group(1)])
-                            continue
-                        mm = re.search(r"plugins/cache/([^/]+)/?`*$", rpath)
-                        if mm:
-                            root_map[m.group(1)] = "@" + mm.group(1)
-                    for m in re.finditer(r"\(file: (r\d+)/([^)\s]+)", body):
-                        base = root_map.get(m.group(1))
-                        if base and base.startswith("@"):
-                            roots.add(m.group(2).split("/")[0] + base)
-            elif t == "turn_context":
-                for x in (p.get("disabled_plugin_ids") or []):
+            body, roots, entries = host.get("body"), host.get("roots"), host.get("entries")
+            if isinstance(body, str):
+                host_skills_seen = True
+                legacy_plugins.update(_legacy_plugins(body))
+            if isinstance(roots, dict):
+                host_skills_seen = True
+                for alias, path in roots.items():
+                    if isinstance(path, str):
+                        skill_roots[alias] = path
+                    elif path is None:
+                        skill_roots.pop(alias, None)
+            if isinstance(entries, dict):
+                host_skills_seen = True
+                _apply_key_delta(skill_entries, entries)
+        elif kind == "turn_context":
+            ids = payload.get("disabled_plugin_ids")
+            if isinstance(ids, list):
+                for x in ids:
                     disabled.add(str(x))
-            elif t == "event_msg":
-                it = p.get("item")
-                if isinstance(it, dict) and it.get("server") == "codex_apps":
-                    if it.get("appName"):
-                        apps.add(str(it["appName"]))
-    return {"roots": sorted(roots), "apps": sorted(apps),
+        elif kind == "event_msg":
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("server") == "codex_apps" and item.get("appName"):
+                apps.add(str(item["appName"]))
+    plugins = legacy_plugins | {pid for path in skill_roots.values() if (pid := _cache_plugin(path))}
+    plugins.update(pid for key in skill_entries if (pid := _entry_plugin(key)))
+    return {"roots": sorted(plugins), "apps": sorted(apps),
+            "appsExposed": sorted(key[len(APPS_PREFIX):] for key in tools
+                                  if key.startswith(APPS_PREFIX) and len(key) > len(APPS_PREFIX)),
+            "mcpToolsExposed": sorted(key[len(MCP_PREFIX):] for key in tools
+                                      if key.startswith(MCP_PREFIX) and not key.startswith(APPS_PREFIX)
+                                      and len(key) > len(MCP_PREFIX)),
             "disabled": sorted(disabled), "hostSkills": host_skills_seen}
 
 
@@ -285,17 +377,18 @@ def build_report(root: Path, codex_home: Path, config: Path,
     cache = list_cache(codex_home)
     if session_file is None:
         session_file = find_latest_session(codex_home, str(root))
-    sess = {"file": None, "roots": [], "apps": [], "disabled": [],
-            "hostSkills": False}
-    if session_file and session_file.is_file():
-        sess = session_plugins(session_file)
-        sess["file"] = session_file.name
+    if session_file is not None and not session_file.is_file():
+        session_file = None
+    sess = session_plugins(session_file)
+    meta = _session_meta(session_file) if session_file is not None else {}
+    sess.update(file=session_file.name if session_file is not None else None,
+                cliVersion=_meta_label(meta.get("cli_version"), CLI_VERSION_RE),
+                originator=_meta_label(meta.get("originator")),
+                threadSource=_thread_source(meta), cwdExact=_session_cwd(meta) == root.resolve())
     sess_names = set(sess["roots"]) | {a.lower() for a in sess["apps"]}
-    sess_ids = set(sess["roots"])
     rows = []
     for lane, ids in LANES:
-        names = sess_ids | {i for i in sess_names}
-        status, matched = lane_status(ids, plugins, cache, names)
+        status, _ = lane_status(ids, plugins, cache, sess_names)
         # connector apps surface under appName, not plugin id — require
         # exact/full-id or lane-name match; a generic "app"/"dev" prefix
         # segment must not mark the lane visible (F2)
@@ -312,7 +405,8 @@ def build_report(root: Path, codex_home: Path, config: Path,
                                              if any(pid in k for pid in ids)
                                              and plugins[k]),
                      "cacheHit": sorted(c for c in cache
-                                        if any(pid in c for pid in ids))})
+                                        if any(pid in c for pid in ids)),
+                     "mcpUnusable": []})
     for row in rows:
         for mcp_name in LANE_MCP.get(row["lane"], []):
             if mcp_name in mcps:
@@ -321,7 +415,7 @@ def build_report(root: Path, codex_home: Path, config: Path,
                         row["status"] = "ENABLED"
                     row["cacheHit"].append(f"mcp:{mcp_name}")
                 else:
-                    row["cacheHit"].append(f"mcp:{mcp_name}(unusable)")
+                    row["mcpUnusable"].append(mcp_name)
     declared = {l for l, _ in LANES}
     missing = []
     for s in skill_lanes(skill_path):
@@ -334,7 +428,7 @@ def build_report(root: Path, codex_home: Path, config: Path,
             "mcpServerDetails": {n: mcps[n] for n in sorted(mcps)},
             "cacheCount": len(cache),
             "latestSession": sess, "lanes": rows,
-            "skillLanesMissing": missing}
+            "skillLanesMissing": missing, "skillMatrixMissing": not skill_path.is_file()}
 
 
 def main(argv=None) -> int:
@@ -373,12 +467,12 @@ def main(argv=None) -> int:
     else:
         lines = [f"latestSession: {rep['latestSession']['file'] or 'NONE'}"
                  f" hostSkills={rep['latestSession']['hostSkills']}",
-                 "lane\tstatus\tconfigEnabled\tcacheHit"]
+                 "lane\tstatus\tconfigEnabled\tcacheHit\tmcpUnusable"]
         for r in rep["lanes"]:
-            lines.append("{0}\t{1}\t{2}\t{3}".format(
+            lines.append("{0}\t{1}\t{2}\t{3}\t{4}".format(
                 r["lane"], r["status"],
                 ",".join(r["configEnabled"]) or "-",
-                ",".join(r["cacheHit"]) or "-"))
+                ",".join(r["cacheHit"]) or "-", ",".join(r["mcpUnusable"]) or "-"))
         for n in rep["mcpServers"]:
             d = rep["mcpServerDetails"][n]
             lines.append("mcp\t{0}\t{1}\tenabled={2}\tconfigured={3}"
@@ -388,6 +482,8 @@ def main(argv=None) -> int:
         if rep["skillLanesMissing"]:
             lines.append("skillLanesMissing: "
                          + ",".join(rep["skillLanesMissing"]))
+        if rep["skillMatrixMissing"]:
+            lines.append("skillMatrixMissing: true")
         out = "\n".join(lines)
     redacted, counts = redact_text(out)
     print(redacted)

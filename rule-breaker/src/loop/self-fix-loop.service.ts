@@ -13,6 +13,19 @@ import { classifyFailureCause } from '../policy/api-task-classifier';
 import { SandboxRunnerService } from '../tools/sandbox-runner.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { GpuSamplerService } from '../metrics/gpu-sampler.service';
+import { approvedTelegramProfile } from '../tasks/approved-telegram-profile';
+
+export class RunCancellation {
+  readonly controller = new AbortController();
+  readonly signal = this.controller.signal;
+  cleanupUnverified = false;
+  settled = false;
+  approvedWork = false;
+
+  check(): void {
+    if (this.signal.aborted) throw new Error('run_cancel_requested');
+  }
+}
 
 /**
  * Hermes self-fix loop: explore(+) -> implement(=) -> verify(tests) -> critique(-) -> arbitrate(evidence) -> analyze failure -> repeat.
@@ -25,16 +38,32 @@ export class SelfFixLoopService {
               private readonly gate: SecretGateService, private readonly sandbox: SandboxRunnerService,
               private readonly metrics: MetricsService, private readonly gpu: GpuSamplerService) {}
 
-  persist(run: RunRecord): void {
-    fs.writeFileSync(this.cfg.dataPath('runs', `${run.runId}.json`), JSON.stringify(run, null, 1), 'utf8');
+  persist(run: RunRecord & { localAnalysis?: true; approvedWork?: string }): void {
+    const file = this.cfg.dataPath('runs', `${run.runId}.json`);
+    const payload = JSON.stringify(run, null, 1);
+    if (!run.localAnalysis && !run.approvedWork) {
+      fs.writeFileSync(file, payload, 'utf8');
+      return;
+    }
+    // A restart must see a complete receipt, even if it interrupts a status update.
+    const pending = `${file}.tmp`;
+    const fd = fs.openSync(pending, 'w');
+    try {
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(pending, file);
   }
 
-  async execute(run: RunRecord): Promise<RunRecord> {
+  async execute(run: RunRecord & { localAnalysis?: true; approvedWork?: string }, control?: RunCancellation): Promise<RunRecord> {
     const task = run.task; const L = this.cfg.cfg.loop;
     const maxIt = Math.min(task.maxIterations || L.maxIterations, 8);
     const t0 = Date.now(); // ARCH-06: whole-run wall-clock budget (config loop.runBudgetMs, default 30 min)
     const budgetMs = Number((L as { runBudgetMs?: number }).runBudgetMs) || 30 * 60 * 1000;
     const deadline = t0 + budgetMs;
+    const stage = <T>(begin: () => Promise<T>) => this.withBudget(begin, deadline, control);
     const applied = new Map<string, string>(); // ARCH-04: cumulative patch state carried across iterations
     const seenFailures = new Set<string>();
     let correction: { signature: string; hint: string } | undefined;
@@ -45,12 +74,30 @@ export class SelfFixLoopService {
     run.status = 'running'; this.persist(run);
     this.metrics.emit({ runId: run.runId, type: 'run_start', data: { source: task.source, mode: task.mode, hasTest: !!task.testCommand } });
     try {
+      control?.check();
+      const approved = run.approvedWork ? approvedTelegramProfile(this.cfg, run.approvedWork) : undefined;
+      if (approved) {
+        if (!control || task.goal !== approved.goal || task.workdir !== approved.workdir || task.testCommand !== approved.testCommand) {
+          throw new Error('approved_profile_drift');
+        }
+        control.approvedWork = true;
+      }
+      if ((run.localAnalysis || approved) && !(['positive', 'neutral'] as const).every((branch) => {
+        const agent = this.cfg.cfg.agents[branch];
+        try {
+          const url = new URL(agent.baseUrl || '');
+          return agent.provider === 'ollama' && url.protocol === 'http:' &&
+            ['127.0.0.1', '[::1]'].includes(url.hostname);
+        } catch { return false; }
+      })) {
+        run.status = 'blocked'; run.error = 'local_provider_required'; return run;
+      }
       const { decision: g } = new LocalGatekeeper(this.gate).evaluateTask(task); run.gate = g;
       this.metrics.emit({ runId: run.runId, type: 'gate', data: { sensitive: g.sensitive, allowed: g.allowed, needsUserOk: g.needsUserOk, reasons: g.reasons } });
       if (!g.allowed) { run.status = 'blocked'; run.error = g.reasons.join('; '); return run; }
       if (g.needsUserOk) { run.status = 'blocked'; run.error = `needs_user_ok: ${g.reasons.join('; ')}`; return run; }
       if (g.sensitive) {
-        const op = await this.withBudget(() => this.br.localPermissionOpinion(g.redactedGoal), deadline);
+        const op = await stage(() => this.br.localPermissionOpinion(g.redactedGoal, deadline, control));
         this.metrics.emit({ runId: run.runId, type: 'gate', data: { localGatekeeper: op.allow, reason: op.reason.slice(0, 300) } });
         if (/\bollama_no_retry\b/i.test(op.llm?.error || '')) { run.status = 'escalated'; run.error = op.llm.error; return run; }
         if (!op.allow) { run.status = 'blocked'; run.error = `local_gatekeeper_denied: ${op.reason}`; return run; }
@@ -63,13 +110,13 @@ export class SelfFixLoopService {
         const it: IterationRecord = { n }; run.iterations.push(it);
         const priors = compressIters(run.iterations.slice(0, -1)); // ARCH-05: bounded ledger view w/ risk-state line
         // (+) positive explore — web search only with redacted text, never for sensitive tasks
-        const p = await this.withBudget(() => this.br.positive(task, goal, priors, !g.sensitive), deadline);
+        const p = await stage(() => this.br.positive(task, goal, priors, !g.sensitive && !run.localAnalysis && !approved, deadline, control));
         it.positive = p.out; this.emitBranch(run.runId, n, it.positive);
         if (/\bollama_no_retry\b/i.test(it.positive?.llm?.error || '')) { run.status = 'escalated'; run.error = it.positive.llm.error; break; }
         // (=) neutral implement — sees original files plus the cumulative patch state (ARCH-04)
         const files = this.relevantFiles(task) + this.cumulativeBlock(applied);
         const hint = [correction?.hint, workspaceHint].filter(Boolean).join('\n');
-        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, hint || undefined), deadline);
+        it.neutral = await stage(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files, hint || undefined, deadline, control));
         const { files: proposed, addressedRisks } = it.neutral.parsed || {};
         if (proposed !== undefined && (!Array.isArray(proposed) ||
           proposed.some((f) => !f || typeof f.content !== 'string'))) {
@@ -89,10 +136,24 @@ export class SelfFixLoopService {
           if (!chk.ok) policyBlocked = chk.reason || 'rb_policy_block';
           else {
             const dir = this.sandbox.prepare(run.runId, n, task.workdir);
+            const changes = neuParsed?.files ?? [];
+            if (approved && (changes.length > 1 || changes.some((f) => f.path !== approved.allowedFile || Buffer.byteLength(f.content) > 128))) {
+              run.status = 'blocked'; run.error = 'approved_patch_out_of_scope'; break;
+            }
+            const remainingSeconds = () => Math.max(1, Math.min(300, Math.floor((deadline - Date.now()) / 1000)));
+            if (approved) {
+              const baseline = await this.sandbox.runApprovedChecker(task.testCommand, dir, remainingSeconds(), control!.signal);
+              if (!baseline.cleanupVerified) control!.cleanupUnverified = true;
+              control!.check();
+              if (!baseline.cleanupVerified || baseline.exitCode !== 1) {
+                run.status = 'escalated'; run.error = 'approved_baseline_unverified'; break;
+              }
+              evidence.push({ kind: 'static', ok: true, summary: 'approved_fixture_baseline_exit:1', exitCode: 1 });
+            }
             const candidate = new Map(applied);
             const pathKey = (name: string) => process.platform === 'win32' ? name.toLowerCase() : name;
             const knownPaths = new Map([...candidate.keys()].map((name) => [pathKey(name), name]));
-            for (const f of neuParsed?.files || []) {
+            for (const f of changes) {
               if (typeof f.path !== 'string' || !f.path.trim()) patchErrors.push('missing_file_path');
               else {
                 const name = path.posix.normalize(f.path.replace(/\\/g, '/'));
@@ -113,8 +174,23 @@ export class SelfFixLoopService {
               summary: `applied ${written.length} file(s) cumulatively: ${written.join(', ')}`,
             };
             evidence.push(patchEvidence);
-            const remainSec = Math.max(1, Math.min(300, Math.floor((deadline - Date.now()) / 1000)));
-            const test = await this.withBudget(() => this.sandbox.run(task.testCommand!, dir, remainSec), deadline);
+            let test: Evidence;
+            const remainSec = remainingSeconds();
+            if (approved) {
+              const checked = await this.sandbox.runApprovedChecker(task.testCommand, dir, remainSec, control!.signal);
+              if (!checked.cleanupVerified) control!.cleanupUnverified = true;
+              control!.check();
+              if (!checked.cleanupVerified) {
+                run.status = 'escalated'; run.error = 'approved_checker_cleanup_unverified'; break;
+              }
+              test = checked;
+            } else {
+              const checked = await stage(() => this.sandbox.run(task.testCommand!, dir, remainSec));
+              if (checked.timedOut) {
+                run.status = 'escalated'; run.error = 'test_timeout'; break;
+              }
+              test = checked;
+            }
             evidence.push(test);
             workspaceHint = test.ok ? undefined : `The sandbox test failed. Files actually written relative to the workspace root: ${JSON.stringify(written.slice(0, 25))}. Match these against the exact ### headings in WORKSPACE FILES before revising. Update the file the test uses and keep the test unchanged.`;
           }
@@ -122,7 +198,7 @@ export class SelfFixLoopService {
           evidence.push({ kind: 'static', ok: !!neuParsed, summary: neuParsed ? 'neutral output parsed' : `neutral parse error: ${it.neutral?.parseError}` });
         }
         // (-) negative critique with execution evidence
-        it.negative = await this.withBudget(() => this.br.negative(task, goal, priors, neuParsed, this.evidenceSummary(evidence), remoteFenced, false, deadline), deadline);
+        it.negative = await stage(() => this.br.negative(task, goal, priors, neuParsed, this.evidenceSummary(evidence), remoteFenced, false, deadline, control));
         this.emitBranch(run.runId, n, it.negative); lastNeg = it.negative?.parsed || null;
         if (/\bollama_no_retry\b/i.test(it.negative?.llm?.error || '')) { run.status = 'escalated'; run.error = it.negative.llm.error; break; }
         if (/no_retry|auth_or_rate/.test(it.negative?.llm?.error || '')) remoteFenced = true;
@@ -142,7 +218,7 @@ export class SelfFixLoopService {
         if (it.verdict.decision === 'escalate') { run.status = 'escalated'; break; }
         correction = seenFailures.has(signature) ? { signature, hint: this.repeatedFailureHint(it) } : undefined;
         seenFailures.add(signature);
-        const fa = await this.withBudget(() => this.br.failureAnalysis(goal, it, correction?.hint), deadline);
+        const fa = await stage(() => this.br.failureAnalysis(goal, it, correction?.hint, deadline, control));
         if (/\bollama_no_retry\b/i.test(fa?.llm?.error || '')) { run.status = 'escalated'; run.error = fa.llm.error; break; }
         it.failureAnalysis = [correction?.hint, fa.text].filter(Boolean).join('\n');
       }
@@ -160,32 +236,40 @@ export class SelfFixLoopService {
             ? { ...solution, files: [...applied].map(([path, content]) => ({ path, content })) }
             : solution;
           const evidence = this.evidenceSummary(last?.verdict?.evidence ?? []);
-          run.finalVerify = await this.withBudget(() => this.br.negative(task, goal, compressIters(run.iterations), verifiedSolution, evidence, false, true, deadline), deadline);
-          this.recordFinalVerification(run, run.finalVerify);
+          run.finalVerify = await stage(() => this.br.negative(task, goal, compressIters(run.iterations), verifiedSolution, evidence, false, true, deadline, control));
+          this.recordFinalVerification(run, run.finalVerify, !!approved);
         }
+      }
+      if (approved && run.status === 'accepted' && !run.finalVerify) {
+        run.status = 'escalated'; run.error = 'final_verify_sol_not_performed';
       }
       if (run.status === 'running') run.status = 'escalated';
     } catch (e: any) {
       run.status = e instanceof RunBudgetExceeded ? 'escalated' : 'error';
       run.error = String(e?.message || e).slice(0, 500);
     } finally {
-      if (['blocked', 'failed', 'escalated', 'error'].includes(run.status)) {
-        run.failureCategory = this.failureCategory(run);
+      try { run.gpuPeakMiB = await tracker.stop(); }
+      catch (error) {
+        if (!control?.signal.aborted) throw error;
+        control.cleanupUnverified = true;
       }
-      run.gpuPeakMiB = await tracker.stop();
-      run.finishedAt = new Date().toISOString();
-      this.persist(run);
-      this.metrics.emit({ runId: run.runId, type: 'run_end', data: { status: run.status, iterations: run.iterations.length, gpuPeakMiB: run.gpuPeakMiB, solVerified: run.solVerified, failureCategory: run.failureCategory } });
+      if (!control?.signal.aborted) {
+        if (['blocked', 'failed', 'escalated', 'error'].includes(run.status)) run.failureCategory = this.failureCategory(run);
+        run.finishedAt = new Date().toISOString();
+        this.persist(run);
+        this.metrics.emit({ runId: run.runId, type: 'run_end', data: { status: run.status, iterations: run.iterations.length, gpuPeakMiB: run.gpuPeakMiB, solVerified: run.solVerified, failureCategory: run.failureCategory } });
+      }
     }
     return run;
   }
 
-  private recordFinalVerification(run: RunRecord, final: NonNullable<RunRecord['finalVerify']>): void {
+  private recordFinalVerification(run: RunRecord, final: NonNullable<RunRecord['finalVerify']>, approved: boolean): void {
     const { llm, parsed } = final;
     let error: string | undefined;
     run.solVerified = false;
     if (!llm.ok || !parsed) error = 'final_verify_unavailable';
     else if (!validNegativeOutput(parsed)) error = 'final_verify_invalid_schema';
+    else if (approved && (llm.provider !== 'codex-oauth' || !/^gpt-6\.2-sol(?:@|$)/i.test(llm.model || ''))) error = 'final_verify_sol_not_performed';
     else if (String(llm.provider || '').startsWith('ollama-local-negative')) {
       run.solVerified = 'local_fallback_only';
       error = 'final_verify_sol_not_performed';
@@ -251,15 +335,20 @@ export class SelfFixLoopService {
   }
 
   /** Ends orchestration on expiry; it does not cancel an already-started provider operation. */
-  private async withBudget<T>(start: () => Promise<T>, deadline: number): Promise<T> {
+  private async withBudget<T>(start: () => Promise<T>, deadline: number, control?: RunCancellation): Promise<T> {
+    control?.check();
     const remain = deadline - Date.now();
     if (remain <= 0) throw new RunBudgetExceeded();
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new RunBudgetExceeded()), remain); });
     try {
       const result = await Promise.race([start(), timeout]);
+      control?.check();
       if (Date.now() >= deadline) throw new RunBudgetExceeded();
       return result;
+    } catch (error) {
+      if (control && error instanceof RunBudgetExceeded) control.cleanupUnverified = true;
+      throw error;
     } finally { if (timer) clearTimeout(timer); }
   }
 

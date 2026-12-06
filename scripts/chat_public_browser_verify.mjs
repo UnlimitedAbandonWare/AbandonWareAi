@@ -272,6 +272,7 @@ async function probeAssets(urls, observed, expected, report) {
 }
 
 const AUTH_COOKIE_RE = /^(?:JSESSIONID|SESSION|__Host-session|operator_session|admin_session|remember-me)$/i;
+const LOOPBACK_OPERATOR_PROBE = '/api/chatgpt-oauth/recovery';
 
 function explicitOperatorIdentity(parsed) {
   if (!parsed || typeof parsed !== 'object') return false;
@@ -282,7 +283,7 @@ function explicitOperatorIdentity(parsed) {
   return false;
 }
 
-async function probeOperatorIdentity(ctx, page, origin, navResp) {
+async function probeOperatorIdentity(ctx, page, origin, navResp, allowLoopbackProbe) {
   let domObserved = false;
   try {
     domObserved = await page.evaluate(() => Boolean(
@@ -298,7 +299,9 @@ async function probeOperatorIdentity(ctx, page, origin, navResp) {
   if (!ctx?.request || typeof ctx.request.get !== 'function') {
     return { serverObserved: false, reauthRequired: false, probePath: null };
   }
-  for (const probePath of ['/api/auth/session', '/api/diagnostics/display']) {
+  const probePaths = ['/api/auth/session', '/api/diagnostics/display'];
+  if (allowLoopbackProbe) probePaths.push(LOOPBACK_OPERATOR_PROBE);
+  for (const probePath of probePaths) {
     try {
       const probe = await ctx.request.get(origin + probePath, {
         headers: { 'cache-control': 'no-cache' },
@@ -318,10 +321,12 @@ async function probeOperatorIdentity(ctx, page, origin, navResp) {
         if (parsed.authenticated === false || parsed.operatorAuthenticated === false) {
           return { serverObserved: false, reauthRequired: true, authHold: false, probePath };
         }
-        if (explicitOperatorIdentity(parsed)) {
+        const observed = probePath === LOOPBACK_OPERATOR_PROBE
+          ? parsed.schemaVersion === 'awx.chatgpt-oauth.recovery-operation.v1' && typeof parsed.canStart === 'boolean'
+          : explicitOperatorIdentity(parsed);
+        if (observed) {
           return { serverObserved: true, reauthRequired: false, authHold: false, probePath };
         }
-        return { serverObserved: false, reauthRequired: false, authHold: false, probePath };
       }
     } catch { /* probe unavailable */ }
   }
@@ -846,7 +851,8 @@ export async function verifyChatPage(opts, deps = {}) {
         } catch { cookieRead = false; }
       }
       const sessionCookies = cookieNames.filter(name => AUTH_COOKIE_RE.test(name));
-      const identity = await probeOperatorIdentity(ctx, page, opts.target.origin, resp);
+      const allowLoopbackProbe = opts.target.scope === 'loopback' && opts.requireOperatorAuth && sessionCookies.length > 0;
+      const identity = await probeOperatorIdentity(ctx, page, opts.target.origin, resp, allowLoopbackProbe);
       const confirmed = Boolean(cookieRead && sessionCookies.length > 0 && identity.serverObserved);
       report.operatorAuth = {
         status: confirmed ? 'SESSION_REUSED' : (identity.authHold ? 'AUTH_HOLD' : (identity.reauthRequired ? 'REAUTH_REQUIRED' : 'UNAUTHENTICATED')),

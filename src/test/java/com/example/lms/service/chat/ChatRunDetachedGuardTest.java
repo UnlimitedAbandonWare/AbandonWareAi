@@ -5,6 +5,8 @@ import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.web.embedded.tomcat.TomcatServletWebServerFactory;
 import org.springframework.boot.web.servlet.ServletRegistrationBean;
 import org.springframework.boot.web.servlet.context.AnnotationConfigServletWebServerApplicationContext;
@@ -368,8 +370,9 @@ class ChatRunDetachedGuardTest {
         assertTrue(upstreamDisposed.get());
     }
 
-    @Test
-    void detachCancelsTheActualProviderHttpConnection() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void detachAndExplicitStopCancelAnActiveProviderHttpConnection(boolean explicitStop) throws Exception {
         var requestObserved = new java.util.concurrent.CountDownLatch(1);
         var peerClosed = new java.util.concurrent.CountDownLatch(1);
         var requests = new java.util.concurrent.atomic.AtomicInteger();
@@ -406,7 +409,15 @@ class ChatRunDetachedGuardTest {
                 }
             });
             assertTrue(requestObserved.await(8, TimeUnit.SECONDS), "provider received no request");
-            client.disconnect();
+            if (explicitStop) {
+                assertTrue(liveRegistry.cancelExact(88L, run.clientToken()));
+                var stopped = liveRegistry.describeExact(88L, run.clientToken()).orElseThrow();
+                assertEquals(ChatRunRegistry.Status.CANCELLED, stopped.status());
+                assertEquals(0, stopped.outcome().persistenceCount());
+                assertEquals(1, stopped.outcome().terminalEventCount());
+            } else {
+                client.disconnect();
+            }
             assertTrue(worker.get(5, TimeUnit.SECONDS), "worker did not exit through run cancellation");
             assertTrue(peerClosed.await(5, TimeUnit.SECONDS), "provider-side TCP connection stayed open");
             assertEquals(1, requests.get());

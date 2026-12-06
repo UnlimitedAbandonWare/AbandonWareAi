@@ -380,6 +380,25 @@ class StackFitRoutingCasesTest(unittest.TestCase):
     def test_existing_spring_endpoint_does_not_route_to_stack_fit(self):
         self.assertNotEqual(route("Spring 컨트롤러에 엔드포인트 추가")["primary"], "demo1-stack-fit-pushback")
 
+    def test_sol_orchestration_asks_and_three_skill_loadout_cap(self):
+        sol_cases = (
+            ("Coordinate several agents and consolidate their work", "orchestra-synergy"),
+            ("Audit Codex Desktop sessions for failures", "session-friction-audit"),
+            ("웹 에이전트의 조사 난이도와 결과 형식 지정", "symmetric-orchestration"),
+            ('Build a plan using "adapt-web-prompt-effort"', "symmetric-orchestration"),
+            ("swe21 sol orchestration", "swe21-sol-orchestration"),
+        )
+        for ask, expected_intent in sol_cases:
+            with self.subTest(ask=ask):
+                res = route(ask)
+                self.assertEqual(res.get("intent"), expected_intent)
+                self.assertIsNotNone(res.get("primary"))
+                self.assertNotEqual(res.get("status"), "error")
+        t2 = route("extremez overdrive 아키텍처 재설계")
+        effective = t2.get("skillLoadout") or [s for s in (t2.get("primary"), *(t2.get("guards") or []), t2.get("optional")) if s]
+        self.assertLessEqual(len(effective), 3)
+        self.assertIn("demo1-evidence-debugging", t2.get("loadoutDropped") or [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

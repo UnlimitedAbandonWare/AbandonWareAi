@@ -285,6 +285,46 @@ class CodexContract(unittest.TestCase):
         kind, _ = parse_stdout(out)
         self.assertEqual("empty", kind)
 
+    def test_post_tool_use_registers_tool_recovery_next_to_work_guard(self):
+        groups = [group for group in self.cfg["hooks"].get("PostToolUse", [])
+                  if group.get("matcher") == "^Bash$"]
+        self.assertEqual(1, len(groups))
+        hooks = groups[0].get("hooks") or []
+        self.assertTrue(any("agent_work_guard.py" in str(hook.get("commandWindows", ""))
+                            for hook in hooks))
+        recovery = [hook for hook in hooks
+                    if "tool_recovery.py" in str(hook.get("commandWindows", ""))]
+        self.assertEqual(1, len(recovery))
+        hook = recovery[0]
+        self.assertEqual("command", hook.get("type"))
+        self.assertEqual("python3 -B .codex/hooks/tool_recovery.py", hook.get("command"))
+        self.assertEqual(
+            "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\.codex\\hooks\\tool_recovery.py",
+            hook.get("commandWindows"))
+        self.assertEqual(5, hook.get("timeout"))
+        self.assertEqual("Suggesting tool recovery after shell friction",
+                         hook.get("statusMessage"))
+        self.assertGreaterEqual(hook.get("additionalContextLimit", 0), 256)
+        messages = [wired.get("statusMessage") for _, _, _, wired in iter_hooks(self.cfg)
+                    if wired.get("statusMessage")]
+        self.assertEqual(len(messages), len(set(messages)))
+
+    def test_post_tool_use_tool_recovery_hint_contract(self):
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": "rg -n pattern ."},
+                 "tool_response": {"exit_code": 2, "stderr":
+                                   "rg: .\\data\\queue: Access is denied. (os error 5)"},
+                 "tool_use_id": "ct-recovery", "session_id": "ct"}
+        code, out, err = self.hook_run(
+            "Suggesting tool recovery after shell friction", event)
+        self.assertEqual((0, b""), (code, err))
+        kind, payload = parse_stdout(out)
+        self.assertEqual("object", kind)
+        self.assertEqual({"hookSpecificOutput"}, set(payload))
+        context = payload["hookSpecificOutput"]
+        self.assertEqual("PostToolUse", context["hookEventName"])
+        self.assertIn("--glob '!data/**'", context["additionalContext"])
+
     def test_failed_search_offers_advice_without_replacing_output(self):
         event = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
                  "tool_input": {"command": "rg --files scripts"},

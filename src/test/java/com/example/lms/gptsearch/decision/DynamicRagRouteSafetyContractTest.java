@@ -5,6 +5,8 @@ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.Freshness;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.search.TraceStore;
+import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -77,6 +79,35 @@ class DynamicRagRouteSafetyContractTest {
         assertFalse(DynamicRagRoute.WEB_SEARCH_RAG.usesGraph());
         assertTrue(DynamicRagRoute.GRAPH_RAG.usesGraph());
         assertTrue(DynamicRagRoute.HYBRID_AGENTIC_RAG.usesGraph());
+    }
+
+    @Test
+    void routeMetadataAlignsWithTeamCombatCostAndSkillTriggers() {
+        assertEquals(List.of(), DynamicRagRoute.DIRECT_ANSWER.agentRoles());
+        assertEquals(List.of("pre_support", "burst_attack"), DynamicRagRoute.LITE_RAG.agentRoles());
+        assertEquals(List.of("pre_support", "burst_attack", "recovery_swap"),
+                DynamicRagRoute.WEB_SEARCH_RAG.agentRoles());
+        assertEquals(List.of("pre_support", "burst_attack", "parallel_linkage", "recovery_swap"),
+                DynamicRagRoute.GRAPH_RAG.agentRoles());
+        assertEquals(List.of("pre_support", "burst_attack", "parallel_linkage", "defense_verify",
+                        "recovery_swap", "recirculate"),
+                DynamicRagRoute.HYBRID_AGENTIC_RAG.agentRoles());
+
+        assertFalse(DynamicRagRoute.DIRECT_ANSWER.requiresIndependentVerify());
+        assertFalse(DynamicRagRoute.LITE_RAG.requiresIndependentVerify());
+        assertFalse(DynamicRagRoute.WEB_SEARCH_RAG.requiresIndependentVerify());
+        assertFalse(DynamicRagRoute.GRAPH_RAG.requiresIndependentVerify());
+        assertTrue(DynamicRagRoute.HYBRID_AGENTIC_RAG.requiresIndependentVerify());
+
+        assertFalse(DynamicRagRoute.DIRECT_ANSWER.earlyStopOnSufficientEvidence());
+        assertTrue(DynamicRagRoute.LITE_RAG.earlyStopOnSufficientEvidence());
+        assertTrue(DynamicRagRoute.WEB_SEARCH_RAG.earlyStopOnSufficientEvidence());
+        assertFalse(DynamicRagRoute.GRAPH_RAG.earlyStopOnSufficientEvidence());
+        assertFalse(DynamicRagRoute.HYBRID_AGENTIC_RAG.earlyStopOnSufficientEvidence());
+
+        for (DynamicRagRoute route : DynamicRagRoute.values()) {
+            assertEquals(Set.of(401, 403, 429), route.cooldownNonRetryable(), route.name());
+        }
     }
 
     @ParameterizedTest

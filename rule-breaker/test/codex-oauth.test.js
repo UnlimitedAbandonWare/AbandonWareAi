@@ -32,14 +32,14 @@ function fakeChild() {
   return c;
 }
 /** deps whose spawnSyncFn serves gate JSON lines from gateSeq then login status; spawnFn serves execSeq children. */
-function makeDeps({ gateSeq = [OKGATE], loginOut = CHATGPT, gateStderr = '', execSeq = [] } = {}) {
+function makeDeps({ gateSeq = [OKGATE], loginOut = CHATGPT, loginStderr = '', loginExit = 0, gateStderr = '', execSeq = [] } = {}) {
   const calls = { gate: 0, login: 0, exec: 0 };
   const gi = { n: 0 };
   const deps = {
     sleep: async () => undefined, // virtual poll clock: real 30s interval would stall tests
     spawnSyncFn: (cmd) => {
       if (cmd === 'powershell') { calls.gate++; return { stdout: gateSeq[Math.min(gi.n++, gateSeq.length - 1)], stderr: gateStderr, status: 0 }; }
-      calls.login++; return { stdout: loginOut, stderr: '', status: 0 };
+      calls.login++; return { stdout: loginOut, stderr: loginStderr, status: loginExit };
     },
     spawnFn: (cmd, args) => {
       calls.exec++;
@@ -173,6 +173,18 @@ test('login status API key (not ChatGPT) => codex_not_chatgpt_login', async () =
   assert.strictEqual(calls.exec, 0);
 });
 
+test('the native subscription guard rejects negative wording and nonzero login status', async () => {
+  for (const [loginStderr, loginExit] of [['Not logged in using ChatGPT', 0], [CHATGPT, 1]]) {
+    const { deps, calls } = makeDeps({ loginOut: '', loginStderr, loginExit });
+    const result = await run(new CodexOAuthProvider(makeCfg(), deps));
+    assert.strictEqual(result.error, 'codex_not_chatgpt_login');
+    assert.strictEqual(calls.exec, 0);
+  }
+  const { deps, calls } = makeDeps({ loginOut: '', loginStderr: 'Logged in using ChatGPT\r\n' });
+  assert.strictEqual((await run(new CodexOAuthProvider(makeCfg(), deps))).ok, true);
+  assert.strictEqual(calls.exec, 1);
+});
+
 test('gate stdout unparseable => gate_unreadable, stderr never leaks (SEC-07)', async () => {
   const { deps } = makeDeps({ gateSeq: ['this is not json'], gateStderr: 'password=RBDEMO_GATE_123456' });
   const p = new CodexOAuthProvider(makeCfg(), deps);
@@ -183,4 +195,26 @@ test('gate stdout unparseable => gate_unreadable, stderr never leaks (SEC-07)', 
   const g = p.gate();
   assert.strictEqual(g.ok, false);
   assert.ok(!g.info.includes('RBDEMO_GATE_123456'), `gate info leaked stderr: ${g.info}`);
+});
+
+test('Codex timeout rejects a late success and discards its output file', async () => {
+  const { deps } = makeDeps();
+  let file;
+  let stopRequests = 0;
+  deps.spawnFn = (_cmd, args) => {
+    const child = fakeChild();
+    file = args[args.indexOf('--output-last-message') + 1];
+    child.kill = () => {
+      stopRequests++;
+      fs.writeFileSync(file, '{"decision":"accept"}');
+      child.emit('close', 0);
+    };
+    return child;
+  };
+  const result = await run(new CodexOAuthProvider(makeCfg({ timeoutSec: 0.015 }), deps));
+  assert.strictEqual(stopRequests, 1);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.error, 'codex_exec_timeout');
+  assert.strictEqual(result.content, '');
+  assert.strictEqual(fs.existsSync(file), false);
 });

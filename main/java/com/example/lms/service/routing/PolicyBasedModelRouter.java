@@ -294,6 +294,20 @@ public class PolicyBasedModelRouter implements ModelRouter {
             selected = exactRequestedModel(requestedModel, targetMaxTokens);
             selectedKey = requestedModel;
             reason = "explicit_main";
+        } else if (requestedModel != null && !requestedModel.isBlank()
+                && !"auto".equals(requestedModel)
+                && !requestedModel.startsWith("llmrouter.")
+                && !hasBoundMainRoute()
+                && com.example.lms.llm.RequestedModelSelection.isExplicitRequest(requestedModel)
+                && factory != null
+                && (factory.canServeQuietly(requestedModel)
+                        || (!toolsRequired && !com.example.lms.llm.ChatGptOAuthRegistration.isRoute(requestedModel)
+                                && factory.canServeQuietly(com.example.lms.llm.ChatGptOAuthRegistration.route(requestedModel))))) {
+            selectedKey = factory.canServeQuietly(requestedModel)
+                    ? requestedModel
+                    : com.example.lms.llm.ChatGptOAuthRegistration.route(requestedModel);
+            selected = exactRequestedModel(selectedKey, targetMaxTokens);
+            reason = "explicit_preferred_main";
         } else {
             String oauth = !apiFirstEnabled && !toolsRequired && policy != null && policy.complexMainRequest(query, intent)
                     && factory != null ? factory.automaticMainRoute() : null;
@@ -366,6 +380,21 @@ public class PolicyBasedModelRouter implements ModelRouter {
                 }
             }
         }
+        TraceStore.put("selectedModel", selectedKey);
+        if (requestedModel != null && !requestedModel.isBlank()
+                && !"auto".equals(requestedModel)
+                && !requestedModel.startsWith("llmrouter.")
+                && !hasBoundMainRoute()
+                && selectedKey != null && !selectedKey.equals(requestedModel)
+                && !selectedKey.equals(com.example.lms.llm.ChatGptOAuthRegistration.route(requestedModel))
+                && TraceStore.get("fallbackReason") == null) {
+            String fbReason = classifyPreferredFallbackReason(requestedModel);
+            TraceStore.put("llm.gateway.fallbackReason", fbReason);
+            TraceStore.put("fallbackReason", fbReason);
+            TraceStore.put("fallbackCount", 1);
+            TraceStore.put("modelFailureCategory",
+                    com.example.lms.llm.ModelSelectionException.failureCategory(fbReason));
+        }
         com.example.lms.llm.RequestedModelSelection.rememberMainDecision(
                 new com.example.lms.llm.gateway.LlmRouteDecision(requestedModel, selectedKey,
                         null, null, false, reason, targetMaxTokens == null || targetMaxTokens <= 0 ? 1024 : targetMaxTokens));
@@ -374,6 +403,24 @@ public class PolicyBasedModelRouter implements ModelRouter {
         } finally {
             com.example.lms.llm.RequestedModelSelection.mainConstructionModel(priorConstruction);
         }
+    }
+
+    private String classifyPreferredFallbackReason(String requestedModel) {
+        if (isDisallowedChatModel(requestedModel) || looksLikeWrapperLabel(requestedModel)) {
+            return "protocol_unsupported";
+        }
+        if (factory == null) {
+            return "backend_unavailable";
+        }
+        try {
+            if (!factory.canServe(requestedModel)) {
+                return com.example.lms.llm.ChatGptOAuthRegistration.isRoute(requestedModel)
+                        ? "model_unavailable" : "provider_not_configured";
+            }
+        } catch (RuntimeException ex) {
+            return com.example.lms.llm.ModelSelectionException.failure(ex).code();
+        }
+        return "model_unavailable";
     }
 
     private static boolean hasBoundMainRoute() {
@@ -746,6 +793,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
             TraceStore.put("ml.router.requestedModelHash", SafeRedactor.hashValue(requested));
             return selected;
         } catch (RuntimeException failure) {
+            com.example.lms.llm.gateway.LlmResponseTerminalException.rethrowIfPresent(failure);
             var classified = com.example.lms.llm.ModelSelectionException.failure(failure);
             // Construction has no backend invocation. Preserve explicit/typed reasons,
             // including wrapped selection exceptions, but name an unknown build failure accurately.

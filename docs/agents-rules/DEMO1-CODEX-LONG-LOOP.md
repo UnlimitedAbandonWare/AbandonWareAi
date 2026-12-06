@@ -23,7 +23,7 @@
 
 ## 진척 판정
 
-단일 인수 환경의 연속성 계약이 있으면 `--progress-task <taskId>`를 사용한다. 감독기는 목표·제약·필수 영수증을 현재 worktree의 `state.md`에 연결하고 최근 근거와 사용한 검사를 기존 `state.json`에 저장한다. 근거가 두 번 연속 그대로면 다른 가설·최소 재현·독립 검토로 전환한다. 새 관측을 얻거나 실행할 가치가 있는 검사가 있으면 같은 ID에서 계속할 수 있다.
+Desktop 완료 게이트에 등록한 연속성 계약은 같은 worktree에서 `--progress-task <taskId> --progress-session <sessionId> --progress-execution <turnId>`로 감독기에 연결한다. 감독기는 활성 Desktop 턴의 작업·소스 범위·필수 영수증을 저장하고, 재개할 때 같은 바인딩을 확인한다. DONE 전후에는 Desktop과 동일한 수락 검사로 실제 적용 파일의 해시와 필요한 런타임 증거를 확인한다. 작업 ID만 저장된 기존 실행이나 다른 Desktop 턴으로 바뀐 실행은 소유자가 현재 바인딩을 대조할 때까지 보류한다. 근거가 두 번 연속 그대로면 다른 가설·최소 재현·독립 검토로 전환한다.
 
 Desktop Stop 훅과 체크포인트에 바인딩된 감독기가 같은 `remaining[].nextProbe`를 읽는다. 검사 종류(`source-check`, `focused-test`, `isolated-repro`, `independent-review`), 저장소 상대 `path`, 현재 파일의 `sha256`, 실제 소스의 `selector`를 기록한다. 현재 근거나 실행 가능한 다른 검사가 있으면 계속한다. 오래된 preimage, 사라진 심볼, 앞서 사용한 검사, 같은 근거의 재포장은 재개 근거가 되지 않는다. 읽기 전용 작업자는 결과와 검사 제안을 체크포인트 소유자에게 반환한다. 기존 권한·lease·운영·비밀 보호와 사용자 정지 신호를 먼저 적용한다. 가능한 검사가 소진되면 가설을 정리해 독립 검토로 넘기거나 장애와 재개 조건을 남긴다. DONE은 같은 worktree의 `--done-cmd`와 체크포인트 인수 조건을 모두 충족해야 한다.
 

@@ -7,8 +7,11 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import devin_report_gate as gate  # noqa: E402
@@ -29,6 +32,17 @@ class ReportGateTests(unittest.TestCase):
         for item in [path, *path.rglob("*")]:
             if item.exists():
                 os.utime(item, (self.old, self.old))
+
+    def test_explicit_report_uses_format_contract_without_global_scan(self):
+        good = self._write("devin-good", "외부 API: 없음\nAcceptance\nPASS\n") / "report.md"
+        self._write("devin-broken", "bad neighboring report")
+        output = StringIO()
+        with patch.object(gate, "scan", side_effect=AssertionError("global scan called")), redirect_stdout(output):
+            self.assertEqual(gate.main(["--root", str(self.root), "--report",
+                                        good.relative_to(self.root).as_posix()]), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["scope"], "report-format")
+        self.assertTrue(report["ok"])
 
     def _write(self, rel: str, text: str | None) -> Path:
         folder = self.handoff / rel

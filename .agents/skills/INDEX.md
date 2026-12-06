@@ -273,13 +273,13 @@ routes:
       - 'AGENTS.md#Desktop / Mac Mini / Notebook Workspaces'
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
-    status: 'preserved'
-    source: 'agent-prompts/codex_9h_smb_decommission_usage_optimization_goal.md'
+    status: 'archived'
+    source: 'scripts/fixtures/prompts/codex_9h_smb_decommission_usage_optimization_goal.fixture.txt'
     pairedArtifact: 'data/agent-archive/skills/demo1-codex-usage-triage/SKILL.md'
     trigger: >-
-      Use for an explicit Desktop-only SMB decommission and Codex-usage
-      optimization pass; never copy its task-specific /goal into global
-      personal instructions.
+      Historical audit of the Desktop-only SMB decommission /goal deleted by
+      a98f5e8a. The source is a regression fixture. Current work uses the
+      AGENTS.md workspace and verification sections referenced above.
 
   - legacyLocation: 'AGENTS.md#Reusable Prompt Packs:L77'
     legacyTextHash: 'f64240b872b5880e614eb0ac34230cd339c0dbbff5930c3d78a1c7bd550ca0f9'

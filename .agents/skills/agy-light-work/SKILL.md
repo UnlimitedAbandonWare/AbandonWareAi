@@ -24,7 +24,7 @@ description: "Handle scoped Antigravity Desktop support in demo-1, including MCP
 
 ## 지원 작업과 관리 큐
 
-MCP 상태 확인, 작은 도구 개선, 소유한 로컬 서버 복구에는 기존 도구를 사용한다. 상태나 소유권은 `agy_turn_cockpit`으로 확인한다. 서버 재기동 전에는 `focus="eye:server-guard:<port>", check_live=true`로 현재 소유권을 확인한다. 이미 아는 파일의 구간과 해시는 `agy_batch_slice` 한 번으로 확인할 수 있다. 바뀐 입력만 다시 확인하고 범위 안의 검사 결과를 돌려준다.
+MCP 상태 확인, 작은 도구 개선, 소유한 로컬 서버 복구에는 기존 도구를 사용한다. 상태나 소유권은 `agy_turn_cockpit` 및 `python -B scripts/central_exec_coordinator.py status --read-only`로 확인한다. 서버 재기동 전에는 `focus="eye:server-guard:<port>", check_live=true` 또는 `python -B scripts/codex_triage_cli.py spring port-owner --port <port> --json`으로 현재 소유권을 확인한다(`18180` 운영 서버·`caddy.exe` 보호, 로컬 검증은 `dev` `18190` 또는 `agent_port_lease.py` 격리 포트 우선). 이미 아는 파일의 구간과 해시는 `agy_batch_slice` 한 번으로 확인할 수 있다. 바뀐 입력만 다시 확인하고 범위 안의 검사 결과를 돌려준다.
 
 위임 비용이 큰 작은 작업과 워커가 가용하지 않은 상황에서는 원래 권한 안에서 직접 해결할 수 있다. 여러 제품 범위나 독립 병렬 과제가 필요하면 기존 Orchestra 작업·신호에 목표, 확인 근거와 다음 검사 하나를 담아 Codex에 인계한다. Codex가 검토된 계획과 기존 manifest를 재사용하고 SOL 판단·독립 검증과 Devin 작업을 배정한다. 결과는 원래 실행 ID와 함께 회수한다. `401/403/429`는 원래 영수증에 기록한다.
 

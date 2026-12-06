@@ -1549,6 +1549,11 @@ function currentControlSettings(source = "") {
     useRag: dom.useRag?.checked !== false
   };
   if (source) settings.source = source;
+  const ownerScopeId = dom.modelSelect?.dataset.awxControlSettingsOwnerScopeId;
+  if (ownerScopeId) {
+    settings.ownerScopeId = ownerScopeId;
+    settings.sessionId = window.sessionStorage?.getItem(CURRENT_SESSION_STORAGE_KEY) || null;
+  }
   const rescue = dom.googleSearchRescue;
   if (rescue?.dataset.rescueExplicit === "true") {
     settings.googleSearchRescueEnabled = rescue.checked === true;
@@ -1577,8 +1582,7 @@ function storedControlSettings() {
   }
 }
 
-function restoreStoredControlSettings() {
-  const settings = storedControlSettings();
+function restoreStoredControlSettings(settings) {
   if (!settings) return false;
   localControlOverrideActive = settings.source === "user";
   const model = restoredSessionModel(settings);
@@ -9881,7 +9885,12 @@ dom.googleSearchRescue?.addEventListener("change", () => {
   dom.googleSearchRescue.dataset.rescueExplicit = "true";
   handleControlChange();
 });
-document.addEventListener("awx:rescue-owner-verified", () => persistControlSettings(storedControlSettings()?.source));
+document.addEventListener("awx:control-settings-owner-verified", (event) => {
+  restoreStoredControlSettings(event.detail);
+});
+document.addEventListener("awx:rescue-owner-verified", (event) => {
+  if (!event.detail?.ignoreControlDraft) persistControlSettings(storedControlSettings()?.source);
+});
 dom.newChatBtn?.addEventListener("click", () => {
   if (startNewChatSession() && historyPanel?.open) {
     historyPanel.close();
@@ -9902,10 +9911,8 @@ dom.form?.addEventListener("submit", (event) => {
   sendMessage();
 });
 initializeContextSummary();
-if (!restoreStoredControlSettings()) {
-  resetControlSettingsToDefaults();
-  syncControlStatus({ source: "factory" });
-}
+resetControlSettingsToDefaults();
+syncControlStatus({ source: "factory", persist: !storedControlSettings() });
 setComposerBusy(false);
 try {
   const recoveredDraft = sessionStorage.getItem("chat.recoveryDraft");

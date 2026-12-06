@@ -497,6 +497,27 @@ await test('require-operator-auth: fails logged-out or unverified fixtures and p
   assert.equal(postNavCalls, 0);
 });
 
+await test('operator auth uses the protected loopback OAuth status when legacy probes lack identity', async () => {
+  const dir = path.join(ROOT, SELF_TEST_DIR, 'auth-fixture');
+  fs.mkdirSync(dir, { recursive: true });
+  const state = path.join(dir, 'loopback-operator-state.json');
+  fs.writeFileSync(state, JSON.stringify({ cookies: [
+    { name: 'JSESSIONID', value: 'fixture-session', domain: '127.0.0.1', path: '/', httpOnly: true },
+  ], origins: [] }));
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+    '/api/diagnostics/display': Buffer.from(JSON.stringify({ status: 'OK' })),
+    '/api/chatgpt-oauth/recovery': Buffer.from(JSON.stringify({
+      schemaVersion: 'awx.chatgpt-oauth.recovery-operation.v1', state: 'RECOVERY_DISABLED', canStart: false,
+    })),
+  });
+  try {
+    const report = await verifyChatPage(optsFor(base, { storageState: path.relative(ROOT, state), requireOperatorAuth: true }));
+    assert.equal(report.operatorAuth.status, 'SESSION_REUSED');
+    assert.equal(report.operatorAuth.serverObserved, true);
+  } finally { server.close(); }
+});
+
 // Pure compare coverage: no Playwright, no URL — runs under `node --test` too.
 nodeTest('asset sha compare: FRESH/STALE/NO_EXPECTATION without browser or URL', () => {
   const live = sha256(JS_BYTES);

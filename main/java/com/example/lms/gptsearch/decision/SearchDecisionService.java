@@ -49,12 +49,19 @@ public class SearchDecisionService {
             "(?iu)(?:최신|오늘|현재|출처|공식|원문|인용|https?://|교수|소속|프로필|"
                     + "진료|처방|진단|의료|복용|병용|약물|투자|법률|찾아|알아내|확인해|검증해|알려줘|CEO)");
 
+    private static final String ARITHMETIC_OPERAND = "[+-]?\\d{1,12}(?:\\.\\d{1,12})?";
     private static final Pattern SELF_CONTAINED_ARITHMETIC = Pattern.compile(
-            "^[+-]?\\d{1,12}(?:\\.\\d{1,12})?\\s*(?:더하기|빼기|곱하기|나누기|[+*/x×÷−-])\\s*"
-                    + "[+-]?\\d{1,12}(?:\\.\\d{1,12})?\\s*(?:은|는)?\\s*"
+            "^" + ARITHMETIC_OPERAND + "\\s*(?:더하기|빼기|곱하기|나누기|[+*/x×÷−-])\\s*"
+                    + ARITHMETIC_OPERAND + "\\s*(?:은|는)?\\s*"
                     + "(?:(?:의\\s*)?(?:답|값|결과)(?:을|은|는|이)?\\s*)?"
                     + "(?:숫자\\s*(?:한\\s*개)?\\s*(?:로)?\\s*(?:만)?\\s*)?"
                     + "(?:(?:알려|답해|계산해)\\s*줘|(?:얼마|몇)(?:야|이야|인가요)?|=)?\\s*[?!.]*$");
+
+    private static final Pattern SELF_CONTAINED_KOREAN_ARITHMETIC = Pattern.compile(
+            "^" + ARITHMETIC_OPERAND + "\\s*(?:에서\\s*" + ARITHMETIC_OPERAND + "\\s*(?:을|를)\\s*빼면"
+                    + "|에\\s*" + ARITHMETIC_OPERAND + "\\s*(?:을|를)\\s*더하면)"
+                    + "\\s*(?:얼마|몇)(?:야|이야|인가요|입니까)?\\s*[?!.]*"
+                    + "(?:\\s*숫자\\s*만\\s*(?:답해|알려)\\s*(?:줘|주세요)\\s*[?!.]*)?$");
 
     private static final Pattern KOREAN_SEARCH_COMMAND = Pattern.compile(
             "(?:^|\\s)검색(?:해서(?=\\s)|해\\s*(?:줘|주세요)(?=\\s|[.!?]|$)|하라(?=\\s|[.!?]|$)|하여(?=\\s))");
@@ -188,6 +195,7 @@ public class SearchDecisionService {
         if (query == null) return false;
         String trimmed = query.strip();
         return SELF_CONTAINED_ARITHMETIC.matcher(trimmed).matches()
+                || SELF_CONTAINED_KOREAN_ARITHMETIC.matcher(trimmed).matches()
                 || SELF_CONTAINED_GREETING.matcher(trimmed).matches()
                 || SearchVolatilityClassifier.isSocialGreetingOrWellWish(trimmed)
                 || SearchVolatilityClassifier.isSelfContainedInlineTask(trimmed)
@@ -300,6 +308,7 @@ public class SearchDecisionService {
                         explicitLookup, hasFactVerificationIntent(q) || publicEvidence,
                         namedSubject, hasLocalOrRecommendationIntent(q), sessionContext,
                         inferSearchFromGeneralQuestion);
+                traceDynamicRouteMetadata(selection.route());
                 boolean shouldSearch = selection.route() != DynamicRagRoute.DIRECT_ANSWER;
                 if (!shouldSearch) {
                     TraceStore.putIfAbsent("chat.subsystem.legacyWebState", "SKIPPED_BY_POLICY");
@@ -310,6 +319,14 @@ public class SearchDecisionService {
                 return new SearchDecision(shouldSearch, selection.depth(), providers,
                         shouldSearch ? selection.route().limitTopK(k) : k, selection.reason(), selection.route());
         }
+    }
+
+    private static void traceDynamicRouteMetadata(DynamicRagRoute route) {
+        if (route == null) return;
+        TraceStore.put("rag.dynamic.agentRoles", route.agentRoles());
+        TraceStore.put("rag.dynamic.requiresIndependentVerify", route.requiresIndependentVerify());
+        TraceStore.put("rag.dynamic.earlyStopOnSufficientEvidence", route.earlyStopOnSufficientEvidence());
+        TraceStore.put("rag.dynamic.cooldownNonRetryable", route.cooldownNonRetryable());
     }
 
     private static DefinitionIntent classifyDefinition(String query, String normalizedQuery, boolean inferFacts) {
