@@ -116,6 +116,26 @@
     'TASK_STARTED', 'PLAN_UPDATED', 'EVIDENCE_FOUND', 'FILE_CHANGED',
     'TOOL_FAILED', 'VALIDATION_COMPLETED', 'TASK_COMPLETED', 'TASK_CANCELLED'
   ]);
+  const openRagStates = new Set(['STARTED', 'RUNNING', 'WAITING']);
+
+  function latestRagObservation(events) {
+    let start = null;
+    let latest = null;
+    let unboundPredecessor = null;
+    for (const ev of events) {
+      if (ev.actorId !== 'retrieval:rag') continue;
+      if (ev.eventType === 'SEARCH_STARTED') {
+        // Two still-open starts without operation IDs cannot safely share a later terminal event.
+        unboundPredecessor = start && !ev.opIdHash && !start.opIdHash && ev.taskIdHash === start.taskIdHash
+          && openRagStates.has(latest.lifecycleState) ? start : null;
+        start = ev;
+        latest = ev;
+      } else if (!start || (!unboundPredecessor && ev.taskIdHash === start.taskIdHash && ev.opIdHash === start.opIdHash)) {
+        latest = ev;
+      }
+    }
+    return { start, latest, unboundPredecessor };
+  }
 
   function recordExecutionSignal(bubble, rawSignal) {
     if (!bubble) return { ledger: null, added: false };
@@ -123,8 +143,8 @@
     if (!signal) return { ledger: null, added: false };
     const ledger = getOrCreateExecutionLedger(bubble);
     // Merge pre-persistence and final TASK_COMPLETED into the same logical slot
-    if (signal.eventType === 'TASK_COMPLETED' && ledger.events.length > 0) {
-      const prevIdx = ledger.events.findIndex(e => e.eventType === 'TASK_COMPLETED');
+    if (signal.eventType === 'TASK_COMPLETED' && signal.actorId === 'chat:turn') {
+      const prevIdx = ledger.events.findIndex(e => e.eventType === 'TASK_COMPLETED' && e.actorId === signal.actorId);
       if (prevIdx >= 0) {
         const prev = ledger.events[prevIdx];
         if (prev.verdict === signal.verdict && prev.evidenceCount === signal.evidenceCount) {
@@ -138,7 +158,8 @@
     }
     const dedupeKey = signal.seq != null && signal.seq > 0
       ? `${signal.taskIdHash || 'run'}:${signal.seq}:${signal.eventType}:${signal.opIdHash || signal.actorId || ''}:${signal.lifecycleState || ''}`
-      : `${signal.eventType}:${signal.actorId}:${signal.opIdHash || ''}:${signal.targetPath || ''}:${signal.lifecycleState}`;
+      : `${signal.eventType}:${signal.actorId}:${signal.opIdHash || ''}:${signal.targetPath || ''}:${signal.lifecycleState}`
+        + (signal.eventType === 'SEARCH_STARTED' ? `:${signal.verdict || ''}` : '');
     if (ledger.seenKeys.has(dedupeKey)) return { ledger, added: false };
     const wasEvicted = ledger.evictedKeys.delete(dedupeKey);
     if (wasEvicted && ledger.localOmittedCount > 0) {
@@ -148,21 +169,6 @@
     signal._dedupeKey = dedupeKey;
     signal._order = ++ledger.localOrder;
     ledger.events.push(signal);
-    if (ledger.events.length > 64) {
-      let evictIdx = -1;
-      for (let i = 1; i < ledger.events.length - 1; i++) {
-        if (!PINNED_UI_MILESTONES.has(ledger.events[i].eventType)) {
-          evictIdx = i;
-          break;
-        }
-      }
-      const [evicted] = ledger.events.splice(evictIdx > 0 ? evictIdx : 1, 1);
-      if (evicted?._dedupeKey) {
-        ledger.seenKeys.delete(evicted._dedupeKey);
-        ledger.evictedKeys.add(evicted._dedupeKey);
-      }
-      ledger.localOmittedCount = (ledger.localOmittedCount || 0) + 1;
-    }
     ledger.events.sort((a, b) => {
       const aSeq = a.seq != null && a.seq > 0 ? a.seq : Number.MAX_SAFE_INTEGER;
       const bSeq = b.seq != null && b.seq > 0 ? b.seq : Number.MAX_SAFE_INTEGER;
@@ -170,6 +176,19 @@
       if (a._order !== b._order) return a._order - b._order;
       return String(a.actorId).localeCompare(String(b.actorId));
     });
+    if (ledger.events.length > 64) {
+      const { start, latest, unboundPredecessor } = latestRagObservation(ledger.events);
+      const eligible = (ev, i) => i > 0 && i < ledger.events.length - 1 && ev !== start
+        && ev !== latest && ev !== unboundPredecessor;
+      const intermediate = ledger.events.findIndex((ev, i) => eligible(ev, i) && !PINNED_UI_MILESTONES.has(ev.eventType));
+      const evictIdx = intermediate > 0 ? intermediate : ledger.events.findIndex(eligible);
+      const [evicted] = ledger.events.splice(evictIdx, 1);
+      if (evicted?._dedupeKey) {
+        ledger.seenKeys.delete(evicted._dedupeKey);
+        ledger.evictedKeys.add(evicted._dedupeKey);
+      }
+      ledger.localOmittedCount = (ledger.localOmittedCount || 0) + 1;
+    }
     recomputeOrderedLedgerState(ledger);
     return { ledger, added: true };
   }
@@ -177,7 +196,7 @@
   function recomputeOrderedLedgerState(ledger) {
     if (!ledger || !Array.isArray(ledger.events)) return;
     let route = null;
-    let latestNarration = null;
+    let latestNarrationEvent = null;
     let latestPlanRevision = null;
     for (const ev of ledger.events) {
       if (ev.eventType === 'PLAN_UPDATED' && ev.verdict) {
@@ -187,11 +206,12 @@
         }
       }
       if (ev.narration && !(route === 'DIRECT_ANSWER' && ev.eventType === 'PLAN_UPDATED')) {
-        latestNarration = ev.narration;
+        latestNarrationEvent = ev;
       }
     }
     ledger.route = route;
-    ledger.latestNarration = latestNarration;
+    ledger.latestNarration = latestNarrationEvent?.narration || null;
+    ledger.latestNarrationEvent = latestNarrationEvent;
     ledger.latestPlanRevision = latestPlanRevision;
   }
 
@@ -261,11 +281,13 @@
             verdict: ev.verdict || null, reasonCode: ev.reasonCode || null, durationMs: ev.durationMs
           });
         }
-      } else if (ev.eventType === 'TASK_CANCELLED') {
+      } else if (ev.eventType === 'TASK_CANCELLED' && ev.actorId !== 'retrieval:rag') {
         if (ev.verdict === 'detached_guard_expired') out.detachedExpired = true;
         else out.cancelled = true;
       }
     }
+    const search = latestRagObservation(ledger.events).latest;
+    if (search) out.actors.set(search.actorId, search.lifecycleState);
     for (const [actorId, ops] of actorHistory.entries()) {
       const latest = ops[ops.length - 1];
       const hadPriorFailure = ops.length > 1 && ops.slice(0, -1).some(o => o.state === 'FAILED' || o.state === 'SKIPPED');
@@ -335,6 +357,7 @@
     } else {
       commentary.hidden = true;
     }
+    syncCurrentSearchNarration(view, ledger);
     const hasActivity = digest.operations.length > 0
       || digest.files.length > 0
       || digest.validations.length > 0
@@ -540,7 +563,20 @@
     const retrievalWasPrimary = view.step === 'search' || view.phase === 'retrieving';
     const status = outcome && !searching ? (retrievalWasPrimary ? outcome[1] : `${label} · ${outcome[1]}`) : label;
     if (view.status.textContent !== status) view.status.textContent = status;
+    syncCurrentSearchNarration(view, executionLedgers.get(view.bubble));
     try { window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view); } catch {}
+  }
+
+  function syncCurrentSearchNarration(view, ledger) {
+    const event = ledger?.latestNarrationEvent;
+    if (event?.eventType !== 'SEARCH_STARTED') return;
+    const reportedPhase = observedPhases.get(event.verdict);
+    const phaseMatches = reportedPhase ? view.phase === reportedPhase
+      : ['retrieving', 'searching', 'expanding'].includes(view.phase);
+    const latest = latestRagObservation(ledger.events).latest;
+    const current = phaseMatches && (event.actorId !== 'retrieval:rag' || openRagStates.has(latest?.lifecycleState))
+      && (view.phase === 'expanding' || !view.bubble.dataset.waitSearchOutcome);
+    view.codexUi.commentary.hidden = !current;
   }
 
   function syncStop(view) {
@@ -789,6 +825,7 @@
       && digest.operations.length === 0
       && digest.files.length === 0
       && digest.validations.length === 0
+      && digest.searches === 0
       && !silentDrop
       && digest.omittedCount === 0;
     if (quietDirect) return;
@@ -801,8 +838,11 @@
       else view.panel.append(section);
     }
     section.replaceChildren();
-    if (digest.narration) {
-      detailRow(section, '작업 판단 요약', [digest.narration]);
+    const searchNotices = ledger.events.filter(ev => ev.eventType === 'SEARCH_STARTED' && ev.narration)
+      .map(ev => ev.narration).slice(-8);
+    const notices = [...new Set([...searchNotices, digest.narration].filter(Boolean))];
+    if (notices.length) {
+      detailRow(section, '작업 당시 안내', notices);
     }
     if (digest.planRevision && digest.planRevision !== digest.narration) {
       detailRow(section, '근거 기반 계획 보강', [digest.planRevision]);
@@ -821,9 +861,11 @@
       detailRow(section, '총괄 합성 요약', synthLines);
     }
     if (digest.actors.size > 0) {
-      detailRow(section, '실행 주체별 상태', Array.from(digest.actors.entries()).map(
-        ([actorId, stateCode]) => `${formatActorLabel(actorId)} · ${lifecycleLabels.get(stateCode) || stateCode}`
-      ));
+      detailRow(section, '실행 주체별 상태', Array.from(digest.actors.entries()).map(([actorId, stateCode]) => {
+        const searchUnresolved = actorId === 'retrieval:rag' && openRagStates.has(stateCode);
+        const state = searchUnresolved ? '시작 기록 (종료 미관측)' : (lifecycleLabels.get(stateCode) || stateCode);
+        return `${formatActorLabel(actorId)} · ${state}`;
+      }));
     }
     if (digest.operations.length > 0) {
       detailRow(section, '도구·하위 에이전트 결과', digest.operations.slice(0, 8).map(op => {

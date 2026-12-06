@@ -26,9 +26,9 @@
     <script defer src="/js/chat-signature-fx.js?v=20261128"></script>
     <script defer src="/js/chat-evidence-graph.js?v=awx-interface-followup-20261203b"></script>
   <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
-  <script defer src="/js/chat.js?v=chat-send-fix-20261202b"></script>
+  <script defer src="/js/chat.js?v=chat-home-default-20261206"></script>
   <script defer src="/js/chat-mechanism-map.js?v=chat-send-fix-20261202"></script>
-  <script defer src="/js/chat-progress-view.js?v=awx-interface-followup-20261203"></script>
+  <script defer src="/js/chat-progress-view.js?v=chat-search-display-20261206"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-display-bridge.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-device-hub.js?v=home-hub-20261206c"></script>
@@ -552,9 +552,9 @@
                 <label class="composer-strategy">
                     <span class="sr-only">실행 전략</span>
                     <select id="executionModeSelect" aria-label="실행 전략" aria-describedby="execution-mode-help">
-                        <option value="AUTO" selected>자동</option>
+                        <option value="AUTO">자동</option>
                         <option value="STRIKE">빠르게</option>
-                        <option value="SELF_ASK">추가 검색</option>
+                        <option value="SELF_ASK" selected>추가 검색</option>
                     </select>
                 </label>
                 <div class="composer-submit">
@@ -570,6 +570,6 @@
 </main>
 <!-- === Scripts -->
 
-<script defer src="/js/chat-settings-bridge.js?v=chat-send-fix-20261202"></script>
+<script defer src="/js/chat-settings-bridge.js?v=chat-home-default-20261206"></script>
 </body>
 </html>

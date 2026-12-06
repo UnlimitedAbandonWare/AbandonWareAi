@@ -119,6 +119,12 @@ def _default_profiles(primary_model: str) -> dict[str, AgentCapabilityProfile]:
             dur_p50_sec=360.0, dur_p90_sec=750.0, tokens_mean=850_000.0, effective_n=3.0,
             stats={"attack": 86.0, "burst": 82.0, "defense": 88.0, "synergy": 72.0, "support": 65.0},
         ),
+        "agy:gemini-4-carbon-high": AgentCapabilityProfile(
+            agent_id="agy:gemini-4-carbon-high", agent_family="agy", model="gemini-4-carbon-high",
+            role_archetype="commander", alpha=4.5, beta=1.0, cooldown_alpha=5.5, cooldown_beta=1.0,
+            dur_p50_sec=180.0, dur_p90_sec=360.0, tokens_mean=260_000.0, effective_n=3.0,
+            stats={"attack": 84.0, "support": 82.0, "attack_speed": 72.0, "synergy": 88.0, "defense": 85.0},
+        ),
         "agy:gemini-4-hydrogen-xhigh": AgentCapabilityProfile(
             agent_id="agy:gemini-4-hydrogen-xhigh", agent_family="agy", model="gemini-4-hydrogen-xhigh",
             role_archetype="support", alpha=4.0, beta=1.0, cooldown_alpha=6.0, cooldown_beta=1.0,

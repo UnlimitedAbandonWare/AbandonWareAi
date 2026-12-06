@@ -93,6 +93,61 @@ class ChatApiControllerEvidenceIntegrityTest {
     }
 
     @Test
+    void claimBindingHoldDoesNotReportWorkflowWithheldEvidenceAsLost() {
+        var projection = Projection.failClosed(null);
+        var snapshot = ChatApiController.freezePublicAnswer(result(List.of()), BODY, false, projection);
+        var workflowFacts = Map.<String, Object>of(
+                "finalAnswer.presentationHeld", projection.held(),
+                "finalAnswer.releaseStatus", "HOLD",
+                "finalAnswer.releaseReason", "claim_source_binding_unresolved",
+                "factVerifier.corrective.stopReason", "partial_exact_citation_rejected",
+                "chat.evidence.deliveryState", "PROMOTED_WITHHELD_AT_RELEASE",
+                "rag.lineage.retrievedCount", 4,
+                "rag.lineage.promptEvidenceCount", 1,
+                "prompt.citableEvidenceCount", 1);
+
+        var receipt = ChatApiController.capturePublicAnswerTrace(workflowFacts, snapshot.evidence(),
+                snapshot.evidenceWithdrawn(), "fixture", true, 40, null);
+
+        var facts = AnswerExecutionTrace.decode(receipt.encode()).facts();
+        assertFalse(snapshot.evidenceWithdrawn());
+        assertTrue(snapshot.evidence().isEmpty());
+        assertEquals("WITHDRAWN_BY_POLICY", facts.get("rag.lineage.status"));
+        assertEquals("WITHHELD_BY_POLICY", facts.get("rag.lineage.verdict"));
+        assertEquals("VERIFICATION_RELEASE", facts.get("rag.lineage.firstBrokenStage"));
+        assertEquals("none", facts.get("rag.lineage.dropReason"));
+        assertEquals(false, facts.get("rag.lineage.silentDrop"));
+        assertEquals("HOLD", facts.get("finalAnswer.releaseStatus"));
+        assertEquals("claim_source_binding_unresolved", facts.get("finalAnswer.releaseReason"));
+        assertEquals("partial_exact_citation_rejected", facts.get("factVerifier.corrective.stopReason"));
+        assertEquals("PROMOTED_WITHHELD_AT_RELEASE", facts.get("chat.evidence.deliveryState"));
+        assertEquals(4L, facts.get("rag.lineage.retrievedCount"));
+        assertEquals(1L, facts.get("rag.lineage.promptEvidenceCount"));
+        assertEquals(0L, facts.get("rag.lineage.finalPublicCount"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void deliveryStateAloneDoesNotHideAnUnexplainedLineageGap(int progression) {
+        int promptCount = progression == 0 ? 0 : 1;
+        int promotedCount = progression == 2 ? 1 : 0;
+        var workflowFacts = Map.<String, Object>of(
+                "finalAnswer.presentationHeld", false,
+                "finalAnswer.releaseAllowed", true,
+                "chat.evidence.deliveryState", "PROMOTED_WITHHELD_AT_RELEASE",
+                "rag.lineage.retrievedCount", 4,
+                "rag.lineage.promptEvidenceCount", promptCount,
+                "prompt.citableEvidenceCount", promotedCount);
+        var receipt = ChatApiController.capturePublicAnswerTrace(workflowFacts,
+                List.of(), false, "fixture", true, 40, null);
+
+        assertEquals(true, receipt.facts().get("rag.lineage.silentDrop"));
+        assertEquals("LINEAGE_INCOMPLETE", receipt.facts().get("rag.lineage.status"));
+        assertEquals(List.of("PRE_PROMPT_FILTER", "PROMOTION", "VERIFICATION_RELEASE").get(progression),
+                receipt.facts().get("rag.lineage.firstBrokenStage"));
+    }
+
+    @Test
     void preservesDeliveredSourceLanesAndGenuineDirectModelAnswers() {
         var delivered = result(List.of(source("W1", "schedule"),
                 new RagEvidenceMetadata("V1", "VECTOR", "Schedule excerpt", "https://example.org/vector", null, null, null, 1, null, null),

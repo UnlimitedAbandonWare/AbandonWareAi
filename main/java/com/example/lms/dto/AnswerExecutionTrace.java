@@ -486,9 +486,12 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                 out.put("lifecycleState", ls);
             }
             for (String key : List.of("actorId", "operationIdHash", "verdict")) {
-                if (row.get(key) instanceof String v && v.matches("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
-                        && v.equals(SafeRedactor.traceLabel(v.replace(':', '.')))) {
-                    out.put(key, v);
+                if (!(row.get(key) instanceof String value) || !value.matches("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")) {
+                    continue;
+                }
+                String labelForRedaction = value.replace(':', '.');
+                if (labelForRedaction.equals(SafeRedactor.traceLabel(labelForRedaction))) {
+                    out.put(key, value);
                 }
             }
             for (String key : List.of("count", "durationMs")) {

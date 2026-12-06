@@ -92,6 +92,7 @@
     'presencePenalty', 'maxTokens', 'useWebSearch', 'alwaysSearchNaverBrave', 'ragAnswerPolicy',
     'customInstructions', 'responseTone', 'responseLength', 'responseLanguage', 'memoryMode', 'chatTraceEnabled']);
   const CACHE_KEY = 'awx.settings.v2.preferences';
+  const CONTROL_SETTINGS_KEY = 'chat.controlSettings';
   function validatePreferences(value) {
     if (!isRecord(value)) throw new Error('설정은 객체여야 합니다.');
     const clean = {};
@@ -205,6 +206,7 @@
     const send = doc.getElementById('sendBtn');
     let baseline = null, pending = {}, applying = false, catalogReady = controls.model.dataset.awxModelCatalogHydrated === 'true', generation = 0, ready = false, saving = false, requestedState = 'loading';
     let editRevision = 0;
+    let executionEditRevision = 0;
     let successorCatalogRefresh = -1;
     let saveNeedsFreshBaseline = false;
     const edited = new Set();
@@ -242,10 +244,22 @@
       if (!control) return baseline?.effective?.[key];
       return BOOLEAN_KEYS.includes(key) ? control.checked : control.value;
     }
+    const preferenceValue = (snapshot, key) => key === 'executionMode' ? snapshot.overrides[key] : snapshot.effective[key];
+    function retireSavedExecutionDraft(owner, mode) {
+      edited.delete('executionMode');
+      delete controls.executionMode.dataset.executionModeEdited;
+      try {
+        const draft = JSON.parse(win.sessionStorage.getItem(CONTROL_SETTINGS_KEY) || 'null');
+        if (owner && draft?.ownerScopeId === owner && draft.sessionId === null && draft.executionMode === mode) {
+          draft.executionModeEdited = false;
+          win.sessionStorage.setItem(CONTROL_SETTINGS_KEY, JSON.stringify(draft));
+        }
+      } catch { /* Draft storage is optional after the server acknowledges the save. */ }
+    }
     function reportCurrentSettings() {
       // Automatic routing ignores the concrete model currently shown in the picker.
       const bothAuto = controls.modelSelectionMode.value === 'auto' && baseline.effective.modelSelectionMode === 'auto';
-      if ([...edited].some(key => controls[key] && (key !== 'model' || !bothAuto) && controlValue(key) !== baseline.effective[key])) {
+      if ([...edited].some(key => controls[key] && (key !== 'model' || !bothAuto) && controlValue(key) !== preferenceValue(baseline, key))) {
         message('conversation-edited', '이 대화의 설정이 변경되었습니다. 새 대화에도 적용하려면 개인 기본값으로 저장하세요.');
       } else if (freshSession()) {
         message('server-applied', '기본 설정을 불러왔습니다.');
@@ -432,7 +446,7 @@
       const priorScope = ownerScope?.dataset.rescueOwnerScopeId;
       if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
       try {
-        draft = JSON.parse(win.sessionStorage.getItem('chat.controlSettings') || 'null');
+        draft = JSON.parse(win.sessionStorage.getItem(CONTROL_SETTINGS_KEY) || 'null');
       } catch { /* malformed stored controls grant no preference override */ }
       const fresh = freshSession();
       if (fresh) { gate('loading'); message('server-loading','서버 개인 설정 확인 중'); }
@@ -445,11 +459,17 @@
         else delete controls.model.dataset.awxControlSettingsOwnerScopeId;
         const draftMatches = Boolean(value.ownerScopeId && draft?.ownerScopeId === value.ownerScopeId
           && draft.sessionId === session);
-        if (draftMatches && draft.source === 'user' && !edited.size) {
+        const userDraft = draftMatches && draft.source === 'user';
+        const draftExecution = userDraft && !edited.has('executionMode')
+          && draft.executionModeEdited !== false && selectable(controls.executionMode, draft.executionMode);
+        const restoreDraft = userDraft && !edited.size;
+        if (restoreDraft) {
           for (const key of KEYS) {
+            if (key === 'executionMode' && (!draftExecution || draft.executionModeEdited !== true)) continue;
             if (controls[key] && key !== 'googleSearchRescueEnabled' && Object.hasOwn(draft, key)) edited.add(key);
           }
-          doc.dispatchEvent(new win.CustomEvent('awx:control-settings-owner-verified', { detail:draft }));
+          const detail = draftExecution ? draft : { ...draft, executionMode: undefined };
+          doc.dispatchEvent(new win.CustomEvent('awx:control-settings-owner-verified', { detail }));
         }
         applyTrace(value.overrides.chatTraceEnabled);
         if (trace) trace.disabled = !value.ownerScopeId;
@@ -475,10 +495,21 @@
           edited.add('googleSearchRescueEnabled');
         }
         doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified', {
-          detail:{ignoreControlDraft:Boolean(draft && !draftMatches && !edited.size)}
+          detail:{ignoreControlDraft:Boolean((draft && !draftMatches && !edited.size) || (draftExecution && !restoreDraft))}
         }));
         if (!fresh || !freshSession()) { gate(requestedState); return; }
         pending = Object.fromEntries(KEYS.filter(key => controls[key] && !edited.has(key) && Object.hasOwn(value.effective,key)).map(key => [key,value.effective[key]]));
+        if (draftExecution && !edited.has('executionMode')) {
+          pending.executionMode = draft.executionMode;
+          if (draft.executionModeEdited === true) {
+            controls.executionMode.dataset.executionModeEdited = 'true';
+            edited.add('executionMode');
+          }
+        } else if (doc.body?.dataset.chatSurface === 'web' && pending.executionMode === 'AUTO'
+            && value.sources.executionMode === 'FACTORY' && !Object.hasOwn(value.overrides, 'executionMode')) {
+          const initial = Array.from(controls.executionMode.options).find(option => option.defaultSelected);
+          if (initial && selectable(controls.executionMode, initial.value)) pending.executionMode = initial.value;
+        }
         applyAvailable();
       } catch { if (ticket === generation && sessionIdentity() === session) {
         if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
@@ -498,6 +529,7 @@
       // intent key also persists through the owner-scoped CAS PATCH queue.
       edited.add(key); delete pending[key];
       editRevision++;
+      if (key === 'executionMode') executionEditRevision++;
       if ((event.isTrusted === true || event.detail?.explicitModelChoice === true) && INTENT_KEYS.has(key))
         queueIntent(key, controlValue(key));
       if (baseline && catalogReady) {
@@ -537,13 +569,20 @@
       const selection = Object.fromEntries(KEYS.filter(key => controls[key]).map(key => [key, controlValue(key)]));
       const changed = [...edited];
       const ticket = generation, submittedEdit = editRevision;
+      const submittedExecutionEdit = executionEditRevision;
       const ownerScopeId = baseline.ownerScopeId;
+      const retireExecutionDraft = current => {
+        if (submittedExecutionEdit === executionEditRevision && freshSession() && changed.includes('executionMode')
+            && selection.executionMode === current.overrides.executionMode) {
+          retireSavedExecutionDraft(current.ownerScopeId, selection.executionMode);
+        }
+      };
       saving = true; save.disabled = true;
       try {
         const current = saveNeedsFreshBaseline ? await readPreferences(win) : baseline;
         if (ticket !== generation) return;
         if (ownerScopeId && current.ownerScopeId !== ownerScopeId) { void begin(); return; }
-        const set = Object.fromEntries(changed.filter(key => Object.hasOwn(selection, key) && selection[key] !== current.effective[key])
+        const set = Object.fromEntries(changed.filter(key => Object.hasOwn(selection, key) && selection[key] !== preferenceValue(current, key))
           .map(key => [key, selection[key]]));
         if (selection.modelSelectionMode === 'auto') delete set.model;
         if (Object.hasOwn(set, 'model') || Object.hasOwn(set, 'modelSelectionMode')) {
@@ -555,6 +594,7 @@
           baseline = current;
           saveNeedsFreshBaseline = false;
           syncDefaultChecked(current);
+          retireExecutionDraft(current);
           message('server-unchanged','저장할 설정 변경이 없습니다.');
           return;
         }
@@ -563,6 +603,7 @@
         saveNeedsFreshBaseline = false;
         baseline = saved;
         syncDefaultChecked(saved);
+        retireExecutionDraft(saved);
         if (submittedEdit !== editRevision && KEYS.some(key => controls[key] && controlValue(key) !== selection[key])) {
           message('server-saved-earlier','저장을 누를 때의 선택을 저장했습니다. 이후 변경은 이 대화에만 적용됩니다.');
         } else {

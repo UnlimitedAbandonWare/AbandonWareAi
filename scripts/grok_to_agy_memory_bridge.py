@@ -433,58 +433,22 @@ def build_rule_content(sessions, topics, obs, prompts):
         "",
         "<!-- BEGIN GROKBOT-SESSION-MEMORY-FOR-AGY -->",
         "# GrokBot Session Memory Bridge for Antigravity CLI",
-        f"<!-- Synced: {now_str} | Sessions: {len(sessions)} | Topics: {len(topics)} -->",
+        f"<!-- Synced: {now_str} | Sessions: {len(sessions)} | Topics: {len(topics)} | Prompts: {len(prompts)} -->",
         "> Recall-only snapshot (never current truth); re-verify live files & `data/agent-handoff/LIVE_STATE.md` before acting.",
         "",
-        "## GrokBot Standing Context & Shared Memory",
-        f"- GrokBot and Antigravity CLI share the Project Root: `{ROOT}`.",
-        "- GrokBot sessions are indexed and accessible via `scripts/grok_to_agy_memory_bridge.py`.",
-        "- Full memory catalog: `docs/GROKBOT_MEMORY_INDEX.md` and `data/agent-handoff/grokbot/sessions_index.json`.",
+        "## Standing Context & On-Demand Index",
+        f"- Shared Project Root: `{ROOT}`.",
+        "- Episodic sessions, historical topics, and prompt excerpts stay in the on-demand index (`data/agent-handoff/grokbot/sessions_index.json`, `docs/GROKBOT_MEMORY_INDEX.md`), not in `always_on`.",
+        "- Current authority & caps: `data/agent-handoff/LIVE_STATE.md` and `AGENTS.md`.",
         "",
-        "## Key Topic Knowledge (Inherited from GrokBot)",
-        "- **ATT GraphRAG / CTX**: Codex owns ATT-0 through ATT-6 product code; assist tools produce handoffs only.",
-        "- **AutoGrade B Assist**: B00 registered; Codex owns B02 search failure repair.",
-        "- **Jev Gateway ZDR**: Default OFF; Hobby 403 plan gate handled via offline mock fixtures.",
-        "- **ma312in / Adaptive Wait**: ChatWorkflow & timeout layers split; Codex owns product Java; Grok/agy assists via diagnostic probes.",
-        "- **Clean MAX-PUSH Dynamic Rail** (2026-10-11 종료): Tools-only dynamic push rail; product Java stays with Codex.",
-        "- **Agent Port Lease**: Dynamic port acquire/release (`demo1-agent-port-lease`).",
-        "- **RTX 3090**: Hardware resolved 2026-09-24. Local GPU lane available for heavy local runs; model priority stays AUTH > API > local fallback (`LIVE_STATE.md`).",
-        "",
-        "## GrokBot Recent High-Impact Sessions",
-    ]
-
-    kept_sessions = []
-    for s in sessions:
-        title = (s.get("title") or "").strip()
-        summary = (s.get("last_turn_summary") or s.get("summary") or "").strip()
-        is_uuid_title = (len(title) == 36 and title.count("-") == 4
-                         and all(ch in "0123456789abcdefABCDEF-" for ch in title))
-        if (not title or is_uuid_title) and not summary:
-            continue
-        kept_sessions.append((s, summary[:80]))
-        if len(kept_sessions) >= 6:
-            break
-    for s, summary in kept_sessions:
-        updated = s["updated_at"][:10] if s["updated_at"] else ""
-        lines.append(f"- `[{updated}]` **{s['title']}** (`{s['id']}`): {summary}")
-
-    if prompts:
-        lines.extend([
-            "",
-            f"- Prompt history excerpts ({len(prompts)} indexed) live on-demand in `docs/GROKBOT_MEMORY_INDEX.md` (`grok_to_agy_memory_bridge.py prompts`).",
-        ])
-
-    lines.extend([
-        "",
-        "## Quick Retrieval Commands for agy",
-        "- Search Grok sessions/topics/asks: `python -B scripts/grok_to_agy_memory_bridge.py search <query>`",
-        "- Show session details: `python -B scripts/grok_to_agy_memory_bridge.py show <id>`",
-        "- List recent user asks: `python -B scripts/grok_to_agy_memory_bridge.py prompts [--limit N]`",
-        "- Sync fresh Grok turns: `python -B scripts/grok_to_agy_memory_bridge.py sync`",
+        "## Quick Retrieval Commands",
+        "- Search Grok index: `python -B scripts/grok_to_agy_memory_bridge.py search <query>`",
+        "- Scoped primer: `python -B scripts/grokbot_memory_primer.py --task-id <id> --path <repo-rel> --query <kw>`",
+        "- Show session / asks: `python -B scripts/grok_to_agy_memory_bridge.py show <id>` | `prompts [--limit N]`",
+        "- Incremental sync: `python -B scripts/grok_to_agy_memory_bridge.py sync --incremental`",
         "<!-- END GROKBOT-SESSION-MEMORY-FOR-AGY -->",
         "",
-    ])
-
+    ]
     return "\n".join(lines)
 
 def run_sync(incremental=False, window_hours=24):
@@ -565,6 +529,7 @@ def run_sync(incremental=False, window_hours=24):
     rule_text = build_rule_content(sessions, topics, obs, prompts)
     _write_text_atomic(OUTPUT_RULE, rule_text)
     print(f"[bridge] Wrote Antigravity CLI Rule: {OUTPUT_RULE}")
+    stats["totalElapsedSeconds"] = round(time.time() - t0, 3)
 
     return sessions, topics, obs, stats
 

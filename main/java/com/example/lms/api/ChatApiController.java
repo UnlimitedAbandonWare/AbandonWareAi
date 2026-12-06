@@ -7158,11 +7158,15 @@ public class ChatApiController {
             long elapsedMs, Long controllerFirstBodyMs) {
         var observedTrace = new java.util.LinkedHashMap<>(base);
         for (String key : List.of("finalAnswer.evidenceReleaseState", "finalAnswer.presentationReason",
+                "finalAnswer.releaseStatus", "finalAnswer.releaseReason",
                 "rag.evidence.promotion.disabledReason", "rag.lineage.recoveryAction")) {
             if (TraceStore.get(key) instanceof String value) observedTrace.put(key, value);
         }
         if (TraceStore.get("rag.lineage.unattributedCombinedSubset") instanceof Boolean unattr) {
             observedTrace.put("rag.lineage.unattributedCombinedSubset", unattr);
+        }
+        if (TraceStore.get("finalAnswer.presentationHeld") instanceof Boolean held) {
+            observedTrace.put("finalAnswer.presentationHeld", held);
         }
         for (String key : List.of("rag.lineage.retrievedCount", "rag.lineage.graphRetrievedCount",
                 "rag.lineage.promptEvidenceCount")) {
@@ -7192,7 +7196,14 @@ public class ChatApiController {
                         intMetric(observedTrace.get("rag.evidence.promotion.promotedCount"), fallbackPromotedCount))
                 : -1;
         boolean unattributedCombinedSubset = Boolean.TRUE.equals(observedTrace.get("rag.lineage.unattributedCombinedSubset"));
-        boolean policyWithheld = evidenceWithdrawn || unattributedCombinedSubset;
+        boolean withheldInWorkflow = !unattributedCombinedSubset && finalCount == 0
+                && promptEvidenceCount > 0 && promotedCitableCount > 0
+                && Boolean.TRUE.equals(observedTrace.get("finalAnswer.presentationHeld"))
+                && "HOLD".equals(observedTrace.get("finalAnswer.releaseStatus"))
+                && "claim_source_binding_unresolved".equals(observedTrace.get("finalAnswer.releaseReason"))
+                && "PROMOTED_WITHHELD_AT_RELEASE".equals(observedTrace.get("chat.evidence.deliveryState"));
+        boolean withdrawnByPolicy = evidenceWithdrawn || withheldInWorkflow;
+        boolean policyWithheld = withdrawnByPolicy || unattributedCombinedSubset;
         boolean promptGap = retrievedCount > 0 && promptEvidenceCount == 0 && !policyWithheld;
         boolean promotionGap = retrievedCount > 0 && promptEvidenceCount > 0 && promotedCitableCount == 0 && finalCount == 0 && !policyWithheld;
         boolean finalGap = retrievedCount > 0 && finalCount == 0 && !policyWithheld && !promotionGap;
@@ -7220,7 +7231,7 @@ public class ChatApiController {
         boolean retrievalUnobserved = ragUsed && retrievedCount == 0 && finalCount == 0
                 && !policyWithheld && observedTrace.get("rag.lineage.retrievedCount") == null;
         String firstBrokenStage = evidenceWithdrawn ? "PUBLIC_FREEZE"
-                : (unattributedCombinedSubset ? "VERIFICATION_RELEASE"
+                : (withheldInWorkflow || unattributedCombinedSubset ? "VERIFICATION_RELEASE"
                         : (promptGap ? "PRE_PROMPT_FILTER"
                                 : (promotionGap ? "PROMOTION"
                                         : (lineageMismatch || graphEvidenceDropped || finalGap ? "VERIFICATION_RELEASE"
@@ -7231,11 +7242,11 @@ public class ChatApiController {
                                 : (promotionGap ? "prompt_evidence_not_promoted"
                                         : (finalGap ? "retrieved_missing_from_final_answer"
                                                 : (unattributedCombinedSubset ? "combined_subset_unattributed_withheld" : "none")))));
-        String lineageStatus = evidenceWithdrawn ? "WITHDRAWN_BY_POLICY"
+        String lineageStatus = withdrawnByPolicy ? "WITHDRAWN_BY_POLICY"
                 : (unattributedCombinedSubset ? "WITHHELD_UNATTRIBUTED_SUBSET"
                         : (silentDrop ? "LINEAGE_INCOMPLETE"
                                 : (retrievedCount > 0 && finalCount > 0 ? "VERIFIED_END_TO_END" : "NO_EXTERNAL_RETRIEVAL")));
-        String lineageVerdict = evidenceWithdrawn ? "WITHHELD_BY_POLICY"
+        String lineageVerdict = withdrawnByPolicy ? "WITHHELD_BY_POLICY"
                 : (unattributedCombinedSubset ? "WITHHELD_UNATTRIBUTED_SUBSET"
                         : (promptGap ? "PROMPT_EVIDENCE_GAP"
                                 : (promotionGap ? "PROMOTION_EVIDENCE_GAP"

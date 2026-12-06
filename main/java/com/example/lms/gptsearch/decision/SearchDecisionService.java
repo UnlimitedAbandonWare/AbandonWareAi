@@ -541,12 +541,29 @@ public class SearchDecisionService {
         boolean privacyBlocked = query != null && (com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)
                 || com.example.lms.service.guard.SensitiveTopicDetector.isSensitiveText(query));
         boolean explicitTextOptOut = isExplicitAutoSearchOptOut(query);
-        if (privacyBlocked || explicitTextOptOut) {
+        boolean explicitConstraintNoWeb = (mode == null || mode == SearchMode.AUTO)
+                && constraint != null
+                && constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.FORBIDDEN
+                && constraint.ragConstraint() != RoutingConstraintDecision.TriConstraint.REQUIRED;
+        if (privacyBlocked || explicitTextOptOut || explicitConstraintNoWeb) {
             traceDynamicRouteMetadata(DynamicRagRoute.DIRECT_ANSWER);
             recordSkippedWebSearchTrace();
-            String blockReason = explicitTextOptOut ? "explicit_no_search_opt_out" : "self_contained_task";
+            String blockReason = (explicitTextOptOut
+                    || (explicitConstraintNoWeb && constraint.decisionReasons().contains("USER_EXPLICIT_NO_SEARCH")))
+                    ? "explicit_no_search_opt_out"
+                    : (explicitConstraintNoWeb && constraint.contextRequired() ? "session_context" : "self_contained_task");
             return new PublicChatDecision(new SearchDecision(false, SearchDecision.Depth.LIGHT, base.providers(),
                     base.topK(), blockReason, DynamicRagRoute.DIRECT_ANSWER, constraint), DynamicRagRoute.DIRECT_ANSWER);
+        }
+        if ((mode == null || mode == SearchMode.AUTO)
+                && (isSelfContainedStandardCodeExample(query) || isSelfContainedCreativeOrQuotedOrResetTurn(query))) {
+            traceDynamicRouteMetadata(DynamicRagRoute.DIRECT_ANSWER);
+            recordSkippedWebSearchTrace();
+            String directReason = isSelfContainedStandardCodeExample(query)
+                    ? "self_contained_coding_example" : "self_contained_task";
+            return new PublicChatDecision(new SearchDecision(false, base.depth(), base.providers(),
+                    base.topK(), directReason, DynamicRagRoute.DIRECT_ANSWER, constraint),
+                    DynamicRagRoute.DIRECT_ANSWER);
         }
         if (mode != null && mode != SearchMode.AUTO) {
             if (!base.shouldSearch()) {
@@ -608,6 +625,51 @@ public class SearchDecisionService {
         TraceStore.put("chat.routing.constraint.noSourceMutation", !c.sourceMutationAllowed());
     }
 
+    private static final Pattern STANDARD_LANGUAGE_CUE = Pattern.compile(
+            "(?iu)(?:(?<![A-Za-z0-9_])(?:java(?:\\s*(?:8|11|17|21))?|python(?:\\s*3)?|javascript|typescript|c\\+\\+(?:11|14|17|20)?|c#|golang|rust|kotlin|sql)(?![A-Za-z0-9_])"
+                    + "|자바(?:\\s*(?:8|11|17|21))?|파이썬|자바스크립트|타입스크립트|코틀린)");
+    private static final Pattern SELF_CONTAINED_CODE_ACTION_CUE = Pattern.compile(
+            "(?iu)(?:(?:예시\\s*)?(?:코드|쿼리|예시|예제)(?:\\s*예시)?(?:를|만|로)?\\s*(?:보여|작성해|짜|만들어|알려|설명해|들어)\\s*(?:줘|주세요)"
+                    + "|\\b(?:show|write|give|explain)\\b[^.!?\\n]{0,40}\\b(?:code|snippet|query|example)\\b)");
+    private static final Pattern QUOTED_SENTENCE_MEANING = Pattern.compile(
+            "(?is)^(?:다음|이|아래)?\\s*문장(?:이|은|의)?\\s*(?:무슨\\s*뜻|어떤\\s*의미)[^\"“‘「『]*[\"“‘「『].+[\"”’」』]\\s*[.!?]?$");
+    private static final Pattern SELF_CONTAINED_CREATIVE_STORY = Pattern.compile(
+            "(?iu)(?:창작\\s*(?:이야기|소설|시|글)|짧은\\s*(?:이야기|소설|동화|시)).*(?:써\\s*줘|작성해\\s*줘|만들어\\s*줘)");
+    private static final Pattern TOPIC_RESET_SOCIAL_CLOSING = Pattern.compile(
+            "(?iu)^(?:그건\\s*됐고|됐고).*다른\\s*(?:주제|이야기|얘기).*(?:인사|응원|위로|격려).*(?:건네|해)\\s*(?:줘|주세요)\\s*[.!?]?$");
+
+    private static boolean isSelfContainedCreativeOrQuotedOrResetTurn(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String trimmed = query.strip();
+        if (QUOTED_SENTENCE_MEANING.matcher(trimmed).matches()
+                || TOPIC_RESET_SOCIAL_CLOSING.matcher(trimmed).matches()) {
+            return true;
+        }
+        return !EXTERNAL_FRAMEWORK_OR_SEMVER_CUE.matcher(trimmed).find()
+                && (QueryTypeHeuristics.isExplicitCreativeRequest(trimmed)
+                        || SELF_CONTAINED_CREATIVE_STORY.matcher(trimmed).find());
+    }
+    private static final Pattern EXTERNAL_FRAMEWORK_OR_SEMVER_CUE = Pattern.compile(
+            "(?iu)(?:\\b\\d+\\.\\d+(?:\\.\\d+)?\\b|\\b(?:langchain4j|spring\\s*boot|spring\\s*ai|react|next\\.?js|vue|angular|"
+                    + "jackson|junit|hibernate|netty|kafka|kubernetes|docker|openai|anthropic|claude|gemini|cve-|pep\\s*\\d+)\\b"
+                    + "|공식|문서|릴리스|변경점|패치|최신|오늘|현재|가격|출처|원문|인용|검증|검색|찾아|https?://)");
+
+    static boolean isSelfContainedStandardCodeExample(String query) {
+        if (query == null || query.isBlank() || query.length() > 220) {
+            return false;
+        }
+        String effective = ConstraintRoutingResolver.normalizePhoneticAsr(query.strip());
+        if (EXTERNAL_FRAMEWORK_OR_SEMVER_CUE.matcher(effective).find()
+                || ConstraintRoutingResolver.isInternalHomepageArchitectureQuery(effective)
+                || hasExplicitEvidenceSearchIntent(effective)) {
+            return false;
+        }
+        return STANDARD_LANGUAGE_CUE.matcher(effective).find()
+                && SELF_CONTAINED_CODE_ACTION_CUE.matcher(effective).find();
+    }
+
     private static boolean isExplicitAutoSearchOptOut(String query) {
         if (query == null || query.isBlank()) {
             return false;
@@ -635,6 +697,8 @@ public class SearchDecisionService {
         String q = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         if (com.example.lms.service.NoEvidenceChatFallback.isCasualGreetingOnly(effectiveQuery)
                 || isSelfContainedPublicTask(effectiveQuery, intent.normalizedQuery())
+                || isSelfContainedStandardCodeExample(effectiveQuery)
+                || QUOTED_SENTENCE_MEANING.matcher(effectiveQuery.strip()).matches()
                 || isExplicitGeneralConceptOnly(effectiveQuery)
                 || com.example.lms.service.NoEvidenceChatFallback.isExplicitNoAdditionalSearch(effectiveQuery)
                 || KOREAN_SEARCH_PROHIBITION.matcher(q).find()

@@ -1,0 +1,24 @@
+# D18 SSE 재연결·답변 복원 계약 감사
+
+## 결론
+
+- 저장형 성공 경로의 SSE final.data와 히스토리 content는 같은 공개 답변에서 나온다. Projection 생성자는 두 필드의 동등성을 강제하지 않는다.
+- 증거와 실행 기록은 답변 ID에 귀속된다. 포인터 저장·인코딩 실패 시 본문만 남을 수 있다.
+- 스트림과 복원이 공유 fallback 소유자 키를 거르지 않는 정적 격리 공백이 있다. 일반 HTTP에는 UUID를 선행 발급하는 필터가 있고 운영 재현은 확인하지 않았다.
+
+## 계약 확인
+
+| 계약 | 현재 파일에서 확인한 동작 |
+| --- | --- |
+| `POST /api/chat/stream?attach=true` | 세션 접근 확인 후 정확한 세션 ID와 런 토큰으로만 재생하며 생성 분기로 넘어가지 않는다. 서버는 유효한 커서 뒤 프레임을 재생하고, 보존 범위 밖에서는 `resume_gap`을 보낼 수 있다. 일반 브라우저 재개 요청에는 커서가 없어 보존 프레임 전체를 재생한다. [ChatApiController.java:3032](../../../../main/java/com/example/lms/api/ChatApiController.java#L3032), [ChatApiController.java:5108](../../../../main/java/com/example/lms/api/ChatApiController.java#L5108), [ChatRunRegistry.java:853](../../../../main/java/com/example/lms/service/chat/ChatRunRegistry.java#L853), [chat.js:2306](../../../../main/resources/static/js/chat.js#L2306) |
+| 생성 → SSE final → 히스토리 | 생성 결과는 사용자 지시 후처리와 공개 답변 투영을 거친다. 현재 투영은 동일한 문자열을 화면용·저장용으로 넘긴다. SSE는 이를 `final.data`로 보내고 저장형 답변은 히스토리 `content`로 복원한다. 임시 답변은 저장을 생략한다. [ChatApiController.java:4131](../../../../main/java/com/example/lms/api/ChatApiController.java#L4131), [RagControlPresentationBoundary.java:176](../../../../main/java/com/example/lms/orchestration/control/RagControlPresentationBoundary.java#L176), [ChatApiController.java:4422](../../../../main/java/com/example/lms/api/ChatApiController.java#L4422), [ChatApiController.java:4525](../../../../main/java/com/example/lms/api/ChatApiController.java#L4525), [ChatSessionDetailResponseBuilder.java:169](../../../../main/java/com/example/lms/api/ChatSessionDetailResponseBuilder.java#L169) |
+| 공개 증거·실행 기록 | 확정 때 증거 인코딩을 검사하고 같은 증거를 SSE와 내구 포인터에 넘긴다. `AnswerExecutionTrace`는 허용 필드를 투영하며, 포인터가 유효할 때 복원 대상 답변 ID와 결합한다. 비어 있는 증거 배열과 누락을 구분하고, 충돌한 포인터의 증거·실행 기록은 제거한다. 포인터의 크기 제한이나 저장 실패는 본문 저장 성공을 되돌리지 않는다. [ChatApiController.java:7140](../../../../main/java/com/example/lms/api/ChatApiController.java#L7140), [AnswerExecutionTrace.java:814](../../../../main/java/com/example/lms/dto/AnswerExecutionTrace.java#L814), [ChatTraceSnapshotPointerPersister.java:100](../../../../main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java#L100), [ChatTraceSnapshotPointerPersister.java:155](../../../../main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java#L155), [ChatSessionDetailResponseBuilder.java:111](../../../../main/java/com/example/lms/api/ChatSessionDetailResponseBuilder.java#L111), [ChatSessionDetailResponseBuilder.java:174](../../../../main/java/com/example/lms/api/ChatSessionDetailResponseBuilder.java#L174) |
+| 답변별 화면 | SSE와 복원은 해당 말풍선에 증거·실행 기록을 결합한다. 일반 소유자의 공개 요약은 관리자 토글 검사 전에 갱신된다. 상세 HTML은 별도로 서버의 소유권 및 스냅샷·답변 매칭을 거친다. [chat.js:2150](../../../../main/resources/static/js/chat.js#L2150), [chat.js:7829](../../../../main/resources/static/js/chat.js#L7829), [chat-trace-ui.js:562](../../../../main/resources/static/js/chat-trace-ui.js#L562), [ChatApiController.java:8055](../../../../main/java/com/example/lms/api/ChatApiController.java#L8055), [ChatApiController.java:8093](../../../../main/java/com/example/lms/api/ChatApiController.java#L8093) |
+| 세션 격리 | 존재하지 않는 세션과 일반 비소유자의 복원 요청은 동일한 `200 / RESET_SESSION / SESSION_UNAVAILABLE`을 받는다. 실관리자는 타 세션 상세를 읽을 수 있지만 소유자 실행 기록과 상세 트레이스는 받지 않는다. 공유 fallback 키의 경우 스트림·복원은 값의 일치만 검사하고 `/state`는 해당 유형을 배제한다. 정확한 런 토큰 검사는 attach에 별도로 적용된다. [ChatApiController.java:8008](../../../../main/java/com/example/lms/api/ChatApiController.java#L8008), [ChatApiController.java:8132](../../../../main/java/com/example/lms/api/ChatApiController.java#L8132), [ChatSessionAccessGuard.java:49](../../../../main/java/com/example/lms/api/ChatSessionAccessGuard.java#L49), [ChatApiController.java:4992](../../../../main/java/com/example/lms/api/ChatApiController.java#L4992), [ChatApiController.java:3049](../../../../main/java/com/example/lms/api/ChatApiController.java#L3049), [OwnerKeyBootstrapFilter.java:68](../../../../main/java/com/example/lms/web/OwnerKeyBootstrapFilter.java#L68) |
+
+## 검증
+
+- 현재 worktree의 소스·테스트 앵커 105개를 확인했다. 기준 HEAD는 `877b779f93aa`이며, 조사한 `ChatApiController.java`, `AnswerExecutionTrace.java`, `chat.js`에는 worktree 변경이 포함되어 있다.
+- 로컬 Node 회귀 **55/55 PASS**. 모의 SSE의 동일 런 재연결, 오래된 상태 응답 차단, 답변별 증거 귀속과 명시적 0·누락 구분을 검사했다. [chat-stream-boundaries.test.cjs:223](../../../../src/test/js/chat-stream-boundaries.test.cjs#L223), [chat-citation-session-restore.test.cjs:109](../../../../src/test/js/chat-citation-session-restore.test.cjs#L109), [chat-trace-ui-citation-semantics.test.cjs:30](../../../../src/test/js/chat-trace-ui-citation-semantics.test.cjs#L30)
+- **NOT_RUN** Gradle/JUnit, 실제 SSE·DB·브라우저 종단 확인, 공유 fallback의 운영 재현, 외부 공급자 호출.
+- [구조화된 계약 검사와 소스 해시](../../../../var/uaw-connection-quality-20261206/workers/d18-sse-restore-trace-contract/summary.json)

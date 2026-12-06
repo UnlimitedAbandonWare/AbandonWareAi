@@ -99,11 +99,35 @@ public final class DocumentScopeQuestionPolicy {
         return isDocumentScopeBound(userQuery, attachmentCount, false);
     }
 
+    private static final Pattern UNATTACHED_UPLOAD_CLAIM = Pattern.compile(
+            "(?iu)(?:첨부|올린|업로드|\\b(?:attached|attachment|uploaded)\\b)");
+    private static final Pattern INLINE_PAYLOAD_DELIMITER = Pattern.compile(
+            "(?s)(?::\\h*\\R|\\R---\\h*\\R|\\R```)");
+
+    private static boolean hasInlineProvidedPayloadWithoutUploadClaim(String q) {
+        int firstNewline = q.indexOf('\n');
+        if (firstNewline < 0 || !INLINE_PAYLOAD_DELIMITER.matcher(q).find()) {
+            return false;
+        }
+        String header = q.substring(0, firstNewline);
+        if (UNATTACHED_UPLOAD_CLAIM.matcher(header).find()) {
+            return false;
+        }
+        String body = q.substring(firstNewline + 1)
+                .replaceAll("(?m)^\\h*(?:---|```[^\\r\\n]*)\\h*$", "")
+                .strip();
+        long contentChars = body.codePoints().filter(Character::isLetterOrDigit).count();
+        return contentChars >= 8;
+    }
+
     static boolean isDocumentScopeBound(String userQuery, int attachmentCount, boolean webAdmitted) {
         if (userQuery == null || userQuery.isBlank()) {
             return false;
         }
         String q = userQuery.strip();
+        if (attachmentCount == 0 && hasInlineProvidedPayloadWithoutUploadClaim(q)) {
+            return false;
+        }
         if (RESTRICTIVE_KO.matcher(q).find() || RESTRICTIVE_EN.matcher(q).find()) {
             return true;
         }

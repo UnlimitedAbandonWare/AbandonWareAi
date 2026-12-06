@@ -13,13 +13,28 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dot_memory_thinking_boost as boost  # noqa: E402
 import dot_tool_pick  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+SNAPSHOT_NOW = datetime(2026, 12, 6, 8, 10, tzinfo=timezone.utc)
+
+
+def _write_live_state(handoff, generated="2026-12-06 17:05:00", sections=""):
+    (handoff / "LIVE_STATE.md").write_text(
+        "# LIVE_STATE (demo-1) - read this FIRST after any session/account switch\n"
+        "\n"
+        f"- Generated: **{generated} KST** by Get-LiveState.ps1\n"
+        + sections
+        + "## 7. Switch-time checklist\n"
+        + "1. Use only section 1-3 numbers.\n",
+        encoding="utf-8",
+    )
 
 
 def _cli(argv):
@@ -56,14 +71,92 @@ class TestRecall(unittest.TestCase):
             handoff.mkdir(parents=True)
             (handoff / "DOT_MEMORY_LOG.md").write_text(
                 "- 2026-12-04 Devin dispatch recommends SWE-2 Max\n"
-                "- 2026-12-05 Devin dispatch uses SWE-2.1 Max\n",
+                "- 2026-12-05 Devin dispatch accepted an unverified estimate\n",
                 encoding="utf-8",
             )
+            _write_live_state(
+                handoff,
+                sections="## 1. Devin (dispatch.config.json)\n"
+                "- model in dispatcher: **swe-2-1-max**; policy confirmed\n",
+            )
             recalled = boost.recall("devin dispatch", root=root)
-            injected = boost.think("devin dispatch", root=root)["memory_injection"]
+            injected = boost.think("devin dispatch", root=root, now=SNAPSHOT_NOW)["memory_injection"]
             self.assertTrue(any("SWE-2 Max" in row["line"] for row in recalled))
-            self.assertFalse(any("SWE-2 Max" in row["line"] for row in injected))
-            self.assertTrue(any("SWE-2.1 Max" in row["line"] for row in injected))
+            self.assertEqual([row["kind"] for row in injected], ["live"])
+            self.assertIn("swe-2-1-max", injected[0]["line"])
+
+    def test_prompt_rejects_superseded_rows_before_truncation_and_ranking(self):
+        with tempfile.TemporaryDirectory() as root:
+            handoff = Path(root) / boost.HANDOFF
+            handoff.mkdir(parents=True)
+            (handoff / "SHARED_MEMORY.md").write_text(
+                "- [12-06 08:05] #old dot | NOTE | admission [SUPERSEDED]\n",
+                encoding="utf-8",
+            )
+            _write_live_state(
+                handoff,
+                sections="## 1. Devin (dispatch.config.json)\n"
+                + "- Ordinary new Devin admission: " + "history " * 22 + "[SUPERSEDED]\n"
+                + "- Ordinary new Devin admission: proposed estimate [UNVERIFIED]\n"
+                + "- Ordinary new Devin admission: **1** (approved fixture)\n"
+                + "## 4. Newest PROJECT_STATUS lines (decisions)\n"
+                + "- PROJECT_STATUS.md:123 > admission was an old estimate\n"
+                + "## 6. SUPERSEDED - do not apply (historical caps/rules)\n"
+                + "- Ordinary new Devin admission: **99**\n",
+            )
+            self.assertTrue(any(row["kind"] == "shared" for row in boost.recall("admission", root=root)))
+            with patch.object(boost, "_read_text", wraps=boost._read_text) as read:
+                injected = boost.think("admission", root=root, now=SNAPSHOT_NOW)["memory_injection"]
+            self.assertEqual([Path(call.args[0]).name for call in read.call_args_list], ["LIVE_STATE.md"])
+            self.assertEqual([row["line"] for row in injected], [
+                "- Ordinary new Devin admission: **1** (approved fixture)",
+            ])
+
+    def test_prompt_with_conflicting_live_fields_does_not_suggest_either_value(self):
+        with tempfile.TemporaryDirectory() as root:
+            handoff = Path(root) / boost.HANDOFF
+            handoff.mkdir(parents=True)
+            _write_live_state(
+                handoff,
+                sections="## 1. Devin (dispatch.config.json)\n"
+                "- Ordinary new Devin admission: **1**\n"
+                "- Ordinary new Devin admission: **99**\n",
+            )
+            self.assertEqual(boost.think("admission", root=root, now=SNAPSHOT_NOW)["memory_injection"], [])
+
+    def test_prompt_has_no_history_fallback_for_invalid_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            handoff = Path(root) / boost.HANDOFF
+            handoff.mkdir(parents=True)
+            (handoff / "DOT_MEMORY_PACK.md").write_text(
+                "- admission was available in the historical fixture\n", encoding="utf-8",
+            )
+            self.assertTrue(boost.recall("admission", root=root))
+            self.assertEqual(boost.think("admission", root=root, now=SNAPSHOT_NOW)["memory_injection"], [])
+            for generated in ("2026-12-06 16:39:59", "2026-12-06 17:10:01", "invalid"):
+                with self.subTest(generated=generated):
+                    _write_live_state(
+                        handoff, generated,
+                        "## 1. Devin (dispatch.config.json)\n"
+                        "- Ordinary new Devin admission: **99**\n",
+                    )
+                    self.assertEqual(boost.think("admission", root=root, now=SNAPSHOT_NOW)["memory_injection"], [])
+
+    def test_prompt_requires_a_complete_snapshot_with_its_timestamp_in_the_prologue(self):
+        with tempfile.TemporaryDirectory() as root:
+            handoff = Path(root) / boost.HANDOFF
+            handoff.mkdir(parents=True)
+            live = handoff / "LIVE_STATE.md"
+            _write_live_state(
+                handoff,
+                sections="## 1. Devin (dispatch.config.json)\n"
+                "- Ordinary new Devin admission: **1**\n",
+            )
+            lines = live.read_text(encoding="utf-8").splitlines(keepends=True)
+            for altered in (lines[:-2], lines[:2] + lines[3:] + lines[2:3]):
+                with self.subTest(footer_present=any(line.startswith("## 7.") for line in altered)):
+                    live.write_text("".join(altered), encoding="utf-8")
+                    self.assertEqual(boost.think("admission", root=root, now=SNAPSHOT_NOW)["memory_injection"], [])
 
     def test_recall_returns_ranked_hits(self):
         hits = boost.recall("memory", limit=5, root=str(ROOT))
@@ -182,7 +275,7 @@ class TestExtendedSources(unittest.TestCase):
 
 class TestThink(unittest.TestCase):
     def test_scaffold_sections_and_injection(self):
-        sc = boost.think("18180 restart 후 /chat 검증", root=str(ROOT))
+        sc = boost.think("18180 restart 후 /chat 검증", root="Z:/nonexistent")
         self.assertIsNotNone(sc)
         for key in ("t0_intent", "t0_delta", "t0_hypothesis",
                     "t0_alternatives", "model_directive",
@@ -191,7 +284,7 @@ class TestThink(unittest.TestCase):
         self.assertIn("gpt-6.2-sol", sc["model_directive"])
         self.assertIn("ultra", sc["model_directive"])
         self.assertGreaterEqual(len(sc["t0_alternatives"]), 2)
-        self.assertTrue(sc["memory_injection"])
+        self.assertEqual(sc["memory_injection"], [])
 
     def test_cli_text_sections(self):
         code, out = _cli(["think", "--task", "dot 메모리 회상 엔진 구현"])

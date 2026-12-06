@@ -30,6 +30,7 @@ for _p in (str(SCRIPTS_DIR), str(TOOLS_SUB)):
 import central_exec_coordinator as coord  # noqa: E402
 import devin_fleet_progress as progress  # noqa: E402
 import devin_fleet_rebalancer as rebalancer  # noqa: E402
+import devin_fleet_supervisor_helper as sup_helper  # noqa: E402
 import devin_sol_evidence_packet as pkt  # noqa: E402
 import agy_fleet_mcp_core as mcp_core  # noqa: E402
 if __package__:
@@ -73,7 +74,7 @@ def _register_tool(handler):
 def _record_initial_mtimes() -> None:
     """Capture import-time mtimes and core SHA-256 so edits during long sessions hot-reload safely."""
     global _CORE_SHA256
-    for mod in (coord, progress, rebalancer, pkt):
+    for mod in (coord, progress, rebalancer, sup_helper, pkt):
         path_str = getattr(mod, "__file__", None)
         if not path_str:
             continue
@@ -95,7 +96,7 @@ _record_initial_mtimes()
 def _refresh_modules() -> None:
     """Reload worker modules and atomically swap `mcp_core` after interface validation."""
     global mcp_core, _CORE_SHA256, _CORE_RELOAD_ERROR
-    for mod in (coord, progress, rebalancer, pkt):
+    for mod in (coord, progress, rebalancer, sup_helper, pkt):
         path_str = getattr(mod, "__file__", None)
         if not path_str:
             continue
@@ -534,8 +535,7 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
                 if decision_since is not None:
                     if str(decision_since).startswith("sentinel:"):
                         return mcp_core.sentinel_delta_pulse(ROOT, m_path, doc, str(decision_since).split(":", 1)[1].strip())
-                    from devin_fleet_supervisor_helper import project_progress_manifest_digest
-                    return project_progress_manifest_digest(m_path, decision_since=decision_since, document=doc)
+                    return sup_helper.project_progress_manifest_digest(m_path, decision_since=decision_since, document=doc)
                 return _commander_digest(m_path, doc)
             return _progress_digest(progress.report(m_path, doc))
         except (OSError, ValueError, KeyError, AttributeError, TypeError):

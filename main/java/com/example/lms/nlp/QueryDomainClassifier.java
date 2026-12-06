@@ -47,11 +47,7 @@ public class QueryDomainClassifier {
 
         // 2-1. Employment / training / 기관(위탁) 관련: GAME 오분류 방지
         // (예: "메이크인", "국민취업지원", "내일배움카드" 등)
-        if (containsAny(q,
-                "취업지원금", "국민취업지원", "국취제", "국민 취업지원",
-                "위탁기관", "고용센터", "직업훈련", "내일배움카드",
-                "청년", "ncs", "hrd",
-                "메이크인", "makein", "make in")) {
+        if (hasEmploymentOrPolicyStudyTerm(q)) {
             return QueryDomain.STUDY;
         }
 
@@ -81,6 +77,30 @@ public class QueryDomainClassifier {
 
         // Fallback: GENERAL
         return QueryDomain.GENERAL;
+    }
+
+    public static boolean isEmploymentOrPolicyStudyQuery(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        QueryIntentSignals.IntentSignalResult signals = analyzeIntentSignals(query);
+        String q = analysisText(query, signals).toLowerCase(Locale.ROOT);
+        return hasEmploymentOrPolicyStudyTerm(q);
+    }
+
+    private static boolean hasEmploymentOrPolicyStudyTerm(String q) {
+        String[] terms = {
+            "취업지원금", "국민취업지원", "국취제", "국민 취업지원",
+            "위탁기관", "고용센터", "직업훈련", "내일배움카드",
+            "청년", "ncs", "hrd",
+            "메이크인", "makein", "make in"
+        };
+        for (String term : terms) {
+            if (containsDomainTerm(q, term)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean containsAny(String s, String... patterns) {
