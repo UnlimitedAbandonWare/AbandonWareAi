@@ -53,6 +53,7 @@
 ## agy mechanics
 
 - agy rule loading: walks cwd→repo root reading `GEMINI.md`/`AGENTS.md`/`.agents/rules/*.md`; 24,000B per-file cap, 20k-token rule budget (overage → path pointer) → `GEMINI.md` (project pointers block)
+- Antigravity Desktop user primary commander model (2026-12-06 user correction replacing earlier Argon/Neon misattributions; explicit per-task model & live account availability take precedence; preserve historical Argon/Neon runs and non-AGY identifiers) = Gemini 4 Carbon → `docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md`, `docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#adaptive-routing-and-measurement`
 - agy workspace skills auto-discovered at `.agents/skills/<name>/SKILL.md`; settings at `%USERPROFILE%\.gemini\antigravity-cli\settings.json` (`toolPermission`, `permissions{allow,deny,ask}`, `useG1Credits`) → `builtin:skills/agy-customizations`
 - Directive output = Downloads 한 파일: `%USERPROFILE%\Downloads\PASTE_<AGENT>_<topic>_<yyyymmdd>.txt`, 덮어쓰기 금지(`_R2`,`_R3`), 크기·sha12 보고 — `agent-prompts\...\BRIEF.txt` 사본은 2026-10-03 폐기(R6); 저장·lint·기록부는 `scripts/brief_save.py` → `grokbot-current/HANDOVER.md` §3, `SKILL.md` §6
 - 지시서 기록부 = `data/agent-handoff/brief-registry/briefs.jsonl` (`brief_save.py list|latest|search`) → `grokbot-current/HANDOVER.md` §10
