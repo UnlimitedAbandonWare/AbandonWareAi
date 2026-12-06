@@ -10,8 +10,8 @@ Contract `DEMO1-DEVIN-SELFASK-JUDGE-AUTO-VIBE-20260929`. 목적: 바이브 작�
 승인 퀴즈(1/2/3 골라라)를 줄인다. 사용자에게 묻기 **전에** 아래 루프를 먼저
 돌리고, 되돌릴 수 있는 로컬/최소 변경은 AUTO로 진행한다. 불가역만 ASK_ONCE
 1회. 이 스킬은 always-on 규칙의 「가설→반례→중립 판정」을 pre-ASK 게이트로
-구체화한 것이다 — `$demo1-triad-deliberation`/`$positive-negative-neutral-judge`
-의 무거운 심의를 대체하지 않고, `$demo1-stepwise-ask-report`의 scope 분류와
+구체화한 것이다 — [DEMO1-TRIAD-DELIBERATION.md](../../../docs/agents-rules/DEMO1-TRIAD-DELIBERATION.md)
+의 무거운 심의를 대체하지 않고, [DEMO1-DEADLINE-SCOPE-JUDGMENT.md](../../../docs/agents-rules/DEMO1-DEADLINE-SCOPE-JUDGMENT.md)의 scope 분류와
 모든 hard constraint(lease·secret·git remote 금지)는 그대로 유지한다.
 
 ## The loop (mandatory before any user-facing ASK)
@@ -51,7 +51,7 @@ Contract `DEMO1-DEVIN-SELFASK-JUDGE-AUTO-VIBE-20260929`. 목적: 바이브 작�
 - Autograde B·F02 scanner를 명시 contract 없이 재개봉
 - 다른 remote 추가·변경, 또는 `origin`이 `AbandonWareAi`가 아닌 상태로 진행
 - foreign lease·foreign `in_progress` journal 범위 덮어쓰기
-- `$demo1-agent-api-spend-guard` SSOT 밖 유료 provider 생성 (kill switch
+- [API_ROUTING_SPEC.md](../../../docs/API_ROUTING_SPEC.md) 승인 범위 밖 유료 provider 생성 (kill switch
   `AWX_AGENT_ALLOW_PAID_MODELS=0` 무시·dedupe 없는 fanout)
 
 ## Journal line (after every verdict)
@@ -74,4 +74,5 @@ AUTO라도 기록한다 — 판정 자체가 증거이며 다음 세션의 재�
 
 ## Related
 
-- `$demo1-codex-auto-decide` — 질문 유형별 기본 답 표(D1~D12): 표에 매치되면 self-ask 루프 없이 AUTO + `AUTO_DECISION:` 기록
+- [codex_question_classifier.py](../../../scripts/codex_question_classifier.py) — 질문 유형별 기본 답 표(`D1~D12`): 표에 매치되면 self-ask 루프 없이 AUTO + `AUTO_DECISION:` 기록
+- [adapt-antigravity-development](../adapt-antigravity-development/SKILL.md) — Antigravity Desktop 발견·체크아웃 지문·범위 프라이머·Git 단계 분리 연결 (Self-Ask 본문은 본 스킬 단일 소유 유지)
