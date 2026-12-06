@@ -1,7 +1,7 @@
 # DEMO1-AGY-CONSERVATIVE — agy(Antigravity CLI) 보수 운용 규칙 (T1, 2026-10-18 15:20 KST)
 
 근거: 사용자 2026-10-18 15:13 KST "agy는 성능이 약하다, 문서 검색·도구 사용 특화 → 규칙을 보수적으로".
-적용: 사용자가 직접 실행하는 공식 Antigravity 세션에서 demo-1 읽기 전용 조사를 할 때.
+적용: 사용자가 직접 실행하는 공식 Antigravity 세션에서 명시적 읽기 전용(`plan`/`MEASURE`) 조사를 할 때만 적용하며, 사용자가 맡긴 공식 Antigravity Desktop 직접 작업·Carbon 주력 지휘 세션은 `DEMO1-SWE21-SOL-ORCHESTRATION.md#carbon-primary-commander-correction`을 따른다.
 
 ## 1. 실행 경계 (2026-12-01)
 
@@ -38,7 +38,7 @@
 ## 8. 2026-12-02 Antigravity 지휘와 Codex 실행 인계 (T1)
 
 - Antigravity는 작업 목표·우선순위·수락조건을 정하고 기존 Orchestra 작업 ID로 인계한다. SOL 6.2는 설계·분해, Codex 통합·큐 운영, 독립 검증을 맡는다. Devin은 승인된 파일 범위에서 가용량에 맞춰 최대 20개 작업을 맡는다.
-- 준비된 계획은 `agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2)`로 기존 manifest에 한 번 연결한다. Codex 감독기가 상태 관측, 후속 웨이브, 영수증 회수, 검증을 담당한다. 감독기 시작 요청과 가동은 별도 영수증이다.
+- Codex 감독기 위임 워크플로우(`handoff_only=true`)로 준비된 계획은 `agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2)`로 기존 manifest에 한 번 연결한다(Antigravity 직접 소유 `executionOwner="agy"`, `handoff_only=false` 캠페인의 `SOL 6.2 ×5`[검증자 1 예약 포함]·`Devin ≤20` 배정과는 별도 경로). Codex 감독기가 상태 관측, 후속 웨이브, 영수증 회수, 검증을 담당한다. 감독기 시작 요청과 가동은 별도 영수증이다.
 - Antigravity는 결정·인수 시점에 `agy_fleet_pulse(manifest_path="commander:<manifest>")`와 SOL의 짧은 반환 신호를 읽는다. SOL이 검증한 결과, 변경 사항, 미해결 항목을 근거로 최종 인수한다. [관리 큐 및 증거 절차](DEMO1-SWE21-SOL-ORCHESTRATION.md#antigravity-commander)
 
 ## 9. Codex 지휘하의 Antigravity 지원

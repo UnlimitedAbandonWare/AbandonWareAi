@@ -16,7 +16,7 @@
 - 현재 파일과 기존 동작을 먼저 확인한다. 사실, 추정, 근거 부족, NOT_RUN을 구분한다. 모델 이름이나 요청 모델은 실제 실행 모델·능력의 증거가 아니다.
 - 중요한 P0·보안·정확성 결함은 마감이 가깝다는 이유만으로 뒤로 미루지 않는다. 선택 기능의 통합·검증·복구 비용이 불확실하면 기존 대안을 우선한다.
 - 판정은 `adopt-minimal`, `reduce-scope`, `defer`, `reject-current-design`, `insufficient-evidence` 중 하나로 표현한다. 권고는 삭제·취소·기능 제거·규칙 우회의 권한이 아니며 최신 사용자 결정을 따른다.
-- 허용된 수정은 실제 source RED → 한 원인과 최소 diff → 관련 GREEN 순서를 유지한다. 기존 assert를 약화하지 않고 제품/runtime 검증과 문서 지원 검증을 구분한다. 기존 절차: [work ledger](DEMO1-WORK-LEDGER.md), [common guards](DEMO1-AGENT-GUARD-COMMON.md), [positive/negative/neutral judge](../../.agents/skills/positive-negative-neutral-judge/SKILL.md). UAW/support 지시서는 실제 파일 확인을 대신하지 않는다.
+- 허용된 수정은 실제 source RED → 한 원인과 최소 diff → 관련 GREEN 순서를 유지한다. 기존 assert를 약화하지 않고 제품/runtime 검증과 문서 지원 검증을 구분한다. 기존 절차: [work ledger](DEMO1-WORK-LEDGER.md), [common guards](DEMO1-AGENT-GUARD-COMMON.md), [vibe self-ask judge](../../.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md), [triad deliberation](DEMO1-TRIAD-DELIBERATION.md). UAW/support 지시서는 실제 파일 확인을 대신하지 않는다.
 
 ## 불확실성과 재평가
 
