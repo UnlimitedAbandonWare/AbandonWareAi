@@ -1789,12 +1789,14 @@ public class ChatWorkflow {
         String routedDecisionQuery = continuedWebQuery == null ? userQuery : continuedWebQuery;
         var dynamicDecision = (Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))
                         && dynamicAutoText
-                        && !explicitWebSearchOff(req, rawRetrievalIntent, null)
-                        && !explicitNoAdditionalSearch)
+                        && !explicitWebSearchOff(req, rawRetrievalIntent, null))
                 ? DEFAULT_SEARCH_DECISION_SERVICE.decideForPublicChatSurface(
                         routedDecisionQuery, req.getSearchMode(), req.getWebTopK())
-                : DEFAULT_SEARCH_DECISION_SERVICE.decide(
-                        routedDecisionQuery, req.getSearchMode(), null, req.getWebTopK());
+                : (dynamicAutoText && explicitNoAdditionalSearch && !Boolean.FALSE.equals(req.getUseRag()))
+                        ? DEFAULT_SEARCH_DECISION_SERVICE.decideForPublicChatSurface(
+                                routedDecisionQuery, req.getSearchMode(), req.getWebTopK())
+                        : DEFAULT_SEARCH_DECISION_SERVICE.decide(
+                                routedDecisionQuery, req.getSearchMode(), null, req.getWebTopK());
         recordPreparationSubstage("intent_decision", prepIntentStartedNs);
         final var dynamicRoute = dynamicAutoText ? dynamicDecision.route() : null;
         final boolean dynamicDirectAnswer = useDynamicDirectAnswer(dynamicRoute, interactionShortCircuitAllowed,
@@ -2506,24 +2508,41 @@ public class ChatWorkflow {
             TraceStore.put("retrieval.alwaysSearchNaverBrave.autoHeuristicBypass", true);
         }
         // A source-scope follow-up may forbid fresh retrieval without granting direct release.
+        final var resolvedAutoConstraint = req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO
+                ? ((dynamicDecision != null && dynamicDecision.constraintDecision() != null)
+                        ? dynamicDecision.constraintDecision()
+                        : new com.example.lms.gptsearch.decision.ConstraintRoutingResolver()
+                                .resolveForPublicChat(userQuery, req.getSearchMode()))
+                : null;
+        final boolean internalOnlyRagRequired = resolvedAutoConstraint != null
+                && resolvedAutoConstraint.webSearchConstraint()
+                        == com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint.FORBIDDEN
+                && resolvedAutoConstraint.ragConstraint()
+                        == com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint.REQUIRED
+                && !Boolean.FALSE.equals(req.getUseRag())
+                && (planHints == null || !Boolean.FALSE.equals(planHints.allowRag()))
+                && !com.example.lms.service.guard.PIISanitizer.containsPrivateData(userQuery)
+                && !com.example.lms.service.guard.SensitiveTopicDetector.isSensitiveText(userQuery);
         if (explicitNoAdditionalSearch) {
             useWeb = false;
-            useRag = false;
+            if (!internalOnlyRagRequired) {
+                useRag = false;
+            } else {
+                useRag = true;
+            }
             TraceStore.put("retrieval.explicitNoAdditionalSearch", true);
         }
-        if (req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO) {
-            var resolvedConstraint = (dynamicDecision != null && dynamicDecision.constraintDecision() != null)
-                    ? dynamicDecision.constraintDecision()
-                    : new com.example.lms.gptsearch.decision.ConstraintRoutingResolver()
-                            .resolveForPublicChat(userQuery, req.getSearchMode());
-            if (resolvedConstraint.webSearchConstraint()
+        if (resolvedAutoConstraint != null) {
+            if (resolvedAutoConstraint.webSearchConstraint()
                     == com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint.FORBIDDEN) {
                 useWeb = false;
-                if (resolvedConstraint.ragConstraint()
+                if (resolvedAutoConstraint.ragConstraint()
                                 != com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint.REQUIRED
-                        && resolvedConstraint.decisionReasons().contains("USER_EXPLICIT_NO_SEARCH")) {
+                        && resolvedAutoConstraint.decisionReasons().contains("USER_EXPLICIT_NO_SEARCH")) {
                     useRag = false;
                     TraceStore.put("retrieval.explicitNoAdditionalSearch", true);
+                } else if (internalOnlyRagRequired) {
+                    useRag = true;
                 }
             }
         }

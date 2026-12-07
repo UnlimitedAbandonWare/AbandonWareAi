@@ -17,6 +17,7 @@ import time
 from types import SimpleNamespace
 
 import central_exec_coordinator as coord
+import agy_campaign_command as campaign_command
 from devin_orch_router import order_workers_for_launch
 import fleet_context_policy as context_policy
 
@@ -190,7 +191,7 @@ def is_progress_path(path):
 
 def has_progress_tasks(plan):
     tasks = plan.get("tasks", []) if isinstance(plan, dict) else plan
-    if isinstance(plan, dict) and plan.get("workspaceRoot"):
+    if campaign_command.has_campaign_wave(plan) or (isinstance(plan, dict) and plan.get("workspaceRoot")):
         return True
     fields = {"after", "dependsOn", "depends_on", "on_failure", "on_finding", "existing_run_id", "executionContracts"}
     return any(isinstance(task, dict) and (fields.intersection(task) or task.get("requireNativeDevin") is True)
@@ -440,8 +441,9 @@ def _resolve_dep_actual_stage(ref: str, deps, jobs: dict) -> str:
     return "DEPENDENCY_HOLD"
 
 
-def load_plan(path, fleet, namespace):
-    data = path.read_bytes()
+def load_plan(path, fleet, namespace, *, data=None):
+    if data is None:
+        data = path.read_bytes()
     doc = json.loads(data.decode("utf-8-sig"))
     sig = hashlib.sha256(data).hexdigest()
     return sig, *normalize_plan(doc, fleet, namespace, plan_sha256=sig)
@@ -1727,19 +1729,39 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
 
 def tick(path, args, fleet):
     namespace = "fc-" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
-    with coord.Store(path.with_name(path.name + ".lock")).mutex():
+    plan = Path(args.plan).resolve()
+    plan_bytes = plan.read_bytes()
+    plan_doc = json.loads(plan_bytes.decode("utf-8-sig"))
+    signature = hashlib.sha256(plan_bytes).hexdigest()
+    repo_root = getattr(fleet, "REPO_ROOT", REPO_ROOT)
+    campaign_store = campaign_command.campaign_store_for_wave(plan_doc, plan, repo_root)
+    campaign_lock = campaign_store.lock_store.mutex() if campaign_store else nullcontext()
+    with coord.Store(path.with_name(path.name + ".lock")).mutex(), campaign_lock:
         deadline = time.monotonic() + STEP_SEC
-        signature, specs, dependencies, seeds = load_plan(Path(args.plan), fleet, namespace)
+        signature, specs, dependencies, seeds = load_plan(plan, fleet, namespace, data=plan_bytes)
         admission_limit = runtime_admission_limit(args, fleet.MAX_WORKERS)
         state = load_state(path, signature, specs, seeds, args, fleet)
-        plan = Path(args.plan).resolve()
+        agy_intake = getattr(args, "agy_intake", False)
+        command_actor = "agy" if agy_intake else "codex"
+        if campaign_store and getattr(args, "execution_owner", None) not in (None, command_actor):
+            raise ValueError("campaign-command-actor-mismatch")
+        campaign_doc = (
+            campaign_command.bound_wave_state(campaign_store, plan_doc, signature, path, repo_root,
+                                              commander=command_actor) if campaign_store else None
+        )
         campaign = bind_campaign(path, plan, signature, fleet, state.get("campaign"))
         if campaign:
             state["campaign"] = campaign
             specs = [(name, {**spec, "campaign": campaign}) for name, spec in specs]
-        agy_intake = getattr(args, "agy_intake", False)
         handoff_only = getattr(args, "handoff_only", False)
-        if agy_intake and state.get("executionOwner") == "codex":
+        command_block = ""
+        if campaign_doc:
+            command_block = campaign_command.campaign_submission_block(campaign_doc, command_actor)
+            if handoff_only:
+                raise ValueError("continuous-campaign-requires-command-ack")
+            state["campaignId"] = campaign_doc["campaignId"]
+            state["campaignCommand"] = command_block or "active"
+        if not campaign_doc and agy_intake and state.get("executionOwner") == "codex":
             return state
         jobs = state["jobs"]
         handoff_ref = getattr(args, "handoff_ref", None)
@@ -1761,7 +1783,7 @@ def tick(path, args, fleet):
         managed_handoff = (root is not None and (handoff_only or getattr(args, "take_handoff", False))
                            and handoff_path(root, path))
         bind_sol_policy = explicit_sol or (managed_handoff and "solFallbackPolicy" not in state)
-        if bind_sol_policy:
+        if bind_sol_policy and not command_block:
             bundling = (not getattr(args, "no_bundling", False)) and bool(
                 getattr(args, "enable_bundling", False) or (state.get("solFallbackPolicy") or {}).get("enableBundling")
             )
@@ -1784,6 +1806,8 @@ def tick(path, args, fleet):
             desired_owner = "agy"
         else:
             desired_owner = "codex"
+        if campaign_doc:
+            desired_owner = campaign_doc["executionOwner"]
         if handoff_only:
             if state.get("executionOwner") != "codex" or not state.get("awaitingFirstTick") or bind_sol_policy:
                 state.update(executionOwner="codex", awaitingFirstTick=True, plan=str(Path(args.plan).resolve()))
@@ -1816,6 +1840,9 @@ def tick(path, args, fleet):
         if recover_registrations(jobs, effective_specs(specs, jobs, path, plan), fleet):
             save(path, state)
         native_rows = collect(path, jobs, dict(specs), fleet, state, deadline, recovery)
+        if command_block:
+            save(path, state)
+            return state
         materialize_findings(jobs, specs, fleet)
         for name, spec in specs:
             ready(jobs[name], dependencies[name], jobs, finding=spec.get("on_finding"))
@@ -1859,7 +1886,6 @@ def tick(path, args, fleet):
         if devin_cap is not None and int(devin_cap.get("effectiveModelCap") or 0) == 0:
             state["budgetYielded"] = False
         else:
-            plan_doc = json.loads(plan.read_text(encoding="utf-8-sig"))
             ws_root = str(plan_doc.get("workspaceRoot") or "").strip() if isinstance(plan_doc, dict) else ""
             if ws_root or _resilience_active(state):
                 if ws_root:
@@ -1939,7 +1965,7 @@ def tick(path, args, fleet):
                 state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, handoff_ref,
                                                 admission_limit=admission_limit, fair_share_gate=fair_share_gate)
-        if devin_cap is not None and not agy_intake:
+        if devin_cap is not None and (not agy_intake or campaign_doc is not None):
             advanced = apply_sol62_fallback_tick(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, devin_cap, args=args,
                                                 native_rows=native_rows, native_admission_hold=native_admission_hold)
@@ -1969,6 +1995,7 @@ def report(path, state):
     sup_state = sup_helper.read_supervisor_state(sup_file) if sup_file.exists() else sup_helper.read_supervisor_state(sup_helper.find_supervisor_state_file(path))
     return {"ok": True, "status": status, "manifest": str(path), "slots": state["slots"],
             "executionOwner": state.get("executionOwner"),
+            **({"campaignCommand": state["campaignCommand"]} if state.get("campaignCommand") else {}),
             "plan": state.get("plan"),
             "workspaceRoot": state.get("workspaceRoot"),
             "hostBudget": state.get("hostBudget"),
@@ -1989,8 +2016,12 @@ def report(path, state):
 
 def handoff_path(root, path):
     base = root / "data/agent-handoff"
+    campaign_root = base / "agy-campaigns"
+    campaign_wave = (path.is_relative_to(campaign_root) and len(path.relative_to(campaign_root).parts) == 3
+                     and path.parent.name == "waves")
     return (is_progress_path(path) and path == path.resolve()
-            and any(path.is_relative_to(base / folder) for folder in ("devin-fleet", "codex-autonomy")))
+            and (campaign_wave or any(path.is_relative_to(base / folder)
+                                      for folder in ("devin-fleet", "codex-autonomy"))))
 
 
 def handoff_checkpoint(root, path):
@@ -2034,6 +2065,7 @@ def handoff_plan(root, path, *, allowed_owners=("codex",)):
 def start_handoff(root, path):
     """Start the existing fleet command outside the Antigravity model turn."""
     plan = handoff_plan(root, path, allowed_owners=("codex", "agy"))
+    campaign_command.check_supervisor_owner(root, plan, path)
     supervisor = coord.Store(path.with_name(path.name + ".supervisor"))
     if supervisor.dir != supervisor.dir.resolve():
         raise ValueError("codex-handoff-supervisor-scope")
@@ -2072,6 +2104,7 @@ def take_handoff(path, args, fleet):
             or args.instruction_ref or args.sol_review
             or handoff_plan(fleet.REPO_ROOT, path, allowed_owners=("codex", "agy")) != Path(args.plan).resolve()):
         raise ValueError("codex-handoff-settings-mismatch")
+    campaign_command.check_supervisor_owner(fleet.REPO_ROOT, Path(args.plan).resolve(), path)
     doc = handoff_checkpoint(fleet.REPO_ROOT, path)
     if (args.handoff_ref != (doc["instructionRef"] if doc else None)
             or not handoff_is_active(fleet.REPO_ROOT, path, args.handoff_ref)):

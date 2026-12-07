@@ -1,0 +1,39 @@
+# SOL-05 독립 최종 교차검증 및 수락 판정서
+
+- Reviewer Model: `gpt-6.2-sol` (`high`)
+- Reviewer Thread ID: 01a24e84-9658-7663-ac46-93403f1ea365
+
+# SOL-05 독립 최종 수락 판정
+
+**최종 수락 불가.** 작업 A의 실제 `/chat` 경로는 공개 근거가 한 건 있으면 충분성 안내를 기록합니다. 작업 B에서는 교체 슬롯이 원래 승인 없이 새 마감을 얻었고, 이미 마감이 지난 슬롯도 저장된 잔여 시간이 양수이면 결과를 채택했습니다. 작업 B의 두 결함은 현재 코드에 합성 입력을 넣어 재현했습니다. [서버 안내 분기](/C:/AbandonWare/demo-1/demo-1/src/main/java/com/example/lms/api/ChatApiController.java:7424) · [교체 예산](/C:/AbandonWare/demo-1/demo-1/src/scripts/fleet_context_policy.py:181) · [결과 채택](/C:/AbandonWare/demo-1/demo-1/src/scripts/fleet_context_policy.py:278)
+
+## §17 필수 반례 11개
+
+| 항목 | 판정 | 독립 확인 결과 |
+|---|---|---|
+| 반례01 · 기대 보상은 높고 성공 확률은 낮은 정체 | 부분 확인 | Java·Python 테스트에서 대안이 없으면 중단하고, 유효한 대안이 있으면 대체 콜백을 1회 호출했습니다. Java 재전환 테스트는 호출자가 방문 이력을 직접 전달하며, 검토한 제품 호출부에서 `executeWithSinglePivot` 연결은 확인되지 않았습니다. [Java 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:536) · [Python 테스트](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_reward_time_budget_pivot.py:60) |
+| 반례02 · 초기 점수가 낮은 고가치 복합 작업 | VERIFIED | Java 정책과 Self-Ask 실행 테스트에서 관련 다단계 선행조건에 대해 `DEEPEN`을 확인했습니다. Python은 동일 원인 반복에 따른 예산 확대를 차단합니다. [Self-Ask 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:600) · [Python 테스트](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_reward_time_budget_pivot.py:26) |
+| 반례03 · 검색량 증가에도 품질 개선 없음 | 결함 확인 | 중복·무관 신규 문서에서 Tavily 보강이 차단되는 테스트는 통과했습니다. 관련 문서가 상위 결과에 들면 실제 권위·커버리지 변화가 0 이하인 경우에도 중간 판정에 `qualityDelta ≥ 0.02`가 전달됩니다. [Self-Ask 중간 판정](/C:/AbandonWare/demo-1/demo-1/src/main/java/com/example/lms/service/rag/SelfAskWebSearchRetriever.java:752) |
+| 반례04 · 충분한 근거 확보 후 조기 종료 | 결함 확인 | 정책의 조기 `STOP`과 검증 게이트가 명시적으로 실패한 경우의 안내 억제 테스트는 통과했습니다. 실제 컨트롤러의 보완 경로는 공개 근거 건수만으로 `EVIDENCE_READY`를 기록합니다. [정책 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:689) · [컨트롤러](/C:/AbandonWare/demo-1/demo-1/src/main/java/com/example/lms/api/ChatApiController.java:7424) |
+| 반례05 · 상위 예산 소진 | VERIFIED | Java는 미관측·0ms·낮은 양수를 구분합니다. 자식 예산은 부모 상한과 취소를 계승하며, 0ms에서 주 경로와 폴백 호출은 모두 0회였습니다. [예산 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:65) · [게이트웨이 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:349) |
+| 반례06 · 429와 예산 소진 구분 | VERIFIED | 429 동일 경로 재시도 상한은 0입니다. 게이트웨이 테스트는 해당 429에서 주 경로 1회·폴백 0회를 확인했고, 정책 테스트는 잔여 예산 안의 미방문 대안과 상위 예산 소진을 구분했습니다. [게이트웨이 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:295) · [Python 테스트](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_reward_time_budget_pivot.py:147) |
+| 반례07 · 압축·슬롯 교체 후 승인 예산 보존 | 결함 재현 | 정상 교체는 원래 마감 `1100`과 승인 ID를 보존했습니다. 원래 승인 정보가 없는 교체 슬롯에 자체 `deadlineEpoch=2850`을 넣고 현재 시각을 `1050`으로 두자 잔여 `1800초`, `executionAllowed=true`가 반환됐습니다. [예산 계승 코드](/C:/AbandonWare/demo-1/demo-1/src/scripts/fleet_context_policy.py:181) |
+| 반례08 · 동시 보상 중복 억제 | 부분 확인 | Java 요청 원장은 병렬 보상 1회와 누적 작업 400ms를 확인했고, Python 원장은 같은 보상을 두 번째 배치에서 0으로 집계했습니다. Self-Ask 호출부는 `creditOnce` 반환값을 사용하지 않아 원장 판정이 실제 보상 반영을 제어하는 근거가 부족합니다. [Java 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:426) · [Python 테스트](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_reward_time_budget_pivot.py:275) · [Self-Ask 호출부](/C:/AbandonWare/demo-1/demo-1/src/main/java/com/example/lms/service/rag/SelfAskWebSearchRetriever.java:885) |
+| 반례09 · 외부 컨텍스트 주입 | VERIFIED | 독립 합성 입력에서 정상 실행의 PASS만 계승됐습니다. `runId`가 빠진 후보와 자체 허용 목록을 제시한 외부 실행 후보가 격리됐고, Java와 Node는 외부 트레이스 문구를 거부했습니다. [압축 검증](/C:/AbandonWare/demo-1/demo-1/src/scripts/reward_time_budget_pivot.py:431) · [Node 검증](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_chat_time_budget_ui.cjs:230) |
+| 반례10 · 폴백·마감 후 늦은 응답 | 결함 재현 | 잔여 `0초` 및 누락된 실행 ID는 격리됐습니다. 이미 지난 `deadlineEpoch=1`과 저장된 `remainingSec=100`을 함께 주자 일치하는 실행의 결과가 `ADOPTED_ACTIVE_OWNER`로 채택됐습니다. 상위 예산 객체가 없는 경우도 채택됐습니다. [결과 채택 코드](/C:/AbandonWare/demo-1/demo-1/src/scripts/fleet_context_policy.py:278) |
+| 반례11 · 기존 RAG·GraphRAG·Self-Ask 보존 | VERIFIED | 지정된 기존 Java 회귀 32/32를 확인했습니다. 8,192바이트 제한 안에서 정책 필드와 GraphRAG 경로·KG 활성화·기여 레인이 함께 복원됐고, Node 결합 투영과 Python GraphRAG 스킬 라우팅도 통과했습니다. [Java 결합 테스트](/C:/AbandonWare/demo-1/demo-1/src/src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java:473) · [Node 검증](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_chat_time_budget_ui.cjs:236) · [Python 라우팅 검증](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_reward_time_budget_pivot.py:315) |
+
+## 보존·실행 분리·홈페이지 안내
+
+- **원본 보상 소스.** `RewardScoringEngine`, `MemoryReinforcementService`, `TrainingService`, `NeedleOutcomeRewarder`, `LlmRouterBandit`의 현재 SHA-256은 보존 스냅샷과 5/5 일치했습니다. 이번 기준 커밋 대조는 Git 검사 도구가 실행 파일을 열지 못해 확인 범위에서 제외했습니다. H2는 배포 전후와 현재 크기가 `32,022,528`바이트로 일치합니다. DB 내용과 학습 레코드의 무결성은 확인할 수 있는 해시나 레코드 대조 영수증이 없었습니다. [보존 스냅샷](/C:/AbandonWare/demo-1/demo-1/src/docs/ops/reward-time-budget-20261207/rl-data-preservation-snapshot.json)
+- **실행 객체와 설정 분리.** 작업 A는 JVM 요청별 `TimeBudget`과 요청 원장을 밀리초 단위로 사용합니다. 작업 B는 별도 Python 원장과 초 단위 승인 예산·예약값을 사용합니다. 검토 대상 실행 경로에서 공유 객체나 공용 설정 키는 발견되지 않았습니다. [제품 요청 원장](/C:/AbandonWare/demo-1/demo-1/src/main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotPolicy.java:235) · [개발 에이전트 예산](/C:/AbandonWare/demo-1/demo-1/src/scripts/dynamic_time_budget_advisor.py:257)
+- **한국어 안내 5종의 표시 근거.** `EVIDENCE_READY`, `CHECKING_MORE_EVIDENCE`, `PIVOTED_EFFICIENT_ROUTE`, `LOW_MARGINAL_GAIN_ANSWER`, `BUDGET_REACHED_PARTIAL`은 서버 `userNoticeCode`를 고정 한국어 문구로 매핑합니다. 실시간 문구는 서버 `ExecutionEventSignal`에서 옵니다. Node에서 5종 매핑과 누락·미등록 코드의 미표시를 확인했습니다. 서버가 근거 충분을 선언하는 조건에는 반례04의 결함이 남아 있습니다. [서버 이벤트](/C:/AbandonWare/demo-1/demo-1/src/main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotPolicy.java:528) · [표시 조건](/C:/AbandonWare/demo-1/demo-1/src/main/resources/static/js/chat-progress-view.js:1397) · [Node 검증](/C:/AbandonWare/demo-1/demo-1/src/scripts/test_chat_time_budget_ui.cjs:203)
+
+## 검증·배포 영수증
+
+- **공통 검증기와 테스트.** `VERIFIED_PENDING_APPROVAL`, 집계 13건·실패 0건, 현재 파일 SHA-256 24/24 일치입니다. 집계 13건은 Python 4건과 Node 9건입니다. 현재 별도 JUnit XML은 `TimeBudgetPivotAndGuardTest` **11/11**, 지정 Java 회귀 포함 **43/43**이며 실패·오류·건너뜀은 0건입니다. 읽기 전용 재실행에서 Python 피벗 4/4, 마감 가드 12/12, Node 9/9, `dot_tool_pick --verify`의 `allOk=true`를 확인했습니다. [공통 검증기](/C:/AbandonWare/demo-1/demo-1/src/docs/ops/reward-time-budget-20261207/common-verifier-result.json) · [JUnit XML](/C:/AbandonWare/demo-1/demo-1/src/build/test-results/test/TEST-ai.abandonware.nova.orch.timebudget.TimeBudgetPivotAndGuardTest.xml:2)
+- **공개 `/chat`.** 최초 배포는 18180 헬스 HTTP 200, 공개 릴리스 `MATCH`, 실요청 3건과 모바일 트레이스 복원 3/3을 기록했습니다. JAR SHA-256이 영수증과 일치했고, 지정 JS 3개도 현재 파일과 바이트가 일치했습니다. 현재 컴파일 산출물의 `executeWithSinglePivot`, `populateVerifiedFallbackFacts`, `countRelevantLevelDocsInTopN`은 해당 배포 JAR에 없었습니다. 후속 주기는 협동 검증 티켓 `vq-1796612594835708-11056` 등록까지만 진행된 `PARTIAL`입니다. 보강된 서버 코드의 공개 배포와 실서버에서 안내 5종의 개별 발화는 미확인입니다. [최초 배포](/C:/AbandonWare/demo-1/demo-1/src/var/chat-vibe-refresh/cycles/cycle-20261207-021238-388869/receipt.json:249) · [브라우저 영수증](/C:/AbandonWare/demo-1/demo-1/src/var/chat-browser-verify/main-20261207-111650-bb480e.json) · [후속 등록](/C:/AbandonWare/demo-1/demo-1/src/var/chat-vibe-refresh/cycles/cycle-20261207-030314-4a8ddd/receipt.json:9)
+- **정책 비교와 플릿.** 정책 비교는 합성 워크로드 5종의 오프라인 결과이며 공급자 토큰 사용량·과금은 미측정입니다. 플릿은 20건 반환, 수락 PASS 18건, `UNKNOWN` 1건, `NEEDS_CONFIRM` 1건을 기록했습니다. [정책 비교](/C:/AbandonWare/demo-1/demo-1/src/docs/ops/reward-time-budget-20261207/policy-comparison-bench.json) · [플릿 집계](/C:/AbandonWare/demo-1/demo-1/src/docs/ops/reward-time-budget-20261207/workers/fleet-harvest-summary.json)
+
+LOOP_CHECKS: 5/11  
+Overall Verdict: FAIL

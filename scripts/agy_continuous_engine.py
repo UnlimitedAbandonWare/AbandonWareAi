@@ -43,6 +43,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import central_exec_coordinator as coord  # noqa: E402
+import agy_campaign_command as campaign_command  # noqa: E402
 from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
 
 CAMPAIGN_SCHEMA = "awx.agy-continuous-campaign.v1"
@@ -312,6 +313,8 @@ def init_campaign(
         "compactionCards": [],
     }
     with store.lock_store.mutex():
+        if store.exists():
+            raise ValueError("campaign-already-exists")
         store.save(doc)
     if initial_tasks:
         return append_followup_wave(store, "wave-1", initial_tasks, reason="initial_decomposition", repo_root=repo_root)
@@ -655,6 +658,7 @@ def append_followup_wave(
     new_tasks: list[dict[str, Any]],
     *,
     reason: str = "continuous_followup",
+    commander: str = "agy",
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     """Append a new wave of tasks without mutating prior wave manifests or breaking pinned planSha256."""
@@ -665,6 +669,8 @@ def append_followup_wave(
 
     with store.lock_store.mutex():
         doc = store.load()
+        if blocked := campaign_command.campaign_submission_block(doc, commander):
+            raise ValueError(blocked)
         if any(w.get("waveId") == wave_id for w in doc["waves"]):
             raise ValueError(f"duplicate-wave-id:{wave_id}")
         existing_tasks = doc["tasks"]
@@ -730,6 +736,7 @@ def append_followup_wave(
                             if wave_plan_path.is_relative_to(repo_root) else wave_plan_path),
             "planSha256": plan_sha,
             "taskIds": [n["id"] for n in normalized],
+            "commandManaged": True,
             "createdAtUtc": utc_now_iso(),
         })
         return store.save(doc)
@@ -1225,6 +1232,7 @@ def begin_patch_unit(
     *,
     repo_root: Path = REPO_ROOT,
     coord_store_dir: Path | None = None,
+    commander: str = "agy",
 ) -> dict[str, Any]:
     """Validate safe/unprotected targets under shared writer mutex BEFORE snapshotting preimage bytes."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", str(unit_id or "")):
@@ -1236,6 +1244,8 @@ def begin_patch_unit(
 
     with _shared_patch_locks(store, repo_root, coord_store_dir):
         doc = store.load()
+        if blocked := campaign_command.campaign_submission_block(doc, commander):
+            raise RuntimeError(blocked)
         if doc.get("leaseInventoryComplete") is False:
             raise RuntimeError("patch-unit-blocked-incomplete-lease-inventory")
         protected = doc.get("protectedCodexPaths") or {}
@@ -1639,6 +1649,7 @@ def ingest_user_directive(
     *,
     action: str = "ADD_SCOPE",
     new_tasks: list[dict[str, Any]] | None = None,
+    commander: str = "agy",
     priority_overrides: dict[str, int] | None = None,
     pause_paths: list[str] | None = None,
     extra_acceptance: list[str] | None = None,
@@ -1651,6 +1662,8 @@ def ingest_user_directive(
 
     with store.lock_store.mutex():
         doc = store.load()
+        if new_tasks and (blocked := campaign_command.campaign_submission_block(doc, commander)):
+            raise ValueError(blocked)
         doc["directiveRevision"] = int(doc.get("directiveRevision") or 1) + 1
         if extra_acceptance:
             for item in extra_acceptance:
@@ -1675,7 +1688,8 @@ def ingest_user_directive(
 
     if new_tasks:
         wave_id = f"wave-u{doc['directiveRevision']}"
-        doc = append_followup_wave(store, wave_id, new_tasks, reason=f"user_directive_rev_{doc['directiveRevision']}", repo_root=repo_root)
+        doc = append_followup_wave(store, wave_id, new_tasks, reason=f"user_directive_rev_{doc['directiveRevision']}",
+                                   commander=commander, repo_root=repo_root)
     return {"ok": True, "directiveRevision": doc["directiveRevision"], "intentSha256": doc["intentSha256"]}
 
 
@@ -1818,6 +1832,7 @@ def record_verification_outcome(
     finding_codes: list[str] | None = None,
     observation: dict[str, Any] | None = None,
     spawn_repair_on_fail: bool = True,
+    commander: str = "agy",
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     """Apply verification result to a task and automatically adjust downstream waves or spawn remediation."""
@@ -1845,7 +1860,8 @@ def record_verification_outcome(
         diag = classify_and_recover_failure(task, obs_payload)
         reprioritize_tasks(doc)
         store.save(doc)
-        if spawn_repair_on_fail and diag["failureClass"] == "GENUINE_TASK_FAILURE":
+        if (spawn_repair_on_fail and diag["failureClass"] == "GENUINE_TASK_FAILURE"
+                and not campaign_command.campaign_submission_block(doc, commander)):
             rep_id = f"fix-{task_id}"[:40]
             if rep_id not in doc["tasks"]:
                 dealer = "codex" if task.get("repeatedFailures", 0) >= 2 else "auto"
@@ -1862,7 +1878,8 @@ def record_verification_outcome(
 
     if repair_spec is not None:
         wave_id = f"wave-fix-{len(doc['waves']) + 1}"
-        append_followup_wave(store, wave_id, [repair_spec], reason=f"auto_remediate_{task_id}", repo_root=repo_root)
+        append_followup_wave(store, wave_id, [repair_spec], reason=f"auto_remediate_{task_id}",
+                             commander=commander, repo_root=repo_root)
         return {"ok": True, "stage": "FAIL", "remediationSpawned": repair_spec["worker"], "diagnosis": diag}
     return {"ok": True, "stage": task["stage"], "diagnosis": diag}
 
@@ -1964,6 +1981,7 @@ def campaign_pulse_digest(
         "campaignId": doc["campaignId"],
         "executionOwner": doc.get("executionOwner", "agy"),
         "subDealer": doc.get("subDealer", "codex"),
+        "commandHandoff": campaign_command.command_status(doc),
         "cycleStage": doc.get("cycleStage"),
         "termination": gate,
         "solRoles": sol_summary,
@@ -2002,6 +2020,32 @@ def main(argv: list[str] | None = None) -> int:
     p_dir.add_argument("--text", required=True)
     p_dir.add_argument("--action", default="ADD_SCOPE")
 
+    p_req = sub.add_parser("request-command-handoff", help="Freeze new campaign submissions and emit a manual handoff")
+    p_req.add_argument("--campaign", required=True)
+    p_req.add_argument("--usage-receipt", type=Path, required=True)
+    p_req.add_argument("--remote-commit", required=True)
+    p_req.add_argument("--safe-boundary", action="store_true")
+    p_req.add_argument("--observed-now", action="store_true", help="Use a usage receipt being observed in this invocation")
+
+    p_ack = sub.add_parser("ack-command-handoff", help="Acknowledge the exact command handoff in the receiving client")
+    p_ack.add_argument("--campaign", required=True)
+    p_ack.add_argument("--handoff-id", required=True)
+    p_ack.add_argument("--receiver", required=True, choices=("agy", "codex"))
+    p_ack.add_argument("--receiver-ref", required=True, help="Receiving client session or turn reference")
+    p_ack.add_argument("--usage-receipt", type=Path, help="Fresh receiving observation for return to Antigravity")
+    p_ack.add_argument("--observed-now", action="store_true")
+
+    p_cancel = sub.add_parser("cancel-command-handoff", help="Cancel an unaccepted handoff by its exact ID")
+    p_cancel.add_argument("--campaign", required=True)
+    p_cancel.add_argument("--handoff-id", required=True)
+    p_cancel.add_argument("--commander", required=True, choices=("agy", "codex"))
+
+    p_wave = sub.add_parser("append-wave", help="Register the next wave under the current command owner")
+    p_wave.add_argument("--campaign", required=True)
+    p_wave.add_argument("--wave", required=True)
+    p_wave.add_argument("--plan", type=Path, required=True)
+    p_wave.add_argument("--commander", required=True, choices=("agy", "codex"))
+
     p_acc = sub.add_parser("fleet-accounting", help="Emit disaggregated 4-axis worker capacity & failure taxonomy")
     p_acc.add_argument("--manifest", type=Path, required=True)
 
@@ -2018,6 +2062,39 @@ def main(argv: list[str] | None = None) -> int:
         out = init_campaign(store, goal=args.goal, acceptance=args.acceptance, initial_tasks=tasks)
         print(json.dumps(campaign_pulse_digest(args.campaign, campaigns_root=args.campaigns_root), ensure_ascii=False))
         return 0 if out else 1
+    if args.cmd in {"request-command-handoff", "ack-command-handoff", "cancel-command-handoff", "append-wave"}:
+        try:
+            if args.cmd in {"request-command-handoff", "ack-command-handoff"}:
+                from agy_native_policy import capture_current_observation
+
+                now = datetime.now(timezone.utc)
+                obs = campaign_command.load_usage_receipt(args.usage_receipt) if args.usage_receipt else None
+                if args.observed_now:
+                    obs = capture_current_observation(obs, now=now)
+                    if obs is None:
+                        raise ValueError("current-usage-receipt-required")
+            if args.cmd == "request-command-handoff":
+                result = campaign_command.request_handoff(
+                    store, obs, repo_root=REPO_ROOT, remote_commit=args.remote_commit,
+                    safe_boundary=args.safe_boundary, now=now, observed_now=args.observed_now,
+                )
+            elif args.cmd == "ack-command-handoff":
+                result = campaign_command.acknowledge_handoff(
+                    store, args.handoff_id, receiver=args.receiver, receiver_ref=args.receiver_ref,
+                    repo_root=REPO_ROOT, now=now, observation=obs, observed_now=args.observed_now,
+                )
+            elif args.cmd == "cancel-command-handoff":
+                result = campaign_command.cancel_handoff(store, args.handoff_id, commander=args.commander)
+            else:
+                plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
+                tasks = plan.get("tasks") if isinstance(plan, dict) else plan
+                doc = append_followup_wave(store, args.wave, tasks, commander=args.commander)
+                result = {"ok": True, "campaignId": doc["campaignId"], "wave": doc["waves"][-1]}
+        except (OSError, ValueError, coord.CoordError) as exc:
+            print(json.dumps({"ok": False, "status": "HOLD", "reason": str(exc)}))
+            return 2
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.cmd == "status":
         print(json.dumps(campaign_pulse_digest(args.campaign, campaigns_root=args.campaigns_root), ensure_ascii=False))
         return 0

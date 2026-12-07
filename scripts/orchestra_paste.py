@@ -20,9 +20,12 @@ import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+from agy_native_policy import native_model_excluded
 from night_learning_recall import recall
 from orchestra_route import decide, next_agent, overlap_warnings
-from orchestra_signal import GIT_MEMORY_RESTORE_REQUIRED, git_memory_only, iter_signals, secret_free, validate_signal
+from orchestra_signal import (
+    GIT_MEMORY_RESTORE_REQUIRED, NATIVE_WRITE_ROLES, git_memory_only, iter_signals, secret_free, validate_signal,
+)
 
 SCHEMA = "awx.orchestra-paste.v1"
 
@@ -178,10 +181,19 @@ def native_work_block(profile):
         "measure": ("같은 입력과 수락 조건으로 읽기 전용 측정을 수행합니다. "
                     "파일 변경과 작업 위임을 보류합니다."),
     }
+    role = profile["role"]
+    work_role = {"main-orchestrator": "coordinate", "sub-dealer": "direct"}.get(role, role)
+    pairing = ""
+    if "requestedExecutorModel" in profile:
+        pairing = (
+            f"- 플래너 추론 강도 `{profile['requestedPlannerEffort']}` / 희망 실행자 "
+            f"`{profile['requestedExecutorModel']}`. Hydrogen의 추론 강도는 작업 범위에 맞게 선택합니다.\n"
+        )
     return (
         "\n## Antigravity 실행 요청\n"
         f"- 역할 `{profile['role']}` / 모드 `{profile['mode']}` / 희망 모델 `{profile['requestedModel']}`\n"
-        f"- {work[profile['role']]}\n"
+        f"{pairing}"
+        f"- {work[work_role]}\n"
         "- 공식 모델 선택기와 현재 계정 가용성을 확인합니다. 모델을 사용할 수 없는 경우 사유를 기록하고 작업 소유권을 확인합니다.\n"
         "- 범위와 부모 신호를 기존 `orchestra_resume.py freeze` / `check` 절차로 연결합니다. "
         "로컬 검사와 결정론적 도구는 맡은 세션에서 실행합니다.\n"
@@ -193,9 +205,13 @@ def native_work_block(profile):
 def check_native_scope(root, store, sig):
     from orchestra_resume import safe_file
 
+    profile = sig["nativeProfile"]
+    if sig["from"] == "codex" and native_model_excluded(
+            f"agy:{profile['requestedModel']}", f"agy:{profile.get('requestedExecutorModel', '')}"):
+        raise ValueError("native-model-policy-excluded")
     for name in sig["files"]:
         safe_file(Path(root).resolve(), name)
-    if sig["nativeProfile"]["role"] == "direct" and any(
+    if profile["role"] in NATIVE_WRITE_ROLES and any(
             row["type"] == "lease-overlap" or row.get("otherStatus") == "in-progress"
             or (row.get("otherNativeDirect") and row.get("otherStatus") in ("new", "routed"))
             for row in overlap_warnings(root, store, sig)):
@@ -222,7 +238,7 @@ def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, 
         "[개발 작업 수동 인계]\n" + signal_block(sig)
         + f"\n## 작업 연결\n- 이전 환경 {sender} / 받을 환경 {agent}\n{context}\n"
         + f"- signalStore: {json.dumps(signal_store, ensure_ascii=False)}\n"
-        + (native_work_block(sig["nativeProfile"]) if "nativeProfile" in sig else "")
+        + (native_work_block(sig["nativeProfile"]) if agent == "agy" and "nativeProfile" in sig else "")
         + "\n## 재개 기록\n" + sig["notes"].strip() + "\n"
         + (f"\n## 최근 개발 학습\n- {practice}\n" if practice else "")
         + "\n## 재개 확인\n"

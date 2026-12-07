@@ -65,6 +65,27 @@ def judge_case(root: Path, stem: str, stances: tuple[str, ...],
 
 def legacy_cases(scratch: Path) -> list[tuple]:
     cases = []
+    votes = []
+    for axis in ("definer", "aliaser", "challenger"):
+        (scratch / (axis + ".py")).write_text("# same underlying evidence\n", encoding="utf-8")
+        vote = scratch / (axis + ".md")
+        vote.write_text(branch_md(cite=axis + ".py:1"), encoding="utf-8")
+        votes.append(str(vote))
+    args = ["judge", *votes, "--root", str(scratch), "--require-independent-sources"]
+    code, out, _ = run_tool(*args)
+    cases.append(("copied-evidence-holds-policy-change",
+                  code == 4 and out.get("distinctSupportingSources") == 1, out))
+    (scratch / "challenger.py").write_text("# independent reproduction\n", encoding="utf-8")
+    code, out, _ = run_tool(*args)
+    cases.append(("distinct-evidence-permits-policy-change",
+                  code == 0 and out.get("distinctSupportingSources") == 2, out))
+    for axis, vote in zip(("definer", "aliaser", "challenger"), votes):
+        summary = scratch / (axis + "-summary.md")
+        summary.write_text(axis + " paraphrased the same original.\n", encoding="utf-8")
+        Path(vote).write_text(branch_md(cite=summary.name + ":1"), encoding="utf-8")
+    code, out, _ = run_tool(*args)
+    cases.append(("paraphrased-summaries-require-primary-citations",
+                  code == 4 and out.get("distinctSupportingSources") == 0, out))
 
     code, out, _ = judge_case(scratch, "q1", ("SUPPORT", "OPPOSE", "UNSURE"), (1, 1, 2))
     cases.append(("fixture-q1-ask-once", code == 3
@@ -79,6 +100,12 @@ def legacy_cases(scratch: Path) -> list[tuple]:
                               ("T2", "T1", "T2"))
     cases.append(("fixture-q3-hold", code == 4
                   and out.get("verdict") == "HOLD", out))
+
+    code, out, _ = judge_case(scratch, "q-distinct-oppose", ("SUPPORT", "SUPPORT", "OPPOSE"), (1, 1, 2),
+                              ("T2", "T2", "T2"))
+    cases.append(("distinct-anchor-t2-counterexample-not-outvoted",
+                  code == 4 and out.get("verdict") == "HOLD"
+                  and "counterexample-opposition" in str(out.get("reason") or ""), out))
 
     # one branch NOT_RUN -> judged with remaining two, axis named
     code, out, _ = judge_case(scratch, "not-run", ("SUPPORT", "NOT_RUN", "SUPPORT"), (1, 2, 3))
@@ -379,6 +406,13 @@ def answer_selection_cases(scratch: Path) -> list[tuple]:
         cases.append((name, "selectedAnswer" in out and out["selectedAnswer"] == expected
                       and out["selectedQuery"] == args.question
                       and (out["fallbackReason"] is not None) == (expected is None), out))
+        if name == "opposition-keeps-original":
+            cases.append(("opposition-records-counterexample-fallback-reason",
+                          out["judge"]["verdict"] == "HOLD"
+                          and out["fallbackReason"] == "counterexample_opposed", out))
+        elif name in ("divergent-answers-keeps-original", "multiple-corroborated-answers"):
+            cases.append((f"{name}-fallback-reason",
+                          out["fallbackReason"] == "no_corroborated_answer", out))
     adapter = FakeOAuth(
         mutate=lambda: source.write_text("# replaced\nANSWER = 'green'\n", encoding="utf-8"),
         mutate_at=0, findings=[("supported", [green])] * 3,

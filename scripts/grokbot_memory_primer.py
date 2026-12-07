@@ -624,6 +624,31 @@ def tier3_semantic():
     }
 
 
+# Native-model selection comes from the current project policy and user's turn.
+_NATIVE_MODEL_POLICY = (
+    "docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#carbon-primary-commander-correction"
+)
+_NATIVE_MODEL = re.compile(
+    r"\b(?:gemini[ -]+4[ -]+(?:neon|argon|carbon|hydrogen)|"
+    r"neon(?!\s+postgres(?:ql)?\b)|argon|carbon|hydrogen)\b|(?:네온|아르곤|카본|하이드로젠)",
+    re.IGNORECASE,
+)
+_NEON_DATABASE = re.compile(r"\b(?:Neon\s+Postgres(?:ql)?|Postgres(?:ql)?\s*\(Neon\))", re.I)
+_NATIVE_CONTEXT = re.compile(
+    r"\b(?:antigravity|agy|gemini|commander|planner|orchestrator|fallback|escalat\w*|use|select|retain|prefer|recommend|default|promot\w*|primary|lead)\b|"
+    r"(?:지휘|승격|폴백|오케스트레이터|플래너|선택|전환|사용|추천|주력|기본|우선)", re.IGNORECASE,
+)
+_RECALLED_TEXT_FIELDS = (
+    "topic", "summary", "title", "model", "pattern", "failedApproach", "followUp", "acceptanceClaim",
+)
+
+
+def _native_policy_episode(row):
+    text = " ".join(str(row.get(field) or "") for field in _RECALLED_TEXT_FIELDS)
+    text = _NEON_DATABASE.sub("", text)
+    return bool(_NATIVE_MODEL.search(text) and _NATIVE_CONTEXT.search(text))
+
+
 # ---------------- assembly ----------------
 
 def _fmt_md(data):
@@ -706,6 +731,8 @@ def _compact_authority_text(data, fmt, max_chars, orig_counts):
         f"{h_prefix}T3 Guards: secrets=env-only; no push/pull/commit/add -A (agent_git_vibe_commit.py); other-leases=hands-off; surface=/chat",
         t2_status_line,
     ]
+    if data.get("antigravity"):
+        core_lines.append(f"Native model policy: {_NATIVE_MODEL_POLICY}")
     out = "\n".join(core_lines)
     if len(out) <= max_chars:
         exps = t2.get("experience") or []
@@ -740,7 +767,7 @@ def _compact_authority_text(data, fmt, max_chars, orig_counts):
 
 
 def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS, *,
-                 task_id=None, scope=None, paths=None, query=None, skip_git=False):
+                 task_id=None, scope=None, paths=None, query=None, skip_git=False, antigravity=False):
     """Return a bounded primer; JSON needs >=2 chars and uses structural omission."""
     if fmt == "json" and max_chars < 2:
         raise ValueError("JSON max_chars must be at least 2")
@@ -760,6 +787,13 @@ def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS, *,
         "t2": t2_data,
         "t3": tier3_semantic(),
     }
+    if antigravity:
+        data["antigravity"] = True
+        data["t3"]["rules"].append(f"Consult current instructions for native models: {_NATIVE_MODEL_POLICY}")
+        data["t2"] = {
+            category: [row for row in episodes if not _native_policy_episode(row)]
+            for category, episodes in t2_data.items()
+        }
     if scoped:
         data["scoped"] = True
     if task_id and str(task_id).strip():
@@ -802,6 +836,8 @@ def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS, *,
                       "journals": len(t1["journals"]), "gitDirty": t1["gitDirty"]}
         data["t2"] = dict(episodic_counts, omitted=True)
         data["t3"] = {"projectRoot": data["t3"]["projectRoot"], "omitted": True}
+        if antigravity:
+            data["t3"]["nativeModelPolicy"] = _NATIVE_MODEL_POLICY
         out = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         if len(out) > max_chars:
             out = json.dumps({"maxChars": max_chars, "truncated": True}, separators=(",", ":"))
@@ -866,6 +902,7 @@ def main(argv=None):
     parser.add_argument("--path", action="append", default=None, help="repo-relative file path(s) to prioritize")
     parser.add_argument("--query", default=None, help="goal/topic keywords to prioritize")
     parser.add_argument("--skip-git", action="store_true", help="skip git status dirty count probe")
+    parser.add_argument("--antigravity", action="store_true", help="exclude native-model episodes from active development context")
     parser.add_argument("--copy", action="store_true", help="also copy to clipboard (Set-Clipboard)")
     parser.add_argument("--quiet", action="store_true", help="suppress stdout print (useful with --copy)")
     args = parser.parse_args(argv)
@@ -878,6 +915,7 @@ def main(argv=None):
         paths=args.path,
         query=args.query,
         skip_git=args.skip_git,
+        antigravity=args.antigravity,
     )
     copied = None
     if args.copy:

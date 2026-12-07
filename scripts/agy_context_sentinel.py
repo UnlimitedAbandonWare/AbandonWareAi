@@ -721,17 +721,22 @@ def build_anchor_delta_card(
         snap = doc.get("lastSnapshot") or {"ref": "", "sha256": ""}
         anchor = doc["immutableAnchor"]
         full_chain = list(anchor.get("instructionChain") or [])
-        # Keep epoch 1 (initial) + newest epochs first
+        # Older epochs establish provenance. Only the latest epoch supplies active instructions.
         chain_proj = [
             {
-                "epoch": r["epoch"],
-                "directiveSha256": r["directiveSha256"],
-                "supersedes": r.get("supersedes"),
-                "constraints": list(r.get("constraints") or [])[:6],
-                "nonGoals": list(r.get("nonGoals") or [])[:4],
+                "epoch": row["epoch"],
+                "directiveSha256": row["directiveSha256"],
+                "supersedes": row.get("supersedes"),
             }
-            for r in full_chain
+            for row in full_chain
         ]
+        if chain_proj:
+            latest = full_chain[-1]
+            chain_proj[-1].update(
+                summary=latest.get("summary", ""),
+                constraints=list(latest.get("constraints") or [])[-6:],
+                nonGoals=list(latest.get("nonGoals") or [])[-4:],
+            )
         verified_proj = [
             {
                 "id": v["id"],
@@ -834,6 +839,7 @@ def build_anchor_delta_card(
                     "instructionEpoch": doc["instructionEpoch"],
                     "checkpointEpoch": doc.get("checkpointEpoch", 0),
                     "snapshot": {"ref": snap.get("ref", ""), "sha256": snap.get("sha256", "")},
+                    "nextCheckId": doc.get("nextCheckId", ""),
                     "immutableAnchor": {
                         "goal": goal_raw[:16],
                         "instructionChain": [{"epoch": doc["instructionEpoch"], "directiveSha256": latest_sha}],
@@ -845,10 +851,15 @@ def build_anchor_delta_card(
                         card["immutableAnchor"]["goal"] = g[:-4] if len(g) > 4 else ""
                     elif "goal" in card["immutableAnchor"]:
                         card["immutableAnchor"].pop("goal", None)
+                    elif card.get("nextCheckId") and len(card["nextCheckId"].encode("utf-8")) > 32:
+                        # An incomplete identifier cannot be run. Load the full check from the bound snapshot.
+                        card.pop("nextCheckId")
                     elif len(card["campaign"]) > 8:
                         card["campaign"] = card["campaign"][:-4]
                     elif len(card["binding"]) > 8:
                         card["binding"] = card["binding"][:-8]
+                    elif "nextCheckId" in card:
+                        card.pop("nextCheckId")
                     else:
                         break
                 break

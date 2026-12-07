@@ -1,0 +1,275 @@
+{
+  "schemaVersion": "demo1.source-edit-three-way-preflight.v1",
+  "canonicalQueryCount": 3,
+  "processMode": "single-agent-logical-roles",
+  "evidenceSnapshotHash": "5aaca8cdf2e1fec4a1662f578e61c26e04d51e79d9d9375f7bf6cae3e071e24f",
+  "evidenceRows": [
+    {
+      "id": "E01",
+      "path": "main/java/com/example/lms/assist/JevBudgetLedger.java",
+      "exists": false,
+      "sha256": null
+    },
+    {
+      "id": "E02",
+      "path": "main/java/com/example/lms/assist/JevEvaluationRuntime.java",
+      "exists": true,
+      "sha256": "e074856b1485cf78c17b0374298d80bdfdc7bf3309bc2eea5c8dceed1a52209c"
+    },
+    {
+      "id": "E03",
+      "path": "main/java/com/example/lms/assist/JevChoiceAdvisor.java",
+      "exists": true,
+      "sha256": "84bd56c5f5c721c604ae403d40d42eb9c299f81e23edb76043c40c31d7482c56"
+    },
+    {
+      "id": "E04",
+      "path": "main/java/com/example/lms/assist/JevGatewayClient.java",
+      "exists": true,
+      "sha256": "9d1cd8491513850851d1708c3be15dc251c423637f86d07ce9eeff7052c014cb"
+    },
+    {
+      "id": "E05",
+      "path": "main/java/com/example/lms/service/rag/handler/OrchestrationGate.java",
+      "exists": true,
+      "sha256": "7b99be05c1eed49e3693f0f146bb95231d478350d237b80354244e392aff2012"
+    },
+    {
+      "id": "E06",
+      "path": "main/java/com/example/lms/service/rag/handler/JevRetrievalGateHandler.java",
+      "exists": true,
+      "sha256": "4b7288bee2813202130efad5f3072092cdeda922fff1616b0c7121b69fed5153"
+    },
+    {
+      "id": "E07",
+      "path": "main/java/com/example/lms/service/rag/SelfAskPlanner.java",
+      "exists": true,
+      "sha256": "c39fd8c91e95285f2bfe55bef8f5b2c85d847b03aa0e0627a4684b9f59c32c83"
+    },
+    {
+      "id": "E08",
+      "path": "main/java/com/example/lms/service/rag/SelfAskSearchBudget.java",
+      "exists": true,
+      "sha256": "d1bcbeac808745ef4b7a8edfc7c94470e9bd3aa25b1fd3854d76efe5aab69cca"
+    },
+    {
+      "id": "E09",
+      "path": "main/java/com/example/lms/llm/OpenAiBenefitPolicy.java",
+      "exists": false,
+      "sha256": null
+    },
+    {
+      "id": "E10",
+      "path": "main/java/com/example/lms/llm/OpenAiModelSelectionPolicy.java",
+      "exists": true,
+      "sha256": "ab131bfe93ffce3bb892730aa014d81e53209b4462a794fb350a803d7693e9bd"
+    },
+    {
+      "id": "E11",
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailureCategory.java",
+      "exists": false,
+      "sha256": null
+    },
+    {
+      "id": "E12",
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailureAlertRelay.java",
+      "exists": false,
+      "sha256": null
+    },
+    {
+      "id": "E13",
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternDetector.java",
+      "exists": true,
+      "sha256": "4cf9c0468c0618775698704d199b95aeb404331746dbd8437d843281e2e35165"
+    },
+    {
+      "id": "E14",
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternOrchestrator.java",
+      "exists": true,
+      "sha256": "c15e6c622efddf7d0bc287a9c1c585ec1462688cefc74acf3755e5a17cfc8762"
+    },
+    {
+      "id": "E15",
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternJsonlWriter.java",
+      "exists": true,
+      "sha256": "c5231a867f4755ef4771dd80ea25d3338521604621242a27f44121af00cde8a6"
+    },
+    {
+      "id": "E16",
+      "path": "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+      "exists": true,
+      "sha256": "90d10081cc0d869b7f42abe0efd2b0bef817b943843f8aa625fe1d9a52620ac6"
+    },
+    {
+      "id": "E17",
+      "path": "main/resources/static/js/chat-trace-ui.js",
+      "exists": true,
+      "sha256": "3d66e5ae6ac13e1002a809aa4b4e4a81fbd79fdd1853e0f545d80b6fe119652c"
+    },
+    {
+      "id": "E18",
+      "path": "scripts/apikit/jev_ledger.py",
+      "exists": true,
+      "sha256": "2b2c65c8a3e5c6f016d204afdf09c50c8efec2803a950735fd88872fcfd29b78"
+    },
+    {
+      "id": "E19",
+      "path": "scripts/orch/dyn/jev_wire.py",
+      "exists": true,
+      "sha256": "7c3f6c2d501b7e4fbf4e615cdfc176cfd952f680a83d447ec2fec0f0cc540994"
+    },
+    {
+      "id": "E20",
+      "path": "scripts/dot_api_fail_reporter.py",
+      "exists": true,
+      "sha256": "67da2c341d918401cc22a81a4b529fe850e16e03d449203874eb6f5349a91ddc"
+    }
+  ],
+  "POSITIVE_QUERY": {
+    "packetType": "POSITIVE_QUERY",
+    "evidenceSnapshotHash": "5aaca8cdf2e1fec4a1662f578e61c26e04d51e79d9d9375f7bf6cae3e071e24f",
+    "candidateGoal": "Connect Jev probability axes, durable $22 USD reservation, dev-tool Jev fence, OpenAI benefit lanes, conditional 0-3 Self-Ask, 13-type FailurePattern Telegram/DOT relay, and user-safe trace projection.",
+    "scenarioWorlds": [
+      {
+        "scenarioId": "S1_CASUAL_SKIP_AND_JEV_AXES",
+        "premise": "Skip casual/translation in OrchestrationGate & JevRetrievalGateHandler; batch SELF_ASK_AXES in one Jev call to select 0..3 BQ/ER/RC axes",
+        "evidenceIds": [
+          "E03",
+          "E05",
+          "E06",
+          "E07"
+        ],
+        "falsifier": "ConditionalGuardAndSelfAskTest or A01..A06 fails"
+      },
+      {
+        "scenarioId": "S2_DURABLE_22USD_BUDGET_AND_DEVTOOL_FENCE",
+        "premise": "Cross-JVM FileChannel-locked JevBudgetLedger ($18/$2/$2 within $22) + devtool live Jev block in Java & Python",
+        "evidenceIds": [
+          "E01",
+          "E02",
+          "E18",
+          "E19"
+        ],
+        "falsifier": "Concurrent/restart race exceeds cap or devtool live call succeeds"
+      },
+      {
+        "scenarioId": "S3_OPENAI_BENEFIT_BOUNDARY_AND_STRICT_MODEL",
+        "premise": "OpenAiBenefitPolicy separates OAuth gpt-6.2-sol, Pro $200 credit, public/synthetic free daily tokens, and paid API",
+        "evidenceIds": [
+          "E09",
+          "E10"
+        ],
+        "falsifier": "gpt-6.2-sol or private chat marked free-token eligible"
+      },
+      {
+        "scenarioId": "S4_FAILURE_13TYPE_TELEGRAM_HOLD_AND_DOT_STAGING",
+        "premise": "13-category FailureCategory + FailureAlertRelay deduplicates incidents, honors Telegram 429 HOLD, and separates DOT local staging from receipt",
+        "evidenceIds": [
+          "E11",
+          "E12",
+          "E14",
+          "E15",
+          "E20"
+        ],
+        "falsifier": "Duplicate alert emitted, Telegram called under 429 HOLD, or unconfirmed DOT marked received"
+      }
+    ]
+  },
+  "NEGATIVE_QUERY": {
+    "packetType": "NEGATIVE_QUERY",
+    "evidenceSnapshotHash": "5aaca8cdf2e1fec4a1662f578e61c26e04d51e79d9d9375f7bf6cae3e071e24f",
+    "challengedGoal": "Audit regressions, foreign lease overlap, budget race, and public trace leakage across S1..S4",
+    "scenarioAttacks": [
+      {
+        "scenarioId": "S1_CASUAL_SKIP_AND_JEV_AXES",
+        "counterExample": "Simple greeting skip breaking ConditionalGuardAndSelfAskTest or weighted planner forcing 3 lanes",
+        "smallestDisconfirmingProbe": "Run ConditionalGuardAndSelfAskTest + planner 0..3 axis test",
+        "evidenceIds": [
+          "E05",
+          "E07"
+        ]
+      },
+      {
+        "scenarioId": "S2_DURABLE_22USD_BUDGET_AND_DEVTOOL_FENCE",
+        "counterExample": "Post-send unknown cost treated as $0 or historical-only gate allowing parallel overrun",
+        "smallestDisconfirmingProbe": "Race 2 admissions against 1 unit remaining + unobserved cost hold test",
+        "evidenceIds": [
+          "E02",
+          "E18"
+        ]
+      },
+      {
+        "scenarioId": "S3_OPENAI_BENEFIT_BOUNDARY_AND_STRICT_MODEL",
+        "counterExample": "Mutating user-specified strict model or leaking private chat to data-sharing tier",
+        "smallestDisconfirmingProbe": "Strict model invariance & private-scope denial unit checks",
+        "evidenceIds": [
+          "E09",
+          "E10"
+        ]
+      },
+      {
+        "scenarioId": "S4_FAILURE_13TYPE_TELEGRAM_HOLD_AND_DOT_STAGING",
+        "counterExample": "Diagnostic text splitting dedupe key or exceeding AnswerExecutionTrace 8192B",
+        "smallestDisconfirmingProbe": "Repeated varying-message dedupe test + 8192B trace capture test",
+        "evidenceIds": [
+          "E14",
+          "E16",
+          "E20"
+        ]
+      }
+    ]
+  },
+  "NEUTRAL_QUERY": {
+    "packetType": "NEUTRAL_QUERY",
+    "evidenceSnapshotHash": "5aaca8cdf2e1fec4a1662f578e61c26e04d51e79d9d9375f7bf6cae3e071e24f",
+    "forwardOrder": [
+      "POSITIVE_QUERY",
+      "NEGATIVE_QUERY"
+    ],
+    "reverseOrder": [
+      "NEGATIVE_QUERY",
+      "POSITIVE_QUERY"
+    ],
+    "forwardVerdict": "APPLY",
+    "reverseVerdict": "APPLY",
+    "forwardDecisiveEvidenceIds": [
+      "E02",
+      "E03",
+      "E05",
+      "E07",
+      "E10",
+      "E14",
+      "E16",
+      "E18",
+      "E20"
+    ],
+    "reverseDecisiveEvidenceIds": [
+      "E02",
+      "E03",
+      "E05",
+      "E07",
+      "E10",
+      "E14",
+      "E16",
+      "E18",
+      "E20"
+    ],
+    "orderStable": true,
+    "verdict": "APPLY",
+    "scoreInputs": {
+      "evidenceStrength": 0.95,
+      "causalStrength": 0.92,
+      "verificationFeasibility": 0.95,
+      "userValue": 0.92,
+      "reversibility": 0.95,
+      "costEfficiency": 0.95,
+      "timeFit": 0.9,
+      "blastRadius": 0.18,
+      "ambiguity": 0.1,
+      "authorityOrSafetyExpansion": 0.0
+    },
+    "goalScore": 88.6,
+    "nextWorkflow": "existing-source-owner-guard",
+    "confidence": "H"
+  }
+}

@@ -497,5 +497,70 @@ class CheckGoal(unittest.TestCase):
         self.assertEqual(2, caught.exception.code)
 
 
+class ReadOnlyAndActiveIntentProtectionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _ago(self, **kw):
+        return (datetime.now(timezone.utc) - timedelta(**kw)).isoformat()
+
+    def test_check_no_auto_reap_and_read_only_never_mutate_25h_stale_journal(self):
+        _journal(self.root, "stale-25h-aabb1122", "agy", updated_at=self._ago(hours=25))
+        jpath = self.root / BASE / "stale-25h-aabb1122" / "journal.json"
+        before_bytes = jpath.read_bytes()
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = g.main(["check", "--root", str(self.root), "--agent", "agy",
+                           "--skip-lease-scan", "--read-only"])
+        self.assertEqual(7, code)
+        self.assertEqual(before_bytes, jpath.read_bytes(), "read-only check must not write journal.json")
+        out = json.loads(buf.getvalue())
+        self.assertFalse(out["autoReap"]["enabled"])
+        self.assertEqual([], out["autoReap"]["reaped"])
+
+    def test_31min_idle_journal_with_fresh_active_session_intent_is_protected(self):
+        _journal(self.root, "uaw-synergy-20261207-11223344", "agy",
+                 updated_at=self._ago(minutes=31), purpose="read-heavy analysis")
+        intent_dir = self.root / "data" / "agent-intents"
+        intent_dir.mkdir(parents=True, exist_ok=True)
+        (intent_dir / "agy-agy-uaw-synergy-20261207.json").write_text(json.dumps({
+            "schema": "awx.session-intent.v1",
+            "agent": "agy",
+            "session_id": "agy-uaw-synergy-20261207",
+            "status": "ACTIVE",
+            "started_at": self._ago(minutes=35),
+            "heartbeat_at": self._ago(minutes=2),
+            "goal": "Active sibling campaign",
+            "topics": ["uaw-synergy-20261207"],
+            "files_write": [],
+            "files_read_heavy": [],
+            "outputs": [],
+            "needs_restart": False,
+        }), encoding="utf-8")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = g.main(["check", "--root", str(self.root), "--agent", "agy",
+                           "--skip-lease-scan", "--no-auto-reap"])
+        out = json.loads(buf.getvalue())
+        self.assertEqual(0, code, out)
+        self.assertTrue(out["allowedOpen"])
+        self.assertTrue(out["ownedInProgress"][0]["protected"])
+        self.assertIn("active-intent", out["ownedInProgress"][0]["protectReason"])
+
+        # Implicit switch without --old-task must skip the active-intent protected sibling
+        sbuf = io.StringIO()
+        with redirect_stdout(sbuf):
+            scode = g.main(["switch", "--root", str(self.root), "--agent", "agy",
+                            "--skip-lease-scan", "--new-purpose", "other task"])
+        sout = json.loads(sbuf.getvalue())
+        self.assertEqual(0, scode, sout)
+        self.assertEqual([], sout["closed"])
+        self.assertEqual(1, len(sout["skipped"]))
+
+
 if __name__ == "__main__":
     unittest.main()

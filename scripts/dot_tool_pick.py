@@ -113,6 +113,29 @@ def _spring_command(action: str) -> str:
 # check: 존재 검증 대상 경로 (root 상대 또는 절대). skill: .agents/skills/<n>/SKILL.md
 TRIGGERS = [
     {
+        "id": "reward-time-budget-pivot",
+        "keywords": [
+            "보상 대비 시간 예산", "시간 예산 피벗", "한계효용 피벗", "reward_time_budget_pivot",
+            "demo1-reward-time-budget-pivot", "marginal utility pivot", "예산 과투입 방지",
+            "반복 실패 예산", "매몰 비용 차단", "sunk cost pivot", "시간 예산 최적화",
+            "dynamic_time_budget_advisor", "보상·시간 예산 기반",
+        ],
+        "intent": "reward-time-budget-pivot",
+        "skill": "demo1-reward-time-budget-pivot",
+        "primary": "python -B scripts/reward_time_budget_pivot.py evaluate --parent-budget-sec 1800 --wall-elapsed-sec 0",
+        "fallbacks": [
+            "python -B scripts/dynamic_time_budget_advisor.py --goal \"<goal>\" --json",
+            "python -B scripts/deadline_scope_guard.py --task-type fix --target <path> --est-seconds 600 --json",
+            "python -B scripts/reward_time_budget_pivot.py compare-bench",
+        ],
+        "check": [
+            "scripts/reward_time_budget_pivot.py",
+            "scripts/dynamic_time_budget_advisor.py",
+            "scripts/deadline_scope_guard.py",
+        ],
+        "syntax": "reward_time_budget_pivot.py evaluate|compare-bench (복합/장시간/반복실패/다중에이전트 한계효용·피벗·상위예산 보존)",
+    },
+    {
         "id": "focused-probe-abara",
         "keywords": ["집중탐침", "아바라", "abara", "탐침", "focused probe",
                      "정보 비대칭", "정보의 비대칭", "무작위성", "엔트로피",

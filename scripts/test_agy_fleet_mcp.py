@@ -31,7 +31,8 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
 
     def test_managed_desktop_first_packet_is_bounded_and_later_pressure_yields(self):
         payload = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-desktop",
-                   "lastUserInput": "Run synthetic independent tests", "invocationNum": 0}
+                   "lastUserInput": "Run synthetic independent tests", "invocationNum": 0,
+                   "orchestratorMode": "support"}
         initial = agy_fleet_hook.managed_pre(ROOT, payload)
         note = initial["injectSteps"][0]["ephemeralMessage"]
         self.assertIn(".fleet-progress.json", note)
@@ -49,9 +50,10 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
             "Add DEMO_FLAG as a Windows user environment variable"))
         self.assertIn("For a credential", env_request["injectSteps"][0]["ephemeralMessage"])
 
-    def test_default_managed_handoff_keeps_invocation_three_yield(self):
+    def test_explicit_support_handoff_keeps_invocation_three_yield(self):
         payload = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-default-yield",
-                   "lastUserInput": "Run synthetic independent tests", "invocationNum": 0}
+                   "lastUserInput": "Run synthetic independent tests", "invocationNum": 0,
+                   "orchestratorMode": "support"}
         self.assertIn("For tasks needing execution",
                       agy_fleet_hook.managed_pre(ROOT, payload)["injectSteps"][0]["ephemeralMessage"])
         self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(payload, invocationNum=2)), {})
@@ -77,10 +79,11 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
                 self.assertNotIn("agy_fleet_launch", note)
                 self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(event, invocationNum=3)), {})
                 hold = agy_fleet_hook.managed_pre(ROOT, dict(event, invocationNum=4, scopeChanged=True))
-                self.assertIn("yield to Codex", hold["injectSteps"][0]["ephemeralMessage"])
+                self.assertIn("Keep current ownership", hold["injectSteps"][0]["ephemeralMessage"])
 
     def test_support_terms_do_not_take_over_product_or_provider_denials(self):
-        event = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-mixed", "invocationNum": 0}
+        event = {"workspacePaths": [str(ROOT)], "conversationId": "synthetic-mixed", "invocationNum": 0,
+                 "orchestratorMode": "support"}
         cases = (
             {"lastUserInput": "Fix the MCP link and refactor product source across services"},
             {"lastUserInput": "Check MCP and rewrite all Java services"},
@@ -906,7 +909,7 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
                 ROOT, {"workspacePaths": [str(ROOT)], "conversationId": uid,
                        "lastUserInput": compacted, "invocationNum": 4}), {})
             # Forced scopeChanged still yields safely
-            self.assertIn("yield to Codex", agy_fleet_hook.managed_pre(
+            self.assertIn("Keep current ownership", agy_fleet_hook.managed_pre(
                 ROOT, dict(ok_event, invocationNum=3, scopeChanged=True))["injectSteps"][0]["ephemeralMessage"])
 
     def test_carbon_commander_directive_uses_main_orchestrator_budget_and_tracks_sup_helper_reload(self):

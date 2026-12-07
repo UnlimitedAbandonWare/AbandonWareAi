@@ -311,8 +311,17 @@
     return out;
   }
 
+  const SERVER_BUDGET_NOTICES = Object.freeze({
+    EVIDENCE_READY: '답변에 필요한 근거를 확보했습니다.',
+    CHECKING_MORE_EVIDENCE: '추가 근거를 확인하고 있습니다.',
+    PIVOTED_EFFICIENT_ROUTE: '더 효율적인 탐색 경로로 전환했습니다.',
+    LOW_MARGINAL_GAIN_ANSWER: '추가 검색의 효과가 낮아 확보한 근거로 답변합니다.',
+    BUDGET_REACHED_PARTIAL: '시간 예산에 도달하여 확인된 범위에서 답변합니다.'
+  });
+
   function formatActorLabel(actorId) {
     if (!actorId) return '시스템';
+    if (actorId === 'budget:policy') return '시간 예산 정책';
     if (actorId.startsWith('agent:')) return '에이전트 ' + actorId.slice(6);
     if (actorId.startsWith('tool:')) return '도구 ' + actorId.slice(5);
     if (actorId === 'retrieval:graph_rag') return 'GraphRAG 탐색';
@@ -1071,6 +1080,16 @@
     'rag.lineage.graphDropped': 'GraphRAG 근거 누락 감지',
     'rag.lineage.status': '근거 계보 판정',
     'rag.lineage.dropReason': '근거 누락 사유',
+    'timeBudget.policy.decision': '시간 예산 판단',
+    'timeBudget.policy.causeClass': '예산 원인 분류',
+    'timeBudget.policy.pivotReason': '예산 판단 사유',
+    'timeBudget.policy.elapsedMs': '정책 관측 경과 (ms)',
+    'timeBudget.policy.budgetMs': '상위 허용 예산 (ms)',
+    'timeBudget.policy.remainingMs': '남은 시간 예산 (ms)',
+    'timeBudget.policy.reserveMs': '응답·검증 예약 (ms)',
+    'timeBudget.policy.cumulativeWorkMs': '병렬 누적 투입 (ms)',
+    'timeBudget.policy.routePath': '실제 탐색 경로',
+    'timeBudget.policy.duplicateRewardSuppressed': '중복 보상 산정 억제',
     inputTokens: '제공자가 보고한 입력 토큰', outputTokens: '제공자가 보고한 출력 토큰',
     totalTokens: '제공자가 보고한 전체 토큰', serverElapsedMs: '서버에서 답변 준비까지 (ms)'
   };
@@ -1227,6 +1246,27 @@
       'finalAnswer.releaseStatus': '답변 공개',
       'finalAnswer.releaseReason': '공개 판정 사유'
     }));
+    const serverNoticeCode = receipt.facts['timeBudget.policy.userNoticeCode'];
+    const serverNoticeText = Object.hasOwn(SERVER_BUDGET_NOTICES, serverNoticeCode)
+      ? SERVER_BUDGET_NOTICES[serverNoticeCode] : null;
+    const budgetPolicyLines = [
+      ...(serverNoticeText ? [serverNoticeText] : []),
+      ...labeledValues(receipt.facts, {
+        'timeBudget.policy.decision': '판단',
+        'timeBudget.policy.causeClass': '원인',
+        'timeBudget.policy.pivotReason': '사유',
+        'timeBudget.policy.elapsedMs': '경과(ms)',
+        'timeBudget.policy.budgetMs': '예산(ms)',
+        'timeBudget.policy.remainingMs': '잔여(ms)',
+        'timeBudget.policy.reserveMs': '예약(ms)',
+        'timeBudget.policy.cumulativeWorkMs': '누적작업(ms)',
+        'timeBudget.policy.routePath': '경로',
+        'timeBudget.policy.duplicateRewardSuppressed': '중복보상억제'
+      })
+    ];
+    if (budgetPolicyLines.length > 0) {
+      detailRow(list, '시간 예산 및 경로 판단', budgetPolicyLines);
+    }
     const promoted = receipt.facts['rag.evidence.promotion.promotedCount'];
     const citable = receipt.facts['rag.evidence.promotion.distinctCitableLocatorCount'];
     const localDocs = receipt.facts['prompt.localDocsCount'];
@@ -1353,7 +1393,10 @@
       [summary.vectorSearchOutcome === 'MATCHES', '벡터 검색 · 후보 확인', ''],
       [summary.vectorSearchOutcome === 'EMPTY', '벡터 검색 · 채택 후보 없음', ''],
       [compression, '기억 압축', 'compression'],
-      [summary.documentCompression, '검색 문서 압축', 'compression']
+      [summary.documentCompression, '검색 문서 압축', 'compression'],
+      [Object.hasOwn(SERVER_BUDGET_NOTICES, facts?.['timeBudget.policy.userNoticeCode']),
+        SERVER_BUDGET_NOTICES[facts?.['timeBudget.policy.userNoticeCode']],
+        facts?.['timeBudget.policy.userNoticeCode'] === 'BUDGET_REACHED_PARTIAL' ? 'bypass' : '']
     ];
     view.badges.replaceChildren();
     for (const [observed, text, tone] of badges) {

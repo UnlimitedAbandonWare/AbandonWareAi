@@ -16,6 +16,84 @@ import devin_fleet_rebalancer as reb  # noqa: E402
 
 
 class DevinFleetRebalancerTests(unittest.TestCase):
+
+    def test_dispatch_keeps_uncorroborated_predecessor_receipt_advisory(self):
+        claimed_pass, pending = "compile scoped module", "run integration regression"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "owned.txt").write_text("postimage", encoding="utf-8")
+            evidence = root / "var" / "compile-receipt.json"
+            evidence.parent.mkdir()
+            commit = "d" * 40
+            claim = {
+                "runId": "run-old", "check": claimed_pass, "result": "PASS",
+                "independentSession": True, "baseCommit": commit, "instructionEpoch": 2,
+                "postimageSha256": reb._snapshot_allowed_paths(["owned.txt"], root),
+            }
+            evidence.write_text(json.dumps(claim), encoding="utf-8")
+            claim.update(evidence="var/compile-receipt.json", evidenceSha256=reb.pkt.sha256_file(evidence))
+            worker = {
+                "worker": "w-advisory", "run_id": "run-old", "jobId": "job-220",
+                "acceptance": [claimed_pass, pending], "allowed_paths": ["owned.txt"],
+                "instructionEpoch": 2, "access": "read-only", "completedChecks": [claim],
+            }
+
+            def build(run_id, **fields):
+                status = {"run_id": run_id, "state": "EXITED_UNVERIFIED", **fields}
+                health = {"run_id": run_id, "reason": "hot_loop"}
+                return reb.build_replacement_spec(worker, status, health, {}, repo_root=root)
+
+            def delegate(goal, acceptance, allowed, *, context, **kwargs):
+                self.assertIn("[replaces=run-old]", goal)
+                self.assertEqual(acceptance, [claimed_pass, pending])
+                self.assertIn("Unconfirmed predecessor claims", context)
+                self.assertIn("Run every pending check.", context)
+                ref = next(line.split("=", 1)[1] for line in context.splitlines()
+                           if line.startswith("- fullAcceptanceRef="))
+                recovery = json.loads(Path(ref).read_text(encoding="utf-8"))
+                self.assertEqual(recovery["replaces"], "run-old")
+                self.assertEqual(recovery["advisoryPredecessorChecks"], [claim])
+                self.assertEqual(recovery["fullAcceptance"], [claimed_pass, pending])
+                self.assertEqual(recovery["completedAcceptance"], [])
+                return {"ok": True, "run_id": "run-new", "state": "PENDING"}
+
+            with unittest.mock.patch.object(reb, "_current_head", return_value=commit):
+                worker["completedChecks"] = [{**claim, "runId": "run-unrelated"}]
+                self.assertIn(claimed_pass, build("run-old")["acceptance"])
+                worker["completedChecks"] = [{"check": claimed_pass, "result": "PASS"}]
+                self.assertIn(claimed_pass, build("run-old")["acceptance"])
+                worker["completedChecks"] = [claim]
+                spec = build("run-old")
+                entry, result = reb._respawn_entry(
+                    worker, spec, {"reason": "hot_loop"}, apply=True, repo_root=root,
+                    store_dir=root / "var", delegate_fn=delegate, handoff_claim_fn=lambda *args, **kwargs: None,
+                )
+                self.assertTrue(entry["ok"])
+                self.assertEqual(result["origRunId"], "run-old")
+                self.assertEqual(result["worker"]["jobId"], "job-220")
+                self.assertEqual(worker["replacementHistory"][0]["newRunId"], "run-new")
+                self.assertEqual(build("run-new")["advisoryPredecessorChecks"], [claim])
+                worker["instructionEpoch"] = 3
+                self.assertIn(claimed_pass, build("run-new", instructionEpoch=2)["acceptance"])
+                worker["instructionEpoch"] = 2
+                pending_spec = build("run-new")
+                evidence.write_text('{"verdict":"FAIL"}', encoding="utf-8")
+
+                def delegate_after_drift(goal, acceptance, allowed, *, context, **kwargs):
+                    self.assertIn("[replaces=run-new]", goal)
+                    self.assertEqual(acceptance, [claimed_pass, pending])
+                    self.assertNotIn("advisoryPredecessorChecks", context)
+                    return {"ok": True, "run_id": "run-after-drift", "state": "PENDING"}
+
+                self.assertIn(claimed_pass, build("run-new")["acceptance"])
+                self.assertNotIn("advisoryPredecessorChecks", build("run-new"))
+                entry, _ = reb._respawn_entry(
+                    worker, pending_spec, {"reason": "hot_loop"}, apply=True, repo_root=root,
+                    store_dir=root / "var", delegate_fn=delegate_after_drift,
+                    handoff_claim_fn=lambda *args, **kwargs: None, max_replacements=2,
+                )
+                self.assertTrue(entry["ok"])
+
     def test_known_zero_cache_is_distinct_from_missing_cache(self):
         worker = {"worker": "w1", "run_id": "r1"}
         row = {"run_id": "r1", "state": "RUNNING", "pid": 55}

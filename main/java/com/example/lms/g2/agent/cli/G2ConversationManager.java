@@ -1,6 +1,8 @@
 package com.example.lms.g2.agent.cli;
 
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.device.DeviceSurfaceKind;
+import com.example.lms.device.DeviceSurfaceProfile;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.infra.exec.ContextPropagation;
 import jakarta.annotation.PreDestroy;
@@ -30,6 +32,9 @@ public final class G2ConversationManager implements AutoCloseable {
     private static final String PERSONA = "\uc790\uc5f0\uc2a4\ub7ec\uc6b4 \ud55c\uad6d\uc5b4\ub85c \ub300\ud654\ud558\uc138\uc694. \uc55e\uc120 \ub300\ud654\uc758 \ub9e5\ub77d\uc744 \uc774\uc5b4\uc11c "
             + "\uc9c8\ubb38\uc5d0 \uc9c1\uc811 \ub2f5\ud558\uace0, \ud544\uc694\ud55c \uacbd\uc6b0 \uc6f9\uc5d0\uc11c \ud655\uc778\ud558\uc138\uc694. \ud655\uc778\ud558\uc9c0 \ubabb\ud55c \uc0ac\uc2e4\uc740 \uc9e7\uac8c \uad6c\ubd84\ud558\uc138\uc694. "
             + "\uc548\uacbd\uc5d0\uc11c \uc77d\uae30 \uc27d\uac8c \ud575\uc2ec\ubd80\ud130 \ub9d0\ud558\uace0 URL\uc774\ub098 \ucd9c\ucc98 \ubaa9\ub85d\uc740 \ud45c\uc2dc\ud558\uc9c0 \ub9c8\uc138\uc694.";
+    private static final String RICH_SURFACE_PERSONA = "자연스러운 한국어로 대화하세요. 앞선 대화의 맥락을 이어서 "
+            + "질문에 직접 답하고, 필요한 경우 웹에서 확인하세요. 확인하지 못한 사실은 짧게 구분하세요. "
+            + "스마트폰 화면에서 읽기 편하게 핵심부터 정리하고, 필요하면 코드 블록·목록·확인된 출처 URL을 포함하세요.";
     private final G2CliProperties properties;
     private final G2ConversationMemory memory;
     private final G2FailoverLog log;
@@ -94,15 +99,20 @@ public final class G2ConversationManager implements AutoCloseable {
 
     /** Retains admitted settings for API fallback; client-supplied history is never consumed here. */
     public G2CliBackend.Answer answer(String sessionKey, ChatRequestDto admitted) {
-        return answer(sessionKey, admitted, false);
+        return answer(sessionKey, admitted, false, null);
+    }
+
+    /** Surface-aware dispatch for authenticated non-G2 companions (e.g. Dabark smartphone). */
+    public G2CliBackend.Answer answer(String sessionKey, ChatRequestDto admitted, DeviceSurfaceProfile surface) {
+        return answer(sessionKey, admitted, false, surface);
     }
 
     /** The Even Custom Agent voice entry keeps conversation memory on the existing RAG backend. */
     public G2CliBackend.Answer answerGrounded(String sessionKey, ChatRequestDto admitted) {
-        return answer(sessionKey, admitted, true);
+        return answer(sessionKey, admitted, true, null);
     }
 
-    private G2CliBackend.Answer answer(String sessionKey, ChatRequestDto admitted, boolean apiOnly) {
+    private G2CliBackend.Answer answer(String sessionKey, ChatRequestDto admitted, boolean apiOnly, DeviceSurfaceProfile surface) {
         var deadline = new Deadline(clock, effectiveBudget());
         ReentrantLock lock = sessionLocks[Math.floorMod(sessionKey.hashCode(), sessionLocks.length)];
         if (!turns.tryAcquire()) return fallback(sessionKey, deadline, BackendFailure.Kind.UNAVAILABLE);
@@ -110,15 +120,19 @@ public final class G2ConversationManager implements AutoCloseable {
             if (!lock.tryLock()) return fallback(sessionKey, deadline, BackendFailure.Kind.UNAVAILABLE);
             try {
                 String question = G2DataRedactor.redact(admitted.getMessage());
-                var turn = new G2CliBackend.Turn(sessionKey, question, memory.recent(sessionKey), PERSONA,
+                boolean richSurface = surface != null
+                        && surface.kind() != DeviceSurfaceKind.EVEN_G2
+                        && (surface.allowUrls() || surface.supportsRichMarkdown());
+                String persona = richSurface ? RICH_SURFACE_PERSONA : PERSONA;
+                var turn = new G2CliBackend.Turn(sessionKey, question, memory.recent(sessionKey), persona,
                         needsFreshFacts(question));
-                return walk(turn, admitted, deadline, apiOnly ? List.of("api") : order());
+                return walk(turn, admitted, deadline, apiOnly ? List.of("api") : order(), surface, richSurface);
             } finally { lock.unlock(); }
         } finally { turns.release(); }
     }
 
     private G2CliBackend.Answer walk(G2CliBackend.Turn turn, ChatRequestDto admitted, Deadline deadline,
-            List<String> backendOrder) {
+            List<String> backendOrder, DeviceSurfaceProfile surface, boolean richSurface) {
         // Captured at admission: a revoke/reissue before commit advances the credential epoch.
         final long memoryEpoch = memory.admit(turn.sessionKey());
         for (String id : backendOrder) {
@@ -142,14 +156,13 @@ public final class G2ConversationManager implements AutoCloseable {
                 if (timeout <= 0) throw failure(BackendFailure.Kind.TIMEOUT);
                 record(turn, id, "ATTEMPT", null, deadline);
                 var answer = run(() -> backend instanceof ApiPipelineBackend api
-                        ? api.answer(turn, Duration.ofMillis(timeout), admitted)
+                        ? api.answer(turn, Duration.ofMillis(timeout), admitted, surface)
                         : backend.answer(turn, Duration.ofMillis(timeout)), timeout, !"api".equals(id));
                 if (deadline.remaining() <= 0) throw failure(BackendFailure.Kind.TIMEOUT);
                 if (answer == null || answer.content() == null || answer.content().isBlank())
                     throw failure(BackendFailure.Kind.BAD_OUTPUT);
                 if (G2DataRedactor.sensitive(answer.content())) throw failure(BackendFailure.Kind.BAD_OUTPUT);
-                String content = com.example.lms.g2.agent.G2CitationFormatter.format(
-                        answer.content(), List.of(), maxAnswerChars, maxAnswerLines);
+                String content = formatManagedOutput(answer.content(), surface, richSurface);
                 if (content.isBlank()) throw failure(BackendFailure.Kind.BAD_OUTPUT);
                 var released = new G2CliBackend.Answer(content, answer.backendId(), answer.model(),
                         answer.elapsedMs(), answer.fallbackReason(), answer.usedEvidenceIds());
@@ -226,10 +239,30 @@ public final class G2ConversationManager implements AutoCloseable {
     /** Stops only this manager's daemon workers when its Spring context closes. */
     @Override @PreDestroy public void close() { workers.shutdownNow(); apiWorkers.shutdown(); log.flush(); }
 
+    private String formatManagedOutput(String raw, DeviceSurfaceProfile surface, boolean richSurface) {
+        if (raw == null || raw.isBlank()) return "";
+        if (richSurface && surface != null) {
+            String stripped = G2DataRedactor.redact(raw).replace("\r\n", "\n").replace('\r', '\n').strip();
+            int lineCap = surface.maxPreferredLines() > 0 ? surface.maxPreferredLines() : 32;
+            String[] lines = stripped.split("\n", -1);
+            if (lines.length > lineCap) {
+                stripped = String.join("\n", java.util.Arrays.copyOf(lines, lineCap)).stripTrailing();
+            }
+            int charCap = surface.maxPreferredChars() > 0 ? surface.maxPreferredChars() : 1600;
+            if (stripped.length() > charCap) {
+                stripped = stripped.substring(0, Math.max(1, charCap - 3)).stripTrailing() + "...";
+            }
+            return stripped;
+        }
+        return com.example.lms.g2.agent.G2CitationFormatter.format(
+                raw, List.of(), maxAnswerChars, maxAnswerLines);
+    }
+
     /** Cheap, bounded policy; ordinary explanation/follow-up turns do not acquire web tools. */
     static boolean needsFreshFacts(String question) {
         if (question == null) return false;
         String bounded = question.substring(0, Math.min(4_000, question.length()));
+        if (com.example.lms.gptsearch.decision.SearchDecisionService.isExplicitAutoSearchOptOut(bounded)) return false;
         return java.util.regex.Pattern.compile("(?iu)\\b(?:latest|news|price|weather|today|current|now|202[4-9]|20[3-9]\\d)\\b|지금|오늘|최근|최신|뉴스|가격|날씨|(?:202[4-9]|20[3-9]\\d)년?")
                 .matcher(bounded).find();
     }

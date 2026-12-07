@@ -280,9 +280,10 @@ def build_codex_argv(
     return argv
 
 
-def _extract_thread_id(events_file: Path) -> str:
+def _extract_event_ids(events_file: Path) -> tuple[str, str]:
+    thread_id, turn_id = "", ""
     if not events_file.is_file():
-        return ""
+        return thread_id, turn_id
     for line in events_file.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip().startswith("{"):
             continue
@@ -290,12 +291,18 @@ def _extract_thread_id(events_file: Path) -> str:
             ev = json.loads(line)
         except ValueError:
             continue
-        if isinstance(ev, dict) and ev.get("thread_id"):
-            return str(ev["thread_id"])
-    return ""
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("thread_id") and not thread_id:
+            thread_id = str(ev["thread_id"])
+        if ev.get("type") in ("turn.started", "turn.completed"):
+            turn = ev.get("turn") if isinstance(ev.get("turn"), dict) else {}
+            if ev.get("turn_id") or turn.get("id"):
+                turn_id = str(ev.get("turn_id") or turn["id"])
+    return thread_id, turn_id
 
 
-def _extract_observed_model(events_file: Path) -> str:
+def _extract_observed_model(events_file: Path, turn_id: str = "") -> str:
     """Extract only an actually served/observed model identifier from response/completion events."""
     if not events_file.is_file():
         return ""
@@ -309,6 +316,7 @@ def _extract_observed_model(events_file: Path) -> str:
     }
     best_prio = -1
     best_model = ""
+    active_turn = ""
     for line in events_file.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip().startswith("{"):
             continue
@@ -319,23 +327,33 @@ def _extract_observed_model(events_file: Path) -> str:
         if not isinstance(ev, dict):
             continue
         ev_type = str(ev.get("type") or "").strip().lower()
-        if "config" in ev_type or ev_type in ("turn_context", "session_meta", "turn.started"):
-            continue
+        turn = ev.get("turn") if isinstance(ev.get("turn"), dict) else {}
         resp = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+        event_turn = ev.get("turn_id") or turn.get("id") or resp.get("turn_id")
+        if ev_type == "turn.started":
+            active_turn = event_turn or ""
+            best_model, best_prio = "", -1
+        if turn_id and (event_turn or active_turn) not in (None, "", turn_id):
+            if ev_type == "turn.completed":
+                active_turn, best_model, best_prio = "", "", -1
+            continue
+        if ev_type not in served_event_types:
+            continue
         msg = ev.get("msg") if isinstance(ev.get("msg"), dict) else {}
+        if ev_type == "message" and (msg.get("role") or ev.get("role")) != "assistant":
+            continue
         resp_model = resp.get("model")
         if isinstance(resp_model, str) and resp_model.strip():
             if 2 >= best_prio:
                 best_prio = 2
                 best_model = resp_model.strip()
             continue
-        if ev_type in served_event_types:
-            for candidate in (msg.get("model"), ev.get("model"), ev.get("model_name")):
-                if isinstance(candidate, str) and candidate.strip():
-                    if 1 >= best_prio:
-                        best_prio = 1
-                        best_model = candidate.strip()
-                    break
+        for candidate in (msg.get("model"), ev.get("model"), ev.get("model_name")):
+            if isinstance(candidate, str) and candidate.strip():
+                if 1 >= best_prio:
+                    best_prio = 1
+                    best_model = candidate.strip()
+                break
     return best_model
 
 
@@ -516,8 +534,10 @@ def _read_rollout_bounded(path: Path, max_bytes: int = ROLLOUT_READ_MAX_BYTES) -
         return ""
 
 
-def _extract_rollout_turn_context_model(thread_id: str) -> Tuple[str, str]:
-    """Bounded read-only fallback to the matching rollout file's turn_context.model."""
+def _extract_rollout_turn_context_model(thread_id: str, turn_id: str) -> Tuple[str, str]:
+    """Return configured model evidence only for the identified receiving turn."""
+    if not thread_id or not turn_id:
+        return "", ""
     path = _find_rollout_file(thread_id)
     if path is None:
         return "", ""
@@ -538,6 +558,8 @@ def _extract_rollout_turn_context_model(thread_id: str) -> Tuple[str, str]:
             containers.append(row["turn_context"])
         containers.append(row)
         for container in containers:
+            if (container.get("turn_id") or row.get("turn_id")) != turn_id:
+                continue
             candidate = container.get("model")
             if isinstance(candidate, str) and candidate.strip():
                 model = candidate.strip()
@@ -908,32 +930,31 @@ def execute_codex_sol(
         last_message = ""
         if output_last_file.is_file():
             last_message = output_last_file.read_text(encoding="utf-8", errors="replace")
-        thread_id = session_id or _extract_thread_id(events_file)
+        event_thread, turn_id = _extract_event_ids(events_file)
+        thread_id = event_thread or session_id
         checkpoint = _vision_checkpoint(thread_id, proposal, session_dir, exit_code, timed_out) if thread_id else None
         vision_receipt = {"visionCheckpoint": checkpoint} if checkpoint else {}
-        stdout_observed_model = _extract_observed_model(events_file)
-        turn_context_model = ""
-        turn_context_model_source = ""
-        if not stdout_observed_model and thread_id:
-            turn_context_model, turn_context_model_source = _extract_rollout_turn_context_model(thread_id)
-        observed_model = stdout_observed_model or turn_context_model
-        observed_model_source = (
-            "stdout_events" if stdout_observed_model
-            else "rollout_turn_context" if turn_context_model
-            else "not_observed"
-        )
+        stdout_observed_model = _extract_observed_model(events_file, turn_id)
+        turn_context_model, turn_context_model_source = _extract_rollout_turn_context_model(thread_id, turn_id)
+        observed_model = stdout_observed_model
+        observed_model_source = "stdout_events" if observed_model else "not_observed"
         turn_failed_reason = _extract_unresolved_turn_failed(events_file)
         run_ok = exit_code == 0 and not timed_out and not turn_failed_reason
         failure_reason = turn_failed_reason or (f"exit_code_{exit_code}" if exit_code != 0 else "")
 
-        meta = {
-            "ok": run_ok,
-            "action": action,
-            "model": model,
+        model_receipt = {
+            "requestedModel": model,
+            "turnId": turn_id,
             "observedModel": observed_model,
             "observedModelSource": observed_model_source,
             "turnContextModel": turn_context_model,
             "turnContextModelSource": turn_context_model_source,
+        }
+        meta = {
+            "ok": run_ok,
+            "action": action,
+            "model": model,
+            **model_receipt,
             "requestedEffort": effort,
             "effort": resolved_effort,
             "role": role,
@@ -974,10 +995,7 @@ def execute_codex_sol(
                 "reason": f"timeout_after_{timeout_sec}s",
                 "timedOut": True,
                 "model": model,
-                "observedModel": observed_model,
-                "observedModelSource": observed_model_source,
-                "turnContextModel": turn_context_model,
-                "turnContextModelSource": turn_context_model_source,
+                **model_receipt,
                 "effort": resolved_effort,
                 "threadId": thread_id,
                 "exitCode": exit_code,
@@ -1005,10 +1023,7 @@ def execute_codex_sol(
         result = {
             "ok": run_ok,
             "model": model,
-            "observedModel": observed_model,
-            "observedModelSource": observed_model_source,
-            "turnContextModel": turn_context_model,
-            "turnContextModelSource": turn_context_model_source,
+            **model_receipt,
             "effort": resolved_effort,
             "role": role,
             "fleetId": fleet_id,

@@ -203,7 +203,7 @@ public final class FallbackAwareChatModel implements com.example.lms.llm.NamedCh
             sliceMs = Math.max(sliceMs, Math.min(remainingMs, PRIMARY_SLICE_FLOOR_MS));
             if (sliceMs > 0L && sliceMs < remainingMs) {
                 primarySliceMs = sliceMs;
-                primaryBudget = TimeBudget.untilNanoDeadline(System.nanoTime() + sliceMs * 1_000_000L);
+                primaryBudget = initialBudget.cappedTo(sliceMs);
             }
         }
         TraceStore.put("llm.gateway.fallback.timeSliceAllocatedMs", primarySliceMs);
@@ -238,8 +238,14 @@ public final class FallbackAwareChatModel implements com.example.lms.llm.NamedCh
                 LlmResponseTerminalException.rethrowIfPresent(ex);
             if (hasGatewayReason(ex, "failover_exhausted")) throw ex;
             LlmFailureClass failureClass = classifyFailure(ex);
-            // 자체 부여 슬라이스 만료로 발생한 TIMEOUT_SOFT만 재생 가능 목록에 추가한다.
-            boolean primarySliceExhausted = primaryBudget != null && primaryBudget.expired();
+            // 자체 부여 슬라이스 만료로 발생한 TIMEOUT_SOFT만 재생 가능 목록에 추가한다(부모 소진·취소 시 제외).
+            boolean parentStillAlive = initialBudget == null || (!initialBudget.cancelled() && !initialBudget.expired());
+            boolean primarySliceExhausted = primaryBudget != null && primaryBudget.expired() && parentStillAlive;
+            if (!parentStillAlive) {
+                TraceStore.put("llm.gateway.fallback.skippedReason",
+                        initialBudget.cancelled() ? "parent_budget_cancelled" : "request_deadline_exhausted");
+                throw ex;
+            }
             boolean sameRequestRetryAllowed = fallbackAllowed(ex, failureClass)
                     || (!oauthApiOnlyPolicy && primarySliceExhausted && failureClass == LlmFailureClass.TIMEOUT_SOFT
                             && !LlmGatewayFailureClassifier.isCancellation(ex)

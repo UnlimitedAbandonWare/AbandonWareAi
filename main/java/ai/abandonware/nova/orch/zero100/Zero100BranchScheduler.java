@@ -90,12 +90,13 @@ public final class Zero100BranchScheduler {
                 3.0d);
         Map<String, Double> weights = TimeBudgetGuard.adjustLaneWeights(laneWeights(ctx, phase, active.lane()), penalties);
         Map<String, Double> callRatios = TimeBudgetGuard.adjustCallRatios(callBudgetRatios(ctx, phase, active.lane()), penalties);
+        long parentRemainingMs = observedParentRemainingMs(slice);
         Map<String, Long> timeboxesMs = TimeBudgetGuard.adjustTimeboxes(
-                laneTimeboxesMs(slice, timeboxRatios(ctx, phase, active.lane())), debits);
+                laneTimeboxesMs(slice, timeboxRatios(ctx, phase, active.lane())), debits, parentRemainingMs);
         Map<String, Double> routingProbabilities = TimeBudgetGuard.routingProbabilities(weights, routingTemperature);
         boolean crossVerify = phase == Phase.CROSS_VERIFY || phase == Phase.CONSENSUS;
         boolean consensus = phase == Phase.CONSENSUS;
-        boolean forceFallback = forceFallback(slice, ctx);
+        boolean forceFallback = forceFallback(slice, ctx) || parentRemainingMs == 0L;
         boolean riskConsensus = planBool(ctx, "search.zero100.riskConsensus.enabled", true);
         int minLaneCoverage = clampInt(planInt(ctx, "search.zero100.riskConsensus.minLaneCoverage", 2), 1, 3);
         double riskPenaltyLambda = clampDouble(
@@ -196,6 +197,19 @@ public final class Zero100BranchScheduler {
     private static boolean forceFallback(Zero100SessionRegistry.Slice slice, GuardContext ctx) {
         return (slice != null && slice.isForceFallback())
                 || planBool(ctx, "search.zero100.timeBudget.forceFallback", false);
+    }
+
+    private static long observedParentRemainingMs(Zero100SessionRegistry.Slice slice) {
+        long sliceRem = slice == null ? TimeBudgetGuard.UNOBSERVED_REMAINING_MS : Math.max(0L, slice.remainingSessionMs());
+        var reqBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        long reqRem = reqBudget == null ? TimeBudgetGuard.UNOBSERVED_REMAINING_MS : Math.max(0L, reqBudget.remainingMillis());
+        if (sliceRem < 0L) {
+            return reqRem;
+        }
+        if (reqRem < 0L) {
+            return sliceRem;
+        }
+        return Math.min(sliceRem, reqRem);
     }
 
     private static Map<String, Double> callBudgetRatios(GuardContext ctx, Phase phase, String activeLane) {

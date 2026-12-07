@@ -435,7 +435,8 @@ def agy_fleet_launch(
                 return {"ok": False, "reason": "progress-manifest-unreadable"}
         else:
             result = _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=210))
-        if auto_handoff and result.get("ok") and result.get("status") == "CONTINUE":
+        if (auto_handoff and result.get("ok") and result.get("status") == "CONTINUE"
+                and not result.get("campaignCommand")):
             try:
                 result["handoff"] = progress.start_handoff(ROOT, manifest)
             except (OSError, ValueError):
@@ -473,7 +474,7 @@ def _progress_digest(response: dict[str, Any]) -> dict[str, Any]:
     keep = ("ok", "status", "manifest", "plan", "executionOwner", "slots",
             "workspaceRoot", "hostBudget", "circuitBreaker",
             "detailedCounts", "supervisor", "solReview", "reviewReceiptGaps",
-            "devinRecoveryState", "solFallbackPolicy")
+            "devinRecoveryState", "solFallbackPolicy", "campaignCommand")
     return {key: response[key] for key in keep if key in response} | {
         "counts": dict(Counter(job["stage"] for job in jobs.values())),
         "registered": sum(bool(job.get("run_id")) for job in jobs.values()),

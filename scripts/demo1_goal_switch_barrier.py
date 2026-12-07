@@ -280,6 +280,43 @@ def task_lease_topics(task_id, claims, leases):
     return {t for t in topics if t}
 
 
+def _active_agent_intents(root: Path, agent: str, now, freshness_seconds: int = 1800) -> list[dict]:
+    """Read fresh active/waiting session-intent declarations for the same agent."""
+    intent_dir = root / "data" / "agent-intents"
+    if not intent_dir.is_dir() or intent_dir.is_symlink():
+        return []
+    rows = []
+    for path in sorted(intent_dir.glob("*.json")):
+        if path.is_symlink():
+            continue
+        doc = _read_json(path)
+        if not isinstance(doc, dict) or doc.get("schema") != "awx.session-intent.v1":
+            continue
+        if doc.get("agent") != agent or doc.get("status") not in ("ACTIVE", "WAITING"):
+            continue
+        hb = parse_ts(doc.get("heartbeat_at"))
+        if hb is None or (now - hb).total_seconds() >= freshness_seconds:
+            continue
+        rows.append(doc)
+    return rows
+
+
+def _journal_matches_intent(journal: dict, intent_row: dict) -> bool:
+    task_id = str(journal.get("taskId") or "").strip()
+    sid = str(intent_row.get("session_id") or "").strip()
+    if not task_id or not sid:
+        return False
+    if task_id == sid:
+        return True
+    slug = re.sub(r"-[0-9a-f]{8}$", "", task_id)
+    topics = {str(t).strip() for t in (intent_row.get("topics") or []) if t}
+    if task_id in topics or (len(slug) >= 6 and (sid == slug or sid.endswith("-" + slug) or slug in topics)):
+        return True
+    j_scope = {str(s).replace("\\", "/").strip("/") for s in (journal.get("plannedScope") or []) if s}
+    i_scope = {str(s).replace("\\", "/").strip("/") for s in (intent_row.get("files_write") or []) if s}
+    return bool(j_scope and i_scope and (j_scope & i_scope))
+
+
 def collect(root: Path, agent: str, skip_lease_scan: bool, protect_minutes: int):
     now = datetime.now(timezone.utc)
     journals = list(iter_journals(root))
@@ -291,6 +328,7 @@ def collect(root: Path, agent: str, skip_lease_scan: bool, protect_minutes: int)
     if lease_scan != "ok":
         local_lease_status(leases, now)
     agents = task_agents(journals)
+    fresh_intents = _active_agent_intents(root, agent, now, max(1800, protect_minutes * 60))
     owned_open = []
     foreign_open = 0
     for journal in journals:
@@ -303,13 +341,18 @@ def collect(root: Path, agent: str, skip_lease_scan: bool, protect_minutes: int)
         linked = task_lease_topics(journal.get("taskId"), claims, leases)
         active_lease = any(leases.get(t, {}).get("status") == "active" for t in linked)
         recent = idle is not None and idle < protect_minutes
+        active_intent = any(_journal_matches_intent(journal, row) for row in fresh_intents)
         owned_open.append({
             "taskId": journal.get("taskId"),
             "idleMinutes": idle,
             "stale": bool(idle is not None and idle > STALE_HOURS * 60),
-            "protected": bool(recent or active_lease),
+            "protected": bool(recent or active_lease or active_intent),
             "protectReason": "+".join(
-                x for x, ok in (("recent", recent), ("active-lease", active_lease)) if ok)
+                x for x, ok in (
+                    ("recent", recent),
+                    ("active-lease", active_lease),
+                    ("active-intent", active_intent),
+                ) if ok)
                 or None,
             "updatedAtUtc": journal.get("updatedAtUtc"),
             "purpose": str(journal.get("purpose") or "")[:120],
@@ -333,6 +376,7 @@ def collect(root: Path, agent: str, skip_lease_scan: bool, protect_minutes: int)
         "claims": owned_claims, "leases": owned_lease_rows,
         "foreignLeases": foreign_lease_count, "leaseScan": lease_scan,
         "rawClaims": claims, "rawLeases": leases,
+        "activeIntentCount": len(fresh_intents),
     }
 
 
@@ -362,6 +406,9 @@ def reap_stale_rows(root: Path, state: dict, agent: str, keep: set,
             entry["detail"] = row.get("protectReason")
         elif not auto_reap:
             entry["disposition"] = "reported"
+        elif state.get("activeIntentCount", 0) > 0:
+            entry["disposition"] = "deferred-active-sibling-intent"
+            entry["detail"] = "active session intent present for agent; auto-reap deferred"
         elif task_id in claim_tasks or task_id in lease_tasks:
             entry["disposition"] = "deferred-residue"
             entry["detail"] = ("switch --old-task " + str(task_id) +
@@ -376,27 +423,32 @@ def reap_stale_rows(root: Path, state: dict, agent: str, keep: set,
             elif idle is None or idle < STALE_HOURS * 60:
                 entry["disposition"] = "freshened"
             else:
-                ok, code = run_journal_close(
-                    root, task_id, "abandoned",
-                    "goal-switch barrier: auto-reap stale (idle {}m >= {}h) "
-                    "at check by {}".format(idle, STALE_HOURS, agent),
-                    no_status_doc=True)
-                if ok:
-                    entry["disposition"] = "reaped"
-                    reaped.append(task_id)
+                live_intents = _active_agent_intents(root, agent, datetime.now(timezone.utc))
+                if any(_journal_matches_intent(doc, r) for r in live_intents) or live_intents:
+                    entry["disposition"] = "deferred-active-sibling-intent"
                 else:
-                    entry["disposition"] = "reap-failed"
-                    entry["exitCode"] = code
-                    failures.append({"taskId": task_id, "exitCode": code})
+                    ok, code = run_journal_close(
+                        root, task_id, "abandoned",
+                        "goal-switch barrier: auto-reap stale (idle {}m >= {}h) "
+                        "at check by {}".format(idle, STALE_HOURS, agent),
+                        no_status_doc=True)
+                    if ok:
+                        entry["disposition"] = "reaped"
+                        reaped.append(task_id)
+                    else:
+                        entry["disposition"] = "reap-failed"
+                        entry["exitCode"] = code
+                        failures.append({"taskId": task_id, "exitCode": code})
         rows.append(entry)
     return rows, reaped, failures
 
 
 def cmd_check(root: Path, args) -> int:
     keep = set(args.keep_task or [])
+    readonly_check = bool(args.no_auto_reap or getattr(args, "read_only", False))
     state = collect(root, args.agent, args.skip_lease_scan, args.protect_minutes)
     stale_rows, reaped, reap_failures = reap_stale_rows(
-        root, state, args.agent, keep, not args.no_auto_reap)
+        root, state, args.agent, keep, not readonly_check)
     reaped_ids = set(reaped)
     blockers = [j for j in state["journals"]
                 if not j["protected"] and j["taskId"] not in keep
@@ -408,7 +460,7 @@ def cmd_check(root: Path, args) -> int:
         "schemaVersion": SCHEMA, "action": "check", "agent": args.agent,
         "root": str(root),
         "staleTasks": stale_rows,
-        "autoReap": {"enabled": not args.no_auto_reap,
+        "autoReap": {"enabled": not readonly_check,
                      "staleHours": STALE_HOURS,
                      "reaped": reaped,
                      "deferredResidue": [e["taskId"] for e in stale_rows
@@ -729,6 +781,8 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--no-auto-reap", action="store_true",
                    help="소유 stale journal을 감지/보고만 — 자동 abandoned close 생략")
+    p.add_argument("--read-only", action="store_true",
+                   help="순수 읽기 전용 진단 (--no-auto-reap 동일 효과)")
     p.set_defaults(func=lambda r, a: cmd_check(r, a))
 
     p = sub.add_parser("switch", help="소유 목표 superseded/abandoned + lease 해제")

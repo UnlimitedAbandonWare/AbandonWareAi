@@ -281,6 +281,23 @@ class DeviceSurfaceRegistryAndAdapterTest {
         assertTrue(out.startsWith("가가"));
     }
 
+    @Test
+    void nonG2ZeroUrlAdaptersPreserveJavaIdentifiersAndReach12LinesWhileAssistDisplayResolvesMrbd() {
+        String twelveLinesWithCode = java.util.stream.IntStream.rangeClosed(1, 12)
+                .mapToObj(i -> "Line " + i + ": Objects.equals(a, b) via https://example.com/doc [1]")
+                .collect(java.util.stream.Collectors.joining("\n"));
+        String genericOut = new GenericWearableSurfaceAdapter().adaptOutboundText(twelveLinesWithCode);
+        assertFalse(genericOut.contains("https://"));
+        assertFalse(genericOut.contains("example.com"));
+        assertFalse(genericOut.contains("[1]"));
+        assertTrue(genericOut.contains("Objects.equals(a, b)"), genericOut);
+        assertEquals(12, genericOut.lines().count(), "Generic wearable must reach 12 lines instead of G2's 10-line cap");
+
+        MockHttpServletRequest assistReq = new MockHttpServletRequest("POST", "/api/assist/display/input");
+        assertEquals(DeviceSurfaceKind.META_RAYBAN_DISPLAY,
+                DeviceSurfaceRegistry.defaultRegistry().resolve(assistReq).profile().kind());
+    }
+
     // ---------- profile contract ----------
 
     @Test

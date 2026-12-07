@@ -1463,6 +1463,37 @@ class FinalVerifierRuntimeContractTest {
         assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount"));
     }
 
+    @Test
+    void verifierEntityExtractionKeepsTheEvidenceRenderedForTheAnswer() {
+        var service = verifier(mock(ChatModel.class), mock(FactStatusClassifier.class), mock(ClaimVerifierService.class));
+        var builder = new com.example.lms.prompt.StandardPromptBuilder();
+        var dictionary = mock(com.example.lms.service.correction.DomainTermDictionary.class);
+        var extractor = new com.example.lms.service.ner.LLMNamedEntityExtractor(mock(ChatModel.class), dictionary, builder);
+        ReflectionTestUtils.setField(service, "entityExtractor", extractor);
+        String url = "https://example.org/product";
+        var passage = Content.from(TextSegment.from("The product is called QuartzRelay.", Metadata.from("url", url)));
+        var citation = new RagEvidenceMetadata("W1", "WEB", "Product", url, null, null, null, 1, null, null);
+        String prompt = builder.build(PromptContext.builder().userQuery("What is the product called?")
+                .memory("Conversation summary:\nUser: QuartzRelay로 기억해줘")
+                .ragEnabled(true).web(List.of(passage)).evidence(List.of(citation)).build());
+        assertTrue(prompt.contains("QuartzRelay"));
+        assertTrue(prompt.contains("### SESSION VALUE PRECEDENCE"));
+        assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+        var assignmentHashes = TraceStore.get("prompt.sessionMemory.assignmentHashes");
+        assertNotEquals(List.of(), assignmentHashes);
+
+        ReflectionTestUtils.invokeMethod(service, "extractEntities", "QuartzRelay");
+
+        verify(dictionary).findKnownTerms("QuartzRelay");
+        assertAll(
+                () -> assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount")),
+                () -> assertEquals(1, TraceStore.get("prompt.citableEvidenceRenderedCount")),
+                () -> assertEquals(false, TraceStore.get("promptBuilder.evidenceEmpty")),
+                () -> assertEquals(true, TraceStore.get("prompt.sessionMemory.assignmentRecognized")),
+                () -> assertEquals(assignmentHashes, TraceStore.get("prompt.sessionMemory.assignmentHashes")),
+                () -> assertEquals(true, TraceStore.get("prompt.sessionMemory.precedenceRendered")));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"supported", "rejected", "rewritten", "unavailable"})
     void genericTwoSourcePassChecksUnchangedDraftOnce(String verdict) {

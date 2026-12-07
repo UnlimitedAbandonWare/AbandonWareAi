@@ -1,0 +1,182 @@
+{
+  "targetCount": 22,
+  "totalSecretHits": 0,
+  "files": [
+    {
+      "path": "main/java/com/example/lms/assist/JevBudgetLedger.java",
+      "preimageSha256": null,
+      "postimageSha256": "097e2331b4a5a2659d5bb6326cdc293afcc63603069680425cfbb9fc14cf82e6",
+      "bytes": 20007,
+      "lines": 420,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/assist/JevEvaluationRuntime.java",
+      "preimageSha256": "e074856b1485cf78c17b0374298d80bdfdc7bf3309bc2eea5c8dceed1a52209c",
+      "postimageSha256": "c2529f8a55301648c39dbe8e7eafa371e5a4d4218319f448a0e2d046c24d8f92",
+      "bytes": 37217,
+      "lines": 600,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/assist/JevChoiceAdvisor.java",
+      "preimageSha256": "84bd56c5f5c721c604ae403d40d42eb9c299f81e23edb76043c40c31d7482c56",
+      "postimageSha256": "bc412bad2f638df4d6435c32331d437565f3a2cc016100c7eaf7ceb9437406da",
+      "bytes": 18697,
+      "lines": 242,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/assist/JevGatewayClient.java",
+      "preimageSha256": "9d1cd8491513850851d1708c3be15dc251c423637f86d07ce9eeff7052c014cb",
+      "postimageSha256": "159c14be445f558ea1c21399615a9903ad32ffe0b65c094821caa9af3abd6dde",
+      "bytes": 16292,
+      "lines": 271,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/handler/OrchestrationGate.java",
+      "preimageSha256": "7b99be05c1eed49e3693f0f146bb95231d478350d237b80354244e392aff2012",
+      "postimageSha256": "a1e61d46f94be63cd77f09710f41893ac1efd0d29bf8f845a573fb9a6185f8f1",
+      "bytes": 12529,
+      "lines": 309,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/handler/JevRetrievalGateHandler.java",
+      "preimageSha256": "4b7288bee2813202130efad5f3072092cdeda922fff1616b0c7121b69fed5153",
+      "postimageSha256": "1f9ce400c936c49a1c00497728524275b2e34c9b9b4954bdf8353b3135b5dd07",
+      "bytes": 19755,
+      "lines": 316,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/SelfAskPlanner.java",
+      "preimageSha256": "c39fd8c91e95285f2bfe55bef8f5b2c85d847b03aa0e0627a4684b9f59c32c83",
+      "postimageSha256": "9497b09c68062c213beaaf95f0cbcdb93af3329cf5f3b0219f99e0da1282806e",
+      "bytes": 51267,
+      "lines": 1092,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/SelfAskSearchBudget.java",
+      "preimageSha256": "d1bcbeac808745ef4b7a8edfc7c94470e9bd3aa25b1fd3854d76efe5aab69cca",
+      "postimageSha256": "c6f064719dcae6397c48d6b068f319e144f64523b1ee753dc23cc01d6bc75152",
+      "bytes": 13389,
+      "lines": 253,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/llm/OpenAiBenefitPolicy.java",
+      "preimageSha256": null,
+      "postimageSha256": "581fb5d7b6825f492b3e254db071a3357432b89b7dfd4bc99251c8d4d5f82f43",
+      "bytes": 9569,
+      "lines": 225,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/llm/OpenAiModelSelectionPolicy.java",
+      "preimageSha256": "ab131bfe93ffce3bb892730aa014d81e53209b4462a794fb350a803d7693e9bd",
+      "postimageSha256": "fd737460555d4fae3e0f229f236718be36b46e5d2deb61262ec98e572fa6e34b",
+      "bytes": 3608,
+      "lines": 108,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailureCategory.java",
+      "preimageSha256": null,
+      "postimageSha256": "2c4417e4a79b37624ed422088e881227c53d97a337c8de4d749ddcfbeadbfde0",
+      "bytes": 5577,
+      "lines": 123,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailureAlertRelay.java",
+      "preimageSha256": null,
+      "postimageSha256": "25f48f8f0c85d0976e0b869c61cd229a7287fcf6a05099fcf2a657c81e5f9c72",
+      "bytes": 20791,
+      "lines": 446,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternDetector.java",
+      "preimageSha256": "4cf9c0468c0618775698704d199b95aeb404331746dbd8437d843281e2e35165",
+      "postimageSha256": "e34a9718da69cee677f64cb463ba65e377bdbd4d2711cf4c0881a41c0051059c",
+      "bytes": 9725,
+      "lines": 252,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternOrchestrator.java",
+      "preimageSha256": "c15e6c622efddf7d0bc287a9c1c585ec1462688cefc74acf3755e5a17cfc8762",
+      "postimageSha256": "d618e0435d542977a14960716cd71fad810de8e8032e35559960bb15ce8ae3a2",
+      "bytes": 32921,
+      "lines": 811,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternJsonlWriter.java",
+      "preimageSha256": "c5231a867f4755ef4771dd80ea25d3338521604621242a27f44121af00cde8a6",
+      "postimageSha256": "850444cb3b5675d4d59f7b621bac3df45733ea7584a10656e9a61b8640eb716d",
+      "bytes": 6223,
+      "lines": 166,
+      "secretHits": 0
+    },
+    {
+      "path": "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+      "preimageSha256": "90d10081cc0d869b7f42abe0efd2b0bef817b943843f8aa625fe1d9a52620ac6",
+      "postimageSha256": "d57eb0c4ccf1ad76d7888b0d2b519669ef75887cb5392745965ffad5af71b059",
+      "bytes": 77441,
+      "lines": 1077,
+      "secretHits": 0
+    },
+    {
+      "path": "main/resources/static/js/chat-trace-ui.js",
+      "preimageSha256": "3d66e5ae6ac13e1002a809aa4b4e4a81fbd79fdd1853e0f545d80b6fe119652c",
+      "postimageSha256": "717f02964c2d8bc189444cdb17eaca0eb1adab182037f435e6f2fd2a8142bdd6",
+      "bytes": 74169,
+      "lines": 1419,
+      "secretHits": 0
+    },
+    {
+      "path": "scripts/apikit/jev_ledger.py",
+      "preimageSha256": "2b2c65c8a3e5c6f016d204afdf09c50c8efec2803a950735fd88872fcfd29b78",
+      "postimageSha256": "95b1c2906d4e8ded6c02b4239deca6bb5c95ddfea96a8ad93e76d409b571bba7",
+      "bytes": 12979,
+      "lines": 349,
+      "secretHits": 0
+    },
+    {
+      "path": "scripts/orch/dyn/jev_wire.py",
+      "preimageSha256": "7c3f6c2d501b7e4fbf4e615cdfc176cfd952f680a83d447ec2fec0f0cc540994",
+      "postimageSha256": "87d84ca0dde4113d28290202443bfbe76f7f30812c3c938e28e589a9b3443c83",
+      "bytes": 26789,
+      "lines": 466,
+      "secretHits": 0
+    },
+    {
+      "path": "scripts/dot_api_fail_reporter.py",
+      "preimageSha256": "67da2c341d918401cc22a81a4b529fe850e16e03d449203874eb6f5349a91ddc",
+      "postimageSha256": "04acf521bfa0ecde4baa1d0730ccabd91505c585323e054d2ea367615439f808",
+      "bytes": 15329,
+      "lines": 355,
+      "secretHits": 0
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/rag/HomepageSynergyJevSelfAskAcceptanceTest.java",
+      "preimageSha256": null,
+      "postimageSha256": "75bf9db8c63de76ca8cbbc46ab0379f1b824788ce57b07a59086023a6d7960ca",
+      "bytes": 33132,
+      "lines": 554,
+      "secretHits": 0
+    },
+    {
+      "path": "scripts/test_jev_devtool_and_dot_alert_isolation.py",
+      "preimageSha256": null,
+      "postimageSha256": "2d77c6f92bcafb142111736a0d0243905c462343685d9fe76eddcf40a85efa8c",
+      "bytes": 7374,
+      "lines": 174,
+      "secretHits": 0
+    }
+  ]
+}

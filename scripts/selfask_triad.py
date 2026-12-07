@@ -295,7 +295,7 @@ def _judge_branch(root: Path, role: str, arg: str,
     return res
 
 
-def decide(branches: list[dict]) -> dict:
+def decide(branches: list[dict], *, independent_sources_root: Path | None = None) -> dict:
     ok = [b for b in branches if b["status"] == "OK"]
     invalid = [b["role"] for b in branches if b["status"] == "INVALID"]
     not_run = [b["role"] for b in branches if b["status"] == NOT_RUN]
@@ -323,8 +323,27 @@ def decide(branches: list[dict]) -> dict:
                                               other: "?"}})
     score = sum(b["weight"] * STANCE_POL.get(b["stance"], 0) for b in ok)
     supporters = sum(1 for b in ok if b["stance"] == "SUPPORT")
+    supporting_sources = None
+    if independent_sources_root is not None:
+        paths = {c["cite"].rsplit(":", 1)[0] for b in ok if b["stance"] == "SUPPORT"
+                 for c in b["citations"] if c.get("ok")}
+        digests = set()
+        for path in paths:
+            # Prose reports can paraphrase one source. Cite the implementation or raw
+            # receipt directly in the evidence section to earn independent credit.
+            if Path(path).suffix.lower() in {".md", ".txt", ".html"}:
+                continue
+            try:
+                with (independent_sources_root / path).open("rb") as source:
+                    digests.add(hashlib.file_digest(source, "sha256").digest())
+            except OSError:
+                continue
+        supporting_sources = len(digests)
     t1_opposers = [b["role"] for b in ok
                    if b["stance"] == "OPPOSE" and b["tier"] == "T1"]
+    verified_opposers = [b["role"] for b in ok
+                         if b["stance"] == "OPPOSE" and b["tier"] in ("T1", "T2")
+                         and any(c.get("ok") for c in b.get("citations", []))]
     if not ok:
         verdict, reason = "HOLD", "no valid branches"
         question = None
@@ -345,9 +364,16 @@ def decide(branches: list[dict]) -> dict:
         verdict = "HOLD"
         reason = (f"opposition score={score} t1={t1_opposers}")
         question = None
+    elif verified_opposers:
+        verdict = "HOLD"
+        reason = f"counterexample-opposition opposers={','.join(verified_opposers)} score={score}"
+        question = None
     elif score >= 2 and supporters >= 2:
-        verdict = "AUTO"
-        reason = f"supported score={score} supporters={supporters}"
+        if supporting_sources is not None and supporting_sources < 2:
+            verdict, reason = "HOLD", "independent-source-evidence-needed"
+        else:
+            verdict = "AUTO"
+            reason = f"supported score={score} supporters={supporters}"
         question = None
     else:
         verdict = "ASK_ONCE"
@@ -355,6 +381,7 @@ def decide(branches: list[dict]) -> dict:
         question = "Evidence split/weak — proceed with the plan under review?"
     return {"verdict": verdict, "reason": reason, "question": question,
             "weighted_score": score, "supporters": supporters,
+            "distinctSupportingSources": supporting_sources,
             "conflicts": conflicts, "corroborations": corroborations,
             "not_run": not_run, "invalid": invalid}
 
@@ -628,7 +655,7 @@ def _corroborated_answer(results: dict, evidence: list[dict]) -> dict | None:
     return {"text": claim, "citations": list(cited)}
 
 
-def run_roles(payload: dict, root: Path, anchors: list[str]) -> dict:
+def run_roles(payload: dict, root: Path, anchors: list[str], *, require_independent_sources=False) -> dict:
     payload.update(action="run", dispatchCount=0, roles=[], judge=None,
                    fallbackReason=None, selectedQuery=payload["question"], selectedAnswer=None)
     if payload["bypass"]:
@@ -702,20 +729,23 @@ def run_roles(payload: dict, root: Path, anchors: list[str]) -> dict:
     payload["roles"].append({"role": "neutral", "perspective": "neutral",
                              "status": "LOCAL", "attemptCount": 0})
     verified_branches = [branch for branch in branches if branch["status"] == "OK"]
-    judgment = decide(branches)
+    judgment = decide(branches, independent_sources_root=root if require_independent_sources else None)
     payload["judge"] = {"verifiedBranches": verified_branches, **judgment}
     if judgment["verdict"] == "AUTO" and all(
             branch["status"] == "OK" and branch["stance"] == "SUPPORT" for branch in branches):
         payload["selectedAnswer"] = _corroborated_answer(results, verified)
     if payload["selectedAnswer"] is None:
         payload["verdict"] = "HOLD"
+        has_opposition = any(b["stance"] == "OPPOSE" for b in verified_branches)
         payload["fallbackReason"] = stop_reason or (
-            "no_corroborated_answer" if verified_branches else "no_verified_findings")
+            "counterexample_opposed" if has_opposition
+            else ("no_corroborated_answer" if verified_branches else "no_verified_findings"))
     return payload
 
 
 def cmd_run(args) -> int:
-    payload = run_roles(rewrite_payload(args), Path(args.root).resolve(), args.evidence)
+    payload = run_roles(rewrite_payload(args), Path(args.root).resolve(), args.evidence,
+                        require_independent_sources=args.require_independent_sources)
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
@@ -740,7 +770,7 @@ def cmd_judge(args) -> int:
              "challenger": args.challenger}
     branches = [_judge_branch(root, role, files[role], args.marker)
                 for role in BRANCHES]
-    res = decide(branches)
+    res = decide(branches, independent_sources_root=root if args.require_independent_sources else None)
     payload = {"schemaVersion": SCHEMA, "action": "judge",
                "generatedAtUtc": utcnow(), "root": str(root),
                "marker": args.marker, "branches": branches, **res}
@@ -770,6 +800,8 @@ def main(argv=None) -> int:
     jd.add_argument("challenger")
     jd.add_argument("--root", default=".")
     jd.add_argument("--marker")
+    jd.add_argument("--require-independent-sources", action="store_true",
+                    help="Require two distinct supporting source artifacts for a comparative decision")
     jd.add_argument("--task")
     jd.add_argument("--slug")
     jd.set_defaults(fn=cmd_judge)
@@ -786,6 +818,7 @@ def main(argv=None) -> int:
         parser.add_argument("--json", action="store_true", help="output is always JSON")
         parser.set_defaults(fn=command)
         if name == "run":
+            parser.add_argument("--require-independent-sources", action="store_true")
             parser.add_argument("--root", default=".")
             parser.add_argument("--evidence", action="append", default=[], metavar="PATH:LINE")
     args = ap.parse_args(argv)

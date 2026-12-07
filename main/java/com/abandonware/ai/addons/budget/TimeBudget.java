@@ -76,6 +76,16 @@ public final class TimeBudget {
         return Math.min(Math.max(0L, requestedMillis), remainingMillis());
     }
 
+    /** Remaining budget after reserving mandatory verification / final-response headroom. */
+    public long usableRemainingMillis(long reserveMillis) {
+        return Math.max(0L, remainingMillis() - Math.max(0L, reserveMillis));
+    }
+
+    /** Returns an immediately exhausted budget without granting a 1ms minimum slice. */
+    public static TimeBudget exhausted() {
+        return new TimeBudget(System::nanoTime, System.nanoTime(), 0L, null);
+    }
+
     private long elapsedNanos() {
         // nanoTime's origin may be negative and may wrap; only differences are meaningful.
         return Math.max(0L, nanoClock.getAsLong() - startNano);

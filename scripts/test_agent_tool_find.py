@@ -11,7 +11,11 @@ Verifies:
 """
 from __future__ import annotations
 
+import io
 import json
+import shlex
+from contextlib import redirect_stdout
+from unittest import mock
 import subprocess
 import sys
 import unittest
@@ -101,6 +105,49 @@ class TestAgentTailoring(unittest.TestCase):
         self.assertEqual(r["toolId"], "hermes-switch")
         self.assertIn("status", r["command"])
         self.assertNotIn("switch", r["command"].split("hermes_model_switch.py")[1])
+
+    def test_agy_primer_command_uses_current_policy_in_compact_markdown(self):
+        from grokbot_memory_primer import main as build_primer
+
+        result = atf.find(ROOT, "memory primer", agent="agy")
+        self.assertEqual(result["toolId"], "memory-primer")
+        command = shlex.split(result["command"])
+        self.assertIn("--antigravity", command)
+        self.assertNotIn("--quiet", command)
+        for client in ("grok", "devin", "codex"):
+            other = atf.find(ROOT, "memory primer", agent=client)
+            self.assertNotIn("--antigravity", other["command"])
+
+        old_guidance = "Retain Neon (including High or Extra / xhigh) for explicit selection"
+        episodes = {
+            "briefs": [],
+            "sessions": [],
+            "experience": [
+                {"taskId": "old", "commit": "abc", "followUp": old_guidance},
+                {"taskId": "current", "commit": "def", "followUp": "Verify exact run IDs"},
+                {"taskId": "db", "commit": "ghi", "followUp": "Use Neon Postgres"},
+            ],
+        }
+        self.assertIn("text", command)
+        with mock.patch("grokbot_memory_primer.tier2_episodic", return_value=episodes), mock.patch(
+            "grokbot_memory_primer.tier1_working",
+            return_value={"leases": [], "journals": [], "gitDirty": 0},
+        ):
+            full = io.StringIO()
+            with redirect_stdout(full):
+                self.assertEqual(build_primer(command[3:] + ["--skip-git"]), 0)
+            self.assertNotIn("Retain Neon", full.getvalue())
+            self.assertIn("Use Neon Postgres", full.getvalue())
+            compact = io.StringIO()
+            with redirect_stdout(compact):
+                self.assertEqual(
+                    build_primer(command[3:] + ["--format", "markdown", "--max-chars", "640", "--skip-git"]), 0,
+                )
+            self.assertLessEqual(len(compact.getvalue().strip()), 640)
+            self.assertNotIn("Retain Neon", compact.getvalue())
+            self.assertIn('T3 Guards', compact.getvalue())
+            self.assertIn("Verify exact run IDs", compact.getvalue())
+            self.assertIn("carbon-primary-commander-correction", compact.getvalue())
 
     def test_agent_commands_map_complete(self):
         r = atf.find(ROOT, "tick digest", agent="codex")

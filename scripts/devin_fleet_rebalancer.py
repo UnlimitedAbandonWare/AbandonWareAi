@@ -30,6 +30,7 @@ import devin_atif_telemetry as atif  # noqa: E402
 import devin_context_reset_plan as reset_plan  # noqa: E402
 import devin_orch_router as router  # noqa: E402
 import devin_sol_evidence_packet as pkt  # noqa: E402
+from orch.dyn.continuity_handoff import filter_remaining_acceptance
 from devin_free_model_policy import managed_model_id  # noqa: E402
 
 try:
@@ -1194,7 +1195,7 @@ def _extract_base_ref_lines(ctx_text: str) -> tuple[list[str], list[str]]:
 
 
 def _materialize_overflow_ref(spec: dict[str, Any], store_dir: Path) -> bool:
-    if not spec.get("omittedAcceptance"):
+    if not (spec.get("omittedAcceptance") or spec.get("advisoryPredecessorChecks")):
         return True
     tmp_path: Path | None = None
     try:
@@ -1202,6 +1203,9 @@ def _materialize_overflow_ref(spec: dict[str, Any], store_dir: Path) -> bool:
         rec_dir.mkdir(parents=True, exist_ok=True)
         handoff = spec.get("recoveryHandoff")
         suffix = str(spec.get("contextSuffix") or "")
+        if spec.get("advisoryPredecessorChecks"):
+            suffix = ("\nUnconfirmed predecessor claims: fullAcceptanceRef.advisoryPredecessorChecks. "
+                      "Run every pending check." + suffix)
         expected_plan_ref = str(spec.get("planRef") or "").strip()
         body_ctx = ""
         iso_tail = ""
@@ -1223,6 +1227,8 @@ def _materialize_overflow_ref(spec: dict[str, Any], store_dir: Path) -> bool:
             "completedAcceptance": spec.get("completedAcceptance") or [],
             "nextCheck": eff_doc_next,
         }
+        if spec.get("advisoryPredecessorChecks"):
+            rec_doc["advisoryPredecessorChecks"] = spec["advisoryPredecessorChecks"]
         if spec.get("failedApproaches"):
             rec_doc["failedApproaches"] = list(spec["failedApproaches"])
         if spec.get("verifiedArtifacts"):
@@ -1363,6 +1369,13 @@ def _load_sidecar_ref(
         )
         if has_inline_checks:
             return {}
+    # Carry advisory claims only through the digest-named sidecar linked to this attempt.
+    if not m_d12 or not any(
+        isinstance(h, dict) and h.get("replacedRunId") == doc_replaces
+        and h.get("newRunId") == old_run_id and h.get("fullAcceptanceRef") == ref
+        for h in hist
+    ):
+        doc.pop("advisoryPredecessorChecks", None)
     sc_cmd_set = reset_plan.collect_explicit_commands(doc, worker, pw, *live_sources)
     live_open = reset_plan._explicit_non_pass_lines({"commandChecks": list(sc_cmd_set)}, worker, *live_sources)
     if live_open and isinstance(doc.get("completedAcceptance"), list):
@@ -1376,6 +1389,74 @@ def _load_sidecar_ref(
     return doc
 
 
+_CHECK_RECEIPT_FIELDS = (
+    "runId", "check", "result", "independentSession", "baseCommit", "instructionEpoch", "postimageSha256",
+)
+
+
+def _receipt_matches(row: dict[str, Any], repo_root: Path) -> bool:
+    ref, digest = row.get("evidence"), row.get("evidenceSha256")
+    if not isinstance(ref, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    relative = Path(ref)
+    if relative.is_absolute() or relative.drive or ".." in relative.parts:
+        return False
+    try:
+        root = repo_root.resolve()
+        path = (root / relative).resolve()
+        parts = tuple(part.lower() for part in path.relative_to(root).parts)
+        if len(parts) < 2 or not (parts[0] == "var" or parts[:2] == ("data", "agent-handoff")):
+            return False
+        if any(part.startswith(".") or part in {"auth", "credentials", "secrets", "tokens"} for part in parts):
+            return False
+        if not re.fullmatch(r"(?:[-\w]+-)?(?:receipt|receipts)(?:-[-\w]+)?\.json", parts[-1]):
+            return False
+        if not path.is_file() or path.stat().st_size > 1024 * 1024:
+            return False
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return False
+        receipt = json.loads(raw)
+        return isinstance(receipt, dict) and all(
+            key in receipt and key in row and type(receipt[key]) is type(row[key]) and receipt[key] == row[key]
+            for key in _CHECK_RECEIPT_FIELDS
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _advisory_predecessor_checks(worker, status, sidecar, run_id, acceptance, repo_root, base, hashes):
+    """Bind claims to current bytes without inferring an independent verifier's identity."""
+    if not run_id or not hashes:
+        return []
+    epochs = [worker["instructionEpoch"]] if "instructionEpoch" in worker else []
+    if status.get("run_id") == run_id and "instructionEpoch" in status:
+        epochs.append(status["instructionEpoch"])
+    if any(type(epoch) is not int or epoch < 1 for epoch in epochs) or len(set(epochs)) > 1:
+        return []
+    epoch = epochs[0] if epochs else 1
+    checks = [reset_plan._check_line(item) for item in acceptance]
+    fields = (*_CHECK_RECEIPT_FIELDS, "evidence", "evidenceSha256")
+    claims = {}
+    sources = (
+        (sidecar.get("advisoryPredecessorChecks"), None),
+        (worker.get("completedChecks"), run_id),
+        (status.get("completedChecks"), run_id if status.get("run_id") == run_id else ""),
+    )
+    for rows, expected_run in sources:
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not row.get("runId"):
+                continue
+            if expected_run is not None and row.get("runId") != expected_run:
+                continue
+            completed, _ = filter_remaining_acceptance(
+                checks, [row], base_commit=base, postimages=hashes, instruction_epoch=epoch,
+            )
+            if completed and _receipt_matches(row, repo_root):
+                claims[completed[0]] = {key: row[key] for key in fields if key in row}
+    return list(claims.values())
+
+
 def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, acceptance, goal, repo_root, *, plan_ref=None):
     old_rid_hint = str(health.get("run_id") or worker.get("run_id") or "")
     sidecar_doc = _load_sidecar_ref(
@@ -1383,6 +1464,11 @@ def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, ac
         live_sources=(status, packet or {}, health),
     )
     hashes = _snapshot_allowed_paths(allowed, repo_root)
+    base_commit = _current_head(repo_root)
+    advisory_checks = _advisory_predecessor_checks(
+        worker, status, sidecar_doc, old_rid_hint, acceptance, repo_root, base_commit,
+        hashes if len(hashes) == len(set(allowed)) else {},
+    )
     evidence = [f"file: {path} (sha256:{digest[:12]})" for path, digest in list(hashes.items())[:4]]
     changed = (packet or {}).get("changedFiles")
     artifacts: list[Any] = []
@@ -1435,6 +1521,10 @@ def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, ac
     reopened_set = reset_plan._explicit_non_pass_lines(
         {"commandChecks": list(cmd_set)}, pw, sidecar_doc, worker, status, packet or {}, health,
     ) - passed_set
+    advisory_checks = [
+        row for row in advisory_checks
+        if reset_plan._flatten_check_line(row["check"]) not in reopened_set
+    ]
     neutral_key = reset_plan._flatten_check_line(neutral_prev)
     excluded_set = passed_set | ({neutral_key} if (neutral_key and neutral_key not in reopened_set) else set())
 
@@ -1493,7 +1583,7 @@ def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, ac
     eff_plan_ref = plan_ref or field("planRef")
     return {
         "previousRunId": health.get("run_id") or worker.get("run_id"),
-        "goal": goal, "baseCommit": _current_head(repo_root),
+        "goal": goal, "baseCommit": base_commit,
         "planRef": eff_plan_ref,
         "target": field("target") or allowed or [worker.get("worker") or pw.get("worker")],
         "cause": field("cause") or health.get("reason"), "evidence": evidence,
@@ -1501,6 +1591,7 @@ def _recovery_context(worker, pw, status, health, packet, telemetry, allowed, ac
         "preservedPatches": field("preservedPatches"),
         "failedApproaches": reset_plan.collect_failed_approaches(*sources),
         "completedAcceptance": passed_list,
+        "advisoryPredecessorChecks": advisory_checks,
         "reopenedAcceptance": [ln for ln in all_open if reset_plan._flatten_check_line(ln) in reopened_set],
         "commandChecks": sorted(cmd_set) if cmd_set else [],
         "remaining": eff_rem,
@@ -1589,6 +1680,7 @@ def build_replacement_spec(
         hint = f"\nrecoveryHint={failure_class}: {SPRING_RECOVERY_HINTS[failure_class]}"
         if len(hint) + len(suffix) + 170 < reset_plan.COMPRESSED_CONTEXT_LIMIT:
             suffix = hint + suffix
+    advisory_checks = handoff["advisoryPredecessorChecks"]
     context = reset_plan.build_compressed_context(
         handoff, limit=reset_plan.COMPRESSED_CONTEXT_LIMIT - len(suffix),
     ) + suffix
@@ -1643,6 +1735,9 @@ def build_replacement_spec(
         out_spec["preservedPatches"] = handoff["preservedPatches"]
     if len(unfinished_acc) > MAX_DELEGATE_ACCEPTANCE:
         out_spec["omittedAcceptance"] = list(unfinished_acc[MAX_DELEGATE_ACCEPTANCE:])
+    if advisory_checks:
+        out_spec["advisoryPredecessorChecks"] = advisory_checks
+    if out_spec.get("omittedAcceptance") or advisory_checks:
         out_spec["recoveryHandoff"] = dict(handoff)
         out_spec["contextSuffix"] = suffix
     return out_spec
@@ -1888,6 +1983,8 @@ def _apply_respawn_to_worker(
     }
     if spec.get("completedAcceptance"):
         hist_entry["completedAcceptance"] = list(spec["completedAcceptance"])
+    if spec.get("advisoryPredecessorChecks"):
+        hist_entry["fullAcceptanceRef"] = spec.get("fullAcceptanceRef")
     if spec.get("planRef"):
         hist_entry["planRef"] = spec["planRef"]
     if spec.get("nextCheck"):
@@ -2023,7 +2120,18 @@ def _respawn_entry(
         entry["ok"] = False
         entry["reason"] = "devin_sub_unavailable"
         return (entry, None)
-    if spec["access"] == "edit" and spec["allowed_paths"]:
+    claims = spec.get("advisoryPredecessorChecks") or []
+    if claims:
+        current_head = _current_head(repo_root)
+        current_postimages = _snapshot_allowed_paths(spec["allowed_paths"], repo_root)
+        spec["advisoryPredecessorChecks"] = [
+            row for row in claims
+            if row["baseCommit"] == current_head and row["postimageSha256"] == current_postimages
+            and _receipt_matches(row, repo_root)
+        ]
+    needs_sidecar = bool(spec.get("omittedAcceptance") or spec.get("advisoryPredecessorChecks"))
+    has_write_lease = spec["access"] == "edit" and bool(spec["allowed_paths"])
+    if has_write_lease:
         try:
             from devin_fleet_progress import isolated_worktree_attestation
             attested = isolated_worktree_attestation({"context": spec.get("context") or ""})
@@ -2063,22 +2171,15 @@ def _respawn_entry(
             entry["ok"] = False
             entry["reason"] = "terminal_recorder_unconfirmed"
             return (entry, None)
-        if spec.get("omittedAcceptance"):
-            if not _materialize_overflow_ref(spec, store_dir):
-                entry["ok"] = False
-                entry["reason"] = "overflow_acceptance_persist_failed"
-                return (entry, None)
-            entry["contextLen"] = len(spec["context"])
-        if not _release_terminal_write_lease(w, spec, store_dir):
-            entry["ok"] = False
-            entry["reason"] = "write_lease_release_failed"
+    if needs_sidecar and not _materialize_overflow_ref(spec, store_dir):
+        had_advice = spec.pop("advisoryPredecessorChecks", None)
+        if spec.get("omittedAcceptance") and (not had_advice or not _materialize_overflow_ref(spec, store_dir)):
+            entry.update(ok=False, reason="overflow_acceptance_persist_failed")
             return (entry, None)
-    elif spec.get("omittedAcceptance"):
-        if not _materialize_overflow_ref(spec, store_dir):
-            entry["ok"] = False
-            entry["reason"] = "overflow_acceptance_persist_failed"
-            return (entry, None)
-        entry["contextLen"] = len(spec["context"])
+    entry["contextLen"] = len(spec["context"])
+    if has_write_lease and not _release_terminal_write_lease(w, spec, store_dir):
+        entry.update(ok=False, reason="write_lease_release_failed")
+        return (entry, None)
     claim_worker = str((w.get("claim") or {}).get("worker") or spec["worker"])
     claim_obj = _bind_claim_with_run(handoff_claim_fn, spec["worker"], claim_worker, store_dir, spec["allowed_paths"], None)
     if spec["allowed_paths"] and not claim_obj and spec["access"] == "edit":

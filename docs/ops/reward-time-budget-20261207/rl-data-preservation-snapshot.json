@@ -1,0 +1,44 @@
+{
+  "schema": "awx.rl-reward-preservation-proof.v1",
+  "allOriginalRewardClassesUnmodified": true,
+  "originalRewardClasses": {
+    "main/java/com/example/lms/service/reinforcement/RewardScoringEngine.java": {
+      "sha256": "b9905849c1e4bc5a4abac7656ad0a941674927444d0fbfcaa1e1c72533c8644d",
+      "gitDiffBytes": 0,
+      "unmodifiedFromHead": true
+    },
+    "main/java/com/example/lms/service/MemoryReinforcementService.java": {
+      "sha256": "2ac9f4bd5d3447426cd56c388a08fc0f45488de9e9e78a47fccfb8f09cb17f24",
+      "gitDiffBytes": 0,
+      "unmodifiedFromHead": true
+    },
+    "main/java/com/example/lms/service/TrainingService.java": {
+      "sha256": "f419a26017d00380e6840fe2731b5cba1dabe92edbe2979b4c852721c4ebc9e6",
+      "gitDiffBytes": 0,
+      "unmodifiedFromHead": true
+    },
+    "main/java/com/example/lms/search/probe/NeedleOutcomeRewarder.java": {
+      "sha256": "a84f17e98d79c8be7a2cc746751b03719c2539e23d8d94de75882d37ef4ada51",
+      "gitDiffBytes": 0,
+      "unmodifiedFromHead": true
+    },
+    "main/java/ai/abandonware/nova/orch/router/LlmRouterBandit.java": {
+      "sha256": "a463458cd3f76f8d36507daf0fc5a5b08e3f843ba51cd9f1652025dd6990405d",
+      "gitDiffBytes": 0,
+      "unmodifiedFromHead": true
+    }
+  },
+  "dataAndDbFilesBeforeDeploy": {
+    "var/meta-display-db/lmsdb.mv.db": {
+      "bytes": 32022528,
+      "exists": true
+    }
+  },
+  "dataAndDbFilesAfterDeploy": {
+    "var/meta-display-db/lmsdb.mv.db": {
+      "bytes": 32022528,
+      "exists": true
+    }
+  },
+  "h2PersistedAndIntact": true
+}

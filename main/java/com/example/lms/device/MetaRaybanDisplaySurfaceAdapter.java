@@ -44,6 +44,8 @@ public final class MetaRaybanDisplaySurfaceAdapter implements DeviceSurfaceAdapt
             return true;
         }
         String path = DeviceSurfaceSupport.servletPath(request);
-        return path.startsWith("/api/display") || path.startsWith("/api/meta");
+        return path.startsWith("/api/display")
+                || path.startsWith("/api/assist/display")
+                || path.startsWith("/api/meta");
     }
 }

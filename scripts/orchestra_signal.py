@@ -51,6 +51,7 @@ STORE_PARTS = ("inbox", "outbox", "archive")
 GIT_MEMORY_RESTORE_REQUIRED = "git-memory-requires-pinned-restore"
 NATIVE_ROLES = ("coordinate", "direct", "measure", "main-orchestrator", "sub-dealer")
 NATIVE_MODES = ("standalone", "orchestrator", "surgical-subdealer")
+NATIVE_WRITE_ROLES = ("direct", "sub-dealer")
 
 # Fields inherited verbatim from awx.parallel-handoff.v1 (fixtures/
 # parallel_lanes/handoff-packet-example.json). Kept so a signal can be
@@ -122,11 +123,23 @@ def git_memory_only(sig):
 
 def valid_native_profile(sig):
     profile = sig.get("nativeProfile")
+    if not isinstance(profile, dict):
+        return False
+    keys = {"role", "mode", "requestedModel"}
+    pair_keys = {"requestedPlannerEffort", "requestedExecutorModel"}
+    if set(profile) == keys | pair_keys:
+        executor = profile["requestedExecutorModel"]
+        if (profile["mode"] != "orchestrator"
+                or profile["requestedPlannerEffort"] not in ("low", "medium", "high", "xhigh")
+                or not isinstance(executor, str)
+                or re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,95}", executor) is None):
+            return False
+    elif set(profile) != keys:
+        return False
     return (sig.get("continuation") is True and sig.get("from") in ("codex", "agy")
             and sig.get("kind") in ("codex-brief", "patch-report", "verify-finding", "amplified")
             and isinstance(sig.get("files"), list) and bool(sig["files"])
             and "methodPolicy" not in sig
-            and isinstance(profile, dict) and set(profile) == {"role", "mode", "requestedModel"}
             and profile["role"] in NATIVE_ROLES and profile["mode"] in NATIVE_MODES
             and isinstance(profile["requestedModel"], str)
             and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,95}", profile["requestedModel"]) is not None)
@@ -195,6 +208,35 @@ def validate_signal(sig):
     return errs
 
 
+def _native_request(args, now):
+    from agy_native_policy import (
+        HYDROGEN, capture_current_observation, default_orchestrator_pair, evaluate_native_policy,
+    )
+
+    bounded = args.native_mode != "orchestrator" and args.native_role in ("measure", "sub-dealer")
+    usage_arg = getattr(args, "native_usage_json", None)
+    direct_observation = getattr(args, "native_observed_now", False)
+    usage = json.loads(usage_arg) if usage_arg else None
+    if direct_observation:
+        usage = capture_current_observation(usage, now=now)
+    recommendation = evaluate_native_policy(usage, bounded_work=bounded, now=now, observed_now=direct_observation)
+    selected = args.native_model or recommendation["requestedModel"]
+    hydrogen = selected in (HYDROGEN, "hydrogen") or selected.startswith((HYDROGEN + "-", "hydrogen-"))
+    if usage_arg and (
+            (recommendation["recommendedCommander"] == "codex"
+             and not (bounded and hydrogen and recommendation["requestedModel"] == HYDROGEN))
+            or (not recommendation["hydrogenAllowed"] and (hydrogen or args.native_mode == "orchestrator"))):
+        reason = recommendation["reason"] if recommendation["recommendedCommander"] == "codex" else "hydrogen_unavailable"
+        raise SignalError("native-gemini-policy-hold:" + reason)
+
+    profile = {"role": args.native_role, "mode": args.native_mode}
+    if args.native_model is None and args.native_mode == "orchestrator":
+        profile.update(default_orchestrator_pair())
+    else:
+        profile["requestedModel"] = selected
+    return profile
+
+
 def blank_signal(args):
     ts = now_utc()
     sig = {
@@ -216,8 +258,7 @@ def blank_signal(args):
     if getattr(args, "continuation", False):
         sig["continuation"] = True
     if getattr(args, "native_role", None):
-        sig["nativeProfile"] = {"role": args.native_role, "mode": args.native_mode,
-                                "requestedModel": args.native_model}
+        sig["nativeProfile"] = _native_request(args, ts)
     sig["id"] = signal_id(sig)
     return sig
 
@@ -587,7 +628,10 @@ def main():
                         help="new: bind a development handoff ID to its task and resume notes")
     parser.add_argument("--native-role", choices=NATIVE_ROLES, help="native Antigravity responsibility")
     parser.add_argument("--native-mode", choices=NATIVE_MODES, help="requested official client mode")
-    parser.add_argument("--native-model", help="requested model, or planner in Orchestrator mode")
+    parser.add_argument("--native-model", help="requested model or Orchestrator planner (defaults to project policy)")
+    parser.add_argument("--native-usage-json", help="observed local or official native usage receipt as structured JSON")
+    parser.add_argument("--native-observed-now", action="store_true",
+                        help="capture observations entered directly from the current official screen without expiry")
     parser.add_argument("--from", dest="sender", default="user", choices=AGENTS)
     parser.add_argument("--from-task", dest="from_task", default=None)
     parser.add_argument("--from-chat", dest="from_chat", default=None)
@@ -612,10 +656,13 @@ def main():
     args = parser.parse_args()
     if args.continuation and args.action != "new":
         parser.error("--continuation requires new")
-    native_fields = (args.native_role, args.native_mode, args.native_model)
-    if any(field is not None for field in native_fields) and not (
-            all(native_fields) and args.continuation and args.to == "agy"):
-        parser.error("native role, mode and model require a continuation to agy")
+    if args.native_observed_now and not args.native_usage_json:
+        parser.error("--native-observed-now requires --native-usage-json")
+    native_fields = (args.native_role, args.native_mode, args.native_model, args.native_usage_json)
+    if any(field is not None for field in native_fields):
+        if not (args.native_role and args.native_mode and args.continuation and args.to == "agy"
+                and args.native_model != ""):
+            parser.error("native role and mode require a continuation to agy")
 
     if args.text_file:
         body = Path(args.text_file).read_text(encoding="utf-8-sig")

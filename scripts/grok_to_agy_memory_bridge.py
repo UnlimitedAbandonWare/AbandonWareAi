@@ -443,7 +443,7 @@ def build_rule_content(sessions, topics, obs, prompts):
         "",
         "## Quick Retrieval Commands",
         "- Search Grok index: `python -B scripts/grok_to_agy_memory_bridge.py search <query>`",
-        "- Scoped primer: `python -B scripts/grokbot_memory_primer.py --task-id <id> --path <repo-rel> --query <kw>`",
+        "- Scoped primer: `python -B scripts/grokbot_memory_primer.py --antigravity --task-id <id> --path <repo-rel> --query <kw>`",
         "- Show session / asks: `python -B scripts/grok_to_agy_memory_bridge.py show <id>` | `prompts [--limit N]`",
         "- Incremental sync: `python -B scripts/grok_to_agy_memory_bridge.py sync --incremental`",
         "<!-- END GROKBOT-SESSION-MEMORY-FOR-AGY -->",

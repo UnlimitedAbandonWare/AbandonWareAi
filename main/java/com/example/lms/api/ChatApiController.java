@@ -2728,9 +2728,10 @@ public class ChatApiController {
         try (PublicChatAdmissionGuard.Lease ignored = requireChatAdmission(admissionUser, clientOwnerKey)) {
             ChatResponseDto body = NativeSyncChatRepresentation.grounded(
                     request, dto, username, ownerKey);
+            String syncTraceSurface = resolveSyncTraceSurface(request);
             if (body == null) body = handleChat(
                     dto, username, null, ownerKey, jamminiMode, guardLevel,
-                    java.util.UUID.randomUUID().toString(), "display", nativeResponse,
+                    java.util.UUID.randomUUID().toString(), "display", syncTraceSurface, nativeResponse,
                     codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
             if (nativeResponse && !(body instanceof NativeSyncChatRepresentation.Completion)) {
                 return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
@@ -6196,8 +6197,34 @@ public class ChatApiController {
                 jamminiMode,
                 guardLevel,
                 applicationRequestId,
+                surface,
+                surface,
+                nativeResponse, codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
+    }
+
+    private ChatResponseDto handleChat(ChatRequestDto uiReq,
+            String username,
+            String clientIp,
+            String preResolvedOwnerKey,
+            String jamminiMode,
+            String guardLevel,
+            String applicationRequestId,
+            String surface,
+            String traceSurface,
+            boolean nativeResponse,
+            String codexWebSearchControl,
+            boolean codexRouteAdmitted,
+            boolean automaticPublicSearch) {
+        return handleChat(
+                uiReq,
+                username,
+                clientIp,
+                preResolvedOwnerKey,
+                jamminiMode,
+                guardLevel,
+                applicationRequestId,
                 SelectionReplayRequestResolver.Resolved.standard(),
-                surface, nativeResponse, codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
+                surface, traceSurface, nativeResponse, codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
     }
 
     private ChatResponseDto handleChat(ChatRequestDto uiReq,
@@ -6209,6 +6236,25 @@ public class ChatApiController {
             String applicationRequestId,
             SelectionReplayRequestResolver.Resolved selectionState,
             String surface,
+            boolean nativeResponse,
+            String codexWebSearchControl,
+            boolean codexRouteAdmitted,
+            boolean automaticPublicSearch) {
+        return handleChat(uiReq, username, clientIp, preResolvedOwnerKey, jamminiMode, guardLevel,
+                applicationRequestId, selectionState, surface, surface, nativeResponse,
+                codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
+    }
+
+    private ChatResponseDto handleChat(ChatRequestDto uiReq,
+            String username,
+            String clientIp,
+            String preResolvedOwnerKey,
+            String jamminiMode,
+            String guardLevel,
+            String applicationRequestId,
+            SelectionReplayRequestResolver.Resolved selectionState,
+            String surface,
+            String traceSurface,
             boolean nativeResponse,
             String codexWebSearchControl,
             boolean codexRouteAdmitted,
@@ -6263,7 +6309,7 @@ public class ChatApiController {
                     applicationRequestId,
                     selectionEntropy,
                     selectionDecisionLedger,
-                    surface, nativeResponse, codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
+                    surface, traceSurface, nativeResponse, codexWebSearchControl, codexRouteAdmitted, automaticPublicSearch);
         } finally {
             GuardContextHolder.clear();
         }
@@ -6274,6 +6320,7 @@ public class ChatApiController {
             SelectionEntropy selectionEntropy,
             SelectionDecisionLedger selectionDecisionLedger,
             String surface,
+            String traceSurface,
             boolean nativeResponse,
             String codexWebSearchControl,
             boolean codexRouteAdmitted,
@@ -7089,7 +7136,7 @@ public class ChatApiController {
         } finally {
             try {
                 java.util.Map<String, Object> traceMeta = syncTraceMetaRef.get();
-                emitChatSessionTrace(syncTraceOnce, surface,
+                emitChatSessionTrace(syncTraceOnce, traceSurface == null ? surface : traceSurface,
                         session == null ? null : session.getId(), syncRun,
                         uiReq == null ? null : uiReq.getModel(), syncModelRef.get(),
                         __workflowUseRag, syncOutcomeRef.get(),
@@ -7175,6 +7222,7 @@ public class ChatApiController {
                 observedTrace.put(key, n.intValue());
             }
         }
+        populateServerOwnedTimeBudgetPolicyFacts(observedTrace, finalPublicEvidence.size(), ragUsed, elapsedMs);
         observedTrace.put("finalAnswer.publicEvidenceCount", finalPublicEvidence.size());
         int retrievedCount = intMetric(observedTrace.get("rag.lineage.retrievedCount"),
                 intMetric(observedTrace.get("prompt.webCount"), 0) + intMetric(observedTrace.get("prompt.ragCount"), 0));
@@ -7291,6 +7339,98 @@ public class ChatApiController {
             observedTrace.put("orch.events.v1", stages);
         }
         return AnswerExecutionTrace.capture(observedTrace, requestedModel, ragUsed, elapsedMs);
+    }
+
+    private static void populateServerOwnedTimeBudgetPolicyFacts(
+            java.util.Map<String, Object> observedTrace,
+            int finalPublicCount,
+            boolean ragUsed,
+            long elapsedMs) {
+        for (String key : List.of(
+                "timeBudget.policy.decision", "timeBudget.policy.causeClass",
+                "timeBudget.policy.pivotReason", "timeBudget.policy.userNoticeCode",
+                "timeBudget.policy.elapsedMs", "timeBudget.policy.budgetMs",
+                "timeBudget.policy.remainingMs", "timeBudget.policy.reserveMs",
+                "timeBudget.policy.cumulativeWorkMs", "timeBudget.policy.routePath",
+                "timeBudget.policy.duplicateRewardSuppressed")) {
+            if (!observedTrace.containsKey(key)) {
+                Object fromStore = TraceStore.get(key);
+                if (fromStore != null) {
+                    observedTrace.put(key, fromStore);
+                }
+            }
+        }
+        if (observedTrace.containsKey("timeBudget.policy.decision")) {
+            return;
+        }
+        long safeElapsed = Math.max(0L, elapsedMs);
+        var activeBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        long remMs = activeBudget != null ? Math.max(0L, activeBudget.remainingMillis()) : 0L;
+        long budMs = activeBudget != null ? Math.max(safeElapsed + remMs, 1L) : Math.max(safeElapsed, 5_000L);
+        String overallState = Objects.toString(observedTrace.get("chat.subsystem.overallState"), "");
+        String terminalCause = Objects.toString(observedTrace.get("chat.run.terminalCause"), "");
+        int fbCount = intMetric(observedTrace.get("fallbackCount"), 0);
+        String primaryFailureClass = Objects.toString(observedTrace.get("llm.gateway.primaryFailureClass"), "");
+        boolean budgetExhausted = "BUDGET_EXHAUSTED".equals(overallState)
+                || "LOCAL_WAIT_EXPIRED".equals(terminalCause)
+                || (activeBudget != null && activeBudget.expired());
+        boolean explicitRateLimit429 = "PROVIDER_RATE_LIMIT_429".equals(terminalCause)
+                || "RATE_LIMIT_COOLDOWN".equals(primaryFailureClass);
+        boolean authOrForbidden = "AUTH_OR_FORBIDDEN".equals(terminalCause)
+                || ("AUTH_OR_QUOTA_LIMITED".equals(overallState) && !explicitRateLimit429);
+        boolean fallbackRecovered = "RECOVERED_BY_FALLBACK".equals(overallState) || fbCount > 0;
+
+        observedTrace.put("timeBudget.policy.elapsedMs", safeElapsed);
+        observedTrace.put("timeBudget.policy.budgetMs", budMs);
+        observedTrace.put("timeBudget.policy.remainingMs", remMs);
+        observedTrace.put("timeBudget.policy.reserveMs",
+                ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.DEFAULT_RESERVE_MS);
+        observedTrace.put("timeBudget.policy.cumulativeWorkMs", safeElapsed);
+        observedTrace.put("timeBudget.policy.duplicateRewardSuppressed", false);
+
+        if (budgetExhausted) {
+            observedTrace.put("timeBudget.policy.decision", finalPublicCount > 0 ? "RETURN_PARTIAL" : "STOP");
+            observedTrace.put("timeBudget.policy.causeClass",
+                    "LOCAL_WAIT_EXPIRED".equals(terminalCause) ? "LOCAL_WAIT_EXPIRED" : "PARENT_BUDGET_EXHAUSTED");
+            observedTrace.put("timeBudget.policy.pivotReason",
+                    "LOCAL_WAIT_EXPIRED".equals(terminalCause)
+                            ? "local_wait_expired_remote_unconfirmed" : "parent_budget_exhausted");
+            observedTrace.put("timeBudget.policy.userNoticeCode", "BUDGET_REACHED_PARTIAL");
+            observedTrace.put("timeBudget.policy.routePath", ragUsed ? "rag" : "direct");
+        } else if (explicitRateLimit429) {
+            observedTrace.put("timeBudget.policy.decision", fallbackRecovered ? "PIVOT" : (finalPublicCount > 0 ? "RETURN_PARTIAL" : "STOP"));
+            observedTrace.put("timeBudget.policy.causeClass", "PROVIDER_RATE_LIMIT_429");
+            observedTrace.put("timeBudget.policy.pivotReason",
+                    fallbackRecovered ? "provider_429_pivot_alternate" : "provider_429_no_replay");
+            if (fallbackRecovered) {
+                observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
+            }
+            observedTrace.put("timeBudget.policy.routePath", fallbackRecovered ? "primary:fallback" : (ragUsed ? "rag" : "direct"));
+        } else if (authOrForbidden) {
+            observedTrace.put("timeBudget.policy.decision", fallbackRecovered ? "PIVOT" : "STOP");
+            observedTrace.put("timeBudget.policy.causeClass", "AUTH_OR_FORBIDDEN");
+            observedTrace.put("timeBudget.policy.pivotReason",
+                    fallbackRecovered ? "auth_or_quota_pivot_alternate" : "auth_or_forbidden_stop");
+            if (fallbackRecovered) {
+                observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
+            }
+            observedTrace.put("timeBudget.policy.routePath", fallbackRecovered ? "primary:fallback" : (ragUsed ? "rag" : "direct"));
+        } else if (fallbackRecovered) {
+            observedTrace.put("timeBudget.policy.decision", "PIVOT");
+            observedTrace.put("timeBudget.policy.causeClass", "NONE");
+            observedTrace.put("timeBudget.policy.pivotReason", "fallback_route_recovered");
+            observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
+            observedTrace.put("timeBudget.policy.routePath", "primary:fallback");
+        } else {
+            observedTrace.put("timeBudget.policy.decision", "STOP");
+            observedTrace.put("timeBudget.policy.causeClass", "NONE");
+            observedTrace.put("timeBudget.policy.pivotReason",
+                    finalPublicCount > 0 ? "sufficient_verified_evidence" : "direct_verified_answer");
+            if (finalPublicCount > 0) {
+                observedTrace.put("timeBudget.policy.userNoticeCode", "EVIDENCE_READY");
+            }
+            observedTrace.put("timeBudget.policy.routePath", ragUsed ? "rag" : "direct");
+        }
     }
 
     private static boolean hasUnlinkedFinalEvidence(Object rawPromotedPublic, List<RagEvidenceMetadata> finalPublicEvidence) {
@@ -7467,6 +7607,37 @@ public class ChatApiController {
                 ? "policy" : "owned_research_follow_up");
         TraceStore.put("chat.search.light.requested", true);
         return true;
+    }
+
+    static String resolveSyncTraceSurface(HttpServletRequest request) {
+        if (request == null || isPublicChatBrowser(request)) {
+            return "chat";
+        }
+        String awxSurface = request.getHeader("X-Awx-Surface");
+        if (awxSurface != null && !awxSurface.isBlank()) {
+            String norm = awxSurface.strip().toLowerCase(Locale.ROOT);
+            if ("meta-rayban-display".equals(norm) || "mrbd".equals(norm)
+                    || "meta-display".equals(norm) || "display".equals(norm)) {
+                return "display";
+            }
+            return "chat";
+        }
+        String chatSurface = request.getHeader("X-Awx-Chat-Surface");
+        if ("display".equalsIgnoreCase(chatSurface == null ? "" : chatSurface.strip())) {
+            return "display";
+        }
+        String referer = request.getHeader("Referer");
+        if (referer != null && !referer.isBlank()) {
+            try {
+                String path = java.net.URI.create(referer).getPath();
+                if (path != null && (path.equals("/display") || path.startsWith("/display/"))) {
+                    return "display";
+                }
+            } catch (IllegalArgumentException ignored) {
+                // ignore malformed Referer
+            }
+        }
+        return "chat";
     }
 
     static boolean isPublicChatBrowser(HttpServletRequest request) {

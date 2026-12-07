@@ -26,6 +26,15 @@ def _fake_proc(stdout_bytes: bytes = b"", stderr_bytes: bytes = b"", returncode:
 
 
 class TestAgyCodexSolObservedModel(unittest.TestCase):
+    def test_receiving_turn_cannot_inherit_previous_served_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_text(
+                '{"type":"response.completed","turn_id":"old","response":{"model":"stale"}}\n'
+                '{"type":"turn.completed","turn_id":"receiving"}\n', encoding="utf-8",
+            )
+            self.assertEqual(_extract_observed_model(path, "receiving"), "")
+
     def test_extract_observed_model_returns_empty_when_absent(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             ev = Path(tmp_dir) / "events.jsonl"
@@ -39,6 +48,9 @@ class TestAgyCodexSolObservedModel(unittest.TestCase):
                 '{"type":"turn_context","turn_context":{"model":"gpt-6.2-sol-cfg"}}\n',
                 encoding="utf-8",
             )
+            with ev_cfg_only.open("a", encoding="utf-8") as events:
+                events.write('{"type":"request.started","response":{"model":"requested"}}\n')
+                events.write('{"type":"message","role":"user","model":"requested"}\n')
             self.assertEqual(_extract_observed_model(ev_cfg_only), "")
 
             ev_served = Path(tmp_dir) / "events.jsonl"
@@ -72,7 +84,7 @@ class TestAgyCodexSolObservedModel(unittest.TestCase):
 
         # Case 2: events.jsonl reports observed model -> recorded in meta/result/trace
         mock_popen.return_value = _fake_proc(
-            stdout_bytes=b'{"thread_id":"thr-obs","response":{"model":"gpt-6.2-sol-verified"}}\n'
+            stdout_bytes=b'{"type":"response.completed","thread_id":"thr-obs","response":{"model":"gpt-6.2-sol-verified"}}\n'
         )
         with tempfile.TemporaryDirectory() as tmp_dir:
             with patch("scripts.agy_codex_sol.HANDOFF_ROOT", Path(tmp_dir)):

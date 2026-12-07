@@ -441,6 +441,27 @@ class StackFitRoutingCasesTest(unittest.TestCase):
         self.assertLessEqual(len(effective), 3)
         self.assertIn("demo1-evidence-debugging", t2.get("loadoutDropped") or [])
 
+    def test_goal_switch_and_non_propagation_do_not_leak_device_skills(self):
+        switched = route("Switch from MRBD lens captions to homepage agent development.")
+        dest_only = route("homepage agent development.")
+        self.assertNotIn("meta-display", str(switched.get("primary") or ""))
+        self.assertNotIn("meta-display", str(switched.get("optional") or ""))
+        self.assertEqual(switched.get("primary"), dest_only.get("primary"))
+
+        ko_switched = route("MRBD 렌즈 자막에서 홈페이지 에이전트 개발로 전환해 줘")
+        self.assertNotIn("meta-display", str(ko_switched.get("primary") or ""))
+        self.assertNotIn("meta-display", str(ko_switched.get("optional") or ""))
+
+        non_prop = route("Meta Display 제약이 홈페이지 /chat에 전파되지 않게 에이전트 라우팅을 개선해 줘")
+        non_prop_control = route("홈페이지 /chat 에이전트 라우팅을 개선해 줘")
+        self.assertNotIn("meta-display", str(non_prop.get("primary") or ""))
+        self.assertNotIn("meta-display", str(non_prop.get("optional") or ""))
+        self.assertEqual(non_prop.get("primary"), non_prop_control.get("primary"))
+
+        # Explicit affirmative MRBD request remains intact
+        explicit_mrbd = route("Meta Ray-Ban Display Spring 서버 검증해 줘")
+        self.assertIn("meta-display", str(explicit_mrbd.get("primary") or ""))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

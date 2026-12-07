@@ -108,6 +108,42 @@ class AnchorDeltaTombstoneTests(unittest.TestCase):
         self.assertIn("constraint:keep_old_target@1", tomb_keys)
         self.assertIn("hold:hold-d01@1", tomb_keys)
 
+    def test_compaction_keeps_latest_directive_authority_and_pending_check(self) -> None:
+        deprecated = "Use Neon as commander"
+        latest = "Carbon leads and Hydrogen implements."
+        pending = "independent-acceptance"
+        acs.init_sentinel(
+            self.store,
+            campaign_id="camp-policy",
+            execution_owner="codex",
+            goal="Finish existing campaign",
+            constraints=[deprecated, *(f"guard-{i}" for i in range(7))],
+        )
+        acs.ingest_directive_epoch(
+            self.store,
+            directive_text=latest,
+            expected_instruction_epoch=1,
+            remove_constraints=[deprecated],
+            add_constraints=[latest],
+            next_check_id=pending,
+        )
+        card = acs.build_anchor_delta_card(self.store, repo_root=self.root)
+        chain = card["immutableAnchor"]["instructionChain"]
+        self.assertEqual(chain[-1]["summary"], latest)
+        self.assertIn(latest, chain[-1]["constraints"])
+        self.assertNotIn(deprecated, chain[0].get("constraints", []))
+        self.assertEqual(card["executionOwner"], "codex")
+        self.assertEqual(card["nextCheckId"], pending)
+
+        compact = acs.build_anchor_delta_card(self.store, max_bytes=512, repo_root=self.root)
+        self.assertEqual(compact["executionOwner"], "codex")
+        self.assertEqual(compact["nextCheckId"], pending)
+        snapshot = (self.store.dir / compact["snapshot"]["ref"]).read_bytes()
+        self.assertEqual(_sha256(snapshot), compact["snapshot"]["sha256"])
+        original = json.loads(snapshot)["immutableAnchor"]["instructionChain"]
+        self.assertIn(deprecated, original[0]["constraints"])
+        self.assertEqual(original[-1]["summary"], latest)
+
     def test_claim_quarantine_and_one_byte_stale_pass_demotion(self) -> None:
         acs.init_sentinel(self.store, campaign_id="camp-2", goal="Verify artifact hashes")
         art = self.root / "docs" / "out.md"

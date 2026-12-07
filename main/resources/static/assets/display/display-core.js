@@ -117,7 +117,7 @@
       const work = (async () => {
         try {
           const res = await fetchImpl('/api/chat/sync', { method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'Idempotency-Key': id, 'X-Request-Id': id, 'X-Budget-Ms': '80000' }, body, signal: controller.signal });
+            headers: { 'Content-Type': 'application/json', 'Idempotency-Key': id, 'X-Request-Id': id, 'X-Budget-Ms': '80000', 'X-Awx-Surface': 'meta-rayban-display' }, body, signal: controller.signal });
           if (seq !== generation) return;
           const requestHeader = res.headers.get('X-Request-Id');
           const requestId = typeof requestHeader === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(requestHeader) ? requestHeader : id;

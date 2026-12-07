@@ -317,13 +317,16 @@ def inbox_field(root, py, probe=None):
             "latestEventRefs": [str(r) for r in refs[-5:]]}
 
 
-def goal_switch_field(root, py, agent, probe=None):
+def goal_switch_field(root, py, agent, probe=None, *, skip_lease_scan=False):
     """Optional barrier-check summary; needs an owner name to be meaningful."""
     if not agent:
         return {"status": "skipped",
                 "reason": "agent not provided; run demo1_goal_switch_barrier.py check --agent <name>"}
-    res = (probe or run_json)([py, "-B", "scripts/demo1_goal_switch_barrier.py", "check",
-                    "--root", str(root), "--agent", agent], root, timeout=30)
+    cmd = [py, "-B", "scripts/demo1_goal_switch_barrier.py", "check",
+           "--root", str(root), "--agent", agent, "--no-auto-reap"]
+    if skip_lease_scan:
+        cmd.append("--skip-lease-scan")
+    res = (probe or run_json)(cmd, root, timeout=30)
     result = res.get("result") if isinstance(res.get("result"), dict) else {}
     keep = ("ownedInProgressCount", "foreignInProgressCount",
             "switchRequired", "allowedOpen", "recommendedNext", "leaseScan")
@@ -333,13 +336,13 @@ def goal_switch_field(root, py, agent, probe=None):
             "check": check}
 
 
-def signals_field(root, py, agent, journals_field, probe=None, *, summarize_journals=False):
+def signals_field(root, py, agent, journals_field, probe=None, *, summarize_journals=False, skip_lease_scan=False):
     return {"schemaVersion": "awx.agent-preflight.signals.v1",
             "agent": agent,
             "inbox": inbox_field(root, py, probe),
             "releaseRequests": release_requests(root, agent),
             "peerJournals": peer_journals(root, journals_field, agent, summary_only=summarize_journals),
-            "goalSwitch": goal_switch_field(root, py, agent, probe)}
+            "goalSwitch": goal_switch_field(root, py, agent, probe, skip_lease_scan=skip_lease_scan)}
 
 
 def bounded_inventory(value):
@@ -400,7 +403,8 @@ def collect(root, agent=None, offline_readonly=False, probe_budget_seconds=None)
     report["leaseGuidance"] = lease_guidance(report.get("leases"))
     report["changePlane"] = change_plane_field(root)
     report["signals"] = signals_field(root, py, agent, report.get("journals"), probe,
-                                       summarize_journals=deadline is not None)
+                                       summarize_journals=deadline is not None,
+                                       skip_lease_scan=offline_readonly)
 
     def rel(*parts):
         p = root.joinpath(*parts)

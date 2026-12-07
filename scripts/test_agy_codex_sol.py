@@ -218,7 +218,7 @@ class TestAgyCodexSol(unittest.TestCase):
     @patch("subprocess.Popen")
     @patch("scripts.agy_codex_sol.get_active_codex_count")
     @patch("scripts.agy_codex_sol.resolve_codex_exe")
-    def test_execute_codex_sol_rollout_turn_context_model_fallback(self, mock_resolve, mock_count, mock_popen):
+    def test_execute_codex_sol_keeps_rollout_configuration_separate(self, mock_resolve, mock_count, mock_popen):
         mock_resolve.return_value = Path(r"C:\bin\codex.exe")
         mock_count.return_value = 0
         thread_id = "01a24006-a3b0-7700-8aa8-98c37f90fe8f"
@@ -226,7 +226,7 @@ class TestAgyCodexSol(unittest.TestCase):
             stdout_bytes=(
                 json.dumps({"type": "thread.started", "thread_id": thread_id})
                 + "\n"
-                + json.dumps({"type": "turn.completed"})
+                + json.dumps({"type": "turn.completed", "turn_id": "current"})
                 + "\n"
             ).encode("utf-8"),
             returncode=0,
@@ -240,7 +240,8 @@ class TestAgyCodexSol(unittest.TestCase):
             rollout = rollout_dir / f"rollout-2026-12-04T16-48-26-{thread_id}.jsonl"
             rollout.write_text("\n".join([
                 json.dumps({"type": "session_meta", "payload": {"id": thread_id}}),
-                json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}),
+                json.dumps({"type": "turn_context", "payload": {"turn_id": "current", "model": "gpt-6.2-sol"}}),
+                json.dumps({"type": "turn_context", "payload": {"turn_id": "other", "model": "other-model"}}),
             ]) + "\n", encoding="utf-8")
 
             with patch("scripts.agy_codex_sol.HANDOFF_ROOT", tmp / "handoff"), patch.dict(
@@ -249,13 +250,23 @@ class TestAgyCodexSol(unittest.TestCase):
                 res = execute_codex_sol("fallback model observation", action="test")
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["turnContextModel"], "gpt-6.2-sol")
-                self.assertEqual(res["observedModel"], "gpt-6.2-sol")
-                self.assertEqual(res["observedModelSource"], "rollout_turn_context")
+                self.assertEqual(res["observedModel"], "")
+                self.assertEqual(res["observedModelSource"], "not_observed")
                 self.assertIn("rollout-2026-12-04T16-48-26-", res["turnContextModelSource"])
                 meta = json.loads((Path(res["sessionDir"]) / "meta.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["turnContextModel"], "gpt-6.2-sol")
-                self.assertEqual(meta["observedModel"], "gpt-6.2-sol")
-                self.assertEqual(meta["observedModelSource"], "rollout_turn_context")
+                self.assertEqual(meta["observedModel"], "")
+                self.assertEqual(meta["observedModelSource"], "not_observed")
+                mock_popen.return_value = _fake_proc(stdout_bytes=(
+                    json.dumps({"type": "thread.started", "thread_id": thread_id}) + "\n"
+                    + json.dumps({"type": "turn.completed", "turn_id": "current",
+                                  "response": {"model": "served-model"}})
+                ).encode("utf-8"))
+                result = execute_codex_sol("compare receiving turn", model="requested-model", action="test")
+                self.assertEqual(result["requestedModel"], "requested-model")
+                self.assertEqual(result["turnId"], "current")
+                self.assertEqual(result["turnContextModel"], "gpt-6.2-sol")
+                self.assertEqual(result["observedModel"], "served-model")
 
     @patch("subprocess.Popen")
     @patch("scripts.agy_codex_sol.get_active_codex_count")
@@ -341,7 +352,7 @@ class TestAgyCodexSol(unittest.TestCase):
 
     def test_timeout_raised_and_exec_resume_argv_and_thread_extraction(self):
         import tempfile
-        from scripts.agy_codex_sol import DEFAULT_TIMEOUT_SEC, _extract_thread_id, build_codex_argv
+        from scripts.agy_codex_sol import DEFAULT_TIMEOUT_SEC, _extract_event_ids, build_codex_argv
         self.assertGreaterEqual(DEFAULT_TIMEOUT_SEC, 600)
         argv = build_codex_argv(Path("codex.exe"), session_id="01a2228e-0000-0000-0000-000000000001", sandbox="read-only")
         self.assertEqual(argv[:3], ["codex.exe", "exec", "resume"])
@@ -351,7 +362,7 @@ class TestAgyCodexSol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ev = Path(td) / "events.jsonl"
             ev.write_text('{"type":"thread.started","thread_id":"thr-123"}\n', encoding="utf-8")
-            self.assertEqual(_extract_thread_id(ev), "thr-123")
+            self.assertEqual(_extract_event_ids(ev), ("thr-123", ""))
 
 
 if __name__ == "__main__":

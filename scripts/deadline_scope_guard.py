@@ -6,34 +6,24 @@ demo-1 작업의 마감·범위 판단을 문서 규칙
 판정으로 내린다. 출력 판정은 권고이며 삭제·취소·기능 제거·규칙 우회의
 권한이 아니다. 네트워크 0, 쓰기 0.
 
-사용:
-  python -B scripts/deadline_scope_guard.py --task-type fix \
-      --target main/java/com/example/lms/api/Foo.java --est-seconds 600
-  python -B scripts/deadline_scope_guard.py --task-type ai-integration --json
-
-판정 (첫 매칭 규칙이 결정):
-  1. task-type P0                    -> adopt-minimal  (P0·보안·정확성 결함 우선)
-  2. 대상·추정·증거 전무             -> insufficient-evidence
-  3. ai-integration, 잔여 <= 14일    -> defer          (외부 AI 3대 기준 미충족)
-  4. 계획 예산 > 잔여 시간           -> refactor면 reject-current-design,
-                                      아니면 reduce-scope
-  5. 인증·공통 코드 침범(fix/feature)-> reduce-scope   (짧은 요청도 위험 큼)
-  6. 기본                            -> adopt-minimal
-
-계획 예산 = --est-seconds * 2.0 + (--has-browser-verify 시 120s 버퍼).
-잔여 시간 = (deadline - now).days * 86400. 마감에 시각이 없으면 임의 시각을
-만들지 않는다(문서 규칙). exit 0 = 판정 완료, 2 = 인자·입력 오류.
+개정 계약 (2026-12-07):
+  - 과거 문서 컨텍스트 날짜(2026-10-16)를 현재 작업의 기본 마감일로 강제 적용하지 않는다.
+  - CLI에서 --deadline 생략 시 AWX_APPROVED_DEADLINE 환경변수가 있을 때만 승인 마감으로 채택하고,
+    없으면 deadline=null 로 평가해 과거 마감일(-N일)로 인한 오판(reduce-scope/reject)을 방지한다.
+  - 명시적으로 --deadline 또는 approved_budget_seconds 가 주어지면 해당 승인 한도를 엄격히 적용한다.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import date, datetime
 
 SCHEMA = "awx.deadline-scope-guard.v1"
-DEFAULT_DEADLINE = "2026-10-16"  # docs/agents-rules/DEMO1-DEADLINE-SCOPE-JUDGMENT.md
+HISTORICAL_CONTEXT_DEADLINE = "2026-10-16"
+DEFAULT_DEADLINE = HISTORICAL_CONTEXT_DEADLINE  # backward-compatible symbol for legacy imports
 VERDICTS = (
     "adopt-minimal",
     "reduce-scope",
@@ -65,22 +55,37 @@ def _parse_date(raw, flag):
 
 
 def judge(task_type, targets, est_seconds, has_browser_verify,
-          has_e2e_evidence, deadline, today):
+          has_e2e_evidence, deadline=None, today=None,
+          approved_budget_seconds=None, deadline_source="explicit"):
     """규칙 체인 -> 판정 dict. 첫 매칭 규칙이 verdict를 결정한다."""
-    targets = [t for t in targets if t]
+    today = today or date.today()
+    targets = [t for t in (targets or []) if t]
     risky = sorted(t for t in targets if RISK_RE.search(t))
-    days_remaining = (deadline - today).days
-    remaining_seconds = days_remaining * 86400
     browser_buffer = BROWSER_BUFFER_S if has_browser_verify else 0
     planned_budget = (est_seconds * PLAN_FACTOR + browser_buffer
                       if est_seconds is not None else None)
+
+    days_remaining = (deadline - today).days if deadline is not None else None
+    deadline_rem_sec = days_remaining * 86400 if days_remaining is not None else None
+    approved_sec = (max(0, int(approved_budget_seconds))
+                    if approved_budget_seconds is not None else None)
+
+    if deadline_rem_sec is not None and approved_sec is not None:
+        remaining_seconds = min(deadline_rem_sec, approved_sec)
+    elif deadline_rem_sec is not None:
+        remaining_seconds = deadline_rem_sec
+    else:
+        remaining_seconds = approved_sec
+
     over_budget = (planned_budget is not None
+                   and remaining_seconds is not None
                    and planned_budget > remaining_seconds)
 
     res = {
         "schemaVersion": SCHEMA,
         "verdict": None,
-        "deadline": deadline.isoformat(),
+        "deadline": deadline.isoformat() if deadline is not None else None,
+        "deadlineSource": deadline_source if deadline is not None else "unpinned_no_active_deadline",
         "now": today.isoformat(),
         "daysRemaining": days_remaining,
         "taskType": task_type,
@@ -90,6 +95,7 @@ def judge(task_type, targets, est_seconds, has_browser_verify,
         "planFactor": PLAN_FACTOR,
         "browserBufferSeconds": browser_buffer,
         "plannedBudgetSeconds": planned_budget,
+        "approvedBudgetSeconds": approved_sec,
         "remainingSeconds": remaining_seconds,
         "evidence": {
             "hasBrowserVerify": bool(has_browser_verify),
@@ -119,16 +125,23 @@ def judge(task_type, targets, est_seconds, has_browser_verify,
                     ["변경 대상·추정·재현 증거가 모두 없어 범위 판정 불가"],
                     "재현 증거 또는 대상 파일 목록을 먼저 확보")
 
-    # 3. 신규 외부 AI/오케스트레이터 도입의 마감 압박 보류
-    if task_type == "ai-integration" and days_remaining <= AI_DEFER_DAYS:
-        res["externalAiGate"] = list(EXTERNAL_AI_GATE)
-        return done("defer",
-                    ["신규 외부 AI/오케스트레이터 도입: 마감 잔여 %d일 "
-                     "(<=%d일) — 통합·검증·복구 비용 불확실" % (
-                         days_remaining, AI_DEFER_DAYS)] + EXTERNAL_AI_GATE,
-                    "기존 대안 유지 + 재검토 조건(3대 기준 충족 증거) 제시")
+    # 3. 신규 외부 AI/오케스트레이터 도입의 마감 검증 및 압박 보류
+    if task_type == "ai-integration":
+        if days_remaining is None:
+            res["externalAiGate"] = list(EXTERNAL_AI_GATE)
+            return done("insufficient-evidence",
+                        ["신규 외부 AI/오케스트레이터 도입: 승인된 현재 마감일(--deadline) 미지정"]
+                        + EXTERNAL_AI_GATE,
+                        "승인된 마감일과 3대 기준 충족 증거를 먼저 확인")
+        if days_remaining <= AI_DEFER_DAYS:
+            res["externalAiGate"] = list(EXTERNAL_AI_GATE)
+            return done("defer",
+                        ["신규 외부 AI/오케스트레이터 도입: 마감 잔여 %d일 "
+                         "(<=%d일) — 통합·검증·복구 비용 불확실" % (
+                             days_remaining, AI_DEFER_DAYS)] + EXTERNAL_AI_GATE,
+                        "기존 대안 유지 + 재검토 조건(3대 기준 충족 증거) 제시")
 
-    # 4. 계획 예산이 잔여 마감을 초과
+    # 4. 계획 예산이 승인된 잔여 마감/예산을 초과
     if over_budget:
         if task_type == "refactor":
             return done("reject-current-design",
@@ -161,10 +174,12 @@ def main(argv=None):
         pass
     ap = argparse.ArgumentParser(
         description="guard-deadline-scope 정량 판정 CLI (읽기 전용, 권고)")
-    ap.add_argument("--deadline", default=DEFAULT_DEADLINE,
-                    help="YYYY-MM-DD (기본 %s, 문서 컨텍스트)" % DEFAULT_DEADLINE)
+    ap.add_argument("--deadline", default=None,
+                    help="승인된 마감일 YYYY-MM-DD (미지정 시 AWX_APPROVED_DEADLINE 확인, 과거 고정값 자동 적용 안 함)")
     ap.add_argument("--now", default=None,
                     help="YYYY-MM-DD 기준일 (기본 오늘, 로컬 날짜)")
+    ap.add_argument("--approved-budget-seconds", type=int, default=None,
+                    help="사용자가 승인한 상위 작업 잔여 시간 예산(초)")
     ap.add_argument("--target", action="append", default=[],
                     help="변경 대상 파일 경로 (반복 가능)")
     ap.add_argument("--task-type", default="fix", choices=TASK_TYPES,
@@ -178,27 +193,41 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="JSON 출력")
     args = ap.parse_args(argv)
 
-    deadline = _parse_date(args.deadline, "--deadline")
-    today = (_parse_date(args.now, "--now") if args.now
-             else date.today())
+    today = (_parse_date(args.now, "--now") if args.now else date.today())
+    env_deadline = os.environ.get("AWX_APPROVED_DEADLINE", "").strip()
+    if args.deadline:
+        deadline = _parse_date(args.deadline, "--deadline")
+        d_source = "cli_explicit"
+    elif env_deadline:
+        deadline = _parse_date(env_deadline, "AWX_APPROVED_DEADLINE")
+        d_source = "env_approved"
+    else:
+        deadline = None
+        d_source = "unpinned_no_active_deadline"
 
     res = judge(args.task_type, args.target, args.est_seconds,
                 args.has_browser_verify, args.has_e2e_evidence,
-                deadline, today)
+                deadline, today,
+                approved_budget_seconds=args.approved_budget_seconds,
+                deadline_source=d_source)
 
     if args.json:
         print(json.dumps(res, ensure_ascii=True))
     else:
         print("verdict: %s" % res["verdict"])
-        print("deadline: %s (daysRemaining=%d)" % (
-            res["deadline"], res["daysRemaining"]))
+        if res["deadline"] is not None:
+            print("deadline: %s (daysRemaining=%d, source=%s)" % (
+                res["deadline"], res["daysRemaining"], res["deadlineSource"]))
+        else:
+            print("deadline: unpinned (historical %s ignored)" % HISTORICAL_CONTEXT_DEADLINE)
         if res["plannedBudgetSeconds"] is not None:
             print("plannedBudgetSeconds: %d (est=%ds x%s + browser=%ds)" % (
                 res["plannedBudgetSeconds"], res["estSeconds"],
                 res["planFactor"], res["browserBufferSeconds"]))
         else:
             print("plannedBudgetSeconds: n/a (est 미지정)")
-        print("remainingSeconds: %d" % res["remainingSeconds"])
+        print("remainingSeconds: %s" % (
+            res["remainingSeconds"] if res["remainingSeconds"] is not None else "unpinned"))
         if res["riskyTargets"]:
             print("riskyTargets: %s" % ", ".join(res["riskyTargets"]))
         for reason in res["reasons"]:

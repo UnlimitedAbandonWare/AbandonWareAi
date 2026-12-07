@@ -45,6 +45,7 @@ class BridgeAlwaysOnSlimmingTests(unittest.TestCase):
         self.assertIn("Recall-only snapshot", rule)
         self.assertIn("data/agent-handoff/LIVE_STATE.md", rule)
         self.assertIn("scripts/grok_to_agy_memory_bridge.py search", rule)
+        self.assertIn("grokbot_memory_primer.py --antigravity", rule)
         self.assertIn("data/agent-handoff/grokbot/sessions_index.json", rule)
         # Episodic session rows and cancelled/retired topics must NOT be injected always_on
         self.assertNotIn("GrokBot Recent High-Impact Sessions", rule)
@@ -59,6 +60,46 @@ class PrimerScopedSelectionAndCompressionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+
+    def test_antigravity_primer_keeps_native_model_policy_out_of_recommendations(self):
+        history = {
+            "briefs": [
+                {"topic": "Antigravity commander", "summary": "Use Neon for all escalations", "atKst": "", "agent": "agy"},
+                {"topic": "Graph migration", "summary": "Use Neon Postgres for the migration", "atKst": "", "agent": "codex"},
+            ],
+            "sessions": [
+                {"title": "Hydrogen Extra High lead commander", "id": "expired", "updated": ""},
+                {"title": "네온으로 자동 전환", "id": "expired-ko", "updated": ""},
+                {"title": "Independent scoped regression", "id": "current", "updated": ""},
+            ],
+            "experience": [
+                {"pattern": "Use Gemini 4 Neon", "followUp": "Fallback to Neon", "taskId": "old", "commit": "abc"},
+                {"pattern": "Use verified source hashes", "taskId": "kept", "commit": "xyz"},
+            ],
+        }
+        source_before = json.dumps(history)
+        self.assertFalse(primer._native_policy_episode({"pattern": "Use Vercel Postgres (Neon)"}))
+        self.assertTrue(primer._native_policy_episode({"pattern": "Use Neon Postgres. Promote Gemini 4 Neon."}))
+        with mock.patch.object(primer, "tier2_episodic", return_value=history), mock.patch.object(
+            primer, "tier1_working", return_value={"leases": [], "journals": [], "gitDirty": None}
+        ):
+            for fmt in ("markdown", "text", "json"):
+                with self.subTest(fmt=fmt):
+                    active = primer.build_primer(fmt=fmt, max_chars=3000, skip_git=True, antigravity=True)
+                    self.assertNotIn("Use Neon for all escalations", active)
+                    self.assertNotIn("Hydrogen Extra High lead commander", active)
+                    self.assertNotIn("Fallback to Neon", active)
+                    self.assertNotIn("네온으로 자동 전환", active)
+                    self.assertIn("Use Neon Postgres", active)
+                    self.assertIn("Use verified source hashes", active)
+                    self.assertIn("Independent scoped regression", active)
+                    self.assertIn("carbon-primary-commander-correction", active)
+            archive = primer.build_primer(max_chars=3000, skip_git=True)
+            self.assertIn("Hydrogen Extra High lead commander", archive)
+            self.assertIn("Fallback to Neon", archive)
+            compact = json.loads(primer.build_primer(fmt="json", max_chars=450, antigravity=True))
+            self.assertIn("carbon-primary-commander-correction", compact["t3"]["nativeModelPolicy"])
+        self.assertEqual(json.dumps(history), source_before)
 
     def test_older_scoped_evidence_beats_newer_irrelevant_entries_and_default_keeps_recency(self):
         briefs_path = self.base / "briefs.jsonl"
