@@ -38,6 +38,32 @@ public final class BodeClamp {
         return result;
     }
 
+    /**
+     * Applies BodeClamp conditionally only when |x| exceeds deadband and c > 0;
+     * preserves small normal-regime deltas without nonlinear attenuation.
+     */
+    public static double applyConditional(double x, double c, double deadband, String tracePrefix) {
+        if (Double.isNaN(x)) {
+            if (tracePrefix != null && !tracePrefix.isBlank()) {
+                TraceStore.put(tracePrefix + ".bodeClamp.bypassed", true);
+            }
+            return 0.0d;
+        }
+        double safeDeadband = Double.isFinite(deadband) && deadband > 0.0d ? deadband : 0.0d;
+        double safeC = Double.isFinite(c) && c > 0.0d ? c : 0.0d;
+        if (safeC <= 0.0d || (Double.isFinite(x) && Math.abs(x) <= safeDeadband)) {
+            double passthrough = clampUnit(x);
+            if (tracePrefix != null && !tracePrefix.isBlank()) {
+                TraceStore.put(tracePrefix + ".bodeClamp.bypassed", true);
+            }
+            return passthrough;
+        }
+        if (tracePrefix != null && !tracePrefix.isBlank()) {
+            TraceStore.put(tracePrefix + ".bodeClamp.bypassed", false);
+        }
+        return applyTraced(x, safeC, tracePrefix);
+    }
+
     private BodeClamp() {
     }
 

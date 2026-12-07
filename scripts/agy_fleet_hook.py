@@ -59,16 +59,59 @@ PROVIDER_DENIAL = re.compile(r"\b(?:HTTP|status(?:\s+code)?|error|returned)\s*[:
 STRICT_UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
 CONTEXT_SUMMARY_BLOCK = re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.S | re.I)
 NATIVE_COMPACTION_BLOCK = re.compile(r"(?s)^\s*#\s*Resuming from a compaction\b.*")
-ULTRA_TEXT_HINT = re.compile(
-    r"Antigravity\s+Ultra.{0,240}(?:올라운더|all[- ]rounder|상위\s*지휘\s*세션\s*[3-5]개)|"
-    r"Antigravity.{0,160}(?:중심.{0,40})?(?:메인\s*(?:오케스트레이터|딜러|엔진)|총괄\s*지휘|연타형\s*메인|"
+_QUOTED_OR_CODE_SPAN_RE = re.compile(
+    r"`{3,}.*?`{3,}|~{3,}.*?~{3,}|<(?:pre|code)\b.*?</(?:pre|code)>|"
+    r"`[^`]+`|\"[^\"]+\"|(?<![A-Za-z0-9])'[^']+'(?![A-Za-z0-9])|"
+    r"“[^”]+”|‘[^’]+’|「[^」]+」|『[^』]+』|《[^》]+》|〈[^〉]+〉|(?m:^(?:\s*>|    |\t)[^\n]*$)",
+    re.S | re.I,
+)
+_ULTRA_META_CLAUSE_RE = re.compile(
+    r"(?:만들지|작성하지|쓰지|실행하지|배정하지|출격하지|가동하지|호출하지|사용하지|하지)\s*(?:마|말)|"
+    r"\b(?:do\s+not|don't|never)\s+(?:create|write|run|launch|dispatch|assign)\b|"
+    r"(?:문구|예시|표현|문장|용어)(?:은|는|을|를|만)?\s*(?:설명|번역|검토|해석|인용|요약)|"
+    r"(?:을|를)\s*(?:번역|설명만|해석만|인용만)\s*하",
+    re.I,
+)
+_RAW_ULTRA_TEXT_HINT = re.compile(
+    r"\bAntigravity\s+Ultra.{0,240}(?:올라운더|all[- ]rounder|상위\s*지휘\s*세션\s*[3-5]개)|"
+    r"\bAntigravity\b.{0,160}(?:중심.{0,40})?(?:메인\s*(?:오케스트레이터|딜러|엔진)|총괄\s*지휘|연타형\s*메인|"
     r"(?:5\s*개?\s*세션\s*)?(?:병렬|통합)\s*지휘|"
     r"main\s+(?:orchestrator|dealer|engine)|continuous.{0,30}(?:orchestrator|dealer|engine))|"
-    r"Antigravity\s+Desktop.{0,140}(?:지휘서|Carbon\s*지휘|주력\s*지휘\s*모델|직접\s*(?:연구|설계|적용|검증|지휘))|"
-    r"(?:주력\s*지휘\s*모델\s*Carbon.{0,90})?SOL\s*6\.[12].{0,90}(?:Devin|데빈)\s*\d+\s*개?.{0,40}(?:출격|배치|배정)|"
+    r"\bAntigravity\s+Desktop.{0,180}(?:지휘서|지시서|Carbon\s*(?:지휘|중심)|주력\s*지휘\s*모델|직접\s*(?:연구|설계|적용|검증|지휘))|"
+    r"(?:(?:주력\s*지휘\s*모델\s*)?Carbon\s*(?:중심(?:으로)?\s*|지휘\s*)?.{0,60})?"
+    r"\bSOL(?:\b|(?=[-\s]))"
+    r"(?:(?:\s*6\.[12])?(?:[-\s]*\d+\s*개?)?(?:\s*[/,+&·]\s*|\s+[^\n.!?]{0,70}?)(?:Devin|데빈)[-\s]*\d+\s*개?(?!\s*(?:계정|토큰|요금|한도))[^\n.!?]{0,40}?(?:출격|배치|배정|지휘|운용)|"
+    r"(?:\s*6\.[12])?[-\s]*(?:x\s*)?\d+\s*[/+&·]\s*(?:Devin|데빈)[-\s]*(?:x\s*)?\d+\b(?!\s*(?:계정|토큰|요금|한도)))|"
     r"\[agy[-_ ](?:main|lead|orchestrator|dealer|carbon)\]",
     re.S | re.I,
 )
+
+
+class _UltraTextHintMatcher:
+    """Quote-aware and negation-aware matcher compatible with `re.Pattern.search`."""
+
+    pattern = _RAW_ULTRA_TEXT_HINT.pattern
+
+    def search(self, text: str) -> re.Match[str] | None:
+        masked = _QUOTED_OR_CODE_SPAN_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), str(text or ""))
+        for clause_m in re.finditer(r"[^.!?\n;]+", masked):
+            clause = clause_m.group(0)
+            if _ULTRA_META_CLAUSE_RE.search(clause):
+                continue
+            hit = _RAW_ULTRA_TEXT_HINT.search(clause)
+            if hit is not None:
+                return hit
+        full_hit = _RAW_ULTRA_TEXT_HINT.search(masked)
+        if full_hit is not None:
+            sent_end = re.search(r"[.!?;]", masked[full_hit.end():])
+            end_idx = full_hit.end() + sent_end.start() if sent_end else len(masked)
+            window = masked[max(0, full_hit.start() - 24):end_idx]
+            if not _ULTRA_META_CLAUSE_RE.search(window):
+                return full_hit
+        return None
+
+
+ULTRA_TEXT_HINT = _UltraTextHintMatcher()
 DEFAULT_AGY_MARKS = Path.home() / "grokbot-tools" / "toolkit-targeter" / "state" / "agy-desktop-workspaces"
 ULTRA_ROLES = frozenset({
     "all-rounder", "commander", "main-orchestrator", "main-dealer",

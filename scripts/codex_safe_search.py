@@ -251,10 +251,21 @@ def cmd_search(args: argparse.Namespace) -> int:
     rg = _rg_bin()
     if not rg:
         return _fail("rg binary not found on PATH", 3, args.json)
-    root, err = resolve_search_dir(args.path)
+    pos1 = getattr(args, "pattern_pos", None)
+    pos2 = getattr(args, "path_pos", None)
+    if args.pattern:
+        if pos2 is not None:
+            return _fail("cannot combine --pattern with two positional args", 2, args.json)
+        primary_pat = args.pattern
+        implicit_path = pos1
+    else:
+        primary_pat = pos1
+        implicit_path = pos2
+    search_path = args.path if args.path is not None else (implicit_path if implicit_path is not None else ".")
+    root, err = resolve_search_dir(search_path)
     if err:
         return _fail(err, 2, args.json)
-    pats = ([args.pattern] if args.pattern else []) + list(args.patterns or [])
+    pats = ([primary_pat] if primary_pat else []) + list(args.patterns or [])
     if not pats or len(pats) > 20:
         return _fail("need --pattern or --patterns (max 20)", 2, args.json)
     if args.reuse_summary_counts and not args.summary:
@@ -349,7 +360,17 @@ def cmd_files(args: argparse.Namespace) -> int:
     cmd = [rg, "--files", "--color", "never", "--no-messages"]
     for g in exclusion_globs(root):
         cmd.extend(["-g", g])
-    for g in args.globs:
+    extra_globs = list(args.globs)
+    if getattr(args, "file_pattern", None):
+        fp = args.file_pattern
+        neg = fp.startswith("!")
+        core = fp[1:] if neg else fp
+        if "/" in core or core.startswith("**"):
+            pat_glob = f"!{core}" if neg else core
+        else:
+            pat_glob = f"!**/{core}" if neg else f"**/{core}"
+        extra_globs.append(pat_glob)
+    for g in extra_globs:
         cmd.extend(["-g", g])
     if args.max_depth is not None:
         cmd.extend(["--max-depth", str(max(0, args.max_depth))])
@@ -364,12 +385,15 @@ def cmd_files(args: argparse.Namespace) -> int:
 
 
 def cmd_slice(args: argparse.Namespace) -> int:
-    full, err = resolve_repo_file(args.file)
+    target_file = args.file or getattr(args, "file_pos", None)
+    if not target_file:
+        return _fail("need --file or positional file path", 2, args.json)
+    full, err = resolve_repo_file(target_file)
     if err:
         return _fail(err, 2, args.json)
     assert full is not None
     if not full.is_file():
-        return _fail(f"not a file: {args.file}", 2, args.json)
+        return _fail(f"not a file: {target_file}", 2, args.json)
     max_lines = _clamp(args.max_lines, 1, HARD_MAX_LINES)
     max_bytes = _clamp(args.max_bytes, MIN_BYTES, HARD_MAX_BYTES)
     start = args.start
@@ -399,7 +423,7 @@ def cmd_slice(args: argparse.Namespace) -> int:
             out.append(numbered)
             used += cost
     return emit(out, truncated, args.json, "slice",
-                {"file": args.file, "start": start,
+                {"file": target_file, "start": start,
                  "end": min(end, total), "totalLines": total})
 
 
@@ -419,6 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("search", help="bounded ripgrep search")
+    s.add_argument("pattern_pos", nargs="?", default=None, help="optional positional rg pattern")
+    s.add_argument("path_pos", nargs="?", default=None, help="optional positional search dir")
     s.add_argument("--pattern", help="rg pattern")
     s.add_argument("--patterns", nargs="+", metavar="PAT",
                    help="batch: extra -e patterns in one pass (max 20 total)")
@@ -426,7 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-pattern match counts instead of match lines")
     s.add_argument("--reuse-summary-counts", action="store_true",
                    help="reuse completed repeated counts when source and ignore rules stay fixed")
-    s.add_argument("--path", default=".", help="dir; relative anchors at repo root")
+    s.add_argument("--path", default=None, help="dir; relative anchors at repo root (default: .)")
     s.add_argument("--glob", dest="globs", action="append", default=[],
                    help="extra rg -g glob (repeatable)")
     s.add_argument("--max-depth", type=int, default=None)
@@ -439,13 +465,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     f = sub.add_parser("files", help="bounded file listing (rg --files)")
     f.add_argument("--path", default=".")
+    f.add_argument("--pattern", dest="file_pattern", default=None, help="convenience filename glob (auto-prefixed with **/)")
     f.add_argument("--glob", dest="globs", action="append", default=[])
     f.add_argument("--max-depth", type=int, default=None)
     _add_bounds(f)
     f.set_defaults(func=cmd_files)
 
     sl = sub.add_parser("slice", help="numbered line slice of a repo file")
-    sl.add_argument("--file", required=True, help="repo-relative path")
+    sl.add_argument("file_pos", nargs="?", default=None, help="optional positional repo-relative path")
+    sl.add_argument("--file", default=None, help="repo-relative path")
     sl.add_argument("--start", type=int, default=1)
     sl.add_argument("--end", type=int, default=None)
     _add_bounds(sl, timeout=False)

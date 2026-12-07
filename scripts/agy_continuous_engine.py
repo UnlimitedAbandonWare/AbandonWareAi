@@ -328,11 +328,16 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
     paths = [_validate_safe_repo_target(repo_root, p)[0] for p in (raw.get("allowed_paths") or [])]
     if access == "read-only" and paths:
         raise ValueError(f"read-only-task-cannot-declare-edit-paths:{tid}")
-    model = str(raw.get("model") or managed_model_id()).strip()
+    raw_val = raw.get("model")
+    if raw_val is not None and not isinstance(raw_val, str):
+        raise ValueError(f"invalid-model-type:{type(raw_val).__name__}")
+    raw_model = str(raw_val or "").strip()
+    model = raw_model or managed_model_id()
     if BLOCKED_BILLING_RE.search(model):
         raise ValueError(f"blocked-paid-or-ultrafast-model:{model}")
-    if model not in MANAGED_MODEL_FAMILIES and model not in {"gpt-6.2-sol", "agy-native", "codex-subdealer", "auto"}:
-        model = managed_model_id()
+    # Keep gpt-6.2-sol as default; allow explicit gpt-6.1-sol per 2026-12-07 user directive without silent substitution.
+    if model not in MANAGED_MODEL_FAMILIES and model not in {"gpt-6.2-sol", "gpt-6.1-sol", "agy-native", "codex-subdealer", "auto"}:
+        raise ValueError(f"unsupported-explicit-model:{model}")
     after = [str(x).strip() for x in (raw.get("after") or raw.get("dependsOn") or []) if str(x).strip()]
     on_failure = [str(x).strip() for x in (raw.get("on_failure") or []) if str(x).strip()]
     finding = raw.get("on_finding")

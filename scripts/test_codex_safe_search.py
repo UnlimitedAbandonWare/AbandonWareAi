@@ -251,6 +251,37 @@ class BatchSummaryTests(unittest.TestCase):
         code, _, _ = run_cli(["search", "--path", self.tmp.name])
         self.assertEqual(code, 2)
 
+    def test_positional_search_and_files_pattern_alias(self):
+        code, out, _ = run_cli(["search", "alpha", self.tmp.name, "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)["lines"]), 1)
+
+        # Counterexample 1: --pattern alpha <dir> must search <dir> rather than '.'
+        sub = Path(self.tmp.name) / "only_sub"
+        sub.mkdir(exist_ok=True)
+        (sub / "hit.py").write_text("unique_sub_token_91\n", encoding="utf-8")
+        code_p, out_p, _ = run_cli(["search", "--pattern", "unique_sub_token_91", str(sub), "--json"])
+        self.assertEqual(code_p, 0)
+        self.assertEqual(len(json.loads(out_p)["lines"]), 1)
+
+        # Counterexample 2: explicit --path wins over second positional path
+        empty_sub = Path(self.tmp.name) / "empty_sub"
+        empty_sub.mkdir(exist_ok=True)
+        code_ov, out_ov, _ = run_cli(["search", "unique_sub_token_91", str(empty_sub), "--path", str(sub), "--json"])
+        self.assertEqual(code_ov, 0)
+        self.assertEqual(len(json.loads(out_ov)["lines"]), 1)
+
+        code_f, out_f, _ = run_cli(["files", "--path", self.tmp.name, "--pattern", "*a.txt", "--json"])
+        self.assertEqual(code_f, 0)
+        self.assertTrue(any("a.txt" in ln for ln in json.loads(out_f)["lines"]))
+
+        # Counterexample 3: negated --pattern '!*.txt' rewrites to '!**/*.txt' rather than '**/!*.txt'
+        code_neg, out_neg, _ = run_cli(["files", "--path", self.tmp.name, "--pattern", "!*.txt", "--json"])
+        self.assertEqual(code_neg, 0)
+        neg_lines = json.loads(out_neg)["lines"]
+        self.assertTrue(any("hit.py" in ln for ln in neg_lines))
+        self.assertFalse(any(ln.endswith(".txt") for ln in neg_lines))
+
     def test_acl_dirs_excluded(self):
         for argv in (["search", "--pattern", "alpha",
                       "--path", self.tmp.name],

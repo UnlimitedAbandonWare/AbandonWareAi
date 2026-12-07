@@ -71,7 +71,7 @@ public class OverdriveGuard {
                 : 0.0d;
 
         double avgAuth = safeCandidates.stream()
-                .map(content -> decayForUrl(extractUrl(text(content))))
+                .map(this::candidateAuthority)
                 .filter(Objects::nonNull)
                 .mapToDouble(Double::doubleValue)
                 .average()
@@ -109,9 +109,30 @@ public class OverdriveGuard {
         BlackboxContribution blackbox = blackboxContribution();
         score += blackbox.score();
 
-        double contrad = pairwiseContradictionMean(safeCandidates, 3);
-        double highContrad = contrad > contradictionTh
-                ? (contrad - contradictionTh) / Math.max(0.0001d, 1.0d - contradictionTh)
+        boolean forceContradiction = ctx != null && ctx.planBool("overdrive.forceContradictionTrace", false);
+        double contrad;
+        boolean contradictionEvaluated;
+        if (safeCandidates.size() < 2) {
+            contrad = 0.0d;
+            contradictionEvaluated = false;
+            TraceStore.put("overdrive.contradictionEvaluated", false);
+            TraceStore.put("overdrive.contradictionSkipped", "insufficient_candidates");
+        } else if (!forceContradiction && (score + 0.20d < effectiveThreshold || score >= effectiveThreshold)) {
+            contrad = 0.0d;
+            contradictionEvaluated = false;
+            TraceStore.put("overdrive.contradictionEvaluated", false);
+            TraceStore.put("overdrive.contradictionSkipped",
+                    score >= effectiveThreshold ? "already_activated" : "unreachable_threshold");
+        } else {
+            ContradictionStats stats = pairwiseContradictionStats(safeCandidates, 3);
+            contrad = stats.mean();
+            contradictionEvaluated = stats.pairsEvaluated() > 0;
+            TraceStore.put("overdrive.contradictionEvaluated", contradictionEvaluated);
+            TraceStore.put("overdrive.contradictionSkipped",
+                    contradictionEvaluated ? "none" : "insufficient_candidates");
+        }
+        double highContrad = contradictionEvaluated && contrad > contradictionTh
+                ? Math.min(1.0d, (contrad - contradictionTh) / Math.max(0.0001d, 1.0d - contradictionTh))
                 : 0.0d;
         if (highContrad > 0.0d) {
             score += 0.2d * highContrad;
@@ -160,6 +181,45 @@ public class OverdriveGuard {
         return end > start ? text.substring(start, end) : text.substring(start);
     }
 
+    private Double candidateAuthority(Content content) {
+        String url = extractMetadataUrl(content);
+        if (url == null) {
+            url = extractUrl(text(content));
+        }
+        if (url != null) {
+            return decayForUrl(url);
+        }
+        if (isTrustedLocalNonWeb(content)) {
+            return Math.max(0.25d, minAuthorityAvg);
+        }
+        return 0.25d;
+    }
+
+    private static String extractMetadataUrl(Content content) {
+        if (content == null || content.textSegment() == null || content.textSegment().metadata() == null) {
+            return null;
+        }
+        var md = content.textSegment().metadata();
+        for (String key : new String[]{"url", "source_url", "sourceUrl"}) {
+            String val = md.getString(key);
+            String extracted = extractUrl(val);
+            if (extracted != null) {
+                return extracted;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isTrustedLocalNonWeb(Content content) {
+        if (content == null || content.textSegment() == null || content.textSegment().metadata() == null) {
+            return false;
+        }
+        var md = content.textSegment().metadata();
+        return "true".equalsIgnoreCase(md.getString("trusted"))
+                || "local".equalsIgnoreCase(md.getString("source_type"))
+                || "local".equalsIgnoreCase(md.getString("sourceType"));
+    }
+
     private Double decayForUrl(String url) {
         if (url == null) {
             return 0.25d;
@@ -167,17 +227,24 @@ public class OverdriveGuard {
         return authority.decayFor(authority.getSourceCredibility(url));
     }
 
-    private double pairwiseContradictionMean(List<Content> contents, int maxPairs) {
+    private record ContradictionStats(double mean, int pairsEvaluated) {
+    }
+
+    private ContradictionStats pairwiseContradictionStats(List<Content> contents, int maxPairs) {
         List<String> texts = contents.stream().map(OverdriveGuard::text).filter(Objects::nonNull).toList();
         int used = 0;
         double sum = 0.0d;
         for (int i = 0; i < texts.size() && used < maxPairs; i++) {
             for (int j = i + 1; j < texts.size() && used < maxPairs; j++) {
-                sum += contradiction.score(texts.get(i), texts.get(j));
+                double raw = contradiction.score(texts.get(i), texts.get(j));
+                if (Double.isFinite(raw)) {
+                    sum += Math.max(0.0d, Math.min(1.0d, raw));
+                }
                 used++;
             }
         }
-        return used == 0 ? 0.0d : sum / used;
+        double mean = used == 0 ? 0.0d : Math.max(0.0d, Math.min(1.0d, sum / used));
+        return new ContradictionStats(mean, used);
     }
 
     private double errorRate() {

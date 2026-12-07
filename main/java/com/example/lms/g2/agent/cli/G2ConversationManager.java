@@ -94,6 +94,15 @@ public final class G2ConversationManager implements AutoCloseable {
 
     /** Retains admitted settings for API fallback; client-supplied history is never consumed here. */
     public G2CliBackend.Answer answer(String sessionKey, ChatRequestDto admitted) {
+        return answer(sessionKey, admitted, false);
+    }
+
+    /** The Even Custom Agent voice entry keeps conversation memory on the existing RAG backend. */
+    public G2CliBackend.Answer answerGrounded(String sessionKey, ChatRequestDto admitted) {
+        return answer(sessionKey, admitted, true);
+    }
+
+    private G2CliBackend.Answer answer(String sessionKey, ChatRequestDto admitted, boolean apiOnly) {
         var deadline = new Deadline(clock, effectiveBudget());
         ReentrantLock lock = sessionLocks[Math.floorMod(sessionKey.hashCode(), sessionLocks.length)];
         if (!turns.tryAcquire()) return fallback(sessionKey, deadline, BackendFailure.Kind.UNAVAILABLE);
@@ -103,15 +112,16 @@ public final class G2ConversationManager implements AutoCloseable {
                 String question = G2DataRedactor.redact(admitted.getMessage());
                 var turn = new G2CliBackend.Turn(sessionKey, question, memory.recent(sessionKey), PERSONA,
                         needsFreshFacts(question));
-                return walk(turn, admitted, deadline);
+                return walk(turn, admitted, deadline, apiOnly ? List.of("api") : order());
             } finally { lock.unlock(); }
         } finally { turns.release(); }
     }
 
-    private G2CliBackend.Answer walk(G2CliBackend.Turn turn, ChatRequestDto admitted, Deadline deadline) {
+    private G2CliBackend.Answer walk(G2CliBackend.Turn turn, ChatRequestDto admitted, Deadline deadline,
+            List<String> backendOrder) {
         // Captured at admission: a revoke/reissue before commit advances the credential epoch.
         final long memoryEpoch = memory.admit(turn.sessionKey());
-        for (String id : order()) {
+        for (String id : backendOrder) {
             if (Thread.currentThread().isInterrupted()) break;
             long available = deadline.remaining() - ("api".equals(id) ? 0 : properties.getApiReserveMs());
             if (available <= 0) continue;

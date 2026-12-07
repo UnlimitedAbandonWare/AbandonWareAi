@@ -42,6 +42,7 @@ import datetime as dt
 import hashlib
 from itertools import islice
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import subprocess
@@ -451,11 +452,91 @@ def rewrite_subqueries(trigger: str, question: str,
             for role in BRANCHES]
 
 
+def _canonical_path_keys(paths: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in paths or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        norm = os.path.normpath(s).replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm_key = norm.lower() if os.name == "nt" else norm
+        if norm and norm != "." and norm_key not in seen:
+            seen.add(norm_key)
+            out.append(norm)
+    return out
+
+
+_SELFASK_NEG_BARRIER = (
+    r"(?!and\b|or\b|but\b|yet\b|so\b|nor\b|however\b|still\b|though\b|although\b|whereas\b|except\b|"
+    r"because\b|due\b|after\b|before\b|when\b|while\b|if\b|unless\b|until\b|since\b|despite\b|during\b|"
+    r"on\b|in\b|at\b|from\b|with\b|by\b|for\b|to\b|of\b|into\b|onto\b|over\b|under\b|through\b|about\b|against\b|between\b|among\b|"
+    r"that\b|which\b|where\b|is\b|are\b|was\b|were\b|be\b|been\b|being\b|has\b|have\b|had\b|do\b|does\b|did\b|"
+    r"can\b|could\b|will\b|would\b|shall\b|should\b|may\b|might\b|must\b|"
+    r"restart\w*\b|retry\w*\b|change\w*\b|deploy\w*\b|patch\w*\b|action\w*\b|logs?\b|errors?\b|warnings?\b|failures?\b|crashes?\b|timeouts?\b)"
+)
+_SELFASK_MOD_WORDS = rf"(?:{_SELFASK_NEG_BARRIER}[a-z0-9_-]+\s+){{0,2}}"
+_SELFASK_ABSENCE_HEADS = (
+    rf"(?:{_SELFASK_MOD_WORDS}(?:evidence|signs?|indications?|traces?|records?|reports?|proof|symptoms?|"
+    r"occurrences?|instances?|risks?|chances?|possibility|observations?|findings?|presence|signals?|hints?)"
+    r"\s+of\s+(?:a\s+|an\s+|any\s+|the\s+)?)?"
+)
+
+
+def infer_conditional_trigger(question: str, paths: list[str]) -> str | None:
+    """Infer a deterministic Self-Ask trigger only when genuine ambiguity, conflict, or multi-seam risk exists."""
+    q = str(question or "")
+    scrubbed = re.sub(
+        rf"\b(?:no|without|zero|neither|lack\s+of|absence\s+of)\s+(?:any\s+)?{_SELFASK_ABSENCE_HEADS}"
+        rf"{_SELFASK_MOD_WORDS}"
+        r"(?:contradict\w*|conflict\w*|counterexample\w*|mismatch\w*|regression\w*|ambig\w*)\b|"
+        r"\b(?:does|do|did|is|are|was|were|has|have|had|will|would|can|could|should)\s+not\s+(?:have\s+(?:any\s+)?)?"
+        r"(?:contradict\w*|conflict\w*|counterexample\w*|mismatch\w*|regression\w*|ambig\w*)\b|"
+        r"\bnot\s+(?:contradict\w*|conflict\w*|ambig\w*)\b|"
+        r"\b(?:contradict\w*|conflict\w*|mismatch\w*|regression\w*|ambig\w*)\s*[:=]\s*(?:none|false|0|clear|free)\b|"
+        r"안\s*(?:충돌|모순|상충)\w*|"
+        r"(?:모순|상충|충돌|반례|회귀|애매함?)(?:의\s*(?:명확한\s*|뚜렷한\s*)?(?:근거|징후|흔적|증거))?(?:이|가|은|는|도)?\s*[:=]?\s*"
+        r"(?:없음|없다|없고|없어|아님|아니다|없이|방지|0\b|하지\s*않\w*|되지\s*않\w*|발생하지\s*않\w*|일어나지\s*않\w*|나타나지\s*않\w*|"
+        r"안\s*(?:남|나|생김|발생\w*|함|해)|관측되지\s*않\w*|발견되지\s*않\w*|확인되지\s*않\w*)",
+        " ",
+        q,
+        flags=re.I,
+    )
+    dedup_paths = _canonical_path_keys(paths)
+    if re.search(
+        r"\b(?:contradict\w*|conflict\w*|counterexample|mismatch|regression)\b|모순|상충|충돌|반례|회귀",
+        scrubbed,
+        re.I,
+    ):
+        return "unexpected_red"
+    if re.search(r"\b(?:ambig\w*|unclear|either\s+or|versus)\b|\bvs\.?(?=\s|$)|애매|불명확|혼재|비교", scrubbed, re.I):
+        return "ambiguous_goal"
+    if len(dedup_paths) >= 3 or re.search(
+        r"\b(?:multi[- ]?hop|end[- ]to[- ]end|cross[- ]module)\b|교차검증|다단계|연동", scrubbed, re.I
+    ):
+        return "multi_hop"
+    return None
+
+
 def rewrite_payload(args) -> dict:
     paths = [p.strip() for p in args.paths.split(",") if p.strip()]
-    existing = [p for p in paths if not _private_path(Path(p)) and Path(p).is_file()]
+    existing: list[str] = []
+    seen_resolved: set[str] = set()
+    for p in paths:
+        cand = Path(p)
+        if not _private_path(cand) and cand.is_file():
+            key = str(cand.resolve()).lower() if os.name == "nt" else str(cand.resolve())
+            if key not in seen_resolved:
+                seen_resolved.add(key)
+                existing.append(p)
     trigger = args.trigger if args.mode != "OFF" else None
     trigger_src = "explicit" if trigger else None
+    if trigger is None and args.mode == "AUTO" and getattr(args, "infer_trigger", False):
+        inferred = infer_conditional_trigger(args.question, existing)
+        if inferred is not None:
+            trigger, trigger_src = inferred, "inferred_risk"
     bypass = None
     if args.mode == "OFF":
         bypass = "mode_off"
@@ -699,6 +780,8 @@ def main(argv=None) -> int:
         parser.add_argument("--question", required=True)
         parser.add_argument("--mode", type=str.upper, choices=("OFF", "AUTO", "ON"), default="AUTO")
         parser.add_argument("--trigger", choices=REWRITE_TRIGGERS)
+        parser.add_argument("--infer-trigger", action="store_true",
+                            help="infer risk trigger conditionally from conflict/ambiguity/multi-hop signals in AUTO mode")
         parser.add_argument("--paths", default="")
         parser.add_argument("--json", action="store_true", help="output is always JSON")
         parser.set_defaults(fn=command)

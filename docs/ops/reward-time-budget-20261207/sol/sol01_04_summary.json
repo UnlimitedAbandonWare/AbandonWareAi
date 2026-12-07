@@ -1,0 +1,42 @@
+[
+  {
+    "role": "sol-1",
+    "ok": true,
+    "threadId": "01a24e23-c9bb-7e60-a4bf-94caa117f4d6",
+    "observedModel": "gpt-6.2-sol",
+    "effort": "high",
+    "durationSec": 120.07,
+    "artifact": "docs/ops/reward-time-budget-20261207/sol/sol01-architecture.md",
+    "reason": null
+  },
+  {
+    "role": "sol-2",
+    "ok": true,
+    "threadId": "01a24e23-cace-7c90-a9b7-1d9ab4f41a0e",
+    "observedModel": "gpt-6.2-sol",
+    "effort": "high",
+    "durationSec": 136.99,
+    "artifact": "docs/ops/reward-time-budget-20261207/sol/sol02-engine.md",
+    "reason": null
+  },
+  {
+    "role": "sol-3",
+    "ok": true,
+    "threadId": "01a24e23-cab0-7da1-81f2-f1060865537f",
+    "observedModel": "gpt-6.2-sol",
+    "effort": "high",
+    "durationSec": 93.83,
+    "artifact": "docs/ops/reward-time-budget-20261207/sol/sol03-trace-ui.md",
+    "reason": null
+  },
+  {
+    "role": "sol-4",
+    "ok": true,
+    "threadId": "01a24e23-cacf-7903-a7db-d11c2b79b0c0",
+    "observedModel": "gpt-6.2-sol",
+    "effort": "high",
+    "durationSec": 132.24,
+    "artifact": "docs/ops/reward-time-budget-20261207/sol/sol04-agent-skill.md",
+    "reason": null
+  }
+]

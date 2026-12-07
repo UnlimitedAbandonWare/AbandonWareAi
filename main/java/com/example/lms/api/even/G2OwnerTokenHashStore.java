@@ -254,8 +254,12 @@ final class G2OwnerTokenHashStore {
     }
 
     private void checkPath() throws IOException {
-        Path current = file.getRoot();
-        for (Path part : file) {
+        checkPath(file);
+    }
+
+    static void checkPath(Path path) throws IOException {
+        Path current = path.getRoot();
+        for (Path part : path) {
             current = current.resolve(part);
             if (!Files.exists(current, NO_LINKS)) continue;
             BasicFileAttributes attributes = Files.readAttributes(current, BasicFileAttributes.class, NO_LINKS);
@@ -268,7 +272,7 @@ final class G2OwnerTokenHashStore {
      * supported view exists or an update fails, the whole write fails so the
      * snapshot is never persisted readable by other principals.
      */
-    private static void restrictOwner(Path path) throws IOException {
+    static void restrictOwner(Path path) throws IOException {
         var posix = Files.getFileAttributeView(path, PosixFileAttributeView.class, NO_LINKS);
         var acl = Files.getFileAttributeView(path, AclFileAttributeView.class, NO_LINKS);
         if (posix == null && acl == null) throw new IOException();
@@ -316,7 +320,7 @@ final class G2OwnerTokenHashStore {
         }
     }
 
-    private static boolean isOwnerPrivate(Path path) throws IOException {
+    static boolean isOwnerPrivate(Path path) throws IOException {
         var posix = Files.getFileAttributeView(path, PosixFileAttributeView.class, NO_LINKS);
         var acl = Files.getFileAttributeView(path, AclFileAttributeView.class, NO_LINKS);
         if (posix == null && acl == null) return false;

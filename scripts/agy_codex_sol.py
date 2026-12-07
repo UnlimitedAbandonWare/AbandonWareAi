@@ -59,6 +59,7 @@ except ImportError:
         _dyn_alloc = None
 
 DEFAULT_MODEL = "gpt-6.2-sol"
+SOL_MODELS = (DEFAULT_MODEL, "gpt-6.1-sol")  # Default stays gpt-6.2-sol; explicit gpt-6.1-sol supported per 2026-12-07 directive
 DEFAULT_EFFORT = "ultra"
 ALLOWED_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "auto")
 ALLOWED_ROLES = ("sol-architect", "sol-verifier", "general")
@@ -103,16 +104,20 @@ def _resolve_codex_effort(
 ) -> str:
     raw = str(effort or "").strip().lower()
     if not raw:
-        raw = "auto" if role in ("sol-architect", "sol-verifier") and model == DEFAULT_MODEL else DEFAULT_EFFORT
+        raw = "auto" if role in ("sol-architect", "sol-verifier") and model in SOL_MODELS else DEFAULT_EFFORT
     if raw == "auto":
         if _dyn_alloc is not None:
             access = "read-only" if sandbox == "read-only" else "edit"
-            return _dyn_alloc.select_sol62_reasoning_effort(
+            selected = _dyn_alloc.select_sol62_reasoning_effort(
                 {"goal": prompt_text, "access": access}, role=role,
             )["effort"]
+            if model and model != DEFAULT_MODEL:
+                supported = _dyn_alloc.read_supported_efforts(model)
+                return _dyn_alloc._clamp_effort(selected, supported)
+            return selected
         return "high" if role == "sol-verifier" else "medium"
-    if _dyn_alloc is not None and model == DEFAULT_MODEL:
-        supported = _dyn_alloc.read_supported_efforts(DEFAULT_MODEL)
+    if _dyn_alloc is not None and model in SOL_MODELS:
+        supported = _dyn_alloc.read_supported_efforts(model or DEFAULT_MODEL)
         return _dyn_alloc._clamp_effort(raw, supported)
     return raw
 
@@ -250,7 +255,7 @@ def build_codex_argv(
     ])
     if model:
         argv.extend(["-m", model])
-    if model == DEFAULT_MODEL:
+    if model in SOL_MODELS:
         from fleet_context_policy import sol_compact_limit
 
         limit = sol_compact_limit(model)

@@ -1,0 +1,191 @@
+{
+  "schema": "awx.three-way-preflight.v1",
+  "invariants": {
+    "canonicalQueryCount": 3,
+    "processMode": "single-agent-logical-roles",
+    "noFourthReviewer": true,
+    "majorityVote": false,
+    "neutralMayAcquireEvidence": false,
+    "rawPromptStored": false,
+    "rawResponseStored": false,
+    "largeArtifactMode": "path-plus-hash"
+  },
+  "evidenceSnapshotHash": "0cff25f2db3e8a75814e8d295026c1f1599b3abfcfeb4bc03d7f87794c0e7bb6",
+  "evidenceRowCount": 20,
+  "evidenceRows": [
+    {
+      "path": "main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetGuard.java",
+      "exists": true,
+      "sha256": "3dc9b3d92c66d90acb06c7853b61deb5504f51f7fe012eedd84a5af9fb457d99",
+      "bytes": 12843
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotPolicy.java",
+      "exists": false,
+      "sha256": null,
+      "bytes": 0
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/zero100/Zero100BranchScheduler.java",
+      "exists": true,
+      "sha256": "3be99e1d21fbc0fc1c7a129eb1101db2a5b989aaf89fb3a3ba46da52d7b0d13c",
+      "bytes": 15808
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/aop/Zero100SessionAspect.java",
+      "exists": true,
+      "sha256": "6fbb794b29a504561e0e69ededce2b45a0027012c65ce03f5b83f1a834bc752f",
+      "bytes": 17357
+    },
+    {
+      "path": "main/java/com/abandonware/ai/addons/budget/TimeBudget.java",
+      "exists": true,
+      "sha256": "92fd0370b9e01a9375509f77fafa49c4d158e07ffd45047a497eea22bec176e2",
+      "bytes": 3380
+    },
+    {
+      "path": "main/java/com/example/lms/llm/gateway/FallbackAwareChatModel.java",
+      "exists": true,
+      "sha256": "becfdb78059b2c1c0ff9447bf26a658a4e45ea959faad05812f566bba35b0150",
+      "bytes": 53799
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/aop/LlmRouterAspect.java",
+      "exists": true,
+      "sha256": "80684b3cb8f3125117388b6f0768e33baf92c0fec67c063b6b0e22be27135980",
+      "bytes": 176585
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/SelfAskWebSearchRetriever.java",
+      "exists": true,
+      "sha256": "80bacd0894127be0c97c18034169091512d448eb73f450abe3bebebd98abb874",
+      "bytes": 126196
+    },
+    {
+      "path": "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+      "exists": true,
+      "sha256": "c4f907b947d3f6c0c76933f2327e3e68af56e85327cb9933f9be0caa014c7af1",
+      "bytes": 73973
+    },
+    {
+      "path": "main/java/com/example/lms/api/ChatApiController.java",
+      "exists": true,
+      "sha256": "0372f883c6889b1ab5a9189106f35b4c1926fbcee447669d46747c52b757f1fa",
+      "bytes": 478667
+    },
+    {
+      "path": "main/resources/static/js/chat-mechanism-projection.js",
+      "exists": true,
+      "sha256": "7dc3fc0d2af084010c9e4d047a217be09a468252e636b7e1b1885ddd4a3c394b",
+      "bytes": 48863
+    },
+    {
+      "path": "main/resources/static/js/chat-trace-ui.js",
+      "exists": true,
+      "sha256": "6b3e753744588de00fab3ed4e4d7f1f8876bbe68f4c8fa1aba84005c8dd7649f",
+      "bytes": 69787
+    },
+    {
+      "path": "main/resources/static/js/chat-progress-view.js",
+      "exists": true,
+      "sha256": "e049d474edbcb3162ea8c6fbd110973ba278d540a0837073b54bb9bf29d2b7de",
+      "bytes": 91370
+    },
+    {
+      "path": "scripts/deadline_scope_guard.py",
+      "exists": true,
+      "sha256": "826d0ee8cd822cca2a748450baf74207975a356c0dc47778566e0e182a92c3cc",
+      "bytes": 9504
+    },
+    {
+      "path": "scripts/dynamic_time_budget_advisor.py",
+      "exists": true,
+      "sha256": "04a87ed8451743d0bd5fc35106b766ad78f5f60f7315045ac59df317fa245b30",
+      "bytes": 12739
+    },
+    {
+      "path": "scripts/reward_time_budget_pivot.py",
+      "exists": false,
+      "sha256": null,
+      "bytes": 0
+    },
+    {
+      "path": "scripts/fleet_context_policy.py",
+      "exists": true,
+      "sha256": "c0d6579c3b68377be77cfa7fcbe9d52bf08d967bb19162be1a5af74e18dc839f",
+      "bytes": 8957
+    },
+    {
+      "path": "scripts/devin_fleet_rebalancer.py",
+      "exists": true,
+      "sha256": "fbfca0ac2c8ad3dc997f62d7ccfdcbc859c52e1173c8e4ac2013f4b24918acae",
+      "bytes": 115385
+    },
+    {
+      "path": "scripts/dot_tool_pick.py",
+      "exists": true,
+      "sha256": "2f78313743af35ba0ae073f7534673884cb75c462d0e7aeaf1413a6a0b9f7d76",
+      "bytes": 211119
+    },
+    {
+      "path": "scripts/awx_auto_trigger_engine.py",
+      "exists": true,
+      "sha256": "c651a2d272660d0c93ae0bfbc2db59de5100eaa87f95de342cba8d86fbbc508d",
+      "bytes": 39119
+    }
+  ],
+  "queries": [
+    {
+      "queryRole": "POSITIVE_QUERY",
+      "evidenceSnapshotHash": "0cff25f2db3e8a75814e8d295026c1f1599b3abfcfeb4bc03d7f87794c0e7bb6",
+      "scenarioIds": [
+        "S1_REMAINING_ZERO_EXHAUSTION_AND_PARENT_TIMEBOX_CAP",
+        "S2_CAPPED_TO_CANCELLATION_PROPAGATION_WITHOUT_BUDGET_RESET",
+        "S3_NEEDLE_REWARD_RECONNECTION_AND_MARGINAL_PIVOT_POLICY",
+        "S4_SERVER_OWNED_TRACE_ALLOWLIST_AND_FIVE_USER_NOTICES"
+      ],
+      "decisivePaths": [
+        "main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetGuard.java",
+        "main/java/com/abandonware/ai/addons/budget/TimeBudget.java",
+        "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+        "main/resources/static/js/chat-progress-view.js"
+      ]
+    },
+    {
+      "queryRole": "NEGATIVE_QUERY",
+      "evidenceSnapshotHash": "0cff25f2db3e8a75814e8d295026c1f1599b3abfcfeb4bc03d7f87794c0e7bb6",
+      "scenarioIds": [
+        "S1_REMAINING_ZERO_EXHAUSTION_AND_PARENT_TIMEBOX_CAP",
+        "S2_CAPPED_TO_CANCELLATION_PROPAGATION_WITHOUT_BUDGET_RESET",
+        "S3_NEEDLE_REWARD_RECONNECTION_AND_MARGINAL_PIVOT_POLICY",
+        "S4_SERVER_OWNED_TRACE_ALLOWLIST_AND_FIVE_USER_NOTICES"
+      ],
+      "acquiredNewEvidence": false,
+      "counterRisksChecked": [
+        "preserve_existing_2arg_adjustTimeboxes_signature",
+        "do_not_trigger_fallback_when_parent_initialBudget_expired",
+        "keep_AnswerExecutionTrace_within_8192B_and_strict_allowlist",
+        "zero_frontend_fabrication_when_userNoticeCode_absent"
+      ],
+      "decisivePaths": [
+        "main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetGuard.java",
+        "main/java/com/abandonware/ai/addons/budget/TimeBudget.java",
+        "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+        "main/resources/static/js/chat-progress-view.js"
+      ]
+    },
+    {
+      "queryRole": "NEUTRAL_QUERY",
+      "evidenceSnapshotHash": "0cff25f2db3e8a75814e8d295026c1f1599b3abfcfeb4bc03d7f87794c0e7bb6",
+      "acquiredNewEvidence": false,
+      "orderPosNegVerdict": "APPLY",
+      "orderNegPosVerdict": "APPLY",
+      "orderStable": true,
+      "goalScore": 92,
+      "verdict": "APPLY",
+      "nextWorkflow": "existing-source-owner-guard"
+    }
+  ],
+  "verdict": "APPLY",
+  "nextWorkflow": "existing-source-owner-guard"
+}

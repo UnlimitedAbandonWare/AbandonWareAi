@@ -201,6 +201,57 @@ def legacy_cases(scratch: Path) -> list[tuple]:
                   and out.get("rewritten") is True
                   and out.get("selfAskCount") == 3
                   and len(out.get("subqueries", [])) == 3, out))
+
+    # rewrite: --infer-trigger activates conditionally only on conflict/ambiguity/multi-hop
+    code_clear, out_clear, _ = run_tool("rewrite", "--question", "Print current version string",
+                                        "--infer-trigger", "--json")
+    code_neg_conf, out_neg_conf, _ = run_tool("rewrite", "--question", "No port conflict. Print version.",
+                                              "--infer-trigger", "--json")
+    code_no_ev_conf, out_no_ev_conf, _ = run_tool(
+        "rewrite", "--question", "No clear evidence of a conflict. Print version.",
+        "--infer-trigger", "--json",
+    )
+    code_ko_verb_neg, out_ko_verb_neg, _ = run_tool(
+        "rewrite", "--question", "포트 18180 충돌하지 않음",
+        "--infer-trigger", "--json",
+    )
+    code_dup_paths, out_dup_paths, _ = run_tool(
+        "rewrite", "--question", "Print version",
+        "--paths", "scripts/selfask_triad.py,./scripts/selfask_triad.py,scripts/../scripts/selfask_triad.py",
+        "--infer-trigger", "--json",
+    )
+    code_missing_paths, out_missing_paths, _ = run_tool(
+        "rewrite", "--question", "Print version",
+        "--paths", "nonexistent1.py,nonexistent2.py,nonexistent3.py",
+        "--infer-trigger", "--json",
+    )
+    code_vs_dot, out_vs_dot, _ = run_tool("rewrite", "--question", "A vs. B latency check",
+                                          "--infer-trigger", "--json")
+    code_no_restart_conf, out_no_restart_conf, _ = run_tool(
+        "rewrite", "--question", "No restart because of a conflict.",
+        "--infer-trigger", "--json",
+    )
+    code_no_logs_but_conf, out_no_logs_but_conf, _ = run_tool(
+        "rewrite", "--question", "No logs but conflict confirmed.",
+        "--infer-trigger", "--json",
+    )
+    code_conf, out_conf, _ = run_tool("rewrite", "--question", "SOL 6.1 vs 6.2 혼재 및 반례 검증",
+                                      "--infer-trigger", "--json")
+    cases.append(("rewrite-conditional-infer-trigger",
+                  code_clear == 0 and out_clear.get("rewritten") is False and out_clear.get("bypass") == "low_risk"
+                  and code_neg_conf == 0 and out_neg_conf.get("rewritten") is False
+                  and code_no_ev_conf == 0 and out_no_ev_conf.get("rewritten") is False
+                  and code_ko_verb_neg == 0 and out_ko_verb_neg.get("rewritten") is False
+                  and code_dup_paths == 0 and out_dup_paths.get("rewritten") is False
+                  and code_missing_paths == 0 and out_missing_paths.get("rewritten") is False
+                  and code_vs_dot == 0 and out_vs_dot.get("rewritten") is True and out_vs_dot.get("trigger") == "ambiguous_goal"
+                  and code_no_restart_conf == 0 and out_no_restart_conf.get("rewritten") is True
+                  and out_no_restart_conf.get("trigger") == "unexpected_red"
+                  and code_no_logs_but_conf == 0 and out_no_logs_but_conf.get("rewritten") is True
+                  and out_no_logs_but_conf.get("trigger") == "unexpected_red"
+                  and code_conf == 0 and out_conf.get("rewritten") is True
+                  and out_conf.get("triggerSource") == "inferred_risk",
+                  {"clear": out_clear, "neg": out_neg_conf, "no_ev": out_no_ev_conf, "dup": out_dup_paths, "missing": out_missing_paths, "vs_dot": out_vs_dot, "no_restart_conf": out_no_restart_conf, "no_logs_but": out_no_logs_but_conf, "conf": out_conf}))
     return cases
 
 
