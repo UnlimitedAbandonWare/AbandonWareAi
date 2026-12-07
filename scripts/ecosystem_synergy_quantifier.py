@@ -22,6 +22,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -45,13 +46,93 @@ DISPOSITION_TIERS = (
 )
 
 
-def _read_json(path: Path) -> Any:
+def _read_json_with_reason(path: Path) -> tuple[Any, str]:
     try:
-        if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        pass
+        if not path.exists():
+            return None, "missing"
+        if not path.is_file():
+            return None, "not_a_file"
+        raw = path.read_bytes()
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = raw.decode("utf-16", errors="strict")
+        else:
+            text = raw.decode("utf-8-sig", errors="strict")
+        return json.loads(text), "ok"
+    except UnicodeDecodeError:
+        return None, "corrupt_encoding"
+    except ValueError:
+        return None, "invalid_json"
+    except OSError:
+        return None, "io_error"
+
+
+def _read_json(path: Path) -> Any:
+    parsed, _ = _read_json_with_reason(path)
+    return parsed
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_int(val: Any) -> int | None:
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _is_valid_session_baseline(doc: Any) -> bool:
+    if not isinstance(doc, dict) or not doc:
+        return False
+    outcomes = doc.get("toolOutcomes")
+    if not isinstance(outcomes, dict):
+        return False
+    for dict_key in ("window", "tool_calls", "enduranceKpis", "desktopProjection"):
+        if dict_key in doc and doc[dict_key] is not None and not isinstance(doc[dict_key], dict):
+            return False
+    if "selected" in doc and doc["selected"] is not None and _as_int(doc["selected"]) is None:
+        return False
+    return any(
+        isinstance(doc.get(k), dict) for k in ("window", "tool_calls", "enduranceKpis", "desktopProjection")
+    ) or (_as_int(doc.get("selected")) is not None)
+
+
+def _valid_rate(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, int) and val not in (0, 1):
+        return None
+    try:
+        f = float(val)
+    except (OverflowError, ValueError):
+        return None
+    if math.isfinite(f) and 0.0 <= f <= 1.0:
+        return f
     return None
+
+
+def _read_latest_session_json(
+    evidence_dir: Path, preferred_name: str, glob_pat: str
+) -> tuple[dict[str, Any], str]:
+    pref_path = evidence_dir / preferred_name
+    if pref_path.exists():
+        preferred, reason = _read_json_with_reason(pref_path)
+        if reason == "ok" and _is_valid_session_baseline(preferred):
+            return preferred, "preferred_ok"
+        return {}, f"preferred_{reason if reason != 'ok' else 'invalid_schema'}"
+    if evidence_dir.is_dir():
+        sized: list[tuple[int, Path]] = []
+        for p in evidence_dir.glob(glob_pat):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if p.is_file():
+                sized.append((st.st_mtime_ns, p))
+        sized.sort(key=lambda item: item[0], reverse=True)
+        for _, cand in sized:
+            parsed, reason = _read_json_with_reason(cand)
+            if reason == "ok" and _is_valid_session_baseline(parsed):
+                return parsed, f"fallback_ok:{cand.name}"
+    return {}, "not_observed"
 
 
 def score_tool_catalog(
@@ -60,9 +141,12 @@ def score_tool_catalog(
     sched_audit: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Evaluate major ecosystem tools/plugins/MCPs/CLIs using the 7-axis 100-point rubric."""
-    agy_mcp_calls = int(((agy_base.get("tool_calls") or {}).get("call_mcp_tool")) or 0)
-    agy_success = float(((agy_base.get("toolOutcomes") or {}).get("successRate")) or 0.0)
-    codex_success = float(((codex_base.get("toolOutcomes") or {}).get("successRate")) or 0.0)
+    agy_mcp_calls = _as_int(_as_dict(agy_base.get("tool_calls")).get("call_mcp_tool")) or 0
+    agy_raw_sr = _as_dict(agy_base.get("toolOutcomes")).get("successRate")
+    codex_raw_sr = _as_dict(codex_base.get("toolOutcomes")).get("successRate")
+    agy_success = _valid_rate(agy_raw_sr)
+    codex_success = _valid_rate(codex_raw_sr)
+    codex_sr_label = f"{round(codex_success * 100, 2)}%" if codex_success is not None else "NOT_OBSERVED"
 
     catalog = [
         {
@@ -129,7 +213,7 @@ def score_tool_catalog(
             "name": "codex_triage_cli.py + codex_batch_exec.py",
             "category": "CLI / Bounded Search, Slice & Spring Triage",
             "disposition": "SYNERGY_AMPLIFY",
-            "evidence": f"Directly targets Codex shell friction (baseline successRate={round(codex_success*100,2)}%, rg fails=22/166)",
+            "evidence": f"Directly targets Codex shell friction (baseline successRate={codex_sr_label}, rg fails=22/166)",
             "scores": {
                 "frequency_practicality": 14,
                 "task_completion_performance": 18,
@@ -337,13 +421,18 @@ def record_agy_stop_receipt(root: Path, raw_stdin: bytes) -> dict[str, Any]:
 
 def generate_quantification_report(root: Path = REPO_ROOT) -> dict[str, Any]:
     t0 = time.perf_counter()
-    codex_base = _read_json(root / "var" / "session-evidence" / "codex_friction_baseline_20261206.json") or {}
-    agy_base = _read_json(root / "var" / "session-evidence" / "agy_patterns_baseline_20261206.json") or {}
-    selfimp_meas = _read_json(root / "var" / "selfimprove" / "measure_signals.json") or {}
+    ev_dir = root / "var" / "session-evidence"
+    codex_base, codex_status = _read_latest_session_json(
+        ev_dir, "codex_friction_baseline_20261206.json", "codex_friction*.json"
+    )
+    agy_base, agy_status = _read_latest_session_json(
+        ev_dir, "agy_patterns_baseline_20261206.json", "agy_patterns*.json"
+    )
+    selfimp_meas = _as_dict(_read_json(root / "var" / "selfimprove" / "measure_signals.json"))
 
     import pc_power_boot_doctor as boot_doc
-    sched_audit = boot_doc.audit_scheduled_tasks_snapshot(root)
-    dropin_audit = boot_doc.audit_dropin_manifests(root)
+    sched_audit = _as_dict(boot_doc.audit_scheduled_tasks_snapshot(root))
+    dropin_audit = _as_dict(boot_doc.audit_dropin_manifests(root))
 
     scored = score_tool_catalog(codex_base, agy_base, sched_audit)
     combos = evaluate_synergy_combinations()
@@ -357,26 +446,28 @@ def generate_quantification_report(root: Path = REPO_ROOT) -> dict[str, Any]:
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "observedBaselines": {
             "codexDesktop": {
-                "selectedFiles": (codex_base.get("window") or {}).get("selectedFiles"),
-                "eligibleFiles": (codex_base.get("window") or {}).get("eligibleFiles"),
-                "decidedCalls": (codex_base.get("toolOutcomes") or {}).get("decided"),
-                "successRate": (codex_base.get("toolOutcomes") or {}).get("successRate"),
-                "failureRate": (codex_base.get("toolOutcomes") or {}).get("failureRate"),
-                "mcpToolRecords": ((codex_base.get("desktopProjection") or {}).get("mcpToolRecords") or {}).get("recorded"),
-                "repeatExtraCalls": codex_base.get("repeatExtraCalls"),
+                "readStatus": codex_status,
+                "selectedFiles": _as_int(_as_dict(codex_base.get("window")).get("selectedFiles")),
+                "eligibleFiles": _as_int(_as_dict(codex_base.get("window")).get("eligibleFiles")),
+                "decidedCalls": _as_int(_as_dict(codex_base.get("toolOutcomes")).get("decided")),
+                "successRate": _valid_rate(_as_dict(codex_base.get("toolOutcomes")).get("successRate")),
+                "failureRate": _valid_rate(_as_dict(codex_base.get("toolOutcomes")).get("failureRate")),
+                "mcpToolRecords": _as_int(_as_dict(_as_dict(codex_base.get("desktopProjection")).get("mcpToolRecords")).get("recorded")),
+                "repeatExtraCalls": _as_int(codex_base.get("repeatExtraCalls")),
             },
             "antigravityDesktop": {
-                "selectedFiles": agy_base.get("selected"),
-                "registeredMarksBefore": agy_base.get("markFiles"),
-                "recentBrainTranscripts": agy_base.get("brainRecentTranscripts"),
-                "registeredRecentShareBefore": (agy_base.get("enduranceKpis") or {}).get("registeredRecentShare"),
-                "decidedCalls": (agy_base.get("toolOutcomes") or {}).get("decided"),
-                "successRate": (agy_base.get("toolOutcomes") or {}).get("successRate"),
-                "failureRate": (agy_base.get("toolOutcomes") or {}).get("failureRate"),
-                "mcpToolCalls": (agy_base.get("tool_calls") or {}).get("call_mcp_tool"),
-                "multiToolTurnShare": (agy_base.get("enduranceKpis") or {}).get("multiToolTurnShare"),
-                "promptCacheShare": (agy_base.get("enduranceKpis") or {}).get("cacheShareOverInputPlusCache"),
-                "repeatedIdenticalCalls": agy_base.get("repeated_identical_calls"),
+                "readStatus": agy_status,
+                "selectedFiles": _as_int(agy_base.get("selected")),
+                "registeredMarksBefore": _as_int(agy_base.get("markFiles")),
+                "recentBrainTranscripts": _as_int(agy_base.get("brainRecentTranscripts")),
+                "registeredRecentShareBefore": _valid_rate(_as_dict(agy_base.get("enduranceKpis")).get("registeredRecentShare")),
+                "decidedCalls": _as_int(_as_dict(agy_base.get("toolOutcomes")).get("decided")),
+                "successRate": _valid_rate(_as_dict(agy_base.get("toolOutcomes")).get("successRate")),
+                "failureRate": _valid_rate(_as_dict(agy_base.get("toolOutcomes")).get("failureRate")),
+                "mcpToolCalls": _as_int(_as_dict(agy_base.get("tool_calls")).get("call_mcp_tool")),
+                "multiToolTurnShare": _valid_rate(_as_dict(agy_base.get("enduranceKpis")).get("multiToolTurnShare")),
+                "promptCacheShare": _valid_rate(_as_dict(agy_base.get("enduranceKpis")).get("cacheShareOverInputPlusCache")),
+                "repeatedIdenticalCalls": _as_dict(agy_base.get("repeated_identical_calls")) or None,
             },
             "selfimproveCohortStatus": selfimp_meas.get("verdict") or "INSUFFICIENT_COVERAGE",
             "unmeasuredMetricsPolicy": "Metrics requiring real OS reboot or multi-day post-patch cohorts are reported as NOT_OBSERVED rather than fabricated.",

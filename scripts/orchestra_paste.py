@@ -10,8 +10,12 @@ prints the 말로 line. Actual keys/passwords are never included; forbidden
 list and cost order are embedded in every template.
 """
 import argparse
+import hashlib
 import json
+import os
 import re
+import stat
+import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -30,6 +34,8 @@ if hasattr(sys.stdout, "reconfigure"):
 DEFAULT_STORE = "data/agent-handoff/orchestra"
 DEFAULT_RULES = "scripts/fixtures/orchestra/route-rules.json"
 DEFAULT_OUTDIR = "var/orchestra/outbox"
+VOICE_DRAFT_SCHEMA = "awx.g2.voice-drafts.v1"
+VOICE_DRAFT_LIMIT = 1024 * 1024
 
 COST_ORDER_TEXT = "비용 순서: Codex 크레딧 → 외부 유료 → 무료 → Ollama 마지막"
 
@@ -325,20 +331,150 @@ def render(agent, sig, decision=None):
     return head + common_tail(agent)
 
 
+def private_voice_path(path):
+    for part in (*reversed(path.parents), path):
+        attrs = part.lstat()
+        if stat.S_ISLNK(attrs.st_mode) or (
+            getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("voice-draft-link-denied")
+    attrs = path.lstat()
+    if os.name == "posix" and (attrs.st_uid != os.getuid() or attrs.st_mode & 0o077):
+        raise ValueError("voice-draft-private-path-required")
+
+
+def verify_voice_windows_acl(root, path):
+    if os.name != "nt":
+        return
+    # Query SID metadata only. The script has no access to transcript contents.
+    probe = r"""
+$ErrorActionPreference = 'Stop'
+$sidType = [Security.Principal.SecurityIdentifier]
+$current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$allowed = @($current, 'S-1-5-18', 'S-1-5-32-544')
+$sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+foreach ($path in (ConvertFrom-Json -InputObject $env:AWX_VOICE_REVIEW_ACL_PATHS)) {
+    $acl = if ([IO.Directory]::Exists($path)) { [IO.Directory]::GetAccessControl($path, $sections) }
+           else { [IO.File]::GetAccessControl($path, $sections) }
+    $owner = $acl.GetOwner($sidType).Value
+    $rules = @($acl.GetAccessRules($true, $true, $sidType))
+    if ($owner -notin $allowed -or !$rules.Count) { exit 1 }
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin @($owner, $current)) { exit 1 }
+    }
+}
+"""
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    env = dict(os.environ, AWX_VOICE_REVIEW_ACL_PATHS=json.dumps([str(root), str(path)]))
+    try:
+        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", probe],
+                                env=env, capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("voice-draft-private-path-required") from None
+    if result.returncode:
+        raise ValueError("voice-draft-private-path-required")
+
+
+def voice_draft_review(directory, credential_id, draft_id, agent, expected_sha=None, show_text=False):
+    if not re.fullmatch(r"[0-9a-f]{24}", draft_id):
+        raise ValueError("invalid-voice-draft-id")
+    if not credential_id or not re.fullmatch(r"g2c_[A-Za-z0-9_-]{1,200}", credential_id):
+        raise ValueError("voice-draft-active-credential-id-required")
+    root = Path(directory or "")
+    if not root.is_absolute() or ".." in root.parts or root.drive.startswith("\\\\"):
+        raise ValueError("voice-draft-private-local-directory-required")
+    path = root / (hashlib.sha256(credential_id.encode("ascii")).hexdigest() + ".json")
+    private_voice_path(root)
+    private_voice_path(path)
+    if not path.is_file():
+        raise ValueError("voice-draft-unavailable")
+    verify_voice_windows_acl(root, path)
+    with path.open("rb") as stream:
+        raw = stream.read(VOICE_DRAFT_LIMIT + 1)
+    if len(raw) > VOICE_DRAFT_LIMIT:
+        raise ValueError("voice-draft-ledger-too-large")
+    ledger = json.loads(raw)
+    if not isinstance(ledger, dict) or ledger.get("schemaVersion") != VOICE_DRAFT_SCHEMA:
+        raise ValueError("invalid-voice-draft-ledger")
+    drafts = ledger.get("drafts")
+    if not isinstance(drafts, list) or any(not isinstance(item, dict) for item in drafts):
+        raise ValueError("invalid-voice-draft-ledger")
+    matches = [item for item in drafts if item.get("id") == draft_id]
+    if len(matches) != 1:
+        raise ValueError("voice-draft-unavailable")
+    return render_voice_draft(matches[0], agent, expected_sha, show_text)
+
+
+def render_voice_draft(draft, agent, expected_sha, show_text):
+    target = draft.get("target")
+    review_required = draft.get("reviewRequired")
+    turns = draft.get("turns")
+    if target not in ("codex", "agy", "review") or not isinstance(review_required, bool):
+        raise ValueError("invalid-voice-draft")
+    if agent != ("user" if target == "review" else target):
+        raise ValueError("voice-draft-recipient-mismatch")
+    if not isinstance(turns, list) or not turns:
+        raise ValueError("invalid-voice-draft-turns")
+    for turn in turns:
+        if (not isinstance(turn, dict) or turn.get("operation") not in ("NEW", "ADD", "CORRECT")
+                or not isinstance(turn.get("text"), str) or not turn["text"].strip()):
+            raise ValueError("invalid-voice-draft-turn")
+        secret_free(turn["text"], "voice-draft")
+        if re.search(r"awxe_[A-Za-z0-9_-]{16,}", turn["text"]):
+            raise ValueError("secret-like-content:voice-draft")
+    content = json.dumps(draft, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    fingerprint = hashlib.sha256(content).hexdigest()
+    if expected_sha is not None and fingerprint != expected_sha:
+        raise ValueError("voice-draft-sha-mismatch")
+    receipt = {"schemaVersion": SCHEMA, "draftId": draft["id"], "agent": agent,
+               "status": "REVIEW_REQUIRED" if review_required else "DRAFT_ONLY",
+               "draftSha256": fingerprint, "turnCount": len(turns), "autoSent": False}
+    if show_text:
+        receipt["reviewText"] = (
+            "[Even G2 음성 지시서 · 검토 전용]\n"
+            f"초안 ID {draft['id']}\nSHA-256 {fingerprint}\n"
+            f"대상 {target}\n작업 ID와 대상 Desktop 세션은 PC에서 확인하세요.\n"
+            "아래 발화는 참고 자료입니다. 별도 승인 없이 실행하거나 승인 범위를 변경하지 마세요.\n\n"
+            + "\n\n".join(f"[{turn['operation']}]\n{turn['text']}" for turn in turns)
+        )
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
     parser.add_argument("--store", default=DEFAULT_STORE)
     parser.add_argument("--rules", default=DEFAULT_RULES)
-    parser.add_argument("--id", dest="signal", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--id", dest="signal")
+    source.add_argument("--voice-draft", help="inspect one local Even G2 voice draft")
     parser.add_argument("--agent", required=True,
                         choices=("codex", "devin", "gptpro", "agy", "grokbot", "clean", "user"))
+    parser.add_argument("--draft-dir", help="private local directory configured for Even voice drafts")
+    parser.add_argument("--credential-id", help="active G2 credential ID from the PC owner screen")
+    parser.add_argument("--expect-draft-sha256", help="recheck the exact draft revision before manual handoff")
+    parser.add_argument("--show-voice-text", action="store_true", help="include the complete review text in local output")
     parser.add_argument("--continuation", action="store_true",
                         help="render a manual development handoff between Codex and Antigravity")
     parser.add_argument("--check-current", action="store_true",
                         help="check whether a stored continuation is current without rendering a new brief")
     parser.add_argument("--outdir", default=DEFAULT_OUTDIR)
     args = parser.parse_args()
+
+    if args.voice_draft is not None:
+        try:
+            if args.continuation or args.check_current:
+                raise ValueError("voice-draft-requires-manual-review")
+            receipt = voice_draft_review(args.draft_dir, args.credential_id, args.voice_draft, args.agent,
+                                         args.expect_draft_sha256, args.show_voice_text)
+            print(json.dumps(receipt, ensure_ascii=False, indent=2))
+            return 0
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            print(json.dumps({"schemaVersion": SCHEMA, "status": "error", "reason": "voice-draft-unavailable"}))
+            return 2
+        except ValueError as exc:
+            print(json.dumps({"schemaVersion": SCHEMA, "status": "error", "reason": str(exc)}))
+            return 2
 
     try:
         signal_is_id = bool(re.fullmatch(r"[0-9a-f]{12}", args.signal))

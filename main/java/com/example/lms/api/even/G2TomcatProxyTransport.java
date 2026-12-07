@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
@@ -13,6 +14,7 @@ import org.apache.catalina.Engine;
 import org.apache.catalina.connector.Request;
 import org.apache.catalina.connector.Response;
 import org.apache.catalina.valves.ValveBase;
+import org.springframework.security.web.util.matcher.IpAddressMatcher;
 
 /**
  * Optional G2-only transport evidence for the fixed, single-hop Caddy boundary.
@@ -26,6 +28,9 @@ public final class G2TomcatProxyTransport extends ValveBase implements G2LocalOw
     private static final String ANSWER_LENGTH = ROOT + "/answer-length";
     private static final String ATTR = G2TomcatProxyTransport.class.getName() + ".provenance";
     private static final Set<String> FORWARDED_FIELDS = Set.of("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host");
+    private static final List<IpAddressMatcher> PRIVATE_PEERS = List.of(
+            "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+            "100.64.0.0/10", "::1", "fc00::/7").stream().map(IpAddressMatcher::new).toList();
     private final boolean selected;
     private final String host;
     private final java.util.function.IntSupplier backendPort;
@@ -63,13 +68,16 @@ public final class G2TomcatProxyTransport extends ValveBase implements G2LocalOw
         // Never reject or rewrite the application's other routes at this Valve.
         request.removeAttribute(ATTR);
         try {
+            String clientHop = single(request, "X-Forwarded-For");
+            String path = request.getRequestURI();
+            boolean customAgent = EvenCustomAgentV25.MODELS.equals(path) || EvenCustomAgentV25.COMPLETIONS.equals(path);
             if (selected && firstEngineValve() && eligibleTarget(request)
                     && "127.0.0.1".equals(request.getPeerAddr())
                     && request.getLocalPort() > 0 && request.getLocalPort() == backendPort.getAsInt()
                     && "https".equals(single(request, "X-Forwarded-Proto"))
                     && expectedHost(single(request, "Host"))
                     && expectedHost(single(request, "X-Forwarded-Host"))
-                    && oneClientHop(single(request, "X-Forwarded-For"))
+                    && oneClientHop(clientHop) && (!customAgent || privateClientHop(clientHop))
                     && noUnknownForwarding(request)
                     && request.getRequestId() != null && !request.getRequestId().isBlank()) {
                 request.setAttribute(ATTR, new Evidence(this, request));
@@ -106,16 +114,19 @@ public final class G2TomcatProxyTransport extends ValveBase implements G2LocalOw
                 || request.getQueryString() != null) return false;
         String method = request.getMethod(), path = request.getRequestURI();
         if ("GET".equals(method)) {
+            if (EvenCustomAgentV25.MODELS.equals(path)) return EvenCustomAgentV25.enabled();
             return ANSWER_LENGTH.equals(path) || (ROOT + "/status").equals(path)
                     || (path != null && path.matches(ROOT + "/challenges/by-code/[A-Z0-9]{8,32}"));
         }
         if (!"POST".equals(method)) return false;
         if (ANSWER_LENGTH.equals(path)) return true;
         if (Set.of(ROOT + "/challenges", ROOT + "/approvals", ROOT + "/issue", ROOT + "/owner-session/issue", ROOT + "/revoke").contains(path)) return true;
-        if (!"/api/chat/sync".equals(path)) return false;
+        boolean customAgent = EvenCustomAgentV25.COMPLETIONS.equals(path) && EvenCustomAgentV25.enabled();
+        if (!G2OwnerTokenIngress.PATH.equals(path) && !customAgent) return false;
         // Classification only. Actual token verification/admission remains mandatory downstream.
         String authorization = single(request, "Authorization");
-        return authorization != null && authorization.matches("Bearer awxe_[A-Za-z0-9_-]{1,256}");
+        return authorization != null && authorization.matches(
+                customAgent ? "(?i:Bearer) awxe_[A-Za-z0-9_-]{43}" : "Bearer awxe_[A-Za-z0-9_-]{1,256}");
     }
 
     private static String single(HttpServletRequest request, String name) {
@@ -129,6 +140,13 @@ public final class G2TomcatProxyTransport extends ValveBase implements G2LocalOw
         // This is a bounded one-hop shape check, NOT a client identity or IP allowlist.
         return value != null && !value.isBlank() && value.length() <= 64
                 && value.indexOf(',') < 0 && value.chars().noneMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c));
+    }
+
+    /** Called only after the fixed proxy boundary verifies a single forwarded hop. */
+    private static boolean privateClientHop(String value) {
+        if (!(value.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")
+                || (value.contains(":") && value.matches("[0-9a-fA-F:]{2,39}")))) return false;
+        return PRIVATE_PEERS.stream().anyMatch(peer -> peer.matches(value));
     }
 
     private static boolean noUnknownForwarding(HttpServletRequest request) {

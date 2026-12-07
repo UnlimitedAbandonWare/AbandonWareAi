@@ -120,6 +120,14 @@ class TestAgyCodexSol(unittest.TestCase):
                     self.assertIn(f'model_reasoning_effort="{expected}"', argv)
             explicit = build_codex_argv(Path("codex.exe"), role="sol-verifier", effort="ultra")
             self.assertIn('model_reasoning_effort="ultra"', explicit)
+            # Explicit gpt-6.1-sol gets role-aware effort and compact limit while DEFAULT_MODEL stays gpt-6.2-sol
+            self.assertEqual(DEFAULT_MODEL, "gpt-6.2-sol")
+            argv_61 = build_codex_argv(
+                Path("codex.exe"), model="gpt-6.1-sol", role="sol-verifier", sandbox="read-only",
+                prompt_hint="Read one result and verify the summary",
+            )
+            self.assertIn('model_reasoning_effort="medium"', argv_61)
+            self.assertTrue(any("model_auto_compact_token_limit=" in tok for tok in argv_61))
 
     @patch("scripts.agy_codex_sol.resolve_codex_exe", return_value=None)
     @patch("scripts.agy_codex_sol._dyn_alloc.read_supported_efforts", return_value=("low", "medium", "high", "ultra"))

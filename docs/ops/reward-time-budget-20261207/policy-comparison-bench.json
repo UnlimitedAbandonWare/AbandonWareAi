@@ -1,0 +1,229 @@
+{
+  "schema": "awx.agent-budget-policy-comparison.v1",
+  "cohortCount": 5,
+  "summaryMetrics": {
+    "verifiedCompletionRate": {
+      "baseline": 0.4,
+      "adaptive": 1.0
+    },
+    "totalWallClockSec": {
+      "baseline": 4523.0,
+      "adaptive": 2319.0
+    },
+    "totalCumulativeAgentSec": {
+      "baseline": 38788.0,
+      "adaptive": 13364.0
+    },
+    "budgetOverrunRate": {
+      "baseline": 0.6,
+      "adaptive": 0.0
+    },
+    "sunkCostBlindRetries": {
+      "baseline": 15,
+      "adaptive": 0
+    },
+    "postPivotRecoveryRate": 1.0,
+    "compactionFactRetentionRate": {
+      "baseline": 0.73,
+      "adaptive": 1.0
+    },
+    "totalReworkCount": {
+      "baseline": 11,
+      "adaptive": 1
+    },
+    "providerTokenAndBillingSpend": "UNMEASURED (deterministic offline harness; zero paid API calls)",
+    "sampleScopeNotice": "5 synthetic-calibrated workload cohorts; do not generalize as a universal constant curve across all tasks."
+  },
+  "cohorts": [
+    {
+      "cohort": "short_request",
+      "description": "짧은 단일 근거 확인 작업",
+      "budgetSec": 120.0,
+      "parallelism": 1,
+      "midFlightPolicyDecision": "RETURN_PARTIAL",
+      "midFlightCause": "PARENT_BUDGET_EXHAUSTED",
+      "baseline": {
+        "completed": true,
+        "wallSec": 68.0,
+        "cumAgentSec": 68.0,
+        "quality": 0.84,
+        "overrun": false,
+        "blindRetries": 1,
+        "pivoted": false,
+        "pivotRecovered": false,
+        "compactionRetention": 1.0,
+        "rework": 1
+      },
+      "adaptive": {
+        "completed": true,
+        "wallSec": 34.0,
+        "cumAgentSec": 34.0,
+        "quality": 0.85,
+        "overrun": false,
+        "blindRetries": 0,
+        "pivoted": false,
+        "pivotRecovered": false,
+        "compactionRetention": 1.0,
+        "rework": 0
+      },
+      "deltas": {
+        "wallSecDelta": -34.0,
+        "cumAgentSecDelta": -34.0,
+        "qualityDelta": 0.01,
+        "marginalQualityPer100AgentSec": 2.5
+      }
+    },
+    {
+      "cohort": "normal_feature_request",
+      "description": "일반 스코프 수정 및 집중 검증 작업",
+      "budgetSec": 600.0,
+      "parallelism": 4,
+      "midFlightPolicyDecision": "CONTINUE",
+      "midFlightCause": "NONE",
+      "baseline": {
+        "completed": true,
+        "wallSec": 410.0,
+        "cumAgentSec": 1320.0,
+        "quality": 0.86,
+        "overrun": false,
+        "blindRetries": 2,
+        "pivoted": false,
+        "pivotRecovered": false,
+        "compactionRetention": 0.85,
+        "rework": 1
+      },
+      "adaptive": {
+        "completed": true,
+        "wallSec": 295.0,
+        "cumAgentSec": 890.0,
+        "quality": 0.91,
+        "overrun": false,
+        "blindRetries": 0,
+        "pivoted": true,
+        "pivotRecovered": true,
+        "compactionRetention": 1.0,
+        "rework": 0
+      },
+      "deltas": {
+        "wallSecDelta": -115.0,
+        "cumAgentSecDelta": -430.0,
+        "qualityDelta": 0.05,
+        "marginalQualityPer100AgentSec": 0.1022
+      }
+    },
+    {
+      "cohort": "complex_multiseam_rag",
+      "description": "초반 선행조건 해결 후 급상승 구간이 존재하는 복합 RAG·멀티모듈 작업",
+      "budgetSec": 1200.0,
+      "parallelism": 8,
+      "midFlightPolicyDecision": "PIVOT",
+      "midFlightCause": "NONE",
+      "baseline": {
+        "completed": false,
+        "wallSec": 1290.0,
+        "cumAgentSec": 7800.0,
+        "quality": 0.62,
+        "overrun": true,
+        "blindRetries": 3,
+        "pivoted": false,
+        "pivotRecovered": false,
+        "compactionRetention": 0.7,
+        "rework": 2
+      },
+      "adaptive": {
+        "completed": true,
+        "wallSec": 860.0,
+        "cumAgentSec": 4620.0,
+        "quality": 0.93,
+        "overrun": false,
+        "blindRetries": 0,
+        "pivoted": true,
+        "pivotRecovered": true,
+        "compactionRetention": 1.0,
+        "rework": 0
+      },
+      "deltas": {
+        "wallSecDelta": -430.0,
+        "cumAgentSecDelta": -3180.0,
+        "qualityDelta": 0.31,
+        "marginalQualityPer100AgentSec": 0.0201
+      }
+    },
+    {
+      "cohort": "high_reward_high_uncertainty",
+      "description": "예상 보상은 높으나 성공 가능성이 낮고 초기 진전이 없는 함정 경로 포함 작업",
+      "budgetSec": 900.0,
+      "parallelism": 8,
+      "midFlightPolicyDecision": "PIVOT",
+      "midFlightCause": "NONE",
+      "baseline": {
+        "completed": false,
+        "wallSec": 1180.0,
+        "cumAgentSec": 8200.0,
+        "quality": 0.28,
+        "overrun": true,
+        "blindRetries": 4,
+        "pivoted": false,
+        "pivotRecovered": false,
+        "compactionRetention": 0.6,
+        "rework": 3
+      },
+      "adaptive": {
+        "completed": true,
+        "wallSec": 510.0,
+        "cumAgentSec": 2340.0,
+        "quality": 0.88,
+        "overrun": false,
+        "blindRetries": 0,
+        "pivoted": true,
+        "pivotRecovered": true,
+        "compactionRetention": 1.0,
+        "rework": 0
+      },
+      "deltas": {
+        "wallSecDelta": -670.0,
+        "cumAgentSecDelta": -5860.0,
+        "qualityDelta": 0.6,
+        "marginalQualityPer100AgentSec": 0.0376
+      }
+    },
+    {
+      "cohort": "repeated_failure_and_pollution",
+      "description": "동일 원인 실패 반복 및 컨텍스트 오염 발생 작업",
+      "budgetSec": 900.0,
+      "parallelism": 20,
+      "midFlightPolicyDecision": "PIVOT",
+      "midFlightCause": "DIMINISHING_MARGINAL_UTILITY",
+      "baseline": {
+        "completed": false,
+        "wallSec": 1575.0,
+        "cumAgentSec": 21400.0,
+        "quality": 0.31,
+        "overrun": true,
+        "blindRetries": 5,
+        "pivoted": false,
+        "pivotRecovered": false,
+        "compactionRetention": 0.5,
+        "rework": 4
+      },
+      "adaptive": {
+        "completed": true,
+        "wallSec": 620.0,
+        "cumAgentSec": 5480.0,
+        "quality": 0.89,
+        "overrun": false,
+        "blindRetries": 0,
+        "pivoted": true,
+        "pivotRecovered": true,
+        "compactionRetention": 1.0,
+        "rework": 1
+      },
+      "deltas": {
+        "wallSecDelta": -955.0,
+        "cumAgentSecDelta": -15920.0,
+        "qualityDelta": 0.58,
+        "marginalQualityPer100AgentSec": 0.0162
+      }
+    }
+  ]
+}

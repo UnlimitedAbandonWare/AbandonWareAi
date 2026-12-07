@@ -303,12 +303,17 @@ def check_env_session(root, ensure=False, timeout_sec=ENV_PROBE_TIMEOUT_SEC):
 def env_line(env):
     counts = env.get("counts") if isinstance(env.get("counts"), dict) else {}
     down = [str(x) for x in (env.get("downServices") or [])]
+    held = [str(x) for x in (env.get("heldServices") or [])]
     if down:
         down_text = ",".join(down[:2])
         if len(down) > 2:
             down_text += "+%d" % (len(down) - 2)
     else:
         down_text = "-"
+    held_suffix = ""
+    if held:
+        held_label = ",".join(held[:2]) + ("+%d" % (len(held) - 2) if len(held) > 2 else "")
+        held_suffix = " held=%s(no-retry)" % _clip(held_label, 36)
     state = env.get("state") or "degraded"
     recovery = env.get("recovery") if isinstance(env.get("recovery"), dict) else {}
     lock = env.get("lock") if isinstance(env.get("lock"), dict) else {}
@@ -320,9 +325,9 @@ def env_line(env):
         recovery_text = "-"
     else:
         recovery_text = _clip(recovery.get("reason") or env.get("reason") or "-", 36)
-    return "env         env=%s up=%s/%s down=%s recovery=%s elapsed=%sms" % (
+    return "env         env=%s up=%s/%s down=%s%s recovery=%s elapsed=%sms" % (
         state, counts.get("healthy", "-"), counts.get("total", "-"),
-        _clip(down_text, 56), recovery_text, env.get("elapsedMs", "-"))
+        _clip(down_text, 56), held_suffix, recovery_text, env.get("elapsedMs", "-"))
 
 
 DEVIN_MODEL_NAMES = ("swe-2-1-max",)

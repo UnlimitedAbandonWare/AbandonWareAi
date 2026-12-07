@@ -76,9 +76,21 @@ class AutoTriggerEngineTests(unittest.TestCase):
         r5b = ate.evaluate_trigger("Devin 워커 context_pollution 무한 루프 멈춤 재배정", root=REPO_ROOT, client="agy")
         self.assertIn("agent_failure_rebalance", r5b["scenarios"])
 
-        # 7: Multi-wave campaign allocation
-        r7 = ate.evaluate_trigger("데빈 20개와 아키텍처 근본 원인 분석으로 전체 생태계 개량", root=REPO_ROOT, client="agy")
+        # 7: Multi-wave campaign allocation + policy port-phrase non-false-positive + conditional gates
+        r7 = ate.evaluate_trigger(
+            "SOL 2개와 Devin 20개를 배치하고 외부 프로세스의 포트 점유도 구별하십시오",
+            root=REPO_ROOT,
+            client="agy",
+        )
         self.assertEqual(r7["agentAllocation"]["owner"], "agy-main-orchestrator")
+        self.assertNotIn("port_conflict", r7["scenarios"])
+        self.assertEqual(r7["scenarios"][0], "multi_wave_campaign")
+        self.assertIn("conditionalGates", r7)
+        self.assertTrue(
+            agy_fleet_hook.ULTRA_TEXT_HINT.search(
+                "Antigravity Desktop — 재부팅 복구 지시서. SOL 2개와 Devin 20개를 적재적소에 배치하고 지휘하십시오."
+            )
+        )
 
         # 9: Session continuity
         r9 = ate.evaluate_trigger("장기 작업 세션 종료 후 이어서 해줘 체크포인트 인계", root=REPO_ROOT, client="agy")
@@ -334,6 +346,135 @@ class BootDoctorFaultDrillsAndQuantifierTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             lines = (troot / "var" / "selfimprove" / "agy-stop-receipts.jsonl").read_text("utf-8").splitlines()
             self.assertEqual(len(lines), 1)
+
+    def test_sol02_counterexamples_hook_port_model_quantifier_and_envline(self):
+        import agy_continuous_engine as ace
+        import codex_turn_start_cli as ctsc
+
+        # 1) Explicit model validation: preserve gpt-6.2-sol / gpt-6.1-sol, reject typos & non-string false/0
+        self.assertEqual(
+            ace._normalize_task_entry(
+                {"id": "t1", "goal": "g", "acceptance": ["ok"], "model": "gpt-6.2-sol"}, "w1", REPO_ROOT
+            )["model"],
+            "gpt-6.2-sol",
+        )
+        self.assertEqual(
+            ace._normalize_task_entry(
+                {"id": "t2", "goal": "g", "acceptance": ["ok"], "model": "gpt-6.1-sol"}, "w1", REPO_ROOT
+            )["model"],
+            "gpt-6.1-sol",
+        )
+        for bad_model in ("gpt-6.2-slo", False, 0):
+            with self.assertRaises(ValueError) as ctx_err:
+                ace._normalize_task_entry(
+                    {"id": "bad", "goal": "g", "acceptance": ["ok"], "model": bad_model}, "w1", REPO_ROOT
+                )
+            self.assertRegex(str(ctx_err.exception), r"unsupported-explicit-model|invalid-model-type")
+
+        # 2) ULTRA_TEXT_HINT positive & negative counterexamples
+        for pos in (
+            "Antigravity Desktop 지휘서",
+            "SOL 6.2 Devin 20개 배정",
+            "Carbon 중심으로 SOL-5 Devin-20 배정",
+            "SOL-5 / Devin-20",
+        ):
+            self.assertIsNotNone(agy_fleet_hook.ULTRA_TEXT_HINT.search(pos), pos)
+        for neg in (
+            "Antigravity Desktop 지시서는 만들지 마십시오",
+            '"Antigravity Desktop 지시서"를 번역하십시오',
+            '"Antigravity Desktop 메인 오케스트레이터"를 번역하십시오',
+            '"SOL-5 / Devin-20"을 설명하십시오',
+            '"예시: SOL-5 / Devin-20" 문장을 검토하십시오',
+            '"예시:\n' + ("설명 " * 100) + '\nSOL-5 / Devin-20" 문장을 검토하십시오',
+            "~~~\nSOL-5 / Devin-20\n~~~\n코드블록입니다",
+            "SOL-5 / Devin-20 계정 한도 확인",
+            "CONSOLE 로그를 확인하고 Devin 20개 배정 문구를 설명만 하세요",
+            "SOL 도움말에서 Devin 20개 계정을 읽었습니다",
+        ):
+            self.assertIsNone(agy_fleet_hook.ULTRA_TEXT_HINT.search(neg), neg)
+
+        # 3) Port conflict clause isolation & benign status suppression
+        for must_fire in (
+            "EADDRINUSE",
+            "포트 18180 충돌 없음. 다른 서비스에서 EADDRINUSE 발생",
+            "포트 18180 충돌 없음, 포트 18190 충돌",
+            "포트 18180 열려 있지 않고 포트 18190 충돌",
+            "포트 18190 충돌 포트 18180 열려 있지 않음",
+            "no EADDRINUSE observed on 18180 while EADDRINUSE occurred on 18190",
+            "EADDRINUSE. 중복 실행하거나 재시작하지 마십시오",
+        ):
+            r_fire = ate.evaluate_trigger(must_fire, root=REPO_ROOT, client="codex")
+            self.assertIn("port_conflict", r_fire.get("scenarios", []), must_fire)
+        r_but = ate.evaluate_trigger("No logs but conflict confirmed.", root=REPO_ROOT, client="codex")
+        if r_but.get("conditionalGates"):
+            self.assertEqual(r_but["conditionalGates"]["selfAskMode"], "CONDITIONAL_TRIAD")
+        for mixed_18190 in (
+            "no EADDRINUSE observed on 18180 while EADDRINUSE occurred on 18190",
+            "포트 18180 열려 있지 않고 포트 18190 충돌",
+            "포트 18190 충돌 포트 18180 열려 있지 않음",
+        ):
+            r_mix = ate.evaluate_trigger(mixed_18190, root=REPO_ROOT, client="codex")
+            self.assertTrue(any("who-owns 18190" in c for c in r_mix.get("recommendedCommands", [])), mixed_18190)
+        r_comma = ate.evaluate_trigger("포트 18180 충돌 없음, 포트 18190 충돌", root=REPO_ROOT, client="codex")
+        self.assertTrue(any("who-owns 18190" in c for c in r_comma.get("recommendedCommands", [])))
+        for must_skip in (
+            "18180 포트 충돌 없음, health HTTP 200",
+            "포트 18180 충돌하지 않음",
+            "port 18180 does not conflict",
+            "포트 18180 정상 사용 중",
+            "포트 18180 이미 열려 있고 health HTTP 200",
+            "포트 18180 열려 있지 않음",
+            "port 18180 conflict: none",
+            "EADDRINUSE 없음",
+            "no EADDRINUSE observed",
+            "No clear evidence of a conflict. Print version.",
+        ):
+            r_skip = ate.evaluate_trigger(must_skip, root=REPO_ROOT, client="codex")
+            self.assertNotIn("port_conflict", r_skip.get("scenarios", []), must_skip)
+            self.assertIsNone(
+                ate.HIGH_CONFLICT_RISK_RE.search(ate.NEGATED_RISK_PHRASE_RE.sub(" ", must_skip)),
+                must_skip,
+            )
+            gates = r_skip.get("conditionalGates") or {}
+            if gates:
+                self.assertNotEqual(gates.get("selfAskMode"), "CONDITIONAL_TRIAD", must_skip)
+
+        # 4) Quantifier strict UTF-8/UTF-16 decoding, bool/corrupt/overflow/bad-nested rejection
+        with tempfile.TemporaryDirectory() as td:
+            ev = Path(td) / "var" / "session-evidence"
+            ev.mkdir(parents=True, exist_ok=True)
+            corrupt = ev / "codex_friction_baseline_20261206.json"
+            corrupt.write_bytes(b'{"window":{"selectedFiles":1},"note":"\xff","toolOutcomes":{"successRate":0.5}}')
+            decoy = ev / "codex_friction_other.json"
+            decoy.write_text('{"unrelated": true, "toolOutcomes": {"successRate": 0.99}}', encoding="utf-8")
+            doc, status = esq._read_latest_session_json(
+                ev, "codex_friction_baseline_20261206.json", "codex_friction*.json"
+            )
+            self.assertEqual(doc, {})
+            self.assertEqual(status, "preferred_corrupt_encoding")
+
+            corrupt.write_text('{"window": true, "toolOutcomes": {}}', encoding="utf-8")
+            si_dir = Path(td) / "var" / "selfimprove"
+            si_dir.mkdir(parents=True, exist_ok=True)
+            (si_dir / "measure_signals.json").write_text("[1]", encoding="utf-8")
+            doc_bad, status_bad = esq._read_latest_session_json(
+                ev, "codex_friction_baseline_20261206.json", "codex_friction*.json"
+            )
+            self.assertEqual(doc_bad, {})
+            self.assertEqual(status_bad, "preferred_invalid_schema")
+            rep_safe = esq.generate_quantification_report(Path(td))
+            self.assertIsNone(rep_safe["observedBaselines"]["codexDesktop"]["selectedFiles"])
+            self.assertEqual(rep_safe["observedBaselines"]["selfimproveCohortStatus"], "INSUFFICIENT_COVERAGE")
+
+            self.assertIsNone(esq._valid_rate(10**400))
+            bool_sr_scores = esq.score_tool_catalog({"toolOutcomes": {"successRate": False}}, {}, {})
+            triage_row = next(r for r in bool_sr_scores if "codex_triage_cli.py" in r["name"])
+            self.assertIn("NOT_OBSERVED", triage_row["evidence"])
+
+        # 5) env_line shows heldServices even alongside downServices
+        line_both = ctsc.env_line({"state": "degraded", "downServices": ["B"], "heldServices": ["A"]})
+        self.assertIn("down=B", line_both)
+        self.assertIn("held=A(no-retry)", line_both)
 
 
 if __name__ == "__main__":

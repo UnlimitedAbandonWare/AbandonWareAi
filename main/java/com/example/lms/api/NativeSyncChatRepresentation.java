@@ -3,7 +3,9 @@ package com.example.lms.api;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.api.even.EvenAgentChatContract;
+import com.example.lms.api.even.EvenCustomAgentV25;
 import com.example.lms.api.even.G2OwnerTokenIngress;
+import com.example.lms.api.even.G2VoiceDraft;
 import com.example.lms.device.DeviceSurfaceAdapter;
 import com.example.lms.device.DeviceSurfaceKind;
 import com.example.lms.device.DeviceSurfaceRegistry;
@@ -45,6 +47,7 @@ import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -57,11 +60,13 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
     private static final String NATIVE_REQUEST = NativeSyncChatRepresentation.class.getName() + ".requested";
     private static final String G2_PIPELINE = NativeSyncChatRepresentation.class.getName() + ".g2Pipeline";
     private static final String G2_MANAGER = NativeSyncChatRepresentation.class.getName() + ".g2Manager";
+    private static final String G2_DRAFT = NativeSyncChatRepresentation.class.getName() + ".g2VoiceDraft";
     private static volatile DeviceSurfaceRegistry sharedSurfaceRegistry = DeviceSurfaceRegistry.defaultRegistry();
     private final ObjectMapper json;
     private final ObjectReader strictRequest;
     private final ObjectProvider<G2AgentAnswerPipeline> g2Pipeline;
     private final ObjectProvider<G2ConversationManager> g2Manager;
+    private final G2VoiceDraft voiceDraft;
 
     public NativeSyncChatRepresentation(ObjectMapper json) {
         this(json, null);
@@ -79,6 +84,7 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
         this.json = json;
         this.g2Pipeline = g2Pipeline;
         this.g2Manager = g2Manager;
+        this.voiceDraft = new G2VoiceDraft(json, Clock.systemUTC(), EvenCustomAgentV25.draftDirectory());
         this.strictRequest = json.readerFor(new TypeReference<Map<String, Object>>() {})
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -129,6 +135,9 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
                     StandardCharsets.UTF_8));
             headers.setContentLength(projected.length);
             request.setAttribute(NATIVE_REQUEST, Boolean.TRUE);
+            if (G2OwnerTokenIngress.verifiedCustomAgent(request)) {
+                request.setAttribute(G2_DRAFT, voiceDraft);
+            }
             if (G2OwnerTokenIngress.verifiedCredentialId(request) != null && g2Pipeline != null) {
                 G2AgentAnswerPipeline pipeline = g2Pipeline.getIfAvailable();
                 if (pipeline != null && pipeline.isEnabled()) {
@@ -220,6 +229,11 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
             if (agents.hasMoreElements()) throw invalidRequest(request);
         }
         if (!requested(request)) throw invalidRequest(request);
+        boolean customAgent = G2OwnerTokenIngress.verifiedCustomAgent(request);
+        if (customAgent) {
+            var intent = G2VoiceDraft.classify(dto.getMessage());
+            if (intent != null) return saveVoiceDraft(request, credentialId, dto.getMessage(), intent);
+        }
         if (!(request.getAttribute(G2_PIPELINE) instanceof G2AgentAnswerPipeline pipeline) || !pipeline.isEnabled()) {
             ChatGenerationAdmissionFilter.retireBeforeDispatch(request);
             throw new NativeRejection(HttpStatus.SERVICE_UNAVAILABLE, "native_completion_unavailable");
@@ -232,12 +246,21 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
         TimeBudget previous = TimeBudgetContext.get();
         G2AgentAnswerPipeline.Result answer;
         try {
-            // Even omits this header; grounding needs its bounded 24s answer window.
-            if (request.getHeader("X-Budget-Ms") == null) TimeBudgetContext.set(new TimeBudget(24_000L));
+            if (customAgent) {
+                var aliasBudget = TimeBudget.untilNanoDeadline(G2OwnerTokenIngress.customAgentDeadlineNanos(request));
+                TimeBudgetContext.set(previous != null && request.getHeader("X-Budget-Ms") != null
+                        ? previous.cappedTo(aliasBudget.remainingMillis()) : aliasBudget);
+            } else if (request.getHeader("X-Budget-Ms") == null) {
+                // Existing native sync keeps its configured answer window.
+                TimeBudgetContext.set(new TimeBudget(24_000L));
+            }
             if (request.getAttribute(G2_MANAGER) instanceof G2ConversationManager manager) {
-                var managed = manager.answer(G2ConversationMemory.sessionKey(credentialId, dabark), effective);
+                String session = G2ConversationMemory.sessionKey(credentialId, dabark);
+                var managed = customAgent ? manager.answerGrounded(session, effective) : manager.answer(session, effective);
                 answer = new G2AgentAnswerPipeline.Result(managed.content(), managed.usedEvidenceIds(), Map.of(), Map.of(),
                         managed.fallbackReason(), managed.model());
+            } else if (customAgent) {
+                answer = pipeline.answer(effective);
             } else {
                 DeviceSurfaceRegistry registry = sharedSurfaceRegistry != null
                         ? sharedSurfaceRegistry : DeviceSurfaceRegistry.defaultRegistry();
@@ -262,6 +285,32 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
                 Instant.now().getEpochSecond(), model);
         return new Completion(response, EvenAgentChatContract.toResponse(
                 EvenAgentChatContract.CompletionState.COMPLETED, answer.content(), null, metadata));
+    }
+
+    private static ChatResponseDto saveVoiceDraft(HttpServletRequest request, String credentialId,
+            String transcript, G2VoiceDraft.Intent intent) {
+        try {
+            if (!(request.getAttribute(G2_DRAFT) instanceof G2VoiceDraft store)) throw new IOException();
+            var draft = store.save(credentialId, transcript, intent);
+            String target = switch (draft.target()) {
+                case "codex" -> "Codex Desktop";
+                case "agy" -> "Antigravity Desktop";
+                default -> "대상 확인 필요";
+            };
+            String content = (draft.reviewRequired() ? "검토 대기" : "초안 저장")
+                    + " · " + target + "\n작업 ID " + draft.id() + "\nPC에서 검토하세요.";
+            var response = new ChatResponseDto(content, null, "none", false);
+            var metadata = new EvenAgentChatContract.ResponseMetadata("chatcmpl_" + draft.id(),
+                    Instant.now().getEpochSecond(), EvenCustomAgentV25.MODEL);
+            return new Completion(response, EvenAgentChatContract.toResponse(
+                    EvenAgentChatContract.CompletionState.COMPLETED, content, null, metadata));
+        } catch (G2VoiceDraft.Rejected sensitive) {
+            ChatGenerationAdmissionFilter.retireBeforeDispatch(request);
+            throw new NativeRejection(HttpStatus.BAD_REQUEST, "voice_draft_sensitive_text");
+        } catch (IOException | RuntimeException unavailable) {
+            ChatGenerationAdmissionFilter.retireBeforeDispatch(request);
+            throw new NativeRejection(HttpStatus.SERVICE_UNAVAILABLE, "voice_draft_store_unavailable");
+        }
     }
 
     static ChatResponseDto completed(ChatResponseDto response, ChatResult.ProviderCompletion receipt) {

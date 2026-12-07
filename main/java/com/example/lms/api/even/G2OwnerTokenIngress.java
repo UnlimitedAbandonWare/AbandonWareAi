@@ -59,10 +59,25 @@ public final class G2OwnerTokenIngress {
 
     /** Returns identity only from the active, admitted private proof on its original scoped wrapper. */
     public static String verifiedCredentialId(HttpServletRequest request) {
+        Proof proof = admittedProof(request);
+        return proof == null ? null : proof.verified.credentialId();
+    }
+
+    public static boolean verifiedCustomAgent(HttpServletRequest request) {
+        Proof proof = admittedProof(request);
+        return proof != null && proof.scoped.customAgent;
+    }
+
+    public static long customAgentDeadlineNanos(HttpServletRequest request) {
+        Proof proof = admittedProof(request);
+        return proof == null ? 0L : proof.scoped.customAgentDeadlineNanos;
+    }
+
+    private static Proof admittedProof(HttpServletRequest request) {
         if (request == null || !(request.getAttribute(PROVENANCE) instanceof Proof proof)
                 || !proof.active || !proof.admissionAttempted.get()
                 || !wraps(request, proof.scoped) || proof.scoped.getAttribute(PROVENANCE) != proof) return null;
-        return proof.verified.credentialId();
+        return proof;
     }
 
     private void early(ServletRequest incoming, ServletResponse outgoing, FilterChain chain)
@@ -75,18 +90,34 @@ public final class G2OwnerTokenIngress {
         ScopedRequest scoped;
         try {
             String token = tokenOrNull(request);
+            String path = request.getRequestURI();
+            boolean models = EvenCustomAgentV25.MODELS.equals(path);
+            boolean customAgent = EvenCustomAgentV25.COMPLETIONS.equals(path);
+            if (models || customAgent) {
+                requireCustomAgent(request, token, models);
+                if (models) {
+                    state.verify(token, "POST", PATH);
+                    response.setContentType("application/json");
+                    response.setHeader("Cache-Control", "private, no-store");
+                    response.getWriter().write("{\"object\":\"list\",\"data\":[{\"id\":\""
+                            + EvenCustomAgentV25.MODEL + "\",\"object\":\"model\"}]}");
+                    return;
+                }
+            }
             if (token == null) {
                 scoped = null;
             } else {
-                requireScope(request);
-                requireEnabledAndTransport(request);
+                if (!customAgent) {
+                    requireScope(request, "POST", PATH);
+                    requireEnabledAndTransport(request);
+                }
                 if (request.getAttribute(PROVENANCE) != null)
                     throw denied(403, "INGRESS_PROVENANCE_INVALID");
                 var verified = state.verify(token, "POST", PATH);
                 String owner = OwnerKeyBootstrapFilter.usableOwnerKey(verified.owner());
                 if (owner == null || !owner.equals(verified.owner()))
                     throw denied(503, "OWNER_NAMESPACE_INVALID");
-                scoped = new ScopedRequest(request, verified, fingerprint(token));
+                scoped = new ScopedRequest(request, verified, fingerprint(token), customAgent);
             }
         } catch (Denied failure) {
             reject(response, failure.status, failure.code, 0);
@@ -105,6 +136,10 @@ public final class G2OwnerTokenIngress {
         // Downstream failures, including state failures thrown downstream, are
         // deliberately outside the validation catches and propagate unchanged.
         try {
+            if (scoped.customAgent) {
+                response.setContentType("application/json");
+                response.setHeader("Cache-Control", "private, no-store");
+            }
             chain.doFilter(scoped, new OwnerCookieResponse(response));
         } finally {
             scoped.close();
@@ -123,11 +158,15 @@ public final class G2OwnerTokenIngress {
             Object value = request.getAttribute(PROVENANCE);
             if (token != null || value != null) {
                 if (token == null) throw denied(401, "TOKEN_CHANGED");
-                requireScope(request);
-                requireEnabledAndTransport(request);
                 if (!(value instanceof Proof proof) || proof.issuer != this
                         || !proof.active || !wraps(request, proof.scoped))
                     throw denied(403, "INGRESS_PROVENANCE_REQUIRED");
+                requireScope(request, "POST", PATH);
+                if (proof.scoped.customAgent) {
+                    requireCustomAgent(proof.scoped.wire, token, false);
+                } else {
+                    requireEnabledAndTransport(request);
+                }
                 if (!sameFingerprint(token, proof.fingerprint))
                     throw denied(401, "TOKEN_CHANGED");
                 if (proof.admissionAttempted.get())
@@ -183,11 +222,30 @@ public final class G2OwnerTokenIngress {
         if (!transport.trustedHttps(request)) throw denied(403, "TRANSPORT_DENIED");
     }
 
-    private static void requireScope(HttpServletRequest request) {
+    private void requireCustomAgent(HttpServletRequest request, String token, boolean models) {
+        if (!EvenCustomAgentV25.enabled()) throw denied(404, "CUSTOM_AGENT_DISABLED");
+        requireScope(request, models ? "GET" : "POST",
+                models ? EvenCustomAgentV25.MODELS : EvenCustomAgentV25.COMPLETIONS);
+        if (token == null) throw denied(401, "INVALID_TOKEN");
+        // Even sends a connection bearer only. Browser sessions and the shared
+        // chat replay-key namespace must never provide authority on the alias.
+        if (request.getHeader("Cookie") != null || request.getRequestedSessionId() != null)
+            throw denied(403, "OWNER_PRINCIPAL_CONFLICT");
+        if (request.getHeader("Idempotency-Key") != null)
+            throw denied(400, "CUSTOM_AGENT_IDEMPOTENCY_KEY_UNSUPPORTED");
+        Enumeration<String> agents = request.getHeaders("X-OpenClaw-Agent-Id");
+        if (agents != null && agents.hasMoreElements()) {
+            if (!"main".equals(agents.nextElement()) || agents.hasMoreElements())
+                throw denied(400, "CUSTOM_AGENT_ROUTE_UNSUPPORTED");
+        }
+        requireEnabledAndTransport(request);
+    }
+
+    private static void requireScope(HttpServletRequest request, String method, String path) {
         String servlet = request.getServletPath();
-        if (!"POST".equals(request.getMethod()) || !PATH.equals(request.getRequestURI())
+        if (!method.equals(request.getMethod()) || !path.equals(request.getRequestURI())
                 || !"".equals(request.getContextPath())
-                || !("".equals(servlet) || PATH.equals(servlet))
+                || !("".equals(servlet) || path.equals(servlet))
                 || request.getPathInfo() != null
                 || request.getDispatcherType() != DispatcherType.REQUEST
                 || request.isAsyncStarted())
@@ -274,11 +332,18 @@ public final class G2OwnerTokenIngress {
 
     private final class ScopedRequest extends HttpServletRequestWrapper {
         private final Proof proof;
+        private final HttpServletRequest wire;
+        private final boolean customAgent;
+        private final long customAgentDeadlineNanos;
         private final Cookie[] others;
         private boolean ownerProbe;
         ScopedRequest(HttpServletRequest request, G2LocalOwnerTokenState.Verified verified,
-                byte[] fingerprint) {
+                byte[] fingerprint, boolean customAgent) {
             super(request);
+            wire = request;
+            this.customAgent = customAgent;
+            customAgentDeadlineNanos = customAgent ? System.nanoTime()
+                    + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(EvenCustomAgentV25.ANSWER_BUDGET_MS) : 0L;
             List<Cookie> kept = new ArrayList<>();
             Cookie[] original = request.getCookies();
             if (original != null) for (Cookie cookie : original)
@@ -286,6 +351,12 @@ public final class G2OwnerTokenIngress {
                     kept.add((Cookie) cookie.clone());
             others = kept.toArray(Cookie[]::new);
             proof = new Proof(G2OwnerTokenIngress.this, this, verified, fingerprint);
+        }
+        @Override public String getRequestURI() { return customAgent ? PATH : super.getRequestURI(); }
+        @Override public String getServletPath() {
+            // Preserve the default servlet's mapping, including its empty servlet path when applicable.
+            String servletPath = super.getServletPath();
+            return customAgent && EvenCustomAgentV25.COMPLETIONS.equals(servletPath) ? PATH : servletPath;
         }
         @Override public Cookie[] getCookies() {
             if (!proof.active) return super.getCookies();

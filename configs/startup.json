@@ -1008,8 +1008,11 @@
         "Hidden",
         "-File",
         "scripts/start_awx_mcp_http.ps1",
+        "-Action",
+        "Start",
         "-Port",
-        "8765"
+        "8765",
+        "-Headless"
       ],
       "workingDirectory": ".",
       "launcher": {

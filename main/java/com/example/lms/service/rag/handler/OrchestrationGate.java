@@ -35,6 +35,14 @@ public final class OrchestrationGate {
         if (!metaBool(md, "enableSelfAsk", true)) {
             return false;
         }
+        boolean forced = metaBool(md, "forceSelfAsk", false);
+        boolean conflictedOrRisky = hasConflictOrAmbiguity(md);
+        if (!forced && !conflictedOrRisky && !metaBool(md, "selfAskNeeded", true)) {
+            return false;
+        }
+        if (!forced && !conflictedOrRisky && isSimpleQuery(md)) {
+            return false;
+        }
         // Self-Ask is web-dependent: respect allowWeb/webRateLimited demotions.
         if (!metaBool(md, "allowWeb", true)) {
             return false;
@@ -145,6 +153,29 @@ public final class OrchestrationGate {
             return true;
 
         return false;
+    }
+
+    private static boolean hasConflictOrAmbiguity(Map<String, Object> md) {
+        if (md == null || md.isEmpty()) {
+            return false;
+        }
+        return metaBool(md, "ambiguous", false)
+                || metaBool(md, "multiHop", false)
+                || metaBool(md, "contradiction", false);
+    }
+
+    private static boolean isSimpleQuery(Map<String, Object> md) {
+        if (md == null || md.isEmpty()) {
+            return false;
+        }
+        Object rawComplexity = md.get("complexity");
+        if (rawComplexity == null) {
+            rawComplexity = md.get("queryComplexity");
+        }
+        if (rawComplexity == null) {
+            return false;
+        }
+        return "SIMPLE".equalsIgnoreCase(String.valueOf(rawComplexity).trim());
     }
 
     @SuppressWarnings("unchecked")
