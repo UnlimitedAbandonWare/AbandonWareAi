@@ -35,9 +35,9 @@ public final class ChatFallbackPolicy {
         return !Set.of("0", "false", "no", "off").contains(raw.trim().toLowerCase(Locale.ROOT));
     }
 
-    /** Per-class same-route retry budget: 401/403 and 404 never retry the same route. */
+    /** Per-class same-route retry budget: 401/403/404/429 never retry the same route (429 pivots to alternate or stops). */
     public static int sameRouteRetries(LlmFailureClass failureClass) {
-        return failureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN ? 1 : 0;
+        return 0;
     }
 
     /** Failure classes that must block the route instead of failing over. */

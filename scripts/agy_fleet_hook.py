@@ -16,6 +16,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import central_exec_coordinator as coord  # noqa: E402
+from agy_native_policy import CARBON, HYDROGEN, evaluate_native_policy  # noqa: E402
 from demo1_vibe_skill_router import credential_intake_context  # noqa: E402
 from task_completion_gate import agy_intake_event, agy_key  # noqa: E402
 
@@ -360,6 +361,33 @@ def _try_checkpoint_reanchor(root: Path, event: dict, stem: str) -> dict | None:
     return None
 
 
+def _bounded_support(text: str, event: dict, yield_invocation: int) -> bool:
+    return bool(
+        yield_invocation == YIELD_INVOCATION and SUPPORT_SCOPE.search(text)
+        and not SUPPORT_EXCLUSION.search(text)
+        and not {"admin", "production"}.intersection(
+            str(event.get(field) or "").strip().lower() for field in ("access", "authority")
+        )
+        and str(event.get("riskTier") or event.get("risk") or "").strip().lower() != "high"
+    )
+
+
+def _explicit_codex_support(text: str, event: dict) -> bool:
+    mode = str(event.get("orchestratorMode") or os.environ.get("AWX_AGY_ORCHESTRATOR_MODE") or "").strip().lower()
+    return (mode in ("support", "codex-support")
+            or "[agy-support]" in _QUOTED_OR_CODE_SPAN_RE.sub("", text).lower()
+            or LOW_ADVISORY_OPT_IN.search(text) is not None
+            or _low_advisory_opt_in(text, event))
+
+
+def _native_policy_hint(policy: dict) -> str:
+    model = {CARBON: "Carbon", HYDROGEN: "Hydrogen"}.get(policy["requestedModel"], "Codex Desktop")
+    remaining = policy["remainingPct"]
+    quota = "unknown" if remaining is None else f"{remaining:g}% observed"
+    hydrogen = "" if policy["hydrogenAllowed"] else " Pause new Hydrogen work."
+    return f" Native preference: {model} (quota {quota}). Confirm in the official client.{hydrogen}"
+
+
 def managed_pre(root: Path, event: dict) -> dict:
     if os.environ.get("AWX_AGY_WORKER_ORIGIN") == "devin" or os.environ.get("AWX_AUTO_TRIGGER_DISABLE") == "1":
         return {}
@@ -379,6 +407,31 @@ def managed_pre(root: Path, event: dict) -> dict:
     if key is None:
         return {}
     stem = f"data/agent-handoff/devin-fleet/agy-{key[1][:24]}"
+    manifest = root / f"{stem}.fleet-progress.json"
+    manifest_exists = manifest.is_file()
+    user_text = _strip_compaction_wrappers(text)
+    conv_id = str(event.get("conversationId") or "").strip()
+    prompt_hash = hashlib.sha256((user_text or text).encode("utf-8", "ignore")).hexdigest()[:24]
+    yield_invocation = _risk_yield_invocation(user_text or text, event)
+    bounded_work = _bounded_support(user_text, event, yield_invocation)
+    codex_support = _explicit_codex_support(user_text, event)
+    agy_owned = _manifest_owned_by_agy(manifest) if manifest_exists else not codex_support
+    current_owner = "agy" if agy_owned else "codex"
+    policy = evaluate_native_policy(
+        event.get("nativeUsageObservation"), current_commander=current_owner, bounded_work=bounded_work,
+    )
+    transfer = current_owner == "agy" and policy["recommendedCommander"] == "codex"
+    pause_hydrogen = policy["reason"] == "shared_gemini_exhausted"
+    if (transfer or pause_hydrogen) and not (PROVIDER_DENIAL.search(text) or OPT_OUT.search(text)):
+        if invocation != 0 and not STRICT_UUID_RE.fullmatch(conv_id):
+            return {}
+        if _session_once_reserved(root, event, conv_id, policy["reason"], prompt_hash):
+            return {}
+        message = (
+            f"Codex Desktop recommended ({policy['reason']}). Keep existing runs and their IDs. "
+            "Send the existing campaign handoff and confirm receipt before creating new work. "
+        )
+        return {"injectSteps": [{"ephemeralMessage": message + _native_policy_hint(policy).strip()}]}
     reanchor = _try_checkpoint_reanchor(root, event, stem)
     if reanchor is not None:
         return reanchor
@@ -389,12 +442,8 @@ def managed_pre(root: Path, event: dict) -> dict:
                 "Do not replay 401/403/429. Keep the original receipt and report the blocked connection to Codex."}]}
     if OPT_OUT.search(text):
         return {}
-    manifest_exists = (root / f"{stem}.fleet-progress.json").is_file()
-    user_text = _strip_compaction_wrappers(text)
-    conv_id = str(event.get("conversationId") or "").strip()
-    prompt_hash = hashlib.sha256((user_text or text).encode("utf-8", "ignore")).hexdigest()[:24]
-    yield_invocation = _risk_yield_invocation(user_text or text, event)
-    ultra_direct = _ultra_all_rounder_active(root, stem, text, event)
+    ultra_direct = current_owner == "agy" and _ultra_all_rounder_active(root, stem, text, event)
+    native_lead = current_owner == "agy"
     effective_budget = MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES if ultra_direct else PROMPT_BUDGET_BYTES
     mid_turn_hold = (event.get("scopeChanged") is True or event.get("authorityMismatch") is True
                      or event.get("progressLost") is True)
@@ -404,18 +453,21 @@ def managed_pre(root: Path, event: dict) -> dict:
         # accumulate 200+ duplicate SYSTEM_MESSAGEs (~100KB bloat in d10); mid-turn holds always fire.
         if not mid_turn_hold and invocation > MAX_ADVISORY_YIELD_INVOCATION:
             return {}
-        if ultra_direct and not mid_turn_hold:
-            if invocation != 0 or _session_once_reserved(root, event, conv_id, "ultra-budget", prompt_hash):
+        if native_lead and not mid_turn_hold:
+            if invocation != 0 or _session_once_reserved(root, event, conv_id, "native-budget", prompt_hash):
                 return {}
-            message = ("Antigravity Main Orchestrator prompt-budget guard: persist long context to CAMPAIGN.md / "
-                       "agy_context_sentinel card and avoid pasting raw logs.")
+            message = (
+                "Keep the Antigravity commander and existing assignments. Record the latest directive, source hashes, "
+                "results and next check in CAMPAIGN.md or the agy_context_sentinel card. Continue within current scope."
+            )
+        elif native_lead:
+            message = (
+                "Pause new assignments while scope, authority or progress is reconciled. Keep current ownership "
+                "and original run IDs. Request Codex review or confirm receipt through the existing handoff."
+            )
         else:
             message = _yield_message(stem, manifest_exists=manifest_exists)
-    elif (yield_invocation == YIELD_INVOCATION and SUPPORT_SCOPE.search(text)
-          and not SUPPORT_EXCLUSION.search(text)
-          and not {"admin", "production"}.intersection(
-              str(event.get(field) or "").strip().lower() for field in ("access", "authority"))
-          and str(event.get("riskTier") or event.get("risk") or "").strip().lower() != "high"):
+    elif bounded_work:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "support-init", prompt_hash):
             return {}
         message = SUPPORT_MESSAGE
@@ -424,6 +476,16 @@ def managed_pre(root: Path, event: dict) -> dict:
             return {}
         message = ("Antigravity Main Orchestrator / Ultra all-rounder active (3 commanders + 5 SOL 6.2 + <=20 Devin within 28-unit cap): "
                    "drive continuous multi-wave patches under scoped lease, absorb Codex sub-dealer deltas, or bind/advance fleets via agy_fleet_launch.")
+    elif native_lead:
+        if invocation != 0 or _session_once_reserved(root, event, conv_id, "native-lead", prompt_hash):
+            return {}
+        hydrogen = ("Use Hydrogen for bounded independent work in the official client when available. "
+                    if policy["hydrogenAllowed"] else "")
+        message = (
+            f"Carbon owns new-work coordination. {hydrogen}Before registering work, check campaign:<id> for "
+            "an existing owner or pending handoff. Reuse that wave's manifest. For a new Carbon campaign use "
+            "execution_owner=agy, disjoint external assignments and an independent SOL reviewer."
+        )
     elif invocation == yield_invocation:
         if _session_once_reserved(root, event, conv_id, "codex-yield", prompt_hash):
             return {}
@@ -441,6 +503,8 @@ def managed_pre(root: Path, event: dict) -> dict:
             message = _low_advisory_message(stem, yield_invocation)
     else:
         return {}
+    if invocation == 0:
+        message += _native_policy_hint(policy)
     steps: list[dict] = [{"ephemeralMessage": message}]
     if invocation == 0 and STRICT_UUID_RE.fullmatch(str(event.get("conversationId") or "").strip()):
         try:
@@ -485,7 +549,9 @@ def build_session_banner(root: Path = ROOT) -> str:
     except Exception as exc:
         parts.insert(1, "env=unavailable(%s)." % exc.__class__.__name__)
 
-    parts.append("Antigravity leads continuous multi-wave campaigns; Codex handles surgical sub-dealer & bound handoffs.")
+    parts.append(
+        "Use the project native development policy: Carbon planning, Hydrogen scoped work, Codex Desktop handoff."
+    )
     return " ".join(parts)[:580]
 
 

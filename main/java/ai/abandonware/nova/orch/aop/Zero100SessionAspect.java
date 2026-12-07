@@ -2,6 +2,7 @@ package ai.abandonware.nova.orch.aop;
 
 import ai.abandonware.nova.config.Zero100EngineProperties;
 import ai.abandonware.nova.orch.timebudget.TimeBudgetGuard;
+import ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy;
 import ai.abandonware.nova.orch.zero100.Zero100BranchScheduler;
 import ai.abandonware.nova.orch.zero100.Zero100SessionRegistry;
 import com.example.lms.dto.ChatRequestDto;
@@ -114,8 +115,25 @@ public class Zero100SessionAspect {
                 TraceStore.put("zero100.timeBudget.budgetDebitsMs", schedule.budgetDebitsMs());
                 TraceStore.put("zero100.timeBudget.forceFallback", schedule.forceFallback());
                 TraceStore.put("zero100.timeBudget.cancelSignal", schedule.forceFallback());
+                TraceStore.put("zero100.timeBudget.feedbackScope", "next_request_learning");
+                var inFlightBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+                boolean inFlightExhausted = (inFlightBudget != null && inFlightBudget.expired())
+                        || slice.remainingSessionMs() == 0L;
+                TraceStore.put("zero100.timeBudget.preemptiveGuardActive", true);
+                TraceStore.put("zero100.timeBudget.preemptiveExhausted", inFlightExhausted);
+                if (inFlightExhausted) {
+                    TimeBudgetPivotPolicy.publishToTrace(
+                            TimeBudgetPivotPolicy.evaluate(TimeBudgetPivotPolicy.Input.builder()
+                                    .currentRoute(schedule.activeLane())
+                                    .elapsedMs(0L)
+                                    .budgetMs(Math.max(1L, slice.getWebTimeboxMs()))
+                                    .remainingMs(0L)
+                                    .build()),
+                            true);
+                }
                 if (schedule.forceFallback()) {
-                    TraceStore.put("zero100.timeBudget.forceFallback.reason", "previous_branch_penalty");
+                    TraceStore.put("zero100.timeBudget.forceFallback.reason",
+                            inFlightExhausted ? "parent_budget_exhausted" : "previous_branch_penalty");
                 }
                 TraceStore.put("zero100.queryBurst.max", schedule.queryBurstMax());
                 TraceStore.put("zero100.crossVerify.required", schedule.crossVerifyRequired());
@@ -195,6 +213,7 @@ public class Zero100SessionAspect {
         TraceStore.put("zero100.timeBudget.forceFallback", decision.forceFallback());
         TraceStore.put("zero100.timeBudget.cancelSignal", decision.forceFallback());
         TraceStore.put("zero100.timeBudget.reason", decision.reason());
+        TraceStore.put("zero100.timeBudget.causeClass", decision.causeClass());
         if (decision.forceFallback()) {
             TraceStore.put("zero100.timeBudget.forceFallback.reason", decision.reason());
         }

@@ -535,6 +535,26 @@ def _recommendation_text(user_text, index):
             selected = selected or re.match(r"\s*(?:을|를)?\s*(?:사용|선택|실행|호출)", suffix)
             return match.group() if selected else " "
         part = re.sub(r'"[^"\n]*"|(?<!\w)\'[^\'\n]*\'|`[^`\n]*`', quote, part)
+        # Goal-switch origin & non-propagation stripping: score the destination/target
+        # rather than the superseded origin ("switch from X to Y") or excluded leak source
+        # ("X 제약이 Y에 전파되지 않게" / "X 기능을 보존하되 Y").
+        part = re.sub(
+            r"\b(?:switch(?:ing)?|transition(?:ing)?|move|moving|pivot(?:ing)?|shift(?:ing)?)"
+            r"\s+(?:away\s+)?from\s+.+?\s+to\s+",
+            " ", part, flags=re.I)
+        part = re.sub(
+            r"\b(?:prevent|stop|keep|avoid)\s+.+?\s+(?:constraints?|limits?|rules?|policies|guidelines?)"
+            r"\s+from\s+(?:propagating|leaking|bleeding|spreading)\s+(?:into|to)\s+",
+            " ", part, flags=re.I)
+        part = re.sub(
+            r"(?:^|[\s,])[^\n,.!?;]+?(?:에서|로부터)\s+"
+            r"(?=.+?(?:으로|로)\s*(?:전환|스위칭|변경|이동|넘어가|바꿔))",
+            " ", part)
+        part = re.sub(r"[^\n,.!?;]+?\s*(?:보존|유지)하되\s*,?\s*", " ", part)
+        part = re.sub(
+            r"[^\n,.!?;]*?(?:제약|지침|규칙|한계|설정)(?:과\s*개발\s*지침)?(?:이|가)\s+"
+            r"([^\n,.!?;]+?)(?:에|으로|로)\s*(?:불필요하게\s*)?(?:전파|누수|영향|오염)[^\n,.!?;]*?(?:않게|않도록)\s*",
+            r"\1 ", part)
         if re.search(
                 r"\b(?:do\s+not|don't|never|avoid|exclude|without)\b|"
                 r"^\s*(?:not\b|instead\s+of)|\b(?:forbidden|prohibited)\b|"

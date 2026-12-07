@@ -1,0 +1,27 @@
+# Devin 20-Worker Fleet Harvest Summary (agy-reward-time-budget-20261207)
+
+- Model: `swe-2-1-max` (Free tier verified via `swe21_policy.py`, `paidFallbackBlocked=true`)
+- Counts: Assigned=20, Started=20, Returned=20 (`DONE`=19, `PARTIAL/NEEDS_CONFIRM`=1), Supervisor-Accepted(`PASS`)=18, `UNKNOWN`(archived pre-verify)=1 (`D01`), `PARTIAL`=1 (`D18`)
+
+| Slot | Run ID | State | Acceptance | Steps / Tool Calls | Summary |
+|---|---|---|---|---|---|
+| D01 | `20261207-103619-d01-active-source-and-call-site-881825` | DONE | UNKNOWN | 40 / 24 | Mapped all 13 requested classes with bean/static status, direct callers, activation verdicts, and config gates; required existence acceptance passed. |
+| D02 | `20261207-103658-d02-reward-scoring-and-rl-preser-7f9993` | DONE | PASS | 34 / 45 | Verified TranslationMemory reward, train_rag quality gating, and CFVM reward/weight signals are distinct in scale and meaning; derived time-budget policy must e |
+| D03 | `20261207-103634-d03-timebudget-parent-propagatio-40382d` | DONE | PASS | 31 / 41 | Audit confirmed FallbackAwareChatModel.java:206 and LlmRouterAspect.java:649-650 create detached untilNanoDeadline budgets where parent.cappedTo is required whe |
+| D04 | `20261207-103638-d04-zero100-scheduler-and-timebu-597406` | DONE | PASS | 32 / 19 | Confirmed post-proceed finally feedback, exact-zero remainingMs boundary gap, and 100ms timebox floor; required search passed. |
+| D05 | `20261207-103702-d05-llmrouterbandit-reward-and-4-7a875a` | DONE | PASS | 31 / 31 | Verified 429/Retry-After, auth demotion, neutral cancellation, soft timeout cooldown, and binary UCB reward semantics with source and test evidence. |
+| D06 | `20261207-103643-d06-rag-expansion-marginal-utili-a27786` | DONE | PASS | 62 / 82 | Clean seam is split: provisional control at each BFS level boundary and exact reward measurement after final Self-Ask top-N conversion before Tavily; current ca |
+| D07 | `20261207-103726-d07-8-state-pivot-anti-oscillati-737d8d` | DONE | PASS | 36 / 55 | Read-only D07 edge-case vector spec completed for the 8 pivot states, anti-oscillation, evidence survival, and cancellation/late-response boundaries; acceptance |
+| D08 | `20261207-103730-d08-parallel-execution-cumulativ-53a2eb` | DONE | PASS | 50 / 80 | Documented cappedTo inheritance, wall-clock vs cumulative worker-ms separation, and the existing but unwired request/evidence reward-dedupe primitive. |
+| D09 | `20261207-103647-d09-homepage-answerexecutiontrac-aba1dd` | DONE | PASS | 64 / 37 | Read-only verification complete: required timeBudget policy receipt/projection contract is present; acceptance PASS; adjacent live producer constructor mismatch |
+| D10 | `20261207-103707-d10-live-18180-chat-surface-and-f043ee` | DONE | PASS | 40 / 42 | Live 18180 /chat serves the projected chat-ui surface with the requested scripts, budget meta 600000, SELF_ASK selected, and owner-scoped settings preservation  |
+| D11 | `20261207-103624-d11-dynamic-time-budget-advisor-19e9f4` | DONE | PASS | 26 / 26 | Read-only audit completed; exact backward-compatible deadline and parent-budget contracts documented. |
+| D12 | `20261207-103711-d12-repeated-failure-vs-reconver-8a7f39` | DONE | PASS | 45 / 32 | Read-only analysis completed: current advisor inflates budgets solely by failure count; exact hard-stop and bounded reconvergence rules are defined in result.md |
+| D13 | `20261207-103630-d13-agent-skill-inventory-and-no-000438` | DONE | PASS | 0 / 0 | No live pivot/deadline/adaptive skill duplication; compaction and agy fleet commander have complementary non-duplicate boundaries, with stale adaptive-rule-lab  |
+| D14 | `20261207-103734-d14-context-pollution-detection-b50897` | DONE | PASS | 91 / 74 | ATIF compaction triggers verified; exact 10-field anti-pollution packet and parent-budget helper exist, but rebalancer COMPACT_AND_RESPAWN is not wired to them. |
+| D15 | `20261207-103738-d15-slot-replacement-coordinator-7c1f49` | DONE | PASS | 43 / 50 | replacement is PID/lease gated and preserves postimage artifacts, but parent time-budget inheritance is absent; successor claim gets fresh fixed 2700s TTL |
+| D16 | `20261207-103747-d16-multi-budget-and-parallelism-28fe9d` | DONE | PASS | 68 / 64 | Designed a deterministic five-workload multi-budget/parallelism scaling experiment that reuses the ablation, pacing/hazard, and reward-time-budget primitives wh |
+| D17 | `20261207-103715-d17-skill-auto-selection-routing-d1838e` | DONE | PASS | 29 / 18 | Acceptance PASS; reward-pivot routing currently fires only on explicit pivot terminology — natural multi-agent/long-loop/repeated-failure/marginal-budget signal |
+| D18 | `20261207-103743-d18-java-17-spring-boot-graceful-67e592` | NEEDS_CONFIRM | FAIL | 22 / 24 | Read-only audit completed; exact acceptance command fails because codex_safe_search requires a directory, while supported search evidence confirms LangChain4j m |
+| D19 | `20261207-103722-d19-work-a-vs-work-b-runtime-con-d2795d` | DONE | PASS | 84 / 99 | Acceptance PASS; strict Work A/B runtime, config, and path separation confirmed, with aligned 8-action/10-cause terminology across active Java/JS/Python impleme |
+| D20 | `20261207-103654-d20-11-mandatory-counterexamples-617fd9` | DONE | PASS | 19 / 5 | Mapped all 11 mandatory reward/time-budget counterexamples to concrete existing anchors and required JUnit, Node, and Pytest assertions in result.md. |

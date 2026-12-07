@@ -52,6 +52,7 @@ test('default server budget leaves response time inside the client deadline', as
   });
   c.setMessage('synthetic budget fixture'); await c.submit();
   assert.equal(sent.headers['X-Budget-Ms'], '80000');
+  assert.equal(sent.headers['X-Awx-Surface'], 'meta-rayban-display');
   assert.equal(clientDeadline, 90000);
   assert.equal(clientDeadline - Number(sent.headers['X-Budget-Ms']), 10000);
 });

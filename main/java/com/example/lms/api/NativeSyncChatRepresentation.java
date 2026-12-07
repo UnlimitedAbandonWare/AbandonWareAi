@@ -207,7 +207,7 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
     }
 
     static boolean isDabark(HttpServletRequest request) {
-        return "dabark".equals(request.getHeader(AGENT_ID_HEADER));
+        return "dabark".equalsIgnoreCase(request.getHeader(AGENT_ID_HEADER));
     }
 
     static boolean requested(HttpServletRequest request) {
@@ -227,6 +227,11 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
         if (agents != null && agents.hasMoreElements()) {
             agents.nextElement();
             if (agents.hasMoreElements()) throw invalidRequest(request);
+        }
+        var surfaceHeaders = request.getHeaders("X-Awx-Surface");
+        if (surfaceHeaders != null && surfaceHeaders.hasMoreElements()) {
+            surfaceHeaders.nextElement();
+            if (surfaceHeaders.hasMoreElements()) throw invalidRequest(request);
         }
         if (!requested(request)) throw invalidRequest(request);
         boolean customAgent = G2OwnerTokenIngress.verifiedCustomAgent(request);
@@ -254,23 +259,27 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
                 // Existing native sync keeps its configured answer window.
                 TimeBudgetContext.set(new TimeBudget(24_000L));
             }
+            com.example.lms.device.DeviceSurfaceProfile nativeSurfaceProfile = resolveAuthenticatedNativeSurface(request, dabark, customAgent);
             if (request.getAttribute(G2_MANAGER) instanceof G2ConversationManager manager) {
                 String session = G2ConversationMemory.sessionKey(credentialId, dabark);
-                var managed = customAgent ? manager.answerGrounded(session, effective) : manager.answer(session, effective);
+                com.example.lms.g2.agent.cli.G2CliBackend.Answer managed;
+                if (customAgent) {
+                    managed = manager.answerGrounded(session, effective);
+                } else if (nativeSurfaceProfile != null) {
+                    managed = manager.answer(session, effective, nativeSurfaceProfile);
+                    if (managed == null) managed = manager.answer(session, effective);
+                } else {
+                    managed = manager.answer(session, effective);
+                }
                 answer = new G2AgentAnswerPipeline.Result(managed.content(), managed.usedEvidenceIds(), Map.of(), Map.of(),
                         managed.fallbackReason(), managed.model());
             } else if (customAgent) {
                 answer = pipeline.answer(effective);
+            } else if (nativeSurfaceProfile != null) {
+                G2AgentAnswerPipeline.Result surfaced = pipeline.answer(effective, nativeSurfaceProfile);
+                answer = surfaced != null ? surfaced : pipeline.answer(effective);
             } else {
-                DeviceSurfaceRegistry registry = sharedSurfaceRegistry != null
-                        ? sharedSurfaceRegistry : DeviceSurfaceRegistry.defaultRegistry();
-                DeviceSurfaceAdapter surface = registry.resolve(request);
-                if (surface.profile().kind() != DeviceSurfaceKind.EVEN_G2) {
-                    G2AgentAnswerPipeline.Result surfaced = pipeline.answer(effective, surface.profile());
-                    answer = surfaced != null ? surfaced : pipeline.answer(effective);
-                } else {
-                    answer = pipeline.answer(effective);
-                }
+                answer = pipeline.answer(effective);
             }
         } finally {
             if (previous == null) TimeBudgetContext.clear(); else TimeBudgetContext.set(previous);
@@ -285,6 +294,28 @@ public final class NativeSyncChatRepresentation extends RequestBodyAdviceAdapter
                 Instant.now().getEpochSecond(), model);
         return new Completion(response, EvenAgentChatContract.toResponse(
                 EvenAgentChatContract.CompletionState.COMPLETED, answer.content(), null, metadata));
+    }
+
+    private static com.example.lms.device.DeviceSurfaceProfile resolveAuthenticatedNativeSurface(
+            HttpServletRequest request, boolean dabark, boolean customAgent) {
+        if (customAgent) {
+            return null;
+        }
+        DeviceSurfaceRegistry registry = sharedSurfaceRegistry != null
+                ? sharedSurfaceRegistry : DeviceSurfaceRegistry.defaultRegistry();
+        if (dabark) {
+            return registry.findById("smartphone-dabark").map(DeviceSurfaceAdapter::profile).orElse(null);
+        }
+        DeviceSurfaceAdapter resolved = registry.resolve(request);
+        if (resolved == null || resolved.profile() == null
+                || resolved.profile().kind() == DeviceSurfaceKind.EVEN_G2) {
+            return null;
+        }
+        // Prevent unverified X-Awx-Surface headers from elevating a G2 token to URL/rich surfaces.
+        if (resolved.profile().allowUrls() || resolved.profile().supportsRichMarkdown()) {
+            return null;
+        }
+        return resolved.profile();
     }
 
     private static ChatResponseDto saveVoiceDraft(HttpServletRequest request, String credentialId,

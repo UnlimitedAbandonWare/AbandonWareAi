@@ -2212,12 +2212,22 @@ public class FactVerifierService {
                 .systemInstruction(stage)
                 .userQuery(body)
                 .build();
-        String renderedCountKey = "prompt.searchEvidenceRenderedCount";
-        Object answerEvidenceCount = TraceStore.get(renderedCountKey);
+        return withAnswerEvidenceReceipt(() -> promptBuilder.build(ctx));
+    }
+
+    // The generic prompt path resets these fields before it returns its plain system/user text.
+    private static final List<String> ANSWER_RENDER_FACTS = List.of(
+            "prompt.searchEvidenceRenderedCount", "promptBuilder.evidenceEmpty",
+            "prompt.sessionMemory.assignmentRecognized", "prompt.sessionMemory.assignmentHashes",
+            "prompt.sessionMemory.precedenceRendered");
+
+    private static <T> T withAnswerEvidenceReceipt(java.util.function.Supplier<T> action) {
+        Map<String, Object> answerFacts = new HashMap<>();
+        ANSWER_RENDER_FACTS.forEach(key -> answerFacts.put(key, TraceStore.get(key)));
         try {
-            return promptBuilder.build(ctx);
+            return action.get();
         } finally {
-            TraceStore.put(renderedCountKey, answerEvidenceCount);
+            answerFacts.forEach(TraceStore::put);
         }
     }
 
@@ -3281,7 +3291,8 @@ public class FactVerifierService {
 
     private List<String> extractEntities(String text) {
         if (entityExtractor != null) {
-            return withinVerifierStage(400L, 4, () -> entityExtractor.extract(text));
+            return withinVerifierStage(400L, 4,
+                    () -> withAnswerEvidenceReceipt(() -> entityExtractor.extract(text)));
         }
         List<String> out = new ArrayList<>();
         if (text == null || text.isBlank()) return out;

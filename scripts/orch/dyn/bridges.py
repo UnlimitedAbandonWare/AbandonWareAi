@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.agy_native_policy import native_model_excluded  # noqa: E402
 from scripts.devin_free_model_policy import managed_model_id  # noqa: E402
 from scripts.orch.contracts import (  # noqa: E402
     AgentCapabilityProfile,
@@ -82,7 +83,7 @@ def _role_routes(tasks: list[dict[str, Any]], catalog_path: Path) -> dict[str, A
     for index, raw in enumerate(tasks):
         task = TaskDescriptor.normalize(raw, index)
         managed = raw.get("model") or managed_model_id()
-        if managed in ("auto", "default"):
+        if managed in ("auto", "default") or native_model_excluded(managed):
             managed = managed_model_id()
         triage = next((model for model in _TRIAGE_MODELS if model in available), managed)
         needs_architect = task.difficulty == "high" or task.repeated_failures > 0
@@ -138,9 +139,11 @@ def _load_profiles_map(store_path: Path | None, primary_model: str) -> dict[str,
     profs = _default_profiles(primary_model)
     if store_path is not None and Path(store_path).is_file():
         store = CapabilityStore(store_path=Path(store_path))
-        for p in store.all_profiles():
-            if p.task_class == "all" and not adaptive_allocator.is_placeholder_model(p.model):
-                profs[p.agent_id] = p
+        for profile in store.all_profiles():
+            if (profile.task_class == "all"
+                    and not adaptive_allocator.is_placeholder_model(profile.model)
+                    and not native_model_excluded(profile.agent_id, f"{profile.agent_family}:{profile.model}")):
+                profs[profile.agent_id] = profile
     return profs
 
 
@@ -500,6 +503,25 @@ def _top_agent_note(obs: list[TelemetryObservation]) -> str:
     return max(by_agent, key=lambda a: (sum(by_agent[a]) / len(by_agent[a]), len(by_agent[a]))) if by_agent else obs[0].agent_id
 
 
+def _capability_memory_note(obs: list[TelemetryObservation]) -> dict[str, Any]:
+    count = len(obs)
+    top = _top_agent_note(obs)
+    rate = sum(o.censor_kind == "rate_limit" for o in obs) / count
+    evidence, sessions, explicit = _evidence_and_sessions(obs)
+    middle = count // 2
+    return {
+        "targetId": _safe_target("note.capability_telemetry_digest"), "kind": "shared_memory_note", "beforeRevision": 1,
+        "proposal": {
+            "note": f"Observed {count} runs; top_agent={top}; rl_rate={rate:.2f}.",
+            "topAgent": top, "observationCount": count,
+        },
+        "evidenceIds": evidence, "sessionIds": sessions,
+        "controlHash": _sha16([o.to_dict() for o in obs[:middle]]),
+        "canaryHash": _sha16([o.to_dict() for o in obs[middle:]]),
+        "primaryMetric": "completion_rate", "explicitCorrection": explicit, "score": 1.4,
+    }
+
+
 def emit_capability_prescriptions(obs: list[TelemetryObservation]) -> list[dict[str, Any]]:
     """Emit 3-zone-safe fluid_parameter/skill_health_advisory/shared_memory_note proposals."""
     if not obs:
@@ -526,14 +548,9 @@ def emit_capability_prescriptions(obs: list[TelemetryObservation]) -> list[dict[
             "evidenceIds": ev_ids, "sessionIds": sess_ids, "controlHash": ctrl_h, "canaryHash": can_h,
             "primaryMetric": "token_efficiency", "explicitCorrection": explicit, "score": round(1.8 + loop_rate, 3),
         })
-    if n >= 3:
-        top = _top_agent_note(obs)
-        proposals.append({
-            "targetId": _safe_target("note.capability_telemetry_digest"), "kind": "shared_memory_note", "beforeRevision": 1,
-            "proposal": {"note": f"Observed {n} runs; top_agent={top}; rl_rate={rl_rate:.2f}.", "topAgent": top, "observationCount": n},
-            "evidenceIds": ev_ids, "sessionIds": sess_ids, "controlHash": ctrl_h, "canaryHash": can_h,
-            "primaryMetric": "completion_rate", "explicitCorrection": explicit, "score": 1.4,
-        })
+    eligible = [o for o in obs if not native_model_excluded(o.agent_id, f"{o.source_kind}:{o.model}")]
+    if len(eligible) >= 3:
+        proposals.append(_capability_memory_note(eligible))
     return proposals
 
 

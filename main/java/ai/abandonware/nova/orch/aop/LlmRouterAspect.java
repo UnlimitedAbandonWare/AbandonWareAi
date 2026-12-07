@@ -646,8 +646,11 @@ public class LlmRouterAspect {
                 try {
                     TraceStore.put("llm.gateway.preselectionFallbackCount", 0L);
                     if (!com.example.lms.service.chat.ChatRunExecutionContext.isAcceptedExecution()) {
-                        TimeBudgetContext.set(TimeBudget.untilNanoDeadline(System.nanoTime()
-                                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, allowed))));
+                        TimeBudget bounded = prior != null
+                                ? prior.cappedTo(Math.max(0L, allowed))
+                                : TimeBudget.untilNanoDeadline(System.nanoTime()
+                                        + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, allowed)));
+                        TimeBudgetContext.set(bounded);
                     }
                     return invokeDelegate(
                             routeWithGateway(original, ca, new java.util.LinkedHashSet<>(), boundedPrimary, original, protocol),

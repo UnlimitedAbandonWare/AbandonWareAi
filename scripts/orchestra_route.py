@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 from orchestra_signal import (
-    GIT_MEMORY_RESTORE_REQUIRED, _assert_unchanged, _atomic_write,
+    GIT_MEMORY_RESTORE_REQUIRED, NATIVE_WRITE_ROLES, _assert_unchanged, _atomic_write,
     git_memory_only, read_signal_snapshot, signal_lock,
 )
 
@@ -264,7 +264,7 @@ def overlap_warnings(root, store, sig):
                                  "otherFrom": other.get("from"),
                                  "otherStatus": other.get("status"),
                                  **({"otherNativeDirect": True} if isinstance(native, dict)
-                                    and native.get("role") == "direct" else {}),
+                                    and native.get("role") in NATIVE_WRITE_ROLES else {}),
                                  "files": hits,
                                  "suggestion": "같은 줄기로 묶거나 순서 정하기"})
     return warnings

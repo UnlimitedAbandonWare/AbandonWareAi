@@ -36,7 +36,7 @@ SCHEMA = "awx.auto-trigger-engine.v1"
 DEDUPE_TTL_SEC = 4.0
 MAX_HOOK_BYTES = 379
 
-CODE_FENCE_RE = re.compile(r"```.*?```|<<<REQUEST.*?REQUEST>>>", re.S)
+CODE_FENCE_RE = re.compile(r"`{3,}.*?`{3,}|~{3,}.*?~{3,}|<<<REQUEST.*?REQUEST>>>", re.S)
 SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{16,}|\bAIza[0-9A-Za-z_-]{20,}|"
     r"\bgh[pousr]_[A-Za-z0-9]{16,}|(?i:authorization\s*:\s*bearer\s+[A-Za-z0-9._~+/=-]{8,})|"
@@ -52,9 +52,63 @@ BUILD_FAIL_RE = re.compile(
     r"(?:빌드|컴파일|Gradle).{0,18}(?:실패|에러|오류\s*로그)",
     re.I,
 )
+HARD_PORT_BIND_ERROR_RE = re.compile(
+    r"\b(?:EADDRINUSE|BindException|Address already in use)\b",
+    re.I,
+)
+LOCAL_NEG_BIND_PREFIX_RE = re.compile(
+    r"\b(?:no|without|zero|not|never)\s+(?:(?:any|port|socket|bind)\s+){0,2}$",
+    re.I,
+)
+LOCAL_NEG_BIND_SUFFIX_RE = re.compile(
+    r"^\s*(?:[:=]?\s*(?:없음|없다|아님|없이|0\b|none\b|false\b)|observed\s+none\b)",
+    re.I,
+)
 PORT_CONFLICT_RE = re.compile(
-    r"\b(?:EADDRINUSE|BindException|Address already in use|port\s+(\d{2,5})\s+(?:is\s+)?(?:in use|busy|occupied|conflict))|"
-    r"(?:포트|port)\s*(\d{2,5})?.{0,20}(?:충돌|점유|사용\s*중|이미\s*열려)",
+    r"\bport\s+(\d{2,5})\s+(?:is\s+(?!not\b)|does\s+(?!not\b)|has\s+(?!no\b))?(?:already\s+)?(?:in\s+use|busy|occupied|conflict(?:ing)?)\b"
+    r"(?!\s*[:=]?\s*(?:none|free|clear|0\b|false\b))|"
+    r"(?:포트|port)\s*(\d{2,5})?(?:(?!(?:포트|port)\b)[^\n.!?;,]){0,20}?"
+    r"(?:충돌(?!\s*(?:[:=]?\s*(?:없음|없다|없고|없어|아님|아니다|없이|방지|0\b|none\b|false\b)|"
+    r"하지\s*않|안\s*(?:남|나|생김|발생)|되지\s*않|발생하지\s*않))|"
+    r"(?<!정상\s)(?<!정상적으로\s)사용\s*중(?!\s*(?:아님|아니다|이지\s*않|(?:이고|이며|,)?\s*(?:health\b|HTTP\s*200|정상)))|"
+    r"이미\s*열려(?!\s*(?:있지\s*않|있고.{0,36}(?:200|정상|ok\b|healthy\b)|있음(?:\s*\(정상\))?$)))|"
+    r"(?:포트|port)\s*(\d{2,5})\s*점유(?!\s*(?:없음|없다|없고|아님|하지\s*않|되지\s*않|도\s*구별))",
+    re.I,
+)
+POLICY_PORT_GUARD_RE = re.compile(
+    r"포트\s*점유도\s*구별|중복\s*실행하거나\s*재시작하지\s*마십시오|\b(?:not|never)\s+(?:in\s+use|busy|occupied|conflicting)\b|\bdoes\s+not\s+conflict\b",
+    re.I,
+)
+_RISK_NEG_BARRIER = (
+    r"(?!and\b|or\b|but\b|yet\b|so\b|nor\b|however\b|still\b|though\b|although\b|whereas\b|except\b|"
+    r"because\b|due\b|after\b|before\b|when\b|while\b|if\b|unless\b|until\b|since\b|despite\b|during\b|"
+    r"on\b|in\b|at\b|from\b|with\b|by\b|for\b|to\b|of\b|into\b|onto\b|over\b|under\b|through\b|about\b|against\b|between\b|among\b|"
+    r"that\b|which\b|where\b|is\b|are\b|was\b|were\b|be\b|been\b|being\b|has\b|have\b|had\b|do\b|does\b|did\b|"
+    r"can\b|could\b|will\b|would\b|shall\b|should\b|may\b|might\b|must\b|"
+    r"restart\w*\b|retry\w*\b|change\w*\b|deploy\w*\b|patch\w*\b|action\w*\b|logs?\b|errors?\b|warnings?\b|failures?\b|crashes?\b|timeouts?\b)"
+)
+_RISK_MOD_WORDS = rf"(?:{_RISK_NEG_BARRIER}[a-z0-9_-]+\s+){{0,2}}"
+_ABSENCE_HEADS = (
+    rf"(?:{_RISK_MOD_WORDS}(?:evidence|signs?|indications?|traces?|records?|reports?|proof|symptoms?|"
+    r"occurrences?|instances?|risks?|chances?|possibility|observations?|findings?|presence|signals?|hints?)"
+    r"\s+of\s+(?:a\s+|an\s+|any\s+|the\s+)?)?"
+)
+NEGATED_RISK_PHRASE_RE = re.compile(
+    rf"\b(?:no|without|zero|neither|lack\s+of|absence\s+of)\s+(?:any\s+)?{_ABSENCE_HEADS}"
+    rf"{_RISK_MOD_WORDS}"
+    r"(?:contradict\w*|conflict\w*|ambig\w*)\b|"
+    r"\b(?:does|do|did|is|are|was|were|has|have|had|will|would|can|could|should)\s+not\s+(?:have\s+(?:any\s+)?)?"
+    r"(?:contradict\w*|conflict\w*|ambig\w*)\b|"
+    r"\bnot\s+(?:contradict\w*|conflict\w*|ambig\w*)\b|"
+    r"\b(?:contradict\w*|conflict\w*|ambig\w*)\s*[:=]\s*(?:none|false|0|clear|free)\b|"
+    r"안\s*(?:충돌|모순|상충)\w*|"
+    r"(?:반례|모순|상충|충돌|회귀)(?:의\s*(?:명확한\s*|뚜렷한\s*)?(?:근거|징후|흔적|증거))?(?:이|가|은|는|도)?\s*[:=]?\s*"
+    r"(?:없음|없다|없고|없어|아님|아니다|없이|방지|0\b|하지\s*않\w*|되지\s*않\w*|발생하지\s*않\w*|일어나지\s*않\w*|나타나지\s*않\w*|"
+    r"안\s*(?:남|나|생김|발생\w*|함|해)|관측되지\s*않\w*|발견되지\s*않\w*|확인되지\s*않\w*)",
+    re.I,
+)
+HIGH_CONFLICT_RISK_RE = re.compile(
+    r"\b(?:contradict\w*|conflict\w*|ambig\w*)\b|반례|모순|상충|충돌|아키텍처|회귀|보안|overdrive|clamp|self-?ask",
     re.I,
 )
 SERVER_FAULT_RE = re.compile(
@@ -81,6 +135,11 @@ CONTINUITY_RE = re.compile(
     r"컨텍스트\s*(?:압축|최적화|오염|누적)|작업\s*연속성)",
     re.I,
 )
+REWARD_BUDGET_PIVOT_RE = re.compile(
+    r"\b(?:reward[_ -]?time[_ -]?budget|marginal[_ -]?utility\s+pivot|sunk[_ -]?cost\s+pivot|budget\s+overrun\s+pivot)\b|"
+    r"(?:보상.{0,12}시간\s*예산|한계\s*효용.{0,12}(?:피벗|전환|판단)|반복\s*실패.{0,14}예산\s*(?:확대|과투입)|매몰\s*비용.{0,12}(?:전환|피벗|차단))",
+    re.I,
+)
 SOURCE_EDIT_RE = re.compile(
     r"\b(?:patch|implement|fix|refactor|edit|modify|update)\b|"
     r"(?:소스|코드|함수|클래스|버그|기능).{0,18}(?:수정|패치|구현|개선|고쳐|변경)",
@@ -96,6 +155,45 @@ OPT_OUT_RE = re.compile(r"\[(?:no-auto|no-trigger)\]|\bAWX_AUTO_TRIGGER_DISABLE\
 def _strip_noise(text: str) -> str:
     cleaned = CODE_FENCE_RE.sub(" ", str(text or ""))
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _has_port_conflict(raw_text: str) -> str | None:
+    """Return conflicted port string (or 'default') when any sub-clause reports an actual port conflict."""
+    unscoped = CODE_FENCE_RE.sub(" ", str(raw_text or ""))
+    clauses = [
+        re.sub(r"\s+", " ", c).strip()
+        for c in re.split(
+            r"[.!?\n;,]+|\s+(?:그리고|그러나|하지만|반면|한편|and|but|while|whereas|although|though)\s+",
+            unscoped,
+            flags=re.I,
+        )
+        if c.strip()
+    ]
+    for clause in clauses:
+        for bm in HARD_PORT_BIND_ERROR_RE.finditer(clause):
+            prefix = clause[max(0, bm.start() - 32):bm.start()]
+            suffix = clause[bm.end():bm.end() + 24]
+            next_neg = re.search(r"\b(?:no|without|zero|not|never)\b|(?:포트|port)\b", suffix, re.I)
+            if next_neg:
+                suffix = suffix[:next_neg.start()]
+            if LOCAL_NEG_BIND_PREFIX_RE.search(prefix) or LOCAL_NEG_BIND_SUFFIX_RE.search(suffix):
+                continue
+            pm = PORT_NUM_RE.search(clause[bm.start():]) or PORT_NUM_RE.search(clause[:bm.start()])
+            return pm.group(1) if pm else "default"
+        for m in PORT_CONFLICT_RE.finditer(clause):
+            tail = clause[m.end():m.end() + 24]
+            next_port = re.search(r"(?:포트|port)\b", tail, re.I)
+            if next_port:
+                tail = tail[:next_port.start()]
+            local_window = m.group(0) + tail
+            if POLICY_PORT_GUARD_RE.search(local_window):
+                continue
+            for grp in m.groups():
+                if grp and grp.isdigit():
+                    return grp
+            pm = PORT_NUM_RE.search(m.group(0)) or PORT_NUM_RE.search(clause[m.start():]) or PORT_NUM_RE.search(clause[:m.start()])
+            return pm.group(1) if pm else "default"
+    return None
 
 
 def _is_child_worker(env: dict[str, str] | None = None) -> tuple[bool, str]:
@@ -476,9 +574,10 @@ def evaluate_trigger(
         scenarios.append("build_error_triage")
         commands.append("python -B tools/build_error_miner.py <gradle.log>")
 
-    if PORT_CONFLICT_RE.search(clean):
+    matched_conflict_port = _has_port_conflict(text)
+    if matched_conflict_port is not None:
         scenarios.append("port_conflict")
-        p_arg = ports[0] if ports else "18180"
+        p_arg = matched_conflict_port if matched_conflict_port != "default" else (ports[0] if ports else "18180")
         commands.append(f"python -B scripts/codex_triage_cli.py ports who-owns {p_arg}")
         if client == "agy":
             commands.append(f"agy_turn_cockpit(focus='eye:server-guard:{p_arg}', check_live=True)")
@@ -498,6 +597,12 @@ def evaluate_trigger(
         commands.append("python -B scripts/subagent_router.py health")
         if client == "agy":
             commands.append("agy_fleet_rebalance(manifest_path=..., apply=False)")
+
+    if REWARD_BUDGET_PIVOT_RE.search(clean):
+        scenarios.append("reward_time_budget_pivot")
+        commands.append("python -B scripts/deadline_scope_guard.py --json")
+        if primary_skill in ("", "demo1-vibe-max-agency", "demo1-cross-subsystem-guard"):
+            primary_skill = "demo1-reward-time-budget-pivot"
 
     if CONTINUITY_RE.search(clean):
         scenarios.append("session_continuity_handoff")
@@ -535,10 +640,25 @@ def evaluate_trigger(
     # Step 6: Focused verification commands
     verify_cmds = map_focused_verification(root, paths)
 
-    # Step 3/7: Agent mix & compact hook hint synthesis
+    # Step 3/7: Agent mix, conditional review/Self-Ask/guard gates & compact hook hint synthesis
     lane = _select_agent_lane(clean, paths)
+    risk_scrubbed = NEGATED_RISK_PHRASE_RE.sub(" ", clean)
+    high_conflict_or_risk = bool(
+        HIGH_CONFLICT_RISK_RE.search(risk_scrubbed)
+        or len(paths) >= 3
+        or any(p.startswith("main/java/") for p in paths)
+    )
+    conditional_gates = {
+        "selfAskMode": "BYPASS_REUSE_VERIFIED" if verified_reuse else ("CONDITIONAL_TRIAD" if high_conflict_or_risk else "SKIP_CLEAR_DIRECT"),
+        "codeReviewMode": (
+            "SKIP_NO_SOURCE_EDIT"
+            if not (SOURCE_EDIT_RE.search(clean) or paths)
+            else ("INDEPENDENT_SOL_VERIFIER" if high_conflict_or_risk else "FOCUSED_SELF_VERIFY")
+        ),
+        "overdriveClampMode": "CONDITIONAL_ON_SPARSE_OR_SKEW" if high_conflict_or_risk else "BYPASS_NORMAL_POOL",
+    }
     if lane["owner"] == "agy-main-orchestrator" and "multi_wave_campaign" not in scenarios:
-        scenarios.append("multi_wave_campaign")
+        scenarios.insert(0, "multi_wave_campaign")
     if not scenarios and intent_id in ("fallback", "general", "") and not bm25_hit:
         return {
             "schema": SCHEMA,
@@ -596,6 +716,7 @@ def evaluate_trigger(
         "verifiedReceiptReuse": verified_reuse,
         "bm25ToolLesson": bm25_hit,
         "agentAllocation": lane,
+        "conditionalGates": conditional_gates,
         "recommendedCommands": commands,
         "focusedVerification": verify_cmds,
         "envDown": env_down,

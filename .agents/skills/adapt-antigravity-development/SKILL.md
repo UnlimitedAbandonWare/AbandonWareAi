@@ -15,9 +15,9 @@ Use this thin connection skill when running or resuming development cycles in **
 
 ## 2. Customization Discovery, Precedence & Storage Boundaries
 
-- **Discovery Precedence**: Workspace `.agents/skills/<name>/SKILL.md` (with `.agent/skills` legacy compatibility) overrides global `~/.gemini/antigravity/skills/<name>/SKILL.md` and built-in skills of the same `name`.
+- **Discovery**: Antigravity App discovers workspace `.agents/skills/<name>/SKILL.md` up to the repository root and global `~/.gemini/config/skills/<name>/SKILL.md`. The legacy `~/.gemini/antigravity/skills/` applies to the standalone IDE. Confirm the active skill in the installed client. [Official skill locations](https://antigravity.google/docs/skills/#antigravity-app-skill-locations)
 - **Cumulative Rules & Token Budget**: `always_on` rules share Antigravity's `20,000`-token `defaultRulesBudget` (`24,000` bytes per file). Over-budget root rules (`AGENTS.md`) are demoted to file-path pointers — keep `.agents/rules/*.md` concise and store episodic logs in on-demand indexes (`data/agent-handoff/grokbot/sessions_index.json`).
-- **Platform Separation**: ChatGPT personal skills/memory, Antigravity local workspace/global files, and product `/chat` RAG memory are separate stores. Never assume cross-platform sync without reading the local target file; do not claim CLI-only `/skills reload` as a Desktop UI command.
+- **Platform Separation**: GPT Pro web personal skills and memory, Antigravity local sessions, Codex Desktop journals, project rules, and product `/chat` memory each have their own storage. Inspect the exact client before claiming a skill loaded. If GPT Pro web skills are inaccessible, record them as unobserved and use the local policy and verification evidence for a correction brief.
 - **Verification**: Validate edited skills with `python -B scripts/skill_frontmatter_lint.py` and confirm discovery -> selection -> task application separately from file creation.
 
 ## 3. Execution, Scoped Memory & Currency Cycle
@@ -27,8 +27,8 @@ Use this thin connection skill when running or resuming development cycles in **
    - Reuse [task_context.py](../../../scripts/task_context.py) (`capture_checkout` / `require_current_checkout`) to detect same-`HEAD` byte changes across `scripts/`, `main/java/`, `src/test/`, `docs/`, `.agents/skills/*/SKILL.md`, and `.agents/rules/*.md` (`STALE_PASS` vs `VERIFIED_PASS`).
 2. **Goal/Scope-Matched Memory Primer**:
    - Pull task-scoped context and `work_journal` commit experiences (`AUTO:committed` / `AUTO:experience`) without cold `git log` scans:
-     `python -B scripts/grokbot_memory_primer.py --task-id <taskId> --path <repo-rel> --query "<keywords>" --max-chars 1200`
-   - Query historical Grok sessions on demand via `python -B scripts/grok_to_agy_memory_bridge.py search "<keyword>"` or `python -B scripts/grok_memory_recall.py "<keyword>"`.
+     `python -B scripts/grokbot_memory_primer.py --antigravity --task-id <taskId> --path <repo-rel> --query "<keywords>" --max-chars 1200`
+   - Query historical Grok sessions on demand via `python -B scripts/grok_to_agy_memory_bridge.py search "<keyword>"` or `python -B scripts/grok_memory_recall.py "<keyword>"`. Use these results as historical evidence. For current model selection, use the latest user instruction and the [model policy](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#carbon-primary-commander-correction).
 3. **Constants vs. Task Variables**:
    - Keep standing guards (secret redaction, foreign lease/staging preservation, common verifier) constant; record session-specific allocations (e.g., `SOL 6.2` session count, `Devin` slot target, live `effectiveModelCap`, model corrections) as bounded task variables in `campaign.json` / `journal.json` with timestamps and evidence. Never bulk-replace historical quotes or filenames such as [DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md](../../../docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md).
 

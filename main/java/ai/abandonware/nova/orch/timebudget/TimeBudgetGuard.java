@@ -14,6 +14,7 @@ public final class TimeBudgetGuard {
     public static final double DEFAULT_ROUTING_TEMPERATURE = 0.65d;
     public static final double DEFAULT_FORCE_FALLBACK_PENALTY = 0.65d;
     public static final double DEFAULT_FORCE_FALLBACK_OVERRUN = 0.45d;
+    public static final long UNOBSERVED_REMAINING_MS = -1L;
     private static final long MIN_EXPENSIVE_STAGE_REMAINING_MS = 50L;
 
     private TimeBudgetGuard() {
@@ -41,8 +42,11 @@ public final class TimeBudgetGuard {
                         + (safeSignals.qtxSoftCooldownActive() ? 0.10d : 0.0d)
                         + (safeSignals.providerCoolingDown() ? 0.08d : 0.0d)
                         + (safeSignals.breakerOpen() ? 0.10d : 0.0d));
-        double remainingPenalty = safeSignals.remainingMs() > 0L
-                && safeSignals.remainingMs() < MIN_EXPENSIVE_STAGE_REMAINING_MS ? 0.12d : 0.0d;
+        boolean parentExhausted = safeSignals.remainingMs() == 0L;
+        double remainingPenalty = parentExhausted
+                ? 1.0d
+                : (safeSignals.remainingMs() > 0L
+                        && safeSignals.remainingMs() < MIN_EXPENSIVE_STAGE_REMAINING_MS ? 0.12d : 0.0d);
         double latencyPenalty = clamp01((0.80d * overrunPressure)
                 + (0.25d * qualityPenalty)
                 + signalPenalty
@@ -53,12 +57,16 @@ public final class TimeBudgetGuard {
                 ? 0L
                 : Math.min(safeBudget, Math.round(overrunMs * (0.50d + latencyPenalty)));
         double routeMultiplier = round4(Math.exp(-latencyPenalty / DEFAULT_ROUTING_TEMPERATURE));
-        boolean forceFallback = latencyPenalty >= DEFAULT_FORCE_FALLBACK_PENALTY
+        boolean forceFallback = parentExhausted
+                || latencyPenalty >= DEFAULT_FORCE_FALLBACK_PENALTY
                 || overrunLogit >= DEFAULT_FORCE_FALLBACK_OVERRUN
                 || remainingPenalty > 0.0d;
-        String reason = forceFallback
-                ? "time_budget_force_fallback"
-                : latencyPenalty > 0.0d ? "time_budget_penalty" : "time_budget_ok";
+        String causeClass = classifyCause(parentExhausted, safeSignals, overrunLogit, remainingPenalty);
+        String reason = parentExhausted
+                ? "parent_budget_exhausted"
+                : (forceFallback
+                        ? "time_budget_force_fallback"
+                        : latencyPenalty > 0.0d ? "time_budget_penalty" : "time_budget_ok");
 
         Decision decision = new Decision(
                 safeLane,
@@ -71,9 +79,32 @@ public final class TimeBudgetGuard {
                 budgetDebitMs,
                 routeMultiplier,
                 forceFallback,
-                reason);
+                reason,
+                causeClass);
         traceEvaluation(decision, safeSignals);
         return decision;
+    }
+
+    private static String classifyCause(
+            boolean parentExhausted,
+            Signals safeSignals,
+            double overrunLogit,
+            double remainingPenalty) {
+        if (parentExhausted) {
+            return "PARENT_BUDGET_EXHAUSTED";
+        }
+        if ((safeSignals.rateLimitCount() > 0 || safeSignals.providerCoolingDown())
+                && safeSignals.timeoutCount() == 0
+                && overrunLogit < DEFAULT_FORCE_FALLBACK_OVERRUN) {
+            return "PROVIDER_RATE_LIMIT_429";
+        }
+        if (safeSignals.timeoutCount() > 0 || overrunLogit >= DEFAULT_FORCE_FALLBACK_OVERRUN) {
+            return "STAGE_TIMEOUT";
+        }
+        if (remainingPenalty > 0.0d) {
+            return "REMAINING_BUDGET_LOW";
+        }
+        return "NONE";
     }
 
     public static Map<String, Double> adjustLaneWeights(
@@ -103,11 +134,20 @@ public final class TimeBudgetGuard {
     public static Map<String, Long> adjustTimeboxes(
             Map<String, Long> timeboxesMs,
             Map<String, Long> budgetDebitsMs) {
+        return adjustTimeboxes(timeboxesMs, budgetDebitsMs, UNOBSERVED_REMAINING_MS);
+    }
+
+    public static Map<String, Long> adjustTimeboxes(
+            Map<String, Long> timeboxesMs,
+            Map<String, Long> budgetDebitsMs,
+            long parentRemainingMs) {
         Map<String, Long> out = new LinkedHashMap<>();
         for (String lane : lanes()) {
-            long base = longValue(timeboxesMs, lane, 250L);
+            long base = Math.max(0L, longValue(timeboxesMs, lane, 250L));
             long debit = Math.max(0L, longValue(budgetDebitsMs, lane, 0L));
-            out.put(lane, Math.max(100L, base - debit));
+            long preferred = Math.max(100L, base - debit);
+            long bounded = parentRemainingMs < 0L ? preferred : Math.min(preferred, parentRemainingMs);
+            out.put(lane, bounded);
         }
         return Map.copyOf(out);
     }
@@ -214,6 +254,7 @@ public final class TimeBudgetGuard {
         TraceStore.put("timeBudget.budgetMs", decision.budgetMs());
         TraceStore.put("timeBudget.elapsedMs", decision.elapsedMs());
         TraceStore.put("timeBudget.reason", decision.reason());
+        TraceStore.put("timeBudget.causeClass", decision.causeClass());
         TraceStore.put("zero100.timeBudget.guard.lane", decision.lane());
         TraceStore.put("zero100.timeBudget.guard.elapsedMs", decision.elapsedMs());
         TraceStore.put("zero100.timeBudget.guard.expectedMs", decision.expectedMs());
@@ -231,6 +272,7 @@ public final class TimeBudgetGuard {
         TraceStore.put("zero100.timeBudget.guard.routeMultiplier", decision.routeMultiplier());
         TraceStore.put("zero100.timeBudget.guard.forceFallback", decision.forceFallback());
         TraceStore.put("zero100.timeBudget.guard.reason", decision.reason());
+        TraceStore.put("zero100.timeBudget.guard.causeClass", decision.causeClass());
     }
 
     public record Decision(
@@ -244,7 +286,23 @@ public final class TimeBudgetGuard {
             long budgetDebitMs,
             double routeMultiplier,
             boolean forceFallback,
-            String reason) {
+            String reason,
+            String causeClass) {
+        public Decision(
+                String lane,
+                long elapsedMs,
+                long expectedMs,
+                long budgetMs,
+                double qualityScore,
+                double overrunLogit,
+                double latencyPenalty,
+                long budgetDebitMs,
+                double routeMultiplier,
+                boolean forceFallback,
+                String reason) {
+            this(lane, elapsedMs, expectedMs, budgetMs, qualityScore, overrunLogit,
+                    latencyPenalty, budgetDebitMs, routeMultiplier, forceFallback, reason, "NONE");
+        }
     }
 
     public record Signals(
@@ -255,6 +313,15 @@ public final class TimeBudgetGuard {
             long remainingMs,
             boolean providerCoolingDown,
             boolean breakerOpen) {
+        public static final long UNOBSERVED = UNOBSERVED_REMAINING_MS;
+
+        public Signals {
+            timeoutCount = Math.max(0, timeoutCount);
+            rateLimitCount = Math.max(0, rateLimitCount);
+            qtxSoftCooldownRemainingMs = Math.max(0L, qtxSoftCooldownRemainingMs);
+            remainingMs = Math.max(UNOBSERVED, remainingMs);
+        }
+
         public static Builder builder() {
             return new Builder();
         }
@@ -264,7 +331,7 @@ public final class TimeBudgetGuard {
             private int rateLimitCount;
             private boolean qtxSoftCooldownActive;
             private long qtxSoftCooldownRemainingMs;
-            private long remainingMs;
+            private long remainingMs = UNOBSERVED;
             private boolean providerCoolingDown;
             private boolean breakerOpen;
 
@@ -289,7 +356,7 @@ public final class TimeBudgetGuard {
             }
 
             public Builder remainingMs(long remainingMs) {
-                this.remainingMs = Math.max(0L, remainingMs);
+                this.remainingMs = Math.max(UNOBSERVED, remainingMs);
                 return this;
             }
 

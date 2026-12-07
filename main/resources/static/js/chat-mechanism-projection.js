@@ -52,6 +52,21 @@
     'NOT_APPLICABLE', 'BASELINE_GROUNDED', 'FRESH_VERIFIED',
     'CACHED_REUSED', 'CONFLICT_DETECTED', 'UNVERIFIED_RECENCY'
   ]);
+  const TIME_BUDGET_DECISIONS = new Set([
+    'CONTINUE', 'DEEPEN', 'REDUCE', 'PIVOT', 'COMPACT', 'HANDOFF', 'RETURN_PARTIAL', 'STOP'
+  ]);
+  const TIME_BUDGET_CAUSES = new Set([
+    'NONE', 'PARENT_BUDGET_EXHAUSTED', 'STAGE_TIMEOUT', 'PROVIDER_RATE_LIMIT_429',
+    'AUTH_OR_FORBIDDEN', 'LOCAL_WAIT_EXPIRED', 'DIMINISHING_MARGINAL_UTILITY',
+    'CONTEXT_POLLUTION', 'USER_CANCELLED', 'LATE_AFTER_DEADLINE'
+  ]);
+  const TIME_BUDGET_NOTICES = Object.freeze({
+    EVIDENCE_READY: '답변에 필요한 근거를 확보했습니다.',
+    CHECKING_MORE_EVIDENCE: '추가 근거를 확인하고 있습니다.',
+    PIVOTED_EFFICIENT_ROUTE: '더 효율적인 탐색 경로로 전환했습니다.',
+    LOW_MARGINAL_GAIN_ANSWER: '추가 검색의 효과가 낮아 확보한 근거로 답변합니다.',
+    BUDGET_REACHED_PARTIAL: '시간 예산에 도달하여 확인된 범위에서 답변합니다.'
+  });
 
   function observedCount(value, max = MAX_COUNT) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : null;
@@ -836,6 +851,48 @@
     return out;
   }
 
+  function projectTimeBudgetPolicy(prev, fields) {
+    const facts = fields?.executionTrace?.facts;
+    const base = prev?.timeBudgetPolicy || null;
+    if (!facts || typeof facts !== 'object') return base;
+    const hasAny = [
+      'timeBudget.policy.decision', 'timeBudget.policy.causeClass',
+      'timeBudget.policy.pivotReason', 'timeBudget.policy.userNoticeCode',
+      'timeBudget.policy.elapsedMs', 'timeBudget.policy.budgetMs',
+      'timeBudget.policy.remainingMs', 'timeBudget.policy.reserveMs',
+      'timeBudget.policy.cumulativeWorkMs', 'timeBudget.policy.routePath',
+      'timeBudget.policy.duplicateRewardSuppressed'
+    ].some((k) => hasOwn(facts, k));
+    if (!hasAny) return base;
+    const decision = TIME_BUDGET_DECISIONS.has(facts['timeBudget.policy.decision'])
+      ? facts['timeBudget.policy.decision'] : (base?.decision ?? null);
+    const causeClass = TIME_BUDGET_CAUSES.has(facts['timeBudget.policy.causeClass'])
+      ? facts['timeBudget.policy.causeClass'] : (base?.causeClass ?? null);
+    const pivotReason = safeToken(facts['timeBudget.policy.pivotReason'], /^[a-z0-9_]{2,64}$/)
+      ?? (base?.pivotReason ?? null);
+    const noticeCode = Object.hasOwn(TIME_BUDGET_NOTICES, facts['timeBudget.policy.userNoticeCode'])
+      ? facts['timeBudget.policy.userNoticeCode'] : null;
+    const userNoticeText = noticeCode ? TIME_BUDGET_NOTICES[noticeCode] : null;
+    const routePath = safeToken(facts['timeBudget.policy.routePath'], /^[a-z0-9_]{1,24}(?::[a-z0-9_]{1,24}){0,5}$/)
+      ?? (base?.routePath ?? null);
+    const dup = typeof facts['timeBudget.policy.duplicateRewardSuppressed'] === 'boolean'
+      ? facts['timeBudget.policy.duplicateRewardSuppressed'] : (base?.duplicateRewardSuppressed ?? null);
+    return Object.freeze({
+      decision,
+      causeClass,
+      pivotReason,
+      userNoticeCode: noticeCode,
+      userNoticeText,
+      elapsedMs: observedCount(facts['timeBudget.policy.elapsedMs'], 3600000) ?? (base?.elapsedMs ?? null),
+      budgetMs: observedCount(facts['timeBudget.policy.budgetMs'], 3600000) ?? (base?.budgetMs ?? null),
+      remainingMs: observedCount(facts['timeBudget.policy.remainingMs'], 3600000) ?? (base?.remainingMs ?? null),
+      reserveMs: observedCount(facts['timeBudget.policy.reserveMs'], 3600000) ?? (base?.reserveMs ?? null),
+      cumulativeWorkMs: observedCount(facts['timeBudget.policy.cumulativeWorkMs'], 36000000) ?? (base?.cumulativeWorkMs ?? null),
+      routePath,
+      duplicateRewardSuppressed: dup
+    });
+  }
+
   function buildMechanismProjection(prev, summary, fields, options = {}) {
     const base = options?.rebind ? null : (prev || summary?.mechanismProjection || null);
     const route = projectRoute(base, fields);
@@ -862,6 +919,7 @@
       documentCompression: comp.documentCompression,
       sourceCounts: projectSources(base, fields, options),
       timings: projectTimings(base, fields),
+      timeBudgetPolicy: projectTimeBudgetPolicy(base, fields),
       observedModel: model,
       observedProvider: provider,
       evidenceDelivered: lanes.web.codex.deliveryState === 'DELIVERED_TO_ANSWER',
@@ -876,6 +934,6 @@
   return Object.freeze({
     observedCount, formatObservedCount, buildMechanismProjection, projectBlockAssembly,
     BLOCK_ASSEMBLY_STATES: BLOCK_ASSEMBLY_STATE_LIST,
-    LABELS: Object.freeze({ ROUTES, ROUTE_REASONS, PLAN_STATES, STAGE_NAMES, FUSION_METHODS })
+    LABELS: Object.freeze({ ROUTES, ROUTE_REASONS, PLAN_STATES, STAGE_NAMES, FUSION_METHODS, TIME_BUDGET_NOTICES })
   });
 });

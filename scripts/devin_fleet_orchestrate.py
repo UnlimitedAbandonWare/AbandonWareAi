@@ -220,7 +220,8 @@ def cmd_launch(args):
     plan, err = load_plan(args.plan, document=True)
     if err:
         return 1, {"ok": False, "reason": err}
-    if progress.is_progress_path(args.manifest) or progress.has_progress_tasks(plan):
+    if (progress.is_progress_path(args.manifest) or progress.has_progress_tasks(plan)
+            or Path(args.plan).resolve().is_relative_to(REPO_ROOT / "data/agent-handoff/agy-campaigns")):
         return 1, {"ok": False, "reason": "use-advance-for-progress-plan"}
     tasks = plan.get("tasks") if isinstance(plan, dict) else plan
     fleet_id = args.fleet_id or "f" + datetime.now().strftime("%y%m%d%H%M%S")

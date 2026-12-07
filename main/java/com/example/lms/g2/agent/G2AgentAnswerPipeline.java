@@ -74,6 +74,10 @@ public class G2AgentAnswerPipeline {
             + "%d자 이내, 최대 %d개의 짧은 줄로 문장을 끝맺으세요. 자료를 그대로 나열하지 말고 뜻을 풀어 말하세요. "
             + "URL, 도메인, 마크다운, 출처 목록, 인용 번호는 쓰지 마세요. "
             + "확실하지 않은 부분은 짧게 인정하고 확인된 내용과 구분하세요.";
+    private static final String RICH_SURFACE_INSTRUCTION = "스마트폰 화면에서 읽기 편한 자연스러운 한국어 존댓말로 답하세요. "
+            + "먼저 질문에 바로 답하고, 앞선 대화의 맥락을 이어서 명확하게 설명하세요. "
+            + "%d자 이내, 최대 %d줄 안에서 문장을 끝맺고, 필요하면 마크다운 목록·코드 블록·확인된 출처 URL을 포함하세요. "
+            + "확실하지 않은 부분은 짧게 인정하고 확인된 내용과 구분하세요.";
     private final ChatService chatService;
     private final List<G2EvidenceSource> sources;
     private final Clock clock;
@@ -232,7 +236,7 @@ public class G2AgentAnswerPipeline {
         long evidenceMs = millisSince(evidenceStarted);
         long generationStarted = System.nanoTime();
         Generated generated = generate(admitted, evidence, budget, deadline,
-                answerMaxChars, effectiveMaxLines, search, connectionProbe);
+                answerMaxChars, effectiveMaxLines, search, connectionProbe, richSurface);
         String content = formatSurfaceAnswer(generated.content(), richSurface, answerMaxChars, effectiveMaxLines);
         if (content == null || content.isBlank()) {
             generated = fallback(admitted.getMessage(), "empty_formatted_answer");
@@ -258,7 +262,13 @@ public class G2AgentAnswerPipeline {
         String redacted = redact(rawContent);
         if (richSurface) {
             if (redacted == null || redacted.isBlank()) return "";
-            String stripped = redacted.strip();
+            String stripped = redacted.replace("\r\n", "\n").replace('\r', '\n').strip();
+            if (effectiveMaxLines > 0) {
+                String[] lines = stripped.split("\n", -1);
+                if (lines.length > effectiveMaxLines) {
+                    stripped = String.join("\n", java.util.Arrays.copyOf(lines, effectiveMaxLines)).stripTrailing();
+                }
+            }
             if (answerMaxChars > 0 && stripped.length() > answerMaxChars) {
                 return stripped.substring(0, Math.max(1, answerMaxChars - 3)).stripTrailing() + "...";
             }
@@ -271,7 +281,8 @@ public class G2AgentAnswerPipeline {
         String question = request.getMessage();
         if (question == null || question.isBlank() || nativeSearchMode == SearchMode.OFF
                 || request.getSearchMode() == SearchMode.OFF || Boolean.FALSE.equals(request.getUseWebSearch())
-                || SEARCH_OPT_OUT.matcher(question).find()) return false;
+                || SEARCH_OPT_OUT.matcher(question).find()
+                || SearchDecisionService.isExplicitAutoSearchOptOut(question)) return false;
         return nativeSearchMode == SearchMode.FORCE_LIGHT || nativeSearchMode == SearchMode.FORCE_DEEP
                 || request.getSearchMode() == SearchMode.FORCE_LIGHT || request.getSearchMode() == SearchMode.FORCE_DEEP
                 || SOURCE_REQUEST.matcher(question).find() || SEARCH_COMMAND.matcher(question).find()
@@ -362,7 +373,7 @@ public class G2AgentAnswerPipeline {
 
     private Generated generate(ChatRequestDto admitted, List<G2Evidence> evidence,
             G2AnswerBudget budget, long deadline, int answerMaxChars, int effectiveMaxLines,
-            boolean search, boolean connectionProbe) {
+            boolean search, boolean connectionProbe, boolean richSurface) {
         long end = Math.min(deadline, System.nanoTime() + budget.generationBudget().toNanos());
         if (budget.expired() || Thread.currentThread().isInterrupted() || end <= System.nanoTime())
             return fallback(admitted.getMessage(), "budget_exhausted");
@@ -375,9 +386,11 @@ public class G2AgentAnswerPipeline {
                 evidenceDelivered.set(true);
                 return evidence.stream().map(G2AgentAnswerPipeline::promptEvidence).toList();
             };
-            String answerInstruction = ANSWER_INSTRUCTION.formatted(
+            String template = richSurface ? RICH_SURFACE_INSTRUCTION : ANSWER_INSTRUCTION;
+            String answerInstruction = template.formatted(
                     answerMaxChars > 0 ? answerMaxChars : G2CitationFormatter.DEFAULT_MAX_CHARS,
-                    Math.max(1, Math.min(effectiveMaxLines, Math.max(G2CitationFormatter.MAX_LINES, effectiveMaxLines))));
+                    Math.max(1, richSurface ? effectiveMaxLines
+                            : Math.min(effectiveMaxLines, Math.max(G2CitationFormatter.MAX_LINES, effectiveMaxLines))));
             ChatConversationContext history = ChatConversationContext.forG2(
                     historyTurns(admitted.getHistory()), historyTurnLimit(), answerInstruction);
             task = workers.submit(ContextPropagation.wrapCallable(() -> {

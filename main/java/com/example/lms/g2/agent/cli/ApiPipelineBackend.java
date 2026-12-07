@@ -24,6 +24,11 @@ public final class ApiPipelineBackend implements G2CliBackend {
     }
 
     Answer answer(Turn turn, Duration timeout, ChatRequestDto admitted) {
+        return answer(turn, timeout, admitted, null);
+    }
+
+    Answer answer(Turn turn, Duration timeout, ChatRequestDto admitted,
+            com.example.lms.device.DeviceSurfaceProfile surface) {
         var request = admitted.toBuilder().build();
         request.setMessage(turn.question());
         request.setHistory(turn.recent().stream()
@@ -34,7 +39,7 @@ public final class ApiPipelineBackend implements G2CliBackend {
         TimeBudgetContext.set(new TimeBudget(remaining));
         long started = System.nanoTime();
         try {
-            var result = pipeline.answer(request);
+            var result = surface != null ? pipeline.answer(request, surface) : pipeline.answer(request);
             if (result == null || result.content() == null || result.content().isBlank()) return fallback();
             return new Answer(result.content(), id(), result.modelUsed(),
                     (System.nanoTime() - started) / 1_000_000, result.fallbackReason(), result.usedEvidenceIds());

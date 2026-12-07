@@ -1,0 +1,111 @@
+{
+  "taskId": "agy-reward-time-budget-20261207",
+  "agent": "agy-main-orchestrator",
+  "baseRevision": "9fa1e806a6f7b8137c45cef05fe67fcd1b2f6317",
+  "expectedMinTests": 9,
+  "commands": [
+    {
+      "id": "gradle-focused-work-a",
+      "argv": [
+        "cmd.exe",
+        "/d",
+        "/c",
+        "gradlew.bat",
+        "--no-daemon",
+        "--console=plain",
+        "--init-script",
+        "scripts/chat_verify_test_identity.gradle",
+        ":test",
+        "--tests",
+        "ai.abandonware.nova.orch.timebudget.TimeBudgetPivotAndGuardTest",
+        "--tests",
+        "com.example.lms.dto.AnswerExecutionTracePolicyFieldsTest",
+        "--tests",
+        "com.example.lms.dto.AnswerExecutionTraceDynamicRouteTest",
+        "--tests",
+        "com.example.lms.service.rag.SelfAskEvidenceConflictTest",
+        "--tests",
+        "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest",
+        "--tests",
+        "com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStepTest",
+        "--tests",
+        "com.example.lms.service.rag.handler.DynamicRetrievalChainSelectiveKgTest",
+        "--tests",
+        "com.example.lms.service.rag.handler.DynamicRetrievalParallelAndDedupeTest",
+        "--rerun-tasks"
+      ],
+      "required": true,
+      "timeoutSec": 300
+    },
+    {
+      "id": "python-work-b-pivot",
+      "argv": [
+        "python",
+        "-B",
+        "scripts/test_reward_time_budget_pivot.py"
+      ],
+      "required": true,
+      "timeoutSec": 120
+    },
+    {
+      "id": "python-deadline-guard",
+      "argv": [
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "scripts/test_deadline_scope_guard.py"
+      ],
+      "required": true,
+      "timeoutSec": 120
+    },
+    {
+      "id": "node-ui-trace-notices",
+      "argv": [
+        "node",
+        "scripts/test_chat_time_budget_ui.cjs"
+      ],
+      "required": true,
+      "timeoutSec": 60
+    },
+    {
+      "id": "dot-tool-pick-verify",
+      "argv": [
+        "python",
+        "-B",
+        "scripts/dot_tool_pick.py",
+        "--verify"
+      ],
+      "required": true,
+      "timeoutSec": 60
+    }
+  ],
+  "testFiles": [
+    "src/test/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotAndGuardTest.java",
+    "scripts/test_reward_time_budget_pivot.py",
+    "scripts/test_deadline_scope_guard.py",
+    "scripts/test_chat_time_budget_ui.cjs"
+  ],
+  "sourceFiles": [
+    "main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetPivotPolicy.java",
+    "main/java/ai/abandonware/nova/orch/timebudget/TimeBudgetGuard.java",
+    "main/java/com/abandonware/ai/addons/budget/TimeBudget.java",
+    "main/java/ai/abandonware/nova/orch/zero100/Zero100BranchScheduler.java",
+    "main/java/ai/abandonware/nova/orch/aop/Zero100SessionAspect.java",
+    "main/java/com/example/lms/llm/gateway/ChatFallbackPolicy.java",
+    "main/java/com/example/lms/llm/gateway/FallbackAwareChatModel.java",
+    "main/java/ai/abandonware/nova/orch/aop/LlmRouterAspect.java",
+    "main/java/com/example/lms/service/rag/SelfAskWebSearchRetriever.java",
+    "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+    "main/resources/static/js/chat-mechanism-projection.js",
+    "main/resources/static/js/chat-trace-ui.js",
+    "main/resources/static/js/chat-progress-view.js",
+    "scripts/deadline_scope_guard.py",
+    "scripts/dynamic_time_budget_advisor.py",
+    "scripts/reward_time_budget_pivot.py",
+    "scripts/fleet_context_policy.py",
+    "scripts/dot_tool_pick.py",
+    "scripts/awx_auto_trigger_engine.py",
+    ".agents/skills/demo1-reward-time-budget-pivot/SKILL.md"
+  ]
+}

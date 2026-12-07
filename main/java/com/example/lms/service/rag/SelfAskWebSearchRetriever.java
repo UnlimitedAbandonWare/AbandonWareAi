@@ -85,6 +85,15 @@ public class SelfAskWebSearchRetriever implements ContentRetriever {
     @Autowired(required = false)
     private ai.abandonware.nova.orch.aop.LlmRouterAspect llmRouterAspect;
 
+    @Autowired(required = false)
+    private com.example.lms.search.probe.NeedleContributionEvaluator needleContributionEvaluator;
+
+    @Autowired(required = false)
+    private com.example.lms.search.probe.NeedleOutcomeRewarder needleOutcomeRewarder;
+
+    @Autowired(required = false)
+    private com.example.lms.service.rag.auth.AuthorityScorer authorityScorer;
+
     private final QueryBurstExpander zero100QueryBurstExpander = new QueryBurstExpander();
 
     /* 선택적 Tavily 폴백(존재 시에만 사용) */
@@ -330,10 +339,18 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
         }
 
         /* 1) 빠른 1차 검색 */
+        long retrieveStartedNs = System.nanoTime();
+        var requestLedger = ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.currentOrCreateLedger("direct");
         java.util.List<String> firstSnippets = safeSearch(qText, reqWebTopK);
         if (Thread.currentThread().isInterrupted()) {
             return List.of();
         }
+        java.util.List<Content> baselineDirectContents = firstSnippets.isEmpty()
+                ? java.util.List.of()
+                : toSelfAskContents(firstSnippets, qText, "direct", qText, overallTopK);
+        com.example.lms.search.probe.EvidenceSignals baselineSignals =
+                com.example.lms.search.probe.EvidenceSignals.compute(
+                        qText, baselineDirectContents, authorityScorer);
         SelfAskRewriteRiskScorer.Score rewriteRisk = refreshRewriteRisk(
                 qText, meta, firstSnippets.size(), Math.max(1, reqWebTopK), rewriteTemperature);
         rewriteTemperature = rewriteRisk.rewriteTemperatureWeighted();
@@ -376,10 +393,39 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                         || SelfAskSearchBudget.needsExpansion(qText, directEvidence));
             if (!enableSelfAsk) {
                 if (!permitted) TraceStore.put("selfask.safetyGate.detail", safetyGateDetail);
-                requestSearchBudget.skip(executionMode == com.example.lms.domain.enums.ExecutionMode.STRIKE
-                        ? "user-strike" : !permitted ? "safety-gate:" + safetyGateDetail : "evidence-sufficient");
+                String skipLabel = executionMode == com.example.lms.domain.enums.ExecutionMode.STRIKE
+                        ? "user-strike" : !permitted ? "safety-gate:" + safetyGateDetail : "evidence-sufficient";
+                requestSearchBudget.skip(skipLabel);
+                long elapsedEarlyMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retrieveStartedNs);
+                long remEarlyMs = parentBudget == null
+                        ? ai.abandonware.nova.orch.timebudget.TimeBudgetGuard.UNOBSERVED_REMAINING_MS
+                        : Math.max(0L, parentBudget.remainingMillis());
+                long effBudgetMs = webBudgetMs > 0 ? webBudgetMs : Math.max(1000L, reqPerRequestTimeoutMs);
+                boolean trulySufficient = "evidence-sufficient".equals(skipLabel)
+                        && !directEvidence.isEmpty()
+                        && baselineSignals.coverageScore() >= 0.80d;
+                double rawDirectQuality = directEvidence.isEmpty() ? 0.0d
+                        : (0.55d * baselineSignals.coverageScore()
+                                + 0.45d * Math.max(baselineSignals.authorityAvg(), 1.0d - baselineSignals.duplicateRatio()));
+                double earlyQuality = trulySufficient
+                        ? Math.max(0.80d, rawDirectQuality)
+                        : Math.min(0.74d, rawDirectQuality);
+                var earlyEval = ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.evaluate(
+                        ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Input.builder()
+                                .currentRoute("direct")
+                                .elapsedMs(elapsedEarlyMs)
+                                .budgetMs(effBudgetMs)
+                                .remainingMs("budget_expired".equals(safetyGateDetail) ? 0L : remEarlyMs)
+                                .cumulativeWorkMs(Math.max(elapsedEarlyMs, requestLedger.cumulativeWorkMs()))
+                                .realizedVerifiedQuality(earlyQuality)
+                                .cancelled("interrupted".equals(safetyGateDetail))
+                                .visitedRoutes(requestLedger.visitedRoutes())
+                                .build(),
+                        requestLedger.duplicateRewardSuppressed());
+                ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.publishToTrace(earlyEval, true);
                 return directEvidence;
             }
+            requestLedger.recordRoute("self_ask");
             requestSearchBudget.allowExpansion(executionMode == com.example.lms.domain.enums.ExecutionMode.SELF_ASK
                     ? "user-self-ask" : "evidence-gap");
         }
@@ -473,6 +519,14 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
             snippetQuery.put(s, qText);
         }
         int depth = 0;
+        int effectiveFollowupsPerLevel = Math.max(1, followupsPerLevel);
+        boolean stoppedByBudgetOrLowUtility = false;
+        com.example.lms.search.probe.EvidenceSignals prevLevelSignals = baselineSignals;
+        java.util.Set<String> queryTokens = extractQueryFocusTokens(qText);
+        boolean hasMultiHopPrereq = qText.contains("비교")
+                || qText.contains("차이")
+                || qText.toLowerCase(Locale.ROOT).contains(" vs ")
+                || depthLimit >= 2;
         java.util.Map<String, Integer> branchRetryCounts = new java.util.HashMap<>();
         SelfAskSearchBudget budget = new SelfAskSearchBudget(maxApiCallsPerQuery); // ✅ 호출 상한 제어
         java.util.Map<String, LaneBudget> laneBudgets = zero100LaneBudgets(maxApiCallsPerQuery);
@@ -545,12 +599,18 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
             }
 
             // Stable ordinal reduction preserves dedup ownership, lane/query attribution and ranking.
+            int levelRawDocsAdded = 0;
+            int levelUniqueAdded = 0;
+            List<String> levelAddedSnippets = new ArrayList<>();
             for (int i = 0; i < attempts.size(); i++) {
                 SearchAttemptMeta attemptMeta = futureMeta.get(i);
                 String kw = attemptMeta.query();
                 long waitMs = TimeUnit.NANOSECONDS.toMillis(attemptMeta.allowanceNanos());
+                long attemptTookMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptMeta.submittedAtNanos()));
+                requestLedger.addParallelWorkMs(Math.min(attemptTookMs, Math.max(1L, waitMs)));
                 SearchAttempt attempt = attempts.get(i);
                 List<String> results = attempt.results();
+                levelRawDocsAdded += results.size();
                 String kwCanon = canonicalKeyword(kw);
                 String lane = seedLaneByCanon.getOrDefault(kwCanon, attemptMeta.lane());
                 String branchQuery = seedQueryByCanon.getOrDefault(kwCanon, kw);
@@ -559,10 +619,12 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                     if (snippets.add(result)) {
                         snippetLane.put(result, lane);
                         snippetQuery.put(result, branchQuery);
+                        levelAddedSnippets.add(result);
                     }
                 }
                 if (Thread.currentThread().isInterrupted()) continue;
                 int afterFilterCount = Math.max(0, snippets.size() - beforeSize);
+                levelUniqueAdded += afterFilterCount;
                 BranchQualityProbe.BranchQualityMetrics branchMetric = branchQualityAttempt(
                         lane,
                         attemptMeta.requestedTopK(),
@@ -655,7 +717,7 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                             ? followUpKeywords(kw)
                             : heuristicFollowups(kw);
                     for (String child : children) {
-                        if (used >= followupsPerLevel) break;  // per-level 제한
+                        if (used >= effectiveFollowupsPerLevel) break;  // per-level 제한
                         String norm = normalize(child);
                         String canon = canonicalKeyword(norm);
                         if (StringUtils.hasText(norm) && visitedCanon.add(canon)) {
@@ -671,29 +733,112 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
             if (Thread.currentThread().isInterrupted()) {
                 return interruptedPartialContents(snippets, snippetLane, snippetQuery, qText);
             }
+            var activeParentBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+            if (activeParentBudget != null && activeParentBudget.usableRemainingMillis(
+                    ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.DEFAULT_RESERVE_MS) <= 0L) {
+                TraceStore.put("selfask.pivotStop.reason", "parent_budget_reserve_reached");
+                stoppedByBudgetOrLowUtility = true;
+                break;
+            }
+            if (levelRawDocsAdded > 0 && levelUniqueAdded == 0 && !firstSnippets.isEmpty()) {
+                TraceStore.put("selfask.pivotStop.reason", "diminishing_marginal_utility");
+                stoppedByBudgetOrLowUtility = true;
+                break;
+            }
+            int topLimit = Math.max(1, finalTopK > 0 ? finalTopK : overallTopK);
+            List<Content> currentTopContents = snippets.isEmpty()
+                    ? List.of()
+                    : toSelfAskContents(snippets, snippetLane, snippetQuery, qText, topLimit);
+            var levelSignals = com.example.lms.search.probe.EvidenceSignals.compute(
+                    qText, currentTopContents, authorityScorer);
+            int relevantUsedInTopN = countRelevantLevelDocsInTopN(levelAddedSnippets, currentTopContents, queryTokens);
+            double realQualityDelta = (levelSignals.authorityAvg() - prevLevelSignals.authorityAvg())
+                    + 0.5d * (levelSignals.coverageScore() - prevLevelSignals.coverageScore());
+            prevLevelSignals = levelSignals;
+
+            long midElapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retrieveStartedNs));
+            long midRemMs = activeParentBudget == null
+                    ? ai.abandonware.nova.orch.timebudget.TimeBudgetGuard.UNOBSERVED_REMAINING_MS
+                    : Math.max(0L, activeParentBudget.remainingMillis());
+            long midBudgetMs = webBudgetMs > 0 ? webBudgetMs : Math.max(1000L, reqPerRequestTimeoutMs);
+            boolean midConflict = traceBool("selfAsk.conflict.possible", false)
+                    || traceBool("selfask.conflict.detected", false)
+                    || traceBool("rag.contradiction.detected", false);
+            var midEval = ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.evaluate(
+                    ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Input.builder()
+                            .currentRoute("self_ask")
+                            .elapsedMs(midElapsedMs)
+                            .budgetMs(midBudgetMs)
+                            .remainingMs(midRemMs)
+                            .cumulativeWorkMs(Math.max(midElapsedMs, requestLedger.cumulativeWorkMs()))
+                            .realizedVerifiedQuality(Math.min(0.75d,
+                                    0.6d * levelSignals.coverageScore() + 0.4d * Math.max(levelSignals.authorityAvg(), 1.0d - levelSignals.duplicateRatio())))
+                            .expectedRawGain(hasMultiHopPrereq ? 0.65d : 0.35d)
+                            .successProbability(relevantUsedInTopN > 0 ? 0.75d : 0.20d)
+                            .hasUnresolvedPrerequisite(hasMultiHopPrereq && snippets.size() < Math.max(2, firstHitStopThreshold))
+                            .hasSourceConflict(midConflict)
+                            .docsAdded(levelRawDocsAdded)
+                            .docsUsedInTopN(relevantUsedInTopN)
+                            .qualityDelta(realQualityDelta)
+                            .visitedRoutes(requestLedger.visitedRoutes())
+                            .build(),
+                    requestLedger.duplicateRewardSuppressed());
+            TraceStore.put("selfask.midEval.action", midEval.action().name());
+            if (midEval.action() == ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Action.STOP
+                    || midEval.action() == ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Action.RETURN_PARTIAL) {
+                TraceStore.put("selfask.pivotStop.reason", midEval.pivotReason());
+                stoppedByBudgetOrLowUtility = true;
+                break;
+            }
+            if (midEval.action() == ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Action.REDUCE) {
+                effectiveFollowupsPerLevel = 1;
+            } else if (midEval.action() == ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Action.DEEPEN) {
+                effectiveFollowupsPerLevel = Math.max(2, followupsPerLevel);
+            }
             depth++;
         }
 
-        // 3-B) 결과 부족 시 Tavily로 보강
+        // 3-B) 결과 부족 시 단일 전환 실행 게이트(executeWithSinglePivot)를 통해서만 Tavily 1회 보강 수행
         List<TextSegment> tavilySegments = List.of();
-        if (snippets.size() < overallTopK && tavily != null) {
+        if (!stoppedByBudgetOrLowUtility && snippets.size() < overallTopK && tavily != null) {
             try {
+                long suppElapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retrieveStartedNs));
+                var suppParent = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+                long suppRemMs = suppParent == null
+                        ? ai.abandonware.nova.orch.timebudget.TimeBudgetGuard.UNOBSERVED_REMAINING_MS
+                        : Math.max(0L, suppParent.remainingMillis());
+                long suppBudgetMs = webBudgetMs > 0 ? webBudgetMs : Math.max(1000L, reqPerRequestTimeoutMs);
                 int need = Math.max(0, overallTopK - snippets.size());
-                // [HARDENING] Always propagate existing query metadata (e.g. session sid) when
-                // constructing new Query objects for the Tavily fallback.  This ensures that
-                // downstream retrievers enforce per-session isolation and do not pollute
-                // transient or public namespaces.  When the original query has no metadata
-                // attached, the builder will accept a null and Tavily will treat it as
-                // __PRIVATE__ internally.  Avoid the deprecated Query.from API.
-                // [HARDENING] use builder API to propagate metadata and avoid deprecated Query.from
                 Query fallbackQuery = QueryUtils.rebuild(query, qText);
-                tavilySegments = tavily.retrieve(fallbackQuery).stream()
-                        .filter(Objects::nonNull)
-                        .map(Content::textSegment)
-                        .filter(segment -> segment != null && StringUtils.hasText(segment.text()))
-                        .limit(need)
-                        .distinct()
-                        .toList();
+                var pivotExec = ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.executeWithSinglePivot(
+                        ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Input.builder()
+                                .currentRoute("self_ask")
+                                .alternateRoute("tavily_supplement")
+                                .alternateExpectedGain(0.65d)
+                                .alternateSuccessProbability(0.80d)
+                                .elapsedMs(suppElapsedMs)
+                                .budgetMs(suppBudgetMs)
+                                .remainingMs(suppRemMs)
+                                .cumulativeWorkMs(Math.max(suppElapsedMs, requestLedger.cumulativeWorkMs()))
+                                .realizedVerifiedQuality(snippets.size() / (double) Math.max(1, overallTopK))
+                                .expectedRawGain(0.80d)
+                                .successProbability(0.15d)
+                                .repeatedFailures(snippets.isEmpty() ? 1 : 0)
+                                .sameFailureCause(snippets.isEmpty())
+                                .visitedRoutes(requestLedger.visitedRoutes())
+                                .build(),
+                        () -> tavily.retrieve(fallbackQuery),
+                        route -> tavily.retrieve(fallbackQuery));
+                List<Content> tavilyOut = pivotExec.value();
+                if (tavilyOut != null) {
+                    tavilySegments = tavilyOut.stream()
+                            .filter(Objects::nonNull)
+                            .map(Content::textSegment)
+                            .filter(segment -> segment != null && StringUtils.hasText(segment.text()))
+                            .limit(need)
+                            .distinct()
+                            .toList();
+                }
             } catch (Exception e) {
                 log.debug("[SelfAsk] Tavily fallback skipped errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
             }
@@ -712,7 +857,150 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                 : toSelfAskContents(snippets, snippetLane, snippetQuery, qText, limit);
         appendTavilyContents(out, tavilySegments, qText, limit);
         TraceStore.put("rag.selfask.count", out.size());
+        recordExpansionNeedleAndBudgetPolicy(
+                qText, out, baselineDirectContents, baselineSignals, retrieveStartedNs, webBudgetMs, reqPerRequestTimeoutMs, requestLedger);
         return out;
+    }
+
+    private void recordExpansionNeedleAndBudgetPolicy(
+            String qText,
+            List<Content> finalOut,
+            List<Content> baselineDirect,
+            com.example.lms.search.probe.EvidenceSignals beforeSignals,
+            long retrieveStartedNs,
+            long webBudgetMs,
+            int reqPerRequestTimeoutMs,
+            ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.RequestLedger ledger) {
+        try {
+            java.util.Set<String> directLocators = new java.util.HashSet<>();
+            for (Content c : baselineDirect) {
+                String loc = contentLocator(c);
+                if (!loc.isEmpty()) directLocators.add(loc);
+            }
+            java.util.List<Content> needleDocs = new java.util.ArrayList<>();
+            java.util.Set<String> needleUrls = new java.util.LinkedHashSet<>();
+            for (Content c : finalOut) {
+                String loc = contentLocator(c);
+                if (!loc.isEmpty() && !directLocators.contains(loc)) {
+                    needleDocs.add(c);
+                    needleUrls.add(loc);
+                }
+            }
+            var afterSignals = com.example.lms.search.probe.EvidenceSignals.compute(
+                    qText, finalOut, authorityScorer);
+            var evaluator = needleContributionEvaluator != null
+                    ? needleContributionEvaluator
+                    : new com.example.lms.search.probe.NeedleContributionEvaluator();
+            var rewarder = needleOutcomeRewarder != null
+                    ? needleOutcomeRewarder
+                    : new com.example.lms.search.probe.NeedleOutcomeRewarder();
+            com.example.lms.search.probe.NeedleContribution contribution;
+            if (!needleDocs.isEmpty()) {
+                contribution = evaluator.evaluate(needleDocs, needleUrls, finalOut, beforeSignals, afterSignals);
+            } else if (!finalOut.isEmpty()) {
+                double qDelta = afterSignals.authorityAvg() - (beforeSignals == null ? 0.0d : beforeSignals.authorityAvg());
+                contribution = com.example.lms.search.probe.NeedleContribution.of(1, 0, qDelta);
+            } else {
+                contribution = com.example.lms.search.probe.NeedleContribution.empty();
+            }
+            if (contribution.triggered()) {
+                double rawReward = rewarder.computeReward(contribution);
+                double creditedReward = ledger.creditOnce("selfask_expansion", String.join(",", needleUrls), rawReward);
+                TraceStore.put("probe.needle.creditedReward", creditedReward);
+                if (creditedReward != 0.0d || !ledger.duplicateRewardSuppressed()) {
+                    double ratio = finalOut.isEmpty() ? 0.0d
+                            : Math.max(0.0d, Math.min(1.0d, contribution.docsUsedInTopN() / (double) finalOut.size()));
+                    TraceStore.put("probe.needle.contribution.ratio", ratio);
+                }
+            }
+            long elapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retrieveStartedNs));
+            var parentBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+            long remMs = parentBudget == null
+                    ? ai.abandonware.nova.orch.timebudget.TimeBudgetGuard.UNOBSERVED_REMAINING_MS
+                    : Math.max(0L, parentBudget.remainingMillis());
+            long effBudgetMs = webBudgetMs > 0 ? webBudgetMs : Math.max(1000L, reqPerRequestTimeoutMs);
+            boolean hasMultiHopPrereq = qText != null && (qText.contains("비교")
+                    || qText.contains("차이")
+                    || qText.toLowerCase(Locale.ROOT).contains(" vs "));
+            boolean hasConflict = traceBool("selfAsk.conflict.possible", false)
+                    || traceBool("selfask.conflict.detected", false)
+                    || traceBool("rag.contradiction.detected", false);
+            var eval = ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.evaluate(
+                    ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.Input.builder()
+                            .currentRoute("self_ask")
+                            .elapsedMs(elapsedMs)
+                            .budgetMs(effBudgetMs)
+                            .remainingMs(remMs)
+                            .cumulativeWorkMs(Math.max(elapsedMs, ledger.cumulativeWorkMs()))
+                            .realizedVerifiedQuality(finalOut.isEmpty() ? 0.0d
+                                    : Math.max(0.45d, 0.6d * afterSignals.coverageScore()
+                                            + 0.4d * Math.max(afterSignals.authorityAvg(), 1.0d - afterSignals.duplicateRatio())))
+                            .hasUnresolvedPrerequisite(hasMultiHopPrereq && finalOut.size() < Math.max(2, firstHitStopThreshold))
+                            .hasSourceConflict(hasConflict)
+                            .docsAdded(contribution.docsAdded())
+                            .docsUsedInTopN(contribution.docsUsedInTopN())
+                            .qualityDelta(contribution.qualityDelta())
+                            .visitedRoutes(ledger.visitedRoutes())
+                            .build(),
+                    ledger.duplicateRewardSuppressed());
+            ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.publishToTrace(eval, true);
+        } catch (Exception ignored) {
+            // Best-effort derived telemetry; never block retrieval return.
+        }
+    }
+
+    private static java.util.Set<String> extractQueryFocusTokens(String queryText) {
+        if (queryText == null || queryText.isBlank()) return java.util.Set.of();
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        for (String tok : queryText.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+")) {
+            if (tok.length() >= 2 && !"vs".equals(tok) && !"비교".equals(tok) && !"차이".equals(tok) && !"분석".equals(tok)) {
+                out.add(tok);
+            }
+        }
+        return out;
+    }
+
+    private static int countRelevantLevelDocsInTopN(
+            List<String> levelAddedSnippets,
+            List<Content> topContents,
+            java.util.Set<String> queryTokens) {
+        if (levelAddedSnippets == null || levelAddedSnippets.isEmpty() || topContents == null || topContents.isEmpty()) {
+            return 0;
+        }
+        java.util.List<String> topTexts = new ArrayList<>(topContents.size());
+        for (Content c : topContents) {
+            if (c != null && c.textSegment() != null && c.textSegment().text() != null) {
+                topTexts.add(c.textSegment().text().toLowerCase(Locale.ROOT));
+            }
+        }
+        int used = 0;
+        for (String raw : levelAddedSnippets) {
+            if (raw == null || raw.isBlank()) continue;
+            String low = raw.toLowerCase(Locale.ROOT);
+            boolean matchesQuery = queryTokens.isEmpty() || queryTokens.stream().anyMatch(low::contains);
+            if (!matchesQuery) continue;
+            String probe = low.length() > 48 ? low.substring(low.length() - 48) : low;
+            if (topTexts.stream().anyMatch(t -> t.contains(probe) || low.contains(t))) {
+                used++;
+            }
+        }
+        return used;
+    }
+
+    private static String contentLocator(Content c) {
+        if (c == null || c.textSegment() == null) return "";
+        try {
+            var meta = c.textSegment().metadata();
+            if (meta != null) {
+                String url = meta.getString("url");
+                if (url != null && !url.isBlank()) return url.trim();
+                String src = meta.getString("source");
+                if (src != null && !src.isBlank()) return src.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        String txt = c.textSegment().text();
+        return txt == null || txt.isBlank() ? "" : SafeRedactor.hash12(txt);
     }
 
 

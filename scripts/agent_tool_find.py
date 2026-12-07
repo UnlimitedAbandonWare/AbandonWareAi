@@ -188,10 +188,10 @@ TOOLS = [
             "grok": "python -B scripts/grokbot_memory_primer.py --format markdown --copy",
             "devin": "python -B scripts/grokbot_memory_primer.py --format json",
             "codex": "python -B scripts/grokbot_memory_primer.py --format markdown",
-            "agy": "python -B scripts/grokbot_memory_primer.py --format text --quiet",
+            "agy": "python -B scripts/grokbot_memory_primer.py --format text --antigravity",
         },
         "syntax": ("grokbot_memory_primer.py [--format markdown|text|json] "
-                   "[--max-chars 2500] [--copy] [--quiet]  (read-only)"),
+                   "[--antigravity] [--max-chars 2500] [--copy] [--quiet]  (read-only)"),
         "output": "stdout 프라이머 (markdown/text/json), --copy 시 클립보드",
         "exits": "0 ok",
     },

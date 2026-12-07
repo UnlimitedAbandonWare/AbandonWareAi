@@ -164,6 +164,177 @@ def observe(job, observation):
     return True
 
 
+def preserve_parent_budget_across_compaction(
+    job: dict,
+    *,
+    prior_job: dict | None = None,
+    now_epoch: float | None = None,
+    reserve_sec: float = 90.0,
+) -> dict:
+    """Preserve original approved parent deadline across compaction / slot replacement; fail-closed if upstream budget provenance is missing."""
+    import time as _time
+    now_ts = float(now_epoch) if now_epoch is not None else _time.time()
+    prior_pb = (prior_job.get("parentBudget") if isinstance(prior_job, dict) and isinstance(prior_job.get("parentBudget"), dict) else {})
+    existing = job.get("parentBudget") if isinstance(job.get("parentBudget"), dict) else {}
+    inherited = job.get("inheritedParentBudget") if isinstance(job.get("inheritedParentBudget"), dict) else {}
+
+    has_replacement_marker = any(
+        job.get(k) for k in ("replaces", "replacesRunId", "replacementFor", "replacementSlot", "isReplacement")
+    )
+    if has_replacement_marker:
+        # Fail-closed: a replacement slot MUST carry explicit prior_job or inheritedParentBudget provenance;
+        # self-declared deadlineEpoch / parentDeadlineEpoch on the replacement job alone is NEVER trusted!
+        has_upstream_provenance = bool(
+            prior_pb
+            or inherited
+            or (isinstance(prior_job, dict) and (prior_job.get("parentDeadlineEpoch") is not None or prior_job.get("parentBudgetSec") is not None))
+        )
+    else:
+        has_upstream_provenance = bool(
+            prior_pb
+            or existing
+            or inherited
+            or (isinstance(prior_job, dict) and (prior_job.get("parentDeadlineEpoch") is not None or prior_job.get("parentBudgetSec") is not None))
+            or job.get("parentDeadlineEpoch") is not None
+            or job.get("deadlineEpoch") is not None
+            or (job.get("parentBudgetSec") is not None and (job.get("parentStartedEpoch") is not None or job.get("startedEpoch") is not None))
+        )
+    if not has_upstream_provenance:
+        blocked = {
+            "status": "BLOCKED_MISSING_PARENT_BUDGET",
+            "approvalId": str(prior_pb.get("approvalId") or existing.get("approvalId") or inherited.get("approvalId") or ""),
+            "startedEpoch": round(now_ts, 2),
+            "totalBudgetSec": 0.0,
+            "deadlineEpoch": round(now_ts, 2),
+            "remainingSec": 0.0,
+            "usableRemainingSec": 0.0,
+            "reserveSec": round(max(0.0, float(reserve_sec)), 2),
+            "resetOnCompaction": False,
+            "executionAllowed": False,
+        }
+        job["parentBudget"] = blocked
+        return blocked
+
+    started_candidates = [
+        v for v in (
+            prior_pb.get("startedEpoch"),
+            existing.get("startedEpoch"),
+            inherited.get("startedEpoch"),
+            prior_job.get("parentStartedEpoch") if isinstance(prior_job, dict) else None,
+            prior_job.get("startedEpoch") if isinstance(prior_job, dict) else None,
+            job.get("parentStartedEpoch"),
+            job.get("originalStartedEpoch"),
+            None if has_replacement_marker else job.get("startedEpoch"),
+        )
+        if v is not None
+    ]
+    started = min(float(v) for v in started_candidates) if started_candidates else now_ts
+
+    total_candidates = [
+        v for v in (
+            prior_pb.get("totalBudgetSec"),
+            existing.get("totalBudgetSec"),
+            inherited.get("totalBudgetSec"),
+            prior_job.get("parentBudgetSec") if isinstance(prior_job, dict) else None,
+            None if has_replacement_marker else job.get("parentBudgetSec"),
+        )
+        if v is not None
+    ]
+    total = max(1.0, min(float(v) for v in total_candidates)) if total_candidates else 0.0
+
+    deadline_candidates = []
+    if total > 0.0:
+        deadline_candidates.append(started + total)
+    trusted_deadlines = (
+        (
+            prior_pb.get("deadlineEpoch"),
+            inherited.get("deadlineEpoch"),
+            prior_job.get("parentDeadlineEpoch") if isinstance(prior_job, dict) else None,
+        )
+        if has_replacement_marker
+        else (
+            prior_pb.get("deadlineEpoch"),
+            existing.get("deadlineEpoch"),
+            inherited.get("deadlineEpoch"),
+            prior_job.get("parentDeadlineEpoch") if isinstance(prior_job, dict) else None,
+            job.get("parentDeadlineEpoch"),
+            job.get("deadlineEpoch"),
+        )
+    )
+    for d_val in trusted_deadlines:
+        if d_val is not None:
+            deadline_candidates.append(float(d_val))
+    deadline = min(deadline_candidates) if deadline_candidates else now_ts
+
+    approval_id = str(
+        prior_pb.get("approvalId")
+        or existing.get("approvalId")
+        or inherited.get("approvalId")
+        or (prior_job.get("approvalId") if isinstance(prior_job, dict) else "")
+        or job.get("approvalId")
+        or "approved-parent-budget"
+    ).strip()
+
+    remaining = max(0.0, round(deadline - now_ts, 2))
+    usable = max(0.0, round(remaining - max(0.0, float(reserve_sec)), 2))
+    preserved = {
+        "status": "OK" if usable > 0.0 else "PARENT_BUDGET_EXHAUSTED",
+        "approvalId": approval_id,
+        "startedEpoch": round(started, 2),
+        "totalBudgetSec": round(total if total > 0.0 else max(0.0, deadline - started), 2),
+        "deadlineEpoch": round(deadline, 2),
+        "remainingSec": remaining,
+        "usableRemainingSec": usable,
+        "reserveSec": round(max(0.0, float(reserve_sec)), 2),
+        "resetOnCompaction": False,
+        "executionAllowed": usable > 0.0,
+    }
+    job["parentBudget"] = preserved
+    return preserved
+
+
+def apply_slot_result_guarding_late_arrivals(
+    slot: dict,
+    incoming: dict,
+    *,
+    now_epoch: float | None = None,
+) -> dict:
+    """Accept result ONLY from non-empty matching active runId with valid non-expired parentBudget; quarantine all late/unattributed arrivals."""
+    import time as _time
+    now_ts = float(now_epoch) if now_epoch is not None else _time.time()
+    active_run = str(slot.get("activeRunId") or slot.get("run_id") or "").strip()
+    arriving_run = str(incoming.get("runId") or incoming.get("run_id") or "").strip()
+    already_committed = bool(slot.get("finalCommitted"))
+    pb = slot.get("parentBudget")
+    missing_budget = not isinstance(pb, dict) or not pb
+    rem_sec = float(pb.get("remainingSec", 0.0)) if isinstance(pb, dict) and pb.get("remainingSec") is not None else 0.0
+    deadline_ep = float(pb["deadlineEpoch"]) if isinstance(pb, dict) and pb.get("deadlineEpoch") is not None else None
+    parent_expired = (
+        missing_budget
+        or rem_sec <= 0.0
+        or (deadline_ep is not None and now_ts >= deadline_ep)
+        or bool(incoming.get("lateAfterDeadline"))
+    )
+    missing_or_mismatched_run = (not arriving_run) or (not active_run) or (active_run != arriving_run)
+
+    if already_committed or parent_expired or missing_or_mismatched_run:
+        reason = (
+            "already_committed" if already_committed
+            else ("missing_parent_budget" if missing_budget
+                  else ("parent_expired" if parent_expired
+                        else ("missing_run_id" if not arriving_run else "superseded_by_replacement")))
+        )
+        quarantined = list(slot.get("quarantinedLateResults") or [])
+        quarantined.append({"runId": arriving_run, "reason": reason})
+        slot["quarantinedLateResults"] = quarantined
+        return {"adopted": False, "spawnFollowUp": False, "status": "QUARANTINED_LATE_RESULT", "reason": reason}
+
+    slot["committedResult"] = incoming.get("summary")
+    slot["committedRunId"] = arriving_run
+    slot["finalCommitted"] = True
+    return {"adopted": True, "spawnFollowUp": False, "status": "ADOPTED_ACTIVE_OWNER", "reason": "ok"}
+
+
 def terminal_record(row, root, allowed_roots=()):
     """Require the exact managed recorder and confirmed process-tree cleanup."""
     if row.get("terminal") is not True or row.get("started") is not True:

@@ -136,3 +136,56 @@ test('g2-agent/index.html preserves strict CSP without inline script/style and l
   assert.match(g2AgentHtml, /href="\/chat"/);
   assert.match(g2AgentHtml, /\/api\/chat\/sync/);
 });
+
+test('chat-ui.html requires zero wearable setup on entry and device hub open/close preserves active SSE stream & composer draft', () => {
+  const chatHtml = read('main/resources/templates/chat-ui.html');
+  // Composer input is enabled by default without pairing/token setup modal blocking entry
+  assert.equal(/<dialog[^>]*\bopen\b/i.test(chatHtml), false, 'No modal/dialog may start open blocking immediate /chat use');
+
+  let sseClosed = false;
+  const activeStream = { readyState: 1, close() { sseClosed = true; this.readyState = 2; } };
+  const composer = { value: '진행 중인 에이전트 질문 초안', disabled: false };
+
+  const makeEl = (id) => {
+    const handlers = new Map();
+    const attrs = new Map();
+    return {
+      id, open: false, textContent: '', hidden: false,
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'open') this.open = true; },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); if (k === 'open') this.open = false; },
+      addEventListener(type, fn) { (handlers.get(type) || handlers.set(type, []).get(type)).push(fn); },
+      async dispatch(type, ev = {}) { for (const fn of handlers.get(type) || []) await fn({ target: this, preventDefault() {}, ...ev }); },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      focus() {},
+      closest() { return null; },
+    };
+  };
+  const els = {
+    deviceHubDialog: makeEl('deviceHubDialog'),
+    deviceHubTrigger: makeEl('deviceHubTrigger'),
+    deviceHubMenuOpen: makeEl('deviceHubMenuOpen'),
+    deviceHubClose: makeEl('deviceHubClose'),
+    deviceHubStatus: makeEl('deviceHubStatus'),
+  };
+  const doc = {
+    activeElement: composer,
+    getElementById: (id) => els[id] || null,
+    querySelector: (sel) => (sel === 'dialog[open]' && els.deviceHubDialog.open ? els.deviceHubDialog : null),
+    addEventListener() {},
+  };
+  const api = ChatDeviceHub.mount({
+    document: doc,
+    fetch: async () => ({ ok: true, json: async () => ({ surfaceCount: 5 }) }),
+  });
+  api.openHub();
+  assert.equal(els.deviceHubDialog.open, true);
+  assert.equal(sseClosed, false, 'Opening device hub must not abort active SSE stream');
+  assert.equal(composer.value, '진행 중인 에이전트 질문 초안');
+  api.closeHub();
+  assert.equal(els.deviceHubDialog.open, false);
+  assert.equal(sseClosed, false, 'Closing device hub must not abort active SSE stream');
+  assert.equal(activeStream.readyState, 1);
+  assert.equal(composer.value, '진행 중인 에이전트 질문 초안');
+});

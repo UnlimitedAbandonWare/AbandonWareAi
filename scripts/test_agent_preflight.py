@@ -239,6 +239,19 @@ class PreflightSignalsTest(unittest.TestCase):
         self.assertEqual(AP.goal_switch_field(self.root, "python", None)["status"],
                          "skipped")
 
+    def test_goal_switch_probe_always_passes_no_auto_reap(self):
+        captured = []
+
+        def fake_probe(argv, cwd, timeout=30):
+            captured.append(list(argv))
+            return {"status": "ok", "exitCode": 0, "result": {"allowedOpen": True, "switchRequired": False}}
+
+        res = AP.goal_switch_field(self.root, "python", "agy", probe=fake_probe, skip_lease_scan=True)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("--no-auto-reap", captured[0])
+        self.assertIn("--skip-lease-scan", captured[0])
+
     def test_main_smoke_collect_missing_root_surfaces(self):
         out = AP.collect(self.root, agent=None)
         self.assertEqual(out["schemaVersion"], "awx.agent-preflight.v1")

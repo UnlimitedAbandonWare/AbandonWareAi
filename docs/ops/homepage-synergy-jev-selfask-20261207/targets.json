@@ -1,0 +1,92 @@
+{
+  "targets": [
+    {
+      "path": "main/java/com/example/lms/assist/JevBudgetLedger.java",
+      "sha256": null
+    },
+    {
+      "path": "main/java/com/example/lms/assist/JevEvaluationRuntime.java",
+      "sha256": "e074856b1485cf78c17b0374298d80bdfdc7bf3309bc2eea5c8dceed1a52209c"
+    },
+    {
+      "path": "main/java/com/example/lms/assist/JevChoiceAdvisor.java",
+      "sha256": "84bd56c5f5c721c604ae403d40d42eb9c299f81e23edb76043c40c31d7482c56"
+    },
+    {
+      "path": "main/java/com/example/lms/assist/JevGatewayClient.java",
+      "sha256": "9d1cd8491513850851d1708c3be15dc251c423637f86d07ce9eeff7052c014cb"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/handler/OrchestrationGate.java",
+      "sha256": "7b99be05c1eed49e3693f0f146bb95231d478350d237b80354244e392aff2012"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/handler/JevRetrievalGateHandler.java",
+      "sha256": "4b7288bee2813202130efad5f3072092cdeda922fff1616b0c7121b69fed5153"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/SelfAskPlanner.java",
+      "sha256": "c39fd8c91e95285f2bfe55bef8f5b2c85d847b03aa0e0627a4684b9f59c32c83"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/SelfAskSearchBudget.java",
+      "sha256": "d1bcbeac808745ef4b7a8edfc7c94470e9bd3aa25b1fd3854d76efe5aab69cca"
+    },
+    {
+      "path": "main/java/com/example/lms/llm/OpenAiBenefitPolicy.java",
+      "sha256": null
+    },
+    {
+      "path": "main/java/com/example/lms/llm/OpenAiModelSelectionPolicy.java",
+      "sha256": "ab131bfe93ffce3bb892730aa014d81e53209b4462a794fb350a803d7693e9bd"
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailureCategory.java",
+      "sha256": null
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailureAlertRelay.java",
+      "sha256": null
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternDetector.java",
+      "sha256": "4cf9c0468c0618775698704d199b95aeb404331746dbd8437d843281e2e35165"
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternOrchestrator.java",
+      "sha256": "c15e6c622efddf7d0bc287a9c1c585ec1462688cefc74acf3755e5a17cfc8762"
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/failpattern/FailurePatternJsonlWriter.java",
+      "sha256": "c5231a867f4755ef4771dd80ea25d3338521604621242a27f44121af00cde8a6"
+    },
+    {
+      "path": "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+      "sha256": "90d10081cc0d869b7f42abe0efd2b0bef817b943843f8aa625fe1d9a52620ac6"
+    },
+    {
+      "path": "main/resources/static/js/chat-trace-ui.js",
+      "sha256": "3d66e5ae6ac13e1002a809aa4b4e4a81fbd79fdd1853e0f545d80b6fe119652c"
+    },
+    {
+      "path": "scripts/apikit/jev_ledger.py",
+      "sha256": "2b2c65c8a3e5c6f016d204afdf09c50c8efec2803a950735fd88872fcfd29b78"
+    },
+    {
+      "path": "scripts/orch/dyn/jev_wire.py",
+      "sha256": "7c3f6c2d501b7e4fbf4e615cdfc176cfd952f680a83d447ec2fec0f0cc540994"
+    },
+    {
+      "path": "scripts/dot_api_fail_reporter.py",
+      "sha256": "67da2c341d918401cc22a81a4b529fe850e16e03d449203874eb6f5349a91ddc"
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/rag/HomepageSynergyJevSelfAskAcceptanceTest.java",
+      "sha256": null
+    },
+    {
+      "path": "scripts/test_jev_devtool_and_dot_alert_isolation.py",
+      "sha256": null
+    }
+  ]
+}

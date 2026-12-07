@@ -119,4 +119,55 @@ class NativeSurfaceIsolationFocusedTest {
             assertThat(SemanticRequestFingerprint.request(phone, "/api/chat/sync", "fixture")).isNotEqualTo(evenFingerprint);
         }
     }
+
+    @Test
+    void caseInsensitiveDabarkUsesSmartphoneProfileWhileG2BlocksRichSurfaceHeaderSpoofingAndRestoresBudget() {
+        var phoneReq = new MockHttpServletRequest("POST", "/api/chat/sync");
+        phoneReq.setAttribute(NATIVE, true);
+        phoneReq.addHeader("X-OpenClaw-Agent-Id", "Dabark");
+        var pipeline = mock(G2AgentAnswerPipeline.class);
+        phoneReq.setAttribute(NativeSyncChatRepresentation.class.getName() + ".g2Pipeline", pipeline);
+        when(pipeline.isEnabled()).thenReturn(true);
+        when(pipeline.answer(any(ChatRequestDto.class), any())).thenReturn(
+                new G2AgentAnswerPipeline.Result("phone answer https://example.com", List.of(), Map.of(), Map.of(), "none", "fixture-model"));
+
+        var parentBudget = new com.abandonware.ai.addons.budget.TimeBudget(45_000L);
+        com.abandonware.ai.addons.budget.TimeBudgetContext.set(parentBudget);
+        try (var ingress = mockStatic(G2OwnerTokenIngress.class)) {
+            ingress.when(() -> G2OwnerTokenIngress.verifiedCredentialId(phoneReq)).thenReturn("fixture-credential");
+            NativeSyncChatRepresentation.grounded(phoneReq, ChatRequestDto.builder().message("hi").build(), "anonymousUser", "fixture");
+            assertThat(com.abandonware.ai.addons.budget.TimeBudgetContext.get()).isSameAs(parentBudget);
+        } finally {
+            com.abandonware.ai.addons.budget.TimeBudgetContext.clear();
+        }
+        verify(pipeline).answer(any(ChatRequestDto.class),
+                argThat(profile -> profile != null && profile.kind() == com.example.lms.device.DeviceSurfaceKind.SMARTPHONE_DABARK));
+
+        // Authenticated G2 without dabark header cannot spoof X-Awx-Surface: web-chat to bypass 0-URL G2 formatting
+        var spoofedG2 = new MockHttpServletRequest("POST", "/api/chat/sync");
+        spoofedG2.setAttribute(NATIVE, true);
+        spoofedG2.addHeader("X-Awx-Surface", "web-chat");
+        var g2Pipeline = mock(G2AgentAnswerPipeline.class);
+        spoofedG2.setAttribute(NativeSyncChatRepresentation.class.getName() + ".g2Pipeline", g2Pipeline);
+        when(g2Pipeline.isEnabled()).thenReturn(true);
+        when(g2Pipeline.answer(any(ChatRequestDto.class))).thenReturn(
+                new G2AgentAnswerPipeline.Result("g2 answer", List.of(), Map.of(), Map.of(), "none", "fixture-model"));
+        try (var ingress = mockStatic(G2OwnerTokenIngress.class)) {
+            ingress.when(() -> G2OwnerTokenIngress.verifiedCredentialId(spoofedG2)).thenReturn("fixture-credential");
+            NativeSyncChatRepresentation.grounded(spoofedG2, ChatRequestDto.builder().message("hi").build(), "anonymousUser", "fixture");
+        }
+        verify(g2Pipeline).answer(any(ChatRequestDto.class));
+
+        // Duplicate X-Awx-Surface headers fail closed with 400
+        var dupSurface = new MockHttpServletRequest("POST", "/api/chat/sync");
+        dupSurface.setAttribute(NATIVE, true);
+        dupSurface.addHeader("X-Awx-Surface", "even-g2");
+        dupSurface.addHeader("X-Awx-Surface", "web-chat");
+        try (var ingress = mockStatic(G2OwnerTokenIngress.class)) {
+            ingress.when(() -> G2OwnerTokenIngress.verifiedCredentialId(dupSurface)).thenReturn("fixture-credential");
+            var failure = assertThrows(ResponseStatusException.class,
+                    () -> NativeSyncChatRepresentation.grounded(dupSurface, new ChatRequestDto(), "anonymousUser", "fixture"));
+            assertThat(failure.getStatusCode().value()).isEqualTo(400);
+        }
+    }
 }

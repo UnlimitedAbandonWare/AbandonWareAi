@@ -541,6 +541,22 @@ public class SearchDecisionService {
         boolean privacyBlocked = query != null && (com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)
                 || com.example.lms.service.guard.SensitiveTopicDetector.isSensitiveText(query));
         boolean explicitTextOptOut = isExplicitAutoSearchOptOut(query);
+        boolean internalOnlyRagRequired = !privacyBlocked
+                && (mode == null || mode == SearchMode.AUTO)
+                && constraint != null
+                && constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.FORBIDDEN
+                && constraint.ragConstraint() == RoutingConstraintDecision.TriConstraint.REQUIRED;
+        if (internalOnlyRagRequired) {
+            DynamicRagRoute internalRoute = constraint.graphRagConstraint() == RoutingConstraintDecision.TriConstraint.REQUIRED
+                    ? DynamicRagRoute.GRAPH_RAG : DynamicRagRoute.LITE_RAG;
+            SearchDecision.Depth internalDepth = internalRoute == DynamicRagRoute.GRAPH_RAG
+                    ? SearchDecision.Depth.DEEP : SearchDecision.Depth.LIGHT;
+            traceDynamicRouteMetadata(internalRoute);
+            recordSkippedWebSearchTrace();
+            return new PublicChatDecision(new SearchDecision(false, internalDepth, base.providers(),
+                    internalRoute.limitTopK(base.topK()), "internal_only_rag_scope", internalRoute, constraint),
+                    internalRoute);
+        }
         boolean explicitConstraintNoWeb = (mode == null || mode == SearchMode.AUTO)
                 && constraint != null
                 && constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.FORBIDDEN
@@ -548,8 +564,8 @@ public class SearchDecisionService {
         if (privacyBlocked || explicitTextOptOut || explicitConstraintNoWeb) {
             traceDynamicRouteMetadata(DynamicRagRoute.DIRECT_ANSWER);
             recordSkippedWebSearchTrace();
-            String blockReason = (explicitTextOptOut
-                    || (explicitConstraintNoWeb && constraint.decisionReasons().contains("USER_EXPLICIT_NO_SEARCH")))
+            String blockReason = (!privacyBlocked && (explicitTextOptOut
+                    || (explicitConstraintNoWeb && constraint.decisionReasons().contains("USER_EXPLICIT_NO_SEARCH"))))
                     ? "explicit_no_search_opt_out"
                     : (explicitConstraintNoWeb && constraint.contextRequired() ? "session_context" : "self_contained_task");
             return new PublicChatDecision(new SearchDecision(false, SearchDecision.Depth.LIGHT, base.providers(),
@@ -670,7 +686,7 @@ public class SearchDecisionService {
                 && SELF_CONTAINED_CODE_ACTION_CUE.matcher(effective).find();
     }
 
-    private static boolean isExplicitAutoSearchOptOut(String query) {
+    public static boolean isExplicitAutoSearchOptOut(String query) {
         if (query == null || query.isBlank()) {
             return false;
         }
