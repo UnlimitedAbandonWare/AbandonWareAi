@@ -11,18 +11,25 @@ Use this skill when working in **Gemini 4 Carbon (High)** (or Carbon planner + H
 
 - **UI Model Selection**: `Gemini 4 Carbon (High)` (`gemini-4-carbon-high` planner).
 - **Sovereignty**: Carbon remains `requestedModel=gemini-4-carbon` even on bounded sub-tasks when Carbon is selected (`scripts/agy_native_policy.py`), using Hydrogen selectively as `recommendedExecutorModel` when available.
-- **Quota Transfer Rule**: Transfer command to Codex Desktop only when a fresh official observation reports `<30%` remaining (`>=30%` or `quota_unknown` retains Carbon).
+- **Quota Transfer Rule**: Use the lower observed Gemini remainder. Codex leads below 30%, when Carbon is unavailable, or when shared quota is exhausted. At 30% or above, available Carbon keeps command if it already leads. Unknown quota preserves the current owner unless another gate applies. Standalone Hydrogen and excluded Neon route to Codex. Admitted Hydrogen may assist with bounded work, and shared exhaustion stops new Hydrogen work. Follow the [commander policy](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#carbon-primary-commander-correction) for recovery.
 
 ## 2. Single-Call Startup & Dynamic Tier Allocation
 
 1. Check session cockpit in one bounded MCP call:
    - `agy_turn_cockpit(focus="challenger:status")` (`<1.32KB`, hot-reloaded via `agy_fleet_mcp_core.py`)
-2. Compute optimal allocation before spawning subagents or fleets:
-   - `python -B scripts/agy_challenger_engine.py plan --goal "<task>" --files "<csv>" [--classroom]`
-   - **T1 (`T1_CARBON_DIRECT`)**: `<=2` files or `DIRECT_REUSE` trace hit — execute directly with `agy_batch_slice` (zero fleet overhead).
-   - **T2 (`T2_CARBON_NATIVE_WORKFLOW`)**: Classroom or multi-angle read-only audit — use `/run-workflow` (`parallel(items, fn)` + `pipeline` + `trajectory`).
-   - **T3 (`T3_HYBRID_SLIM`)**: 3–6 files — `SOL 6.2 x2` (1 architect + 1 independent verifier) + `Devin 3..6`.
-   - **T4 (`T4_CHALLENGER_CAMPAIGN`)**: Large multi-domain campaigns — `SOL 6.2 x5` (`sol-1..4` + independent `sol-5`) + `Devin <=20` dynamic DAG waves (`agy_fleet_validate` + `agy_fleet_launch`).
+2. Compute optimal model-differentiated allocation before spawning subagents or fleets:
+   - `python -B scripts/agy_challenger_engine.py plan --goal "<task>" --files "<csv>" --model auto [--classroom]` (or MCP `agy_turn_cockpit(focus="challenger:plan:auto|carbon|hydrogen:<goal>")`)
+   - **Carbon (`CARBON_ACTIVE_DEV`, `--model carbon`)**:
+     - **T1 (`T1_CARBON_DIRECT`)**: `<=2` files or `DIRECT_REUSE` trace hit — execute directly with `agy_batch_slice` (zero fleet overhead).
+     - **T2 (`T2_CARBON_NATIVE_WORKFLOW`)**: Classroom or multi-angle read-only audit — use `/run-workflow` (`parallel(items, fn)` + `pipeline` + `trajectory`).
+     - **T3 (`T3_HYBRID_SLIM`)**: 3–6 files — `SOL 6.2 x2` (1 architect + 1 independent verifier) + `Devin 3..6`.
+     - **T4 (`T4_CHALLENGER_CAMPAIGN`)**: Large multi-domain campaigns — `SOL 6.2 x5` (`sol-1..4` + independent `sol-5`) + `Devin <=20` dynamic DAG waves (`agy_fleet_validate` + `agy_fleet_launch`).
+   - **Hydrogen (`HYDROGEN_ORCHESTRATOR`, `--model hydrogen`)**:
+     - **H0 (`H0_HYDROGEN_REUSE_ONLY`)**: `DIRECT_REUSE` trace hit — reuse verified artifact without direct compute.
+     - **H1 (`H1_HYDROGEN_DELEGATED_MICRO`)**: `<=2` files — delegate directly to `Devin (1..2)` + optional `SOL 6.2 (1)` (`directWorkAllowed=False`, `summaryOnlyContext=True`, `32 KiB` budget).
+     - **H2 (`H2_HYDROGEN_SOL_DESIGN_DEVIN_EXEC`)**: 3–6 files — `SOL 6.2 x2` + `Devin 3..10`.
+     - **H3 (`H3_HYDROGEN_FULL_ORCHESTRATOR`)**: complex or `>6` files — `SOL 6.2 x5` + `Devin <=20` (`directWorkAllowed=False`, summary packets only).
+   - **Unidentified (`--model auto` when runtime undetected & `configs/agy-model-policy.json` = `"auto"`)**: Refuses to guess (`POLICY_SELECTION_REQUIRED`); configure `configs/agy-model-policy.json` or `AWX_AGY_MODEL_POLICY` explicitly.
 
 ## 3. High-Efficiency Tool Patterns
 
