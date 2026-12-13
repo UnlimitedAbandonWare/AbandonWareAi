@@ -84,8 +84,11 @@ DEFAULT_MAX_FILESIZE = "1M"
 TRUNC_MARK = "# TRUNCATED"
 
 _SECRET_EXACT = {"auth.json", ".secrets", "credentials", "credentials.json"}
-_SECRET_PREFIXES = (".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+_SECRET_PREFIXES = (".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+                    "auth.json.", "credentials.", ".mcp.json", "rollout-")
 _SECRET_SUFFIXES = (".pem", ".key", ".jks", ".keystore", ".p12", ".pfx", ".kdbx", ".keytab")
+_HISTORY_DIRS = ("recovery", "sessions", "archived_sessions", "backup", "backups")
+_SECRET_EXACT.update(("rollout.jsonl", "cookies.json", "tokens.json", ".netrc"))
 
 
 def _clamp(value: int, lo: int, hi: int) -> int:
@@ -98,7 +101,7 @@ def is_secret_path(rel_path: str) -> bool:
         low = part.lower()
         if low in _SECRET_EXACT or low.startswith(_SECRET_PREFIXES):
             return True
-        if low.startswith("credentials.") or low.endswith(_SECRET_SUFFIXES):
+        if low.endswith(_SECRET_SUFFIXES):
             return True
     return False
 
@@ -116,7 +119,10 @@ def resolve_repo_file(rel: str) -> tuple[Path | None, str | None]:
         full.relative_to(ROOT)
     except ValueError:
         return None, "path escapes repo root"
-    if is_secret_path(norm):
+    resolved = full.relative_to(ROOT)
+    if (is_secret_path(norm) or is_secret_path(str(resolved))
+            or any(part.lower() in _HISTORY_DIRS for part in resolved.parts)
+            or (full.is_file() and full.stat().st_nlink > 1)):
         return None, "blocked secret-like path"
     return full, None
 
@@ -125,6 +131,8 @@ def resolve_search_dir(raw: str) -> tuple[Path | None, str | None]:
     """Resolve a search root: relative paths anchor at repo root."""
     p = Path(raw)
     full = p.resolve() if p.is_absolute() else (ROOT / p).resolve()
+    if is_secret_path(str(full)) or any(part.lower() in _HISTORY_DIRS for part in full.parts):
+        return None, "blocked sensitive search root"
     if not full.is_dir():
         return None, f"not a directory: {raw}"
     return full, None
@@ -142,6 +150,20 @@ def exclusion_globs(root: Path) -> list[str]:
         # Searching inside agent-handoff: every scratch dir is excluded.
         globs.append("!**/scratch/**")
     return globs
+
+
+def _add_globs(cmd: list[str], root: Path, requested: list[str]) -> None:
+    # rg resolves competing -g rules in order. An include must never reopen a denied path.
+    cmd.append("--no-config")
+    for glob in requested:
+        cmd.extend(["-g", glob])
+    for glob in exclusion_globs(root):
+        cmd.extend(["--iglob", glob])
+    patterns = [*sorted(_SECRET_EXACT), *_HISTORY_DIRS,
+                *(name + "*" for name in _SECRET_PREFIXES),
+                *("*" + suffix for suffix in _SECRET_SUFFIXES)]
+    for pattern in patterns:
+        cmd.extend(["--iglob", "!**/" + pattern])
 
 
 def _rg_bin() -> str | None:
@@ -284,10 +306,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         cmd.append("-F")
     if args.context is not None:
         cmd.extend(["-C", str(max(0, args.context))])
-    for g in exclusion_globs(root):
-        cmd.extend(["-g", g])
-    for g in args.globs:
-        cmd.extend(["-g", g])
+    _add_globs(cmd, root, args.globs)
     if args.max_depth is not None:
         cmd.extend(["--max-depth", str(max(0, args.max_depth))])
     for pat in pats:
@@ -317,10 +336,7 @@ def _run_summary(args: argparse.Namespace, rg: str, root: Path,
             cmd.append("-i")
         if args.fixed_strings:
             cmd.append("-F")
-        for g in exclusion_globs(root):
-            cmd.extend(["-g", g])
-        for g in args.globs:
-            cmd.extend(["-g", g])
+        _add_globs(cmd, root, args.globs)
         if args.max_depth is not None:
             cmd.extend(["--max-depth", str(max(0, args.max_depth))])
         cmd.extend(["--", pat, str(root)])
@@ -358,8 +374,6 @@ def cmd_files(args: argparse.Namespace) -> int:
     max_lines = _clamp(args.max_lines, 1, HARD_MAX_LINES)
     max_bytes = _clamp(args.max_bytes, MIN_BYTES, HARD_MAX_BYTES)
     cmd = [rg, "--files", "--color", "never", "--no-messages"]
-    for g in exclusion_globs(root):
-        cmd.extend(["-g", g])
     extra_globs = list(args.globs)
     if getattr(args, "file_pattern", None):
         fp = args.file_pattern
@@ -370,8 +384,7 @@ def cmd_files(args: argparse.Namespace) -> int:
         else:
             pat_glob = f"!**/{core}" if neg else f"**/{core}"
         extra_globs.append(pat_glob)
-    for g in extra_globs:
-        cmd.extend(["-g", g])
+    _add_globs(cmd, root, extra_globs)
     if args.max_depth is not None:
         cmd.extend(["--max-depth", str(max(0, args.max_depth))])
     cmd.append(str(root))

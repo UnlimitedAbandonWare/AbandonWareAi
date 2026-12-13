@@ -42,6 +42,7 @@ python -B scripts/codex_triage_cli.py spring cycle-dry-run --paths <p1> --port <
   delegate로 그대로 전달.
 
 ## Don't
+- 중단 세션 인수 시 과거 세션·복구·백업 폴더에는 재귀 본문 검색을 실행하지 않는다. 지정한 실행 ID의 메타데이터와 공개 가능한 소스·영수증의 구조화 필드만 확인한다. 인증 파일, 원본 대화·도구 로그, 링크 대상은 제외하며 차단된 검색을 원시 rg 등으로 우회하지 않는다.
 - `.env*`·auth.json·`.secrets`·`*.pem`·`*.key`·`id_*` 내용은 slice/search이 자체 차단한다.
   우회 시도 금지.
 - `bat`로 Start-RAG/Close-RAG 계열을 실행하는 것은 상위 브리프 권한이 있을 때만;

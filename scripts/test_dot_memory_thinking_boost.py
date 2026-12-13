@@ -388,6 +388,30 @@ class TestStartupCost(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["when"], "2027-02-28")
 
+    def test_current_catalog_competes_on_visible_terms_without_promoting_drift(self):
+        import dev_knowledge_catalog
+        needle = "alpine saffron juniper quartz"
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / "docs/kb/historical-dev-knowledge-catalog.json"
+            catalog.parent.mkdir(parents=True)
+            catalog.write_text("{}", encoding="utf-8")
+            base = Path(tmp) / boost.HANDOFF
+            base.mkdir(parents=True)
+            (base / "DOT_MEMORY_PACK.md").write_text("alpine saffron juniper", encoding="utf-8")
+            entry = dict(id="SYNTHETIC", summary=needle, score=90, validityClass="IMMEDIATE_REUSE")
+            for fresh, label, expected in [
+                ("current", "IMMEDIATE_REUSE", "github-memory"),
+                ("drifted", "IMMEDIATE_REUSE", "pack"),
+                ("current", "CONFLICT_OR_OBSOLETE", "pack"),
+                ("current", "NEEDS_VERIFICATION", "pack"),
+                ("current", "ADAPT_FOR_CURRENT", "pack"),
+            ]:
+                with self.subTest(fresh=fresh, label=label):
+                    doc = {"entries": [dict(entry, sourceFreshness=fresh, validityClass=label)]}
+                    with patch.object(dev_knowledge_catalog, "query_catalog", return_value=doc):
+                        hits = boost.recall(needle, root=tmp)
+                    self.assertEqual(hits[0]["kind"], expected)
+
     def test_bm25_github_memory_outranks_stale_and_future_timestamp_gets_zero_bonus(self):
         future = datetime(2099, 1, 1, tzinfo=timezone.utc)
         now = datetime(2026, 12, 13, tzinfo=timezone.utc)

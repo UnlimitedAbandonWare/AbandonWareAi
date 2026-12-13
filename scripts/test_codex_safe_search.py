@@ -56,6 +56,32 @@ class GlobTests(unittest.TestCase):
 
 
 class SearchFilesTests(unittest.TestCase):
+    def test_recovery_exclusions_win_over_user_globs(self):
+        root = Path(self.tmp.name)
+        for name in ("RECOVERY/event.txt", "sessions/rollout.jsonl", "backup/AUTH.JSON.old",
+                     "src/Credentials.JSON", "src/id_ed25519", "src/store.p12", "src/.env.demo"):
+            path = root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("EXCLUDED_FIXTURE", encoding="utf-8")
+        for command in (["search", "--pattern", "EXCLUDED_FIXTURE"],
+                        ["search", "--pattern", "EXCLUDED_FIXTURE", "--summary"],
+                        ["files"]):
+            code, out, _ = run_cli(command + ["--path", str(root), "--glob", "**/*"])
+            self.assertEqual(0, code)
+            for name in ("event.txt", "rollout.jsonl", "AUTH.JSON.old", "Credentials.JSON",
+                         "id_ed25519", "store.p12", ".env.demo"):
+                self.assertNotIn(name, out)
+            if command == ["files"]:
+                self.assertIn("a.txt", out)
+
+    def test_recovery_root_and_sensitive_slice_rejected(self):
+        for folder in ("recovery", "sessions", ".secrets", "backups"):
+            d = Path(self.tmp.name) / folder
+            d.mkdir()
+            self.assertIsNone(css.resolve_search_dir(str(d))[0])
+        for name in ("src/AUTH.JSON.bak", "src/credentials.csv", "sessions/rollout.jsonl"):
+            self.assertIsNone(css.resolve_repo_file(name)[0])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = Path(self.tmp.name)

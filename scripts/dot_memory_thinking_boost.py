@@ -424,6 +424,9 @@ def _live_prompt_records(base, terms, now):
     return hits
 
 
+_TIER_ONE_TERM_WEIGHT = 4.0
+
+
 def _github_knowledge_records(root, query, now):
     """Recall verified GitHub catalog + CDR records cleanly without importing argparse."""
     cat_path = os.path.join(root, "docs", "kb", "historical-dev-knowledge-catalog.json")
@@ -438,6 +441,7 @@ def _github_knowledge_records(root, query, now):
         return []
     res = dkc.query_catalog(root, ask=query, limit=4, max_bytes=2000, include_obsolete=True)
     hits = []
+    terms = expand_terms(query)
     for w in res.get("warnings") or []:
         wid = str(w.get("id") or "")
         if not wid:
@@ -461,13 +465,18 @@ def _github_knowledge_records(root, query, now):
         tag = f"{e.get('validityClass')}/{fresh}"
         if not is_current:
             tag = f"DRIFTED/{tag}"
+        line = _oneline(f"[{tag}] {eid}: {e.get('summary')}")
+        # Compare visible matches on the same scale as tier-one pack lines.
+        if fresh == "current" and e.get("validityClass") == "IMMEDIATE_REUSE":
+            visible = line.removeprefix(f"[{tag}] ")
+            rank_score = max(rank_score, round(_TIER_ONE_TERM_WEIGHT * _match_score(visible, terms), 2))
         when = str(e.get("lastVerifiedAt") or e.get("period") or "2026-12")
         hits.append({
             "tier": 1,
             "kind": "github-memory",
             "ref": f"docs/kb/historical-dev-knowledge-catalog.json#{eid}",
             "when": when,
-            "line": _oneline(f"[{tag}] {eid}: {e.get('summary')}"),
+            "line": line,
             "score": rank_score,
         })
     return hits
@@ -487,7 +496,7 @@ def recall(query, limit=5, root=ROOT, now=None, *, for_prompt=False):
     pack = _read_text(os.path.join(base, "DOT_MEMORY_PACK.md"))
     log = _read_text(os.path.join(base, "DOT_MEMORY_LOG.md"), cap=400000)
     hits = _github_knowledge_records(root, query, now)
-    hits += _line_records(pack, 1, "pack", "DOT_MEMORY_PACK.md", 4.0, terms, now)
+    hits += _line_records(pack, 1, "pack", "DOT_MEMORY_PACK.md", _TIER_ONE_TERM_WEIGHT, terms, now)
     hits += _line_records(log, 2, "log", "DOT_MEMORY_LOG.md", 3.0, terms, now,
                           date_re=_DATE_RE)
     hits += _brief_records(base, terms, now)
