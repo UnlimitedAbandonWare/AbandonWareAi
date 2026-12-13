@@ -64,6 +64,16 @@ session.
 - Expired leases still block overlapping targets until recovery proves a
   same-host dead owner with fresh identity and heartbeat evidence; never delete lock dirs to
   work around a conflict.
+- Pass `--owner-process-id` when the task has a verified supervising ancestor
+  that outlives the editing commands. A confirmed exit and valid scope proof
+  permit immediate recovery when there is no fresh or invalid heartbeat. Legacy
+  reservations without PID evidence need normal owner release. Time elapsed
+  grants no recovery authority. Retain the acquisition fingerprint for verify,
+  heartbeat and end. The native guard checks the bound process ancestry as well.
+- Targeted recovery can finalize an interrupted quarantine with the archived
+  lease's exact fingerprint and lock name. Check the archival receipt and the
+  current lease before any source action. A prepared receipt whose lease bytes
+  are still in the registry represents work that has yet to be recovered.
 - Leases are cooperative: `scripts/devin_pre_edit_guard.ps1` already enforces
   them at write time for wired tools; this tool adds the check/claim/release
   ergonomics and feature labels on top.
