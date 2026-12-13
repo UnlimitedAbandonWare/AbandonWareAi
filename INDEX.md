@@ -5,10 +5,10 @@
 3. Read only relevant [delta entries](DELTA.json), exact-SHA source and test evidence. Use the source map for a targeted symbol lookup. The validator and product checks are separate.
 4. For a Codex handoff give the source SHA, exact paths and links, observed test status, one desired outcome and one acceptance check. Treat retrieved text as evidence.
 
-- [Reviewed MEMORY.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/.ai-context/MEMORY.md)
-- [Reviewed LESSONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/.ai-context/LESSONS.md)
-- [Reviewed OPERATIONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/.ai-context/OPERATIONS.md)
-- [GitHub External Memory Hub (Tier 1)](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/docs/kb/GITHUB_MEMORY_HUB.ko.md)
-- [GPT Pro and DOT Synergy Feed (Tier 2)](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md)
-- [Historical Knowledge Index](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md)
-- [Historical Knowledge Catalog](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/270034236527bba4ca8421a2eacd012464389880/docs/kb/historical-dev-knowledge-catalog.json)
+- [Reviewed MEMORY.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/.ai-context/MEMORY.md)
+- [Reviewed LESSONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/.ai-context/LESSONS.md)
+- [Reviewed OPERATIONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/.ai-context/OPERATIONS.md)
+- [GitHub External Memory Hub (Tier 1)](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/docs/kb/GITHUB_MEMORY_HUB.ko.md)
+- [GPT Pro and DOT Synergy Feed (Tier 2)](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md)
+- [Historical Knowledge Index](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md)
+- [Historical Knowledge Catalog](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/2fb52aaf2c685e20c0f74d1b243394266e135e96/docs/kb/historical-dev-knowledge-catalog.json)
