@@ -727,6 +727,62 @@ TRIGGERS = [
         "syntax": "dot_memory_thinking_boost.py recall \"<query>\"  (그록봇 세션 인덱스 포함 5-Tier 회상)",
     },
     {
+        "id": "codex-memory-handoff",
+        "keywords": [
+            "codex 기억 인계", "codex desktop 인계", "codex memory handoff",
+            "memory handoff", "openai 생태계 연계", "openai ecosystem synergy",
+            "codex_desktop_memory_handoff", "기억 인계 지시서",
+            "codex desktop continuation handoff",
+        ],
+        "intent": "codex-memory-handoff",
+        "skill": "demo1-swe21-sol-orchestrator",
+        "primary": "python -B scripts/dev_knowledge_catalog.py conditional-recall --ask \"<ask>\" --json",
+        "fallbacks": [
+            "python -B scripts/orchestra_paste.py --id <signal-id> --agent codex --continuation",
+            "python -X utf8 -B scripts/work_journal.py resume --task <task-id>",
+            "python -B scripts/build_codex_context_pack.py --check",
+        ],
+        "check": [
+            "docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md",
+            "scripts/orchestra_paste.py",
+            "scripts/dev_knowledge_catalog.py",
+        ],
+        "syntax": ("codex-memory-handoff: conditional-recall (~7ms) + orchestra_paste --continuation "
+                   "(GPT Pro/DOT 비자동 동기화 경계 포함)"),
+    },
+    # [WHY 2026-12-13] dot-memory-recall이 '기억'/'메모리'/'recall' 단일 키워드로
+    # '조건부 기억 검색' 같은 구체 질의를 훔치지 않도록 앞에 둔다.
+    {
+        "id": "historical-knowledge-recall",
+        "keywords": [
+            "과거 개발 기록", "과거 기록 검색", "역사 기록 복원", "historical knowledge",
+            "dev_knowledge_catalog", "정량지표 복원", "기술적 판단 근거", "채택 기각",
+            "시행착오 재발", "휴면 기능 카탈로그", "dormant feature", "rationale ledger",
+            "외부 기억장", "보조 기억장", "github memory", "github_memory_hub",
+            "synergy feed", "dot_and_gptpro_synergy_feed", "조건부 기억 검색",
+            "conditional-recall", "conditional recall", "bm25 보류", "dot 면접",
+            "dot_interview_and_portfolio_pack",
+        ],
+        "intent": "historical-knowledge-recall",
+        "skill": None,
+        "primary": "python -B scripts/dev_knowledge_catalog.py conditional-recall --ask \"<ask>\" --json",
+        "fallbacks": [
+            "python -B scripts/dev_knowledge_catalog.py query --ask \"<ask>\" --json",
+            "python -B scripts/dev_knowledge_catalog.py export-synergy",
+            "python -B scripts/dev_knowledge_catalog.py validate --json",
+            "python -B scripts/vibe_preflight.py --with-historical-knowledge \"<ask>\" --json",
+        ],
+        "check": [
+            "scripts/dev_knowledge_catalog.py",
+            "docs/kb/historical-dev-knowledge-catalog.json",
+            "docs/kb/GITHUB_MEMORY_HUB.ko.md",
+            "docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md",
+            "docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md",
+        ],
+        "syntax": ("dev_knowledge_catalog.py conditional-recall|query --ask \"<ask>\" [--target <path>] [--json] "
+                   "(1차 ~7ms 정적 카탈로그 · 이력/미적중/드리프트 시에만 2차 Git 폴백)"),
+    },
+    {
         "id": "dot-memory-recall",
         "keywords": ["메모리", "기억", "회상", "과거 기록", "이전 세션",
                      "지난번", "recall", "memory"],

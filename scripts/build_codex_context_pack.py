@@ -49,7 +49,10 @@ ROUTING_HINT = (
     'API 키와 연동 요청은 검색·위임 전에 공통 실행 규칙 '
     '`docs/agents-rules/DEMO1-LOCAL-QUICK-TASKS.md`를 적용한다.\n'
     '도구 선택은 `python -B scripts/dot_tool_pick.py "<요청>" --text`로 시작하고, '
-    '추가 판단이 필요하면 `docs/agents-rules/DEMO1-ROUTING-TABLE.md`의 해당 절만 확인한다.'
+    '추가 판단이 필요하면 `docs/agents-rules/DEMO1-ROUTING-TABLE.md`의 해당 절만 확인한다.\n'
+    '기억·판단 조회는 `docs/kb/GITHUB_MEMORY_HUB.ko.md` 및 '
+    '`python -B scripts/dev_knowledge_catalog.py conditional-recall --ask "<요청>" --json`을 우선 사용하고, '
+    '커밋 이력이 필요할 때만 Git 로그를 조회한다.'
 )
 
 DEFAULT_OUT = "data/agent-handoff/toolopt1101-context-pack/CONTEXT_PACK.md"
@@ -220,29 +223,52 @@ def _experience_recall_module():
     return None
 
 
+def _catalog_module():
+    for name in ("dev_knowledge_catalog", "scripts.dev_knowledge_catalog"):
+        try:
+            return importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name != name:
+                return None
+    return None
+
+
 def prior_cycle_tool_hints(root: Path, max_bytes=PRIOR_CYCLE_HINT_BYTES):
-    mod = _experience_recall_module()
-    if mod is None:
-        return []
-    try:
-        result = mod.recall(
-            root, ask=PRIOR_CYCLE_ASK, targets=list(PRIOR_CYCLE_TARGETS),
-            limit=3, max_bytes=max(700, max_bytes * 2), include_stale=False,
-        )
-    except Exception:
-        return []
-    entries = [
-        row for row in result.get("entries", [])
-        if row.get("verified")
-        and row.get("sourceFreshness") not in {"drifted", "deleted"}
-    ][:2]
-    if not entries:
-        return []
-    try:
-        digest = mod.format_compact_digest({"entries": entries}, max_bytes)
-    except Exception:
-        return []
-    return [line for line in digest.splitlines() if line.strip()]
+    lines: list[str] = []
+    cat_mod = _catalog_module()
+    if cat_mod is not None:
+        try:
+            q = cat_mod.query_catalog(
+                root, ask=PRIOR_CYCLE_ASK, targets=list(PRIOR_CYCLE_TARGETS),
+                limit=2, max_bytes=max(256, max_bytes * 2),
+            )
+            if q.get("status") == "ok" and q.get("entries"):
+                cat_digest = cat_mod.format_compact_digest(q, max_bytes=max_bytes)
+                lines.extend(line for line in cat_digest.splitlines() if line.strip())
+        except Exception:
+            pass
+    if not lines:
+        mod = _experience_recall_module()
+        if mod is not None:
+            try:
+                used = sum(len(ln.encode("utf-8")) + 1 for ln in lines)
+                rem = max_bytes - used
+                if rem >= 96:
+                    result = mod.recall(
+                        root, ask=PRIOR_CYCLE_ASK, targets=list(PRIOR_CYCLE_TARGETS),
+                        limit=3, max_bytes=max(700, rem * 2), include_stale=False,
+                    )
+                    entries = [
+                        row for row in result.get("entries", [])
+                        if row.get("verified")
+                        and row.get("sourceFreshness") not in {"drifted", "deleted"}
+                    ][: max(1, 2 - len(lines))]
+                    if entries:
+                        digest = mod.format_compact_digest({"entries": entries}, rem)
+                        lines.extend(line for line in digest.splitlines() if line.strip())
+            except Exception:
+                pass
+    return lines[:2]
 
 
 def extract_lines(spec: SourceSpec, data=None):
@@ -365,7 +391,7 @@ def render(root: Path, specs, caps, bodies=None, *, views=None, hints=None) -> s
     if hints:
         out.extend(f"- {line}" for line in hints)
     else:
-        out.append('- none fresh; scoped recall: `python -B scripts/git_experience_recall.py --ask "<task>" --compact`')
+        out.append('- none fresh; scoped recall: `python -B scripts/dev_knowledge_catalog.py conditional-recall --ask "<task>" --json`')
     for spec in specs:
         record = bodies[spec.label]
         view = views.get(spec.label, {"items": [], "deduped": 0, "kind": "skill" if spec.is_skill else "rule"})

@@ -24,9 +24,9 @@ EVAL_CASES: list[dict[str, Any]] = [
         "id": "Q01_BM25_DEFER",
         "memoryType": "decision",
         "ask": "bm25 RRF dense recall 보류 이유",
-        "targets": ["docs/rag_sparse_status.md"],
+        "targets": ["docs/RAG_SPARSE_STATUS.md"],
         "knowTopic": "bm25",
-        "expectedRefs": ["CDR-01", "HK-202612-BM25-SPARSE-RRF-DEFER", "docs/rag_sparse_status.md"],
+        "expectedRefs": ["CDR-01", "HK-202612-BM25-SPARSE-RRF-DEFER", "docs/RAG_SPARSE_STATUS.md"],
         "expectedTokens": ["0.8161", "0.6964", "95.24", "dense", "bm25", "cdr-01"],
         "staleSignals": ["2026-10-04", "01a1062c", "01a1066f"],
     },
@@ -143,6 +143,74 @@ EVAL_CASES: list[dict[str, Any]] = [
 ]
 
 
+HOLDOUT_CODEX_CASES: list[dict[str, Any]] = [
+    {
+        "id": "H01_CODEX_CONDITIONAL_HANDOFF",
+        "ask": "Codex Desktop 기억 인계 2단계 conditional-recall Antigravity 가역 전환",
+        "targets": ["docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md"],
+        "expectedRefs": ["HK-202612-CODEX-CONDITIONAL-RECALL-HANDOFF", "docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md"],
+        "expectedTokens": ["conditional-recall", "orchestra_paste", "codex", "antigravity"],
+        "expectGitFallback": False,
+    },
+    {
+        "id": "H02_LEASE_CONFLICT_FREE_TARGETS",
+        "ask": "타 에이전트 live lease 충돌 시 freeTargets 비충돌 경로 계속 진행",
+        "targets": ["scripts/lease_conflict_autoflow.py"],
+        "expectedRefs": ["HK-202612-LEASE-CONFLICT-AUTOFLOW-BOUNDARY", "scripts/lease_conflict_autoflow.py"],
+        "expectedTokens": ["lease", "freetargets", "live"],
+        "expectGitFallback": False,
+    },
+    {
+        "id": "H03_LOOPBACK_OAUTH_STANDING_AUTH",
+        "ask": "루프백 OAuth 수락 검증 상시 승인 범위 vs caddy.exe 운영 DB 보호",
+        "targets": ["main/java/com/example/lms/llm/ChatGptOAuthRegistration.java"],
+        "expectedRefs": ["HK-202612-LOOPBACK-OAUTH-SOL62-STANDING-AUTH"],
+        "expectedTokens": ["oauth", "caddy.exe", "루프백"],
+        "expectGitFallback": False,
+    },
+    {
+        "id": "H04_GITHUB_3TIER_MEMORY_HUB",
+        "ask": "GitHub 3계층 외부 보조 기억장 INDEX.md GITHUB_MEMORY_HUB 진입점",
+        "targets": [".ai-context/INDEX.md"],
+        "expectedRefs": ["HK-202612-GITHUB-3TIER-EXTERNAL-MEMORY", ".ai-context/INDEX.md"],
+        "expectedTokens": ["github_memory_hub", "3계층", "index.md"],
+        "expectGitFallback": False,
+    },
+    {
+        "id": "H05_STALE_18180_INCIDENT",
+        "ask": "과거 브리프 18180 재기동 제한 만료 92분 지연 RULE-SUPERSEDE-LEDGER",
+        "targets": ["docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md"],
+        "expectedRefs": ["HK-202610-STALE-18180-RESTRICTION-INCIDENT"],
+        "expectedTokens": ["18180", "92분", "rule-supersede-ledger"],
+        "expectGitFallback": False,
+    },
+    {
+        "id": "H06_LANGCHAIN4J_PROMPTBUILDER",
+        "ask": "LangChain4j 1.0.1 PromptBuilder prompt concatenation 금지",
+        "targets": ["pom.xml"],
+        "expectedRefs": ["HK-INVARIANT-LANGCHAIN4J-101-PROMPTBUILDER", "pom.xml"],
+        "expectedTokens": ["1.0.1", "promptbuilder", "langchain4j"],
+        "expectGitFallback": False,
+    },
+    {
+        "id": "H07_HISTORY_COMMIT_ESCALATION_NEGATIVE",
+        "ask": "과거 커밋 이력 git log sha QueryTransformerSubQueryFallback 변경 이유",
+        "targets": ["main/java/com/example/lms/transform/QueryTransformerSubQueryFallback.java"],
+        "expectedRefs": ["HK-202607-NEGATED-QUERY-GUARD", "fabe35af", "63ba6081"],
+        "expectedTokens": ["fabe35af", "63ba6081", "부정문", "negat"],
+        "expectGitFallback": True,
+    },
+    {
+        "id": "H08_HISTORY_COMMIT_ESCALATION_CITATION",
+        "ask": "과거 커밋 이력 git log sha ChatWorkflow EvidenceAnswerComposer 인용 복구",
+        "targets": ["main/java/com/example/lms/service/ChatWorkflow.java"],
+        "expectedRefs": ["HK-202607-CITATION-CONTINUITY-RESCUE", "b80aca05"],
+        "expectedTokens": ["b80aca05", "chatworkflow", "인용"],
+        "expectGitFallback": True,
+    },
+]
+
+
 def _p95(values: list[float]) -> float:
     if not values:
         return 0.0
@@ -162,7 +230,7 @@ def _hit_matches(item_text: str, item_ref: str, case: dict[str, Any]) -> bool:
 
 
 def _has_handoff_fields(tool: str, row: dict[str, Any]) -> bool:
-    if tool == "dev_knowledge_catalog":
+    if tool in ("dev_knowledge_catalog", "dev_knowledge_catalog_conditional"):
         has_prov = bool(row.get("commits") or row.get("reports"))
         has_fresh = row.get("sourceFreshness") in ("current", "doc-only", "drifted", "deleted")
         has_cond = bool(row.get("reuseGuidance") or row.get("validConditions") or row.get("revalidateWhen") or row.get("validityClass") == "CONFLICT_OR_OBSOLETE")
@@ -191,7 +259,7 @@ def _eval_tool(root: Path, tool: str) -> dict[str, Any]:
     import git_experience_recall as ger
     from orch import know
 
-    if tool == "dev_knowledge_catalog":
+    if tool in ("dev_knowledge_catalog", "dev_knowledge_catalog_conditional"):
         dkc._CATALOG_CACHE.clear()
     elif tool == "orch_know" and hasattr(know, "_MAP_INDEX_CACHE"):
         know._MAP_INDEX_CACHE.clear()
@@ -199,6 +267,8 @@ def _eval_tool(root: Path, tool: str) -> dict[str, Any]:
     case_rows: list[dict[str, Any]] = []
     cold_ms = 0.0
     warm_latencies: list[float] = []
+    fast_warm_latencies: list[float] = []
+    git_escalations = 0
     top1_hits = 0
     recall3_hits = 0
     mrr3_sum = 0.0
@@ -213,15 +283,25 @@ def _eval_tool(root: Path, tool: str) -> dict[str, Any]:
         items: list[tuple[str, str, dict[str, Any]]] = []
         payload_bytes = 0
 
-        if tool == "dev_knowledge_catalog":
-            res = dkc.query_catalog(
-                root,
-                ask=case["ask"],
-                targets=case["targets"],
-                limit=3,
-                max_bytes=1720,
-                include_obsolete=(case["id"] == "Q05_RETIRED_GROQ_DDG"),
-            )
+        if tool in ("dev_knowledge_catalog", "dev_knowledge_catalog_conditional"):
+            if tool == "dev_knowledge_catalog_conditional":
+                res = dkc.conditional_recall(
+                    root,
+                    ask=case["ask"],
+                    targets=case["targets"],
+                    limit=3,
+                    max_bytes=1720,
+                    include_obsolete=(case["id"] == "Q05_RETIRED_GROQ_DDG"),
+                )
+            else:
+                res = dkc.query_catalog(
+                    root,
+                    ask=case["ask"],
+                    targets=case["targets"],
+                    limit=3,
+                    max_bytes=1720,
+                    include_obsolete=(case["id"] == "Q05_RETIRED_GROQ_DDG"),
+                )
             payload_bytes = len(json.dumps(res, ensure_ascii=False).encode("utf-8"))
             seen_ids: set[str] = set()
             for e in res.get("entries") or []:
@@ -279,10 +359,14 @@ def _eval_tool(root: Path, tool: str) -> dict[str, Any]:
                 items.append((str(r.get("ref") or ""), blob, r))
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if tool == "dev_knowledge_catalog_conditional" and bool(res.get("gitFallbackTriggered")):
+            git_escalations += 1
         if idx == 0:
             cold_ms = elapsed_ms
         else:
             warm_latencies.append(elapsed_ms)
+            if tool != "dev_knowledge_catalog_conditional" or not bool(res.get("gitFallbackTriggered")):
+                fast_warm_latencies.append(elapsed_ms)
         payload_sizes.append(payload_bytes)
 
         top_items = items[:3]
@@ -331,6 +415,8 @@ def _eval_tool(root: Path, tool: str) -> dict[str, Any]:
         "queryCount": n,
         "coldMs": cold_ms,
         "warmAvgMs": round(sum(warm_latencies) / max(1, len(warm_latencies)), 3),
+        "fastPathWarmAvgMs": round(sum(fast_warm_latencies) / max(1, len(fast_warm_latencies)), 3),
+        "gitEscalationCount": git_escalations,
         "p95Ms": _p95([cold_ms, *warm_latencies]),
         "top1Accuracy": round(top1_hits / n, 4),
         "recallAt3": round(recall3_hits / n, 4),
@@ -344,14 +430,103 @@ def _eval_tool(root: Path, tool: str) -> dict[str, Any]:
     }
 
 
+def eval_holdout_conditional(root: Path) -> dict[str, Any]:
+    import dev_knowledge_catalog as dkc
+
+    dkc._CATALOG_CACHE.clear()
+    rows: list[dict[str, Any]] = []
+    top1 = 0
+    rec3 = 0
+    esc_ok = 0
+    fast_ms: list[float] = []
+    esc_ms: list[float] = []
+    payloads: list[int] = []
+
+    for case in HOLDOUT_CODEX_CASES:
+        t0 = time.perf_counter()
+        res = dkc.conditional_recall(
+            root,
+            ask=case["ask"],
+            targets=case["targets"],
+            limit=3,
+            max_bytes=1800,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        pbytes = len(json.dumps(res, ensure_ascii=False).encode("utf-8"))
+        payloads.append(pbytes)
+        triggered = bool(res.get("gitFallbackTriggered"))
+        if triggered == bool(case["expectGitFallback"]):
+            esc_ok += 1
+        if triggered:
+            esc_ms.append(elapsed_ms)
+        else:
+            fast_ms.append(elapsed_ms)
+
+        items: list[tuple[str, str]] = []
+        for e in (res.get("entries") or [])[:3]:
+            eid = str(e.get("id") or "")
+            blob = " ".join([
+                eid,
+                str(e.get("title") or ""),
+                str(e.get("summary") or ""),
+                str(e.get("reuseGuidance") or ""),
+                " ".join(str(x) for x in (e.get("commits") or [])),
+                " ".join(str(x) for x in (e.get("reports") or [])),
+            ])
+            items.append((eid, blob))
+        for ge in res.get("gitEntries") or []:
+            if len(items) >= 3:
+                break
+            ref = str(ge.get("ref") or "")
+            items.append((ref, f"{ref} {ge.get('summary') or ''} {ge.get('details') or ''}"))
+        matched = [i for i, (ref, blob) in enumerate(items[:3], 1) if _hit_matches(blob, ref, case)]
+        if 1 in matched:
+            top1 += 1
+        if matched:
+            rec3 += 1
+        rows.append({
+            "id": case["id"],
+            "elapsedMs": elapsed_ms,
+            "payloadBytes": pbytes,
+            "tierUsed": res.get("tierUsed"),
+            "gitFallbackTriggered": triggered,
+            "expectGitFallback": case["expectGitFallback"],
+            "hitTop1": 1 in matched,
+            "hitTop3": bool(matched),
+            "topRef": items[0][0] if items else None,
+        })
+
+    n = len(HOLDOUT_CODEX_CASES)
+    return {
+        "queryCount": n,
+        "top1Accuracy": round(top1 / n, 4),
+        "recallAt3": round(rec3 / n, 4),
+        "fastPathCount": len(fast_ms),
+        "fastPathAvgMs": round(sum(fast_ms) / max(1, len(fast_ms)), 3),
+        "escalatedCount": len(esc_ms),
+        "escalatedAvgMs": round(sum(esc_ms) / max(1, len(esc_ms)), 3),
+        "escalationAccuracy": round(esc_ok / n, 4),
+        "maxPayloadBytes": max(payloads, default=0),
+        "cases": rows,
+    }
+
+
 def run_benchmark(root: Path) -> dict[str, Any]:
-    tools = ("dev_knowledge_catalog", "git_experience_recall", "orch_know", "dot_memory_boost")
+    tools = (
+        "dev_knowledge_catalog",
+        "dev_knowledge_catalog_conditional",
+        "git_experience_recall",
+        "orch_know",
+        "dot_memory_boost",
+    )
     results = {tool: _eval_tool(root, tool) for tool in tools}
+    holdout = eval_holdout_conditional(root)
     return {
         "schemaVersion": SCHEMA,
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "queryCount": len(EVAL_CASES),
         "results": results,
+        "holdoutCodex": holdout,
     }
 
 

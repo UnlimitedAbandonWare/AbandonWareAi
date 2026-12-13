@@ -1,10 +1,11 @@
 # AbandonWareAi 역사 개발 지식 인덱스 (`2026-05..12`)
 
-- **1단계 핵심 허브**: [`docs/kb/GITHUB_MEMORY_HUB.ko.md`](GITHUB_MEMORY_HUB.ko.md) (6대 AI 환경별 진입점·고유 기억 vs GitHub 외부 기억장 경계)
-- **GPT Pro · DOT 시너지 피드**: [`docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`](DOT_AND_GPTPRO_SYNERGY_FEED.ko.md)
-- **정본 카탈로그**: [`docs/kb/historical-dev-knowledge-catalog.json`](historical-dev-knowledge-catalog.json) (`awx.dev-knowledge-catalog.v1`, `44`건 `HK-*` + `CDR` 프로젝션 · 8대 기억 신호 `memoryTypes`)
+- **1단계 핵심 허브 / Codex 인계**: [`docs/kb/GITHUB_MEMORY_HUB.ko.md`](GITHUB_MEMORY_HUB.ko.md) · [`docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md`](CODEX_DESKTOP_MEMORY_HANDOFF.ko.md) (6대 AI 환경별 진입점·가역 전환·고유 기억 경계)
+- **GPT Pro · DOT 시너지 & 면접 팩**: [`docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`](DOT_AND_GPTPRO_SYNERGY_FEED.ko.md) · [`docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md`](DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md)
+- **정본 카탈로그**: [`docs/kb/historical-dev-knowledge-catalog.json`](historical-dev-knowledge-catalog.json) (`awx.dev-knowledge-catalog.v1`, `47`건 `HK-*` + `CDR` 프로젝션 · 8대 기억 신호 `memoryTypes`)
+- **2단계 조건부 조회 CLI (권장)**: `python -B scripts/dev_knowledge_catalog.py conditional-recall --ask "<작업 주제>" [--target <경로>] --json` (~7ms 1차 카탈로그, 이력/미적중/드리프트 시에만 2차 Git 폴백)
 - **선택 조회 CLI**: `python -B scripts/dev_knowledge_catalog.py query --ask "<작업 주제>" [--memory-type <유형>] [--target <경로>] --json`
-- **계약 특성**: 표준 라이브러리 전용 · 콜드 Git 서브프로세스 `0회` · UTF-8 바이트 상한 준수 · 폐기/실패 반례 자동 경고 · 라이브 파일 SHA-256/심볼 신선도 검증
+- **계약 특성**: 표준 라이브러리 전용 · 평상시 콜드 Git 서브프로세스 `0회` · Windows/Linux 대소문자·SHA-256 실시간 검증 · UTF-8 바이트 상한 준수 · 폐기/실패 반례 자동 경고
 
 ---
 

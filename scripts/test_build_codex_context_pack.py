@@ -505,6 +505,42 @@ class SolVerify2ContextPackTest(unittest.TestCase):
                     mod.refresh_pack(root, skills, out, lock_timeout=0.5)
             self.assertEqual(out.read_bytes(), before_bytes)
 
+    def test_prior_cycle_tool_hints_prefers_catalog_over_git_when_available(self):
+        from scripts import build_codex_context_pack as mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat_calls = {"n": 0}
+            git_calls = {"n": 0}
+
+            class FakeCat:
+                @staticmethod
+                def query_catalog(_root, **kwargs):
+                    cat_calls["n"] += 1
+                    return {
+                        "status": "ok",
+                        "entries": [
+                            {"id": "HK-1", "validityClass": "IMMEDIATE_REUSE", "sourceFreshness": "current", "wasPreviouslyLoaded": True, "summary": "fast hint 1", "reuseGuidance": "use catalog"},
+                            {"id": "HK-2", "validityClass": "IMMEDIATE_REUSE", "sourceFreshness": "current", "wasPreviouslyLoaded": False, "summary": "fast hint 2", "reuseGuidance": "avoid cold git"},
+                        ],
+                    }
+
+                @staticmethod
+                def format_compact_digest(res, max_bytes=320):
+                    return "\n".join(f"- {e['id']}: {e['summary']}" for e in res["entries"])
+
+            class FakeGit:
+                @staticmethod
+                def recall(_root, **kwargs):
+                    git_calls["n"] += 1
+                    return {"entries": []}
+
+            with patch.object(mod, "_catalog_module", return_value=FakeCat):
+                with patch.object(mod, "_experience_recall_module", return_value=FakeGit):
+                    hints = mod.prior_cycle_tool_hints(root)
+            self.assertEqual(cat_calls["n"], 1)
+            self.assertEqual(git_calls["n"], 0)
+            self.assertEqual(len(hints), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

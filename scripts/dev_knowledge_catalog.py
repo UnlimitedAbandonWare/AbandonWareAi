@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import unicodedata
 from typing import Any
 
@@ -88,7 +89,19 @@ _QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "기억": ("memory", "recall", "catalog"),
     "메모리": ("memory", "recall", "catalog"),
     "반복": ("duplicate", "reuse", "618"),
+    "리스": ("lease", "conflict", "overlap"),
+    "충돌": ("conflict", "lease", "overlap"),
+    "고정": ("pin", "1.0.1", "locked"),
+    "루프백": ("loopback", "oauth", "isolated"),
 }
+
+_COMMIT_HISTORY_INTENT_RE = re.compile(
+    r"(?:\b(?:commits?|git\s+log|blame|diffs?|history|bisect|sha|cherry-pick)\b"
+    r"|\b[0-9a-f]{7,40}\b"
+    r"|커밋\s*(?:이력|로그|해시|히스토리|추적|조회)"
+    r"|변경\s*이력|히스토리|언제\s*(?:바뀜|변경|도입))",
+    re.IGNORECASE,
+)
 
 _RELIABILITY_WEIGHT = {
     "commit-verified": 4,
@@ -251,6 +264,14 @@ def _clip_utf8(text: str, max_bytes: int) -> str:
 
 def _json_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _exact_disk_rel_path(base: Path, target: Path) -> str | None:
+    """Return canonical on-disk repo-relative path to detect Windows/Linux case drift."""
+    try:
+        return target.resolve().relative_to(base.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
 
 
 def catalog_path_for(root: Path | str, catalog_path: Path | str | None = None) -> Path:
@@ -430,6 +451,10 @@ def evaluate_source_freshness(
                 continue
             checked += 1
             actual_sha, data = cached
+            actual_rel = _exact_disk_rel_path(base, target)
+            if actual_rel is not None and actual_rel != rel:
+                drifted.append(rel)
+                continue
         else:
             if not target.is_file():
                 if file_cache is not None:
@@ -438,6 +463,10 @@ def evaluate_source_freshness(
                     deleted.append(rel)
                 continue
             checked += 1
+            actual_rel = _exact_disk_rel_path(base, target)
+            if actual_rel is not None and actual_rel != rel:
+                drifted.append(rel)
+                continue
             try:
                 size = target.stat().st_size
                 data = target.read_bytes() if size <= MAX_SOURCE_HASH_BYTES else b""
@@ -713,6 +742,11 @@ def query_catalog(
         scored_rows.append((rank, entry, freshness, score))
 
     scored_rows.sort(key=lambda item: item[0], reverse=True)
+    if scored_rows and ask_norm and not domain and not validity and not memory_type:
+        top_score = scored_rows[0][3]
+        if top_score >= 70:
+            min_score = min(45, max(25, int(top_score * 0.35)))
+            scored_rows = [row for i, row in enumerate(scored_rows) if i == 0 or row[3] >= min_score]
 
     result: dict[str, Any] = {
         "schemaVersion": SCHEMA,
@@ -902,6 +936,13 @@ def validate_catalog(root: Path | str, catalog_path: Path | str | None = None) -
                 rel = _norm_rel_path(b["path"])
                 if rel.startswith("..") or Path(b["path"]).is_absolute():
                     errors.append(f"{eid}: non-repo sourceBinding path")
+                elif not b.get("optional"):
+                    base_root = Path(root).resolve()
+                    target_path = base_root / rel
+                    if target_path.is_file():
+                        actual_rel = _exact_disk_rel_path(base_root, target_path)
+                        if actual_rel is not None and actual_rel != rel:
+                            errors.append(f"{eid}:sourceBinding-case-mismatch:{rel}!={actual_rel}")
 
     missing_validity = [k for k, v in validity_counts.items() if v == 0]
     if missing_validity:
@@ -1091,6 +1132,124 @@ def _cmd_stats(root: Path, catalog_path: Path | None) -> dict[str, Any]:
     }
 
 
+def conditional_recall(
+    root: Path | str,
+    *,
+    ask: str = "",
+    targets: list[str] | tuple[str, ...] | None = None,
+    domain: str | None = None,
+    memory_type: str | None = None,
+    include_obsolete: bool = False,
+    limit: int = 3,
+    max_bytes: int = 1800,
+    force_git: bool = False,
+    catalog_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """2-stage tiered recall: fast zero-Git catalog first; escalate to Git recall only when needed."""
+    t0 = time.perf_counter()
+    budget = max(256, int(max_bytes))
+    cat_budget = max(256, budget - 200) if not force_git else min(budget, max(512, budget - 320))
+    cat_res = query_catalog(
+        root,
+        ask=ask,
+        targets=targets,
+        domain=domain,
+        memory_type=memory_type,
+        include_obsolete=include_obsolete,
+        limit=limit,
+        max_bytes=cat_budget,
+        catalog_path=catalog_path,
+    )
+    explicit_history = bool(_COMMIT_HISTORY_INTENT_RE.search(ask or ""))
+    cat_entries = list(cat_res.get("entries") or [])
+    cat_warnings = list(cat_res.get("warnings") or [])
+    has_fresh_strong = any(
+        e.get("sourceFreshness") in ("current", "doc-only")
+        and int(e.get("score") or 0) >= 35
+        and e.get("validityClass") != "NEEDS_VERIFICATION"
+        for e in cat_entries
+    ) or bool(cat_warnings)
+    has_drift = any(
+        e.get("sourceFreshness") in ("drifted", "deleted")
+        or e.get("validityClass") == "NEEDS_VERIFICATION"
+        for e in cat_entries[:1]
+    )
+    need_git = bool(force_git or explicit_history or not has_fresh_strong or has_drift)
+
+    if not need_git:
+        out = {
+            **cat_res,
+            "tierUsed": "catalog-fast",
+            "gitFallbackTriggered": False,
+            "escalationReason": "none",
+            "gitEntries": [],
+            "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+        while len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > budget and len(out["entries"]) > 1:
+            out["entries"] = out["entries"][:-1]
+        out["bytes"] = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        return out
+
+    reason = (
+        "force-git"
+        if force_git
+        else "explicit-commit-history"
+        if explicit_history
+        else "freshness-drift-or-verify"
+        if has_drift
+        else "catalog-miss"
+    )
+    git_only: list[dict[str, Any]] = []
+    seen_ids = {str(e.get("id") or "") for e in cat_entries if e.get("id")}
+    try:
+        try:
+            import git_experience_recall as ger
+        except ImportError:
+            from scripts import git_experience_recall as ger  # type: ignore
+        ger_res = ger.recall(
+            Path(root),
+            ask=ask,
+            targets=list(targets or ()),
+            limit=limit,
+            max_bytes=min(1200, max(450, budget // 2)),
+            dedupe_provenance=True,
+        )
+        for row in ger_res.get("entries") or []:
+            if not isinstance(row, dict):
+                continue
+            ref = str(row.get("ref") or "")
+            src = str(row.get("source") or "")
+            if (ref and ref in seen_ids) or src == "knowledge-catalog":
+                continue
+            git_only.append(row)
+    except Exception:
+        git_only = []
+
+    out = {
+        **cat_res,
+        "tierUsed": "catalog+git-fallback",
+        "gitFallbackTriggered": True,
+        "escalationReason": reason,
+        "gitEntries": git_only[:2],
+        "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+    while len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > budget and len(out["gitEntries"]) > 1:
+        out["gitEntries"] = out["gitEntries"][:-1]
+    while len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > budget and len(out["entries"]) > 1:
+        out["entries"] = out["entries"][:-1]
+    while len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > budget and out["gitEntries"]:
+        slim_g = dict(out["gitEntries"][0])
+        slim_g["summary"] = _clip_utf8(str(slim_g.get("summary") or ""), 80)
+        slim_g["details"] = ""
+        slim_g["pitfall"] = _clip_utf8(str(slim_g.get("pitfall") or ""), 64)
+        out["gitEntries"] = [slim_g]
+        if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > budget:
+            out["gitEntries"] = []
+            break
+    out["bytes"] = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+    return out
+
+
 def export_synergy_markdown(
     root: Path | str,
     *,
@@ -1182,6 +1341,19 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--max-bytes", type=int, default=1800)
     q.add_argument("--json", action="store_true")
 
+    cr = sub.add_parser("conditional-recall", help="2-stage recall: fast catalog first, escalate to git only on miss/drift/history intent")
+    cr.add_argument("--root", default=".")
+    cr.add_argument("--catalog", default=None)
+    cr.add_argument("--ask", default="")
+    cr.add_argument("--target", action="append", default=[])
+    cr.add_argument("--domain", choices=DOMAINS, default=None)
+    cr.add_argument("--memory-type", choices=MEMORY_TYPES, default=None)
+    cr.add_argument("--include-obsolete", action="store_true")
+    cr.add_argument("--limit", type=int, default=3)
+    cr.add_argument("--max-bytes", type=int, default=1800)
+    cr.add_argument("--force-git", action="store_true")
+    cr.add_argument("--json", action="store_true")
+
     v = sub.add_parser("validate", help="Validate catalog schema, 5 validity states, and security")
     v.add_argument("--root", default=".")
     v.add_argument("--catalog", default=None)
@@ -1264,6 +1436,30 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(compact_res, ensure_ascii=False, separators=(",", ":")))
         else:
             print(format_compact_digest(res, max_bytes=args.max_bytes) or "(no historical catalog matches)")
+        return 0 if res.get("status") == "ok" else 2
+    if args.command == "conditional-recall":
+        res = conditional_recall(
+            Path(args.root),
+            ask=args.ask,
+            targets=args.target,
+            domain=args.domain,
+            memory_type=args.memory_type,
+            include_obsolete=args.include_obsolete,
+            limit=args.limit,
+            max_bytes=args.max_bytes,
+            force_git=args.force_git,
+            catalog_path=args.catalog,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+        else:
+            head = f"[{res.get('tierUsed')}] gitFallback={res.get('gitFallbackTriggered')} reason={res.get('escalationReason')} elapsedMs={res.get('elapsedMs')}"
+            digest = format_compact_digest(res, max_bytes=max(400, args.max_bytes - 160))
+            extra = [
+                f"- [git:{g.get('sourceFreshness', '?')}] {g.get('ref', '')}: {_clip_utf8(str(g.get('summary') or ''), 120)}"
+                for g in (res.get("gitEntries") or [])
+            ]
+            print("\n".join([head, *([digest] if digest else []), *extra]))
         return 0 if res.get("status") == "ok" else 2
     if args.command == "validate":
         res = validate_catalog(Path(args.root), args.catalog)

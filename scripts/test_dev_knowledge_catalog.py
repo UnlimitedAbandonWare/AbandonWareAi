@@ -309,6 +309,99 @@ def test_bm25_memory_type_upsert_and_synergy_export(tmp_path):
     q_up = cat.query_catalog(tmp_path, ask="HK-TEST-UPSERT", max_bytes=1800, catalog_path=cat_path)
     assert q_up["entries"][0]["validConditions"] == "condition v2"
 
+
+def test_case_mismatch_binding_detected_by_freshness_and_validate(tmp_path):
+    target_doc = tmp_path / "docs" / "RAG_SPARSE_STATUS.md"
+    target_doc.parent.mkdir(parents=True, exist_ok=True)
+    target_doc.write_text("Lucene BM25 status", encoding="utf-8")
+    digest = hashlib.sha256(target_doc.read_bytes()).hexdigest()[:12]
+
+    fresh = cat.evaluate_source_freshness(
+        tmp_path,
+        [{"path": "docs/rag_sparse_status.md", "symbol": "Lucene BM25", "recordedSha256Prefix": digest}],
+    )
+    assert fresh["state"] == "drifted"
+    assert "docs/rag_sparse_status.md" in fresh["drifted"]
+
+    cat_file = tmp_path / "docs" / "kb" / "historical-dev-knowledge-catalog.json"
+    cat_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_doc = {
+        "schemaVersion": cat.SCHEMA,
+        "entries": [
+            {
+                "id": f"HK-CASE-{idx}",
+                "title": "Case mismatch test",
+                "period": "2026-12",
+                "domain": "retrieval",
+                "validityClass": vc,
+                "reliabilityTier": "test-verified",
+                "wasPreviouslyLoaded": False,
+                "decision": "conditional-off",
+                "summary": "Case mismatch test entry",
+                "rationale": "Linux case sensitivity",
+                "reuseGuidance": "Use exact casing",
+                "keywords": ["case"],
+                "provenance": {"commits": ["abc12345"], "branches": ["main"], "reports": [], "journals": [], "rationaleLedgerIds": []},
+                "sourceBindings": (
+                    [{"path": "docs/rag_sparse_status.md", "symbol": "Lucene BM25", "recordedSha256Prefix": digest}]
+                    if idx == 0 else []
+                ),
+                "quantitativeMetrics": [],
+            }
+            for idx, vc in enumerate(cat.VALIDITY_CLASSES)
+        ],
+    }
+    cat_file.write_text(json.dumps(bad_doc, ensure_ascii=False), encoding="utf-8")
+    val = cat.validate_catalog(tmp_path, cat_file)
+    assert not val["ok"]
+    assert any("sourceBinding-case-mismatch:docs/rag_sparse_status.md!=docs/RAG_SPARSE_STATUS.md" in err for err in val["errors"])
+
+
+def test_conditional_recall_fast_path_and_git_escalation(monkeypatch):
+    called = {"count": 0}
+
+    class FakeGer:
+        @staticmethod
+        def recall(_root, **kwargs):
+            called["count"] += 1
+            return {
+                "schemaVersion": "awx.git-experience-recall.v1",
+                "entries": [
+                    {
+                        "source": "git-commit",
+                        "ref": "deadbeef1234",
+                        "summary": f"git fallback for {kwargs.get('ask')}",
+                        "sourceFreshness": "current",
+                        "verified": True,
+                    }
+                ],
+            }
+
+    monkeypatch.setitem(sys.modules, "git_experience_recall", FakeGer)
+
+    fast = cat.conditional_recall(ROOT, ask="bm25 RRF dense recall 보류 이유", limit=3, max_bytes=1800)
+    assert fast["tierUsed"] == "catalog-fast"
+    assert fast["gitFallbackTriggered"] is False
+    assert fast["escalationReason"] == "none"
+    assert fast["gitEntries"] == []
+    assert fast["entries"][0]["id"] == "HK-202612-BM25-SPARSE-RRF-DEFER"
+    assert called["count"] == 0
+
+    hist = cat.conditional_recall(ROOT, ask="scripts/orch/know.py 커밋 이력 git log 확인", limit=3, max_bytes=1800)
+    assert hist["tierUsed"] == "catalog+git-fallback"
+    assert hist["gitFallbackTriggered"] is True
+    assert hist["escalationReason"] == "explicit-commit-history"
+    assert called["count"] == 1
+    assert hist["bytes"] <= 1800
+
+    miss = cat.conditional_recall(ROOT, ask="totally_unindexed_zz99_symbol", limit=3, max_bytes=1800)
+    assert miss["tierUsed"] == "catalog+git-fallback"
+    assert miss["gitFallbackTriggered"] is True
+    assert miss["escalationReason"] == "catalog-miss"
+    assert called["count"] == 2
+    assert miss["gitEntries"] and miss["gitEntries"][0]["ref"] == "deadbeef1234"
+    assert miss["bytes"] <= 1800
+
     syn = cat.export_synergy_markdown(ROOT, surface="gptpro", max_bytes=12000)
     assert syn["ok"] and syn["bytes"] <= 12000
     assert "HK-202612-BM25-SPARSE-RRF-DEFER" in syn["markdown"]

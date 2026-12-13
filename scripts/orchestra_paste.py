@@ -218,6 +218,27 @@ def check_native_scope(root, store, sig):
         raise ValueError("native-continuation-scope-busy")
 
 
+def _catalog_handoff_hint(root, sig):
+    if root is None:
+        return ""
+    base = Path(root).resolve()
+    if not (base / "docs" / "kb" / "historical-dev-knowledge-catalog.json").is_file():
+        return ""
+    try:
+        try:
+            import dev_knowledge_catalog as dkc
+        except ImportError:
+            from scripts import dev_knowledge_catalog as dkc
+        ask_parts = [str(sig.get("summary") or "").strip(), *(str(f) for f in (sig.get("files") or [])[:4])]
+        ask = " ".join(p for p in ask_parts if p).strip() or "Codex Desktop 기억 인계"
+        res = dkc.query_catalog(base, ask=ask, targets=list(sig.get("files") or ()), limit=2, max_bytes=900)
+        if res.get("status") == "ok" and res.get("entries"):
+            return dkc.format_compact_digest(res, max_bytes=380)
+    except Exception:
+        return ""
+    return ""
+
+
 def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None):
     """Render a manual development handoff using an existing Orchestra signal."""
     sender = validate_continuation(agent, sig, parent)
@@ -234,12 +255,17 @@ def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, 
         if sig[field]
     )
     practice = recall(root, context=f"{sig.get('summary') or ''}\n{sig['notes']}") if root is not None else None
+    cat_hint = _catalog_handoff_hint(root, sig)
     body = (
         "[개발 작업 수동 인계]\n" + signal_block(sig)
         + f"\n## 작업 연결\n- 이전 환경 {sender} / 받을 환경 {agent}\n{context}\n"
         + f"- signalStore: {json.dumps(signal_store, ensure_ascii=False)}\n"
         + (native_work_block(sig["nativeProfile"]) if agent == "agy" and "nativeProfile" in sig else "")
         + "\n## 재개 기록\n" + sig["notes"].strip() + "\n"
+        + "\n## 외부 보조 기억 진입점\n"
+        + "- Hub/인계: `docs/kb/GITHUB_MEMORY_HUB.ko.md` · `docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md`\n"
+        + "- 조건부 검색(~7ms): `python -B scripts/dev_knowledge_catalog.py conditional-recall --ask \"<요청>\" --json`\n"
+        + (f"\n## 카탈로그 선행 근거\n{cat_hint}\n" if cat_hint else "")
         + (f"\n## 최근 개발 학습\n- {practice}\n" if practice else "")
         + "\n## 재개 확인\n"
         + "- 사용자가 공식 클라이언트에서 지시서를 연다. 수신자는 "
@@ -317,6 +343,8 @@ def render(agent, sig, decision=None):
             + "3. 꼭 지킬 것: 제품 소스는 Codex가 적용 — GPT Pro는 지시서만. 비밀값 0.\n"
             + "4. 받을 사람: codex (지시서), grokbot (PC 소스 대조·필터)\n"
             + "\n## 입력\n- ZIP: Pack-GPTPro.bat 프로필 product-source (사용자가 실행)\n"
+            + "- 외부 보조 기억(수동 첨부/커넥터 필요, 커밋 자동반영 안 됨): "
+            + "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md (<=9.5KB) · docs/kb/GITHUB_MEMORY_HUB.ko.md\n"
             + "- web-evidence 신호: "
             + (", ".join(sig.get("evidenceIds") or []) or "(없음 — Devin 조사 먼저 권장)") + "\n"
             + common_tail(agent)
@@ -500,6 +528,9 @@ def main():
                           stored_only=args.continuation and signal_is_id)
         if git_memory_only(sig):
             raise ValueError(GIT_MEMORY_RESTORE_REQUIRED)
+        if (not args.continuation and args.agent in ("agy", "codex", "devin", "grok")
+                and sig.get("status") in {"done", "dropped"}):
+            raise ValueError("terminal-signal-cannot-render-execution-brief")
         agent_label = args.agent.upper()
         if args.continuation:
             if not isinstance(sig, dict):

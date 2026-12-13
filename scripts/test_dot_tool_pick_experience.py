@@ -81,3 +81,18 @@ def test_session_friction_and_deduped_recall_fallbacks_include_required_flags(mo
     assert recall_pick["intent"] == "git-experience-recall"
     assert any("--dedupe-provenance" in cmd for cmd in recall_pick["fallbacks"])
 
+
+def test_codex_memory_handoff_and_conditional_recall_routes(monkeypatch):
+    monkeypatch.setattr(picker, "_uaw_reweight", lambda _root, scored, **_: (scored, None))
+    root = Path(__file__).resolve().parents[1]
+
+    cond = picker.pick(root, "조건부 기억 검색")
+    assert cond["intent"] == "historical-knowledge-recall"
+    assert "conditional-recall" in cond["primaryCommand"]
+
+    handoff = picker.pick(root, "Codex Desktop memory handoff and OpenAI ecosystem synergy")
+    assert handoff["intent"] == "codex-memory-handoff"
+    assert (handoff.get("skill") or {}).get("name") == "demo1-swe21-sol-orchestrator"
+    assert "conditional-recall" in handoff["primaryCommand"]
+    assert any("orchestra_paste.py" in cmd for cmd in handoff["fallbacks"])
+

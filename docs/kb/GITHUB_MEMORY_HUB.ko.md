@@ -10,7 +10,7 @@
 - **활성 소스셋**: `main/java`, `main/resources`, `src/test/java` (`app/src/main/java_clean`, `project/src/main/java` 편집 금지).
 - **스택 핀**: Java 17 · Spring Boot 3.3.4 · `dev.langchain4j` `1.0.1` 고정 (사전 호환 브리프 없이 상향 금지).
 - **프롬프트·트레이스**: 프롬프트 조립은 `PromptBuilder.build(PromptContext)` 단일 경로 사용; 공개 `/chat`의 답변별 `AnswerExecutionTrace` 펼치기·접기·이력 보존은 필수(제거/기본 비활성 금지).
-- **검색 기본값 (BM25 보류 근거)**: 84질의 저장 순위 재현에서 Dense `Recall@10 95.24% / MRR@10 0.8161` 대비 동일 비중 RRF(k=60) `94.05% / 0.6964`(6승 29패 49무, Lucene 단독 복구 0건)로 기본 Dense+조건부 웹+그래프를 유지하고 독립 BM25를 보류함 (`docs/rag_sparse_status.md`, `CDR-01`). Pinecone `cosine` 인덱스에 `sparse` 옵션 결합 금지(`dotproduct` 필요).
+- **검색 기본값 (BM25 보류 근거)**: 84질의 저장 순위 재현에서 Dense `Recall@10 95.24% / MRR@10 0.8161` 대비 독립 Lucene BM25 + 균등 RRF(`k=60`) `94.05% / 0.6964`(6승 29패 49무, Lucene 단독 복구 0건)로 기본 Dense+조건부 웹+그래프를 유지하고 독립 BM25를 보류함 (`docs/RAG_SPARSE_STATUS.md`, `CDR-01`). `HybridRetriever` 기본 전략 자체는 `rrf`를 유지하며, Pinecone `cosine` 인덱스에 `sparse` 옵션 결합 금지(`dotproduct` 필요).
 - **대량 적재 금지 반례**: 공유 Pinecone 60섹션 일괄 업서트 시 회귀 60문항 `Jaccard 0.0833`·기존 1위 `3/60` 붕괴로 전량 철회 → 개발 기억은 정적 카탈로그(`dev_knowledge_catalog.py`, Git 0회)로 분리.
 - **표면·모델 계약**: `/chat` 우선순위 = ChatGPT OAuth / SOL 6.2; MRBD 안경 = `600x600`, `0 URL`; Even G2 = `576x288`, `8초컷`, `120~250자`, `DeviceSurfaceAdapter` 모듈형 재사용. 퇴역: Groq API · DuckDuckGo · `AgyAutoTriggerTick`.
 
@@ -23,10 +23,10 @@
 | AI 환경 | 고유 기억 위치 (혼동 금지) | GitHub 자료 접근 방식 | 권장 진입 경로 (1→2→3단계) |
 |---|---|---|---|
 | **Antigravity Desktop** | 공식 세션 컨텍스트 + 로컬 `LIVE_STATE.md`·`DOT_MEMORY_PACK.md` | 로컬 체크아웃 + `agy_turn_cockpit` + Orchestra 수동 인계 | `dot_memory_thinking_boost.py recall` / `dev_knowledge_catalog.py query` → `GITHUB_MEMORY_HUB.ko.md` |
-| **Codex Desktop** | `~/.codex/memories/` + 세션 `CONTEXT_PACK.md` | 로컬 체크아웃 + `codex_turn_start_cli.py` + `git_experience_recall.py` | `dev_knowledge_catalog.py query` / `orch/know.py` → `agent_git_vibe_commit.py` 트레일러 |
-| **Codex Web (Cloud)** | 클라우드 태스크 작업트리 (로컬 Desktop과 분리) | 저장소 클론 (`var/`·`data/agent-handoff/` 미포함) | `.ai-context/INDEX.md` → `docs/kb/GITHUB_MEMORY_HUB.ko.md` → `python -B scripts/dev_knowledge_catalog.py query` |
-| **ChatGPT GPT Pro** | ChatGPT Web Memory + 대화 이력 (자동 동기화 없음) | GitHub Connector 온디맨드 조회 또는 고정 SHA/URL·발췌 전달 | `.ai-context/INDEX.md` + `docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md` + 고정 SHA 링크 |
-| **DOT (UnlimitedAbandon)** | 별도 학습/취업 문맥 (GitHub 자동 반영 없음) | 정제 시너지 피드(`DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`) 또는 수동 패킷 전달 | `docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md` → `docs/portfolio/{TECHNICAL_ASSETS,INTERVIEW_POINTS,EVIDENCE_INDEX}.ko.md` |
+| **Codex Desktop** | `~/.codex/memories/` + 세션 `CONTEXT_PACK.md` | 로컬 체크아웃 + `conditional-recall` (~7ms) + `orch/know.py` | [`CODEX_DESKTOP_MEMORY_HANDOFF.ko.md`](CODEX_DESKTOP_MEMORY_HANDOFF.ko.md) → `conditional-recall` → `agent_git_vibe_commit.py` |
+| **Codex Web (Cloud)** | 클라우드 태스크 작업트리 (로컬 Desktop과 분리) | 저장소 클론 (`var/`·`data/` 미포함, Linux 대소문자 엄격) | `.ai-context/INDEX.md` → `docs/kb/GITHUB_MEMORY_HUB.ko.md` → `python -B scripts/dev_knowledge_catalog.py conditional-recall` |
+| **ChatGPT GPT Pro** | ChatGPT Web Memory + Projects 메모리 (자동 동기화 없음) | Projects 지식 파일 업로드 · GitHub 커넥터 온디맨드 읽기 전용 · Deep Research | [`.ai-context/INDEX.md`](../../.ai-context/INDEX.md) + [`DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`](DOT_AND_GPTPRO_SYNERGY_FEED.ko.md) + 고정 SHA 링크 |
+| **DOT (UnlimitedAbandon)** | 별도 학습/취업 문맥 (GitHub 자동 반영 없음) | 면접·포트폴리오 팩 + 시너지 피드 (현재 소스 SHA 우선) | [`DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md`](DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md) + [`DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`](DOT_AND_GPTPRO_SYNERGY_FEED.ko.md) |
 | **SOL 6.2 & Devin** | 관리형 실행 매니페스트(`runId`·결과 파일) | 할당된 고정 경로·SHA 기반 읽기/검증 (자동 갱신 호출 0회) | `dev_knowledge_catalog.py query` + `trace_reuse_index.py lookup` → `orch/know.py` |
 
 ---
@@ -34,13 +34,13 @@
 ## 3. 3단계 계층적 기억 탐색 & 8대 기억 신호 체계
 
 1. **1단계: 핵심 기억 (30초 진입)**
-   - [`.ai-context/INDEX.md`](../../.ai-context/INDEX.md) · [`docs/kb/GITHUB_MEMORY_HUB.ko.md`](GITHUB_MEMORY_HUB.ko.md) · [`.ai-context/MEMORY.md`](../../.ai-context/MEMORY.md) · [`.ai-context/LESSONS.md`](../../.ai-context/LESSONS.md)
-2. **2단계: 상세 기억 (선택 로드 · 바이트 상한 준수)**
-   - 구조화 정본 카탈로그: [`docs/kb/historical-dev-knowledge-catalog.json`](historical-dev-knowledge-catalog.json) (`python -B scripts/dev_knowledge_catalog.py query --ask "<주제>" --json`)
+   - [`.ai-context/INDEX.md`](../../.ai-context/INDEX.md) · [`docs/kb/GITHUB_MEMORY_HUB.ko.md`](GITHUB_MEMORY_HUB.ko.md) · [`docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md`](CODEX_DESKTOP_MEMORY_HANDOFF.ko.md) · [`.ai-context/MEMORY.md`](../../.ai-context/MEMORY.md) · [`.ai-context/LESSONS.md`](../../.ai-context/LESSONS.md)
+2. **2단계: 상세 기억 (선택 로드 · 2단계 조건부 검색)**
+   - 구조화 정본 카탈로그(`47`항목): [`docs/kb/historical-dev-knowledge-catalog.json`](historical-dev-knowledge-catalog.json) (`python -B scripts/dev_knowledge_catalog.py conditional-recall --ask "<주제>" --json`)
    - 탐색 인덱스 & 판단 원장: [`docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md`](HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md) · [`configs/decision-rationale-registry.json`](../../configs/decision-rationale-registry.json) (`CDR-01..09`)
-   - GPT Pro·DOT 시너지 피드: [`docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`](DOT_AND_GPTPRO_SYNERGY_FEED.ko.md)
+   - GPT Pro·DOT 시너지 & 면접 팩: [`docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md`](DOT_AND_GPTPRO_SYNERGY_FEED.ko.md) · [`docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md`](DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md)
 3. **3단계: 원본 근거 (검증 완료 소스·커밋·테스트)**
-   - 고정 SHA Java/JS/Python 소스, `docs/rag_sparse_status.md`, `docs/architecture/feature-status.md`, `docs/portfolio/EVIDENCE_INDEX.ko.md`, `docs/ops/*/REPORT.ko.md`
+   - 고정 SHA Java/JS/Python 소스, `docs/RAG_SPARSE_STATUS.md`, `docs/architecture/feature-status.md`, `docs/ops/*/REPORT.ko.md`
 
 ### 8대 기억 신호 유형 (`memoryTypes`)
 

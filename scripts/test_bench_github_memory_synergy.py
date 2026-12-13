@@ -24,11 +24,22 @@ class BenchGithubMemorySynergyTests(unittest.TestCase):
         self.assertEqual(rep["queryCount"], 12)
         res = rep["results"]
         self.assertGreaterEqual(res["dev_knowledge_catalog"]["top1Accuracy"], 0.9)
+        self.assertGreaterEqual(res["dev_knowledge_catalog_conditional"]["top1Accuracy"], 0.9)
+        self.assertLess(res["dev_knowledge_catalog_conditional"]["fastPathWarmAvgMs"], 50.0)
+        self.assertLess(res["dev_knowledge_catalog_conditional"]["warmAvgMs"], res["git_experience_recall"]["warmAvgMs"] * 0.25)
+        self.assertEqual(res["dev_knowledge_catalog_conditional"]["staleOverCurrentCount"], 0)
         self.assertGreaterEqual(res["orch_know"]["top1Accuracy"], 0.9)
         self.assertGreaterEqual(res["dot_memory_boost"]["top1Accuracy"], 0.9)
         self.assertEqual(res["dot_memory_boost"]["staleOverCurrentCount"], 0)
         for row in res.values():
             self.assertLessEqual(row["maxPayloadBytes"], 1800)
+
+        holdout = rep.get("holdoutCodex") or {}
+        self.assertEqual(holdout.get("queryCount"), 8)
+        self.assertGreaterEqual(holdout.get("top1Accuracy", 0.0), 0.875)
+        self.assertEqual(holdout.get("escalationAccuracy"), 1.0)
+        self.assertLess(holdout.get("fastPathAvgMs", 9999.0), 50.0)
+        self.assertLessEqual(holdout.get("maxPayloadBytes", 9999), 1850)
 
         with tempfile.TemporaryDirectory() as td:
             before_p = Path(td) / "before.json"

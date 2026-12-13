@@ -1345,21 +1345,32 @@
     {
       "id": "HK-INVARIANT-LANGCHAIN4J-101-PROMPTBUILDER",
       "title": "dev.langchain4j 1.0.1 고정 및 PromptBuilder.build(PromptContext) 단일 조립 계약",
-      "period": "2026-10",
+      "period": "2026-12",
       "domain": "retrieval",
       "validityClass": "IMMEDIATE_REUSE",
       "reliabilityTier": "commit-verified",
       "wasPreviouslyLoaded": true,
       "decision": "adopted",
-      "summary": "build.gradle.kts의 모든 dev.langchain4j 의존성은 1.0.1로 핀닝하며, ChatWorkflow 경로의 임의 문자열 프롬프트 결합을 금지하고 PromptBuilder.build(PromptContext)를 강제한다.",
+      "memoryTypes": [
+        "technical",
+        "decision",
+        "anti-regression"
+      ],
+      "summary": "build.gradle.kts의 모든 dev.langchain4j 의존성은 1.0.1로 핀닝하며(임베딩 전용 1.0.1-* 예외 외 OpenAI 어댑터 포함 상향 금지), ChatWorkflow 경로의 임의 문자열 프롬프트 결합을 금지하고 PromptBuilder.build(PromptContext)를 강제한다.",
       "rationale": "2026-10-13 의존성 호환성 사고 이후 사전 호환성 브리프 없는 버전 상향과 프롬프트 분산 조립을 금지했다.",
-      "reuseGuidance": "build.gradle.kts 수정 시 langchain4j 1.0.1 고정을 유지하고 프롬프트 수정은 PromptBuilder 경유만 허용할 것.",
+      "reuseGuidance": "build.gradle.kts 의존성/어댑터 수정 시 dev.langchain4j 1.0.1 고정을 유지하고 프롬프트 수정은 PromptBuilder 경유만 허용할 것.",
+      "validConditions": "Spring Boot 3.3.4 + Java 17 스택; 사전 dependency-compat 브리프 없이 dev.langchain4j 업그레이드 금지.",
+      "revalidateWhen": "사전 승인된 dependency-compat 검증 브리프와 집중 빌드·실행 테스트가 통과할 때.",
+      "lastVerifiedAt": "2026-12-13",
       "keywords": [
         "langchain4j",
+        "dev.langchain4j",
         "1.0.1",
+        "OpenAI adapter",
         "PromptBuilder",
         "PromptContext",
-        "build.gradle.kts"
+        "build.gradle.kts",
+        "업그레이드"
       ],
       "pathPrefixes": [
         "build.gradle.kts",
@@ -1442,7 +1453,7 @@
         {
           "path": "scripts/dev_knowledge_catalog.py",
           "symbol": "query_catalog",
-          "recordedSha256Prefix": "8d76a2ccc161"
+          "recordedSha256Prefix": "fb5e413fe914"
         }
       ],
       "quantitativeMetrics": [
@@ -1579,7 +1590,7 @@
         {
           "path": "scripts/build_codex_context_pack.py",
           "symbol": "prior_cycle_tool_hints",
-          "recordedSha256Prefix": "dbd72343899c"
+          "recordedSha256Prefix": "76dc1623cacd"
         }
       ],
       "quantitativeMetrics": [
@@ -2181,7 +2192,7 @@
         "보류"
       ],
       "pathPrefixes": [
-        "docs/rag_sparse_status.md",
+        "docs/RAG_SPARSE_STATUS.md",
         "main/java/com/example/lms/service/rag/fusion/WeightedReciprocalRankFuser.java",
         "configs/decision-rationale-registry.json"
       ],
@@ -2189,14 +2200,15 @@
         "commits": [
           "bd8763d9",
           "e12c61e7",
-          "7491f893"
+          "7491f893",
+          "70b442fb"
         ],
         "branches": [
           "codex/owned-runtime-browser-restart"
         ],
         "reports": [
-          "docs/rag_sparse_status.md",
-          "docs/portfolio/INTERVIEW_POINTS.ko.md"
+          "docs/RAG_SPARSE_STATUS.md",
+          "docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md"
         ],
         "journals": [],
         "rationaleLedgerIds": [
@@ -2205,7 +2217,7 @@
       },
       "sourceBindings": [
         {
-          "path": "docs/rag_sparse_status.md",
+          "path": "docs/RAG_SPARSE_STATUS.md",
           "symbol": "Lucene BM25",
           "recordedSha256Prefix": "d115b880b289"
         },
@@ -2263,18 +2275,19 @@
       ],
       "pathPrefixes": [
         "main/java/com/example/lms/service/vector/PineconeVectorStoreAdapter.java",
-        "docs/rag_sparse_status.md"
+        "docs/RAG_SPARSE_STATUS.md"
       ],
       "provenance": {
         "commits": [
           "bd8763d9",
-          "7491f893"
+          "7491f893",
+          "70b442fb"
         ],
         "branches": [
           "codex/owned-runtime-browser-restart"
         ],
         "reports": [
-          "docs/rag_sparse_status.md"
+          "docs/RAG_SPARSE_STATUS.md"
         ],
         "journals": [],
         "rationaleLedgerIds": [
@@ -2288,7 +2301,7 @@
           "recordedSha256Prefix": "d8f8c4a57bf5"
         },
         {
-          "path": "docs/rag_sparse_status.md",
+          "path": "docs/RAG_SPARSE_STATUS.md",
           "symbol": "dotproduct",
           "recordedSha256Prefix": "d115b880b289"
         }
@@ -2463,8 +2476,8 @@
       ],
       "summary": "답변별 [W1] 출처 계보, GraphRAG 권한·리비전 2-hop witness 압축, SSE 취소·재접속, G2 기한 차단·전환 비용 불변성에 대한 긍정·부정·반례(Self-Ask) 면접 방어 포인트와 공개 vs 후보 경계를 정제해 제공한다.",
       "rationale": "DOT(UnlimitedAbandon)와 GPT Pro가 구현 과장이나 미검증 수치 추론 없이 실제 코드·테스트·반례 기반으로 학습·면접·이력서를 고도화할 수 있게 연결한다.",
-      "reuseGuidance": "면접·포트폴리오 학습 시 docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md와 docs/portfolio/{GITHUB_CONTEXT,TECHNICAL_ASSETS,INTERVIEW_POINTS,SOURCE_ISSUES,EVIDENCE_INDEX}.ko.md를 함께 참조할 것.",
-      "validConditions": "합성 fixture 검증과 실운영/실모델 E2E 경계를 반드시 구분해 서술하며, 내부 운영 식별자·비밀·비공개 로그는 제외한다.",
+      "reuseGuidance": "면접·포트폴리오 학습 시 docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md와 docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md를 1차 정본으로 사용하고, 로컬에서는 docs/portfolio/를 보조 참조할 것.",
+      "validConditions": "합성 fixture 검증과 실운영/실모델 E2E 경계를 반드시 구분해 서술하며, 과거 기억보다 현재 추적 소스를 우선한다.",
       "revalidateWhen": "공개 main 후보 패치 통합 또는 신규 E2E 실모델 수락 결과가 추가될 때.",
       "lastVerifiedAt": "2026-12-13",
       "relatedIds": [
@@ -2481,32 +2494,36 @@
         "포트폴리오",
         "기술 면접",
         "방어 포인트",
-        "출처 계보"
+        "출처 계보",
+        "가중 RRF",
+        "DOT_INTERVIEW_AND_PORTFOLIO_PACK"
       ],
       "pathPrefixes": [
+        "docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md",
         "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md",
         "docs/portfolio"
       ],
       "provenance": {
         "commits": [
           "1dc7f554",
-          "7491f893"
+          "7491f893",
+          "70b442fb"
         ],
         "branches": [
           "codex/owned-runtime-browser-restart"
         ],
         "reports": [
-          "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md",
-          "docs/portfolio/INTERVIEW_POINTS.ko.md"
+          "docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md",
+          "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md"
         ],
         "journals": [],
         "rationaleLedgerIds": []
       },
       "sourceBindings": [
         {
-          "path": "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md",
-          "symbol": "AbandonWareAi",
-          "recordedSha256Prefix": "cd833ce22b52"
+          "path": "docs/kb/DOT_INTERVIEW_AND_PORTFOLIO_PACK.ko.md",
+          "symbol": "AnswerExecutionTrace",
+          "recordedSha256Prefix": "b088caa2f391"
         },
         {
           "path": "docs/portfolio/INTERVIEW_POINTS.ko.md",
@@ -2576,7 +2593,193 @@
         {
           "path": ".ai-context/INDEX.md",
           "symbol": "GITHUB_MEMORY_HUB",
-          "recordedSha256Prefix": "063132a8103e"
+          "recordedSha256Prefix": "38a7fbf3a6c6"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-CODEX-CONDITIONAL-RECALL-HANDOFF",
+      "title": "Codex Desktop 기억 인계 · 2단계 조건부 검색 · Antigravity 가역 전환",
+      "period": "2026-12",
+      "domain": "agent-ops",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "memoryTypes": [
+        "handoff",
+        "technical",
+        "decision",
+        "relational"
+      ],
+      "summary": "Codex Desktop은 CONTEXT_PACK(<=12KB)과 dev_knowledge_catalog.py conditional-recall(~7ms 1차)을 기본 사용하고, 커밋 이력·해시 질의나 카탈로그 미적중·드리프트 시에만 git_experience_recall(1.7~3.8s)로 2차 에스컬레이션한다. Antigravity <-> Codex 역할 전환은 orchestra_paste --continuation 및 Carbon <30%/Hydrogen 규칙에 따라 가역적이다.",
+      "rationale": "24세션 계측에서 문서 재독 78회(118.8KB)와 git_experience_recall Warm 3,804ms 지연이 관측됐으므로, 2단계 조건부 라우팅과 수동 인계 패킷으로 토큰·지연을 동시에 절감한다.",
+      "reuseGuidance": "Codex 인계 시 docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md를 진입점으로 쓰고, 기존 Devin runId 코호트를 중복 출격 없이 회수할 것.",
+      "validConditions": "codex/owned-runtime-browser-restart 기준; live foreign lease 경로는 건드리지 않고 free 경로만 편집한다.",
+      "revalidateWhen": "orchestra_paste --continuation 스키마나 Carbon/Codex 역할 전환 임계치(<30%) 변경 시.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202612-GITHUB-3TIER-EXTERNAL-MEMORY",
+        "HK-202612-COLD-GIT-RECALL-38X-FAIL"
+      ],
+      "relations": [
+        "CONTEXT_PACK.md -> dot_tool_pick.py -> dev_knowledge_catalog.py conditional-recall -> git_experience_recall.py",
+        "orchestra_signal.py -> orchestra_paste.py --continuation -> orchestra_resume.py check"
+      ],
+      "keywords": [
+        "Codex Desktop",
+        "CODEX_DESKTOP_MEMORY_HANDOFF",
+        "conditional-recall",
+        "orchestra_paste",
+        "가역 전환",
+        "기억 인계",
+        "Antigravity"
+      ],
+      "pathPrefixes": [
+        "docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md",
+        "scripts/dev_knowledge_catalog.py",
+        "scripts/build_codex_context_pack.py"
+      ],
+      "provenance": {
+        "commits": [
+          "70b442fb"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/kb/CODEX_DESKTOP_MEMORY_HANDOFF.ko.md",
+          "symbol": "conditional-recall",
+          "recordedSha256Prefix": "d354f3d94994"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-LEASE-CONFLICT-AUTOFLOW-BOUNDARY",
+      "title": "타 에이전트 live lease 충돌 시 비충돌 경로 계속 진행 및 강제 해제 금지",
+      "period": "2026-12",
+      "domain": "agent-ops",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "memoryTypes": [
+        "handoff",
+        "anti-regression",
+        "decision"
+      ],
+      "summary": "lease_conflict_autoflow.py scan에서 타 세션 live lease가 탐지된 경로는 편집·스테이징을 보류하고(force-release·삭제 금지), 충돌 없는 비겹침 freeTargets 범위만 리스 획득 후 계속 진행한다. 소유 루프백 18180 포트 재기동은 무료·상시 허용된다.",
+      "rationale": "공유 작업트리에서 다른 에이전트의 진행 중 수정과 staging이 덮어씌워지거나 전체 작업이 불필요하게 마비되는 일을 방지한다.",
+      "reuseGuidance": "파일 편집 전 python -B scripts/lease_conflict_autoflow.py scan으로 blockedTargets vs freeTargets를 분리하고 --preserve-foreign-staged로 커밋할 것.",
+      "validConditions": "liveHeartbeat 또는 TTL 유효한 foreign live lease는 절대 강제 회수 금지; stale/orphan만 동일 호스트 종료 증명 후 reclaim 허용.",
+      "revalidateWhen": "lease_conflict_autoflow.py 또는 agent_scope_lease.py 잠금 프로토콜 변경 시.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202610-STALE-18180-RESTRICTION-INCIDENT",
+        "HK-202612-CODEX-CONDITIONAL-RECALL-HANDOFF"
+      ],
+      "keywords": [
+        "lease",
+        "live lease",
+        "conflict",
+        "freeTargets",
+        "lease_conflict_autoflow",
+        "리스 충돌",
+        "비충돌"
+      ],
+      "pathPrefixes": [
+        "scripts/lease_conflict_autoflow.py",
+        ".agents/skills/demo1-lease-conflict-autoflow/SKILL.md"
+      ],
+      "provenance": {
+        "commits": [
+          "70b442fb"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          ".agents/skills/demo1-lease-conflict-autoflow/SKILL.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": ".agents/skills/demo1-lease-conflict-autoflow/SKILL.md",
+          "symbol": "live-wait-and-resume",
+          "recordedSha256Prefix": "ebcd388860f2",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-LOOPBACK-OAUTH-SOL62-STANDING-AUTH",
+      "title": "루프백 OAuth 수락 검증 상시 승인 범위 vs 운영 DB·Pinecone·Caddy 보호 경계",
+      "period": "2026-12",
+      "domain": "security-auth",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "memoryTypes": [
+        "decision",
+        "anti-regression",
+        "technical"
+      ],
+      "summary": "소유 루프백 환경에서 임시 운영자·일반 로그인·기존 승인 ChatGPT OAuth 연결 및 SOL 6.2/Devin 종단 수락 검증은 추가 확인 없이 수행 가능하나, 운영 인증·DB·토큰 복제, 보안 우회, 신규 유료 비용, 공유 Pinecone·임베딩·caddy.exe 변경 및 운영 배포는 별도 승인 범위로 엄격히 차단된다.",
+      "rationale": "격리된 루프백 검증 속도를 높이면서도 운영 인증·데이터·프록시·Pinecone 인덱스를 안전하게 보호한다.",
+      "reuseGuidance": "루프백 OAuth 검증 시 전용 DB·소유 루프백 프로세스만 사용하고, 운영 환경·caddy.exe·공유 Pinecone 설정은 절대 건드리지 말 것.",
+      "validConditions": "2026-12-13 AGENTS.md 상시 승인 조항 유효; 유효 인증 강제 갱신 및 401/403/429 재시도 금지.",
+      "revalidateWhen": "AGENTS.md 루프백 OAuth 상시 승인 정책이나 OAuth 등록 경로 변경 시.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202610-PROTOTYPE-AUTH-GATE"
+      ],
+      "keywords": [
+        "loopback",
+        "OAuth",
+        "SOL 6.2",
+        "루프백",
+        "상시 승인",
+        "caddy.exe",
+        "운영 DB",
+        "ChatGptOAuthRegistration"
+      ],
+      "pathPrefixes": [
+        "AGENTS.md",
+        "main/java/com/example/lms/llm/ChatGptOAuthRegistration.java"
+      ],
+      "provenance": {
+        "commits": [
+          "70b442fb"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "AGENTS.md",
+          "docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/llm/ChatGptOAuthRegistration.java",
+          "symbol": "ChatGptOAuthRegistration",
+          "recordedSha256Prefix": "9c41cd3466d4",
+          "optional": true
         }
       ],
       "quantitativeMetrics": []

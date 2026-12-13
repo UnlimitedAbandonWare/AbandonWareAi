@@ -337,11 +337,14 @@ def main():
         check("gptpro 4 fields", all(t in gpt_body for t in
                                      ("요청", "모드", "꼭 지킬 것", "받을 사람")))
         check("gptpro user-only pack", "사용자가 실행" in gpt_body)
+        check("gptpro synergy feed pointer", "DOT_AND_GPTPRO_SYNERGY_FEED.ko.md" in gpt_body and "자동반영 안 됨" in gpt_body)
         agy_body = next((tmp / "out" / "agy").glob("PASTE_AGY_*")).read_text(encoding="utf-8")
         check("agy fuse cmd", "agy_web_fuse.py" in agy_body)
         check("agy return format", "web-evidence" in agy_body)
         check_agy_paste_identity(tmp, sig)
         check_development_handoff(tmp, sig)
+        cont_files = list((tmp / "handoff-out").glob("PASTE_CODEX_*CONTINUATION*"))
+        check("continuation external memory pointer", bool(cont_files) and "CODEX_DESKTOP_MEMORY_HANDOFF.ko.md" in cont_files[0].read_text(encoding="utf-8") and "conditional-recall" in cont_files[0].read_text(encoding="utf-8"))
         check_native_controller(tmp)
         devin_body = next((tmp / "out" / "devin").glob("PASTE_DEVIN_*")).read_text(encoding="utf-8")
         check("devin no-product rule", "제품 소스" in devin_body)
@@ -352,6 +355,17 @@ def main():
         check("devin idea stays read-only", "읽기 전용" in idea and "## 허용" not in idea)
         for agent in ("codex", "devin"):
             check_measurement_handoff(tmp / "out", sig, agent)
+
+        done_sig = dict(sig, id="deadbeef1234", status="done")
+        (tmp / "store" / "20261209-120000-done-deadbeef1234.json").write_text(
+            json.dumps(done_sig), encoding="utf-8",
+        )
+        blocked_done = subprocess.run(
+            [sys.executable, str(PASTE), "--root", str(ROOT), "--store", str(tmp / "store"),
+             "--out", str(tmp / "out"), "--id", "deadbeef1234", "--agent", "codex"],
+            capture_output=True, text=True, check=False,
+        )
+        check("terminal signal rejected for execution paste", blocked_done.returncode != 0)
 
         # no auto-send code path in the tool itself
         src = PASTE.read_text(encoding="utf-8")
