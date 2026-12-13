@@ -234,7 +234,7 @@ final class ChatHarmonyTracePostprocessor {
         }
         if (originalSentenceCount <= requestedSentenceCount && text.length() <= maxSatisfiedAnswerChars(requestedSentenceCount)) {
             if (containsMarkdownHeading(text)) {
-                String cleaned = firstUserFacingSentences(text, requestedSentenceCount, userQuery, evidenceFallback);
+                String cleaned = firstUserFacingSentences(text, requestedSentenceCount, userQuery, evidenceFallback, finalEvidence);
                 if (cleaned != null && !cleaned.isBlank() && !cleaned.equals(text)) {
                     int cleanedSentenceCount = sentenceCount(cleaned);
                     traceShape(meta, true, sentenceShapeReason(requestedSentenceCount, false),
@@ -252,7 +252,7 @@ final class ChatHarmonyTracePostprocessor {
                     text.length(), text.length(), originalSentenceCount, originalSentenceCount);
             return text;
         }
-        String shaped = firstUserFacingSentences(text, requestedSentenceCount, userQuery, evidenceFallback);
+        String shaped = firstUserFacingSentences(text, requestedSentenceCount, userQuery, evidenceFallback, finalEvidence);
         if (evidenceFallback && (shaped == null || shaped.isBlank())) {
             traceShape(meta, true, sentenceShapeReason(requestedSentenceCount, false) + "_no_relevant_candidate",
                     text.length(), NO_RELEVANT_EVIDENCE_ANSWER.length(),
@@ -1205,14 +1205,15 @@ final class ChatHarmonyTracePostprocessor {
     }
 
     private static String firstUserFacingSentences(String text, int maxSentences) {
-        return firstUserFacingSentences(text, maxSentences, "", false);
+        return firstUserFacingSentences(text, maxSentences, "", false, List.of());
     }
 
     private static String firstUserFacingSentences(String text, int maxSentences,
                                                    String userQuery,
-                                                   boolean requireQueryRelevance) {
+                                                   boolean requireQueryRelevance,
+                                                   List<RagEvidenceMetadata> evidence) {
         int limit = Math.max(1, Math.min(5, maxSentences));
-        List<String> candidates = sentenceSegments(text);
+        List<String> candidates = sentenceSegments(text, evidence);
         ArrayList<String> normalizedCandidates = new ArrayList<>();
         ArrayList<String> highSignal = new ArrayList<>();
         for (String candidate : candidates) {
@@ -1512,7 +1513,7 @@ final class ChatHarmonyTracePostprocessor {
         return score;
     }
 
-    private static List<String> sentenceSegments(String text) {
+    private static List<String> sentenceSegments(String text, List<RagEvidenceMetadata> evidence) {
         if (text == null || text.isBlank()) {
             return List.of();
         }
@@ -1524,7 +1525,7 @@ final class ChatHarmonyTracePostprocessor {
             current.append(c);
             if (isSentenceBoundary(text, i)) {
                 if (c != '\n') {
-                    int end = sentenceSuffixEnd(text, i + 1, citations);
+                    int end = sentenceSuffixEnd(text, i + 1, citations, evidence);
                     current.append(text, i + 1, end);
                     i = end - 1;
                 }
@@ -1535,7 +1536,8 @@ final class ChatHarmonyTracePostprocessor {
         return out;
     }
 
-    private static int sentenceSuffixEnd(String text, int end, Matcher citations) {
+    private static int sentenceSuffixEnd(String text, int end, Matcher citations,
+                                         List<RagEvidenceMetadata> evidence) {
         while (end < text.length() && "\"'”’」』".indexOf(text.charAt(end)) >= 0) {
             end++;
         }
@@ -1544,6 +1546,10 @@ final class ChatHarmonyTracePostprocessor {
             char c = text.charAt(next);
             if (c == ' ' || c == '\t') {
                 next++;
+            } else if (c == '(' && evidence != null && !evidence.isEmpty()) {
+                int bound = attachmentSuffixEnd(text, next, evidence);
+                if (bound == next) break;
+                end = next = bound;
             } else if (citations.region(next, text.length()).lookingAt()) {
                 end = next = citations.end();
             } else {
@@ -1551,6 +1557,25 @@ final class ChatHarmonyTracePostprocessor {
             }
         }
         return end;
+    }
+
+    // A filename annotation is part of the preceding sentence only for its own released marker.
+    private static int attachmentSuffixEnd(String text, int start, List<RagEvidenceMetadata> evidence) {
+        for (var item : evidence) {
+            if (item == null || item.attachment() == null || !"LOCAL_DOC".equals(item.kind())
+                    || item.marker() == null || !item.marker().matches("D[1-9][0-9]{0,2}")) continue;
+            String name = item.attachment().filename();
+            if (name.isBlank() || name.length() > 255 || name.chars().anyMatch(ch -> "[]()\r\n".indexOf(ch) >= 0)) continue;
+            String marker = "[" + item.marker() + "]";
+            for (var suffix : List.of("(" + name + " " + marker + ")", "(" + name + ", " + marker + ")",
+                    "(" + marker + " " + name + ")", "(" + name + ") " + marker)) {
+                if (!text.startsWith(suffix, start)) continue;
+                if (evidence.stream().filter(e -> e != null && item.marker().equals(e.marker())).count() != 1)
+                    return start;
+                return start + suffix.length();
+            }
+        }
+        return start;
     }
 
     private static void addSentenceSegment(List<String> out, StringBuilder current) {
@@ -2040,7 +2065,7 @@ final class ChatHarmonyTracePostprocessor {
     }
 
     private static int sentenceCount(String text) {
-        return sentenceSegments(text).size();
+        return sentenceSegments(text, List.of()).size();
     }
 
     // [WHY 2026-10-25] N-sentence output caps (Astra/Ollama post-shaping) truncate at the

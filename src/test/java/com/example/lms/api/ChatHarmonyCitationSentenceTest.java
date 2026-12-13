@@ -119,6 +119,32 @@ class ChatHarmonyCitationSentenceTest {
         assertEquals("deep", detector.detect("What are snapshots?", "deep").hint());
     }
 
+    private static RagEvidenceMetadata attachment(String marker, String filename, String uuid) {
+        return new RagEvidenceMetadata(marker, "LOCAL_DOC", filename, "attachment", null,
+                null, null, null, null, null, new RagEvidenceMetadata.AttachmentProvenance(
+                "attachment:" + uuid, 1L, filename, "reference", "line 1"));
+    }
+
+    @Test
+    void inlineAttachmentReferencesDoNotSpendTheSecondSentenceBudget() {
+        var evidence = List.of(attachment("D1", "minutes-714.txt", "733e4ea2-4fb1-45d2-92a0-054ee9d3eb4b"),
+                attachment("D2", "approval-714.txt", "6b73e239-071d-4e66-970c-fa0a3827f999"));
+        String query = "자료 보관 기한과 승인 절차를 두 문장으로 요약하십시오. 각 문장에 첨부 파일명을 표기하십시오.";
+        String first = "검수 자료의 보관 기한은 47일입니다.";
+        String second = "폐기 전 검토자 두 명의 서면 승인이 필요합니다. (approval-714.txt [D2])";
+        for (String suffix : List.of("(minutes-714.txt [D1])", "(minutes-714.txt, [D1])",
+                "(minutes-714.txt) [D1]", "([D1] minutes-714.txt)")) {
+            String answer = first + " " + suffix + "\n" + second;
+            assertEquals(first + " " + suffix + " " + second, ChatHarmonyTracePostprocessor
+                    .shapeAnswerForUserInstruction(approved(), query, answer + "\n세 번째 문장입니다.", evidence));
+        }
+        for (String suffix : List.of("(minutes-714.txt [D2])", "(private.txt [D1])",
+                "(minutes-714.txt 추가 주장 [D1])", "\n(minutes-714.txt [D1])")) {
+            assertEquals(first, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                    approved(), QUESTION, first + " " + suffix + "\n" + second, evidence));
+        }
+    }
+
     private static RagEvidenceMetadata source(String marker, String url) {
         return new RagEvidenceMetadata(marker, "WEB", null, url, null, null, null, null, null, null);
     }
