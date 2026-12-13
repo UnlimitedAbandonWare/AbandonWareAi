@@ -22,8 +22,8 @@ description: "Use when a long Codex session nears compaction, after a compaction
 
    `resumeCard.userStatusBound`와 카드 SHA-256을 확인한다. 지시 참조·리비전이 일치하지 않으면 현재 상태를 다시 대조한다.
 2. **큰 출력은 파일로**: 테스트·gradle·netstat·diff 출력이 40줄을 넘으면 `var/codex-out/<ts>-<name>.log`로 리다이렉트하고, 대화에는 exit code + 마지막 5줄 + 경로만.
-3. **WP 경계에서 수동 압축**: 자동 압축을 기다리지 말고 WP 하나 끝나 RESUME.md를 갱신한 직후 `/compact`. 작업 중간(파일 반쯤 수정)에는 압축하지 않는다.
-4. **압축 후 첫 행동**: `RESUME.md`와 최신 사용자 지시를 대조하고 `handoff.json`에서 기존 작업·실행 ID, 소스 지문, 수락 영수증을 확인한다. `python -B scripts/task_context.py show --task <ID>`와 기존 원장에서 필요한 상태를 확인하고 편집 전 현재 작업 리스를 재검증한다. 현재 소스 지문이 맞는 PASS를 재사용하고 지문이 바뀐 검사는 다시 실행한다.
+3. **WP 경계에서 수동 압축 (모델별 상한 분리)**: 자동 압축을 기다리지 말고 WP 하나 끝나 RESUME.md를 갱신한 직후 `/compact`. `gpt-6.3-astra`(창 `272k`)는 `160k`(`CONSERVE`/`CRITICAL` `144k`)를 넘기지 않도록 조기 압축·스레드 회전하고, `gpt-6.2-sol`(창 `500k`)은 `SOL62_FULL_LOAD` 기준 `372k`까지 심층 분석 범위를 유지한다(`scripts/codex_model_stamina_policy.py`). 작업 중간(파일 반쯤 수정)에는 압축하지 않는다.
+4. **압축·재분석 방지 후 첫 행동**: `RESUME.md`와 최신 사용자 지시를 대조하고 `handoff.json`에서 기존 작업·실행 ID, 소스 지문, 수락 영수증을 확인한다. 하위 에이전트가 3-Pack(`<=1200`자)과 디스크 일치 `postimageSha256`을 반환했으면 상위 모델이 원시 파일을 다시 읽지 않는다(`should_skip_parent_reanalysis`). `python -B scripts/task_context.py show --task <ID>`와 기존 원장에서 필요한 상태를 확인하고 편집 전 현재 작업 리스를 재검증한다. 현재 소스 지문이 맞는 PASS를 재사용하고 지문이 바뀐 검사는 다시 실행한다.
 5. **같은 내용 반복 금지**: 지시서·AGENTS.md·스킬 본문을 대화에 다시 붙이지 말고 경로+섹션명으로 인용.
 6. **세션 교체 기준**: 실제 컨텍스트 한도 초과, 이전 지시 재유입, 완료 작업 반복, 또는 승인·수락 조건 유실을 확인하면 상태 카드와 현재 소스 근거를 대조한다. 체크포인트 복구 후에도 같은 이상이 계속되면 작업 ID, 상태 카드, 최신 지시서의 참조를 새 세션에 넘긴다. 인증·할당량·네트워크 문제는 해당 원인으로 처리한다.
 7. **요약에 넣을 것/뺄 것**: 넣을 것 = 결정, 열린 RED, 파일:줄, 다음 한 수. 뺄 것 = 명령 출력 원문, 성공한 중간 단계 서술, 해시 목록(파일에 있음), 이미 닫힌 HOLD.
