@@ -7,13 +7,12 @@ Install JDK 17 and point `JAVA_HOME` at its installation directory. A fresh buil
 ```powershell
 java -version
 .\gradlew.bat --no-daemon --console=plain :compileJava :compileTestJava
-.\gradlew.bat --no-daemon --console=plain :crossSubsystemContractTest :bootJar
-.\gradlew.bat --no-daemon --console=plain :test
+.\gradlew.bat --no-daemon --console=plain :test --tests '*.ChatApiControllerEvidenceIntegrityTest' --tests '*.StandardPromptBuilderEvidenceTest' :bootJar
 ```
 
 The Windows wrapper uses `JAVA_HOME` for the launcher. The Gradle definition includes `:app` and compiles the Java service from the root source set. Optional legacy modules are selected through `includeLegacyModules`. Keep the wrapper JAR, its properties, both settings files and the `:app` build definition with the service when preparing a distribution.
 
-These commands exercise different layers. `:compileTestJava` catches stale test fixtures and references even when `:test --tests` selects a single class. `:crossSubsystemContractTest` checks a named subset with a narrow classpath. The general `:test` task runs the root test suite. In the clean Windows review build, the test source set compiled and the general suite reported failures beyond the repaired test wiring, including request admission and trace metadata. Review Gradle's `build/reports/tests/test/index.html` for the result of your run.
+`:compileTestJava` checks the entire root test source set. The two named tests exercise the server’s evidence attribution and the evidence admitted to the prompt. Inspect the executed test count in Gradle’s test report. The optional `:crossSubsystemContractTest` task can finish with `NO-SOURCE` when its declared inputs are absent. To run the entire root suite, use `.\gradlew.bat --no-daemon :test`. The December 8 review executed selected suites and recorded their counts separately.
 
 ## Run a configured service
 

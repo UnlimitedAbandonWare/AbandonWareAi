@@ -23,6 +23,7 @@ from post_boot_restart_guard import redact_text
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 'awx.rag_bat_bridge.v1'
 SERVICE = 'rag-backend-18180'
+SERVICES = {'main': SERVICE, 'dev': 'rag-backend-18190'}
 PORTS = {'main': 18180, 'dev': 18190}
 LOCKS = ('var/rag-launcher/lifecycle.lock', 'run/g2-runtime/operation.lock',
          'var/central-coord/state.lock', 'var/central-coord/port-authority.lock')
@@ -406,9 +407,14 @@ def wait_until(check, seconds):
         time.sleep(min(remaining, 0.2))
 
 
-def manual_guard(root):
+def manual_stop_path(root, target='main'):
+    name = 'manual-stop.json' if target == 'main' else 'dev-manual-stop.json'
+    return root / f'var/rag-launcher/{name}'
+
+
+def manual_guard(root, target='main'):
     state = read_json(root / 'var/post-boot-restart-guard/state.json')
-    row = state.get('services', {}).get(SERVICE, {})
+    row = state.get('services', {}).get(SERVICES.get(target, SERVICE), {})
     return row.get('status') == 'HOLD_MANUAL_STOP' or bool(row.get('manualStop'))
 
 
@@ -502,9 +508,10 @@ def start_runtime(runtime, build, last_good, previous, result, phase):
 
 def run_locked(request, runtime_for_request, result, sync, phase):
     root = request.state_root
-    manual = root / 'var/rag-launcher/manual-stop.json'
+    target = request.target
+    manual = manual_stop_path(root, target)
     action = request.command
-    result['manualStopActive'] = read_json(manual).get('active') is True or manual_guard(root)
+    result['manualStopActive'] = read_json(manual).get('active') is True or manual_guard(root, target)
     active = result['manualStopActive']
     manual_request = request.manual or (request.caller == 'user' and not request.no_manual)
     if (action in ('start', 'restart', 'reflect') and active and not manual_request
@@ -515,7 +522,7 @@ def run_locked(request, runtime_for_request, result, sync, phase):
     def set_manual(value, pid=None):
         result['guardSync'] = update_manual(manual, value, request.caller, reason, pid, sync)
         result['manualStopActive'] = value or (
-            result['guardSync'] != 'SYNCED' and manual_guard(root))
+            result['guardSync'] != 'SYNCED' and manual_guard(root, target))
 
     if action == 'clear-manual-stop':
         set_manual(False)
@@ -615,8 +622,8 @@ def execute(request, *, runtime=None, lock=file_lock, guard_sync=None, audit=Non
     marker = root / 'var/rag-launcher/active-restart.json'
     restarting = request.command == 'restart'
     try:
-        manual = read_json(root / 'var/rag-launcher/manual-stop.json')
-        result['manualStopActive'] = manual.get('active') is True or manual_guard(root)
+        manual = read_json(manual_stop_path(root, request.target))
+        result['manualStopActive'] = manual.get('active') is True or manual_guard(root, request.target)
         if request.dry_run:
             result.update(ok=True, decision='DRY_RUN')
         elif request.command == 'status':
@@ -635,7 +642,7 @@ def execute(request, *, runtime=None, lock=file_lock, guard_sync=None, audit=Non
             if live_root and request.port != PORTS[request.target]:
                 raise Refused('TARGET_PORT_MISMATCH')
             if live_root and guard_sync is None:
-                guard_sync = sync_guard
+                guard_sync = lambda active, reason: sync_guard(active, reason, request.target)
             if live_root and audit is None:
                 audit = append_audit
             phase('REQUESTED')
@@ -667,10 +674,10 @@ def execute(request, *, runtime=None, lock=file_lock, guard_sync=None, audit=Non
     return result
 
 
-def sync_guard(active, reason):
+def sync_guard(active, reason, target='main'):
     action = 'manual-stop' if active else 'clear-manual-stop'
     command = [sys.executable, '-B', str(ROOT / 'scripts/post_boot_restart_guard.py'),
-               action, '--service', SERVICE, '--reason=' + reason, '--json']
+               action, '--service', SERVICES.get(target, SERVICE), '--reason=' + reason, '--json']
     return quiet(command, 15).returncode == 0
 
 

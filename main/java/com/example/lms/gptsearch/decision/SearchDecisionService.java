@@ -216,7 +216,7 @@ public class SearchDecisionService {
 
     private static final Pattern SELF_CONTAINED_CHAT_TASK = Pattern.compile(
             "(?iu)^\\s*((?:translate|rewrite|proofread|summari[sz]e)\\b[^:\\r\\n]{0,100}"
-                    + "|(?:다음|아래)\\s*(?:문장|문단|텍스트|글)(?:을|를)?\\s*"
+                    + "|(?:이|다음|아래)\\s*(?:문장|문단|텍스트|글)(?:을|를|만)?\\s*"
                     + "(?:(?:[\\p{L}]{1,14}(?:어|말|문|글)(?:으)?로\\s+)?번역|교정|요약|고쳐\\s*쓰기)"
                     + "[^:\\r\\n]{0,70})[:\\n]\\s*\\S");
     private static final Pattern PUBLIC_EVIDENCE_INTENT = Pattern.compile(

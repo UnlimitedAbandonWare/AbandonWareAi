@@ -575,7 +575,7 @@ def launch_allowed(state, clock):
     state.pop("launchDeferredUntil", None)
     state.pop("launchDeferredReason", None)
     if not free_model():
-        state.update(catalogCheckedOn=day, reason="account-model-unconfirmed-or-promotion-ended")
+        state.update(catalogCheckedOn=day, reason="account-model-unconfirmed")
         return False
     return True
 

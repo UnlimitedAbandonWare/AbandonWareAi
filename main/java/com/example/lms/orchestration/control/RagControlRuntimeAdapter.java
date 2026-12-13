@@ -626,7 +626,13 @@ public final class RagControlRuntimeAdapter {
         CONDITIONAL_TECHNICAL_FALLBACK("verification_conditional_technical_fallback"),
         PROVISIONAL_ANSWER("verification_provisional_answer"),
         SUBJECT_MISMATCH_GUIDANCE("answer_subject_mismatch"),
-        SUBJECT_EVIDENCE_GUIDANCE("answer_subject_evidence_missing");
+        SUBJECT_EVIDENCE_GUIDANCE("answer_subject_evidence_missing"),
+        PARTIAL_EVIDENCE_DISTINGUISHED("partial_evidence_distinguished_release"),
+        GROUNDED_WEB_UNVERIFIED("grounded_web_unverified_release"),
+        LOW_CONFIDENCE_CONDITIONAL("low_confidence_conditional_release"),
+        REFERENCE_GENERAL_NO_EVIDENCE("reference_general_no_evidence_release"),
+        PROVIDER_DEGRADED_FALLBACK("provider_degraded_fallback_release"),
+        COMPOSITE_GENERAL_PARTIAL("composite_general_with_unverified_current_notice");
 
         private final String reasonCode;
         NonModelRelease(String reasonCode) { this.reasonCode = reasonCode; }
@@ -687,15 +693,28 @@ public final class RagControlRuntimeAdapter {
                     NonModelRelease.NONE, null, null);
         }
 
+        private static final java.util.regex.Pattern UNCITED_FORBIDDEN_LINK = java.util.regex.Pattern.compile(
+                "(?iu)(?:\\]\\(|https?://|ftp://|mailto:|\\bwww\\.[a-z0-9.-]+\\.[a-z]{2,}"
+                        + "|(?<![\\p{L}\\p{N}_.\\\\])\\[(?:(?:W|V|D)\\d{1,3}|\\d{1,3})](?![\\p{L}\\p{N}_]))");
+
         public RuntimeInput withNonModelRelease(String reason, String finalBody) {
             NonModelRelease kind = NonModelRelease.fromReason(reason);
             boolean subsetWithMarkdownLink = kind == NonModelRelease.VERIFIED_SUBSET
                     && finalBody != null && finalBody.contains("](");
+            boolean uncitedPracticalForbidden = (kind == NonModelRelease.LOW_CONFIDENCE_CONDITIONAL
+                    || kind == NonModelRelease.REFERENCE_GENERAL_NO_EVIDENCE
+                    || kind == NonModelRelease.COMPOSITE_GENERAL_PARTIAL
+                    || (kind == NonModelRelease.PROVIDER_DEGRADED_FALLBACK && citableCount == 0))
+                    && (citableCount != 0 || finalBody == null || UNCITED_FORBIDDEN_LINK.matcher(finalBody).find());
             boolean attributedSubsetWithoutLink = (kind == NonModelRelease.ATTRIBUTED_VERIFIED_SUBSET
                     || kind == NonModelRelease.CITED_VERIFIED_SUBSET
-                    || kind == NonModelRelease.CONDITIONAL_TECHNICAL_FALLBACK)
-                    && (finalBody == null || !finalBody.contains("](https://"));
-            if (kind == NonModelRelease.NONE || subsetWithMarkdownLink || attributedSubsetWithoutLink) {
+                    || kind == NonModelRelease.CONDITIONAL_TECHNICAL_FALLBACK
+                    || kind == NonModelRelease.PARTIAL_EVIDENCE_DISTINGUISHED
+                    || kind == NonModelRelease.GROUNDED_WEB_UNVERIFIED
+                    || (kind == NonModelRelease.PROVIDER_DEGRADED_FALLBACK && citableCount > 0))
+                    && (citableCount <= 0 || finalBody == null || !finalBody.contains("](https://"));
+            if (kind == NonModelRelease.NONE || subsetWithMarkdownLink
+                    || uncitedPracticalForbidden || attributedSubsetWithoutLink) {
                 return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
                         verificationKnown, verificationAccepted, hardGuardHeld,
                         finalBoundaryReached, verificationRequired);
@@ -737,8 +756,25 @@ public final class RagControlRuntimeAdapter {
                     ? ragRequested && citableCount == 1
                     : verificationRequired && verdictEligible && !verificationAccepted;
             if (nonModelRelease == NonModelRelease.SUBJECT_MISMATCH_GUIDANCE
-                    || nonModelRelease == NonModelRelease.SUBJECT_EVIDENCE_GUIDANCE) {
-                releaseEligible = ragRequested && citableCount == 0
+                    || nonModelRelease == NonModelRelease.SUBJECT_EVIDENCE_GUIDANCE
+                    || nonModelRelease == NonModelRelease.LOW_CONFIDENCE_CONDITIONAL
+                    || nonModelRelease == NonModelRelease.REFERENCE_GENERAL_NO_EVIDENCE
+                    || nonModelRelease == NonModelRelease.COMPOSITE_GENERAL_PARTIAL) {
+                releaseEligible = (ragRequested || verificationRequired) && citableCount == 0
+                        && !verificationAccepted
+                        && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                        && nonModelRelease.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
+                        && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
+            } else if (nonModelRelease == NonModelRelease.PARTIAL_EVIDENCE_DISTINGUISHED
+                    || nonModelRelease == NonModelRelease.GROUNDED_WEB_UNVERIFIED) {
+                releaseEligible = (ragRequested || verificationRequired) && citableCount > 0
+                        && !verificationAccepted
+                        && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                        && nonModelRelease.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
+                        && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
+            } else if (nonModelRelease == NonModelRelease.PROVIDER_DEGRADED_FALLBACK) {
+                releaseEligible = (ragRequested || verificationRequired) && citableCount >= 0
+                        && !verificationAccepted
                         && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
                         && nonModelRelease.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
                         && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));

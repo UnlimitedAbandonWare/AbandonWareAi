@@ -1,0 +1,27 @@
+{
+  "C": {
+    "localPath": "var/astra-followup-20261208/build/astra1208c/root/libs/src111_merge15.jar",
+    "expected": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+    "actual": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6"
+  },
+  "E": {
+    "localPath": "var/astra-final-20261208/verifier-e/release/src111_merge15.jar",
+    "expected": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+    "actual": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31"
+  },
+  "F": {
+    "localPath": "var/astra-integration-f-20261208/build-proof/release/src111_merge15.jar",
+    "expected": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+    "actual": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f"
+  },
+  "F2": {
+    "localPath": "var/astra-integration-f-20261208/build-proof/affinity-release/src111_merge15.jar",
+    "expected": "cf2fdbf370d8e9164f2da0e9e6d9d09ef58663d7df3bcdba238dabb4db0fed7a",
+    "actual": "cf2fdbf370d8e9164f2da0e9e6d9d09ef58663d7df3bcdba238dabb4db0fed7a"
+  },
+  "F3": {
+    "localPath": "var/astra-integration-f-20261208/build-proof/f3-conditional/f3-anchor-lf/release/src111_merge15.jar",
+    "expected": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d",
+    "actual": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d"
+  }
+}

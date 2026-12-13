@@ -125,6 +125,16 @@ T 'unknown-verified-state-detected' {
     Assert (-not $t.ok) "expected errors"
     Assert (($t.errors -join ';') -match 'verified') "errors=$($t.errors -join ';')"
 }
+T 'spring-dev-enrolled-on-18190-and-main-requires-explicit-intent' {
+    $d = Get-PortService -Id 'spring-dev'
+    Assert ($d.ok) "spring-dev missing: $($d.reason)"
+    Assert ($d.service.ports.server -eq 18190 -and $d.service.ports.management -eq 18191) "dev ports=$($d.service.ports)"
+    Assert ($d.service.restartPolicy -eq 'RESTART_ALLOWED') "dev policy=$($d.service.restartPolicy)"
+    Assert ($d.service.restartCmd -match 'rag_bat_controller_bridge\.py restart --target dev') "dev restartCmd=$($d.service.restartCmd)"
+    Assert (@($d.service.pathGlobs).Count -ge 4) "dev pathGlobs=$(@($d.service.pathGlobs).Count)"
+    $m = Get-PortService -Id 'meta-display-spring'
+    Assert ($m.ok -and $m.service.ports.server -eq 18180 -and [bool]$m.service.requiresExplicitMainIntent) 'main explicit intent flag missing'
+}
 
 Write-Output "RESULT pass=$script:pass fail=$script:fail"
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }

@@ -1,12 +1,15 @@
 package com.example.lms.service.rag;
 
+import com.example.lms.assist.JevChoiceAdvisor;
 import com.example.lms.config.SelfAskProperties;
 import com.example.lms.llm.DynamicChatModelFactory;
 import com.example.lms.llm.ModelCapabilities;
+import com.example.lms.llm.OpenAiBenefitPolicy;
 import com.example.lms.prompt.pose.PromptPoseTrace;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.service.rag.handler.OrchestrationGate;
 import com.example.lms.service.rag.query.SelfAskRewriteRiskScorer;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.data.message.SystemMessage;
@@ -110,6 +113,24 @@ public class SelfAskPlanner {
         BQ, ER, RC
     }
 
+    /** Explicit exploration perspective preserving existing BQ/ER/RC runtime contracts. */
+    public enum ExplorationAxis {
+        POSITIVE(SubQuestionType.BQ),
+        NEGATIVE(SubQuestionType.ER),
+        COUNTEREXAMPLE(SubQuestionType.RC);
+
+        private final SubQuestionType lane;
+        ExplorationAxis(SubQuestionType lane) { this.lane = lane; }
+        public SubQuestionType lane() { return lane; }
+        public static ExplorationAxis fromLane(SubQuestionType lane) {
+            return switch (lane) {
+                case BQ -> POSITIVE;
+                case ER -> NEGATIVE;
+                case RC -> COUNTEREXAMPLE;
+            };
+        }
+    }
+
     public static final class SubQuestion {
         public final SubQuestionType type;
         public final String text;
@@ -170,11 +191,153 @@ public class SelfAskPlanner {
     }
 
     private static int effectiveLaneLimit(Map<String, Double> laneWeights) {
+        Object traceAxisLimit = TraceStore.get("selfask.3way.requestedAxisCount");
+        if (traceAxisLimit instanceof Number n) {
+            return Math.max(0, Math.min(3, n.intValue()));
+        }
+        Integer poseCount = PromptPoseTrace.selfAskCount();
+        if (poseCount != null) {
+            return Math.max(0, Math.min(3, poseCount));
+        }
         if (laneWeights != null && !laneWeights.isEmpty()) {
             return 3;
         }
-        Integer poseCount = PromptPoseTrace.selfAskCount();
-        return poseCount == null ? 3 : Math.max(1, Math.min(3, poseCount));
+        return 3;
+    }
+
+    /**
+     * Selective 0..3 axis planner connecting Jev structured judgment (or deterministic fallback)
+     * onto BQ (Positive), ER (Negative), and RC (Counterexample) without discarding negative/counterexample
+     * axes on high-risk, contradiction, or explicit cross-verification queries.
+     */
+    public List<SubQuestion> planSelectiveAxes(
+            String query,
+            long timeoutMs,
+            double rewriteTemperature,
+            Map<String, Double> laneWeights,
+            JevChoiceAdvisor.ChoiceObservation jevAxesObservation,
+            boolean evidenceSufficient,
+            boolean highRiskOrConflict) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        List<SubQuestionType> targetLanes = selectTargetLanes(
+                query, jevAxesObservation, evidenceSufficient, highRiskOrConflict);
+        if (targetLanes.isEmpty()) {
+            TraceStore.put("selfask.exploration.status",
+                    evidenceSufficient ? "SKIPPED_SUFFICIENT_EVIDENCE" : "SKIPPED_BUDGET_OR_POLICY");
+            TraceStore.put("selfask.exploration.axes", "NONE");
+            TraceStore.put("selfask.3way.laneLimit", 0);
+            TraceStore.put("selfask.3way.laneOrder", List.of());
+            return List.of();
+        }
+        TraceStore.put("selfask.exploration.status",
+                jevAxesObservation != null && jevAxesObservation.schemaValid() && jevAxesObservation.confidenceAccepted()
+                        ? "EXECUTED" : "FALLBACK_DETERMINISTIC");
+        TraceStore.put("selfask.exploration.axes", describeAxes(targetLanes));
+        Map<String, Double> pinnedWeights = new java.util.LinkedHashMap<>(effectiveLaneWeights(laneWeights));
+        double boost = 3.0d;
+        for (SubQuestionType lane : targetLanes) {
+            pinnedWeights.put(lane.name(), Math.max(boost, pinnedWeights.getOrDefault(lane.name(), 1.0d)));
+            boost -= 0.5d;
+        }
+        Object prev = TraceStore.get("selfask.3way.requestedAxisCount");
+        TraceStore.put("selfask.3way.requestedAxisCount", targetLanes.size());
+        try {
+            List<SubQuestion> generated = generateThreeLanes(query, timeoutMs, rewriteTemperature, pinnedWeights);
+            return generated.stream()
+                    .filter(sq -> targetLanes.contains(sq.type))
+                    .limit(targetLanes.size())
+                    .toList();
+        } finally {
+            TraceStore.put("selfask.3way.requestedAxisCount", prev);
+        }
+    }
+
+    public static List<SubQuestionType> selectTargetLanes(
+            String query,
+            JevChoiceAdvisor.ChoiceObservation jevObs,
+            boolean evidenceSufficient,
+            boolean highRiskOrConflict) {
+        if (OrchestrationGate.isCasualOrSelfContainedQuery(query, Map.of()) && !highRiskOrConflict) {
+            TraceStore.put("selfask.jev.decisionReason", "skipped_casual_or_self_contained");
+            return List.of();
+        }
+        if (jevObs != null && jevObs.schemaValid() && jevObs.confidenceAccepted() && jevObs.choice() != null) {
+            TraceStore.put("selfask.jev.decisionReason", "jev_applied");
+            List<SubQuestionType> byJev = switch (jevObs.choice()) {
+                case "NONE" -> List.of();
+                case "POSITIVE_ONLY" -> List.of(SubQuestionType.BQ);
+                case "POSITIVE_NEGATIVE" -> List.of(SubQuestionType.BQ, SubQuestionType.ER);
+                case "COUNTER_FOCUS" -> List.of(SubQuestionType.BQ, SubQuestionType.RC);
+                case "FULL_TRIAD" -> List.of(SubQuestionType.BQ, SubQuestionType.ER, SubQuestionType.RC);
+                default -> List.of();
+            };
+            if (highRiskOrConflict && (!byJev.contains(SubQuestionType.ER) || !byJev.contains(SubQuestionType.RC))) {
+                return List.of(SubQuestionType.BQ, SubQuestionType.ER, SubQuestionType.RC);
+            }
+            if (evidenceSufficient && !highRiskOrConflict && byJev.size() <= 1) {
+                return List.of();
+            }
+            return byJev;
+        }
+        TraceStore.put("selfask.jev.decisionReason", jevObs == null ? "jev_off" : "jev_deferred_fallback");
+        if (highRiskOrConflict) {
+            return List.of(SubQuestionType.BQ, SubQuestionType.ER, SubQuestionType.RC);
+        }
+        if (evidenceSufficient) {
+            return List.of();
+        }
+        String lower = query == null ? "" : query.toLowerCase(Locale.ROOT);
+        if (lower.matches("(?s).*(반례|예외|모순|충돌|오탐|누락|counterexample|contradict|conflict|exception).*")) {
+            return List.of(SubQuestionType.BQ, SubQuestionType.ER, SubQuestionType.RC);
+        }
+        if (lower.matches("(?s).*(비교|차이|한계|단점|제한|권한|비용|vs|versus|compare|limit).*")) {
+            return List.of(SubQuestionType.BQ, SubQuestionType.ER);
+        }
+        return List.of(SubQuestionType.BQ);
+    }
+
+    private static String describeAxes(List<SubQuestionType> lanes) {
+        if (lanes == null || lanes.isEmpty()) return "NONE";
+        if (lanes.size() >= 3) return "FULL_TRIAD";
+        if (lanes.contains(SubQuestionType.BQ) && lanes.contains(SubQuestionType.ER)) return "POSITIVE_NEGATIVE";
+        if (lanes.contains(SubQuestionType.BQ) && lanes.contains(SubQuestionType.RC)) return "POSITIVE_COUNTEREXAMPLE";
+        if (lanes.contains(SubQuestionType.ER) && lanes.contains(SubQuestionType.RC)) return "FULL_TRIAD";
+        return lanes.contains(SubQuestionType.RC) ? "POSITIVE_COUNTEREXAMPLE"
+                : lanes.contains(SubQuestionType.ER) ? "POSITIVE_NEGATIVE" : "POSITIVE";
+    }
+
+    private void recordOpenAiBenefitTelemetry(String query) {
+        try {
+            Object explicitModelObj = TraceStore.get("llm.model.requestedExplicit");
+            String candidateModel = explicitModelObj instanceof String s && !s.isBlank()
+                    ? s.trim() : "gpt-5.4-mini-2026-03-17";
+            boolean oauth = candidateModel.toLowerCase(Locale.ROOT).startsWith("chatgpt-oauth:")
+                    || OpenAiBenefitPolicy.COLLAB_SOL_MODEL.equalsIgnoreCase(candidateModel);
+            boolean publicSynthetic = Boolean.TRUE.equals(TraceStore.get("chat.dataScope.publicOrSynthetic"));
+            OpenAiBenefitPolicy.BenefitDecision decision = OpenAiBenefitPolicy.evaluate(
+                    new OpenAiBenefitPolicy.BenefitRequest(
+                            candidateModel,
+                            oauth,
+                            false,
+                            false,
+                            OpenAiBenefitPolicy.UsageTier.BUILD_TIER_1_2,
+                            false,
+                            true,
+                            0.0d,
+                            publicSynthetic
+                                    ? OpenAiBenefitPolicy.DataScope.PUBLIC_OR_SYNTHETIC
+                                    : OpenAiBenefitPolicy.DataScope.PRIVATE_USER_CHAT,
+                            0L,
+                            Math.max(32L, (query == null ? 0 : query.length()) / 3L),
+                            64L));
+            TraceStore.put("openai.benefit.billingLane", decision.billingLane().name());
+            TraceStore.put("openai.benefit.roleTier", decision.roleTier().name());
+            TraceStore.put("openai.benefit.dataSharingAllowed", decision.dataSharingAllowed());
+        } catch (RuntimeException ignored) {
+            // Best-effort non-blocking telemetry
+        }
     }
 
     public List<SubQuestion> generateThreeLanes(String query, long timeoutMs, double rewriteTemperature,
@@ -182,9 +345,48 @@ public class SelfAskPlanner {
         if (query == null || query.isBlank()) {
             return List.of();
         }
+        recordOpenAiBenefitTelemetry(query);
+        Object jevSelectedAxesRaw = TraceStore.get("selfask.jev.selectedAxes");
+        if (jevSelectedAxesRaw instanceof String selectedAxes && TraceStore.get("selfask.3way.requestedAxisCount") == null) {
+            List<SubQuestionType> jevLanes = switch (selectedAxes) {
+                case "NONE" -> List.of();
+                case "POSITIVE_ONLY" -> List.of(SubQuestionType.BQ);
+                case "POSITIVE_NEGATIVE" -> List.of(SubQuestionType.BQ, SubQuestionType.ER);
+                case "COUNTER_FOCUS" -> List.of(SubQuestionType.BQ, SubQuestionType.RC);
+                case "FULL_TRIAD" -> List.of(SubQuestionType.BQ, SubQuestionType.ER, SubQuestionType.RC);
+                default -> List.of(SubQuestionType.BQ, SubQuestionType.ER, SubQuestionType.RC);
+            };
+            TraceStore.put("selfask.exploration.status", jevLanes.isEmpty() ? "SKIPPED_JEV_NONE" : "EXECUTED");
+            TraceStore.put("selfask.exploration.axes", describeAxes(jevLanes));
+            if (jevLanes.isEmpty()) {
+                TraceStore.put("selfask.3way.laneLimit", 0);
+                TraceStore.put("selfask.3way.laneOrder", List.of());
+                return List.of();
+            }
+            Map<String, Double> pinned = new java.util.LinkedHashMap<>(effectiveLaneWeights(laneWeights));
+            double boost = 3.0d;
+            for (SubQuestionType lane : jevLanes) {
+                pinned.put(lane.name(), Math.max(boost, pinned.getOrDefault(lane.name(), 1.0d)));
+                boost -= 0.5d;
+            }
+            TraceStore.put("selfask.3way.requestedAxisCount", jevLanes.size());
+            try {
+                return generateThreeLanes(query, timeoutMs, rewriteTemperature, pinned).stream()
+                        .filter(sq -> jevLanes.contains(sq.type))
+                        .limit(jevLanes.size())
+                        .toList();
+            } finally {
+                TraceStore.put("selfask.3way.requestedAxisCount", null);
+            }
+        }
         Map<String, Double> effectiveLaneWeights = effectiveLaneWeights(laneWeights);
         double effectiveRewriteTemperature = effectiveRewriteTemperature(rewriteTemperature);
         int laneLimit = effectiveLaneLimit(laneWeights);
+        if (laneLimit <= 0) {
+            TraceStore.put("selfask.3way.laneLimit", 0);
+            TraceStore.put("selfask.3way.laneOrder", List.of());
+            return List.of();
+        }
         ArrayList<SubQuestionType> laneOrder = new ArrayList<>(List.of(SubQuestionType.values()));
         laneOrder.sort(Comparator.comparingDouble((SubQuestionType lane) -> laneWeight(lane, effectiveLaneWeights)).reversed());
         List<SubQuestionType> selectedLaneOrder = List.copyOf(
@@ -536,6 +738,7 @@ public class SelfAskPlanner {
             long timeoutMs) {
         java.util.LinkedHashMap<String, Object> out = new java.util.LinkedHashMap<>();
         out.put("lane", lane.name());
+        out.put("explorationAxis", ExplorationAxis.fromLane(lane).name());
         out.put("branchId", lane.name());
         out.put("intentAxis", intentAxis(lane));
         out.put("consensusRole", consensusRole(lane));

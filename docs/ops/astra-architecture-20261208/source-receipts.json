@@ -1,0 +1,91 @@
+{
+  "algorithm": "SHA-256, raw working-tree bytes, null means new",
+  "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "files": [
+    {
+      "path": "README.md",
+      "before": "de30c3c33e016d8402a3a2c40ba78bc7c092fa7bee926308bf1e55f75559e70c",
+      "after": "4cad1d20007a4ec335dd5c976a1f50d939882ad80dfff1ab422fefa14e511e7d"
+    },
+    {
+      "path": "main/java/com/example/lms/agent/roster/MultiAgentController.java",
+      "before": "3786d20d8e9713a9bfa9d17b72263e329a7177fb34e0d5398919e710819cd95b",
+      "after": "b327cd8718896922ed810989d3e7f063f695d42b9f83025ed2b4047d307e2335"
+    },
+    {
+      "path": "main/java/com/example/lms/agent/roster/MultiAgentRunService.java",
+      "before": "296e0b81f815cfdb9193b691716d87484605a0688a5d711372b967509f59e962",
+      "after": "8bf9982a5bdc17339e35b8e3c31e91b04eae040fdd8247234684083c3e03ea08"
+    },
+    {
+      "path": "main/java/com/example/lms/agent/roster/PromptAgent.java",
+      "before": "0df255384c23aec2ccb12556a55e1992dde39bf32614cecda7379fc05b4a118a",
+      "after": "3676b5550f00a69dbd30e8a008f314d45aad7b5a813ab994dec726343f9f9e40"
+    },
+    {
+      "path": "main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java",
+      "before": "371de49a7095048c35d302a705574aa80f0bcafe095bf5b3d8c201e265754579",
+      "after": "83b2def301157e4f2f425d271f0248ee236c470c264a9789910001821c2f2101"
+    },
+    {
+      "path": "main/java/com/example/lms/service/ChatPromptContextStep.java",
+      "before": "7a54285925a43f0decfcf8bae02f16c4d37d3776eb748263fd0b29475deb0e03",
+      "after": "55a9dd6c10e0731d245947fbf39c2c6c113679b3f46f72c57b289d25e4705172"
+    },
+    {
+      "path": "main/java/com/example/lms/service/ChatWebRetrievalStep.java",
+      "before": "ba18cc6809e13998ec69c3588061e232265bd691f94f2291838e39b58ef68eef",
+      "after": "709253e96be5334e5aba474352835a78fc76a9212acd17a95b712e1329b1e4bf"
+    },
+    {
+      "path": "main/java/com/example/lms/service/ChatWorkflow.java",
+      "before": "6cabad69ed8f732cb109f2c9552b8d5f83198afb3805d3b2cf22dcf9750f5927",
+      "after": "289f84560d4b3d36c57613ea556f3a9f418dc4f1bc420dad29a23fa389c7c882"
+    },
+    {
+      "path": "main/java/com/example/lms/trace/SafeRedactor.java",
+      "before": "78c24aad110ce9f8e63c320f0de0dbfdb05c2763efad3420db38d44bc66c0f6c",
+      "after": "ff19812b3e93419060c9953e0515aa82174d249d57582addd95bcca62a8955b3"
+    },
+    {
+      "path": "scripts/rag_eval/hard_negative_mine.py",
+      "before": "a27bdd3f977455e24f6dda43a87a1d85f78a48d76b1cce92c693bff1b71592d7",
+      "after": "d9d6cac5d0d8ee3b70e9e66147087d483ec4ce8e795c7ae7a42ad42e142373a5"
+    },
+    {
+      "path": "scripts/rag_eval/hn_report.py",
+      "before": "4905b8169628a5b8ecf9f351c1a5ce5be0f54d17bbf624613fa7e46b21402c47",
+      "after": "b1d67ecf0ddde2b5e9da90ce6333833e6f76abae67f9676d5052e6f630b1103e"
+    },
+    {
+      "path": "scripts/rag_eval/test_hard_negative.py",
+      "before": "e1bed7b0c5bf1193c286ffe98e4bdbb16ba8a0c865b7755a401647555cf3eea4",
+      "after": "f022c03172e33acf5b5a5d9dae48df7227d565a1773c110c003e63f5c3a44e7d"
+    },
+    {
+      "path": "src/test/java/com/example/lms/agent/roster/MultiAgentControllerTest.java",
+      "before": "fb2c6e21378cb167eb30b843177956f4a456471b28218c5aaaae2d4c7a39aa47",
+      "after": "8fb647e2140eb2f943356fc1c15b7b5bf1ee56cff1f112601af731528ce0ae5c"
+    },
+    {
+      "path": "src/test/java/com/example/lms/gptsearch/decision/DynamicRagRouteSafetyContractTest.java",
+      "before": "b76eaedcb116d45f30be88fc91db877def46fd28485245e772058b371756813f",
+      "after": "2f0d7c7b89952079e5ac6cf2b3e7fbfba6e7d72a5ccbaf6980fef9438d452199"
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/ChatPromptContextStepTest.java",
+      "before": "e6bb3c9426a395315d84fb87c8aed02d1aa96e4eeddaf59d7154e52e56d03a9d",
+      "after": "0f12e5289572e6401a59b72c2436923eda36c3d60c47df7bc42695165634a39f"
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/DynamicRagEndToEndMatrixTest.java",
+      "before": "b8fa6d103a8b5dd4b550eb773f322672b2992d4a56aaafad2ee0f69784b09bcc",
+      "after": "5a87e3e442de221ff0d87182d142c2676b47e73834f656be14fa357c1031624b"
+    },
+    {
+      "path": "src/test/java/com/example/lms/trace/SafeRedactorCheckpointSerializationTest.java",
+      "before": null,
+      "after": "f28d1420b3fad26a4a5ad5dca75780802394761dbed48b29eebc74d52c3d9682"
+    }
+  ]
+}

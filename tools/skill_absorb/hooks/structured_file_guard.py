@@ -51,7 +51,7 @@ def classify(ev):
     elif tn in SHELL_TOOLS:
         cmd = str(ti.get("command") or "")
         if cmd:
-            out.append(("shell", C.norm(cmd)))
+            out.append(("shell", C.norm(C.rg_pattern_view(cmd))))
     return out
 
 

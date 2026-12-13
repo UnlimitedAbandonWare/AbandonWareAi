@@ -298,3 +298,32 @@ def test_dispatcher_keeps_fresh_recovery_receipt_fallback(tools_root):
     assert dispatcher["status"] == "healthy"
     assert dispatcher["detail"] == "latest-health-healthy"
     assert ticker["status"] == "down"
+
+
+def test_exited_ticker_returns_idle_healthy_when_no_busy_runs(tools_root, monkeypatch):
+    sub = tools_root / "devin-sub"
+    runtime = install_ticker(sub)
+    watch = install_dispatcher(tools_root) / "last-watch.json"
+    write_receipt(watch, {"actions": []})
+    (sub / "runs").mkdir(parents=True, exist_ok=True)
+    write_receipt(runtime, {"pid": 999999})
+    monkeypatch.setattr(ensure, "_pid_alive_fast", lambda pid, expected_start_ticks=None: False)
+    row = ensure._check_devin_sub_receipt()
+    assert row["status"] == "healthy"
+    assert row["detail"] == "ticker-idle-clean"
+
+
+def test_equal_storage_revision_tie_detects_busy_replica(tools_root, monkeypatch):
+    sub = tools_root / "devin-sub"
+    runtime = install_ticker(sub)
+    runs = sub / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    write_receipt(runtime, {"pid": 999999})
+    run_dir = runs / "tie-run-1"
+    write_receipt(run_dir / "sub-run.json", {"id": "tie-run-1", "state": "DONE", "storageRevision": 5})
+    write_receipt(run_dir / "sub-run.json.replica", {"id": "tie-run-1", "state": "RUNNING", "storageRevision": 5})
+    write_receipt(sub / "active_index.json", {"version": 5, "ids": ["tie-run-1"], "sig": runs.stat().st_mtime_ns})
+    monkeypatch.setattr(ensure, "_pid_alive_fast", lambda pid, expected_start_ticks=None: False)
+    row = ensure._check_devin_sub_receipt()
+    assert row["status"] == "down"
+    assert row["detail"] == "tickRuntimePid=999999;alive=false"

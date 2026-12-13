@@ -102,6 +102,18 @@ class ChatWorkflowPriorWebEvidenceTest {
     }
 
     @Test
+    void explicitSubjectCorrectionTakesPrecedenceOverPriorAttributeReuse() {
+        var prior = List.of(webPassage("https://example.org/redis", "Redis 성능은 트래픽에 따라 달라집니다."));
+        var sameSubject = request("그럼 성능은?").build();
+        var correction = request("그럼 Redis 말고 PostgreSQL 성능은?").build();
+
+        assertTrue(ChatWorkflow.isPriorWebEvidenceRequest(sameSubject));
+        assertTrue(ChatWorkflow.hasReusablePriorWebEvidence(prior, sameSubject));
+        assertFalse(ChatWorkflow.isPriorWebEvidenceRequest(correction));
+        assertFalse(ChatWorkflow.hasReusablePriorWebEvidence(prior, correction));
+    }
+
+    @Test
     void currentAttributeRequiresFreshEvidenceEvenWhenThePreviousPriceIsCitable() {
         var price = webPassage("https://example.org/model", "The model price is $299.");
         for (String current : List.of("아까 검색한 모델의 최신 가격은?", "앞서 검색한 모델의 최신 가격을 알려줘.")) {
@@ -339,6 +351,39 @@ class ChatWorkflowPriorWebEvidenceTest {
                 List.of(citation), List.of(sibling, original), List.of(), false));
         assertTrue(ChatWorkflow.retainCitableWebEvidence(List.of(sibling, shortened),
                 List.of(citation), List.of(sibling), List.of(), false).isEmpty());
+    }
+
+    @Test
+    void compressedEvidenceRecoversRelationOriginOnlyFromAnExactProducedPassage() {
+        String url = "https://example.org/facts";
+        var original = (dev.langchain4j.rag.content.Content) org.springframework.test.util.ReflectionTestUtils
+                .invokeMethod(com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep.class, "asContent",
+                        "The relation search passage contains an exact public document excerpt.\nURL: " + url,
+                        "example.org", "SUPPORT");
+        var segment = original.textSegment();
+        var imitation = dev.langchain4j.rag.content.Content.from(segment);
+        var shortened = dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(
+                "The relation search passage",
+                dev.langchain4j.data.document.Metadata.from(java.util.Map.of("url", url, "kind", "WEB",
+                        "_nova.origHash", org.apache.commons.codec.digest.DigestUtils.sha256Hex(segment.text())
+                                .substring(0, 16)))));
+        var citation = new com.example.lms.dto.RagEvidenceMetadata("W1", "WEB", null, url, null, null, null, 1, null, null);
+        var genuine = ChatWorkflow.retainCitableWebEvidence(List.of(shortened), List.of(citation),
+                List.of(original), List.of(), false).get(0);
+        var forged = ChatWorkflow.retainCitableWebEvidence(List.of(shortened), List.of(citation),
+                List.of(imitation), List.of(), false).get(0);
+
+        assertEquals(segment.text(), genuine.textSegment().text());
+        assertEquals(url, genuine.textSegment().metadata().getString("url"));
+        assertNull(genuine.textSegment().metadata().getString("relation_graph"));
+        var genuineCopy = com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep
+                .retainedRelationCopy(genuine, genuine.textSegment());
+        var forgedCopy = com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep
+                .retainedRelationCopy(forged, forged.textSegment());
+        assertTrue(com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep
+                .isRetainedRelationPassage(genuineCopy));
+        assertFalse(com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep
+                .isRetainedRelationPassage(forgedCopy));
     }
 
     @Test

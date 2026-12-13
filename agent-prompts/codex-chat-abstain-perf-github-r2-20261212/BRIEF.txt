@@ -1,0 +1,209 @@
+$demo1-devin-source-orchestrator $demo1-cross-subsystem-guard
+@demo1-devin-source-orchestrator @demo1-cross-subsystem-guard
+(주 스킬: 멀티 seam 실행 · 가드: ChatWorkflow·Guard·Retriever 동시 변경)
+
+[ANTI-STOP] 이 지시서는 읽고 끝내는 것이 아니라, 아래 명시된 작업을 실제로 수행하고 검증하는 실행 지시서입니다.
+[CODEX 지시서 r2] AbandonWareAi /chat 답변 보류 개선 · 기존 기능 활성화 · 성능 개량 · GitHub 성과 정리 — 2026-12-12 21:55 KST (U-1~U-4 사용자 확정 반영)
+파일 ID: PASTE_CODEX_CHAT_ABSTAIN_PERF_GITHUB_R2_20261212
+작업 ID: agy-chat-abstain-20261212 (Antigravity → Codex Desktop 인계. 수신 Codex 세션이 실행 소유자)
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+금지 (이 작업 전체): remote 추가·변경 0 · PROTO_OPEN·VIBE_OPEN 설정 변경 0 · push/pull/fetch/merge/rebase/reset 0 · add -A/add ./commit -a 0 · 비밀값 출력·열람 0 · 신규 유료 API 0 · 401/403/429 재시도 0 · 기존 테스트 삭제·assert 약화·@Disabled 추가 0 · 허위 인용 0 · caddy 재시작 0 · Spring Boot 3.3.4/LangChain4j 1.0.1/Java 17 변경 0
+
+## 0. 한 줄 목표
+같은 질의 세트로 변경 전후를 비교해, 근거가 있는데 보류되던 /chat 답변을 "정상 답변 / 범위 한정 답변(불확실성 명시) / 보류"로 올바르게 나누고, 이미 구현된 미활용 기능과 병목을 검증 근거가 있는 것만 활성화·제거한 뒤, 검증된 성과만 로컬 커밋 후보와 GitHub 공개 목록으로 정리하면 완료다.
+
+## 1. 사실 (라이브 읽기 전용 확인, 2026-12-12 21:04~21:20 KST)
+- 브랜치 codex/owned-runtime-browser-restart, HEAD 7491f893ca8c (2026-12-07 13:02). 로컬 추적 ref origin/... = 516adecb5c18 (fetch 안 함, 마지막 fetch 기준).
+- HEAD...origin = 456 ahead / 324 behind. git cherry 기준 remote 쪽 324개 중 319개는 패치 동일, 실제 remote 전용 5개(afa23ceb, 6ef5cde1, 7325ef38, a1ffa3b2, 045dbfd1, 모두 2026-12-01 publish 계열).
+- 작업 트리 dirty 4265항목(수정 1898, 미추적 273, 나머지 삭제 등), staged 0.
+- LIVE_STATE 20:46: Devin 실행 0, admission 20(ok), cap 20, free RAM 26.4GB, CPU 19%, 18180 HTTP 200(PID 76216). ~/.codex/config.toml model = gpt-6.3-astra.
+- 활성 lease 0(stale 1). 열린 journal 26개 중 본 범위와 겹침: sol04-chat-orch(ChatWorkflow.java, chat-trace-ui.js, 12-04), astra1209-*(ChatWorkflow·HybridRetriever·DynamicRetrievalHandlerChain·DynamicContextCompressor·Neo4jKnowledgeGraphClient·GptService, 12-08), awx-quality-dec04(WebSearchRetriever, 12-03).
+- 보류 결정 경로(소스 확인):
+  - 승격 게이트 RagEvidenceAttributionService.promoteForPromptDetailed :325. 모든 게이트 통과 시에만 승격(:556-559, 전부 아니면 0). 사유 순서 NO_CITABLE_LOCATOR > EVIDENCE_GATE_BLOCKED > CITATION_GATE_BLOCKED (:526-534).
+  - 최소 인용수 strictMinCitations :1163-1183. cheapSearch=1, GuardContext 값, BRAVE=2, ZERO/RULE_BREAK=1, 기본 3. 저위험·STUDY는 min(strict,1) (:1144-1161).
+  - plan 힌트 plans/document_evidence.v1.yaml:31 min_citations=3, kg_first.v1.yaml:17 =2 → PlanHintApplier:88-89.
+  - 릴리스 정책 ChatWorkflow.applyEvidenceReleasePolicy :11661, deriveEvidenceReleaseState :11034-11098 → HOLD "evidence_release_metadata_incomplete"(:11695-11702)/"evidence_required_empty"(:11704-11711). isCitablePromotionGap :11204-11215가 "게이트 탈락(locator>0)"과 "진짜 빈 결과"를 이미 구분한다.
+  - EvidenceAwareGuard :2159-2266. 저위험+문서≥1이면 ALLOW_PARTIAL_CITATIONS, 정의형이면 ESCALATE_REWRITE, 나머지는 DEGRADE_EVIDENCE_LIST("근거 출처가 부족하여…" :1560-1569). ChatWorkflow :5364 "충분한 증거를 찾지 못했습니다".
+  - 최근 증거: data/agent-handoff/agy-codex/20261212-134141-exec-xtfld0pp/events.jsonl CITATION_GATE_BLOCKED 5건. var/astra-graphrag-followup-20261208/attachment-promotion-proof-4.json 4건.
+- 기본 OFF 기능(application.yml/llm.yaml): selfask.enabled=false(:385), fallback.enabled=false(:382), augmentation.expansion-enabled=false(:496), retrieval kg neo4j=false(:120), KG_ANCHOR_MAP=false(:131), EMBED_FALLBACK=false(llm:282), allow-zero-evidence-for-static-seeds=false(llm:767), evidence-list trace-injection=false(:767).
+- ScoringRunner.java:143이 참조하는 CitationGateEvidenceComposerBoundaryContractTest 파일이 없다.
+- [21:40 추가] 라이브 18180(PID 76216)은 2026-12-08 18:57 기동. 오늘 수정된 소스(ChatWorkflow 17:22, HybridRetriever 17:11, chat-trace-ui.js 17:26)는 라이브에 없다. 즉 홈페이지 보류 관측은 12-08 빌드 기준이다.
+- [21:40 추가] 오늘 종료된 관련 작업(반복 금지, 먼저 읽을 것):
+  - agy-rag-qa-20261212: verified. adaptive RAG·GraphRAG sufficiency/provenance 등 15파일, 34 suites 591/591, 18180 미재기동
+  - rag1212-38865ad9: partial 8/10. 보완 후보 유지·SELF_ASK 개념 복구, 608/608. 보고 var/rag-release-1212-7660/REPORT.ko.md (운영 수락 보류)
+  - ragfusion2651-b217117f: partial 12/17. 84질의 리플레이에서 BM25 채택 안 함, 공개 보류 원인이 Weighted RRF라는 근거 없음. 공개 사례: final_answer_blank + LINEAGE_INCOMPLETE, 인용 가능 6건인데 공개 인용 0. 보고 var/rag-fusion-1212-2651/REPORT.ko.md
+- [21:40 추가] 겹치는 미종료 journal 7건(sol04-chat-orch, astra1209-boot/compression/exact-path-cap/provider-config/report, awx-quality-dec04-r3-price-body): 모두 status=in_progress지만 events 0, lease·claim 0(lease_conflict_autoflow scan: ACTIVE_CLAIMS=0 CONFLICTS=0), 마지막 갱신 12-03~12-08. 판정 STALE(시간 분류). 회수 권한은 아니므로 journal은 그대로 두고, 대상 파일의 현재 diff를 보존한 위에 작업한다.
+- [21:40 추가] Codex Desktop 프로세스 2개(13:36 기동) 실행 중, codex exec 0, Devin 0.
+
+## 1-1. 공통 규칙
+COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용
+
+## 2. 기준 해시 표 (SHA-256 앞 12자, 21:15 KST)
+| 경로 | sha12 | git | 권한 |
+| main/java/com/example/lms/service/ChatWorkflow.java | 9c20ce35c973 | M | 수정(WP3, journal 분류 후) |
+| main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java | 4014fc6e918b | M | 수정(WP2) |
+| main/java/com/example/lms/service/guard/EvidenceAwareGuard.java | 623262f00549 | clean | 수정(WP3) |
+| main/java/com/example/lms/service/guard/CitationGate.java | 9f0b5713b2ec | clean | 읽기 |
+| main/java/com/example/lms/service/rag/guard/EvidenceGate.java | a2c787f7e86c | clean | 읽기 |
+| main/java/com/example/lms/service/rag/HybridRetriever.java | 33cb98e02dd8 | M | 수정(WP2/WP4, astra1209 분류 후) |
+| main/java/com/example/lms/service/rag/SelfAskPlanner.java | 966ef85a713f | M | 수정(WP2) |
+| main/java/com/example/lms/api/ChatApiController.java | e44d6b55c78f | M | 수정(WP3, SSE만) |
+| main/java/com/example/lms/service/rag/WebSearchRetriever.java | 41f8b67e82ca | clean | 수정(WP2) |
+| main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java | c8657a9d12b0 | M | 수정(WP2) |
+| main/java/com/example/lms/plan/PlanHintApplier.java | 7b550badd51a | clean | 읽기 |
+| main/resources/application.yml | 234b3b896b3c | clean | 수정(기존 키 값만, 새 키 이름 금지) |
+| main/resources/application-llm.yaml | 1596ee52d7ec | clean | 수정(기존 키 값만) |
+| main/resources/plans/document_evidence.v1.yaml | 356505053296 | M | 수정(WP2) |
+| main/resources/plans/kg_first.v1.yaml | 910cbec10066 | M | 수정(WP2) |
+| .env*, .secrets/**, auth.json, ~/.gemini/**, ~/.grok/** | - | - | 금지 |
+쓰기 직전 sha12를 다시 대조한다. 다르면 rebase·재검증하고 기록한다.
+
+## 3. 입력 판정표 (초안 주장 재대조)
+| 주장 | 판정 | 근거 |
+| SOL 6.2 5개 배치 가능 | UNVERIFIED → U-4 확정 | 사용자 지정 gpt-6.2-sol. 호스트 기본값이 gpt-6.3-astra이므로 각 SOL 실행에 모델을 명시하고 영수증의 실효 모델을 기록. Astra로 자동 대체 금지. 6.2를 쓸 수 없으면 그 레인만 HOLD + 보고 |
+| Devin 20 배치 가능 | RIGHT | LIVE_STATE §1 cap 20, admission 20 ok, 실행 0. 착수 직전 Free 자격 재확인(swe21_policy 경로는 scripts/에서 못 찾음 → UNVERIFIED, 디스패처 가드 사용) |
+| 기준 브랜치 codex/owned-runtime-browser-restart | RIGHT | HEAD 7491f893ca8c |
+| 원격과 크게 갈라짐 | 부분 RIGHT | 456/324지만 remote 324 중 319개가 패치 동일. 실제 remote 전용은 5개 |
+| 근거가 있는데 보류된다 | UNVERIFIED(유력) | 승격 all-or-nothing :556-559 + 기본 min 3 :1183 + plan min 3. 실제 로그 CITATION_GATE_BLOCKED 5건. 재현 전까지 원인 확정 금지 |
+| 범위 한정 답변 기능이 없다 | WRONG | ALLOW_PARTIAL_CITATIONS(EvidenceAwareGuard:2171-2190)가 있으나 저위험 질의 + guard 단계에만 적용. 승격·릴리스 단계 HOLD에는 쓰이지 않는다 |
+| Self-Ask 스킬 설치됨 | RIGHT | .agents/skills/demo1-vibe-selfask-judge-auto, scripts/selfask_triad.py |
+| 제품 Self-Ask가 동작 중 | WRONG(기본값) | selfask.enabled=false (application.yml:385). plan 힌트 덮어쓰기의 실제 소비처는 UNVERIFIED |
+| Java 17 / LangChain4j 1.0.1 | RIGHT | build.gradle.kts:118, :208 |
+| GitHub 반영까지 수행 | APPROVAL_REQUIRED (U-1 확정: push는 별도 승인) | AGENTS.md: push 금지, GitHub 반영은 별도 승인. 로컬 커밋은 agent_git_vibe_commit.py만 |
+
+## 4. WP (5개 레인. 레인마다 SOL 1 + Devin 최대 4. 동시 착수는 의존성·admission·파일 소유권에 맞춰 동적으로 정한다)
+배치 원칙: Devin은 독립 소스 분석·후보 발굴·실패 재현·테스트·교차 검증. SOL은 설계 판단·복합 수정·통합·최종 검증. 같은 파일을 두 레인이 동시에 쓰지 않는다(쓰기 소유: ChatWorkflow·EvidenceAwareGuard·ChatApiController = SOL-3, RagEvidenceAttributionService·Retriever·plans = SOL-2, 설정 값 = SOL-4, 문서·커밋 = SOL-5). Devin은 기존 devin_dispatch.ps1 단일 큐로 run ID를 받고 결과는 같은 ID로 회수한다.
+웨이브: W0(WP1, 다른 레인은 읽기 전용 분석만) → W1(WP2·WP4 분석+재현, WP3 테스트 RED) → W2(최소 수정, 레인별 GREEN) → W3(WP5 독립 QA·통합 라이브 검증) → W4(GitHub 정리). 목표가 충족되면 남은 웨이브를 만들지 않고 종료한다.
+웨이브별 배정 상한(실제 착수는 매 웨이브 직전 admission·RAM·파일 소유권으로 줄인다. 상한을 채우는 것 자체는 목표가 아니다):
+| 웨이브 | SOL 6.2 | Devin | 선행 조건 |
+| W0 | SOL-1(High) + SOL-5(Medium, 선행 보고서 대조) | 최대 4 (WP1 D1~D4) | 없음 |
+| W1 | SOL-2·SOL-3·SOL-4 (High) | 최대 12 (분석·재현·RED 테스트, 쓰기 0 또는 테스트 파일만) | WP1 최초 탈락 지점 표 |
+| W2 | 소유 레인 SOL만 | 구현 Devin은 서로 겹치지 않는 파일만, 레인당 최대 2 | 해당 레인 RED 확인 + SOL 설계 승인 |
+| W3 | SOL-5(High, 구현하지 않은 독립 검수자) | 최대 4 (회귀·브라우저·비밀 검사) | W2 GREEN |
+| W4 | SOL-5 + SOL-1 | 최대 2 (공개 후보 조사) | W3 승인 |
+- SOL은 모두 gpt-6.2-sol을 명시해 실행하고, 실행마다 요청 모델·실효 모델·effort를 영수증에 따로 기록한다. 호스트 기본값(gpt-6.3-astra)으로 조용히 바뀌면 그 결과는 SOL 6.2 증거로 쓰지 않는다.
+- Devin은 swe-2-1-max(reasoningEffort=max) 관리형 대기열만 사용하고, 착수 전 Free 자격을 디스패처 가드로 확인한다. 유료·다른 모델 자동 전환 0.
+
+### WP1 [SOL-1 통합 + Devin 4] 기준선·소유권·추적 하네스
+  - 증거: 위 §1 git·journal 사실. ChatWorkflow:3216(retrieveAll), :3905-3925(승격), :4253(PromptBuilder), :5076(guard), :11661(릴리스)
+  - 선행: 위 오늘 보고서 2개와 journal 3개를 먼저 읽고, 이미 검증된 항목과 NOT_RUN 항목을 표로 정리한다(같은 검사 반복 금지)
+  - RED: 고정 질의 세트 Q20(일반 4·복합 4·근거부족 4·그래프 4·검색장애 4, 원문은 파일에만 두고 보고서엔 queryHash). 기준선은 세 가지로 잡는다: B0 라이브 18180(12-08 빌드), B1 현재 작업 트리 후보 JAR(별도 포트), B2 수정 후 후보. B0→B1 차이로 오늘 이미 들어간 개선 효과를 분리한다. 모델은 $demo1-test-model-policy로 선택하고 전후 동일하게 고정
+  - 최소 수정: 제품 소스 0. 요청별로 stage별 문서 수(검색→융합→재정렬→승격→프롬프트→인용)를 기존 트레이스(AnswerExecutionTrace)에서 추출하는 비교 스크립트만 scripts/ 아래에 1개(기존 도구가 있으면 재사용)
+  - Devin: D1 git cherry/미커밋 분류표, D2 겹치는 journal 7건 상태 재확인(21:40 STALE 판정이 바뀌었는지만), D3 Q20 기준선 실행, D4 stage별 최초 탈락 지점 집계
+  - GREEN: 기준선 JSON(질의별 releaseState·사유·인용수·TTFT·총시간·모델 호출수) 생성, 스크립트 테스트 exit 0
+  - 완료 조건: 질의마다 "근거가 처음 사라진 stage"와 "보류를 결정한 조건(file:line)"이 표로 존재
+
+### WP2 [SOL-2 RAG·검색 + Devin 4] 근거 누락 지점 제거
+  - 증거: RagEvidenceAttributionService:325, :509-534, :556-559, :1144-1183. plans/*.yaml min_citations. HybridRetriever:2765(RRF), :2518(rerank). KnowledgeGraphHandler:299. SelfAskPlanner:68
+  - RED: WP1에서 "검색 성공 + 승격 탈락"으로 분류된 질의를 focused 테스트로 재현(기존 *EvidencePromotionTest 패턴 사용). .\gradlew.bat :test --tests com.example.lms.service.rag.<새 테스트> --no-daemon --console=plain; "exit=$LASTEXITCODE" → 실패 확인
+  - 최소 수정 후보(재현으로 확인된 것만): 승격을 all-or-nothing에서 "검증된 locator만 부분 승격 + 부족분은 상태로 전달"로 바꾸기. 같은 출처의 중복을 인용수로 세지 않기. plan min_citations는 질의 위험도별로 조정. 제품 Self-Ask(selfask.enabled)는 전역 ON 금지. 복합 질의 plan에서만 A/B로 채택
+  - Devin: D1 RRF·rerank 단계 탈락 분석, D2 KG(neo4j=false) 활성화 시 그래프 질의 이득 측정(로컬 격리), D3 웹 fail-soft·starvation 경로 재현, D4 Self-Ask ON/OFF A/B(복합 질의 4개, 추가 모델 호출수 기록)
+  - GREEN: 새 테스트 + 기존 DirectivePromotionGuardT02T04T05Test, AttributionNaturalQueryTest, VersionedWebEvidencePromotionTest, FollowUpEvidencePromotionTest, RequestedSourcePromotionTest, OfficialNasaEvidencePromotionTest 전부 exit 0
+  - 완료 조건: 검색 성공 질의의 승격 탈락 건수가 기준선보다 줄고, 승격된 인용이 모두 실제 locator를 가진다
+
+### WP3 [SOL-3 답변·홈페이지 + Devin 4] 3단 릴리스 판단과 출력
+  - 증거: ChatWorkflow:11034-11098, :11204-11215, :11661-11711, :5323-5367. EvidenceAwareGuard:2159-2266, :1560-1569. ChatApiController:2945, :4909
+  - RED: 아래 5가지를 각각 테스트로 만들고 실패 확인
+    (a) 근거 충분 → 정상 답변 (b) 검색 성공·후속 탈락(isCitablePromotionGap=true) → 범위 한정 답변 (c) 직접 근거 부족·관련 근거 있음·저/중위험 → 범위 한정 답변 + 불확실성 문구 (d) 검색·공급자 장애 → 보류 대신 장애 사유가 구분된 안내(재시도 없음) (e) 고위험(의료·법률·금융 등 기존 high-risk 분류) 또는 locator 0 → 보류 유지
+  - 최소 수정: 새 프레임워크 없이 기존 ALLOW_PARTIAL_CITATIONS·isCitablePromotionGap·evidenceAnswerComposer를 재조합한다. 범위 한정 답변은 승격된 locator로 뒷받침되는 문장만 단정하고, 나머지는 "확인 못 한 부분" 목록으로 분리한다. 인용 번호는 실제 승격 근거에만 붙인다. SSE 이벤트와 UI는 releaseState 라벨만 추가하고, 답변별 실행 트레이스는 유지한다
+  - Devin: D1 (a)~(e) 재현 테스트, D2 SSE 계약·스트리밍 회귀(ChatStreamSignalBuilder 계열), D3 src/test/js 인용·근거 상태 UI 테스트, D4 FinalAnswerPostProcessorCitationIntegrityTest·DirectiveCitationContractT01T03T06Test 교차 검증
+  - GREEN: 새 테스트 + EvidenceAwareGuardCitationContractTest, EvidenceAwareGuardFollowUpTest, ChatWorkflowCitationLaneReleaseTest, ChatWorkflowFinalVerificationReleaseGateTest, ChatWorkflowCitableAliasSearchTest, ChatWorkflowIdentityReleaseTest, ChatWorkflowPublicSurfaceReleaseTest 전부 exit 0. JS 테스트는 node --test 대상 파일만
+  - 완료 조건: (e)는 계속 보류, (a)~(c)는 답변. 허위 인용 0
+
+### WP4 [SOL-4 미활용 기능·성능 + Devin 4] 기존 자산 활성화와 병목 제거
+  - 증거: §1 기본 OFF 목록. ScoringRunner.java:143(없는 테스트 참조). hybrid-empty-fallback·cache-only·rescue-merge=true(application.yml:783-797)
+  - RED: Q20 기준선에서 질의당 모델 호출수·중복 검색수·TTFT·총시간을 트레이스로 측정. 측정이 불가능한 항목은 미측정으로 기록
+  - 최소 수정: OFF 기능마다 "켜면 어떤 질의가 좋아지는가"를 로컬 A/B로 확인한 것만 기존 키 값으로 켠다(새 키·새 래퍼·새 라우트 금지). 같은 요청 안의 중복 검색·중복 검증 호출은 기존 캐시로 합친다. ScoringRunner의 깨진 참조는 실제 테스트를 찾아 고치거나, 없으면 참조만 바로잡는다(테스트 삭제 금지)
+  - Devin: D1 OFF 기능 실행 경로 연결 여부 조사(호출자 0인 구현 목록), D2 같은 요청 안의 중복 호출 탐지, D3 지연 병목(동기 대기·타임아웃) 분석, D4 채택 후보별 A/B 실행
+  - GREEN: 채택 항목마다 전후 수치와 회귀 테스트 exit 0. 수치가 개선되지 않으면 채택하지 않고 보류 사유를 기록
+  - 완료 조건: 채택/보류 목록(항목·근거·수치 또는 미측정)
+
+### WP5 [SOL-5 GitHub·독립 QA + Devin 4] 회귀 검사와 미반영 성과 정리
+  - 증거: remote 전용 커밋 5개, dirty 4265항목, docs/portfolio/, data/agent-handoff/devin-sub/20261211-*/result.md(GraphRAG 소스 추적)
+  - RED: WP2~4 산출을 python -B scripts/common_verifier.py로 독립 재실행. 에이전트 PASS 주장은 증거로 세지 않는다
+  - 공개 후보 범위: 제품 소스 개선 + scripts/ 도구 + .agents/skills/ 스킬 + docs/ 기술 문서 + 오늘 검증된 작업(agy-rag-qa-20261212 등). 각 후보에 "무엇을 하는가 / 검증 명령·결과 / 공개 가능 여부(내부 경로·계정·로그 포함 여부)"를 적는다
+  - 최소 수정: 검증된 변경만 커밋 후보로 묶는다. 미반영 성과는 "구현 존재·테스트 통과·문서 누락·공개 가능" 4조건을 모두 만족하는 것만 공개 목록에 넣는다(목록·근거 file:line·검증 명령). 문서는 $github-portfolio-evidence-sync 절차를 따르고 면접관용 구조 설명(파이프라인 단계·3단 릴리스·GraphRAG·fail-soft)을 갱신
+  - 비밀 검사: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\git_secret_guard.ps1 (결과는 건수만)
+  - Devin: D1 회귀 테스트 재실행, D2 remote 전용 5커밋과 로컬 비교(내용이 로컬에 없으면 보고만), D3 미반영 성과 후보 발굴, D4 비밀·개인정보·내부 로그 혼입 검사
+  - GREEN: common_verifier VERIFIED_PENDING_APPROVAL, 비밀 검사 0건, 로컬 커밋은 python -B scripts/agent_git_vibe_commit.py로만(경로 명시, staged 탈취 금지)
+  - 완료 조건: 커밋 후보 목록과 공개 목록 완성. push는 U-1 승인 전까지 하지 않는다(APPROVAL_REQUIRED)
+
+## 4-1. SKILL_PACK: 해당 없음 (스킬 생성·개편 없음)
+
+## 5. 검증 명령 블록 (명령마다 exit 기록)
+cd C:\AbandonWare\demo-1\demo-1\src
+$env:AWX_SPLIT_BUILD_OUTPUTS='1'; $env:AWX_BUILD_HOST_ID='<lane-id>'
+.\gradlew.bat :test --tests com.example.lms.service.guard.EvidenceAwareGuardCitationContractTest --tests com.example.lms.service.ChatWorkflowCitationLaneReleaseTest --tests com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest --no-daemon --console=plain; "exit=$LASTEXITCODE"
+.\gradlew.bat :test --tests "com.example.lms.service.rag.*PromotionTest" --tests com.example.lms.service.postprocess.FinalAnswerPostProcessorCitationIntegrityTest --no-daemon --console=plain; "exit=$LASTEXITCODE"
+python -B scripts/chat_patch_verify_cycle.py --target main; "exit=$LASTEXITCODE"
+python -B scripts/common_verifier.py --help; "exit=$LASTEXITCODE"   (실제 인자는 도움말 확인 후 사용)
+python -B scripts/test_selfask_triad.py; "exit=$LASTEXITCODE"
+python -B scripts/wiki_refresh.py; python -B scripts/wiki_lint.py; "exit=$LASTEXITCODE"
+라이브 확인: http://127.0.0.1:18180/chat 와 https://abandonwareai.kro.kr/chat 에서 Q20 중 유형별 1개 이상을 브라우저로 실행하고 답변 본문·인용 링크·releaseState·트레이스를 캡처한다. HTTP 200만으로 PASS 처리 금지
+전체 :test·clean 금지. 후보는 먼저 별도 포트에서 검증하고, W3 승인 뒤에만 chat_patch_verify_cycle.py --target main으로 18180에 반영한다. 18180 재시작은 이 루트 PID만(빌드 실패 시 기존 18180 유지, 실패 시 기존 릴리스 롤백). 반영 후 공개 /chat에서 같은 질의를 다시 확인한다.
+
+정량 비교표(전후 동일 질의·동일 모델·동일 검색 모드):
+| 지표 | 방향 | 측정 방법 |
+| 답변 생성 성공률 | 향상 | releaseState=ANSWER 비율 |
+| 불필요한 보류율 | 감소 | 수동 판정 "답변 가능"인데 HOLD인 비율 |
+| 인용 정확성 | 유지/향상 | 인용 문장이 locator 본문에 실제로 있는지 표본 검사 |
+| 검색·답변 소요시간, TTFT | 감소 | 트레이스·SSE 첫 토큰 시각 p50/p95 |
+| 모델 호출수 | 감소 | 트레이스 질의당 호출 수 |
+| 검색 결과 활용률 | 향상 | 승격 근거 수 / 검색 문서 수 |
+| CPU·메모리 | 최적화 | 18180 PID 샘플(측정 못 하면 미측정) |
+| 스트리밍 안정성·회귀 | 유지 | SSE 오류 수, 기존 테스트 exit |
+측정 못 한 지표는 "미측정"으로 쓰고 숫자를 만들지 않는다.
+
+## 6. lease · journal 절차
+- 소스·스크립트 쓰기 전: $demo1-source-edit-three-way-preflight로 stable APPLY 확인 → python -B scripts/agent_scope_lease.py check --path <대상> → claim → 작업 → done
+- python -B scripts/work_journal.py open … note(preimage sha12, 검증 명령, exit) … close
+- 겹치는 열린 journal 7건은 21:40 기준 STALE(lease·claim 0). 쓰기 직전에 lease_conflict_autoflow.py scan --targets <대상>을 다시 돌려 상태가 바뀌었는지 확인한다. live가 생기면 BLOCKED_LEASE로 두고 우회하지 않는다. 남의 journal을 닫거나 고치지 않는다
+- 다른 작업자의 미커밋 변경·staging은 건드리지 않는다. 대상 파일이 이미 M이면 그 diff를 보존한 위에 최소 diff만 얹는다
+- 종료 시 lease 0
+
+## 7. 루프 · 이관 · HOLD · ASK_ONCE
+- HOLD(레인 한정, 다른 레인 계속): preimage 불일치, live lease 충돌, index.lock, 비밀 혼입 의심, 401/403/429, 검증 실패 3회
+- ASK_ONCE: GitHub push(U-1), 고위험 질의 보류 정책 완화(U-2), 신규 유료 호출. 그 외는 묻지 않고 권장값으로 진행
+- 원인별 자가 수정 최대 3회. 넘으면 해당 레인 HOLD + 근거·재개 조건 기록, 다른 레인은 계속
+- Devin 결과는 같은 run ID의 산출물과 종료 판정을 대조한 뒤 채택. 범위 오류면 replaces=<이전 run ID>로 재배정
+- 개발 분석용 Self-Ask(selfask_triad.py)는 레인별 판단에만 쓰고 재귀 깊이 1, 같은 질문 재분해 금지. 제품 Self-Ask(SelfAskPlanner)는 WP2에서 별도 A/B로만 검증
+- AUTO: 로컬·가역·범위 안 작업은 묻지 않고 진행
+
+## 7-1. 절대 금지
+- 상단 금지 줄 전체 + .env·.secrets·auth.json 열람, Antigravity 헤드리스 기동·인증 재사용, 다른 작업자 staging 탈취, 운영 배포(승인 범위 밖), 측정 안 한 수치 기재
+
+## 8. 종료 상태 (하나만)
+DONE_LIVE | DONE_OFFLINE | ALREADY_COVERED | BLOCKED_LEASE | NOT_RUN_ENV | APPROVAL_REQUIRED
+(GitHub push 전까지 기대 종료 상태는 APPROVAL_REQUIRED, 로컬·라이브 검증 완료 시 DONE_LIVE 병기)
+
+## 9. 결과 표 (보고 맨 위: 실호출 범위, 비밀 열람 0, 종료 시 lease 0)
+| 항목 | 결과 | 증거 경로 |
+| 답변 보류 원인(최초 탈락 stage·결정 조건 file:line) | | |
+| 전후 품질 비교(Q20, 정량표) | | |
+| 발굴·활성화한 기존 기능(채택/보류) | | |
+| 성능 효과(수치 또는 미측정) | | |
+| GitHub 공개 목록·커밋 후보(해시) | | |
+| 수정 파일·preimage→postimage sha12 | | |
+| SOL 5·Devin 20 run ID별 결과와 채택 여부 | | |
+| 실패·보류 항목과 이유(NOT_RUN 포함) | | |
+
+## Acceptance
+- WP1: Q20 기준선 JSON과 질의별 "최초 탈락 stage + 보류 결정 조건 file:line" 표 존재, 겹치는 journal 7건 분류 완료
+- WP2: 승격 탈락 재현 테스트 RED→GREEN, 기존 *PromotionTest 6종 exit 0, 승격 인용 전부 실제 locator 보유
+- WP3: (a)~(e) 테스트 RED→GREEN, 기존 인용·릴리스 테스트 7종 exit 0, 고위험·locator 0 질의는 보류 유지, 허위 인용 0
+- WP4: 채택 항목마다 전후 수치(또는 미측정)와 회귀 exit 0, 개선 없는 항목은 보류 기록
+- WP5: common_verifier VERIFIED_PENDING_APPROVAL, 비밀 검사 0건, 18180·공개 /chat에서 유형별 답변 본문·인용·트레이스 확인, push는 U-1 승인 전 0
+- 공통: 정량표 모든 칸이 수치 또는 미측정. NOT_RUN 항목은 이유와 함께 표기(PASS로 바꾸지 않음). 기존 assert·테스트 약화 0
+
+## 9-1. 보고 형식
+- §9 결과 표 + 정량 비교표 + §8 종료 상태 1개 + NOT_RUN 목록(이유) + run ID별 채택/기각. 질의 원문 대신 queryHash, 비밀은 이름·건수만
+
+## 10. 사용자 결정 (2026-12-12 21:35 KST 사용자 확정, 다시 묻지 않음)
+- U-1 확정: 로컬 커밋 후보·공개 목록까지만. 원격 push는 별도 승인
+- U-2 확정: 범위 한정 답변은 저·중위험만. 기존 high-risk 분류와 실질 근거 없는 질의는 보류 유지. 인용 수·유사도 기준을 일괄로 낮추지 않고 질의 유형·위험도·근거 품질로 판단
+- U-3 확정: 제품 Self-Ask는 복합 질의 plan에서 A/B 이득이 확인될 때만 켬다. 전역 ON 금지
+- U-4 확정: SOL은 gpt-6.2-sol. Astra 6.3으로 임의 변경 금지, 실제 사용 모델 기록
+
+근거 SSOT: AGENTS.md#Safe Patch Rules, #Evidence And Verification, #공개 채팅의 답변별 실행 트레이스, docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md, docs/agents-rules/DEMO1-GIT-LOCAL-FIRST.md, docs/PRIMARY_SURFACE.md, data/agent-handoff/LIVE_STATE.md, .agents/rules/subagent-resilience-and-common-verifier.md
+
+[ANTI-STOP] 끝까지 읽었으면 멈추지 말고 WP1부터 실제로 실행하고 검증하세요. 보고서만 쓰고 종료하면 미완료입니다.

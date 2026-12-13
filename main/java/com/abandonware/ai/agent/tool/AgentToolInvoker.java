@@ -25,11 +25,19 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.WeakHashMap;
 
 public class AgentToolInvoker {
+    private static final Set<String> TURN_CACHE_EXCLUDED_TOOLS = Set.of(
+            "web.search", "trace.snapshot", "repo.scan", "source.map", "ops.snapshot", "debug.trace.lookup");
+    private static final int MAX_TURN_CACHE_ENTRIES = 32;
+
     private final ToolRegistry registry;
     private final ToolManifestCatalog catalog;
     private final ToolPolicyEnforcer policy;
@@ -37,6 +45,8 @@ public class AgentToolInvoker {
     private final ObjectProvider<DebugEventStore> debugEvents;
     private final AgentToolArtifactWriter artifactWriter;
     private final ObjectProvider<FailurePatternMemoryService> failurePatternMemory;
+    private final Map<TraceContext, Map<String, Map<String, Object>>> turnReadOnlyCache =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     @Value("${agent.tools.response.max-inline-bytes:65536}")
     private int configuredMaxInlineBytes;
@@ -142,6 +152,26 @@ public class AgentToolInvoker {
         try {
             ToolContext safeContext = context == null ? new ToolContext("internal-agent", new ConsentToken("internal-agent")) : context;
             boolean webSearch = "web.search".equals(id);
+            boolean turnCacheEligible = entry.readOnly()
+                    && !TURN_CACHE_EXCLUDED_TOOLS.contains(id)
+                    && evidenceSink == null
+                    && TraceContext.isAttached();
+            String turnCacheKey = turnCacheEligible
+                    ? buildTurnCacheKey(id, adminAuthorized, authorizationSource, safeContext, safeInput)
+                    : null;
+            if (!entry.readOnly()) {
+                // Any mutating tool execution invalidates prior read-only memos in the same turn.
+                clearTurnCache(requestTrace);
+            } else if (turnCacheKey != null) {
+                Map<String, Object> cached = lookupTurnCache(requestTrace, turnCacheKey);
+                if (cached != null) {
+                    policy.afterCall(id);
+                    TraceStore.inc("tool.invoke.dedupReusedCount");
+                    cached.put("reusedInTurn", true);
+                    cached.put("elapsedMs", elapsedMs(started));
+                    return cached;
+                }
+            }
             if (webSearch) {
                 TraceStore.put("agent.acmeGateway.result.reason", null);
                 TraceStore.put("web.search.tool.status", null);
@@ -202,7 +232,17 @@ public class AgentToolInvoker {
             }
             if (entry.returnsLargePayloadByReference() || bytes.length > maxInline) {
                 result.put("data", Map.of("summary", "payload stored as artifact", "inlineBytes", bytes.length));
-                result.put("artifact", artifactWriter.write("tool-response", id, sanitizedData));
+                String scopeOwner = resolveScopeOwner(safeContext);
+                if (evidenceSink != null) {
+                    try {
+                        result.put("artifact", artifactWriter.writeScoped(scopeOwner, "tool-response", id, sanitizedData));
+                    } catch (RuntimeException artifactEx) {
+                        result.put("artifactWriteFailed", true);
+                        TraceStore.put("agent.toolArtifact.failSoft", true);
+                    }
+                } else {
+                    result.put("artifact", artifactWriter.writeScoped(scopeOwner, "tool-response", id, sanitizedData));
+                }
                 result.put("truncated", true);
             } else {
                 result.put("data", sanitizedData);
@@ -244,6 +284,9 @@ public class AgentToolInvoker {
                     && (ChatRunExecutionContext.current() == null
                         || !ChatRunExecutionContext.current().isCancellationRequested())) {
                 evidenceSink.accept(boundedWebEvidence(response.data()));
+            }
+            if (turnCacheKey != null && "OK".equals(executionStatus) && !budgetExceeded) {
+                storeTurnCache(requestTrace, turnCacheKey, result);
             }
             return result;
         } catch (ToolInvocationException ex) {
@@ -392,7 +435,8 @@ public class AgentToolInvoker {
 
     @SuppressWarnings("unchecked")
     private static Map<String, Object> sanitizeMap(Map<String, Object> data, int maxOutputBytes) {
-        Object sanitized = SafeRedactor.diagnosticValue("toolResponse", data == null ? Map.of() : data,
+        Object canonical = canonicalizeInputMap(data == null ? Map.of() : data);
+        Object sanitized = SafeRedactor.diagnosticValue("toolResponse", canonical,
                 Math.max(256, Math.min(maxOutputBytes, 4000)));
         if (sanitized instanceof Map<?, ?> map) {
             Map<String, Object> out = new LinkedHashMap<>();
@@ -400,6 +444,81 @@ public class AgentToolInvoker {
             return out;
         }
         return Map.of("value", sanitized);
+    }
+
+    private static Object canonicalizeInputMap(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            TreeMap<String, Object> sorted = new TreeMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (entry != null && entry.getKey() != null) {
+                    sorted.put(String.valueOf(entry.getKey()), canonicalizeInputMap(entry.getValue()));
+                }
+            }
+            return sorted;
+        }
+        if (value instanceof java.util.Collection<?> collection) {
+            java.util.List<Object> list = new java.util.ArrayList<>(collection.size());
+            for (Object item : collection) {
+                list.add(canonicalizeInputMap(item));
+            }
+            return list;
+        }
+        return value;
+    }
+
+    private String buildTurnCacheKey(
+            String toolId,
+            boolean adminAuthorized,
+            String authorizationSource,
+            ToolContext context,
+            Map<String, Object> safeInput) {
+        String scopeOwnerHash = SafeRedactor.hashValue(resolveScopeOwner(context));
+        String inputHash = SafeRedactor.hashValue(new String(
+                artifactWriter.toJsonBytes(safeInput), java.nio.charset.StandardCharsets.UTF_8));
+        return toolId + "|" + adminAuthorized + "|" + authorizationSource
+                + "|" + scopeOwnerHash + "|" + inputHash;
+    }
+
+    private static String resolveScopeOwner(ToolContext context) {
+        if (context == null) {
+            return "anonymous";
+        }
+        String sid = java.util.Objects.toString(context.sessionId(), "");
+        String consentSession = context.consent() == null ? "" : java.util.Objects.toString(context.consent().sessionId(), "");
+        Object ownerHint = context.extras() == null ? null
+                : context.extras().getOrDefault("ownerHash", context.extras().get("actorId"));
+        return sid + "|" + consentSession + "|" + java.util.Objects.toString(ownerHint, "");
+    }
+
+    private Map<String, Object> lookupTurnCache(TraceContext requestTrace, String key) {
+        synchronized (turnReadOnlyCache) {
+            Map<String, Map<String, Object>> scoped = turnReadOnlyCache.get(requestTrace);
+            if (scoped == null) {
+                return null;
+            }
+            Map<String, Object> cached = scoped.get(key);
+            return cached == null ? null : new LinkedHashMap<>(cached);
+        }
+    }
+
+    private void storeTurnCache(TraceContext requestTrace, String key, Map<String, Object> result) {
+        synchronized (turnReadOnlyCache) {
+            Map<String, Map<String, Object>> scoped = turnReadOnlyCache.computeIfAbsent(
+                    requestTrace,
+                    ignored -> new LinkedHashMap<>(16, 0.75f, true) {
+                        @Override
+                        protected boolean removeEldestEntry(Map.Entry<String, Map<String, Object>> eldest) {
+                            return size() > MAX_TURN_CACHE_ENTRIES;
+                        }
+                    });
+            scoped.put(key, new LinkedHashMap<>(result));
+        }
+    }
+
+    private void clearTurnCache(TraceContext requestTrace) {
+        synchronized (turnReadOnlyCache) {
+            turnReadOnlyCache.remove(requestTrace);
+        }
     }
 
     private Map<String, Object> baseResult(String toolId, boolean ok, long started) {

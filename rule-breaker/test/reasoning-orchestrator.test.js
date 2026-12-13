@@ -370,3 +370,35 @@ test('SOL-05 regressions: negated legality, fabricated flags, balanced oversized
   });
   assert.notEqual(rA.contextPreservedHash, rB.contextPreservedHash);
 });
+
+test('SOL-04 efficiency & lineage: clear api_dev info query runs 1 synthesis call and preserves Korean 말고/대신 overrides', async () => {
+  let modelCalls = 0;
+  const branches = {
+    usesLocalConversationProviders: () => true,
+    positive: async () => { modelCalls++; return { out: { llm: { ok: true, provider: 'ollama', model: 'qwen3.5:9b', latencyMs: 1 }, parsed: { candidates: [] } }, hits: [] }; },
+    negative: async () => { modelCalls++; return { llm: { ok: true, provider: 'ollama-local-negative', model: 'qwen3.6-27b-coding:q4_k_m', latencyMs: 1 }, parsed: { risks: [] } }; },
+    synthesizeConversation: async () => {
+      modelCalls++;
+      return {
+        llm: { ok: true, provider: 'ollama', model: 'qwen3.6-27b-coding:q4_k_m', content: 'ok', latencyMs: 2 },
+        answer: '결론: `200 OK`는 본문을 포함하고 `204 No Content`는 본문 없이 성공을 반환합니다 (`RFC 9110`).',
+        selectedTier: 'mid',
+        fallbackPath: [],
+      };
+    },
+  };
+  const mockGrounding = {
+    gather: async () => ({ schema: 'ecosystem-grounding.v1', query: 'q', sensitive: false, localOnly: false, metadataOnly: false, redactionHits: [], items: [], sources: [], generatedAt: new Date().toISOString() }),
+  };
+  const gate = makeSecretGate();
+  const orchestrator = new ReasoningOrchestratorService(branches, gate, mockGrounding, new EcosystemToolAdvisor());
+  const service = new TelegramChatService(branches, gate, orchestrator);
+  const key = '7'.repeat(64);
+  const pending = service.submit('7'.repeat(32), key, {
+    question: 'HTTP REST API에서 200 OK와 204 No Content 응답 차이를 설명해 줘.',
+    history: [],
+  });
+  const receipt = await waitTerminal(service, pending.runId, key);
+  assert.equal(receipt.status, 'accepted');
+  assert.equal(modelCalls, 1);
+});

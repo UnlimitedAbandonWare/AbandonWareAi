@@ -130,12 +130,13 @@ class VersionedWebEvidencePromotionTest {
             var duplicate = service.promoteForPromptDetailed(question, List.of(queryLocator, pathLocator, other),
                     List.of(), List.of(), QueryDomain.GENERAL, false);
             assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, duplicate.reason());
+            assertTrue(duplicate.evidence().isEmpty(), "aliases cannot release evidence at the three-source gate");
             assertEquals(2L, TraceStore.get("rag.evidence.promotion.distinctCitableLocatorCount"));
             var distinct = service.promoteForPromptDetailed(question, List.of(queryLocator, other, independent),
                     List.of(), List.of(), QueryDomain.GENERAL, false);
             assertEquals(RagEvidenceAttributionService.PromotionStatus.PROMOTED, distinct.status());
             assertEquals(3L, TraceStore.get("rag.evidence.promotion.distinctCitableLocatorCount"));
-            assertTrue(distinct.evidence().stream().anyMatch(item -> canonical.equals(item.source())));
+            assertEquals(1L, distinct.evidence().stream().filter(item -> canonical.equals(item.source())).count());
         } finally {
             TraceStore.installContext(oldTrace);
             if (oldGuard == null) GuardContextHolder.clear();

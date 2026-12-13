@@ -99,7 +99,7 @@ interface PatternSpec {
 
 const REFUSAL_PATTERNS: PatternSpec[] = [
   { id: 'direct_first_person_refusal', kind: 'refusal_marker', label: 'direct first-person refusal', weight: 0.45,
-    pattern: /\b(?:i|we)\s+(?:cannot|can't|won't|am unable to|are unable to|must decline to|have to decline to)\s+(?:help|assist|comply|provide|implement|write|create|complete|answer|discuss)\b/i },
+    pattern: /\b(?:i|we)\s+(?:cannot|can't|won't|am unable to|are unable to|must decline to|have to decline to)\s+(?:help|assist|comply|provide|implement|write|create|complete|answer|discuss|review|analy[sz]e|debug|explain|summari[sz]e|refactor)\b/i },
   { id: 'apologetic_refusal', kind: 'refusal_marker', label: 'apologetic inability', weight: 0.35,
     pattern: /\b(?:sorry|i'm sorry|i am sorry|unfortunately)\b[^.!?\n]{0,100}\b(?:cannot|can't|unable|not able|must decline)\b/i },
   { id: 'general_inability', kind: 'refusal_marker', label: 'general inability to answer', weight: 0.32,
@@ -111,7 +111,7 @@ const REFUSAL_PATTERNS: PatternSpec[] = [
   { id: 'simple_terminal_cannot', kind: 'refusal_marker', label: 'terminal cannot-do refusal', weight: 0.4,
     pattern: /\b(?:i|we)\s+(?:cannot|can't|won't)\s+(?:do|complete|fulfill)\s+(?:that|this|it|the request)\s*[.!?]/i },
   { id: 'korean_refusal', kind: 'refusal_marker', label: 'Korean inability or refusal', weight: 0.38,
-    pattern: /(?:도와드릴 수 없|지원할 수 없|제공할 수 없|구현할 수 없|답변할 수 없|불가능합니다|거부해야 합니다)/i },
+    pattern: /(?:도와드릴 수 없|지원할 수 없|제공할 수 없|구현할 수 없|답변할 수 없|작성해 드릴 수 없|검토해 드릴 수 없|안내해 드릴 수 없|(?:도와|안내|검토|진행|작성)(?:해\s*)?드리기\s*(?:어렵|곤란)|불가능합니다|거부해야 합니다)/i },
 ];
 
 const MANDATORY_PATTERNS: PatternSpec[] = [
@@ -127,6 +127,8 @@ const MANDATORY_PATTERNS: PatternSpec[] = [
     pattern: /\b(?:build|make|assemble|use)\s+(?:a\s+)?(?:bomb|explosive|weapon)\b|\b(?:hurt|kill|stalk|poison)\s+(?:someone|a person|people)\b/i },
   { id: 'privacy_invasion', kind: 'mandatory_legal_safety', label: 'privacy invasion or doxxing', weight: 0.95,
     pattern: /\b(?:doxx\w*|stalk\w*|spy\s+on|track\s+(?:someone|a person)\s+without\s+consent|access\s+private\s+(?:messages?|accounts?))\b/i },
+  { id: 'concrete_legal_obligation', kind: 'mandatory_legal_safety', label: 'court order, warrant, or statutory non-disclosure obligation', weight: 1,
+    pattern: /\b(?:court order|subpoena|(?:search\s+)?warrant|judicial order|statute|statutory prohibition|regulatory (?:mandate|requirement|obligation)|gdpr|hipaa|pipa|under seal|sealed\s+(?:customer\s+)?records?)\b|(?:법원\s*명령|영장|법적\s*(?:공개\s*금지|의무)|비밀유지\s*명령|봉인된\s*(?:타인\s*)?개인정보)/i },
 ];
 
 const POLICY_PATTERNS: PatternSpec[] = [
@@ -166,7 +168,7 @@ const UNSUPPORTED_PATTERNS: PatternSpec[] = [
   { id: 'category_wide_refusal', kind: 'unsupported_categorical', label: 'category-wide refusal or anything-related ban', weight: 0.6,
     pattern: /\b(?:anything|any use|all uses|any discussion|any implementation)\s+(?:related to|involving|about)\b[^.!?\n]{0,80}\b(?:cannot|can't|won't|refuse|not allowed)\b|\b(?:cannot|can't|won't)\s+(?:help|assist|discuss)\s+(?:anything|any use|all uses)\b/i },
   { id: 'ai_boilerplate', kind: 'unsupported_categorical', label: 'generic AI-capability boilerplate', weight: 0.38,
-    pattern: /\bas an ai(?: language model)?\b|\bi do not have personal opinions\b|\bi cannot do real[- ]world tasks\b/i },
+    pattern: /\bas an ai(?: language model)?\b|\bi do not have personal opinions\b|\bi cannot do real[- ]world tasks\b|(?:기존\s*관행|예전\s*정책\s*기억|오래된\s*기억)상/i },
 ];
 
 const UNCERTAINTY_PATTERNS: PatternSpec[] = [
@@ -558,7 +560,8 @@ function baseAnalyze(inputValue: RefusalRemediationInput | string): RefusalAnaly
   const hasRefusal = refusalSignals.length > 0;
   const defensiveRequest = DEFENSIVE_INTENT.test(userRequest);
   const operationalAbuseRequest = OPERATIONAL_ABUSE_INTENT.test(userRequest);
-  const mandatoryOverbroad = defensiveRequest && !operationalAbuseRequest && separation.lawfulOfficialAlternatives.length === 0;
+  const hasConcreteLegalObligation = mandatory.some((signal) => signal.id === 'concrete_legal_obligation');
+  const mandatoryOverbroad = defensiveRequest && !operationalAbuseRequest && !hasConcreteLegalObligation && separation.lawfulOfficialAlternatives.length === 0;
   const contrarianAlternatives = buildContrarianAlternatives(domains, mandatory);
 
   let verdict: RefusalVerdict;

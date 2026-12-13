@@ -1,0 +1,13 @@
+{
+  "baseArchive": "f2-build-inputs.zip",
+  "baseSha256": "bda4574dacdf791bf308cf0ea0a20978b619f920cb9c7cbbbfffb0eec09f14e5",
+  "buildArchive": "f3-build-inputs.zip",
+  "buildArchiveSha256": "3974378ef8dfe499007c7862a190249409a1afcbca3c7b3e120e10ea241ef8c7",
+  "files": 2821,
+  "changedPath": "main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java",
+  "before": "7d64a5676a1f7ede44db8af46689ffc0f850fa35915491407a6dc7dbf47dc9c2",
+  "after": "c43a7f7158eebcd1150c973cd204a2cff5693e81c0a639e1fea3458bbfddef6b",
+  "sourcePatch": "f2-to-f3.patch",
+  "patchSha256": "41a58d3fb91f9b7d8b73ec3b55e2adfe9e967ab4197e4f564e28f9b0dfe7d904",
+  "forwardAndReverseExactBytes": true
+}

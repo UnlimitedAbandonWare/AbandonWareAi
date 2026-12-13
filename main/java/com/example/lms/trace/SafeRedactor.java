@@ -3,6 +3,10 @@ package com.example.lms.trace;
 
 import com.example.lms.debug.PromptMasker;
 
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.Serial;
+import java.io.Serializable;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -93,7 +97,10 @@ public final class SafeRedactor {
 
     // Only summaries produced here retain their identity on a second pass.
     // A caller-supplied map with {present,len,hash12} is still untrusted input.
-    private static final class DiagnosticSummary extends AbstractMap<String, Object> {
+    private static final class DiagnosticSummary extends AbstractMap<String, Object> implements Serializable {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
         private final Map<String, Object> fields;
 
         private DiagnosticSummary(Map<String, Object> fields) {
@@ -103,6 +110,37 @@ public final class SafeRedactor {
         @Override
         public Set<Entry<String, Object>> entrySet() {
             return fields.entrySet();
+        }
+
+        // LangGraph checkpoints keep the redacted summary's type and serialize only its fixed fields.
+        @Serial
+        private Object writeReplace() {
+            return new SerializedDiagnosticSummary((Boolean) fields.get("present"), (Integer) fields.get("len"),
+                    (String) fields.get("hash12"), (String) fields.get("host"), fields.containsKey("empty"));
+        }
+
+        @Serial
+        private void readObject(ObjectInputStream stream) throws InvalidObjectException {
+            throw new InvalidObjectException("Diagnostic summary requires its serialization proxy");
+        }
+    }
+
+    private record SerializedDiagnosticSummary(boolean present, int length, String hash, String host, boolean empty)
+            implements Serializable {
+
+        @Serial
+        private Object readResolve() throws InvalidObjectException {
+            if (length < 0 || (hash != null && !hash.matches("[0-9a-f]{12}"))
+                    || (host != null && !host.equals(extractHost("http://" + host))) || (present && empty)) {
+                throw new InvalidObjectException("Invalid redacted diagnostic summary");
+            }
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("present", present);
+            fields.put("len", length);
+            fields.put("hash12", hash);
+            if (host != null) fields.put("host", host);
+            if (empty) fields.put("empty", true);
+            return new DiagnosticSummary(fields);
         }
     }
     private static final Set<String> RETRIEVAL_ORDER_AUTHORITIES = Set.of(

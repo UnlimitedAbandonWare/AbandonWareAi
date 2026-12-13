@@ -44,6 +44,11 @@ public final class JdbcJobService implements JobService, AutoCloseable {
     private final AtomicInteger pollSequence = new AtomicInteger();
     private final AtomicInteger derivedSequence = new AtomicInteger();
     private final AtomicBoolean startRequested = new AtomicBoolean();
+    private final AtomicInteger idlePollStreak = new AtomicInteger();
+    private volatile long nextPollAllowedAtMs = 0L;
+    private long enqueueEpoch = 0L;
+    private final Object backoffLock = new Object();
+    private final java.util.concurrent.atomic.AtomicLong lastIdleExpiryAtMs = new java.util.concurrent.atomic.AtomicLong();
     private final Semaphore slots = new Semaphore(4);
     private final ExecutorService workers = Executors.newFixedThreadPool(4, r -> daemon(r, "durable-job-worker"));
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> daemon(r, "durable-job-clock"));
@@ -113,6 +118,7 @@ public final class JdbcJobService implements JobService, AutoCloseable {
         String id = UUID.randomUUID().toString(); long now = clock.millis();
         jdbc.update("INSERT INTO awx_jobs(task_id,job_type,owner_hash,payload,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                 id, checked(type, 64), checked(owner, 128), json, "PENDING", now, now);
+        wakeIdlePollerAfterCommit();
         return id;
     }
     @Override public <T> void executeAsync(String id, Supplier<T> work, Consumer<T> success) {
@@ -146,7 +152,7 @@ public final class JdbcJobService implements JobService, AutoCloseable {
             jdbc.update("DELETE FROM awx_jobs WHERE admission_key=? AND expires_at<=?",identity,now);
         });
         String id=UUID.randomUUID().toString();
-        try{jdbc.update("INSERT INTO awx_jobs(task_id,job_type,owner_hash,payload,state,created_at,updated_at,admission_key,request_fingerprint) VALUES(?,?,?,?,'PENDING',?,?,?,?)",id,type,owner,json,now,now,identity,fingerprint);return new Admission(id,false,"PENDING");}
+        try{jdbc.update("INSERT INTO awx_jobs(task_id,job_type,owner_hash,payload,state,created_at,updated_at,admission_key,request_fingerprint) VALUES(?,?,?,?,'PENDING',?,?,?,?)",id,type,owner,json,now,now,identity,fingerprint);wakeIdlePollerAfterCommit();return new Admission(id,false,"PENDING");}
         catch(org.springframework.dao.DuplicateKeyException collision){return findAdmissionInternal(type,owner,key,fingerprint).orElseThrow(()->collision);}
     }
     private static String admissionIdentity(String type,String owner,String key,String fingerprint){
@@ -206,6 +212,7 @@ public final class JdbcJobService implements JobService, AutoCloseable {
                     Integer.class, admission.taskId(), type, identity.ownerHash(), identity.effectKey(), identity.originalRunId(), identity.sessionId(), json);
             if (exact == null || exact != 1) throw new IdempotencyConflict();
         }
+        wakeIdlePollerAfterCommit();
         return admission;
     }
 
@@ -412,13 +419,23 @@ public final class JdbcJobService implements JobService, AutoCloseable {
     /** Bounded one-job poll; alternate job classes and always service the callback outbox. */
     public void runPendingOnce() {
         if (closed.get() || !hasEnabledWork()) return;
+        long pollStartMs = clock.millis();
+        long pollStartEpoch;
+        synchronized (backoffLock) {
+            if (pollStartMs < nextPollAllowedAtMs) return;
+            pollStartEpoch = enqueueEpoch;
+        }
         RuntimeException callbackFailure = null;
-        try { deliverOneCallback(); }
+        boolean didWork = false;
+        try { didWork = deliverOneCallback(); }
         catch (RuntimeException failure) { callbackFailure = failure; }
         try {
             if (closed.get()) return;
             boolean derivedFirst = (pollSequence.getAndIncrement() & 1) == 0;
-            if (derivedFirst && runDerivedOnce()) return;
+            if (derivedFirst && runDerivedOnce()) {
+                didWork = true;
+                return;
+            }
             for (var entry : handlers.entrySet()) {
                 if (isTypeDisabled(entry.getKey())) continue;
                 var rows = jdbc.query("SELECT task_id,payload FROM awx_jobs WHERE state='PENDING' AND job_type=? ORDER BY created_at,task_id LIMIT 1",
@@ -427,18 +444,53 @@ public final class JdbcJobService implements JobService, AutoCloseable {
                 Work work = rows.get(0); String token = UUID.randomUUID().toString(); long now = clock.millis();
                 if (jdbc.update("UPDATE awx_jobs SET state='RUNNING',worker_token=?,lease_until=?,updated_at=? WHERE task_id=? AND state='PENDING'",
                         token, now + LEASE_MS, now, work.id()) != 1) continue;
+                didWork = true;
                 execute(work, token, entry.getKey(), entry.getValue());
                 return;
             }
-            if (!derivedFirst) runDerivedOnce(); // Keep full throughput when ordinary work is absent.
+            if (!derivedFirst && runDerivedOnce()) { // Keep full throughput when ordinary work is absent.
+                didWork = true;
+            }
         } catch (RuntimeException | Error jobFailure) {
             if (callbackFailure != null && callbackFailure != jobFailure)
                 jobFailure.addSuppressed(callbackFailure);
             callbackFailure = null;
             throw jobFailure;
         } finally {
+            synchronized (backoffLock) {
+                if (didWork) {
+                    enqueueEpoch++;
+                    idlePollStreak.set(0);
+                    nextPollAllowedAtMs = 0L;
+                } else if (enqueueEpoch == pollStartEpoch) {
+                    int streak = Math.min(5, idlePollStreak.incrementAndGet());
+                    long delayMs = Math.min(4_000L, 250L << (streak - 1));
+                    nextPollAllowedAtMs = clock.millis() + delayMs;
+                }
+            }
             // Keep callback storage failure visible even when this poll completed an independent job.
             if (callbackFailure != null) throw callbackFailure;
+        }
+    }
+
+    private void wakeIdlePoller() {
+        synchronized (backoffLock) {
+            enqueueEpoch++;
+            idlePollStreak.set(0);
+            nextPollAllowedAtMs = 0L;
+        }
+    }
+
+    private void wakeIdlePollerAfterCommit() {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() {
+                            wakeIdlePoller();
+                        }
+                    });
+        } else {
+            wakeIdlePoller();
         }
     }
 
@@ -530,6 +582,11 @@ public final class JdbcJobService implements JobService, AutoCloseable {
                     now + LEASE_MS, now, entry.getKey(), own.type(), own.token(), now);
             if (renewed != 1) interruptIfCurrent(entry.getKey(), own);
         }
+        long lastExpiry = lastIdleExpiryAtMs.get();
+        if (running.isEmpty() && lastExpiry > 0L && (now - lastExpiry) < 30_000L) {
+            return;
+        }
+        lastIdleExpiryAtMs.set(now);
         jdbc.update("UPDATE awx_jobs SET state='OUTCOME_UNKNOWN',error_code=CASE WHEN state='CANCEL_REQUESTED' THEN 'cancelled_worker_lost' ELSE 'worker_lost' END,updated_at=? WHERE state IN ('RUNNING','CANCEL_REQUESTED') AND lease_until<?", now, now);
         transactions.executeWithoutResult(tx -> {
             jdbc.update("DELETE FROM awx_job_results WHERE task_id IN (SELECT task_id FROM awx_jobs WHERE expires_at<=?)", now);
@@ -537,7 +594,7 @@ public final class JdbcJobService implements JobService, AutoCloseable {
         });
     }
 
-    private void deliverOneCallback() {
+    private boolean deliverOneCallback() {
         long now = clock.millis();
         for (var handler : handlers.entrySet()) {
             if (!callbackEnabledTypes.contains(handler.getKey())) continue;
@@ -554,8 +611,9 @@ public final class JdbcJobService implements JobService, AutoCloseable {
             int attempts = row.attempts() + 1;
             jdbc.update("UPDATE awx_jobs SET callback_state=?,callback_next=? WHERE task_id=? AND callback_token=? AND callback_state='DELIVERING'",
                     delivered ? "DELIVERED" : attempts >= 5 ? "FAILED" : "PENDING", clock.millis() + (1L << Math.min(attempts, 5)) * 1000L, row.id(), token);
-            return;
+            return true;
         }
+        return false;
     }
 
     @Override public String status(String id) {

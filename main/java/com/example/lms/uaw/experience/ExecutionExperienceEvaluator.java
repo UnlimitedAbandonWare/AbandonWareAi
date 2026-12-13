@@ -45,7 +45,10 @@ public class ExecutionExperienceEvaluator {
     private static final int MAX_ACTIVE_ISSUED_SELECTIONS = 16_384;
 
     public enum StrategyHint {
-        PREFER_CORROBORATED_RELATION_ANCHOR
+        PREFER_CORROBORATED_RELATION_ANCHOR,
+        ISOLATE_SUPERSEDED_PRIOR_EVIDENCE_AND_ROLE_HEADERS,
+        FENCE_TERMINAL_RECEIPT_AND_PROPAGATE_CANCELLATION,
+        REUSE_VERIFIED_TOOL_ARTIFACT_WITHIN_TURN
     }
 
     public enum OutcomeVerdict {
@@ -53,6 +56,27 @@ public class ExecutionExperienceEvaluator {
         FAIL,
         INVALID
     }
+
+    public enum GrowthVerdict {
+        ADOPTED,
+        CONDITIONAL_ADOPT,
+        EXPERIMENT_KEEP,
+        HOLD_QUARANTINED,
+        KEEP_BASELINE
+    }
+
+    public record GrowthEntrySnapshot(
+            String experienceId,
+            String conditionKey,
+            String strategyCode,
+            double rawScore,
+            double eligibleScore,
+            double passes,
+            double failures,
+            int invalidObservations,
+            boolean quarantined,
+            String quarantineReason,
+            GrowthVerdict verdict) {}
 
     public record RecallContext(
             DynamicRagRoute baseRoute,
@@ -114,14 +138,20 @@ public class ExecutionExperienceEvaluator {
             Set<String> counterexampleTriggers,
             RuntimeStats initialStats) {}
 
+    private record IssuedSelectionMeta(
+            String experienceId,
+            String conditionKey,
+            String snapshotVersion,
+            StrategyHint hint) {}
+
     private final String snapshotVersion;
     private final List<CandidateEntry> positiveEntries;
     private final List<CandidateEntry> counterexampleEntries;
     private final ConcurrentHashMap<String, RuntimeStats> liveStats = new ConcurrentHashMap<>();
     private final Object dedupeLock = new Object();
-    private final Map<String, Boolean> issuedActiveSelections = new LinkedHashMap<>(256, 0.75f, false) {
+    private final Map<String, IssuedSelectionMeta> issuedActiveSelections = new LinkedHashMap<>(256, 0.75f, false) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<String, IssuedSelectionMeta> eldest) {
             return size() > MAX_ACTIVE_ISSUED_SELECTIONS;
         }
     };
@@ -171,12 +201,19 @@ public class ExecutionExperienceEvaluator {
     }
 
     public Optional<ExperienceSelection> selectRelationHint(RecallContext context) {
-        if (shouldSkipByRemGate(context)) {
+        return selectForCondition(RELATION_GAP_CONDITION, context, Set.of());
+    }
+
+    public Optional<ExperienceSelection> selectForCondition(
+            String conditionKey,
+            RecallContext context,
+            Set<String> activeTriggers) {
+        if (conditionKey == null || conditionKey.isBlank() || shouldSkipByRemGate(context)) {
             remSkipCounter.incrementAndGet();
             TraceStore.put("uaw.experience.remGateSkipped", true);
             return Optional.empty();
         }
-        if (context.terminalProviderFailure() || hasBlockingCounterexample(RELATION_GAP_CONDITION, context)) {
+        if (context.terminalProviderFailure() || hasBlockingCounterexample(conditionKey, context, activeTriggers)) {
             TraceStore.put("uaw.experience.blockedByCounterexample", true);
             return Optional.empty();
         }
@@ -187,7 +224,7 @@ public class ExecutionExperienceEvaluator {
         double bestScore = -1.0d;
         for (CandidateEntry entry : positiveEntries) {
             if (!"chat_runtime".equals(entry.surface())
-                    || !RELATION_GAP_CONDITION.equals(entry.conditionKey())
+                    || !conditionKey.equals(entry.conditionKey())
                     || !entry.verifiedOrigin()) {
                 continue;
             }
@@ -206,8 +243,10 @@ public class ExecutionExperienceEvaluator {
         StrategyHint chosenHint = parseHint(bestEntry.strategyCode());
         String selectionId = ISSUED_SELECTION_PREFIX
                 + shortSha256(bestEntry.experienceId() + "|" + snapshotVersion + "|" + seq);
+        IssuedSelectionMeta meta = new IssuedSelectionMeta(
+                bestEntry.experienceId(), conditionKey, snapshotVersion, chosenHint);
         synchronized (dedupeLock) {
-            issuedActiveSelections.put(selectionId, Boolean.TRUE);
+            issuedActiveSelections.put(selectionId, meta);
         }
         TraceStore.put("uaw.experience.selectedHint", chosenHint.name());
         return Optional.of(new ExperienceSelection(
@@ -229,16 +268,61 @@ public class ExecutionExperienceEvaluator {
         String eventKey = shortSha256(runDigest + "|" + selectionId + "|" + ver);
         synchronized (dedupeLock) {
             if (selectionId.startsWith(ISSUED_SELECTION_PREFIX)) {
-                // Single-use token issued by selectRelationHint: consumed once, immune to ring eviction replay
-                if (!Boolean.TRUE.equals(issuedActiveSelections.remove(selectionId))) {
+                IssuedSelectionMeta issued = issuedActiveSelections.get(selectionId);
+                if (issued == null
+                        || !Objects.equals(issued.experienceId(), receipt.experienceId())
+                        || !Objects.equals(issued.snapshotVersion(), ver)
+                        || (receipt.hint() != null && issued.hint() != receipt.hint())) {
                     return;
                 }
+                issuedActiveSelections.remove(selectionId);
             }
             if (seenEventKeys.put(eventKey, Boolean.TRUE) != null) {
                 return;
             }
         }
         liveStats.computeIfPresent(receipt.experienceId(), (id, cur) -> foldStats(cur, receipt));
+    }
+
+    public GrowthVerdict classifyGrowthVerdict(RuntimeStats stats) {
+        if (stats == null || !stats.sourceValid() || stats.quarantined()) {
+            return GrowthVerdict.HOLD_QUARANTINED;
+        }
+        double raw = computeScore(stats);
+        double eligible = computeEligibleScore(stats);
+        if (eligible >= 80.0d && stats.independentPasses() >= 3.0d && stats.independentFailures() == 0.0d) {
+            return GrowthVerdict.ADOPTED;
+        }
+        if (eligible >= 72.0d && stats.independentPasses() >= 2.0d) {
+            return GrowthVerdict.CONDITIONAL_ADOPT;
+        }
+        if (raw >= 55.0d) {
+            return GrowthVerdict.EXPERIMENT_KEEP;
+        }
+        return GrowthVerdict.KEEP_BASELINE;
+    }
+
+    public List<GrowthEntrySnapshot> exportGrowthSnapshot() {
+        List<GrowthEntrySnapshot> rows = new ArrayList<>(positiveEntries.size());
+        for (CandidateEntry entry : positiveEntries) {
+            RuntimeStats stats = liveStats.get(entry.experienceId());
+            if (stats == null) {
+                continue;
+            }
+            rows.add(new GrowthEntrySnapshot(
+                    entry.experienceId(),
+                    entry.conditionKey(),
+                    entry.strategyCode(),
+                    computeScore(stats),
+                    computeEligibleScore(stats),
+                    stats.independentPasses(),
+                    stats.independentFailures(),
+                    stats.invalidObservations(),
+                    stats.quarantined(),
+                    stats.quarantineReason(),
+                    classifyGrowthVerdict(stats)));
+        }
+        return List.copyOf(rows);
     }
 
     public void quarantineOnDrift(String experienceId, String reason) {
@@ -281,14 +365,30 @@ public class ExecutionExperienceEvaluator {
         return !context.hasEvidenceGap();
     }
 
-    private boolean hasBlockingCounterexample(String conditionKey, RecallContext context) {
+    private boolean hasBlockingCounterexample(String conditionKey, RecallContext context, Set<String> activeTriggers) {
+        Set<String> observed = new java.util.HashSet<>();
+        if (activeTriggers != null) {
+            observed.addAll(activeTriggers);
+        }
+        if (context != null) {
+            if (context.terminalProviderFailure()) {
+                observed.add("provider_401_403_429");
+                observed.add("brave_quota_or_cooldown");
+            }
+            if (context.explicitUserCorrection()) {
+                observed.add("explicit_user_subject_correction");
+            }
+            if (context.baseRoute() == DynamicRagRoute.DIRECT_ANSWER
+                    || context.effectiveRoute() == DynamicRagRoute.DIRECT_ANSWER) {
+                observed.add("direct_answer_route");
+            }
+        }
         for (CandidateEntry guard : counterexampleEntries) {
             if (!"chat_runtime".equals(guard.surface()) || !conditionKey.equals(guard.conditionKey())) {
                 continue;
             }
             Set<String> triggers = guard.counterexampleTriggers();
-            if (triggers != null && context.terminalProviderFailure()
-                    && (triggers.contains("provider_401_403_429") || triggers.contains("brave_quota_or_cooldown"))) {
+            if (triggers != null && !Collections.disjoint(triggers, observed)) {
                 return true;
             }
         }
@@ -353,12 +453,23 @@ public class ExecutionExperienceEvaluator {
         }
         if (receipt.verdict() == OutcomeVerdict.PASS) {
             double ewmaEff = 0.80d * cur.meanEfficiencyGain() + 0.20d * clip01(receipt.efficiencyGain());
+            double nextPasses = cur.independentPasses() + 1.0d;
+            double f = cur.independentFailures();
+            double nextRisk = Math.max(cur.baseRiskFloor(), (1.0d + f) / (5.0d + nextPasses + f));
+            // Ordinary risk-based suspension recovers once verified passes bring risk back <= 0.40;
+            // policy violations and source drift remain permanently quarantined.
+            boolean releaseRiskSuspension = cur.quarantined()
+                    && cur.sourceValid()
+                    && "failure_risk_exceeded".equals(cur.quarantineReason())
+                    && nextRisk <= 0.40d;
+            boolean nextQuarantined = releaseRiskSuspension ? false : cur.quarantined();
+            String nextReason = releaseRiskSuspension ? "" : cur.quarantineReason();
             return new RuntimeStats(
-                    cur.independentPasses() + 1.0d, cur.independentFailures(), cur.verificationPrior(),
+                    nextPasses, cur.independentFailures(), cur.verificationPrior(),
                     cur.recentUses30d() + 1, ewmaEff, cur.pairedImprovementDelta(),
                     cur.toolCallsRatio(), cur.latencyRatio(), cur.tokenRatio(), cur.baseRiskFloor(),
-                    cur.lastVerifiedDays(), cur.sourceValid(), cur.quarantined(),
-                    cur.quarantineReason(), cur.invalidObservations());
+                    cur.lastVerifiedDays(), cur.sourceValid(), nextQuarantined,
+                    nextReason, cur.invalidObservations());
         }
         double nextFailures = cur.independentFailures() + 1.0d;
         double p = cur.independentPasses();

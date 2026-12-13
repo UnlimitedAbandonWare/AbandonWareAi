@@ -532,7 +532,8 @@
     return null;
   }
 
-  function liveBlockState(id, status, projection) {
+  function liveBlockState(id, status, reason, projection) {
+    if (id === 'route' && reason === 'route_unobserved' && (status === 'warn' || status === 'warning')) return 'unseen';
     const subsystemStates = Object.values(assemblySubsystemStates(projection));
     const fallbackObserved = subsystemStates.some(subsystemFallback) || projection?.lanes?.web?.codex?.rescuedLegacy === true;
     const failureObserved = subsystemStates.some(subsystemFailed);
@@ -559,7 +560,8 @@
       seen.add(id);
       const statusToken = assemblyToken(row?.status ?? row?.state);
       const status = statusToken ? statusToken.toLowerCase() : null;
-      const state = liveBlockState(id, status, projection);
+      const reason = safeToken(row?.reason, /^[A-Za-z0-9_.:-]{1,64}$/);
+      const state = liveBlockState(id, status, reason, projection);
       const order = observedCount(row?.order, 1024);
       const tookMs = observedCount(row?.tookMs, 3600000);
       const evidence = ['live.transformerBlocks'];
@@ -573,7 +575,7 @@
         status,
         state,
         observed: state !== 'unseen',
-        reason: safeToken(row?.reason, /^[A-Za-z0-9_.:-]{1,64}$/),
+        reason,
         tookMs,
         evidence: assemblyEvidence(evidence)
       }));
@@ -715,12 +717,17 @@
         const verdict = stageVerdict(stages, ['fuse.', 'rerank.', 'diversity.']);
         const fusionValid = fusionSignalObserved(projection?.fusion);
         const fusionMethod = fusionValid && ['WEIGHTED_RRF', 'RRF', 'SOFTMAX'].includes(projection?.fusion?.method) ? projection.fusion.method : null;
+        const rerankReceipt = liveBlocks.find((row) => row.id === 'rerank' && LIVE_SUCCESS_STATUSES.has(row.status));
+        const rerankExecuted = stageVerdict(stages, ['rerank.', 'diversity.']) === 'executed';
         if (verdict === 'failed' || liveFusion === 'detached_failed') {
           state = 'detached_failed';
           evidence.push(verdict === 'failed' ? 'planStages.failed' : 'live.transformerBlocks');
-        } else if (fusionMethod || verdict === 'executed') {
+        } else if (rerankExecuted || (rerankReceipt && !rerankReceipt.reason?.startsWith('fusion:'))) {
           state = 'reranked';
-          evidence.push(fusionMethod ? 'fusion.method' : 'planStages.executed');
+          evidence.push(rerankExecuted ? 'planStages.executed' : 'live.transformerBlocks');
+        } else if (fusionMethod || verdict === 'executed' || rerankReceipt) {
+          state = 'docked';
+          evidence.push(fusionMethod ? 'fusion.method' : verdict === 'executed' ? 'planStages.executed' : 'live.transformerBlocks');
         } else if ((fusionValid && projection?.fusion?.method === 'FLATTEN_FALLBACK') || liveFusion === 'active') {
           state = 'active';
           evidence.push(fusionValid && projection?.fusion?.method === 'FLATTEN_FALLBACK' ? 'fusion.method' : 'live.transformerBlocks');

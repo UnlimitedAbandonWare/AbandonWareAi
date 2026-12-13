@@ -1,15 +1,28 @@
 package com.example.lms.service;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.orchestration.OrchestrationSignals;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.HybridRetriever;
+import com.example.lms.service.rag.fusion.ReciprocalRankFuser;
+import com.example.lms.service.rag.rerank.CrossEncoderReranker;
+import com.example.lms.service.rag.rerank.RerankGate;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -17,16 +30,198 @@ import java.util.Map;
 import java.util.concurrent.CancellationException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class ChatInitialEvidencePipelineTest {
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
+        TimeBudgetContext.clear();
+    }
+
+    @Test
+    void keepsTerminalReserveAfterOptionalSearchAndRerank() throws ReflectiveOperationException {
+        long searchDeadlineMs = 4_500L;
+        long terminalReserveMs = 5_000L;
+        var clock = new AtomicLong();
+        var requestBudget = setRequestBudget(searchDeadlineMs + terminalReserveMs, clock);
+
+        var stageAllowance = new AtomicLong(-1L);
+        var rerankCalls = new AtomicInteger();
+        var evidence = List.of(Content.from("published calibration rotor dimensions"),
+                Content.from("published calibration rotor tolerances"));
+        var metadata = new HashMap<String, Object>();
+        metadata.put("plan.webBudgetMs", searchDeadlineMs);
+        var request = hybridWebRequest("calibration rotor specifications", metadata);
+        var retrieval = new ChatInitialEvidencePipeline.RetrievalAccess((queries, limit, session, hints) -> {
+            stageAllowance.set(TimeBudgetContext.get().remainingMillis());
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(searchDeadlineMs));
+            return evidence;
+        }, null, null, () -> fail("Located candidates do not need web fallback"));
+
+        var result = ChatInitialEvidencePipeline.run(request, retrieval, () -> {}, ignored -> Map.of(), () -> 2,
+                (backend, onnx) -> (query, candidates, limit) -> {
+                    rerankCalls.incrementAndGet();
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(250L));
+                    return candidates;
+                });
+
+        assertEquals(evidence, result.topDocs(), "The terminal phase must keep the candidates already admitted");
+        assertAll(
+                () -> assertEquals(searchDeadlineMs, stageAllowance.get(), "Search needs an independent deadline"),
+                () -> assertEquals(0, rerankCalls.get(), "Optional reranking cannot spend the terminal reserve"),
+                () -> assertEquals(terminalReserveMs, requestBudget.remainingMillis(),
+                        "Search and reranking must leave time for the terminal phase"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 7000", "2000, 5000"})
+    void skipsWebSearchWhenOptionalAllowanceIsZero(long planBudgetMs, long requestBudgetMs)
+            throws ReflectiveOperationException {
+        var requestBudget = setRequestBudget(requestBudgetMs, new AtomicLong());
+        var base = hybridWebRequest("calibration rotor specifications",
+                new HashMap<>(Map.of("plan.webBudgetMs", planBudgetMs)));
+        var priorEvidence = List.of(Content.from("previous calibration evidence"));
+        var request = new ChatInitialEvidencePipeline.Request(base.query(), true, true, base.web(), null,
+                priorEvidence, base.metadata(), base.signals(), base.hints(), false);
+        var retrieval = new ChatInitialEvidencePipeline.RetrievalAccess(
+                (queries, limit, session, hints) -> fail("hybrid lookup called with zero allowance"),
+                query -> fail("analysis lookup called with zero allowance"),
+                query -> fail("web lookup called with zero allowance"),
+                () -> fail("fallback called with zero allowance"));
+
+        var result = ChatInitialEvidencePipeline.run(request, retrieval, () -> {}, ignored -> Map.of(), () -> 2,
+                (backend, onnx) -> fail("reranker called for one prior passage"));
+
+        assertAll(
+                () -> assertSame(priorEvidence, result.fused()),
+                () -> assertEquals("skipped_budget_exhausted", TraceStore.get("retrieval.web.admission")),
+                () -> assertEquals("budget_exhausted", TraceStore.get("retrieval.web.failureClass")),
+                () -> assertNull(TraceStore.get("retrieval.web.admittedCount")),
+                () -> assertSame(requestBudget, TimeBudgetContext.get()),
+                () -> assertEquals(requestBudgetMs, requestBudget.remainingMillis()));
+    }
+
+    @Test
+    void recordsAdmittedEmptyWebSearchSeparatelyFromBudgetSkip() throws ReflectiveOperationException {
+        var clock = new AtomicLong();
+        var requestBudget = setRequestBudget(7_000L, clock);
+        var request = hybridWebRequest("calibration rotor specifications",
+                new HashMap<>(Map.of("plan.webBudgetMs", 2_000L)));
+        var lookupCalls = new AtomicInteger();
+        var retrieval = new ChatInitialEvidencePipeline.RetrievalAccess((queries, limit, session, hints) -> {
+            lookupCalls.incrementAndGet();
+            assertEquals(2_000L, TimeBudgetContext.get().remainingMillis());
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(2_000L));
+            return List.of();
+        }, query -> fail("unexpected analysis lookup"), query -> fail("unexpected web lookup"), () -> false);
+
+        var result = ChatInitialEvidencePipeline.run(request, retrieval, () -> {}, ignored -> Map.of(), () -> 2,
+                (backend, onnx) -> fail("reranker called without evidence"));
+
+        assertAll(
+                () -> assertEquals(1, lookupCalls.get()),
+                () -> assertTrue(result.fused().isEmpty()),
+                () -> assertEquals("admitted", TraceStore.get("retrieval.web.admission")),
+                () -> assertNull(TraceStore.get("retrieval.web.failureClass")),
+                () -> assertEquals(0, TraceStore.get("retrieval.web.admittedCount")),
+                () -> assertSame(requestBudget, TimeBudgetContext.get()),
+                () -> assertEquals(5_000L, requestBudget.remainingMillis()));
+    }
+
+    @Test
+    void lowBudgetSkipsScoringWithoutDroppingAnAdmittedComparisonOperand() throws ReflectiveOperationException {
+        var clock = new AtomicLong();
+        var budget = setRequestBudget(7_079L, clock);
+        var first = Content.from("ArrayDeque stores elements in a resizable array.");
+        var second = Content.from("LinkedList links neighbouring nodes in both directions.");
+        var evidence = List.of(first, Content.from("A queue can hold pending jobs."), second);
+        var request = hybridWebRequest("ArrayDeque vs LinkedList",
+                new HashMap<>(Map.of("plan.webBudgetMs", 2_000L)));
+        var retrieval = new ChatInitialEvidencePipeline.RetrievalAccess((queries, limit, session, hints) -> {
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(2_000L));
+            return evidence;
+        }, null, null, () -> fail("No fallback needed"));
+
+        var result = ChatInitialEvidencePipeline.run(request, retrieval, () -> {}, ignored -> Map.of(), () -> 2,
+                (backend, onnx) -> fail("No encoder budget"));
+
+        assertEquals("skipped_budget_low", TraceStore.get("rerank"));
+        assertEquals(5_079L, budget.remainingMillis());
+        assertEquals(List.of(first, second), result.topDocs());
+    }
+
+    private static TimeBudget setRequestBudget(long millis, AtomicLong clock) throws ReflectiveOperationException {
+        var constructor = TimeBudget.class.getDeclaredConstructor(long.class, LongSupplier.class);
+        constructor.setAccessible(true);
+        var budget = constructor.newInstance(millis, (LongSupplier) clock::get);
+        TimeBudgetContext.set(budget);
+        return budget;
+    }
+
+    @Test
+    void alreadySatisfiedWorkDoesNotStartAnotherOptionalInvocation() {
+        var lookupCalls = new AtomicInteger();
+        var rankingInputs = new ArrayList<List<Content>>();
+        var rankingQueries = new ArrayList<String>();
+        var rankingLimits = new ArrayList<Integer>();
+        CrossEncoderReranker encoder = (query, candidates, limit) -> {
+            rankingQueries.add(query);
+            rankingInputs.add(List.copyOf(candidates));
+            rankingLimits.add(limit);
+            return List.copyOf(candidates);
+        };
+        var gate = mock(RerankGate.class);
+        when(gate.shouldRerank(anyList())).thenReturn(true);
+        var evidence = List.of(Content.from("Atlas mount supports eighty kilograms"),
+                Content.from("Orion mount supports sixty kilograms"));
+        var hybrid = new HybridRetriever(null, gate, null, (query, output) -> output.addAll(evidence),
+                new ReciprocalRankFuser(), null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null);
+        ReflectionTestUtils.setField(hybrid, "rerankers", Map.of("embeddingCrossEncoderReranker", encoder));
+        var metadata = new HashMap<String, Object>(Map.of(
+                "enableCrossEncoder", "true", "rerank.backend", "embedding-model",
+                "rerank.ce.topK", 2, "rerank.topK", 2));
+        var request = hybridWebRequest("Compare Atlas and Orion mount payload limits", metadata);
+        var retrieval = new ChatInitialEvidencePipeline.RetrievalAccess((queries, limit, session, hints) -> {
+            lookupCalls.incrementAndGet();
+            return hybrid.retrieveAll(queries, limit, session, hints);
+        }, null, null, () -> fail("Both comparison operands are already covered"));
+
+        try {
+            var result = ChatInitialEvidencePipeline.run(request, retrieval, () -> {}, ignored -> Map.of(), () -> 2,
+                    (backend, onnx) -> encoder);
+            assertEquals(1, lookupCalls.get(), "The complex comparison needs one hybrid retrieval");
+            assertEquals(2, result.topDocs().size());
+            for (Content source : evidence) {
+                assertTrue(result.topDocs().stream().anyMatch(doc ->
+                        doc.textSegment().text().equals(source.textSegment().text())));
+            }
+            assertFalse(rankingInputs.isEmpty(), "The complex comparison needs one scoring pass");
+            assertTrue(rankingInputs.stream().allMatch(rankingInputs.get(0)::equals));
+            assertTrue(rankingQueries.stream().allMatch(request.query()::equals));
+            assertTrue(rankingLimits.stream().allMatch(limit -> limit == 2));
+            assertEquals(1, rankingInputs.size(), "The same encoder, candidate list and keep limit need one scoring pass");
+        } finally {
+            ReflectionTestUtils.invokeMethod(hybrid, "shutdownRetrievalExecutor");
+        }
+    }
+
+    private static ChatInitialEvidencePipeline.Request hybridWebRequest(String query, Map<String, Object> metadata) {
+        var hints = OrchestrationHints.builder().allowWeb(true).allowRag(true).enableCrossEncoder(true).build();
+        var web = new ChatWebRetrievalStep.Request(query, List.of(query), 2, 17L,
+                metadata, hints, false, null, false, false);
+        return new ChatInitialEvidencePipeline.Request(query, true, false, web, null, List.of(),
+                metadata, signals(), hints, false);
     }
 
     @ParameterizedTest
@@ -44,10 +239,13 @@ class ChatInitialEvidencePipelineTest {
         assertFalse(result.ragOnlyCompleted());
     }
 
-    @Test
-    void ragOnlyRetrievalFeedsTheSameMetadataIntoRanking() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ragOnlyRetrievalFeedsTheSameMetadataIntoRanking(boolean multipleCandidates) {
         var calls = new ArrayList<String>();
-        var evidence = List.of(Content.from("scoped document"));
+        var first = Content.from("first scoped document");
+        var second = Content.from("second scoped document");
+        var evidence = multipleCandidates ? List.of(first, second) : List.of(first);
         var rag = new ChatInitialEvidencePipeline.RagOnlyRequest(4, 17L, "fixture", null, 0.70d);
         var request = new ChatInitialEvidencePipeline.Request("rank this document", false, false,
                 null, rag, List.of(), null, signals(), null, false);
@@ -68,15 +266,25 @@ class ChatInitialEvidencePipelineTest {
                     calls.add("default-keep");
                     return 4;
                 }, (backend, onnx) -> {
+                    assertTrue(multipleCandidates, "A singleton must bypass the reranker");
                     calls.add("select-reranker");
-                    return (query, documents, limit) -> documents;
+                    return (query, documents, limit) -> {
+                        calls.add("rerank");
+                        assertEquals(request.query(), query);
+                        assertEquals(evidence, documents);
+                        assertEquals(1, limit);
+                        return List.of(second);
+                    };
                 });
 
-        assertEquals(List.of("cancel-check", "retrieve", "cancel-check", "rules", "default-keep", "select-reranker"),
-                calls);
+        var expectedCalls = new ArrayList<>(List.of("cancel-check", "retrieve", "cancel-check", "rules", "default-keep"));
+        if (multipleCandidates) {
+            expectedCalls.addAll(List.of("select-reranker", "rerank"));
+        }
+        assertEquals(expectedCalls, calls);
         assertTrue(result.ragOnlyCompleted());
         assertEquals(1, result.keepN());
-        assertEquals(evidence, result.topDocs());
+        assertEquals(List.of(multipleCandidates ? second : first), result.topDocs());
         assertEquals(1, result.metadata().get("rerank.topK"));
     }
 

@@ -30,6 +30,18 @@ import com.example.lms.trace.SafeRedactor;
 
 
 import dev.langchain4j.store.embedding.filter.Filter;
+import dev.langchain4j.store.embedding.filter.comparison.ContainsString;
+import dev.langchain4j.store.embedding.filter.comparison.IsEqualTo;
+import dev.langchain4j.store.embedding.filter.comparison.IsGreaterThan;
+import dev.langchain4j.store.embedding.filter.comparison.IsGreaterThanOrEqualTo;
+import dev.langchain4j.store.embedding.filter.comparison.IsIn;
+import dev.langchain4j.store.embedding.filter.comparison.IsLessThan;
+import dev.langchain4j.store.embedding.filter.comparison.IsLessThanOrEqualTo;
+import dev.langchain4j.store.embedding.filter.comparison.IsNotEqualTo;
+import dev.langchain4j.store.embedding.filter.comparison.IsNotIn;
+import dev.langchain4j.store.embedding.filter.logical.And;
+import dev.langchain4j.store.embedding.filter.logical.Not;
+import dev.langchain4j.store.embedding.filter.logical.Or;
 /**
  * FederatedEmbeddingStore composes multiple {@link EmbeddingStore} instances
  * into a single store.  During search operations it consults the
@@ -45,6 +57,9 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
     private static final Logger log = LoggerFactory.getLogger(FederatedEmbeddingStore.class);
     /** Simple wrapper of a named EmbeddingStore. */
     public record NamedStore(String id, EmbeddingStore<TextSegment> store) {}
+    private record StoreMatch(String storeId, EmbeddingMatch<TextSegment> match) {}
+    private static final Pattern TOPIC_FILTER_TOSTRING_PATTERN =
+            Pattern.compile("key\\s*=\\s*'topic'\\s*,\\s*.*?value\\s*=\\s*'(.*?)'");
 
     /** Internal request-context bridge; child links live only for their owning search worker. */
     public interface SearchObservations extends java.util.function.Function<EmbeddingSearchRequest, AtomicBoolean> {
@@ -152,7 +167,12 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
     private final long searchTimeoutMs;
     private final int maxParallelism;
     private final ExecutorService pool;
-    private final Map<NamedStore, Semaphore> storeAdmissions;
+    private static final class StoreAdmission {
+        private final Semaphore semaphore = new Semaphore(1, true);
+        private final AtomicInteger timedOutWorkers = new AtomicInteger(0);
+    }
+
+    private final Map<NamedStore, StoreAdmission> storeAdmissions;
 
     // Use a context-aware pool so MDC/GuardContext survives on pooled workers.
     // (Even if the vector store itself doesn't rely on GuardContext today, downstream
@@ -321,7 +341,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 outcomes.put(safeId, FederatedStoreWriteStatus.DEADLINE_EXCEEDED);
                 continue;
             }
-            WorkerLease lease = tryAcquireWorkerLease(ns);
+            WorkerLease lease = tryAcquireWriteWorkerLease(ns);
             if (lease == null) {
                 outcomes.put(safeId, FederatedStoreWriteStatus.WORKER_UNFINISHED);
                 unfinishedCount++;
@@ -459,8 +479,13 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         List<SearchTask> tasks = new ArrayList<>();
         Map<Future<SearchWorkerResult>, SearchTask> tasksByFuture = new IdentityHashMap<>();
         List<EmbeddingMatch<TextSegment>> merged = new ArrayList<>();
+        List<StoreMatch> storeMatches = new ArrayList<>();
         List<String> diagnostics = new ArrayList<>();
         int unfinishedCount = 0;
+        boolean callerInterrupted = false;
+        long completionCutoffNanos = deadlineNanos;
+
+        List<PendingStore> pendingBusy = new ArrayList<>();
 
         for (NamedStore ns : stores) {
             int ki = split.getOrDefault(ns.id(), 0);
@@ -469,61 +494,73 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 diagnostics.add(safeStoreId(ns.id()) + ":deadline_exceeded:k=" + ki);
                 continue;
             }
-            WorkerLease lease = tryAcquireWorkerLease(ns);
-            if (lease == null) {
+            StoreAdmission admission = storeAdmissions.get(ns);
+            if (admission == null) {
                 unfinishedCount++;
                 diagnostics.add(safeStoreId(ns.id()) + ":worker_unfinished:k=" + ki);
                 continue;
             }
-            EmbeddingSearchRequest subReq = EmbeddingSearchRequest.builder()
-                    .queryEmbedding(req.queryEmbedding())
-                    .maxResults(ki)
-                    .minScore(req.minScore())
-                    .filter(req.filter())
-                    .build();
-            long started = System.nanoTime();
+            if (admission.semaphore.tryAcquire()) {
+                submitStoreSearchTask(ns, ki, req, observations, cacheableZero,
+                        completions, tasks, tasksByFuture, diagnostics, new WorkerLease(admission));
+            } else if (admission.timedOutWorkers.get() > 0) {
+                unfinishedCount++;
+                diagnostics.add(safeStoreId(ns.id()) + ":worker_unfinished:k=" + ki);
+            } else {
+                pendingBusy.add(new PendingStore(ns, ki));
+            }
+        }
+
+        while (!callerInterrupted && !pendingBusy.isEmpty()) {
+            Iterator<PendingStore> it = pendingBusy.iterator();
+            while (it.hasNext()) {
+                PendingStore ps = it.next();
+                StoreAdmission adm = storeAdmissions.get(ps.store());
+                if (adm != null && adm.semaphore.tryAcquire()) {
+                    it.remove();
+                    submitStoreSearchTask(ps.store(), ps.requestedK(), req, observations, cacheableZero,
+                            completions, tasks, tasksByFuture, diagnostics, new WorkerLease(adm));
+                } else if (adm == null || adm.timedOutWorkers.get() > 0) {
+                    it.remove();
+                    unfinishedCount++;
+                    diagnostics.add(safeStoreId(ps.store().id()) + ":worker_unfinished:k=" + ps.requestedK());
+                }
+            }
+            if (pendingBusy.isEmpty()) {
+                break;
+            }
+            long rem = remainingNanos(deadlineNanos);
+            if (rem <= 0L) {
+                for (PendingStore ps : pendingBusy) {
+                    unfinishedCount++;
+                    diagnostics.add(safeStoreId(ps.store().id()) + ":worker_unfinished:k=" + ps.requestedK());
+                }
+                pendingBusy.clear();
+                break;
+            }
+            PendingStore head = pendingBusy.get(0);
+            StoreAdmission headAdm = storeAdmissions.get(head.store());
+            long stepNanos = pendingBusy.size() == 1
+                    ? Math.min(rem, TimeUnit.MILLISECONDS.toNanos(10L))
+                    : Math.min(rem, TimeUnit.MILLISECONDS.toNanos(5L));
             try {
-                Future<SearchWorkerResult> future = completions.submit(() -> {
-                    if (!lease.begin()) {
-                        return new SearchWorkerResult(null, System.nanoTime(), false);
-                    }
-                    Runnable closeObservation = null;
-                    try {
-                        AtomicBoolean childObservation = null;
-                        if (observations instanceof SearchObservations scoped) {
-                            closeObservation = scoped.link(cacheableZero, subReq);
-                            childObservation = scoped.apply(subReq);
-                        }
-                        EmbeddingSearchResult<TextSegment> result;
-                        try {
-                            result = ns.store().search(subReq);
-                        } catch (Exception e) {
-                            log.warn("Federated search fail-soft on store {}. errorHash={} errorLength={}",
-                                    safeStoreId(ns.id()), SafeRedactor.hashValue(messageOf(e)), messageLength(e));
-                            throw e;
-                        }
-                        return new SearchWorkerResult(result, System.nanoTime(),
-                                childObservation != null && !childObservation.get());
-                    } finally {
-                        try { if (closeObservation != null) closeObservation.run(); }
-                        finally { lease.finish(); }
-                    }
-                });
-                SearchTask task = new SearchTask(ns.id(), ki, started, lease, future);
-                tasks.add(task);
-                tasksByFuture.put(future, task);
-            } catch (RejectedExecutionException rejected) {
-                lease.cancelBeforeStart();
-                diagnostics.add(safeStoreId(ns.id()) + ":error:executor_rejected");
-                log.warn("[AWX2AF2][vector][store-error] store={} requestedK={} errorType={}",
-                        safeStoreId(ns.id()), ki, "executor_rejected");
+                if (headAdm != null && headAdm.semaphore.tryAcquire(stepNanos, TimeUnit.NANOSECONDS)) {
+                    pendingBusy.remove(0);
+                    submitStoreSearchTask(head.store(), head.requestedK(), req, observations, cacheableZero,
+                            completions, tasks, tasksByFuture, diagnostics, new WorkerLease(headAdm));
+                } else if (pendingBusy.size() > 1) {
+                    pendingBusy.add(pendingBusy.remove(0));
+                }
+            } catch (InterruptedException interrupted) {
+                completionCutoffNanos = System.nanoTime();
+                Thread.currentThread().interrupt();
+                callerInterrupted = true;
+                break;
             }
         }
 
         Set<Future<SearchWorkerResult>> collected = Collections.newSetFromMap(new IdentityHashMap<>());
-        boolean callerInterrupted = false;
-        long completionCutoffNanos = deadlineNanos;
-        while (collected.size() < tasks.size()) {
+        while (!callerInterrupted && collected.size() < tasks.size()) {
             long remaining = remainingNanos(deadlineNanos);
             if (remaining <= 0L) {
                 break;
@@ -545,7 +582,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             try {
                 SearchWorkerResult completed = completedFuture.get();
                 if (completed.completedNanos() - deadlineNanos <= 0L) {
-                    if (appendSearchResult(task, completed, merged, diagnostics)) successfulStores++;
+                    if (appendSearchResult(task, completed, merged, storeMatches, diagnostics)) successfulStores++;
                 }
             } catch (InterruptedException interrupted) {
                 completionCutoffNanos = System.nanoTime();
@@ -569,7 +606,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 try {
                     SearchWorkerResult completed = task.future().get();
                     if (completed.completedNanos() - completionCutoffNanos <= 0L) {
-                        if (appendSearchResult(task, completed, merged, diagnostics)) successfulStores++;
+                        if (appendSearchResult(task, completed, merged, storeMatches, diagnostics)) successfulStores++;
                         continue;
                     }
                 } catch (InterruptedException interrupted) {
@@ -614,11 +651,63 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             return new EmbeddingSearchResult<>(Collections.emptyList());
         }
 
-        double min = merged.stream().mapToDouble(EmbeddingMatch::score).min().orElse(0.0);
-        double max = merged.stream().mapToDouble(EmbeddingMatch::score).max().orElse(1.0);
+        Map<String, List<Double>> scoresByStore = new LinkedHashMap<>();
+        for (StoreMatch sm : storeMatches) {
+            double score = sm.match().score();
+            if (Double.isFinite(score)) {
+                scoresByStore.computeIfAbsent(sm.storeId(), ignored -> new ArrayList<>()).add(score);
+            }
+        }
+        Map<String, double[]> minMaxByStore = new LinkedHashMap<>();
+        Set<String> unitCalibratedStores = new HashSet<>();
+        for (Map.Entry<String, List<Double>> entry : scoresByStore.entrySet()) {
+            List<Double> values = entry.getValue();
+            double sMin = Double.POSITIVE_INFINITY;
+            double sMax = Double.NEGATIVE_INFINITY;
+            boolean allInUnit = !values.isEmpty();
+            for (double v : values) {
+                if (v < 0.0d || v > 1.0d) {
+                    allInUnit = false;
+                }
+                if (v < sMin) sMin = v;
+                if (v > sMax) sMax = v;
+            }
+            if (allInUnit) {
+                unitCalibratedStores.add(entry.getKey());
+            } else if (!values.isEmpty()) {
+                minMaxByStore.put(entry.getKey(), new double[] { sMin, sMax });
+            }
+        }
+        boolean allUnitCalibrated = !scoresByStore.isEmpty() && unitCalibratedStores.size() == scoresByStore.size();
+        trace("vector.federated.scoreCalibration", allUnitCalibrated ? "preserved_unit_range" : "per_store_minmax");
+
+        // A completion queue orders workers by latency. Restore the configured
+        // store order before resolving equal-score duplicates and ranking ties.
+        if (scoresByStore.size() > 1) {
+            Map<String, Integer> storeOrder = new HashMap<>();
+            for (int i = 0; i < stores.size(); i++) {
+                storeOrder.putIfAbsent(stores.get(i).id(), i);
+            }
+            storeMatches.sort(Comparator.comparingInt(sm -> storeOrder.get(sm.storeId())));
+        }
         Map<SearchKey, EmbeddingMatch<TextSegment>> dedup = new LinkedHashMap<>();
-        for (EmbeddingMatch<TextSegment> m : merged) {
-            double norm = (max > min) ? (m.score() - min) / (max - min) : m.score();
+        for (StoreMatch sm : storeMatches) {
+            EmbeddingMatch<TextSegment> m = sm.match();
+            double raw = m.score();
+            if (!Double.isFinite(raw)) {
+                continue;
+            }
+            double norm;
+            if (unitCalibratedStores.contains(sm.storeId())) {
+                norm = raw;
+            } else {
+                double[] bounds = minMaxByStore.get(sm.storeId());
+                if (bounds != null && bounds[1] > bounds[0]) {
+                    norm = (raw - bounds[0]) / (bounds[1] - bounds[0]);
+                } else {
+                    norm = Math.max(0.0d, Math.min(1.0d, raw));
+                }
+            }
             SearchKey key = keyOf(m.embedded());
             EmbeddingMatch<TextSegment> prev = dedup.get(key);
             if (prev == null || norm > prev.score()) {
@@ -648,19 +737,78 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         }
     }
 
-    private static Map<NamedStore, Semaphore> newStoreAdmissions(List<NamedStore> stores) {
-        Map<NamedStore, Semaphore> admissions = new ConcurrentHashMap<>();
+    private static Map<NamedStore, StoreAdmission> newStoreAdmissions(List<NamedStore> stores) {
+        Map<NamedStore, StoreAdmission> admissions = new ConcurrentHashMap<>();
         if (stores != null) {
             for (NamedStore store : stores) {
-                admissions.putIfAbsent(store, new Semaphore(1, true));
+                admissions.putIfAbsent(store, new StoreAdmission());
             }
         }
         return Collections.unmodifiableMap(admissions);
     }
 
-    private WorkerLease tryAcquireWorkerLease(NamedStore store) {
-        Semaphore admission = storeAdmissions.get(store);
-        if (admission == null || !admission.tryAcquire()) {
+    private record PendingStore(NamedStore store, int requestedK) {
+    }
+
+    private void submitStoreSearchTask(
+            NamedStore ns,
+            int ki,
+            EmbeddingSearchRequest req,
+            Object observations,
+            AtomicBoolean cacheableZero,
+            ExecutorCompletionService<SearchWorkerResult> completions,
+            List<SearchTask> tasks,
+            Map<Future<SearchWorkerResult>, SearchTask> tasksByFuture,
+            List<String> diagnostics,
+            WorkerLease lease) {
+        EmbeddingSearchRequest subReq = EmbeddingSearchRequest.builder()
+                .queryEmbedding(req.queryEmbedding())
+                .maxResults(ki)
+                .minScore(req.minScore())
+                .filter(req.filter())
+                .build();
+        long started = System.nanoTime();
+        try {
+            Future<SearchWorkerResult> future = completions.submit(() -> {
+                if (!lease.begin()) {
+                    return new SearchWorkerResult(null, System.nanoTime(), false);
+                }
+                Runnable closeObservation = null;
+                try {
+                    AtomicBoolean childObservation = null;
+                    if (observations instanceof SearchObservations scoped) {
+                        closeObservation = scoped.link(cacheableZero, subReq);
+                        childObservation = scoped.apply(subReq);
+                    }
+                    EmbeddingSearchResult<TextSegment> result;
+                    try {
+                        result = ns.store().search(subReq);
+                    } catch (Exception e) {
+                        log.warn("Federated search fail-soft on store {}. errorHash={} errorLength={}",
+                                safeStoreId(ns.id()), SafeRedactor.hashValue(messageOf(e)), messageLength(e));
+                        throw e;
+                    }
+                    return new SearchWorkerResult(result, System.nanoTime(),
+                            childObservation != null && !childObservation.get());
+                } finally {
+                    try { if (closeObservation != null) closeObservation.run(); }
+                    finally { lease.finish(); }
+                }
+            });
+            SearchTask task = new SearchTask(ns.id(), ki, started, lease, future);
+            tasks.add(task);
+            tasksByFuture.put(future, task);
+        } catch (RejectedExecutionException rejected) {
+            lease.cancelBeforeStart();
+            diagnostics.add(safeStoreId(ns.id()) + ":error:executor_rejected");
+            log.warn("[AWX2AF2][vector][store-error] store={} requestedK={} errorType={}",
+                    safeStoreId(ns.id()), ki, "executor_rejected");
+        }
+    }
+
+    private WorkerLease tryAcquireWriteWorkerLease(NamedStore store) {
+        StoreAdmission admission = storeAdmissions.get(store);
+        if (admission == null || !admission.semaphore.tryAcquire()) {
             return null;
         }
         return new WorkerLease(admission);
@@ -690,12 +838,17 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         } catch (RuntimeException ignored) {
             logSuppressed("future.cancel", ignored);
         }
-        return !cancelledBeforeStart && lease.isRunning();
+        if (!cancelledBeforeStart && lease.isRunning()) {
+            lease.markTimedOutRunning();
+            return true;
+        }
+        return false;
     }
 
     private boolean appendSearchResult(SearchTask task,
                                     SearchWorkerResult completed,
                                     List<EmbeddingMatch<TextSegment>> merged,
+                                    List<StoreMatch> storeMatches,
                                     List<String> diagnostics) {
         EmbeddingSearchResult<TextSegment> result = completed.result();
         long tookMs = elapsedMs(task.startedNanos());
@@ -709,6 +862,11 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 + ":returned=" + returned + ":tookMs=" + tookMs);
         if (valid) {
             merged.addAll(result.matches());
+            for (EmbeddingMatch<TextSegment> match : result.matches()) {
+                if (match != null) {
+                    storeMatches.add(new StoreMatch(task.storeId(), match));
+                }
+            }
         }
         return valid && !completed.failureObserved();
     }
@@ -762,10 +920,11 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             CANCELLED_BEFORE_START
         }
 
-        private final Semaphore admission;
+        private final StoreAdmission admission;
         private State state = State.PENDING;
+        private boolean timedOutMarked = false;
 
-        private WorkerLease(Semaphore admission) {
+        private WorkerLease(StoreAdmission admission) {
             this.admission = admission;
         }
 
@@ -777,10 +936,20 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             return true;
         }
 
+        private synchronized void markTimedOutRunning() {
+            if (state == State.RUNNING && !timedOutMarked) {
+                timedOutMarked = true;
+                admission.timedOutWorkers.incrementAndGet();
+            }
+        }
+
         private synchronized void finish() {
             if (state == State.RUNNING) {
                 state = State.FINISHED;
-                admission.release();
+                if (timedOutMarked) {
+                    admission.timedOutWorkers.updateAndGet(cur -> Math.max(0, cur - 1));
+                }
+                admission.semaphore.release();
             }
         }
 
@@ -789,7 +958,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 return false;
             }
             state = State.CANCELLED_BEFORE_START;
-            admission.release();
+            admission.semaphore.release();
             return true;
         }
 
@@ -903,49 +1072,171 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
 
     private record SearchKey(String text, String source) {}
 
+    private static final Set<String> GENERIC_SOURCE_BUCKETS = Set.of(
+            "kb", "memory", "legacy", "web", "attachment", "local_doc", "graph", "vector");
+
     private static SearchKey keyOf(TextSegment seg) {
         if (seg == null) return null;
         String text = seg.text();
         String source = "";
         try {
             if (seg.metadata() != null) {
-                source = Optional.ofNullable(seg.metadata().getString("source")).orElse("");
+                Map<String, Object> md = seg.metadata().toMap();
+                if (md != null) {
+                    for (String key : new String[] { "parent_doc_id", "doc_id", "url", "source_url", "document_url", "uri" }) {
+                        Object raw = md.get(key);
+                        if (raw != null) {
+                            String candidate = String.valueOf(raw).trim();
+                            if (!candidate.isEmpty()) {
+                                source = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if (source.isEmpty()) {
+                        Object rawSrc = md.get("source");
+                        String srcCandidate = rawSrc == null ? "" : String.valueOf(rawSrc).trim();
+                        if (!srcCandidate.isEmpty()
+                                && !GENERIC_SOURCE_BUCKETS.contains(srcCandidate.toLowerCase(Locale.ROOT))) {
+                            source = srcCandidate;
+                        } else {
+                            for (String fallbackKey : new String[] { "chunk_id", "id" }) {
+                                Object rawId = md.get(fallbackKey);
+                                if (rawId != null) {
+                                    String candidate = String.valueOf(rawId).trim();
+                                    if (!candidate.isEmpty()) {
+                                        source = candidate;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (source.isEmpty() && !srcCandidate.isEmpty()) {
+                                source = srcCandidate;
+                            }
+                        }
+                    }
+                }
             }
         } catch (Exception ignored) {
             logSuppressed("dedup.metadata", ignored);
         }
         return new SearchKey(text, source);
     }
+
+    private enum TopicState {
+        NONE,
+        PRESENT,
+        AMBIGUOUS_OR_NEGATED
+    }
+
+    private record TopicEval(TopicState state, String topic, boolean recognizedAst) {
+        static TopicEval none(boolean recognizedAst) {
+            return new TopicEval(TopicState.NONE, null, recognizedAst);
+        }
+        static TopicEval present(String topic) {
+            return new TopicEval(TopicState.PRESENT, topic, true);
+        }
+        static TopicEval ambiguous() {
+            return new TopicEval(TopicState.AMBIGUOUS_OR_NEGATED, null, true);
+        }
+    }
+
     /**
-     * Safely extracts the value of a key (e.g., "topic") from a simple ComparisonFilter.
-     * This helper method avoids ClassCastExceptions and handles nulls gracefully.
-     * NOTE: It currently supports simple "key = value" filters and not complex logical operators.
-     * @param filter The filter to inspect.
-     * @return An Optional containing the value if found, otherwise empty.
-     */
-    /**
-     * [HIGH-RISK] Extracts a metadata value from a LangChain4j 1.0.1 Filter object by parsing its toString() representation.
-     * This is a brittle workaround due to the lack of introspection APIs for Filter objects in this specific library version.
-     * It assumes a filter created like: {@code metadataKey("topic").isEqualTo("some-value")}.
-     *
-     * @param filter The Filter object to inspect.
-     * @return An Optional containing the value for the 'topic' key if found.
+     * Extracts the target routing {@code topic} via typed LangChain4j {@link Filter} AST
+     * introspection, falling back to string matching only for unrecognized custom filters.
      */
     private Optional<String> extractTopicFromFilter(Filter filter) {
         if (filter == null) {
             return Optional.empty();
         }
-
-        // This regex pattern is designed to match the typical toString() output of a simple metadata filter in LangChain4j v1.0.1.
-        // Example: "MetadataFilter { key = 'topic', condition = EQUAL_TO, value = 'some-value' }"
-        Pattern pattern = Pattern.compile("key\\s*=\\s*'topic'\\s*,\\s*.*?value\\s*=\\s*'(.*?)'");
-        Matcher matcher = pattern.matcher(filter.toString());
-
-        if (matcher.find()) {
-            return Optional.of(matcher.group(1));
+        TopicEval eval = evalTopicAst(filter);
+        if (eval.state() == TopicState.PRESENT && eval.topic() != null && !eval.topic().isBlank()) {
+            return Optional.of(eval.topic());
         }
-
+        if (eval.recognizedAst()) {
+            return Optional.empty();
+        }
+        Matcher matcher = TOPIC_FILTER_TOSTRING_PATTERN.matcher(String.valueOf(filter));
+        if (matcher.find()) {
+            String value = matcher.group(1);
+            if (value != null && !value.isBlank()) {
+                return Optional.of(value);
+            }
+        }
         return Optional.empty();
+    }
+
+    private static TopicEval evalTopicAst(Filter filter) {
+        if (filter == null) {
+            return TopicEval.none(true);
+        }
+        if (filter instanceof IsEqualTo eq) {
+            if ("topic".equals(eq.key()) && eq.comparisonValue() != null) {
+                return TopicEval.present(String.valueOf(eq.comparisonValue()));
+            }
+            return TopicEval.none(true);
+        }
+        if (filter instanceof IsNotEqualTo ne) {
+            return "topic".equals(ne.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof IsIn in) {
+            return "topic".equals(in.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof IsNotIn nin) {
+            return "topic".equals(nin.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof ContainsString cs) {
+            return "topic".equals(cs.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof IsGreaterThan gt) {
+            return "topic".equals(gt.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof IsGreaterThanOrEqualTo gte) {
+            return "topic".equals(gte.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof IsLessThan lt) {
+            return "topic".equals(lt.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof IsLessThanOrEqualTo lte) {
+            return "topic".equals(lte.key()) ? TopicEval.ambiguous() : TopicEval.none(true);
+        }
+        if (filter instanceof Not notFilter) {
+            TopicEval inner = evalTopicAst(notFilter.expression());
+            if (inner.state() != TopicState.NONE) {
+                return TopicEval.ambiguous();
+            }
+            return TopicEval.none(inner.recognizedAst());
+        }
+        if (filter instanceof And andFilter) {
+            TopicEval left = evalTopicAst(andFilter.left());
+            TopicEval right = evalTopicAst(andFilter.right());
+            if (left.state() == TopicState.AMBIGUOUS_OR_NEGATED || right.state() == TopicState.AMBIGUOUS_OR_NEGATED) {
+                return TopicEval.ambiguous();
+            }
+            if (left.state() == TopicState.PRESENT && right.state() == TopicState.PRESENT) {
+                return Objects.equals(left.topic(), right.topic()) ? left : TopicEval.ambiguous();
+            }
+            if (left.state() == TopicState.PRESENT) {
+                return left;
+            }
+            if (right.state() == TopicState.PRESENT) {
+                return right;
+            }
+            return TopicEval.none(left.recognizedAst() && right.recognizedAst());
+        }
+        if (filter instanceof Or orFilter) {
+            TopicEval left = evalTopicAst(orFilter.left());
+            TopicEval right = evalTopicAst(orFilter.right());
+            if (left.state() == TopicState.PRESENT && right.state() == TopicState.PRESENT
+                    && Objects.equals(left.topic(), right.topic())) {
+                return left;
+            }
+            if (left.state() == TopicState.NONE && right.state() == TopicState.NONE) {
+                return TopicEval.none(left.recognizedAst() && right.recognizedAst());
+            }
+            return TopicEval.ambiguous();
+        }
+        return TopicEval.none(false);
     }
 
     private boolean isAllZeroVector(float[] v) {

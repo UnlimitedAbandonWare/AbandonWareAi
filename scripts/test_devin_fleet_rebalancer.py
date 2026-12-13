@@ -2757,6 +2757,16 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 runs_dir=base / "runs", sub_runs_dir=base / "no-sub", dispatch_state=base / "no-state.json",
             ))
 
+    def test_run_sol_fallback_isolated_turns_exception_into_delivery_hold(self):
+        def boom():
+            raise RuntimeError("injected-failure")
+        res = reb._run_sol_fallback_isolated(boom)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["accepted"])
+        self.assertEqual("SOL_DELIVERY_HOLD", res["stage"])
+        self.assertEqual("DELIVERY_UNKNOWN", res["state"])
+        self.assertIn("RuntimeError", res["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -175,12 +175,35 @@ def reuse_verification(repo, path, receipt):
     return True
 
 
+def _evaluate_materiality(args, selected, commands):
+    try:
+        from dev_knowledge_catalog import evaluate_publication_materiality
+    except ModuleNotFoundError:
+        from scripts.dev_knowledge_catalog import evaluate_publication_materiality
+    reports = getattr(args, "report_ref", None) or []
+    deltas = getattr(args, "metric_delta", None) or []
+    return evaluate_publication_materiality({
+        "verifiedCheckCount": len(commands),
+        "reliabilityTier": "test-verified" if commands else "",
+        "decision": getattr(args, "decision", None) or "",
+        "reportRef": reports[0] if reports else "",
+        "metricDelta": deltas[0] if deltas else "",
+        "paths": selected,
+    })
+
+
 def commit(repo, args, paths, message, receipt):
     with tempfile.TemporaryDirectory(prefix="awx-auto-commit-") as folder:
         msg = Path(folder) / "message.txt"
         msg.write_text(message, encoding="utf-8", newline="\n")
         cmd = ["--repo", str(repo), "--message-file", str(msg), "--task-id", args.task_id,
-               "--preserve-foreign-staged"]
+               "--agent", args.agent, "--preserve-foreign-staged"]
+        if getattr(args, "decision", None):
+            cmd.extend(("--decision", args.decision))
+        for ref in (getattr(args, "report_ref", None) or []):
+            cmd.extend(("--report-ref", ref))
+        for delta in (getattr(args, "metric_delta", None) or []):
+            cmd.extend(("--metric-delta", delta))
         if args.experience_json:
             cmd.extend(("--experience-json", args.experience_json))
         for path in paths:
@@ -271,6 +294,11 @@ def run_unit(repo, args, receipt):
                    verificationContext=sha256(json.dumps([parsed, verification_images],
                                                           sort_keys=True).encode("utf-8")).hexdigest())
     guard_commit(repo, args, selected, receipt)
+    if getattr(args, "require_materiality", False):
+        mat = _evaluate_materiality(args, selected, commands)
+        receipt["materiality"] = mat
+        if not mat.get("publishAllowed"):
+            raise CycleError("materiality-threshold-not-met")
     if args.dry_run:
         receipt["outcome"] = "plan"
         receipt["statusClass"] = "plan_only"
@@ -309,6 +337,11 @@ def main(argv=None):
     parser.add_argument("--reuse-verify-receipt", type=Path,
                         help="Reuse a passing orchestrator JSON receipt inside the repo for up to 1800 seconds")
     parser.add_argument("--experience-json")
+    parser.add_argument("--decision", default=None, help="Selected Decision trailer")
+    parser.add_argument("--report-ref", action="append", default=None, help="Verified repo-relative Report-Ref trailer")
+    parser.add_argument("--metric-delta", action="append", default=None, help="Verified Metric-Delta trailer")
+    parser.add_argument("--require-materiality", action="store_true",
+                        help="Defer low-value/unsubstantiated churn via dev_knowledge_catalog materiality gate")
     parser.add_argument("--push-approved-branch", action="store_true")
     parser.add_argument("--allow-clean-projection", action="store_true")
     parser.add_argument("--verify-remote-api", action="store_true")

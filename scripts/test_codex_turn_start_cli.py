@@ -240,7 +240,45 @@ class TurnStartCliFlagsTest(unittest.TestCase):
             snap = {"pack": {"check": state, "staleTop": ["한글" * 200]}}
             raw = cli.render_hook_payload("session-start", snap)
             self.assertIn(hint, raw)
-            self.assertLess(len((raw + "\r\n").encode("utf-8")), 1200)
+            self.assertLessEqual(len((raw + "\r\n").encode("utf-8")),
+                                 cli.HOOK_STDOUT_MAX_BYTES)
+
+    def test_hook_without_mode_defaults_to_session_start(self):
+        args = cli.build_parser().parse_args(["--hook"])
+        self.assertEqual("session-start", args.hook)
+
+    def test_hook_full_telemetry_stays_in_wire_budget(self):
+        snap = {
+            "policy": {
+                "selectedModel": "swe-2-1-max",
+                "policyRevision": "rev-" + "한" * 80,
+                "entitlement": {"state": "verifiedFree"},
+                "cooldown": {"selected": True, "globalActive": True},
+            },
+            "pack": {
+                "check": "STALE", "generation": "g" * 64, "ageMin": 9999.9,
+                "payloadSha256": "p" * 64,
+                "staleTop": ["한글" * 80, "x/" * 80],
+            },
+            "scopeLease": {
+                "blocking": 99, "expired": 99,
+                "targetDecision": {"allowed": False, "conflictingLeaseCount": 99},
+            },
+            "memsync": {"ageSec": 999999, "grokFlag": True},
+            "env": {"state": "degraded"},
+            "route": {
+                "intent": "intent-" + "한" * 60,
+                "skill": "skill-" + "글" * 60,
+                "routeSource": "router-fallback",
+            },
+        }
+        for mode in ("session-start", "user-prompt"):
+            raw = cli.render_hook_payload(mode, snap)
+            self.assertLessEqual(len((raw + "\r\n").encode("utf-8")),
+                                 cli.HOOK_STDOUT_MAX_BYTES)
+            ctx = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+            self.assertLessEqual(len(ctx.encode("utf-8")), cli.HOOK_CONTEXT_MAX_BYTES)
+            self.assertIn("Pre-ask: self-investigate first", ctx)
 
     def test_for_codemode_under_900_bytes(self):
         rc, out = _run_main(["--ask", "chat verify", "--for-codemode", "--skip-memsync"])
@@ -265,6 +303,10 @@ class TurnStartCliFlagsTest(unittest.TestCase):
                 ctx = hso["additionalContext"]
                 self.assertLessEqual(len(ctx.encode("utf-8")), cli.HOOK_CONTEXT_MAX_BYTES)
                 self.assertIn("AWX fixed-core v1", ctx)
+                self.assertIn("Pre-ask: self-investigate first", ctx)
+                self.assertIn("no request_user_input_async before local lookup/alternatives", ctx)
+                self.assertIn("hold only blocked external lanes", ctx)
+                self.assertIn("continue independent work", ctx)
                 self.assertNotIn("PRIVATE_CANARY_TOKEN_999", ctx)
                 if mode == "user-prompt":
                     self.assertIn("route:", ctx)
@@ -429,6 +471,20 @@ class TurnStartCockpitDietAndProbeTest(unittest.TestCase):
         raw_out = cli.render_json(edge)
         wire_crlf = (raw_out + "\n").replace("\n", "\r\n").encode("utf-8")
         self.assertLessEqual(len(wire_crlf), cli.JSON_MAX_BYTES)
+
+    def test_read_hook_stdin_skips_when_windows_pipe_empty(self):
+        with patch.object(cli, "_stdin_has_data_windows", return_value=False):
+            self.assertEqual({}, cli._read_hook_stdin())
+
+    def test_hook_peer_campaign_line_fits_wire_budget(self):
+        snap = {
+            "pack": {"check": "FRESH", "staleTop": []},
+            "peer": {"campaign": "eco-synergy-20261213", "stage": "ANALYZE_STATE", "claims": 1},
+        }
+        raw = cli.render_hook_payload("session-start", snap)
+        self.assertLessEqual(len((raw + "\r\n").encode("utf-8")), cli.HOOK_STDOUT_MAX_BYTES)
+        ctx = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("peer: agy_camp=eco-synergy-20261213:ANALYZE_STATE claims=1", ctx)
 
 
 if __name__ == "__main__":

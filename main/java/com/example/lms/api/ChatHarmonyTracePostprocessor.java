@@ -839,10 +839,10 @@ final class ChatHarmonyTracePostprocessor {
     }
 
     private static int requestedSentenceCount(String query) {
-        if (query == null || query.isBlank() || VerbosityDetector.suppressesGlobalSentenceLimit(query)) {
+        String lower = VerbosityDetector.globalSentenceInstruction(query).toLowerCase(Locale.ROOT);
+        if (lower.isBlank()) {
             return 0;
         }
-        String lower = query.toLowerCase(Locale.ROOT);
         if (CONFLICTING_SENTENCE_LIMIT.matcher(lower).find()) {
             return 0;
         }

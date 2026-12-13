@@ -1,6 +1,7 @@
 package com.example.lms.service.chat;
 
 import com.example.lms.dto.ChatStreamEvent;
+import com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
@@ -39,6 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -145,6 +147,50 @@ class ChatRunDetachedGuardTest {
         assertEquals(ChatRunRegistry.PriorWebEvidence.EMPTY, justBeforeExpiry.priorWebEvidenceSnapshot(owner));
         assertTrue(runs.stageWebEvidence(justBeforeExpiry, owner, prior, true));
         completeEvidenceRun(runs, justBeforeExpiry, 101L, true);
+        assertTrue(runs.priorWebEvidence(runs.beginOrJoin(101L).context(), owner).isEmpty());
+    }
+
+    @Test
+    void retainsProducedRelationOnlyInTheOwnedDeliveredSnapshot() {
+        var clock = new AtomicLong(1_000L);
+        var runs = new ChatRunRegistry(scheduler, clock::get, false);
+        runs.replayCapacity = 16;
+        runs.ttlSeconds = 30;
+        String owner = "a".repeat(64);
+        String url = "https://example.org/relation";
+        Content retrieved = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ChatRelationEvidenceStep.class, "asContent",
+                "The relation search passage contains a verified public document excerpt.\nURL: " + url,
+                "example.org", "SUPPORT");
+        var sanitized = TextSegment.from(retrieved.textSegment().text(), Metadata.from(Map.of("url", url, "kind", "WEB")));
+        var graph = ChatRelationEvidenceStep.citableRelationCopy(retrieved, sanitized);
+        var other = Content.from(TextSegment.from("Independent evidence.",
+                Metadata.from(Map.of("url", "https://example.org/other", "kind", "WEB"))));
+
+        var first = runs.beginOrJoin(101L).context();
+        assertTrue(runs.priorWebEvidence(first, owner).isEmpty());
+        assertTrue(first.bindPersistedUserMessage(301L));
+        assertTrue(runs.stageWebEvidence(first, owner, List.of(graph, other), false));
+        completeEvidenceRun(runs, first, 101L, true);
+
+        var next = runs.beginOrJoin(101L).context();
+        var exact = runs.priorWebEvidence(next, owner);
+        assertEquals(2, exact.size());
+        assertTrue(ChatRelationEvidenceStep.isRetainedRelationPassage(exact.get(0)));
+        assertFalse(ChatRelationEvidenceStep.isRetainedRelationPassage(exact.get(1)));
+        assertNull(exact.get(0).textSegment().metadata().getString("graphPath"));
+        assertTrue(next.priorWebEvidenceSnapshot("b".repeat(64)).documents().isEmpty());
+
+        var distinctSession = runs.beginOrJoin(102L).context();
+        assertTrue(runs.priorWebEvidence(distinctSession, owner).isEmpty());
+        assertTrue(runs.stageWebEvidence(distinctSession, owner, List.of(exact.get(0)), false));
+        completeEvidenceRun(runs, distinctSession, 102L, true);
+        assertTrue(runs.priorWebEvidence(runs.beginOrJoin(102L).context(), owner).isEmpty());
+
+        clock.set(30_999L);
+        assertTrue(runs.stageWebEvidence(next, owner, exact, true));
+        completeEvidenceRun(runs, next, 101L, true);
+        clock.set(31_000L);
         assertTrue(runs.priorWebEvidence(runs.beginOrJoin(101L).context(), owner).isEmpty());
     }
 

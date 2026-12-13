@@ -5,6 +5,7 @@ import com.example.lms.service.rag.AnswerQualityEvaluator;
 import com.example.lms.service.rag.WebSearchRetriever;
 import com.example.lms.service.subject.SubjectResolver;
 import com.example.lms.trace.SafeRedactor;
+import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.query.Query;
@@ -56,6 +57,13 @@ public class EvidenceRepairHandler extends AbstractRetrievalHandler implements C
             return true;
         }
         try {
+            TraceStore.put("rag.critic.retry.count", 0);
+            TraceStore.put("rag.critic.skipReason", "");
+            TraceStore.put("rag.critic.docs.after", accumulator.size());
+            if (WebSearchRetriever.hasTerminalProviderReceipt()) {
+                TraceStore.put("rag.critic.skipReason", "terminal_provider_receipt");
+                return true;
+            }
             if (evaluator != null) {
                 AnswerQualityEvaluator.RetrievalEvaluation ev = evaluator.evaluateRetrieval(
                         query != null ? query.text() : "",
@@ -76,11 +84,17 @@ public class EvidenceRepairHandler extends AbstractRetrievalHandler implements C
                 }
             }
             int before = accumulator.size();
+            TraceStore.put("rag.critic.retry.count", 1);
             List<Content> repaired = retrieve(query);
             if (repaired != null && !repaired.isEmpty()) {
-                accumulator.addAll(repaired);
+                var seen = new java.util.HashSet<Passage>();
+                for (Content item : accumulator) seen.add(passage(item));
+                for (Content item : repaired) {
+                    if (item != null && seen.add(passage(item))) accumulator.add(item);
+                }
             }
-            TraceStore.put("rag.critic.retry.count", before == accumulator.size() ? 0 : 1);
+            TraceStore.put("rag.critic.duplicatesSkipped", repaired == null ? 0
+                    : repaired.size() - (accumulator.size() - before));
             TraceStore.put("rag.critic.docs.after", accumulator.size());
             log.debug("[CRAG][repair] rerun={}, before={}, after={}, reason={}",
                     before != accumulator.size(), before, accumulator.size(), TraceStore.get("rag.critic.reason"));
@@ -222,12 +236,21 @@ public class EvidenceRepairHandler extends AbstractRetrievalHandler implements C
         return s;
     }
 
+    // Same wording may be published at independent URLs or in different revisions.
+    private record Passage(String text, Metadata source) {}
+
+    private static Passage passage(Content item) {
+        String text = textOf(item).replaceAll("\\s+", " ").trim();
+        return new Passage(text, item == null || item.textSegment() == null
+                ? null : item.textSegment().metadata());
+    }
+
     private static List<Content> dedupe(List<Content> items) {
         if (items == null || items.isEmpty()) return List.of();
-        LinkedHashMap<String, Content> out = new LinkedHashMap<>();
+        LinkedHashMap<Passage, Content> out = new LinkedHashMap<>();
         for (Content c : items) {
-            String key = textOf(c).replaceAll("\\s+", " ").trim();
-            if (!key.isBlank()) {
+            Passage key = passage(c);
+            if (!key.text().isBlank()) {
                 out.putIfAbsent(key, c);
             }
         }

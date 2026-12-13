@@ -304,9 +304,11 @@ def _symbol_line(text, symbol, java):
     return _line(text, match.start()) if match else None
 
 
-def _drift(root):
+def _drift(root, *, read=None):
+    """Allow a reviewer to supply a validated document snapshot and guarded source reads."""
+    read = read or _read
     section = False
-    for line, raw in enumerate(_text(_read(root, "UAW.txt")).splitlines(), 1):
+    for line, raw in enumerate(_text(read(root, "UAW.txt")).splitlines(), 1):
         if raw.startswith("[uaw:"):
             section = raw.startswith("[uaw:drift-review]")
         if not section or not raw.startswith("UAW_DRIFT|"):
@@ -316,7 +318,7 @@ def _drift(root):
             continue
         _, category, path, symbol, expected, focus = fields
         rel = _rel(path)
-        live = _read(root, rel) if rel else None
+        live = read(root, rel) if rel else None
         digest = hashlib.sha256(live).hexdigest() if live is not None else None
         location = _symbol_line(_text(live), symbol, rel.endswith(".java")) if live is not None and symbol else None
         status = "MISSING" if location is None else "MATCH" if digest == expected.lower() else "MODIFIED_SINCE_UAW"

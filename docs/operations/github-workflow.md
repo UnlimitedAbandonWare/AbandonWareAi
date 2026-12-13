@@ -47,3 +47,25 @@ Type `PUBLISH` followed by a space and the full candidate SHA in the menu, or us
 After an interrupted push, resume with the same candidate and base. If GitHub already reports the candidate SHA, resume records that observation. If GitHub remains at the reviewed base, resume rechecks the candidate and returns it to approval pending. For a moved base, prepare a new candidate. The validated transport uses the HTTPS `origin` and Git's credential helper. Authentication, access and rate-limit failures require investigation before another attempt. Receipt history shows recorded local observations. Use a live check when you need the current remote value.
 
 For an isolated preview or the existing connector-based publication procedure, start from the same public base and carry the exact file list and reviewed commit through the handoff. [Connector publication and recovery](../kb/github-publication-schedule.md)
+
+## Telegram Git commands
+
+The installed Grok Telegram bridge handles `/git_main`, `/git_easy`, `/git_status`, `/git_signal`, and `/git_help`. It accepts the Git commands without arguments in the single configured operator's private chat. `/git_help` shows command buttons. Git commands use the existing Windows bridge and its recovery task.
+
+Prepare the selected work once in the local checkout. The approval records the operation, task ID, current branch, local and remote starting commits, and the exact content of the selected paths by hash. Use the same task ID in the existing task journal and reviewed GPT Pro handoff. A Main approval also approves promotion of the pinned, previously published source snapshot and execution of the existing isolated candidate checks. Review any already-published source commits that have yet to reach `main` when preparing a Main approval.
+
+```powershell
+python -B scripts/git_ship_telegram.py approve easy task-123 docs/example.md
+python -B scripts/git_ship_telegram.py approve main task-124 docs/example.md
+```
+
+One approval is active at a time. Once it exists, send the matching command from Telegram within five minutes of composing the message. Submit a new local approval for a new change set or after reviewing a held attempt. The same approval can only execute once. To promote an already-published source snapshot with Main, omit the file list. The normal scanners and Git hooks still run. Unselected changes and staging stay in the checkout. An unrelated initial history needs the existing reviewed local flow. A verified PR branch is reported separately with its own SHA when GitHub protects `main`.
+
+The bot reports a confirmed remote SHA and a commit URL after a verified execution. `/git_status` reports the exact observed refs and the latest Telegram attempt. After a process interruption, inspect the refs and the owner's local Git receipts before closing the interrupted attempt. Closure records the observation and allows a separately approved future attempt.
+
+```powershell
+python -B scripts/git_ship_telegram.py status
+python -B scripts/git_ship_telegram.py reconcile task-123 LOCAL_HEAD SOURCE_REMOTE_SHA MAIN_REMOTE_SHA
+```
+
+`/git_signal` returns the current source commit URL and, when available, a commit-pinned checkpoint on the existing `ai-context/<branch>` publication. Open `LATEST.md` from the same context commit for the generated source map and delta. The existing publisher covers the two development branches listed in the workflow. A prior Telegram receipt is shown with its own state and current-ref match. For task decisions, owners, completed and open items, and verification evidence, use the existing reviewed Orchestra Git-memory packet and give GPT Pro its exact publication commit and file path. The GitHub app must be authorized for the repository on the user's ChatGPT surface. [Shared context workflow](../../.github/workflows/shared-context.yml) · [Git-memory handoff](../agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md)

@@ -133,6 +133,20 @@ class HybridBraveQuotaFailoverTest {
         }
     }
 
+    @Test void searchFallbackChainAllowsBraveBaseLaneWhenFreeQuotaIsExhausted() {
+        try (var fixture = fixture("baseHealthy")) {
+            when(fixture.brave.searchWithMeta(QUERY, 8))
+                    .thenReturn(BraveSearchResult.ok(List.of("Brave base evidence\nURL: https://example.org/brave"), 0));
+            assertEquals("", fixture.backends.braveSkipReason());
+            assertFalse(fixture.backends.braveLimitActive());
+            var answer = fixture.backends.brave(QUERY, Duration.ofSeconds(2));
+            assertTrue(answer.result().ok());
+            assertEquals("fallback_brave", answer.result().reasonCode());
+            assertEquals(1, answer.result().citations().size());
+            verify(fixture.brave, times(1)).searchWithMeta(QUERY, 8);
+        }
+    }
+
     private Fixture fixture(String mode) {
         var brave = mock(BraveSearchService.class);
         var naver = mock(NaverSearchService.class);

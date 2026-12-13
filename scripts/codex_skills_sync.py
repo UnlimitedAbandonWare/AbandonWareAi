@@ -241,7 +241,8 @@ def apply_skill(source_root, target_root, entry, *, allow_update=True):
         try:
             os.rename(stage, dst_dir)
         except OSError:
-            if backup:
+            shutil.rmtree(stage, ignore_errors=True)
+            if backup and os.path.isdir(backup) and not os.path.exists(dst_dir):
                 os.rename(backup, dst_dir)
             raise
         bad = _hash_mismatch(dst_dir, entry["files"])
@@ -326,7 +327,7 @@ def main(argv=None):
         print("[codex-skills-sync] source not found: %s" % source_root, file=sys.stderr)
         return 2
     requested = _parse_requested(args.skills)
-    want_apply = args.apply and not args.dry_run
+    want_apply = args.apply and not args.dry_run and not args.verify
     if want_apply and args.host == "antigravity" and not args.target:
         print("[codex-skills-sync] Antigravity apply requires an explicit --target", file=sys.stderr)
         return 2

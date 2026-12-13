@@ -1,5 +1,7 @@
 package com.example.lms.service.chat;
 
+import com.example.lms.service.rag.graph.reasoning.ChatRelationEvidenceStep;
+
 import com.example.lms.dto.ChatStreamEvent;
 import com.example.lms.trace.SafeRedactor;
 import jakarta.annotation.PostConstruct;
@@ -740,6 +742,8 @@ public class ChatRunRegistry {
         Run run = exactRun(context);
         if (!isOwner(run, context)) return false;
         var bounded = new java.util.ArrayList<dev.langchain4j.rag.content.Content>();
+        var priorRelationCopies = new java.util.IdentityHashMap<dev.langchain4j.rag.content.Content,
+                dev.langchain4j.rag.content.Content>();
         int chars = 0;
         for (var doc : documents == null ? List.<dev.langchain4j.rag.content.Content>of() : documents) {
             if (doc == null || doc.textSegment() == null || bounded.size() == 8) continue;
@@ -761,8 +765,11 @@ public class ChatRunRegistry {
             for (String key : List.of("verifiedNormative", "verifiedOfficial")) {
                 if ("true".equals(doc.textSegment().metadata().getString(key))) metadata.put(key, "true");
             }
-            bounded.add(dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(body,
-                    dev.langchain4j.data.document.Metadata.from(metadata))));
+            var copy = ChatRelationEvidenceStep.retainedRelationCopy(doc,
+                    dev.langchain4j.data.segment.TextSegment.from(body,
+                            dev.langchain4j.data.document.Metadata.from(metadata)));
+            if (ChatRelationEvidenceStep.isRetainedRelationPassage(doc)) priorRelationCopies.put(copy, doc);
+            bounded.add(copy);
             chars += body.length();
         }
         synchronized (run.gate) {
@@ -770,6 +777,10 @@ public class ChatRunRegistry {
                     || !validOwnerHash(ownerHash) || !ownerHash.equals(run.verifiedOwnerHash)) return false;
             boolean priorValid = scope.equals(run.priorEvidenceScope)
                     && clock.getAsLong() < run.priorEvidenceExpiresAtMillis;
+            bounded.removeIf(candidate -> {
+                var original = priorRelationCopies.get(candidate);
+                return original != null && (!priorValid || run.priorWebEvidence.stream().noneMatch(prior -> prior == original));
+            });
             boolean newlyVerifiedSingleton = newlyVerifiedNormativeEvidence && !reusedPriorEvidence
                     && run.persistedUserMessageId != null && bounded.size() == 1
                     && "true".equals(bounded.get(0).textSegment().metadata().getString("verifiedNormative"));

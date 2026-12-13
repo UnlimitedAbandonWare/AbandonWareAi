@@ -209,8 +209,15 @@ class FreshnessTest(unittest.TestCase):
         # Undo the external-security stub; this store has an explicit fixture gate.
         patch.stopall()
         (self.root/'.secrets').mkdir()
+        self.root.joinpath('.secrets/providers.json').write_text(json.dumps({
+            'version': 1,
+            'values': {
+                'GEMINI_API_KEY': {'value': 'fixture-old'},
+                'GROQ_API_KEY': {'value': 'fixture-retain'},
+            },
+            'baselines': {'desktop': {'GEMINI_API_KEY': 'fixture-old'}},
+        }) + '\n')
         store = SecretStore(self.root, security=lambda root: None)
-        store.sync('desktop', {'GEMINI_API_KEY':'fixture-old','GROQ_API_KEY':'fixture-retain'})
         before = store.path.read_bytes()
         incoming = {'GEMINI_API_KEY':'fixture-new','SONIOX_API_KEY':'fixture-add'}
         planned = refresh(self.root, incoming, apply=False, security=lambda root: None)
@@ -219,7 +226,7 @@ class FreshnessTest(unittest.TestCase):
         changed = refresh(self.root, incoming, apply=True, security=lambda root: None)
         self.assertEqual('updated', changed['status'])
         self.assertEqual('fixture-new', store.load({})['GEMINI_API_KEY'])
-        self.assertEqual('fixture-retain', store.load({})['GROQ_API_KEY'])
+        self.assertNotIn('GROQ_API_KEY', store.load({}))
         self.assertNotIn('fixture-', json.dumps(changed))
 
 

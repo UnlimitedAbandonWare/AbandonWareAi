@@ -104,6 +104,8 @@ COMMIT_NOTE = re.compile(
     re.IGNORECASE,
 )
 EXPERIENCE_FIELDS = {
+    "intent": "designIntent",
+    "constraint": "constraints",
     "pattern": "reusablePatterns",
     "pitfall": "failedApproaches",
     "failed-approach": "failedApproaches",
@@ -162,7 +164,7 @@ def _read_journal(directory, task_id):
         journal = _json_load(data)
     except ValueError:
         raise ck.CheckpointError("journal-unparseable") from None
-    ck.require(journal.get("schemaVersion") == SCHEMA and journal.get("taskId") == task_id,
+    ck.require(isinstance(journal, dict) and journal.get("schemaVersion") == SCHEMA and journal.get("taskId") == task_id,
                "journal-identity-changed")
     return journal
 
@@ -184,13 +186,18 @@ def save(directory, journal):
     staged = directory / (".journal-" + uuid.uuid4().hex + ".tmp")
     try:
         ck.write_json(staged, journal)
+        ck.require(staged.stat().st_size <= 256 * 1024, "journal-oversize")
+        if journal.get("desktopContinuity") and (directory / "journal.json").exists():
+            # Preserve the last *published* generation. Recovery must never promote a staged write.
+            previous = _read_journal(directory, journal["taskId"])
+            ck.write_json(directory / "journal.previous.json", previous)
         os.replace(staged, directory / "journal.json")
     finally:
         staged.unlink(missing_ok=True)
 
 
 @contextmanager
-def _journal_update_lock(directory):
+def _journal_update_lock(directory, timeout=120):
     """Serialize this task's read/modify/replace; process exit releases the lock.
 
     Keep the lock file: unlinking it can split waiting writers across inodes.
@@ -220,7 +227,7 @@ def _journal_update_lock(directory):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             def release():
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 acquire()
@@ -292,7 +299,173 @@ def _note_refs(root, refs, commit):
     return ref_list(root, paths, MAX_REFS), list(dict.fromkeys(commits))
 
 
-def add_note(root, task_id, kind, text, refs, *, commit=None):
+def _desktop_source(root, paths):
+    """Only explicitly scoped source files. Never hash auth/config or follow links."""
+    from agy_dot_relay import fast_file_sha256, fast_git_anchor, tc
+    branch, head = fast_git_anchor(root)
+    hashes = {}
+    for path in paths:
+        ck.require(tc.CHECKOUT_PATH_RE.fullmatch(path), "step-source-path-required")
+        ref_path(root, path)
+        hashes[path] = fast_file_sha256(root, path)
+    return {"branch": branch, "head": head, "files": hashes}
+
+
+def _steps(journal):
+    return {e["step"]["id"]: e["step"] for e in journal["events"] if "step" in e}
+
+
+def _step_record(root, journal, name, state, owner, run_id, paths, after, cycle):
+    for value in [name, owner, *(after or [])]:
+        journal_task_id(value)
+    ck.require(state in ("ACTIVE", "PENDING", "INTERRUPTED", "DONE"), "invalid-step-state")
+    ck.require(paths and set(paths) <= set(journal["plannedScope"]), "step-outside-scope")
+    ck.require(name not in (after or []) and len(after or []) <= MAX_SCOPE, "invalid-dependency")
+    previous = _steps(journal)
+    old = previous.get(name, {})
+    if run_id:
+        journal_task_id(run_id)
+    if old.get("state") in ("ACTIVE", "INTERRUPTED"):
+        ck.require(owner == old["owner"] and run_id == old["runId"]
+                   and state != "PENDING", "preserve-existing-owner-and-run")
+        ck.require(set(paths) == set(old["source"]["files"]) and set(after or []) == set(old["after"]),
+                   "preserve-existing-scope-and-dependencies")
+    ck.require(state != "ACTIVE" or run_id, "active-run-required")
+    ck.require(not (run_id and state == "PENDING"), "pending-run-already-bound")
+    record = {"id": name, "state": state, "owner": owner, "runId": run_id,
+              "after": list(dict.fromkeys(after or [])), "source": _desktop_source(root, paths)}
+    if state == "DONE":
+        journal_task_id(cycle)
+        ck.require(not any(k != name and v.get("cycle") == cycle for k, v in previous.items()),
+                   "checkpoint-already-claimed")
+        record["cycle"] = cycle
+        evidence = _step_evidence(root, journal["taskId"], record)
+        ck.require(evidence is not None, "step-checkpoint-not-current")
+        record["checkpointSha256"] = evidence
+        pins = {dep: previous.get(dep, {}).get("checkpointSha256") for dep in record["after"]}
+        ck.require(all(pins.values()), "unverified-prerequisite")
+        record["prerequisites"] = pins
+    ck.secret_free(json.dumps(record).encode())
+    return record
+
+
+def _step_evidence(root, task_id, step):
+    """Check the entire recorded verification unit, including the pinned receipt."""
+    folder = task_dir(root, task_id) / journal_task_id(step["cycle"])
+    raw = ck.contents(folder / "checkpoint.json")
+    manifest_bytes = ck.contents(folder / "manifest.json")
+    if not raw or not manifest_bytes:
+        return None
+    state, manifest = _json_load(raw), _json_load(manifest_bytes)
+    if state.get("run") != folder.relative_to(root).as_posix():
+        return None
+    paths = step["source"]["files"]
+    targets = manifest["targets"]
+    if not paths or len(targets) != len(paths) or {t["path"] for t in targets} != set(paths):
+        return None
+    if any(_current_evidence(state, manifest, manifest_bytes, root, t)["verificationStatus"] != "PASS"
+           for t in targets):
+        return None
+    return ck.digest(raw)
+
+
+def _read_resume_journal(root, task_id):
+    folder = task_dir(root, task_id)
+    try:
+        return _read_journal(folder, task_id), "CURRENT"
+    except ck.CheckpointError as exc:
+        if str(exc) not in ("journal-missing", "journal-unparseable"):
+            raise
+        raw = ck.contents(folder / "journal.previous.json")
+        ck.require(raw and len(raw) <= 256 * 1024, "previous-journal-unavailable")
+        prior = _json_load(raw)
+        ck.require(prior.get("taskId") == task_id and prior.get("schemaVersion") == SCHEMA,
+                   "previous-journal-identity-changed")
+        return prior, "PREVIOUS_REVIEW_ONLY"
+
+
+def _resume_actions(root, journal, basis, blocked):
+    steps = _steps(journal)
+    action, occupied, reusable = {}, set(), set()
+    for name, step in steps.items():
+        source, state = step["source"], step["state"]
+        paths = source["files"]
+        reason = "RECONCILE"
+        if state in ("ACTIVE", "INTERRUPTED"):
+            reason = "PRESERVE_RUN" if state == "ACTIVE" else "REVIEW_INTERRUPTION"
+        elif basis == "CURRENT" and paths and all(paths.values()) and source.get("head"):
+            try:
+                if source == _desktop_source(root, paths) and set(paths) <= set(journal["plannedScope"]):
+                    pins = {dep: steps.get(dep, {}).get("checkpointSha256") for dep in step["after"]}
+                    if (state == "DONE" and pins == step.get("prerequisites") and all(pins.values())
+                            and step["checkpointSha256"] == _step_evidence(root, journal["taskId"], step)):
+                        reusable.add(name)
+                        reason = "WAIT_DEPENDENCY"
+                    elif state == "PENDING":
+                        reason = "WAIT_DEPENDENCY"
+            except (OSError, ValueError, TypeError, KeyError, ck.CheckpointError):
+                pass
+        if reason != "WAIT_DEPENDENCY":
+            occupied.update(p.casefold() for p in paths)
+        action[name] = {"owner": step["owner"], "runId": step["runId"], "action": reason,
+                        "paths": list(paths), "after": step["after"], "cycle": step.get("cycle"),
+                        "head": source["head"], "state": state}
+    # A proof cannot outlive a changed prerequisite, nor overlap a live writer.
+    passed = set()
+    while True:
+        new = {n for n in reusable - passed if set(steps[n]["after"]) <= passed
+               and not occupied.intersection(p.casefold() for p in action[n]["paths"])}
+        if not new:
+            break
+        passed.update(new)
+    for name in passed:
+        action[name]["action"] = "REUSE_SOURCE_CHECK"
+    for name, row in action.items():
+        if row["action"] != "WAIT_DEPENDENCY" or name in reusable or not set(row["after"]) <= passed:
+            continue
+        paths = {p.casefold() for p in row["paths"]}
+        if occupied & paths:
+            row["action"] = "WAIT_OWNER"
+        elif journal["status"] != "in_progress" or (blocked and row["owner"].casefold() in ("agy", "antigravity", "antigravity_desktop")):
+            row["action"] = "HOLD"
+        else:
+            row["action"] = "CHECK_ADMISSION"
+            occupied.update(paths)
+    return action
+
+
+def resume_plan(root, task_id):
+    """Advisory only. No locks on the hot path, no replay, lease transfer or source restore."""
+    root = ck.root_path(root)
+    journal, basis = _read_resume_journal(root, task_id)
+    experience = _handoff_experience(journal, "NOT_CHECKED")
+    history = experience["agentContinuity"]
+    interruption = journal.get("desktopInterruption", {})
+    from agy_dot_relay import fast_git_anchor, acknowledged_resume
+    current_head = fast_git_anchor(root)[1]
+    handback = bool(interruption and basis == "CURRENT" and acknowledged_resume(root, journal, current_head))
+    actions = _resume_actions(root, journal, basis, bool(interruption) and not handback)
+    for event in journal["events"]:
+        if "step" in event:
+            actions[event["step"]["id"]]["summary"] = event["text"][:240]
+    plan = {"taskId": task_id, "basis": basis, "status": journal["status"],
+            "agent": journal["agent"], "goal": journal["purpose"], "currentHead": current_head,
+            "localHandbackMatches": handback,
+            "intent": (experience["designIntent"] or [None])[-1], "constraints": experience["constraints"],
+            "avoid": history["avoid"], "pattern": history["reuse"], "next": history["nextAction"],
+            "latestCommit": history["latestCommit"], "interruption": interruption,
+            "steps": actions, "reuse": [n for n, r in actions.items() if r["action"] == "REUSE_SOURCE_CHECK"],
+            "ready": [n for n, r in actions.items() if r["action"] == "CHECK_ADMISSION"],
+            "authority": "review-only; check current lease, run status, dependencies and capacity before assignment"}
+    ck.require(current_head == fast_git_anchor(root)[1], "checkout-changed-during-resume")
+    if basis == "CURRENT":
+        ck.require(journal == _read_journal(task_dir(root, task_id), task_id), "journal-changed-during-resume")
+    ck.secret_free(json.dumps(plan, ensure_ascii=False).encode())
+    return plan
+
+
+def add_note(root, task_id, kind, text, refs, *, commit=None, step=None, state=None,
+             owner=None, run_id=None, after=None, cycle=None, conversation_id=None):
     root = ck.root_path(root)
     with _journal_update_lock(task_dir(root, task_id)):
         directory, journal = load(root, task_id)
@@ -312,6 +485,19 @@ def add_note(root, task_id, kind, text, refs, *, commit=None):
         }
         if commits:
             event["commits"] = commits
+        if conversation_id:
+            ck.require(str(uuid.UUID(conversation_id)) == conversation_id.lower(), "invalid-desktop-conversation")
+            ck.require(journal.get("desktopConversation") in (None, conversation_id.lower()) or kind == "recovery",
+                       "conversation-change-requires-owner-recovery")
+            journal["desktopConversation"] = conversation_id.lower()
+            journal["desktopContinuity"] = True
+        if step:
+            event["step"] = _step_record(root, journal, step, state, owner, run_id, paths, after, cycle)
+            journal["desktopContinuity"] = True
+        else:
+            ck.require(not any((state, owner, run_id, after, cycle)), "step-required")
+            if any(line.strip().lower().startswith(("intent:", "constraint:")) for line in text.splitlines()):
+                journal["desktopContinuity"] = True
         journal["events"].append(event)
         save(directory, journal)
     return journal
@@ -505,6 +691,9 @@ def check_close_evidence(root, task_id):
     ck.require(evidence["status"] == "PASS", "journal-close-evidence-" + evidence["status"])
     paths = sorted(row["path"] for row in evidence["files"])
     ck.require(0 < len(paths) <= MAX_SCOPE, "journal-close-target-set")
+    planned = packet.get("plannedScope") or []
+    ck.require(not planned or {p.casefold() for p in paths} == {p.casefold() for p in planned},
+               "journal-close-incomplete-scope")
     command = [sys.executable, "-B", str(Path(__file__).with_name("agent_scope_lease.py")),
                "--root", str(root), "check", "--strict", "--task", task_id]
     for path in paths:
@@ -829,6 +1018,10 @@ def handoff(root, task_id, out=None, write=True, acceptance_refs=None, run_refs=
                                "blocking": "checkpoint-unreadable", "targets": []})
             continue
         rel = str(cycle.parent.relative_to(directory)).replace("\\", "/")
+        if state.get("run") != cycle.parent.relative_to(root).as_posix():
+            unresolved.append({"cycle": rel, "status": "hold",
+                               "blocking": "checkpoint-run-mismatch", "targets": []})
+            continue
         for target in manifest.get("targets", []):
             evidence = _current_evidence(state, manifest, manifest_bytes, root, target, digest_cache)
             row = {
@@ -1082,19 +1275,26 @@ def main():
         def error(self, message):
             self.print_usage(sys.stderr)
             self.exit(2, "%s: error: %s\n" % (self.prog, message) +
-                      "hint: actions = open|note|close|status|list|handoff "
+                      "hint: actions = open|note|close|status|list|handoff|resume "
                       "('show' 없음 -> status). 예: python -B "
                       "scripts/work_journal.py status --task <taskId>\n")
 
     parser = _JournalArgumentParser(
         description=__doc__, epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("open", "note", "close", "status", "list", "handoff"),
+    parser.add_argument("action", choices=("open", "note", "close", "status", "list", "handoff", "resume"),
                         help="저널 동작 ('show' 없음 -> status 사용)")
     parser.add_argument("--root", default=".")
     parser.add_argument("--task", help="Slug for open (auto-suffixed) or exact taskId otherwise")
     parser.add_argument("--task-id", help="Exact taskId for open (no auto-suffix)")
     parser.add_argument("--agent", help="Worker/agent name recorded at open")
+    parser.add_argument("--step", help="note: stable step identifier, scoped to this task")
+    parser.add_argument("--conversation-id", help="note: owner-bound Desktop conversation UUID")
+    parser.add_argument("--owner", help="note: current step owner")
+    parser.add_argument("--state", choices=("PENDING", "ACTIVE", "INTERRUPTED", "DONE"))
+    parser.add_argument("--after", action="append", help="note: prerequisite step, repeatable")
+    parser.add_argument("--run-id", help="note: retain original execution ID")
+    parser.add_argument("--cycle", help="note: verified checkpoint directory for DONE")
     parser.add_argument("--purpose", help="One-line task purpose recorded at open")
     parser.add_argument("--scope", action="append", default=[], help="Planned repo-relative path")
     parser.add_argument("--kind", help="Event kind: " + ",".join(sorted(KINDS)))
@@ -1159,7 +1359,12 @@ def main():
                 pass
         elif args.action == "note":
             ck.require(args.task and args.kind and args.text, "task-kind-text-required")
-            result = add_note(args.root, args.task, args.kind, args.text, args.ref, commit=args.commit)
+            result = add_note(args.root, args.task, args.kind, args.text, args.ref, commit=args.commit,
+                              step=args.step, owner=args.owner, state=args.state, after=args.after,
+                              run_id=args.run_id, cycle=args.cycle, conversation_id=args.conversation_id)
+        elif args.action == "resume":
+            ck.require(args.task, "task-required")
+            result = resume_plan(args.root, args.task)
         elif args.action == "close":
             ck.require(args.task and args.result and args.summary, "task-result-summary-required")
             result = close_journal(args.root, args.task, args.result, args.summary,

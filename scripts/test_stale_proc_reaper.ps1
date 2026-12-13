@@ -322,6 +322,23 @@ try {
     T 'tracked-server-keeps-external-and-live-test-protection' ($tprot.trackedActivity.ContainsKey(3401) -and
         (Get-TickProtectedSet -Procs $tprocs -Cfg $cfg -SelfPid 1 -ListenerPidMap @{} -LiveTestPids @(3300)).trackedActivity.ContainsKey(3300))
     T 'tracked-server-own-listener-keeps-canonical-stop-path' (-not $tprot.trackedActivity.ContainsKey(3700))
+    $bprocs = $tprocs + @(
+        (New-TickProc 4100 9990 'cmd.exe' 'cmd /c aomei-wrap' $old8),
+        (New-TickProc 4101 4100 'ABCore.exe' '"C:\Program Files (x86)\AOMEI\AOMEI Backupper\6.6.0\ABCore.exe"' $old8),
+        (New-TickProc 4102 4101 'powershell.exe' 'powershell -File backup-post.ps1' $old8),
+        (New-TickProc 4103 9989 'VSSVC.exe' 'C:\Windows\System32\vssvc.exe' $old8 0 'NT AUTHORITY\SYSTEM'),
+        (New-TickProc 4104 9988 'Backupper.exe' '"C:\Program Files (x86)\AOMEI\AOMEI Backupper\6.6.0\Backupper.exe"' $old8)
+    )
+    $bprot = Get-TickProtectedSet -Procs $bprocs -Cfg $cfg -SelfPid 1 -ListenerPidMap @{18180 = 3002; 18195 = 3700} -LeasePids @() -LiveTestPids @() -ExternPids @(3400) -GuiPids @(3900)
+    T 'aomei-vss-subtree-and-ancestor-protected' ($bprot.set.ContainsKey(4100) -and $bprot.set.ContainsKey(4101) -and $bprot.set.ContainsKey(4102) -and $bprot.set.ContainsKey(4103) -and $bprot.set.ContainsKey(4104)) ''
+    T 'aomei-vss-structural-and-tracked-activity-protected' ($bprot.structural.ContainsKey(4100) -and $bprot.structural.ContainsKey(4101) -and $bprot.structural.ContainsKey(4102) -and $bprot.structural.ContainsKey(4103) -and $bprot.trackedActivity.ContainsKey(4102)) ''
+    $bprocsOrder = $tprocs + @(
+        (New-TickProc 4200 9987 'Code.exe' 'Code.exe --folder-uri wrap' $old8),
+        (New-TickProc 4201 4200 'ABCore.exe' '"C:\Program Files (x86)\AOMEI\AOMEI Backupper\6.6.0\ABCore.exe"' $old8),
+        (New-TickProc 4202 4201 'powershell.exe' 'powershell -File backup-post-under-code.ps1' $old8)
+    )
+    $bprotOrder = Get-TickProtectedSet -Procs $bprocsOrder -Cfg $cfg -SelfPid 1 -ListenerPidMap @{18180 = 3002; 18195 = 3700} -LeasePids @() -LiveTestPids @() -ExternPids @(3400) -GuiPids @(3900)
+    T 'aomei-under-pattern-ancestor-keeps-tracked-activity-and-structural' ($bprotOrder.structural.ContainsKey(4200) -and $bprotOrder.structural.ContainsKey(4201) -and $bprotOrder.structural.ContainsKey(4202) -and $bprotOrder.trackedActivity.ContainsKey(4200) -and $bprotOrder.trackedActivity.ContainsKey(4201) -and $bprotOrder.trackedActivity.ContainsKey(4202)) ''
     $sampleTime = [datetime]::UtcNow
     $sampleProc = @{ Name='powershell.exe'; KernelModeTime=0L; UserModeTime=0L }
     $brokenHistory = @{ now=$sampleTime; previous=@{ sample=@{ last=$sampleTime.AddMinutes(-30).Ticks; cpu=0L } }; next=@{} }

@@ -15,6 +15,40 @@ from zipfile import ZipFile
 import vibe_chat_autorefresh as auto
 
 
+class CompletionLookupTest(unittest.TestCase):
+    def test_malformed_worker_does_not_block_independent_codex_completion(self):
+        name = 'main/resources/static/js/chat.js'
+        at = datetime.now(timezone.utc)
+        def codex(image):
+            return {'codexRuntime': {'threadHash': 'a' * 64, 'images': {name: image}}, 'atUtc': at.isoformat()}
+        now = at.timestamp()
+        for task, paths in [('b' * 64, 1), (['bad'], [name]), ('b' * 64, [None])]:
+            malformed = {'taskIdHash': task, 'targetPaths': paths, 'atUtc': at.isoformat()}
+            pairs = [(malformed, malformed), (codex('before'), codex('current'))]
+            with self.subTest(paths=paths), TemporaryDirectory() as tmp, \
+                 patch.object(auto, 'released_leases', return_value=iter(pairs)), \
+                 patch.object(auto, 'completed_turns', return_value={'a' * 64: [(now - 1, now + 1)]}):
+                result = auto.verified_source_changes(Path(tmp), {name, 'other'}, {name: 'current'}, now - 5, now + 5)
+                self.assertEqual(result, {name})
+
+    def test_one_release_scan_and_no_session_read_for_unmatched_images(self):
+        name = 'main/resources/static/js/chat.js'
+        moment = datetime.now(timezone.utc)
+        now = moment.timestamp()
+        def record(image):
+            return {'codexRuntime': {'threadHash': 'a' * 64, 'images': {name: image}},
+                    'atUtc': moment.isoformat()}
+        stale = [(record('before'), record('stale')), (record('current'), record('current'))]
+        with TemporaryDirectory() as temp, patch.object(auto, 'released_leases', return_value=iter(stale)) as scan, \
+             patch.object(auto, 'completed_turns', return_value={}) as turns, \
+             patch.object(auto, 'read_source_ready', return_value={}) as ready:
+            result = auto.verified_source_changes(Path(temp), {name}, {name: 'current'}, now - 5, now + 5)
+            self.assertEqual(result, set())
+            scan.assert_called_once()
+            turns.assert_not_called()
+            ready.assert_not_called()
+
+
 class AutoRefreshTest(unittest.TestCase):
     SOURCE = 'main/resources/static/js/chat.js'
     THREAD = 'a' * 64
@@ -35,7 +69,8 @@ class AutoRefreshTest(unittest.TestCase):
         auto.refresh.save(self.verified, {'jar': str(self.jar)})
         self.writer = self.enterContext(patch.object(auto, 'lease_blocks', return_value=False))
         self.turns = self.enterContext(patch.object(auto, 'completed_turns', return_value={}))
-        self.leases = self.enterContext(patch.object(auto, 'lease_images', return_value=[]))
+        # Worker fixtures must exercise the real single-pass lease reader.
+        self.leases = self.enterContext(patch.object(auto, 'lease_images', wraps=auto.lease_images))
         self.build = self.enterContext(patch.object(auto, 'deploy', side_effect=self.fake_build))
 
     def fake_build(self, root, target, signature, tickets, attempt_id=None):
@@ -54,6 +89,15 @@ class AutoRefreshTest(unittest.TestCase):
 
     def tick(self):
         return auto.tick(self.root, self.state, now=self.epoch + 50)
+
+    def test_matching_lease_is_rechecked_after_idle_tick_including_deletion(self):
+        self.source.unlink()
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.turns.assert_not_called()
+        self.completion()
+        self.assertEqual(self.tick()['status'], 'PASS')
+        self.turns.assert_called_once()
+        self.build.assert_called_once()
 
     def test_first_install_and_read_only_turn_never_build(self):
         self.completion()
@@ -611,6 +655,19 @@ class AutoRefreshTest(unittest.TestCase):
         self.completion()
         self.assertEqual(self.tick()['status'], 'PASS')
 
+    def test_scheduled_pythonw_skips_tty_but_keeps_redirected_output(self):
+        for terminal in (True, False):
+            stdout = io.StringIO()
+            stdout.isatty = lambda: terminal
+            with patch.object(auto, 'STATE', self.state), patch.object(auto.refresh, 'ROOT', self.root), \
+                 patch.object(sys, 'argv', ['vibe_chat_autorefresh.py', 'tick']), \
+                 patch.object(sys, 'executable', 'pythonw.exe'), contextlib.redirect_stdout(stdout):
+                self.assertEqual(auto.main(), 1)
+            if terminal:
+                self.assertEqual(stdout.getvalue(), '')
+            else:
+                self.assertEqual(json.loads(stdout.getvalue())['status'], 'DEV_BASELINE_UNAVAILABLE')
+
     def test_scheduled_tick_refuses_main_only_baseline(self):
         stdout = io.StringIO()
         with patch.object(auto, 'STATE', self.state), \
@@ -1120,6 +1177,74 @@ class PinnedReleaseTest(unittest.TestCase):
 
 
 class TurnEvidenceTest(unittest.TestCase):
+    def test_dev_waits_for_complete_line_and_isolates_decoder_exhaustion(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            log = root / 'fixture.jsonl'
+            turn = '00000001-1111-1111-1111-111111111111'
+            meta = {'turn_id': turn, 'root_turn_id': turn}
+            start = json.dumps(self.event('task_started', meta, 100))
+            context = json.dumps({'type': 'turn_context', 'payload': {**meta, 'cwd': str(root)}})
+            end = json.dumps(self.event('task_complete', meta, 120))
+            malformed = '[' * 1500 + '"turn_context"' + ']' * 1500
+            prefix = start + '\n' + context + '\n' + ' ' * 600 + '\n'
+            with patch.object(auto, 'TAIL_BYTES', len(end) + 16):
+                for bad in ('', malformed + '\n'):
+                    with self.subTest(malformed=bool(bad)):
+                        log.write_bytes((bad + prefix + end).encode())
+                        self.assertEqual(auto.turns_in_file(log, root, 90, recover_start=True), [])
+                        with log.open('ab') as stream:
+                            stream.write(b'\n')
+                        self.assertEqual(auto.turns_in_file(log, root, 90, recover_start=True), [(100, 120)])
+                with patch.object(auto, 'MAX_TURN_LINE_BYTES', 512):
+                    self.assertEqual(auto.turns_in_file(log, root, 90, recover_start=True), [])
+
+    def test_dev_recovers_only_recent_root_completions_across_tail(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            folder = root / 'sessions/2026/12/12'
+            folder.mkdir(parents=True)
+            thread = '11111111-2222-3333-4444-555555555555'
+            owner = auto.hashlib.sha256(thread.encode()).hexdigest()
+            log = folder / f'rollout-fixture-{thread}.jsonl'
+            now = int(time.time())
+            names = {i: f'main/java/C{i}.java' for i in range(9)}
+            turns = [f'{i:08d}-1111-1111-1111-111111111111' for i in names]
+
+            def row(i, kind, at=0):
+                meta = {'turn_id': turns[i], 'root_turn_id': turns[0] if i == 4 else turns[i]}
+                event = self.event(kind, meta, now + at)
+                if kind == 'turn_context':
+                    event = {'type': kind, 'payload': {**meta, 'cwd': str(root / 'other' if i == 3 else root)}}
+                return json.dumps(event) + '\n'
+
+            prefix = ''.join(row(i, 'task_started', -120 + 10 * i) + row(i, 'turn_context') for i in names)
+            prefix += row(1, 'turn_aborted', -104) + row(5, 'task_complete', -64)
+            # The tail begins inside the last context. Two valid turns share one scan.
+            tail = row(2, 'turn_aborted', -95) + ''.join(
+                row(i, 'task_complete', -113 + 10 * i) for i in (0, 1, 2, 3, 4, 7, 8))
+            log.write_bytes((prefix + tail + row(6, 'task_complete', -53)[:-20]).encode())
+            length = log.stat().st_size - len(prefix.encode()) + 16
+            current = {name: 'new' for name in names.values()}
+            # Disjoint time intervals bind each released lease to one root turn.
+            spans = [(owner, now - 118 + 10 * i, now - 116 + 10 * i,
+                      {name.lower(): 'old'}, {name.lower(): 'stale' if i == 7 else 'new'})
+                     for i, name in names.items()]
+            with patch.object(auto, 'SESSIONS', root / 'sessions'), patch.object(auto, 'TAIL_BYTES', length), \
+                 patch.object(auto, 'lease_images', return_value=spans):
+                def check(target, cutoff=now - 150):
+                    return auto.verified_source_changes(root, set(current), current, cutoff, now, target)
+                with patch.object(auto, 'turn_lines', wraps=auto.turn_lines) as scan:
+                    self.assertEqual(check('dev'), {names[0], names[8]})
+                    self.assertEqual(scan.call_count, 2)
+                self.assertEqual(check('main'), set())
+                self.assertEqual(check('dev', now - 3), set())
+                self.assertEqual(auto.turns_in_file(log, root, now - 150, exact_turn=turns[0]), [])
+                with patch.object(auto, 'TURN_LOOKBACK_BYTES', length + 20):
+                    self.assertEqual(check('dev'), set())
+                log.write_bytes((prefix + row(0, 'turn_aborted', -114) + tail).encode())
+                self.assertEqual(check('dev'), {names[8]})
+
     def test_lease_blocker_summary_counts_overlap_classes_without_owner_or_path_leak(self):
         future = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
         rows = [

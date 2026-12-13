@@ -42,7 +42,8 @@ public class JevRetrievalGateHandler implements RetrievalHandler {
                 && "true".equalsIgnoreCase(env.getProperty("demo.jev.choice.enabled","false"))
                 && "true".equalsIgnoreCase(env.getProperty("demo.jev.prefetch.enabled","false"))
                 && (Set.of("on","shadow").contains(env.getProperty("demo.jev.seams.search-need","off"))
-                    || Set.of("on","shadow").contains(env.getProperty("demo.jev.seams.complexity","off")));
+                    || Set.of("on","shadow").contains(env.getProperty("demo.jev.seams.complexity","off"))
+                    || Set.of("on","shadow").contains(env.getProperty("demo.jev.seams.selfask-axes","off")));
     }
     @Override public void handle(Query query, List<Content> accumulator) {
         // A parent focus/cue request owns its reservation and revision. Never mint main authority for it.
@@ -119,14 +120,27 @@ public class JevRetrievalGateHandler implements RetrievalHandler {
             if(!state.matches(query)) { state.stale=true; state.owner.advisor.discard(state.handle); }
             return;
         }
+        var md=QueryUtils.metadata(query);
+        if(!bool(md,"forceSelfAsk",false) && !"SELF_ASK".equalsIgnoreCase(String.valueOf(md.getOrDefault("executionMode","")))
+                && !bool(md,"contradiction",false) && !bool(md,"ambiguous",false) && !bool(md,"multiHop",false)
+                && OrchestrationGate.isCasualOrSelfContainedQuery(query.text(),md)) {
+            TraceStore.putInternal("rag.jev.searchNeed.reasonCode","skipped_casual_or_self_contained");
+            TraceStore.put("selfask.jev.decisionReason","skipped_casual_or_self_contained");
+            TraceStore.put("selfask.exploration.status","SKIPPED_CASUAL_OR_SELF_CONTAINED");
+            TraceStore.put("selfask.exploration.axes","NONE");
+            return;
+        }
         state.key=new QuestionKey(UUID.randomUUID(),0,SafeRedactor.hashValue(query.text()));
         boolean privacyAtSubmission=state.privacyAllowed();
         state.admission=new DecisionAdmission(()->!state.budget.cancelled() && state.run.admitCall(()->{})
                 && (!privacyAtSubmission || state.dispatchPrivacyAllowed()),state.deadline,privacyAtSubmission);
         state.scope=JevDecisionScope.bind("main",state.key,state.admission);
+        List<ChoiceQuestion> batched=Set.of("on","shadow").contains(state.owner.env.getProperty("demo.jev.seams.selfask-axes","off"))
+                ?List.of(JevChoiceAdvisor.WEB_NEED,JevChoiceAdvisor.COMPLEXITY,JevChoiceAdvisor.SELF_ASK_AXES)
+                :List.of(JevChoiceAdvisor.WEB_NEED,JevChoiceAdvisor.COMPLEXITY);
         // The registry admission callback is short: submit only, never await the remote result under its lock.
         boolean admitted=state.run.admitCall(()->state.handle=state.owner.advisor.prefetch(
-                state.key,"main",query.text(),List.of(JevChoiceAdvisor.WEB_NEED,JevChoiceAdvisor.COMPLEXITY),state.admission));
+                state.key,"main",query.text(),batched,state.admission));
         if(!admitted)throw new CancellationException("request_cancelled");
     }
     private static State observed(Query query) {
@@ -152,7 +166,8 @@ public class JevRetrievalGateHandler implements RetrievalHandler {
         var complexity = complexityOn(state) ? com.example.lms.service.rag.JevComplexityClassifier
                 .acceptedLevel(observation(state,"complexity")) : java.util.Optional
                 .<com.example.lms.service.rag.QueryComplexityGate.Level>empty();
-        if(adjusted==baseline && complexity.isEmpty())return query;
+        var axesChoice = selfAskAxesOn(state) ? acceptedAxesChoice(observation(state,"selfAskAxes")) : Optional.<String>empty();
+        if(adjusted==baseline && complexity.isEmpty() && axesChoice.isEmpty())return query;
         Map<String,Object> hints=new LinkedHashMap<>();
         if(adjusted!=baseline && !adjusted.shouldSearch()) {
             hints.put("allowWeb",false);hints.put("useWebSearch",false);hints.put("retrieval.web.enabled",false);
@@ -164,11 +179,24 @@ public class JevRetrievalGateHandler implements RetrievalHandler {
         if(complexity.isPresent()) {
             var level=complexity.get();
             if(!state.complexityAssessed)recordComplexity(level,level,"jev");
-            if(level!=com.example.lms.service.rag.QueryComplexityGate.Level.COMPLEX)hints.put("enableSelfAsk",false);
+            if(level!=com.example.lms.service.rag.QueryComplexityGate.Level.COMPLEX)hints.put("selfAskNeeded",false);
             if(level==com.example.lms.service.rag.QueryComplexityGate.Level.SIMPLE)hints.put("enableAnalyze",false);
             if(!bool(md,"allowWeb",true) || !bool(md,"retrieval.web.enabled",true) || !bool(md,"useWebSearch",true)) {
                 hints.put("enableSelfAsk",false);hints.put("enableAnalyze",false);
             }
+        }
+        if(axesChoice.isPresent() && bool(md,"allowWeb",true) && bool(md,"useWebSearch",true)) {
+            boolean highRiskOrConflict = bool(md,"contradiction",false)
+                    || bool(md,"multiHop",false)
+                    || bool(md,"ambiguous",false);
+            String effectiveAxes = highRiskOrConflict && !"FULL_TRIAD".equals(axesChoice.get())
+                    ? "FULL_TRIAD" : axesChoice.get();
+            hints.put("selfask.selectedAxes", effectiveAxes);
+            if("NONE".equals(effectiveAxes)) hints.put("selfAskNeeded", false);
+            else hints.put("selfAskNeeded", true);
+            TraceStore.put("selfask.jev.selectedAxes", effectiveAxes);
+            TraceStore.put("selfask.jev.decisionReason", "jev_applied");
+            TraceStore.put("selfask.exploration.axes", normalizeTraceAxes(effectiveAxes));
         }
         state.appliedQuery=QueryUtils.rebuild(query,query.text());
         QueryUtils.mergeMetadata(state.appliedQuery,hints);
@@ -177,6 +205,23 @@ public class JevRetrievalGateHandler implements RetrievalHandler {
     private static boolean complexityOn(State state) {
         return "on".equals(new JevSurfacePolicy(state.owner.env).resolve("main").mode())
                 && "on".equals(state.owner.env.getProperty("demo.jev.seams.complexity","off"));
+    }
+    private static boolean selfAskAxesOn(State state) {
+        return "on".equals(new JevSurfacePolicy(state.owner.env).resolve("main").mode())
+                && "on".equals(state.owner.env.getProperty("demo.jev.seams.selfask-axes","off"));
+    }
+    private static Optional<String> acceptedAxesChoice(ChoiceObservation obs) {
+        if(obs==null || !obs.schemaValid() || !obs.confidenceAccepted() || obs.choice()==null) return Optional.empty();
+        return JevChoiceAdvisor.SELF_ASK_AXES.criteria().containsKey(obs.choice()) ? Optional.of(obs.choice()) : Optional.empty();
+    }
+    private static String normalizeTraceAxes(String raw) {
+        return switch (raw == null ? "" : raw) {
+            case "POSITIVE_ONLY" -> "POSITIVE";
+            case "POSITIVE_NEGATIVE" -> "POSITIVE_NEGATIVE";
+            case "COUNTER_FOCUS" -> "POSITIVE_COUNTEREXAMPLE";
+            case "FULL_TRIAD" -> "FULL_TRIAD";
+            default -> "NONE";
+        };
     }
     /** One dynamic classification for the request; failed observations delegate to the existing gate once. */
     static com.example.lms.service.rag.QueryComplexityGate.Level complexityLevel(Query query,

@@ -6,25 +6,163 @@ A recommendation never changes campaign ownership.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
 import re
+import stat
 from typing import Any
 
 COMMANDER_THRESHOLD_PCT = 30
 CARBON = "gemini-4-carbon"
 HYDROGEN = "gemini-4-hydrogen"
 CODEX_SOL = "gpt-6.2-sol"
+NEON_EXCLUDED_TAG = "excluded:neon"
+HYDROGEN_SOFT_BUDGET_RATIO = 0.25
+STANDING_DEFAULT_SOL = 2
+STANDING_RESERVED_VERIFIER = 1
+CAMPAIGN_MAX_SOL = 5
+STANDING_MAX_DEVIN = 20
 OBSERVATION_SOURCES = ("official-usage", "official-picker", "local-receipt")
-_NEON_EFFORT = r"low|medium|high|xhigh|extra(?:[-_ ]high)?"
+_NEON_NON_MODEL_SUFFIX = r"postgres|postgresql|db|database|sql|serverless|pool|branch|tech|driver|storage"
 _EXCLUDED_NATIVE_MODEL = re.compile(
-    r"(?:^|[:/])gemini[-_ ]4[-_ ]neon(?:$|[-_ .(])"
-    rf"|^agy:neon(?:[-_ ](?:(?:{_NEON_EFFORT})|\((?:{_NEON_EFFORT})\)))?$",
+    r"(?:^|[:/\s])gemini[-_ ]4[-_ ]neon(?:$|[-_ .(\s])"
+    rf"|(?:^|[:/\s])(?:(?:agy|antigravity|google|gemini):)*neon"
+    rf"(?![-_ .:/](?:{_NEON_NON_MODEL_SUFFIX})(?:$|[-_ .)\s]))"
+    r"(?:$|[-_ .(\s])",
+    re.IGNORECASE,
+)
+_CARBON_MODEL_RE = re.compile(r"(?:^|[:/\s])(?:gemini[-_ ]4[-_ ])?carbon(?:$|[-_ .(\s])", re.IGNORECASE)
+_HYDROGEN_MODEL_RE = re.compile(r"(?:^|[:/\s])(?:gemini[-_ ]4[-_ ])?hydrogen(?:$|[-_ .(\s])", re.IGNORECASE)
+_SETTINGS_BLOCK_RE = re.compile(r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>", re.DOTALL | re.IGNORECASE)
+_MODEL_SELECTION_RE = re.compile(
+    r"changed\s+setting\s+`?Model\s+Selection`?\s+from\s+.*?\s+to\s+([^.\r\n<]+)",
     re.IGNORECASE,
 )
 
 
 def native_model_excluded(*identifiers: str) -> bool:
-    """Match retired native Gemini model IDs, including historical capability aliases."""
+    """Match retired native Gemini Neon model IDs across all 5 paths without matching neon-postgres."""
     return any(_EXCLUDED_NATIVE_MODEL.search(str(value or "").strip()) for value in identifiers)
+
+
+def normalize_native_model_selection(raw: Any) -> str | None:
+    """Normalize an observed native model selection to CARBON, HYDROGEN, NEON_EXCLUDED_TAG, or None."""
+    text = str(raw or "").strip()
+    if not text or text.lower() in {"none", "auto", "default", "unknown"}:
+        return None
+    if text.lower() == NEON_EXCLUDED_TAG:
+        return NEON_EXCLUDED_TAG
+    if native_model_excluded(text, f"agy:{text}"):
+        return NEON_EXCLUDED_TAG
+    if _CARBON_MODEL_RE.search(text):
+        return CARBON
+    if _HYDROGEN_MODEL_RE.search(text):
+        return HYDROGEN
+    return None
+
+
+def _extract_envelope_model_event(raw_prompt: Any) -> tuple[bool, str | None]:
+    """Extract SDK <USER_SETTINGS_CHANGE> strictly AFTER the final </USER_REQUEST>, returning (has_event, model)."""
+    text = str(raw_prompt or "")
+    close_tag = "</USER_REQUEST>"
+    open_idx = text.find("<USER_REQUEST>")
+    close_idx = text.rfind(close_tag)
+    if open_idx == -1 or close_idx == -1 or close_idx < open_idx:
+        return False, None
+    trailer = text[close_idx + len(close_tag):]
+    has_event = False
+    selected: str | None = None
+    for block in _SETTINGS_BLOCK_RE.findall(trailer):
+        for match in _MODEL_SELECTION_RE.finditer(block):
+            has_event = True
+            selected = normalize_native_model_selection(match.group(1).strip())
+    return has_event, selected
+
+
+def extract_envelope_model_selection(raw_prompt: Any) -> str | None:
+    """Extract SDK <USER_SETTINGS_CHANGE> strictly AFTER the final </USER_REQUEST> to block prompt spoofing."""
+    _, selected = _extract_envelope_model_event(raw_prompt)
+    return selected
+
+
+def _is_safe_regular_file(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def extract_transcript_model_signals(transcript_path: Path, *, max_tail_bytes: int = 65536) -> dict[str, str | None]:
+    """Read newline-complete records from a canonical Desktop transcript for selected vs runtime model."""
+    out: dict[str, str | None] = {"selectedModel": None, "observedModel": None, "rawObservedModel": None}
+    if not _is_safe_regular_file(transcript_path):
+        return out
+    try:
+        size = transcript_path.stat().st_size
+        offset = max(0, size - max(4096, int(max_tail_bytes)))
+        with open(os.fspath(transcript_path), "rb") as fh:
+            if offset > 0:
+                fh.seek(offset)
+            chunk = fh.read(max_tail_bytes + 4096)
+    except OSError:
+        return out
+    if not chunk.endswith((b"\n", b"\r")):
+        chunk = chunk.rsplit(b"\n", 1)[0] if b"\n" in chunk else b""
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    explicit_selected: str | None = None
+    if offset > 0:
+        try:
+            with open(os.fspath(transcript_path), "rb") as fh:
+                remaining = offset
+                for raw_line in fh:
+                    if remaining <= 0:
+                        break
+                    remaining -= len(raw_line)
+                    if not raw_line.endswith((b"\n", b"\r")):
+                        continue
+                    if b"USER_SETTINGS_CHANGE" not in raw_line or not raw_line.strip().startswith(b"{"):
+                        continue
+                    try:
+                        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if (isinstance(rec, dict) and rec.get("source") == "USER_EXPLICIT"
+                            and rec.get("type") == "USER_INPUT" and isinstance(rec.get("content"), str)):
+                        has_ev, env_sel = _extract_envelope_model_event(rec["content"])
+                        if has_ev:
+                            explicit_selected = env_sel
+                            out["selectedModel"] = env_sel
+        except OSError:
+            pass
+    for raw_line in lines:
+        if not raw_line.strip().startswith(b"{"):
+            continue
+        try:
+            rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        src, rtype = rec.get("source"), rec.get("type")
+        if src == "MODEL" and rtype == "PLANNER_RESPONSE" and isinstance(rec.get("model"), str):
+            raw_m = rec["model"].strip()
+            norm_m = normalize_native_model_selection(raw_m)
+            out["rawObservedModel"] = raw_m
+            out["observedModel"] = norm_m
+            if norm_m is not None and explicit_selected is None:
+                out["selectedModel"] = norm_m
+        elif src == "USER_EXPLICIT" and rtype == "USER_INPUT" and isinstance(rec.get("content"), str):
+            has_ev, env_sel = _extract_envelope_model_event(rec["content"])
+            if has_ev:
+                explicit_selected = env_sel
+                out["selectedModel"] = env_sel if env_sel is not None else out["observedModel"]
+    return out
 
 
 def default_orchestrator_pair() -> dict[str, str]:
@@ -65,15 +203,44 @@ def _remaining_pct(observation: dict) -> int | float | None:
     return min(valid, default=None)
 
 
+def _build_standing_allocation(owner: str, operating_profile: str, hydrogen_allowed: bool) -> dict[str, Any]:
+    return {
+        "codexRole": "main-commander" if owner == "codex" else "sub-dealer",
+        "agyRole": (
+            "main-commander" if owner == "agy"
+            else ("sub-dealer-selective" if operating_profile == "HYDROGEN_SUBDEALER" and hydrogen_allowed else "paused")
+        ),
+        "sol62Default": STANDING_DEFAULT_SOL,
+        "sol62VerifierReserved": STANDING_RESERVED_VERIFIER,
+        "sol62CampaignMax": CAMPAIGN_MAX_SOL,
+        "devinMax": STANDING_MAX_DEVIN,
+        "offloadBias": "aggressive_devin_sol" if owner == "codex" else "balanced",
+    }
+
+
 def evaluate_native_policy(
     observation: dict | None = None, *, current_commander: str = "agy",
-    safe_boundary: bool = False, bounded_work: bool = False, now: datetime | None = None,
-    observed_now: bool = False,
+    safe_boundary: bool = False, bounded_work: bool = False,
+    selected_model: str | None = None, observed_model: str | None = None,
+    now: datetime | None = None, observed_now: bool = False,
 ) -> dict[str, Any]:
-    """Use the most limiting valid observed window and keep the owner while usage is unknown."""
+    """Resolve model selection, observed remaining quota, hysteresis, and 5-path Neon exclusion."""
     if current_commander not in ("agy", "codex"):
         raise ValueError("unknown-native-commander")
     obs = _current_observation(observation, now or datetime.now(timezone.utc), observed_now)
+    raw_sel = selected_model if selected_model is not None else obs.get("selectedModel")
+    raw_obs = observed_model if observed_model is not None else obs.get("observedModel")
+    sel_norm = normalize_native_model_selection(raw_sel)
+    obs_norm = normalize_native_model_selection(raw_obs)
+    neon_blocked = (
+        sel_norm == NEON_EXCLUDED_TAG
+        or obs_norm == NEON_EXCLUDED_TAG
+        or native_model_excluded(str(raw_sel or ""), str(raw_obs or ""))
+    )
+    eff_selected = None if sel_norm == NEON_EXCLUDED_TAG else sel_norm
+    eff_observed = None if obs_norm == NEON_EXCLUDED_TAG else obs_norm
+    active_native = eff_selected if eff_selected is not None else eff_observed
+
     remaining = _remaining_pct(obs)
     carbon = obs.get("carbonAvailable")
     hydrogen = obs.get("hydrogenAvailable")
@@ -83,14 +250,19 @@ def evaluate_native_policy(
     owner = current_commander
     if exhausted:
         owner, reason = "codex", "shared_gemini_exhausted"
+    elif neon_blocked:
+        owner, reason = "codex", "neon_excluded_codex_takeover"
     elif carbon is False:
         owner, reason = "codex", "carbon_unavailable"
+    elif active_native == HYDROGEN:
+        owner = "codex"
+        reason = "hydrogen_selected_codex_commander" if hydrogen_allowed else "hydrogen_unavailable"
     elif remaining is None:
         reason = "quota_unknown"
     elif remaining < COMMANDER_THRESHOLD_PCT:
         owner, reason = "codex", "quota_below_threshold"
     elif owner == "codex":
-        if safe_boundary and carbon is True:
+        if safe_boundary and carbon is True and active_native != HYDROGEN:
             owner, reason = "agy", "quota_recovered_safe_boundary"
         else:
             reason = "retain_codex_until_safe_recovery"
@@ -98,12 +270,41 @@ def evaluate_native_policy(
         reason = "quota_above_or_at_threshold"
 
     model = CARBON if owner == "agy" else CODEX_SOL
-    if bounded_work and hydrogen_allowed and (owner == "agy" or hydrogen is True):
+    if (
+        bounded_work
+        and hydrogen_allowed
+        and not neon_blocked
+        and active_native != CARBON
+        and (owner == "agy" or hydrogen is True or active_native == HYDROGEN)
+    ):
         model = HYDROGEN
+    executor_model = (
+        HYDROGEN if (bounded_work and hydrogen_allowed and not neon_blocked) else model
+    )
+    if owner == "agy":
+        operating_profile = "CARBON_LEAD"
+        soft_budget_ratio = 1.0
+    elif hydrogen_allowed and not neon_blocked and (
+        active_native == HYDROGEN or carbon is False
+        or (remaining is not None and 0 < remaining < COMMANDER_THRESHOLD_PCT) or bounded_work
+    ):
+        operating_profile = "HYDROGEN_SUBDEALER"
+        soft_budget_ratio = HYDROGEN_SOFT_BUDGET_RATIO
+    else:
+        operating_profile = "CODEX_PRIMARY"
+        soft_budget_ratio = 0.0 if not hydrogen_allowed else HYDROGEN_SOFT_BUDGET_RATIO
     return {
         "recommendedCommander": owner,
         "remainingPct": remaining,
         "requestedModel": model,
+        "recommendedExecutorModel": executor_model,
         "hydrogenAllowed": hydrogen_allowed,
         "reason": reason,
+        "operatingProfile": operating_profile,
+        "selectedModel": eff_selected,
+        "observedModel": eff_observed,
+        "neonExcluded": neon_blocked,
+        "agySoftBudgetRatio": soft_budget_ratio,
+        "budgetAssumptionKind": "conservative_soft_estimate_observed_usage_first",
+        "standingAllocation": _build_standing_allocation(owner, operating_profile, hydrogen_allowed),
     }

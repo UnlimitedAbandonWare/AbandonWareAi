@@ -257,7 +257,14 @@
     return Number.isSafeInteger(count) && count >= 0 && count <= 1000000 ? count : null;
   }
 
+  function rowIsUnobservedRoute(row) {
+    const id = String(row?.id ?? row?.name ?? row?.type ?? '').toLowerCase();
+    const status = String(row?.status ?? '').toLowerCase();
+    return id === 'route' && row.reason === 'route_unobserved' && (status === 'warn' || status === 'warning');
+  }
+
   function rowStateFromStatus(row) {
+    if (rowIsUnobservedRoute(row)) return 'unseen';
     const explicit = validAssemblyState(row?.state);
     if (explicit !== 'unseen') return explicit;
     const token = String(row?.status ?? row?.streamStatus ?? row?.phase ?? '').toLowerCase();
@@ -428,7 +435,7 @@
     }
   }
 
-  function overlayLiveTransformerRows(blocks, rows, laneTokens) {
+  function overlayLiveTransformerRows(blocks, rows, laneTokens, routeUnobserved) {
     let compressionState = 'unseen';
     for (const [lane, token] of Object.entries(laneTokens)) {
       const state = stateFromLaneToken(token);
@@ -441,7 +448,7 @@
       const state = rowStateFromStatus(row);
       if (!id || state === 'unseen') continue;
       if (id === 'intake') {
-        if (state !== 'detached_failed') setBlockState(blocks, 'plan', state);
+        if (!routeUnobserved && state !== 'detached_failed') setBlockState(blocks, 'plan', state);
       } else if (id === 'plan' || id === 'route') {
         setBlockState(blocks, 'plan', state);
       } else if (id === 'retrieve') {
@@ -452,7 +459,9 @@
         compressionState = mergeAssemblyState(compressionState, state === 'docked' ? 'compressed' : state);
       } else if (id === 'rerank' || id === 'dpp') {
         const rawDone = ['done', 'complete', 'completed', 'ok'].includes(String(row?.status ?? row?.streamStatus ?? '').toLowerCase());
-        setBlockState(blocks, 'fusion', (state === 'docked' || rawDone) ? 'reranked' : state);
+        const fusionOnly = String(row?.reason ?? '').startsWith('fusion:');
+        const completedState = fusionOnly ? 'docked' : 'reranked';
+        setBlockState(blocks, 'fusion', (state === 'docked' || rawDone) ? completedState : state);
       } else if (id === 'compose' || id === 'prompt' || id === 'context') {
         setBlockState(blocks, 'fusion', state);
       } else if (id === 'model' || id === 'llm' || id === 'harmony' || id === 'cfvm') {
@@ -475,10 +484,12 @@
     return view?.items?.get?.(key)?.dataset?.state || 'unseen';
   }
 
-  function overlayProgressView(blocks, view, routeId) {
+  function overlayProgressView(blocks, view, routeId, routeUnobserved) {
     if (!view) return;
-    if (view.phase || view.step) setBlockState(blocks, 'plan', 'active');
-    if (progressItemState(view, 'strategy') === 'observed') setBlockState(blocks, 'plan', 'docked');
+    if (!routeUnobserved) {
+      if (view.phase || view.step) setBlockState(blocks, 'plan', 'active');
+      if (progressItemState(view, 'strategy') === 'observed') setBlockState(blocks, 'plan', 'docked');
+    }
     const searchState = progressItemState(view, 'search');
     const searchOutcome = view.bubble?.dataset?.waitSearchOutcome;
     if ((searchState === 'active' || searchState === 'observed')
@@ -520,13 +531,6 @@
       const after = finiteCount(comp?.after);
       if (before !== null && after !== null && after < before) return true;
     }
-    return false;
-  }
-
-  function rerankObserved(projection, blocks) {
-    const fusion = blockById(blocks, 'fusion');
-    if (fusion?.state === 'reranked') return true;
-    if (projection?.fusion && ['RRF', 'WEIGHTED_RRF', 'SOFTMAX'].includes(projection.fusion.method)) return true;
     return false;
   }
 
@@ -651,9 +655,10 @@
     const rows = legacy ? [] : liveRowsFrom(liveSignal, assembly);
     const laneTokens = laneTokensFromLiveRows(rows);
     if (!legacy) {
+      const routeUnobserved = !routeId && rows.some(rowIsUnobservedRoute);
       overlayCanonicalAssembly(blocks, assembly);
-      overlayLiveTransformerRows(blocks, rows, laneTokens);
-      if (context === 'live') overlayProgressView(blocks, view, routeId);
+      overlayLiveTransformerRows(blocks, rows, laneTokens, routeUnobserved);
+      if (context === 'live') overlayProgressView(blocks, view, routeId, routeUnobserved);
     }
     applyRouteAdaptation(blocks, routeId, view?.retrievalSkipped === true);
     if (!legacy) blocks.push(...providerBlocksFor(projection, liveSignal, routeId));
@@ -665,7 +670,7 @@
     if (graphNoEvidence && graph && graph.state === 'graph_linked') { graph.state = 'active'; graph.evidenceState = 'active'; }
     const graphLinked = !graphNoEvidence && (graph?.state === 'graph_linked' || projection?.lanes?.graph?.activated === true || (graph?.state === 'fallback_active' && laneTokens.graph === 'fallback'));
     const compressed = compressionObserved(projection, blocks);
-    const reranked = rerankObserved(projection, blocks);
+    const reranked = blockById(blocks, 'fusion')?.state === 'reranked';
     if (graphLinked && graph && graph.state === 'active') graph.state = 'graph_linked';
     assignDockSequence(blocks);
     for (const block of blocks) {

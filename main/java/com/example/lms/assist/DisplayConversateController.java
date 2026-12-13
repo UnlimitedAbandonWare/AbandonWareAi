@@ -769,7 +769,9 @@ public class DisplayConversateController {
         boolean focusProducer=novaFocus!=null&&b.relayChannel!=null&&Objects.equals(client,b.producerClient)&&producer(b).equals(relay.active(b.relayChannel));
         // 듀얼 촬영: standalone에서는 같은 owner의 어떤 기기도 명령을 본다. 각 기기는 자기 source 슬롯만 claim·집행한다.
         boolean focusControlVisible=focusProducer||(b.standalone&&b.relayChannel!=null&&novaFocus!=null);
-        var view=new View(s.assistId(),s.epoch(),s.state(),publicReason(s.reason()),s.version(),card,s.diagnostics().requestId(),s.metrics().inFlight()>0||s.metrics().queueLength()>0,s.state().equals("RUNNING"),audioEnabled&&asr!=null&&asr.available(),s.audio().state(),"phone_voice".equals(s.diagnostics().inputPath())?s.diagnostics().requestId():null,
+        boolean pendingDecision="CUE_PENDING".equals(s.reason())||"QUESTION".equals(s.reason());
+        boolean processing=pendingDecision?s.requestPending():s.metrics().inFlight()>0||s.metrics().queueLength()>0;
+        var view=new View(s.assistId(),s.epoch(),s.state(),publicReason(s.reason(),processing),s.version(),card,s.diagnostics().requestId(),processing,s.state().equals("RUNNING"),audioEnabled&&asr!=null&&asr.available(),s.audio().state(),"phone_voice".equals(s.diagnostics().inputPath())?s.diagnostics().requestId():null,
                 caption,caption==null?0:Math.max(0,caption.expiresAt()-now),card==null?0:Math.max(0,card.expiresAt()-now),sessions.hintsEnabled(b.owner,b.id),caller.equals(b.owner)?(b.standalone?"STANDALONE":"DISPLAY"):"PHONE",b.phoneOwner!=null,b.pendingPhone!=null,b.confirmation,"finished".equals(s.audio().runtime().get("stopReason")),asr==null?540000:asr.renewAfterMs(),b.standalone?testStatus(b,s,client):null,foldFocus(b,s),focusProducer,
                 focusControlVisible?novaFocus.snapshotCommand(b.owner,b.id,s.epoch(),now):null,
                 caller.equals(b.owner)&&(b.standalone||Objects.equals(client,b.producerClient))?prefsFor(b.owner).autoVoiceTrigger():null,
@@ -878,11 +880,12 @@ public class DisplayConversateController {
     ResponseEntity<?> unexpected(Exception failure){LOG.warn("display.request_failed type={}",failure.getClass().getSimpleName());return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).cacheControl(CacheControl.noStore()).body(Map.of("retryable",false));}
     private static final class Window {long started;final int[] counts=new int[8];void reset(long now){if(now-started>=60_000){started=now;Arrays.fill(counts,0);}}}
     private static final class ConflictWindow{long windowStart,firstAt,lastAt,lastEmitAt;int count;}
-    private static String publicReason(String reason){
+    private static String publicReason(String reason,boolean requestPending){
         return switch(reason){
             case "API_CUE","RAG_ANSWER","MATCH","MATCH_REFINED","DISPLAY_TEST" -> "CONTENT_READY";
             case "started","resumed" -> "READY";
             case "output_lost" -> "OUTPUT_PAUSED";
+            case "CUE_PENDING","QUESTION" -> requestPending?"RUNNING":"NO_CUE";
             case "READY","RUNNING","DUPLICATE","NO_CUE","OPENAI_DIRECT_OK","OPENAI_DIRECT_ERROR","CONTEXT_RESET" -> reason;
             default -> "PROCESSING_FAILED";
         };

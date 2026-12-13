@@ -1264,7 +1264,7 @@ def _defer_commit_paths(stable, changed, held, result, dependency_groups, *, rea
 
 def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=None,
                       max_retries: int = 30, wait_s: float = 3.0, *, before_commit=None,
-                      dependency_groups=None) -> dict:
+                      dependency_groups=None, approved_blobs=None) -> dict:
     """Commit unchanged selected worktree paths while deferring TOCTOU drift.
 
     Scanning/staging happen in a private index. The shared index is updated only
@@ -1376,6 +1376,14 @@ def safe_commit_paths(g, root, paths, pre_hashes, message: str, lock_wait_fn=Non
                 wanted = {_path_bytes(path) for path in stable}
                 foreign = {path: row for path, row in before.items() if path not in wanted}
                 selected_entries = _index_entries(g, root, candidate)
+                if approved_blobs is not None:
+                    for path in stable:
+                        key = _path_bytes(path)
+                        entry = selected_entries.get(key, b"").partition(b"\t")[0].split()
+                        prior_mode = before.get(key, b"100644").partition(b" ")[0]
+                        if (len(entry) != 3 or prior_mode not in (b"100644", b"100755") or entry[0] != prior_mode
+                                or entry[1].decode("ascii") != approved_blobs.get(path)):
+                            raise GitConcurrencyError("approved-content-changed")
                 if original is None:
                     _git_out_bytes(g, root, ["read-tree", "--empty"], index_file=publication)
                 else:

@@ -1,0 +1,587 @@
+{
+  "codex": [
+    {
+      "path": null,
+      "id": "01a25328-a8b2-73e2-955c-84695600d4bd",
+      "turnModel": "gpt-6.2-astra",
+      "role": "총괄·통합"
+    },
+    {
+      "path": "/root/sol01",
+      "id": "01a25329-22c1-77e0-993b-68cf75612813",
+      "turnModel": "gpt-6.2-sol",
+      "role": "구조·융합·슬롯"
+    },
+    {
+      "path": "/root/sol02",
+      "id": "01a25329-3465-7f62-a882-94f64650d744",
+      "turnModel": "gpt-6.2-sol",
+      "role": "검색 평가·라우팅"
+    },
+    {
+      "path": "/root/sol03",
+      "id": "01a25329-46b3-7732-816b-af16db6b74af",
+      "turnModel": "gpt-6.2-sol",
+      "role": "그래프·근거"
+    },
+    {
+      "path": "/root/sol04",
+      "id": "01a25329-5792-7c53-85fb-534b19bd224f",
+      "turnModel": "gpt-6.2-sol",
+      "role": "권한·이력"
+    },
+    {
+      "path": "/root/sol05",
+      "id": "01a25329-6675-7b20-a6c8-4717ed296ddc",
+      "turnModel": "gpt-6.2-sol",
+      "role": "독립 수락"
+    }
+  ],
+  "managedDevin": [
+    {
+      "run_id": "20261208-100207-astra1208-d01-source-sets-2bf4e4",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Active roots are main/java + main/resources and src/test/java + src/test/resources; LmsApplication scans com.example.lms and com.nova.protocol, with RagOrchestratorController profile-gated and covered by focused chatUiTest wiring.",
+      "acceptance": [
+        {
+          "check": "List the roots and one concrete conditional-bean gate.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "4d55b9c1-db53-41aa-b184-8240f9bc70e1",
+      "sessionId": "rich-booklet",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d01",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "build.gradle.kts:910,956,1018 and LmsApplication.java:20 establish active sources and scan. RagOrchestratorController.java:33 and RagRuntimeIsolationFocusedTest.java:29,36 establish the profile split. Static packet."
+    },
+    {
+      "run_id": "20261208-100212-astra1208-d02-workflow-44189f",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Typed input-placement boundary identified at ChatPromptContextStep.assemble with focused test ChatPromptContextStepTest.",
+      "acceptance": [
+        {
+          "check": "Identify a pure input placement boundary and an existing focused test.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "23d6cd92-725f-4209-9b5c-c5a2cc5089e0",
+      "sessionId": "onyx-raver",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d02",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "ChatWorkflow.java:3811-3826 and ChatPromptContextStep.java:45-75 keep typed placement before downstream prompt building. Final focused JUnit ran."
+    },
+    {
+      "run_id": "20261208-100223-astra1208-d03-controller-e7a347",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Trace-bundle owner checks, builder boundary, current stream lifecycle, and focused lifecycle test evidence recorded from the active working tree.",
+      "acceptance": [
+        {
+          "check": "Record the owner checks and builder boundary using file references.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "994490cc-5649-4dd9-8e82-bce9e3000b49",
+      "sessionId": "ring-colby",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d03",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "ChatApiController.java:8232,8288,8306 and ChatTraceBundleResponseBuilder define owner-scoped projection. Independent recovered historical suite ran 7/7 and final stream lifecycle suite ran."
+    },
+    {
+      "run_id": "20261208-100229-astra1208-d04-fusion-roles-cf0677",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Mapped current WeightedReciprocalRankFuser and NovaNextFusionService contracts plus real callers; Weighted has focused runnable tests, NovaNext has an exact missing-test evidence gap.",
+      "acceptance": [
+        {
+          "check": "Map input/output and real caller for each.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "5f169608-a711-46f3-90eb-f27b66916aee",
+      "sessionId": "magic-beryllium",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d04",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "WeightedReciprocalRankFuser.java and NovaNextFusionService.java are present in active source. AB03 executes the actual Java weighted fuser and still preserves NovaNext default behavior as a conditional treatment. No broad NovaNext runtime claim."
+    },
+    {
+      "run_id": "20261208-100235-astra1208-d05-qrels-caaafd",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Counted 84 distinct prespecified qrel rows in the configured golden set and verified the current hard-negative scoring implementation with a passing 14-test focused suite.",
+      "acceptance": [
+        {
+          "check": "Count distinct prespecified evaluation rows or report insufficient sample with a path.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "fca871df-448d-4c74-9421-f8ec78f6bc4e",
+      "sessionId": "aquatic-heliotrope",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d05",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "84 unique qids independently counted. Matched preimage copies were SHA-256 verified against their source and direct Python exits were 0: 13/13 preimage, 14/14 current, consistent with worker's exact command and 14-case receipt. See d05-preimage-tests.log and d05-current-tests.log; broader scorer receipt is separate."
+    },
+    {
+      "run_id": "20261208-100240-astra1208-d06-routes-91e593",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Five dynamic RAG routes and callers identified; caps classified with static configured/observed evidence and focused test referenced.",
+      "acceptance": [
+        {
+          "check": "Name five routes with caller and classify caps as configured or observed.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "f4bf4c81-8323-459a-8414-47f1f5b8504e",
+      "sessionId": "harmless-recess",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d06",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "DynamicRagRoutePolicy.java:11-39 defines five tiers and route flags. DynamicRagRouteSafetyContractTest is in final Gradle XML. AB01 counts configured caps/eligibility, not real web calls."
+    },
+    {
+      "run_id": "20261208-100245-astra1208-d07-nova-6e24fd",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Current default and conditional paths for NovaNextFusionService, DppDiversityReranker, and LowRankWhiteningTransform are evidenced; direct active tests are absent, with the nearest MP wiring test identified.",
+      "acceptance": [
+        {
+          "check": "Identify default and conditional paths separately.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "a1708aec-82ba-4de6-95ba-4660a5c62ef0",
+      "sessionId": "four-rabbit",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d07",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "Active NovaNextFusionService, DppDiversityReranker and LowRankWhiteningTransform located. AB03 and AB08 measure scoped actual Java replay. Default activation and whitening provider utility remain bounded to source or unmeasured."
+    },
+    {
+      "run_id": "20261208-100250-astra1208-d08-compression-b3da78",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Read-only inspection identified compression/retrieval activation conditions, grounded input pairs, current ChatWorkflow implementation, and focused test/evidence gaps.",
+      "acceptance": [
+        {
+          "check": "Identify activation conditions and grounded paired inputs.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "f7b9d60e-3834-47e0-a7f2-5dadd77831de",
+      "sessionId": "long-barberry",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d08",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "DynamicContextCompressor.java and focused compression tests establish implementation and existing guard. AB04 shows a separate replay filter, where four top-ten hits were lost. Claims remain static or offline."
+    },
+    {
+      "run_id": "20261208-100255-astra1208-d09-lineage-9318e3",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Traced rag.lineage.promptEvidenceCount from ChatWorkflow through the public execution receipt, SSE final payload, trace UI handoff, and owner-visible mechanism projection; focused JS tests pass.",
+      "acceptance": [
+        {
+          "check": "Trace one ID boundary from source to owner-visible projection using static references.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "422ccd66-3bb7-47c7-991b-baee1deb631f",
+      "sessionId": "cubic-coil",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d09",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "Current lineage key traced across ChatWorkflow.java:3964, ChatApiController.java:7225-7262, chat-trace-ui.js:221 and chat-progress-view.js:910,1078. Evidence supports the projected lineage mechanism and two local guest owner histories; actual provider citation quality remains unverified."
+    },
+    {
+      "run_id": "20261208-100303-astra1208-d10-graph-6d8cd7",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Classified fixed-chain graph off/empty/valid transport states and adaptive semantic sufficiency states; existing tests cover the main paths, with direct gaps identified for fixed-chain empty trace, graph-off mode, empty-candidate sufficiency, and positive sufficiency.",
+      "acceptance": [
+        {
+          "check": "Classify graph off, empty and valid results and cite existing test coverage.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "bf23219a-8274-4af4-92c6-9d9d19da3049",
+      "sessionId": "groovy-pastry",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d10",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "KnowledgeGraphHandler.java:73,239-244 and KnowledgeGraphRetrievalHandler.java:30-38 establish obligation gates. AB07 and GraphScopeReloadTest guard the synthetic paths. Distinguish disabled, empty and insufficient outcomes; no current real provider proof."
+    },
+    {
+      "run_id": "20261208-100308-astra1208-d11-graph-owner-70556a",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Current active source implements fail-closed owner/session/consent-epoch/exact-revision selection with relational authority rechecks; focused chatUiTest coverage is present but was not executed because Gradle is prohibited.",
+      "acceptance": [
+        {
+          "check": "Summarize expected defensive selection contract; source review only.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "ac677c77-5399-490e-97e4-c188ec6ab72d",
+      "sessionId": "torpid-octagon",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d11",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "GeneralGraphSourceAuthority.java:53,85,97-105,152 and GraphCaptureConsentFocusedTest establish owner/session/consent/current-revision fences. Scope is static plus focused graph replay; no production data used."
+    },
+    {
+      "run_id": "20261208-100313-astra1208-d12-embedding-d4abaa",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Identified active embedding fingerprint and single-flight identity inputs, ordinary embedding tests, and the exact absence of direct SingleFlightManager/SingleFlightAspect tests.",
+      "acceptance": [
+        {
+          "check": "Identify relevant identity inputs and existing ordinary unit tests.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "7136dce3-5a75-475a-9776-c8bfc5cd3886",
+      "sessionId": "stingy-marlin",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d12",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "EmbeddingStoreProducerFingerprintTest verifies provider fingerprint identity in the isolated suite. SingleFlightManager.java and SingleFlightAspect.java are active; no direct named key isolation suite found."
+    },
+    {
+      "run_id": "20261208-100318-astra1208-d13-access-f92679",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Public chat role/session contracts inspected in current working-tree source; focused chatUiTest evidence and one named-test coverage gap recorded.",
+      "acceptance": [
+        {
+          "check": "Review expected role and session contracts with code references only.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "b98c649f-6f91-406c-9cb2-76867675799f",
+      "sessionId": "unmarred-organ",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d13",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "ChatApiController trace owner resolution and ChatConversationExportContractTest.java:125-126 defensive checks corroborate static role/session audit. Local H2 login and synthetic owner MockMvc supplement it. Public browser article has no account submission."
+    },
+    {
+      "run_id": "20261208-100322-astra1208-d14-cancel-4e7d8b",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Worker execute() owns slot release in its finally block; cancellation only interrupts/marks futures, and no focused cancellation slot-reuse test exists.",
+      "acceptance": [
+        {
+          "check": "Identify exact release owner and existing normal lifecycle test.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "eb782c42-6c81-433b-97ed-cbf74df1bf04",
+      "sessionId": "lace-flannel",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d14",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "MultiAgentRunService.java:155-162,242 plus slot-check/receipt.json verifies both timeout and cancellation hold the permit until worker exit and restore all six permits, with post-exit reuse OK (2/2). Final integrated browser fixture records caller transport interruption and no new work; external remote server stop remains unobserved."
+    },
+    {
+      "run_id": "20261208-100326-astra1208-d15-model-c36346",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "PromptAgent strict routing and stop conditions mapped from active source; focused PromptAgentTest reference identified, not run per no-Gradle constraint.",
+      "acceptance": [
+        {
+          "check": "Map requested to observed model and stop conditions using source only.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "0bf09dd0-48d3-46ee-93c5-23147564cda2",
+      "sessionId": "lying-split",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d15",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "PromptAgent.java:42,56,68 and focused PromptAgentTest establish strict route/wire contract and no approval-error replay. Model-backed SOL comparison is excluded by the captured model policy."
+    },
+    {
+      "run_id": "20261208-100331-astra1208-d16-memory-c0c96e",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Owner-bound attachment lookup and abstention/learning persistence boundaries identified with focused runnable tests; no Gradle run per brief.",
+      "acceptance": [
+        {
+          "check": "Identify exact document-owner filter and abstention persistence boundary.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "92a3af1a-bc74-4770-a02f-70de9ad897d4",
+      "sessionId": "mint-shelf",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d16",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "AttachmentService.java:427-434 owner-aware lookup and BrainStateChatWorkflowAspect scoped learning boundary independently located. Credit defensive source inspection only."
+    },
+    {
+      "run_id": "20261208-100336-astra1208-d17-build-523e93",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Java 17, active source roots, bounded build command, LangChain4j gate implementation, and gate-test evidence gap recorded",
+      "acceptance": [
+        {
+          "check": "Record bounded build command and active source roots.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "128882cd-e233-4182-9887-d334c8e8c7a1",
+      "sessionId": "foul-silene",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d17",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "Gradle Java 17 wrapper and isolated commands independently read. Baseline compile/purity, candidate packaging, final 31-suite 277/277 JUnit and recovered trace 7/7 have separate receipts."
+    },
+    {
+      "run_id": "20261208-100340-astra1208-d18-regressions-bfae94",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Selected one static counterexample for each named test and documented runnable focused-test evidence gaps without product writes.",
+      "acceptance": [
+        {
+          "check": "Select one independent counterexample each, with expected behavior and existing tests.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "b24777e5-b1e2-4c55-9b3c-41c3e961e97c",
+      "sessionId": "aluminum-apricot",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d18",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "Different query versus matched LITE prefetch, request timeout and source contract cases were independently examined. Exact original internal-graph/web expectation is preserved and remains a known baseline failure. Additional additive tests separately pin the current graph-required/web-forbidden authority contract."
+    },
+    {
+      "run_id": "20261208-100344-astra1208-d19-paired-agents-9c93d7",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "compare/race/merge share one input and absolute deadline; offline fixtures measure scheduler/contracts, not real model quality; focused Java tests identified but not run because Gradle was prohibited",
+      "acceptance": [
+        {
+          "check": "Identify common-budget paired design and what offline fixtures actually measure.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "c1c2ae58-368b-4a27-8081-dc9d961b883c",
+      "sessionId": "pollen-dessert",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d19",
+      "independentDecision": "CONDITIONAL",
+      "independentBasis": "Worker's bounded source design is corroborated by MultiAgentRunService.java:51-76,84-96,125-145,253-297. Independent measured 36 offline pairs and two timeouts with same fixed question/model label and wall deadline. Count and model quality/actual cost claims stay scoped to mock workers; no paid or actual provider requests."
+    },
+    {
+      "run_id": "20261208-100348-astra1208-d20-handoff-3a7dbc",
+      "state": "DONE",
+      "accepted": true,
+      "acceptanceStatus": "PASS",
+      "summary": "Read-only inspection identified the controller entry, AUTO/public search decision path, prompt-builder boundary, existing focused regression tests, and the no-Gradle execution evidence gap.",
+      "acceptance": [
+        {
+          "check": "Return three source anchors and the first regression tests for a maintainer.",
+          "result": "PASS"
+        },
+        {
+          "check": "Reference current implementation and a runnable focused test or exact evidence gap.",
+          "result": "PASS"
+        }
+      ],
+      "requestedModel": "swe-2-1-max",
+      "modelSeen": "SWE-2.1 Max (conversation.export)",
+      "dispatchRunId": "87be4711-d509-4a33-b776-4818e2328716",
+      "sessionId": "rift-repair",
+      "tier": "Free",
+      "cloud": false,
+      "paidFallbackBlocked": true,
+      "lane": "d20",
+      "independentDecision": "ACCEPT",
+      "independentBasis": "Maintainer guide sections 4-5, 77-entry replay.zip and verification.json inspected. ZIP SHA matches, no traversal or embedded runtime JARs, archived graph runner uses a user-relative cache. Extracted graph/roster and ranking replay logs, final candidate.patch forward/reverse dry-run and 17/17 source postimages corroborate handoff."
+    }
+  ],
+  "total": 20,
+  "independentIntakeSha256": "5319697743a461a983e248969d9f0cd70483171dd383ea21033bf670270c339c",
+  "independentVerdictSha256": "8f342c0eaa8c811ce61cc178e8596a94fda703e2405c6ac903c37d8814b4ed4b",
+  "independentReview": "SOL-05 exact-ID source and result cross-check; static findings use scoped acceptance",
+  "finalVerdict": "PARTIAL; scoped local candidate accepted. No new failures in executed suites. Section 23 rows 4 and 6 partially verified."
+}

@@ -1349,6 +1349,28 @@ def probe_devin_sub_ticker(root, runner, pid_probe=None):
     }
 
 
+def scheduled_reconciliation_due(ticker_root, runner):
+    """Rely on the regular five-minute tick only with recent and future evidence."""
+    command = (
+        "$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); "
+        "$t=$s.GetFolder('\\').GetTask('DevinSubTick'); $a=$t.Definition.Actions; $now=Get-Date; "
+        "$ok=$t.Enabled -and $t.State -eq 3 -and $a.Count -eq 1 -and "
+        "$a.Item(1).WorkingDirectory -eq (Get-Location).Path -and "
+        "([IO.Path]::GetFileName($a.Item(1).Path) -in @('pythonw.exe','python.exe')) -and "
+        "$a.Item(1).Arguments -match 'import devin_sub as d; d\\.ticker_alive\\(\\) or d\\.ensure_ticker\\(\\)'; "
+        "[pscustomobject]@{registered=$ok;result=$t.LastTaskResult;"
+        "age=[int]($now-$t.LastRunTime).TotalSeconds;due=[int]($t.NextRunTime-$now).TotalSeconds}"
+        " | ConvertTo-Json -Compress"
+    )
+    try:
+        result, task = _powershell_json(runner, command, 5, ticker_root)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return (result.returncode == 0 and isinstance(task, dict) and task.get("registered") is True
+            and all(type(task.get(k)) is int for k in ("result", "age", "due"))
+            and task["result"] == 0 and 0 <= task["age"] <= 360 and 0 < task["due"] <= 300)
+
+
 def probe_devin_sub_idle(ticker_root, runner, root):
     script = ticker_root / "devin_sub.py"
     dispatch = tools_root() / "devin-dispatch"
@@ -1371,7 +1393,12 @@ def probe_devin_sub_idle(ticker_root, runner, root):
                 return {"status": "unknown", "detail": "pool-account-paused", "deferRecovery": True}
             states, busy = payload.get("states"), payload.get("busy")
             if isinstance(states, dict) and all(type(count) is int and count >= 0 for count in states.values()):
-                # The pool counts active records, including rows with running verifiers.
+                # Old producers cannot distinguish a terminal parent with a running verifier.
+                if (not busy and any(states.values()) and set(states) <= {"NEEDS_CONFIRM", "DELIVERY_UNKNOWN"}
+                        and payload.get("schema") == "managed-agent-pool.v1"
+                        and payload.get("tickerDemand") == "reconcile"
+                        and scheduled_reconciliation_due(ticker_root, runner)):
+                    return {"status": "healthy", "detail": "reconciliation-scheduled"}
                 busy = bool(busy) or any(states.values())
             if isinstance(busy, (bool, list)):
                 return {"status": "down" if busy else "healthy",

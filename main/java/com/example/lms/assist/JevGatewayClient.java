@@ -117,8 +117,7 @@ public class JevGatewayClient implements JevDecisionAdvisor.Transport {
             String reported=node.path("model").asText("");
             if(!StringUtils.hasText(reported))return wireFail(status,"model_unverified");
             String requested=req.model();
-            String alias=requested.substring(requested.lastIndexOf('/')+1);
-            if(!reported.equalsIgnoreCase(requested)&&!reported.equalsIgnoreCase(alias))return wireFail(status,"wrong_model");
+            if(!matchesRequestedJevModel(requested,reported))return wireFail(status,"wrong_model");
             var answers=node.path("answers");
             if(!answers.isObject())return wireFail(status,"invalid_response");
             if(strictChoices){
@@ -205,14 +204,31 @@ public class JevGatewayClient implements JevDecisionAdvisor.Transport {
         }
         return Math.abs(sum-1)<=0.000001;
     }
+    private static boolean matchesRequestedJevModel(String requested,String reported){
+        if(!StringUtils.hasText(requested)||!StringUtils.hasText(reported))return false;
+        String req=requested.trim().toLowerCase(Locale.ROOT);
+        String rep=reported.trim().toLowerCase(Locale.ROOT);
+        String alias=req.substring(req.lastIndexOf('/')+1);
+        if(rep.equals(req)||rep.equals(alias))return true;
+        if(("typesafe-ai/jev".equals(req)||"jev".equals(req))
+                &&(rep.startsWith("typesafe-ai/jev-")||rep.startsWith("jev-")))return true;
+        return false;
+    }
     private static Optional<java.math.BigDecimal> cost(JsonNode node){
         var gateway=node.path("providerMetadata").path("gateway");
         var value=gateway.has("cost")?gateway.path("cost"):node.path("gateway").path("cost");
-        if(!value.isTextual())return Optional.empty();
-        try{
-            var parsed=new java.math.BigDecimal(value.asText());
-            return parsed.signum()>=0?Optional.of(parsed):Optional.empty();
-        }catch(NumberFormatException invalid){return Optional.empty();}
+        if(value.isTextual()||value.isNumber()){
+            try{
+                var parsed=new java.math.BigDecimal(value.asText().trim());
+                if(parsed.signum()>=0)return Optional.of(parsed);
+            }catch(NumberFormatException ignored){}
+        }
+        JsonNode inputTok=node.path("usage").path("inputTokens");
+        if(!inputTok.isIntegralNumber())inputTok=node.path("usage").path("prompt_tokens");
+        if(inputTok.isIntegralNumber()&&inputTok.asLong()>=0L){
+            return Optional.of(JevBudgetLedger.costFromInputTokens(inputTok.asLong()));
+        }
+        return Optional.empty();
     }
     private static WireResponse wireFail(int status,String reason){return new WireResponse(status,null,reason,null);}
     private static JevEvaluationRuntime.ChoiceResponse choiceFail(int status,String reason,Long retryAfterMs){

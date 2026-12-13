@@ -4,6 +4,7 @@ import ai.abandonware.nova.config.NovaOrchestrationProperties;
 import ai.abandonware.nova.orch.compress.DynamicContextCompressor;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.dto.AnswerExecutionTrace;
+import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.prompt.StandardPromptBuilder;
@@ -15,18 +16,25 @@ import com.example.lms.service.rag.BiEncoderReranker;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.trace.TraceContext;
 import com.example.lms.util.HashUtil;
+import com.example.lms.vector.FederatedEmbeddingStore;
+import com.example.lms.vector.TopicRoutingSettings;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.model.output.Response;
 import dev.langchain4j.rag.content.Content;
+import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
+import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -47,16 +55,45 @@ class SearchRerankRagLineageTest {
 
     @Test
     void carriesSearchAndVectorLocatorsThroughOneAnswerExecution() {
+        assertAnswerLineage(Content.from(TextSegment.from(VECTOR_TEXT, Metadata.from(Map.of(
+                "url", VECTOR_URL, "title", "Parts diagram", "graphPath", "rotor -> housing")))), "KG");
+    }
+
+    @Test
+    void federatedTieKeepsTheSameLocatorThroughRerankAndRelease() {
+        var first = new InMemoryEmbeddingStore<TextSegment>();
+        var second = new InMemoryEmbeddingStore<TextSegment>();
+        var query = vector(1, 0);
+        first.add(query, TextSegment.from(VECTOR_TEXT, Metadata.from(Map.of(
+                "url", VECTOR_URL, "title", "Parts diagram"))));
+        second.add(query, TextSegment.from("Unrelated timetable"));
+        @SuppressWarnings("unchecked")
+        ObjectProvider<List<FederatedEmbeddingStore.NamedStore>> stores = mock(ObjectProvider.class);
+        when(stores.getIfAvailable(any())).thenReturn(List.of(
+                new FederatedEmbeddingStore.NamedStore("z", first),
+                new FederatedEmbeddingStore.NamedStore("a", second)));
+        var store = new FederatedEmbeddingStore(stores, new TopicRoutingSettings(
+                Map.of("default", Map.of("z", 1.0d, "a", 1.0d)), 1), 2_000L, 2);
+        try {
+            var hits = store.search(EmbeddingSearchRequest.builder()
+                    .queryEmbedding(query).maxResults(2).minScore(0.0).build()).matches();
+            assertThat(hits).extracting(hit -> hit.embedded().text())
+                    .containsExactly(VECTOR_TEXT, "Unrelated timetable");
+            assertAnswerLineage(Content.from(hits.get(0).embedded()), "VECTOR");
+        } finally {
+            ReflectionTestUtils.invokeMethod(store, "shutdownPool");
+        }
+    }
+
+    private static void assertAnswerLineage(Content candidate, String kind) {
         var webCandidates = ChatWebRetrievalStep.matchingPrefetchedWebContents(Map.of(
                 "prefetch.web.query", QUERY, "web.chatWorkflowPreparedQueryHash", HashUtil.sha256(QUERY),
                 "prefetch.web.snippets", List.of(
                         Map.of("url", "https://example.org/unrelated", "snippet", "Airline timetables"),
                         Map.of("url", WEB_URL, "title", "Pump manual", "snippet", WEB_TEXT))), QUERY, 2);
         assertThat(webCandidates).hasSize(2);
-        var graph = Content.from(TextSegment.from(VECTOR_TEXT, Metadata.from(Map.of(
-                "url", VECTOR_URL, "title", "Parts diagram", "graphPath", "rotor -> housing"))));
-        var ranked = rerank(webCandidates, graph);
-        assertThat(ranked).containsExactly(graph, webCandidates.get(1));
+        var ranked = rerank(webCandidates, candidate);
+        assertThat(ranked).containsExactly(candidate, webCandidates.get(1));
 
         var attribution = new RagEvidenceAttributionService(null, new CitationGate(false), null);
         var web = List.of(ranked.get(1));
@@ -74,14 +111,35 @@ class SearchRerankRagLineageTest {
         var composed = new DynamicContextCompressor(properties).composeForPrompt(QUERY, web, vectors);
         assertThat(composed.web()).hasSize(1);
         assertThat(composed.rag()).hasSize(1);
-        assertThat(composed.rag().get(0).textSegment().metadata().toMap())
-                .containsEntry("url", VECTOR_URL).containsEntry("graphPath", "rotor -> housing");
+        var metadata = composed.rag().get(0).textSegment().metadata().toMap();
+        assertThat(metadata).containsEntry("url", VECTOR_URL);
+        if ("KG".equals(kind)) assertThat(metadata).containsEntry("graphPath", "rotor -> housing");
         String prompt = new StandardPromptBuilder().build(PromptContext.builder().userQuery(QUERY)
                 .web(composed.web()).rag(composed.rag()).evidence(promotion.evidence()).build());
-        assertThat(prompt).contains("CITABLE EVIDENCE METADATA", "[W1] kind=WEB", "[V1] kind=KG",
+        assertThat(prompt).contains("CITABLE EVIDENCE METADATA", "[W1] kind=WEB", "[V1] kind=" + kind,
                 WEB_URL, VECTOR_URL, WEB_TEXT, VECTOR_TEXT).doesNotContain("Airline timetables");
 
         String draft = "The copper rotor sits inside the service housing [W1][V1].";
+        var contract = ChatWorkflow.buildRetrievalReleaseContract(new ChatRequestDto(),
+                new ChatRequestDto.RetrievalRequestIntent(true, true), true, true, true);
+        var receipts = new ChatWorkflow.RetrievalLaneReceipts(ChatWorkflow.LaneOutcome.EVIDENCE_AVAILABLE,
+                ChatWorkflow.LaneOutcome.EVIDENCE_AVAILABLE, ChatWorkflow.LaneOutcome.NOT_REQUESTED);
+        var state = ChatWorkflow.deriveEvidenceReleaseState(
+                promotion, promotion.evidence(), false, contract, receipts, false, true);
+        var verified = new ChatWorkflow.FinalVerificationReleaseDecision(
+                draft, "APPROVE", "verification_accepted", true, false, true, promotion.evidence());
+        var release = ChatWorkflow.applyEvidenceReleasePolicy(
+                verified, state, true, false, false, promotion, contract, receipts);
+        // The appendix renderer has its own input contract. A graph path alone cannot authorize release.
+        if ("KG".equals(kind)) {
+            assertThat(release.releaseStatus()).isEqualTo("HOLD");
+            assertThat(release.knowledgeWriteAllowed()).isFalse();
+            assertThat(release.releasedEvidence()).isEmpty();
+        } else {
+            assertThat(release.releaseStatus()).isEqualTo("APPROVE");
+            assertThat(release.content()).isEqualTo(draft);
+            assertThat(release.releasedEvidence()).containsExactlyElementsOf(promotion.evidence());
+        }
         String answer = attribution.appendFinalEvidenceAppendix(draft, promotion.evidence());
         assertThat(answer).startsWith(draft).contains("### Sources", "- [W1] Pump manual - " + WEB_URL,
                 "- [V1] Parts diagram - " + VECTOR_URL);

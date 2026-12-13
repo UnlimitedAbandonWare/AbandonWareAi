@@ -22,6 +22,24 @@ test('reduced motion stops the waiting animation', () => {
   assert.ok(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.chat-wait-spinner\s*\{[^}]*animation:\s*none/s.test(css));
 });
 
+test('restored fusion is scoped to the saved turn and an explicit empty event wins', () => {
+  let summary;
+  const window = { AwxChatProgressView: { restore(_assistant, value) { summary = value; } } };
+  const document = { querySelector() { return null; }, addEventListener() {} };
+  vm.runInNewContext(fs.readFileSync('main/resources/static/js/chat-trace-ui.js', 'utf8'), { window, document });
+  const saved = Object.freeze({ method: 'RRF', nonemptyInputs: 1, outputCount: 4 });
+  const fields = Object.freeze({ executionTrace: { facts: { 'retrieval.fusion.completed.v1': saved } } });
+  const upsert = window.AwxChatTraceUi.upsertSummary;
+  const turn = {};
+  upsert(turn, fields, { restored: true });
+  assert.equal(summary.retrievalFusion, 'RRF · 입력 목록 1개 · 반환 4건');
+  assert.equal(summary.scoreBreakdown, null);
+  upsert(turn, { ...fields, retrievalFusion: null }, { restored: true });
+  assert.equal(summary.retrievalFusion, null);
+  upsert({}, { executionTrace: { facts: {} } }, { restored: true });
+  assert.equal(summary.retrievalFusion, undefined);
+});
+
 test('the mechanism summary rejects conflicting vector receipts and impossible fusion counts', () => {
   let summary;
   const window = { AwxChatProgressView: { capture(_assistant, value) { summary = value; } } };
@@ -232,6 +250,9 @@ test('automatic web search leaves the RAG default available', () => {
 test('observed search failure opens only the live trace and preserves manual disclosure', () => {
   const source = fs.readFileSync('main/resources/static/js/chat-progress-view.js', 'utf8');
   const context = vm.createContext({ document: { createElement: element } });
+  const budgetNotices = source.match(/^  const SERVER_BUDGET_NOTICES = Object\.freeze\(\{[\s\S]*?^  \}\);/m);
+  assert.ok(budgetNotices, 'expected the production server budget notices declaration');
+  vm.runInContext(budgetNotices[0], context);
   for (const name of ['safeReceiptToken', 'receiptCount', 'firstReceiptCount', 'receiptScope', 'updateSummaryBadges']) {
     const start = source.indexOf('  function ' + name + '(');
     assert.ok(start >= 0);

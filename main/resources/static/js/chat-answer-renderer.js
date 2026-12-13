@@ -197,7 +197,7 @@
         renderer: {
           html(token) {
             const raw = token.text || token.raw || "";
-            return /^<!--[\s\S]*-->$/.test(raw.trim()) ? "" : escapeHtml(raw);
+            return /^<!--[\s\S]*-->$/.test(raw.trim()) ? "" : '<span data-chat-citation-literal>' + escapeHtml(raw) + '</span>';
           },
           text(token) {
             if (token.type === "escape" && (token.text === "[" || token.text === "]")) {

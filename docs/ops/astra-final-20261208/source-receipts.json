@@ -1,0 +1,52 @@
+{
+  "files": {
+    "src/test/java/com/example/lms/gptsearch/decision/ConstraintBasedDynamicRoutingTest.java": {
+      "before": "2087ad8f3bb67e028e5bb5ec153be184b393a4f979bbbadf643e91b278a077ef",
+      "after": "90a9867d05e1396b0fef4189d282a792e3c3087293989682c7ab8866e67690ef"
+    },
+    "src/test/java/com/example/lms/service/ChatRagOnlyRetrievalStepTest.java": {
+      "before": "1fd73f1ce0f97e7d7493ad2e788116f7a72508e9fa0b11cab0a37e159fffaeff",
+      "after": "29da9b2d1578fc81ac068941769e3381ec0517a881d53ffd62012cd3a4506b48"
+    },
+    "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+      "before": "d81c0341c613dc5c863aea204698c6deba2a9a3b0659135544e9311bd2a81ed4",
+      "after": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+    },
+    "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+      "before": "27109b66d1a235af937a374ff87e859e3e0c25e57bb44ade84461dbc03155da1",
+      "after": "521b49c48074a0e979fe0fd914e50517750ca70f6324ac9cf8096b7795e8f470"
+    },
+    "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+      "before": "21937ea6592c260dd9e66d270ee9f067dc5451b26a204430955c1dac7868a7dc",
+      "after": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+    },
+    "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+      "before": null,
+      "after": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241"
+    },
+    "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+      "before": "8e94dc0975d9aa26753a0a024e9cf3de8db3c76f7c444a2583d973a4cb78f12d",
+      "after": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+    },
+    "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+      "before": "4e82657bcd7cbf385ad5082c1a76db873bee14fff1f0d60a08daf51e0f405773",
+      "after": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+    },
+    "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+      "before": "73c6f0e6d6f796794eaa07ad7fb14768fb7e010ce010d687dac9f13e53700eff",
+      "after": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+    },
+    "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+      "before": "5597cd890ce71718a4d26dbe6a22b8d0c0366982fb4d49789ca4df7db769a2c5",
+      "after": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+    },
+    "src/test/java/com/example/lms/service/ChatInitialEvidencePipelineTest.java": {
+      "before": "b5ad4ecd314249d5fe030bfc9acb5c99ec40e73f40f6bfac5ae26c9dd5a36f95",
+      "after": "904c0c4ba43bf14ecf367b48ef6c5770272d1dc6d702a047aac6245ad48a7f81"
+    }
+  },
+  "patchSha256": "701c3c36104d884f1f97843a5d4d10285ad31018829ae0709cb2a754b9b19e3a",
+  "forwardCheckExit": 0,
+  "reverseCheckExit": 0,
+  "replayedAllRawPostimages": true
+}

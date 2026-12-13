@@ -1,0 +1,12 @@
+{
+  "entryNamesEqual": true,
+  "zipEntriesWithDifferentPayloads": [
+    "BOOT-INF/classes/git.properties",
+    "META-INF/build-info.properties",
+    "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar"
+  ],
+  "nestedDifferentPayloads": [],
+  "identicalPerSuiteXmlDigests": true,
+  "sourceArchiveSha256": "caa3f3c19d94d610ad4f9ab04ee2e759bb2734c4837d8b47c19ec6e655c4113a",
+  "reproductionKitSha256": "50c7db9df7a899c964c89f4bb9feae6035dfe39e509c29cd58ff098fd79cab5d"
+}

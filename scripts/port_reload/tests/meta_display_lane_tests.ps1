@@ -31,6 +31,7 @@ function Reset-Mock {
         # pid -> command line string ('' = unreadable/elevated)
         cmd        = @{}
         devwatch   = $false
+        managedMain = [pscustomobject]@{ mainRecord = $null; reconcileRequired = $false; reconcileReason = '' }
         freeOk     = $true
         readyOk    = $true
         batExit    = 0
@@ -57,6 +58,9 @@ function New-Deps {
         GetWearManifestRole = { param($ProcId)
             if ($script:M.cmd.ContainsKey(-1)) { return [string]$script:M.cmd[-1] }
             return ''
+        }
+        GetManagedMainState = { param($Root)
+            return $script:M.managedMain
         }
         FindDevWatch = { return [bool]$script:M.devwatch }
         WaitPortFree = { param($Port, $TimeoutSec, $PollMs)
@@ -269,6 +273,53 @@ T 'result-contract-shape' {
     Assert ($null -ne $r.health -and ($null -ne $r.health.ok)) 'health.ok missing'
     Assert ($null -ne $r.evidence -and @($r.evidence).Count -gt 0) 'evidence empty'
     Assert (-not [string]::IsNullOrEmpty($r.reason)) 'reason empty'
+}
+
+T 'blocked-when-impact-target-is-dev' {
+    Need-Impl; Reset-Mock
+    $imp = New-Impact @{target='dev'; restartServiceIds=@('meta-display-spring')}
+    $r = Invoke-MetaDisplayLane -Impact $imp -Deps (New-Deps)
+    Assert ($r.action -eq 'BLOCKED') "action=$($r.action)"
+    Assert ($r.reason -eq 'main-restart-blocked-for-dev-target') "reason=$($r.reason)"
+    Assert ($script:M.batCalls -eq 0 -and $script:M.reloadCalls -eq 0) 'dev target must never trigger 18180 restart'
+}
+
+T 'blocked-when-impact-has-hold-reasons' {
+    Need-Impl; Reset-Mock
+    $imp = New-Impact @{holdReasons=@('outside-root:C:\external\Foo.java'); restartServiceIds=@('meta-display-spring')}
+    $r = Invoke-MetaDisplayLane -Impact $imp -Deps (New-Deps)
+    Assert ($r.action -eq 'BLOCKED') "action=$($r.action)"
+    Assert ($r.reason -eq 'main-restart-blocked-by-hold-reasons') "reason=$($r.reason)"
+    Assert ($script:M.batCalls -eq 0 -and $script:M.reloadCalls -eq 0) 'holdReasons must block 18180 restart'
+}
+
+T 'managed-main-argfile-recognized-not-foreign' {
+    Need-Impl; Reset-Mock
+    $script:M.owner[18180] = @{pid=45724; name='java'}
+    $script:M.cmd[45724] = '"C:\Program Files\Java\jdk-17\bin\java.exe" @run/g2-runtime/runs/main-20261207/java.args'
+    $script:M.managedMain = [pscustomobject]@{
+        mainRecord = [pscustomobject]@{ pid = 45724; port = 18180 }
+        reconcileRequired = $false
+        reconcileReason = ''
+    }
+    $r = Invoke-MetaDisplayLane -Impact (New-Impact @{target='main'}) -Deps (New-Deps)
+    Assert ($r.action -eq 'RESTARTED') "action=$($r.action) reason=$($r.reason)"
+    Assert ($r.reason -notmatch 'foreign') "managed main argfile must not be marked foreign: $($r.reason)"
+    Assert ($script:M.batCalls -eq 1) "batCalls=$($script:M.batCalls)"
+}
+
+T 'blocked-when-managed-main-reconciliation-pending' {
+    Need-Impl; Reset-Mock
+    $script:M.owner[18180] = @{pid=45724; name='java'}
+    $script:M.managedMain = [pscustomobject]@{
+        mainRecord = [pscustomobject]@{ pid = 45724; port = 18180 }
+        reconcileRequired = $true
+        reconcileReason = 'pending-main-launch'
+    }
+    $r = Invoke-MetaDisplayLane -Impact (New-Impact @{target='main'}) -Deps (New-Deps)
+    Assert ($r.action -eq 'BLOCKED') "action=$($r.action)"
+    Assert ($r.reason -eq 'runtime-requires-reconciliation:pending-main-launch') "reason=$($r.reason)"
+    Assert ($script:M.batCalls -eq 0 -and $script:M.reloadCalls -eq 0) 'must not bypass pending main reconciliation'
 }
 
 Write-Output ("RESULT pass={0} fail={1}" -f $script:pass, $script:fail)

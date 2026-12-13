@@ -254,10 +254,54 @@ def _assign_severity(val: str, quote: str, tail: str, fixture: bool) -> str:
     return _severity(RULE_VALUE, "BLOCK")
 
 
-def _scan_line(path: str, ln: int, line: str, fixture: bool) -> List[Finding]:
+_LITERAL = r'"[^"\\\r\n]*"'
+_JAVA_LITERAL = re.compile(
+    r'(?i)(?:\b(?P<key>' + _AKEY + r')\s*=\s*|'
+    r'\b(?P<header>setHeader|addHeader)\s*\(\s*"X-RuleBreak-Token"\s*,\s*)'
+    r'(?P<value>' + _LITERAL + r'(?:\s*\+\s*' + _LITERAL + r')*)\s*(?=[;,)])')
+_JAVA_ENV = re.compile(
+    r'^\s*(?P<left>(?:\w+\s+)*(?:' + _AKEY + r'))\s*=\s*System\.getenv\('
+    r'\s*"[A-Z_][A-Z_0-9]*"\s*\)\s*;\s*$', re.I)
+
+
+def _runtime_literals(cf):
+    """Keep raw-line detection separate from Java statements spanning changed lines."""
+    from bisect import bisect_right
+    try:
+        from .det_java_guards import _strip_java
+    except ImportError:  # file-based discovery by the standalone runner
+        from detectors.det_java_guards import _strip_java
+
+    lines = _strip_java((cf.new_text or "").splitlines(), keep_strings=True)
+    ends, offset = [], 0
+    for line in lines:
+        offset += len(line) + 1
+        ends.append(offset)
+    hits = {}
+    for m in _JAVA_LITERAL.finditer("\n".join(lines)):
+        first = bisect_right(ends, m.start()) + 1
+        last = bisect_right(ends, m.end() - 1) + 1
+        ln = next((i for i in range(first, last + 1) if i in cf.added_lines), None)
+        if ln is not None:
+            val = "".join(part[1:-1] for part in re.findall(_LITERAL, m["value"]))
+            kind = "rulebreak-header" if m["header"] else next(
+                (pid for pid, pat in _HIGH if pat.fullmatch(val)), None)
+            if not val or not kind or val.startswith("$" + "{"):
+                continue
+            hits.setdefault(ln, []).append((val, kind))
+    return hits
+
+
+def _scan_line(path: str, ln: int, line: str, fixture: bool, previous_env=(), runtime=()) -> List[Finding]:
     out: List[Finding] = []
     seen_hash = set()
     high_spans = []
+    for val, kind in runtime:
+        h = _sha8(val)
+        if h not in seen_hash:
+            seen_hash.add(h)
+            out.append(Finding(RULE_VALUE, _severity(RULE_VALUE, "BLOCK"), path, ln,
+                               f"runtime literal pattern={kind} len={len(val)} sha256={h}"))
     for pid, pat in _HIGH:
         for m in pat.finditer(line):
             val = m.group(0)
@@ -273,7 +317,11 @@ def _scan_line(path: str, ln: int, line: str, fixture: bool) -> List[Finding]:
                 RULE_VALUE, _value_severity(val, fixture), path, ln,
                 "hardcoded secret pattern=" + pid + " len=" + str(len(val))
                 + " sha256=" + h))
+    env = _JAVA_ENV.fullmatch(line) if previous_env else None
     for m in _ASSIGN.finditer(line):
+        # A rename of an existing environment lookup adds no literal. Keep all high-confidence hits.
+        if env and env["left"] in previous_env and not m.group(2) and m.group(3) == "System.getenv":
+            continue
         key, quote, val = m.group(1), m.group(2), m.group(3)
         vspan = m.span(3)
         # 고신뢰 패턴이 이미 잡은 값과 겹치면 대입 finding 은 생략(중복 방지)
@@ -307,8 +355,12 @@ def detect(changes: List[ChangedFile]) -> List[Finding]:
                     RULE_PATH, _severity(RULE_PATH, "BLOCK"), path, 0,
                     "sensitive secret-file path (" + reason + ")"))
             fixture = _is_fixture_path(path)
+            previous_env = {m["left"] for s in cf.removed_lines if (m := _JAVA_ENV.fullmatch(s))} if path.endswith(".java") else set()
+            runtime = {}
+            if path.startswith("main/java/") and path.endswith(".java") and cf.added_lines:
+                runtime = _runtime_literals(cf)
             for ln in sorted(cf.added_lines):
-                findings += _scan_line(path, ln, cf.added_lines[ln], fixture)
+                findings += _scan_line(path, ln, cf.added_lines[ln], fixture, previous_env, runtime.get(ln, ()))
         except Exception:
             continue  # fail-soft: 한 파일 오류가 전체 검사를 죽이지 않는다
     return findings

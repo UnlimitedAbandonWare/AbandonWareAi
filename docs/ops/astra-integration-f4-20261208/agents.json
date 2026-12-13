@@ -1,0 +1,284 @@
+{
+  "reusePolicy": "Evidence reuse only; the original individual assignment is preserved. Reallocation does not imply those workers executed F4.",
+  "sol": [
+    {
+      "slot": "SOL-01",
+      "id": "01a25329-22c1-77e0-993b-68cf75612813",
+      "task": "seed selection and stored paths",
+      "evidence": "graph/receipt-postimage.json",
+      "sha256": "297de4aa53ec049d24fa00d1fd290c6e4cb158997e1959333207b2cfa23594f9"
+    },
+    {
+      "slot": "SOL-02",
+      "id": "01a25329-3465-7f62-a882-94f64650d744",
+      "task": "source revision and scoped witness projection",
+      "evidence": "projection/projection-proof.json",
+      "sha256": "f3665dcdfd3c251892b2ab5da96c21a55a4caed1193f228267fac3a9a964accb"
+    },
+    {
+      "slot": "SOL-03",
+      "id": "01a25329-46b3-7732-816b-af16db6b74af",
+      "task": "ranking and active compression loss",
+      "evidence": "compression/f4-archive-identity-shadow.json",
+      "sha256": "da6ae860bc015078105ef87909adde175e00f47db41c8fa507d938f81be4e9f6"
+    },
+    {
+      "slot": "SOL-04",
+      "id": "01a25329-5792-7c53-85fb-534b19bd224f",
+      "task": "actual SOL raw inline, verification and owner browser history",
+      "evidence": "live/official/acceptance-322.json",
+      "sha256": "883f1cb2437885e7dea02aa3918a2f3de85e71a64678856eb082c40ce1614382"
+    },
+    {
+      "slot": "SOL-05",
+      "id": "01a25329-6675-7b20-a6c8-4717ed296ddc",
+      "task": "independent package and same-request acceptance",
+      "evidence": "independent/f4-322-independent.json",
+      "sha256": "0461f2e1b055358a35b128b1cf68c94dc26fcdcd0a837dd9f4664d06cc5d68be"
+    }
+  ],
+  "devinFollowupAssignments": {
+    "D01-D05": "graph query trace, source revision and first-edge loss",
+    "D06-D09": "history, graph route and scoped provenance",
+    "D10-D13": "scoring, compression, validation and previously recorded policy contracts",
+    "D14-D16": "model context, citations and request ownership",
+    "D17-D18": "history and account protection",
+    "D19": "isolated rebuild and evidence of costs",
+    "D20": "counterexamples and portable handoff"
+  },
+  "reusedDevin": [
+    {
+      "slot": "D01",
+      "id": "20261208-110832-f1208b-d01-join-key-66e018",
+      "sessionId": "shrouded-protocol",
+      "assignment": "요청·답변 이력 연결",
+      "dispatchRunId": "8921253f-4596-40d3-81db-4ef56d1952c7",
+      "resultSha256": "b13a91ba652c0ad7da3605c76c21635ae53eaa0c90c28a966a73b32625bd29ba",
+      "reportSha256": "2dd6ecf8132ab759ef1014512584727b17f0e77dc9ced45195830d6165be6ab8",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "ChatStreamExecutionReceiptTest:11–22 supports receipt serialization and ChatSessionDetailResponseBuilder:174–182 restores the public object. Use executionTrace as a same-session bounded equality assertion, not a scalar join or universal unique ID. Positive SSE-to-reload equality remains separately observed only when captured."
+    },
+    {
+      "slot": "D02",
+      "id": "20261208-110843-f1208b-d02-revision-wire-cd816f",
+      "sessionId": "sable-cactus",
+      "assignment": "원본 및 그래프 리비전",
+      "dispatchRunId": "f5f45453-134b-4dbd-be08-3bc5c55338bb",
+      "resultSha256": "02b260a83a94a44cae957d5126eec2be6a8d8af3e83507d2e1dc50b13eb3da1d",
+      "reportSha256": "b5078cef81c53d9dabc169a46b94c238b8b0638f0fb93eb107ea6c9c2d6b437a",
+      "verdict": "ACCEPT",
+      "basis": "KgChunk:47–54 and KnowledgeGraphHandler:200–208 distinguish manual public entries from positive numeric private source revisions. Stable authoritative public source + positive revision + chunk + locator ingestion is the first missing prerequisite; a synthetic kg:relation hash cannot substitute."
+    },
+    {
+      "slot": "D03",
+      "id": "20261208-110847-f1208b-d03-rank-retention-31a9a0",
+      "sessionId": "alluring-beast",
+      "assignment": "재랭킹 근거 보존",
+      "dispatchRunId": "26728d74-7b7f-4bf7-8d5d-81b511522a0c",
+      "resultSha256": "e6b128e56cfd925078b33ed8093681d396609c83f233f9d6ee6f78c88394ff3b",
+      "reportSha256": "0b68cfc000ca8cd800a42c17baf45679a53f541feb55eef20be2276c139a4974",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "BiEncoderReranker:156–182 ranks shared Content outputs; KnowledgeGraphHandler:247–251,290–315 differentiates private materialization. Source metadata and ordering audit only; AB07 exercised fixed chain without a measured mixed candidate rerank or final prompt."
+    },
+    {
+      "slot": "D04",
+      "id": "20261208-110852-f1208b-d04-compressed-source-b5ec99",
+      "sessionId": "opposite-supernova",
+      "assignment": "압축 후 출처",
+      "dispatchRunId": "da7b1401-ba5e-4bd8-b481-11ecd5e40d99",
+      "resultSha256": "de54f9d047e3332527682723e34b45916153ef048d4087c4df6be9519e2add43",
+      "reportSha256": "e3b2164a973f51114ef867d5b3c93007d11e623d7168268a69a01cb4a9b3e915",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "RagEvidenceMetadata:7–48 carries public-safe attachment provenance and hides internal graph identifiers. Compressor-to-PreparedContextPacket path is conditional on eligibility and surviving budgets; no final citation count inferred. Follow-up candidate tests separately establish same-page scoped-chunk retention."
+    },
+    {
+      "slot": "D05",
+      "id": "20261208-110859-f1208b-d05-prompt-citation-8adc1e",
+      "sessionId": "heather-petroleum",
+      "assignment": "프롬프트와 인용",
+      "dispatchRunId": "007c8071-b0a1-48dd-ae75-20b5065905e6",
+      "resultSha256": "1853ec80e3947bd149227a8b6c06567640a9a227e654e83c506847f84821cb7a",
+      "reportSha256": "907b6ab13818c80b27f642cba32b70c9e53cf5ecd4d439b4c46153ae18f7ab4e",
+      "verdict": "ACCEPT",
+      "basis": "ChatWorkflow:3961–3964 count precedes PromptBuilder:4240–4244; provider-input inclusion requires a positive controlled HTTP receiver. Follow-up accounts-agents/run.py:35–40,91–95 supplies two positive body/filename/D marker/DATA_ONLY matches in loopback, while hosted target graph body capture and final positive evidence remain distinct."
+    },
+    {
+      "slot": "D06",
+      "id": "20261208-110905-f1208b-d06-reopened-evidence-5301fc",
+      "sessionId": "mangrove-furniture",
+      "assignment": "이력 재열기",
+      "dispatchRunId": "7aa294c9-ad13-458a-b125-72fe6ade5ce8",
+      "resultSha256": "9b10bb6eb3ca5153ba51d29012aabe790b0802830b9ab36c42fd26f942a744df",
+      "reportSha256": "e954e80a8ed3f658031c005feddb38ec7bfb4b15b56510c6b68c10851a04e692",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "ChatTraceMetaMessageRestorer:40–64 and ChatSessionDetailResponseBuilder:174–183 bind source arrays to assistant rows. Follow-up ROLE_USER loopback now separately proves exact source/revision restore for two attachments; strict SOL graph #7 reopen still lacks public evidence and revision in the same turn."
+    },
+    {
+      "slot": "D07",
+      "id": "20261208-110911-f1208b-d07-ordinary-account-b54762",
+      "sessionId": "gaudy-kangaroo",
+      "assignment": "일반 사용자 두 계정",
+      "dispatchRunId": "7c31ef54-06b1-4b2f-b741-1e4f1b67795f",
+      "resultSha256": "dacf053822d751eda0f6a3cee1cebaa87c4ddeccba31b78f7220cd765a12aaf3",
+      "reportSha256": "aba11bc843538bfa21114c86b9cd3594ccfd012dd444da2226bfd5e55e05b173",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "Worker correctly distinguishes legacy guest fixture and user-table API from administrator-table ROLE_USER form login. Its no-turnkey finding is scoped to the sealed prior harness; follow-up accounts/runtime.json independently supplies a two-account synthetic browser receipt."
+    },
+    {
+      "slot": "D08",
+      "id": "20261208-110915-f1208b-d08-store-purpose-1014ea",
+      "sessionId": "indigo-spice",
+      "assignment": "승인된 원격 저장소",
+      "dispatchRunId": "f85ec1d5-abd8-49a4-87ea-ac056c1b2a80",
+      "resultSha256": "e9881a6298e1c8f561c032deec27744dc6c44889b7e4ccc05fb27ddadd97a720",
+      "reportSha256": "25ebdb72b82abb943b1f0f31e4e73b72da12d91b4cc64bf5bd81706276d0ec91",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "GraphDbManualLearningService:381–398,480–486 and GraphRagChunkingService:1220–1225 bind distinct graph/store entrypoints. The prior inventory had no eligible target. A separately authorized hosted bridge now proves owned adapter operations and cleanup, with app automatic hosted retrieval still unobserved."
+    },
+    {
+      "slot": "D09",
+      "id": "20261208-110919-f1208b-d09-cache-identity-ce5538",
+      "sessionId": "thankful-pincushion",
+      "assignment": "캐시·체크포인트 범위",
+      "dispatchRunId": "6fdc4a99-896b-49dd-9876-c7a73af2d960",
+      "resultSha256": "96ae60954d7fe2402430df1c98cb6af1bbf5a932811135d07e0105d9baa31bb4",
+      "reportSha256": "a3c23c408859129ccc9326853d612247d146094e901ad9fcbf4c3ab2a01ac395",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "WebResultCache.Scope:17–54 and RagEvidenceAttributionLineageTest:277–298 prove typed partitions and fixture separation. Production callsite absence plus ChatRunRegistry publicWeb uses unversioned, so no universal live owner/revision cache claim."
+    },
+    {
+      "slot": "D10",
+      "id": "20261208-110923-f1208b-d10-access-policy-6488b4",
+      "sessionId": "field-sprint",
+      "assignment": "권한 거절 계약",
+      "dispatchRunId": "3f0faab3-f03c-43f1-89b2-6726a3e08332",
+      "resultSha256": "eb4541e7fc527cc4391dcd2f69065480ad8a22fb35dd353d2125fd177d6a3224",
+      "reportSha256": "b77faddf3129fcc5ca176972bf2bba8648eaa79bc9dd15bc39938b5b915876bc",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "ChatConversationExportSupport:63–70,129–133,180–190 scopes exact owner and revalidation. Synthetic allow/deny expectations in ChatConversationExportContractTest:109–129 were statically inspected, with no live HTTP or Java execution credited to this worker."
+    },
+    {
+      "slot": "D11",
+      "id": "20261208-110927-f1208b-d11-failure-evidence-f8e9d1",
+      "sessionId": "exclusive-crayfish",
+      "assignment": "공급자 오류 분류",
+      "dispatchRunId": "84b9dac3-27f2-46b4-86c3-7a34f5569f16",
+      "resultSha256": "52500a397a3c043446aa1e9057a17b82800a61c9d0127cbac3a9db0624831d46",
+      "reportSha256": "2245a1c855edf1ef1c8f0fc89c741cc70f55441f4aa1c412d6f07ee58a9857e8",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "ModelSelectionException:39–51 separates AUTH_ERROR and PROVIDER_RATE_LIMIT; scripts/test_model_policy.py:330–341 folds policy exclusions. AnswerExecutionTrace and ChatRunRegistry define transport distinctly but writer-to-persisted-trace evidence remains open."
+    },
+    {
+      "slot": "D12",
+      "id": "20261208-110932-f1208b-d12-measured-model-2bc456",
+      "sessionId": "conscious-parent",
+      "assignment": "실모델 관측 범위",
+      "dispatchRunId": "3a27b834-03e7-404e-add2-6329b703952a",
+      "resultSha256": "cef66532793f438c75f11bf74187a13a94c4f4ac7190e3d9b797ab6067eb78da",
+      "reportSha256": "dbbb68d37101e9194bfaddb0107e862bfe726bc919eb3e37aab16ae9a12bb3d9",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "GenerationObservation:21–31 requires successful response metadata, not requested alias. NovaCoreAgent:217–230 supplies selected route and returned model, but AgentResult lacks independent observed provider and provider completion/usage; live chat OAuth receipts do not substitute for native roster attribution."
+    },
+    {
+      "slot": "D13",
+      "id": "20261208-110935-f1208b-d13-original-intent-e59772",
+      "sessionId": "flaxen-legume",
+      "assignment": "Gradle 원래 단언",
+      "dispatchRunId": "dfbe93dd-fbd2-48c2-b532-c460f8e84085",
+      "resultSha256": "c4724e951e4b2089ead68906eb9fabf9261cab2ea2980a5cba02579c5e19c188",
+      "reportSha256": "20e8810a2e8dd444be19ea9ca71a5eb047d386d5a573495baf1878a3356e4b28",
+      "verdict": "ACCEPT",
+      "basis": "Committed worker design `d12-web-rag-graphrag-mandatory-gates.md:12,18,23` distinguishes mandatory internal retrieval and forbidden public web. Current SearchDecisionService:544–558 separates them; independent exact-byte replay and final JUnit preserve the original d7 failure."
+    },
+    {
+      "slot": "D14",
+      "id": "20261208-110939-f1208b-d14-regression-coverage-f304bf",
+      "sessionId": "concise-tailor",
+      "assignment": "회귀 테스트 보존",
+      "dispatchRunId": "850a0a5f-2b99-4b0f-846b-e74b2d5c7fc7",
+      "resultSha256": "2ce7dbde9b83b25cba89b2814f35c4aab13025e894b589f1ee653459343593f4",
+      "reportSha256": "758e05ef49275ab845d07fbbf38ea4d8652ed99f161ef7d1b7c899f4d636490b",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "ChatTraceMetaMessageRestorer:40–64 and TraceSnapshotPointerPersister:155–196 bind serialization reuse to evidence-chain bytes. Current exact web evidence round-trip remains a focused contract; a fixed archived attachment-provenance fixture is absent. Independent d7 oracle derives from its own source/behavior chain."
+    },
+    {
+      "slot": "D15",
+      "id": "20261208-110943-f1208b-d15-rank-limitations-483e95",
+      "sessionId": "sphenoid-limburger",
+      "assignment": "검색 깊이·앵커 비교",
+      "dispatchRunId": "abc00f45-c8dc-4c54-9bb5-2add0d790651",
+      "resultSha256": "9c0209995afa936fd86e9cea1c54f0287e66b4caebd97080ccb99c4bf82b45d7",
+      "reportSha256": "ec1d34007063e82f2104f3440efea5dbc9f41bcabdcce420ea40ecfbdd1b116a",
+      "verdict": "ACCEPT",
+      "basis": "Sealed ZIP hash and exact four AB02 members are bound to prior D05. Opaque paired IDs support ranking metrics, paired decisions and bootstrap on the existing narrow 84-label sample. Query semantics, labels for unjudged results, true latency and representativeness cannot be recovered from anonymized artifacts."
+    },
+    {
+      "slot": "D16",
+      "id": "20261208-110947-f1208b-d16-roster-request-43726b",
+      "sessionId": "lace-hickory",
+      "assignment": "실행·병합·소유권",
+      "dispatchRunId": "154bfb2e-377e-46be-be6e-d0cf2e1e97a8",
+      "resultSha256": "3db7283190e55c02c5dcd5fd7107c6a693ec278c87840822374e22059e4edd13",
+      "reportSha256": "1f05a10938b02b95274f79dee1eff349af99f9dc4cd342477369c9b3fc682b63",
+      "verdict": "ACCEPT",
+      "basis": "MultiAgentController:36–43 and AttachmentOwnerIdentity:27–43 bind normal role/guest identity independently from chat run ownership. Chat exact-token cancel, transport detach and synchronous roster merge are distinct; two staged fixture accounts independently confirm merge and owned chat cancel."
+    },
+    {
+      "slot": "D17",
+      "id": "20261208-110951-f1208b-d17-slot-receipt-b0de36",
+      "sessionId": "mousy-enthusiasm",
+      "assignment": "슬롯·작업 종료",
+      "dispatchRunId": "662d1f40-cdeb-47e3-9352-cf21a0a5cdae",
+      "resultSha256": "674795eb68684ec38e3b34a7a304f801a29ec634da78c736b0b1edaaba99e414",
+      "reportSha256": "5afc1f071b1a6ea1adbb57d6efe247b4b2407d01a2698dad1e2a41c66463e54f",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "Old slot receipt hashes raw source; synthetic agent timeout and caller-thread cancellation preserve permits until worker exit. Independent comparison confirms 5 identical MultiAgentRunService class entries across sealed JARs. Real transport, parent cooperative cancel and provider termination are outside proof."
+    },
+    {
+      "slot": "D18",
+      "id": "20261208-110955-f1208b-d18-public-distinction-11490d",
+      "sessionId": "metal-stargazer",
+      "assignment": "공개 UI와 후보",
+      "dispatchRunId": "a1e091c1-bd47-4a0d-9ce4-420fb1b35afc",
+      "resultSha256": "710871c1ccf4d7648d87c40c0cf713bf3f712c1d807d89c9891e96152b80441c",
+      "reportSha256": "08be1af32e87d1dc5405c7d94445671979d4ab6ea8f8b39713f7de3cd9b35b1e",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "The sealed prior public browser did no chat send and belongs to 8d8b2c8f-dirty-20261207-111345. Independently verified 25/27 assets byte-identical with final JAR; chat-model-picker and chat-trace-ui differ. Asset equality cannot bind public runtime to the candidate."
+    },
+    {
+      "slot": "D19",
+      "id": "20261208-110959-f1208b-d19-cost-observability-a30da1",
+      "sessionId": "diamond-purpose",
+      "assignment": "품질·비용 측정",
+      "dispatchRunId": "31558421-29c7-48d2-bca7-c839009a64b1",
+      "resultSha256": "6bbb4e94fad1af55d9516a901b99a17e9aa881a73a175ca43101943952600a7e",
+      "reportSha256": "a2b969fdee21fd83ee498f3be396afdcc86ee501812b2f8b89dc6aa8b0c1323a",
+      "verdict": "ACCEPT",
+      "basis": "Committed D19 benchmark contract lines 52,58–60 requires all attempts and unknown coverage. Final-JAR pool8 browser pair shows 2/4 OAuth sends and 1714/3428 observed tokens; No billing receipt and /api/agents/run model-backed pair remain unobserved. One matched browser pair does not establish throughput or roster-level equivalence."
+    },
+    {
+      "slot": "D20",
+      "id": "20261208-111003-f1208b-d20-portable-handoff-bbb2d0",
+      "sessionId": "iris-moral",
+      "assignment": "재현 묶음",
+      "dispatchRunId": "e943bb9f-e624-4ba6-b0a3-b04c98a2263f",
+      "resultSha256": "fc74a642958ea9baa41418cdf031a5e45cd68202a326497e197926a7e29f2a8b",
+      "reportSha256": "913381ab21ff7cf68efad1b0f08e3aa807c49adb6bf3bc0e170623a09ffd6c5e",
+      "verdict": "ACCEPT_SCOPED",
+      "basis": "Old sealed 77-entry ZIP and relative principal links are sound; clean different-user full replay is conditional on source state, exact historical Git objects, evaluation inputs, per-user Gradle cache and optional browser dependencies. Optional archived role notes have four absent references and one named-user scorer path. Independent sealed AB02 replay in an alternate cwd exactly matched archived metrics."
+    }
+  ],
+  "newDevin": {
+    "id": "20261208-173037-f4-parallel-edge-ambiguity-0b0198",
+    "dispatchRunId": "69e032c8-09ad-4209-a4ea-e59fc375de23",
+    "sessionId": "helpful-bandicoot",
+    "model": "SWE-2.1 Max",
+    "modelSwitches": [],
+    "tier": "Free",
+    "task": "distinguish repeated enumeration from two equal-label physical alternatives",
+    "managedState": "DONE",
+    "acceptanceStatus": "PASS",
+    "resultSha256": "0a48bd96b6f733dbec62ab93b1adf1b3c98616dbe9441d10cb15f4b3dca23ff3",
+    "summary": "Ordered physical edge element IDs are the safe route key; parallel equal-label equal-revision edges produce genuine ambiguity and must fall back to the incumbent."
+  }
+}

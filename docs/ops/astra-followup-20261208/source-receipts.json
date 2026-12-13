@@ -1,0 +1,51 @@
+{
+  "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "files": [
+    {
+      "path": "main/java/com/example/lms/api/ChatApiController.java",
+      "before": "68b3e71a2796234e1242d88305e3d33ba09a94d3e0be7f81c5fb3accdf57d6d0",
+      "after": "edf16570ef636d1bede30df98885955a0190bbfa16c8269b2129c1940a0f5fb4"
+    },
+    {
+      "path": "src/test/java/com/example/lms/api/ChatApiControllerDynamicRoutingTest.java",
+      "before": "2cd4ee827433a6bab00f424a1d8919fe073c4256973f1658dc00f29ee9393d04",
+      "after": "dd4cd29201600caf8e3c6f5d23c8928273ffffdf561b0f4dae6c6799d6893cd0"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/graph/GeneralGraphSourceAuthority.java",
+      "before": "a46478f39ed2a6bdb6f85e8e17a9064be4c80542f8799b6db92bd194679df7c3",
+      "after": "e333cea47c3d9878dafcdc5eb14e25509a885cb649164fb696cc7969bc13c107"
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/compress/DynamicContextCompressor.java",
+      "before": "02b5387c685fc85d003f60e1f84dedf4f1f88f238b9463fbd44b9115e579d17a",
+      "after": "0fd7290e4aa0ce2bd93662160a9be9897f0c8b26f7362bc8b32e220f8ec8c348"
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java",
+      "before": "a0259cc8e3986a5b8827e939b68ec6e6afc5cdef710f0426438cfef89a24cf55",
+      "after": "7d64a5676a1f7ede44db8af46689ffc0f850fa35915491407a6dc7dbf47dc9c2"
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/rag/graph/AuthorizedGraphChunkProvenanceTest.java",
+      "before": null,
+      "after": "83e372f1a0f24726c5e0c3ed9f069471401c72ce18246eae43c536dde245fd8d"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/HybridRetriever.java",
+      "before": "0d4b07fc7fbac8e873e805b7dbd1e9c0c2ce84aa8e21b67b970b16ab364e101e",
+      "after": "640167af83f592e78772973861f944826dc9ec6a005ecd8bac910cdf62da44be"
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/rag/HybridGraphNaturalQueryTest.java",
+      "before": "6c40449a5916b5977665bfc90ebe3563e4a523fd44307252b4617e70bc1aeed4",
+      "after": "6260e508436fb976d2ebe8a2827f4c28da4f1e309cef4822ed24ba6bbb829912"
+    }
+  ],
+  "patchSha256": "e98eaaa441c318a385ea66031abaaf7de4cd05498e2008a8fc36db5f2de20a66",
+  "preimages": "raw original working file bytes, including previous authors' hunks",
+  "forwardCheck": 0,
+  "appliedInTemporaryDirectory": true,
+  "allTextPostimagesMatch": true,
+  "reverseCheck": 0
+}

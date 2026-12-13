@@ -183,7 +183,7 @@ def test_pollution_compacts_to_devin_first_then_escalates_sol62(env):
         "lastMessage": 'SOL62_RESULT_JSON\n```json\n{"status":"DONE","summary":"fixed","acceptance":[{"check":"verify changed targets -> exit 0","result":"PASS","evidence":"ok"}]}\n```'}
     fake_verify = lambda p, **kw: efforts_seen.append(("verify", kw["model"], kw["effort"])) or {
         "ok": True, "model": kw["model"], "effort": kw["effort"], "sessionDir": "s-v", "threadId": "t-v",
-        "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"verified","evidence":["target_mod.py:1"],"defects":[]}\n```'}
+        "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"verified","evidence":["target_mod.py:1"],"checks":[{"check":"verify changed targets -> exit 0","result":"PASS","evidence":"ok"}],"defects":[]}\n```'}
     res2 = reb.rebalance_fleet(
         manifest, apply=True, sol_fallback=True, max_sol_fallback=4, repo_root=env.repo,
         batch_status_fn=lambda ids: {"ok": True, "results": [{"run_id": new_rid, "state": "FAILED", "accepted": False, "terminal": True, "reason": "exited_unverified"}]},
@@ -426,7 +426,7 @@ def test_cross_fleet_atomic_sol_cap_and_no_mask_429(env):
         with mu:
             active_v[0] -= 1
         return {"ok": True, "model": "gpt-6.2-sol", "effort": "high", "sessionDir": "s-v", "threadId": "t-v",
-                "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"ok","evidence":["ok"],"defects":[]}\n```'}
+                "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"ok","evidence":["ok"],"checks":[{"check":"Verify target behavior -> exit 0","result":"PASS","evidence":"ok"}],"defects":[]}\n```'}
 
     with ThreadPoolExecutor(max_workers=5) as ex:
         res_list = list(ex.map(lambda i: s62.run_sol62_fallback_job(

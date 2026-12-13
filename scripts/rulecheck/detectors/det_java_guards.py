@@ -232,10 +232,14 @@ def _failsoft(cf: ChangedFile, path: str, test_file: bool) -> List[Finding]:
     rem = _strip_java(list(cf.removed_lines), keep_strings=False)
     removed_ret = any(re.search(r"\breturn\b", l) for l in rem)
     if cf.new_text is not None and cf.old_text is not None:
-        old_kinds = {k for _, k in _catch_blocks(
-            _strip_java(cf.old_text.splitlines(), keep_strings=False))}
+        old_kinds = [k for _, k in _catch_blocks(
+            _strip_java(cf.old_text.splitlines(), keep_strings=False))]
         new_blocks = _catch_blocks(
             _strip_java(cf.new_text.splitlines(), keep_strings=False))
+        if (removed_ret and any(_CATCH.search(line) for line in rem)
+                and old_kinds.count("returns") > sum(k == "returns" for _, k in new_blocks)):
+            return [Finding(rid, sev, path, _nearest_new_line(cf),
+                            "fail-soft catch returning fallback removed or replaced")]
         bad = [(ln, k) for ln, k in new_blocks if k in ("empty", "throws")]
         if bad and "returns" in old_kinds and removed_ret:
             return [Finding(rid, sev, path, bad[0][0],

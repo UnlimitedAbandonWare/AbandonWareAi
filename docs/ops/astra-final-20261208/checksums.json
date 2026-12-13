@@ -1,0 +1,45 @@
+{
+  "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "artifacts": {
+    "REPORT.ko.md": {
+      "bytes": 25472,
+      "sha256": "58361238679ca0ec48b66cd0ee65611e2a057fbfc3d0f7f0c7e592c8db41d1ed"
+    },
+    "verification.json": {
+      "bytes": 71659,
+      "sha256": "0916ae2404d05cd587edc20cf7395a7231e144dd130e1a0aeef2d34cb59a432e"
+    },
+    "agents.json": {
+      "bytes": 31378,
+      "sha256": "b2b6cbea57a59294fbfea5704445215a5a20e9a3239f26b55d6f87b85ba878ca"
+    },
+    "candidate-d.patch": {
+      "bytes": 40323,
+      "sha256": "701c3c36104d884f1f97843a5d4d10285ad31018829ae0709cb2a754b9b19e3a"
+    },
+    "candidate-e.patch": {
+      "bytes": 45914,
+      "sha256": "b2e14b000e50cdbfc1a118266afcb5410cbba429c61a8c171cb8a2a009f18b05"
+    },
+    "source-receipts-e.json": {
+      "bytes": 4302,
+      "sha256": "76bbf3d1cddacaf3d663811a411525b19b9a0a916a7382f67b7e59f18c677792"
+    },
+    "replay.zip": {
+      "bytes": 929304,
+      "sha256": "5182e3f701fa2d6e50b464a76bbdf83f52d870dcb70b98d7c08e3eb5556ab5af"
+    }
+  },
+  "jars": {
+    "C": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+    "D": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+    "E": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31"
+  },
+  "replayMembersVerified": 247,
+  "secretPatternCounts": [
+    0,
+    0,
+    0,
+    0
+  ]
+}

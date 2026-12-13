@@ -1,0 +1,29 @@
+--- a/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java
++++ b/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java
+@@ -163,9 +163,24 @@
+                 MATCH (c:KgChunkNode {scopeKey:$scopeKey})-[:CONTAINS_ENTITY]->(target)
+                 RETURN c ORDER BY c.sourceRevision DESC, c.sourceId LIMIT $limit
+             }
+-            WITH c, score, hops, path, pathRelationships ORDER BY score DESC, hops, c.sourceId, c.chunkId
++            WITH c, score, hops, path, pathRelationships, last(pathRelationships) AS originEdge
++            WITH c, score, hops, path, pathRelationships,
++                 coalesce(originEdge.originWitnessComplete
++                 AND NOT coalesce(originEdge.originChunksOverflow,false)
++                 AND originEdge.scopeKey = c.scopeKey AND originEdge.sourceId = c.sourceId
++                 AND originEdge.sourceRevision = c.sourceRevision AND c.sourceRevision > 0
++                 AND c.chunkId <> '' AND c.chunkId IN originEdge.originChunkIds, false) AS matchesPathOrigin
++            ORDER BY score DESC, hops, c.sourceId, c.chunkId
++
+             WITH c.sourceId AS sourceId, c.sourceRevision AS sourceRevision,
+-                 head(collect({score:score,hops:hops,path:path,edges:pathRelationships,chunkId:c.chunkId})) AS best
++                      collect({score:score,hops:hops,path:path,edges:pathRelationships,chunkId:c.chunkId,
++                          matchesPathOrigin:matchesPathOrigin}) AS candidates
++            WITH sourceId, sourceRevision, candidates, head(candidates) AS incumbent
++            WITH sourceId, sourceRevision,
++                 CASE WHEN incumbent.matchesPathOrigin THEN incumbent
++                      ELSE coalesce(head([candidate IN candidates WHERE candidate.matchesPathOrigin
++                             AND candidate.score=incumbent.score AND candidate.hops=incumbent.hops
++                             AND candidate.chunkId=incumbent.chunkId]), incumbent) END AS best
+             RETURN sourceId, sourceRevision, best.score AS score, best.hops AS hops,
+                    best.path AS path, best.chunkId AS chunkId,
+                    [r IN best.edges | {edgeId:elementId(r), fromId:elementId(startNode(r)), toId:elementId(endNode(r)),

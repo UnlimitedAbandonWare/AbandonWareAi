@@ -17,7 +17,9 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -37,10 +39,65 @@ PROMPT_TO_ALLOW = [
 
 ALLOW_JUST = "vibe zero-question 2026-11-10: general dev form allowed; destructive variants (recursive delete, blanket java kill, admin escalation) stay forbidden/prompt"
 
-ASK_STEP_SEARCH_MD = """# Codex override -- ask, step, search (ZERO-QUESTION vibe build, 2026-11-10)
+PREASK_CHECKLIST_MD = """## 8-step pre-ask checklist
+Before any user question, approval request, or pause, complete this checklist in order and record the decision:
+1. Parse the request: outcome, acceptance items, explicit constraints, and the atomic operation behind the potential question.
+2. Establish approval scope: match the current instruction or verified standing approval to the operation, target, environment, side effects, and cost; record denial as a decision.
+3. Load applicable rules and skills: apply the closest instructions and documented defaults while preserving hard stops and mandatory approvals.
+4. Gather local evidence: inspect bounded allowlisted source, non-secret configuration, docs, receipts, and relevant events; verify unresolved public facts against official sources.
+5. Find an approved alternative: prefer a read-only capability, task-owned fixture, loopback path, focused test, or independent acceptance item, and record exactly what it proves.
+6. Check reversibility, cost, and risk: verify ownership, isolation, leases or locks, and real side effects; a synthetic write to a hosted service is still a remote mutation.
+7. Delegate or verify if needed: use existing authorized disjoint lanes and require task-bound evidence before accepting a result.
+8. Record and act on the decision: run authorized work, persist each scoped hold with an exact resume condition, deduplicate genuine approval requests, and render them once in the final checkpoint after runnable work finishes.
+
+## Mid-task question ban
+- Prohibition boundary: before completing the 8-step pre-ask checklist, do not call `request_user_input_async` or `send_message_to_user_async`, and do not create mid-task chat pauses.
+- After the checklist, confidence uncertainty alone is insufficient reason to pause or ask. Treat uncertainty as a signal to choose the narrowest reversible authorized action or a scoped hold; only concrete missing authority or input that still blocks every lane after approved alternatives may become `ASK_ONCE`.
+- Do not use free-text uncertainty pauses such as "should I continue?" when this checklist can resolve the next action.
+- Never end a turn merely because one lane is uncertain or blocked. Choose the documented reversible default when allowed, or hold only the exact blocked operation.
+- Mandatory `ASK_ONCE` cases (new cost, production mutation or deletion, new external permission, auth or security policy change, remote Git or production deployment, irreversible action, or an unresolved requirement conflict) are not asked mid-stream; finish independent work first, then present one exact final checkpoint request per action.
+- Hard prohibitions (secret reads, credential copying, security bypass, forged approvals, and auth/rate-limit retries) stay held or skipped in the lane record; they are never converted into a question.
+
+## Lane-isolated continuation
+- Split compound work into lanes. A lane is blocked only by its own missing authority, failed verification, dependency, or provider stop.
+- Scoped write hold: hold blocked external write only; never let one remote, destructive, or unapproved write hold local read/build/test work hostage.
+- Verification lane: run local isolated verification in a task-owned fixture, loopback path, or focused test whenever it can prove an independent acceptance item.
+- Completion lane: complete independent work in every runnable lane before ending; mark the blocked lane `HOLD` or `ASK_ONCE` with `resumeWhen` and continue independent lanes.
+- Final checkpoint: bundle mandatory ASK_ONCE only at final end; after independent work is complete, present one deduplicated final checkpoint per genuinely blocked action.
+- A `401`, `403`, or `429` stops only the affected provider attempt; never retry it in that lane. Continue disjoint authorized lanes.
+- Completion claims are lane-scoped: local or loopback proof never closes a remote acceptance item unless that proof was the approved alternative for the item.
+"""
+
+AGENTS_AUTONOMY_BEGIN = "<!-- BEGIN CODEX-VIBE-AUTONOMY v1 -->"
+AGENTS_AUTONOMY_END = "<!-- END CODEX-VIBE-AUTONOMY v1 -->"
+AGENTS_MD_CAP_BYTES = 65536
+
+AGENTS_AUTONOMY_BLOCK = f"""{AGENTS_AUTONOMY_BEGIN}
+## Portable autonomy contract (2026-12-08)
+
+This block is active when it is present in an `AGENTS.md` file loaded by Codex. `custom_instructions.md` and Markdown files under `rules/` are reference material only unless a supported `model_instructions_file`, trusted hook, or active `AGENTS.md` actually carries their content into the runtime instructions.
+
+{PREASK_CHECKLIST_MD}
+{AGENTS_AUTONOMY_END}
+"""
+
+ASK_STEP_SEARCH_MD = f"""# Codex override -- ask, step, search (ZERO-QUESTION vibe build, 2026-11-10)
 
 Rebuilt by `scripts/codex_desktop_vibe.py apply` from repo rule DEMO1-NO-QUESTION-AUTO
 (사용자 확정 T0). Restore previous text via `codex_desktop_vibe.py restore`.
+
+## Injection reality (2026-12-08)
+- This Markdown file is reference guidance, not a native verbatim-injected Codex
+  instruction surface. It becomes operative only when wired through active
+  `AGENTS.md`, `model_instructions_file`, or a trusted hook. Executable command
+  policy stays in `.rules` files.
+- `codex_desktop_vibe.py apply` syncs the portable autonomy block into
+  `AGENTS.md`; use `status --json` to verify the live injection surface and
+  template hash freshness before claiming runtime effect.
+
+## Generic Codex autonomy core
+{PREASK_CHECKLIST_MD}
+## Project-specific operational addendum (AbandonWareAi/demo-1)
 
 ## Default posture: do not ask
 - NEVER end a turn on a question card. Pick the documented safe default, record
@@ -98,20 +155,30 @@ ExecutionPolicy, weakening asserts, deleting providers/tests, inventing results.
   automatically with normal non-admin privileges (`scripts/codex_browser_agent.js --url-smoke`
   and `scripts/browser_verify_receipt.py record/validate`). Do not close a web
   or dashboard edit without a browser verification receipt.
-- Ask the user ONLY for genuine session expiry (`REAUTH_REQUIRED`), new
-  unapproved origins/permissions (`PERMISSION_REQUIRED`), or mandatory
+- Reserve the final checkpoint for genuine session expiry (`REAUTH_REQUIRED`),
+  new unapproved origins/permissions (`PERMISSION_REQUIRED`), or mandatory
   security confirmations (payment, password change, CAPTCHA, destructive
-  delete, outbound sensitive data transfer). Never store plaintext passwords
-  or bypass security checks.
+  delete, outbound sensitive data transfer). Never store plaintext passwords,
+  bypass security checks, or interrupt independent lanes with a mid-task ask.
 - If one Desktop browser surface is blocked, pivot first to the local
   persistent Playwright runner and, if client transfer is required, generate a
   compliant manual continuation via `scripts/browser_verify_receipt.py handoff-plan`
   (`orchestra_signal.py` + `orchestra_paste.py --continuation`).
 """
 
-VIBE_ZERO_QUESTION_MD = """# vibe-zero-question (Codex Desktop, 2026-11-10)
+VIBE_ZERO_QUESTION_MD = f"""# vibe-zero-question (Codex Desktop, 2026-11-10)
 
 Applied by `scripts/codex_desktop_vibe.py`. Companion to `demo1-ask-step-search.md`.
+
+## Injection reality (2026-12-08)
+- This file is reference guidance, not a native verbatim-injected instruction
+  surface. Runtime credit requires wiring through active `AGENTS.md`,
+  `model_instructions_file`, or a trusted hook; `apply` syncs the portable
+  autonomy block into `AGENTS.md` and `status --json` verifies its freshness.
+
+## Generic Codex autonomy core
+{PREASK_CHECKLIST_MD}
+## Project-specific operational addendum (AbandonWareAi/demo-1)
 
 - In ANY situation, do not ask the user a mid-task question. Choose the
   recommended/reversible option yourself, log `AUTO_DECIDED: <q> -> <choice>
@@ -142,31 +209,35 @@ Applied by `scripts/codex_desktop_vibe.py`. Companion to `demo1-ask-step-search.
 - Auto-connect to local dev homepages/dashboards (`127.0.0.1:<port>`, `localhost:<port>`)
   without admin elevation and always emit a `scripts/browser_verify_receipt.py`
   receipt before claiming UI work done.
-- Prompt only on true auth expiry (`REAUTH_REQUIRED`), new origins/permissions,
-  or mandatory security confirmations. Fallback across Codex Desktop and
-  Antigravity Desktop via `scripts/browser_verify_receipt.py handoff-plan`.
+- Defer true auth expiry (`REAUTH_REQUIRED`), new origins/permissions, and
+  mandatory security confirmations to the final `ASK_ONCE` checkpoint after
+  independent lanes finish. Fallback across Codex Desktop and Antigravity
+  Desktop via `scripts/browser_verify_receipt.py handoff-plan`.
 """
 
-CUSTOM_INSTRUCTIONS_TEMPLATE = """# Codex Desktop custom instructions (single hub, 2026-11-10)
-# 이 파일 하나만 수정하면 코덱스 데스크탑 지침이 바뀐다.
-# 등록/갱신: python -B scripts/codex_desktop_vibe.py set-instruction --file <md>
-#          python -B scripts/codex_desktop_vibe.py set-instruction --text "한 줄 지침"
+CUSTOM_INSTRUCTIONS_TEMPLATE = f"""# Codex Desktop custom instructions (personalization note, 2026-11-10)
+# 이 파일은 기본적으로 네이티브 주입 표면이 아니다. 실행 지침으로 쓰려면
+# active AGENTS.md, model_instructions_file 또는 trusted hook에 명시적으로 연결해야 한다.
+# 연결 방법은 사용 중인 Codex 배포판의 공식 설정 문서를 따른다.
 
+## Generic Codex autonomy defaults
+{PREASK_CHECKLIST_MD}
 ## Working style
-- 바이브 코딩: 묻지 않고 자동 결정 후 전진 (DEMO1-NO-QUESTION-AUTO).
-- 되돌릴 수 있는 로컬 작업은 사전 승인됨. 비밀값/원격 git/유료 과금만 제외.
+- 바이브 코딩: 묻지 않고 자동 결정 후 전진.
+- Project-specific defaults stay in the active project's own instruction files, not in this generic template.
+- 되돌릴 수 있는 로컬 작업은 사전 승인됨. 비밀값, 원격 git/배포, 유료 과금, 파괴적 작업, 보안 우회는 제외.
 
 ## User custom block (edit below)
 - (여기에 자유 지침을 추가한다)
 """
 
-TARGETS = ("config.toml", "rules/default.rules", "rules/demo1-ask-step-search.md")
+TARGETS = ("config.toml", "rules/default.rules", "rules/demo1-ask-step-search.md",
+           "rules/vibe-zero-question.md", "AGENTS.md")
 
 
 def codex_home(cli_arg: str | None) -> Path:
     if cli_arg:
         return Path(cli_arg)
-    import os
     env = os.environ.get("CODEX_HOME")
     return Path(env) if env else Path.home() / ".codex"
 
@@ -195,11 +266,167 @@ def _decode(path: Path, raw: bytes | None = None) -> str:
     return data.decode("utf-8-sig")
 
 
+def _canonical_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(_canonical_text(text).encode("utf-8")).hexdigest()
+
+
+def _toml_string_value(text: str, key: str) -> str | None:
+    match = re.search(r'^\s*' + re.escape(key) + r'\s*=\s*"([^"]*)"', text, re.M)
+    return match.group(1) if match else None
+
+
+def _autonomy_span(text: str) -> tuple[int, int] | None:
+    begin = text.find(AGENTS_AUTONOMY_BEGIN)
+    if begin < 0:
+        return None
+    end = text.find(AGENTS_AUTONOMY_END, begin + len(AGENTS_AUTONOMY_BEGIN))
+    if end < 0:
+        return None
+    return begin, end + len(AGENTS_AUTONOMY_END)
+
+
+def _template_file_status(path: Path, template: str) -> dict:
+    expected = _sha256_text(template)
+    item = {"exists": path.exists(), "expected_sha256": expected,
+            "observed_sha256": None, "freshness": "missing"}
+    if not path.exists():
+        return item
+    try:
+        observed = _sha256_text(_decode(path))
+    except (OSError, UnicodeError):
+        item["freshness"] = "unreadable"
+        return item
+    item["observed_sha256"] = observed
+    item["freshness"] = "current" if observed == expected else "stale"
+    return item
+
+
+def _agents_autonomy_status(path: Path) -> dict:
+    expected = _sha256_text(AGENTS_AUTONOMY_BLOCK)
+    item = {"exists": path.exists(), "expected_sha256": expected,
+            "observed_sha256": None, "freshness": "missing", "end_byte": None,
+            "within_65536_byte_cap": False, "active_injection": False}
+    if not path.exists():
+        return item
+    try:
+        raw = _read_raw(path)
+        text = _decode(path, raw)
+    except (OSError, UnicodeError):
+        item["freshness"] = "unreadable"
+        return item
+    begin_count = text.count(AGENTS_AUTONOMY_BEGIN)
+    end_count = text.count(AGENTS_AUTONOMY_END)
+    span = _autonomy_span(text)
+    if begin_count != 1 or end_count != 1 or span is None:
+        item["freshness"] = "malformed" if begin_count or end_count else "missing"
+        return item
+    begin, end = span
+    observed = _sha256_text(text[begin:end])
+    end_byte = len(text[:end].encode("utf-8")) + (3 if raw.startswith(b"\xef\xbb\xbf") else 0)
+    item["observed_sha256"] = observed
+    item["freshness"] = "current" if observed == expected else "stale"
+    item["end_byte"] = end_byte
+    item["within_65536_byte_cap"] = end_byte <= AGENTS_MD_CAP_BYTES
+    item["active_injection"] = item["freshness"] == "current" and item["within_65536_byte_cap"]
+    return item
+
+
+def _resolve_home_path(home: Path, value: str) -> Path:
+    expanded = os.path.expandvars(os.path.expanduser(value))
+    path = Path(expanded)
+    return path if path.is_absolute() else home / path
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
+    except OSError:
+        return os.path.normcase(str(left.absolute())) == os.path.normcase(str(right.absolute()))
+
+
+def _custom_instruction_status(home: Path, ci_path: Path, agents_text: str | None,
+                               model_instructions_file: str | None) -> dict:
+    exists = ci_path.exists()
+    item = {
+        "exists": exists,
+        "path": str(ci_path),
+        "native_injection_surface": False,
+        "loader": "none",
+        "injection_status": "missing_not_injected" if not exists else "present_but_not_injected_verbatim",
+        "live_credit": False,
+        "note": "file presence alone does not cause verbatim injection; use active AGENTS.md, model_instructions_file, or a trusted hook",
+    }
+    if not exists:
+        return item
+    try:
+        ci_text = _decode(ci_path)
+    except (OSError, UnicodeError):
+        item["injection_status"] = "present_but_unreadable"
+        return item
+    if model_instructions_file:
+        configured = _resolve_home_path(home, model_instructions_file)
+        if _same_path(configured, ci_path):
+            item.update(loader="model_instructions_file",
+                        injection_status="injected_via_model_instructions_file",
+                        live_credit=True)
+            return item
+    needle = ci_text.strip()
+    if agents_text and needle:
+        start = agents_text.find(needle)
+        if start >= 0:
+            end_byte = len(agents_text[:start + len(needle)].encode("utf-8"))
+            within_cap = end_byte <= AGENTS_MD_CAP_BYTES
+            item.update(loader="embedded_in_agents_md",
+                        injection_status=("embedded_in_agents_md" if within_cap
+                                          else "embedded_in_agents_md_beyond_65536_cap"),
+                        live_credit=within_cap)
+    return item
+
+
+def sync_agents_autonomy_block(path: Path, log: list[str]) -> bool:
+    block = AGENTS_AUTONOMY_BLOCK.strip()
+    raw = _read_raw(path) if path.exists() else b""
+    text = _decode(path, raw) if path.exists() else ""
+    span = _autonomy_span(text)
+    if span is not None:
+        begin, end = span
+        current = text[begin:end]
+        end_byte = len(text[:end].encode("utf-8")) + (3 if raw.startswith(b"\xef\xbb\xbf") else 0)
+        if _sha256_text(current) == _sha256_text(AGENTS_AUTONOMY_BLOCK) and end_byte <= AGENTS_MD_CAP_BYTES:
+            log.append("AGENTS.md autonomy block already up to date")
+            return False
+        if end_byte <= AGENTS_MD_CAP_BYTES:
+            new_text = text[:begin] + block + text[end:]
+        else:
+            outside = text[:begin] + text[end:]
+            new_text = block + "\n\n" + outside.lstrip("\n")
+    elif text.strip():
+        new_text = block + "\n\n" + text
+    else:
+        new_text = block + "\n"
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    if _canonical_text(new_text) == _canonical_text(text):
+        log.append("AGENTS.md autonomy block already up to date")
+        return False
+    _write_like_source(path, raw, new_text)
+    log.append("AGENTS.md autonomy block synced")
+    return True
+
+
 def backup(path: Path, stamp: str, log: list[str]) -> Path | None:
     if not path.exists():
         log.append(f"backup SKIP missing {path.name}")
         return None
     dst = path.with_name(f"{path.name}.bak-vibe-{stamp}")
+    serial = 2
+    while dst.exists():
+        dst = path.with_name(f"{path.name}.bak-vibe-{stamp}-{serial:04d}")
+        serial += 1
     shutil.copy2(path, dst)
     log.append(f"backup {path.name} -> {dst.name}")
     return dst
@@ -276,11 +503,13 @@ def write_if_changed(path: Path, content: str, log: list[str], force: bool = Tru
 def cmd_status(home: Path, as_json: bool) -> int:
     rep: dict = {"codex_home": str(home), "exists": home.exists()}
     cfg = home / "config.toml"
+    model_instructions_file = None
     if cfg.exists():
         text = _decode(cfg)
-        rep["approval_policy"] = (re.search(r'^\s*approval_policy\s*=\s*"([^"]*)"', text, re.M) or [None, None])[1]
-        rep["approvals_reviewer"] = (re.search(r'^\s*approvals_reviewer\s*=\s*"([^"]*)"', text, re.M) or [None, None])[1]
-        rep["sandbox_mode"] = (re.search(r'^\s*sandbox_mode\s*=\s*"([^"]*)"', text, re.M) or [None, None])[1]
+        rep["approval_policy"] = _toml_string_value(text, "approval_policy")
+        rep["approvals_reviewer"] = _toml_string_value(text, "approvals_reviewer")
+        rep["sandbox_mode"] = _toml_string_value(text, "sandbox_mode")
+        model_instructions_file = _toml_string_value(text, "model_instructions_file")
         win_sec = re.search(r'(?ms)^\[windows\]\s*(.*?)(?=^\[|\Z)', text)
         win_sandbox = (re.search(r'^\s*sandbox\s*=\s*"([^"]*)"', win_sec.group(1), re.M) or [None, None])[1] if win_sec else None
         desk_sec = re.search(r'(?ms)^\[desktop\]\s*(.*?)(?=^\[|\Z)', text)
@@ -297,8 +526,11 @@ def cmd_status(home: Path, as_json: bool) -> int:
                 if win_sandbox == "elevated" else "ok"
             ),
         }
+    rep["model_instructions_file"] = model_instructions_file
     rules_dir = home / "rules"
     rules: dict = {}
+    markdown_rule_files: list[str] = []
+    execpolicy_files: list[str] = []
     if rules_dir.exists():
         for p in sorted(rules_dir.iterdir()):
             if p.is_file() and p.suffix in (".md", ".rules"):
@@ -306,9 +538,58 @@ def cmd_status(home: Path, as_json: bool) -> int:
                 rules[p.name] = {"prompt_rules": t.count('decision="prompt"'),
                                  "allow_rules": t.count('decision="allow"'),
                                  "forbidden_rules": t.count('decision="forbidden"')}
+                if p.suffix == ".md":
+                    markdown_rule_files.append(p.name)
+                else:
+                    execpolicy_files.append(p.name)
     rep["rules"] = rules
-    rep["custom_instructions"] = (home / "custom_instructions.md").exists()
+
+    agents_path = home / "AGENTS.md"
+    agents_text = None
+    agents_bytes = 0
+    agents_decode_error = False
+    if agents_path.exists():
+        try:
+            agents_raw = _read_raw(agents_path)
+            agents_bytes = len(agents_raw)
+            agents_text = _decode(agents_path, agents_raw)
+        except (OSError, UnicodeError):
+            agents_decode_error = True
+    agents_block = _agents_autonomy_status(agents_path)
+    agents_surface = {
+        "path": str(agents_path),
+        "exists": agents_path.exists(),
+        "native_injection_surface": True,
+        "bytes": agents_bytes,
+        "within_65536_byte_cap": agents_bytes <= AGENTS_MD_CAP_BYTES,
+        "decode_error": agents_decode_error,
+        "autonomy_block": agents_block,
+    }
+    ci_path = home / "custom_instructions.md"
+    ci_status = _custom_instruction_status(home, ci_path, agents_text, model_instructions_file)
+    rep["custom_instructions"] = ci_status["exists"]
+    rep["custom_instructions_injection"] = ci_status
     rep["vibe_zero_question_rule"] = (rules_dir / "vibe-zero-question.md").exists()
+    rep["instruction_surfaces"] = {
+        "agents_md": agents_surface,
+        "custom_instructions_md": ci_status,
+        "rules_markdown": {
+            "files": markdown_rule_files,
+            "native_injection_surface": False,
+            "injection_status": "reference_only_not_injected_verbatim",
+            "note": "rules/*.md becomes operative only through active AGENTS.md, model_instructions_file, or trusted hook wiring",
+        },
+        "execpolicy_rules": {
+            "files": execpolicy_files,
+            "native_surface": True,
+            "role": "command_policy_not_instruction_injection",
+        },
+    }
+    rep["template_freshness"] = {
+        "rules/demo1-ask-step-search.md": _template_file_status(rules_dir / "demo1-ask-step-search.md", ASK_STEP_SEARCH_MD),
+        "rules/vibe-zero-question.md": _template_file_status(rules_dir / "vibe-zero-question.md", VIBE_ZERO_QUESTION_MD),
+        "AGENTS.md#codex-vibe-autonomy": agents_block,
+    }
     if as_json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
@@ -317,6 +598,10 @@ def cmd_status(home: Path, as_json: bool) -> int:
         for name, r in rules.items():
             print(f"rules/{name}: allow={r['allow_rules']} prompt={r['prompt_rules']} forbidden={r['forbidden_rules']}")
         print(f"custom_instructions.md: {rep['custom_instructions']}  vibe-zero-question.md: {rep['vibe_zero_question_rule']}")
+        print("injection: "
+              f"custom_instructions.md={ci_status['injection_status']} live_credit={ci_status['live_credit']}  "
+              f"AGENTS.md autonomy={agents_block['freshness']} active={agents_block['active_injection']} "
+              f"end_byte={agents_block['end_byte']}/{AGENTS_MD_CAP_BYTES}")
     return 0
 
 
@@ -346,7 +631,15 @@ def cmd_apply(home: Path) -> int:
         backup(ask, stamp, log)
     write_if_changed(ask, ASK_STEP_SEARCH_MD, log)
 
-    write_if_changed(rules_dir / "vibe-zero-question.md", VIBE_ZERO_QUESTION_MD, log)
+    zq = rules_dir / "vibe-zero-question.md"
+    if zq.exists():
+        backup(zq, stamp, log)
+    write_if_changed(zq, VIBE_ZERO_QUESTION_MD, log)
+
+    agents = home / "AGENTS.md"
+    if agents.exists():
+        backup(agents, stamp, log)
+    sync_agents_autonomy_block(agents, log)
 
     ci = home / "custom_instructions.md"
     if not ci.exists():

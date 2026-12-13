@@ -1,6 +1,7 @@
 package com.example.lms.agent.roster;
 
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.service.AttachmentOwnerIdentity;
 import com.example.lms.service.ChatService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +41,9 @@ final class PromptAgent implements ProductAgent {
                                 h.getOrDefault("role", "user"), h.getOrDefault("content", ""))).toList())
                         .model(model).strictModelSelection(true).memoryMode("ephemeral")
                         .useWebSearch(false).useRag(false).maxTokens(1024).build();
+                if (request.ownerHash() != null) {
+                    dto.bindVerifiedRequestOwner(new AttachmentOwnerIdentity(request.ownerHash()));
+                }
                 var result = service.continueChat(dto);
                 if (result == null || result.content() == null || result.content().isBlank()) continue;
                 var citations = result.evidence().stream().filter(PromptAgent::isHttpUrl)

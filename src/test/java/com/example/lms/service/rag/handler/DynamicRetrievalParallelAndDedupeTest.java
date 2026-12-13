@@ -3,6 +3,8 @@ package com.example.lms.service.rag.handler;
 import com.example.lms.domain.ChatSession;
 import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.config.HyperparameterService;
+import com.example.lms.service.rag.AnswerQualityEvaluator;
 import com.example.lms.service.rag.LangChainRAGService;
 import com.example.lms.service.rag.QueryUtils;
 import com.example.lms.service.rag.WebSearchRetriever;
@@ -45,6 +47,100 @@ class DynamicRetrievalParallelAndDedupeTest {
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
+    }
+
+    @Test
+    void omittedWebDoesNotGiveVectorTheBm25Vote() {
+        var hp = mock(HyperparameterService.class);
+        when(hp.getDouble(any(String.class))).thenReturn(Double.NaN);
+        when(hp.getDouble("bm25")).thenReturn(25d);
+        when(hp.getDouble("kg")).thenReturn(2d);
+        var weighted = new DynamicRetrievalHandlerChain(null, null, null, null, web, null, rag,
+                null, null, graph, new RetrievalOrderService(), new WeightedReciprocalRankFuser(60, hp, ""),
+                null, null, null);
+        ReflectionTestUtils.setField(weighted, "topK", 1);
+        var vector = mock(ContentRetriever.class);
+        when(rag.asContentRetriever(any())).thenReturn(vector);
+        when(vector.retrieve(any())).thenReturn(List.of(document("https://example.org/v", "A vector result.")));
+        var relation = document("https://example.org/g", "A graph result.");
+        when(graph.retrieve(any())).thenReturn(List.of(relation));
+        for (var order : List.of(List.of("kg", "vector"), List.of("vector", "kg"))) {
+            var docs = new ArrayList<Content>();
+            weighted.handle(QueryUtils.buildQuery("relation", Map.of("rag.dynamic.route", "GRAPH_RAG",
+                    "retrieval.order", order, "retrieval.kg.enabled", true, "allowWeb", false,
+                    "enableSelfAsk", false, "enableAnalyze", false)), docs);
+            assertThat(docs).containsExactly(relation);
+            assertThat(TraceStore.get("rag.fusion.weights.kg")).isEqualTo(2d);
+        }
+        verify(hp, never()).getDouble("bm25");
+    }
+
+    @Test
+    void terminalWebReceiptSuppressesRepairEvenWhenWebReturnedEmpty() {
+        var handler = new EvidenceRepairHandler(web, null, "", "");
+        ReflectionTestUtils.setField(handler, "criticEnabled", true);
+        var query = QueryUtils.buildQuery("synthetic evidence", Map.of("allowWeb", true));
+        for (int code : List.of(401, 403, 429)) {
+            TraceStore.clear();
+            TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", code)));
+            handler.handle(query, new ArrayList<>());
+            verify(web, never()).retrieve(any());
+            assertThat(TraceStore.get("rag.critic.skipReason")).isEqualTo("terminal_provider_receipt");
+        }
+    }
+
+    @Test
+    void onlyNewRepairEvidenceIsAppended() {
+        var handler = new EvidenceRepairHandler(web, null, "", "");
+        ReflectionTestUtils.setField(handler, "criticEnabled", true);
+        var a = document("https://example.org/a", "First independent passage.");
+        var b = document("https://example.org/b", "Another independent passage.");
+        when(web.retrieve(any())).thenReturn(List.of(a, b));
+        var docs = new ArrayList<>(List.of(a));
+        handler.handle(QueryUtils.buildQuery("synthetic evidence", Map.of()), docs);
+        assertThat(docs).containsExactly(a, b);
+        assertThat(TraceStore.get("rag.critic.docs.after")).isEqualTo(2);
+    }
+
+    @Test
+    void repairPreservesIndependentUrlsWithTheSamePassage() {
+        var handler = new EvidenceRepairHandler(web, null, "", "");
+        var a = document("https://example.org/a", "Shared passage.");
+        var duplicate = document("https://example.org/a", "Shared   passage.");
+        var b = document("https://example.net/b", "Shared passage.");
+        when(web.retrieve(any())).thenReturn(List.of(duplicate, b, b));
+        var docs = new ArrayList<>(List.of(a));
+        ReflectionTestUtils.setField(handler, "criticEnabled", true);
+        handler.handle(QueryUtils.buildQuery("synthetic evidence", Map.of()), docs);
+        assertThat(docs).containsExactly(a, b);
+        assertThat(TraceStore.get("retrieval.stage.repair.innerOutCount")).isEqualTo(2);
+    }
+
+    @Test
+    void repairUsesTheCriticAndRespectsWebPolicy() {
+        var supplemental = mock(WebSearchRetriever.class);
+        var handler = new EvidenceRepairHandler(supplemental, null, "", "");
+        var critic = mock(AnswerQualityEvaluator.class);
+        ReflectionTestUtils.setField(handler, "criticEnabled", true);
+        ReflectionTestUtils.setField(handler, "evaluator", critic);
+        var dynamic = new DynamicRetrievalHandlerChain(null, null, null, null, web, null, rag,
+                handler, null, graph, new RetrievalOrderService(), new WeightedReciprocalRankFuser(60, null, ""),
+                null, null, null);
+        var query = QueryUtils.buildQuery("evidence", Map.of("allowRag", false,
+                "enableSelfAsk", false, "enableAnalyze", false));
+        when(critic.evaluateRetrieval(any(), any(), org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(new AnswerQualityEvaluator.RetrievalEvaluation(
+                        AnswerQualityEvaluator.Decision.ACCEPT, 1, 2, 2, "sufficient"),
+                        new AnswerQualityEvaluator.RetrievalEvaluation(
+                                AnswerQualityEvaluator.Decision.REPAIR_WITH_WEB, 0, 0, 0, "sparse"));
+        dynamic.handle(query, new ArrayList<>());
+        verify(supplemental, never()).retrieve(any());
+        dynamic.handle(query, new ArrayList<>());
+        verify(supplemental).retrieve(any());
+        dynamic.handle(QueryUtils.buildQuery("evidence", Map.of("allowRag", false, "allowWeb", false,
+                "enableSelfAsk", false, "enableAnalyze", false)), new ArrayList<>());
+        verify(supplemental).retrieve(any());
     }
 
     @Test

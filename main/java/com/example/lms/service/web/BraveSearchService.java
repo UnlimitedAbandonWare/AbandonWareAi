@@ -255,6 +255,11 @@ public class BraveSearchService implements WebSearchProvider {
                 && !laneRateLimits.forLane("base").isBlocked(System.currentTimeMillis());
     }
 
+    private boolean baseLaneQuotaAvailable() {
+        return hasIndependentKeyLanes()
+                && laneRateLimits.forLane("base").quotaExhaustedUntilEpochMs() <= System.currentTimeMillis();
+    }
+
     public boolean hasUsableIndependentLane() {
         return configEnabled && hasIndependentKeyLanes() && (freeLaneActive() || baseLaneAvailable());
     }
@@ -266,7 +271,9 @@ public class BraveSearchService implements WebSearchProvider {
     public void recordLaneQuotaExhausted(String lane, long resetAtEpochMs) {
         laneRateLimits.forLane(lane).latchQuotaUntil(resetAtEpochMs);
         if ("free".equals(lane) || "legacy".equals(lane)) markQuotaExhausted();
-        if (!hasUsableIndependentLane()) setOperationallyDisabled("quota_exhausted");
+        if (!configEnabled || !(freeLaneActive() || baseLaneQuotaAvailable())) {
+            setOperationallyDisabled("quota_exhausted");
+        }
         TraceStore.put("web.brave.providerDisabled", !isEnabled());
     }
 
@@ -385,9 +392,7 @@ public class BraveSearchService implements WebSearchProvider {
                     ProviderCredentialResolver.Provider.BRAVE);
             apiKey = resolution.valueOrNull();
             ProviderCredentialResolver.Resolution free = resolver.resolveBraveFree();
-            if (free.enabled()) {
-                apiKeyFree = free.valueOrNull();
-            }
+            apiKeyFree = free.valueOrNull();
         }
         freeLaneConfigured = !ConfigValueGuards.isMissing(apiKeyFree);
         if (ConfigValueGuards.isMissing(apiKey) && !freeLaneConfigured) {
@@ -537,6 +542,18 @@ public class BraveSearchService implements WebSearchProvider {
 
     public void completeFreeTierQuotaAfter429(QuotaReservation reservation, HttpHeaders headers, String errorBody) {
         completeFreeTierQuota(reservation, headers, false, isMonthlyQuotaError(errorBody));
+    }
+
+    public void completeQuotaAfter402(LaneReservation laneReservation, HttpHeaders headers) {
+        String lane = laneReservation == null ? "legacy" : requestKeyLane(laneReservation.token());
+        if (laneReservation != null && ("free".equals(lane) || "legacy".equals(lane))) {
+            completeFreeTierQuota(laneReservation.reservation(), headers, false, true);
+        } else if (laneReservation != null) {
+            completeFreeTierQuota(laneReservation.reservation(), headers, false);
+        }
+        recordLaneQuotaExhausted(lane,
+                ai.abandonware.nova.orch.web.brave.BraveRateLimitState.computeNextMonthStartUtcEpochMs(
+                        System.currentTimeMillis()));
     }
 
     private static boolean isMonthlyQuotaError(String errorBody) {
@@ -1206,12 +1223,11 @@ public class BraveSearchService implements WebSearchProvider {
         }
 
         // Gate -1: cool-down after 429 to avoid retry storms.
-        long now = System.currentTimeMillis();
-        long cooldownUntil = cooldownUntilEpochMs.get();
-        if (now < cooldownUntil) {
+        long cooldownRemaining = cooldownRemainingMs();
+        if (cooldownRemaining > 0L) {
             traceBraveCounts(safeQuery, topK, 0, 0, false, "cooldown");
             long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
-            return BraveSearchResult.cooldown(cooldownUntil - now, elapsedMs);
+            return BraveSearchResult.cooldown(cooldownRemaining, elapsedMs);
         }
 
         // Gate 0: Brave 비활성 / 로컬 월 쿼터 소진
@@ -1233,14 +1249,7 @@ public class BraveSearchService implements WebSearchProvider {
         }
 
         // Gate 1: 달 바뀌면 월 카운터 리셋
-        LocalDate today = LocalDate.now();
-        if (today.getYear() != lastResetDate.getYear()
-                || !today.getMonth().equals(lastResetDate.getMonth())) {
-            monthlyRemaining.set(props.monthlyQuota());
-            quotaExhausted = false;
-            providerReportedExhausted = false;
-            lastResetDate = today;
-        }
+        resetQuotaForMonthRollover(LocalDate.now());
 
         // Gate 2: 로컬 월 쿼터
         if (props.monthlyQuota() > 0 && monthlyRemaining.get() <= 0) {
@@ -1248,6 +1257,13 @@ public class BraveSearchService implements WebSearchProvider {
                 quotaExhausted = true;
                 TraceStore.put("web.brave.keyLane", "base");
                 TraceStore.put("web.brave.failoverReason", "quota_exhausted");
+            } else if (baseLaneQuotaAvailable()) {
+                quotaExhausted = true;
+                long remainingMs = Math.max(0L,
+                        laneRateLimits.forLane("base").cooldownUntilEpochMs().get() - System.currentTimeMillis());
+                traceBraveCounts(safeQuery, topK, 0, 0, false, "cooldown");
+                long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
+                return BraveSearchResult.cooldown(remainingMs, elapsedMs);
             } else {
             markQuotaExhaustedAndDisable("quota_exhausted");
 
@@ -1500,8 +1516,12 @@ public class BraveSearchService implements WebSearchProvider {
                         msg, elapsedMs), "http-503");
             }
 
-            // For other HTTP errors, preserve existing behavior (no local cooldown)
-            completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
+            if (code == 402) {
+                completeQuotaAfter402(laneReservation, e.getResponseHeaders());
+            } else {
+                // For other HTTP errors, preserve existing behavior (no local cooldown)
+                completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
+            }
             if (permit != null) {
                 NightmareBreaker.FailureKind kind = code >= 500
                         ? NightmareBreaker.FailureKind.HTTP_5XX
@@ -2206,9 +2226,24 @@ public class BraveSearchService implements WebSearchProvider {
     // ---------------------------------------------------------------------
     // [Fix] Rate-limit / 429 handling helpers
     // ---------------------------------------------------------------------
+    private static final ThreadLocal<Integer> FREE_LANE_RESERVE_FLOOR = new ThreadLocal<>();
+
+    public BraveSearchResult searchWithMetaPreservingFreeReserve(String query, int limit, int freeReserveFloor) {
+        Integer previous = FREE_LANE_RESERVE_FLOOR.get();
+        FREE_LANE_RESERVE_FLOOR.set(Math.max(0, freeReserveFloor));
+        try {
+            return searchWithMeta(query, limit);
+        } finally {
+            if (previous == null) FREE_LANE_RESERVE_FLOOR.remove();
+            else FREE_LANE_RESERVE_FLOOR.set(previous);
+        }
+    }
+
     boolean freeLaneActive() {
+        Integer floorObj = FREE_LANE_RESERVE_FLOOR.get();
+        int floor = (floorObj != null && floorObj > 0 && baseLaneAvailable()) ? floorObj : 0;
         return freeLaneConfigured && !quotaExhausted
-                && (props.monthlyQuota() <= 0 || monthlyRemaining.get() > 0)
+                && (props.monthlyQuota() <= 0 || monthlyRemaining.get() > floor)
                 && !laneRateLimits.forLane("free").isBlocked(System.currentTimeMillis())
                 && !ConfigValueGuards.isMissing(apiKeyFree);
     }
@@ -2227,6 +2262,9 @@ public class BraveSearchService implements WebSearchProvider {
         QuotaReservation reservation = (!freeLaneConfigured || freeLane)
                 ? tryReserveFreeTierQuota()
                 : QuotaReservation.unmanaged();
+        if (freeLane && !reservation.allowed() && baseLaneAvailable()) {
+            return new LaneReservation(apiKey, false, QuotaReservation.unmanaged());
+        }
         return new LaneReservation(freeLane ? apiKeyFree : apiKey, freeLane, reservation);
     }
 
@@ -2237,7 +2275,7 @@ public class BraveSearchService implements WebSearchProvider {
     private void markQuotaExhaustedAndDisable(String reason) {
         quotaExhausted = true;
         monthlyRemaining.updateAndGet(v -> Math.max(0, v));
-        boolean providerDisabled = !baseLaneAvailable();
+        boolean providerDisabled = !baseLaneQuotaAvailable();
         if (providerDisabled) {
             setOperationallyDisabled(reason == null || reason.isBlank() ? "quota_exhausted" : reason);
         }

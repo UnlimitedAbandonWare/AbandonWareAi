@@ -67,13 +67,73 @@ function script:PRV-RunSmokeModeRaw([string]$Root, [string]$Mode, [string]$BaseU
 function script:PRV-Sha12([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.Substring(0, 12)
 }
-function script:Resolve-PRVServedLanes([string]$Root) {
-    # dev_reload_watch Resolve-DevServedStaticDir 와 같은 build\<lane>\resources\main\static.
-    # 존재하는 lane 전부를 비교 대상으로 둔다(어느 lane 도 없으면 확인 불가 = not ok).
+function script:PRV-ZipEntrySha12([string]$JarPath, [string]$EntryPath) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($JarPath)
+    try {
+        $norm = $EntryPath -replace '\\', '/'
+        $entry = $zip.GetEntry($norm)
+        if ($null -eq $entry) {
+            $entry = $zip.GetEntry(($norm -replace '/', '\'))
+        }
+        if ($null -eq $entry) {
+            $entry = $zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $norm } | Select-Object -First 1
+        }
+        if ($null -eq $entry) { return $null }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = $entry.Open()
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([BitConverter]::ToString($bytes) -replace '-', '').Substring(0, 12)
+        } finally {
+            $stream.Dispose()
+            $sha.Dispose()
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+function script:Resolve-PRVBootJarFromPointer([string]$Root, [string]$PointerRelPath) {
+    $ptrPath = Join-Path $Root $PointerRelPath
+    if (-not (Test-Path -LiteralPath $ptrPath -PathType Leaf)) { return $null }
+    try {
+        $doc = Get-Content -LiteralPath $ptrPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $relDir = [string](script:Get-PRVProp $doc 'release')
+    if (-not [string]::IsNullOrWhiteSpace($relDir)) {
+        $cand = if ([IO.Path]::IsPathRooted($relDir)) { Join-Path $relDir 'app.jar' } else { Join-Path (Join-Path $Root $relDir) 'app.jar' }
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    $rid = [string](script:Get-PRVProp $doc 'releaseId')
+    if (-not [string]::IsNullOrWhiteSpace($rid)) {
+        $cand = Join-Path $Root ("run\g2-runtime\releases\{0}\app.jar" -f $rid)
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    return $null
+}
+function script:Resolve-PRVServedLanes([string]$Root, [string[]]$ServiceIds = @()) {
+    # Inspect build\<lane>\resources\main\static AND active run\g2-runtime\{current,dev}.json boot-*.jar releases.
     $found = @()
     foreach ($lane in $script:PRVServedLanes) {
         $d = Join-Path $Root ('build\{0}\resources\main\static' -f $lane)
-        if (Test-Path -LiteralPath $d -PathType Container) { $found += [pscustomobject]@{ lane = $lane; dir = $d } }
+        if (Test-Path -LiteralPath $d -PathType Container) { $found += [pscustomobject]@{ lane = $lane; kind = 'dir'; dir = $d; jar = $null } }
+    }
+    $svcList = @($ServiceIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $hasMain = ($svcList -contains 'meta-display-spring') -or ($svcList -contains 'g2-display-static') -or ($svcList.Count -eq 0)
+    $hasDev = ($svcList -contains 'spring-dev') -or ($svcList.Count -eq 0)
+    if ($hasMain) {
+        $mainJar = script:Resolve-PRVBootJarFromPointer $Root 'run\g2-runtime\current.json'
+        if (-not [string]::IsNullOrWhiteSpace($mainJar)) {
+            $found += [pscustomobject]@{ lane = 'runtime-main-bootjar'; kind = 'boot-jar'; dir = $null; jar = $mainJar }
+        }
+    }
+    if ($hasDev) {
+        $devJar = script:Resolve-PRVBootJarFromPointer $Root 'run\g2-runtime\dev.json'
+        if (-not [string]::IsNullOrWhiteSpace($devJar)) {
+            $found += [pscustomobject]@{ lane = 'runtime-dev-bootjar'; kind = 'boot-jar'; dir = $null; jar = $devJar }
+        }
     }
     return $found
 }
@@ -83,10 +143,11 @@ function Get-PostReloadFreshness {
     # 반환 @{ok;lanes=@();checked;items=@();reason} — lane 없음/미스매치/absent 모두 ok=false.
     param(
         [string[]]$Paths = @(),
-        [string]$Root = $script:PRVRoot
+        [string]$Root = $script:PRVRoot,
+        [string[]]$ServiceIds = @()
     )
     $srcStatic = [IO.Path]::GetFullPath((Join-Path $Root 'main\resources\static'))
-    $lanes = @(script:Resolve-PRVServedLanes $Root)
+    $lanes = @(script:Resolve-PRVServedLanes $Root $ServiceIds)
     $items = @()
     if ($lanes.Count -eq 0) {
         return [pscustomobject]@{ ok = $false; lanes = @(); checked = 0; items = @(); reason = 'served-lane-unresolved' }
@@ -112,15 +173,28 @@ function Get-PostReloadFreshness {
         $allMatch = $true
         $per = @()
         foreach ($l in $lanes) {
-            $dest = Join-Path $l.dir $rel
-            if (Test-Path -LiteralPath $dest -PathType Leaf) {
-                $dstSha = script:PRV-Sha12 $dest
-                $m = ($dstSha -eq $srcSha)
-                if (-not $m) { $allMatch = $false }
-                $per += [pscustomobject]@{ lane = $l.lane; ok = $m; verdict = $(if ($m) { 'match' } else { 'stale' }); srcSha = $srcSha; dstSha = $dstSha }
+            if ($l.kind -eq 'boot-jar') {
+                $entryPath = ('BOOT-INF/classes/static/' + ($rel -replace '\\', '/'))
+                $dstSha = script:PRV-ZipEntrySha12 $l.jar $entryPath
+                if ($null -ne $dstSha) {
+                    $m = ($dstSha -eq $srcSha)
+                    if (-not $m) { $allMatch = $false }
+                    $per += [pscustomobject]@{ lane = $l.lane; ok = $m; verdict = $(if ($m) { 'match' } else { 'stale' }); srcSha = $srcSha; dstSha = $dstSha }
+                } else {
+                    $allMatch = $false
+                    $per += [pscustomobject]@{ lane = $l.lane; ok = $false; verdict = 'absent'; srcSha = $srcSha; dstSha = $null }
+                }
             } else {
-                $allMatch = $false
-                $per += [pscustomobject]@{ lane = $l.lane; ok = $false; verdict = 'absent'; srcSha = $srcSha; dstSha = $null }
+                $dest = Join-Path $l.dir $rel
+                if (Test-Path -LiteralPath $dest -PathType Leaf) {
+                    $dstSha = script:PRV-Sha12 $dest
+                    $m = ($dstSha -eq $srcSha)
+                    if (-not $m) { $allMatch = $false }
+                    $per += [pscustomobject]@{ lane = $l.lane; ok = $m; verdict = $(if ($m) { 'match' } else { 'stale' }); srcSha = $srcSha; dstSha = $dstSha }
+                } else {
+                    $allMatch = $false
+                    $per += [pscustomobject]@{ lane = $l.lane; ok = $false; verdict = 'absent'; srcSha = $srcSha; dstSha = $null }
+                }
             }
         }
         $checked++
@@ -136,9 +210,30 @@ function Get-PostReloadFreshness {
     }
 }
 
+function script:PRV-RunDevVerifyRaw([string]$DevBaseUrl = 'http://127.0.0.1:18190', [string]$DevMgmtUrl = 'http://127.0.0.1:18191') {
+    $checks = @("$DevBaseUrl/chat", "$DevMgmtUrl/actuator/health")
+    $details = @()
+    foreach ($u in $checks) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($u)
+            $req.Proxy = $null; $req.Method = 'GET'; $req.Timeout = 5000; $req.ReadWriteTimeout = 5000
+            $resp = $req.GetResponse()
+            $code = [int]$resp.StatusCode
+            $resp.Close()
+            $details += ("{0}=>{1}" -f $u, $code)
+            if ($code -ne 200) { return [pscustomobject]@{ exit = 6; tail = ($details -join ' | ') } }
+        } catch {
+            $details += ("{0}=>ERR:{1}" -f $u, $_.Exception.Message)
+            return [pscustomobject]@{ exit = 3; tail = ($details -join ' | ') }
+        }
+    }
+    return [pscustomobject]@{ exit = 0; tail = ($details -join ' | ') }
+}
+
 function script:New-PRVDeps {
     return @{
         RunVerifyRag = { param($Root) script:PRV-RunVerifyRagRaw $Root }
+        RunDevVerify = { script:PRV-RunDevVerifyRaw }
         RunSmokeMode = { param($Root, $Mode, $BaseUrl, $OutFile) script:PRV-RunSmokeModeRaw $Root $Mode $BaseUrl $OutFile }
     }
 }
@@ -178,34 +273,51 @@ function Invoke-PostReloadVerify {
         [void]$ev.Add('tier NONE: nothing to verify (no restart, no external call)')
     } elseif ($Tier -eq 'STATIC' -or $Tier -eq 'UNKNOWN') {
         if ($Tier -eq 'UNKNOWN') { [void]$ev.Add('tier UNKNOWN: conservative read-only served-asset check (same as STATIC)') }
-        $freshness = Get-PostReloadFreshness -Paths $Paths -Root $Root
+        $freshness = Get-PostReloadFreshness -Paths $Paths -Root $Root -ServiceIds $ServiceIds
         $ok = [bool](script:Get-PRVProp $freshness 'ok')
         $reason = [string](script:Get-PRVProp $freshness 'reason')
         [void]$ev.Add(("freshness ok={0} checked={1} lanes={2} reason={3}" -f $ok, [int](script:Get-PRVProp $freshness 'checked'), ((@($freshness.lanes)) -join ','), $reason))
     } else {
-        # SPRING: Verify-RAG.bat -> smoke get/display (chat send 없음).
-        if ($DryRun) {
-            [void]$ev.Add('dry-run plan: cmd /c Verify-RAG.bat (env AWX_RAG_JSON=1 AWX_RAG_NO_PAUSE=1) -> expect exit 0')
-            [void]$ev.Add(("dry-run plan: python -B {0} --mode get --base {1} [--expect-v from templates\chat-ui.html] ; --mode display ; chat send 생략" -f $script:PRVSmokeKit, $BaseUrl))
-        } else {
-            $vr = & $D.RunVerifyRag -Root $Root
-            $verifyExit = [int](script:Get-PRVProp $vr 'exit')
-            [void]$ev.Add(("Verify-RAG.bat exit={0} tail={1}" -f $verifyExit, [string](script:Get-PRVProp $vr 'tail')))
-            New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
-            $smokeMap = [ordered]@{}
-            $smokeOk = $true
-            foreach ($mode in @('get', 'display')) {
-                $outFile = Join-Path $RunDir ("smoke-{0}.json" -f $mode)
-                $sr = & $D.RunSmokeMode -Root $Root -Mode $mode -BaseUrl $BaseUrl -OutFile $outFile
-                $scode = [int](script:Get-PRVProp $sr 'exit')
-                $smokeMap[$mode] = [pscustomobject]@{ exit = $scode; out = (Join-Path $RunDir ("smoke-{0}.json" -f $mode)); tail = [string](script:Get-PRVProp $sr 'out') }
-                [void]$ev.Add(("smoke.{0} exit={1} tail={2}" -f $mode, $scode, [string](script:Get-PRVProp $sr 'out')))
-                if ($scode -ne 0) { $smokeOk = $false }
+        $isDevOnly = ((@($ServiceIds) -contains 'spring-dev') -and (@($ServiceIds) -notcontains 'meta-display-spring'))
+        if ($isDevOnly) {
+            if ($DryRun) {
+                [void]$ev.Add('dry-run plan: dev health http://127.0.0.1:18190/chat & http://127.0.0.1:18191/actuator/health -> expect 200 (18180 untouched)')
+            } else {
+                $dvFn = if ($D.ContainsKey('RunDevVerify')) { $D.RunDevVerify } else { { script:PRV-RunDevVerifyRaw } }
+                $dv = & $dvFn
+                $verifyExit = [int](script:Get-PRVProp $dv 'exit')
+                [void]$ev.Add(("dev-18190-verify exit={0} tail={1}" -f $verifyExit, [string](script:Get-PRVProp $dv 'tail')))
+                $smoke = [pscustomobject]@{ ok = ($verifyExit -eq 0); dev = $dv }
+                if ($verifyExit -ne 0) {
+                    $ok = $false
+                    $reason = ("devVerifyExit={0}" -f $verifyExit)
+                }
             }
-            $smoke = [pscustomobject]@{ ok = $smokeOk; get = $smokeMap['get']; display = $smokeMap['display'] }
-            if ($verifyExit -ne 0 -or -not $smokeOk) {
-                $ok = $false
-                $reason = ("verifyExit={0} smokeOk={1}" -f $verifyExit, $smokeOk)
+        } else {
+            # SPRING (main / meta-display-spring): Verify-RAG.bat -> smoke get/display (chat send 없음).
+            if ($DryRun) {
+                [void]$ev.Add('dry-run plan: cmd /c Verify-RAG.bat (env AWX_RAG_JSON=1 AWX_RAG_NO_PAUSE=1) -> expect exit 0')
+                [void]$ev.Add(("dry-run plan: python -B {0} --mode get --base {1} [--expect-v from templates\chat-ui.html] ; --mode display ; chat send 생략" -f $script:PRVSmokeKit, $BaseUrl))
+            } else {
+                $vr = & $D.RunVerifyRag -Root $Root
+                $verifyExit = [int](script:Get-PRVProp $vr 'exit')
+                [void]$ev.Add(("Verify-RAG.bat exit={0} tail={1}" -f $verifyExit, [string](script:Get-PRVProp $vr 'tail')))
+                New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
+                $smokeMap = [ordered]@{}
+                $smokeOk = $true
+                foreach ($mode in @('get', 'display')) {
+                    $outFile = Join-Path $RunDir ("smoke-{0}.json" -f $mode)
+                    $sr = & $D.RunSmokeMode -Root $Root -Mode $mode -BaseUrl $BaseUrl -OutFile $outFile
+                    $scode = [int](script:Get-PRVProp $sr 'exit')
+                    $smokeMap[$mode] = [pscustomobject]@{ exit = $scode; out = (Join-Path $RunDir ("smoke-{0}.json" -f $mode)); tail = [string](script:Get-PRVProp $sr 'out') }
+                    [void]$ev.Add(("smoke.{0} exit={1} tail={2}" -f $mode, $scode, [string](script:Get-PRVProp $sr 'out')))
+                    if ($scode -ne 0) { $smokeOk = $false }
+                }
+                $smoke = [pscustomobject]@{ ok = $smokeOk; get = $smokeMap['get']; display = $smokeMap['display'] }
+                if ($verifyExit -ne 0 -or -not $smokeOk) {
+                    $ok = $false
+                    $reason = ("verifyExit={0} smokeOk={1}" -f $verifyExit, $smokeOk)
+                }
             }
         }
     }

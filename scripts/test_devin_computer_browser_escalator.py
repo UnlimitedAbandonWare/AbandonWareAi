@@ -235,6 +235,218 @@ class TestComputerBrowserEscalator(unittest.TestCase):
         self.assertNotIn("topsecret-sol5-marker", summary)
         self.assertNotIn("secret-cookie-marker", receipt)
 
+    def test_cli_pass_marks_unverified_claim_and_strict_gui_proof_requires_mcp_event(self):
+        status = self.escalator.check_tier_status()
+        self.assertFalse(status["tier1_computer_use"]["desktop_computer_use_verified"])
+        self.assertEqual(status["tier1_computer_use"]["execution_surface"], "codex_cli_exec")
+
+        with patch.object(self.escalator, "execute_computer_use_attempt", return_value=(True, "RESULT: PASS", "", 0)):
+            legacy = self.escalator.run_escalation_lifecycle(goal="Native desktop inspect", max_computer_retries=1)
+            self.assertEqual(legacy["overall_status"], "PASS")
+            self.assertFalse(legacy["desktop_computer_use_verified"])
+            self.assertEqual(legacy["computer_use_proof_kind"], "cli_unverified_claim")
+            self.assertEqual(legacy["history"][0]["execution_surface"], "codex_cli_exec")
+
+            strict_fail = self.escalator.run_escalation_lifecycle(
+                goal="Native desktop inspect", max_computer_retries=1, require_gui_proof=True,
+            )
+            self.assertEqual(strict_fail["overall_status"], "FAIL")
+            self.assertEqual(strict_fail["blocked_reason"], "desktop_gui_receipt_unverified")
+            self.assertFalse(strict_fail["desktop_computer_use_verified"])
+
+        fake_repo = Path(self.temp_dir.name) / "repo"
+        sess_dir = fake_repo / "data" / "agent-handoff" / "agy-codex" / "20261207-cua-verified"
+        sess_dir.mkdir(parents=True)
+        (sess_dir / "events.jsonl").write_text(
+            json.dumps({
+                "type": "item.completed",
+                "item": {"type": "mcp_tool_call", "server": "node_repl", "tool": "js", "status": "completed"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        esc_with_repo = ComputerBrowserEscalator(repo_root=fake_repo, handoff_dir=self.handoff_dir)
+        banner_out = f"[CODEX GPT-6.2-SOL SUCCESS] Session: {sess_dir}\n--- Output ---\nRESULT: PASS"
+        with patch.object(esc_with_repo, "execute_computer_use_attempt", return_value=(True, banner_out, "", 0)):
+            strict_ok = esc_with_repo.run_escalation_lifecycle(
+                goal="Native desktop inspect", max_computer_retries=1, require_gui_proof=True,
+            )
+            self.assertEqual(strict_ok["overall_status"], "PASS")
+            self.assertTrue(strict_ok["desktop_computer_use_verified"])
+            self.assertEqual(strict_ok["computer_use_proof_kind"], "desktop_gui_receipt_verified")
+
+    def test_single_session_computer_use_mutex_blocks_concurrent_foreground_contender(self):
+        from scripts.owned_file_lock import owned_file_lock
+
+        shared_locks = Path(self.temp_dir.name) / "shared-locks"
+        shared_locks.mkdir(parents=True)
+        contender = ComputerBrowserEscalator(handoff_dir=self.handoff_dir, lock_dir=shared_locks)
+        with owned_file_lock(shared_locks / "computer-use-foreground.lock", timeout=0), \
+             patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            res = contender.run_escalation_lifecycle(
+                goal="Concurrent GUI attempt", max_computer_retries=2, require_gui_proof=True,
+            )
+            child.assert_not_called()
+            self.assertEqual(res["overall_status"], "FAIL")
+            self.assertEqual(res["final_exit_code"], 75)
+            self.assertEqual(res["history"][0]["error_preview"], "computer_use_session_busy")
+
+    def test_duplicate_task_and_circular_hop_chain_are_blocked_before_launch(self):
+        from scripts.owned_file_lock import owned_file_lock
+
+        shared_locks = Path(self.temp_dir.name) / "task-locks"
+        shared_locks.mkdir(parents=True)
+        esc = ComputerBrowserEscalator(handoff_dir=self.handoff_dir, lock_dir=shared_locks)
+
+        with patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            cyc = esc.run_escalation_lifecycle(
+                goal="Cyclic handoff", max_computer_retries=1, hop_chain=["agy", "codex", "agy"],
+            )
+            self.assertEqual(cyc["overall_status"], "FAIL")
+            self.assertEqual(cyc["blocked_reason"], "circular_delegation_blocked")
+            child.assert_not_called()
+
+            with patch.dict("os.environ", {"AWX_ESCALATOR_ACTIVE": "1"}):
+                reent = esc.run_escalation_lifecycle(goal="Reentrant call", max_computer_retries=1)
+                self.assertEqual(reent["overall_status"], "FAIL")
+                self.assertEqual(reent["blocked_reason"], "circular_delegation_blocked")
+                child.assert_not_called()
+
+            tid = "agy-cua-task-01"
+            t_hash = hashlib.sha256(tid.encode("utf-8")).hexdigest()[:16]
+            with owned_file_lock(shared_locks / f"task-{t_hash}.lock", timeout=0):
+                dup = esc.run_escalation_lifecycle(goal="Duplicate task", max_computer_retries=1, task_id=tid)
+                self.assertEqual(dup["overall_status"], "FAIL")
+                self.assertEqual(dup["blocked_reason"], "duplicate_task_in_flight")
+                child.assert_not_called()
+
+    def test_browser_first_skips_cli_retries_and_preserves_continuity_envelope(self):
+        url = "http://127.0.0.1:18180/chat"
+        receipt = {
+            "verdict": "PASS", "check": "chat-ui", "url": url,
+            "httpStatus": 200, "composerInteraction": True, "sendVisible": True, "blockedRequests": 0,
+        }
+        with patch("scripts.devin_computer_browser_escalator.shutil.which", return_value="node"), \
+             patch.object(self.escalator, "execute_computer_use_attempt") as mock_cli, \
+             patch("scripts.devin_computer_browser_escalator.subprocess.run") as mock_pw:
+            mock_pw.return_value = CompletedProcess([], 0, json.dumps(receipt), "")
+            res = self.escalator.run_escalation_lifecycle(
+                goal="Verify /chat composer fast",
+                url=url,
+                max_computer_retries=2,
+                browser_check="chat-ui",
+                browser_first=True,
+                task_id="agy-codex-cua-20261207",
+                owner="agy-carbon",
+                commit_sha="7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+                hop_chain=["agy", "playwright"],
+            )
+            mock_cli.assert_not_called()
+            mock_pw.assert_called_once()
+            self.assertEqual(res["overall_status"], "PASS")
+            self.assertEqual(res["final_stage"], "STAGE_2_VIRTUAL_BROWSER")
+            self.assertEqual(res["computer_use_proof_kind"], "playwright_dom_receipt")
+            self.assertEqual(res["continuity"]["task_id"], "agy-codex-cua-20261207")
+            self.assertEqual(res["continuity"]["owner"], "agy-carbon")
+            self.assertEqual(res["continuity"]["commit_sha"], "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76")
+            self.assertEqual(res["continuity"]["state"], "PASS")
+            self.assertTrue(res["continuity"]["receipt_path"].startswith("<external-handoff-dir>/"))
+
+    def test_sol05_r1_counterexamples_busy_strict_hop_and_receipt_guards(self):
+        from scripts.owned_file_lock import owned_file_lock
+
+        shared_locks = Path(self.temp_dir.name) / "r2-locks"
+        shared_locks.mkdir(parents=True)
+        url = "http://127.0.0.1:18180/chat"
+        pw_receipt = {
+            "verdict": "PASS", "check": "chat-ui", "url": url,
+            "httpStatus": 200, "composerInteraction": True, "sendVisible": True, "blockedRequests": 0,
+        }
+        esc = ComputerBrowserEscalator(handoff_dir=self.handoff_dir, lock_dir=shared_locks)
+
+        # (a) Foreground lock busy must NOT be overwritten by Stage 2 browser fallback PASS
+        with owned_file_lock(shared_locks / "computer-use-foreground.lock", timeout=0), \
+             patch("scripts.devin_computer_browser_escalator.shutil.which", return_value="node"), \
+             patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            child.return_value = CompletedProcess([], 0, json.dumps(pw_receipt), "")
+            busy_res = esc.run_escalation_lifecycle(
+                goal="Contended GUI task", url=url, max_computer_retries=1, browser_check="chat-ui",
+            )
+            child.assert_not_called()
+            self.assertEqual(busy_res["overall_status"], "FAIL")
+            self.assertEqual(busy_res["final_exit_code"], 75)
+            self.assertEqual(busy_res["blocked_reason"], "computer_use_session_busy")
+
+        # (b & c) Inherited cyclic env hop_chain cannot be suppressed by acyclic arg; JWT/secret hops are stripped
+        jwt_like = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        with patch.dict("os.environ", {"AWX_ESCALATOR_HOP_CHAIN": "agy,codex,agy"}), \
+             patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            inh = esc.run_escalation_lifecycle(goal="Inherited cycle", max_computer_retries=1, hop_chain=["local"])
+            self.assertEqual(inh["overall_status"], "FAIL")
+            self.assertEqual(inh["blocked_reason"], "circular_delegation_blocked")
+            child.assert_not_called()
+
+        with patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            sec_hop = esc.run_escalation_lifecycle(goal="Token hop", max_computer_retries=1, hop_chain=["agy", jwt_like])
+            self.assertEqual(sec_hop["overall_status"], "FAIL")
+            self.assertEqual(sec_hop["blocked_reason"], "circular_delegation_blocked")
+            self.assertNotIn(jwt_like.lower(), json.dumps(sec_hop).lower())
+            child.assert_not_called()
+
+        # (d1) require_gui_proof=True must NOT pass via browser_check fallback when GUI proof is false
+        with patch.object(esc, "execute_computer_use_attempt", return_value=(True, "RESULT: PASS", "", 0)), \
+             patch("scripts.devin_computer_browser_escalator.shutil.which", return_value="node"), \
+             patch("scripts.devin_computer_browser_escalator.subprocess.run") as child:
+            child.return_value = CompletedProcess([], 0, json.dumps(pw_receipt), "")
+            strict_with_pw = esc.run_escalation_lifecycle(
+                goal="Strict GUI with browser_check", url=url, max_computer_retries=1,
+                browser_check="chat-ui", require_gui_proof=True,
+            )
+            child.assert_not_called()
+            self.assertEqual(strict_with_pw["overall_status"], "FAIL")
+            self.assertEqual(strict_with_pw["blocked_reason"], "desktop_gui_receipt_unverified")
+
+        # (d2) Missing status, substring server name, and symlinked events.jsonl must all fail GUI receipt check
+        fake_repo = Path(self.temp_dir.name) / "repo-r2"
+        bad_dir = fake_repo / "data" / "agent-handoff" / "agy-codex" / "20261207-bad-events"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "events.jsonl").write_text(
+            "\n".join([
+                json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "node_repl", "tool": "js"}}),
+                json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "fake_node_repl_helper", "tool": "js", "status": "completed"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        esc_r2 = ComputerBrowserEscalator(repo_root=fake_repo, handoff_dir=self.handoff_dir, lock_dir=shared_locks)
+        bad_banner = f"[CODEX GPT-6.2-SOL SUCCESS] Session: {bad_dir}\n--- Output ---\nRESULT: PASS"
+        with patch.object(esc_r2, "execute_computer_use_attempt", return_value=(True, bad_banner, "", 0)):
+            bad_res = esc_r2.run_escalation_lifecycle(goal="Strict check", max_computer_retries=1, require_gui_proof=True)
+            self.assertEqual(bad_res["overall_status"], "FAIL")
+            self.assertFalse(bad_res["desktop_computer_use_verified"])
+
+        with patch("scripts.devin_computer_browser_escalator._is_link_or_reparse", side_effect=lambda p: Path(p).name == "events.jsonl"), \
+             patch.object(esc_r2, "execute_computer_use_attempt", return_value=(True, bad_banner, "", 0)):
+            sym_res = esc_r2.run_escalation_lifecycle(goal="Symlink check", max_computer_retries=1, require_gui_proof=True)
+            self.assertEqual(sym_res["overall_status"], "FAIL")
+
+        # Intermediate directory symlink/junction resolving inside allowed root must also fail
+        nested_dir = fake_repo / "data" / "agent-handoff" / "agy-codex" / "mid_junction" / "20261207-good-inner"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "events.jsonl").write_text(
+            json.dumps({
+                "type": "item.completed",
+                "item": {"type": "mcp_tool_call", "server": "node_repl", "tool": "js", "status": "completed"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        nested_banner = f"[CODEX GPT-6.2-SOL SUCCESS] Session: {nested_dir}\n--- Output ---\nRESULT: PASS"
+        with patch("scripts.devin_computer_browser_escalator._is_link_or_reparse", side_effect=lambda p: Path(p).name == "mid_junction"), \
+             patch.object(esc_r2, "execute_computer_use_attempt", return_value=(True, nested_banner, "", 0)):
+            mid_sym_res = esc_r2.run_escalation_lifecycle(
+                goal="Intermediate junction check", max_computer_retries=1, require_gui_proof=True,
+            )
+            self.assertEqual(mid_sym_res["overall_status"], "FAIL")
+            self.assertFalse(mid_sym_res["desktop_computer_use_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

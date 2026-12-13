@@ -128,12 +128,15 @@ def load_usage_receipt(path):
 
 
 def _observation_fields(observation):
+    from agy_continuous_engine import SECRET_GUARD_RE
+
     if not isinstance(observation, dict):
         return {}
     result = {}
-    for key in ("source", "observedAtUtc", "validUntilUtc"):
-        if isinstance(observation.get(key), str) and len(observation[key]) <= 64:
-            result[key] = observation[key]
+    for key in ("source", "observedAtUtc", "validUntilUtc", "selectedModel", "observedModel"):
+        val = observation.get(key)
+        if isinstance(val, str) and 0 < len(val) <= 64 and not SECRET_GUARD_RE.search(val):
+            result[key] = val
     for key in ("fiveHourRemainingPct", "weeklyRemainingPct"):
         value = observation.get(key)
         if type(value) in (int, float) and 0 <= value <= 100:
@@ -207,8 +210,10 @@ def _pending(doc):
 def _snapshot_source(doc, root):
     from agy_continuous_engine import current_head, scoped_hashes
 
+    base_commit = str(doc.get("baseCommit") or "")
+    fallback_commit = base_commit if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_commit) else ""
     return {
-        "localCommit": current_head(root), "directiveRevision": doc["directiveRevision"],
+        "localCommit": current_head(root) or fallback_commit, "directiveRevision": doc["directiveRevision"],
         "intentSha256": doc["intentSha256"],
         "openPatchUnits": sorted(name for name, row in (doc.get("patchTransactions") or {}).items()
                                  if row.get("status") == "OPEN"),
@@ -330,9 +335,11 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
         pending = _pending(doc)
         if advised == owner:
             recovered = (owner == "agy" and decision["reason"] == "quota_above_or_at_threshold"
-                         and observation.get("carbonAvailable") is True)
+                         and observation.get("carbonAvailable") is True
+                         and decision.get("selectedModel") != "gemini-4-hydrogen")
             still_restricted = owner == "codex" and decision["reason"] in {
                 "quota_below_threshold", "shared_gemini_exhausted", "carbon_unavailable",
+                "hydrogen_selected_codex_commander", "hydrogen_unavailable", "neon_excluded_codex_takeover",
             }
             if pending and (recovered or still_restricted) and _newer_observation(observation, pending):
                 result = _cancel_pending(doc, pending, "newer_contrary_observation")
@@ -362,9 +369,15 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
         return {"ok": True, "decision": decision, "handoff": handoff}
 
 
+def _ack_reference_provenance(handoff):
+    if handoff["status"] != "ACKNOWLEDGED":
+        return {}
+    return {"receiverRefProvenance": "caller-supplied", "nativeReceiptVerifiedByAck": False}
+
+
 def acknowledge_handoff(store, handoff_id, *, receiver, receiver_ref, repo_root: Path,
                         now: datetime | None = None, observation=None, observed_now=False):
-    """Transfer only on acknowledgement of this exact campaign snapshot by its recipient."""
+    """Accept a local acknowledgement of the exact snapshot and designated receiver."""
     from agy_continuous_engine import SECRET_GUARD_RE, utc_now_iso
     from agy_native_policy import evaluate_native_policy
 
@@ -379,7 +392,8 @@ def acknowledge_handoff(store, handoff_id, *, receiver, receiver_ref, repo_root:
         if handoff.get("status") == "ACKNOWLEDGED":
             if handoff.get("receiverRef") != receiver_ref:
                 raise ValueError("handoff-ack-reference-mismatch")
-            return {"ok": True, "executionOwner": doc.get("executionOwner"), "handoff": handoff}
+            return {"ok": True, "executionOwner": doc.get("executionOwner"),
+                    "handoff": handoff | _ack_reference_provenance(handoff)}
         if handoff.get("status") != "AWAITING_ACK" or handoff.get("from") != doc.get("executionOwner", "agy"):
             raise ValueError("handoff-ack-mismatch")
         current_source = _snapshot_source(doc, repo_root)
@@ -400,11 +414,12 @@ def acknowledge_handoff(store, handoff_id, *, receiver, receiver_ref, repo_root:
                        acknowledgedAtUtc=utc_now_iso())
         doc.update(executionOwner=receiver, subDealer="agy" if receiver == "codex" else "codex")
         store.save(doc)
-        return {"ok": True, "executionOwner": receiver, "handoff": handoff}
+        return {"ok": True, "executionOwner": receiver,
+                "handoff": handoff | _ack_reference_provenance(handoff)}
 
 
 def command_status(doc):
     handoff = doc.get("commandHandoff")
     if not handoff:
         return None
-    return {key: handoff[key] for key in ("id", "from", "to", "reason", "status")}
+    return {key: handoff[key] for key in ("id", "from", "to", "reason", "status")} | _ack_reference_provenance(handoff)

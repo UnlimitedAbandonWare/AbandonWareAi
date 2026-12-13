@@ -46,6 +46,17 @@ class MiniNode {
     return this.childNodes.filter(node => node.nodeType === 1);
   }
 
+  isEqualNode(other) {
+    if (!other || this.nodeType !== other.nodeType || this.tagName !== other.tagName) return false;
+    if (this.nodeType === 3) return this.textContent === other.textContent;
+    const attributes = Object.entries(this.attributes || {});
+    return this.className === other.className
+      && attributes.length === Object.keys(other.attributes || {}).length
+      && attributes.every(([name, value]) => other.getAttribute(name) === value)
+      && this.childNodes.length === other.childNodes.length
+      && this.childNodes.every((child, index) => child.isEqualNode(other.childNodes[index]));
+  }
+
   appendChild(node) {
     if (node.nodeType === 11) {
       for (const child of [...node.childNodes]) this.appendChild(child);
@@ -433,9 +444,14 @@ test("incremental streaming renders multi-block markdown and final render preser
     source
   ];
 
+  let firstHeading;
   for (const chunk of streamingSteps) {
     const result = harness.renderer.renderStreaming(target, chunk);
     assert.equal(result.mode, "markdown-streaming");
+    const heading = target.querySelector("h2");
+    assert.ok(heading);
+    if (firstHeading) assert.equal(heading, firstHeading, "a completed heading retains its DOM identity");
+    firstHeading = heading;
     assert.equal(target.querySelectorAll("input").length, 0, "streaming renders must not add copy controls");
   }
 
@@ -490,6 +506,17 @@ test("markdown render strips javascript and credential links while preserving sa
   assert.equal(byText.has("이미지: bad image"), false, "javascript image URL must not become a link");
   assert.equal(byText.get("이미지: good image")?.getAttribute("href"), "https://example.org/image.png");
   assert.equal(anchors.filter(anchor => (anchor.getAttribute("href") || "").toLowerCase().startsWith("javascript:")).length, 0);
+});
+
+test("render keeps HTML examples visible without attributing their literal marker to a claim", () => {
+  const harness = createRendererHarness();
+  const target = makeTarget(harness.document);
+  const example = "<div>[W1]</div>";
+  harness.renderer.render(target, example + "\n\nActual claim [W1].");
+  const literals = target.querySelectorAll("[data-chat-citation-literal]");
+  assert.equal(literals.length, 1);
+  assert.equal(literals[0].textContent.trim(), example);
+  assert.equal(target.querySelector("p").textContent, "Actual claim [W1].");
 });
 
 test("large multi-block markdown render timing stays within the smoke budget", t => {

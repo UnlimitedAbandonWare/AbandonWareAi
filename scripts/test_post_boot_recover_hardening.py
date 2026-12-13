@@ -108,6 +108,36 @@ class PostBootHardeningTest(unittest.TestCase):
             (dispatch / "dispatch.config.json").unlink()
             self.assertEqual("down", recovery.probe_devin_sub_ticker(self.root, runner)["status"])
 
+    def test_terminal_reconciliation_requires_a_confirmed_next_tick(self):
+        ticker = self.root / "devin-sub"
+        ticker.mkdir()
+        (ticker / "devin_sub.py").touch()
+        dispatch = self.root / "devin-dispatch"
+        dispatch.mkdir()
+        self.write_json(dispatch / "dispatch.config.json", {})
+        task = dict(registered=True, result=0, age=210, due=90)
+        pool = dict(ok=True, schema="managed-agent-pool.v1", tickerAlive=0, tickerDemand="reconcile",
+                    states={"NEEDS_CONFIRM": 190, "DELIVERY_UNKNOWN": 80})
+
+        def probe(receipt=task, **extra):
+            calls = []
+            def runner(argv, timeout, cwd):
+                calls.append(argv[-1])
+                return completed(argv, dict(pool, **extra) if argv[-1] == "pool-status" else receipt)
+            with patch.object(recovery, "tools_root", return_value=self.root):
+                result = recovery.probe_devin_sub_idle(ticker, runner, self.root)
+            return result, len(calls)
+
+        self.assertEqual(probe(), ({"status": "healthy", "detail": "reconciliation-scheduled"}, 2))
+        for mutation in (dict(registered=False), dict(result=2), dict(due=0), dict(due=301),
+                         dict(age=-1), dict(age=361), dict(age=None), dict(result=False)):
+            self.assertEqual(probe(dict(task, **mutation))[0]["status"], "down")
+        for change in (dict(tickerDemand=None), dict(tickerDemand="live"), dict(schema="future"),
+                       dict(states={"PENDING": 1}), dict(states={"RUNNING": 1}), dict(busy=True)):
+            self.assertEqual(probe(**change), ({"status": "down", "detail": "busy-no-live-ticker"}, 1))
+        self.assertTrue(probe(devin={"accountPaused": True})[0]["deferRecovery"])
+        self.assertEqual(probe(tickerAlive=10)[0]["detail"], "pool-status-live")
+
     def test_memsync_requires_fresh_status_and_successful_scheduled_task(self):
         (self.scripts / "memsync.py").touch()
         memsync = next(spec for spec in recovery.default_specs() if spec.name == "memsync")

@@ -1,5 +1,6 @@
 package com.example.lms.trace;
 
+import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.search.TraceStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -401,6 +402,11 @@ public final class StageBoundaryBreadcrumbs {
                 continue;
             }
             if (RISKY_RAW_KEYS.contains(key)) {
+                continue;
+            }
+            // This exact answer classification is public. All other path values
+            // still go through the normal diagnostic redaction below.
+            if (AnswerExecutionTrace.isPublicOutputPath(key, raw)) {
                 continue;
             }
             String lower = key.toLowerCase(java.util.Locale.ROOT);

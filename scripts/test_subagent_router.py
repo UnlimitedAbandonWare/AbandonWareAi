@@ -74,18 +74,46 @@ def test_complex_architecture_routes_to_sol():
     assert res["model"] == "gpt-6.2-sol"
 
 
-def test_promo_window_and_post_dec9_recheck_guard():
-    during_promo = datetime(2026, 12, 8, 0, 0, tzinfo=timezone.utc)
-    post = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
-    free_cat = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Free"}]}]}
-    paid_cat = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Paid"}]}]}
-    res_during = sr.evaluate_devin_elastic_status(now=during_promo, catalog=free_cat)
-    assert res_during["ok"] is True and res_during["paidFallbackBlocked"] is True
-    res_post = sr.evaluate_devin_elastic_status(now=post, catalog=free_cat)
-    assert res_post["ok"] is False and res_post["paidFallbackBlocked"] is True
-    assert res_post.get("requiresPolicyRecheck") is True
-    res_paid = sr.evaluate_devin_elastic_status(now=during_promo, catalog=paid_cat)
-    assert res_paid["ok"] is False and res_paid["paidFallbackBlocked"] is True
+def test_router_uses_policy_decision_on_both_sides_of_trial_cutoff():
+    seen = []
+
+    def check(*, now, catalog):
+        seen.append((now, catalog))
+        return {"ok": catalog is free_catalog, "paidFallbackBlocked": True}
+
+    before = datetime(2026, 12, 9, 7, 59, 59, tzinfo=timezone.utc)
+    after = datetime(2026, 12, 9, 8, 0, 1, tzinfo=timezone.utc)
+    free_catalog = {"cost_tier": "Free"}
+    paid_catalog = {"cost_tier": "Paid"}
+    assert sr.evaluate_devin_elastic_status(now=before, catalog=free_catalog, swe21_check_fn=check)["ok"] is True
+    assert sr.evaluate_devin_elastic_status(now=after, catalog=free_catalog, swe21_check_fn=check)["ok"] is True
+    held = sr.evaluate_devin_elastic_status(now=after, catalog=paid_catalog, swe21_check_fn=check)
+    assert held["ok"] is False and held["paidFallbackBlocked"] is True
+    assert seen == [(before, free_catalog), (after, free_catalog), (after, paid_catalog)]
+
+
+def test_missing_local_policy_cannot_infer_free_entitlement(monkeypatch, tmp_path):
+    monkeypatch.setattr(sr.Path, "home", lambda: tmp_path)
+    free_catalog = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Free"}]}]}
+    for catalog in (None, free_catalog):
+        decision = sr.evaluate_devin_elastic_status(catalog=catalog)
+        assert decision["ok"] is False and decision["paidFallbackBlocked"] is True
+        assert decision["reason"] == "managed_free_policy_unavailable"
+
+
+def test_health_overrides_cannot_admit_a_model_without_current_free_evidence(monkeypatch, tmp_path):
+    monkeypatch.setattr(sr.Path, "home", lambda: tmp_path)
+    ready = {"available": True, "healthy": True, "occupied": 0, "limit": 4}
+    spec = SubagentTaskSpec(goal="Inspect scripts/foo.py", access="read-only")
+    pinned = SubagentTaskSpec(goal=spec.goal, access=spec.access, model="swe-2-1-max",
+                             allowed_providers=("devin",), allow_model_switch=False)
+    for hint in ({"freeOk": True}, {"elasticVerified": False}):
+        snapshots = sr.default_health_snapshots(devin_state={**ready, **hint}, grok_state=ready,
+                                               sol_state=ready, junie_state={"available": False})
+        assert snapshots["devin"].headroom == 0
+        assert snapshots["devin"].cost_tier == "unknown"
+        assert sr.route_task(spec, snapshots=snapshots)["provider"] == "grok"
+        assert sr.route_task(pinned, snapshots=snapshots)["reason"] == "pinned_model_unavailable"
 
 
 def test_extensible_registry_provider_works_without_router_changes():
@@ -158,5 +186,12 @@ def test_cli_status_flag_and_subcommand_alias_health(monkeypatch, capsys, tmp_pa
         _ = capsys.readouterr().out
         assert rc == 0
         assert seen_roots[-1] == tmp_path
+
+
+def test_sol_snapshot_exposes_shared_pool_metadata():
+    snaps = sr.default_health_snapshots(sr.REPO_ROOT, sol_state={"available": True, "healthy": True})
+    assert snaps["sol"].limit == 4
+    assert snaps["sol"].metadata.get("maxPool") == 5
+    assert snaps["sol"].metadata.get("reservedVerifierSlots") == 1
 
 

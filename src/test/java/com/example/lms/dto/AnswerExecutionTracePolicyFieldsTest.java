@@ -12,6 +12,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AnswerExecutionTracePolicyFieldsTest {
     @Test
+    void restoresOnlyTheValidatedFusionSummary() {
+        String key = "retrieval.fusion.completed.v1";
+        for (String method : java.util.List.of("RRF", "WEIGHTED_RRF", "SOFTMAX", "FLATTEN_FALLBACK")) {
+            var trace = AnswerExecutionTrace.capture(Map.of(key, Map.of("method", method, "nonemptyInputs", 1,
+                    "outputCount", 4, "scoreBreakdown", "private", "rawText", "private")), null, true, 5L);
+            var expected = Map.of("method", method, "nonemptyInputs", 1, "outputCount", 4);
+            assertEquals(expected, trace.facts().get(key));
+            assertEquals(expected, AnswerExecutionTrace.decode(trace.encode()).facts().get(key));
+        }
+        for (var invalid : java.util.List.of(
+                Map.of("method", "unknown", "nonemptyInputs", 1, "outputCount", 1),
+                Map.of("method", "RRF", "nonemptyInputs", 0, "outputCount", 1),
+                Map.of("method", "RRF", "nonemptyInputs", -1, "outputCount", 0),
+                Map.of("method", "RRF", "nonemptyInputs", "1", "outputCount", 0),
+                Map.of("method", "RRF", "nonemptyInputs", 1, "outputCount", 1_000_001))) {
+            var trace = AnswerExecutionTrace.capture(Map.of(key, invalid), null, true, 5L);
+            assertFalse(trace.facts().containsKey(key));
+        }
+    }
+
+    @Test
     void restoresOnlyAllowlistedDefinitionIdentityOutcomes() {
         String key = "claimVerifier.definition.identityStatus";
         for (String label : java.util.List.of("not_evaluated", "resolved", "unresolved", "judgment_unknown")) {

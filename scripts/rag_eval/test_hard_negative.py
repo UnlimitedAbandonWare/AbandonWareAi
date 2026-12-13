@@ -105,6 +105,16 @@ class TestCacheKey(unittest.TestCase):
 
 
 class TestScoringHelpers(unittest.TestCase):
+    def test_missing_chunk_vectors_never_cast_dense_votes(self):
+        index = HN.bm25_index([['one'], ['two'], ['three'], ['four']])
+        docs = ['partial', 'partial', 'absent', 'lower']
+        paths = HN.score_paths(['three'], [1.0], index, [None, [0.8], None, [0.2]], docs, 0.6)
+        self.assertEqual([('partial', 0.8), ('lower', 0.2)], paths['dense'])
+        self.assertEqual('partial', paths['hybrid'][0][0])
+        self.assertTrue(all(math.isfinite(s) for _, s in paths['hybrid']))
+        self.assertIn('absent', dict(paths['hybrid']))  # lexical evidence survives
+        self.assertEqual({'bm25'}, set(HN.score_paths(['one'], [1.0], index, [None] * 4, docs, 0.6)))
+
     def test_doc_fold_best_chunk(self):
         scores = [0.1, 0.9, 0.4]
         docids = ['a', 'a', 'b']

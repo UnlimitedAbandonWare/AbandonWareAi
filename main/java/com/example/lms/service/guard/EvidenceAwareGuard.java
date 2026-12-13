@@ -2073,6 +2073,15 @@ public class EvidenceAwareGuard {
             java.util.List<EvidenceDoc> evidence,
             int maxRegens,
             VisionMode visionMode) {
+        return guardWithEvidence(draft, evidence, maxRegens, visionMode, false);
+    }
+
+    public GuardDecision guardWithEvidence(
+            String draft,
+            java.util.List<EvidenceDoc> evidence,
+            int maxRegens,
+            VisionMode visionMode,
+            boolean deferZeroCitationDecision) {
         if (visionMode == VisionMode.FREE && scorecardBlockRecommended()) {
             return guardWithEvidence(draft, evidence, maxRegens);
         }
@@ -2094,14 +2103,24 @@ public class EvidenceAwareGuard {
         // rumor-friendly mode. HYBRID preserves the existing configured behavior.
         boolean forceStrictMode = visionMode == VisionMode.STRICT;
         GuardProfile profile = forceStrictMode ? GuardProfile.STRICT : currentGuardProfile();
-        return guardWithEvidenceUsingProfile(draft, evidence, maxRegens, profile, forceStrictMode);
+        return guardWithEvidenceUsingProfile(
+                draft, evidence, maxRegens, profile, forceStrictMode, deferZeroCitationDecision);
     }
 
     public GuardDecision guardWithEvidence(
             String draft,
             java.util.List<EvidenceDoc> evidence,
             int maxRegens) {
-        return guardWithEvidenceUsingProfile(draft, evidence, maxRegens, currentGuardProfile(), false);
+        return guardWithEvidence(draft, evidence, maxRegens, false);
+    }
+
+    public GuardDecision guardWithEvidence(
+            String draft,
+            java.util.List<EvidenceDoc> evidence,
+            int maxRegens,
+            boolean deferZeroCitationDecision) {
+        return guardWithEvidenceUsingProfile(
+                draft, evidence, maxRegens, currentGuardProfile(), false, deferZeroCitationDecision);
     }
 
     private GuardProfile currentGuardProfile() {
@@ -2113,7 +2132,8 @@ public class EvidenceAwareGuard {
             java.util.List<EvidenceDoc> evidence,
             int maxRegens,
             GuardProfile profile,
-            boolean forceStrictMode) {
+            boolean forceStrictMode,
+            boolean deferZeroCitationDecision) {
         java.util.List<EvidenceDoc> safeEvidence = (evidence == null) ? java.util.Collections.emptyList() : evidence;
         profile = profile == null ? GuardProfile.PROFILE_MEMORY : profile;
         boolean hasEvidence = !safeEvidence.isEmpty();
@@ -2169,12 +2189,37 @@ public class EvidenceAwareGuard {
             // 회피/구조적 빈약 템플릿이 아니면 evidence-list degrade 대신 원문을
             // unverified_citation 경고와 함께 방출한다. 고위험 질의는 기존 detour 유지.
             boolean highRiskQuery = ctx != null && ctx.isHighRiskQuery();
+            boolean sensitiveTopic = ctx != null && ctx.isSensitiveTopic();
+            boolean effectiveDeferZeroCitation = deferZeroCitationDecision
+                    || Boolean.TRUE.equals(TraceStore.get("guard.deferZeroCitationEligible"));
             if (!highRiskQuery && actual >= 1 && !noEvidenceTemplate && !structurallyEmpty) {
                 TraceStore.put("guard.unverifiedCitation", true);
                 TraceStore.put("guard.final.action", "ALLOW_PARTIAL_CITATIONS");
                 TraceStore.put("guard.final.action.reason", "unverified_citation");
                 TraceStore.put("guard.degradedToEvidence", false);
                 TraceStore.put("guard.partialProseRelease", true);
+                return new GuardDecision(
+                        draft,
+                        false,
+                        false,
+                        false,
+                        false,
+                        coverage,
+                        strength,
+                        DraftQuality.OK,
+                        GuardAction.ALLOW_NO_MEMORY,
+                        safeEvidence,
+                        false);
+            }
+            boolean strictGuardContext = ctx != null
+                    && ("STRICT".equalsIgnoreCase(ctx.getGuardLevel())
+                            || ctx.getRequestGuardProfile() == GuardProfile.STRICT);
+            if (effectiveDeferZeroCitation && !forceStrictMode && profile != GuardProfile.STRICT
+                    && !strictGuardContext && !highRiskQuery && !sensitiveTopic
+                    && actual == 0 && !noEvidenceTemplate && !structurallyEmpty) {
+                TraceStore.put("guard.final.action", "DEFER_ZERO_CITATION_DRAFT");
+                TraceStore.put("guard.final.action.reason", "zero_citation_deferred_to_workflow");
+                TraceStore.put("guard.degradedToEvidence", false);
                 return new GuardDecision(
                         draft,
                         false,

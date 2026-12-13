@@ -27,7 +27,7 @@
 
 - **Codex 완전 격리**: Grok CLI 측 모든 자동화·훅·브리지는 `~/.codex/`, `.codex/`, Codex 훅, `data/agent-handoff/DOT_OUTBOX.md`, `data/agent-handoff/codex-autonomy/*/state.md`를 절대 수정하지 않는다. `return-handoff.jsonl` 레코드에도 `codexBoundary.{dotOutboxMutated,codexFilesMutated,secretsRead}=false`가 필수다.
 - **인증·원본 보존**: `~/.grok/auth.json`, `~/.gemini/antigravity/`, `.agents/`, `.env*`, `*secret*`은 읽기·복사·출력하지 않는다.
-- **큐·락·발사 가드**: `DEVIN_SUB_DEPTH>=1`·`DEVIN_SUB_DISABLE=1`이면 launch/verify 거부; `grok-telegram\work` cwd는 `--allow-telegram-work` + WMI outside-job 경유(`agy_devin._run_outside_job`)만 허용. 모델은 `swe-2-1-max` 무료 프로모션(`~2026-12-09 17:00 KST`, `swe21_policy.py`) 기본, `*-lightning`·`--cloud`·유료 폴백·401/403/429 재시도는 금지한다.
+- **큐·락·발사 가드**: `DEVIN_SUB_DEPTH>=1`·`DEVIN_SUB_DISABLE=1`이면 launch/verify 거부; `grok-telegram\work` cwd는 `--allow-telegram-work` + WMI outside-job 경유(`agy_devin._run_outside_job`)만 허용. 모델은 `swe-2-1-max` 기본이며 `swe21_policy.py`로 현재 실행 계정의 적격 플랜·정확한 Free 티어를 확인, `*-lightning`·`--cloud`·유료 폴백·401/403/429 재시도는 금지한다.
 - **비호환 기능 대체**: Antigravity `browser_subagent`는 `/browser-verify` + `agy-browser-alternative`(기존 Playwright/Chromium 및 디스플레이 검증 스크립트)로, `/swarm`·`run_workflow`는 `agy_fleet` MCP + `devin_fleet_orchestrate.py` DAG + 듀얼 `agy_codex_sol.py`로 대체한다.
 
 ## 4. 비활성화·롤백 기준

@@ -1,0 +1,194 @@
+$demo1-devin-source-orchestrator $demo1-cross-subsystem-guard
+@demo1-devin-source-orchestrator @demo1-cross-subsystem-guard
+(주 스킬: 멀티 seam 실행 · 가드: ChatWorkflow·Guard·Retriever 동시 변경)
+
+[ANTI-STOP] 이 지시서는 읽고 끝내는 것이 아니라, 아래 명시된 작업을 실제로 수행하고 검증하는 실행 지시서입니다.
+[CODEX 지시서 r3] AbandonWareAi /chat 중심 성능·메커니즘 조화성 개선 · 미활용 기능·병목 해소 · 정량 검증 — 2026-12-13 08:00 KST (r2 대체 · 사용자 확정 반영)
+파일 ID: PASTE_CODEX_CHAT_HARMONY_PERF_R3_20261213
+작업 ID: agy-chat-harmony-20261213 (supersedes=agy-chat-abstain-20261212, execution_owner=agy)
+알림: r2(agy-chat-abstain-20261212)는 미실행이며 r3가 대체한다.
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+금지 (이 작업 전체): remote 추가·변경 0 · PROTO_OPEN·VIBE_OPEN 설정 변경 0 · push/pull/fetch/merge/rebase/reset 0 · add -A/add ./commit -a 0 · 비밀값 출력·열람 0 · 신규 유료 API 0 · 401/403/429 재시도 0 · 기존 테스트 삭제·assert 약화·@Disabled 추가 0 · 허위 인용 0 · caddy 재시작 0 · Spring Boot 3.3.4/LangChain4j 1.0.1/Java 17 변경 0
+
+## 0. 한 줄 목표
+현재 구현된 기능과 메커니즘의 잠재 성능을 최대한 끌어내어, 같은 질의 세트로 전후를 비교해 근거가 있는데 보류되던 `/chat` 답변을 "정상 답변 / 범위 한정 답변(불확실성 명시) / 보류"로 올바르게 나누고, 10계층 메커니즘 간 충돌·중복·병목을 해소해 홈페이지 체감 답변 품질·속도·안정성을 높이며, 검증된 성과만 로컬 커밋 후보로 정리하면 완료다(GitHub 공개 목록·W4는 선택).
+
+### 성능 개선 우선순위 (사이클마다 재평가 · 판정 기준: 체감 효과 / 시너지·손실 제거 / 비용 대비 효과·회귀 위험)
+- **P0 — 홈페이지 답변 품질 및 정상적인 결과 출력**: 검색 결과 존재에도 보류, 충분한 근거 미반영, 과도한 검증·재검증 방해, 단순 질의의 과도한 경로 활성화, 후속 처리 중 정상 답변 손실, 생성 답변과 실제 화면·저장 이력 불일치 해소(단, 엄격 출처·고위험 검증 기준은 유지).
+- **P1 — 기존 메커니즘 간 조화성과 연결성**: 10계층(질의분석·의도 → Self-Ask·전략 → Dense·Pinecone → GraphRAG → 웹 → 융합·재정렬 → 압축·프롬프트 → 모델·도구 선택 → 사실검증·복구 → SSE·이력 저장)의 실제 호출 관계·상위 판단 덮어쓰기·앞 단계 근거 제거 지점 해결.
+- **P2 — 응답 속도 및 자원 효율**: TTFT·전체 완료 시간·P95 단축, 중복 검색·모델 호출·재검증 감소, 난도·근거 충분성 기반 동적 경로 최적화, 시간 예산 배분, 안전 병렬화·캐시 재사용, CPU·메모리·스레드·네트워크 최적화.
+- **P3 — 검색 및 추론 구조의 개량**: BM25·Dense·GraphRAG·재랭킹·Self-Ask·동적 라우팅에서 기존보다 우수한 결과가 검증되는 범위 내 구조 개량(새 복잡성이 이득을 넘지 않도록 제한).
+
+## 1. 사실 (라이브 읽기 전용 확인, 2026-12-13 07:56 KST)
+- 브랜치 `codex/owned-runtime-browser-restart`, HEAD `7491f893ca8c` (2026-12-07 13:02). 원격 ref `origin/... = 516adecb5c18` (웹 사전 분석 기준 SHA; fetch 안 함).
+- `HEAD...origin` = 456 ahead / 324 behind (remote 전용 5커밋: `afa23ceb`, `6ef5cde1`, `7325ef38`, `a1ffa3b2`, `045dbfd1`).
+- r2 §2 기준 15개 파일 sha12가 2026-12-13 07:56 KST 현재 값과 **100% 동일** → r2(`agy-chat-abstain-20261212`)는 미실행 확인.
+- LIVE_STATE (2026-12-13 07:56 KST): Devin 실행 0, `codex exec` 0, Free RAM 26.96 GB, CPU 17%, Devin admission 20(ok), cap 20. `swe21_policy.py check --model swe-2-1-max --refresh` → `ok=true, reason=free_verified, accountFreeState=standard_self_serve, costTier=Free, catalogSource=live_cli, paidFallbackBlocked=true`. `~/.codex/config.toml` 기본값이 `gpt-6.3-astra`이므로 모든 SOL 실행에 `-Model gpt-6.2-sol -Effort high`를 명시한다.
+- 라이브 `18180` (PID 76216)은 **2026-12-08 18:57 기동 빌드**, HTTP 200. 그 이후 수정된 소스는 라이브에 미반영 상태다.
+- 활성 소스 lease 0 (stale 1, 12-06 `dot_context_mediator` 등), r3 대상 파일 `blockedTargets=0`. 열린 journal 27개 중 겹치는 7건(`sol04-chat-orch`, `astra1209-*`, `awx-quality-dec04-r3-price-body`)은 12-03~12-08 갱신·lease/claim 0으로 STALE 판정 유지(남의 journal 변경 금지, 기존 diff 보존 위에 최소 수정).
+- **어젯밤 KB 작업 소유 보호 (수정 금지)**: `main/java/com/example/lms/service/knowledge/KbDocumentIngestService.java`, `main/java/com/example/lms/service/knowledge/KbDocumentParser.java`, `main/java/com/example/lms/service/knowledge/KbDocumentIngestScheduler.java`, `main/java/com/example/lms/agent/KnowledgeGapLogger.java`, `main/java/com/example/lms/agent/KnowledgeCurationScheduler.java`, `main/resources/application.properties`, 관련 테스트는 다른 작업 소유이므로 손대지 않는다.
+- **초안(`516adecb`) 후보 위치 ↔ 로컬 심볼 대응** (`516adecb` 줄 번호는 원격 ref 기준이므로 로컬에서는 심볼 기준 추적):
+  - `ChatWorkflow.java` (`516adecb:3520-3569`, `:4885-4938`) → 로컬 심볼: `:5364` "충분한 증거를 찾지 못했습니다", `:6381` `releaseDecision`, `isCitablePromotionGap` (`:11204`), `applyEvidenceReleasePolicy` (`:11587`, `:11636`), `deriveEvidenceReleaseState` (`:11034-11098`).
+  - `FactVerifierService.java` (`516adecb:540-584`, `:935-988`) → 로컬 `:540-548` 부분 복구 허용 state 플래그(`verifiedSubsetRecoveryAllowed`, `attributedSubsetAllowed`, `retainedTopicRepairAllowed` 등), `:935-943` `canRescueTrustedSubsetOnConflict` → `factVerifier.partialConflictDisclosed` (로컬 줄 번호와 대체로 일치).
+  - `SelfAskWebSearchRetriever.java`, `ChatApiController.java` → 로컬 심볼 기준으로 예산·재시도·타임아웃·동기/SSE/done/저장 경계 추적.
+- 보류·게이트 핵심 경로(r2 확인분 승계): `RagEvidenceAttributionService.promoteForPromptDetailed` (`:325`, all-or-nothing `:556-559`, `NO_CITABLE_LOCATOR > EVIDENCE_GATE_BLOCKED > CITATION_GATE_BLOCKED` `:526-534`, `strictMinCitations` `:1144-1183`), `plans/document_evidence.v1.yaml:31` (`min_citations=3`), `kg_first.v1.yaml:17` (`=2`), `EvidenceAwareGuard` (`:2159-2266`, `:1560-1569`), 기본 OFF 기능(`selfask.enabled=false`, `fallback.enabled=false`, `augmentation.expansion-enabled=false`, `retrieval.kg.neo4j=false` 등).
+- 선행 보고(반복 금지): `agy-rag-qa-20261212` (verified, 15파일, 34 suites 591/591, 18180 미재기동), `var/rag-release-1212-7660/REPORT.ko.md` (partial 8/10, 608/608), `var/rag-fusion-1212-2651/REPORT.ko.md` (partial 12/17, 84질의 리플레이: `final_answer_blank + LINEAGE_INCOMPLETE`, 인용 가능 6건인데 공개 인용 0).
+
+## 1-1. 공통 규칙
+COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용
+
+## 2. 기준 해시 표 (SHA-256 앞 12자, 2026-12-13 07:56 KST 실측)
+| 경로 | sha12 | git | 소유 레인 · 권한 |
+| main/java/com/example/lms/service/ChatWorkflow.java | 9c20ce35c973 | M | SOL-3 · 수정(WP3, journal 분류 후) |
+| main/java/com/example/lms/service/FactVerifierService.java | f72ad345f3e6 | M | SOL-3 · 수정(WP3) |
+| main/java/com/example/lms/service/guard/EvidenceAwareGuard.java | 623262f00549 | clean | SOL-3 · 수정(WP3) |
+| main/java/com/example/lms/api/ChatApiController.java | e44d6b55c78f | M | SOL-3 · 수정(WP3, SSE·저장 경계만) |
+| main/java/com/example/lms/service/guard/CitationGate.java | 9f0b5713b2ec | clean | 읽기 |
+| main/java/com/example/lms/service/rag/guard/EvidenceGate.java | a2c787f7e86c | clean | 읽기 |
+| main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java | 4014fc6e918b | M | SOL-2 · 수정(WP2) |
+| main/java/com/example/lms/service/rag/HybridRetriever.java | 33cb98e02dd8 | M | SOL-2 · 수정(WP2) |
+| main/java/com/example/lms/service/rag/SelfAskPlanner.java | 966ef85a713f | M | SOL-2 · 수정(WP2) |
+| main/java/com/example/lms/service/rag/SelfAskWebSearchRetriever.java | 3ad9fb5cd13b | clean | SOL-2 · 수정(WP2: 예산·재시도·타임아웃) |
+| main/java/com/example/lms/service/rag/WebSearchRetriever.java | 41f8b67e82ca | clean | SOL-2 · 수정(WP2) |
+| main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java | c8657a9d12b0 | M | SOL-2 · 수정(WP2) |
+| main/java/com/example/lms/plan/PlanHintApplier.java | 7b550badd51a | clean | 읽기 |
+| main/resources/application.yml | 234b3b896b3c | clean | SOL-4 · 수정(WP4, 기존 키 값만, 새 키 이름 금지) |
+| main/resources/application-llm.yaml | 1596ee52d7ec | clean | SOL-4 · 수정(WP4, 기존 키 값만) |
+| main/resources/plans/document_evidence.v1.yaml | 356505053296 | M | SOL-2 · 수정(WP2) |
+| main/resources/plans/kg_first.v1.yaml | 910cbec10066 | M | SOL-2 · 수정(WP2) |
+| .env*, .secrets/**, auth.json, ~/.gemini/**, ~/.grok/** | - | - | 금지 |
+쓰기 직전 sha12를 다시 대조한다. 다르면 rebase·재검증하고 기록한다. 설정 값과 라우팅·타임아웃 예산은 SOL-4가 소유한다.
+
+## 3. 입력 판정표 (초안 주장 재대조)
+| 주장 | 판정 | 근거 |
+| SOL 6.2 5개 배치 가능 | RIGHT (U-4 조건) | `-Model gpt-6.2-sol -Effort high` 명시 실행. 영수증에 요청/실효 모델 분리 기록, Astra 6.3 대체 금지. 불가 레인은 HOLD |
+| Devin 20 배치 가능 | RIGHT | LIVE_STATE cap 20, admission 20 ok, 실행 0, `swe21_policy.py` `free_verified` (`standard_self_serve`, `costTier=Free`) 확인 |
+| 기준 브랜치 codex/owned-runtime-browser-restart | RIGHT | HEAD `7491f893ca8c` |
+| 초안 516adecb 줄 번호 직접 일치 | 부분 WRONG | `516adecb`는 원격 ref. 로컬 HEAD `7491f893`은 ChatWorkflow 줄 번호가 다름(심볼로 매핑), FactVerifier 540/935대는 대체로 일치 |
+| 근거가 있는데 보류된다 | UNVERIFIED(유력) | 승격 all-or-nothing `:556-559` + 기본 min 3 `:1183` + plan min 3. `CITATION_GATE_BLOCKED` 5건 등 로그 확인. Q20 재현으로 확정 |
+| 범위 한정 답변 기능이 없다 | WRONG | `ALLOW_PARTIAL_CITATIONS` (`EvidenceAwareGuard:2171-2190`) 및 `FactVerifierService` 부분 복구 플래그(`:540-548`) 존재하나 전 계층 미연결 |
+| 제품 Self-Ask가 동작 중 | WRONG(기본값) | `selfask.enabled=false` (`application.yml:385`) |
+| Java 17 / LangChain4j 1.0.1 | RIGHT | `build.gradle.kts:118`, `:208` |
+| GitHub 반영까지 수행 | APPROVAL_REQUIRED (U-1 확정) | 로컬 커밋 후보 목록까지만. 원격 push는 별도 승인. GitHub 공개 목록·W4는 선택(OPTIONAL) |
+
+## 4. WP (5개 레인: SOL 5 + Devin 최대 20, 동적 웨이브·실행 권한 분리)
+배치 원칙:
+- **SOL 6.2 5개 역할**: SOL-1(전체 아키텍처·우선순위·통합 지휘), SOL-2(RAG·GraphRAG·Self-Ask·검색 융합), SOL-3(답변 품질·근거 인용·검증·보류), SOL-4(모델 라우팅·응답 시간·자원 효율·메커니즘 충돌), SOL-5(독립 QA·반례 분석·회귀·최종 채택 판정, `edit=False`, 구현 미참여).
+- **Devin 20개 역할 배합**: D01~04(WP1 요청 흐름·실패 재현), D05~08(WP2 검색·그래프·근거 전달 실험), D09~12(WP3 검증·복구·출력 지원), D13~16(WP4 성능·병목·자원 검증), D17~20(WP5 독립 QA·회귀·실행 근거). 웨이브별 실제 착수는 의존성·admission·파일 소유권에 맞춰 동적으로 축소·재배정한다(동시 20개 채우기 목적 금지).
+- 같은 파일을 두 레인이 동시에 쓰지 않는다. Devin은 기존 `devin_dispatch.ps1` 단일 큐(`agy_fleet_launch`)로 run ID를 받고 같은 ID로 회수한다.
+웨이브: W0(WP1 기준선·10계층 매트릭스·선행 대조 + SOL-1·SOL-5 사전 검토) → W1(WP2·WP3·WP4 분석·RED 재현) → W2(최소 수정·개량, 레인별 GREEN) → W3(WP5 독립 QA·통합 라이브 검증·18180 반영 및 `/chat` 브라우저 확인) → W4(OPTIONAL: 공개 후보 정리).
+| 웨이브 | SOL 6.2 | Devin | 선행 조건 |
+| W0 | SOL-1(High) + SOL-5(High, 반례·QA 사전등록) | 최대 5 (d01~d05: 흐름·선행대조·B0·first-drop·B1 후보) | 없음 |
+| W1 | SOL-2·SOL-3·SOL-4 (High) | 최대 12 (분석·재현·RED 테스트) | W0 완료 및 플래너 검토 |
+| W2 | 소유 레인 SOL만 | 구현 Devin은 서로 겹치지 않는 파일만, 레인당 최대 2 | 해당 레인 RED 확인 + SOL 설계 승인 |
+| W3 | SOL-5(High, 독립 검수자) | 최대 4 (회귀·브라우저·비밀 검사) | W2 GREEN |
+| W4 (OPTIONAL) | SOL-5 + SOL-1 | 최대 2 (공개 후보 조사) | W3 승인 및 필요 시 |
+- 모든 SOL은 `gpt-6.2-sol` (`-Effort high`)을 명시 실행하고 요청/실효 모델을 영수증에 기록한다.
+- 모든 Devin은 `swe-2-1-max` (`reasoningEffort=max`, `paidFallback=false`)만 사용한다.
+
+### WP1 [SOL-1 지휘 + D01~04(+B1)] 기준선·10계층 매트릭스·최초 탈락 추적
+  - 증거: `ChatApiController` → `ChatWorkflow:3216`(retrieveAll), `:3905-3925`(승격), `:4253`(PromptBuilder), `:5076`(guard), `FactVerifierService:540-548`, `:935-943`, `ChatWorkflow:11661`(릴리스).
+  - 선행 대조: 오늘/어제 보고 2건(`rag-release-1212-7660`, `rag-fusion-1212-2651`), `agy-rag-qa-20261212` 산출, `CITATION_GATE_BLOCKED` 5건, stale journal 7건 분류(반복 금지).
+  - **10계층 상호작용 매트릭스 (P1 핵심 산출)**: ① 질의분석·의도 ② Self-Ask·전략 ③ Dense·Pinecone ④ GraphRAG ⑤ 웹 검색 ⑥ 융합·재정렬 ⑦ 압축·프롬프트 ⑧ 모델·도구 선택 ⑨ 사실검증·복구 ⑩ SSE·이력 저장. 각 계층마다 활성 조건(`file:line`), 입력·출력 문서 수, **상위 판단을 덮어쓰는 지점**, **앞 단계 근거를 제거하는 지점**을 기록.
+  - 기준선 Q20(일반 4·복합 4·근거부족 4·그래프 4·검색장애 4, 고위험 대조군 포함, 원문은 파일에만 두고 보고서엔 `queryHash`): B0(라이브 18180 12-08 빌드) 및 B1(현재 작업 트리 별도 포트 후보, 18180/18190 금지) 측정. 모델은 `$demo1-test-model-policy` 고정, `/chat` 실요청 캠페인 전체 상한 **120회**(B0·B1·B2 각 20+재실행 최대 1회, 공개 브라우저 최대 12회).
+  - GREEN: `matrix.json`, `reconcile.md`, `baseline_B0.json`, `baseline_B1.json`, `first_drop.json` 생성, 질의별 "근거 최초 탈락 stage + 보류 결정 조건(`file:line`)" 표 완성.
+
+### WP2 [SOL-2 RAG·검색 + D05~08] 검색·GraphRAG·Self-Ask·승격 조화 개선
+  - 증거: `RagEvidenceAttributionService:325`, `:509-534`, `:556-559`, `:1144-1183`. `plans/*.yaml min_citations`. `HybridRetriever:2765`(RRF), `:2518`(rerank). `KnowledgeGraphHandler:299`. `SelfAskPlanner:68`. `SelfAskWebSearchRetriever` 예산·재시도·타임아웃.
+  - RED: WP1 "검색 성공 + 승격/후속 탈락" 질의를 focused 테스트로 재현.
+  - 최소 수정·개량 후보(재현으로 확인된 것만): 승격 all-or-nothing → 검증된 locator 부분 승격 + 부족분 상태 전달, 동일 출처 중복 인용수 제거, 위험도·질의유형별 `min_citations` 동적 조율, `SelfAskWebSearchRetriever` 타임아웃·예산 충돌 정리, `selfask.enabled` 전역 ON 금지(복합 질의 plan에서만 A/B 채택).
+  - GREEN: 새 테스트 + 기존 `*PromotionTest` 6종 exit 0, 승격 인용 전부 실제 locator 보유.
+
+### WP3 [SOL-3 답변·검증·출력 + D09~12] 3단 릴리스·FactVerifier·SSE 경계
+  - 증거: `ChatWorkflow:11034-11098`, `:11204-11215`, `:11661-11711`, `:5323-5367`. `FactVerifierService:540-548`, `:935-943`. `EvidenceAwareGuard:2159-2266`, `:1560-1569`. `ChatApiController` 동기·SSE·`done`·저장 경계.
+  - RED: (a) 근거 충분 → 정상 답변 (b) 검색 성공·후속 탈락(`isCitablePromotionGap=true`) → 범위 한정 답변 (c) 직접 근거 부족·관련 근거 있음·저/중위험 → 범위 한정 답변 + 불확실성 명시 (d) 검색·공급자 장애 → 장애 사유 구분 안내(재시도 0) (e) 고위험 또는 locator 0 → 보류 유지.
+  - 최소 수정: 기존 `ALLOW_PARTIAL_CITATIONS`·`isCitablePromotionGap`·`FactVerifierService` 부분 복구 플래그·`evidenceAnswerComposer` 재조합, 생성 답변과 SSE·저장 이력 불일치 제거, 허위 인용 0, 답변별 실행 트레이스 유지.
+  - GREEN: 새 테스트 + 기존 Guard·Release 테스트 7종 + 대상 JS `node --test` exit 0.
+
+### WP4 [SOL-4 라우팅·성능·자원 + D13~16] 난도 기반 동적 경로·중복 제거·지연 단축
+  - 증거: 기본 OFF 목록(`selfask.enabled`, `fallback.enabled`, `augmentation.expansion-enabled`, `retrieval.kg.neo4j` 등), `ScoringRunner.java:143`, `application.yml:783-797`, 타임아웃·예산 설정.
+  - RED: Q20 기준선에서 TTFT, 완료시간, P95, 질의당 모델/검색 호출수, 중복 호출 측정(불가능 항목은 `미측정`).
+  - 최소 수정: 단순 질의 과도한 경로 비활성화, 같은 요청 내 중복 검색·재검증 통합/캐시 재사용, 안전 병렬화·시간 예산 배분, OFF 기능은 A/B 이득이 입증된 것만 기존 키 값으로 활성화.
+  - GREEN: 채택 항목별 전후 수치·회귀 테스트 exit 0, 이득 없으면 보류.
+
+### WP5 [SOL-5 독립 QA + D17~20] 독립 검증·라이브/브라우저 수락·로컬 커밋 후보
+  - 증거: WP2~4 산출, `common_verifier.py`, `chat_patch_verify_cycle.py --target main`, `git_secret_guard.ps1`.
+  - 핵심 임무: `common_verifier.py` 독립 재실행 → SOL-5 최종 채택 판정 → 승인 후 `python -B scripts/chat_patch_verify_cycle.py --target main`으로 `18180` 반영 → `http://127.0.0.1:18180/chat` 및 `https://abandonwareai.kro.kr/chat` 브라우저 검증(답변 본문·인용·`releaseState`·트레이스 캡처, 최대 12회, `caddy` 재시작 금지) → `git_secret_guard.ps1` 0건 → 검증된 변경만 로컬 커밋 후보 목록 정리(`agent_git_vibe_commit.py`, push 금지 U-1).
+  - OPTIONAL(W4): 초안에 없는 GitHub 공개 포트폴리오 정리는 핵심 수락 완료 후 필요 시에만 진행.
+
+## 4-1. SKILL_PACK: 해당 없음 (스킬 생성·개편 없음)
+
+## 5. 검증 명령 블록 (명령마다 exit 기록)
+cd C:\AbandonWare\demo-1\demo-1\src
+$env:AWX_SPLIT_BUILD_OUTPUTS='1'; $env:AWX_BUILD_HOST_ID='<lane-id>'
+.\gradlew.bat :test --tests com.example.lms.service.guard.EvidenceAwareGuardCitationContractTest --tests com.example.lms.service.ChatWorkflowCitationLaneReleaseTest --tests com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest --no-daemon --console=plain; "exit=$LASTEXITCODE"
+.\gradlew.bat :test --tests "com.example.lms.service.rag.*PromotionTest" --tests com.example.lms.service.postprocess.FinalAnswerPostProcessorCitationIntegrityTest --no-daemon --console=plain; "exit=$LASTEXITCODE"
+python -B scripts/chat_patch_verify_cycle.py --target main; "exit=$LASTEXITCODE"
+python -B scripts/common_verifier.py --help; "exit=$LASTEXITCODE"
+python -B scripts/test_selfask_triad.py; "exit=$LASTEXITCODE"
+python -B scripts/wiki_refresh.py; python -B scripts/wiki_lint.py; "exit=$LASTEXITCODE"
+라이브 확인: W3에서 SOL-5 승인 후 `http://127.0.0.1:18180/chat`와 `https://abandonwareai.kro.kr/chat`에서 유형별 질의를 브라우저로 실행하고 답변 본문·인용 링크·`releaseState`·트레이스를 캡처한다(HTTP 200만으로 PASS 금지, `caddy` 재시작 금지).
+전체 `:test`·`clean` 금지. 후보는 먼저 별도 포트(18180/18190 제외)에서 검증한다.
+
+정량 비교표 (초안 §7 11개 지표 · 전후 동일 질의·동일 모델·동일 검색 모드 · 미측정은 `미측정` 표기):
+| 지표 | 개선 목표 | 측정 방법 |
+| 유효 답변 완료율 | 향상 | Q20 중 `releaseState=ANSWER`(정상/범위 한정) 비율 |
+| 근거가 있는데도 보류되는 비율 | 감소 | 검색/승격 가능 근거 존재에도 HOLD인 비율 |
+| 근거 인용 정확도 | 유지 또는 향상 | 인용 문장의 실제 locator 본문 일치 표본 검사 |
+| 검색 적중률 및 순위 품질 | 향상 | stage별 관련 문서 적중 및 승격 근거 활용률 |
+| 최초 토큰 응답 시간 (TTFT) | 단축 | 트레이스·SSE 첫 토큰 도착 시각 p50/p95 |
+| 전체 응답 완료 시간 | 단축 | 요청 시작~완료 시각 p50 |
+| P95 응답 지연 | 감소 | 완료 시간 p95 |
+| 중복 검색 및 모델 호출 | 감소 | 트레이스 질의당 검색 호출 수·모델 호출 수 |
+| CPU·메모리 사용량 | 최적화 | 대상 Java PID 샘플(측정 불가 시 미측정) |
+| 메커니즘 간 정책 충돌 | 감소 | 상위 판단 덮어쓰기·앞 단계 근거 제거 발생 건수 |
+| 기존 기능 회귀 | 방지 | 집중 테스트·JS 테스트·`common_verifier` 결과 |
+
+## 6. lease · journal 절차
+- 소스·스크립트 쓰기 전: `$demo1-source-edit-three-way-preflight` → `python -B scripts/agent_scope_lease.py check --path <대상>` → claim → 작업 → done
+- `python -B scripts/work_journal.py open ... note(preimage sha12, 검증 명령, exit) ... close`
+- 겹치는 stale journal 7건은 쓰기 직전 `lease_conflict_autoflow.py scan --targets <대상>`으로 재확인. live 충돌 시 `python -B scripts/agent_scope_lease.py lease-wait --max-min auto` 또는 비겹침 작업으로 전환하고(우회 금지), 남의 journal·미커밋 변경·staging 건드리지 않음. 종료 시 lease 0.
+
+## 7. 루프 · 이관 · HOLD · ASK_ONCE
+- HOLD(레인 한정): preimage 불일치, live lease 충돌, `index.lock`, 비밀 혼입 의심, 401/403/429, 검증 실패 3회.
+- ASK_ONCE: GitHub push(U-1), 고위험 질의 보류 정책 완화(U-2), 신규 유료 호출.
+- 원인별 자가 수정 최대 3회. Devin 결과는 같은 run ID 산출·종료 판정 대조 후 채택(`replaces=<이전 run ID>`).
+- 개발 분석용 `selfask_triad.py`는 재귀 깊이 1. 제품 `SelfAskPlanner`는 WP2 A/B로만 검증.
+
+## 7-1. 절대 금지
+- 상단 금지 줄 전체 + `.env`·`.secrets`·`auth.json` 열람, Antigravity 헤드리스 기동·인증 재사용, 다른 작업자 staging 탈취, 운영 배포(승인 범위 밖), 측정 안 한 수치 기재, KB 작업 파일·`application.properties` 수정.
+
+## 8. 종료 상태 (하나만)
+DONE_LIVE | DONE_OFFLINE | ALREADY_COVERED | BLOCKED_LEASE | NOT_RUN_ENV | APPROVAL_REQUIRED
+
+## 9. 결과 표 (보고 맨 위: 실호출 범위·수치, 비밀 열람 0, 종료 시 lease 0)
+| 항목 | 결과 | 증거 경로 |
+| 가장 시급했던 문제·최초 탈락 stage(file:line) | | |
+| 수정 파일·변경 근거(preimage→postimage sha12) | | |
+| 10계층 조화성 개선 요약 | | |
+| 전후 정량 성능 비교 (11개 지표) | | |
+| 발굴·활성화한 기존 기능(채택/보류) | | |
+| SOL 5·Devin 20 실제 배합 및 run ID별 채택 여부 | | |
+| 검증 완료(18180/공개 /chat 브라우저 포함) 및 잔여 문제 | | |
+| 운영 반영 여부·로컬 커밋 후보(해시)·추가 우선순위 | | |
+
+## Acceptance
+- WP1: 10계층 상호작용 매트릭스, Q20 B0/B1 기준선 JSON, 질의별 "최초 탈락 stage + 보류 결정 조건 file:line" 표, 선행 대조표 완료
+- WP2: 승격 탈락 재현 RED→GREEN, `*PromotionTest` 6종 exit 0, 승격 인용 전부 실제 locator 보유
+- WP3: (a)~(e) RED→GREEN, Guard·Release 7종 + JS 테스트 exit 0, 고위험·locator 0 보류 유지, 허위 인용 0, 생성 답변↔화면·저장 일치
+- WP4: 채택 항목별 전후 수치(또는 미측정)와 회귀 exit 0
+- WP5: `common_verifier` VERIFIED_PENDING_APPROVAL, 비밀 검사 0건, `18180` 및 공개 `https://abandonwareai.kro.kr/chat` 브라우저 본문·인용·트레이스 확인, push 0(U-1)
+
+## 9-1. 보고 형식
+- §9 결과 표 + 11지표 정량 비교표 + §8 종료 상태 1개 + `NOT_RUN` 목록(이유) + run ID별 채택/기각. 원문 대신 `queryHash`, 비밀은 이름·건수만.
+
+## 10. 사용자 결정 (2026-12-12 21:35 KST 확정 + 2026-12-13 실행 확정)
+- U-1: 로컬 커밋 후보까지만. 원격 push는 별도 승인.
+- U-2: 범위 한정 답변은 저·중위험만. 고위험·실질 근거 없음은 보류 유지.
+- U-3: 제품 Self-Ask는 복합 질의 plan에서 A/B 이득 확인 시만 켬. 전역 ON 금지.
+- U-4: SOL은 `gpt-6.2-sol`. Astra 6.3 임의 대체 금지, 요청/실효 모델 분리 기록.
+- U-5: 이번 턴 r3 확정 후 별도 승인 대기 없이 캠페인 실행까지 진행(권한·비용·안전 제약 유지).
+
+근거 SSOT: `AGENTS.md`, `docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md`, `docs/agents-rules/DEMO1-GIT-LOCAL-FIRST.md`, `docs/PRIMARY_SURFACE.md`, `data/agent-handoff/LIVE_STATE.md`, `.agents/rules/subagent-resilience-and-common-verifier.md`
+
+[ANTI-STOP] 끝까지 읽었으면 멈추지 말고 WP1부터 실제로 실행하고 검증하세요. 보고서만 쓰고 종료하면 미완료입니다.

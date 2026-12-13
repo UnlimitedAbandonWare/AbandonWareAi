@@ -177,6 +177,27 @@ def main():
         check("scan-sources exit=0", r.returncode == 0,
               "exit=%s" % r.returncode)
 
+        # Live ChatPromptContextStep + OPTIONAL SECTION OUTLINE + consolidated RULE_DOC fallback
+        delegated = make_root(
+            Path(tmp) / "delegated",
+            spb=SPB.replace("### SECTION TEMPLATE", "### OPTIONAL SECTION OUTLINE"),
+        )
+        (delegated / "main/java/com/example/lms/service/ChatWorkflow.java").write_text(
+            "package com.example.lms.service;\nclass ChatWorkflow { void run(){ ChatPromptContextStep.assemble(); } }\n",
+            "utf-8",
+        )
+        (delegated / "main/java/com/example/lms/service/ChatPromptContextStep.java").write_text(
+            "package com.example.lms.service;\nclass ChatPromptContextStep { void map(){ focusAnswerLengthChars(conversation.focusAnswerLengthChars()); } }\n",
+            "utf-8",
+        )
+        (delegated / "docs/design/TRI_SYSTEM_ISOLATION_SPEC.md").unlink()
+        r = run_probe("--root", str(delegated), "--json")
+        data = json.loads(r.stdout)
+        check("delegated exit=0", r.returncode == 0, "exit=%s" % r.returncode)
+        check("delegated consolidated warning",
+              any(w["kind"] == "spec-doc-consolidated" for w in data["warnings"]),
+              "warnings=%s" % [w["kind"] for w in data["warnings"]])
+
     failed = [n for n, ok, _ in RESULTS if not ok]
     print("ALL PASS" if not failed else "FAILED: %s" % ", ".join(failed))
     return 0 if not failed else 1

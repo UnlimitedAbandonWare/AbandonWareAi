@@ -1904,7 +1904,8 @@ def cmd_stale_reclaim(root: Path, args) -> int:
     if not AUTOFLOW_PY.is_file():
         raise ScopeError("autoflow-tool-missing")
     cmd = [sys.executable, "-B", str(AUTOFLOW_PY), "--root", str(root), "reclaim"]
-    for group in args.targets or []:
+    combined_targets = list(args.targets or []) + [[p] for p in (getattr(args, "path", None) or [])]
+    for group in combined_targets:
         for target in (group if isinstance(group, list) else [group]):
             cmd += ["--targets", target]
     if args.task:
@@ -1966,6 +1967,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="repo root (default: this checkout)")
     parser.add_argument("--json", action="store_true",
                         help="explicit JSON output (already the default)")
+    parser.add_argument("--no-cache", dest="no_cache", action="store_true",
+                        help="bypass the var/agent-leases lease snapshot")
+    parser.add_argument("--no-trace", dest="no_trace", action="store_true",
+                        help="skip lease trace writes")
     sub = parser.add_subparsers(dest="action", required=True)
 
     p = sub.add_parser("who", help="merged view: leases + claims + active journals")
@@ -1979,8 +1984,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=WHO_ROW_LIMIT, metavar="N",
                    help="compact-mode row cap per section (default %(default)s; 0 = counts only)")
     p.add_argument("--no-cache", dest="no_cache", action="store_true",
+                   default=argparse.SUPPRESS,
                    help="bypass the var/agent-leases lease snapshot for this call")
     p.add_argument("--no-trace", action="store_true",
+                   default=argparse.SUPPRESS,
                    help="skip lease trace writes for this call")
     p.set_defaults(func=cmd_who)
 
@@ -1988,8 +1995,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                    help="explicit JSON output (already the default)")
     p.add_argument("--no-cache", dest="no_cache", action="store_true",
+                   default=argparse.SUPPRESS,
                    help="bypass the var/agent-leases lease snapshot for this call")
     p.add_argument("--no-trace", action="store_true",
+                   default=argparse.SUPPRESS,
                    help="skip lease trace writes for this call")
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--reserve-path", action="append", default=[])
@@ -2056,6 +2065,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="quarantine stale (TTL/heartbeat-expired) foreign leases; live never touched")
     p.add_argument("--targets", action="append", nargs="+", default=[],
                    help="limit reclaim to leases overlapping these paths")
+    p.add_argument("--path", action="append", default=[],
+                   help="alias for --targets (single path per flag)")
     p.add_argument("--task", help="my taskId (journal AUTO:lease-reclaimed)")
     p.add_argument("--stale-grace", dest="stale_grace", type=int, default=None,
                    help="min seconds past effective expiry (default 120)")
@@ -2063,12 +2074,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="legacy option retained for compatibility")
     p.add_argument("--dry-run", action="store_true",
                    help="report candidates without moving anything")
+    p.add_argument("--no-cache", dest="no_cache", action="store_true",
+                   default=argparse.SUPPRESS, help="bypass lease snapshot")
+    p.add_argument("--no-trace", dest="no_trace", action="store_true",
+                   default=argparse.SUPPRESS, help="skip lease trace writes")
     p.set_defaults(func=cmd_stale_reclaim)
 
     p = sub.add_parser("gc",
                        help="quarantine expired leases with confirmed dead owners")
     p.add_argument("--targets", action="append", nargs="+", default=[],
                    help="limit reclaim to leases overlapping these paths")
+    p.add_argument("--path", action="append", default=[],
+                   help="alias for --targets (single path per flag)")
     p.add_argument("--task", help="my taskId (journal AUTO:lease-reclaimed)")
     p.add_argument("--stale-grace", dest="stale_grace", type=int, default=None,
                    help="min seconds past effective expiry (default 120)")
@@ -2076,11 +2093,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="legacy option retained for compatibility")
     p.add_argument("--dry-run", action="store_true",
                    help="report candidates without moving anything")
+    p.add_argument("--no-cache", dest="no_cache", action="store_true",
+                   default=argparse.SUPPRESS, help="bypass lease snapshot")
+    p.add_argument("--no-trace", dest="no_trace", action="store_true",
+                   default=argparse.SUPPRESS, help="skip lease trace writes")
     p.set_defaults(func=cmd_stale_reclaim)
 
     p = sub.add_parser("show", help="claim + lease + journal state for one taskId")
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                    help="explicit JSON output (already the default)")
+    p.add_argument("--no-cache", dest="no_cache", action="store_true",
+                   default=argparse.SUPPRESS, help="bypass lease snapshot")
+    p.add_argument("--no-trace", dest="no_trace", action="store_true",
+                   default=argparse.SUPPRESS, help="skip lease trace writes")
     p.add_argument("--task", required=True)
     p.set_defaults(func=cmd_show)
     return parser

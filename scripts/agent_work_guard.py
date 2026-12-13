@@ -1034,6 +1034,20 @@ def emit_payload(agent: str, blocked: bool, reason: str, nxt: str,
     return payload
 
 
+def successful_plain_rg(event: dict, cmd: str) -> bool:
+    """Return True only when an unchained `rg -n -- ...` command explicitly exited 0 with no errors."""
+    response = event.get("tool_response")
+    if not isinstance(response, dict) or response.get("success") is False:
+        return False
+    if any(response.get(key) for key in ("error", "stderr")):
+        return False
+    codes = [str(response[key]) for key in ("exit_code", "exitCode") if key in response]
+    return (
+        set(codes) == {"0"}
+        and re.fullmatch(r"(?i)\s*rg(?:\.exe)?\s+-n\s+--\s+[^;|&<>`$\r\n]+", cmd) is not None
+    )
+
+
 def hook(root: Path, event: dict, ledger=None) -> tuple:
     """Return (payload, exit_code). 2=deny/block, 0=allow, 1=fail-open."""
     started = time.time()
@@ -1070,6 +1084,8 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
         if post:
             out = extract_output(event)
             cause = cause_from_output(out)
+            if agent == "codex" and cause == INACCESSIBLE_CAUSE and successful_plain_rg(event, cmd):
+                cause = ""
             failed = bool(cause)
             hidden = failed and envelope_claims_success(event)
             evidence_delta_hash = evidence_delta_hash_from_event(event, out)

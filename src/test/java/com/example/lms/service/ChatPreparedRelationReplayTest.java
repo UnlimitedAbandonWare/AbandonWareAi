@@ -78,6 +78,36 @@ class ChatPreparedRelationReplayTest {
     }
 
     @Test
+    void backgroundWebRowsCannotStarveBoundGraphEvidence() {
+        var original = graphAttachment(2);
+        var provenance = RagEvidenceMetadata.AttachmentProvenance.from(original.textSegment().metadata().toMap());
+        var admitted = new RagEvidenceMetadata("V1", "KG", provenance.filename(), null, null,
+                null, null, 1, null, "unavailable", provenance);
+        var web = java.util.stream.IntStream.range(0, 8)
+                .mapToObj(i -> Content.from("Background " + i + " " + "details ".repeat(150))).toList();
+        String text = ChatWorkflow.buildVerifierEvidenceContext(web, List.of(original), List.of(), List.of(admitted));
+        assertThat(text).contains("[V1]\nLumen operates the RelayBoard test panel.", "Background 0");
+        assertThat(text.length()).isLessThanOrEqualTo(8_000);
+    }
+
+    @Test
+    void verifierBudgetKeepsAdmittedNinthGraphPassageAndItsOriginalRank() {
+        var original = graphAttachment(2);
+        var inputs = new java.util.ArrayList<Content>();
+        for (int i = 1; i <= 8; i++) inputs.add(Content.from("Technical background " + i));
+        inputs.add(original);
+        var provenance = RagEvidenceMetadata.AttachmentProvenance.from(original.textSegment().metadata().toMap());
+        var admitted = new RagEvidenceMetadata("V9", "KG", provenance.filename(), null, null,
+                null, null, 9, null, "unavailable", provenance);
+        var verifier = ChatWorkflow.buildVerifierEvidenceContext(List.of(), inputs, List.of(), List.of(admitted));
+        assertThat(verifier).contains("[V9]\nLumen operates the RelayBoard test panel.", "Technical background 7")
+                .doesNotContain("Technical background 8", "[V1]");
+        inputs.set(8, graphAttachment(3));
+        assertThat(ChatWorkflow.buildVerifierEvidenceContext(List.of(), inputs, List.of(), List.of(admitted)))
+                .doesNotContain("[V9]").contains("Technical background 8");
+    }
+
+    @Test
     void admittedGraphAttachmentUsesOriginalLineBoundariesForEntityValidation() throws Exception {
         String relation = "ORCHID-37 connects to JUNIPER-42.";
         String previousLine = "The archive contains a verified log.";

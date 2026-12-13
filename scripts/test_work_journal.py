@@ -156,6 +156,323 @@ class WorkJournalEvidenceTest(unittest.TestCase):
     def journal_bytes(self):
         return (self.root / WJ.BASE / self.task_id / "journal.json").read_bytes()
 
+    def scoped(self):
+        head = patch("agy_dot_relay.fast_git_anchor", return_value=("fixture", "a" * 40))
+        head.start()
+        self.addCleanup(head.stop)
+        directory, journal = WJ.load(self.root, self.task_id)
+        journal["desktopConversation"] = "11111111-2222-4333-8444-555555555555"
+        journal["plannedScope"] = [self.target, "docs/next.md"]
+        WJ.save(directory, journal)
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs/next.md").write_text("next", encoding="utf-8")
+        return directory
+
+    def step(self, name, state, path, *, owner="agy", after=(), cycle=None, run=None):
+        WJ.add_note(self.root, self.task_id, "plan", "perform " + name, [path],
+                    step=name, state=state, owner=owner, after=list(after), cycle=cycle, run_id=run)
+
+    def test_partial_scope_cannot_close_even_with_pass(self):
+        self.scoped()
+        self.cycle()
+        with patch.object(WJ.subprocess, "run", side_effect=AssertionError("scope first")):
+            with self.assertRaisesRegex(WJ.ck.CheckpointError, "incomplete-scope"):
+                self.close()
+
+    def test_copied_checkpoint_cannot_close_or_supply_handoff_proof(self):
+        receipt = self.cycle() / "checkpoint.json"
+        self.assertEqual("PASS", self.packet()["sourceCloseEvidence"]["status"])
+        state = json.loads(receipt.read_bytes())
+        state["run"] = WJ.BASE + "/another-task/cycle-1"
+        WJ.ck.write_json(receipt, state)
+        evidence = self.packet()["sourceCloseEvidence"]
+        self.assertEqual("HOLD", evidence["status"])
+        self.assertEqual([], evidence["files"])
+        with patch.object(WJ.subprocess, "run", side_effect=AssertionError("identity first")):
+            with self.assertRaisesRegex(WJ.ck.CheckpointError, "journal-close-evidence-HOLD"):
+                self.close()
+
+    def test_empty_steady_relay_skips_scan_without_suppressing_recovery(self):
+        import agy_dot_relay as relay
+        import agy_fleet_hook as hook
+        event = {"dotRelayStore": str(self.root)}
+        kwargs = dict(stem="", conv_id="", is_post_compaction=False, context_shortage=False)
+        with patch.object(relay, "resolve_trusted_task_binding", return_value=None) as lookup:
+            hook._compose_dot_relay_pre_step(self.root, event, **kwargs)
+            lookup.assert_not_called()
+            for fields in ({"contextPressure": "high"}, {"contextPressure": "CONTAMINATED"},
+                           {"contextPressure": "SHORTAGE"}, {"isSessionSwitch": True}):
+                hook._compose_dot_relay_pre_step(self.root, {**event, **fields}, **kwargs)
+            for flag in ("is_post_compaction", "context_shortage"):
+                hook._compose_dot_relay_pre_step(self.root, event, **{**kwargs, flag: True})
+            (self.root / "ledger.json").write_text("{}", encoding="utf-8")
+            hook._compose_dot_relay_pre_step(self.root, event, **kwargs)
+            self.assertEqual(7, lookup.call_count)
+
+    def test_legacy_relay_cannot_promote_failed_or_ambiguous_notes(self):
+        import agy_dot_relay as relay
+        for value in ("tests FAIL", "NOT VERIFIED", "no outcome", "partial PASS", "verification ERROR, build PASS",
+                      "PASS " + "x"*160 + " NOT_RUN", "NOT PASSED"):
+            WJ.add_note(self.root, self.task_id, "verify", "tests ERROR=0 PASS", [])
+            self.assertTrue(relay._read_journal_continuity(self.root, self.task_id)["verifiedReceipts"])
+            WJ.add_note(self.root, self.task_id, "verify", value, [])
+            self.assertEqual([], relay._read_journal_continuity(self.root, self.task_id)["verifiedReceipts"])
+
+    def test_desktop_resume_preserves_ids_and_invalidates_only_affected_steps(self):
+        self.scoped()
+        self.cycle()
+        WJ.add_note(self.root, self.task_id, "plan",
+                    "INTENT: preserve ordering\nCONSTRAINT: local only\nPITFALL: rebuild loses state\nFOLLOWUP: verify B",
+                    [], commit="abcdef1")
+        self.step("a", "DONE", self.target, cycle="cycle-1")
+        self.step("b", "PENDING", "docs/next.md", after=["a"])
+        plan = WJ.resume_plan(self.root, self.task_id)
+        self.assertEqual(["a"], plan["reuse"])
+        self.assertEqual(["b"], plan["ready"])
+        self.assertEqual("preserve ordering", plan["intent"])
+        self.assertEqual(["local only"], plan["constraints"])
+        self.assertEqual("rebuild loses state", plan["avoid"])
+        self.assertEqual("abcdef1", plan["latestCommit"])
+        self.step("b", "ACTIVE", "docs/next.md", owner="devin", run="original-01", after=["a"])
+        (self.root / self.target).write_bytes(b"changed by Codex")
+        plan = WJ.resume_plan(self.root, self.task_id)
+        self.assertEqual([], plan["reuse"])
+        self.assertEqual([], plan["ready"])
+        self.assertEqual("RECONCILE", plan["steps"]["a"]["action"])
+        self.assertEqual("PRESERVE_RUN", plan["steps"]["b"]["action"])
+        self.assertEqual("original-01", plan["steps"]["b"]["runId"])
+        self.assertEqual(b"changed by Codex", (self.root / self.target).read_bytes())
+
+    def test_interrupt_before_stop_and_previous_generation_is_advisory(self):
+        folder = self.scoped()
+        self.step("draft", "PENDING", "docs/next.md")
+        with patch.object(WJ.os, "replace", wraps=WJ.os.replace) as replace:
+            original = replace._mock_wraps
+            def fail_last(src, dest):
+                if Path(dest).name == "journal.json":
+                    raise OSError("interrupted")
+                original(src, dest)
+            replace.side_effect = fail_last
+            with self.assertRaises(OSError):
+                self.step("draft", "ACTIVE", "docs/next.md", run="run-1")
+        self.assertEqual(["draft"], WJ.resume_plan(self.root, self.task_id)["ready"])
+        self.step("draft", "ACTIVE", "docs/next.md", run="run-1")
+        (folder / "journal.json").write_bytes(b"{")
+        plan = WJ.resume_plan(self.root, self.task_id)
+        self.assertEqual("PREVIOUS_REVIEW_ONLY", plan["basis"])
+        self.assertIn("draft", plan["steps"])
+        self.assertEqual([], plan["ready"])
+        self.assertEqual([], plan["reuse"])
+        self.assertEqual(b"{", (folder / "journal.json").read_bytes())
+
+    def test_pending_overlap_missing_dependency_and_unproven_pass(self):
+        self.scoped()
+        self.cycle()
+        self.step("live", "ACTIVE", self.target, run="job-1", owner="sol")
+        self.step("overlap", "PENDING", self.target)
+        self.step("blocked", "PENDING", "docs/next.md", after=["missing"])
+        self.step("next", "PENDING", "docs/next.md")
+        self.step("parallel", "PENDING", "docs/next.md")
+        self.step("lost", "INTERRUPTED", self.target, run="agy-01")
+        self.assertEqual(["next"], WJ.resume_plan(self.root, self.task_id)["ready"])
+        with self.assertRaises(WJ.ck.CheckpointError):
+            self.step("invented", "DONE", self.target)
+        with self.assertRaises(WJ.ck.CheckpointError):
+            self.step("live", "ACTIVE", self.target, run="another-id", owner="devin")
+        (self.root / "docs/next.md").write_bytes(b"foreign")
+        self.assertEqual([], WJ.resume_plan(self.root, self.task_id)["ready"])
+
+    def test_hook_quota_state_recovery_and_cockpit(self):
+        import agy_dot_relay as relay
+        import agy_fleet_mcp_core as core
+        self.scoped()
+        self.step("edit", "PENDING", "docs/next.md")
+        event = {"taskId": self.task_id, "conversationId": "11111111-2222-4333-8444-555555555555",
+                 "workspacePaths": [str(self.root)]}
+        for reason, expected in (("network_error", "NETWORK"), ("execution_error", "EXECUTION"),
+                                 ("401", "AUTH"), ("403", "ACCESS"), ("429", "RATE_LIMIT")):
+            self.assertEqual(expected, relay.desktop_failure({"terminationReason": reason}))
+        self.assertIsNone(relay.desktop_failure({"lastUserInput": "HTTP 429", "terminationReason": "model_stop"}))
+        self.assertIsNone(relay.desktop_cycle(self.root, event))
+        self.assertIsNone(relay.desktop_cycle(self.root, dict(event, terminationReason="429"), stop=True))
+        plan = WJ.resume_plan(self.root, self.task_id)
+        self.assertEqual("RATE_LIMIT", plan["interruption"]["kind"])
+        self.assertEqual([], plan["ready"])
+        self.assertIsNone(relay.desktop_cycle(self.root, event))
+        notice = relay.desktop_cycle(self.root, dict(event, isSessionSwitch=True))
+        self.assertIn("RATE_LIMIT", notice)
+        self.assertLessEqual(len(notice.encode()), 1199)
+        pkt = core.dispatch_continuity_selector("resume:" + self.task_id, self.root)
+        self.assertTrue(pkt["ok"])
+        self.assertLessEqual(len(json.dumps(pkt, ensure_ascii=False).encode()), 1360)
+        self.assertFalse(core.dispatch_continuity_selector("resume:../other", self.root)["ok"])
+
+    def test_desktop_scope_run_and_dependency_pins(self):
+        self.scoped()
+        self.cycle()
+        self.step("a", "DONE", self.target, cycle="cycle-1")
+        self.cycle("cycle-b", targets=["docs/next.md"])
+        self.step("b", "DONE", "docs/next.md", cycle="cycle-b", after=["a"])
+        self.assertEqual(["a", "b"], WJ.resume_plan(self.root, self.task_id)["reuse"])
+        self.cycle("cycle-2")
+        self.step("a", "DONE", self.target, cycle="cycle-2")
+        self.assertEqual(["a"], WJ.resume_plan(self.root, self.task_id)["reuse"])
+        self.step("live", "ACTIVE", self.target, run="original")
+        with self.assertRaisesRegex(WJ.ck.CheckpointError, "preserve-existing-scope"):
+            self.step("live", "ACTIVE", "docs/next.md", run="original")
+        folder = self.cycle("foreign")
+        receipt = folder / "checkpoint.json"
+        state = json.loads(receipt.read_bytes())
+        state["run"] = "another-task/foreign"
+        WJ.ck.write_json(receipt, state)
+        with self.assertRaisesRegex(WJ.ck.CheckpointError, "step-checkpoint-not-current"):
+            self.step("copy", "DONE", self.target, cycle="foreign")
+        with patch("agy_dot_relay.fast_git_anchor", return_value=("other", "b" * 40)):
+            self.assertFalse(WJ.resume_plan(self.root, self.task_id)["reuse"])
+
+    def test_denial_text_does_not_hide_structured_pre_stop(self):
+        import agy_fleet_hook as hook
+        self.scoped()
+        self.cycle()
+        self.step("edit", "PENDING", "docs/next.md")
+        self.step("check", "PENDING", self.target, owner="codex")
+        event = {"taskId": self.task_id, "conversationId": "11111111-2222-4333-8444-555555555555",
+                 "workspacePaths": [str(self.root)], "invocationNum": 0, "lastUserInput": "HTTP 429"}
+        before = self.journal_bytes()
+        with patch.object(hook, "register_demo1_conversation_mark"), \
+                patch.object(hook, "_try_checkpoint_reanchor") as anchor:
+            warning = hook.managed_pre(self.root, event)
+            self.assertIn("Do not replay", warning["injectSteps"][0]["ephemeralMessage"])
+            self.assertEqual(before, self.journal_bytes())
+            stopped = dict(event, terminationReason="RATE_LIMITED")
+            self.assertEqual(warning, hook.managed_pre(self.root, stopped))
+            plan = WJ.resume_plan(self.root, self.task_id)
+            self.assertEqual("RATE_LIMIT", plan["interruption"].get("kind"))
+            self.assertFalse(plan["interruption"]["replay"])
+            self.assertEqual(["check"], plan["ready"])
+            recorded = self.journal_bytes()
+            hook._try_dot_relay_stop_checkpoint(self.root, stopped)
+            self.assertEqual(recorded, self.journal_bytes())
+            anchor.assert_not_called()
+
+    def test_cli_dedup_preserves_new_stop_but_suppresses_repeat(self):
+        import io
+        import agy_fleet_hook as hook
+        self.scoped()
+        self.step("edit", "PENDING", "docs/next.md")
+        event = {"taskId": self.task_id, "conversationId": "11111111-2222-4333-8444-555555555555",
+                 "workspacePaths": [str(self.root)], "invocationNum": 0, "lastUserInput": "HTTP 429"}
+
+        def invoke(payload):
+            stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))
+            with stdin, patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", io.StringIO()) as out:
+                self.assertEqual(0, hook.main(["--managed-pre"]))
+                return json.loads(out.getvalue())
+
+        with patch.object(hook, "ROOT", self.root), patch.object(hook, "register_demo1_conversation_mark"):
+            self.assertIn("injectSteps", invoke(event))
+            self.assertFalse(WJ.resume_plan(self.root, self.task_id)["interruption"])
+            event["terminationReason"] = "RATE_LIMITED"
+            invoke(event)
+            plan = WJ.resume_plan(self.root, self.task_id)
+            self.assertEqual("RATE_LIMIT", plan["interruption"].get("kind"))
+            self.assertEqual([], plan["ready"])
+            before = self.journal_bytes()
+            self.assertEqual({}, invoke(event))
+            self.assertEqual(before, self.journal_bytes())
+
+    def test_stop_records_structured_status_only_without_publishing(self):
+        import agy_fleet_hook as hook
+        self.scoped()
+        self.step("edit", "PENDING", "docs/next.md")
+        event = {"taskId": self.task_id, "conversationId": "11111111-2222-4333-8444-555555555555",
+                 "workspacePaths": [str(self.root)], "lastUserInput": "HTTP 429"}
+        before = self.journal_bytes()
+        with patch("agy_dot_relay.refresh_outbound_checkpoint_fast") as publish:
+            for invalid in (event, dict(event, statusCode=403, workspacePaths=[str(self.root.parent)]),
+                            dict(event, statusCode=403, lastUserInput="[no-auto] HTTP 429")):
+                self.assertIsNone(hook._try_dot_relay_stop_checkpoint(self.root, invalid))
+                self.assertEqual(before, self.journal_bytes())
+            self.assertIsNone(hook._try_dot_relay_stop_checkpoint(self.root, dict(event, statusCode=403)))
+            publish.assert_not_called()
+        plan = WJ.resume_plan(self.root, self.task_id)
+        self.assertEqual("ACCESS", plan["interruption"].get("kind"))
+        self.assertEqual([], plan["ready"])
+
+    def test_desktop_denial_binding_freshness_and_independent_work(self):
+        from datetime import datetime, timedelta, timezone
+        import agy_fleet_hook as hook
+        import agy_fleet_mcp as mcp
+        import agy_dot_relay as relay
+        self.scoped()
+        self.cycle()
+        self.step("edit", "PENDING", "docs/next.md")
+        self.step("check", "PENDING", self.target, owner="codex")
+        event = {"taskId": self.task_id, "conversationId": "11111111-2222-4333-8444-555555555555",
+                 "workspacePaths": [str(self.root)], "invocationNum": 3, "lastUserInput": "Continue fixture"}
+        before = self.journal_bytes()
+        for ev in (dict(event, conversationId="22222222-2222-4333-8444-555555555555"),
+                   dict(event, workspacePaths=[str(self.root.parent)])):
+            relay.desktop_cycle(self.root, dict(ev, statusCode=401), stop=True)
+            self.assertIsNone(relay.resolve_trusted_task_binding(self.root, ev))
+        self.assertEqual(before, self.journal_bytes())
+        with patch.object(hook, "register_demo1_conversation_mark"), patch.object(hook, "_try_checkpoint_reanchor") as anchor:
+            self.assertEqual({}, hook.managed_pre(self.root, dict(event, reasonCode="RATE_LIMITED")))
+            anchor.assert_not_called()
+        stopped = self.journal_bytes()
+        relay.desktop_cycle(self.root, dict(event, terminationReason="network_error"), stop=True)
+        self.assertEqual(stopped, self.journal_bytes())
+        self.assertEqual(["check"], WJ.resume_plan(self.root, self.task_id)["ready"])
+        now = datetime.now(timezone.utc)
+        obs = {"source": "official-usage", "observedAtUtc": now.isoformat(),
+               "validUntilUtc": (now + timedelta(minutes=1)).isoformat(),
+               "carbonAvailable": True, "fiveHourRemainingPct": 70, "weeklyRemainingPct": 60}
+        for invalid in (dict(obs, validUntilUtc=(now - timedelta(minutes=1)).isoformat()),
+                        dict(obs, observedAtUtc=(now - timedelta(minutes=1)).isoformat()),
+                        dict(obs, source="local-receipt"), dict(obs, fiveHourRemainingPct=0)):
+            self.assertIsNone(relay.desktop_cycle(self.root, event, observation=invalid))
+        self.assertIn("FRESH_USAGE_RECHECK_HANDOFF", relay.desktop_cycle(self.root, event, observation=obs))
+        with patch.object(mcp, "ROOT", self.root), patch.object(mcp, "_refresh_modules"):
+            packet = mcp.agy_turn_cockpit(focus="resume:" + self.task_id)
+            self.assertEqual(["check"], packet["card"]["ready"])
+            with patch("scripts.orch.mutual_vision.dispatch_mutual_vision_selector", return_value={"ok": True}) as selector:
+                mcp.agy_turn_cockpit(focus="alloc:recommend", target_paths=self.target)
+                self.assertEqual(self.target, selector.call_args.kwargs["target_paths"])
+        self.assertEqual(stopped, self.journal_bytes())
+
+    def test_desktop_ack_rechecks_source_and_usage(self):
+        import agy_dot_relay as relay
+        from datetime import datetime, timedelta, timezone
+        self.scoped()
+        self.cycle()
+        self.step("edit", "PENDING", self.target)
+        ev = {"taskId": self.task_id, "conversationId": "11111111-2222-4333-8444-555555555555",
+              "workspacePaths": [str(self.root)], "terminationReason": "QUOTA_EXHAUSTED"}
+        relay.desktop_cycle(self.root, ev, stop=True)
+        self.assertEqual([], WJ.resume_plan(self.root, self.task_id)["ready"])
+        now = datetime.now(timezone.utc)
+        obs = {"source": "official-picker", "observedAtUtc": now.isoformat(),
+               "validUntilUtc": (now + timedelta(minutes=3)).isoformat(), "carbonAvailable": True,
+               "fiveHourRemainingPct": 50, "weeklyRemainingPct": 65}
+        path = self.root / "data/agent-handoff/agy-campaigns" / self.task_id / "campaign.json"
+        path.parent.mkdir(parents=True)
+        hashes = WJ._desktop_source(self.root, [self.target, "docs/next.md"])["files"]
+        snap = {"postimageSha256": hashes, "localCommit": "a"*40, "openPatchUnits": [],
+                "directiveRevision": 1, "intentSha256": "c"*64}
+        ack = {"from": "codex", "to": "agy", "id": "synthetic", "campaignId": self.task_id,
+               "status": "AWAITING_ACK", "acknowledgedBy": "agy", "receiverRef": "fixture",
+               "acknowledgedAtUtc": now.isoformat(), "receivingObservation": obs, "snapshot": {"source": snap}}
+        doc = {"schema": "awx.agy-continuous-campaign.v1", "executionOwner": "agy",
+               "campaignId": self.task_id, "baselineHashes": hashes, "intentSha256": "c"*64,
+               "commandHandoff": ack, "directiveRevision": 1, "patchTransactions": {}}
+        WJ.ck.write_json(path, doc)
+        self.assertEqual([], WJ.resume_plan(self.root, self.task_id)["ready"])
+        ack["status"] = "ACKNOWLEDGED"
+        WJ.ck.write_json(path, doc)
+        self.assertEqual(["edit"], WJ.resume_plan(self.root, self.task_id)["ready"])
+        (self.root / "docs/next.md").write_bytes(b"foreign change after ACK")
+        self.assertEqual([], WJ.resume_plan(self.root, self.task_id)["ready"])
+
     def test_prepared_is_unresolved_and_not_run(self):
         self.cycle(finish=False)
         packet = self.packet()

@@ -1,7 +1,9 @@
 package com.example.lms.dto;
 
 import com.example.lms.trace.SafeRedactor;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -21,11 +23,44 @@ public record RagEvidenceMetadata(
         Integer rank,
         Double confidence,
         String confidenceSource,
-        AttachmentProvenance attachment
+        AttachmentProvenance attachment,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<GraphEdgeWitness> graphEdgeWitnesses
 ) {
     public RagEvidenceMetadata(String marker,String kind,String title,String source,String filePath,
             Integer lineStart,Integer lineEnd,Integer rank,Double confidence,String confidenceSource){
         this(marker,kind,title,source,filePath,lineStart,lineEnd,rank,confidence,confidenceSource,null);
+    }
+
+    public RagEvidenceMetadata(String marker, String kind, String title, String source, String filePath,
+            Integer lineStart, Integer lineEnd, Integer rank, Double confidence, String confidenceSource,
+            AttachmentProvenance attachment) {
+        this(marker, kind, title, source, filePath, lineStart, lineEnd, rank, confidence, confidenceSource,
+                attachment, List.of());
+    }
+
+    public record GraphOrigin(String sourceDigest, long sourceRevision, String chunkDigest) {
+        boolean valid() {
+            return isDigest(sourceDigest) && sourceRevision > 0 && isDigest(chunkDigest);
+        }
+    }
+
+    public record GraphEdgeWitness(String edgeDigest, String fromDigest, String toDigest, String storeType,
+            String semanticType, List<GraphOrigin> origins) {
+        boolean valid() {
+            return isDigest(edgeDigest) && isDigest(fromDigest) && isDigest(toDigest) && "RELATED_TO".equals(storeType)
+                    && semanticType != null && semanticType.matches("[A-Za-z0-9_:-]{1,80}")
+                    && origins != null && !origins.isEmpty() && origins.size() <= 4
+                    && origins.stream().allMatch(origin -> origin != null && origin.valid())
+                    && origins.stream().map(GraphOrigin::chunkDigest).distinct().count() == origins.size();
+        }
+
+        private GraphEdgeWitness frozen() {
+            return new GraphEdgeWitness(edgeDigest, fromDigest, toDigest, storeType, semanticType, List.copyOf(origins));
+        }
+    }
+
+    private static boolean isDigest(String value) {
+        return value != null && value.matches("[0-9a-f]{64}");
     }
 
     /** Local provenance is not a web URL, filesystem path, or executable instruction. */
@@ -58,6 +93,19 @@ public record RagEvidenceMetadata(
         if (confidence != null && !Double.isFinite(confidence)) {
             confidence = null;
         }
+        if (!"KG".equals(kind) || marker == null || !marker.matches("V[1-9][0-9]{0,5}") || attachment == null
+                || graphEdgeWitnesses == null || graphEdgeWitnesses.isEmpty() || graphEdgeWitnesses.size() > 2
+                || !graphEdgeWitnesses.stream().allMatch(edge -> edge != null && edge.valid())
+                || graphEdgeWitnesses.stream().map(GraphEdgeWitness::edgeDigest).distinct().count() != graphEdgeWitnesses.size()) {
+            graphEdgeWitnesses = List.of();
+        } else {
+            graphEdgeWitnesses = graphEdgeWitnesses.stream().map(GraphEdgeWitness::frozen).toList();
+        }
+    }
+
+    public RagEvidenceMetadata withoutGraphEdgeWitnesses() {
+        return graphEdgeWitnesses.isEmpty() ? this : new RagEvidenceMetadata(marker, kind, title, source, filePath,
+                lineStart, lineEnd, rank, confidence, confidenceSource, attachment);
     }
 
     public Map<String, Object> toTraceMap() {

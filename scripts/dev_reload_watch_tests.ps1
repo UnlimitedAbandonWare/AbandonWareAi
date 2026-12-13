@@ -1,4 +1,4 @@
-# dev_reload_watch_tests.ps1 — contract tests for the DevWatch reload router.
+﻿# dev_reload_watch_tests.ps1 — contract tests for the DevWatch reload router.
 # Dot-sources dev_reload_watch.ps1 (its watch loop is guarded by InvocationName)
 # and stubs OS/process boundaries, mirroring start_rag_stack_tests.ps1 style.
 # Read-only on sources; fixture dirs are created under TEMP and removed.
@@ -13,6 +13,9 @@ function Assert-WatchTest($Condition, $Name) {
     if (-not $Condition) { throw "FAIL: $Name" }
     $script:passed++
 }
+
+Assert-WatchTest ($script:WatchTarget -eq 'dev' -and $script:WatchPort -eq 18190) 'default DevWatch targets dev 18190 when -MetaDisplay is omitted'
+Assert-WatchTest ((Split-Path -Leaf $script:StateFile) -eq 'watch.dev.state.json') 'default DevWatch uses isolated watch.dev.state.json'
 
 # --- Test-DevWearRuntime mirrors the launcher's own role/port evidence ---
 $script:candidates = @()
@@ -106,6 +109,9 @@ Assert-WatchTest ($script:processArgs -contains '-Pawx.buildHostId=desktop-devwa
 $script:proc.ExitCode = 1
 
 $script:RagRoot = $fixture
+$script:WatchTarget = 'main'
+$script:WatchPort = 18180
+$script:WatchMetaDisplay = $true
 try {
     try { Invoke-DevSpringRestart; throw 'unexpected-success' }
     catch {
@@ -132,6 +138,9 @@ try {
     $script:RestartFailures = 0
     $script:RestartExhausted = $false
     $script:FailStreak = 0
+    $script:WatchTarget = 'dev'
+    $script:WatchPort = 18190
+    $script:WatchMetaDisplay = $false
     $script:RagRoot = $priorRoot
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -358,5 +367,62 @@ function Invoke-DevSpringRestart { $script:restartCalls++ }
 function Test-DevSocketReady { return $true }
 Invoke-DevReloadCycle @('main\java\Ready.java')
 Assert-WatchTest ($script:lastState.status -eq 'ready' -and $script:RestartFailures -eq 0) 'successful restart stays ready and clears consecutive failures'
+
+# --- Production 18180 isolation & static-lane protection checks ---
+$fixtureIso = Join-Path ([IO.Path]::GetTempPath()) ('devwatch-iso-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path (Join-Path $fixtureIso 'run\g2-runtime'), (Join-Path $fixtureIso 'build\desktop-meta-display\resources\main\static'), (Join-Path $fixtureIso 'build\desktop-rag-launcher\resources\main\static') | Out-Null
+[IO.File]::WriteAllText((Join-Path $fixtureIso 'run\g2-runtime\current.json'), '{"release":"boot-c31807ff610861f4cb59"}')
+[IO.File]::WriteAllText((Join-Path $fixtureIso 'run\g2-runtime\source.json'), '{"classpath":"build/desktop-meta-display/resources/main"}')
+[IO.File]::WriteAllText((Join-Path $fixtureIso 'run\g2-runtime\dev.json'), '{"release":"boot-4365366f898af0dcbcd5","port":18190}')
+$priorRoot = $script:RagRoot
+$priorTarget = $script:WatchTarget
+$priorPort = $script:WatchPort
+$priorMeta = $script:WatchMetaDisplay
+$priorAllowMain = $script:WatchAllowMain
+try {
+    $script:RagRoot = $fixtureIso
+    $script:WatchTarget = 'main'
+    $script:WatchPort = 18180
+    $script:WatchMetaDisplay = $true
+    $script:WatchAllowMain = $false
+    $compileBefore = $script:compileCalls
+    $restartBefore = $script:restartCalls
+    $staticBefore = $script:staticCalls
+    Invoke-DevReloadCycle @('main\java\MainProtected.java')
+    Assert-WatchTest ($script:compileCalls -eq $compileBefore -and $script:restartCalls -eq $restartBefore) 'managed main 18180 skips SPRING compile and restart'
+    Assert-WatchTest ($script:lastState.status -eq 'deferred' -and $script:lastState.reason -eq 'managed-main-18180-protected') 'managed main 18180 SPRING deferral recorded'
+    Invoke-DevReloadCycle @('main\resources\static\js\chat.js')
+    Assert-WatchTest ($script:staticCalls -eq $staticBefore) 'managed main 18180 skips STATIC sync'
+    Assert-WatchTest ($null -eq (Resolve-DevServedStaticDir)) 'Resolve-DevServedStaticDir returns null when managed main is protected'
+
+    Remove-Item -LiteralPath (Join-Path $fixtureIso 'run\g2-runtime\current.json') -Force
+    Assert-WatchTest ($null -eq (Resolve-DevServedStaticDir)) 'Resolve-DevServedStaticDir protects desktop-meta-display when source.json exists'
+    $script:WatchAllowMain = $true
+    Assert-WatchTest ($null -eq (Resolve-DevServedStaticDir)) 'Resolve-DevServedStaticDir still protects desktop-meta-display when source.json exists even with -AllowMainWatch'
+    $script:WatchAllowMain = $false
+
+    $script:WatchTarget = 'dev'
+    $script:WatchPort = 18190
+    $script:WatchMetaDisplay = $false
+    Assert-WatchTest ($null -eq (Resolve-DevServedStaticDir)) 'Resolve-DevServedStaticDir skips static copy when dev 18190 uses packaged boot-jar release'
+} finally {
+    $script:RagRoot = $priorRoot
+    $script:WatchTarget = $priorTarget
+    $script:WatchPort = $priorPort
+    $script:WatchMetaDisplay = $priorMeta
+    $script:WatchAllowMain = $priorAllowMain
+    Remove-Item -LiteralPath $fixtureIso -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Regression: var\ and out\ runtime/build outputs must match Test-IgnoredPath (tier=NONE) without hiding source names containing var/out.
+Assert-WatchTest (Test-IgnoredPath 'C:\AbandonWare\demo-1\demo-1\src\var\port-reload\last-result.json') 'Test-IgnoredPath ignores var directory artifacts'
+Assert-WatchTest (Test-IgnoredPath 'C:\AbandonWare\demo-1\demo-1\src\out\build.log') 'Test-IgnoredPath ignores out directory artifacts'
+Assert-WatchTest (-not (Test-IgnoredPath 'C:\AbandonWare\demo-1\demo-1\src\main\java\com\example\lms\VarHelper.java')) 'Test-IgnoredPath keeps source files with var in filename'
+Assert-WatchTest (-not (Test-IgnoredPath 'main\java\com\example\lms\out\Router.java')) 'Test-IgnoredPath keeps nested source directory named out'
+Assert-WatchTest (-not (Test-IgnoredPath 'C:\AbandonWare\demo-1\demo-1\src\main\resources\static\var\view.js')) 'Test-IgnoredPath keeps static directory named var'
+Assert-WatchTest ((Get-ReloadTier @('var\dev-reload\dev-reload.log')) -eq 'NONE') 'var writes never trigger a SPRING rebuild'
+Assert-WatchTest ((Get-ReloadTier @('out\temp\report.txt')) -eq 'NONE') 'out writes never trigger a SPRING rebuild'
+Assert-WatchTest ((Get-ReloadTier @('main\java\com\example\lms\out\Router.java')) -eq 'SPRING') 'nested out Java package triggers SPRING'
+Assert-WatchTest ((Get-ReloadTier @('main\resources\static\var\view.js')) -eq 'STATIC') 'nested var static directory triggers STATIC'
 
 Write-Host ("PASS: {0} dev reload watcher contract checks" -f $script:passed)

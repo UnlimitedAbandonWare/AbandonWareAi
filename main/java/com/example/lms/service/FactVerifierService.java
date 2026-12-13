@@ -18,6 +18,7 @@ import com.example.lms.domain.enums.SourceCredibility;
 import com.example.lms.service.ner.NamedEntityExtractor;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.rag.guard.EvidenceGate;
+import com.example.lms.service.rag.auth.AuthorityScorer;
 import com.example.lms.service.rag.auth.DomainProfileLoader;
 import com.example.lms.service.rag.extract.PageContentScraper;
 import com.example.lms.service.verification.ClaimVerifierService;
@@ -38,6 +39,7 @@ import java.text.BreakIterator;
 import java.time.Duration;
 import java.util.*;
 import java.util.regex.MatchResult;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.slf4j.LoggerFactory;
@@ -892,13 +894,20 @@ public class FactVerifierService {
                     case INSUFFICIENT -> metaInsufficient = true;
                     case CONFLICTING -> {
                         if (ordinaryDraftBound && comparison == null && entityRepairSources.isEmpty()
-                                && canRescueTrustedSubsetOnConflict(boundOrdinaryDraft, ordinaryPassages, risk, isFollowUp, state)
-                                && hasUncitedSpeculativeNoise(boundOrdinaryDraft, ordinaryPassages)) {
-                            String supported = verifyInitialOrdinarySubset(
-                                    question, draft, boundOrdinaryDraft, model, attempt, risk, state, false);
-                            if (supported != null) {
-                                TraceStore.put("factVerifier.partialConflictDisclosed", true);
-                                return appendConflictDisclosure(question, supported, "meta_conflicting_subset");
+                                && allowsTrustedSubsetOnConflict(risk, isFollowUp, state)) {
+                            boolean existingRecovery = canRescueTrustedSubsetOnConflict(
+                                    boundOrdinaryDraft, ordinaryPassages, risk, isFollowUp, state)
+                                    && hasUncitedSpeculativeNoise(boundOrdinaryDraft, ordinaryPassages);
+                            String candidate = existingRecovery ? boundOrdinaryDraft
+                                    : isolateExactlyBoundConflictSubset(question, draft, ordinaryPassages);
+                            if (candidate != null) {
+                                String supported = verifyInitialOrdinarySubset(
+                                        question, draft, candidate, model, attempt, risk, state, false);
+                                if (supported != null && (existingRecovery || sameCandidate(candidate, supported))) {
+                                    TraceStore.put("factVerifier.partialConflictDisclosed", true);
+                                    return appendConflictDisclosure(question, supported, "meta_conflicting_subset");
+                                }
+                                state.attributedRepairAccepted = false;
                             }
                         }
                         // Reject the disputed claim without running the single-source subset recovery on single-fact authoritative conflict.
@@ -2689,23 +2698,207 @@ public class FactVerifierService {
         return true;
     }
 
+    private static boolean allowsTrustedSubsetOnConflict(RiskBand risk, boolean isFollowUp, VerificationState state) {
+        return !isFollowUp && risk != RiskBand.HIGH && state != null
+                && state.verifiedSubsetRecoveryAllowed && !state.officialCitationRequired
+                && !state.releaseBlocked && !state.partialReleaseBlocked && !state.failSoft && !state.sourceTrustUncertain;
+    }
+
     private boolean canRescueTrustedSubsetOnConflict(
             String boundOrdinaryDraft,
             Map<String, ClaimVerifierService.WebPassage> ordinaryPassages,
             RiskBand risk,
             boolean isFollowUp,
             VerificationState state) {
-        if (isFollowUp || risk == RiskBand.HIGH || state == null
-                || !state.verifiedSubsetRecoveryAllowed || state.officialCitationRequired
-                || state.releaseBlocked || state.partialReleaseBlocked || state.failSoft || state.sourceTrustUncertain) {
-            return false;
-        }
-        return StringUtils.hasText(boundOrdinaryDraft)
+        return allowsTrustedSubsetOnConflict(risk, isFollowUp, state)
+                && StringUtils.hasText(boundOrdinaryDraft)
                 && ordinaryPassages != null
                 && !ordinaryPassages.isEmpty()
                 && !hasUncitedTrustedSourceInPool(boundOrdinaryDraft, ordinaryPassages)
                 && hasOrdinarySubsetCitations(ordinaryPassages, boundOrdinaryDraft)
                 && hasTrustedCitedSources(boundOrdinaryDraft, ordinaryPassages);
+    }
+
+    private String isolateExactlyBoundConflictSubset(
+            String question, String draft, Map<String, ClaimVerifierService.WebPassage> passages) {
+        if (!StringUtils.hasText(question) || passages == null || passages.size() < 3) return null;
+        var requested = EnumSet.noneOf(ConflictFacet.class);
+        Map<ConflictFacet, Set<String>> clauseWords = new EnumMap<>(ConflictFacet.class);
+        Set<String> questionWords = conflictWords(question);
+        for (String clause : CONFLICT_FACET_SEPARATOR.split(question, -1)) {
+            var facet = conflictFacet(clause);
+            if (facet == null) return null;
+            requested.add(facet);
+            clauseWords.computeIfAbsent(facet, ignored -> new LinkedHashSet<>()).addAll(conflictWords(clause));
+        }
+        if (requested.size() < 2) return null;
+
+        String[] paragraphs = normalizeRepairCitationSpacing(draft, passages).strip().split("\\R\\h*\\R");
+        if (paragraphs.length != 2) return null;
+        var scorer = ordinaryCitationScorer();
+
+        for (int i = 0; i < paragraphs.length; i++) {
+            String retained = paragraphs[i].strip();
+            String retainedMarker = exactConflictExcerptMarker(retained, passages);
+            String disputedMarker = exactConflictExcerptMarker(bindRepairMarkers(paragraphs[1 - i].strip(), passages),
+                    passages);
+            if (retainedMarker == null || disputedMarker == null || retainedMarker.equals(disputedMarker)) continue;
+
+            var retainedPassage = passages.get(retainedMarker);
+            var disputedPassage = passages.get(disputedMarker);
+            var retainedFacet = conflictFacet(retainedPassage.excerpt());
+            var disputedFacet = conflictFacet(disputedPassage.excerpt());
+            var retainedStatement = CONFLICT_EXCERPT.matcher(retainedPassage.excerpt().strip());
+            if (retainedFacet == disputedFacet || !requested.contains(retainedFacet) || !requested.contains(disputedFacet)
+                    || !isSingleFacetConflictStatement(retainedStatement, retainedFacet, true, questionWords)
+                    || !isTrustedCitedPassage(retainedPassage, scorer)) {
+                continue;
+            }
+
+            if (hasDisjointTrustedConflict(retainedMarker, retainedStatement.group("subject"), retainedFacet,
+                    disputedPassage, disputedFacet, passages, scorer, questionWords, clauseWords)) {
+                return retained;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasDisjointTrustedConflict(String retainedMarker, String retainedSubject, ConflictFacet retainedFacet,
+            ClaimVerifierService.WebPassage disputed, ConflictFacet disputedFacet,
+            Map<String, ClaimVerifierService.WebPassage> passages, AuthorityScorer scorer,
+            Set<String> questionWords, Map<ConflictFacet, Set<String>> clauseWords) {
+        var statement = CONFLICT_EXCERPT.matcher(disputed.excerpt().strip());
+        if (!isSingleFacetConflictStatement(statement, disputedFacet, false, questionWords)
+                || !subjectsShareQueriedEntityOnly(retainedSubject, retainedFacet, statement.group("subject"),
+                        disputedFacet, clauseWords)) {
+            return false;
+        }
+        boolean conflictFound = false;
+        // META gives no claim attribution. Check the full pool, including uncited passages.
+        for (var entry : passages.entrySet()) {
+            if (entry.getKey().equals(retainedMarker)) continue;
+            var passage = entry.getValue();
+            if (passage == null || conflictFacet(passage.excerpt()) != disputedFacet
+                    || !isTrustedCitedPassage(passage, scorer)) return false;
+            var competitor = CONFLICT_EXCERPT.matcher(passage.excerpt().strip());
+            if (!isSingleFacetConflictStatement(competitor, disputedFacet, false, questionWords)
+                    || !statement.group("stem").equalsIgnoreCase(competitor.group("stem"))) return false;
+            conflictFound |= !statement.group("value").equalsIgnoreCase(competitor.group("value"));
+        }
+        return conflictFound;
+    }
+
+    private static boolean isSingleFacetConflictStatement(Matcher statement, ConflictFacet facet,
+            boolean allowUnclassifiedValue, Set<String> questionWords) {
+        if (!statement.matches() || CONFLICT_SUBJECT_ADJUNCT.matcher(statement.group("subject")).find()) return false;
+        Set<String> subjectWords = conflictWords(statement.group("subject"));
+        if (subjectWords.isEmpty() || !subjectWords.stream()
+                .allMatch(word -> questionWords.contains(word) || CONFLICT_DETERMINERS.contains(word))) {
+            return false;
+        }
+        var stemFacet = conflictFacet(statement.group("stem"));
+        // A temporal predicate such as "opens on" gets its date facet from the value.
+        if (stemFacet != facet && (stemFacet != null || facet != ConflictFacet.DATE_TIME)) return false;
+        if (statement.group("venueCode") != null && facet != ConflictFacet.LOCATION_VENUE) return false;
+        var valueFacet = conflictFacet(statement.group("value"));
+        return valueFacet == facet || (allowUnclassifiedValue && valueFacet == null && stemFacet == facet
+                && facet != ConflictFacet.DATE_TIME);
+    }
+
+    private static boolean subjectsShareQueriedEntityOnly(String retainedSubject, ConflictFacet retainedFacet,
+            String disputedSubject, ConflictFacet disputedFacet, Map<ConflictFacet, Set<String>> clauseWords) {
+        if (!conflictSubjectProperNouns(retainedSubject).equals(conflictSubjectProperNouns(disputedSubject))) {
+            return false;
+        }
+        Set<String> retainedContent = new LinkedHashSet<>(conflictWords(retainedSubject));
+        retainedContent.removeAll(CONFLICT_DETERMINERS);
+        Set<String> disputedContent = new LinkedHashSet<>(conflictWords(disputedSubject));
+        disputedContent.removeAll(CONFLICT_DETERMINERS);
+        if (Collections.disjoint(retainedContent, disputedContent)) return false;
+        Set<String> retainedClause = clauseWords.getOrDefault(retainedFacet, Set.of());
+        Set<String> disputedClause = clauseWords.getOrDefault(disputedFacet, Set.of());
+        for (String word : retainedContent) {
+            if (!disputedContent.contains(word) && (!retainedClause.contains(word) || disputedClause.contains(word))) {
+                return false;
+            }
+        }
+        for (String word : disputedContent) {
+            if (!retainedContent.contains(word) && (!disputedClause.contains(word) || retainedClause.contains(word))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Set<String> conflictWords(String text) {
+        if (!StringUtils.hasText(text)) return Set.of();
+        Set<String> words = new LinkedHashSet<>();
+        for (String token : CONFLICT_WORD_SPLIT.split(text.toLowerCase(Locale.ROOT))) {
+            if (!token.isEmpty()) words.add(token);
+        }
+        return words;
+    }
+
+    private static Set<String> conflictSubjectProperNouns(String subject) {
+        String[] tokens = CONFLICT_WORD_SPLIT.split(subject == null ? "" : subject.strip());
+        Set<String> proper = new LinkedHashSet<>();
+        for (int idx = 1; idx < tokens.length; idx++) {
+            String token = tokens[idx];
+            if (!token.isEmpty() && Character.isUpperCase(token.codePointAt(0))) {
+                proper.add(token.toLowerCase(Locale.ROOT));
+            }
+        }
+        return proper;
+    }
+
+    private static String exactConflictExcerptMarker(String paragraph, Map<String, ClaimVerifierService.WebPassage> passages) {
+        var citation = ATTRIBUTED_WEB_CITATION.matcher(paragraph);
+        if (!citation.find() || citation.end() != paragraph.length()) return null;
+        var passage = passages.get(citation.group(1));
+        if (passage == null || !citation.group(2).equals(passage.url()) || !StringUtils.hasText(passage.excerpt())) return null;
+        return paragraph.substring(0, citation.start()).stripTrailing().equals(passage.excerpt().strip())
+                ? citation.group(1) : null;
+    }
+
+    private static final Pattern CONFLICT_FACET_SEPARATOR = Pattern.compile(
+            "(?iu)\\s*(?:[,;/]\\s*(?:\\band\\b)?|\\band\\b|&)\\s*");
+    private static final Pattern CONFLICT_EXCERPT = Pattern.compile(
+            "(?<stem>(?<subject>[\\p{L}\\p{N}]+(?: [\\p{L}\\p{N}]+)+) "
+                    + "(?i:(?:is|are|was|were)(?: in| at| on| (?:held|located) (?:at|in))?"
+                    + "|(?:opens?|starts?|begins?|ends?|falls?) (?:on|at)|(?:takes?|took) place (?:at|in))) "
+                    + "(?<value>[\\p{L}\\p{N}]+(?: \\p{N}+| (?<venueCode>\\p{Lu}))?)[.!。]?");
+    private static final Pattern CONFLICT_SUBJECT_ADJUNCT = Pattern.compile(
+            "(?iu)\\b(?:in|at|on|near|from|within|inside|around|across|throughout|via|and|or|but|while|because|which|who|that|is|are|was|were)\\b");
+    private static final Pattern CONFLICT_WORD_SPLIT = Pattern.compile("[^\\p{L}\\p{N}]+");
+    private static final Set<String> CONFLICT_DETERMINERS = Set.of("a", "an", "the", "this", "that", "its");
+
+    private enum ConflictFacet {
+        DATE_TIME("dates?|times?|schedul(?:e|es|ed)|months?|days?|years?|when|noon|midnight"
+                + "|january|february|march|april|may\\s+\\d{1,2}|june|july|august|september|october|november|december"
+                + "|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}:\\d{2}"),
+        LOCATION_VENUE("venues?|locations?|(?<!takes\\s)(?<!take\\s)(?<!took\\s)places?|halls?|cit(?:y|ies)"
+                + "|rooms?|addresses?|where|located|(?:takes?|took)\\s+place\\s+(?:at|in)|held\\s+(?:at|in)"),
+        QUANTITY("prices?|costs?|fees?|budgets?|amounts?|quantit(?:y|ies)|measurements?|distances?|weights?"
+                + "|how\\s+(?:much|many)|percent|dollars?|euros?|meters?|kilograms?|\\d+(?:\\.\\d+)?\\s*(?:kg|km|usd|eur)"),
+        PERSON_OR_ORGANIZATION("who|persons?|people|organizations?|organizers?|organisers?|speakers?|authors?"
+                + "|hosts?(?!\\s+(?:cit(?:y|ies)|venues?|locations?|countr(?:y|ies)))|organized\\s+by|organised\\s+by");
+
+        private final Pattern terms;
+
+        ConflictFacet(String alternatives) {
+            this.terms = Pattern.compile("(?iu)\\b(?:" + alternatives + ")\\b");
+        }
+    }
+
+    private static ConflictFacet conflictFacet(String text) {
+        if (!StringUtils.hasText(text)) return null;
+        ConflictFacet found = null;
+        for (var facet : ConflictFacet.values()) {
+            if (!facet.terms.matcher(text).find()) continue;
+            if (found != null) return null;
+            found = facet;
+        }
+        return found;
     }
 
     private boolean hasUncitedTrustedSourceInPool(
@@ -2787,29 +2980,30 @@ public class FactVerifierService {
 
     private boolean hasTrustedCitedSources(String citedDraft, Map<String, ClaimVerifierService.WebPassage> sources) {
         if (!StringUtils.hasText(citedDraft) || sources == null || sources.isEmpty()) return false;
-        var scorer = authorityScorer != null ? authorityScorer
-                : new com.example.lms.service.rag.auth.AuthorityScorer(
-                        "", "", "", "", "", "", "", "", "", 1.0, 0.85, 0.80, 0.70, 0.55, 0.25);
+        var scorer = ordinaryCitationScorer();
         var matcher = ATTRIBUTED_WEB_CITATION.matcher(citedDraft);
         int checked = 0;
         while (matcher.find()) {
-            String marker = matcher.group(1);
-            var passage = sources.get(marker);
-            if (passage == null || !StringUtils.hasText(passage.url())) return false;
-            SourceCredibility cred = sourceAnalyzer.analyze("", passage.url());
-            if (cred == SourceCredibility.FAN_MADE_SPECULATION
-                    || cred == SourceCredibility.CONFLICTING
-                    || cred == SourceCredibility.INSUFFICIENT
-                    || cred == SourceCredibility.UNKNOWN) {
-                return false;
-            }
-            if (scorer.knownSourceCredibility(passage.url()).orElse(null)
-                    == com.example.lms.domain.enums.RerankSourceCredibility.UNVERIFIED) {
-                return false;
-            }
+            if (!isTrustedCitedPassage(sources.get(matcher.group(1)), scorer)) return false;
             checked++;
         }
         return checked > 0;
+    }
+
+    private AuthorityScorer ordinaryCitationScorer() {
+        return authorityScorer != null ? authorityScorer
+                : new AuthorityScorer("", "", "", "", "", "", "", "", "", 1.0, 0.85, 0.80, 0.70, 0.55, 0.25);
+    }
+
+    private boolean isTrustedCitedPassage(ClaimVerifierService.WebPassage passage, AuthorityScorer scorer) {
+        if (passage == null || !StringUtils.hasText(passage.url())) return false;
+        SourceCredibility credibility = sourceAnalyzer.analyze("", passage.url());
+        return credibility != SourceCredibility.FAN_MADE_SPECULATION
+                && credibility != SourceCredibility.CONFLICTING
+                && credibility != SourceCredibility.INSUFFICIENT
+                && credibility != SourceCredibility.UNKNOWN
+                && scorer.knownSourceCredibility(passage.url()).orElse(null)
+                        != com.example.lms.domain.enums.RerankSourceCredibility.UNVERIFIED;
     }
 
     private static String resolveAuxiliaryTechnicalReason(VerificationState state) {

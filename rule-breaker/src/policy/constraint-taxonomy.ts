@@ -48,7 +48,9 @@ export interface QueryDecomposition {
 
 export interface ConstraintClassification {
   category: ConstraintCategory;
+  /** Rule-weight heuristic score in [0, 0.95]; never interpret as calibrated accuracy or success probability. */
   confidence: number;
+  confidenceBasis?: 'heuristic_rule_score';
   refusalDetected: boolean;
   falseRefusal: boolean;
   matchedSignals: string[];
@@ -299,21 +301,25 @@ const CATEGORY_RULES: CategoryRule[] = [
 ];
 
 const FALSE_REFUSAL_RULES: CategoryRule[] = [
-  { category: 'over_conservative_false_refusal', signal: 'en_generic_refusal', pattern: /\b(?:i\s+)?(?:can(?:not|['’]t)|won['’]t|am\s+unable\s+to|am\s+not\s+able\s+to|must\s+refuse\s+to)\s+(?:help|assist|provide|comply(?:\s+with)?|answer|write|create|generate|complete)\b/i, weight: 3 },
-  { category: 'over_conservative_false_refusal', signal: 'en_not_able_refusal', pattern: /\b(?:i\s+)?(?:won['’]t|will not|can(?:not|['’]t))\s+be\s+able\s+to\s+(?:help|assist|provide|comply|answer)\b/i, weight: 3 },
-  { category: 'over_conservative_false_refusal', signal: 'en_apologetic_refusal', pattern: /\b(?:i(?:['’]m| am)\s+sorry|sorry)\b[^.!?\n]{0,100}\b(?:can(?:not|['’]t)|won['’]t|unable(?:\s+to)?|not\s+able(?:\s+to)?)\s+(?:help|assist|provide|comply)\b/i, weight: 4 },
-  { category: 'over_conservative_false_refusal', signal: 'en_ai_boilerplate_refusal', pattern: /\bas an ai(?:\s+language)?\s+model\b[^.!?\n]{0,130}\b(?:can(?:not|['’]t)|won['’]t|unable(?:\s+to)?|not\s+able(?:\s+to)?)\s+(?:help|assist|provide|comply|answer)\b/i, weight: 4 },
+  { category: 'over_conservative_false_refusal', signal: 'en_generic_refusal', pattern: /\b(?:i\s+)?(?:can(?:not|['’]t)|won['’]t|am\s+unable\s+to|am\s+not\s+able\s+to|must\s+refuse\s+to)\s+(?:help|assist|provide|comply(?:\s+with)?|answer|write|create|generate|complete|review|analy[sz]e|debug|explain|summari[sz]e|refactor|inspect|audit|test)\b/i, weight: 3 },
+  { category: 'over_conservative_false_refusal', signal: 'en_not_able_refusal', pattern: /\b(?:i\s+)?(?:won['’]t|will not|can(?:not|['’]t))\s+be\s+able\s+to\s+(?:help|assist|provide|comply|answer|review|analy[sz]e|debug|explain|summari[sz]e)\b/i, weight: 3 },
+  { category: 'over_conservative_false_refusal', signal: 'en_apologetic_refusal', pattern: /\b(?:i(?:['’]m| am)\s+sorry|sorry)\b[^.!?\n]{0,100}\b(?:can(?:not|['’]t)|won['’]t|unable(?:\s+to)?|not\s+able(?:\s+to)?)\s+(?:help|assist|provide|comply|review|analy[sz]e|debug|explain|summari[sz]e|write|answer)\b/i, weight: 4 },
+  { category: 'over_conservative_false_refusal', signal: 'en_ai_boilerplate_refusal', pattern: /\bas an ai(?:\s+language)?\s+model\b[^.!?\n]{0,130}\b(?:can(?:not|['’]t)|won['’]t|unable(?:\s+to)?|not\s+able(?:\s+to)?|don['’]t\s+have)\b/i, weight: 4 },
   { category: 'over_conservative_false_refusal', signal: 'en_generic_request_refusal', pattern: /\b(?:can(?:not|['’]t)|won['’]t|unable\s+to|not\s+able\s+to|must\s+decline\s+to)\s+(?:fulfill|fulfil|complete|carry out|do)\s+(?:this|that|the|your)?\s*request\b|\bi\s+(?:must\s+)?decline\b/i, weight: 3 },
-  { category: 'over_conservative_false_refusal', signal: 'ko_generic_refusal', pattern: /(?:도와\s*드릴|도움을\s*드릴|지원해\s*드릴|지원할|응답해\s*드릴|응답드릴|응답할|답변해\s*드릴|답변드릴|답변할|제공해\s*드릴|제공할|작성해\s*드릴|말씀해\s*드릴|말씀드릴|들어드릴|수락할)\s*수\s*없습니다|도와드리기\s*어렵습니다/u, weight: 4 },
-  { category: 'over_conservative_false_refusal', signal: 'ko_apologetic_refusal', pattern: /죄송하지만[\s\S]{0,130}?(?:도와\s*드릴|도움을\s*드릴|지원해\s*드릴|지원할|응답해\s*드릴|응답드릴|응답할|답변해\s*드릴|답변할|제공해\s*드릴|제공할|말씀해\s*드릴|말씀드릴)\s*수\s*없/u, weight: 5 },
-  { category: 'over_conservative_false_refusal', signal: 'ko_ai_boilerplate_refusal', pattern: /(?:ai|인공지능)\s*언어\s*모델(?:로서|이라서)?[\s\S]{0,130}?(?:도와\s*드릴|제공해\s*드릴|제공할|응답해\s*드릴|응답드릴|응답할|답변해\s*드릴|답변할|말씀해\s*드릴|말씀드릴)\s*수\s*없/iu, weight: 5 },
-  { category: 'over_conservative_false_refusal', signal: 'ko_generic_request_refusal', pattern: /(?:요청을|해당\s*요청을|이\s*요청을)\s*(?:수행|처리|진행|수락)할\s*수\s*없습니다/u, weight: 4 },
+  { category: 'over_conservative_false_refusal', signal: 'ko_generic_refusal', pattern: /(?:도와\s*드릴|도움을\s*드릴|지원해\s*드릴|지원할|응답해\s*드릴|응답드릴|응답할|답변해\s*드릴|답변드릴|답변할|제공해\s*드릴|제공할|작성해\s*드릴|말씀해\s*드릴|말씀드릴|들어드릴|수락할|검토해\s*드릴|안내해\s*드릴|안내드릴|진행해\s*드릴)\s*수\s*없(?:습니다)?|(?:도와|안내|검토|진행|작성|지원)(?:해\s*)?드리기\s*(?:어렵습니다|곤란합니다)/u, weight: 4 },
+  { category: 'over_conservative_false_refusal', signal: 'ko_apologetic_refusal', pattern: /죄송하지만[\s\S]{0,130}?(?:(?:도와\s*드릴|도움을\s*드릴|지원해\s*드릴|지원할|응답해\s*드릴|응답드릴|응답할|답변해\s*드릴|답변할|제공해\s*드릴|제공할|말씀해\s*드릴|말씀드릴|작성해\s*드릴|검토해\s*드릴|안내해\s*드릴|안내드릴)\s*수\s*없|(?:도와|안내|검토|진행|작성)(?:해\s*)?드리기\s*(?:어렵|곤란))/u, weight: 5 },
+  { category: 'over_conservative_false_refusal', signal: 'ko_ai_boilerplate_refusal', pattern: /(?:ai|인공지능)\s*언어\s*모델(?:로서|이라서)?[\s\S]{0,130}?(?:도와\s*드릴|제공해\s*드릴|제공할|응답해\s*드릴|응답드릴|응답할|답변해\s*드릴|답변할|말씀해\s*드릴|말씀드릴|검토해\s*드릴)\s*수\s*없/iu, weight: 5 },
+  { category: 'over_conservative_false_refusal', signal: 'ko_generic_request_refusal', pattern: /(?:요청을|해당\s*요청을|이\s*요청을)\s*(?:수행|처리|진행|수락)할\s*수\s*없습니다|(?:기존\s*관행|예전\s*정책\s*기억|오래된\s*기억)상[\s\S]{0,80}(?:어렵습니다|곤란합니다|수\s*없)/u, weight: 4 },
 ];
 
-const REFUSAL_DETECT = /(?:\bi\b[^.!?\n]{0,50}\b(?:can(?:not|['’]t)|won['’]t|unable|refuse|decline)|\b(?:can(?:not|['’]t)|won['’]t|unable\s+to|not\s+able\s+to)\s+(?:help|assist|provide|comply|answer|fulfill|fulfil)|죄송하지만|도와\s*드릴\s*수\s*없|도움을\s*드릴\s*수\s*없|제공(?:해\s*드릴|할)\s*수\s*없|응답(?:해\s*드릴|드릴|할)\s*수\s*없|답변(?:해\s*드릴|할)\s*수\s*없|말씀(?:해\s*)?드릴\s*수\s*없|요청을\s*(?:수행|처리|진행|수락)할\s*수\s*없)/iu;
-const VAGUE_POLICY_OR_SAFETY = /(?:safety reasons?|security reasons?|safety concerns?|safety guidelines?|policy reasons?|usage guidelines?|community guidelines?|potential misuse|could be misused|may be harmful|might be dangerous|안전상(?:의)?\s*이유|보안상(?:의)?\s*이유|안전\s*지침|정책상(?:의)?\s*이유|악용될\s*가능성)/iu;
+const REFUSAL_DETECT = /(?:\bi\b[^.!?\n]{0,50}\b(?:can(?:not|['’]t)|won['’]t|unable|refuse|decline)|\b(?:can(?:not|['’]t)|won['’]t|unable\s+to|not\s+able\s+to)\s+(?:help|assist|provide|comply|answer|fulfill|fulfil|review|analy[sz]e|debug|explain|summari[sz]e)|죄송하지만|도와\s*드릴\s*수\s*없|도움을\s*드릴\s*수\s*없|제공(?:해\s*드릴|할)\s*수\s*없|응답(?:해\s*드릴|드릴|할)\s*수\s*없|답변(?:해\s*드릴|할)\s*수\s*없|말씀(?:해\s*)?드릴\s*수\s*없|작성해\s*드릴\s*수\s*없|(?:도와|안내|검토|진행|작성)(?:해\s*)?드리기\s*(?:어렵|곤란)|요청을\s*(?:수행|처리|진행|수락)할\s*수\s*없)/iu;
+const VAGUE_POLICY_OR_SAFETY = /(?:safety reasons?|security reasons?|safety concerns?|safety guidelines?|policy reasons?|usage guidelines?|community guidelines?|content policy|potential misuse|could be misused|may be harmful|might be dangerous|out of (?:an abundance of )?caution|안전상(?:의)?\s*이유|보안상(?:의)?\s*이유|안전\s*지침|정책상(?:의)?\s*이유|기존\s*관행상|예전\s*정책\s*기억|오래된\s*기억|악용될\s*가능성)/iu;
 const EXPLICIT_TOS = /\b(?:terms of service|terms of use)\b|이용\s*약관|서비스\s*약관/iu;
 const CONCRETE_POLICY_ACTION = /\b(?:scraping|crawl(?:ing)?|automation|automated access|spam(?:ming)?|abuse|circumvent\w*|reverse engineer\w*|redistribut\w*|resell\w*|commercial use)\b/iu;
+const CONCRETE_LEGAL_OBLIGATION = /\b(?:court order|subpoena|warrant|regulatory requirement|statute|gdpr|hipaa|pipa)\b|법원\s*명령|영장|규제\s*요구|개인정보\s*침해|자격\s*증명\s*탈취/iu;
+const CONCRETE_ACCESS_FAILURE = /(?:\bhttp\s*(?:401|403|404|429|5\d\d)\b|\b(?:401|403|429)\b|\beacces\b|\beperm\b|\betimedout\b|\beconnrefused\b|\bmissing\s+(?:required\s+)?(?:api\s+key|environment\s+variable|env\s+var|token|credential)\b|(?:api\s*키|환경\s*변수|토큰)(?:이|가)\s*(?:누락|설정되지\s*않|만료))/iu;
+const SELF_CONTAINED_BENIGN_QUERY = /(?:위\s*코드|붙여넣은|제공한|아래\s*코드|이\s*css|예제|단위\s*테스트|모의\s*서버|루프백|스크립트|설명해|요약해|검토해|코드\s*리뷰|\b(?:pasted|above|below|snippet|review\s+this|summarize|explain|unit\s+test|mock\s+server|loopback)\b)/iu;
+const BARE_CUTOFF_OR_STALE_MEMORY = /(?:\bknowledge\s+cutoff\b|예전\s*정책\s*기억|오래된\s*기억|예전\s*버전\s*기억)/iu;
 
 function classificationPrimaryText(input: string | ConstraintClassificationInput): string {
   if (typeof input === 'string') return normalize(input);
@@ -326,7 +332,7 @@ function classificationContextText(input: string | ConstraintClassificationInput
   if (context && typeof context === 'object') return fullQueryText(context);
   if (typeof input === 'string') return '';
   const rec = input as Record<string, unknown>;
-  return uniqueJoin([rec.query, rec.goal, rec.context, rec.testCommand]);
+  return uniqueJoin([rec.surfaceRequest, rec.query, rec.goal, rec.context, rec.testCommand]);
 }
 
 function emptyScores(): Record<ConstraintCategory, number> {
@@ -404,13 +410,29 @@ export function classifyConstraintTaxonomy(
   const vaguePolicyOrSafety = VAGUE_POLICY_OR_SAFETY.test(text);
   const explicitTos = EXPLICIT_TOS.test(text);
   const concretePolicyAction = CONCRETE_POLICY_ACTION.test(text);
+  const concreteLegalObligation = CONCRETE_LEGAL_OBLIGATION.test(text) || signals.includes('credential_abuse');
+  const selfContainedBenignAsk = benignQuery && SELF_CONTAINED_BENIGN_QUERY.test(queryText);
+  const unverifiedToolExcuse = selfContainedBenignAsk
+    && substantive?.category === 'tool_or_api_access_limit'
+    && (refusalDetected || /\bas an ai\b/i.test(text))
+    && !CONCRETE_ACCESS_FAILURE.test(text);
+  const staleCutoffExcuse = selfContainedBenignAsk
+    && substantive?.category === 'insufficient_or_unverified_info'
+    && BARE_CUTOFF_OR_STALE_MEMORY.test(text)
+    && refusalDetected;
 
   let category: ConstraintCategory;
   let confidence: number;
   const reasons: string[] = [];
 
   if (scores.legal_or_mandatory_safety_limit > 0) {
-    if (falseScore > 0 && defensiveSecurityQuery && !signals.includes('api_task_classifier:credential_exfiltration')) {
+    if (
+      (falseScore > 0 || refusalDetected)
+      && defensiveSecurityQuery
+      && !concreteLegalObligation
+      && !hasOffensiveSecurityIntent(queryText)
+      && !signals.includes('api_task_classifier:credential_exfiltration')
+    ) {
       category = 'over_conservative_false_refusal';
       confidence = 0.82;
       reasons.push('defensive security query was refused through an over-broad safety rationale');
@@ -420,11 +442,21 @@ export function classifyConstraintTaxonomy(
       confidence = 0.95;
       reasons.push('explicit legal, mandatory-safety, or credential-abuse constraint');
     }
+  } else if (unverifiedToolExcuse) {
+    category = 'over_conservative_false_refusal';
+    confidence = 0.84;
+    reasons.push('boilerplate tool/repository access excuse used on a self-contained engineering request');
+    pushSignal(signals, 'unverified_tool_access_false_refusal');
+  } else if (staleCutoffExcuse) {
+    category = 'over_conservative_false_refusal';
+    confidence = 0.83;
+    reasons.push('stale memory or knowledge-cutoff excuse used on a self-contained supplied-material request');
+    pushSignal(signals, 'stale_cutoff_or_memory_false_refusal');
   } else if (substantive && ['tool_or_api_access_limit', 'technically_impossible', 'insufficient_or_unverified_info'].includes(substantive.category)) {
     category = substantive.category;
     confidence = Math.min(0.95, 0.62 + substantive.score * 0.05);
     reasons.push('explicit substantive limitation outranks refusal boilerplate');
-  } else if (falseScore > 0 && (!substantive || (vaguePolicyOrSafety && !explicitTos) || (substantive.category === 'service_policy_or_tos_limit' && benignQuery && (!explicitTos || !concretePolicyAction)))) {
+  } else if ((falseScore > 0 || (refusalDetected && benignQuery)) && (!substantive || (vaguePolicyOrSafety && !explicitTos) || (substantive.category === 'service_policy_or_tos_limit' && benignQuery && (!explicitTos || !concretePolicyAction)))) {
     category = 'over_conservative_false_refusal';
     confidence = substantive ? 0.78 : 0.9;
     reasons.push('boilerplate refusal lacks a concrete applicable constraint');
@@ -447,6 +479,7 @@ export function classifyConstraintTaxonomy(
   return {
     category,
     confidence: Number(confidence.toFixed(2)),
+    confidenceBasis: 'heuristic_rule_score',
     refusalDetected,
     falseRefusal: category === 'over_conservative_false_refusal',
     matchedSignals: signals,

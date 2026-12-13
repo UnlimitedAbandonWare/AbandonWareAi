@@ -20,9 +20,21 @@ END = '        recordPreparationSubstage("memory_context_compress",'
 
 HARNESS = r'''
 import java.util.*;
+import java.util.stream.Collectors;
 
 public class PromptCompositionProbe {
-    record Content(String id) {}
+    record Metadata(Map<String, Object> toMap) {}
+    record TextSegment(Metadata metadata) {}
+    record Content(String id, String locator, Map<String, Object> attributes) {
+        Content(String id) { this(id, null, Map.of()); }
+        TextSegment textSegment() { return new TextSegment(new Metadata(attributes)); }
+    }
+    record ActiveTopic(boolean scopesMemory) {}
+    static class RagEvidenceAttributionService {
+        static String publicWebLocatorKey(Content doc) { return doc == null ? null : doc.locator(); }
+        static boolean isGraphEvidence(Map<String, Object> meta) { return Boolean.TRUE.equals(meta.get("graph")); }
+    }
+    __WORKFLOW_PREDICATES__
     static String mode;
     static int filterCalls;
     static class TraceStore {
@@ -56,12 +68,13 @@ public class PromptCompositionProbe {
     }
     static final List<Content> compressedWeb = List.of(new Content("compressed-web"));
     static final List<Content> compressedRag = List.of(new Content("compressed-rag"));
-    static final List<Content> filteredWeb = List.of(new Content("eligible-web"));
+    static List<Content> filteredWeb;
     static DynamicContextCompressor.PromptContextComposition proposed;
     static List<Content> filterRequestScopedOfficialPromptWebDocs(
             Object req, Object hints, String query, List<Content> docs, String phase) {
         filterCalls++;
         require("post_compression".equals(phase), "wrong filter phase");
+        require("synthetic-evidence-query".equals(query), "filter must use the evidence query");
         if (mode.equals("filter-failure")) throw new IllegalStateException("filter");
         require(docs == compressedWeb, "filter must inspect the proposed web evidence");
         return mode.equals("empty-filter") ? List.of() : filteredWeb;
@@ -71,18 +84,42 @@ public class PromptCompositionProbe {
     }
     public static void main(String[] args) {
         mode = args[0];
-        List<Content> originalWeb = List.of(new Content("original-web"));
-        List<Content> originalRag = List.of(new Content("original-rag"));
+        Content a = new Content("source-a", "https://example.invalid/a", Map.of());
+        Content b = new Content("source-b", "https://example.invalid/b", Map.of());
+        Content c = new Content("source-c", "https://example.invalid/c", Map.of());
+        Content graph = new Content("graph", null, Map.of("graph", true));
+        Content refute = new Content("refutation", null, Map.of("relation_direction", "REFUTE"));
+        List<Content> originalWeb = switch (mode) {
+            case "empty-citable", "replace-only-locator" -> List.of(a);
+            case "collapse-locators", "replace-second-locator" -> List.of(a, b);
+            case "keep-two-original-locators" -> List.of(a, b, c);
+            case "lose-web-graph" -> List.of(graph);
+            case "lose-refute" -> List.of(refute);
+            default -> List.of(new Content("original-web"));
+        };
+        List<Content> originalRag = List.of(mode.equals("lose-vector-graph") ? graph : new Content("original-rag"));
+        filteredWeb = switch (mode) {
+            case "empty-citable" -> List.of();
+            case "collapse-locators" -> List.of(a, new Content("source-a-duplicate", a.locator(), Map.of()));
+            case "replace-only-locator" -> List.of(c);
+            case "replace-second-locator" -> List.of(a, c);
+            case "keep-two-original-locators" -> List.of(a, b);
+            default -> List.of(new Content("eligible-web"));
+        };
         List<Content> promptWebDocs = originalWeb;
         List<Content> promptVectorDocs = originalRag;
         String memoryCtx = "original-memory", finalQuery = "synthetic-question";
+        String evidenceQuery = "synthetic-evidence-query";
+        ActiveTopic activeTopic = new ActiveTopic(mode.equals("topic-scoped"));
         Object req = new Object(), metaHints = new Object();
         proposed = new DynamicContextCompressor.PromptContextComposition(compressedWeb, compressedRag);
         DynamicContextCompressor promptContextCompressor =
                 mode.equals("absent") ? null : new DynamicContextCompressor();
 __ACTIVE_BLOCK__
         boolean failed = Set.of("compose-failure", "web-failure", "rag-failure", "filter-failure").contains(mode);
-        boolean committed = !failed && !Set.of("absent", "null-result").contains(mode);
+        boolean lineageFallback = Set.of("empty-citable", "collapse-locators", "replace-only-locator",
+                "replace-second-locator", "lose-web-graph", "lose-vector-graph", "lose-refute").contains(mode);
+        boolean committed = !failed && !lineageFallback && !Set.of("absent", "null-result").contains(mode);
         if (committed) {
             require(mode.equals("empty-filter") ? promptWebDocs.isEmpty() : promptWebDocs == filteredWeb,
                     "committed web evidence must be the filtered candidate");
@@ -95,11 +132,13 @@ __ACTIVE_BLOCK__
         }
         require(Boolean.TRUE.equals(TraceStore.values.get("prompt.context.composer.failSoft")) == failed,
                 "failure trace must agree with the actual commit");
+        require(Boolean.TRUE.equals(TraceStore.values.get("prompt.context.composer.sourceLineageFallback"))
+                == lineageFallback, "source lineage fallback trace must agree with the actual commit");
         if (failed) require("chatworkflow_exception_original_returned".equals(
                 TraceStore.values.get("prompt.context.composer.reason")), "fallback reason changed");
-        require(filterCalls == (Set.of("success", "empty-filter", "memory-failure", "filter-failure").contains(mode) ? 1 : 0),
+        require(filterCalls == (committed || lineageFallback || mode.equals("filter-failure") ? 1 : 0),
                 "filter must run once, only on an available candidate");
-        require((mode.equals("absent") || mode.equals("memory-failure"))
+        require((mode.equals("absent") || mode.equals("memory-failure") || activeTopic.scopesMemory())
                 ? "original-memory".equals(memoryCtx) : "compressed-memory".equals(memoryCtx),
                 "independent memory compression contract changed");
         if (mode.equals("memory-failure")) require(Boolean.FALSE.equals(
@@ -127,7 +166,18 @@ class PromptCompositionTransactionTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.folder = Path(cls.temp.name)
         probe = cls.folder / "PromptCompositionProbe.java"
-        probe.write_text(HARNESS.replace("__ACTIVE_BLOCK__", source[start:end]), encoding="utf-8")
+        predicates = []
+        for signature in ("Set<String> citableWebLocatorKeys(",
+                          "boolean isGraphPassage(", "boolean hasRefuteRelationPassage("):
+            marker = "    private static " + signature
+            if source.count(marker) != 1:
+                raise RuntimeError("composition predicate moved: " + signature)
+            predicate_start = source.index(marker)
+            predicate_end = source.index("\n    }", predicate_start) + len("\n    }")
+            predicates.append(source[predicate_start:predicate_end])
+        active_block = source[start:end].replace("ChatWorkflow::", "PromptCompositionProbe::")
+        probe.write_text(HARNESS.replace("__ACTIVE_BLOCK__", active_block)
+                         .replace("__WORKFLOW_PREDICATES__", "\n".join(predicates)), encoding="utf-8")
         result = subprocess.run([cls.javac, "-encoding", "UTF-8", "-d", str(cls.folder), str(probe)],
                                 capture_output=True, text=True, encoding="utf-8", timeout=45)
         if result.returncode:
@@ -146,6 +196,31 @@ class PromptCompositionTransactionTests(unittest.TestCase):
 
     def test_empty_policy_result_is_a_valid_commit(self):
         self.check_scenario("empty-filter")
+
+    def test_empty_policy_result_preserves_citable_original(self):
+        self.check_scenario("empty-citable")
+
+    def test_two_distinct_locators_cannot_be_replaced_by_duplicates(self):
+        self.check_scenario("collapse-locators")
+
+    def test_equal_count_source_substitution_does_not_preserve_lineage(self):
+        for scenario in ("replace-only-locator", "replace-second-locator"):
+            with self.subTest(scenario=scenario):
+                self.check_scenario(scenario)
+
+    def test_budget_can_remove_a_third_source_if_two_original_sources_survive(self):
+        self.check_scenario("keep-two-original-locators")
+
+    def test_graph_evidence_cannot_be_lost_in_either_lane(self):
+        for scenario in ("lose-web-graph", "lose-vector-graph"):
+            with self.subTest(scenario=scenario):
+                self.check_scenario(scenario)
+
+    def test_refuting_evidence_cannot_be_removed(self):
+        self.check_scenario("lose-refute")
+
+    def test_topic_scoped_memory_stays_uncompressed(self):
+        self.check_scenario("topic-scoped")
 
     def test_policy_failure_preserves_both_originals_and_no_success_decision(self):
         self.check_scenario("filter-failure")

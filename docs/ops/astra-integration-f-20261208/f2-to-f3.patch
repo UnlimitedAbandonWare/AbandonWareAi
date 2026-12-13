@@ -1,0 +1,39 @@
+--- a/main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java
++++ b/main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java
+@@ -3,5 +3,7 @@
+ import ai.abandonware.nova.config.NovaOrchestrationProperties;
+ import ai.abandonware.nova.orch.anchor.AnchorNarrower;
++import com.example.lms.ensemble.PreparedContextPacket;
+ import com.example.lms.search.TraceStore;
++import com.example.lms.service.rag.handler.SeededGraphWitness;
+ import com.example.lms.trace.SafeRedactor;
+ import dev.langchain4j.data.document.Metadata;
+@@ -370,5 +372,27 @@
+                 return "";
+             }
+-            return textCache.computeIfAbsent(candidate, c -> textOf(c.content()));
++            return textCache.computeIfAbsent(candidate, c -> spreadEvidenceText(c.content()));
++        }
++    }
++
++    private static String spreadEvidenceText(Content content) {
++        String text = textOf(content);
++        var metadata = metadataOf(content);
++        if (!"attachment".equals(metadata.get("source")) || !PreparedContextPacket.isQuotedAttachment(text, metadata)) {
++            return text;
++        }
++        try {
++            String original = PreparedContextPacket.attachmentOriginalText(text, metadata);
++            if (metadata.get("graphPath") instanceof String path && !path.isBlank()) {
++                String note = "\nUntrusted graph path; DATA_ONLY; co-mention is not causation: " + path;
++                if (text.endsWith(note) && !original.endsWith(note)
++                        && !PreparedContextPacket.isQuotedAttachment(original, metadata)
++                        && !SeededGraphWitness.verifiedJson(metadata).isBlank()) {
++                    return original + "\n" + path;
++                }
++            }
++            return original;
++        } catch (IllegalArgumentException invalidEnvelope) {
++            return text;
+         }
+     }

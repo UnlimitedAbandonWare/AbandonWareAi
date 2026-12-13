@@ -43,6 +43,34 @@ GLOBAL_CANDIDATE_CAP = 120
 GLOBAL_DEVIN_EXECUTION_CAP = 20
 GLOBAL_SOL62_SESSION_TARGET = 5
 ANTIGRAVITY_ULTRA_UNIT_CAP = 28
+DYNAMIC_SLOT_RE = re.compile(r"^(?:agy|codex)-(?:0[1-9]|1[0-2])$")
+TOPOLOGY_SCHEMA = "awx.commander-topology.v1"
+
+
+def is_valid_commander_slot(slot: str) -> bool:
+    """Return True for valid baseline or adaptive desktop commander slots (agy-01..12, codex-01..12)."""
+    return bool(DYNAMIC_SLOT_RE.fullmatch(str(slot or "").strip()))
+
+
+def default_slot_spec(slot: str) -> tuple[str, int, int]:
+    """Return (label, default_sol62_hint, candidate_limit) for any valid commander slot."""
+    if slot in COMMANDER_SLOTS:
+        return COMMANDER_SLOTS[slot]
+    family, idx = slot.split("-", 1)
+    if family == "agy":
+        return (f"Antigravity Adaptive Slot {idx} — Fluid Role", 1, COMMANDER_CANDIDATE_CAP)
+    return (f"Codex Desktop Adaptive Slot {idx} — Fluid Role", 1, COMMANDER_CANDIDATE_CAP)
+
+
+def default_role_profile(slot: str) -> dict[str, Any]:
+    """Return non-locked role profile metadata for a commander slot."""
+    if slot in COMMANDER_ROLE_PROFILES:
+        return {**COMMANDER_ROLE_PROFILES[slot], "fixed": False}
+    return {
+        "role": "adaptive-fluid",
+        "fixed": False,
+        "focus": ["analysis", "design", "implement", "verify", "optimize"],
+    }
 
 CANONICAL_13_SIGNALS: tuple[str, ...] = (
     "REQUEST",
@@ -296,12 +324,135 @@ def _read_revision(conn: sqlite3.Connection) -> int:
     return int(row["value"]) if row else 0
 
 
+def _read_topology_conn(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'topology_json'").fetchone()
+    if not row:
+        return None
+    try:
+        doc = json.loads(str(row["value"]))
+        return doc if isinstance(doc, dict) else None
+    except ValueError:
+        return None
+
+
+def _effective_commander_slots(conn: sqlite3.Connection) -> dict[str, tuple[str, int, int]]:
+    """Build ordered active commander slots (baseline 3x3 + configured topology + active DB slots)."""
+    slots = dict(COMMANDER_SLOTS)
+    topo = _read_topology_conn(conn)
+    if topo:
+        agy_n = max(1, min(12, int(topo.get("agyTargetSessions") or 6)))
+        codex_n = max(1, min(12, int(topo.get("codexTargetSessions") or 3)))
+        for i in range(1, agy_n + 1):
+            s = f"agy-{i:02d}"
+            slots.setdefault(s, default_slot_spec(s))
+        for i in range(1, codex_n + 1):
+            s = f"codex-{i:02d}"
+            slots.setdefault(s, default_slot_spec(s))
+    for query in (
+        "SELECT slot AS s FROM commanders",
+        "SELECT DISTINCT root_commander AS s FROM candidate_reservations WHERE active = 1",
+        "SELECT DISTINCT owner_slot AS s FROM tasks",
+    ):
+        for r in conn.execute(query):
+            cand = str(r["s"] or "").strip()
+            if is_valid_commander_slot(cand):
+                slots.setdefault(cand, default_slot_spec(cand))
+    ordered = sorted(slots, key=lambda k: (0 if k.startswith("agy-") else 1, int(k.split("-", 1)[1])))
+    return {k: slots[k] for k in ordered}
+
+
+def configure_commander_topology(
+    store_dir: Path,
+    *,
+    agy_sessions: int = 6,
+    codex_sessions: int = 3,
+    sol62_pool: int = 5,
+    devin_pool: int = 20,
+    center_of_gravity: str = "agy-focused",
+    role_hints: dict[str, str] | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Persist adaptive desktop session targets & shared pool settings without dropping active slots."""
+    agy_n = max(1, min(12, int(agy_sessions)))
+    codex_n = max(1, min(12, int(codex_sessions)))
+    sol_n = max(1, min(GLOBAL_SOL62_SESSION_TARGET, int(sol62_pool)))
+    devin_n = max(1, min(GLOBAL_DEVIN_EXECUTION_CAP, int(devin_pool)))
+    center = str(center_of_gravity or "agy-focused").strip().lower()
+    if center not in {"agy-focused", "balanced", "codex-focused", "demand-scaled"}:
+        center = "agy-focused"
+    now_iso = _iso()
+    clean_hints = {
+        k: str(v)[:120]
+        for k, v in (role_hints or {}).items()
+        if is_valid_commander_slot(k) and str(v or "").strip()
+    }
+    topo = {
+        "schema": TOPOLOGY_SCHEMA,
+        "configured": True,
+        "agyTargetSessions": agy_n,
+        "codexTargetSessions": codex_n,
+        "sol62Pool": sol_n,
+        "devinPool": devin_n,
+        "centerOfGravity": center,
+        "desktopBoundAgents": False,
+        "roleLock": False,
+        "mutablePerWave": True,
+        "roleHints": clean_hints,
+        "reason": str(reason or "")[:240],
+        "updatedAtUtc": now_iso,
+    }
+    conn = connect_protocol_db(store_dir)
+    try:
+        with begin_immediate(conn):
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('topology_json', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(topo, ensure_ascii=False),),
+            )
+            for slot_list in ([f"agy-{i:02d}" for i in range(1, agy_n + 1)], [f"codex-{i:02d}" for i in range(1, codex_n + 1)]):
+                for s in slot_list:
+                    label, sol, cap = default_slot_spec(s)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO commanders(slot, label, default_sol62, candidate_limit, status) "
+                        "VALUES(?,?,?,?,'UNREGISTERED')",
+                        (s, label, sol, cap),
+                    )
+            rev = _bump_revision(conn, now_iso)
+    finally:
+        conn.close()
+    return {"ok": True, "revision": rev, "topology": topo}
+
+
+def get_commander_topology(store_dir: Path) -> dict[str, Any]:
+    """Read configured topology or return the unconfigured baseline descriptor."""
+    conn = connect_protocol_db(store_dir)
+    try:
+        topo = _read_topology_conn(conn)
+        if topo is not None:
+            return topo
+    finally:
+        conn.close()
+    return {
+        "schema": TOPOLOGY_SCHEMA,
+        "configured": False,
+        "agyTargetSessions": 3,
+        "codexTargetSessions": 3,
+        "sol62Pool": GLOBAL_SOL62_SESSION_TARGET,
+        "devinPool": GLOBAL_DEVIN_EXECUTION_CAP,
+        "centerOfGravity": "balanced",
+        "desktopBoundAgents": False,
+        "roleLock": False,
+        "mutablePerWave": True,
+        "roleHints": {},
+    }
+
+
 def _ensure_root_commander(conn: sqlite3.Connection, slot: str, parent_task_id: str) -> str:
     if parent_task_id:
         prow = conn.execute("SELECT root_commander FROM tasks WHERE task_id = ?", (parent_task_id,)).fetchone()
-        if prow and prow["root_commander"] in COMMANDER_SLOTS:
+        if prow and is_valid_commander_slot(str(prow["root_commander"])):
             return str(prow["root_commander"])
-    if slot in COMMANDER_SLOTS:
+    if is_valid_commander_slot(slot):
         return slot
     return "codex-01" if str(slot).startswith("codex") else "agy-01"
 
@@ -331,19 +482,21 @@ def _has_dependency_cycle(conn: sqlite3.Connection, task_id: str, deps: list[str
 
 
 def _candidate_usage(conn: sqlite3.Connection) -> dict[str, Any]:
-    per_root = {slot: 0 for slot in COMMANDER_SLOTS}
+    eff_slots = _effective_commander_slots(conn)
+    per_root = {slot: 0 for slot in eff_slots}
     for row in conn.execute(
         "SELECT root_commander, COUNT(*) AS cnt FROM candidate_reservations WHERE active = 1 GROUP BY root_commander"
     ):
         root = str(row["root_commander"])
         per_root[root] = int(row["cnt"])
     total = sum(per_root.values())
+    global_limit = len(eff_slots) * COMMANDER_CANDIDATE_CAP
     return {
         "perRoot": per_root,
         "commanderLimit": COMMANDER_CANDIDATE_CAP,
         "totalOpen": total,
-        "globalLimit": GLOBAL_CANDIDATE_CAP,
-        "remainingGlobal": max(0, GLOBAL_CANDIDATE_CAP - total),
+        "globalLimit": global_limit,
+        "remainingGlobal": max(0, global_limit - total),
     }
 
 
@@ -363,12 +516,15 @@ def _active_execution_count(conn: sqlite3.Connection, provider: str | None = Non
 
 
 def _ultra_unit_usage(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Compute non-double-counted Antigravity Ultra 28-unit pool usage.
-
-    Counts distinct active Antigravity commander sessions (up to 3: agy-01..03)
-    plus distinct active child/worker executions without double-charging a parent
-    task and its nested child subagent when the parent has no separate execution run.
-    """
+    """Compute non-double-counted Antigravity Ultra pool usage (28 on 3x3 baseline, dynamic when AGY > 3)."""
+    eff_slots = _effective_commander_slots(conn)
+    agy_slot_ceiling = sum(1 for s in eff_slots if s.startswith("agy-"))
+    is_expanded = agy_slot_ceiling > 3
+    unit_cap = (
+        agy_slot_ceiling + GLOBAL_SOL62_SESSION_TARGET + GLOBAL_DEVIN_EXECUTION_CAP
+        if is_expanded
+        else ANTIGRAVITY_ULTRA_UNIT_CAP
+    )
     active_agy_slots: set[str] = set()
     for crow in conn.execute("SELECT slot, status, instance FROM commanders WHERE slot LIKE 'agy-%'"):
         st = str(crow["status"] or "").upper()
@@ -389,6 +545,8 @@ def _ultra_unit_usage(conn: sqlite3.Connection) -> dict[str, Any]:
     }
     unique_exec_units: set[str] = set()
     for r in exec_rows:
+        if is_expanded and str(r["root_commander"] or "").startswith("codex-"):
+            continue
         tid = str(r["task_id"])
         native_id = str(r["native_run_id"] or "").strip()
         # If a parent placeholder and its child both appear without distinct native run IDs, charge only the leaf execution.
@@ -398,9 +556,9 @@ def _ultra_unit_usage(conn: sqlite3.Connection) -> dict[str, Any]:
         unique_exec_units.add(unit_key)
     used = len(active_agy_slots) + len(unique_exec_units)
     return {
-        "unitCap": ANTIGRAVITY_ULTRA_UNIT_CAP,
+        "unitCap": unit_cap,
         "usedUnits": used,
-        "remainingUnits": max(0, ANTIGRAVITY_ULTRA_UNIT_CAP - used),
+        "remainingUnits": max(0, unit_cap - used),
         "activeAgyCommanders": len(active_agy_slots),
         "activeSubagentExecutions": len(unique_exec_units),
         "sol62Target": GLOBAL_SOL62_SESSION_TARGET,
@@ -429,7 +587,7 @@ def sync_v1_doc(store_dir: Path, doc: dict[str, Any]) -> None:
                 (str(target_rev),),
             )
             for slot, row in (doc.get("sessions") or {}).items():
-                label, sol, devin = COMMANDER_SLOTS.get(slot, (slot, 2, COMMANDER_CANDIDATE_CAP))
+                label, sol, devin = default_slot_spec(slot)
                 conn.execute(
                     """
                     INSERT INTO commanders(slot, label, default_sol62, candidate_limit, instance, origin,
@@ -719,7 +877,7 @@ def emit_v2_signal(
                 if not cand_row or int(cand_row["active"]) == 0:
                     if usage["perRoot"].get(root_cmd, 0) >= COMMANDER_CANDIDATE_CAP:
                         raise ProtocolError("commander-candidate-limit-exceeded", 3)
-                    if usage["totalOpen"] >= GLOBAL_CANDIDATE_CAP:
+                    if usage["totalOpen"] >= usage["globalLimit"]:
                         raise ProtocolError("global-candidate-limit-exceeded", 3)
 
             # Enforce execution concurrency & UNKNOWN/rate-limit fences cleanly separate from candidates.
@@ -756,8 +914,8 @@ def emit_v2_signal(
                         if active_exec >= cap:
                             raise ProtocolError(f"execution-headroom-exhausted:{cap_reason}", 3)
                     ultra_usage = _ultra_unit_usage(conn)
-                    if ultra_usage["usedUnits"] >= ANTIGRAVITY_ULTRA_UNIT_CAP:
-                        raise ProtocolError("antigravity-ultra-unit-cap-exceeded:28", 3)
+                    if (root_cmd.startswith("agy-") or ultra_usage["unitCap"] == ANTIGRAVITY_ULTRA_UNIT_CAP) and ultra_usage["usedUnits"] >= ultra_usage["unitCap"]:
+                        raise ProtocolError(f"antigravity-ultra-unit-cap-exceeded:{ultra_usage['unitCap']}", 3)
 
             old_ver = int(task_row["state_version"]) if task_row else 0
             old_epoch = int(task_row["ownership_epoch"]) if task_row else 1
@@ -1024,7 +1182,7 @@ def emit_v2_signal(
     finally:
         conn.close()
 
-    if notify_pipe and target in COMMANDER_SLOTS:
+    if notify_pipe and is_valid_commander_slot(target):
         resp["pipeWakeup"] = notify_slot_pipe(store_dir, target, revision=int(resp["revision"]), seq=int(resp["seq"]))
     return resp
 
@@ -1099,10 +1257,18 @@ def get_symmetric_protocol_status(store_dir: Path, *, since_seq: int = 0) -> dic
         conn.execute("BEGIN;")
         rev = _read_revision(conn)
         usage = _candidate_usage(conn)
+        eff_slots = _effective_commander_slots(conn)
+        topo = _read_topology_conn(conn)
+        role_hints = (topo or {}).get("roleHints") if isinstance((topo or {}).get("roleHints"), dict) else {}
         cmd_rows = {}
-        for slot, (label, sol, cap) in COMMANDER_SLOTS.items():
+        profiles = {}
+        for slot, (label, sol, cap) in eff_slots.items():
             row = conn.execute("SELECT * FROM commanders WHERE slot = ?", (slot,)).fetchone()
             base = dict(row) if row else {}
+            prof = default_role_profile(slot)
+            if slot in role_hints:
+                prof["activeFocus"] = role_hints[slot]
+            profiles[slot] = prof
             cmd_rows[slot] = {
                 "commander": label,
                 "defaultSol62": sol,
@@ -1170,7 +1336,20 @@ def get_symmetric_protocol_status(store_dir: Path, *, since_seq: int = 0) -> dic
         "candidates": usage,
         "activeExecutions": active_exec,
         "ultraPool": ultra_pool,
-        "commanderProfiles": dict(COMMANDER_ROLE_PROFILES),
+        "topology": topo or {
+            "schema": TOPOLOGY_SCHEMA,
+            "configured": False,
+            "agyTargetSessions": 3,
+            "codexTargetSessions": 3,
+            "sol62Pool": GLOBAL_SOL62_SESSION_TARGET,
+            "devinPool": GLOBAL_DEVIN_EXECUTION_CAP,
+            "centerOfGravity": "balanced",
+            "desktopBoundAgents": False,
+            "roleLock": False,
+            "mutablePerWave": True,
+            "roleHints": {},
+        },
+        "commanderProfiles": profiles,
         "canonicalSignals": list(CANONICAL_13_SIGNALS),
         "commanders": cmd_rows,
         "tasks": tasks_out,

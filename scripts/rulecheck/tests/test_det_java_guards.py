@@ -121,6 +121,16 @@ class Cfg {
 
 
 class FailSoftAndModeTest(unittest.TestCase):
+    def test_removed_recovery_with_unrelated_catch_still_present(self):
+        path = "main/java/com/example/lms/service/SearchService.java"
+        keep = "try { other(); } catch (Exception e) { return safe; }"
+        drop = "try { optional(); } catch (Exception e) { return original; }"
+        change = cf(path, keep + "\n" + drop, keep + "\noptional();", {2: "optional();"}, [drop])
+        self.assertIn(("GUARD-FAILSOFT-REMOVED", "WARN"),
+                      [(r.rule_id, r.severity) for r in det.detect([change])])
+        unrelated = cf(path, keep + "\nreturn a;", keep + "\nreturn b;", {2: "return b;"}, ["return a;"])
+        self.assertNotIn("GUARD-FAILSOFT-REMOVED", [r.rule_id for r in det.detect([unrelated])])
+
     def test_p3_failsoft_catch_to_throw(self):
         old = """import java.util.List;
 class R {

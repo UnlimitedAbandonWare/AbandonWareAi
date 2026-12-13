@@ -336,12 +336,23 @@ public class Neo4jKgChunkWriter {
                     connectorHash12: $connectorHash12,
                     source: $relationSource
                 }]->(b)
+                ON CREATE SET r.originWitnessComplete = ($originChunkId <> '')
                 SET r.confidence = $confidence,
                     r.source = $relationSource,
                     r.sourcePort = $sourcePort,
                     r.targetPort = $targetPort,
                     r.connectorKind = $connectorKind,
                     r.updatedAt = datetime()
+                FOREACH (_ IN CASE WHEN $originChunkId <> '' AND coalesce(r.originWitnessComplete, false)
+                        THEN [1] ELSE [] END |
+                    SET r.originChunksOverflow = coalesce(r.originChunksOverflow, false)
+                        OR (size(coalesce(r.originChunkIds, [])) >= 4
+                            AND NOT $originChunkId IN coalesce(r.originChunkIds, [])),
+                        r.originChunkIds = CASE
+                            WHEN $originChunkId IN coalesce(r.originChunkIds, [])
+                                OR size(coalesce(r.originChunkIds, [])) >= 4
+                            THEN coalesce(r.originChunkIds, [])
+                            ELSE coalesce(r.originChunkIds, []) + $originChunkId END)
                 """;
     }
 
@@ -391,6 +402,9 @@ public class Neo4jKgChunkWriter {
         params.put("scopeKey", chunk.indexScopeKey());
         params.put("sourceId", chunk.sourceId());
         params.put("sourceRevision", chunk.sourceRevision());
+        params.put("originChunkId", chunk.hasPrivateSource()
+                && GeneralGraphSourceAuthority.sourceAttachmentId(chunk.sourceId()) != null
+                ? safe(chunk.chunkId(), 128) : "");
         params.put("source", safe(relation.source(), 120));
         params.put("target", safe(relation.target(), 120));
         params.put("domain", normalizeDomain(chunk.domain()));

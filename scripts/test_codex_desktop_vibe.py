@@ -145,6 +145,155 @@ class CodexDesktopVibeTest(unittest.TestCase):
             ):
                 self.assertIn(token, tmpl, token)
 
+    def test_templates_encode_preask_question_ban_and_lane_isolation(self):
+        required = (
+            "8-step pre-ask checklist",
+            "before completing the 8-step pre-ask checklist",
+            "request_user_input_async",
+            "send_message_to_user_async",
+            "mid-task chat pauses",
+            "free-text uncertainty pauses",
+            "confidence uncertainty alone is insufficient reason to pause",
+            "Lane-isolated continuation",
+            "hold blocked external write only",
+            "run local isolated verification",
+            "complete independent work",
+            "continue independent lanes",
+            "bundle mandatory ASK_ONCE only at final end",
+        )
+        for tmpl in (cdv.ASK_STEP_SEARCH_MD, cdv.VIBE_ZERO_QUESTION_MD,
+                     cdv.AGENTS_AUTONOMY_BLOCK, cdv.CUSTOM_INSTRUCTIONS_TEMPLATE):
+            for token in required:
+                self.assertIn(token, tmpl, token)
+        for forbidden in ("C:\\AbandonWare", "C:/AbandonWare", "demo-1"):
+            self.assertNotIn(forbidden, cdv.AGENTS_AUTONOMY_BLOCK, forbidden)
+
+    def test_apply_writes_autonomy_policy_to_default_instruction_files(self):
+        required = (
+            "before completing the 8-step pre-ask checklist",
+            "confidence uncertainty alone is insufficient reason to pause",
+            "hold blocked external write only",
+            "run local isolated verification",
+            "complete independent work",
+            "bundle mandatory ASK_ONCE only at final end",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(Path(td))
+            self.assertEqual(cdv.main(["apply", "--codex-home", str(home)]), 0)
+            targets = (
+                home / "rules" / "demo1-ask-step-search.md",
+                home / "rules" / "vibe-zero-question.md",
+                home / "custom_instructions.md",
+                home / "AGENTS.md",
+            )
+            for path in targets:
+                text = path.read_text(encoding="utf-8")
+                for token in required:
+                    self.assertIn(token, text, f"{path.name}: {token}")
+
+    def test_generic_autonomy_core_is_separate_from_project_addenda(self):
+        project_tokens = (
+            "C:\\AbandonWare", "C:/AbandonWare", "AbandonWareAi", "DEMO1-",
+            "data/agent-handoff", "var/vibe-browser-profiles",
+        )
+        for generic in (cdv.PREASK_CHECKLIST_MD, cdv.AGENTS_AUTONOMY_BLOCK,
+                        cdv.CUSTOM_INSTRUCTIONS_TEMPLATE):
+            for token in project_tokens:
+                self.assertNotIn(token, generic, token)
+        for tmpl in (cdv.ASK_STEP_SEARCH_MD, cdv.VIBE_ZERO_QUESTION_MD):
+            self.assertIn("## Generic Codex autonomy core", tmpl)
+            self.assertIn("## Project-specific operational addendum", tmpl)
+            core = tmpl.split("## Generic Codex autonomy core", 1)[1].split(
+                "## Project-specific operational addendum", 1)[0]
+            self.assertIn("8-step pre-ask checklist", core)
+            for token in project_tokens:
+                self.assertNotIn(token, core, token)
+
+    def test_apply_syncs_agents_block_without_clobbering_user_content(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(Path(td))
+            user_text = "# User global instructions\n\nKeep this personal rule.\n"
+            (home / "AGENTS.md").write_text(user_text, encoding="utf-8")
+            self.assertEqual(cdv.main(["apply", "--codex-home", str(home)]), 0)
+            text = (home / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("Keep this personal rule.", text)
+            self.assertIn("8-step pre-ask checklist", text)
+            self.assertEqual(text.count(cdv.AGENTS_AUTONOMY_BEGIN), 1)
+            self.assertEqual(text.count(cdv.AGENTS_AUTONOMY_END), 1)
+            first = text
+            self.assertEqual(cdv.main(["apply", "--codex-home", str(home)]), 0)
+            self.assertEqual((home / "AGENTS.md").read_text(encoding="utf-8"), first)
+            backups = list(home.glob("AGENTS.md.bak-vibe-*"))
+            self.assertGreaterEqual(len(backups), 2)
+            self.assertTrue(any(p.read_text(encoding="utf-8") == user_text for p in backups))
+
+    def test_apply_replaces_stale_agents_block_and_preserves_user_text(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(Path(td))
+            stale = (
+                "prefix user line\n"
+                + cdv.AGENTS_AUTONOMY_BEGIN
+                + "\nold unmanaged body\n"
+                + cdv.AGENTS_AUTONOMY_END
+                + "\nsuffix user line\n"
+            )
+            (home / "AGENTS.md").write_text(stale, encoding="utf-8")
+            self.assertEqual(cdv.main(["apply", "--codex-home", str(home)]), 0)
+            text = (home / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("prefix user line", text)
+            self.assertIn("suffix user line", text)
+            self.assertNotIn("old unmanaged body", text)
+            self.assertIn("Lane-isolated continuation", text)
+            self.assertEqual(text.count(cdv.AGENTS_AUTONOMY_BEGIN), 1)
+
+    def test_status_reports_injection_surfaces_and_template_freshness(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(Path(td))
+            self.assertEqual(cdv.main(["apply", "--codex-home", str(home)]), 0)
+            import contextlib, io
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cdv.main(["status", "--codex-home", str(home), "--json"]), 0)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep["approval_policy"], "never")
+            self.assertIn("browser_diagnostics", rep)
+            self.assertTrue(rep["custom_instructions"])
+            ci = rep["custom_instructions_injection"]
+            self.assertEqual(ci["injection_status"], "present_but_not_injected_verbatim")
+            self.assertFalse(ci["live_credit"])
+            agents = rep["instruction_surfaces"]["agents_md"]
+            self.assertTrue(agents["native_injection_surface"])
+            self.assertEqual(agents["autonomy_block"]["freshness"], "current")
+            self.assertTrue(agents["autonomy_block"]["active_injection"])
+            freshness = rep["template_freshness"]
+            self.assertEqual(freshness["rules/demo1-ask-step-search.md"]["freshness"], "current")
+            self.assertEqual(freshness["rules/vibe-zero-question.md"]["freshness"], "current")
+            self.assertEqual(freshness["AGENTS.md#codex-vibe-autonomy"]["freshness"], "current")
+            zq = home / "rules" / "vibe-zero-question.md"
+            zq.write_text(zq.read_text(encoding="utf-8") + "\ndrift\n", encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cdv.main(["status", "--codex-home", str(home), "--json"]), 0)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep["template_freshness"]["rules/vibe-zero-question.md"]["freshness"], "stale")
+
+    def test_status_recognizes_model_instructions_file_wiring(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(Path(td))
+            self.assertEqual(cdv.main(["apply", "--codex-home", str(home)]), 0)
+            cfg = home / "config.toml"
+            cfg.write_text(cfg.read_text(encoding="utf-8")
+                           + 'model_instructions_file = "custom_instructions.md"\n',
+                           encoding="utf-8")
+            import contextlib, io
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cdv.main(["status", "--codex-home", str(home), "--json"]), 0)
+            rep = json.loads(buf.getvalue())
+            ci = rep["custom_instructions_injection"]
+            self.assertEqual(ci["injection_status"], "injected_via_model_instructions_file")
+            self.assertTrue(ci["live_credit"])
+
     def test_set_instruction(self):
         with tempfile.TemporaryDirectory() as td:
             home = make_home(Path(td))
@@ -152,6 +301,8 @@ class CodexDesktopVibeTest(unittest.TestCase):
                                        "--text", "항상 한국어로 답한다"]), 0)
             ci = (home / "custom_instructions.md").read_text(encoding="utf-8")
             self.assertIn("항상 한국어로 답한다", ci)
+            self.assertIn("8-step pre-ask checklist", ci)
+            self.assertIn("Lane-isolated continuation", ci)
 
     def test_templates_include_headless_guidance(self):
         for tmpl in (cdv.ASK_STEP_SEARCH_MD, cdv.VIBE_ZERO_QUESTION_MD):

@@ -267,14 +267,28 @@ def brief_paths(text, *, undeclared=None):
             in_allowed = False
         if not in_allowed:
             continue
+        # Strip inline CLI invocation fragments (quoted or nested, e.g. `python -B "scripts/orch/intent/intent.py"`)
+        # before scraping explicit allowlisted file paths.
+        scan_line = re.sub(
+            r'\b(?:python3?|py|powershell|pwsh)\s+(?:-[A-Za-z0-9_-]+(?:\s+["\']?(?![A-Za-z_][\w.-]*[/\\])[A-Za-z0-9_.-]+["\']?)?\s+)*["\']?(?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z_][\w.-]*\.(?:py|ps1)["\']?',
+            ' ',
+            line,
+            flags=re.I,
+        )
+        scan_line = re.sub(
+            r'-File\s+["\']?(?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z_][\w.-]*\.ps1["\']?',
+            ' ',
+            scan_line,
+            flags=re.I,
+        )
         # Resolve explicit bare names only; prose references are not write scopes.
-        for name in re.findall(r'(?<![\w/\\.-])([A-Za-z_][\w.-]*\.(?:java|py|ps1))\b', line):
+        for name in re.findall(r'(?<![\w/\\.-])([A-Za-z_][\w.-]*\.(?:java|py|ps1))\b', scan_line):
             candidate = HOT_PATHS.get(name)
             if candidate is None and (REPO / 'scripts' / name).is_file():
                 candidate = 'scripts/' + name
             if candidate:
                 selected.append(candidate)
-        for match in re.finditer(r'(?:[A-Za-z]:[\\/])?(?:\.?[A-Za-z_][A-Za-z0-9_.-]*[\\/])+[A-Za-z0-9_.*?\[\]\\/-]*|\b(?:AGENTS\.md|GEMINI\.md|push_board\.py)\b', line):
+        for match in re.finditer(r'(?:[A-Za-z]:[\\/])?(?:\.?[A-Za-z_][A-Za-z0-9_.-]*[\\/])+[A-Za-z0-9_.*?\[\]\\/-]*|\b(?:AGENTS\.md|GEMINI\.md|push_board\.py)\b', scan_line):
             value = match.group().rstrip('\\/')
             try:
                 value = path_pattern(value)

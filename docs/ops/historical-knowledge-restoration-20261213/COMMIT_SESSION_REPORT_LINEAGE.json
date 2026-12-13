@@ -1,0 +1,766 @@
+{
+  "schemaVersion": "awx.commit-session-report-lineage.v1",
+  "generatedAtUtc": "2026-12-12T23:44:00+00:00",
+  "baseCommit": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "refs": {
+    "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+    "originMain": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+    "localMain": "b6ec55d147f7ea4b5296e095b6f052811e1da42a",
+    "totalRefs": 106,
+    "sideBranchesWithUnmergedCommitsCount": 33
+  },
+  "monthlyAllBranches": {
+    "2025-08": 3,
+    "2025-11": 1,
+    "2026-01": 1,
+    "2026-06": 7,
+    "2026-07": 67,
+    "2026-08": 42,
+    "2026-09": 410,
+    "2026-10": 103,
+    "2026-11": 341,
+    "2026-12": 752
+  },
+  "mayToOctSignalTotal": 540,
+  "rationaleLedger": {
+    "ref": "refs/heads/rationale/ledger",
+    "notesRef": "refs/notes/rationale",
+    "recordJsonCount": 597,
+    "parsedCount": 597,
+    "notesCount": 273,
+    "byKind": {
+      "backup": 318,
+      "commit": 273,
+      "edit": 1,
+      "dispatch": 4,
+      "config": 1
+    },
+    "inferredVsExplicit": {
+      "inferred": 511,
+      "explicit": 86
+    },
+    "commitLinkedCount": 273
+  },
+  "codexAutonomyJournals": {
+    "parsedJournals": 4608,
+    "resultCounts": {
+      "partial": 1978,
+      "verified": 2046,
+      "blocked": 123,
+      "abandoned": 33,
+      "unknown": 339,
+      "superseded": 89
+    },
+    "verifiedWithCommit": 14,
+    "verifiedWithoutCommit": 2032,
+    "partialWithCommit": 2,
+    "journalsWithCommitLink": 21,
+    "linkageRateVerifiedPct": 0.68
+  },
+  "sol62Reports": {
+    "sol1Architecture": "docs/ops/historical-knowledge-restoration-20261213/sol/sol-01-architecture.md",
+    "sol2GithubHistory": "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md",
+    "sol3SessionDecisions": "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md",
+    "sol4QuantMetrics": "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+  },
+  "devinWave1Status": {
+    "manifest": "data/agent-handoff/agy-campaigns/hist-know-restore-20261213/waves/wave-1.fleet-progress.json",
+    "totalPlanned": 20,
+    "registered": 8,
+    "ready": 11,
+    "solDeliveryHold": 1,
+    "accepted": 0
+  },
+  "commitToArtifactLinks": [
+    {
+      "catalogId": "HK-202607-ENSEMBLE-POSTPROCESS",
+      "period": "2026-07",
+      "validityClass": "NEEDS_VERIFICATION",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "08653a42",
+        "ade8963d"
+      ],
+      "branches": [
+        "codex/ensemble-postprocess-baseline",
+        "codex/runtime-ensemble-observability-20260803",
+        "codex/s7-postprocess-integration"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202607-CONVERSATION-CONSOLE-RAIL",
+      "period": "2026-07",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "a76896fa",
+        "ff422bd1"
+      ],
+      "branches": [
+        "codex/conversation-first-chat-console",
+        "codex/chat-crlf-closure-audit"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202607-CITATION-CONTINUITY-RESCUE",
+      "period": "2026-07",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "b80aca05",
+        "ab829315"
+      ],
+      "branches": [
+        "codex/chat-citation-continuity-owned-v2"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202607-NEGATED-QUERY-GUARD",
+      "period": "2026-07",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "fabe35af",
+        "c4b4c7fb",
+        "63ba6081",
+        "997e7aef"
+      ],
+      "branches": [
+        "codex/global-prompt-postprocess-20260729",
+        "codex/s8-primary-contract-fix-v2",
+        "codex/chat-postprocess-soak-20260731"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202608-DESKTOP-LOCAL-MODEL-BENCH",
+      "period": "2026-08",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "46215ac9"
+      ],
+      "branches": [
+        "codex/desktop-local-model-benchmark-v2"
+      ],
+      "reports": [
+        "docs/benchmarks/desktop-ollama-model-benchmark-oracle.json"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202608-LOCAL-LLM-CIRCUIT-FALLBACK",
+      "period": "2026-08",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7d3978c2",
+        "4044170b"
+      ],
+      "branches": [
+        "codex/local-llm-fallback",
+        "codex/local-llm-owner-repair"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202608-SOURCE-EDIT-PROBE-GUARD",
+      "period": "2026-08",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "4353e54a",
+        "391dc606"
+      ],
+      "branches": [
+        "codex/source-edit-probe-v2"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202608-RATIONALE-LEDGER-597",
+      "period": "2026-08",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "refs/heads/rationale/ledger",
+        "refs/notes/rationale"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": [
+        "explicit-86-of-597"
+      ]
+    },
+    {
+      "catalogId": "HK-202609-JEV-RERANK-BOUNDARY",
+      "period": "2026-09",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "4150b282"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/agents-rules/DEMO1-JEV-RERANK-BOUNDARY.md",
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-RTX3090-API-FALLBACK",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "577cb7d7",
+        "847d3238"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-RULEBREAKER-MVC",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7efc11e9"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-PROTOTYPE-AUTH-GATE",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "d7c829da"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/security/VIBE_OPEN.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-ORCHESTRA-JSON-VS-SQLITE",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "550d71f0",
+        "1385d20f"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/kb/ORCHESTRA_STORAGE_DECISION.md",
+        "docs/portfolio/EVIDENCE_INDEX.ko.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-PERSISTENT-PWSH-WAVE35",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "d8c566d9",
+        "199be638",
+        "46c6ed8e",
+        "c0e11b6b"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-P6-VECTOR-CHECKPOINT",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        ".agents/rules/subagent-resilience-and-common-verifier.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-P6-FRONT-ROUTER-GATE",
+      "period": "2026-10",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        ".agents/rules/subagent-resilience-and-common-verifier.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-P6-SUBAGENT-CALLERRUNS-BAN",
+      "period": "2026-10",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        ".agents/rules/subagent-resilience-and-common-verifier.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-DORMANT-NEO4J-KG-ANCHOR",
+      "period": "2026-12",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "1dc7f554",
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/architecture/feature-status.md",
+        "docs/portfolio/EVIDENCE_INDEX.ko.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-DORMANT-ONNX-CROSS-ENCODER",
+      "period": "2026-10",
+      "validityClass": "NEEDS_VERIFICATION",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-DORMANT-SELFASK-AND-REFINER",
+      "period": "2026-12",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "d325a1e2",
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md",
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-DORMANT-LANGGRAPH-AND-INGEST",
+      "period": "2026-12",
+      "validityClass": "NEEDS_VERIFICATION",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-DORMANT-ARTPLATE-SSE",
+      "period": "2026-10",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-SURFACE-MRBD-600X600-ZERO-URL",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "AGENTS.md",
+        "docs/agents-rules/DEMO1-LENS-VISUAL-VERIFY.md",
+        "docs/agents-rules/DEMO1-MRBD-VISUAL-GATE.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-SURFACE-EVEN-G2-8SEC-ADAPTER",
+      "period": "2026-11",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "1dc7f554",
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md",
+        "docs/portfolio/EVIDENCE_INDEX.ko.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-INVARIANT-LANGCHAIN4J-101-PROMPTBUILDER",
+      "period": "2026-10",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "AGENTS.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-COLD-GIT-RECALL-38X-FAIL",
+      "period": "2026-12",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "a42736ba",
+        "d325a1e2"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md",
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-KB-60-BULK-UPSERT-RETRACTION",
+      "period": "2026-12",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md",
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+      ],
+      "journals": [
+        "rag-kb-autonomous-20261212-95ff51f4"
+      ],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-RULE-SLIMMING-CONTEXT-PACK",
+      "period": "2026-12",
+      "validityClass": "IMMEDIATE_REUSE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/agy-skill-mem-git-20261206/FINAL_REPORT.md",
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-JOURNAL-COMMIT-LINK-GAP",
+      "period": "2026-12",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-DEPTH40-BLINDNESS-AND-PREFIXES",
+      "period": "2026-12",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-01-architecture.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202610-STALE-18180-RESTRICTION-INCIDENT",
+      "period": "2026-10",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/randomness-refinement-20261205/01-historical-randomness-causality.md",
+        "docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-AGY-SESSION-TELEMETRY",
+      "period": "2026-12",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/QUANT_METRICS_LEDGER.ko.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-OBSOLETE-GROQ-API-RETIRED",
+      "period": "2026-10",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "AGENTS.md",
+        "docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-OBSOLETE-DUCKDUCKGO-RETIRED",
+      "period": "2026-10",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "AGENTS.md",
+        "docs/kb/api/API_ROUTING.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-OBSOLETE-INACTIVE-SOURCESETS",
+      "period": "2026-10",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "AGENTS.md",
+        ".ai-context/MEMORY.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-OBSOLETE-HEADLESS-AGY-SPAWN",
+      "period": "2026-12",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "wasPreviouslyLoaded": true,
+      "commits": [
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "AGENTS.md",
+        "docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-GRAPH-WITNESS-PATH-CAP",
+      "period": "2026-12",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "1dc7f554",
+        "7491f893"
+      ],
+      "branches": [
+        "main"
+      ],
+      "reports": [
+        "docs/portfolio/EVIDENCE_INDEX.ko.md",
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+      ],
+      "journals": [
+        "astra1209-compression-e427b797",
+        "astra1209-exact-path-cap-d8d3b648"
+      ],
+      "rationaleLedgerIds": []
+    },
+    {
+      "catalogId": "HK-202612-ARCHIVE-MAIN-SNAPSHOT",
+      "period": "2026-09",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "wasPreviouslyLoaded": false,
+      "commits": [
+        "b2eaba46",
+        "117e358e"
+      ],
+      "branches": [
+        "archive/main-old",
+        "archive/main-20260923-b2eaba46"
+      ],
+      "reports": [
+        "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+      ],
+      "journals": [],
+      "rationaleLedgerIds": []
+    }
+  ]
+}

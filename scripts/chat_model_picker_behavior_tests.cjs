@@ -191,6 +191,43 @@ function jsonResponse(rows) {
   };
 }
 
+for (const stalledStage of ["headers", "body"]) {
+  test(`catalog ${stalledStage} timeout allows manual refresh without auto retry`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ui = harness();
+    const rows = [row(1)];
+    let calls = 0;
+    let signal;
+    const picker = createPicker(ui.doc, {
+      storage: ui.storage,
+      autostart: false,
+      fetch: async (_url, options) => {
+        if (++calls > 1) return jsonResponse(rows);
+        signal = options.signal;
+        const abortableWait = () => new Promise((resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        return stalledStage === "headers" ? abortableWait() : { ...jsonResponse(rows), json: abortableWait };
+      }
+    });
+
+    const pending = picker.refresh(false);
+    await Promise.resolve();
+    assert.ok(signal, "catalog fetch must be abortable");
+    t.mock.timers.tick(7999);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal((await pending).ok, false);
+    assert.equal(ui.select.dataset.awxModelCatalogHydrated, "false");
+    assert.match(ui.status.textContent, /다시 확인/);
+    assert.equal(calls, 1);
+
+    assert.equal((await picker.refresh(false)).ok, true);
+    assert.equal(ui.select.dataset.awxModelCatalogHydrated, "true");
+    assert.equal(calls, 2);
+  });
+}
+
 function choiceButtons(list) {
   return list.querySelectorAll("button.model-choice-select").filter(button => button.getAttribute("data-model-more") !== "1");
 }

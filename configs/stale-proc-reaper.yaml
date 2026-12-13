@@ -87,6 +87,24 @@ protected_match_patterns:
   - ollama
   - neo4j
   - explorer
+  - AOMEI Backupper
+  - \bbackupper\.exe\b
+  - \babcore\.exe\b
+  - \babcorehlp\.exe\b
+  - \bambackup\.exe\b
+  - \babservice\.exe\b
+  - \bvsscom\.exe\b
+  - \bvssvc\.exe\b
+
+# --- 구조적 백업·VSS 보호 이름 (소문자, .exe 제외): 본인+후손+조상 structural/trackedActivity 보호 ---
+protected_backup_names:
+  - backupper
+  - abcore
+  - abcorehlp
+  - ambackup
+  - abservice
+  - vsscom
+  - vssvc
 
 # --- 보호: 명령줄 매칭 → 그 PID + 후손 보호 (라이브 서버·빌드 계통) ---
 protected_cmd_patterns:

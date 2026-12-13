@@ -935,6 +935,161 @@ class CoordinatorAndHookIntegrationTests(unittest.TestCase):
             self.assertEqual(acc["stateBreakdown"]["AUTH_ENTITLEMENT_STOP_401_403"], 1)
             self.assertEqual(acc["stateBreakdown"]["LOCAL_WAIT_DEADLINE_EXPIRED"], 1)
 
+    def test_seven_factor_dynamic_policy_hydrogen_offload_neon_block_and_idempotent_patch_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir(parents=True, exist_ok=True)
+            (root / "src" / "alpha.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "src" / "beta.py").write_text("BETA = 'old'\n", encoding="utf-8")
+            store = ace.CampaignStore("camp-7factor-test", campaigns_root=root / "data" / "agent-handoff" / "agy-campaigns")
+            doc = ace.init_campaign(
+                store,
+                goal="Seven-factor dynamic orchestration & Hydrogen sub-dealer routing",
+                acceptance=["All 7 factors evaluated"],
+                initial_tasks=[
+                    {
+                        "worker": "t-done",
+                        "priority": 1,
+                        "access": "read-only",
+                        "goal": "Completed audit",
+                        "acceptance": ["ok"],
+                    },
+                    {
+                        "worker": "t-core",
+                        "priority": 0,
+                        "access": "edit",
+                        "allowed_paths": ["src/alpha.py"],
+                        "goal": "Core integration",
+                        "acceptance": ["ok"],
+                    },
+                    {
+                        "worker": "t-glue",
+                        "priority": 2,
+                        "access": "edit",
+                        "allowed_paths": ["src/beta.py"],
+                        "after": ["t-done"],
+                        "goal": "Small bounded glue helper",
+                        "acceptance": ["ok"],
+                    },
+                    {
+                        "worker": "t-accept",
+                        "priority": 0,
+                        "access": "read-only",
+                        "goal": "Independent counterexample and final_acceptance",
+                        "acceptance": ["ok"],
+                    },
+                ],
+                repo_root=root,
+            )
+            ev_carbon = ace.evaluate_dynamic_orchestration_policy(
+                doc, selected_model="Gemini 4 Carbon (High)", fixed_core_paths={"src/alpha.py"}, devin_effective_slots=0,
+            )
+            self.assertEqual(ev_carbon["recommendedCommander"], "agy")
+            self.assertEqual(ev_carbon["resourceBudget"]["sol62Total"], 2)
+            self.assertEqual(ev_carbon["taskDecisions"]["t-core"]["dealer"], "agy")
+            self.assertEqual(ev_carbon["taskDecisions"]["t-glue"]["action"], "DEFER_DEPENDENCIES")
+            self.assertEqual(ev_carbon["taskDecisions"]["t-accept"]["dealer"], "sol-5")
+
+            ace.record_verification_outcome(store, "t-done", passed=True, evidence="pass", repo_root=root)
+            doc = store.load()
+            ev_hyd = ace.evaluate_dynamic_orchestration_policy(
+                doc,
+                selected_model="Gemini 4 Hydrogen (High)",
+                fixed_core_paths={"src/alpha.py"},
+                devin_effective_slots=0,
+                sol_campaign_override=True,
+            )
+            self.assertEqual(ev_hyd["recommendedCommander"], "codex")
+            self.assertTrue(ev_hyd["handoffNeeded"])
+            self.assertEqual(ev_hyd["resourceBudget"]["sol62Total"], 5)
+            self.assertEqual(ev_hyd["resourceBudget"]["agySoftBudgetRatio"], 0.25)
+            self.assertEqual(ev_hyd["taskDecisions"]["t-done"]["action"], "KEEP_TERMINAL")
+            self.assertEqual(ev_hyd["taskDecisions"]["t-core"]["dealer"], "codex")
+            self.assertEqual(ev_hyd["taskDecisions"]["t-glue"]["dealer"], "agy")
+            self.assertIn("hydrogen_selective_bounded", ev_hyd["taskDecisions"]["t-glue"]["reason"])
+
+            with self.assertRaisesRegex(ValueError, "blocked-neon-model"):
+                ace.append_followup_wave(
+                    store, "wave-neon-m",
+                    [{"worker": "wn1", "access": "read-only", "model": "gemini-4-neon", "goal": "x", "acceptance": ["ok"]}],
+                    repo_root=root,
+                )
+            with self.assertRaisesRegex(ValueError, "blocked-neon-dealer"):
+                ace.append_followup_wave(
+                    store, "wave-neon-d",
+                    [{"worker": "wn2", "access": "read-only", "dealer": "Neon", "goal": "x", "acceptance": ["ok"]}],
+                    repo_root=root,
+                )
+            overridden = ace.route_agent_specialty({"assignedDealer": "Neon", "access": "read-only", "goal": "check"}, devin_effective_slots=5)
+            self.assertNotEqual(overridden["dealer"], "neon")
+            self.assertIn("neon_excluded_", overridden["reason"])
+
+            tx1 = ace.begin_patch_unit(store, "u-idem", ["src/alpha.py"], repo_root=root)
+            tx2 = ace.begin_patch_unit(store, "u-idem", ["src/alpha.py"], repo_root=root)
+            self.assertEqual(tx1["openedAtUtc"], tx2["openedAtUtc"])
+            with self.assertRaisesRegex(RuntimeError, "patch-unit-already-open"):
+                ace.begin_patch_unit(store, "u-idem", ["src/beta.py"], repo_root=root)
+            # Distinct unit_id overlapping an existing OPEN patch unit is rejected
+            with self.assertRaisesRegex(RuntimeError, "patch-unit-path-overlap:u-idem"):
+                ace.begin_patch_unit(store, "u-conflict", ["src/alpha.py"], repo_root=root)
+
+            # READY task with existing run_id is fenced as KEEP_IN_FLIGHT (never re-dispatched)
+            in_flight_ready = {
+                "id": "t-seeded",
+                "stage": "READY",
+                "run_id": "20261207-160000-devin-abcdef",
+                "assignedDealer": "devin",
+                "access": "read-only",
+                "goal": "Check seeded run",
+            }
+            fenced = ace.route_agent_specialty(in_flight_ready, devin_effective_slots=10)
+            self.assertEqual(fenced["action"], "KEEP_IN_FLIGHT")
+            self.assertEqual(fenced["dealer"], "devin")
+
+            # Production wave builder stamps 7-factor routedDealer, preserves non-Devin SOL model, and seeds existing_run_id
+            import devin_fleet_orchestrate as dfo
+            import devin_fleet_progress as dfp
+            seeded_rid = "20261207-160000-devin-abcdef"
+            doc_w2 = ace.append_followup_wave(
+                store,
+                "wave-2",
+                [
+                    {
+                        "worker": "t-hyd-offload",
+                        "access": "read-only",
+                        "goal": "Run independent regression verification",
+                        "acceptance": ["ok"],
+                    },
+                    {
+                        "worker": "t-sol-judge",
+                        "access": "read-only",
+                        "goal": "Independent counterexample and final_acceptance check",
+                        "acceptance": ["ok"],
+                    },
+                    {
+                        "worker": "t-existing-seed",
+                        "access": "read-only",
+                        "existing_run_id": seeded_rid,
+                        "goal": "Continue existing run without duplicate launch",
+                        "acceptance": ["ok"],
+                    },
+                ],
+                repo_root=root,
+                selected_model="Gemini 4 Hydrogen (High)",
+                devin_effective_slots=12,
+            )
+            self.assertEqual(doc_w2["tasks"]["t-hyd-offload"]["routedDealer"], "devin")
+            self.assertEqual(doc_w2["tasks"]["t-sol-judge"]["routedDealer"], "sol-5")
+            self.assertEqual(doc_w2["tasks"]["t-sol-judge"]["model"], "gpt-6.2-sol")
+            w2_file = store.dir / "waves" / "wave-2.plan.json"
+            w2_plan = json.loads(w2_file.read_text(encoding="utf-8"))
+            self.assertEqual(w2_plan["policySummary"]["operatingProfile"], "HYDROGEN_SUBDEALER")
+            _, w2_specs, _, w2_seeds = dfp.load_plan(w2_file, dfo, "fc-w2")
+            spec_by_name = dict(w2_specs)
+            self.assertEqual(spec_by_name["t-sol-judge"]["model"], "gpt-6.2-sol")
+            self.assertEqual(spec_by_name["t-sol-judge"]["routedDealer"], "sol-5")
+            self.assertEqual(w2_seeds.get("t-existing-seed"), seeded_rid)
+
 
 if __name__ == "__main__":
     unittest.main()

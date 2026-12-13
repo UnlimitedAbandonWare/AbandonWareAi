@@ -16,7 +16,10 @@ param(
     [switch]$ManualStopGuard,
     [switch]$UseBridge,
     [switch]$Force,
-    [ValidateSet('user','agent','bat','orchestrator')][string]$Caller
+    [ValidateSet('user','agent','bat','orchestrator')][string]$Caller,
+    [ValidateSet('dev','main')][string]$Target,
+    [switch]$AllowMainRestart,
+    [string]$DeploymentEvidence = ''
 )
 
 $script:PrlRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -41,6 +44,7 @@ $script:PrlRequiredHelpers = @(
 # service id -> lane function (contract section 3 lanes/*.ps1)
 $script:PrlLaneMap = @{
     'meta-display-spring'='Invoke-MetaDisplayLane'
+    'spring-dev'='Invoke-SpringDevLane'
     'g2-preview-18790'='Invoke-G2Lane'
     'g2-display-static'='Invoke-G2Lane'
     'ollama-llm'='Invoke-LlmRagLane'
@@ -94,13 +98,98 @@ function Read-PrlPendingPaths {
 }
 
 function Test-PrlDevWatchActive {
-    # Contract section 4: a live dev_reload_watch process owns restarts -> NOOP.
+    param([string[]]$ServiceIds = @())
+    # Contract section 4: a live dev_reload_watch process for the SAME target owns restarts -> NOOP.
+    # Default unflagged dev_reload_watch.ps1 runs on dev 18190; only -MetaDisplay / -Target main / -Port 18180..18182
+    # (or a live watch.state.json matching that PID with target=main / port=18180) owns main 18180.
     try {
-        $hit = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-            $_.ProcessId -ne $PID -and ([string]$_.CommandLine) -match 'dev_reload_watch'
-        } | Select-Object -First 1)
-        return ($hit.Count -gt 0)
+        $hits = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessId -ne $PID -and
+            ([string]$_.CommandLine) -match '(?i)\b(powershell|pwsh)(\.exe)?\b[^\r\n]*\bdev_reload_watch(\.ps1)?(?![A-Za-z0-9_-])'
+        })
+        if ($hits.Count -eq 0) { return $false }
+        if (@($ServiceIds).Count -eq 0) { return $true }
+        $wantMain = (@($ServiceIds) -contains 'meta-display-spring')
+        $wantDev  = (@($ServiceIds) -contains 'spring-dev')
+        if (-not $wantMain -and -not $wantDev) { return $false }
+        $mainStatePid = 0
+        $mainStatePath = Join-Path $script:PrlRoot 'var\dev-reload\watch.state.json'
+        if (Test-Path -LiteralPath $mainStatePath -PathType Leaf) {
+            try {
+                $ws = Get-Content -LiteralPath $mainStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ([string](Get-PrlProp $ws 'status') -ne 'stopped' -and
+                    ([string](Get-PrlProp $ws 'target') -eq 'main' -or [int](Get-PrlProp $ws 'port') -eq 18180)) {
+                    $mainStatePid = [int](Get-PrlProp $ws 'pid')
+                }
+            } catch { $mainStatePid = 0 }
+        }
+        foreach ($proc in $hits) {
+            $cmd = [string]$proc.CommandLine
+            $isMainFlag = ($cmd -match '(?i)(-MetaDisplay\b|-Target\s+[''"]?main\b|-Port\s+1818[012]\b)') -or ([int]$proc.ProcessId -eq $mainStatePid -and $mainStatePid -gt 0)
+            if ($isMainFlag) {
+                if ($wantMain) { return $true }
+                continue
+            }
+            if ($wantDev) { return $true }
+        }
+        return $false
     } catch { return $false }
+}
+
+function Test-PrlIndependentMainPathProof {
+    param([string[]]$InputPaths, [string]$Root)
+    if (-not $Root) { $Root = $script:PrlRoot }
+    $normRoot = [IO.Path]::GetFullPath($Root).ToLowerInvariant().TrimEnd('\')
+    $hasValidSpring = $false
+    $reasons = @()
+    foreach ($raw in @($InputPaths)) {
+        $p = [string]$raw
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        $n = $p.Trim().Replace('/','\').ToLowerInvariant()
+        $n = [regex]::Replace($n, '\\+', '\')
+        if ($n -match '\.[0-9a-f]{6,64}\.apply$') { $n = $n -replace '\.[0-9a-f]{6,64}\.apply$', '' }
+        elseif ($n.EndsWith('.apply')) { $n = $n.Substring(0, $n.Length - 6) }
+        $full = ''
+        try {
+            if ([IO.Path]::IsPathRooted($n)) { $full = [IO.Path]::GetFullPath($n).ToLowerInvariant() }
+            else { $full = [IO.Path]::GetFullPath((Join-Path $normRoot $n)).ToLowerInvariant() }
+        } catch {
+            $reasons += ("invalid-path:{0}" -f $n)
+            continue
+        }
+        if (-not $full.StartsWith($normRoot + '\')) {
+            $reasons += ("outside-root:{0}" -f $n)
+            continue
+        }
+        $rel = $full.Substring($normRoot.Length + 1)
+        if ($rel -match '^run\\g2-runtime(\\|$)' -or $rel -match '^var\\rag-launcher(\\|$)') {
+            $reasons += ("production-artifact-protected:{0}" -f $rel)
+            continue
+        }
+        if ($rel -match '(^|\\)(build|\.git|var|out|node_modules|\.gradle|project-cache)\\' -or
+            $rel -match '\.(bak|tmp|swp|class|jar)$' -or $rel -match '\.bak-') {
+            continue
+        }
+        if ($rel -match '(^|\\)docs\\' -or $rel -match '(^|\\)tests?\\' -or $rel -match '^frontend\\' -or
+            $rel -match '(^|\\)scripts\\' -or $rel -match '\.(md|txt)$') {
+            continue
+        }
+        $ext = [IO.Path]::GetExtension($rel).ToLowerInvariant()
+        if ([string]::IsNullOrEmpty($ext)) { continue }
+        if (($rel -match '^main\\resources\\static\\') -and $ext -in @('.js','.css','.html','.htm','.svg','.png','.jpg','.jpeg','.webp','.woff','.woff2','.map')) {
+            continue
+        }
+        if ($rel -match '^main\\java\\.*\.java$' -or $rel -match '^main\\resources\\.*\.(yml|yaml|properties)$') {
+            $hasValidSpring = $true
+        } else {
+            $reasons += ("unmapped-main-path:{0}" -f $rel)
+        }
+    }
+    return [pscustomobject]@{
+        ok = ($hasValidSpring -and $reasons.Count -eq 0)
+        hasValidSpring = $hasValidSpring
+        reasons = @($reasons | Select-Object -Unique)
+    }
 }
 
 function Test-PrlGradleBusy {
@@ -219,24 +308,94 @@ function Set-PrlManualStopResult($Result) {
     $Result.steps += [pscustomobject]@{ name='manual-stop'; status='skipped'; reason=$Result.reason }
 }
 
-function Invoke-PrlBridge([string]$Caller, [switch]$Force) {
+function Test-PrlMainReconcileRequired([string]$Root = $script:PrlRoot) {
+    $base = Join-Path $Root 'run\g2-runtime'
+    try {
+        if (Test-Path -LiteralPath (Join-Path $base 'pending-main-launch.json') -PathType Leaf) { return 'pending-main-launch' }
+        if (Test-Path -LiteralPath (Join-Path $base 'access-boundary.json') -PathType Leaf) { return 'access-boundary-active' }
+        $txPath = Join-Path $base 'transaction.json'
+        if (Test-Path -LiteralPath $txPath -PathType Leaf) {
+            $tx = Get-Content -LiteralPath $txPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $phase = [string](Get-PrlProp $tx 'phase')
+            if ($phase -in @('shutdown-pending','verified-candidate','restoring-previous','rollback-stopping','rollback-draining')) {
+                return ("transaction-phase:" + $phase)
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Invoke-PrlBridge {
+    param(
+        [ValidateSet('main','dev')][string]$Target = 'main',
+        [string]$Caller = 'orchestrator',
+        [switch]$Force,
+        [string]$Root = $script:PrlRoot
+    )
+    if ($Target -eq 'main') {
+        $reconcileReason = Test-PrlMainReconcileRequired -Root $Root
+        if (-not [string]::IsNullOrWhiteSpace($reconcileReason)) {
+            return @{lane='bridge-main'; action='BLOCKED'; reason=('runtime-requires-reconciliation:' + $reconcileReason)}
+        }
+    }
     $command = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $command) { return @{action='BLOCKED'; reason='bridge-python-unavailable'} }
+    if ($null -eq $command) { return @{lane=('bridge-' + $Target); action='BLOCKED'; reason='bridge-python-unavailable'} }
     $arguments = @('-B', (Join-Path $PSScriptRoot 'rag_bat_controller_bridge.py'), 'restart',
-        '--target', 'main', '--caller', $Caller, '--reason', 'port-aware-reload', '--json')
+        '--target', $Target, '--caller', $Caller, '--reason', 'port-aware-reload', '--json')
     if ($Force) { $arguments += '--force-override-manual-stop' }
     $output = & $command.Source @arguments 2>$null
     $code = $LASTEXITCODE
     $receipt = ($output -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
     if ($receipt.schema -ne 'awx.rag_bat_bridge.v1') {
-        return @{action='BLOCKED'; reason='bridge-invalid-receipt'}
+        return @{lane=('bridge-' + $Target); action='BLOCKED'; reason='bridge-invalid-receipt'}
+    }
+    $expectedPort = if ($Target -eq 'dev') { 18190 } else { 18180 }
+    $rTarget = Get-PrlProp $receipt 'target'
+    $rPort   = Get-PrlProp $receipt 'port'
+    if (($null -ne $rTarget -and [string]$rTarget -ne $Target) -or
+        ($null -ne $rPort -and [int]$rPort -ne $expectedPort)) {
+        return @{lane=('bridge-' + $Target); action='BLOCKED'; reason='bridge-target-mismatch'}
     }
     $action = if ($code -eq 0 -and $receipt.ok) { 'RESTARTED' }
               elseif ($receipt.decision -eq 'MANUAL_STOP_ACTIVE') { 'MANUAL_STOP_ACTIVE' }
               elseif ($receipt.decision -in @('RESTART_IN_PROGRESS','LOCK_BUSY')) { 'DEFERRED' }
               else { 'BLOCKED' }
-    return @{action=$action; reason=$receipt.decision; buildFingerprint=$receipt.buildFingerprint
+    return @{lane=('bridge-' + $Target); action=$action; reason=$receipt.decision; target=$Target; port=$expectedPort
+             ports=@($expectedPort, ($expectedPort + 1)); buildFingerprint=$receipt.buildFingerprint
              rollbackApplied=$receipt.rollbackApplied; manualStopActive=$receipt.manualStopActive}
+}
+
+function Invoke-SpringDevLane {
+    param(
+        [Parameter(Mandatory=$true)]$Impact,
+        [switch]$DryRun,
+        [string]$Caller = 'agent',
+        [switch]$Force
+    )
+    $want = @([string[]](Get-PrlProp $Impact 'restartServiceIds'))
+    if ($want -notcontains 'spring-dev') {
+        return [pscustomobject]@{ lane='spring-dev'; action='NOOP'; reason='restart-not-requested'; ports=@(); health=@{ok=$false}; evidence=@('spring-dev not in restartServiceIds') }
+    }
+    $planCmd = ("python -B scripts/rag_bat_controller_bridge.py restart --target dev --caller {0} --reason port-aware-reload --json" -f $(if ($Caller) { $Caller } else { 'agent' }))
+    if ($DryRun) {
+        return [pscustomobject]@{
+            lane='spring-dev'; action='NOOP'; reason='dry-run:bridge-dev'
+            ports=@(18190, 18191, 18192); health=@{ok=$false}
+            evidence=@("plan[0]=$planCmd", 'dry-run: 0 mutating calls (dev 18190 only; main 18180 untouched)')
+        }
+    }
+    $br = Invoke-PrlBridge -Target 'dev' -Caller $(if ($Caller) { $Caller } else { 'agent' }) -Force:$Force
+    $act = [string](Get-PrlProp $br 'action')
+    $rsn = [string](Get-PrlProp $br 'reason')
+    return [pscustomobject]@{
+        lane='spring-dev'; action=$act; reason=$rsn
+        ports=@(18190, 18191)
+        health=@{ok=($act -eq 'RESTARTED'); status=$(if ($act -eq 'RESTARTED') { 200 } else { $null })}
+        buildFingerprint=(Get-PrlProp $br 'buildFingerprint')
+        rollbackApplied=(Get-PrlProp $br 'rollbackApplied')
+        manualStopActive=(Get-PrlProp $br 'manualStopActive')
+        evidence=@("bridgeTarget=dev port=18190 action=$act reason=$rsn")
+    }
 }
 
 function Write-PrlLifecycleAudit($Result) {
@@ -273,14 +432,22 @@ function Invoke-PortAwareReload {
         [switch]$ManualStopGuard,
         [switch]$UseBridge,
         [switch]$Force,
-        [ValidateSet('user','agent','bat','orchestrator')][string]$Caller
+        [ValidateSet('user','agent','bat','orchestrator')][string]$Caller,
+        [ValidateSet('dev','main')][string]$Target,
+        [switch]$AllowMainRestart,
+        [string]$DeploymentEvidence = '',
+        [switch]$RequireExplicitMainIntent
     )
+    $explicitTarget = $PSBoundParameters.ContainsKey('Target') -and -not [string]::IsNullOrWhiteSpace($Target)
+    $effectiveTarget = if ($explicitTarget) { $Target } else { 'dev' }
     $result = [pscustomobject]@{
         schema='awx.port-reload-result.v1'
         ok=$false; action='NOOP'; reason=''
         owner=$Owner; requestReason=$Reason
+        target=$effectiveTarget; allowMainRestart=[bool]$AllowMainRestart; deploymentEvidence=$DeploymentEvidence
         paths=@(); tier='NONE'
-        serviceIds=@(); restartServiceIds=@(); staticLanes=@()
+        ownerServiceIds=@(); serviceIds=@(); restartServiceIds=@(); staticLanes=@()
+        targetPorts=@(); plannedCommands=@(); holdReasons=@()
         steps=@(); missing=@(); laneResults=@()
         noSmoke=[bool]$NoSmoke; dryRun=[bool]$DryRun
         exitCode=0; at=(Get-Date).ToString('o')
@@ -313,29 +480,54 @@ function Invoke-PortAwareReload {
     $reg = $null
     try { $g = Get-PortRegistry; if (Get-PrlProp $g 'ok') { $reg = $g } } catch { $reg = $null }
 
-    # step 3: classify
+    # step 3: classify (pass -Target/-AllowMainRestart when classifier supports them; keep 2-arg mock compat)
     $impact = $null
-    try { $impact = Get-ChangeImpact -Paths $result.paths -Registry $reg } catch {
+    try {
+        $clfCmd = Get-Command Get-ChangeImpact -ErrorAction SilentlyContinue
+        if ($null -ne $clfCmd -and $clfCmd.Parameters.ContainsKey('Target')) {
+            $impact = Get-ChangeImpact -Paths $result.paths -Registry $reg -Target $effectiveTarget -AllowMainRestart:$AllowMainRestart
+        } else {
+            $impact = Get-ChangeImpact -Paths $result.paths -Registry $reg
+        }
+    } catch {
         $result.steps += [pscustomobject]@{ name='classify'; status='error'; reason=$_.Exception.Message }
     }
     if ($null -eq $impact) {
-        $impact = [pscustomobject]@{ tier='NONE'; serviceIds=@(); restartServiceIds=@(); staticLanes=@(); ignored=@(); reasons=@('classifier-returned-null') }
+        $impact = [pscustomobject]@{ tier='NONE'; ownerServiceIds=@(); serviceIds=@(); restartServiceIds=@(); staticLanes=@(); holdReasons=@(); ignored=@(); reasons=@('classifier-returned-null') }
     }
     $tier = [string](Get-PrlProp $impact 'tier'); if (-not $tier) { $tier = 'NONE' }
     $result.tier = $tier
-    $result.serviceIds = @((Get-PrlProp $impact 'serviceIds'))
-    $result.restartServiceIds = @((Get-PrlProp $impact 'restartServiceIds'))
-    $result.staticLanes = @((Get-PrlProp $impact 'staticLanes'))
+    $result.ownerServiceIds = @((Get-PrlProp $impact 'ownerServiceIds') | Where-Object { $_ })
+    $result.serviceIds = @((Get-PrlProp $impact 'serviceIds') | Where-Object { $_ })
+    $result.restartServiceIds = @((Get-PrlProp $impact 'restartServiceIds') | Where-Object { $_ })
+    $result.staticLanes = @((Get-PrlProp $impact 'staticLanes') | Where-Object { $_ })
+    $result.holdReasons = @((Get-PrlProp $impact 'holdReasons') | Where-Object { $_ })
+    $result.targetPorts = @(Get-PrlTargetPorts -ServiceIds $result.restartServiceIds -Registry $reg)
+    if ($result.targetPorts.Count -eq 0) {
+        if ($result.restartServiceIds -contains 'spring-dev') { $result.targetPorts = @(18190, 18191, 18192) }
+        elseif ($result.restartServiceIds -contains 'meta-display-spring') { $result.targetPorts = @(18180, 18181, 18182) }
+    }
+    foreach ($svcId in $result.restartServiceIds) {
+        if ($svcId -eq 'spring-dev') {
+            $result.plannedCommands += 'python -B scripts/rag_bat_controller_bridge.py restart --target dev --reason port-aware-reload --json'
+        } elseif ($svcId -eq 'meta-display-spring') {
+            $result.plannedCommands += $(if ($UseBridge) { 'python -B scripts/rag_bat_controller_bridge.py restart --target main --reason port-aware-reload --json' } else { 'ForceRestart-RAG.bat' })
+        }
+    }
     $result.steps += [pscustomobject]@{ name='classify'; status='ok'; reason=("tier=" + $tier) }
 
     # step 4: DryRun -> plan only, nothing executed or recorded
     if ($DryRun) {
         $result.action = 'DRY_RUN'
         $result.ok = $true
-        $result.reason = 'dry-run'
+        $result.reason = $(if ($result.holdReasons.Count -gt 0 -and $result.restartServiceIds.Count -eq 0) { 'dry-run-held:' + ($result.holdReasons -join ';') } else { 'dry-run' })
         if ($tier -eq 'SPRING') {
-            foreach ($n in @('allowed','port-lease','lock','compile','lane','verify','write-result','unlock')) {
-                $result.steps += [pscustomobject]@{ name=$n; status='planned'; reason='' }
+            if ($result.restartServiceIds.Count -eq 0 -and $result.holdReasons.Count -gt 0) {
+                $result.steps += [pscustomobject]@{ name='hold'; status='planned'; reason=($result.holdReasons -join ';') }
+            } else {
+                foreach ($n in @('allowed','port-lease','lock','compile','lane','verify','write-result','unlock')) {
+                    $result.steps += [pscustomobject]@{ name=$n; status='planned'; reason='' }
+                }
             }
         } elseif ($tier -eq 'STATIC') {
             $result.steps += [pscustomobject]@{ name='verify'; status='planned'; reason='served-asset' }
@@ -360,7 +552,14 @@ function Invoke-PortAwareReload {
     if ($tier -eq 'STATIC') {
         $svcIds = @($result.staticLanes); if ($svcIds.Count -eq 0) { $svcIds = $result.serviceIds }
         $verify = $null
-        try { $verify = Invoke-PostReloadVerify -Tier 'STATIC' -ServiceIds $svcIds -DryRun:$false } catch {
+        try {
+            $prvCmd = Get-Command Invoke-PostReloadVerify -ErrorAction SilentlyContinue
+            if ($null -ne $prvCmd -and $prvCmd.Parameters.ContainsKey('Paths')) {
+                $verify = Invoke-PostReloadVerify -Tier 'STATIC' -ServiceIds $svcIds -Paths $result.paths -DryRun:$false
+            } else {
+                $verify = Invoke-PostReloadVerify -Tier 'STATIC' -ServiceIds $svcIds -DryRun:$false
+            }
+        } catch {
             $verify = [pscustomobject]@{ ok=$false; verifyExit=-1; smoke=@(); freshness=@(); evidence=@($_.Exception.Message) }
         }
         $result.action = 'VERIFY_ONLY'
@@ -380,21 +579,81 @@ function Invoke-PortAwareReload {
             default { 'agent' }
         }
     } elseif ($Caller -eq 'bat') { $Caller = 'user' }
-    $protectMain = $result.restartServiceIds -contains 'meta-display-spring'
+
+    # P0-B Pre-Execution Target & Main Deployment-Intent Verification:
+    # Block mixed main+dev targets, forged/bypassed classifier impacts on unmapped/outside/protected paths,
+    # and unauthorized main 18180 restarts before taking any lock, running compile, or invoking a lane.
+    $wantsMain = ($result.restartServiceIds -contains 'meta-display-spring')
+    $wantsDev  = ($result.restartServiceIds -contains 'spring-dev')
+    if ($wantsMain -and $wantsDev) {
+        $result.action = 'BLOCKED'; $result.ok = $false; $result.reason = 'mixed-deployment-targets'; $result.exitCode = 2
+        $result.steps += [pscustomobject]@{ name='target-guard'; status='refused'; reason='mixed-deployment-targets' }
+        Save-PrlResult $result
+        return $result
+    }
+    if ($wantsDev -and $explicitTarget -and $Target -eq 'main') {
+        $result.action = 'BLOCKED'; $result.ok = $false; $result.reason = 'target-service-mismatch'; $result.exitCode = 2
+        $result.steps += [pscustomobject]@{ name='target-guard'; status='refused'; reason='spring-dev-on-main-target' }
+        Save-PrlResult $result
+        return $result
+    }
+    if ($wantsMain) {
+        $impactTarget = [string](Get-PrlProp $impact 'target')
+        if (($effectiveTarget -ne 'main') -or ($impactTarget -eq 'dev')) {
+            $result.action = 'BLOCKED'; $result.ok = $false; $result.reason = 'target-service-mismatch'; $result.exitCode = 2
+            $result.steps += [pscustomobject]@{ name='target-guard'; status='refused'; reason='main-service-blocked-on-dev-target' }
+            Save-PrlResult $result
+            return $result
+        }
+        if (-not $AllowMainRestart) {
+            $result.action = 'BLOCKED'; $result.ok = $false; $result.reason = 'main-restart-requires-explicit-main-intent'; $result.exitCode = 2
+            $result.steps += [pscustomobject]@{ name='target-guard'; status='refused'; reason=$result.reason }
+            Save-PrlResult $result
+            return $result
+        }
+        if ($result.holdReasons.Count -gt 0) {
+            $result.action = 'BLOCKED'; $result.ok = $false; $result.reason = 'main-restart-blocked-by-hold-reasons'; $result.exitCode = 2
+            $result.steps += [pscustomobject]@{ name='target-guard'; status='refused'; reason=($result.holdReasons -join ';') }
+            Save-PrlResult $result
+            return $result
+        }
+        $pathProof = Test-PrlIndependentMainPathProof -InputPaths $result.paths -Root $script:PrlRoot
+        if (-not $pathProof.ok) {
+            $why = if ($pathProof.reasons.Count -gt 0) { 'unmapped-main-restart-intent:' + ($pathProof.reasons -join ';') } else { 'unmapped-main-restart-intent' }
+            $result.holdReasons = @((@($result.holdReasons) + @($pathProof.reasons)) | Select-Object -Unique)
+            $result.action = 'BLOCKED'; $result.ok = $false; $result.reason = 'unmapped-main-restart-intent'; $result.exitCode = 2
+            $result.steps += [pscustomobject]@{ name='target-guard'; status='refused'; reason=$why }
+            Save-PrlResult $result
+            return $result
+        }
+    }
+
+    $protectMain = $wantsMain
     $guardMain = $protectMain -and -not $Force -and ($ManualStopGuard -or $Caller -ne 'user')
     if ($guardMain -and (Test-PrlManualStop)) {
         Set-PrlManualStopResult $result
         Save-PrlResult $result
         return $result
     }
-    if (Test-PrlDevWatchActive) {
+    $devWatchCheckCmd = Get-Command Test-PrlDevWatchActive -ErrorAction SilentlyContinue
+    $devWatchActive = if ($null -ne $devWatchCheckCmd -and $devWatchCheckCmd.Parameters.ContainsKey('ServiceIds')) {
+        Test-PrlDevWatchActive -ServiceIds $result.restartServiceIds
+    } else {
+        Test-PrlDevWatchActive
+    }
+    if ($devWatchActive) {
         $result.action = 'NOOP'; $result.ok = $true; $result.reason = 'devwatch-active'; $result.exitCode = 0
         $result.steps += [pscustomobject]@{ name='devwatch'; status='ok'; reason='devwatch-active' }
         Save-PrlResult $result
         return $result
     }
     if ($result.restartServiceIds.Count -eq 0) {
-        $result.action = 'NOOP'; $result.ok = $true; $result.reason = 'spring-without-services'; $result.exitCode = 0
+        if ($result.holdReasons.Count -gt 0) {
+            $result.action = 'NOOP'; $result.ok = $true; $result.reason = ('held:' + ($result.holdReasons[0])); $result.exitCode = 0
+            $result.steps += [pscustomobject]@{ name='hold'; status='ok'; reason=($result.holdReasons -join ';') }
+        } else {
+            $result.action = 'NOOP'; $result.ok = $true; $result.reason = 'spring-without-services'; $result.exitCode = 0
+        }
         Save-PrlResult $result
         return $result
     }
@@ -476,7 +735,9 @@ function Invoke-PortAwareReload {
                         $savedOverride = $env:AWX_RAG_FORCE_OVERRIDE_MANUAL_STOP
                         try {
                             if ($isMain -and $UseBridge) {
-                                $lr = Invoke-PrlBridge -Caller $Caller -Force:$Force
+                                $lr = Invoke-PrlBridge -Target 'main' -Caller $Caller -Force:$Force
+                            } elseif ($fn -eq 'Invoke-SpringDevLane') {
+                                $lr = Invoke-SpringDevLane -Impact $impact -DryRun:$false -Caller $Caller -Force:$Force
                             } else {
                                 if ($isMain) {
                                     $env:AWX_CALLER = $Caller
@@ -541,8 +802,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     $request = @{
         Paths=$Paths; FromPending=$FromPending; Owner=$Owner; Reason=$Reason; DryRun=$DryRun
         NoSmoke=$NoSmoke; SkipBuildIfFresh=$SkipBuildIfFresh; ManualStopGuard=$ManualStopGuard
-        UseBridge=$UseBridge; Force=$Force
+        UseBridge=$UseBridge; Force=$Force; AllowMainRestart=$AllowMainRestart
+        DeploymentEvidence=$DeploymentEvidence; RequireExplicitMainIntent=(-not $DryRun)
     }
+    if ($Target) { $request.Target = $Target }
     if ($Caller) { $request.Caller = $Caller }
     $res = Invoke-PortAwareReload @request
     Write-PrlLifecycleAudit $res

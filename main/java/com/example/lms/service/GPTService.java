@@ -32,7 +32,7 @@ public class GPTService {
     private final CurrentModelRepository currentRepo;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    @Value("${openai.api.url}")
+    @Value("${openai.api.url:}")
     private String apiUrl;
 
     // Resolve the API key from configuration or environment.  Prefer the
@@ -62,8 +62,11 @@ public class GPTService {
     }
 
     public String chatCompletion(String prompt, String overrideModel) throws Exception {
-        String modelToUse = pickModel(overrideModel);
         String normalizedApiKey = requireOpenAiApiKey();
+        if (apiUrl == null || apiUrl.isBlank()) {
+            throw new IllegalStateException("OpenAI completion endpoint is not configured");
+        }
+        String modelToUse = pickModel(overrideModel);
         log.info("[GPTService] requesting completion modelHash={} modelLength={}",
                 SafeRedactor.hashValue(modelToUse), lengthOf(modelToUse));
 

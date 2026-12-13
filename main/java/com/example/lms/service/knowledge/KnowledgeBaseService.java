@@ -238,4 +238,11 @@ public interface KnowledgeBaseService {
      */
     java.util.Optional<java.lang.Double> getConfidenceScore(String domain, String entityName);
 
+    /**
+     * Returns whether this entity currently carries an unresolved verification-needed marker.
+     */
+    default boolean isVerificationNeeded(String domain, String entityName) {
+        return false;
+    }
+
 }

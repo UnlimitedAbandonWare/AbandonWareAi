@@ -41,3 +41,18 @@ Keep each stage's proof distinct:
 4. **Remote Push**: Separate authorization boundary; never implied by local commit.
 5. **Live Runtime / Process Apply**: Long-lived JVM (`18180`) or stdio MCP servers keep old in-memory code until explicitly reloaded/restarted; verify the live process separately from disk/commit state.
 6. **Acceptance**: Focused test/verifier execution (`scripts/common_verifier.py` / independent `SOL-5` receipt) with `NOT_RUN` stated explicitly for unexecuted surfaces.
+
+## 5. Bidirectional UnlimitedAbandon DOT Relay & Adaptive Context Battery
+
+- **Single Owner per Operation**: [agy_context_sentinel.py](../../../scripts/agy_context_sentinel.py) owns native compaction `CHECKPOINT` re-anchoring; [agy_dot_relay.py](../../../scripts/agy_dot_relay.py) owns `chatgpt_dot` advisory cards, challenge linkage, and receipts; [demo1-vibe-selfask-judge-auto](../demo1-vibe-selfask-judge-auto/SKILL.md) owns unresolved conflict judgment (`<=1` recall and `<=1` decision evaluation per turn).
+- **System Isolation & Origin Boundary**: Keep `antigravity_desktop`, `chatgpt_dot` (ChatGPT UnlimitedAbandon DOT), `local_codex_dot` (local `dot`/Codex CLI), and `product_rag_memory` (`/chat` RAG) strictly separated. Per-export one-time `challengeNonce` goes only into `DOT_PASTE_PACKET.md` (`challengeSha256` in ledger); offline file imports never set `liveCrossProductVerified=true`.
+- **Live Hook Wiring & Zero-Bloat Adaptive Battery**: [agy_fleet_hook.py](../../../scripts/agy_fleet_hook.py) (`--managed-pre` and `--register-stop`) invokes [agy_dot_relay.py](../../../scripts/agy_dot_relay.py) under a `0.35s` fail-open lock budget and pure-Python `.git/HEAD` anchor:
+  - Steady healthy turns emit **0 added bytes**; deltas (`<=1,199B` combined) fire only on compaction, context shortage/session switch, or unapplied `FRESH` DOT advisories.
+  - Session switches preserve 5 verified continuity fields (`taskId`, `goal`, `allowedPaths`, `verifiedCheckoutAnchor`, `latestVerifiedCheckpoint`) plus `scopeState=="current"` commit experiences (`commit`, `pattern`, `failedApproach`), without evicting older `FRESH` goal-compatible memories when a newer sibling drifts.
+  - `--register-stop` idempotently refreshes `agy_to_dot_outbound.card.json` (`<=1,599B`) and `DOT_PASTE_PACKET.md` only after verified task receipts advance the watermark.
+
+## 6. Conditional 3-Stage Recall, Directive Guardrail & 5-Store Roles
+
+- **3-Stage Recall (`scripts/conditional_memory_router.py`)**: Stage 1 checks scope/Git origin/leases/`C1..C7` (`0` scans when clean); Stage 2 retrieves `CDR` (`CURRENT`/`DRIFT`), `HK-*`, `CGP-*`, `CE-*`; Stage 3 reconciles Codex+AGY+GitHub (`agy_turn_cockpit(focus="recall:<q>")`).
+- **Directive Correction & 9Q Self-Ask (`scripts/conditional_change_guardrail.py`, `scripts/dot_brief_check.py`)**: Outputs `NORMAL_EXECUTION` / `CONDITIONAL_CORRECTION` / `PARTIAL_HOLD` (`continuableLanes`) + `SCOPED_4Q`/`FULL_9Q` (`focus="guard:check:<q>"`).
+- **5-Store Boundary**: `Memory` (criteria) · `Skill` (procedures) · `Project Rules` (constraints) · `GitHub` (commits/metrics) · `Session Log` (unverified).

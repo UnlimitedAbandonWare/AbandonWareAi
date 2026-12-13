@@ -99,7 +99,7 @@ public class LangChainConfig {
     // intentionally
     // disallowed to enforce explicit configuration and avoid leaking secrets via
     // env vars.
-    @Value("${openai.api.key}")
+    @Value("${openai.api.key:}")
     private String openAiKey;
     @Value("${openai.chat.model:${llm.chat-model:gemma4:26b}}")
     private String chatModelName;
@@ -107,15 +107,6 @@ public class LangChainConfig {
     private double chatTemperature;
     @Value("${openai.timeout-seconds:60}")
     private long openAiTimeoutSec;
-
-    @Value("${pinecone.api.key}")
-    private String pcKey;
-    @Value("${pinecone.environment}")
-    private String pcEnv;
-    @Value("${pinecone.project.id}")
-    private String pcProjectId;
-    @Value("${pinecone.index.name}")
-    private String pcIndex;
 
     @Value("${embedding.model:${pinecone.embedding-model:text-embedding-3-small}}")
     private String embeddingModelName;

@@ -99,6 +99,7 @@ class DynamicRagEndToEndMatrixTest {
         var different = new ChatWebRetrievalStep.Request(changed, List.of(changed), 4, 21L, hints,
                 allowWeb, false, null, false, false);
         assertThat(ChatWebRetrievalStep.run(different, hybrid, null, web, () -> false)).containsExactly(fresh);
+        verify(web).hydratePublisherPassage(eq(changed), eq(List.of(fresh)), anyLong(), eq(hints));
         assertThat(TraceStore.getLong("rag.dynamic.searchCalls")).isEqualTo(1L);
     }
 

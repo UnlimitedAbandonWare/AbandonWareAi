@@ -392,7 +392,10 @@ def evaluate_synergy_combinations() -> list[dict[str, Any]]:
 def record_agy_stop_receipt(root: Path, raw_stdin: bytes) -> dict[str, Any]:
     """Bounded fail-soft Stop hook bridge recording redacted AGY session health for selfimprove."""
     out_dir = root / "var" / "selfimprove"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return {"ok": False}
     conv_id = "unspecified"
     inv_num = 0
     if raw_stdin:
@@ -400,8 +403,8 @@ def record_agy_stop_receipt(root: Path, raw_stdin: bytes) -> dict[str, Any]:
             ev = json.loads(raw_stdin.decode("utf-8", errors="replace"))
             if isinstance(ev, dict):
                 conv_id = str(ev.get("conversationId") or ev.get("session_id") or "unspecified")
-                inv_num = int(ev.get("invocationNum") or 0)
-        except (ValueError, TypeError):
+                inv_num = max(0, min(1_000_000, int(ev.get("invocationNum") or 0)))
+        except (ValueError, TypeError, OverflowError):
             pass
     payload = {
         "schema": "awx.agy-selfimprove-stop.v1",

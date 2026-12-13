@@ -24,7 +24,11 @@ from cli_subagent_interface import ErrorClass, TERMINAL_RUN_STATES  # noqa: E402
 
 DEFAULT_STORE = REPO_ROOT / "var" / "central-coord"
 ACTIVE_OR_UNKNOWN_STATES = frozenset({"RESERVED", "PENDING", "DISPATCHING", "RUNNING", "DELIVERY_UNKNOWN", "REMOTE_STATE_UNKNOWN"})
-ALLOWED_COMMANDERS = frozenset({"antigravity", "codex", "sol", "agy-01", "codex-01", "codex-02", "codex-03"})
+ALLOWED_COMMANDERS = frozenset(
+    {"antigravity", "codex", "sol"}
+    | {f"agy-{i:02d}" for i in range(1, 13)}
+    | {f"codex-{i:02d}" for i in range(1, 13)}
+)
 
 
 def _utc_now() -> str:
@@ -35,17 +39,26 @@ def _runs_file(store_dir: Path) -> Path:
     return Path(store_dir) / "commander-runs.json"
 
 
-def _load_runs(store_dir: Path) -> dict[str, Any]:
+def _load_runs_checked(store_dir: Path) -> tuple[dict[str, Any] | None, str]:
     fp = _runs_file(store_dir)
     if not fp.is_file():
-        return {"schemaVersion": "awx.commander-runs.v1", "runs": {}}
+        return {"schemaVersion": "awx.commander-runs.v1", "runs": {}}, ""
     try:
         doc = json.loads(fp.read_text(encoding="utf-8-sig"))
-        if isinstance(doc, dict) and isinstance(doc.get("runs"), dict):
-            return doc
+        if (
+            isinstance(doc, dict)
+            and isinstance(doc.get("runs"), dict)
+            and all(isinstance(k, str) and isinstance(v, dict) for k, v in doc["runs"].items())
+        ):
+            return doc, ""
     except (OSError, ValueError):
         pass
-    return {"schemaVersion": "awx.commander-runs.v1", "runs": {}}
+    return None, "ledger_unreadable"
+
+
+def _load_runs(store_dir: Path) -> dict[str, Any]:
+    doc, _err = _load_runs_checked(store_dir)
+    return doc if doc is not None else {"schemaVersion": "awx.commander-runs.v1", "runs": {}}
 
 
 def _save_runs(store_dir: Path, doc: dict[str, Any]) -> None:
@@ -87,7 +100,9 @@ def begin_commander_run(
         changed = coord.reap_stale(coord_doc)
         if changed.get("claimsReaped") or changed.get("portAuthReaped"):
             store.save(coord_doc)
-        ledger = _load_runs(store_dir)
+        ledger, load_err = _load_runs_checked(store_dir)
+        if ledger is None:
+            return {"ok": False, "errorClass": ErrorClass.SCOPE_CONFLICT.value, "reason": load_err}
         runs = ledger["runs"]
 
         # 1. Block duplicate workIdentity if any active/unconfirmed run exists (even with replaces_run_id).
@@ -174,7 +189,9 @@ def finish_commander_run(
     norm_state = str(state or "FAILED").upper()
     store = coord.Store(store_dir)
     with store.mutex():
-        ledger = _load_runs(store_dir)
+        ledger, load_err = _load_runs_checked(store_dir)
+        if ledger is None:
+            return {"ok": False, "reason": load_err}
         row = ledger["runs"].get(run_id)
         if not isinstance(row, dict):
             return {"ok": False, "reason": "run_id_not_found"}

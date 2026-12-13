@@ -69,8 +69,8 @@
 정본 구현: `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py` + `scripts/devin_orch_router.py`(`infer_difficulty`/`recommend_model`/`route_task`/`classify_failure_action`). `devin_fleet_orchestrate.py validate|launch --auto-route`와 `finalize --sol-digest`가 이 표를 적용한다.
 
 ### F1. Task-Nature × Difficulty × Priority → 모델
-- **SWE-2.1 Max 무료 프로모션 기간(~`2026-12-09 17:00 KST`, `paidFallback=false`)**: 탐색·웹검색·원인추적·구현·테스트·보고 전 작업의 기본 Devin 모델은 **`swe-2-1-max`** (`reasoningEffort=max`, `devin models list` Free 확인 필수, 최대 20기). Ultrafast(`*-lightning`) 및 Cloud(`--cloud`) 세션과 유료 자동 폴백은 차단한다. 만료 24시간 전 알림 후 만료 시 공식 정책 재확인 전까지 중단한다.
-- **계정별 무료 자격**. 현재 선택기의 `Free` 표시와 실제 차감 증거를 함께 기록한다. 공개 프로모션과 계정 표시가 다르면 `managedLocalModel.accountFreeEvidence`에서 모델별로 확인한다. 동일 계정·모델의 정밀 일간/주간 카운터, 정산된 추가 비용, 공급자의 추가 과금 차단, 확인 영수증과 재검토 시각이 확보되면 재배정을 허용한다. 과거 종료일 뒤에도 최신 검증으로 재등록할 수 있다. 차감 또는 과금이 관측되면 해당 모델의 무료 배정만 중단한다.
+- **SWE-2.1 Max** — 기본 모델 `swe-2-1-max` (`reasoningEffort=max`), 관리 풀 상한 20기. Pro·Max·Teams의 Desktop·CLI 표준 모델은 공식 문서상 종료일 공지 없이 Free다. 12월 9일 17:00 KST는 체험 플랜 기한이다. Cloud·Ultrafast·유료·다른 모델로의 자동 전환은 차단한다. [Devin 모델 가격표](https://docs.devin.ai/desktop/models#pricing)
+- **계정별 무료 자격** — 실행 전에 `swe21_policy.py`로 현재 실행 계정의 적격 플랜과 정확한 `swe-2-1-max`의 `cost_tier=Free`를 확인한다. 부적격·미확인·과금 관측 시 해당 실행을 보류한다. 별도 검증이 필요한 모델의 계정 영수증은 기존 `accountFreeEvidence` 기준을 따른다. 실제 사용량과 정산은 카탈로그 자격과 별도로 기록한다. 공급자 한도는 기존 대기·복구로 처리하고 동일한 401/403/429 요청을 재실행하지 않는다.
 - **용량과 재시도**. 계정 전체 복구 중에는 일반 신규 시작을 0으로 본다. 모델별 제한이 확인되면 조건을 충족한 다른 모델을 신규 작업에 배정할 수 있다. 이미 401/403/429를 받은 실행은 원래 ID로 상태를 회수한다.
 
 | 작업 성격 | difficulty | priority | 실행 배정 |
@@ -80,7 +80,7 @@
 | P0 critical/blocker 또는 high 난이도 편집 | high | P0 | SOL 6.2 판단, Free 디스패처의 현재 입장 한도 내 실행 |
 | 복합 편집·Java/빌드/오케스트레이터 경로(≥2 allowed_paths 또는 heavy path) | high | any | SOL 6.2 통합, 파일이 겹치지 않는 작업을 관리형 큐에 배정 |
 | Codex 소스 품질·핵심 아키텍처·독립 검수·설계 | — | — | Codex SOL 6.2 `gpt-6.2-sol` |
-| task `model` 필드 명시 | — | — | 현재 관리형 Free 모델만 허용. 만료 또는 권한 불명은 신규 실행 보류 |
+| task `model` 필드 명시 | — | — | 현재 관리형 Free 모델만 허용. 현재 계정 자격 또는 정확한 Free 티어가 미확인이면 신규 실행 보류 |
 
 - difficulty 추론 순서: `difficulty` 명시값(low/medium/high) > access `read*` → low > allowed_paths ≥2 또는 heavy(`.java`·`main/java/`·`pom.xml`·`build.gradle`·`devin_dispatch`·`devin_sub`·`central_exec_coordinator`·`orchestrate`) → high > 전부 문서/설정(`.md`/`.txt`/`.yaml`·`docs/`·`.agents/`) → low > else medium.
 - priority 정규화: `P0..P3`·`critical/high/normal(medium)/low`·`0..9` → `0..9` (edit P1, read-only P2).

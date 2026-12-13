@@ -488,7 +488,7 @@ def dispatcher_sprint_cap(*, now: Optional[dt.datetime] = None, host_healthy: bo
         limits = _dispatch_snapshot(DISPATCH_DIR / "ratelimit-cooldown.json", optional=True)
         recovery = _dispatch_snapshot(DISPATCH_DIR / "recovery-drain.json", optional=True)
         model, free_until = managed_model_settings(config_file)
-        if model is None or free_until is None or now >= free_until:
+        if model is None or (free_until is not None and now >= free_until):
             return 0, "free-model-unverified"
         if limits.get("stateUnconfirmed") or limits.get("authHold"):
             return 0, "dispatcher-state-held"

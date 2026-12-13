@@ -1,6 +1,7 @@
 """Emit bounded Antigravity fleet instructions at startup and managed turns."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -16,7 +17,17 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import central_exec_coordinator as coord  # noqa: E402
-from agy_native_policy import CARBON, HYDROGEN, evaluate_native_policy  # noqa: E402
+from agy_native_policy import (  # noqa: E402
+    CARBON,
+    HYDROGEN,
+    NEON_EXCLUDED_TAG,
+    OBSERVATION_SOURCES,
+    capture_current_observation,
+    evaluate_native_policy,
+    extract_envelope_model_selection,
+    extract_transcript_model_signals,
+    normalize_native_model_selection,
+)
 from demo1_vibe_skill_router import credential_intake_context  # noqa: E402
 from task_completion_gate import agy_intake_event, agy_key  # noqa: E402
 
@@ -31,6 +42,7 @@ OPT_OUT = re.compile(r"\[(?:no-auto|no-devin)\]|\b(?:no|without)\s+(?:devin|dele
                      r"\b(?:do\s+not|don't|never)\s+(?:delegate|dispatch|use\s+devin)\b", re.I)
 PROMPT_BUDGET_BYTES = 12 * 1024
 MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES = 128 * 1024
+HYDROGEN_SUBDEALER_PROMPT_BUDGET_BYTES = MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES // 4
 HOOK_DEDUPE_TTL_SEC = 3.0
 YIELD_INVOCATION = 3
 LOW_ADVISORY_YIELD_INVOCATION = 5
@@ -51,8 +63,10 @@ SUPPORT_SCOPE = re.compile(
 SUPPORT_EXCLUSION = re.compile(
     r"\b(?:production|deploy\w*|delet\w*|secret\w*|credential\w*|oauth|auth|security|billing|"
     r"database|migrat\w*|(?:product|application)\s+(?:source|code)|repo-wide|cross-service|"
-    r"fleet|delegate|dispatch)\b|\b(?:rewrite|refactor|rebuild)\b.{0,25}\b(?:all|every|entire|multiple)\b|"
+    r"fleet|delegate|dispatch|change\s*challenger)\b|\b(?:rewrite|refactor|rebuild)\b.{0,25}\b(?:all|every|entire|multiple)\b|"
     r"\b(?:main[\\/](?:java|resources)|src[\\/]test[\\/]java)[\\/]|"
+    r"\bSOL\s*6\.[12]\b|(?:Devin|데빈)\s*\d+\s*개?|(?:Carbon|카본)\s*(?:중심|지휘|총괄)|"
+    r"성능\s*증폭|캠페인|오케스트레이터|(?:적재적소에\s*)?배치하고\s*지휘|배정[·,\s]*회수[·,\s]*검증|병렬\s*(?:배치|출격|지휘)|"
     r"운영\s*배포|삭제|비밀|인증|권한\s*확대|(?:제품|애플리케이션)\s*(?:소스|코드)|"
     r"(?:모든|여러).{0,30}(?:재작성|재구현|리팩터링|다시\s*(?:구현|작성))|"
     r"(?:전체|전부)\s*(?:코드|저장소|서비스|재구현|다시\s*(?:구현|작성))|대규모|위임|출격", re.I)
@@ -116,8 +130,8 @@ ULTRA_TEXT_HINT = _UltraTextHintMatcher()
 DEFAULT_AGY_MARKS = Path.home() / "grokbot-tools" / "toolkit-targeter" / "state" / "agy-desktop-workspaces"
 ULTRA_ROLES = frozenset({
     "all-rounder", "commander", "main-orchestrator", "main-dealer",
-    "carbon-commander", "agy-carbon",
-    "agy-main", "agy-01", "agy-02", "agy-03", "agy-04", "agy-05",
+    "carbon-commander", "agy-carbon", "agy-main",
+    *(f"agy-{i:02d}" for i in range(1, 13)),
 })
 MAIN_ORCHESTRATOR_MODES = frozenset({"main", "agy-main", "continuous", "main-orchestrator", "main-dealer"})
 
@@ -213,7 +227,17 @@ def _cli_prehook_duplicate(root: Path, event: dict, *, ttl_sec: float = HOOK_DED
         return False
     from awx_auto_trigger_engine import dedupe_hook_fire
     p_hash = hashlib.sha256(prompt.encode("utf-8", "ignore")).hexdigest()[:24]
-    return dedupe_hook_fire(root, "agy-cli-pre", conv, f"{inv}:{p_hash}", ttl_sec=ttl_sec, now_fn=now_fn)
+    stamp = f"{inv}:{p_hash}"
+    # The client may attach a terminal status to an already observed invocation.
+    if any(event.get(k) for k in ("failureClass", "httpStatus", "terminationReason", "statusCode", "reasonCode")):
+        try:
+            from agy_dot_relay import desktop_failure
+            kind = desktop_failure(event)
+            if kind:
+                stamp += f":{kind}"
+        except ImportError:
+            pass
+    return dedupe_hook_fire(root, "agy-cli-pre", conv, stamp, ttl_sec=ttl_sec, now_fn=now_fn)
 
 SUPPORT_MESSAGE = (
     "Handle the authorized MCP, tool, or owned local-server task directly. "
@@ -306,14 +330,14 @@ def _session_once_reserved(root: Path, event: dict, conv_id: str, slot: str, pro
     once_dir = root / "var" / "agy-hook-dedupe" / "session-once"
     lock_store = coord.Store(once_dir / ".lock")
     rec_path = once_dir / f"{conv_id.lower()}.json"
-    token = f"{slot}:{prompt_hash}"
+    reservation_key = f"{slot}:{prompt_hash}"
     try:
         with lock_store.mutex():
             doc = json.loads(rec_path.read_text(encoding="utf-8")) if rec_path.is_file() else {"seen": []}
             seen = list(doc.get("seen") or []) if isinstance(doc, dict) else []
-            if token in seen:
+            if reservation_key in seen:
                 return True
-            seen.append(token)
+            seen.append(reservation_key)
             rec_path.parent.mkdir(parents=True, exist_ok=True)
             rec_path.write_text(json.dumps({"seen": seen[-64:]}, ensure_ascii=True), encoding="utf-8")
             return False
@@ -361,6 +385,83 @@ def _try_checkpoint_reanchor(root: Path, event: dict, stem: str) -> dict | None:
     return None
 
 
+def _compose_dot_relay_pre_step(
+    root: Path,
+    event: dict,
+    *,
+    stem: str,
+    conv_id: str,
+    is_post_compaction: bool,
+    context_shortage: bool,
+    existing_bytes: int = 0,
+) -> dict | None:
+    """Selectively attach <=1,199B total DOT relay delta on bound turns; returns None (0 added bytes) on steady healthy turns."""
+    try:
+        import agy_dot_relay as adr
+        remaining = adr.MAX_HOOK_DELTA_BYTES - max(0, int(existing_bytes))
+        if remaining < 180:
+            return None
+        store = Path(str(event["dotRelayStore"])) if event.get("dotRelayStore") else None
+        pressure = "SHORTAGE" if context_shortage else str(event.get("contextPressure") or "LOW")
+        # An empty relay has no advisory on a steady turn. Avoid scanning every intent.
+        if (not is_post_compaction and not event.get("isSessionSwitch")
+                and pressure.upper() not in ("HIGH", "SHORTAGE", "CONTAMINATED")
+                and (store is None or (store.is_absolute() and len(store.drive) <= 2))
+                and not (adr.resolve_relay_store(root, store) / "ledger.json").is_file()):
+            return None
+        binding = adr.resolve_trusted_task_binding(root, event, stem=stem)
+        if binding is None:
+            return None
+        delta = adr.select_preinvocation_restoration(
+            root,
+            store_dir=store,
+            task_id=binding["taskId"],
+            goal=binding["goal"],
+            context_pressure=pressure,
+            is_post_compaction=is_post_compaction,
+            is_session_switch=bool(event.get("isSessionSwitch")),
+            conversation_id=conv_id,
+            max_bytes=remaining,
+            lock_timeout_sec=adr.HOOK_LOCK_BUDGET_SEC,
+        )
+        if not delta or not delta.get("ephemeralMessage"):
+            return None
+        d_key = str(delta.get("deliveryKey") or "")
+        if d_key and STRICT_UUID_RE.fullmatch(conv_id):
+            if _session_once_reserved(root, event, conv_id, f"dot-relay:{d_key}", d_key):
+                return None
+        return {"ephemeralMessage": str(delta["ephemeralMessage"])}
+    except Exception:
+        return None
+
+
+def _try_dot_relay_stop_checkpoint(root: Path, stop_ev: dict) -> dict | None:
+    """Fail-open (<200ms) Stop-hook checkpoint & DOT_PASTE_PACKET refresh for verified tasks."""
+    if os.environ.get("AWX_AGY_WORKER_ORIGIN") == "devin" or os.environ.get("AWX_AUTO_TRIGGER_DISABLE") == "1":
+        return None
+    if any(str(os.environ.get(k) or "").strip() not in ("", "0") for k in ("AWX_AUTO_ROUTE_DEPTH", "DEVIN_SUB_DEPTH", "CODEX_LOOP_ID")):
+        return None
+    stop_text = str(stop_ev.get("lastUserInput") or stop_ev.get("prompt") or "")
+    if OPT_OUT.search(stop_text):
+        return None
+    try:
+        import agy_dot_relay as adr
+        if adr.desktop_failure(stop_ev):
+            adr.desktop_cycle(root, stop_ev, stop=True)
+            return None
+        if PROVIDER_DENIAL.search(stop_text):
+            return None
+        return adr.refresh_outbound_checkpoint_fast(
+            root,
+            stop_ev,
+            store_dir=Path(str(stop_ev["dotRelayStore"])) if stop_ev.get("dotRelayStore") else None,
+            cards_dir=Path(str(stop_ev["dotRelayCardsDir"])) if stop_ev.get("dotRelayCardsDir") else None,
+            time_budget_ms=200,
+        )
+    except Exception:
+        return None
+
+
 def _bounded_support(text: str, event: dict, yield_invocation: int) -> bool:
     return bool(
         yield_invocation == YIELD_INVOCATION and SUPPORT_SCOPE.search(text)
@@ -380,12 +481,191 @@ def _explicit_codex_support(text: str, event: dict) -> bool:
             or _low_advisory_opt_in(text, event))
 
 
+def _canonical_brain_root() -> Path:
+    return (Path.home() / ".gemini" / "antigravity" / "brain").resolve()
+
+
+def _resolve_session_model_signals(root: Path, event: dict, raw_prompt: str) -> tuple[str | None, str | None]:
+    """Resolve non-spoofable selected and observed runtime models from canonical verified Desktop signals."""
+    selected: str | None = None
+    observed: str | None = None
+    conv_id = str(event.get("conversationId") or "").strip().lower()
+    t_raw = str(event.get("transcriptPath") or "").strip()
+    t_path: Path | None = None
+    ws = event.get("workspacePaths")
+    try:
+        canon_root = root.resolve()
+        same_ws = isinstance(ws, list) and any(
+            Path(str(p)).resolve() == canon_root for p in ws if isinstance(p, str) and p.strip()
+        )
+    except OSError:
+        same_ws = False
+    if STRICT_UUID_RE.fullmatch(conv_id) and same_ws:
+        try:
+            expected_canon = (_canonical_brain_root() / conv_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
+            cand = Path(t_raw).resolve() if t_raw else expected_canon
+        except OSError:
+            expected_canon = None
+            cand = None
+        if (
+            cand is not None
+            and expected_canon is not None
+            and cand == expected_canon
+            and _safe_dir_chain(cand.parent)
+            and _plain_regular_or_dir(cand, False)
+        ):
+            t_path = cand
+    if t_path is not None:
+        tsig = extract_transcript_model_signals(t_path)
+        selected = tsig.get("selectedModel")
+        observed = tsig.get("observedModel")
+
+    env_sel = normalize_native_model_selection(os.environ.get("AWX_AGY_SELECTED_MODEL"))
+    explicit_sel: str | None = env_sel
+    if explicit_sel is None:
+        for raw_val in (event.get("selectedModel"), event.get("modelSelection")):
+            norm = normalize_native_model_selection(raw_val)
+            if norm is not None:
+                explicit_sel = norm
+                break
+    explicit_obs: str | None = None
+    for raw_obs in (event.get("observedModel"), event.get("runtimeModel")):
+        norm_obs = normalize_native_model_selection(raw_obs)
+        if norm_obs is not None:
+            explicit_obs = norm_obs
+            break
+    # Canonical Brain transcript signals win over unverified event fields; explicit env override still applies.
+    if observed is None and explicit_obs is not None:
+        observed = explicit_obs
+    if env_sel is not None:
+        selected = env_sel
+    elif selected is None and explicit_sel is not None:
+        selected = explicit_sel
+    return selected, observed
+
+
+def _auto_freeze_active_agy_campaigns(
+    root: Path,
+    event: dict,
+    sel_model: str | None,
+    obs_model: str | None,
+    conv_id: str,
+    *,
+    user_text: str = "",
+    manifest: Path | None = None,
+    eval_obs: Any = None,
+    now: datetime | None = None,
+    obs_now: bool = False,
+) -> list[str]:
+    """Automatically initiate and freeze AWAITING_ACK handoffs to Codex on bound active Antigravity campaigns."""
+    try:
+        is_live_repo = root.resolve() == ROOT.resolve()
+    except OSError:
+        return []
+    target_cid = str(event.get("campaignId") or "").strip()
+    if is_live_repo and not target_cid and not STRICT_UUID_RE.fullmatch(conv_id) and event.get("autoFreezeCampaigns") is not True:
+        return []
+    campaigns_dir = root / "data" / "agent-handoff" / "agy-campaigns"
+    if not _plain_regular_or_dir(campaigns_dir, True):
+        return []
+    try:
+        import agy_campaign_command as campaign_cmd
+        import agy_continuous_engine as ace
+    except Exception:
+        return []
+    now_ts = now or datetime.now(timezone.utc)
+    is_one_shot = obs_now
+    if isinstance(eval_obs, dict) and eval_obs.get("source") in OBSERVATION_SOURCES:
+        obs = dict(eval_obs)
+        if sel_model and "selectedModel" not in obs:
+            obs["selectedModel"] = sel_model
+        if obs_model and "observedModel" not in obs:
+            obs["observedModel"] = obs_model
+        if "observedAtUtc" not in obs and "validUntilUtc" not in obs:
+            obs = capture_current_observation(obs, now=now_ts)
+            is_one_shot = True
+    else:
+        picker: dict[str, str] = {"source": "official-picker"}
+        if sel_model:
+            picker["selectedModel"] = sel_model
+        if obs_model:
+            picker["observedModel"] = obs_model
+        obs = capture_current_observation(picker, now=now_ts)
+        is_one_shot = True
+
+    sentinel_cid = ""
+    if STRICT_UUID_RE.fullmatch(conv_id):
+        sfile = root / "var" / "agy-context-sentinel" / f"agy-{conv_id.lower()[:12]}" / "sentinel.json"
+        if _plain_regular_or_dir(sfile, False):
+            try:
+                sentinel_cid = str(json.loads(sfile.read_text(encoding="utf-8")).get("campaignId") or "").strip()
+            except Exception:
+                sentinel_cid = ""
+    prompt_cids = set(re.findall(r"\bcampaign:([A-Za-z0-9][A-Za-z0-9_-]{0,39})\b", user_text or ""))
+    manifest_resolved = manifest.resolve() if manifest is not None and manifest.exists() else None
+
+    active_candidates: list[tuple[Path, Any, dict]] = []
+    bound_candidates: list[tuple[Path, Any, dict]] = []
+    raw_dirs = [campaigns_dir / target_cid] if target_cid else sorted(campaigns_dir.iterdir())
+    for cdir in raw_dirs:
+        if not _plain_regular_or_dir(cdir, True) or not (cdir / "campaign.json").is_file():
+            continue
+        try:
+            store = ace.CampaignStore(cdir.name, campaigns_root=campaigns_dir)
+            doc = store.load()
+            if doc.get("status") != "ACTIVE" or doc.get("executionOwner") != "agy":
+                continue
+            active_candidates.append((cdir, store, doc))
+            doc_conv = str(doc.get("conversationId") or "").strip().lower()
+            wave_match = bool(
+                manifest_resolved is not None
+                and any(
+                    w.get("progressManifest") and Path(str(w["progressManifest"])).resolve() == manifest_resolved
+                    for w in (doc.get("waves") or []) if isinstance(w, dict)
+                )
+            )
+            if (
+                bool(target_cid and cdir.name == target_cid)
+                or cdir.name in prompt_cids
+                or (sentinel_cid and cdir.name == sentinel_cid)
+                or (conv_id and doc_conv and doc_conv == conv_id.lower())
+                or wave_match
+            ):
+                bound_candidates.append((cdir, store, doc))
+        except Exception:
+            continue
+
+    if bound_candidates:
+        chosen = bound_candidates
+    elif not is_live_repo and len(active_candidates) == 1 and not active_candidates[0][2].get("conversationId"):
+        chosen = active_candidates
+    else:
+        return []
+
+    frozen: list[str] = []
+    for cdir, store, doc in chosen:
+        try:
+            commit = str(event.get("remoteCommit") or ace.current_head(root) or doc.get("baseCommit") or "")
+            if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+                continue
+            res = campaign_cmd.request_handoff(
+                store, obs, repo_root=root, remote_commit=commit, now=now_ts, observed_now=is_one_shot,
+            )
+            ho = res.get("handoff")
+            if isinstance(ho, dict) and ho.get("status") == "AWAITING_ACK":
+                frozen.append(f"{cdir.name}:{str(ho.get('id') or '')[:12]}")
+        except Exception:
+            continue
+    return frozen
+
+
 def _native_policy_hint(policy: dict) -> str:
     model = {CARBON: "Carbon", HYDROGEN: "Hydrogen"}.get(policy["requestedModel"], "Codex Desktop")
     remaining = policy["remainingPct"]
     quota = "unknown" if remaining is None else f"{remaining:g}% observed"
     hydrogen = "" if policy["hydrogenAllowed"] else " Pause new Hydrogen work."
-    return f" Native preference: {model} (quota {quota}). Confirm in the official client.{hydrogen}"
+    neon = " Neon is forbidden across all assignment, fallback and escalation paths." if policy.get("neonExcluded") else ""
+    return f" Native preference: {model} (quota {quota}). Confirm in the official client.{hydrogen}{neon}"
 
 
 def managed_pre(root: Path, event: dict) -> dict:
@@ -417,45 +697,131 @@ def managed_pre(root: Path, event: dict) -> dict:
     codex_support = _explicit_codex_support(user_text, event)
     agy_owned = _manifest_owned_by_agy(manifest) if manifest_exists else not codex_support
     current_owner = "agy" if agy_owned else "codex"
+    sel_model, obs_model = _resolve_session_model_signals(root, event, text)
+    preset_kw = getattr(evaluate_native_policy, "keywords", None)
+    preset_now = preset_kw.get("now") if isinstance(preset_kw, dict) else None
+    now_utc = preset_now or datetime.now(timezone.utc)
+    raw_obs_ev = event.get("nativeUsageObservation")
+    obs_now = False
+    if (
+        isinstance(raw_obs_ev, dict)
+        and raw_obs_ev.get("source") in OBSERVATION_SOURCES
+        and "observedAtUtc" not in raw_obs_ev
+        and "validUntilUtc" not in raw_obs_ev
+        and event.get("nativeObservedNow") is not False
+    ):
+        eval_obs = capture_current_observation(raw_obs_ev, now=now_utc)
+        obs_now = True
+    else:
+        eval_obs = raw_obs_ev
+    extra_eval_kw = (
+        {"observed_now": True, **({} if preset_now is not None else {"now": now_utc})}
+        if obs_now else {}
+    )
     policy = evaluate_native_policy(
-        event.get("nativeUsageObservation"), current_commander=current_owner, bounded_work=bounded_work,
+        eval_obs,
+        current_commander=current_owner,
+        bounded_work=bounded_work,
+        selected_model=sel_model,
+        observed_model=obs_model,
+        **extra_eval_kw,
     )
     transfer = current_owner == "agy" and policy["recommendedCommander"] == "codex"
     pause_hydrogen = policy["reason"] == "shared_gemini_exhausted"
-    if (transfer or pause_hydrogen) and not (PROVIDER_DENIAL.search(text) or OPT_OUT.search(text)):
+    if PROVIDER_DENIAL.search(text):
+        # A quoted status must neither create a stop nor mask a structured one.
+        # Use the same bound journal path as Stop, without publishing a card.
+        _try_dot_relay_stop_checkpoint(root, {**event, "lastUserInput": text})
+        return {"injectSteps": [{"ephemeralMessage":
+                "Do not replay 401/403/429. Keep the original receipt and report the blocked connection to Codex."}]} if invocation == 0 else {}
+    if OPT_OUT.search(text):
+        return {}
+    if (pause_hydrogen or invocation == 0 or event.get("isSessionSwitch") or eval_obs or
+            any(event.get(k) for k in ("failureClass", "httpStatus", "terminationReason", "statusCode", "reasonCode"))):
+        failure = None
+        try:
+            import agy_dot_relay as adr
+            failure = adr.desktop_failure(event)
+            notice = adr.desktop_cycle(root, event, policy=policy, observation=eval_obs, observed_now=obs_now)
+            if notice and not transfer and not pause_hydrogen:
+                key_hash = hashlib.sha256(notice.encode()).hexdigest()[:24]
+                if not _session_once_reserved(root, event, conv_id, "desktop-resume", key_hash):
+                    return {"injectSteps": [{"ephemeralMessage": notice}]}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError):
+            pass  # A damaged local hint cannot interrupt the native policy or campaign handoff.
+        if failure in ("AUTH", "ACCESS", "RATE_LIMIT", "QUOTA"):
+            return {"injectSteps": [{"ephemeralMessage":
+                    f"{failure}: do not replay. Keep original IDs. Continue only independent work."}]} if invocation == 0 else {}
+    hydrogen_mode = policy.get("operatingProfile") == "HYDROGEN_SUBDEALER" and policy["recommendedCommander"] == "codex"
+    if transfer or pause_hydrogen:
         if invocation != 0 and not STRICT_UUID_RE.fullmatch(conv_id):
             return {}
+        frozen = (
+            _auto_freeze_active_agy_campaigns(
+                root, event, sel_model, obs_model, conv_id,
+                user_text=user_text or text, manifest=manifest,
+                eval_obs=eval_obs, now=now_utc, obs_now=obs_now,
+            )
+            if transfer else []
+        )
         if _session_once_reserved(root, event, conv_id, policy["reason"], prompt_hash):
             return {}
-        message = (
-            f"Codex Desktop recommended ({policy['reason']}). Keep existing runs and their IDs. "
-            "Send the existing campaign handoff and confirm receipt before creating new work. "
-        )
+        freeze_note = f"Campaign handoff frozen (AWAITING_ACK: {', '.join(frozen)}). " if frozen else ""
+        if hydrogen_mode and not pause_hydrogen:
+            message = (
+                f"Hydrogen selected ({policy['reason']}; soft 0.25x Antigravity budget=32KB, observed usage first): "
+                "switch Codex Desktop to main commander and use Hydrogen selectively as auxiliary sub-dealer. "
+                "Offload parallel analysis/implementation/tests to Devin (<=20) and complex reasoning/verification "
+                f"to SOL 6.2 (standing=2, campaign<=5). Keep existing runs, IDs and handoff receipts. {freeze_note}"
+            )
+        else:
+            message = (
+                f"Codex Desktop recommended ({policy['reason']}). Keep existing runs and their IDs. "
+                f"Send the existing campaign handoff and confirm receipt before creating new work. {freeze_note}"
+            )
         return {"injectSteps": [{"ephemeralMessage": message + _native_policy_hint(policy).strip()}]}
     reanchor = _try_checkpoint_reanchor(root, event, stem)
     if reanchor is not None:
+        if not (PROVIDER_DENIAL.search(text) or OPT_OUT.search(text)):
+            used_b = len(json.dumps(reanchor, ensure_ascii=False).encode("utf-8"))
+            dot_step = _compose_dot_relay_pre_step(
+                root, event, stem=stem, conv_id=conv_id,
+                is_post_compaction=True, context_shortage=True, existing_bytes=used_b,
+            )
+            if dot_step is not None and isinstance(reanchor.get("injectSteps"), list):
+                reanchor = {"injectSteps": [*reanchor["injectSteps"], dot_step]}
         return reanchor
-    if PROVIDER_DENIAL.search(text):
-        if invocation != 0:
-            return {}
-        return {"injectSteps": [{"ephemeralMessage":
-                "Do not replay 401/403/429. Keep the original receipt and report the blocked connection to Codex."}]}
-    if OPT_OUT.search(text):
-        return {}
-    ultra_direct = current_owner == "agy" and _ultra_all_rounder_active(root, stem, text, event)
-    native_lead = current_owner == "agy"
-    effective_budget = MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES if ultra_direct else PROMPT_BUDGET_BYTES
+    ultra_direct = (
+        current_owner == "agy"
+        and policy["recommendedCommander"] == "agy"
+        and _ultra_all_rounder_active(root, stem, text, event)
+    )
+    native_lead = current_owner == "agy" and policy["recommendedCommander"] == "agy"
+    if ultra_direct:
+        effective_budget = MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES
+    elif hydrogen_mode:
+        effective_budget = HYDROGEN_SUBDEALER_PROMPT_BUDGET_BYTES
+    else:
+        effective_budget = PROMPT_BUDGET_BYTES
     mid_turn_hold = (event.get("scopeChanged") is True or event.get("authorityMismatch") is True
                      or event.get("progressLost") is True)
     forced = len(user_text.encode("utf-8")) >= effective_budget or mid_turn_hold
+
+    def _dot_only_response(shortage: bool = False) -> dict:
+        d_step = _compose_dot_relay_pre_step(
+            root, event, stem=stem, conv_id=conv_id,
+            is_post_compaction=False, context_shortage=shortage, existing_bytes=0,
+        )
+        return {"injectSteps": [d_step]} if d_step is not None else {}
+
     if forced:
         # Cap static prompt-size warnings at MAX_ADVISORY_YIELD_INVOCATION so long sessions never
         # accumulate 200+ duplicate SYSTEM_MESSAGEs (~100KB bloat in d10); mid-turn holds always fire.
         if not mid_turn_hold and invocation > MAX_ADVISORY_YIELD_INVOCATION:
-            return {}
+            return _dot_only_response(shortage=True)
         if native_lead and not mid_turn_hold:
             if invocation != 0 or _session_once_reserved(root, event, conv_id, "native-budget", prompt_hash):
-                return {}
+                return _dot_only_response(shortage=True)
             message = (
                 "Keep the Antigravity commander and existing assignments. Record the latest directive, source hashes, "
                 "results and next check in CAMPAIGN.md or the agy_context_sentinel card. Continue within current scope."
@@ -467,18 +833,23 @@ def managed_pre(root: Path, event: dict) -> dict:
             )
         else:
             message = _yield_message(stem, manifest_exists=manifest_exists)
-    elif bounded_work:
-        if invocation != 0 or _session_once_reserved(root, event, conv_id, "support-init", prompt_hash):
-            return {}
-        message = SUPPORT_MESSAGE
     elif ultra_direct:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "ultra-init", prompt_hash):
-            return {}
-        message = ("Antigravity Main Orchestrator / Ultra all-rounder active (3 commanders + 5 SOL 6.2 + <=20 Devin within 28-unit cap): "
+            return _dot_only_response()
+        sol_override = bool(
+            event.get("solCampaignOverride")
+            or re.search(r"\bsol(?:\s*6\.2)?(?:\s*thinking(?:\s*세션)?)?\s*(?:(?:x|\*)?\s*5\b|5\s*개)|\b5\s*sol\b", user_text or text, re.I)
+        )
+        sol_alloc = "campaign override: 5 SOL 6.2" if sol_override else "standing default: 2 SOL 6.2 [1 worker + 1 verifier; campaign<=5]"
+        message = (f"Antigravity Main Orchestrator / Ultra all-rounder active ({sol_alloc} + <=20 Devin within 28-unit cap): "
                    "drive continuous multi-wave patches under scoped lease, absorb Codex sub-dealer deltas, or bind/advance fleets via agy_fleet_launch.")
+    elif bounded_work:
+        if invocation != 0 or _session_once_reserved(root, event, conv_id, "support-init", prompt_hash):
+            return _dot_only_response()
+        message = SUPPORT_MESSAGE
     elif native_lead:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "native-lead", prompt_hash):
-            return {}
+            return _dot_only_response()
         hydrogen = ("Use Hydrogen for bounded independent work in the official client when available. "
                     if policy["hydrogenAllowed"] else "")
         message = (
@@ -488,21 +859,21 @@ def managed_pre(root: Path, event: dict) -> dict:
         )
     elif invocation == yield_invocation:
         if _session_once_reserved(root, event, conv_id, "codex-yield", prompt_hash):
-            return {}
+            return _dot_only_response()
         message = _yield_message(stem, manifest_exists=manifest_exists)
     elif invocation == 0:
         if _session_once_reserved(root, event, conv_id, "default-init", prompt_hash):
-            return {}
+            return _dot_only_response()
         if yield_invocation == YIELD_INVOCATION:
             message = ("For tasks needing execution across product scopes, send Codex the Orchestra task/signal, "
                        "objective, evidence and next check. Codex owns assignments and acceptance. "
                        "Bind a reviewed plan once using "
-                       "agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=2). "
+                       "agy_fleet_launch(handoff_only=true, auto_sol_fallback=true, max_sol_fallback=1). "
                        f"Reuse {stem}.fleet-progress.json. Handle small authorized support directly.")
         else:
             message = _low_advisory_message(stem, yield_invocation)
     else:
-        return {}
+        return _dot_only_response()
     if invocation == 0:
         message += _native_policy_hint(policy)
     steps: list[dict] = [{"ephemeralMessage": message}]
@@ -517,6 +888,26 @@ def managed_pre(root: Path, event: dict) -> dict:
                     steps.append(cand)
         except Exception:
             pass
+    if invocation == 0 and (
+        STRICT_UUID_RE.fullmatch(str(event.get("conversationId") or "").strip())
+        or event.get("enableGuardrail") is True
+    ):
+        try:
+            import conditional_change_guardrail as ccg
+            g_hint = ccg.evaluate_hook_guardrail(user_text or text, root=root, client="agy", max_bytes=420)
+            if g_hint:
+                g_step = {"systemMessage": {"systemMessage": g_hint}}
+                if len(json.dumps(g_step, ensure_ascii=False).encode("utf-8")) < 499:
+                    steps.append(g_step)
+        except Exception:
+            pass
+    dot_extra = _compose_dot_relay_pre_step(
+        root, event, stem=stem, conv_id=conv_id,
+        is_post_compaction=False, context_shortage=forced,
+        existing_bytes=len(json.dumps(steps, ensure_ascii=False).encode("utf-8")),
+    )
+    if dot_extra is not None:
+        steps.append(dot_extra)
     return {"injectSteps": steps}
 
 
@@ -564,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
                 stop_ev = json.loads(raw)
                 if isinstance(stop_ev, dict):
                     register_demo1_conversation_mark(ROOT, stop_ev)
+                    _try_dot_relay_stop_checkpoint(ROOT, stop_ev)
             except (OSError, TypeError, ValueError):
                 pass
         sys.stdout.write("{}")

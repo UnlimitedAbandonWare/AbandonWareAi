@@ -253,7 +253,7 @@ public class UawAutolearnProperties {
 
     public static class IdleTrigger {
         /** Enables the scheduler-driven AutoLearn trigger. Runtime gates still decide if work may start. */
-        private boolean enabled = true;
+        private boolean enabled = false;
         /** Emits MLA breadcrumbs for idle AutoLearn decision points. */
         private boolean breadcrumbEnabled = true;
 

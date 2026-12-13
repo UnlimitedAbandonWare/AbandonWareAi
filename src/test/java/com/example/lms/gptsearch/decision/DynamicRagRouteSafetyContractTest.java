@@ -3,7 +3,9 @@ package com.example.lms.gptsearch.decision;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DefinitionIntent;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.Freshness;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint;
 import com.example.lms.nlp.QueryIntentSignals;
+import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.search.TraceStore;
 import java.util.List;
 import java.util.Set;
@@ -23,6 +25,29 @@ class DynamicRagRouteSafetyContractTest {
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
+    }
+
+    @Test
+    void publicInternalGraphQuestionRequiresGraphWithoutWebSearch() {
+        var decision = decisions.decideForPublicChatSurface("이 홈페이지에서는 GraphRAG가 어떻게 작동해?", SearchMode.AUTO, 6);
+
+        assertFalse(decision.shouldSearch());
+        assertEquals(DynamicRagRoute.GRAPH_RAG, decision.route());
+        assertEquals(TriConstraint.FORBIDDEN, decision.constraintDecision().webSearchConstraint());
+        assertEquals(TriConstraint.REQUIRED, decision.constraintDecision().ragConstraint());
+        assertEquals(TriConstraint.REQUIRED, decision.constraintDecision().graphRagConstraint());
+    }
+
+    @Test
+    void publicAutoKeepsLookupWordsInsideTheTextBeingTranslated() {
+        var transform = decisions.decideForPublicChatSurface(
+                "이 문장만 영어로 번역해 줘: 오늘 최신 기사를 찾아 주세요.", SearchMode.AUTO, 12);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, transform.route());
+        assertFalse(transform.shouldSearch());
+
+        var lookup = decisions.decideForPublicChatSurface(
+                "오늘 최신 기사를 웹에서 찾아서 영어로 번역해 줘.", SearchMode.AUTO, 12);
+        assertTrue(lookup.shouldSearch());
     }
 
     @Test

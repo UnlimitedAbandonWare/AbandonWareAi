@@ -1,0 +1,21 @@
+{
+  "buildRoot": "C:\\Users\\nninn\\AppData\\Local\\Temp\\astra-f-independent-wxjoyx8t",
+  "sourceZipSha256": "ae052b998f42c50100e8be4d4f60a2450736166b56cc88b959b122122b53de29",
+  "gradleDistribution": "8.7",
+  "offline": true,
+  "exit": 0,
+  "tests": {
+    "tests": 748,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "rebuiltSha256": "a5e8af2dc4e0bbc88a461892f0e5df04e259b1e60e7023e4d95f2a271ca533f1",
+  "sealedSha256": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+  "entries": 5011,
+  "payloadDifferences": [
+    "BOOT-INF/classes/git.properties",
+    "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar",
+    "META-INF/build-info.properties"
+  ]
+}

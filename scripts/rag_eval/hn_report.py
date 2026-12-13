@@ -105,14 +105,7 @@ def rescore_candidate(cand, chunks, chunk_docids, chunk_tokens, index, doc_meta,
                         seen_source.add(src)
             bm25_ranked = sorted(demoted, key=lambda kv: (-kv[1], kv[0]))
 
-        paths = {'bm25': bm25_ranked}
-        if q_vec is not None and chunk_vecs is not None:
-            dense_ranked = HN.ranked_docs(
-                [HN.dot(q_vec, v) if v is not None else float('-inf') for v in chunk_vecs],
-                chunk_docids)
-            paths['dense'] = dense_ranked
-            paths['hybrid'] = HN.hybrid_scores(HN.minmax_map(dense_ranked),
-                                               HN.minmax_map(bm25_ranked), dense_weight)
+        paths = HN.combine_paths(bm25_ranked, q_vec, chunk_vecs, chunk_docids, dense_weight)
 
         traps = [t['doc_id'] for t in _TRAP_INDEX.get(qid, [])]
         for path, ranked in paths.items():

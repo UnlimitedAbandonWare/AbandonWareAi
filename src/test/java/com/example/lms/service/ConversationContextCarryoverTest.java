@@ -13,6 +13,7 @@ import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.util.QueryTypeHeuristics;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -115,6 +116,31 @@ class ConversationContextCarryoverTest {
         assertTrue(topic.resetNow());
         assertNull(topic.memory());
         assertTrue(topic.narrow(List.of(user(1, opening))).isEmpty());
+    }
+
+    @Test
+    void longConversationKeepsEachActiveInstructionAndDropsSupersededValues() {
+        var history = new ArrayList<>(List.of(
+                "Use a table to explain the room booking procedure.",
+                "Change the format to a bullet list.",
+                "Change the deadline to Monday.",
+                "Change the deadline to Friday.",
+                "Change the character limit to 250.",
+                "Change the last line to FINISH-MARKER."));
+        while (history.size() < 24) {
+            history.add("Continue with the room booking procedure.");
+        }
+        var topic = load("Change the answer language to English.", history.toArray(String[]::new));
+
+        assertTrue(topic.scopesMemory());
+        assertTrue(topic.memory().contains("explain the room booking procedure"));
+        assertTrue(topic.memory().contains("Change the format to a bullet list."));
+        assertTrue(topic.memory().contains("Change the deadline to Friday."));
+        assertTrue(topic.memory().contains("Change the character limit to 250."));
+        assertTrue(topic.memory().contains("Change the last line to FINISH-MARKER."));
+        assertFalse(topic.memory().contains("Use a table"));
+        assertFalse(topic.memory().contains("Monday"));
+        assertFalse(topic.memory().contains("Change the answer language to English."));
     }
 
     private static ActiveConversationTopic load(String question, String... historyText) {

@@ -1,0 +1,19 @@
+gradle.beforeProject { root ->
+    if (root.path != ':') {
+        return
+    }
+    root.pluginManager.withPlugin('java') {
+    root.tasks.register('astraEClasspath') {
+        dependsOn(root.tasks.named('classes'), root.tasks.named('testClasses'))
+        doLast {
+            def sources = root.extensions.getByType(org.gradle.api.tasks.SourceSetContainer)
+            ['main', 'test'].each { sourceName ->
+                def entries = sources.getByName(sourceName).runtimeClasspath.files.findAll { it.exists() }.collect { it.canonicalPath }
+                def destination = root.layout.buildDirectory.file('astra-e/' + sourceName + '-runtime-classpath.txt').get().asFile
+                destination.parentFile.mkdirs()
+                destination.setText(entries.join(System.lineSeparator()) + System.lineSeparator(), 'UTF-8')
+            }
+        }
+    }
+    }
+}

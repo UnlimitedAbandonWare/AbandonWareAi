@@ -49,7 +49,12 @@ public final class MultiAgentRunService implements AutoCloseable {
 
     /** Execute one to three unique enabled IDs, preserving requested result ordering. */
     public RunResponse run(RunRequest input) {
+        return run(input, null);
+    }
+
+    RunResponse run(RunRequest input, com.example.lms.service.AttachmentOwnerIdentity owner) {
         RunRequest request = validate(input);
+        String ownerHash = owner == null ? null : owner.hash();
         long started = System.nanoTime();
         ChatRunExecutionContext parentRun = ChatRunExecutionContext.current();
         var parentBudget = ChatRunExecutionContext.requestDeadline();
@@ -62,12 +67,12 @@ public final class MultiAgentRunService implements AutoCloseable {
         var pending = new LinkedHashMap<Future<AgentResult>, WorkerAttempt>();
         var results = new LinkedHashMap<String, AgentResult>();
         for (String id : request.agents()) {
-            submit(completion, pending, results, registry.find(id).orElseThrow(), agentRequest(request), deadline, parentRun);
+            submit(completion, pending, results, registry.find(id).orElseThrow(), agentRequest(request, ownerHash), deadline, parentRun);
         }
         String cancellationReason = collect(request.mode(), completion, pending, results, deadline, started, parentRun);
         cancelPending(pending, results, cancellationReason, started, parentRun);
         var ordered = request.agents().stream().map(results::get).toList();
-        Merged merged = "merge".equals(request.mode()) ? merge(ordered, request, deadline, parentRun) : null;
+        Merged merged = "merge".equals(request.mode()) ? merge(ordered, request, ownerHash, deadline, parentRun) : null;
         long totalMs = elapsed(started);
         for (var result : ordered) {
             log.info("[AWX][agents] id={} status={} ms={}", result.agentId(), result.status(), result.latencyMs());
@@ -248,7 +253,8 @@ public final class MultiAgentRunService implements AutoCloseable {
         });
     }
 
-    private Merged merge(List<AgentResult> results, RunRequest request, long deadline, ChatRunExecutionContext parentRun) {
+    private Merged merge(List<AgentResult> results, RunRequest request, String ownerHash,
+                         long deadline, ChatRunExecutionContext parentRun) {
         var usable = results.stream().filter(AgentResult::ok).filter(r -> !r.text().isBlank())
                 .sorted(Comparator.comparing((AgentResult r) -> "OK".equals(r.status())).reversed()
                         .thenComparing(Comparator.comparingInt((AgentResult r) -> r.citations().size()).reversed())
@@ -262,7 +268,7 @@ public final class MultiAgentRunService implements AutoCloseable {
             var judgeAttempt = new WorkerAttempt("judge-merge", judgeOpHash, new java.util.concurrent.atomic.AtomicBoolean(false));
             try {
                 var future = workers.submit(() -> execute(judge.get(), new AgentRequest(request.message(), history,
-                        null, request.surface(), Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), Map.of()),
+                        ownerHash, request.surface(), Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), Map.of()),
                         deadline, parentRun, judgeAttempt));
                 try {
                     var judged = future.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
@@ -293,8 +299,8 @@ public final class MultiAgentRunService implements AutoCloseable {
                 citations, "deterministic");
     }
 
-    private static AgentRequest agentRequest(RunRequest request) {
-        return new AgentRequest(request.message(), List.of(), null, request.surface(),
+    private static AgentRequest agentRequest(RunRequest request, String ownerHash) {
+        return new AgentRequest(request.message(), List.of(), ownerHash, request.surface(),
                 Duration.ofMillis(request.budgetMs()), Map.of());
     }
 

@@ -217,6 +217,9 @@ def _stmt_safe(stmt):
     return not PY_EMIT_RE.search(rest)
 
 
+_SAFE_OPEN_ASSIGN_RE = re.compile(r"^\s*[A-Za-z_]\w*\s*=\s*open\s*\([^;\n]+\)\s*$", re.I)
+
+
 def _seg_bounded_c(seg):
     """seg 안 모든 python -c 코드가 경계 확인되면 True, 하나라도 모호/초과면 False. -c 없으면 None."""
     hits = list(PY_C_RE.finditer(seg))
@@ -224,8 +227,17 @@ def _seg_bounded_c(seg):
         return None
     for h in hits:
         code = _c_arg(seg[h.end():])
-        if code is None or not all(_stmt_safe(s) for s in re.split(r"[;\n]", code)):
+        if code is None:
             return False
+        stmts = [s for s in re.split(r"[;\n]", code) if s.strip()]
+        if not stmts:
+            return False
+        has_bound = any((_py_slice_bound(s) is not None and _py_slice_bound(s) <= MAX_SLICE) or PY_META_RE.search(s) for s in stmts)
+        for s in stmts:
+            if _SAFE_OPEN_ASSIGN_RE.fullmatch(s) and has_bound:
+                continue
+            if not _stmt_safe(s):
+                return False
     return True
 
 
@@ -249,6 +261,7 @@ def _unbounded_dump(command):
 def check(command, cwd=None):
     if not command:
         return None
+    command = ";".join(C.rg_pattern_view(seg) for seg in _segments(command))
     m = DOC_PATH_RE.search(command)
     if not m:
         return None
@@ -282,7 +295,8 @@ def main():
            "4) 집계 브리프는 CONTEXT_PACK.md 우선 사용. 무제한 덤프(cat/Get-Content -Raw/한계 없는 Get-Content/bare .read())와 150행 초과 조각은 금지. "
            "메타 조회(wc/Measure-Object/Test-Path)는 허용." % hit)
     if md == "deny":
-        C.emit_deny(msg)
+        C.emit_deny("[skill-read-guard] Unbounded document read: %s. "
+                    "Use rg/Select-String search or a <=150-line bounded slice." % ascii(hit))
     else:
         C.emit_context("PreToolUse", msg)
 

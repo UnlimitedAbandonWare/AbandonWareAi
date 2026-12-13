@@ -189,7 +189,7 @@ public class HybridRetriever implements ContentRetriever {
         return pineconeIndexName;
     }
 
-    @Value("${pinecone.index.name}")
+    @Value("${pinecone.index.name:}")
     private String pineconeIndexName;
 
     @Value("${hybrid.debug.sequential:false}")
@@ -2117,11 +2117,14 @@ public class HybridRetriever implements ContentRetriever {
             if ((fused == null || fused.isEmpty()) && !"success".equals(terminalReason)) {
                 return emptyEvidence("hybrid_all", terminalReason, integrityStarted);
             }
-             boolean seededEnabled = com.example.lms.strategy.RetrievalOrderService.graphEnabled(metaHints)
-                     && seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled();
-             var graphQuery = seededEnabled ? QueryUtils.buildQuery(queries.get(0), metaHints) : null;
-             if (graphQuery != null && QueryUtils.generalGraphScope(graphQuery)
-                     .filter(com.example.lms.service.rag.graph.GeneralGraphScope::memoryEnabled).isPresent()) {
+            boolean seededEnabled = com.example.lms.strategy.RetrievalOrderService.graphEnabled(metaHints)
+                    && seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled();
+            var hintedQuery = seededEnabled ? QueryUtils.buildQuery(queries.get(0), metaHints) : null;
+            // RAG-only callers pass the session separately. Preserve any explicit hint for validation.
+            var graphQuery = hintedQuery != null && QueryUtils.sessionId(hintedQuery) == null
+                    ? QueryUtils.buildQuery(queries.get(0), sid, null, metaHints) : hintedQuery;
+            if (graphQuery != null && QueryUtils.generalGraphScope(graphQuery)
+                    .filter(scope -> scope.memoryEnabled() && scope.matchesSession(sid)).isPresent()) {
                 var originalCandidates = fused;
                 var partial = new java.util.concurrent.atomic.AtomicReference<
                         com.example.lms.service.rag.handler.KnowledgeGraphHandler.SeededPartial>();
@@ -2777,7 +2780,7 @@ public class HybridRetriever implements ContentRetriever {
             java.util.function.Consumer<RrfScoreBreakdown> breakdownConsumer) {
         return switch (mode) {
             case SOFTMAX -> fuseWithSoftmax(fusionInput, fuseK, queryText);
-            case WEIGHTED_RRF -> weightedFuser.fuse(fusionInput, null, fuseK, breakdownConsumer);
+            case WEIGHTED_RRF -> weightedFuser.fuseQueryBranches(fusionInput, fuseK, breakdownConsumer);
             case RRF -> fuser.fuseWithSourceProvenance(fusionInput, fuseK, breakdownConsumer);
         };
     }

@@ -29,11 +29,14 @@ TURN_TICKET_NAME = re.compile(rf"{UUID_NAME}(?:\.\d+)?\.turn", re.I)
 UUID_DIR_NAME = re.compile(UUID_NAME, re.I)
 USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 TOOL_NAMES = (
-    "ask_question", "browser_subagent", "call_mcp_tool", "edit_file", "find_by_name", "grep_search",
-    "invoke_subagent", "list_dir", "list_plugin_accounts", "manage_subagents", "manage_task",
-    "read_file", "read_url_content", "replace_file_content", "run_command", "run_workflow",
-    "schedule", "search_web", "send_message", "update_focus", "update_steps", "view_file",
-    "write_file", "write_to_file",
+    "ask_question", "browser_subagent", "call_mcp_tool", "define_subagent", "edit_file",
+    "enter_plan_mode", "exit_plan_mode", "find_by_name", "finish", "grep_search",
+    "invoke_subagent", "list_dir", "list_plugin_accounts", "list_resources",
+    "manage_subagents", "manage_task", "read_file", "read_resource",
+    "read_url_content", "replace_file_content", "run_command", "run_workflow",
+    "schedule", "search_marketplace", "search_web", "send_message", "swarm",
+    "update_focus", "update_steps", "view_file", "webview_browser", "write_file",
+    "write_to_file",
 )
 COMMAND_FAMILIES = ("agy", "codex", "devin", "get-childitem", "git", "gradle", "gradlew", "node",
                     "powershell", "pwsh", "pytest", "python", "rg")
@@ -300,6 +303,19 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
             if type(value) is int and value >= 0:
                 usage[field]["records"] += 1
                 usage[field]["sum"] += value
+        raw_model = str(step.get("model") or "").strip().lower()
+        if raw_model:
+            pmodels = counts["planner_models"].setdefault(
+                raw_model,
+                {"turns": 0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "errors": 0},
+            )
+            pmodels["turns"] += 1
+            for field in USAGE_FIELDS:
+                val = step.get(field)
+                if type(val) is int and val >= 0:
+                    pmodels[field] += val
+            if step.get("status") == "ERROR":
+                pmodels["errors"] += 1
     count_tool_step(step, counts, pending)
     prev_repeats = counts["repeated_identical_calls"]["read_file"] + counts["repeated_identical_calls"]["run_command"]
     declared = count_tools(step.get("tool_calls"), counts, seen)
@@ -382,6 +398,7 @@ def empty_counts() -> dict:
     counts["turn_batching"] = {"planner_turns": 0, "multi_tool_turns": 0, "max_calls_in_turn": 0}
     counts["request_categories"] = dict.fromkeys((*CATEGORIES, "other"), 0)
     counts["segment_drift"] = {"early": _empty_segment(), "late": _empty_segment()}
+    counts["planner_models"] = {}
     return counts
 
 

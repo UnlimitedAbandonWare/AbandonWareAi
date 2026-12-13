@@ -14,6 +14,7 @@ python -B scripts\codex_turn_start_cli.py --ask "<작업 한 줄>" --for-codemod
 ```
 
 - `--ask ASK` — in-process `dot_tool_pick.pick` 다이제스트(intent·skill·primaryCommand). `--for grok|devin|codex|agy`로 에이전트 변형(기본 codex).
+- `--with-historical-knowledge ASK` / `--knowledge-target PATH` (in `vibe_preflight.py`) — `dev_knowledge_catalog.py`로 2026-05..12 과거 기술 판단·정량지표·폐기 기술 경고를 Git 서브프로세스 없이 선택 로드 (`vibe_preflight.py --with-tool-pick ASK` 시 자동 연동).
 - `--for-codemode` — `cm-start`/`pick`/`sync`/`dvm`/`diet`/`warns` 4~8행(옵션 진단·Spring·Git 포함) ≤900B. 사람이 읽을 때만 `--compact`(≤25행) 또는 `--json`(전체 리포트 `checks.*`+`warnChecks`+`elapsedMs`).
 - `--target PATH[,PATH..]` — 편집 예정 경로의 `fast_conflict_decision` 겹침 판정(관찰 전용; claim은 `agent_scope_lease.py claim`으로 별도).
 - 기타: `--skip-memsync`, `--checkpoint`(옵트인 4초 예산), `--check-live`(GET 프로브), `--timeout/--live-timeout/--root/--codex-home`.
@@ -21,7 +22,7 @@ python -B scripts\codex_turn_start_cli.py --ask "<작업 한 줄>" --for-codemod
 ## 판독
 
 - 각 체크는 `ok|warn|skip` + `reason`으로만 보고. 종료 코드 0=리포트 생성, 2=인자 오류뿐.
-- `dvm=`/`devin-model` 행은 현재 관리형 모델, Free 창 만료, 계정 쿨다운을 표시한다. `CD` 상태에서는 디스패처의 대기열을 따르고, 소유권을 확인한 후 적격 대체 실행 경로를 검토한다. `picked`는 선택 모델, `globalCD`는 계정 범위 쿨다운이다.
+- `dvm=`/`devin-model`은 관리 모델과 공급자 대기 상태를 표시한다. 표준 `swe-2-1-max`는 실행 계정의 Free 자격을 별도로 확인한다. 쿨다운은 현재 공급자 상태에 따라 대기하고 타 모델이나 유료 모델로 자동 전환하지 않는다.
 - `ctxPack.check`: `FRESH`(재사용) · `STALE`/`MISSING`(`--refresh-if-stale` 또는 `--write`) · `UNKNOWN`(`python -B scripts/build_codex_context_pack.py --digest`로 상태 먼저 판정).
 - `diet=` 토큰 다이어트 힌트가 다음 행동(쿨다운 라우팅, `devin_sub_wait`, `--write`, `--digest`, batch read)을 이미 제시 — 그대로 따른다.
 - `spring=` 행이 출력되면 Spring/Gradle/포트 사이클 작업으로 감지된 것이므로 `--help` 재탐색 없이 `python -B scripts\codex_triage_cli.py spring <plan|freshness|port-owner|diagnose|cycle-dry-run>` 통합 명령을 바로 사용한다.

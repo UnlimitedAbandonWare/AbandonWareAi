@@ -102,7 +102,7 @@ T 'G08' 'cap-ignored-when-not-elevated' {
 }
 T 'G09' 'devwatch-active-blocks' {
     $sd = New-StateDir
-    $r = Test-ReloadAllowed -ServiceId 'meta-display-spring' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan (Scan-With 'dev_reload_watch.ps1' 7777)
+    $r = Test-ReloadAllowed -ServiceId 'meta-display-spring' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan (Scan-With 'dev_reload_watch.ps1 -MetaDisplay' 7777)
     Assert-True (-not $r.allowed) 'should deny'
     Assert-Eq $r.reason 'devwatch-active' 'reason'
 }
@@ -146,6 +146,33 @@ T 'G15' 'reason-in-contract-enum' {
     $enum = @('ok','live-test-window-active','elevated-cap-30min','launcher-already-running','devwatch-active','lock-busy','wear-runtime-protected')
     Assert-True ($enum -contains $r.reason) "reason=$($r.reason)"
     Assert-True ($null -ne $r.retryAfterSec) 'retryAfterSec field'
+}
+T 'G16' 'dev-targeted-devwatch-blocks-spring-dev-but-allows-main' {
+    $sd = New-StateDir
+    $scan = { @([pscustomobject]@{ ProcessId=7788; CommandLine='powershell.exe -File C:\x\scripts\dev_reload_watch.ps1 -Target dev -Port 18190' }) }
+    $rDev = Test-ReloadAllowed -ServiceId 'spring-dev' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan $scan
+    Assert-True (-not $rDev.allowed) 'dev watcher must block spring-dev double restart'
+    Assert-Eq $rDev.reason 'devwatch-active' 'spring-dev reason'
+    $rMain = Test-ReloadAllowed -ServiceId 'meta-display-spring' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan $scan
+    Assert-True $rMain.allowed "dev watcher on 18190 must not block explicit main reload (reason=$($rMain.reason))"
+}
+T 'G17' 'main-targeted-devwatch-blocks-main-but-allows-spring-dev' {
+    $sd = New-StateDir
+    $scan = { @([pscustomobject]@{ ProcessId=7789; CommandLine='powershell.exe -File C:\x\scripts\dev_reload_watch.ps1 -MetaDisplay -Port 18180' }) }
+    $rMain = Test-ReloadAllowed -ServiceId 'meta-display-spring' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan $scan
+    Assert-True (-not $rMain.allowed) 'main watcher must block meta-display-spring'
+    Assert-Eq $rMain.reason 'devwatch-active' 'main reason'
+    $rDev = Test-ReloadAllowed -ServiceId 'spring-dev' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan $scan
+    Assert-True $rDev.allowed "main watcher on 18180 must not block spring-dev 18190 reload (reason=$($rDev.reason))"
+}
+T 'G18' 'unflagged-default-devwatch-blocks-spring-dev-and-allows-main' {
+    $sd = New-StateDir
+    $scan = { @([pscustomobject]@{ ProcessId=7790; CommandLine='powershell.exe -File C:\x\scripts\dev_reload_watch.ps1' }) }
+    $rDev = Test-ReloadAllowed -ServiceId 'spring-dev' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan $scan
+    Assert-True (-not $rDev.allowed) 'unflagged default dev watcher must block spring-dev'
+    Assert-Eq $rDev.reason 'devwatch-active' 'spring-dev reason'
+    $rMain = Test-ReloadAllowed -ServiceId 'meta-display-spring' -StateDir $sd -LastReloadPath (Join-Path $sd 'none.json') -ProcessScan $scan
+    Assert-True $rMain.allowed "unflagged default dev watcher must not suppress explicit main reload (reason=$($rMain.reason))"
 }
 
 # ---------- Enter/Exit-ReloadLock ----------

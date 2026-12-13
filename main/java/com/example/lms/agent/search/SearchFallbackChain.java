@@ -383,7 +383,7 @@ public class SearchFallbackChain {
 
         String braveSkipReason() {
             if (brave == null) return "brave_disabled";
-            if (brave.isQuotaExhausted()) return "brave_quota_exhausted";
+            if (!brave.hasIndependentKeyLanes() && brave.isQuotaExhausted()) return "brave_quota_exhausted";
             if (!brave.isEnabled()) return "brave_disabled";
             if (brave.isCoolingDown()) return "brave_cooldown";
             if (lanes == null) return "brave_lane_state_unavailable";

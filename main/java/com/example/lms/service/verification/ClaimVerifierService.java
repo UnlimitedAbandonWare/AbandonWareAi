@@ -403,10 +403,15 @@ try {
         var originalSpans = sourceSentences(draft);
         List<String> displayRows = new ArrayList<>();
         int previousRank = -1;
-        for (String span : sourceSentences(verifiedAnswer)) {
+        var verifiedSpans = sourceSentences(verifiedAnswer);
+        for (String span : verifiedSpans) {
             int rank = rankedRows.indexOf(span);
-            if (Collections.frequency(originalSpans, span) != 1 || !WEB_CITATION.matcher(span).find()) {
-                return verifiedAnswer;
+            if (!WEB_CITATION.matcher(span).find()) return verifiedAnswer;
+            if (Collections.frequency(originalSpans, span) != 1) {
+                // A repeated citation has no unique rank. Do not carry list separators
+                // from discarded rows into an otherwise unranked run of identical spans.
+                return rank >= 0 && verifiedSpans.stream().allMatch(span::equals)
+                        ? String.join(" ", verifiedSpans) : verifiedAnswer;
             }
             if (rank < 0) {
                 displayRows.add(span);

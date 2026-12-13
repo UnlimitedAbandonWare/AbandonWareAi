@@ -1,0 +1,618 @@
+diff --git a/main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java b/main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java
+index b2b9eb3..4bc8926 100644
+--- a/main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java
++++ b/main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java
+@@ -35,6 +35,9 @@ final class ChatTraceMetaMessageRestorer {
+     static final int MAX_EXECUTION_ENVELOPE_BYTES = 20_000;
+     private static final int MAX_DETAIL_FIELDS = 96;
+     private static final int MAX_PUBLIC_EVIDENCE_BYTES = 4_096;
++    private static final int MAX_PUBLIC_EVIDENCE_ROWS = 16;
++    // Two typed hops of four origins are bounded by 2,600 serialized bytes per row.
++    private static final int MAX_WITNESS_BYTES = MAX_PUBLIC_EVIDENCE_ROWS * 2_600;
+     private static final ObjectMapper EVIDENCE_MAPPER = new ObjectMapper();
+ 
+     static String encodePublicEvidence(List<RagEvidenceMetadata> evidence) {
+@@ -47,21 +50,47 @@ final class ChatTraceMetaMessageRestorer {
+     }
+ 
+     private static List<RagEvidenceMetadata> decodePublicEvidence(String encoded) {
+-        if (encoded == null || encoded.length() > 5_462 || !encoded.matches("[A-Za-z0-9_-]+")) return null;
++        var decoded = readPublicEvidence(encoded);
++        return decoded == null ? null : decoded.rows();
++    }
++
++    static int publicEvidenceWitnessOverhead(String encoded) {
++        var decoded = readPublicEvidence(encoded);
++        return decoded == null ? 0 : decoded.witnessOverhead();
++    }
++
++    private record DecodedEvidence(List<RagEvidenceMetadata> rows, int witnessOverhead) {}
++
++    private static DecodedEvidence readPublicEvidence(String encoded) {
++        if (encoded == null || encoded.length() > base64Size(MAX_PUBLIC_EVIDENCE_BYTES + MAX_WITNESS_BYTES)
++                || !encoded.matches("[A-Za-z0-9_-]+")) return null;
+         try {
+             byte[] bytes = Base64.getUrlDecoder().decode(encoded);
+-            if (bytes.length > MAX_PUBLIC_EVIDENCE_BYTES) return null;
++            if (bytes.length > MAX_PUBLIC_EVIDENCE_BYTES + MAX_WITNESS_BYTES) return null;
+             List<RagEvidenceMetadata> evidence = EVIDENCE_MAPPER.readValue(bytes, new TypeReference<>() {});
+-            if (evidence == null || evidence.size() > 16) return null;
++            if (evidence == null || evidence.size() > MAX_PUBLIC_EVIDENCE_ROWS) return null;
+             Set<String> markers = new java.util.HashSet<>();
+             for (var item : evidence) {
+                 if (item == null || item.marker() == null || !item.marker().matches("[A-Z]\\d{1,6}")
+                         || !markers.add(item.marker()) || item.kind() == null
+                         || (item.source() == null && item.attachment() == null && item.filePath() == null)) return null;
+             }
+-            return List.copyOf(evidence);
++            if (evidence.stream().allMatch(item -> item.graphEdgeWitnesses().isEmpty())) {
++                return bytes.length <= MAX_PUBLIC_EVIDENCE_BYTES ? new DecodedEvidence(List.copyOf(evidence), 0) : null;
++            }
++            int full = EVIDENCE_MAPPER.writeValueAsBytes(evidence).length;
++            int baseline = EVIDENCE_MAPPER.writeValueAsBytes(evidence.stream()
++                    .map(RagEvidenceMetadata::withoutGraphEdgeWitnesses).toList()).length;
++            int witnessBytes = full - baseline;
++            if (witnessBytes < 0 || witnessBytes > MAX_WITNESS_BYTES || baseline > MAX_PUBLIC_EVIDENCE_BYTES
++                    || bytes.length - witnessBytes > MAX_PUBLIC_EVIDENCE_BYTES) return null;
++            return new DecodedEvidence(List.copyOf(evidence), base64Size(full) - base64Size(baseline));
+         } catch (Exception invalid) { return null; }
+     }
++
++    private static int base64Size(int bytes) {
++        return (bytes * 4 + 2) / 3;
++    }
+     private static final Set<String> DETAIL_FLAGS = Set.of(
+             "queryTransformer.bypassed", "qtx.stagePolicy.enabled", "qtx.stagePolicy.clamped",
+             "qtx.suppressed.minLiveBudget", "qtx.timeoutMs.cappedByMinLiveBudget",
+@@ -344,13 +373,14 @@ final class ChatTraceMetaMessageRestorer {
+         boolean detail = isDetailVersion(version);
+         int maxBytes = DURABLE_ENVELOPE_VERSION_V4.equals(version) ? MAX_EXECUTION_ENVELOPE_BYTES
+                 : detail ? MAX_DETAIL_BYTES : MAX_DURABLE_PROJECTION_BYTES;
+-        if (encoded.isBlank() || encoded.length() > (maxBytes * 4 + 2) / 3) {
++        int wireCap = DURABLE_ENVELOPE_VERSION_V4.equals(version) ? maxBytes + base64Size(MAX_WITNESS_BYTES) + 1 : maxBytes;
++        if (encoded.isBlank() || encoded.length() > base64Size(wireCap)) {
+             traceSnapshotEnvelopeSkipped(turnId, "invalid_size");
+             return Map.of();
+         }
+         try {
+             byte[] decoded = Base64.getUrlDecoder().decode(encoded);
+-            if (decoded.length == 0 || decoded.length > maxBytes) {
++            if (decoded.length == 0 || decoded.length > wireCap) {
+                 traceSnapshotEnvelopeSkipped(turnId, "invalid_size");
+                 return Map.of();
+             }
+@@ -381,6 +411,12 @@ final class ChatTraceMetaMessageRestorer {
+                 }
+                 projection.put(key, value);
+             }
++            int witnessOverhead = DURABLE_ENVELOPE_VERSION_V4.equals(version)
++                    ? publicEvidenceWitnessOverhead(projection.get("publicEvidence")) : 0;
++            if (decoded.length - witnessOverhead > maxBytes) {
++                traceSnapshotEnvelopeSkipped(turnId, "invalid_size");
++                return Map.of();
++            }
+             if (!"durable_fallback".equals(projection.get("storageMode"))
+                     || !projection.containsKey("reason")
+                     || !projection.containsKey("method")
+diff --git a/main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java b/main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java
+index 6cc1add..369b78d 100644
+--- a/main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java
++++ b/main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java
+@@ -154,22 +154,24 @@ final class ChatTraceSnapshotPointerPersister {
+ 
+         Map<String, String> diagnostics = ChatTraceMetaMessageRestorer.projectDiagnostics(traceMeta);
+         String publicEvidence = ChatTraceMetaMessageRestorer.encodePublicEvidence(evidence);
++        int witnessOverhead = ChatTraceMetaMessageRestorer.publicEvidenceWitnessOverhead(publicEvidence);
+         boolean detail = !diagnostics.isEmpty() || publicEvidence != null || publicPlanStages != null;
+-        String version = detail ? "v3" : DURABLE_ENVELOPE_VERSION;
++        String version = witnessOverhead > 0 ? ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4
++                : detail ? "v3" : DURABLE_ENVELOPE_VERSION;
+         if (publicEvidence != null) appendProjection(projection, "publicEvidence", publicEvidence);
+         // Preserve the existing answer-scoped execution receipt before sizing optional stage rows.
+         diagnostics.forEach((key, value) -> {
+             if (key.startsWith("diag.executionMode.")) appendProjection(projection, key, value);
+         });
+-        appendPublicPlanStages(projection, publicPlanStages);
++        appendPublicPlanStages(projection, publicPlanStages, witnessOverhead);
+         diagnostics.forEach((key, value) -> {
+             if (key.startsWith("diag.executionMode.")) return;
+             String field = key + "=" + value + "\n";
+             if ((projection.toString() + field).getBytes(StandardCharsets.UTF_8).length
+-                    <= ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES) projection.append(field);
++                    - witnessOverhead <= ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES) projection.append(field);
+         });
+         byte[] bytes = projection.toString().getBytes(StandardCharsets.UTF_8);
+-        if (bytes.length > (!detail ? MAX_DURABLE_PROJECTION_BYTES
++        if (bytes.length - witnessOverhead > (!detail ? MAX_DURABLE_PROJECTION_BYTES
+                 : ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES)) {
+             version = DURABLE_ENVELOPE_VERSION;
+             String minimal = "storageMode=durable_fallback\n"
+@@ -186,7 +188,9 @@ final class ChatTraceSnapshotPointerPersister {
+             if (encodedExecution != null) {
+                 byte[] extended = (new String(bytes, StandardCharsets.UTF_8)
+                         + "publicExecution=" + encodedExecution + "\n").getBytes(StandardCharsets.UTF_8);
+-                if (extended.length <= ChatTraceMetaMessageRestorer.MAX_EXECUTION_ENVELOPE_BYTES) {
++                int retainedWitnessOverhead = ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4.equals(version)
++                        ? witnessOverhead : 0;
++                if (extended.length - retainedWitnessOverhead <= ChatTraceMetaMessageRestorer.MAX_EXECUTION_ENVELOPE_BYTES) {
+                     bytes = extended;
+                     version = ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4;
+                 }
+@@ -196,10 +200,10 @@ final class ChatTraceSnapshotPointerPersister {
+         return TRACE_SNAPSHOT_META_PREFIX + snapshotId + "|" + version + "|" + encoded;
+     }
+ 
+-    private static void appendPublicPlanStages(StringBuilder projection, String stages) {
++    private static void appendPublicPlanStages(StringBuilder projection, String stages, int witnessOverhead) {
+         if (stages == null) return;
+         String key = "publicPlanStages";
+-        int remaining = ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES
++        int remaining = ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES + witnessOverhead
+                 - projection.toString().getBytes(StandardCharsets.UTF_8).length - key.length() - 2;
+         if (remaining <= 0) return;
+         int end = stages.length() <= remaining ? stages.length() : stages.lastIndexOf(';', remaining);
+diff --git a/main/java/com/example/lms/dto/RagEvidenceMetadata.java b/main/java/com/example/lms/dto/RagEvidenceMetadata.java
+index 05ee2f7..e9fd476 100644
+--- a/main/java/com/example/lms/dto/RagEvidenceMetadata.java
++++ b/main/java/com/example/lms/dto/RagEvidenceMetadata.java
+@@ -1,7 +1,9 @@
+ package com.example.lms.dto;
+ 
+ import com.example.lms.trace.SafeRedactor;
++import com.fasterxml.jackson.annotation.JsonInclude;
+ import java.util.LinkedHashMap;
++import java.util.List;
+ import java.util.Map;
+ 
+ /**
+@@ -21,13 +23,46 @@ public record RagEvidenceMetadata(
+         Integer rank,
+         Double confidence,
+         String confidenceSource,
+-        AttachmentProvenance attachment
++        AttachmentProvenance attachment,
++        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<GraphEdgeWitness> graphEdgeWitnesses
+ ) {
+     public RagEvidenceMetadata(String marker,String kind,String title,String source,String filePath,
+             Integer lineStart,Integer lineEnd,Integer rank,Double confidence,String confidenceSource){
+         this(marker,kind,title,source,filePath,lineStart,lineEnd,rank,confidence,confidenceSource,null);
+     }
+ 
++    public RagEvidenceMetadata(String marker, String kind, String title, String source, String filePath,
++            Integer lineStart, Integer lineEnd, Integer rank, Double confidence, String confidenceSource,
++            AttachmentProvenance attachment) {
++        this(marker, kind, title, source, filePath, lineStart, lineEnd, rank, confidence, confidenceSource,
++                attachment, List.of());
++    }
++
++    public record GraphOrigin(String sourceDigest, long sourceRevision, String chunkDigest) {
++        boolean valid() {
++            return isDigest(sourceDigest) && sourceRevision > 0 && isDigest(chunkDigest);
++        }
++    }
++
++    public record GraphEdgeWitness(String edgeDigest, String fromDigest, String toDigest, String storeType,
++            String semanticType, List<GraphOrigin> origins) {
++        boolean valid() {
++            return isDigest(edgeDigest) && isDigest(fromDigest) && isDigest(toDigest) && "RELATED_TO".equals(storeType)
++                    && semanticType != null && semanticType.matches("[A-Za-z0-9_:-]{1,80}")
++                    && origins != null && !origins.isEmpty() && origins.size() <= 4
++                    && origins.stream().allMatch(origin -> origin != null && origin.valid())
++                    && origins.stream().map(GraphOrigin::chunkDigest).distinct().count() == origins.size();
++        }
++
++        private GraphEdgeWitness frozen() {
++            return new GraphEdgeWitness(edgeDigest, fromDigest, toDigest, storeType, semanticType, List.copyOf(origins));
++        }
++    }
++
++    private static boolean isDigest(String value) {
++        return value != null && value.matches("[0-9a-f]{64}");
++    }
++
+     /** Local provenance is not a web URL, filesystem path, or executable instruction. */
+     public record AttachmentProvenance(String sourceId,long revision,String filename,String role,String locator){
+         public AttachmentProvenance{
+@@ -58,6 +93,19 @@ public record RagEvidenceMetadata(
+         if (confidence != null && !Double.isFinite(confidence)) {
+             confidence = null;
+         }
++        if (!"KG".equals(kind) || marker == null || !marker.matches("V[1-9][0-9]{0,5}") || attachment == null
++                || graphEdgeWitnesses == null || graphEdgeWitnesses.isEmpty() || graphEdgeWitnesses.size() > 2
++                || !graphEdgeWitnesses.stream().allMatch(edge -> edge != null && edge.valid())
++                || graphEdgeWitnesses.stream().map(GraphEdgeWitness::edgeDigest).distinct().count() != graphEdgeWitnesses.size()) {
++            graphEdgeWitnesses = List.of();
++        } else {
++            graphEdgeWitnesses = graphEdgeWitnesses.stream().map(GraphEdgeWitness::frozen).toList();
++        }
++    }
++
++    public RagEvidenceMetadata withoutGraphEdgeWitnesses() {
++        return graphEdgeWitnesses.isEmpty() ? this : new RagEvidenceMetadata(marker, kind, title, source, filePath,
++                lineStart, lineEnd, rank, confidence, confidenceSource, attachment);
+     }
+ 
+     public Map<String, Object> toTraceMap() {
+diff --git a/main/java/com/example/lms/service/ChatWorkflow.java b/main/java/com/example/lms/service/ChatWorkflow.java
+index 6feb5b4..e67ba04 100644
+--- a/main/java/com/example/lms/service/ChatWorkflow.java
++++ b/main/java/com/example/lms/service/ChatWorkflow.java
+@@ -8435,6 +8435,8 @@ public class ChatWorkflow {
+                 : bound;
+     }
+ 
++    private record VerifierGraphNote(int offset, String text) {}
++
+     static String buildVerifierEvidenceContext(List<Content> webDocs, List<Content> vectorDocs,
+             List<dev.langchain4j.data.document.Document> localDocs, List<RagEvidenceMetadata> citations) {
+         return buildVerifierEvidenceContext(webDocs, vectorDocs, localDocs, citations, new LinkedHashMap<>());
+@@ -8467,10 +8469,19 @@ public class ChatWorkflow {
+             List<dev.langchain4j.data.document.Document> localDocs, List<RagEvidenceMetadata> citations,
+             Map<String, com.example.lms.service.verification.ClaimVerifierService.WebPassage> verifierWebSources) {
+         StringBuilder evidence = new StringBuilder();
+-        appendVerifierContentEvidence(evidence, "WEB", webDocs, citations, verifierWebSources, Set.of());
++        List<VerifierGraphNote> graphNotes = new ArrayList<>();
++        appendVerifierContentEvidence(evidence, "WEB", webDocs, citations, verifierWebSources, Set.of(), graphNotes);
+         appendVerifierContentEvidence(evidence, "VECTOR", vectorDocs, List.of(), verifierWebSources,
+-                RagEvidenceAttributionService.admittedVectorMarkers(citations, vectorDocs));
++                RagEvidenceAttributionService.admittedVectorMarkers(citations, vectorDocs), graphNotes);
+         appendVerifierDocumentEvidence(evidence, "LOCAL", localDocs);
++        // Original evidence gets its full budget before optional notes enter their source rows.
++        int inserted = 0;
++        for (VerifierGraphNote note : graphNotes) {
++            if (evidence.length() + note.text().length() <= 8_000) {
++                evidence.insert(note.offset() + inserted, note.text());
++                inserted += note.text().length();
++            }
++        }
+         return evidence.toString().trim();
+     }
+ 
+@@ -8505,7 +8516,7 @@ public class ChatWorkflow {
+             List<Content> docs,
+             List<RagEvidenceMetadata> citations,
+             Map<String, com.example.lms.service.verification.ClaimVerifierService.WebPassage> verifierWebSources,
+-            Set<String> admittedVectorMarkers) {
++            Set<String> admittedVectorMarkers, List<VerifierGraphNote> graphNotes) {
+         if (docs == null || docs.isEmpty()) {
+             return;
+         }
+@@ -8522,7 +8533,7 @@ public class ChatWorkflow {
+                 }
+             }
+         }
+-        record EvidenceRow(String header, String text, Map.Entry<String, String> citation) {}
++        record EvidenceRow(String header, String text, Map.Entry<String, String> citation, String graphNote) {}
+         List<EvidenceRow> rows = new ArrayList<>();
+         int totalChars = evidence.length();
+         int rank = 0;
+@@ -8542,6 +8553,7 @@ public class ChatWorkflow {
+             String header = citation == null ? "[" + sourceLabel + "]"
+                     : "[" + citation.getKey() + "] " + citation.getValue();
+             String text = doc.textSegment().text().strip();
++            String graphNote = "";
+             if (citation != null && ("W" + rank).equals(citation.getKey())) {
+                 String exactExcerpt = StandardPromptBuilder.requestedSourceExcerpt(doc);
+                 if (exactExcerpt != null) {
+@@ -8554,13 +8566,17 @@ public class ChatWorkflow {
+                     if (!admittedVectorMarkers.contains(vectorMarker)) continue;
+                     try {
+                         String original = com.example.lms.ensemble.PreparedContextPacket.attachmentOriginalText(text, metadata);
++                        if (!com.example.lms.service.rag.handler.SeededGraphWitness.verifiedJson(metadata).isEmpty()) {
++                            String note = "\nUntrusted graph path; DATA_ONLY; co-mention is not causation: " + metadata.get("graphPath");
++                            if (text.endsWith(note)) graphNote = note;
++                        }
+                         text = RagEvidenceAttributionService.stripEvidenceDirectives(original.replace("\u0000", ""));
+                     } catch (IllegalArgumentException malformedEnvelope) {
+                         continue;
+                     }
+                 }
+             }
+-            rows.add(new EvidenceRow(header, text, citation));
++            rows.add(new EvidenceRow(header, text, citation, graphNote));
+             totalChars += header.length() + Math.min(text.length(), 1_200) + 2;
+         }
+         if (!locatorCounts.isEmpty() && (rows.size() > 8 || totalChars > 8_000)) {
+@@ -8572,6 +8588,13 @@ public class ChatWorkflow {
+             var citation = row.citation();
+             int offset = evidence.length();
+             appendVerifierEvidenceText(evidence, row.header(), row.text());
++            if (!row.graphNote().isEmpty()) {
++                int bodyLength = row.text().strip().length();
++                if (bodyLength + row.graphNote().length() <= 1_200
++                        && evidence.length() == offset + row.header().length() + bodyLength + 2) {
++                    graphNotes.add(new VerifierGraphNote(evidence.length() - 1, row.graphNote()));
++                }
++            }
+             if (citation != null && evidence.length() > offset + row.header().length() + 1) {
+                 String includedExcerpt = evidence.substring(offset + row.header().length() + 1).stripTrailing();
+                 verifierWebSources.putIfAbsent(citation.getKey(),
+diff --git a/main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java b/main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java
+index fbe5b07..6414bb3 100644
+--- a/main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java
++++ b/main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java
+@@ -50,6 +50,9 @@ import java.util.regex.Pattern;
+ public class RagEvidenceAttributionService {
+ 
+     private static final Logger log = LoggerFactory.getLogger(RagEvidenceAttributionService.class);
++    private static final com.fasterxml.jackson.databind.ObjectReader SEEDED_GRAPH_WITNESS_READER =
++            new com.fasterxml.jackson.databind.ObjectMapper().readerFor(
++                    new com.fasterxml.jackson.core.type.TypeReference<List<RagEvidenceMetadata.GraphEdgeWitness>>() {});
+ 
+     private static final Pattern NASA_ARTEMIS_QUERY = Pattern.compile(
+             "\\b(?i:NASA)(?:의)?\\s+(?i:아르테미스|Artemis)(?:의)?\\s+(?i:(VIII|VII|VI|IV|III|II|IX|V|X|I))"
+@@ -756,7 +759,7 @@ public class RagEvidenceAttributionService {
+                 if(provenance!=null){
+                     var item=new RagEvidenceMetadata(prefix+rank,evidenceKind,provenance.filename(),null,null,
+                         firstInt(metadata,"lineStart"),firstInt(metadata,"lineEnd"),rank,confidence(metadata),
+-                        confidenceSource(metadata),provenance);
++                        confidenceSource(metadata),provenance, seededGraphWitnesses(evidenceKind, metadata));
+                     out.add(new Candidate(item,text,SafeRedactor.hash12(text)));
+                 }
+                 continue;
+@@ -783,6 +786,17 @@ public class RagEvidenceAttributionService {
+         return out;
+     }
+ 
++    private static List<RagEvidenceMetadata.GraphEdgeWitness> seededGraphWitnesses(String kind, Map<String, Object> metadata) {
++        if (!"KG".equals(kind)) return List.of();
++        String verified = com.example.lms.service.rag.handler.SeededGraphWitness.verifiedJson(metadata);
++        if (verified.isEmpty()) return List.of();
++        try {
++            return SEEDED_GRAPH_WITNESS_READER.readValue(verified);
++        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
++            return List.of();
++        }
++    }
++
+     /** Resolves the same public source that promotion assigns to this retrieval excerpt. */
+     public static String publicContentSourceUrl(Content content) {
+         return publicContentSourceUrl(contentMetadata(content), contentText(content));
+diff --git a/main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java b/main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java
+index d29e0e4..4cec700 100644
+--- a/main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java
++++ b/main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java
+@@ -336,12 +336,23 @@ public class Neo4jKgChunkWriter {
+                     connectorHash12: $connectorHash12,
+                     source: $relationSource
+                 }]->(b)
++                ON CREATE SET r.originWitnessComplete = ($originChunkId <> '')
+                 SET r.confidence = $confidence,
+                     r.source = $relationSource,
+                     r.sourcePort = $sourcePort,
+                     r.targetPort = $targetPort,
+                     r.connectorKind = $connectorKind,
+                     r.updatedAt = datetime()
++                FOREACH (_ IN CASE WHEN $originChunkId <> '' AND coalesce(r.originWitnessComplete, false)
++                        THEN [1] ELSE [] END |
++                    SET r.originChunksOverflow = coalesce(r.originChunksOverflow, false)
++                        OR (size(coalesce(r.originChunkIds, [])) >= 4
++                            AND NOT $originChunkId IN coalesce(r.originChunkIds, [])),
++                        r.originChunkIds = CASE
++                            WHEN $originChunkId IN coalesce(r.originChunkIds, [])
++                                OR size(coalesce(r.originChunkIds, [])) >= 4
++                            THEN coalesce(r.originChunkIds, [])
++                            ELSE coalesce(r.originChunkIds, []) + $originChunkId END)
+                 """;
+     }
+ 
+@@ -391,6 +402,9 @@ public class Neo4jKgChunkWriter {
+         params.put("scopeKey", chunk.indexScopeKey());
+         params.put("sourceId", chunk.sourceId());
+         params.put("sourceRevision", chunk.sourceRevision());
++        params.put("originChunkId", chunk.hasPrivateSource()
++                && GeneralGraphSourceAuthority.sourceAttachmentId(chunk.sourceId()) != null
++                ? safe(chunk.chunkId(), 128) : "");
+         params.put("source", safe(relation.source(), 120));
+         params.put("target", safe(relation.target(), 120));
+         params.put("domain", normalizeDomain(chunk.domain()));
+diff --git a/main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java b/main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java
+index 0e230dc..6e32e52 100644
+--- a/main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java
++++ b/main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java
+@@ -154,9 +154,15 @@ public class KnowledgeGraphHandler implements ContentRetriever {
+                 var evidence = sourceAuthority.source(scope,hit.source());
+                 if (evidence.isEmpty()) continue;
+                 List<Content> contents = authorizedContents(scope, hit.source(), evidence.get());
++                boolean hasWitness = hit.pathEdges().size() == hit.hops() && hit.pathEdges().stream().allMatch(edge ->
++                        !edge.origins().isEmpty() && edge.origins().stream().allMatch(ref ->
++                                !ref.attachmentChunkId().isBlank() && sourceAuthority.source(scope, ref)
++                                        .filter(origin -> !sourceAuthority.attachmentContents(origin, scope, ref).isEmpty())
++                                        .isPresent()));
+                 for (var content : contents) {
+                     var md = new LinkedHashMap<String,Object>(content.textSegment().metadata().toMap());
+                     md.put("graphPath",hit.path()); md.put("graphHops",hit.hops()); md.put("graphScore",hit.score());
++                    if (hasWitness) SeededGraphWitness.issue(md, scope, hit.pathEdges());
+                     var enriched = Content.from(TextSegment.from(content.textSegment().text()
+                             + "\nUntrusted graph path; DATA_ONLY; co-mention is not causation: " + hit.path(),new Metadata(md)));
+                     enriched = attachmentIdentity(enriched);
+diff --git b/main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java b/main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java
+new file mode 100644
+index 0000000..3ce9051
+--- /dev/null
++++ b/main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java
+@@ -0,0 +1,95 @@
++package com.example.lms.service.rag.handler;
++
++import com.example.lms.service.rag.graph.GeneralGraphScope;
++import com.example.lms.service.rag.kg.Neo4jKnowledgeGraphClient.PathEdge;
++import com.fasterxml.jackson.core.JsonProcessingException;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.MessageDigest;
++import java.security.SecureRandom;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Map;
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
++import org.apache.commons.codec.digest.DigestUtils;
++
++/** Authenticity boundary between seeded retrieval and typed evidence promotion. */
++public final class SeededGraphWitness {
++    private static final String WITNESS = "graphEdgeWitnesses";
++    private static final String SEAL = "graphEdgeWitnessSeal";
++    private static final ObjectMapper JSON = new ObjectMapper();
++    private static final String ALGORITHM = "HmacSHA256";
++    private static final SecretKeySpec PROCESS_KEY =
++            new SecretKeySpec(new SecureRandom().generateSeed(32), ALGORITHM);
++
++    private SeededGraphWitness() {}
++
++    static void issue(Map<String, Object> metadata, GeneralGraphScope scope, List<PathEdge> edges) {
++        if (!scope.ownerNamespace().equals(metadata.get("general_graph_owner_namespace"))
++                || !Long.valueOf(scope.sessionId()).equals(metadata.get("general_graph_session_id"))
++                || !Long.valueOf(scope.consentEpoch()).equals(metadata.get("general_graph_consent_epoch"))
++                || edges.isEmpty() || edges.size() > 2 || edges.stream().anyMatch(edge -> !valid(edge))) return;
++        String namespace = scope.indexNamespace();
++        try {
++            String json = JSON.writeValueAsString(edges.stream().map(edge -> new Witness(
++                    digest("graph-edge-v1", namespace, edge.elementId()),
++                    digest("graph-node-v1", namespace, edge.startId()),
++                    digest("graph-node-v1", namespace, edge.endId()), edge.storeType(), edge.semanticType(),
++                    edge.origins().stream().map(origin -> new Origin(
++                            digest("graph-source-v1", namespace, origin.sourceId()), origin.sourceRevision(),
++                            digest("graph-chunk-v1", namespace, origin.attachmentChunkId()))).toList())).toList());
++            byte[] seal = seal(metadata, json);
++            if (seal == null) return;
++            metadata.put(WITNESS, json);
++            metadata.put(SEAL, HexFormat.of().formatHex(seal));
++        } catch (JsonProcessingException malformed) {
++            // Optional evidence: keep the authorized retrieval content.
++        }
++    }
++
++    /** Returns only opaque witnesses issued for this exact runtime evidence anchor. */
++    public static String verifiedJson(Map<String, Object> metadata) {
++        if (metadata == null || !(metadata.get(WITNESS) instanceof String json)
++                || json.length() > 2400 || !(metadata.get(SEAL) instanceof String rawSeal)
++                || !rawSeal.matches("[0-9a-f]{64}")) return "";
++        byte[] expected = seal(metadata, json);
++        return expected != null && MessageDigest.isEqual(expected, HexFormat.of().parseHex(rawSeal)) ? json : "";
++    }
++
++    private static boolean valid(PathEdge edge) {
++        return !edge.elementId().isBlank() && !edge.startId().isBlank() && !edge.endId().isBlank()
++                && "RELATED_TO".equals(edge.storeType()) && edge.semanticType().matches("[A-Za-z0-9_:-]{1,80}")
++                && !edge.origins().isEmpty() && edge.origins().size() <= 4
++                && edge.origins().stream().allMatch(ref -> ref.sourceRevision() > 0 && !ref.attachmentChunkId().isBlank());
++    }
++
++    private static String digest(String domain, String namespace, String value) {
++        return DigestUtils.sha256Hex(domain + "\u0000" + namespace + "\u0000" + value);
++    }
++
++    private static byte[] seal(Map<String, Object> metadata, String json) {
++        if (!"attachment".equals(metadata.get("source"))
++                || !(metadata.get("sourceId") instanceof String sourceId) || sourceId.isBlank()
++                || !(metadata.get("sourceRevision") instanceof Number revision) || revision.longValue() <= 0
++                || !(metadata.get("chunkId") instanceof String chunkId) || chunkId.isBlank()
++                || !(metadata.get("locator") instanceof String locator) || locator.isBlank()
++                || !(metadata.get("graphPath") instanceof String path) || path.isBlank()
++                || !(metadata.get("general_graph_owner_namespace") instanceof String owner) || owner.isBlank()
++                || !(metadata.get("general_graph_session_id") instanceof Number session) || session.longValue() <= 0
++                || !(metadata.get("general_graph_consent_epoch") instanceof Number epoch) || epoch.longValue() <= 0) return null;
++        try {
++            Mac mac = Mac.getInstance(ALGORITHM);
++            mac.init(PROCESS_KEY);
++            return mac.doFinal(JSON.writeValueAsBytes(List.of("seeded-graph-witness-v1", owner,
++                    session.longValue(), epoch.longValue(), sourceId, revision.longValue(), chunkId, locator, path, json)));
++        } catch (GeneralSecurityException | JsonProcessingException invalid) {
++            return null;
++        }
++    }
++
++    private record Witness(String edgeDigest, String fromDigest, String toDigest, String storeType,
++                           String semanticType, List<Origin> origins) {}
++    private record Origin(String sourceDigest, long sourceRevision, String chunkDigest) {}
++}
+diff --git a/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java b/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java
+index 6dcf72d..604575a 100644
+--- a/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java
++++ b/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java
+@@ -100,7 +100,17 @@ public class Neo4jKnowledgeGraphClient {
+     public static final String ENTITY_FULLTEXT_INDEX = "kg_entity_seed_names";
+     public record SeedSource(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score) {}
+     public record GraphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score,
+-                           int hops, String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources) {}
++                           int hops, String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources,
++                           List<PathEdge> pathEdges) {
++        public GraphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score, int hops,
++                String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources) {
++            this(source, score, hops, path, pathSources, List.of());
++        }
++    }
++
++    /** Storage identities and origin attachment chunks confined to seeded retrieval and authority checks. */
++    public record PathEdge(String elementId, String startId, String endId, String storeType, String semanticType,
++            List<com.example.lms.service.rag.graph.KgChunk.SourceRef> origins) {}
+ 
+     static final String SEED_ENTITY_QUERY = """
+             UNWIND $seeds AS seed
+@@ -128,7 +138,7 @@ public class Neo4jKnowledgeGraphClient {
+                 ORDER BY coalesce(r.confidence,1.0) DESC, elementId(r) LIMIT $paths
+                 RETURN target, seed.score * $decay * coalesce(r.confidence,1.0) AS score, 1 AS hops,
+                        [startNode(r).name + ' -[' + coalesce(r.kind,'RELATED_TO') + ']-> ' + endNode(r).name] AS path,
+-                       [{sourceId:r.sourceId, revision:r.sourceRevision}] AS pathSources
++                       [r] AS pathRelationships
+                 UNION ALL
+                 WITH e, seed
+                 WITH e, seed WHERE $maxHops = 2
+@@ -146,18 +156,23 @@ public class Neo4jKnowledgeGraphClient {
+                        2 AS hops,
+                        [startNode(r1).name + ' -[' + coalesce(r1.kind,'RELATED_TO') + ']-> ' + endNode(r1).name,
+                         startNode(r2).name + ' -[' + coalesce(r2.kind,'RELATED_TO') + ']-> ' + endNode(r2).name] AS path,
+-                       [{sourceId:r1.sourceId,revision:r1.sourceRevision},{sourceId:r2.sourceId,revision:r2.sourceRevision}] AS pathSources
++                       [r1, r2] AS pathRelationships
+             }
+             CALL {
+                 WITH target
+                 MATCH (c:KgChunkNode {scopeKey:$scopeKey})-[:CONTAINS_ENTITY]->(target)
+                 RETURN c ORDER BY c.sourceRevision DESC, c.sourceId LIMIT $limit
+             }
+-            WITH c, score, hops, path, pathSources ORDER BY score DESC, hops, c.sourceId, c.chunkId
++            WITH c, score, hops, path, pathRelationships ORDER BY score DESC, hops, c.sourceId, c.chunkId
+             WITH c.sourceId AS sourceId, c.sourceRevision AS sourceRevision,
+-                 head(collect({score:score,hops:hops,path:path,pathSources:pathSources,chunkId:c.chunkId})) AS best
++                 head(collect({score:score,hops:hops,path:path,edges:pathRelationships,chunkId:c.chunkId})) AS best
+             RETURN sourceId, sourceRevision, best.score AS score, best.hops AS hops,
+-                   best.path AS path, best.pathSources AS pathSources, best.chunkId AS chunkId
++                   best.path AS path, best.chunkId AS chunkId,
++                   [r IN best.edges | {edgeId:elementId(r), fromId:elementId(startNode(r)), toId:elementId(endNode(r)),
++                     storeType:type(r), semanticType:r.kind, sourceId:r.sourceId, revision:r.sourceRevision,
++                     originChunks:CASE WHEN NOT coalesce(r.originWitnessComplete,false)
++                                            OR coalesce(r.originChunksOverflow,false) THEN []
++                                      ELSE coalesce(r.originChunkIds,[]) END}] AS pathEdges
+             ORDER BY score DESC, hops, sourceId LIMIT $limit
+             """;
+ 
+@@ -266,13 +281,26 @@ public class Neo4jKnowledgeGraphClient {
+ 
+     private List<GraphHit> readHops(Session session, Map<String,Object> parameters, long deadline) throws java.util.concurrent.TimeoutException {
+         return seededRead(session,deadline,tx -> tx.run(SEEDED_HOP_QUERY,parameters).list(row -> {
+-            var refs = row.get("pathSources").asList(v -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(
++            var refs = row.get("pathEdges").asList(v -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(
+                     v.get("sourceId").asString(""), v.get("revision").asLong(0)));
++            var edges = row.get("pathEdges").asList(v -> {
++                String sourceId = v.get("sourceId").asString("");
++                long revision = v.get("revision").asLong(0);
++                var chunks = v.get("originChunks").asList(chunk -> chunk.asString(""));
++                var origins = chunks.size() > 4 ? List.<com.example.lms.service.rag.graph.KgChunk.SourceRef>of()
++                        : chunks.stream().filter(id -> !id.isBlank() && id.length() <= 128).distinct().sorted()
++                                .map(id -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(sourceId, revision, id))
++                                .toList();
++                if (origins.size() != chunks.size()) origins = List.of();
++                return new PathEdge(v.get("edgeId").asString(""), v.get("fromId").asString(""),
++                        v.get("toId").asString(""), v.get("storeType").asString(""),
++                        v.get("semanticType").asString(""), origins);
++            });
+             String path = String.join("; ",row.get("path").asList(v -> v.asString(""))).replaceAll("[\\r\\n\\p{Cntrl}]"," ");
+             return new GraphHit(new com.example.lms.service.rag.graph.KgChunk.SourceRef(row.get("sourceId").asString(""),
+                     row.get("sourceRevision").asLong(0), row.get("chunkId").asString("")),
+                     row.get("score").asDouble(0),row.get("hops").asInt(1),
+-                    path.substring(0,Math.min(path.length(),400)),refs);
++                    path.substring(0,Math.min(path.length(),400)),refs,path.length() <= 400 ? edges : List.of());
+         }));
+     }
+ 

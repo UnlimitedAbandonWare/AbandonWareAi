@@ -1,0 +1,87 @@
+{
+  "schema": "awx.agy-change-challenger-evidence.v1",
+  "taskId": "agy-change-challenger-20261213",
+  "conversationId": "16875fb4-cecf-4095-8f59-bed41d462c56",
+  "baseRevision": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "guardrails": {
+    "ownedLeasesAtExit": 0,
+    "paidApiCalls": 0,
+    "secretReads": 0,
+    "productRuntimeDiffs": 0,
+    "gitWrites": 0
+  },
+  "preimages": {
+    "manifest": "var/change-challenger-20261213/preimage/SHA256SUMS.json",
+    "deployed_agy_websearch_hook": "15a36b9a44395ecb017f117666e9ee3f6684826e873b100c1b810f5b3ad004c3",
+    "agy_native_policy": "feccf2c5508e846f13833d3a6bdac606344702e5aa23f9226e956984cd02dcac",
+    "agy_fleet_hook": "520b1dc694ff5a094c49c386000ba99f2e467bb94ae3e36b204ada23397c4d5f",
+    "agy_fleet_mcp_core": "28d9b6d1781301f466240be9bf8aec2557afd9e750496e90aecda18790a2cecc",
+    "agy_desktop_session_patterns": "cc62bbbc40cd59e2a7606e164e65ca7f113350abac17b087df0326a6ec14bbff"
+  },
+  "postimages": {
+    "manifest": "var/change-challenger-20261213/preimage/POSTIMAGES.json",
+    "deployed_agy_websearch_hook": "f4978e77611b264ea3e9c58d6fbcca60c4102dab2f0dc589cc82cec17fcae194",
+    "agy_native_policy": "f7240889356ac0dca0a2c4b22837ea0d6d7972d7cfa4a8e1377af287dca0a0b7",
+    "agy_fleet_hook": "946ffc410ce80e4badbf28cde66e1ca6119a394b700fa7f20774b451fc7cef10",
+    "agy_fleet_mcp_core": "9e92b34334e5c68ad6951d12830b4f8a082967ceede1792df4d07e9d7b1668ec",
+    "agy_challenger_engine": "b145858e811bc8ad95b8d4dc7829bde532423d310ef8b6a1c44f5509b922d639",
+    "agy_desktop_session_patterns": "0e96931b8928a2ebb3e42f0672d8071ff043f4339bb5be39801d4a1cb9f069cd",
+    "agy_carbon_skill": "727a9dd25a7c86dd1ea0b8192232f58880d41d0c2a185c485a2585a9f24de1d7",
+    "test_agy_challenger_engine": "da2f38d2cae0832830a009caecfcbd0d942ed9de81c9acf7f14bd6c38bf72bab"
+  },
+  "commonVerifier": {
+    "receipt": "var/change-challenger-20261213/common_verifier_receipt.json",
+    "verdict": "VERIFIED_PENDING_APPROVAL",
+    "verified": true,
+    "testCount": 127,
+    "skipped": 0,
+    "failures": 0,
+    "digestMatches": true,
+    "commands": ["pytest-suite (127 passed)", "skill-lint (violations=0)", "doc-tier (exit 0)"]
+  },
+  "sol62": {
+    "model": "gpt-6.2-sol",
+    "slotsDispatched": 5,
+    "runs": [
+      {"slot": "SOL-1", "role": "carbon-policy-architect", "threadId": "01a26c8c-1a37-75a2-a8e3-7faac032cde7", "status": "DONE", "elapsedSec": 249.94},
+      {"slot": "SOL-2", "role": "challenger-engine-architect", "threadId": "01a26c8c-1a3e-74f3-961e-f7f1a2527851", "status": "DONE", "elapsedSec": 138.48},
+      {"slot": "SOL-3", "role": "coord-stale-auditor", "threadId": null, "status": "TIMEOUT_MOOT_FOREIGN_LEASE", "elapsedSec": 240.0},
+      {"slot": "SOL-4", "role": "classroom-workflow-architect", "threadId": "01a26c8c-215e-7921-ac1d-c1292c9c32c5", "status": "DONE", "elapsedSec": 108.91},
+      {"slot": "SOL-5", "role": "sol-verifier", "sessionDir": "data/agent-handoff/agy-codex/20261213-084056-exec-prp4gvfd", "status": "DONE_INITIAL_FAIL_4_DEFECTS_FIXED_REVERIFIED_BY_COMMON_VERIFIER_127"}
+    ]
+  },
+  "devinFleet": {
+    "publicWebResearchRunId": "20261213-080958-public-web-research-23cacb",
+    "manifest": "data/agent-handoff/devin-fleet/agy-challenger-20261213.fleet-progress.json",
+    "supervisorPid": 52152,
+    "modelPolicy": "swe-2-1-max (reasoningEffort=max, Free only, paidFallbackBlocked=true)",
+    "summaryArtifact": "var/change-challenger-20261213/after/fleet_summary.json",
+    "traceReuseBackfillCount": 4,
+    "verifiedTraceIndex": "var/central-coord/verified_trace_index.jsonl"
+  },
+  "nativeVerification": {
+    "runWorkflowReceipt": "var/change-challenger-20261213/after/run_workflow_receipt.json",
+    "runWorkflowElapsedSec": 91.08,
+    "runWorkflowWorkers": 3,
+    "mcpHotReloadCalls": ["agy_turn_cockpit(focus='challenger:status')", "agy_turn_cockpit(focus='challenger:metrics')", "agy_turn_cockpit(focus='challenger:plan:Carbon classroom multi-file refactor')", "agy_batch_slice"]
+  },
+  "kpisArtifact": "var/change-challenger-20261213/after/quantify_9kpis.json",
+  "kpis": {
+    "KPI-1": {"status": "OBSERVED", "before": 0.9889, "after": 0.9912, "delta": 0.0023, "current1dAfter": 0.996},
+    "KPI-2": {"status": "PARTIAL", "before": "NOT_OBSERVED", "after": 21.7031, "unit": "units/hour"},
+    "KPI-3": {"status": "OBSERVED", "before": 0.5261, "after": 0.4518, "delta": -0.0743, "runWorkflowSpeedup": "3 parallel agents in 91.08s"},
+    "KPI-4": {"status": "OBSERVED", "before": 20, "after": 1, "delta": -19},
+    "KPI-5": {"status": "OBSERVED", "before": 33, "after": 12, "delta": -21},
+    "KPI-6": {"status": "OBSERVED", "before": 0.0894, "after": 0.1069, "delta": 0.0175, "absSysBytesDelta": -257796},
+    "KPI-7": {"status": "PARTIAL", "before": "NOT_OBSERVED", "after": 0.6923, "remainingQuotaPct": "NOT_OBSERVED", "usdCharge": 0},
+    "KPI-8": {"status": "OBSERVED", "before": true, "after": false, "delta": -1, "carbonHighTurns1d": 64, "hydrogenHighTurns1d": 308},
+    "KPI-9": {"status": "OBSERVED", "before": 52, "after": 9, "delta": -43, "ownedLeasesAtExit": 0}
+  },
+  "casRollbackCommands": {
+    "C1": "python -B scripts/agy_challenger_engine.py rollback --manifest var/change-challenger-20261213/preimage/SHA256SUMS.json --postimages var/change-challenger-20261213/preimage/POSTIMAGES.json --change-id C1 --dry-run",
+    "C2": "python -B scripts/agy_challenger_engine.py rollback --manifest var/change-challenger-20261213/preimage/SHA256SUMS.json --postimages var/change-challenger-20261213/preimage/POSTIMAGES.json --change-id C2 --dry-run",
+    "C3": "BLOCKED_BY_CAS_CONFLICT (missing_postimage_digest; foreign coordinator files preserved intact)",
+    "C4": "python -B scripts/agy_challenger_engine.py rollback --manifest var/change-challenger-20261213/preimage/SHA256SUMS.json --postimages var/change-challenger-20261213/preimage/POSTIMAGES.json --change-id C4 --dry-run",
+    "C5": "python -B scripts/agy_challenger_engine.py rollback --manifest var/change-challenger-20261213/preimage/SHA256SUMS.json --postimages var/change-challenger-20261213/preimage/POSTIMAGES.json --change-id C5 --dry-run"
+  }
+}

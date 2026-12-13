@@ -26,6 +26,7 @@ MANIFEST_DIR = REPO_ROOT / "data" / "agent-handoff" / "devin-fleet"
 MAX_WORKERS = 20
 DEFAULT_TTL_SEC = 3600
 WORKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+NON_DEVIN_MODELS = frozenset({"gpt-6.2-sol", "gpt-6.1-sol", "codex-subdealer", "agy-native"})
 def utc_now(): return datetime.now(timezone.utc).isoformat()
 def run_devin_sub(argv, devin_sub=None, timeout=180):
     return offload.run_devin_sub(argv, devin_sub, timeout=timeout)
@@ -74,24 +75,21 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
             norms.append({"index": i, "worker": "%s-bad%d" % (fleet_id, i), "title": "", "goal": "", "context": "", "access": "read-only", "allowed_paths": [], "acceptance": []})
             continue
         raw_m = str(t.get("model") or "").strip().lower()
-        # Fleet pins use the canonical policy below; the general offload CLI is narrower.
-        t_in = dict(t, model="auto") if raw_m in MANAGED_MODEL_FAMILIES or raw_m == "default" else t
+        # Fleet pins use the canonical policy below; non-Devin campaign lanes preserve their routed model.
+        t_in = dict(t, model="auto") if raw_m in MANAGED_MODEL_FAMILIES or raw_m in NON_DEVIN_MODELS or raw_m == "default" else t
         norm, probs = offload.validate_task(t_in)
-        model_problem = router.model_policy_problem(raw_m)
+        model_problem = "" if raw_m in NON_DEVIN_MODELS else router.model_policy_problem(raw_m)
         if model_problem:
             probs.append("model_" + model_problem)
-        if raw_m in MANAGED_MODEL_FAMILIES:
-            norm["model"] = raw_m
+        if raw_m in MANAGED_MODEL_FAMILIES or raw_m in NON_DEVIN_MODELS: norm["model"] = raw_m
         norm["worker"], norm["index"] = worker_id(t, i, fleet_id), i
-        if auto_route:
+        if auto_route and raw_m not in NON_DEVIN_MODELS:
             norm = router.route_task(norm, primary=primary_model, include_tool_route=False)
-        norm.update({k: t[k] for k in ("symbols", "domains", "baseCommit", "needsRestart") if k in t})
+        norm.update({k: t[k] for k in ("symbols", "domains", "baseCommit", "needsRestart", "routedDealer", "routeAction") if k in t})
         if raw_m in ("", "auto", "default"):
             norm["model"] = primary_model
-            if auto_route:
-                norm["routeReason"] = "shared-managed-model"
-        if norm["worker"] in seen:
-            probs.append("duplicate worker id %r (task[%d])" % (norm["worker"], seen[norm["worker"]]))
+            if auto_route: norm["routeReason"] = "shared-managed-model"
+        if norm["worker"] in seen: probs.append("duplicate worker id %r (task[%d])" % (norm["worker"], seen[norm["worker"]]))
         seen[norm["worker"]] = i
         norms.append(norm)
         issues += ["task[%d] %s" % (i, x) for x in probs]
@@ -102,7 +100,9 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
         norms, free_meta = router.assign_free_pool_models(norms, queue_state=queue_state or {}, primary=primary_model, verifier=free_verifier, cache_path=free_cache)
         for norm in norms:
             requested = str(tasks[norm["index"]].get("model") or "").strip().lower()
-            if requested in MANAGED_MODEL_FAMILIES and norm.get("model") != requested:
+            if requested in NON_DEVIN_MODELS:
+                norm.update(model=requested, modelRouteReason="campaign-non-devin-lane")
+            elif requested in MANAGED_MODEL_FAMILIES and norm.get("model") != requested:
                 norm["model"] = requested
                 norm["modelRouteReason"] = "explicit-model-pending"
                 if requested != primary_model and requested not in free_meta["verifiedFreeModels"]:
@@ -167,7 +167,7 @@ def cmd_validate(args):
             queue_state=qs, free_cache=getattr(args, "free_model_cache", None), isolation=iso)
     held = {t["worker"]: t["modelBlocked"] for t in (norms or []) if t.get("modelBlocked")}
     ok = not issues and not conflicts and not held
-    keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routeReason", "modelRouteReason", "modelBlocked")
+    keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routedDealer", "routeAction", "routeReason", "modelRouteReason", "modelBlocked")
     out = {"ok": ok, "issues": issues, "conflicts": conflicts, "maxWorkers": min(MAX_WORKERS, args.max_workers),
            "taskCount": len(tasks), "tasks": [{k: t[k] for k in keys if k in t} for t in (norms or [])],
            "worktreeIsolation": iso,
@@ -279,7 +279,7 @@ def _status_rows(doc, by_id):
     req_keys = ("worker", "run_id", "state", "terminal", "accepted", "acceptanceStatus", "modelArg", "modelSeen", "modelSwitches")
     rows = []
     for w in doc["workers"]:
-        s = by_id.get(w.get("run_id"), {})
+        s = progress.fleet_status(w, by_id.get(w.get("run_id"), {}))
         reason = s.get("reason") if s else "exact_status_unobserved"
         row = {"worker": w["worker"], "run_id": w.get("run_id"), "state": s.get("state"), "terminal": s.get("terminal"),
                "accepted": s.get("accepted"), "acceptanceStatus": s.get("acceptanceStatus"), "modelArg": s.get("modelArg"),
@@ -316,6 +316,8 @@ def cmd_status(args):
         if not args.watch or all_term or time.time() >= deadline:
             out = {"ok": bool(res.get("ok")), "allTerminal": all_term, "watched": bool(args.watch),
                    "counts": res.get("counts"), "runs": rows, "reason": res.get("reason")}
+            if isinstance(out["counts"], dict) and "accepted" in out["counts"]:
+                out["counts"] = dict(out["counts"], accepted=sum(r["accepted"] is True for r in rows))
             import devin_fleet_parallel_ext as pext
             out.update(pext.status_observations(args, doc["workers"], by_id, datetime.now(timezone.utc)))
             return (0 if res.get("ok") else 1), out

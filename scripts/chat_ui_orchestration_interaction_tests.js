@@ -549,6 +549,48 @@ test('U04: WEB_SEARCH_RAG leaves unobserved providers idle and detaches only the
   assert.ok(constellationLinks(svg, 'evidence').every(link => !link.dataset.linkKey.includes('naver')));
 });
 
+test('an unobserved route does not detach Plan, while a route failure still does', () => {
+  const projection = require(PROJ_PATH);
+  const cases = [
+    { status: 'warn', reason: 'route_unobserved', state: 'unseen', motion: 'none' },
+    { status: 'warn', reason: 'route_provider_warn', state: 'detached_failed', motion: 'detach' },
+    { status: 'failed', reason: 'route_failed', state: 'detached_failed', motion: 'detach' },
+  ];
+  for (const { status, reason, state, motion } of cases) {
+    const h = loadUiHarness();
+    const { assistant, row } = mountWaitRow(h);
+    h.pv.observe(assistant, 'retrieval_started');
+    const signal = { blocks: [
+      { id: 'intake', status: 'done' },
+      { id: 'route', status, reason },
+      { id: 'retrieve', status: 'done', reason: 'web:2-vector:0' },
+    ] };
+    const assembly = projection.projectBlockAssembly(null, signal);
+    h.pv.observeBlocks(assistant, signal);
+    const svg = row.querySelector('.chat-wait-cube__svg');
+    const plan = blockNodes(svg).get('plan');
+    assert.deepEqual([assembly.byId.plan.state, plan.dataset.blockState, plan.dataset.motionMode],
+      [state, state, motion], reason);
+  }
+});
+
+test('a weighted fusion receipt does not mark independent reranking as executed', () => {
+  const h = loadUiHarness();
+  const { assistant, row } = mountWaitRow(h);
+  const fusion = { method: 'WEIGHTED_RRF', nonemptyInputs: 2, outputCount: 3 };
+  const signal = { blocks: [{ id: 'rerank', status: 'done', reason: 'fusion:weighted_rrf:3' }] };
+  const assembly = h.projApi.projectBlockAssembly({ fusion }, signal);
+  assert.equal(assembly.byId.fusion.state, 'docked');
+  h.pv.observeBlocks(assistant, signal);
+  const svg = row.querySelector('.chat-wait-cube__svg');
+  assert.equal(blockNodes(svg).get('fusion').dataset.blockState, 'docked');
+  assert.equal(svg.dataset.strata, 'natural');
+  const reranked = { blocks: [{ id: 'rerank', status: 'done', reason: 'ce:executed' }] };
+  assert.equal(h.projApi.projectBlockAssembly({ fusion }, reranked).byId.fusion.state, 'reranked');
+  h.pv.observeBlocks(assistant, reranked);
+  assert.equal(svg.dataset.strata, 'reranked');
+});
+
 test('DIRECT_ANSWER marks search blocks skipped while answer generation stays active', () => {
   const h = loadUiHarness();
   const { assistant, row } = mountWaitRow(h);

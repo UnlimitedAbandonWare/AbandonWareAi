@@ -1,4 +1,4 @@
-# ReloadLock.ps1 - reload guard + mutex lock + debounced pending queue (prl-05 lane,
+﻿# ReloadLock.ps1 - reload guard + mutex lock + debounced pending queue (prl-05 lane,
 # PORT-AWARE-RELOAD-CONTRACT section 3). PowerShell 5.1, dot-source.
 # All functions return pscustomobject; ok/allowed + reason fields instead of exceptions.
 #
@@ -143,14 +143,50 @@ function Test-ReloadAllowed {
     if (-not $launcherBusy -and (Test-RLCmdMatch $procs '(?i)start_rag_stack\.ps1')) { $launcherBusy = $true }
     if ($launcherBusy) { return (& $deny 'launcher-already-running' 60) }
 
-    $watchBusy = Test-RLCmdMatch $procs '(?i)dev_reload_watch'
+    $watchBusy = $false
+    $wantDevWatch  = ($ServiceId -eq 'spring-dev')
+    $wantMainWatch = ($ServiceId -eq 'meta-display-spring')
+    $mainStatePid = 0
+    $mainStateFile = Join-Path $sd 'dev-reload\watch.state.json'
+    if (Test-Path -LiteralPath $mainStateFile -PathType Leaf) {
+        $mws = Read-RLJson $mainStateFile
+        if ([string](Get-RLProp $mws 'status') -ne 'stopped' -and
+            ([string](Get-RLProp $mws 'target') -eq 'main' -or [int](Get-RLProp $mws 'port') -eq 18180)) {
+            try { $mainStatePid = [int](Get-RLProp $mws 'pid') } catch { $mainStatePid = 0 }
+        }
+    }
+    foreach ($wp in @($procs | Where-Object { [string]$_.CommandLine -match '(?i)\b(powershell|pwsh)(\.exe)?\b[^\r\n]*\bdev_reload_watch(\.ps1)?(?![A-Za-z0-9_-])' })) {
+        $wcmd = [string]$wp.CommandLine
+        $isMainCmd = ($wcmd -match '(?i)(-MetaDisplay\b|-Target\s+[''"]?main\b|-Port\s+1818[012]\b)') -or ([int]$wp.ProcessId -eq $mainStatePid -and $mainStatePid -gt 0)
+        if ($isMainCmd) {
+            if (-not $wantDevWatch) { $watchBusy = $true; break }
+            continue
+        }
+        # Default unflagged dev_reload_watch.ps1 (or explicit -Target dev / -Port 18190) owns dev 18190 only.
+        if (-not $wantMainWatch) { $watchBusy = $true; break }
+    }
     if (-not $watchBusy) {
-        $wsPath = Join-Path $sd 'dev-reload\watch.state.json'
-        if (Test-Path -LiteralPath $wsPath -PathType Leaf) {
+        $stateFiles = @(
+            (Join-Path $sd 'dev-reload\watch.dev.state.json'),
+            (Join-Path $sd 'dev-reload\watch.state.json')
+        )
+        foreach ($wsPath in $stateFiles) {
+            if (-not (Test-Path -LiteralPath $wsPath -PathType Leaf)) { continue }
             $ws = Read-RLJson $wsPath
             $wpid = 0; try { $wpid = [int](Get-RLProp $ws 'pid') } catch { $wpid = 0 }
             $wst = [string](Get-RLProp $ws 'status')
-            if ($wpid -gt 0 -and $wst -ne 'stopped' -and (Test-RLProcAlive $procs $wpid)) { $watchBusy = $true }
+            if ($wpid -le 0 -or $wst -eq 'stopped' -or -not (Test-RLProcAlive $procs $wpid)) { continue }
+            $wTarget = [string](Get-RLProp $ws 'target')
+            $wPort   = 0; try { $wPort = [int](Get-RLProp $ws 'port') } catch { $wPort = 0 }
+            if ($wTarget -eq 'dev' -or $wPort -eq 18190) {
+                if (-not $wantMainWatch) { $watchBusy = $true; break }
+                continue
+            }
+            if ($wTarget -eq 'main' -or $wPort -eq 18180) {
+                if (-not $wantDevWatch) { $watchBusy = $true; break }
+                continue
+            }
+            $watchBusy = $true; break
         }
     }
     if ($watchBusy) { return (& $deny 'devwatch-active' 60) }

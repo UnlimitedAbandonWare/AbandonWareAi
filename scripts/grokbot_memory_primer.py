@@ -258,6 +258,19 @@ def _score_candidate(*, item_task_id="", item_paths=(), text="", when_key="",
     return (task_hit, path_hits, term_hits, str(when_key or ""))
 
 
+_INACTIVE_BRIEF_STATUSES = frozenset({"SUPERSEDED", "REVOKED", "DROPPED", "CANCELLED", "OBSOLETE", "EXPIRED"})
+
+
+def _is_inactive_brief(row):
+    if not isinstance(row, dict):
+        return True
+    status = str(row.get("status") or "").strip().upper()
+    if status in _INACTIVE_BRIEF_STATUSES or row.get("superseded") is True or row.get("revoked") is True:
+        return True
+    summary = str(row.get("summaryKo") or "").strip().upper()
+    return summary.startswith(("[SUPERSEDED", "[REVOKED", "[DROPPED"))
+
+
 def recent_briefs(limit=3, path=BRIEFS_JSONL, *, task_id=None, scope=None, paths=None, query=None):
     rows = []
     try:
@@ -267,7 +280,9 @@ def recent_briefs(limit=3, path=BRIEFS_JSONL, *, task_id=None, scope=None, paths
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    parsed = json.loads(line)
+                    if not _is_inactive_brief(parsed):
+                        rows.append(parsed)
                 except Exception:
                     continue
     except Exception:
@@ -593,13 +608,40 @@ def recent_commit_experiences(limit=3, root=ROOT, *, task_id=None, scope=None, p
     return [r for _, r in scored[:limit_n]]
 
 
+def _historical_catalog_experiences(*, task_id=None, scope=None, paths=None, query=None, root=ROOT):
+    if not _has_selector(task_id, scope, paths, query):
+        return []
+    try:
+        try:
+            from dev_knowledge_catalog import recall_candidates
+        except ModuleNotFoundError:
+            from scripts.dev_knowledge_catalog import recall_candidates
+    except Exception:
+        return []
+    ask = " ".join(part.strip() for part in (query or "", task_id or "") if part and str(part).strip())
+    t_paths = _norm_rel_paths(scope, paths)
+    try:
+        return recall_candidates(root, ask=ask, targets=t_paths, limit=2, max_bytes=1200)
+    except Exception:
+        return []
+
+
 def tier2_episodic(*, task_id=None, scope=None, paths=None, query=None, root=ROOT):
+    exps = list(recent_commit_experiences(
+        root=root, task_id=task_id, scope=scope, paths=paths, query=query
+    ))
+    seen_ids = {r.get("taskId") for r in exps if r.get("taskId")}
+    for cand in _historical_catalog_experiences(
+        task_id=task_id, scope=scope, paths=paths, query=query, root=root
+    ):
+        tid = cand.get("taskId")
+        if tid and tid not in seen_ids:
+            seen_ids.add(tid)
+            exps.append(cand)
     return {
         "briefs": recent_briefs(task_id=task_id, scope=scope, paths=paths, query=query),
         "sessions": recent_sessions(task_id=task_id, scope=scope, paths=paths, query=query),
-        "experience": recent_commit_experiences(
-            root=root, task_id=task_id, scope=scope, paths=paths, query=query
-        ),
+        "experience": exps,
     }
 
 
@@ -633,20 +675,61 @@ _NATIVE_MODEL = re.compile(
     r"neon(?!\s+postgres(?:ql)?\b)|argon|carbon|hydrogen)\b|(?:네온|아르곤|카본|하이드로젠)",
     re.IGNORECASE,
 )
-_NEON_DATABASE = re.compile(r"\b(?:Neon\s+Postgres(?:ql)?|Postgres(?:ql)?\s*\(Neon\))", re.I)
+_NON_MODEL_TERMS = re.compile(
+    r"\b(?:Neon\s+Postgres(?:ql)?|Postgres(?:ql)?\s*\(Neon\)|"
+    r"carbon[ -]+(?:fiber|fibre|steel|dioxide|emissions|footprint)|"
+    r"hydrogen[ -]+(?:fuel|energy|electrolysis|storage|pipeline|project))\b", re.I,
+)
 _NATIVE_CONTEXT = re.compile(
-    r"\b(?:antigravity|agy|gemini|commander|planner|orchestrator|fallback|escalat\w*|use|select|retain|prefer|recommend|default|promot\w*|primary|lead)\b|"
-    r"(?:지휘|승격|폴백|오케스트레이터|플래너|선택|전환|사용|추천|주력|기본|우선)", re.IGNORECASE,
+    r"\b(?:commander|planner|orchestrator|fallback)\b|"
+    r"(?:지휘|승격|폴백|오케스트레이터|플래너)", re.IGNORECASE,
+)
+_NATIVE_SCOPE = re.compile(
+    r"\b(?:antigravity|agy|gemini|model|extra[ -]high)\b|(?:안티그래비티|제미나이|모델|엑스트라 하이)", re.I,
+)
+_NATIVE_CHOICE = re.compile(
+    r"\b(?:escalate|select|prefer|recommend|default|promote|primary|switch|use)\b|"
+    r"(?:선택|전환|추천|주력|기본|우선|사용)", re.I,
+)
+_SHORT_NATIVE_ROLE = re.compile(
+    r"(?:neon|argon|carbon|hydrogen)\s+(?:is\s+)?(?:primary|default|fallback)[.!]?|"
+    r"(?:네온|아르곤|카본|하이드로젠)\s*(?:주력|기본|폴백|(?:으?로)\s*(?:자동\s*)?전환)[.!]?", re.I,
+)
+_DIRECT_NATIVE_CHOICE = re.compile(
+    r"(?:use|switch to|default to|select|prefer|choose|run|promote|escalate to)\s+"
+    r"(?:the\s+)?(?:gemini[ -]+4[ -]+)?(?:neon|argon|carbon|hydrogen)\b"
+    r"(?:\s+for\s+(?:architecture|coding|development|debugging|implementation|planning|"
+    r"review|testing|verification)\b[^.!?]*)?\s*[.!?]?|"
+    r"(?:네온|아르곤|카본|하이드로젠)\s*(?:을|를)\s*(?:선택|사용|추천)(?:한다|하세요)?[.!?]?",
+    re.I,
 )
 _RECALLED_TEXT_FIELDS = (
     "topic", "summary", "title", "model", "pattern", "failedApproach", "followUp", "acceptanceClaim",
 )
 
 
+def native_model_policy_ref(root) -> str:
+    """Return the repository-local authority for the automatic recall boundary."""
+    path = _NATIVE_MODEL_POLICY.split("#", 1)[0]
+    return _NATIVE_MODEL_POLICY if os.path.isfile(os.path.join(root, path)) else ""
+
+
+def recalled_native_model_policy(*parts) -> bool:
+    """Identify recalled model-selection advice, preserving database and domain terms."""
+    text = _NON_MODEL_TERMS.sub("", " ".join(str(part or "") for part in parts))
+    return any(
+        _NATIVE_MODEL.search(sentence) and (
+            _NATIVE_CONTEXT.search(sentence)
+            or (_NATIVE_SCOPE.search(sentence) and _NATIVE_CHOICE.search(sentence))
+            or _SHORT_NATIVE_ROLE.fullmatch(sentence.strip())
+            or _DIRECT_NATIVE_CHOICE.fullmatch(sentence.strip())
+        )
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", text)
+    )
+
+
 def _native_policy_episode(row):
-    text = " ".join(str(row.get(field) or "") for field in _RECALLED_TEXT_FIELDS)
-    text = _NEON_DATABASE.sub("", text)
-    return bool(_NATIVE_MODEL.search(text) and _NATIVE_CONTEXT.search(text))
+    return recalled_native_model_policy(*(row.get(field) for field in _RECALLED_TEXT_FIELDS))
 
 
 # ---------------- assembly ----------------

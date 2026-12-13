@@ -1,0 +1,651 @@
+diff --git a/main/java/com/example/lms/agent/roster/MultiAgentController.java b/main/java/com/example/lms/agent/roster/MultiAgentController.java
+--- a/main/java/com/example/lms/agent/roster/MultiAgentController.java
++++ b/main/java/com/example/lms/agent/roster/MultiAgentController.java
+@@ -1,7 +1,13 @@
+ package com.example.lms.agent.roster;
+ 
++import com.example.lms.service.AttachmentOwnerIdentity;
++import com.example.lms.web.ClientOwnerKeyResolver;
++import com.example.lms.web.OwnerKeyBootstrapFilter;
++import jakarta.servlet.http.HttpServletRequest;
+ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+ import org.springframework.http.MediaType;
++import org.springframework.security.core.Authentication;
++import org.springframework.security.core.userdetails.UserDetails;
+ import org.springframework.web.bind.annotation.GetMapping;
+ import org.springframework.web.bind.annotation.PostMapping;
+ import org.springframework.web.bind.annotation.RequestBody;
+@@ -27,7 +33,13 @@
+     @GetMapping public List<ProductAgentRegistry.RosterEntry> agents() { return registry.roster(); }
+ 
+     /** Run the requested agents after service-level input validation. */
+-    @PostMapping("/run") public MultiAgentRunService.RunResponse run(@RequestBody MultiAgentRunService.RunRequest request) {
+-        return service.run(request);
++    @PostMapping("/run") public MultiAgentRunService.RunResponse run(
++            @RequestBody MultiAgentRunService.RunRequest request, HttpServletRequest servletRequest) {
++        String username = servletRequest.getUserPrincipal() instanceof Authentication auth && auth.isAuthenticated()
++                && auth.getPrincipal() instanceof UserDetails user ? user.getUsername() : null;
++        String ownerKey = OwnerKeyBootstrapFilter.usableOwnerKey(new ClientOwnerKeyResolver(servletRequest).ownerKey());
++        AttachmentOwnerIdentity owner = username == null && ownerKey == null ? null
++                : AttachmentOwnerIdentity.forActor(username, ownerKey);
++        return service.run(request, owner);
+     }
+ }
+diff --git a/main/java/com/example/lms/agent/roster/MultiAgentRunService.java b/main/java/com/example/lms/agent/roster/MultiAgentRunService.java
+--- a/main/java/com/example/lms/agent/roster/MultiAgentRunService.java
++++ b/main/java/com/example/lms/agent/roster/MultiAgentRunService.java
+@@ -49,7 +49,12 @@
+ 
+     /** Execute one to three unique enabled IDs, preserving requested result ordering. */
+     public RunResponse run(RunRequest input) {
++        return run(input, null);
++    }
++
++    RunResponse run(RunRequest input, com.example.lms.service.AttachmentOwnerIdentity owner) {
+         RunRequest request = validate(input);
++        String ownerHash = owner == null ? null : owner.hash();
+         long started = System.nanoTime();
+         ChatRunExecutionContext parentRun = ChatRunExecutionContext.current();
+         var parentBudget = ChatRunExecutionContext.requestDeadline();
+@@ -62,12 +67,12 @@
+         var pending = new LinkedHashMap<Future<AgentResult>, WorkerAttempt>();
+         var results = new LinkedHashMap<String, AgentResult>();
+         for (String id : request.agents()) {
+-            submit(completion, pending, results, registry.find(id).orElseThrow(), agentRequest(request), deadline, parentRun);
++            submit(completion, pending, results, registry.find(id).orElseThrow(), agentRequest(request, ownerHash), deadline, parentRun);
+         }
+         String cancellationReason = collect(request.mode(), completion, pending, results, deadline, started, parentRun);
+         cancelPending(pending, results, cancellationReason, started, parentRun);
+         var ordered = request.agents().stream().map(results::get).toList();
+-        Merged merged = "merge".equals(request.mode()) ? merge(ordered, request, deadline, parentRun) : null;
++        Merged merged = "merge".equals(request.mode()) ? merge(ordered, request, ownerHash, deadline, parentRun) : null;
+         long totalMs = elapsed(started);
+         for (var result : ordered) {
+             log.info("[AWX][agents] id={} status={} ms={}", result.agentId(), result.status(), result.latencyMs());
+@@ -248,7 +253,8 @@
+         });
+     }
+ 
+-    private Merged merge(List<AgentResult> results, RunRequest request, long deadline, ChatRunExecutionContext parentRun) {
++    private Merged merge(List<AgentResult> results, RunRequest request, String ownerHash,
++                         long deadline, ChatRunExecutionContext parentRun) {
+         var usable = results.stream().filter(AgentResult::ok).filter(r -> !r.text().isBlank())
+                 .sorted(Comparator.comparing((AgentResult r) -> "OK".equals(r.status())).reversed()
+                         .thenComparing(Comparator.comparingInt((AgentResult r) -> r.citations().size()).reversed())
+@@ -262,7 +268,7 @@
+             var judgeAttempt = new WorkerAttempt("judge-merge", judgeOpHash, new java.util.concurrent.atomic.AtomicBoolean(false));
+             try {
+                 var future = workers.submit(() -> execute(judge.get(), new AgentRequest(request.message(), history,
+-                        null, request.surface(), Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), Map.of()),
++                        ownerHash, request.surface(), Duration.ofNanos(Math.max(1, deadline - System.nanoTime())), Map.of()),
+                         deadline, parentRun, judgeAttempt));
+                 try {
+                     var judged = future.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+@@ -293,8 +299,8 @@
+                 citations, "deterministic");
+     }
+ 
+-    private static AgentRequest agentRequest(RunRequest request) {
+-        return new AgentRequest(request.message(), List.of(), null, request.surface(),
++    private static AgentRequest agentRequest(RunRequest request, String ownerHash) {
++        return new AgentRequest(request.message(), List.of(), ownerHash, request.surface(),
+                 Duration.ofMillis(request.budgetMs()), Map.of());
+     }
+ 
+diff --git a/main/java/com/example/lms/agent/roster/PromptAgent.java b/main/java/com/example/lms/agent/roster/PromptAgent.java
+--- a/main/java/com/example/lms/agent/roster/PromptAgent.java
++++ b/main/java/com/example/lms/agent/roster/PromptAgent.java
+@@ -1,6 +1,7 @@
+ package com.example.lms.agent.roster;
+ 
+ import com.example.lms.dto.ChatRequestDto;
++import com.example.lms.service.AttachmentOwnerIdentity;
+ import com.example.lms.service.ChatService;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+@@ -40,6 +41,9 @@
+                                 h.getOrDefault("role", "user"), h.getOrDefault("content", ""))).toList())
+                         .model(model).strictModelSelection(true).memoryMode("ephemeral")
+                         .useWebSearch(false).useRag(false).maxTokens(1024).build();
++                if (request.ownerHash() != null) {
++                    dto.bindVerifiedRequestOwner(new AttachmentOwnerIdentity(request.ownerHash()));
++                }
+                 var result = service.continueChat(dto);
+                 if (result == null || result.content() == null || result.content().isBlank()) continue;
+                 var citations = result.evidence().stream().filter(PromptAgent::isHttpUrl)
+diff --git a/main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java b/main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java
+--- a/main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java
++++ b/main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java
+@@ -216,7 +216,7 @@
+ 
+     private static final Pattern SELF_CONTAINED_CHAT_TASK = Pattern.compile(
+             "(?iu)^\\s*((?:translate|rewrite|proofread|summari[sz]e)\\b[^:\\r\\n]{0,100}"
+-                    + "|(?:다음|아래)\\s*(?:문장|문단|텍스트|글)(?:을|를)?\\s*"
++                    + "|(?:이|다음|아래)\\s*(?:문장|문단|텍스트|글)(?:을|를|만)?\\s*"
+                     + "(?:(?:[\\p{L}]{1,14}(?:어|말|문|글)(?:으)?로\\s+)?번역|교정|요약|고쳐\\s*쓰기)"
+                     + "[^:\\r\\n]{0,70})[:\\n]\\s*\\S");
+     private static final Pattern PUBLIC_EVIDENCE_INTENT = Pattern.compile(
+diff --git a/main/java/com/example/lms/service/ChatPromptContextStep.java b/main/java/com/example/lms/service/ChatPromptContextStep.java
+--- a/main/java/com/example/lms/service/ChatPromptContextStep.java
++++ b/main/java/com/example/lms/service/ChatPromptContextStep.java
+@@ -23,6 +23,7 @@
+     private ChatPromptContextStep() {}
+ 
+     record Turn(String question, String confirmedSubject, String lastAnswer, String history,
++                List<ChatHistoryService.RecentHistoryTurn> recentHistoryTurns, boolean topicMemoryScoped,
+                 Map<String, String> responsePreferences, ChatConversationContext conversation,
+                 ConversationFrameV1 frame) {}
+ 
+@@ -33,7 +34,8 @@
+     record Policy(String intent, String domain, String subject,
+                   InteractionEvidencePolicy.Decision interaction, VerbosityProfile verbosity,
+                   List<String> sections, QueryDomain queryDomain, GuardProfile guard,
+-                  VisionMode vision, AnswerMode answer, MemoryMode memory) {}
++                  VisionMode vision, AnswerMode answer, MemoryMode memory,
++                  boolean unresolvedEntityIdentity, String unresolvedEntityName, boolean generalBackgroundAllowed) {}
+ 
+     static PromptContext.Builder assemble(Turn turn, Evidence evidence, Policy policy,
+                                           Function<String, String> traceText,
+@@ -52,6 +54,8 @@
+                 // Supplied recent turns are already emitted as role messages.
+                 .lastAssistantAnswer(conversation.present() ? null : turn.lastAnswer())
+                 .history(conversation.present() ? "" : turn.history())
++                .recentHistoryTurns(turn.recentHistoryTurns())
++                .topicMemoryScoped(turn.topicMemoryScoped())
+                 .responsePreferences(turn.responsePreferences())
+                 .conversationScope(conversation.scope())
+                 .focusAnswerLengthChars(conversation.focusAnswerLengthChars())
+@@ -61,6 +65,9 @@
+                 .intent(policy.intent())
+                 .domain(policy.domain())
+                 .subject(policy.subject())
++                .unresolvedEntityIdentity(policy.unresolvedEntityIdentity())
++                .unresolvedEntityName(policy.unresolvedEntityName())
++                .generalBackgroundAllowed(policy.generalBackgroundAllowed())
+                 .ragEnabled(evidence.retrievalEnabled())
+                 // A null list means disabled. An empty list means enabled with zero results.
+                 .web(evidence.web())
+diff --git a/main/java/com/example/lms/service/ChatWebRetrievalStep.java b/main/java/com/example/lms/service/ChatWebRetrievalStep.java
+--- a/main/java/com/example/lms/service/ChatWebRetrievalStep.java
++++ b/main/java/com/example/lms/service/ChatWebRetrievalStep.java
+@@ -72,11 +72,12 @@
+                     if (document != null) return List.of(document);
+                 }
+             }
+-            List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
++            PrimaryResult primary = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
+                     webSearchRetriever, optionalFallback);
+-            var results = applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
++            var results = applyFallback(request, primary.contents(), analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
+             if (source == null) {
+-                if (request.approvedEvidence() != null || request.hints() == null || !request.hints().isAllowWeb()
++                if (primary.reusedLitePrefetch() || request.approvedEvidence() != null
++                        || request.hints() == null || !request.hints().isAllowWeb()
+                         || request.lowBudget() || request.hints().isStrikeMode() || request.hints().isBypassMode()
+                         || QueryRiskClassifier.classify(original, null) == RiskBand.HIGH
+                         || !(webSearchRetriever instanceof WebSearchRetriever standard)) return results;
+@@ -108,7 +109,9 @@
+         return budget instanceof Number value && value.longValue() > 0L ? value.longValue() : Long.MAX_VALUE;
+     }
+ 
+-    private static List<Content> retrievePrimary(Request request, HybridLookup hybrid,
++    private record PrimaryResult(List<Content> contents, boolean reusedLitePrefetch) {}
++
++    private static PrimaryResult retrievePrimary(Request request, HybridLookup hybrid,
+                                                 ContentRetriever analyzeWebSearchRetriever,
+                                                 ContentRetriever webSearchRetriever,
+                                                 BooleanSupplier optionalFallback) {
+@@ -162,10 +165,11 @@
+                 TraceStore.put("search.mode.lightPrefetch.hybridBypass.count", prefetched.size());
+                 TraceStore.put("search.mode.lightPrefetch.hybridBypass.reason", "prefetched_web_evidence");
+             }
+-            return queries.size() == 1
++            var reused = queries.size() == 1
+                     ? recoverComparisonGap(request, primaryQuery, prefetchQuery, prefetched, comparisonOperands,
+                             missingOperands, webSearchRetriever, optionalFallback)
+                     : prefetched;
++            return new PrimaryResult(reused, route == DynamicRagRoute.LITE_RAG);
+         }
+         List<Content> fused;
+         if (preLlmRetrievalBudgetLow) {
+@@ -222,7 +226,7 @@
+             TraceStore.inc("rag.dynamic.searchCalls");
+             fused = hybrid.retrieve(hasPlan ? queries : request.planned(), plateLimit, sessionIdLong, metaHints);
+         }
+-        if (approvedToolWebEvidence != null) return fused;
++        if (approvedToolWebEvidence != null) return new PrimaryResult(fused, false);
+         if (prefetched.isEmpty()) {
+             if (request.useWebOnly() && !forceLightSearchMode && route == DynamicRagRoute.WEB_SEARCH_RAG
+                     && queries.size() == 1 && fused != null && !fused.isEmpty()) {
+@@ -231,15 +235,15 @@
+                     var missing = operands.stream()
+                             .filter(operand -> fused.stream().noneMatch(doc -> mentionsWithLocator(doc, operand)))
+                             .toList();
+-                    return recoverComparisonGap(request, primaryQuery, primaryQuery, fused, operands, missing,
+-                            webSearchRetriever, optionalFallback);
+-                }
+-            }
+-            return fused;
++                    return new PrimaryResult(recoverComparisonGap(request, primaryQuery, primaryQuery, fused,
++                            operands, missing, webSearchRetriever, optionalFallback), false);
++                }
++            }
++            return new PrimaryResult(fused, false);
+         }
+         TraceStore.put("retrieval.web.matchedPrefetch.used", true);
+-        if (fused == null || fused.isEmpty()) return prefetched;
+-        return mergePrefetch(prefetched, fused, comparisonOperands, missingOperands, plateLimit);
++        if (fused == null || fused.isEmpty()) return new PrimaryResult(prefetched, false);
++        return new PrimaryResult(mergePrefetch(prefetched, fused, comparisonOperands, missingOperands, plateLimit), false);
+     }
+ 
+     private static List<ScopedEntity> comparisonOperands(String question) {
+diff --git a/main/java/com/example/lms/service/ChatWorkflow.java b/main/java/com/example/lms/service/ChatWorkflow.java
+--- a/main/java/com/example/lms/service/ChatWorkflow.java
++++ b/main/java/com/example/lms/service/ChatWorkflow.java
+@@ -3808,25 +3808,22 @@
+                 && com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(userQuery) == null
+                 && !retrievalReleaseContract.explicitDirectOff();
+         var characterDocument = useRag && characterTurn != null ? characterTurn.character().document() : null;
++        boolean allowPromptBackground = generalBackgroundAllowed && useWeb && characterDocument == null
++                && !(unresolvedEntityIdentity
++                        && (promptWebDocs == null || promptWebDocs.isEmpty())
++                        && (promptVectorDocs == null || promptVectorDocs.isEmpty()));
+         var ctxBuilder = ChatPromptContextStep.assemble(
+                 new ChatPromptContextStep.Turn(userQuery, lockedSubject == null ? null : lockedSubject.name(),
+-                        lastAnswer, historyStr,
++                        lastAnswer, historyStr, promptHistoryTurns, activeTopic.scopesMemory(),
+                         responsePreferences(req), conversationContext, conversationFrame),
+                 new ChatPromptContextStep.Evidence(useWeb || useRag, promptWebDocs, promptVectorDocs, memoryCtx,
+                         rules, ragSupportContext, promptComposition),
+                 new ChatPromptContextStep.Policy(intent, characterTurn != null ? "GENSHIN" : domain,
+                         lockedSubject != null ? lockedSubject.name()
+                                 : characterTurn != null ? characterTurn.name() : analysis == null ? null : analysis.getTargetObject(),
+-                        interactionPolicyDecision, vp, sections, queryDomain, guardProfile, visionMode, answerMode, memoryMode),
+-                ChatWorkflow::safeTraceString, ChatWorkflow::safeTraceDouble)
+-                .recentHistoryTurns(promptHistoryTurns)
+-                .topicMemoryScoped(activeTopic.scopesMemory())
+-                .unresolvedEntityIdentity(unresolvedEntityIdentity)
+-                .unresolvedEntityName(unqualifiedEntityName)
+-                .generalBackgroundAllowed(generalBackgroundAllowed && useWeb && characterDocument == null
+-                        && !(unresolvedEntityIdentity
+-                                && (promptWebDocs == null || promptWebDocs.isEmpty())
+-                                && (promptVectorDocs == null || promptVectorDocs.isEmpty())));
++                        interactionPolicyDecision, vp, sections, queryDomain, guardProfile, visionMode, answerMode, memoryMode,
++                        unresolvedEntityIdentity, unqualifiedEntityName, allowPromptBackground),
++                ChatWorkflow::safeTraceString, ChatWorkflow::safeTraceDouble);
+         List<dev.langchain4j.data.document.Document> promptLocalDocs = List.of();
+         if (characterDocument != null) {
+             promptLocalDocs = List.of(characterDocument);
+diff --git a/main/java/com/example/lms/trace/SafeRedactor.java b/main/java/com/example/lms/trace/SafeRedactor.java
+--- a/main/java/com/example/lms/trace/SafeRedactor.java
++++ b/main/java/com/example/lms/trace/SafeRedactor.java
+@@ -3,6 +3,10 @@
+ 
+ import com.example.lms.debug.PromptMasker;
+ 
++import java.io.InvalidObjectException;
++import java.io.ObjectInputStream;
++import java.io.Serial;
++import java.io.Serializable;
+ import java.net.URI;
+ import java.nio.charset.StandardCharsets;
+ import java.security.MessageDigest;
+@@ -93,7 +97,10 @@
+ 
+     // Only summaries produced here retain their identity on a second pass.
+     // A caller-supplied map with {present,len,hash12} is still untrusted input.
+-    private static final class DiagnosticSummary extends AbstractMap<String, Object> {
++    private static final class DiagnosticSummary extends AbstractMap<String, Object> implements Serializable {
++        @Serial
++        private static final long serialVersionUID = 1L;
++
+         private final Map<String, Object> fields;
+ 
+         private DiagnosticSummary(Map<String, Object> fields) {
+@@ -103,6 +110,37 @@
+         @Override
+         public Set<Entry<String, Object>> entrySet() {
+             return fields.entrySet();
++        }
++
++        // LangGraph checkpoints keep the redacted summary's type and serialize only its fixed fields.
++        @Serial
++        private Object writeReplace() {
++            return new SerializedDiagnosticSummary((Boolean) fields.get("present"), (Integer) fields.get("len"),
++                    (String) fields.get("hash12"), (String) fields.get("host"), fields.containsKey("empty"));
++        }
++
++        @Serial
++        private void readObject(ObjectInputStream stream) throws InvalidObjectException {
++            throw new InvalidObjectException("Diagnostic summary requires its serialization proxy");
++        }
++    }
++
++    private record SerializedDiagnosticSummary(boolean present, int length, String hash, String host, boolean empty)
++            implements Serializable {
++
++        @Serial
++        private Object readResolve() throws InvalidObjectException {
++            if (length < 0 || (hash != null && !hash.matches("[0-9a-f]{12}"))
++                    || (host != null && !host.equals(extractHost("http://" + host))) || (present && empty)) {
++                throw new InvalidObjectException("Invalid redacted diagnostic summary");
++            }
++            Map<String, Object> fields = new LinkedHashMap<>();
++            fields.put("present", present);
++            fields.put("len", length);
++            fields.put("hash12", hash);
++            if (host != null) fields.put("host", host);
++            if (empty) fields.put("empty", true);
++            return new DiagnosticSummary(fields);
+         }
+     }
+     private static final Set<String> RETRIEVAL_ORDER_AUTHORITIES = Set.of(
+diff --git a/scripts/rag_eval/hard_negative_mine.py b/scripts/rag_eval/hard_negative_mine.py
+--- a/scripts/rag_eval/hard_negative_mine.py
++++ b/scripts/rag_eval/hard_negative_mine.py
+@@ -114,6 +114,8 @@
+     """Fold chunk scores to doc level (best chunk wins) and sort desc."""
+     best = {}
+     for s, d in zip(chunk_scores, chunk_docids):
++        if not math.isfinite(s):
++            continue
+         if d not in best or s > best[d]:
+             best[d] = s
+     return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
+@@ -246,13 +248,18 @@
+ def score_paths(q_tokens, q_vec, index, chunk_vecs, chunk_docids, dense_weight):
+     """Return {path: [(doc_id, score), ...] sorted desc} for bm25/dense/hybrid."""
+     bm25_ranked = ranked_docs(bm25_scores(q_tokens, index), chunk_docids)
++    return combine_paths(bm25_ranked, q_vec, chunk_vecs, chunk_docids, dense_weight)
++
++
++def combine_paths(bm25_ranked, q_vec, chunk_vecs, chunk_docids, dense_weight):
++    """Add dense and hybrid rankings only when the cache supplies a scored document."""
+     paths = {'bm25': bm25_ranked}
+-    dense_ranked = None
+-    if chunk_vecs is not None and q_vec is not None:
+-        dense_ranked = ranked_docs([dot(q_vec, v) if v is not None else float('-inf')
+-                                    for v in chunk_vecs], chunk_docids)
++    if chunk_vecs is None or q_vec is None:
++        return paths
++    scores = (dot(q_vec, v) if v is not None else float('-inf') for v in chunk_vecs)
++    dense_ranked = ranked_docs(scores, chunk_docids)
++    if dense_ranked:
+         paths['dense'] = dense_ranked
+-    if dense_ranked is not None:
+         paths['hybrid'] = hybrid_scores(minmax_map(dense_ranked),
+                                         minmax_map(bm25_ranked), dense_weight)
+     return paths
+diff --git a/scripts/rag_eval/hn_report.py b/scripts/rag_eval/hn_report.py
+--- a/scripts/rag_eval/hn_report.py
++++ b/scripts/rag_eval/hn_report.py
+@@ -105,14 +105,7 @@
+                         seen_source.add(src)
+             bm25_ranked = sorted(demoted, key=lambda kv: (-kv[1], kv[0]))
+ 
+-        paths = {'bm25': bm25_ranked}
+-        if q_vec is not None and chunk_vecs is not None:
+-            dense_ranked = HN.ranked_docs(
+-                [HN.dot(q_vec, v) if v is not None else float('-inf') for v in chunk_vecs],
+-                chunk_docids)
+-            paths['dense'] = dense_ranked
+-            paths['hybrid'] = HN.hybrid_scores(HN.minmax_map(dense_ranked),
+-                                               HN.minmax_map(bm25_ranked), dense_weight)
++        paths = HN.combine_paths(bm25_ranked, q_vec, chunk_vecs, chunk_docids, dense_weight)
+ 
+         traps = [t['doc_id'] for t in _TRAP_INDEX.get(qid, [])]
+         for path, ranked in paths.items():
+diff --git a/scripts/rag_eval/test_hard_negative.py b/scripts/rag_eval/test_hard_negative.py
+--- a/scripts/rag_eval/test_hard_negative.py
++++ b/scripts/rag_eval/test_hard_negative.py
+@@ -105,6 +105,16 @@
+ 
+ 
+ class TestScoringHelpers(unittest.TestCase):
++    def test_missing_chunk_vectors_never_cast_dense_votes(self):
++        index = HN.bm25_index([['one'], ['two'], ['three'], ['four']])
++        docs = ['partial', 'partial', 'absent', 'lower']
++        paths = HN.score_paths(['three'], [1.0], index, [None, [0.8], None, [0.2]], docs, 0.6)
++        self.assertEqual([('partial', 0.8), ('lower', 0.2)], paths['dense'])
++        self.assertEqual('partial', paths['hybrid'][0][0])
++        self.assertTrue(all(math.isfinite(s) for _, s in paths['hybrid']))
++        self.assertIn('absent', dict(paths['hybrid']))  # lexical evidence survives
++        self.assertEqual({'bm25'}, set(HN.score_paths(['one'], [1.0], index, [None] * 4, docs, 0.6)))
++
+     def test_doc_fold_best_chunk(self):
+         scores = [0.1, 0.9, 0.4]
+         docids = ['a', 'a', 'b']
+diff --git a/src/test/java/com/example/lms/agent/roster/MultiAgentControllerTest.java b/src/test/java/com/example/lms/agent/roster/MultiAgentControllerTest.java
+--- a/src/test/java/com/example/lms/agent/roster/MultiAgentControllerTest.java
++++ b/src/test/java/com/example/lms/agent/roster/MultiAgentControllerTest.java
+@@ -1,14 +1,59 @@
+ package com.example.lms.agent.roster;
+ 
++import com.example.lms.dto.ChatRequestDto;
++import com.example.lms.service.AttachmentOwnerIdentity;
++import com.example.lms.service.ChatResult;
++import com.example.lms.service.ChatService;
++import com.example.lms.web.OwnerKeyBootstrapFilter;
+ import com.fasterxml.jackson.databind.ObjectMapper;
++import jakarta.servlet.http.Cookie;
++import java.util.List;
+ import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
+ import org.springframework.context.annotation.AnnotationConfigApplicationContext;
++import org.springframework.core.io.ClassPathResource;
++import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
++import org.springframework.security.core.userdetails.User;
+ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+ import static org.assertj.core.api.Assertions.*;
++import static org.mockito.Mockito.*;
+ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+ 
+ class MultiAgentControllerTest {
++    @Test
++    void rosterBindsEachExistingBrowserOwnerAcrossWorkersAndJudge() throws Exception {
++        var chat = mock(ChatService.class);
++        when(chat.continueChat(any(ChatRequestDto.class)))
++                .thenReturn(ChatResult.of("Synthetic result", "chatgpt-oauth:synthetic", false));
++        var definitions = ProductAgentsProperties.load(new ClassPathResource("agents/product-agents.yml"));
++        var registry = new ProductAgentRegistry(definitions, List.of(), () -> chat);
++        try (var runs = new MultiAgentRunService(registry)) {
++            var mvc = MockMvcBuilders.standaloneSetup(new MultiAgentController(registry, runs)).build();
++            String body = "{\"agents\":[\"fact-check\",\"summarizer\"],\"mode\":\"merge\",\"message\":\"Synthetic\"}";
++            for (var ownerKey : List.of("b41fb0aa-37b7-4c5b-8863-fead6d4ae0dc", "8c10c907-c8c2-4443-a57c-e16afd2434f1")) {
++                mvc.perform(post("/api/agents/run").contentType("application/json")
++                        .cookie(new Cookie(OwnerKeyBootstrapFilter.OWNER_KEY, ownerKey))
++                        .content(body))
++                        .andExpect(status().isOk());
++                assertOwnerCalls(chat, AttachmentOwnerIdentity.forAnonymous(ownerKey).hash());
++            }
++            var user = new User("synthetic-signed-in", "", List.of());
++            var principal = UsernamePasswordAuthenticationToken.authenticated(user, null, user.getAuthorities());
++            mvc.perform(post("/api/agents/run").contentType("application/json").principal(principal).content(body))
++                    .andExpect(status().isOk());
++            assertOwnerCalls(chat, AttachmentOwnerIdentity.forAdministrator(user.getUsername()).hash());
++        }
++    }
++
++    private static void assertOwnerCalls(ChatService chat, String ownerHash) {
++        var calls = ArgumentCaptor.forClass(ChatRequestDto.class);
++        verify(chat, times(3)).continueChat(calls.capture());
++        assertThat(calls.getAllValues()).extracting(ChatRequestDto::getVerifiedRequestOwnerHash)
++                .containsOnly(ownerHash);
++        clearInvocations(chat);
++    }
++
+     @Test
+     void publicRosterAndRunResponsesFollowTheWireContract() throws Exception {
+         try (var context = new AnnotationConfigApplicationContext(BeanAdapterAgents.class,
+diff --git a/src/test/java/com/example/lms/gptsearch/decision/DynamicRagRouteSafetyContractTest.java b/src/test/java/com/example/lms/gptsearch/decision/DynamicRagRouteSafetyContractTest.java
+--- a/src/test/java/com/example/lms/gptsearch/decision/DynamicRagRouteSafetyContractTest.java
++++ b/src/test/java/com/example/lms/gptsearch/decision/DynamicRagRouteSafetyContractTest.java
+@@ -3,7 +3,9 @@
+ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DefinitionIntent;
+ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
+ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.Freshness;
++import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint;
+ import com.example.lms.nlp.QueryIntentSignals;
++import com.example.lms.gptsearch.dto.SearchMode;
+ import com.example.lms.search.TraceStore;
+ import java.util.List;
+ import java.util.Set;
+@@ -23,6 +25,29 @@
+     @AfterEach
+     void clearTrace() {
+         TraceStore.clear();
++    }
++
++    @Test
++    void publicInternalGraphQuestionRequiresGraphWithoutWebSearch() {
++        var decision = decisions.decideForPublicChatSurface("이 홈페이지에서는 GraphRAG가 어떻게 작동해?", SearchMode.AUTO, 6);
++
++        assertFalse(decision.shouldSearch());
++        assertEquals(DynamicRagRoute.GRAPH_RAG, decision.route());
++        assertEquals(TriConstraint.FORBIDDEN, decision.constraintDecision().webSearchConstraint());
++        assertEquals(TriConstraint.REQUIRED, decision.constraintDecision().ragConstraint());
++        assertEquals(TriConstraint.REQUIRED, decision.constraintDecision().graphRagConstraint());
++    }
++
++    @Test
++    void publicAutoKeepsLookupWordsInsideTheTextBeingTranslated() {
++        var transform = decisions.decideForPublicChatSurface(
++                "이 문장만 영어로 번역해 줘: 오늘 최신 기사를 찾아 주세요.", SearchMode.AUTO, 12);
++        assertEquals(DynamicRagRoute.DIRECT_ANSWER, transform.route());
++        assertFalse(transform.shouldSearch());
++
++        var lookup = decisions.decideForPublicChatSurface(
++                "오늘 최신 기사를 웹에서 찾아서 영어로 번역해 줘.", SearchMode.AUTO, 12);
++        assertTrue(lookup.shouldSearch());
+     }
+ 
+     @Test
+diff --git a/src/test/java/com/example/lms/service/ChatPromptContextStepTest.java b/src/test/java/com/example/lms/service/ChatPromptContextStepTest.java
+--- a/src/test/java/com/example/lms/service/ChatPromptContextStepTest.java
++++ b/src/test/java/com/example/lms/service/ChatPromptContextStepTest.java
+@@ -14,6 +14,9 @@
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ class ChatPromptContextStepTest {
++    private static final List<ChatHistoryService.RecentHistoryTurn> HISTORY =
++            List.of(new ChatHistoryService.RecentHistoryTurn(17L, "user", "earlier", 1));
++
+     @Test
+     void suppliedConversationKeepsTheConfirmedQuestionAndSearchRequirement() {
+         var conversation = new ChatConversationContext(
+@@ -24,6 +27,10 @@
+         assertTrue(context.focusNativeGoogleSearch());
+         assertEquals("", context.history());
+         assertNull(context.lastAssistantAnswer());
++        assertEquals(HISTORY, context.recentHistoryTurns());
++        assertTrue(context.topicMemoryScoped());
++        assertFalse(context.unresolvedEntityIdentity());
++        assertTrue(context.generalBackgroundAllowed());
+         assertEquals(2, conversation.roleMessages().size());
+     }
+ 
+@@ -38,16 +45,21 @@
+         assertEquals("inline", context.citationStyle());
+         assertEquals("recent question", context.history());
+         assertEquals("recent answer", context.lastAssistantAnswer());
++        assertFalse(context.topicMemoryScoped());
++        assertTrue(context.unresolvedEntityIdentity());
++        assertEquals("ambiguous name", context.unresolvedEntityName());
++        assertFalse(context.generalBackgroundAllowed());
+     }
+ 
+     private static PromptContext contextFor(ChatConversationContext conversation) {
+         var turn = new ChatPromptContextStep.Turn("confirmed", "네리아", "recent answer",
+-                "recent question", Map.of(), conversation, null);
++                "recent question", HISTORY, conversation.present(), Map.of(), conversation, null);
+         var evidence = new ChatPromptContextStep.Evidence(true, null, List.of(), null, Map.of(),
+                 RagLearningSupportContext.empty(), null);
+         var verbosity = new VerbosityProfile("standard", 0, 300, "enduser", "inline", List.of());
+         var policy = new ChatPromptContextStep.Policy("GENERAL", null, null, null, verbosity,
+-                List.of(), null, null, null, null, null);
++                List.of(), null, null, null, null, null,
++                !conversation.present(), "ambiguous name", conversation.present());
+         return ChatPromptContextStep.assemble(turn, evidence, policy, key -> null, key -> null).build();
+     }
+ }
+diff --git a/src/test/java/com/example/lms/service/DynamicRagEndToEndMatrixTest.java b/src/test/java/com/example/lms/service/DynamicRagEndToEndMatrixTest.java
+--- a/src/test/java/com/example/lms/service/DynamicRagEndToEndMatrixTest.java
++++ b/src/test/java/com/example/lms/service/DynamicRagEndToEndMatrixTest.java
+@@ -99,6 +99,7 @@
+         var different = new ChatWebRetrievalStep.Request(changed, List.of(changed), 4, 21L, hints,
+                 allowWeb, false, null, false, false);
+         assertThat(ChatWebRetrievalStep.run(different, hybrid, null, web, () -> false)).containsExactly(fresh);
++        verify(web).hydratePublisherPassage(eq(changed), eq(List.of(fresh)), anyLong(), eq(hints));
+         assertThat(TraceStore.getLong("rag.dynamic.searchCalls")).isEqualTo(1L);
+     }
+ 
+diff --git a/src/test/java/com/example/lms/trace/SafeRedactorCheckpointSerializationTest.java b/src/test/java/com/example/lms/trace/SafeRedactorCheckpointSerializationTest.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/com/example/lms/trace/SafeRedactorCheckpointSerializationTest.java
+@@ -0,0 +1,63 @@
++package com.example.lms.trace;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.ObjectInputStream;
++import java.io.ObjectOutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotSame;
++import static org.junit.jupiter.api.Assertions.assertSame;
++
++class SafeRedactorCheckpointSerializationTest {
++
++    @Test
++    void graphCheckpointRetainsOnlyTheTrustedDiagnosticSummary() throws Exception {
++        String raw = "synthetic checkpoint sentence reserved for the serialization regression";
++        Object summary = SafeRedactor.diagnosticValue("rawPrompt", raw);
++
++        byte[] checkpoint = serialize(summary);
++        Object restored = deserialize(checkpoint);
++
++        assertFalse(new String(checkpoint, StandardCharsets.ISO_8859_1).contains(raw));
++        assertEquals(summary.getClass(), restored.getClass());
++        assertEquals(summary, restored);
++        assertSame(restored, SafeRedactor.diagnosticValue("rawPrompt", restored));
++        var ordinaryMap = Map.of("present", true, "len", 1, "hash12", "0123456789ab");
++        assertNotSame(ordinaryMap, SafeRedactor.diagnosticValue("rawPrompt", ordinaryMap));
++    }
++
++    @Test
++    void graphCheckpointRetainsTheHostWithoutTheSourcePathOrQuery() throws Exception {
++        String source = "https://example.org/synthetic-private-path?detail=synthetic-query-value";
++        Object summary = SafeRedactor.diagnosticValue("sourceUrl", source);
++
++        byte[] checkpoint = serialize(summary);
++        Object restored = deserialize(checkpoint);
++
++        String checkpointText = new String(checkpoint, StandardCharsets.ISO_8859_1);
++        assertFalse(checkpointText.contains("synthetic-private-path"));
++        assertFalse(checkpointText.contains("synthetic-query-value"));
++        assertEquals("example.org", ((Map<?, ?>) restored).get("host"));
++        assertEquals(summary, restored);
++        assertSame(restored, SafeRedactor.diagnosticValue("sourceUrl", restored));
++    }
++
++    private static byte[] serialize(Object summary) throws Exception {
++        var bytes = new ByteArrayOutputStream();
++        try (var output = new ObjectOutputStream(bytes)) {
++            output.writeObject(summary);
++        }
++        return bytes.toByteArray();
++    }
++
++    private static Object deserialize(byte[] data) throws Exception {
++        try (var input = new ObjectInputStream(new ByteArrayInputStream(data))) {
++            return input.readObject();
++        }
++    }
++}

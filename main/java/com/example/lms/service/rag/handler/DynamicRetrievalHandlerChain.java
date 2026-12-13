@@ -145,7 +145,7 @@ public class DynamicRetrievalHandlerChain implements RetrievalHandler {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.risk.RiskScorer riskScorer;
 
-    @Value("${pinecone.index.name}")
+    @Value("${pinecone.index.name:}")
     private String pineconeIndexName;
 
     @Value("${rag.search.top-k:5}")
@@ -789,10 +789,11 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             traceSuppressed("retrieval.orderOverride", e);
         }
 
-        // OrchestrationHints: allowWeb/allowRag per-request switches
+        // OrchestrationHints: the same web policy applies to evidence repair.
+        boolean allowWeb = false;
         try {
             java.util.Map<String, Object> md = toMap(QueryUtils.metadata(effectiveQuery));
-            boolean allowWeb = metaBool(md, "allowWeb", true) && metaBool(md, "retrieval.web.enabled", true);
+            allowWeb = metaBool(md, "allowWeb", true) && metaBool(md, "retrieval.web.enabled", true);
             boolean allowRag = metaBool(md, "allowRag", true);
             if (!allowWeb) {
                 plan = plan.stream().filter(s -> s != Source.WEB).toList();
@@ -841,6 +842,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
         long deadlineNanos = 0L;
         long vectorGraphStartedNs = 0L;
         boolean stoppedEarly = false;
+        boolean webFailed = false;
 
         try {
             for (int step = 0; step < plan.size(); step++) {
@@ -869,6 +871,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
                         ? awaitSource(src, tasks.get(src), deadlineNanos, handlerStarts)
                         : retrieveSource(src, effectiveQuery, qText, route, handlerStarts);
                 if (result != null) {
+                    if (src == Source.WEB) webFailed = result.failure() != null;
                     sourceDocs.addAll(result.documents());
                     recordSourceResult(src, result, qText);
                 }
@@ -891,7 +894,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             RetrievalOrderExecutionTrace.record(planOrigin, plan, plan.stream().filter(handlerStarts::contains).toList(),
                     stoppedEarly);
         }
-        // Weight keys are positional: an empty leg must retain its source slot.
+        // Keep the same canonical slots for contributions, weights and the scorecard.
         java.util.List<java.util.List<Content>> sources = java.util.List.of(webRes, vecRes, kgRes);
 
         if (sources.stream().anyMatch(source -> !source.isEmpty())) {
@@ -921,7 +924,13 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
                 traceSuppressed("riskDecel.compute", e);
             }
 
-            var fused = fuser.fuse(sources, usedTopK);
+            var weights = fuser.retrievalWeights();
+            var fused = fuser.fuse(sources, weights, usedTopK,
+                    receipt -> TraceStore.put("rag.fusion.rrf.rows", receipt.rows()));
+            TraceStore.put("rag.fusion.weights.web", weights.get(0));
+            TraceStore.put("rag.fusion.weights.vector", weights.get(1));
+            TraceStore.put("rag.fusion.weights.kg", weights.get(2));
+            TraceStore.put("rag.fusion.bm25.skipReason", "not_in_source_plan");
             try {
                 boolean requestDiversityEnabled = metaBool(toMap(QueryUtils.metadata(effectiveQuery)),
                         "diversity.dpp.enabled", true);
@@ -953,7 +962,11 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
         // 7. Repair stage (post-processing)
         try {
             if (repair != null) {
-                add(accumulator, repair.retrieve(effectiveQuery));
+                String skip = !allowWeb ? "web_disabled" : webFailed ? "web_failed"
+                        : stoppedEarly ? "early_stop"
+                        : TimeBudgetContext.capOptionalWaitMillis(1L, 0L) == 0L ? "budget_exhausted" : "";
+                TraceStore.put("rag.critic.skipReason", skip);
+                if (skip.isEmpty()) repair.handle(effectiveQuery, accumulator);
             }
         } catch (Exception e) {
             log.warn("[Repair] fail-soft errorHash={} errorLength={}",
@@ -1941,7 +1954,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             TraceStore.put("rag.fusion.sizes.web", webSize);
             TraceStore.put("rag.fusion.sizes.vector", vectorSize);
             TraceStore.put("rag.fusion.sizes.kg", kgSize);
-            TraceStore.put("rag.fusion.weights.kg", kgSize == 0 ? 0.0d : ((double) kgRetained) / kgSize);
+            TraceStore.put("rag.fusion.kgRetainedShare", scorecard.get("kgRetainedShare"));
             TraceStore.put("rag.fusion.final.kgCount", kgRetained);
             TraceStore.put("rag.fusion.final.totalCount", fusedCount);
             FusionScoreDiagnostics.traceScoreMeans(scorecard);

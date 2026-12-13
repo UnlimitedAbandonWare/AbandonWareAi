@@ -1,0 +1,133 @@
+{
+  "candidate": "F3",
+  "sha256": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d",
+  "base": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "passed": 11,
+  "total": 12,
+  "criteria": [
+    {
+      "id": 1,
+      "check": "기준 커밋과 봉인본",
+      "status": "PASS",
+      "evidence": "docs/ops/astra-integration-f-20261208/f3-build.json",
+      "sha256": "2fb176d79216663c41a66e94a14b00a952b069d2af35e00fa5951b5e17bc11de"
+    },
+    {
+      "id": 2,
+      "check": "기존 패치와 후속 변경의 지문",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/f3-source.json",
+      "sha256": "e21fbda633967911eab60937ba70affc784b7ff104dea9e40acedb4cb921f7b6"
+    },
+    {
+      "id": 3,
+      "check": "구성요소별 실제 호출 경로",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/live/f3-official/lineage-320.json",
+      "sha256": "4b7db5bd00d0191cf0ab895db8404a80c1835a58284269f2b2a8e2bb5adee022"
+    },
+    {
+      "id": 4,
+      "check": "실제 SOL의 주장·인용·이력 연결",
+      "status": "PARTIAL",
+      "evidence": "var/astra-integration-f-20261208/independent/f3-320-independent.json",
+      "sha256": "2bfd135c3effa12e95902cdd201c0cec179b5afdfeb8d6ecdf1548fd0f8954cc",
+      "additionalEvidence": "var/astra-integration-f-20261208/independent/f3-321-independent.json",
+      "additionalSha256": "b3d54043854fe16c8d662f84657ab06b340f33409e13943ac9387dad2e0024f4"
+    },
+    {
+      "id": 5,
+      "check": "검색 깊이 및 앵커 기본값과 품질 대조",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/retrieval/packaged-e-f-comparison.json",
+      "sha256": "30389d1cd28dcb7831157ac650ae87902d5992f502067e72b51f379e209fb713"
+    },
+    {
+      "id": 6,
+      "check": "일반 사용자 두 계정의 격리 및 제한된 원격 근거",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/f3-controls.json",
+      "sha256": "12d7650478ad98bd70658a9c5feb7236dcaafaa0bd5d4edddd303ac9148e391f"
+    },
+    {
+      "id": 7,
+      "check": "지정 모델과 공급자 제한 구분",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/live/f3-official/first-loss-320.json",
+      "sha256": "b5fc4e00cb7c34a9c20823618bd1ec958d8841e408585f5fe0a3a69c775e331f"
+    },
+    {
+      "id": 8,
+      "check": "지정한 748개 테스트 및 독립 빌드",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/build-proof/f3-conditional/f3-anchor-lf/release/packaged-junit/exact-all-45-receipt.json",
+      "sha256": "cd857a116cb8831db1093af6b46b54bdc579f4e5d1b923867f3256285826ce25"
+    },
+    {
+      "id": 9,
+      "check": "통합 패치 정·역방향 대조",
+      "status": "PASS",
+      "evidence": "docs/ops/astra-integration-f-20261208/f3-source.json",
+      "sha256": "e21fbda633967911eab60937ba70affc784b7ff104dea9e40acedb4cb921f7b6"
+    },
+    {
+      "id": 10,
+      "check": "수정자와 분리한 검수",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/independent/f3-package-independent.json",
+      "sha256": "f169779594c3ef47b9ad94def7c950c9b8d75e93910893893d93a3f4cdf953aa"
+    },
+    {
+      "id": 11,
+      "check": "후보 단위 수락 판정",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/independent/final-candidate-disposition.json",
+      "sha256": "781f4429f404d8c3a00cf64b59c90f1168f94ee03d8e63d12b025a45af6c8ddf"
+    },
+    {
+      "id": 12,
+      "check": "재현 환경과 영수증 묶음",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/f3-build.json",
+      "sha256": "2fb176d79216663c41a66e94a14b00a952b069d2af35e00fa5951b5e17bc11de"
+    }
+  ],
+  "tests": {
+    "gradleExit": 0,
+    "sealedJUnitExit": 0,
+    "suites": 45,
+    "counts": {
+      "tests": 748,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0
+    },
+    "entireRepository": "NOT_RUN"
+  },
+  "officialModel": {
+    "requestHash": "ed477c2def106770128dbf72bb272170c69e07f3f2c24eaf09fadc7bf8a171f0",
+    "model": "gpt-6.2-sol",
+    "result": "HOLD_EXACT_GRAPH_END_TO_END",
+    "firstEdge": "not_returned_by_graph_lookup",
+    "secondEdge": "survived_typed_and_available_in_wire_verifier_but_no_adjacent_mark_at_its_claim_in_model_repair_or_release",
+    "stock": "current original in retrieval, absent after compression",
+    "sameAnswerRestored": true,
+    "documentarySupport": "first-hop V1 original is distinct from its second physical-edge origin",
+    "additionalActualTurn": {
+      "requestHash": "733d080c88f4eb9c1831b971ab38d06bd595776b9f61e17e672a7406eae2059b",
+      "summary": "first physical edge absent at lookup; second in wire and verifier; release REJECT",
+      "strictSolActual": true,
+      "sameHeldBodyRestored": true,
+      "sends": 4,
+      "cleanTerminals": 3,
+      "repairTransportErrorsAfterHeaders": 1
+    }
+  },
+  "hostedAdapter": "B_REMOTE_SYNTHETIC_ONLY",
+  "hostedBrowserOnF": "NOT_RUN",
+  "productionPromotion": "HOLD",
+  "precedingF": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+  "hostedBrowserOnF2": "NOT_RUN",
+  "precedingF2": "cf2fdbf370d8e9164f2da0e9e6d9d09ef58663d7df3bcdba238dabb4db0fed7a",
+  "hostedBrowserOnF3": "NOT_RUN"
+}

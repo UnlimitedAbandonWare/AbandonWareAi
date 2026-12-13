@@ -116,6 +116,7 @@ docs:
   - {pattern: "docs/agents-rules/*", tier: T1, device: any, facets: all, protect: append-only, why: "현재 규칙"}
   - {pattern: ".windsurf/rules/*", tier: T1, device: mrbd, facets: all, protect: append-only, why: "always-on MRBD 런타임 규칙"}
   - {pattern: "docs/research/TALK-CUE-LANE-RESEARCH-*", tier: T3, device: even-g2, facets: [behavior], protect: free, why: "Even Conversate 참고 조사 (복제 대상 아님). geometry/hardware 는 MRBD 적용 금지"}
+  - {pattern: "docs/kb/even-g2-*", tier: T3, device: even-g2, facets: all, protect: free, why: "Even Realities G2 Add Agent 및 하드웨어 가이드 (물리 640x350 / Even Hub 캔버스 576x288, T3 다른 기기)"}
   - {pattern: "docs/kb/even-*", tier: T3, device: even-g1, facets: all, protect: free, why: "Even Realities G1/G2 외부 연동 가이드 및 메커니즘 문서 (T3 다른 기기 조사)"}
   - {pattern: "docs/superpowers/specs/2026-09-13-g2-conversate-output-design.md", tier: T3, device: even-g2, facets: all, protect: free, why: "채택 안 된 G2 출력 제안 기록 (576x288 은 G2 SDK 값)"}
   - {pattern: "docs/wiki/even-r1-input-protocol.md", tier: T2, device: even-r1, facets: [input], protect: free, why: "R1 링 입력 프로토콜 — MRBD 조작 입력으로 현재 유효"}
@@ -143,6 +144,10 @@ docs:
   - {pattern: "tools/device-twin/*", tier: T2, device: mrbd, facets: all, protect: free, why: "Fold6+MRBD 렌즈 E2E 트윈 하니스 (600x600 receiver 시나리오)"}
   - {pattern: ".agents/skills/demo1-nova-focus/*", tier: T2, device: mrbd, facets: all, protect: free, why: "Nova Focus — Meta 렌즈 wake-word 기능 스킬"}
   - {pattern: ".agents/skills/*", tier: T2, device: any, facets: all, protect: free, why: "현재 스킬 문서"}
+  - {pattern: "docs/kb/g2-display-specs.md", tier: T2, device: even-g2, facets: [geometry, hardware, input, behavior], protect: edit-with-evidence, why: "Even G2 참조 스펙 (Even Hub SDK 576x288 논리 캔버스; even-g2 범위 한정)"}
+  - {pattern: "docs/API_ROUTING_SPEC.md", tier: T2, device: any, facets: all, protect: edit-with-evidence, why: "현행 라우팅 계약과 날짜별 모델 인벤토리 구분"}
+  - {pattern: "configs/api-routing.yaml", tier: T2, device: any, facets: all, protect: edit-with-evidence, why: "checked_on 날짜를 가진 가변 모델/API 인벤토리"}
+  - {pattern: "docs/ops/*", tier: T4, device: any, facets: all, protect: append-only, why: "날짜별 운영/감사 보고서 (시점 증거, 현행 설계 정본 아님)"}
   - {pattern: "*", tier: T2, device: any, facets: all, protect: free, why: "미분류 기본값 — 필요하면 위에 항목 추가"}
 
 # R6 DOC_RANGE_CLAIM_DRIFT (2026-10-18 r6): T1/T2 문서의 MRBD 렌즈 knob 범위 주장(knob 문구 → N~M+단위)이

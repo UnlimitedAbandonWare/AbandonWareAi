@@ -27,9 +27,11 @@ def managed_model_settings(config_file=None):
         document = json.loads(Path(config_file).read_text(encoding="utf-8-sig"))
         policy = document["managedLocalModel"]
         model = policy["model"]
-        deadline = _expiry(policy["freeUntilExclusive"])
+        cutoff = policy["freeUntilExclusive"]
         if model in MANAGED_MODEL_FAMILIES and policy["paidFallback"] is False:
-            return model, deadline
+            if model == DEFAULT_MANAGED_MODEL and cutoff is None:
+                return model, None
+            return model, _expiry(cutoff)
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return None, None

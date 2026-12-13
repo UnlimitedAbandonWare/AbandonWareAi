@@ -4,6 +4,14 @@ import com.example.lms.trace.SafeRedactor;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import org.springframework.stereotype.Service;
 import java.time.Instant;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.io.IOException;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import org.springframework.beans.factory.annotation.Value;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -62,6 +70,70 @@ public class KnowledgeGapLogger {
 
     private final Object eventsLock = new Object();
     private final ArrayDeque<GapEvent> events = new ArrayDeque<>();
+
+    @Value("${agent.kb-doc-ingest.root:data/rag-kb}")
+    String kbRoot = "data/rag-kb";
+    @Value("${agent.kb-doc-ingest.pause-file:var/rag-kb/PAUSE}")
+    String pauseFile = "var/rag-kb/PAUSE";
+
+    // Only fixed public subjects cross the chat boundary. Never persist chat text or a user ID.
+    private static final Map<String, String> PUBLIC_TOPICS = Map.ofEntries(
+            Map.entry("pinecone", "kb-pinecone-upsert-delete-namespace"),
+            Map.entry("text-embedding-3", "kb-openai-embedding-3-small-dimensions"),
+            Map.entry("langchain4j", "kb-langchain4j-rag-embeddingstore-filter"),
+            Map.entry("conditionalonproperty", "kb-spring-boot-config-precedence-conditional"),
+            Map.entry("rrf", "kb-reciprocal-rank-fusion"),
+            Map.entry("청킹", "kb-rag-chunking-strategies"),
+            Map.entry("cross-encoder", "kb-bi-encoder-cross-encoder-rerank"),
+            Map.entry("ndcg", "kb-ir-metrics-recall-mrr-ndcg"),
+            Map.entry("self-ask", "kb-self-ask-query-decomposition"),
+            Map.entry("hyde", "kb-hyde-query-rewriting"),
+            Map.entry("hnsw", "kb-hnsw-recall-latency"),
+            Map.entry("bm25", "kb-bm25-term-saturation"));
+    private static final Set<String> GAP_REASONS = Set.of(
+            "evidence_required_empty", "evidence_release_metadata_incomplete");
+
+    /** Called only after a final retrieval HOLD. A file per public topic survives process restarts. */
+    public synchronized boolean recordPublicGap(String query, String reason) {
+        if (reason == null || !GAP_REASONS.contains(reason) || query == null || query.length() > 512
+                || AutonomousExplorationService.isSensitiveOrBlockedQuery(query)) return false;
+        String q = query.toLowerCase(Locale.ROOT);
+        List<String> topics = PUBLIC_TOPICS.entrySet().stream()
+                .filter(e -> java.util.regex.Pattern.compile("(?<![a-z0-9])" + java.util.regex.Pattern.quote(e.getKey())
+                        + "(?![a-z0-9])").matcher(q).find())
+                .map(Map.Entry::getValue).distinct().toList();
+        if (topics.size() != 1) return false;
+        String id = topics.get(0);
+        try {
+            Path base = Path.of(kbRoot);
+            if (Files.exists(Path.of(pauseFile)) || !Files.isDirectory(base.resolve("approved"))) return false;
+            String action = reason.equals("evidence_release_metadata_incomplete") ? "review_citation" : "research";
+            for (String stage : List.of("retracted", "rejected", "approved", "candidates")) {
+                if (Files.exists(base.resolve(stage).resolve(id + ".md"))) {
+                    action = "review_" + stage;
+                    break;
+                }
+            }
+            Path queue = Files.createDirectories(base.resolve("queue"));
+            Path target = queue.resolve(id + ".json");
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            int count = Files.exists(target) ? mapper.readTree(Files.readAllBytes(target))
+                    .path("count").asInt() : 0;
+            Path tmp = Files.createTempFile(queue, ".gap-", ".tmp");
+            try {
+                mapper.writeValue(tmp.toFile(), Map.of("doc_id", id, "action", action, "reason", reason,
+                        "count", Math.min(MAX_EVENTS, Math.max(0, count) + 1),
+                        "day", java.time.LocalDate.now(java.time.ZoneOffset.UTC).toString()));
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+            return true;
+        } catch (IOException | RuntimeException unavailable) {
+            log.debug("[KnowledgeGapLogger] public topic queue unavailable");
+            return false;
+        }
+    }
 
     public void logEvent(String query, String domain, String subject, String intent) {
         GapEvent evt = new GapEvent(query, domain, subject, intent);

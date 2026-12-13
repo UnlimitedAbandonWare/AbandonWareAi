@@ -1,0 +1,381 @@
+{
+  "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "jar": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+  "candidateB": {
+    "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+    "priorFilesMatched": 17,
+    "priorJar": "0ad955ead637c9430803758e57ac57d6638479825d098a8a3ff2c67ffe5aadf7",
+    "jar": "83ea52758d6ea3d1d990eadb23d8614fca6fc10d919ba19e590630938c802595",
+    "bound": {
+      "sources": 12,
+      "classes": 71,
+      "assets": 1
+    },
+    "junit": {
+      "suites": 34,
+      "tests": 300,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0,
+      "failedCases": [
+        "com.example.lms.gptsearch.decision.ConstraintBasedDynamicRoutingTest.enforcesAllFifteenSection32CanonicalExamples()"
+      ]
+    },
+    "httpFixture": {
+      "status": "passed",
+      "jarSha256": "83ea52758d6ea3d1d990eadb23d8614fca6fc10d919ba19e590630938c802595",
+      "artifactBuildId": "unknown-dirty-20261208-112555",
+      "evidenceScope": "local_http_fixture",
+      "ownedProcessExited": true,
+      "ownedTemporaryRootRemoved": true,
+      "jarUnchanged": true,
+      "cases": [
+        {
+          "mode": "normal",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "zero",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "failure",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "ambiguous",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "hold",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        }
+      ],
+      "receiptSha256": "8cbb0d20d065dd36c9e6d6e7b22d357b1b56d88211148cdb0902c47efbf9c756"
+    },
+    "health": {
+      "status": "passed",
+      "jarSha256": "83ea52758d6ea3d1d990eadb23d8614fca6fc10d919ba19e590630938c802595",
+      "artifactBuildId": "unknown-dirty-20261208-112555",
+      "evidenceScope": "isolated_health_static_self_owned_only",
+      "ownedProcessExited": true,
+      "ownedTemporaryRootRemoved": true,
+      "jarUnchanged": true,
+      "cases": [],
+      "receiptSha256": "d389ca7f2244c82c1d00394cff23e9b1cae41af8ba3aac32aa31efc06402ba7b"
+    },
+    "exitCodes": {
+      "pack": 0,
+      "tests": 1,
+      "health": 0,
+      "fixture": 0,
+      "evaluator": 0,
+      "prompt": 0
+    },
+    "offlineEvaluator": "37/37",
+    "publicBrowser": {
+      "http": 200,
+      "verdict": "PASS",
+      "sendAttempted": false,
+      "receiptSha256": "081515881db62d50d5ddef3aa6973ba1bc484350c06706df380219888c581337"
+    },
+    "gates": {
+      "diffCheck": 0,
+      "wikiRefresh": 0,
+      "docTier": 0,
+      "wikiLint": 0
+    },
+    "remoteInventory": {
+      "operation": "list_indexes",
+      "apiVersion": "2025-10",
+      "attempts": 1,
+      "dataOperations": 0,
+      "rawResourceNamesRetained": false,
+      "registered": true,
+      "http": 200,
+      "indexes": 2,
+      "testPurposeCandidates": 0,
+      "readyIndexes": 2,
+      "readyMatchingSharedDefault": 1,
+      "taggedIndexes": 1,
+      "elapsedMs": 1391
+    },
+    "modelAttribution": {
+      "changedRows": 1,
+      "originalRowSha256": "2f87a5b6ff371ec4edc25c810bc324cd47783dcdba1ce39530771eabd5796871",
+      "newRowSha256": "4281af55130bfb5efb7cd5d7dda6de17fadc959400895932894bebbd8b1c4856",
+      "priorLedgerSha256": "b526a5067816b3abf570a76b3f975ad20c5ba278aa6730c423f5687a00724b02",
+      "afterLedgerSha256": "d47146d8dc467a2a70d2c3d0472e68e55a5057c2410fafabd1977588831fee3e",
+      "modelUpstreamCode": 200,
+      "searchProvider": "brave",
+      "searchUpstreamCode": 429,
+      "generationCountChange": 0,
+      "originReceiptSha256": "bec35c38a835ed38c1927740944b0fae88406739e6c30dbcc79b9dc1a488b597"
+    }
+  },
+  "candidateC": {
+    "jar": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+    "junit": {
+      "tests": 304,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0,
+      "suites": 34,
+      "failedCases": [
+        "enforcesAllFifteenSection32CanonicalExamples()"
+      ]
+    },
+    "bound": {
+      "sources": 13,
+      "classes": 78,
+      "assets": 1
+    },
+    "exitCodes": {
+      "pack": 0,
+      "tests": 1,
+      "health": 0,
+      "fixture": 0,
+      "evaluator": 0
+    },
+    "httpFixture": {
+      "status": "passed",
+      "jarSha256": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+      "artifactBuildId": "unknown-dirty-20261208-120855",
+      "evidenceScope": "local_http_fixture",
+      "ownedProcessExited": true,
+      "ownedTemporaryRootRemoved": true,
+      "jarUnchanged": true,
+      "cases": [
+        {
+          "mode": "normal",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "zero",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "failure",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "ambiguous",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "hold",
+          "httpStatus": 200,
+          "assertionsPassed": true
+        }
+      ],
+      "receiptSha256": "82e5eb011cb0236fd1ac4949f0e525ab0029fb049d180018321d2c36fe458de4"
+    },
+    "health": {
+      "status": "passed",
+      "jarSha256": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+      "artifactBuildId": "unknown-dirty-20261208-120855",
+      "evidenceScope": "isolated_health_static_self_owned_only",
+      "ownedProcessExited": true,
+      "ownedTemporaryRootRemoved": true,
+      "jarUnchanged": true,
+      "cases": [],
+      "receiptSha256": "e067e01d363fcb68fc8c368b591947f8c5e796a9d4ac126eb575aca4e3039fbe"
+    },
+    "applicationChangesFromCandidateB": {
+      "baselineJar": "83ea52758d6ea3d1d990eadb23d8614fca6fc10d919ba19e590630938c802595",
+      "candidateJar": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+      "changedAppClasses": {
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$1.class": {
+          "before": "583619ba13b2defd84db9232338c259b8867ebe2f0bc13f411b0801005843905",
+          "after": "5f8f69e8e48dbc7b7d43e3008e874506fdada57f5148fed2087d41ea0e737b97"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$1Scored.class": {
+          "before": "7744763612779a57c821b7e03287361cd67b345d18be3077290b069574cbecd4",
+          "after": "861ce58267a9f91b4d5b9bcc833faf10e2fb1816902b22bc90ea834ab2b8a21b"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$FusionMode.class": {
+          "before": "9b0e7447212e4504f1a31a82a44266d34780388f451502b81626455d7c9cc858",
+          "after": "55475c3582cb020bdadc6e1949cc86e798e7c0170320cf520c31de737eddb75f"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$VersionSlot.class": {
+          "before": "8991ceb60ce2dd4395422c037912a6599ee8e6081382dbb4999c13fe460fa2b3",
+          "after": "1a3a63e29653720f973e98951fd107d1eb244ca2382fb57bd232c4e01240dd02"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever.class": {
+          "before": "05bc05c264445faa5e29f89c00ea349234a9f6cc4601112e903f5fcc273d4d89",
+          "after": "409f37b5c2aebda7b62457c0b05cb9ab8c51c6d75a4bdb0dc9038f5454caced1"
+        }
+      },
+      "changedAssets": {},
+      "changedArchiveEntries": {
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$1.class": {
+          "before": "583619ba13b2defd84db9232338c259b8867ebe2f0bc13f411b0801005843905",
+          "after": "5f8f69e8e48dbc7b7d43e3008e874506fdada57f5148fed2087d41ea0e737b97"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$1Scored.class": {
+          "before": "7744763612779a57c821b7e03287361cd67b345d18be3077290b069574cbecd4",
+          "after": "861ce58267a9f91b4d5b9bcc833faf10e2fb1816902b22bc90ea834ab2b8a21b"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$FusionMode.class": {
+          "before": "9b0e7447212e4504f1a31a82a44266d34780388f451502b81626455d7c9cc858",
+          "after": "55475c3582cb020bdadc6e1949cc86e798e7c0170320cf520c31de737eddb75f"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever$VersionSlot.class": {
+          "before": "8991ceb60ce2dd4395422c037912a6599ee8e6081382dbb4999c13fe460fa2b3",
+          "after": "1a3a63e29653720f973e98951fd107d1eb244ca2382fb57bd232c4e01240dd02"
+        },
+        "BOOT-INF/classes/com/example/lms/service/rag/HybridRetriever.class": {
+          "before": "05bc05c264445faa5e29f89c00ea349234a9f6cc4601112e903f5fcc273d4d89",
+          "after": "409f37b5c2aebda7b62457c0b05cb9ab8c51c6d75a4bdb0dc9038f5454caced1"
+        },
+        "BOOT-INF/classes/git.properties": {
+          "before": "fe67268050bf1ce44aa5d020ff926c038bf48f7d973c9b75c3f4bcafe846c240",
+          "after": "08d05d851673fc10e72e54fe6a3389b4f2a689b5aef891c7f8307a903d4838f8"
+        },
+        "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar": {
+          "before": "533a7d9f3e93633fd7a50e7db9204aacfe10531d9db747c602d9927ee2e13d78",
+          "after": "7ac0bf75fa4e9395a63e1f49545c99f55e875f031f6db7a9694719bacb7321b3"
+        },
+        "META-INF/build-info.properties": {
+          "before": "4653764c4262e3ab298579b59581006b3ba33422a3ff7c079a3f96fbeabc8795",
+          "after": "1e553cb983bc0e45f47f57100de5601ce7fe18c5267ca95bca65de6d090970ad"
+        }
+      },
+      "classpathEntriesCompared": 5002
+    },
+    "preservedPriorFileCount": 17
+  },
+  "followupDecision": {
+    "criteria": [
+      [
+        1,
+        "PASS",
+        "base-and-owned-preimages"
+      ],
+      [
+        2,
+        "PASS",
+        "prior-17-postimages-preserved"
+      ],
+      [
+        3,
+        "PASS",
+        "previous-responsibility-seams-and-new-scoped-fixes"
+      ],
+      [
+        4,
+        "PARTIAL",
+        "C live turn 19 exact SOL, approved correct answer; structured same-source revision and graph provenance restored, ordinary attachment referenced inline, graph-specific inline zero, exact traversal edge and same-turn compression unobserved"
+      ],
+      [
+        5,
+        "PASS",
+        "paired-evaluator-and-bounded-D19-observations"
+      ],
+      [
+        6,
+        "PASS_SCOPED",
+        "two-authenticated-ordinary-users; same-run-hosted-adapter-scope-and-revisions; typed-denials; exact-original-inventory-restored; browser-automatic-hosted-retrieval-unmeasured"
+      ],
+      [
+        7,
+        "PASS",
+        "model-configuration-and-constraints-preserved"
+      ],
+      [
+        8,
+        "PASS_SCOPED",
+        "B 299-of-300, C 303-of-304; sole original d7 failure; both exit 1"
+      ],
+      [
+        9,
+        "PASS",
+        "other-writers-hunks-preserved"
+      ],
+      [
+        10,
+        "PASS_SCOPED",
+        "independent-SOL05-verification"
+      ],
+      [
+        11,
+        "PASS",
+        "conditional-local-acceptance-promotion-held"
+      ],
+      [
+        12,
+        "PASS_SCOPED",
+        "forward-and-reverse-patch-and-bounded-jar-replay"
+      ]
+    ],
+    "passed": 11,
+    "total": 12,
+    "productionPromotion": "HOLD",
+    "packageFiles": [
+      "provider/d19-live-pool8-receipt.json",
+      "provider/d19-live-report.md",
+      "lineage/graph-candidate-browser-7.json",
+      "lineage/graph-candidate-runtime-7.json",
+      "lineage/offline-graph-ready-7.json",
+      "remote/plan-visibility.json",
+      "accounts-agents/acceptance.json",
+      "accounts-agents/browser.json",
+      "lineage/REPORT.ko.md",
+      "lineage/graph-diagnostic-browser-9.json",
+      "lineage/graph-diagnostic-runtime-9.json",
+      "lineage/graph-diagnostic-browser-10.json",
+      "lineage/graph-diagnostic-runtime-10.json",
+      "lineage/graph-candidate-browser-11.json",
+      "lineage/graph-candidate-runtime-11.json",
+      "remote/hosted-final.json",
+      "accounts-remote/app-owner-material-proof.json",
+      "accounts-remote/app-post-remote-restore.json",
+      "accounts-remote/acceptance.json",
+      "remote-adapter/result.json",
+      "remote-adapter/REPORT.ko.md",
+      "review/d18-public-asset-continuity.json",
+      "review/remote-ownership-verdict.json",
+      "review/final-junit-binding.json",
+      "accounts-remote/vector-namespace-local.json",
+      "accounts-remote/REPORT.md",
+      "provider/d19-native-route.md",
+      "lineage/graph-diagnostic-browser-13.json",
+      "lineage/graph-diagnostic-runtime-13.json",
+      "lineage/graph-diagnostic-browser-14.json",
+      "lineage/graph-diagnostic-runtime-14.json",
+      "lineage/graph-diagnostic-browser-15.json",
+      "lineage/graph-diagnostic-runtime-15.json",
+      "seeded-fix-test/run.py",
+      "seeded-fix-test/SeededScopeProbe.java",
+      "seeded-fix-test/b-red.log",
+      "seeded-fix-test/c-green.log",
+      "seeded-c/verify-c.ps1",
+      "review/candidate-b-c-byte-diff.json",
+      "review/candidate-b-c-class-detail.json",
+      "accounts-c/acceptance.json",
+      "accounts-c/owner-unit.json",
+      "accounts-c/vector-namespace-local.json",
+      "accounts-c/REPORT.md",
+      "lineage/graph-diagnostic-runtime-16.json",
+      "lineage/graph-diagnostic-browser-16.json",
+      "lineage/graph-diagnostic-runtime-17.json",
+      "lineage/graph-diagnostic-browser-17.json",
+      "review/seeded-b-independent.log",
+      "review/seeded-c-independent.log",
+      "lineage/graph-candidate-browser-18.json",
+      "lineage/graph-candidate-runtime-18.json",
+      "lineage/oauth-refresh-19.json",
+      "lineage/graph-candidate-browser-19.json",
+      "lineage/graph-candidate-runtime-19.json"
+    ]
+  }
+}

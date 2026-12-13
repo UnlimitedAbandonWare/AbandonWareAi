@@ -141,6 +141,20 @@ try {
         Assert-Null $r.verifyExit 'verifyExit null on dry-run'
         Assert-True (($r.evidence -join ' ') -match 'dry') 'evidence should note dry-run'
     }
+    T 'T12b' 'tier SPRING spring-dev only -> calls RunDevVerify (18190) and never RunVerifyRag (18180)' {
+        $devCalled = 0
+        $deps = @{
+            RunVerifyRag = $throwDeps.RunVerifyRag
+            RunSmokeMode = $throwDeps.RunSmokeMode
+            RunDevVerify = { $script:devVerifyHits = 1; [pscustomobject]@{ exit = 0; tail = 'http://127.0.0.1:18190/chat=>200 | http://127.0.0.1:18191/actuator/health=>200' } }
+        }
+        $script:devVerifyHits = 0
+        $r = Invoke-PostReloadVerify -Tier 'SPRING' -ServiceIds @('spring-dev') -Root $tmpRoot -Deps $deps
+        Assert-True $r.ok "not ok: $($r.reason)"
+        Assert-Eq $script:devVerifyHits 1 'RunDevVerify called once'
+        Assert-Eq $r.verifyExit 0 'verifyExit'
+        Assert-True (($r.evidence -join ' ') -match '18190') 'evidence names dev 18190'
+    }
 
     # ---------- D2: Write-ReloadResult ----------
     T 'T13' 'Write-ReloadResult writes schema v1 json + history line' {
@@ -216,6 +230,40 @@ if ($w.ok) { exit 0 } else { exit 1 }
             $h = $ln | ConvertFrom-Json
             Assert-Eq $h.schema 'awx.port-reload-result.v1' 'history line parse'
         }
+    }
+    T 'T17' 'tier STATIC inspects boot-*.jar BOOT-INF/classes/static when run/g2-runtime pointer exists' {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $jarRoot = Join-Path $tmpRoot 'jar-only-root'
+        $jarSrc = Join-Path $jarRoot 'main\resources\static\assets'
+        $relMain = Join-Path $jarRoot 'run\g2-runtime\releases\boot-main1'
+        $relDev = Join-Path $jarRoot 'run\g2-runtime\releases\boot-dev1'
+        New-Item -ItemType Directory -Force -Path $jarSrc, $relMain, $relDev | Out-Null
+        [IO.File]::WriteAllText((Join-Path $jarSrc 'fresh.js'), 'FRESH-SRC')
+
+        $stageMain = Join-Path $tmpRoot 'stage-main'
+        $stageDev = Join-Path $tmpRoot 'stage-dev'
+        New-Item -ItemType Directory -Force -Path (Join-Path $stageMain 'BOOT-INF\classes\static\assets'), (Join-Path $stageDev 'BOOT-INF\classes\static\assets') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $stageMain 'BOOT-INF\classes\static\assets\fresh.js'), 'FRESH-SRC')
+        [IO.File]::WriteAllText((Join-Path $stageDev 'BOOT-INF\classes\static\assets\fresh.js'), 'STALE-DEV')
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($stageMain, (Join-Path $relMain 'app.jar'))
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDev, (Join-Path $relDev 'app.jar'))
+
+        @{ release = 'run\g2-runtime\releases\boot-main1'; releaseId = 'boot-main1' } | ConvertTo-Json | Set-Content (Join-Path $jarRoot 'run\g2-runtime\current.json') -Encoding UTF8
+        @{ release = 'run\g2-runtime\releases\boot-dev1'; releaseId = 'boot-dev1' } | ConvertTo-Json | Set-Content (Join-Path $jarRoot 'run\g2-runtime\dev.json') -Encoding UTF8
+
+        $rMain = Invoke-PostReloadVerify -Tier 'STATIC' -ServiceIds @('meta-display-spring') -Paths @('main\resources\static\assets\fresh.js') -Root $jarRoot -Deps $throwDeps
+        Assert-True $rMain.ok "main boot-jar should be fresh: $($rMain.reason)"
+        Assert-True ($rMain.freshness.lanes -contains 'runtime-main-bootjar') 'main boot-jar lane expected'
+        Assert-True ($rMain.freshness.lanes -notcontains 'runtime-dev-bootjar') 'dev boot-jar lane should not mix into main check'
+
+        $rG2Static = Invoke-PostReloadVerify -Tier 'STATIC' -ServiceIds @('g2-display-static') -Paths @('main\resources\static\assets\fresh.js') -Root $jarRoot -Deps $throwDeps
+        Assert-True $rG2Static.ok "g2-display-static main boot-jar should stay isolated from stale dev: $($rG2Static.reason)"
+        Assert-True ($rG2Static.freshness.lanes -contains 'runtime-main-bootjar') 'g2-display-static must check main boot-jar'
+        Assert-True ($rG2Static.freshness.lanes -notcontains 'runtime-dev-bootjar') 'g2-display-static must not check dev boot-jar'
+
+        $rDev = Invoke-PostReloadVerify -Tier 'STATIC' -ServiceIds @('spring-dev') -Paths @('main\resources\static\assets\fresh.js') -Root $jarRoot -Deps $throwDeps
+        Assert-True (-not $rDev.ok) 'stale dev boot-jar must fail freshness'
+        Assert-True ($rDev.freshness.lanes -contains 'runtime-dev-bootjar') 'dev boot-jar lane expected'
     }
 } finally {
     try { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}

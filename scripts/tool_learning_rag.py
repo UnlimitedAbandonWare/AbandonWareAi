@@ -52,6 +52,40 @@ KEYWORDS = [  # filename/brief keyword -> task type (heuristic for base-rate sta
     ("refactor", "refactor-cleanup"), ("clean", "refactor-cleanup"), ("py", "python-tooling"), ("script", "python-tooling"),
 ]
 
+_USER_HOME_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\\s\"'`,;)]+|/(?:Users|home)/[^/\s\"'`,;)]+)",
+    re.IGNORECASE,
+)
+_PUBLIC_SECRET_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{20,}|"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,})",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_public_corpus_text(text: str) -> str:
+    cleaned = _USER_HOME_RE.sub("%USERPROFILE%", str(text or ""))
+    return _PUBLIC_SECRET_RE.sub("[redacted]", cleaned)
+
+
+def _sanitize_corpus_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _sanitize_public_corpus_text(obj)
+    if isinstance(obj, list):
+        return [_sanitize_corpus_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_corpus_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _extract_bridge_command(details: list[str], best_tool: str) -> str:
+    for d in details:
+        text = str(d or "").strip()
+        if text:
+            return _sanitize_public_corpus_text(text)[:120]
+    return _sanitize_public_corpus_text(best_tool)[:120]
+
+
 def now_kst() -> dt.datetime:
     return dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
 
@@ -558,8 +592,15 @@ def merge_lessons(results: list[dict], db_old: dict) -> dict:
     out = []
     for m in merged:
         key = hashlib.sha1((m["task_type"] + "|" + m["best_tool"] + "|" + m["situation"]).encode("utf-8")).hexdigest()[:10]  # stable across merges
-        out.append(dict(id=key, task_type=m["task_type"], best_tool=m["best_tool"], tool_detail=" / ".join(m["details"][:3]), situation=m["situation"], why=m["why"],
-                        avoid=" / ".join(m["avoids"])[:600], tags=m["tags"], n_sessions=len(m["origin_keys"]),
+        detail_str = " / ".join(m["details"][:3])
+        avoid_str = " / ".join(m["avoids"])[:600]
+        summary_str = f"{m['why']} (avoid: {avoid_str[:140]})" if avoid_str else m["why"]
+        out.append(dict(id=key, task_type=m["task_type"], best_tool=m["best_tool"], tool_detail=detail_str,
+                        tool=m["best_tool"], taskType=m["task_type"],
+                        command=_extract_bridge_command(m["details"], m["best_tool"]),
+                        lesson=m["why"], summary=summary_str,
+                        situation=m["situation"], why=m["why"],
+                        avoid=avoid_str, tags=m["tags"], n_sessions=len(m["origin_keys"]),
                         n_analysis_runs=len(m["sessions"]), n_reporting_sources=len(m["reporting_sources"]),
                         n_failed_analysis_runs=m["failed_analyses"], confidence=max(m["confs"], default=0.0),
                         confidence_kind="heuristic",
@@ -599,7 +640,7 @@ def write_corpus(db: dict, results: list[dict], stats: dict, state: dict) -> dic
     for L in lessons:
         fn = CORPUS / "chunks" / f"{L['task_type']}__{L['best_tool']}__{L['id']}.md"
         keep.add(fn.name)
-        fn.write_text(chunk_md(L), encoding="utf-8")
+        fn.write_text(_sanitize_public_corpus_text(chunk_md(L)), encoding="utf-8")
     # base-rate stat chunks (grow with usage)
     for key, cnt in stats.items():
         ag, tt = key.split("|"); n = sum(cnt.values())
@@ -637,7 +678,7 @@ def write_corpus(db: dict, results: list[dict], stats: dict, state: dict) -> dic
     for key, cnt in stats.items():
         ag, tt = key.split("|"); n = sum(cnt.values())
         if n >= 5: G.append(f"| {ag} | {tt} | {n} | {(cnt.get('DONE',0)+cnt.get('CHANNEL_DONE',0))*100//n}% | {json.dumps(cnt, ensure_ascii=False)} |")
-    (CORPUS / "TOOL_SELECTION_GUIDE.md").write_text("\n".join(G) + "\n", encoding="utf-8")
+    (CORPUS / "TOOL_SELECTION_GUIDE.md").write_text(_sanitize_public_corpus_text("\n".join(G) + "\n"), encoding="utf-8")
     # sessions + index
     S = ["# SESSIONS (분석 대상 세션 -> 폴더 -> 상태)", "", "| batch/sid | agent | source verdict | source log | folder | result status | lessons |", "|---|---|---|---|---|---|---|"]
     res_by = {f"{j['_batch']}/{j['_sid']}": j for j in results}
@@ -646,7 +687,7 @@ def write_corpus(db: dict, results: list[dict], stats: dict, state: dict) -> dic
             j = res_by.get(f"{b.name}/{m['sid']}")
             src = m.get("source") or m.get("run_dir", "")
             S.append(f"| {b.name}/{m['sid']} | {m['agent']} | {m['verdict']} | {src} | {m['folder']} | {j.get('status') if j else 'NO_RESULT'} | {len(j.get('lessons', [])) if j else 0} |")
-    (CORPUS / "SESSIONS.md").write_text("\n".join(S) + "\n", encoding="utf-8")
+    (CORPUS / "SESSIONS.md").write_text(_sanitize_public_corpus_text("\n".join(S) + "\n"), encoding="utf-8")
     (CORPUS / "STATS.md").write_text("# STATS (agent x task_type 기저율, 원본 JSON)\n\n```json\n" + json.dumps(stats, ensure_ascii=False, indent=1) + "\n```\n", encoding="utf-8")
     I = ["# INDEX (tool-learning-rag)", "",
          "- 가이드: TOOL_SELECTION_GUIDE.md | 세션표: SESSIONS.md | 기저율: STATS.md | DB: lessons.json | 청크: chunks/*.md (front-matter: id, task_type, tool, confidence, n_sessions, tags, source_session)",
@@ -657,7 +698,8 @@ def write_corpus(db: dict, results: list[dict], stats: dict, state: dict) -> dic
          f"## 청크 ({len(list((CORPUS/'chunks').glob('*.md')))}개)", ""]
     for p in sorted((CORPUS / "chunks").glob("*.md")): I.append(f"- chunks/{p.name}")
     (CORPUS / "INDEX.md").write_text("\n".join(I) + "\n", encoding="utf-8")
-    save_json(CORPUS / "lessons.json", {"generated": now_kst().isoformat(), "n_results": len(results), **db})
+    sanitized_db = _sanitize_corpus_obj({**db, "lessons": lessons})
+    save_json(CORPUS / "lessons.json", {"generated": now_kst().isoformat(), "n_results": len(results), **sanitized_db})
     return {"lessons": len(lessons), "chunks": len(keep), "results": len(results)}
 
 def do_aggregate(state: dict) -> dict:

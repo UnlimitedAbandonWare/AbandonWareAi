@@ -44,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import central_exec_coordinator as coord  # noqa: E402
 import agy_campaign_command as campaign_command  # noqa: E402
+from agy_native_policy import evaluate_native_policy, native_model_excluded  # noqa: E402
 from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
 
 CAMPAIGN_SCHEMA = "awx.agy-continuous-campaign.v1"
@@ -260,6 +261,10 @@ def init_campaign(
     initial_tasks: list[dict[str, Any]] | None = None,
     constraints: list[str] | None = None,
     repo_root: Path = REPO_ROOT,
+    selected_model: str | None = None,
+    observed_model: str | None = None,
+    usage_observation: dict[str, Any] | None = None,
+    sol_campaign_override: bool = False,
 ) -> dict[str, Any]:
     now = utc_now_iso()
     head = current_head(repo_root)
@@ -311,13 +316,23 @@ def init_campaign(
         "verifiedReceipts": {},
         "patchTransactions": {},
         "compactionCards": [],
+        "nativePolicyContext": {
+            "selectedModel": selected_model,
+            "observedModel": observed_model,
+            "usageObservation": usage_observation,
+            "solCampaignOverride": bool(sol_campaign_override),
+        },
     }
     with store.lock_store.mutex():
         if store.exists():
             raise ValueError("campaign-already-exists")
         store.save(doc)
     if initial_tasks:
-        return append_followup_wave(store, "wave-1", initial_tasks, reason="initial_decomposition", repo_root=repo_root)
+        return append_followup_wave(
+            store, "wave-1", initial_tasks, reason="initial_decomposition", repo_root=repo_root,
+            selected_model=selected_model, observed_model=observed_model,
+            usage_observation=usage_observation, sol_campaign_override=sol_campaign_override,
+        )
     return doc
 
 
@@ -335,12 +350,17 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
     if raw_val is not None and not isinstance(raw_val, str):
         raise ValueError(f"invalid-model-type:{type(raw_val).__name__}")
     raw_model = str(raw_val or "").strip()
+    if raw_model and native_model_excluded(raw_model, f"agy:{raw_model}"):
+        raise ValueError(f"blocked-neon-model:{raw_model}")
     model = raw_model or managed_model_id()
     if BLOCKED_BILLING_RE.search(model):
         raise ValueError(f"blocked-paid-or-ultrafast-model:{model}")
     # Keep gpt-6.2-sol as default; allow explicit gpt-6.1-sol per 2026-12-07 user directive without silent substitution.
     if model not in MANAGED_MODEL_FAMILIES and model not in {"gpt-6.2-sol", "gpt-6.1-sol", "agy-native", "codex-subdealer", "auto"}:
         raise ValueError(f"unsupported-explicit-model:{model}")
+    raw_dealer = str(raw.get("dealer") or "").strip()
+    if raw_dealer and native_model_excluded(raw_dealer, f"agy:{raw_dealer}"):
+        raise ValueError(f"blocked-neon-dealer:{raw_dealer}")
     after = [str(x).strip() for x in (raw.get("after") or raw.get("dependsOn") or []) if str(x).strip()]
     on_failure = [str(x).strip() for x in (raw.get("on_failure") or []) if str(x).strip()]
     finding = raw.get("on_finding")
@@ -352,7 +372,22 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
     acc = [str(x).strip() for x in (raw.get("acceptance") or []) if str(x).strip()]
     if not acc:
         raise ValueError(f"task-missing-acceptance:{tid}")
-    return {
+    trace_hint = None
+    if access == "read-only":
+        try:
+            from scripts.orch import trace_reuse_index as _tri
+            hint = _tri.lookup_reusable_trace({
+                "goal": str(raw.get("goal") or "").strip(),
+                "context": str(raw.get("context") or "").strip(),
+                "acceptance": acc,
+                "allowed_paths": paths,
+                "access": access,
+            }, repo_root=repo_root)
+            if isinstance(hint, dict) and hint.get("classification") not in (None, "UNCONFIRMED"):
+                trace_hint = {k: hint.get(k) for k in ("classification", "reason", "runId", "priorRunId") if hint.get(k) is not None}
+        except Exception:
+            trace_hint = None
+    entry = {
         "id": tid,
         "worker": tid,
         "waveId": wave_id,
@@ -374,6 +409,7 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
         "remainingAcceptance": list(acc),
         "stage": "READY",
         "assignedDealer": str(raw.get("dealer") or "").strip() or "auto",
+        "explicitModel": bool(raw_model),
         "model": model,
         "run_id": raw.get("existing_run_id"),
         "repeatedFailures": 0,
@@ -382,6 +418,9 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
         "postimageSha256": {},
         "createdAtUtc": utc_now_iso(),
     }
+    if trace_hint is not None:
+        entry["traceReuseHint"] = trace_hint
+    return entry
 
 
 def _dependency_parents(task: dict[str, Any]) -> list[str]:
@@ -558,43 +597,148 @@ def reprioritize_tasks(doc: dict[str, Any], *, now_epoch: float | None = None) -
     return ready_rows
 
 
+def _fence_non_runnable_task_stage(task: dict[str, Any], campaign_doc: dict[str, Any] | None) -> dict[str, str] | None:
+    handoff = (campaign_doc or {}).get("commandHandoff") or {}
+    if handoff.get("status") == "AWAITING_ACK":
+        return {"dealer": "hold", "action": "HOLD_HANDOFF_AWAITING_ACK", "reason": "campaign_handoff_awaiting_ack_freeze"}
+    stage = str(task.get("stage") or "READY").upper()
+    if stage in FINISHED_STAGES:
+        owner = str(task.get("resolvedBy") or task.get("assignedDealer") or "terminal")
+        return {"dealer": owner, "action": "KEEP_TERMINAL", "reason": f"task_already_terminal_{stage.lower()}"}
+    if stage in {"ACTIVE", "VERIFYING"} or bool(task.get("run_id")):
+        raw_owner = str(task.get("assignedDealer") or "").strip()
+        owner = raw_owner if raw_owner and raw_owner != "auto" else "devin"
+        return {"dealer": owner, "action": "KEEP_IN_FLIGHT", "reason": f"preserve_existing_owner_{stage.lower()}"}
+    if stage == "DEPENDENCY_HOLD":
+        return {"dealer": "defer", "action": "DEFER_DEPENDENCIES", "reason": str(task.get("blockerReason") or "awaiting_predecessor_dag")}
+    if stage in {"DEFERRED_LIVE_CODEX", "CLAIM_WAIT", "DEFERRED_INCOMPLETE_LEASE_INVENTORY"}:
+        return {"dealer": "defer", "action": "DEFER_CONFLICT_OR_LEASE", "reason": str(task.get("blockerReason") or stage.lower())}
+    if stage == "ACCESS_HOLD":
+        return {"dealer": "hold", "action": "RECONCILE_OR_NO_RETRY_HOLD", "reason": str(task.get("blockerReason") or "access_hold_no_blind_retry")}
+    return None
+
+
 def route_agent_specialty(
     task: dict[str, Any],
     *,
     devin_effective_slots: int = 5,
     free_policy_ok: bool = True,
     fixed_core_paths: set[str] | None = None,
+    native_policy: dict[str, Any] | None = None,
+    campaign_doc: dict[str, Any] | None = None,
+    sol_available_slots: int = 1,
 ) -> dict[str, str]:
-    """Select optimal dealer (agy / sol-1..4 / sol-5 / devin / codex) while enforcing closed-admission gates."""
-    explicit = str(task.get("assignedDealer") or "auto").strip().lower()
-    critical = int(task.get("basePriority", 2)) == 0 or int(task.get("downstreamUnblockCount") or 0) >= 2
-    if explicit not in {"", "auto"}:
-        if explicit == "devin" and (not free_policy_ok or devin_effective_slots <= 0):
-            fallback_dealer = "sol-3" if critical else "agy"
-            return {
-                "dealer": fallback_dealer,
-                "reason": f"explicit_devin_overridden_admission_closed_{fallback_dealer}",
-            }
-        return {"dealer": explicit, "reason": "explicit_assignment"}
+    """Select optimal dealer across all 7 dynamic factors while enforcing stage, handoff, quota, and Neon fences."""
+    fenced = _fence_non_runnable_task_stage(task, campaign_doc)
+    if fenced is not None:
+        return fenced
+    cur_owner = str((campaign_doc or {}).get("executionOwner") or "agy")
+    if cur_owner not in ("agy", "codex"):
+        cur_owner = "agy"
+    pol = native_policy or evaluate_native_policy(current_commander=cur_owner)
+    codex_lead = pol.get("recommendedCommander") == "codex"
+    hydrogen_mode = pol.get("operatingProfile") == "HYDROGEN_SUBDEALER"
+    agy_allowed = (not codex_lead) or (hydrogen_mode and bool(pol.get("hydrogenAllowed")))
 
     paths = task.get("allowed_paths") or []
-    goal_lower = f"{task.get('title', '')} {task.get('goal', '')}".lower()
     rep_fail = int(task.get("repeatedFailures") or 0)
-    fcore = {coord.canon(p) for p in (fixed_core_paths or set())}
+    diff = str(task.get("difficulty") or "").strip().lower()
+    critical = int(task.get("basePriority", 2)) == 0 or int(task.get("downstreamUnblockCount") or 0) >= 2
+    explicit = str(task.get("assignedDealer") or "auto").strip().lower()
+    neon_overridden = False
+    if explicit and native_model_excluded(explicit, f"agy:{explicit}"):
+        explicit = "auto"
+        neon_overridden = True
+    if explicit not in {"", "auto"}:
+        if explicit == "devin" and (not free_policy_ok or devin_effective_slots <= 0):
+            fb = "sol-3" if (critical and sol_available_slots > 0) else ("codex" if (codex_lead or not agy_allowed) else "agy")
+            return {"dealer": fb, "action": "DISPATCH", "reason": f"explicit_devin_overridden_admission_closed_{fb}"}
+        if explicit == "agy" and not agy_allowed:
+            return {"dealer": "codex", "action": "DISPATCH", "reason": "agy_paused_shared_gemini_exhausted_or_unavailable"}
+        if explicit == "agy" and hydrogen_mode and (len(paths) > 2 or diff == "high" or rep_fail > 0):
+            fb = "devin" if (free_policy_ok and devin_effective_slots > 0) else ("sol-3" if sol_available_slots > 0 else "codex")
+            return {"dealer": fb, "action": "DISPATCH", "reason": f"hydrogen_soft_budget_offload_{fb}"}
+        return {"dealer": explicit, "action": "DISPATCH", "reason": "explicit_assignment"}
 
+    goal_lower = f"{task.get('title', '')} {task.get('goal', '')}".lower()
+    fcore = {coord.canon(p) for p in (fixed_core_paths or set())}
+    prefix = "neon_excluded_" if neon_overridden else ""
     if "counterexample" in goal_lower or "final_acceptance" in goal_lower or task.get("independentAcceptance") is True:
-        return {"dealer": "sol-5", "reason": "independent_counterexample_and_acceptance"}
+        return {"dealer": "sol-5", "action": "DISPATCH", "reason": prefix + "independent_counterexample_and_acceptance"}
     if rep_fail >= 2 and 1 <= len(paths) <= 3:
-        return {"dealer": "codex", "reason": "localized_repeated_failure_codex_subdealer"}
+        return {"dealer": "codex", "action": "DISPATCH", "reason": prefix + "localized_repeated_failure_codex_subdealer"}
     if any(p in fcore for p in paths):
-        return {"dealer": "agy", "reason": "fixed_core_main_orchestrator_integration"}
+        if codex_lead:
+            return {"dealer": "codex", "action": "DISPATCH", "reason": prefix + "fixed_core_codex_commander_integration"}
+        return {"dealer": "agy", "action": "DISPATCH", "reason": prefix + "fixed_core_main_orchestrator_integration"}
     if task.get("access") == "read-only" and any(k in goal_lower for k in ("architecture", "아키텍처", "병목", "반례")):
-        return {"dealer": "sol-1", "reason": "deep_architecture_sol62"}
+        return {"dealer": "sol-1", "action": "DISPATCH", "reason": prefix + "deep_architecture_sol62"}
     if free_policy_ok and devin_effective_slots > 0:
-        return {"dealer": "devin", "reason": "parallel_disjoint_swe21_free_slice"}
-    if critical:
-        return {"dealer": "sol-3", "reason": "devin_saturated_critical_sol62_takeover"}
-    return {"dealer": "agy", "reason": "main_orchestrator_direct_execution"}
+        return {"dealer": "devin", "action": "DISPATCH", "reason": prefix + "parallel_disjoint_swe21_free_slice"}
+    if critical or (codex_lead and sol_available_slots > 0 and (len(paths) > 2 or diff == "high" or rep_fail > 0)):
+        return {"dealer": "sol-3", "action": "DISPATCH", "reason": prefix + "devin_saturated_critical_sol62_takeover"}
+    if hydrogen_mode and agy_allowed and len(paths) <= 2 and rep_fail == 0:
+        return {"dealer": "agy", "action": "DISPATCH", "reason": prefix + "hydrogen_selective_bounded_subdealer"}
+    if codex_lead or not agy_allowed:
+        return {"dealer": "codex", "action": "DISPATCH", "reason": prefix + "codex_commander_direct_execution"}
+    return {"dealer": "agy", "action": "DISPATCH", "reason": prefix + "main_orchestrator_direct_execution"}
+
+
+def evaluate_dynamic_orchestration_policy(
+    doc: dict[str, Any],
+    *,
+    usage_observation: dict[str, Any] | None = None,
+    selected_model: str | None = None,
+    observed_model: str | None = None,
+    safe_boundary: bool = False,
+    devin_effective_slots: int = 20,
+    free_policy_ok: bool = True,
+    sol_campaign_override: bool = False,
+    fixed_core_paths: set[str] | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Connect all 7 orchestration factors to compute active role policy, SOL/Devin budget, and task routing."""
+    cur_owner = str(doc.get("executionOwner") or "agy")
+    has_open_patch = any(row.get("status") == "OPEN" for row in (doc.get("patchTransactions") or {}).values())
+    policy = evaluate_native_policy(
+        usage_observation,
+        current_commander=cur_owner if cur_owner in ("agy", "codex") else "agy",
+        safe_boundary=bool(safe_boundary and not has_open_patch),
+        selected_model=selected_model,
+        observed_model=observed_model,
+    )
+    sol_total = 5 if sol_campaign_override else 2
+    sol_workers = max(1, sol_total - 1)
+    ready_ranked = reprioritize_tasks(doc, now_epoch=now_epoch)
+    decisions: dict[str, dict[str, str]] = {}
+    for tid, task in (doc.get("tasks") or {}).items():
+        decisions[tid] = route_agent_specialty(
+            task,
+            devin_effective_slots=max(0, min(20, int(devin_effective_slots))),
+            free_policy_ok=free_policy_ok,
+            fixed_core_paths=fixed_core_paths,
+            native_policy=policy,
+            campaign_doc=doc,
+            sol_available_slots=sol_workers,
+        )
+    handoff_status = campaign_command.command_status(doc)
+    return {
+        "campaignId": doc.get("campaignId"),
+        "executionOwner": cur_owner,
+        "recommendedCommander": policy["recommendedCommander"],
+        "handoffNeeded": cur_owner != policy["recommendedCommander"] and handoff_status is None,
+        "commandHandoff": handoff_status,
+        "nativePolicy": policy,
+        "resourceBudget": {
+            "sol62Total": sol_total,
+            "sol62Workers": sol_workers,
+            "sol62ReservedVerifier": 1,
+            "devinEffectiveSlots": max(0, min(20, int(devin_effective_slots))),
+            "agySoftBudgetRatio": policy["agySoftBudgetRatio"],
+        },
+        "readyQueueOrder": [r["id"] for r in ready_ranked],
+        "taskDecisions": decisions,
+    }
 
 
 def _build_wave_plan_task(n: dict[str, Any], wave_ids: set[str], all_tasks: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -633,7 +777,10 @@ def _build_wave_plan_task(n: dict[str, Any], wave_ids: set[str], all_tasks: dict
         "goal": n["goal"],
         "context": n["context"] or "COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용",
         "acceptance": n["acceptance"],
+        "model": n["model"],
     }
+    if n.get("run_id"):
+        row["existing_run_id"] = str(n["run_id"])
     if cross_wave_after:
         row["crossWaveAfter"] = cross_wave_after
     if cross_unmet:
@@ -649,6 +796,10 @@ def _build_wave_plan_task(n: dict[str, Any], wave_ids: set[str], all_tasks: dict
             row["campaignFindingGate"] = dict(finding)
     if n.get("executionContracts"):
         row["executionContracts"] = list(n["executionContracts"])
+    if n.get("routedDealer"):
+        row["routedDealer"] = n["routedDealer"]
+        row["routeAction"] = n.get("routeAction", "DISPATCH")
+        row["routeReason"] = n.get("routeReason", "")
     return row
 
 
@@ -660,6 +811,12 @@ def append_followup_wave(
     reason: str = "continuous_followup",
     commander: str = "agy",
     repo_root: Path = REPO_ROOT,
+    selected_model: str | None = None,
+    observed_model: str | None = None,
+    usage_observation: dict[str, Any] | None = None,
+    devin_effective_slots: int = 20,
+    free_policy_ok: bool = True,
+    sol_campaign_override: bool | None = None,
 ) -> dict[str, Any]:
     """Append a new wave of tasks without mutating prior wave manifests or breaking pinned planSha256."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", str(wave_id or "")):
@@ -704,6 +861,43 @@ def append_followup_wave(
                 doc["baselineHashes"].setdefault(p, h)
 
         reprioritize_tasks(doc)
+        ctx = dict(doc.get("nativePolicyContext") or {})
+        if selected_model is not None:
+            ctx["selectedModel"] = selected_model
+        if observed_model is not None:
+            ctx["observedModel"] = observed_model
+        if usage_observation is not None:
+            ctx["usageObservation"] = usage_observation
+        if sol_campaign_override is not None:
+            ctx["solCampaignOverride"] = bool(sol_campaign_override)
+        doc["nativePolicyContext"] = ctx
+        dyn_pol = evaluate_dynamic_orchestration_policy(
+            doc,
+            usage_observation=ctx.get("usageObservation"),
+            selected_model=ctx.get("selectedModel"),
+            observed_model=ctx.get("observedModel"),
+            devin_effective_slots=devin_effective_slots,
+            free_policy_ok=free_policy_ok,
+            sol_campaign_override=bool(ctx.get("solCampaignOverride")),
+        )
+        for n in normalized:
+            dec = dyn_pol["taskDecisions"].get(n["id"]) or {}
+            n["routedDealer"] = dec.get("dealer") or n["assignedDealer"]
+            n["routeAction"] = dec.get("action") or "DISPATCH"
+            n["routeReason"] = dec.get("reason") or ""
+            if not n.get("explicitModel"):
+                r_dealer = str(n["routedDealer"] or "").lower()
+                if r_dealer.startswith("sol-"):
+                    n["model"] = "gpt-6.2-sol"
+                elif r_dealer == "codex":
+                    n["model"] = "codex-subdealer"
+                elif r_dealer == "agy":
+                    n["model"] = "agy-native"
+        doc["lastPolicySnapshot"] = {
+            "operatingProfile": dyn_pol["nativePolicy"]["operatingProfile"],
+            "recommendedCommander": dyn_pol["recommendedCommander"],
+            "resourceBudget": dyn_pol["resourceBudget"],
+        }
         wave_ids = {x["id"] for x in normalized}
         seeds = {
             dep: {"stage": existing_tasks[dep]["stage"]}
@@ -722,6 +916,7 @@ def append_followup_wave(
                 if store.state_path.is_relative_to(repo_root)
                 else store.state_path
             ),
+            "policySummary": doc["lastPolicySnapshot"],
             "seeds": seeds,
             "eligibleNow": [n["id"] for n in normalized if existing_tasks[n["id"]]["stage"] == "READY"],
             "tasks": [_build_wave_plan_task(n, wave_ids, existing_tasks) for n in normalized],
@@ -836,6 +1031,9 @@ def classify_and_recover_failure(
         route = "ESCALATE_SOL62" if critical else "WAIT_DISPATCHER_COOLDOWN"
         task["stage"] = "READY" if critical else "ACCESS_HOLD"
         if critical:
+            if task.get("run_id"):
+                task["priorRunId"] = task["run_id"]
+                task["run_id"] = None
             task["assignedDealer"] = "sol-3"
         task["blockerReason"] = "provider_rate_limit_429_no_blind_retry"
         return {
@@ -854,6 +1052,9 @@ def classify_and_recover_failure(
                 "fallbackRoute": "WAIT_LIVE_OWNER_RECONCILE",
                 "leaseDisposition": "PRESERVE_OWNER",
             }
+        if task.get("run_id"):
+            task["priorRunId"] = task["run_id"]
+            task["run_id"] = None
         task["stage"] = "READY"
         task["blockerReason"] = "reconciled_dead_delivery_hold"
         return {
@@ -1138,6 +1339,15 @@ def absorb_codex_deltas(
         }
 
 
+def _clip_head_tail(text: str, limit: int) -> str:
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    tail_len = max(12, (limit - 3) * 2 // 5)
+    head_len = max(1, limit - 3 - tail_len)
+    return s[:head_len].rstrip() + "..." + s[-tail_len:].lstrip()
+
+
 def build_codex_subdealer_brief(
     doc: dict[str, Any],
     task_id: str,
@@ -1169,7 +1379,7 @@ def build_codex_subdealer_brief(
         "preimageSha256": dict(task.get("preimageSha256") or hashes),
         "fileSha256": hashes,
         "goal": str(task.get("goal") or "")[:360],
-        "observedBlocker": str(task.get("blockerReason") or "focused_surgical_refinement")[:220],
+        "observedBlocker": _clip_head_tail(str(task.get("blockerReason") or "focused_surgical_refinement"), 220),
         "completedChecks": [c.get("check") for c in (task.get("completedChecks") or [])[:3] if isinstance(c, dict)],
         "nextAcceptance": [str(a)[:180] for a in rem[:3]],
         "falsifyingCheck": str(rem[0] if rem else task["acceptance"][0])[:180],
@@ -1180,8 +1390,10 @@ def build_codex_subdealer_brief(
     while len(json.dumps(packet, ensure_ascii=False).encode("utf-8")) > cap:
         if len(packet["goal"]) > 80:
             packet["goal"] = packet["goal"][:-40].rstrip() + "..."
-        elif len(packet["observedBlocker"]) > 60:
-            packet["observedBlocker"] = packet["observedBlocker"][:-30].rstrip() + "..."
+        elif len(packet["observedBlocker"]) > 65:
+            packet["observedBlocker"] = _clip_head_tail(
+                packet["observedBlocker"], max(64, len(packet["observedBlocker"]) - 35)
+            )
         elif len(packet["nextAcceptance"]) > 1:
             packet["nextAcceptance"] = packet["nextAcceptance"][:-1]
         elif packet.get("completedChecks"):
@@ -1191,6 +1403,20 @@ def build_codex_subdealer_brief(
             packet["nextAcceptance"] = [packet["falsifyingCheck"]]
         else:
             break
+    try:
+        try:
+            from orch.know import match_rationale
+        except ImportError:
+            from scripts.orch.know import match_rationale
+        rat = match_rationale(repo_root, topic=str(task.get("feature") or ""), paths=files)
+    except Exception:
+        rat = None
+    if rat is not None:
+        cand = dict(packet)
+        cand["decisionRationale"] = {"id": rat["id"], "summary": rat["summary"]}
+        cand_raw = json.dumps(cand, ensure_ascii=False)
+        if not SECRET_GUARD_RE.search(cand_raw) and len(cand_raw.encode("utf-8")) <= cap:
+            packet = cand
     wire_bytes = len(json.dumps(packet, ensure_ascii=False).encode("utf-8"))
     if wire_bytes > cap:
         raise ValueError("subdealer-brief-exceeds-wire-cap")
@@ -1254,6 +1480,22 @@ def begin_patch_unit(
         foreign_hit = _has_foreign_coord_overlap(repo_root, norm_paths, store.campaign_id, coord_store_dir)
         if foreign_hit:
             raise RuntimeError(f"patch-unit-blocked-by-foreign-claim:{foreign_hit}")
+
+        existing_tx = (doc.get("patchTransactions") or {}).get(unit_id)
+        if isinstance(existing_tx, dict) and existing_tx.get("status") == "OPEN":
+            same_paths = existing_tx.get("paths") == norm_paths and not existing_tx.get("appliedRecorded")
+            existing_pre = existing_tx.get("preimages") or {}
+            if same_paths and all(
+                isinstance(existing_pre.get(p), dict) and safe_file_sha256(repo_root, p) == existing_pre[p].get("sha256")
+                for p in norm_paths
+            ):
+                return existing_tx
+            raise RuntimeError(f"patch-unit-already-open:{unit_id}")
+        for other_id, other_tx in (doc.get("patchTransactions") or {}).items():
+            if other_id == unit_id or not isinstance(other_tx, dict) or other_tx.get("status") != "OPEN":
+                continue
+            if any(coord.overlap(p, op) for p in norm_paths for op in (other_tx.get("paths") or [])):
+                raise RuntimeError(f"patch-unit-path-overlap:{other_id}")
 
         tx_dir = store.dir / "patch-units" / unit_id
         tx_dir.mkdir(parents=True, exist_ok=True)
@@ -1852,6 +2094,24 @@ def record_verification_outcome(
             reprioritize_tasks(doc)
             gate = evaluate_termination_gate(doc, repo_root=repo_root)
             store.save(doc)
+            if task.get("run_id"):
+                try:
+                    from scripts.orch import trace_reuse_index as _tri
+                    _tri.record_verified_pass(
+                        repo_root=repo_root,
+                        spec={
+                            "worker": task.get("worker"),
+                            "goal": task.get("goal"),
+                            "context": task.get("context"),
+                            "acceptance": task.get("acceptance"),
+                            "allowed_paths": task.get("allowed_paths"),
+                            "access": task.get("access"),
+                        },
+                        job={"stage": "PASS", "run_id": task.get("run_id"), "worker": task.get("worker")},
+                        fleet_id=doc.get("campaignId", ""),
+                    )
+                except Exception:
+                    pass
             return {"ok": True, "stage": "PASS", "termination": gate}
 
         obs_payload = dict(observation or {})
@@ -2027,11 +2287,14 @@ def main(argv: list[str] | None = None) -> int:
     p_req.add_argument("--safe-boundary", action="store_true")
     p_req.add_argument("--observed-now", action="store_true", help="Use a usage receipt being observed in this invocation")
 
-    p_ack = sub.add_parser("ack-command-handoff", help="Acknowledge the exact command handoff in the receiving client")
+    p_ack = sub.add_parser(
+        "ack-command-handoff", help="Record a local acknowledgement of the exact command handoff")
     p_ack.add_argument("--campaign", required=True)
     p_ack.add_argument("--handoff-id", required=True)
     p_ack.add_argument("--receiver", required=True, choices=("agy", "codex"))
-    p_ack.add_argument("--receiver-ref", required=True, help="Receiving client session or turn reference")
+    p_ack.add_argument(
+        "--receiver-ref", required=True,
+        help="Caller-supplied receiving session or turn reference. This command does not verify a native receipt.")
     p_ack.add_argument("--usage-receipt", type=Path, help="Fresh receiving observation for return to Antigravity")
     p_ack.add_argument("--observed-now", action="store_true")
 

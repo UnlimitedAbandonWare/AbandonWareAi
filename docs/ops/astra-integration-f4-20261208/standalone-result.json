@@ -1,0 +1,25 @@
+{
+  "candidateJarSha256": "91469c468550cee2dead7de31d5b51ad7d2cc82d122e71114594d4c50f0b1d3e",
+  "rebuiltJarSha256": "fa04f5c4b3109fe497e005bd5e8c7afab9b75aa939e3637dfcba663f67bb055c",
+  "matchedApplicationClasses": 4465,
+  "original": {
+    "counts": [
+      748,
+      748,
+      0,
+      0
+    ],
+    "exit": 0,
+    "xmlSha256": "3d03112b63ed451e1c6c3a1825450e29566958ae0e76fbb561465a8b7a672360"
+  },
+  "regressions": {
+    "counts": [
+      5,
+      5,
+      0,
+      0
+    ],
+    "exit": 0,
+    "xmlSha256": "a9fecbe8a77ed5c9e6af0d0f168626fa9cc084989ccf938fe2edbb18b81931eb"
+  }
+}

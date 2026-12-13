@@ -1,28 +1,36 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
     [switch]$MetaDisplay,
-    [ValidateRange(1,65535)][int]$Port = 18180,
+    [ValidateSet('','dev','main')][string]$Target = '',
+    [ValidateRange(0,65535)][int]$Port = 0,
     [ValidateRange(500,60000)][int]$DebounceMs = 2500,
     [ValidateRange(10,600)][int]$RestartCooldownSeconds = 45,
     [ValidateRange(1,3600)][int]$MaxCoalesceDelaySec = 120,
+    [switch]$AllowMainWatch,
     [Alias('DryRun')][switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $script:WatchMetaDisplay = [bool]$MetaDisplay
-$script:WatchPort = if ($Port -lt 1) { 18180 } else { [int]$Port }
+$script:WatchAllowMain = [bool]$AllowMainWatch
+$script:WatchTarget = if (-not [string]::IsNullOrWhiteSpace($Target)) { $Target.ToLowerInvariant() } elseif ($script:WatchMetaDisplay) { 'main' } else { 'dev' }
+$script:WatchPort = if ($Port -gt 0) { [int]$Port } elseif ($script:WatchTarget -eq 'main' -or $script:WatchMetaDisplay) { 18180 } else { 18190 }
+if ($script:WatchPort -in @(18180, 18181, 18182) -and $script:WatchTarget -eq 'dev') {
+    $script:WatchTarget = 'main'
+}
 # Shared runtime detection (role/port/manifest) lives in the launcher; dot-source
 # it so the watcher classifies a protected wear runtime exactly like the restart
 # path does. Its own param() block resets same-named variables, so re-assert ours.
 if (-not $CheckOnly) { . (Join-Path $PSScriptRoot 'start_rag_stack.ps1') }
 $Port = $script:WatchPort
 $MetaDisplay = $script:WatchMetaDisplay
+$Target = $script:WatchTarget
 
 $script:RagRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $script:LogDir = Join-Path $script:RagRoot 'var\dev-reload'
 $script:LogFile = Join-Path $script:LogDir 'dev-reload.log'
-$script:StateFile = Join-Path $script:LogDir 'watch.state.json'
+$script:StateFile = Join-Path $script:LogDir ($(if ($script:WatchTarget -eq 'dev' -and -not $script:WatchMetaDisplay) { 'watch.dev.state.json' } else { 'watch.state.json' }))
 
 function Write-DevReload([string]$Message) {
     $line = '{0} [DEV-RELOAD] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -33,6 +41,10 @@ function Write-DevReload([string]$Message) {
 function Save-DevReloadState([hashtable]$Data) {
     $Data['updatedAt'] = (Get-Date).ToString('o')
     $Data['pid'] = $PID
+    $Data['target'] = $script:WatchTarget
+    $Data['port'] = $script:WatchPort
+    $Data['meta'] = $script:WatchMetaDisplay
+    $Data['root'] = $script:RagRoot
     $Data['restartEpisodeId'] = $script:RestartEpisodeId
     $Data['restartFailures'] = $script:RestartFailures
     $Data['restartExhausted'] = $script:RestartExhausted
@@ -49,7 +61,15 @@ $script:LastEventUtc = [datetime]::MinValue
 $script:FirstPendingChangeUtc = [datetime]::MinValue
 # Launcher refusal reasons that mean another runtime owns the lifecycle. These
 # defer the restart instead of burning the fail streak on a doomed retry loop.
-$script:DeferredRestartReasons = @('meta-display-wear-runtime-protected', 'launcher-already-running', 'live-test-window-active')
+$script:DeferredRestartReasons = @(
+    'meta-display-wear-runtime-protected',
+    'launcher-already-running',
+    'live-test-window-active',
+    'managed-main-18180-protected',
+    'restart-in-progress',
+    'lock-busy',
+    'manual-stop-active'
+)
 
 # Only an explicit request or a verified new cause can replenish the budget.
 # A repeated file event never calls this function or changes the episode ID.
@@ -69,7 +89,16 @@ function Reset-DevRestartEpisode {
 function Test-IgnoredPath([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
     $n = $Path.Replace('/','\').ToLowerInvariant()
-    if ($n -match '\\(build|\.git|var\\|out\\|node_modules|\.gradle|project-cache)\\') { return $true }
+    if (-not [string]::IsNullOrWhiteSpace($script:RagRoot)) {
+        $rootPrefix = $script:RagRoot.Replace('/','\').ToLowerInvariant().TrimEnd('\') + '\'
+        if ($n.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $n = $n.Substring($rootPrefix.Length)
+        }
+    }
+    if ($n -match '(^|\\)(\.git|node_modules|\.gradle|project-cache)\\') { return $true }
+    if ($n -match '^(build|var|out)\\') { return $true }
+    # Treat root/external var|out|build folders as ignored unless inside active Java/resource source trees.
+    if (($n -notmatch '(^|\\)(main\\(java|resources)|app\\src\\main|src\\test)\\') -and ($n -match '\\(build|var|out)\\')) { return $true }
     if ($n -match '\.(bak|tmp|swp|class|jar)$') { return $true }
     if ($n -match '\.bak-') { return $true }
     return $false
@@ -82,9 +111,12 @@ function Get-DevReloadStateProperty($Object, [string]$Name) {
     return $null
 }
 
-function Get-DevManualStopReason([string]$Root) {
-    $marker = Join-Path $Root 'var\rag-launcher\manual-stop.json'
+function Get-DevManualStopReason([string]$Root, [string]$Target = $script:WatchTarget) {
+    $effectiveTarget = if ([string]::IsNullOrWhiteSpace($Target)) { $script:WatchTarget } else { $Target.ToLowerInvariant() }
+    $isMainTarget = ($effectiveTarget -eq 'main')
+    $marker = Join-Path $Root ($(if ($isMainTarget) { 'var\rag-launcher\manual-stop.json' } else { 'var\rag-launcher\dev-manual-stop.json' }))
     $guard = Join-Path $Root 'var\post-boot-restart-guard\state.json'
+    $svcKey = if ($isMainTarget) { 'rag-backend-18180' } else { 'rag-backend-18190' }
     try {
         if (Test-Path -LiteralPath $marker -PathType Leaf) {
             $state = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -94,7 +126,7 @@ function Get-DevManualStopReason([string]$Root) {
         if (Test-Path -LiteralPath $guard -PathType Leaf) {
             $state = Get-Content -LiteralPath $guard -Raw -Encoding UTF8 | ConvertFrom-Json
             $services = Get-DevReloadStateProperty $state 'services'
-            $service = Get-DevReloadStateProperty $services 'rag-backend-18180'
+            $service = Get-DevReloadStateProperty $services $svcKey
             if ((Get-DevReloadStateProperty $service 'status') -eq 'HOLD_MANUAL_STOP') {
                 return 'MANUAL_STOP_ACTIVE'
             }
@@ -110,9 +142,11 @@ function Get-DevReloadDecision {
         [datetime]$LastEventUtc = [datetime]::MinValue,
         [datetime]$NowUtc = [datetime]::UtcNow,
         [int]$DebounceMs = 2500,
-        [int]$MaxCoalesceDelaySec = 120
+        [int]$MaxCoalesceDelaySec = 120,
+        [ValidateSet('','dev','main')][string]$Target = ''
     )
-    $reason = Get-DevManualStopReason $Root
+    $effectiveTarget = if ([string]::IsNullOrWhiteSpace($Target)) { $script:WatchTarget } else { $Target.ToLowerInvariant() }
+    $reason = Get-DevManualStopReason $Root $effectiveTarget
     if ($reason) { return @{ reloadAllowed = $false; reason = $reason } }
     if ($FirstPendingChangeUtc -eq [datetime]::MinValue -or $LastEventUtc -eq [datetime]::MinValue) {
         return @{ reloadAllowed = $false; reason = 'NO_PENDING_CHANGE' }
@@ -154,18 +188,81 @@ function Get-DevFileSha12([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.Substring(0,12)
 }
 
+function Test-DevManagedMainProtected {
+    if ($script:WatchAllowMain) { return $false }
+    if ($script:WatchTarget -ne 'main' -and $script:WatchPort -notin @(18180, 18181, 18182)) { return $false }
+    $rtBase = Join-Path $script:RagRoot 'run\g2-runtime'
+    return ((Test-Path -LiteralPath (Join-Path $rtBase 'current.json') -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $rtBase 'main.json') -PathType Leaf))
+}
+
+function Test-DevManagedRuntimeAvailable {
+    if ($script:WatchTarget -ne 'dev' -or $script:WatchPort -in @(18180, 18181, 18182)) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $script:RagRoot 'run\g2-runtime\manage.py') -PathType Leaf)
+}
+
+function Test-DevHasReparsePoint([string]$Path, [string]$StopAtRoot = $script:RagRoot) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $rootNorm = [IO.Path]::GetFullPath($StopAtRoot).TrimEnd('\', '/')
+    $cur = [IO.Path]::GetFullPath($Path)
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            try {
+                $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+            } catch { return $true }
+        }
+        if ($cur.TrimEnd('\', '/').Equals($rootNorm, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $parent = Split-Path -Parent $cur
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+    return $false
+}
+
 function Resolve-DevServedStaticDir {
-    # Served lane = the same rule the launcher applies for the running runtime
-    # (scripts\start_rag_stack.ps1 Start-RagSpring: MetaDisplay dev ->
-    # build\desktop-meta-display, wear -> build\desktop-meta-display-wear,
-    # otherwise desktop-rag-launcher). The lane dir must exist on disk; if it
-    # cannot be resolved we log and let the caller skip - never guess a lane.
-    $lane = 'desktop-rag-launcher'
-    if ($script:WatchMetaDisplay) {
-        $lane = 'desktop-meta-display'
-        if (Test-DevWearRuntime) { $lane = 'desktop-meta-display-wear' }
+    # Served lane = the same rule the launcher applies for a mutable exploded-classpath runtime.
+    # Never mutate run\g2-runtime\releases\* or source.json's captured main fallback classpath
+    # (build\desktop-meta-display) when managed main owns 18180, when source.json exists, or via junctions.
+    if (Test-DevManagedMainProtected) {
+        Write-DevReload 'static sync skipped - managed main 18180 release is immutable'
+        return $null
+    }
+    if ($script:WatchTarget -eq 'dev') {
+        $devRecPath = Join-Path $script:RagRoot 'run\g2-runtime\dev.json'
+        if (Test-Path -LiteralPath $devRecPath -PathType Leaf) {
+            try {
+                $devRec = Get-Content -LiteralPath $devRecPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $devRel = [string](Get-DevReloadStateProperty $devRec 'release')
+                if ($devRel -match '(?i)boot-[0-9a-f]+$') {
+                    Write-DevReload 'static sync skipped - dev 18190 uses packaged boot-jar release'
+                    return $null
+                }
+            } catch { }
+        }
+        $lane = 'desktop-rag-launcher'
+    } else {
+        $lane = 'desktop-rag-launcher'
+        if ($script:WatchMetaDisplay) {
+            $rtBase = Join-Path $script:RagRoot 'run\g2-runtime'
+            if (Test-Path -LiteralPath (Join-Path $rtBase 'source.json') -PathType Leaf) {
+                Write-DevReload 'static sync skipped - desktop-meta-display lane is referenced by source.json'
+                return $null
+            }
+            $lane = 'desktop-meta-display'
+            if (Test-DevWearRuntime) { $lane = 'desktop-meta-display-wear' }
+        }
     }
     $dir = Join-Path $script:RagRoot ('build\{0}\resources\main\static' -f $lane)
+    $releasesPrefix = [IO.Path]::GetFullPath((Join-Path $script:RagRoot 'run\g2-runtime')) + [IO.Path]::DirectorySeparatorChar
+    if ([IO.Path]::GetFullPath($dir).StartsWith($releasesPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-DevReload 'static sync refused - release archive directory is write-protected'
+        return $null
+    }
+    if (Test-DevHasReparsePoint -Path $dir -StopAtRoot $script:RagRoot) {
+        Write-DevReload ("static sync refused - reparse point detected under served lane ({0})" -f $dir)
+        return $null
+    }
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
         Write-DevReload ("static sync skipped - served lane unresolved ({0})" -f $dir)
         return $null
@@ -186,6 +283,10 @@ function Sync-DevStaticToServedLane([string[]]$Paths) {
             if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
             $dest = [IO.Path]::GetFullPath((Join-Path $laneFull $full.Substring($srcStatic.Length + 1)))
             if (-not $dest.StartsWith($laneFull + $sep, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (Test-DevHasReparsePoint -Path $dest -StopAtRoot $script:RagRoot) {
+                Write-DevReload ("static sync item refused - reparse point detected ({0})" -f $dest)
+                continue
+            }
             $before = if (Test-Path -LiteralPath $dest -PathType Leaf) { Get-DevFileSha12 $dest } else { 'absent' }
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
             Copy-Item -LiteralPath $full -Destination $dest -Force
@@ -259,11 +360,45 @@ function Get-DevLatestLauncherReason {
 }
 
 function Invoke-DevSpringRestart {
+    $restartCaller = 'devwatch-' + [guid]::NewGuid().ToString('N')
+    $restartStartedAtUtc = [datetime]::UtcNow
+    if (Test-DevManagedRuntimeAvailable) {
+        Write-DevReload ("Spring dev restart → rag_bat_controller_bridge.py restart --target dev (port={0})" -f $script:WatchPort)
+        $py = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $py) { throw 'spring-restart-failed exit=127 reason=python-unavailable stage=DEV_BRIDGE' }
+        $bridgeScript = Join-Path $PSScriptRoot 'rag_bat_controller_bridge.py'
+        $p = Start-Process -FilePath $py.Source `
+            -ArgumentList @('-B', $bridgeScript, 'restart', '--target', 'dev', '--caller', 'orchestrator', '--reason', ("dev-reload-watch:" + $restartCaller), '--json') `
+            -WorkingDirectory $script:RagRoot -PassThru -NoNewWindow `
+            -RedirectStandardOutput (Join-Path $script:LogDir 'last-restart.out.log') `
+            -RedirectStandardError (Join-Path $script:LogDir 'last-restart.err.log')
+        if ($p -is [System.Diagnostics.Process]) { $p | Wait-Process }
+        if ($p.ExitCode -ne 0) {
+            $decision = ''
+            $outPath = Join-Path $script:LogDir 'last-restart.out.log'
+            if (Test-Path -LiteralPath $outPath -PathType Leaf) {
+                try {
+                    $receipt = Get-Content -LiteralPath $outPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $d = [string](Get-DevReloadStateProperty $receipt 'decision')
+                    if (-not [string]::IsNullOrWhiteSpace($d)) { $decision = $d.ToLowerInvariant().Replace('_','-') }
+                } catch { }
+            }
+            $detail = if ($decision) { " reason=$decision stage=DEV_BRIDGE" } else { ' stage=DEV_BRIDGE' }
+            $fault = [InvalidOperationException]::new("spring-restart-failed exit=$($p.ExitCode)$detail")
+            $fault.Data['restartAttempted'] = ($decision -in @('start-failed','start-failed-rollback','rollback-failed','stop-timeout','port-not-released'))
+            throw $fault
+        }
+        return
+    }
+    if ($script:WatchTarget -eq 'dev' -and -not $script:WatchMetaDisplay -and $script:WatchPort -notin @(18180, 18181, 18182)) {
+        throw 'spring-restart-failed exit=2 reason=dev-runtime-manager-unavailable stage=DEV_BRIDGE'
+    }
+    if (Test-DevManagedMainProtected) {
+        throw 'spring-restart-failed exit=2 reason=managed-main-18180-protected stage=PREFLIGHT'
+    }
     Write-DevReload 'Spring restart → start_rag_stack -MetaDisplay -ForceRestart'
     $env:AWX_RAG_NO_PAUSE = '1'
     $stack = Join-Path $PSScriptRoot 'start_rag_stack.ps1'
-    $restartCaller = 'devwatch-' + [guid]::NewGuid().ToString('N')
-    $restartStartedAtUtc = [datetime]::UtcNow
     $priorCaller = $env:AWX_CALLER
     try {
         $env:AWX_CALLER = $restartCaller
@@ -297,7 +432,8 @@ function Invoke-DevSpringRestart {
 
 function Test-DevSocketReady {
     try {
-        $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$($script:WatchPort)/assets/display/index.html")
+        $readyPath = if ($script:WatchTarget -eq 'dev' -and -not $script:WatchMetaDisplay) { '/chat' } else { '/assets/display/index.html' }
+        $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$($script:WatchPort)$readyPath")
         $req.Proxy = $null; $req.Timeout = 3000; $req.AllowAutoRedirect = $false
         $resp = $req.GetResponse(); $code = [int]$resp.StatusCode; $resp.Close(); return ($code -eq 200)
     } catch { return $false }
@@ -314,6 +450,11 @@ function Invoke-DevReloadCycle([string[]]$Paths, [datetime]$FirstPendingUtc = [d
     $sample = (@($Paths | Select-Object -First 5) -join '; ')
     if ($tier -eq 'NONE') {
         Write-DevReload "ignored noise ($($Paths.Count) paths)"
+        return
+    }
+    if (Test-DevManagedMainProtected) {
+        Write-DevReload 'managed main holds 18180 → DevWatch mutation skipped (managed-main-18180-protected)'
+        Save-DevReloadState @{ lastTier = $tier; status = 'deferred'; reason = 'managed-main-18180-protected'; sample = $sample }
         return
     }
     if ($tier -eq 'STATIC') {
@@ -398,7 +539,13 @@ function Invoke-DevReloadCycle([string[]]$Paths, [datetime]$FirstPendingUtc = [d
 }
 
 function Invoke-DevReloadWatch {
-    $mutexName = if ($MetaDisplay) { 'Global\AWX-DevReload-MetaDisplay' } else { 'Global\AWX-DevReload-RAG' }
+    $mutexName = if ($script:WatchMetaDisplay -or $script:WatchPort -eq 18180) {
+        'Global\AWX-DevReload-MetaDisplay'
+    } elseif ($script:WatchTarget -eq 'dev') {
+        "Global\AWX-DevReload-Dev-$($script:WatchPort)"
+    } else {
+        'Global\AWX-DevReload-RAG'
+    }
     $mutex = New-Object System.Threading.Mutex($false, $mutexName)
     if (-not $mutex.WaitOne(0)) {
         Write-DevReload 'watcher already running — exit (single-instance)'

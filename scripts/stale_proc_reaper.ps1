@@ -214,7 +214,7 @@ function Get-ProtectedSet {
     )
     $maps = Build-ProcMaps $Procs
     $byId = $maps.byId; $byParent = $maps.byParent
-    $set = @{}; $why = @{}; $structural = @{}
+    $set = @{}; $why = @{}; $structural = @{}; $backupVss = @{}
     $mark = {
         param($procId, $reason)
         $procId = [int]$procId
@@ -222,14 +222,32 @@ function Get-ProtectedSet {
         if (-not $set.ContainsKey($procId)) { $set[$procId] = $true; $why[$procId] = $reason }
     }
     $markSub = { param($procId, $reason) & $mark $procId $reason; foreach ($d in (Get-SubtreePidList $procId $byParent)) { & $mark $d $reason } }
+    $markBackupSub = {
+        param($procId, $reason)
+        & $mark $procId $reason
+        $backupVss[[int]$procId] = $true
+        foreach ($d in (Get-SubtreePidList $procId $byParent)) {
+            & $mark $d $reason
+            $backupVss[[int]$d] = $true
+        }
+    }
     $markAnc = { param($procId, $reason) $pp = $byId[[int]$procId]; if ($pp) { foreach ($a in (Get-AncestorPidList $pp $byId)) { & $mark $a $reason } } }
 
+    $backupNameSet = @{}
+    $cfgBackupNames = if ($Cfg -and $Cfg.ContainsKey('protected_backup_names') -and @($Cfg.protected_backup_names).Count -gt 0) {
+        @($Cfg.protected_backup_names)
+    } else {
+        @('backupper', 'abcore', 'abcorehlp', 'ambackup', 'abservice', 'vsscom', 'vssvc')
+    }
+    foreach ($bn in $cfgBackupNames) { $backupNameSet[(('' + $bn) -replace '\.exe$', '').ToLowerInvariant()] = $true }
     $nameRx = Join-Patterns $Cfg.protected_match_patterns
     $cmdRx  = Join-Patterns $Cfg.protected_cmd_patterns
 
     foreach ($p in $Procs) {
         $procId = [int]$p.ProcessId
         $nm = ('' + $p.Name); $cl = ('' + $p.CommandLine); $ep = ('' + $p.ExecutablePath)
+        $baseNm = ($nm -replace '\.exe$', '').ToLowerInvariant()
+        if ($backupNameSet.ContainsKey($baseNm)) { & $markBackupSub $procId "backup-vss:$nm"; continue }
         $hay = "$nm|$ep|$cl"
         if ($nameRx -and $hay -match $nameRx) { & $markSub $procId "name/path/cmd:$($Matches[0])"; continue }
         if ($cmdRx -and $cl -match $cmdRx) { & $markSub $procId "cmd:$($Matches[0])"; continue }
@@ -242,7 +260,7 @@ function Get-ProtectedSet {
     foreach ($ap in @($LiveTestPids)) { & $markSub $ap 'live-test-active.json' }
     & $mark $SelfPid 'self'; & $markAnc $SelfPid 'self-ancestor'
     foreach ($sp in @($ExtraSelfPids)) { & $mark $sp 'self-extra' }
-    return @{ set = $set; why = $why; structural = $structural; byId = $byId; byParent = $byParent }
+    return @{ set = $set; why = $why; structural = $structural; backupVss = $backupVss; byId = $byId; byParent = $byParent }
 }
 
 # ---------- 후보 선정 ----------
@@ -1100,6 +1118,9 @@ function Get-TickProtectedSet {
     foreach ($g in @($GuiPids)) { & $markSub $g 'gui-window' }
     foreach ($e in @($ExternPids)) { & $markSub $e 'extern-pid' }
     foreach ($e in @($LiveTestPids)) { & $markSub $e 'live-test-active.json' }
+    if ($prot.backupVss) {
+        foreach ($bp in @($prot.backupVss.Keys)) { $activity[[int]$bp] = $true }
+    }
     # 보호된 자손이 하나라도 있으면 조상 전부 보호 (마지막 패스 — 사유 ancestor-of-protected)
     foreach ($sp in @($set.Keys)) {
         $node = $byId[[int]$sp]

@@ -65,6 +65,35 @@ class ChatWorkflowCitationLaneReleaseTest {
     }
 
     @Test
+    void keepsVerifiedWebSubsetWhenOptionalRagWasNotAttempted() {
+        var optional = new ChatWorkflow.RetrievalReleaseContract(true, true, true, true, true, false, true, false);
+        var promotion = promotedWebOnly();
+        var approved = new ChatWorkflow.FinalVerificationReleaseDecision(
+                "The schedule was published [W1].", "APPROVE", "verification_accepted",
+                true, false, true, promotion.evidence());
+        var webOnly = new ChatWorkflow.RetrievalLaneReceipts(ChatWorkflow.LaneOutcome.EVIDENCE_AVAILABLE,
+                ChatWorkflow.LaneOutcome.NOT_REQUESTED, ChatWorkflow.LaneOutcome.NOT_REQUESTED);
+
+        var strict = ChatWorkflow.buildRetrievalReleaseContract(new ChatRequestDto(),
+                new ChatRequestDto.RetrievalRequestIntent(true, true), true, true, true);
+        var strictState = ChatWorkflow.deriveEvidenceReleaseState(
+                promotion, promotion.evidence(), false, strict, webOnly, false, true);
+        var held = ChatWorkflow.applyEvidenceReleasePolicy(approved, strictState, true, false, false,
+                promotion, strict, webOnly);
+        assertEquals("HOLD", held.releaseStatus());
+        assertFalse(held.releaseAllowed());
+        assertEquals(List.of(), held.releasedEvidence());
+
+        var state = ChatWorkflow.deriveEvidenceReleaseState(promotion, promotion.evidence(), false, optional, webOnly);
+        var released = ChatWorkflow.applyEvidenceReleasePolicy(approved, state, false, false, false,
+                promotion, optional, webOnly);
+        assertTrue(released.releaseAllowed());
+        assertTrue(released.content().contains(approved.content()));
+        assertEquals(promotion.evidence(), released.releasedEvidence(),
+                "An explicit optional-lane skip must preserve the already verified Web citation");
+    }
+
+    @Test
     void automaticWebHoldsWhenScopedOrRequiredRagIsConfirmedEmpty() {
         var contract = ChatWorkflow.buildRetrievalReleaseContract(new ChatRequestDto(),
                 new ChatRequestDto.RetrievalRequestIntent(null, true), true, true, false);

@@ -145,7 +145,8 @@ def _read_snapshot_file(path: Path, now_ms: int, ttl_ms: int) -> dict[str, Any] 
         return None
     try:
         taken_ms = int(doc.get("collectedEpochMs") or 0)
-        eff_ttl = int(doc.get("ttlMs") or ttl_ms)
+        saved_ttl = int(doc.get("ttlMs") or ttl_ms)
+        eff_ttl = max(int(ttl_ms), saved_ttl) if int(ttl_ms) > DEFAULT_TTL_MS else saved_ttl
     except (TypeError, ValueError, OverflowError):
         return None
     age_ms = max(0, now_ms - taken_ms) if taken_ms > 0 else eff_ttl + 1

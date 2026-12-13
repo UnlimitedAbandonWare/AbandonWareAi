@@ -1,0 +1,60 @@
+{
+  "patch": {
+    "patchSha256": "76b2c89d9e94330af5855cfa21b2d54771f5c92456fe28ecd1bb3735f798fa6b",
+    "appliedForwardAndReverse": true,
+    "paths": {
+      "main/java/com/example/lms/api/ChatApiController.java": {
+        "before": "edf16570ef636d1bede30df98885955a0190bbfa16c8269b2129c1940a0f5fb4",
+        "after": "1ca0a1a755777a8516eb3a2e79aa2653580cb146e7269be0cffaf359f847e2d1"
+      },
+      "main/java/com/example/lms/config/LangChainConfig.java": {
+        "before": "850cbb67cc864f6639b45d491aa26627dbc5a283a0d82238523508a13aab6b56",
+        "after": "b0d3a251c9a55c7b8918ba04604cfede30838ab6c2b4d7c53cc7d0cd627c92fb"
+      },
+      "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+        "before": "521b49c48074a0e979fe0fd914e50517750ca70f6324ac9cf8096b7795e8f470",
+        "after": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95"
+      },
+      "main/resources/static/js/chat-answer-renderer.js": {
+        "before": "2d08a6cb989382ea57a2d07cac1b06c4270006dc6c9e52d8380a449df5af5eac",
+        "after": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+      },
+      "main/resources/static/js/chat-evidence-graph.js": {
+        "before": "f71661304503c03091fbcdd2b7877d8abfe0b48bfb1a4cfc6341a5a6bab3ac12",
+        "after": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+      },
+      "main/resources/static/js/chat.js": {
+        "before": "881a5936bbef4f592084f80fa015c9db81153ecc1c2abafde4e67bb2daaacf13",
+        "after": "ccf558116611618243b0d169e65b89ccdecfa59f8d2c711e41588ccfa4c04cfe"
+      },
+      "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java": {
+        "before": "51632f6a9c4c99d710b149cb900f30057d2e27f2fb4f15ff6c77ad1bb523ef69",
+        "after": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+      },
+      "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+        "before": "8cd0704d5bb017609dcfe5e1ba01fcace24989433bba6a397842596cdf029303",
+        "after": "68fee574176e9718a4be32b9470a15ad9c5344c24801557900c11460aeb4f92b"
+      },
+      "src/test/js/chat-evidence-graph-ux.test.cjs": {
+        "before": "91685365fe9e4076520f8b61794d46334d709b1fc0c7101c956f34c77565a095",
+        "after": "633759f2434ee0cd4d0c45d2430d234349a6bbdc774428b5e870f6f69d45dd36"
+      },
+      "src/test/js/chat-evidence-status-regression.test.cjs": {
+        "before": "b9d0c80792c20139a121590c695e5fb963bed3f470254e849eda44c97d3f1138",
+        "after": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+      }
+    }
+  },
+  "buildInputs": {
+    "inputCount": 2817,
+    "additionalCompilerPolicy": {
+      "lombok.config": "a358134e0ebfde03e3ceb8dfb47597dfab0e6e286a3f323bd96598c4cd7211da"
+    },
+    "additionalTestFixtures": {
+      "var/constraint-routing-eval/eval_dataset_120.json": "ea3c4ea199d2b6ab03df769e8edaa8debfbb1fb23b74ec3cf38d44f8e4d4a7da",
+      "docs/demo/fixtures/interview-rag/A_project_codename.md": "20e9faf3758e784ed2bd6e973870f69c8d8bc4c86a51dd734d91c76479ca1ad0",
+      "docs/demo/fixtures/interview-rag/C_conflict.md": "412780878a2fe8725b239c19bfbbf687e7ec56735230a4791cdf1c9b8755e4a3"
+    },
+    "archiveSha256": "ae052b998f42c50100e8be4d4f60a2450736166b56cc88b959b122122b53de29"
+  }
+}

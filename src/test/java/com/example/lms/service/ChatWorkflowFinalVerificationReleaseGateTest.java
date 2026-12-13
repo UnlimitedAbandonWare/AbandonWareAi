@@ -2140,6 +2140,46 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @Test
+    void unverifiedAutoConceptWithEmptyRetrievalDisclosesGeneralKnowledgeOnce() {
+        MemoryHoldFixture fixture = memoryHoldFixture();
+        ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var preprocessor = (QueryContextPreprocessor) ReflectionTestUtils.getField(fixture.workflow(), "qcPreprocessor");
+        when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
+        var rag = mock(dev.langchain4j.rag.content.retriever.ContentRetriever.class);
+        var service = mock(com.example.lms.service.rag.LangChainRAGService.class);
+        when(service.asContentRetriever(nullable(String.class))).thenReturn(rag);
+        when(rag.retrieve(any())).thenReturn(List.of());
+        ReflectionTestUtils.setField(fixture.workflow(), "ragSvc", service);
+        String answer = "버퍼는 처리하지 못한 데이터를 잠시 보관하면서 입력과 출력의 속도 차이를 흡수합니다.";
+        when(fixture.model().chat(anyList())).thenReturn(ChatResponse.builder()
+                .aiMessage(AiMessage.from(answer)).build());
+        when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        clearWorkflowState();
+        try {
+            ChatRequestDto request = ChatRequestDto.builder()
+                    .message("데이터를 넣는 속도가 꺼내는 속도보다 빠를 때 중간 대기 공간이 어떤 역할을 하는지 설명해 줘.")
+                    .model("release-gate-recording-fake").maxTokens(256)
+                    .memoryMode("FULL").searchMode(SearchMode.AUTO)
+                    .useWebSearch(false).useRag(true).useVerification(false)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(false, true))
+                    .build();
+            ChatResult result = fixture.workflow().continueChat(request, ignored -> List.of());
+            verify(rag).retrieve(any());
+            assertEquals("not_run", TraceStore.get("finalAnswer.verificationStatus"));
+            assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+            assertEquals("evidence_unverified_release", TraceStore.get("finalAnswer.releaseReason"));
+            assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+            assertTrue(result.content().contains(answer));
+            assertEquals(1, result.content().split("외부 검색 근거가 충분하지 않아", -1).length - 1);
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @Test
     void evidenceZeroWithoutDirectivePublishesDraftButSkipsDurableMemory() {
         MemoryHoldFixture fixture = memoryHoldFixture();
         AttachmentOwnerIdentity owner = AttachmentOwnerIdentity.forAnonymous("release-gate-owner");
@@ -3266,7 +3306,8 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             verify(guard).guardWithEvidence(eq(providerDraft), anyList(), eq(2), any());
             assertEquals(mode.startsWith("ordinary"), result.content().contains(draft), result::content);
             if (mode.startsWith("ordinary")) {
-                assertTrue(result.content().contains("검색 근거로 확인되지 않았습니다"));
+                assertTrue(result.content().startsWith("> ⚠️ 주의: 외부 검색 근거가 충분하지 않아 모델의 사전학습 지식"));
+                assertEquals("verification_insufficient_parametric_release", TraceStore.get("finalAnswer.releaseReason"));
                 assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
                 assertFalse(result.content().contains("[W"));
                 assertTrue(result.evidenceMetadata().isEmpty());
@@ -3623,7 +3664,8 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             verify(guard).guardWithEvidence(eq(draft), anyList(), eq(2), any());
             if (ordinary && !currentFeatures) {
                 assertTrue(result.content().contains(background));
-                assertTrue(result.content().contains("이번 검색 근거로 확인되지 않았습니다"));
+                assertTrue(result.content().startsWith("> ⚠️ 주의: 외부 검색 근거가 충분하지 않아 모델의 사전학습 지식"));
+                assertEquals("verification_insufficient_parametric_release", TraceStore.get("finalAnswer.releaseReason"));
                 assertTrue(result.evidenceMetadata().isEmpty());
                 assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
                 verifyNoInteractions(fixture.verifier(), fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
@@ -3770,8 +3812,22 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         } finally { clearWorkflowState(); }
     }
 
+    @Test
+    void selfAskBackgroundRequiresAnIsolatedConcept() {
+        assertTrue(ChatWorkflow.isStandaloneConceptQuestion("What is a Bloom filter and when is it useful?"));
+        assertTrue(ChatWorkflow.isStandaloneConceptQuestion("What is an iterator and how does it work?"));
+        assertFalse(ChatWorkflow.isStandaloneConceptQuestion("What is it?"));
+        assertTrue(ChatWorkflow.isStandaloneConceptQuestion("데이터를 넣는 속도가 꺼내는 속도보다 빠를 때 중간 대기 공간이 어떤 역할을 하는지 설명해 줘."));
+        assertTrue(ChatWorkflow.isStandaloneConceptQuestion("먼저 들어온 일을 먼저 처리하는 줄과 마지막에 넣은 걸 먼저 꺼내는 더미는 어떻게 달라?"));
+        assertFalse(ChatWorkflow.isStandaloneConceptQuestion("버퍼의 개념과 우리 팀 서비스의 실제 대기열 크기를 설명해 줘."));
+        assertFalse(ChatWorkflow.isStandaloneConceptQuestion("현재 최신 버전의 공개 날짜를 설명해 줘."));
+        assertFalse(ChatWorkflow.isStandaloneConceptQuestion("Explain the quarterly sales of Acme."));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"automatic-plan", "automatic-plan-optional-vector", "explicit-plan", "strict-guard", "contradiction",
+            "self-ask-partial-strict-guard", "self-ask-partial-unbound", "blank-self-ask", "self-ask-conflict",
+            "self-ask", "self-ask-blank", "self-ask-contradiction", "self-ask-strict-guard", "self-ask-explicit-verification",
             "blank-auto", "blank-forced", "blank-forced-explicit-verification", "blank-forced-contradiction",
             "blank-forced-fact", "blank-forced-strict-guard", "blank-forced-verifier-block"})
     void ordinarySearchRecoversBackgroundOrAnIndependentlyBoundExcerpt(String variant) {
@@ -3803,6 +3859,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
 
         boolean optionalVector = "automatic-plan-optional-vector".equals(variant);
+        boolean additionalSearch = variant.contains("self-ask");
         boolean blankAnswer = variant.startsWith("blank-");
         String url = blankAnswer ? "https://example.org/characters/risena" : "https://example.org/planting";
         String passage = blankAnswer ? "리세나는 모라의 서부 항로를 담당하는 선장이다."
@@ -3827,11 +3884,15 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             }
             TraceStore.put("factVerifier.terminalStage", "meta_check");
             boolean contradicted = variant.endsWith("contradiction");
+            if ("self-ask-conflict".equals(variant)) TraceStore.put("selfAsk.conflict.possible", true);
+            if (variant.startsWith("self-ask-partial")) {
+                return new FactVerifierService.DetailedVerificationResult("Unattributed partial text.", "partial", true, false);
+            }
             if ("blank-forced-verifier-block".equals(variant)) {
                 return new FactVerifierService.DetailedVerificationResult("", "unknown", false, false, false, true);
             }
             TraceStore.put("factVerifier.meta.status", contradicted ? "CONTRADICTED" : "INSUFFICIENT");
-            return new FactVerifierService.DetailedVerificationResult(blankAnswer ? "" : "The source does not establish the answer.",
+            return new FactVerifierService.DetailedVerificationResult(blankAnswer || variant.equals("self-ask-blank") ? "" : "The source does not establish the answer.",
                     contradicted ? "rejected" : "insufficient", true, false, false, contradicted);
         });
         ReflectionTestUtils.setField(workflow, "verifier", verifier);
@@ -3846,10 +3907,11 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             String mode = "blank-forced-fact".equals(variant) ? "FACT" : "BALANCED";
             var request = ChatRequestDto.builder().message(question)
                     .model("release-gate-recording-fake").maxTokens(256).mode(mode).polish(false).memoryMode("FULL")
-                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .executionMode(additionalSearch ? com.example.lms.domain.enums.ExecutionMode.SELF_ASK
+                            : com.example.lms.domain.enums.ExecutionMode.AUTO)
                     .searchMode("blank-auto".equals(variant) ? SearchMode.AUTO : SearchMode.FORCE_LIGHT)
                     .useWebSearch(true).useRag(true)
-                    .useVerification("blank-forced-explicit-verification".equals(variant) ? Boolean.TRUE : null)
+                    .useVerification(variant.endsWith("explicit-verification") ? Boolean.TRUE : null)
                     .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(
                             true, optionalVector ? null : Boolean.TRUE)).build();
             ChatResult result = workflow.continueChat(request,
@@ -3860,7 +3922,11 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                             + ", prompt.webCount=" + TraceStore.get("prompt.webCount"));
             assertEquals(1, org.mockito.Mockito.mockingDetails(verifier).getInvocations().size());
             assertFalse(result.content().contains(draft));
-            if ("blank-auto".equals(variant) || "blank-forced".equals(variant)) {
+            if (variant.startsWith("self-ask-partial")) {
+                assertFalse(result.content().contains("Unattributed partial text."));
+                assertFalse(result.content().contains(background));
+                assertFalse(result.content().contains("[W1]"));
+            } else if ("blank-auto".equals(variant) || "blank-forced".equals(variant) || "blank-self-ask".equals(variant)) {
                 assertEquals("verification_insufficient_excerpt", TraceStore.get("finalAnswer.releaseReason"));
                 assertTrue(result.content().contains(passage));
                 assertTrue(result.content().contains("[W1](" + url + ")"));
@@ -3868,8 +3934,13 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             } else if (blankAnswer) {
                 assertFalse(result.content().contains(passage));
                 assertTrue(result.evidenceMetadata().isEmpty());
-            } else if ("automatic-plan".equals(variant) || optionalVector) {
-                assertEquals("general_background_without_verified_evidence", TraceStore.get("finalAnswer.releaseReason"));
+            } else if ("automatic-plan".equals(variant) || optionalVector
+                    || "self-ask".equals(variant) || "self-ask-blank".equals(variant)) {
+                assertEquals("verification_insufficient_parametric_release", TraceStore.get("finalAnswer.releaseReason"));
+                assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+                assertEquals(true, TraceStore.get("finalAnswer.releaseAllowed"));
+                assertTrue(result.content().startsWith("> ⚠️ "));
+                assertEquals(result.content().indexOf("⚠️"), result.content().lastIndexOf("⚠️"));
                 assertTrue(result.content().contains(background));
                 assertEquals("insufficient", TraceStore.get("finalAnswer.verificationStatus"));
                 assertTrue(result.evidenceMetadata().isEmpty());
@@ -4626,6 +4697,63 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 true, true, true, false, true, false);
         assertEquals(ChatWorkflow.RetrievalExecution.NOT_EXECUTED,
                 ChatWorkflow.classifyRetrievalExecution(null, disabledContract));
+    }
+
+    @Test
+    void separatesTerminalProviderFailureAndEmptyEvidenceAtRelease() {
+        var request = new ChatWebRetrievalStep.Request("PostgreSQL MVCC", List.of("PostgreSQL MVCC"), 4, 42L,
+                new java.util.HashMap<>(Map.of("searchMode", "FORCE_DEEP", "rag.dynamic.route",
+                        com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG)),
+                com.example.lms.orchestration.OrchestrationHints.builder().allowWeb(true).build(),
+                false, null, false, false);
+        var fallback = mock(dev.langchain4j.rag.content.retriever.ContentRetriever.class);
+        try {
+            for (int status : List.of(401, 403, 429)) {
+                TraceStore.clear();
+                var attempts = new java.util.concurrent.atomic.AtomicInteger();
+                var hits = ChatWebRetrievalStep.run(request, (query, limit, session, metadata) -> {
+                    attempts.incrementAndGet();
+                    TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", status)));
+                    return List.of();
+                }, fallback, fallback, () -> true);
+                assertEquals(1, attempts.get(), "Terminal HTTP " + status + " must not replay the provider");
+                assertTrue(hits.isEmpty(), "Terminal HTTP " + status + " must not create fallback evidence");
+                assertEquals("terminalProviderReceipt", TraceStore.get("fallback.webOnly.skipped.reason"));
+                verifyNoInteractions(fallback);
+            }
+
+            var contract = ChatWorkflow.buildRetrievalReleaseContract(new ChatRequestDto(),
+                    new ChatRequestDto.RetrievalRequestIntent(true, false), true, false, true);
+            var promotion = completedEmpty(0, 0, 0, 0);
+            var outcomes = new java.util.LinkedHashMap<ChatWorkflow.LaneOutcome, List<String>>();
+            for (var entry : Map.of(
+                    ChatWorkflow.LaneOutcome.CONFIRMED_EMPTY, List.of("empty", ""),
+                    ChatWorkflow.LaneOutcome.FAILED, List.of("error", "provider_error"),
+                    ChatWorkflow.LaneOutcome.EXHAUSTED, List.of("empty", "timeout_or_budget"),
+                    ChatWorkflow.LaneOutcome.DISABLED, List.of("disabled", "provider_disabled")).entrySet()) {
+                TraceStore.clear();
+                TraceStore.put("webSearch.resultState", entry.getValue().get(0));
+                TraceStore.put("webSearch.failureClass", entry.getValue().get(1));
+                var receipts = ChatWorkflow.currentRetrievalLaneReceipts(new ChatRequestDto(), contract, List.of());
+                var web = receipts.web();
+                assertEquals(entry.getKey(), web);
+                var state = ChatWorkflow.deriveEvidenceReleaseState(promotion, List.of(), false, contract, receipts);
+                var release = ChatWorkflow.applyEvidenceReleasePolicy(releasedBase(), state, true, false, false,
+                        promotion, contract, receipts);
+                assertEquals("HOLD", release.releaseStatus(), web.name());
+                assertFalse(release.knowledgeWriteAllowed(), web.name());
+                assertTrue(release.releasedEvidence().isEmpty(), web.name());
+                assertFalse(release.content().contains("https://"), web.name());
+                if (web == ChatWorkflow.LaneOutcome.CONFIRMED_EMPTY) {
+                    assertEquals("evidence_required_empty", release.reasonCode());
+                }
+                outcomes.put(web, List.of(release.reasonCode(), release.content()));
+            }
+            assertEquals(outcomes.size(), new java.util.HashSet<>(outcomes.values()).size(),
+                    () -> "Release collapses distinct terminal outcomes: " + outcomes);
+        } finally {
+            TraceStore.clear();
+        }
     }
 
     @Test

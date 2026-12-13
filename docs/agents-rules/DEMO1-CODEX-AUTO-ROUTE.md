@@ -29,7 +29,7 @@ Desktop 훅이 `Use devin_sub`를 안내하면 현재 SOL 세션이 계획·검�
 - **종료코드(wait):** 0 final=PASS / 7 PASS 아님(PARTIAL·BLOCKED·BLOCKED_AUTH: 401/403/429는 재시도 금지) / 8 관찰창 시간초과 → 동일 ID를 확인. [HISTORICAL] `--cancel-on-timeout`은 명시적으로 전달한 route만 정리하며, 종료 9는 정리 미확인으로 남은 PID를 보고한다.
 - **자동 전환:** Devin(accept-edits, 셸 0)이 `ESCALATE: needs-shell`을 내거나 읽기 작업이 결과 없이 멈추면 같은 작업을 Codex(같은 sandbox 등급)로, Devin 수정이 검증 미완(NOT_RUN/PARTIAL)이면 Codex read-only 검증으로 `wait`/`status`가 자동 이어 실행한다. 권한 상승·dangerous/bypass 금지.
 - **정본·테스트·롤백:** `C:\Users\nninn\grokbot-tools\auto-route\README.md` 및 `docs/agents-rules/DEMO1-CODEX-SUPERVISOR-ORCHESTRATOR.md`.
-- **현행 레인 (2026-11-27 SWE-2.1 Max 전환):** 경로 있는 물량→Devin(`swe-2-1-max` Free 프로모션 기본 ~2026-12-09 17:00 KST, `standingTargetDevin=20` / 레거시 `swe-2-max`·`swe-2-flash-max` 보존, Ultrafast·Cloud·유료 폴백 차단), 검수·근본원인·설계→Codex SOL 6.2(`gpt-6.2-sol` ultra). 위 과거 `- **레인:**` 조항은 `rule-revisions.json`(`codex-model-route-61`) 원문 보존용이다. 사용자가 레인을 말하면 `--lane devin|codex`, "직접 해/설명만"이면 위임 안 함.
+- **현행 레인 (2026-12-09 자격 정정)**. 경로가 있는 구현 작업의 기본 모델은 Devin `swe-2-1-max`다. 적격 Pro·Max·Teams Desktop·CLI의 현재 Free 자격을 확인하고 `standingTargetDevin=20`을 적용한다. 레거시 `swe-2-max`·`swe-2-flash-max` 연결은 보존하며 Ultrafast·Cloud·유료 폴백은 차단한다. 검수·근본원인 분석·설계는 Codex SOL 6.2(`gpt-6.2-sol` ultra)가 맡는다. 위 과거 레인 조항은 `rule-revisions.json`의 `codex-model-route-61` 원문이다. 사용자가 레인을 말하면 `--lane devin|codex`, "직접 해/설명만"이면 위임 안 함.
 
 2026-11-28 현행 적용: 위 현행 레인의 20은 standing target이다. 현재 작업 수와 등록 한도는 [LIVE_STATE.md](../../data/agent-handoff/LIVE_STATE.md)의 동적 admission에서 확인한다. 기존 PENDING은 해당 실행 ID로 관찰한다.
 

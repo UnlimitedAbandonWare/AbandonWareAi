@@ -364,6 +364,13 @@ class TestAgyCodexSol(unittest.TestCase):
             ev.write_text('{"type":"thread.started","thread_id":"thr-123"}\n', encoding="utf-8")
             self.assertEqual(_extract_event_ids(ev), ("thr-123", ""))
 
+        resumed = build_codex_argv(
+            Path("codex.exe"), session_id="01a2228e-0000-0000-0000-000000000001",
+            profile="sol", sandbox="read-only",
+        )
+        self.assertEqual(resumed[:5], ["codex.exe", "-p", "sol", "exec", "resume"])
+        self.assertEqual(resumed.count("-p"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

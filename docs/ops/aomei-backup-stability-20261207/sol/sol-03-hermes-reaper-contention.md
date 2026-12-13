@@ -3,9 +3,47 @@
 - **Model Requested**: `gpt-6.2-sol`
 - **Model Observed**: `gpt-6.2-sol`
 - **Thread ID**: `01a24ea1-be7d-73b0-98d4-66c750e01bc6`
-- **Session Dir**: `C:\AbandonWare\demo-1\demo-1\src\data\agent-handoff\agy-codex\20261207-125231-exec-d60xirt6`
-- **OK**: `False` (`elapsedSec=453.97`)
+- **Session Dir**: `C:\AbandonWare\demo-1\demo-1\src\data\agent-handoff\agy-codex\20261207-130105-exec-resume-937o21p9`
+- **OK**: `True` (`elapsedSec=108.42`)
 
 ---
 
-FAILED: timeout_after_420s
+# SOL-03 읽기 전용 기술 감사 — AOMEI Backupper BSOD
+
+**판정.** 검토한 정리기에서 AOMEI 또는 VSS/COM 실행 파일을 이름으로 지정해 종료하는 경로는 발견되지 않았습니다. 10월 `stale_proc_reaper`에는 후보의 트리를 강제 종료하는 경로가 있었고, 현재 `zombie-watch`에도 조건부 트리 종료 경로가 있습니다. 보존 기록에서 확인된 10월 종료 대상은 `java.exe` 루트 6개입니다. **11월 BSOD와 연결되는 AOMEI/VSS PID 종료 기록이나 Devin 20개 동시 실행 증거는 확보되지 않았습니다.** 반면 Windows 이벤트의 bugcheck와 캠페인의 AOMEI 로그 요약은 VSS 실패 뒤 `ambakdrv.sys` 경로를 우선 조사할 근거를 제공합니다. [10월 11일 종료 CSV](/C:/AbandonWare/demo-1/demo-1/src/var/stale-proc-reaper/20261011-150952.csv:2) · [캠페인 포렌식 기록](/C:/AbandonWare/demo-1/demo-1/src/docs/ops/aomei-backup-stability-20261207/CAMPAIGN.md:13)
+
+## 1. 확정 사실
+
+### Windows 이벤트와 도입 시점
+
+| KST | 직접 확인한 기록 |
+|---|---|
+| **10월 11일 15:09:52** | `stale_proc_reaper` 실행 기록에 `apply`, 종료 6건. CSV의 6개 루트는 모두 `java.exe`, 결과는 `killed-force-tree`. CSV는 자손별 종료 목록을 제공하지 않습니다. [종료 CSV](/C:/AbandonWare/demo-1/demo-1/src/var/stale-proc-reaper/20261011-150952.csv:1) |
+| **11월 7일 11:00:33** | System BugCheck 이벤트 1001, Record ID `800755`, `0x0000001E`, 첫 인수 `0xC0000046`. |
+| **11월 9일 19:40:36 / 20:20:00** | System Volsnap 이벤트 15에서 abort 확인, Record ID `802468`. Application VSS 이벤트 11과 8193에서 `0x80080005` 확인, Record ID `151797`과 `151798`. |
+| **11월 9일 23:30:08** | System BugCheck 이벤트 1001, Record ID `802831`, `0x000000B8`. 같은 날 20:20의 COM 오류는 이 BugCheck 기록보다 약 3시간 10분 앞섭니다. |
+| **11월 18일 21:04:02 / 21:08:34** | Application VSS 이벤트 12291에서 `0x80042302` 및 abort 확인, Record ID `154776`. 이후 System BugCheck 이벤트 1001, Record ID `805929`, `0x000000B8`. `MEMORY.DMP`의 수정 시각은 21:08:30입니다. |
+
+- **9~10월 도입 여부는 구성 요소마다 다릅니다.** 보존 로그에서 stale reaper의 10월 11일 실행을 확인했고, Git에서 `44129297`의 10월 12일 추가 기록과 `1680a1f2`의 10월 18일 `janitor.py` 추가 기록을 확인했습니다. zombie-watch의 소스 표기는 11월 10일입니다. 이 저장소의 `post_boot_hermes_launch.ps1`과 `post_boot_rule_breaker.ps1` 최초 추가 기록은 각각 12월 1일 `3befedc3`, 12월 4일 `83fe4f4e`입니다. 현재 두 부팅 래퍼를 11월 장애 당시 실행된 코드로 귀속할 근거는 없으며, 별도 Hermes 설치나 이전 런처의 실행 시점은 미확인입니다. [zombie-watch 설정](/C:/Users/nninn/grokbot-tools/zombie-watch/config.json:2)
+- **Devin 동시 실행은 보존된 실행 영수증으로 대조했습니다.** `runs`와 `runs/_archive`의 해당 날짜 디렉터리에서 고유 실행 ID 기준으로, 시작과 종료가 모두 확인된 Devin 실행의 최대 동시 수는 11월 7일 10:51–11:00 **0**, 11월 9일 19:30–20:21 **0**, 같은 날 22:39–23:30 **0**, 11월 18일 21:01–21:08 **1**이었습니다. 마지막 구간에는 시작이 확인되고 종료가 미확인인 실행 1건이 더 있었습니다. 조사 날짜 디렉터리 중 1,243개에 네이티브 영수증이 없었으므로 이 수치는 확인 가능한 하한입니다. 수동 실행, 다른 런처, Gradle 자손, 디스크 사용량까지 집계하는 자료는 아닙니다. [디스패처의 시작 영수증 확인](/C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1:463)
+
+## 2. 종료 경로와 GUI 백업 보호 공백
+
+| 구성 요소 | 확인한 동작과 공백 |
+|---|---|
+| **`stale_proc_reaper.ps1`** | 일반 후보는 설정의 CLI·브라우저 이름으로 제한됩니다. 요청에 열거된 `Backupper.exe`, `ABCore.exe`, `ABCorehlp.exe`, `ABService.exe`, `AMBackup.exe`, `vsscom.exe`와 대표 VSS/COM 호스트 `VSSVC.exe`, `dllhost.exe`, `swprv.exe`는 후보 이름에 없습니다. **10월 버전**은 스냅샷의 모든 자손이 후보 집합에 있으면 `/T /F`를 실행했습니다. 당시 코드가 대기 후 숫자 PID로 종료하고 자손 집합은 기존 스냅샷에서 읽기 때문에, 그 사이 새로 생긴 자손이나 PID 재사용에 대한 실행 직전 검증이 빠져 있었습니다. 근거는 `44129297:scripts/stale_proc_reaper.ps1:422–455`입니다. **현재 버전**은 시작 시각을 대조한 프로세스 핸들 하나를 종료하고 소유자, TCP 상태, 메인 창을 다시 확인합니다. 다만 일반 경로의 유휴 판정은 샘플 CPU와 tick의 TCP 활동에 의존합니다. GUI 탐색도 후보 이름군에 한정되며, 보호 목록에 AOMEI 경로나 백업 역할이 없고 **백업 진행 상태, 디스크 I/O 대기, VSS 작업 여부**가 종료 게이트에 들어가지 않습니다. `-Tick -ReapTracked`는 일반 tick이 `dryrun`이어도 조건을 충족한 추적 대상을 회차당 최대 1개 처리할 수 있습니다. 살아 있는 테스트 서버는 별도 소유 경로를 따릅니다. [후보 설정](/C:/AbandonWare/demo-1/demo-1/src/configs/stale-proc-reaper.yaml:25) · [보호 설정](/C:/AbandonWare/demo-1/demo-1/src/configs/stale-proc-reaper.yaml:70) · [현재 종료 경로](/C:/AbandonWare/demo-1/demo-1/src/scripts/stale_proc_reaper.ps1:429) · [GUI 탐색](/C:/AbandonWare/demo-1/demo-1/src/scripts/stale_proc_reaper.ps1:1056) · [tick 유휴 판정](/C:/AbandonWare/demo-1/demo-1/src/scripts/stale_proc_reaper.ps1:1182) · [추적 종료 게이트](/C:/AbandonWare/demo-1/demo-1/src/scripts/stale_proc_reaper.ps1:1341) |
+| **`zombie-watch`** | 설정은 `autoKill=false`이고 12월 7일 **12:37:28** 보고서는 `REPORT-ONLY`, 종료 0건입니다. Collector는 `targetNames`에 속한 프로세스만 I/O·CPU·로그 활동을 샘플링합니다. Watchdog는 세션 0, 일부 Windows 시스템 이름, Hermes gateway 패턴 등을 보호하지만 AOMEI 이름·설치 경로·GUI 상태를 보호 신호로 쓰지 않습니다. **종료 단계는 샘플링 목록 밖의 자손까지** 열거합니다. 실제 종료 직전 시작 시각, 세션, 소유자, CPU를 검사하는 대상은 루트뿐입니다. 자동 경로는 보호 PID 스냅샷을 넘기고, 수동 경로는 watchdog로 루트 후보를 재확인한 뒤 `-Protected @{}`를 넘깁니다. 이 때문에 수동 경로에서 자손별 이름·GUI·세션·소유자·I/O를 다시 검사하지 않고 `Stop-Process -Force`에 도달할 수 있습니다. **AOMEI나 COM 프로세스가 그 트리의 자손일 경우에만 해당하는 조건부 경로**이며, 해당 계보나 실제 종료는 관측되지 않았습니다. [후보·보호 설정](/C:/Users/nninn/grokbot-tools/zombie-watch/config.json:3) · [Collector 샘플링](/C:/Users/nninn/grokbot-tools/zombie-watch/zw_collector.ps1:81) · [Watchdog 보호 집합](/C:/Users/nninn/grokbot-tools/zombie-watch/zw_watchdog.ps1:35) · [자동 종료 호출](/C:/Users/nninn/grokbot-tools/zombie-watch/zw_watchdog.ps1:114) · [루트 검증과 자손 종료](/C:/Users/nninn/grokbot-tools/zombie-watch/zw_kill.ps1:10) · [수동 보호 맵 전달](/C:/Users/nninn/grokbot-tools/zombie-watch/zw_kill.ps1:64) |
+| **`devin_dispatch.ps1`** | 현재 동시 상한은 **20**, 새 작업의 CPU 차단선은 **87%**, 최소 여유 RAM은 **4 GB**입니다. Free 경로에는 단계적 증원과 시작 간격 제한도 있습니다. 그러나 입장 판단은 호스트 전체 CPU·RAM, 동시 실행 수, 공급자 상태, 파일 충돌을 사용합니다. **AOMEI 작업 진행, VSS freeze, C:/G: 볼륨별 지연·큐 길이·처리량, 이미 실행 중인 작업의 I/O 감속**은 확인한 입장 경로에 없습니다. 따라서 CPU·RAM 조건을 통과하는 동안에도 백업과 빌드가 같은 저장장치 자원을 사용할 수 있습니다. 확인한 종료 관련 동작은 실행 ID에 묶인 runner 취소 요청과 자체 watcher 종료입니다. stale reaper에 등록하는 대상도 이 watcher입니다. [디스패치 설정](/C:/Users/nninn/grokbot-tools/devin-dispatch/dispatch.config.json:98) · [Free 입장 게이트](/C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1:425) · [CPU·RAM·슬롯 게이트](/C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1:3166) · [실행별 취소 요청](/C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1:3527) · [watcher 등록](/C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1:3551) · [watcher 종료](/C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1:3749) |
+| **Hermes·Rule Breaker·PC janitor** | Hermes 래퍼는 기존 gateway를 재사용하거나 `pythonw`로 기동합니다. 래퍼의 mutex는 중복 기동 제어에 사용됩니다. Rule Breaker는 포트 소유와 준비 상태를 확인한 뒤 필요시 Ollama, `npm run build`, Node를 기동하는 경로가 있어 CPU·I/O 경합 요인이 될 수 있습니다. PC janitor는 파일을 해시·ZIP 처리한 뒤 원본을 제거하는 파일 정리기입니다. 실제 아카이브 처리는 설치 후 3일 경과와 승인 플래그를 요구하지만 백업 진행 상태를 검사하지 않습니다. 이 세 파일에서 AOMEI/VSS 프로세스를 직접 종료하는 경로는 발견되지 않았습니다. [Hermes mutex](/C:/AbandonWare/demo-1/demo-1/src/scripts/post_boot_hermes_launch.ps1:218) · [Hermes 실행](/C:/AbandonWare/demo-1/demo-1/src/scripts/post_boot_hermes_launch.ps1:292) · [Rule Breaker 빌드](/C:/AbandonWare/demo-1/demo-1/src/scripts/post_boot_rule_breaker.ps1:491) · [복구 분기](/C:/AbandonWare/demo-1/demo-1/src/scripts/post_boot_rule_breaker.ps1:587) · [janitor 아카이브](/C:/AbandonWare/demo-1/demo-1/src/scripts/pc_audit/janitor.py:210) · [실제 모드 게이트](/C:/AbandonWare/demo-1/demo-1/src/scripts/pc_audit/janitor.py:297) |
+
+## 3. 인과관계 판정과 미확인 사항
+
+- **프로세스 종료가 촉발했을 가능성은 조건부입니다.** 일반 사용자 프로세스 종료는 스레드를 끝내고 대기 I/O 취소를 요청합니다. 백업 요청을 처리하던 드라이버에 취소·정리 경로의 결함이 있다면 이 동작이 커널 장애를 촉발할 수 있습니다. `0x1E/0xC0000046`은 커널에서 처리되지 않은 예외와 소유하지 않은 mutex 해제를 가리킵니다. `0xB8`은 DPC에서 허용되지 않는 연산을 가리킵니다. 이 코드들만으로는 어떤 드라이버가 잘못된 연산을 했는지, 어떤 IRP를 처리 중이었는지, 앞서 프로세스 종료가 있었는지 확정할 수 없습니다. 별도로 Windows 중요 프로세스 종료는 `0xEF`를 일으킬 수 있으므로, 모든 사용자 모드 종료의 영향을 드라이버 결함 하나로 일반화할 수 없습니다. [Microsoft TerminateProcess](
+https://learn.microsoft.com/en-gb/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess) · [BugCheck 0x1E](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x1e--kmode-exception-not-handled) · [NTSTATUS](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55) · [BugCheck 0xB8](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0xb8--attempted-switch-from-dpc) · [BugCheck 0xEF](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0xef--critical-process-died)
+- **디스크 경합은 VSS 실패를 유발할 수 있는 조건입니다.** Microsoft는 freeze·commit 시간 제한과 높은 I/O에서 Volsnap의 차등 영역이 제때 확장되지 않는 사례를 문서화합니다. 반면 `0x80080005` 자체는 `CO_E_SERVER_EXEC_FAILURE`로, COM 서버 실행 실패를 나타냅니다. 이 코드만으로 디스크 지연이나 writer timeout을 식별할 수 없습니다. 확인한 11월 9일 기록도 이 HRESULT와 늦은 밤 BSOD를 동일 백업 시도의 연속 사건으로 묶기에는 시간 차가 큽니다. [Microsoft VSS 동작](
+https://learn.microsoft.com/en-us/windows-server/storage/file-server/volume-shadow-copy-service) · [Microsoft Volsnap 및 높은 I/O 사례](https://support.microsoft.com/en-us/topic/time-out-errors-occur-in-volume-shadow-copy-service-writers-and-shadow-copies-are-lost-during-backup-and-during-times-when-there-are-high-levels-of-input-output-69abf5d3-eadd-9a9a-416a-d1a5752dbef4) · [Microsoft VSS COM 오류 사례](https://learn.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/backup-fails-event-12292-11)
+- **`ambakdrv.sys` 폴백은 캠페인 기록이 뒷받침하는 우선 가설입니다.** 캠페인은 성공한 백업에서 Microsoft VSS가 완료됐고, 실패한 백업에서는 `CreateMultVSSDevice`와 `BakDrvApi.cpp` 경로가 이어졌다고 기록합니다. 이번 감사에서 `Volume` 클래스의 `UpperFilters`에 `ambakdrv,volsnap`이 있는 점과 위 BugCheck 코드를 독립 확인했습니다. AOMEI 원본 로그와 덤프 스택을 독립 디코딩하지 않았으므로, `ambakdrv.sys` 내부 결함 위치와 최초 방아쇠는 미확정입니다. 이를 가를 증거는 동일 백업 시도의 **VSS 실패 시각 → AOMEI 폴백 시각 → 덤프의 faulting frame**에 대응하는 PID 종료 기록과 C:/G: 볼륨 지연 자료입니다. [캠페인 AOMEI 로그 대조](/C:/AbandonWare/demo-1/demo-1/src/docs/ops/aomei-backup-stability-20261207/CAMPAIGN.md:9) · [AOMEI의 두 백업 서비스 설명](https://www.ubackup.com/windows-10/volume-shadow-copy-service-component-unexpected-error.html)
+
+파일 변경은 없었습니다. 예약 작업의 실제 등록 상태와 현재 AOMEI/VSS 프로세스의 세션은 Windows 조회 권한 오류 `0x80041003`으로 미확인입니다. 소스·설정, 과거 정리 기록, Windows 이벤트, 보존 Devin 영수증 대조까지 확인했고, 장애 시점의 종료·I/O·커널 스택 인과 확인은 미완료입니다.
+
+LOOP_CHECKS: 4/5

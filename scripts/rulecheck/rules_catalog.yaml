@@ -1,10 +1,18 @@
 # rulecheck rules catalog v1 (D01 lane, 2026-11-09)
-# Sources: UAW.txt, .agents/rules/demo1-common-brief-rules.md, .agents/prompts/negative.md,
+# Sources: UAW.txt, .agents/rules/demo1-common-brief-rules.md, docs/agents-rules/RULECHECK-RULE-BLOCK.md,
 # docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md (current rules only), AGENTS.md.
 # superseded_by: on rules extracted from the ledger's "current" column, records which older
 # rule was superseded and where. Superseded rules themselves are never cataloged.
 version: 1
 rules:
+  - id: AGENT-UAW-REVIEW
+    title: Review UAW callers and evidence when tracked paths change
+    severity: INFO
+    source: scripts/rulecheck/detectors/det_uaw.py:1
+    applies_to: ["UAW.txt", "scripts/**", "main/**", "configs/**", "build.gradle.kts"]
+    detector: det_uaw
+    autofix: false
+    rationale: Remind only on the design, its catalog, or a linked source. The focused audit uses local bytes.
   # ---- NOVA-* (Hypernova numeric guards; UAW.txt section '과민 반응 제어') ----
   - id: NOVA-TANH-DELTA-PROJECTION
     title: Delta projection uses Math.tanh
@@ -196,7 +204,7 @@ rules:
   - id: SECRET-VIBE-OPEN-NOT-WEAKEN
     title: VIBE_OPEN never relaxes secrets/delete/push/deploy bans
     severity: BLOCK
-    source: .agents/rules/demo1-common-brief-rules.md:67
+    source: .agents/rules/demo1-common-brief-rules.md:66
     applies_to: ["**/*"]
     detector: det_secrets
     autofix: false
@@ -204,7 +212,7 @@ rules:
   - id: SECRET-IN-LOGS-FLAGS
     title: Secrets in logs/files and unsafe flags are findings
     severity: BLOCK
-    source: .agents/prompts/negative.md:8
+    source: docs/agents-rules/RULECHECK-RULE-BLOCK.md:12
     applies_to: ["**/*.log", "scripts/**/*", "main/**/*"]
     detector: det_secrets
     autofix: false
@@ -253,7 +261,7 @@ rules:
   - id: AGENT-ACTIVE-SKILL-PATH
     title: Keep active skill routing paths readable
     severity: BLOCK
-    source: .agents/skills-intent-index.yaml
+    source: scripts/rulecheck/detectors/det_scripts.py:166
     applies_to: [".agents/skills-intent-index.yaml", ".agents/skills/*/SKILL.md"]
     detector: det_scripts
     autofix: false
@@ -375,7 +383,7 @@ rules:
   - id: AGENT-REVIEW-SCOPE
     title: Flag non-minimal diff, out-of-scope files, unrelated deletions
     severity: WARN
-    source: .agents/prompts/negative.md:8
+    source: docs/agents-rules/RULECHECK-RULE-BLOCK.md:10
     applies_to: ["**/*"]
     detector: det_scripts
     autofix: false
@@ -383,7 +391,7 @@ rules:
   - id: AGENT-EVIDENCE-CITATION
     title: Claims cite file:line or command output; unproven = not_observed
     severity: WARN
-    source: .agents/prompts/negative.md:10
+    source: .agents/rules/demo1-common-brief-rules.md:30
     applies_to: ["data/agent-handoff/**/*.md", "**/REPORT.md"]
     detector: semantic
     autofix: false

@@ -4966,9 +4966,10 @@ function evidenceHost(item) {
   }
 }
 
-function evidenceUrl(item) {
+function evidenceUrl(item, documentUrl) {
   const rawUrl = evidenceValue(item, ["url", "sourceUrl", "source_url", "link", "href", "canonical", "permalink", "source"]);
   if (!rawUrl) return "";
+  if (documentUrl) return documentUrl(rawUrl);
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
@@ -4984,19 +4985,32 @@ function evidenceMarker(item) {
   return safeDebugCockpitDetail(evidenceValue(item, ["marker", "citation", "citationMarker", "citation_marker"]));
 }
 
-function citedEvidenceMarkersFromText(text, evidence = []) {
+function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = true) {
   const markers = new Set();
   const source = String(text || "");
-  const collect = (value) => {
-    for (const match of value.matchAll(/\[([A-Z]\d+)]/gi)) markers.add(match[1].toUpperCase());
-  };
   if (!/\[[A-Z]\d+]/i.test(source)) return markers;
-  if (source.length <= 200000 && typeof window !== "undefined" && window.marked?.lexer) {
-    const sourcesByMarker = new Map(evidence.map((item) => [evidenceMarker(item).toUpperCase(), evidenceUrl(item)]));
+  const uniqueRows = new Map();
+  for (const item of evidence) {
+    const marker = evidenceMarker(item).toUpperCase();
+    if (marker) uniqueRows.set(marker, uniqueRows.has(marker) ? null : item);
+  }
+  const collect = (value) => {
+    for (const match of value.matchAll(/\[([A-Z]\d+)]/gi)) {
+      const marker = match[1].toUpperCase();
+      if (uniqueRows.get(marker)) markers.add(marker);
+    }
+  };
+  if (renderedMarkdown && source.length <= 200000 && typeof window !== "undefined" && window.marked?.lexer) {
     const scan = (part) => {
       if (part.type === "link") {
-        const linkedMarker = part.text.match(/^[A-Z]\d+$/i)?.[0].toUpperCase();
-        if (linkedMarker && sourcesByMarker.get(linkedMarker) === part.href) markers.add(linkedMarker);
+        const label = /^(?:\[([A-Z]\d+)\]|([A-Z]\d+))$/i.exec(part.text);
+        const linkedMarker = (label?.[1] || label?.[2])?.toUpperCase();
+        const row = uniqueRows.get(linkedMarker);
+        if (row) {
+          const documentUrl = window.ChatEvidenceGraph?.citationDocumentUrl;
+          const expected = evidenceUrl(row, documentUrl);
+          if (expected && expected === (documentUrl ? documentUrl(part.href) : part.href)) markers.add(linkedMarker);
+        }
         return;
       }
       if (["code", "codespan", "image", "html", "escape", "def"].includes(part.type)) return;
@@ -5017,7 +5031,7 @@ function citedEvidenceMarkersFromText(text, evidence = []) {
     }
   }
   // Without a lexer, only count unambiguous prose.
-  if (!/[`~<]|\]\s*[([]|^\s*#{1,6}\s+sources\s*$/im.test(source)) collect(source);
+  if (!/[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)|^\s*#{1,6}\s+sources\s*$/im.test(source)) collect(source);
   return markers;
 }
 
@@ -5971,7 +5985,9 @@ function renderEvidenceRail(evidence, target, context = {}) {
     : [];
   const items = explicitEvidence ? incomingItems : cachedSourceItems;
   if (!(context.citedMarkers instanceof Set)) {
-    context = { ...context, citedMarkers: citedEvidenceMarkersFromText(context.answerText || context.text || "", items) };
+    const body = target?.matches?.(".chat-answer-body") ? target : target?.querySelector?.(".chat-answer-body");
+    context = { ...context, citedMarkers: citedEvidenceMarkersFromText(
+      context.answerText || context.text || "", items, Boolean(body?.childElementCount)) };
   }
   const renderableItems = prioritizedEvidenceItems(
     items.filter((item) => isRenderableEvidenceItem(item)),
@@ -6148,7 +6164,7 @@ function refreshEvidenceRailFromAnswerText(target, context = {}) {
   if (!Array.isArray(items) || !items.length) return null;
   const answerText = streamedAssistantAnswerText(target);
   if (!answerText.trim()) return null;
-  const citedMarkers = citedEvidenceMarkersFromText(answerText, items);
+  const citedMarkers = citedEvidenceMarkersFromText(answerText, items, false);
   const hasReferencedEvidence = items
     .some((item) => Number.isFinite(evidenceAnswerTextIndex(item, answerText)));
   if (!citedMarkers.size && !hasReferencedEvidence) return null;

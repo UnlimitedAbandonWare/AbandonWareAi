@@ -260,10 +260,11 @@ def _win_alive_fn():
         row = parents.get(node)
         if row is None:
             break
-        parent, image = row
+        parent, _child_image = row
         if parent == 0 or parent == node or parent in seen:
             break
         seen.add(parent)
+        image = parents.get(parent, (0, ''))[1]
         chain.append((parent, image))
         node = parent
         if image.lower() not in _WIN_SHIM_IMAGES:
@@ -630,7 +631,17 @@ def main():
                                            eof_grace=limits['eofGraceSeconds'],orphaned=orphaned,
                                            state=state,runtime=args.runtime)
             trace_started_at,trace_started_mono,trace_error=_iso_utc(time.time()),time.monotonic(),None
-            process=subprocess.Popen(command,cwd=state,env=env,creationflags=_child_creationflags())
+            popen_stdio={}
+            if os.name=='nt' and args.runtime in ('control-tower','glm'):
+                for stream_name in ('stdin','stdout','stderr'):
+                    stream=getattr(sys,stream_name,None)
+                    if stream is not None:
+                        try:
+                            stream.fileno()
+                            popen_stdio[stream_name]=stream
+                        except (OSError,ValueError,AttributeError):
+                            pass
+            process=subprocess.Popen(command,cwd=state,env=env,creationflags=_child_creationflags(),**popen_stdio)
             try:
                 while process.poll() is None:
                     if orphaned.is_set():

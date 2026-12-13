@@ -271,5 +271,33 @@ class RectLint(unittest.TestCase):
         self.assertTrue({"R001", "R004", "R003"} <= rules)
 
 
+class SynergyHookRegressions(unittest.TestCase):
+    def test_rg_quoted_pattern_does_not_trip_guards_or_shell_lint_block(self):
+        rg_cmd = "rg -n 'reload type Get-Content python .env a|b' docs/agents-rules/DEMO1-TEST.md"
+        self.assertEqual(run("skill_read_guard.py", bash(rg_cmd))[0], 0)
+        self.assertEqual(run("structured_file_guard.py", bash(rg_cmd))[0], 0)
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "broken.ps1")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("function x {")
+            os.utime(bad, None)
+            rc, out, _ = run("post_edit_lint.py", {
+                "tool_name": "Bash",
+                "tool_input": {"command": "rg -n 'python broken.ps1' docs/"},
+                "cwd": d,
+                "session_id": "synergy",
+            }, env={"SA_POST_LINT_MODE": "deny"})
+            self.assertEqual(rc, 0)
+            self.assertNotIn('"decision": "block"', out)
+            rc2, out2, _ = run("post_edit_lint.py", {
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo edit > broken.ps1"},
+                "cwd": d,
+                "session_id": "synergy",
+            }, env={"SA_POST_LINT_MODE": "deny"})
+            self.assertEqual(rc2, 0)
+            self.assertNotIn('"decision": "block"', out2)
+
+
 if __name__ == "__main__":
     unittest.main()

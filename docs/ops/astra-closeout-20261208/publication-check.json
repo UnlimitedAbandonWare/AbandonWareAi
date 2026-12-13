@@ -1,0 +1,27 @@
+{
+  "publicBase": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+  "publicFiles": 36,
+  "pinnedBlobReplayForwardAndReverse": true,
+  "developmentFiles": 8,
+  "developmentDirectByteMatches": 7,
+  "laterIndependentEdits": {
+    "README.md": {
+      "before": "812094d480070d9be3ca7cc252979b41c9030e718bfce24021c365c8ec930857",
+      "after": "34c2fefc069404ed222eab553ff6c8e11d626f3736cbdd5deeacf116243055b9",
+      "patch": "313dada78865a8f3412161ed7072ca2ad90fb905f5ff3d7475e860323f71e617",
+      "roundTrip": true
+    }
+  },
+  "allDevelopmentPostimagesAccountedFor": true,
+  "publicPatchSha256": "aa89497b8bb16a3f9f05634d6f1aa95af29f904fecd551eb9b4806a01c7907f0",
+  "developmentPatchSha256": "aa97c4c8af3803b5db4898dd0d6268cbb0f62e947c4211a9ef44f4f8b6aef476",
+  "readmeSha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177",
+  "gifSha256": "09fab8d1bb8d7995254fb3689b026e8c1c4ad55c6ce59f8e8283ed61ce9b3dd2",
+  "zipSha256": "b6af7510d88194678c8f3aedf37745cc71dc7d7f960ec893699fa712e2f34aee",
+  "zipCrcOk": true,
+  "archiveEntries": 69,
+  "sensitivePatternMatches": 0,
+  "patternsChecked": 7,
+  "reportLinkDestinations": 29,
+  "stagedPaths": 0
+}

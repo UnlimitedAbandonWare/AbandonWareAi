@@ -52,9 +52,23 @@ class ResourcesTest(unittest.TestCase):
         self.store.sync('notebook', {'OPENAI_API_KEY': 'fixture-old'})
         self.assertEqual('fixture-new', self.store.load({})['OPENAI_API_KEY'])
         before = self.store.path.read_bytes()
-        result = self.store.sync('notebook', {'OPENAI_API_KEY': 'fixture-other', 'GROQ_API_KEY': 'fixture-add'})
+        result = self.store.sync('notebook', {'OPENAI_API_KEY': 'fixture-other', 'TAVILY_API_KEY': 'fixture-add'})
         self.assertEqual('conflict', result['status'])
         self.assertEqual(before, self.store.path.read_bytes())
+
+    def test_retired_store_entries_remain_readable_but_never_loaded_or_synced(self):
+        self.store.sync('desktop', {'OPENAI_API_KEY': 'fixture-active'})
+        raw = json.loads(self.store.path.read_text(encoding='utf-8'))
+        raw['values']['GROQ_API_KEY'] = {'value': 'fixture-retired'}
+        raw['values']['KAKAO_REST_API_KEY'] = {'value': 'fixture-retired-kakao'}
+        self.store.path.write_text(json.dumps(raw) + '\n', encoding='utf-8')
+        loaded = self.store.load({})
+        self.assertEqual('fixture-active', loaded['OPENAI_API_KEY'])
+        self.assertNotIn('GROQ_API_KEY', loaded)
+        self.assertNotIn('KAKAO_REST_API_KEY', loaded)
+        self.assertNotIn('GROQ_API_KEY', self.store.references())
+        with self.assertRaisesRegex(Conflict, '^secret-sync-scope-invalid$'):
+            self.store.sync('desktop', {'GROQ_API_KEY': 'fixture-new'})
 
     def test_absence_preserves_values_and_unknown_or_openssl_names_rejected(self):
         self.store.sync('desktop', {'OPENAI_API_KEY': 'fixture-value'})

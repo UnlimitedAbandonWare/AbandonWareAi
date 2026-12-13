@@ -72,11 +72,12 @@ final class ChatWebRetrievalStep {
                     if (document != null) return List.of(document);
                 }
             }
-            List<Content> fused = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
+            PrimaryResult primary = retrievePrimary(request, hybrid, analyzeWebSearchRetriever,
                     webSearchRetriever, optionalFallback);
-            var results = applyFallback(request, fused, analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
+            var results = applyFallback(request, primary.contents(), analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
             if (source == null) {
-                if (request.approvedEvidence() != null || request.hints() == null || !request.hints().isAllowWeb()
+                if (primary.reusedLitePrefetch() || request.approvedEvidence() != null
+                        || request.hints() == null || !request.hints().isAllowWeb()
                         || request.lowBudget() || request.hints().isStrikeMode() || request.hints().isBypassMode()
                         || QueryRiskClassifier.classify(original, null) == RiskBand.HIGH
                         || !(webSearchRetriever instanceof WebSearchRetriever standard)) return results;
@@ -108,7 +109,9 @@ final class ChatWebRetrievalStep {
         return budget instanceof Number value && value.longValue() > 0L ? value.longValue() : Long.MAX_VALUE;
     }
 
-    private static List<Content> retrievePrimary(Request request, HybridLookup hybrid,
+    private record PrimaryResult(List<Content> contents, boolean reusedLitePrefetch) {}
+
+    private static PrimaryResult retrievePrimary(Request request, HybridLookup hybrid,
                                                 ContentRetriever analyzeWebSearchRetriever,
                                                 ContentRetriever webSearchRetriever,
                                                 BooleanSupplier optionalFallback) {
@@ -162,10 +165,11 @@ final class ChatWebRetrievalStep {
                 TraceStore.put("search.mode.lightPrefetch.hybridBypass.count", prefetched.size());
                 TraceStore.put("search.mode.lightPrefetch.hybridBypass.reason", "prefetched_web_evidence");
             }
-            return queries.size() == 1
+            var reused = queries.size() == 1
                     ? recoverComparisonGap(request, primaryQuery, prefetchQuery, prefetched, comparisonOperands,
                             missingOperands, webSearchRetriever, optionalFallback)
                     : prefetched;
+            return new PrimaryResult(reused, route == DynamicRagRoute.LITE_RAG);
         }
         List<Content> fused;
         if (preLlmRetrievalBudgetLow) {
@@ -222,7 +226,7 @@ final class ChatWebRetrievalStep {
             TraceStore.inc("rag.dynamic.searchCalls");
             fused = hybrid.retrieve(hasPlan ? queries : request.planned(), plateLimit, sessionIdLong, metaHints);
         }
-        if (approvedToolWebEvidence != null) return fused;
+        if (approvedToolWebEvidence != null) return new PrimaryResult(fused, false);
         if (prefetched.isEmpty()) {
             if (request.useWebOnly() && !forceLightSearchMode && route == DynamicRagRoute.WEB_SEARCH_RAG
                     && queries.size() == 1 && fused != null && !fused.isEmpty()) {
@@ -231,15 +235,15 @@ final class ChatWebRetrievalStep {
                     var missing = operands.stream()
                             .filter(operand -> fused.stream().noneMatch(doc -> mentionsWithLocator(doc, operand)))
                             .toList();
-                    return recoverComparisonGap(request, primaryQuery, primaryQuery, fused, operands, missing,
-                            webSearchRetriever, optionalFallback);
+                    return new PrimaryResult(recoverComparisonGap(request, primaryQuery, primaryQuery, fused,
+                            operands, missing, webSearchRetriever, optionalFallback), false);
                 }
             }
-            return fused;
+            return new PrimaryResult(fused, false);
         }
         TraceStore.put("retrieval.web.matchedPrefetch.used", true);
-        if (fused == null || fused.isEmpty()) return prefetched;
-        return mergePrefetch(prefetched, fused, comparisonOperands, missingOperands, plateLimit);
+        if (fused == null || fused.isEmpty()) return new PrimaryResult(prefetched, false);
+        return new PrimaryResult(mergePrefetch(prefetched, fused, comparisonOperands, missingOperands, plateLimit), false);
     }
 
     private static List<ScopedEntity> comparisonOperands(String question) {

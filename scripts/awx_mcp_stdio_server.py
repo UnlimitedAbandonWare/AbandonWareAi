@@ -183,10 +183,11 @@ def _win_alive_fn():
         row = parents.get(node)
         if row is None:
             break
-        parent, image = row
+        parent, _child_image = row
         if parent == 0 or parent == node or parent in seen:
             break
         seen.add(parent)
+        image = parents.get(parent, (0, ""))[1]
         chain.append((parent, image))
         node = parent
         if image.lower() not in _WIN_SHIM_IMAGES:

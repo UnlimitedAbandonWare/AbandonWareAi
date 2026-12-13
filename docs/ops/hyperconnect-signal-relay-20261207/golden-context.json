@@ -1,0 +1,50 @@
+{
+  "schema": "awx.hyperconnect-golden-context.v1",
+  "taskId": "hyperconnect-signal-relay-20261207",
+  "t0PriorityOverrides": {
+    "latestUserCorrections": [
+      "Carbon primary commander; Hydrogen scoped work; Neon excluded; <30% observed quota transfer to Codex"
+    ],
+    "approvalScope": "bounded-local-edit",
+    "standingModelPolicy": "Carbon=primary, Hydrogen=parallel-scoped, SOL-6.2=architect+independent-verifier, Devin=swe-2-1-max-Free<=20, Neon=excluded, transferToCodex=<30%-observed-only"
+  },
+  "configuredRatios": {
+    "requirementsAndSource": 0.4,
+    "executionAndEvidence": 0.3,
+    "validatedMemory": 0.2,
+    "counterexamplesAndDocs": 0.1
+  },
+  "sections": {
+    "requirementsAndSource40": [
+      "goal: Hyperconnected work signal relay across GPT Pro Web, Antigravity, Codex, and DOT",
+      ".agents/hooks.json:15bdeaa2a0740b3848b4dd8c4c9f3b00a193c4628f4aba4622e209f9b30b22ef",
+      "scripts/awx_hyperconnect_relay.py:c27609ed6810698479dff0cb55017fc70d6c997546fe94578a649f16f09dafab",
+      "scripts/test_awx_hyperconnect_relay.py:1fd264da4c5ff6ba86e15cd9bfe31686aea7d92848184886f91d1619dfe13106"
+    ],
+    "executionAndEvidence30": [
+      "VERIFIED_PASS|exit=0|python -X utf8 -B scripts/test_awx_hyperconnect_relay.py"
+    ],
+    "validatedLongTermMemory20": [
+      "[sentinel-anchor|1d] Use SHA-256 byte bindings so 1-byte working-tree drift demotes VERIFIED_PASS to STALE_PASS"
+    ],
+    "counterexamplesAndOfficialDocs10": [
+      "Stop hook bursts must dedupe by invocationNum while allowing subsequent turns"
+    ]
+  },
+  "quarantinedMemories": [
+    {
+      "id": "stale-neon",
+      "reason": "retired_neon_model"
+    },
+    {
+      "id": "old-cap",
+      "reason": "superseded_cap_numbers"
+    },
+    {
+      "id": "unanchored-note",
+      "reason": "unanchored_memory"
+    }
+  ],
+  "quarantinedCount": 3,
+  "wireBytes": 1586
+}

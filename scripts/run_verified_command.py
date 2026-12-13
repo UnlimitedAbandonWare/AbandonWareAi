@@ -50,6 +50,69 @@ def record_lock(path):
     return _record_lock_delegate(path)
 
 
+def _backup_window_active():
+    if os.environ.get("AWX_IGNORE_BACKUP_WINDOW") == "1":
+        return False
+    sim = os.environ.get("AWX_BACKUP_SIMULATE_PROCS", "")
+    if sim:
+        for tok in sim.split(","):
+            nm = tok.strip().lower()
+            if nm.endswith(".exe"):
+                nm = nm[:-4]
+            if nm in ("abcore", "ambackup"):
+                return True
+    elif os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if snap != wintypes.HANDLE(-1).value and snap != -1:
+                try:
+                    pe = _PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+                    while ok:
+                        if pe.szExeFile.lower() in ("abcore.exe", "ambackup.exe"):
+                            return True
+                        ok = k32.Process32NextW(snap, ctypes.byref(pe))
+                finally:
+                    k32.CloseHandle(snap)
+        except Exception:
+            pass
+    mpath_str = os.environ.get("AWX_BACKUP_WINDOW_FILE") or os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "AbandonWare", "backup-window.json"
+    )
+    if mpath_str and os.path.isfile(mpath_str):
+        try:
+            data = json.loads(Path(mpath_str).read_text(encoding="utf-8"))
+            if data.get("active") is True:
+                exp_raw = data.get("expiresAtUtc")
+                if exp_raw:
+                    exp_dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                    if datetime.now(timezone.utc) > exp_dt:
+                        return False
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def campaign_state_path(root, binding):
     if not isinstance(binding, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}:[a-f0-9]{64}", binding):
         raise ValueError("campaign_binding_invalid")
@@ -1291,23 +1354,41 @@ def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="v
                     raise OSError("absolute_deadline_expired")
                 worker_env = {name: os.environ[name] for name in os.environ
                               if not _MANAGED_PROVIDER_KEY.search(name)} if job is not None else None
-                launch_lock = record_lock(campaign_state_path(cwd, campaign_binding)) if campaign_binding else nullcontext()
-                with launch_lock:
-                    reason = (campaign_wait_reason(cwd, campaign_binding, native_launch=True)
-                              if campaign_binding else None)
-                    if reason:
+                while True:
+                    if deadline_utc is not None and time.time() >= deadline_utc:
                         report["launchObservation"] = {"state": "not_started", "confirmed": True,
-                            "reason": reason, "observedAt": stamp()}
-                        raise OSError(reason)
-                    if job is not None:
-                        process = job.launch(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL, env=worker_env)
-                    else:
-                        # Do not keep an inherited console open for child input.
-                        process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-                            start_new_session=os.name != "nt")
+                            "reason": "absolute_deadline_expired", "observedAt": stamp()}
+                        raise OSError("absolute_deadline_expired")
+                    if managed and _backup_window_active():
+                        if poll_cancel():
+                            report["launchObservation"] = {"state": "not_started", "confirmed": True,
+                                "reason": "cancelled_before_start", "observedAt": stamp()}
+                            raise KeyboardInterrupt
+                        sleep_s = 0.5
+                        if deadline_utc is not None:
+                            sleep_s = min(0.5, max(0.05, deadline_utc - time.time()))
+                        time.sleep(sleep_s)
+                        continue
+                    launch_lock = record_lock(campaign_state_path(cwd, campaign_binding)) if campaign_binding else nullcontext()
+                    with launch_lock:
+                        if managed and _backup_window_active():
+                            continue
+                        reason = (campaign_wait_reason(cwd, campaign_binding, native_launch=True)
+                                  if campaign_binding else None)
+                        if reason:
+                            report["launchObservation"] = {"state": "not_started", "confirmed": True,
+                                "reason": reason, "observedAt": stamp()}
+                            raise OSError(reason)
+                        if job is not None:
+                            process = job.launch(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                                 stdin=subprocess.DEVNULL, env=worker_env)
+                        else:
+                            # Do not keep an inherited console open for child input.
+                            process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL,
+                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                                start_new_session=os.name != "nt")
+                        break
             except FileNotFoundError:
                 # Only this bounded Popen exception proves the command never
                 # started. Later record/wait errors must not reuse this proof.

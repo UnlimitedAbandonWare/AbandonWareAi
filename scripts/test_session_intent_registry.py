@@ -313,6 +313,15 @@ class IntentRegistryTest(unittest.TestCase):
         self.assertEqual(receipt['intent']['reason'], 'intent-sync-timeout')
         self.assertTrue((fixture.root / '__patch_drop__/source-edit-locks/fixture.lock/lease.json').is_file())
 
+    def test_brief_paths_ignores_inline_cli_invocation_commands(self):
+        extracted = self.intent.brief_paths(
+            '- 수정 허용: scripts/foo.py (기록: python -B "scripts/orch/intent/intent.py" declare)'
+        )
+        self.assertEqual(extracted, ['scripts/foo.py'])
+        self.assertNotIn('scripts/orch/intent/intent.py', extracted)
+        explicit = self.intent.brief_paths('- 수정 허용: scripts/work_journal.py')
+        self.assertIn('scripts/work_journal.py', explicit)
+
 
 if __name__ == '__main__':
     unittest.main()

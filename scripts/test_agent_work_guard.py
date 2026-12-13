@@ -563,6 +563,22 @@ class InaccessibleRetryTracking(unittest.TestCase):
                                    evidence_delta_hash="legacy-new-delta")
         self.assertEqual("allow", second["decision"], second)
 
+    def test_successful_plain_rg_stdout_with_429_text_does_not_record_inaccessible(self):
+        cmd = "rg -n -- 'status: 429' scripts/agent_work_guard.py"
+        ev = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+            "tool_use_id": "rg-429-ok",
+            "tool_response": {"exit_code": 0, "success": True, "output": "123: status: 429 example\n"},
+        }
+        payload, code = g.hook(self.root, ev, self.ledger)
+        self.assertEqual(0, code)
+        if payload is not None:
+            self.assertEqual("allow", payload["decision"])
+        verdict = g.verdict_for_cmd(self.root, cmd, self.ledger, agent="codex", actor="root")
+        self.assertEqual("allow", verdict["decision"], verdict)
+
 
 class FailureCatalogContract(unittest.TestCase):
     def test_tiered_modes_and_exemptions_exist(self):

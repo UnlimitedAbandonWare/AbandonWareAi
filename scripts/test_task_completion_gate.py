@@ -7,6 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
 import checkpoint_doctor as doctor
 import task_completion_gate as gate
 
@@ -77,6 +81,68 @@ class CompletionGateTest(unittest.TestCase):
                                 "resumeWhen": "service returns", "fallbacksExhausted": True}])
         self.assertEqual(gate.inspect(self.root, "codex", self.event)["status"], "BLOCKED")
         self.assertEqual(gate.hook(self.root, "codex", self.event), {})
+
+    def test_external_hold_continues_independent_lanes_with_exact_run_ids(self):
+        held = {"id": "remote-write", "status": "BLOCKED", "evidence": "hosted write authority missing",
+                "resumeWhen": "exact hosted write approval is granted", "fallbacksExhausted": True,
+                "runId": "remote-run-keep-me"}
+        runnable = {"id": "local-loopback", "status": "PENDING", "runId": "exact-worker-id"}
+        dependent = {"id": "dependent-sync", "status": "PENDING", "dependencies": ["remote-write"],
+                     "runId": "dependent-run-id"}
+        self.update(remaining=[held, runnable, dependent])
+        result = gate.inspect(self.root, "codex", self.event)
+        self.assertEqual(result["status"], "CONTINUE")
+        self.assertEqual(result["continuationReason"], "CONTINUE_INDEPENDENT_LANES")
+        self.assertEqual(result["runnableLaneIds"], ["local-loopback"])
+        self.assertEqual(result["heldLaneIds"], ["remote-write"])
+        runnable_lanes = {lane["id"]: lane for lane in result["runnableLanes"]}
+        self.assertEqual(runnable_lanes["local-loopback"]["runId"], "exact-worker-id")
+        self.assertNotIn("remote-write", runnable_lanes)
+        self.assertNotIn("dependent-sync", runnable_lanes)
+        self.assertEqual(result["heldLanes"][0]["runId"], "remote-run-keep-me")
+        self.assertEqual(result["nextRunnableLane"]["runId"], "exact-worker-id")
+        self.assertIn("exact-worker-id", result["nextLaneGuidance"])
+
+        lane_error = dict(self.event, error={"status": 429, "laneId": "remote-write"})
+        self.assertEqual(gate.codex_stop_disposition(lane_error, {"remote-write"}), "lane")
+        self.assertEqual(gate.codex_stop_disposition(dict(self.event, error={"status": 429}),
+                                                     {"remote-write"}), "stop")
+        generic_stop = dict(self.event, last_assistant_message="RESULT: BLOCKED - no lane attribution")
+        self.assertEqual(gate.hook(self.root, "codex", generic_stop), {})
+        lane_stop = dict(self.event, last_assistant_message=(
+            "RESULT: BLOCKED lane=remote-write - exact hosted approval missing"))
+        continued = gate.hook(self.root, "codex", lane_stop)
+        self.assertEqual(continued["decision"], "block")
+        self.assertIn("CONTINUE_INDEPENDENT_LANES", continued["reason"])
+        self.assertIn("local-loopback", continued["reason"])
+        self.assertIn("exact-worker-id", continued["reason"])
+        self.update(nextAction="Reworded prose without a lane or receipt transition")
+        self.assertEqual(gate.hook(self.root, "codex", lane_stop), {})
+
+    def test_all_external_lanes_blocked_stop_even_with_lane_block_wording(self):
+        held = [{"id": "remote-write", "status": "BLOCKED", "evidence": "authority missing",
+                 "resumeWhen": "approval is granted", "fallbacksExhausted": True},
+                {"id": "provider-sync", "status": "BLOCKED", "evidence": "provider unavailable",
+                 "resumeWhen": "provider recovers", "fallbacksExhausted": True}]
+        self.update(remaining=held)
+        result = gate.inspect(self.root, "codex", self.event)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertNotIn("continuationReason", result)
+        lane_stop = dict(self.event, last_assistant_message="RESULT: BLOCKED lane=remote-write - held")
+        self.assertEqual(gate.hook(self.root, "codex", lane_stop), {})
+
+    def test_postcompact_injects_preask_and_lane_continuation_posture(self):
+        event = dict(self.event, hook_event_name="PostCompact", trigger="auto")
+        output = gate.record_codex_compaction(self.root, event)
+        context = output["hookSpecificOutput"]
+        self.assertEqual(context["hookEventName"], "PostCompact")
+        posture = context["additionalContext"]
+        self.assertLessEqual(len(posture.encode("utf-8")), 700)
+        for phrase in ("8-step pre-ask investigation", "parse request", "approval scope",
+                       "local evidence", "approved alternative", "reversibility/cost/risk",
+                       "delegate or verify", "record and act", "lane-isolated continuation",
+                       "independent runnable lanes", "resumeWhen", "401/403/429"):
+            self.assertIn(phrase, posture)
 
     def test_turn_and_instruction_match_and_pause_are_enforced(self):
         self.assertIsNone(gate.inspect(self.root, "codex", dict(self.event, turn_id="turn-2")))

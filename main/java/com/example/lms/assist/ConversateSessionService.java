@@ -49,7 +49,9 @@ public class ConversateSessionService implements AutoCloseable {
     public record WearDiagnostics(String inputPath,String requestId,String inputDecision,long lastFinalAt,Long sinceFinalMs,String cueId,long renderedVersion,long renderedCount,String lensVerification,
                                   Long firstTranscriptAt,Long finalTranscriptAt,Long hintCompletedAt,Long captionRenderedAt,Long hintRenderedAt,Long hintForFinalAt,String cueKind,
                                   long shown,long suppressedCooldown,long suppressedPriority,boolean recapReady){}
-    public record Snapshot(String assistId,long epoch,String state,Card card,long version,int outputConnections,String reason,Metrics metrics,AudioMetrics audio,WearDiagnostics diagnostics,Caption caption,NovaFocusState.View focus){
+    public record Snapshot(String assistId,long epoch,String state,Card card,long version,int outputConnections,String reason,Metrics metrics,AudioMetrics audio,WearDiagnostics diagnostics,Caption caption,NovaFocusState.View focus,
+                           @com.fasterxml.jackson.annotation.JsonIgnore boolean requestPending){
+        public Snapshot(String assistId,long epoch,String state,Card card,long version,int outputConnections,String reason,Metrics metrics,AudioMetrics audio,WearDiagnostics diagnostics,Caption caption,NovaFocusState.View focus){this(assistId,epoch,state,card,version,outputConnections,reason,metrics,audio,diagnostics,caption,focus,false);}
         public Snapshot(String assistId,long epoch,String state,Card card,long version,int outputConnections,String reason,Metrics metrics,AudioMetrics audio,WearDiagnostics diagnostics,Caption caption){this(assistId,epoch,state,card,version,outputConnections,reason,metrics,audio,diagnostics,caption,null);}
     }
     @Autowired(required=false) private NovaFocusService novaFocus;
@@ -382,8 +384,8 @@ public class ConversateSessionService implements AutoCloseable {
                     s.version++;if(s.card!=null)s.cueVersion=s.version;
                 }
             }}
-            finally{if(previousBudget==null)com.abandonware.ai.addons.budget.TimeBudgetContext.clear();else com.abandonware.ai.addons.budget.TimeBudgetContext.set(previousBudget);synchronized(s){s.samples++;s.lastProcessingMs=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began);if(s.inflightGeneration==generation){s.executing=false;s.inflight=null;dispatch(s);}}}
-        });}catch(RejectedExecutionException busy){s.reason="QUEUE_LIMIT";s.dropped++;s.version++;}
+            finally{if(previousBudget==null)com.abandonware.ai.addons.budget.TimeBudgetContext.clear();else com.abandonware.ai.addons.budget.TimeBudgetContext.set(previousBudget);synchronized(s){s.samples++;s.lastProcessingMs=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began);if(s.inflightGeneration==generation){s.executing=false;s.inflight=null;s.inflightRequestId=null;dispatch(s);}}}
+        });s.inflightRequestId=work.requestId();}catch(RejectedExecutionException busy){s.reason="QUEUE_LIMIT";s.dropped++;s.version++;}
     }
     static String atomicHintText(String text,int maxChars,String language){
         String value=java.text.Normalizer.normalize(text,java.text.Normalizer.Form.NFC).strip();
@@ -509,7 +511,7 @@ public class ConversateSessionService implements AutoCloseable {
     private static void closeDetachedCapture(AutoCloseable capture){if(capture!=null)try{capture.close();}catch(Exception ignored){System.getLogger(ConversateSessionService.class.getName()).log(System.Logger.Level.DEBUG,"detached capture close failed",ignored);}}
     private AutoCloseable stop(Session s,String reason){var capture=pause(s,reason);s.state="STOPPED";s.materials=List.of();s.policy.clear();return capture;}
     private static boolean hintEpoch(Session s,long epoch){return s.epoch==epoch||s.segmentHintEpoch==epoch;}
-    private void cancelWork(Session s){s.segmentHintEpoch=0;s.generation++;s.hintCompletedAt=null;s.hintRenderedAt=null;s.hintForFinalAt=null;s.stages=ConversateAnswerPipeline.Stages.unobserved();if(s.inflight!=null){if(s.inflight.cancel(true))s.cancelled++;if(!s.executing){s.inflight=null;workers.purge();}}s.queue.clear();}
+    private void cancelWork(Session s){s.segmentHintEpoch=0;s.generation++;s.inflightRequestId=null;s.hintCompletedAt=null;s.hintRenderedAt=null;s.hintForFinalAt=null;s.stages=ConversateAnswerPipeline.Stages.unobserved();if(s.inflight!=null){if(s.inflight.cancel(true))s.cancelled++;if(!s.executing){s.inflight=null;workers.purge();}}s.queue.clear();}
     /** Provider stream IDs carry a monotonic suffix; retain its high watermark across ledger eviction. */
     private static boolean staleAudio(Session s,ConversateQuestionPolicy.Utterance u){
         if(u==null||u.utteranceId()==null||!u.utteranceId().matches("(?:legacy-){0,3}(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}"))return false;
@@ -765,7 +767,15 @@ public class ConversateSessionService implements AutoCloseable {
         });}catch(RejectedExecutionException unavailable){diagnostic(s,"RECAP_FAILED",Map.of("reason","executor_unavailable"));}
     }
     private static void checkEpoch(Session s,long epoch){if(s.epoch!=epoch)throw error(HttpStatus.CONFLICT,"stale_epoch");}
-    private Snapshot snapshot(Session s){return new Snapshot(s.id,s.epoch,s.state,s.card,s.version,outputCount(s),s.reason,new Metrics(s.started,s.suppressed,s.duplicates,s.dropped,s.queue.size(),s.inflight==null?0:1,s.materials.size(),s.samples,s.lastProcessingMs,s.generationAttempts,s.complexJudgments,s.verificationHolds,s.lastGenerationMs,s.searchAttempts,s.queryRefinements,s.context.size(),s.cancelled,s.expired,s.outputAcks,s.lastOutputAckEpoch,s.lastOutputAckVersion,s.lastOutputAckAt,s.stages,s.fixtureRuns),s.audio,new WearDiagnostics(s.inputPath,s.inputRequestId,s.inputDecision,s.lastFinalAt,s.lastFinalNanos==0?null:TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-s.lastFinalNanos),s.card==null?null:s.epoch+":"+s.cueVersion,s.renderedEpoch==s.epoch?s.renderedVersion:0,s.renderedCount,"not_observed",s.firstTranscriptAt,s.finalTranscriptAt,s.hintCompletedAt,s.captionRenderedAt,s.hintRenderedAt,s.hintForFinalAt,s.cueKind,s.shown,s.suppressedCooldown,s.suppressedPriority,recapStore.get(s.id).isPresent()),s.caption!=null&&s.caption.expiresAt()>clock.millis()?s.caption:null,novaFocus==null?null:novaFocus.view(s.owner,s.id,s.epoch));}
+    private boolean requestPending(Session s){
+        String requestId=s.inputRequestId;
+        if(requestId==null||!"RUNNING".equals(s.state))return false;
+        long now=clock.millis();
+        if(s.inflight!=null&&s.inflightGeneration==s.generation&&s.workExpiresAt>now
+                &&requestId.equals(s.inflightRequestId))return true;
+        return s.queue.stream().anyMatch(work->work.expiresAt()>now&&requestId.equals(work.requestId()));
+    }
+    private Snapshot snapshot(Session s){return new Snapshot(s.id,s.epoch,s.state,s.card,s.version,outputCount(s),s.reason,new Metrics(s.started,s.suppressed,s.duplicates,s.dropped,s.queue.size(),s.inflight==null?0:1,s.materials.size(),s.samples,s.lastProcessingMs,s.generationAttempts,s.complexJudgments,s.verificationHolds,s.lastGenerationMs,s.searchAttempts,s.queryRefinements,s.context.size(),s.cancelled,s.expired,s.outputAcks,s.lastOutputAckEpoch,s.lastOutputAckVersion,s.lastOutputAckAt,s.stages,s.fixtureRuns),s.audio,new WearDiagnostics(s.inputPath,s.inputRequestId,s.inputDecision,s.lastFinalAt,s.lastFinalNanos==0?null:TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-s.lastFinalNanos),s.card==null?null:s.epoch+":"+s.cueVersion,s.renderedEpoch==s.epoch?s.renderedVersion:0,s.renderedCount,"not_observed",s.firstTranscriptAt,s.finalTranscriptAt,s.hintCompletedAt,s.captionRenderedAt,s.hintRenderedAt,s.hintForFinalAt,s.cueKind,s.shown,s.suppressedCooldown,s.suppressedPriority,recapStore.get(s.id).isPresent()),s.caption!=null&&s.caption.expiresAt()>clock.millis()?s.caption:null,novaFocus==null?null:novaFocus.view(s.owner,s.id,s.epoch),requestPending(s));}
     static ResponseStatusException error(HttpStatus status,String code){return new ResponseStatusException(status,code);}
     int sessionCount(){return sessions.size();}
     @PreDestroy public synchronized void close(){for(var s:sessions.values()){AutoCloseable capture=null;
@@ -785,7 +795,7 @@ public class ConversateSessionService implements AutoCloseable {
         AutoCloseable capture;long captureRun,captureEpoch;boolean captureClosed;AudioMetrics audio=new AudioMetrics(0,0,0,0,0,"OFF");
         long generation,inflightGeneration,started,suppressed,duplicates,dropped,samples,lastProcessingMs,generationAttempts,complexJudgments,verificationHolds,lastGenerationMs,searchAttempts,queryRefinements,cancelled,expired,workExpiresAt;boolean executing;
         long outputAcks,lastOutputAckEpoch,lastOutputAckVersion,lastOutputAckAt,fixtureRuns;
-        String inputPath="unobserved",inputRequestId,inputDecision="unobserved";
+        String inputPath="unobserved",inputRequestId,inputDecision="unobserved",inflightRequestId;
         Caption caption;long captionVersion,captionRenderedVersion,captionEpoch,segmentHintEpoch;boolean hintsEnabled=true;
         final Map<String,Long> audioOrder=new HashMap<>();
         Long firstTranscriptAt,finalTranscriptAt,hintCompletedAt,captionRenderedAt,hintRenderedAt,hintForFinalAt;

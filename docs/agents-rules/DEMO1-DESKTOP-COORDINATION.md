@@ -63,3 +63,13 @@ python -B scripts/shared_vision_hub.py commander complete --slot codex-01 --task
 4. 재시작 후 동일 세션은 `pulse`하고 기존 실행 ID와 체크포인트를 대조합니다. 미완료 작업은 대기로 돌아가며 재시작 이전 ACK를 소유권 이전에 재사용할 수 없습니다. 새 세션으로 교체할 때는 기존 좌석이 `STALE`인 상태에서 이전 지문과 조정 근거를 `pulse --previous FINGERPRINT --reconciled RECEIPT_ID`로 함께 남깁니다.
 
 기록 정본은 `var/shared-vision/commanders/protocol.sqlite3`(Python `3.11.15`/SQLite `3.50.4` WAL-reset 버그 회피를 위해 `journal_mode=DELETE`, `synchronous=EXTRA`, 짧은 `BEGIN IMMEDIATE` 트랜잭션 사용)과 `state.json` 미러입니다. `commander signal`(13개 표준 신호 `REQUEST`·`RESERVED`·`ACK`·`RUNNING`·`HEARTBEAT`·`THROTTLED`·`UNKNOWN`·`HANDOFF`·`COMPLETED`·`VERIFIED`·`ACCEPTED`·`FAILED`·`CANCELLED`), `commander protocol-status`, `commander reconcile-boot`로 양방향 11개 상태 필드를 대칭 조회·기록합니다. 로컬 통신 끊김·타임아웃은 원격 종료가 아닌 `UNKNOWN`으로 격리하며 원격 확인 전 재출격을 차단합니다. Windows Named Pipe(`\\.\pipe\awx-orchestra-*-<slot>`)는 비차단 `{revision, seq}` 깨우기 힌트만 전달합니다. `D:\auto\abandonware-agent-coordination`의 TXT/MD(`ORCHESTRATION_OVERVIEW.md`) 파일은 리비전 펜싱된 사람용 파생 현황이며 출격·소유권의 원본 저장소가 아닙니다. 상대방 결론은 `peerConclusionAdvisoryOnly`로 취급하고 충돌·오염 시 `isolate_polluted_attempt`와 독립 검증(`VERIFIED` by `verifier != owner`)으로 해결합니다. 비공개 대화, 인증정보, 로그 원문 대신 실행 ID, 검사 영수증 ID, 소스 경로와 확인된 사실을 입력합니다.
+
+
+## 적응형 동적 자원 배분(초기 AGY 6 · Codex 3) 및 6차원 상호 시야 공유 (2026-12-13)
+
+- **탄력적 데스크탑 비율과 비고정 역할**: 초기 운영 기준은 **Antigravity Desktop 6세션(`agy-01..06`) + Codex Desktop 3세션(`codex-01..03`)**이며(`roleLock=false`, `desktopBoundAgents=false`, `mutablePerWave=true`), `commander topology --agy-sessions N --codex-sessions M --center <agy-focused|balanced|codex-focused|demand-scaled>` 명령으로 활성 작업·기존 `runId`·체크포인트를 보존한 채 실시간 재배분할 수 있습니다. 각 세션의 역할 힌트는 `commander pulse --role-focus "<role>"`로 턴·웨이브 단위로 유연하게 전환합니다.
+- **데스크탑 비종속 공용 풀 (`SOL 6.2 <= 5`, `Devin <= 20`)**: `scripts/orch/dyn/desktop_allocator.py`가 작업 범위, 기존 검증 흔적(`trace_reuse_index`), 재작업률, 호스트 CPU/RAM 및 공급자 입장에 따라 `DIRECT_DESKTOP` → `SURGICAL_HYBRID` → `SLIM_WAVE` → `FULL_ADAPTIVE_FLEET` 강도로 SOL 6.2·Devin을 필요한 시점에만 적정 배치하고, 활성 시 독립 검증 슬롯 1개를 유지합니다.
+- **6차원 상호 시야 공유 (`scripts/orch/mutual_vision.py`)**: 진행·방향, 경험·판단(`git_experience_recall`·`agy-context-sentinel`·`know.py`), 소스·검증(`verifyQueue`·SHA-256·`trace_reuse_index`), 정량지표(`Agent Eye`·`allocation_strategy.json`·미관측 `NOT_OBSERVED`), 성공·실패 사례·개선점(`COUNTEREXAMPLE_GUARDS`), 가용 역량·자동화 브리지를 양방향 상보 관점으로 합성합니다.
+  - Antigravity MCP: `agy_turn_cockpit(focus="vision:codex")`, `agy_turn_cockpit(focus="vision:mutual")`, `agy_turn_cockpit(focus="alloc:recommend")`
+  - Codex Desktop CLI: `python -B scripts/codex_turn_start_cli.py --for codex --mutual-vision --json`
+  - 공용 CLI: `python -B scripts/orch/mutual_vision.py inspect --for agy|codex --focus "<goal>" --max-bytes 2400 --json`

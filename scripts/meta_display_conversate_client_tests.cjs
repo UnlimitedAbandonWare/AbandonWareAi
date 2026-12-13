@@ -1,10 +1,40 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { Script } = require('node:vm');
 const { createClient, createCommitter } = require('../main/resources/static/assets/display/display-conversate.js');
 const id = '12345678-1234-4234-8234-123456789abc';
 const view = (extra = {}) => ({ assistId: id, epoch: 1, ready: true, state: 'RUNNING', reason: 'started', card: null, ...extra });
 const response = (body, status = 200, retry = null) => ({ ok: status === 200, status, headers: { get: () => retry }, json: async () => body });
 const flush = () => new Promise(setImmediate);
+
+test('Nova manual open can prepare only a visible unclaimed standalone producer', () => {
+  const path = join(__dirname, '../main/resources/static/assets/display/display-focus-controls.js');
+  const source = readFileSync(path, 'utf8');
+  const start = source.indexOf('    function canPrepareManual(');
+  const end = source.indexOf('    function cancelManualOpen(', start);
+  assert.ok(start >= 0 && end > start, 'find the production eligibility function');
+  const check = new Script(source.slice(start, end) + '\ncanPrepareManual(state)', { filename: path });
+  const ready = { role: 'STANDALONE', ready: true, connection: 'READY', reason: 'READY',
+    testStatus: { canClaimProducer: true, relay: { activeEventOwner: 'none' } } };
+  const paused = { ...ready, ready: false, connection: 'PAUSED', reason: 'OUTPUT_PAUSED' };
+  const cases = [
+    ['fresh unclaimed ready', ready, false, true],
+    ['legacy paused', paused, false, true],
+    ['occupied by another client', { ...ready, testStatus: { canClaimProducer: true,
+      relay: { activeEventOwner: 'another-client' } } }, false, false],
+    ['ineligible owner', { ...ready, testStatus: { ...ready.testStatus, canClaimProducer: false } }, false, false],
+    ['other role', { ...ready, role: 'OUTPUT' }, false, false],
+    ['hidden tab', ready, true, false],
+    ['missing readiness bit', { ...ready, ready: false }, false, false],
+    ['paused for another reason', { ...paused, reason: 'OTHER' }, false, false]
+  ];
+  for (const [label, state, hidden, expected] of cases) {
+    const actual = check.runInNewContext({ document: { hidden }, client: { reconnect() {} }, state });
+    assert.equal(actual, expected, label);
+  }
+});
 
 const audioView = (extra = {}) => view({version:1,captionTtlMs:0,cardTtlMs:0,
   role:'STANDALONE',audioAvailable:true,audioState:'READY',audioFinished:true,...extra});

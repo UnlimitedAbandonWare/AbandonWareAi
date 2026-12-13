@@ -1,0 +1,18 @@
+{
+  "sealedJar": "var/astra-integration-f-20261208/build-proof/f3-conditional/f3-anchor-lf/release/src111_merge15.jar",
+  "sha256": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d",
+  "sourceArchive": "f3-build-inputs.zip",
+  "sourceArchiveSha256": "3974378ef8dfe499007c7862a190249409a1afcbca3c7b3e120e10ea241ef8c7",
+  "allDetachedInputHashesMatch": true,
+  "inputCount": 2821,
+  "appClassCount": 4464,
+  "classChangesAgainstF2": [
+    "BOOT-INF/classes/ai/abandonware/nova/orch/compress/AnchorProbeHandler$Selection.class",
+    "BOOT-INF/classes/ai/abandonware/nova/orch/compress/AnchorProbeHandler$SpreadMetrics.class",
+    "BOOT-INF/classes/ai/abandonware/nova/orch/compress/AnchorProbeHandler$SpreadSelectionCache.class",
+    "BOOT-INF/classes/ai/abandonware/nova/orch/compress/AnchorProbeHandler.class"
+  ],
+  "gradle": "8.7",
+  "java": 17,
+  "gradleExit": 0
+}

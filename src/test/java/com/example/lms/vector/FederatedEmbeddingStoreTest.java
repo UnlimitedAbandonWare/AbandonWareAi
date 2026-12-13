@@ -8,6 +8,10 @@ import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.filter.Filter;
+import dev.langchain4j.store.embedding.filter.comparison.IsEqualTo;
+import dev.langchain4j.store.embedding.filter.logical.And;
+import dev.langchain4j.store.embedding.filter.logical.Not;
+import dev.langchain4j.store.embedding.filter.logical.Or;
 import com.example.lms.search.TraceStore;
 import org.junit.jupiter.api.Test;
 
@@ -586,6 +590,187 @@ class FederatedEmbeddingStoreTest {
                 .minScore(0.0d)
                 .filter(filter)
                 .build();
+    }
+
+    @Test
+    void singleCalibratedStorePreservesCosineRelevanceScoresWithoutZeroOneDistortion() {
+        TraceStore.clear();
+        FederatedEmbeddingStore store = new FederatedEmbeddingStore(
+                List.of(new FederatedEmbeddingStore.NamedStore("pinecone", new ScoredListStore(
+                        List.of(
+                                new EmbeddingMatch<>(0.64d, "id-1", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("doc-1", Metadata.from(Map.of("doc_id", "d1")))),
+                                new EmbeddingMatch<>(0.61d, "id-2", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("doc-2", Metadata.from(Map.of("doc_id", "d2")))))))),
+                new TopicRoutingSettings(Map.of("default", Map.of("pinecone", 1.0d)), 1),
+                200,
+                1);
+        try {
+            EmbeddingSearchResult<TextSegment> result = store.search(searchRequest(2, null));
+            assertEquals(2, result.matches().size());
+            assertEquals(0.64d, result.matches().get(0).score(), 1e-6);
+            assertEquals(0.61d, result.matches().get(1).score(), 1e-6);
+            assertEquals("preserved_unit_range", TraceStore.get("vector.federated.scoreCalibration"));
+        } finally {
+            store.shutdownPool();
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void multiCalibratedStoresPreserveRelativeConfidenceAcrossStores() {
+        TraceStore.clear();
+        FederatedEmbeddingStore store = new FederatedEmbeddingStore(
+                List.of(
+                        new FederatedEmbeddingStore.NamedStore("primary", new ScoredListStore(List.of(
+                                new EmbeddingMatch<>(0.92d, "p-1", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("strong primary", Metadata.from(Map.of("doc_id", "p1"))))))),
+                        new FederatedEmbeddingStore.NamedStore("secondary", new ScoredListStore(List.of(
+                                new EmbeddingMatch<>(0.65d, "s-1", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("weak secondary top", Metadata.from(Map.of("doc_id", "s1")))),
+                                new EmbeddingMatch<>(0.60d, "s-2", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("weak secondary low", Metadata.from(Map.of("doc_id", "s2")))))))),
+                new TopicRoutingSettings(Map.of("default", Map.of("primary", 1.0d, "secondary", 2.0d)), 1),
+                200,
+                2);
+        try {
+            EmbeddingSearchResult<TextSegment> result = store.search(searchRequest(3, null));
+            assertEquals(3, result.matches().size());
+            assertEquals("strong primary", result.matches().get(0).embedded().text());
+            assertEquals(0.92d, result.matches().get(0).score(), 1e-6);
+            assertEquals(0.65d, result.matches().get(1).score(), 1e-6);
+            assertEquals(0.60d, result.matches().get(2).score(), 1e-6);
+        } finally {
+            store.shutdownPool();
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void uncalibratedStoreScoresAreNormalizedPerStoreIntoUnitRange() {
+        TraceStore.clear();
+        FederatedEmbeddingStore store = new FederatedEmbeddingStore(
+                List.of(
+                        new FederatedEmbeddingStore.NamedStore("calibrated", new ScoredListStore(List.of(
+                                new EmbeddingMatch<>(0.85d, "c-1", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("calibrated doc", Metadata.from(Map.of("doc_id", "c1"))))))),
+                        new FederatedEmbeddingStore.NamedStore("raw", new ScoredListStore(List.of(
+                                new EmbeddingMatch<>(12.0d, "r-1", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("raw high", Metadata.from(Map.of("doc_id", "r1")))),
+                                new EmbeddingMatch<>(4.0d, "r-2", Embedding.from(new float[] { 1.0f }),
+                                        TextSegment.from("raw low", Metadata.from(Map.of("doc_id", "r2")))))))),
+                new TopicRoutingSettings(Map.of("default", Map.of("calibrated", 1.0d, "raw", 2.0d)), 1),
+                200,
+                2);
+        try {
+            EmbeddingSearchResult<TextSegment> result = store.search(searchRequest(3, null));
+            assertEquals(3, result.matches().size());
+            assertEquals(1.0d, result.matches().get(0).score(), 1e-6);
+            assertEquals(0.85d, result.matches().get(1).score(), 1e-6);
+            assertEquals(0.0d, result.matches().get(2).score(), 1e-6);
+            assertEquals("per_store_minmax", TraceStore.get("vector.federated.scoreCalibration"));
+        } finally {
+            store.shutdownPool();
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void extractTopicSupportsTypedLangChain4jAndFiltersWhileIgnoringNegatedTopicAndDedupRespectsDocId() {
+        TraceStore.clear();
+        StaticStore fast = new StaticStore("fast", 0);
+        StaticStore fallback = new StaticStore("fallback", 0);
+        FederatedEmbeddingStore store = new FederatedEmbeddingStore(
+                List.of(
+                        new FederatedEmbeddingStore.NamedStore("fast", fast),
+                        new FederatedEmbeddingStore.NamedStore("fallback", fallback)),
+                new TopicRoutingSettings(Map.of(
+                        "fast", Map.of("fast", 1.0d, "fallback", 0.0d),
+                        "default", Map.of("fast", 0.0d, "fallback", 1.0d)), 0),
+                200,
+                2);
+        try {
+            Filter typedAnd = new And(new IsEqualTo("sid", "__PRIVATE__"), new IsEqualTo("topic", "fast"));
+            EmbeddingSearchResult<TextSegment> fastRes = store.search(searchRequest(1, typedAnd));
+            assertEquals(1, fastRes.matches().size());
+            assertEquals("fast doc", fastRes.matches().get(0).embedded().text());
+
+            Filter negated = new Not(new IsEqualTo("topic", "fast"));
+            EmbeddingSearchResult<TextSegment> fallbackRes = store.search(searchRequest(1, negated));
+            assertEquals(1, fallbackRes.matches().size());
+            assertEquals("fallback doc", fallbackRes.matches().get(0).embedded().text());
+
+            Filter ambiguousOr = new Or(new IsEqualTo("topic", "fast"), new IsEqualTo("sid", "__PRIVATE__"));
+            EmbeddingSearchResult<TextSegment> orRes = store.search(searchRequest(1, ambiguousOr));
+            assertEquals(1, orRes.matches().size());
+            assertEquals("fallback doc", orRes.matches().get(0).embedded().text());
+        } finally {
+            store.shutdownPool();
+            TraceStore.clear();
+        }
+
+        FederatedEmbeddingStore dedupStore = new FederatedEmbeddingStore(
+                List.of(new FederatedEmbeddingStore.NamedStore("docs", new ScoredListStore(List.of(
+                        new EmbeddingMatch<>(0.91d, "d-1", Embedding.from(new float[] { 1.0f }),
+                                TextSegment.from("Shared header text", Metadata.from(Map.of(
+                                        "source", "KB", "doc_id", "doc-a", "source_url", "https://example.org/a")))),
+                        new EmbeddingMatch<>(0.89d, "d-2", Embedding.from(new float[] { 1.0f }),
+                                TextSegment.from("Shared header text", Metadata.from(Map.of(
+                                        "source", "KB", "doc_id", "doc-b", "url", "https://example.org/b")))))))),
+                new TopicRoutingSettings(Map.of("default", Map.of("docs", 1.0d)), 1),
+                200,
+                1);
+        try {
+            EmbeddingSearchResult<TextSegment> dedupRes = dedupStore.search(searchRequest(2, null));
+            assertEquals(2, dedupRes.matches().size());
+        } finally {
+            dedupStore.shutdownPool();
+        }
+    }
+
+    @Test
+    void busyFirstStoreDoesNotStarveIdleSecondStoreUnderConcurrentSearch() throws Exception {
+        TraceStore.clear();
+        LatchStore busyFirst = new LatchStore("busy");
+        StaticStore idleSecond = new StaticStore("idle", 0);
+        FederatedEmbeddingStore store = new FederatedEmbeddingStore(
+                List.of(
+                        new FederatedEmbeddingStore.NamedStore("busy", busyFirst),
+                        new FederatedEmbeddingStore.NamedStore("idle", idleSecond)),
+                new TopicRoutingSettings(Map.of("default", Map.of("busy", 1.0d, "idle", 1.0d)), 1),
+                120,
+                2);
+        Thread occupier = new Thread(() -> store.search(searchRequest(2, null)), "busy-occupier");
+        try {
+            occupier.start();
+            assertTrue(busyFirst.entered.await(2, TimeUnit.SECONDS));
+            // busyFirst is occupied (timedOutWorkers == 0) while idleSecond is already free again
+            assertTrue(idleSecond.finished.await(2, TimeUnit.SECONDS));
+            EmbeddingSearchResult<TextSegment> concurrent = store.search(searchRequest(2, null));
+            assertEquals(1, concurrent.matches().size(),
+                    "idle second store must be dispatched immediately instead of starved by busy first store");
+            assertEquals("idle doc", concurrent.matches().get(0).embedded().text());
+        } finally {
+            busyFirst.release.countDown();
+            busyFirst.finished.await(2, TimeUnit.SECONDS);
+            occupier.join(2_000L);
+            store.shutdownPool();
+            TraceStore.clear();
+        }
+    }
+
+    private static final class ScoredListStore extends StaticStore {
+        private final List<EmbeddingMatch<TextSegment>> matches;
+
+        private ScoredListStore(List<EmbeddingMatch<TextSegment>> matches) {
+            super("scored", 0);
+            this.matches = matches;
+        }
+
+        @Override
+        public EmbeddingSearchResult<TextSegment> search(EmbeddingSearchRequest request) {
+            return new EmbeddingSearchResult<>(matches);
+        }
     }
 
     private static Filter topicFilter(String topic) {

@@ -83,6 +83,10 @@ def project_inputs(root, current):
             value = SecretStore(root, security=manual_read_access).load({}).get('OPENAI_API_KEY')
             if not usable(value) or any(part in value for part in ('/', '\\', '#')):
                 raise Conflict('openai-secret-reference-unavailable')
+        except Conflict as err:
+            if str(err) == 'secret-store-name-outside-allowlist':
+                raise
+            raise Conflict('openai-secret-reference-unavailable') from None
         except (OSError, ValueError):
             raise Conflict('openai-secret-reference-unavailable') from None
         values['OPENAI_API_KEY'], sources['OPENAI_API_KEY'] = value, 'shared-store-reference'

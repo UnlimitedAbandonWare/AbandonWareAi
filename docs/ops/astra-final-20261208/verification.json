@@ -1,0 +1,1623 @@
+{
+  "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "candidateC": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+  "candidateD": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+  "sourceFiles": {
+    "files": {
+      "src/test/java/com/example/lms/gptsearch/decision/ConstraintBasedDynamicRoutingTest.java": {
+        "before": "2087ad8f3bb67e028e5bb5ec153be184b393a4f979bbbadf643e91b278a077ef",
+        "after": "90a9867d05e1396b0fef4189d282a792e3c3087293989682c7ab8866e67690ef"
+      },
+      "src/test/java/com/example/lms/service/ChatRagOnlyRetrievalStepTest.java": {
+        "before": "1fd73f1ce0f97e7d7493ad2e788116f7a72508e9fa0b11cab0a37e159fffaeff",
+        "after": "29da9b2d1578fc81ac068941769e3381ec0517a881d53ffd62012cd3a4506b48"
+      },
+      "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+        "before": "d81c0341c613dc5c863aea204698c6deba2a9a3b0659135544e9311bd2a81ed4",
+        "after": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+      },
+      "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+        "before": "27109b66d1a235af937a374ff87e859e3e0c25e57bb44ade84461dbc03155da1",
+        "after": "521b49c48074a0e979fe0fd914e50517750ca70f6324ac9cf8096b7795e8f470"
+      },
+      "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+        "before": "21937ea6592c260dd9e66d270ee9f067dc5451b26a204430955c1dac7868a7dc",
+        "after": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+      },
+      "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+        "before": null,
+        "after": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241"
+      },
+      "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+        "before": "8e94dc0975d9aa26753a0a024e9cf3de8db3c76f7c444a2583d973a4cb78f12d",
+        "after": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+      },
+      "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+        "before": "4e82657bcd7cbf385ad5082c1a76db873bee14fff1f0d60a08daf51e0f405773",
+        "after": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+      },
+      "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+        "before": "73c6f0e6d6f796794eaa07ad7fb14768fb7e010ce010d687dac9f13e53700eff",
+        "after": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+      },
+      "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+        "before": "5597cd890ce71718a4d26dbe6a22b8d0c0366982fb4d49789ca4df7db769a2c5",
+        "after": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+      },
+      "src/test/java/com/example/lms/service/ChatInitialEvidencePipelineTest.java": {
+        "before": "b5ad4ecd314249d5fe030bfc9acb5c99ec40e73f40f6bfac5ae26c9dd5a36f95",
+        "after": "904c0c4ba43bf14ecf367b48ef6c5770272d1dc6d702a047aac6245ad48a7f81"
+      }
+    },
+    "patchSha256": "701c3c36104d884f1f97843a5d4d10285ad31018829ae0709cb2a754b9b19e3a",
+    "forwardCheckExit": 0,
+    "reverseCheckExit": 0,
+    "replayedAllRawPostimages": true
+  },
+  "independentBuildReview": {
+    "candidateCSha256": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+    "candidateDSha256": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+    "unchangedEntryCount": 4973,
+    "addedEntries": [
+      "BOOT-INF/classes/com/example/lms/api/ChatTraceMetaMessageRestorer$DecodedEvidence.class",
+      "BOOT-INF/classes/com/example/lms/dto/RagEvidenceMetadata$GraphEdgeWitness.class",
+      "BOOT-INF/classes/com/example/lms/dto/RagEvidenceMetadata$GraphOrigin.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$2.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/handler/SeededGraphWitness$Origin.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/handler/SeededGraphWitness$Witness.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/handler/SeededGraphWitness.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient$PathEdge.class"
+    ],
+    "removedEntries": [],
+    "modifiedEntries": [
+      "BOOT-INF/classes/com/example/lms/api/ChatTraceMetaMessageRestorer$1.class",
+      "BOOT-INF/classes/com/example/lms/api/ChatTraceMetaMessageRestorer$SnapshotPointer.class",
+      "BOOT-INF/classes/com/example/lms/api/ChatTraceMetaMessageRestorer.class",
+      "BOOT-INF/classes/com/example/lms/api/ChatTraceSnapshotPointerPersister.class",
+      "BOOT-INF/classes/com/example/lms/dto/RagEvidenceMetadata$AttachmentProvenance.class",
+      "BOOT-INF/classes/com/example/lms/dto/RagEvidenceMetadata.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$1.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$Candidate.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$ExplicitCoverageAliases.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$KoreanIdentityAnchor.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$PromotionReason.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$PromotionResult.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$PromotionStatus.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService$RelationPassage.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/RagEvidenceAttributionService.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/graph/Neo4jKgChunkWriter$ManualEvidenceCandidate.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/graph/Neo4jKgChunkWriter$ManualEvidenceReport.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/graph/Neo4jKgChunkWriter$ManualHop.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/graph/Neo4jKgChunkWriter$WriteReport.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/handler/KnowledgeGraphHandler.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient$GraphHit.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient$MutableEntry.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient$Neo4jKgEntry.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient$RecoveryRecommendation.class",
+      "BOOT-INF/classes/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.class",
+      "BOOT-INF/classes/git.properties",
+      "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar",
+      "META-INF/build-info.properties"
+    ],
+    "compatiblePrefixUnchanged": true,
+    "compatiblePrefixDifferences": [],
+    "librariesDifferentByRawHash": [
+      "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar"
+    ],
+    "generatedMetadata": {
+      "changedPropertyNames": {
+        "BOOT-INF/classes/git.properties": [
+          "awx.build.host",
+          "awx.build.id",
+          "git.build.time"
+        ],
+        "META-INF/build-info.properties": [
+          "build.awx.build.host",
+          "build.awx.build.id",
+          "build.time"
+        ]
+      },
+      "nestedAppMembersUnchanged": true,
+      "nestedAppMemberSha256": {
+        "META-INF/MANIFEST.MF": "566ad1a80220026d05099562645ce968ff0e7c36cde22634332605bb34cc3eff"
+      },
+      "nestedAppMemberTimestampsDiffer": true
+    },
+    "changedClassFilesMatchDGradleOutput": true,
+    "unmatchedChanges": [],
+    "junit": {
+      "totals": {
+        "suites": 44,
+        "tests": 650,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "failed": [],
+      "d7XmlSha256": "2a8b4c90eb452bdfbf9b88a3060ab9000c605f1295e8231475c0a9d59905429b",
+      "sourceXmlHashes": {
+        "com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest": "077c46069291528623d4e8e63ba48b3d7effce7d7f6576ca8c2e77cfb47c5bee",
+        "com.example.lms.service.rag.RagEvidenceAttributionLineageTest": "9dfc0a8c396c9ef0a1b995538a6dca7aed7f80f6cad929a3d165a8b5c1b3c19f",
+        "com.example.lms.service.rag.RagEvidenceAttributionServiceTest": "f97c029f681debcc14ce0135ee8b00e10cd98d2270afa914c46bb8b575b0b7e1",
+        "ai.abandonware.nova.orch.compress.DynamicContextCompressorFollowUpTest": "7f1fe34211c09ce45d3652d417856c41a243f866ae72e693ac508b292f18dd7a",
+        "ai.abandonware.nova.orch.failpattern.aop.RetrievalOrderFeedbackIsolationTest": "f2e7e941a578777d4720c66a46d48eac27071d2c4a9d6e27ce4a6a7ec58143b0",
+        "com.example.lms.agent.roster.MultiAgentControllerTest": "0295745737bf759dfc280d7d2ee663daaf25f72f370aad80586985ecee399be4",
+        "com.example.lms.agent.roster.MultiAgentRunServiceTest": "50e3034609687b26be9693f8c1cad09be3e38bfbfea846d3c63b6b78544c7ac6",
+        "com.example.lms.agent.roster.ProductAgentSecurityContractTest": "08deebdf0cc23a3834e2e504ee5159ad7b3a61a3108c8583d72ceced6e95c97a",
+        "com.example.lms.agent.roster.PromptAgentTest": "8a3cc53f18a5287a677f6965c69c4d5b9e66bffdb09fe93807c5e0ee06bb61be",
+        "com.example.lms.api.ChatApiControllerDynamicRoutingTest": "1a20bf6e4aceb720d7cd6c4947f44f608acc091b68cb579db2b9044c26731ac4",
+        "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest": "ef51787c891dd34f5a9ab25ac9efdde56d6f1be8bac64bc385f7631767f37c6f",
+        "com.example.lms.api.ChatApiMobileRestoreAndSearchFlagTest": "5dd24d4520a4860e635f2b36467d46de87b1af606338fa8111701f477b9c179a",
+        "com.example.lms.api.ChatHarmonyCitationPublicationTest": "c88304fd9f770f685d921869f5f1c69bff2e8e30a5de7665ba1d37f0bc0e7524",
+        "com.example.lms.api.ChatStreamTerminalLifecycleTest": "5638456aaba8752eba8919dddd208a1f0a992f6b7af3b14b61dbc92de15f9f4e",
+        "com.example.lms.api.DirectiveApiSseRestoreT08T11T12Test": "0293092f2dd5b07a61e635a31284d0d46a44febeac7816c9558a54bca45a7ae6",
+        "com.example.lms.cfvm.CfvmFailureRecoveryHandlerTest": "c1e8facf04774a4ceac0126f3fe79f37fb24d24166ad994c42bd7bd3353a6738",
+        "com.example.lms.cfvm.CfvmRawTileBuilderTest": "4cbbcb0447da604157bfd99826a31df1039787b8d911488437a058782e342ada",
+        "com.example.lms.dto.AnswerExecutionTraceDynamicRouteTest": "6423ad5f0591ffd17b87b897845327f4ab9eaf97099e76725e0f54c2453f0976",
+        "com.example.lms.dto.AnswerExecutionTraceSearchProjectionTest": "358332401f4fcfd89347fd97db6bebb9bcd907dcae3f8795c0701350e2a377ce",
+        "com.example.lms.gptsearch.decision.AdaptiveRoutingV2IntegrationTest": "6908b61daac0e62f9561e582e42ec983fad3e1c8f102606b6da4c9d665dfb848",
+        "com.example.lms.gptsearch.decision.ConstraintBasedDynamicRoutingTest": "2a8b4c90eb452bdfbf9b88a3060ab9000c605f1295e8231475c0a9d59905429b",
+        "com.example.lms.gptsearch.decision.DynamicRagRouteSafetyContractTest": "868506e4aea50ccd32ad5402ffdcafed7a1c34128d3e14fdd99a1aab201ee143",
+        "com.example.lms.gptsearch.decision.SearchDecisionServiceTest": "8c997b31d06b7e56b630eb4134db28374202b8e5e7047da9aa159c42413df12c",
+        "com.example.lms.prompt.StandardPromptBuilderEvidenceTest": "a261dec6b278b2f95e4686bbe68782191dbb884b0e3c90458982e8f33ff3d703",
+        "com.example.lms.prompt.StandardPromptBuilderIdentityFallbackTest": "692c2e8a81b1523b70ed2b593af8952bdb4776d4b39dca5f931e8fde2ee3d858",
+        "com.example.lms.prompt.StandardPromptBuilderNonCitableContextTest": "0abc3cbec2438cf72a5679be2672dc1be33a403d789da9ddf27f7c6cd6b93fa9",
+        "com.example.lms.service.ChatGraphDocumentFollowUpTest": "808a16cfbe55b2679ed8c3ace6013279b6e6c84ff732235b700933d9aac9f896",
+        "com.example.lms.service.ChatInitialEvidencePipelineTest": "ec863e58b97875ce28c4977330ea75e6bb4b801d287bdff9054c236b1bba34c6",
+        "com.example.lms.service.ChatModelCatalogSol62PriorityTest": "ea91f6280db8265b27f1027d3d59f727cff53028a492015df99e84e9b5ab3a22",
+        "com.example.lms.service.ChatPreparedRelationReplayTest": "4f5b5f407563c7641b2524d8afb5d53e3386365acf3b7a32b488f321f8317f36",
+        "com.example.lms.service.ChatPromptContextStepTest": "bb6649059d4e1c4e3f474c5f3515143f3d295439ace06279f52bd1ec2a84c195",
+        "com.example.lms.service.ChatRagOnlyRetrievalStepTest": "1997a00fa904e5719591ce001f9c4d2d84b12cedfe3f83d5ad5ac1dbc3ef4cb8",
+        "com.example.lms.service.ChatWebRetrievalStepTest": "cd6753a39288823d5cdcf91dfd5678a04cd13b6223072a4a299286f510ff1cba",
+        "com.example.lms.service.ChatWorkflowCitationLaneReleaseTest": "46bb9d118ffb3121b0fe5b4f47d9eb5a93d9dac7de42ab2f9a8360ce59f3d913",
+        "com.example.lms.service.ChatWorkflowIdentityReleaseTest": "9d42ecfba32943c31cd4e2e658d8f2616ea33d891a36bed27fc98ce7d1678402",
+        "com.example.lms.service.DynamicRagEndToEndMatrixTest": "b22f04f21882befea3ed6b0431efd486aa379807920c3d633a2a6f3027eccdea",
+        "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest": "0ef8c6f62f214e38d0b27e35975225dc6456eb13ee87acfdae0c21d8eeeab166",
+        "com.example.lms.service.rag.graph.AuthorizedGraphChunkProvenanceTest": "225b27021a31a692742f615cc795bf88cb3fe688a9acd731cad4a5bc8ea47053",
+        "com.example.lms.service.rag.graph.GraphScopeReloadTest": "06c733c6c8510e9b93bb0640423b6c70398a9c995a0e7857f3c9d8c0eb73c85d",
+        "com.example.lms.service.rag.handler.DynamicRetrievalChainSelectiveKgTest": "a0c54b2115c49e70dfc920c53ad5c3c1a3285cc22657d11c77efbd0e39fddfd3",
+        "com.example.lms.service.rag.HybridGraphNaturalQueryTest": "cb6460515fd331ca778bfc57e13008f610b079bd55fddd1f14046222da6bdb77",
+        "com.example.lms.service.rag.SelfAskEvidenceConflictTest": "3b4c1a90e47b5ca63eb138d51e338fa8ba68d6ce6f996006e21cadfa0f743baa",
+        "com.example.lms.trace.SafeRedactorCheckpointSerializationTest": "770388ed9008a94ce5bca486d76da1c7dac1826dae5f51e6fca6c56ef325e29a",
+        "com.example.lms.vector.EmbeddingStoreProducerFingerprintTest": "9fe2a18ddcbeb7316d44d88756086764c564fbd8f43463af77f08f4595dcc64b"
+      }
+    }
+  },
+  "loop": {
+    "codexScopes": [
+      {
+        "outcome": "CONDITIONAL_LOCAL_ACCEPTANCE",
+        "scope": "C/D package identities, source preservation, exact request evidence, and independent review."
+      },
+      {
+        "outcome": "PARTIAL",
+        "scope": "Real SOL draft, composed evidence, release and restored history. See exact per-arm evidence."
+      },
+      {
+        "outcome": "PASS_SCOPED",
+        "scope": "Packaged ordered relationships and origin proof, two users, scoped Pinecone evidence and full-text diagnostic."
+      },
+      {
+        "outcome": "PASS_SCOPED",
+        "scope": "Compression, attribution, envelope restoration, retrieval and embedding comparisons. Separate request IDs preserved."
+      },
+      {
+        "outcome": "PASS_SCOPED",
+        "scope": "Provider attempts, selected regression suites, memory preflight and live citation contract review."
+      },
+      {
+        "outcome": "VERIFIED_SCOPED",
+        "scope": "Independent package, source and request audit. See signed-off local review artifact."
+      }
+    ],
+    "criteria": [
+      {
+        "id": 1,
+        "status": "PASS",
+        "evidence": "Base commit, C, D and scoped E. D has 11 and cumulative E has 12 source pre/postimages."
+      },
+      {
+        "id": 2,
+        "status": "PASS_SCOPED",
+        "evidence": "25 accepted prior sources verified on D. E extends the accepted ChatWorkflow preimage; separately inventoried workspace drift."
+      },
+      {
+        "id": 3,
+        "status": "PASS",
+        "evidence": "Original responsibility boundaries plus scoped graph, history and test-contract changes."
+      },
+      {
+        "id": 4,
+        "status": "PARTIAL",
+        "evidence": "D에서 실제 SOL이 정확한 간선을 인용한 사실과 E에서 검증기 근거 유실을 수정한 사실은 확인했다. E의 동일 실요청에서 그 인용이 최종 근거 문장과 이력까지 유지되는 마지막 기준은 부분 검증이다."
+      },
+      {
+        "id": 5,
+        "status": "PASS",
+        "evidence": "Inherited paired depth/anchor experiments and bounded D19 results preserved."
+      },
+      {
+        "id": 6,
+        "status": "PASS_SCOPED",
+        "evidence": "Two normal local users on D. Prior hosted adapter on B, C/D adapter bytes; browser-to-hosted NOT_RUN."
+      },
+      {
+        "id": 7,
+        "status": "PASS",
+        "evidence": "Strict SOL route and original provider policies preserved; restrictions classified per attempt."
+      },
+      {
+        "id": 8,
+        "status": "PASS_SCOPED",
+        "evidence": "D selected Gradle 356+294/650, exits 0; E source build 748/748 exit 0; sealed E with frozen D tests 650/650 exit 0 and current 45 classes 747/748 exit 1; same failing current assertion on D. Whole-repository Gradle NOT_RUN."
+      },
+      {
+        "id": 9,
+        "status": "PASS",
+        "evidence": "Scoped forward/reverse patch replay; foreign source bytes excluded from the packaged delta. No remote publication."
+      },
+      {
+        "id": 10,
+        "status": "PASS_SCOPED",
+        "evidence": "review/REVIEW.ko.md"
+      },
+      {
+        "id": 11,
+        "status": "PASS",
+        "evidence": "Local verdict only, promotion held."
+      },
+      {
+        "id": 12,
+        "status": "PASS_SCOPED",
+        "evidence": "11-file C→D and 12-file C→E patches, checksummed receipt bundle, sealed binaries and scoped rerun tools."
+      }
+    ],
+    "passed": 11,
+    "total": 12,
+    "runtime": {
+      "graphPass": false,
+      "graphSummary": "D에서 실제 SOL이 정확한 간선을 인용한 사실과 E에서 검증기 근거 유실을 수정한 사실은 확인했다. E의 동일 실요청에서 그 인용이 최종 근거 문장과 이력까지 유지되는 마지막 기준은 부분 검증이다.",
+      "narrative": "같은 요청에서 D #118은 두 간선과 자재를 V3로 모델에 전달했고, 실제 모델이 중간 등록부와 자재를 쓰며 V3를 인용했다. 검증기 입력에서도 해당 인용이 관측됐지만 검증기 출력에서 관련 문장과 표지가 떨어졌다. E는 검증기에 전달하는 근거를 고쳤고 원래 검증 기준을 유지했다. E #121과 #122는 목표 행을 각각 압축과 검색 단계에서 잃었다. 이 실행의 결과를 합쳐 실모델 최종 성공으로 집계하지 않았다. [D 원본 단계별 독립 판정](../../../var/astra-final-20261208/review/graph-118-independent.json) · [E 독립 판정](../../../var/astra-final-20261208/review/e-runtime-121-122-independent.json)",
+      "joined": "runtime/graph-candidate-joined-122.json",
+      "candidateE": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+      "independentReview": "review/REVIEW.ko.md",
+      "gradleSummary": "D selected Gradle 356+294/650, exits 0; E source build 748/748 exit 0; sealed E with frozen D tests 650/650 exit 0 and current 45 classes 747/748 exit 1; same failing current assertion on D. Whole-repository Gradle NOT_RUN.",
+      "receiptsE": {
+        "seal": "verifier-e/release/seal.json",
+        "actualBrowserControl": "accounts-e/acceptance.json",
+        "readOnlyHostedE2E": "NOT_RUN",
+        "currentSealedTests": "verifier-e/release/exact-all-45-receipt.json",
+        "historicalSealedTests": "verifier-e/release/inherited-d-44-on-sealed-e-receipt.json",
+        "sameTestDversusE": "verifier-e/release/controller-d-e-comparison.json",
+        "sourceBuildGradle": "verifier-e/astra1208e2/test-receipt.json",
+        "positiveComponent": "edges/verify-118/packaged-e.json",
+        "independentComponent": "review/e-component-independent.json",
+        "independentJunit": "review/e-junit-independent.json"
+      },
+      "generatedQuestionControl": 113,
+      "sameCorpusGraphToggleLocal": [
+        206,
+        207
+      ],
+      "sameQuestionSameCorpusRealSolGraphToggle": "NOT_RUN",
+      "demonstratedDPositive": 118,
+      "incompleteEReceipts": [
+        120,
+        121,
+        122
+      ],
+      "offlineControlledCondition": {
+        "run": 209,
+        "newRealSolFollowup": 123,
+        "outboundRequests": 0,
+        "sameRequest": "fa1e00dcde10",
+        "firstMissing": "exact oriented pair and expected original/revision not in either 12-hit result",
+        "pressure": "12/6920 to 5/2897",
+        "receipt": "normal-e/graph-diagnostic-joined-209.json"
+      },
+      "adjudicatedBy": [
+        "Astra",
+        "SOL-05"
+      ],
+      "resumeWhen": "같은 정상 요청에서 승인된 시작점의 실제 두 간선과 원본 리비전·청크가 조회 및 기본 압축을 통과하고, 그 행의 표지가 실제 모델의 해당 주장과 최종 답변·이력까지 일치할 때.",
+      "independentVerdict": "CONDITIONAL_LOCAL_ACCEPTANCE_11_OF_12",
+      "unscopedActions": {
+        "productionDeployment": 0,
+        "remoteGitWrites": 0,
+        "newHostedResources": 0
+      }
+    },
+    "productionPromotion": "HOLD"
+  },
+  "gradle": [
+    {
+      "phase": "focused",
+      "executionScope": "explicit local offline Gradle class selectors",
+      "fullRepositoryTest": "NOT_RUN",
+      "gradleExit": 0,
+      "expectedClasses": 2,
+      "allSelectorSuitesPresent": true,
+      "aggregate": {
+        "classes": 2,
+        "passed": 13,
+        "tests": 13,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "javaAndGradleSourceBefore": {
+        "sha256": "d26475e483145ef1ee625932d91d52d1af615d73987ecc1cd56fa87d0e6b6e37",
+        "files": 2491
+      },
+      "javaAndGradleSourceAfter": {
+        "sha256": "d26475e483145ef1ee625932d91d52d1af615d73987ecc1cd56fa87d0e6b6e37",
+        "files": 2491
+      },
+      "javaAndGradleSourceStable": true,
+      "inheritedSelectorTotals": {
+        "classes": 1,
+        "passed": 9,
+        "tests": 9,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "addedSelectorTotals": {
+        "classes": 1,
+        "passed": 4,
+        "tests": 4,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "failures": [],
+      "suites": [
+        {
+          "name": "com.example.lms.gptsearch.decision.ConstraintBasedDynamicRoutingTest",
+          "shortName": "ConstraintBasedDynamicRoutingTest",
+          "xmlSha256": "e23d2b4e128914f7f94752ec8951499e79a3d504b72e8c2e0cc5c83ab084831a",
+          "tests": 9,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatRagOnlyRetrievalStepTest",
+          "shortName": "ChatRagOnlyRetrievalStepTest",
+          "xmlSha256": "ae2cdd991bf8fa3818f8422cd5819453f8cff95769e9464ead87e1618a5233bd",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        }
+      ],
+      "verdict": "PASS"
+    },
+    {
+      "phase": "broad",
+      "executionScope": "explicit local offline Gradle class selectors",
+      "fullRepositoryTest": "NOT_RUN",
+      "gradleExit": 1,
+      "expectedClasses": 41,
+      "allSelectorSuitesPresent": true,
+      "aggregate": {
+        "classes": 41,
+        "passed": 354,
+        "tests": 355,
+        "skipped": 0,
+        "failures": 1,
+        "errors": 0
+      },
+      "javaAndGradleSourceBefore": {
+        "sha256": "6c7668a7c2ac3c47d56d0911ed68c74bbed594da597b0362763885875b36cf9f",
+        "files": 2492
+      },
+      "javaAndGradleSourceAfter": {
+        "sha256": "6c7668a7c2ac3c47d56d0911ed68c74bbed594da597b0362763885875b36cf9f",
+        "files": 2492
+      },
+      "javaAndGradleSourceStable": true,
+      "inheritedSelectorTotals": {
+        "classes": 34,
+        "passed": 304,
+        "tests": 304,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "addedSelectorTotals": {
+        "classes": 7,
+        "passed": 50,
+        "tests": 51,
+        "skipped": 0,
+        "failures": 1,
+        "errors": 0
+      },
+      "failures": [
+        {
+          "class": "com.example.lms.service.ChatInitialEvidencePipelineTest",
+          "method": "ragOnlyRetrievalFeedsTheSameMetadataIntoRanking()",
+          "type": "org.opentest4j.AssertionFailedError"
+        }
+      ],
+      "suites": [
+        {
+          "name": "ai.abandonware.nova.orch.compress.DynamicContextCompressorFollowUpTest",
+          "shortName": "DynamicContextCompressorFollowUpTest",
+          "xmlSha256": "be6c5d1151e30e487d5339e3dec4a97069b6bd6b53115fa4880c7a9fdf345f44",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "ai.abandonware.nova.orch.failpattern.aop.RetrievalOrderFeedbackIsolationTest",
+          "shortName": "RetrievalOrderFeedbackIsolationTest",
+          "xmlSha256": "71141e1f4f18586c38251534ffca0b191c9d8500708df98cf42eee727111dbe8",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.MultiAgentControllerTest",
+          "shortName": "MultiAgentControllerTest",
+          "xmlSha256": "223b7f56a8d55ea0848f8984d351ef4fa318dfd9a5bff41edeba3a2999f8bb35",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.MultiAgentRunServiceTest",
+          "shortName": "MultiAgentRunServiceTest",
+          "xmlSha256": "7642383a172cfacdca38e8b94725834381cfabc005e8bec107ef3c9c08529ec7",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.ProductAgentSecurityContractTest",
+          "shortName": "ProductAgentSecurityContractTest",
+          "xmlSha256": "f616605c74c4d683a054d1ab96efb6054ab8429f508adaedd406ea898559a79f",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.PromptAgentTest",
+          "shortName": "PromptAgentTest",
+          "xmlSha256": "6c4b84161c7d8b47d7f625c2c3b6abb6a3128ffbc4009df60e1643330015fbe5",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatApiControllerDynamicRoutingTest",
+          "shortName": "ChatApiControllerDynamicRoutingTest",
+          "xmlSha256": "44ae362b16c2f482478e553e9296f10827165c98a70180932b0f117b20fb0c2d",
+          "tests": 17,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+          "shortName": "ChatApiControllerEvidenceIntegrityTest",
+          "xmlSha256": "5392840c090133dbfd0871064d42ac0d4eed6f10ed18c9d9833069e174d9a24d",
+          "tests": 11,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatApiMobileRestoreAndSearchFlagTest",
+          "shortName": "ChatApiMobileRestoreAndSearchFlagTest",
+          "xmlSha256": "f68996c4bd6ab23c9d134614977be88c635a97ed04b5d63c1e86d2f030d27628",
+          "tests": 17,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatHarmonyCitationPublicationTest",
+          "shortName": "ChatHarmonyCitationPublicationTest",
+          "xmlSha256": "3b4fa9748c2f8b92ef90803bf5e3be5f642ccb82c7efe4e1a88e547b041e757d",
+          "tests": 31,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatStreamTerminalLifecycleTest",
+          "shortName": "ChatStreamTerminalLifecycleTest",
+          "xmlSha256": "9d1ad55ba9a93ae976ee83c28b1a2615a37cff3d21cb9b1549cecf0a7086ae16",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.DirectiveApiSseRestoreT08T11T12Test",
+          "shortName": "DirectiveApiSseRestoreT08T11T12Test",
+          "xmlSha256": "e0a0be3c472dba9510be89060d257bac219d4e496c175492740a98987cd06254",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.cfvm.CfvmFailureRecoveryHandlerTest",
+          "shortName": "CfvmFailureRecoveryHandlerTest",
+          "xmlSha256": "87e6e78f1780dfb86ab08f3fb05af2d6ecaeda7cf6396936ba7d1efdcb845c6b",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.cfvm.CfvmRawTileBuilderTest",
+          "shortName": "CfvmRawTileBuilderTest",
+          "xmlSha256": "0ee8646a2fe331a2dddb780338568f4a0a449757e50484f4d4f29fc07f5ca508",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.dto.AnswerExecutionTraceDynamicRouteTest",
+          "shortName": "AnswerExecutionTraceDynamicRouteTest",
+          "xmlSha256": "79d67ca6be7b46c749e21d1a5276eb94427d3bfea3cafff0b14c39975c516ec8",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.dto.AnswerExecutionTraceSearchProjectionTest",
+          "shortName": "AnswerExecutionTraceSearchProjectionTest",
+          "xmlSha256": "cb1ab225af8a8320aebc59908caf19453b0872e14d47ecdd9ef1b8e7c633afa3",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.AdaptiveRoutingV2IntegrationTest",
+          "shortName": "AdaptiveRoutingV2IntegrationTest",
+          "xmlSha256": "1e6448b9c66c270594e18995f93a775233dfbf3c87de26d01a1d3ecf64f94198",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.ConstraintBasedDynamicRoutingTest",
+          "shortName": "ConstraintBasedDynamicRoutingTest",
+          "xmlSha256": "85689948ac218b83a723ddb8ff107e27ca2051464940d57857e82c515fd5899e",
+          "tests": 9,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.DynamicRagRouteSafetyContractTest",
+          "shortName": "DynamicRagRouteSafetyContractTest",
+          "xmlSha256": "328dea8c38cec323c900e9d8757bcdb3b45fe2c16636b6712108d80d9dc9387c",
+          "tests": 19,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.SearchDecisionServiceTest",
+          "shortName": "SearchDecisionServiceTest",
+          "xmlSha256": "b117965d66f3d7a7e6946f8b0d41fafa97cd7e36a6ddadd42421e0de22b5d278",
+          "tests": 18,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+          "shortName": "StandardPromptBuilderEvidenceTest",
+          "xmlSha256": "070ae2156b7ae7d1b1aed1ed4a298295bb631e40db668e2ee1742dbb2b9c3b5f",
+          "tests": 11,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.prompt.StandardPromptBuilderIdentityFallbackTest",
+          "shortName": "StandardPromptBuilderIdentityFallbackTest",
+          "xmlSha256": "2391b29de1ee95c4590b19a2d825fd321d1f37d7bfbe97ad56be3c9c601116b2",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.prompt.StandardPromptBuilderNonCitableContextTest",
+          "shortName": "StandardPromptBuilderNonCitableContextTest",
+          "xmlSha256": "b389dc2ae8018e2868eb8ff7aa4945aa206a99b79b66e8600c0d77cbbda65306",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatGraphDocumentFollowUpTest",
+          "shortName": "ChatGraphDocumentFollowUpTest",
+          "xmlSha256": "68e9b96b507915ef7005e783df575494fb085b4917f4dfdeeee5b5c637650bc8",
+          "tests": 1,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatInitialEvidencePipelineTest",
+          "shortName": "ChatInitialEvidencePipelineTest",
+          "xmlSha256": "b43271f2d48760d43bf4cb62322acf3994b6ba642476d75f36b306f32fdaccff",
+          "tests": 8,
+          "skipped": 0,
+          "failures": 1,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatModelCatalogSol62PriorityTest",
+          "shortName": "ChatModelCatalogSol62PriorityTest",
+          "xmlSha256": "4ef9121a65bf9a21c6be70a6916692d22775d04c245d2aa1ba7c8502dc660931",
+          "tests": 14,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatPreparedRelationReplayTest",
+          "shortName": "ChatPreparedRelationReplayTest",
+          "xmlSha256": "063b66bc8cd59df4015185570183a328a232276bc5f811db76ffe3c48f7d7207",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatPromptContextStepTest",
+          "shortName": "ChatPromptContextStepTest",
+          "xmlSha256": "578563aade23c0098f6e8a33b4d55c8c42f52f674958ee4cc69a0e7717c9ecc6",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatRagOnlyRetrievalStepTest",
+          "shortName": "ChatRagOnlyRetrievalStepTest",
+          "xmlSha256": "b588322b491db26d40e178c6137069ed3f5bf2b700b97153354e046af5bb979b",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatWebRetrievalStepTest",
+          "shortName": "ChatWebRetrievalStepTest",
+          "xmlSha256": "c34d974f67dd312717da5da3777e558943b3d5d14d0b120d0ccb5bf74690c869",
+          "tests": 36,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatWorkflowCitationLaneReleaseTest",
+          "shortName": "ChatWorkflowCitationLaneReleaseTest",
+          "xmlSha256": "59187f7a65f0e5320b2f7b4047b093e988e759617d68d799d9067a53b377bc1e",
+          "tests": 9,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatWorkflowIdentityReleaseTest",
+          "shortName": "ChatWorkflowIdentityReleaseTest",
+          "xmlSha256": "2218eb69ee0c20de50446e01b5768892309923c520e5f324826eed9355620165",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.DynamicRagEndToEndMatrixTest",
+          "shortName": "DynamicRagEndToEndMatrixTest",
+          "xmlSha256": "85e7dc64225524a87d883b7a987d3295101b596749539703e0d6565bff1316fe",
+          "tests": 24,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest",
+          "shortName": "ConditionalGuardAndSelfAskTest",
+          "xmlSha256": "511699d402f0b081243dc733732057011f1bc2d39a64906e23a47c2cc4cd592a",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.graph.AuthorizedGraphChunkProvenanceTest",
+          "shortName": "AuthorizedGraphChunkProvenanceTest",
+          "xmlSha256": "9c36aaf7a5b71b6237f1d5b1769edaa6352eeea829cd1c7f07f71101395624b0",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.graph.GraphScopeReloadTest",
+          "shortName": "GraphScopeReloadTest",
+          "xmlSha256": "09dc85dd6a161d157180614d007377365948fb582b1dba158aa88b1aa067cd9f",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.handler.DynamicRetrievalChainSelectiveKgTest",
+          "shortName": "DynamicRetrievalChainSelectiveKgTest",
+          "xmlSha256": "d321fe29ac8ffb36870153f73686ed76b51732a6b5d7963a8b5ec5e208237d24",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.HybridGraphNaturalQueryTest",
+          "shortName": "HybridGraphNaturalQueryTest",
+          "xmlSha256": "626ba70af952d442de2588f56f66c5cc68c4e96e8401eb7be66047013ecf4aa0",
+          "tests": 21,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.SelfAskEvidenceConflictTest",
+          "shortName": "SelfAskEvidenceConflictTest",
+          "xmlSha256": "d3446e1fcabdfb2516ceac9eb0755d6c4f4ed1432f46693e30f0bcd8b40d8afe",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.trace.SafeRedactorCheckpointSerializationTest",
+          "shortName": "SafeRedactorCheckpointSerializationTest",
+          "xmlSha256": "7aa5de3f0f8de5ba00830c527ac9f2d9addefb7dc2289844686492e28a90d23d",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.vector.EmbeddingStoreProducerFingerprintTest",
+          "shortName": "EmbeddingStoreProducerFingerprintTest",
+          "xmlSha256": "465d99a3cf7797167ef818c2f8334edef0ff085a9f2f797ec5c8e9e2953615e5",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        }
+      ],
+      "verdict": "FAIL"
+    },
+    {
+      "phase": "post-ranking",
+      "executionScope": "explicit local offline Gradle class selectors",
+      "fullRepositoryTest": "NOT_RUN",
+      "gradleExit": 0,
+      "expectedClasses": 41,
+      "allSelectorSuitesPresent": true,
+      "aggregate": {
+        "classes": 41,
+        "passed": 356,
+        "tests": 356,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "javaAndGradleSourceBefore": {
+        "sha256": "e17cc2f4e9102ff08a37caa2dad12a5c4c5e1354a214f66b332e0e19922d4847",
+        "files": 2492
+      },
+      "javaAndGradleSourceAfter": {
+        "sha256": "e17cc2f4e9102ff08a37caa2dad12a5c4c5e1354a214f66b332e0e19922d4847",
+        "files": 2492
+      },
+      "javaAndGradleSourceStable": true,
+      "inheritedSelectorTotals": {
+        "classes": 34,
+        "passed": 304,
+        "tests": 304,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "addedSelectorTotals": {
+        "classes": 7,
+        "passed": 52,
+        "tests": 52,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "failures": [],
+      "suites": [
+        {
+          "name": "ai.abandonware.nova.orch.compress.DynamicContextCompressorFollowUpTest",
+          "shortName": "DynamicContextCompressorFollowUpTest",
+          "xmlSha256": "7f1fe34211c09ce45d3652d417856c41a243f866ae72e693ac508b292f18dd7a",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "ai.abandonware.nova.orch.failpattern.aop.RetrievalOrderFeedbackIsolationTest",
+          "shortName": "RetrievalOrderFeedbackIsolationTest",
+          "xmlSha256": "f2e7e941a578777d4720c66a46d48eac27071d2c4a9d6e27ce4a6a7ec58143b0",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.MultiAgentControllerTest",
+          "shortName": "MultiAgentControllerTest",
+          "xmlSha256": "0295745737bf759dfc280d7d2ee663daaf25f72f370aad80586985ecee399be4",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.MultiAgentRunServiceTest",
+          "shortName": "MultiAgentRunServiceTest",
+          "xmlSha256": "50e3034609687b26be9693f8c1cad09be3e38bfbfea846d3c63b6b78544c7ac6",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.ProductAgentSecurityContractTest",
+          "shortName": "ProductAgentSecurityContractTest",
+          "xmlSha256": "08deebdf0cc23a3834e2e504ee5159ad7b3a61a3108c8583d72ceced6e95c97a",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.agent.roster.PromptAgentTest",
+          "shortName": "PromptAgentTest",
+          "xmlSha256": "8a3cc53f18a5287a677f6965c69c4d5b9e66bffdb09fe93807c5e0ee06bb61be",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatApiControllerDynamicRoutingTest",
+          "shortName": "ChatApiControllerDynamicRoutingTest",
+          "xmlSha256": "1a20bf6e4aceb720d7cd6c4947f44f608acc091b68cb579db2b9044c26731ac4",
+          "tests": 17,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+          "shortName": "ChatApiControllerEvidenceIntegrityTest",
+          "xmlSha256": "ef51787c891dd34f5a9ab25ac9efdde56d6f1be8bac64bc385f7631767f37c6f",
+          "tests": 11,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatApiMobileRestoreAndSearchFlagTest",
+          "shortName": "ChatApiMobileRestoreAndSearchFlagTest",
+          "xmlSha256": "5dd24d4520a4860e635f2b36467d46de87b1af606338fa8111701f477b9c179a",
+          "tests": 17,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatHarmonyCitationPublicationTest",
+          "shortName": "ChatHarmonyCitationPublicationTest",
+          "xmlSha256": "c88304fd9f770f685d921869f5f1c69bff2e8e30a5de7665ba1d37f0bc0e7524",
+          "tests": 31,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.ChatStreamTerminalLifecycleTest",
+          "shortName": "ChatStreamTerminalLifecycleTest",
+          "xmlSha256": "5638456aaba8752eba8919dddd208a1f0a992f6b7af3b14b61dbc92de15f9f4e",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.api.DirectiveApiSseRestoreT08T11T12Test",
+          "shortName": "DirectiveApiSseRestoreT08T11T12Test",
+          "xmlSha256": "0293092f2dd5b07a61e635a31284d0d46a44febeac7816c9558a54bca45a7ae6",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.cfvm.CfvmFailureRecoveryHandlerTest",
+          "shortName": "CfvmFailureRecoveryHandlerTest",
+          "xmlSha256": "c1e8facf04774a4ceac0126f3fe79f37fb24d24166ad994c42bd7bd3353a6738",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.cfvm.CfvmRawTileBuilderTest",
+          "shortName": "CfvmRawTileBuilderTest",
+          "xmlSha256": "4cbbcb0447da604157bfd99826a31df1039787b8d911488437a058782e342ada",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.dto.AnswerExecutionTraceDynamicRouteTest",
+          "shortName": "AnswerExecutionTraceDynamicRouteTest",
+          "xmlSha256": "6423ad5f0591ffd17b87b897845327f4ab9eaf97099e76725e0f54c2453f0976",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.dto.AnswerExecutionTraceSearchProjectionTest",
+          "shortName": "AnswerExecutionTraceSearchProjectionTest",
+          "xmlSha256": "358332401f4fcfd89347fd97db6bebb9bcd907dcae3f8795c0701350e2a377ce",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.AdaptiveRoutingV2IntegrationTest",
+          "shortName": "AdaptiveRoutingV2IntegrationTest",
+          "xmlSha256": "6908b61daac0e62f9561e582e42ec983fad3e1c8f102606b6da4c9d665dfb848",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.ConstraintBasedDynamicRoutingTest",
+          "shortName": "ConstraintBasedDynamicRoutingTest",
+          "xmlSha256": "2a8b4c90eb452bdfbf9b88a3060ab9000c605f1295e8231475c0a9d59905429b",
+          "tests": 9,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.DynamicRagRouteSafetyContractTest",
+          "shortName": "DynamicRagRouteSafetyContractTest",
+          "xmlSha256": "868506e4aea50ccd32ad5402ffdcafed7a1c34128d3e14fdd99a1aab201ee143",
+          "tests": 19,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.gptsearch.decision.SearchDecisionServiceTest",
+          "shortName": "SearchDecisionServiceTest",
+          "xmlSha256": "8c997b31d06b7e56b630eb4134db28374202b8e5e7047da9aa159c42413df12c",
+          "tests": 18,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+          "shortName": "StandardPromptBuilderEvidenceTest",
+          "xmlSha256": "a261dec6b278b2f95e4686bbe68782191dbb884b0e3c90458982e8f33ff3d703",
+          "tests": 11,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.prompt.StandardPromptBuilderIdentityFallbackTest",
+          "shortName": "StandardPromptBuilderIdentityFallbackTest",
+          "xmlSha256": "692c2e8a81b1523b70ed2b593af8952bdb4776d4b39dca5f931e8fde2ee3d858",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.prompt.StandardPromptBuilderNonCitableContextTest",
+          "shortName": "StandardPromptBuilderNonCitableContextTest",
+          "xmlSha256": "0abc3cbec2438cf72a5679be2672dc1be33a403d789da9ddf27f7c6cd6b93fa9",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatGraphDocumentFollowUpTest",
+          "shortName": "ChatGraphDocumentFollowUpTest",
+          "xmlSha256": "808a16cfbe55b2679ed8c3ace6013279b6e6c84ff732235b700933d9aac9f896",
+          "tests": 1,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatInitialEvidencePipelineTest",
+          "shortName": "ChatInitialEvidencePipelineTest",
+          "xmlSha256": "ec863e58b97875ce28c4977330ea75e6bb4b801d287bdff9054c236b1bba34c6",
+          "tests": 9,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatModelCatalogSol62PriorityTest",
+          "shortName": "ChatModelCatalogSol62PriorityTest",
+          "xmlSha256": "ea91f6280db8265b27f1027d3d59f727cff53028a492015df99e84e9b5ab3a22",
+          "tests": 14,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatPreparedRelationReplayTest",
+          "shortName": "ChatPreparedRelationReplayTest",
+          "xmlSha256": "4f5b5f407563c7641b2524d8afb5d53e3386365acf3b7a32b488f321f8317f36",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatPromptContextStepTest",
+          "shortName": "ChatPromptContextStepTest",
+          "xmlSha256": "bb6649059d4e1c4e3f474c5f3515143f3d295439ace06279f52bd1ec2a84c195",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatRagOnlyRetrievalStepTest",
+          "shortName": "ChatRagOnlyRetrievalStepTest",
+          "xmlSha256": "1997a00fa904e5719591ce001f9c4d2d84b12cedfe3f83d5ad5ac1dbc3ef4cb8",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatWebRetrievalStepTest",
+          "shortName": "ChatWebRetrievalStepTest",
+          "xmlSha256": "cd6753a39288823d5cdcf91dfd5678a04cd13b6223072a4a299286f510ff1cba",
+          "tests": 36,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatWorkflowCitationLaneReleaseTest",
+          "shortName": "ChatWorkflowCitationLaneReleaseTest",
+          "xmlSha256": "46bb9d118ffb3121b0fe5b4f47d9eb5a93d9dac7de42ab2f9a8360ce59f3d913",
+          "tests": 9,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.ChatWorkflowIdentityReleaseTest",
+          "shortName": "ChatWorkflowIdentityReleaseTest",
+          "xmlSha256": "9d42ecfba32943c31cd4e2e658d8f2616ea33d891a36bed27fc98ce7d1678402",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.DynamicRagEndToEndMatrixTest",
+          "shortName": "DynamicRagEndToEndMatrixTest",
+          "xmlSha256": "b22f04f21882befea3ed6b0431efd486aa379807920c3d633a2a6f3027eccdea",
+          "tests": 24,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest",
+          "shortName": "ConditionalGuardAndSelfAskTest",
+          "xmlSha256": "0ef8c6f62f214e38d0b27e35975225dc6456eb13ee87acfdae0c21d8eeeab166",
+          "tests": 4,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.graph.AuthorizedGraphChunkProvenanceTest",
+          "shortName": "AuthorizedGraphChunkProvenanceTest",
+          "xmlSha256": "225b27021a31a692742f615cc795bf88cb3fe688a9acd731cad4a5bc8ea47053",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.graph.GraphScopeReloadTest",
+          "shortName": "GraphScopeReloadTest",
+          "xmlSha256": "06c733c6c8510e9b93bb0640423b6c70398a9c995a0e7857f3c9d8c0eb73c85d",
+          "tests": 3,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.handler.DynamicRetrievalChainSelectiveKgTest",
+          "shortName": "DynamicRetrievalChainSelectiveKgTest",
+          "xmlSha256": "a0c54b2115c49e70dfc920c53ad5c3c1a3285cc22657d11c77efbd0e39fddfd3",
+          "tests": 5,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.HybridGraphNaturalQueryTest",
+          "shortName": "HybridGraphNaturalQueryTest",
+          "xmlSha256": "cb6460515fd331ca778bfc57e13008f610b079bd55fddd1f14046222da6bdb77",
+          "tests": 21,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.SelfAskEvidenceConflictTest",
+          "shortName": "SelfAskEvidenceConflictTest",
+          "xmlSha256": "3b4c1a90e47b5ca63eb138d51e338fa8ba68d6ce6f996006e21cadfa0f743baa",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.trace.SafeRedactorCheckpointSerializationTest",
+          "shortName": "SafeRedactorCheckpointSerializationTest",
+          "xmlSha256": "770388ed9008a94ce5bca486d76da1c7dac1826dae5f51e6fca6c56ef325e29a",
+          "tests": 2,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.vector.EmbeddingStoreProducerFingerprintTest",
+          "shortName": "EmbeddingStoreProducerFingerprintTest",
+          "xmlSha256": "9fe2a18ddcbeb7316d44d88756086764c564fbd8f43463af77f08f4595dcc64b",
+          "tests": 6,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        }
+      ],
+      "verdict": "PASS"
+    },
+    {
+      "phase": "attribution-final",
+      "executionScope": "explicit local offline Gradle class selectors",
+      "fullRepositoryTest": "NOT_RUN",
+      "gradleExit": 0,
+      "expectedClasses": 3,
+      "allSelectorSuitesPresent": true,
+      "aggregate": {
+        "classes": 3,
+        "passed": 294,
+        "tests": 294,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "javaAndGradleSourceBefore": {
+        "sha256": "e17cc2f4e9102ff08a37caa2dad12a5c4c5e1354a214f66b332e0e19922d4847",
+        "files": 2492
+      },
+      "javaAndGradleSourceAfter": {
+        "sha256": "e17cc2f4e9102ff08a37caa2dad12a5c4c5e1354a214f66b332e0e19922d4847",
+        "files": 2492
+      },
+      "javaAndGradleSourceStable": true,
+      "inheritedSelectorTotals": {
+        "classes": 0,
+        "passed": 0,
+        "tests": 0,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "addedSelectorTotals": {
+        "classes": 3,
+        "passed": 294,
+        "tests": 294,
+        "skipped": 0,
+        "failures": 0,
+        "errors": 0
+      },
+      "failures": [],
+      "suites": [
+        {
+          "name": "com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest",
+          "shortName": "ChatWorkflowFinalVerificationReleaseGateTest",
+          "xmlSha256": "077c46069291528623d4e8e63ba48b3d7effce7d7f6576ca8c2e77cfb47c5bee",
+          "tests": 282,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.RagEvidenceAttributionLineageTest",
+          "shortName": "RagEvidenceAttributionLineageTest",
+          "xmlSha256": "9dfc0a8c396c9ef0a1b995538a6dca7aed7f80f6cad929a3d165a8b5c1b3c19f",
+          "tests": 11,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        },
+        {
+          "name": "com.example.lms.service.rag.RagEvidenceAttributionServiceTest",
+          "shortName": "RagEvidenceAttributionServiceTest",
+          "xmlSha256": "f97c029f681debcc14ce0135ee8b00e10cd98d2270afa914c46bb8b575b0b7e1",
+          "tests": 1,
+          "skipped": 0,
+          "failures": 0,
+          "errors": 0
+        }
+      ],
+      "verdict": "PASS"
+    },
+    {
+      "verdict": "PASS",
+      "classes": 44,
+      "passed": 650,
+      "tests": 650,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "fullRepositoryTest": "NOT_RUN",
+      "sourceFingerprint": {
+        "sha256": "e17cc2f4e9102ff08a37caa2dad12a5c4c5e1354a214f66b332e0e19922d4847",
+        "files": 2492
+      },
+      "sourceFingerprintScope": [
+        "main/java/**/*.java",
+        "src/test/java/**/*.java",
+        "build.gradle.kts",
+        "settings.gradle.kts"
+      ],
+      "receipts": [
+        "post-ranking.json",
+        "attribution-final.json"
+      ]
+    }
+  ],
+  "packAndDependencyPurityExit": 0,
+  "protectedSettingsChecksExit": 0,
+  "sourceEvaluator": {
+    "cases": 37,
+    "exit": 0
+  },
+  "packagedEdgeTest": {
+    "boltPort": 58936,
+    "candidateJarSha256": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+    "proofExit": 0,
+    "orderedEdgeAndOriginMatched": true,
+    "parallelEdges": 2,
+    "multiChunkMergePreserved": true,
+    "legacyPartialReplayWithheldWitness": true,
+    "foreignScopeDenials": 3,
+    "orderedTwoHopWithReverseTraversal": true,
+    "originOverflowWithheldWitness": true,
+    "clippedPathWithheldWitness": true,
+    "sealNegativeControls": 4,
+    "packagedProductClasses": true,
+    "typedCitationCodecFromStoredEdges": true,
+    "ownedProcessExited": true
+  },
+  "packagedCompressionAndPersist": {
+    "candidateSha256": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+    "candidate": "var/astra-final-20261208/build/astra1208d/root/libs/src111_merge15.jar",
+    "packagedProductOnly": true,
+    "productOverlayCompiled": false,
+    "candidateShaVerifiedBeforeAndAfterEachSuite": true,
+    "providerCalls": 0,
+    "pressure": {
+      "status": "PASS",
+      "targetChars": 5200,
+      "pressureThreshold": 0.55,
+      "inputUniqueChunks": 15,
+      "inputUniqueChars": 5970,
+      "inputDuplicateCopies": 1,
+      "outputChunks": 5,
+      "reason": "prompt_overflow",
+      "noCrossOriginMerge": true,
+      "exactPreparedPromptEdgeBinding": true,
+      "marker": "V1",
+      "kind": "KG",
+      "logSha256": "7e6ca66554ec131f15378099b53b8da4ace0c63f6fd3f120a2a1327537a80879"
+    },
+    "downstream": {
+      "status": "PASS",
+      "positiveVerified": true,
+      "negativeRowsPreservedWithoutWitnesses": 5,
+      "historicalBytes": 3565,
+      "legacyOrdinaryOversizeRejected": true,
+      "mixedInnerBytes": 19829,
+      "mixedRestoredRows": 9,
+      "mixedWitnessedRows": 8,
+      "fullMessageRestoredRows": 16,
+      "fullMessageWitnessedRows": 7,
+      "fullMessageOuterChars": 33771,
+      "historyDispatchExact": true,
+      "logSha256": "1190684b1d5ca32516918d01783d425eeb14861ed8c956d0345bb2b2f357f073"
+    },
+    "browserPressurePilot": {
+      "status": "NOT_OBSERVED",
+      "runIds": [
+        105,
+        106
+      ],
+      "httpStatuses": [
+        500,
+        500
+      ],
+      "sameRequestCompressionMeasurements": 0,
+      "separateDirectProbeVectorRawMatches": 20,
+      "separateDirectProbeVectorKeptMatches": 5,
+      "publicUltraPreferenceRecognizedByVerbosityDetector": false
+    }
+  },
+  "twoUsers": {
+    "checks": {
+      "boundFinalJarAndCleanup": true,
+      "twoDistinctRoleUserSessions": true,
+      "twoAgentMergeWithCsrfAndTypedInputRejection": true,
+      "twoExactAndTokenlessChatCancelResults": true,
+      "loopbackFixtureTraffic": true,
+      "twoOwnedAttachmentMaterialsRendered": true,
+      "twoOwnedAttachmentSourceRevisionsRestored": true
+    },
+    "passed": 7,
+    "total": 7
+  },
+  "userFixtureLimitations": [
+    "answer judge unavailable for synthetic two-user case",
+    "separate detail snapshot endpoint 404"
+  ],
+  "pinecone": {
+    "hostedExecution": "B",
+    "classEqualityEvidence": {
+      "candidateC": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+      "candidateD": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+      "identicalClasses": [
+        {
+          "class": "com/example/lms/service/vector/PineconeVectorStoreAdapter$1.class",
+          "sha256": "18d01c0aa2c1ea3e1dae7cf319f17247ce9dfab07ebe9310a0c8746f1a43c410"
+        },
+        {
+          "class": "com/example/lms/service/vector/PineconeVectorStoreAdapter.class",
+          "sha256": "ebb8cb7f5d5e84371eded01e5c84dad7a141fb10dc48e8dbad2c8b3cbec6113c"
+        },
+        {
+          "class": "com/example/lms/service/rag/graph/GeneralGraphVectorGate.class",
+          "sha256": "e7b11d9b35e38b5181329d256dce22fd1f84f246485d0f1652fa5ffdb39a369e"
+        }
+      ],
+      "remoteCalls": 0
+    },
+    "browserToHostedC": "NOT_RUN",
+    "browserToHostedD": "NOT_RUN",
+    "browserToHostedE": "NOT_RUN",
+    "newRemoteResources": 0
+  },
+  "deployment": "HOLD",
+  "github": "no publication",
+  "candidateE": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+  "sourceFilesE": {
+    "base": "C to E",
+    "additionsOnD": [
+      "main/java/com/example/lms/service/ChatWorkflow.java"
+    ],
+    "deltaOnD": "verifier-path.patch",
+    "patchSha256": "b2e14b000e50cdbfc1a118266afcb5410cbba429c61a8c171cb8a2a009f18b05",
+    "DdeltaSha256": "03fea9c4439bcd6343ed99e84ef81022349b4691fdfa0e44c5d06a40cd8c70b8",
+    "files": {
+      "src/test/java/com/example/lms/gptsearch/decision/ConstraintBasedDynamicRoutingTest.java": {
+        "before": "2087ad8f3bb67e028e5bb5ec153be184b393a4f979bbbadf643e91b278a077ef",
+        "after": "90a9867d05e1396b0fef4189d282a792e3c3087293989682c7ab8866e67690ef"
+      },
+      "src/test/java/com/example/lms/service/ChatRagOnlyRetrievalStepTest.java": {
+        "before": "1fd73f1ce0f97e7d7493ad2e788116f7a72508e9fa0b11cab0a37e159fffaeff",
+        "after": "29da9b2d1578fc81ac068941769e3381ec0517a881d53ffd62012cd3a4506b48"
+      },
+      "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+        "before": "d81c0341c613dc5c863aea204698c6deba2a9a3b0659135544e9311bd2a81ed4",
+        "after": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+      },
+      "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+        "before": "27109b66d1a235af937a374ff87e859e3e0c25e57bb44ade84461dbc03155da1",
+        "after": "521b49c48074a0e979fe0fd914e50517750ca70f6324ac9cf8096b7795e8f470"
+      },
+      "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+        "before": "21937ea6592c260dd9e66d270ee9f067dc5451b26a204430955c1dac7868a7dc",
+        "after": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+      },
+      "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+        "before": null,
+        "after": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241"
+      },
+      "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+        "before": "8e94dc0975d9aa26753a0a024e9cf3de8db3c76f7c444a2583d973a4cb78f12d",
+        "after": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+      },
+      "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+        "before": "4e82657bcd7cbf385ad5082c1a76db873bee14fff1f0d60a08daf51e0f405773",
+        "after": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+      },
+      "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+        "before": "73c6f0e6d6f796794eaa07ad7fb14768fb7e010ce010d687dac9f13e53700eff",
+        "after": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+      },
+      "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+        "before": "5597cd890ce71718a4d26dbe6a22b8d0c0366982fb4d49789ca4df7db769a2c5",
+        "after": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+      },
+      "src/test/java/com/example/lms/service/ChatInitialEvidencePipelineTest.java": {
+        "before": "b5ad4ecd314249d5fe030bfc9acb5c99ec40e73f40f6bfac5ae26c9dd5a36f95",
+        "after": "904c0c4ba43bf14ecf367b48ef6c5770272d1dc6d702a047aac6245ad48a7f81"
+      },
+      "main/java/com/example/lms/service/ChatWorkflow.java": {
+        "before": "289f84560d4b3d36c57613ea556f3a9f418dc4f1bc420dad29a23fa389c7c882",
+        "after": "941e61d8dd0f76533a5af8b725b450651304a3097875b61e1407abebb70c7535"
+      }
+    },
+    "forwardReplay": 0,
+    "reverseReplay": 0,
+    "preimages": 12,
+    "postimages": 12,
+    "priorPreservation": {
+      "distinct": 25,
+      "currentTreeByteIdentical": 22,
+      "additiveFiles": [
+        "main/java/com/example/lms/service/ChatWorkflow.java"
+      ],
+      "otherWorkspaceDrift": {
+        "README.md": {
+          "accepted": "4cad1d20007a4ec335dd5c976a1f50d939882ad80dfff1ab422fefa14e511e7d",
+          "observed": "8f94ece7c334931b95bdebf58c1e0e401f2a56acef8f9c13e6193d5921b05782"
+        },
+        "main/java/com/example/lms/api/ChatApiController.java": {
+          "accepted": "edf16570ef636d1bede30df98885955a0190bbfa16c8269b2129c1940a0f5fb4",
+          "observed": "1ca0a1a755777a8516eb3a2e79aa2653580cb146e7269be0cffaf359f847e2d1"
+        }
+      },
+      "outsideFilesTouched": 0,
+      "reversalRecoversPriorHash": "289f84560d4b3d36c57613ea556f3a9f418dc4f1bc420dad29a23fa389c7c882",
+      "binaryCheck": "independent D-to-E entry comparison"
+    }
+  },
+  "evidenceE": {
+    "seal": "verifier-e/release/seal.json",
+    "actualBrowserControl": "accounts-e/acceptance.json",
+    "readOnlyHostedE2E": "NOT_RUN",
+    "currentSealedTests": "verifier-e/release/exact-all-45-receipt.json",
+    "historicalSealedTests": "verifier-e/release/inherited-d-44-on-sealed-e-receipt.json",
+    "sameTestDversusE": "verifier-e/release/controller-d-e-comparison.json",
+    "sourceBuildGradle": "verifier-e/astra1208e2/test-receipt.json",
+    "positiveComponent": "edges/verify-118/packaged-e.json",
+    "independentComponent": "review/e-component-independent.json",
+    "independentJunit": "review/e-junit-independent.json"
+  },
+  "twoUsersE": {
+    "checks": {
+      "boundFinalJarAndCleanup": true,
+      "twoDistinctRoleUserSessions": true,
+      "twoAgentMergeWithCsrfAndTypedInputRejection": true,
+      "twoExactAndTokenlessChatCancelResults": true,
+      "loopbackFixtureTraffic": true,
+      "twoOwnedAttachmentMaterialsRendered": true,
+      "twoOwnedAttachmentSourceRevisionsRestored": true
+    },
+    "passed": 7,
+    "total": 7
+  },
+  "eSealedComponent": {
+    "crowdedWholePathWithheld": true,
+    "verifierHasCompletePath": true,
+    "foreignScopeAndEpochControlsPassed": 3,
+    "overlengthPathWithheld": true,
+    "forgedUnadmittedDuplicateControlsPassed": 3,
+    "verifierHasOriginalMaterial": true,
+    "verifierHasV1": true,
+    "noRawIdsOrSealInContext": true,
+    "promotedWitnessHops": 2,
+    "legacyOriginalUnchanged": true,
+    "draftEvidenceHasCompletePath": true,
+    "unsafeTrailerRejected": true,
+    "productClassOrigin": "E BOOT-INF/classes",
+    "laterVectorAndDocumentByteEquivalentWhenCrowded": true,
+    "candidateSHA256": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+    "exitCode": 0,
+    "unchangedVerifierClasses": 23,
+    "unchangedNegativeFixtures": [
+      "substantiveVerificationFailuresMaintainStrictRejection",
+      "conditionalFallbackBlocksFabricatedNumbersHighRiskRumorDomainsAndNearDuplicates",
+      "sol5CounterexamplesSubstringNumberPolaritySameUrlAndPresentationProjectionAreClosed"
+    ],
+    "negativeFixtureExitCode": 0
+  },
+  "eIndependentPackageReview": {
+    "source": "main/java/com/example/lms/service/ChatWorkflow.java",
+    "preimage": "289f84560d4b3d36c57613ea556f3a9f418dc4f1bc420dad29a23fa389c7c882",
+    "postimage": "941e61d8dd0f76533a5af8b725b450651304a3097875b61e1407abebb70c7535",
+    "patchSha256": "f561e4d5c8cfd2d1fac6e2e70fb44fdb303fcba1a3974415998ead915dea77a2",
+    "forwardCheck": 0,
+    "apply": 0,
+    "reverseCheck": 0,
+    "candidateD": "d930998002a71fc7cb4b17731afd7e4f4e07751721edf542f59741f3b1ac04d1",
+    "candidateE": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+    "entriesD": 5010,
+    "entriesE": 5011,
+    "changedEntries": [
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$1.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$1EvidenceRow.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$2.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$CitableAliasQuery.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$CitableAliasSearch.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$ClientCancellationException.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$EvidenceReleaseState.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$ExactFieldValue.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$ExactRecentHistoryValue.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$FinalVerificationReleaseDecision.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$LaneOutcome.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$LiteEvidence.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$LlmCallSuccess.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$PublicDraftRecovery.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$RecommendationEvidenceGap.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$RetrievalExecution.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$RetrievalLaneReceipts.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$RetrievalReleaseContract.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$SubsystemState.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$VerifierGraphNote.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow$WebEvidenceSupplier.class",
+      "BOOT-INF/classes/com/example/lms/service/ChatWorkflow.class"
+    ],
+    "generatedMetadata": {
+      "unchanged": true
+    }
+  }
+}

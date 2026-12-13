@@ -71,3 +71,23 @@ def test_coordinator_claim_blocks_commander_run(tmp_path):
         provider="grok", access="edit", allowed_paths=["scripts/shared.py"], store_dir=store_dir,
     )
     assert res["ok"] is False and res["reason"] == "coordinator_claim_overlap"
+
+
+def test_corrupt_ledger_fails_closed(tmp_path):
+    store_dir = tmp_path / "coord"
+    store_dir.mkdir(parents=True)
+    (store_dir / "commander-runs.json").write_text("{corrupt", encoding="utf-8")
+    res = guard.begin_commander_run(
+        work_identity="wid-corrupt", run_id="agy-corrupt", commander="antigravity",
+        provider="grok", access="read-only", store_dir=store_dir,
+    )
+    assert res["ok"] is False and res["reason"] == "ledger_unreadable"
+    fin = guard.finish_commander_run(run_id="agy-corrupt", state="FAILED", store_dir=store_dir)
+    assert fin["ok"] is False and fin["reason"] == "ledger_unreadable"
+
+    (store_dir / "commander-runs.json").write_text('{"runs":{"fixture":null}}', encoding="utf-8")
+    bad_row = guard.begin_commander_run(
+        work_identity="wid-badrow", run_id="agy-badrow", commander="antigravity",
+        provider="grok", access="read-only", store_dir=store_dir,
+    )
+    assert bad_row["ok"] is False and bad_row["reason"] == "ledger_unreadable"

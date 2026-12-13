@@ -227,6 +227,182 @@ class FactVerifierFollowUpRecoveryTest {
         verifyNoInteractions(classifier, claims);
     }
 
+    @Test
+    void disclosesConflictAndKeepsOnlyTheExactlyBoundSubset() {
+        String question = "What is the exhibition opening date and venue?";
+        String first = "The exhibition opens on January 5.";
+        String url = "https://example.org/schedule";
+        String bound = first + " [W1](" + url + ")";
+        String disputed = "The exhibition takes place in Hall A.";
+        String other = "The exhibition takes place in Hall B.";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, first),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/venue", disputed),
+                "W3", new ClaimVerifierService.WebPassage("https://example.com/venue", other));
+        String context = "[W1] " + first + "\n[W2] " + disputed + "\n[W3] " + other;
+        String draft = bound + "\n\n" + disputed + " [W2]";
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONFLICTING\"}"));
+        var claims = mock(ClaimVerifierService.class);
+        when(claims.verifyOrdinaryAttributedSubset(eq(question), anyString(), eq("answer-model"), anyMap()))
+                .thenAnswer(call -> {
+                    Map<String, ClaimVerifierService.WebPassage> judged = call.getArgument(3);
+                    String candidate = call.getArgument(1);
+                    if (!candidate.contains(bound) || !passages.get("W1").equals(judged.get("W1"))) return null;
+                    return new ClaimVerifierService.VerificationResult(bound, List.of(disputed), true, false, false, true);
+                });
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        var sources = mock(SourceAnalyzerService.class);
+        when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", sources);
+        var result = service.verifyOrdinaryWebSubset(question, context, "", draft, "answer-model", false, passages);
+        var retained = passages.entrySet().stream().map(entry -> new RagEvidenceMetadata(entry.getKey(), "WEB",
+                "Exhibition records", entry.getValue().url(), null, null, null, 1, null, null)).toList();
+
+        assertEquals("CONFLICTING", TraceStore.get("factVerifier.meta.status"));
+        var conflictDisclosed = TraceStore.get("factVerifier.partialConflictDisclosed");
+        assertFalse(result.acceptedForMemory());
+        TraceStore.clear();
+        assertRejectedConflictSubset(service, question, context, draft, Map.of());
+        assertRejectedConflictSubset(service, "투자 판단에 " + question, context, draft, passages);
+        String disproven = "The exhibition opens on March 5.";
+        var contradicting = new java.util.HashMap<>(passages);
+        contradicting.put("W1", new ClaimVerifierService.WebPassage(url, disproven));
+        assertRejectedConflictSubset(service, question, context.replace(first, disproven), draft, contradicting);
+
+        assertTrue(result.attributedRepairAccepted(),
+                "A conflict over the venue must not suppress the independently bound date");
+        assertEquals("partial", result.status());
+        assertTrue(result.outcomeKnown());
+        assertFalse(result.releaseBlocked());
+        assertTrue(result.answer().contains(bound));
+        assertFalse(result.answer().contains("Hall A"));
+        assertFalse(result.answer().contains("Hall B"));
+        assertEquals(true, conflictDisclosed);
+        assertEquals(1L, result.answer().lines().filter(line -> line.contains("Conflicting or speculative statements")).count());
+        assertEquals(List.of("W1"), ChatWorkflow.retainVerifiedSubsetCitations(result.answer(), result.answer(), retained)
+                .stream().map(RagEvidenceMetadata::marker).toList());
+    }
+
+    @Test
+    void releasesConflictSubsetOnlyWhenRequestedFacetsAndTrustedPassagesAreDisjoint() {
+        String exhibitionQuestion = "What is the exhibition opening date and venue?";
+        String openingDate = "The exhibition opens on January 5.";
+        var exhibition = Map.of(
+                "W1", new ClaimVerifierService.WebPassage("https://example.org/schedule", openingDate),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/venue", "The exhibition takes place in Hall A."),
+                "W3", new ClaimVerifierService.WebPassage("https://example.com/venue", "The exhibition takes place in Hall B."));
+        String trialVenue = "The trial venue is Dublin.";
+        var trial = Map.of(
+                "W1", new ClaimVerifierService.WebPassage("https://example.org/trial", trialVenue),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/event", "The event location is Cork."),
+                "W3", new ClaimVerifierService.WebPassage("https://example.com/event", "The event location is Galway."));
+        var competingDate = new java.util.HashMap<>(exhibition);
+        competingDate.put("W4", new ClaimVerifierService.WebPassage("https://example.com/schedule",
+                "The exhibition opens on February 10."));
+
+        assertAll(
+                () -> {
+                    var result = verifyWithTrustedConflict(exhibitionQuestion, exhibition);
+                    assertTrue(result.attributedRepairAccepted());
+                    assertEquals("partial", result.status());
+                    assertFalse(result.acceptedForMemory());
+                    assertTrue(result.answer().contains(openingDate));
+                    assertTrue(result.answer().contains("Conflicting or speculative statements"));
+                    assertFalse(result.answer().contains("Hall A"));
+                    assertFalse(result.answer().contains("Hall B"));
+                },
+                () -> assertTrustedConflictHeld("What is the trial venue?", trial, "Dublin"),
+                () -> assertTrustedConflictHeld("What is the trial venue and event location?", trial, "Dublin"),
+                () -> assertTrustedConflictHeld(exhibitionQuestion, competingDate, "January 5"));
+    }
+
+    @Test
+    void rejectsUncitedTrialConflictWithAnAdditionalPredicateOrNonDateValue() {
+        String question = "What is the trial venue and opening date?";
+        var passages = Map.of(
+                "W1", new ClaimVerifierService.WebPassage("https://example.org/trial", "The trial venue is Dublin."),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/trial", "The trial opening date is Friday."),
+                "W3", new ClaimVerifierService.WebPassage("https://example.com/trial", "The trial opening date is Monday."));
+        var multiClause = new java.util.HashMap<>(passages);
+        multiClause.put("W4", new ClaimVerifierService.WebPassage("https://example.com/schedule",
+                "The trial starts in Cork on Friday."));
+        var wrongValue = new java.util.HashMap<>(passages);
+        wrongValue.put("W4", new ClaimVerifierService.WebPassage("https://example.com/schedule",
+                "The trial opening date is Cork."));
+        var subjectAdjunctPool = Map.of(
+                "W1", new ClaimVerifierService.WebPassage("https://example.org/trial", "The trial venue is Dublin."),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/trial", "The trial within Cork opens on Friday."),
+                "W3", new ClaimVerifierService.WebPassage("https://example.com/trial", "The trial within Cork opens on Monday."));
+        var unqueriedEntityPool = Map.of(
+                "W1", new ClaimVerifierService.WebPassage("https://example.org/trial", "The trial venue is Dublin."),
+                "W2", new ClaimVerifierService.WebPassage("https://example.net/trial", "The Cork trial opening date is Friday."),
+                "W3", new ClaimVerifierService.WebPassage("https://example.com/trial", "The Cork trial opening date is Monday."));
+
+        assertAll(
+                () -> assertTrue(verifyWithTrustedConflict(question, passages).attributedRepairAccepted()),
+                () -> assertTrustedConflictHeld(question, multiClause, "Dublin"),
+                () -> assertTrustedConflictHeld(question, wrongValue, "Dublin"),
+                () -> assertTrustedConflictHeld(question, subjectAdjunctPool, "Dublin"),
+                () -> assertTrustedConflictHeld(question, unqueriedEntityPool, "Dublin"));
+    }
+
+    private static FactVerifierService.DetailedVerificationResult verifyWithTrustedConflict(String question,
+            Map<String, ClaimVerifierService.WebPassage> passages) {
+        TraceStore.clear();
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONFLICTING\"}"));
+        var claims = mock(ClaimVerifierService.class);
+        var retained = passages.get("W1");
+        String bound = retained.excerpt() + " [W1](" + retained.url() + ")";
+        String disputed = passages.get("W2").excerpt();
+        when(claims.verifyOrdinaryAttributedSubset(eq(question), eq(bound), eq("answer-model"), anyMap()))
+                .thenAnswer(call -> {
+                    Map<String, ClaimVerifierService.WebPassage> judged = call.getArgument(3);
+                    return retained.equals(judged.get("W1"))
+                            ? new ClaimVerifierService.VerificationResult(bound, List.of(disputed), true, false, false, true)
+                            : null;
+                });
+        var service = verifier(judge, mock(FactStatusClassifier.class), claims);
+        var sources = mock(SourceAnalyzerService.class);
+        when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", sources);
+        String context = passages.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                .map(entry -> "[" + entry.getKey() + "] " + entry.getValue().excerpt())
+                .collect(java.util.stream.Collectors.joining("\n"));
+        var result = service.verifyOrdinaryWebSubset(question, context, "", bound + "\n\n" + disputed + " [W2]",
+                "answer-model", false, passages);
+        assertEquals("CONFLICTING", TraceStore.get("factVerifier.meta.status"), question);
+        return result;
+    }
+
+    private static void assertTrustedConflictHeld(String question, Map<String, ClaimVerifierService.WebPassage> passages,
+            String withheld) {
+        var result = verifyWithTrustedConflict(question, passages);
+        var release = ChatWorkflow.applyFinalVerificationReleaseGate(result.answer(), true, result.status(),
+                result.outcomeKnown(), result.acceptedForMemory(), false, result.releaseBlocked(),
+                result.attributedRepairAccepted());
+        assertAll(question,
+                () -> assertEquals("rejected", result.status()),
+                () -> assertFalse(result.attributedRepairAccepted()),
+                () -> assertFalse(result.acceptedForMemory()),
+                () -> assertFalse(release.releaseAllowed()),
+                () -> assertFalse(release.knowledgeWriteAllowed()),
+                () -> assertFalse(result.answer().contains(withheld)),
+                () -> assertFalse(release.content().contains(withheld)));
+    }
+
+    private static void assertRejectedConflictSubset(FactVerifierService service, String question, String context,
+            String draft, Map<String, ClaimVerifierService.WebPassage> passages) {
+        TraceStore.clear();
+        var result = service.verifyOrdinaryWebSubset(question, context, "", draft, "answer-model", false, passages);
+        var release = ChatWorkflow.applyFinalVerificationReleaseGate(result.answer(), true, result.status(),
+                result.outcomeKnown(), result.acceptedForMemory(), false, result.releaseBlocked(),
+                result.attributedRepairAccepted());
+        assertFalse(result.attributedRepairAccepted(), question);
+        assertFalse(release.releaseAllowed(), question);
+        assertFalse(release.knowledgeWriteAllowed(), question);
+    }
+
     private static ChatModel consistentJudge() {
         ChatModel judge = mock(ChatModel.class);
         when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONSISTENT\"}"));

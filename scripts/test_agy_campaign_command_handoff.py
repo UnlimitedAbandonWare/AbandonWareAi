@@ -2,11 +2,18 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent
+for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import agy_continuous_engine as engine
 import agy_fleet_mcp as mcp
@@ -112,6 +119,26 @@ class CampaignHandoffTests(unittest.TestCase):
                                         repo_root=self.root)
         with self.assertRaisesRegex(ValueError, "campaign-already-exists"):
             engine.init_campaign(self.store, goal="Replace campaign", acceptance=["erase IDs"], repo_root=self.root)
+
+    def test_manual_ack_and_legacy_ledger_do_not_attest_native_receipt(self):
+        from agy_campaign_command import command_status
+
+        pending = self.request(self.low)["handoff"]
+        self.assertNotIn("nativeReceiptVerifiedByAck", command_status(self.store.load()))
+        accepted = self.ack(pending["id"])
+        self.assertEqual(accepted["executionOwner"], "codex")
+        self.assertEqual(accepted["handoff"]["receiverRef"], "receiving-turn-1")
+        self.assertEqual(accepted["handoff"]["receiverRefProvenance"], "caller-supplied")
+        self.assertIs(accepted["handoff"]["nativeReceiptVerifiedByAck"], False)
+
+        saved = self.store.load()
+        self.assertNotIn("receiverRefProvenance", saved["commandHandoff"])
+        self.assertNotIn("nativeReceiptVerifiedByAck", saved["commandHandoff"])
+        status = command_status(saved)
+        self.assertEqual(status["status"], "ACKNOWLEDGED")
+        self.assertEqual(status["receiverRefProvenance"], "caller-supplied")
+        self.assertIs(status["nativeReceiptVerifiedByAck"], False)
+        self.assertEqual(self.ack(pending["id"]), accepted)
 
     def test_unknown_and_exact_threshold_do_not_force_transfer(self):
         self.assertIsNone(self.request()["handoff"])
@@ -327,6 +354,39 @@ class CampaignHandoffTests(unittest.TestCase):
         receipt.write_text(" " * 8193, encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "usage-receipt-invalid"):
             load_usage_receipt(receipt)
+
+    def test_hydrogen_selection_transfers_to_codex_preserving_runs_and_open_patch_blocks_oscillation(self):
+        with patch.object(progress, "submit", side_effect=self.launch_one):
+            self.tick()
+        hydrogen_pick = {
+            "source": "official-picker",
+            "observedAtUtc": "2026-12-07T02:00:00Z",
+            "validUntilUtc": "2026-12-07T07:00:00Z",
+            "selectedModel": "Gemini 4 Hydrogen (High)",
+            "fiveHourRemainingPct": 75,
+            "weeklyRemainingPct": 80,
+            "carbonAvailable": True,
+            "hydrogenAvailable": True,
+        }
+        req = self.request(hydrogen_pick)
+        pending = req["handoff"]
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["to"], "codex")
+        self.assertEqual(pending["reason"], "hydrogen_selected_codex_commander")
+        self.assertEqual(pending["snapshot"]["waves"][0]["jobs"]["w1"]["run_id"], self.foreign)
+        accepted = self.ack(pending["id"], receiver="codex")
+        self.assertEqual(accepted["executionOwner"], "codex")
+        self.assertEqual(self.store.load()["subDealer"], "agy")
+
+        # Open patch transaction blocks safe_boundary oscillation back to agy even if Carbon is reselected at 80%
+        target = self.root / "scripts" / "fixture.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("X = 1\n", encoding="utf-8")
+        engine.begin_patch_unit(self.store, "u-open", ["scripts/fixture.py"], repo_root=self.root, commander="codex")
+        carbon_pick = {**hydrogen_pick, "selectedModel": "Gemini 4 Carbon (High)", "observedAtUtc": "2026-12-07T02:30:00Z"}
+        blocked_return = self.request(carbon_pick, safe_boundary=True)
+        self.assertIsNone(blocked_return["handoff"])
+        self.assertEqual(blocked_return["decision"]["recommendedCommander"], "codex")
 
 
 if __name__ == "__main__":

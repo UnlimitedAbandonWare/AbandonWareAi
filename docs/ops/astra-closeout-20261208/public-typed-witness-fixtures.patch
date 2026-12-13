@@ -1,0 +1,138 @@
+diff --git a/src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java b/src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java
+index aaee6b5..cc9e189 100644
+--- a/src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java
++++ b/src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java
+@@ -67,7 +67,7 @@ class ChatTraceMetaMessageRestorerTest {
+                 LocalDateTime.of(2026, 8, 26, 12, 1),
+                 true);
+ 
+-        assertTrue(restored.isEmpty() || !restored.orElseThrow().content().contains(privateSentinel));
++        assertTrue(restored.isEmpty(), "malformed owner metadata must not produce a trace card");
+     }
+ 
+     @Test
+@@ -83,39 +83,34 @@ class ChatTraceMetaMessageRestorerTest {
+         assertEquals("scored", pointer.projection().get("reason"));
+         assertEquals("durable_fallback", pointer.projection().get("storageMode"));
+         assertEquals(11L, pointer.assistantMessageId());
++        assertTrue(pointer.diagnostics().isEmpty(), "legacy v2 has no detail diagnostics");
+ 
+         assertTrue(ChatTraceMetaMessageRestorer.parseSnapshotPointer("?TRACESNAP?../bad", 43L).isEmpty());
+         assertTrue(ChatTraceMetaMessageRestorer.parseSnapshotPointer("not-a-pointer", 44L).isEmpty());
+-        var staleEnvelope = ChatTraceMetaMessageRestorer.parseSnapshotPointer(
+-                "?TRACESNAP?snap-8|v3|AAAA", 45L).orElseThrow();
+-        assertTrue(staleEnvelope.projection().isEmpty());
+-        assertEquals(null, staleEnvelope.assistantMessageId());
++        assertTrue(ChatTraceMetaMessageRestorer.parseSnapshotPointer("?TRACESNAP?snap-8|v3|AAAA", 45L).isEmpty(),
++                "invalid v3 bytes must not produce a pointer");
++        assertTrue(ChatTraceMetaMessageRestorer.parseSnapshotPointer("?TRACESNAP?snap-8|v9|" + durable, 45L).isEmpty(),
++                "valid payload bytes do not authorize an unknown envelope version");
+ 
+         String invalidLink = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                 "reason=scored\nmethod=rule\nstorageMode=durable_fallback\npathHash=none\nassistantMessageId=0\n"
+                         .getBytes(StandardCharsets.UTF_8));
+-        var invalidPointer = ChatTraceMetaMessageRestorer.parseSnapshotPointer(
+-                "?TRACESNAP?snap-9|v2|" + invalidLink, 46L).orElseThrow();
+-        assertTrue(invalidPointer.projection().isEmpty());
+-        assertEquals(null, invalidPointer.assistantMessageId());
+-
+-        var legacyWithNewField = ChatTraceMetaMessageRestorer.parseSnapshotPointer(
+-                "?TRACESNAP?snap-10|v1|" + durable, 47L).orElseThrow();
+-        assertTrue(legacyWithNewField.projection().isEmpty(), "v1 must keep its original strict field set");
+-        assertEquals(null, legacyWithNewField.assistantMessageId());
++        assertTrue(ChatTraceMetaMessageRestorer.parseSnapshotPointer("?TRACESNAP?snap-9|v2|" + invalidLink, 46L)
++                .isEmpty(), "v2 requires a positive assistant binding");
++        assertTrue(ChatTraceMetaMessageRestorer.parseSnapshotPointer("?TRACESNAP?snap-10|v1|" + durable, 47L)
++                .isEmpty(), "v1 must keep its original strict field set");
+     }
+ 
+     @Test
+-    void oversizedDurableEnvelopeFallsBackToPointerOnly() {
++    void oversizedDurableEnvelopeIsRejectedWhileBarePointerStillRestores() {
+         String oversized = Base64.getUrlEncoder().withoutPadding()
+                 .encodeToString("x".repeat(2_049).getBytes(StandardCharsets.UTF_8));
+ 
+-        ChatApiController.MessageDto restored = ChatTraceMetaMessageRestorer.restore(
+-                6L,
+-                "?TRACESNAP?snap-safe|v1|" + oversized,
+-                LocalDateTime.of(2026, 8, 26, 12, 2),
+-                true).orElseThrow();
++        var time = LocalDateTime.of(2026, 8, 26, 12, 2);
++        assertTrue(ChatTraceMetaMessageRestorer.restore(6L, "?TRACESNAP?snap-safe|v1|" + oversized, time, true)
++                .isEmpty(), "an oversized envelope must not become an unbound legacy pointer");
+ 
++        var restored = ChatTraceMetaMessageRestorer.restore(7L, "?TRACESNAP?snap-safe", time, true).orElseThrow();
+         assertTrue(restored.content().contains("data-trace-snapshot-id=\"snap-safe\""));
+         assertFalse(restored.content().contains("durable_fallback"));
+         assertFalse(restored.content().contains(oversized));
+diff --git a/src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java b/src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java
+index c38330c..9b551fc 100644
+--- a/src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java
++++ b/src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java
+@@ -62,12 +62,16 @@ class ChatTraceSnapshotPointerPersisterTest {
+         var evidence = java.util.stream.IntStream.rangeClosed(1, 16).mapToObj(index ->
+                 new com.example.lms.dto.RagEvidenceMetadata("W" + index, "WEB", "Long title ".repeat(50),
+                         "https://example.test/" + index, null, null, null, index, null, null)).toList();
+-        ChatTraceSnapshotPointerPersister.persist(7L, 66L, "final", "SSE", "/api/chat/stream",
++        assertNull(ChatTraceMetaMessageRestorer.encodePublicEvidence(evidence), "oversized evidence must be rejected");
++        Long savedTurn = ChatTraceSnapshotPointerPersister.persist(7L, 66L, "final", "SSE", "/api/chat/stream",
+                 Map.of("prompt.webCount", 16), null, store, history, LoggerFactory.getLogger(getClass()), false, evidence);
++        assertEquals(77L, savedTurn);
+         ArgumentCaptor<String> saved = ArgumentCaptor.forClass(String.class);
+         verify(history).appendMessageReturningId(eq(7L), eq("system"), saved.capture());
+         var pointer = ChatTraceMetaMessageRestorer.parseSnapshotPointer(saved.getValue(), 77L).orElseThrow();
+-        assertEquals(66L, pointer.assistantMessageId()); assertTrue(pointer.evidence().isEmpty());
++        assertEquals("evidence-bounded", pointer.snapshotId());
++        assertEquals(66L, pointer.assistantMessageId());
++        assertNull(pointer.evidence(), "rejected evidence is absent, distinct from an explicitly empty evidence packet");
+         assertEquals(16L, pointer.diagnostics().get("prompt.webCount"));
+     }
+ 
+@@ -85,7 +89,7 @@ class ChatTraceSnapshotPointerPersisterTest {
+                 "chat.trace_html.final",
+                 "POST",
+                 "/api/chat",
+-                Map.of("existing", "value"),
++                Map.of("existing", "value", "prompt.webCount", 2),
+                 "<html>trace</html>",
+                 store,
+                 history,
+@@ -94,9 +98,11 @@ class ChatTraceSnapshotPointerPersisterTest {
+         assertEquals(77L, turnId);
+         ArgumentCaptor<String> persisted = ArgumentCaptor.forClass(String.class);
+         verify(history).appendMessageReturningId(eq(7L), eq("system"), persisted.capture());
+-        assertTrue(persisted.getValue().startsWith("?TRACESNAP?snap-1|v2|"));
+-        assertEquals(66L, ChatTraceMetaMessageRestorer.parseSnapshotPointer(
+-                persisted.getValue(), 77L).orElseThrow().assistantMessageId());
++        assertTrue(persisted.getValue().startsWith("?TRACESNAP?snap-1|v3|"));
++        var pointer = ChatTraceMetaMessageRestorer.parseSnapshotPointer(persisted.getValue(), 77L).orElseThrow();
++        assertEquals("snap-1", pointer.snapshotId());
++        assertEquals(66L, pointer.assistantMessageId());
++        assertEquals(2L, pointer.diagnostics().get("prompt.webCount"));
+         assertFalse(persisted.getValue().contains("<html>trace</html>"));
+     }
+ 
+@@ -111,6 +117,7 @@ class ChatTraceSnapshotPointerPersisterTest {
+         meta.put("chat.harmony.postprocess.weightedScore", 0.628d);
+         meta.put("debug.ai.metrics.nextAction", "continue_observing_chat_harmony");
+         meta.put("debug.ai.metrics.nextReason", "smooth_chat");
++        meta.put("prompt.webCount", 3);
+         when(store.captureCustom(eq("chat.trace_html.final"), eq("SSE"), eq("/api/chat/stream"), eq(null), eq(null), any(), any()))
+                 .thenReturn("snap-harmony");
+         when(history.appendMessageReturningId(eq(7L), eq("system"), any())).thenReturn(88L);
+@@ -137,7 +144,14 @@ class ChatTraceSnapshotPointerPersisterTest {
+         org.junit.jupiter.api.Assertions.assertTrue(html.getValue().contains("smooth_chat"));
+         ArgumentCaptor<String> persisted = ArgumentCaptor.forClass(String.class);
+         verify(history).appendMessageReturningId(eq(7L), eq("system"), persisted.capture());
+-        assertTrue(persisted.getValue().startsWith("?TRACESNAP?snap-harmony|v2|"));
++        assertTrue(persisted.getValue().startsWith("?TRACESNAP?snap-harmony|v3|"));
++        var pointer = ChatTraceMetaMessageRestorer.parseSnapshotPointer(persisted.getValue(), 88L).orElseThrow();
++        assertEquals("snap-harmony", pointer.snapshotId());
++        assertEquals(66L, pointer.assistantMessageId());
++        assertEquals("smooth_chat", pointer.projection().get("harmonyDecision"));
++        assertEquals("answer_flow_balanced", pointer.projection().get("harmonyReason"));
++        assertEquals(3L, pointer.diagnostics().get("prompt.webCount"));
++        assertFalse(pointer.diagnostics().containsKey("debug.ai.metrics.nextAction"));
+         assertFalse(persisted.getValue().contains("continue_observing_chat_harmony"));
+     }
+ 

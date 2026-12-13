@@ -147,3 +147,8 @@ d. **Codex 사용 경계 (ECONOMY, 2026-10-11)** — 동시 Codex 세션 ≤2개
 - 다른 에이전트 창·방·DM에 자동 게시·자동 발송(dot의 ChatGPT 내 발송은
   사용자가 그 안에서 하는 것이라 예외), 여러 세션 자동 감시 책임, 비밀값
   출력, lease 무시.
+
+## 7. 2026-12-07 현행 정본 연결 및 은퇴 스킬 참조 정리 (Append-Only)
+
+- 본 문서 상단에 언급된 구 `.agents/skills/demo1-dot-control-tower/SKILL.md` 및 하위 `references/sub-report-contract.md`는 현행 활성 워크스페이스 스킬 목록에서 은퇴·제거되었으며(`SUB_REPORT_V1` 검사는 `scripts/dot_card_check.py`, 세션 오염 탐침은 `scripts/dot_session_hygiene.py`가 단독 수행), 과거 Downloads 단방향 역할로 현행 양방향 기억 중계를 제한하지 않는다.
+- **현행 정본**: Antigravity Desktop(`executionOwner="agy"`) 주 지휘 하의 ChatGPT UnlimitedAbandon DOT(`chatgpt_dot`) 양방향 기억·신호 중계 및 컨텍스트 보조 배터리 운용은 `docs/agents-rules/DEMO1-OPENAI-DOTS-SIGNAL-SPEC.md` §5, `scripts/agy_dot_relay.py`, `.agents/skills/adapt-antigravity-development/SKILL.md` §5, `.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md`를 따른다.

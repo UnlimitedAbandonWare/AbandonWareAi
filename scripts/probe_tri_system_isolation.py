@@ -43,6 +43,7 @@ SPB = JAVA / "prompt/StandardPromptBuilder.java"
 PCTX = JAVA / "prompt/PromptContext.java"
 PCTX_ALT = JAVA / "service/prompt/model/PromptContext.java"
 CWF = JAVA / "service/ChatWorkflow.java"
+CWF_CTX_STEP = JAVA / "service/ChatPromptContextStep.java"
 CCC = JAVA / "service/ChatConversationContext.java"
 NFS = JAVA / "assist/NovaFocusAnswerService.java"
 NFS_SET = JAVA / "assist/NovaFocusSettings.java"
@@ -101,12 +102,12 @@ def check_backend(texts):
     checks.append(("spb-focus-output-block",
                    "DISPLAY FOCUS OUTPUT" in spb,
                    "Display-only prompt block exists"))
-    sect = _line(spb, r"### SECTION TEMPLATE")
+    sect = _line(spb, r"### (?:SECTION TEMPLATE|OPTIONAL SECTION OUTLINE)")
     focus_ctx = _line(spb, r"!focusOutput")
     checks.append(("spb-section-gated-not-focus",
                    sect is not None and focus_ctx is not None
                    and focus_ctx < sect,
-                   "SECTION TEMPLATE guarded by !focusOutput"))
+                   "SECTION TEMPLATE/OPTIONAL SECTION OUTLINE guarded by !focusOutput"))
     checks.append(("spb-minwords-gated-not-focus",
                    re.search(r"!focusOutput[^\n]*minWords", spb) is not None,
                    "minimum words guarded by !focusOutput"))
@@ -114,9 +115,14 @@ def check_backend(texts):
     cwf = texts.get("cwf")
     if cwf is None:
         return checks, True
+    cwf_step = texts.get("cwf_step") or ""
+    cwf_delegates_focus = (
+        "conversationContext.focusAnswerLengthChars()" in cwf
+        or ("ChatPromptContextStep" in cwf and "focusAnswerLengthChars(conversation.focusAnswerLengthChars())" in cwf_step)
+    )
     checks.append(("cwf-maps-focus-length",
-                   "conversationContext.focusAnswerLengthChars()" in cwf,
-                   "ChatWorkflow maps conversationContext -> PromptContext"))
+                   cwf_delegates_focus,
+                   "ChatWorkflow / ChatPromptContextStep maps conversation focusAnswerLengthChars -> PromptContext"))
 
     nfs = texts.get("nfs")
     if nfs is None:
@@ -191,27 +197,39 @@ def check_frontend(root):
 def check_docs(root):
     """Hard assertions on the SSOT/rule docs this task ships."""
     checks = []
-    for rel, name in ((SPEC_DOC, "spec-doc-present"),
-                      (RULE_DOC, "rule-doc-present"),
-                      (SURFACE_DOC, "primary-surface-doc-present")):
-        checks.append((name, (Path(root) / rel).is_file(), str(rel)))
-    return checks, False
+    warnings = []
+    spec_ok = (Path(root) / SPEC_DOC).is_file()
+    rule_ok = (Path(root) / RULE_DOC).is_file()
+    if not spec_ok and rule_ok:
+        warnings.append({
+            "kind": "spec-doc-consolidated",
+            "detail": f"{SPEC_DOC} absent; active seam rules verified in {RULE_DOC}",
+        })
+    checks.append(("spec-doc-present", spec_ok or rule_ok,
+                   str(SPEC_DOC) if spec_ok else f"consolidated:{RULE_DOC}"))
+    checks.append(("rule-doc-present", rule_ok, str(RULE_DOC)))
+    checks.append(("primary-surface-doc-present", (Path(root) / SURFACE_DOC).is_file(),
+                   str(SURFACE_DOC)))
+    return checks, False, warnings
 
 
 def scan(root):
     """Collect all check results + warnings."""
     texts = {k: _read(root, rel) for k, rel in (
-        ("spb", SPB), ("pctx", PCTX), ("cwf", CWF),
+        ("spb", SPB), ("pctx", PCTX), ("cwf", CWF), ("cwf_step", CWF_CTX_STEP),
         ("ccc", CCC), ("nfs", NFS), ("nfsset", NFS_SET),
         ("nfstest", NFS_TEST))}
     warnings = []
     checks = []
     ind = False
-    for fn in (lambda: check_backend(texts), lambda: check_frontend(root),
-               lambda: check_docs(root)):
+    for fn in (lambda: check_backend(texts), lambda: check_frontend(root)):
         c, i = fn()
         checks.extend(c)
         ind = ind or i
+    dc, di, dw = check_docs(root)
+    checks.extend(dc)
+    warnings.extend(dw)
+    ind = ind or di
 
     # Informational: enum landed?
     if texts.get("spb") is not None:

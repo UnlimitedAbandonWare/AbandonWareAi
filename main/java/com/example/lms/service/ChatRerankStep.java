@@ -1,9 +1,11 @@
 package com.example.lms.service;
 
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.orchestration.OrchestrationSignals;
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.probe.EvidenceSignals;
 import com.example.lms.service.rag.rerank.CrossEncoderReranker;
 import com.example.lms.service.rag.rerank.RerankKnobResolver;
 import com.example.lms.trace.SafeRedactor;
@@ -15,8 +17,10 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -27,6 +31,14 @@ final class ChatRerankStep {
     private static final Logger LOG = LoggerFactory.getLogger(ChatWorkflow.class);
     private static final Pattern PROFILE_PATH = Pattern.compile(
             "(?i)^https?://[^/?#]+/(?:[^?#]*/)?(?:profile|about|artist|bio)(?:\\.[a-z0-9]+)?(?:[/#?]|$)");
+    private static final Pattern TOPIC_WORD_SEPARATOR = Pattern.compile("[^\\p{L}\\p{N}]+");
+    private static final Pattern INTERROGATIVE_QUERY_PREFIX = Pattern.compile(
+            "(?iu)^\\s*(?:what|which|who|whom|whose|where|when|why|how|is|are|can|could|does|do|did|should|will|would"
+                    + "|무엇|뭐|어디|언제|누구|왜|어떻게|어느|무슨)(?:\\b|\\s)");
+    private static final Pattern MID_SENTENCE_PROPER_WORD = Pattern.compile(
+            "(?U)[\\p{L},;:)\\-\"']\\s+(\\p{Lu}[\\p{Ll}\\p{Lo}\\p{M}]{2,})");
+    private static final Pattern TITLE_PROPER_WORD = Pattern.compile(
+            "(?U)(?:^|\\s)(\\p{Lu}[\\p{Ll}\\p{Lo}\\p{M}]{2,})");
     private static final String KOREAN_PARTICLE_TRAILER =
             "(?:이랑|하고|에서|에게|한테|으로서|으로써|처럼|보다|부터|까지|조차|마저|밖에|으로|랑"
                     + "|은|는|이|가|을|를|의|에|도|만|로|와|과)?";
@@ -52,10 +64,19 @@ final class ChatRerankStep {
                       int defaultKeepN, RerankKnobResolver.Resolved knobs, OrchestrationSignals signals,
                       OrchestrationHints hints, Map<String, Set<String>> rules,
                       BiFunction<String, Boolean, CrossEncoderReranker> selectReranker, boolean freshWebSearch) {
+        return run(query, fused, retrievalCompleted, reusePriorWebEvidence, defaultKeepN, knobs,
+                signals, hints, rules, selectReranker, freshWebSearch, false);
+    }
+
+    static Result run(String query, List<Content> fused, boolean retrievalCompleted, boolean reusePriorWebEvidence,
+                      int defaultKeepN, RerankKnobResolver.Resolved knobs, OrchestrationSignals signals,
+                      OrchestrationHints hints, Map<String, Set<String>> rules,
+                      BiFunction<String, Boolean, CrossEncoderReranker> selectReranker, boolean freshWebSearch,
+                      boolean skipScoringForBudget) {
         long rerankStartedNs = System.nanoTime();
         try {
             return runMeasured(query, fused, retrievalCompleted, reusePriorWebEvidence, defaultKeepN,
-                    knobs, signals, hints, rules, selectReranker, freshWebSearch);
+                    knobs, signals, hints, rules, selectReranker, freshWebSearch, skipScoringForBudget);
         } finally {
             try {
                 TraceStore.put("rag.pipeline.preparation.rerank.latencyMs",
@@ -71,7 +92,7 @@ final class ChatRerankStep {
                                       RerankKnobResolver.Resolved knobs, OrchestrationSignals signals,
                                       OrchestrationHints hints, Map<String, Set<String>> rules,
                                       BiFunction<String, Boolean, CrossEncoderReranker> selectReranker,
-                                      boolean freshWebSearch) {
+                                      boolean freshWebSearch, boolean skipScoringForBudget) {
         int keepN = resolveKeepN(defaultKeepN, knobs.topK(), signals, hints);
         if (!retrievalCompleted || fused == null || fused.isEmpty()) {
             return new Result(keepN, List.of());
@@ -88,13 +109,18 @@ final class ChatRerankStep {
         }
 
         Content identity = freshWebSearch && keepN >= 2 ? directIdentityCandidate(query, fused) : null;
-        List<Content> candidates = selectCandidates(preserveIdentity(fused, identity, keepN), keepN, knobs);
+        List<Content> candidates = skipScoringForBudget ? fused
+                : selectCandidates(query, preserveIdentity(fused, identity, keepN), keepN, knobs, identity);
         QueryIntentSignals.IntentSignalResult comparisonIntent = comparisonIntent(query);
         List<Content> topDocs;
         if (candidates.size() <= 1 || ("LITE_RAG".equals(TraceStore.get("rag.dynamic.route"))
                 && fused.size() <= keepN && comparisonIntent != null && !comparisonIntent.comparisonDetected())) {
             TraceStore.put("rerank", "skipped_sufficient_lite");
             topDocs = firstDocuments(candidates, keepN);
+        } else if (skipScoringForBudget) {
+            // Only scoring is optional. Preserve comparison coverage from the admitted pool below.
+            TraceStore.put("rerank", "skipped_budget_low");
+            topDocs = firstDocuments(fused, keepN);
         } else {
             topDocs = rerank(query, candidates, keepN, rules, knobs, selectReranker);
         }
@@ -109,7 +135,8 @@ final class ChatRerankStep {
         }
         topDocs = preserveIdentity(firstDocuments(topDocs, keepN), identity, keepN);
         Set<String> anchors = comparisonAnchors(comparisonIntent);
-        topDocs = preserveComparisonOperands(anchors, candidates, topDocs, keepN, identity);
+        // The encoder budget limits scoring, not which admitted passages can cover a missing operand.
+        topDocs = preserveComparisonOperands(anchors, fused, topDocs, keepN, identity);
         return new Result(keepN, preserveSameUrlReconciled(fused, topDocs, keepN, identity, anchors));
     }
 
@@ -364,28 +391,185 @@ final class ChatRerankStep {
         return keepN;
     }
 
-    private static List<Content> selectCandidates(List<Content> fused, int keepN, RerankKnobResolver.Resolved knobs) {
-        List<Content> selected = fused;
+    private static List<Content> selectCandidates(String query, List<Content> fused, int keepN,
+                                                  RerankKnobResolver.Resolved knobs, Content identity) {
         int candidateCap = fused.size();
         try {
             if (knobs.ceTopK() != null && knobs.ceTopK() > 0) {
                 candidateCap = Math.max(keepN, Math.min(candidateCap, knobs.ceTopK()));
-                if (candidateCap < fused.size()) {
-                    selected = fused.subList(0, candidateCap);
-                }
                 TraceStore.put("rerank.ce.candidateCap", candidateCap);
                 TraceStore.put("rerank.ce.candidateCap.override", knobs.ceTopK());
             } else if (knobs.topK() != null && knobs.topK() > 0) {
                 candidateCap = Math.max(keepN, Math.min(candidateCap, Math.max(keepN * 2, keepN)));
-                if (candidateCap < fused.size()) {
-                    selected = fused.subList(0, candidateCap);
-                }
                 TraceStore.put("rerank.ce.candidateCap", candidateCap);
             }
         } catch (Exception ignored) {
             ChatWorkflowTraceSuppressions.traceSuppressed("rerank.candidateCapTrace", ignored);
         }
+        return candidateCap < fused.size()
+                ? preserveLocatorPassages(query, fused, candidateCap, identity) : fused;
+    }
+
+    private static List<Content> preserveLocatorPassages(String query, List<Content> ranked, int cap, Content identity) {
+        List<Content> prefix = ranked.subList(0, cap);
+        if (locatorScanStopped()) {
+            return prefix;
+        }
+        List<String> queryTerms = topicTerms(query);
+        if (queryTerms.size() < 2) {
+            return prefix;
+        }
+        List<String> queryWords = lowerCaseTerms(queryTerms);
+        Set<String> queryPhrases = topicPhrases(queryWords);
+        List<String> anchors = lowerCaseTerms(queryTerms.stream()
+                .filter(word -> Character.isUpperCase(word.codePointAt(0))
+                        || word.codePoints().anyMatch(Character::isDigit))
+                .toList());
+        Set<Integer> protectedRanks = new LinkedHashSet<>();
+        Set<String> protectedLocators = new LinkedHashSet<>();
+        // The exact identity already admitted to the prefix owns its locator's protected slot.
+        if (identity != null) {
+            protectedLocators.add(locatorKey(identity));
+        }
+        boolean identityProtected = false;
+        for (int rank = 0; rank < ranked.size(); rank++) {
+            if (locatorScanStopped()) {
+                return prefix;
+            }
+            Content doc = ranked.get(rank);
+            if (identity != null && doc == identity) {
+                if (identityProtected) {
+                    continue;
+                }
+                identityProtected = true;
+            } else {
+                String key = locatorKey(doc);
+                if (key.isEmpty() || key.startsWith("text-citation:") || protectedLocators.contains(key)
+                        || !matchesLocatorPassage(query, doc, key, queryWords, queryPhrases, anchors)) {
+                    continue;
+                }
+                protectedLocators.add(key);
+            }
+            protectedRanks.add(rank);
+            if (protectedRanks.size() > cap) {
+                return prefix;
+            }
+        }
+
+        if (locatorScanStopped() || protectedRanks.stream().allMatch(rank -> rank < cap)) {
+            return prefix;
+        }
+        List<Content> selected = new ArrayList<>(cap);
+        int freeSlots = cap - protectedRanks.size();
+        for (int rank = 0; selected.size() < cap; rank++) {
+            if (protectedRanks.contains(rank)) {
+                selected.add(ranked.get(rank));
+            } else if (freeSlots > 0) {
+                selected.add(ranked.get(rank));
+                freeSlots--;
+            }
+        }
         return selected;
+    }
+
+    private static boolean locatorScanStopped() {
+        if (Thread.currentThread().isInterrupted()) {
+            return true;
+        }
+        var budget = TimeBudgetContext.get();
+        return budget != null && budget.expired();
+    }
+
+    private static String locatorKey(Content doc) {
+        String key = EvidenceSignals.strongCitationKey(doc);
+        return key.startsWith("url:") && key.endsWith("/") ? key.substring(0, key.length() - 1) : key;
+    }
+
+    private static boolean matchesLocatorPassage(String query, Content doc, String key, List<String> queryWords,
+                                                 Set<String> queryPhrases, List<String> anchors) {
+        var segment = doc.textSegment();
+        var metadata = segment.metadata();
+        Object label = metadata == null ? null : metadata.toMap().get("title");
+        int pathStart = key.startsWith("url:") ? key.indexOf('/') : -1;
+        String rawTitle = label instanceof String s ? HtmlTextUtil.stripAndCollapse(s) : null;
+        String rawBody = HtmlTextUtil.stripAndCollapse(segment.text());
+        List<String> slug = lowerCaseTerms(topicTerms(pathStart < 0 ? null : key.substring(pathStart)));
+        List<String> title = lowerCaseTerms(topicTerms(rawTitle));
+        List<String> body = lowerCaseTerms(topicTerms(rawBody));
+        Set<String> words = new LinkedHashSet<>(body);
+        words.addAll(title);
+        words.addAll(slug);
+        if (!anchors.isEmpty()) {
+            return words.containsAll(anchors) && queryWords.stream().distinct().filter(words::contains).limit(2).count() == 2;
+        }
+        if (hasUnqueriedEntityAnchor(rawTitle, rawBody, slug, queryWords)) {
+            return false;
+        }
+        // A trailing bigram or trigram in an unanchored noun phrase may describe a different subject.
+        if (queryWords.size() >= 3 && !isInterrogativeQuery(query) && !words.contains(queryWords.get(0))) {
+            return false;
+        }
+        if (queryWords.size() > 3 && !words.contains(queryWords.get(0))
+                && queryWords.stream().distinct().filter(words::contains).limit(3).count() < 3) {
+            return false;
+        }
+        return !Collections.disjoint(queryPhrases, topicPhrases(body))
+                || !Collections.disjoint(queryPhrases, topicPhrases(title))
+                || !Collections.disjoint(queryPhrases, topicPhrases(slug));
+    }
+
+    private static boolean isInterrogativeQuery(String query) {
+        return query != null && INTERROGATIVE_QUERY_PREFIX.matcher(query).find();
+    }
+
+    private static boolean hasUnqueriedEntityAnchor(String rawTitle, String rawBody,
+                                                    List<String> slug, List<String> queryWords) {
+        Set<String> querySet = new LinkedHashSet<>(queryWords);
+        if (rawBody != null && !rawBody.isBlank()) {
+            var bodyMatcher = MID_SENTENCE_PROPER_WORD.matcher(rawBody);
+            while (bodyMatcher.find()) {
+                String candidate = FollowUpTopicCarryoverHelper.stripTrailingParticles(bodyMatcher.group(1));
+                if (candidate.length() > 2 && !FollowUpTopicCarryoverHelper.isNonTopicToken(candidate)
+                        && !querySet.contains(candidate.toLowerCase(Locale.ROOT))) {
+                    return true;
+                }
+            }
+        }
+        if (rawTitle != null && !rawTitle.isBlank() && !slug.isEmpty()) {
+            Set<String> slugSet = new LinkedHashSet<>(slug);
+            var titleMatcher = TITLE_PROPER_WORD.matcher(rawTitle);
+            while (titleMatcher.find()) {
+                String candidate = FollowUpTopicCarryoverHelper.stripTrailingParticles(titleMatcher.group(1));
+                String lower = candidate.toLowerCase(Locale.ROOT);
+                if (candidate.length() > 2 && !FollowUpTopicCarryoverHelper.isNonTopicToken(candidate)
+                        && slugSet.contains(lower) && !querySet.contains(lower)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<String> topicTerms(String text) {
+        if (text == null || text.isBlank()) {
+            return List.of();
+        }
+        return TOPIC_WORD_SEPARATOR.splitAsStream(text)
+                .filter(word -> word.length() > 1 && !FollowUpTopicCarryoverHelper.isNonTopicToken(word))
+                .map(FollowUpTopicCarryoverHelper::stripTrailingParticles)
+                .toList();
+    }
+
+    private static List<String> lowerCaseTerms(List<String> terms) {
+        return terms.stream().map(word -> word.toLowerCase(Locale.ROOT)).toList();
+    }
+
+    private static Set<String> topicPhrases(List<String> words) {
+        Set<String> phrases = new LinkedHashSet<>();
+        for (int index = 1; index < words.size(); index++) {
+            phrases.add(words.get(index - 1) + " " + words.get(index));
+        }
+        return phrases;
     }
 
     private static List<Content> rerank(String query, List<Content> candidates, int keepN,

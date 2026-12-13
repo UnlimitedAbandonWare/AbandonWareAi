@@ -409,6 +409,25 @@ class MockedRunTests(InspectCase):
         self.assertEqual(1, payload["omitted"])
         self.assertIn("truncated=true", lines[0])
 
+    def test_capture_temp_error_distinguished_from_git_not_found(self):
+        with mock.patch.object(cgi.os, "name", "nt"), \
+             mock.patch.object(cgi.tempfile, "TemporaryFile", side_effect=FileNotFoundError("tmp denied")):
+            with self.assertRaises(cgi.Denied) as ctx:
+                cgi.run_git(self.repo, ["--version"], "git", 5.0)
+            self.assertEqual("git-capture-unavailable", ctx.exception.reason)
+
+    def test_index_lock_marks_missing_worktree_unhealthy(self):
+        missing = self.repo.parent / "gone-wt"
+        raw = f"worktree {self.repo}\n\nworktree {missing}\n".encode("utf-8")
+        res = cgi.subprocess.CompletedProcess(["git"], 0, raw, b"")
+        with mock.patch.object(cgi, "run_git", side_effect=[
+            res, cgi.subprocess.CompletedProcess(["git"], 0, b".git/index\n", b""),
+        ]):
+            code, payload, _ = cgi.cmd_index_lock(self.repo, cgi.argparse.Namespace(timeout=5.0), None)
+        self.assertEqual(0, code)
+        self.assertEqual(1, payload["missingCount"])
+        self.assertFalse(payload["healthy"])
+
 
 if __name__ == "__main__":
     unittest.main()

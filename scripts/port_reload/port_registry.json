@@ -1,12 +1,13 @@
 {
   "schema": "awx.port-registry.v1",
-  "generated": "2026-12-05",
-  "source": "docs/agents-rules/PORT-AWARE-RELOAD-CONTRACT.md section 1; updated 2026-12-05 per SOL-05 WP5-7",
+  "generated": "2026-12-07",
+  "source": "docs/agents-rules/PORT-AWARE-RELOAD-CONTRACT.md section 1; updated 2026-12-07 for prod 18180 protection & spring-dev 18190 default decoupling",
   "services": [
     {
       "id": "meta-display-spring",
+      "role": "main",
       "ports": { "server": 18180, "management": 18181, "netty": 18182 },
-      "ownerScript": "Start-RAG.bat / ForceRestart-RAG.bat -> scripts\\start_rag_stack.ps1 -MetaDisplay -ForceRestart -DevWatch; elevated-18180 -> grokbot-tools\\reload\\Request-Reload.ps1 (Demo1-ElevatedReload)",
+      "ownerScript": "Start-RAG.bat / ForceRestart-RAG.bat -> scripts\\start_rag_stack.ps1 -ManagedMain -MetaDisplay; managed runtime -> python -B run/g2-runtime/manage.py; elevated-18180 -> grokbot-tools\\reload\\Request-Reload.ps1 (Demo1-ElevatedReload)",
       "restartCmd": "ForceRestart-RAG.bat",
       "stopCmd": "scripts\\stop_rag_stack.ps1",
       "health": [
@@ -14,9 +15,10 @@
         { "url": "http://127.0.0.1:18181/actuator/health", "expect": 200 }
       ],
       "restartPolicy": "RESTART_ALLOWED",
-      "pathGlobs": [ "main\\java\\**", "main\\resources\\**.yml", "main\\resources\\**.yaml", "main\\resources\\**.properties" ],
+      "requiresExplicitMainIntent": true,
+      "pathGlobs": [ "main\\java\\**.java", "main\\resources\\**.yml", "main\\resources\\**.yaml", "main\\resources\\**.properties" ],
       "verified": "VERIFIED",
-      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:10; netstat 2026-11-10 LISTEN 18180,18181 (2026-12-05 LISTEN 18180,18181,18182 PID 30908); scripts/start_rag_stack.ps1:28,1012-1013,1213,1277"
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:10; run/g2-runtime/main.json LISTEN 18180,18181,18182; explicit main intent required before restart"
     },
     {
       "id": "ollama-llm",
@@ -116,18 +118,19 @@
     },
     {
       "id": "spring-dev",
+      "role": "dev",
       "ports": { "server": 18190, "management": 18191, "netty": 18192 },
       "ownerScript": "python -B run/g2-runtime/manage.py ensure-dev",
-      "restartCmd": "",
-      "stopCmd": "",
+      "restartCmd": "python -B scripts/rag_bat_controller_bridge.py restart --target dev --json",
+      "stopCmd": "python -B run/g2-runtime/manage.py stop-dev",
       "health": [
         { "url": "http://127.0.0.1:18190/chat", "expect": 200 },
         { "url": "http://127.0.0.1:18191/actuator/health", "expect": 200 }
       ],
-      "restartPolicy": "NEVER_KILL_FOREIGN",
-      "pathGlobs": [],
+      "restartPolicy": "RESTART_ALLOWED",
+      "pathGlobs": [ "main\\java\\**.java", "main\\resources\\**.yml", "main\\resources\\**.yaml", "main\\resources\\**.properties" ],
       "verified": "VERIFIED",
-      "evidence": "run/g2-runtime/dev.json; 2026-12-05 LISTEN 18190,18191,18192 PID 3396; canonical owner run/g2-runtime/manage.py"
+      "evidence": "run/g2-runtime/dev.json; scripts/rag_bat_controller_bridge.py PORTS['dev']=18190; canonical dev owner run/g2-runtime/manage.py"
     },
     {
       "id": "isolated-candidate",

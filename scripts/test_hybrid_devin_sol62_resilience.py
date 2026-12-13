@@ -55,10 +55,19 @@ def _ok_sol_exec(label="fixed"):
 
 def _ok_sol_verify(label="ver", *, session_dir: str | None = None, thread_id: str | None = None):
     def _fn(prompt, **kw):
+        m = re.search(r"## Acceptance Checks to Independently Verify\n(.*?)(?:\n\n|$)", str(prompt or ""), re.S)
+        checks_raw = [ln[2:].strip() for ln in (m.group(1).splitlines() if m else []) if ln.startswith("- ")] or ["verify -> exit 0"]
+        payload = {
+            "verdict": "PASS",
+            "summary": "verified",
+            "evidence": ["ok:1"],
+            "checks": [{"check": c, "result": "PASS", "evidence": "ok:1"} for c in checks_raw],
+            "defects": [],
+        }
         return {
             "ok": True, "model": kw.get("model", "gpt-6.2-sol"), "effort": kw.get("effort", "high"),
             "sessionDir": session_dir or f"s-ver-{label}", "threadId": thread_id or f"t-ver-{label}",
-            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"verified","evidence":["ok:1"],"defects":[]}\n```',
+            "lastMessage": "SOL62_VERIFY_JSON\n```json\n" + json.dumps(payload) + "\n```",
         }
     return _fn
 

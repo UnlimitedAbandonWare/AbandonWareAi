@@ -129,6 +129,11 @@ AGENT_FAIL_RE = re.compile(
     r"(?:데빈|에이전트|워커|세션).{0,20}(?:멈춤|실패|타임아웃|무한\s*루프|오염|재시도|재배정)",
     re.I,
 )
+_HYPOTHETICAL_AGENT_CLAUSE_RE = re.compile(
+    r"[^.!?\n;,]*(?:유동적으로\s*재배정|초기\s*구성.{0,30}재배정|(?:조사|확인)\s*후보|"
+    r"연결되지\s*않는\s*경우)[^.!?\n;,]*",
+    re.I,
+)
 CONTINUITY_RE = re.compile(
     r"\b(?:compaction|session\s+(?:end|handoff|resume)|checkpoint\s+resume|context\s+(?:rot|optimization|pollution))\b|"
     r"(?:(?:장기|장시간)\s*(?:작업|세션)|세션\s*(?:종료|인계|재개)|이어서\s*해줘|체크포인트\s*인계|"
@@ -147,6 +152,9 @@ SOURCE_EDIT_RE = re.compile(
 )
 REPO_PATH_RE = re.compile(
     r"(?<![\w/\\.-])((?:main/java|main/resources|src/test/java|scripts|configs|tools|\.agents|\.codex)/[A-Za-z0-9_./-]+)"
+)
+RATIONALE_PATH_RE = re.compile(
+    r"(?<![\w/\\.-])((?:main/java|main/resources|src/test/java|scripts|configs|tools|docs|var|\.agents|\.codex)/[A-Za-z0-9_./-]+)"
 )
 PORT_NUM_RE = re.compile(r"\b(18180|18181|18182|18190|11434|11435|11438|18290|18789|8765|443)\b")
 OPT_OUT_RE = re.compile(r"\[(?:no-auto|no-trigger)\]|\bAWX_AUTO_TRIGGER_DISABLE\b", re.I)
@@ -436,8 +444,10 @@ def _select_agent_lane(text: str, paths: list[str]) -> dict[str, str]:
 def _check_lease_precondition(root: Path, paths: list[str]) -> dict[str, Any]:
     if not paths:
         return {"allowed": True, "conflicts": []}
-    snap = root / "var" / "agent-leases" / "status-snapshot.json"
     conflicts: list[str] = []
+    seen_conflicts: set[str] = set()
+    cand_low = {c.replace("\\", "/").lower(): c for c in paths}
+    snap = root / "var" / "agent-leases" / "status-snapshot.json"
     try:
         if snap.is_file():
             doc = json.loads(snap.read_text(encoding="utf-8-sig"))
@@ -445,11 +455,40 @@ def _check_lease_precondition(root: Path, paths: list[str]) -> dict[str, Any]:
                 if not isinstance(lease, dict) or lease.get("lifecycle") != "live":
                     continue
                 leased = {str(p).replace("\\", "/").lower() for p in (lease.get("targetPaths") or [])}
-                for cand in paths:
-                    if cand.replace("\\", "/").lower() in leased:
-                        conflicts.append(f"{cand} (leased:{lease.get('topic')})")
+                for clow, orig in cand_low.items():
+                    if clow in leased:
+                        msg = f"{orig} (leased:{lease.get('topic')})"
+                        if msg not in seen_conflicts:
+                            seen_conflicts.add(msg)
+                            conflicts.append(msg)
     except (OSError, ValueError):
         pass
+    locks_dir = root / "__patch_drop__" / "source-edit-locks"
+    if locks_dir.is_dir():
+        now_utc = datetime.now(timezone.utc)
+        for lock_sub in sorted(locks_dir.glob("*.lock"))[:32]:
+            lf = lock_sub / "lease.json"
+            if not lf.is_file():
+                continue
+            try:
+                lease = json.loads(lf.read_text(encoding="utf-8-sig"))
+                exp = str(lease.get("expiresAtUtc") or "").strip()
+                if exp:
+                    dt_exp = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+                    if dt_exp.tzinfo is None:
+                        dt_exp = dt_exp.replace(tzinfo=timezone.utc)
+                    if dt_exp <= now_utc:
+                        continue
+                leased = {str(p).replace("\\", "/").lower() for p in (lease.get("targetPaths") or [])}
+                topic = str(lease.get("topic") or lease.get("taskId") or lock_sub.stem)
+                for clow, orig in cand_low.items():
+                    if clow in leased:
+                        msg = f"{orig} (leased:{topic})"
+                        if msg not in seen_conflicts:
+                            seen_conflicts.add(msg)
+                            conflicts.append(msg)
+            except (OSError, ValueError, TypeError):
+                continue
     return {"allowed": len(conflicts) == 0, "conflicts": conflicts}
 
 
@@ -592,7 +631,9 @@ def evaluate_trigger(
         primary_skill = primary_skill or "rag-evidence-tracer"
         commands.append("python -B scripts/chat_trace_ndjson_analyzer.py --help")
 
-    if AGENT_FAIL_RE.search(clean):
+    lane = _select_agent_lane(clean, paths)
+    agent_fail_text = _HYPOTHETICAL_AGENT_CLAUSE_RE.sub(" ", clean)
+    if AGENT_FAIL_RE.search(agent_fail_text):
         scenarios.append("agent_failure_rebalance")
         commands.append("python -B scripts/subagent_router.py health")
         if client == "agy":
@@ -607,10 +648,12 @@ def evaluate_trigger(
     if CONTINUITY_RE.search(clean):
         scenarios.append("session_continuity_handoff")
         commands.append("python -B scripts/orch/intent/intent.py board")
-        if not any(p.startswith("main/java/") for p in paths) and primary_skill in (
-            "", "demo1-vibe-max-agency", "demo1-cross-subsystem-guard",
+        if (
+            lane["owner"] != "agy-main-orchestrator"
+            and not any(p.startswith("main/java/") for p in paths)
+            and primary_skill in ("", "demo1-vibe-max-agency", "demo1-cross-subsystem-guard")
         ):
-            primary_skill = "demo1-codex-context-compaction"
+            primary_skill = "demo1-swe21-sol-orchestrator" if client == "agy" else "demo1-codex-context-compaction"
 
     if SOURCE_EDIT_RE.search(clean) or paths:
         scenarios.append("source_edit_and_verify")
@@ -641,7 +684,6 @@ def evaluate_trigger(
     verify_cmds = map_focused_verification(root, paths)
 
     # Step 3/7: Agent mix, conditional review/Self-Ask/guard gates & compact hook hint synthesis
-    lane = _select_agent_lane(clean, paths)
     risk_scrubbed = NEGATED_RISK_PHRASE_RE.sub(" ", clean)
     high_conflict_or_risk = bool(
         HIGH_CONFLICT_RISK_RE.search(risk_scrubbed)
@@ -657,8 +699,22 @@ def evaluate_trigger(
         ),
         "overdriveClampMode": "CONDITIONAL_ON_SPARSE_OR_SKEW" if high_conflict_or_risk else "BYPASS_NORMAL_POOL",
     }
-    if lane["owner"] == "agy-main-orchestrator" and "multi_wave_campaign" not in scenarios:
-        scenarios.insert(0, "multi_wave_campaign")
+    if lane["owner"] == "agy-main-orchestrator":
+        if "multi_wave_campaign" not in scenarios:
+            scenarios.insert(0, "multi_wave_campaign")
+        if primary_skill in (
+            "", "demo1-vibe-max-agency", "demo1-evidence-debugging",
+            "demo1-codex-context-compaction", "demo1-cross-subsystem-guard",
+        ):
+            primary_skill = "demo1-agy-fleet-commander" if client == "agy" else "demo1-swe21-sol-orchestrator"
+        if not any(s in scenarios for s in ("build_error_triage", "port_conflict", "server_fault_recovery", "agent_failure_rebalance")):
+            mv_cmd = (
+                "agy_turn_cockpit(focus='vision:mutual')"
+                if client == "agy"
+                else "python -B scripts/codex_turn_start_cli.py --mutual-vision --for-codemode"
+            )
+            if mv_cmd not in commands:
+                commands.insert(0, mv_cmd)
     if not scenarios and intent_id in ("fallback", "general", "") and not bm25_hit:
         return {
             "schema": SCHEMA,
@@ -688,6 +744,77 @@ def evaluate_trigger(
     if client == "codex" and not commands:
         parts.append("prefer `agy_fleet`/`devin_sub` MCP or `codex_triage_cli.py` over raw rg/ps")
 
+    rationale = None
+    knowledge_hit = None
+    rat_paths = list(dict.fromkeys([*paths, *(m.group(1) for m in RATIONALE_PATH_RE.finditer(clean))]))[:8]
+    if lease_check["allowed"] and not verified_reuse:
+        try:
+            try:
+                from orch.know import match_rationale
+            except ImportError:
+                from scripts.orch.know import match_rationale
+            routed_topic = intent_id if intent_id not in ("fallback", "general", "") else ""
+            rationale = match_rationale(root, topic=routed_topic, paths=rat_paths)
+        except Exception:
+            rationale = None
+        if rationale is None and (rat_paths or high_conflict_or_risk):
+            try:
+                import dev_knowledge_catalog as dkc
+                ask_q = " ".join([*(Path(p).stem for p in rat_paths[:3]), clean[:120]]).strip()
+                kres = dkc.query_catalog(root, ask=ask_q, targets=rat_paths or None, max_bytes=900, limit=3)
+                k_items = kres.get("entries") or kres.get("matches") or []
+                if rat_paths and not k_items:
+                    kres = dkc.query_catalog(root, ask=ask_q, max_bytes=900, limit=3)
+                    k_items = kres.get("entries") or kres.get("matches") or []
+                for item in k_items:
+                    if not isinstance(item, dict):
+                        continue
+                    vclass = str(item.get("validityClass") or "")
+                    if vclass not in {"FAILURE_LESSON_PRESERVE", "IMMEDIATE_REUSE", "ADAPT_FOR_CURRENT"}:
+                        continue
+                    score = int(item.get("score") or 0)
+                    if score < 20:
+                        continue
+                    fresh = str(item.get("sourceFreshness") or "")
+                    if fresh in {"current", "doc-only"} and (vclass != "ADAPT_FOR_CURRENT" or score >= 40):
+                        knowledge_hit = {
+                            "id": str(item.get("id") or "")[:28],
+                            "summary": str(item.get("title") or item.get("summary") or "")[:80],
+                            "source": "dev-knowledge",
+                            "freshness": fresh,
+                        }
+                        break
+                    if fresh == "drifted" and vclass != "ADAPT_FOR_CURRENT":
+                        knowledge_hit = {
+                            "id": str(item.get("id") or "")[:28] + "(reverify)",
+                            "summary": str(item.get("title") or item.get("summary") or "")[:72],
+                            "source": "dev-knowledge",
+                            "freshness": "drifted",
+                        }
+                        break
+            except Exception:
+                knowledge_hit = None
+            if knowledge_hit is None and rat_paths:
+                try:
+                    try:
+                        from orch.trace_reuse_index import lookup_counterexample_guards
+                    except ImportError:
+                        from scripts.orch.trace_reuse_index import lookup_counterexample_guards
+                    guards = lookup_counterexample_guards(rat_paths)
+                    if guards:
+                        g0 = guards[0]
+                        knowledge_hit = {
+                            "id": str(g0.get("id") or "")[:28],
+                            "summary": str(g0.get("guard") or "")[:80],
+                            "source": "counterexample-guard",
+                        }
+                except Exception:
+                    knowledge_hit = None
+    if rationale is not None:
+        parts.append(f"why={rationale['id']} {rationale['summary']}")
+    elif knowledge_hit is not None:
+        parts.append(f"know={knowledge_hit['id']} {knowledge_hit['summary']}")
+
     # Assemble complete ` | `-delimited fields within MAX_HOOK_BYTES so backticks/UTF-8 never break mid-token
     kept_parts: list[str] = []
     for part in parts:
@@ -715,6 +842,8 @@ def evaluate_trigger(
         "leasePrecondition": lease_check,
         "verifiedReceiptReuse": verified_reuse,
         "bm25ToolLesson": bm25_hit,
+        "decisionRationale": rationale,
+        "knowledgeHit": knowledge_hit,
         "agentAllocation": lane,
         "conditionalGates": conditional_gates,
         "recommendedCommands": commands,

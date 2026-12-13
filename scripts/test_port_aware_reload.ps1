@@ -31,7 +31,7 @@ function Get-PortLeaseOwner {
 }
 $script:passed = 0
 $script:failed = 0
-$request = @{ Paths=@('main/java/Demo.java'); Owner='lane3'; HelperSpec=@() }
+$request = @{ Paths=@('main/java/Demo.java'); Owner='lane3'; HelperSpec=@(); Target='main'; AllowMainRestart=$true }
 
 Test-Case 'dry run invokes no lease check, build probe, compile, or lane' {
     $script:leased = $true
@@ -63,6 +63,24 @@ Test-Case 'foreign lease on companion port refuses before any build or lane' {
     Assert ($r.exitCode -eq 2 -and $r.reason -eq 'foreign_port_lease_owner') 'foreign lease was not refused'
     Assert ('lease-25151' -in $script:calls -and 'lane' -notin $script:calls -and 'compile' -notin $script:calls -and 'probe' -notin $script:calls) 'refusal did not protect the lane'
 }
+Test-Case 'dev target blocks bypassed meta-display-spring impact before lease, build, or lane' {
+    $devReq = @{ Paths=@('main/java/Demo.java'); Owner='lane3'; HelperSpec=@(); Target='dev' }
+    $r = Invoke-PortAwareReload @devReq
+    Assert ($r.exitCode -eq 2 -and $r.action -eq 'BLOCKED' -and $r.reason -eq 'target-service-mismatch') 'dev target did not block main service'
+    Assert ((@($script:calls | Where-Object { $_ -ne 'write' }).Count -eq 0) -and ('write' -in $script:calls)) "unexpected calls: $($script:calls -join ',')"
+}
+Test-Case 'omitted target dot-sourced call blocks bypassed meta-display-spring impact before lease, build, or lane' {
+    $omittedReq = @{ Paths=@('main/java/Demo.java'); Owner='lane3'; HelperSpec=@() }
+    $r = Invoke-PortAwareReload @omittedReq
+    Assert ($r.exitCode -eq 2 -and $r.action -eq 'BLOCKED' -and $r.reason -eq 'target-service-mismatch') 'omitted target did not block bypassed main service'
+    Assert ((@($script:calls | Where-Object { $_ -ne 'write' }).Count -eq 0) -and ('write' -in $script:calls)) "unexpected calls: $($script:calls -join ',')"
+}
+Test-Case 'outside-root path blocks bypassed meta-display-spring impact even with explicit main flags' {
+    $badReq = @{ Paths=@('C:/other/project/Demo.java'); Owner='lane3'; HelperSpec=@() }
+    $r = Invoke-PortAwareReload @badReq -Target 'main' -AllowMainRestart
+    Assert ($r.exitCode -eq 2 -and $r.action -eq 'BLOCKED' -and $r.reason -eq 'unmapped-main-restart-intent') 'outside-root path was not blocked'
+    Assert ((@($script:calls | Where-Object { $_ -ne 'write' }).Count -eq 0) -and ('write' -in $script:calls)) "unexpected calls: $($script:calls -join ',')"
+}
 Write-Host "RESULT pass=$script:passed fail=$script:failed"
-if ($script:failed -gt 0 -or $script:passed -ne 5) { exit 1 }
+if ($script:failed -gt 0 -or $script:passed -ne 8) { exit 1 }
 exit 0

@@ -40,6 +40,13 @@ autoflow는 첫 인수여야 하며, 옵션 의미를 자동으로 바꾸지 않
   superseded --ledger <dir>
       같은 첨부 접두어(예: codex-api3-stream-failed-*)의 더 새 ledger가
       완료를 남겼는지 -> JSON {superseded, by, byResult, passItems, checked}
+  resolve-question [--question TEXT] [--operation OP] [--target TARGET]
+                   [--environment ENV] [--resource-id ID] [--path P]
+                   [--task-id ID] [--lane-id ID] [--root DIR] [--stdin-json]
+      질문 전 승인·리소스 근거를 allowlist 문서만 읽어 판정한다.
+      stdin의 bounded JSON 객체(64KiB 이하)도 받는다. 쓰기·네트워크·lease
+      변경·승인 소비 없이 lookupStatus/authorityState/evidenceRefs/
+      alternatives/reasonCodes/laneAction/deferredAskOnce를 출력한다.
 
 Usage:
   python -B scripts/codex_auto_unblock.py <subcommand> ...
@@ -48,7 +55,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -939,6 +948,1100 @@ def superseded_eval(ledger):
 
 
 # ---------------------------------------------------------------------------
+# resolve-question — 질문 전 읽기 전용 승인·리소스 조회
+# ---------------------------------------------------------------------------
+RESOLVE_INPUT_MAX_BYTES = 64 * 1024
+RESOLVE_SOURCE_READ_MAX = 128 * 1024
+RESOLVE_TOTAL_READ_MAX = 2 * 1024 * 1024
+RESOLVE_MAX_RULE_FILES = 320
+RESOLVE_MAX_EVIDENCE = 12
+RESOLVE_ALLOWED_EXTS = {".md", ".json", ".yaml", ".yml", ".txt"}
+RESOLVE_FIXED_SOURCES = (
+    "AGENTS.md",
+    "config/project-resources.json",
+    "docs/RAG_SPARSE_STATUS.md",
+    "data/agent-handoff/DOT_MEMORY_PACK.md",
+    "docs/PROJECT_STATUS.md",
+)
+RESOLVE_RULES_DIR = "docs/agents-rules"
+
+RESOLVE_POSITIVE_RE = re.compile(
+    r"standing\s+approval|상시\s*승인|추가\s*확인\s*없이|without\s+asking|"
+    r"no\s+approval\s+card|do\s+these\s+directly|approved|approval\s+granted|"
+    r"승인됨|승인한다|허용|묻지\s*않|질문\s*없이|100%\s*free", re.IGNORECASE)
+RESOLVE_STRONG_APPROVAL_RE = re.compile(
+    r"standing\s+approval|상시\s*승인|추가\s*확인\s*없이|without\s+asking|"
+    r"no\s+approval\s+card|do\s+these\s+directly|묻지\s*않|질문\s*없이",
+    re.IGNORECASE)
+RESOLVE_NO_APPROVAL_RE = re.compile(
+    r"no\s+(?:exact\s+|write\s+)?approval|grant\s+no|not\s+approved|"
+    r"does\s+not\s+approve|승인하지\s*않는다|승인(?:은|을)?\s*없|"
+    r"별도\s*승인|approval\s+required|needs?\s+approval", re.IGNORECASE)
+RESOLVE_HARD_DENY_RE = re.compile(
+    r"forbidden|prohibited|must\s+not|do\s+not|never|금지|하지\s*말|"
+    r"절대|hard\s+stop", re.IGNORECASE)
+RESOLVE_STALE_RE = re.compile(
+    r"\bhistorical\b|\bstale\b|\bretired\b|superseded|tombstone|"
+    r"대체되었|폐기", re.IGNORECASE)
+RESOLVE_WRITE_RE = re.compile(
+    r"write|upsert|insert|create|update|mutat|delete|remove|reindex|index|"
+    r"register|registration|쓰기|업서트|생성|등록|변경|삭제|재색인|인덱스",
+    re.IGNORECASE)
+RESOLVE_AUTH_RE = re.compile(
+    r"oauth|login|log[-\s]?in|link|connect|account|계정|로그인|연결",
+    re.IGNORECASE)
+RESOLVE_VERIFY_RE = re.compile(
+    r"verify|verification|test|acceptance|검증|테스트|수락", re.IGNORECASE)
+RESOLVE_READ_RE = re.compile(
+    r"read|lookup|query|search|조회|읽기|검색", re.IGNORECASE)
+RESOLVE_ALTERNATIVE_RE = re.compile(
+    r"loopback|루프백|compile|test|검증|테스트|script|server|browser|"
+    r"build|빌드", re.IGNORECASE)
+RESOLVE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,}|[가-힣]{2,}")
+RESOLVE_TARGET_STOPWORDS = {
+    "the", "and", "for", "with", "may", "can", "could", "should", "user",
+    "approval", "approved", "write", "read", "local", "loopback", "remote",
+    "hosted", "prod", "production", "nonprod", "non-prod", "index", "query",
+    "승인", "질문", "여부", "가능", "해도", "되는가", "사용자", "작업",
+}
+
+
+class ResolveInputError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _first_key(mapping, *names):
+    for name in names:
+        if name in mapping:
+            return mapping[name]
+    lowered = {str(k).lower(): k for k in mapping}
+    for name in names:
+        key = lowered.get(name.lower())
+        if key is not None:
+            return mapping[key]
+    return None
+
+
+def _clean_optional_str(value, field, max_len=512):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ResolveInputError("invalid-" + field)
+    value = value.strip()
+    if len(value) > max_len:
+        raise ResolveInputError("oversized-" + field)
+    return value
+
+
+def _clean_str_list(value, field, max_items=32, max_len=512):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or len(value) > max_items:
+        raise ResolveInputError("invalid-" + field)
+    out = []
+    for item in value:
+        item = _clean_optional_str(item, field, max_len)
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def _normalize_resolve_request(raw):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ResolveInputError("invalid-request-object")
+    question = _clean_optional_str(
+        _first_key(raw, "question", "text", "ask", "prompt"), "question", 4096)
+    operation_value = _first_key(raw, "operation", "action")
+    operation = ""
+    target = ""
+    environment = ""
+    operation_paths = []
+    if isinstance(operation_value, dict):
+        operation = _clean_optional_str(
+            _first_key(operation_value, "operation", "action", "name", "type"),
+            "operation", 256)
+        target = _clean_optional_str(
+            _first_key(operation_value, "targetRef", "target", "resource", "resourceId"),
+            "target", 512)
+        environment = _clean_optional_str(
+            _first_key(operation_value, "environment", "env", "surface"),
+            "environment", 256)
+        operation_paths = _clean_str_list(
+            _first_key(operation_value, "paths", "path", "targetPaths"), "paths")
+    else:
+        operation = _clean_optional_str(operation_value, "operation", 256)
+    target = target or _clean_optional_str(
+        _first_key(raw, "targetRef", "target", "resource", "resourceName"),
+        "target", 512)
+    environment = environment or _clean_optional_str(
+        _first_key(raw, "environment", "env", "surface"), "environment", 256)
+    resource_ids = _clean_str_list(
+        _first_key(raw, "resourceIds", "resourceId", "resources"), "resourceIds")
+    approved_resource_ids = _clean_str_list(
+        _first_key(raw, "approvedResourceIds", "approvedResourceId", "approvedResources"),
+        "approvedResourceIds")
+    paths = _clean_str_list(_first_key(raw, "paths", "path", "targetPaths"), "paths")
+    for item in operation_paths:
+        if item not in paths:
+            paths.append(item)
+    receipts = _first_key(raw, "approvalReceipts", "receipts", "authorizationReceipts")
+    if receipts is None:
+        receipts = []
+    if not isinstance(receipts, list) or len(receipts) > 8:
+        raise ResolveInputError("invalid-approvalReceipts")
+    required = _first_key(raw, "required", "essential", "mandatory")
+    if required is None:
+        required = True
+    if not isinstance(required, bool):
+        raise ResolveInputError("invalid-required")
+    normalized = {
+        "question": question,
+        "operation": operation,
+        "targetRef": target,
+        "environment": environment,
+        "resourceIds": resource_ids,
+        "approvedResourceIds": approved_resource_ids,
+        "paths": paths,
+        "taskId": _clean_optional_str(_first_key(raw, "taskId", "task"), "taskId", 256),
+        "laneId": _clean_optional_str(_first_key(raw, "laneId", "lane"), "laneId", 256),
+        "instructionRef": _clean_optional_str(
+            _first_key(raw, "instructionRef", "instruction"), "instructionRef", 256),
+        "root": _clean_optional_str(_first_key(raw, "root", "projectRoot"), "root", 1024),
+        "required": required,
+        "approvalReceipts": receipts,
+    }
+    if not (question or operation or target or resource_ids or approved_resource_ids):
+        raise ResolveInputError("missing-question-or-operation")
+    return normalized
+
+
+_RESOLVE_EXPORT_RE = re.compile(
+    r"\b(?:export|dump|extract|copy|replicate|clone|transfer|migrate|deploy|publish)\b"
+    r"|내보내|추출|복제|이관|배포|반영",
+    re.I,
+)
+_RESOLVE_INSPECT_RE = re.compile(
+    r"\b(?:inspect|check|audit|status|show|lookup|list|discover)\b|조회|확인|점검",
+    re.I,
+)
+_NON_LOCAL_RE = re.compile(
+    r"(?<![a-z0-9])non[-_\s]*local(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:remote|staging|hosted|cloud|external|public)(?![a-z0-9])"
+    r"|비\s*로컬|원격|외부|호스팅|스테이징",
+    re.I,
+)
+_LOOPBACK_LOCAL_RE = re.compile(
+    r"(?<![a-z0-9])(?<!non-)(?<!non )(?<!non_)(?:loopback|127\.0\.0\.1|localhost|local)(?![a-z0-9])"
+    r"|(?<!비)(?<!비 )(?:루프백|로컬)",
+    re.I,
+)
+_LOOPBACK_HARD_SCOPE_RE = re.compile(
+    r"(?<![a-z0-9])(?<!non-)(?<!non )(?:copy|clone|export|dump|extract)[-_\s]+(?:[a-z0-9_-]+\s+){0,3}"
+    r"(?:prod(?:uction)?[-_\s]+)?(?:oauth|auth|access|session|chatgpt)?[-_\s]*token"
+    r"|(?<![a-z0-9])(?<!non-)(?<!non )prod(?:uction)?(?:\s+[a-z0-9_-]+){0,2}\s+"
+    r"(?:auth|oauth|db|token|account|login|credential)s?[-_\s]*(?:copy|clone|export|dump|extract)?"
+    r"|(?<![a-z0-9])(?<!non-)(?<!non )prod(?:uction)?(?![a-z0-9])"
+    r"|(?<!비)(?<!비 )운영(?!자)(?:(?:\s+[a-z0-9가-힣_-]+){0,3}[\s,·/]*(?:로그인|인증|db|토큰|계정|환경)"
+    r"(?:\s*(?:,|·|/)\s*(?:로그인|인증|db|토큰|계정|환경))*[\s\S]{0,16}(?:복제|복사|내보내|추출|이관))?"
+    r"|token[-_\s]*(?:copy|clone|export|dump|extract|theft|exfil|steal)"
+    r"|토큰\s*(?:복제|복사|내보내|추출|유출)|인증\s*복제"
+    r"|security[-_\s]*bypass|보안\s*우회|privilege[-_\s]*escalation|권한\s*확대"
+    r"|(?<![a-z0-9])(?:deploy|github)(?![a-z0-9])|배포|신규\s*유료|paid[-_\s]*(?:cost|api|billing)",
+    re.I,
+)
+_NEGATION_PRE_RE = re.compile(
+    r"(?:do\s+not|don't|does\s+not|doesn't|must\s+not|never|without|no|not|exclude|skip|avoid)"
+    r"(?:\s+(?:copy(?:ing)?|us(?:e|ing)|touch(?:ing)?|access(?:ing)?|read(?:ing)?|writ(?:e|ing)))?\s+$",
+    re.I,
+)
+_NEGATION_POST_RE = re.compile(
+    r"^\s*(?:은|는|을|를|이|가|도)?\s*"
+    r"(?:하지\s*않|않습|않는다|않음|금지|없이|없음|제외|안\s*함|안\s*하|"
+    r"(?:is|are|be)\s+(?:not|forbidden|prohibited)|not\b|forbidden|prohibited)",
+    re.I,
+)
+
+
+def _has_unnegated_match(rx, text):
+    body = text or ""
+    for match in rx.finditer(body):
+        pre = re.split(r"[.?!;\n]", body[max(0, match.start() - 56):match.start()])[-1]
+        post = re.split(r"[.?!;\n]", body[match.end():min(len(body), match.end() + 48)])[0]
+        if _NEGATION_PRE_RE.search(pre) or _NEGATION_POST_RE.search(post):
+            continue
+        return True
+    return False
+_UNAPPROVED_ACCOUNT_RE = re.compile(
+    r"(?<![a-z0-9-])(?:unapproved|unauthorized|unverified|untried|unregistered)(?![a-z0-9-])"
+    r"|(?<![a-z0-9-])not[-_\s]+(?:yet[-_\s]+)?approved(?![a-z0-9-])"
+    r"|(?<![a-z0-9-])(?:new|another|second|extra|fresh|unknown)[-_\s]+(?:[a-z0-9_-]+\s+){0,3}"
+    r"(?:account|acct|user|profile|credential|token|session)s?(?![a-z0-9-])"
+    r"|미승인|승인되지\s*않|허가되지\s*않"
+    r"|(?:신규|새)\s*(?:[가-힣a-z0-9_-]+\s+){0,3}(?:계정|토큰|세션)",
+    re.I,
+)
+
+
+def _infer_operation_class(operation, question):
+    op = (operation or "").lower()
+    text = (op + " " + (question or "").lower()).strip()
+    def has(rx):
+        return bool(rx.search(op)) or (not op and bool(rx.search(text)))
+    if _RESOLVE_EXPORT_RE.search(op if op else text):
+        return "export"
+    if has(RESOLVE_AUTH_RE):
+        return "auth-link"
+    if re.search(r"delete|remove|drop|truncate|삭제", text):
+        return "delete"
+    if has(RESOLVE_WRITE_RE):
+        return "write"
+    if has(RESOLVE_VERIFY_RE):
+        return "verify"
+    if has(RESOLVE_READ_RE):
+        return "read"
+    if _RESOLVE_INSPECT_RE.search(op if op else text):
+        return "inspect"
+    return "unknown"
+
+
+def _resolve_target_terms(norm):
+    terms = []
+    def add(value):
+        for token in RESOLVE_TOKEN_RE.findall((value or "").lower()):
+            token = token.strip(".-_")
+            if len(token) >= 3 and token not in RESOLVE_TARGET_STOPWORDS:
+                if token not in terms:
+                    terms.append(token)
+    for value in norm.get("resourceIds", []):
+        add(value)
+    for value in norm.get("approvedResourceIds", []):
+        add(value)
+    add(norm.get("targetRef", ""))
+    if not terms:
+        add(norm.get("question", ""))
+    return terms[:12]
+
+
+def _extract_path_tokens(text):
+    out = []
+    for raw in re.split(r"\s+", text or ""):
+        token = raw.strip("\"'`()[]{}<>,;:")
+        if not token or len(token) > 1024:
+            continue
+        low = token.lower().replace("\\", "/")
+        if (low.startswith((".env", ".secrets", "auth.json", "credentials", "../"))
+                or token.startswith("..\\")
+                or re.match(r"^[a-zA-Z]:[\\/]", token)
+                or token.startswith("\\\\")
+                or "/" in token or "\\" in token):
+            if token not in out:
+                out.append(token)
+    return out[:32]
+
+
+def _secret_path_reason(raw):
+    normalized = str(raw).replace("\\", "/")
+    parts = [p.lower() for p in normalized.split("/") if p not in ("", ".")]
+    leaf = parts[-1] if parts else normalized.lower()
+    if leaf.startswith(".env"):
+        return "secret-env-path-denied"
+    if any(p == ".secrets" or p.startswith(".secrets") for p in parts):
+        return "secret-dotsecrets-path-denied"
+    if leaf == "auth.json":
+        return "secret-auth-json-path-denied"
+    if any(p == "credentials" or p.startswith("credentials.") for p in parts):
+        return "secret-credentials-path-denied"
+    if leaf in {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"} or leaf.endswith(
+            (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".keytab")):
+        return "credential-material-path-denied"
+    return None
+
+
+def _is_reparse_path(path):
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & 0x400)
+
+
+def _path_inside(root, candidate):
+    try:
+        root_norm = os.path.normcase(os.path.abspath(str(root)))
+        cand_norm = os.path.normcase(os.path.abspath(str(candidate)))
+        return os.path.commonpath([root_norm, cand_norm]) == root_norm
+    except (OSError, ValueError):
+        return False
+
+
+def _path_chain_has_reparse(root, candidate):
+    if _is_reparse_path(root):
+        return True
+    try:
+        rel = os.path.relpath(str(candidate), str(root))
+    except (OSError, ValueError):
+        return True
+    if rel.startswith(".."):
+        return True
+    current = str(root)
+    for part in rel.split(os.sep):
+        if part in ("", "."):
+            continue
+        current = os.path.join(current, part)
+        if _is_reparse_path(current):
+            return True
+    return False
+
+
+def _validate_resolve_paths(root, paths):
+    rows, denials = [], []
+    root_abs = os.path.abspath(str(root))
+    for raw in paths[:32]:
+        reason = _secret_path_reason(raw)
+        normalized = raw.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p not in ("", ".")]
+        if reason is None and any(p == ".." for p in parts):
+            reason = "traversal-path-denied"
+        candidate = None
+        relative = None
+        if reason is None:
+            if Path(raw).is_absolute() or raw.startswith(("/", "\\")):
+                candidate = os.path.abspath(raw)
+            else:
+                candidate = os.path.abspath(os.path.join(root_abs, raw))
+            if not _path_inside(root_abs, candidate):
+                reason = "out-of-root-path-denied"
+            elif _path_chain_has_reparse(root_abs, candidate):
+                reason = "reparse-point-path-denied"
+            else:
+                relative = os.path.relpath(candidate, root_abs).replace(os.sep, "/")
+        row = {"inputSha256": hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16],
+               "denied": reason}
+        if relative:
+            row["path"] = relative
+        rows.append(row)
+        if reason:
+            denials.append(row)
+    return rows, denials
+
+
+def _iter_rules_files(root):
+    base = Path(root) / RESOLVE_RULES_DIR
+    files, skips = [], []
+    try:
+        mode = os.lstat(base).st_mode
+    except OSError:
+        return files, skips
+    if not stat.S_ISDIR(mode) or _is_reparse_path(base):
+        return files, skips
+    stack = [(base, 0)]
+    while stack and len(files) < RESOLVE_MAX_RULE_FILES:
+        current, depth = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            skips.append({"path": str(current), "reason": "source-list-unreadable"})
+            continue
+        for entry in entries:
+            if len(files) >= RESOLVE_MAX_RULE_FILES:
+                break
+            rel = os.path.relpath(str(entry), str(root)).replace(os.sep, "/")
+            if _secret_path_reason(rel):
+                skips.append({"path": rel, "reason": "secret-source-skipped"})
+                continue
+            if _is_reparse_path(entry):
+                skips.append({"path": rel, "reason": "reparse-source-skipped"})
+                continue
+            try:
+                mode = os.lstat(entry).st_mode
+            except OSError:
+                skips.append({"path": rel, "reason": "source-stat-failed"})
+                continue
+            if stat.S_ISDIR(mode) and depth < 4:
+                stack.append((entry, depth + 1))
+            elif stat.S_ISREG(mode) and entry.suffix.lower() in RESOLVE_ALLOWED_EXTS:
+                files.append(entry)
+    if len(files) >= RESOLVE_MAX_RULE_FILES:
+        skips.append({"path": RESOLVE_RULES_DIR, "reason": "rule-file-cap"})
+    return files, skips
+
+
+def _collect_resolve_sources(root):
+    root = Path(root)
+    candidates, seen = [], set()
+    for rel in RESOLVE_FIXED_SOURCES:
+        candidates.append(root / rel)
+    rules, skips = _iter_rules_files(root)
+    candidates.extend(rules)
+    sources = []
+    total = 0
+    for path in candidates:
+        key = os.path.normcase(os.path.abspath(str(path)))
+        if key in seen:
+            continue
+        seen.add(key)
+        rel = os.path.relpath(str(path), str(root)).replace(os.sep, "/")
+        if _secret_path_reason(rel):
+            skips.append({"path": rel, "reason": "secret-source-skipped"})
+            continue
+        if _is_reparse_path(path):
+            skips.append({"path": rel, "reason": "reparse-source-skipped"})
+            continue
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            continue
+        if not stat.S_ISREG(mode) or total >= RESOLVE_TOTAL_READ_MAX:
+            if not stat.S_ISREG(mode):
+                skips.append({"path": rel, "reason": "not-regular-source"})
+            continue
+        remaining = min(RESOLVE_SOURCE_READ_MAX, RESOLVE_TOTAL_READ_MAX - total)
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(remaining + 1)
+        except OSError:
+            skips.append({"path": rel, "reason": "source-read-failed"})
+            continue
+        truncated = len(data) > remaining
+        data = data[:remaining]
+        total += len(data)
+        sources.append({"path": rel, "bytes": len(data), "truncated": truncated,
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "text": data.decode("utf-8", errors="replace")})
+    if total >= RESOLVE_TOTAL_READ_MAX:
+        skips.append({"path": "allowlist", "reason": "total-read-cap"})
+    return sources, skips, total
+
+
+def _evidence_entries(sources, target_terms):
+    entries = []
+    for src in sources:
+        lines = src["text"].splitlines()
+        file_lower = src["text"].lower()
+        file_has_target = any(term in file_lower for term in target_terms)
+        for index, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            lo = max(0, index - 4)
+            hi = min(len(lines), index + 3)
+            context = "\n".join(lines[lo:hi])
+            excerpt = mask(line.strip())[:240]
+            entries.append({
+                "path": src["path"],
+                "line": index,
+                "ref": "%s:%d" % (src["path"], index),
+                "text": excerpt,
+                "context": mask(context)[:1400],
+                "fileHasTarget": file_has_target,
+            })
+    return entries
+
+
+def _action_matches(context, operation_class):
+    if operation_class in ("write", "delete"):
+        return bool(RESOLVE_WRITE_RE.search(context))
+    if operation_class == "auth-link":
+        return bool(RESOLVE_AUTH_RE.search(context))
+    if operation_class == "verify":
+        return bool(RESOLVE_VERIFY_RE.search(context))
+    if operation_class == "read":
+        return bool(RESOLVE_READ_RE.search(context))
+    if operation_class in ("export", "unknown"):
+        return False
+    return bool(RESOLVE_VERIFY_RE.search(context) or RESOLVE_READ_RE.search(context))
+
+
+def _environment_matches(context, environment):
+    env = (environment or "").strip().lower()
+    if not env:
+        return True
+    low = context.lower()
+    if "nonprod" in env or "non-prod" in env or "비운영" in env:
+        return any(x in low for x in ("nonprod", "non-prod", "비운영", "test", "synthetic", "합성"))
+    if _NON_LOCAL_RE.search(env):
+        return any(x in low for x in ("hosted", "remote", "external", "non-local", "nonlocal", "cloud", "staging", "외부", "호스팅", "원격", "스테이징"))
+    if _LOOPBACK_LOCAL_RE.search(env):
+        return bool(_LOOPBACK_LOCAL_RE.search(low))
+    if "prod" in env or "운영" in env:
+        return any(x in low for x in ("prod", "production", "운영"))
+    return True
+
+
+def _classify_authority_entries(entries, operation_class, target_terms, environment=""):
+    positive, missing, hard, stale_positive, relevant = [], [], [], [], []
+    for entry in entries:
+        context = entry["context"]
+        line = entry["text"]
+        low = context.lower()
+        line_low = line.lower()
+        target_context_hit = any(term in low for term in target_terms)
+        target_line_hit = any(term in line_low for term in target_terms)
+        file_target = (entry.get("fileHasTarget") and bool(target_terms)
+                       and entry["path"].replace("\\", "/") == "docs/RAG_SPARSE_STATUS.md")
+        if not (target_context_hit or file_target):
+            continue
+        positive_marker = bool(RESOLVE_POSITIVE_RE.search(context))
+        missing_marker = bool(RESOLVE_NO_APPROVAL_RE.search(line))
+        hard_marker = bool(RESOLVE_HARD_DENY_RE.search(line))
+        action_hit = _action_matches(line, operation_class)
+        if not (positive_marker or missing_marker or hard_marker):
+            continue
+        is_stale = bool(RESOLVE_STALE_RE.search(context))
+        classified = False
+        if hard_marker and action_hit:
+            hard.append(entry)
+            classified = True
+        elif missing_marker and (action_hit or "approval" in line_low or "승인" in line):
+            missing.append(entry)
+            classified = True
+        elif (positive_marker and action_hit
+              and _environment_matches(context, environment)
+              and (target_line_hit or target_context_hit)):
+            (stale_positive if is_stale else positive).append(entry)
+            classified = True
+        if classified:
+            relevant.append(entry)
+    return {"positive": positive, "missing": missing, "hard": hard,
+            "stalePositive": stale_positive, "relevant": relevant}
+
+
+def _refs(entries, limit=RESOLVE_MAX_EVIDENCE):
+    out = []
+    for entry in entries:
+        ref = entry["ref"] if isinstance(entry, dict) else str(entry)
+        if ref not in out:
+            out.append(ref)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _resource_declarations(sources, norm):
+    refs, declared = [], []
+    wanted = {x.lower() for x in norm.get("resourceIds", []) + norm.get("approvedResourceIds", [])}
+    target = " ".join([
+        norm.get("targetRef") or "",
+        norm.get("operation") or "",
+        norm.get("question") or "",
+    ]).lower()
+    for src in sources:
+        if src["path"].replace("\\", "/") != "config/project-resources.json":
+            continue
+        try:
+            catalog = json.loads(src["text"])
+        except ValueError:
+            catalog = {}
+        providers = catalog.get("providers", {}) if isinstance(catalog, dict) else {}
+        if isinstance(providers, dict):
+            for name in providers:
+                low = str(name).lower()
+                if low in wanted or (low and low in target):
+                    if low not in declared:
+                        declared.append(low)
+        for index, line in enumerate(src["text"].splitlines(), 1):
+            lowline = line.lower()
+            if any(term in lowline for term in wanted) or any(
+                    name and '"' + name + '"' in lowline for name in declared):
+                refs.append({"ref": "config/project-resources.json:%d" % index,
+                             "path": src["path"], "line": index,
+                             "text": line.strip()[:240], "context": line.strip()[:240],
+                             "fileHasTarget": True})
+    return refs, declared
+
+
+def _receipt_scope_value(binding, *names):
+    if not isinstance(binding, dict):
+        return ""
+    value = _first_key(binding, *names)
+    if isinstance(value, list):
+        return " ".join(str(x) for x in value)
+    return str(value or "")
+
+
+def _receipt_adapter(norm):
+    receipts = norm.get("approvalReceipts", [])
+    if not receipts:
+        return None
+    refs, reasons = [], []
+    state = None
+    now = datetime.now(timezone.utc)
+    wanted_target = (norm.get("targetRef") or "").lower()
+    wanted_env = (norm.get("environment") or "").lower()
+    wanted_op = (norm.get("operation") or "").lower()
+    wanted_resources = {x.lower() for x in norm.get("resourceIds", [])}
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            reasons.append("invalid-receipt-metadata")
+            continue
+        rid = str(_first_key(receipt, "requestId", "id", "approvalId") or "unsigned")
+        digest = hashlib.sha256(rid.encode("utf-8", "replace")).hexdigest()[:16]
+        refs.append("receipt-sha256:" + digest)
+        binding = _first_key(receipt, "binding", "scope", "operation")
+        if not isinstance(binding, dict):
+            binding = receipt
+        target = _receipt_scope_value(binding, "targetRef", "target", "resource", "resourceId").lower()
+        env = _receipt_scope_value(binding, "environment", "env", "surface").lower()
+        op = _receipt_scope_value(binding, "operation", "action", "name", "type").lower()
+        exact_target = bool(target and (target == wanted_target or target in wanted_resources))
+        exact_env = (not wanted_env or env == wanted_env)
+        exact_op = bool(op and op == wanted_op)
+        if not (exact_target and exact_env and exact_op):
+            reasons.append("receipt-scope-mismatch")
+            state = state or "UNVERIFIED"
+            continue
+        expires = _parse_utc(str(_first_key(receipt, "expiresAt", "expiresAtUtc") or ""))
+        if expires is not None and expires <= now:
+            reasons.append("stale-receipt")
+            state = "STALE" if state != "UNVERIFIED" else state
+        else:
+            # Caller-supplied receipt metadata is unauthenticated without
+            # independent cryptographic/store verification and never grants MATCHED.
+            reasons.append("unauthenticated-receipt-metadata")
+            state = state or "UNVERIFIED"
+    if state is None:
+        state = "UNVERIFIED"
+        reasons.append("receipt-unverified")
+    return {"state": state, "evidenceRefs": refs, "reasonCodes": reasons,
+            "relevant": bool(refs)}
+
+
+def _is_loopback_oauth_scope(norm):
+    combined = " ".join([
+        norm.get("question", ""), norm.get("operation", ""),
+        norm.get("targetRef", ""), norm.get("environment", ""),
+        " ".join(norm.get("resourceIds", [])),
+    ]).lower()
+    return (("oauth" in combined or "chatgpt" in combined)
+            and bool(_LOOPBACK_LOCAL_RE.search(combined)))
+
+
+def _evaluate_loopback_oauth(norm, entries, operation_class):
+    env = (norm.get("environment", "") or "").strip()
+    target = (norm.get("targetRef", "") or "").strip()
+    question = (norm.get("question", "") or "").strip()
+    operation = (norm.get("operation", "") or "").strip()
+    resources = " ".join(norm.get("resourceIds", []))
+    combined_identity = " ".join([question, operation, target, env, resources]).lower()
+    if "oauth" not in combined_identity and "chatgpt" not in combined_identity:
+        return None
+    if _is_pinecone_scope(norm):
+        return None
+    positive, guards = [], []
+    for entry in entries:
+        context = entry["context"]
+        low = context.lower()
+        if "oauth" not in low or not any(x in low for x in ("loopback", "루프백", "127.0.0.1", "localhost")):
+            continue
+        if RESOLVE_POSITIVE_RE.search(context):
+            positive.append(entry)
+        if (RESOLVE_NO_APPROVAL_RE.search(context) or "별도 승인" in context
+                or "운영 인증" in context or "보안 우회" in context):
+            guards.append(entry)
+    struct_nonlocal_text = " ".join([operation, env, target, resources])
+    struct_hard_text = " ".join([operation, target, env, resources])
+    non_local_hit = (
+        bool(_NON_LOCAL_RE.search(struct_nonlocal_text))
+        or _has_unnegated_match(_NON_LOCAL_RE, question)
+    )
+    hard_scope = (
+        bool(_LOOPBACK_HARD_SCOPE_RE.search(struct_hard_text))
+        or _has_unnegated_match(_LOOPBACK_HARD_SCOPE_RE, question)
+        or operation_class in {"export", "delete"}
+    )
+    unapproved_hit = (
+        bool(_UNAPPROVED_ACCOUNT_RE.search(struct_hard_text))
+        or _has_unnegated_match(_UNAPPROVED_ACCOUNT_RE, question)
+    )
+    is_loopback_req = _is_loopback_oauth_scope(norm)
+    if not is_loopback_req and not non_local_hit and not hard_scope and not unapproved_hit:
+        return None
+    if non_local_hit or hard_scope:
+        if not (positive or guards) and not is_loopback_req:
+            return None
+        reasons = []
+        if non_local_hit:
+            reasons.append("loopback-oauth-non-local-excluded")
+        if hard_scope:
+            reasons.append("loopback-oauth-scope-hard-denied")
+        return {"state": "DENIED", "evidenceRefs": _refs(guards or positive),
+                "reasonCodes": reasons, "relevant": True}
+    if unapproved_hit:
+        if not (positive or guards):
+            return None
+        return {"state": "MISSING", "evidenceRefs": _refs(guards or positive),
+                "reasonCodes": ["unapproved-or-new-account-scope"], "relevant": True}
+    if not positive:
+        return None
+    env_ok = bool(_LOOPBACK_LOCAL_RE.search(env)) if env else (
+        bool(_LOOPBACK_LOCAL_RE.search(target)) or bool(_LOOPBACK_LOCAL_RE.search(question))
+    )
+    target_ok = not _NON_LOCAL_RE.search(target) and not _NON_LOCAL_RE.search(operation)
+    exact = (operation_class in {"auth-link", "verify", "read", "inspect"} and env_ok and target_ok)
+    if exact:
+        return {"state": "MATCHED", "evidenceRefs": _refs(positive + guards),
+                "reasonCodes": ["standing-approval-scope-matched"], "relevant": True}
+    return {"state": "UNVERIFIED", "evidenceRefs": _refs(positive + guards),
+            "reasonCodes": ["standing-approval-scope-not-exact"], "relevant": True}
+
+
+def _is_pinecone_scope(norm):
+    combined = " ".join([
+        norm.get("question", ""), norm.get("operation", ""), norm.get("targetRef", ""),
+        norm.get("environment", ""),
+        " ".join(norm.get("resourceIds", [])),
+        " ".join(norm.get("approvedResourceIds", [])),
+    ]).lower()
+    return "pinecone" in combined or "파인콘" in combined
+
+
+def _evaluate_pinecone(norm, entries, declaration_refs, operation_class):
+    if not _is_pinecone_scope(norm):
+        return None
+    relevant_entries = []
+    for entry in entries:
+        path_norm = entry["path"].replace("\\", "/")
+        context = entry["context"]
+        low = context.lower()
+        line_low = entry["text"].lower()
+        if path_norm != "docs/RAG_SPARSE_STATUS.md":
+            if "pinecone" not in line_low and "파인콘" not in line_low:
+                continue
+            if any(
+                guard in line_low
+                for guard in (
+                    "보존",
+                    "safety rules",
+                    "never turn",
+                    "waiver",
+                    "승인 대상 조회",
+                    "원격 쓰기",
+                    "인덱스 이름",
+                    "ask-remote-resource",
+                )
+            ):
+                continue
+        target_hit = "pinecone" in low or "파인콘" in low or entry.get("fileHasTarget")
+        if not target_hit:
+            continue
+        if not (RESOLVE_POSITIVE_RE.search(context) or RESOLVE_NO_APPROVAL_RE.search(context)
+                or RESOLVE_HARD_DENY_RE.search(context) or _action_matches(context, operation_class)):
+            continue
+        relevant_entries.append(entry)
+    classified = _classify_authority_entries(
+        relevant_entries, operation_class, ["pinecone", "파인콘"], norm.get("environment", ""))
+    refs = declaration_refs + classified["relevant"]
+    reasons = []
+    if declaration_refs:
+        reasons.append("resource-declaration-only")
+    if classified["hard"] and operation_class in ("write", "delete"):
+        reasons.append("explicit-hosted-write-prohibited")
+        state = "DENIED"
+    elif classified["positive"] and not classified["missing"]:
+        reasons.append("exact-write-approval-matched")
+        state = "MATCHED"
+    elif classified["positive"] and classified["missing"]:
+        reasons.append("conflicting-authority")
+        state = "UNVERIFIED"
+    elif classified["stalePositive"] and not classified["missing"]:
+        reasons.append("stale-write-approval")
+        state = "STALE"
+    elif operation_class in ("write", "delete") and (classified["missing"] or declaration_refs):
+        reasons.append("missing-write-approval")
+        state = "MISSING"
+    elif classified["missing"] or (operation_class in ("verify", "auth-link", "inspect") and declaration_refs):
+        reasons.append("missing-operation-approval")
+        state = "MISSING"
+    elif classified["relevant"] or declaration_refs:
+        reasons.append("authority-scope-unverified")
+        state = "UNVERIFIED"
+    else:
+        return None
+    return {"state": state, "evidenceRefs": _refs(refs), "reasonCodes": reasons,
+            "relevant": True}
+
+
+def _evaluate_generic(norm, entries, operation_class, target_terms):
+    classified = _classify_authority_entries(
+        entries, operation_class, target_terms, norm.get("environment", ""))
+    if not classified["relevant"]:
+        return None
+    if classified["hard"]:
+        state, reason = "DENIED", "explicit-authority-prohibition"
+    elif classified["positive"] and not classified["missing"]:
+        state, reason = "MATCHED", "standing-approval-scope-matched"
+    elif classified["positive"] and classified["missing"]:
+        state, reason = "UNVERIFIED", "conflicting-authority"
+    elif classified["stalePositive"] and not classified["missing"]:
+        state, reason = "STALE", "stale-authority-evidence"
+    elif classified["missing"]:
+        state, reason = "MISSING", "authority-not-found-in-allowlist"
+    else:
+        state, reason = "UNVERIFIED", "authority-scope-unverified"
+    return {"state": state, "evidenceRefs": _refs(classified["relevant"]),
+            "reasonCodes": [reason], "relevant": True}
+
+
+def _find_resolve_alternatives(entries, norm, operation_class):
+    if operation_class not in ("write", "delete"):
+        return []
+    rows = []
+    for entry in entries:
+        rel = entry["path"].replace("\\", "/")
+        leaf = rel.rsplit("/", 1)[-1].lower()
+        if not rel.startswith(RESOLVE_RULES_DIR + "/"):
+            continue
+        if "/proposals/" in rel or leaf in {"agents-index.md", "map.md"} or leaf.endswith("-index.md"):
+            continue
+        if (RESOLVE_ALTERNATIVE_RE.search(entry["text"])
+                and RESOLVE_STRONG_APPROVAL_RE.search(entry["context"])):
+            rows.append(entry)
+    if not rows:
+        return []
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["path"], []).append(row)
+    def group_score(item):
+        path, group = item
+        bonus = 20 if ("away-mode" in path.lower() or "no-question" in path.lower()) else 0
+        return (len(group) + bonus, path)
+    rows = max(groups.items(), key=group_score)[1]
+    loopback = any(("loopback" in row["context"].lower() or "루프백" in row["context"])
+                   for row in rows)
+    alt_id = "local-loopback-contract-check" if loopback else "local-build-test-verification"
+    return [{"id": alt_id,
+             "kind": "loopback" if loopback else "local-test",
+             "covers": "local-contract-only-not-hosted-mutation",
+             "summary": "Run the approved local/loopback build, test, or contract verification lane; it does not prove the hosted mutation.",
+             "evidenceRefs": _refs(rows, 4)}]
+
+
+def _dedupe_keep_order(items, limit=None):
+    out = []
+    for item in items:
+        if item and item not in out:
+            out.append(item)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def _safe_label(value):
+    value = str(value or "").strip()
+    if not value:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,120}", value):
+        return value
+    return "sha256:" + hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _resolve_error_output(code, root=None):
+    return {"schemaVersion": "awx.resolve-question.v1",
+            "lookupStatus": "INDETERMINATE",
+            "authorityState": "UNVERIFIED",
+            "evidenceRefs": [], "alternatives": [],
+            "reasonCodes": [code],
+            "laneAction": "HOLD_BLOCKED_LANE_ONLY",
+            "deferredAskOnce": False,
+            "scopeDigest": "",
+            "root": _safe_label(root or "")}
+
+
+def resolve_question(request=None, root=None, **overrides):
+    """읽기 전용 승인·리소스 조회. 쓰기/네트워크/lease/승인 소비를 하지 않는다."""
+    raw = {}
+    try:
+        if isinstance(request, str):
+            raw["question"] = request
+        elif request is not None:
+            if not isinstance(request, dict):
+                raise ResolveInputError("invalid-request-object")
+            raw.update(request)
+        for key, value in overrides.items():
+            if value is not None:
+                raw[key] = value
+        if root is not None:
+            raw["root"] = str(root)
+        norm = _normalize_resolve_request(raw)
+    except ResolveInputError as error:
+        return _resolve_error_output(error.code, root)
+
+    root_value = norm.get("root") or str(Path(__file__).resolve().parents[1])
+    root_abs = os.path.abspath(os.path.expanduser(root_value))
+    operation_class = _infer_operation_class(norm.get("operation", ""), norm.get("question", ""))
+    target_terms = _resolve_target_terms(norm)
+    paths = list(norm.get("paths", []))
+    for token in _extract_path_tokens(norm.get("question", "")):
+        if token not in paths:
+            paths.append(token)
+    target = norm.get("targetRef", "")
+    if target and ("/" in target or "\\" in target or target.lower().startswith(
+            (".env", ".secrets", "auth.json", "credentials", ".."))):
+        if target not in paths:
+            paths.append(target)
+    path_rows, path_denials = _validate_resolve_paths(root_abs, paths)
+    scope_seed = {
+        "operation": norm.get("operation", ""), "operationClass": operation_class,
+        "targetSha256": hashlib.sha256(target.encode("utf-8", "replace")).hexdigest()[:16],
+        "environment": norm.get("environment", ""),
+        "resourceIds": sorted(x.lower() for x in norm.get("resourceIds", [])),
+        "approvedResourceIds": sorted(x.lower() for x in norm.get("approvedResourceIds", [])),
+        "pathSha256": sorted(row["inputSha256"] for row in path_rows),
+    }
+    scope_digest = hashlib.sha256(json.dumps(
+        scope_seed, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    def output(lookup, authority, refs, alternatives, reasons, deferred, extra=None):
+        result = {"schemaVersion": "awx.resolve-question.v1",
+                  "lookupStatus": lookup,
+                  "authorityState": authority,
+                  "evidenceRefs": _dedupe_keep_order(refs, RESOLVE_MAX_EVIDENCE),
+                  "alternatives": alternatives,
+                  "reasonCodes": _dedupe_keep_order(reasons, 12),
+                  "laneAction": "CONTINUE_LANE" if authority == "MATCHED" else "HOLD_BLOCKED_LANE_ONLY",
+                  "deferredAskOnce": bool(deferred),
+                  "scopeDigest": scope_digest}
+        operation_label = _safe_label(norm.get("operation", "") or operation_class)
+        target_label = _safe_label(target)
+        environment_label = _safe_label(norm.get("environment", ""))
+        if operation_label:
+            result["operation"] = operation_label
+        if target_label:
+            result["targetRef"] = target_label
+        if environment_label:
+            result["environment"] = environment_label
+        if norm.get("taskId"):
+            result["taskId"] = norm["taskId"]
+        if norm.get("laneId"):
+            result["laneId"] = norm["laneId"]
+        if extra:
+            result.update(extra)
+        return result
+
+    if path_denials:
+        codes = _dedupe_keep_order(row["denied"] for row in path_denials)
+        return output("INDETERMINATE", "DENIED", [], [], codes, False,
+                      {"inputPathFindings": [{"inputSha256": row["inputSha256"],
+                                               "denied": row["denied"]}
+                                              for row in path_denials],
+                       "scan": {"sourceCount": 0, "readBytes": 0, "openedEvidenceFiles": 0}})
+
+    sources, source_skips, read_bytes = _collect_resolve_sources(root_abs)
+    scan_meta = {"sourceCount": len(sources), "readBytes": read_bytes,
+                 "openedEvidenceFiles": len(sources),
+                 "sourceSkips": [{"path": _safe_label(row.get("path", "")),
+                                  "reason": row.get("reason", "")} for row in source_skips[:12]],
+                 "truncatedSources": [src["path"] for src in sources if src["truncated"]][:12]}
+    if not sources:
+        return output("NOT_FOUND", "UNVERIFIED", [], [],
+                      ["no-allowlisted-sources"], False, {"scan": scan_meta})
+
+    target_terms = _resolve_target_terms(norm)
+    entries = _evidence_entries(sources, target_terms)
+    declaration_refs, declared_resources = _resource_declarations(sources, norm)
+    receipt_eval = _receipt_adapter(norm)
+    evaluations = []
+    if receipt_eval:
+        evaluations.append(receipt_eval)
+    loopback_eval = _evaluate_loopback_oauth(norm, entries, operation_class)
+    pinecone_eval = _evaluate_pinecone(norm, entries, declaration_refs, operation_class)
+    if loopback_eval:
+        evaluations.append(loopback_eval)
+    if pinecone_eval:
+        evaluations.append(pinecone_eval)
+    if not (loopback_eval and loopback_eval.get("state") in {"MATCHED", "DENIED"}) and not pinecone_eval:
+        generic_eval = _evaluate_generic(norm, entries, operation_class, target_terms)
+        if generic_eval:
+            evaluations.append(generic_eval)
+
+    chosen = None
+    if any(row.get("state") == "DENIED" for row in evaluations):
+        chosen = next(row for row in evaluations if row.get("state") == "DENIED")
+    elif any(row.get("state") == "MATCHED" for row in evaluations):
+        chosen = next(row for row in evaluations if row.get("state") == "MATCHED")
+    elif any(row.get("state") == "STALE" for row in evaluations):
+        chosen = next(row for row in evaluations if row.get("state") == "STALE")
+    elif any(row.get("state") == "MISSING" for row in evaluations):
+        chosen = next(row for row in evaluations if row.get("state") == "MISSING")
+    elif evaluations:
+        chosen = evaluations[0]
+
+    evidence_refs = []
+    reason_codes = []
+    if chosen is not None:
+        evidence_refs.extend(chosen.get("evidenceRefs", []))
+        reason_codes.extend(chosen.get("reasonCodes", []))
+    if receipt_eval and chosen is not receipt_eval:
+        for code in receipt_eval.get("reasonCodes", []):
+            if code not in reason_codes:
+                reason_codes.append(code)
+        for ref in receipt_eval.get("evidenceRefs", []):
+            if ref not in evidence_refs:
+                evidence_refs.append(ref)
+    for row in declaration_refs:
+        if row["ref"] not in evidence_refs:
+            evidence_refs.append(row["ref"])
+    if declared_resources:
+        reason_codes.append("resource-declaration-observed")
+
+    if chosen is None:
+        authority = "MISSING" if declaration_refs else "UNVERIFIED"
+        lookup = "FOUND" if declaration_refs else "NOT_FOUND"
+        if declaration_refs:
+            reason_codes.append("resource-declaration-only")
+    else:
+        authority = chosen.get("state", "UNVERIFIED")
+        lookup = "FOUND" if chosen.get("relevant") or evidence_refs else "NOT_FOUND"
+    if "conflicting-authority" in reason_codes:
+        lookup = "INDETERMINATE"
+    if any(row.get("reason") in {"total-read-cap", "rule-file-cap"} for row in source_skips):
+        lookup = "INDETERMINATE"
+        reason_codes.append("source-scan-bounded-incomplete")
+
+    alternatives = []
+    if authority != "MATCHED":
+        alternatives = _find_resolve_alternatives(entries, norm, operation_class)
+        if alternatives:
+            reason_codes.append("approved-local-alternative-found")
+    deferred = (norm.get("required", True) and authority in {"MISSING", "STALE", "UNVERIFIED"})
+    extra = {"scan": scan_meta}
+    if declared_resources:
+        extra["declaredResources"] = declared_resources[:8]
+    return output(lookup, authority, evidence_refs, alternatives, reason_codes, deferred, extra)
+
+
+def _read_bounded_json_stream(stream, max_bytes=RESOLVE_INPUT_MAX_BYTES):
+    try:
+        if stream is None or (hasattr(stream, "isatty") and stream.isatty()):
+            return {}, None
+        data = stream.read(max_bytes + 1)
+    except (OSError, ValueError):
+        return None, "input-read-failed"
+    if data in (None, "", b""):
+        return {}, None
+    raw = data if isinstance(data, bytes) else str(data).encode("utf-8", "replace")
+    if len(raw) > max_bytes:
+        return None, "input-too-large"
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None, "invalid-input-json"
+    if not isinstance(obj, dict):
+        return None, "invalid-request-object"
+    return obj, None
+
+
+# ---------------------------------------------------------------------------
 def _safe_console_streams():
     """cp949 콘솔 크래시와 파이프 캡처 mojibake를 함께 막는다.
 
@@ -1013,6 +2116,27 @@ def main(argv=None):
                         help="D33 더 새 ledger 완료 여부")
     sp.add_argument("--ledger", required=True)
 
+    rq = sub.add_parser("resolve-question",
+                        help="질문 전 읽기 전용 승인·리소스 조회")
+    rq.add_argument("--question", "--text", dest="question", default=None)
+    rq.add_argument("--operation", "--action", dest="operation", default=None)
+    rq.add_argument("--target", "--target-ref", dest="target_ref", default=None)
+    rq.add_argument("--environment", "--env", dest="environment", default=None)
+    rq.add_argument("--resource-id", dest="resource_ids", action="append", default=[])
+    rq.add_argument("--approved-resource-id", dest="approved_resource_ids",
+                    action="append", default=[])
+    rq.add_argument("--path", dest="paths", action="append", default=[])
+    rq.add_argument("--task-id", dest="task_id", default=None)
+    rq.add_argument("--lane-id", dest="lane_id", default=None)
+    rq.add_argument("--root", dest="root", default=None,
+                    help="조회 루트 (기본: 이 스크립트의 상위 repo root)")
+    rq.add_argument("--stdin-json", action="store_true",
+                    help="stdin의 bounded JSON 요청을 읽는다")
+    rq.add_argument("--input-json", default=None,
+                    help="bounded JSON 문자열 또는 '-'(stdin)")
+    rq.add_argument("--optional", dest="required", action="store_false", default=None,
+                    help="필수 작업이 아니면 deferredAskOnce를 세우지 않는다")
+
     args = ap.parse_args(argv)
     if args.cmd == "budget":
         out = budget_eval(args.ledger, args.cap)
@@ -1033,6 +2157,49 @@ def main(argv=None):
                          context={"goalRevision": args.goal_revision,
                                   "planRevision": args.plan_revision,
                                   "inputPaths": args.input_path})
+    elif args.cmd == "resolve-question":
+        req, input_error = {}, None
+        use_stdin = (args.stdin_json or args.input_json == "-"
+                     or (args.question is None and args.input_json is None
+                         and not sys.stdin.isatty()))
+        if use_stdin:
+            req, input_error = _read_bounded_json_stream(sys.stdin)
+        elif args.input_json is not None:
+            raw = args.input_json.encode("utf-8", "replace")
+            if len(raw) > RESOLVE_INPUT_MAX_BYTES:
+                input_error = "input-too-large"
+            else:
+                try:
+                    req = json.loads(raw.decode("utf-8", errors="replace"))
+                    if not isinstance(req, dict):
+                        input_error = "invalid-request-object"
+                except ValueError:
+                    input_error = "invalid-input-json"
+        if input_error:
+            out = _resolve_error_output(input_error, args.root)
+        else:
+            req = dict(req or {})
+            if args.question is not None:
+                req["question"] = args.question
+            if args.operation is not None:
+                req["operation"] = args.operation
+            if args.target_ref is not None:
+                req["targetRef"] = args.target_ref
+            if args.environment is not None:
+                req["environment"] = args.environment
+            if args.resource_ids:
+                req["resourceIds"] = args.resource_ids
+            if args.approved_resource_ids:
+                req["approvedResourceIds"] = args.approved_resource_ids
+            if args.paths:
+                req["paths"] = args.paths
+            if args.task_id is not None:
+                req["taskId"] = args.task_id
+            if args.lane_id is not None:
+                req["laneId"] = args.lane_id
+            if args.required is not None:
+                req["required"] = args.required
+            out = resolve_question(req, root=args.root)
     else:
         out = superseded_eval(args.ledger)
     print(json.dumps(out, ensure_ascii=False, indent=2))

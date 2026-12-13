@@ -54,6 +54,7 @@ STORE_ROOT = Path(os.environ.get("GROK_TELEGRAM_STORE_DIR", "")).resolve() \
 RUN_FILE = STORE_ROOT / "run" / "bridge-instance.json"
 HEARTBEAT_FILE = STORE_ROOT / "run" / "bridge-heartbeat.json"
 JOURNAL_FILE = STORE_ROOT / "bridge-journal.jsonl"
+AUTOLEARN_SETTINGS_FILE = STORE_ROOT / "autolearn-monitor-settings.json"
 PERMISSION_CONFIG = WORK_DIR / ".grok" / "config.toml"
 RULE_BREAKER_BASE_URL = "http://127.0.0.1:18290"
 HEARTBEAT_FRESH_SECONDS = 120.0
@@ -612,6 +613,37 @@ def rule_breaker_route_readiness(prober=None) -> dict:
     }
 
 
+def autolearn_report_health(path: Path | None = None) -> dict:
+    """Read persisted AutoLearn periodic Telegram report state (default OFF, DOT-separated)."""
+    path = AUTOLEARN_SETTINGS_FILE if path is None else path
+    out = {
+        "settings_present": False,
+        "periodic_report_enabled": False,
+        "default_periodic_report": "off",
+        "dot_risk_owner": "agy_dot_risk_guard",
+        "adaptive_check_intervals_min": {"anomaly": 30, "unresolved": 60, "steady": 120},
+        "read_error": None,
+    }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return out
+    except (OSError, ValueError):
+        out["settings_present"] = path.exists()
+        out["read_error"] = "invalid_or_unreadable"
+        return out
+    if not isinstance(data, dict):
+        out["settings_present"] = True
+        out["read_error"] = "invalid_shape"
+        return out
+    out["settings_present"] = True
+    if type(data.get("periodicReportEnabled")) is bool:
+        out["periodic_report_enabled"] = data["periodicReportEnabled"]
+    elif type(data.get("enabled")) is bool:
+        out["periodic_report_enabled"] = data["enabled"]
+    return out
+
+
 def operational_diagnostics(run_record: dict | None = None,
                             processes: list[dict] | None = None) -> dict:
     run_record = _read_run_file() if run_record is None else run_record
@@ -621,6 +653,7 @@ def operational_diagnostics(run_record: dict | None = None,
         "journal_health": journal_health(),
         "poller": poller_health(processes, run_record),
         "route_readiness": rule_breaker_route_readiness(),
+        "autolearn_report": autolearn_report_health(),
     }
 
 

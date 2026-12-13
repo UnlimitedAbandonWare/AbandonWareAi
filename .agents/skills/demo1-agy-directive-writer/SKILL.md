@@ -30,7 +30,7 @@ Follow [references/directive-template.md](references/directive-template.md) with
 ## 4. Acceptance, Lease, and Continuation Rules
 
 - Distinguish `read_only`, `artifact_only` (`docs/`, `.agents/skills/**.md`), and source/executable mutations (`scripts/*.py`, `main/java/**`) which require scope leases and checkpoints.
-- Use exact-ID managed queues (`devin_fleet_orchestrate.py --auto-route`, `swe-2-1-max` Free promo window through `2026-12-09 17:00 KST` with `swe21_policy.py`), batch status/result tools (`agy_fleet` / `devin_sub`), and no 401/403/429 replay.
+- Use exact-ID managed queues (`devin_fleet_orchestrate.py --auto-route`, `swe-2-1-max` with current plan and exact Free catalog via `swe21_policy.py`), batch status/result tools (`agy_fleet` / `devin_sub`), and no 401/403/429 replay.
 
 ## 5. Validation Before Delivery
 

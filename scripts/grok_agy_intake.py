@@ -433,7 +433,7 @@ def build_brief(*, name, n_queue, batch, i, N, mode, sid, step, at_kst, section,
     L.append("- Project Root: %s" % repo)
     L.append("Set-Location %s" % repo)
     L.append("외부 API: 0회 (실호출 0)")
-    L.append("EFFORT: max (swe-2-max)")
+    L.append("EFFORT: max (managed Devin primary; resolved by the dispatcher)")
     L.append("ledger: %s" % out_dir.replace("/", "\\") + "\\")
     L.append("")
     L.append("## 0. 한 줄 목표")

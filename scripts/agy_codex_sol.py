@@ -46,9 +46,9 @@ except ImportError:  # direct `python scripts/agy_codex_sol.py` puts scripts/ on
         fleet_exec_trace = None
 
 try:
-    from scripts.model_successor import launch_codex_default
+    from scripts.model_successor import codex_home, launch_codex_default
 except ImportError:
-    from model_successor import launch_codex_default
+    from model_successor import codex_home, launch_codex_default
 
 try:
     from scripts.orch.dyn import adaptive_allocator as _dyn_alloc
@@ -243,11 +243,13 @@ def build_codex_argv(
     resolved_effort = _resolve_codex_effort(
         effort, prompt_text=prompt_hint, model=model or DEFAULT_MODEL, role=role, sandbox=sandbox,
     )
-    argv = [str(codex_exe), "exec"]
+    argv = [str(codex_exe)]
     if session_id:
-        argv.append("resume")
+        if profile:
+            argv.extend(["-p", profile])
+        argv.extend(["exec", "resume"])
     else:
-        argv.extend(["-C", str(REPO_ROOT)])
+        argv.extend(["exec", "-C", str(REPO_ROOT)])
     argv.extend([
         "--json",
         "-c",
@@ -261,7 +263,7 @@ def build_codex_argv(
         limit = sol_compact_limit(model)
         if limit is not None:
             argv.extend(["-c", f"model_auto_compact_token_limit={limit}"])
-    if profile:
+    if profile and not session_id:
         argv.extend(["-p", profile])
     if ephemeral:
         argv.append("--ephemeral")
@@ -778,6 +780,9 @@ def execute_codex_sol(
     effort_goal: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolve once per fresh thread. An omitted resume model inherits the native thread."""
+    if (profile is None and not session_id and (model is None or model in SOL_MODELS)
+            and (codex_home() / "sol.config.toml").is_file()):
+        profile = "sol"
     automatic = model is None and not session_id
     if automatic:
         model = launch_codex_default(REPO_ROOT, profile)
@@ -953,6 +958,7 @@ def execute_codex_sol(
         meta = {
             "ok": run_ok,
             "action": action,
+            "profile": profile,
             "model": model,
             **model_receipt,
             "requestedEffort": effort,

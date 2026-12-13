@@ -50,6 +50,9 @@ import java.util.regex.Pattern;
 public class RagEvidenceAttributionService {
 
     private static final Logger log = LoggerFactory.getLogger(RagEvidenceAttributionService.class);
+    private static final com.fasterxml.jackson.databind.ObjectReader SEEDED_GRAPH_WITNESS_READER =
+            new com.fasterxml.jackson.databind.ObjectMapper().readerFor(
+                    new com.fasterxml.jackson.core.type.TypeReference<List<RagEvidenceMetadata.GraphEdgeWitness>>() {});
 
     private static final Pattern NASA_ARTEMIS_QUERY = Pattern.compile(
             "\\b(?i:NASA)(?:의)?\\s+(?i:아르테미스|Artemis)(?:의)?\\s+(?i:(VIII|VII|VI|IV|III|II|IX|V|X|I))"
@@ -155,13 +158,38 @@ public class RagEvidenceAttributionService {
             int vectorCandidateCount,
             int vectorCitableLocatorCount,
             int localCandidateCount,
-            int localCitableLocatorCount) {
+            int localCitableLocatorCount,
+            List<RagEvidenceMetadata> verifiedPartialEvidence) {
+
+        public PromotionResult(
+                PromotionStatus status,
+                PromotionReason reason,
+                List<RagEvidenceMetadata> evidence,
+                int webCandidateCount,
+                int webCitableLocatorCount,
+                int vectorCandidateCount,
+                int vectorCitableLocatorCount,
+                int localCandidateCount,
+                int localCitableLocatorCount) {
+            this(
+                    status,
+                    reason,
+                    evidence,
+                    webCandidateCount,
+                    webCitableLocatorCount,
+                    vectorCandidateCount,
+                    vectorCitableLocatorCount,
+                    localCandidateCount,
+                    localCitableLocatorCount,
+                    List.of());
+        }
 
         public PromotionResult {
             if (status == null || reason == null) {
                 throw new IllegalArgumentException("promotion status and reason are required");
             }
             evidence = evidence == null ? List.of() : List.copyOf(evidence);
+            verifiedPartialEvidence = verifiedPartialEvidence == null ? List.of() : List.copyOf(verifiedPartialEvidence);
             validateCounts(webCandidateCount, webCitableLocatorCount, "web");
             validateCounts(vectorCandidateCount, vectorCitableLocatorCount, "vector");
             validateCounts(localCandidateCount, localCitableLocatorCount, "local");
@@ -187,9 +215,17 @@ public class RagEvidenceAttributionService {
                             && reason != PromotionReason.CITATION_GATE_BLOCKED)) {
                         throw new IllegalArgumentException("confirmed-empty result has contradictory authority");
                     }
+                    if (!verifiedPartialEvidence.isEmpty()) {
+                        validatePromotedEvidence(
+                                verifiedPartialEvidence,
+                                webCitableLocatorCount,
+                                vectorCitableLocatorCount,
+                                localCitableLocatorCount);
+                    }
                 }
                 case FAILED -> {
                     if (!evidence.isEmpty()
+                            || !verifiedPartialEvidence.isEmpty()
                             || (reason != PromotionReason.GATE_EXCEPTION
                             && reason != PromotionReason.CALLER_FAILURE)
                             || (reason == PromotionReason.CALLER_FAILURE
@@ -200,7 +236,9 @@ public class RagEvidenceAttributionService {
                     }
                 }
                 case UNAVAILABLE -> {
-                    if (!evidence.isEmpty() || reason != PromotionReason.SERVICE_UNAVAILABLE
+                    if (!evidence.isEmpty()
+                            || !verifiedPartialEvidence.isEmpty()
+                            || reason != PromotionReason.SERVICE_UNAVAILABLE
                             || webCandidateCount != 0 || webCitableLocatorCount != 0
                             || vectorCandidateCount != 0 || vectorCitableLocatorCount != 0
                             || localCandidateCount != 0 || localCitableLocatorCount != 0) {
@@ -550,9 +588,11 @@ public class RagEvidenceAttributionService {
                     localCitableLocatorCount);
         }
 
-        List<RagEvidenceMetadata> promoted = (evidencePassed && citationSoftPassed && citationMinPassed
-                && !filteredCandidates.isEmpty())
+        List<RagEvidenceMetadata> verifiedPartial = (evidencePassed && !filteredCandidates.isEmpty())
                 ? filteredCandidates.stream().map(Candidate::metadata).toList()
+                : List.of();
+        List<RagEvidenceMetadata> promoted = (citationSoftPassed && citationMinPassed)
+                ? verifiedPartial
                 : List.of();
         PromotionStatus status = promoted.isEmpty()
                 ? PromotionStatus.CONFIRMED_EMPTY
@@ -575,7 +615,8 @@ public class RagEvidenceAttributionService {
                 vectorCandidateCount,
                 vectorCitableLocatorCount,
                 localCandidateCount,
-                localCitableLocatorCount);
+                localCitableLocatorCount,
+                verifiedPartial);
     }
 
     public String appendFinalEvidenceAppendix(String answer, List<RagEvidenceMetadata> evidence) {
@@ -756,7 +797,7 @@ public class RagEvidenceAttributionService {
                 if(provenance!=null){
                     var item=new RagEvidenceMetadata(prefix+rank,evidenceKind,provenance.filename(),null,null,
                         firstInt(metadata,"lineStart"),firstInt(metadata,"lineEnd"),rank,confidence(metadata),
-                        confidenceSource(metadata),provenance);
+                        confidenceSource(metadata),provenance, seededGraphWitnesses(evidenceKind, metadata));
                     out.add(new Candidate(item,text,SafeRedactor.hash12(text)));
                 }
                 continue;
@@ -781,6 +822,17 @@ public class RagEvidenceAttributionService {
             out.add(new Candidate(item, text, SafeRedactor.hash12(text), sourceFromMetadata != null));
         }
         return out;
+    }
+
+    private static List<RagEvidenceMetadata.GraphEdgeWitness> seededGraphWitnesses(String kind, Map<String, Object> metadata) {
+        if (!"KG".equals(kind)) return List.of();
+        String verified = com.example.lms.service.rag.handler.SeededGraphWitness.verifiedJson(metadata);
+        if (verified.isEmpty()) return List.of();
+        try {
+            return SEEDED_GRAPH_WITNESS_READER.readValue(verified);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            return List.of();
+        }
     }
 
     /** Resolves the same public source that promotion assigns to this retrieval excerpt. */

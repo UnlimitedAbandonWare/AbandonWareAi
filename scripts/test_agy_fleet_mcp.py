@@ -37,7 +37,7 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
         note = initial["injectSteps"][0]["ephemeralMessage"]
         self.assertIn(".fleet-progress.json", note)
         self.assertIn("handoff_only=true", note)
-        self.assertIn("max_sol_fallback=2", note)
+        self.assertIn("max_sol_fallback=1", note)
         self.assertNotIn("60-120s", note)
         self.assertLessEqual(len(note.encode("utf-8")), 600)
         self.assertEqual(agy_fleet_hook.managed_pre(ROOT, dict(payload, invocationNum=1)), {})
@@ -929,6 +929,58 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
         sup_file = getattr(agy_fleet_mcp.sup_helper, "__file__", None)
         self.assertIsNotNone(sup_file)
         self.assertIn(sup_file, agy_fleet_mcp._MODULE_MTIMES)
+        # Simulate an mtime change to verify _refresh_modules hot-reload has no UnboundLocalError on importlib
+        with patch.object(agy_fleet_mcp.importlib, "reload") as reload_mock:
+            orig = agy_fleet_mcp._MODULE_MTIMES[sup_file]
+            agy_fleet_mcp._MODULE_MTIMES[sup_file] = orig - 1
+            agy_fleet_mcp._refresh_modules()
+            reload_mock.assert_called()
+
+    def test_sentinel_delta_pulse_marks_stale_dead_supervisor_stopped(self):
+        import agy_fleet_mcp_core as mcp_core
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            manifest = root / "fleet.fleet-progress.json"
+            sup_dir = manifest.with_name(manifest.name + ".supervisor")
+            sup_dir.mkdir(parents=True)
+            (sup_dir / "state.json").write_text(json.dumps({
+                "status": "RUNNING",
+                "pid": 999999999,
+                "lastHeartbeatUtc": "2020-01-01T00:00:00+00:00",
+                "manifest": str(manifest),
+            }), encoding="utf-8")
+            doc = {"fleetId": "test-pulse", "executionOwner": "agy", "jobs": {}}
+            res = mcp_core.sentinel_delta_pulse(root, manifest, doc, "test-pulse-bind")
+            self.assertTrue(res["ok"])
+            self.assertFalse(res.get("supervisorRunning", False))
+
+    def test_pulse_failsoft_coord_failsoft_and_recall_tools_selectors(self):
+        import agy_fleet_mcp_core as mcp_core
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            legacy_mf = Path(tmp_dir) / "legacy.json"
+            legacy_mf.write_text(json.dumps({"workers": []}) + "\n", encoding="utf-8")
+            with patch.object(agy_fleet_mcp.rebalancer, "inspect_fleet", return_value={"ok": False, "reason": "transient-io"}):
+                pulse = agy_fleet_mcp.agy_fleet_pulse(str(legacy_mf))
+            self.assertFalse(pulse["ok"])
+            self.assertFalse(pulse["allTerminal"])
+            self.assertEqual(pulse["reason"], "transient-io")
+
+        with patch.object(agy_fleet_mcp.coord, "read_status", side_effect=OSError("lock-busy")):
+            cs = agy_fleet_mcp._coord_summary()
+            self.assertTrue(cs.get("degraded"))
+            self.assertEqual(cs.get("activeClaims"), 0)
+
+        rec_pkt = mcp_core.dispatch_continuity_selector("recall:bm25", ROOT, cap_bytes=1360)
+        self.assertTrue(rec_pkt and rec_pkt["ok"])
+        self.assertLessEqual(len(json.dumps(rec_pkt, ensure_ascii=False, indent=2).encode("utf-8")), 1360)
+
+        tools_pkt = mcp_core.dispatch_continuity_selector("tools:health", ROOT, cap_bytes=1360)
+        self.assertTrue(tools_pkt and tools_pkt["ok"])
+        self.assertLessEqual(len(json.dumps(tools_pkt, ensure_ascii=False, indent=2).encode("utf-8")), 1360)
+
+        unk_guard = mcp_core.dispatch_continuity_selector("guard:" + ("x" * 200), ROOT, cap_bytes=1360)
+        self.assertFalse(unk_guard["ok"])
+        self.assertLessEqual(len(json.dumps(unk_guard, ensure_ascii=False, indent=2).encode("utf-8")), 1360)
 
 
 if __name__ == "__main__":

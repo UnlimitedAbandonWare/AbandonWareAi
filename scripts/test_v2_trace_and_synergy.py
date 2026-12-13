@@ -403,8 +403,25 @@ class V2StressAndCounterexampleTests(unittest.TestCase):
             self.assertIn("Antigravity Main Orchestrator", msg_owner)
             self.assertNotIn("yield to Codex", msg_owner)
 
-            # Without agy manifest, static >12KB prompt warns up to invocation 8 then stops spamming at 9..200
+            # Without manifest, Carbon-primary default emits budget note once at 0, suppresses 1..200, and fires on mid-turn hold
             mf.unlink()
+            res_native0 = hook.managed_pre(
+                root,
+                {"workspacePaths": [str(root)], "conversationId": conv_id, "invocationNum": 0, "lastUserInput": big_kr_prompt},
+            )
+            self.assertIn("Keep the Antigravity commander", res_native0["injectSteps"][0]["ephemeralMessage"])
+            self.assertEqual(
+                hook.managed_pre(root, {"workspacePaths": [str(root)], "conversationId": conv_id, "invocationNum": 5, "lastUserInput": big_kr_prompt}),
+                {},
+            )
+            res_native_hold = hook.managed_pre(
+                root,
+                {"workspacePaths": [str(root)], "conversationId": conv_id, "invocationNum": 25, "lastUserInput": big_kr_prompt, "scopeChanged": True},
+            )
+            self.assertIn("Pause new assignments", res_native_hold["injectSteps"][0]["ephemeralMessage"])
+
+            # With codex-owned manifest, static >12KB prompt warns up to invocation 8 then stops spamming at 9..200
+            mf.write_text(json.dumps({"schema": "devin-fleet-progress/v1", "executionOwner": "codex", "jobs": {}}), encoding="utf-8")
             res_early = hook.managed_pre(
                 root,
                 {"workspacePaths": [str(root)], "conversationId": conv_id, "invocationNum": 5, "lastUserInput": big_kr_prompt},

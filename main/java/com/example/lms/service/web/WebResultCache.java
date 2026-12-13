@@ -1,14 +1,60 @@
 package com.example.lms.service.web;
 
+import java.text.Normalizer;
 import java.time.Duration;
 import java.time.Instant;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import reactor.core.publisher.Mono;
 
 public interface WebResultCache {
     Duration MAX_SCOPED_TTL = Duration.ofMinutes(5);
+    Pattern SCOPED_ENVELOPE_EXPIRY_PREFIX = Pattern.compile("^(\\d{10,19})\\n");
+
+    /**
+     * Canonicalizes a query and optional route/mode qualifiers so cosmetically different whitespace
+     * or Unicode normalization forms resolve to the same deterministic scoped cache key.
+     */
+    static String canonicalRequestIdentity(String query, String... qualifiers) {
+        String normalizedQuery = query == null ? ""
+                : Normalizer.normalize(query, Normalizer.Form.NFC)
+                .trim()
+                .replaceAll("\\s+", " ");
+        StringBuilder sb = new StringBuilder(normalizedQuery);
+        if (qualifiers != null) {
+            for (String qualifier : qualifiers) {
+                if (qualifier != null) {
+                    String trimmed = Normalizer.normalize(qualifier, Normalizer.Form.NFC).trim();
+                    if (!trimmed.isEmpty()) {
+                        sb.append('\u001f').append(trimmed);
+                    }
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Returns {@code true} only for scoped cache envelopes ({@code <epochMillis>\n<payload>})
+     * whose timestamp is expired at the current instant; plain non-scoped strings return {@code false}.
+     */
+    static boolean isExpiredScopedEnvelope(String entry) {
+        if (entry == null || entry.isEmpty()) {
+            return false;
+        }
+        var matcher = SCOPED_ENVELOPE_EXPIRY_PREFIX.matcher(entry);
+        if (!matcher.find()) {
+            return false;
+        }
+        try {
+            long expires = Long.parseLong(matcher.group(1));
+            return expires <= Instant.now().toEpochMilli();
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
 
     Mono<Optional<String>> get(String key);
 

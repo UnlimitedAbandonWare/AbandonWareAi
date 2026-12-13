@@ -114,6 +114,8 @@ def ranked_docs(chunk_scores, chunk_docids):
     """Fold chunk scores to doc level (best chunk wins) and sort desc."""
     best = {}
     for s, d in zip(chunk_scores, chunk_docids):
+        if not math.isfinite(s):
+            continue
         if d not in best or s > best[d]:
             best[d] = s
     return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -246,13 +248,18 @@ def percentile(xs, p):
 def score_paths(q_tokens, q_vec, index, chunk_vecs, chunk_docids, dense_weight):
     """Return {path: [(doc_id, score), ...] sorted desc} for bm25/dense/hybrid."""
     bm25_ranked = ranked_docs(bm25_scores(q_tokens, index), chunk_docids)
+    return combine_paths(bm25_ranked, q_vec, chunk_vecs, chunk_docids, dense_weight)
+
+
+def combine_paths(bm25_ranked, q_vec, chunk_vecs, chunk_docids, dense_weight):
+    """Add dense and hybrid rankings only when the cache supplies a scored document."""
     paths = {'bm25': bm25_ranked}
-    dense_ranked = None
-    if chunk_vecs is not None and q_vec is not None:
-        dense_ranked = ranked_docs([dot(q_vec, v) if v is not None else float('-inf')
-                                    for v in chunk_vecs], chunk_docids)
+    if chunk_vecs is None or q_vec is None:
+        return paths
+    scores = (dot(q_vec, v) if v is not None else float('-inf') for v in chunk_vecs)
+    dense_ranked = ranked_docs(scores, chunk_docids)
+    if dense_ranked:
         paths['dense'] = dense_ranked
-    if dense_ranked is not None:
         paths['hybrid'] = hybrid_scores(minmax_map(dense_ranked),
                                         minmax_map(bm25_ranked), dense_weight)
     return paths

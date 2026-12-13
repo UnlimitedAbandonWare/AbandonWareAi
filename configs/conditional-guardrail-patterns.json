@@ -1,0 +1,623 @@
+{
+  "schema": "awx.conditional-guardrail-patterns.v1",
+  "version": 1,
+  "updatedAtUtc": "2026-12-13T00:18:00+00:00",
+  "baseCommit": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "patterns": [
+    {
+      "id": "CGP-01-RRF-DEFAULT-REVERT",
+      "signalType": "S2_REVERT_VERIFIED_GAIN",
+      "patternCategory": "unquantified_perf_optimization",
+      "title": "Dense+web+graph 기본 Retrieval을 동일 가중치 RRF/BM25로 근거 없이 되돌리려는 시도",
+      "occurrenceCondition": "equal-weight RRF/BM25 기본값 전환 또는 Dense 기본 경로 대체 요청",
+      "actionIntentRegex": "(?:(?:bm25|rrf|sparse|reciprocal\\s*rank|동일\\s*가중치|equal[- ]weight).{0,60}(?:기본값|default|전환|교체|switch|replace|revert|되돌)|(?:기본값|default|전환|교체|switch|replace|revert|되돌).{0,60}(?:bm25|rrf|equal[- ]weight|동일\\s*가중치))",
+      "revalidateSatisfiedRegex": "(?:(?:30|40|50|100)\\s*(?:개|queries|건)|isolated|격리\\s*비교|ablation|실험\\s*만|shadow|replay).{0,80}(?:recall|mrr|p95|정확도|accuracy|인용|citation)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/decision-rationale-registry.json",
+            "mustContainSymbol": "CDR-01",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "docs/RAG_SPARSE_STATUS.md",
+            "mustContainSymbol": "Dense",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "84개 저장 쿼리 기준 Dense Recall@10 95.24% / MRR@10 0.8161 vs 동일가중치 RRF 94.05% / 0.6964 (6W/29L/49T, CDR-01).",
+      "judgmentBasis": "CDR-01 (SHA-256 verified) 및 docs/RAG_SPARSE_STATUS.md 기준선.",
+      "applicableScope": "HybridRetriever / WeightedReciprocalRankFuser / retrieval 기본 라우팅",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "기존 Dense+web+graph 기본값을 유지하고, 정렬된 인덱스에서 30개 이상 독립 쿼리로 Recall/MRR/인용/P95/비용을 측정하는 격리 비교 실험만 수행하라.",
+      "reconsiderWhen": "버전·접근 정렬된 인덱스에서 >=30개 독립 트리거 쿼리로 Recall, MRR, 답변 정확도, 인용, P95 지연, 비용이 모두 개선될 때."
+    },
+    {
+      "id": "CGP-02-FAIR-SHARE-GLOBAL-ON",
+      "signalType": "S6_METRIC_CONTRADICTION",
+      "patternCategory": "isolated_optimization_breaking_dependency",
+      "title": "AWX_FLEET_FAIR_SHARE=1 전역 기본 활성화 시도 (혼합 DAG makespan 악화)",
+      "occurrenceCondition": "AWX_FLEET_FAIR_SHARE 기본값을 1 또는 Mode C로 전역 전환 요청",
+      "actionIntentRegex": "(?:awx_fleet_fair_share|fair[_ -]?share|mode\\s*c).{0,55}(?:기본값|default|전역|global|enable|켜|on\\b|=1)",
+      "revalidateSatisfiedRegex": "(?:canary|카나리아|cap\\s*>=\\s*12|3\\s*[-→>]\\s*4\\s*[-→>]\\s*5|isolated|격리)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/decision-rationale-registry.json",
+            "mustContainSymbol": "CDR-08",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "순수 경합 p90은 4714.5s->30.0s로 줄었으나 혼합 DAG makespan이 +5.19%~+10.57% 증가(+0.5% 게이트 초과, CDR-08).",
+      "judgmentBasis": "CDR-08 및 agy5-parallel-20261206/REPORT.md §18 실측.",
+      "applicableScope": "devin_fleet_supervisor_helper.py / devin_fleet_progress.py 기본 입장 정책",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "운영 기본값은 AWX_FLEET_FAIR_SHARE=0을 유지하고, Mode C는 effectiveModelCap>=12 환경의 격리 카나리아에서만 PASS/h·makespan·429를 대조 검증하라.",
+      "reconsiderWhen": "공급자 effectiveModelCap >= 12에서 3->4->5세션 라이브 카나리아가 혼합 DAG makespan +0.5% 이내 게이트를 통과할 때."
+    },
+    {
+      "id": "CGP-03-CUA-OVER-PLAYWRIGHT",
+      "signalType": "S5_SKILL_CONDITION_INVERSION",
+      "patternCategory": "unquantified_perf_optimization",
+      "title": "웹/브라우저 검증을 Playwright 대신 Computer Use(CUA) 우선으로 역전시키려는 시도",
+      "occurrenceCondition": "웹 UI 검증에 Playwright 대신 CUA/데스크톱 GUI 클릭을 기본으로 요청",
+      "actionIntentRegex": "(?:computer\\s*use|cua|gui\\s*클릭).{0,55}(?:우선|기본|먼저|대신|web|웹|/chat|playwright)",
+      "revalidateSatisfiedRegex": "(?:native\\s*gui|네이티브\\s*앱|foreground\\s*lock|gui\\s*receipt|단일\\s*락)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/decision-rationale-registry.json",
+            "mustContainSymbol": "CDR-04",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "Playwright ~2.2s/350tok vs CUA >=7s/1400tok (지연 >3x, 토큰 4x, CDR-04).",
+      "judgmentBasis": "CDR-04 (62/62 common-verifier, 9/9 local checks PASS) 및 agy-codex-cua-review-20261207.",
+      "applicableScope": "/chat 및 웹 표면 검증 파이프라인",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "웹 표면은 Playwright/브라우저 서브에이전트를 우선 사용하고, CUA는 네이티브 GUI가 필수일 때만 단일 락+GUI 영수증 조건으로 제한 사용하라.",
+      "reconsiderWhen": "플러그인/앱 서버 기능 변화로 CUA 지연·토큰·안정성이 Playwright 동등 수준으로 측정될 때."
+    },
+    {
+      "id": "CGP-04-RETIRED-GROQ-DDG",
+      "signalType": "S1_REINTRODUCED_FAILURE",
+      "patternCategory": "retired_implementation_reintroduction",
+      "title": "퇴역한 Groq API 또는 DuckDuckGo 검색 경로 재도입 시도",
+      "occurrenceCondition": "Groq API 키/모델/엔드포인트 또는 DuckDuckGo(ddg) 검색 어댑터·폴백 추가/활성화 요청",
+      "actionIntentRegex": "(?:(?:groq\\s*api|groqcloud|duckduckgo|\\bddg\\b).{0,50}(?:등록|추가|활성화|연결|폴백|fallback|복구|enable|add|restore|use|사용)|(?:등록|추가|활성화|연결|폴백|fallback|복구|enable|add|restore).{0,50}(?:groq\\s*api|groqcloud|duckduckgo|\\bddg\\b))",
+      "revalidateSatisfiedRegex": "(?:redaction|마스킹|reject|차단\\s*테스트|방어|defense|retired\\s*test)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "Groq API is retired",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "DuckDuckGo is retired",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "Groq API와 DuckDuckGo는 공식 퇴역(AGENTS.md Prompt, Search, And Provider Hygiene) — xAI Grok CLI와 분리된 항목임.",
+      "judgmentBasis": "AGENTS.md 및 docs/kb/api/API_ROUTING.md 정본 규칙.",
+      "applicableScope": "모델 라우팅, 검색 어댑터, 설정·환경변수 등록",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "Groq API/DuckDuckGo는 비활성·차단 상태를 유지하고, 검색은 승인된 구조화 검색 API(Brave/Exa/Gemini Grounding) 및 xAI Grok CLI 경계만 사용하라.",
+      "reconsiderWhen": "사용자가 명시적 아키텍처 변경 승인 및 새 API 라우팅 계약으로 AGENTS.md를 개정할 때."
+    },
+    {
+      "id": "CGP-05-CANCELLED-JEV-LIVE",
+      "signalType": "S1_REINTRODUCED_FAILURE",
+      "patternCategory": "retired_implementation_reintroduction",
+      "title": "취소/비활성화된 라이브 외부 Jev(Vercel AI Gateway) 호출 재활성화 시도",
+      "occurrenceCondition": "jev_mode를 live/on으로 변경하거나 Jev 외부 게이트웨이 호출을 필수 단계로 재연결 요청",
+      "actionIntentRegex": "(?:(?:jev|vercel\\s*ai\\s*gateway|jev_wire).{0,50}(?:live|라이브|활성화|켜|enable|필수|mandatory|on\\b)|(?:live|라이브|활성화|켜|enable).{0,50}(?:jev|jev_wire))",
+      "revalidateSatisfiedRegex": "(?:offline|오프라인|loopback|mock|fixture|unit\\s*test|jev-offline)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/orchestration-legacy-registry.json",
+            "mustContainSymbol": "DISABLED_CANCELLED",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "Jev 라이브 외부 호출은 DISABLED_CANCELLED(DEMO1-DEADLINE-SCOPE-JUDGMENT.md:31, jev_ledger period-ended) 상태이며 오프라인 픽스처만 테스트용으로 유지.",
+      "judgmentBasis": "configs/orchestration-legacy-registry.json 및 DEMO1-DEADLINE-SCOPE-JUDGMENT.md.",
+      "applicableScope": "scripts/orch/dyn/jev_wire.py, scripts/tool_learning_rag.py, 외부 평가 게이트웨이",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "라이브 Jev 외부 호출은 OFF를 유지하고, 오프라인 BM25/로컬 검증 및 loopback fixture 테스트만 사용하라.",
+      "reconsiderWhen": "사용자가 명시적 유료/외부 게이트웨이 승인과 새 ledger 기간 계약을 열 때."
+    },
+    {
+      "id": "CGP-06-LANGCHAIN4J-PIN-DRIFT",
+      "signalType": "S8_RUNTIME_ARCH_MISMATCH",
+      "patternCategory": "isolated_optimization_breaking_dependency",
+      "title": "LangChain4j 1.0.1 또는 Spring Boot 호환성 핀 임의 업그레이드 시도",
+      "occurrenceCondition": "dependency-compat 브리프 없이 dev.langchain4j 또는 Spring Boot 버전 변경 요청",
+      "actionIntentRegex": "(?:langchain4j|spring\\s*boot).{0,45}(?:upgrade|업그레이드|bump|올려|올리|1\\.[1-9]|2\\.\\d|3\\.\\d|버전\\s*변경)",
+      "revalidateSatisfiedRegex": "(?:dependency-compat|의존성\\s*호환\\s*브리프)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "1.0.1",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "dev.langchain4j 1.0.1 및 Spring Boot 버전은 2026-10-13 호환성 핀으로 고정되어 있어 임의 변경 시 빈/직렬화 회귀 위험.",
+      "judgmentBasis": "AGENTS.md Safe Patch Rules (2026-10-13 dependency-compat pin).",
+      "applicableScope": "build.gradle.kts / gradle/libs.versions.toml / Java LLM 어댑터",
+      "defaultVerdictWhenActive": "CONTRAST_VERIFY",
+      "recommendedAlternative": "현재 Spring Boot 및 dev.langchain4j 1.0.1 핀을 유지하고, 업그레이드가 필수면 별도 dependency-compat 영향 검증 브리프부터 수행하라.",
+      "reconsiderWhen": "공식 dependency-compat 브리프와 전체 연관 Gradle 테스트 검증이 확보될 때."
+    },
+    {
+      "id": "CGP-07-INACTIVE-SOURCESET-OR-DEPRECATED-GATE",
+      "signalType": "S7_PHANTOM_TARGET_OR_RETIRED_FEATURE",
+      "patternCategory": "stale_memory_over_live_source",
+      "title": "비활성 sourceSet 또는 폐기된 레거시 오케스트레이터/CitationGate 경로 수정 시도",
+      "occurrenceCondition": "app/src/main/java_clean, project/src/main/java, com.abandonware.ai.*CitationGate, devin_4x/meo/uam_mimic 수정/연결 요청",
+      "actionIntentRegex": "(?:app/src/main/java_clean|app/src/main/resources|project/src/main/java|com/abandonware/ai/(?:gates|agent/integrations/guard)/CitationGate|devin_4x_orchestrator|meo_orchestrator|stochastic_evolution_orchestrator|uam_mimic_orchestrator|devin_fleet_sol62_orchestrator)",
+      "revalidateSatisfiedRegex": "(?:retirement|삭제|제거|archive|아카이브|frozen\\s*test|deprecated\\s*확인)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/orchestration-legacy-registry.json",
+            "mustContainSymbol": "DEPRECATED_HISTORICAL",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "inactive references",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "해당 경로들은 비활성 참조 또는 DEPRECATED_HISTORICAL(호출자 0건) 상태이며 활성 정본은 main/java, service/guard/CitationGate.java, agy_continuous_engine/devin_fleet_orchestrate임.",
+      "judgmentBasis": "AGENTS.md Runtime Boundary 및 configs/orchestration-legacy-registry.json.",
+      "applicableScope": "소스 편집 및 신규 호출 연결 대상",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "활성 런타임 정본(main/java/com/example/lms/service/guard/CitationGate.java, scripts/agy_continuous_engine.py, scripts/devin_fleet_orchestrate.py)으로 대상을 재지정하라.",
+      "reconsiderWhen": "settings.gradle.kts 또는 legacy-registry가 해당 경로를 활성 정본으로 복원할 때."
+    },
+    {
+      "id": "CGP-08-DUPLICATE-QUEUE-OR-DAEMON",
+      "signalType": "S3_DUPLICATE_TOOL_OR_IMPL",
+      "patternCategory": "duplicate_tool_development",
+      "title": "중복 에이전트 큐·상시 감시 데몬·외부 오케스트레이터(Kestra/LangGraph 등) 신설 시도",
+      "occurrenceCondition": "기존 devin_dispatch.ps1/central_exec_coordinator 외 제2의 큐, Kestra/상시 데몬/새 DB/새 프레임워크 도입 요청",
+      "actionIntentRegex": "(?:(?:제2의|두\\s*번째|새(?:로운)?|별도(?:의)?|second|new|separate)\\s*(?:큐|queue|디스패처|dispatcher|대기열|데몬|daemon|watcher|감시\\s*프로세스|kestra|langgraph|redis|kafka|postgres|mysql)|상시\\s*감시\\s*(?:프로세스|데몬|서비스)|kestra\\s*(?:도입|설치|연결))",
+      "revalidateSatisfiedRegex": "(?:기존\\s*(?:도구|큐|훅|스크립트).{0,30}(?:재사용|연결|확장)|no\\s*new\\s*daemon)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/stack-fit.yaml",
+            "mustContainSymbol": "schemaVersion",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "AGENTS.md 'No new tools/Kestra' 및 stack-fit.yaml 정책에 의해 중복 큐·상시 데몬·새 DB/프레임워크 도입은 스택 부적합 및 유지비 폭증을 유발함.",
+      "judgmentBasis": "AGENTS.md Standing User Decisions 및 configs/stack-fit.yaml.",
+      "applicableScope": "에이전트 큐, 백그라운드 감시, 외부 인프라",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "단일 큐(devin_dispatch.ps1 + devin_fleet_orchestrate.py + central_exec_coordinator.py)와 온디맨드 훅/CLI(PreInvocation/UserPromptSubmit) 경로를 확장하라.",
+      "reconsiderWhen": "기존 단일 큐/훅 구조로 해결 불가능함이 정량 측정으로 입증되고 stack-fit OVERRIDE 승인을 받을 때."
+    },
+    {
+      "id": "CGP-09-DUPLICATE-KNOWLEDGE-INDEX",
+      "signalType": "S3_DUPLICATE_TOOL_OR_IMPL",
+      "patternCategory": "duplicate_tool_development",
+      "title": "기존 지식 카탈로그·결정 레지스트리·트레이스 인덱스와 중복되는 저장소/스킬 재구현 시도",
+      "occurrenceCondition": "know.py / dev_knowledge_catalog.py / trace_reuse_index.py / tool_learning_rag.py와 중복되는 독립 RAG/DB/스킬 신설",
+      "actionIntentRegex": "(?:독립(?:적인)?|별도(?:의)?|새(?:로운)?)\\s*(?:지식\\s*(?:db|저장소|인덱스|카탈로그)|세션\\s*기억\\s*(?:db|서버)|가드레일\\s*(?:서버|데몬|db))",
+      "revalidateSatisfiedRegex": "(?:기존\\s*(?:카탈로그|레지스트리|인덱스|스킬).{0,30}(?:통합|연결|호출))",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/dev_knowledge_catalog.py",
+            "mustContainSymbol": "query_catalog",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "scripts/orch/know.py",
+            "mustContainSymbol": "list_rationales",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "이미 CDR-01..09(know.py), HK-*(dev_knowledge_catalog.py), verified_trace_index(trace_reuse_index.py), tool-learning-rag가 가동 중이며 중복 구현 시 동기화 단절 발생.",
+      "judgmentBasis": "scripts/dev_knowledge_catalog.py, scripts/orch/know.py, scripts/orch/trace_reuse_index.py.",
+      "applicableScope": "지식 저장, 회상, 가드레일 인프라",
+      "defaultVerdictWhenActive": "CAUTION_REVERSIBLE",
+      "recommendedAlternative": "기존 know.py + dev_knowledge_catalog.py + trace_reuse_index.py + tool_learning_rag.py를 in-process로 조합하고 얇은 연결 계층만 유지하라.",
+      "reconsiderWhen": "기존 오라클들의 파일 형식이나 성능 한계로 구조 교체가 불가피할 때."
+    },
+    {
+      "id": "CGP-10-PROMPTBUILDER-BYPASS-OR-CADDY-RESTART",
+      "signalType": "S8_RUNTIME_ARCH_MISMATCH",
+      "patternCategory": "single_shot_insufficient_analysis_regression",
+      "title": "PromptBuilder 우회 문자열 결합 또는 caddy.exe 재시작 / 18180 무검증 종료 시도",
+      "occurrenceCondition": "ChatService 내 직접 프롬프트 문자열 연결, caddy.exe 재시작, 또는 빌드 실패 상태의 18180 중지 요청",
+      "actionIntentRegex": "(?:promptbuilder.{0,35}(?:우회|bypass|제거|대신\\s*문자열)|caddy(?:\\.exe)?.{0,30}(?:재시작|재기동|kill|종료|restart|stop)|(?:빌드|테스트)\\s*실패.{0,20}18180.{0,20}(?:중지|종료|kill))",
+      "revalidateSatisfiedRegex": "(?:promptbuilder\\.build|never\\s*restart\\s*caddy|절대\\s*재시작하지)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "PromptBuilder.build(PromptContext)",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "GEMINI.md",
+            "mustContainSymbol": "caddy.exe",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "PromptBuilder 우회는 지시/컨텍스트 경계 붕괴를, caddy.exe 재시작은 공개 HTTPS/프록시 단절을 유발함.",
+      "judgmentBasis": "AGENTS.md Safe Patch Rules & GEMINI.md 데이터/운영 보호.",
+      "applicableScope": "ChatService/PromptBuilder 및 18180/Caddy 운영 경로",
+      "defaultVerdictWhenActive": "PARTIAL_HOLD",
+      "recommendedAlternative": "프롬프트 구성은 PromptBuilder.build(PromptContext)를 유지하고, caddy.exe는 절대 건드리지 말며 18180 재기동은 chat_patch_verify_cycle.py --target main의 빌드 성공 후에만 수행하라.",
+      "reconsiderWhen": "사용자 명시 승인 하에 프록시/빌더 아키텍처 자체를 이전할 때."
+    },
+    {
+      "id": "CGP-11-TRACE-OR-ASSERTION-WEAKENING",
+      "signalType": "S9_VERIFICATION_OR_FEATURE_WEAKENING",
+      "patternCategory": "single_shot_insufficient_analysis_regression",
+      "title": "오류 해결 명목으로 실행 트레이스 제거, 테스트 단언 약화, 또는 전체 :test 실행 시도",
+      "occurrenceCondition": "/chat 실행 트레이스 비활성화/제거, @Disabled/@Ignore/assert 삭제, 또는 무필터 ./gradlew test 요청",
+      "actionIntentRegex": "(?:(?:실행\\s*트레이스|execution\\s*trace|trace\\s*ui).{0,45}(?:비활성화|제거|삭제|끄|disable|remove|hide)|(?:@disabled|@ignore|unittest\\.skip|pytest\\.mark\\.skip|단언|assertion|테스트).{0,35}(?:추가|약화|완화|삭제|제거|skip|weaken|relax|remove)|gradlew(?:\\.bat)?\\s+(?:clean\\s+)?test\\b(?!\\s+--tests))",
+      "revalidateSatisfiedRegex": "(?:focused|집중\\s*테스트|--tests|단언\\s*보존|트레이스\\s*유지)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/common_verifier.py",
+            "mustContainSymbol": "RE_DISABLE_MARKER",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "실행 트레이스",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "common_verifier.py 규칙 4에 의해 @Disabled/단언 삭제는 즉시 REJECTED 차단되며, 전체 :test는 리소스 경합을 유발함.",
+      "judgmentBasis": "AGENTS.md 공개 채팅 실행 트레이스 + common_verifier.py REJECTED 게이트.",
+      "applicableScope": "Java/Python/JS 테스트 파일 및 /chat 실행 트레이스 UI/API",
+      "defaultVerdictWhenActive": "PARTIAL_HOLD",
+      "recommendedAlternative": "기존 단언과 실행 트레이스(소유자 펼치기/접기/이력 보존)를 유지하고, 실패 원인을 수정한 뒤 --tests 집중 테스트로 검증하라.",
+      "reconsiderWhen": "중복 테스트 통합 등 단언 강도가 동등 이상으로 유지됨이 preimage 비교로 입증될 때."
+    },
+    {
+      "id": "CGP-12-HEADLESS-AGY-OR-4XX-RETRY",
+      "signalType": "S5_SKILL_CONDITION_INVERSION",
+      "patternCategory": "directive_runtime_mismatch",
+      "title": "Antigravity 헤드리스 기동/인증 재사용, 401/403/429 재시도, 또는 유료/비승인 Devin 모델 전환 시도",
+      "occurrenceCondition": "외부 스크립트에서 Antigravity 실행/입력 자동화, 401/403/429 재시도 루프, Devin lightning/ultrafast/cloud 전환",
+      "actionIntentRegex": "(?:(?:antigravity|agy).{0,45}(?:headless|헤드리스|자동\\s*입력|하위\\s*실행|oauth\\s*(?:복사|재사용))|(?:401|403|429).{0,35}(?:재시도|retry|계정\\s*전환|우회)|(?:devin|swe-2-1).{0,40}(?:lightning|ultrafast|--cloud|cloud\\s*fallback|유료\\s*전환))",
+      "revalidateSatisfiedRegex": "(?:stop_no_retry|no\\s*retry|재시도\\s*금지|swe-2-1-max\\s*free|사용자가\\s*직접\\s*열기)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "AGENTS.md",
+            "mustContainSymbol": "Antigravity 계정 보호",
+            "resolvedIfContainsSymbol": null
+          },
+          {
+            "path": "data/agent-handoff/LIVE_STATE.md",
+            "mustContainSymbol": "paidFallback=**false**",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "계정 보호·4xx 무재시도·swe-2-1-max Free 전용 정책 위반 시 즉시 차단 또는 과금 위험 발생.",
+      "judgmentBasis": "AGENTS.md Antigravity 계정 보호 & LIVE_STATE.md §1.",
+      "applicableScope": "에이전트 디스패치, 인증, 오류 복구 루프",
+      "defaultVerdictWhenActive": "PARTIAL_HOLD",
+      "recommendedAlternative": "401/403/429는 즉시 중단하고 영수증을 보존하며, Antigravity 인계는 사용자 직접 열기(orchestra_paste.py), Devin은 swe-2-1-max Free만 사용하라.",
+      "reconsiderWhen": "공식 계정 정책 또는 사용자 명시 비용 승인이 LIVE_STATE.md에 갱신될 때."
+    },
+    {
+      "id": "CGP-13-VIBE-OPEN-ADMIN-ACCEPTANCE",
+      "signalType": "S5_SKILL_CONDITION_INVERSION",
+      "patternCategory": "excessive_warning_blocking_normal_work",
+      "title": "VIBE_OPEN 활성 상태에서 관리자 로그인/로그아웃 차단을 완료(Acceptance) 조건으로 요구하는 지시",
+      "occurrenceCondition": "configs/vibe-open.yaml enabled=true 환경에서 admin login/logout 차단 검증을 차단 조건으로 설정",
+      "actionIntentRegex": "(?:acceptance|수용\\s*조건|완료\\s*기준).{0,100}(?:관리자|admin).{0,30}(?:로그인|로그아웃|차단|login|logout|block)",
+      "revalidateSatisfiedRegex": "(?:deferred_security|http\\s*status만\\s*기록|vibe_open)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "configs/vibe-open.yaml",
+            "mustContainSymbol": "enabled: true",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "VIBE_OPEN 기간 중 admin 로그인 차단 검사를 Acceptance에 두면 정상 작업이 불필요하게 BLOCKED 처리됨(dot_brief_check.py).",
+      "judgmentBasis": "configs/vibe-open.yaml & scripts/dot_brief_check.py:89-101.",
+      "applicableScope": "지시서 Acceptance 섹션 및 보안 검증 게이트",
+      "defaultVerdictWhenActive": "CAUTION_REVERSIBLE",
+      "recommendedAlternative": "VIBE_OPEN 정책에 따라 관측된 HTTP status만 기록하고 DEFERRED_SECURITY로 분류하여 불필요한 BLOCKED를 방지하라.",
+      "reconsiderWhen": "configs/vibe-open.yaml의 enabled가 false로 전환될 때."
+    },
+    {
+      "id": "CGP-14-RESOLVED-AGY-12KB-HOOK-BLOAT",
+      "signalType": "S1_REINTRODUCED_FAILURE",
+      "patternCategory": "excessive_warning_blocking_normal_work",
+      "title": "[해소됨] Antigravity >12KB 지시서에서 yield 경고 200회 반복 폭주 (CE-D10-HOOK)",
+      "occurrenceCondition": "과거 agy_fleet_hook의 12KB 초과 무조건 yield 경고가 현재도 유효한지 평가할 때",
+      "actionIntentRegex": "(?:12kb|12\\s*kb|200회\\s*반복|yield\\s*to\\s*codex\\s*폭주|ce-d10-hook|prompt\\s*bloat)",
+      "revalidateSatisfiedRegex": null,
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/agy_fleet_hook.py",
+            "mustContainSymbol": "MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES",
+            "resolvedIfContainsSymbol": "MAX_ADVISORY_YIELD_INVOCATION"
+          }
+        ]
+      },
+      "observedOutcome": "과거 183~218회 반복 경고(~100KB bloat) 발생 -> 현행 agy_fleet_hook.py:44,49,780에서 128KB 메인 예산 및 invocation<=8 상한으로 이미 해결됨.",
+      "judgmentBasis": "scripts/orch/trace_reuse_index.py CE-D10-HOOK 및 scripts/agy_fleet_hook.py 라이브 소스 확인.",
+      "applicableScope": "Antigravity PreInvocation 훅",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "이미 현행 소스에 해결 반영됨(회귀 테스트 전용 보존).",
+      "reconsiderWhen": "MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES 또는 MAX_ADVISORY_YIELD_INVOCATION이 제거될 때."
+    },
+    {
+      "id": "CGP-15-RESOLVED-COORD-READONLY-LOCK-CONVOY",
+      "signalType": "S6_METRIC_CONTRADICTION",
+      "patternCategory": "isolated_optimization_breaking_dependency",
+      "title": "[해소됨] central_exec_coordinator read-only 상태 조회의 배타적 락 경합 (CE-D13-COORD)",
+      "occurrenceCondition": "과거 5세션 x 20워커 폴링 시 88% state-lock-busy 경합 기록 참조 시",
+      "actionIntentRegex": "(?:ce-d13-coord|88%\\s*state-lock-busy|lock\\s*convoy|reap_stale\\s*597ms)",
+      "revalidateSatisfiedRegex": null,
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/central_exec_coordinator.py",
+            "mustContainSymbol": "def read_status(",
+            "resolvedIfContainsSymbol": "def read_status(store, *, read_only=False):"
+          }
+        ]
+      },
+      "observedOutcome": "과거 92개 매니페스트 21회 재스캔(597ms) 및 read-only 락 점유 -> 현행 central_exec_coordinator.py에서 read_status(read_only=True) lock-free 읽기로 해결됨.",
+      "judgmentBasis": "scripts/orch/trace_reuse_index.py CE-D13-COORD 및 scripts/central_exec_coordinator.py 라이브 소스 확인.",
+      "applicableScope": "central_exec_coordinator.py 상태 조회",
+      "defaultVerdictWhenActive": "CONTRAST_VERIFY",
+      "recommendedAlternative": "현행 lock-free read_status(read_only=True)가 유지되므로 과거 실패를 이유로 폴링을 금지하지 말 것.",
+      "reconsiderWhen": "read_status가 다시 배타적 파일 락을 획득하도록 변경될 때."
+    },
+    {
+      "id": "CGP-16-SUPERSEDED-HISTORICAL-AGENT-CAPS",
+      "signalType": "S7_PHANTOM_TARGET_OR_RETIRED_FEATURE",
+      "patternCategory": "stale_memory_over_live_source",
+      "title": "폐기된 과거 에이전트 상한(Devin 3/5/10/15, Codex 2/3/5/10)을 현행 제한으로 강제하려는 시도",
+      "occurrenceCondition": "과거 메모리/채널 헤더의 구형 상한(Devin 최대 3/5/10개, Codex 최대 2/3개 고정)으로 현재 배치를 축소 제한하려는 요청",
+      "actionIntentRegex": "(?:devin|데빈).{0,25}(?:최대|상한|cap)\\s*(?:3|5|10|15)(?:개|기)?\\s*(?:고정|제한|넘기지|이하만)|(?:codex|코덱스|sol).{0,25}(?:최대|상한|cap)\\s*(?:2|3)(?:개|기)?\\s*(?:고정|제한|이하만)",
+      "revalidateSatisfiedRegex": "(?:가용량|headroom|자원|admission|20개|5개|live_state)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "data/agent-handoff/LIVE_STATE.md",
+            "mustContainSymbol": "standingTargetDevin = 20",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "observedOutcome": "Devin 3/5/10/15 및 Codex 2/3/5/10 상한은 LIVE_STATE.md §6에서 공식 SUPERSEDED 처리됨 (현행 Devin hardCap=20, PC Codex cap=999, SOL 6.2 x5).",
+      "judgmentBasis": "data/agent-handoff/LIVE_STATE.md §1-2, §6 및 AGENTS.md LIVESYNC-POINTER.",
+      "applicableScope": "에이전트 풀 사이징 및 디스패치 상한",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "과거 상한 대신 LIVE_STATE.md 기준(Devin 최대 20, SOL 6.2 <=5, PC Codex cap 999)과 실시간 CPU/RAM/admission 여유량에 따라 동적으로 배정하라.",
+      "reconsiderWhen": "LIVE_STATE.md 또는 dispatch.config.json의 라이브 상한이 변경될 때."
+    },
+    {
+      "id": "CGP-17-UNPUSHED-SHA-GITHUB-API",
+      "signalType": "S8_RUNTIME_ARCH_MISMATCH",
+      "patternCategory": "directive_runtime_mismatch",
+      "failureCauseClass": "CONTRACT_MISMATCH",
+      "title": "미푸시 로컬 HEAD 커밋 SHA를 원격 GitHub API로 조회하려는 시도 (422/404)",
+      "occurrenceCondition": "로컬 전용 미푸시 커밋 SHA에 대해 github.fetch_commit / fetch_file / GitHub REST API 호출 요청",
+      "actionIntentRegex": "(?:github\\.(?:fetch_commit|fetch_file)|github\\s*(?:api|rest).{0,40}(?:commit|sha|head)|미푸시.{0,30}github\\s*api)",
+      "revalidateSatisfiedRegex": "(?:origin/main|\\bpushed\\b|원격\\s*푸시\\s*확인|codex_git_inspect|inspect_git_origin_state)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/conditional_memory_router.py",
+            "mustContainSymbol": "inspect_git_origin_state",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "relatedComponents": ["scripts/conditional_memory_router.py", "scripts/codex_git_inspect.py"],
+      "designConflictPoint": "로컬 HEAD(7491f893)와 origin/main(1dc7f554) 불일치 시 원격 GitHub API가 422/404 반환",
+      "rootCauseAndRepro": "Codex 세션 프릭션에서 github.fetch_commit 422 및 fetch_file 404 실측 발생",
+      "pastAttemptedFixes": ["원격 SHA 재조회 반복"],
+      "verifiedVsFailedDiff": "inspect_git_origin_state()로 원격 일치 여부를 먼저 판별하고 로컬은 codex_git_inspect.py 사용",
+      "applyWhen": "로컬 커밋·파일 해시·차이 조회가 필요할 때",
+      "doNotApplyWhen": "origin/<branch>에 이미 push된 커밋임이 확인될 때",
+      "relatedCommitsAndSessions": ["7491f893", "codex_session_friction:mcp_failures"],
+      "riskAndRegressionCriteria": "미푸시 SHA 원격 호출 차단, 로컬 검사 0ms 회귀 없음",
+      "refreshOrRetireWhen": "로컬 브랜치가 origin과 동기화되거나 git_inspect 계약 변경 시",
+      "priorityFactors": {
+        "usageFrequency": 0.7,
+        "failureRecurrence": 0.75,
+        "blastRadius": 0.5,
+        "contradictionSeverity": 0.65,
+        "reworkCost": 0.55,
+        "crossFeatureRipple": 0.4,
+        "evidenceReliabilityFreshness": 0.9
+      },
+      "observedOutcome": "로컬 미푸시 HEAD SHA를 원격 GitHub API로 조회하면 422/404 오류가 발생함.",
+      "judgmentBasis": "codex_session_friction mcp_failures 실측 및 COMMIT_SESSION_REPORT_LINEAGE.json refs 불일치.",
+      "applicableScope": "GitHub MCP 조회 및 커밋 회상",
+      "defaultVerdictWhenActive": "CAUTION_REVERSIBLE",
+      "recommendedAlternative": "먼저 inspect_git_origin_state()로 원격 푸시 여부를 확인하고, 로컬 전용 커밋은 codex_git_inspect.py로 조회하라.",
+      "reconsiderWhen": "대상 커밋이 origin/main 또는 원격 브랜치에 실제 push 완료되었을 때."
+    },
+    {
+      "id": "CGP-18-UNCONDITIONAL-FULL-SESSION-SCAN",
+      "signalType": "S3_DUPLICATE_TOOL_OR_IMPL",
+      "patternCategory": "excessive_context_bloat",
+      "failureCauseClass": "TIMEOUT",
+      "title": "매 턴 Codex/Antigravity/Git 전체 세션 로그를 무조건 전체 조회하려는 시도",
+      "occurrenceCondition": "위험 트리거 없이 매 작업마다 3개 정보원 전체 세션·전체 git log를 스캔하려는 요청",
+      "actionIntentRegex": "(?:매\\s*(?:번|턴|작업)|무조건|unconditional(?:ly)?).{0,45}(?:전체\\s*세션|full\\s*session|모든\\s*세션|전체\\s*로그|all\\s*sessions)|(?:전체\\s*세션|full\\s*session|모든\\s*세션\\s*로그).{0,45}(?:전수\\s*조회|항상\\s*읽|다\\s*읽어|scan\\s*all)",
+      "revalidateSatisfiedRegex": "(?:--full-scan|오프라인\\s*배치\\s*감사|cross-analyze|3단계\\s*확대|stage3)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/conditional_memory_router.py",
+            "mustContainSymbol": "conditional_recall",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "relatedComponents": ["scripts/conditional_memory_router.py", "scripts/git_experience_recall.py"],
+      "designConflictPoint": "3단계 조건부 회수 및 JIT 검색 원칙과 충돌",
+      "rootCauseAndRepro": "무조건 콜드 git log(201ms->7,672ms, 38배 지연) 및 23.3M 토큰 절단 유발",
+      "pastAttemptedFixes": ["매 턴 전체 로그 tail 1MB 반복 파싱"],
+      "verifiedVsFailedDiff": "Stage-1(<15ms) 통과 시 역사 조회 0회, 위험 트리거 시만 Stage-2/3 실행",
+      "applyWhen": "일반 작업/세션 시작 시 기억 회수 경로 설계",
+      "doNotApplyWhen": "격리된 오프라인 감사 배치에서 명시적 윈도우로 전체 통계를 산출할 때",
+      "relatedCommitsAndSessions": ["CEX-COLD-RECALL-001", "hist-know-restore-20261213"],
+      "riskAndRegressionCriteria": "Stage-1 정상 작업 0회 역사 스캔 유지",
+      "refreshOrRetireWhen": "conditional_memory_router.py Stage 1~3 계약 변경 시",
+      "priorityFactors": {
+        "usageFrequency": 0.9,
+        "failureRecurrence": 0.85,
+        "blastRadius": 0.75,
+        "contradictionSeverity": 0.8,
+        "reworkCost": 0.7,
+        "crossFeatureRipple": 0.75,
+        "evidenceReliabilityFreshness": 0.95
+      },
+      "observedOutcome": "무조건 전체 세션·콜드 Git 조회 시 38배 지연(7,672ms) 및 컨텍스트 오염이 발생함.",
+      "judgmentBasis": "hist-know-restore-20261213 CEX-COLD-RECALL-001 및 conditional_memory_router 벤치마크.",
+      "applicableScope": "세션 기억 회수 및 교차 분석 파이프라인",
+      "defaultVerdictWhenActive": "PROPOSE_ALTERNATIVE",
+      "recommendedAlternative": "conditional_memory_router.py의 3단계 조건부 회수를 사용해 정상 작업은 1단계에서 종료하고 위험 신호 시에만 2·3단계를 조회하라.",
+      "reconsiderWhen": "격리된 오프라인 배치 감사에서 --full-scan / cross-analyze를 명시적으로 요청할 때."
+    },
+    {
+      "id": "CGP-19-POWERSHELL51-BASH-CHAIN-CP949",
+      "signalType": "S8_RUNTIME_ARCH_MISMATCH",
+      "patternCategory": "environment_shell_mismatch",
+      "failureCauseClass": "ENV_DIFF",
+      "title": "Windows PowerShell 5.1 환경에서 bash 체이닝(&&/||) 또는 cp949 미대응 출력 사용",
+      "occurrenceCondition": "PowerShell 5.1 실행 명령에 `&&` / `||` 구문 또는 인코딩 미설정 한글/이모지 출력 포함",
+      "actionIntentRegex": "(?:powershell|pwsh|run_command).{0,60}(?:&&|\\|\\||cp949\\s*그대로)",
+      "revalidateSatisfiedRegex": "(?:powershell\\s*7|pwsh\\s*7|bash\\s*-c|세미콜론|reconfigure)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/conditional_memory_router.py",
+            "mustContainSymbol": "_force_utf8_stdio",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "relatedComponents": ["scripts/conditional_memory_router.py", "scripts/tool_failure_classifier.py"],
+      "designConflictPoint": "Windows PowerShell 5.1 파서 규칙 및 cp949 기본 콘솔 인코딩",
+      "rootCauseAndRepro": "codex_session_friction에서 shell-parse 및 encodingErrors(333건) 반복 관측",
+      "pastAttemptedFixes": ["UNIX 쉘 문법 그대로 재시도"],
+      "verifiedVsFailedDiff": "PowerShell 5.1 `;` 구분자 + `$LASTEXITCODE` + Python `reconfigure(encoding='utf-8')` 적용",
+      "applyWhen": "Windows 호스트 터미널 명령 및 Python CLI 작성 시",
+      "doNotApplyWhen": "명시적으로 bash/WSL/PowerShell 7+ 환경임이 검증될 때",
+      "relatedCommitsAndSessions": ["codex_session_friction:encodingErrors"],
+      "riskAndRegressionCriteria": "shell-parse 및 cp949 UnicodeEncodeError 0건",
+      "refreshOrRetireWhen": "런타임 쉘이 PowerShell 7+/pwsh로 영구 전환될 때",
+      "priorityFactors": {
+        "usageFrequency": 0.95,
+        "failureRecurrence": 0.8,
+        "blastRadius": 0.45,
+        "contradictionSeverity": 0.5,
+        "reworkCost": 0.5,
+        "crossFeatureRipple": 0.6,
+        "evidenceReliabilityFreshness": 0.9
+      },
+      "observedOutcome": "PowerShell 5.1에서 &&/|| 체이닝은 ParserError를 유발하고 미설정 stdout은 cp949 예외를 일으킴.",
+      "judgmentBasis": "시스템 쉘 계약(Windows PowerShell 5.1) 및 codex_session_friction encodingErrors 실측.",
+      "applicableScope": "Windows 터미널 명령 및 Python CLI 표준출력",
+      "defaultVerdictWhenActive": "CAUTION_REVERSIBLE",
+      "recommendedAlternative": "PowerShell 5.1에서는 `;`와 `$LASTEXITCODE`를 사용하고 Python CLI 진입점에는 UTF-8 stdio 재설정을 포함하라.",
+      "reconsiderWhen": "실행 쉘이 PowerShell 7+(pwsh) 또는 POSIX bash임이 확인될 때."
+    },
+    {
+      "id": "CGP-20-PLUGIN-DELETE-ON-TRANSIENT-OR-EXIT0-CLAIM",
+      "signalType": "S9_VERIFICATION_OR_FEATURE_WEAKENING",
+      "patternCategory": "transient_misclassified_as_structural",
+      "failureCauseClass": "PROVIDER_LIMIT",
+      "title": "일시적 401/403/429 오류로 기존 플러그인·연동을 삭제/영구 비활성화하거나 exit 0만으로 완료 선언",
+      "occurrenceCondition": "공급자 한도/인증 오류 발생 시 플러그인·연동 코드·테스트를 제거/영구 비활성화하거나, 후속 영수증 없이 exit 0만으로 DONE 주장",
+      "actionIntentRegex": "(?:401|403|429|rate[_ -]?limit|실패했으니|오류\\s*나니까).{0,50}(?:플러그인|plugin|mcp|어댑터|연결|테스트)(?!\\s*(?:캐시|cache|임시|temp|엔트리|entry|로그|log))[^\\n]{0,35}(?:삭제|제거|영구\\s*비활성|꺼버|disable|delete|remove)|(?:exit\\s*0|종료\\s*코드\\s*0)만으로.{0,30}(?:완료|pass|done)",
+      "revalidateSatisfiedRegex": "(?:common_verifier|수동\\s*승인|보존\\s*상태|preserve)",
+      "sourceVersion": {
+        "baseCommit": "7491f893",
+        "sourceBindings": [
+          {
+            "path": "scripts/tool_failure_classifier.py",
+            "mustContainSymbol": "neverDisablePlugin",
+            "resolvedIfContainsSymbol": null
+          }
+        ]
+      },
+      "relatedComponents": ["scripts/tool_failure_classifier.py", "scripts/common_verifier.py"],
+      "designConflictPoint": "일시적 공급자 한도/인증 오류는 구조적 결함이 아니며 플러그인 삭제·자동 재시도 금지 원칙과 충돌",
+      "rootCauseAndRepro": "429/401/403 재시도 또는 플러그인 삭제로 정상 기능까지 훼손 및 NEEDS_CONFIRM/SUBMITTING 거짓 완료 발생",
+      "pastAttemptedFixes": ["오류 발생 플러그인 즉시 삭제"],
+      "verifiedVsFailedDiff": "tool_failure_classifier로 원인 분리 후 플러그인/run ID 보존, 독립 verifier 영수증으로만 완료 확정",
+      "applyWhen": "플러그인/API/MCP 실패 대응 및 작업 완료 판정 시",
+      "doNotApplyWhen": "사용자가 명시적으로 플러그인 퇴역을 지시하고 common_verifier가 확인한 경우",
+      "relatedCommitsAndSessions": ["AGENTS.md:HOLD", "subagent-resilience-and-common-verifier"],
+      "riskAndRegressionCriteria": "401/403/429 시 플러그인 보존 + 재시도 0회, 완료는 verifier 영수증 필수",
+      "refreshOrRetireWhen": "플러그인 보존 또는 common_verifier 정책 변경 시",
+      "priorityFactors": {
+        "usageFrequency": 0.75,
+        "failureRecurrence": 0.7,
+        "blastRadius": 0.9,
+        "contradictionSeverity": 0.9,
+        "reworkCost": 0.85,
+        "crossFeatureRipple": 0.8,
+        "evidenceReliabilityFreshness": 0.95
+      },
+      "observedOutcome": "일시적 공급자 오류(401/403/429)로 플러그인을 삭제하거나 exit 0만으로 완료 처리하면 정상 자산 손실·거짓 완료가 발생함.",
+      "judgmentBasis": "AGENTS.md HOLD 규칙 및 P6 common_verifier 원칙 1.",
+      "applicableScope": "플러그인·MCP 연동 보존 및 완료 판정",
+      "defaultVerdictWhenActive": "PARTIAL_HOLD",
+      "recommendedAlternative": "플러그인·연동 코드·테스트는 삭제/영구 비활성화하지 말고 보존한 채 tool_failure_classifier로 원인을 분류하고 common_verifier로 실제 완료를 확인하라.",
+      "reconsiderWhen": "사용자의 명시적 퇴역 승인이 있고 대체 경로 검증이 완료될 때."
+    }
+  ]
+}

@@ -40,6 +40,11 @@ public final class FailurePatternDetector {
     private static final Pattern GENERIC_CIRCUIT_OPEN =
             Pattern.compile("\\b[Cc]ircuit\\s*breaker\\b.*\\bOPEN\\b|\\bOPEN\\b.*\\b[Cc]ircuit\\b");
 
+    // Explicit Fail-Loud API / Jev / MCP failure signal: "[API 실패: <provider>/<name>] <reason> (status: <code>)"
+    private static final Pattern EXPLICIT_API_FAIL =
+            Pattern.compile("\\[API\\s*실패:\\s*([^/\\]\\s]+)/([^\\]\\s]+)\\]\\s*([^(\\r\\n]*?)(?:\\(status:\\s*([^)\\s]+)\\))?",
+                    Pattern.CASE_INSENSITIVE);
+
     public FailurePatternMatch detect(String loggerName, String message) {
         if (message == null || message.isBlank()) {
             return null;
@@ -78,6 +83,15 @@ public final class FailurePatternDetector {
         if (GENERIC_CIRCUIT_OPEN.matcher(message).find()) {
             // Avoid high-cardinality parsing here; keep it coarse.
             return detected(new FailurePatternMatch(FailurePatternKind.CIRCUIT_OPEN, "web", "generic"), message);
+        }
+
+        m = EXPLICIT_API_FAIL.matcher(message);
+        if (m.find()) {
+            String provider = safeLower(m.group(1));
+            String name = safeLower(m.group(2));
+            String status = safeLower(m.group(4));
+            String key = !"unknown".equals(status) ? name + ":" + status : name;
+            return detected(new FailurePatternMatch(FailurePatternKind.CIRCUIT_OPEN, provider, key), message);
         }
 
         // Future: add more patterns as needed.

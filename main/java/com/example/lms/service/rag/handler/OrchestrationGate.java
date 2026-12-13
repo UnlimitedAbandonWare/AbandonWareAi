@@ -8,6 +8,7 @@ import dev.langchain4j.rag.query.Query;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Fixed-chain(SELF_ASK → ANALYZE → WEB → VECTOR) 경로에서도
@@ -35,12 +36,21 @@ public final class OrchestrationGate {
         if (!metaBool(md, "enableSelfAsk", true)) {
             return false;
         }
-        boolean forced = metaBool(md, "forceSelfAsk", false);
+        boolean forced = metaBool(md, "forceSelfAsk", false)
+                || "SELF_ASK".equalsIgnoreCase(String.valueOf(md.getOrDefault("executionMode", "")));
         boolean conflictedOrRisky = hasConflictOrAmbiguity(md);
         if (!forced && !conflictedOrRisky && !metaBool(md, "selfAskNeeded", true)) {
+            TraceStore.put("selfask.exploration.status", "SKIPPED_SUFFICIENT_EVIDENCE");
             return false;
         }
         if (!forced && !conflictedOrRisky && isSimpleQuery(md)) {
+            TraceStore.put("selfask.exploration.status", "SKIPPED_CASUAL_OR_SELF_CONTAINED");
+            return false;
+        }
+        if (!forced && !conflictedOrRisky && !hasExplicitComplexity(md)
+                && isCasualOrSelfContainedQuery(q == null ? null : q.text(), md)) {
+            TraceStore.put("selfask.exploration.status", "SKIPPED_CASUAL_OR_SELF_CONTAINED");
+            TraceStore.put("selfask.exploration.axes", "NONE");
             return false;
         }
         // Self-Ask is web-dependent: respect allowWeb/webRateLimited demotions.
@@ -162,6 +172,53 @@ public final class OrchestrationGate {
         return metaBool(md, "ambiguous", false)
                 || metaBool(md, "multiHop", false)
                 || metaBool(md, "contradiction", false);
+    }
+
+    private static boolean hasExplicitComplexity(Map<String, Object> md) {
+        if (md == null || md.isEmpty()) return false;
+        Object raw = md.get("complexity");
+        if (raw == null) raw = md.get("queryComplexity");
+        return raw != null && !String.valueOf(raw).isBlank();
+    }
+
+    private static final Set<String> CASUAL_COURTESY_TOKENS = Set.of(
+            "안녕", "안녕하세요", "반가워", "반갑습니다", "감사", "감사합니다", "고마워", "고맙습니다",
+            "수고", "수고해", "수고하세요", "수고하셨습니다", "좋은", "하루", "되세요", "보내세요", "오늘도",
+            "네", "응", "알겠어", "알겠습니다", "확인했습니다",
+            "hello", "hi", "hey", "thanks", "thank", "you", "thankyou",
+            "good", "morning", "afternoon", "evening", "goodmorning", "goodevening", "bye");
+
+    public static boolean isCasualOrSelfContainedQuery(String rawText, Map<String, Object> md) {
+        if (rawText == null) return true;
+        String text = rawText.strip();
+        if (text.isEmpty()) return true;
+        String mode = md == null ? "" : String.valueOf(md.getOrDefault("searchMode", "")).trim();
+        if ("ON".equalsIgnoreCase(mode)) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.matches("(?s).*https?://.*")) {
+            return false;
+        }
+        int colonIdx = lower.indexOf(':');
+        String instructionHead = colonIdx > 0 ? lower.substring(0, colonIdx) : lower;
+        boolean transformOnly = (instructionHead.matches("(?s)^(다음|아래|위|이)\\s*(문장|글|텍스트|내용|단락)[을를의]?\\s*.*(번역|다듬|교정|요약|정리).*")
+                || instructionHead.matches("(?s)^(translate|summarize|proofread|paraphrase|rewrite)\\s+(the\\s+following|this\\s+sentence|this\\s+paragraph)\\b.*"))
+                && !instructionHead.matches("(?s).*(최신|최근|가격|요금|릴리스|버전|공식|출처|근거|비교|반례|모순|충돌|latest|price|pricing|official|source|citation|compare|versus|\\bvs\\b).*");
+        if (transformOnly) {
+            return true;
+        }
+        if (lower.matches("(?s).*(최신|최근|현재|오늘|올해|가격|요금|릴리스|버전|공식|출처|근거|비교|반례|모순|충돌|latest|current|recent|today|price|pricing|official|source|citation|compare|versus|\\bvs\\b).*")) {
+            return false;
+        }
+        String[] tokens = lower.split("[\\p{Punct}\\s]+");
+        int count = 0;
+        for (String tok : tokens) {
+            if (tok == null || tok.isEmpty()) continue;
+            count++;
+            if (count > 8 || !CASUAL_COURTESY_TOKENS.contains(tok)) {
+                return false;
+            }
+        }
+        return count > 0;
     }
 
     private static boolean isSimpleQuery(Map<String, Object> md) {

@@ -762,6 +762,25 @@ public class DefaultKnowledgeBaseService implements KnowledgeBaseService {
     }
 
     @Override
+    public boolean isVerificationNeeded(String domain, String entityName) {
+        if (domain == null || domain.isBlank() || entityName == null || entityName.isBlank()) {
+            return false;
+        }
+        try {
+            return repo.findByDomainAndEntityNameIgnoreCase(domain.trim(), entityName.trim())
+                    .map(dk -> dk.getAttributes() != null && dk.getAttributes().stream()
+                            .anyMatch(a -> a != null
+                                    && ATTR_VERIFICATION_NEEDED.equalsIgnoreCase(a.getAttributeKey())
+                                    && "true".equalsIgnoreCase(safe(a.getAttributeValue()).trim())))
+                    .orElse(false);
+        } catch (RuntimeException e) {
+            log.warn("[KB] fail-closed verification check error domainHash={} type={}",
+                    SafeRedactor.hashValue(domain), e.getClass().getSimpleName());
+            return true;
+        }
+    }
+
+    @Override
     public Optional<String> getAttribute(String domain, String entityName, String attributeKey) {
         if (domain == null || entityName == null || attributeKey == null) {
             return Optional.empty();

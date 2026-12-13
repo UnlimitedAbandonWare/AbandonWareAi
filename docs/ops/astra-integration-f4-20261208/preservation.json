@@ -1,0 +1,29 @@
+{
+  "sealed": {
+    "C": "6e4080a65db63bd22f4a3a37b2cb7e4ad89d21a9764d93c4abf69bc40c8d23b6",
+    "E": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+    "F": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+    "F2": "cf2fdbf370d8e9164f2da0e9e6d9d09ef58663d7df3bcdba238dabb4db0fed7a",
+    "F3": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d"
+  },
+  "pineconeComponentChecks": [
+    {
+      "class": "com/example/lms/service/vector/PineconeVectorStoreAdapter$1.class",
+      "sha256": "18d01c0aa2c1ea3e1dae7cf319f17247ce9dfab07ebe9310a0c8746f1a43c410",
+      "match": true
+    },
+    {
+      "class": "com/example/lms/service/vector/PineconeVectorStoreAdapter.class",
+      "sha256": "ebb8cb7f5d5e84371eded01e5c84dad7a141fb10dc48e8dbad2c8b3cbec6113c",
+      "match": true
+    },
+    {
+      "class": "com/example/lms/service/rag/graph/GeneralGraphVectorGate.class",
+      "sha256": "e7b11d9b35e38b5181329d256dce22fd1f84f246485d0f1652fa5ffdb39a369e",
+      "match": true
+    }
+  ],
+  "remoteBrowser": "NOT_RUN",
+  "gitIndexStart": "628cf4d9c3df92ff4489863f02678f6751d095942c53eeb08742734950c23319",
+  "gitIndexAtCheck": "628cf4d9c3df92ff4489863f02678f6751d095942c53eeb08742734950c23319"
+}

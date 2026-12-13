@@ -34,6 +34,7 @@ public final class JevEvaluationRuntime implements AutoCloseable {
 
     private final ChoiceTransport choiceTransport;
     private final java.util.function.LongSupplier nanos;
+    private final JevBudgetLedger budgetLedger;
     public JevEvaluationRuntime(Environment env) {
         this(env,Clock.systemUTC(),new JevGatewayClient(
                 env.getProperty("jev.gateway.zero-data-retention",Boolean.class,false),System::getenv),System::getenv);
@@ -49,6 +50,7 @@ public final class JevEvaluationRuntime implements AutoCloseable {
                          Function<String,String> secrets,ExecutorService pool,java.util.function.LongSupplier nanos) {
         this.env=env;this.clock=clock;this.transport=transport;this.choiceTransport=choiceTransport;
         this.secrets=secrets;this.nanos=nanos;
+        this.budgetLedger=new JevBudgetLedger(env,secrets);
         int max=Math.max(1,intProp("max-in-flight",2,1,8));
         this.inFlight=new Semaphore(max);
         this.pool=pool==null?Executors.newFixedThreadPool(max,r->{var t=new Thread(r,"jev-decision");t.setDaemon(true);return t;}):pool;
@@ -57,6 +59,7 @@ public final class JevEvaluationRuntime implements AutoCloseable {
     private final class EvaluationTask<T> implements Runnable {
         private final AtomicInteger phase=new AtomicInteger(); // queued=0, running=1, finished=2, cancelled=3
         private final DailyCalls reservation;
+        private final JevBudgetLedger.Reservation usdReservation;
         private final Supplier<T> action;
         private final Runnable afterFinish;
         final CompletableFuture<T> future=new CompletableFuture<>() {
@@ -65,11 +68,15 @@ public final class JevEvaluationRuntime implements AutoCloseable {
                 return super.cancel(interrupt);
             }
         };
-        EvaluationTask(DailyCalls reservation,Supplier<T> action,Runnable afterFinish){
-            this.reservation=reservation;this.action=action;this.afterFinish=afterFinish;
+        EvaluationTask(DailyCalls reservation,JevBudgetLedger.Reservation usdReservation,Supplier<T> action,Runnable afterFinish){
+            this.reservation=reservation;this.usdReservation=usdReservation;this.action=action;this.afterFinish=afterFinish;
         }
         private void cancelBeforeStart(){
-            if(phase.compareAndSet(0,3)){refundDailyCall(reservation);inFlight.release();afterFinish.run();}
+            if(phase.compareAndSet(0,3)){
+                refundDailyCall(reservation);
+                budgetLedger.releaseBeforeSend(usdReservation,clock.millis());
+                inFlight.release();afterFinish.run();
+            }
         }
         private void finish(){
             if(phase.compareAndSet(1,2)){inFlight.release();afterFinish.run();}
@@ -86,11 +93,11 @@ public final class JevEvaluationRuntime implements AutoCloseable {
             }
         }
     }
-    private <T> CompletableFuture<T> submitEvaluation(DailyCalls reservation,Supplier<T> action){
-        return submitEvaluation(reservation,action,()->{});
+    private <T> CompletableFuture<T> submitEvaluation(DailyCalls reservation,JevBudgetLedger.Reservation usdReservation,Supplier<T> action){
+        return submitEvaluation(reservation,usdReservation,action,()->{});
     }
-    private <T> CompletableFuture<T> submitEvaluation(DailyCalls reservation,Supplier<T> action,Runnable afterFinish){
-        var task=new EvaluationTask<T>(reservation,action,afterFinish);
+    private <T> CompletableFuture<T> submitEvaluation(DailyCalls reservation,JevBudgetLedger.Reservation usdReservation,Supplier<T> action,Runnable afterFinish){
+        var task=new EvaluationTask<T>(reservation,usdReservation,action,afterFinish);
         try{pool.execute(task);}
         catch(RejectedExecutionException rejected){task.future.cancel(false);throw rejected;}
         return task.future;
@@ -114,13 +121,16 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         else if(authBlocked.get())reason="auth_blocked";
         else if(planGated.get())reason="plan_gate";
         else if(clock.millis()<rateLimitedUntilMs.get())reason="rate_limited";
-        else if(!budgetAdmitted()||!dailyCapAdmitted())reason="budget_skip";
+        else if(!budgetAdmitted()||!dailyCapAdmitted()||!usdCapAdmitted())reason="budget_skip";
         else reason="ready";
         var map=new LinkedHashMap<String,Object>();
         map.put("mode",mode);
         var policies=new JevSurfacePolicy(env);
         map.put("surfaceModes",Map.of("focus",policies.resolve("focus").mode(),"cue",policies.resolve("cue").mode(),"main",policies.resolve("main").mode()));map.put("configured",configured);map.put("reason",reason);
         map.put("callsAllowed",configured&&"ready".equals(reason));
+        var snap=budgetLedger.snapshot(clock.millis());
+        map.put("budgetRemainingUsd",snap.remainingTotalUsd().toPlainString());
+        map.put("budgetUserRemainingUsd",snap.remainingUserUsd().toPlainString());
         return Map.copyOf(map);
     }
     /**
@@ -136,23 +146,38 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         if(planGated.get())return Advice.defer("plan_gate",mode);
         if(clock.millis()<rateLimitedUntilMs.get())return Advice.defer("rate_limited",mode);
         if(!budgetAdmitted())return Advice.defer("budget_skip",mode);
+        String boundedQuestion=bounded(question);
+        String dedupeKey="advise|"+(surface==null?"unknown":surface)+"|"+ownerScopeKey()+"|"+com.example.lms.trace.SafeRedactor.hashValue(boundedQuestion+"|"+(baseline==null?"":baseline));
+        Optional<Advice> cachedAdvice=budgetLedger.lookupRecent(dedupeKey,clock.millis());
+        if(cachedAdvice.isPresent())return cachedAdvice.get();
         if(!inFlight.tryAcquire())return Advice.defer("busy",mode);
         var reservation=reserveDailyCall();
         if(reservation==null){inFlight.release();return Advice.defer("budget_skip",mode);}
-        var req=new EvalRequest(endpoint(),model(),credentialEnv(),bounded(question),
+        var usdAdmission=budgetLedger.reserve(resolveRequestBucket(),ownerScopeKey(),dedupeKey,boundedQuestion.length()+256,clock.millis());
+        if(!usdAdmission.admitted()){refundDailyCall(reservation);inFlight.release();return Advice.defer(usdAdmission.reasonCode(),mode);}
+        var usdRes=usdAdmission.reservation();
+        var req=new EvalRequest(endpoint(),model(),credentialEnv(),boundedQuestion,
                 surface==null?"unknown":surface,baseline==null?"":baseline,
                 intProp("connect-timeout-ms",250,50,5000),policy.requestTimeoutMs(),
                 intProp("max-state-bytes",8192,1024,65536),intProp("max-response-bytes",65536,1024,1048576));
         if("shadow".equals(mode)){
-            try{submitEvaluation(reservation,()->{
+            try{submitEvaluation(reservation,usdRes,()->{
                 long began=clock.millis();String decision="defer",reason="transport_error";
                 int httpStatus=0;
                 try{
                     var res=transport.evaluate(req);remember(res);
                     httpStatus=res.httpStatus();
-                    if(res.verdict()!=null){decision=res.verdict().name();reason="ok";}
-                    else reason=res.failure()==null?"invalid_response":res.failure();
-                }catch(RuntimeException failure){/* reason stays transport_error */LOG.debug("[AWX][jev] shadow transport failed",failure);}
+                    if(res.verdict()!=null){
+                        decision=res.verdict().name();reason="ok";
+                        budgetLedger.settleAfterSend(usdRes,Optional.of(JevBudgetLedger.estimateInputUsd(req.question().length()+256)),clock.millis());
+                    } else {
+                        reason=res.failure()==null?"invalid_response":res.failure();
+                        settleNonChoiceResponse(usdRes,res);
+                    }
+                }catch(RuntimeException failure){
+                    budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                    LOG.debug("[AWX][jev] shadow transport failed",failure);
+                }
                 String observedBaseline=req.baseline().isEmpty()?"none":
                         Set.of("CUE","RAG_CUE","WEB","RECENT_ONLY").contains(req.baseline())?req.baseline():"other";
                 LOG.info("[AWX][jev] surface={} mode=shadow decision={} reasonCode={} latencyMs={} baseline={} httpStatus={}",
@@ -165,20 +190,30 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         }
         long began=clock.millis();
         CompletableFuture<EvalResponse> future;
-        try{future=submitEvaluation(reservation,()->{
+        try{future=submitEvaluation(reservation,usdRes,()->{
             try{
                 var res=transport.evaluate(req);
                 remember(res);
+                if(res!=null&&res.verdict()!=null){
+                    budgetLedger.settleAfterSend(usdRes,Optional.of(JevBudgetLedger.estimateInputUsd(req.question().length()+256)),clock.millis());
+                }else{
+                    settleNonChoiceResponse(usdRes,res);
+                }
                 return res;
             }
-            catch(RuntimeException failure){return new EvalResponse(0,null,"transport_error",null);}
+            catch(RuntimeException failure){
+                budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                return new EvalResponse(0,null,"transport_error",null);
+            }
         });}catch(RejectedExecutionException rejected){
             return Advice.defer("busy",mode);
         }
         try{
             var res=future.get(policy.decisionWaitMs(),TimeUnit.MILLISECONDS);
             if(res.verdict()==null)return Advice.defer(res.failure()==null?"invalid_response":res.failure(),mode);
-            return Advice.of(res.verdict(),mode,clock.millis()-began);
+            Advice okAdvice=Advice.of(res.verdict(),mode,clock.millis()-began);
+            budgetLedger.cacheRecent(dedupeKey,okAdvice,clock.millis());
+            return okAdvice;
         }catch(TimeoutException timeout){
             future.cancel(true);return Advice.defer("timeout",mode);
         }catch(InterruptedException interrupted){
@@ -208,6 +243,9 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         if(!inFlight.tryAcquire()){recheckInFlight.set(false);return Advice.defer("busy",mode);}
         var reservation=reserveDailyCall();
         if(reservation==null){inFlight.release();recheckInFlight.set(false);return Advice.defer("budget_skip",mode);}
+        var usdAdmission=budgetLedger.reserve(JevBudgetLedger.Bucket.OPS_RESERVE,"ops-recheck","ops-recheck|"+(surface==null?"unknown":surface),256,clock.millis());
+        if(!usdAdmission.admitted()){refundDailyCall(reservation);inFlight.release();recheckInFlight.set(false);return Advice.defer(usdAdmission.reasonCode(),mode);}
+        var usdRes=usdAdmission.reservation();
         var request=new EvalRequest(endpoint(),model(),credentialEnv(),"Approved connectivity recheck",
                 surface==null?"unknown":surface,"RECENT_ONLY",intProp("connect-timeout-ms",250,50,5000),
                 policy.requestTimeoutMs(),intProp("max-state-bytes",8192,1024,65536),
@@ -217,11 +255,19 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         AtomicBoolean current=new AtomicBoolean(true);
         CompletableFuture<EvalResponse> future;
         try {
-            future=submitEvaluation(reservation,()->{
+            future=submitEvaluation(reservation,usdRes,()->{
                 EvalResponse result;
                 try {result=transport.evaluate(request);}
-                catch(RuntimeException failure){return new EvalResponse(0,null,"transport_error",null);}
+                catch(RuntimeException failure){
+                    budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                    return new EvalResponse(0,null,"transport_error",null);
+                }
                 remember(result);
+                if(result!=null&&result.httpStatus()>=200&&result.httpStatus()<300&&result.verdict()!=null){
+                    budgetLedger.settleAfterSend(usdRes,Optional.of(JevBudgetLedger.estimateInputUsd(256)),clock.millis());
+                }else{
+                    settleNonChoiceResponse(usdRes,result);
+                }
                 if(result!=null&&result.httpStatus()>=200&&result.httpStatus()<300
                         &&result.verdict()!=null&&result.failure()==null) {
                     synchronized(latchLock) {
@@ -365,29 +411,67 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         else if(!budgetAdmitted())reason="budget_skip";
         if(reason!=null)return rejected(key,surface,admission,reason,false);
         requireParent(admission,admission.deadlineNanos());
+        String qIds=questions==null?"":questions.stream().map(ChoiceQuestion::id).reduce((a,b)->a+","+b).orElse("");
+        String dedupeKey="choice|"+choiceSurface(surface)+"|"+ownerScopeKey()+"|"+com.example.lms.trace.SafeRedactor.hashValue((question==null?"":question)+"|"+qIds);
+        Optional<ChoiceResult> cachedChoice=budgetLedger.lookupRecent(dedupeKey,clock.millis());
+        if(cachedChoice.isPresent()){
+            ChoiceResult hit=cachedChoice.get();
+            ChoiceResult stamped=new ChoiceResult(hit.answers(),hit.httpStatus(),hit.reasonCode(),nanos.getAsLong(),hit.billedUsd());
+            return new EvaluationHandle(this,key,admission,surface,mode,nanos.getAsLong()+TimeUnit.MILLISECONDS.toNanos(policy.decisionWaitMs()),
+                    CompletableFuture.completedFuture(stamped));
+        }
         if(!inFlight.tryAcquire())return rejected(key,surface,admission,"busy",false);
         var reservation=reserveDailyCall();
         if(reservation==null){inFlight.release();return rejected(key,surface,admission,"budget_skip",false);}
+        int estimatedBytes=(question==null?0:question.length())+(questions==null?0:questions.size()*280)+256;
+        var usdAdmission=budgetLedger.reserve(resolveRequestBucket(),ownerScopeKey(),dedupeKey,estimatedBytes,clock.millis());
+        if(!usdAdmission.admitted()){
+            refundDailyCall(reservation);inFlight.release();
+            return rejected(key,surface,admission,usdAdmission.reasonCode(),false);
+        }
+        var usdRes=usdAdmission.reservation();
         long submitted=nanos.getAsLong();
         long deadline=submitted+TimeUnit.MILLISECONDS.toNanos(policy.decisionWaitMs());
         CompletableFuture<ChoiceResult> future;
         try {
-            future=submitEvaluation(reservation,()->{
+            future=submitEvaluation(reservation,usdRes,()->{
+                boolean dispatched=false;
                 try {
                     requireParent(admission,admission.deadlineNanos());
                     long remaining=TimeUnit.NANOSECONDS.toMillis(admission.deadlineNanos()-nanos.getAsLong());
-                    if(remaining<=0)return empty("timeout");
+                    if(remaining<=0){
+                        budgetLedger.releaseBeforeSend(usdRes,clock.millis());
+                        return empty("timeout");
+                    }
                     var req=new EvalRequest(endpoint(),model(),credentialEnv(),question,surface,"",
                             intProp("connect-timeout-ms",250,50,5000),(int)Math.min(policy.requestTimeoutMs(),remaining),
                             intProp("max-state-bytes",8192,1024,65536),intProp("max-response-bytes",65536,1024,1048576));
+                    dispatched=true;
                     var response=choiceTransport.evaluate(req,questions);
-                    if(response==null||response.result()==null)return empty("invalid_response");
+                    if(response==null||response.result()==null){
+                        budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                        return empty("invalid_response");
+                    }
                     var result=response.result();
                     remember(new EvalResponse(result.httpStatus(),null,result.reasonCode(),response.retryAfterMs()));
-                    return new ChoiceResult(result.answers(),result.httpStatus(),result.reasonCode(),nanos.getAsLong(),result.billedUsd());
-                } catch(CancellationException cancelled) { return empty("cancelled"); }
-                catch(com.example.lms.llm.ModelSelectionException expired) { return empty("timeout"); }
-                catch(RuntimeException failure) { return empty("transport_error"); }
+                    settleChoiceResponse(usdRes,result);
+                    ChoiceResult completed=new ChoiceResult(result.answers(),result.httpStatus(),result.reasonCode(),nanos.getAsLong(),result.billedUsd());
+                    if(result.httpStatus()==200&&"ok".equals(result.reasonCode())){
+                        budgetLedger.cacheRecent(dedupeKey,completed,clock.millis());
+                    }
+                    return completed;
+                } catch(CancellationException cancelled) {
+                    if(!dispatched)budgetLedger.releaseBeforeSend(usdRes,clock.millis());
+                    else budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                    return empty("cancelled");
+                } catch(com.example.lms.llm.ModelSelectionException expired) {
+                    if(!dispatched)budgetLedger.releaseBeforeSend(usdRes,clock.millis());
+                    else budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                    return empty("timeout");
+                } catch(RuntimeException failure) {
+                    budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+                    return empty("transport_error");
+                }
             });
         } catch(RejectedExecutionException rejected) {
             return rejected(key,surface,admission,"busy",false);
@@ -459,12 +543,47 @@ public final class JevEvaluationRuntime implements AutoCloseable {
         String suffix="routeDecision".equals(id)&&"focus".equals(surface)?"focus":"default";
         if("webNeed".equals(id))suffix=switch(choice){case "NONE"->"web-disable";case "LIGHT"->"web-light";case "DEEP"->"web-deep";default->"default";};
         if("complexity".equals(id)&&"SIMPLE".equals(choice))suffix="complexity-simple";
+        if("selfAskAxes".equals(id))suffix="selfask-axes";
         try {
             String raw=env.getProperty("demo.jev.confidence."+suffix);
+            if(raw==null&&"selfask-axes".equals(suffix))raw="0.62";
             if(raw==null)return OptionalDouble.empty();
             double value=Double.parseDouble(raw);
             return Double.isFinite(value)&&value>=0&&value<=1?OptionalDouble.of(value):OptionalDouble.empty();
         }catch(RuntimeException malformed){return OptionalDouble.empty();}
+    }
+    public JevBudgetLedger budgetLedger(){return budgetLedger;}
+    private boolean usdCapAdmitted(){
+        var snap=budgetLedger.snapshot(clock.millis());
+        return snap.effectiveTotalCapUsd().signum()>0
+                &&(snap.remainingUserUsd().compareTo(JevBudgetLedger.estimateInputUsd(256))>=0
+                ||!env.getProperty("demo.jev.allow-paid",Boolean.class,false));
+    }
+    private JevBudgetLedger.Bucket resolveRequestBucket(){
+        return Boolean.TRUE.equals(com.example.lms.search.TraceStore.get("chat.request.boundedVerify"))
+                ?JevBudgetLedger.Bucket.BOUNDED_VERIFY:JevBudgetLedger.Bucket.USER_REQUEST;
+    }
+    private static String ownerScopeKey(){
+        Object owner=com.example.lms.search.TraceStore.get("chat.ownerHash");
+        if(owner instanceof String s&&!s.isBlank())return s;
+        Object sid=com.example.lms.search.TraceStore.get("sid");
+        return sid instanceof String s&&!s.isBlank()?s:"product-default";
+    }
+    private void settleNonChoiceResponse(JevBudgetLedger.Reservation usdRes,EvalResponse res){
+        if(res!=null&&res.httpStatus()==0&&Set.of("jev_not_configured","endpoint_invalid","endpoint_not_allowed","endpoint_not_https","encode_failed","state_oversized").contains(res.failure())){
+            budgetLedger.releaseBeforeSend(usdRes,clock.millis());
+        }else{
+            budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+        }
+    }
+    private void settleChoiceResponse(JevBudgetLedger.Reservation usdRes,ChoiceResult result){
+        if(result.billedUsd().isPresent()){
+            budgetLedger.settleAfterSend(usdRes,result.billedUsd(),clock.millis());
+        }else if(result.httpStatus()==0&&Set.of("jev_not_configured","endpoint_invalid","endpoint_not_allowed","endpoint_not_https","encode_failed","state_oversized").contains(result.reasonCode())){
+            budgetLedger.releaseBeforeSend(usdRes,clock.millis());
+        }else{
+            budgetLedger.settleAfterSend(usdRes,Optional.empty(),clock.millis());
+        }
     }
     void discard(EvaluationHandle handle){if(handle!=null&&handle.owner==this)handle.discarded.set(true);}
     long nowNanos(){return nanos.getAsLong();}

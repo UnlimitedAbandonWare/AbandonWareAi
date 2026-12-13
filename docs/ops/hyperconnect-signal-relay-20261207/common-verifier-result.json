@@ -1,0 +1,75 @@
+{
+  "schemaVersion": "awx.common-verifier.v1",
+  "taskId": "hyperconnect-signal-relay-20261207",
+  "agent": "carbon",
+  "baseRevision": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "policyDigest": "sha256:e730137c7a0004e4",
+  "specDigest": "sha256:3a996625304e6699a6decc6496a5771313f412a22efbf1d8bc8cd9582c8fa00c",
+  "verdict": "VERIFIED_PENDING_APPROVAL",
+  "verified": true,
+  "testCount": 10,
+  "skipped": 0,
+  "failures": 0,
+  "digestMatches": true,
+  "reasons": [],
+  "testFiles": [
+    "scripts/test_awx_hyperconnect_relay.py"
+  ],
+  "sourceFiles": [
+    ".agents/hooks.json",
+    "scripts/awx_hyperconnect_relay.py"
+  ],
+  "testPreimageDir": null,
+  "expectedMinTests": 10,
+  "commands": [
+    {
+      "id": "hyperconnect-unit-and-counterexamples",
+      "required": true,
+      "exitCode": 0,
+      "durationMs": 11297,
+      "metrics": {
+        "testCount": 10,
+        "skipped": 0,
+        "failures": 0
+      },
+      "launchError": null
+    },
+    {
+      "id": "skill-frontmatter-lint",
+      "required": true,
+      "exitCode": 0,
+      "durationMs": 171,
+      "metrics": {
+        "testCount": 0,
+        "skipped": 0,
+        "failures": 0
+      },
+      "launchError": null
+    },
+    {
+      "id": "doc-tier-check",
+      "required": true,
+      "exitCode": 0,
+      "durationMs": 6905,
+      "metrics": {
+        "testCount": 0,
+        "skipped": 0,
+        "failures": 0
+      },
+      "launchError": null
+    }
+  ],
+  "digests": {
+    "pre": {
+      ".agents/hooks.json": "15bdeaa2a0740b3848b4dd8c4c9f3b00a193c4628f4aba4622e209f9b30b22ef",
+      "scripts/awx_hyperconnect_relay.py": "c27609ed6810698479dff0cb55017fc70d6c997546fe94578a649f16f09dafab",
+      "scripts/test_awx_hyperconnect_relay.py": "1fd264da4c5ff6ba86e15cd9bfe31686aea7d92848184886f91d1619dfe13106"
+    },
+    "post": {
+      ".agents/hooks.json": "15bdeaa2a0740b3848b4dd8c4c9f3b00a193c4628f4aba4622e209f9b30b22ef",
+      "scripts/awx_hyperconnect_relay.py": "c27609ed6810698479dff0cb55017fc70d6c997546fe94578a649f16f09dafab",
+      "scripts/test_awx_hyperconnect_relay.py": "1fd264da4c5ff6ba86e15cd9bfe31686aea7d92848184886f91d1619dfe13106"
+    }
+  },
+  "checkedAtUtc": "2026-12-07T05:02:49.449018+00:00"
+}

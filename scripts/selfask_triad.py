@@ -110,12 +110,29 @@ def marker_for(question: str) -> str:
 
 
 # --- packet -----------------------------------------------------------------
+def _match_rationale_safe(root: Path, *, topic: str = "", paths: list[str] | None = None) -> dict | None:
+    try:
+        try:
+            from orch.know import match_rationale
+        except ImportError:
+            from scripts.orch.know import match_rationale
+        return match_rationale(root, topic=topic, paths=paths)
+    except Exception:
+        return None
+
+
 def build_prompt(role: str, question: str, paths: list[str],
                  marker: str, task: str = "unknown",
                  generated_at: str | None = None) -> str:
     agent, brief = ROLES[role]
     scope = "\n".join(f"- {p}" for p in paths) or "- (whole repo, read-only)"
-    return f"""objective: {question}
+    rationale = _match_rationale_safe(Path(__file__).resolve().parent.parent, paths=paths) if paths else None
+    rationale_line = (
+        f"\nconditionalRationaleAdvisory: {rationale['id']} ({rationale['topic']}): "
+        f"{rationale['summary']} Revalidate when: {rationale['revalidateWhen']}"
+        if rationale else ""
+    )
+    return f"""objective: {question}{rationale_line}
 agent_type: {agent}
 deliveryMarker: {marker}
 taskId: {task}
@@ -573,14 +590,26 @@ def rewrite_payload(args) -> dict:
         # Preserve the legacy reason for callers that pass an existing path.
         bypass = "strong_evidence" if existing else "low_risk"
     subqueries = rewrite_subqueries(trigger, args.question, paths) if trigger else []
-    return {"schemaVersion": SCHEMA, "action": "rewrite",
-            "generatedAtUtc": utcnow(), "question": args.question,
-            "query": args.question, "mode": args.mode,
-            "paths": paths, "existingPaths": existing,
-            "trigger": trigger, "triggerSource": trigger_src,
-            "bypass": bypass, "rewritten": bool(subqueries), "verdict": "AUTO",
-            "selfAskCount": len(subqueries), "subqueries": subqueries,
-            "note": ("use original query" if bypass else "offline role queries")}
+    payload = {"schemaVersion": SCHEMA, "action": "rewrite",
+               "generatedAtUtc": utcnow(), "question": args.question,
+               "query": args.question, "mode": args.mode,
+               "paths": paths, "existingPaths": existing,
+               "trigger": trigger, "triggerSource": trigger_src,
+               "bypass": bypass, "rewritten": bool(subqueries), "verdict": "AUTO",
+               "selfAskCount": len(subqueries), "subqueries": subqueries,
+               "note": ("use original query" if bypass else "offline role queries")}
+    if subqueries:
+        rat = _match_rationale_safe(Path(__file__).resolve().parent.parent,
+                                    topic=getattr(args, "topic", "") or "", paths=paths)
+        if rat is not None:
+            payload["decisionRationale"] = {
+                "id": rat["id"],
+                "topic": rat["topic"],
+                "summary": rat["summary"],
+                "validConditions": rat["validConditions"],
+                "revalidateWhen": rat["revalidateWhen"],
+            }
+    return payload
 
 
 def cmd_rewrite(args) -> int:

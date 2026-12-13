@@ -641,15 +641,25 @@ class AgentPortLease:
             return True
         return expires > (now or utc_now())
 
-    def list_leases(self):
+    def list_leases(self, *, strict=False):
         folder = self.store / "leases"
         found = []
-        if not folder.is_dir():
+        if not strict and not folder.is_dir():
             return found
-        for path in sorted(folder.glob("apl-*.json")):
+        try:
+            paths = sorted(p for p in folder.iterdir() if p.match("apl-*.json"))
+        except FileNotFoundError:
+            return found
+        for path in paths:
             try:
-                found.append(json.loads(path.read_text(encoding="utf-8")))
+                lease = json.loads(path.read_text(encoding="utf-8"))
+                if strict and (not isinstance(lease, dict) or not isinstance(lease.get("state"), str)
+                               or not lease.get("owner") or lease.get("leaseId") != path.stem):
+                    raise ValueError("incomplete-lease")
+                found.append(lease)
             except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                if strict:
+                    raise
                 _nmb_warn("list_leases", exc, detail=path.name)
                 continue
         return found
@@ -2280,7 +2290,7 @@ class AgentPortLease:
         return self._public_lease(self._require_owned(lease_id, owner, session))
 
 
-def list_port_owners(store_dir: str | Path | None = None, *, include_v2: bool = False) -> list[dict]:
+def list_port_owners(store_dir: str | Path | None = None, *, include_v2: bool = False, strict=False) -> list[dict]:
     """Read the ownership fields of leases that currently hold their ports."""
     tool = AgentPortLease(Path(__file__).resolve().parent.parent)
     if store_dir is not None:
@@ -2289,7 +2299,7 @@ def list_port_owners(store_dir: str | Path | None = None, *, include_v2: bool = 
     fields = ("port", "owner", "session", "service", "pid", "state", "leaseId")
     v2_fields = ("generation", "logicalService", "bindMode", "buildHash", "bootTicks")
     rows = []
-    for lease in tool.list_leases():
+    for lease in tool.list_leases(strict=strict):
         if not (isinstance(lease, dict) and tool.holds_port(lease, now)):
             continue
         row = {**{key: lease.get(key) for key in fields}, "expiresAtUtc": lease.get("expiresAt")}

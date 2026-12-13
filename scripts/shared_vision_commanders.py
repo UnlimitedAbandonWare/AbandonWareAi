@@ -29,6 +29,45 @@ if str(ROOT) not in sys.path:
 from scripts.orch import commander_state as proto_db  # noqa: E402
 
 SLOTS = dict(proto_db.COMMANDER_SLOTS)
+
+
+def valid_slot_arg(raw: str) -> str:
+    """Validate baseline or adaptive commander slot names (agy-01..12, codex-01..12)."""
+    val = str(raw or "").strip()
+    if not proto_db.is_valid_commander_slot(val):
+        raise argparse.ArgumentTypeError(f"invalid commander slot: {raw}")
+    return val
+
+
+def valid_signal_slot_arg(raw: str) -> str:
+    """Validate commander slot or system/sol sender for v2 signals."""
+    val = str(raw or "").strip()
+    if val in ("sol", "system") or proto_db.is_valid_commander_slot(val):
+        return val
+    raise argparse.ArgumentTypeError(f"invalid signal slot: {raw}")
+
+
+def _slot_spec(slot: str) -> tuple[str, int, int]:
+    return SLOTS.get(slot) or proto_db.default_slot_spec(slot)
+
+
+def _effective_v1_slots(doc: dict, topology: dict | None = None) -> dict[str, tuple[str, int, int]]:
+    eff = dict(SLOTS)
+    topo = topology if isinstance(topology, dict) and topology.get("configured") else None
+    if topo:
+        for i in range(1, max(1, min(12, int(topo.get("agyTargetSessions") or 6))) + 1):
+            s = f"agy-{i:02d}"
+            eff.setdefault(s, _slot_spec(s))
+        for i in range(1, max(1, min(12, int(topo.get("codexTargetSessions") or 3))) + 1):
+            s = f"codex-{i:02d}"
+            eff.setdefault(s, _slot_spec(s))
+    for cand in list((doc.get("sessions") or {}).keys()) + [
+        t.get("owner") for t in (doc.get("tasks") or {}).values() if isinstance(t, dict)
+    ]:
+        if proto_db.is_valid_commander_slot(str(cand or "")):
+            eff.setdefault(str(cand), _slot_spec(str(cand)))
+    ordered = sorted(eff, key=lambda s: (0 if s.startswith("agy-") else 1, int(s.split("-", 1)[1])))
+    return {k: eff[k] for k in ordered}
 SIGNALS = {
     "READY": "Available for work",
     "CLAIMED": "Task reserved by one commander",
@@ -168,9 +207,9 @@ def fresh(timestamp, now, boot):
             and (boot is None or seen >= boot - timedelta(seconds=2)))
 
 
-def snapshot(doc, now, boot):
+def snapshot(doc, now, boot, *, topology=None):
     slots = {}
-    for slot, (label, sol, devin) in SLOTS.items():
+    for slot, (label, sol, devin) in _effective_v1_slots(doc, topology=topology).items():
         row = doc["sessions"].get(slot, {})
         live = fresh(row.get("updatedAtUtc"), now, boot)
         counts = {k: v for k, v in row.get("counts", {}).items()
@@ -203,11 +242,24 @@ def publish_views(folder, view, proto_status=None):
         view_rev = max(int(view.get("revision") or 0), int((proto_status or {}).get("revision") or 0))
         if existing_rev > view_rev:
             return "skipped-stale-revision"
+        eff_slots = dict(SLOTS)
+        if isinstance(proto_status, dict) and isinstance(proto_status.get("commanders"), dict):
+            for key, crow in proto_status["commanders"].items():
+                if proto_db.is_valid_commander_slot(key):
+                    eff_slots[key] = (
+                        crow.get("commander") or key,
+                        int(crow.get("defaultSol62") or 1),
+                        int(crow.get("candidateLimit") or proto_db.COMMANDER_CANDIDATE_CAP),
+                    )
+            eff_slots = {
+                k: eff_slots[k]
+                for k in sorted(eff_slots, key=lambda s: (0 if s.startswith("agy-") else 1, int(s.split("-", 1)[1])))
+            }
         header = f"Shared Vision | revision {view_rev} | {view['asOfUtc']}\n"
         coordination = ["Default SOL 6.2 / Devin candidate allocation (candidate ceiling only; live runs follow admission)"]
-        total_sol = sum(sol for _, sol, _ in SLOTS.values())
-        total_devin = sum(devin for _, _, devin in SLOTS.values())
-        coordination += [f"{key} | {label} | {sol} / {devin}" for key, (label, sol, devin) in SLOTS.items()]
+        total_sol = sum(sol for _, sol, _ in eff_slots.values())
+        total_devin = sum(devin for _, _, devin in eff_slots.values())
+        coordination += [f"{key} | {label} | {sol} / {devin}" for key, (label, sol, devin) in eff_slots.items()]
         coordination += [f"Total | {total_sol} / {total_devin}", "", "Signals (v1 legacy + v2 canonical 13-signal protocol)"]
         coordination += [f"{key} | {meaning}" for key, meaning in SIGNALS.items()]
         coordination += ["Canonical13 | " + ", ".join(proto_db.CANONICAL_13_SIGNALS)]
@@ -266,6 +318,8 @@ def pulse(doc, args, now, boot, fingerprint, origin):
            "counts": {k: v for k, v in old.get("counts", {}).items() if not rotating and fresh(v["atUtc"], now, boot)}}
     if args.clear_incident:
         row.pop("incident", None)
+    if getattr(args, "role_focus", None):
+        row["roleFocus"] = safe_text(args.role_focus, "role-focus", 120)
     for name, count in (("sol62", args.sol62), ("devin", args.devin)):
         if count is not None:
             if count < 0 or not args.count_ref:
@@ -331,7 +385,8 @@ def claim(doc, args, now, actor, *, proto_usage=None):
     sq_per = (proto_usage or {}).get("perRoot") or {}
     slot_open = max(v1_slot_open, int(sq_per.get(args.slot) or 0))
     total_open = max(v1_total_open, int((proto_usage or {}).get("totalOpen") or 0))
-    if slot_open >= SLOTS[args.slot][2] or total_open >= proto_db.GLOBAL_CANDIDATE_CAP:
+    global_cap = max(proto_db.GLOBAL_CANDIDATE_CAP, int((proto_usage or {}).get("globalLimit") or proto_db.GLOBAL_CANDIDATE_CAP))
+    if slot_open >= _slot_spec(args.slot)[2] or total_open >= global_cap:
         signal = event(doc, now, "CONFLICT", args.slot, task_id, args.slot, reason="CANDIDATE_LIMIT_EXCEEDED")
         return {"reason": "CANDIDATE_LIMIT_EXCEEDED", "signal": signal}, 3
     doc["tasks"][task_id] = {"owner": args.slot, "mode": mode, "paths": paths,
@@ -447,7 +502,7 @@ def transfer(doc, args, now, boot, actor):
     if handoff["to"] != args.slot:
         recv_open = sum(1 for item in doc["tasks"].values()
                         if item["owner"] == handoff["to"] and item["state"] not in ("COMPLETED", "RELEASED"))
-        if recv_open >= SLOTS[handoff["to"]][2]:
+        if recv_open >= _slot_spec(handoff["to"])[2]:
             raise HubError("handoff-recipient-candidate-cap", 3)
     task.update(owner=handoff["to"], state="WAITING", handoff=args.signal, handoffAck=args.ack,
                 ownershipRevision=task["ownershipRevision"] + 1,
@@ -597,9 +652,9 @@ def parser():
     sub = cli.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     sub.add_parser("publish")
-    sub.add_parser("inbox").add_argument("--slot", choices=SLOTS, required=True)
+    sub.add_parser("inbox").add_argument("--slot", type=valid_slot_arg, required=True)
     base = argparse.ArgumentParser(add_help=False)
-    base.add_argument("--slot", choices=SLOTS, required=True)
+    base.add_argument("--slot", type=valid_slot_arg, required=True)
     base.add_argument("--instance", help="UUID for the operator-led Antigravity session or fixture")
     p = sub.add_parser("pulse", parents=[base])
     p.add_argument("--state", choices=("READY", "WORKING", "WAITING"))
@@ -609,6 +664,7 @@ def parser():
     p.add_argument("--sol62", type=int)
     p.add_argument("--devin", type=int)
     p.add_argument("--count-ref")
+    p.add_argument("--role-focus", help="Optional fluid role focus label for adaptive sessions")
     p.add_argument("--previous", help="previous instance fingerprint for explicit stale-slot recovery")
     p.add_argument("--reconciled", help="existing checkpoint/reconciliation receipt ID")
     p.add_argument("--clear-incident", action="store_true")
@@ -623,7 +679,7 @@ def parser():
     p = sub.add_parser("send", parents=[base])
     p.add_argument("--kind", choices=OUTBOUND, required=True)
     p.add_argument("--task")
-    p.add_argument("--to", choices=SLOTS)
+    p.add_argument("--to", type=valid_slot_arg)
     p.add_argument("--note")
     p.add_argument("--reason", choices=REASONS)
     p.add_argument("--provider", choices=("devin", "codex", "antigravity"))
@@ -659,7 +715,7 @@ def parser():
     rb.add_argument("--boot-id", help="override boot id for testing")
     rb.add_argument("--reason", default="boot_changed_remote_unconfirmed")
     sig = sub.add_parser("signal")
-    sig.add_argument("--slot", choices=(*SLOTS, "sol", "system"), required=True)
+    sig.add_argument("--slot", type=valid_signal_slot_arg, required=True)
     sig.add_argument("--kind", choices=proto_db.CANONICAL_13_SIGNALS, required=True)
     sig.add_argument("--task", required=True)
     sig.add_argument("--to", default="")
@@ -691,12 +747,42 @@ def parser():
     sig.add_argument("--terminal", action="store_true")
     sig.add_argument("--notify-pipe", action="store_true")
     lp = sub.add_parser("listen-pipe")
-    lp.add_argument("--slot", choices=SLOTS, required=True)
+    lp.add_argument("--slot", type=valid_slot_arg, required=True)
     lp.add_argument("--timeout-ms", type=int, default=200)
+    top = sub.add_parser("topology")
+    top.add_argument("--agy-sessions", type=int, default=6)
+    top.add_argument("--codex-sessions", type=int, default=3)
+    top.add_argument("--sol-pool", type=int, default=5)
+    top.add_argument("--devin-pool", type=int, default=20)
+    top.add_argument("--center", choices=("agy-focused", "balanced", "codex-focused", "demand-scaled"), default="agy-focused")
+    top.add_argument("--reason", default="")
+    top.add_argument("--status-only", action="store_true")
     return cli
 
 
 def _handle_protocol_action(store, args, views, now, boot):
+    if args.action == "topology":
+        if args.status_only:
+            return proto_db.get_commander_topology(store.dir), 0
+        result = proto_db.configure_commander_topology(
+            store.dir,
+            agy_sessions=args.agy_sessions,
+            codex_sessions=args.codex_sessions,
+            sol62_pool=args.sol_pool,
+            devin_pool=args.devin_pool,
+            center_of_gravity=args.center,
+            reason=safe_text(args.reason, "reason", 200) if args.reason else "",
+        )
+        if views:
+            try:
+                with store.mutex(read_only=True):
+                    doc = load(store)
+                publish_views(views, snapshot(doc, now, boot, topology=result["topology"]),
+                              proto_status=proto_db.get_symmetric_protocol_status(store.dir))
+                result["views"] = "published"
+            except (OSError, HubError):
+                result["views"] = "publish-required"
+        return result, 0
     if args.action == "protocol-status":
         return proto_db.get_symmetric_protocol_status(store.dir, since_seq=args.since_seq), 0
     if args.action == "listen-pipe":
@@ -801,7 +887,7 @@ def main(argv=None):
     try:
         if args.store and store.dir == (DEFAULT_STORE / "commanders").resolve():
             raise HubError("fixture-store-collides-with-live")
-        if args.action in {"protocol-status", "reconcile-boot", "signal", "listen-pipe"}:
+        if args.action in {"protocol-status", "reconcile-boot", "signal", "listen-pipe", "topology"}:
             now = utc_now()
             boot = windows_last_boot_time(now)
             result, code = _handle_protocol_action(store, args, views, now, boot)
@@ -816,8 +902,9 @@ def main(argv=None):
             now = utc_now()
             boot = windows_last_boot_time(now)
             doc = load(store)
+            topo = proto_db.get_commander_topology(store.dir) if proto_db.db_path_for(store.dir).is_file() else None
             if read:
-                view = snapshot(doc, now, boot)
+                view = snapshot(doc, now, boot, topology=topo)
                 result = view if args.action == "status" else [r for r in view["signals"] if r["to"] == args.slot]
                 code = 0
             else:
@@ -828,11 +915,11 @@ def main(argv=None):
                 proto_db.sync_v1_doc(store.dir, doc)
                 proto_stat = proto_db.get_symmetric_protocol_status(store.dir)
                 result["revision"] = doc["revision"]
-                if os.name == "nt" and getattr(args, "to", None) in SLOTS and result.get("signal"):
+                if os.name == "nt" and proto_db.is_valid_commander_slot(getattr(args, "to", None) or "") and result.get("signal"):
                     proto_db.notify_slot_pipe(store.dir, args.to, revision=int(doc["revision"]), seq=len(doc["signals"]))
                 if views:
                     try:
-                        status_v = publish_views(views, snapshot(doc, now, boot), proto_status=proto_stat)
+                        status_v = publish_views(views, snapshot(doc, now, boot, topology=topo), proto_status=proto_stat)
                         result["views"] = status_v
                     except (OSError, HubError):
                         result["views"] = "publish-required"

@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for scripts/devin_fleet_parallel_ext.py.
-
-All process seams (central_exec_coordinator claim-edit, devin_sub
-delegate/result, evidence packet build) are faked: no real Devin worker is
-spawned, no coordination store is touched, no thread outlives a test.
-"""
+"""Offline fleet tests. Mock coordinator, provider and evidence I/O, and join every thread."""
 import ast
 import json
 import sys
@@ -110,22 +105,19 @@ class ParallelClaimTests(unittest.TestCase):
 
 class ParallelDelegateTests(unittest.TestCase):
     def _claims(self, n=3):
-        claims = [{"claimStatus": "claimed", "claim": {"p": i},
-                   "reason": None} for i in range(n)]
-        claims[1] = {"claimStatus": "conflict", "claim": None,
-                     "reason": "claim_conflict:held"}
+        claims = [dict(claimStatus="claimed", claim={"p": i}, reason=None) for i in range(n)]
+        claims[1] = dict(claimStatus="conflict", claim=None, reason="claim_conflict:held")
         return claims
 
     def test_delegate_concurrent_and_claim_blocks(self):
         conc = Concurrency()
 
         def fake(argv, devin_sub=None, timeout=180):
-            return {"ok": True,
-                    "run_id": "rid-" + argv[argv.index("--title") + 1],
-                    "state": "QUEUED"}
-        ns = norms(3)
-        with mock.patch.object(fleet, "run_devin_sub", conc.wrap(fake)):
-            rows = pext.parallel_delegate(ns, self._claims())
+            return dict(ok=True, run_id="rid-" + argv[argv.index("--title") + 1], state="QUEUED")
+        with mock.patch.object(fleet, "run_devin_sub", conc.wrap(fake)), \
+             mock.patch("central_exec_coordinator.apply_delegated_run_bind") as bind:
+            rows = pext.parallel_delegate(norms(3), self._claims())
+        self.assertCountEqual([r.args[0]["run_id"] for r in bind.call_args_list], ["rid-w-task-0", "rid-w-task-2"])
         self.assertEqual(conc.calls, 2)  # conflicted worker never delegates
         self.assertEqual(rows[0]["run_id"], "rid-w-task-0")
         self.assertEqual(rows[0]["claim"], {"p": 0})
@@ -136,8 +128,7 @@ class ParallelDelegateTests(unittest.TestCase):
 
     def test_two_phase_matches_sequential_row_shape(self):
         def fake_proc(argv, timeout=180):
-            return {"status": "claimed", "claim": {"paths": ["x"]},
-                    "exit": 0}
+            return dict(status="claimed", claim={"paths": ["x"]}, exit=0)
 
         def fake_sub(argv, devin_sub=None, timeout=180):
             return {"ok": True, "run_id": "rid-x", "state": "QUEUED"}
@@ -146,8 +137,7 @@ class ParallelDelegateTests(unittest.TestCase):
              mock.patch.object(fleet, "run_devin_sub", fake_sub):
             seq = [fleet._claim_and_delegate(n, Args()) for n in ns]
             par = pext.parallel_claim_and_delegate(ns, Args())
-        self.assertEqual([sorted(r) for r in par],
-                         [sorted(r) for r in seq])
+        self.assertEqual([sorted(r) for r in par], [sorted(r) for r in seq])
         self.assertEqual(par, seq)
 
     def test_delegate_exception_isolated_per_worker(self):
@@ -156,9 +146,8 @@ class ParallelDelegateTests(unittest.TestCase):
                 raise OSError("pipe broke")
             return {"ok": True, "run_id": "rid", "state": "QUEUED"}
         with mock.patch.object(fleet, "run_devin_sub", fake):
-            rows = pext.parallel_delegate(norms(3))
-        self.assertEqual([r["delegated"] for r in rows],
-                         [True, False, True])
+            rows = pext.parallel_delegate(norms(3, access="read-only"))
+        self.assertEqual([r["delegated"] for r in rows], [True, False, True])
         self.assertIn("delegate_exc", rows[1]["reason"])
 
 
@@ -407,6 +396,13 @@ class CanonicalAdmissionTests(unittest.TestCase):
                 expired = sup_helper.read_live_dispatcher_capacity(dispatch)
                 self.assertEqual((expired["model"], expired["effectiveModelCap"], expired["reason"]),
                                  (model, 0, "free_window_expired_recheck_required"))
+            config["managedLocalModel"] = {
+                "model": "swe-2-1-max", "paidFallback": False, "freeUntilExclusive": None,
+            }
+            (dispatch / "dispatch.config.json").write_text(json.dumps(config), encoding="utf-8")
+            standard = sup_helper.read_live_dispatcher_capacity(dispatch)
+            self.assertEqual((standard["model"], standard["effectiveModelCap"], standard["reason"]),
+                             ("swe-2-1-max", 7, "canonical_ramp"))
         self.assertEqual((cap["ceiling"], cap["configuredCap"]), (20, 20))
         self.assertEqual((cap["effectiveModelCap"], cap["reason"]), (7, "canonical_ramp"))
         self.assertEqual(sup_helper.canonical_free_ceiling({}), 3)

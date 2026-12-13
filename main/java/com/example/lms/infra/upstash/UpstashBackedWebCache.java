@@ -45,15 +45,22 @@ public class UpstashBackedWebCache implements WebResultCache {
         try {
             String v = local.getIfPresent(key);
             if (v != null) {
-                traceCacheResult(trace, "local", true, began);
-                return Mono.just(Optional.of(v));
+                if (WebResultCache.isExpiredScopedEnvelope(v)) {
+                    // CAS remove preserves concurrent replacement written by another request.
+                    local.asMap().remove(key, v);
+                    trace.compute("web.cache.expiredEvictedCount",
+                            (k, count) -> count instanceof Number n ? n.longValue() + 1 : 1L);
+                } else {
+                    traceCacheResult(trace, "local", true, began);
+                    return Mono.just(Optional.of(v));
+                }
             }
         } catch (RuntimeException ex) {
             traceSuppressed("getFallback", ex);
         }
         var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
         if (!remoteEnabled) {
-            traceCacheResult(trace, "disabled", false, began);
+            traceCacheResult(trace, "local", false, began);
             return Mono.just(Optional.empty());
         }
         return Mono.defer(() -> {
@@ -65,6 +72,7 @@ public class UpstashBackedWebCache implements WebResultCache {
             return upstash.get(key).timeout(Duration.ofMillis(wait))
                 .map(Optional::ofNullable)
                 .defaultIfEmpty(Optional.empty())
+                .map(opt -> opt.filter(val -> !WebResultCache.isExpiredScopedEnvelope(val)))
                 .doOnNext(opt -> traceCacheResult(trace, "redis", opt.isPresent(), began))
                 .doOnNext(opt -> opt.ifPresent(val -> {
                     try { local.put(key, val); } catch (RuntimeException ex) { traceSuppressed("fillFallback", ex); }

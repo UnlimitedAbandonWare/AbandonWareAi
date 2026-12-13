@@ -398,6 +398,12 @@ def _canonical_root_key(row) -> str:
 
 def _dedupe_ranked_by_root(ranked):
     source_priority = {"decision-rationale": 5, "knowledge-catalog": 4, "git": 3, "journal": 2, "memsync": 1}
+
+    def preference(score, row):
+        # Source priority breaks ties within one freshness tier. Never transfer another row's rank.
+        freshness = FRESHNESS_ORDER[row["sourceFreshness"]]
+        return freshness, bool(row.get("verified")), source_priority.get(row.get("source"), 0), score
+
     grouped = {}
     order_keys = []
     counts = {}
@@ -409,10 +415,8 @@ def _dedupe_ranked_by_root(ranked):
             order_keys.append(key)
             continue
         prev_score, prev_row = grouped[key]
-        cur_pref = (int(bool(row.get("verified"))), source_priority.get(row.get("source"), 0), score)
-        old_pref = (int(bool(prev_row.get("verified"))), source_priority.get(prev_row.get("source"), 0), prev_score)
-        if cur_pref > old_pref:
-            grouped[key] = (max(prev_score, score), dict(row))
+        if preference(score, row) > preference(prev_score, prev_row):
+            grouped[key] = (score, dict(row))
     deduped = []
     for key in order_keys:
         score, row = grouped[key]

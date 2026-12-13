@@ -229,6 +229,61 @@
         "provenance_dedupe",
         "friction_reduction"
       ]
+    },
+    {
+      "experienceId": "EXP-CHAT-ART-005",
+      "claimKind": "POSITIVE_STRATEGY",
+      "conditionKey": "within_turn_readonly_tool_and_artifact_reuse",
+      "strategyCode": "REUSE_VERIFIED_TOOL_ARTIFACT_WITHIN_TURN",
+      "surface": "chat_runtime",
+      "era": "2026-12_harmony",
+      "origin": {
+        "sourceKind": "agy",
+        "rawId": "agy-3817a110:uaw-harmony-growth-20261213",
+        "canonicalExecutionId": "uaw-harmony-growth-20261213:artifact-tool-reuse",
+        "commitSha": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "동일 요청 턴에서 동일한 읽기 전용 도구를 반복 호출하거나 맵 키 순서만 다른 동일 대형 아티팩트를 재직렬화/중복 저장해 지연과 디스크 낭비가 발생함.",
+        "informationDiscovery": "AgentToolInvoker.invokeInternal 및 AgentToolArtifactWriter.writeScoped 경로에서 키 정렬 전 SafeRedactor 절단과 턴 내 중복 실행을 확인함.",
+        "strategyAndToolChoice": "SafeRedactor 이전 단계에서 맵 키를 재귀 정렬하고, 소유자/세션 스코프 기반 SHA-256 아티팩트 재사용과 동일 턴 내 비휘발성 readOnly 도구 중복 제거를 적용함.",
+        "intermediateCheck": "재사용 적중 시에도 ensureScopes·policy.beforeCall·소유자 일치·디스크 SHA-256 무결성 검사를 생략하지 않음.",
+        "failureRecoveryOrPivot": "evidenceSink가 연결된 프롬프트 도구 호출에서는 아티팩트 디스크 저장 실패 시에도 boundedWebEvidence 전달을 보존(fail-soft)함.",
+        "finalVerification": "AgentToolArtifactReuseAndDeterminismTest 및 CodexExecutionEngineIntegrationTest에서 결정론 해시·교차 소유자 격리·제외 도구 비캐싱을 검증함.",
+        "reuseConditions": "활성 TraceContext가 바인딩된 동일 턴 내 안정적 readOnly=true 도구 호출 및 동일 scopeOwner/family 아티팩트 저장.",
+        "exclusionConditions": "web.search·trace.snapshot·repo.scan·source.map 등 실시간 휘발성 도구, readOnly=false 변경 도구, 교차 소유자 조회."
+      },
+      "sourceBindings": [
+        {
+          "repoPath": "main/java/com/abandonware/ai/agent/tool/AgentToolInvoker.java",
+          "symbol": "AgentToolInvoker.invoke",
+          "contractVersion": 1
+        },
+        {
+          "repoPath": "main/java/com/abandonware/ai/agent/tool/AgentToolArtifactWriter.java",
+          "symbol": "AgentToolArtifactWriter.writeScoped",
+          "contractVersion": 1
+        }
+      ],
+      "stats": {
+        "independentPasses": 3.0,
+        "independentFailures": 0.0,
+        "verificationPrior": 0.90,
+        "recentUses30d": 2,
+        "meanEfficiencyGain": 0.85,
+        "pairedImprovementDelta": 0.22,
+        "toolCallsRatio": 0.15,
+        "latencyRatio": 0.15,
+        "tokenRatio": 0.10,
+        "baseRiskFloor": 0.05,
+        "lastVerifiedDays": 0.0
+      },
+      "tags": [
+        "determinism",
+        "artifact_reuse",
+        "within_turn_dedup"
+      ]
     }
   ],
   "failureCounterexamples": [
@@ -317,6 +372,35 @@
         "finalVerification": "멀티턴 정정 시나리오에서 이전 주제 A 재유입 0건 확인.",
         "reuseConditions": "모든 멀티턴 후속·정정 발화 처리 경로.",
         "exclusionConditions": "사용자가 명시적으로 이전 답변 요약을 요청한 recall 발화."
+      }
+    },
+    {
+      "experienceId": "CEX-CROSS-SCOPE-CACHE-004",
+      "claimKind": "FAILURE_COUNTEREXAMPLE",
+      "conditionKey": "within_turn_readonly_tool_and_artifact_reuse",
+      "strategyCode": "BLOCK_CROSS_OWNER_OR_VOLATILE_TOOL_CACHE_REUSE",
+      "surface": "chat_runtime",
+      "era": "2026-12_harmony",
+      "counterexampleTriggers": [
+        "cross_owner_scope_mismatch",
+        "volatile_or_mutating_tool"
+      ],
+      "origin": {
+        "sourceKind": "sol",
+        "rawId": "sol-05:20261213-124322-exec-dfvf3iaf",
+        "canonicalExecutionId": "uaw-harmony-growth-20261213:sol5-r1",
+        "commitSha": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+        "verified": true
+      },
+      "stages": {
+        "problemContext": "다른 소유자/세션의 아티팩트를 해시만으로 재사용하거나, web.search/repo.scan/mutating 도구 결과를 캐싱하면 권한 누출과 변경 후 스테일 응답이 발생함.",
+        "informationDiscovery": "SOL-5 Round-1 반례 검토(dfvf3iaf)에서 교차 소유자 조회·휘발성 도구 재실행·TraceStore 메모 유출을 확인함.",
+        "strategyAndToolChoice": "scopeOwner 해시 파티션, 휘발성 도구 제외, mutating 도구 실행 시 턴 캐시 무효화, TraceStore 외부 WeakHashMap 격리를 강제함.",
+        "intermediateCheck": "findByArtifactId 호출 시 scopeOwner와 디스크 SHA-256을 재검증함.",
+        "failureRecoveryOrPivot": "범위 불일치나 변조 감지 시 즉시 캐시 미스/빈 Optional로 안전 복귀함.",
+        "finalVerification": "AgentToolArtifactReuseAndDeterminismTest에서 교차 소유자 차단 및 변조 거부 PASS 확인.",
+        "reuseConditions": "아티팩트·도구 결과 재사용의 모든 호출 경계.",
+        "exclusionConditions": "동일 소유자·동일 활성 턴의 검증된 불변 읽기 호출."
       }
     }
   ],

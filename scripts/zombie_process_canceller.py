@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """zombie_process_canceller.py — Cancels zombie and orphan processes with a two-stage termination protocol.
 
-Protocol:
-  Stage 1: Graceful SIGTERM (allows processes to release locks, ports, and flush memory)
-  Stage 2: Force SIGKILL fallback for processes that fail to exit within the timeout
-  Strict Safety: Enforces strict whitelist to guarantee development agents and OS stability
+Only an owning launcher can supply a graceful stop for a specific process
+generation. Detached session helpers stay with the scheduled tracked reaper.
 """
 from __future__ import annotations
 
@@ -37,9 +35,10 @@ class ZombieProcessCanceller:
     """Manages graceful and force termination of orphan processes."""
 
     def __init__(self, dry_run: bool = True, grace_timeout_sec: float = 5.0, *,
-                 port_lease_dir=None, scope_lease_dir=None):
+                 port_lease_dir=None, scope_lease_dir=None, owned_stops=None):
         self.dry_run = dry_run
         self.grace_timeout = grace_timeout_sec
+        self.owned_stops = {} if owned_stops is None else owned_stops
         self.engine = ResourceMetricEngine()
         self.detector = ZombieProcessDetector(
             self.engine, port_lease_dir=port_lease_dir, scope_lease_dir=scope_lease_dir,
@@ -50,15 +49,34 @@ class ZombieProcessCanceller:
         records = load_process_lease_records(
             self.detector.port_lease_dir,
             self.detector.scope_lease_dir,
+            strict=True,
         )
         return process_lease_tags(pid, records["pids"], port, records["ports"])
+
+    def _guard(self, p, row):
+        try:
+            lease = self._fresh_lease_tag(p.pid, row.get("port"))
+        except OSError:
+            return {"guard": "ownership-unverified"}
+        if lease:
+            return lease
+        born = row.get("create_time")
+        if not born or p.create_time() != born or not p.is_running() or p.name() != row["name"]:
+            return {"guard": "identity-unverified"}
+        if is_whitelisted_process(p.name(), p.cmdline()) or p.children():
+            return {"guard": "protected-or-parent"}
+        if p.net_connections(kind="inet"):
+            return {"guard": "network-active"}
+        if not callable(self.owned_stops.get((p.pid, born))):
+            return {"guard": "owner-stop-required"}
+        return {}
 
     def cancel_zombies(self, min_score: float = 0.70) -> Dict[str, Any]:
         """Scans and cancels eligible zombie processes."""
         candidates = self.detector.scan_processes()
-        skipped_protected = [c for c in candidates if c.get("protectedByLease")]
+        skipped_protected = [c for c in candidates if c.get("protectedByLease") or c.get("guard")]
         target_procs = [c for c in candidates
-                        if not c.get("protectedByLease") and c["zombie_score"] >= min_score]
+                        if not c.get("protectedByLease") and not c.get("guard") and c["zombie_score"] >= min_score]
 
         killed_records = []
         before_ram_gb = (psutil.virtual_memory().available / (1024**3)) if psutil else 0.0
@@ -66,7 +84,7 @@ class ZombieProcessCanceller:
         print(f"=== Zombie Process Canceller ({'DRY-RUN' if self.dry_run else 'APPLY LIVE'}) ===")
         print(f"Scanned {len(candidates)} candidate(s), {len(target_procs)} above threshold ({min_score}).")
         for proc in skipped_protected:
-            print(f"[SKIP-LEASE] PID {proc['pid']} is protected by {proc.get('leaseOwner')}.")
+            print(f"[SKIP] PID {proc['pid']} protected: {proc.get('guard') or 'lease'}.")
 
         for t in target_procs:
             pid = t["pid"]
@@ -78,47 +96,42 @@ class ZombieProcessCanceller:
                 print(f"[SKIP-WHITELIST] PID {pid} ({name}) is protected.")
                 continue
 
-            if self.dry_run:
-                print(f"[WOULD-CANCEL] PID {pid:5d} [{name:14s}] Score: {score:.2f} ({mem_mb:.1f} MB)")
-                killed_records.append({"pid": pid, "name": name, "memory_mb": mem_mb, "status": "DRY_RUN"})
+            # Only an actionable generation warrants another ownership scan.
+            # Unbound rows already have the detector's batch lease snapshot.
+            if not callable(self.owned_stops.get((pid, t.get("create_time")))):
+                skipped_protected.append({**t, "guard": "owner-stop-required"})
                 continue
-
-            # Live Run
             if not psutil:
                 continue
 
             try:
                 p = psutil.Process(pid)
-                # Double-check whitelist with live cmdline
-                if is_whitelisted_process(p.name(), p.cmdline()):
-                    print(f"[SKIP-WHITELIST-LIVE] PID {pid} is protected.")
+                guard = self._guard(p, t)
+                if guard:
+                    skipped_protected.append({**t, **guard})
                     continue
-
-                fresh_lease = self._fresh_lease_tag(pid, t.get("port"))
-                if fresh_lease:
-                    protected = {**t, **fresh_lease}
-                    skipped_protected.append(protected)
-                    print(f"[SKIP-LEASE-LIVE] PID {pid} is protected by {fresh_lease.get('leaseOwner')}.")
+                if self.dry_run:
+                    print(f"[WOULD-CANCEL] PID {pid:5d} [{name:14s}] Score: {score:.2f} ({mem_mb:.1f} MB)")
                     continue
-
-                print(f"[CANCEL-STAGE1] Sending SIGTERM to PID {pid} ({name})...")
-                p.terminate()
-
-                # Wait for graceful drain
+                # terminate() on Windows is forceful. Ask the launcher first.
+                self.owned_stops[(pid, t["create_time"])]()
                 try:
                     p.wait(timeout=self.grace_timeout)
                     print(f"[CANCEL-SUCCESS-GRACEFUL] PID {pid} exited gracefully.")
                     killed_records.append({"pid": pid, "name": name, "memory_mb": mem_mb, "status": "GRACEFUL_EXIT"})
                 except psutil.TimeoutExpired:
+                    guard = self._guard(p, t)
+                    if guard:
+                        skipped_protected.append({**t, **guard})
+                        continue
                     print(f"[CANCEL-STAGE2] Timeout reached. Forcing SIGKILL on PID {pid}...")
                     p.kill()
                     p.wait(timeout=2.0)
                     print(f"[CANCEL-SUCCESS-FORCE] PID {pid} killed forcefully.")
                     killed_records.append({"pid": pid, "name": name, "memory_mb": mem_mb, "status": "FORCE_KILLED"})
 
-            except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
-                print(f"[CANCEL-NOTICE] PID {pid} already dead or access denied: {e}")
-                killed_records.append({"pid": pid, "name": name, "memory_mb": mem_mb, "status": "ALREADY_DEAD"})
+            except (psutil.Error, OSError, KeyError, RuntimeError) as exc:
+                skipped_protected.append({**t, "guard": type(exc).__name__})
 
         after_ram_gb = (psutil.virtual_memory().available / (1024**3)) if psutil else 0.0
 
@@ -148,7 +161,7 @@ class ZombieProcessCanceller:
 
 def main():
     parser = argparse.ArgumentParser(description="Zombie Process Canceller")
-    parser.add_argument("--apply", action="store_true", help="Execute actual termination (Default is dry-run)")
+    parser.add_argument("--apply", action="store_true", help="Require a bound launcher stop. Unowned processes remain protected.")
     parser.add_argument("--threshold", type=float, default=0.70, help="Minimum ZombieScore threshold")
     parser.add_argument("--grace-timeout", type=float, default=5.0, help="Graceful SIGTERM wait timeout (seconds)")
     args = parser.parse_args()

@@ -259,7 +259,7 @@ def _handle_busy_source_lock(g: git_ship.Git, remote: str, urls: tuple[str, str]
 def _commit_and_push_source_locked(g: git_ship.Git, root: Path, remote: str, urls: tuple[str, str],
                                    src_branch: str, cur_branch: str, is_local: bool, max_retries: int,
                                    env_check, ownership, ready_map: dict, local_ahead: bool,
-                                   remote_src: str | None, unshipped_ahead: bool, summary: dict) -> str | None:
+                                   remote_src: str | None, unshipped_ahead: bool, summary: dict, *, approval=None) -> str | None:
     local_head = git_ship.head_sha(g)
     src_sum = {"branch": cur_branch, "localSha": local_head, "remoteSha": remote_src, "holds": summary["holds"],
                "excluded": summary["excluded"], "quarantined": {}, "remainingChanges": summary["remainingChanges"],
@@ -268,22 +268,35 @@ def _commit_and_push_source_locked(g: git_ship.Git, root: Path, remote: str, url
     if ready_map:
         clean, hashes = git_ship_easy._one_click_scan(g, root, ready_map, git_ship_concurrency.scan_in_isolated_index, src_sum)
         clean = _hold_scan_dependents(ready_map, clean, summary["holds"])
+        if approval is not None:
+            approval.require_paths(clean)
         if clean:
             clean_set, non_ready_before = set(clean), non_ready_index_digest(g, root, set(clean))
             fast_commit = (functools.partial(git_ship_concurrency.safe_commit_paths, max_retries=1, wait_s=0.2)
                            if (local_ahead or unshipped_ahead) else None)
             try:
                 git_ship_easy._commit_one_click_paths(g, root, remote, urls, is_local, env_check, ownership,
-                                                      clean, hashes, ready_map, fast_commit, src_sum)
+                                                      clean, hashes, ready_map, fast_commit, src_sum, approval=approval)
             except git_ship.ShipError as exc:
-                if exc.code in (git_ship.EXIT_LOCK, git_ship.EXIT_POLICY) and (local_ahead or unshipped_ahead):
+                if approval is not None and src_sum.get("commitSha"):
+                    summary["sourceLocalSha"] = src_sum["commitSha"]
+                if approval is None and exc.code in (git_ship.EXIT_LOCK, git_ship.EXIT_POLICY) and (local_ahead or unshipped_ahead):
                     for p in clean:
                         summary["holds"].setdefault(p, []).append("index-or-claim-busy-deferred")
                     clean_set = set()
                 else:
                     raise
     if git_ship.head_sha(g) != local_head or local_ahead:
-        git_ship_easy._one_click_sync(g, root, remote, max_retries, is_local, git_ship_sync.sync_and_push, src_sum)
+        if approval is not None:
+            git_ship_easy._check_ship_refs(g, root, remote, urls, is_local, env_check, src_sum)
+        try:
+            git_ship_easy._one_click_sync(g, root, remote, max_retries, is_local, git_ship_sync.sync_and_push, src_sum,
+                                         approval=approval)
+        finally:
+            if approval is not None:
+                summary.update(sourceLocalSha=src_sum.get("localSha"), shipped=src_sum["shipped"])
+                if src_sum.get("verified"):
+                    summary["sourceRemoteSha"] = src_sum.get("remoteSha")
     new_head = git_ship.head_sha(g)
     if (git_ship_easy._ship_branch(g) != cur_branch or g.run(["merge-base", "--is-ancestor", local_head, new_head])[0] != 0
             or non_ready_index_digest(g, root, clean_set) != non_ready_before):
@@ -309,16 +322,21 @@ def sync_source_short_locked(g: git_ship.Git, root: Path, remote: str, urls: tup
                              src_branch: str, cur_branch: str, is_local: bool, approve_initial: bool,
                              skip_source_sync: bool, snapshot_prefix: str, max_retries: int,
                              check_env_fn, env_check, ownership, scope: dict, main_sha: str | None,
-                             remote_src: str | None, emit, summary: dict) -> str | None:
+                             remote_src: str | None, emit, summary: dict, *, approval=None) -> str | None:
     local_head = git_ship.head_sha(g)
     main_merge.ensure_commits_present(g, remote, [(main_merge.DEFAULT_TARGET_BRANCH, main_sha or ""), (src_branch, remote_src or "")], allow_fetch=True)
     unshipped_ahead = _has_unshipped_commits(g, main_sha, remote_src)
+    if approval is not None and (not main_sha or g.run(["merge-base", main_sha, remote_src])[0] != 0):
+        raise git_ship.ShipError(git_ship.EXIT_POLICY, "initial-integration-requires-local-review")
     if skip_source_sync:
         return _wait_or_recover_source_lock(g, root, remote, src_branch, remote_src, unshipped_ahead, emit, summary)
     if main_sha and not has_initial_approval(root, main_sha, snapshot_prefix, approve_initial):
         if g.run(["merge-base", main_sha, remote_src or local_head])[0] != 0:
             return remote_src
     ready_map = {row["path"]: row for row in scope["ready"]}
+    if approval is not None and not ready_map:
+        approval.check_base(g, remote_src)
+        return remote_src
     pub_state = conditional_push._load_state(root, src_branch)
     projected_head, published = pub_state.get("sourceHead"), pub_state.get("publishedOid")
     already_projected = bool(remote_src and published == remote_src and projected_head == local_head)
@@ -338,15 +356,21 @@ def sync_source_short_locked(g: git_ship.Git, root: Path, remote: str, urls: tup
         emit(f"[3/8] 개발 브랜치({src_branch})가 이미 최신 확정 커밋 상태입니다.")
         return remote_src
     max_w, sl = float(os.environ.get("AWX_SHIP_LOCK_MAX_WAIT_S", "30.0")), float(os.environ.get("AWX_SHIP_LOCK_SLICE_S", "5.0"))
-    can_fallback = unshipped_ahead or (direct_advance and _has_unshipped_commits(g, main_sha, local_head))
+    can_fallback = approval is None and (unshipped_ahead or (direct_advance and _has_unshipped_commits(g, main_sha, local_head)))
     probe_s = float(os.environ.get("AWX_MAIN_SOURCE_LOCK_PROBE_S", "1.5")) if can_fallback else max_w
     emit(f"[3/8] 개발 브랜치({src_branch})의 변경 사항을 짧은 범위 잠금으로 동기화합니다...")
     try:
         with ExitStack() as src_locks:
             _lock, waited_s = acquire_scoped_lock(root, src_locks, emit, summary, max_wait_s=probe_s, slice_s=min(sl, max(0.2, probe_s)), stage="source-sync")
             check_env_fn(g, root, remote, src_branch, is_local, env_check, summary) if waited_s > 0 else None
+            if approval is not None:
+                live_source = git_ship_easy._ls_remote_sha_bounded(g, root, remote, src_branch, retries=0)
+                approval.check_base(g, live_source)
             own_fn = ownership or functools.partial(git_ship_concurrency.load_unified_ownership, allow_writer_fence=True)
-            return _commit_and_push_source_locked(g, root, remote, urls, src_branch, cur_branch, is_local, max_retries, env_check, own_fn, ready_map, local_ahead, remote_src, unshipped_ahead, summary)
+            return _commit_and_push_source_locked(g, root, remote, urls, src_branch, cur_branch, is_local, max_retries, env_check, own_fn, ready_map, local_ahead, remote_src, unshipped_ahead, summary,
+                                                  approval=approval)
     except git_ship_concurrency.ShipLockTimeout:
+        if approval is not None:
+            raise
         return _handle_busy_source_lock(g, remote, urls, is_local, src_branch, main_sha, local_head, remote_src,
                                         ready_map, local_ahead, direct_advance, unshipped_ahead, max_retries, emit, summary)

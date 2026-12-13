@@ -187,7 +187,7 @@ public class GeneralGraphSourceAuthority {
             if (hasChunk) return restoreAttachmentChunk(evidence, scope, reference.attachmentChunkId(), units);
             var result=new java.util.ArrayList<dev.langchain4j.rag.content.Content>();
             for(var unit:units){
-                attachmentContent(evidence, unit, unit.path("text").asText("")).ifPresent(result::add);
+                attachmentContent(evidence, unit, unit.path("text").asText(""), null, null).ifPresent(result::add);
                 if(result.size()>=4)break;
             }
             return java.util.List.copyOf(result);
@@ -206,7 +206,7 @@ public class GeneralGraphSourceAuthority {
                 if (index >= 64) return java.util.List.of();
                 String original = GraphRagChunkingService.attachmentChunkId(sessionId, piece, evidence.sourceId(), index++);
                 if (chunkId.equals(KgChunk.scopedChunkId(scope, evidence, original))) {
-                    return attachmentContent(evidence, unit, piece).stream().toList();
+                    return attachmentContent(evidence, unit, piece, scope, chunkId).stream().toList();
                 }
             }
         }
@@ -214,7 +214,7 @@ public class GeneralGraphSourceAuthority {
     }
 
     private Optional<dev.langchain4j.rag.content.Content> attachmentContent(MemoryEvidence evidence,
-            com.fasterxml.jackson.databind.JsonNode unit, String body)
+            com.fasterxml.jackson.databind.JsonNode unit, String body, GeneralGraphScope scope, String chunkId)
             throws com.fasterxml.jackson.core.JsonProcessingException {
         if (body.isBlank() || unit.path("displayName").asText("").isBlank() || unit.path("locator").asText("").isBlank()) {
             return Optional.empty();
@@ -227,6 +227,12 @@ public class GeneralGraphSourceAuthority {
         metadata.put("displayName", unit.path("displayName").asText());
         metadata.put("documentRole", unit.path("documentRole").asText("document"));
         metadata.put("locator", unit.path("locator").asText());
+        if (scope != null) {
+            metadata.put("chunkId", chunkId);
+            metadata.put("general_graph_owner_namespace", scope.ownerNamespace());
+            metadata.put("general_graph_session_id", scope.sessionId());
+            metadata.put("general_graph_consent_epoch", scope.consentEpoch());
+        }
         metadata.put("executionAuthority", "DATA_ONLY");
         metadata.put("sourceRole", "ATTACHMENT");
         metadata.put("assertionType", "DOCUMENT_REPORTED");

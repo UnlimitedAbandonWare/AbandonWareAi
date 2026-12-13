@@ -1,19 +1,25 @@
 package com.example.lms.api;
 
 import com.example.lms.domain.ChatSession;
+import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.WebSearchProvider;
+import com.example.lms.service.AttachmentOwnerIdentity;
 import com.example.lms.service.ChatHistoryService;
 import com.example.lms.service.ChatResult;
 import com.example.lms.service.ChatService;
+import com.example.lms.service.ChatWorkflow;
 import com.example.lms.service.NaverSearchService;
 import com.example.lms.service.SettingsService;
 import com.example.lms.service.chat.ChatRunRegistry;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.web.ClientOwnerKeyResolver;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -26,6 +32,8 @@ import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -62,17 +70,63 @@ class ChatApiSyncFreshSearchFloorTest {
 
     @Test
     void browserSyncSearchesForAnExplicitlyVerifiedConceptInAutoMode() {
-        assertBrowserConceptSearch(true, SearchMode.AUTO, 1);
+        assertBrowserSearch("What is a recursive function?", true, SearchMode.AUTO, 1);
     }
 
     @Test
-    void browserSyncKeepsTheOrdinaryConceptDirect() {
-        assertBrowserConceptSearch(false, SearchMode.AUTO, 0);
+    void browserSyncUsesOneLightSearchForAnOrdinaryConcept() {
+        assertBrowserSearch("What is a recursive function?", false, SearchMode.AUTO, 1);
+    }
+
+    @Test
+    void browserSyncKeepsSelfContainedArithmeticDirect() {
+        assertBrowserSearch("25000원 + 5000원", false, SearchMode.AUTO, 0);
     }
 
     @Test
     void browserSyncRespectsSearchOffWithExplicitVerification() {
-        assertBrowserConceptSearch(true, SearchMode.OFF, 0);
+        assertBrowserSearch("What is a recursive function?", true, SearchMode.OFF, 0);
+    }
+
+    @Test
+    void syncReusesPriorEvidenceWithoutEagerFallbackSearch() {
+        var fixture = new SyncFixture();
+        when(fixture.search.searchWithTrace(any(), anyInt()))
+                .thenReturn(new NaverSearchService.SearchResult(List.of(), null));
+        var evidence = List.of(Content.from(TextSegment.from("OpenAI 공식 가격과 검색 비용 안내",
+                        Metadata.from(Map.of("url", "https://developers.openai.com/api/docs/pricing", "kind", "WEB")))),
+                Content.from(TextSegment.from("OpenAI pricing includes web search cost details.",
+                        Metadata.from(Map.of("url", "https://openai.com/api/pricing/", "kind", "WEB")))));
+        when(fixture.chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+            var supplier = assertInstanceOf(ChatWorkflow.WebEvidenceSupplier.class, call.getArgument(1));
+            assertTrue(supplier.priorTurnEvidence());
+            assertEquals(2, supplier.evidence(call.getArgument(0, ChatRequestDto.class).getMessage()).size());
+            return ChatResult.of("second answer", "fixture-model", false);
+        });
+        try {
+            var priorRun = fixture.registry.beginOrJoin(42L).context();
+            String ownerHash = AttachmentOwnerIdentity.forAnonymous(SyncFixture.OWNER).hash();
+            assertTrue(fixture.registry.priorWebEvidence(priorRun, ownerHash).isEmpty());
+            assertTrue(priorRun.bindPersistedUserMessage(41L));
+            assertTrue(fixture.registry.stageWebEvidence(priorRun, ownerHash, evidence, false));
+            assertTrue(priorRun.markGenerationSucceeded());
+            assertTrue(priorRun.tryBeginTranscriptCommit());
+            assertTrue(priorRun.markPersisted());
+            assertTrue(priorRun.recordFinalEmit("ok", false));
+            String priorRunId = ReflectionTestUtils.invokeMethod(priorRun, "runId");
+            assertTrue(fixture.registry.acknowledgeFinalDeliveryExact(42L, priorRunId));
+            assertTrue(fixture.registry.markDone(priorRun));
+
+            var followup = ChatRequestDto.builder().sessionId(42L).message("앞서 확인한 OpenAI의 공식 가격은?")
+                    .useWebSearch(true).useRag(false).searchMode(SearchMode.AUTO)
+                    .executionMode(ExecutionMode.AUTO).webTopK(PREFETCH_TOP_K).build();
+            var nextRequest = new MockHttpServletRequest("POST", "/api/chat/sync");
+            assertEquals(HttpStatus.OK, fixture.controller.chatSync(followup, null, nextRequest).getStatusCode());
+            verify(fixture.search, times(0)).searchWithTrace(any(), anyInt());
+            verify(fixture.search, times(0)).search(any(), anyInt());
+        } finally {
+            ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
+        }
     }
 
     @Test
@@ -103,9 +157,8 @@ class ChatApiSyncFreshSearchFloorTest {
         }
     }
 
-    private static void assertBrowserConceptSearch(boolean verifyEvidence, SearchMode mode, int expectedCalls) {
+    private static void assertBrowserSearch(String query, boolean verifyEvidence, SearchMode mode, int expectedCalls) {
         var fixture = new SyncFixture();
-        String query = "What is a recursive function?";
         when(fixture.search.searchWithTrace(any(), anyInt()))
                 .thenReturn(new NaverSearchService.SearchResult(List.of(), null));
         when(fixture.chat.continueChat(any(ChatRequestDto.class), any()))
@@ -161,6 +214,7 @@ class ChatApiSyncFreshSearchFloorTest {
     }
 
     private static final class SyncFixture {
+        static final String OWNER = "00000000-0000-0000-0000-000000000001";
         final ChatService chat = mock(ChatService.class);
         final WebSearchProvider search = mock(WebSearchProvider.class);
         final ChatRunRegistry registry = new ChatRunRegistry();
@@ -179,11 +233,11 @@ class ChatApiSyncFreshSearchFloorTest {
 
             when(settings.getAllSettings()).thenReturn(Map.of());
             when(settings.getChatAdminOverrides()).thenReturn(Map.of());
-            String owner = "00000000-0000-0000-0000-000000000001";
-            when(owners.ownerKey()).thenReturn(owner);
-            var session = new ChatSession(QUERY, owner, "ANON");
+            when(owners.ownerKey()).thenReturn(OWNER);
+            var session = new ChatSession(QUERY, OWNER, "ANON");
             session.setId(42L);
             when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
+            when(history.getSessionForRequest(42L)).thenReturn(session);
             when(history.appendMessageReturningId(eq(42L), eq("assistant"), anyString())).thenReturn(43L);
         }
     }

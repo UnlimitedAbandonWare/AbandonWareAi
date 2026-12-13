@@ -50,8 +50,81 @@ class BraveSearchQuotaResponseTest {
         assertFalse(service.isQuotaExhausted());
     }
 
+    @Test
+    void http402OnFreeLaneLatchesFreeQuotaAndPromotesSubsequentCallsToBaseWithoutWireRetry() {
+        var service = service(2000L);
+        var template = (RestTemplate) ReflectionTestUtils.getField(service, "restTemplate");
+        var wire = MockRestServiceServer.bindTo(template).build();
+        wire.expect(requestTo(org.hamcrest.Matchers.startsWith(ENDPOINT + "?")))
+                .andExpect(header("X-Subscription-Token", "free-subscription-fixture"))
+                .andRespond(withStatus(HttpStatus.PAYMENT_REQUIRED).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"type\":\"ErrorResponse\",\"error\":{\"code\":\"PAYMENT_REQUIRED\",\"status\":402}}"));
+        wire.expect(requestTo(org.hamcrest.Matchers.startsWith(ENDPOINT + "?")))
+                .andExpect(header("X-Subscription-Token", "base-subscription-fixture"))
+                .andRespond(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"web\":{\"results\":[{\"title\":\"Brave Base\",\"url\":\"https://example.org/base\",\"description\":\"Base lane evidence\"}]}}"));
+
+        var first = service.searchWithMeta("brave credit exhausted", 2);
+        assertEquals(BraveSearchResult.Status.HTTP_ERROR, first.status());
+        assertEquals(402, first.httpStatus());
+        assertEquals(0, service.monthlyRemaining().get());
+        assertTrue(service.isQuotaExhausted());
+        assertEquals("base", service.selectedKeyLane());
+        assertTrue(service.isEnabled());
+
+        var second = service.searchWithMeta("brave promoted base", 2);
+        assertEquals(BraveSearchResult.Status.OK, second.status());
+        assertFalse(second.snippets().isEmpty());
+        wire.verify();
+    }
+
+    @Test
+    void transientBaseCooldownDuringFreeExhaustionDoesNotPermanentlyDisableProvider() {
+        var service = service();
+        service.recordLaneCooldown("base", System.currentTimeMillis() + 50L);
+        var wire = respondWith429(service, "QUOTA_LIMITED");
+
+        assertEquals(BraveSearchResult.Status.HTTP_429, service.searchWithMeta("brave quota", 2).status());
+        wire.verify();
+        assertTrue(service.isQuotaExhausted());
+        assertTrue(service.isEnabled());
+        assertEquals("base", service.selectedKeyLane());
+    }
+
+    @Test
+    void freeReserveFloorRoutesG2CallToBaseAndPreservesFinalFreeCreditForChat() {
+        var service = service(2000L);
+        service.monthlyRemaining().set(1);
+        var template = (RestTemplate) ReflectionTestUtils.getField(service, "restTemplate");
+        var wire = MockRestServiceServer.bindTo(template).build();
+        wire.expect(requestTo(org.hamcrest.Matchers.startsWith(ENDPOINT + "?")))
+                .andExpect(header("X-Subscription-Token", "base-subscription-fixture"))
+                .andRespond(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"web\":{\"results\":[{\"title\":\"G2 Base\",\"url\":\"https://example.org/g2\",\"description\":\"Base lane for G2\"}]}}"));
+        wire.expect(requestTo(org.hamcrest.Matchers.startsWith(ENDPOINT + "?")))
+                .andExpect(header("X-Subscription-Token", "free-subscription-fixture"))
+                .andRespond(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"web\":{\"results\":[{\"title\":\"Chat Free\",\"url\":\"https://example.org/chat\",\"description\":\"Final free credit for chat\"}]}}"));
+
+        var g2Result = service.searchWithMetaPreservingFreeReserve("g2 reserve query", 2, 1);
+        assertEquals(BraveSearchResult.Status.OK, g2Result.status());
+        assertEquals(1, service.monthlyRemaining().get());
+        assertFalse(service.isQuotaExhausted());
+
+        var chatResult = service.searchWithMeta("chat consumes last free credit", 2);
+        assertEquals(BraveSearchResult.Status.OK, chatResult.status());
+        assertEquals(0, service.monthlyRemaining().get());
+        assertEquals("base", service.selectedKeyLane());
+        wire.verify();
+    }
+
     private static BraveSearchService service() {
-        var service = new BraveSearchService(new BraveSearchProperties(true, ENDPOINT, "", 1, 8, 0, 0, 2000));
+        return service(0L);
+    }
+
+    private static BraveSearchService service(long acquireTimeoutMs) {
+        var service = new BraveSearchService(
+                new BraveSearchProperties(true, ENDPOINT, "", 1, 8, acquireTimeoutMs, 0, 2000));
         ReflectionTestUtils.setField(service, "baseUrl", ENDPOINT);
         ReflectionTestUtils.setField(service, "configEnabled", true);
         ReflectionTestUtils.setField(service, "apiKey", "base-subscription-fixture");

@@ -25,6 +25,13 @@ from scripts.orch.contracts import (  # noqa: E402
 DEFAULT_LIVE_ENDPOINT = "https://ai-gateway.vercel.sh/v1/evaluate"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 NO_RETRY_STATUSES = frozenset({401, 402, 403, 429})
+JEV_MODEL_ALIASES = frozenset({
+    JEV_MODEL_ID,
+    "typesafe-ai/jev-1.13.0",
+    "typesafe-ai/jev-1.14.0",
+    "jev-1.13.0",
+    "jev-1.14.0",
+})
 PROB_SUM_TOL = 1e-6
 _MAX_RESPONSE_BYTES = 262_144
 
@@ -379,7 +386,7 @@ class JevOrchClient:
             parsed = json.loads(resp_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return _error_results(questions, mode, "invalid_response", "invalid_json", latency_ms)
-        if not isinstance(parsed, dict) or parsed.get("model") != JEV_MODEL_ID:
+        if not isinstance(parsed, dict) or str(parsed.get("model") or "") not in JEV_MODEL_ALIASES:
             return _error_results(questions, mode, "invalid_response", "wrong_model", latency_ms)
         answers = parsed.get("answers")
         if not isinstance(answers, dict):
@@ -404,6 +411,8 @@ class JevOrchClient:
             return _error_results(questions, "live", "blocked", self._disabled_reason)
         if not allow_live_spend:
             return _error_results(questions, "live", "blocked", "live_spend_not_allowed")
+        if str(os.environ.get("AWX_DEVTOOL_JEV_BLOCK") or "").strip() == "1" and str(os.environ.get("AWX_PRODUCT_SPRING_OWNED") or "").strip() != "1":
+            return _error_results(questions, "live", "blocked", "developer_tool_jev_forbidden")
         if os.environ.get("AWX_JEV_ALLOW_LIVE") != "1":
             return _error_results(questions, "live", "blocked", "env_live_flag_missing")
         endpoint = self.endpoint or DEFAULT_LIVE_ENDPOINT
@@ -446,7 +455,10 @@ class JevOrchClient:
         jev_ledger.append(jev_ledger.new_entry(session=session_id, purpose="orch-dyn-jev", caller="jev_wire.py", http_status=status, reason=err or first.reason, usage=first.usage, cost=first.cost_usd))
         if status in NO_RETRY_STATUSES:
             self._disabled_reason = f"no_retry:{first.reason}"
-            jev_campaign_budget.settle(campaign_id, call_id, "0")
+            if first.cost_usd is not None:
+                jev_campaign_budget.settle(campaign_id, call_id, f"{first.cost_usd:.10f}")
+            else:
+                jev_campaign_budget.hold_unknown(campaign_id, call_id, first.reason)
         elif err == "timeout" or status is None:
             jev_campaign_budget.hold_unknown(campaign_id, call_id, "timeout")
         elif first.cost_usd is not None:

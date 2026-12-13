@@ -88,9 +88,56 @@ function script:ML-GetProcessCommandLineRaw([int]$ProcId) {
 }
 function script:ML-FindDevWatchRaw {
     try {
-        return (@(Get-CimInstance Win32_Process -ErrorAction Stop |
-            Where-Object { [string]$_.CommandLine -match 'dev_reload_watch' }).Count -gt 0)
+        $hits = @(Get-CimInstance Win32_Process -ErrorAction Stop |
+            Where-Object { [string]$_.CommandLine -match '(?i)\b(powershell|pwsh)(\.exe)?\b[^\r\n]*\bdev_reload_watch(\.ps1)?(?![A-Za-z0-9_-])' })
+        $mainStatePid = 0
+        $mainStatePath = Join-Path $script:MLRoot 'var\dev-reload\watch.state.json'
+        if (Test-Path -LiteralPath $mainStatePath -PathType Leaf) {
+            try {
+                $ws = Get-Content -LiteralPath $mainStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ([string](Get-MLProp $ws 'status') -ne 'stopped' -and
+                    ([string](Get-MLProp $ws 'target') -eq 'main' -or [int](Get-MLProp $ws 'port') -eq 18180)) {
+                    $mainStatePid = [int](Get-MLProp $ws 'pid')
+                }
+            } catch { $mainStatePid = 0 }
+        }
+        foreach ($proc in $hits) {
+            $cmd = [string]$proc.CommandLine
+            if (($cmd -match '(?i)(-MetaDisplay\b|-Target\s+[''"]?main\b|-Port\s+1818[012]\b)') -or
+                ([int]$proc.ProcessId -eq $mainStatePid -and $mainStatePid -gt 0)) {
+                return $true
+            }
+        }
+        return $false
     } catch { return $false }
+}
+function script:ML-GetManagedMainStateRaw([string]$Root) {
+    $base = Join-Path $Root 'run\g2-runtime'
+    $mainRec = $null
+    $reconcileRequired = $false
+    $reconcileReason = ''
+    try {
+        if (Test-Path -LiteralPath (Join-Path $base 'pending-main-launch.json') -PathType Leaf) {
+            $reconcileRequired = $true; $reconcileReason = 'pending-main-launch'
+        } elseif (Test-Path -LiteralPath (Join-Path $base 'access-boundary.json') -PathType Leaf) {
+            $reconcileRequired = $true; $reconcileReason = 'access-boundary-active'
+        } elseif (Test-Path -LiteralPath (Join-Path $base 'transaction.json') -PathType Leaf) {
+            $tx = Get-Content -LiteralPath (Join-Path $base 'transaction.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $phase = [string](Get-MLProp $tx 'phase')
+            if ($phase -in @('shutdown-pending','verified-candidate','restoring-previous','rollback-stopping','rollback-draining')) {
+                $reconcileRequired = $true; $reconcileReason = ("transaction-phase:" + $phase)
+            }
+        }
+        $mainFile = Join-Path $base 'main.json'
+        if (Test-Path -LiteralPath $mainFile -PathType Leaf) {
+            $mainRec = Get-Content -LiteralPath $mainFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+    } catch { }
+    return [pscustomobject]@{
+        mainRecord = $mainRec
+        reconcileRequired = $reconcileRequired
+        reconcileReason = $reconcileReason
+    }
 }
 function script:ML-GetWearManifestRoleRaw([int]$ProcId) {
     # Runtime-role fallback when the command line is unreadable: owned-runtime manifests.
@@ -161,6 +208,7 @@ function script:New-MLDeps {
     }
     $deps.GetProcessCommandLine = { param($ProcId) ML-GetProcessCommandLineRaw $ProcId }
     $deps.GetWearManifestRole = { param($ProcId) ML-GetWearManifestRoleRaw $ProcId }
+    $deps.GetManagedMainState = { param($Root) ML-GetManagedMainStateRaw $Root }
     $deps.FindDevWatch = { ML-FindDevWatchRaw }
     if (Get-Command Wait-PortFree -ErrorAction SilentlyContinue) {
         $deps.WaitPortFree = { param($Port, $TimeoutSec, $PollMs) Wait-PortFree -Port $Port -TimeoutSec $TimeoutSec -PollMs $PollMs }
@@ -202,7 +250,21 @@ function Invoke-MetaDisplayLane {
     $ev = New-Object System.Collections.ArrayList
     $health = @{ok=$false; status=$null; results=@()}
 
-    # Gate 1: impact must actually request this service.
+    # Gate 1: impact must actually request this service and must not carry dev-target or hold flags.
+    if (Test-MLProp $Impact 'target') {
+        $impTarget = [string](Get-MLProp $Impact 'target')
+        if ($impTarget -eq 'dev') {
+            [void]$ev.Add('gate: impact target=dev blocks meta-display-spring 18180 restart')
+            return (New-MLResult 'BLOCKED' 'main-restart-blocked-for-dev-target' @() $health $ev)
+        }
+    }
+    if (Test-MLProp $Impact 'holdReasons') {
+        $holds = @([string[]](Get-MLProp $Impact 'holdReasons') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($holds.Count -gt 0) {
+            [void]$ev.Add(('gate: holdReasons block 18180 restart :: ' + ($holds -join ';')))
+            return (New-MLResult 'BLOCKED' 'main-restart-blocked-by-hold-reasons' @() $health $ev)
+        }
+    }
     if (Test-MLProp $Impact 'restartServiceIds') {
         $want = @([string[]](Get-MLProp $Impact 'restartServiceIds'))
         if ($want -notcontains 'meta-display-spring') {
@@ -244,15 +306,31 @@ function Invoke-MetaDisplayLane {
         }
     }
 
+    $managedState = $null
+    if ($D.ContainsKey('GetManagedMainState')) {
+        try { $managedState = & $D.GetManagedMainState -Root $Root } catch { $managedState = $null }
+    }
+    if ($null -ne $managedState -and [bool](Get-MLProp $managedState 'reconcileRequired')) {
+        $rReason = [string](Get-MLProp $managedState 'reconcileReason')
+        [void]$ev.Add("managed main reconciliation required ($rReason) -> blocked")
+        return (New-MLResult 'BLOCKED' ("runtime-requires-reconciliation:{0}" -f $rReason) @() $health $ev)
+    }
+
     $elevated = $false; $foreign = $false
     $owner180 = $owners[18180]
     if ($null -ne $owner180) {
         $procId = [int](Get-MLProp $owner180 'pid')
         $cmd = [string](& $D.GetProcessCommandLine -ProcId $procId)
         $rootPrefix = $Root.TrimEnd('\').Replace('/', '\') + '\'
+        $mainRec = if ($null -ne $managedState) { Get-MLProp $managedState 'mainRecord' } else { $null }
+        $recordedMainPid = if ($null -ne $mainRec -and (Test-MLProp $mainRec 'pid')) { [int](Get-MLProp $mainRec 'pid') } else { 0 }
+        $isManagedMainArgfile = ($recordedMainPid -eq $procId -and $recordedMainPid -gt 0 -and
+            $cmd.Replace('/', '\') -match '(?i)@.*run\\g2-runtime\\runs\\main-[^\\\s"]+\\java\.args')
         if ([string]::IsNullOrEmpty($cmd)) {
             $elevated = $true
             [void]$ev.Add("port 18180 pid=$procId command line unreadable -> elevated reload path")
+        } elseif ($isManagedMainArgfile) {
+            [void]$ev.Add("port 18180 pid=$procId verified as managed main (@run/g2-runtime/runs/main-*/java.args)")
         } elseif ($cmd.Replace('/', '\').IndexOf($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $cmd -notmatch 'com\.example\.lms\.LmsApplication') {
             $foreign = $true
             [void]$ev.Add("port 18180 pid=$procId owned by foreign process (not under root, not LmsApplication)")

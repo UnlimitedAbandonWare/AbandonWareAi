@@ -18,11 +18,7 @@ python -B scripts/agy_desktop_session_patterns.py --days 7 --max-files 24 --max-
 
 - **Codex** uses rollout filename dates. Report completed command and MCP events,
   failure classes, recorded command durations, repeated script calls and duplicate IDs.
-  Use `codex_efficiency_audit.py --json --days 3 --max-files 24` as a separate
-  local diagnostic when compaction, waiting, repeat failures or document reads
-  are the question. Share selected aggregate fields. See
-  [CLI quickstart](../../../docs/kb/SESSION-CLI-QUICKSTART.md) for read proxies and
-  token-snapshot coverage. A task completion event does not prove acceptance.
+  Use `codex_efficiency_audit.py --json --days 3 --max-files 24` for compaction, waiting, repeat failures or doc reads. Classify failures (8 causes + false-success) via `python -B scripts/tool_failure_classifier.py audit-workspace --json` (`agy_turn_cockpit(focus="tools:health")`); never disable plugins on `401/403/429`. See [CLI quickstart](../../../docs/kb/SESSION-CLI-QUICKSTART.md) for read proxies and token-snapshot coverage. A task completion event does not prove acceptance.
 - **Antigravity** selects registered demo-1 transcripts by modification time.
   Report declared calls, positional step matches by status, missing matches,
   and repeated identical arguments for supported tools. A `RUNNING` status is
@@ -42,6 +38,51 @@ Leave account charges, unobserved usage and work durations unknown.
 The common `toolOutcomes` rates use only decided outcomes. Codex observes
 completed event records and Antigravity observes declarations and positional
 matches, so keep their denominators separate.
+
+## Windows unattended task checks
+
+For a delayed scheduler tick, compare the action, instance PID, process birth,
+parent and last durable receipt across two observations. Check the interval,
+multiple-instance policy and deadline. A running task or an old lock alone
+cannot establish a hang. A windowed Python launcher can still have a console.
+When the receipt is fresh but the process persists, inspect console selection
+flags without reading screen contents. Reproduce blocked output in a fixture
+and check the next scheduled exit and receipt. Preserve interactive and piped
+output. Never automate input into a user's desktop session.
+
+For cleanup, compare the current listener, creation time, registered owner,
+live guards and lease generation again at the point of action. Keep unresolved
+owners with the tracked reaper. Verify a live owner past TTL, a crashed owner,
+a reused PID, a protected sibling and a stopped vacant lease independently.
+Count repeated local hold records separately from provider attempts.
+
+For overlapping launchers, compare actual worker receipts with the last and
+next scheduled runs. Separate empty batches, active verifiers, late results and
+periodic reconciliation. A launcher can exit successfully without a worker.
+For an index lock, compare creation and last-write times with both desktops'
+events. A nearby command alone cannot establish the writer. For a source
+refresh, check the lease and compare the served asset, running release and
+checkout hashes independently.
+
+When looking up completion evidence, stream releases once per tick. Only read
+sessions whose owner and changed postimage could match. Check missing files
+explicitly and re-evaluate outstanding paths on the next tick. Distinguish
+missing completion, a split log window, compressed history and an expired
+discovery window. For a recent DEV root completion, recover only its matching
+start, workspace and abort events in one bounded streaming pass. Test the
+newline boundary, decoder exhaustion and interleaved distinct lease intervals.
+Compare coverage, bytes, peak memory and CPU together. A historical match
+cannot authorize a later replacement with the same hash.
+
+Keep the build input digest, packaged assets, actual listener and browser
+request together. Count assets present in only one version. Record search
+hits, citable evidence and rendered citations separately. Preserve a safe
+hold as its own outcome until the affected operation succeeds.
+
+For long runs, match the boot and process creation times across observations.
+Report exits separately. Keep earlier passing receipts when their inputs still
+match. Reuse a SOL reviewer for a concrete counterexample and reserve Devin
+for independent, authorized QA. An empty queue needs neither.
 
 ## Compare evidence, source and outcomes
 

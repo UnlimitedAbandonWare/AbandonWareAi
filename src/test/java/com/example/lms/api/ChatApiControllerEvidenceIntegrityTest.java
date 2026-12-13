@@ -1,20 +1,28 @@
 package com.example.lms.api;
 
 import com.example.lms.dto.AnswerExecutionTrace;
+import com.example.lms.dto.ChatResponseDto;
+import com.example.lms.dto.ChatStreamEvent;
+import com.example.lms.dto.LearningContextMetadata;
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.orchestration.control.RagControlPresentationBoundary.Projection;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.ChatResult;
+import com.example.lms.service.ChatHistoryService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 class ChatApiControllerEvidenceIntegrityTest {
     private static final String BODY = "The observing window opens on Tuesday [W1].";
@@ -22,6 +30,25 @@ class ChatApiControllerEvidenceIntegrityTest {
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
+    }
+
+    @Test
+    void graphDeliveryCountsOnlyRowsWhosePromotedSourceStillMatches() {
+        var first = source("W1", "first");
+        var second = source("W2", "second");
+        var facts = Map.<String, Object>of("rag.lineage.graphPromotedMarkers", List.of("W1", "W2"),
+                "rag.lineage.graphRetrievedCount", 2, "rag.lineage.promptEvidenceCount", 2,
+                "rag.evidence.public", List.of(first.toTraceMap(), second.toTraceMap()));
+        var matching = ChatApiController.capturePublicAnswerTrace(facts, List.of(first, second), false, "fixture", true, 10, null);
+        assertEquals(2L, matching.facts().get("rag.lineage.graphDeliveredCount"));
+        var mixed = ChatApiController.capturePublicAnswerTrace(facts, List.of(source("W1", "other"), second), false, "fixture", true, 10, null);
+        assertEquals("LINEAGE_MISMATCH", mixed.facts().get("rag.lineage.verdict"));
+        assertEquals(1L, mixed.facts().get("rag.lineage.graphDeliveredCount"));
+
+        var ambiguous = Map.<String, Object>of("rag.lineage.graphPromotedMarkers", List.of("W1"),
+                "rag.evidence.public", List.of(first, source("W1", "another")));
+        var trace = ChatApiController.capturePublicAnswerTrace(ambiguous, List.of(first), false, "fixture", true, 10, null);
+        assertEquals(0L, trace.facts().get("rag.lineage.graphDeliveredCount"));
     }
 
     @Test
@@ -43,6 +70,62 @@ class ChatApiControllerEvidenceIntegrityTest {
         assertFalse(snapshot.presentation().visibleAnswer().contains("[W1]"));
         assertEquals(List.of(), snapshot.evidence());
         assertNotNull(ChatTraceMetaMessageRestorer.encodePublicEvidence(snapshot.evidence()));
+    }
+
+    @Test
+    void preservesBoundEvidenceAcrossEquivalentFinalPresentationAndRestore() {
+        var evidence = List.of(source("W1", "schedule"));
+        String semantic = BODY + "\r\n\r\nThis is the published schedule.";
+        String normalized = semantic.replace("\r\n", "\n");
+        var result = ChatResult.of(semantic, "fixture", true, java.util.Set.of(), evidence);
+        var finalProjection = new Projection(normalized, normalized, false, null);
+        var snapshot = ChatApiController.freezePublicAnswer(result, semantic, false, finalProjection);
+        var trace = ChatApiController.capturePublicAnswerTrace(Map.of(), snapshot.evidence(),
+                snapshot.evidenceWithdrawn(), "fixture", true, 10, null);
+        var sync = new ChatResponseDto(snapshot.presentation().visibleAnswer(), 7L, "fixture", true,
+                null, null, LearningContextMetadata.empty(), snapshot.evidence()).withExecutionTrace(trace);
+        var sse = ChatStreamEvent.doneWithAnswer(snapshot.presentation().visibleAnswer(), "fixture", true,
+                7L, null, null, LearningContextMetadata.empty(), snapshot.evidence(), null)
+                .withObservation(Map.of(AnswerExecutionTrace.KEY, trace));
+
+        var history = mock(ChatHistoryService.class);
+        when(history.appendMessageReturningId(eq(7L), eq("system"), anyString())).thenReturn(81L);
+        assertEquals(81L, persistEvidencePointer(history, 80L, snapshot.evidence(), trace));
+        var pointer = ArgumentCaptor.forClass(String.class);
+        verify(history).appendMessageReturningId(eq(7L), eq("system"), pointer.capture());
+        var restored = ChatTraceMetaMessageRestorer.parseSnapshotPointer(pointer.getValue(), 81L).orElseThrow();
+
+        var ephemeral = mock(ChatHistoryService.class);
+        assertNull(persistEvidencePointer(ephemeral, null, evidence, trace));
+        verifyNoInteractions(ephemeral);
+        var failedSave = mock(ChatHistoryService.class);
+        when(failedSave.appendMessageReturningId(eq(7L), eq("system"), anyString()))
+                .thenThrow(new IllegalStateException("synthetic save failure"));
+        assertNull(persistEvidencePointer(failedSave, 80L, evidence, trace));
+        assertEquals(true, TraceStore.get("chat.traceSnapshotPointer.suppressed.persist"));
+        var malformed = ChatApiController.freezePublicAnswer(
+                result(List.of(source("W1", "schedule"), source("W1", "different"))),
+                BODY, false, Projection.passThrough(BODY));
+        assertTrue(malformed.presentation().held());
+        assertTrue(malformed.evidence().isEmpty());
+
+        assertEquals(normalized, sync.getContent());
+        assertEquals(normalized, sse.data());
+        assertEquals(normalized, snapshot.presentation().persistableAnswer());
+        assertEquals(80L, restored.assistantMessageId());
+        assertAll(
+                () -> assertFalse(snapshot.evidenceWithdrawn(), "Normalizing line endings preserves the approved claim"),
+                () -> assertEquals(evidence, sync.getEvidence()),
+                () -> assertEquals(evidence, sse.evidence()),
+                () -> assertEquals(evidence, restored.evidence()),
+                () -> assertEquals(1L, restored.executionTrace().facts().get("finalAnswer.publicEvidenceCount")));
+    }
+
+    private static Long persistEvidencePointer(ChatHistoryService history, Long assistantMessageId,
+            List<RagEvidenceMetadata> evidence, AnswerExecutionTrace trace) {
+        return ChatTraceSnapshotPointerPersister.persist(7L, assistantMessageId, "fixture", "SSE", "/api/chat/stream",
+                Map.of(AnswerExecutionTrace.KEY, trace), null, null, history,
+                LoggerFactory.getLogger(ChatApiControllerEvidenceIntegrityTest.class), false, evidence);
     }
 
     @Test

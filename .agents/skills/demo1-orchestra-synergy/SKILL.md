@@ -24,18 +24,17 @@ description: "Use when a user idea fans out across Grok Bot / agy / GPT Pro / De
 
 | 에이전트 | 역할 |
 |---|---|
-| dot (ChatGPT "UnlimitedAbandon") | **지시서 작성·Downloads 배달 담당(아침 페이스, 2026-10-05 재고정).** 목표·스킬·자료를 받으면 `PASTE_CODEX_*.md`/`PASTE_<AGENT>_*.txt` 지시서를 만들고 Downloads sha12 MATCH까지가 완료. 세션 적용은 사용자가 손수 붙여넣기 — 자동 발송·자동 감시·패치 후 룰 자동 갱신 루프 금지(사용자 요청 단건 companion만). 상세: `DEMO1-DOT-CONTROL-TOWER` |
+| dot (ChatGPT "UnlimitedAbandon") | **Antigravity Desktop의 외부 보조 기억 장치·컨텍스트 보조 배터리 (2026-12-07 정합).** Antigravity가 주 지휘권(`executionOwner="agy"`)을 유지하는 동안 `scripts/agy_dot_relay.py` 및 `DEMO1-OPENAI-DOTS-SIGNAL-SPEC.md` §5의 `<1.6KB` 정형 인계·응답 카드(B+C안)로 검증된 기억·과거 패턴·충돌 경고를 보충한다. 로컬 `dot`(Codex CLI) 및 제품 `/chat` RAG 메모리와 엄격히 분리하며, 구 Downloads 전용 규칙(`DEMO1-DOT-CONTROL-TOWER.md`)은 역사 아카이브로만 참조한다. |
 | Grok Bot | 아이디어·신호 키움(긍정/부정/반례→중립 연타), 신호를 devin-signal·codex 후보·research-question으로 쪼갬. PC 밖 — Downloads `PASTE_*.txt`로 지시서 전달 |
 | Devin | 신호를 받아 도구·스크립트·규칙·검증·정리·현황판 생성, Codex 수정 후 검증 |
 | Codex | 제품 소스 수정. 고점 높은 일은 GPT Pro 지시서를 받아 진행 |
 | GPT Pro | ZIP+웹서치로 고점 작업 분석·패치·지시서 초안(사용자가 업로드, Pack-GPTPro는 사용자 전용) |
 | agy | **4대 특화 우선**: 문서 수집, 코덱스용 정제 전달(3-Pack), 지시서 작성, 서브 리포터 — `docs/agents-rules/DEMO1-AGY-SPECIALIZATION.md`. 웹서치 근거 → web-evidence 신호; Grok Bot 부재 시 서브 역할(`demo1-agy-grokbot-mode`) |
 
-위계:
-- dot = 지시서 작성 + Downloads 배달(무엇을·누가 제안은 dot이 지시서로 만든다; 세션 적용·발송은 사용자 손수). Codex = 제품 소스 작성자. Devin = 룰·도구·검증 지원(dot 지시서를 도구로 굳힘, 뒤집지 않음). Grok Bot = 사용자 옆 분석·지시서 보조. agy·Grok CLI = 하위 작업자(조사·단건 위임).
-- 충돌 시 우선순위: **사용자 직접 지시 > dot 최신 지시서 > 기존 SSOT 문구**. 단 비밀값·PROTO_OPEN·lease 안전 규칙은 누구도 못 바꾼다.
-- dot이 PC에 못 붙을 때도 구조는 그대로: 사용자가 지시서 파일(Downloads 또는 카드 경유)을 받아 Codex에 손수 붙여넣으면 같은 효력.
-- dot 대체 금지: 다른 에이전트가 dot의 지시서 작성 역할을 가져가지 않는다. Grok Bot·Devin은 dot 지시서에 **보조 지시서**(companion)만 쓴다.
+위계 (현행 `executionOwner="agy"` 캠페인 정본 vs 레거시 `handoff_only=true` 호환 분리):
+- **현행 Antigravity 주 지휘 캠페인 (`executionOwner="agy"`)**: Antigravity Desktop(Carbon 주 지휘 + Hydrogen 병렬 보조)이 작업 분해·통합을 주도하고, ChatGPT `UnlimitedAbandon DOT`(`chatgpt_dot`)은 `scripts/agy_dot_relay.py`(`DOT_PASTE_PACKET.md`)를 통해 검증된 기억·실패 패턴·충돌 경고를 보충하는 **외부 보조 기억 배터리**로 동작한다. 로컬 `dot`(Codex CLI `local_codex_dot`)은 정밀 서브 딜러, `SOL 6.2 × 5`는 심층 설계·독립 심판, `Devin`(`swe-2-1-max` Free)은 비겹침 병렬 분석·구현을 맡는다.
+- **레거시 `PASTE_*` 수동 위임 호환 (`handoff_only=true` 한정)**: 기존 수동 `Downloads/PASTE_*` 흐름에서는 로컬 `dot`/Codex 작성자·Devin 도구 검증 보조 구조를 하위 호환으로 유지한다.
+- 충돌 시 우선순위: **현재 세션 사용자 직접 지시 > `LIVE_STATE.md` 및 검증된 로컬 소스 지문(`FRESH`) > 유효 DOT 보조 기억/기존 SSOT 문구**. 비밀값·PROTO_OPEN·lease 안전 규칙과 4대 시스템 분리(`antigravity_desktop` / `chatgpt_dot` / `local_codex_dot` / `product_rag_memory`)는 불변이다.
 - SERIAL_LANE: 한 Codex/dot 작업 세션 = **활성 지시서(PASTE) 1개**. 새 목표는 현재 목표를 Acceptance/HOLD로 닫은 뒤 새 세션·새 PASTE로만 진행 — 같은 컨텍스트 합치기 금지 (SSOT: `DEMO1-DOT-CONTROL-TOWER` §1-B, 잠금 INV-S1~S3).
 - STAGED_METHOD: 모든 PASTE의 실행 순서 = 지시서 1개 → 스킬 resolve → 사실 → 작은 단계 → 검증 → 닫기 → 다음 (SSOT: `docs/agents-rules/DEMO1-STAGED-METHOD.md`, 검사 `scripts/staged_method_check.py`, 잠금 INV-M1~M4).
 

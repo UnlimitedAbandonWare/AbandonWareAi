@@ -1,0 +1,205 @@
+$demo1-swe21-sol-orchestrator $demo1-chat-deploy-verify
+@demo1-swe21-sol-orchestrator @demo1-chat-deploy-verify
+(주 스킬: Antigravity→Codex 개발 인계·SOL/Devin 운용 · 가드: 18180 빌드·재기동·/chat 실검증)
+
+[ANTI-STOP] 이 지시서는 읽고 끝내는 것이 아니라, 아래 명시된 작업을 실제로 수행하고 검증하는 실행 지시서입니다.
+[CODEX 지시서] AbandonWareAi 무인 지식 축적·RAG 자동 개량 — Antigravity 1차 구현분 인수·검증·운영 반영 — 2026-12-12 22:20 KST
+파일 ID: PASTE_CODEX_RAG_KB_AUTONOMOUS_HANDOFF_20261212
+작업 ID: rag-kb-autonomous-20261212 (Antigravity 세션 b19b44c6 → Codex Desktop 인계. 수신 Codex 세션이 실행 소유자)
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+금지 (이 작업 전체): push/pull/fetch/merge/rebase/reset/clean 0 · add -A/add ./commit -a 0 (커밋은 agent_git_vibe_commit.py 단일 진입, 사용자 승인 후) · 비밀값 열람·출력 0(.env*, .secrets/**, auth.json) · 신규 유료 API·요금제 변경 0 · 401/403/429 재시도 0 · 기존 테스트 삭제·assert 약화·@Disabled 0 · caddy 재시작 0 · Spring Boot/LangChain4j 1.0.1/Java 17 변경 0 · Devin/Cognition 경쟁 제품 개발 용도 작업 0
+COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용
+
+## 0. 한 줄 목표
+Antigravity가 만든 "승인 문서 → 섹션 단위 안정 ID → 증분 임베딩 → Pinecone 글로벌 KB 풀 → 철회 삭제" 경로와 후보 지식 문서 13~14건을 인수해, 독립 검증으로 승격하고 18180에 반영한 뒤 baseline 대비 회수 성능·중복 0·철회·재시작 복구·사용자 복귀 시 양보를 실측하고 한국어 최종 보고서(docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md)를 PASS/PARTIAL/BLOCKED로 남기면 완료.
+
+## 1. 사실 (라이브, Antigravity 확인, 2026-12-12 21:46~22:15 KST)
+- GitHub main: `git ls-remote origin refs/heads/main` = 1dc7f554accc275affe8a57f676e832f5fb0a7eb (지시서 사전 확인 커밋과 동일, 21:47).
+- 로컬: 브랜치 codex/owned-runtime-browser-restart, HEAD 7491f893ca8c. main과 분기(로컬 전용 456 / main 전용 349, merge-base --is-ancestor = 아님). 작업 트리 dirty 4,266건, staged 0. → main 반영은 별도 승인·정리 작업(U-4).
+- main의 KnowledgeCurationScheduler.java:93-105 = "QUERY/DESC만으로 합성하는 임시 shim". 작업 트리 버전은 이미 HybridRetriever 근거 수집(collectGroundedSources, [SOURCE_URL] 필수)으로 교체됨(타 작업자 미커밋 변경, lease 없음).
+- 라이브 18180: PID 76216, 2026-12-08 18:57 기동, JAR run/g2-runtime/releases/boot-c31807ff610861f4cb59/app.jar, profiles local,meta-display. 오늘 소스 변경은 미반영.
+- 지식 축적 실태(18180 stdout.log, 12-08~12-12): "Starting new knowledge curation cycle" 577회, "Knowledge gap:" 0, "integration status=" 0 → 4일간 축적 0건. 원인: KnowledgeGapLogger 유일 생산자 SmartFallbackService가 라이브 /chat 경로에 없음(호출자 ChatOrchestrator 등 비활성 bean), allow-curiosity-llm=false, 큐는 메모리 전용·poll 파괴적.
+- 벡터 백엔드: vector.store=pinecone, Upstash disabled(configured=false), FederatedEmbeddingStore 1 store(composite). FederatedEmbeddingStore는 removeAll 미구현 → 삭제는 @Qualifier("pineconeEmbeddingStore") 직접(PineconeVectorStoreAdapter.removeAll = /vectors/delete by ID).
+- 적재 함정(소스 확인): VectorScopeGuard가 doc_type=KB에 scope anchor 요구(없으면 quarantine) / verified=false·verification_needed·(KB+SYSTEM+citation 0)이면 shadow write / VectorPoisonGuard가 400줄 초과·보고서형 Markdown·"orch." 문자열·data/agent-handoff 경로를 격리. Pinecone serverless는 메타데이터 필터 삭제 불가 → ID 삭제만 사용.
+- 동시 캠페인: agy-chat-abstain-20261212(Codex Desktop, /chat 보류 개선)가 ChatWorkflow, RagEvidenceAttributionService, EvidenceAwareGuard, HybridRetriever, SelfAskPlanner, ChatApiController, WebSearchRetriever, KnowledgeGraphHandler, application.yml, application-llm.yaml, plans/*.yaml 소유 → 이 작업에서 수정 금지(WP4는 요청만).
+- Devin 자격: swe21_policy.py check --model swe-2-1-max --refresh → free_verified, accountFreeState=standard_self_serve, catalogSource=live_cli, paidFallbackBlocked=true (21:52).
+- 약관(원문 확인): Cognition Platform ToS(최종 2026-11-16) §2.3(iii) 경쟁 제품·경쟁 AI 모델 학습 금지(서면 승인 예외), §3.1 Output 소유권 고객, §3.3.1 유료 티어 학습 opt-out 가능. AUP(최종 2026-06-30) 에이전트 사용 책임·접근통제 우회 금지·타 서비스 약관 위반 금지·비밀/민감정보 투입 금지. docs.devin.ai/desktop/models: SWE-2.1은 Pro/Max/Teams Desktop·CLI에서 종료일 없이 Free, Cloud 세션 제외. 판정: 자체 RAG용 기술 문서 요약·임베딩은 허용 범위, 코딩 에이전트 경쟁 제품 개발·Devin 출력으로 모델 학습은 금지 → 문서 주제에서 Devin/Cognition 제품 제외(kb_validate가 차단).
+
+### 1-1. Antigravity 완료분 (검증 영수증 포함)
+- 신규 Java(3): service/knowledge/KbDocumentParser.java, KbDocumentIngestService.java, KbDocumentIngestScheduler.java
+  - 승인 계약: approved/ + verification_status=verified + confidence≥0.7 + sharing=public + 출처 1개 이상, retracted/ 우선.
+  - 섹션 ID `kbdoc:<docId>:<sha1(heading)12>[:pN]`(위치 무관) · 섹션 sha 동일 시 재임베딩 0 · 사라진/철회/미승인 섹션 ID 삭제 · 내구 receipt(primary, non-quarantine)만 manifest 전진 · 실패/격리 섹션은 같은 버전 3회 후 편집 전까지 중지 · manifest 원자 저장 실패는 보고서로 전파.
+  - 메타: doc_type=KB, sid=활성 글로벌 SID, sid_logical=__PRIVATE__, verified=true, verification_needed=false, source_tag=KB_DOC, citation_count, url=첫 출처, scope_anchor_key=docId, chunked=true.
+  - 스케줄러: PAUSE 파일 → 입력 지문 변화 없음이면 no_change(임베딩 0) → UawOrchestrationGate(UAW_KB_DOC_INGEST, 사용자 HTTP 부재·CPU 0.80·breaker) → 임베딩 health → syncOnce. 기본 3분 주기.
+  - 상태: var/rag-kb/ingest-manifest.json, var/rag-kb/ingest-receipts/{latest.json,history.jsonl}
+- 수정(2): application.properties(+6줄, agent.kb-doc-ingest.enabled=${KB_DOC_INGEST_ENABLED:true}, period 180000, max-sections 300) · KnowledgeCurationScheduler.java(+5줄: gap 없으면 debug noop 후 return — INFO 577회 소음 제거, 동작 불변). preimage: var/rag-kb/preimage/*.bak (sha12 266e53465777 / 7521ffef4b5d).
+- 테스트: KbDocumentIngestServiceTest 6 + KbDocumentParserTest 3 = 9/9 PASS, failures 0, skipped 0 (gradlew test --tests com.example.lms.service.knowledge.KbDocument*, 22:09, 로그 var/rag-kb/focused-test-1.log).
+- 스크립트: scripts/rag_kb/kb_validate.py(규격·가드 호환·비밀/PII·경쟁사 주제 차단), kb_promote.py(독립 검증 영수증 필수 promote/reject/retract + data/rag-kb/ledger.jsonl), kb_dense_eval.py(라이브 Pinecone·동일 임베딩·sid 필터로 Recall@1/3/5/10·MRR@10·nDCG@10·중복률·지연 P50/P95·회귀 Jaccard).
+- 저장소 구조: data/rag-kb/{README.md, TEMPLATE.md, candidates/, approved/, retracted/, rejected/, eval/, queue/}. 주의: data/는 .gitignore(/data/) → Git 미추적(U-2).
+- 동결 평가셋(작성자 비공개): eval/heldout-v1.jsonl 30문항(10주제×3, ko20/en10, D18 별도 작성자) sha 0c6848bd01c9 · eval/heldout-exp-v1.jsonl 8문항(경험 4주제, 지휘자 작성·후보 미열람) sha 3ea501282d73. 동결 해시 var/rag-kb/eval-freeze.sha256.
+- baseline(적재 전, 22:14): var/rag-kb/eval/baseline.json — index brilliant-aspen / ns rag-openai-3-small-v1 / 활성 SID=__PRIVATE__(기본). heldout 38문항 Recall@1/3/5/10 = 0/0/0/0, MRR@10 0, nDCG@10 0(예상치: 주제 문서 미적재). 회귀 60문항은 sid=__PRIVATE__ 필터에서 질의당 평균 2건만 반환(600슬롯 중 120) → 글로벌 KB 풀 자체가 매우 얇음(지식 공백의 정량 근거). Pinecone query 지연 P50 1,053ms / P95 1,112ms(이 호스트→Pinecone, 연결 재사용 없음, /chat 내부 지연과 다름). 호출: 임베딩 2배치, Pinecone 98회.
+
+### 1-2. Devin 1차 웨이브 (swe-2-1-max Free, 15건, 관리 큐 단일 등록 — 재등록 금지, 같은 run ID로 인수)
+| 역할 | doc_id | run_id | 상태(22:15) |
+| D01 | kb-pinecone-upsert-delete-namespace | 20261212-215804-rag-kb-d01-pinecone-record-seman-e5e035 | DONE/PASS |
+| D02 | kb-openai-embedding-3-small-dimensions | 20261212-215810-rag-kb-d02-openai-embedding-dims-db28a0 | DONE/PASS |
+| D03 | kb-langchain4j-rag-embeddingstore-filter | 20261212-215817-rag-kb-d03-langchain4j-rag-store-f9bf67 | RUNNING(파일 존재) |
+| D04 | kb-spring-boot-config-precedence-conditional | 20261212-215822-rag-kb-d04-spring-boot-config-pr-3e8984 | RUNNING(파일 존재) |
+| D05 | kb-reciprocal-rank-fusion | 20261212-215828-rag-kb-d05-reciprocal-rank-fusio-df9ef1 | DONE/PASS |
+| D06 | kb-rag-chunking-strategies | 20261212-215834-rag-kb-d06-chunking-strategies-38c9a3 | DONE/PASS |
+| D07 | kb-bi-encoder-cross-encoder-rerank | 20261212-215840-rag-kb-d07-bi-encoder-vs-cross-e-99a593 | DONE/PASS |
+| D08 | kb-ir-metrics-recall-mrr-ndcg | 20261212-215845-rag-kb-d08-ir-metrics-3efbdc | RUNNING(파일 존재) |
+| D09 | kb-exp-bm25-hybrid-fusion-replay | 20261212-215851-rag-kb-d09-exp-bm25-hybrid-repla-52edec | DONE/PASS |
+| D10 | kb-exp-vector-poison-guard-shadow-write | 20261212-215856-rag-kb-d10-exp-poison-guard-shad-3dc5b5 | RUNNING(파일 미생성) |
+| D11 | kb-exp-graphrag-optimization-converged | 20261212-215902-rag-kb-d11-exp-graphrag-optimiza-ec4490 | DONE/PASS |
+| D12 | kb-exp-curation-property-gating | 20261212-215907-rag-kb-d12-exp-curation-property-43f0ab | RUNNING(파일 존재) |
+| D13 | kb-self-ask-query-decomposition | 20261212-215913-rag-kb-d13-self-ask-decompositio-e980e3 | DONE/PASS |
+| D14 | kb-hyde-query-rewriting | 20261212-215919-rag-kb-d14-hyde-query-rewriting-20456a | RUNNING(파일 존재) |
+| D18 | eval/heldout-v1.jsonl | 20261212-215924-rag-kb-d18-held-out-eval-set-d60415 | DONE/PASS |
+- kb_validate --stage candidate: 존재하는 13건 전부 PASS(22:12). "PASS"는 형식 검사일 뿐 사실 검증 아님 — 모든 문서 verification_status=candidate, 승격 0, 적재 0.
+- 캠페인 원장: var/rag-kb/campaign-20261212.json
+
+## 1-3. 공통 규칙
+COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용 (충돌 시 AGENTS.md 우선)
+
+## 2. 기준 해시 표 (쓰기 직전 sha12 재대조, 다르면 rebase·재검증 후 기록)
+| 경로 | sha12 | git | 권한 |
+| main/java/com/example/lms/service/knowledge/KbDocumentParser.java | dd1050b7a854 | ?? | 수정 |
+| main/java/com/example/lms/service/knowledge/KbDocumentIngestService.java | 85b02561e2c5 | ?? | 수정 |
+| main/java/com/example/lms/service/knowledge/KbDocumentIngestScheduler.java | dafec8dd29eb | ?? | 수정 |
+| src/test/java/com/example/lms/service/knowledge/KbDocumentIngestServiceTest.java | 720521c6c84e | ?? | 수정(약화 금지) |
+| src/test/java/com/example/lms/service/knowledge/KbDocumentParserTest.java | c73b8ad998f0 | ?? | 수정(약화 금지) |
+| main/java/com/example/lms/agent/KnowledgeCurationScheduler.java | 7dbbeb23c1c4 | M | 수정(최소) |
+| main/java/com/example/lms/agent/KnowledgeGapLogger.java | 4fe77794d754 | clean | 수정(WP4-b 선택) |
+| main/resources/application.properties | 7b613e809cbd | M | 수정(agent.kb-doc-ingest.* 블록만) |
+| scripts/rag_kb/kb_validate.py | a2f010557b51 | ?? | 수정 |
+| scripts/rag_kb/kb_promote.py | 4cdf4bbcdb85 | ?? | 수정 |
+| scripts/rag_kb/kb_dense_eval.py | f195490fdf4d | ?? | 수정 |
+| data/rag-kb/TEMPLATE.md · README.md | c2405623338a · 95db5891dce2 | ignored | 수정 |
+| data/rag-kb/eval/heldout-v1.jsonl · heldout-exp-v1.jsonl | 0c6848bd01c9 · 3ea501282d73 | ignored | 금지(동결, 후보 작성자에게 비공개) |
+| data/rag-kb/candidates/*.md | (실행 시 sha 기록) | ignored | 검증자는 읽기만, 수정은 원 작성자 재배정 또는 지휘자 |
+| main/java/com/example/lms/service/ChatWorkflow.java | 9c20ce35c973 | M | 금지(abstain 캠페인 소유, WP4는 요청) |
+| application.yml · application-llm.yaml · plans/*.yaml | - | - | 금지(abstain 캠페인 소유) |
+| .env*, .secrets/**, auth.json, ~/.gemini/**, ~/.grok/** | - | - | 금지 |
+
+## 3. 입력 판정표
+| 주장 | 판정 | 근거 |
+| main KCS:93-105에 임시 수집 경로가 있다 | RIGHT(main) / STALE(작업 트리) | git show 1dc7f554:…KnowledgeCurationScheduler.java:93-97 shim / 작업 트리 :121-133 collectGroundedSources |
+| 큐레이션 스케줄러가 라이브에서 활성 | RIGHT(실행됨) · 산출 0 | application.properties:21, stdout.log 577 cycles / gap 0 |
+| 지식 공백 신호가 라이브 /chat에서 생산된다 | WRONG | logEvent 호출자 SmartFallbackService:145 → 호출자 ChatOrchestrator:1012 등 비활성 bean, ChatWorkflow·ChatApiController 호출 0 |
+| KB 문서를 그냥 enqueue하면 글로벌 풀에서 검색된다 | WRONG | VectorScopeGuard:25(KB anchor 요구), VectorStoreService:563-573(shadow), :405-415(poison→Q) |
+| Upstash 미러 삭제 필요 | UNVERIFIED→불필요 | 18180 로그 upstashMode configured=false |
+| Pinecone 메타데이터 필터로 철회 삭제 가능 | WRONG(serverless) | Pinecone 공식 문서: serverless는 ID/네임스페이스 삭제만 |
+| Devin 출력으로 자체 RAG 축적 허용 | RIGHT(조건부) | ToS §2.3(iii)·§3.1, AUP Agentic Use / Data Restrictions |
+| BM25 기본 채택 | WRONG(근거 없음) | var/rag-fusion-1212-2651/REPORT.ko.md (84질의 리플레이 채택 근거 없음) — 이번 작업도 dense 유지 |
+
+## 작업 패키지 4. WP (오너는 작업 권한·파일 종류 기준)
+
+- WP1 [Devin 검증자 ×4 + SOL-05 판정] 후보 독립 검증 → 승격
+  - 증거: data/rag-kb/candidates/*.md, scripts/rag_kb/kb_promote.py(promote 계약)
+  - 선행: 남은 RUNNING(D03/D04/D08/D10/D12/D14)은 devin_sub_wait_batch → devin_sub_verify_batch로 같은 run ID 인수. 재등록·중복 출격 금지. D10 미생성 시 replaces=<D10 run ID>로 1회만 재배정.
+  - RED 검사: `python -B scripts/rag_kb/kb_promote.py promote --doc-id kb-reciprocal-rank-fusion --dry-run; "exit=$LASTEXITCODE"` → 1(verification_receipt_missing)
+  - 최소 수정: 검증자(작성자와 다른 run)가 원문 URL을 직접 열어 주장별 대조 후 data/rag-kb/verification/<doc_id>.json 작성 {doc_id, verifier, verdict, confidence, checked_claims(≥3), unsupported_claims[], source_checks[{url,supports}], verified_at}. 검증자 allowed_paths = 영수증 파일만. unsupported 있으면 fail → 원 작성자 재배정 수정 또는 reject. 경험 문서는 repo_evidence의 path·sha256 재계산 대조.
+  - GREEN: `python -B scripts/rag_kb/kb_promote.py promote --doc-id <id>; "exit=$LASTEXITCODE"` → 0, 이후 `python -B scripts/rag_kb/kb_validate.py --dir data/rag-kb/approved --stage approved; "exit=$LASTEXITCODE"` → 0
+  - 완료 조건: 승격 수·reject 수·사유가 data/rag-kb/ledger.jsonl에 있고, 승격 문서마다 verified_by ≠ author.
+
+- WP2 [Codex SOL-1(배포·복구)] 18180 반영
+  - 증거: 1-1 파일, central coordinator(var/central-coord/state.json)
+  - RED 검사: `Get-Content var/rag-kb/ingest-receipts/latest.json` → 없음(아직 미배포) / 18180 stdout에 "[KB-DOC]" 0건
+  - 최소 수정: 재검증 `.\gradlew.bat test --tests "com.example.lms.service.knowledge.KbDocument*" --console=plain --offline; "exit=$LASTEXITCODE"` (+ 필요 시 KnowledgeCurationScheduler 관련 기존 focused test). 그다음 abstain 캠페인과 portAuth 단일 보유를 맞춰 `chat_patch_verify_cycle.py --target main`(또는 $demo1-chat-deploy-verify 절차)로 후보 JAR 빌드·재기동. 빌드/테스트 실패 시 18180 유지·롤백. 작업 트리에는 abstain 캠페인의 진행 중 변경이 섞여 있으므로 재기동 시점은 그 캠페인 상태를 먼저 확인(U-1).
+  - GREEN: 재기동 후 18181 /actuator/health UP, stdout에 `[KB-DOC] skip reason=` 또는 `[KB-DOC] sync ... outcome=synced`, var/rag-kb/ingest-receipts/latest.json 생성.
+  - 완료 조건: 새 run ID·JAR 해시·롤백 경로 기록. 실행하지 않은 기능을 활성화했다고 쓰지 않는다.
+
+- WP3 [로컬 하네스 + SOL-05 반례] 수락 검증(같은 빌드에 귀속)
+  - 증거: var/rag-kb/ingest-manifest.json, ingest-receipts/history.jsonl, var/rag-kb/eval/*.json
+  - 검사 항목과 판정 기준:
+    1) 적재: 승격 문서 섹션 수 = upserted, quarantined 0, failed 0.
+    2) 회수: `python -B scripts/rag_kb/kb_dense_eval.py --label after --compare baseline; "exit=$LASTEXITCODE"`. 필요하면 KB 벡터의 emb_fp로 `--emb-fp` 지정해 baseline도 재측정(같은 조건). 목표: heldout Recall@5·MRR@10 상승, 회귀 non-KB Jaccard 평균 ≥0.8(하락 시 원인 기록).
+    3) 중복 0: 입력 무변경 상태 다음 주기 outcome=noop, Pinecone describe_index_stats 네임스페이스 벡터 수 불변.
+    4) 증분: 승격 문서 1건의 한 섹션만 수정 → upserted=1, unchanged=나머지.
+    5) 철회: `kb_promote.py retract --doc-id <id> --reason test` → 다음 주기 deleted=섹션 수 → eval에서 해당 doc 미회수 → 원복 후 재승격.
+    6) 재시작 복구: 18180 재기동 후 manifest 유지·첫 주기 noop.
+    7) 양보: /chat 요청 직후 주기에서 `skip reason=uaw_user_present`, 2분 무요청 후 진행. var/rag-kb/PAUSE 생성 시 `operator_pause`.
+    8) 실제 /chat(로컬 18180 + https://abandonwareai.kro.kr/chat) 질문 3~5개(heldout 외 표현, $demo1-test-model-policy로 모델 선택): 답변 트레이스에서 doc_id=kb-* 근거 회수·프롬프트 전달·답변 반영 여부 확인. HTTP 200만으로 수락 금지.
+  - 완료 조건: 8항목 각각 PASS/FAIL/NOT_RUN + 증거 경로.
+
+- WP4 [abstain 캠페인 소유자에게 요청 · 승인 시 해당 소유자 실행] 지식 공백 생산자 연결
+  - 증거: ChatWorkflow.applyEvidenceReleasePolicy :11661, HOLD 분기 :11695-11711(abstain 캠페인 r2 지시서 §1 기재), KnowledgeGapLogger.logEvent :66
+  - 요청 내용: evidence_required_empty / evidence_release_metadata_incomplete HOLD 확정 시 `knowledgeGapLogger.logEvent(query, domain, subject, intent)` 1회(민감 질의 필터 AutonomousExplorationService.isSensitiveOrBlockedQuery 적용). 이 작업은 ChatWorkflow를 수정하지 않는다.
+  - WP4-b(선택, 이 작업 소유 가능): KnowledgeGapLogger에 var/rag-kb/gap-events.jsonl 영속 tee(상한 1,024, 재시작 로드)와 KCS의 일시 실패 재적재(시도 상한). focused test 필수.
+  - 후속(보고서 우선순위로만 기록): 승인 문서 relations → KnowledgeDeltaGraphProjector 그래프 반영(근거 있는 관계만), gap → 주제 대기열(data/rag-kb/queue) Self-Ask 선정기, 2차 Devin 웨이브.
+  - 완료 조건: 요청 신호(orchestra 또는 DOT_OUTBOX) 1건 + 수락/보류 결과.
+
+- WP5 [SOL-05, 생성에 참여하지 않은 독립 검증자] 최종 판정·보고서
+  - 산출: docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md (사용자 원 지시서 §14 항목 전부: 기준 커밋·환경, 기존 구조·문제, SOL/Devin 실제 배정·결과(run ID), 약관 검토, 수정 소스·이유, 신규/검증 문서 수, 적재·중복 제거, 그래프, 자동 실행 활성화 여부, 전후 비교, 홈페이지·로컬 근거, 자원·오류, 유지 기능·복구 방법, GitHub main 반영 여부, 미완료·우선순위)
+  - GREEN: `python -B scripts/doc_tier_check.py; "exit=$LASTEXITCODE"`, `python -B scripts/wiki_refresh.py` 후 `python -B scripts/wiki_lint.py; "exit=$LASTEXITCODE"`
+  - 완료 조건: 판정 PASS/PARTIAL/BLOCKED 하나 + 근거.
+
+## 4-1. SKILL_PACK
+해당 없음
+
+## 5. 검증 명령 블록 (명령마다 exit 기록)
+cd C:\AbandonWare\demo-1\demo-1\src
+python -B C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py check --model swe-2-1-max --refresh; "exit=$LASTEXITCODE"
+python -B scripts/rag_kb/kb_promote.py status; "exit=$LASTEXITCODE"
+python -B scripts/rag_kb/kb_validate.py --dir data/rag-kb/candidates --stage candidate; "exit=$LASTEXITCODE"
+python -B scripts/rag_kb/kb_validate.py --dir data/rag-kb/approved --stage approved; "exit=$LASTEXITCODE"
+$env:JAVA_HOME='C:\jdk\jdk-17.0.13'; .\gradlew.bat test --tests "com.example.lms.service.knowledge.KbDocument*" --console=plain --offline; "exit=$LASTEXITCODE"
+(Get-FileHash data/rag-kb/eval/heldout-v1.jsonl).Hash.Substring(0,12)   # 0C6848BD01C9 이어야 함
+python -B scripts/rag_kb/kb_dense_eval.py --label after --compare baseline; "exit=$LASTEXITCODE"
+Get-Content var/rag-kb/ingest-receipts/latest.json
+Select-String -Path <새 run 디렉터리>\stdout.log -Pattern '\[KB-DOC\]' | Select-Object -Last 10
+- kb_dense_eval은 OpenAI 임베딩(질의 수/64회 배치)·Pinecone query(질의 수)를 호출한다. 기존 키 사용, 신규 결제 0. 1회 실행 ≈ 질의 68개.
+- 적재 비용 상한: 주기당 최대 300섹션, 현재 후보 전량 승격 시 약 80~110섹션 1회(text-embedding-3-small).
+
+## 6. lease · journal 절차
+- 소스/스크립트 쓰기 전: `python -B scripts/agent_scope_lease.py check --path <대상>` → `claim --agent codex --path ...` → 종료 시 `done`. 대상: 2절 "수정" 행만.
+- journal: `python -B scripts/work_journal.py open/note/close` (repo 파일 변경분만).
+- 서버 재기동은 coordinator portAuth 1명(abstain 캠페인과 직렬화). caddy 금지.
+- lease 충돌은 BLOCKED_LEASE로 표기하고 우회 금지, 독립 WP 계속.
+
+## 7. 루프 · 이관
+- 자가 수정 ≤ 3회/원인 → 초과 시 TOSS(Devin 재배정 replaces=… / Antigravity 리뷰는 orchestra_paste.py --id <signal> --agent agy로 사용자 직접 인계).
+- AUTO: 가역·로컬·계약 범위 작업은 묻지 않고 진행. 401/403/429는 해당 경로만 중단·기록.
+- Devin은 관리 큐 단일 진입(delegate_to_devin / devin_dispatch.ps1). 생성 문서 최종 검증을 같은 작성 run에 맡기지 않는다.
+
+## 7-1. HOLD 조건 (해당 경로만 멈추고 독립 WP 계속)
+- 타 에이전트 live lease·preimage 변경·index.lock · 401/403/429 · Devin Free 자격 미확인(swe21_policy ok=false) · 빌드/집중 테스트 실패 · 18180 portAuth 타 보유 · 동결 평가셋 해시 불일치 · kb_validate approved FAIL · 적재 후 quarantined>0.
+
+## 7-2. ASK_ONCE (비가역·비용·정책 결정만 1회)
+- 10절 U-1~U-4. 그 외 가역 작업은 묻지 않고 진행.
+
+## 7-3. 절대 금지
+- push/pull/fetch/merge/rebase/reset/clean · remote 추가·변경 · add -A/add ./commit -a · 비밀값 열람·출력 · PROTO_OPEN·VIBE_OPEN 설정 변경 · 신규 유료 API · 401/403/429 재시도 · 테스트 삭제·assert 약화·@Disabled · caddy 재시작 · abstain 캠페인 소유 파일 수정 · 동결 평가셋을 후보 작성자에게 노출 · Antigravity를 하위 실행기로 기동하거나 인증 재사용.
+
+## 8. 종료 상태 (하나만)
+DONE_LIVE | DONE_OFFLINE | ALREADY_COVERED | BLOCKED_LEASE | NOT_RUN_ENV | APPROVAL_REQUIRED
+
+## 8-1. Acceptance (완료 기준 · PASS/PARTIAL/BLOCKED/NOT_RUN 판정)
+- PASS: (1) 승격 문서 ≥10건, 각 문서 독립 검증 영수증(verifier≠author, unsupported 0) (2) 18180 새 빌드에서 [KB-DOC] synced, quarantined 0·failed 0 (3) after heldout Recall@5 ≥0.6 그리고 baseline 대비 상승, 회귀 non-KB Jaccard 평균 ≥0.8 (4) 무변경 재주기 noop + 네임스페이스 벡터 수 불변 (5) 철회 후 미회수 (6) 재시작 후 noop (7) 사용자 요청 시 uaw_user_present 양보 (8) /chat 로컬·공개에서 kb-* 근거가 회수·프롬프트 전달·답변 반영된 트레이스 1건 이상. 8개 모두 충족.
+- PARTIAL: (1)(2)는 충족했으나 (3)~(8) 중 일부 FAIL/NOT_RUN — 항목별 사유·재개 조건 기록.
+- BLOCKED: 빌드 실패·포트 소유권·lease·401/403/429로 (2) 불가 — 실패 영수증과 해제 조건 기록, 독립 WP(1·4-b·5)는 계속.
+- NOT_RUN 표기: 실행하지 않은 검사는 PASS로 쓰지 않는다. 에이전트 완료 보고·HTTP 200·문서 생성만으로 수락 금지(공통 검증기 원칙 1).
+- WP별 대응: WP1 = 기준(1) · WP2 = 기준(2) · WP3 = 기준(3)~(8) · WP4 = 요청 신호 1건과 수락/보류 결과(WP4-b 수행 시 focused test GREEN) · WP5 = 보고서 파일 존재 + 판정 1개 + doc_tier_check/wiki_lint exit 0.
+
+## 9. 보고 형식 (표)
+| 항목 | 결과 | 증거 경로 |
+| 후보/승격/reject 수 | | data/rag-kb/ledger.jsonl |
+| 적재 섹션·격리·실패·삭제 | | var/rag-kb/ingest-receipts/history.jsonl |
+| Recall@5 / MRR@10 / nDCG@10 전후 | | var/rag-kb/eval/after-vs-baseline.json |
+| 회귀 non-KB Jaccard / 지연 P50·P95 | | 같은 파일 |
+| 중복 재적재 0 · 증분 1섹션 · 철회 삭제 | | history.jsonl + describe_index_stats |
+| 재시작 복구 · 사용자 복귀 양보 · PAUSE | | 새 run stdout.log [KB-DOC] |
+| /chat 로컬·공개 근거 활용 | | 트레이스/스크린샷 경로 |
+| WP4 요청 결과 | | 신호 ID |
+| 최종 판정 | PASS/PARTIAL/BLOCKED | docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md |
+
+## 10. 사용자 결정 (권장값 먼저)
+- U-1 18180 재기동 시점 — (a) 권장: abstain 캠페인 검증 사이클과 한 번에 묶어 중앙 사이클 1회 (b) 이 작업 단독 재기동(작업 트리의 타 캠페인 진행분이 함께 포함됨) (c) 보류하고 오프라인 검증만
+- U-2 지식 문서 보관 위치 — (a) 권장: 런타임 데이터로 data/rag-kb 유지(Git 미추적, 백업만) (b) 추적 경로(예: knowledge/rag-kb)로 이동해 커밋 대상 포함
+- U-3 자동 적재 기본값 — (a) 권장: 켬(KB_DOC_INGEST_ENABLED 기본 true, 유휴·변경 시에만, PAUSE 즉시 중지) (b) 검증 완료 전까지 끔
+- U-4 GitHub main 반영 — (a) 권장: 로컬 커밋 후보까지만(agent_git_vibe_commit.py), main 반영은 분기 정리 후 별도 승인 (b) 지금 보류
+
+근거 SSOT: AGENTS.md#Antigravity 계정 보호, #Safe Patch Rules, #Evidence And Verification · .agents/skills/demo1-swe21-sol-orchestrator · .agents/skills/demo1-chat-deploy-verify · docs/kb/graphrag-automatic-learning.md · .agents/rules/subagent-resilience-and-common-verifier.md(원칙 1·3)
+
+[ANTI-STOP] 끝까지 읽었다면 지금 WP1(남은 Devin run 인수·독립 검증)과 WP2 사전 확인(focused test 재실행·portAuth 조율)부터 실제로 시작하라. 보고만 하고 멈추지 않는다.

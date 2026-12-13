@@ -16,7 +16,6 @@ import java.util.regex.Pattern;
 /** Selects user instructions from persisted turns within the active topic. */
 record ActiveConversationTopic(Long boundaryId, boolean resetNow, boolean scopesMemory, String memory) {
     private static final int USER_WINDOW = 64;
-    private static final int MAX_UPDATES = 3;
     private static final int FORMAT_FIELD = 3;
     private static final ActiveConversationTopic UNSCOPED = new ActiveConversationTopic(null, false, false, null);
     private static final ActiveConversationTopic RESET = new ActiveConversationTopic(null, true, true, null);
@@ -157,11 +156,14 @@ record ActiveConversationTopic(Long boundaryId, boolean resetNow, boolean scopes
             }
         }
         if (opening.isEmpty()) opening.add(openingRequest.strip());
-        var updates = changes.values().stream().filter(value -> value != null).toList();
+        int updateLimit = 145;
+        var updates = changes.values().stream().filter(value -> value != null)
+                .map(value -> clip(value, updateLimit)).toList();
+        int openingLimit = 560 + FIELDS.size() * updateLimit - updates.stream().mapToInt(String::length).sum();
         var selected = new ArrayList<String>();
-        if (!opening.isEmpty()) selected.add("Opening request: " + clip(String.join("\n", opening), 560));
-        for (String update : updates.subList(Math.max(0, updates.size() - MAX_UPDATES), updates.size())) {
-            selected.add("Later user instruction: " + clip(update, 145));
+        if (!opening.isEmpty()) selected.add("Opening request: " + clip(String.join("\n", opening), openingLimit));
+        for (String update : updates) {
+            selected.add("Later user instruction: " + update);
         }
         if (pending != null) selected.add("User-stated pending work: " + clip(pending, 105));
         if (selected.isEmpty()) return null;

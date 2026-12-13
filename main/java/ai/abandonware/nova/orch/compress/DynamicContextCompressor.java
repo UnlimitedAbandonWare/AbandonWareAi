@@ -231,6 +231,11 @@ public class DynamicContextCompressor {
     }
 
     public PromptContextComposition composeForPrompt(String query, List<Content> webDocs, List<Content> ragDocs) {
+        return composeForPrompt(query, webDocs, ragDocs, null);
+    }
+
+    public PromptContextComposition composeForPrompt(String query, List<Content> webDocs, List<Content> ragDocs,
+            com.example.lms.service.rag.graph.GeneralGraphScope scope) {
         int inputWebCount = sizeOf(webDocs);
         int inputRagCount = sizeOf(ragDocs);
         NovaOrchestrationProperties.RagCompressorProps cfg = props != null ? props.getRagCompressor() : null;
@@ -325,9 +330,17 @@ public class DynamicContextCompressor {
             int keepN = Math.min(total, Math.max(minKeep, maxKeep));
 
             List<ScoredContent> baselineSelected = selectBalanced(scored, keepN, inputWebCount > 0, inputRagCount > 0);
+            List<ScoredContent> graphSources = scopedGraphSources(scored, baselineSelected, scope);
+            baselineSelected = retainGraphSources(baselineSelected, graphSources, anchor, cfg);
             AnchorProbeHandler.Selection anchorProbe = anchorProbeHandler.select(scored, baselineSelected, cfg,
                     inputWebCount > 0, inputRagCount > 0);
             List<ScoredContent> selected = ensureRefuteCandidateSurvived(scored, anchorProbe.selected());
+            selected = retainGraphSources(selected, graphSources, anchor, cfg);
+            if (!graphSources.isEmpty()) {
+                TraceStore.put("prompt.context.composer.graphSourcesRequested", graphSources.size());
+                TraceStore.put("prompt.context.composer.graphSourcesInBaseline", graphSources.stream().filter(baselineSelected::contains).count());
+                TraceStore.put("prompt.context.composer.graphSourcesInSelection", graphSources.stream().filter(selected::contains).count());
+            }
             boolean anchorProbeApplied = anchorProbe.applied() && !anchorProbe.failSoft();
             List<Content> outWeb = new ArrayList<>();
             List<Content> outRag = new ArrayList<>();
@@ -878,6 +891,76 @@ public class DynamicContextCompressor {
         return "REFUTE".equalsIgnoreCase(direction);
     }
 
+    private static List<ScoredContent> scopedGraphSources(List<ScoredContent> scored, List<ScoredContent> baseline,
+            com.example.lms.service.rag.graph.GeneralGraphScope scope) {
+        if (scope == null || !scope.memoryEnabled()) return List.of();
+        var baselineSet = new HashSet<>(baseline);
+        var completePaths = new LinkedHashMap<String, List<ScoredContent>>();
+        var baselineEdges = new LinkedHashMap<String, List<ScoredContent>>();
+        for (var candidate : scored) {
+            if (!"rag".equals(candidate.bucket())) continue;
+            var metadata = metadataOf(candidate.content());
+            String witness = com.example.lms.service.rag.handler.SeededGraphWitness.verifiedJson(metadata, scope);
+            if (witness.isBlank()) continue;
+            int edges = com.example.lms.service.rag.handler.SeededGraphWitness.orderedEdgeCount(witness);
+            if (edges == 2) {
+                completePaths.computeIfAbsent(witness, ignored -> new ArrayList<>()).add(candidate);
+            } else if (edges == 1 && baselineSet.contains(candidate)) {
+                baselineEdges.computeIfAbsent(witness, ignored -> new ArrayList<>()).add(candidate);
+            }
+        }
+        if (completePaths.size() == 1) return distinctGraphSources(completePaths.values().iterator().next());
+        if (!completePaths.isEmpty()) return List.of();
+
+        // The fallback ranker already selected these independent originals.
+        // Protect one corroborated edge without boosting unrelated paths.
+        var pairs = baselineEdges.values().stream().map(DynamicContextCompressor::distinctGraphSources)
+                .filter(rows -> rows.size() == 2).limit(2).toList();
+        return pairs.size() == 1 ? pairs.get(0) : List.of();
+    }
+
+    private static List<ScoredContent> distinctGraphSources(List<ScoredContent> rows) {
+        var sources = new LinkedHashMap<String, ScoredContent>();
+        for (var row : rows) {
+            sources.putIfAbsent(value(metadataOf(row.content()), "sourceId"), row);
+            if (sources.size() == 2) break;
+        }
+        return List.copyOf(sources.values());
+    }
+
+    private static List<ScoredContent> retainGraphSources(List<ScoredContent> selected, List<ScoredContent> required,
+            String anchor, NovaOrchestrationProperties.RagCompressorProps cfg) {
+        if (required.isEmpty() || selected.containsAll(required)) return selected;
+        var retained = new ArrayList<>(selected);
+        int chars = retained.stream().mapToInt(row -> promptChars(row, anchor, cfg)).sum();
+        int charLimit = Math.max(chars, cfg.getTargetChars());
+        for (var source : required) {
+            if (retained.contains(source)) continue;
+            int sourceChars = promptChars(source, anchor, cfg);
+            int slot = retained.size() - 1;
+            for (; slot >= 0; slot--) {
+                var current = retained.get(slot);
+                if (!source.bucket().equals(current.bucket()) || required.contains(current)
+                        || isRefuteScoredCandidate(current)) continue;
+                int nextChars = chars - promptChars(current, anchor, cfg) + sourceChars;
+                if (nextChars > charLimit) continue;
+                retained.set(slot, source);
+                chars = nextChars;
+                break;
+            }
+            if (slot < 0) return selected;
+        }
+        return retained;
+    }
+
+    private static int promptChars(ScoredContent row, String anchor, NovaOrchestrationProperties.RagCompressorProps cfg) {
+        var content = row.content();
+        String text = textOf(content);
+        if (isAlreadyCompressed(content)) return text.length();
+        return trimEvidence(content, text, anchor, Math.max(80, cfg.getMaxCharsPerContent()),
+                Math.max(0, cfg.getAnchorWindowChars())).length();
+    }
+
     private static void addBestBucket(
             List<ScoredContent> scored,
             String bucket,
@@ -899,11 +982,15 @@ public class DynamicContextCompressor {
             String citation = strongCitationIdentifier(metadata);
             String sourceId = value(metadata, "sourceId");
             if (!citation.isBlank() || !sourceId.isBlank()) {
+                String ownerNamespace = value(metadata, "general_graph_owner_namespace");
+                String scopedAttachmentChunk = "attachment".equals(value(metadata, "source")) && !ownerNamespace.isBlank()
+                        ? value(metadata, "chunkId") : "";
                 var key = List.of(candidate.bucket(), citation, value(metadata, "source"), sourceId,
                         value(metadata, "sourceRevision"), value(metadata, "revision"), value(metadata, "locator"),
-                        value(metadata, "graphPath"), value(metadata, "kg_relation_kind"),
+                        value(metadata, "relation_direction").strip().toUpperCase(java.util.Locale.ROOT),
+                        scopedAttachmentChunk, value(metadata, "graphPath"), value(metadata, "kg_relation_kind"),
                         value(metadata, "lineStart"), value(metadata, "lineEnd"),
-                        value(metadata, "general_graph_owner_namespace"), value(metadata, "general_graph_session_id"),
+                        ownerNamespace, value(metadata, "general_graph_session_id"),
                         value(metadata, "general_graph_consent_epoch"), value(metadata, "general_graph_source_id"),
                         value(metadata, "general_graph_source_revision"));
                 // Even final punctuation can be part of a literal in the original source.

@@ -31,6 +31,7 @@ lines otherwise. Exit 0 ok . 2 usage/policy . 3 repo/env/timeout.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -53,7 +54,8 @@ DIFF_OUTPUT_BYTES = 8192
 COMPACT_DIFF_LIMIT = 29
 MAX_EXPERIENCE_COMMITS = 100
 EXPERIENCE_TRAILERS = ("Task-Id", "Failed-Approach", "Pattern", "Follow-Up",
-                       "Agent", "Acceptance")
+                       "Agent", "Acceptance", "Decision", "Report-Ref",
+                       "Metric-Delta")
 EXPERIENCE_VALUE_BYTES = 320
 EXPERIENCE_CREDENTIAL = re.compile(
     r"\b(?:set-cookie|cookie|authorization)[ \t]*[:=]"
@@ -89,7 +91,12 @@ def run_owned_capture(argv, *, timeout, cwd=None, env=None,
 
     # File-backed capture cannot deadlock on inherited pipes, even if Job
     # assignment is unavailable and the fallback cannot stop a descendant.
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+    with ExitStack() as captures:
+        try:
+            stdout = captures.enter_context(tempfile.TemporaryFile())
+            stderr = captures.enter_context(tempfile.TemporaryFile())
+        except OSError as exc:
+            raise Denied("git-capture-unavailable", 3, detail=type(exc).__name__) from None
         options.update(stdout=stdout, stderr=stderr, **headless_popen_kwargs(False))
         job = None
         try:
@@ -758,9 +765,13 @@ def cmd_index_lock(repo: Path, args, git_exe):
                     except OSError:
                         pass
         rows.append(row)
+    missing_count = sum(r.get("state") == "missing" for r in rows)
+    unresolved_count = sum(r.get("state") == "unresolved" for r in rows)
     payload = {"ok": True, "repo": str(repo),
                "worktreeCount": len(rows), "lockedCount": locked,
-               "healthy": locked == 0, "worktrees": rows}
+               "missingCount": missing_count, "unresolvedCount": unresolved_count,
+               "healthy": locked == 0 and missing_count == 0 and unresolved_count == 0,
+               "worktrees": rows}
     lines = ["%s%s locked=%s" % (r["worktree"],
                                  " (main)" if r["main"] else "", r["locked"])
              for r in rows]

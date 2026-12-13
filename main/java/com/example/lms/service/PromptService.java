@@ -21,7 +21,7 @@ public class PromptService {
     private final ConfigurationSettingRepository configurationRepository;
 
     // DB에 값이 없을 경우를 대비한 기본 프롬프트 (application.properties에서 주입)
-    @Value("${gpt.system.prompt}")
+    @Value("${gpt.system.prompt:}")
     private String defaultSystemPrompt;
 
     /**

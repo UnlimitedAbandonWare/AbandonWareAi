@@ -17,6 +17,7 @@ except ModuleNotFoundError:
     from awx_shared_state import Change, Conflict, apply_changes, plain_path, parse_config
 
 DEVICES = {'desktop', 'notebook', 'macmini', 'macbook'}
+RETIRED_STORE_NAMES = frozenset({'GROQ_API_KEY', 'CONVERSATE_GROQ_DAILY_USD', 'KAKAO_REST_API_KEY'})
 SECURITY_REASONS = {'secrets-access-evidence-needed', 'smb-client-security-evidence-needed',
     'device-enrollment-evidence-needed', 'smb-encryption-required', 'smb-firewall-evidence-needed',
     'smb-device-scope-unproven', 'client-encrypted-smb-unverified', 'client-device-not-enrolled',
@@ -109,7 +110,7 @@ class SecretStore:
         data = parse_config(raw, 'json') if raw else {'version': 1, 'values': {}, 'baselines': {}}
         if data.get('version') != 1 or not isinstance(data.get('values'), dict):
             raise Conflict('secret-store-invalid')
-        if not set(data['values']) <= self.names:
+        if not set(data['values']) <= (self.names | RETIRED_STORE_NAMES):
             raise Conflict('secret-store-name-outside-allowlist')
         for entry in data['values'].values():
             if not isinstance(entry, dict) or not isinstance(entry.get('value'), str):
@@ -153,7 +154,8 @@ class SecretStore:
 
     def references(self):
         _, data = self.read()
-        return {name: '.secrets/providers.json#/values/'+name for name in data['values']}
+        return {name: '.secrets/providers.json#/values/'+name for name in data['values']
+                if name in self.names and name not in RETIRED_STORE_NAMES}
 
     def save_discovery(self, device, discovery):
         if device not in DEVICES:
@@ -168,8 +170,10 @@ class SecretStore:
         _, data = self.read()
         result = dict(local)
         # Scoped child-only injection; never alter persistent environment or original .env.
+        # Keep existing retired entries in the store readable without re-enabling them.
         for name, entry in data['values'].items():
-            result[name] = entry['value']
+            if name in self.names and name not in RETIRED_STORE_NAMES:
+                result[name] = entry['value']
         return result
 
 

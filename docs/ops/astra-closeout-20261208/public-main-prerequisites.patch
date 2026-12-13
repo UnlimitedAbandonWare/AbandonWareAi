@@ -1,0 +1,481 @@
+diff --git a/main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java b/main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java
+index d8afd47..e91d942 100644
+--- a/main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java
++++ b/main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java
+@@ -80,6 +80,7 @@ public final class OpenAiResponsesChatModel implements ChatModel {
+     private final boolean typedRouterFailures;
+     private final String reasoningEffort;
+     private String oauthResponseLength;
++    private boolean elevatedOAuthReasoning;
+     private final Integer maxOutputTokens;
+     private final Supplier<String> oauthAccessToken;
+     private java.util.function.Consumer<LlmResponseTerminalException> oauthTerminalObserver = failure -> {};
+@@ -93,9 +94,16 @@ public final class OpenAiResponsesChatModel implements ChatModel {
+     public OpenAiResponsesChatModel(String baseUrl, String modelName, long timeoutMs,
+             Supplier<String> oauthAccessToken,
+             java.util.function.Consumer<LlmResponseTerminalException> terminalObserver, String responseLength) {
++        this(baseUrl, modelName, timeoutMs, oauthAccessToken, terminalObserver, responseLength, false);
++    }
++
++    public OpenAiResponsesChatModel(String baseUrl, String modelName, long timeoutMs,
++            Supplier<String> oauthAccessToken, java.util.function.Consumer<LlmResponseTerminalException> terminalObserver,
++            String responseLength, boolean elevatedReasoning) {
+         this(baseUrl, modelName, timeoutMs, oauthAccessToken);
+         this.oauthTerminalObserver = java.util.Objects.requireNonNull(terminalObserver);
+         this.oauthResponseLength = responseLength;
++        this.elevatedOAuthReasoning = elevatedReasoning;
+     }
+ 
+     /** OAuth transport; callers must supply a validated account binding. Bearers are never logged or cached. */
+@@ -402,7 +410,10 @@ public final class OpenAiResponsesChatModel implements ChatModel {
+             if (timeoutMs <= 0) throw oauthFailure("chatgpt_oauth_deadline_exhausted", LlmFailureClass.TIMEOUT_SOFT, null);
+             List<Map<String, Object>> input = responsesInput(messages);
+             Map<String, Object> payload = OpenAiEndpointCompatibility.chatGptResponsesPayload(
+-                    modelName, input, oauthResponseLength);
++                    modelName, input, oauthResponseLength, elevatedOAuthReasoning);
++            if (payload.get("reasoning") instanceof Map<?, ?> reasoning) {
++                TraceStore.put("chatgpt.oauth.generation.effortRequested", reasoning.get("effort"));
++            }
+             String access = oauthAccessToken.get();
+             if (ConfigValueGuards.isMissing(access))
+                 throw oauthFailure("chatgpt_oauth_credential_unavailable", LlmFailureClass.AUTH_MISSING, null);
+@@ -577,6 +588,10 @@ public final class OpenAiResponsesChatModel implements ChatModel {
+         TraceStore.put("chatgpt.oauth.options.effortEchoed", observedEffort);
+         TraceStore.put("chatgpt.oauth.options.verbosityEchoed", observedVerbosity);
+         TraceStore.put("chatgpt.oauth.options.completed", true);
++        if (oauthResponseLength != null) {
++            TraceStore.put("chatgpt.oauth.generation.effortSent", effort);
++            TraceStore.put("chatgpt.oauth.generation.effortEchoed", observedEffort);
++        }
+         com.example.lms.search.RequestTrace.emit("oauth.options", "accepted",
+                 "effort=" + effort + ";verbosity=" + verbosity + ";effortEchoed=" + observedEffort
+                         + ";verbosityEchoed=" + observedVerbosity + ";fallback=" + (dropped == null ? "none" : dropped));
+diff --git a/main/java/com/example/lms/config/LangChainConfig.java b/main/java/com/example/lms/config/LangChainConfig.java
+index 948d8c3..ae5cfb0 100644
+--- a/main/java/com/example/lms/config/LangChainConfig.java
++++ b/main/java/com/example/lms/config/LangChainConfig.java
+@@ -99,7 +99,7 @@ public class LangChainConfig {
+     // intentionally
+     // disallowed to enforce explicit configuration and avoid leaking secrets via
+     // env vars.
+-    @Value("${openai.api.key}")
++    @Value("${openai.api.key:}")
+     private String openAiKey;
+     @Value("${openai.chat.model:${llm.chat-model:gemma4:26b}}")
+     private String chatModelName;
+@@ -108,15 +108,6 @@ public class LangChainConfig {
+     @Value("${openai.timeout-seconds:60}")
+     private long openAiTimeoutSec;
+ 
+-    @Value("${pinecone.api.key}")
+-    private String pcKey;
+-    @Value("${pinecone.environment}")
+-    private String pcEnv;
+-    @Value("${pinecone.project.id}")
+-    private String pcProjectId;
+-    @Value("${pinecone.index.name}")
+-    private String pcIndex;
+-
+     @Value("${embedding.model:${pinecone.embedding-model:text-embedding-3-small}}")
+     private String embeddingModelName;
+ 
+diff --git a/main/java/com/example/lms/entity/TranslationMemory.java b/main/java/com/example/lms/entity/TranslationMemory.java
+index b0176a5..b8e4b21 100644
+--- a/main/java/com/example/lms/entity/TranslationMemory.java
++++ b/main/java/com/example/lms/entity/TranslationMemory.java
+@@ -141,7 +141,7 @@ private String memoryProfile;
+ 
+     /* ===== 상태 ===== */
+     @Enumerated(EnumType.ORDINAL)
+-    @Column(columnDefinition = "tinyint(1)", nullable = false)
++    @Column(nullable = false)
+     @Builder.Default
+     private MemoryStatus status = MemoryStatus.ACTIVE;
+ 
+diff --git a/main/resources/application.yml b/main/resources/application.yml
+index 9eeb547..070f9bb 100644
+--- a/main/resources/application.yml
++++ b/main/resources/application.yml
+@@ -951,3 +951,14 @@ nova:
+     vector:
+       # The Pinecone round trip on this profile can exceed the 800 ms default.
+       budget-ms: 2000
++
++# optional local defaults used by the README standalone startup
++pinecone:
++  index:
++    name: ${PINECONE_INDEX_NAME:}
++openai:
++  api:
++    url: ${OPENAI_API_URL:${llm.base-url-openai:https://api.openai.com/v1}}
++gpt:
++  system:
++    prompt: ${GPT_SYSTEM_PROMPT:${gpt.system.prompt.default:You are a helpful assistant.}}
+diff --git a/src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java b/src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java
+index 8af2f9d..420d603 100644
+--- a/src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java
++++ b/src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java
+@@ -20,24 +20,13 @@ class ConversateCueRoutingPolicyTest {
+         assertEquals("light",policy.reserve(demand(),Set.of()).choice().key());
+         assertEquals("light",policy.reserve(new ConversateCueRoutingPolicy.Demand(false,1,300,100,3000,.02),Set.of()).choice().key());
+     }
+-    @org.junit.jupiter.api.io.TempDir java.nio.file.Path proofDir;
+-    void verifyGroqFixture()throws Exception {
+-        routes.getModels().get("groq").setName("openai/gpt-oss-20b");
+-        var mapper=new com.fasterxml.jackson.databind.ObjectMapper();var proof=mapper.createObjectNode().put("plan","free")
+-            .put("verifiedAtMs",now).put("expiresAtMs",now+86400000).put("coordination","shared_ledger")
+-            .put("organizationHash","a".repeat(64)).put("keySha256",com.example.lms.agent.GroqFreeTierGuard.keyHash("synthetic-configured"));
+-        proof.putObject("limits").putObject("openai/gpt-oss-20b").put("rpm",30).put("rpd",1000).put("tpm",8000).put("tpd",200000);
+-        proof.put("ledgerPathSha256",com.example.lms.agent.GroqFreeTierGuard.ledgerPathHash("data/usage/groq-free-reservations.jsonl"));
+-        var path=proofDir.resolve("groq.json");java.nio.file.Files.writeString(path,mapper.writeValueAsString(proof));
+-        env.withProperty("groq.free-tier.evidence",path.toString());
+-    }
+-    @Test void groqNeverUsesUnverifiedOrPaidQuotaEvenWhenDollarLimitsAreDisabled() {
++    @Test void retiredGroqStaysIneligibleEvenWithFreshVerifiedQuota() {
+         route("groq",1,.15,.6,500);
+         routes.getModels().get("groq").setProvider("groq");
+         env.withProperty("conversate.cost.enforce-limits","false")
+                 .withProperty("conversate.cue.accounts.groq.observed-at-ms",""+now)
+                 .withProperty("conversate.cue.accounts.groq.verified-free-requests-remaining","1000");
+-        assertNull(policy().reserve(demand(),Set.of()), "Request-only snapshots do not prove plan, token quotas or shared accounting");
++        assertNull(policy().reserve(demand(),Set.of()), "A retired provider stays excluded regardless of configured free quota");
+     }
+     final LlmRouterProperties routes = new LlmRouterProperties();
+     final MockEnvironment env = new MockEnvironment().withProperty("FIXTURE_KEY", "synthetic-configured");
+@@ -159,16 +148,15 @@ class ConversateCueRoutingPolicyTest {
+         assertEquals(3,profile.getProperty("conversate.cue.routes.openai-balanced.quality",Integer.class));
+         assertEquals(0,profile.getProperty("conversate.cue.accounts.openai.observed-at-ms",Integer.class));
+     }
+-    @Test void primaryApisMeetQualityBeforeSecondaryApisAndFreshFreeQuotaCanChangeTheWinner()throws Exception{
++    @Test void freshFreeQuotaCanChangeTheWinnerAndRetiredProviderIsNeverFallback(){
+         route("openai",1,.2,1.2,1000);route("gemini",1,.3,2.5,800);route("groq",2,.15,.6,500);
+         routes.getModels().get("gemini").setProvider("gemini");routes.getModels().get("groq").setProvider("groq");
+         env.withProperty("gemini.gateway.purpose.router.enabled","true");
+-        verifyGroqFixture();
+         var hintDemand=new ConversateCueRoutingPolicy.Demand(false,1,300,100,6500,.02);
+         assertEquals("openai",policy().candidates(hintDemand,Set.of()).get(0).key());
+         env.withProperty("conversate.cue.accounts.gemini.observed-at-ms",""+now).withProperty("conversate.cue.accounts.gemini.verified-free-requests-remaining","1");
+         assertEquals("gemini",policy().candidates(hintDemand,Set.of()).get(0).key());
+-        assertEquals("groq",policy().candidates(hintDemand,Set.of("openai","gemini")).get(0).key());
++        assertTrue(policy().candidates(hintDemand,Set.of("openai","gemini")).isEmpty());
+     }
+     @Test void observationalModeIgnoresDollarBalancesButKeepsRequestLimitAndCooldown(){
+         route("a",1,.2,1.2,500);
+@@ -251,13 +239,12 @@ class ConversateCueRoutingPolicyTest {
+         assertEquals("openai",policy().candidates(hint,Set.of()).get(0).key());
+     }
+ 
+-    @Test void fastCheapGateDoesNotSpendPrimaryHintRoutesOnClassificationTimeouts()throws Exception{
+-        route("openai",1,.2,1.2,1000);route("groq",2,.15,.6,800);
+-        routes.getModels().get("groq").setProvider("groq");
+-        verifyGroqFixture();
++    @Test void fastCheapGateDoesNotSpendPrimaryHintRoutesOnClassificationTimeouts(){
++        route("openai",1,.2,1.2,1000);route("classifier-fixture",2,.15,.6,800);
++        routes.getModels().get("classifier-fixture").setProvider("anthropic");
+         var policy=policy();
+         var gate=policy.reserve(demand(),Set.of());
+-        assertEquals("groq",gate.choice().key());
++        assertEquals("classifier-fixture",gate.choice().key());
+         policy.complete(gate,true,900,"none",null);
+         var hint=policy.reserve(new ConversateCueRoutingPolicy.Demand(false,1,300,100,6500,.02),Set.of());
+         assertEquals("openai",hint.choice().key());
+diff --git a/src/test/java/com/example/lms/assist/NovaFocusServiceTest.java b/src/test/java/com/example/lms/assist/NovaFocusServiceTest.java
+index 46f4338..16bbd95 100644
+--- a/src/test/java/com/example/lms/assist/NovaFocusServiceTest.java
++++ b/src/test/java/com/example/lms/assist/NovaFocusServiceTest.java
+@@ -10,6 +10,9 @@ import static org.junit.jupiter.api.Assertions.*;
+ import static org.mockito.Mockito.*;
+ 
+ class NovaFocusServiceTest {
++    private static final com.fasterxml.jackson.databind.ObjectMapper JSON =
++            new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
++
+     @Test void sameOwnerSleepResumePreservesPairAndFencesOldEpochReceiptAndForeignOwner() throws Exception {
+         try(var f=new EpochFixture()){
+             doReturn(new NovaFocusAnswer.Result("answer",null)).when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+@@ -163,7 +166,7 @@ class NovaFocusServiceTest {
+         var server=com.sun.net.httpserver.HttpServer.create();
+         var workers=Executors.newCachedThreadPool();server.setExecutor(workers);
+         Process browser=null;
+-        java.nio.file.Files.write(artifacts.resolve(mode+"-bridge-progress.json"),NovaFocusModelSelectionTest.JSON.writeValueAsBytes(Map.of("requests",0,"accepted",List.of())));
++        java.nio.file.Files.write(artifacts.resolve(mode+"-bridge-progress.json"),JSON.writeValueAsBytes(Map.of("requests",0,"accepted",List.of())));
+         try(var f=new EpochFixture(typedAdapter(),"lens")){
+             var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
+             var d=NovaFocusSettings.defaults();
+@@ -186,7 +189,7 @@ class NovaFocusServiceTest {
+             assertEquals("lens",view.renderTarget());assertNotNull(view.forTarget("lens").renderReceiptTicket(),"real browser must receive receipt authority");
+             // Mirror the controller's existing immutable lens projection; keep all receipt identity fields.
+             server.createContext("/api/assist/display/lens/text",exchange->{
+-                try{byte[] body=NovaFocusModelSelectionTest.JSON.writeValueAsBytes(new DisplayConversateController.LensText("","",null,0,0,null,f.service.view(f.owner,"assist",1).forTarget("lens")));
++                try{byte[] body=JSON.writeValueAsBytes(new DisplayConversateController.LensText("","",null,0,0,null,f.service.view(f.owner,"assist",1).forTarget("lens")));
+                     exchange.getResponseHeaders().set("Content-Type","application/json");exchange.getResponseHeaders().set("Cache-Control","no-store");
+                     exchange.sendResponseHeaders(200,body.length);exchange.getResponseBody().write(body);
+                 }finally{exchange.close();}
+@@ -196,15 +199,15 @@ class NovaFocusServiceTest {
+                     byte[] raw=exchange.getRequestBody().readNBytes(8193);
+                     boolean ok=false;String event="invalid";
+                     if("POST".equals(exchange.getRequestMethod())&&raw.length<=8192){
+-                        var receipt=NovaFocusModelSelectionTest.JSON.readValue(raw,NovaFocusService.Receipt.class);
++                        var receipt=JSON.readValue(raw,NovaFocusService.Receipt.class);
+                         event=receipt.event();ok=f.service.rendered(receipt);
+                     }
+                     requests.incrementAndGet();int status=ok?200:409;statuses.add(status);if(ok)accepted.add(event);
+-                    byte[] body=NovaFocusModelSelectionTest.JSON.writeValueAsBytes(ok?Map.of("received",true):Map.of("error","focus_receipt_stale"));
++                    byte[] body=JSON.writeValueAsBytes(ok?Map.of("received",true):Map.of("error","focus_receipt_stale"));
+                     exchange.getResponseHeaders().set("Content-Type","application/json");exchange.getResponseHeaders().set("Cache-Control","no-store");
+                     exchange.getResponseHeaders().set("X-Test-Receipt-Accepted",Boolean.toString(ok));exchange.getResponseHeaders().set("X-Test-Reason-Code",ok?"none":"focus_receipt_stale");
+                     exchange.sendResponseHeaders(status,body.length);exchange.getResponseBody().write(body);
+-                    java.nio.file.Files.write(artifacts.resolve(mode+"-bridge-progress.json"),NovaFocusModelSelectionTest.JSON.writeValueAsBytes(Map.of("requests",requests.get(),"accepted",accepted,"httpStatuses",statuses)));
++                    java.nio.file.Files.write(artifacts.resolve(mode+"-bridge-progress.json"),JSON.writeValueAsBytes(Map.of("requests",requests.get(),"accepted",accepted,"httpStatuses",statuses)));
+                 }finally{exchange.close();}
+             });
+             String html="""
+@@ -245,7 +248,7 @@ class NovaFocusServiceTest {
+             var evidence=new LinkedHashMap<String,Object>();evidence.put("mode",mode);evidence.put("requestHash",snapshot.get("requestHash"));evidence.put("captureHash",snapshot.get("captureHash"));
+             evidence.put("epoch",snapshot.get("epoch"));evidence.put("stages",joined.stream().map(row->row.get("stage")).toList());evidence.put("receiptHttpStatuses",statuses);
+             evidence.put("receiptEventsAccepted",accepted);evidence.put("evidenceBoundary","real_edge_dom_same_service_synthetic_binding");evidence.put("hardwareRenderedObserved",false);evidence.put("providerWireObserved",false);
+-            java.nio.file.Files.write(artifacts.resolve(mode+"-service.json"),NovaFocusModelSelectionTest.JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(evidence));
++            java.nio.file.Files.write(artifacts.resolve(mode+"-service.json"),JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(evidence));
+             verify(f.answer,times(1)).answerResult(any(),any(),eq(image),eq("image/png"),any(),any(),any(),any());
+         }finally{
+             if(browser!=null&&browser.isAlive()){browser.descendants().forEach(ProcessHandle::destroy);browser.destroyForcibly();browser.waitFor(2,TimeUnit.SECONDS);}
+@@ -289,9 +292,9 @@ class NovaFocusServiceTest {
+             var d=NovaFocusSettings.defaults();
+             var settings=new NovaFocusSettings(true,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),d.wakeListenTimeoutMs(),
+                 d.presentation(),d.recallEnabled(),d.rememberFactsEnabled(),new NovaFocusSettings.Snapshot(true,"FOLD_REAR"));
+-            var settingsTree=(com.fasterxml.jackson.databind.node.ObjectNode)NovaFocusModelSelectionTest.JSON.valueToTree(settings);
+-            settingsTree.set("answerSelection",NovaFocusModelSelectionTest.JSON.readTree("{\"mode\":\"FIXED\",\"modelId\":\"gpt-5.6-sol\"}"));
+-            settings=NovaFocusModelSelectionTest.JSON.treeToValue(settingsTree,NovaFocusSettings.class);assertNull(settings.answerSelection().routing());
++            var settingsTree=(com.fasterxml.jackson.databind.node.ObjectNode)JSON.valueToTree(settings);
++            settingsTree.set("answerSelection",JSON.readTree("{\"mode\":\"FIXED\",\"modelId\":\"gpt-5.6-sol\"}"));
++            settings=JSON.treeToValue(settingsTree,NovaFocusSettings.class);assertNull(settings.answerSelection().routing());
+             when(f.history.settings(anyString(),anyString(),anyLong(),any())).thenReturn(new NovaFocusHistoryService.Settings(1,settings));
+             assertEquals(1,f.service.configure(f.owner,"assist",1,0,settings).settingsVersion());
+             var pixels=new java.awt.image.BufferedImage(32,32,java.awt.image.BufferedImage.TYPE_INT_RGB);
+@@ -678,11 +681,11 @@ class NovaFocusServiceTest {
+             try{
+                 f.ask(1,"first");assertTrue(started.await(3,TimeUnit.SECONDS));
+                 var before=f.service.view(f.owner,"assist",1);
+-                var tree=NovaFocusModelSelectionTest.JSON.valueToTree(NovaFocusSettings.defaults());
++                var tree=JSON.valueToTree(NovaFocusSettings.defaults());
+                 ((com.fasterxml.jackson.databind.node.ObjectNode)tree.path("presentation")).put("charIntervalMs",90);
+                 ((com.fasterxml.jackson.databind.node.ObjectNode)tree).put("answerLengthChars",480);
+-                ((com.fasterxml.jackson.databind.node.ObjectNode)tree).set("answerSelection",NovaFocusModelSelectionTest.JSON.readTree("{\"mode\":\"FIXED\",\"modelId\":\"fixture-model-b\"}"));
+-                var changed=NovaFocusModelSelectionTest.JSON.treeToValue(tree,NovaFocusSettings.class);
++                ((com.fasterxml.jackson.databind.node.ObjectNode)tree).set("answerSelection",JSON.readTree("{\"mode\":\"FIXED\",\"modelId\":\"fixture-model-b\"}"));
++                var changed=JSON.treeToValue(tree,NovaFocusSettings.class);
+                 when(f.history.settings(f.owner,"live",0,changed)).thenReturn(new NovaFocusHistoryService.Settings(1,changed));
+                 assertEquals(1,f.service.configure(f.owner,"assist",1,0,changed).settingsVersion());
+                 var saved=f.service.view(f.owner,"assist",1);
+@@ -865,9 +868,9 @@ class NovaFocusServiceTest {
+     }
+     @Test void acceptedInstructionAIsFrozenWhileNextTurnUsesSavedInstructionB() throws Exception {
+         try(var f=new EpochFixture()){
+-            var tree=(com.fasterxml.jackson.databind.node.ObjectNode)NovaFocusModelSelectionTest.JSON.valueToTree(NovaFocusSettings.defaults());
++            var tree=(com.fasterxml.jackson.databind.node.ObjectNode)JSON.valueToTree(NovaFocusSettings.defaults());
+             tree.put("answerInstruction","지침 A");tree.put("answerPreset","CUSTOM");
+-            var a=NovaFocusModelSelectionTest.JSON.treeToValue(tree,NovaFocusSettings.class);
++            var a=JSON.treeToValue(tree,NovaFocusSettings.class);
+             when(f.history.settings(f.owner,"live",0,a)).thenReturn(new NovaFocusHistoryService.Settings(1,a));
+             f.service.configure(f.owner,"assist",1,0,a);
+             var contexts=new java.util.concurrent.CopyOnWriteArrayList<NovaFocusHistoryService.Context>();
+@@ -876,7 +879,7 @@ class NovaFocusServiceTest {
+                 .when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+             try{
+                 f.ask(1,"first");assertTrue(entered.await(3,TimeUnit.SECONDS));
+-                tree.put("answerInstruction","지침 B");var b=NovaFocusModelSelectionTest.JSON.treeToValue(tree,NovaFocusSettings.class);
++                tree.put("answerInstruction","지침 B");var b=JSON.treeToValue(tree,NovaFocusSettings.class);
+                 when(f.history.settings(f.owner,"live",1,b)).thenReturn(new NovaFocusHistoryService.Settings(2,b));
+                 f.service.configure(f.owner,"assist",1,1,b);release.countDown();f.awaitAnswer(1);
+                 assertEquals("지침 A",contexts.get(0).answerInstruction());assertEquals(1,contexts.get(0).settingsVersion());
+diff --git a/src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java b/src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java
+index b63707c..ff569ca 100644
+--- a/src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java
++++ b/src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java
+@@ -128,12 +128,17 @@ class ConversationArchiveIngestServiceTest {
+ 
+     @Test
+     void longTechnicalDiscussionReachesVectorSubmission() throws Exception {
+-        assertHumanConversationSubmitted(ConversationNoiseClassifierCodeBoundaryTest.TECHNICAL_PROSE);
++        assertHumanConversationSubmitted("The concurrency review covered the package boundary, a Kotlin constructor, and the request cache. "
++                + "When the executor is overloaded, the fallback preserves the previous ranking and records the outcome. "
++                + "We should compare the generated reports after both builds and discuss whether the timeout is justified. "
++                + "The deployment checklist also calls for a second review of the database migration.");
+     }
+ 
+     @Test
+     void recurringArticleDiscussionReachesVectorSubmission() throws Exception {
+-        assertHumanConversationSubmitted(ConversationNoiseClassifierCodeBoundaryTest.ARTICLE_PROSE);
++        assertHumanConversationSubmitted("The city council's article described a library renovation and asked for public comments. "
++                + "The article noted that the original timeline had shifted after residents requested a reading room. "
++                + "We discussed the article after lunch and agreed that the article gave useful context without settling the budget question.");
+     }
+ 
+     private void assertHumanConversationSubmitted(String message) throws Exception {
+diff --git a/src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java b/src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java
+index 33ccdc4..a50a2cf 100644
+--- a/src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java
++++ b/src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java
+@@ -48,10 +48,18 @@ class BrainStateChatWorkflowAspectTest {
+                 var ref=new KgChunk.SourceRef("attachment:33333333-3333-3333-3333-333333333333",2);
+                 var method=BrainStateChatWorkflowAspect.class.getMethod("captureFinalized",GeneralGraphScope.class,Long.class,Long.class,java.util.List.class);
+                 method.invoke(aspect,scope,1L,2L,java.util.List.of(ref));
+-                verify(graph,never()).ingestAttachmentSource(any(),any());
++                verify(graph,never()).ingestAttachmentSource(any(),any(),any(),any());
+                 if(cancelled)budget.cancel();
+                 queued.get().run();
+-                verify(graph,times(cancelled?0:1)).ingestAttachmentSource(scope,ref);
++                var budgetCaptor=org.mockito.ArgumentCaptor.forClass(com.abandonware.ai.addons.budget.TimeBudget.class);
++                var allowedCaptor=org.mockito.ArgumentCaptor.forClass(java.util.function.BooleanSupplier.class);
++                verify(graph,times(cancelled?0:1)).ingestAttachmentSource(
++                        org.mockito.ArgumentMatchers.eq(scope),org.mockito.ArgumentMatchers.eq(ref),
++                        budgetCaptor.capture(),allowedCaptor.capture());
++                if(!cancelled){
++                    assertSame(budget,budgetCaptor.getValue());
++                    assertTrue(allowedCaptor.getValue().getAsBoolean());
++                }
+                 if(cancelled)org.mockito.Mockito.verifyNoInteractions(authority);
+             }finally{com.abandonware.ai.addons.budget.TimeBudgetContext.clear();TraceStore.clear();}
+         }
+diff --git a/src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java b/src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java
+index ad37b9f..c6532be 100644
+--- a/src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java
++++ b/src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java
+@@ -1,14 +1,26 @@
+ package service.onnx;
+ 
++import com.abandonware.ai.addons.config.AddonsProperties;
++import com.abandonware.ai.addons.onnx.OnnxSemaphoreGate;
+ import com.example.lms.search.TraceStore;
++import com.example.lms.service.onnx.OnnxCrossEncoderReranker;
++import com.example.lms.service.onnx.OnnxRuntimeService;
++import dev.langchain4j.rag.content.Content;
+ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.Test;
++import org.springframework.test.util.ReflectionTestUtils;
+ 
+-import java.lang.reflect.Field;
+ import java.util.List;
+ import java.util.concurrent.Semaphore;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyString;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
+ 
+ class OnnxCrossEncoderRerankerTest {
+ 
+@@ -19,25 +31,32 @@ class OnnxCrossEncoderRerankerTest {
+     }
+ 
+     @Test
+-    void interruptedAcquireDoesNotLeakPermitAndLeavesBreadcrumb() throws Exception {
+-        OnnxCrossEncoderReranker reranker = new OnnxCrossEncoderReranker();
+-        Semaphore limiter = limiter(reranker);
++    void interruptedAcquireKeepsRankedFallbackAndDoesNotLeakPermit() {
++        AddonsProperties props = new AddonsProperties();
++        props.getOnnx().setMaxConcurrent(1);
++        OnnxSemaphoreGate gate = new OnnxSemaphoreGate(props);
++        Semaphore limiter = (Semaphore) ReflectionTestUtils.getField(gate, "sem");
++        OnnxRuntimeService runtime = mock(OnnxRuntimeService.class);
++        when(runtime.available()).thenReturn(true);
++        OnnxCrossEncoderReranker reranker = new OnnxCrossEncoderReranker(runtime);
++        ReflectionTestUtils.setField(reranker, "enabled", true);
++        ReflectionTestUtils.setField(reranker, "onnxGate", gate);
++        Content first = Content.from("first");
++        Content second = Content.from("second");
+         assertEquals(1, limiter.availablePermits());
+ 
+         Thread.currentThread().interrupt();
+-        List<String> result = reranker.rerank("query", List.of("a", "b"), ignored -> 1.0d, 1);
++        List<Content> result = reranker.rerank("query", List.of(first, second), 1);
+ 
+-        assertEquals(List.of("a", "b"), result);
++        assertEquals(List.of(first), result);
+         assertEquals(1, limiter.availablePermits());
+-        assertEquals("limiter.acquire", TraceStore.get("onnx.reranker.suppressed.stage"));
+-        assertEquals("InterruptedException", TraceStore.get("onnx.reranker.suppressed.errorType"));
+-        assertEquals(true, TraceStore.get("onnx.reranker.suppressed.limiter.acquire"));
+-        assertEquals(true, TraceStore.get("onnx.reranker.fallbackUsed"));
+-    }
+-
+-    private static Semaphore limiter(OnnxCrossEncoderReranker reranker) throws Exception {
+-        Field field = OnnxCrossEncoderReranker.class.getDeclaredField("limiter");
+-        field.setAccessible(true);
+-        return (Semaphore) field.get(reranker);
++        assertTrue(Thread.currentThread().isInterrupted());
++        assertEquals(true, TraceStore.get("rerank.onnx.gate.suppressed"));
++        assertEquals("tryAcquire.interrupted", TraceStore.get("rerank.onnx.gate.suppressed.stage"));
++        assertEquals("cancelled", TraceStore.get("rerank.onnx.gate.suppressed.errorClass"));
++        assertTrue(String.valueOf(TraceStore.get("rerank.skip")).contains("onnx:gate"));
++        verify(runtime).available();
++        verify(runtime, never()).scorePair(anyString(), anyString());
++        verify(runtime, never()).predict(any(), any());
+     }
+ }
+diff --git a/src/test/java/service/rag/concurrency/SemaphoreGateTest.java b/src/test/java/service/rag/concurrency/SemaphoreGateTest.java
+index 878eae0..4e8d723 100644
+--- a/src/test/java/service/rag/concurrency/SemaphoreGateTest.java
++++ b/src/test/java/service/rag/concurrency/SemaphoreGateTest.java
+@@ -1,10 +1,13 @@
+ package service.rag.concurrency;
+ 
++import com.abandonware.ai.addons.config.AddonsProperties;
++import com.abandonware.ai.addons.onnx.OnnxSemaphoreGate;
+ import com.example.lms.search.TraceStore;
+ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.Test;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ class SemaphoreGateTest {
+ 
+@@ -16,15 +19,20 @@ class SemaphoreGateTest {
+ 
+     @Test
+     void interruptedAcquireLeavesBreadcrumbAndUsesFallback() {
+-        SemaphoreGate gate = new SemaphoreGate(1);
++        var props = new AddonsProperties();
++        props.getOnnx().setMaxConcurrent(1);
++        props.getOnnx().setQueueWaitMs(25);
++        var gate = new OnnxSemaphoreGate(props);
+         Thread.currentThread().interrupt();
+ 
+-        String result = gate.tryWithPermit(() -> "critical", () -> "fallback", 25);
++        String result = gate.withPermit(() -> "critical", () -> "fallback");
+ 
+         assertEquals("fallback", result);
+-        assertEquals("tryAcquire", TraceStore.get("reranker.semaphore.suppressed.stage"));
+-        assertEquals("InterruptedException", TraceStore.get("reranker.semaphore.suppressed.errorType"));
+-        assertEquals(true, TraceStore.get("reranker.semaphore.suppressed.tryAcquire"));
+-        assertEquals(25, TraceStore.get("reranker.semaphore.timeoutMs"));
++        assertEquals("tryAcquire.interrupted", TraceStore.get("rerank.onnx.gate.suppressed.stage"));
++        assertEquals("cancelled", TraceStore.get("rerank.onnx.gate.suppressed.errorClass"));
++        assertEquals(true, TraceStore.get("rerank.onnx.gate.suppressed"));
++        assertTrue(Thread.currentThread().isInterrupted());
++        Thread.interrupted();
++        assertEquals("critical", gate.withPermit(() -> "critical", () -> "fallback"));
+     }
+ }
+diff --git a/src/test/js/chat-evidence-rail-replace.test.cjs b/src/test/js/chat-evidence-rail-replace.test.cjs
+index 205d48d..c4c0a35 100644
+--- a/src/test/js/chat-evidence-rail-replace.test.cjs
++++ b/src/test/js/chat-evidence-rail-replace.test.cjs
+@@ -119,10 +119,10 @@ const driverSrc = realCode + '\n' +
+ '  holder.dataset.signature = sig; holder.dataset.count = String(count);\n' +
+ '  return mountEvidenceRail(holder, target, count > 0 ? [{ title: "x" }] : []);\n' +
+ '};\n' +
+-'globalThis.__render = (target, items) => renderEvidenceRail(items, target, { answerMode: "streamed", model: "m" });\n';
++'globalThis.__render = (target, items) => renderEvidenceRail(items, target, { answerMode: "streamed", model: "m", citedMarkers: new Set() });\n';
+ 
+ function setup() {
+-  const context = vm.createContext({ console, Set, Array, Number, String, Boolean, Object, Math, JSON });
++  const context = vm.createContext({ window: {}, console, Set, Array, Number, String, Boolean, Object, Math, JSON });
+   vm.runInContext(driverSrc, context);
+   return context;
+ }

@@ -1,16 +1,40 @@
 package com.example.lms.api;
 
+import com.example.lms.assist.JevDecisionAdvisor;
+import com.example.lms.domain.ChatSession;
+import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.dto.ChatResponseDto;
 import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.WebSearchProvider;
+import com.example.lms.service.ChatHistoryService;
+import com.example.lms.service.ChatResult;
+import com.example.lms.service.ChatService;
+import com.example.lms.service.ChatWorkflow;
+import com.example.lms.service.NaverSearchService;
 import com.example.lms.service.NoEvidenceChatFallback;
+import com.example.lms.service.SettingsService;
+import com.example.lms.service.chat.ChatRunRegistry;
+import com.example.lms.service.disambiguation.QueryDisambiguationService;
+import com.example.lms.service.guard.GuardContextHolder;
+import com.example.lms.web.ClientOwnerKeyResolver;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.model.chat.ChatModel;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -234,6 +258,16 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
+    void factModeHonorsInternalOnlyRetrievalOnThePublicSurface() {
+        ChatRequestDto dto = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
+                .message("이 홈페이지에서는 GraphRAG가 어떻게 작동해?").mode("FACT").searchMode(SearchMode.AUTO).build());
+        assertTrue(dto.isUseWebSearch());
+        assertFalse(controller.decidePublicWebSearch(dto, SearchMode.AUTO, true, 6));
+        assertEquals("GRAPH_RAG", TraceStore.get("rag.dynamic.route"));
+        assertEquals("internal_only_rag_scope", TraceStore.get("chat.search.light.reason"));
+    }
+
+    @Test
     void forcedSearchCannotBypassExplicitWebBlock() {
         var request = ChatRequestDto.builder().message("재귀 함수가 뭐야?").searchMode(SearchMode.FORCE_DEEP).build();
         assertEquals(SearchMode.FORCE_DEEP, ChatApiController.applyAutomaticSearch(request).getSearchMode());
@@ -285,5 +319,178 @@ class ChatApiControllerDynamicRoutingTest {
                 .build());
         assertTrue(verifiedFactQuestion.isUseWebSearch());
         assertTrue(controller.decidePublicWebSearch(verifiedFactQuestion, SearchMode.AUTO, true, 5));
+    }
+
+    @Test
+    void ordinaryAutoDirectDoesNotStartPrefetchOrAuxiliaryModel() {
+        try (var forced = new RoutingFixture(); var research = new RoutingFixture();
+             var greeting = new RoutingFixture(); var direct = new RoutingFixture()) {
+            forced.send("What are the Atlas telescope specifications?", SearchMode.FORCE_LIGHT, true);
+            verify(forced.search).searchWithTrace(anyString(), anyInt());
+            research.send("What are the latest Atlas telescope specifications?", SearchMode.AUTO, true);
+            verify(research.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+
+            var mainModel = mock(ChatModel.class);
+            var disambiguator = mock(QueryDisambiguationService.class);
+            var workflow = mock(ChatWorkflow.class, CALLS_REAL_METHODS);
+            ReflectionTestUtils.setField(workflow, "chatModel", mainModel);
+            ReflectionTestUtils.setField(workflow, "disambiguationService", disambiguator);
+            var realChat = new ChatService(workflow);
+            when(greeting.chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(
+                    call -> realChat.continueChat(call.getArgument(0), call.getArgument(1)));
+            assertEquals("local:social", greeting.send("Hello!", SearchMode.AUTO, true).getModelUsed());
+            verifyNoInteractions(greeting.search, greeting.auxiliary, disambiguator, mainModel);
+
+            direct.send("What is 17 * 24?", SearchMode.AUTO, true);
+            assertAll(
+                    () -> verifyNoInteractions(direct.search),
+                    () -> verifyNoInteractions(direct.auxiliary),
+                    () -> verify(direct.chat, atMostOnce()).continueChat(any(ChatRequestDto.class), any()));
+        }
+    }
+
+    @Test
+    void equivalentRefinementReusesOneScopedPrefetch() {
+        String original = "Atlas telescope specifications site:observatory.example";
+        String equivalent = "Atlas telescope specifications? site:observatory.example";
+        assertEquals(2, scopedPrefetchCalls("Atlas telescope specifications",
+                "Atlas telescope specifications site:manufacturer.example", () -> {}));
+        assertEquals(2, scopedPrefetchCalls(original, original,
+                () -> GuardContextHolder.getOrDefault().setOfficialOnly(true)));
+        assertEquals(2, scopedPrefetchCalls(original, original,
+                () -> GuardContextHolder.getOrDefault().setDomainProfile("fixture-domain")));
+        assertEquals(1, scopedPrefetchCalls(original, equivalent, () -> {}),
+                "Punctuation-only refinement within the same site scope must reuse the located prefetch");
+        assertEquals(1, scopedPrefetchCalls(original,
+                "Atlas telescope specifications. site:observatory.example", () -> {}));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "Rust assert! site:doc.rust-lang.org | Rust assert site:doc.rust-lang.org",
+            "Rust result? site:doc.rust-lang.org | Rust result site:doc.rust-lang.org",
+            "Rust io result? site:doc.rust-lang.org | Rust io result site:doc.rust-lang.org",
+            "C++ memory order site:cppreference.example | C memory order site:cppreference.example",
+            "C# span site:learn.example | C span site:learn.example"
+    })
+    void syntaxBearingRefinementRequiresFreshScopedSearch(String original, String refinement) {
+        assertEquals(2, scopedPrefetchCalls(original, refinement, () -> {}, "query_mismatch"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"。", "？", "！", " !", " ?", " ."})
+    void sentencePunctuationKeepsPrefetchIdentityBeforeSiteOrEnd(String punctuation) {
+        String query = "Atlas telescope specifications";
+        String site = " (site:observatory.example)";
+        assertTrue(ChatApiController.prefetchQueryIdentityMatches(query + punctuation, query));
+        assertTrue(ChatApiController.prefetchQueryIdentityMatches(query + punctuation + site, query + site));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "Rust vec! | Rust vec",
+            "Rust println! | Rust println",
+            "Rust format! | Rust format",
+            "release 1.0.1 | release 101",
+            "runtime .NET | runtime NET",
+            "runtime node.js | runtime nodejs",
+            "operator !flag | operator flag",
+            "compare != | compare =",
+            "publisher in U.S. | publisher in U.S",
+            "consult Dr. | consult Dr",
+            "specifications? | specifications",
+            "Rust result? | Rust result",
+            "Rust io result? | Rust io result"
+    })
+    void syntaxBearingPunctuationRemainsInPrefetchIdentity(String original, String refinement) {
+        assertFalse(ChatApiController.prefetchQueryIdentityMatches(original, refinement));
+    }
+
+    private static long scopedPrefetchCalls(String original, String refinement, Runnable adjustScope) {
+        return scopedPrefetchCalls(original, refinement, adjustScope, null);
+    }
+
+    private static long scopedPrefetchCalls(String original, String refinement, Runnable adjustScope,
+                                            String expectedMismatchReason) {
+        try (var fixture = new RoutingFixture()) {
+            when(fixture.chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+                Function<String, List<String>> supplier = call.getArgument(1);
+                adjustScope.run();
+                var snippets = supplier.apply(refinement);
+                if (expectedMismatchReason != null) {
+                    assertEquals(expectedMismatchReason, TraceStore.get("chatApi.web.prefetch.mismatchReason"));
+                }
+                assertEquals(RoutingFixture.snippetsFor(refinement), snippets,
+                        () -> "Unexpected evidence after prefetch decision "
+                                + TraceStore.get("chatApi.web.prefetch.decision"));
+                return ChatResult.of("fixture answer", "fixture-model", false);
+            });
+            fixture.send(original, SearchMode.FORCE_LIGHT, false);
+            verify(fixture.search).searchWithTrace(anyString(), anyInt());
+            return mockingDetails(fixture.search).getInvocations().stream()
+                    .filter(invocation -> List.of("search", "searchWithTrace").contains(invocation.getMethod().getName()))
+                    .count();
+        }
+    }
+
+    private static final class RoutingFixture implements AutoCloseable {
+        private static final String OWNER = "00000000-0000-0000-0000-000000000004";
+        private static List<String> snippetsFor(String query) {
+            int scopeStart = query.indexOf("site:");
+            String domain = scopeStart < 0 ? "observatory.example"
+                    : query.substring(scopeStart + "site:".length()).split("\\s+", 2)[0];
+            return List.of("Atlas telescope specifications\nURL: https://" + domain + "/atlas");
+        }
+        private final ChatService chat = mock(ChatService.class);
+        private final WebSearchProvider search = mock(WebSearchProvider.class);
+        private final JevDecisionAdvisor auxiliary = mock(JevDecisionAdvisor.class);
+        private final ChatRunRegistry registry = new ChatRunRegistry();
+        private final ChatApiController controller;
+
+        private RoutingFixture() {
+            var history = mock(ChatHistoryService.class);
+            var settings = mock(SettingsService.class);
+            var owners = mock(ClientOwnerKeyResolver.class);
+            ReflectionTestUtils.setField(registry, "replayCapacity", 32);
+            ReflectionTestUtils.setField(registry, "ttlSeconds", 60);
+            controller = new ChatApiController(history, chat, null, settings, null, search,
+                    null, null, null, null, null, null, null, null, null, null,
+                    new ObjectMapper(), null, registry, owners);
+            ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", mock(PublicRequestBudgetGuard.class));
+            ReflectionTestUtils.setField(controller, "jevDecisionAdvisor", auxiliary);
+
+            when(settings.getAllSettings()).thenReturn(Map.of());
+            when(settings.getChatAdminOverrides()).thenReturn(Map.of());
+            when(owners.ownerKey()).thenReturn(OWNER);
+            var session = new ChatSession("routing fixture", OWNER, "ANON");
+            session.setId(42L);
+            when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
+            when(history.getSessionForRequest(42L)).thenReturn(session);
+            when(history.appendMessageReturningId(eq(42L), eq("assistant"), anyString())).thenReturn(43L);
+            when(chat.continueChat(any(ChatRequestDto.class), any()))
+                    .thenReturn(ChatResult.of("fixture answer", "fixture-model", false));
+            when(search.searchWithTrace(anyString(), anyInt()))
+                    .thenAnswer(call -> new NaverSearchService.SearchResult(snippetsFor(call.getArgument(0)), null));
+            when(search.search(anyString(), anyInt())).thenAnswer(call -> snippetsFor(call.getArgument(0)));
+        }
+
+        private ChatResponseDto send(String query, SearchMode searchMode, boolean publicSurface) {
+            TraceStore.clear();
+            GuardContextHolder.clear();
+            var request = new MockHttpServletRequest("POST", "/api/chat/sync");
+            if (publicSurface) request.addHeader("X-Awx-Chat-Surface", "chat");
+            var dto = ChatRequestDto.builder().message(query).executionMode(ExecutionMode.AUTO)
+                    .searchMode(searchMode).webTopK(3);
+            if (!publicSurface) dto.useWebSearch(true).useRag(false);
+            var response = controller.chatSync(dto.build(), null, request);
+            assertEquals(HttpStatus.OK, response.getStatusCode());
+            return response.getBody();
+        }
+
+        @Override
+        public void close() {
+            ReflectionTestUtils.invokeMethod(registry, "shutdown");
+            GuardContextHolder.clear();
+        }
     }
 }

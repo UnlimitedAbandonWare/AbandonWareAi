@@ -439,6 +439,37 @@ function attributeTrail(node) {
   return rows.join("\n");
 }
 
+test("linked markers bind to a document, never to a different hash-routed document", () => {
+  const source = "https://docs.example.org/guide";
+  for (const [suffix, cited] of [["#overview", true], ["#/other", false], ["#!other", false], ["#%2Fother", false]]) {
+    const doc = createDocument();
+    const graph = create({ document: doc });
+    const { answer, body } = addAnswer(doc, "");
+    const anchor = doc.createElement("a");
+    anchor.textContent = "W1";
+    anchor.setAttribute("href", source + suffix);
+    body.appendChild(anchor);
+    const [row] = finalizeEvidence(graph, answer, [{ marker: "W1", title: "Guide", source }], "").sources;
+    assert.equal(row.cited, cited, suffix);
+    assert.equal(row.url, source);
+  }
+});
+
+test("a plain-render fallback cannot turn Markdown link or code syntax into a citation", () => {
+  for (const mode of ["no-body", "text-body", "no-walker"]) {
+    for (const [raw, cited] of [["A claim [W1].", true], ["See [W1](https://docs.example.org/other).", false],
+      ["A literal `[W1]`.", false], ["    [W1]\n", false], ["\\[W1]", false]]) {
+      const doc = createDocument();
+      const graph = create({ document: doc });
+      const { answer, body } = addAnswer(doc, raw);
+      if (mode === "no-body") body.className = "";
+      if (mode === "no-walker") doc.createTreeWalker = undefined;
+      const [row] = finalizeEvidence(graph, answer, [{ marker: "W1", title: "Guide", source: "https://docs.example.org/guide" }], raw).sources;
+      assert.equal(row.cited, cited, mode + ": " + raw);
+    }
+  }
+});
+
 test("projection preserves source identity and citation semantics without pseudo-probabilities", () => {
   const doc = createDocument();
   const graph = create({ document: doc });

@@ -282,6 +282,24 @@ class TestGrokTelegramVibe(unittest.TestCase):
         self.assertEqual(result["start_exit"], None)
         self.assertEqual(result["owned_instance"], None)
 
+    def test_autolearn_report_health_defaults_off_and_reads_persisted_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "autolearn-monitor-settings.json"
+            missing = gtv.autolearn_report_health(cfg)
+            self.assertFalse(missing["settings_present"])
+            self.assertFalse(missing["periodic_report_enabled"])
+            self.assertEqual(missing["default_periodic_report"], "off")
+            self.assertEqual(missing["dot_risk_owner"], "agy_dot_risk_guard")
+
+            cfg.write_text(json.dumps({"enabled": True, "periodicReportEnabled": False}), encoding="utf-8")
+            disabled = gtv.autolearn_report_health(cfg)
+            self.assertTrue(disabled["settings_present"])
+            self.assertFalse(disabled["periodic_report_enabled"])
+
+            cfg.write_text(json.dumps({"enabled": True, "periodicReportEnabled": True}), encoding="utf-8")
+            active = gtv.autolearn_report_health(cfg)
+            self.assertTrue(active["periodic_report_enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

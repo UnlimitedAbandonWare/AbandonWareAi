@@ -206,9 +206,9 @@ public class G2AgentAnswerPipeline {
         boolean nonG2Surface = surface != null
                 && surface.kind() != com.example.lms.device.DeviceSurfaceKind.EVEN_G2;
         int answerMaxChars = (nonG2Surface && surface.maxPreferredChars() > 0)
-                ? Math.max(baseMaxChars, surface.maxPreferredChars()) : baseMaxChars;
+                ? surface.maxPreferredChars() : baseMaxChars;
         int effectiveMaxLines = (nonG2Surface && surface.maxPreferredLines() > 0)
-                ? Math.max(maxLines, surface.maxPreferredLines()) : maxLines;
+                ? surface.maxPreferredLines() : maxLines;
         boolean richSurface = nonG2Surface && (surface.allowUrls() || surface.supportsRichMarkdown());
         G2AnswerBudget budget = G2AnswerBudget.start(clock);
         long deadline = started + Math.min(Duration.ofSeconds(24).toNanos(), budget.remaining().toNanos());
@@ -220,7 +220,7 @@ public class G2AgentAnswerPipeline {
         boolean connectionProbe = CONNECTION_PROBE.equals(admitted.getMessage());
         boolean search = !connectionProbe && shouldSearch(admitted);
         if (!connectionProbe && !search && !richSurface) {
-            Result fast = fastAnswer(admitted, started, deadline, answerMaxChars);
+            Result fast = fastAnswer(admitted, started, deadline, answerMaxChars, effectiveMaxLines);
             if (fast != null) return fast;
         }
         long evidenceStarted = System.nanoTime();
@@ -290,7 +290,7 @@ public class G2AgentAnswerPipeline {
     }
 
     /** The fast contract is stateless; keep conversation turns on the existing history-aware path. */
-    private Result fastAnswer(ChatRequestDto admitted, long started, long deadline, int answerMaxChars) {
+    private Result fastAnswer(ChatRequestDto admitted, long started, long deadline, int answerMaxChars, int effectiveMaxLines) {
         if (fastAgentRegistration == null || !fastAgentRegistration.isAvailable()
                 || (admitted.getHistory() != null && !admitted.getHistory().isEmpty())
                 || Thread.currentThread().isInterrupted()) return null;
@@ -300,7 +300,7 @@ public class G2AgentAnswerPipeline {
         Future<Result> task = null;
         try {
             task = fastWorkers.submit(ContextPropagation.wrapCallable(
-                    () -> invokeFast(admitted, started, fastDeadline, answerMaxChars)));
+                    () -> invokeFast(admitted, started, fastDeadline, answerMaxChars, effectiveMaxLines)));
             return task.get(Math.max(1, fastDeadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -313,7 +313,7 @@ public class G2AgentAnswerPipeline {
         }
     }
 
-    private Result invokeFast(ChatRequestDto admitted, long started, long deadline, int answerMaxChars)
+    private Result invokeFast(ChatRequestDto admitted, long started, long deadline, int answerMaxChars, int effectiveMaxLines)
             throws ReflectiveOperationException {
         TimeBudget previous = TimeBudgetContext.scopedBudget();
         insideFastAnswer.set(Boolean.TRUE);
@@ -322,7 +322,7 @@ public class G2AgentAnswerPipeline {
             G2FastAgentRegistration.Answer answer = fastAgentRegistration.answer(admitted.getMessage());
             if (answer == null) return null;
             String content = G2SentencePolisher.format(redact(answer.content()),
-                    outputPolishMode, answerMaxChars, maxLines);
+                    outputPolishMode, answerMaxChars, effectiveMaxLines);
             if (content == null || content.isBlank()) return null;
             long elapsed = millisSince(started);
             return new Result(content, List.of(), Map.of("web", 0, "graph", 0),

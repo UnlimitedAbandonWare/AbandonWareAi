@@ -15,6 +15,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agy_native_policy import native_model_excluded
+
 try:
     from devin_free_model_policy import (MANAGED_MODEL_FAMILIES, managed_cached_free_models,
                                          managed_candidate_models, managed_model_id, select_model)
@@ -319,6 +321,8 @@ def score_candidate_tool(candidate: dict, task: dict | None = None, history: dic
     cand = _normalize_candidate(candidate)
     status = str(cand.get("probe_status") or "not_probed").lower()
     cid = cand["id"]
+    if native_model_excluded(cid, f"agy:{cid}", str(cand.get("model") or ""), str(cand.get("provider") or "")):
+        return (-1000.0, False, "neon_policy_excluded")
     if status in NON_RETRYABLE_STATUSES:
         return (-1000.0, False, f"non_retryable_{status}")
     if status in UNAVAILABLE_STATUSES or cand.get("configured") is False:
@@ -368,7 +372,13 @@ def assess_sol_escalation(task: dict, diff: str, queue_state: dict | None = None
     if int(task.get("repeatedFailures") or 0) >= 2:
         role = role or "sol-verifier"
         reasons.append("repeated_worker_failures")
-    return {"escalate": bool(role), "model": "gpt-6.2-sol" if role else None, "role": role, "reasons": reasons}
+    return {
+        "escalate": bool(role),
+        "model": "gpt-6.2-sol" if role else None,
+        "provider": "openai" if role else None,
+        "role": role,
+        "reasons": reasons,
+    }
 
 
 def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None = None, history: dict | None = None) -> dict:
@@ -396,6 +406,8 @@ def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None =
             row["positiveEvidenceRefs"] = positive["positiveEvidenceRefs"]
         if cand.get("provider"):
             row["provider"] = cand["provider"]
+        if cand.get("model"):
+            row["model"] = cand["model"]
         if eligible:
             eligible_rows.append(row)
         else:
@@ -416,23 +428,75 @@ def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None =
     }
 
 
-def next_fallback_tool(route_plan: dict, failed_tool: str, failure_kind: str = "error") -> dict:
-    """Automatically advance to the next eligible fallback without looping or retrying 401/403/429."""
+def next_fallback_tool(
+    route_plan: dict,
+    failed_tool: str,
+    failure_kind: str = "error",
+    *,
+    attempted_tools: set[str] | list[str] | tuple[str, ...] | None = None,
+    blocked_providers: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    """Automatically advance forward along the route chain without cycling, returning to stopped providers, or retrying 401/403/429."""
     kind = str(failure_kind or "error").lower()
     non_retryable = kind in NON_RETRYABLE_STATUSES or any(c in kind for c in ("401", "403", "429"))
-    failed_prov = None
-    primary = route_plan.get("primary") or {}
-    if primary.get("id") == failed_tool:
-        failed_prov = primary.get("provider")
-    for cand in route_plan.get("fallbackChain") or []:
-        if cand.get("id") == failed_tool:
+    chain: list[dict] = []
+    primary = route_plan.get("primary")
+    if isinstance(primary, dict) and primary.get("id"):
+        chain.append(primary)
+    chain.extend(c for c in (route_plan.get("fallbackChain") or []) if isinstance(c, dict) and c.get("id"))
+
+    attempted = {str(t) for t in (route_plan.get("_attemptedTools") or ()) if str(t)}
+    attempted.update(str(t) for t in (attempted_tools or ()) if str(t))
+    if failed_tool:
+        attempted.add(str(failed_tool))
+
+    stopped_provs = {str(p).lower() for p in (route_plan.get("_stoppedProviders") or ()) if str(p)}
+    stopped_provs.update(str(p).lower() for p in (blocked_providers or ()) if str(p))
+    for entry in [*chain, *(route_plan.get("blockedCandidates") or [])]:
+        if not isinstance(entry, dict) or not entry.get("provider"):
             continue
-        if non_retryable and failed_prov and cand.get("provider") == failed_prov:
+        p_st = str(entry.get("probe_status") or entry.get("skipReason") or "").lower()
+        if p_st in NON_RETRYABLE_STATUSES or any(c in p_st for c in ("401", "403", "429", "non_retryable")):
+            stopped_provs.add(str(entry["provider"]).lower())
+
+    failed_idx = -1
+    failed_prov = None
+    for idx, entry in enumerate(chain):
+        if str(entry.get("id") or "") == str(failed_tool or ""):
+            failed_idx = idx
+            failed_prov = entry.get("provider")
+            break
+    if non_retryable and failed_prov:
+        stopped_provs.add(str(failed_prov).lower())
+
+    route_plan["_attemptedTools"] = sorted(attempted)
+    if stopped_provs:
+        route_plan["_stoppedProviders"] = sorted(stopped_provs)
+
+    tail = chain[failed_idx + 1:] if failed_idx >= 0 else [
+        c for c in (route_plan.get("fallbackChain") or []) if isinstance(c, dict)
+    ]
+    for cand in tail:
+        cid = str(cand.get("id") or "")
+        if not cid or cid in attempted:
+            continue
+        if native_model_excluded(cid, f"agy:{cid}", str(cand.get("model") or ""), str(cand.get("provider") or "")):
+            continue
+        c_prov = str(cand.get("provider") or "").lower()
+        if c_prov and c_prov in stopped_provs:
             continue
         return {"selected": cand, "retryAllowed": not non_retryable, "action": "SWITCH_TOOL"}
     sol = route_plan.get("solEscalation") or {}
     if not non_retryable and sol.get("escalate"):
-        return {"selected": {"id": sol.get("model") or "gpt-6.2-sol", "role": sol.get("role")}, "retryAllowed": False, "action": "ESCALATE_SOL"}
+        esc_model = str(sol.get("model") or "gpt-6.2-sol").strip() or "gpt-6.2-sol"
+        if native_model_excluded(esc_model, f"agy:{esc_model}"):
+            esc_model = "gpt-6.2-sol"
+        inferred_sol_prov = "openai" if esc_model.lower().startswith("gpt-") else ""
+        sol_prov = str(sol.get("provider") or inferred_sol_prov).lower()
+        sol_stopped = bool(sol_prov and (sol_prov in stopped_provs or (sol_prov == "openai" and "chatgpt-oauth" in stopped_provs)))
+        if esc_model not in attempted and not sol_stopped:
+            route_plan["_attemptedTools"] = sorted(attempted | {esc_model})
+            return {"selected": {"id": esc_model, "provider": sol_prov or "openai", "role": sol.get("role")}, "retryAllowed": False, "action": "ESCALATE_SOL"}
     return {"selected": None, "retryAllowed": False, "action": "HOLD_NO_RETRY" if non_retryable else "EXHAUSTED"}
 
 
@@ -1330,6 +1394,12 @@ def has_observed_status(row):
     )
 
 
+def unregistered_acceptance(worker, spec=None):
+    """A native receipt covers only registered checks, even after restart."""
+    from fleet_acceptance import missing
+    return missing(worker, spec)
+
+
 def classify_failure_action(worker, status_row=None):
     """Classify fallback using the managed queue observation for admitted work."""
     observed = status_row if isinstance(status_row, dict) else {}
@@ -1346,7 +1416,8 @@ def classify_failure_action(worker, status_row=None):
     verdict = str(s.get("verdict") or "").upper()
     pid = s.get("pid")
     run_dir = str(s.get("devin_run_dir") or s.get("runDir") or "")
-    if state == "DONE" and accepted:
+    incomplete = state == "DONE" and accepted and unregistered_acceptance(worker)
+    if state == "DONE" and accepted and not incomplete:
         return {"worker": wid, "action": "KEEP_ACCEPTED", "retrySafe": False,
                 "target": "none", "reason": "verified_done"}
     in_flight = state in ("PENDING", "QUEUED", "RUNNING", "DISPATCHING")
@@ -1358,6 +1429,9 @@ def classify_failure_action(worker, status_row=None):
     if is_no_retry:
         return {"worker": wid, "action": "HOLD_RATELIMIT_NEEDS_CONFIRM", "retrySafe": False,
                 "target": "codex-sol-or-user-confirm", "reason": reason or verdict}
+    if incomplete:
+        return {"worker": wid, "action": "RECONCILE_CONFLICT", "retrySafe": False,
+                "target": "review", "reason": "unregistered_acceptance"}
     if run_id and in_flight:
         if re.search(r"hot_loop_detected|live_stall|context_pollution|identical_error_loop", reason, re.I):
             return {"worker": wid, "action": "COMPACT_AND_RESPAWN", "retrySafe": False,
@@ -1426,7 +1500,7 @@ def build_fleet_digest(manifest_doc, rollup=None, by_id=None):
         bucket["total"] += 1
         if st == "DONE":
             bucket["done"] += 1
-        if s.get("accepted") or w.get("accepted"):
+        if (s.get("accepted") or w.get("accepted")) and not unregistered_acceptance(w):
             bucket["accepted"] += 1
     changed = []
     for row in (rollup or {}).get("workers") or []:

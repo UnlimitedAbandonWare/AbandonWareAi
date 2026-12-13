@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import time
 import uuid
 
@@ -28,6 +29,8 @@ TREES = ('main/java', 'main/resources')
 BUILD_FILES = ('build.gradle.kts', 'settings.gradle.kts', 'gradle.properties',
                'gradle/libs.versions.toml', 'app/build.gradle.kts')
 TAIL_BYTES = 8 * 1024 * 1024
+MAX_TURN_LINE_BYTES = TAIL_BYTES
+TURN_LOOKBACK_BYTES = 64 * 1024 * 1024
 WAKE_WAIT_SECONDS = 10
 SCHEDULED_TASK = r'\AWX-Chat-Source-Refresh'
 TERMINAL_FAILURES = {'FAIL', 'INTERRUPTED_SNAPSHOT_RETRY_EXHAUSTED', 'PINNED_FAILED', 'SELECTIVE_FAIL'}
@@ -123,35 +126,86 @@ def source_snapshot(root):
     return sources
 
 
-def turns_in_file(path, root, cutoff, exact_turn=None):
+def turn_lines(stream, start, end):
+    """Stream whole JSONL records within a fixed window, dropping clipped lines."""
+    stream.seek(max(0, start - 1))
+    partial = start > 0 and stream.read(1) != b'\n'
+    remaining = end - start
+    while remaining > 0:
+        line = stream.readline(min(remaining, MAX_TURN_LINE_BYTES))
+        if not line:
+            break
+        remaining -= len(line)
+        if remaining and not line.endswith(b'\n'):
+            # An oversized record may hide an abort. Do not infer a missing start.
+            yield None
+        if not partial and (not remaining or line.endswith(b'\n')):
+            yield line
+        partial = not line.endswith(b'\n')
+
+
+def turns_in_file(path, root, cutoff, exact_turn=None, *, recover_start=False):
     contexts, starts, completions, aborted = set(), {}, {}, set()
-    with path.open('rb') as stream:
-        size = path.stat().st_size
-        stream.seek(max(0, size - TAIL_BYTES))
-        lines = stream.read(TAIL_BYTES).splitlines()
-    for line in lines[1:] if size > TAIL_BYTES else lines:
+
+    def observe(line, missing=None):
         if not any(marker in line for marker in (b'"turn_context"', b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
-            continue
+            return
         try:
             row = json.loads(line)
             payload = row['payload']
             turn = payload['turn_id']
             if not isinstance(turn, str) or not refresh.ID.fullmatch(turn) or payload.get('root_turn_id') != turn:
-                continue
-            if exact_turn is not None and turn != exact_turn:
-                continue
-            if row['type'] == 'turn_context' and Path(payload['cwd']) == root:
-                contexts.add(turn)
+                return
+            if (exact_turn is not None and turn != exact_turn) or (missing is not None and turn not in missing):
+                return
+            if row['type'] == 'turn_context':
+                if Path(payload['cwd']) == root:
+                    contexts.add(turn)
+                elif recover_start:
+                    aborted.add(turn)
             if row['type'] == 'event_msg':
                 event = payload.get('type')
                 if event == 'task_started':
-                    starts[turn] = timestamp(row['timestamp'])
+                    at = timestamp(row['timestamp'])
+                    if recover_start and turn in starts and starts[turn] != at:
+                        aborted.add(turn)
+                    starts[turn] = at
                 elif event == 'task_complete':
-                    completions[turn] = timestamp(row['timestamp'])
+                    if recover_start and not line.endswith(b'\n'):
+                        return  # A writer has not committed this JSONL record yet.
+                    if recover_start and turn in completions:
+                        aborted.add(turn)
+                    elif missing is None:
+                        completions[turn] = timestamp(row['timestamp'])
                 elif event == 'turn_aborted':
                     aborted.add(turn)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            continue
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            return
+
+    with path.open('rb') as stream:
+        size = os.fstat(stream.fileno()).st_size
+        split = max(0, size - TAIL_BYTES)
+        # Include the entire record crossing the split in the earlier window.
+        if split:
+            stream.seek(split - 1)
+            if stream.read(1) != b'\n' or not recover_start:
+                split += len(stream.readline(size - split))
+        for line in turn_lines(stream, split, size):
+            if line is not None:
+                observe(line)
+        if split and recover_start:
+            missing = {turn for turn, end in completions.items() if end >= cutoff and turn not in aborted
+                       and (turn not in contexts or turn not in starts)}
+            if missing:
+                # Only the recent tail can supply a completion. One bounded pass
+                # recovers its own context/start and any abort, never an older turn.
+                for line in turn_lines(stream, max(0, size - TURN_LOOKBACK_BYTES), split):
+                    if line is None:
+                        aborted.update(missing)
+                        break
+                    observe(line, missing)
+                if os.fstat(stream.fileno()).st_size != size:
+                    aborted.update(missing)
     return [(starts[turn], end) for turn, end in completions.items()
             if turn in contexts and turn in starts and turn not in aborted and starts[turn] <= end and end >= cutoff]
 
@@ -177,7 +231,7 @@ def pathset(value):
     return {p for p in out if p and '..' not in p.split('/')} or None
 
 
-def completed_turns(root, cutoff, thread_hashes):
+def completed_turns(root, cutoff, thread_hashes, *, recover_start=False):
     turns = {}
     if not thread_hashes:
         return turns
@@ -187,9 +241,14 @@ def completed_turns(root, cutoff, thread_hashes):
         if not refresh.ID.fullmatch(thread):
             continue
         key = hashlib.sha256(thread.encode()).hexdigest()
-        if (key in thread_hashes and not path.is_symlink() and path.stat().st_mtime >= cutoff
-                and path.resolve().is_relative_to(SESSIONS.resolve())):
-            turns.setdefault(key, []).extend(turns_in_file(path, root, cutoff))
+        if key in thread_hashes:
+            try:
+                if path.is_symlink() or path.stat().st_mtime < cutoff or not path.resolve().is_relative_to(SESSIONS.resolve()):
+                    continue
+                turns.setdefault(key, []).extend(turns_in_file(path, root, cutoff, recover_start=recover_start))
+            except OSError:
+                # Compression or rotation can remove this rollout during the scan.
+                continue
     return turns
 
 
@@ -207,8 +266,20 @@ def released_leases(root, cutoff):
             continue
 
 
-def lease_images(root, cutoff):
+def lease_images(root, cutoff, *, worker_spans=None, wanted=()):
     for acquire, release in released_leases(root, cutoff):
+        if 'codexRuntime' not in acquire and 'codexRuntime' not in release:
+            if worker_spans is not None:
+                task = acquire.get('taskIdHash')
+                targets = release.get('targetPaths')
+                if (not isinstance(task, str) or not task or task != release.get('taskIdHash')
+                        or not isinstance(targets, list) or not all(isinstance(p, str) for p in targets)):
+                    continue
+                paths = pathset(targets)
+                if paths and any(name == p or name.startswith(p + '/') for p in paths for name in wanted):
+                    span = (timestamp(acquire['atUtc']), timestamp(release['atUtc']), paths)
+                    worker_spans.setdefault(task, []).append(span)
+            continue
         try:
             before, after = acquire['codexRuntime'], release['codexRuntime']
             if before['threadHash'] == after['threadHash']:
@@ -296,26 +367,37 @@ def completed_changes(root, changed, current, cutoff, now, covered=()):
 
 
 def verified_source_changes(root, changed, current, cutoff, now, target='main'):
-    leases = list(lease_images(root, cutoff))
+    if not changed:
+        return set()
+    # Share one observation within this tick only. A later tick must see new releases.
+    worker_spans = {}
+    wanted = {name.lower() for name in changed}
+    leases = []
+    for thread, acquired, released, before, after in lease_images(
+            root, cutoff, worker_spans=worker_spans, wanted=wanted):
+        if not isinstance(thread, str) or not isinstance(before, dict) or not isinstance(after, dict):
+            continue
+        matches = {name for name in changed if (key := name.lower()) in before and key in after
+                   and before[key] != after[key] == current.get(name)}
+        if matches:
+            leases.append((thread, acquired, released, matches))
     owners = {entry[0] for entry in leases}
-    turns = completed_turns(root, cutoff, owners)
+    turns = completed_turns(root, cutoff, owners, recover_start=target == 'dev') if owners else {}
     approved = {thread: read_source_ready(root, target, thread) for thread in owners}
     covered = set()
-    for thread, acquired, released, before, after in leases:
+    for thread, acquired, released, matches in leases:
         completed = any(start <= acquired <= released <= end <= now for start, end in turns.get(thread, ()))
         record = approved[thread]
         at, images = record.get('readyAtEpoch'), record.get('postimages')
         ready = (isinstance(at, (int, float)) and isinstance(images, dict)
                  and cutoff <= acquired <= released <= at <= now)
-        if not (completed or ready):
-            continue
-        for name in changed:
-            key = name.lower()
-            if (key in before and key in after and before[key] != after[key] == current.get(name)
-                    and (completed or key in images and images[key] == after[key])):
-                covered.add(name)
+        if completed:
+            covered.update(matches)
+        elif ready:
+            covered.update(name for name in matches if name.lower() in images
+                           and images[name.lower()] == current.get(name))
     if covered != changed:
-        covered.update(worker_journal_coverage(root, changed - covered, current, cutoff, now))
+        covered.update(worker_journal_coverage(root, changed - covered, current, cutoff, now, worker_spans))
     return covered
 
 
@@ -351,15 +433,8 @@ def devin_accepted_scope(task_id, now):
     return None
 
 
-def worker_journal_coverage(root, changed, current, cutoff, now):
+def worker_journal_coverage(root, changed, current, cutoff, now, spans):
     """Require the guarded edit, closed journal and current bytes to match."""
-    spans = {}
-    for acquire, release in released_leases(root, cutoff):
-        task = acquire.get('taskIdHash')
-        paths = pathset(release.get('targetPaths'))
-        if (task and task == release.get('taskIdHash') and paths
-                and 'codexRuntime' not in acquire and 'codexRuntime' not in release):
-            spans.setdefault(task, []).append((timestamp(acquire['atUtc']), timestamp(release['atUtc']), paths))
     if not spans:
         return set()
 
@@ -1327,10 +1402,14 @@ def main():
         else:
             result = scheduled_dev_tick(refresh.ROOT, STATE, time.time(),
                                         browser_verify_flag=args.with_browser_verify or None)
+    # Publish after releasing tick.lock. A windowed venv can have an actual
+    # console whose selection pauses writes indefinitely. Keep CLI/piped JSON.
+    if sys.stdout is not None and not (
+            args.action == 'tick' and Path(sys.executable).name.lower() == 'pythonw.exe' and sys.stdout.isatty()):
         print(json.dumps(result))
-        if args.action == 'tick':
-            return int(result['status'] in TERMINAL_FAILURES or result['status'] == 'DEV_BASELINE_UNAVAILABLE')
-        return int(result['status'] == 'FAIL')
+    if args.action == 'tick':
+        return int(result['status'] in TERMINAL_FAILURES or result['status'] == 'DEV_BASELINE_UNAVAILABLE')
+    return int(result['status'] == 'FAIL')
 
 
 if __name__ == '__main__':

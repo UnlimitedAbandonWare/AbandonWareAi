@@ -4,7 +4,7 @@ Detail split from `SKILL.md` (`demo1-devin-offload-orchestrator`) to stay within
 
 ## 3. Free Model Rate Limits & Prompt Hygiene
 
-- Use the dispatcher policy and the live catalog to confirm Free eligibility. The published SWE-2.1 Max window ends at `2026-12-09 17:00 KST`. The policy can readmit a model using current account-bound proof and the live catalog. A catalog label alone leaves disputed billing pending. Use exact task IDs for recovery. Narrow specs to core files and symbols.
+- Keep `swe-2-1-max` as the managed primary. Current official terms list Standard SWE-2.1 as Free in Devin Desktop and CLI on Pro, Max, and Teams with no announced end. The December 8 Pacific cutoff applies to trial plans. Confirm the executing plan and exact Free model at launch. Cloud, Ultrafast and paid or cross-model fallback stay blocked. Reuse exact task IDs and limit each spec to its owned files and checks.
 - `devin_dispatch` verifies current Free eligibility, concurrency, stagger, CPU/RAM headroom, cooldowns, and edit ownership against `LIVE_STATE.md`. Register once and track by exact original `run_id`.
 - `model_cooldown_wait` / `free_capacity_wait` / `free_pacing_wait` / `free_recovery_wait` / `cpu_wait` / `wave_fenced` are normal `PENDING` admission states — not `BLOCKED` and not an excuse to switch models mid-flight.
 

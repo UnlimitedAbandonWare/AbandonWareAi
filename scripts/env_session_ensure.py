@@ -397,10 +397,11 @@ def _devin_records_busy(runs, ids, now, deadline, limit=None):
         versions = (_read_devin_receipt(run_dir / "sub-run.json"), _read_devin_receipt(run_dir / "sub-run.json.replica"))
         valid = [record for record in versions if record and record.get("id") == rid
                  and isinstance(record.get("state"), str) and type(record.get("storageRevision", 0)) is int]
-        current = max(valid, key=lambda record: record.get("storageRevision", 0), default=None)
-        if current is None:
+        if not valid:
             return None
-        if _devin_run_needs_ticker(current, now):
+        max_rev = max(record.get("storageRevision", 0) for record in valid)
+        top_tie = [record for record in valid if record.get("storageRevision", 0) == max_rev]
+        if any(_devin_run_needs_ticker(record, now) for record in top_tie):
             return True
     return False
 
@@ -530,6 +531,10 @@ def _check_devin_sub_receipt():
                 }
         if not (sub_root / "devin_sub.py").is_file():
             return {"status": "down", "probe": "receipt", "detail": "devin-sub-script-missing"}
+    else:
+        idle = _check_idle_devin_sub(sub_root)
+        if idle.get("status") == "healthy":
+            return idle
     return {
         "status": "healthy" if alive else "down",
         "probe": "receipt",

@@ -247,4 +247,60 @@ class ExecutionExperienceEvaluatorTest {
                 DynamicRagRoute.GRAPH_RAG, DynamicRagRoute.GRAPH_RAG, "multi_hop",
                 false, false, true, false)).isEmpty());
     }
+
+    @Test
+    void supportsMultiConditionSelectionCounterexampleBlockingAndProgressiveGrowthVerdicts() throws Exception {
+        var evaluator = new ExecutionExperienceEvaluator();
+
+        // New EXP-CHAT-ART-005 strategy must be selectable when gap/condition applies, and blocked by counterexample triggers
+        var toolSelected = evaluator.selectForCondition(
+                "within_turn_readonly_tool_and_artifact_reuse",
+                new RecallContext(DynamicRagRoute.HYBRID_AGENTIC_RAG, DynamicRagRoute.HYBRID_AGENTIC_RAG,
+                        "explicit_cross_verification", false, false, true, false),
+                Set.of());
+        assertTrue(toolSelected.isPresent());
+        assertEquals(StrategyHint.REUSE_VERIFIED_TOOL_ARTIFACT_WITHIN_TURN, toolSelected.get().hint());
+
+        var blockedByScope = evaluator.selectForCondition(
+                "within_turn_readonly_tool_and_artifact_reuse",
+                new RecallContext(DynamicRagRoute.HYBRID_AGENTIC_RAG, DynamicRagRoute.HYBRID_AGENTIC_RAG,
+                        "explicit_cross_verification", false, false, true, false),
+                Set.of("cross_owner_scope_mismatch"));
+        assertTrue(blockedByScope.isEmpty());
+        assertEquals(Boolean.TRUE, TraceStore.get("uaw.experience.blockedByCounterexample"));
+
+        // Directive §7/§8 anti-overgeneralization rules:
+        // 1) One-off low-prior single pass -> EXPERIMENT_KEEP (never globally ADOPTED)
+        var oneOffPass = new RuntimeStats(
+                1.0d, 0.0d, 0.70d, 1, 0.70d, 0.12d, 0.30d, 0.30d, 0.30d, 0.10d, 0.0d, true, false, "", 0);
+        assertEquals(ExecutionExperienceEvaluator.GrowthVerdict.EXPERIMENT_KEEP,
+                evaluator.classifyGrowthVerdict(oneOffPass));
+
+        // 2) Mature multi-pass zero-failure high-efficiency -> ADOPTED
+        var maturePass = new RuntimeStats(
+                4.0d, 0.0d, 0.92d, 4, 0.86d, 0.22d, 0.15d, 0.15d, 0.15d, 0.05d, 0.0d, true, false, "", 0);
+        assertEquals(ExecutionExperienceEvaluator.GrowthVerdict.ADOPTED,
+                evaluator.classifyGrowthVerdict(maturePass));
+
+        // 3) Single transient failure after 3 passes keeps risk <= 0.40 -> CONDITIONAL_ADOPT (never permanent ban)
+        var singleTransientFail = new RuntimeStats(
+                3.0d, 1.0d, 0.90d, 4, 0.80d, 0.20d, 0.20d, 0.20d, 0.20d, 0.06d, 0.0d, true, false, "", 0);
+        assertEquals(ExecutionExperienceEvaluator.GrowthVerdict.CONDITIONAL_ADOPT,
+                evaluator.classifyGrowthVerdict(singleTransientFail));
+
+        // 4) Quarantined entry -> HOLD_QUARANTINED
+        var quarantined = new RuntimeStats(
+                1.0d, 4.0d, 0.80d, 5, 0.40d, 0.05d, 0.50d, 0.50d, 0.50d, 0.10d, 0.0d, true, true, "failure_risk_exceeded", 0);
+        assertEquals(ExecutionExperienceEvaluator.GrowthVerdict.HOLD_QUARANTINED,
+                evaluator.classifyGrowthVerdict(quarantined));
+
+        var snapshot = evaluator.exportGrowthSnapshot();
+        assertFalse(snapshot.isEmpty());
+
+        var trace = AnswerExecutionTrace.capture(TraceStore.getAll(), null, false, 1L);
+        String encoded = trace.encode();
+        assertTrue(encoded.length() <= 8_192);
+        assertFalse(encoded.contains("EXP-CHAT-ART-005"));
+        assertFalse(encoded.contains("CEX-CROSS-SCOPE-CACHE-004"));
+    }
 }

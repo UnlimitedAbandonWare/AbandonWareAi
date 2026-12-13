@@ -102,11 +102,14 @@ def lint_ps1(path, ev=None):
     ps = shutil.which("powershell") or shutil.which("pwsh")
     if not ps:
         return None
-    script = ("$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('%s',[ref]$t,[ref]$e);"
+    script = ("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+              "$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('%s',[ref]$t,[ref]$e);"
               "if($e -and $e.Count){($e|Select -First 3|%%{'{0}:{1} {2}' -f $_.Extent.StartLineNumber,$_.Extent.StartColumnNumber,$_.Message}) -join ' | '}" % path.replace("'", "''"))
     t0, r = C.monotonic_ms(), None
     try:
         r = subprocess.run([ps, "-NoProfile", "-Command", script], capture_output=True, timeout=20, **C.windows_no_window_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     finally:
         _trace_spawn(ev, "ps1", path, t0, r)
     out = r.stdout.decode("utf-8", "replace").strip()
@@ -120,6 +123,8 @@ def lint_js(path, ev=None):
     t0, r = C.monotonic_ms(), None
     try:
         r = subprocess.run([node, "--check", path], capture_output=True, timeout=20, **C.windows_no_window_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     finally:
         _trace_spawn(ev, "js", path, t0, r)
     if r.returncode != 0:
@@ -144,6 +149,8 @@ def lint_java(path, ev=None):
         try:
             r = subprocess.run([javac, "-proc:none", "-implicit:none", "-XDrawDiagnostics", "-Xmaxerrs", "20", "-d", d, path],
                                capture_output=True, timeout=25, **C.windows_no_window_kwargs())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
         finally:
             _trace_spawn(ev, "java", path, t0, r)
         out = (r.stdout + r.stderr).decode("utf-8", "replace")
@@ -165,9 +172,9 @@ def candidate_paths(ev):
             if ti.get(k):
                 paths.append(str(ti[k]))
         paths += C.patch_paths(str(ti.get("command") or ""))
-    elif tn in ("Bash", "shell", "exec_command", "local_shell"):
+    elif tn.lower() in ("bash", "shell", "exec_command", "local_shell"):
         cmd = str(ti.get("command") or "")
-        if not EDIT_HINT_RE.search(cmd):
+        if not EDIT_HINT_RE.search(C.rg_pattern_view(cmd)):
             return []  # 읽기 전용 명령 — 파일을 고치지 않으므로 린터 스폰 없이 즉시 종료
         now = time.time()
         for m in TOKEN_RE.finditer(cmd):
@@ -204,7 +211,8 @@ def main():
             pass
     if errs:
         C.emit_post_feedback("[post-edit-lint] 편집 직후 검증 실패 — 즉시 고쳐라(백업/롤백 포함): " + " ; ".join(errs + warns),
-                             block=(C.mode("post_lint", "deny") == "deny"))
+                             block=(C.tool_name(ev) not in ("Bash", "shell", "exec_command", "local_shell")
+                                    and C.mode("post_lint", "deny") == "deny"))
     elif warns:
         C.emit_post_feedback("[post-edit-lint] 경고: " + " ; ".join(warns), block=False)
 

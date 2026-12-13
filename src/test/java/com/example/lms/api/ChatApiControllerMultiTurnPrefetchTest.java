@@ -153,6 +153,37 @@ class ChatApiControllerMultiTurnPrefetchTest {
     }
 
     @Test
+    void independentUnmappedResearchScopeDoesNotInheritPreviousProviderConstraints() {
+        String seed = "잡코리아에, 현재 RAG 관련 서울 일자리가 많냐?";
+        String current = "원티드에서 최신 RAG 일자리를 찾아봐.";
+        var prior = new ChatHistoryService.RecentHistoryTurn(1L, "user", seed, 0);
+        var history = List.of(prior);
+
+        assertNull(ChatApiController.continuedWebQuery(history, current));
+        assertTrue(ChatApiController.applyAutomaticSearch(ChatRequestDto.builder().message(current).build())
+                .isUseWebSearch());
+        assertEquals(seed + " site:jobkorea.co.kr",
+                ChatApiController.continuedWebQuery(history, "그걸 다시 찾아봐."));
+        assertTrue(ChatApiController.continuedWebQuery(history, "거기에서 최신 RAG 일자리를 다시 찾아봐.")
+                .startsWith(seed));
+        assertEquals(current, ChatApiController.continuedWebQuery(List.of(prior,
+                new ChatHistoryService.RecentHistoryTurn(2L, "user", current, 1)), "집계해."));
+        assertFalse(ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
+                .message(current + " 웹 검색하지 말아줘.").build()).isUseWebSearch());
+    }
+
+    @Test
+    void sharedAttributeDoesNotAttachAnIndependentResearchTopicToTheOldOne() {
+        String previous = "테라리아 무기 최신 정보를 웹에서 확인해줘.";
+        var history = List.of(new ChatHistoryService.RecentHistoryTurn(1L, "user", previous, 0));
+
+        assertNull(ChatApiController.continuedWebQuery(history, "스타듀밸리 무기 추천을 찾아봐."));
+        assertEquals(previous, ChatApiController.continuedWebQuery(history, "그걸 다시 찾아봐."));
+        String sameTopic = "테라리아 무기 추천을 찾아봐.";
+        assertEquals(previous + " " + sameTopic, ChatApiController.continuedWebQuery(history, sameTopic));
+    }
+
+    @Test
     void publicAutomaticSearchIgnoresStoredOffAndManualProviderFlags() {
         var legacy = ChatRequestDto.builder().searchMode(SearchMode.OFF).useWebSearch(false).useRag(false)
                 .alwaysSearchNaverBrave(true).googleSearchRescueEnabled(true)

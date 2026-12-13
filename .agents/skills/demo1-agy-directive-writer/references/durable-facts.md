@@ -60,6 +60,6 @@
 
 ## Live Runtime & Three-Zone Pointers (2026-11-28)
 
-- Primary surface `/chat` (`https://abandonwareai.kro.kr/chat`, loopback `http://127.0.0.1:18180/chat`; `docs/PRIMARY_SURFACE.md`). Model/cap live authority = `data/agent-handoff/LIVE_STATE.md` (`gpt-6.2-sol` `ultra`, `swe-2-1-max` `max` Free promo through `2026-12-09 17:00 KST` enforced by `swe21_policy.py`, legacy `swe-2-max`/`swe-2-flash-max` switchbacks preserved).
+- Primary surface `/chat` (`https://abandonwareai.kro.kr/chat`, loopback `http://127.0.0.1:18180/chat`; `docs/PRIMARY_SURFACE.md`). Model/cap live authority = `data/agent-handoff/LIVE_STATE.md` (`gpt-6.2-sol` `ultra`, `swe-2-1-max` `max` Standard Free on eligible Pro/Max/Teams Desktop/CLI accounts with current plan and exact Free catalog via `swe21_policy.py`, legacy `swe-2-max`/`swe-2-flash-max` switchbacks preserved).
 - Three-zone orchestration SSOT: `configs/orchestration-zones.yaml` and `docs/agents-rules/DEMO1-THREE-ZONE-ORCHESTRATION.md`.
 - Grok Bot 계보 (2026-10-02 인계 팩) → `references/durable-facts-grokbot.md`

@@ -3,7 +3,7 @@
 
 Runs offline regression suites plus optional --live verification checks (Antigravity->Grok,
 Codex->Grok, bounded edit with coordinator claim, conditional Devin slot-shortage fallback,
-post-Dec-9 elasticity, error-recovery state machine, and cross-commander conflict prevention),
+standard Free routing after the trial cutoff, error recovery, and cross-commander conflict prevention),
 persisting a redacted receipt to data/agent-handoff/grok-subagent-orch/verification-receipt.json.
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import agy_subagent_bridge as agy_bridge  # noqa: E402
 from cli_subagent_interface import ErrorClass, SubagentRunReceipt, SubagentTaskSpec  # noqa: E402
 import commander_ownership_guard as guard  # noqa: E402
+from devin_free_model_policy import exact_free_model  # noqa: E402
 import grok_provider_adapter as gpa  # noqa: E402
 import subagent_fallback_state as fb_state  # noqa: E402
 import subagent_router as router  # noqa: E402
@@ -85,8 +86,12 @@ def run_offline_checks(root: Path = REPO_ROOT) -> dict[str, Any]:
     post = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
     free_cat = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Free"}]}]}
     paid_cat = {"families": [{"family_uid": "swe-2-1", "variants": [{"model_uid": "swe-2-1-max", "cost_tier": "Paid"}]}]}
-    el_free = router.evaluate_devin_elastic_status(now=post, catalog=free_cat)
-    el_paid = router.evaluate_devin_elastic_status(now=post, catalog=paid_cat)
+    def check_fixture(*, now, catalog):
+        assert now == post
+        return {"ok": exact_free_model(catalog, "swe-2-1-max"), "paidFallbackBlocked": True}
+
+    el_free = router.evaluate_devin_elastic_status(now=post, catalog=free_cat, swe21_check_fn=check_fixture)
+    el_paid = router.evaluate_devin_elastic_status(now=post, catalog=paid_cat, swe21_check_fn=check_fixture)
 
     # Error recovery state machine check
     rec_401 = fb_state.decide_recovery_transition(SubagentRunReceipt(ok=False, provider="grok", run_id="e1", error_class=ErrorClass.AUTH_ERROR, http_status=401, exit_confirmed=True))

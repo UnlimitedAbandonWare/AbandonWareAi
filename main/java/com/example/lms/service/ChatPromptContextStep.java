@@ -23,6 +23,7 @@ final class ChatPromptContextStep {
     private ChatPromptContextStep() {}
 
     record Turn(String question, String confirmedSubject, String lastAnswer, String history,
+                List<ChatHistoryService.RecentHistoryTurn> recentHistoryTurns, boolean topicMemoryScoped,
                 Map<String, String> responsePreferences, ChatConversationContext conversation,
                 ConversationFrameV1 frame) {}
 
@@ -33,7 +34,8 @@ final class ChatPromptContextStep {
     record Policy(String intent, String domain, String subject,
                   InteractionEvidencePolicy.Decision interaction, VerbosityProfile verbosity,
                   List<String> sections, QueryDomain queryDomain, GuardProfile guard,
-                  VisionMode vision, AnswerMode answer, MemoryMode memory) {}
+                  VisionMode vision, AnswerMode answer, MemoryMode memory,
+                  boolean unresolvedEntityIdentity, String unresolvedEntityName, boolean generalBackgroundAllowed) {}
 
     static PromptContext.Builder assemble(Turn turn, Evidence evidence, Policy policy,
                                           Function<String, String> traceText,
@@ -52,6 +54,8 @@ final class ChatPromptContextStep {
                 // Supplied recent turns are already emitted as role messages.
                 .lastAssistantAnswer(conversation.present() ? null : turn.lastAnswer())
                 .history(conversation.present() ? "" : turn.history())
+                .recentHistoryTurns(turn.recentHistoryTurns())
+                .topicMemoryScoped(turn.topicMemoryScoped())
                 .responsePreferences(turn.responsePreferences())
                 .conversationScope(conversation.scope())
                 .focusAnswerLengthChars(conversation.focusAnswerLengthChars())
@@ -61,6 +65,9 @@ final class ChatPromptContextStep {
                 .intent(policy.intent())
                 .domain(policy.domain())
                 .subject(policy.subject())
+                .unresolvedEntityIdentity(policy.unresolvedEntityIdentity())
+                .unresolvedEntityName(policy.unresolvedEntityName())
+                .generalBackgroundAllowed(policy.generalBackgroundAllowed())
                 .ragEnabled(evidence.retrievalEnabled())
                 // A null list means disabled. An empty list means enabled with zero results.
                 .web(evidence.web())

@@ -43,3 +43,7 @@
 - `main/java/com/example/lms/assist/NovaFocusState.java:87,90`: 현재 투영은 렌즈에서만 `lensText`와 grounding/modelOutcome 제거를 적용하고 휴대폰에는 원문/grounding을 남긴다. 최신 PHONE 공개 계약의 구현·회귀·실화면 확인은 별도 담당의 남은 작업이다. 이 문서는 코드를 바꾸거나 이미 준수한다고 선언하지 않는다.
 - `data/agent-handoff/codex-autonomy/r6-rag-priority-review-20261025/REPORT.md`: 메인 `/chat`의 완료 후 분할 전송 관측과 기존 5건 수정의 독립 검토 기록이다. 최신 사용자 결정 전의 “사용자 확인” 항목은 위 확정 계약을 다시 묻는 근거가 아니다. 기존 보고 자체는 덮어쓰지 않는다.
 - `WebSearchRetriever.java` 보조 URL, `ChatHarmonyTracePostprocessor.java` 도메인 문장 경계, `OllamaNativeChatModel.java` finish metadata, `chat.js` reader 정리, `scripts/chat_sse_single_send.py` firstBodyMs 계측의 기존 5건 수정은 보존 대상이다. 이 문서 작업의 코드 변경은 0건이다.
+
+## 6. 후속 코드 수렴 기록 (2026-12-09 append-only)
+
+- §5(`2026-10-25`) 시점의 `NovaFocusState.java:87,90` 차이는 후속 반영되어, 현행 `NovaFocusState.forTarget(surface)`(`main/java/com/example/lms/assist/NovaFocusState.java:91-105`)가 `lens`와 `fold` 모두에 `displayText`·`grounding=null`·`modelOutcome=null`을 적용하며 `DisplayConversateController.java:371-375`가 이를 투영한다. (`lensHeadline` 280자 제한은 `lens`에만 적용된다.)

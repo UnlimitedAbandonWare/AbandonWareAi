@@ -70,19 +70,23 @@ public class UawAutolearnOrchestrator {
         this.qualityTracker = qualityTracker;
     }
 
+    private final java.util.concurrent.atomic.AtomicReference<String> lastIdleSkipState =
+            new java.util.concurrent.atomic.AtomicReference<>("");
+
     @Scheduled(fixedDelayString = "${uaw.autolearn.tickMs:${idle.pollMillis:60000}}", scheduler = "uawAutolearnTaskScheduler")
     public void tick() {
         boolean enabled = isEnabled();
         boolean idleTriggerEnabled = isIdleTriggerEnabled();
-        traceIdleCheck(enabled, idleTriggerEnabled);
         if (!enabled) {
-            traceIdleSkip("disabled", -1.0d);
+            traceDisabledTick("disabled", enabled, idleTriggerEnabled);
             return;
         }
         if (!idleTriggerEnabled) {
-            traceIdleSkip("idle_trigger_disabled", -1.0d);
+            traceDisabledTick("idle_trigger_disabled", enabled, idleTriggerEnabled);
             return;
         }
+        lastIdleSkipState.set("");
+        traceIdleCheck(enabled, idleTriggerEnabled);
 
         // [PATCH] 공통 게이트: 유저 부재 + CPU 여유 + 주요 breaker OPEN 여부
         double idleThreshold = props.getIdle().getCpuThreshold();
@@ -230,13 +234,15 @@ public class UawAutolearnOrchestrator {
         if (legacy != null) return legacy;
         Boolean trainIdle = env.getProperty("train_idle.enabled", Boolean.class);
         if (trainIdle != null) return trainIdle;
-        return true;
+        return false;
     }
 
     private boolean isIdleTriggerEnabled() {
-        boolean propEnabled = props.getIdleTrigger() == null || props.getIdleTrigger().isEnabled();
         Boolean envEnabled = env.getProperty("uaw.autolearn.idle-trigger.enabled", Boolean.class);
-        return propEnabled && (envEnabled == null || envEnabled);
+        if (envEnabled != null) {
+            return envEnabled;
+        }
+        return props.getIdleTrigger() != null && props.getIdleTrigger().isEnabled();
     }
 
     private String retrainDisabledReason() {
@@ -334,6 +340,14 @@ public class UawAutolearnOrchestrator {
         data.put("idleTriggerEnabled", idleTriggerEnabled);
         data.put("quietGate", "pending");
         traceIdle("uaw.idle.check", data);
+    }
+
+    private void traceDisabledTick(String reason, boolean enabled, boolean idleTriggerEnabled) {
+        if (reason.equals(lastIdleSkipState.getAndSet(reason))) {
+            return;
+        }
+        traceIdleCheck(enabled, idleTriggerEnabled);
+        traceIdleSkip(reason, -1.0d);
     }
 
     private void traceIdleSkip(String reason, double cpuLoad) {

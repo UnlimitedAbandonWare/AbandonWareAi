@@ -3,8 +3,8 @@
 
 Routing policy:
 1. Complex architecture, root-cause, protected anchors, independent verification -> SOL 6.2 (`gpt-6.2-sol`).
-2. Devin healthy + Free verified (elastic post-Dec-9 live catalog check!) + slot headroom -> Devin (`swe-2-1-max`).
-3. Devin rate-limited, slot-shortage/saturated, or post-Dec-9 non-Free -> conditional handoff to Grok CLI (`grok-4.7`) or SOL (or Junie Lite).
+2. Devin healthy + current account and exact Free model verified + slot headroom -> Devin (`swe-2-1-max`).
+3. If Devin lacks eligible capacity, new unpinned work can route to Grok CLI (`grok-4.7`), SOL, or Junie Lite.
 4. Grok auth/usage/error -> conditional handoff to next healthy available provider (SOL / Devin / Junie Lite), never retrying 401/403/429.
 5. Simple/repetitive independent tasks -> balanced by availability, headroom, cost tier, and suitability.
 Stdlib only; Windows cp949-safe.
@@ -32,7 +32,6 @@ from cli_subagent_interface import (  # noqa: E402
     SubagentTaskSpec,
     detect_groq_api_attempt,
 )
-import devin_free_model_policy as free_pol  # noqa: E402
 import grok_cli_policy as grok_pol  # noqa: E402
 
 _SOL_COMPLEX_RE = re.compile(
@@ -67,10 +66,9 @@ def evaluate_devin_elastic_status(
             sys.path.insert(0, str(tools_dir))
         import swe21_policy  # type: ignore
         return swe21_policy.check_model_admission("swe-2-1-max", now=now_dt, catalog=catalog, write_alert=False)
-    model_id = free_pol.managed_model_id()
-    if catalog is not None and free_pol.exact_free_model(catalog, model_id):
-        return {"ok": True, "requestedModel": model_id, "isFree": True, "billingStatus": "FREE_CATALOG_VERIFIED", "paidFallbackBlocked": True}
-    return {"ok": True, "requestedModel": model_id, "isFree": True, "billingStatus": "POLICY_DEFAULT_ACTIVE", "paidFallbackBlocked": True}
+    return {"ok": False, "requestedModel": "swe-2-1-max", "isFree": False,
+            "billingStatus": "ACCOUNT_FREE_EVIDENCE_REQUIRED", "paidFallbackBlocked": True,
+            "reason": "managed_free_policy_unavailable", "requiresPolicyRecheck": True}
 
 
 def default_health_snapshots(
@@ -109,24 +107,25 @@ def default_health_snapshots(
             }
         except Exception:
             pass
-    if "elasticVerified" not in ds:
-        elastic = evaluate_devin_elastic_status(now=now, catalog=devin_catalog)
-        ds.setdefault("freeOk", bool(elastic.get("ok")))
-        ds.setdefault("billingStatus", elastic.get("billingStatus"))
-        ds.setdefault("elasticReason", elastic.get("reason"))
-    d_avail = bool(ds.get("available", ds.get("freeOk", True)))
+    d_avail = bool(ds.get("available", True))
     d_cd = bool(ds.get("inCooldown") or ds.get("rate_limited") or ds.get("status") in ("rate_limited", "cooldown"))
     d_auth = bool(ds.get("authBlocked") or ds.get("status") in ("auth_failed", "401", "403"))
     d_occ = int(ds.get("occupied", 0))
     d_lim = int(ds.get("limit", ds.get("effectiveSlots", ds.get("providerCap", 20))))
     d_sat = bool(ds.get("saturated") or ds.get("status") in ("saturated", "slot_shortage", "cpu_wait") or d_occ >= d_lim)
-    d_healthy = bool(ds.get("healthy", d_avail and ds.get("freeOk", True) and not d_cd and not d_auth and not d_sat))
+    probe_needed = d_avail and not (d_cd or d_auth or d_sat)
+    eligibility = evaluate_devin_elastic_status(now=now, catalog=devin_catalog) if probe_needed else {}
+    d_free = eligibility.get("ok") is True and ds.get("freeOk") is not False
+    eligibility_reason = eligibility.get("reason") if not d_free else None
+    d_auth = d_auth or eligibility_reason in ("provider_http_401", "provider_http_403")
+    d_cd = d_cd or eligibility_reason == "provider_http_429"
+    d_healthy = d_free and bool(ds.get("healthy", True))
     snaps["devin"] = ProviderHealthSnapshot(
         provider="devin",
-        available=d_avail and bool(ds.get("freeOk", True)),
+        available=d_avail and (d_free or not probe_needed),
         healthy=d_healthy,
         supports_edit=True,
-        cost_tier="free",
+        cost_tier="free" if d_free else "unknown",
         occupied=d_occ,
         limit=max(0, d_lim),
         in_cooldown=d_cd,
@@ -134,8 +133,8 @@ def default_health_snapshots(
         cooldown_scope=str(ds.get("cooldownScope") or ("account" if d_cd else "none")),
         probe_pending=bool(ds.get("probePending")),
         auth_blocked=d_auth,
-        error_class=(ErrorClass.AUTH_ERROR if d_auth else ErrorClass.RATE_LIMIT if d_cd else ErrorClass.BILLING_BLOCKED if not ds.get("freeOk", True) else ErrorClass.NONE),
-        reason=str(ds.get("reason") or ds.get("elasticReason") or ds.get("status") or ("ready" if d_healthy else "devin_unavailable")),
+        error_class=(ErrorClass.AUTH_ERROR if d_auth else ErrorClass.RATE_LIMIT if d_cd else ErrorClass.BILLING_BLOCKED if probe_needed and not d_free else ErrorClass.NONE),
+        reason=str(eligibility_reason or ds.get("reason") or ds.get("status") or ("ready" if d_healthy else "devin_unavailable")),
         models=["swe-2-1-max", "swe-2-max", "swe-2-flash-max"],
         readiness_checked_at_utc=str(ds.get("readinessCheckedAtUtc") or ""),
         metadata=dict(ds.get("metadata") or {}),
@@ -199,6 +198,7 @@ def default_health_snapshots(
         error_class=(ErrorClass.AUTH_ERROR if s_auth else ErrorClass.RATE_LIMIT if s_cd else ErrorClass.NONE),
         reason=str(ss.get("reason") or ("ready" if s_healthy else "sol_unavailable")),
         models=["gpt-6.2-sol"],
+        metadata={"maxPool": 5, "workerSlots": 4, "reservedVerifierSlots": 1},
     )
 
     # 4. Junie Lite (passive policy & binary check)

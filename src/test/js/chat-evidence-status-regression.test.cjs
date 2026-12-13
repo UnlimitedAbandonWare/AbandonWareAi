@@ -106,6 +106,32 @@ function observedRetrieval(outcome, returnedCount, facts = {}) {
   };
 }
 
+test('the rail attributes a body marker to one document in the same answer', () => {
+  const window = { ChatEvidenceGraph: require('../../../main/resources/static/js/chat-evidence-graph.js').create({}) };
+  const context = vm.createContext({ window, URL, Set, safeDebugCockpitDetail: String });
+  vm.runInContext(fs.readFileSync('main/resources/static/js/vendor/chat/marked-18.0.14.min.js', 'utf8'), context);
+  window.marked = context.marked;
+  vm.runInContext(['evidenceValue', 'evidenceMarker', 'evidenceUrl', 'citedEvidenceMarkersFromText',
+    'evidenceCitationState'].map(declaration).join('\n'), context);
+  const source = 'https://docs.example.org/guide';
+  const guide = { marker: 'W1', title: 'Guide', source };
+  const other = { ...guide, source: 'https://docs.example.org/other' };
+  const state = (items, answerText) => context.evidenceCitationState(items, { answerText });
+  assert.equal(state([guide], `See [W1](${source}#overview).`), 'cited');
+  assert.equal(state([guide], `See [[W1]](${source}).`), 'cited');
+  assert.equal(context.citedEvidenceMarkersFromText(`See [W1](${source}).`, [guide], false).size, 0);
+  assert.equal(state([guide], `See [W1](${source}#/other).`), 'searched-but-uncited');
+  assert.equal(state([guide], 'See [W1](https://docs.example.org/other).'), 'searched-but-uncited');
+  assert.equal(state([guide, other], 'See [W1].'), 'searched-but-uncited');
+  assert.equal(state([guide, other], `See [W1](${other.source}).`), 'searched-but-uncited');
+  assert.equal(state([guide, { ...other, marker: 'W2' }], 'See [W1].'), 'partially-cited');
+  delete window.marked;
+  assert.equal(state([guide, other], 'See [W1].'), 'searched-but-uncited');
+  assert.equal(state([guide], '    [W1]\n'), 'searched-but-uncited');
+  assert.equal(state([guide], '\\[W1]'), 'searched-but-uncited');
+  assert.equal(state([guide], 'See [W1].'), 'cited');
+});
+
 test('the empty rail shows retrieved evidence with an unverified answer', () => {
   const { emptyEvidenceState, renderEvidenceRail } = loadEvidenceRail();
   const observed = observedRetrieval('OK', 8, {

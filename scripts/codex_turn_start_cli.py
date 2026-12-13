@@ -67,6 +67,7 @@ FIXED_CORE_LINES = (
     r"AWX fixed-core v1|root=C:\AbandonWare\demo-1\demo-1\src|surface=/chat:18180",
     "Rules: LIVE_STATE first; no secrets/git writes; lease+preimage before edit; 401/403/429 no-replay; verify claims.",
     "Route: dot_tool_pick first; model from managed policy only; CONTEXT_PACK only when FRESH.",
+    "Pre-ask: self-investigate first; no request_user_input_async before local lookup/alternatives; hold only blocked external lanes, continue independent work.",
 )
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -411,7 +412,9 @@ def _devin_models(cooldown_path, policy_window=None):
     raw_models = doc.get("models")
     models = {}
     if isinstance(raw_models, dict):
-        for name in DEVIN_MODEL_NAMES:
+        ordered_names = [name for name in DEVIN_MODEL_NAMES if name in raw_models]
+        ordered_names += sorted(name for name in raw_models if name not in ordered_names)
+        for name in ordered_names:
             m = raw_models.get(name)
             if isinstance(m, dict):
                 hits = m.get("hitsInLookback")
@@ -612,6 +615,26 @@ def _sync_cockpit_chat_from_live(preflight_row, cockpit_row):
             cockpit_row["reason"] = f"{reason};chat-probe-down" if reason else "chat-probe-down"
 
 
+def check_mutual_vision(root, for_agent, ask, targets):
+    """Build bounded 6-dimension cross-desktop Mutual Vision packet (fail-soft)."""
+    try:
+        root_str = str(Path(root).resolve())
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from scripts.orch.mutual_vision import build_mutual_vision_packet
+
+        persp = for_agent if for_agent in ("codex", "agy") else "codex"
+        return build_mutual_vision_packet(
+            Path(root),
+            perspective=persp,
+            focus=str(ask or ""),
+            target_paths=list(targets or ()),
+            max_bytes=1600,
+        )
+    except Exception:
+        return None
+
+
 def collect_report(args):
     root = Path(args.root).resolve() if args.root else _SCRIPT_DIR.parent
     codex_home = (Path(args.codex_home) if args.codex_home
@@ -633,11 +656,17 @@ def collect_report(args):
         recall = (pool.submit(check_git_experience, root, args.ask, targets)
                   if args.ask or targets else None)
         cycle = pool.submit(check_git_cycle, root, args.ask, targets)
+        mv_fut = (
+            pool.submit(check_mutual_vision, root, args.for_agent, args.ask, targets)
+            if getattr(args, "mutual_vision", False)
+            else None
+        )
         checks = {name: f.result() for name, f in fut.items()}
         if args.check_live:
             _sync_cockpit_chat_from_live(checks.get("preflight"), checks.get("cockpit"))
         experience = recall.result() if recall else None
         git_cycle = cycle.result()
+        mutual_vision = mv_fut.result() if mv_fut else None
     warns = [n for n, c in checks.items()
              if n != "env" and c.get("status") == "warn"]
     spring_cycle = check_spring_cycle(args.ask, targets)
@@ -649,6 +678,7 @@ def collect_report(args):
             **({"gitExperience": experience} if experience else {}),
             **({"gitCycle": git_cycle} if git_cycle else {}),
             **({"springCycle": spring_cycle} if spring_cycle else {}),
+            **({"mutualVision": mutual_vision} if mutual_vision else {}),
             "elapsedMs": round((time.monotonic() - t0) * 1000, 1)}
 
 
@@ -736,6 +766,21 @@ def render_compact(rep):
                                 or "", 80)))
     if rep.get("gitCycle"):
         lines.append(git_cycle_line(rep["gitCycle"]))
+    mv = rep.get("mutualVision")
+    if isinstance(mv, dict):
+        rec = ((mv.get("capabilitiesAndAutomation") or {}).get("recommendedAllocation") or {})
+        tr = ((mv.get("sourceAndVerification") or {}).get("traceIndex") or {})
+        lines.append(
+            "vision      center=%s desktop=%s:%s sol=%s devin=%s traces=%s"
+            % (
+                rec.get("centerOfGravity", "-"),
+                rec.get("agySessions", "-"),
+                rec.get("codexSessions", "-"),
+                rec.get("sol62", "-"),
+                rec.get("devin", "-"),
+                tr.get("indexedVerifiedTraces", "-"),
+            )
+        )
     if rep["warnChecks"]:
         lines.append("next        warn in %s -> inspect with --json"
                      % ",".join(rep["warnChecks"]))
@@ -811,7 +856,47 @@ def render_for_codemode(rep, *, include_experience=True):
     return _clip_utf8_lines(out, max_bytes, separator_bytes=2)
 
 
+def _stdin_has_data_windows():
+    if os.name != "nt":
+        return True
+    try:
+        if sys.stdin.fileno() != 0:
+            return True
+    except Exception:
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            return False
+        ftype = kernel32.GetFileType(handle)
+        if ftype == 1:  # FILE_TYPE_DISK
+            return True
+        if ftype == 2:  # FILE_TYPE_CHAR (interactive console handle)
+            return False
+        if ftype == 3:  # FILE_TYPE_PIPE
+            avail = wintypes.DWORD(0)
+            for _ in range(3):
+                ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+                if not ok:
+                    err = kernel32.GetLastError()
+                    # ERROR_BROKEN_PIPE (109) means writer closed -> EOF, safe empty return
+                    return err != 109
+                if avail.value > 0:
+                    return True
+                time.sleep(0.015)
+            return False
+    except Exception:
+        return True
+    return True
+
+
 def _read_hook_stdin():
+    if not _stdin_has_data_windows():
+        return {}
     try:
         buf_stream = getattr(sys.stdin, "buffer", None)
         if buf_stream is not None:
@@ -872,13 +957,38 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
             except Exception:
                 route = None
     snap = {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
+    if hook_mode == "session-start":
+        peer = {}
+        try:
+            c_root = Path(root) / "data" / "agent-handoff" / "agy-campaigns"
+            if c_root.is_dir():
+                c_files = sorted(c_root.glob("*/campaign.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for cf in c_files[:2]:
+                    cdoc = json.loads(cf.read_text(encoding="utf-8-sig"))
+                    cid = str(cdoc.get("campaignId") or cf.parent.name)
+                    stg = str(cdoc.get("cycleStage") or "")
+                    if cid and stg and stg != "COMPLETED_VERIFIED":
+                        peer["campaign"] = cid
+                        peer["stage"] = stg
+                        break
+        except Exception:
+            pass
+        try:
+            coord_mod = _mod("central_exec_coordinator")
+            if coord_mod is not None:
+                c_doc = coord_mod.read_status(coord_mod.Store(Path(root) / "var" / "central-coord"), read_only=True)
+                peer["claims"] = len(c_doc.get("claims") or [])
+        except Exception:
+            pass
+        if peer:
+            snap["peer"] = peer
     if isinstance(env, dict):
         snap["env"] = env
     return snap
 
 
 def render_hook_payload(hook_mode, snap):
-    """Build Fixed-Core + allowlisted Fluid-Digest JSON <=1200 UTF-8 bytes."""
+    """Build Fixed-Core + Fluid-Digest JSON inside the 1197-byte stdout budget."""
     event_name = "UserPromptSubmit" if hook_mode == "user-prompt" else "SessionStart"
     dm = snap.get("policy") or {}
     ent = dm.get("entitlement") or {}
@@ -900,24 +1010,34 @@ def render_hook_payload(hook_mode, snap):
             "Y" if cd.get("selected") else "N",
             "Y" if cd.get("globalActive") else "N",
         ),
+    ]
+    rt = snap.get("route")
+    if isinstance(rt, dict) and hook_mode == "user-prompt":
+        fluid.append("route: intent=%s skill=%s src=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36), rt.get("routeSource") or "none"))
+    td = sl.get("targetDecision")
+    if isinstance(td, dict):
+        fluid.append("target: %s(%s)" % ("ALLOW" if td.get("allowed") else "BLOCK", td.get("conflictingLeaseCount", 0)))
+    fluid.append("state: %slease_blk=%s exp=%s sync_age=%ss flag=%s" % (
+        env_tag, sl.get("blocking", "-"), sl.get("expired", "-"),
+        ms.get("ageSec", "-"), ms.get("grokFlag", "-"),
+    ))
+    peer = snap.get("peer")
+    if isinstance(peer, dict) and (peer.get("campaign") or peer.get("claims")):
+        if peer.get("campaign"):
+            fluid.append("peer: agy_camp=%s:%s claims=%s" % (
+                _clip(peer.get("campaign"), 28), _clip(peer.get("stage") or "-", 18), peer.get("claims", 0),
+            ))
+        else:
+            fluid.append("peer: claims=%s" % peer.get("claims", 0))
+    fluid.append(
         "pack: %s %s gen=%s age=%sm payload=%s top=%s" % (
             pack_check, pack_hint,
             pk.get("generation") or "-",
             pk.get("ageMin", "-"),
             pk.get("payloadSha256") or "-",
             stale_top,
-        ),
-        "state: %slease_blk=%s exp=%s sync_age=%ss flag=%s" % (
-            env_tag, sl.get("blocking", "-"), sl.get("expired", "-"),
-            ms.get("ageSec", "-"), ms.get("grokFlag", "-"),
-        ),
-    ]
-    td = sl.get("targetDecision")
-    if isinstance(td, dict):
-        fluid.append("target: %s(%s)" % ("ALLOW" if td.get("allowed") else "BLOCK", td.get("conflictingLeaseCount", 0)))
-    rt = snap.get("route")
-    if isinstance(rt, dict) and hook_mode == "user-prompt":
-        fluid.append("route: intent=%s skill=%s src=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36), rt.get("routeSource") or "none"))
+        )
+    )
 
     fixed_block = "\n".join(FIXED_CORE_LINES)
     fixed_bytes = len(fixed_block.encode("utf-8"))
@@ -926,15 +1046,21 @@ def render_hook_payload(hook_mode, snap):
     ctx = _clip_utf8_lines([fixed_block, fluid_block] if fluid_block else [fixed_block], HOOK_CONTEXT_MAX_BYTES)
     envelope = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": ctx}}
     raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
-    while len(raw.encode("utf-8")) > HOOK_STDOUT_MAX_BYTES and fluid:
+    wire_max_bytes = HOOK_STDOUT_MAX_BYTES - 2
+    while len(raw.encode("utf-8")) > wire_max_bytes and fluid:
         fluid.pop()
         fluid_block = _clip_utf8_lines(fluid, max(0, HOOK_CONTEXT_MAX_BYTES - fixed_bytes - 2))
         ctx = _clip_utf8_lines([fixed_block, fluid_block] if fluid_block else [fixed_block], HOOK_CONTEXT_MAX_BYTES)
         envelope["hookSpecificOutput"]["additionalContext"] = ctx
         raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
-    if len(raw.encode("utf-8")) > HOOK_STDOUT_MAX_BYTES:
-        envelope["hookSpecificOutput"]["additionalContext"] = _clip_utf8_lines(FIXED_CORE_LINES, HOOK_STDOUT_MAX_BYTES - 96)
-        raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > wire_max_bytes:
+        fixed_cap = min(HOOK_CONTEXT_MAX_BYTES, max(0, wire_max_bytes - 96))
+        while True:
+            envelope["hookSpecificOutput"]["additionalContext"] = _clip_utf8_lines(FIXED_CORE_LINES, fixed_cap)
+            raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+            if len(raw.encode("utf-8")) <= wire_max_bytes or fixed_cap <= 0:
+                break
+            fixed_cap -= 1
     return raw
 
 
@@ -952,8 +1078,10 @@ def build_parser():
                       help="<=25-line summary (this is the default output)")
     mode.add_argument("--for-codemode", action="store_true",
                       help="<=900B ultra-dense digest for Code-Mode / Sol")
-    mode.add_argument("--hook", choices=("session-start", "user-prompt"), default=None,
-                      help="emit <=1200B hookSpecificOutput JSON with Fixed-Core + Fluid-Digest")
+    mode.add_argument("--hook", nargs="?", const="session-start",
+                      choices=("session-start", "user-prompt"), default=None,
+                      help="emit hookSpecificOutput JSON within the 1197B stdout cap "
+                           "(bare --hook means session-start)")
     mode.add_argument("--json", action="store_true",
                       help="emit the full JSON report")
     ap.add_argument("--no-stdin", action="store_true",
@@ -965,6 +1093,8 @@ def build_parser():
                          "(default: read-only env health probe)")
     ap.add_argument("--checkpoint", action="store_true",
                     help="opt-in bounded checkpoint_doctor --latest probe")
+    ap.add_argument("--mutual-vision", action="store_true", default=False,
+                    help="include bounded 6-dimension cross-desktop mutual vision & adaptive allocation digest")
     ap.add_argument("--check-live", action="store_true",
                     help="probe the live /chat URL inside preflight")
     ap.add_argument("--live-timeout", type=float, default=1.5)
@@ -1015,7 +1145,7 @@ def render_json(rep, max_bytes=JSON_MAX_BYTES):
         slim["ask"] = _clip(slim["ask"], CAP)
     if isinstance(slim.get("targets"), list) and len(slim["targets"]) > 12:
         slim["targets"] = [_clip(t, 80) for t in slim["targets"][:12]]
-    for opt in ("springCycle", "gitCycle", "gitExperience"):
+    for opt in ("mutualVision", "springCycle", "gitCycle", "gitExperience"):
         out = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
         if _json_wire_bytes(out) <= max_bytes:
             return out

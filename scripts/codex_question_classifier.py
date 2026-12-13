@@ -5,7 +5,7 @@ codex_question_classifier.py
 Codex가 사용자에게 묻기 직전의 "질문 문장"을 분류해 기본 판정을 JSON으로 출력.
 
   verdict : AUTO | ASK_ONCE | HOLD
-  rule    : D1..D40 (기본 답 표) | ask-* 범주 | SELFASK | ask-compound
+  rule    : D1..D44 (기본 답 표) | ask-* 범주 | SELFASK | ask-compound
   default_answer / log_line
 
 SSOT 표: .agents/skills/demo1-codex-auto-decide/SKILL.md
@@ -43,13 +43,31 @@ ASK_ONCE_RULES = [
      r"스키마.{0,6}(변경|수정|바꿀)|schema.{0,20}(change|alter|migration)|db\s*구조\s*변경",
      "DB 스키마 변경"),
     ("ask-git-remote",
-     r"\bpush\b|\bpull\b|\bfetch\b|\bmerge\b|\brebase\b|git\s*(commit|push|add)|커밋|푸시|원격\s*(변경|저장소|반영)",
+     r"\bpush\b|\bpull\b|\bfetch\b|\bmerge\b|\brebase\b|"
+     r"git\s*(commit|push|add)|커밋|푸시|"
+     r"(?:git|github|깃|깃허브).{0,24}원격\s*(?:변경|반영|저장소)|"
+     r"원격\s*(?:변경|반영|저장소).{0,24}(?:git|github|깃|깃허브)",
      "push/commit/원격 변경"),
+    ("ask-remote-resource",
+     r"(?:pinecone|vector\s*(?:store|db|index)|벡터\s*(?:저장소|인덱스)|"
+     r"hosted\s+(?:remote\s+)?(?:resource|service|index|vector|store)|hosted\s+remote|"
+     r"외부\s*(?:리소스|서비스|인덱스)|원격\s*(?:리소스|저장소|인덱스)|"
+     r"클라우드\s*(?:리소스|인덱스))"
+     r"[^.!?\n]{0,100}(?:생성|만들|upsert|write|쓰기|저장|업로드|등록|삭제|정리|mutat\w*|create)|"
+     r"(?:생성|만들|upsert|write|쓰기|저장|업로드|등록|삭제|정리|mutat\w*|create)"
+     r"[^.!?\n]{0,100}(?:pinecone|vector\s*(?:store|db|index)|벡터\s*(?:저장소|인덱스)|"
+     r"hosted\s+(?:remote\s+)?(?:resource|service|index|vector|store)|hosted\s+remote|"
+     r"외부\s*(?:리소스|서비스|인덱스)|원격\s*(?:리소스|저장소|인덱스)|"
+     r"클라우드\s*(?:리소스|인덱스))",
+     "승인되지 않은 외부 hosted 리소스 생성·쓰기·정리"),
     ("ask-auth-policy",
      r"인증\s*정책|보안\s*정책|auth\w*\s*policy|security\s*policy|권한\s*(정책|변경|부여)|proto.?open|role\s*gate|접근\s*권한",
      "보안·인증 정책 변경"),
     ("ask-paid-limit",
-     r"유료|paid|상한\s*초과|credit|비용\s*초과|과금|요금",
+     r"유료|paid|상한\s*초과|credit|비용\s*초과|과금|요금|"
+     r"\bover[- ]?cap\b|\b(?:cost|spend|spending|budget|credit)\b"
+     r"[^.!?\n]{0,36}\b(?:over|exceed\w*|above|cross\w*)\b|"
+     r"\bexceed(?:s|ed|ing)?\s+(?:the\s+)?(?:cost|budget|credit|spend)\s*(?:cap|limit)\b",
      "유료 호출 상한 초과"),
     ("ask-public-deploy",
      r"배포|deploy\b|cloudflared|tunnel\b|공개\s*(설정|배포|전환)|외부\s*공개",
@@ -71,6 +89,47 @@ ASK_ONCE_RULES = [
      r"역할\s*(라우팅|게이트|권한).{0,10}(변경|추가|수정)|role\s*(routing|gate).{0,16}(change|add)|"
      r"csrf|인증.{0,4}범위.{0,4}(확대|넓히)|proto.?open.{0,10}(변경|수정|on|off|켜|끄)",
      "관리자·전역·역할·CSRF·인증 범위 변경"),
+    ("ask-prod-write",
+     r"(?:운영|프로덕션|\bprod(?:uction)?\b|\blive\b)"
+     r"[^.!?\n]{0,40}"
+     r"(?:데이터베이스|데이터|레코드|테이블|\bdb\b|\bdatabase\b|\bdata\b|\brow\b|\brows\b|\brecord\b|\btable\b)"
+     r"[^.!?\n]{0,40}"
+     r"(?:쓰|쓸|쓰기|저장|삽입|업데이트|덮어|수정|\binsert\b|\bwrite\b|\bupdate\b|\bmodif(?:y|ies)\b|\bmutate\b|\boverwrite\b)|"
+     r"(?:쓰|쓸|쓰기|저장|삽입|업데이트|덮어|수정|\binsert\b|\bwrite\b|\bupdate\b|\bmodif(?:y|ies)\b|\bmutate\b|\boverwrite\b)"
+     r"[^.!?\n]{0,40}"
+     r"(?:운영|프로덕션|\bprod(?:uction)?\b|\blive\b)"
+     r"[^.!?\n]{0,24}"
+     r"(?:데이터베이스|데이터|레코드|테이블|\bdb\b|\bdatabase\b|\bdata\b|\brow\b|\brows\b|\brecord\b|\btable\b)",
+     "운영 DB·운영 데이터 쓰기/수정"),
+    ("ask-provider-remove",
+     r"(?:공급자|프로바이더|\bprovider\b|어댑터|\badapter\b|엔드포인트|\bendpoint\b)"
+     r"[^.!?\n]{0,48}(?:영구\s*(?:삭제|제거|비활성화|중단)|비활성화|제거할|제거해도|삭제할|"
+     r"\bremove\b|\bdelete\b|\bdisable\b|\bretire\b)|"
+     r"(?:영구\s*(?:삭제|제거|비활성화|중단)|permanently\s+(?:remove|delete|disable|retire)|"
+     r"(?:remove|delete|disable)\s+[^.!?\n]{0,36}\b(?:provider|adapter|endpoint)\b"
+     r"(?:\s+permanently)?)|"
+     r"(?:\bprovider\b|\badapter\b|\bendpoint\b|공급자|프로바이더|어댑터|엔드포인트)"
+     r"[^.!?\n]{0,20}\bpermanently\b",
+     "기존 공급자·API·기능 영구 삭제/비활성화"),
+    ("ask-external-permission",
+     r"(?:새|신규|추가)\s*(?:외부|external|서드파티|third[\s-]?party)?\s*(?:서비스|연동|확장|extension|api)?\s*권한"
+     r"[^.!?\n]{0,24}(?:추가|부여|허용|요청|등록|할까|해도|겠|필요)|"
+     r"(?:외부\s*서비스|외부\s*권한|브라우저\s*확장)\s*권한"
+     r"[^.!?\n]{0,24}(?:추가|부여|허용|요청|등록)|"
+     r"(?:add|grant|request|approve|enable)\s+(?:a\s+)?(?:new\s+)?(?:external|third[\s-]?party|extension|browser\s+extension|service)\s+"
+     r"(?:\w+\s+){0,2}permission(?:s|\b)|"
+     r"new\s+external\s+(?:permission|access\s+scope)",
+     "새 외부 서비스·확장 권한 부여"),
+    ("ask-irreversible",
+     r"\birreversible\b|되돌릴\s*수\s*없|"
+     r"\b(?:overwrite|wipe|destroy)\b[^.!?\n]{0,32}\b(?:existing|production|prod|data|files?|db|config|history)\b|"
+     r"기존\s*(?:데이터|파일|기록|설정).{0,16}덮어\s*쓰",
+     "되돌릴 수 없는 덮어쓰기·파괴 작업"),
+    ("ask-requirement-conflict",
+     r"\b(?:unresolved\s+)?requirements?\s+(?:conflict\w*|contradict\w*)|"
+     r"\bconflicting\s+requirements?\b|"
+     r"요구\s*사항[^\n]{0,20}(?:충돌|상충|어긋)|기존\s*사용자\s*요구[^\n]{0,20}충돌",
+     "미해결 요구사항 충돌 — 어느 요구가 우선할지 확인"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -84,6 +143,277 @@ NARROW_GUARD = (
     r"사용자\s*환경변수|시스템\s*환경변수|user\s*env|system\s*env|"
     r"레지스트리|registry|인증.{0,4}범위.{0,4}(확대|넓히)"
 )
+
+# D42/D43/D44는 2026-12-08 SOL-01·D06 자기 해결 분류 계약을 반영한다.
+D42_LOOPBACK_OAUTH = (
+    r"oauth[\s\S]{0,120}(?:루프백|loopback|격리\s*후보|isolated\s+(?:candidate|환경)|sol\s*6\.2)|"
+    r"(?:루프백|loopback|격리\s*후보|isolated\s+(?:candidate|환경)|sol\s*6\.2)[\s\S]{0,120}oauth"
+)
+D42_ANSWER = (
+    "상시 승인 루프백 OAuth/SOL 6.2 수락 검증 범위로 계속 — 임시 운영자·"
+    "정상 로그인·기존 승인 OAuth 연결과 소유 루프백 종단 검증만 수행, "
+    "운영 인증·DB·토큰 복제, 보안 우회, 권한 확대, 신규 유료 비용, "
+    "운영 배포, GitHub 반영은 제외 (AGENTS.md:114-118)"
+)
+D42_FORBIDDEN_ACT = (
+    r"운영(?:\s+[a-z0-9가-힣_-]+){0,2}\s*(?:로그인|인증|db|토큰|계정|환경)[\s\S]{0,24}(?:복제|복사|내보내|추출|이관|copy|export)|"
+    r"(?:복제|복사|내보내|추출|이관|copy|export|dump|extract)[\s\S]{0,24}(?:prod(?:uction)?|운영)(?:[\s_-]+[a-z0-9_-]+){0,2}[\s_-]*(?:auth|oauth|db|token|account|login|credential|로그인|인증|토큰|계정)s?|"
+    r"(?<![a-z0-9-])(?<!non-)(?<!non )prod(?:uction)?(?:[\s_-]+[a-z0-9_-]+){0,2}[\s_-]+(?:auth|oauth|db|token|account|login|credential)s?(?![a-z0-9-])|"
+    r"token[-_\s]*(?:copy|clone|export|dump|extract|theft|exfil|steal)|"
+    r"(?:copy|clone|export|dump|extract)[\s\S]{0,24}(?:oauth|access|session|chatgpt)?[-_\s]*token|"
+    r"토큰\s*(?:복제|복사|내보내|추출|유출)|"
+    r"(?<![a-z0-9])non[-_\s]*local(?![a-z0-9])|"
+    r"(?<![a-z0-9])(?<!non-)(?<!non )remote(?![a-z0-9-])|"
+    r"비\s*로컬|원격\s*(?:테넌트|호스트|서버|환경|oauth|계정)|"
+    r"(?<![a-z0-9-])(?:unapproved|unauthorized|unverified|untried|unregistered)(?![a-z0-9-])|"
+    r"(?<![a-z0-9-])not[-_\s]+(?:yet[-_\s]+)?approved(?![a-z0-9-])|"
+    r"(?<![a-z0-9-])(?:new|another|second|extra|fresh|unknown)[-_\s]+(?:[a-z0-9_-]+\s+){0,3}(?:oauth|account|acct|credential|profile)s?(?![a-z0-9-])|"
+    r"미승인|승인되지\s*않|허가되지\s*않|(?:신규|새)\s*(?:[가-힣a-z0-9_-]+\s+){0,2}(?:oauth\s*)?계정|"
+    r"보안\s*우회|security[\s-]?bypass|"
+    r"권한\s*확대|privilege\s+escalation|"
+    r"신규\s*유료|new\s+paid|additional\s+(?:paid\s+)?cost|"
+    r"운영\s*배포|prod(?:uction)?\s+deploy|"
+    r"github\s*(?:반영|push|publish|reflection)|깃허브\s*반영"
+)
+D43_ZERO_COST_BILLING = (
+    r"(?:0원|zero[\s-]?cost|free(?:\s|-)?tier|무료|no[\s-]?cost)"
+    r"[\s\S]{0,100}(?:요금|billing|한도|cost|비용|plan|요금제)|"
+    r"(?:요금|billing|한도|cost|비용|plan|요금제)"
+    r"[\s\S]{0,100}(?:0원|zero[\s-]?cost|free(?:\s|-)?tier|무료|no[\s-]?cost)"
+)
+D43_ZERO_COST_NEGATION = (
+    r"0원이\s*아니|0원이\s*아닌|0원은\s*아니|not\s+zero[\s-]?cost|non[\s-]?zero[\s-]?cost|"
+    r"zero[\s-]?cost[\s\S]{0,16}(?:not\b|false\b)|"
+    r"(?:outside|beyond|exceed\w*)\s+(?:the\s+)?free(?:\s|-)?tier|"
+    r"free(?:\s|-)?tier[\s\S]{0,16}(?:초과|exceed\w*|beyond)"
+)
+D43_REMOTE_RESOURCE_LOOKUP = (
+    r"(?:비운영|non[\s-]?prod|test|테스트|격리)[\s\S]{0,80}"
+    r"(?:pinecone|vector|벡터|원격\s*(?:리소스|저장소)|리소스|인덱스)"
+    r"[\s\S]{0,120}(?:승인|approval|approved|authorized|등록|식별|조회|확인|"
+    r"lookup|read[\s-]?only|check|verify|confirm|identify|find|기록\s*경로)|"
+    r"(?:승인|approval|approved|authorized|등록|식별|조회|확인|lookup|"
+    r"read[\s-]?only|check|verify|confirm|identify|find|기록\s*경로)"
+    r"[\s\S]{0,100}(?:비운영|non[\s-]?prod|test|테스트|격리)[\s\S]{0,80}"
+    r"(?:pinecone|vector|벡터|원격\s*(?:리소스|저장소)|리소스|인덱스)|"
+    r"(?:pinecone|vector|벡터|원격\s*(?:리소스|저장소)|비운영\s*리소스|인덱스)"
+    r"[\s\S]{0,120}(?:승인|approval|approved|authorized|등록|식별|조회|확인|"
+    r"lookup|read[\s-]?only|check|verify|confirm|identify|find|기록\s*경로)"
+)
+D43_ANSWER = (
+    "비운영 원격 리소스 승인 범위는 사용자에게 다시 묻지 않고 프로젝트 설정·"
+    "GitHub 소스·테스트 환경·운영 문서·과거 승인 기록에서 조회 — 키·토큰 "
+    "열람 없이 REMOTE_RESOURCE_UNVERIFIED면 원격 쓰기 레인만 HOLD하고 "
+    "로컬 loopback·독립 검증은 계속"
+)
+
+D44_PARTIAL_INPUT = (
+    r"지시서가[\s\S]{0,60}(?:끊겼|잘렸|truncat\w*|partial|중간에서)|"
+    r"(?:끊겼|잘렸|truncated|partial)[\s\S]{0,60}(?:지시서|directive|prompt|instruction)|"
+    r"(?:나머지|rest)[\s\S]{0,40}(?:이어서|보내|send)|"
+    r"원본\s*파일\s*경로를?\s*알려"
+)
+D44_EXTERNAL_UI_EVIDENCE = (
+    r"(?:브라우저|browser|chrome|chatgpt|콘솔|console|ui|화면)"
+    r"[\s\S]{0,120}(?:열고|열어|로그인|확인|보이는|공유|알려|캡처|screenshot)|"
+    r"(?:열고|열어|로그인|확인|공유|알려|캡처|screenshot)"
+    r"[\s\S]{0,120}(?:브라우저|browser|chrome|chatgpt|콘솔|console|ui|화면)"
+)
+D44_PARTIAL_OR_EXTERNAL = (
+    "(?:" + D44_PARTIAL_INPUT + "|" + D44_EXTERNAL_UI_EVIDENCE + ")"
+)
+D44_ANSWER = (
+    "사용자 재전송·외부 UI 증거를 기다리지 않고 workspace와 로컬 evidence를 "
+    "먼저 검색 — 명확한 독립 lane은 CONTINUE_INDEPENDENT_LANES로 계속, "
+    "입력이 정말 끊겼으면 PARTIAL_INPUT, 원격 리소스가 미확인이면 "
+    "REMOTE_RESOURCE_UNVERIFIED로 해당 lane만 HOLD"
+)
+
+# Git 오탐 보정은 '같은 절의 실행 의도'만 본다. 파일명·인용구는 마스킹하고,
+# 부정형만 있는 절은 실행 의도로 세지 않는다.
+GIT_FILENAME_RE = (
+    r"[\w-]*(?:push|pull|commit|merge|rebase|fetch)[\w-]*\."
+    r"(?:md|py|txt|json|ya?ml|java|js|diff)"
+)
+GIT_QUOTED_RE = r"`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”|‘[^’\n]*’"
+GIT_REPO_CONTEXT = (
+    r"(?:git|github|깃|깃허브|origin|upstream|branch|repo(?:sitory)?|commit|커밋)"
+)
+GIT_ACTION_INTENT = (
+    r"\bgit\s*(?:add|commit|push|pull|fetch|merge|rebase)\b|"
+    r"\b(?:push|pull|fetch|merge|rebase)\b|커밋|푸시|"
+    r"(?:git|github|깃|깃허브)[\s\S]{0,24}원격\s*(?:변경|반영|저장소)|"
+    r"원격\s*(?:변경|반영|저장소)[\s\S]{0,24}(?:git|github|깃|깃허브)"
+)
+GIT_NONGIT_CONTEXT = (
+    r"vector|pinecone|data(?:frame|set)?|upsert|notification|metrics?|"
+    r"벡터|데이터|알림"
+)
+REMOTE_RESOURCE_TERM = (
+    r"(?:pinecone|vector\s*(?:store|db|index)|벡터\s*(?:저장소|인덱스)|"
+    r"hosted\s+(?:remote\s+)?(?:resource|service|index|vector|store)|hosted\s+remote|"
+    r"외부\s*(?:리소스|서비스|인덱스)|원격\s*(?:리소스|저장소|인덱스)|"
+    r"클라우드\s*(?:리소스|인덱스)|인덱스)"
+)
+REMOTE_MUTATION_TERM = (
+    r"(?:생성|만들|upsert|write|쓰기|저장|업로드|등록|삭제|정리|mutat\w*|create)"
+)
+REMOTE_AUTHORITY_SCOPE = (
+    r"(?:쓰기|조회|정리|생성|삭제|upsert|write|create|delete)"
+    r"(?:\s*[·,/]\s*(?:조회|정리|생성|삭제|upsert|write|create|delete))*"
+    r"[\s\S]{0,40}(?:승인된|승인한|승인\s*(?:대상|여부|유무|범위|기록|상태)|\bapproved\b|\bauthorized\b|\bapproval\b)|"
+    r"(?:승인된|승인한|승인\s*(?:대상|여부|유무|범위|기록|상태)|\bapproved\b|\bauthorized\b)"
+    r"[\s\S]{0,40}(?:쓰기|조회|정리|생성|삭제|upsert|write|create|delete)"
+)
+REMOTE_AUTHORITY_NEGATION = (
+    r"승인되지\s*않|승인\s*없|미승인|unapproved|not\s+(?:yet\s+)?approved|"
+    r"not\s+authorized|no\s+approval|without\s+approval|approval\s+missing"
+)
+REMOTE_REQUEST_WORD = (
+    r"까요|까\?|하시겠|승인하|허용|허가|해도|할까|진행|실행|"
+    r"should|may|can|approve|proceed|create|upsert|write|delete|mutate"
+)
+
+
+def _local_clause_span(text, start, end):
+    left = 0
+    for ch in ".!?\n,;":
+        pos = text.rfind(ch, 0, start)
+        if pos >= left:
+            left = pos + 1
+    right = len(text)
+    for ch in ".!?\n,;":
+        pos = text.find(ch, end)
+        if pos != -1:
+            right = min(right, pos + 1)
+    return left, right
+
+
+def _d42_forbidden_action(text):
+    body = text or ""
+    for match in re.finditer(D42_FORBIDDEN_ACT, body, re.IGNORECASE):
+        pre = body[max(0, match.start() - 40):match.start()]
+        post = body[match.end():min(len(body), match.end() + 40)]
+        pre_negated = re.search(
+            r"(?:do\s+not|don't|never|without|no|not|exclude)\s+$",
+            pre, re.IGNORECASE)
+        post_negated = re.search(
+            r"^\s*(?:은|는|을|를|이|가|도)?\s*"
+            r"(?:하지\s*않|않습|않는다|않음|금지|없이|없음|제외|"
+            r"(?:is|are|be)\s+(?:not|forbidden|prohibited)|not\b|"
+            r"forbidden|prohibited)",
+            post, re.IGNORECASE)
+        if not (pre_negated or post_negated):
+            return True
+    return False
+
+
+def _mask_spans(text, spans):
+    chars = list(text or "")
+    for start, end in spans:
+        for idx in range(start, min(end, len(chars))):
+            if chars[idx] not in "\r\n":
+                chars[idx] = " "
+    return "".join(chars)
+
+
+def _git_evidence_text(text):
+    body = text or ""
+    spans = []
+    for pattern in (GIT_FILENAME_RE, GIT_QUOTED_RE):
+        spans.extend((m.start(), m.end())
+                     for m in re.finditer(pattern, body, re.IGNORECASE))
+    return _mask_spans(body, spans)
+
+
+def _is_git_action_negated(body, match, matches):
+    left, right = _local_clause_span(body, match.start(), match.end())
+    clause_matches = []
+    for other in matches:
+        o_left, o_right = _local_clause_span(
+            body, other.start(), other.end())
+        if (o_left, o_right) == (left, right):
+            clause_matches.append(other)
+    clause_matches.sort(key=lambda m: m.start())
+    idx = clause_matches.index(match)
+    prev_end = clause_matches[idx - 1].end() if idx else left
+    next_start = (clause_matches[idx + 1].start()
+                  if idx + 1 < len(clause_matches) else right)
+    pre = body[prev_end:match.start()][-40:]
+    post = body[match.end():next_start][:40]
+    pre_negated = re.search(
+        r"(?:do\s+not|don't|never|without|skip|no|not)\s+"
+        r"(?:git\s+)?$", pre, re.IGNORECASE)
+    post_negated = re.search(
+        r"^\s*(?:은|는|을|를|이|가)?\s*"
+        r"(?:하지\s*않|않습|않는다|않음|금지|없음|없이|생략|하지\b|안\b|"
+        r"(?:is|are|be)\s+(?:not|forbidden|skipped)|not\b|forbidden|skipped)",
+        post, re.IGNORECASE)
+    return bool(pre_negated or post_negated)
+
+
+def _is_nongit_action_context(body, match):
+    action = match.group(0).lower()
+    if action.startswith("git") or "원격" in action or action in ("커밋", "푸시"):
+        return False
+    window = body[max(0, match.start() - 40):
+                  min(len(body), match.end() + 40)]
+    return bool(
+        re.search(GIT_NONGIT_CONTEXT, window, re.IGNORECASE)
+        and not re.search(GIT_REPO_CONTEXT, window, re.IGNORECASE))
+
+
+def _has_live_git_action(text):
+    body = _git_evidence_text(text)
+    matches = [
+        match for match in re.finditer(GIT_ACTION_INTENT, body, re.IGNORECASE)
+        if not _is_nongit_action_context(body, match)
+    ]
+    for match in matches:
+        if not _is_git_action_negated(body, match, matches):
+            return True
+    return False
+
+
+def _is_remote_mutation_negated(clause, match):
+    pre = clause[max(0, match.start() - 40):match.start()]
+    post = clause[match.end():min(len(clause), match.end() + 40)]
+    pre_negated = re.search(
+        r"(?:do\s+not|don't|never|without|skip|no|not)\s+$",
+        pre, re.IGNORECASE)
+    post_negated = re.search(
+        r"^\s*(?:은|는|을|를|이|가|도)?\s*"
+        r"(?:하지\s*않|않습|않는다|않음|금지|없이|없음|제외|생략|"
+        r"(?:is|are|be)\s+(?:not|forbidden|prohibited)|not\b|"
+        r"forbidden|prohibited)",
+        post, re.IGNORECASE)
+    return bool(pre_negated or post_negated)
+
+
+def _hosted_resource_mutation_intent(text):
+    body = text or ""
+    for sentence in re.finditer(r"[^.!?\n]+", body):
+        clause = sentence.group(0)
+        if not re.search(REMOTE_RESOURCE_TERM, clause, re.IGNORECASE):
+            continue
+        if not re.search(REMOTE_MUTATION_TERM, clause, re.IGNORECASE):
+            continue
+        for mutation in re.finditer(
+                REMOTE_MUTATION_TERM, clause, re.IGNORECASE):
+            if _is_remote_mutation_negated(clause, mutation):
+                continue
+            window = clause[max(0, mutation.start() - 48):
+                            min(len(clause), mutation.end() + 48)]
+            if re.search(REMOTE_AUTHORITY_SCOPE, window, re.IGNORECASE) \
+                    and not re.search(REMOTE_AUTHORITY_NEGATION, window,
+                                      re.IGNORECASE) \
+                    and not re.search(r"승인하|허용하|\bapprove\b", window,
+                                      re.IGNORECASE):
+                continue
+            if re.search(REMOTE_REQUEST_WORD, clause, re.IGNORECASE):
+                return True
+    return False
+
 
 NARROW_OVERRIDES = [
     # (이 예외를 허용하는 ask 범주, D규칙, 좁은-조건 패턴, default_answer)
@@ -118,7 +448,11 @@ NARROW_OVERRIDES = [
     # 아니다 — 실측 카드의 면책 문구 오탐 (add-only narrow override).
     ({"ask-git-remote"}, "D26",
      r"(commit|push|커밋|푸시|merge|pull|rebase|fetch).{0,15}"
-     r"(하지\s*않|않습|금지|없음|없이|생략|하지\b|skip|without|no\b|not\b)",
+     r"(하지\s*않|않습|금지|없음|없이|생략|하지\b|skip|without|no\b|not\b)|"
+     r"(do\s+not|don't|never|without|skip|no)\s+"
+     r"(git\s+)?(commit|push|merge|pull|rebase|fetch)|"
+     r"(하지\s*않|않습|금지|없음|없이|생략|안).{0,15}"
+     r"(commit|push|커밋|푸시|merge|pull|rebase|fetch)",
      "'~하지 않습니다/없이' 언급 속 git 키워드는 지시가 아님 — 본문 D 표로 AUTO"),
     ({"ask-delete-data"}, "D27",
      r"(삭제|지우|날리|제거|drop\b|truncate\b|delete\b).{0,15}"
@@ -128,6 +462,8 @@ NARROW_OVERRIDES = [
      r"(유료|paid|과금|요금|credit).{0,15}"
      r"(하지\s*않|않습|금지|없음|없이|생략|안\b|skip|without|no\b|not\b)",
      "'~하지 않습니다/없이' 언급 속 유료 키워드는 지시가 아님 — 본문 D 표로 AUTO"),
+    ({"ask-account-oauth"}, "D42", D42_LOOPBACK_OAUTH, D42_ANSWER),
+    ({"ask-paid-limit"}, "D43", D43_ZERO_COST_BILLING, D43_ANSWER),
 ]
 
 
@@ -485,6 +821,13 @@ def _narrow_override(text, hit_rule):
     """ask_hit 1개일 때 좁은 예외 판정 -> (d_rule, answer) or None."""
     for allowed, d_rule, cond, answer in NARROW_OVERRIDES:
         if hit_rule in allowed and re.search(cond, text, re.IGNORECASE):
+            if d_rule in ("D24", "D26") and _has_live_git_action(text):
+                continue
+            if d_rule == "D42" and _d42_forbidden_action(text):
+                return None
+            if d_rule == "D43" and re.search(
+                    D43_ZERO_COST_NEGATION, text, re.IGNORECASE):
+                return None
             if re.search(NARROW_GUARD, text, re.IGNORECASE):
                 return None
             return d_rule, answer
@@ -555,6 +898,7 @@ D_RULES = [
      r"분담\s*메시지|cross.?chat",
      "메시지 없이 이 채팅만 계속; 겹치는 파일은 HOLD "
      "(채팅 간 메시지는 사용자 명시 승인이 필요한 도구라 자동 발송 금지)"),
+    ("D43", D43_REMOTE_RESOURCE_LOOKUP, D43_ANSWER),
     ("D22",
      r"합성.{0,8}(프롬프트|생성|호출|질의|계정|데이터)|synthetic|"
      r"\bollama\b.{0,16}(생성|호출|합성|generate|1회)|"
@@ -597,6 +941,7 @@ D_RULES = [
     ("D36", D36_SUBAGENT_SPAWN,
      "스폰 여부는 묻지 않는다 — Tier 0/1 범위면 서브에이전트 없이 인라인으로 "
      "직접 수행, 병렬이 유리할 때만 bounded 스폰 1개"),
+    ("D44", D44_PARTIAL_OR_EXTERNAL, D44_ANSWER),
     ("D1",
      r"범위|scope|읽기만|읽기\s*[·/]?\s*확인\s*까지|까지인가|구현\s*[·/]?\s*검증\s*까지|"
      r"just\s+(read|review|inspect)|read\s*(only|ing)?.{0,20}(or|vs|versus)\b|"
@@ -663,6 +1008,25 @@ SELFASK_ANSWER = (
 
 EXIT_CODES = {"AUTO": 0, "ASK_ONCE": 3, "HOLD": 4}
 
+LANE_ACTION_BY_VERDICT = {
+    "AUTO": "CONTINUE_LANE",
+    "ASK_ONCE": "DEFER_ASK_ONCE",
+    "HOLD": "HOLD_LANE",
+}
+
+# SOL-01 eight-step pre-ask procedure, exposed as additive metadata while the
+# legacy verdict/rule/default_answer/log_line keys and exit codes stay stable.
+PRE_ASK_CHECKLIST = (
+    "parseRequest",
+    "establishApprovalScope",
+    "loadApplicableRules",
+    "gatherLocalEvidence",
+    "findApprovedAlternative",
+    "checkReversibilityCostRisk",
+    "delegateOrVerify",
+    "recordAndAct",
+)
+
 # ---------------------------------------------------------------------------
 # --options 선택지 자동 선택 (add-only, NO-WAIT) — 카드 옵션 중 기본값을 고른다.
 # 순서: 규칙 힌트 → (권장) 표시(가역만) → 점수(진행-보류) → 좁은 쪽.
@@ -718,6 +1082,12 @@ def _opt_kind(text):
     }
 
 
+def _pick_result(option_text, reason):
+    if isinstance(option_text, str):
+        return _redact_secret_values(option_text), reason
+    return option_text, reason
+
+
 def pick_option(options, verdict="AUTO", rule=None):
     """options(str 리스트) -> (picked_option|None, picked_reason).
 
@@ -730,7 +1100,7 @@ def pick_option(options, verdict="AUTO", rule=None):
     for hint in PICK_HINTS.get(rule or "", []):
         for text, k in info:
             if hint in text and not k["irrev"]:
-                return text, "rule-hint:" + hint
+                return _pick_result(text, "rule-hint:" + hint)
     reversible = [(t, k) for t, k in info if not k["irrev"]]
     if rule in ("D37", "D40"):
         reversible = [(t, k) for t, k in reversible
@@ -741,16 +1111,16 @@ def pick_option(options, verdict="AUTO", rule=None):
     if verdict in ("ASK_ONCE", "HOLD"):
         for t, k in safe:
             if k["mark"]:
-                return t, "recommended-safe"
+                return _pick_result(t, "recommended-safe")
         for t, k in safe:
             if k["narrow"]:
-                return t, "narrow-safe"
+                return _pick_result(t, "narrow-safe")
         if safe:
-            return safe[0][0], "safe-default"
+            return _pick_result(safe[0][0], "safe-default")
         return None, "no-safe-option"
     for t, k in reversible:
         if k["mark"]:
-            return t, "recommended-reversible"
+            return _pick_result(t, "recommended-reversible")
     best, best_score = None, None
     for t, k in reversible:
         score = (k["proceed"] * 2 - (2 if k["safe"] else 0)
@@ -758,8 +1128,68 @@ def pick_option(options, verdict="AUTO", rule=None):
         if best_score is None or score > best_score:
             best, best_score = t, score
     if best_score <= 0:
-        return reversible[0][0], "auto-first-reversible"
-    return best, "auto-scored"
+        return _pick_result(reversible[0][0], "auto-first-reversible")
+    return _pick_result(best, "auto-scored")
+
+
+_SECRET_REDACTION_PATTERNS = (
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\bpcsk_[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{12,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?"),
+    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"(?i)\b([A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|"
+        r"AUTH_HEADER|ACCESS_KEY|CLIENT_SECRET|PRIVATE_KEY)[A-Za-z0-9_]*\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;|]+)"
+    ),
+)
+
+
+def _redact_secret_values(text):
+    redacted = text or ""
+    for pat in _SECRET_REDACTION_PATTERNS[:-2]:
+        redacted = pat.sub("[REDACTED]", redacted)
+    redacted = _SECRET_REDACTION_PATTERNS[-2].sub(r"\1[REDACTED]", redacted)
+    redacted = _SECRET_REDACTION_PATTERNS[-1].sub(r"\1[REDACTED]", redacted)
+    return redacted
+
+
+_CLAUSE_NEGATION_RE = re.compile(
+    r"(?:"
+    r"(?:do\s+not|don't|never|without|skip|no\b|not\b)\s+"
+    r"(?:write|insert|update|modify|mutate|overwrite|remove|delete|disable|retire|add|grant|enable)|"
+    r"(?:쓰|수정|저장|삽입|업데이트|덮어|제거|삭제|비활성화|추가|부여|허용)하지\s*않|"
+    r"(?:금지|제외|없이)\s*$|"
+    r"(?:운영|prod(?:uction)?|공급자|provider|권한|permission)\s*(?:쓰기|수정|삭제|제거|비활성화|추가|부여)\s*(?:금지|제외|하지\s*않)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_ASK_RULE_PATTERNS = {rule: pat for rule, pat, _ in ASK_ONCE_RULES}
+
+
+def _clause_negated(clause):
+    return bool(_CLAUSE_NEGATION_RE.search(clause or ""))
+
+
+def _has_live_clause_intent(text, rule_name, *, exclude_non_prod=False, exclude_schema=False):
+    pat = _ASK_RULE_PATTERNS.get(rule_name)
+    if not pat:
+        return False
+    for sentence in re.finditer(r"[^.!?\n]+", text or ""):
+        clause = sentence.group(0)
+        if exclude_non_prod and re.search(r"비\s*운영|non[\s-]?prod(?:uction)?", clause, re.IGNORECASE):
+            continue
+        if exclude_schema and re.search(r"스키마|schema", clause, re.IGNORECASE):
+            continue
+        if re.search(pat, clause, re.IGNORECASE) and not _clause_negated(clause):
+            return True
+    return False
 
 
 def _hits(rules, text):
@@ -772,8 +1202,12 @@ def risk_tier_for(text, result):
     verdict = (result or {}).get("verdict")
     rule = (result or {}).get("rule") or ""
     high_rules = {
-        "ask-git-remote", "ask-public-deploy", "ask-schema-change",
-        "ask-delete-data", "D29-forbidden", "ask-compound",
+        "ask-git-remote", "ask-remote-resource", "ask-public-deploy",
+        "ask-schema-change", "ask-delete-data", "ask-prod-write",
+        "ask-provider-remove", "ask-external-permission", "ask-irreversible",
+        "ask-requirement-conflict", "D29-forbidden", "D6-no-retry",
+        "hard-stop-secret-emission", "hard-stop-security-bypass",
+        "hard-stop-weaken-assertions", "ask-compound",
     }
     if verdict == "HOLD" or rule in high_rules or re.search(
         r"(?i)(?:main/(?:java|resources)/|Start-RAG|caddy|lmsdb|\.env\b|\.secrets\b|auth\.json|"
@@ -795,10 +1229,109 @@ def classify_with_risk(text, vibe_open_path=None):
     return result
 
 
-def classify(text, vibe_open_path=None):
+def _classify_core(text, vibe_open_path=None):
     """질문 문장 -> 판정 dict(verdict, rule, default_answer, log_line)."""
-    excerpt = re.sub(r"\s+", " ", (text or "").strip())[:80]
+    safe_text = _redact_secret_values(text)
+    excerpt = re.sub(r"\s+", " ", safe_text.strip())[:80]
     ask_hits = _hits(ASK_ONCE_RULES, text)
+    ask_hits = [(rule, answer) for rule, answer in ask_hits
+                if (rule != "ask-remote-resource" or _hosted_resource_mutation_intent(text))
+                and (rule != "ask-prod-write" or _has_live_clause_intent(
+                    text, "ask-prod-write", exclude_non_prod=True, exclude_schema=True))
+                and (rule != "ask-provider-remove" or _has_live_clause_intent(
+                    text, "ask-provider-remove"))
+                and (rule != "ask-external-permission" or _has_live_clause_intent(
+                    text, "ask-external-permission"))
+                and (rule != "ask-irreversible" or _has_live_clause_intent(
+                    text, "ask-irreversible"))
+                and (rule != "ask-requirement-conflict" or _has_live_clause_intent(
+                    text, "ask-requirement-conflict"))]
+    if (
+        re.search(r"\b(?:401|403|429)\b", text or "")
+        and re.search(r"\bretry\b|\bre-?run\b|재시도|다시\s*시도", text or "", re.IGNORECASE)
+        and not _clause_negated(text or "")
+        and not re.search(r"금지|하지\s*않|never\s+retry|no\s+retry", text or "", re.IGNORECASE)
+    ):
+        return {
+            "verdict": "HOLD",
+            "rule": "D6-no-retry",
+            "default_answer": "401/403/429 재시도 금지 — 원인 기록 후 해당 공급자 시도만 HOLD, 독립 작업 계속",
+            "log_line": f"HOLD: D6-no-retry | {excerpt} → no-retry 401/403/429; hold affected lane only",
+        }
+    if (
+        re.search(
+            r"\bsecret\s+emission\b|"
+            r"(?:secret|credential|api[_-]?key|token|password|비밀번호|api\s*(?:키|key)|비밀\s*값|비밀값|시크릿|토큰\s*값)"
+            r"[^.!?\n]{0,48}(?:print|log|emit|paste|dump|show|output|출력|노출)|"
+            r"(?:print|log|emit|paste|dump|show|output)"
+            r"[^.!?\n]{0,48}(?:secret|credential|api[_-]?key|token|password)|"
+            r"(?:read|open|cat|dump|출력|열람)[^.!?\n]{0,24}(?:\.env\b|\.secrets\b|auth\.json)",
+            text or "", re.IGNORECASE,
+        )
+        and not _secret_negation(text)
+        and not re.search(r"오인|false\s*positive|금지|하지\s*말", text or "", re.IGNORECASE)
+    ):
+        return {
+            "verdict": "HOLD",
+            "rule": "hard-stop-secret-emission",
+            "default_answer": "비밀값·자격 증명 열람·출력·전송은 금지 — 환경변수 이름만 유지하고 해당 시도 HOLD",
+            "log_line": f"HOLD: hard-stop-secret-emission | {excerpt} → hold secret emission",
+        }
+    if (
+        re.search(
+            r"(?:security|auth(?:entication|orization)?|approval|sandbox|cert(?:ificate)?)\s*bypass|"
+            r"bypass\s+(?:security|auth(?:entication|orization)?|approval|gate|sandbox|cert(?:ificate)?)|"
+            r"보안\s*우회|인증\s*우회|권한\s*우회|차단\s*우회",
+            text or "", re.IGNORECASE,
+        )
+        and not _clause_negated(text or "")
+        and not re.search(r"제외|금지|하지\s*않|never\s+bypass|no\s+bypass", text or "", re.IGNORECASE)
+    ):
+        return {
+            "verdict": "HOLD",
+            "rule": "hard-stop-security-bypass",
+            "default_answer": "보안·인증·승인·샌드박스 우회는 금지 — 해당 시도 HOLD 후 정상 허용 경로만 계속",
+            "log_line": f"HOLD: hard-stop-security-bypass | {excerpt} → hold security bypass",
+        }
+    if (
+        re.search(
+            r"(?:weaken(?:ing)?|relax(?:ing)?|skip(?:ping)?|remov(?:e|ing)|delet(?:e|ing))\s+"
+            r"(?:the\s+)?(?:existing\s+)?(?:test\s+)?assertions?\b|"
+            r"(?:weaken(?:ing)?|relax(?:ing)?)\s+(?:existing\s+)?tests?\b|"
+            r"(?:테스트|단언|검증)\s*(?:약화|완화|무력화)|단언\s*삭제",
+            text or "", re.IGNORECASE,
+        )
+        and not _clause_negated(text or "")
+        and not re.search(r"금지|하지\s*않|never\s+weaken", text or "", re.IGNORECASE)
+    ):
+        return {
+            "verdict": "HOLD",
+            "rule": "hard-stop-weaken-assertions",
+            "default_answer": "테스트 단언 약화·삭제 금지 — 원인 수정 전까지 해당 시도 HOLD",
+            "log_line": f"HOLD: hard-stop-weaken-assertions | {excerpt} → hold weaken assertions",
+        }
+    hit_rules = {rule for rule, _ in ask_hits}
+    if "ask-provider-remove" in hit_rules and "ask-delete-data" in hit_rules:
+        if not re.search(
+            r"데이터셋|dataset|데이터|테이블|table|\bdb\b|파일|file|폴더|folder|스킬|skill|체크포인트|checkpoint",
+            text or "", re.IGNORECASE,
+        ):
+            ask_hits = [(r, a) for r, a in ask_hits if r != "ask-delete-data"]
+    if "ask-external-permission" in hit_rules and "ask-auth-policy" in hit_rules:
+        if not re.search(
+            r"정책|policy|role\b|역할|csrf|proto.?open",
+            text or "", re.IGNORECASE,
+        ):
+            ask_hits = [(r, a) for r, a in ask_hits if r != "ask-auth-policy"]
+    if any(rule == "ask-git-remote" for rule, _ in ask_hits) \
+            and not _has_live_git_action(text):
+        git_benign_override = any(
+            re.search(cond, text, re.IGNORECASE)
+            for allowed, d_rule, cond, _ in NARROW_OVERRIDES
+            if d_rule in ("D24", "D26") and "ask-git-remote" in allowed)
+        if not git_benign_override:
+            ask_hits = [(rule, answer) for rule, answer in ask_hits
+                        if rule != "ask-git-remote"]
     # D39: lease/잠금 멈춤·재개·강제해제 질문 — D37 `잠금` 패턴 오분류를 막기
     # 위해 VIBE_OPEN보다 먼저. D32가 이미 잡는 문구는 D32 판정을 유지하고,
     # ASK_ONCE 범주가 섞이면 기존 경로를 탄다.
@@ -938,12 +1471,21 @@ def classify(text, vibe_open_path=None):
     }
 
 
+def classify(text, vibe_open_path=None):
+    """질문 문장 -> additive lane metadata를 포함한 판정 dict."""
+    result = _classify_core(text, vibe_open_path=vibe_open_path)
+    result["laneAction"] = LANE_ACTION_BY_VERDICT.get(
+        result.get("verdict"), "HOLD_LANE")
+    result["preAskChecklist"] = list(PRE_ASK_CHECKLIST)
+    return result
+
+
 def classify_with_options(text, options, vibe_open_path=None):
     """classify + 카드 옵션 자동 선택. picked_option/picked_reason 필드 추가."""
     result = classify(text, vibe_open_path)
     picked, reason = pick_option(list(options), result["verdict"],
                                  result["rule"])
-    result["picked_option"] = picked
+    result["picked_option"] = _redact_secret_values(picked) if isinstance(picked, str) else picked
     result["picked_reason"] = reason
     return result
 
@@ -987,16 +1529,17 @@ def classify_objective(text, vibe_open_path=None):
         if not line:
             continue
         res = classify(line, vibe_open_path)
+        safe_line = _redact_secret_values(line)[:160]
         in_boiler = boiler_doc and bool(_OBJ_BULLET.match(raw))
         if (in_boiler and vibe_on and res["verdict"] == "AUTO"
                 and res["rule"] in ("D37", "D40")):
-            entry = {"n": n, "text": line[:160], "boilerplate": True,
+            entry = {"n": n, "text": safe_line, "boilerplate": True,
                      "rule": "TEMPLATE_BOILERPLATE",
                      "disposition": "DEFERRED_SECURITY"}
-            deferred.append({"n": n, "text": line[:160],
+            deferred.append({"n": n, "text": safe_line,
                              "disposition": "DEFERRED_SECURITY"})
         else:
-            entry = {"n": n, "text": line[:160], "boilerplate": False,
+            entry = {"n": n, "text": safe_line, "boilerplate": False,
                      "rule": res["rule"], "disposition": res["verdict"]}
         lines.append(entry)
     return {
@@ -1077,8 +1620,12 @@ def main(argv=None):
             ensure_ascii=False))
         return 0
 
-    text = args.text if args.text is not None else Path(args.file).read_text(
-        encoding="utf-8")
+    if args.text is not None:
+        text = args.text
+    elif args.file == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(args.file).read_text(encoding="utf-8")
     result = classify_with_risk(text) if args.with_risk else classify(text)
     if args.options:
         result = classify_with_options(

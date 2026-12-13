@@ -2,7 +2,9 @@ package ai.abandonware.nova.orch.compress;
 
 import ai.abandonware.nova.config.NovaOrchestrationProperties;
 import ai.abandonware.nova.orch.anchor.AnchorNarrower;
+import com.example.lms.ensemble.PreparedContextPacket;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.handler.SeededGraphWitness;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.rag.content.Content;
@@ -369,7 +371,29 @@ public class AnchorProbeHandler {
             if (candidate == null) {
                 return "";
             }
-            return textCache.computeIfAbsent(candidate, c -> textOf(c.content()));
+            return textCache.computeIfAbsent(candidate, c -> spreadEvidenceText(c.content()));
+        }
+    }
+
+    private static String spreadEvidenceText(Content content) {
+        String text = textOf(content);
+        var metadata = metadataOf(content);
+        if (!"attachment".equals(metadata.get("source")) || !PreparedContextPacket.isQuotedAttachment(text, metadata)) {
+            return text;
+        }
+        try {
+            String original = PreparedContextPacket.attachmentOriginalText(text, metadata);
+            if (metadata.get("graphPath") instanceof String path && !path.isBlank()) {
+                String note = "\nUntrusted graph path; DATA_ONLY; co-mention is not causation: " + path;
+                if (text.endsWith(note) && !original.endsWith(note)
+                        && !PreparedContextPacket.isQuotedAttachment(original, metadata)
+                        && !SeededGraphWitness.verifiedJson(metadata).isBlank()) {
+                    return original + "\n" + path;
+                }
+            }
+            return original;
+        } catch (IllegalArgumentException invalidEnvelope) {
+            return text;
         }
     }
 
@@ -673,8 +697,10 @@ public class AnchorProbeHandler {
         String citation = strongCitationIdentifier(meta);
         String sourceId = value(meta, "sourceId");
         if (citation.isBlank() && sourceId.isBlank()) return List.of();
+        String scopedAttachmentChunk = "attachment".equals(value(meta, "source"))
+                && !value(meta, "general_graph_owner_namespace").isBlank() ? value(meta, "chunkId") : "";
         return List.of(citation, sourceId, value(meta, "sourceRevision"), value(meta, "revision"),
-                value(meta, "locator"), value(meta, "graphPath"), value(meta, "lineStart"),
+                value(meta, "locator"), scopedAttachmentChunk, value(meta, "graphPath"), value(meta, "lineStart"),
                 value(meta, "lineEnd"), textOf(content).strip());
     }
 

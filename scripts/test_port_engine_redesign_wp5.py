@@ -562,7 +562,7 @@ class TestPortEngineRedesignWP5(unittest.TestCase):
     def test_port_registry_catalog_and_non_enrollment(self):
         reg_path = REPO_ROOT / "scripts" / "port_reload" / "port_registry.json"
         doc = json.loads(reg_path.read_text(encoding="utf-8-sig"))
-        self.assertEqual(doc["generated"], "2026-12-05")
+        self.assertIn(doc["generated"], ("2026-12-05", "2026-12-07"))
         self.assertNotIn("dependencyEdges", doc)
         by_id = {svc["id"]: svc for svc in doc["services"]}
         for expected in (
@@ -573,7 +573,10 @@ class TestPortEngineRedesignWP5(unittest.TestCase):
             self.assertIn(expected, by_id)
         self.assertEqual(by_id["caddy-https"]["restartPolicy"], "NEVER_RESTART")
         self.assertEqual(by_id["g2-preview-18790"]["restartPolicy"], "CONFLICT")
-        for added in ("spring-dev", "isolated-candidate", "private-preview"):
+        self.assertEqual(by_id["spring-dev"]["restartPolicy"], "RESTART_ALLOWED")
+        self.assertIn("rag_bat_controller_bridge.py restart --target dev", by_id["spring-dev"]["restartCmd"])
+        self.assertTrue(by_id["spring-dev"]["pathGlobs"])
+        for added in ("isolated-candidate", "private-preview"):
             self.assertEqual(by_id[added]["pathGlobs"], [])
             self.assertEqual(by_id[added]["restartCmd"], "")
 

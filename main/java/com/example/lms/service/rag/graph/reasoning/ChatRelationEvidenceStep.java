@@ -14,6 +14,7 @@ import com.example.lms.uaw.experience.ExecutionExperienceEvaluator.StrategyHint;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
+import dev.langchain4j.rag.content.DefaultContent;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -297,7 +298,7 @@ public final class ChatRelationEvidenceStep {
         if (text.length() < 40) return null;
         String url = link.toASCIIString();
         String normDir = "REFUTE".equalsIgnoreCase(direction) ? "REFUTE" : "SUPPORT";
-        return Content.from(TextSegment.from(text.substring(0, Math.min(text.length(), 700)),
+        return new RelationPassage(TextSegment.from(text.substring(0, Math.min(text.length(), 700)),
                 Metadata.from(Map.of(
                         "url", url,
                         "source", url,
@@ -305,24 +306,65 @@ public final class ChatRelationEvidenceStep {
                         "relation_graph", "true",
                         "relation_direction", normDir,
                         "graphPath", "relation_graph:" + normDir.toLowerCase(Locale.ROOT),
-                        "retrieval_source", "relation_graph"))));
+                        "retrieval_source", "relation_graph"))), PassageStage.RETRIEVED, normDir);
+    }
+
+    public static Content citableRelationCopy(Content original, TextSegment segment) {
+        if (original instanceof RelationPassage passage && passage.stage == PassageStage.RETRIEVED
+                && passage.matches(segment)) {
+            return new RelationPassage(segment, PassageStage.CITABLE, passage.direction);
+        }
+        return Content.from(segment);
+    }
+
+    public static Content retainedRelationCopy(Content original, TextSegment segment) {
+        if (original instanceof RelationPassage passage && passage.stage != PassageStage.RETRIEVED
+                && passage.matches(segment)) {
+            return new RelationPassage(segment, PassageStage.RETAINED, passage.direction);
+        }
+        return Content.from(segment);
+    }
+
+    public static boolean isRetainedRelationPassage(Content document) {
+        return document instanceof RelationPassage passage && passage.stage == PassageStage.RETAINED;
+    }
+
+    private enum PassageStage { RETRIEVED, CITABLE, RETAINED }
+
+    // The verified origin travels in process. Only current retrieval exposes graph execution metadata.
+    private static final class RelationPassage extends DefaultContent {
+        private final PassageStage stage;
+        private final String direction;
+        private final String url;
+
+        private RelationPassage(TextSegment segment, PassageStage stage, String direction) {
+            super(segment);
+            this.stage = stage;
+            this.direction = direction;
+            this.url = segment.metadata().getString("url");
+        }
+
+        private boolean matches(TextSegment segment) {
+            return url.equals(segment.metadata().getString("url")) && textSegment().text().equals(segment.text());
+        }
     }
 
     @SafeVarargs
     static List<Content> merge(List<Content> originals, List<Content>... branches) {
         var seen = new HashSet<String>();
-        var texts = new HashSet<String>();
+        record PassageText(String text, boolean refute) {}
+        var texts = new HashSet<PassageText>();
         var merged = new ArrayList<>(originals);
         for (Content doc : originals) {
             String baseLocator = contentIdentity(doc);
             seen.add(baseLocator + (isRefuteDirection(doc) ? "#REFUTE" : "#BASE"));
-            texts.add(doc.textSegment().text().strip());
+            texts.add(new PassageText(doc.textSegment().text().strip(), isRefuteDirection(doc)));
         }
         for (List<Content> branch : branches) {
             for (Content doc : branch) {
                 String locator = contentIdentity(doc);
                 String slotKey = locator + (isRefuteDirection(doc) ? "#REFUTE" : "#BASE");
-                String text = doc.textSegment().text().strip();
+                var text = new PassageText(doc.textSegment().text().strip(), isRefuteDirection(doc));
                 if (!locator.isEmpty() && !seen.contains(slotKey) && !texts.contains(text)) {
                     seen.add(slotKey);
                     texts.add(text);

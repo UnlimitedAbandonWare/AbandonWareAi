@@ -1,0 +1,112 @@
+{
+  "publicBase": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+  "head": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "files": {
+    "main/resources/static/js/chat-evidence-graph.js": {
+      "working-tree": {
+        "before": "f71661304503c03091fbcdd2b7877d8abfe0b48bfb1a4cfc6341a5a6bab3ac12",
+        "after": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+      },
+      "public-main": {
+        "before": "f71661304503c03091fbcdd2b7877d8abfe0b48bfb1a4cfc6341a5a6bab3ac12",
+        "after": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+      }
+    },
+    "main/resources/static/js/chat.js": {
+      "working-tree": {
+        "before": "881a5936bbef4f592084f80fa015c9db81153ecc1c2abafde4e67bb2daaacf13",
+        "after": "ccf558116611618243b0d169e65b89ccdecfa59f8d2c711e41588ccfa4c04cfe"
+      },
+      "public-main": {
+        "before": "6d5a880891b9be1b1c3aa25a3606e8bf75e06451d9a5b137d6e9b928c1184866",
+        "after": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+      }
+    },
+    "src/test/js/chat-evidence-graph-ux.test.cjs": {
+      "working-tree": {
+        "before": "91685365fe9e4076520f8b61794d46334d709b1fc0c7101c956f34c77565a095",
+        "after": "633759f2434ee0cd4d0c45d2430d234349a6bbdc774428b5e870f6f69d45dd36"
+      },
+      "public-main": {
+        "before": "57f3df2a0ecfd8c6f0cb47f28f13d4d75091b811b41e582e45a16e636581e725",
+        "after": "d2c93acf2362bf6e397af880a285f681e92c6642c5010e124cdb69c855c0608e"
+      }
+    },
+    "src/test/js/chat-evidence-status-regression.test.cjs": {
+      "working-tree": {
+        "before": "b9d0c80792c20139a121590c695e5fb963bed3f470254e849eda44c97d3f1138",
+        "after": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+      },
+      "public-main": {
+        "before": "b9d0c80792c20139a121590c695e5fb963bed3f470254e849eda44c97d3f1138",
+        "after": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+      }
+    },
+    "README.md": {
+      "working-tree": {
+        "before": "4cad1d20007a4ec335dd5c976a1f50d939882ad80dfff1ab422fefa14e511e7d",
+        "after": "8f94ece7c334931b95bdebf58c1e0e401f2a56acef8f9c13e6193d5921b05782"
+      },
+      "public-main": {
+        "before": "0561ec9b325140e970ce3196700a547bfc8b85ab513b1af0b4c319c899aace4e",
+        "after": "4956b323f7c4e8273177eed0e717b0b18a9937efc5edc844ccb7d7f49d45e04f"
+      }
+    },
+    "docs/architecture/feature-status.md": {
+      "working-tree": {
+        "before": "e10996bfd2a98fe963cb3f03995e0176f925bf6bd5f3678aeb9abdd3b3dc39f9",
+        "after": "c78c349c930eeefdae75adc0350d720ec748ff69ab7695b6618a75c59025d75e"
+      },
+      "public-main": {
+        "before": "083bf910345a2294fdef457adec5bb79c420d115511b2bc9fb0b31ec0f8096fc",
+        "after": "c40ddf5439c8c727883b143d632219be03ecd43234b51735db3e0c63e3934ba6"
+      }
+    },
+    "main/java/com/example/lms/api/ChatApiController.java": {
+      "working-tree": {
+        "before": "edf16570ef636d1bede30df98885955a0190bbfa16c8269b2129c1940a0f5fb4",
+        "after": "1ca0a1a755777a8516eb3a2e79aa2653580cb146e7269be0cffaf359f847e2d1"
+      },
+      "public-main": {
+        "before": "affb2de31c91566231bd6ba5051f68f69fbd97a9cbea6f376558fcd4bc4966b0",
+        "after": "b7582f14b575d164fd3ef9acb3506f831a8c0f47e230f77f02f3835891f4412a"
+      }
+    },
+    "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java": {
+      "working-tree": {
+        "before": "51632f6a9c4c99d710b149cb900f30057d2e27f2fb4f15ff6c77ad1bb523ef69",
+        "after": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+      },
+      "public-main": {
+        "before": "51632f6a9c4c99d710b149cb900f30057d2e27f2fb4f15ff6c77ad1bb523ef69",
+        "after": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+      }
+    },
+    "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+      "working-tree": {
+        "before": "8cd0704d5bb017609dcfe5e1ba01fcace24989433bba6a397842596cdf029303",
+        "after": "82ffa127a2f8714e89eaef3494127c38a3694cb0adb5e2ef89f2768ec2e8b2e5"
+      },
+      "public-main": {
+        "before": "6e538d262602049d87360bf13835bc213398d79c8dc46b3d5285aac3273aeffe",
+        "after": "bb694ed17d7bd02e43edf28ecc9f57df8ea98e5ad337f2daab777952f4d4cf90"
+      }
+    }
+  },
+  "patches": {
+    "working-tree": {
+      "name": "working-tree.patch",
+      "bytes": 32785,
+      "sha256": "7abf8419090eadbb3a23707f153f5ef2563444cac2c0988fd1f48806be355c94",
+      "forward": true,
+      "reverse": true
+    },
+    "public-main": {
+      "name": "public-main.patch",
+      "bytes": 26430,
+      "sha256": "a8798902e38ddab1619158d92e3bec44f893eab97f3b397fe8f80932f0aaacf5",
+      "forward": true,
+      "reverse": true
+    }
+  }
+}

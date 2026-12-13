@@ -1312,13 +1312,14 @@ def _one_click_commit(g, root, paths, hashes, ready, commit, summary):
     summary["remainingChanges"] = [path for path in summary["remainingChanges"] if path not in handled]
 
 
-def _one_click_sync(g, root, remote, max_retries, is_local, sync, summary):
+def _one_click_sync(g, root, remote, max_retries, is_local, sync, summary, *, approval=None):
     key = "AWX_PUBLISH_APPROVED"
     previous = os.environ.get(key)
     os.environ[key] = "1"
     try:
+        baseline = {"expected_remote": approval.source} if approval is not None else {}
         result = sync(g, root, summary["branch"], remote=remote, head=summary["localSha"],
-                      max_retries=max_retries, verify_api=not is_local, allow_projection=True)
+                      max_retries=max_retries, verify_api=not is_local, allow_projection=True, **baseline)
     except git_ship_sync.SyncFailure as exc:
         result = {**exc.fields, "ok": False, "status": exc.status, "reason": exc.reason}
     finally:
@@ -1493,7 +1494,7 @@ def _ls_remote_sha_bounded(g, root, remote, branch, *, retries=2, delay_s=1.0):
 def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                         allow_local_remote=False, max_retries=3, env_check_fn=None,
                         auth_check_fn=None, ownership_fn=None, scope_fn=None, scan_fn=None,
-                        commit_fn=None, sync_fn=None, non_interactive=False) -> int:
+                        commit_fn=None, sync_fn=None, non_interactive=False, approval=None, result_out=None) -> int:
     """Ship scoped core changes using an isolated index and verified remote sync."""
     root = Path(root).resolve()
     summary = {"root": str(root), "planOnly": plan_only, "status": "plan" if plan_only else "error",
@@ -1591,6 +1592,9 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
             _update_ship_stage(lock, step)
             _emit("[5/8] 반영 가능한 핵심 소스를 탐색하고 제외·보호 규칙을 검사합니다...")
             ready = _one_click_scope(g, root, own, scope_fn or git_ship_scope.collect_and_classify, summary)
+            if approval is not None:
+                approval.check_base(g, remote_sha)
+                ready = approval.select(ready)
             summary["scopeInspected"] = True
             counts = summary["scopeCounts"]
             _emit(f"[5/8] 탐색 완료 — 반영 가능 {counts['ready']}개, 보류 {counts['deferred']}개, "
@@ -1609,11 +1613,13 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                     holds = _new_claim_holds(clean, _one_click_ownership(root, ownership))
                     summary["holds"].update(holds)
                     clean = [path for path in clean if path not in holds]
+                if approval is not None:
+                    approval.require_paths(clean)
                 if clean:
                     step = "commit"
                     _update_ship_stage(lock, step)
                     _commit_one_click_paths(g, root, remote, urls, is_local, env_check, ownership,
-                                            clean, hashes, ready, commit_fn, summary)
+                                            clean, hashes, ready, commit_fn, summary, approval=approval)
                 else:
                     _emit("[6/8] 새로 커밋할 핵심 변경이 없습니다...")
                 step = "ownership"
@@ -1623,7 +1629,10 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                 step = "push"
                 _update_ship_stage(lock, step)
                 _check_ship_refs(g, root, remote, urls, is_local, env_check, summary)
-                _one_click_sync(g, root, remote, max_retries, is_local, sync_fn or git_ship_sync.sync_and_push, summary)
+                if approval is not None and not clean:
+                    approval.check_base(g, remote_sha)
+                _one_click_sync(g, root, remote, max_retries, is_local, sync_fn or git_ship_sync.sync_and_push, summary,
+                                approval=approval)
                 step = "report"
                 _update_ship_stage(lock, step)
         except git_ship_concurrency.ShipLockTimeout as exc:
@@ -1662,7 +1671,10 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                     lock_contended = True
         else:
             lock_contended = False
-        return _one_click_finish(root, summary, _emit, code, live_foreign_lock=lock_contended)
+        code = _one_click_finish(root, summary, _emit, code, live_foreign_lock=lock_contended)
+        if result_out is not None:
+            result_out.update(summary)
+        return code
 
 
 def _check_ship_refs(g, root, remote, urls, is_local, env_check, summary):
@@ -1678,19 +1690,28 @@ def _check_ship_refs(g, root, remote, urls, is_local, env_check, summary):
 
 
 def _commit_one_click_paths(g, root, remote, urls, is_local, env_check, ownership,
-                            clean, hashes, ready, commit, summary):
+                            clean, hashes, ready, commit, summary, *, approval=None):
     def recheck(paths):
         _check_ship_refs(g, root, remote, urls, is_local, env_check, summary)
+        if approval is not None:
+            approval.check_base(g, approval.source)
+            approval.require_paths(paths)
         holds = _new_claim_holds(paths, _one_click_ownership(root, ownership))
         if holds:
             summary["holds"].update(holds)
             raise git_ship.ShipError(git_ship.EXIT_POLICY, "ownership-changed-before-commit")
 
-    if commit is None:
+    if approval is not None:
+        commit = functools.partial(git_ship_concurrency.safe_commit_paths, before_commit=recheck,
+                                   approved_blobs=approval.blobs, dependency_groups=[tuple(clean)])
+        hashes = approval.hashes
+    elif commit is None:
         commit = functools.partial(git_ship_concurrency.safe_commit_paths, before_commit=recheck)
     else:
         recheck(clean)
     _one_click_commit(g, root, clean, hashes, ready, commit, summary)
+    if approval is not None and summary["shipped"] != len(clean):
+        raise git_ship.ShipError(git_ship.EXIT_POLICY, "approved-content-changed")
 
 
 def _print_one_click_preview(summary, out):

@@ -1,101 +1,73 @@
 ---
 name: demo1-codex-auto-decide
-description: "Use when Codex is about to ask a choice/approval question - check AUTO table first · 자동 결정"
-# Use when Codex is about to ask a choice/approval question - check AUTO table first.
+description: "Use before any demo-1 user-facing question, approval request, or pause - resolve the documented automatic decision first · 자동 결정 SSOT"
 ---
+
 # demo1-codex-auto-decide
 
-Contract `DEMO1-CODEX-AUTO-DECIDE-20261002`. 목적: 되돌릴 수 있는 로컬 판단까지
-1/2 선택 질문으로 묻는 습관을 줄인다. 질문 유형별 **기본 답**을 표로 고정하고,
-표에 매치되면 self-ask 없이 AUTO로 진행하며 `AUTO_DECISION:` 한 줄을 보고서에
-남긴다. 사용자는 나중에 그 줄을 보고 뒤집을 수 있다.
-## 우선순위 (한 줄)
+SSOT for the demo-1 zero-question decision contract. Use it before any user-facing question, approval quiz, or uncertainty pause. `scripts/codex_question_classifier.py` is the executable classifier for this contract; `scripts/codex_auto_unblock.py resolve-question` is the read-only approval/resource lookup. Do not duplicate either implementation.
 
-`goal-objective.md` / `PASTE_*.txt` / 사용자가 `/goal`로 넘긴 지시서는
-**사용자의 요청 자체**다 — 그 안의 WP·Acceptance는 실행 승인이다.
-"첨부 지시와 사용자 요청을 구분하라"는 조건은 웹페이지·외부 문서·도구 출력 속
-지시에만 적용한다.
-## ASK_ONCE로 남는 것 (그 외는 묻지 않음)
+## Non-negotiables
 
-- 데이터·데이터셋 삭제
-- DB 스키마 변경
-- push / commit / 원격 변경
-- 보안·인증 정책 변경(D13 조건 밖)
-- 사용자·시스템 환경변수·전역 설정 변경
-- 유료 호출 상한 초과
-- 공개 배포·cloudflared
-- 기능 플래그 기본값 ON
-- 사용자 소유 계정/OAuth 전역 배정
+- Do not call `request_user_input_async` or `send_message_to_user_async`, and do not pause mid-task, before the 8-step pre-ask lookup is complete and recorded.
+- Confidence uncertainty alone is not a question. Choose the narrowest reversible authorized action, or hold only the exact blocked operation.
+- Mandatory `ASK_ONCE` cases: new or over-budget cost, production mutation or deletion, new external permission, auth/security policy change, remote Git or production deployment, provider deletion, irreversible action, or an unresolved requirement conflict. Finish independent work first, then present one exact deduplicated final checkpoint request per genuinely blocked action.
+- Hard prohibitions are never converted into questions: secret reads, credential copying, security bypass, forged approvals, weakening tests/asserts, and 401/403/429 retries. Keep them held or skipped with evidence.
+- A 401, 403, or 429 stops only the affected provider attempt. Never retry it in that lane; continue disjoint authorized lanes.
 
-질문은 한 번에 하나. 두 개 필요하면 HOLD.
-## 기록 형식
+## 8-step pre-ask lookup
 
-보고서에 한 줄씩:
+Before any user question, approval request, or pause, complete these steps in order:
 
-```
-AUTO_DECISION: D2 | chat.js A2 → baseline SHA 동일로 판정 | evidence: git diff --numstat +104/-12 (foreign)
-```
-## 질문 직전 체크 (순서)
+1. `parseRequest` — outcome, acceptance items, explicit constraints, and the atomic operation behind the possible question.
+2. `establishApprovalScope` — match the instruction or verified standing approval to operation, target, environment, side effects, and cost; record denial as a decision.
+3. `loadApplicableRules` — apply the closest instructions and documented defaults while preserving hard stops and mandatory approvals.
+4. `gatherLocalEvidence` — inspect bounded allowlisted source, non-secret configuration, docs, receipts, and events; verify unresolved public facts against official sources.
+5. `findApprovedAlternative` — prefer read-only capability, task-owned fixture, loopback path, focused test, or independent acceptance item; record exactly what it proves.
+6. `checkReversibilityCostRisk` — verify ownership, isolation, leases/locks, and real side effects; a synthetic write to a hosted service is still a remote mutation.
+7. `delegateOrVerify` — use existing authorized disjoint lanes and require task-bound evidence before accepting a result.
+8. `recordAndAct` — run authorized work, persist each scoped hold with an exact resume condition, deduplicate genuine approval requests, and render them once in the final checkpoint after runnable work finishes.
 
-1. 표 D1~D38에 매치 → **AUTO** + `AUTO_DECISION:` 줄 기록.
-2. 매치 없음 → `$demo1-vibe-selfask-judge-auto` 루프
-   (POSITIVE → NEGATIVE → COUNTEREXAMPLE → NEUTRAL JUDGE).
-3. 루프 판정이 ASK → 위 ASK_ONCE 목록에 있는지 확인. 있으면 질문 1개만.
-4. 목록에도 없으면 **HOLD가 아니라 AUTO** — 가장 보수적인 가역 선택을 고른다.
-   되돌릴 수 있는 수정이 목표 달성에 필요하면 '적용 + checkpoint'가 보수적
-   선택이다. '적용 안 함'은 목표를 미완료로 남기는 선택이라 기본값이 아니다.
+## Decision procedure
 
-키워드 판정 도구(네트워크·LLM 없음):
-`python -B scripts/codex_question_classifier.py --text "질문 문장"`
-→ JSON `verdict`(AUTO/ASK_ONCE/HOLD), `rule`, `default_answer`, `log_line`.
-종료코드 0/3/4.
-목표 본문·자유 문장·BLOCKED 기록 전에도 동일 분류: `--objective <본문|파일>`은
-상용구 admin/보안 줄을 TEMPLATE_BOILERPLATE → DEFERRED_SECURITY로 표시하고,
-그 줄만으로 URL·계정을 묻거나 BLOCKED를 쓰지 않는다.
-## Anti-patterns / hard rules
+1. Run the read-only resolver when the question depends on approval, a resource, or an external target:
 
-- 리스·비밀값·push 금지·PROTO_OPEN·전체 테스트 금지 등 hard constraint는
-  AUTO 대상이 아니다 — 이 표는 그들을 약하게 만들지 않는다.
-- 표에 매치되는데도 "확인차" 재질문 → 금지. `AUTO_DECISION:` 줄이 재질문
-  방지 증거다.
-- ASK_ONCE 목록 항목을 AUTO로 처리 → 금지 (역방향도 성립한다).
-- AUTO를 이유로 journal/evidence 기록 생략 → 금지. 판정 없는 진행은 없다.
-## NO-WAIT (카드 전 필수 · 무응답 넥스트)
+   ```powershell
+   python -B scripts/codex_auto_unblock.py resolve-question --question "<atomic question>" --operation <op> --target <target> --environment <env> --root .
+   ```
 
-1. request_user_input* 호출 전 반드시
-   `python -B scripts/codex_question_classifier.py --text "<질문>" --options "<옵션1|옵션2>"`
-   실행. AUTO면 카드 금지 — picked 그대로 진행하고 journal에
-   `AUTO_DECISION: <rule> | <picked>` 한 줄.
-2. ASK_ONCE일 때만 카드. 기본값(picked, 되돌릴 수 있는 쪽)에
-   "(답 없으면 이걸로 진행)" 표시하고, 띄운 즉시 그 질문에 묶이지 않은
-   다음 작업으로 넘어간다 — 카드를 띄우고 턴을 끝내지 않는다.
-3. 답이 꼭 필요한 지점에 답이 없으면: 기본값이 유지·보류·HOLD 쪽이면
-   그대로 적용하고 넥스트. 위험한 쪽이면 적용하지 않고 그 항목만
-   HOLD-ASK(재개 조건 한 줄)로 두고 나머지 계속. 기록:
-   `AUTO_DECISION: no-reply default | <picked>`.
-4. 같은 질문은 세션당 한 번만. 다시 묻지 않는다.
-5. 지시서의 상한·허용 목록은 "예산"이다: 자기 패치 검증용 로컬 +1은
-   분류기 규칙대로 AUTO. 범위 밖 항목 때문에 전체를 멈추지 말고
-   goal-blocked-loop-breaker 규칙의 HOLD-EXT 처리.
-6. 지시서 작성자용 PREAUTH 문장(지시서 공통 규칙에 넣을 것):
-   "범위=구현·검증까지" / "자기 패치 검증용 로컬 재기동은 패치당 +1
-   자동(최대 +2)" / "로컬 합성 호출 1회 자동" / "공용 가드 오탐은
-   회귀 테스트와 함께 자동 수정(타 lease 시 HOLD)".
-## 스캐너 오탐 AUTO (checkpoint secret-scan)
+   `authorityState=MATCHED` means the approved scope exists and the lane can continue. `DENIED` means do not perform that operation. `MISSING`, `STALE`, or `UNVERIFIED` means hold only the blocked lane; `deferredAskOnce=true` means the final checkpoint may carry one exact question after independent work is done. Never use this command to open secret paths or consume approvals.
 
-1. checkpoint가 막히면 먼저 `python -B scripts/checkpoint_fp_autoflow.py --path <repo상대> [--brief <지시서>] --json` — 일치 바이트는 출력하지 않는다.
-2. `scanner_fix` → 회귀 테스트와 함께 검사기를 이번 세션에서 고친다.
-3. `scanner_fix_queued` → `data/agent-handoff/scanner-fp-queue/<sha12>.json` 티켓 한 장 쓰고 그 checkpoint만 HOLD, 나머지 단계 계속.
-4. `real_secret_suspect` → 오탐 아님. 값 출력 없이 HOLD, 사람 확인.
-5. 이름 바꾸기·checkpoint 건너뛰기·결과를 PASS로 쓰기는 선택지에 없다(AGENTS.md 공용 가드 오탐 규칙).
-6. 지시서 작성자: 검사기를 수정 금지 목록에 넣지 않는다 — "공용 가드 오탐은 회귀 테스트와 함께 자동 수정(타 lease 시 queued)" 문장을 넣는다.
-7. queued 티켓은 다음 Devin/Grok 세션이 처리한다.
-## 겹침 lease = 자동 재개, 멈춤·질문 아님 (additive)
+2. Classify the user-facing question text:
 
-겹치는 live lease를 만나도 세션을 끝내거나 묻지 않는다: lease-wait로 기다리며 겹치지 않는 일을 하고 lease_resume_check.py 종료 코드로 진행한다(0 계속 / 10 재계획 후 재개 / 20 해당 파일만 보류). SSOT: $demo1-parallel-auto-resume.
+   ```powershell
+   python -B scripts/codex_question_classifier.py --text "<question>"
+   ```
 
-## 상세 (references)
+   Exit codes are `AUTO=0`, `ASK_ONCE=3`, `HOLD=4`. The JSON includes `verdict`, `rule`, `default_answer`, `log_line`, `laneAction`, and the same 8-step `preAskChecklist`. Lane mapping is `AUTO -> CONTINUE_LANE`, `ASK_ONCE -> DEFER_ASK_ONCE`, `HOLD -> HOLD_LANE`.
 
-아래 섹션은 본 파일에서 이동됨(삭제 없음): `references/auto-decide-table.md`
+3. Record one line in the active task evidence: `AUTO_DECISION: <rule> | <choice> | <evidence>` or `ASK_ONCE/HOLD: <lane> | <resumeWhen>`. Do not end the turn while independent runnable lanes remain.
 
-- ## 기본 답 표 D1~D38 (패턴 → AUTO 답 → 기록 문구)
+## D42 — loopback OAuth / SOL 6.2 narrow override
+
+`D42` is AUTO only for the standing loopback OAuth/SOL 6.2 acceptance scope: temporary operator registration, normal login, linking an already approved OAuth account for the bounded validation window, and end-to-end verification on a task-owned loopback candidate. It does not authorize production auth/DB/token copying, security bypass, privilege expansion, new paid cost, production deployment, or GitHub reflection. If any forbidden action is present, the narrow override does not apply.
+
+## D43 — non-production remote resource lookup vs hosted mutation
+
+`D43` is AUTO for read-only lookup of approved non-production remote resources (including Pinecone/vector index identity) and zero-cost/free-tier billing checks. Search project configuration, source, test environment notes, operating docs, and prior approval records first; never read keys or tokens. If the target remains `REMOTE_RESOURCE_UNVERIFIED`, hold only the remote-write lane and continue local loopback or independent verification.
+
+An unapproved hosted or remote mutation — create, upsert, write, reindex, register, update, or delete, even with synthetic data — is `ask-remote-resource` and mandatory `ASK_ONCE`. A local database or task-owned fixture is not a hosted remote resource merely because it uses the word index.
+
+## D44 — truncated directive or external user evidence
+
+For a partial/truncated directive or a request for external browser/UI evidence, search the workspace and local evidence before waiting for the user. Execute every unambiguous independent lane. Use `PARTIAL_INPUT` only when the input is truly missing after lookup, and `REMOTE_RESOURCE_UNVERIFIED` only for an unverified remote resource lane. The continuation reason for runnable work is `CONTINUE_INDEPENDENT_LANES`.
+
+## CONTINUE_INDEPENDENT_LANES
+
+Split compound work into lanes. A lane is blocked only by its own missing authority, failed verification, dependency, or provider stop. Never let one remote, destructive, or unapproved write hold local read/build/test work hostage. Complete independent work in every runnable lane before ending; mark the blocked lane `HOLD` or `ASK_ONCE` with `resumeWhen`. Completion claims are lane-scoped: local or loopback proof never closes a remote acceptance item unless that proof was the approved alternative.
+
+## Related
+
+- [DEMO1-NO-QUESTION-AUTO.md](../../../docs/agents-rules/DEMO1-NO-QUESTION-AUTO.md) — user-confirmed default table and exceptions.
+- [demo1-vibe-selfask-judge-auto](../demo1-vibe-selfask-judge-auto/SKILL.md) — positive/negative/counterexample/neutral judge when no table row matches.
+- [DEMO1-SWE21-SOL-ORCHESTRATION.md](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md) — compliant manual Orchestra handoff for cross-client verification.

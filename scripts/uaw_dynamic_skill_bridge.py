@@ -54,6 +54,8 @@ CIRCUIT_CONSECUTIVE = 2   # 연속 N개 세션 마찰/거절 시 서킷 OPEN
 CACHE_TTL_S = 300         # 무결성 캐시 유효 시간(초)
 MAX_SESSIONS = 60         # 관측 상한 (속도 보호)
 OBSERVE_DAYS = 7          # 관측 창(일)
+MAX_ROLLOUT_TAIL_BYTES = 2 * 1024 * 1024  # 초대형 rollout 파일 꼬리 스캔 상한
+RETIRED_SKILLS = frozenset({"jev-tool-router"})
 
 # --- codex-mode 튜너블 --------------------------------------------------------
 JB_PENALTY = 1.2          # 점프백(재시도 루프) 실패 패널티 계수
@@ -85,6 +87,7 @@ REFUSED_WORD_RE = re.compile(
     rb"refus(?:ed|al)[- ]?as[- ][a-z0-9-]+|refused[- ][a-z0-9-]{2,60}")
 TOTAL_TOKENS_RE = re.compile(rb'"total_tokens"\s*:\s*(\d+)')
 FILENAME_DATE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T")
+_SKILL_TOKEN_RE = re.compile(rb"[A-Za-z0-9_-]+")
 # 스킬명 출처는 SKILL.md 디스커버리(_discover_skill_names). 경로·디렉터리
 # 토큰 오인을 막기 위해 bare-prefix 정규식 폴백은 두지 않는다(D03).
 # UAW_SKILL_ROOTS(os.pathsep 구분)로 오프라인 테스트 시 스캔 루트를 강제한다.
@@ -166,7 +169,7 @@ def _discover_skill_names(root=None) -> dict:
         used.append(d.as_posix())
         for h in hits:
             nm = h.parent.name
-            if nm and not nm.startswith("."):
+            if nm and not nm.startswith(".") and (env_override or nm not in RETIRED_SKILLS):
                 names.add(nm)
     if env_override:
         source = "env:%s" % SKILL_ROOTS_ENV
@@ -186,10 +189,8 @@ def _skill_name_re(names):
                   key=lambda n: (-len(n), n))
     if not alts:
         return None
-    body = b"|".join(
-        rb"(?<![A-Za-z0-9_-])" + re.escape(n.encode("utf-8"))
-        + rb"(?![A-Za-z0-9_-])" for n in alts)
-    return re.compile(body)
+    body = b"|".join(re.escape(n.encode("utf-8")) for n in alts)
+    return re.compile(rb"(?<![A-Za-z0-9_-])(?:" + body + rb")(?![A-Za-z0-9_-])")
 
 
 def boltzmann(xs, tau: float) -> list[float]:
@@ -220,7 +221,7 @@ def temperature(total_observations: int) -> float:
     return max(TAU_MIN, TAU0 * (ANNEAL ** min(n, 400)))
 
 
-def _scan_rollout(path: Path, skill_re) -> dict:
+def _scan_rollout(path: Path, skill_re, skill_token_map: dict[bytes, str] | None = None) -> dict:
     """rollout 1개 -> {mentions, friction, refused, tokens, jb, cb}."""
     m = {"mentions": Counter(), "friction": 0, "refused": 0,
          "tokens": 0, "jb": 0, "cb": 0}
@@ -230,19 +231,33 @@ def _scan_rollout(path: Path, skill_re) -> dict:
         m["error"] = True
         return m
     with stream:
-        for line in stream:
-            if skill_re is not None:
-                for mt in skill_re.finditer(line):
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        if size > MAX_ROLLOUT_TAIL_BYTES:
+            stream.seek(size - MAX_ROLLOUT_TAIL_BYTES)
+            stream.readline()  # drop partial leading line
+        else:
+            stream.seek(0)
+        data = stream.read()
+        if data:
+            if skill_token_map is not None:
+                for tok in _SKILL_TOKEN_RE.findall(data):
+                    nm = skill_token_map.get(tok)
+                    if nm is not None:
+                        m["mentions"][nm] += 1
+            elif skill_re is not None:
+                for mt in skill_re.finditer(data):
                     m["mentions"][mt.group(0).decode("utf-8", "replace")] += 1
-            for key, pats in _PATTERN_GROUPS:
-                for pat in pats:
-                    if pat in line:
-                        m[key] += line.count(pat)
-            if b"refus" in line:
-                m["refused"] += sum(1 for _ in REFUSED_WORD_RE.finditer(line))
-            if b"total_tokens" in line:
-                for mt in TOTAL_TOKENS_RE.finditer(line):
-                    m["tokens"] += int(mt.group(1))
+        for key, pats in _PATTERN_GROUPS:
+            for pat in pats:
+                cnt = data.count(pat)
+                if cnt:
+                    m[key] += cnt
+        if b"refus" in data:
+            m["refused"] += sum(1 for _ in REFUSED_WORD_RE.finditer(data))
+        if b"total_tokens" in data:
+            for mt in TOTAL_TOKENS_RE.finditer(data):
+                m["tokens"] += int(mt.group(1))
     return m
 
 
@@ -256,14 +271,20 @@ def observe_sessions(sessions_dir=None, days: int = OBSERVE_DAYS,
     이름이 하나도 없으면 mention 스캔을 생략하고 나머지 지표만 집계한다.
     """
     sdir = Path(sessions_dir) if sessions_dir else _sessions_dir()
+    env_override = bool(os.environ.get(SKILL_ROOTS_ENV))
     names = sorted({n for n in (skill_names or [])
-                    if isinstance(n, str) and n})
+                    if isinstance(n, str) and n and (env_override or n not in RETIRED_SKILLS)})
     if names:
         names_source = "explicit"
     else:
         disc = _discover_skill_names()
         names, names_source = disc["names"], disc["namesSource"]
     skill_re = _skill_name_re(names)
+    skill_token_map = (
+        {n.encode("utf-8"): n for n in names}
+        if names and all(re.fullmatch(r"[A-Za-z0-9_-]+", n) for n in names)
+        else None
+    )
     out = {"sessionsDir": str(sdir), "files": 0, "sessions": [], "errors": [],
            "namesSource": names_source, "skillNames": names}
     if not sdir.is_dir():
@@ -274,11 +295,18 @@ def observe_sessions(sessions_dir=None, days: int = OBSERVE_DAYS,
     except OSError:
         out["errors"].append("sessions-scan-failed")
         return out
-    files = [p for p in files if _file_in_window(p, days)]
-    files.sort(key=lambda p: p.stat().st_mtime)  # 오래된→최신 (EWMA 시간축)
-    out["files"] = len(files)
-    for path in files[-max_sessions:]:
-        m = _scan_rollout(path, skill_re)
+    staged: list[tuple[float, Path]] = []
+    for p in files:
+        if not _file_in_window(p, days):
+            continue
+        try:
+            staged.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    staged.sort(key=lambda item: item[0])  # 오래된→최신 (EWMA 시간축)
+    out["files"] = len(staged)
+    for _, path in staged[-max_sessions:]:
+        m = _scan_rollout(path, skill_re, skill_token_map)
         if m.get("error"):
             out["errors"].append(path.name)
             continue
@@ -294,8 +322,9 @@ def aggregate(obs: dict, skill_names=None) -> dict:
     실패 배분: 세션의 friction/jb/cb 총량을 mention 비율로 배분한다.
     """
     sessions = obs.get("sessions") or []
+    env_override = bool(os.environ.get(SKILL_ROOTS_ENV))
     names = sorted({n for n in (skill_names or [])
-                    if isinstance(n, str) and n})
+                    if isinstance(n, str) and n and (env_override or n not in RETIRED_SKILLS)})
     if names:
         names_source = "explicit"
     else:
@@ -368,7 +397,7 @@ def _cache_fresh(cache: dict | None) -> bool:
     if not cache:
         return False
     epoch = cache.get("generatedEpoch")
-    return isinstance(epoch, (int, float)) and (time.time() - epoch) < CACHE_TTL_S
+    return isinstance(epoch, (int, float)) and 0 <= (time.time() - epoch) < CACHE_TTL_S
 
 
 def _write_cache(root, agg: dict) -> dict | None:
@@ -381,16 +410,20 @@ def _write_cache(root, agg: dict) -> dict | None:
                "namesSource": agg.get("namesSource"),
                "skills": agg.get("skills") or {},
                "errors": agg.get("errors") or []}
+    tmp = None
     try:
         cp = _cache_path(root)
         cp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cp.with_suffix(".tmp")
+        tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n",
                        encoding="utf-8")
         os.replace(tmp, cp)
         return payload
     except OSError:
         return None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _offload_score(name, stat: dict) -> float:
@@ -461,12 +494,15 @@ def _codex_meta(codex: bool) -> dict | None:
                         "offload": OFFLOAD_GAIN}}
 
 
-def _gather_stats(names, root, refresh, sessions_dir):
+def _gather_stats(names, root, refresh, sessions_dir,
+                  days: int = OBSERVE_DAYS, precomputed: dict | None = None):
     """캐시 우선 스킬 통계 로드 (fail-soft: 예외 시 빈 dict)."""
     try:
+        if isinstance(precomputed, dict):
+            return precomputed
         cache = None if refresh else _load_cache(root)
         if not _cache_fresh(cache):
-            obs = observe_sessions(sessions_dir=sessions_dir,
+            obs = observe_sessions(sessions_dir=sessions_dir, days=days,
                                    skill_names=names)
             agg = aggregate(obs, skill_names=names)
             cache = _write_cache(root, agg) or {
@@ -491,18 +527,21 @@ def _no_candidates(codex_mode: bool) -> dict:
 
 def rank_skills(skill_names, root=None, refresh: bool = False,
                 sessions_dir=None, codex_mode: bool = False,
-                top: int | None = None) -> dict:
+                top: int | None = None, days: int = OBSERVE_DAYS,
+                precomputed: dict | None = None) -> dict:
     """요청 스킬 목록에 UAW 동적 가중치를 계산해 랭킹한다 (fail-soft 균등 강등).
 
     scores 항목: {p, x, circuitOpen, uses, frictionEwma, jb, cb, offload,
     moe?, strategy?}; codex-mode 시 codex 가중치 블록 + moe/strategy 추가.
     rankedSkills 는 p 내림차순이며 top 지정 시 상위 N개만 남긴다.
     """
+    env_override = bool(os.environ.get(SKILL_ROOTS_ENV))
     names = sorted({n for n in (skill_names or [])
-                    if isinstance(n, str) and n})
+                    if isinstance(n, str) and n and (env_override or n not in RETIRED_SKILLS)})
     if not names:
         return _no_candidates(codex_mode)
-    cache = _gather_stats(names, root, refresh, sessions_dir)
+    cache = _gather_stats(names, root, refresh, sessions_dir,
+                          days=days, precomputed=precomputed)
     stats = cache.get("skills") or {}
     tau = temperature(cache.get("totalUses", 0))
     xs = [_score_x(stats.get(n) or {}, name=n, codex=codex_mode)
@@ -576,15 +615,17 @@ def main(argv=None) -> int:
     if names:
         out = rank_skills(names, root=root, refresh=args.refresh,
                           sessions_dir=args.sessions_dir,
-                          codex_mode=args.codex_mode, top=args.top)
+                          codex_mode=args.codex_mode, top=args.top,
+                          days=args.days)
     else:
         obs = observe_sessions(sessions_dir=args.sessions_dir, days=args.days)
         agg = aggregate(obs)
         cache = _write_cache(root, agg)
         out = rank_skills(list((agg.get("skills") or {}).keys()),
-                          root=root, refresh=True,
+                          root=root, refresh=False,
                           sessions_dir=args.sessions_dir,
-                          codex_mode=args.codex_mode, top=args.top)
+                          codex_mode=args.codex_mode, top=args.top,
+                          days=args.days, precomputed=agg)
         out["cacheWritten"] = bool(cache)
         out["observedSessions"] = agg.get("observedSessions", 0)
     out["elapsedMs"] = round((time.perf_counter() - t0) * 1000, 3)

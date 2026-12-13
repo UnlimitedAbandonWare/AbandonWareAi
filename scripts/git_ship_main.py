@@ -162,7 +162,7 @@ def _build_verified_candidate(g: git_ship.Git, root: Path, cmp_info: dict, *,
 def _push_under_main_lock(g: git_ship.Git, root: Path, remote: str, urls: tuple[str, str],
                           is_local: bool, src_branch: str, snapshot_prefix: str, cmp_info: dict,
                           cand: dict, state_ctx: dict, *, run_candidate_tests: bool, max_retries: int,
-                          ownership_fn, emit, summary: dict) -> str:
+                          ownership_fn, emit, summary: dict, approval=None) -> str:
     max_wait = float(os.environ.get("AWX_MAIN_PUSH_LOCK_WAIT_S", "45.0"))
     for attempt in range(2):
         with ExitStack() as push_locks:
@@ -195,6 +195,8 @@ def _push_under_main_lock(g: git_ship.Git, root: Path, remote: str, urls: tuple[
                 git_ship_report.write_ship_receipt(root, summary, live_foreign_lock=False, receipt_dir=MAIN_RECEIPT_DIR)
                 summary["_receiptWritten"] = True
                 return "report"
+        if approval is not None:
+            raise git_ship.ShipError(git_ship.EXIT_POLICY, "remote-main-changed-before-push")
         summary["_activeStep"] = "compare"
         main_merge.ensure_commits_present(g, remote, [(main_merge.DEFAULT_TARGET_BRANCH, live_main or "")], allow_fetch=True)
         cmp_info = main_merge.compare_main_and_source(g, root, live_main, cmp_info["sourceSha"], src_branch, snapshot_prefix)
@@ -236,7 +238,7 @@ def _prepare_scope_and_source(g: git_ship.Git, root: Path, cfg: dict, src_branch
                               plan_only: bool, approve_initial: bool, skip_source_sync: bool,
                               run_candidate_tests: bool, interactive: bool, remote: str, allow_local_remote: bool,
                               max_retries: int, env_check, auth_check, ownership_fn, emit,
-                              summary: dict, state_ctx: dict, prev_resume: dict | None) -> tuple:
+                              summary: dict, state_ctx: dict, prev_resume: dict | None, approval=None) -> tuple:
     head_0, cached_main, cached_src = _seed_baseline_shas(g, root, remote, src_branch, summary)
     state_ctx["worktreeHeadSha"] = head_0
     summary["_activeStep"] = "env"
@@ -269,6 +271,9 @@ def _prepare_scope_and_source(g: git_ship.Git, root: Path, cfg: dict, src_branch
         g, root, own, summary, can_commit=can_commit, hold_reason=hold_reason,
         check_ready_secrets=not plan_only, main_sha=main_sha, remote_src=src_sha, emit=emit)
     scope = _apply_easy_selection(g, root, own, scope, summary)
+    if approval is not None:
+        approval.check_base(g, src_sha, main=main_sha)
+        scope = {**scope, "ready": list(approval.select({row["path"]: row for row in scope["ready"]}).values())}
     snapshot_prefix = cfg.get("snapshotSha", "")
     state_ctx.update(policyDigest=main_resume.compute_policy_digest(root, snapshot_prefix, run_candidate_tests),
                      ownershipDigest=main_resume.compute_ownership_digest(own, can_commit),
@@ -284,8 +289,11 @@ def _prepare_scope_and_source(g: git_ship.Git, root: Path, cfg: dict, src_branch
         summary["_activeStep"] = "source-sync"
         src_sha = main_source.sync_source_short_locked(
             g, root, remote, urls, src_branch, cur_branch, is_local, approve_initial, skip_source_sync,
-            snapshot_prefix, max_retries, _check_main_env, env_check, ownership_fn, scope, main_sha, src_sha, emit, summary)
+            snapshot_prefix, max_retries, _check_main_env, env_check, ownership_fn, scope, main_sha, src_sha, emit, summary,
+            approval=approval)
         main_sha = git_ship_easy._ls_remote_sha_bounded(g, root, remote, main_merge.DEFAULT_TARGET_BRANCH, retries=1)
+        if approval is not None and main_sha != approval.main:
+            raise git_ship.ShipError(git_ship.EXIT_POLICY, "remote-main-changed-before-push")
         state_ctx.update(worktreeHeadSha=(g.try_out(["rev-parse", "--verify", "HEAD"]) or "").strip() or head_0,
                          lastCompletedStep="source-sync")
         summary.update(mainBeforeSha=main_sha, remoteSha=main_sha, sourceSha=src_sha)
@@ -298,12 +306,12 @@ def _run_pipeline_core(g: git_ship.Git, root: Path, cfg: dict, src_branch: str, 
                        plan_only: bool, approve_initial: bool, skip_source_sync: bool,
                        run_candidate_tests: bool, interactive: bool, input_fn, remote: str,
                        allow_local_remote: bool, max_retries: int, env_check, auth_check,
-                       ownership_fn, emit, summary: dict, state_ctx: dict, prev_resume: dict | None) -> str:
+                       ownership_fn, emit, summary: dict, state_ctx: dict, prev_resume: dict | None, approval=None) -> str:
     urls, is_local, snapshot_prefix, main_sha, src_sha, recovered = _prepare_scope_and_source(
         g, root, cfg, src_branch, plan_only=plan_only, approve_initial=approve_initial, skip_source_sync=skip_source_sync,
         run_candidate_tests=run_candidate_tests, interactive=interactive, remote=remote, allow_local_remote=allow_local_remote,
         max_retries=max_retries, env_check=env_check, auth_check=auth_check, ownership_fn=ownership_fn,
-        emit=emit, summary=summary, state_ctx=state_ctx, prev_resume=prev_resume)
+        emit=emit, summary=summary, state_ctx=state_ctx, prev_resume=prev_resume, approval=approval)
     if recovered:
         return "verify"
     summary["_activeStep"] = "compare"
@@ -351,7 +359,8 @@ def _run_pipeline_core(g: git_ship.Git, root: Path, cfg: dict, src_branch: str, 
     state_ctx["lastCompletedStep"] = "initial-approval"
     return _push_under_main_lock(
         g, root, remote, urls, is_local, src_branch, snapshot_prefix, cmp_info, cand, state_ctx,
-        run_candidate_tests=run_candidate_tests, max_retries=max_retries, ownership_fn=ownership_fn, emit=emit, summary=summary)
+        run_candidate_tests=run_candidate_tests, max_retries=max_retries, ownership_fn=ownership_fn, emit=emit,
+        summary=summary, approval=approval)
 
 
 def _init_main_summary(root: Path, src_branch: str, plan_only: bool) -> dict:
@@ -416,7 +425,7 @@ def one_click_main_flow(g: git_ship.Git, root, *, plan_only: bool = False, appro
                         skip_source_sync: bool = False, run_candidate_tests: bool = True, interactive: bool = False,
                         input_fn=input, out=print, remote: str = "origin", source_branch: str | None = None,
                         allow_local_remote: bool = False, max_retries: int = 2, env_check_fn=None,
-                        auth_check_fn=None, ownership_fn=None) -> int:
+                        auth_check_fn=None, ownership_fn=None, approval=None, result_out=None) -> int:
     """Safely integrate and push verified source snapshots to main with minimal lock coupling."""
     if remote != "origin":
         out("반영 대상은 origin/main으로 고정되어 있습니다.")
@@ -430,7 +439,7 @@ def one_click_main_flow(g: git_ship.Git, root, *, plan_only: bool = False, appro
     summary, step, code = _init_main_summary(root, src_branch, plan_only), "main-pipeline", 0
     plan_snap = _worktree_snapshot(g, root) if plan_only else None
     repo_branch = main_resume.repo_branch_fingerprint(root, remote, src_branch)
-    prev_resume = None if plan_only else main_resume.load_resume_state(root)
+    prev_resume = None if plan_only or approval is not None else main_resume.load_resume_state(root)
     state_ctx = {"taskId": main_resume.select_task_id(prev_resume, repo_branch),
                  "repoBranch": repo_branch, "lastCompletedStep": "init"}
 
@@ -447,7 +456,7 @@ def one_click_main_flow(g: git_ship.Git, root, *, plan_only: bool = False, appro
             run_candidate_tests=run_candidate_tests, interactive=interactive, input_fn=input_fn, remote=remote,
             allow_local_remote=allow_local_remote, max_retries=max_retries, env_check=env_check_fn or git_ship_env.check_environment,
             auth_check=auth_check_fn or git_ship_env.check_github_auth, ownership_fn=ownership_fn, emit=_emit,
-            summary=summary, state_ctx=state_ctx, prev_resume=prev_resume)
+            summary=summary, state_ctx=state_ctx, prev_resume=prev_resume, approval=approval)
     except git_ship_concurrency.ShipLockTimeout as exc:
         code, step = git_ship.EXIT_LOCK, "lock"
         summary["error"] = str(exc).partition(":")[0] or "ship-lock-timeout"
@@ -469,7 +478,10 @@ def one_click_main_flow(g: git_ship.Git, root, *, plan_only: bool = False, appro
     summary.pop("_activeStep", None)
     with ExitStack() as receipt_locks:
         contended = False if summary.get("_receiptWritten") else _acquire_receipt_guard(root, receipt_locks, plan_only, summary.get("failedStep"))
-        return _finish_main_ship(root, summary, state_ctx, _emit, code, live_foreign_lock=contended)
+        code = _finish_main_ship(root, summary, state_ctx, _emit, code, live_foreign_lock=contended)
+        if result_out is not None:
+            result_out.update(summary)
+        return code
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

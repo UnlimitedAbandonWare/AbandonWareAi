@@ -66,9 +66,14 @@ public class ChatResponseDto {
             String finishReason, boolean partial, boolean hasText, String responseId,
             Integer inputTokens, Integer outputTokens, Integer totalTokens, String providerCode) {
         public static GenerationTermination from(com.example.lms.llm.gateway.LlmResponseTerminalException terminal) {
+            return from(terminal, terminal.partialText());
+        }
+
+        private static GenerationTermination from(com.example.lms.llm.gateway.LlmResponseTerminalException terminal,
+                String visibleText) {
             var metadata = terminal.metadata();
             var usage = metadata.tokenUsage();
-            boolean hasText = terminal.partialText() != null && !terminal.partialText().isBlank();
+            boolean hasText = visibleText != null && !visibleText.isBlank();
             return new GenerationTermination(terminal.status(), terminal.reasonCode(), terminal.incompleteReason(),
                     metadata.finishReason() == null ? null : metadata.finishReason().name(),
                     "incomplete".equals(terminal.status()) && hasText, hasText, metadata.id(),
@@ -79,9 +84,15 @@ public class ChatResponseDto {
 
     public static ChatResponseDto terminal(com.example.lms.llm.gateway.LlmResponseTerminalException terminal,
             Long sessionId) {
-        return new ChatResponseDto(terminal.partialText() == null ? "" : terminal.partialText(), sessionId,
+        return terminal(terminal, sessionId, true);
+    }
+
+    public static ChatResponseDto terminal(com.example.lms.llm.gateway.LlmResponseTerminalException terminal,
+            Long sessionId, boolean publishDraft) {
+        String visibleText = publishDraft && terminal.partialText() != null ? terminal.partialText() : "";
+        return new ChatResponseDto(visibleText, sessionId,
                 terminal.metadata().modelName(), false, null, null, LearningContextMetadata.empty(),
-                List.of(), null, null, GenerationTermination.from(terminal));
+                List.of(), null, null, GenerationTermination.from(terminal, visibleText));
     }
 
     public ChatResponseDto(String content,

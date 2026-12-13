@@ -459,8 +459,10 @@
       (pick==='close'?close(opts):client.focusRequest('open',body,opts)).catch(error=>{if(stamp===gestureEpoch&&!job.signal?.aborted)notice(error);}).finally(()=>{if(gestureJob===job)gestureJob=null;});
     }
     function canPrepareManual(state){
+      const unclaimedReady=state?.connection==='READY'&&state.ready===true;
+      const outputPaused=state?.connection==='PAUSED'&&state.reason==='OUTPUT_PAUSED';
       return !document.hidden&&typeof client.reconnect==='function'&&state?.role==='STANDALONE'
-        &&state.connection==='PAUSED'&&state.reason==='OUTPUT_PAUSED'
+        &&(unclaimedReady||outputPaused)
         &&state.testStatus?.canClaimProducer===true&&state.testStatus?.relay?.activeEventOwner==='none';
     }
     function cancelManualOpen(){const job=manualOpenJob;manualOpenJob=null;job?.abort();}

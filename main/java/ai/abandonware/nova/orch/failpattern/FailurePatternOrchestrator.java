@@ -52,6 +52,7 @@ public final class FailurePatternOrchestrator {
     private final ObjectMapper om;
     private final NovaFailurePatternProperties props;
     private final DebugEventStore debugEvents;
+    private final FailureAlertRelay alertRelay;
 
     private volatile long lastReloadMs = 0;
 
@@ -82,6 +83,18 @@ public final class FailurePatternOrchestrator {
                                      ObjectMapper om,
                                      NovaFailurePatternProperties props,
                                      DebugEventStore debugEvents) {
+        this(detector, metrics, jsonlWriter, cooldown, om, props, debugEvents,
+                new FailureAlertRelay(jsonlWriter, om));
+    }
+
+    public FailurePatternOrchestrator(FailurePatternDetector detector,
+                                     FailurePatternMetrics metrics,
+                                     FailurePatternJsonlWriter jsonlWriter,
+                                     FailurePatternCooldownRegistry cooldown,
+                                     ObjectMapper om,
+                                     NovaFailurePatternProperties props,
+                                     DebugEventStore debugEvents,
+                                     FailureAlertRelay alertRelay) {
         this.detector = detector;
         this.metrics = metrics;
         this.jsonlWriter = jsonlWriter;
@@ -89,9 +102,14 @@ public final class FailurePatternOrchestrator {
         this.om = om;
         this.props = props;
         this.debugEvents = debugEvents;
+        this.alertRelay = alertRelay == null ? new FailureAlertRelay(jsonlWriter, om) : alertRelay;
 
         // Seed once (best-effort)
         reloadFromJsonlIfStale(true);
+    }
+
+    public FailureAlertRelay alertRelay() {
+        return alertRelay;
     }
 
     public void onLogEvent(long tsEpochMillis, String logger, String level, String message) {
@@ -132,6 +150,21 @@ public final class FailurePatternOrchestrator {
         // 4) feedback: write cooldown
         if (props.getFeedback().isEnabled()) {
             cooldown.recordAt(canonicalSource(match.source()), tsEpochMillis, cd.cooldownMs);
+        }
+
+        // 5) deduplicated alert relay (critical auth/billing first hit or >=3 strike escalation)
+        if (props.getJsonl().isWriteEnabled() && alertRelay != null) {
+            FailureCategory cat = FailureCategory.classify(match.kind(), match.source(), match.key(), message);
+            alertRelay.recordFailure(new FailureAlertRelay.IncidentSignal(
+                    tsEpochMillis,
+                    canonicalSource(match.source()),
+                    match.source(),
+                    cat,
+                    match.key(),
+                    "보조 경로 전환으로 응답 계속",
+                    cd.cooldownPolicy == null ? "default_fallback" : cd.cooldownPolicy,
+                    null,
+                    cd.escalated));
         }
     }
 

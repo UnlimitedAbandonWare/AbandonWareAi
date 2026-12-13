@@ -1,0 +1,44 @@
+{
+  "schema": "awx.hyperconnect-prereq-probe.v1",
+  "probedAtUtc": "2026-12-07T04:52:05+00:00",
+  "git": {
+    "branch": "codex/owned-runtime-browser-restart",
+    "localHead": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+    "remoteSha": "516adecb5c1880ffadab299c5059823e3bc27992",
+    "localHeadPublishedOnRemote": false,
+    "sharedContextWorkflowPresent": true,
+    "postCommitHookPresent": true
+  },
+  "telegramGitPrerequisite": {
+    "grokTelegramSkillsAbsorbed": true,
+    "telegramGitAutoPushApplied": false,
+    "dailyLocalGitAutoCommitReceipts": [
+      "2026-12-05.json",
+      "2026-12-06.json",
+      "2026-12-07.json"
+    ],
+    "legacyRootSignalFilesPresent": {
+      "LATEST_HANDOFF.md": false,
+      "SIGNAL.json": false
+    }
+  },
+  "surfaces": {
+    "antigravityDesktop": {
+      "hooksConfigured": true
+    },
+    "codexDesktop": {
+      "localWorkspaceAccess": true,
+      "codexConfigPresent": true,
+      "orchestraInboxPresent": true
+    },
+    "localCodexDot": {
+      "memsyncPresent": true,
+      "dotOutboxPresent": true
+    },
+    "openaiCloudDot": {
+      "directLocalApiAvailable": false,
+      "deliveryMode": "COMMIT_LINK_OR_REDACTED_RELAY_CARD",
+      "agyDotRelayPresent": true
+    }
+  }
+}

@@ -154,22 +154,24 @@ final class ChatTraceSnapshotPointerPersister {
 
         Map<String, String> diagnostics = ChatTraceMetaMessageRestorer.projectDiagnostics(traceMeta);
         String publicEvidence = ChatTraceMetaMessageRestorer.encodePublicEvidence(evidence);
+        int witnessOverhead = ChatTraceMetaMessageRestorer.publicEvidenceWitnessOverhead(publicEvidence);
         boolean detail = !diagnostics.isEmpty() || publicEvidence != null || publicPlanStages != null;
-        String version = detail ? "v3" : DURABLE_ENVELOPE_VERSION;
+        String version = witnessOverhead > 0 ? ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4
+                : detail ? "v3" : DURABLE_ENVELOPE_VERSION;
         if (publicEvidence != null) appendProjection(projection, "publicEvidence", publicEvidence);
         // Preserve the existing answer-scoped execution receipt before sizing optional stage rows.
         diagnostics.forEach((key, value) -> {
             if (key.startsWith("diag.executionMode.")) appendProjection(projection, key, value);
         });
-        appendPublicPlanStages(projection, publicPlanStages);
+        appendPublicPlanStages(projection, publicPlanStages, witnessOverhead);
         diagnostics.forEach((key, value) -> {
             if (key.startsWith("diag.executionMode.")) return;
             String field = key + "=" + value + "\n";
             if ((projection.toString() + field).getBytes(StandardCharsets.UTF_8).length
-                    <= ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES) projection.append(field);
+                    - witnessOverhead <= ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES) projection.append(field);
         });
         byte[] bytes = projection.toString().getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > (!detail ? MAX_DURABLE_PROJECTION_BYTES
+        if (bytes.length - witnessOverhead > (!detail ? MAX_DURABLE_PROJECTION_BYTES
                 : ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES)) {
             version = DURABLE_ENVELOPE_VERSION;
             String minimal = "storageMode=durable_fallback\n"
@@ -186,7 +188,9 @@ final class ChatTraceSnapshotPointerPersister {
             if (encodedExecution != null) {
                 byte[] extended = (new String(bytes, StandardCharsets.UTF_8)
                         + "publicExecution=" + encodedExecution + "\n").getBytes(StandardCharsets.UTF_8);
-                if (extended.length <= ChatTraceMetaMessageRestorer.MAX_EXECUTION_ENVELOPE_BYTES) {
+                int retainedWitnessOverhead = ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4.equals(version)
+                        ? witnessOverhead : 0;
+                if (extended.length - retainedWitnessOverhead <= ChatTraceMetaMessageRestorer.MAX_EXECUTION_ENVELOPE_BYTES) {
                     bytes = extended;
                     version = ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4;
                 }
@@ -196,10 +200,10 @@ final class ChatTraceSnapshotPointerPersister {
         return TRACE_SNAPSHOT_META_PREFIX + snapshotId + "|" + version + "|" + encoded;
     }
 
-    private static void appendPublicPlanStages(StringBuilder projection, String stages) {
+    private static void appendPublicPlanStages(StringBuilder projection, String stages, int witnessOverhead) {
         if (stages == null) return;
         String key = "publicPlanStages";
-        int remaining = ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES
+        int remaining = ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES + witnessOverhead
                 - projection.toString().getBytes(StandardCharsets.UTF_8).length - key.length() - 2;
         if (remaining <= 0) return;
         int end = stages.length() <= remaining ? stages.length() : stages.lastIndexOf(';', remaining);

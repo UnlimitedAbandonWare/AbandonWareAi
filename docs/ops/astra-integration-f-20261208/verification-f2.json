@@ -1,0 +1,117 @@
+{
+  "candidate": "F2",
+  "sha256": "cf2fdbf370d8e9164f2da0e9e6d9d09ef58663d7df3bcdba238dabb4db0fed7a",
+  "base": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "passed": 11,
+  "total": 12,
+  "criteria": [
+    {
+      "id": 1,
+      "check": "기준 커밋과 봉인본",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/build-proof/affinity-release/seal.json",
+      "sha256": "6064d7ae44cdbbcbca228ab456e51e7132c10b8c327fee0e9c1fa2ae3aebc979"
+    },
+    {
+      "id": 2,
+      "check": "기존 패치와 후속 변경의 지문",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/f2-source.json",
+      "sha256": "d94d426094fda6e5f2d991f73e1b40f1594e155cb7befff56bd6e4cf8cf875d1"
+    },
+    {
+      "id": 3,
+      "check": "구성요소별 실제 호출 경로",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/retrieval/origin-tiebreak-verified.json",
+      "sha256": "511d2d18bf3c34810950ff1ec377135320ae8ed5f71771500f9510444c6cc6e3"
+    },
+    {
+      "id": 4,
+      "check": "실제 SOL의 주장·인용·이력 연결",
+      "status": "PARTIAL",
+      "evidence": "var/astra-integration-f-20261208/independent/f2-316-independent.json",
+      "sha256": "0030b512a231f2e8c521323b1272a27e2d7cc26626de708c694c1f8452c86fb2"
+    },
+    {
+      "id": 5,
+      "check": "검색 깊이 및 앵커 기본값과 품질 대조",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/retrieval/packaged-e-f-comparison.json",
+      "sha256": "30389d1cd28dcb7831157ac650ae87902d5992f502067e72b51f379e209fb713"
+    },
+    {
+      "id": 6,
+      "check": "일반 사용자 두 계정의 격리 및 제한된 원격 근거",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/build-proof/affinity-release/controls-receipt.json",
+      "sha256": "67ba91cf759fae6572096326e9b1c0cb262a0545136c1870c6f0dcc228ee4697"
+    },
+    {
+      "id": 7,
+      "check": "지정 모델과 공급자 제한 구분",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/independent/f2-316-independent.json",
+      "sha256": "0030b512a231f2e8c521323b1272a27e2d7cc26626de708c694c1f8452c86fb2"
+    },
+    {
+      "id": 8,
+      "check": "지정한 748개 테스트 및 독립 빌드",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/build-proof/affinity-release/packaged-junit/exact-all-45-receipt.json",
+      "sha256": "aabd44875d7a2dd24cb0bd36f56687ad7889c659fb17f2c9383227a540a77739"
+    },
+    {
+      "id": 9,
+      "check": "통합 패치 정·역방향 대조",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/build-proof/affinity-release/F2-replay-receipt.json",
+      "sha256": "ad6fa162000331b8191f7e2bd25dd9f191bf0ca93ef76e469914310499fe33c0"
+    },
+    {
+      "id": 10,
+      "check": "수정자와 분리한 검수",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/independent/f2-package-independent.json",
+      "sha256": "21c4cf86f040e940bdee096efbfa5e40cf2c9545f7a66a85be3699f3dab35f6a"
+    },
+    {
+      "id": 11,
+      "check": "후보 단위 수락 판정",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/independent/f2-316-independent.json",
+      "sha256": "0030b512a231f2e8c521323b1272a27e2d7cc26626de708c694c1f8452c86fb2"
+    },
+    {
+      "id": 12,
+      "check": "재현 환경과 영수증 묶음",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/f2-source.json",
+      "sha256": "d94d426094fda6e5f2d991f73e1b40f1594e155cb7befff56bd6e4cf8cf875d1"
+    }
+  ],
+  "tests": {
+    "gradleExit": 0,
+    "sealedJUnitExit": 0,
+    "suites": 45,
+    "counts": {
+      "tests": 748,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "entireRepository": "NOT_RUN"
+  },
+  "officialModel": {
+    "requestHash": "0313b2b25bc8aae274ba36fa037c20bd07a2c27e9c0f975a505668e7beece857",
+    "model": "gpt-6.2-sol",
+    "result": "HOLD_EXACT_GRAPH_END_TO_END",
+    "firstEdge": "absent at both graph returns",
+    "secondEdge": "present on inputs 2 and 7, absent after compression"
+  },
+  "hostedAdapter": "B_REMOTE_SYNTHETIC_ONLY",
+  "hostedBrowserOnF": "NOT_RUN",
+  "productionPromotion": "HOLD",
+  "precedingF": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+  "hostedBrowserOnF2": "NOT_RUN"
+}

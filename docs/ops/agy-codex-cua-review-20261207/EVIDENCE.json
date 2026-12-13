@@ -1,0 +1,58 @@
+{
+  "schema": "awx.agy-codex-cua-review-evidence.v1",
+  "taskId": "agy-codex-cua-review-20261207",
+  "baseCommit": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "branch": "codex/owned-runtime-browser-restart",
+  "decision": "PARTIAL_ADOPTION",
+  "selfAskTriad": {
+    "marker": "SELFASK-TRIAD-F0546017",
+    "verdict": "AUTO",
+    "weightedScore": 12,
+    "supporters": 3,
+    "distinctSupportingSources": 17,
+    "citationFailures": 0
+  },
+  "modifiedFiles": [
+    {
+      "path": "scripts/devin_computer_browser_escalator.py",
+      "preimageSha256": "4f6be07d880c08379899945fb9a5d97a302266715eeeda0e54f0e9049e256714",
+      "postimageSha256": "2966d524b66f9b0107fdd370caf32655b36541cd8009fdfcfb1d27acc2c5d518"
+    },
+    {
+      "path": "scripts/test_devin_computer_browser_escalator.py",
+      "preimageSha256": "ce25fc9855314a2d9f9e6d941c8b8a26ba302266715eeeda0e54f0e9049e256714_see_preimages_json",
+      "exactPreimageSha256": "ce25fc9855314a2d9f9e6d941c8b8a26ba3e905afdb6d6271ecc75203e4c94a8",
+      "postimageSha256": "bd02c1b9ec0d7c5d73cc79244566b14b690610d2dfc68d7eac78f80a66fe3aad"
+    }
+  ],
+  "commonVerifier": {
+    "receiptPath": "var/agy-codex-cua-review-20261207/common_verifier_receipt.json",
+    "verdict": "VERIFIED_PENDING_APPROVAL",
+    "verified": true,
+    "testCount": 62,
+    "failures": 0,
+    "skipped": 0,
+    "digestMatches": true
+  },
+  "hydrogenSubagents": [
+    "652fd862-bc1c-4e8c-900d-347dbd72ee85",
+    "03ee564f-36fb-4a76-80b1-54b33039d29f",
+    "4cfa478a-8ce0-40f3-b13e-43405d8da4ed"
+  ],
+  "sol62Sessions": {
+    "sol01": {"threadId": "01a24f33-30bd-7580-a63b-a98acbf50e63", "role": "sol-architect", "sessionDir": "data/agent-handoff/agy-codex/20261207-153124-exec-m_gu9ats"},
+    "sol02": {"threadId": "01a24f33-1f50-7421-9303-340159c6e844", "role": "sol-architect", "sessionDir": "data/agent-handoff/agy-codex/20261207-153119-exec-0e4f0uto"},
+    "sol03": {"threadId": "01a24f33-215b-7282-b017-b889bc22891d", "role": "sol-architect", "sessionDir": "data/agent-handoff/agy-codex/20261207-153120-exec-qrrj6xee"},
+    "sol04": {"threadId": "01a24f33-23c1-7a81-9e23-88a93686ab6d", "role": "sol-architect", "sessionDir": "data/agent-handoff/agy-codex/20261207-153120-exec-kuybdioy"},
+    "sol05": {"threadId": "01a24f3f-7129-7972-8900-d33ab5ac2ef6", "role": "sol-verifier", "verdict": "PARTIAL_ACCEPT", "loopChecks": "9/11"}
+  },
+  "devinRunsRegistered": [
+    "20261207-152752-d01-cua-escalator-boundary-audit-28134d",
+    "20261207-152758-d02-capability-registry-cua-prio-c33666",
+    "20261207-152803-d03-campaign-handoff-quota-audit-567e33",
+    "20261207-152807-d04-agy-codex-sol-cli-bridge-aud-21279b",
+    "20261207-152812-d05-dot-selective-signal-lock-au-5ef59e",
+    "20261207-151822-public-web-research-1869bd"
+  ],
+  "leasesHeldAtExit": 0
+}

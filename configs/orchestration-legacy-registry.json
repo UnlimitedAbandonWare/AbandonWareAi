@@ -9,23 +9,23 @@
   ],
   "architectureRoles": {
     "mainOrchestrator": {
-      "agent": "Antigravity Desktop",
+      "agent": "Antigravity Desktop (initial 6 sessions, adaptive)",
       "engine": "scripts/agy_continuous_engine.py",
       "mcp": "scripts/agy_fleet_mcp.py",
       "responsibilities": [
-        "2-3h continuous multi-wave campaign command & patch accumulation",
-        "SOL 6.2 x5 + Devin <=20 dynamic allocation and rotation",
+        "2-3h continuous multi-wave campaign command & patch accumulation (reversible center-of-gravity)",
+        "Shared desktop-agnostic SOL 6.2 x5 + Devin <=20 dynamic allocation and rotation",
         "Cross-module integration, atomic patch rollback, and wave compaction",
-        "Live Codex Sub-Dealer delta absorption and non-interference fencing"
+        "6-dimension Mutual Vision sync and live Codex delta absorption without role lock-in"
       ]
     },
     "subDealer": {
-      "agent": "Codex Desktop",
-      "bridge": "scripts/orchestra_signal.py + scripts/agy_continuous_engine.py:build_codex_subdealer_brief",
+      "agent": "Codex Desktop (initial 3 sessions, adaptive)",
+      "bridge": "scripts/orchestra_signal.py + scripts/codex_turn_start_cli.py --mutual-vision",
       "responsibilities": [
-        "30-40m high-precision surgical patches and localized bug reproduction",
-        "Rapid user interactive feedback cycles and urgent hotfix recovery",
-        "Independent code review and fine-grained correction of Antigravity waves"
+        "High-precision surgical patches, core harness engineering, and localized bug reproduction",
+        "Rapid user interactive feedback cycles, urgent hotfix recovery, and reversible lead takeover",
+        "Independent code review, verification, and bidirectional Mutual Vision reinforcement"
       ]
     },
     "thinkingForce": {
@@ -195,6 +195,18 @@
       "disposition": "ACTIVE_CANONICAL",
       "role": "100-point rubric quantifier, 8-combo synergy evaluator, 6-tier legacy classifier, and Antigravity->selfimprove Stop receipt bridge",
       "blastRadius": "Read-only CLI + bounded Stop receipt writer in var/selfimprove/"
+    },
+    {
+      "path": "scripts/orch/dyn/desktop_allocator.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Elastic Antigravity/Codex desktop ratio & desktop-agnostic SOL 6.2 (<=5) / Devin (<=20) adaptive allocator",
+      "blastRadius": "Read-only advisor with optional topology update via shared_vision_hub.py commander topology"
+    },
+    {
+      "path": "scripts/orch/mutual_vision.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "6-dimension cross-desktop Mutual Vision synthesizer with perspective-aware blind-spot filtering and strict UTF-8 byte caps",
+      "blastRadius": "Read-only telemetry/knowledge synthesizer exposed via agy_fleet MCP (vision:*/alloc:*) and codex_turn_start_cli --mutual-vision"
     },
     {
       "path": "ScheduledTasks: awx-oauth-refresh-aef5b5fde3, AWX_ChatGPT_OAuth_Keepalive",

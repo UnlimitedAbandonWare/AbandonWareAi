@@ -37,7 +37,8 @@ public class VerbosityDetector {
                     + "|\\b(?:one|single|two|three|four|five|[1-5])[-\\s]+(?:sentences?|lines?)\\b)";
     private static final Pattern WHOLE_RESPONSE_LIMIT = Pattern.compile(
             "(?:(?:전체|최종|종합)\\s*(?:답변|응답)|\\b(?:whole|entire|full)\\s+(?:answer|response)\\b)"
-                    + "[^.?!\\r\\n]{0,28}" + SENTENCE_OR_LINE_COUNT, Pattern.CASE_INSENSITIVE);
+                    + "[^.?!\\r\\n]{0,28}?" + SENTENCE_OR_LINE_COUNT
+                    + "(?:\\s*(?:으로|안으로|이내|내로|로|만))?", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOCAL_SUMMARY_LIMIT = Pattern.compile(
             "(?=[^.!?\\r\\n]{0,80}(?:핵심|요약|결론|\\b(?:summary|takeaway|bottom line)\\b))"
                     + "(?=[^.!?\\r\\n]{0,80}" + SENTENCE_OR_LINE_COUNT + ")"
@@ -47,9 +48,13 @@ public class VerbosityDetector {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern NON_GLOBAL_SENTENCE_LIMIT = Pattern.compile(
             "(?:항목|결과|사례|오해)(?:마다|별로)[^,，;；.!?\\r\\n]{0,36}" + SENTENCE_OR_LINE_COUNT
+                    + "|각각\\s*" + SENTENCE_OR_LINE_COUNT
+                    + "|(?<![가-힣])각\\s+[가-힣A-Za-z0-9]{1,16}(?:을|를|은|는|마다|별로)\\s+" + SENTENCE_OR_LINE_COUNT
                     + "|(?:각각|각\\s*(?:항목|결과|사례|오해)(?:에(?:는)?)?)"
                     + "[^,，;；.!?\\r\\n]{0,36}" + SENTENCE_OR_LINE_COUNT + "\\s*씩"
-                    + "|" + SENTENCE_OR_LINE_COUNT + "\\s+(?:per|for each)\\s+(?:item|result|example)"
+                    + "|\\b(?:for\\s+)?each\\s+[a-z][a-z-]{0,31},?\\s+"
+                    + "(?:(?:write|give|provide|use|in)\\s+)?" + SENTENCE_OR_LINE_COUNT
+                    + "|" + SENTENCE_OR_LINE_COUNT + "\\s+(?:per|for each)\\s+(?:item|result|example|approach|method)(?:es|s)?\\b"
                     + "|\\b(?:do\\s+not|don't)\\b[^.!?\\r\\n]{0,48}" + SENTENCE_OR_LINE_COUNT
                     + "|" + SENTENCE_OR_LINE_COUNT + "(?:으로|로|만)?\\s*(?:답하지|말하지|제한하지)\\s*말",
             Pattern.CASE_INSENSITIVE);
@@ -87,15 +92,16 @@ public class VerbosityDetector {
         boolean boundedOutputRequest = false;
         if (query != null) {
             boolean conflictingCompactInstruction = conflictingCompactInstruction(query);
-            boolean localSentenceLimit = suppressesGlobalSentenceLimit(query);
+            String countInstruction = globalSentenceInstruction(query);
+            boolean localSentenceLimit = countInstruction.isEmpty();
             boundedOutputRequest = !conflictingCompactInstruction && !localSentenceLimit
-                    && (ONE_OR_TWO_SENTENCES.matcher(query).find()
+                    && (ONE_OR_TWO_SENTENCES.matcher(countInstruction).find()
                     || EXACT_COMPACT_OUTPUT.matcher(query).find()
                     || NAME_OR_SINGLE_WORD_OUTPUT.matcher(query).find());
             if (boundedOutputRequest) hint = "brief";
             else if (ULTRA.matcher(query).find()) hint = "ultra";
             else if (!conflictingCompactInstruction && !localSentenceLimit
-                    && DEEP.matcher(query).find() && BRIEF.matcher(query).find()) {
+                    && DEEP.matcher(query).find() && BRIEF.matcher(countInstruction).find()) {
                 // Honor right-most inline self-repair ("자세히 설명해 줘, 아니 짧게 요약해 줘" -> brief; quoted/negated -> standard)
                 var repaired = com.example.lms.gptsearch.decision.ConstraintRoutingResolver.resolveVerbosityWithInlineRepair(query);
                 hint = switch (repaired) {
@@ -106,7 +112,7 @@ public class VerbosityDetector {
             }
             else if (DEEP.matcher(query).find()
                     || FollowUpTopicCarryoverHelper.isMisspelledDetailedElaboration(query)) hint = "deep";
-            else if (!conflictingCompactInstruction && !localSentenceLimit && BRIEF.matcher(query).find()) hint = "brief";
+            else if (!conflictingCompactInstruction && !localSentenceLimit && BRIEF.matcher(countInstruction).find()) hint = "brief";
         }
         int minWords = switch (hint) {
             case "brief" -> minBrief;
@@ -131,8 +137,24 @@ public class VerbosityDetector {
     }
 
     public static boolean suppressesGlobalSentenceLimit(String query) {
-        return query != null && !WHOLE_RESPONSE_LIMIT.matcher(query).find()
-                && (LOCAL_SUMMARY_LIMIT.matcher(query).find() || NON_GLOBAL_SENTENCE_LIMIT.matcher(query).find());
+        return query != null && !query.isEmpty() && globalSentenceInstruction(query).isEmpty();
+    }
+
+    /** Isolate an explicit whole-answer count when the same request also limits individual items. */
+    public static String globalSentenceInstruction(String query) {
+        if (query == null) return "";
+        if (!NON_GLOBAL_SENTENCE_LIMIT.matcher(query).find() && !LOCAL_SUMMARY_LIMIT.matcher(query).find()) {
+            return query;
+        }
+        var whole = WHOLE_RESPONSE_LIMIT.matcher(query);
+        var local = NON_GLOBAL_SENTENCE_LIMIT.matcher(query);
+        while (whole.find()) {
+            // A whole-answer heading can introduce a per-item or negated instruction.
+            if (!local.find(whole.start()) || local.start() >= whole.end()) {
+                return whole.group();
+            }
+        }
+        return "";
     }
 
     private static boolean conflictingCompactInstruction(String query) {

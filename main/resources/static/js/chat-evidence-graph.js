@@ -31,6 +31,8 @@
       const url = new URL(text(value, 2048));
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
       if ([...url.searchParams.keys()].some(key => /token|secret|password|api[_-]?key|auth|session|run[_-]?id|owner/i.test(key))) return '';
+      // Hash routers select a different document. Ordinary section anchors do not.
+      if (/^#(?:[!/]|%2f|%21)/i.test(url.hash)) return '';
       url.hash = '';
       return url.href;
     } catch { return ''; }
@@ -174,8 +176,13 @@
     const body = citationBody(answer);
     const appendix = sourceAppendixList(body);
     const nodes = citationNodes(body, appendix);
-    const textParts = nodes ? nodes.map(node => ({ marked: node.nodeValue, node }))
-      : String(answerText || '').replace(sourceAppendixMarkdown, '').split(/\r?\n/)
+    const plain = String(answerText || body?.textContent || '').replace(sourceAppendixMarkdown, '');
+    // The renderer can leave a text-only body if Markdown is unavailable.
+    // Its literal links, code and appendix are not rendered citation anchors.
+    const ambiguousPlain = (!nodes || !body?.childElementCount) &&
+      /[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)|^\s*#{1,6}\s+sources\s*$/im.test(plain);
+    const textParts = ambiguousPlain ? [] : nodes ? nodes.map(node => ({ marked: node.nodeValue, node }))
+      : plain.split(/\r?\n/)
         .map(line => ({ marked: line, node: null }));
     const markers = new Set();
     const citationLocations = new Map();
@@ -888,5 +895,6 @@
     const source = record.view.sources.find(item => item.cited && !item.ambiguous && item.marker === marker);
     return Boolean(source && record.revealCitation?.(source));
   }
-  return { begin, finalize, invalidate, restore, view, revealCitation, sourceLabel, sourceClassification };
+  return { begin, finalize, invalidate, restore, view, revealCitation, sourceLabel, sourceClassification,
+    citationDocumentUrl: safeUrl };
 });

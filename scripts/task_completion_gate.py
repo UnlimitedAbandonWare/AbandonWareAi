@@ -35,6 +35,11 @@ RESUME_MARKER = "AWX_RESUME"
 RESUME_REQUEST = re.compile(r"AWX_RESUME ([A-Za-z0-9][A-Za-z0-9_.-]{0,119}) (user:[^\s]{1,256}) ([1-9][0-9]{0,9}) ([0-9a-f]{64})")
 STOP_PROVIDER_CODES = {"401", "403", "429"}
 STOP_API_FAILURE = re.compile(r"^\[API 실패: [^\]\r\n]+\][^\r\n]*\(status: (?:401|403|429)\)[ \t]*\r?$", re.M)
+CONTINUE_INDEPENDENT_LANES = "CONTINUE_INDEPENDENT_LANES"
+ADVISORY_RESULT_KEYS = {"nextLaneGuidance"}
+LANE_KEYED_ID = re.compile(
+    r"(?:lane(?:[_ -]?id)?|work(?:[_ -]?item)|item)[\"']?\s*[:=]\s*[\"']?"
+    r"([A-Za-z0-9][A-Za-z0-9_.-]{0,119})", re.I)
 PROTECTED_NAMES = {".auth", ".codex", ".git", ".secrets", "auth.json", "credentials.json", "secrets.json"}
 # The installed Antigravity CLI emits NO_TOOL_CALL for a normal text response.
 AGY_NORMAL_STOPS = {"model_stop", "NO_TOOL_CALL"}
@@ -337,6 +342,16 @@ def resume_fleet(root, manifest):
     return True
 
 
+def post_compact_posture(doc):
+    return (f"Post-compaction posture for {doc['taskId']} r{doc['revision']}: before asking, run the "
+            "8-step pre-ask investigation - parse request; establish approval scope; load rules/skills; "
+            "gather local evidence; find an approved alternative; check reversibility/cost/risk; "
+            "delegate or verify in approved lanes; record and act. Use lane-isolated continuation: "
+            "continue independent runnable lanes with exact lane/run IDs; hold only externally blocked "
+            "lanes with evidence and resumeWhen. Stop truthfully for all-blocked work, explicit user "
+            "stop/cancel, or turn-level 401/403/429.")
+
+
 def record_codex_compaction(root, event):
     """Record the exact task checkpoint before and after native compaction."""
     phase = {"PreCompact": "before", "PostCompact": "after"}.get(event.get("hook_event_name"))
@@ -363,16 +378,22 @@ def record_codex_compaction(root, event):
         evidence = {"generation": 0, "pending": None, "lastCompleted": None}
         if store.state_path.is_file():
             evidence = json.loads(store.state_path.read_bytes())
+        unmatched_after = False
         if phase == "before":
             evidence["generation"] += 1
             evidence["pending"] = {**record, "generation": evidence["generation"]}
         else:
             pending = evidence["pending"]
             if pending is None or (pending["taskId"], pending["trigger"]) != (record["taskId"], trigger):
-                return {}
-            evidence["lastCompleted"] = {"generation": pending["generation"], "before": pending, "after": record}
-            evidence["pending"] = None
-        save_binding(store, evidence)
+                unmatched_after = True
+            else:
+                evidence["lastCompleted"] = {"generation": pending["generation"], "before": pending, "after": record}
+                evidence["pending"] = None
+        if not unmatched_after:
+            save_binding(store, evidence)
+    if phase == "after":
+        return {"hookSpecificOutput": {"hookEventName": "PostCompact",
+                                       "additionalContext": post_compact_posture(doc)}}
     return {}
 
 
@@ -382,9 +403,77 @@ def work_status(item):
 
 
 def has_external_evidence(item):
-    return (work_status(item) == "BLOCKED" and item.get("fallbacksExhausted") is True
+    return (isinstance(item, dict) and work_status(item) == "BLOCKED"
+            and item.get("fallbacksExhausted") is True
             and all(isinstance(item.get(key), str) and item[key].strip()
                     for key in ("evidence", "resumeWhen")))
+
+
+def lane_identity(item, position):
+    if isinstance(item, dict):
+        value = item.get("id")
+        if isinstance(value, str) and value.strip():
+            return value
+    return f"lane-{position + 1}"
+
+
+def lane_descriptor(item, position):
+    lane = {"id": lane_identity(item, position), "status": work_status(item)}
+    if isinstance(item, dict) and "runId" in item:
+        lane["runId"] = item["runId"]
+    return lane
+
+
+def _runnable_lane(item):
+    return not has_external_evidence(item)
+
+
+def lane_text(value, limit=None):
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=True, sort_keys=True)
+        except (TypeError, ValueError):
+            text = str(value)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if limit is None or len(text) <= limit else text[:limit - 1] + "…"
+
+
+def lane_dependencies(item):
+    if not isinstance(item, dict):
+        return set()
+    dependencies = set()
+    for field in ("dependencies", "dependsOn", "blockedBy"):
+        value = item.get(field)
+        if isinstance(value, str) and value.strip():
+            dependencies.add(value)
+        elif isinstance(value, list):
+            dependencies.update(entry for entry in value if isinstance(entry, str) and entry.strip())
+    return dependencies
+
+
+def lane_label(lane):
+    label = lane_text(lane["id"])
+    if "runId" in lane:
+        label += f" (runId {lane_text(lane['runId'])})"
+    return label
+
+
+def lane_guidance(doc, lane, item=None):
+    parts = [f"Run lane {lane_text(lane['id'])} next"]
+    if "runId" in lane:
+        parts.append(f"reuse runId {lane_text(lane['runId'])} exactly")
+    action = None
+    if isinstance(item, dict):
+        for field in ("nextAction", "nextCheck", "acceptanceCheck"):
+            value = item.get(field)
+            if isinstance(value, str) and value.strip():
+                action = value
+                break
+    action = lane_text(action or doc.get("nextAction") or "the next authorized acceptance check", 180)
+    parts.append(f"next authorized check: {action}")
+    return "; ".join(parts) + "."
 
 
 def check_source_attestation(root, doc, sources, verified_images=None, accept_delivery=None):
@@ -462,8 +551,29 @@ def assess(root, binding):
     if doc["remaining"] or doc["blockers"]:
         remaining = doc["remaining"] + doc["blockers"]
         counts = dict(Counter(work_status(item) for item in remaining))
-        status = "BLOCKED" if all(has_external_evidence(item) for item in remaining) else "CONTINUE"
-        return {**result, "status": status, "remaining": counts}
+        held_pairs = [(index, item) for index, item in enumerate(remaining) if has_external_evidence(item)]
+        lane_status = {lane_identity(item, index): work_status(item)
+                       for index, item in enumerate(remaining)}
+        runnable_pairs = [(index, item) for index, item in enumerate(remaining)
+                          if _runnable_lane(item) and not any(
+                              lane_status.get(dependency) not in {None, "COMPLETED"}
+                              for dependency in lane_dependencies(item))]
+        status = "BLOCKED" if not runnable_pairs else "CONTINUE"
+        result = {**result, "status": status, "remaining": counts}
+        if status == "CONTINUE" and held_pairs and runnable_pairs:
+            runnable_lanes = [lane_descriptor(item, index) for index, item in runnable_pairs]
+            first = runnable_lanes[0]
+            held_lanes = [lane_descriptor(item, index) for index, item in held_pairs]
+            result.update(
+                continuationReason=CONTINUE_INDEPENDENT_LANES,
+                runnableLanes=runnable_lanes,
+                runnableLaneIds=[lane["id"] for lane in runnable_lanes],
+                heldLanes=held_lanes,
+                heldLaneIds=[lane["id"] for lane in held_lanes],
+                nextRunnableLane=first,
+                nextLaneGuidance=lane_guidance(doc, first, runnable_pairs[0][1]),
+            )
+        return result
     acceptance = doctor.check_continuity(
         state, expected_task=binding["task"], latest_ref=binding["instruction"],
         expected_revision=doc["revision"], complete=True, environment=binding["environment"],
@@ -537,7 +647,8 @@ def source_ready_postimages(root, binding, result):
 
 
 def progress_snapshot(root, binding, result, doc=None):
-    snapshot = {key: value for key, value in result.items() if key != "revision"}
+    snapshot = {key: value for key, value in result.items()
+                if key != "revision" and key not in ADVISORY_RESULT_KEYS}
     if doc is None:
         try:
             doc = doctor.read_contract(task_path(root, binding["task"]))
@@ -634,28 +745,110 @@ def next_recovery_probe(root, binding, used):
     return None
 
 
-def codex_stop_requested(event, include_message=False):
+def lane_ids_in_text(text):
+    return {match.group(1) for match in LANE_KEYED_ID.finditer(text or "")}
+
+
+def lane_attributed_text(text, lane_ids):
+    if not lane_ids:
+        return False
+    if lane_ids_in_text(text) & lane_ids:
+        return True
+    return any(len(lane) <= 240 and re.search(r"(?<![\w.-])" + re.escape(lane) + r"(?![\w.-])", text)
+               for lane in lane_ids)
+
+
+def lane_attributed_near(message, start, lane_ids):
+    line_start = message.rfind("\n", 0, start) + 1
+    first_end = message.find("\n", start)
+    if first_end == -1:
+        chunk = message[line_start:]
+    else:
+        second_end = message.find("\n", first_end + 1)
+        chunk = message[line_start:second_end if second_end != -1 else len(message)]
+    return lane_attributed_text(chunk, lane_ids)
+
+
+def lane_ids_for_binding(root, binding):
+    if not isinstance(binding, dict):
+        return set()
+    try:
+        doc = doctor.read_contract(task_path(root, binding["task"]))
+    except (OSError, ValueError, TypeError, KeyError):
+        return set()
+    aliases = set()
+    for item in doc["remaining"] + doc["blockers"]:
+        if not isinstance(item, dict):
+            continue
+        for field in ("id", "runId"):
+            value = item.get(field)
+            if isinstance(value, str) and value.strip():
+                aliases.add(value)
+    return aliases
+
+
+def lane_metadata_attributed(event, lane_ids):
+    if not lane_ids:
+        return False
+    fields = ("lane", "laneId", "lane_id", "item", "itemId", "workItem", "workItemId", "runId")
+    containers = [event]
+    if isinstance(event.get("error"), dict):
+        containers.append(event["error"])
+    for container in containers:
+        for field in fields:
+            value = container.get(field)
+            if isinstance(value, str) and value in lane_ids:
+                return True
+    return False
+
+
+def codex_stop_disposition(event, lane_ids=(), include_message=False):
     signals = [str(event.get(key) or "") for key in ("stop_reason", "error", "reason", "status")]
     error = event.get("error")
     if isinstance(error, dict):
         signals.extend(str(error.get(key) or "") for key in ("status", "status_code", "statusCode", "code"))
+    direct = [value.strip().lower() for value in signals]
+    if any(value in STOP_STATES for value in direct):
+        return "stop"
+    lane_scoped = False
+    if any(value in STOP_PROVIDER_CODES for value in direct):
+        if not lane_metadata_attributed(event, lane_ids):
+            return "stop"
+        lane_scoped = True
     message = str(event.get("last_assistant_message") or "")
     tail = message[-4000:]
-    if (any(value.strip().lower() in STOP_STATES | STOP_PROVIDER_CODES for value in signals)
-            or STOP_RESULT.search(tail) or STOP_API_FAILURE.search(tail)):
-        return True
+    for match in STOP_RESULT.finditer(tail):
+        line_end = tail.find("\n", match.start())
+        line = tail[match.start():line_end if line_end != -1 else len(tail)]
+        kind_match = re.match(r"^[ \t]*(?:RESULT|LOOP_STATE):[ \t]*([A-Za-z_]+)", line, re.I)
+        kind = kind_match.group(1).upper() if kind_match else ""
+        if kind.startswith("BLOCKED") and lane_attributed_near(tail, match.start(), lane_ids):
+            lane_scoped = True
+        else:
+            return "stop"
+    for match in STOP_API_FAILURE.finditer(tail):
+        if lane_attributed_near(tail, match.start(), lane_ids):
+            lane_scoped = True
+        else:
+            return "stop"
     if include_message:
         signals.append(message)
     text = " ".join(signals).lower()
     compact = re.sub(r"\s+", "", text)
-    return bool(re.search(
+    if bool(re.search(
         r"(?:\bhttp(?:/[0-9.]+)?\s*(?:status|code)?\s*[:=]?\s*(?:401|403|429)\b"
         r"|(?:error|status[_ ]?code|rate[-_ ]?limit|too many requests|unauthorized|forbidden)\s*[:=]?\s*(?:http(?:/[0-9.]+)?\s*)?(?:401|403|429)\b"
         r"|\b(?:401|403|429)\b\s*(?:unauthorized|forbidden|too many|rate[-_ ]?limit|error)"
         r"|\bcircuit[-_ ]breaker\b)", text)
         or any(token in text for token in ("result: blocked", "paused-by-user", "rate_limit",
                                           "ratelimit", "quota_exhausted"))
-        or any(token in compact for token in ('"status":"blocked"', '"status":"hold"', '"verdict":"blocked"')))
+        or any(token in compact for token in ('"status":"blocked"', '"status":"hold"', '"verdict":"blocked"'))):
+        return "stop"
+    return "lane" if lane_scoped else None
+
+
+def codex_stop_requested(event, include_message=False):
+    return codex_stop_disposition(event, include_message=include_message) is not None
 
 
 def bound_fleet_digest(root, binding):
@@ -732,8 +925,10 @@ def hook(root, platform, event):
             return {}
     store = binding_store(root, platform, key[0], key[1]) if key[1] else None
     armed = store is not None and store.state_path.is_file()
-    if platform == "codex" and codex_stop_requested(event, include_message=not armed):
-        return {}
+    if platform == "codex":
+        lane_ids = lane_ids_for_binding(root, get_binding(store)) if armed else set()
+        if codex_stop_disposition(event, lane_ids, include_message=not armed) == "stop":
+            return {}
     if not armed:
         if platform == "codex" and os.environ.get("AWX_DISABLE_AUTO_FLEET_GATE") != "1":
             return continue_bound_fleet(root, key[0])
@@ -796,11 +991,21 @@ def hook(root, platform, event):
     if recovery:
         return {"decision": "block", "reason": f"Try this distinct local check for {relative}: {recovery['label']}. "
                 "Use the current scope and permissions. Record the result or the exact resume condition."}
+    if result.get("continuationReason") == CONTINUE_INDEPENDENT_LANES:
+        lanes = ", ".join(lane_label(lane) for lane in result.get("runnableLanes", []))
+        guidance = result.get("nextLaneGuidance") or "Run the first runnable independent lane next."
+        reason = (f"Completion gate {result['status']} ({CONTINUE_INDEPENDENT_LANES}). Resume from {relative}. "
+                  f"{guidance} Runnable independent lanes: {lanes}. Keep externally blocked lanes held "
+                  "with their exact resume conditions; do not end the session while independent runnable "
+                  "work remains. Reconcile existing run IDs, then run the next authorized acceptance check. "
+                  "Preserve blocked work and its exact resume condition.")
+    else:
+        reason = (f"Completion gate {result['status']}. Resume from {relative}. "
+                  "Reconcile existing run IDs, then run the next authorized acceptance check. "
+                  "Preserve blocked work and its exact resume condition.")
     return {
         "decision": "block" if platform == "codex" else "continue",
-        "reason": f"Completion gate {result['status']}. Resume from {relative}. "
-                  "Reconcile existing run IDs, then run the next authorized acceptance check. "
-                  "Preserve blocked work and its exact resume condition.",
+        "reason": reason,
     }
 
 

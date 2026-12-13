@@ -1,0 +1,40 @@
+{
+  "jarSha256": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d",
+  "http": {
+    "passed": 5,
+    "total": 5,
+    "exit": 0
+  },
+  "localUsers": {
+    "passed": 7,
+    "total": 7,
+    "acceptanceExit": 0,
+    "wrapperExit": 1,
+    "checks": {
+      "boundFinalJarAndCleanup": true,
+      "twoDistinctRoleUserSessions": true,
+      "twoAgentMergeWithCsrfAndTypedInputRejection": true,
+      "twoExactAndTokenlessChatCancelResults": true,
+      "loopbackFixtureTraffic": true,
+      "twoOwnedAttachmentMaterialsRendered": true,
+      "twoOwnedAttachmentSourceRevisionsRestored": true
+    },
+    "harnessLimitation": "dedicated loopback fixture call-count check"
+  },
+  "packagedJUnit": {
+    "passed": 748,
+    "suites": 45,
+    "exit": 0,
+    "xmlSha256": "3d03112b63ed451e1c6c3a1825450e29566958ae0e76fbb561465a8b7a672360"
+  },
+  "detachedGradleExit": 0,
+  "offlineEvaluator": {
+    "passed": 37,
+    "exit": 0
+  },
+  "sharedNodeSuites": {
+    "passed": 19,
+    "exit": 0
+  },
+  "entireRepositoryTest": "NOT_RUN"
+}

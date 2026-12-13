@@ -137,7 +137,7 @@ public class WeightedReciprocalRankFuser {
             } else {
                 weight = deriveWeightForIndex(i);
             }
-            w[i] = (weight > 0.0) ? weight : 1.0;
+            w[i] = validWeight(weight);
         }
         Map<String, Double> scores = new LinkedHashMap<>();
         Map<String, Content> firstAppearance = new LinkedHashMap<>();
@@ -150,7 +150,7 @@ public class WeightedReciprocalRankFuser {
         String queryLang = safeQueryLang();
         for (int i = 0; i < sourceLists.size(); i++) {
             List<Content> list = sourceLists.get(i);
-            if (list == null) continue;
+            if (list == null || w[i] == 0.0) continue;
             int rank = 0;
             double weight = w[i];
             Set<String> seenInSource = new HashSet<>();
@@ -285,6 +285,35 @@ public class WeightedReciprocalRankFuser {
      */
     public List<Content> fuse(List<List<Content>> sourceLists, int topK) {
         return fuse(sourceLists, null, topK);
+    }
+
+    private static double validWeight(double value) {
+        return Double.isFinite(value) && value >= 0.0 ? value : 1.0;
+    }
+
+    /** A query expansion can contain several retrievers. It has no implicit ranker identity. */
+    public List<Content> fuseQueryBranches(List<List<Content>> branches, int topK,
+            java.util.function.Consumer<RrfScoreBreakdown> onScores) {
+        if (branches == null || branches.isEmpty()) return fuse(branches, null, topK, onScores);
+        List<Double> weights = new ArrayList<>(branches.size());
+        for (int i = 0; i < branches.size(); i++) {
+            weights.add(configuredOrNamed(i, null));
+        }
+        return fuse(branches, weights, topK, onScores);
+    }
+
+    /** Fixed web/vector/graph slots, independent of the execution plan and absent sources. */
+    public List<Double> retrievalWeights() {
+        return List.of(configuredOrNamed(0, "web"), configuredOrNamed(1, "vector"),
+                configuredOrNamed(2, "kg"));
+    }
+
+    private double configuredOrNamed(int index, String source) {
+        if (index < configuredKeys.size()) {
+            double configured = lookupWeight(configuredKeys.get(index));
+            if (!Double.isNaN(configured)) return validWeight(configured);
+        }
+        return source == null ? 1.0 : validWeight(lookupWeight(source));
     }
 
     /**

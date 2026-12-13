@@ -94,6 +94,37 @@ HOLD_PATTERNS = [
     r"결제|과금\s*플랜|유료\s*크레딧\s*구매",
 ]
 
+LANE_ACTION_AUTO_RESOLVABLE = "AUTO_RESOLVABLE_BY_EXISTING_RECORD"
+LANE_ACTION_LOCAL_CONTINUE = "LANE_HOLD_LOCAL_CONTINUE"
+LANE_ACTION_SIGNED_APPROVAL = "REQUIRES_SIGNED_USER_APPROVAL"
+LANE_ACTION_BY_VERDICT = {
+    "AUTO": LANE_ACTION_AUTO_RESOLVABLE,
+    "ASK_ONCE": LANE_ACTION_SIGNED_APPROVAL,
+    "HOLD": LANE_ACTION_LOCAL_CONTINUE,
+}
+_SAFE_TRIAGE_RULE = re.compile(
+    r"D[1-9][0-9]?(?:-(?:cap|forbidden))?|"
+    r"ask-(?:delete-data|schema-change|git-remote|auth-policy|paid-limit|public-deploy|"
+    r"flag-default-on|account-oauth|env-global|admin-scope|remote-resource|compound)|"
+    r"(?:cost-over-cap|prod-or-shared-write|new-external-account-permission|auth-security-policy|"
+    r"github-push-or-prod-deploy|git-remote-mutate|provider-deletion|destructive-data|"
+    r"irreversible-operation|requirement-conflict|secret-emission|banned-feature|"
+    r"reopen-locked-scope|remote-resource-mutation|paid-provider)|"
+    r"SELFASK|classifier-error|hold-pattern|empty-inbox-request"
+)
+_SECRET_VALUE_PATTERNS = (
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{16,}|pcsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,})"), "[REDACTED]"),
+    (re.compile(r"(?i)\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})"), r"\1[REDACTED]"),
+)
+
+
+def _redact_secret_values(value: Any) -> str:
+    text = str(value or "")
+    for pat, repl in _SECRET_VALUE_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
 def ensure_dirs() -> None:
     VAR_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,8 +208,8 @@ def emit_signal_window(kind: str, title: str, detail: str, *,
     event = {
         "at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "kind": kind_u,
-        "title": str(title)[:200],
-        "detail": str(detail)[:1000] if detail is not None else "",
+        "title": _redact_secret_values(title)[:200],
+        "detail": _redact_secret_values(detail)[:1000] if detail is not None else "",
         "hold": bool(hold),
         "log_path": str(log_path) if log_path else None,
         "window_allowed": allowed,
@@ -223,9 +254,9 @@ def register_request(
     req_id = f"apr_{now.strftime('%Y%m%d_%H%M%S')}_{os.urandom(3).hex()}"
     req_data = {
         "id": req_id,
-        "topic": topic,
-        "action": action,
-        "caller": caller,
+        "topic": _redact_secret_values(topic),
+        "action": _redact_secret_values(action),
+        "caller": _redact_secret_values(caller),
         "recommended": recommended,
         "options": options or [recommended, "CANCEL"],
         "timeout_sec": timeout_sec,
@@ -244,26 +275,116 @@ def register_request(
             "requestSha256": hashlib.sha256(raw).hexdigest()}
 
 
+def _safe_triage_rule(rule: Any) -> Optional[str]:
+    if isinstance(rule, str) and _SAFE_TRIAGE_RULE.fullmatch(rule):
+        return rule
+    return None
+
+
+def _triage_result(verdict: str, rule: Optional[str] = None,
+                   reason: Optional[str] = None) -> Dict[str, Any]:
+    safe_rule = _safe_triage_rule(rule)
+    canonical_verdict = verdict if verdict in LANE_ACTION_BY_VERDICT else "HOLD"
+    lane_action = LANE_ACTION_BY_VERDICT[canonical_verdict]
+    reason_code = safe_rule or "unclassified"
+    if canonical_verdict == "AUTO":
+        redacted = f"auto-triage-existing-record:{reason_code}"
+    elif canonical_verdict == "ASK_ONCE":
+        redacted = f"signed-user-approval-required:{reason_code}"
+    else:
+        redacted = f"lane-hold-local-continue:{reason_code}"
+    result = {
+        "verdict": canonical_verdict,
+        "reason": reason or f"classifier-{canonical_verdict.lower()}",
+        "redactedReason": redacted,
+        "laneAction": lane_action,
+        "auto_approve": False,
+    }
+    if safe_rule:
+        result["rule"] = safe_rule
+    return result
+
+
+_CRITICAL_HARD_GATES = {
+    "cost-over-cap",
+    "prod-or-shared-write",
+    "new-external-account-permission",
+    "github-push-or-prod-deploy",
+    "git-remote-mutate",
+    "provider-deletion",
+    "destructive-data",
+    "irreversible-operation",
+    "secret-emission",
+    "banned-feature",
+    "reopen-locked-scope",
+}
+
+
+def _hard_gate_override(text: str) -> Optional[Dict[str, Any]]:
+    try:
+        from scripts import agent_vibe_auto_decision as _avad
+    except ImportError:
+        import agent_vibe_auto_decision as _avad  # type: ignore[no-redef]
+    hits, _ = _avad._hard_gate_hits(text, REPO_ROOT)
+    critical = [h for h in hits if str(h.get("code") or "") in _CRITICAL_HARD_GATES]
+    if not critical:
+        return None
+    code = str(critical[0].get("code") or "unclassified")
+    verdict = "HOLD" if code == "secret-emission" else "ASK_ONCE"
+    return _triage_result(verdict, code, reason=f"hard-gate-{code}")
+
+
 def evaluate_text(text: str) -> Dict[str, Any]:
     """Classify eligibility. Only the explicit approval path can authorize a request."""
     is_hold, reason = is_hold_action(text)
     if is_hold:
-        return {"verdict": "HOLD", "reason": reason, "auto_approve": False}
+        return _triage_result("HOLD", "hold-pattern", reason=reason)
 
     classifier = REPO_ROOT / "scripts" / "codex_question_classifier.py"
     try:
         result = subprocess.run(
-            [sys.executable, "-B", str(classifier), f"--text={text}"],
+            [sys.executable, "-B", str(classifier), "--file", "-"],
+            input=text,
             capture_output=True, text=True, encoding="utf-8", errors="strict",
             check=False, timeout=15, **_hidden_run_kwargs(),
         )
-        verdict = json.loads(result.stdout)["verdict"]
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            raise TypeError("classifier-object-required")
+        verdict = payload.get("verdict")
         if {0: "AUTO", 3: "ASK_ONCE", 4: "HOLD"}.get(result.returncode) == verdict and verdict:
-            return {"verdict": verdict, "reason": f"classifier-{verdict.lower()}",
-                    "auto_approve": False}
+            if verdict == "AUTO":
+                gate_override = _hard_gate_override(text)
+                if gate_override is not None:
+                    return gate_override
+            return _triage_result(verdict, payload.get("rule"),
+                                  reason=f"classifier-{verdict.lower()}")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
         pass
-    return {"verdict": "HOLD", "reason": "classifier-error", "auto_approve": False}
+    return _triage_result("HOLD", "classifier-error", reason="classifier-error")
+
+
+def advisory_evaluate(text: str) -> Dict[str, Any]:
+    """Triage unsigned advisory text without granting any approval authority."""
+    if not isinstance(text, str) or not text.strip():
+        triage = _triage_result("HOLD", "empty-inbox-request", reason="empty-inbox-request")
+    else:
+        triage = evaluate_text(text)
+    redacted = str(triage.get("redactedReason") or "lane-hold-local-continue:unclassified")
+    result = {
+        "verdict": triage.get("verdict", "HOLD"),
+        "reason": redacted,
+        "redactedReason": redacted,
+        "laneAction": triage.get("laneAction", LANE_ACTION_LOCAL_CONTINUE),
+        "auto_approve": False,
+        "approved": False,
+        "advisoryOnly": True,
+        "promotionEligible": False,
+    }
+    rule = triage.get("rule")
+    if isinstance(rule, str):
+        result["rule"] = rule
+    return result
 
 
 def record_history(entry: Dict[str, Any]) -> None:
@@ -507,12 +628,14 @@ def scan_standby_inbox() -> Dict[str, Any]:
             continue
         try:
             text, caller = _inbox_text_and_meta(drop)
-            result = evaluate_text(text) if text else {"verdict": "HOLD", "reason": "empty-inbox-request"}
+            result = advisory_evaluate(text)
             decision = "PENDING_AUTHORIZATION" if result["verdict"] == "AUTO" else result["verdict"]
             verdict = {
                 "inbox_file": drop.name, "decided_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                "caller": caller, "verdict": decision, "approved": False,
-                "reason": result["reason"], "token_policy": dict(APPROVAL_TOKEN_POLICY),
+                "caller": _redact_secret_values(caller), "verdict": decision, "approved": False,
+                "reason": result["reason"], "redactedReason": result["redactedReason"],
+                "laneAction": result["laneAction"], "auto_approve": False,
+                "token_policy": dict(APPROVAL_TOKEN_POLICY),
             }
             with verdict_file.open("x", encoding="utf-8") as stream:
                 json.dump(verdict, stream, indent=2, ensure_ascii=False)

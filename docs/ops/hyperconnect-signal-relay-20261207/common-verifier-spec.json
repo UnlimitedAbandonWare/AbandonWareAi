@@ -1,0 +1,37 @@
+{
+  "taskId": "hyperconnect-signal-relay-20261207",
+  "agent": "carbon",
+  "baseRevision": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "commands": [
+    {
+      "id": "hyperconnect-unit-and-counterexamples",
+      "argv": [
+        "C:/Users/nninn/AppData/Local/hermes/hermes-agent/venv/Scripts/python.exe",
+        "-X", "utf8", "-B", "scripts/test_awx_hyperconnect_relay.py"
+      ],
+      "required": true,
+      "timeoutSec": 120
+    },
+    {
+      "id": "skill-frontmatter-lint",
+      "argv": [
+        "C:/Users/nninn/AppData/Local/hermes/hermes-agent/venv/Scripts/python.exe",
+        "-X", "utf8", "-B", "scripts/skill_frontmatter_lint.py"
+      ],
+      "required": true,
+      "timeoutSec": 60
+    },
+    {
+      "id": "doc-tier-check",
+      "argv": [
+        "C:/Users/nninn/AppData/Local/hermes/hermes-agent/venv/Scripts/python.exe",
+        "-X", "utf8", "-B", "scripts/doc_tier_check.py"
+      ],
+      "required": true,
+      "timeoutSec": 60
+    }
+  ],
+  "testFiles": ["scripts/test_awx_hyperconnect_relay.py"],
+  "sourceFiles": [".agents/hooks.json", "scripts/awx_hyperconnect_relay.py"],
+  "expectedMinTests": 10
+}

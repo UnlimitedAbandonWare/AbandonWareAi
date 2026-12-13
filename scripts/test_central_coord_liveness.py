@@ -179,6 +179,207 @@ class CentralCoordLivenessTests(unittest.TestCase):
         self.assertEqual([row["reason"] for row in report["blocking"]], ["impact-classifier-unavailable"])
         self.assertEqual(report["nonBlocking"], [])
 
+    def test_native_done_overrides_stale_manifest_pending(self):
+        self.seed(self.claim("ghost-native", run_id="20261206-native-done", expired=True))
+        runs_root = self.root / "receipts"
+        run_dir = runs_root / "20261206-native-done"
+        run_dir.mkdir(parents=True)
+        (run_dir / "sub-run.json").write_text(json.dumps({"id": "20261206-native-done", "state": "DONE"}),
+                                              encoding="utf-8")
+        self.progress("stale", {"worker": "ghost-native", "run_id": "20261206-native-done", "state": "PENDING"})
+        report = self.inspect(verify_runs=True, fleet_dir=self.fleet, runs_root=runs_root)
+        self.assertEqual([(r["worker"], r["reason"]) for r in report["reaped"]],
+                         [("ghost-native", "terminal_run")])
+
+    def test_needs_confirm_kst_expired_vs_fresh(self):
+        from datetime import datetime, timedelta, timezone
+        kst = timezone(timedelta(hours=9))
+        old_ts = (datetime.now(kst) - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S KST")
+        fresh_ts = datetime.now(kst).strftime("%Y-%m-%d %H:%M:%S KST")
+        self.seed(self.claim("old-nc", run_id="20261206-old-nc", expired=True),
+                  self.claim("fresh-nc", run_id="20261213-fresh-nc", expired=True))
+        runs_root = self.root / "receipts"
+        for rid, ts in (("20261206-old-nc", old_ts), ("20261213-fresh-nc", fresh_ts)):
+            d = runs_root / rid
+            d.mkdir(parents=True)
+            (d / "sub-run.json").write_text(json.dumps({"id": rid, "state": "NEEDS_CONFIRM", "endedAt": ts, "pid": 999999}),
+                                            encoding="utf-8")
+        report = self.inspect(verify_runs=True, fleet_dir=self.fleet, runs_root=runs_root)
+        self.assertEqual([(r["worker"], r["reason"]) for r in report["reaped"]], [("old-nc", "terminal_run")])
+        self.assertEqual([r["worker"] for r in report["heldAmbiguous"]], ["fresh-nc"])
+
+    def test_sol62_fallback_receipt_and_crashed_dead_pid(self):
+        self.seed(
+            self.claim("sol62-fb-fc-done", run_id="sol62-fc-done", expired=True),
+            self.claim("sol62-fb-fc-crash", run_id="sol62-fc-crash", expired=True, pid=999999),
+        )
+        fb = self.fleet / "sol62-fallback" / "agy-test" / "fc-done"
+        fb.mkdir(parents=True)
+        (fb / "result.json").write_text(json.dumps({"worker": "fc-done", "status": "DONE", "ok": True}), encoding="utf-8")
+        report = self.inspect(verify_runs=True, fleet_dir=self.fleet, pid_alive_fn=lambda pid: False)
+        self.assertEqual({r["worker"]: r["reason"] for r in report["reaped"]},
+                         {"sol62-fb-fc-done": "terminal_run", "sol62-fb-fc-crash": "dead_pid"})
+
+    def test_reconcile_verify_allows_exited_unscoped_ticket_only_when_dead(self):
+        with self.store.mutex():
+            doc = self.store.load()
+            doc["claims"] = []
+            doc["verifyQueue"] = [
+                {"id": "vq-dead", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": [], "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+                {"id": "vq-live", "worker": "w-live", "pid": os.getpid(), "state": "pending",
+                 "paths": [], "enqueuedAt": "2026-12-13T00:00:00+00:00"},
+            ]
+            self.store.save(doc)
+        res = self.cli("reconcile-verify", "--role", "coordinator", "--ticket", "vq-dead")
+        self.assertEqual(res["status"], "reconciled")
+        self.assertEqual(res["supersededBy"], "worker-exited-unscoped-stale")
+        scoped_f = self.root / "scoped.txt"
+        scoped_f.write_text("changed", encoding="utf-8")
+        with self.store.mutex():
+            doc = self.store.load()
+            doc["verifyQueue"].append({
+                "id": "vq-scoped", "worker": "w-scoped", "pid": 999999, "state": "pending",
+                "paths": ["scoped.txt"], "postimages": {"scoped.txt": "0" * 64},
+                "enqueuedAt": "2026-12-07T03:03:14+00:00",
+            })
+            self.store.save(doc)
+        res_s = self.cli("reconcile-verify", "--role", "coordinator", "--ticket", "vq-scoped")
+        self.assertEqual(res_s["status"], "reconciled")
+        self.assertEqual(res_s["supersededBy"], "live-source-postimage-diverged")
+        with patch.object(coord, "pid_state", return_value=("alive", 1)):
+            out, rc = coord.cmd_reconcile_verify(
+                self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": "vq-live", "replacement": None})()
+            )
+        self.assertEqual((rc, out["reason"]), (3, "ticket-worker-still-alive"))
+
+        # Path-scoped ticket missing postimages must stay denied (not treated as unscoped).
+        with self.store.mutex():
+            doc = self.store.load()
+            doc["verifyQueue"].append({
+                "id": "vq-scoped-noimg", "worker": "w-dead", "pid": 999999, "state": "pending",
+                "paths": ["scoped.txt"], "enqueuedAt": "2026-12-07T03:03:14+00:00",
+            })
+            self.store.save(doc)
+        out_noimg, rc_noimg = coord.cmd_reconcile_verify(
+            self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": "vq-scoped-noimg", "replacement": None})()
+        )
+        self.assertEqual((rc_noimg, out_noimg["reason"]), (3, "advisory-or-unscoped-ticket"))
+
+    def test_equal_rev_replica_and_sol62_short_prefix_and_unconfirmed_without_pid(self):
+        self.seed(
+            self.claim("tie-worker", run_id="20261213-tie-run", expired=True),
+            self.claim("short-sol", run_id="sol62-unit", expired=True),
+            self.claim("unconf-nopid", run_id="sol62-fc-unconfirmed-nopid", expired=True),
+        )
+        runs_root = self.root / "receipts"
+        tie_dir = runs_root / "20261213-tie-run"
+        tie_dir.mkdir(parents=True)
+        (tie_dir / "sub-run.json").write_text(json.dumps({"id": "20261213-tie-run", "state": "DONE", "storageRevision": 5}), encoding="utf-8")
+        (tie_dir / "sub-run.json.replica").write_text(json.dumps({"id": "20261213-tie-run", "state": "RUNNING", "storageRevision": 5}), encoding="utf-8")
+        short_dir = runs_root / "sol62-unit"
+        short_dir.mkdir(parents=True)
+        (short_dir / "sub-run.json").write_text(json.dumps({"id": "sol62-unit", "state": "RUNNING"}), encoding="utf-8")
+
+        fb1 = self.fleet / "sol62-fallback" / "agy-test" / "unit-other"
+        fb1.mkdir(parents=True)
+        (fb1 / "result.json").write_text(json.dumps({"worker": "unit-other", "status": "DONE", "ok": True}), encoding="utf-8")
+        fb2 = self.fleet / "sol62-fallback" / "agy-test" / "fc-unconfirmed-nopid"
+        fb2.mkdir(parents=True)
+        (fb2 / "result.json").write_text(json.dumps({"worker": "fc-unconfirmed-nopid", "status": "UNCONFIRMED"}), encoding="utf-8")
+
+        report = self.inspect(verify_runs=True, fleet_dir=self.fleet, runs_root=runs_root)
+        self.assertEqual({r["worker"]: r["reason"] for r in report["live"]},
+                         {"tie-worker": "active_run", "short-sol": "active_run"})
+        self.assertEqual({r["worker"]: r["reason"] for r in report["heldAmbiguous"]},
+                         {"unconf-nopid": "remote_run_unconfirmed"})
+
+    def test_multi_fleet_sol62_malformed_receipts_and_partial_postimages(self):
+        long_worker = "fc-multi-" + ("a" * 34)
+        trunc_run_id = ("sol62-" + long_worker)[:44]
+        self.seed(
+            self.claim("multi-exact", run_id="sol62-w-multi", expired=True),
+            self.claim("multi-trunc", run_id=trunc_run_id, expired=True),
+            self.claim("bad-json", run_id="sol62-w-badjson", expired=True),
+            self.claim("missing-status", run_id="sol62-w-nostatus", expired=True),
+            self.claim("mismatch-a", run_id="sol62-unit-a", expired=True),
+            self.claim("mismatch-b", run_id="sol62-unit-b", expired=True),
+        )
+        for fleet_name, worker_name, body in (
+            ("fleet-a", "w-multi", json.dumps({"worker": "w-multi", "status": "RUNNING"})),
+            ("fleet-b", "w-multi", json.dumps({"worker": "w-multi", "status": "DONE"})),
+            ("fleet-a", long_worker, json.dumps({"worker": long_worker, "status": "RUNNING"})),
+            ("fleet-b", long_worker, json.dumps({"worker": long_worker, "status": "DONE"})),
+            ("fleet-a", "w-badjson", "{not valid json"),
+            ("fleet-a", "w-nostatus", json.dumps({"worker": "w-nostatus", "ok": False})),
+            ("fleet-a", "unit-a", json.dumps({"worker": "unit-b", "status": "DONE", "ok": True})),
+        ):
+            d = self.fleet / "sol62-fallback" / fleet_name / worker_name
+            d.mkdir(parents=True)
+            (d / "result.json").write_text(body, encoding="utf-8")
+
+        report = self.inspect(verify_runs=True, fleet_dir=self.fleet)
+        self.assertEqual({r["worker"]: r["reason"] for r in report["live"]},
+                         {"multi-exact": "active_run", "multi-trunc": "active_run"})
+        self.assertEqual({r["worker"]: r["reason"] for r in report["heldAmbiguous"]},
+                         {"bad-json": "remote_run_unconfirmed", "missing-status": "remote_run_unconfirmed",
+                          "mismatch-a": "remote_run_unconfirmed", "mismatch-b": "remote_run_unconfirmed"})
+
+        import hashlib
+        live_rel = "configs/orchestration-legacy-registry.json"
+        live_hex = hashlib.sha256((coord.SCRIPT_DIR.parent / live_rel).read_bytes()).hexdigest()
+        with self.store.mutex():
+            doc = self.store.load()
+            doc["claims"] = []
+            doc["verifyQueue"] = [
+                {"id": "vq-partial", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": ["a.txt", "b.txt"], "postimages": {"a.txt": "0" * 64},
+                 "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+                {"id": "vq-badhex", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": ["a.txt"], "postimages": {"a.txt": "not-hex"},
+                 "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+                {"id": "vq-extra", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": [live_rel], "postimages": {live_rel: live_hex, "extra.txt": "0" * 64},
+                 "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+                {"id": "vq-unchanged", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": [live_rel], "postimages": {live_rel: live_hex},
+                 "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+                {"id": "vq-protected", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": [".env"], "postimages": {".env": "0" * 64},
+                 "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+                {"id": "vq-dir", "worker": "w-dead", "pid": 999999, "state": "pending",
+                 "paths": ["scripts"], "postimages": {"scripts": "0" * 64},
+                 "enqueuedAt": "2026-12-07T03:03:14+00:00"},
+            ]
+            self.store.save(doc)
+        for tid in ("vq-partial", "vq-badhex", "vq-extra", "vq-protected", "vq-dir"):
+            out, rc = coord.cmd_reconcile_verify(
+                self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": tid, "replacement": None})()
+            )
+            self.assertEqual((rc, out["reason"]), (3, "advisory-or-unscoped-ticket"))
+        out_u, rc_u = coord.cmd_reconcile_verify(
+            self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": "vq-unchanged", "replacement": None})()
+        )
+        self.assertEqual((rc_u, out_u["status"], out_u["reason"]), (0, "unchanged", "postimages-still-current"))
+
+        # Runtime-tree paths must also enforce _claim_preimages st_nlink == 1 check.
+        import stat
+        import vibe_chat_autorefresh as vca
+        with self.store.mutex():
+            doc = self.store.load()
+            doc["verifyQueue"].append({
+                "id": "vq-hardlink", "worker": "w-dead", "pid": 999999, "state": "pending",
+                "paths": ["main/java/Fixture.java"], "postimages": {"main/java/Fixture.java": "0" * 64},
+                "enqueuedAt": "2026-12-07T03:03:14+00:00",
+            })
+            self.store.save(doc)
+        fake_stat = type("S", (), {"st_mode": stat.S_IFREG | 0o644, "st_nlink": 2})()
+        with patch.object(vca, "assert_plain", return_value=fake_stat):
+            out_hl, rc_hl = coord.cmd_reconcile_verify(
+                self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": "vq-hardlink", "replacement": None})()
+            )
+        self.assertEqual((rc_hl, out_hl["reason"]), (3, "advisory-or-unscoped-ticket"))
+
 
 if __name__ == "__main__":
     unittest.main()

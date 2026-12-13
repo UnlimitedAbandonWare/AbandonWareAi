@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -69,10 +70,26 @@ def test_probe_grok_cli_handles_usage_unsupported_via_acp(tmp_path):
     with patch.object(gpol, "resolve_grok_executable", return_value="C:/fake/grok.exe"), \
          patch.object(gpol.subprocess, "run", side_effect=fake_run), \
          patch.object(gpol, "probe_acp_cached_auth", return_value={"ok": True, "authMethod": "cached_token", "reason": "authenticated"}):
-        res = gpol.probe_grok_cli(tmp_path)
+        cutoff = datetime.fromisoformat("2026-12-13T00:00:00+09:00")
+        res = gpol.probe_grok_cli(tmp_path, now=cutoff - timedelta(seconds=1))
     assert res["ok"] is True
     assert res["usageState"] == "cli_usage_unsupported_use_acp"
     assert res["groqApiBlocked"] is True
+
+
+def test_probe_stops_before_cli_and_acp_from_sunset(tmp_path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "agent-roles.yaml").write_text("grok_subagent_enabled: true\n", encoding="utf-8")
+    cutoff = datetime.fromisoformat("2026-12-13T00:00:00+09:00")
+    with patch.object(gpol, "resolve_grok_executable", return_value="C:/fake/grok.exe"), \
+         patch.object(gpol.subprocess, "run") as cli, patch.object(gpol, "probe_acp_cached_auth") as acp:
+        for now in (cutoff, cutoff + timedelta(days=1)):
+            res = gpol.probe_grok_cli(tmp_path, now=now)
+            assert res["ok"] is False and res["effectiveEnabled"] is False
+            assert res["autoDisabledBySchedule"] is True
+            assert res["reason"] == gpol.GROK_CLI_SUNSET_REASON
+        cli.assert_not_called()
+        acp.assert_not_called()
 
 
 def test_redact_grok_text_strips_keys_and_bearer():

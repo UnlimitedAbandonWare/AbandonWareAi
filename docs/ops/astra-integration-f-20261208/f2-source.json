@@ -1,0 +1,13 @@
+{
+  "baseArchive": "frozen-build-inputs.zip",
+  "baseSha256": "ae052b998f42c50100e8be4d4f60a2450736166b56cc88b959b122122b53de29",
+  "buildArchive": "f2-build-inputs.zip",
+  "buildArchiveSha256": "bda4574dacdf791bf308cf0ea0a20978b619f920cb9c7cbbbfffb0eec09f14e5",
+  "files": 2821,
+  "changedPath": "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java",
+  "before": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95",
+  "after": "e7bc3d1bf93c3998a6163919e3ec021e03875e14e3cfe9f88d7cec5fbb883835",
+  "sourcePatch": "f-to-f2.patch",
+  "patchSha256": "32ce2f5d8021126a2065b238cf3a404dbba3f58bdfc66e4f2c8e77b5e9340fc1",
+  "cypherSha256": "8afff96a83c3354e85e9eaccb904f16e48a221e4c419fc81cf14fb8229ad4309"
+}

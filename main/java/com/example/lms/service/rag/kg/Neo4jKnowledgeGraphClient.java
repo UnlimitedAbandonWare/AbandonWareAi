@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -23,6 +24,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 
 public class Neo4jKnowledgeGraphClient {
 
@@ -100,23 +103,52 @@ public class Neo4jKnowledgeGraphClient {
     public static final String ENTITY_FULLTEXT_INDEX = "kg_entity_seed_names";
     public record SeedSource(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score) {}
     public record GraphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score,
-                           int hops, String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources) {}
+                           int hops, String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources,
+                           List<PathEdge> pathEdges, GraphHit alternative) {
+        public GraphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score, int hops,
+                String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources,
+                List<PathEdge> pathEdges) {
+            this(source, score, hops, path, pathSources, pathEdges, null);
+        }
+        public GraphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score, int hops,
+                String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources) {
+            this(source, score, hops, path, pathSources, List.of());
+        }
+    }
+
+    /** Storage identities and origin attachment chunks confined to seeded retrieval and authority checks. */
+    public record PathEdge(String elementId, String startId, String endId, String storeType, String semanticType,
+            List<com.example.lms.service.rag.graph.KgChunk.SourceRef> origins) {}
 
     static final String SEED_ENTITY_QUERY = """
             UNWIND $seeds AS seed
             MATCH (c:KgChunkNode {scopeKey:$scopeKey, sourceId:seed.sourceId, sourceRevision:seed.revision})
                   -[:CONTAINS_ENTITY]->(e:KgEntity {scopeKey:$scopeKey})
             WITH e, max(seed.score) AS score
-            RETURN elementId(e) AS entityId, score ORDER BY score DESC, entityId LIMIT $limit
+            RETURN elementId(e) AS entityId, e.name AS name, score ORDER BY score DESC, entityId LIMIT $limit
             """;
     static final String FULLTEXT_ENTITY_QUERY = """
             CALL db.index.fulltext.queryNodes($index, $query) YIELD node, score
             WHERE node.scopeKey = $scopeKey AND score >= $minScore
-            RETURN elementId(node) AS entityId, score ORDER BY score DESC, entityId LIMIT $limit
+            RETURN elementId(node) AS entityId, node.name AS name, score ORDER BY score DESC, entityId LIMIT $limit
             """;
     // Two fixed, bounded steps prune hubs BEFORE expanding the next adjacency list.
     // A final LIMIT alone on a variable-length path would not bound hub enumeration.
     static final String SEEDED_HOP_QUERY = """
+            CALL {
+                WITH $relationEndpoints AS endpoints
+                WITH endpoints WHERE $relationQuery AND $maxHops = 2 AND size(endpoints) = 2
+                MATCH (start:KgEntity {scopeKey:$scopeKey})
+                WHERE elementId(start) = endpoints[0]
+                  AND COUNT { (start)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+                MATCH (start)-[first:RELATED_TO {scopeKey:$scopeKey}]->(middle:KgEntity {scopeKey:$scopeKey})
+                WHERE middle <> start AND COUNT { (middle)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+                MATCH (middle)-[second:RELATED_TO {scopeKey:$scopeKey}]->(end:KgEntity {scopeKey:$scopeKey})
+                WHERE elementId(end) = endpoints[1] AND end <> middle AND end <> start AND first <> second
+                  AND COUNT { (end)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+                WITH DISTINCT [first, second] AS route LIMIT 2
+                RETURN collect(route) AS orderedRoutes
+            }
             UNWIND $entities AS seed
             MATCH (e:KgEntity {scopeKey:$scopeKey}) WHERE elementId(e) = seed.entityId
               AND COUNT { (e)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
@@ -124,36 +156,79 @@ public class Neo4jKnowledgeGraphClient {
                 WITH e, seed
                 MATCH (e)-[r:RELATED_TO {scopeKey:$scopeKey}]-(target:KgEntity {scopeKey:$scopeKey})
                 WHERE target <> e AND COUNT { (target)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
-                WITH seed, target, r LIMIT $paths
+                WITH seed, target, r
+                ORDER BY coalesce(r.confidence,1.0) DESC, elementId(r) LIMIT $paths
                 RETURN target, seed.score * $decay * coalesce(r.confidence,1.0) AS score, 1 AS hops,
                        [startNode(r).name + ' -[' + coalesce(r.kind,'RELATED_TO') + ']-> ' + endNode(r).name] AS path,
-                       [{sourceId:r.sourceId, revision:r.sourceRevision}] AS pathSources
+                       [r] AS pathRelationships
                 UNION ALL
                 WITH e, seed
                 WITH e, seed WHERE $maxHops = 2
                 MATCH (e)-[r1:RELATED_TO {scopeKey:$scopeKey}]-(middle:KgEntity {scopeKey:$scopeKey})
                 WHERE middle <> e AND COUNT { (middle)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
-                WITH e, seed, middle, r1 LIMIT $paths
+                WITH e, seed, middle, r1
+                ORDER BY coalesce(r1.confidence,1.0) DESC, elementId(r1) LIMIT $paths
                 MATCH (middle)-[r2:RELATED_TO {scopeKey:$scopeKey}]-(target:KgEntity {scopeKey:$scopeKey})
                 WHERE target <> e AND target <> middle AND r1 <> r2
                   AND COUNT { (target)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
-                WITH seed, target, r1, r2 LIMIT $paths
+                WITH seed, target, r1, r2
+                ORDER BY coalesce(r1.confidence,1.0) * coalesce(r2.confidence,1.0) DESC,
+                         elementId(r1), elementId(r2) LIMIT $paths
                 RETURN target, seed.score * $decay * $decay * coalesce(r1.confidence,1.0) * coalesce(r2.confidence,1.0) AS score,
                        2 AS hops,
                        [startNode(r1).name + ' -[' + coalesce(r1.kind,'RELATED_TO') + ']-> ' + endNode(r1).name,
                         startNode(r2).name + ' -[' + coalesce(r2.kind,'RELATED_TO') + ']-> ' + endNode(r2).name] AS path,
-                       [{sourceId:r1.sourceId,revision:r1.sourceRevision},{sourceId:r2.sourceId,revision:r2.sourceRevision}] AS pathSources
+                       [r1, r2] AS pathRelationships
             }
             CALL {
                 WITH target
                 MATCH (c:KgChunkNode {scopeKey:$scopeKey})-[:CONTAINS_ENTITY]->(target)
                 RETURN c ORDER BY c.sourceRevision DESC, c.sourceId LIMIT $limit
             }
-            WITH c, score, hops, path, pathSources ORDER BY score DESC, hops, c.sourceId, c.chunkId
-            WITH c.sourceId AS sourceId, c.sourceRevision AS sourceRevision,
-                 head(collect({score:score,hops:hops,path:path,pathSources:pathSources,chunkId:c.chunkId})) AS best
+            WITH c, score, hops, path, pathRelationships, orderedRoutes, last(pathRelationships) AS originEdge
+            WITH c, score, hops, path, pathRelationships, orderedRoutes,
+                 coalesce(originEdge.originWitnessComplete
+                 AND NOT coalesce(originEdge.originChunksOverflow,false)
+                 AND originEdge.scopeKey = c.scopeKey AND originEdge.sourceId = c.sourceId
+                 AND originEdge.sourceRevision = c.sourceRevision AND c.sourceRevision > 0
+                 AND c.chunkId <> '' AND c.chunkId IN originEdge.originChunkIds, false) AS matchesPathOrigin
+            ORDER BY score DESC, hops, c.sourceId, c.chunkId
+
+            WITH c.sourceId AS sourceId, c.sourceRevision AS sourceRevision, orderedRoutes,
+                      collect({score:score,hops:hops,path:path,edges:pathRelationships,chunkId:c.chunkId,
+                          matchesPathOrigin:matchesPathOrigin}) AS candidates
+            WITH sourceId, sourceRevision, candidates, orderedRoutes, head(candidates) AS incumbent
+            WITH sourceId, sourceRevision, candidates, orderedRoutes,
+                 CASE WHEN incumbent.matchesPathOrigin THEN incumbent
+                      ELSE coalesce(head([candidate IN candidates WHERE candidate.matchesPathOrigin
+                             AND candidate.score=incumbent.score AND candidate.hops=incumbent.hops
+                             AND candidate.chunkId=incumbent.chunkId]), incumbent) END AS best
+            WITH sourceId, sourceRevision, best,
+                 CASE WHEN size(orderedRoutes) = 1 THEN
+                   head([candidate IN candidates WHERE candidate.hops = 2
+                     AND candidate.chunkId = best.chunkId AND candidate.chunkId <> ''
+                     AND candidate.edges = head(orderedRoutes) AND candidate.edges <> best.edges
+                     AND all(edge IN candidate.edges WHERE edge.scopeKey = $scopeKey
+                       AND edge.sourceId <> '' AND edge.sourceRevision > 0
+                       AND coalesce(edge.originWitnessComplete,false)
+                       AND NOT coalesce(edge.originChunksOverflow,false)
+                       AND size(coalesce(edge.originChunkIds,[])) >= 1
+                       AND size(coalesce(edge.originChunkIds,[])) <= 4
+                       AND all(chunk IN edge.originChunkIds WHERE chunk <> '' AND size(chunk) <= 128))
+                     AND size(reduce(text = '', part IN candidate.path | text + '; ' + part)) <= 402])
+                 END AS alternate
             RETURN sourceId, sourceRevision, best.score AS score, best.hops AS hops,
-                   best.path AS path, best.pathSources AS pathSources, best.chunkId AS chunkId
+                   best.path AS path, best.chunkId AS chunkId,
+                   [r IN best.edges | {edgeId:elementId(r), fromId:elementId(startNode(r)), toId:elementId(endNode(r)),
+                     storeType:type(r), semanticType:r.kind, sourceId:r.sourceId, revision:r.sourceRevision,
+                     originChunks:CASE WHEN NOT coalesce(r.originWitnessComplete,false)
+                                            OR coalesce(r.originChunksOverflow,false) THEN []
+                                      ELSE coalesce(r.originChunkIds,[]) END}] AS pathEdges,
+                   CASE WHEN alternate IS NULL THEN null ELSE {score:alternate.score, hops:alternate.hops,
+                     path:alternate.path, pathEdges:[r IN alternate.edges | {edgeId:elementId(r),
+                       fromId:elementId(startNode(r)), toId:elementId(endNode(r)), storeType:type(r),
+                       semanticType:r.kind, sourceId:r.sourceId, revision:r.sourceRevision,
+                       originChunks:r.originChunkIds}]} END AS alternative
             ORDER BY score DESC, hops, sourceId LIMIT $limit
             """;
 
@@ -185,6 +260,7 @@ public class Neo4jKnowledgeGraphClient {
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(remainingMillis,Math.max(1,properties.getTimeoutMs())));
         var entities = new LinkedHashMap<String, Double>();
+        var names = new LinkedHashMap<String, String>();
         List<GraphHit> firstHop = List.of();
         try (Session session = openSession()) {
             var parameters = new LinkedHashMap<String,Object>();
@@ -195,7 +271,9 @@ public class Neo4jKnowledgeGraphClient {
                     .limit(settings.getSeedLimit()).map(s -> Map.of("sourceId",s.source().sourceId(),
                             "revision",s.source().sourceRevision(),"score",s.score())).toList());
             seededRead(session,deadline,tx -> tx.run(SEED_ENTITY_QUERY, parameters).list(row -> {
-                entities.merge(row.get("entityId").asString(),row.get("score").asDouble(),Math::max); return 0;
+                String id = row.get("entityId").asString();
+                names.put(id, row.get("name").asString(""));
+                entities.merge(id,row.get("score").asDouble(),Math::max); return 0;
             }));
             String lexical = fulltextTerms(query);
             if (!lexical.isEmpty()) {
@@ -203,9 +281,13 @@ public class Neo4jKnowledgeGraphClient {
                     var lexicalParameters = new LinkedHashMap<>(parameters);
                     lexicalParameters.put("index", ENTITY_FULLTEXT_INDEX); lexicalParameters.put("query", lexical);
                     lexicalParameters.put("minScore", settings.getMinEntityScore());
-                    var rows = seededRead(session,deadline,tx -> tx.run(FULLTEXT_ENTITY_QUERY, lexicalParameters)
-                            .list(row -> row.get("entityId").asString()));
-                    for (int rank=0; rank<rows.size(); rank++) entities.merge(rows.get(rank),1.0/(61+rank),Math::max);
+                    var rows = seededRead(session,deadline,tx -> tx.run(FULLTEXT_ENTITY_QUERY, lexicalParameters).list());
+                    for (int rank=0; rank<rows.size(); rank++) {
+                        var row = rows.get(rank);
+                        String id = row.get("entityId").asString();
+                        names.put(id, row.get("name").asString(""));
+                        entities.merge(id,1.0/(61+rank),Math::max);
+                    }
                     TraceStore.put("retrieval.kg.seeded.fulltextStatus", "success");
                 } catch (CancellationException cancelled) { throw cancelled; }
                 catch (java.util.concurrent.TimeoutException exhausted) { throw exhausted; }
@@ -214,17 +296,27 @@ public class Neo4jKnowledgeGraphClient {
                 }
             }
             if (entities.isEmpty()) return List.of();
-            parameters.put("entities",entities.entrySet().stream().sorted(Map.Entry.<String,Double>comparingByValue().reversed())
-                    .limit(settings.getSeedLimit()).map(e -> Map.of("entityId",e.getKey(),"score",e.getValue())).toList());
+            var activeSeeds = entities.entrySet().stream().sorted(Map.Entry.<String,Double>comparingByValue().reversed())
+                    .limit(settings.getSeedLimit()).map(e -> Map.of("entityId",e.getKey(),"score",e.getValue())).toList();
+            parameters.put("entities", activeSeeds);
             parameters.put("degree",settings.getMaxDegree()); parameters.put("paths",settings.getPathLimit());
             parameters.put("limit",settings.getResultLimit()); parameters.put("decay",settings.getHopDecay());
             parameters.put("maxHops",1);
+            parameters.put("relationQuery", false);
+            parameters.put("relationEndpoints", List.of());
             firstHop = readHops(session, parameters, deadline);
             List<GraphHit> hits = firstHop;
-            if (settings.getMaxHops() == 2 && (firstHop.size() < settings.getMinOneHopResults()
-                    || (query != null && query.toLowerCase(Locale.ROOT).matches(".*(관계|연결|의존|사이|relationship|related|connect|between|depend).*")))) {
+            boolean relationQuery = query != null && query.toLowerCase(Locale.ROOT)
+                    .matches(".*(관계|연결|의존|사이|relationship|related|connect|between|depend).*");
+            if (settings.getMaxHops() == 2 && (firstHop.size() < settings.getMinOneHopResults() || relationQuery)) {
                 if (!firstHop.isEmpty()) completedFirstHop.accept(List.copyOf(firstHop));
                 parameters.put("maxHops", 2);
+                parameters.put("relationQuery", relationQuery);
+                if (relationQuery) {
+                    var activeIds = activeSeeds.stream().map(seed -> (String) seed.get("entityId"))
+                            .collect(java.util.stream.Collectors.toSet());
+                    parameters.put("relationEndpoints", orderedEndpointIds(query, names, activeIds));
+                }
                 var expanded = readHops(session, parameters, deadline);
                 if (!expanded.isEmpty()) hits = expanded;
                 TraceStore.put("retrieval.kg.seeded.twoHopStatus", expanded.isEmpty() ? "empty" : "success");
@@ -262,14 +354,34 @@ public class Neo4jKnowledgeGraphClient {
 
     private List<GraphHit> readHops(Session session, Map<String,Object> parameters, long deadline) throws java.util.concurrent.TimeoutException {
         return seededRead(session,deadline,tx -> tx.run(SEEDED_HOP_QUERY,parameters).list(row -> {
-            var refs = row.get("pathSources").asList(v -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(
-                    v.get("sourceId").asString(""), v.get("revision").asLong(0)));
-            String path = String.join("; ",row.get("path").asList(v -> v.asString(""))).replaceAll("[\\r\\n\\p{Cntrl}]"," ");
-            return new GraphHit(new com.example.lms.service.rag.graph.KgChunk.SourceRef(row.get("sourceId").asString(""),
-                    row.get("sourceRevision").asLong(0), row.get("chunkId").asString("")),
-                    row.get("score").asDouble(0),row.get("hops").asInt(1),
-                    path.substring(0,Math.min(path.length(),400)),refs);
+            var source = new com.example.lms.service.rag.graph.KgChunk.SourceRef(row.get("sourceId").asString(""),
+                    row.get("sourceRevision").asLong(0), row.get("chunkId").asString(""));
+            var alternateRow = row.get("alternative");
+            GraphHit alternative = alternateRow.isNull() ? null : graphHit(source, alternateRow::get, null);
+            return graphHit(source, row::get, alternative);
         }));
+    }
+
+    private static GraphHit graphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source,
+            Function<String, org.neo4j.driver.Value> field, GraphHit alternative) {
+        var refs = field.apply("pathEdges").asList(v -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(
+                v.get("sourceId").asString(""), v.get("revision").asLong(0)));
+        var edges = field.apply("pathEdges").asList(v -> {
+            String sourceId = v.get("sourceId").asString("");
+            long revision = v.get("revision").asLong(0);
+            var chunks = v.get("originChunks").asList(chunk -> chunk.asString(""));
+            var origins = chunks.size() > 4 ? List.<com.example.lms.service.rag.graph.KgChunk.SourceRef>of()
+                    : chunks.stream().filter(id -> !id.isBlank() && id.length() <= 128).distinct().sorted()
+                            .map(id -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(sourceId, revision, id))
+                            .toList();
+            if (origins.size() != chunks.size()) origins = List.of();
+            return new PathEdge(v.get("edgeId").asString(""), v.get("fromId").asString(""),
+                    v.get("toId").asString(""), v.get("storeType").asString(""),
+                    v.get("semanticType").asString(""), origins);
+        });
+        String path = String.join("; ",field.apply("path").asList(v -> v.asString(""))).replaceAll("[\\r\\n\\p{Cntrl}]"," ");
+        return new GraphHit(source, field.apply("score").asDouble(0), field.apply("hops").asInt(1),
+                path.substring(0,Math.min(path.length(),400)),refs,path.length() <= 400 ? edges : List.of(), alternative);
     }
 
     private static String fulltextTerms(String query) {
@@ -278,6 +390,27 @@ public class Neo4jKnowledgeGraphClient {
         var terms = new LinkedHashSet<String>();
         while (tokens.find() && terms.size()<16) terms.add("\""+tokens.group().toLowerCase(Locale.ROOT)+"\"");
         return String.join(" OR ",terms);
+    }
+
+    /** Bind only two explicitly mentioned, unambiguous active vertices in mention order. */
+    static List<String> orderedEndpointIds(String query, Map<String, String> names, Set<String> activeIds) {
+        String text = normalizedEndpointText(query);
+        var matches = new java.util.TreeMap<Integer, String>();
+        for (var entry : names.entrySet()) {
+            String name = normalizedEndpointText(entry.getValue());
+            if (name.length() < 2 || name.length() > 120) continue;
+            var matcher = Pattern.compile("(?<![\\p{L}\\p{N}_-])" + Pattern.quote(name)
+                    + "(?![\\p{L}\\p{N}_-])").matcher(text);
+            if (!matcher.find()) continue;
+            if (matches.putIfAbsent(matcher.start(), entry.getKey()) != null || matches.size() > 2) return List.of();
+        }
+        return matches.size() == 2 && activeIds.containsAll(matches.values())
+                ? List.copyOf(matches.values()) : List.of();
+    }
+
+    private static String normalizedEndpointText(String text) {
+        return text == null ? "" : Normalizer.normalize(text, Normalizer.Form.NFC)
+                .toLowerCase(Locale.ROOT).strip().replaceAll("(?U)\\s+", " ");
     }
 
     public boolean isConfiguredEnabled() {

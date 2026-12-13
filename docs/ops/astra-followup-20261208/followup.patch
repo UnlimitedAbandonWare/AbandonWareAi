@@ -1,0 +1,391 @@
+diff --git a/main/java/com/example/lms/api/ChatApiController.java b/main/java/com/example/lms/api/ChatApiController.java
+--- a/main/java/com/example/lms/api/ChatApiController.java
++++ b/main/java/com/example/lms/api/ChatApiController.java
+@@ -17,6 +17,7 @@
+ import com.example.lms.gptsearch.decision.SearchDecision;
+ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
+ import com.example.lms.gptsearch.decision.SearchDecisionService;
++import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint;
+ import com.example.lms.gptsearch.dto.SearchMode;
+ import com.example.lms.infra.selection.SelectionDecisionLedger;
+ import com.example.lms.infra.selection.SelectionEntropy;
+@@ -7585,7 +7586,9 @@
+         }
+         String routeQuery = NoEvidenceChatFallback.isExplicitNoAdditionalSearch(query) ? query : webRoutingQuery(dto);
+         var decision = decisions.decideForPublicChatSurface(routeQuery, mode, topK);
+-        if ("explicit_no_search_opt_out".equals(decision.reason()) && automatic) {
++        var constraints = decision.constraintDecision();
++        boolean webForbidden = constraints != null && constraints.webSearchConstraint() == TriConstraint.FORBIDDEN;
++        if (automatic && (webForbidden || "explicit_no_search_opt_out".equals(decision.reason()))) {
+             TraceStore.put("chat.search.light.reason", decision.reason());
+             TraceStore.put("rag.dynamic.route", decision.route().name());
+             TraceStore.put("rag.dynamic.routeReason", decision.reason());
+@@ -7686,6 +7689,7 @@
+                 && (dto.getAttachmentIds() == null || dto.getAttachmentIds().isEmpty())
+                 && ("explicit_no_search_opt_out".equals(decision.reason())
+                         || "self_contained_task".equals(decision.reason())
++                        || SearchDecisionService.isSelfContainedPublicTask(routeQuery)
+                         || NoEvidenceChatFallback.isCasualGreetingOnly(dto.getMessage())
+                         || NoEvidenceChatFallback.isLocalSocialReplyRequest(dto));
+         boolean direct = decision.route() == DynamicRagRoute.DIRECT_ANSWER
+diff --git a/src/test/java/com/example/lms/api/ChatApiControllerDynamicRoutingTest.java b/src/test/java/com/example/lms/api/ChatApiControllerDynamicRoutingTest.java
+--- a/src/test/java/com/example/lms/api/ChatApiControllerDynamicRoutingTest.java
++++ b/src/test/java/com/example/lms/api/ChatApiControllerDynamicRoutingTest.java
+@@ -234,6 +234,16 @@
+     }
+ 
+     @Test
++    void factModeHonorsInternalOnlyRetrievalOnThePublicSurface() {
++        ChatRequestDto dto = ChatApiController.applyAutomaticSearch(ChatRequestDto.builder()
++                .message("이 홈페이지에서는 GraphRAG가 어떻게 작동해?").mode("FACT").searchMode(SearchMode.AUTO).build());
++        assertTrue(dto.isUseWebSearch());
++        assertFalse(controller.decidePublicWebSearch(dto, SearchMode.AUTO, true, 6));
++        assertEquals("GRAPH_RAG", TraceStore.get("rag.dynamic.route"));
++        assertEquals("internal_only_rag_scope", TraceStore.get("chat.search.light.reason"));
++    }
++
++    @Test
+     void forcedSearchCannotBypassExplicitWebBlock() {
+         var request = ChatRequestDto.builder().message("재귀 함수가 뭐야?").searchMode(SearchMode.FORCE_DEEP).build();
+         assertEquals(SearchMode.FORCE_DEEP, ChatApiController.applyAutomaticSearch(request).getSearchMode());
+diff --git a/main/java/com/example/lms/service/rag/graph/GeneralGraphSourceAuthority.java b/main/java/com/example/lms/service/rag/graph/GeneralGraphSourceAuthority.java
+--- a/main/java/com/example/lms/service/rag/graph/GeneralGraphSourceAuthority.java
++++ b/main/java/com/example/lms/service/rag/graph/GeneralGraphSourceAuthority.java
+@@ -187,7 +187,7 @@
+             if (hasChunk) return restoreAttachmentChunk(evidence, scope, reference.attachmentChunkId(), units);
+             var result=new java.util.ArrayList<dev.langchain4j.rag.content.Content>();
+             for(var unit:units){
+-                attachmentContent(evidence, unit, unit.path("text").asText("")).ifPresent(result::add);
++                attachmentContent(evidence, unit, unit.path("text").asText(""), null, null).ifPresent(result::add);
+                 if(result.size()>=4)break;
+             }
+             return java.util.List.copyOf(result);
+@@ -206,7 +206,7 @@
+                 if (index >= 64) return java.util.List.of();
+                 String original = GraphRagChunkingService.attachmentChunkId(sessionId, piece, evidence.sourceId(), index++);
+                 if (chunkId.equals(KgChunk.scopedChunkId(scope, evidence, original))) {
+-                    return attachmentContent(evidence, unit, piece).stream().toList();
++                    return attachmentContent(evidence, unit, piece, scope, chunkId).stream().toList();
+                 }
+             }
+         }
+@@ -214,7 +214,7 @@
+     }
+ 
+     private Optional<dev.langchain4j.rag.content.Content> attachmentContent(MemoryEvidence evidence,
+-            com.fasterxml.jackson.databind.JsonNode unit, String body)
++            com.fasterxml.jackson.databind.JsonNode unit, String body, GeneralGraphScope scope, String chunkId)
+             throws com.fasterxml.jackson.core.JsonProcessingException {
+         if (body.isBlank() || unit.path("displayName").asText("").isBlank() || unit.path("locator").asText("").isBlank()) {
+             return Optional.empty();
+@@ -227,6 +227,12 @@
+         metadata.put("displayName", unit.path("displayName").asText());
+         metadata.put("documentRole", unit.path("documentRole").asText("document"));
+         metadata.put("locator", unit.path("locator").asText());
++        if (scope != null) {
++            metadata.put("chunkId", chunkId);
++            metadata.put("general_graph_owner_namespace", scope.ownerNamespace());
++            metadata.put("general_graph_session_id", scope.sessionId());
++            metadata.put("general_graph_consent_epoch", scope.consentEpoch());
++        }
+         metadata.put("executionAuthority", "DATA_ONLY");
+         metadata.put("sourceRole", "ATTACHMENT");
+         metadata.put("assertionType", "DOCUMENT_REPORTED");
+diff --git a/main/java/ai/abandonware/nova/orch/compress/DynamicContextCompressor.java b/main/java/ai/abandonware/nova/orch/compress/DynamicContextCompressor.java
+--- a/main/java/ai/abandonware/nova/orch/compress/DynamicContextCompressor.java
++++ b/main/java/ai/abandonware/nova/orch/compress/DynamicContextCompressor.java
+@@ -899,11 +899,14 @@
+             String citation = strongCitationIdentifier(metadata);
+             String sourceId = value(metadata, "sourceId");
+             if (!citation.isBlank() || !sourceId.isBlank()) {
++                String ownerNamespace = value(metadata, "general_graph_owner_namespace");
++                String scopedAttachmentChunk = "attachment".equals(value(metadata, "source")) && !ownerNamespace.isBlank()
++                        ? value(metadata, "chunkId") : "";
+                 var key = List.of(candidate.bucket(), citation, value(metadata, "source"), sourceId,
+                         value(metadata, "sourceRevision"), value(metadata, "revision"), value(metadata, "locator"),
+-                        value(metadata, "graphPath"), value(metadata, "kg_relation_kind"),
++                        scopedAttachmentChunk, value(metadata, "graphPath"), value(metadata, "kg_relation_kind"),
+                         value(metadata, "lineStart"), value(metadata, "lineEnd"),
+-                        value(metadata, "general_graph_owner_namespace"), value(metadata, "general_graph_session_id"),
++                        ownerNamespace, value(metadata, "general_graph_session_id"),
+                         value(metadata, "general_graph_consent_epoch"), value(metadata, "general_graph_source_id"),
+                         value(metadata, "general_graph_source_revision"));
+                 // Even final punctuation can be part of a literal in the original source.
+diff --git a/main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java b/main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java
+--- a/main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java
++++ b/main/java/ai/abandonware/nova/orch/compress/AnchorProbeHandler.java
+@@ -673,8 +673,10 @@
+         String citation = strongCitationIdentifier(meta);
+         String sourceId = value(meta, "sourceId");
+         if (citation.isBlank() && sourceId.isBlank()) return List.of();
++        String scopedAttachmentChunk = "attachment".equals(value(meta, "source"))
++                && !value(meta, "general_graph_owner_namespace").isBlank() ? value(meta, "chunkId") : "";
+         return List.of(citation, sourceId, value(meta, "sourceRevision"), value(meta, "revision"),
+-                value(meta, "locator"), value(meta, "graphPath"), value(meta, "lineStart"),
++                value(meta, "locator"), scopedAttachmentChunk, value(meta, "graphPath"), value(meta, "lineStart"),
+                 value(meta, "lineEnd"), textOf(content).strip());
+     }
+ 
+diff --git a/src/test/java/com/example/lms/service/rag/graph/AuthorizedGraphChunkProvenanceTest.java b/src/test/java/com/example/lms/service/rag/graph/AuthorizedGraphChunkProvenanceTest.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/com/example/lms/service/rag/graph/AuthorizedGraphChunkProvenanceTest.java
+@@ -0,0 +1,164 @@
++package com.example.lms.service.rag.graph;
++
++import ai.abandonware.nova.config.NovaOrchestrationProperties;
++import ai.abandonware.nova.orch.compress.DynamicContextCompressor;
++import com.example.lms.search.TraceStore;
++import com.example.lms.domain.ChatSession;
++import com.example.lms.domain.enums.MemoryProfile;
++import com.example.lms.dto.AttachmentDto;
++import com.example.lms.repository.ChatMessageRepository;
++import com.example.lms.repository.ChatSessionRepository;
++import com.example.lms.service.AttachmentSourceStore;
++import com.example.lms.storage.LocalFileStorageService;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.function.Function;
++import org.apache.commons.codec.digest.DigestUtils;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++import org.springframework.test.util.ReflectionTestUtils;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class AuthorizedGraphChunkProvenanceTest {
++    @TempDir Path temp;
++
++    @Test
++    void restoresTwoAuthorizedPositionsWithIdenticalTextOnTheSamePageWithoutWeakeningAuthority() throws Exception {
++        verifyDistinctPositions(false);
++    }
++
++    @Test
++    void defaultSpreadKeepsDistinctAuthorizedPositionsAndDeduplicatesTheSamePosition() throws Exception {
++        verifyDistinctPositions(true);
++    }
++
++    private void verifyDistinctPositions(boolean defaultAnchor) throws Exception {
++        var mapper = new ObjectMapper();
++        String attachment = "00000000-0000-4000-8000-000000000007";
++        String sourceId = "attachment:" + attachment;
++        long revision = 3;
++        var ownedSession = new ChatSession("synthetic session", "synthetic-owner-one", "ANON");
++        ownedSession.setId(7L);
++        ownedSession.setMemoryProfile(MemoryProfile.LIGHT);
++        ownedSession.setSessionMeta("{\"generalGraphConsentEpoch\":2}");
++        var scope = GeneralGraphScope.authorize(ownedSession, null, "synthetic-owner-one").orElseThrow().withPolicy(2, true);
++        var otherSession = new ChatSession("other synthetic session", "synthetic-owner-two", "ANON");
++        otherSession.setId(8L);
++        var foreign = GeneralGraphScope.authorize(otherSession, null, "synthetic-owner-two").orElseThrow().withPolicy(2, true);
++
++        var settings = new BrainStateProperties();
++        int stride = settings.getChunking().getMaxChunkSize() - settings.getChunking().getOverlap();
++        String sentence = "The AX120 pump connects the glycol inlet to the chamber. ";
++        String repeated = (sentence + " ".repeat(stride - sentence.length())).repeat(3);
++        var chunks = GraphRagChunkingService.splitToBrainSize(repeated, settings);
++        assertEquals(chunks.get(0), chunks.get(1));
++        String otherPage = "The second page gives a contrasting source location.";
++        String thirdPage = "The maintenance page gives a separate glycol inlet reference.";
++        var stored = Files.writeString(temp.resolve("original.txt"), repeated + otherPage + thirdPage);
++        var dto = new AttachmentDto(attachment, "fixture.md", Files.size(stored), "text/plain", "/fixtures/original.txt");
++        var snapshot = new AttachmentSourceStore.Snapshot(dto, scope.ownerNamespace(), "7",
++                DigestUtils.sha256Hex(Files.readAllBytes(stored)), revision, "synthetic", 1L,
++                Long.MAX_VALUE, 2, mapper.writeValueAsString(List.of(unit(repeated, "page 4"), unit(otherPage, "page 5"),
++                        unit(thirdPage, "page 6"))),
++                "TEXT_READY", "INDEXED", "INDEXED", null);
++        var authority = sourceAuthority(mapper, ownedSession, scope, snapshot, stored);
++        var current = authority.source(scope, new KgChunk.SourceRef(sourceId, revision)).orElseThrow();
++        var first = indexedReference(scope, current, chunks.get(0), 0);
++        var second = indexedReference(scope, current, chunks.get(1), 1);
++        var contrast = indexedReference(scope, current, otherPage, chunks.size());
++        var extra = indexedReference(scope, current, thirdPage, chunks.size() + 1);
++        assertNotEquals(first.attachmentChunkId(), second.attachmentChunkId());
++
++        assertTrue(authority.source(foreign, first).isEmpty());
++        assertTrue(authority.source(scope, new KgChunk.SourceRef(sourceId, revision - 1, first.attachmentChunkId())).isEmpty());
++        assertTrue(authority.attachmentContents(current, foreign, first).isEmpty());
++        assertTrue(authority.attachmentContents(current, scope.withPolicy(3, true), first).isEmpty());
++        assertTrue(authority.attachmentContents(current, scope,
++                new KgChunk.SourceRef(sourceId, revision, "uncertified-chunk")).isEmpty());
++
++        var firstRow = authority.attachmentContents(current, scope, first).get(0);
++        var secondRow = authority.attachmentContents(current, scope, second).get(0);
++        var contrastingRow = authority.attachmentContents(current, scope, contrast).get(0);
++        var firstContent = firstRow.textSegment();
++        var secondContent = secondRow.textSegment();
++        var contrasting = contrastingRow.textSegment();
++        assertEquals(firstContent.text(), secondContent.text());
++        assertEquals(firstContent.metadata().getString("locator"), secondContent.metadata().getString("locator"));
++        assertNotEquals(firstContent.metadata().getString("locator"), contrasting.metadata().getString("locator"));
++        assertEquals(first.attachmentChunkId(), firstContent.metadata().getString("chunkId"));
++        assertEquals(second.attachmentChunkId(), secondContent.metadata().getString("chunkId"));
++        assertEquals(contrast.attachmentChunkId(), contrasting.metadata().getString("chunkId"));
++        for (var restored : List.of(firstContent, secondContent, contrasting)) {
++            var meta = restored.metadata();
++            assertEquals(sourceId, meta.getString("sourceId"));
++            assertEquals(revision, meta.getLong("sourceRevision"));
++            assertEquals(scope.ownerNamespace(), meta.getString("general_graph_owner_namespace"));
++            assertEquals(scope.sessionId(), meta.getLong("general_graph_session_id"));
++            assertEquals(scope.consentEpoch(), meta.getLong("general_graph_consent_epoch"));
++        }
++        var policy = new NovaOrchestrationProperties();
++        if (!defaultAnchor) policy.getRagCompressor().setAnchorProbeEnabled(false);
++        TraceStore.clear();
++        try {
++            TraceStore.put("overdrive.score", 0.8);
++            var input = defaultAnchor ? List.of(firstRow, secondRow, contrastingRow,
++                    authority.attachmentContents(current, scope, extra).get(0), firstRow)
++                    : List.of(firstRow, secondRow, contrastingRow, firstRow);
++            var selected = new DynamicContextCompressor(policy).composeForPrompt("AX120 glycol inlet", List.of(), input);
++            assertTrue(selected.decision().activated());
++            if (defaultAnchor) {
++                assertEquals(Boolean.TRUE, TraceStore.get("prompt.context.composer.anchorProbe.applied"));
++                assertEquals(Boolean.FALSE, TraceStore.get("prompt.context.composer.anchorProbe.failSoft"));
++                assertEquals(5, TraceStore.get("prompt.context.composer.anchorProbe.finalCap"));
++            }
++            var chunkIds = selected.rag().stream().map(item -> item.textSegment().metadata().getString("chunkId")).toList();
++            var expectedChunkIds = defaultAnchor
++                    ? java.util.Set.of(first.attachmentChunkId(), second.attachmentChunkId(), contrast.attachmentChunkId(),
++                            extra.attachmentChunkId())
++                    : java.util.Set.of(first.attachmentChunkId(), second.attachmentChunkId(), contrast.attachmentChunkId());
++            assertEquals(expectedChunkIds, java.util.Set.copyOf(chunkIds));
++            assertEquals(expectedChunkIds.size(), chunkIds.size(), "remove only the repeated original position");
++        } finally {
++            TraceStore.clear();
++        }
++    }
++
++    private static Map<String,String> unit(String text, String locator) {
++        return Map.of("text", text, "displayName", "fixture.md", "documentRole", "REFERENCE", "locator", locator);
++    }
++
++    private static GeneralGraphSourceAuthority sourceAuthority(ObjectMapper mapper, ChatSession session,
++            GeneralGraphScope scope, AttachmentSourceStore.Snapshot snapshot, Path stored) {
++        var sessions = mock(ChatSessionRepository.class);
++        when(sessions.findByIdForUpdate(scope.sessionId())).thenReturn(Optional.of(session));
++        var store = mock(AttachmentSourceStore.class);
++        when(store.withCurrent(eq(scope), eq(snapshot.dto().id()), eq(snapshot.sourceRevision()), any()))
++                .thenAnswer(invocation -> {
++                    Function<AttachmentSourceStore.Snapshot, ?> read = invocation.getArgument(3);
++                    return Optional.ofNullable(read.apply(snapshot));
++                });
++        var storage = mock(LocalFileStorageService.class);
++        when(storage.resolveStoredPath(snapshot.dto().url())).thenReturn(Optional.of(stored));
++        var authority = new GeneralGraphSourceAuthority(sessions, mock(ChatMessageRepository.class), mapper);
++        ReflectionTestUtils.setField(authority, "attachmentSources", store);
++        ReflectionTestUtils.setField(authority, "attachmentStorage", storage);
++        return authority;
++    }
++
++    private static KgChunk.SourceRef indexedReference(GeneralGraphScope scope, com.example.lms.assist.MemoryEvidence evidence,
++            String piece, int index) {
++        String inner = GraphRagChunkingService.attachmentChunkId(Long.toString(scope.sessionId()), piece, evidence.sourceId(), index);
++        return new KgChunk.SourceRef(evidence.sourceId(), evidence.sourceRevision(), KgChunk.scopedChunkId(scope, evidence, inner));
++    }
++}
+diff --git a/main/java/com/example/lms/service/rag/HybridRetriever.java b/main/java/com/example/lms/service/rag/HybridRetriever.java
+--- a/main/java/com/example/lms/service/rag/HybridRetriever.java
++++ b/main/java/com/example/lms/service/rag/HybridRetriever.java
+@@ -2117,11 +2117,14 @@
+             if ((fused == null || fused.isEmpty()) && !"success".equals(terminalReason)) {
+                 return emptyEvidence("hybrid_all", terminalReason, integrityStarted);
+             }
+-             boolean seededEnabled = com.example.lms.strategy.RetrievalOrderService.graphEnabled(metaHints)
+-                     && seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled();
+-             var graphQuery = seededEnabled ? QueryUtils.buildQuery(queries.get(0), metaHints) : null;
+-             if (graphQuery != null && QueryUtils.generalGraphScope(graphQuery)
+-                     .filter(com.example.lms.service.rag.graph.GeneralGraphScope::memoryEnabled).isPresent()) {
++            boolean seededEnabled = com.example.lms.strategy.RetrievalOrderService.graphEnabled(metaHints)
++                    && seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled();
++            var hintedQuery = seededEnabled ? QueryUtils.buildQuery(queries.get(0), metaHints) : null;
++            // RAG-only callers pass the session separately. Preserve any explicit hint for validation.
++            var graphQuery = hintedQuery != null && QueryUtils.sessionId(hintedQuery) == null
++                    ? QueryUtils.buildQuery(queries.get(0), sid, null, metaHints) : hintedQuery;
++            if (graphQuery != null && QueryUtils.generalGraphScope(graphQuery)
++                    .filter(scope -> scope.memoryEnabled() && scope.matchesSession(sid)).isPresent()) {
+                 var originalCandidates = fused;
+                 var partial = new java.util.concurrent.atomic.AtomicReference<
+                         com.example.lms.service.rag.handler.KnowledgeGraphHandler.SeededPartial>();
+diff --git a/src/test/java/com/example/lms/service/rag/HybridGraphNaturalQueryTest.java b/src/test/java/com/example/lms/service/rag/HybridGraphNaturalQueryTest.java
+--- a/src/test/java/com/example/lms/service/rag/HybridGraphNaturalQueryTest.java
++++ b/src/test/java/com/example/lms/service/rag/HybridGraphNaturalQueryTest.java
+@@ -21,8 +21,10 @@
+ import org.junit.jupiter.params.ParameterizedTest;
+ import org.junit.jupiter.params.provider.CsvSource;
+ import org.junit.jupiter.params.provider.ValueSource;
++import org.mockito.ArgumentCaptor;
+ import org.springframework.test.util.ReflectionTestUtils;
+ 
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+@@ -32,9 +34,14 @@
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.ArgumentMatchers.anyList;
++import static org.mockito.ArgumentMatchers.anyLong;
+ import static org.mockito.ArgumentMatchers.anyString;
+ import static org.mockito.ArgumentMatchers.eq;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+ 
+@@ -139,11 +146,39 @@
+         return neo4j;
+     }
+ 
++    @ParameterizedTest
++    @CsvSource({"7,,true", "7,7,true", "7,8,false", "8,7,false"})
++    void seededExpansionUsesTheCallersSession(long sessionId, Long hintedId, boolean expected) {
++        var session = new ChatSession("synthetic", "owner", "ANON");
++        session.setId(7L);
++        var identity = GeneralGraphScope.authorize(session, null, "owner").orElseThrow();
++        GeneralGraphScope scope = ReflectionTestUtils.invokeMethod(identity, "withPolicy", 2L, true);
++        var hints = new HashMap<String, Object>();
++        hints.put(GeneralGraphScope.METADATA_KEY, scope);
++        if (hintedId != null) hints.put(LangChainRAGService.META_SID, hintedId);
++
++        var graph = mock(KnowledgeGraphHandler.class);
++        when(graph.isSeededHopEnabled()).thenReturn(true);
++        var hybrid = hybridWith((query, output) -> output.add(Content.from("synthetic seed")));
++        ReflectionTestUtils.setField(hybrid, "seededGraphHandler", graph);
++        try {
++            hybrid.retrieveAll(List.of("Which component connects to the calibration rotor?"), 3, sessionId, hints);
++            var captured = ArgumentCaptor.forClass(Query.class);
++            verify(graph, times(expected ? 1 : 0)).expandSeeded(captured.capture(), anyList(), anyInt(), anyLong(), any());
++            if (expected) assertEquals(Optional.of(scope), QueryUtils.generalGraphScope(captured.getValue()));
++        } finally {
++            hybrid.shutdownRetrievalExecutor();
++        }
++    }
++
+     private static void retrieveHybrid(String input, RetrievalHandler handler) {
+-        var hybrid = new HybridRetriever(
++        hybridWith(handler).retrieveAll(List.of(input), 2);
++    }
++
++    private static HybridRetriever hybridWith(RetrievalHandler handler) {
++        return new HybridRetriever(
+                 null, null, null, handler, new ReciprocalRankFuser(),
+                 null, null, null, null, null, null, null, null, null,
+                 null, null, null, null, null, null, null, null);
+-        hybrid.retrieveAll(List.of(input), 2);
+     }
+ }

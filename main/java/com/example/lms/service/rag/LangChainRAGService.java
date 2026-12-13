@@ -1,5 +1,6 @@
 package com.example.lms.service.rag;
 
+import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.embedding.EmbeddingModel;
@@ -35,9 +36,14 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.infra.exec.ContextPropagation;
@@ -134,6 +140,9 @@ public class LangChainRAGService {
 
     @Value("${nova.retrieval.vector.zero-dedup-ms:30000}")
     private long vectorZeroDedupMs;
+
+    @Value("${vector.retrieval.max-chunks-per-doc:2}")
+    private int maxChunksPerDoc = 2;
 
     @Autowired(required = false)
     private RetrievalQueryEmbedding retrievalQueryEmbedding;
@@ -333,7 +342,10 @@ public class LangChainRAGService {
             traceVectorBudget("deadline_exhausted", null, false);
             return List.of();
         }
-        VectorCall call = new VectorCall(new TimeBudget(allowedMs));
+        TimeBudget stageBudget = requestBudget == null
+                ? new TimeBudget(allowedMs)
+                : requestBudget.cappedTo(allowedMs);
+        VectorCall call = new VectorCall(stageBudget);
         FutureTask<List<Content>> future;
         try {
             future = new FutureTask<>(ContextPropagation.wrapCallable(() -> {
@@ -462,7 +474,10 @@ public class LangChainRAGService {
                 int k = resolveTopK(meta, 5);
                 double minScore = resolveMinScore(meta, DEFAULT_VECTOR_MIN_SCORE);
                 String sid = Objects.toString(meta.get(META_SID), "").trim();
-                int poolK = (vectorPoisonGuard != null) ? Math.min(30, Math.max(k, k * 4)) : k;
+                int diversityPoolK = (maxChunksPerDoc > 0) ? Math.min(30, Math.max(k, k * 3)) : k;
+                int poolK = (vectorPoisonGuard != null)
+                        ? Math.min(30, Math.max(diversityPoolK, k * 4))
+                        : diversityPoolK;
                 traceVectorRetrievalStart(k, poolK, minScore);
 
                 long retrievalBegan = System.nanoTime();
@@ -565,18 +580,7 @@ public class LangChainRAGService {
                                 "none");
                         return List.of();
                     }
-                    List<Content> out = new ArrayList<>();
-                    for (EmbeddingMatch<TextSegment> match : matches) {
-                        if (match == null || match.embedded() == null)
-                            continue;
-                        // Preserve TextSegment metadata (url/source/title 등) for downstream citations.
-                        com.example.lms.service.rag.graph.GeneralGraphVectorGate.content(
-                                generalGraphVectorGate, QueryUtils.generalGraphScope(q).orElse(null),
-                                match.embedded()).ifPresent(out::add);
-                        if (out.size() >= k) {
-                            break;
-                        }
-                    }
+                    List<Content> out = selectDiverseVectorContents(matches, k, q);
                     if (call != null) call.check();
                     traceVectorRetrievalResult(observation, rawMatchCount, out.size(), out.isEmpty() ? "content_empty" : "none", "none");
                     return out;
@@ -731,158 +735,347 @@ public class LangChainRAGService {
     }
 
     /**
-     * Budgeted parallel fan-out of the relax-candidate chain on the dedicated budget
-     * executor. Results are applied in the same priority order as the serial chain, so a
-     * candidate only replaces earlier matches when it both finished inside the per-turn
-     * deadline and the earlier level stayed below its min-matches bar. A deadline cut
-     * never throws: it returns whatever finished and marks vector.budget.exceeded.
-     * Identical zero-result signatures inside vectorZeroDedupMs are skipped (dedup).
+     * Staged budget-inheriting relaxation over the candidate chain.
+     * Stage 0 (strict) always executes first; scope and docType relaxation stages execute
+     * only when earlier stages remain below their min-matches bar and share one deadline.
+     * Running inline on the owned budget worker when {@code call != null} eliminates
+     * {@code FederatedEmbeddingStore} per-store {@code Semaphore(1)} self-collision and
+     * nested {@code vectorBudgetExecutor} slot exhaustion.
      */
-    @SuppressWarnings("unchecked")
     private List<EmbeddingMatch<TextSegment>> searchVectorCandidates(
             EmbeddingSearchRequest request, EmbeddingSearchRequest relaxedScopeReq, EmbeddingSearchRequest relaxedDocReq,
             VectorCall call, VectorRetrievalObservation observation) throws TimeoutException {
-        List<EmbeddingSearchRequest> reqs = new ArrayList<>();
-        reqs.add(request);
-        if (relaxedScopeReq != null) reqs.add(relaxedScopeReq);
-        if (relaxedDocReq != null) reqs.add(relaxedDocReq);
-        int n = reqs.size();
-        if (n == 1) {
+        int plannedCandidates = 1 + (relaxedScopeReq != null ? 1 : 0) + (relaxedDocReq != null ? 1 : 0);
+        if (plannedCandidates == 1) {
             return matchesOf(searchCandidateDedup(request, call, observation));
         }
 
         long budgetMs = Math.max(100L, vectorBudgetMs);
-        if (call != null) budgetMs = Math.min(budgetMs, Math.max(0L, call.budget.remainingMillis()));
+        if (call != null) {
+            budgetMs = Math.min(budgetMs, Math.max(0L, call.budget.remainingMillis()));
+        }
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
 
-        Future<VectorQueryOutcome>[] futures = new Future[n];
-        String[] signatures = new String[n];
-        VectorQueryOutcome[] outcomes = new VectorQueryOutcome[n];
+        int completedCount = 0;
+        int evaluatedCount = 0;
         int skippedDedup = 0;
-        boolean strictRejected = false;
-        for (int i = 0; i < n; i++) {
-            EmbeddingSearchRequest req = reqs.get(i);
-            signatures[i] = vectorQuerySignature(req);
-            if (vectorZeroDedupHit(signatures[i])) {
-                outcomes[i] = new VectorQueryOutcome(new EmbeddingSearchResult<>(Collections.emptyList()), true);
-                skippedDedup++;
-                continue;
-            }
-            try {
-                futures[i] = vectorBudgetExecutor.submit(ContextPropagation.wrapCallable(() -> {
-                    try {
-                        return searchCandidateObserved(req, observation);
-                    } catch (Exception storeFailure) {
-                        return new VectorQueryOutcome(null, false);
-                    }
-                }));
-            } catch (RejectedExecutionException rejected) {
-                outcomes[i] = new VectorQueryOutcome(null, false);
-                if (i == 0) strictRejected = true;
-            }
-        }
-
         boolean exceeded = false;
-        int completed = skippedDedup;
-        for (int i = 0; i < n; i++) {
-            Future<VectorQueryOutcome> f = futures[i];
-            if (f == null || outcomes[i] != null) continue;
-            long remaining = deadlineNanos - System.nanoTime();
-            if (remaining <= 0L) { exceeded = true; break; }
-            try {
-                outcomes[i] = f.get(remaining, TimeUnit.NANOSECONDS);
-                completed++;
-            } catch (TimeoutException timeout) {
-                exceeded = true;
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                exceeded = true;
-                break;
-            } catch (ExecutionException failed) {
-                outcomes[i] = new VectorQueryOutcome(null, false);
-                completed++;
+        boolean unconfirmedFailure = false;
+
+        StageResult stage0 = executeBudgetedStage(request, deadlineNanos, call, observation);
+        evaluatedCount++;
+        if (stage0.dedupSkipped()) skippedDedup++;
+        else if (stage0.completed()) completedCount++;
+        if (stage0.timedOut()) exceeded = true;
+        if (stage0.unconfirmed()) unconfirmedFailure = true;
+
+        List<EmbeddingMatch<TextSegment>> matches = matchesOfOutcome(stage0.outcome());
+
+        if (relaxedScopeReq != null && matches.size() < Math.max(1, scopeFilterMinMatches)) {
+            traceVectorFilterRelaxed("vector.scopeFilter.relaxed");
+            if (call != null) call.check();
+            StageResult stage1 = executeBudgetedStage(relaxedScopeReq, deadlineNanos, call, observation);
+            evaluatedCount++;
+            if (stage1.dedupSkipped()) skippedDedup++;
+            else if (stage1.completed()) completedCount++;
+            if (stage1.timedOut()) exceeded = true;
+            if (stage1.unconfirmed()) unconfirmedFailure = true;
+            List<EmbeddingMatch<TextSegment>> stage1Matches = matchesOfOutcome(stage1.outcome());
+            if (!stage1.timedOut() && !stage1Matches.isEmpty()) {
+                matches = stage1Matches;
             }
         }
-        int unfinished = 0;
-        for (int i = 0; i < n; i++) {
-            Future<VectorQueryOutcome> f = futures[i];
-            if (f == null || outcomes[i] != null) continue;
-            if (f.isDone() && !f.isCancelled()) {
-                try { outcomes[i] = f.get(); completed++; }
-                catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                catch (ExecutionException failed) { outcomes[i] = new VectorQueryOutcome(null, false); completed++; }
-                continue;
+
+        if (relaxedDocReq != null && matches.size() < Math.max(1, docTypeFilterMinMatches)) {
+            traceVectorFilterRelaxed("vector.docTypeFilter.relaxed");
+            if (call != null) call.check();
+            StageResult stage2 = executeBudgetedStage(relaxedDocReq, deadlineNanos, call, observation);
+            evaluatedCount++;
+            if (stage2.dedupSkipped()) skippedDedup++;
+            else if (stage2.completed()) completedCount++;
+            if (stage2.timedOut()) exceeded = true;
+            if (stage2.unconfirmed()) unconfirmedFailure = true;
+            List<EmbeddingMatch<TextSegment>> stage2Matches = matchesOfOutcome(stage2.outcome());
+            if (!stage2.timedOut() && !stage2Matches.isEmpty()) {
+                matches = stage2Matches;
             }
-            f.cancel(false);
-            unfinished++;
         }
-        if (exceeded || unfinished > 0) {
+
+        if (exceeded) {
             TraceStore.put("vector.budget.exceeded", true);
+            observation.unconfirmed = true;
+        } else if (unconfirmedFailure) {
+            observation.unconfirmed = true;
         }
-        TraceStore.put("vector.parallel.candidateCount", n);
-        TraceStore.put("vector.parallel.completedCount", completed);
-        if (skippedDedup > 0) TraceStore.put("vector.retrieval.zeroDedup.skipped", skippedDedup);
+        TraceStore.put("vector.parallel.candidateCount", plannedCandidates);
+        TraceStore.put("vector.parallel.completedCount", completedCount);
+        TraceStore.put("vector.relax.shortCircuitedCount", Math.max(0, plannedCandidates - evaluatedCount));
+        if (skippedDedup > 0) {
+            TraceStore.put("vector.retrieval.zeroDedup.skipped", skippedDedup);
+        }
+        return matches;
+    }
 
-        for (int i = 0; i < n; i++) {
-            VectorQueryOutcome out = outcomes[i];
-            if (out != null && !out.dedupSkipped() && out.zeroCacheable() && out.result() != null
-                    && (out.result().matches() == null || out.result().matches().isEmpty())) {
-                vectorZeroDedupRecord(signatures[i], call);
-            }
+    private record StageResult(
+            VectorQueryOutcome outcome,
+            boolean completed,
+            boolean dedupSkipped,
+            boolean timedOut,
+            boolean unconfirmed) {
+    }
+
+    private StageResult executeBudgetedStage(
+            EmbeddingSearchRequest req,
+            long deadlineNanos,
+            VectorCall call,
+            VectorRetrievalObservation observation) throws TimeoutException {
+        String signature = vectorQuerySignature(req);
+        if (vectorZeroDedupHit(signature)) {
+            return new StageResult(
+                    new VectorQueryOutcome(new EmbeddingSearchResult<>(Collections.emptyList()), true, true),
+                    false, true, false, false);
+        }
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L) {
+            return new StageResult(new VectorQueryOutcome(null, false, false), false, false, true, true);
         }
 
-        List<EmbeddingMatch<TextSegment>> matches = matchesOfOutcome(outcomes[0]);
-        int idx = 1;
-        if (relaxedScopeReq != null) {
-            VectorQueryOutcome r = outcomes[idx++];
-            if (matches.size() < Math.max(1, scopeFilterMinMatches)) {
-                traceVectorFilterRelaxed("vector.scopeFilter.relaxed");
-                if (r != null && r.result() != null && r.result().matches() != null
-                        && !r.result().matches().isEmpty()) matches = r.result().matches();
-            }
-        }
-        if (relaxedDocReq != null) {
-            VectorQueryOutcome r = outcomes[idx];
-            if (matches.size() < Math.max(1, docTypeFilterMinMatches)) {
-                traceVectorFilterRelaxed("vector.docTypeFilter.relaxed");
-                if (r != null && r.result() != null && r.result().matches() != null
-                        && !r.result().matches().isEmpty()) matches = r.result().matches();
-            }
-        }
-        // Rescue only after normal collection, so usable relaxed evidence is never delayed.
-        if (strictRejected && matches.isEmpty() && call != null
-                && !vectorBudgetExecutor.isShutdown() && !Thread.currentThread().isInterrupted()
-                && deadlineNanos - System.nanoTime() > 0L) {
+        if (call != null) {
+            long prevDeadline;
             synchronized (call) {
-                call.inlineStrictDeadlineNanos = deadlineNanos;
+                prevDeadline = call.inlineStrictDeadlineNanos;
+                call.inlineStrictDeadlineNanos = Math.min(prevDeadline, deadlineNanos);
                 call.notifyAll();
             }
             call.check();
-            EmbeddingSearchResult<TextSegment> rescued = null;
-            VectorQueryOutcome rescuedOutcome = null;
+            VectorQueryOutcome out = null;
             try {
-                // The budget worker already owns one of the same four bounded slots.
-                rescuedOutcome = searchCandidateObserved(request, observation);
-                rescued = rescuedOutcome.result();
+                out = searchCandidateObserved(req, observation);
             } catch (Exception storeFailure) {
-                log.debug("[RAG] strict vector rescue failed failureClass={}", storeFailure.getClass().getSimpleName());
+                log.debug("[RAG] staged vector search failed failureClass={}", storeFailure.getClass().getSimpleName());
+                out = new VectorQueryOutcome(null, false, false);
             } finally {
                 synchronized (call) {
-                    if (call.inlineStrictExpired()) call.abandoned.set(true);
-                    else call.inlineStrictDeadlineNanos = Long.MAX_VALUE;
+                    if (call.inlineStrictExpired()) {
+                        call.abandoned.set(true);
+                    } else {
+                        call.inlineStrictDeadlineNanos = prevDeadline;
+                    }
                     call.notifyAll();
                 }
             }
-            call.check();
-            matches = matchesOf(rescued);
-            TraceStore.put("vector.parallel.completedCount", ++completed);
-            if (rescued != null && rescuedOutcome.zeroCacheable() && matches.isEmpty()) vectorZeroDedupRecord(signatures[0], call);
+            boolean timedOut = System.nanoTime() > deadlineNanos || call.inlineStrictExpired();
+            boolean validResult = out != null && out.result() != null && out.result().matches() != null;
+            if (!timedOut && out != null && !out.dedupSkipped() && out.zeroCacheable()
+                    && out.result() != null && (out.result().matches() == null || out.result().matches().isEmpty())) {
+                vectorZeroDedupRecord(signature, call);
+            }
+            boolean unconfirmed = timedOut || !validResult || !out.zeroCacheable();
+            return new StageResult(out, validResult && !timedOut, false, timedOut, unconfirmed);
         }
-        // A missing/timed-out worker receipt cannot prove a normal zero result.
-        for (VectorQueryOutcome outcome : outcomes) {
-            if (outcome == null || outcome.result() == null) observation.unconfirmed = true;
+
+        Future<VectorQueryOutcome> future = null;
+        boolean rejected = false;
+        try {
+            future = vectorBudgetExecutor.submit(ContextPropagation.wrapCallable(() -> {
+                try {
+                    return searchCandidateObserved(req, observation);
+                } catch (Exception storeFailure) {
+                    return new VectorQueryOutcome(null, false, false);
+                }
+            }));
+        } catch (RejectedExecutionException ex) {
+            rejected = true;
         }
-        return matches;
+
+        VectorQueryOutcome out = null;
+        boolean timedOut = false;
+        if (rejected) {
+            TraceStore.put("vector.budget.poolRejected", true);
+            return new StageResult(new VectorQueryOutcome(null, false, false), false, false, false, true);
+        } else if (future != null) {
+            try {
+                out = future.get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException timeout) {
+                future.cancel(false);
+                timedOut = true;
+                out = new VectorQueryOutcome(null, false, false);
+            } catch (InterruptedException ie) {
+                future.cancel(false);
+                Thread.currentThread().interrupt();
+                timedOut = true;
+                out = new VectorQueryOutcome(null, false, false);
+            } catch (ExecutionException failed) {
+                out = new VectorQueryOutcome(null, false, false);
+            }
+        }
+
+        boolean validResult = out != null && out.result() != null && out.result().matches() != null;
+        if (!timedOut && out != null && !out.dedupSkipped() && out.zeroCacheable()
+                && out.result() != null && (out.result().matches() == null || out.result().matches().isEmpty())) {
+            vectorZeroDedupRecord(signature, null);
+        }
+        boolean unconfirmed = timedOut || !validResult || !out.zeroCacheable();
+        return new StageResult(out, validResult && !timedOut, false, timedOut, unconfirmed);
+    }
+
+    private List<Content> selectDiverseVectorContents(
+            List<EmbeddingMatch<TextSegment>> matches, int k, Query q) {
+        if (matches == null || matches.isEmpty() || k <= 0) {
+            return List.of();
+        }
+        var graphScope = QueryUtils.generalGraphScope(q).orElse(null);
+        int perDocCap = Math.max(0, maxChunksPerDoc);
+        Set<String> seenTexts = new HashSet<>();
+        Map<String, Integer> perDocCounts = new HashMap<>();
+        List<Content> selected = new ArrayList<>(k);
+        List<Content> overflow = new ArrayList<>();
+        int exactDupDropped = 0;
+
+        for (EmbeddingMatch<TextSegment> match : matches) {
+            if (match == null || match.embedded() == null) {
+                continue;
+            }
+            TextSegment seg = match.embedded();
+            String text = seg.text();
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            String normText = text.strip();
+            if (!seenTexts.add(normText)) {
+                exactDupDropped++;
+                continue;
+            }
+            TextSegment projected = projectSourceUrlLocator(seg);
+            var gated = com.example.lms.service.rag.graph.GeneralGraphVectorGate.content(
+                    generalGraphVectorGate, graphScope, projected);
+            if (gated.isEmpty()) {
+                continue;
+            }
+            Content content = gated.get();
+            String docKey = docGroupKey(projected.metadata());
+            if (perDocCap > 0 && docKey != null && perDocCounts.getOrDefault(docKey, 0) >= perDocCap) {
+                overflow.add(content);
+                continue;
+            }
+            selected.add(content);
+            if (docKey != null) {
+                perDocCounts.merge(docKey, 1, Integer::sum);
+            }
+            if (selected.size() >= k) {
+                break;
+            }
+        }
+
+        if (selected.size() < k && !overflow.isEmpty()) {
+            for (Content extra : overflow) {
+                if (selected.size() >= k) {
+                    break;
+                }
+                selected.add(extra);
+                String docKey = extra.textSegment() == null ? null : docGroupKey(extra.textSegment().metadata());
+                if (docKey != null) {
+                    perDocCounts.merge(docKey, 1, Integer::sum);
+                }
+            }
+        }
+
+        TraceStore.put("vector.retrieval.dedupDroppedCount", exactDupDropped);
+        TraceStore.put("vector.retrieval.distinctDocCount", perDocCounts.size());
+        return selected;
+    }
+
+    private static final Set<String> GENERIC_LOCATOR_LABELS = Set.of(
+            "kb", "memory", "legacy", "vector", "local_doc", "graph", "web");
+
+    private static TextSegment projectSourceUrlLocator(TextSegment seg) {
+        if (seg == null || seg.metadata() == null) {
+            return seg;
+        }
+        Map<String, Object> md = seg.metadata().toMap();
+        if (md == null || md.isEmpty()) {
+            return seg;
+        }
+        Object rawSource = md.get("source");
+        String sourceVal = rawSource == null ? "" : String.valueOf(rawSource).trim();
+        if ("attachment".equalsIgnoreCase(sourceVal)) {
+            return seg;
+        }
+        for (String existingKey : new String[] { "url", "link" }) {
+            Object val = md.get(existingKey);
+            if (val != null && !String.valueOf(val).trim().isEmpty()) {
+                return seg;
+            }
+        }
+        if (!sourceVal.isEmpty() && isValidHttpUrl(sourceVal)) {
+            return seg;
+        }
+        String projectedCandidate = null;
+        for (String altKey : new String[] { "document_url", "uri", "source_url", "origin_url" }) {
+            Object raw = md.get(altKey);
+            if (raw != null) {
+                String candidate = String.valueOf(raw).trim();
+                if (isValidHttpUrl(candidate)) {
+                    projectedCandidate = candidate;
+                    break;
+                }
+            }
+        }
+        if (projectedCandidate == null) {
+            return seg;
+        }
+        if (!sourceVal.isEmpty() && !GENERIC_LOCATOR_LABELS.contains(sourceVal.toLowerCase(Locale.ROOT))) {
+            // Preserve custom non-generic non-URL source labels only if no document_url/source_url was needed?
+            // Actually RagEvidenceAttributionService inspects 'url' BEFORE 'source', so projecting 'url' is safe
+            // whenever 'url'/'link' were absent and 'source' is not a valid HTTP URL (while keeping 'attachment' fenced above).
+        }
+        Metadata copied = seg.metadata().copy();
+        copied.put("url", projectedCandidate);
+        return TextSegment.from(seg.text(), copied);
+    }
+
+    private static boolean isValidHttpUrl(String value) {
+        if (value == null || value.length() > 2048) {
+            return false;
+        }
+        return value.regionMatches(true, 0, "http://", 0, 7)
+                || value.regionMatches(true, 0, "https://", 0, 8);
+    }
+
+    private static String docGroupKey(Metadata metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        Map<String, Object> md = metadata.toMap();
+        if (md == null || md.isEmpty()) {
+            return null;
+        }
+        for (String key : new String[] {
+                VectorMetaKeys.META_PARENT_DOC_ID,
+                VectorMetaKeys.META_DOC_ID,
+                "url",
+                "source_url",
+                VectorMetaKeys.META_SOURCE_PATH,
+                "file_path"
+        }) {
+            Object raw = md.get(key);
+            if (raw != null) {
+                String s = String.valueOf(raw).trim();
+                if (!s.isEmpty()) {
+                    return key + ":" + s;
+                }
+            }
+        }
+        Object srcRaw = md.get("source");
+        if (srcRaw != null) {
+            String src = String.valueOf(srcRaw).trim();
+            String lower = src.toLowerCase(Locale.ROOT);
+            if (!src.isEmpty() && !Set.of("kb", "memory", "legacy", "web", "attachment", "local_doc", "graph")
+                    .contains(lower)) {
+                return "source:" + src;
+            }
+        }
+        return null;
     }
 
     private VectorQueryOutcome searchCandidateObserved(EmbeddingSearchRequest req, VectorRetrievalObservation observation) {
@@ -1362,10 +1555,14 @@ public class LangChainRAGService {
             }
 
             List<String> out = new ArrayList<>();
+            Set<String> seenTexts = new HashSet<>();
             for (EmbeddingMatch<TextSegment> match : matches) {
                 if (match == null || match.embedded() == null)
                     continue;
-                out.add(match.embedded().text());
+                String text = match.embedded().text();
+                if (text == null || text.isBlank() || !seenTexts.add(text.strip()))
+                    continue;
+                out.add(text);
                 if (out.size() >= 5) {
                     break;
                 }

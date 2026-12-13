@@ -102,10 +102,14 @@ public final class SelfLearningBridgeDiagnostics {
     }
 
     private static Map<String, Object> idleTrain(Environment env) {
+        boolean autolearn = autolearnEnabled(env);
+        boolean idleTrigger = bool(env, "uaw.autolearn.idle-trigger.enabled", false);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("bridge", "IdleTrain");
         out.put("tracePrefix", "uaw.idle.*");
-        out.put("enabled", bool(env, "uaw.autolearn.idle-trigger.enabled", true));
+        out.put("autolearnEnabled", autolearn);
+        out.put("idleTriggerEnabled", idleTrigger);
+        out.put("enabled", autolearn && idleTrigger);
         out.put("mode", firstNonBlank(
                 prop(env, "awx.node.learning-loop-mode", ""),
                 prop(env, "uaw.autolearn.runtime-node.learning-loop-mode", ""),
@@ -143,7 +147,7 @@ public final class SelfLearningBridgeDiagnostics {
         boolean datasetApiHasKey = !ConfigValueGuards.isMissing(prop(env, "uaw.dataset-api.key", ""));
         boolean datasetApiCurationAllowed = datasetApiEnabled && datasetApiHasKey;
         boolean idleTrainCurationAllowed = autolearnEnabled(env)
-                && bool(env, "uaw.autolearn.idle-trigger.enabled", true);
+                && bool(env, "uaw.autolearn.idle-trigger.enabled", false);
         boolean collectorEnabled = bool(env, "awx.learning-ops.collector.enabled", false);
         String collectorOutputPath = firstNonBlankRaw(
                 prop(env, "awx.learning-ops.collector.output-path", ""),
@@ -188,7 +192,7 @@ public final class SelfLearningBridgeDiagnostics {
         if (trainIdle != null) {
             return Boolean.parseBoolean(trainIdle);
         }
-        return true;
+        return false;
     }
 
     private static String datasetPipelineStatus(boolean datasetApiEnabled,

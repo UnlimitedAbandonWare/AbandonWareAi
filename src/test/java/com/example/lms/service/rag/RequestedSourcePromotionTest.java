@@ -2,7 +2,11 @@ package com.example.lms.service.rag;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.search.TraceStore;
@@ -72,5 +76,65 @@ class RequestedSourcePromotionTest {
         assertTrue(service.promoteForPrompt(question, List.of(original), List.of(), List.of(), QueryDomain.GENERAL, true).isEmpty());
         TraceStore.putInternal("web.origin.boundLocator", HashUtil.sha256("https://github.com/AtlasOrg/other"));
         assertTrue(service.promoteForPrompt(question, List.of(original), List.of(), List.of(), QueryDomain.GENERAL, false).isEmpty());
+    }
+
+    @Test
+    void retainsOneDirectLocatorBelowPlanMinimumAsBoundSubset() {
+        String locator = "https://docs.example.org/guides/rotor";
+        var guard = new GuardContext();
+        guard.setUserQuery(locator);
+        guard.setPlanMinCitations(3);
+        GuardContextHolder.set(guard);
+        TraceStore.put("plan.id", "document_evidence.v1");
+        TraceStore.put("rag.dynamic.route", "WEB_SEARCH_RAG");
+        TraceStore.put("web.origin.fetchOutcome", "FETCHED");
+        TraceStore.putInternal("web.origin.boundLocator", HashUtil.sha256(locator));
+        var service = new RagEvidenceAttributionService(mock(EvidenceGate.class), null, null);
+
+        var result = service.promoteForPromptDetailed(locator, List.of(rotorPassage(locator)), List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+
+        assertEquals(true, TraceStore.get("rag.evidence.promotion.evidenceGatePassed"));
+        assertEquals(3, TraceStore.get("rag.evidence.promotion.citationMin"));
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, result.reason());
+        assertTrue(result.evidence().isEmpty(), "a bound subset cannot satisfy the release minimum");
+        assertEquals(List.of(locator), result.verifiedPartialEvidence().stream().map(item -> item.source()).toList(),
+                "the coverage-approved, request-bound locator should survive the citation shortfall");
+    }
+
+    @Test
+    void highRiskExplicitMinimumAndFailedCoverageStillRejectTheLocator() {
+        String locator = "https://docs.example.org/guides/rotor";
+        String question = "Which alloy is specified for the calibration rotor?";
+        var guard = new GuardContext();
+        guard.setHighRiskQuery(true);
+        guard.setGuardLevel("STRICT");
+        guard.setMinCitations(3);
+        GuardContextHolder.set(guard);
+        TraceStore.put("rag.dynamic.route", "WEB_SEARCH_RAG");
+        var gate = mock(EvidenceGate.class);
+        var service = new RagEvidenceAttributionService(gate, null, null);
+        var web = List.of(rotorPassage(locator));
+
+        var uncovered = service.promoteForPromptDetailed(question, web, List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED, uncovered.reason());
+        assertTrue(uncovered.evidence().isEmpty());
+        assertTrue(uncovered.verifiedPartialEvidence().isEmpty());
+
+        when(gate.hasSufficientCoverage(anyString(), anyList(), anyList(), anyList(), eq(false), eq(QueryDomain.GENERAL)))
+                .thenReturn(true);
+        var covered = service.promoteForPromptDetailed(question, web, List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertEquals(true, TraceStore.get("rag.evidence.promotion.evidenceGatePassed"));
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, covered.reason());
+        assertTrue(covered.evidence().isEmpty());
+
+        var missing = service.promoteForPromptDetailed(question, List.of(), List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertEquals(RagEvidenceAttributionService.PromotionReason.NO_CITABLE_LOCATOR, missing.reason());
+        assertTrue(missing.evidence().isEmpty());
+    }
+
+    private static Content rotorPassage(String locator) {
+        return Content.from(TextSegment.from("The calibration rotor is specified to use titanium alloy.",
+                Metadata.from(Map.of("url", locator, "source", locator, "provider", "requested_document"))));
     }
 }

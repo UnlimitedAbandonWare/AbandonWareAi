@@ -96,6 +96,17 @@ def emit_post_feedback(text, block=False):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False))
 
 
+RG_LITERAL_RE = re.compile(
+    r"(?i)^([ \t]*rg(?:\.exe)?[ \t]+(?:(?:-n|-F|--line-number|--fixed-strings)[ \t]+)*"
+    r"(?:--[ \t]+)?)'(?=[^-'\r\n])(?:[^'\r\n]|'')+'(?=[ \t]+\S)"
+)
+
+
+def rg_pattern_view(command):
+    """Mask the first native single-quoted `rg` literal so search terms never spoof read/edit verbs."""
+    return RG_LITERAL_RE.sub(r"\g<1>''", command, count=1)
+
+
 def norm(p):
     return str(p or "").replace("\\", "/")
 

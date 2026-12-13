@@ -3,6 +3,16 @@ package com.example.lms.gptsearch.decision;
 import com.example.lms.gptsearch.decision.RoutingConstraintDecision.Intent;
 import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.Year;
+import java.time.YearMonth;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -100,7 +110,9 @@ public final class AdaptiveGraphRagSufficiencyGate {
 
     /** Version-validated bounded cache ensuring stale corpus/graph versions never serve hits. */
     public static final class VersionedScopedCache<V> {
+        private static final int MAX_CACHE_ENTRIES = 512;
         private final Map<ScopedRetrievalCacheKey, V> store = new ConcurrentHashMap<>();
+        private final java.util.Queue<ScopedRetrievalCacheKey> insertionOrder = new java.util.concurrent.ConcurrentLinkedQueue<>();
         private volatile String activeCorpusDataVersion;
 
         public VersionedScopedCache(String initialCorpusDataVersion) {
@@ -112,6 +124,7 @@ public final class AdaptiveGraphRagSufficiencyGate {
             if (!next.equals(this.activeCorpusDataVersion)) {
                 this.activeCorpusDataVersion = next;
                 store.keySet().removeIf(k -> !next.equals(k.corpusDataVersion()));
+                insertionOrder.removeIf(k -> !store.containsKey(k));
             }
         }
 
@@ -127,7 +140,14 @@ public final class AdaptiveGraphRagSufficiencyGate {
             if (isMissingOrUnverifiedIsolationScope(key)) {
                 return;
             }
-            store.put(key, value);
+            if (store.put(key, value) == null) {
+                insertionOrder.offer(key);
+                while (store.size() > MAX_CACHE_ENTRIES) {
+                    ScopedRetrievalCacheKey eldest = insertionOrder.poll();
+                    if (eldest == null) break;
+                    store.remove(eldest);
+                }
+            }
         }
 
         public Optional<V> getIfValid(ScopedRetrievalCacheKey key) {
@@ -218,24 +238,37 @@ public final class AdaptiveGraphRagSufficiencyGate {
             }
         }
 
-        // Detect contradictions on (entityOrTopic, attributeKey) with incompatible claimValue
+        // Detect contradictions across ALL candidate pairs in (entityOrTopic, attributeKey), order-independently
         List<ContradictionPair> contradictions = new ArrayList<>();
-        Map<String, EvidenceCandidate> firstBySlot = new LinkedHashMap<>();
+        Map<String, List<EvidenceCandidate>> bySlot = new LinkedHashMap<>();
         Set<String> protectedConflictIds = new LinkedHashSet<>();
         for (EvidenceCandidate c : authorizedRelevant) {
             if (c.entityOrTopic() == null || c.attributeKey() == null || c.claimValue() == null) continue;
             String slot = c.entityOrTopic().trim().toLowerCase(Locale.ROOT)
                     + "::" + c.attributeKey().trim().toLowerCase(Locale.ROOT);
-            EvidenceCandidate prev = firstBySlot.get(slot);
-            if (prev == null) {
-                firstBySlot.put(slot, c);
-            } else if (!prev.claimValue().trim().equalsIgnoreCase(c.claimValue().trim())) {
-                String policy = (prev.asOfDate() != null && c.asOfDate() != null && !prev.asOfDate().equals(c.asOfDate()))
-                        ? "PRESERVE_BOTH_AS_TEMPORAL_CHANGE_HISTORY"
-                        : "PRESERVE_BOTH_WITH_SOURCE_AND_DATE_ATTRIBUTION";
-                contradictions.add(new ContradictionPair(c.entityOrTopic(), c.attributeKey(), prev, c, policy));
-                protectedConflictIds.add(prev.id());
-                protectedConflictIds.add(c.id());
+            bySlot.computeIfAbsent(slot, __ -> new ArrayList<>()).add(c);
+        }
+        Set<String> seenPairs = new LinkedHashSet<>();
+        for (List<EvidenceCandidate> slotCandidates : bySlot.values()) {
+            if (slotCandidates.size() < 2) continue;
+            for (int i = 0; i < slotCandidates.size(); i++) {
+                EvidenceCandidate a = slotCandidates.get(i);
+                for (int j = i + 1; j < slotCandidates.size(); j++) {
+                    EvidenceCandidate b = slotCandidates.get(j);
+                    String claimA = a.claimValue().trim();
+                    String claimB = b.claimValue().trim();
+                    if (claimA.equalsIgnoreCase(claimB)) continue;
+                    String pairKey = (claimA.compareToIgnoreCase(claimB) <= 0)
+                            ? (a.id() + "|" + b.id()) : (b.id() + "|" + a.id());
+                    if (!seenPairs.add(pairKey)) continue;
+                    boolean bothValidDistinctDates = hasDistinctValidTemporalPoints(a.asOfDate(), b.asOfDate());
+                    String policy = bothValidDistinctDates
+                            ? "PRESERVE_BOTH_AS_TEMPORAL_CHANGE_HISTORY"
+                            : "PRESERVE_BOTH_WITH_SOURCE_AND_DATE_ATTRIBUTION";
+                    contradictions.add(new ContradictionPair(a.entityOrTopic(), a.attributeKey(), a, b, policy));
+                    protectedConflictIds.add(a.id());
+                    protectedConflictIds.add(b.id());
+                }
             }
         }
 
@@ -262,7 +295,9 @@ public final class AdaptiveGraphRagSufficiencyGate {
         }
 
         double coverageRatio = facets.isEmpty() ? 1.0 : (double) covered.size() / (double) facets.size();
-        boolean sufficient = missing.isEmpty() && !retained.isEmpty();
+        boolean unresolvedConflict = contradictions.stream()
+                .anyMatch(c -> !"PRESERVE_BOTH_AS_TEMPORAL_CHANGE_HISTORY".equals(c.resolutionPolicy()));
+        boolean sufficient = missing.isEmpty() && !retained.isEmpty() && !unresolvedConflict;
         boolean recommendDrift = !sufficient && !driftAlreadyExecuted && expansionPermitted && !missing.isEmpty();
         String driftQuery = recommendDrift
                 ? ((originalQuery == null ? "" : originalQuery.strip()) + " " + missing.get(0)).strip()
@@ -278,5 +313,116 @@ public final class AdaptiveGraphRagSufficiencyGate {
                 recommendDrift,
                 driftQuery
         );
+    }
+
+    private enum TemporalPrecision {
+        YEAR(1),
+        YEAR_MONTH(2),
+        LOCAL_DATE(3),
+        INSTANT(4);
+
+        final int rank;
+
+        TemporalPrecision(int rank) {
+            this.rank = rank;
+        }
+    }
+
+    private record ParsedTemporal(
+            TemporalPrecision precision,
+            Year localYear,
+            Year utcYear,
+            YearMonth localYearMonth,
+            YearMonth utcYearMonth,
+            LocalDate localDate,
+            LocalDate utcDate,
+            Instant instant
+    ) {}
+
+    private static final DateTimeFormatter STRICT_YEAR =
+            DateTimeFormatter.ofPattern("uuuu").withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter STRICT_YEAR_MONTH =
+            DateTimeFormatter.ofPattern("uuuu-MM").withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter STRICT_LOCAL_DATE =
+            DateTimeFormatter.ISO_LOCAL_DATE.withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter STRICT_LOCAL_DATE_TIME =
+            DateTimeFormatter.ISO_LOCAL_DATE_TIME.withResolverStyle(ResolverStyle.STRICT);
+
+    private static boolean hasDistinctValidTemporalPoints(String rawA, String rawB) {
+        ParsedTemporal a = parseStrictTemporal(rawA);
+        ParsedTemporal b = parseStrictTemporal(rawB);
+        if (a == null || b == null) {
+            return false;
+        }
+        int sharedRank = Math.min(a.precision().rank, b.precision().rank);
+        return switch (sharedRank) {
+            case 1 -> !overlapsAny(a.localYear(), a.utcYear(), b.localYear(), b.utcYear());
+            case 2 -> !overlapsAny(a.localYearMonth(), a.utcYearMonth(), b.localYearMonth(), b.utcYearMonth());
+            case 3 -> !overlapsAny(a.localDate(), a.utcDate(), b.localDate(), b.utcDate());
+            default -> !a.instant().equals(b.instant());
+        };
+    }
+
+    private static <T> boolean overlapsAny(T aLocal, T aUtc, T bLocal, T bUtc) {
+        return (aLocal != null && (aLocal.equals(bLocal) || aLocal.equals(bUtc)))
+                || (aUtc != null && (aUtc.equals(bLocal) || aUtc.equals(bUtc)));
+    }
+
+    private static ParsedTemporal parseStrictTemporal(String rawDate) {
+        if (rawDate == null) {
+            return null;
+        }
+        String trimmed = rawDate.trim();
+        if (trimmed.isEmpty() || "unknown".equalsIgnoreCase(trimmed)
+                || "n/a".equalsIgnoreCase(trimmed) || "na".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        try {
+            if (trimmed.matches("\\d{4}")) {
+                Year y = Year.parse(trimmed, STRICT_YEAR);
+                int yr = y.getValue();
+                if (yr < 1900 || yr > 2100) {
+                    return null;
+                }
+                return new ParsedTemporal(TemporalPrecision.YEAR, y, y, null, null, null, null, null);
+            }
+            if (trimmed.matches("\\d{4}-\\d{2}")) {
+                YearMonth ym = YearMonth.parse(trimmed, STRICT_YEAR_MONTH);
+                Year y = Year.of(ym.getYear());
+                return new ParsedTemporal(TemporalPrecision.YEAR_MONTH, y, y, ym, ym, null, null, null);
+            }
+            if (trimmed.matches("\\d{4}-\\d{2}-\\d{2}")) {
+                LocalDate ld = LocalDate.parse(trimmed, STRICT_LOCAL_DATE);
+                Year y = Year.of(ld.getYear());
+                YearMonth ym = YearMonth.from(ld);
+                return new ParsedTemporal(TemporalPrecision.LOCAL_DATE, y, y, ym, ym, ld, ld, null);
+            }
+            if (trimmed.contains("T")) {
+                if (trimmed.endsWith("Z") || trimmed.matches(".*[+-]\\d{2}:?\\d{2}$")) {
+                    OffsetDateTime odt = OffsetDateTime.parse(trimmed, DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                    Instant inst = odt.toInstant();
+                    LocalDate local = odt.toLocalDate();
+                    LocalDate utc = LocalDate.ofInstant(inst, ZoneOffset.UTC);
+                    return new ParsedTemporal(
+                            TemporalPrecision.INSTANT,
+                            Year.of(local.getYear()),
+                            Year.of(utc.getYear()),
+                            YearMonth.from(local),
+                            YearMonth.from(utc),
+                            local,
+                            utc,
+                            inst);
+                }
+                LocalDateTime ldt = LocalDateTime.parse(trimmed, STRICT_LOCAL_DATE_TIME);
+                Instant inst = ldt.toInstant(ZoneOffset.UTC);
+                LocalDate ld = ldt.toLocalDate();
+                Year y = Year.of(ld.getYear());
+                YearMonth ym = YearMonth.from(ld);
+                return new ParsedTemporal(TemporalPrecision.INSTANT, y, y, ym, ym, ld, ld, inst);
+            }
+            return null;
+        } catch (DateTimeParseException | IllegalArgumentException invalid) {
+            return null;
+        }
     }
 }

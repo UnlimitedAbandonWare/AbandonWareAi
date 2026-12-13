@@ -98,7 +98,8 @@ class ConstraintBasedDynamicRoutingTest {
 
         // 7. 이 홈페이지에서는 GraphRAG가 어떻게 작동해? -> 내부 아키텍처/지식그래프 근거 (GRAPH_RAG)
         var d7 = searchDecisions.decideForPublicChatSurface("이 홈페이지에서는 GraphRAG가 어떻게 작동해?", SearchMode.AUTO, 6);
-        assertTrue(d7.shouldSearch());
+        assertFalse(d7.shouldSearch(), "The public web gate stays closed for an internal graph lookup");
+        assertEquals(TriConstraint.FORBIDDEN, d7.constraintDecision().webSearchConstraint());
         assertEquals(DynamicRagRoute.GRAPH_RAG, d7.route());
         assertEquals(TriConstraint.REQUIRED, d7.constraintDecision().ragConstraint());
         assertEquals(TriConstraint.REQUIRED, d7.constraintDecision().graphRagConstraint());

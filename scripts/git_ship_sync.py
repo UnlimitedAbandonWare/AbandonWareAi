@@ -359,7 +359,7 @@ def _projection_candidate(root: Path, branch: str, base: str, head: str, head_tr
 
 
 def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
-                  verify_api=True, allow_projection=True, sleep_fn=time.sleep):
+                  verify_api=True, allow_projection=True, sleep_fn=time.sleep, *, expected_remote=None):
     """Synchronize a branch to a remote and push it fast-forward only.
 
     Returns a JSON-serializable result dictionary.  A real divergence returns
@@ -412,6 +412,8 @@ def sync_and_push(g, root, branch, remote='origin', head=None, max_retries=3,
         _validate_remote_urls(g, repo, remote)
         base = _ls_remote_sha(g, repo, remote, branch)
         result["remoteBefore"] = base
+        if expected_remote is not None and base != expected_remote:
+            raise _conflict("remote-source-changed", remote, branch)
 
         if base == source_head:
             return _record_noop(g, repo, remote, branch, base, verify_api, result)

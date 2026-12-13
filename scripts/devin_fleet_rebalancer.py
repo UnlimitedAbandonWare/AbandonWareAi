@@ -631,6 +631,12 @@ def evaluate_worker_health(
         })
 
     if state == "DONE" and accepted:
+        if router.unregistered_acceptance(worker):
+            return _finish({
+                "worker": wid, "run_id": run_id, "state": state, "action": "RECONCILE_CONFLICT",
+                "signals": ["unregistered_acceptance"], "retrySafe": False,
+                "readyToRespawn": False, "pidAlive": False, "reason": "unregistered_acceptance",
+            })
         return _finish({
             "worker": wid, "run_id": run_id, "state": state, "action": "KEEP_ACCEPTED",
             "signals": ["stale_manifest_snapshot"] if snapshot_drift else [], "retrySafe": False,
@@ -1983,7 +1989,7 @@ def _apply_respawn_to_worker(
     }
     if spec.get("completedAcceptance"):
         hist_entry["completedAcceptance"] = list(spec["completedAcceptance"])
-    if spec.get("advisoryPredecessorChecks"):
+    if spec.get("fullAcceptanceRef"):
         hist_entry["fullAcceptanceRef"] = spec.get("fullAcceptanceRef")
     if spec.get("planRef"):
         hist_entry["planRef"] = spec["planRef"]
@@ -2268,12 +2274,32 @@ def _merge_respawns_to_manifest(manifest_path: Path, fallback_manifest: dict[str
     manifest_path.write_text(json.dumps(disk, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _run_sol_fallback_isolated(run_fn, *args, **kwargs) -> dict[str, Any]:
+    """Contain SOL unit exceptions to that unit so batch progress and manifest merge continue."""
+    try:
+        return run_fn(*args, **kwargs)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "accepted": False,
+            "stage": "SOL_DELIVERY_HOLD",
+            "state": "DELIVERY_UNKNOWN",
+            "reason": f"sol_delivery_unreconciled:{type(exc).__name__}",
+        }
+
+
 def _apply_sol_fallback_to_worker(w: dict[str, Any], fb_res: dict[str, Any], failure_class: str) -> dict[str, Any]:
     """Persist SOL 6.2 fallback execution and independent SOL 6.2 #2 verification into a worker entry."""
     updated = dict(w)
     ver = fb_res.get("verification") or {}
     w_res = fb_res.get("workerResult") or {}
+    import fleet_acceptance as coverage
     updated["executor"] = "sol62_fallback"
+    if (fb_res.get("accepted") or fb_res.get("stage") == "PASS") and coverage.expanded(w):
+        if not coverage.record(updated, fb_res):
+            updated.update(stage="REVIEW", state="REVIEW_UNCONFIRMED", accepted=False, terminal=False,
+                           released=False, acceptanceStatus="UNVERIFIED", reason="unregistered_acceptance")
+            return updated
     if fb_res.get("stage"):
         updated["stage"] = str(fb_res["stage"])
     delivery_hold = updated.get("stage") == "SOL_DELIVERY_HOLD"
@@ -2457,7 +2483,8 @@ def rebalance_fleet(
                 exec_units = _hr.consolidate_sol62_tasks(sched["admitted"])
             for cand in exec_units:
                 if cand.get("kind") == "bundle":
-                    bres = s62.run_sol62_bundled_fallback(
+                    bres = _run_sol_fallback_isolated(
+                        s62.run_sol62_bundled_fallback,
                         cand, active_jobs=by_wid, fleet_id=fleet_id, store_dir=store_dir,
                         repo_root=repo_root, exec_fn=sol_exec_fn, verify_fn=sol_verify_fn,
                         pid_alive_fn=pid_alive_fn, max_sol_workers=eff_sol_max,
@@ -2483,12 +2510,14 @@ def rebalance_fleet(
                     except Exception:
                         pass
                 if elig["decision"] == "VERIFY_ONLY_SOL2":
-                    fb_res = s62.verify_existing_sol_fallback(
+                    fb_res = _run_sol_fallback_isolated(
+                        s62.verify_existing_sol_fallback,
                         cand["w"], cand["s_row"], plan_worker=cand["pw"],
                         fleet_id=fleet_id, repo_root=repo_root, verify_fn=sol_verify_fn,
                     )
                 else:
-                    fb_res = s62.run_sol62_fallback_job(
+                    fb_res = _run_sol_fallback_isolated(
+                        s62.run_sol62_fallback_job,
                         cand["w"], cand["s_row"], {**cand["item"], "failureClass": elig["failureClass"]},
                         plan_worker=cand["pw"], active_jobs=by_wid, fleet_id=fleet_id,
                         store_dir=store_dir, repo_root=repo_root, exec_fn=sol_exec_fn,

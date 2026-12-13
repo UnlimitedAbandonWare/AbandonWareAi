@@ -221,9 +221,11 @@ def main(argv=None) -> int:
                 found, error = _detect(changes, root)
                 findings.extend(found)
         if args.semantic:
-            # No implicit model/API calls. Preserve NOT_RUN after any fix/recheck as well.
-            findings.append(core.Finding("AGENT-SEMANTIC-NOT-RUN", "INFO", "<runner>", 0,
-                                         "NOT_RUN: optional semantic lane unavailable; offline checks only."))
+            import semantic
+            if args.external_root or args.fix or error or any(f.severity == "BLOCK" for f in findings):
+                findings.append(semantic._notice("Review requires a clean, local, read-only inspection."))
+            else:
+                findings.extend(semantic.review(changes))
         data = report.build(findings, [f.path for f in changes], mode, error)
         if args.external_root is not None:
             data.update(inspectionRoot=root.as_posix(), inspectedFileCount=len(changes),

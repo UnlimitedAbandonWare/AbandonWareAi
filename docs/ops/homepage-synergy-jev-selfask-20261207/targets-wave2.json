@@ -1,0 +1,28 @@
+{
+  "targets": [
+    {
+      "path": "main/java/com/example/lms/assist/JevBudgetLedger.java",
+      "sha256": "097e2331b4a5a2659d5bb6326cdc293afcc63603069680425cfbb9fc14cf82e6"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/handler/JevRetrievalGateHandler.java",
+      "sha256": "1f9ce400c936c49a1c00497728524275b2e34c9b9b4954bdf8353b3135b5dd07"
+    },
+    {
+      "path": "main/java/com/example/lms/service/rag/SelfAskPlanner.java",
+      "sha256": "9497b09c68062c213beaaf95f0cbcdb93af3329cf5f3b0219f99e0da1282806e"
+    },
+    {
+      "path": "scripts/orch/dyn/jev_wire.py",
+      "sha256": "87d84ca0dde4113d28290202443bfbe76f7f30812c3c938e28e589a9b3443c83"
+    },
+    {
+      "path": "scripts/dot_api_fail_reporter.py",
+      "sha256": "04acf521bfa0ecde4baa1d0730ccabd91505c585323e054d2ea367615439f808"
+    },
+    {
+      "path": "src/test/java/com/example/lms/service/rag/HomepageSynergyJevSelfAskAcceptanceTest.java",
+      "sha256": "75bf9db8c63de76ca8cbbc46ab0379f1b824788ce57b07a59086023a6d7960ca"
+    }
+  ]
+}

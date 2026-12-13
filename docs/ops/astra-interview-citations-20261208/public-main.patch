@@ -1,0 +1,372 @@
+--- a/main/resources/static/js/chat-evidence-graph.js
++++ b/main/resources/static/js/chat-evidence-graph.js
+@@ -31,6 +31,8 @@
+       const url = new URL(text(value, 2048));
+       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+       if ([...url.searchParams.keys()].some(key => /token|secret|password|api[_-]?key|auth|session|run[_-]?id|owner/i.test(key))) return '';
++      // Hash routers select a different document. Ordinary section anchors do not.
++      if (/^#(?:[!/]|%2f|%21)/i.test(url.hash)) return '';
+       url.hash = '';
+       return url.href;
+     } catch { return ''; }
+@@ -174,8 +176,13 @@
+     const body = citationBody(answer);
+     const appendix = sourceAppendixList(body);
+     const nodes = citationNodes(body, appendix);
+-    const textParts = nodes ? nodes.map(node => ({ marked: node.nodeValue, node }))
+-      : String(answerText || '').replace(sourceAppendixMarkdown, '').split(/\r?\n/)
++    const plain = String(answerText || body?.textContent || '').replace(sourceAppendixMarkdown, '');
++    // The renderer can leave a text-only body if Markdown is unavailable.
++    // Its literal links, code and appendix are not rendered citation anchors.
++    const ambiguousPlain = (!nodes || !body?.childElementCount) &&
++      /[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)|^\s*#{1,6}\s+sources\s*$/im.test(plain);
++    const textParts = ambiguousPlain ? [] : nodes ? nodes.map(node => ({ marked: node.nodeValue, node }))
++      : plain.split(/\r?\n/)
+         .map(line => ({ marked: line, node: null }));
+     const markers = new Set();
+     const citationLocations = new Map();
+@@ -888,5 +895,6 @@
+     const source = record.view.sources.find(item => item.cited && !item.ambiguous && item.marker === marker);
+     return Boolean(source && record.revealCitation?.(source));
+   }
+-  return { begin, finalize, invalidate, restore, view, revealCitation, sourceLabel, sourceClassification };
++  return { begin, finalize, invalidate, restore, view, revealCitation, sourceLabel, sourceClassification,
++    citationDocumentUrl: safeUrl };
+ });
+--- a/main/resources/static/js/chat.js
++++ b/main/resources/static/js/chat.js
+@@ -4966,9 +4966,10 @@
+   }
+ }
+ 
+-function evidenceUrl(item) {
++function evidenceUrl(item, documentUrl) {
+   const rawUrl = evidenceValue(item, ["url", "sourceUrl", "source_url", "link", "href", "canonical", "permalink", "source"]);
+   if (!rawUrl) return "";
++  if (documentUrl) return documentUrl(rawUrl);
+   try {
+     const parsed = new URL(rawUrl);
+     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+@@ -4984,19 +4985,32 @@
+   return safeDebugCockpitDetail(evidenceValue(item, ["marker", "citation", "citationMarker", "citation_marker"]));
+ }
+ 
+-function citedEvidenceMarkersFromText(text, evidence = []) {
++function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = true) {
+   const markers = new Set();
+   const source = String(text || "");
++  if (!/\[[A-Z]\d+]/i.test(source)) return markers;
++  const uniqueRows = new Map();
++  for (const item of evidence) {
++    const marker = evidenceMarker(item).toUpperCase();
++    if (marker) uniqueRows.set(marker, uniqueRows.has(marker) ? null : item);
++  }
+   const collect = (value) => {
+-    for (const match of value.matchAll(/\[([A-Z]\d+)]/gi)) markers.add(match[1].toUpperCase());
++    for (const match of value.matchAll(/\[([A-Z]\d+)]/gi)) {
++      const marker = match[1].toUpperCase();
++      if (uniqueRows.get(marker)) markers.add(marker);
++    }
+   };
+-  if (!/\[[A-Z]\d+]/i.test(source)) return markers;
+-  if (source.length <= 200000 && typeof window !== "undefined" && window.marked?.lexer) {
+-    const sourcesByMarker = new Map(evidence.map((item) => [evidenceMarker(item).toUpperCase(), evidenceUrl(item)]));
++  if (renderedMarkdown && source.length <= 200000 && typeof window !== "undefined" && window.marked?.lexer) {
+     const scan = (part) => {
+       if (part.type === "link") {
+-        const linkedMarker = part.text.match(/^[A-Z]\d+$/i)?.[0].toUpperCase();
+-        if (linkedMarker && sourcesByMarker.get(linkedMarker) === part.href) markers.add(linkedMarker);
++        const label = /^(?:\[([A-Z]\d+)\]|([A-Z]\d+))$/i.exec(part.text);
++        const linkedMarker = (label?.[1] || label?.[2])?.toUpperCase();
++        const row = uniqueRows.get(linkedMarker);
++        if (row) {
++          const documentUrl = window.ChatEvidenceGraph?.citationDocumentUrl;
++          const expected = evidenceUrl(row, documentUrl);
++          if (expected && expected === (documentUrl ? documentUrl(part.href) : part.href)) markers.add(linkedMarker);
++        }
+         return;
+       }
+       if (["code", "codespan", "image", "html", "escape", "def"].includes(part.type)) return;
+@@ -5017,7 +5031,7 @@
+     }
+   }
+   // Without a lexer, only count unambiguous prose.
+-  if (!/[`~<]|\]\s*[([]|^\s*#{1,6}\s+sources\s*$/im.test(source)) collect(source);
++  if (!/[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)|^\s*#{1,6}\s+sources\s*$/im.test(source)) collect(source);
+   return markers;
+ }
+ 
+@@ -5971,7 +5985,9 @@
+     : [];
+   const items = explicitEvidence ? incomingItems : cachedSourceItems;
+   if (!(context.citedMarkers instanceof Set)) {
+-    context = { ...context, citedMarkers: citedEvidenceMarkersFromText(context.answerText || context.text || "", items) };
++    const body = target?.matches?.(".chat-answer-body") ? target : target?.querySelector?.(".chat-answer-body");
++    context = { ...context, citedMarkers: citedEvidenceMarkersFromText(
++      context.answerText || context.text || "", items, Boolean(body?.childElementCount)) };
+   }
+   const renderableItems = prioritizedEvidenceItems(
+     items.filter((item) => isRenderableEvidenceItem(item)),
+@@ -6148,7 +6164,7 @@
+   if (!Array.isArray(items) || !items.length) return null;
+   const answerText = streamedAssistantAnswerText(target);
+   if (!answerText.trim()) return null;
+-  const citedMarkers = citedEvidenceMarkersFromText(answerText, items);
++  const citedMarkers = citedEvidenceMarkersFromText(answerText, items, false);
+   const hasReferencedEvidence = items
+     .some((item) => Number.isFinite(evidenceAnswerTextIndex(item, answerText)));
+   if (!citedMarkers.size && !hasReferencedEvidence) return null;
+--- a/src/test/js/chat-evidence-graph-ux.test.cjs
++++ b/src/test/js/chat-evidence-graph-ux.test.cjs
+@@ -439,6 +439,37 @@
+   return rows.join("\n");
+ }
+ 
++test("linked markers bind to a document, never to a different hash-routed document", () => {
++  const source = "https://docs.example.org/guide";
++  for (const [suffix, cited] of [["#overview", true], ["#/other", false], ["#!other", false], ["#%2Fother", false]]) {
++    const doc = createDocument();
++    const graph = create({ document: doc });
++    const { answer, body } = addAnswer(doc, "");
++    const anchor = doc.createElement("a");
++    anchor.textContent = "W1";
++    anchor.setAttribute("href", source + suffix);
++    body.appendChild(anchor);
++    const [row] = finalizeEvidence(graph, answer, [{ marker: "W1", title: "Guide", source }], "").sources;
++    assert.equal(row.cited, cited, suffix);
++    assert.equal(row.url, source);
++  }
++});
++
++test("a plain-render fallback cannot turn Markdown link or code syntax into a citation", () => {
++  for (const mode of ["no-body", "text-body", "no-walker"]) {
++    for (const [raw, cited] of [["A claim [W1].", true], ["See [W1](https://docs.example.org/other).", false],
++      ["A literal `[W1]`.", false], ["    [W1]\n", false], ["\\[W1]", false]]) {
++      const doc = createDocument();
++      const graph = create({ document: doc });
++      const { answer, body } = addAnswer(doc, raw);
++      if (mode === "no-body") body.className = "";
++      if (mode === "no-walker") doc.createTreeWalker = undefined;
++      const [row] = finalizeEvidence(graph, answer, [{ marker: "W1", title: "Guide", source: "https://docs.example.org/guide" }], raw).sources;
++      assert.equal(row.cited, cited, mode + ": " + raw);
++    }
++  }
++});
++
+ test("projection preserves source identity and citation semantics without pseudo-probabilities", () => {
+   const doc = createDocument();
+   const graph = create({ document: doc });
+--- a/src/test/js/chat-evidence-status-regression.test.cjs
++++ b/src/test/js/chat-evidence-status-regression.test.cjs
+@@ -105,6 +105,32 @@
+     citedMarkers: new Set()
+   };
+ }
++
++test('the rail attributes a body marker to one document in the same answer', () => {
++  const window = { ChatEvidenceGraph: require('../../../main/resources/static/js/chat-evidence-graph.js').create({}) };
++  const context = vm.createContext({ window, URL, Set, safeDebugCockpitDetail: String });
++  vm.runInContext(fs.readFileSync('main/resources/static/js/vendor/chat/marked-18.0.14.min.js', 'utf8'), context);
++  window.marked = context.marked;
++  vm.runInContext(['evidenceValue', 'evidenceMarker', 'evidenceUrl', 'citedEvidenceMarkersFromText',
++    'evidenceCitationState'].map(declaration).join('\n'), context);
++  const source = 'https://docs.example.org/guide';
++  const guide = { marker: 'W1', title: 'Guide', source };
++  const other = { ...guide, source: 'https://docs.example.org/other' };
++  const state = (items, answerText) => context.evidenceCitationState(items, { answerText });
++  assert.equal(state([guide], `See [W1](${source}#overview).`), 'cited');
++  assert.equal(state([guide], `See [[W1]](${source}).`), 'cited');
++  assert.equal(context.citedEvidenceMarkersFromText(`See [W1](${source}).`, [guide], false).size, 0);
++  assert.equal(state([guide], `See [W1](${source}#/other).`), 'searched-but-uncited');
++  assert.equal(state([guide], 'See [W1](https://docs.example.org/other).'), 'searched-but-uncited');
++  assert.equal(state([guide, other], 'See [W1].'), 'searched-but-uncited');
++  assert.equal(state([guide, other], `See [W1](${other.source}).`), 'searched-but-uncited');
++  assert.equal(state([guide, { ...other, marker: 'W2' }], 'See [W1].'), 'partially-cited');
++  delete window.marked;
++  assert.equal(state([guide, other], 'See [W1].'), 'searched-but-uncited');
++  assert.equal(state([guide], '    [W1]\n'), 'searched-but-uncited');
++  assert.equal(state([guide], '\\[W1]'), 'searched-but-uncited');
++  assert.equal(state([guide], 'See [W1].'), 'cited');
++});
+ 
+ test('the empty rail shows retrieved evidence with an unverified answer', () => {
+   const { emptyEvidenceState, renderEvidenceRail } = loadEvidenceRail();
+--- a/README.md
++++ b/README.md
+@@ -7,6 +7,16 @@
+ 기본 채팅 화면은 Spring Boot 서버의 `/chat`에서 제공하며, `frontend/` 디렉터리에 별도로 실행할 수 있는 Next.js BFF와 채팅 콘솔이 포함되어 있습니다.
+ 
+ [웹 채팅 데모](https://abandonwareai.kro.kr/chat) · [설치 및 실행](#설치-및-실행) · [주요 코드 위치](#주요-코드-위치) · [엔지니어링 포트폴리오](portfolio/README.md)
++
++## 한 답변의 인용 확인
++
++답변의 출처 그래프에서 본문 표식을 선택하면 그 답변에 연결된 근거를 확인할 수 있습니다. 같은 문서의 일반 섹션 링크, 다른 문서를 선택하는 해시 경로, 두 근거가 같은 표식을 받은 경우를 비교하는 로컬 검사가 있습니다. 터미널 실행 기록은 승격된 출처와 최종 출처가 다른 행을 그래프 전달 건수에서 제외합니다. [근거 처리 흐름과 테스트](docs/architecture/feature-status.md#follow-a-citation-from-request-to-screen)
++
++Node.js로 표시 규칙을 재현할 수 있습니다.
++
++```powershell
++node --test src/test/js/chat-evidence-graph-ux.test.cjs src/test/js/chat-evidence-status-regression.test.cjs
++```
+ 
+ ## 설계 배경
+ 
+--- a/docs/architecture/feature-status.md
++++ b/docs/architecture/feature-status.md
+@@ -1,4 +1,17 @@
+ # Implementation status
++
++## Follow a citation from request to screen
++
++| Stage | What to inspect | Reproduce or falsify |
++| --- | --- | --- |
++| Retrieval policy | The request decision can require internal RAG and graph retrieval while forbidding public web search. The graph sufficiency gate decides when further relationship lookup is justified. [Routing decision](../../main/java/com/example/lms/gptsearch/decision/AdaptiveGraphRagSufficiencyGate.java) | The paired cases count actual handler calls for web-permitted and web-forbidden requests. [Routing contract](../../src/test/java/com/example/lms/service/ChatRagOnlyRetrievalStepTest.java) |
++| Graph retrieval | The hybrid retriever offers seed candidates to the graph handler. The handler checks source authority before using a seed. [Hybrid retriever](../../main/java/com/example/lms/service/rag/HybridRetriever.java) · [Graph handler](../../main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java) | Check that a graph row retains its source identity. [Attribution tests](../../src/test/java/com/example/lms/service/rag/RagEvidenceAttributionLineageTest.java) |
++| Prompt | The main workflow passes web and vector rows to `composeForPrompt` when the compressor is available. It checks retained locators and graph evidence before using the result. The separate context orchestrator can narrow candidates with `AnchorNarrower`. The prompt builder gives admitted evidence its marker. [ChatWorkflow](../../main/java/com/example/lms/service/ChatWorkflow.java) · [ContextOrchestrator](../../main/java/com/example/lms/service/rag/ContextOrchestrator.java) · [Prompt builder](../../main/java/com/example/lms/prompt/StandardPromptBuilder.java) | Inspect ordinary and graph rows with the same URL, then check which rows the prompt can cite. [Composition tests](../../src/test/java/com/example/lms/service/AdaptiveArchitectureUpgradeRegressionTest.java) · [Prompt tests](../../src/test/java/com/example/lms/prompt/StandardPromptBuilderEvidenceTest.java) |
++| Answer and history | The browser joins markers in an individual answer to that answer’s evidence. For linked markers the destination must identify the same document. Ordinary section anchors can be removed. Hash routes can select a different document. A marker assigned to multiple rows cannot identify a single source. [Answer graph](../../main/resources/static/js/chat-evidence-graph.js) · [Evidence rail](../../main/resources/static/js/chat.js) | Compare live finalization with history restoration. The local fixture distinguishes a correct link, another document and an ambiguous marker. [Graph tests](../../src/test/js/chat-evidence-graph-ux.test.cjs) · [Rail tests](../../src/test/js/chat-evidence-status-regression.test.cjs) · [History tests](../../src/test/js/chat-citation-session-restore.test.cjs) |
++
++The terminal trace compares final graph rows with the promoted sources available for that request. If a promoted marker belonged to a different source, that row contributes zero to `rag.lineage.graphDeliveredCount`. Other matching rows still count. Older traces may lack a promotion map. [Server trace capture](../../main/java/com/example/lms/api/ChatApiController.java) · [Paired trace regression](../../src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java)
++
++To demonstrate that a model used a particular graph edge, follow one request through the selected source and revision, the model input, its inline citation and the reopened answer. A document citation on an answer that also displays a graph row establishes use of the document. The [README test command](../../README.md) covers display attribution. Measuring model use requires a provider-backed request.
+ 
+ The source links refer to public commit `edfae600b0283b85991ed942258f975c81ad35b9`. The Java source set compiled on Windows at that revision. The table distinguishes source wiring and configuration from request-level proof. Live provider execution and per-feature production activation were outside this review.
+ 
+@@ -6,7 +19,7 @@
+ | --- | --- | --- |
+ | Chat orchestration and evidence pipeline | Implemented in the compiled request path | The API calls the chat service and workflow. Initial evidence, vector retrieval and prompt assembly are separate steps. [API](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/api/ChatApiController.java#L3764) · [Workflow](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/service/ChatWorkflow.java#L3025) |
+ | Explode → Fuse → Rerank → Gate | Implemented stages with conditional execution | The retrieval path contains expansion, weighted fusion, reranking and gates. Budget, index readiness and evidence vary by request, so individual stages can be skipped. [Retrieval orchestrator](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/service/rag/orchestrator/UnifiedRagOrchestrator.java#L810) |
+-| Weighted RRF | Implemented rank fusion | The orchestrator calls weighted fusion before further ranking. The test suite includes attachment-identity and score-breakdown checks. [Fusion implementation](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/service/rag/fusion/WeightedRrfFuser.java#L32) |
++| Weighted RRF | Conditional rank fusion | In the hybrid retriever, the configured fusion mode and an available weighted fuser select the weighted branch. The unified orchestrator has its own candidate window and `fuseRrf` call before reranking. [Hybrid dispatch](../../main/java/com/example/lms/service/rag/HybridRetriever.java) · [Weighted fuser](../../main/java/com/example/lms/service/rag/fusion/WeightedReciprocalRankFuser.java) · [Orchestrator call](../../main/java/com/example/lms/service/rag/orchestrator/UnifiedRagOrchestrator.java) · [Score breakdown test](../../src/test/java/com/example/lms/service/rag/fusion/RrfScoreBreakdownTest.java) |
+ | ONNX cross-encoder | Conditionally enabled | The reranker requires its ONNX runtime bean and model readiness. `ONNX_ENABLED` defaults to false in the base config. The hybrid reranker has a lexical fallback. [ONNX](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/service/onnx/OnnxCrossEncoderReranker.java#L40) · [Base config](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/resources/application.yml#L214) |
+ | Citation Gate | Implemented guard with policy-dependent application | The guard has a configurable log-only flag. Answer citation post-processing is separately exercised by the test suite. [Guard wiring](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/config/GuardConfig.java#L20) |
+ | Final Sigmoid | Conditional retrieval gate | The dynamic retrieval chain checks the configured gate with composite score, policy risk and evidence. The call is contingent on gate and accumulator availability. [Gate invocation](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/edfae600b0283b85991ed942258f975c81ad35b9/main/java/com/example/lms/service/rag/handler/DynamicRetrievalHandlerChain.java#L1973) |
+--- a/main/java/com/example/lms/api/ChatApiController.java
++++ b/main/java/com/example/lms/api/ChatApiController.java
+@@ -7262,9 +7262,19 @@
+         if (rawGraphMarkers instanceof Collection<?> markerItems) {
+             for (Object m : markerItems) if (m instanceof String s && !s.isBlank()) graphPromotedMarkers.add(s);
+         }
++        Map<String, Set<String>> promotedSources = promotedSourcesByMarker(rawPublicPromoted);
++        boolean lineageMismatch = false;
+         int exactGraphJoinedCount = 0;
+         for (RagEvidenceMetadata item : finalPublicEvidence) {
+             if (item == null) continue;
++            if (!promotedSources.isEmpty() && item.marker() != null) {
++                Set<String> sources = promotedSources.get(item.marker());
++                if (sources == null || sources.size() != 1
++                        || (!sources.contains(null) && !sources.contains(item.source()))) {
++                    lineageMismatch = true;
++                    continue;
++                }
++            }
+             boolean isKgKind = "KG".equalsIgnoreCase(item.kind()) || "GRAPH".equalsIgnoreCase(item.kind());
+             boolean isGraphStage = item.confidenceSource() != null && item.confidenceSource().toLowerCase(Locale.ROOT).contains("graph");
+             boolean isPromotedGraphMarker = item.marker() != null && graphPromotedMarkers.contains(item.marker());
+@@ -7274,7 +7284,6 @@
+         int graphDeliveredCount = exactGraphJoinedCount;
+         boolean graphLaneDelivered = graphDeliveredCount > 0;
+         boolean graphEvidenceDropped = graphRetrievedCount > 0 && !policyWithheld && !graphLaneDelivered;
+-        boolean lineageMismatch = hasUnlinkedFinalEvidence(rawPublicPromoted, finalPublicEvidence);
+         boolean silentDrop = promptGap || promotionGap || finalGap || graphEvidenceDropped || lineageMismatch;
+         boolean retrievalUnobserved = ragUsed && retrievedCount == 0 && finalCount == 0
+                 && !policyWithheld && observedTrace.get("rag.lineage.retrievedCount") == null;
+@@ -7433,29 +7442,17 @@
+         }
+     }
+ 
+-    private static boolean hasUnlinkedFinalEvidence(Object rawPromotedPublic, List<RagEvidenceMetadata> finalPublicEvidence) {
+-        if (finalPublicEvidence == null || finalPublicEvidence.isEmpty()
+-                || !(rawPromotedPublic instanceof java.util.Collection<?> promoted) || promoted.isEmpty()) {
+-            return false;
+-        }
+-        var allowedMarkerSources = new java.util.HashMap<String, String>();
++    private static Map<String, Set<String>> promotedSourcesByMarker(Object rawPromotedPublic) {
++        if (!(rawPromotedPublic instanceof Collection<?> promoted)) return Map.of();
++        Map<String, Set<String>> sources = new java.util.HashMap<>();
+         for (Object item : promoted) {
+             if (item instanceof RagEvidenceMetadata meta && meta.marker() != null) {
+-                allowedMarkerSources.put(meta.marker(), meta.source());
++                sources.computeIfAbsent(meta.marker(), key -> new HashSet<>()).add(meta.source());
+             } else if (item instanceof Map<?, ?> row && row.get("marker") instanceof String m) {
+-                allowedMarkerSources.put(m, row.get("source") instanceof String src ? src : null);
+-            }
+-        }
+-        if (allowedMarkerSources.isEmpty()) return false;
+-        for (RagEvidenceMetadata fin : finalPublicEvidence) {
+-            if (fin == null || fin.marker() == null) continue;
+-            if (!allowedMarkerSources.containsKey(fin.marker())) return true;
+-            String expectedSource = allowedMarkerSources.get(fin.marker());
+-            if (expectedSource != null && fin.source() != null && !expectedSource.equals(fin.source())) {
+-                return true;
+-            }
+-        }
+-        return false;
++                sources.computeIfAbsent(m, key -> new HashSet<>()).add(row.get("source") instanceof String src ? src : null);
++            }
++        }
++        return sources;
+     }
+ 
+     private static int intMetric(Object value, int fallback) {
+--- a/src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java
++++ b/src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java
+@@ -22,6 +22,25 @@
+     @AfterEach
+     void clearTrace() {
+         TraceStore.clear();
++    }
++
++    @Test
++    void graphDeliveryCountsOnlyRowsWhosePromotedSourceStillMatches() {
++        var first = source("W1", "first");
++        var second = source("W2", "second");
++        var facts = Map.<String, Object>of("rag.lineage.graphPromotedMarkers", List.of("W1", "W2"),
++                "rag.lineage.graphRetrievedCount", 2, "rag.lineage.promptEvidenceCount", 2,
++                "rag.evidence.public", List.of(first.toTraceMap(), second.toTraceMap()));
++        var matching = ChatApiController.capturePublicAnswerTrace(facts, List.of(first, second), false, "fixture", true, 10, null);
++        assertEquals(2L, matching.facts().get("rag.lineage.graphDeliveredCount"));
++        var mixed = ChatApiController.capturePublicAnswerTrace(facts, List.of(source("W1", "other"), second), false, "fixture", true, 10, null);
++        assertEquals("LINEAGE_MISMATCH", mixed.facts().get("rag.lineage.verdict"));
++        assertEquals(1L, mixed.facts().get("rag.lineage.graphDeliveredCount"));
++
++        var ambiguous = Map.<String, Object>of("rag.lineage.graphPromotedMarkers", List.of("W1"),
++                "rag.evidence.public", List.of(first, source("W1", "another")));
++        var trace = ChatApiController.capturePublicAnswerTrace(ambiguous, List.of(first), false, "fixture", true, 10, null);
++        assertEquals(0L, trace.facts().get("rag.lineage.graphDeliveredCount"));
+     }
+ 
+     @Test
+--- a/src/test/js/chat-answer-renderer-stream-perf.test.cjs
++++ b/src/test/js/chat-answer-renderer-stream-perf.test.cjs
+@@ -44,6 +44,17 @@
+ 
+   get children() {
+     return this.childNodes.filter(node => node.nodeType === 1);
++  }
++
++  isEqualNode(other) {
++    if (!other || this.nodeType !== other.nodeType || this.tagName !== other.tagName) return false;
++    if (this.nodeType === 3) return this.textContent === other.textContent;
++    const attributes = Object.entries(this.attributes || {});
++    return this.className === other.className
++      && attributes.length === Object.keys(other.attributes || {}).length
++      && attributes.every(([name, value]) => other.getAttribute(name) === value)
++      && this.childNodes.length === other.childNodes.length
++      && this.childNodes.every((child, index) => child.isEqualNode(other.childNodes[index]));
+   }
+ 
+   appendChild(node) {
+@@ -433,9 +444,14 @@
+     source
+   ];
+ 
++  let firstHeading;
+   for (const chunk of streamingSteps) {
+     const result = harness.renderer.renderStreaming(target, chunk);
+     assert.equal(result.mode, "markdown-streaming");
++    const heading = target.querySelector("h2");
++    assert.ok(heading);
++    if (firstHeading) assert.equal(heading, firstHeading, "a completed heading retains its DOM identity");
++    firstHeading = heading;
+     assert.equal(target.querySelectorAll("input").length, 0, "streaming renders must not add copy controls");
+   }
+ 

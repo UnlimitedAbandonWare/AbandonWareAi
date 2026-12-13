@@ -1,7 +1,13 @@
 package com.example.lms.agent.roster;
 
+import com.example.lms.service.AttachmentOwnerIdentity;
+import com.example.lms.web.ClientOwnerKeyResolver;
+import com.example.lms.web.OwnerKeyBootstrapFilter;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -27,7 +33,13 @@ public final class MultiAgentController {
     @GetMapping public List<ProductAgentRegistry.RosterEntry> agents() { return registry.roster(); }
 
     /** Run the requested agents after service-level input validation. */
-    @PostMapping("/run") public MultiAgentRunService.RunResponse run(@RequestBody MultiAgentRunService.RunRequest request) {
-        return service.run(request);
+    @PostMapping("/run") public MultiAgentRunService.RunResponse run(
+            @RequestBody MultiAgentRunService.RunRequest request, HttpServletRequest servletRequest) {
+        String username = servletRequest.getUserPrincipal() instanceof Authentication auth && auth.isAuthenticated()
+                && auth.getPrincipal() instanceof UserDetails user ? user.getUsername() : null;
+        String ownerKey = OwnerKeyBootstrapFilter.usableOwnerKey(new ClientOwnerKeyResolver(servletRequest).ownerKey());
+        AttachmentOwnerIdentity owner = username == null && ownerKey == null ? null
+                : AttachmentOwnerIdentity.forActor(username, ownerKey);
+        return service.run(request, owner);
     }
 }

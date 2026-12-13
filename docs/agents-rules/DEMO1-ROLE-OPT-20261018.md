@@ -21,7 +21,7 @@
 ## 2. 새 역할표 (2026-11-30까지)
 | 역할 | 담당 | 하는 일 | 안 하는 일 |
 |---|---|---|---|
-| **Executor (주 실행)** | Devin SWE-2.1 Max (무료 프로모션 ~2026-12-09 17:00 KST, 레거시 SWE-2 Max 스위치백 보존) | 1~3파일·file:line 고정 수정, 탐색·웹검색·디버깅·테스트, 도구/스크립트 수정, RED→GREEN + 채널 DONE 1줄 | 설계 결정, receiver.js(HOLD), 다른 CLAIM 파일, git, 유료/Ultrafast(`*-lightning`)/Cloud(`--cloud`) 실행 |
+| **Executor (주 실행)** | Devin SWE-2.1 Max (Pro·Max·Teams Desktop·CLI의 표준 Free 자격 확인, 유료·타 모델 자동 전환 차단) | 1~3파일·file:line 고정 수정, 탐색·웹검색·디버깅·테스트, 도구/스크립트 수정, RED→GREEN + 채널 DONE 1줄 | 설계 결정, receiver.js(HOLD), 다른 CLAIM 파일, git, 유료/Ultrafast(`*-lightning`)/Cloud(`--cloud`) 실행 |
 | **Judge (판정) + Heavy** | dot / Codex | ① 판정 큐 처리(VERIFIED/BLOCKED/DECIDE 한 줄씩) ② 서버+클라 얽힘·설계·무거운 원인 ③ 사용자 직접 배정 작업(있으면 시작 전 채널 CLAIM) | Devin과 같은 파일 동시 쓰기, 무변화 정기 보고 |
 | **Orchestrator + Verifier** | Grok Bot | 다음 일 선택·브리프 작성(lint PASS)·디스패치·1차 검수(재실행+diff)·가벼운 직접 수정·판정 큐 관리·사용자 보고 | 자기 작성 브리프의 최종 VERIFIED 선언(1차 검수만), 제품 설계 결정 |
 | **사용자** | bandonWare A | 우선순위, 실기기, 되돌릴 수 없는 일 승인 | — |

@@ -484,3 +484,26 @@ test("buildForwardHeaders preserves exact-run attach and request budget headers"
   assert.equal(headers.get("x-awx-rag-inspector"), "1");
   assert.equal(headers.get("x-awx-selection-replay"), "replay-1");
 });
+
+test("an exact-run attach relays both cursor forms for Spring to reconcile", async () => {
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream?attach=true&afterSeq=8", {
+    method: "POST",
+    headers: {
+      "accept": "text/event-stream",
+      "last-event-id": "7",
+      "x-chat-run-token": "fixture-run",
+      "x-session-id": "42"
+    }
+  });
+  let forwarded;
+  const response = await relayToBackend(request, "/api/chat/stream", {
+    fetchImpl: async (url, { headers }) => {
+      forwarded = [url.searchParams.get("attach"), url.searchParams.get("afterSeq"),
+        headers.get("last-event-id"), headers.get("x-chat-run-token"), headers.get("x-session-id")];
+      return new Response(null, { status: 400 });
+    }
+  });
+
+  assert.deepEqual(forwarded, ["true", "8", "7", "fixture-run", "42"]);
+  assert.equal(response.status, 400);
+});

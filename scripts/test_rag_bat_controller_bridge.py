@@ -147,6 +147,19 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(result['manualStopActive'])
         self.assertEqual(self.synced, [])
 
+    def test_main_manual_stop_does_not_block_dev_target_restart(self):
+        bridge.write_json(self.launcher / 'manual-stop.json', {'active': True})
+        guard = self.root / 'var/post-boot-restart-guard/state.json'
+        bridge.write_json(guard, {'services': {'rag-backend-18180': {'status': 'HOLD_MANUAL_STOP'}}})
+        dev_res = self.run_bridge('restart', '--target', 'dev', '--caller', 'orchestrator', '--reason', 'dev-reload-watch:test')
+        self.assertTrue(dev_res['ok'], f"dev target must not be blocked by main manual-stop: {dev_res}")
+        self.assertEqual(dev_res['decision'], 'STARTED')
+        self.assertFalse(dev_res['manualStopActive'])
+        bridge.write_json(self.launcher / 'dev-manual-stop.json', {'active': True})
+        dev_blocked = self.run_bridge('restart', '--target', 'dev', '--caller', 'orchestrator')
+        self.assertEqual(dev_blocked['decision'], 'MANUAL_STOP_ACTIVE')
+        self.assertTrue(dev_blocked['blocked'])
+
     def test_dry_run_has_no_runtime_or_filesystem_effects(self):
         result = self.run_bridge('restart', '--build-fingerprint', 'unbuilt', '--dry-run')
         self.assertEqual(result['decision'], 'DRY_RUN')

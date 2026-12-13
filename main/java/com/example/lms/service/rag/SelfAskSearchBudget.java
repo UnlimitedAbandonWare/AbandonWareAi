@@ -69,7 +69,8 @@ public final class SelfAskSearchBudget {
     public synchronized void skip(String cause) {
         if (!expansionAllowed) reason = switch (cause) {
             case "user-strike", "safety-gate", "search-off", "deadline-or-cancel",
-                 "evidence-sufficient", "simple-query", "global-disabled", "cheap-search-mode" -> cause;
+                 "evidence-sufficient", "simple-query", "global-disabled", "cheap-search-mode",
+                 "jev-none", "casual-or-self-contained" -> cause;
             default -> "safety-gate";
         };
         publish(TraceStore.context());

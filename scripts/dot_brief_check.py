@@ -464,12 +464,28 @@ def check_brief(text: str, root: Path, do_lease: bool):
     admin_check_vibe = bool(_vibe_open_enabled(root)
                             and admin_check_in_acceptance(text))
     execution = execution_contract_check(text)
+    guardrail = {"status": "skipped", "verdictCode": None, "disposition": None, "signalIds": []}
+    if (root / "configs" / "conditional-guardrail-patterns.json").is_file():
+        try:
+            import conditional_change_guardrail as ccg
+            g_rep = ccg.evaluate_request(text, root=root, client="dot-brief-check")
+            guardrail = {
+                "status": "evaluated",
+                "verdictCode": g_rep.get("verdictCode"),
+                "disposition": g_rep.get("disposition"),
+                "signalIds": [s.get("id") for s in (g_rep.get("signals") or [])][:5],
+                "heldLanes": ((g_rep.get("partialHold") or {}).get("heldLanes") or []),
+                "continuableLanes": ((g_rep.get("partialHold") or {}).get("continuableLanes") or []),
+            }
+        except Exception:
+            guardrail = {"status": "error", "verdictCode": None, "disposition": None, "signalIds": []}
+    guardrail_warn = guardrail.get("verdictCode") in ("PROPOSE_ALTERNATIVE", "PARTIAL_HOLD")
     verdict = "PASS"
     if hard_missing or missing or hard_anti or execution["errors"]:
         verdict = "FAIL"
     elif (soft_missing or lease.get("blocked") or soft_anti
           or not targets or dispatch["warnings"] or hold_without_wait
-          or admin_check_vibe or execution["holds"]):
+          or admin_check_vibe or execution["holds"] or guardrail_warn):
         verdict = "WARN"
     actions = []
     if hard_missing:
@@ -493,6 +509,11 @@ def check_brief(text: str, root: Path, do_lease: bool):
     if execution["status"] != "skipped":
         actions.append("brief-contract-only: " + ",".join(
             execution["errors"] + execution["holds"] or [execution["questionGate"]]))
+    if guardrail_warn:
+        actions.append(
+            f"GUARDRAIL_{guardrail['verdictCode']}({guardrail['disposition']}): "
+            + ",".join(guardrail["signalIds"] or ["conflict"])
+        )
     if not actions:
         actions.append("ready — Codex/실행 세션에 붙여넣기 가능")
     return {
@@ -506,6 +527,7 @@ def check_brief(text: str, root: Path, do_lease: bool):
         "leaseHoldWithoutWait": hold_without_wait,
         "adminCheckUnderVibeOpen": admin_check_vibe,
         "executionContract": execution,
+        "guardrail": guardrail,
         "action": " | ".join(actions),
     }
 

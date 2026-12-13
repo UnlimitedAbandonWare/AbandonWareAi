@@ -14,6 +14,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChatPromptContextStepTest {
+    private static final List<ChatHistoryService.RecentHistoryTurn> HISTORY =
+            List.of(new ChatHistoryService.RecentHistoryTurn(17L, "user", "earlier", 1));
+
     @Test
     void suppliedConversationKeepsTheConfirmedQuestionAndSearchRequirement() {
         var conversation = new ChatConversationContext(
@@ -24,6 +27,10 @@ class ChatPromptContextStepTest {
         assertTrue(context.focusNativeGoogleSearch());
         assertEquals("", context.history());
         assertNull(context.lastAssistantAnswer());
+        assertEquals(HISTORY, context.recentHistoryTurns());
+        assertTrue(context.topicMemoryScoped());
+        assertFalse(context.unresolvedEntityIdentity());
+        assertTrue(context.generalBackgroundAllowed());
         assertEquals(2, conversation.roleMessages().size());
     }
 
@@ -38,16 +45,21 @@ class ChatPromptContextStepTest {
         assertEquals("inline", context.citationStyle());
         assertEquals("recent question", context.history());
         assertEquals("recent answer", context.lastAssistantAnswer());
+        assertFalse(context.topicMemoryScoped());
+        assertTrue(context.unresolvedEntityIdentity());
+        assertEquals("ambiguous name", context.unresolvedEntityName());
+        assertFalse(context.generalBackgroundAllowed());
     }
 
     private static PromptContext contextFor(ChatConversationContext conversation) {
         var turn = new ChatPromptContextStep.Turn("confirmed", "네리아", "recent answer",
-                "recent question", Map.of(), conversation, null);
+                "recent question", HISTORY, conversation.present(), Map.of(), conversation, null);
         var evidence = new ChatPromptContextStep.Evidence(true, null, List.of(), null, Map.of(),
                 RagLearningSupportContext.empty(), null);
         var verbosity = new VerbosityProfile("standard", 0, 300, "enduser", "inline", List.of());
         var policy = new ChatPromptContextStep.Policy("GENERAL", null, null, null, verbosity,
-                List.of(), null, null, null, null, null);
+                List.of(), null, null, null, null, null,
+                !conversation.present(), "ambiguous name", conversation.present());
         return ChatPromptContextStep.assemble(turn, evidence, policy, key -> null, key -> null).build();
     }
 }

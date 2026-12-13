@@ -23,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import agy_codex_sol as codex_sol  # noqa: E402
 import central_exec_coordinator as coord  # noqa: E402
 import devin_context_reset_plan as reset_plan  # noqa: E402
+import fleet_acceptance as coverage
 import fleet_exec_trace as trace_mod  # noqa: E402
 
 try:
@@ -264,6 +265,12 @@ def classify_fallback_eligibility(
                 res["resetAtUtc"] = diag["resetAtUtc"]
         return res
 
+    if (stage == "PASS" or (state == "DONE" and s.get("accepted") is True)) and coverage.missing(job):
+        stop = bool(_PROVIDER_LIMIT_RE.search(combined) or str(s.get("httpStatus") or s.get("statusCode")) in {"401", "403", "429"})
+        verify = not stop and coverage.native_review(job, s)
+        return _with_diag({"eligible": verify, "decision": "VERIFY_ONLY_SOL2" if verify else "AMBIGUOUS_HOLD",
+                           "failureClass": "ACCEPTANCE_CHECKLIST_MISMATCH", "retryDevin": False,
+                           "reason": "unregistered_acceptance"})
     if stage in ("PASS", "SKIPPED") or (state == "DONE" and (s.get("accepted") is True or job.get("accepted") is True)):
         return _with_diag({"eligible": False, "decision": "ALREADY_DONE", "failureClass": "NONE", "retryDevin": False, "reason": "already_accepted"})
 
@@ -606,7 +613,7 @@ def build_sol62_handoff_packet(
     old_run_id = str(h.get("run_id") or s.get("run_id") or worker_entry.get("run_id") or "")
     allowed = list(pw.get("allowed_paths") or worker_entry.get("allowed_paths") or [])
     access = str(pw.get("access") or worker_entry.get("access") or ("edit" if allowed else "read-only"))
-    acceptance = list(pw.get("acceptance") or worker_entry.get("acceptance") or ["Verify target behavior -> exit 0"])
+    acceptance = coverage.required(worker_entry, pw) or ["Verify target behavior -> exit 0"]
     goal = str(pw.get("goal") or worker_entry.get("goal") or f"Complete remaining acceptance for {wid}.")
 
     base_commit = _current_head(repo_root)
@@ -795,10 +802,12 @@ def _build_verifier_prompt(handoff: dict[str, Any], worker_out: dict[str, Any], 
         f"## Worker Findings Excerpt (redacted; worker claims are not evidence)\n{findings_excerpt}\n\n"
         f"## Acceptance Checks to Independently Verify\n{checks}\n\n"
         "Inspect the LIVE workspace files and run the acceptance check(s) independently. "
+        "Return every original check verbatim with its result and evidence. "
         "Mark PASS only if all checks pass on live files with concrete evidence.\n"
         "End your final message with a JSON block tagged `SOL62_VERIFY_JSON`:\n"
         "```json\n"
-        '{"verdict":"PASS|FAIL|PARTIAL","summary":"...","evidence":["path:line or cmd -> exit 0"],"defects":[]}\n'
+        '{"verdict":"PASS|FAIL|PARTIAL","summary":"...","evidence":["path:line or cmd -> exit 0"],'
+        '"checks":[{"check":"...","result":"PASS|FAIL|NOT_RUN","evidence":"..."}],"defects":[]}\n'
         "```\n"
     )
 
@@ -940,6 +949,7 @@ def verify_sol62_fallback_independently(
         downstream_unblock=downstream_unblock,
     )
     prompt = _build_verifier_prompt(handoff, worker_out, worker_result)
+    before_verify = _scoped_hashes(handoff.get("allowedPaths") or [], repo_root)
     t0 = time.monotonic()
     pool_path = Path(sol_pool_path) if sol_pool_path is not None else (Path(repo_root) / "var" / "sol62-active-pool.json")
     ver_key = f"ver:{fleet_id}:{handoff.get('worker')}:{os.getpid()}:{time.monotonic_ns()}"
@@ -976,11 +986,21 @@ def verify_sol62_fallback_independently(
         isinstance(item, str) and item.strip() for item in evidence
     )
     defects = list(parsed["defects"]) if isinstance(parsed.get("defects"), list) else []
+    rows = parsed.get("checks")
+    checks_valid = (
+        isinstance(rows, list)
+        and all(isinstance(row, dict) and isinstance(row.get("check"), str)
+                and row.get("result") == "PASS"
+                and isinstance(row.get("evidence"), str) and row["evidence"].strip()
+                for row in rows)
+        and sorted(row["check"] for row in rows) == sorted(handoff["acceptance"])
+    )
+    checks_invalid = bool(handoff["acceptance"]) and verdict == "PASS" and not checks_valid
     if not identity_pairs:
         defects.append("verifier_identity_unconfirmed")
     elif not independent:
         defects.append("verifier_reused_worker_session")
-    if verdict == "PASS" and not has_evidence:
+    if verdict == "PASS" and (not has_evidence or checks_invalid):
         defects.append("verifier_evidence_missing")
     hold_reason = None
     if v_out.get("timedOut") is True:
@@ -991,11 +1011,13 @@ def verify_sol62_fallback_independently(
         hold_reason = "sol_verifier_execution_unconfirmed"
     elif identity_pairs and not independent:
         verdict = "FAIL"
-    elif not independent or (verdict not in {"PASS", "FAIL"} or not has_evidence):
+    elif not independent or verdict not in {"PASS", "FAIL"} or not has_evidence or checks_invalid:
         hold_reason = "sol_verifier_evidence_unconfirmed"
     if hold_reason:
         verdict = "UNCONFIRMED"
     live_hashes = _scoped_hashes(handoff.get("allowedPaths") or [], repo_root)
+    if verdict == "PASS" and live_hashes != before_verify:
+        verdict, hold_reason = "UNCONFIRMED", "sol_verifier_postimage_changed"
     ok = bool(v_out.get("ok") and verdict == "PASS")
 
     record = {
@@ -1006,6 +1028,7 @@ def verify_sol62_fallback_independently(
         **({"holdReason": hold_reason} if hold_reason else {}),
         "summary": trace_mod.redact_text(str(parsed.get("summary") or v_out.get("lastMessage") or ""))[:800],
         "evidence": trace_mod.redact_obj(evidence) if has_evidence else [],
+        **({"checks": trace_mod.redact_obj(rows)} if isinstance(rows, list) else {}),
         "defects": trace_mod.redact_obj(defects),
         "model": v_out.get("model") or SOL62_MODEL,
         "observedModel": v_out.get("observedModel") or "",
@@ -1068,14 +1091,16 @@ def verify_existing_sol_fallback(
                 worker_dir = candidate
         except (OSError, RuntimeError, ValueError):
             pass
-    if worker_dir is None:
+    native = coverage.native_review(worker_entry, observed)
+    if worker_dir is None and not native:
         return {"ok": False, "accepted": False, "stage": "SOL_DELIVERY_HOLD", "state": "REVIEW_UNCONFIRMED",
                 "reason": "sol_worker_identity_unconfirmed", "executor": "sol62_fallback", "verifyOnly": True,
                 "handoff": handoff}
-    worker_out = {"ok": True, "sessionDir": str(worker_dir), "model": SOL62_MODEL}
+    worker_out = ({"ok": True, "threadId": observed["sessionId"]} if native else
+                  {"ok": True, "sessionDir": str(worker_dir), "model": SOL62_MODEL})
     worker_result = {
         "status": "NEEDS_CONFIRM",
-        "summary": "Existing SOL 6.2 fallback execution awaiting independent SOL 6.2 #2 verification.",
+        "summary": "Verify all checks independently against current evidence for the returned work.",
         "acceptance": [{"check": c, "result": "NOT_RUN"} for c in handoff["acceptance"]],
     }
     ver = verify_sol62_fallback_independently(
@@ -1094,6 +1119,7 @@ def verify_existing_sol_fallback(
         **({"reason": ver["holdReason"]} if ver.get("holdReason") else {}),
         "executor": "sol62_fallback",
         "verifyOnly": True,
+        "nativeReview": native,
         "handoff": handoff,
         "verification": ver,
         "artifactDir": str(art_dir),
@@ -1214,7 +1240,7 @@ def run_sol62_fallback_job(
         live_post = _scoped_hashes(allowed, repo_root)
         if parsed is None:
             parsed = {
-                "status": "DONE" if w_out.get("ok") else "FAILED",
+                "status": "NEEDS_CONFIRM" if w_out.get("ok") else "FAILED",
                 "summary": trace_mod.redact_text(str(w_out.get("lastMessage") or w_out.get("reason") or ""))[:800],
                 "changedFiles": [{"path": p, "sha256": d} for p, d in live_post.items()],
                 "acceptance": [{"check": c, "result": "NOT_RUN", "evidence": "missing_structured_result_json"} for c in handoff["acceptance"]],
@@ -1225,7 +1251,7 @@ def run_sol62_fallback_job(
             "worker": wid,
             "originalRunId": handoff["originalRunId"],
             "ok": bool(w_out.get("ok")),
-            "status": "UNCONFIRMED" if delivery_unknown else str(parsed.get("status") or ("DONE" if w_out.get("ok") else "FAILED")).upper(),
+            "status": "UNCONFIRMED" if delivery_unknown else str(parsed.get("status") or ("NEEDS_CONFIRM" if w_out.get("ok") else "FAILED")).upper(),
             "summary": str(parsed.get("summary") or "")[:1200],
             "changedFiles": parsed.get("changedFiles") or [{"path": p, "sha256": d} for p, d in live_post.items()],
             "livePostimages": live_post,
@@ -1357,6 +1383,9 @@ def run_sol62_bundled_fallback(
     merged_paths = list(bundle.get("mergedAllowedPaths") or [])
     for m in members:
         w, sr = m.get("job") or m.get("w") or {}, m.get("status_row") or m.get("s_row") or {}
+        if coverage.expanded(w) or coverage.expanded(m.get("spec") or m.get("pw") or {}):
+            return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": "requires_individual_review",
+                    "bundleId": bid, "memberResults": {}}
         if blocker := _devin_handoff_blocker(w, sr):
             return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": blocker, "bundleId": bid, "memberResults": {}}
         if pid_alive_fn(sr.get("pid", w.get("pid"))):

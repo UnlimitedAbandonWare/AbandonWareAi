@@ -462,6 +462,11 @@ class StackFitRoutingCasesTest(unittest.TestCase):
         explicit_mrbd = route("Meta Ray-Ban Display Spring 서버 검증해 줘")
         self.assertIn("meta-display", str(explicit_mrbd.get("primary") or ""))
 
+        # MCP restoration cues route cleanly to demo1-codex-plugin-roles
+        for q in ("MCP 복원", "MCP 핸드셰이크 복구"):
+            mcp_routed = route(q)
+            self.assertEqual(mcp_routed.get("primary"), "demo1-codex-plugin-roles")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

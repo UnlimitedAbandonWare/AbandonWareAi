@@ -1,0 +1,166 @@
+{
+  "jarSha256": "0ad955ead637c9430803758e57ac57d6638479825d098a8a3ff2c67ffe5aadf7",
+  "jarBytes": 255211513,
+  "boundSourceCount": 8,
+  "boundClasses": 43,
+  "boundAssets": 1,
+  "scopedChanged": 17,
+  "junit": {
+    "baseline": {
+      "suites": 19,
+      "tests": 132,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0
+    },
+    "expandedFirst": {
+      "suites": 30,
+      "tests": 275,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0
+    },
+    "final": {
+      "suites": 31,
+      "tests": 278,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0
+    }
+  },
+  "fixtures": {
+    "health": {
+      "status": "passed",
+      "artifactBuildId": "unknown-dirty-20261208-101350",
+      "evidenceScope": "isolated_health_static_self_owned_only",
+      "ownedProcessExited": true,
+      "ownedTemporaryRootRemoved": true,
+      "jarUnchanged": true,
+      "loginRedirectPath": null,
+      "cases": [],
+      "receipt": "var/astra-architecture-20261208/health-astra-4852b339f13f/runtime.json",
+      "receiptSha256": "3b42d93554d2c87e9ea8aded10413e4d2d9e5c09102cf6816cf0109e8b4b0b95"
+    },
+    "fixture": {
+      "status": "passed",
+      "artifactBuildId": "unknown-dirty-20261208-101350",
+      "evidenceScope": "local_http_fixture",
+      "ownedProcessExited": true,
+      "ownedTemporaryRootRemoved": true,
+      "jarUnchanged": true,
+      "loginRedirectPath": "/index",
+      "cases": [
+        {
+          "mode": "normal",
+          "httpStatus": 200,
+          "fixtureAnswerObserved": true,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "zero",
+          "httpStatus": 200,
+          "fixtureAnswerObserved": true,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "failure",
+          "httpStatus": 200,
+          "fixtureAnswerObserved": true,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "ambiguous",
+          "httpStatus": 200,
+          "fixtureAnswerObserved": null,
+          "assertionsPassed": true
+        },
+        {
+          "mode": "hold",
+          "httpStatus": 200,
+          "fixtureAnswerObserved": null,
+          "assertionsPassed": true
+        }
+      ],
+      "receipt": "var/astra-architecture-20261208/fixture-astra-182f890155b7/runtime.json",
+      "receiptSha256": "060cf87154069928f7225170219ef89fbdaeeaca0666eafb9c860b20d3dfb914"
+    }
+  },
+  "publicBrowser": {
+    "verdict": "PASS",
+    "sendAttempted": false,
+    "digest": "90bf320df894c757b92e92c7fabd238f317739040a699eb71606c89d163a11d8"
+  },
+  "replay": {
+    "path": "replay.zip",
+    "sha256": "52c15d0541b08d456e60350941c3a9da827c360b8cb9398137d75b211099143b",
+    "bytes": 255434,
+    "entries": 77
+  },
+  "retainedFailure": {
+    "selector": "ConstraintBasedDynamicRoutingTest.enforcesAllFifteenSection32CanonicalExamples",
+    "sha256": "2087ad8f3bb67e028e5bb5ec153be184b393a4f979bbbadf643e91b278a077ef",
+    "unchangedFromPreimage": true,
+    "finalGradleExit": 1,
+    "independentBaseline": "sol02/baseline-contract/result.txt"
+  },
+  "ownerHistory": {
+    "status": "passed",
+    "scope": "two independent ordinary browser owners, synthetic HTTP provider",
+    "browserSha256": "7bd103b6c1076dd0863f2f3fc29f2fdbc0ef4c78545edf48ac539f0bc4ff86d2",
+    "runtimeSha256": "4d8a639d8283a3ac79c557ef620f1ade75eb5c2a6534c8c4309c27f8ef9de7df"
+  },
+  "candidatePatch": {
+    "files": 16,
+    "sha256": "ce521db0d6e00fcef3328081ecc4c8bb71659ec4fe2dd1b449ea0c5f071ed151",
+    "forwardIndexDryRun": 0,
+    "reverseWorkingTreeDryRun": 0
+  },
+  "guards": {
+    "addedCodeSecretPatternCount": 0,
+    "bundleSecretPatternCount": 0,
+    "stagedEntries": 0,
+    "wikiRefresh": "PASS",
+    "wikiLint": "PASS",
+    "docTierErrors": 0
+  },
+  "additionalChecks": {
+    "pythonScorer": {
+      "passed": 37,
+      "total": 37
+    },
+    "graphJvm": {
+      "passed": 89,
+      "total": 89
+    },
+    "checkpoint": {
+      "baselinePassed": 0,
+      "candidatePassed": 2,
+      "total": 2
+    },
+    "graphUi": {
+      "passed": 6,
+      "total": 6
+    },
+    "historicalTrace": {
+      "passed": 7,
+      "total": 7
+    },
+    "roster": {
+      "passed": 14,
+      "total": 14
+    },
+    "slotHoldUntilExit": {
+      "passed": 2,
+      "total": 2,
+      "receiptSha256": "57ca1362e87181d4d609e56d985c2373e279a46bec08c921418607172d43f362"
+    }
+  },
+  "acceptance": {
+    "passed": 10,
+    "total": 12,
+    "partialCriteria": [
+      4,
+      6
+    ]
+  }
+}

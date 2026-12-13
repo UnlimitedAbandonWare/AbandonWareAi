@@ -49,7 +49,11 @@ TASK_ID_LABEL = "Task-Id"
 TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 DOCTOR_TIMEOUT_SECONDS = 60
 PUBLISH_REVIEW_TIMEOUT_SECONDS = 180
-REPEATED_TRAILERS = {"Failed-Approach", "Pattern", "Follow-Up"}
+REPEATED_TRAILERS = {"Failed-Approach", "Pattern", "Follow-Up", "Report-Ref", "Metric-Delta"}
+_REPORT_REF_RE = re.compile(
+    r"^(?:docs/|portfolio/|\.ai-context/|scripts/|README\.md|AGENTS\.md)"
+    r"[A-Za-z0-9._/-]*(?::\d+(?:-\d+)?|#[A-Za-z0-9_.-]+)?$"
+)
 MAX_TRAILER_VALUES = 8
 MAX_EXPERIENCE_JSON_BYTES = 32768
 MAX_EXPERIENCE_SUMMARY_CHARS = 1200
@@ -170,6 +174,15 @@ def _clean_trailer(value: str) -> str:
     return clean
 
 
+def _validate_trailer_value(key: str, clean: str) -> str:
+    if key == "Report-Ref":
+        if ("\\" in clean or ".." in clean or clean.startswith("/")
+                or any(p in clean.lower() for p in (".env", ".secret", "auth.json", "var/", "__patch_drop__/"))
+                or not _REPORT_REF_RE.fullmatch(clean)):
+            raise ValueError("invalid-experience-trailer")
+    return clean
+
+
 def _canonical_experience_key(key: str) -> str | None:
     compact = re.sub(r"[-_]", "", key).casefold()
     for name in EXPERIENCE_TRAILERS:
@@ -241,7 +254,7 @@ def _experience_options(args) -> dict[str, list[str]]:
             if canonical in (None, TASK_ID_LABEL) or canonical in supplied:
                 raise ValueError("invalid-experience-json")
             values = value if isinstance(value, list) and canonical in REPEATED_TRAILERS else [value]
-            supplied[canonical] = [_clean_trailer(item) for item in values]
+            supplied[canonical] = [_validate_trailer_value(canonical, _clean_trailer(item)) for item in values]
 
     trailers = {TASK_ID_LABEL: [args.task_id]} if args.task_id else {}
     for key in EXPERIENCE_TRAILERS[1:]:
@@ -249,9 +262,9 @@ def _experience_options(args) -> dict[str, list[str]]:
         values = supplied.get(key, [])
         if cli is not None:
             if key in REPEATED_TRAILERS:
-                values += [_clean_trailer(item) for item in cli]
+                values += [_validate_trailer_value(key, _clean_trailer(item)) for item in cli]
             else:
-                values = [_clean_trailer(cli)]
+                values = [_validate_trailer_value(key, _clean_trailer(cli))]
         if len(values) > MAX_TRAILER_VALUES:
             raise ValueError("too-many-experience-trailers")
         if values:

@@ -18,8 +18,9 @@ from types import SimpleNamespace
 
 import central_exec_coordinator as coord
 import agy_campaign_command as campaign_command
-from devin_orch_router import order_workers_for_launch
+from devin_orch_router import order_workers_for_launch, unregistered_acceptance
 import fleet_context_policy as context_policy
+import fleet_acceptance as coverage
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "devin-fleet-progress/v1"
@@ -333,12 +334,15 @@ def _campaign_task_satisfied(tid: str, tasks: dict) -> bool:
     if not isinstance(t, dict):
         return False
     st = t.get("stage")
+    if st != "SKIPPED" and unregistered_acceptance(t):
+        return False
     if st in {"PASS", "SKIPPED", "RESOLVED_BY_CODEX_SUBDEALER"}:
         return True
     if st == "FAIL":
         return any(
             isinstance(rt, dict)
             and rt.get("stage") in {"PASS", "RESOLVED_BY_CODEX_SUBDEALER"}
+            and not unregistered_acceptance(rt)
             and tid in (rt.get("on_failure") or [])
             for rt in tasks.values()
         )
@@ -392,12 +396,16 @@ def _load_campaign_tasks_for_deps(deps) -> dict:
 
 def _resolve_dep_actual_stage(ref: str, deps, jobs: dict) -> str:
     if ref in jobs and not str(ref).startswith("crosswave:"):
+        if jobs[ref].get("stage") == "PASS" and unregistered_acceptance(jobs[ref]):
+            return "REVIEW"
         return str(jobs[ref].get("stage") or "DEPENDENCY_HOLD")
     if not str(ref).startswith("crosswave:"):
         return "DEPENDENCY_HOLD"
     parts = str(ref).split(":", 3)
     kind = parts[1] if len(parts) >= 3 else "after"
     target = parts[2] if len(parts) >= 3 else parts[1]
+    if target in jobs and unregistered_acceptance(jobs[target]):
+        return "DEPENDENCY_HOLD"
     camp_tasks = _load_campaign_tasks_for_deps(deps)
 
     if kind == "finding" and len(parts) == 4:
@@ -421,7 +429,8 @@ def _resolve_dep_actual_stage(ref: str, deps, jobs: dict) -> str:
         codes = list(c_parent.get("findingCodes") or [])
         for rt in camp_tasks.values():
             if isinstance(rt, dict) and target in (rt.get("on_failure") or []) and rt.get("stage") in {"PASS", "RESOLVED_BY_CODEX_SUBDEALER"}:
-                codes.extend(rt.get("findingCodes") or [])
+                if not unregistered_acceptance(rt):
+                    codes.extend(rt.get("findingCodes") or [])
         return "PASS" if req_code in codes else "SKIPPED"
 
     c_target = camp_tasks.get(target)
@@ -525,7 +534,8 @@ def normalize_plan(doc, fleet, namespace, **validation_options):
             findings[name] = finding
         if "existing_run_id" in task:
             rid = task["existing_run_id"]
-            if (task.get("access") != "read-only" or dependencies[name]
+            campaign_seeded = bool(campaign_id and isinstance(rid, str) and RUN_ID.fullmatch(rid) and rid not in seeds.values())
+            if not campaign_seeded and (task.get("access") != "read-only" or dependencies[name]
                     or not isinstance(rid, str) or not RUN_ID.fullmatch(rid) or rid in seeds.values()):
                 raise ValueError("existing-read-only-run-invalid")
             seeds[name] = rid
@@ -556,6 +566,9 @@ def normalize_plan(doc, fleet, namespace, **validation_options):
             norm["on_finding"] = findings[names[index]]
         if raw[index].get("requireNativeDevin") is True:
             norm["requireNativeDevin"] = True
+        for extra_k in ("routedDealer", "routeAction"):
+            if raw[index].get(extra_k):
+                norm[extra_k] = raw[index][extra_k]
     for conflict in conflicts:
         if len(conflict["indexes"]) != 2:
             raise ValueError("protected-edit-scope")
@@ -803,6 +816,14 @@ def verify_sol_models(fleet, rid, expected_sha, slots=2):
         and row.get("modelCheckState") == "OK" for row in rows)
 
 
+def fleet_status(worker, native):
+    """Keep the exact native receipt intact and report only fleet-level acceptance."""
+    if native.get("accepted") is True and unregistered_acceptance(worker):
+        return dict(native, accepted=False, acceptanceStatus="UNVERIFIED",
+                    reason="unregistered_acceptance")
+    return native
+
+
 def receipt_outcome(status, receipt, expected):
     result = receipt.get("result_json")
     if (status.get("returned") is not True or receipt.get("ok") is not True
@@ -935,8 +956,28 @@ def _circuit_active(state):
 def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
     from vibe_chat_autorefresh import packaged_path, scoped_postimages
 
+    # A saved native PASS must not unblock dependants before final receipt review.
+    for name, job in jobs.items():
+        spec = specs.get(name, {})
+        if coverage.expanded(spec) and not coverage.expanded(job):
+            for field in ("acceptance", "fullAcceptance", "full_acceptance", "omittedAcceptance",
+                          "omitted_acceptance", "nextCheck", "next_check", "fullAcceptanceRef", "full_acceptance_ref"):
+                if field in spec:
+                    job.setdefault(field, spec[field])
+        if coverage.expanded(job) or coverage.expanded(spec):
+            try:
+                # Legacy references authenticate the original inline list. Keep current review additions separate.
+                required = coverage.required(job, spec)
+                if required != coverage.required(job):
+                    job.update(reviewRunId=job.get("run_id"), reviewAcceptance=required)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                job.update(stage="REVIEW", accepted=False, acceptanceStatus="UNVERIFIED",
+                           blockerReason="unconfirmed_acceptance_scope")
+        if job["stage"] == "PASS" and unregistered_acceptance(job, spec):
+            job.update(stage="REVIEW", accepted=False, acceptanceStatus="UNVERIFIED",
+                       blockerReason="unregistered_acceptance")
     active = {j["run_id"]: name for name, j in jobs.items()
-              if j.get("run_id") and j["stage"] not in FINISHED
+              if j.get("run_id") and (j["stage"] not in FINISHED or (j["stage"] == "PASS" and j.get("acceptanceCoverage")))
               and j.get("executor") != "sol62_fallback"}
     if not active:
         return {}
@@ -953,6 +994,9 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
     for rid, name in active.items():
         job = jobs[name]
         row = rows.get(rid, {})
+        if coverage.expanded(job) or job.get("acceptanceCoverage"):
+            job["accepted"] = False
+            job.pop("pendingAcceptanceReview", None)
         if not row and job["stage"] == "ACCESS_HOLD":
             continue
         job["state"] = row.get("state") or "UNKNOWN"
@@ -1005,7 +1049,26 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
             continue
         job["stage"] = "REVIEW" if row.get("returned") is True else "NO_RESULT"
         receipt = receipts.get(rid, {})
-        outcome = receipt_outcome(row, receipt, specs[name]["acceptance"])
+        expected = specs[name]["acceptance"]
+        if coverage.expanded(job) or coverage.expanded(specs[name]) or job.get("acceptanceCoverage"):
+            registered = job.get("acceptance") or expected
+            if row.get("accepted") is True and receipt_outcome(row, receipt, registered) == "PASS":
+                job["resultSha256"] = result_digest(receipt["result_json"])
+                if unregistered_acceptance(job, specs[name]):
+                    job.update(accepted=False, acceptanceStatus="UNVERIFIED", blockerReason="unregistered_acceptance")
+                    if row.get("sessionId") and not row.get("fallbackProvider"):
+                        try:
+                            job["pendingAcceptanceReview"] = coverage.digest(coverage.binding(job, specs[name]))
+                            job["nativeReviewSession"] = row["sessionId"]
+                        except (OSError, RuntimeError, TypeError, ValueError):
+                            job["blockerReason"] = "unconfirmed_acceptance_scope"
+                    continue
+                expected = registered
+                job.update(accepted=True, acceptanceStatus="PASS")
+            elif row.get("accepted") is True or job.get("acceptanceCoverage"):
+                job.update(accepted=False, acceptanceStatus="UNVERIFIED", blockerReason="unregistered_acceptance")
+                continue
+        outcome = receipt_outcome(row, receipt, expected)
         if outcome is None and receipt_checklist_mismatch(receipt, specs[name]["acceptance"]):
             job.update(blockerReason="acceptance-checklist-mismatch", failureClass="ACCEPTANCE_CHECKLIST_MISMATCH")
             continue
@@ -1165,6 +1228,8 @@ def materialize_findings(jobs, specs, fleet):
 
 
 def ready_for_review(jobs):
+    if any(j["stage"] == "PASS" and unregistered_acceptance(j) for j in jobs.values()):
+        return False
     stages = {job["stage"] for job in jobs.values()}
     return bool(stages <= FINISHED and "PASS" in stages and all(
         job["stage"] != "FAIL" or any(jobs[repair]["stage"] == "PASS" for repair in job["repairs"])
@@ -1175,15 +1240,18 @@ def ready_for_review(jobs):
 def recheck_review_receipts(jobs, fleet, pending_review=None):
     passed = {job["run_id"]: name for name, job in jobs.items()
               if job["stage"] == "PASS" and job.get("executor") != "sol62_fallback" and job.get("run_id")}
+    gaps = [k for k, j in jobs.items() if j["stage"] == "PASS" and j.get("executor") == "sol62_fallback"
+            and unregistered_acceptance(j)]
     if not passed:
-        return [], {}
+        return gaps, {}
     argv = ["result", "--max-chars", "0", *run_id_args(passed)]
     reply = fleet.run_devin_sub(argv, fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
     receipts = exact_rows(reply.get("results"), passed)
-    absent = []
+    absent = gaps
     for rid, name in passed.items():
         receipt = receipts.get(rid, {})
-        if (receipt.get("ok") is not True or (receipt.get("accepted") is not True and rid != pending_review)
+        if (unregistered_acceptance(jobs[name]) or receipt.get("ok") is not True
+                or (receipt.get("accepted") is not True and rid != pending_review)
                 or receipt.get("state") != "DONE"
                 or result_digest(receipt.get("result_json")) != jobs[name].get("resultSha256")):
             absent.append(name)
@@ -1346,6 +1414,10 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
         job = jobs[name]
         if job["stage"] == "READY" and spec.get("modelBlocked"):
             job["blockerReason"] = spec["modelBlocked"]
+            continue
+        ext_dealer = str(spec.get("routedDealer") or "").strip().lower()
+        if job["stage"] == "READY" and ext_dealer and ext_dealer not in {"auto", "devin", "in-flight"}:
+            job["blockerReason"] = f"external_dealer:{ext_dealer}"
             continue
         if (not ready(job, dependencies[name], jobs, finding=spec.get("on_finding"))
                 or running_scope_overlap(job, jobs) or slots <= 0):
@@ -1536,6 +1608,17 @@ def bind_campaign(path, plan, signature, fleet, persisted):
 def _record_sol_fallback_outcome(job, elig, fb_res, s62, native_row):
     ver = fb_res.get("verification") or {}
     w_res = fb_res.get("workerResult") or {}
+    if job.get("pendingAcceptanceReview") and elig.get("decision", "VERIFY_ONLY_SOL2") == "VERIFY_ONLY_SOL2":
+        # Verification must not replace the original executor or release its edit claim.
+        current = coverage.native_review(job, native_row)
+        if fb_res.get("reason") != "sol_verifier_slot_busy":
+            job["attemptedAcceptanceReview"] = job["pendingAcceptanceReview"]
+        if fb_res.get("nativeReview") and current and coverage.record(job, fb_res):
+            job["blockerReason"] = "recheck_native_receipt"
+        else:
+            job["blockerReason"] = fb_res.get("reason") or "unregistered_acceptance"
+        job.update(stage="REVIEW", accepted=False, acceptanceStatus="UNVERIFIED")
+        return
     delivery_hold = fb_res["stage"] == "SOL_DELIVERY_HOLD"
     job["executor"] = "sol62_fallback"
     job["stage"] = fb_res["stage"]
@@ -1549,6 +1632,10 @@ def _record_sol_fallback_outcome(job, elig, fb_res, s62, native_row):
     if (w_res or ver) and not (fb_res.get("verifyOnly") and job.get("resultSha256")):
         job["resultSha256"] = result_digest(w_res or ver)
     job.pop("solFallbackPid", None)
+    if job["stage"] == "PASS" and coverage.expanded(job):
+        if not coverage.record(job, fb_res):
+            job.update(stage="REVIEW", state="REVIEW_UNCONFIRMED", verdict=None, accepted=False,
+                       acceptanceStatus="UNVERIFIED", released=False, blockerReason="unregistered_acceptance")
     job["solFallback"] = {
         "failureClass": elig["failureClass"], "model": w_res.get("model") or s62.SOL62_MODEL,
         "observedModel": w_res.get("observedModel") or "",

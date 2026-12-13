@@ -58,6 +58,19 @@ class ChatRelationEvidenceStepTest {
     }
 
     @Test
+    void mergeRetainsOpposingInterpretationsWithoutDuplicatingEachLane() {
+        String text = "The same specimen provides evidence for a limitation.";
+        var support = Content.from(dev.langchain4j.data.segment.TextSegment.from(text,
+                dev.langchain4j.data.document.Metadata.from(java.util.Map.of("url", URL, "relation_direction", "SUPPORT"))));
+        var refute = Content.from(dev.langchain4j.data.segment.TextSegment.from(text,
+                dev.langchain4j.data.document.Metadata.from(java.util.Map.of("url", URL, "relation_direction", "REFUTE"))));
+        assertThat(ChatRelationEvidenceStep.merge(List.of(support), List.of(support, refute, refute)))
+                .containsExactly(support, refute);
+        assertThat(ChatRelationEvidenceStep.merge(List.of(refute), List.of(support, refute)))
+                .containsExactly(refute, support);
+    }
+
+    @Test
     void sharedEnvelopeAdmitsOnlyOneDistinctPairAndHonorsStrike() {
         var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
         assertThat(budget.tryQuery("original")).isTrue();

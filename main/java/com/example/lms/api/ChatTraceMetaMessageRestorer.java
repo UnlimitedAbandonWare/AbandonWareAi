@@ -35,6 +35,9 @@ final class ChatTraceMetaMessageRestorer {
     static final int MAX_EXECUTION_ENVELOPE_BYTES = 20_000;
     private static final int MAX_DETAIL_FIELDS = 96;
     private static final int MAX_PUBLIC_EVIDENCE_BYTES = 4_096;
+    private static final int MAX_PUBLIC_EVIDENCE_ROWS = 16;
+    // Two typed hops of four origins are bounded by 2,600 serialized bytes per row.
+    private static final int MAX_WITNESS_BYTES = MAX_PUBLIC_EVIDENCE_ROWS * 2_600;
     private static final ObjectMapper EVIDENCE_MAPPER = new ObjectMapper();
 
     static String encodePublicEvidence(List<RagEvidenceMetadata> evidence) {
@@ -47,20 +50,46 @@ final class ChatTraceMetaMessageRestorer {
     }
 
     private static List<RagEvidenceMetadata> decodePublicEvidence(String encoded) {
-        if (encoded == null || encoded.length() > 5_462 || !encoded.matches("[A-Za-z0-9_-]+")) return null;
+        var decoded = readPublicEvidence(encoded);
+        return decoded == null ? null : decoded.rows();
+    }
+
+    static int publicEvidenceWitnessOverhead(String encoded) {
+        var decoded = readPublicEvidence(encoded);
+        return decoded == null ? 0 : decoded.witnessOverhead();
+    }
+
+    private record DecodedEvidence(List<RagEvidenceMetadata> rows, int witnessOverhead) {}
+
+    private static DecodedEvidence readPublicEvidence(String encoded) {
+        if (encoded == null || encoded.length() > base64Size(MAX_PUBLIC_EVIDENCE_BYTES + MAX_WITNESS_BYTES)
+                || !encoded.matches("[A-Za-z0-9_-]+")) return null;
         try {
             byte[] bytes = Base64.getUrlDecoder().decode(encoded);
-            if (bytes.length > MAX_PUBLIC_EVIDENCE_BYTES) return null;
+            if (bytes.length > MAX_PUBLIC_EVIDENCE_BYTES + MAX_WITNESS_BYTES) return null;
             List<RagEvidenceMetadata> evidence = EVIDENCE_MAPPER.readValue(bytes, new TypeReference<>() {});
-            if (evidence == null || evidence.size() > 16) return null;
+            if (evidence == null || evidence.size() > MAX_PUBLIC_EVIDENCE_ROWS) return null;
             Set<String> markers = new java.util.HashSet<>();
             for (var item : evidence) {
                 if (item == null || item.marker() == null || !item.marker().matches("[A-Z]\\d{1,6}")
                         || !markers.add(item.marker()) || item.kind() == null
                         || (item.source() == null && item.attachment() == null && item.filePath() == null)) return null;
             }
-            return List.copyOf(evidence);
+            if (evidence.stream().allMatch(item -> item.graphEdgeWitnesses().isEmpty())) {
+                return bytes.length <= MAX_PUBLIC_EVIDENCE_BYTES ? new DecodedEvidence(List.copyOf(evidence), 0) : null;
+            }
+            int full = EVIDENCE_MAPPER.writeValueAsBytes(evidence).length;
+            int baseline = EVIDENCE_MAPPER.writeValueAsBytes(evidence.stream()
+                    .map(RagEvidenceMetadata::withoutGraphEdgeWitnesses).toList()).length;
+            int witnessBytes = full - baseline;
+            if (witnessBytes < 0 || witnessBytes > MAX_WITNESS_BYTES || baseline > MAX_PUBLIC_EVIDENCE_BYTES
+                    || bytes.length - witnessBytes > MAX_PUBLIC_EVIDENCE_BYTES) return null;
+            return new DecodedEvidence(List.copyOf(evidence), base64Size(full) - base64Size(baseline));
         } catch (Exception invalid) { return null; }
+    }
+
+    private static int base64Size(int bytes) {
+        return (bytes * 4 + 2) / 3;
     }
     private static final Set<String> DETAIL_FLAGS = Set.of(
             "queryTransformer.bypassed", "qtx.stagePolicy.enabled", "qtx.stagePolicy.clamped",
@@ -344,13 +373,14 @@ final class ChatTraceMetaMessageRestorer {
         boolean detail = isDetailVersion(version);
         int maxBytes = DURABLE_ENVELOPE_VERSION_V4.equals(version) ? MAX_EXECUTION_ENVELOPE_BYTES
                 : detail ? MAX_DETAIL_BYTES : MAX_DURABLE_PROJECTION_BYTES;
-        if (encoded.isBlank() || encoded.length() > (maxBytes * 4 + 2) / 3) {
+        int wireCap = DURABLE_ENVELOPE_VERSION_V4.equals(version) ? maxBytes + base64Size(MAX_WITNESS_BYTES) + 1 : maxBytes;
+        if (encoded.isBlank() || encoded.length() > base64Size(wireCap)) {
             traceSnapshotEnvelopeSkipped(turnId, "invalid_size");
             return Map.of();
         }
         try {
             byte[] decoded = Base64.getUrlDecoder().decode(encoded);
-            if (decoded.length == 0 || decoded.length > maxBytes) {
+            if (decoded.length == 0 || decoded.length > wireCap) {
                 traceSnapshotEnvelopeSkipped(turnId, "invalid_size");
                 return Map.of();
             }
@@ -380,6 +410,12 @@ final class ChatTraceMetaMessageRestorer {
                     return Map.of();
                 }
                 projection.put(key, value);
+            }
+            int witnessOverhead = DURABLE_ENVELOPE_VERSION_V4.equals(version)
+                    ? publicEvidenceWitnessOverhead(projection.get("publicEvidence")) : 0;
+            if (decoded.length - witnessOverhead > maxBytes) {
+                traceSnapshotEnvelopeSkipped(turnId, "invalid_size");
+                return Map.of();
             }
             if (!"durable_fallback".equals(projection.get("storageMode"))
                     || !projection.containsKey("reason")

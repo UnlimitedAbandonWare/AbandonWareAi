@@ -254,8 +254,13 @@ public final class G2ConversationManager implements AutoCloseable {
             }
             return stripped;
         }
+        boolean nonG2Surface = surface != null && surface.kind() != DeviceSurfaceKind.EVEN_G2;
+        int charCap = (nonG2Surface && surface.maxPreferredChars() > 0)
+                ? surface.maxPreferredChars() : maxAnswerChars;
+        int lineCap = (nonG2Surface && surface.maxPreferredLines() > 0)
+                ? surface.maxPreferredLines() : maxAnswerLines;
         return com.example.lms.g2.agent.G2CitationFormatter.format(
-                raw, List.of(), maxAnswerChars, maxAnswerLines);
+                raw, List.of(), charCap, lineCap);
     }
 
     /** Cheap, bounded policy; ordinary explanation/follow-up turns do not acquire web tools. */

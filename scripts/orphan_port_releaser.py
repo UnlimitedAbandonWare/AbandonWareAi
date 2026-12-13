@@ -14,26 +14,19 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Set
-
-try:
-    import psutil
-except ImportError:
-    psutil = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from resource_metric_engine import ResourceMetricEngine
-from zombie_process_detector import ZombieProcessDetector, is_whitelisted_process
+from stale_lease_lock_cleaner import release_stopped_leases
+from zombie_process_detector import MONITORED_PORTS, ZombieProcessDetector, is_whitelisted_process
 
 
 class OrphanPortReleaser:
-    """Detects and force-releases dead or zombie listening ports."""
+    """Reconcile stopped leases while preserving live port owners."""
 
     def __init__(self, dry_run: bool = True):
         self.dry_run = dry_run
@@ -42,9 +35,8 @@ class OrphanPortReleaser:
 
     def release_ports(self, target_ports: Optional[Set[int]] = None) -> Dict[str, Any]:
         """Scans and frees dead/orphan ports."""
-        stale_ports = self.detector.scan_ports()
-        if target_ports:
-            stale_ports = [p for p in stale_ports if p["port"] in target_ports]
+        scope = MONITORED_PORTS if target_ports is None else MONITORED_PORTS.intersection(target_ports)
+        stale_ports = [p for p in self.detector.scan_ports() if p["port"] in scope]
 
         freed_ports = []
         action_log = []
@@ -57,33 +49,20 @@ class OrphanPortReleaser:
             pid = sp["pid"]
             pname = sp["process_name"]
 
-            # Double check protection
-            if is_whitelisted_process(pname):
-                print(f"[SKIP-PROTECTED] Port {port} held by protected process {pname} (PID {pid}).")
+            # A failed loopback probe cannot authorize stopping an owner.
+            # Reconcile only a previously stopped lease after its port clears.
+            if sp.get("protectedByLease") or sp.get("responsive") or is_whitelisted_process(pname):
+                action_log.append({"port": port, "pid": pid, "status": "PROTECTED"})
                 continue
+            action_log.append({"port": port, "pid": pid, "status": "OWNER_STOP_REQUIRED"})
 
-            if self.dry_run:
-                print(f"[WOULD-FREE] Port {port:5d} currently held by PID {pid} ({pname})")
-                freed_ports.append(port)
-                action_log.append({"port": port, "pid": pid, "status": "DRY_RUN"})
-                continue
-
-            # Live Run: Stop the process holding the port
-            if pid and pid > 0:
-                print(f"[RELEASING] Terminating PID {pid} ({pname}) to free Port {port}...")
-                try:
-                    # Use taskkill on Windows for reliable port release
-                    res = subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], capture_output=True, text=True)
-                    if res.returncode == 0:
-                        print(f"[FREED-SUCCESS] Port {port} released via PID {pid} kill.")
-                        freed_ports.append(port)
-                        action_log.append({"port": port, "pid": pid, "status": "FREED"})
-                    else:
-                        print(f"[RELEASE-FAIL] Failed to kill PID {pid}: {res.stderr.strip()}")
-                        action_log.append({"port": port, "pid": pid, "status": "KILL_FAILED", "error": res.stderr.strip()})
-                except Exception as e:
-                    print(f"[RELEASE-ERR] Exception freeing port {port}: {e}")
-                    action_log.append({"port": port, "pid": pid, "status": "ERROR", "error": str(e)})
+        # Vacant ports have no listener row. The lease manager rechecks
+        # bindability under its allocation lock before changing a record.
+        vacant = scope.difference(sp["port"] for sp in stale_ports)
+        _, released = release_stopped_leases(REPO_ROOT, self.dry_run, 0, vacant)
+        action_log.extend(released)
+        if not self.dry_run:
+            freed_ports = sorted({item["port"] for item in released})
 
         # Log receipt
         receipt_data = {
@@ -101,7 +80,7 @@ class OrphanPortReleaser:
 
 def main():
     parser = argparse.ArgumentParser(description="Orphan Port Releaser")
-    parser.add_argument("--apply", action="store_true", help="Execute live termination of port-holding processes")
+    parser.add_argument("--apply", action="store_true", help="Release verified stopped leases on vacant ports")
     parser.add_argument("--ports", type=str, help="Comma-separated list of ports to target (e.g. 18190,8080)")
     args = parser.parse_args()
 

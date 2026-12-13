@@ -34,7 +34,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_STORE = SCRIPT_DIR.parent / "var" / "central-coord"
 DEFAULT_FLEET_DIR = SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-fleet"
 ACTIVE_RUN_STATES = frozenset({"PENDING", "QUEUED", "RUNNING", "DISPATCHING"})
-TERMINAL_RUN_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "STOPPED", "BLOCKED"})
+TERMINAL_RUN_STATES = frozenset({
+    "DONE", "FAILED", "CANCELLED", "STOPPED", "BLOCKED", "EXITED", "REJECTED", "COMPLETED",
+})
 DEFAULT_TTL_SEC = 900
 LOCK_TIMEOUT_SEC = 8
 ROLES = ("worker", "coordinator")
@@ -842,9 +844,39 @@ def cmd_reconcile_verify(store, args):
             return {"status": "denied", "reason": "ticket-not-pending"}, 3
         old_paths = [canon(p) for p in (old_t.get("paths") or [])]
         old_images = old_t.get("postimages")
-        if not old_paths or not isinstance(old_images, dict) or not old_images:
+        unscoped = not old_paths and not old_images
+        if not old_paths and old_images:
             return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
-        if any(any(overlap(op, cp) for cp in (c.get("paths") or [])) for c in doc.get("claims", [])):
+        norm_images = {}
+        if old_paths:
+            from vibe_chat_autorefresh import ignored, protected_name
+            if any(
+                protected_name(part) or ignored(part) or part in {".aws", ".codex", ".ssh", "secrets"}
+                for op in old_paths
+                for part in op.split("/")
+            ):
+                return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+            if not isinstance(old_images, dict) or not old_images:
+                return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+            for raw_k, raw_v in old_images.items():
+                try:
+                    ck = canon(raw_k)
+                except (CoordError, TypeError, ValueError):
+                    return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+                if raw_v is None:
+                    norm_v = None
+                elif isinstance(raw_v, str) and re.fullmatch(r"[0-9a-fA-F]{64}", raw_v):
+                    norm_v = raw_v.lower()
+                else:
+                    return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+                if ck in norm_images and norm_images[ck] != norm_v:
+                    return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+                norm_images[ck] = norm_v
+            if set(norm_images) != set(old_paths):
+                return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+        if unscoped and rep_id:
+            return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+        if old_paths and any(overlap(op, cp) for op in old_paths for c in doc.get("claims", []) for cp in (c.get("paths") or [])):
             return {"status": "conflict", "reason": "active-claim-overlaps-ticket"}, 7
         pstate, ticks = pid_state(int(old_t.get("pid") or 0))
         enq = parse_iso(old_t.get("enqueuedAt"))
@@ -857,20 +889,24 @@ def cmd_reconcile_verify(store, args):
             return {"status": "denied", "reason": "ticket-worker-still-alive"}, 3
         if pstate != "exited" and not reused:
             return {"status": "denied", "reason": "ticket-worker-liveness-unknown"}, 3
-        from vibe_chat_autorefresh import scoped_postimages
-        live_images = scoped_postimages(SCRIPT_DIR.parent, old_paths)
-        if live_images == {canon(k): v for k, v in old_images.items()}:
-            return {"status": "unchanged", "reason": "postimages-still-current", "ticket": old_id}, 0
-        chosen_rep = rep_id
-        if rep_id:
-            rep_t = next((t for t in doc["verifyQueue"] if t.get("id") == rep_id), None)
-            if rep_t is None or rep_t.get("id") == old_id or rep_t.get("state") not in ("verified", "pending"):
-                return {"status": "denied", "reason": "replacement-ticket-invalid"}, 3
-            rep_paths = {canon(p) for p in (rep_t.get("paths") or [])}
-            if not (set(old_paths) <= rep_paths):
-                return {"status": "denied", "reason": "replacement-does-not-cover-paths"}, 3
+        if unscoped:
+            chosen_rep = "worker-exited-unscoped-stale"
         else:
-            chosen_rep = "live-source-postimage-diverged"
+            live_images = _claim_preimages(SCRIPT_DIR.parent, old_paths)
+            if set(live_images) != set(old_paths):
+                return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
+            if live_images == norm_images:
+                return {"status": "unchanged", "reason": "postimages-still-current", "ticket": old_id}, 0
+            chosen_rep = rep_id
+            if rep_id:
+                rep_t = next((t for t in doc["verifyQueue"] if t.get("id") == rep_id), None)
+                if rep_t is None or rep_t.get("id") == old_id or rep_t.get("state") not in ("verified", "pending"):
+                    return {"status": "denied", "reason": "replacement-ticket-invalid"}, 3
+                rep_paths = {canon(p) for p in (rep_t.get("paths") or [])}
+                if not (set(old_paths) <= rep_paths):
+                    return {"status": "denied", "reason": "replacement-does-not-cover-paths"}, 3
+            else:
+                chosen_rep = "live-source-postimage-diverged"
         old_t["state"] = "superseded"
         old_t["supersededBy"] = chosen_rep
         old_t["resolvedAt"] = now.isoformat()
@@ -904,7 +940,21 @@ def _read_run_manifest(path):
 
 def _fleet_run_rows(fleet_dir):
     rows = []
-    for path in fleet_dir.glob("*.fleet-progress.json"):
+    manifest_paths = []
+    seen = set()
+    candidates = [
+        *fleet_dir.glob("*.fleet-progress.json"),
+        *fleet_dir.glob("*/*.fleet-progress.json"),
+    ]
+    campaigns_dir = fleet_dir.parent / "agy-campaigns"
+    if campaigns_dir.is_dir():
+        candidates.extend(campaigns_dir.glob("*/waves/*.fleet-progress.json"))
+    for path in candidates:
+        key = str(path.resolve())
+        if key not in seen:
+            seen.add(key)
+            manifest_paths.append(path)
+    for path in manifest_paths:
         doc = _read_run_manifest(path)
         for key in ("jobs", "workers"):
             group = doc.get(key)
@@ -922,8 +972,71 @@ def _run_id(row):
     return None
 
 
+def _parse_receipt_ts(text):
+    if not text:
+        return None
+    raw = str(text).strip()
+    dt = parse_iso(raw)
+    if dt is not None:
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    if raw.endswith(" KST"):
+        dt = parse_iso(raw[:-4].strip())
+        if dt is not None:
+            return dt.replace(tzinfo=timezone(timedelta(hours=9)))
+    return None
+
+
+def _sol62_fallback_rows(fleet_dir):
+    rows = {}
+    fb_root = Path(fleet_dir) / "sol62-fallback"
+    if not fb_root.is_dir():
+        return rows
+    for path in sorted(fb_root.glob("*/*/result.json")):
+        dir_worker = path.parent.name.strip()
+        doc = _read_run_manifest(path)
+        raw_worker = doc.get("worker") if isinstance(doc, dict) else None
+        if not doc or (raw_worker is not None and (not isinstance(raw_worker, str) or not raw_worker.strip())):
+            if dir_worker:
+                rows.setdefault(dir_worker, []).append({"state": "UNCONFIRMED", "terminal": False})
+            continue
+        if raw_worker is not None and dir_worker and raw_worker.strip() != dir_worker:
+            rows.setdefault(dir_worker, []).append({"state": "UNCONFIRMED", "terminal": False})
+            rows.setdefault(raw_worker.strip(), []).append({"state": "UNCONFIRMED", "terminal": False})
+            continue
+        worker = str(raw_worker or dir_worker).strip()
+        raw_status = doc.get("status")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            if worker:
+                rows.setdefault(worker, []).append({"state": "UNCONFIRMED", "terminal": False})
+            if dir_worker and dir_worker != worker:
+                rows.setdefault(dir_worker, []).append({"state": "UNCONFIRMED", "terminal": False})
+            continue
+        st = raw_status.strip().upper()
+        if worker:
+            rows.setdefault(worker, []).append({"state": st, "terminal": st in TERMINAL_RUN_STATES})
+        if dir_worker and dir_worker != worker:
+            rows.setdefault(dir_worker, []).append({"state": "UNCONFIRMED", "terminal": False})
+    return rows
+
+
 def _observed_run_state(row):
     state = str(row.get("state") or row.get("status") or "").upper()
+    if state == "NEEDS_CONFIRM":
+        if row.get("terminal") is False:
+            return state
+        if row.get("terminal") is True:
+            return "EXITED"
+        ended = _parse_receipt_ts(row.get("endedAt") or row.get("completedAt") or row.get("updatedAt"))
+        pid_live = False
+        if row.get("pid"):
+            try:
+                pstate, _ = pid_state(int(row["pid"]))
+                pid_live = pstate == "alive"
+            except (OSError, ValueError, TypeError):
+                pid_live = False
+        if ended is not None and not pid_live and (utc_now() - ended).total_seconds() > 600:
+            return "EXITED"
+        return state
     if state in TERMINAL_RUN_STATES and row.get("terminal") is False:
         return None
     return state or None
@@ -933,6 +1046,7 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
     """Require a unique link for terminal evidence and honor any active match."""
     directory = Path(fleet_dir) if fleet_dir is not None else DEFAULT_FLEET_DIR
     rows = _fleet_run_rows(directory)
+    sol_rows = _sol62_fallback_rows(directory)
     if runs_root is not None:
         run_roots = [Path(runs_root)]
     else:
@@ -947,13 +1061,36 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
             if isinstance(observed, str):
                 observed = {"state": observed}
             return _observed_run_state(observed) if isinstance(observed, dict) else None
-        matching = [row for row in rows if _run_id(row) == run_id]
+        native_receipts = []
         for root in run_roots:
-            paths = [root / run_id / name for name in ("sub-run.json", "state.json", "status.json", "run.json", "record.json")]
+            sub_pair = []
+            for name in ("sub-run.json", "sub-run.json.replica"):
+                receipt = _read_run_manifest(root / run_id / name)
+                if receipt and (receipt.get("run_id") or receipt.get("runId") or receipt.get("id") or run_id) == run_id:
+                    sub_pair.append(receipt)
+            if sub_pair:
+                if all(isinstance(r.get("storageRevision"), int) for r in sub_pair):
+                    max_rev = max(r["storageRevision"] for r in sub_pair)
+                    native_receipts.extend(r for r in sub_pair if r["storageRevision"] == max_rev)
+                else:
+                    native_receipts.extend(sub_pair)
+            paths = [root / run_id / name for name in ("state.json", "status.json", "run.json", "record.json")]
             for path in (*paths, root / f"{run_id}.json"):
                 receipt = _read_run_manifest(path)
                 if receipt and (receipt.get("run_id") or receipt.get("runId") or receipt.get("id") or run_id) == run_id:
-                    matching.append(receipt)
+                    native_receipts.append(receipt)
+        if run_id.startswith("sol62-") and sol_rows:
+            tail = run_id[len("sol62-"):]
+            matched_sol = list(sol_rows.get(tail) or ())
+            if not matched_sol and len(run_id) >= 44 and len(tail) >= 38:
+                prefix_workers = [w for w in sol_rows if w.startswith(tail)]
+                if len(prefix_workers) == 1:
+                    matched_sol = list(sol_rows[prefix_workers[0]])
+                elif len(prefix_workers) > 1:
+                    matched_sol = [{"state": "UNCONFIRMED", "terminal": False}]
+            native_receipts.extend(matched_sol)
+        # Native run receipts take precedence over stale .fleet-progress.json rows for the same run_id.
+        matching = native_receipts if native_receipts else [row for row in rows if _run_id(row) == run_id]
         states = {_observed_run_state(row) for row in matching} - {None}
         active = states & ACTIVE_RUN_STATES
         if active:
@@ -1010,13 +1147,16 @@ def inspect_claim_liveness(entry, *, now, pid_alive_fn=None, run_lookup=None):
             pass
     if live:
         return "live", "live_pid"
-    run_bound = bool(entry.get("runId") or entry.get("run_id"))
+    run_id_str = str(entry.get("runId") or entry.get("run_id") or "")
+    run_bound = bool(run_id_str)
     state = _claim_run_state(entry, run_lookup) if run_lookup is not None or run_bound else None
     if state in ACTIVE_RUN_STATES:
         return "live", "active_run"
     if state == "DELIVERY_UNKNOWN":
         return "HOLD_AMBIGUOUS", "remote_delivery_unknown"
     if run_bound and state not in TERMINAL_RUN_STATES:
+        if dead and run_id_str.startswith("sol62-") and state not in ACTIVE_RUN_STATES and state != "DELIVERY_UNKNOWN":
+            return "reclaimable", "dead_pid"
         return "HOLD_AMBIGUOUS", "remote_run_unconfirmed"
     if dead:
         return "reclaimable", "dead_pid"
@@ -1074,11 +1214,33 @@ def cmd_release_by_id(store, args):
     claim_id = str(args.id)
     if not claim_id.startswith("ce-") or not ID_RE.fullmatch(claim_id[3:]):
         raise CoordError("claim-id-invalid")
+    expected_worker = str(getattr(args, "worker", None) or "").strip()[:80] or None
+    expected_gen = getattr(args, "claim_gen", None)
+    expected_acquired_at = getattr(args, "claim_acquired_at", None)
+    expected_run = str(getattr(args, "run_id", None) or "").strip()[:80] or None
+    expected_task = str(getattr(args, "task_id", None) or "").strip()[:80] or None
     with store.mutex():
         doc = store.load()
         claim = next((entry for entry in doc["claims"] if entry.get("id") == claim_id), None)
         if claim is None:
             return {"status": "denied", "reason": "claim-id-not-found", "id": claim_id}, 3
+        if expected_worker and claim.get("worker") != expected_worker:
+            return {"status": "denied", "reason": "claim-worker-mismatch", "id": claim_id,
+                    "expectedWorker": expected_worker, "currentWorker": claim.get("worker")}, 3
+        if expected_acquired_at is not None and claim.get("acquiredAt") != expected_acquired_at:
+            return {"status": "denied", "reason": "claim-acquisition-mismatch", "id": claim_id}, 3
+        cur_gen = int(claim.get("generation") or 1)
+        if expected_gen is not None and int(expected_gen) != cur_gen:
+            return {"status": "denied", "reason": "claim-generation-mismatch", "id": claim_id,
+                    "expectedGen": int(expected_gen), "currentGen": cur_gen}, 3
+        cur_run = claim.get("runId")
+        if expected_run and expected_run != cur_run:
+            return {"status": "denied", "reason": "claim-run-id-mismatch", "id": claim_id,
+                    "expectedRunId": expected_run, "currentRunId": cur_run}, 3
+        cur_task = claim.get("taskId")
+        if expected_task and expected_task != cur_task:
+            return {"status": "denied", "reason": "claim-task-id-mismatch", "id": claim_id,
+                    "expectedTaskId": expected_task, "currentTaskId": cur_task}, 3
         doc["claims"].remove(claim)
         store.save(doc)
     return {"status": "released", "id": claim_id, "worker": claim["worker"],
@@ -1238,6 +1400,11 @@ def build_parser():
     scan.set_defaults(func=cmd_scan_blockers)
     release = sub.add_parser("release", parents=[shared])
     release.add_argument("--id", required=True)
+    release.add_argument("--worker")
+    release.add_argument("--claim-gen", type=int)
+    release.add_argument("--claim-acquired-at")
+    release.add_argument("--run-id")
+    release.add_argument("--task-id")
     release.set_defaults(func=cmd_release_by_id)
     add("status", cmd_status, [
         ("--compact", {"action": "store_true"}),

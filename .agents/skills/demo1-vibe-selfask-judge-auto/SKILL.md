@@ -1,78 +1,83 @@
 ---
 name: demo1-vibe-selfask-judge-auto
-description: "Use when a demo-1 task is about to ask an approval quiz - run Self-Ask judge first · 자기 판정 — approval-quiz judge only; broad deliberation = demo1-triad-deliberation"
-# Use when a demo-1 task is about to ask an approval quiz - run Self-Ask judge first.
+description: "Use when a demo-1 task is about to ask an approval quiz or resolve a gated conflict - run Self-Ask judge first · 자기 판정 — triad engine: scripts/selfask_triad.py"
 ---
 
 # demo1-vibe-selfask-judge-auto
 
-Contract `DEMO1-DEVIN-SELFASK-JUDGE-AUTO-VIBE-20260929`. 목적: 바이브 작업 중
-승인 퀴즈(1/2/3 골라라)를 줄인다. 사용자에게 묻기 **전에** 아래 루프를 먼저
-돌리고, 되돌릴 수 있는 로컬/최소 변경은 AUTO로 진행한다. 불가역만 ASK_ONCE
-1회. 이 스킬은 always-on 규칙의 「가설→반례→중립 판정」을 pre-ASK 게이트로
-구체화한 것이다 — [DEMO1-TRIAD-DELIBERATION.md](../../../docs/agents-rules/DEMO1-TRIAD-DELIBERATION.md)
-의 무거운 심의를 대체하지 않고, [DEMO1-DEADLINE-SCOPE-JUDGMENT.md](../../../docs/agents-rules/DEMO1-DEADLINE-SCOPE-JUDGMENT.md)의 scope 분류와
-모든 hard constraint(lease·secret·git remote 금지)는 그대로 유지한다.
+Contract `DEMO1-DEVIN-SELFASK-JUDGE-AUTO-VIBE-20260929`. Purpose: reduce approval quizzes during vibe work. Before asking the user, run the decision path below. Reversible local/minimal work proceeds as `AUTO`; only genuinely irreversible, costly, or policy-owned work can become one final `ASK_ONCE`.
 
-## The loop (mandatory before any user-facing ASK)
+This skill is the judgment layer, not the default-answer table. First use [demo1-codex-auto-decide](../demo1-codex-auto-decide/SKILL.md) and `scripts/codex_question_classifier.py`; if a table row such as `D42`, `D43`, or `D44` matches, follow that row and record `AUTO_DECISION` instead of running a redundant deliberation.
 
-1. **POSITIVE** — 최소 시임(minimal implementation)·로컬·가역 최선안 1개를 고르고
-   근거(evidence: live 파일/명령 출력/기존 SSOT 경로)를 적는다.
-2. **NEGATIVE** — HOLD 또는 축소(shrink) 대안과 위험 이유를 적는다.
-   POSITIVE가 치는 경계(lease·foreign journal·hard rule)를 명시한다.
-3. **COUNTEREXAMPLE** — POSITIVE가 깨지는 실패모드 1–2개를 구체적으로 적는다
-   (예: 건드린 파일이 foreign lease 안, dry-run이 실제 쓰기와 다름).
-   반례가 살아있으면 POSITIVE는 축소되거나 폐기된다.
-4. **NEUTRAL JUDGE** — 위 셋을 보고 정확히 하나만 출력한다. 창발·비유·
-   옵션 나열 금지:
+## Mandatory loop before any user-facing ASK
 
-   - `AUTO:<choice> + reason + evidence` — 사용자에게 묻지 않고 진행.
-   - `ASK_ONCE:<불가역 대상> + question(1개만)` — 불가역/비용/정책 소유 영역이고
-     가역 로컬 경로가 없을 때만. 질문은 하나. 두 개 필요하면 HOLD.
-   - `HOLD:<blocker> + resume condition` — AUTO도 단일 질문도 공정하지 않을 때.
+1. **POSITIVE** — choose one minimal, local, reversible implementation and write its evidence: live file, command output, receipt, or existing SSOT path.
+2. **NEGATIVE** — write the HOLD/shrink alternative and its risk. Name every boundary the positive path touches: lease, foreign journal, secret, hard rule, remote write, production, paid cost.
+3. **COUNTEREXAMPLE** — write one or two concrete failure modes that would break POSITIVE, such as a foreign lease, stale preimage, dry-run/write mismatch, hidden hosted mutation, or missing approval scope. A live counterexample shrinks or discards POSITIVE.
+4. **NEUTRAL JUDGE** — output exactly one verdict, with no option list or metaphor:
+   - `AUTO:<choice> + reason + evidence` — proceed without asking.
+   - `ASK_ONCE:<irreversible target> + question(1 only)` — only when no reversible local path exists and the target truly needs user authority. Two questions means HOLD.
+   - `HOLD:<blocker> + resume condition` — when neither AUTO nor one fair question is justified.
 
-## AUTO-eligible (local, reversible, evidence-backed)
+## Classifier and D42-D44 alignment
 
-- 로컬 additive DDL — 새 테이블/컬럼 추가만, `db_agent.py` dry-run→apply 경로,
-  기존 row/migration body 파괴 없음
-- GATE/probe 스크립트, read-only 진단·스냅샷 (`f01b_schema_gate_probe.py` 등)
-- Declared scope 안의 좁은 패치 — checkpoint preimage 보존된 것
-- PROTO_OPEN prototype admin 확인이 live에서 `NOT_OBSERVED`일 때 — 기록만, 배선 없음
-- Soft git/index.lock 대기, own lease heartbeat·재시도
-- 스킬·docs·agent-prompts·status doc 같은 artifact 작성/수정
+- Run `python -B scripts/codex_question_classifier.py --text "<question>"` when a user-facing question is forming. `AUTO` continues the lane, `ASK_ONCE` is deferred to the final checkpoint, and `HOLD` holds only the blocked lane.
+- `D42`: loopback OAuth/SOL 6.2 acceptance work inside the standing approved scope is AUTO. Production auth/DB/token copying, security bypass, privilege expansion, new paid cost, production deployment, or GitHub reflection keeps the lane in `ASK_ONCE`/hard hold.
+- `D43`: read-only non-production remote-resource lookup and zero-cost/free-tier billing checks are AUTO. Unapproved hosted/remote create, write, upsert, reindex, registration, update, or delete — even with synthetic data — is `ask-remote-resource` and mandatory `ASK_ONCE`.
+- `D44`: truncated directives and external UI-evidence requests are resolved by searching the workspace/local evidence first. Execute unambiguous lanes and use `CONTINUE_INDEPENDENT_LANES`; use `PARTIAL_INPUT` or `REMOTE_RESOURCE_UNVERIFIED` only for the lane that remains blocked.
+- If resolver evidence is needed, use `python -B scripts/codex_auto_unblock.py resolve-question ...` read-only. `MATCHED` continues; `DENIED` does not run; `MISSING/STALE/UNVERIFIED` holds only the affected lane with `resumeWhen`.
 
-## ASK_ONCE / STOP (irreversible or forbidden — never AUTO)
+## AUTO-eligible when local, reversible, and evidence-backed
 
-- 운영·공유 DB 쓰기, DELETE/TRUNCATE/DROP, 적용된 migration body 수정
-- `git commit`/`push`/`add -A`/foreign staged path 탈취 — conditional local Git
-  단일 진입점 `scripts/agent_git_vibe_commit.py` 외 금지
-- `task_ask`·callback·InMemory queue 활성화, n8n callback 배선
-- Secret 값 출력·로그·커밋 (env 이름만 — 항상)
-- Autograde B·F02 scanner를 명시 contract 없이 재개봉
-- 다른 remote 추가·변경, 또는 `origin`이 `AbandonWareAi`가 아닌 상태로 진행
-- foreign lease·foreign `in_progress` journal 범위 덮어쓰기
-- [API_ROUTING_SPEC.md](../../../docs/API_ROUTING_SPEC.md) 승인 범위 밖 유료 provider 생성 (kill switch
-  `AWX_AGENT_ALLOW_PAID_MODELS=0` 무시·dedupe 없는 fanout)
+- Local additive DDL through the existing dry-run/apply path, with no destructive migration edits.
+- Gate/probe scripts, read-only diagnostics, snapshots, focused tests, loopback verification.
+- Narrow patches inside declared scope with preserved preimage and passing preflight/lease gates.
+- Skill, docs, agent-prompt, and task-evidence artifacts inside the approved write scope.
+- Own lease heartbeat/wait and soft index-lock waiting.
+- Independent lanes that can finish while another lane is held.
 
-## Journal line (after every verdict)
+## ASK_ONCE / STOP — never AUTO
+
+- Production or shared mutation/deletion, `DELETE`/`TRUNCATE`/`DROP`, or editing applied migration bodies.
+- Git writes or remote reflection outside the single approved local-commit path; push is never automatic in dispatched work.
+- New or over-budget cost, provider deletion, new external permission, auth/security policy change, production deployment, or irreversible action.
+- Secret value reads, output, logs, or commits; credential copying; security bypass; forged approvals; 401/403/429 retries.
+- Foreign lease or foreign in-progress journal takeover.
+- Unapproved hosted resource mutation, even for synthetic data.
+
+## Journal line after every verdict
 
 ```powershell
 python -B scripts/work_journal.py note --root . --task <taskId> --kind plan `
   --text "SELFASK_JUDGE AUTO|ASK_ONCE|HOLD | <reason> | <paths>"
 ```
 
-AUTO라도 기록한다 — 판정 자체가 증거이며 다음 세션의 재질문을 막는다.
+Record `AUTO` too. The verdict is evidence and prevents repeated questioning. In dispatched runs that prohibit extra writes, record the same line in the allowed task result file instead.
+
+## Manual Orchestra / Antigravity linkage
+
+Cross-client Antigravity work uses the manual Orchestra path only: `scripts/orchestra_signal.py` plus `scripts/orchestra_paste.py --continuation`; returns use `verify-finding` or `patch-report`, parent/task IDs are linked, currentness is checked, and resumed file state is reconciled with `scripts/lease_resume_check.py`. Never launch Antigravity as a hidden sub-executor, reuse or copy its OAuth material, auto-type into open windows, or accept unsigned/forged approvals. Those conditions are hard holds, not user questions.
+
+## Selective triad activation
+
+`scripts/selfask_triad.py` may be used for unresolved material conflicts after local checks: `dot_memory_source_conflict`, `patch_currency_uncertain`, `unverified_delivery_claim`, `repeated_unexplained_failure`, or `memory_regression_risk`. Routine relays, terminal ACK/RECEIPT cards, one authoritative deterministic check, and decisions matching a verified receipt or `decisionFingerprint` bypass triad execution. A verified T1/T2 opposing counterexample on a distinct `file:line` anchor holds `AUTO`.
+
+## Historical-vs-current optimal-solution protocol (7 steps)
+
+When a choice revisits a prior validated decision (or `AUTO_TRIGGER`/`know.py` surfaces `CDR-*`):
+1. Read prior intent & metrics via `python -B scripts/orch/know.py <topic> --json` (`configs/decision-rationale-registry.json`, SHA-256 verified).
+2. Contrast against live source & runtime environment; never inject unverified history.
+3. Evaluate `validConditions` vs current constraints; treat context hints as advisory context, never an override vote.
+4. Search for concrete counterexamples (`CDR.counterexamples` + independent focused check).
+5. Run a paired experiment on identical conditions only when `revalidateWhen` triggers are met.
+6. Select & apply the optimal strategy for the current environment (preserve working paths; avoid legacy bias and novelty bias alike).
+7. Record verified conditions + `revalidateWhen` back into scoped docs/registry rather than prompt bloat.
 
 ## Anti-patterns
 
-- 가역 로컬 선택지를 "1/2/3 골라주세요"로 묻기 → 루프를 돌려 AUTO로 결정.
-- ASK_ONCE에 질문 2개를 구겨 넣기 → 하나만, 아니면 HOLD.
-- 루프로 hard constraint(lease/secret/git remote/flag)를 약화시키기 — 불가.
-- POSITIVE가 안전해 보인다고 COUNTEREXAMPLE 생략 — 반례가 요점이다.
-- 같은 판정을 저널한 뒤 동일 조건으로 재질문 — `SELFASK_JUDGE` 행을 먼저 확인.
-- 대량 sweep·다중 파일 동시 적용을 AUTO 하나로 포장 — change-set은 bounded 유지.
-
-## Related
-
-- [codex_question_classifier.py](../../../scripts/codex_question_classifier.py) — 질문 유형별 기본 답 표(`D1~D12`): 표에 매치되면 self-ask 루프 없이 AUTO + `AUTO_DECISION:` 기록
-- [adapt-antigravity-development](../adapt-antigravity-development/SKILL.md) — Antigravity Desktop 발견·체크아웃 지문·범위 프라이머·Git 단계 분리 연결 (Self-Ask 본문은 본 스킬 단일 소유 유지)
+- Turning a reversible local choice into “choose 1/2/3”.
+- Packing two questions into one `ASK_ONCE` card.
+- Ending a turn because one lane is uncertain while independent runnable lanes remain.
+- Weakening lease, secret, Git, security, or cost boundaries through the loop.
+- Omitting the counterexample because POSITIVE looks safe.
+- Re-asking after the same conditions already have a recorded `SELFASK_JUDGE` or `AUTO_DECISION` verdict.

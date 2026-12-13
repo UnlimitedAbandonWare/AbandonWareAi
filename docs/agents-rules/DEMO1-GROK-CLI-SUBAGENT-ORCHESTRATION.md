@@ -17,15 +17,15 @@ Grok CLI 1.0.92를 `demo-1`의 차세대 다중 에이전트 오케스트레이�
 
 ---
 
-## 2. 조건부 라우팅 및 12월 9일 이후 탄력적 전환
+## 2. 현재 계정 자격과 가용량에 따른 조건부 라우팅
 
 - **조건부 선택 (`scripts/subagent_router.py`, `scripts/devin_orch_router.py`)**:
   1. **복잡한 설계·원인 분석·교차 검증**: `SOL 6.2` (`gpt-6.2-sol`) 우선 배정.
   2. **Devin 정상 가용**: `swe-2-1-max` 적극 활용.
-  3. **Devin 호출 제한(429)·슬롯 부족·무료 혜택 종료 확인**: `Grok CLI` (`grok-4.7`) 또는 `SOL 6.2` / `Junie Lite`로 조건부 인계.
+  3. **Devin 슬롯 부족·Free 자격 미확인**. 아직 배정되지 않은 작업은 `Grok CLI` (`grok-4.7`), `SOL 6.2`, `Junie Lite` 중 허용된 가용 레인에 배정할 수 있다. 기존 Devin 작업은 원래 ID로 추적하고, 공급자 제한이 걸린 요청을 재전송하지 않는다.
   4. **Grok CLI 인증·사용량·실행 문제**: 가용한 다음 에이전트(`SOL` / `Devin` / `Junie`)로 인계(`401/403/429` 재시도 금지).
-- **12월 9일 이후 탄력 판단 (`swe21_policy.py`, `scripts/devin_free_model_policy.py`)**:
-  - 날짜(`2026-12-09T17:00:00+09:00`)만 보고 Devin을 무조건 비활성화하지 않고 라이브 카탈로그(`devin models list --format json`)에서 `cost_tier == "Free"`가 실제로 확인되면 정상 사용(`FREE_LIVE_REVERIFIED_POST_WINDOW`)하며, 비무료이거나 조회 실패 시에만 유료 폴백을 차단(`paidFallbackBlocked: true`)하고 Grok CLI / SOL로 전환합니다.
+- **현재 자격 확인 (`swe21_policy.py`, `scripts/devin_free_model_policy.py`)**.
+  - `swe21_policy.py`의 `STANDARD_SELF_SERVE_FREE`는 실행 계정의 Pro·Max·Teams 플랜과 정확한 `swe-2-1-max` Free 카탈로그를 확인한 결과다. 체험 플랜 날짜로 표준 모델을 차단하거나 타 모델로 자동 전환하지 않는다. 공급자 한도는 기존 보류와 회복 절차를 따른다.
 
 ---
 

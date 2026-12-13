@@ -15,13 +15,15 @@ for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import central_exec_coordinator as coord  # noqa: E402
+from scripts.agy_native_policy import native_model_excluded  # noqa: E402
 from scripts.orch.contracts import TaskDescriptor  # noqa: E402
 from scripts.orch.dyn import adaptive_allocator as alloc  # noqa: E402
 
 DEFAULT_HYBRID_PROFILE: dict[str, Any] = {
     "initialDevin": 20,
     "devinRange": (10, 20),
-    "initialSol": 3,
+    "initialSol": 2,
+    "standingSolTotal": 2,
     "solRange": (2, 5),
     "reserveVerifierSlots": 1,
 }
@@ -67,12 +69,18 @@ def compute_hybrid_pool_plan(
 ) -> dict[str, Any]:
     """Compute fluid Devin (10..20) and SOL 6.2 (2..5) capacity allocation."""
     prof = {**DEFAULT_HYBRID_PROFILE, **(profile or {})}
-    sol_min, sol_max = prof["solRange"]
-    reserve = max(1, min(sol_max - 1, int(prof["reserveVerifierSlots"])))
-    max_sol_workers = max(1, sol_max - reserve)
+    raw_smin, raw_smax = prof["solRange"]
+    sol_min = max(1, min(5, int(raw_smin)))
+    sol_max = max(sol_min, min(5, int(raw_smax)))
+    standing_cap = max(1, min(2, int(prof.get("standingSolTotal") or 2)))
+    eff_sol_max = sol_max if prof.get("campaignSolOverride") is True else min(sol_max, standing_cap)
+    reserve = max(1, min(max(2, eff_sol_max) - 1, int(prof["reserveVerifierSlots"])))
+    max_sol_workers = max(1, eff_sol_max - reserve)
     c_state = str(devin_circuit.get("circuitState") or "CLOSED").upper()
     ext_cap = (live_capacity or {}).get("effectiveModelCap")
-    devin_cap = int(devin_circuit.get("admitCap") if devin_circuit.get("admitCap") is not None else (20 if ext_cap is None else ext_cap))
+    raw_cap = int(devin_circuit.get("admitCap") if devin_circuit.get("admitCap") is not None else (20 if ext_cap is None else ext_cap))
+    devin_max_cap = min(20, max(1, int(prof["devinRange"][1])))
+    devin_cap = min(devin_max_cap, max(0, raw_cap))
     if ext_cap is not None:
         devin_cap = min(devin_cap, max(0, int(ext_cap)))
     if c_state == "OPEN" or devin_circuit.get("authHold") or devin_cap <= 0:
@@ -92,12 +100,18 @@ def compute_hybrid_pool_plan(
     sol_worker_limit = max(0, min(max_sol_workers, demand_workers, ram_slots, cpu_cap, gate_headroom))
     return {
         "schema": "awx.orch.hybrid-pool-plan.v1", "mode": mode,
-        "devinTargetBand": list(prof["devinRange"]), "solTargetBand": list(prof["solRange"]),
+        "devinTargetBand": list(prof["devinRange"]), "solTargetBand": [sol_min, sol_max],
         "devinCircuitState": c_state, "devinEffectiveCap": devin_cap,
         "devinInFlight": int(in_flight_devin or 0), "devinAdmitSlots": devin_admit,
         "solWorkerLimit": sol_worker_limit, "solInFlight": int(in_flight_sol or 0),
         "solAvailableWorkerSlots": max(0, sol_worker_limit - int(in_flight_sol or 0)),
         "reservedVerifierSlots": reserve, "solTotalTarget": (sol_worker_limit + reserve) if sol_worker_limit > 0 else 0,
+        "standingDefault": {
+            "sol62": standing_cap,
+            "solWorkerDefault": max(1, standing_cap - 1),
+            "reservedVerifierSlots": reserve,
+            "devinMax": devin_max_cap,
+        },
         "readyCount": len(ready_tasks or []), "fallbackCandidateCount": len(fb_list),
     }
 
@@ -265,6 +279,7 @@ def consolidate_sol62_tasks(
     max_bundle_tasks: int = 3, max_bundle_paths: int = 6, max_bundle_checks: int = 8,
 ) -> list[dict[str, Any]]:
     """Bundle compatible low/medium SOL fallback candidates instead of 1:1 mechanical spawns."""
+    from scripts.fleet_acceptance import expanded
     deps = dependencies or {}
     singles: list[dict[str, Any]] = []
     buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -275,7 +290,9 @@ def consolidate_sol62_tasks(
         paths = list(spec.get("allowed_paths") or [])
         diff = str(spec.get("difficulty") or c.get("difficulty") or ("low" if not paths else "medium")).lower()
         unblock = int(c.get("downstreamUnblockCount") or 0)
-        if pri == 0 or diff == "high" or len(paths) > 3 or unblock >= 2 or elig.get("decision") == "VERIFY_ONLY_SOL2" or c.get("noBundle"):
+        if (pri == 0 or diff == "high" or len(paths) > 3 or unblock >= 2
+                or elig.get("decision") == "VERIFY_ONLY_SOL2" or c.get("noBundle")
+                or expanded(spec) or expanded(c.get("job") or c.get("w") or {})):
             singles.append({"kind": "single", **c})
         else:
             acc = str(spec.get("access") or ("edit" if paths else "read-only"))

@@ -1,0 +1,500 @@
+{
+  "capturedUtc": "2026-12-08T05:16:50.162279+00:00",
+  "sol": [
+    {
+      "id": "01a253dd-9afc-7c41-a5db-50ff3fe2b546",
+      "agent": "/root",
+      "model": "gpt-6.2-astra"
+    },
+    {
+      "id": "01a253de-122d-7a11-8aa0-90430ece788b",
+      "agent": "/root/sol01",
+      "model": "gpt-6.2-sol"
+    },
+    {
+      "id": "01a253de-256a-75f3-988a-561481e010b9",
+      "agent": "/root/sol02",
+      "model": "gpt-6.2-sol"
+    },
+    {
+      "id": "01a253de-35eb-7fa3-9ee4-eb09207f838b",
+      "agent": "/root/sol03",
+      "model": "gpt-6.2-sol"
+    },
+    {
+      "id": "01a253de-4917-7ac2-a42b-5ea0957f902f",
+      "agent": "/root/sol04",
+      "model": "gpt-6.2-sol"
+    },
+    {
+      "id": "01a253de-58a6-74b3-aa15-183b115ba7b0",
+      "agent": "/root/sol05",
+      "model": "gpt-6.2-sol"
+    }
+  ],
+  "roles": [
+    {
+      "role": 1,
+      "assignment": "활성 소스와 실행 진입점",
+      "sources": [
+        "A01"
+      ],
+      "adoption": "소스셋과 프로파일 분기를 보존"
+    },
+    {
+      "role": 2,
+      "assignment": "채팅 API와 워크플로 책임",
+      "sources": [
+        "A02",
+        "A03"
+      ],
+      "adoption": "API와 제품 워크플로 호출 관계를 문서에 연결"
+    },
+    {
+      "role": 3,
+      "assignment": "검색 선택과 RAG 연결",
+      "sources": [
+        "A06",
+        "A10"
+      ],
+      "adoption": "경로별 선택·실행을 분리"
+    },
+    {
+      "role": 4,
+      "assignment": "프롬프트 구성과 모델 입력",
+      "sources": [
+        "B05",
+        "A02"
+      ],
+      "adoption": "실모델 입력은 D #118 범위에서만 확인"
+    },
+    {
+      "role": 5,
+      "assignment": "중복 책임과 결합",
+      "sources": [
+        "N05",
+        "A08"
+      ],
+      "adoption": "직접 호출·조건이 다른 압축 경로를 유지"
+    },
+    {
+      "role": 6,
+      "assignment": "Self-Ask 활성과 경로 전환",
+      "sources": [
+        "N06",
+        "A06"
+      ],
+      "adoption": "요청 힌트, 체인과 예산의 조건을 분리"
+    },
+    {
+      "role": 7,
+      "assignment": "하이브리드 융합과 재랭킹",
+      "sources": [
+        "A04",
+        "B03"
+      ],
+      "adoption": "가중 fuser와 통합 오케스트레이터의 별도 구현을 정정"
+    },
+    {
+      "role": 8,
+      "assignment": "그래프 조회와 출처 전달",
+      "sources": [
+        "A10",
+        "B02"
+      ],
+      "adoption": "이전 물리 간선 증인과 현재 화면 검사를 분리"
+    },
+    {
+      "role": 9,
+      "assignment": "조건부 앵커 축소와 압축",
+      "sources": [
+        "A08",
+        "B04"
+      ],
+      "adoption": "손실 없는 압축에 대한 보편적 주장은 보류"
+    },
+    {
+      "role": 10,
+      "assignment": "인용과 물리 간선",
+      "sources": [
+        "A09",
+        "B05"
+      ],
+      "adoption": "검증기 이후 주장 인접 인용은 별도 차단 항목"
+    },
+    {
+      "role": 11,
+      "assignment": "모델 라우팅·오류",
+      "sources": [
+        "B11",
+        "A15"
+      ],
+      "adoption": "기존 모델·프로퍼티 보존"
+    },
+    {
+      "role": 12,
+      "assignment": "비동기·취소·수명주기",
+      "sources": [
+        "A14",
+        "B17"
+      ],
+      "adoption": "기존 취소 검증 재사용, 새 부하 측정 없음"
+    },
+    {
+      "role": 13,
+      "assignment": "사용자·자료 격리",
+      "sources": [
+        "A11",
+        "B07"
+      ],
+      "adoption": "기존 두 계정 검사 재사용, 운영 다중 사용자 미측정"
+    },
+    {
+      "role": 14,
+      "assignment": "캐시·이력",
+      "sources": [
+        "A12",
+        "B09"
+      ],
+      "adoption": "현재 복원 UI는 합성. D 실제 이력은 별도"
+    },
+    {
+      "role": 15,
+      "assignment": "빌드 재현·회귀",
+      "sources": [
+        "A17",
+        "B13"
+      ],
+      "adoption": "A/B의 기존 Gradle 실패도 기록, 본 후보 선택 스위트 66"
+    },
+    {
+      "role": 16,
+      "assignment": "공개 README",
+      "sources": [
+        "N16"
+      ],
+      "adoption": "한국어 공개 README에 좁은 추가, 실호출 가중 RRF 링크 교정"
+    },
+    {
+      "role": 17,
+      "assignment": "아키텍처 탐색",
+      "sources": [
+        "A20",
+        "A02"
+      ],
+      "adoption": "Astra가 소스·호출·테스트 탐색표를 실제 문서에 적용"
+    },
+    {
+      "role": 18,
+      "assignment": "시연과 문서",
+      "sources": [
+        "B18"
+      ],
+      "adoption": "이전 UI 점검과 현재 자료 식별을 구분. 후자는 Astra가 수행"
+    },
+    {
+      "role": 19,
+      "assignment": "설치와 대표 재현",
+      "sources": [
+        "A17"
+      ],
+      "adoption": "A17은 빌드 소스 검토. 이번 공개 clean Java 3조건은 Astra가 실행"
+    },
+    {
+      "role": 20,
+      "assignment": "독립 회귀 및 공개 적합성",
+      "sources": [
+        "N20",
+        "B20"
+      ],
+      "adoption": "D20 로컬 정적 수락, SOL과 Astra가 실제 UI·패치·범위 재검증"
+    }
+  ],
+  "citedRuns": {
+    "A01": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100207-astra1208-d01-source-sets-2bf4e4",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Active roots are main/java + main/resources and src/test/java + src/test/resources; LmsApplication scans com.example.lms and com.nova.protocol, with RagOrchestratorController profile-gated and covered by focused chatUiTest wiring."
+    },
+    "A02": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100212-astra1208-d02-workflow-44189f",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Typed input-placement boundary identified at ChatPromptContextStep.assemble with focused test ChatPromptContextStepTest."
+    },
+    "A03": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100223-astra1208-d03-controller-e7a347",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Trace-bundle owner checks, builder boundary, current stream lifecycle, and focused lifecycle test evidence recorded from the active working tree."
+    },
+    "A04": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100229-astra1208-d04-fusion-roles-cf0677",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Mapped current WeightedReciprocalRankFuser and NovaNextFusionService contracts plus real callers; Weighted has focused runnable tests, NovaNext has an exact missing-test evidence gap."
+    },
+    "A06": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100240-astra1208-d06-routes-91e593",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Five dynamic RAG routes and callers identified; caps classified with static configured/observed evidence and focused test referenced."
+    },
+    "A08": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100250-astra1208-d08-compression-b3da78",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Read-only inspection identified compression/retrieval activation conditions, grounded input pairs, current ChatWorkflow implementation, and focused test/evidence gaps."
+    },
+    "A09": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100255-astra1208-d09-lineage-9318e3",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Traced rag.lineage.promptEvidenceCount from ChatWorkflow through the public execution receipt, SSE final payload, trace UI handoff, and owner-visible mechanism projection; focused JS tests pass."
+    },
+    "A10": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100303-astra1208-d10-graph-6d8cd7",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Classified fixed-chain graph off/empty/valid transport states and adaptive semantic sufficiency states; existing tests cover the main paths, with direct gaps identified for fixed-chain empty trace, graph-off mode, empty-candidate sufficiency, and positive sufficiency."
+    },
+    "A11": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100308-astra1208-d11-graph-owner-70556a",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Current active source implements fail-closed owner/session/consent-epoch/exact-revision selection with relational authority rechecks; focused chatUiTest coverage is present but was not executed because Gradle is prohibited."
+    },
+    "A12": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100313-astra1208-d12-embedding-d4abaa",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Identified active embedding fingerprint and single-flight identity inputs, ordinary embedding tests, and the exact absence of direct SingleFlightManager/SingleFlightAspect tests."
+    },
+    "A14": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100322-astra1208-d14-cancel-4e7d8b",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Worker execute() owns slot release in its finally block; cancellation only interrupts/marks futures, and no focused cancellation slot-reuse test exists."
+    },
+    "A15": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100326-astra1208-d15-model-c36346",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "PromptAgent strict routing and stop conditions mapped from active source; focused PromptAgentTest reference identified, not run per no-Gradle constraint."
+    },
+    "A17": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100336-astra1208-d17-build-523e93",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Java 17, active source roots, bounded build command, LangChain4j gate implementation, and gate-test evidence gap recorded"
+    },
+    "A20": {
+      "campaign": "이전 아키텍처",
+      "id": "20261208-100348-astra1208-d20-handoff-3a7dbc",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Read-only inspection identified the controller entry, AUTO/public search decision path, prompt-builder boundary, existing focused regression tests, and the no-Gradle execution evidence gap."
+    },
+    "B02": {
+      "campaign": "이전 후속",
+      "id": "20261208-110843-f1208b-d02-revision-wire-cd816f",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "원본 및 그래프 리비전"
+    },
+    "B03": {
+      "campaign": "이전 후속",
+      "id": "20261208-110847-f1208b-d03-rank-retention-31a9a0",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "재랭킹 근거 보존"
+    },
+    "B04": {
+      "campaign": "이전 후속",
+      "id": "20261208-110852-f1208b-d04-compressed-source-b5ec99",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "압축 후 출처"
+    },
+    "B05": {
+      "campaign": "이전 후속",
+      "id": "20261208-110859-f1208b-d05-prompt-citation-8adc1e",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "프롬프트와 인용"
+    },
+    "B07": {
+      "campaign": "이전 후속",
+      "id": "20261208-110911-f1208b-d07-ordinary-account-b54762",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "일반 사용자 두 계정"
+    },
+    "B09": {
+      "campaign": "이전 후속",
+      "id": "20261208-110919-f1208b-d09-cache-identity-ce5538",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "캐시·체크포인트 범위"
+    },
+    "B11": {
+      "campaign": "이전 후속",
+      "id": "20261208-110927-f1208b-d11-failure-evidence-f8e9d1",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "공급자 오류 분류"
+    },
+    "B13": {
+      "campaign": "이전 후속",
+      "id": "20261208-110935-f1208b-d13-original-intent-e59772",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT",
+      "result": "Gradle 원래 단언"
+    },
+    "B17": {
+      "campaign": "이전 후속",
+      "id": "20261208-110951-f1208b-d17-slot-receipt-b0de36",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "슬롯·작업 종료"
+    },
+    "B18": {
+      "campaign": "이전 후속",
+      "id": "20261208-110955-f1208b-d18-public-distinction-11490d",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "공개 UI와 후보"
+    },
+    "B20": {
+      "campaign": "이전 후속",
+      "id": "20261208-111003-f1208b-d20-portable-handoff-bbb2d0",
+      "native": "DONE",
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "independent": "ACCEPT_SCOPED",
+      "result": "재현 묶음"
+    },
+    "N05": {
+      "role": "05",
+      "id": "20261208-133151-d05-interview-coupling-boundary-f355a1",
+      "native": "DONE",
+      "accepted": true,
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "dispatchId": "c78be260-b717-44db-b414-a8a9aeb1d640",
+      "Free": true,
+      "independent": "SOL05 scoped ACCEPT; active and unconfirmed callers distinguished",
+      "result": "Prompt-compression activation/fallback ownership is duplicated across ChatWorkflow and ContextOrchestrator; the caller boundary lacks direct test coverage, with no provider proof claimed.",
+      "campaign": "이번 세션"
+    },
+    "N06": {
+      "role": "06",
+      "id": "20261208-133205-d06-selfask-trigger-contract-df2724",
+      "native": "DONE",
+      "accepted": true,
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "dispatchId": "bbed5655-9e9a-453b-9d0e-4efd49872eb9",
+      "Free": true,
+      "independent": "SOL05 scoped ACCEPT; direct orchestrator and fixed chat search gates independently verified, local 21/21; final subquestion citation use remains unverified",
+      "result": "SelfAsk trigger contract located; direct UnifiedRagOrchestrator enablement, separate fixed-chain gate, fail-soft fallback, and missing final-use test boundary identified without provider proof.",
+      "campaign": "이번 세션"
+    },
+    "N16": {
+      "role": "16",
+      "id": "20261208-133158-d16-interview-readme-publication-8636d9",
+      "native": "DONE",
+      "accepted": true,
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "dispatchId": "b0741df8-dac3-46c0-afe5-6e038b49c367",
+      "Free": true,
+      "independent": "SOL05 scoped ACCEPT; separate English-file suggestion declined",
+      "result": "Read-only inspection recommends an additive README.en.md publication preserving the Korean portfolio, with weighted-RRF source links corrected and test boundaries stated.",
+      "campaign": "이번 세션"
+    },
+    "N20": {
+      "role": "20",
+      "id": "20261208-132025-interviewer-scoped-citation-regr-6c9be8",
+      "native": "DONE",
+      "accepted": true,
+      "acceptance": "PASS",
+      "observedModel": "SWE-2.1 Max (conversation.export)",
+      "dispatchId": "7ae082a9-9f0c-4547-a104-b1b6c2ee8dc8",
+      "Free": true,
+      "independent": "SOL05 scoped ACCEPT",
+      "result": "Local synthetic citation contract passes; no scoped behavioral mismatch, with graph duplicate-marker coverage gap reported.",
+      "campaign": "이번 세션"
+    }
+  },
+  "priorRosters": {
+    "A": "../astra-architecture-20261208/agents.json",
+    "B": "../astra-followup-20261208/agents.json"
+  },
+  "newDispatched": 4,
+  "newNativeStarted": 4,
+  "newAccepted": 4,
+  "sourceReviewsDoNotCertifyProviderExecution": true
+}

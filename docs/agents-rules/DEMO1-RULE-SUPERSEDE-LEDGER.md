@@ -119,3 +119,8 @@
   3. 작업 전용 워크플로(`.agent/workflows/devin-pool.md`의 공개 `/chat` Hydrogen 20역할 전용 절차) — 주력 모델 오기가 아닌 개별 워크플로 정의 보존.
   4. 타 제품 동명 식별자(`scripts/vercel_graphrag_db_bridge.py`, `scripts/test_vercel_graphrag_db.py`의 `Vercel Postgres (Neon)`) — DB 제품명·코드 식별자 보존.
 - **적용 경계**: 개별 과제의 명시적 모델 선택과 실행 시점의 실제 계정 가용량(`LIVE_STATE.md`, `eye:admission`, 공식 피커)이 항상 우선한다. 특정 지시서의 배정 수량(예: `SOL 6.2 ×5, Devin ×20`), 참고 세션 사용 패턴(`40분~3시간`), 일시적 계정 한도는 영구 고정 상수로 묶어 저장하지 않는다.
+
+## 2026-12-09 Devin 표준 SWE-2.1 Free 자격 정정
+
+- 위 작업 비용 순서와 하위 모델 기록의 2026-12-09 17:00 KST 종료는 체험 플랜에 적용된다. 적격 Pro·Max·Teams의 표준 Desktop·CLI에는 현재 공지된 종료일이 없고, 실행 시 계정과 모델의 Free 자격을 확인한다. [Devin 공식 가격 정책](https://docs.devin.ai/desktop/models#pricing)
+- 관리형 신규 CLI 배정은 `swe21_policy.py`가 현재 계정과 `swe-2-1-max` Free 카탈로그를 확인한 뒤 허용한다. 공용 풀 목표는 20이며 실제 공급자·호스트 한도와 기존 큐를 적용한다. Cloud·Ultrafast·유료 자동 폴백 차단을 유지한다.

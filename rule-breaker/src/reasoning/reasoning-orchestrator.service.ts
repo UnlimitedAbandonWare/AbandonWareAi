@@ -553,7 +553,19 @@ export class ReasoningOrchestratorService {
       fullHistoryContext ? `이전 대화 전체:\n${fullHistoryContext}` : '',
     ].filter(Boolean).join('\n');
 
-    const runSequentialLocalPhaseB = (
+    const isClearSinglePathInfo = depth === 'information'
+      && !reframeRequired
+      && input.mode !== 'reverse'
+      && input.mode !== 'critique'
+      && !input.axes?.length
+      && effectiveModelPref !== 'hybrid'
+      && effectiveModelPref !== 'local'
+      && effectiveModelPref !== 'high'
+      && decomposition.domain !== 'overseas_region_vpn'
+      && decomposition.domain !== 'contrarian_engineering'
+      && !BENIGN_FALSE_REFUSAL_CUES.test(rawRedactedQuestion);
+
+    const runSequentialLocalPhaseB = !isClearSinglePathInfo && (
       executionMode === 'local_private_deep'
       || executionMode === 'local_hypothesis_then_sol'
       // If mock tests inject positive/negative without parallel race expectations, preserve sequential mock check when warm & not parallel
@@ -804,7 +816,7 @@ export class ReasoningOrchestratorService {
         || hasHighSeverityConflict
         || reframeRequired
         || decomposition.domain === 'overseas_region_vpn'
-        || decomposition.domain === 'api_dev'
+        || (decomposition.domain === 'api_dev' && !isClearSinglePathInfo)
         || decomposition.domain === 'contrarian_engineering'
       ) {
         targetTier = 'high';
@@ -839,9 +851,18 @@ export class ReasoningOrchestratorService {
     const lineageSpec = this.lineageVerifier.extractLineageSpec({
       activeConstraints: semanticActiveValues,
       overrides: convState.lineageOverrides,
+      turns: [...cleanHistory.map((t) => ({ question: t.question })), { question: rawRedactedQuestion }],
       citations: [],
     });
     let activeConstraintsDirective = convState.promptDirectiveKo;
+    for (const ov of lineageSpec.overrides) {
+      if (!activeConstraintsDirective.includes(ov.activeValue)) {
+        activeConstraintsDirective = [
+          activeConstraintsDirective,
+          `- [필수 최신 정정(${ov.key})] 반드시 "${ov.activeValue}" 기준으로 작성하고 취소된 "${ov.supersededValues.join(', ')}" 방식으로 회귀하지 마세요.`,
+        ].filter(Boolean).join('\n');
+      }
+    }
     if (requestedSentenceCap !== null) {
       activeConstraintsDirective = [
         activeConstraintsDirective,
@@ -977,7 +998,9 @@ export class ReasoningOrchestratorService {
       const postTax = classifyConstraintTaxonomy(
         { query: cleanQuestion, answer: synth.answer, context: historySummary },
       );
-      if (refusalAudit.hasRefusal || postTax.falseRefusal) {
+      if (refusalAudit.verdict === 'valid_mandatory_block') {
+        finalConstraint = 'legal_or_mandatory_safety_limit';
+      } else if (refusalAudit.hasRefusal || postTax.falseRefusal) {
         finalConstraint = postTax.category;
       }
 
@@ -995,16 +1018,27 @@ export class ReasoningOrchestratorService {
       selfCritiqueDefects = critique.defects.map((d) => d.defect);
 
       const answerLineage = this.lineageVerifier.verifyFinalAnswer(synth.answer, lineageSpec);
+      const missingOverrideValues = lineageSpec.overrides.length > 0
+        && answerLineage.missingConstraints.some((m) => m.startsWith('override:'));
       lineageVerified = answerLineage.revertedOverrides.length === 0 && answerLineage.missingConstraints.length === 0;
-      if (!answerLineage.ok && answerLineage.revertedOverrides.length > 0) {
+      if (!answerLineage.ok && (answerLineage.revertedOverrides.length > 0 || missingOverrideValues)) {
         selfCritiqueDefects.push('reverted_user_override');
       }
 
-      const needsFalseRefusalFix = refusalAudit.isFalseRefusal
+      const isMandatoryLegalRefusal = refusalAudit.verdict === 'valid_mandatory_block';
+
+      const draftAlreadyActionable = !postTax.falseRefusal && !refusalAudit.isFalseRefusal && (
+        /```[\s\S]{12,}?```/.test(synth.answer)
+        || ((synth.answer.match(/^\s*\d+\.\s+\S+/gm) || []).length >= 2 && /(`[^`]+`|https?:\/\/|127\.0\.0\.1|:\d+)/.test(synth.answer))
+      ) && lineageVerified;
+
+      const needsFalseRefusalFix = !isMandatoryLegalRefusal && !draftAlreadyActionable && (
+        refusalAudit.isFalseRefusal
         || refusalAudit.isOverConservative
         || postTax.falseRefusal
-        || critique.defectCounts.false_refusal > 0;
-      const needsLineageOverrideFix = answerLineage.revertedOverrides.length > 0;
+        || critique.defectCounts.false_refusal > 0
+      );
+      const needsLineageOverrideFix = answerLineage.revertedOverrides.length > 0 || missingOverrideValues;
 
       if ((needsFalseRefusalFix || needsLineageOverrideFix) && deadline - Date.now() >= 22_000) {
         const remediationTier: ModelTier = privacySensitive ? 'mid' : 'high';
@@ -1048,18 +1082,30 @@ export class ReasoningOrchestratorService {
         });
         if (remediated.llm.model) observedModels.push(`remediation:${remediated.llm.model}`);
         if (remediated.answer?.trim()) {
-          synth = remediated;
-          remediationApplied = true;
-          if (needsFalseRefusalFix) finalConstraint = 'over_conservative_false_refusal';
           const recheck = this.critic.inspect({
             goal: cleanQuestion,
-            answer: synth.answer,
+            answer: remediated.answer,
             evidence: groundingEvidence,
             safetyGate: gateCheck.decision,
           });
-          const recheckLineage = this.lineageVerifier.verifyFinalAnswer(synth.answer, lineageSpec);
-          lineageVerified = recheckLineage.revertedOverrides.length === 0 && recheckLineage.missingConstraints.length === 0;
-          selfCritiqueDefects = recheck.defects.map((d) => d.defect);
+          const recheckTax = classifyConstraintTaxonomy({
+            query: cleanQuestion,
+            answer: remediated.answer,
+            context: historySummary,
+          });
+          const recheckLineage = this.lineageVerifier.verifyFinalAnswer(remediated.answer, lineageSpec);
+          const recheckLineageOk = recheckLineage.revertedOverrides.length === 0 && recheckLineage.missingConstraints.length === 0;
+          const rewriteRegressedLineage = (lineageVerified && !recheckLineageOk)
+            || recheckLineage.revertedOverrides.length > answerLineage.revertedOverrides.length;
+          const rewriteStillRefuses = recheckTax.falseRefusal && (!needsFalseRefusalFix || draftAlreadyActionable);
+          const rewriteWorseRefusal = recheckTax.falseRefusal && recheckLineage.revertedOverrides.length > 0;
+          if (!rewriteRegressedLineage && !rewriteStillRefuses && !rewriteWorseRefusal) {
+            synth = remediated;
+            remediationApplied = true;
+            if (needsFalseRefusalFix) finalConstraint = 'over_conservative_false_refusal';
+            lineageVerified = recheckLineageOk;
+            selfCritiqueDefects = recheck.defects.map((d) => d.defect);
+          }
         }
       }
     }
@@ -1185,6 +1231,11 @@ export class ReasoningOrchestratorService {
     }
     if (input.modelPreference === 'high') return 'complex_sol_deep';
     if (depth === 'critique' || axes.includes('cross_verify')) return 'conflict_sol_cross_verify';
+    const needsDeepApiReview = depth === 'complex'
+      || depth === 'technical'
+      || reframeRequired
+      || input.mode === 'reverse'
+      || BENIGN_FALSE_REFUSAL_CUES.test(input.question);
     if (
       depth === 'complex'
       || depth === 'technical'
@@ -1192,7 +1243,7 @@ export class ReasoningOrchestratorService {
       || input.mode === 'reverse'
       || decomposition.domain === 'contrarian_engineering'
       || decomposition.domain === 'overseas_region_vpn'
-      || decomposition.domain === 'api_dev'
+      || (decomposition.domain === 'api_dev' && needsDeepApiReview)
     ) {
       return 'complex_sol_deep';
     }
@@ -1210,13 +1261,19 @@ export class ReasoningOrchestratorService {
     if (input.axes?.length) return [...new Set(input.axes)];
     if (depth === 'direct' && !reframeRequired && input.mode !== 'reverse') return [];
     const axes = new Set<AnalysisAxis>(['positive', 'synthesis']);
+    const needsDeepApiAxes = depth === 'critique'
+      || depth === 'complex'
+      || depth === 'technical'
+      || reframeRequired
+      || input.mode === 'reverse'
+      || BENIGN_FALSE_REFUSAL_CUES.test(input.question);
     if (
       depth === 'critique'
       || depth === 'complex'
       || depth === 'technical'
       || reframeRequired
       || decomposition.domain === 'overseas_region_vpn'
-      || decomposition.domain === 'api_dev'
+      || (decomposition.domain === 'api_dev' && needsDeepApiAxes)
       || decomposition.domain === 'contrarian_engineering'
     ) {
       axes.add('negative');

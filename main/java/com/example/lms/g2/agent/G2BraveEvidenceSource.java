@@ -110,14 +110,19 @@ public class G2BraveEvidenceSource implements G2EvidenceSource {
 
     private String admissionReason() {
         brave.resetQuotaForMonthRollover(LocalDate.now());
-        if (brave.isQuotaExhausted()) return "brave_quota";
+        boolean baseReady = brave.hasIndependentKeyLanes()
+                && !rateLimitState.forLane("base").isBlocked(System.currentTimeMillis());
+        if (!baseReady && brave.isQuotaExhausted()) return "brave_quota";
         if (!brave.isEnabled()) return "g2_provider_disabled";
-        if (properties.monthlyQuota() > 0 && brave.monthlyRemaining().get() <= MONTHLY_RESERVE) {
+        if (!baseReady && properties.monthlyQuota() > 0 && brave.monthlyRemaining().get() <= MONTHLY_RESERVE) {
             return "g2_quota_low";
         }
         if (brave.isCoolingDown()) return "g2_cooldown";
+        String targetLane = (baseReady && (brave.isQuotaExhausted()
+                || (properties.monthlyQuota() > 0 && brave.monthlyRemaining().get() <= MONTHLY_RESERVE)))
+                ? "base" : brave.selectedKeyLane();
         BraveRateLimitState selected = brave.hasIndependentKeyLanes()
-                ? rateLimitState.forLane(brave.selectedKeyLane()) : rateLimitState;
+                ? rateLimitState.forLane(targetLane) : rateLimitState;
         return selected.isBlocked(System.currentTimeMillis()) ? "g2_rate_limited" : null;
     }
 
@@ -132,7 +137,7 @@ public class G2BraveEvidenceSource implements G2EvidenceSource {
             TimeBudgetContext.set(budget);
             // Existing service switch prevents adaptive query fanout, including true-zero results.
             TraceStore.put("web.boundedRoute", true);
-            return brave.searchWithMeta(query, limit);
+            return brave.searchWithMetaPreservingFreeReserve(query, limit, MONTHLY_RESERVE);
         } finally {
             TraceStore.put("web.boundedRoute", previousRoute);
             if (previousBudget == null) TimeBudgetContext.clear();

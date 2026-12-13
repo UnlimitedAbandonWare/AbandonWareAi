@@ -494,9 +494,53 @@ def check_active_pack(root, codex_home):
     return row
 
 
+def check_historical_knowledge(root, ask=None, targets=None, max_bytes=1200):
+    """In-process dev_knowledge_catalog lookup (<15ms, zero git subprocesses)."""
+    if not ask and not targets:
+        return {"status": "skip", "reason": "pass --with-historical-knowledge <ask>"}
+    try:
+        try:
+            from dev_knowledge_catalog import query_catalog
+        except ModuleNotFoundError:
+            from scripts.dev_knowledge_catalog import query_catalog
+    except ModuleNotFoundError:
+        return {"status": "skip", "reason": "dev-knowledge-catalog-absent"}
+    try:
+        res = query_catalog(
+            Path(root),
+            ask=str(ask or ""),
+            targets=list(targets or ()),
+            limit=3,
+            max_bytes=max_bytes,
+        )
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    if res.get("status") == "catalog-missing":
+        return {"status": "skip", "reason": "catalog-absent"}
+    if res.get("status") != "ok":
+        return {"status": "warn", "reason": str(res.get("status") or "catalog-error")}
+    return {
+        "status": "ok",
+        "totalMatched": int(res.get("totalMatched") or 0),
+        "warnings": list(res.get("warnings") or []),
+        "entries": [
+            {
+                "id": e.get("id"),
+                "validityClass": e.get("validityClass"),
+                "sourceFreshness": e.get("sourceFreshness"),
+                "summary": e.get("summary"),
+                "reuseGuidance": e.get("reuseGuidance"),
+            }
+            for e in (res.get("entries") or [])
+        ],
+        "bytes": int(res.get("bytes") or 0),
+    }
+
+
 def collect(root, codex_home, live_url=None, live_timeout=1.5,
             tool_pick=None, active_pack=False, for_agent=None,
-            uaw_cached_only=True, risk_tier=None):
+            uaw_cached_only=True, risk_tier=None,
+            historical_knowledge=None, knowledge_targets=None):
     skipped = []
     checks = {
         "contextPack": check_context_pack(root),
@@ -512,6 +556,9 @@ def collect(root, codex_home, live_url=None, live_timeout=1.5,
         if tool_pick is not None
         else {"status": "skip",
               "reason": "pass --with-tool-pick <ask>"})
+    hk_ask = historical_knowledge if historical_knowledge is not None else tool_pick
+    checks["historicalKnowledge"] = check_historical_knowledge(
+        root, hk_ask, targets=knowledge_targets)
     checks["activePack"] = (check_active_pack(root, codex_home) if active_pack
                             else {"status": "skip",
                                   "reason": "pass --active-pack"})
@@ -604,6 +651,14 @@ def _line_live(c):
     return "live18180    WARN down: %s" % c.get("error")
 
 
+def _line_historical_knowledge(c):
+    if c.get("status") != "ok":
+        return "hist-know    WARN %s" % (c.get("reason") or "?")
+    top_ids = ",".join(e.get("id") or "" for e in (c.get("entries") or [])[:2]) or "-"
+    return "hist-know    OK   matched=%s warnings=%s top=%s" % (
+        c.get("totalMatched", 0), len(c.get("warnings") or []), top_ids)
+
+
 def format_text(report):
     c = report["checks"]
     lines = [
@@ -621,6 +676,8 @@ def format_text(report):
         lines.append(_line_active_pack(c["activePack"]))
     if c["toolPick"].get("status") != "skip":
         lines.append(_line_tool_pick(c["toolPick"]))
+    if (c.get("historicalKnowledge") or {}).get("status") not in (None, "skip"):
+        lines.append(_line_historical_knowledge(c["historicalKnowledge"]))
     lines += [_line_live(c["live18180"]),
               "elapsed=%sms" % report.get("elapsedMs")]
     return "\n".join(lines)
@@ -637,6 +694,11 @@ def main(argv=None):
     parser.add_argument("--live-timeout", type=float, default=1.5)
     parser.add_argument("--with-tool-pick", metavar="ASK",
                         help="in-process dot_tool_pick digest for ASK")
+    parser.add_argument("--with-historical-knowledge", metavar="ASK",
+                        default=None,
+                        help="in-process dev_knowledge_catalog query for ASK")
+    parser.add_argument("--knowledge-target", action="append", default=None,
+                        help="target repo-relative path for selective knowledge recall")
     parser.add_argument("--for", dest="for_agent", default=None,
                         choices=["grok", "devin", "codex", "agy"],
                         help="에이전트별 tool-pick 명령 변형")
@@ -666,7 +728,9 @@ def main(argv=None):
                      active_pack=args.active_pack,
                      for_agent=args.for_agent,
                      uaw_cached_only=args.uaw_cached_only,
-                     risk_tier=args.risk_tier)
+                     risk_tier=args.risk_tier,
+                     historical_knowledge=args.with_historical_knowledge,
+                     knowledge_targets=args.knowledge_target)
     report["elapsedMs"] = round((time.monotonic() - start) * 1000, 1)
     out = (json.dumps(report, ensure_ascii=False, indent=1)
            if args.json else format_text(report))

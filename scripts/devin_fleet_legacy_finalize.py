@@ -1,20 +1,120 @@
 """Close legacy fleet manifests through the existing orchestration entry points."""
 
+import json
+import re
 from pathlib import Path
+
+
+def observe_verified_tickets(store, ticket_ids):
+    """Recognize exact tickets previously applied by the scheduled owner."""
+    import devin_fleet_orchestrate as fleet
+    from central_exec_coordinator import has_completed_edit_binding
+
+    if not ticket_ids:
+        return []
+    status = fleet.run_process(fleet.coord_argv("status", store or fleet.DEFAULT_STORE, extra=["--read-only", "--compact"]))
+    if status.get("exit") != 0 or not isinstance(status.get("verifyQueue"), list):
+        return []
+    observed = set()
+    for row in status["verifyQueue"]:
+        if not isinstance(row, dict) or row.get("id") not in ticket_ids or row.get("state") != "verified":
+            continue
+        cycle_id = row.get("cycleId")
+        if (not row.get("postimages") or not has_completed_edit_binding(row)
+                or not isinstance(cycle_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", cycle_id)):
+            continue
+        receipt_path = fleet.REPO_ROOT / "var/chat-vibe-refresh/cycles" / cycle_id / "receipt.json"
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(receipt, dict) or receipt.get("cycleId") != cycle_id or receipt.get("verdict") != "PASS":
+            continue
+        resolved = receipt.get("verifyQueueResolved")
+        if (receipt.get("schema") == "awx.chat-patch-verify-cycle.v1" and receipt.get("target") == "main"
+                and isinstance(resolved, dict) and resolved.get("verdict") == "verified"
+                and isinstance(resolved.get("resolvedIds"), list) and row["id"] in resolved["resolvedIds"]):
+            observed.add(row["id"])
+    return sorted(observed)
+
+
+def runtime_completion_request(worker, result, fleet_api):
+    from central_exec_coordinator import canon, CoordError
+    from vibe_chat_autorefresh import packaged_path
+
+    changed = result.get("changedFiles")
+    if not isinstance(changed, list):
+        return None
+    expected = {}
+    for row in changed:
+        path = row.get("path") if isinstance(row, dict) else row
+        if not isinstance(path, str) or not path.strip():
+            return None
+        if not packaged_path(path):
+            continue
+        sha = row.get("sha256") if isinstance(row, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            return None
+        try:
+            canonical = canon(path)
+        except CoordError:
+            return None
+        if canonical in expected and expected[canonical] != sha.lower():
+            return None
+        expected[canonical] = sha.lower()
+    if not expected:
+        return [], []
+    extra = fleet_api._release_extra_args(worker)
+    if not all(flag in extra for flag in ("--run-id", "--claim-gen", "--claim-acquired-at")):
+        return None
+    return sorted(expected), [*extra, "--completed-edit", "--expected-postimages",
+                              json.dumps(expected, separators=(",", ":"), sort_keys=True)]
+
+
+def publish_runtime_completion_detail(worker, store, devin_sub):
+    """Verify completed runtime edit evidence and enqueue central verification, keeping exact ticketId."""
+    from vibe_chat_autorefresh import packaged_path
+    import devin_fleet_orchestrate as fleet
+    from devin_orch_router import unregistered_acceptance
+    allowed = worker.get("allowed_paths") or ()
+    if unregistered_acceptance(worker):
+        return {"ok": False, "status": "unregistered_acceptance", "ticketId": None, "paths": []}
+    if not worker.get("accepted") or not any(packaged_path(p) for p in allowed):
+        return {"ok": True, "status": "not_required", "ticketId": None, "paths": []}
+    receipt = fleet.run_devin_sub(["result", worker["run_id"]], devin_sub)
+    result = receipt.get("result_json") or {}
+    if (receipt.get("ok") is not True or receipt.get("run_id") != worker["run_id"]
+            or receipt.get("accepted") is not True or receipt.get("acceptanceStatus") != "PASS"
+            or result.get("status") not in ("DONE", "PASS")):
+        return {"ok": False, "status": "evidence_failed", "ticketId": None, "paths": []}
+    request = runtime_completion_request(worker, result, fleet)
+    if request is None:
+        return {"ok": False, "status": "completion-proof-unavailable", "ticketId": None, "paths": []}
+    paths, extra = request
+    if not paths:
+        return {"ok": True, "status": "no_runtime_changes", "ticketId": None, "paths": []}
+    args = fleet.coord_argv("enqueue-verify", store, worker["worker"], paths, extra)
+    posted = fleet.run_process(args)
+    status = posted.get("status")
+    ticket = posted.get("ticket") if isinstance(posted.get("ticket"), dict) else {}
+    ticket_id = posted.get("ticketId") or ticket.get("id") or posted.get("id")
+    ok = status in ("enqueued", "ignored") and (status != "enqueued" or bool(ticket_id))
+    return {"ok": ok, "status": status, "ticketId": ticket_id, "paths": paths}
 
 
 def release_terminal_workers(doc, by_id, dry_run, devin_sub, fleet):
     import devin_fleet_parallel_ext as pext
+    from devin_fleet_progress import fleet_status, unregistered_acceptance
     released, still_open = [], []
     store = doc.get("store") or str(fleet.DEFAULT_STORE)
     for w in doc["workers"]:
-        s = by_id.get(w.get("run_id"), {})
+        s = fleet_status(w, by_id.get(w.get("run_id"), {}))
         w["state"], w["accepted"] = s.get("state"), s.get("accepted")
         w["acceptanceStatus"] = s.get("acceptanceStatus")
         w["terminal"] = bool(s.get("terminal"))
         if w["access"] != "edit":
             continue
-        if not w["terminal"]:
+        if not w["terminal"] or unregistered_acceptance(w):
             still_open.append(w["worker"])
             continue
         if w.get("released") in (True, "dry"):

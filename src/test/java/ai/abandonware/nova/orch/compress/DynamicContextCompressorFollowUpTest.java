@@ -70,11 +70,17 @@ class DynamicContextCompressorFollowUpTest {
                 dev.langchain4j.data.document.Metadata.from(java.util.Map.of(
                         "url", "https://postgresql.org/docs/current/mvcc-intro.html",
                         "relation_direction", "REFUTE")));
-        var composed = compressor.composeForPrompt(
+        var properties = new NovaOrchestrationProperties();
+        properties.getRagCompressor().setAblationPressureThreshold(0.0d);
+        var composed = new DynamicContextCompressor(properties).composeForPrompt(
                 "PostgreSQL MVCC 제약 조건",
                 java.util.List.of(dev.langchain4j.rag.content.Content.from(supportSeg),
                         dev.langchain4j.rag.content.Content.from(refuteSeg)),
                 java.util.List.of());
+        assertTrue(composed.decision().activated(), "Exercise active composition, not the threshold bypass");
+        assertEquals(java.util.Set.of("SUPPORT", "REFUTE"), composed.web().stream()
+                .map(item -> item.textSegment().metadata().getString("relation_direction"))
+                .collect(java.util.stream.Collectors.toSet()));
         assertEquals(2, composed.web().size(), "Same-locator SUPPORT and REFUTE relation lanes must not collapse");
     }
 }

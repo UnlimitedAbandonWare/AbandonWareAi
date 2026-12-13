@@ -26,6 +26,26 @@ class ActiveConversationTopicTest {
     private static final long CURRENT = 999;
     private static final String OWNER = "verified-test-owner";
 
+    @Test
+    void preservesARequiredFieldInTheMiddleOfTheOpeningOnTurnTwentyOne() {
+        var history = mock(ChatHistoryService.class);
+        String opening = "Draft the incident handover. " + "Document the handover boundary and checks. ".repeat(10)
+                + "Include mandatory validation field DELTA-751 in the final checklist. "
+                + "List the support duties and escalation steps. ".repeat(9);
+        var messages = new ArrayList<RecentHistoryTurn>();
+        messages.add(user(1, opening));
+        messages.add(user(2, "Change the answer format to a table."));
+        for (long id = 3; id <= 20; id++) messages.add(user(id, "And then?"));
+        when(history.getUserHistoryBefore(SESSION, CURRENT, 64))
+                .thenReturn(Optional.of(new UserHistoryWindow(messages, true)));
+
+        var topic = ActiveConversationTopic.load(history, boundRun(), SESSION, OWNER, true, false, "Tell me more.");
+
+        assertTrue(topic.memory().contains("DELTA-751"));
+        assertTrue(topic.memory().contains("Change the answer format to a table."));
+        assertTrue(topic.memory().contains("List the support duties and escalation steps."));
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {4, 8, 16, 32, 40})
     void retainsOpeningGoalAndLatestConstraintOutsideRecentWindow(int turns) {

@@ -71,7 +71,7 @@ def _positive_int(value: Any) -> int:
     return number if number > 0 else 0
 
 
-def load_process_lease_records(port_lease_dir=None, scope_lease_dir=None) -> dict[str, dict[int, str]]:
+def load_process_lease_records(port_lease_dir=None, scope_lease_dir=None, *, strict=False) -> dict[str, dict[int, str]]:
     """Read active lease ownership without writing lease caches or store state.
 
     Returns separate positive PID and port ownership maps. Each store is read
@@ -86,7 +86,10 @@ def load_process_lease_records(port_lease_dir=None, scope_lease_dir=None) -> dic
         root = REPO_ROOT if scope_lease_dir is None else Path(scope_lease_dir)
         if root.name == "source-edit-locks" and root.parent.name == "__patch_drop__":
             root = root.parent.parent
-        for record in fast_lease_summary(root, use_cache=False)["sourceLeases"]:
+        summary = fast_lease_summary(root, use_cache=False)
+        if strict and summary.get("sourceLeaseCorruptCount"):
+            raise OSError("scope-store-incomplete")
+        for record in summary["sourceLeases"]:
             pid = _positive_int(record.get("ownerProcessId"))
             owner = record.get("role") or record.get("topic")
             if (record.get("status") == "active" and pid and owner
@@ -95,11 +98,12 @@ def load_process_lease_records(port_lease_dir=None, scope_lease_dir=None) -> dic
                 owners["pids"][pid] = owner
     except Exception:
         # An unavailable store must not suppress evidence from the other store.
-        pass
+        if strict:
+            raise OSError("scope-store-unavailable") from None
     try:
         from agent_port_lease import list_port_owners
 
-        for record in list_port_owners(port_lease_dir):
+        for record in list_port_owners(port_lease_dir, strict=strict):
             owner = record.get("owner")
             if not owner:
                 continue
@@ -110,7 +114,8 @@ def load_process_lease_records(port_lease_dir=None, scope_lease_dir=None) -> dic
             if port:
                 owners["ports"][port] = owner
     except Exception:
-        pass
+        if strict:
+            raise OSError("port-store-unavailable") from None
     return owners
 
 
@@ -181,6 +186,13 @@ class ZombieProcessDetector:
         candidates = []
         now_ts = dt.datetime.now().timestamp()
         lease_owners = load_process_lease_owners(self.port_lease_dir, self.scope_lease_dir)
+        # Launchers routinely exit before detached servers. One socket table
+        # per scan also covers dynamically assigned, non-project ports.
+        try:
+            network_owners = {conn.pid for conn in psutil.net_connections(kind="inet")
+                              if conn.pid and conn.status in ("LISTEN", "ESTABLISHED")}
+        except (psutil.Error, OSError):
+            network_owners = None
 
         proc_table: Dict[int, Dict[str, Any]] = {}
         for p in psutil.process_iter(["pid", "name", "ppid", "create_time", "memory_info", "cmdline"]):
@@ -244,17 +256,21 @@ class ZombieProcessDetector:
                 )
 
                 if eval_res["should_cancel"] or is_orphan:
+                    guard = ("network-unknown" if network_owners is None else
+                             "network-active" if pid in network_owners else
+                             "birth-unknown" if not raw_ctime else None)
                     candidates.append({
                         "pid": pid,
                         "name": name,
                         "ppid": ppid,
+                        "create_time": raw_ctime,
                         "is_orphan": is_orphan,
                         "recycled_ppid": recycled_ppid,
                         "alive_seconds": round(alive_seconds, 1),
                         "memory_mb": round(mem_mb, 2),
-                        "zombie_score": eval_res["zombie_score"],
-                        "verdict": eval_res["verdict"],
-                        "cmdline": " ".join(cmdline[:5]),
+                        "zombie_score": 0.0 if guard else eval_res["zombie_score"],
+                        "verdict": guard or eval_res["verdict"],
+                        "guard": guard,
                         **process_lease_tags(pid, lease_owners),
                     })
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
@@ -305,7 +321,7 @@ class ZombieProcessDetector:
                             pname = "UNKNOWN"
 
                     responsive = is_port_responsive(port)
-                    if port == 18180 and responsive:
+                    if responsive:
                         continue
                     if is_whitelisted:
                         continue

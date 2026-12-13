@@ -110,8 +110,9 @@ public class SynthesisService {
 
             JsonNode root = om.readTree(verifiedJson);
 
-            // 3) 異쒖쿂 異붿텧 諛?evidence 湲곕컲 verification_needed 怨꾩궛
-            List<String> sources = extractSources(root);
+            // 3) 출처 추출 및 입력 원문 대조를 통한 verification_needed 계산
+            List<String> rawSources = extractSources(root);
+            List<String> sources = filterGroundedSources(rawSources, rawData);
             int urlCount = countUrlSources(sources);
             double unknownRatio = computeUnknownAttrRatio(root.path("attributes"));
 
@@ -119,13 +120,15 @@ public class SynthesisService {
                     || unknownRatio > Math.max(0.0, maxUnknownAttrRatio);
 
             if (verificationNeeded && rejectVerificationNeeded) {
-                log.info("[AWX2AF2][curation] skip reason=verification_needed urlSourceCount={} sourceCount={} unknownAttrRatio={}",
-                        urlCount, sources.size(), String.format(Locale.ROOT, "%.3f", unknownRatio));
+                log.info("[AWX2AF2][curation] skip reason=verification_needed urlSourceCount={} rawSourceCount={} groundedSourceCount={} unknownAttrRatio={}",
+                        urlCount, rawSources.size(), sources.size(), String.format(Locale.ROOT, "%.3f", unknownRatio));
                 return Optional.empty();
             }
 
-            // 4) JSON??verification ?뚰듃 ?쎌엯 (Downstream: KB indexer => shadow-write)
+            // 4) JSON에 검증된 출처 목록과 verification 메타데이터 반영 (Downstream: KB indexer => shadow-write)
             if (root instanceof ObjectNode obj) {
+                var sanitizedArray = obj.putArray("sources");
+                sources.forEach(sanitizedArray::add);
                 obj.put("verification_needed", verificationNeeded);
                 obj.put("source_count", sources.size());
                 obj.put("source_url_count", urlCount);
@@ -176,6 +179,111 @@ public class SynthesisService {
         } catch (Exception ignore) {
             AgentTraceSuppressions.traceSuppressed("synthesis.isJson", ignore);
             return false;
+        }
+    }
+
+    private static final java.util.regex.Pattern DECLARED_SOURCE_URL_LINE = java.util.regex.Pattern.compile(
+            "^\\s*(?:\\[SOURCE_URL\\]|SOURCE_URL\\s*:|SOURCE\\s*:)\\s*(https?://\\S+)\\s*$",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    private List<String> filterGroundedSources(List<String> modelSources, List<String> rawData) {
+        if (modelSources == null || modelSources.isEmpty() || rawData == null || rawData.isEmpty()) {
+            return List.of();
+        }
+        Set<String> groundedUrls = extractGroundedUrls(rawData);
+        List<String> grounded = new ArrayList<>();
+        for (String candidate : modelSources) {
+            if (candidate == null || candidate.isBlank()) {
+                continue;
+            }
+            if (!looksLikeUrl(candidate)) {
+                grounded.add(candidate);
+                continue;
+            }
+            String norm = normalizeGroundedUrl(candidate);
+            if (!norm.isEmpty() && groundedUrls.contains(norm)) {
+                grounded.add(candidate.trim());
+            }
+        }
+        return grounded;
+    }
+
+    private static Set<String> extractGroundedUrls(List<String> rawData) {
+        Set<String> urls = new LinkedHashSet<>();
+        for (String row : rawData) {
+            if (row == null || row.isBlank()) continue;
+            // Ground only the leading source header before [TITLE]/[BODY]/prose so body lines cannot inject sources.
+            for (String line : row.split("\\R")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                var matcher = DECLARED_SOURCE_URL_LINE.matcher(trimmed);
+                if (matcher.matches()) {
+                    String norm = normalizeGroundedUrl(matcher.group(1));
+                    if (!norm.isEmpty()) {
+                        urls.add(norm);
+                    }
+                    break;
+                }
+                if (trimmed.regionMatches(true, 0, "[TITLE]", 0, "[TITLE]".length())) {
+                    continue;
+                }
+                break;
+            }
+        }
+        return urls;
+    }
+
+    private static String normalizeGroundedUrl(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim();
+        try {
+            java.net.URI uri = java.net.URI.create(cleaned);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isBlank() || uri.getRawUserInfo() != null) {
+                return "";
+            }
+            String schemeLower = scheme.toLowerCase(Locale.ROOT);
+            if (!"http".equals(schemeLower) && !"https".equals(schemeLower)) {
+                return "";
+            }
+            String hostLower = host.toLowerCase(Locale.ROOT);
+            if (!hostLower.contains(".") || hostLower.matches("[0-9.]+") || hostLower.contains(":")
+                    || "localhost".equals(hostLower) || hostLower.endsWith(".localhost")
+                    || hostLower.endsWith(".local") || hostLower.endsWith(".internal")) {
+                return "";
+            }
+            // Match RagEvidenceAttributionService: reject SPA hash-router identifiers (#/, #!) and keep distinct fragments.
+            String fragment = uri.getFragment();
+            String rawFragment = uri.getRawFragment();
+            if ((fragment != null && (fragment.startsWith("/") || fragment.startsWith("!")))
+                    || (rawFragment != null && (rawFragment.startsWith("/") || rawFragment.startsWith("!")))) {
+                return "";
+            }
+            int port = uri.getPort();
+            boolean defaultPort = (port <= 0)
+                    || ("http".equals(schemeLower) && port == 80)
+                    || ("https".equals(schemeLower) && port == 443);
+            String rawPath = uri.getRawPath();
+            String path = rawPath == null ? "" : rawPath;
+            String query = uri.getRawQuery();
+            StringBuilder normalized = new StringBuilder();
+            normalized.append(schemeLower).append("://").append(hostLower);
+            if (!defaultPort) {
+                normalized.append(':').append(port);
+            }
+            normalized.append(path);
+            if (query != null) {
+                normalized.append('?').append(query);
+            }
+            if (rawFragment != null) {
+                normalized.append('#').append(rawFragment);
+            }
+            return normalized.toString();
+        } catch (IllegalArgumentException invalid) {
+            return "";
         }
     }
 

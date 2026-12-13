@@ -385,6 +385,37 @@ class CentralExecCoordinatorTests(unittest.TestCase):
         rel = self.run_cli("release-port-auth", "--worker", "coord-live")
         self.assertEqual(rel.returncode, 0, rel.stdout)
 
+    def test_release_by_id_verifies_optional_binding_and_nested_fleet_lookup(self):
+        c1 = self.run_cli("claim-edit", "--worker", "w-nested", "--run-id", "run-gen1",
+                          "--task-id", "t1", "--path", "n/a.py")
+        self.assertEqual(c1.returncode, 0, c1.stdout)
+        claim = self.body(c1)["claim"]
+        bad = self.run_cli("release", "--id", claim["id"], "--run-id", "stale-run")
+        self.assertEqual(bad.returncode, 3, bad.stdout)
+        self.assertEqual(self.body(bad)["reason"], "claim-run-id-mismatch")
+        ok = self.run_cli("release", "--id", claim["id"], "--worker", "w-nested",
+                          "--run-id", "run-gen1", "--claim-gen", str(claim["generation"]))
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+
+        unbound = self.run_cli("claim-edit", "--worker", "w-unbound-rel", "--path", "n/u.py")
+        self.assertEqual(unbound.returncode, 0, unbound.stdout)
+        u_claim = self.body(unbound)["claim"]
+        bad_unbound = self.run_cli("release", "--id", u_claim["id"], "--run-id", "r-stale")
+        self.assertEqual(bad_unbound.returncode, 3, bad_unbound.stdout)
+        self.assertEqual(self.body(bad_unbound)["reason"], "claim-run-id-mismatch")
+        rel_unbound = self.run_cli("release", "--id", u_claim["id"])
+        self.assertEqual(rel_unbound.returncode, 0, rel_unbound.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            nested_dir = Path(td) / "devin-fleet" / "wave1"
+            nested_dir.mkdir(parents=True, exist_ok=True)
+            (nested_dir / "wave1.fleet-progress.json").write_text(
+                json.dumps({"jobs": {"j1": {"run_id": "20261209-100000-nested-111111", "state": "DONE"}}}),
+                encoding="utf-8",
+            )
+            obs = coord.fleet_run_lookup(Path(td) / "devin-fleet")
+            self.assertEqual(obs({"runId": "20261209-100000-nested-111111"}), "DONE")
+
 
 if __name__ == "__main__":
     unittest.main()

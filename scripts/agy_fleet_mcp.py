@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import os
@@ -23,7 +24,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 COCKPIT_MAX_BYTES = 1400
 TOOLS_SUB = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools" / "devin-sub"
 
-for _p in (str(SCRIPTS_DIR), str(TOOLS_SUB)):
+for _p in (str(ROOT), str(SCRIPTS_DIR), str(TOOLS_SUB)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -39,10 +40,20 @@ else:
     from codex_turn_start_cli import render_for_codemode
 
 _mcp_sdk_path = os.environ.get("AWX_MCP_SDK_V2_PATH")
+_using_sdk_v2 = False
 if _mcp_sdk_path:
-    # Only this bridge loads v2. Subprocesses still use the base Python environment.
+    # Prefer v2 when readable; sandboxed tokens fall back to base venv MCP on ACL/import failure.
     sys.path.insert(0, _mcp_sdk_path)
-    from mcp.server.mcpserver import MCPServer as FastMCP
+    try:
+        from mcp.server.mcpserver import MCPServer as FastMCP
+        _using_sdk_v2 = True
+    except (ImportError, PermissionError, OSError):
+        while _mcp_sdk_path in sys.path:
+            sys.path.remove(_mcp_sdk_path)
+        for mod_name in list(sys.modules):
+            if mod_name == "mcp" or mod_name.startswith("mcp.") or mod_name == "typing_extensions":
+                sys.modules.pop(mod_name, None)
+        from mcp.server.fastmcp import FastMCP
 else:
     from mcp.server.fastmcp import FastMCP
 
@@ -55,7 +66,7 @@ mcp = FastMCP("agy_fleet")
 _MODULE_MTIMES: dict[str, int] = {}
 _CORE_SHA256: str = ""
 _CORE_RELOAD_ERROR: str = ""
-_tool_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agy-mcp") if _mcp_sdk_path else None
+_tool_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agy-mcp") if _using_sdk_v2 else None
 
 
 def _register_tool(handler):
@@ -117,7 +128,6 @@ def _refresh_modules() -> None:
             _CORE_RELOAD_ERROR = f"core_unreadable:{type(exc).__name__}"
             return
         if cur_sha != _CORE_SHA256 or _CORE_RELOAD_ERROR:
-            import importlib.util
             spec = importlib.util.spec_from_file_location("agy_fleet_mcp_core", core_file)
             if spec is None or spec.loader is None:
                 _CORE_RELOAD_ERROR = "core_spec_unavailable"
@@ -188,18 +198,29 @@ def _run_script(
 
 
 def _coord_summary() -> dict[str, Any]:
-    store = coord.Store(ROOT / "var" / "central-coord")
-    doc = coord.read_status(store, read_only=True)
-    claims = doc.get("claims") or []
-    vqueue = doc.get("verifyQueue") or []
-    pending_vq = [t for t in vqueue if t.get("state") == "pending"]
-    return {
-        "activeClaims": len(claims),
-        "claimWorkers": [c.get("worker") for c in claims[:8]],
-        "verifyQueue": len(pending_vq),
-        "verifyTotal": len(vqueue),
-        "portAuth": doc.get("portAuth"),
-    }
+    try:
+        store = coord.Store(ROOT / "var" / "central-coord")
+        doc = coord.read_status(store, read_only=True)
+        claims = doc.get("claims") or []
+        vqueue = doc.get("verifyQueue") or []
+        pending_vq = [t for t in vqueue if t.get("state") == "pending"]
+        return {
+            "activeClaims": len(claims),
+            "claimWorkers": [c.get("worker") for c in claims[:8]],
+            "verifyQueue": len(pending_vq),
+            "verifyTotal": len(vqueue),
+            "portAuth": doc.get("portAuth"),
+        }
+    except Exception as exc:
+        return {
+            "activeClaims": 0,
+            "claimWorkers": [],
+            "verifyQueue": 0,
+            "verifyTotal": 0,
+            "portAuth": None,
+            "degraded": True,
+            "degradedReason": type(exc).__name__,
+        }
 
 
 def _wire_bytes(packet: dict[str, Any]) -> int:
@@ -227,15 +248,18 @@ def _eye_dispatch_from_selector(selector: str, check_live: bool = False, cap_byt
     if view == "delta" and arg and not (arg.isascii() and arg.isdigit() and len(arg) <= 12):
         return {"ok": False, "error": "invalid_eye_delta_seq"}
     seq_num = int(arg) if view == "delta" and arg.isdigit() else 0
-    res = query_eye(
-        view,
-        target_id="" if (port_num or seq_num) else arg,
-        port=port_num,
-        since_seq=seq_num,
-        force_refresh=bool(check_live),
-        cap_bytes=max(800, min(8000, int(cap_bytes))),
-        repo_root=ROOT,
-    )
+    try:
+        res = query_eye(
+            view,
+            target_id="" if (port_num or seq_num) else arg,
+            port=port_num,
+            since_seq=seq_num,
+            force_refresh=bool(check_live),
+            cap_bytes=max(800, min(8000, int(cap_bytes))),
+            repo_root=ROOT,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"eye_unavailable:{type(exc).__name__}", "failureClass": "STATE_DRIFT"}
     while _wire_bytes(res) > cap_bytes and isinstance(res.get("logicalRuntimes"), list) and res["logicalRuntimes"]:
         res["logicalRuntimes"] = res["logicalRuntimes"][:-1]
     return res
@@ -255,13 +279,36 @@ def _campaign_dispatch_from_selector(selector: str) -> dict[str, Any] | None:
         return {"ok": False, "error": f"campaign_unavailable:{type(exc).__name__}"}
 
 
+def _mutual_vision_dispatch_from_selector(
+    selector: str, target_paths: str = "", cap_bytes: int = 1360,
+) -> dict[str, Any] | None:
+    """Route 'vision:*' and 'alloc:*' selectors to scripts.orch.mutual_vision."""
+    raw = str(selector or "").strip().lower()
+    if not (raw == "vision" or raw.startswith("vision:") or raw == "alloc" or raw.startswith("alloc:")):
+        return None
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from scripts.orch.mutual_vision import dispatch_mutual_vision_selector
+
+        return dispatch_mutual_vision_selector(
+            selector, ROOT, target_paths=target_paths, cap_bytes=max(480, min(6000, int(cap_bytes))),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"mutual_vision_unavailable:{type(exc).__name__}"}
+
+
 @_register_tool
 def agy_turn_cockpit(focus: str = "", target_paths: str = "", check_live: bool = False) -> dict[str, Any]:
-    """Return a <1.4KB cockpit packet including optional scoped Git experience (or 'eye:<view>' / 'campaign:<id>' / 'continuity:<binding>')."""
+    """Return a <1.4KB cockpit packet including optional scoped Git experience (or 'eye:<view>' / 'campaign:<id>' / 'continuity:<binding>' / 'vision:<persp>' / 'alloc:recommend')."""
     _refresh_modules()
-    cont_res = mcp_core.dispatch_continuity_selector(focus, ROOT, cap_bytes=COCKPIT_MAX_BYTES - 40)
+    cont_res = mcp_core.dispatch_continuity_selector(focus, ROOT, cap_bytes=COCKPIT_MAX_BYTES - 40,
+                                                  target_paths=target_paths)
     if cont_res is not None:
         return cont_res
+    vis_res = _mutual_vision_dispatch_from_selector(focus, target_paths=target_paths, cap_bytes=COCKPIT_MAX_BYTES - 40)
+    if vis_res is not None:
+        return vis_res
     camp_res = _campaign_dispatch_from_selector(focus)
     if camp_res is not None:
         return camp_res
@@ -377,7 +424,7 @@ def agy_fleet_launch(
     sol_review_task: str = "",
     handoff_only: bool | None = None,
     auto_sol_fallback: bool = False,
-    max_sol_fallback: int = 2,
+    max_sol_fallback: int = 1,
     worktree_root: str = "",
     execution_owner: str = "",
 ) -> dict[str, Any]:
@@ -513,6 +560,9 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
     camp_res = _campaign_dispatch_from_selector(manifest_path)
     if camp_res is not None:
         return camp_res
+    vis_res = _mutual_vision_dispatch_from_selector(manifest_path, cap_bytes=2400 if compact else 6000)
+    if vis_res is not None:
+        return vis_res
     eye_res = _eye_dispatch_from_selector(manifest_path, check_live=not compact, cap_bytes=2400 if compact else 6000)
     if eye_res is not None:
         return eye_res
@@ -539,19 +589,24 @@ def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool 
                     return sup_helper.project_progress_manifest_digest(m_path, decision_since=decision_since, document=doc)
                 return _commander_digest(m_path, doc)
             return _progress_digest(progress.report(m_path, doc))
-        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError):
             return {"ok": False, "reason": "progress-manifest-unreadable"}
-    with contextlib.redirect_stdout(io.StringIO()):
-        tri = rebalancer.inspect_fleet(m_path, stall_sec=float(stall_sec))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            tri = rebalancer.inspect_fleet(m_path, stall_sec=float(stall_sec))
+    except Exception as exc:
+        return {"ok": False, "reason": f"inspect_fleet_error:{type(exc).__name__}", "failureClass": "STATE_DRIFT"}
+    if not isinstance(tri, dict):
+        return {"ok": False, "reason": "inspect_fleet_invalid_result", "failureClass": "IMPL_DEFECT"}
     items = tri.get("items") or []
     if compact:
-        items = [it for it in items if it.get("action") not in {"KEEP_ACCEPTED", "WAIT_IN_FLIGHT"}]
+        items = [it for it in items if isinstance(it, dict) and it.get("action") not in {"KEEP_ACCEPTED", "WAIT_IN_FLIGHT"}]
     response = {
-        "ok": tri["ok"],
+        "ok": bool(tri.get("ok", False)),
         "reason": tri.get("reason"),
         "fleetId": tri.get("fleetId"),
         "counts": tri.get("counts", {}),
-        "allTerminal": tri["allTerminal"],
+        "allTerminal": bool(tri.get("allTerminal", False)),
         "actionCounts": tri.get("actionCounts", {}),
         "attentionItems": items[:15],
         "omittedAttentionItems": max(0, len(items) - 15),
@@ -571,7 +626,7 @@ def agy_fleet_rebalance(
     max_verify: int = 8,
     stall_sec: float = 300.0,
     sol_fallback: bool = False,
-    max_sol_fallback: int = 2,
+    max_sol_fallback: int = 1,
 ) -> dict[str, Any]:
     """Verify unconfirmed DONE runs, compact+respawn stalled Devin workers, and optionally execute SOL 6.2 fallback."""
     m_path = _resolve_repo_path(manifest_path)

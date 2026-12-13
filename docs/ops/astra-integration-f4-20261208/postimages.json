@@ -1,0 +1,21 @@
+{
+  "baseJarSha256": "42b6233b4ede4b3189476183e5b11d7561897313878032cdaf59c144084a3a4d",
+  "baseSourceSha256": "3974378ef8dfe499007c7862a190249409a1afcbca3c7b3e120e10ea241ef8c7",
+  "files": {
+    "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+      "before": "e7bc3d1bf93c3998a6163919e3ec021e03875e14e3cfe9f88d7cec5fbb883835",
+      "after": "44fd130fec61a23baa0742c73d05896a4a06732bcfad2500a238747486c75aab"
+    },
+    "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+      "before": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f",
+      "after": "4407acb9e9ab06b8c774fea838b72dbd827cc24bdc8bc71ec8d266563ddffae5"
+    },
+    "src/test/java/com/example/lms/service/rag/handler/SeededGraphAlternateProjectionTest.java": {
+      "before": null,
+      "after": "d511bdc28cdaf28c834500dc3f3593f7170b21c7042996624de4887e484802f1"
+    }
+  },
+  "focusedSelectors": [
+    "com.example.lms.service.rag.handler.SeededGraphAlternateProjectionTest"
+  ]
+}

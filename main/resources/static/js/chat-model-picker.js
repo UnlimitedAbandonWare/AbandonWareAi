@@ -1,6 +1,7 @@
 /* Model choices are server-owned; browser preferences never grant availability. */
 (function (root) {
   const PAGE = 80;
+  const CATALOG_TIMEOUT_MS = 8000;
   const SOL_MODEL_ORDER = ["gpt-6.2-sol", "gpt-6.1-sol"];
   const loopbackHosts = ["127.0.0.1", "localhost", "[::1]"];
   const recoveryReasons = {
@@ -623,8 +624,12 @@
       setCatalogStatus("설치 모델과 연결 상태 확인 중…");
       select.dataset.awxModelCatalogHydrated = "false";
       doc.dispatchEvent(new CustomEvent("chat:model-catalog", { detail: { ready: false } }));
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), CATALOG_TIMEOUT_MS);
       try {
-        const response = await fetchImpl("/api/chat/models" + (discover ? "?discover=true" : ""), { credentials: "same-origin", cache: "no-store" });
+        const response = await fetchImpl("/api/chat/models" + (discover ? "?discover=true" : ""), {
+          credentials: "same-origin", cache: "no-store", signal: controller.signal
+        });
         if (context !== connectionContextEpoch) return { ok: false };
         if ([401, 403, 429].includes(response.status)) terminalCatalogStatus = response.status;
         if (!current()) return { ok: false };
@@ -691,6 +696,7 @@
         if (terminalCatalogStatus) render();
         return { ok: false, status: terminalCatalogStatus };
       } finally {
+        clearTimeout(deadline);
         if (ticket === catalogTicket) catalogInFlight = false;
       }
     }

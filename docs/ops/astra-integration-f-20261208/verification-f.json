@@ -1,0 +1,112 @@
+{
+  "candidate": "F",
+  "sha256": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+  "base": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "passed": 11,
+  "total": 12,
+  "criteria": [
+    {
+      "id": 1,
+      "check": "기준 커밋과 봉인본",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/build-proof/release/seal.json",
+      "sha256": "9cb606fa0e90b97d7705ca5b0fac8a2933e8e9253db93eb079be30b795f37a91"
+    },
+    {
+      "id": 2,
+      "check": "기존 패치와 후속 변경의 지문",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/preservation.json",
+      "sha256": "02057ffa54d4d15c47a67ec52a2c040384e6f98c6365fbdf17e3b87239c33fb7"
+    },
+    {
+      "id": 3,
+      "check": "구성요소별 실제 호출 경로",
+      "status": "PASS",
+      "evidence": "docs/ops/astra-integration-f-20261208/REPORT.ko.md",
+      "sha256": "6ae8ed8e4928a5aa6e3777e579958c19447cb9beea6b612758ea632f22efb431"
+    },
+    {
+      "id": 4,
+      "check": "실제 SOL의 주장·인용·이력 연결",
+      "status": "PARTIAL",
+      "evidence": "var/astra-integration-f-20261208/independent/f-307-independent.json",
+      "sha256": "fd5553eaba40efcec340c5bb260dc92539e5982b3148342a6f40a137f64a28a0"
+    },
+    {
+      "id": 5,
+      "check": "검색 깊이 및 앵커 기본값과 품질 대조",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/retrieval/packaged-e-f-comparison.json",
+      "sha256": "30389d1cd28dcb7831157ac650ae87902d5992f502067e72b51f379e209fb713"
+    },
+    {
+      "id": 6,
+      "check": "일반 사용자 두 계정의 격리 및 제한된 원격 근거",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/build-proof/accounts-held/acceptance.json",
+      "sha256": "ebecb66434d60bc0f36038a911b37e03eca58aa3a923674d3fc4834813d8502d"
+    },
+    {
+      "id": 7,
+      "check": "지정 모델과 공급자 제한 구분",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/live/actual/receipt-307.md",
+      "sha256": "0d1b9196844a2e40c518c37c29524813878a6ce0e26e140ba132c12c785d6ed0"
+    },
+    {
+      "id": 8,
+      "check": "지정한 748개 테스트 및 독립 빌드",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/build-proof/packaged-junit/exact-all-45-receipt.json",
+      "sha256": "72d6d676998524d47d18e4ebdf47064720ab4f33867ef3da4539564d642c4d16"
+    },
+    {
+      "id": 9,
+      "check": "통합 패치 정·역방향 대조",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/independent/verified-integration-patch.json",
+      "sha256": "7e58aa46508c85acc22067d075c4bc55149f63877b03e7a224e47b950e6b5a87"
+    },
+    {
+      "id": 10,
+      "check": "수정자와 분리한 검수",
+      "status": "PASS_SCOPED",
+      "evidence": "var/astra-integration-f-20261208/independent/candidate-f-independent.json",
+      "sha256": "a264a255b2eb94a480376f5824a17f2b6ff1ba99f6c998329c55154cfd5bc3dc"
+    },
+    {
+      "id": 11,
+      "check": "후보 단위 수락 판정",
+      "status": "PASS",
+      "evidence": "var/astra-integration-f-20261208/independent/REVIEW.ko.md",
+      "sha256": "40c484196616e7d8c16bb1ea429381980eba79d3f4611bf8c5ddbc86bcf03d44"
+    },
+    {
+      "id": 12,
+      "check": "재현 환경과 영수증 묶음",
+      "status": "PASS_SCOPED",
+      "evidence": "docs/ops/astra-integration-f-20261208/detached-build.json",
+      "sha256": "20f91b725ec20e0d65ffee433de838b1c976b4c96c342ad08d2e37748deae632"
+    }
+  ],
+  "tests": {
+    "gradleExit": 0,
+    "sealedJUnitExit": 0,
+    "suites": 45,
+    "counts": {
+      "tests": 748,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "entireRepository": "NOT_RUN"
+  },
+  "officialModel": {
+    "requestHash": "70dc7fbab99b0a2e08b6257759b7b805843f8429ddb44295ffc506f36ed1cb89",
+    "result": "HOLD_EXACT_GRAPH_END_TO_END"
+  },
+  "hostedAdapter": "B_REMOTE_SYNTHETIC_ONLY",
+  "hostedBrowserOnF": "NOT_RUN",
+  "productionPromotion": "HOLD"
+}

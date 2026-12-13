@@ -432,6 +432,27 @@ class BriefCase(unittest.TestCase):
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
         payload = json.loads(r.stdout)
         self.assertIn("verdict", payload)
+        self.assertEqual(payload["guardrail"]["status"], "skipped")
+
+    def test_guardrail_escalates_conflict_brief_to_warn(self):
+        cfg = self.repo / "configs"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "conditional-guardrail-patterns.json").write_text(
+            (ROOT / "configs" / "conditional-guardrail-patterns.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (self.repo / "AGENTS.md").write_text("Groq API is retired\nDuckDuckGo is retired\n", encoding="utf-8")
+        bad = GOOD_BRIEF.replace(
+            "- WP1: ChatWorkflow.java 최소 수정.",
+            "- WP1: ChatWorkflow.java 최소 수정.\n- Dense 기본값을 끄고 BM25 동일 가중치 RRF로 즉시 전환하라.",
+        )
+        r = self.run_check(bad, "--no-lease", "--json")
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["verdict"], "WARN")
+        self.assertEqual(payload["guardrail"]["status"], "evaluated")
+        self.assertEqual(payload["guardrail"]["verdictCode"], "PROPOSE_ALTERNATIVE")
+        self.assertIn("GUARDRAIL_PROPOSE_ALTERNATIVE", payload["action"])
 
 
 if __name__ == "__main__":

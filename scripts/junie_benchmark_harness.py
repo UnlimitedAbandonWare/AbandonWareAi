@@ -265,7 +265,7 @@ def run_benchmark(
         })
 
     comparison = [
-        {"agent": "Devin (swe-2-1-max)", "role": "Complex multi-file implementation & independent ops", "cost": "Free until 2026-12-09 17:00 KST", "maxConcurrency": 20},
+        {"agent": "Devin (swe-2-1-max)", "role": "Complex multi-file implementation & independent ops", "cost": "Standard Desktop/CLI Free on eligible Pro/Max/Teams; verify current account", "maxConcurrency": 20},
         {"agent": "SOL 6.2 (gpt-6.2-sol ultra)", "role": "Architecture, root-cause, dual cross-verification", "cost": "ChatGPT OAuth", "maxConcurrency": 2},
         {"agent": "Junie Lite (junie-lite)", "role": "Simple/medium edits, tests, bug/UI tweaks, overflow", "cost": "Free (JetBrains acct, recheck 2026-12-31)", "maxConcurrency": max_verified_conc or 1},
     ]

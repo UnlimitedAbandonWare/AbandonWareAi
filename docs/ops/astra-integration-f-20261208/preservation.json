@@ -1,0 +1,176 @@
+{
+  "base": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "initialPatchedPaths": 17,
+  "compiledOrTestSourcesComparedWithF": 24,
+  "paths": {
+    "README.md": {
+      "initialVerifiedPostimage": "4cad1d20007a4ec335dd5c976a1f50d939882ad80dfff1ab422fefa14e511e7d",
+      "inFBuildManifest": false,
+      "observed": "9adbd59075668ae1868f585898cf875ff935266578bfb6a9de472ce045c8d5c4",
+      "matchesPredecessor": false
+    },
+    "main/java/com/example/lms/agent/roster/MultiAgentController.java": {
+      "initialVerifiedPostimage": "b327cd8718896922ed810989d3e7f063f695d42b9f83025ed2b4047d307e2335",
+      "inFBuildManifest": true,
+      "observed": "b327cd8718896922ed810989d3e7f063f695d42b9f83025ed2b4047d307e2335",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/agent/roster/MultiAgentRunService.java": {
+      "initialVerifiedPostimage": "8bf9982a5bdc17339e35b8e3c31e91b04eae040fdd8247234684083c3e03ea08",
+      "inFBuildManifest": true,
+      "observed": "8bf9982a5bdc17339e35b8e3c31e91b04eae040fdd8247234684083c3e03ea08",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/agent/roster/PromptAgent.java": {
+      "initialVerifiedPostimage": "3676b5550f00a69dbd30e8a008f314d45aad7b5a813ab994dec726343f9f9e40",
+      "inFBuildManifest": true,
+      "observed": "3676b5550f00a69dbd30e8a008f314d45aad7b5a813ab994dec726343f9f9e40",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/gptsearch/decision/SearchDecisionService.java": {
+      "initialVerifiedPostimage": "83b2def301157e4f2f425d271f0248ee236c470c264a9789910001821c2f2101",
+      "inFBuildManifest": true,
+      "observed": "83b2def301157e4f2f425d271f0248ee236c470c264a9789910001821c2f2101",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/ChatPromptContextStep.java": {
+      "initialVerifiedPostimage": "55a9dd6c10e0731d245947fbf39c2c6c113679b3f46f72c57b289d25e4705172",
+      "inFBuildManifest": true,
+      "observed": "55a9dd6c10e0731d245947fbf39c2c6c113679b3f46f72c57b289d25e4705172",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/ChatWebRetrievalStep.java": {
+      "initialVerifiedPostimage": "709253e96be5334e5aba474352835a78fc76a9212acd17a95b712e1329b1e4bf",
+      "inFBuildManifest": true,
+      "observed": "709253e96be5334e5aba474352835a78fc76a9212acd17a95b712e1329b1e4bf",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/ChatWorkflow.java": {
+      "initialVerifiedPostimage": "289f84560d4b3d36c57613ea556f3a9f418dc4f1bc420dad29a23fa389c7c882",
+      "CToEPostimage": "941e61d8dd0f76533a5af8b725b450651304a3097875b61e1407abebb70c7535",
+      "inFBuildManifest": true,
+      "observed": "941e61d8dd0f76533a5af8b725b450651304a3097875b61e1407abebb70c7535",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/trace/SafeRedactor.java": {
+      "initialVerifiedPostimage": "ff19812b3e93419060c9953e0515aa82174d249d57582addd95bcca62a8955b3",
+      "inFBuildManifest": true,
+      "observed": "ff19812b3e93419060c9953e0515aa82174d249d57582addd95bcca62a8955b3",
+      "matchesPredecessor": true
+    },
+    "scripts/rag_eval/hard_negative_mine.py": {
+      "initialVerifiedPostimage": "d9d6cac5d0d8ee3b70e9e66147087d483ec4ce8e795c7ae7a42ad42e142373a5",
+      "inFBuildManifest": false,
+      "observed": "d9d6cac5d0d8ee3b70e9e66147087d483ec4ce8e795c7ae7a42ad42e142373a5",
+      "matchesPredecessor": true
+    },
+    "scripts/rag_eval/hn_report.py": {
+      "initialVerifiedPostimage": "b1d67ecf0ddde2b5e9da90ce6333833e6f76abae67f9676d5052e6f630b1103e",
+      "inFBuildManifest": false,
+      "observed": "b1d67ecf0ddde2b5e9da90ce6333833e6f76abae67f9676d5052e6f630b1103e",
+      "matchesPredecessor": true
+    },
+    "scripts/rag_eval/test_hard_negative.py": {
+      "initialVerifiedPostimage": "f022c03172e33acf5b5a5d9dae48df7227d565a1773c110c003e63f5c3a44e7d",
+      "inFBuildManifest": false,
+      "observed": "f022c03172e33acf5b5a5d9dae48df7227d565a1773c110c003e63f5c3a44e7d",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/agent/roster/MultiAgentControllerTest.java": {
+      "initialVerifiedPostimage": "8fb647e2140eb2f943356fc1c15b7b5bf1ee56cff1f112601af731528ce0ae5c",
+      "inFBuildManifest": true,
+      "observed": "8fb647e2140eb2f943356fc1c15b7b5bf1ee56cff1f112601af731528ce0ae5c",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/gptsearch/decision/DynamicRagRouteSafetyContractTest.java": {
+      "initialVerifiedPostimage": "2f0d7c7b89952079e5ac6cf2b3e7fbfba6e7d72a5ccbaf6980fef9438d452199",
+      "inFBuildManifest": true,
+      "observed": "2f0d7c7b89952079e5ac6cf2b3e7fbfba6e7d72a5ccbaf6980fef9438d452199",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/service/ChatPromptContextStepTest.java": {
+      "initialVerifiedPostimage": "0f12e5289572e6401a59b72c2436923eda36c3d60c47df7bc42695165634a39f",
+      "inFBuildManifest": true,
+      "observed": "0f12e5289572e6401a59b72c2436923eda36c3d60c47df7bc42695165634a39f",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/service/DynamicRagEndToEndMatrixTest.java": {
+      "initialVerifiedPostimage": "5a87e3e442de221ff0d87182d142c2676b47e73834f656be14fa357c1031624b",
+      "inFBuildManifest": true,
+      "observed": "5a87e3e442de221ff0d87182d142c2676b47e73834f656be14fa357c1031624b",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/trace/SafeRedactorCheckpointSerializationTest.java": {
+      "initialVerifiedPostimage": "f28d1420b3fad26a4a5ad5dca75780802394761dbed48b29eebc74d52c3d9682",
+      "inFBuildManifest": true,
+      "observed": "f28d1420b3fad26a4a5ad5dca75780802394761dbed48b29eebc74d52c3d9682",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/gptsearch/decision/ConstraintBasedDynamicRoutingTest.java": {
+      "CToEPostimage": "90a9867d05e1396b0fef4189d282a792e3c3087293989682c7ab8866e67690ef",
+      "inFBuildManifest": true,
+      "observed": "90a9867d05e1396b0fef4189d282a792e3c3087293989682c7ab8866e67690ef",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/service/ChatRagOnlyRetrievalStepTest.java": {
+      "CToEPostimage": "29da9b2d1578fc81ac068941769e3381ec0517a881d53ffd62012cd3a4506b48",
+      "inFBuildManifest": true,
+      "observed": "29da9b2d1578fc81ac068941769e3381ec0517a881d53ffd62012cd3a4506b48",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+      "CToEPostimage": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d",
+      "inFBuildManifest": true,
+      "observed": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+      "CToEPostimage": "521b49c48074a0e979fe0fd914e50517750ca70f6324ac9cf8096b7795e8f470",
+      "inFBuildManifest": true,
+      "observed": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95",
+      "matchesPredecessor": false
+    },
+    "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+      "CToEPostimage": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f",
+      "inFBuildManifest": true,
+      "observed": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+      "CToEPostimage": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241",
+      "inFBuildManifest": true,
+      "observed": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+      "CToEPostimage": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0",
+      "inFBuildManifest": true,
+      "observed": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+      "CToEPostimage": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258",
+      "inFBuildManifest": true,
+      "observed": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+      "CToEPostimage": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4",
+      "inFBuildManifest": true,
+      "observed": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4",
+      "matchesPredecessor": true
+    },
+    "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+      "CToEPostimage": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1",
+      "inFBuildManifest": true,
+      "observed": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1",
+      "matchesPredecessor": true
+    },
+    "src/test/java/com/example/lms/service/ChatInitialEvidencePipelineTest.java": {
+      "CToEPostimage": "904c0c4ba43bf14ecf367b48ef6c5770272d1dc6d702a047aac6245ad48a7f81",
+      "inFBuildManifest": true,
+      "observed": "904c0c4ba43bf14ecf367b48ef6c5770272d1dc6d702a047aac6245ad48a7f81",
+      "matchesPredecessor": true
+    }
+  }
+}

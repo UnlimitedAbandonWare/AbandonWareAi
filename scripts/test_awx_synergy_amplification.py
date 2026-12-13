@@ -75,6 +75,10 @@ class AutoTriggerEngineTests(unittest.TestCase):
 
         r5b = ate.evaluate_trigger("Devin 워커 context_pollution 무한 루프 멈춤 재배정", root=REPO_ROOT, client="agy")
         self.assertIn("agent_failure_rebalance", r5b["scenarios"])
+        r5c = ate.evaluate_trigger("Devin failed, 여부 확인", root=REPO_ROOT, client="agy")
+        self.assertIn("agent_failure_rebalance", r5c["scenarios"])
+        r5d = ate.evaluate_trigger("Devin failed 여부 확인", root=REPO_ROOT, client="agy")
+        self.assertIn("agent_failure_rebalance", r5d["scenarios"])
 
         # 7: Multi-wave campaign allocation + policy port-phrase non-false-positive + conditional gates
         r7 = ate.evaluate_trigger(
@@ -475,6 +479,61 @@ class BootDoctorFaultDrillsAndQuantifierTests(unittest.TestCase):
         line_both = ctsc.env_line({"state": "degraded", "downServices": ["B"], "heldServices": ["A"]})
         self.assertIn("down=B", line_both)
         self.assertIn("held=A(no-retry)", line_both)
+
+    def test_multiwave_hypothetical_clause_client_continuity_and_knowledge_fallback(self):
+        # Hypothetical planning phrasing must not trigger false agent_failure_rebalance or codex compaction on AGY
+        r_agy = ate.evaluate_trigger(
+            "SOL 6.2 5개와 Devin 20개를 유동적으로 재배정하라. 도구 실패 이후 연결되지 않는 경우, 세션 종료 이후 인계를 조사하라.",
+            root=REPO_ROOT,
+            client="agy",
+        )
+        self.assertEqual(r_agy["primarySkill"], "demo1-agy-fleet-commander")
+        self.assertNotIn("agent_failure_rebalance", r_agy["scenarios"])
+        self.assertIn("agy_turn_cockpit", r_agy["recommendedCommands"][0])
+        self.assertLessEqual(len(r_agy["hookHint"].encode("utf-8")), ate.MAX_HOOK_BYTES)
+
+        r_codex = ate.evaluate_trigger(
+            "SOL 6.2 5개와 Devin 20개를 유동적으로 재배정하라. 세션 종료 후 이어서 확인하라.",
+            root=REPO_ROOT,
+            client="codex",
+        )
+        self.assertEqual(r_codex["primarySkill"], "demo1-swe21-sol-orchestrator")
+        self.assertNotIn("agent_failure_rebalance", r_codex["scenarios"])
+
+        # Client-aware continuity routing without multi-wave
+        r_cont_agy = ate.evaluate_trigger("장기 작업 세션 인계 및 컨텍스트 최적화 이어서 해줘", root=REPO_ROOT, client="agy")
+        self.assertEqual(r_cont_agy["primarySkill"], "demo1-swe21-sol-orchestrator")
+        r_cont_codex = ate.evaluate_trigger("컨텍스트 압축 이후 체크포인트 인계 절차", root=REPO_ROOT, client="codex")
+        self.assertEqual(r_cont_codex["primarySkill"], "demo1-codex-context-compaction")
+
+        # Knowledge catalog fallback surfaces current lessons & drifted reverify tags when rationale registry has no match
+        r_know_cur = ate.evaluate_trigger(
+            "scripts/check_vector_checkpoint_receipt.py 벡터 적재 영수증 durable checkpoint 점검",
+            root=REPO_ROOT,
+            client="agy",
+        )
+        self.assertIsNotNone(r_know_cur.get("knowledgeHit"))
+        self.assertEqual(r_know_cur["knowledgeHit"]["source"], "dev-knowledge")
+        self.assertIn("know=", r_know_cur["hookHint"])
+        self.assertLessEqual(len(r_know_cur["hookHint"].encode("utf-8")), ate.MAX_HOOK_BYTES)
+
+        r_know = ate.evaluate_trigger(
+            "main/java/com/example/lms/service/rag/HybridRetriever.java 검색 성능 개선",
+            root=REPO_ROOT,
+            client="agy",
+        )
+        self.assertIsNotNone(r_know.get("knowledgeHit"))
+        self.assertIn("know=", r_know["hookHint"])
+        self.assertLessEqual(len(r_know["hookHint"].encode("utf-8")), ate.MAX_HOOK_BYTES)
+
+        # V2.1 ULTRA_ROLES recognizes agy-06..agy-12
+        self.assertIn("agy-06", agy_fleet_hook.ULTRA_ROLES)
+        self.assertIn("agy-12", agy_fleet_hook.ULTRA_ROLES)
+
+        # AGY 2.0 native tool names recognized without breaking unclassified accounting
+        self.assertIn("enter_plan_mode", agy_pat.TOOL_NAMES)
+        self.assertIn("exit_plan_mode", agy_pat.TOOL_NAMES)
+        self.assertIn("webview_browser", agy_pat.TOOL_NAMES)
 
 
 if __name__ == "__main__":

@@ -208,16 +208,24 @@
     const fallbackCount = observedCount(facts?.fallbackCount ?? fields?.fallbackCount);
     if (fallbackCount !== null) summary.fallbackCount = fallbackCount;
     for (const key of ["fallbackReason", "embed.apiLane.servingProvider", "embed.apiLane.fallbackReason",
-      "rerank.chain.backend", "rerank.api.disabledReason"]) {
+      "rerank.chain.backend", "rerank.api.disabledReason",
+      "timeBudget.policy.decision", "timeBudget.policy.causeClass", "timeBudget.policy.pivotReason",
+      "timeBudget.policy.userNoticeCode", "timeBudget.policy.routePath",
+      "selfask.exploration.status", "selfask.exploration.axes", "selfask.jev.decisionReason",
+      "chat.run.terminalCategory", "chat.run.terminalCause"]) {
       const value = facts?.[key] ?? (key === "fallbackReason" ? fields?.[key] : undefined);
       if (typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(value)
         && !/^(sk-|AIza|eyJ)/.test(value)) summary[key] = value;
     }
     for (const key of ["prompt.citableEvidenceCount", "finalAnswer.publicEvidenceCount",
       "rag.lineage.retrievedCount", "rag.lineage.graphRetrievedCount", "rag.lineage.promptEvidenceCount",
-      "execution.events.count"]) {
-      const count = observedCount(facts?.[key] ?? fields?.[key]);
+      "execution.events.count", "timeBudget.policy.elapsedMs", "timeBudget.policy.budgetMs",
+      "timeBudget.policy.remainingMs", "timeBudget.policy.reserveMs", "timeBudget.policy.cumulativeWorkMs"]) {
+      const count = observedCount(facts?.[key] ?? fields?.[key], 36000000);
       if (count !== null) summary[key] = String(count);
+    }
+    if (typeof facts?.["timeBudget.policy.duplicateRewardSuppressed"] === "boolean") {
+      summary["timeBudget.policy.duplicateRewardSuppressed"] = facts["timeBudget.policy.duplicateRewardSuppressed"];
     }
     if (typeof facts?.["rag.lineage.silentDrop"] === "boolean") {
       summary.lineageSilentDrop = facts["rag.lineage.silentDrop"];
@@ -225,6 +233,19 @@
     if (typeof facts?.["rag.lineage.status"] === "string"
       && /^[A-Z0-9_]{2,40}$/.test(facts["rag.lineage.status"])) {
       summary.lineageStatus = facts["rag.lineage.status"];
+    }
+    const outputPathMap = {
+      GROUNDED_FULL: "근거 기반 정상 답변",
+      PARTIAL_GROUNDED_DISTINGUISHED: "부분 근거·추론 구분 답변",
+      CONDITIONAL_LOW_CONFIDENCE: "신뢰도 부족 조건부 답변",
+      REFERENCE_GENERAL_REASONING: "일반 지식 참고용 답변",
+      DEGRADED_PROVIDER_FALLBACK: "공급자 장애 대체 답변",
+      RESTRICTED_OR_ACTIONABLE_LIMIT: "제한·추가 정보 안내"
+    };
+    const rawOutputPath = facts?.["finalAnswer.outputPath"];
+    if (typeof rawOutputPath === "string"
+      && Object.prototype.hasOwnProperty.call(outputPathMap, rawOutputPath)) {
+      summary.outputPathLabel = outputPathMap[rawOutputPath];
     }
     if (Array.isArray(receipt?.stages)) {
       const controller = receipt.stages.find(row => row?.stage === "stream_delivery"
@@ -504,6 +525,64 @@
         && Number.isFinite(term.score) && term.score > 0));
   }
 
+  function selfAskExplorationLabel(summary) {
+    const statusMap = {
+      EXECUTED: "실행",
+      SKIPPED_CASUAL: "생략 (인사·단순 대화)",
+      SKIPPED_CASUAL_OR_SELF_CONTAINED: "생략 (인사·단순 대화)",
+      SKIPPED_SUFFICIENT_EVIDENCE: "생략 (기존 근거 충분)",
+      SKIPPED_BUDGET_OR_POLICY: "생략 (예산·정책 보호)",
+      FALLBACK_DETERMINISTIC: "결정론적 기본 탐색",
+      SKIPPED_JEV_NONE: "생략 (추가 탐색 불필요)",
+      SKIPPED_BUDGET: "생략 (탐색 예산 보호)",
+      FALLBACK_BASELINE: "기본 경로 전환"
+    };
+    const axesMap = {
+      NONE: "추가 탐색 없음",
+      POSITIVE: "긍정 근거 점검",
+      POSITIVE_ONLY: "긍정 근거 점검",
+      POSITIVE_NEGATIVE: "긍정·부정 관점 점검",
+      POSITIVE_COUNTEREXAMPLE: "긍정·반례 관점 점검",
+      COUNTER_FOCUS: "반례·예외 집중 점검",
+      FULL_TRIAD: "긍정·부정·반례 3축 점검"
+    };
+    const reasonMap = {
+      jev_applied: "확률 판단 적용",
+      jev_off: "기본 규칙 적용",
+      jev_deferred_fallback: "안전 기본 경로",
+      skipped_casual_or_self_contained: "단순 질의 즉시 응답",
+      accepted: "확률 판단 적용",
+      low_confidence: "확신도 미달 기본 전환",
+      off: "기본 규칙 적용",
+      casual_or_self_contained: "단순 질의 즉시 응답",
+      budget_blocked: "예산 보호 대체",
+      permission_denied: "권한 보호 차단",
+      rate_limited: "요청 제한 보호",
+      fallback_baseline: "안전 기본 경로"
+    };
+    const parts = [
+      statusMap[summary["selfask.exploration.status"]],
+      axesMap[summary["selfask.exploration.axes"]],
+      reasonMap[summary["selfask.jev.decisionReason"]]
+    ].filter(Boolean);
+    return parts.length ? parts.join(" · ") : null;
+  }
+
+  function terminalStateLabel(summary) {
+    const causeMap = {
+      USER_CANCELLED: "사용자 취소",
+      DETACHED_GUARD_EXPIRED: "연결 분리 보호 종료",
+      TRANSPORT_DISCONNECTED: "연결 종료 (재연결 복구 가능)",
+      PROVIDER_AUTH_401: "제공자 인증 제한",
+      PROVIDER_FORBIDDEN_403: "제공자 권한 제한",
+      PROVIDER_RATE_LIMIT_429: "제공자 요청 제한",
+      LOCAL_WAIT_EXPIRED: "응답 대기 시간 만료",
+      LATE_AFTER_DEADLINE: "마감 이후 지연 응답 차단",
+      VALIDATION_OR_EVIDENCE_HELD: "근거 검증 보류"
+    };
+    return causeMap[summary["chat.run.terminalCause"]] || null;
+  }
+
   function showOverview(state, fields) {
     const summary = state.summaryFields;
     mergeOverviewFields(summary, fields);
@@ -530,6 +609,7 @@
       " · 본문 인용 횟수: " + occurrences +
       (summary.guardPartialProse ? " · 가드: 본문 허용, 메모리 저장 제외" : "") +
       " · 컨트롤러 시작 → 첫 본문: " + firstBodyLabel + " · 제공자 TTFT: 미관측 · 모드: " + mode;
+    if (summary.outputPathLabel) state.overview.textContent += " · 출력 경로: " + summary.outputPathLabel;
     if (summary["chat.llm.authOnly"] === true) state.overview.textContent += " · OAuth 전용 생성";
     for (const [key, label] of [
       ["fallbackCount", "생성 대체 횟수"], ["fallbackReason", "생성 대체 사유"],
@@ -550,6 +630,22 @@
     if (summary["execution.events.count"] != null) {
       state.overview.textContent += " · 실행 이벤트: " + summary["execution.events.count"] + "건";
     }
+    if (summary["timeBudget.policy.decision"]) {
+      const tbParts = [summary["timeBudget.policy.decision"]];
+      if (summary["timeBudget.policy.causeClass"] && summary["timeBudget.policy.causeClass"] !== "NONE") {
+        tbParts.push(summary["timeBudget.policy.causeClass"]);
+      }
+      if (summary["timeBudget.policy.pivotReason"]) tbParts.push(summary["timeBudget.policy.pivotReason"]);
+      if (summary["timeBudget.policy.elapsedMs"] != null && summary["timeBudget.policy.budgetMs"] != null) {
+        tbParts.push(summary["timeBudget.policy.elapsedMs"] + "/" + summary["timeBudget.policy.budgetMs"] + "ms");
+      }
+      if (summary["timeBudget.policy.routePath"]) tbParts.push("경로 " + summary["timeBudget.policy.routePath"]);
+      state.overview.textContent += " · 시간예산 정책: " + tbParts.join(" · ");
+    }
+    const selfAskSummary = selfAskExplorationLabel(summary);
+    if (selfAskSummary) state.overview.textContent += " · Self-Ask 탐색: " + selfAskSummary;
+    const terminalSummary = terminalStateLabel(summary);
+    if (terminalSummary) state.overview.textContent += " · 연결·종료: " + terminalSummary;
     const overall = summary.subsystems?.overallState;
     if (subsystemLabels.has(overall)) state.overview.textContent += " · 하위상태: " + subsystemLabels.get(overall);
     if (summary.novaAnalyzeTimedOut) state.overview.textContent += " · NovaAnalyze: 시간 초과";
@@ -560,6 +656,13 @@
   }
 
   function upsertSummary(assistant, fields, options = {}) {
+    if (options.restored && !Object.prototype.hasOwnProperty.call(fields || {}, "retrievalFusion")) {
+      const saved = fields?.executionTrace?.facts?.["retrieval.fusion.completed.v1"];
+      if (saved && typeof saved.method === "string") {
+        const { method, nonemptyInputs, outputCount } = saved;
+        fields = { ...fields, retrievalFusion: { method, nonemptyInputs, outputCount } };
+      }
+    }
     const publicView = window.AwxChatProgressView;
     if (publicView && assistant) {
       const summary = publicSummaries.get(assistant) || {};

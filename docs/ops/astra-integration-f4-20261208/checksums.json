@@ -1,0 +1,38 @@
+{
+  "files": {
+    "agents.json": "adea5f2b5ca5d41e14eb31f001e390294280c717fb7c9d73daedb387d09300b4",
+    "f3-to-f4.patch": "f9ac1ff71207ef6083780f004faa853b91946b4b220f9b32a5ab85f1f945cbf3",
+    "postimages.json": "b585b3e0225b94271e6f3bf81bf1f0b33896d356d2ef348f5163abed0da680e4",
+    "preservation.json": "c896e6f5f11f5ed874dabbb99ac41f44bb27fb833fe1040626193f25483904a8",
+    "rebuild-comparison.json": "06f7593519e858aaede2ec50ac1ca3b7f8827c2410ef14b656916ae2882f71db",
+    "receipts.zip": "0d1b05803580f0491feca46eaffdbdb1711bcd44ad313171110ebdb03e5e601e",
+    "REPORT.ko.md": "58c78609cf64cf0704e8b6f3c66736495ae8bd5a65acf22cdef13d4bcdeb211b",
+    "reproduce.py": "9edab59818d70edbe14cf32b354fa12903ce3f42253596ea6ae37ad8844ef775",
+    "reproduction.zip": "50c7db9df7a899c964c89f4bb9feae6035dfe39e509c29cd58ff098fd79cab5d",
+    "roundtrip.json": "f0cb3f01d3ca14a3e63131c66520932f59fe8313ca6c5a5eed1b86b35b04a002",
+    "source-checks.json": "b4cc34cbe922b6f3e2b87da2cc1e7c8b4e0bae4d6843c131c2fe18bc49c08016",
+    "standalone-result.json": "8e495d1f83f590552bb5caf014d01477442fe748f1d52fd54d0b7882dd19ba9a",
+    "standalone.py": "3636788e02e32b203e8fe5918f32653e6282fcda6df8f4474c66e04296020b64",
+    "verify-inputs.py": "270e1081a01e85735dbb1e2d9cf17499173f1dc8096e138a19f0ce84d5542a5a",
+    "postimages/main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": "4407acb9e9ab06b8c774fea838b72dbd827cc24bdc8bc71ec8d266563ddffae5",
+    "postimages/main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": "44fd130fec61a23baa0742c73d05896a4a06732bcfad2500a238747486c75aab",
+    "postimages/src/test/java/com/example/lms/service/rag/handler/SeededGraphAlternateProjectionTest.java": "d511bdc28cdaf28c834500dc3f3593f7170b21c7042996624de4887e484802f1"
+  },
+  "sealedJar": "91469c468550cee2dead7de31d5b51ad7d2cc82d122e71114594d4c50f0b1d3e",
+  "sourceInputs": "caa3f3c19d94d610ad4f9ab04ee2e759bb2734c4837d8b47c19ec6e655c4113a",
+  "detachedRebuild": "fa04f5c4b3109fe497e005bd5e8c7afab9b75aa939e3637dfcba663f67bb055c",
+  "actualRequest": "9f352da964817ab046d482e034c6c5511d57d8430d903107528d7d45b451f0d7",
+  "runtimeReceipts": {
+    "graph-candidate-runtime-322.json": "4ecb7ef2de633fb30b10603b90f68268bd5644e5424da2718051258d5c0e7caa",
+    "graph-candidate-browser-322.json": "9136a1c41f7557bf27c863bbb9d5f7cd3fd39a27c39cdca1ead51af96483b93f",
+    "graph-candidate-joined-322.json": "8e9f63aaa023c43526f00074655e2dfa83e7079fb5a1919886bd24e5956c029e",
+    "acceptance-322.json": "883f1cb2437885e7dea02aa3918a2f3de85e71a64678856eb082c40ce1614382",
+    "lineage-322.json": "6375016fc137ce079ac73299320223aa72f4dac66101d5613deadebf218c56c0",
+    "synthetic-pre-turn-322.json": "4a6457001bc91bfc4babfeeed154c764823459acd20b47b3497e99b1688fe457",
+    "frozen-corpus-full.json": "68c3f50c3fed5124b8892e94235267be09f5753254e933fe7cdb8255ff213a2e",
+    "provider-admission.json": "9c98cb925252915b8fc15465dce2392b5346ddeb8e996d87ac9513bdc9f2c06c",
+    "synthetic-vector-replay-322.json": "473e65618890feecc141780080f1e86fe09ba4800573369054655fe679553f6a",
+    "KgAgent.java": "cf1391c78eccfbb58a1b0a254d26ca61d14eda8b71381d880b9c9004243ab9d5",
+    "claim-projection.cjs": "6dacac143ebd45c888aa5b9808aae43419a800bb25235e235c9424e7b1cc6e17"
+  }
+}

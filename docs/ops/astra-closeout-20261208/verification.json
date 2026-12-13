@@ -1,0 +1,2901 @@
+{
+  "observedAt": "2026-12-08T06:40:31.170034+00:00",
+  "environment": "Windows, Gradle 8.7 offline dependency cache, Java 17 project target, Chrome 159, isolated H2/Neo4j. No deployment.",
+  "publicBase": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+  "releaseGate": {
+    "status": "conditional",
+    "acceptedChecks": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      13
+    ],
+    "failedChecks": [
+      12
+    ],
+    "partialChecks": [
+      14
+    ],
+    "previousScore": 74,
+    "currentScore": 76,
+    "publicProviderRequests": 0,
+    "deploymentPerformed": false
+  },
+  "D118": {
+    "rawDraft": {
+      "start": true,
+      "intermediate": true,
+      "endpoint": true,
+      "expectedMaterial": true,
+      "adjacentVectorRanks": [
+        3
+      ],
+      "requestHash": "67d10b8dbc24",
+      "bodyHash": "f2b93dfabcf08caba096d39900045de07b6e9db2377d09ac18bdf49863402c60"
+    },
+    "verificationInput": {
+      "start": true,
+      "intermediate": true,
+      "endpoint": true,
+      "expectedMaterial": true,
+      "adjacentVectorRanks": [
+        3
+      ],
+      "requestHash": "67d10b8dbc24",
+      "bodyHash": "364709c25c141275e6eb1d16207a6a600fa67232b0d119319e0a46d7afd5e972"
+    },
+    "verificationOutput": {
+      "start": true,
+      "intermediate": false,
+      "endpoint": true,
+      "expectedMaterial": true,
+      "adjacentVectorRanks": [],
+      "requestHash": "67d10b8dbc24",
+      "bodyHash": "6f771fc3d425ec063a34146fa23774e8477ad8b025c14781750c4dedf9699816"
+    }
+  },
+  "E122": {
+    "jarSha256": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+    "requestHash": "e9bceb12bbedf228599f60b85d80f3493ffcef4b5610f186aab3498e22e72619",
+    "providerSends": 6,
+    "providerTerminalStatuses": [
+      200,
+      200,
+      200,
+      200,
+      200
+    ],
+    "oauthActualDraftWireIncludesBothEdges": false,
+    "sameSseAndRestoredBody": true,
+    "sseExactEdgeWitnesses": 0,
+    "restoredExactEdgeWitnesses": 0,
+    "release": "APPROVE"
+  },
+  "developmentJar": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+  "sourceBinding": {
+    "var/astra-closeout-20261208/verification/smoke-binding.json": "99bf19781e1d31afc9c4af1bab979413593271216cb4f82aa7f09a714e5736f5",
+    "var/astra-closeout-20261208/verification/source-build.json": "d7e1445024cd2ee8e5a3fdfe8e56ff7888bd003ba409b32732a7a9f13816c65f"
+  },
+  "gradle": {
+    "exit": 0,
+    "tests": [
+      {
+        "name": "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.api.CodexExecutionEngineIntegrationTest",
+        "tests": "15",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatRagOnlyRetrievalStepTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatWorkflowCitationLaneReleaseTest",
+        "tests": "9",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatWorkflowDynamicRagRoutingTest",
+        "tests": "15",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.fusion.RrfScoreBreakdownTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.AuthorizedGraphChunkProvenanceTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.RagEvidenceAttributionLineageTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.SelfAskEvidenceConflictTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      }
+    ],
+    "tasks": [
+      ":test --tests each listed suite",
+      ":checkLangchain4jVersionPurity",
+      ":bootJar"
+    ]
+  },
+  "selectedPackagedJUnit": {
+    "candidateSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+    "junitExit": 0,
+    "workflowLoadedFromPackage": true,
+    "selectors": [
+      "ai.abandonware.nova.orch.compress.DynamicContextCompressorFollowUpTest",
+      "ai.abandonware.nova.orch.failpattern.aop.RetrievalOrderFeedbackIsolationTest",
+      "com.example.lms.agent.roster.MultiAgentControllerTest",
+      "com.example.lms.agent.roster.MultiAgentRunServiceTest",
+      "com.example.lms.agent.roster.ProductAgentSecurityContractTest",
+      "com.example.lms.agent.roster.PromptAgentTest",
+      "com.example.lms.api.ChatApiControllerDynamicRoutingTest",
+      "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+      "com.example.lms.api.ChatApiMobileRestoreAndSearchFlagTest",
+      "com.example.lms.api.ChatHarmonyCitationPublicationTest",
+      "com.example.lms.api.ChatStreamTerminalLifecycleTest",
+      "com.example.lms.api.DirectiveApiSseRestoreT08T11T12Test",
+      "com.example.lms.cfvm.CfvmFailureRecoveryHandlerTest",
+      "com.example.lms.cfvm.CfvmRawTileBuilderTest",
+      "com.example.lms.dto.AnswerExecutionTraceDynamicRouteTest",
+      "com.example.lms.dto.AnswerExecutionTraceSearchProjectionTest",
+      "com.example.lms.gptsearch.decision.AdaptiveRoutingV2IntegrationTest",
+      "com.example.lms.gptsearch.decision.ConstraintBasedDynamicRoutingTest",
+      "com.example.lms.gptsearch.decision.DynamicRagRouteSafetyContractTest",
+      "com.example.lms.gptsearch.decision.SearchDecisionServiceTest",
+      "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+      "com.example.lms.prompt.StandardPromptBuilderIdentityFallbackTest",
+      "com.example.lms.prompt.StandardPromptBuilderNonCitableContextTest",
+      "com.example.lms.service.ChatGraphDocumentFollowUpTest",
+      "com.example.lms.service.ChatInitialEvidencePipelineTest",
+      "com.example.lms.service.ChatModelCatalogSol62PriorityTest",
+      "com.example.lms.service.ChatPreparedRelationReplayTest",
+      "com.example.lms.service.ChatPromptContextStepTest",
+      "com.example.lms.service.ChatRagOnlyRetrievalStepTest",
+      "com.example.lms.service.ChatWebRetrievalStepTest",
+      "com.example.lms.service.ChatWorkflowCitationLaneReleaseTest",
+      "com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest",
+      "com.example.lms.service.ChatWorkflowIdentityReleaseTest",
+      "com.example.lms.service.DynamicRagEndToEndMatrixTest",
+      "com.example.lms.service.FinalVerifierRuntimeContractTest",
+      "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest",
+      "com.example.lms.service.rag.HybridGraphNaturalQueryTest",
+      "com.example.lms.service.rag.RagEvidenceAttributionLineageTest",
+      "com.example.lms.service.rag.RagEvidenceAttributionServiceTest",
+      "com.example.lms.service.rag.SelfAskEvidenceConflictTest",
+      "com.example.lms.service.rag.graph.AuthorizedGraphChunkProvenanceTest",
+      "com.example.lms.service.rag.graph.GraphScopeReloadTest",
+      "com.example.lms.service.rag.handler.DynamicRetrievalChainSelectiveKgTest",
+      "com.example.lms.trace.SafeRedactorCheckpointSerializationTest",
+      "com.example.lms.vector.EmbeddingStoreProducerFingerprintTest"
+    ],
+    "counts": [
+      748,
+      748,
+      0,
+      0
+    ],
+    "failures": [],
+    "xmlSha256": "3d03112b63ed451e1c6c3a1825450e29566958ae0e76fbb561465a8b7a672360"
+  },
+  "chrome": {
+    "http": 200,
+    "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+    "assets": {
+      "chat.js": "ccf558116611618243b0d169e65b89ccdecfa59f8d2c711e41588ccfa4c04cfe",
+      "chat-evidence-graph.js": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b",
+      "chat-answer-renderer.js": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+    },
+    "cases": [
+      {
+        "label": "section",
+        "mode": "final",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "section",
+        "mode": "restore",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "route",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "route",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "duplicate",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "duplicate",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "ordinary",
+        "mode": "final",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "ordinary",
+        "mode": "restore",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "different",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "different",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-link",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-link",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-code",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-code",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-control",
+        "mode": "final",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "plain-control",
+        "mode": "restore",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "plain-indent",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-indent",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-escape",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "plain-escape",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "sanitizer-missing",
+        "mode": "final",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "sanitizer-missing",
+        "mode": "restore",
+        "graph": 0,
+        "rail": "searched-but-uncited",
+        "expected": 0
+      },
+      {
+        "label": "bracketed-link",
+        "mode": "final",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      },
+      {
+        "label": "bracketed-link",
+        "mode": "restore",
+        "graph": 1,
+        "rail": "cited",
+        "expected": 1
+      }
+    ],
+    "synthetic": true,
+    "modelRequests": 0
+  },
+  "chromeLifecycle": {
+    "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+    "ports": {
+      "server": 26182,
+      "management": 26183,
+      "netty": 26184,
+      "fixture": 26185
+    },
+    "browserExit": 0,
+    "localFixtureCounts": {
+      "model": 0,
+      "search": 0,
+      "unsupported_endpoint": 1
+    },
+    "ownedProcessExited": true,
+    "leasesReleased": true
+  },
+  "node": {
+    "baselineCounterexample": {
+      "tests": 1,
+      "pass": 0,
+      "fail": 1,
+      "skipped": 0
+    },
+    "patched": {
+      "tests": 40,
+      "pass": 40,
+      "fail": 0,
+      "skipped": 0
+    },
+    "public": {
+      "tests": 48,
+      "pass": 48,
+      "fail": 0,
+      "skipped": 0
+    }
+  },
+  "chromeLiteral": {
+    "citation-literal-preimage-red.json": {
+      "ref": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+      "browser": "159.0.8154.58",
+      "outboundAttempts": 0,
+      "expected": "red",
+      "verdict": "REPRODUCED_RED",
+      "failures": [],
+      "scenarioCount": 14,
+      "sha256": "b626355929fde0dff341fa3b33387e6dd31a011de8a14d24e27f0c92054eda24"
+    },
+    "citation-literal-public-main-red.json": {
+      "ref": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "browser": "159.0.8154.58",
+      "outboundAttempts": 0,
+      "expected": "red",
+      "verdict": "REPRODUCED_RED",
+      "failures": [],
+      "scenarioCount": 14,
+      "sha256": "bf61ec9e2a1d1111b5170d38a5801c7901fdffe6666cc1550bbd092a88237c72"
+    },
+    "citation-literal-worktree-green.json": {
+      "ref": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+      "browser": "159.0.8154.58",
+      "outboundAttempts": 0,
+      "expected": "green",
+      "verdict": "GREEN",
+      "failures": [],
+      "scenarioCount": 14,
+      "sha256": "898dd87b5bee85b6f76d8cca120f209544046a47b25724fac33f0c0969cb7259"
+    }
+  },
+  "physicalNeo4j": {
+    "before": {
+      "boltPort": 55564,
+      "candidateJarSha256": "b2d92947a88f0c391c219f11361510cd0b43e2eb361917070124fddf11203bd4",
+      "proofExit": 0,
+      "controlCount": 4,
+      "rankComparison": [
+        {
+          "lowInsertedFirst": false,
+          "packaged": [
+            "low"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ],
+          "hops": 1
+        },
+        {
+          "lowInsertedFirst": true,
+          "packaged": [
+            "high"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ],
+          "hops": 1
+        },
+        {
+          "lowInsertedFirst": false,
+          "packaged": [
+            "low"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ],
+          "hops": 2
+        },
+        {
+          "lowInsertedFirst": true,
+          "packaged": [
+            "high"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ],
+          "hops": 2
+        }
+      ],
+      "ownedProcessExited": true
+    },
+    "after": {
+      "boltPort": 58063,
+      "candidateJarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+      "proofExit": 0,
+      "rankComparison": [
+        {
+          "hops": 1,
+          "lowInsertedFirst": false,
+          "packaged": [
+            "high"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ]
+        },
+        {
+          "hops": 1,
+          "lowInsertedFirst": true,
+          "packaged": [
+            "high"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ]
+        },
+        {
+          "hops": 2,
+          "lowInsertedFirst": false,
+          "packaged": [
+            "high"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ]
+        },
+        {
+          "hops": 2,
+          "lowInsertedFirst": true,
+          "packaged": [
+            "high"
+          ],
+          "rankBeforeCap": [
+            "high"
+          ]
+        }
+      ],
+      "controlCount": 4,
+      "ownedProcessExited": true
+    }
+  },
+  "serverBackedPortfolio": {
+    "browser": {
+      "frames": [
+        "01-restored",
+        "02-source-inspector",
+        "03-source-graph",
+        "04-history-list",
+        "05-reopened"
+      ],
+      "applicationResponseOverrides": 0,
+      "externalRequestsAllowed": 0,
+      "modelGenerationRequests": 0,
+      "normalOwnerLogin": true,
+      "assetSha256": {
+        "chat.js": "ccf558116611618243b0d169e65b89ccdecfa59f8d2c711e41588ccfa4c04cfe",
+        "chat-evidence-graph.js": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+      },
+      "realServerRest": {
+        "ownerListStatus": 200,
+        "ownerDetailStatus": 200,
+        "userRows": 1,
+        "assistantRows": 1,
+        "evidenceRows": 4,
+        "evidenceSha256": "348eb95ff645415c4890a9ea181d68f43a8ad2985d8ef26ad23c377c9351948a",
+        "peerDetailStatus": 403
+      },
+      "historyUi": {
+        "citedRows": 1,
+        "openedCitation": true,
+        "reopened": true,
+        "restoreStatuses": [
+          200,
+          200
+        ]
+      }
+    },
+    "runtime": {
+      "jarSha256": "b2d92947a88f0c391c219f11361510cd0b43e2eb361917070124fddf11203bd4",
+      "ports": {
+        "server": 25772,
+        "management": 25773,
+        "netty": 25774,
+        "fixture": 25775
+      },
+      "applicationJarUnmodified": true,
+      "seedClassSha256": "a7a4db856ce74b3ffae210bea467f5b770804bb8c969aa17db7c6d0c1cfac886",
+      "startupSeedCommitted": true,
+      "fixtureCallsBeforeBrowser": 0,
+      "browserExit": 0,
+      "fixtureCallsDuringBrowser": 1,
+      "ownedProcessExited": true,
+      "leasesReleased": true
+    },
+    "gif": {
+      "file": "citation-history-server-fixture.gif",
+      "width": 1170,
+      "height": 828,
+      "frames": 5,
+      "durationMs": 10700,
+      "bytes": 245198,
+      "sha256": "09fab8d1bb8d7995254fb3689b026e8c1c4ad55c6ce59f8e8283ed61ce9b3dd2",
+      "scope": "synthetic database seed; stock session APIs, authorization and /chat renderer; no response overrides or model generation"
+    }
+  },
+  "graphOffline": {
+    "213": {
+      "attempt": 213,
+      "requestHash12": "df3c43a8bcc1",
+      "qualified": true,
+      "checks": {
+        "exactCandidate": true,
+        "ownedRequest": true,
+        "noProviderOrModelFixture": true,
+        "offlineRuntimeCleaned": true,
+        "restoredOriginalAndNoDirectEndpoint": true,
+        "typedExactReturnedPath": true,
+        "sourceRevisionPair": true,
+        "normalCompression": true,
+        "sameRankCarriesClaimAndPathWithoutDirectLeak": true
+      }
+    },
+    "215": {
+      "attempt": 215,
+      "requestHash12": "e23ce1268632",
+      "qualified": true,
+      "checks": {
+        "exactCandidate": true,
+        "ownedRequest": true,
+        "noProviderOrModelFixture": true,
+        "offlineRuntimeCleaned": true,
+        "restoredOriginalAndNoDirectEndpoint": true,
+        "typedExactReturnedPath": true,
+        "sourceRevisionPair": true,
+        "normalCompression": true,
+        "sameRankCarriesClaimAndPathWithoutDirectLeak": true
+      }
+    }
+  },
+  "publicBuild": {
+    "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+    "phase": "build_complete",
+    "gradleExit": 0,
+    "jsExit": 0,
+    "elapsedSeconds": 89.5,
+    "exportedFiles": 3683,
+    "adapterSha256": "b8547962318406e8ef451b00e61831ec30a72c59a7443dc32aae1cc1f7809dbb",
+    "prerequisitePatchSha256": "63b3708db6c27e59f3c6206e7d278cb6b0b20cf9c26d73dc65341f7c1c277907",
+    "publicationPatchSha256": "a8798902e38ddab1619158d92e3bec44f893eab97f3b397fe8f80932f0aaacf5",
+    "additionalPrerequisitePatches": {
+      "prerequisite-archive-fixture.patch": "a41c15d2b6df732ba79b102ef6f3397626ceaf4726c2999d076ceba2e87a4a06",
+      "prerequisite-focus-fixture.patch": "3ea0a9a17b5009af82828eeb0b298b53cf8acd4c8e4314c8b50367ec3659ee94",
+      "prerequisite-graph-ingest-test.patch": "096b7f23c4cda9400f9d7d97de15115deb5caeeda6c1988ca3768181d8720b7e",
+      "prerequisite-h2-translation-status.patch": "a6e30746623beda1ee261af218fda3dd4ce162b2572cec7ba047b80b03159250",
+      "prerequisite-local-profile-defaults.patch": "92ba12d4758c3d0e36f1e6c08027945174cdd374da48ed3fc6a906e99e6da157",
+      "prerequisite-onnx-test.patch": "e84c3bb03b550c2d6ffcf243586925e13fc8875068c76e820d615621db32ec0a",
+      "prerequisite-openai-optional.patch": "b8ebbe39fec3db4cd590e324b87db8ffe498fd2fc8b4d0e9742215de41938b79",
+      "prerequisite-pinecone-unused-bindings.patch": "e9e1688caf1c0fcfcc61bc57a25036dfa7f10a15afafb5d7ca3008b75122b3f0",
+      "prerequisite-rail-fixture.patch": "1931bad40ebcaaf4f0561fd6b77cd4a4a1539023a3c664ca2724399d19c2aef4",
+      "prerequisite-retired-groq-test.patch": "423203ffc9cd8c3445884b9145f68fd24d48f791a61500e616510faf127a719a",
+      "prerequisite-semaphore-test.patch": "d1d71eab59379d997f82b4841634506382f4636ee6a8ae2b15a49f8bcd5642e2"
+    },
+    "additionalFeaturePatches": {
+      "feature-graph-fixture-contract.patch": "fc1fb87592d954ac18f84ee921b4c68c7ea26a8a47f66569ddee4bb493edca27",
+      "feature-neo4j-path-order.patch": "a666d6827727a0444829ea56be3276104cb86fe40edf8c333dded9046223ac03",
+      "feature-renderer-html-literal.patch": "16098eff8af88b2dc99cebc1d32deeb08b0832d6acdd6aaf27d899af7e49fa79"
+    },
+    "gradleSuites": [
+      {
+        "name": "com.abandonware.ai.addons.onnx.OnnxSemaphoreGateTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.abandonware.ai.service.onnx.OnnxCrossEncoderRerankerTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.assist.ConversateCueRoutingPolicyTest",
+        "tests": "23",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.assist.NovaFocusServiceTest",
+        "tests": "50",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "1"
+      },
+      {
+        "name": "com.example.lms.conversation.archive.ConversationArchiveIngestServiceTest",
+        "tests": "23",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.llm.ChatGptOAuthCatalogReloadTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.llm.OpenAiEndpointCompatibilityTest",
+        "tests": "3",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.BrainStateChatWorkflowAspectTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "service.onnx.OnnxCrossEncoderRerankerTest",
+        "tests": "1",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "service.rag.concurrency.SemaphoreGateTest",
+        "tests": "1",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      }
+    ],
+    "jar": [
+      {
+        "relativePath": "build/astrapubliccloseout/root/libs/src111_merge15.jar",
+        "sha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+        "bytes": 255146530
+      }
+    ]
+  },
+  "publicStartup": {
+    "after-openai-runtime-jar.json": {
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "jar",
+      "profile": "default",
+      "pass": false,
+      "candidateJarSha256": "e890796a1dc20c25a421d9994744b8b7402e0df92ec449415c5525c54a37a376",
+      "startedSpring": false,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [],
+      "startupFailureClasses": [
+        "org.hibernate.tool.schema.spi.CommandAcceptanceException",
+        "org.h2.jdbc.JdbcSQLSyntaxErrorException",
+        "org.springframework.beans.factory.UnsatisfiedDependencyException",
+        "org.springframework.beans.factory.BeanCreationException",
+        "org.springframework.beans.BeanInstantiationException",
+        "java.lang.IllegalArgumentException"
+      ]
+    },
+    "baseline-runtime-bootrun.json": {
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "bootrun",
+      "profile": "default",
+      "pass": false,
+      "candidateJarSha256": "c4738669de3013cb3fa183d2ac04264a42f8d979905408e4d3a441fea94b5a3c",
+      "startedSpring": false,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [
+        "bootrun_java_nonzero"
+      ],
+      "startupFailureClasses": [
+        "org.hibernate.tool.schema.spi.CommandAcceptanceException",
+        "org.h2.jdbc.JdbcSQLSyntaxErrorException",
+        "org.springframework.beans.factory.UnsatisfiedDependencyException",
+        "org.springframework.beans.factory.BeanCreationException",
+        "org.springframework.beans.BeanInstantiationException",
+        "java.lang.IllegalArgumentException"
+      ]
+    },
+    "baseline-runtime-jar.json": {
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "jar",
+      "profile": "default",
+      "pass": false,
+      "candidateJarSha256": "c4738669de3013cb3fa183d2ac04264a42f8d979905408e4d3a441fea94b5a3c",
+      "startedSpring": false,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [],
+      "startupFailureClasses": [
+        "org.hibernate.tool.schema.spi.CommandAcceptanceException",
+        "org.h2.jdbc.JdbcSQLSyntaxErrorException",
+        "org.springframework.beans.factory.UnsatisfiedDependencyException",
+        "org.springframework.beans.factory.BeanCreationException",
+        "org.springframework.beans.BeanInstantiationException",
+        "java.lang.IllegalArgumentException"
+      ]
+    },
+    "before-local-profile-runtime-jar.json": {
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "jar",
+      "profile": "default",
+      "pass": false,
+      "candidateJarSha256": "53f759005a840f0ac38530e95b2bd050238465de7b5ad51851e9e3afa0ba76d8",
+      "startedSpring": false,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [],
+      "startupFailureClasses": [
+        "org.hibernate.tool.schema.spi.CommandAcceptanceException",
+        "org.h2.jdbc.JdbcSQLSyntaxErrorException",
+        "org.springframework.beans.factory.UnsatisfiedDependencyException",
+        "org.springframework.beans.factory.BeanCreationException",
+        "java.lang.IllegalArgumentException"
+      ]
+    },
+    "runtime-bootrun": {
+      "candidateJarSha256": "c4738669de3013cb3fa183d2ac04264a42f8d979905408e4d3a441fea94b5a3c",
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "bootrun",
+      "profile": "default",
+      "pass": false,
+      "startedSpring": false,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [
+        "bootrun_java_nonzero"
+      ]
+    },
+    "runtime-bootrun-schema": {
+      "candidateJarSha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "bootrun",
+      "profile": "default",
+      "pass": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "startedSpring": true,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [],
+      "schema": {
+        "exit": 0,
+        "ok": true,
+        "translationMemory": true,
+        "chatSession": true,
+        "chatMessage": true,
+        "translationIndexes": 5,
+        "numericOrdinal": true,
+        "syntheticRowCount": 0
+      },
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      }
+    },
+    "runtime-jar": {
+      "candidateJarSha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "jar",
+      "profile": "default",
+      "pass": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "startedSpring": true,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [],
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      }
+    },
+    "runtime-jar-browser": {
+      "candidateJarSha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "jar",
+      "profile": "default",
+      "pass": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "startedSpring": true,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": [],
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      },
+      "browserExit": 0
+    },
+    "runtime-jar-schema": {
+      "candidateJarSha256": "3255e42da86ff0eb0d51b6c2b5af7b162a3f80f8bfd9542f96dd88e52d878037",
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "mode": "jar",
+      "profile": "default",
+      "pass": false,
+      "startedSpring": false,
+      "portReleased": true,
+      "leaseReleased": true,
+      "startupFailureCodes": []
+    }
+  },
+  "evidenceFiles": {
+    "var/astra-closeout-20261208/public/build-status.json": "42c95fca443dab0427f9a8c904c3c3a422e482ffd93ae1ea5e955cc34d6516c5",
+    "var/astra-closeout-20261208/public/gradle.log": "e0eec7940527c5b08d596771d902096b8702acd7a2d4ef80631381284b01e356",
+    "var/astra-closeout-20261208/gradle.log": "b2f4ceb4f684e8e959cd97264a7ba4acb71da69fa43b718e448cc3724426a0d0",
+    "var/astra-closeout-20261208/literal/tests.tap": "ae13ca1e61bbb705351974921d47c57024cad9c03d85aeec28d0c668efc5aa76",
+    "var/astra-closeout-20261208/graph/graph-diagnostic-runtime-215.json": "72e5debbaf25886dc9047243dbd18c5b99b15c5dd87a4bda2989b54ca8818bc1",
+    "var/astra-closeout-20261208/graph/graph-diagnostic-browser-215.json": "9a91a87ab97f6a4ab593aaa5f33a650d0f1d7b461cce6bd1d25babab0feddf3d",
+    "var/astra-closeout-20261208/rank/run-f1s10www/receipt.json": "94666a79862834dee209e5033e1ec547222bb7831d1b489e6488ab778494846f",
+    "var/astra-closeout-20261208/review/citation-literal-worktree-green.json": "898dd87b5bee85b6f76d8cca120f209544046a47b25724fac33f0c0969cb7259",
+    "var/astra-final-20261208/review/graph-118-independent.json": "8752a03050de8ae3248e7394b7ba40408a15850e3e2415bf6063e8092744ca06"
+  },
+  "graphSingleLiveAttempt": {
+    "214": {
+      "status": "pending",
+      "reason": "synthetic_setup_index_boundary_mismatch",
+      "normalOperatorLogin": true,
+      "chatHttp": 200,
+      "externalRequestsBlocked": 0,
+      "jarSha256": "c6934759a2912b4e00eb7972b1109763e3e10c9def012b3a7a1f923d26fe4e31",
+      "browserExit": 1,
+      "jarUnchanged": true,
+      "appExited": true,
+      "leasesReleased": true,
+      "fixtureModelOkCount": 0,
+      "fixtureSearchCount": 0,
+      "providerPhases": 0
+    },
+    "216": {
+      "status": "exact_sol_graph_provenance_reopened",
+      "normalOperatorLogin": true,
+      "chatHttp": 200,
+      "externalRequestsBlocked": 0,
+      "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+      "browserExit": 0,
+      "jarUnchanged": true,
+      "appExited": true,
+      "leasesReleased": true,
+      "fixtureModelOkCount": 0,
+      "fixtureSearchCount": 0,
+      "providerPhases": 40,
+      "requestHash12": "2ba4e331893f",
+      "action": {
+        "http": 200,
+        "finalReleaseApproved": true,
+        "errorCodes": [],
+        "exactGraphAttachmentInlineRanks": [
+          4
+        ],
+        "sourceRevisionProjection": true,
+        "sameSession": true
+      },
+      "reopenHttp": 200,
+      "sameFinalAndRestoredBody": true,
+      "verifierRoutes": [
+        {
+          "terminalStage": "claim_verification",
+          "terminalReason": "pass",
+          "correctiveFirstStage": "entity_validation",
+          "correctiveFirstReason": "unsupported_entity",
+          "correctiveStopReason": "recovered",
+          "correctiveAttempts": 1
+        }
+      ],
+      "providerEvents": [
+        {
+          "purpose": "other",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "other",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 1125
+        },
+        {
+          "purpose": "other",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 7222
+        },
+        {
+          "purpose": "draft",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "draft",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 1008
+        },
+        {
+          "purpose": "draft",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 36345
+        },
+        {
+          "purpose": "repair",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "repair",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 641
+        },
+        {
+          "purpose": "repair",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 7498
+        },
+        {
+          "purpose": "verification",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "verification",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 1332
+        },
+        {
+          "purpose": "verification",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 2031
+        },
+        {
+          "purpose": "verification",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "verification",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 837
+        },
+        {
+          "purpose": "verification",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 1825
+        }
+      ],
+      "receiptSha256": {
+        "var/astra-closeout-20261208/graph/graph-candidate-runtime-216.json": "59af5584eb9b3985f76b2f34b8dc0bb1b1a95944a4c5075b6240e659d419727f",
+        "var/astra-closeout-20261208/graph/graph-candidate-browser-216.json": "74f1f630d2644a3160621db51187782accf53e40f347415985f53a71ade258f2"
+      }
+    },
+    "219": {
+      "status": "one_live_action_incomplete",
+      "normalOperatorLogin": true,
+      "chatHttp": 200,
+      "externalRequestsBlocked": 0,
+      "jarSha256": "d91b4469c38015bdcdfcef0a654bd6d335943d0c2d6a42e65a520e422f50669e",
+      "browserExit": 0,
+      "jarUnchanged": true,
+      "appExited": true,
+      "leasesReleased": true,
+      "fixtureModelOkCount": 0,
+      "fixtureSearchCount": 0,
+      "providerPhases": 36,
+      "requestHash12": "c73ac5d4df91",
+      "action": {
+        "http": 200,
+        "finalReleaseApproved": false,
+        "errorCodes": [
+          "auxiliary_verification_terminated"
+        ],
+        "exactGraphAttachmentInlineRanks": [],
+        "sourceRevisionProjection": false,
+        "sameSession": true
+      },
+      "reopenHttp": 200,
+      "sameFinalAndRestoredBody": false,
+      "verifierRoutes": [
+        {
+          "terminalStage": "absent",
+          "terminalReason": "absent",
+          "correctiveFirstStage": "entity_validation",
+          "correctiveFirstReason": "unsupported_entity",
+          "correctiveStopReason": "candidate_generated",
+          "correctiveAttempts": 1
+        }
+      ],
+      "providerEvents": [
+        {
+          "purpose": "other",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "other",
+          "phase": "before_headers_timeout",
+          "httpStatus": 0,
+          "wireElapsedMs": 2574
+        },
+        {
+          "purpose": "other",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "other",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 2906
+        },
+        {
+          "purpose": "other",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 7992
+        },
+        {
+          "purpose": "draft",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "draft",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 3956
+        },
+        {
+          "purpose": "draft",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 42826
+        },
+        {
+          "purpose": "repair",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "repair",
+          "phase": "http_headers",
+          "httpStatus": 200,
+          "wireElapsedMs": 4742
+        },
+        {
+          "purpose": "repair",
+          "phase": "terminal",
+          "httpStatus": 200,
+          "wireElapsedMs": 13593
+        },
+        {
+          "purpose": "verification",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "verification",
+          "phase": "transport_error",
+          "httpStatus": 0,
+          "wireElapsedMs": 5332
+        },
+        {
+          "purpose": "verification",
+          "phase": "send_observed",
+          "httpStatus": 0,
+          "wireElapsedMs": 0
+        },
+        {
+          "purpose": "verification",
+          "phase": "http_headers",
+          "httpStatus": 503,
+          "wireElapsedMs": 735
+        }
+      ],
+      "receiptSha256": {
+        "var/astra-closeout-20261208/graph/graph-candidate-runtime-219.json": "409e98bcee3b889bed4949d4003d9fe4b8198ed6a1e53dec91e00c9273bfa817",
+        "var/astra-closeout-20261208/graph/graph-candidate-browser-219.json": "c842a33052a74702c022bdedccca44347b3e4b7eb4ee37323b5a227bf20374da"
+      }
+    }
+  },
+  "agentRoster": {
+    "docs/ops/astra-closeout-20261208/agents.json": "425ac191f6be1b0874ffdf2b55398aaf8e495ae9147aa7dbe80635d4881d0833"
+  },
+  "publicRemoteCompared": {
+    "head": "main",
+    "status": "identical",
+    "ahead_by": 0,
+    "behind_by": 0,
+    "source": "GitHub compare API"
+  },
+  "careerDocument": {
+    "priorPortfolioOriginalsReviewed": 5,
+    "namedCareerDocumentHitsInAccessibleDrive": 0,
+    "directRelationshipProven": false,
+    "serverBackedReplacementPrepared": true
+  },
+  "repairExperiment": {
+    "oldTestExit": 1,
+    "newGradleExit": 0,
+    "gradleSuites": [
+      {
+        "name": "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.api.CodexExecutionEngineIntegrationTest",
+        "tests": "15",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatRagOnlyRetrievalStepTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatWorkflowCitationLaneReleaseTest",
+        "tests": "9",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatWorkflowDynamicRagRoutingTest",
+        "tests": "15",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.FactVerifierFollowUpRecoveryTest",
+        "tests": "66",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.ConditionalGuardAndSelfAskTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.fusion.RrfScoreBreakdownTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.AuthorizedGraphChunkProvenanceTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.RagEvidenceAttributionLineageTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.SelfAskEvidenceConflictTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      }
+    ],
+    "jarSha256": "d91b4469c38015bdcdfcef0a654bd6d335943d0c2d6a42e65a520e422f50669e",
+    "packagedJUnit": {
+      "candidateSha256": "d91b4469c38015bdcdfcef0a654bd6d335943d0c2d6a42e65a520e422f50669e",
+      "counts": [
+        748,
+        748,
+        0,
+        0
+      ],
+      "junitExit": 0,
+      "workflowLoadedFromPackage": true
+    },
+    "chromeChecks": 24,
+    "releaseDisposition": "withheld",
+    "allDevelopmentPreimagesRestored": true
+  },
+  "orderedGraphAudit": {
+    "216": {
+      "attempt": 216,
+      "requestHash12": "2ba4e331893f",
+      "sameStoreOrderedAuthorizedPairs": 1,
+      "negativeControls": {
+        "invertedOrderRejectedWithRecomputedWitness": true,
+        "differentEndpointRejectedWithRecomputedWitness": true,
+        "differentRevisionRejectedWithRecomputedWitness": true,
+        "differentOriginRejectedAgainstPersistedWitness": true
+      },
+      "independentStoreSourceDigestProjection": false,
+      "finalMatchingInlineRanksAnywhere": [
+        4
+      ],
+      "reopenedMatchingInlineRanksAnywhere": [
+        4
+      ],
+      "finalMatchingClaimAdjacentRanks": [],
+      "reopenedMatchingClaimAdjacentRanks": [],
+      "identicalPersistedBodyAndRows": true,
+      "singleExactCitedMaterialClaimAcrossActualStages": null,
+      "distinctCitedMaterialClaimCountsByStage": {
+        "rawDraft": 0,
+        "rawRepair": 0,
+        "verificationOutput": 0,
+        "final": 0,
+        "reopened": 0
+      },
+      "repairWireDirectives": []
+    },
+    "219": {
+      "attempt": 219,
+      "requestHash12": "c73ac5d4df91",
+      "sameStoreOrderedAuthorizedPairs": 1,
+      "negativeControls": {
+        "invertedOrderRejectedWithRecomputedWitness": true,
+        "differentEndpointRejectedWithRecomputedWitness": true,
+        "differentRevisionRejectedWithRecomputedWitness": true,
+        "differentOriginRejectedAgainstPersistedWitness": true,
+        "differentOriginRejectedWithRecomputedWitness": true
+      },
+      "independentStoreSourceDigestProjection": true,
+      "finalMatchingInlineRanksAnywhere": [],
+      "reopenedMatchingInlineRanksAnywhere": [],
+      "finalMatchingClaimAdjacentRanks": [],
+      "reopenedMatchingClaimAdjacentRanks": [],
+      "identicalPersistedBodyAndRows": false,
+      "singleExactCitedMaterialClaimAcrossActualStages": false,
+      "distinctCitedMaterialClaimCountsByStage": {
+        "rawDraft": 0,
+        "rawRepair": 0,
+        "verificationOutput": 0,
+        "final": 0,
+        "reopened": 0
+      },
+      "repairWireDirectives": [
+        {
+          "order": 30,
+          "requestHash": "c73ac5d4df91",
+          "prohibitCitations": false,
+          "retainSupportedCitations": false
+        }
+      ]
+    }
+  },
+  "developmentNoKeyStartup": {
+    "sealed-cause-default": {
+      "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+      "profileRequest": "default",
+      "loopbackPort": 25577,
+      "startupExit": 1,
+      "portReleased": true,
+      "leaseReleased": true,
+      "providerRequestsFromHarness": 0
+    },
+    "sealed-default": {
+      "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+      "profileRequest": "default",
+      "loopbackPort": 25575,
+      "startupExit": 1,
+      "portReleased": true,
+      "leaseReleased": true,
+      "providerRequestsFromHarness": 0
+    },
+    "sealed-embedding-none": {
+      "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+      "profileRequest": "default",
+      "loopbackPort": 25578,
+      "startupExit": null,
+      "portReleased": true,
+      "leaseReleased": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "assets": {
+        "chat.js": true,
+        "chat-evidence-graph.js": true,
+        "chat-answer-renderer.js": true
+      },
+      "providerRequestsFromHarness": 0
+    },
+    "sealed-exact-default": {
+      "jarSha256": "dcfac56bdef9532af4f8691a73612d10222e5f2c6a88b1da4c842fba81284ffe",
+      "profileRequest": "default",
+      "loopbackPort": 25576,
+      "startupExit": 1,
+      "portReleased": true,
+      "leaseReleased": true,
+      "providerRequestsFromHarness": 0
+    }
+  },
+  "publicGraphScope": {
+    "publicJarSha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+    "candidateSha256": "77a86c642539e4b9ff19402481065f54c58175fda445b6639f4d804f08479f5b",
+    "patchSha256": "097ebaf6966d925cb6fa4778baf2745bc81bc91598a9b84a24f8b462efe6a868",
+    "compiledProductionClasses": 59,
+    "patchReplayExact": true
+  },
+  "publicGraphBuild": {
+    "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+    "phase": "build_complete",
+    "gradleExit": 0,
+    "jsExit": 0,
+    "testOnlyRecheck": true,
+    "elapsedSeconds": 108.8,
+    "exportedFiles": 3684,
+    "adapterSha256": "b8547962318406e8ef451b00e61831ec30a72c59a7443dc32aae1cc1f7809dbb",
+    "prerequisitePatchSha256": "63b3708db6c27e59f3c6206e7d278cb6b0b20cf9c26d73dc65341f7c1c277907",
+    "publicationPatchSha256": "a8798902e38ddab1619158d92e3bec44f893eab97f3b397fe8f80932f0aaacf5",
+    "additionalPrerequisitePatches": {
+      "prerequisite-archive-fixture.patch": "a41c15d2b6df732ba79b102ef6f3397626ceaf4726c2999d076ceba2e87a4a06",
+      "prerequisite-focus-fixture.patch": "3ea0a9a17b5009af82828eeb0b298b53cf8acd4c8e4314c8b50367ec3659ee94",
+      "prerequisite-graph-ingest-test.patch": "096b7f23c4cda9400f9d7d97de15115deb5caeeda6c1988ca3768181d8720b7e",
+      "prerequisite-h2-translation-status.patch": "a6e30746623beda1ee261af218fda3dd4ce162b2572cec7ba047b80b03159250",
+      "prerequisite-local-profile-defaults.patch": "92ba12d4758c3d0e36f1e6c08027945174cdd374da48ed3fc6a906e99e6da157",
+      "prerequisite-onnx-test.patch": "e84c3bb03b550c2d6ffcf243586925e13fc8875068c76e820d615621db32ec0a",
+      "prerequisite-openai-optional.patch": "b8ebbe39fec3db4cd590e324b87db8ffe498fd2fc8b4d0e9742215de41938b79",
+      "prerequisite-pinecone-unused-bindings.patch": "e9e1688caf1c0fcfcc61bc57a25036dfa7f10a15afafb5d7ca3008b75122b3f0",
+      "prerequisite-rail-fixture.patch": "1931bad40ebcaaf4f0561fd6b77cd4a4a1539023a3c664ca2724399d19c2aef4",
+      "prerequisite-retired-groq-test.patch": "423203ffc9cd8c3445884b9145f68fd24d48f791a61500e616510faf127a719a",
+      "prerequisite-semaphore-test.patch": "d1d71eab59379d997f82b4841634506382f4636ee6a8ae2b15a49f8bcd5642e2",
+      "prerequisite-trace-fixture-contract.patch": "232361519d0436e9b919ce417c2eecd295466bb7327773fbd0668ed339ad3c6a"
+    },
+    "additionalFeaturePatches": {
+      "feature-graph-fixture-contract.patch": "fc1fb87592d954ac18f84ee921b4c68c7ea26a8a47f66569ddee4bb493edca27",
+      "feature-neo4j-path-order.patch": "a666d6827727a0444829ea56be3276104cb86fe40edf8c333dded9046223ac03",
+      "feature-renderer-html-literal.patch": "16098eff8af88b2dc99cebc1d32deeb08b0832d6acdd6aaf27d899af7e49fa79"
+    },
+    "publicGraphPatchSha256": "097ebaf6966d925cb6fa4778baf2745bc81bc91598a9b84a24f8b462efe6a868",
+    "gradleSuites": [
+      {
+        "name": "com.abandonware.ai.addons.onnx.OnnxSemaphoreGateTest",
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.abandonware.ai.service.onnx.OnnxCrossEncoderRerankerTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.api.ChatTraceMetaMessageRestorerTest",
+        "tests": "5",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.api.ChatTraceSnapshotPointerPersisterTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.assist.ConversateCueRoutingPolicyTest",
+        "tests": "23",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.assist.NovaFocusServiceTest",
+        "tests": "50",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "1"
+      },
+      {
+        "name": "com.example.lms.conversation.archive.ConversationArchiveIngestServiceTest",
+        "tests": "23",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.llm.ChatGptOAuthCatalogReloadTest",
+        "tests": "4",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.llm.OpenAiEndpointCompatibilityTest",
+        "tests": "3",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.ChatWorkflowPriorWebEvidenceTest",
+        "tests": "20",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.BrainStateChatWorkflowAspectTest",
+        "tests": "12",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.GeneralGraphScopeTest",
+        "tests": "5",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.GeneralGraphSourceAuthorityTest",
+        "tests": "14",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.GraphRagChunkingServiceTest",
+        "tests": "17",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.graph.Neo4jKgChunkWriterTest",
+        "tests": "14",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.kg.Neo4jKnowledgeGraphPropertiesTest",
+        "tests": "16",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.RagEvidenceAttributionLineageTest",
+        "tests": "11",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.RagEvidenceAttributionServiceTest",
+        "tests": "1",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "com.example.lms.service.rag.RagEvidenceLineageDedupTest",
+        "tests": "3",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "service.onnx.OnnxCrossEncoderRerankerTest",
+        "tests": "1",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      },
+      {
+        "name": "service.rag.concurrency.SemaphoreGateTest",
+        "tests": "1",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0"
+      }
+    ],
+    "jar": [
+      {
+        "relativePath": "build/astrapublicgraph/root/libs/src111_merge15.jar",
+        "sha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+        "bytes": 255165646
+      }
+    ]
+  },
+  "finalPublicRelease": {
+    "status": "pass",
+    "pinnedPublicBase": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+    "stableBaselineJarSha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+    "candidateJar": {
+      "relativePath": "build/astrapublicgraph/root/libs/src111_merge15.jar",
+      "sha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+      "bytes": 255165646
+    },
+    "graphPatchSha256": "097ebaf6966d925cb6fa4778baf2745bc81bc91598a9b84a24f8b462efe6a868",
+    "traceFixturePatchSha256": "232361519d0436e9b919ce417c2eecd295466bb7327773fbd0668ed339ad3c6a",
+    "expandedJUnit": {
+      "tests": 264,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 1
+    },
+    "browserControls": 28,
+    "modelRequests": 0,
+    "initialInheritedFailuresCorrectedInTestContracts": {
+      "com.example.lms.api.ChatTraceMetaMessageRestorerTest": {
+        "oversizedDurableEnvelopeFallsBackToPointerOnly()": "java.util.NoSuchElementException",
+        "parseSnapshotPointerExposesBoundedProjectionForDetailJoin()": "java.util.NoSuchElementException"
+      },
+      "com.example.lms.api.ChatTraceSnapshotPointerPersisterTest": {
+        "persistsAgentVisibleHarmonyMetadataEvenWhenTraceHtmlIsBlank()": "org.opentest4j.AssertionFailedError",
+        "capturesTraceHtmlAndAppendsSafeSnapshotPointer()": "org.opentest4j.AssertionFailedError",
+        "oversizedPublicEvidenceDoesNotReplaceOrCorruptTheExistingPointer()": "java.lang.NullPointerException"
+      }
+    },
+    "receipts": {
+      "assembleAndOriginalDifferential": {
+        "path": "expanded-red-build-status.json",
+        "sha256": "f7e588c7fcb33dad44fbf2963a21f578127e96f0da018eacbb0fef0bbe3719df"
+      },
+      "expandedGreenJavaAndNode": {
+        "path": "build-status.json",
+        "sha256": "fd960bf68df18d307d1a9bb8ce3da0bb67b7f8cb75438ac32f283ae403d2d4cc"
+      },
+      "stableDifferential": {
+        "path": "baseline-test-status.json",
+        "sha256": "8e65065a39d16f9a9586a75ad5e81c49a46d9759c41a4692dab7282bf85cac4d"
+      },
+      "fixturePatchReplay": {
+        "path": "trace-compatibility-replay.json",
+        "sha256": "a2c39b3812496a4732c9ab5c17ee2dcb098106a4aa45e9bcd351205e696e4562"
+      },
+      "exactGraphSourcePrePost": {
+        "path": "graph-overlay-binding.json",
+        "sha256": "32796d5880422aaae998d6cac873d2383f780f144066fbe7cddb917561d15484"
+      },
+      "exactJarThreeEndpointSanity": {
+        "path": "runtime-jar/receipt.json",
+        "sha256": "0bb5ea71e99a39f294582403193f5caeab76379d620ffebfc7ad9da7881c746e"
+      },
+      "exactJarChrome": {
+        "path": "runtime-jar-browser/receipt.json",
+        "sha256": "01246fed89b30951572f09c13b8ccb5a9487dd75d2ce75fc5ffa32b262f71cbc"
+      },
+      "defaultLocalSchema": {
+        "path": "runtime-bootrun-schema/receipt.json",
+        "sha256": "ddb6b94a72c03d27a14d361cc104f945d2906f7c9baeb66c95479a4d1d1b0c9d"
+      },
+      "browserAssertions": {
+        "path": "public-browser.json",
+        "sha256": "53ab825b073165f6dbd320ba9a060523b77eb59665d25d910889b114907e7e77"
+      },
+      "packagedGraphProofs": {
+        "path": "graph-proof-status.json",
+        "sha256": "c6873e582dc4ddb93a6d6ece96e937627e40ba7361bb05518ff9b3819d299ce9"
+      }
+    }
+  },
+  "finalPublicEndpoints": {
+    "runtime-bootrun-schema": {
+      "candidateJarSha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+      "mode": "bootrun",
+      "pass": true,
+      "startedSpring": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      },
+      "schema": {
+        "exit": 0,
+        "ok": true,
+        "translationMemory": true,
+        "chatSession": true,
+        "chatMessage": true,
+        "translationIndexes": 5,
+        "numericOrdinal": true,
+        "syntheticRowCount": 0
+      },
+      "portReleased": true,
+      "leaseReleased": true
+    },
+    "runtime-jar": {
+      "candidateJarSha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+      "mode": "jar",
+      "pass": true,
+      "startedSpring": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      },
+      "portReleased": true,
+      "leaseReleased": true
+    },
+    "runtime-jar-browser": {
+      "candidateJarSha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+      "mode": "jar",
+      "pass": true,
+      "startedSpring": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      },
+      "portReleased": true,
+      "leaseReleased": true
+    }
+  },
+  "finalPublicPhysicalProofs": {
+    "candidateJarSha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+    "graphPatchSha256": "097ebaf6966d925cb6fa4778baf2745bc81bc91598a9b84a24f8b462efe6a868",
+    "physical": {
+      "edges": {
+        "exit": 0,
+        "portReleased": true,
+        "leaseReleased": true,
+        "receipt": "g1/run-m4eh851v/receipt.json",
+        "fixtureSha256": "9ca9eccb605a93a3beceeafe4a7cf1ff57fbe2d6d60b72ff0d3cd51bba2cf98d"
+      },
+      "rank": {
+        "exit": 0,
+        "portReleased": true,
+        "leaseReleased": true,
+        "receipt": "g2/run-nl6lvgne/receipt.json",
+        "fixtureSha256": "1ed0156c863f901f014355c9e992ea6323113c2ad5e0142d7199680a24b8b241"
+      }
+    },
+    "bounded": {
+      "compileExit": 0,
+      "sourceSha256": {
+        "ProducerFixture.java": "5d6f45e3c4fb2967bacf14785790ae4bb364133c6ff1d35a0a7642ddf837f9f1",
+        "DownstreamWitnessProof.java": "98c26cb0aab9b8c3dbc603e6dcb117da65ef132e4af7d4b519dce89332d8b776",
+        "VerifierGraphContextProof.java": "969e0c46a6cddbaeb738d7c3d9e8b27dc4b31cad1c31116e73fc57b053b826b9"
+      },
+      "proofs": {
+        "downstream": 0,
+        "verifier": 0
+      }
+    }
+  },
+  "finalPublicReleaseReceiptsMatch": true,
+  "fOnOffAdmission": {
+    "candidateSha256": "d91b4469c38015bdcdfcef0a654bd6d335943d0c2d6a42e65a520e422f50669e",
+    "graphOnRequestHash12": "687c93ea2a3d",
+    "graphOffRequestHash12": "acfdce97101a",
+    "reservedLiveAttempt": 219,
+    "qualified": true,
+    "checks": {
+      "changedSealAndMatchingInput": true,
+      "graphOnQualification": true,
+      "orderedStoreAndOrigins": true,
+      "graphOffDirectAndOrdinaryControls": true
+    }
+  },
+  "fOnOfflineSourceControl": {
+    "attempt": 217,
+    "requestHash12": "687c93ea2a3d",
+    "sameStoreOrderedAuthorizedPairs": 1,
+    "negativeControls": {
+      "invertedOrderRejectedWithRecomputedWitness": true,
+      "differentEndpointRejectedWithRecomputedWitness": true,
+      "differentRevisionRejectedWithRecomputedWitness": true,
+      "differentOriginRejectedAgainstPersistedWitness": true,
+      "differentOriginRejectedWithRecomputedWitness": true
+    },
+    "independentStoreSourceDigestProjection": true,
+    "finalMatchingInlineRanksAnywhere": [],
+    "reopenedMatchingInlineRanksAnywhere": [],
+    "finalMatchingClaimAdjacentRanks": [],
+    "reopenedMatchingClaimAdjacentRanks": [],
+    "identicalPersistedBodyAndRows": false,
+    "singleExactCitedMaterialClaimAcrossActualStages": null,
+    "distinctCitedMaterialClaimCountsByStage": {
+      "rawDraft": 0,
+      "rawRepair": 0,
+      "verificationOutput": 0,
+      "final": 0,
+      "reopened": 0
+    },
+    "repairWireDirectives": []
+  },
+  "preexistingSkip": "com.example.lms.assist.NovaFocusServiceTest",
+  "rulecheck": {
+    "status": "PASS",
+    "counts": {
+      "INFO": 7
+    }
+  },
+  "publicReadmeLinks": {
+    "publicReadmeSha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177",
+    "links": [
+      {
+        "path": "portfolio/README.md",
+        "line": null
+      },
+      {
+        "path": "docs/portfolio/citation-history-walkthrough.gif",
+        "line": null
+      },
+      {
+        "path": "docs/portfolio/citation-demo.ko.md",
+        "line": null
+      },
+      {
+        "path": "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java",
+        "line": null
+      },
+      {
+        "path": "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java",
+        "line": null
+      },
+      {
+        "path": "docs/architecture/feature-status.md",
+        "line": null
+      },
+      {
+        "path": "main/resources/static/assets/chat/rag-orchestration.svg",
+        "line": null
+      },
+      {
+        "path": "gradle/wrapper/gradle-wrapper.properties",
+        "line": null
+      },
+      {
+        "path": "settings.gradle",
+        "line": null
+      },
+      {
+        "path": "main/resources/application.yml",
+        "line": null
+      },
+      {
+        "path": "main/resources/application-llm.yaml",
+        "line": null
+      },
+      {
+        "path": "docs/kb/BRAVE_SEARCH_API_ENV.md",
+        "line": null
+      },
+      {
+        "path": "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java",
+        "line": null
+      },
+      {
+        "path": "src/test/java/com/example/lms/prompt/StandardPromptBuilderEvidenceTest.java",
+        "line": null
+      },
+      {
+        "path": "LICENSE",
+        "line": null
+      },
+      {
+        "path": "main/java/com/example/lms/api/ChatApiController.java",
+        "line": 2942
+      },
+      {
+        "path": "main/java/com/example/lms/service/ChatService.java",
+        "line": 60
+      },
+      {
+        "path": "main/java/com/example/lms/service/ChatWorkflow.java",
+        "line": 877
+      },
+      {
+        "path": "main/java/com/example/lms/gptsearch/decision/DynamicRagRoutePolicy.java",
+        "line": 8
+      },
+      {
+        "path": "main/java/com/example/lms/service/rag/fusion/WeightedReciprocalRankFuser.java",
+        "line": 119
+      },
+      {
+        "path": "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java",
+        "line": 71
+      },
+      {
+        "path": "main/java/com/example/lms/service/routing/PolicyBasedModelRouter.java",
+        "line": 274
+      },
+      {
+        "path": "main/java/com/example/lms/api/ChatCancellationCommandHandler.java",
+        "line": 14
+      },
+      {
+        "path": "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+        "line": 20
+      },
+      {
+        "path": "main/resources/static/js/chat-evidence-graph.js",
+        "line": 295
+      },
+      {
+        "path": "build.gradle.kts",
+        "line": 17
+      },
+      {
+        "path": "build.gradle.kts",
+        "line": 910
+      },
+      {
+        "path": "build.gradle.kts",
+        "line": null
+      },
+      {
+        "path": "frontend/package.json",
+        "line": null
+      },
+      {
+        "path": "frontend/src/lib/bff.js",
+        "line": null
+      },
+      {
+        "path": "main/resources/application-meta-display.yml",
+        "line": null
+      },
+      {
+        "path": "Start-RAG.bat",
+        "line": null
+      },
+      {
+        "path": "main/java/com/example/lms/api/ChatApiController.java",
+        "line": 3516
+      },
+      {
+        "path": "main/java/com/example/lms/service/rag/kg/SeededGraphProperties.java",
+        "line": 11
+      }
+    ]
+  },
+  "publicReadmeNode": {
+    "tests": 12,
+    "pass": 12,
+    "fail": 0,
+    "skipped": 0
+  },
+  "sealedPublicReplay": {
+    "source": {
+      "status": "PASS",
+      "base": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+      "manifest": {
+        "bytes": 51459,
+        "sha256": "38a3546cfafdd3ed28cde4db181df62f697ab9aab52bdf41c05ebafc43129c9f"
+      },
+      "patch": {
+        "bytes": 450777,
+        "sha256": "aa89497b8bb16a3f9f05634d6f1aa95af29f904fecd551eb9b4806a01c7907f0"
+      },
+      "sourceOnly": false,
+      "archiveInputFiles": 3684,
+      "changedPaths": 36,
+      "newPaths": [
+        "docs/portfolio/citation-demo.ko.md",
+        "docs/portfolio/citation-history-walkthrough.gif",
+        "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java"
+      ],
+      "checkedRawBlobPreimagesAndExactPostimages": {
+        "README.md": {
+          "after": {
+            "bytes": 20020,
+            "sha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177"
+          },
+          "before": {
+            "bytes": 20218,
+            "sha256": "0561ec9b325140e970ce3196700a547bfc8b85ab513b1af0b4c319c899aace4e"
+          }
+        },
+        "docs/architecture/feature-status.md": {
+          "after": {
+            "bytes": 12752,
+            "sha256": "c40ddf5439c8c727883b143d632219be03ecd43234b51735db3e0c63e3934ba6"
+          },
+          "before": {
+            "bytes": 8766,
+            "sha256": "083bf910345a2294fdef457adec5bb79c420d115511b2bc9fb0b31ec0f8096fc"
+          }
+        },
+        "docs/development/README.md": {
+          "after": {
+            "bytes": 3159,
+            "sha256": "8c58f710d6fdefe6bacf61159f1ab12a2a5e220f8fe6d8630a7ec79318318e8b"
+          },
+          "before": {
+            "bytes": 3190,
+            "sha256": "3087d095fe28e81f2ba37cda6cd88c477a931adbc74a8f05476f36e8e624a2be"
+          }
+        },
+        "docs/portfolio/citation-demo.ko.md": {
+          "after": {
+            "bytes": 3588,
+            "sha256": "78daf366f42bdd6e93f7ee310301c3d006b77c9db5c3c1fe510cb69021645aa1"
+          },
+          "before": null
+        },
+        "docs/portfolio/citation-history-walkthrough.gif": {
+          "after": {
+            "bytes": 245198,
+            "sha256": "09fab8d1bb8d7995254fb3689b026e8c1c4ad55c6ce59f8e8283ed61ce9b3dd2"
+          },
+          "before": null
+        },
+        "main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java": {
+          "after": {
+            "bytes": 75183,
+            "sha256": "b8547962318406e8ef451b00e61831ec30a72c59a7443dc32aae1cc1f7809dbb"
+          },
+          "before": {
+            "bytes": 74271,
+            "sha256": "760607706bee5a5e06249add979c0403dfbd1291d361a4a9dc7562e726a60daf"
+          }
+        },
+        "main/java/com/example/lms/api/ChatApiController.java": {
+          "after": {
+            "bytes": 479553,
+            "sha256": "b7582f14b575d164fd3ef9acb3506f831a8c0f47e230f77f02f3835891f4412a"
+          },
+          "before": {
+            "bytes": 479725,
+            "sha256": "affb2de31c91566231bd6ba5051f68f69fbd97a9cbea6f376558fcd4bc4966b0"
+          }
+        },
+        "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+          "after": {
+            "bytes": 29594,
+            "sha256": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+          },
+          "before": {
+            "bytes": 27450,
+            "sha256": "73c6f0e6d6f796794eaa07ad7fb14768fb7e010ce010d687dac9f13e53700eff"
+          }
+        },
+        "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+          "after": {
+            "bytes": 18334,
+            "sha256": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+          },
+          "before": {
+            "bytes": 17847,
+            "sha256": "5597cd890ce71718a4d26dbe6a22b8d0c0366982fb4d49789ca4df7db769a2c5"
+          }
+        },
+        "main/java/com/example/lms/config/LangChainConfig.java": {
+          "after": {
+            "bytes": 56376,
+            "sha256": "b0d3a251c9a55c7b8918ba04604cfede30838ab6c2b4d7c53cc7d0cd627c92fb"
+          },
+          "before": {
+            "bytes": 56634,
+            "sha256": "850cbb67cc864f6639b45d491aa26627dbc5a283a0d82238523508a13aab6b56"
+          }
+        },
+        "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+          "after": {
+            "bytes": 7499,
+            "sha256": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+          },
+          "before": {
+            "bytes": 4790,
+            "sha256": "8e94dc0975d9aa26753a0a024e9cf3de8db3c76f7c444a2583d973a4cb78f12d"
+          }
+        },
+        "main/java/com/example/lms/entity/TranslationMemory.java": {
+          "after": {
+            "bytes": 11483,
+            "sha256": "4f448311849ae168f24ea57c39b4a0bcd94fc042da8427b8c86758cd1cf5e066"
+          },
+          "before": {
+            "bytes": 11516,
+            "sha256": "2622091bc7657bf250035e170db1d02b05b0eb4ceefbf0d739a6353f9e52e1ee"
+          }
+        },
+        "main/java/com/example/lms/service/ChatWorkflow.java": {
+          "after": {
+            "bytes": 1126117,
+            "sha256": "ff87b8003dadd89296eb78b5b512de5fabe18951ea9060877121ff45bb41c449"
+          },
+          "before": {
+            "bytes": 1124713,
+            "sha256": "3511b05f5081e26d86ead1b0e89e5d632c4c6010fea705d92c2009354f45ffa6"
+          }
+        },
+        "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+          "after": {
+            "bytes": 99485,
+            "sha256": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+          },
+          "before": {
+            "bytes": 98605,
+            "sha256": "4e82657bcd7cbf385ad5082c1a76db873bee14fff1f0d60a08daf51e0f405773"
+          }
+        },
+        "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+          "after": {
+            "bytes": 25492,
+            "sha256": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+          },
+          "before": {
+            "bytes": 24452,
+            "sha256": "d81c0341c613dc5c863aea204698c6deba2a9a3b0659135544e9311bd2a81ed4"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+          "after": {
+            "bytes": 51364,
+            "sha256": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+          },
+          "before": {
+            "bytes": 50776,
+            "sha256": "21937ea6592c260dd9e66d270ee9f067dc5451b26a204430955c1dac7868a7dc"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+          "after": {
+            "bytes": 5623,
+            "sha256": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241"
+          },
+          "before": null
+        },
+        "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+          "after": {
+            "bytes": 40008,
+            "sha256": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95"
+          },
+          "before": {
+            "bytes": 37672,
+            "sha256": "27109b66d1a235af937a374ff87e859e3e0c25e57bb44ade84461dbc03155da1"
+          }
+        },
+        "main/resources/application.yml": {
+          "after": {
+            "bytes": 33735,
+            "sha256": "8b9578729eea5a0d0b65bcf11e8872f7817dac78cf7f6cd95b32745516287ed0"
+          },
+          "before": {
+            "bytes": 33420,
+            "sha256": "7ef29724ba53d534f0ce35d5d8cc3a06e3b09392efe5767fe83681b5a8f57b06"
+          }
+        },
+        "main/resources/static/js/chat-answer-renderer.js": {
+          "after": {
+            "bytes": 18260,
+            "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+          },
+          "before": {
+            "bytes": 18210,
+            "sha256": "2d08a6cb989382ea57a2d07cac1b06c4270006dc6c9e52d8380a449df5af5eac"
+          }
+        },
+        "main/resources/static/js/chat-evidence-graph.js": {
+          "after": {
+            "bytes": 47020,
+            "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+          },
+          "before": {
+            "bytes": 46468,
+            "sha256": "f71661304503c03091fbcdd2b7877d8abfe0b48bfb1a4cfc6341a5a6bab3ac12"
+          }
+        },
+        "main/resources/static/js/chat.js": {
+          "after": {
+            "bytes": 470239,
+            "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+          },
+          "before": {
+            "bytes": 469502,
+            "sha256": "6d5a880891b9be1b1c3aa25a3606e8bf75e06451d9a5b137d6e9b928c1184866"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java": {
+          "after": {
+            "bytes": 13196,
+            "sha256": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+          },
+          "before": {
+            "bytes": 11828,
+            "sha256": "51632f6a9c4c99d710b149cb900f30057d2e27f2fb4f15ff6c77ad1bb523ef69"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java": {
+          "after": {
+            "bytes": 5780,
+            "sha256": "d28602e3541109d3415b99770eebf5fb8f1288f977582eee128142df3c647f16"
+          },
+          "before": {
+            "bytes": 5675,
+            "sha256": "7f7982559f25daf5a0ca53df7ba340cf70d6517c16d4f6395b5205729524e27f"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java": {
+          "after": {
+            "bytes": 24090,
+            "sha256": "a2db0814059e60633bc1b9d82757c9977f9610f0f34cfa09262862b8a18cf33a"
+          },
+          "before": {
+            "bytes": 23008,
+            "sha256": "647cdbf4f14aa5efd7f2881f884d9a8263da376f15328d694157e8f437018166"
+          }
+        },
+        "src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java": {
+          "after": {
+            "bytes": 16996,
+            "sha256": "6e0cf07c66602ab26c1067947d82c457547ba30a2725ae42300cd16051b12f70"
+          },
+          "before": {
+            "bytes": 18098,
+            "sha256": "7acbe8e404fa140692107d4e2c9140fb8e5da3226076b192d9ab4588203c171f"
+          }
+        },
+        "src/test/java/com/example/lms/assist/NovaFocusServiceTest.java": {
+          "after": {
+            "bytes": 90973,
+            "sha256": "c01f6d7fbbb6c1c03114c83eaf0af298bde72700d73c580c6a699cbb9bf74203"
+          },
+          "before": {
+            "bytes": 91228,
+            "sha256": "a6d158489ae26e969c21c30751a982d550d22cf23cd6fe8b41c3dd8cb46eea4f"
+          }
+        },
+        "src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java": {
+          "after": {
+            "bytes": 23525,
+            "sha256": "f4721fe46343b16e3f424f8846bb6a13ac6f44680bfecb99a6702b4979d2d3e3"
+          },
+          "before": {
+            "bytes": 22836,
+            "sha256": "d60a26b353e98f6e7a41adfcdf5cd69a3f4a1f3b07c439bd42f2c81a88776193"
+          }
+        },
+        "src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java": {
+          "after": {
+            "bytes": 22251,
+            "sha256": "5578d544efb4a380bff175c435593c37634db4ff6f8f22db512dfdbe819ef3e6"
+          },
+          "before": {
+            "bytes": 21655,
+            "sha256": "0bc98a2c19c69edc18e564af018739a4a10a74a3fb4bada283cef491b030f33d"
+          }
+        },
+        "src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java": {
+          "after": {
+            "bytes": 2695,
+            "sha256": "cb161e189f79bd02be7ba4dd2afc015babcbc1d76fcf5d2d1e85f29e66c4e6d2"
+          },
+          "before": {
+            "bytes": 1575,
+            "sha256": "cb8007f8caa6f5eed9e8aadfe72a43e569a1d92127680c827334e5a8bb905421"
+          }
+        },
+        "src/test/java/service/rag/concurrency/SemaphoreGateTest.java": {
+          "after": {
+            "bytes": 1390,
+            "sha256": "5b0794479283c396ae3422a1a2d9a3f3f23911a645e8bc1bc6008426945e1846"
+          },
+          "before": {
+            "bytes": 1004,
+            "sha256": "70e3b82450266918b11f9f88a4a61e3301859bb10d6fa8bd97a478d5da4cc64a"
+          }
+        },
+        "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+          "after": {
+            "bytes": 19714,
+            "sha256": "2d9f25f2be4ce23e69363059484056c515624ed27a0f6a61073555178766857a"
+          },
+          "before": {
+            "bytes": 18314,
+            "sha256": "6e538d262602049d87360bf13835bc213398d79c8dc46b3d5285aac3273aeffe"
+          }
+        },
+        "src/test/js/chat-evidence-graph-ux.test.cjs": {
+          "after": {
+            "bytes": 24253,
+            "sha256": "d2c93acf2362bf6e397af880a285f681e92c6642c5010e124cdb69c855c0608e"
+          },
+          "before": {
+            "bytes": 22694,
+            "sha256": "57f3df2a0ecfd8c6f0cb47f28f13d4d75091b811b41e582e45a16e636581e725"
+          }
+        },
+        "src/test/js/chat-evidence-graph.test.cjs": {
+          "after": {
+            "bytes": 17032,
+            "sha256": "8427e5e765332ffe61ca639624166425eea8a186f1dd4f03464b465178a1b8e0"
+          },
+          "before": {
+            "bytes": 16637,
+            "sha256": "0632dab26f56d9365b242a441f8f35d05c38a7d6ad38c83e8fda04d80a66762e"
+          }
+        },
+        "src/test/js/chat-evidence-rail-replace.test.cjs": {
+          "after": {
+            "bytes": 8527,
+            "sha256": "e0c1ae1ec6d8974aeb402c1f3df5d4b3003b0dcfa789359b10b1149fdbd01e50"
+          },
+          "before": {
+            "bytes": 8490,
+            "sha256": "9586e98724e02ae5e042a7d6c702aa4a6a0bd6bf33fa835c4caf663473d531db"
+          }
+        },
+        "src/test/js/chat-evidence-status-regression.test.cjs": {
+          "after": {
+            "bytes": 12526,
+            "sha256": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+          },
+          "before": {
+            "bytes": 10652,
+            "sha256": "b9d0c80792c20139a121590c695e5fb963bed3f470254e849eda44c97d3f1138"
+          }
+        }
+      },
+      "exactReverseThenForward": true,
+      "gitRepositoryDiscoveredFromWorkspace": false,
+      "verifiedPortableLFOnlyPaths": [
+        "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java",
+        "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java",
+        "main/java/com/example/lms/dto/RagEvidenceMetadata.java",
+        "main/java/com/example/lms/service/ChatWorkflow.java",
+        "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java",
+        "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java",
+        "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java"
+      ],
+      "readmeSha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177",
+      "finalReadmeShaMatched": true
+    },
+    "quickstart": {
+      "gradleExit": 0,
+      "selectedTests": [
+        "*.ChatApiControllerEvidenceIntegrityTest",
+        "*.StandardPromptBuilderEvidenceTest",
+        "*.ChatTraceSnapshotPointerPersisterTest",
+        "*.ChatTraceMetaMessageRestorerTest"
+      ],
+      "command": [
+        "--offline",
+        "--no-daemon",
+        "--console=plain",
+        "--max-workers=2",
+        "--project-cache-dir",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\var\\astra-closeout-20261208\\public-portable-sol03\\project-cache",
+        ":compileJava",
+        ":assemble",
+        ":bootJar",
+        ":compileTestJava",
+        ":test",
+        "--tests",
+        "*.ChatApiControllerEvidenceIntegrityTest",
+        "--tests",
+        "*.StandardPromptBuilderEvidenceTest",
+        "--tests",
+        "*.ChatTraceSnapshotPointerPersisterTest",
+        "--tests",
+        "*.ChatTraceMetaMessageRestorerTest",
+        ":checkLangchain4jVersionPurity"
+      ],
+      "junitSuiteNames": [
+        "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+        "com.example.lms.api.ChatTraceMetaMessageRestorerTest",
+        "com.example.lms.api.ChatTraceSnapshotPointerPersisterTest",
+        "com.example.lms.prompt.StandardPromptBuilderEvidenceTest"
+      ],
+      "tests": 40,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "expanded": {
+      "gradleExit": 0,
+      "selectedTests": [
+        "*.ChatApiControllerEvidenceIntegrityTest",
+        "*.StandardPromptBuilderEvidenceTest",
+        "*.OpenAiEndpointCompatibilityTest",
+        "*.ChatGptOAuthCatalogReloadTest",
+        "*.OnnxCrossEncoderRerankerTest",
+        "*.OnnxSemaphoreGateTest",
+        "*.ConversationArchiveIngestServiceTest",
+        "*.BrainStateChatWorkflowAspectTest",
+        "*.ConversateCueRoutingPolicyTest",
+        "*.NovaFocusServiceTest",
+        "*.SemaphoreGateTest",
+        "*.Neo4jKgChunkWriterTest",
+        "*.Neo4jKnowledgeGraphPropertiesTest",
+        "*.GraphRagChunkingServiceTest",
+        "*.GeneralGraphScopeTest",
+        "*.GeneralGraphSourceAuthorityTest",
+        "*.RagEvidenceAttributionLineageTest",
+        "*.RagEvidenceAttributionServiceTest",
+        "*.RagEvidenceLineageDedupTest",
+        "*.ChatTraceMetaMessageRestorerTest",
+        "*.ChatTraceSnapshotPointerPersisterTest",
+        "*.ChatWorkflowPriorWebEvidenceTest"
+      ],
+      "command": [
+        "--offline",
+        "--no-daemon",
+        "--console=plain",
+        "--max-workers=2",
+        "--project-cache-dir",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\var\\astra-closeout-20261208\\public-portable-sol03\\project-cache",
+        ":test",
+        "--tests",
+        "*.ChatApiControllerEvidenceIntegrityTest",
+        "--tests",
+        "*.StandardPromptBuilderEvidenceTest",
+        "--tests",
+        "*.OpenAiEndpointCompatibilityTest",
+        "--tests",
+        "*.ChatGptOAuthCatalogReloadTest",
+        "--tests",
+        "*.OnnxCrossEncoderRerankerTest",
+        "--tests",
+        "*.OnnxSemaphoreGateTest",
+        "--tests",
+        "*.ConversationArchiveIngestServiceTest",
+        "--tests",
+        "*.BrainStateChatWorkflowAspectTest",
+        "--tests",
+        "*.ConversateCueRoutingPolicyTest",
+        "--tests",
+        "*.NovaFocusServiceTest",
+        "--tests",
+        "*.SemaphoreGateTest",
+        "--tests",
+        "*.Neo4jKgChunkWriterTest",
+        "--tests",
+        "*.Neo4jKnowledgeGraphPropertiesTest",
+        "--tests",
+        "*.GraphRagChunkingServiceTest",
+        "--tests",
+        "*.GeneralGraphScopeTest",
+        "--tests",
+        "*.GeneralGraphSourceAuthorityTest",
+        "--tests",
+        "*.RagEvidenceAttributionLineageTest",
+        "--tests",
+        "*.RagEvidenceAttributionServiceTest",
+        "--tests",
+        "*.RagEvidenceLineageDedupTest",
+        "--tests",
+        "*.ChatTraceMetaMessageRestorerTest",
+        "--tests",
+        "*.ChatTraceSnapshotPointerPersisterTest",
+        "--tests",
+        "*.ChatWorkflowPriorWebEvidenceTest",
+        ":checkLangchain4jVersionPurity",
+        ":app:checkSpringDependencyLocks"
+      ],
+      "junitSuiteNames": [
+        "com.abandonware.ai.addons.onnx.OnnxSemaphoreGateTest",
+        "com.abandonware.ai.service.onnx.OnnxCrossEncoderRerankerTest",
+        "com.example.lms.api.ChatApiControllerEvidenceIntegrityTest",
+        "com.example.lms.api.ChatTraceMetaMessageRestorerTest",
+        "com.example.lms.api.ChatTraceSnapshotPointerPersisterTest",
+        "com.example.lms.assist.ConversateCueRoutingPolicyTest",
+        "com.example.lms.assist.NovaFocusServiceTest",
+        "com.example.lms.conversation.archive.ConversationArchiveIngestServiceTest",
+        "com.example.lms.llm.ChatGptOAuthCatalogReloadTest",
+        "com.example.lms.llm.OpenAiEndpointCompatibilityTest",
+        "com.example.lms.prompt.StandardPromptBuilderEvidenceTest",
+        "com.example.lms.service.ChatWorkflowPriorWebEvidenceTest",
+        "com.example.lms.service.rag.RagEvidenceAttributionLineageTest",
+        "com.example.lms.service.rag.RagEvidenceAttributionServiceTest",
+        "com.example.lms.service.rag.RagEvidenceLineageDedupTest",
+        "com.example.lms.service.rag.graph.BrainStateChatWorkflowAspectTest",
+        "com.example.lms.service.rag.graph.GeneralGraphScopeTest",
+        "com.example.lms.service.rag.graph.GeneralGraphSourceAuthorityTest",
+        "com.example.lms.service.rag.graph.GraphRagChunkingServiceTest",
+        "com.example.lms.service.rag.graph.Neo4jKgChunkWriterTest",
+        "com.example.lms.service.rag.kg.Neo4jKnowledgeGraphPropertiesTest",
+        "service.onnx.OnnxCrossEncoderRerankerTest",
+        "service.rag.concurrency.SemaphoreGateTest"
+      ],
+      "tests": 264,
+      "skipped": 1,
+      "failures": 0,
+      "errors": 0
+    },
+    "jarComparison": {
+      "previousJarSha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+      "candidateJarSha256": "cc5017d992749e063e1e61f1cec9e21b13d5839dbfdc2141e5b49e2d68d01a0c",
+      "applicationClassesCompared": 4454,
+      "nestedLibrariesCompared": 169,
+      "uncompressedEntriesCompared": 5003,
+      "differingEntries": {
+        "BOOT-INF/classes/com/example/lms/service/ChatWorkflow.class": {
+          "before": {
+            "bytes": 1005829,
+            "sha256": "c18401d4d77ed830bf7a54c4b8abc8421963b948fada107448524d6231bb4878"
+          },
+          "after": {
+            "bytes": 1005829,
+            "sha256": "9089e86b88265696c1d1f486a420b76094a744d60247819a02a053e5099d3895"
+          },
+          "newlineEncodingOnly": false
+        },
+        "BOOT-INF/classes/git.properties": {
+          "before": {
+            "bytes": 271,
+            "sha256": "9f41315ce402920adc571a46042572e8a55fb9283843d4fc496d7e680c275ebe"
+          },
+          "after": {
+            "bytes": 273,
+            "sha256": "252099a15bd6c13e8912e127e2f621fb6ca503f80628132054521118663b63d7"
+          },
+          "newlineEncodingOnly": false
+        },
+        "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar": {
+          "before": {
+            "bytes": 261,
+            "sha256": "ccf9ddedec95fe2266598ae6888ecb35b4eeabca6dc97ab4b0e2a6d72be12e4e"
+          },
+          "after": {
+            "bytes": 261,
+            "sha256": "b539b902b61d547dba03d128ed891ec9340499e9558815b40329831027959657"
+          },
+          "newlineEncodingOnly": false
+        },
+        "META-INF/build-info.properties": {
+          "before": {
+            "bytes": 271,
+            "sha256": "59fea92036f5888199285a17fdda2bf03f2da2d0e532b0fb42a2ebdf2b418d4c"
+          },
+          "after": {
+            "bytes": 273,
+            "sha256": "3167b1b695c3b13c24f8eaf92423f9ebcdfb3477377d3b6f63f8b934327d5bf9"
+          },
+          "newlineEncodingOnly": false
+        }
+      },
+      "differingApplicationClasses": [
+        "BOOT-INF/classes/com/example/lms/service/ChatWorkflow.class"
+      ],
+      "differingNestedLibraries": [
+        "BOOT-INF/lib/app-0.0.1-SNAPSHOT.jar"
+      ]
+    },
+    "workflowComparison": {
+      "classEntry": "BOOT-INF/classes/com/example/lms/service/ChatWorkflow.class",
+      "prevClassSha256": "c18401d4d77ed830bf7a54c4b8abc8421963b948fada107448524d6231bb4878",
+      "portableClassSha256": "9089e86b88265696c1d1f486a420b76094a744d60247819a02a053e5099d3895",
+      "differentByteCount": 10,
+      "differentSections": {
+        "constantPool[17825].tag1": {
+          "positions": [
+            373219,
+            373220,
+            373221,
+            373222,
+            373223
+          ],
+          "count": 5
+        },
+        "constantPool[17838].tag1": {
+          "positions": [
+            373716,
+            373717,
+            373718,
+            373719,
+            373720
+          ],
+          "count": 5
+        }
+      },
+      "javapRawOutputIdentical": false,
+      "javapInstructionsDescriptorsAndLineTablesIdenticalAfterOnlyObservedLvtNameReplacements": true,
+      "observedLvtNameReplacements": {
+        "patt753864$temp": "patt741305$temp",
+        "patt730415$temp": "patt718262$temp"
+      },
+      "onlyTheseTwoUtf8ConstantPoolEntriesDiffer": true,
+      "nestedAppEntriesByteIdentical": true,
+      "nestedAppEntries": [
+        "META-INF/",
+        "META-INF/MANIFEST.MF"
+      ]
+    },
+    "boundedGraph": {
+      "compileExit": 0,
+      "sourceSha256": {
+        "ProducerFixture.java": "5d6f45e3c4fb2967bacf14785790ae4bb364133c6ff1d35a0a7642ddf837f9f1",
+        "DownstreamWitnessProof.java": "98c26cb0aab9b8c3dbc603e6dcb117da65ef132e4af7d4b519dce89332d8b776",
+        "VerifierGraphContextProof.java": "969e0c46a6cddbaeb738d7c3d9e8b27dc4b31cad1c31116e73fc57b053b826b9"
+      },
+      "proofs": {
+        "downstream": 0,
+        "verifier": 0
+      },
+      "candidateJarSha256": "cc5017d992749e063e1e61f1cec9e21b13d5839dbfdc2141e5b49e2d68d01a0c",
+      "status": "PASS"
+    },
+    "http": {
+      "candidateJarSha256": "cc5017d992749e063e1e61f1cec9e21b13d5839dbfdc2141e5b49e2d68d01a0c",
+      "mode": "jar",
+      "pass": true,
+      "startedSpring": true,
+      "chatStatus": 200,
+      "loginStatus": 200,
+      "protectedStatus": 403,
+      "assets": {
+        "chat.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+        },
+        "chat-evidence-graph.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+        },
+        "chat-answer-renderer.js": {
+          "status": 200,
+          "matchesJar": true,
+          "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+        }
+      },
+      "portReleased": true,
+      "leaseReleased": true
+    }
+  },
+  "sealedPublicReceipt": {
+    "status": "PASS",
+    "publicMain": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+    "sealedManifestSha256": "38a3546cfafdd3ed28cde4db181df62f697ab9aab52bdf41c05ebafc43129c9f",
+    "sealedPatchSha256": "aa89497b8bb16a3f9f05634d6f1aa95af29f904fecd551eb9b4806a01c7907f0",
+    "finalReadmeSha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177",
+    "verifiedChangedPaths": 36,
+    "createdPaths": [
+      "docs/portfolio/citation-demo.ko.md",
+      "docs/portfolio/citation-history-walkthrough.gif",
+      "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java"
+    ],
+    "exactForwardAndReverse": true,
+    "priorJarSha256": "267f0fdf90c8218bfc887c8b22d4da871505628b87a482aa12f820ff096d4b8d",
+    "portableJarSha256": "cc5017d992749e063e1e61f1cec9e21b13d5839dbfdc2141e5b49e2d68d01a0c",
+    "portableJar": "build/astrapublicportable/root/libs/src111_merge15.jar",
+    "applicationClassesCompared": 4454,
+    "rawClassByteMatches": 4453,
+    "classDifference": "Only two javac pattern temporary LocalVariableTable names in ChatWorkflow.class; normalized javap identical.",
+    "nestedLibraryRawMatches": 168,
+    "emptyNestedAppJarContainsSameEntryBytes": true,
+    "differingBuildMetadataKeys": {
+      "BOOT-INF/classes/git.properties": [
+        "awx.build.host",
+        "awx.build.id",
+        "awx.worktree",
+        "git.build.time"
+      ],
+      "META-INF/build-info.properties": [
+        "build.awx.build.host",
+        "build.awx.build.id",
+        "build.awx.worktree",
+        "build.time"
+      ]
+    },
+    "quickstartTests": {
+      "tests": 40,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "expandedJUnitSuites": 23,
+    "expandedJUnitTests": {
+      "tests": 264,
+      "skipped": 1,
+      "failures": 0,
+      "errors": 0
+    },
+    "http": {
+      "/chat": 200,
+      "/login": 200,
+      "anonymous /admin": 403
+    },
+    "servedAssetsMatchJar": true,
+    "localPortAndLeaseReleased": true,
+    "boundedPackagedTypedGraphProofs": {
+      "downstream": 0,
+      "verifier": 0
+    },
+    "receiptSha256": {
+      "source-aa89497b8bb1.json": "9e21d8742e621182dcbb9ac2baf1ecbb0a70afeeb6cb8c690e5fbf1f628030d4",
+      "quickstart.json": "cabf08d0e089626dca89730edb0ddef57d5432beb25e10b8aca2b6605221bba0",
+      "expanded.json": "6099e2656859edc1b8626b087bfd6bc58f2467e014085f7d183b7d4412f12d5a",
+      "runtime-jar/receipt.json": "cb6dca9ad3d2a3133517c1ef4e83405b6e298ccfeb2bac616b1a5f3dd42db37a",
+      "jar-content-compare.json": "5e631e573418479c49265d7823ae4d074b4593ef36040fcb057835bc435587c5",
+      "workflow-bytecode-analysis.json": "083de961d286df752fb643f14057c5b403bc621db51a263255f95d343ab7784f",
+      "portable-bounded-graph.json": "1042deb68cabbd1bb9c5d8f0d3af94e6d28f096454ded23d1add95b9dc1be13f"
+    }
+  },
+  "separateConcurrentRun307": {
+    "verdict": "HOLD_EXACT_GRAPH_END_TO_END",
+    "firstFailure": "runtime_seeded_two_hop_retrieval_before_rerank_or_compression",
+    "observedGraphStatus": "partial_deadline_exhausted",
+    "specificDeadlineCauseProven": false,
+    "candidateSha256": "531530ee4d9e558de6bec30745a9e4b508d3979af356003c2fb229652e90fc4f",
+    "requestHash": "70dc7fbab99b0a2e08b6257759b7b805843f8429ddb44295ffc506f36ed1cb89",
+    "inputHashesVerified": 3
+  }
+}

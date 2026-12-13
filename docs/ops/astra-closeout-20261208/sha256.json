@@ -1,0 +1,1314 @@
+{
+  "developerHead": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "exactPublicSequenceForwardAndReverse": true,
+  "extensions": {
+    "public-typed-witness": {
+      "bindingSha256": "32796d5880422aaae998d6cac873d2383f780f144066fbe7cddb917561d15484",
+      "evidence": [
+        {
+          "archivePath": "extensions/public-typed-witness/build-status.json",
+          "bytes": 6729,
+          "input": "var/astra-closeout-20261208/public-graph-release/build-status.json",
+          "sha256": "fd960bf68df18d307d1a9bb8ce3da0bb67b7f8cb75438ac32f283ae403d2d4cc"
+        },
+        {
+          "archivePath": "extensions/public-typed-witness/trace-compatibility-replay.json",
+          "bytes": 498,
+          "input": "var/astra-closeout-20261208/public-graph-release/trace-compatibility-replay.json",
+          "sha256": "a2c39b3812496a4732c9ab5c17ee2dcb098106a4aa45e9bcd351205e696e4562"
+        },
+        {
+          "archivePath": "extensions/public-typed-witness/baseline-differential.json",
+          "bytes": 450,
+          "input": "var/astra-closeout-20261208/package/public-typed-witness-differential.json",
+          "sha256": "9fe7cc8f3c7453eae7f92de524e38cc953ac0777b0cd37763ed37db992d1fbdf"
+        },
+        {
+          "archivePath": "extensions/public-typed-witness/graph-proof-status.json",
+          "bytes": 1188,
+          "input": "var/astra-closeout-20261208/public-graph-release/graph-proof-status.json",
+          "sha256": "c6873e582dc4ddb93a6d6ece96e937627e40ba7361bb05518ff9b3819d299ce9"
+        },
+        {
+          "archivePath": "extensions/public-typed-witness/bootrun-schema.json",
+          "bytes": 1457,
+          "input": "var/astra-closeout-20261208/public-graph-release/runtime-bootrun-schema/receipt.json",
+          "sha256": "ddb6b94a72c03d27a14d361cc104f945d2906f7c9baeb66c95479a4d1d1b0c9d"
+        },
+        {
+          "archivePath": "extensions/public-typed-witness/jar-browser.json",
+          "bytes": 1250,
+          "input": "var/astra-closeout-20261208/public-graph-release/runtime-jar-browser/receipt.json",
+          "sha256": "01246fed89b30951572f09c13b8ccb5a9487dd75d2ce75fc5ffa32b262f71cbc"
+        },
+        {
+          "archivePath": "extensions/public-typed-witness/release-status.json",
+          "bytes": 3183,
+          "input": "var/astra-closeout-20261208/public-graph-release/release-status.json",
+          "sha256": "690b39abd970e20fdf6ecd7f803a485be08071296fe77b73940238246256ee19"
+        }
+      ],
+      "exactPublicSequenceForwardAndReverse": true,
+      "newlineEncodingOnlyDifferences": {
+        "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+          "replay": {
+            "bytes": 29594,
+            "sha256": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+          },
+          "tested": {
+            "bytes": 30115,
+            "sha256": "d94ec11e1da4718ecd90ed7406f2ca7304087514e2e34b9afe8240f94b468841"
+          }
+        },
+        "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+          "replay": {
+            "bytes": 18334,
+            "sha256": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+          },
+          "tested": {
+            "bytes": 18685,
+            "sha256": "8fdaf680672d5cffd62220847cf30e3867bee7d1a6296f95ab2b32fc9c872603"
+          }
+        },
+        "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+          "replay": {
+            "bytes": 7499,
+            "sha256": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+          },
+          "tested": {
+            "bytes": 7665,
+            "sha256": "0b114e5e39a258b51caa8ab09dba2ffaaf69d3ddfd3e3340aa250b16a80736dd"
+          }
+        },
+        "main/java/com/example/lms/service/ChatWorkflow.java": {
+          "replay": {
+            "bytes": 1126117,
+            "sha256": "ff87b8003dadd89296eb78b5b512de5fabe18951ea9060877121ff45bb41c449"
+          },
+          "tested": {
+            "bytes": 1146014,
+            "sha256": "d7cf03adb3e408c6ad01aa36066000b1c28c757963cd7aeeb8ff4ca12634fa98"
+          }
+        },
+        "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+          "replay": {
+            "bytes": 99485,
+            "sha256": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+          },
+          "tested": {
+            "bytes": 101433,
+            "sha256": "af8f0812e907e89f241307174de3dec7f12bf2e42a8f781fd17057256a1206ce"
+          }
+        },
+        "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+          "replay": {
+            "bytes": 25492,
+            "sha256": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+          },
+          "tested": {
+            "bytes": 26073,
+            "sha256": "473649c20ce797a14ae82d9dcd8b5bbc58f4e1b7d1af950de1a3e684e74bd2e7"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+          "replay": {
+            "bytes": 51364,
+            "sha256": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+          },
+          "tested": {
+            "bytes": 52377,
+            "sha256": "a5c9f6ff5f6b0c92a13e592a1425a243509135e28092b6f7a4a18f2e487a34f1"
+          }
+        }
+      },
+      "replayFrom": "Pinned public main after public-main.patch and public-main-prerequisites.patch"
+    }
+  },
+  "patches": {
+    "public-main-prerequisites.patch": {
+      "bytes": 33270,
+      "exactForwardAndReverse": true,
+      "files": {
+        "main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java": {
+          "after": {
+            "bytes": 75183,
+            "sha256": "b8547962318406e8ef451b00e61831ec30a72c59a7443dc32aae1cc1f7809dbb"
+          },
+          "before": {
+            "bytes": 74271,
+            "sha256": "760607706bee5a5e06249add979c0403dfbd1291d361a4a9dc7562e726a60daf"
+          }
+        },
+        "main/java/com/example/lms/config/LangChainConfig.java": {
+          "after": {
+            "bytes": 56376,
+            "sha256": "b0d3a251c9a55c7b8918ba04604cfede30838ab6c2b4d7c53cc7d0cd627c92fb"
+          },
+          "before": {
+            "bytes": 56634,
+            "sha256": "850cbb67cc864f6639b45d491aa26627dbc5a283a0d82238523508a13aab6b56"
+          }
+        },
+        "main/java/com/example/lms/entity/TranslationMemory.java": {
+          "after": {
+            "bytes": 11483,
+            "sha256": "4f448311849ae168f24ea57c39b4a0bcd94fc042da8427b8c86758cd1cf5e066"
+          },
+          "before": {
+            "bytes": 11516,
+            "sha256": "2622091bc7657bf250035e170db1d02b05b0eb4ceefbf0d739a6353f9e52e1ee"
+          }
+        },
+        "main/resources/application.yml": {
+          "after": {
+            "bytes": 33735,
+            "sha256": "8b9578729eea5a0d0b65bcf11e8872f7817dac78cf7f6cd95b32745516287ed0"
+          },
+          "before": {
+            "bytes": 33420,
+            "sha256": "7ef29724ba53d534f0ce35d5d8cc3a06e3b09392efe5767fe83681b5a8f57b06"
+          }
+        },
+        "src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java": {
+          "after": {
+            "bytes": 16996,
+            "sha256": "6e0cf07c66602ab26c1067947d82c457547ba30a2725ae42300cd16051b12f70"
+          },
+          "before": {
+            "bytes": 18098,
+            "sha256": "7acbe8e404fa140692107d4e2c9140fb8e5da3226076b192d9ab4588203c171f"
+          }
+        },
+        "src/test/java/com/example/lms/assist/NovaFocusServiceTest.java": {
+          "after": {
+            "bytes": 90973,
+            "sha256": "c01f6d7fbbb6c1c03114c83eaf0af298bde72700d73c580c6a699cbb9bf74203"
+          },
+          "before": {
+            "bytes": 91228,
+            "sha256": "a6d158489ae26e969c21c30751a982d550d22cf23cd6fe8b41c3dd8cb46eea4f"
+          }
+        },
+        "src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java": {
+          "after": {
+            "bytes": 23525,
+            "sha256": "f4721fe46343b16e3f424f8846bb6a13ac6f44680bfecb99a6702b4979d2d3e3"
+          },
+          "before": {
+            "bytes": 22836,
+            "sha256": "d60a26b353e98f6e7a41adfcdf5cd69a3f4a1f3b07c439bd42f2c81a88776193"
+          }
+        },
+        "src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java": {
+          "after": {
+            "bytes": 22251,
+            "sha256": "5578d544efb4a380bff175c435593c37634db4ff6f8f22db512dfdbe819ef3e6"
+          },
+          "before": {
+            "bytes": 21655,
+            "sha256": "0bc98a2c19c69edc18e564af018739a4a10a74a3fb4bada283cef491b030f33d"
+          }
+        },
+        "src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java": {
+          "after": {
+            "bytes": 2695,
+            "sha256": "cb161e189f79bd02be7ba4dd2afc015babcbc1d76fcf5d2d1e85f29e66c4e6d2"
+          },
+          "before": {
+            "bytes": 1575,
+            "sha256": "cb8007f8caa6f5eed9e8aadfe72a43e569a1d92127680c827334e5a8bb905421"
+          }
+        },
+        "src/test/java/service/rag/concurrency/SemaphoreGateTest.java": {
+          "after": {
+            "bytes": 1390,
+            "sha256": "5b0794479283c396ae3422a1a2d9a3f3f23911a645e8bc1bc6008426945e1846"
+          },
+          "before": {
+            "bytes": 1004,
+            "sha256": "70e3b82450266918b11f9f88a4a61e3301859bb10d6fa8bd97a478d5da4cc64a"
+          }
+        },
+        "src/test/js/chat-evidence-rail-replace.test.cjs": {
+          "after": {
+            "bytes": 8527,
+            "sha256": "e0c1ae1ec6d8974aeb402c1f3df5d4b3003b0dcfa789359b10b1149fdbd01e50"
+          },
+          "before": {
+            "bytes": 8490,
+            "sha256": "9586e98724e02ae5e042a7d6c702aa4a6a0bd6bf33fa835c4caf663473d531db"
+          }
+        }
+      },
+      "sha256": "d0159c22ce036c6c7052b2d966ffa2628e77401dde26851ca62f62d4e888f950"
+    },
+    "public-main-with-typed-witness.patch": {
+      "bytes": 450777,
+      "exactForwardAndReverse": true,
+      "files": {
+        "README.md": {
+          "after": {
+            "bytes": 20020,
+            "sha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177"
+          },
+          "before": {
+            "bytes": 20218,
+            "sha256": "0561ec9b325140e970ce3196700a547bfc8b85ab513b1af0b4c319c899aace4e"
+          }
+        },
+        "docs/architecture/feature-status.md": {
+          "after": {
+            "bytes": 12752,
+            "sha256": "c40ddf5439c8c727883b143d632219be03ecd43234b51735db3e0c63e3934ba6"
+          },
+          "before": {
+            "bytes": 8766,
+            "sha256": "083bf910345a2294fdef457adec5bb79c420d115511b2bc9fb0b31ec0f8096fc"
+          }
+        },
+        "docs/development/README.md": {
+          "after": {
+            "bytes": 3159,
+            "sha256": "8c58f710d6fdefe6bacf61159f1ab12a2a5e220f8fe6d8630a7ec79318318e8b"
+          },
+          "before": {
+            "bytes": 3190,
+            "sha256": "3087d095fe28e81f2ba37cda6cd88c477a931adbc74a8f05476f36e8e624a2be"
+          }
+        },
+        "docs/portfolio/citation-demo.ko.md": {
+          "after": {
+            "bytes": 3588,
+            "sha256": "78daf366f42bdd6e93f7ee310301c3d006b77c9db5c3c1fe510cb69021645aa1"
+          },
+          "before": null
+        },
+        "docs/portfolio/citation-history-walkthrough.gif": {
+          "after": {
+            "bytes": 245198,
+            "sha256": "09fab8d1bb8d7995254fb3689b026e8c1c4ad55c6ce59f8e8283ed61ce9b3dd2"
+          },
+          "before": null
+        },
+        "main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java": {
+          "after": {
+            "bytes": 75183,
+            "sha256": "b8547962318406e8ef451b00e61831ec30a72c59a7443dc32aae1cc1f7809dbb"
+          },
+          "before": {
+            "bytes": 74271,
+            "sha256": "760607706bee5a5e06249add979c0403dfbd1291d361a4a9dc7562e726a60daf"
+          }
+        },
+        "main/java/com/example/lms/api/ChatApiController.java": {
+          "after": {
+            "bytes": 479553,
+            "sha256": "b7582f14b575d164fd3ef9acb3506f831a8c0f47e230f77f02f3835891f4412a"
+          },
+          "before": {
+            "bytes": 479725,
+            "sha256": "affb2de31c91566231bd6ba5051f68f69fbd97a9cbea6f376558fcd4bc4966b0"
+          }
+        },
+        "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+          "after": {
+            "bytes": 29594,
+            "sha256": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+          },
+          "before": {
+            "bytes": 27450,
+            "sha256": "73c6f0e6d6f796794eaa07ad7fb14768fb7e010ce010d687dac9f13e53700eff"
+          }
+        },
+        "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+          "after": {
+            "bytes": 18334,
+            "sha256": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+          },
+          "before": {
+            "bytes": 17847,
+            "sha256": "5597cd890ce71718a4d26dbe6a22b8d0c0366982fb4d49789ca4df7db769a2c5"
+          }
+        },
+        "main/java/com/example/lms/config/LangChainConfig.java": {
+          "after": {
+            "bytes": 56376,
+            "sha256": "b0d3a251c9a55c7b8918ba04604cfede30838ab6c2b4d7c53cc7d0cd627c92fb"
+          },
+          "before": {
+            "bytes": 56634,
+            "sha256": "850cbb67cc864f6639b45d491aa26627dbc5a283a0d82238523508a13aab6b56"
+          }
+        },
+        "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+          "after": {
+            "bytes": 7499,
+            "sha256": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+          },
+          "before": {
+            "bytes": 4790,
+            "sha256": "8e94dc0975d9aa26753a0a024e9cf3de8db3c76f7c444a2583d973a4cb78f12d"
+          }
+        },
+        "main/java/com/example/lms/entity/TranslationMemory.java": {
+          "after": {
+            "bytes": 11483,
+            "sha256": "4f448311849ae168f24ea57c39b4a0bcd94fc042da8427b8c86758cd1cf5e066"
+          },
+          "before": {
+            "bytes": 11516,
+            "sha256": "2622091bc7657bf250035e170db1d02b05b0eb4ceefbf0d739a6353f9e52e1ee"
+          }
+        },
+        "main/java/com/example/lms/service/ChatWorkflow.java": {
+          "after": {
+            "bytes": 1126117,
+            "sha256": "ff87b8003dadd89296eb78b5b512de5fabe18951ea9060877121ff45bb41c449"
+          },
+          "before": {
+            "bytes": 1124713,
+            "sha256": "3511b05f5081e26d86ead1b0e89e5d632c4c6010fea705d92c2009354f45ffa6"
+          }
+        },
+        "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+          "after": {
+            "bytes": 99485,
+            "sha256": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+          },
+          "before": {
+            "bytes": 98605,
+            "sha256": "4e82657bcd7cbf385ad5082c1a76db873bee14fff1f0d60a08daf51e0f405773"
+          }
+        },
+        "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+          "after": {
+            "bytes": 25492,
+            "sha256": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+          },
+          "before": {
+            "bytes": 24452,
+            "sha256": "d81c0341c613dc5c863aea204698c6deba2a9a3b0659135544e9311bd2a81ed4"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+          "after": {
+            "bytes": 51364,
+            "sha256": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+          },
+          "before": {
+            "bytes": 50776,
+            "sha256": "21937ea6592c260dd9e66d270ee9f067dc5451b26a204430955c1dac7868a7dc"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+          "after": {
+            "bytes": 5623,
+            "sha256": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241"
+          },
+          "before": null
+        },
+        "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+          "after": {
+            "bytes": 40008,
+            "sha256": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95"
+          },
+          "before": {
+            "bytes": 37672,
+            "sha256": "27109b66d1a235af937a374ff87e859e3e0c25e57bb44ade84461dbc03155da1"
+          }
+        },
+        "main/resources/application.yml": {
+          "after": {
+            "bytes": 33735,
+            "sha256": "8b9578729eea5a0d0b65bcf11e8872f7817dac78cf7f6cd95b32745516287ed0"
+          },
+          "before": {
+            "bytes": 33420,
+            "sha256": "7ef29724ba53d534f0ce35d5d8cc3a06e3b09392efe5767fe83681b5a8f57b06"
+          }
+        },
+        "main/resources/static/js/chat-answer-renderer.js": {
+          "after": {
+            "bytes": 18260,
+            "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+          },
+          "before": {
+            "bytes": 18210,
+            "sha256": "2d08a6cb989382ea57a2d07cac1b06c4270006dc6c9e52d8380a449df5af5eac"
+          }
+        },
+        "main/resources/static/js/chat-evidence-graph.js": {
+          "after": {
+            "bytes": 47020,
+            "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+          },
+          "before": {
+            "bytes": 46468,
+            "sha256": "f71661304503c03091fbcdd2b7877d8abfe0b48bfb1a4cfc6341a5a6bab3ac12"
+          }
+        },
+        "main/resources/static/js/chat.js": {
+          "after": {
+            "bytes": 470239,
+            "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+          },
+          "before": {
+            "bytes": 469502,
+            "sha256": "6d5a880891b9be1b1c3aa25a3606e8bf75e06451d9a5b137d6e9b928c1184866"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java": {
+          "after": {
+            "bytes": 13196,
+            "sha256": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+          },
+          "before": {
+            "bytes": 11828,
+            "sha256": "51632f6a9c4c99d710b149cb900f30057d2e27f2fb4f15ff6c77ad1bb523ef69"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java": {
+          "after": {
+            "bytes": 5780,
+            "sha256": "d28602e3541109d3415b99770eebf5fb8f1288f977582eee128142df3c647f16"
+          },
+          "before": {
+            "bytes": 5675,
+            "sha256": "7f7982559f25daf5a0ca53df7ba340cf70d6517c16d4f6395b5205729524e27f"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java": {
+          "after": {
+            "bytes": 24090,
+            "sha256": "a2db0814059e60633bc1b9d82757c9977f9610f0f34cfa09262862b8a18cf33a"
+          },
+          "before": {
+            "bytes": 23008,
+            "sha256": "647cdbf4f14aa5efd7f2881f884d9a8263da376f15328d694157e8f437018166"
+          }
+        },
+        "src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java": {
+          "after": {
+            "bytes": 16996,
+            "sha256": "6e0cf07c66602ab26c1067947d82c457547ba30a2725ae42300cd16051b12f70"
+          },
+          "before": {
+            "bytes": 18098,
+            "sha256": "7acbe8e404fa140692107d4e2c9140fb8e5da3226076b192d9ab4588203c171f"
+          }
+        },
+        "src/test/java/com/example/lms/assist/NovaFocusServiceTest.java": {
+          "after": {
+            "bytes": 90973,
+            "sha256": "c01f6d7fbbb6c1c03114c83eaf0af298bde72700d73c580c6a699cbb9bf74203"
+          },
+          "before": {
+            "bytes": 91228,
+            "sha256": "a6d158489ae26e969c21c30751a982d550d22cf23cd6fe8b41c3dd8cb46eea4f"
+          }
+        },
+        "src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java": {
+          "after": {
+            "bytes": 23525,
+            "sha256": "f4721fe46343b16e3f424f8846bb6a13ac6f44680bfecb99a6702b4979d2d3e3"
+          },
+          "before": {
+            "bytes": 22836,
+            "sha256": "d60a26b353e98f6e7a41adfcdf5cd69a3f4a1f3b07c439bd42f2c81a88776193"
+          }
+        },
+        "src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java": {
+          "after": {
+            "bytes": 22251,
+            "sha256": "5578d544efb4a380bff175c435593c37634db4ff6f8f22db512dfdbe819ef3e6"
+          },
+          "before": {
+            "bytes": 21655,
+            "sha256": "0bc98a2c19c69edc18e564af018739a4a10a74a3fb4bada283cef491b030f33d"
+          }
+        },
+        "src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java": {
+          "after": {
+            "bytes": 2695,
+            "sha256": "cb161e189f79bd02be7ba4dd2afc015babcbc1d76fcf5d2d1e85f29e66c4e6d2"
+          },
+          "before": {
+            "bytes": 1575,
+            "sha256": "cb8007f8caa6f5eed9e8aadfe72a43e569a1d92127680c827334e5a8bb905421"
+          }
+        },
+        "src/test/java/service/rag/concurrency/SemaphoreGateTest.java": {
+          "after": {
+            "bytes": 1390,
+            "sha256": "5b0794479283c396ae3422a1a2d9a3f3f23911a645e8bc1bc6008426945e1846"
+          },
+          "before": {
+            "bytes": 1004,
+            "sha256": "70e3b82450266918b11f9f88a4a61e3301859bb10d6fa8bd97a478d5da4cc64a"
+          }
+        },
+        "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+          "after": {
+            "bytes": 19714,
+            "sha256": "2d9f25f2be4ce23e69363059484056c515624ed27a0f6a61073555178766857a"
+          },
+          "before": {
+            "bytes": 18314,
+            "sha256": "6e538d262602049d87360bf13835bc213398d79c8dc46b3d5285aac3273aeffe"
+          }
+        },
+        "src/test/js/chat-evidence-graph-ux.test.cjs": {
+          "after": {
+            "bytes": 24253,
+            "sha256": "d2c93acf2362bf6e397af880a285f681e92c6642c5010e124cdb69c855c0608e"
+          },
+          "before": {
+            "bytes": 22694,
+            "sha256": "57f3df2a0ecfd8c6f0cb47f28f13d4d75091b811b41e582e45a16e636581e725"
+          }
+        },
+        "src/test/js/chat-evidence-graph.test.cjs": {
+          "after": {
+            "bytes": 17032,
+            "sha256": "8427e5e765332ffe61ca639624166425eea8a186f1dd4f03464b465178a1b8e0"
+          },
+          "before": {
+            "bytes": 16637,
+            "sha256": "0632dab26f56d9365b242a441f8f35d05c38a7d6ad38c83e8fda04d80a66762e"
+          }
+        },
+        "src/test/js/chat-evidence-rail-replace.test.cjs": {
+          "after": {
+            "bytes": 8527,
+            "sha256": "e0c1ae1ec6d8974aeb402c1f3df5d4b3003b0dcfa789359b10b1149fdbd01e50"
+          },
+          "before": {
+            "bytes": 8490,
+            "sha256": "9586e98724e02ae5e042a7d6c702aa4a6a0bd6bf33fa835c4caf663473d531db"
+          }
+        },
+        "src/test/js/chat-evidence-status-regression.test.cjs": {
+          "after": {
+            "bytes": 12526,
+            "sha256": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+          },
+          "before": {
+            "bytes": 10652,
+            "sha256": "b9d0c80792c20139a121590c695e5fb963bed3f470254e849eda44c97d3f1138"
+          }
+        }
+      },
+      "sha256": "aa89497b8bb16a3f9f05634d6f1aa95af29f904fecd551eb9b4806a01c7907f0"
+    },
+    "public-main.patch": {
+      "bytes": 369899,
+      "exactForwardAndReverse": true,
+      "files": {
+        "README.md": {
+          "after": {
+            "bytes": 20020,
+            "sha256": "869c0ffd9e5c01ffee7d41793481efcc782b71128c7dc0bc8f4edafc8f38e177"
+          },
+          "before": {
+            "bytes": 20218,
+            "sha256": "0561ec9b325140e970ce3196700a547bfc8b85ab513b1af0b4c319c899aace4e"
+          }
+        },
+        "docs/architecture/feature-status.md": {
+          "after": {
+            "bytes": 12752,
+            "sha256": "c40ddf5439c8c727883b143d632219be03ecd43234b51735db3e0c63e3934ba6"
+          },
+          "before": {
+            "bytes": 8766,
+            "sha256": "083bf910345a2294fdef457adec5bb79c420d115511b2bc9fb0b31ec0f8096fc"
+          }
+        },
+        "docs/development/README.md": {
+          "after": {
+            "bytes": 3159,
+            "sha256": "8c58f710d6fdefe6bacf61159f1ab12a2a5e220f8fe6d8630a7ec79318318e8b"
+          },
+          "before": {
+            "bytes": 3190,
+            "sha256": "3087d095fe28e81f2ba37cda6cd88c477a931adbc74a8f05476f36e8e624a2be"
+          }
+        },
+        "docs/portfolio/citation-demo.ko.md": {
+          "after": {
+            "bytes": 3588,
+            "sha256": "78daf366f42bdd6e93f7ee310301c3d006b77c9db5c3c1fe510cb69021645aa1"
+          },
+          "before": null
+        },
+        "docs/portfolio/citation-history-walkthrough.gif": {
+          "after": {
+            "bytes": 245198,
+            "sha256": "09fab8d1bb8d7995254fb3689b026e8c1c4ad55c6ce59f8e8283ed61ce9b3dd2"
+          },
+          "before": null
+        },
+        "main/java/com/example/lms/api/ChatApiController.java": {
+          "after": {
+            "bytes": 479553,
+            "sha256": "b7582f14b575d164fd3ef9acb3506f831a8c0f47e230f77f02f3835891f4412a"
+          },
+          "before": {
+            "bytes": 479725,
+            "sha256": "affb2de31c91566231bd6ba5051f68f69fbd97a9cbea6f376558fcd4bc4966b0"
+          }
+        },
+        "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+          "after": {
+            "bytes": 37959,
+            "sha256": "b93edbc8987c2b3e7e08c24fcada4744e61458e10d3e9fedb196405eafa87cf6"
+          },
+          "before": {
+            "bytes": 37672,
+            "sha256": "27109b66d1a235af937a374ff87e859e3e0c25e57bb44ade84461dbc03155da1"
+          }
+        },
+        "main/resources/static/js/chat-answer-renderer.js": {
+          "after": {
+            "bytes": 18260,
+            "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+          },
+          "before": {
+            "bytes": 18210,
+            "sha256": "2d08a6cb989382ea57a2d07cac1b06c4270006dc6c9e52d8380a449df5af5eac"
+          }
+        },
+        "main/resources/static/js/chat-evidence-graph.js": {
+          "after": {
+            "bytes": 47020,
+            "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+          },
+          "before": {
+            "bytes": 46468,
+            "sha256": "f71661304503c03091fbcdd2b7877d8abfe0b48bfb1a4cfc6341a5a6bab3ac12"
+          }
+        },
+        "main/resources/static/js/chat.js": {
+          "after": {
+            "bytes": 470239,
+            "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+          },
+          "before": {
+            "bytes": 469502,
+            "sha256": "6d5a880891b9be1b1c3aa25a3606e8bf75e06451d9a5b137d6e9b928c1184866"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java": {
+          "after": {
+            "bytes": 13196,
+            "sha256": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+          },
+          "before": {
+            "bytes": 11828,
+            "sha256": "51632f6a9c4c99d710b149cb900f30057d2e27f2fb4f15ff6c77ad1bb523ef69"
+          }
+        },
+        "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+          "after": {
+            "bytes": 19714,
+            "sha256": "2d9f25f2be4ce23e69363059484056c515624ed27a0f6a61073555178766857a"
+          },
+          "before": {
+            "bytes": 18314,
+            "sha256": "6e538d262602049d87360bf13835bc213398d79c8dc46b3d5285aac3273aeffe"
+          }
+        },
+        "src/test/js/chat-evidence-graph-ux.test.cjs": {
+          "after": {
+            "bytes": 24253,
+            "sha256": "d2c93acf2362bf6e397af880a285f681e92c6642c5010e124cdb69c855c0608e"
+          },
+          "before": {
+            "bytes": 22694,
+            "sha256": "57f3df2a0ecfd8c6f0cb47f28f13d4d75091b811b41e582e45a16e636581e725"
+          }
+        },
+        "src/test/js/chat-evidence-graph.test.cjs": {
+          "after": {
+            "bytes": 17032,
+            "sha256": "8427e5e765332ffe61ca639624166425eea8a186f1dd4f03464b465178a1b8e0"
+          },
+          "before": {
+            "bytes": 16637,
+            "sha256": "0632dab26f56d9365b242a441f8f35d05c38a7d6ad38c83e8fda04d80a66762e"
+          }
+        },
+        "src/test/js/chat-evidence-status-regression.test.cjs": {
+          "after": {
+            "bytes": 12526,
+            "sha256": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+          },
+          "before": {
+            "bytes": 10652,
+            "sha256": "b9d0c80792c20139a121590c695e5fb963bed3f470254e849eda44c97d3f1138"
+          }
+        }
+      },
+      "sha256": "16118c566144e0d700739e52ccc627dff3b0ed607e0c6bdc203a1eb02e77e890"
+    },
+    "public-typed-witness-fixtures.patch": {
+      "bytes": 9440,
+      "exactForwardAndReverse": true,
+      "files": {
+        "src/test/java/com/example/lms/api/ChatTraceMetaMessageRestorerTest.java": {
+          "after": {
+            "bytes": 5780,
+            "sha256": "d28602e3541109d3415b99770eebf5fb8f1288f977582eee128142df3c647f16"
+          },
+          "before": {
+            "bytes": 5675,
+            "sha256": "7f7982559f25daf5a0ca53df7ba340cf70d6517c16d4f6395b5205729524e27f"
+          }
+        },
+        "src/test/java/com/example/lms/api/ChatTraceSnapshotPointerPersisterTest.java": {
+          "after": {
+            "bytes": 24090,
+            "sha256": "a2db0814059e60633bc1b9d82757c9977f9610f0f34cfa09262862b8a18cf33a"
+          },
+          "before": {
+            "bytes": 23008,
+            "sha256": "647cdbf4f14aa5efd7f2881f884d9a8263da376f15328d694157e8f437018166"
+          }
+        }
+      },
+      "sha256": "b8fd21e3505f95447288490c7099ced6bc8440c7dcf2d75c82c36f24f4be49b5"
+    },
+    "public-typed-witness.patch": {
+      "bytes": 39293,
+      "exactForwardAndReverse": true,
+      "files": {
+        "main/java/com/example/lms/api/ChatTraceMetaMessageRestorer.java": {
+          "after": {
+            "bytes": 29594,
+            "sha256": "569e185296531f0bfb85ee4f942fdf06105f3f3f864f1440f20c8fd5373b4ba4"
+          },
+          "before": {
+            "bytes": 27450,
+            "sha256": "73c6f0e6d6f796794eaa07ad7fb14768fb7e010ce010d687dac9f13e53700eff"
+          }
+        },
+        "main/java/com/example/lms/api/ChatTraceSnapshotPointerPersister.java": {
+          "after": {
+            "bytes": 18334,
+            "sha256": "f896b3387ebb5138c2da6da819fd5e74e1578320809044afc6fb26aa9686c9e1"
+          },
+          "before": {
+            "bytes": 17847,
+            "sha256": "5597cd890ce71718a4d26dbe6a22b8d0c0366982fb4d49789ca4df7db769a2c5"
+          }
+        },
+        "main/java/com/example/lms/dto/RagEvidenceMetadata.java": {
+          "after": {
+            "bytes": 7499,
+            "sha256": "e56f0b74b37bbde17eb54e5d88daee0b5602cc68ed28e5538cd3542b93df97b0"
+          },
+          "before": {
+            "bytes": 4790,
+            "sha256": "8e94dc0975d9aa26753a0a024e9cf3de8db3c76f7c444a2583d973a4cb78f12d"
+          }
+        },
+        "main/java/com/example/lms/service/ChatWorkflow.java": {
+          "after": {
+            "bytes": 1126117,
+            "sha256": "ff87b8003dadd89296eb78b5b512de5fabe18951ea9060877121ff45bb41c449"
+          },
+          "before": {
+            "bytes": 1124713,
+            "sha256": "3511b05f5081e26d86ead1b0e89e5d632c4c6010fea705d92c2009354f45ffa6"
+          }
+        },
+        "main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java": {
+          "after": {
+            "bytes": 99485,
+            "sha256": "4014fc6e918baafbb986170f4cbffcfc58c56aa0305074d560c65e4be8abd258"
+          },
+          "before": {
+            "bytes": 98605,
+            "sha256": "4e82657bcd7cbf385ad5082c1a76db873bee14fff1f0d60a08daf51e0f405773"
+          }
+        },
+        "main/java/com/example/lms/service/rag/graph/Neo4jKgChunkWriter.java": {
+          "after": {
+            "bytes": 25492,
+            "sha256": "4ab7d9eaa6d91d6460b7c406feb81d855c8e146dde6bba4c0a538c16c0087b8d"
+          },
+          "before": {
+            "bytes": 24452,
+            "sha256": "d81c0341c613dc5c863aea204698c6deba2a9a3b0659135544e9311bd2a81ed4"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/KnowledgeGraphHandler.java": {
+          "after": {
+            "bytes": 51364,
+            "sha256": "0ad436689a82c323f56fbdd36a60532de5b9b5a823e9f175a2004a566c15521f"
+          },
+          "before": {
+            "bytes": 50776,
+            "sha256": "21937ea6592c260dd9e66d270ee9f067dc5451b26a204430955c1dac7868a7dc"
+          }
+        },
+        "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java": {
+          "after": {
+            "bytes": 5623,
+            "sha256": "0eb410eb7d74f527904730c0bc96e88a57163e8facb511b31462afaa89260241"
+          },
+          "before": null
+        },
+        "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+          "after": {
+            "bytes": 40008,
+            "sha256": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95"
+          },
+          "before": {
+            "bytes": 37959,
+            "sha256": "b93edbc8987c2b3e7e08c24fcada4744e61458e10d3e9fedb196405eafa87cf6"
+          }
+        }
+      },
+      "sha256": "7c1a96cc18a8dcf427c7045e1246d087c155388ca925662fb8a9e3698b243350"
+    },
+    "working-tree.patch": {
+      "bytes": 332924,
+      "exactForwardAndReverse": true,
+      "files": {
+        "README.md": {
+          "after": {
+            "bytes": 9874,
+            "sha256": "812094d480070d9be3ca7cc252979b41c9030e718bfce24021c365c8ec930857"
+          },
+          "before": {
+            "bytes": 8409,
+            "sha256": "8f94ece7c334931b95bdebf58c1e0e401f2a56acef8f9c13e6193d5921b05782"
+          }
+        },
+        "docs/development/README.md": {
+          "after": {
+            "bytes": 3159,
+            "sha256": "8c58f710d6fdefe6bacf61159f1ab12a2a5e220f8fe6d8630a7ec79318318e8b"
+          },
+          "before": {
+            "bytes": 3190,
+            "sha256": "3087d095fe28e81f2ba37cda6cd88c477a931adbc74a8f05476f36e8e624a2be"
+          }
+        },
+        "docs/portfolio/citation-demo.ko.md": {
+          "after": {
+            "bytes": 3588,
+            "sha256": "78daf366f42bdd6e93f7ee310301c3d006b77c9db5c3c1fe510cb69021645aa1"
+          },
+          "before": null
+        },
+        "docs/portfolio/citation-history-walkthrough.gif": {
+          "after": {
+            "bytes": 245198,
+            "sha256": "09fab8d1bb8d7995254fb3689b026e8c1c4ad55c6ce59f8e8283ed61ce9b3dd2"
+          },
+          "before": null
+        },
+        "main/java/com/example/lms/config/LangChainConfig.java": {
+          "after": {
+            "bytes": 56376,
+            "sha256": "b0d3a251c9a55c7b8918ba04604cfede30838ab6c2b4d7c53cc7d0cd627c92fb"
+          },
+          "before": {
+            "bytes": 56634,
+            "sha256": "850cbb67cc864f6639b45d491aa26627dbc5a283a0d82238523508a13aab6b56"
+          }
+        },
+        "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+          "after": {
+            "bytes": 40008,
+            "sha256": "52a8aadd78d71be3a61fc24d6e14b0f6cf882a42e4576627f7a977f6553ddb95"
+          },
+          "before": {
+            "bytes": 39721,
+            "sha256": "521b49c48074a0e979fe0fd914e50517750ca70f6324ac9cf8096b7795e8f470"
+          }
+        },
+        "main/resources/static/js/chat-answer-renderer.js": {
+          "after": {
+            "bytes": 18260,
+            "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+          },
+          "before": {
+            "bytes": 18210,
+            "sha256": "2d08a6cb989382ea57a2d07cac1b06c4270006dc6c9e52d8380a449df5af5eac"
+          }
+        },
+        "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+          "after": {
+            "bytes": 20260,
+            "sha256": "68fee574176e9718a4be32b9470a15ad9c5344c24801557900c11460aeb4f92b"
+          },
+          "before": {
+            "bytes": 19697,
+            "sha256": "82ffa127a2f8714e89eaef3494127c38a3694cb0adb5e2ef89f2768ec2e8b2e5"
+          }
+        }
+      },
+      "sha256": "aa97c4c8af3803b5db4898dd0d6268cbb0f62e947c4211a9ef44f4f8b6aef476"
+    }
+  },
+  "pinnedPublicMain": "1dc7f554accc275affe8a57f676e832f5fb0a7eb",
+  "pinnedTree": "c9d765743b3c25c10363a40a4f87a055182add65",
+  "publicBuildAndRuntime": {
+    "gradleExit": 0,
+    "jarSha256": "67b8055264c4de5436bc175908d8185edeeeab39ee9246e52d45142bf49e8f7d",
+    "jsExit": 0,
+    "runtime": {
+      "var/astra-closeout-20261208/public/runtime-bootrun-schema/receipt.json": {
+        "chatStatus": 200,
+        "loginStatus": 200,
+        "mode": "bootrun",
+        "protectedStatus": 403
+      },
+      "var/astra-closeout-20261208/public/runtime-jar-browser/receipt.json": {
+        "chatStatus": 200,
+        "loginStatus": 200,
+        "mode": "jar",
+        "protectedStatus": 403
+      },
+      "var/astra-closeout-20261208/public/runtime-jar/receipt.json": {
+        "chatStatus": 200,
+        "loginStatus": 200,
+        "mode": "jar",
+        "protectedStatus": 403
+      }
+    }
+  },
+  "publicWorkspacePostimages": {
+    "main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java": {
+      "bytes": 75183,
+      "sha256": "b8547962318406e8ef451b00e61831ec30a72c59a7443dc32aae1cc1f7809dbb"
+    },
+    "main/java/com/example/lms/api/ChatApiController.java": {
+      "bytes": 479553,
+      "sha256": "b7582f14b575d164fd3ef9acb3506f831a8c0f47e230f77f02f3835891f4412a"
+    },
+    "main/java/com/example/lms/config/LangChainConfig.java": {
+      "bytes": 56376,
+      "sha256": "b0d3a251c9a55c7b8918ba04604cfede30838ab6c2b4d7c53cc7d0cd627c92fb"
+    },
+    "main/java/com/example/lms/entity/TranslationMemory.java": {
+      "bytes": 11483,
+      "sha256": "4f448311849ae168f24ea57c39b4a0bcd94fc042da8427b8c86758cd1cf5e066"
+    },
+    "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java": {
+      "bytes": 37959,
+      "sha256": "b93edbc8987c2b3e7e08c24fcada4744e61458e10d3e9fedb196405eafa87cf6"
+    },
+    "main/resources/application.yml": {
+      "bytes": 33735,
+      "sha256": "8b9578729eea5a0d0b65bcf11e8872f7817dac78cf7f6cd95b32745516287ed0"
+    },
+    "main/resources/static/js/chat-answer-renderer.js": {
+      "bytes": 18260,
+      "sha256": "293e0e0a96ace3b851550604b6aef49ef1400dac3611fb2a5190d75780daeec2"
+    },
+    "main/resources/static/js/chat-evidence-graph.js": {
+      "bytes": 47020,
+      "sha256": "f9c0b6d5b508699530652f373e4f01ede90384c1b8394c35a131ccd39833151b"
+    },
+    "main/resources/static/js/chat.js": {
+      "bytes": 470239,
+      "sha256": "2db7fde54173b6cc72b0f31d6ca7f5e4370429871f8fc0818df203ab6a0c340f"
+    },
+    "src/test/java/com/example/lms/api/ChatApiControllerEvidenceIntegrityTest.java": {
+      "bytes": 13196,
+      "sha256": "7fb164fb3ac113d57133974614d7cf61bb18a976b44e9ad06e6397250500c4f7"
+    },
+    "src/test/java/com/example/lms/assist/ConversateCueRoutingPolicyTest.java": {
+      "bytes": 16996,
+      "sha256": "6e0cf07c66602ab26c1067947d82c457547ba30a2725ae42300cd16051b12f70"
+    },
+    "src/test/java/com/example/lms/assist/NovaFocusServiceTest.java": {
+      "bytes": 90973,
+      "sha256": "c01f6d7fbbb6c1c03114c83eaf0af298bde72700d73c580c6a699cbb9bf74203"
+    },
+    "src/test/java/com/example/lms/conversation/archive/ConversationArchiveIngestServiceTest.java": {
+      "bytes": 23525,
+      "sha256": "f4721fe46343b16e3f424f8846bb6a13ac6f44680bfecb99a6702b4979d2d3e3"
+    },
+    "src/test/java/com/example/lms/service/rag/graph/BrainStateChatWorkflowAspectTest.java": {
+      "bytes": 22251,
+      "sha256": "5578d544efb4a380bff175c435593c37634db4ff6f8f22db512dfdbe819ef3e6"
+    },
+    "src/test/java/service/onnx/OnnxCrossEncoderRerankerTest.java": {
+      "bytes": 2695,
+      "sha256": "cb161e189f79bd02be7ba4dd2afc015babcbc1d76fcf5d2d1e85f29e66c4e6d2"
+    },
+    "src/test/java/service/rag/concurrency/SemaphoreGateTest.java": {
+      "bytes": 1390,
+      "sha256": "5b0794479283c396ae3422a1a2d9a3f3f23911a645e8bc1bc6008426945e1846"
+    },
+    "src/test/js/chat-answer-renderer-stream-perf.test.cjs": {
+      "bytes": 19714,
+      "sha256": "2d9f25f2be4ce23e69363059484056c515624ed27a0f6a61073555178766857a"
+    },
+    "src/test/js/chat-evidence-graph-ux.test.cjs": {
+      "bytes": 24253,
+      "sha256": "d2c93acf2362bf6e397af880a285f681e92c6642c5010e124cdb69c855c0608e"
+    },
+    "src/test/js/chat-evidence-graph.test.cjs": {
+      "bytes": 17032,
+      "sha256": "8427e5e765332ffe61ca639624166425eea8a186f1dd4f03464b465178a1b8e0"
+    },
+    "src/test/js/chat-evidence-rail-replace.test.cjs": {
+      "bytes": 8527,
+      "sha256": "e0c1ae1ec6d8974aeb402c1f3df5d4b3003b0dcfa789359b10b1149fdbd01e50"
+    },
+    "src/test/js/chat-evidence-status-regression.test.cjs": {
+      "bytes": 12526,
+      "sha256": "be2ebe2f7e9cdf56d93268305a74aa39352299ca7b6813c58f0b669653a9c7b4"
+    }
+  },
+  "replayInputs": {
+    "checks/neo4j/GraphBoltProof.java": {
+      "bytes": 3473,
+      "sha256": "bf5231718be02bb0c81097546182a769354e85f372e54ea76f2d597e0444cfaf"
+    },
+    "checks/neo4j/run_graph_proof.py": {
+      "bytes": 5668,
+      "sha256": "82d5c3d91830202d383bc9ac8d4a7e8689ff3a1977ea979ce822ef6bd2336487"
+    },
+    "replay/README.md": {
+      "bytes": 3755,
+      "sha256": "09597ba427631766577f10a605337109a6e48f8de1fb2cd047096d99c0c2511e"
+    },
+    "replay/browser-receipt.json": {
+      "bytes": 1188,
+      "sha256": "1cf2016498d45dd2e0a9fe0969e2104f6828dc2647b3342343bffd05b06b8f89"
+    },
+    "replay/citation-literal-chrome.cjs": {
+      "bytes": 7509,
+      "sha256": "90be8221e103e016b8cf751e3910aaf0720a8d1550a018d3e4366446ad1bcd57"
+    },
+    "replay/citation-literal-preimage-red.json": {
+      "bytes": 7041,
+      "sha256": "b626355929fde0dff341fa3b33387e6dd31a011de8a14d24e27f0c92054eda24"
+    },
+    "replay/citation-literal-public-main-red.json": {
+      "bytes": 7044,
+      "sha256": "bf61ec9e2a1d1111b5170d38a5801c7901fdffe6666cc1550bbd092a88237c72"
+    },
+    "replay/citation-literal-worktree-green.json": {
+      "bytes": 5494,
+      "sha256": "898dd87b5bee85b6f76d8cca120f209544046a47b25724fac33f0c0969cb7259"
+    },
+    "replay/development-build.json": {
+      "bytes": 9371,
+      "sha256": "d7e1445024cd2ee8e5a3fdfe8e56ff7888bd003ba409b32732a7a9f13816c65f"
+    },
+    "replay/development-chrome.json": {
+      "bytes": 3758,
+      "sha256": "46e702d8f82c269ac13a2a5b09da6b52321a4b4f7217cc409063ac3bb7e6473f"
+    },
+    "replay/development-exact-java.json": {
+      "bytes": 3625,
+      "sha256": "e7e1649c97c7f1689e0acf091b5141838fe72b3abcd23db2d5554f85ee87141e"
+    },
+    "replay/devin-receipts.json": {
+      "bytes": 2290,
+      "sha256": "01659c3a139dd1ae367ed31e2bab25aa1714d44a16754e6fb75946157bda25f8"
+    },
+    "replay/f-experiment-held-summary.json": {
+      "bytes": 7409,
+      "sha256": "20a2a3560642494ec95513f315d31f56e0dfef1dcf6c17047f083a7037c995f0"
+    },
+    "replay/gif-receipt.json": {
+      "bytes": 458,
+      "sha256": "e27b960dc3bc2cfa26c782f9c382bd43b70e1af41595469ead30f178f0a5e18d"
+    },
+    "replay/independent-review.ko.md": {
+      "bytes": 5961,
+      "sha256": "05bee49eef25e60a304b24cb79e3fc66aaaf7bd37bc7cc2b3be4ebd1aed7bef9"
+    },
+    "replay/ordered-edge-audit-216.json": {
+      "bytes": 915,
+      "sha256": "447ad5944706d77e116aa34e82f8f65e25c972f02fcbfc617402943a826bc9b9"
+    },
+    "replay/public-after-openai-jar.json": {
+      "bytes": 860,
+      "sha256": "03c1b348be19a09bb3f04aefcceb2b074ddf4615761fdcaaa306ebec0aa0c474"
+    },
+    "replay/public-baseline-bootrun.json": {
+      "bytes": 896,
+      "sha256": "43118b54083746d91c3d5030d3fa5fc864ed54da539c0a02ee4cba22e5ca5f0a"
+    },
+    "replay/public-baseline-build.json": {
+      "bytes": 709,
+      "sha256": "59e0ad3aa7dcc71bc809a0a2fb49c9329da658b7fffca20dde471b2b6c34e229"
+    },
+    "replay/public-baseline-jar.json": {
+      "bytes": 858,
+      "sha256": "20dbb965003f3a446add01d475a6b799702609d26e3daf8d8f3a117df6ab8210"
+    },
+    "replay/public-browser.cjs": {
+      "bytes": 5053,
+      "sha256": "5cc5af3aa2ffe9159a459e0569079b6f55eb06076936504cb68cb2a1b801935f"
+    },
+    "replay/public-browser.json": {
+      "bytes": 4257,
+      "sha256": "53ab825b073165f6dbd320ba9a060523b77eb59665d25d910889b114907e7e77"
+    },
+    "replay/public-build.json": {
+      "bytes": 4485,
+      "sha256": "42c95fca443dab0427f9a8c904c3c3a422e482ffd93ae1ea5e955cc34d6516c5"
+    },
+    "replay/public-build.py": {
+      "bytes": 8103,
+      "sha256": "ae348af2f07274857f22d32ef9b579555a05c6a4ec92d594e1bb5c8caf09ed26"
+    },
+    "replay/public-runtime-bootrun-schema.json": {
+      "bytes": 1459,
+      "sha256": "6e25125d01058b10e6384466ca70336967fa09e932e1c054ee282cfd18ff9ca5"
+    },
+    "replay/public-runtime-jar-browser.json": {
+      "bytes": 1250,
+      "sha256": "85ea040160b0425abfbb7960881ba0150ec1ca2ef2507bf8f8bfef79c9f7c2fd"
+    },
+    "replay/public-runtime-jar.json": {
+      "bytes": 1229,
+      "sha256": "76480cf1e9a00516ea81904a0652b437caf20d7a20d6d90075bef8c89e831da2"
+    },
+    "replay/public-runtime.py": {
+      "bytes": 11035,
+      "sha256": "413c0fc8f4bb1ed1e105918ff3384f66bffbbb3a060b8516019fab30b46debe6"
+    },
+    "replay/public-typed-browser-cases.json": {
+      "bytes": 4257,
+      "sha256": "53ab825b073165f6dbd320ba9a060523b77eb59665d25d910889b114907e7e77"
+    },
+    "replay/public-typed-physical-edges.json": {
+      "bytes": 584,
+      "sha256": "efc43358fd14cc486144a9017c1f2b353977a31f778d139cbfc87c07fea7cc5d"
+    },
+    "replay/public-typed-physical-rank.json": {
+      "bytes": 878,
+      "sha256": "5521dd7907b64905c51e5945f4b2e53afe313f77027faf7761fa43ac23f345f8"
+    },
+    "replay/rank-after.json": {
+      "bytes": 878,
+      "sha256": "94666a79862834dee209e5033e1ec547222bb7831d1b489e6488ab778494846f"
+    },
+    "replay/rank-before.json": {
+      "bytes": 876,
+      "sha256": "3c0f29b24f6d59c95f2775f1089c71950da18a81748c62f5bb43a2124653a79c"
+    },
+    "replay/rank-public.json": {
+      "bytes": 878,
+      "sha256": "a6388fcab7921e7525dafe929c1e9a85ab5d6444bdcc33866de89f603c0cbe7c"
+    },
+    "replay/versioned-inputs.md": {
+      "bytes": 1965,
+      "sha256": "ef592f94ffdca0c4763ea2437710719fade576175e9a02229f655b2ea2e1e7f7"
+    }
+  },
+  "stageInputs": {
+    "feature": [
+      {
+        "archivePath": "stages/feature/01-public-main.patch",
+        "bytes": 26430,
+        "input": "docs/ops/astra-interview-citations-20261208/public-main.patch",
+        "sha256": "a8798902e38ddab1619158d92e3bec44f893eab97f3b397fe8f80932f0aaacf5"
+      },
+      {
+        "archivePath": "stages/feature/02-feature-graph-fixture-contract.patch",
+        "bytes": 6542,
+        "input": "var/astra-closeout-20261208/public/feature-graph-fixture-contract.patch",
+        "sha256": "fc1fb87592d954ac18f84ee921b4c68c7ea26a8a47f66569ddee4bb493edca27"
+      },
+      {
+        "archivePath": "stages/feature/03-feature-neo4j-path-order.patch",
+        "bytes": 2171,
+        "input": "var/astra-closeout-20261208/public/feature-neo4j-path-order.patch",
+        "sha256": "a666d6827727a0444829ea56be3276104cb86fe40edf8c333dded9046223ac03"
+      },
+      {
+        "archivePath": "stages/feature/04-feature-renderer-html-literal.patch",
+        "bytes": 1594,
+        "input": "var/astra-closeout-20261208/public/feature-renderer-html-literal.patch",
+        "sha256": "16098eff8af88b2dc99cebc1d32deeb08b0832d6acdd6aaf27d899af7e49fa79"
+      }
+    ],
+    "prerequisite": [
+      {
+        "archivePath": "stages/prerequisite/01-prerequisite.patch",
+        "bytes": 3242,
+        "input": "var/astra-closeout-20261208/public/prerequisite.patch",
+        "sha256": "63b3708db6c27e59f3c6206e7d278cb6b0b20cf9c26d73dc65341f7c1c277907"
+      },
+      {
+        "archivePath": "stages/prerequisite/02-prerequisite-archive-fixture.patch",
+        "bytes": 1613,
+        "input": "var/astra-closeout-20261208/public/prerequisite-archive-fixture.patch",
+        "sha256": "a41c15d2b6df732ba79b102ef6f3397626ceaf4726c2999d076ceba2e87a4a06"
+      },
+      {
+        "archivePath": "stages/prerequisite/03-prerequisite-focus-fixture.patch",
+        "bytes": 10285,
+        "input": "var/astra-closeout-20261208/public/prerequisite-focus-fixture.patch",
+        "sha256": "3ea0a9a17b5009af82828eeb0b298b53cf8acd4c8e4314c8b50367ec3659ee94"
+      },
+      {
+        "archivePath": "stages/prerequisite/04-prerequisite-graph-ingest-test.patch",
+        "bytes": 1751,
+        "input": "var/astra-closeout-20261208/public/prerequisite-graph-ingest-test.patch",
+        "sha256": "096b7f23c4cda9400f9d7d97de15115deb5caeeda6c1988ca3768181d8720b7e"
+      },
+      {
+        "archivePath": "stages/prerequisite/05-prerequisite-h2-translation-status.patch",
+        "bytes": 386,
+        "input": "var/astra-closeout-20261208/public/prerequisite-h2-translation-status.patch",
+        "sha256": "a6e30746623beda1ee261af218fda3dd4ce162b2572cec7ba047b80b03159250"
+      },
+      {
+        "archivePath": "stages/prerequisite/06-prerequisite-local-profile-defaults.patch",
+        "bytes": 537,
+        "input": "var/astra-closeout-20261208/public/prerequisite-local-profile-defaults.patch",
+        "sha256": "92ba12d4758c3d0e36f1e6c08027945174cdd374da48ed3fc6a906e99e6da157"
+      },
+      {
+        "archivePath": "stages/prerequisite/07-prerequisite-onnx-test.patch",
+        "bytes": 3847,
+        "input": "var/astra-closeout-20261208/public/prerequisite-onnx-test.patch",
+        "sha256": "e84c3bb03b550c2d6ffcf243586925e13fc8875068c76e820d615621db32ec0a"
+      },
+      {
+        "archivePath": "stages/prerequisite/08-prerequisite-openai-optional.patch",
+        "bytes": 459,
+        "input": "var/astra-closeout-20261208/public/prerequisite-openai-optional.patch",
+        "sha256": "b8ebbe39fec3db4cd590e324b87db8ffe498fd2fc8b4d0e9742215de41938b79"
+      },
+      {
+        "archivePath": "stages/prerequisite/09-prerequisite-pinecone-unused-bindings.patch",
+        "bytes": 618,
+        "input": "var/astra-closeout-20261208/public/prerequisite-pinecone-unused-bindings.patch",
+        "sha256": "e9e1688caf1c0fcfcc61bc57a25036dfa7f10a15afafb5d7ca3008b75122b3f0"
+      },
+      {
+        "archivePath": "stages/prerequisite/10-prerequisite-rail-fixture.patch",
+        "bytes": 884,
+        "input": "var/astra-closeout-20261208/public/prerequisite-rail-fixture.patch",
+        "sha256": "1931bad40ebcaaf4f0561fd6b77cd4a4a1539023a3c664ca2724399d19c2aef4"
+      },
+      {
+        "archivePath": "stages/prerequisite/11-prerequisite-retired-groq-test.patch",
+        "bytes": 4939,
+        "input": "var/astra-closeout-20261208/public/prerequisite-retired-groq-test.patch",
+        "sha256": "423203ffc9cd8c3445884b9145f68fd24d48f791a61500e616510faf127a719a"
+      },
+      {
+        "archivePath": "stages/prerequisite/12-prerequisite-semaphore-test.patch",
+        "bytes": 1994,
+        "input": "var/astra-closeout-20261208/public/prerequisite-semaphore-test.patch",
+        "sha256": "d1d71eab59379d997f82b4841634506382f4636ee6a8ae2b15a49f8bcd5642e2"
+      }
+    ]
+  }
+}

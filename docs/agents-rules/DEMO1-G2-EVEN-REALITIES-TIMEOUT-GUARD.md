@@ -42,3 +42,8 @@
 - [Even G2 Add Agent 연결 가이드 (로컬 T3 기준 문서)](file:///C:/AbandonWare/demo-1/demo-1/src/docs/kb/even-g2-add-agent-guide-ko.md)
 - [Even AI G1 신호 연동 및 팩트체크 정제 매트릭스](file:///C:/AbandonWare/demo-1/demo-1/src/docs/kb/even-ai-g1-signal-correction-matrix.md)
 - [G2 파이프라인 지연 최적화 사양서](file:///C:/AbandonWare/demo-1/demo-1/src/docs/kb/2026-11-18-g2-answer-pipeline-optimization.md)
+
+## 4. 기기별 디스플레이 사양 정정 추록 (2026-12-09 append-only)
+
+- 본문 §2.3의 `640×200` 표기는 Even Realities **G1** 레거시 해상도이며, **Even Realities G2** 물리 MicroLED 해상도는 `640×350`, Even Hub SDK 표준 캔버스는 `576×288`(4-bit 16계조)입니다.
+- 비-G2 컴팩트 장치(`Meta Ray-Ban Display` 280자/8줄, `GenericWearable` 400자/12줄)는 G2 `awx.g2.agent.answer.max-chars`(600자) 및 `G2AnswerLengthSettings`에 의해 확장되지 않고 각 `DeviceSurfaceProfile` 상한으로 격리됩니다.

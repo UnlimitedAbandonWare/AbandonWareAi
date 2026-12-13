@@ -29,6 +29,8 @@ import json
 import os
 import sys
 import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]  # scripts/apikit/jev_ledger.py -> src
@@ -41,6 +43,21 @@ PERIOD_CAP_USD = 0.50    # period total
 RESERVED_USD = 0.0002    # assumed cost when costUsd is null
 WARN_FRACTION = 0.80
 GATE_EXIT = 5            # exit code for budget_refused (was unused: 0/2/3 taken)
+
+DEVTOOL_RUNTIME_MARKERS = (
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_CLI",
+    "DEVIN_SUB_RUN_ID",
+    "SOL_WORKER_ID",
+    "MCP_SERVER_NAME",
+    "SELFASK_TRIAD_MARKER",
+    "AWX_DEVTOOL_JEV_BLOCK",
+)
+FORBIDDEN_DEVTOOL_CALLERS = frozenset({
+    "codex", "antigravity", "devin-tool", "sol", "mcp", "selfask_triad", "selfask_triad.py"
+})
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
 # "2026-10-07 23:59 KST 이후" -> refused from 23:59:00 KST onward.
@@ -103,10 +120,8 @@ def iter_entries(path=None):
     return out
 
 
-def append(entry, path=None):
-    """Append one line under a short lock-file exclusive section. A lock that
-    cannot be acquired in ~2s never drops the record — the single-line append
-    still runs (a missed spend line is worse than a rare interleave)."""
+@contextmanager
+def _ledger_lock(path=None):
     p = Path(path) if path else ledger_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     lock = p.with_name(p.name + ".lock")
@@ -125,15 +140,40 @@ def append(entry, path=None):
         except OSError:
             break
     try:
-        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-        with open(p, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        yield p
     finally:
         if got:
             try:
                 os.unlink(str(lock))
             except OSError:
                 pass
+
+
+def is_developer_tool_caller(env=None, caller=None):
+    """Returns 'developer-tool-forbidden' when invoked by Codex, Antigravity,
+    Devin sub-workers, SOL, MCP, or selfask_triad unless explicitly owned by
+    Spring product verification (AWX_PRODUCT_SPRING_OWNED=1)."""
+    env = os.environ if env is None else env
+    if str(env.get("AWX_PRODUCT_SPRING_OWNED") or "").strip() == "1":
+        return None
+    caller_norm = str(caller or env.get("AWX_JEV_CALLER") or "").strip().lower()
+    if caller_norm in FORBIDDEN_DEVTOOL_CALLERS:
+        return "developer-tool-forbidden"
+    for marker in DEVTOOL_RUNTIME_MARKERS:
+        val = str(env.get(marker) or "").strip()
+        if val and val != "0":
+            return "developer-tool-forbidden"
+    return None
+
+
+def append(entry, path=None):
+    """Append one line under a short lock-file exclusive section. A lock that
+    cannot be acquired in ~2s never drops the record — the single-line append
+    still runs (a missed spend line is worse than a rare interleave)."""
+    with _ledger_lock(path) as p:
+        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
     return entry
 
 
@@ -176,7 +216,17 @@ def new_entry(*, agent=None, session=None, purpose=None, caller=None,
 def summarize(now=None, session=None, path=None):
     """Cross-agent totals for the gate and the JEV_SPEND report line."""
     now = _now_utc(now)
-    entries = iter_entries(path)
+    raw_entries = iter_entries(path)
+    settled_ids = {
+        str(e.get("settledOf")) for e in raw_entries
+        if e.get("settledOf") and e.get("reason") != "pending_reservation"
+    }
+    entries = [
+        e for e in raw_entries
+        if not (e.get("reason") == "pending_reservation"
+                and e.get("reservationId") in settled_ids)
+        and e.get("reason") != "released_before_send"
+    ]
     today = day_kst(now)
     day_entries = [e for e in entries if e.get("dayKst") == today]
     total = 0.0
@@ -207,7 +257,7 @@ def summarize(now=None, session=None, path=None):
     }
 
 
-def gate(host, env=None, now=None, path=None, *, allow_expired_period=False):
+def gate(host, env=None, now=None, path=None, *, allow_expired_period=False, caller=None):
     """Pre-send block for the real gateway host only. Returns a refusal reason
     string, or None when the send may proceed. Callers must NOT send on a
     reason and should exit GATE_EXIT with 'budget_refused:<reason>'.
@@ -232,6 +282,9 @@ def gate(host, env=None, now=None, path=None, *, allow_expired_period=False):
         return "session-missing"
     if s["sessionCount"] >= SESSION_CAP:
         return "session-cap"
+    dev_refusal = is_developer_tool_caller(env=env, caller=caller)
+    if dev_refusal is not None:
+        return dev_refusal
     if (s["dayCount"] >= DAY_CAP * WARN_FRACTION
             or s["totalUsd"] >= PERIOD_CAP_USD * WARN_FRACTION
             or s["sessionCount"] >= SESSION_CAP * WARN_FRACTION):
@@ -241,3 +294,55 @@ def gate(host, env=None, now=None, path=None, *, allow_expired_period=False):
                                      s["totalUsd"], PERIOD_CAP_USD),
               file=sys.stderr)
     return None
+
+
+def reserve_and_gate(host, *, env=None, now=None, path=None,
+                     allow_expired_period=False, caller=None, purpose="probe"):
+    """Atomically evaluates gate() and writes a lock-held PENDING reservation
+    before releasing the ledger lock so concurrent callers cannot overshoot
+    PERIOD_CAP_USD or DAY_CAP (SOL-04 race fix)."""
+    if (host or "").strip().lower() != GATEWAY_HOST:
+        return {"ok": True, "reservationId": None, "reason": None}
+    env = os.environ if env is None else env
+    with _ledger_lock(path) as p:
+        refusal = gate(host, env=env, now=now, path=p,
+                       allow_expired_period=allow_expired_period, caller=caller)
+        if refusal is not None:
+            return {"ok": False, "reservationId": None, "reason": refusal}
+        res_id = "jev-res-" + uuid.uuid4().hex[:12]
+        entry = new_entry(
+            agent=env.get("AWX_AGENT_NAME"),
+            session=env.get("AWX_AGENT_SESSION"),
+            purpose=purpose,
+            caller=caller,
+            http_status=None,
+            reason="pending_reservation",
+            cost=None,
+            ts=now,
+        )
+        entry["reservationId"] = res_id
+        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        return {"ok": True, "reservationId": res_id, "reason": None}
+
+
+def settle_reservation(reservation_id, *, http_status=None, reason=None,
+                       usage=None, cost=None, session=None, agent=None,
+                       caller=None, purpose="probe", ts=None, path=None):
+    """Settles a prior reserve_and_gate() reservation. Unobserved cost remains
+    None so summarize() conservatively retains RESERVED_USD."""
+    entry = new_entry(
+        agent=agent,
+        session=session,
+        purpose=purpose,
+        caller=caller,
+        http_status=http_status,
+        reason=reason or "settled",
+        usage=usage,
+        cost=cost,
+        ts=ts,
+    )
+    if reservation_id:
+        entry["settledOf"] = reservation_id
+    return append(entry, path=path)

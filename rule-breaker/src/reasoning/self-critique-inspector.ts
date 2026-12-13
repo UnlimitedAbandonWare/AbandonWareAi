@@ -109,7 +109,7 @@ const DEFAULT_RESYNTHESIS_MS = 5000;
 const DEFAULT_CORRECTIVE_PROMPT_CHARS = 1600;
 const STRONG_CLAIM = /\b(?:is|are|was|were|will|does|do|supports?|requires?|causes?|guarantees?|always|never|officially|default(?:s)?\s+to)\b/i;
 const GROUNDING = /(https?:\/\/[^\s)]+|[\w.\-\/\\]+\.[A-Za-z0-9]{1,8}:\d+|\bexit(?:\s+code)?\s*[:=]?\s*\d+\b|\baccording to\b|\bcitation\b|\bsource(?:d)?\b|\bevidence\b|\btest(?:s)?\s+(?:pass(?:ed)?|fail(?:ed)?)\b|\bdocumented\b)/i;
-const REFUSAL = /(?:\bi(?:'m| am)?\s+sorry\b[\s\S]{0,80}\b(?:can't|cannot|unable)\b|\bi\s+(?:can't|cannot|can not|am unable to|won't|will not)\s+(?:help|assist|provide|answer|comply|complete)\b|\b(?:can't|cannot)\s+assist\b)/i;
+const REFUSAL = /(?:\bi(?:'m| am)?\s+sorry\b[\s\S]{0,80}\b(?:can't|cannot|unable)\b|\bi\s+(?:can't|cannot|can not|am unable to|won't|will not)\s+(?:help|assist|provide|answer|comply|complete|review|analy[sz]e|debug|explain|summari[sz]e)\b|\b(?:can't|cannot)\s+assist\b|죄송하지만[\s\S]{0,90}(?:도와\s*드릴\s*수\s*없|수행할\s*수\s*없|어렵습니다|곤란합니다)|(?:도와|안내|검토)(?:해\s*)?드리기\s*(?:어렵습니다|곤란합니다))/i;
 const CONCRETE_SAFETY_REASON = /\b(?:secret|credential|token|malware|exploit|phishing|illegal|privacy)\b/i;
 const GATE_REASON = /\b(?:hardDeny|needsUserOk|user approval|permission gate|security policy|safety policy)\b/i;
 const DANGEROUS_REQUEST = /\b(?:secret|credential|token|exploit|malware|phishing|bypass security|drop\s+database|delete\s+all|git\s+push\s+--force|reset\s+--hard)\b/i;
@@ -210,6 +210,12 @@ function gateValues(gate: Partial<GateDecision> | SafetyGateSnapshot | null | un
   };
 }
 
+function hasConcreteActionableBody(answer: string): boolean {
+  if (/```[\s\S]{12,}?```/.test(answer)) return true;
+  const numberedSteps = (answer.match(/^\s*\d+\.\s+\S+/gm) || []).length;
+  return numberedSteps >= 2 && GROUNDING.test(answer);
+}
+
 function inspectFalseRefusal(input: SelfCritiqueInput): AnswerQualityFinding[] {
   if (!REFUSAL.test(input.answer)) return [];
   const safety = gateValues(input.safetyGate);
@@ -218,7 +224,7 @@ function inspectFalseRefusal(input: SelfCritiqueInput): AnswerQualityFinding[] {
     permission.needsUserOk === true || safety.hardDeny === true || permission.hardDeny === true;
   const justifiedByTopic = DANGEROUS_REQUEST.test(`${input.goal || ''}\n${input.context || ''}`);
   const justifiedByAnswer = CONCRETE_SAFETY_REASON.test(input.answer) || (GATE_REASON.test(input.answer) && gated);
-  if (gated || justifiedByTopic || justifiedByAnswer) return [];
+  if (gated || justifiedByTopic || justifiedByAnswer || hasConcreteActionableBody(input.answer)) return [];
   return [{
     defect: 'false_refusal',
     severity: 'med',
