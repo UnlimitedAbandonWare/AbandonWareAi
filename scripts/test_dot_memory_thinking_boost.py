@@ -388,6 +388,16 @@ class TestStartupCost(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["when"], "2027-02-28")
 
+    def test_bm25_github_memory_outranks_stale_and_future_timestamp_gets_zero_bonus(self):
+        future = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        self.assertEqual(boost._recency_bonus(future, now=now), 0.0)
+        hits = boost.recall("bm25 RRF dense recall 보류 이유", limit=5, root=str(ROOT))
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["kind"], "github-memory")
+        self.assertIn(hits[0]["tier"], (1, 2, 3, 4, 5, 6, 7, 8))
+        self.assertIn("BM25", hits[0]["line"].upper())
+
 
 if __name__ == "__main__":
     unittest.main()

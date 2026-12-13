@@ -21,7 +21,7 @@ from work_journal import COMMIT_REF  # noqa: E402
 MEMSYNC_JOURNAL = Path("data/agent-handoff/shared-memory/journal.jsonl")
 MEMSYNC_TAIL_BYTES = 256 * 1024
 JOURNAL_COMMIT = re.compile(r"\AAUTO:committed=([0-9a-f]{7,64})(?:\s|\Z)", re.IGNORECASE)
-FRESHNESS_ORDER = {"current": 3, "unknown": 2, "drifted": 1, "deleted": 0}
+FRESHNESS_ORDER = {"current": 3, "doc-only": 2, "unknown": 2, "drifted": 1, "deleted": 0}
 VERIFIED_RESULTS = {"verified"}
 VERIFIED_PAT = re.compile(r"\b(?:verified|pass(?:ed)?|green)\b", re.IGNORECASE)
 UNVERIFIED_PAT = re.compile(
@@ -206,6 +206,115 @@ def _memsync_rows(root, depth, commits):
                 break
 
 
+def _decision_rows(root):
+    try:
+        try:
+            from orch.know import list_rationales
+        except ImportError:
+            from scripts.orch.know import list_rationales
+        entries = list_rationales(root, verify_sources=True)
+    except Exception:
+        return
+    for entry in entries:
+        notes = []
+        if entry.get("validConditions"):
+            notes.append(f"valid-when:{entry['validConditions']}")
+        if entry.get("revalidateWhen"):
+            notes.append(f"revalidate-when:{entry['revalidateWhen']}")
+        notes.append(f"topic:{entry['topic']} {' '.join(entry.get('aliases') or [])}")
+        yield ({
+            "source": "decision-rationale",
+            "ref": _clean(entry["id"], 64),
+            "summary": _clean(entry["summary"], 280),
+            "paths": list(entry["sources"].keys()),
+            "sourceFreshness": "current",
+            "verified": True,
+        }, [_clean(n, 240) for n in notes if n], entry.get("verifiedAt"))
+
+
+def _catalog_rows(root, ask, targets, limit):
+    cat_file = Path(root) / "docs/kb/historical-dev-knowledge-catalog.json"
+    if not cat_file.is_file() or not ((ask and ask.strip()) or targets):
+        return
+    try:
+        try:
+            import dev_knowledge_catalog as dkc
+        except ImportError:
+            from scripts import dev_knowledge_catalog as dkc
+        res = dkc.query_catalog(
+            root,
+            ask=ask or "",
+            targets=targets or [],
+            limit=max(3, min(8, int(limit))),
+            max_bytes=2400,
+            include_obsolete=False,
+        )
+    except Exception:
+        return
+    if res.get("status") != "ok":
+        return
+    for w in res.get("warnings") or []:
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        warn_text = _clean(w.get("warning") or "", 180)
+        yield {
+            "source": "knowledge-catalog",
+            "ref": _clean(wid, 80),
+            "summary": _clean(f"[{w.get('validityClass')}] {warn_text}", 240),
+            "paths": list(targets[:2]) if targets else [],
+            "sourceFreshness": "current",
+            "verified": True,
+            "pitfall": warn_text,
+        }, [f"Failed-Approach: {warn_text}"], "2026-12-13T00:00:00+00:00"
+    for entry in res.get("entries") or []:
+        eid = str(entry.get("id") or "")
+        if not eid or eid.startswith("CDR-"):
+            continue
+        raw_fresh = str(entry.get("sourceFreshness") or "unknown")
+        fresh = "current" if raw_fresh in ("current", "doc-only") else raw_fresh
+        if fresh not in FRESHNESS_ORDER:
+            fresh = "unknown"
+        paths = _paths(list(entry.get("reports") or []))
+        if not paths and targets:
+            paths = list(targets[:2])
+        notes = []
+        vcls = str(entry.get("validityClass") or "")
+        if vcls == "FAILURE_LESSON_PRESERVE":
+            pitfall = _clean(entry.get("summary") or "", 180)
+            reuse = _clean(entry.get("reuseGuidance") or "", 180)
+            if pitfall:
+                notes.append(f"Failed-Approach: {pitfall}")
+        else:
+            pitfall = ""
+            reuse = _clean(entry.get("reuseGuidance") or "", 180)
+        if reuse:
+            notes.append(f"Pattern: {reuse}")
+        if entry.get("revalidateWhen"):
+            notes.append(f"Follow-Up: {_clean(entry['revalidateWhen'], 160)}")
+        row = {
+            "source": "knowledge-catalog",
+            "ref": _clean(eid, 80),
+            "summary": _clean(f"{entry.get('title', '')} — {entry.get('summary', '')}", 240),
+            "paths": paths,
+            "sourceFreshness": fresh,
+            "verified": entry.get("reliabilityTier") in {"commit-verified", "test-verified", "artifact-verified"},
+        }
+        if pitfall:
+            row["pitfall"] = pitfall
+        if reuse:
+            row["reuse"] = reuse
+        commits = entry.get("commits") or []
+        if commits and isinstance(commits[0], str) and inspect_git.EXPERIENCE_SHA.fullmatch(commits[0]):
+            row["commit"] = commits[0].lower()
+        at_raw = str(entry.get("lastVerifiedAt") or entry.get("period") or "2026-12-01")
+        if len(at_raw) == 7:
+            at_raw = f"{at_raw}-01T00:00:00+00:00"
+        elif len(at_raw) == 10:
+            at_raw = f"{at_raw}T00:00:00+00:00"
+        yield row, notes, at_raw
+
+
 def _overlap(a: str, b: str) -> bool:
     a, b = a.casefold().rstrip("/"), b.casefold().rstrip("/")
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
@@ -219,7 +328,9 @@ def _rank(row, notes, at, targets, terms):
                     or bool(re.search(r"(?<![\w./-])" + re.escape(target.casefold())
                                       + r"(?![\w.-])", content)) for target in targets)
     keyword_hits = len(set(terms).intersection(WORDS.findall(content)))
-    if (targets or terms) and not (path_hits or keyword_hits):
+    if row.get("source") == "decision-rationale" and not (path_hits > 0 or keyword_hits >= 2):
+        return None
+    if row.get("source") != "knowledge-catalog" and (targets or terms) and not (path_hits or keyword_hits):
         return None
     row["paths"] = list(dict.fromkeys([*matches, *paths]))[:4]
     def note_score(note):
@@ -232,6 +343,8 @@ def _rank(row, notes, at, targets, terms):
     if notes:
         row["details"] = _clean(" | ".join(notes), 480)
     verified_boost = int(bool(row.get("verified")) and row["sourceFreshness"] not in STALE_FRESHNESS)
+    if row.get("source") == "knowledge-catalog":
+        keyword_hits = max(keyword_hits, 2)
     return (FRESHNESS_ORDER[row["sourceFreshness"]], path_hits, keyword_hits, verified_boost, _time(at))
 
 
@@ -284,7 +397,7 @@ def _canonical_root_key(row) -> str:
 
 
 def _dedupe_ranked_by_root(ranked):
-    source_priority = {"git": 3, "journal": 2, "memsync": 1}
+    source_priority = {"decision-rationale": 5, "knowledge-catalog": 4, "git": 3, "journal": 2, "memsync": 1}
     grouped = {}
     order_keys = []
     counts = {}
@@ -332,7 +445,9 @@ def recall(root, *, ask='', targets=None, limit=5, max_bytes=1500, include_stale
     except (inspect_git.Denied, OSError):
         unavailable.append("git")
     candidates = [_git_row(commit) for commit in commits.values()]
-    for source, read in (("journal", _journal_rows(root, depth, commits)),
+    for source, read in (("decision-rationale", _decision_rows(root)),
+                         ("knowledge-catalog", _catalog_rows(root, ask, targets, limit)),
+                         ("journal", _journal_rows(root, depth, commits)),
                          ("memsync", _memsync_rows(root, depth, commits))):
         try:
             candidates.extend(read)

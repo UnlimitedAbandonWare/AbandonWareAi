@@ -288,3 +288,54 @@ def test_dedupe_provenance_collapses_same_commit_summaries_and_ranks_verified_fi
     assert [r["ref"] for r in deduped["entries"]] == [sha_a, sha_b]
     assert deduped["entries"][0]["dedupCollapsedCount"] == 2
 
+
+def test_catalog_federation_preserves_distinct_commitless_entries_and_warnings(tmp_path, git_rows):
+    cat_dir = tmp_path / "docs" / "kb"
+    cat_dir.mkdir(parents=True)
+    (cat_dir / "historical-dev-knowledge-catalog.json").write_text(
+        json.dumps({
+            "schemaVersion": "awx.dev-knowledge-catalog.v1",
+            "entries": [
+                {
+                    "id": "HK-DOC-ONE",
+                    "title": "BM25 defer rationale one",
+                    "period": "2026-12",
+                    "domain": "retrieval",
+                    "validityClass": "IMMEDIATE_REUSE",
+                    "reliabilityTier": "test-verified",
+                    "wasPreviouslyLoaded": False,
+                    "decision": "conditional-off",
+                    "summary": "Dense MRR 0.8161 vs RRF 0.6964",
+                    "rationale": "Replay check",
+                    "reuseGuidance": "Keep dense default",
+                    "keywords": ["bm25", "dense", "rrf"],
+                    "provenance": {"commits": [], "branches": ["main"], "reports": [], "journals": [], "rationaleLedgerIds": []},
+                    "sourceBindings": [],
+                    "quantitativeMetrics": [],
+                },
+                {
+                    "id": "HK-DOC-TWO",
+                    "title": "BM25 sparse guard two",
+                    "period": "2026-12",
+                    "domain": "retrieval",
+                    "validityClass": "IMMEDIATE_REUSE",
+                    "reliabilityTier": "test-verified",
+                    "wasPreviouslyLoaded": False,
+                    "decision": "adopted",
+                    "summary": "Separate BM25 flag scope",
+                    "rationale": "Avoid drift",
+                    "reuseGuidance": "Check flags",
+                    "keywords": ["bm25", "sparse"],
+                    "provenance": {"commits": [], "branches": ["main"], "reports": [], "journals": [], "rationaleLedgerIds": []},
+                    "sourceBindings": [],
+                    "quantitativeMetrics": [],
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    res = experience.recall(tmp_path, ask="bm25", limit=5, max_bytes=1500, dedupe_provenance=True)
+    refs = [r["ref"] for r in res["entries"]]
+    assert "HK-DOC-ONE" in refs and "HK-DOC-TWO" in refs
+
+

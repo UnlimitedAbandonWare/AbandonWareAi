@@ -1,0 +1,2585 @@
+{
+  "schemaVersion": "awx.dev-knowledge-catalog.v1",
+  "generatedAtUtc": "2026-12-12T23:36:00+00:00",
+  "baseCommit": "7491f893ca8cbe4bb1ef1809d7820bb7f715ab76",
+  "description": "Selective, SHA-anchored historical development knowledge catalog for AbandonWareAi (2026-05..12).",
+  "entries": [
+    {
+      "id": "HK-202607-ENSEMBLE-POSTPROCESS",
+      "title": "멀티 샘플링 앙상블 후처리 및 결정론적 최종 응답 소유권 기준선",
+      "period": "2026-07",
+      "domain": "rag-quality",
+      "validityClass": "NEEDS_VERIFICATION",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "conditional-off",
+      "summary": "2026-07 사이드 브랜치(codex/ensemble-postprocess-baseline)에 결정론적 최종 답변 소유권과 컴파일 비교가 기록됐으나, 현행 application.yml의 ensemble.sampling.enabled=false로 비활성 상태다.",
+      "rationale": "과거 S7/앙상블 브랜치 작업이 5개 제품 경로에서 컴파일 비교까지 진행됐으나 main 이력 외 브랜치에만 남아 recall에서 누락됐다.",
+      "reuseGuidance": "앙상블 후처리 또는 다중 샘플링 재활성화 시 현행 ChatWorkflow 대비 동등 경로가 이미 통합됐는지 먼저 diff 확인 후 격리 검증할 것.",
+      "keywords": [
+        "ensemble",
+        "postprocess",
+        "ensemble-postprocess-baseline",
+        "앙상블",
+        "최종 응답 소유권",
+        "08653a42"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/service"
+      ],
+      "provenance": {
+        "commits": [
+          "08653a42",
+          "ade8963d"
+        ],
+        "branches": [
+          "codex/ensemble-postprocess-baseline",
+          "codex/runtime-ensemble-observability-20260803",
+          "codex/s7-postprocess-integration"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/service/ChatWorkflow.java",
+          "symbol": "ChatWorkflow",
+          "recordedSha256Prefix": "9c20ce35c973"
+        },
+        {
+          "path": "main/resources/application.yml",
+          "symbol": "sampling",
+          "recordedSha256Prefix": "234b3b896b3c"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202607-CONVERSATION-CONSOLE-RAIL",
+      "title": "대화 우선 /chat 콘솔 UI 및 데스크톱 근거 레일 경계 제어",
+      "period": "2026-07",
+      "domain": "device-surface",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-07-24 codex/conversation-first-chat-console 브랜치(a76896fa, ff422bd1)에서 컴포저가 대화를 가리지 않게 제한하고 데스크톱 근거 레일 레이아웃과 계약 테스트를 구현했다.",
+      "reuseGuidance": "/chat UI evidence rail·스크롤·레이아웃 수정 시 chat-style.css와 scripts/chat_ui_stream_contract_tests.js의 기존 회귀 테스트를 함께 대조할 것.",
+      "rationale": "브랜치 미병합으로 커밋 이력이 HEAD depth=40 밖에 존재했으나 대상 파일(chat-style.css, chat_ui_stream_contract_tests.js)은 라이브 트리에 존재한다.",
+      "keywords": [
+        "chat-ui",
+        "evidence rail",
+        "conversation-first-chat-console",
+        "컴포저",
+        "근거 레일",
+        "a76896fa",
+        "chat-style.css"
+      ],
+      "pathPrefixes": [
+        "main/resources/static/css/chat-style.css",
+        "scripts/chat_ui_stream_contract_tests.js"
+      ],
+      "provenance": {
+        "commits": [
+          "a76896fa",
+          "ff422bd1"
+        ],
+        "branches": [
+          "codex/conversation-first-chat-console",
+          "codex/chat-crlf-closure-audit"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/resources/static/css/chat-style.css",
+          "symbol": "",
+          "recordedSha256Prefix": "72115c5d99d7"
+        },
+        {
+          "path": "scripts/chat_ui_stream_contract_tests.js",
+          "symbol": "",
+          "recordedSha256Prefix": "2f581924c354"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202607-CITATION-CONTINUITY-RESCUE",
+      "title": "최종 응답 복구(final rescue) 경로에서의 인용 연속성 보존 수정",
+      "period": "2026-07",
+      "domain": "rag-quality",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-07-27 b80aca05(codex/chat-citation-continuity-owned-v2)가 ChatWorkflow·EvidenceAnswerComposer 최종 복구 경로의 인용 누락을 수정하고 210줄 회귀 테스트를 작성했으나 해당 테스트 파일은 현행 HEAD에 없다.",
+      "rationale": "인용 손실 재발 시 동일한 final-rescue 경계를 처음부터 분석하지 않도록 사이드 브랜치 패치와 테스트 시나리오를 즉시 대조할 수 있어야 한다.",
+      "reuseGuidance": "ChatWorkflow/EvidenceAnswerComposer 인용 누락 이슈 시 b80aca05 diff를 참조해 최종 복구 시 인용 보존 테스트 케이스를 우선 복구·검증할 것.",
+      "keywords": [
+        "citation continuity",
+        "final rescue",
+        "EvidenceAnswerComposer",
+        "ChatWorkflow",
+        "인용 보존",
+        "인용 연속성",
+        "b80aca05"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/service/ChatWorkflow.java",
+        "main/java/com/example/lms/service/rag/EvidenceAnswerComposer.java"
+      ],
+      "provenance": {
+        "commits": [
+          "b80aca05",
+          "ab829315"
+        ],
+        "branches": [
+          "codex/chat-citation-continuity-owned-v2"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/service/ChatWorkflow.java",
+          "symbol": "ChatWorkflow",
+          "recordedSha256Prefix": "9c20ce35c973"
+        },
+        {
+          "path": "main/java/com/example/lms/service/rag/EvidenceAnswerComposer.java",
+          "symbol": "EvidenceAnswerComposer",
+          "recordedSha256Prefix": "932d9821abbf"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "citation_continuity_regression_test_added",
+          "before": 0,
+          "after": 210,
+          "unit": "lines_in_branch_commit",
+          "dataset": "git show b80aca05 (side-branch only, absent on HEAD)",
+          "sampleSize": 3,
+          "sourceVersion": "b80aca05",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202607-NEGATED-QUERY-GUARD",
+      "title": "기만적 부정문(negated query) 오버라이드 차단 및 S8 출력 계약 보존",
+      "period": "2026-07",
+      "domain": "rag-quality",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-07-29..30 fabe35af 및 63ba6081이 QueryTransformerSubQueryFallback의 부정문 왜곡·프롬프트 경계 이탈을 차단했으나, 해당 단위 테스트 파일은 현행 HEAD에 존재하지 않는다.",
+      "rationale": "서브쿼리 변환과 후처리 단계에서 부정문·명시적 출력 제약이 조용히 무시되는 결함은 사이드 브랜치에만 회귀 테스트가 남아 있었다.",
+      "reuseGuidance": "QueryTransformerSubQueryFallback 또는 프롬프트 후처리 수정 시 fabe35af·63ba6081의 부정문 오버라이드 반례를 회귀 검증에 포함할 것.",
+      "keywords": [
+        "negation",
+        "QueryTransformerSubQueryFallback",
+        "postprocess",
+        "S8",
+        "부정문",
+        "후처리",
+        "fabe35af",
+        "63ba6081"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/transform/QueryTransformerSubQueryFallback.java"
+      ],
+      "provenance": {
+        "commits": [
+          "fabe35af",
+          "c4b4c7fb",
+          "63ba6081",
+          "997e7aef"
+        ],
+        "branches": [
+          "codex/global-prompt-postprocess-20260729",
+          "codex/s8-primary-contract-fix-v2",
+          "codex/chat-postprocess-soak-20260731"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/transform/QueryTransformerSubQueryFallback.java",
+          "symbol": "QueryTransformerSubQueryFallback",
+          "recordedSha256Prefix": "c876cae8f3b5"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202608-DESKTOP-LOCAL-MODEL-BENCH",
+      "title": "데스크톱 GPU 핀닝 및 Ollama 로컬 모델 벤치마크 하네스",
+      "period": "2026-08",
+      "domain": "latency-perf",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-08-01 커밋 46215ac9(codex/desktop-local-model-benchmark-v2)가 LocalLlmProcessManager GPU 핀닝과 Ollama 벤치마크 스크립트·오라클 JSON을 구축했으며 스크립트는 현행 트리에 존재한다.",
+      "rationale": "API-first 정책 이후 로컬 모델 성능 비교를 다시 짜지 않고 기존 오라클 JSON과 PowerShell 하네스를 재활용할 수 있다.",
+      "reuseGuidance": "로컬 GPU/Ollama 폴백 성능 비교 시 scripts/desktop_ollama_model_benchmark.ps1과 NoGpu 가드레일(AGENTS.md)을 먼저 확인할 것.",
+      "keywords": [
+        "ollama",
+        "gpu pin",
+        "LocalLlmProcessManager",
+        "desktop-gpu-node",
+        "로컬 모델 벤치마크",
+        "46215ac9"
+      ],
+      "pathPrefixes": [
+        "scripts/desktop_ollama_model_benchmark.ps1",
+        "main/java/com/example/lms/config/LocalLlmProcessManager.java"
+      ],
+      "provenance": {
+        "commits": [
+          "46215ac9"
+        ],
+        "branches": [
+          "codex/desktop-local-model-benchmark-v2"
+        ],
+        "reports": [
+          "docs/benchmarks/desktop-ollama-model-benchmark-oracle.json"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/config/LocalLlmProcessManager.java",
+          "symbol": "LocalLlmProcessManager",
+          "recordedSha256Prefix": "3186d2233a05"
+        },
+        {
+          "path": "main/resources/application-desktop-gpu-node.yml",
+          "symbol": "",
+          "recordedSha256Prefix": "aed852ef103f"
+        },
+        {
+          "path": "scripts/desktop_ollama_model_benchmark.ps1",
+          "symbol": "",
+          "recordedSha256Prefix": "8e8346141a00"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202608-LOCAL-LLM-CIRCUIT-FALLBACK",
+      "title": "로컬 LLM 폴백 라우팅 강화 및 실패 분류기 격리",
+      "period": "2026-08",
+      "domain": "latency-perf",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-08-03 7d3978c2(codex/local-llm-fallback)에서 LlmRouterAspect·LlmGatewayFailureClassifier 기반 폴백 경계가 구축됐으나, FallbackProvider·LlmFallbackCircuitRegistry 등 일부 파일은 현행 트리에서 재구성/부재 상태다.",
+      "rationale": "공급자 장애(429/timeout) 시 무한 재시도나 잘못된 라우트 폴백을 막기 위한 실패 분류 계약이 이미 검증된 바 있다.",
+      "reuseGuidance": "LLM 라우팅/서킷브레이커 변경 시 현행 LlmGatewayFailureClassifier와 AGENTS.md의 401/403/429 재시도 금지 계약을 대조할 것.",
+      "keywords": [
+        "local llm",
+        "fallback routing",
+        "LlmGatewayFailureClassifier",
+        "circuit",
+        "폴백 라우팅",
+        "7d3978c2"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/llm/gateway",
+        "main/java/ai/abandonware/nova/orch/aop"
+      ],
+      "provenance": {
+        "commits": [
+          "7d3978c2",
+          "4044170b"
+        ],
+        "branches": [
+          "codex/local-llm-fallback",
+          "codex/local-llm-owner-repair"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/llm/gateway/LlmGatewayFailureClassifier.java",
+          "symbol": "LlmGatewayFailureClassifier",
+          "recordedSha256Prefix": "2e30f6a60d3a"
+        },
+        {
+          "path": "main/java/com/example/lms/llm/DynamicChatModelFactory.java",
+          "symbol": "DynamicChatModelFactory",
+          "recordedSha256Prefix": "d7f4676cfdb5"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202608-SOURCE-EDIT-PROBE-GUARD",
+      "title": "소스 편집 3-way preflight 및 비요청 레거시 감사 차단",
+      "period": "2026-08",
+      "domain": "agent-ops",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-08-08 4353e54a(codex/source-edit-probe-v2)가 소스 편집 전 POSITIVE/NEGATIVE/NEUTRAL 3-way preflight에서 비요청 레거시 감사가 유발되는 회귀를 차단했다.",
+      "rationale": "애플리케이션 소스 변경 시 3-way preflight 계약 테스트가 이미 정립돼 있어 동일 감사 오발을 방지한다.",
+      "reuseGuidance": "main/java 편집 전 demo1-source-edit-three-way-preflight 3질의(APPLY 안정)를 준수하고 읽기/문서 작업에는 불필요 호출을 피할 것.",
+      "keywords": [
+        "source-edit-probe",
+        "three-way preflight",
+        "4353e54a",
+        "3-way preflight",
+        "레거시 감사"
+      ],
+      "pathPrefixes": [
+        "scripts/source_edit_three_way_preflight"
+      ],
+      "provenance": {
+        "commits": [
+          "4353e54a",
+          "391dc606"
+        ],
+        "branches": [
+          "codex/source-edit-probe-v2"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": ".agents/skills/demo1-source-edit-three-way-preflight/SKILL.md",
+          "symbol": "APPLY",
+          "recordedSha256Prefix": "54b7c182d57f",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202608-RATIONALE-LEDGER-597",
+      "title": "refs/heads/rationale/ledger(597건) 및 refs/notes/rationale(273건) 이력 분리 해소",
+      "period": "2026-08",
+      "domain": "git-knowledge",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-08..12 기간 rationale/ledger에 597건(명시적 근거 86건, 추론 백업 511건)과 Git notes 273건이 축적됐으나 기존 recall 도구와 완전히 단절돼 있었다.",
+      "rationale": "추론 511건은 커밋 제목 반복 수준이라 탐색 단서로만 제한하고, 명시적 86건은 의사결정 근거로 분리 색인해야 노이즈를 막을 수 있다.",
+      "reuseGuidance": "이력 탐색 시 명시 근거 86건만 의사결정 인용에 사용하고 추론 백업 511건은 변경 파일 추적 힌트로만 취급할 것.",
+      "keywords": [
+        "rationale/ledger",
+        "refs/notes/rationale",
+        "ledger_verify",
+        "597",
+        "의사결정 원장"
+      ],
+      "pathPrefixes": [
+        "scripts/rationale_hub"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "refs/heads/rationale/ledger",
+          "refs/notes/rationale"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": [
+          "explicit-86-of-597"
+        ]
+      },
+      "sourceBindings": [
+        {
+          "path": "scripts/rationale_hub/ledger_verify.py",
+          "symbol": "verify",
+          "recordedSha256Prefix": "d1d65ffa66c0"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "rationale_ledger_explicit_vs_inferred",
+          "before": 0,
+          "after": 86,
+          "unit": "explicit_of_597_records",
+          "dataset": "refs/heads/rationale/ledger (backup=318, commit=273, dispatch=4, edit=1, config=1)",
+          "sampleSize": 597,
+          "sourceVersion": "refs/heads/rationale/ledger",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202609-JEV-RERANK-BOUNDARY",
+      "title": "Jev 후순위 재정렬(rerank) 전용 경계 고정 및 본문 생성 금지",
+      "period": "2026-09",
+      "domain": "retrieval",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "rejected",
+      "summary": "Jev는 검색 필요성/복잡도 보조 및 검색 후 후보 선별·재정렬 보조로 한정되며 본문 생성·70ms 하드 타임아웃·비교정 점수 자동 승인·비활성 시 즉시 초기화를 금지한다(4150b282 레드팀 11 green / 2 pinned RED).",
+      "rationale": "검색 전 webNeed/복잡도와 검색 후 rerank를 혼동하거나 보호 후보(유일 반례)가 저점수로 탈락하는 결함을 막기 위해 경계가 고정됐다.",
+      "reuseGuidance": "Jev 또는 Rerank 관련 작업 시 본문 생성 추가 금지, 보호 후보 유지, 실패 시 기준 결과 통과(pass-through)를 지킬 것.",
+      "memoryTypes": [
+        "anti-regression",
+        "decision",
+        "experience"
+      ],
+      "validConditions": "검색 전 webNeed/복잡도 보조와 검색 후 rerank 보조로만 분리 적용; 보호 후보 보존.",
+      "revalidateWhen": "DEMO1-JEV-RERANK-BOUNDARY.md 경계 또는 ChatRerankStep 계약이 변경될 때.",
+      "lastVerifiedAt": "2026-12-13",
+      "keywords": [
+        "Jev",
+        "rerank",
+        "counterexample",
+        "4150b282",
+        "레드팀",
+        "보호 후보",
+        "재정렬"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/service/ChatRerankStep.java",
+        "docs/agents-rules/DEMO1-JEV-RERANK-BOUNDARY.md"
+      ],
+      "provenance": {
+        "commits": [
+          "4150b282"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/agents-rules/DEMO1-JEV-RERANK-BOUNDARY.md",
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/service/ChatRerankStep.java",
+          "symbol": "ChatRerankStep",
+          "recordedSha256Prefix": "58fa3ab0e1ed"
+        },
+        {
+          "path": "docs/agents-rules/DEMO1-JEV-RERANK-BOUNDARY.md",
+          "symbol": "",
+          "recordedSha256Prefix": "a7183b5208ec",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "jev_v2_redteam_suite_passed",
+          "before": 0,
+          "after": 11,
+          "unit": "11_green_2_pinned_red",
+          "dataset": "JevRedTeamCounterexampleTest in commit 4150b282 (test path absent on HEAD)",
+          "sampleSize": 13,
+          "sourceVersion": "4150b282",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202610-RTX3090-API-FALLBACK",
+      "title": "RTX3090 전력 피크 로컬 GPU 실패 분류 및 API 임베딩 opt-in 차원 잠금",
+      "period": "2026-10",
+      "domain": "latency-perf",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "577cb7d7이 RTX3090 로컬 GPU 실패를 분류·API 폴백 계층으로 격리했고, 847d3238이 Focus 클라우드 임베딩을 opt-in(matchIfMissing=false)과 차원 잠금으로 고정했다.",
+      "rationale": "로컬 GPU 장애 시 무분별한 임베딩 차원 혼합이나 자동 로컬 전환이 벡터 인덱스 정합성을 깨는 문제를 방지한다.",
+      "reuseGuidance": "임베딩/로컬 GPU 폴백 수정 시 DEMO1-EMBEDDING-API-FIRST(API-first -> ollama 최후 폴백, dimension_lock)를 유지할 것.",
+      "keywords": [
+        "RTX3090",
+        "embedding",
+        "dimension_lock",
+        "matchIfMissing",
+        "API fallback",
+        "577cb7d7",
+        "847d3238"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/config/LocalLlmProcessManager.java",
+        "docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md"
+      ],
+      "provenance": {
+        "commits": [
+          "577cb7d7",
+          "847d3238"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/config/LocalLlmProcessManager.java",
+          "symbol": "LocalLlmProcessManager",
+          "recordedSha256Prefix": "3186d2233a05"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202610-RULEBREAKER-MVC",
+      "title": "RuleBreaker 정본 MVC 인터셉터 등록 (Abandon_X P0)",
+      "period": "2026-10",
+      "domain": "security-auth",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "커밋 7efc11e9에서 RuleBreak 정본 MVC 인터셉터 등록이 완료돼 중복 라우팅·우회 인터셉터 문제를 정리했다.",
+      "reuseGuidance": "MVC 인터셉터/라우팅 등록 수정 시 기존 정본 인터셉터를 우회하는 중복 WebMvcConfigurer를 추가하지 말 것.",
+      "rationale": "Abandon_X P0 시기의 중복 MVC 인터셉터 경합 교훈이 커밋 이력에만 묻혀 있었다.",
+      "keywords": [
+        "rulebreak",
+        "MVC",
+        "interceptor",
+        "Abandon_X",
+        "7efc11e9"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/config"
+      ],
+      "provenance": {
+        "commits": [
+          "7efc11e9"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202610-PROTOTYPE-AUTH-GATE",
+      "title": "PROTOTYPE_AUTH 로컬 개발 편의와 릴리스 근거 게이트 분리 (29/29 검증)",
+      "period": "2026-09",
+      "domain": "security-auth",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "d7c829da가 일반 RAG 답변에서 인용 0건/메타 미완성만으로 본문 응답을 HOLD하지 않도록 수정(릴리스 게이트 29/29, 18180 HTTP 200 확인)하고 VIBE_OPEN은 DEFERRED_SECURITY로 분리했다.",
+      "reuseGuidance": "공개 /chat 응답 게이트 수정 시 일반 RAG 본문 발행과 근거 미검증 메모리 적재 스킵(evidence_unverified_release) 분리를 유지할 것.",
+      "rationale": "과도한 HOLD 게이트가 정상 RAG 응답까지 막던 장애를 29/29 테스트와 라이브 프로브로 해소한 검증 기록이다.",
+      "keywords": [
+        "PROTOTYPE_AUTH",
+        "evidence_unverified_release",
+        "VIBE_OPEN",
+        "HOLD",
+        "d7c829da",
+        "릴리스 게이트"
+      ],
+      "pathPrefixes": [
+        "configs/vibe-open.yaml",
+        "main/java/com/example/lms/service/ChatWorkflow.java"
+      ],
+      "provenance": {
+        "commits": [
+          "d7c829da"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/security/VIBE_OPEN.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "configs/vibe-open.yaml",
+          "symbol": "",
+          "recordedSha256Prefix": "d5b65870ea0d"
+        },
+        {
+          "path": "main/java/com/example/lms/service/ChatWorkflow.java",
+          "symbol": "ChatWorkflow",
+          "recordedSha256Prefix": "9c20ce35c973"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "release_gate_suite_post_fix",
+          "before": 0,
+          "after": 29,
+          "unit": "passed_of_29",
+          "dataset": "d7c829da release-gate suite + live HTTP 200 RAG ON zero-evidence probe",
+          "sampleSize": 29,
+          "sourceVersion": "d7c829da",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202610-ORCHESTRA-JSON-VS-SQLITE",
+      "title": "Orchestra 신호 저장소: SQLite WAL 34× 속도 우위에도 파일 JSON CAS 유지 결정",
+      "period": "2026-10",
+      "domain": "agent-ops",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2,020건 합성 벤치마크에서 SQLite WAL full-scan p95는 10.317ms, JSON은 350.130ms였으나 운영 복구·이식성·수동 감사 용이성을 위해 signal별 원자적 JSON 교체를 채택했다.",
+      "rationale": "속도 수치만 보고 SQLite/신규 DB로 재작성하려는 중복 논의를 막기 위한 정량 기반 설계 결정이다.",
+      "reuseGuidance": "신호/핸드오프 저장소 개편 제안 시 docs/kb/ORCHESTRA_STORAGE_DECISION.md의 복구·핸드오프 요건을 먼저 반증할 것.",
+      "keywords": [
+        "Orchestra",
+        "SQLite",
+        "WAL",
+        "JSON",
+        "350.130",
+        "10.317",
+        "550d71f0",
+        "저장소 결정"
+      ],
+      "pathPrefixes": [
+        "docs/kb/ORCHESTRA_STORAGE_DECISION.md"
+      ],
+      "provenance": {
+        "commits": [
+          "550d71f0",
+          "1385d20f"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/kb/ORCHESTRA_STORAGE_DECISION.md",
+          "docs/portfolio/EVIDENCE_INDEX.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/kb/ORCHESTRA_STORAGE_DECISION.md",
+          "symbol": "350.130",
+          "recordedSha256Prefix": "602ed895e1c0"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "orchestra_full_scan_p95_2020_records",
+          "before": 350.13,
+          "after": 10.317,
+          "unit": "ms_json_vs_sqlite_wal",
+          "dataset": "Single-host synthetic 2,020 signal records (JSON retained intentionally)",
+          "sampleSize": 2020,
+          "sourceVersion": "550d71f0",
+          "comparableNow": true
+        },
+        {
+          "metric": "orchestra_board_75pairs_32claims_p95",
+          "before": 24.58,
+          "after": 4.578,
+          "unit": "ms",
+          "dataset": "E18 board benchmark 75 pairs / 32 claims (policy 1385d20f)",
+          "sampleSize": 75,
+          "sourceVersion": "1385d20f",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202610-PERSISTENT-PWSH-WAVE35",
+      "title": "Devin Wave 23–35 파이썬/PowerShell 테스트 가속 패턴 (persistent pwsh · 메모이제이션)",
+      "period": "2026-10",
+      "domain": "latency-perf",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "2026-10-26 wave23..35 커밋(d8c566d9 등)이 상주 pwsh 호스트·진단 메모이제이션·git-init 템플릿 재사용으로 스크립트 스위트 4종을 32~74% 단축했다(예: 77s->20s).",
+      "rationale": "새 테스트 작성 시 매 케이스마다 PowerShell/CLI 서브프로세스를 새로 띄우는 실수를 피하기 위해 검증된 최적화 패턴을 재사용한다.",
+      "reuseGuidance": "PowerShell/Git 테스트 작성 시 _drain_ps/_stop_ps_host 상주 호스트 및 템플릿 저장소 재사용 패턴을 따를 것.",
+      "keywords": [
+        "pwsh host",
+        "wave29",
+        "wave35",
+        "test_agent_change_plane",
+        "d8c566d9",
+        "c0e11b6b",
+        "테스트 가속"
+      ],
+      "pathPrefixes": [
+        "scripts/test_agent_change_plane.py",
+        "scripts/test_git_ship_release_main.py"
+      ],
+      "provenance": {
+        "commits": [
+          "d8c566d9",
+          "199be638",
+          "46c6ed8e",
+          "c0e11b6b"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "scripts/test_agent_change_plane.py",
+          "symbol": "_drain_ps",
+          "recordedSha256Prefix": "3a799af58f34",
+          "optional": true
+        },
+        {
+          "path": "scripts/test_git_ship_release_main.py",
+          "symbol": "",
+          "recordedSha256Prefix": "f67c20ed4625"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "test_agent_change_plane_duration",
+          "before": 77.0,
+          "after": 20.0,
+          "unit": "sec",
+          "dataset": "Devin wave29 persistent pwsh host (d8c566d9)",
+          "sampleSize": 1,
+          "sourceVersion": "d8c566d9",
+          "comparableNow": false
+        },
+        {
+          "metric": "test_git_ship_easy_and_release_main_duration",
+          "before": 120.0,
+          "after": 64.0,
+          "unit": "sec_combined_two_suites",
+          "dataset": "wave34 69s->34s (199be638) + wave35 51s->30s (c0e11b6b)",
+          "sampleSize": 2,
+          "sourceVersion": "c0e11b6b",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202610-P6-VECTOR-CHECKPOINT",
+      "title": "P6 원칙 3: 벡터 적재 영수증·durable()·ATOMIC_MOVE 실패 전파 규칙",
+      "period": "2026-10",
+      "domain": "retrieval",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "adopted",
+      "summary": "backoff/store_failure/source_rejected 시 checkpoint 전진 금지, readOffset != committedOffset 구분, FileChannel 루프 쓰기, saveState 오류 무시를 금지한다.",
+      "rationale": "배치 실패가 조용히 committedOffset으로 기록돼 벡터 인덱스가 누락되는 데이터 무결성 사고를 방지한다.",
+      "reuseGuidance": "벡터/JSONL 체크포인트 적재 코드 변경 시 scripts/check_vector_checkpoint_receipt.py로 R1/R2/R3 위반 여부를 점검할 것.",
+      "keywords": [
+        "VectorFlushOutcome",
+        "committedOffset",
+        "readOffset",
+        "ATOMIC_MOVE",
+        "P6",
+        "체크포인트"
+      ],
+      "pathPrefixes": [
+        "scripts/check_vector_checkpoint_receipt.py",
+        ".agents/rules/subagent-resilience-and-common-verifier.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          ".agents/rules/subagent-resilience-and-common-verifier.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": ".agents/rules/subagent-resilience-and-common-verifier.md",
+          "symbol": "VectorFlushOutcome",
+          "recordedSha256Prefix": "4394118e41c9"
+        },
+        {
+          "path": "scripts/check_vector_checkpoint_receipt.py",
+          "symbol": "",
+          "recordedSha256Prefix": "4d66d81ec6b3",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202610-P6-FRONT-ROUTER-GATE",
+      "title": "P6 원칙 4: QueryComplexityGate vs RouterPolicy 단일 규칙 게이트 강제",
+      "period": "2026-10",
+      "domain": "retrieval",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "rejected",
+      "summary": "정책 내부의 new QueryComplexityGate() 분기(R-GATE-DIVERGENCE), 모델 경로 파일 존재에 따른 판정 플립(R-MODEL-FILE-FLIP), 소형 모델 실패 후 승격을 금지한다.",
+      "rationale": "같은 입력에 대해 게이트와 라우터가 서로 다른 규칙셋을 평가하거나 SIMPLE 판정이 필수 검색(webNeed)을 누락시키던 결함을 박제했다.",
+      "reuseGuidance": "라우터/복잡도 게이트 수정 시 scripts/probe_front_router_consistency.py를 실행하고 webNeed와 복잡도를 독립 축으로 유지할 것.",
+      "keywords": [
+        "QueryComplexityGate",
+        "RouterPolicy",
+        "R-GATE-DIVERGENCE",
+        "R-MODEL-FILE-FLIP",
+        "프론트 라우터"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/service/rag/QueryComplexityGate.java",
+        "scripts/probe_front_router_consistency.py"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          ".agents/rules/subagent-resilience-and-common-verifier.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/service/rag/QueryComplexityGate.java",
+          "symbol": "QueryComplexityGate",
+          "recordedSha256Prefix": "c1076d3cfd44"
+        },
+        {
+          "path": "scripts/probe_front_router_consistency.py",
+          "symbol": "",
+          "recordedSha256Prefix": "4a97d20ac7e9",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202610-P6-SUBAGENT-CALLERRUNS-BAN",
+      "title": "P6 원칙 2: CallerRunsPolicy 및 무제한 LinkedBlockingQueue 스레드 포화 금지",
+      "period": "2026-10",
+      "domain": "latency-perf",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "rejected",
+      "summary": "서브에이전트 경계에서 CallerRunsPolicy, newFixedThreadPool(무제한 큐), cancel(true)만으로 슬롯 해제 간주, 단계별 새 타임아웃 시계 부여를 금지한다.",
+      "rationale": "포화 시 호출 스레드가 블로킹되거나 지연 도착 결과가 완료 후 슬롯/응답을 오염시키는 장애를 방지한다.",
+      "reuseGuidance": "비동기 에이전트/병렬 검색 실행기 변경 시 명시적 큐 상한과 부모 잔여 데드라인 상속을 반드시 적용할 것.",
+      "keywords": [
+        "CallerRunsPolicy",
+        "LinkedBlockingQueue",
+        "newFixedThreadPool",
+        "parent deadline",
+        "스레드 포화"
+      ],
+      "pathPrefixes": [
+        ".agents/rules/subagent-resilience-and-common-verifier.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          ".agents/rules/subagent-resilience-and-common-verifier.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": ".agents/rules/subagent-resilience-and-common-verifier.md",
+          "symbol": "CallerRunsPolicy",
+          "recordedSha256Prefix": "4394118e41c9"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-DORMANT-NEO4J-KG-ANCHOR",
+      "title": "구현 완료·기본 비활성: Neo4j Knowledge Graph 및 SeededGraphWitness 경로",
+      "period": "2026-12",
+      "domain": "dormant-feature",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "conditional-off",
+      "summary": "main/java 내 209개 @ConditionalOnProperty 중 RETRIEVAL_KG_NEO4J_ENABLED=false, KG_ANCHOR_MAP_ENABLED=false, SeededGraphWitness 등 그래프 검색 구현이 존재하나 운영 기본값은 꺼져 있다.",
+      "rationale": "그래프 검색 개선 작업 시 신규 클래스를 중복 생성하기 전에 기존 HybridRetriever·Neo4jKnowledgeGraphClient·SeededGraphWitness를 먼저 대조해야 한다.",
+      "reuseGuidance": "GraphRAG 검색·근거 조합 개선 시 application.yml L120/L131 및 HybridRetriever 융합 이후 그래프 경로를 재사용하고 모의/실제 Neo4j 검증을 분리할 것.",
+      "keywords": [
+        "Neo4j",
+        "RETRIEVAL_KG_NEO4J_ENABLED",
+        "KG_ANCHOR_MAP_ENABLED",
+        "SeededGraphWitness",
+        "GraphRAG",
+        "그래프 검색",
+        "휴면 기능"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/service/rag/kg",
+        "main/java/com/example/lms/service/rag/HybridRetriever.java"
+      ],
+      "provenance": {
+        "commits": [
+          "1dc7f554",
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/architecture/feature-status.md",
+          "docs/portfolio/EVIDENCE_INDEX.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java",
+          "symbol": "Neo4jKnowledgeGraphClient",
+          "recordedSha256Prefix": "7727bd226d31"
+        },
+        {
+          "path": "main/java/com/example/lms/service/rag/handler/SeededGraphWitness.java",
+          "symbol": "SeededGraphWitness",
+          "recordedSha256Prefix": "90e0cd1af0b9",
+          "optional": true
+        },
+        {
+          "path": "main/java/com/example/lms/service/rag/HybridRetriever.java",
+          "symbol": "HybridRetriever",
+          "recordedSha256Prefix": "33cb98e02dd8"
+        },
+        {
+          "path": "main/resources/application.yml",
+          "symbol": "RETRIEVAL_KG_NEO4J_ENABLED",
+          "recordedSha256Prefix": "234b3b896b3c"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-DORMANT-ONNX-CROSS-ENCODER",
+      "title": "구현 완료·기본 비활성: ONNX 로컬 교차 인코더 및 OCR 플래그",
+      "period": "2026-10",
+      "domain": "dormant-feature",
+      "validityClass": "NEEDS_VERIFICATION",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "conditional-off",
+      "summary": "application.yml L214·223의 ONNX_ENABLED:false와 L216의 OCR_ENABLED:false로 로컬 교차 인코더·OCR 경로가 기본 비활성 상태이며 CPU 전용 환경에서 라이브 벤치마크가 미실행 상태다.",
+      "rationale": "교차 인코더 재정렬 성능 검토 시 새 파이프라인을 쓰기 전에 기존 ONNX 경로와 NoGpu 정책 제약을 먼저 확인해야 한다.",
+      "reuseGuidance": "ONNX 재정렬 활성화 검토 전 모델 파일 부재 여부, CPU 지연, NoGpu 운영 제약을 먼저 검증할 것.",
+      "keywords": [
+        "ONNX_ENABLED",
+        "OCR_ENABLED",
+        "cross-encoder",
+        "교차 인코더",
+        "재정렬",
+        "application.yml"
+      ],
+      "pathPrefixes": [
+        "main/resources/application.yml",
+        "main/java/com/example/lms/service/rag"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/resources/application.yml",
+          "symbol": "ONNX_ENABLED",
+          "recordedSha256Prefix": "234b3b896b3c"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-DORMANT-SELFASK-AND-REFINER",
+      "title": "구현 완료·기본 비활성: selfask.enabled 및 PROMPT_CONTEXT_REFINER_ENABLED",
+      "period": "2026-12",
+      "domain": "dormant-feature",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "conditional-off",
+      "summary": "application.yml L59(PROMPT_CONTEXT_REFINER_ENABLED:false) 등 플래그가 기본 비활성이지만, 2026-12-06 오프라인 4원 비교에서 문맥 정제 결합 후보가 2/12->12/12 통과를 달성했다.",
+      "rationale": "프롬프트 정제 및 Self-Ask 분기 로직이 이미 구현되어 있고 오프라인 회귀 개선 수치가 있으나, 라이브 18180 운영 승격은 별도 검증 대기 중이다.",
+      "reuseGuidance": "문맥 정제/Self-Ask 작업 시 four_way_java_observed_comparison 결과와 결합 조건(단독 경험 가이드는 2/12 정체)을 반드시 참조할 것.",
+      "keywords": [
+        "PROMPT_CONTEXT_REFINER_ENABLED",
+        "selfask.enabled",
+        "Context-Refinement",
+        "Self-Ask",
+        "문맥 정제",
+        "4원 비교"
+      ],
+      "pathPrefixes": [
+        "main/resources/application.yml",
+        "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md"
+      ],
+      "provenance": {
+        "commits": [
+          "d325a1e2",
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md",
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/resources/application.yml",
+          "symbol": "PROMPT_CONTEXT_REFINER_ENABLED",
+          "recordedSha256Prefix": "234b3b896b3c"
+        },
+        {
+          "path": "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md",
+          "symbol": "12/12",
+          "recordedSha256Prefix": "83fca56afe4a"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "four_way_java_scenario_pass",
+          "before": 2,
+          "after": 12,
+          "unit": "passed_of_12_scenarios",
+          "dataset": "2026-12-06 offline JVM controlled 12 scenarios (6 unseen HO2-01..06); baseline 2/12 -> ctx-only 9/12 -> exp-only 2/12 -> combined 12/12",
+          "sampleSize": 12,
+          "sourceVersion": "d325a1e2",
+          "comparableNow": true
+        },
+        {
+          "metric": "four_way_unseen_holdout_pass",
+          "before": 2,
+          "after": 6,
+          "unit": "passed_of_6_unseen",
+          "dataset": "HO2-01..06 unseen holdout scenarios; baseline 2/6 -> exp-only 1/6 -> ctx-only 5/6 -> combined 6/6",
+          "sampleSize": 6,
+          "sourceVersion": "d325a1e2",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-DORMANT-LANGGRAPH-AND-INGEST",
+      "title": "구현 완료·기본 비활성: RAG_LANGGRAPH_MODE · KNOWLEDGE_CURATION · agent.kb-doc-ingest",
+      "period": "2026-12",
+      "domain": "dormant-feature",
+      "validityClass": "NEEDS_VERIFICATION",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "conditional-off",
+      "summary": "RAG_LANGGRAPH_MODE:off, KNOWLEDGE_CURATION_ENABLED:false, UAW_AUTOLEARN_ENABLED:false, agent.kb-doc-ingest.enabled:false가 구현되어 있으나 안전·순위 회귀 검토 완료 전까지 기본 비활성이다.",
+      "rationale": "무분별한 자동 적재로 Pinecone 60문항 회귀가 깨진 사례 이후 관련 자동 수집·큐레이션 스위치가 의도적으로 꺼져 있다.",
+      "reuseGuidance": "KB 자동 적재·큐레이션 재개 전 문서별 중복 제한 및 기존 순위 Jaccard 보존 증거를 확보한 뒤에만 활성화할 것.",
+      "keywords": [
+        "RAG_LANGGRAPH_MODE",
+        "KNOWLEDGE_CURATION_ENABLED",
+        "UAW_AUTOLEARN_ENABLED",
+        "kb-doc-ingest",
+        "자동 적재"
+      ],
+      "pathPrefixes": [
+        "main/resources/application.yml",
+        "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/resources/application.yml",
+          "symbol": "",
+          "recordedSha256Prefix": "234b3b896b3c"
+        },
+        {
+          "path": "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md",
+          "symbol": "agent.kb-doc-ingest.enabled",
+          "recordedSha256Prefix": "d7cefc0bb8be",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-DORMANT-ARTPLATE-SSE",
+      "title": "구현 완료·기본 비활성: ARTPLATE_SSE_ENABLED 구조화 스트리밍 플레이트 이벤트",
+      "period": "2026-10",
+      "domain": "dormant-feature",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "conditional-off",
+      "summary": "application.yml L63의 ARTPLATE_SSE_ENABLED:false로 비활성화된 SSE 구조화 플레이트 이벤트 경로가 존재하며, /chat SSE 계약과 함께 선택적 확장이 가능하다.",
+      "rationale": "채팅 SSE 스트리밍 확장 시 새 이벤트 프로토콜을 발명하기 전에 기존 ARTPLATE_SSE 설계와 계약을 먼저 확인해야 한다.",
+      "reuseGuidance": "/chat SSE UI 카드/플레이트 확장 시 ARTPLATE_SSE_ENABLED 관련 코드와 chat_ui_stream_contract_tests.js를 우선 대조할 것.",
+      "keywords": [
+        "ARTPLATE_SSE_ENABLED",
+        "SSE",
+        "streaming",
+        "chat_ui_stream_contract_tests"
+      ],
+      "pathPrefixes": [
+        "main/resources/application.yml",
+        "scripts/chat_ui_stream_contract_tests.js"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/resources/application.yml",
+          "symbol": "ARTPLATE_SSE_ENABLED",
+          "recordedSha256Prefix": "234b3b896b3c"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-SURFACE-MRBD-600X600-ZERO-URL",
+      "title": "Meta Ray-Ban Display(MRBD) 600x600 시각 게이트 및 URL 0건 핵심 요약 규칙",
+      "period": "2026-10",
+      "domain": "device-surface",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "adopted",
+      "summary": "MRBD 안경 응답은 그라운딩을 실행하되 핵심 포인트만 출력하며 URL 0개를 강제한다. meta/receiver.js·CSS 변경은 600x600 실렌더 검증(mrbd_visual_gate.py)이 필수다.",
+      "rationale": "다른 기기 설계 문서를 MRBD 600x600 geometry에 잘못 섞거나 URL이 렌더링돼 안경 화면이 깨지는 회귀를 차단한다.",
+      "reuseGuidance": "MRBD UI/응답 수정 시 lens_visual_check.cjs(600x600 PNG+results.json)와 mrbd_visual_gate.py 전후 캡처를 반드시 실행할 것.",
+      "keywords": [
+        "MRBD",
+        "Meta Ray-Ban Display",
+        "600x600",
+        "GeminiGateway",
+        "lens_visual_check",
+        "0 URLs",
+        "안경"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/learning/gemini/GeminiGateway.java",
+        "tools/lens_visual_check"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "AGENTS.md",
+          "docs/agents-rules/DEMO1-LENS-VISUAL-VERIFY.md",
+          "docs/agents-rules/DEMO1-MRBD-VISUAL-GATE.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/learning/gemini/GeminiGateway.java",
+          "symbol": "GeminiGateway",
+          "recordedSha256Prefix": "fddacfbc3090"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-SURFACE-EVEN-G2-8SEC-ADAPTER",
+      "title": "Even Realities G2 8초컷·120~250자 제한 및 P1 모듈형 DeviceSurfaceAdapter 통합",
+      "period": "2026-11",
+      "domain": "device-surface",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "adopted",
+      "summary": "외부 기기(MRBD/Even G2/Dabark)는 코어 ChatService를 복제하지 않고 com.example.lms.device.DeviceSurfaceAdapter로 흡수한다. Even G2는 8초컷·120~250자·0 URL 규격을 준수한다.",
+      "rationale": "기기별 별도 채팅/검색 로직을 중복 구현해 P0 /chat 코어와 드리프트가 생기던 구조를 모듈형 어댑터로 단일화했다.",
+      "reuseGuidance": "웨어러블·모바일 표면 추가/수정 시 DeviceSurfaceAdapter 구현체로 ChatService를 재사용할 것.",
+      "keywords": [
+        "Even G2",
+        "DeviceSurfaceAdapter",
+        "Dabark",
+        "8초컷",
+        "모듈형 흡수",
+        "ChatService"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/device",
+        "docs/agents-rules/DEMO1-G2-EVEN-REALITIES-TIMEOUT-GUARD.md"
+      ],
+      "provenance": {
+        "commits": [
+          "1dc7f554",
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md",
+          "docs/portfolio/EVIDENCE_INDEX.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/device/DeviceSurfaceAdapter.java",
+          "symbol": "DeviceSurfaceAdapter",
+          "recordedSha256Prefix": "9cffa6c91927"
+        },
+        {
+          "path": "build.gradle.kts",
+          "symbol": "langchain4j",
+          "recordedSha256Prefix": "da6cfdf249f6"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "g2_deadline_and_method_cost_fixtures",
+          "before": 0,
+          "after": 11,
+          "unit": "passed_7_of_7_and_4_of_4",
+          "dataset": "EVIDENCE_INDEX.ko.md public blob verified fixtures (1dc7f554): G2 7/7 + cost 4/4; Node JS 27/27; Next BFF 22/22",
+          "sampleSize": 11,
+          "sourceVersion": "1dc7f554",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-INVARIANT-LANGCHAIN4J-101-PROMPTBUILDER",
+      "title": "dev.langchain4j 1.0.1 고정 및 PromptBuilder.build(PromptContext) 단일 조립 계약",
+      "period": "2026-10",
+      "domain": "retrieval",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "adopted",
+      "summary": "build.gradle.kts의 모든 dev.langchain4j 의존성은 1.0.1로 핀닝하며, ChatWorkflow 경로의 임의 문자열 프롬프트 결합을 금지하고 PromptBuilder.build(PromptContext)를 강제한다.",
+      "rationale": "2026-10-13 의존성 호환성 사고 이후 사전 호환성 브리프 없는 버전 상향과 프롬프트 분산 조립을 금지했다.",
+      "reuseGuidance": "build.gradle.kts 수정 시 langchain4j 1.0.1 고정을 유지하고 프롬프트 수정은 PromptBuilder 경유만 허용할 것.",
+      "keywords": [
+        "langchain4j",
+        "1.0.1",
+        "PromptBuilder",
+        "PromptContext",
+        "build.gradle.kts"
+      ],
+      "pathPrefixes": [
+        "build.gradle.kts",
+        "main/java/com/example/lms/prompt/PromptBuilder.java"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "AGENTS.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "build.gradle.kts",
+          "symbol": "1.0.1",
+          "recordedSha256Prefix": "da6cfdf249f6"
+        },
+        {
+          "path": "main/java/com/example/lms/prompt/PromptBuilder.java",
+          "symbol": "PromptBuilder",
+          "recordedSha256Prefix": "abe3a1130109"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-COLD-GIT-RECALL-38X-FAIL",
+      "title": "반례 CEX-COLD-RECALL-001: 비캐시 콜드 Git 회상 서브프로세스 38배 지연 악화(201->7,672ms)",
+      "period": "2026-12",
+      "domain": "latency-perf",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "rejected",
+      "summary": "초기 Git 경험 회상(a42736ba/2fc0a09c/f8d89568)은 수락률 10/12->12/12를 기록했으나 비캐시 콜드 요청마다 git 서브프로세스를 호출해 지연이 201ms에서 7,672ms(38배)로 급증해 배제됐다.",
+      "rationale": "세션 시작이나 요청 경로에 git log 서브프로세스를 직접 걸면 심각한 응답 지연과 타임아웃이 발생함을 실측 반례로 입증했다.",
+      "reuseGuidance": "이력 검색은 반드시 정적 JSON 카탈로그(docs/kb/historical-dev-knowledge-catalog.json) 인메모리 캐시(Git subprocess 0회)만 사용할 것.",
+      "keywords": [
+        "CEX-COLD-RECALL-001",
+        "7672ms",
+        "201ms",
+        "cold git log",
+        "git_experience_recall",
+        "38배 지연",
+        "반례"
+      ],
+      "pathPrefixes": [
+        "scripts/dev_knowledge_catalog.py",
+        "scripts/git_experience_recall.py",
+        "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md"
+      ],
+      "provenance": {
+        "commits": [
+          "a42736ba",
+          "d325a1e2"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md",
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/ops/exp-absorb-uaw-20261206/FINAL_REPORT.md",
+          "symbol": "7,672",
+          "recordedSha256Prefix": "83fca56afe4a"
+        },
+        {
+          "path": "scripts/dev_knowledge_catalog.py",
+          "symbol": "query_catalog",
+          "recordedSha256Prefix": "8d76a2ccc161"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "cold_git_recall_latency_regression",
+          "before": 201.0,
+          "after": 7672.0,
+          "unit": "ms_38x_worse",
+          "dataset": "CEX-COLD-RECALL-001 uncached cold per-request git subprocess scan (rejected)",
+          "sampleSize": 12,
+          "sourceVersion": "a42736ba",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-KB-60-BULK-UPSERT-RETRACTION",
+      "title": "반례 rag-kb-autonomous-20261212: 60개 섹션 대량 업서트 시 기존 회귀 Jaccard 0.0833 붕괴·전량 철회",
+      "period": "2026-12",
+      "domain": "retrieval",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "rejected",
+      "summary": "승인 문서 10건(60섹션)을 공유 Pinecone 인덱스에 일괄 적재하자 전용 38문항 Recall@10은 0.7895가 됐으나 회귀 60문항 상위10의 590/600을 새 지식이 점유(Jaccard 0.0833, 기존 1위 3/60만 유지, P95 1,111.5->1,319.1ms)해 전량 철회했다.",
+      "rationale": "과거 지식을 메인 RAG 벡터 풀에 무조건 대량 투입하면 기존 검색 순위가 붕괴됨을 실측으로 증명한 핵심 실패 사례다.",
+      "reuseGuidance": "개발 지식은 메인 RAG 벡터 풀에 대량 업서트하지 말고 선택적 카탈로그 조회·문서별 중복 제한·기존 순위 보존 검증을 선행할 것.",
+      "keywords": [
+        "Jaccard",
+        "0.0833",
+        "Pinecone",
+        "bulk upsert",
+        "대량 적재",
+        "전량 철회",
+        "AUTONOMOUS_KNOWLEDGE_ACCUMULATION"
+      ],
+      "pathPrefixes": [
+        "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md",
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+        ],
+        "journals": [
+          "rag-kb-autonomous-20261212-95ff51f4"
+        ],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/reports/AUTONOMOUS_KNOWLEDGE_ACCUMULATION_REPORT.ko.md",
+          "symbol": "0.0833",
+          "recordedSha256Prefix": "d7cefc0bb8be",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "pinecone_regression_jaccard_after_60section_upsert",
+          "before": 1.0,
+          "after": 0.0833,
+          "unit": "jaccard_similarity_60queries",
+          "dataset": "Frozen 38 dedicated + 60 regression queries on brilliant-aspen (retracted to Jaccard 1.0000 / 60/60)",
+          "sampleSize": 60,
+          "sourceVersion": "rag-kb-autonomous-20261212-95ff51f4",
+          "comparableNow": true
+        },
+        {
+          "metric": "pinecone_query_p95_before_after_retract",
+          "before": 1111.5,
+          "after": 1319.1,
+          "unit": "ms_98queries_p95",
+          "dataset": "38+60=98 Pinecone query-only latency (returned to 1101.9ms after full withdraw)",
+          "sampleSize": 98,
+          "sourceVersion": "rag-kb-autonomous-20261212-95ff51f4",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-RULE-SLIMMING-CONTEXT-PACK",
+      "title": "상주 규칙 다이어트(3,077B->1,176B) 및 CONTEXT_PACK(<=12KB) 반복 읽기 절감",
+      "period": "2026-12",
+      "domain": "agent-ops",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "adopted",
+      "summary": "항상-온 규칙을 3,077B->1,176B로 슬림화하고 build_codex_context_pack(<=200줄, <=12KB)을 도입했다. 90일 원격측정(표본 60/685 세션, 54개 토큰추적 합계 447.6M 토큰)에서 SKILL.md 91회·AGENTS.md 12회·잘린출력 103회(추정낭비 1.24M 토큰)가 관측됐다.",
+      "rationale": "세션마다 긴 규칙과 전체 과거 이력을 컨텍스트에 다 넣으면 반복 읽기와 토큰 낭비·압축 드리프트가 커진다.",
+      "reuseGuidance": "과거 지식 로드는 CONTEXT_PACK·vibe_preflight·grokbot_memory_primer에 <=320~640B 예산으로 선택 주입만 허용할 것.",
+      "keywords": [
+        "CONTEXT_PACK",
+        "rule slimming",
+        "3077",
+        "1176",
+        "tokenWaste",
+        "repeatDrift",
+        "build_codex_context_pack",
+        "토큰 낭비"
+      ],
+      "pathPrefixes": [
+        "scripts/build_codex_context_pack.py",
+        "scripts/vibe_preflight.py",
+        "scripts/grokbot_memory_primer.py"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/agy-skill-mem-git-20261206/FINAL_REPORT.md",
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/ops/agy-skill-mem-git-20261206/FINAL_REPORT.md",
+          "symbol": "3,077",
+          "recordedSha256Prefix": "f04309ce6efa"
+        },
+        {
+          "path": "scripts/build_codex_context_pack.py",
+          "symbol": "prior_cycle_tool_hints",
+          "recordedSha256Prefix": "dbd72343899c"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "always_on_rule_bytes",
+          "before": 3077,
+          "after": 1176,
+          "unit": "bytes",
+          "dataset": "docs/ops/agy-skill-mem-git-20261206/FINAL_REPORT.md",
+          "sampleSize": 1,
+          "sourceVersion": "2026-12-06",
+          "comparableNow": true
+        },
+        {
+          "metric": "codex_90d_doc_reread_and_truncation_waste",
+          "before": 1241390,
+          "after": 0,
+          "unit": "est_wasted_tokens_baseline",
+          "dataset": "codex_efficiency_90d.json (60 sampled of 685 eligible rollouts; 1750 cmds, 54 token sessions=447,596,760)",
+          "sampleSize": 60,
+          "sourceVersion": "7491f893",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-JOURNAL-COMMIT-LINK-GAP",
+      "title": "저널-커밋 링크 단절(2,046건 verified 중 14건 0.68%) 및 orchestrator --agent 누락 결함",
+      "period": "2026-12",
+      "domain": "git-knowledge",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "4,608건의 codex-autonomy 저널 중 verified는 2,046건이나 커밋 SHA가 기록된 건은 14건(0.68%, 전체 21건 중 partial 2건 포함)뿐이며, git_auto_commit_orchestrator.py:182가 --agent 인자를 누락했다.",
+      "rationale": "검증 완료 보고와 실제 Git 반영 커밋·에이전트 귀속·보고서 링크가 끊어져 성과 추적이 불가능했다.",
+      "reuseGuidance": "git_auto_commit_orchestrator.py는 --agent, --decision, --report-ref, --metric-delta와 materiality 게이트를 통해 가치 있는 변경만 선별 기록할 것.",
+      "keywords": [
+        "journal",
+        "0.68%",
+        "14/2046",
+        "git_auto_commit_orchestrator",
+        "--agent",
+        "Decision",
+        "Report-Ref",
+        "Metric-Delta"
+      ],
+      "pathPrefixes": [
+        "scripts/git_auto_commit_orchestrator.py",
+        "scripts/agent_git_vibe_commit.py",
+        "scripts/codex_git_inspect.py"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-03-session-decisions.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "scripts/git_auto_commit_orchestrator.py",
+          "symbol": "def commit",
+          "recordedSha256Prefix": "ff384169b4b2"
+        },
+        {
+          "path": "scripts/codex_git_inspect.py",
+          "symbol": "EXPERIENCE_TRAILERS",
+          "recordedSha256Prefix": "707f9e2698c9"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "verified_journals_with_commit_link",
+          "before": 14,
+          "after": 2046,
+          "unit": "14_linked_of_2046_verified_0.68pct",
+          "dataset": "4,608 parsed codex-autonomy journals (21 total linked incl. 2 partial)",
+          "sampleSize": 4608,
+          "sourceVersion": "7491f893",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-DEPTH40-BLINDNESS-AND-PREFIXES",
+      "title": "HEAD depth=40 제한 및 shared-context PREFIXES 누락으로 2026-06..10 기록 540건 비가시화",
+      "period": "2026-12",
+      "domain": "git-knowledge",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "git_experience_recall.py:327의 depth<=40과 codex_git_inspect HEAD-only 조회가 최근 12월 커밋에 밀려 6~10월 540건·사이드브랜치를 못 봤고, git_shared_context.py PREFIXES는 docs/kb·adr·architecture·portfolio를 제외했다.",
+      "rationale": "커밋 빈도가 높아질수록 고정 depth=40 슬라이딩 윈도우는 수일 전 이력조차 놓치게 된다.",
+      "reuseGuidance": "역사적 지식 탐색에는 git_experience_recall 단독 대신 dev_knowledge_catalog.py를 병행하고, shared_context PREFIXES에 docs/kb·adr·architecture·portfolio를 포함할 것.",
+      "keywords": [
+        "depth=40",
+        "git_shared_context",
+        "PREFIXES",
+        "docs/kb",
+        "know.py",
+        "540",
+        "비가시화"
+      ],
+      "pathPrefixes": [
+        "scripts/git_shared_context.py",
+        "scripts/dev_knowledge_catalog.py",
+        "scripts/git_experience_recall.py",
+        "scripts/orch/know.py"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-01-architecture.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "scripts/git_shared_context.py",
+          "symbol": "PREFIXES",
+          "recordedSha256Prefix": "fd4bcd687c63"
+        },
+        {
+          "path": "scripts/git_experience_recall.py",
+          "symbol": "depth",
+          "recordedSha256Prefix": "82ba29d738bf"
+        },
+        {
+          "path": "scripts/orch/know.py",
+          "symbol": "casefold",
+          "recordedSha256Prefix": "a471886a13dc"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202610-STALE-18180-RESTRICTION-INCIDENT",
+      "title": "과거 브리프의 만료된 18180 재기동 제한 잔존으로 발생한 92분 복구 지연 사건",
+      "period": "2026-10",
+      "domain": "agent-ops",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "rejected",
+      "summary": "만료된 18180 포트 재기동 제한 문구가 브리프·템플릿에 남아 10월 23일 92분 복구 차단을 유발했다. 현재 로컬 소유 데모 포트 재기동은 100% 허용되며 구규칙은 DEMO1-RULE-SUPERSEDE-LEDGER로 대체됐다.",
+      "rationale": "대체된 제약을 날짜·대체 SSOT 표시 없이 방치하면 이후 에이전트가 잘못된 금지를 재적용한다.",
+      "reuseGuidance": "포트/규칙 충돌 시 AGENTS.md·LIVE_STATE.md·DEMO1-RULE-SUPERSEDE-LEDGER.md를 우선 확인하고 구브리프 금지를 복사하지 말 것.",
+      "keywords": [
+        "18180",
+        "92분",
+        "RULE-SUPERSEDE-LEDGER",
+        "재기동 제한",
+        "만료 규칙",
+        "randomness"
+      ],
+      "pathPrefixes": [
+        "docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md",
+        "docs/ops/randomness-refinement-20261205"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/randomness-refinement-20261205/01-historical-randomness-causality.md",
+          "docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/ops/randomness-refinement-20261205/01-historical-randomness-causality.md",
+          "symbol": "",
+          "recordedSha256Prefix": "ec4e0afd511b"
+        },
+        {
+          "path": "docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md",
+          "symbol": "",
+          "recordedSha256Prefix": "e803ff7d0f1c"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "stale_rule_recovery_block_incident",
+          "before": 92,
+          "after": 0,
+          "unit": "minutes_blocked",
+          "dataset": "2026-10-23 recovery incident documented in 01-historical-randomness-causality.md",
+          "sampleSize": 1,
+          "sourceVersion": "2026-12-05",
+          "comparableNow": false
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-AGY-SESSION-TELEMETRY",
+      "title": "Antigravity Desktop 130개 세션 패턴: 도구 성공률 99.41% vs 반복 드리프트 3.2759 · 캐시 94.57%",
+      "period": "2026-12",
+      "domain": "agent-ops",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "등록된 demo-1 Antigravity 130개 대화(유효 75/표본 24) 분석 결과 도구 성공률은 99.41%(2,181/2,194), 캐시 점유 94.57%로 높았으나 repeatDriftRatio=3.2759, 컴팩션 7회가 관측돼 세션 시작 시 선택적 지식 로드가 필요하다.",
+      "rationale": "단순 에이전트 수 증가보다 중복 탐색과 후반 반복 드리프트(0.0058->0.019)를 줄이는 것이 실질 생산성에 직결된다.",
+      "reuseGuidance": "Antigravity 세션 시작 시 grokbot_memory_primer --antigravity 및 dev_knowledge_catalog 선택 로드로 반복 탐색을 줄일 것.",
+      "keywords": [
+        "Antigravity",
+        "repeatDriftRatio",
+        "3.2759",
+        "세션 패턴",
+        "99.41%",
+        "agy_session_patterns"
+      ],
+      "pathPrefixes": [
+        "scripts/grokbot_memory_primer.py",
+        "scripts/vibe_preflight.py"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/QUANT_METRICS_LEDGER.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "scripts/grokbot_memory_primer.py",
+          "symbol": "tier2_episodic",
+          "recordedSha256Prefix": "ce1eda10e89d"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "agy_130_sessions_tool_success_and_drift",
+          "before": 3.2759,
+          "after": 99.41,
+          "unit": "drift_ratio_and_success_pct",
+          "dataset": "agy_session_patterns.json (registered=130, eligible=75, selected=24, observed=2362, cacheShare=0.9457, hookContradictionCount=0)",
+          "sampleSize": 24,
+          "sourceVersion": "7491f893",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-OBSOLETE-GROQ-API-RETIRED",
+      "title": "폐기 정책: Groq API 영구 퇴역 (방어적 마스킹·거부만 유지, xAI Grok CLI와 구분)",
+      "period": "2026-10",
+      "domain": "retired-policy",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "retired",
+      "summary": "Groq API 모델·자격증명·엔드포인트·라우트·폴백 등록 및 과거 스냅샷에서의 복원을 영구 금지한다. (별개 xAI Grok CLI 실행·조정은 유지)",
+      "rationale": "과거 문서나 스냅샷에 남은 Groq 설정을 실수로 복원하는 사고를 방지한다.",
+      "reuseGuidance": "구식 Groq 관련 설정이 발견되면 복원하지 말고 방어적 마스킹·거부 검사만 유지할 것.",
+      "keywords": [
+        "groq",
+        "groq api",
+        "retired provider",
+        "그록 api"
+      ],
+      "pathPrefixes": [
+        "AGENTS.md",
+        "docs/kb/api/API_ROUTING.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "AGENTS.md",
+          "docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "AGENTS.md",
+          "symbol": "Groq API is retired",
+          "recordedSha256Prefix": "4cdf056f0e38"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-OBSOLETE-DUCKDUCKGO-RETIRED",
+      "title": "폐기 정책: DuckDuckGo 어댑터·선택기·폴백·메타서치 영구 퇴역",
+      "period": "2026-10",
+      "domain": "retired-policy",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "retired",
+      "summary": "DuckDuckGo는 직접 어댑터, 명시적 선택자, 폴백, 메타서치 엔진 목록 전체에서 퇴역했으며 검토된 구조화 검색 API만 사용한다.",
+      "rationale": "과거 검색 코드나 메모리에서 DuckDuckGo 폴백을 재등록하려는 시도를 즉시 차단한다.",
+      "reuseGuidance": "웹검색 경로 개선 시 docs/kb/api/API_ROUTING.md의 승인된 구조화 검색 API만 사용할 것.",
+      "keywords": [
+        "duckduckgo",
+        "ddg",
+        "metasearch",
+        "덕덕고"
+      ],
+      "pathPrefixes": [
+        "docs/kb/api/API_ROUTING.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "AGENTS.md",
+          "docs/kb/api/API_ROUTING.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "AGENTS.md",
+          "symbol": "DuckDuckGo is retired",
+          "recordedSha256Prefix": "4cdf056f0e38"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-OBSOLETE-INACTIVE-SOURCESETS",
+      "title": "충돌 주의: 비활성 참조 트리(app/src/main/java_clean, project/src/main/java) 복원·편집 금지",
+      "period": "2026-10",
+      "domain": "retired-policy",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "retired",
+      "summary": "실제 빌드·런타임 소스셋은 main/java, main/resources, src/test/java다. app/src/main/java_clean·app/src/main/resources·project/src/main/java는 비활성 참조용이다.",
+      "rationale": "아카이브 트리에 동일 클래스명이 중복 존재해 비활성 트리를 수정하거나 코드를 이식하는 오류를 방지한다.",
+      "reuseGuidance": "소스 탐색·편집 전 build.gradle.kts의 활성 sourceSets를 기준으로 main/java, main/resources 및 src/test/java만 대상으로 삼을 것.",
+      "keywords": [
+        "java_clean",
+        "app/src/main/java_clean",
+        "project/src/main/java",
+        "sourceSets",
+        "비활성 참조"
+      ],
+      "pathPrefixes": [
+        "app/src/main/java_clean",
+        "app/src/main/resources",
+        "project/src/main/java"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "AGENTS.md",
+          ".ai-context/MEMORY.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "build.gradle.kts",
+          "symbol": "main/java",
+          "recordedSha256Prefix": "da6cfdf249f6"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-OBSOLETE-HEADLESS-AGY-SPAWN",
+      "title": "폐기 정책: AgyAutoTriggerTick 및 외부 도구의 Antigravity 헤드리스 실행/OAuth 재사용 금지",
+      "period": "2026-12",
+      "domain": "retired-policy",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "retired",
+      "summary": "구 AgyAutoTriggerTick 자동 제출 경로는 퇴역 대상이며, 2026-12-01 계정 보호 경계에 따라 외부 도구의 Antigravity 하위 실행·OAuth 재사용·창 자동 입력을 금지한다.",
+      "rationale": "사용자 공식 IDE/CLI 세션을 보호하고 단일 관리형 Devin 대기열과 orchestra_paste 인계 경계를 유지한다.",
+      "reuseGuidance": "인계는 사용자가 공식 세션에서 직접 열고 외부 자동 배정은 devin_dispatch.ps1 및 Codex/SOL 레인만 사용할 것.",
+      "keywords": [
+        "AgyAutoTriggerTick",
+        "headless antigravity",
+        "antigravity oauth reuse",
+        "헤드리스",
+        "네온 폴백"
+      ],
+      "pathPrefixes": [
+        "AGENTS.md",
+        "GEMINI.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "AGENTS.md",
+          "docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "AGENTS.md",
+          "symbol": "Antigravity",
+          "recordedSha256Prefix": "4cdf056f0e38"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-GRAPH-WITNESS-PATH-CAP",
+      "title": "그래프 경로 상한(cap) 중 유일 종단 경로 보존 및 12/12 UX·답변 렌더러 검증",
+      "period": "2026-12",
+      "domain": "retrieval",
+      "validityClass": "ADAPT_FOR_CURRENT",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "summary": "DynamicContextCompressor·SeededGraphWitness·Neo4jKnowledgeGraphClient가 경계 내 유일 종단 경로를 일반 순위 절단과 독립적으로 보존하도록 설계되었으며 후보 UX/렌더러 12/12 PASS를 기록했다.",
+      "rationale": "다중 홉 그래프 경로가 개수 상한 절단으로 핵심 출처 연결을 잃던 문제를 해결한 최근 핵심 성과다.",
+      "reuseGuidance": "압축기·그래프 경로 수정 시 GraphWitnessCompositionTest 및 E05/E11 공개 인용 경계 교차 검사를 함께 확인할 것.",
+      "keywords": [
+        "DynamicContextCompressor",
+        "exact path cap",
+        "graph witness",
+        "유일 종단 경로",
+        "압축",
+        "12/12"
+      ],
+      "pathPrefixes": [
+        "main/java/ai/abandonware/nova/orch/compress",
+        "main/java/com/example/lms/service/rag/handler"
+      ],
+      "provenance": {
+        "commits": [
+          "1dc7f554",
+          "7491f893"
+        ],
+        "branches": [
+          "main"
+        ],
+        "reports": [
+          "docs/portfolio/EVIDENCE_INDEX.ko.md",
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-04-quant-metrics.md"
+        ],
+        "journals": [
+          "astra1209-compression-e427b797",
+          "astra1209-exact-path-cap-d8d3b648"
+        ],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/ai/abandonware/nova/orch/compress/DynamicContextCompressor.java",
+          "symbol": "DynamicContextCompressor",
+          "recordedSha256Prefix": "6dc46bcd439e"
+        },
+        {
+          "path": "main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java",
+          "symbol": "Neo4jKnowledgeGraphClient",
+          "recordedSha256Prefix": "7727bd226d31"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "candidate_graph_ux_and_renderer_checks",
+          "before": 6,
+          "after": 12,
+          "unit": "passed_of_12_worktree_checks",
+          "dataset": "EVIDENCE_INDEX.ko.md (pinned 1dc7f554 JS cross-check 6 PASS/2 FAIL; candidate graph UX+renderer 12/12 PASS)",
+          "sampleSize": 12,
+          "sourceVersion": "7491f893",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-ARCHIVE-MAIN-SNAPSHOT",
+      "title": "2026-09-23 소스 정화 아카이브(archive/main-old · archive/main-20260923-b2eaba46) 이력 경계",
+      "period": "2026-09",
+      "domain": "git-knowledge",
+      "validityClass": "CONFLICT_OR_OBSOLETE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "retired",
+      "summary": "2026-09-23 b2eaba46/117e358e는 비밀 환경변수화·gitignore 정비 시점의 정화 스냅샷이다. 당시 기준선 비교·감사 참조용으로만 보존하며 현재 소스로 전체 복원해서는 안 된다.",
+      "rationale": "솔루션 구조가 이후 10~12월에 대폭 진화했으므로 구 스냅샷 전체 복원은 심각한 퇴행을 유발한다.",
+      "reuseGuidance": "시크릿 분리/.gitignore 기원 감사에만 참고하고 소스 복원 후보에서는 제외할 것.",
+      "keywords": [
+        "archive/main-old",
+        "archive/main-20260923",
+        "b2eaba46",
+        "아카이브 스냅샷"
+      ],
+      "pathPrefixes": [
+        "archive/main-old"
+      ],
+      "provenance": {
+        "commits": [
+          "b2eaba46",
+          "117e358e"
+        ],
+        "branches": [
+          "archive/main-old",
+          "archive/main-20260923-b2eaba46"
+        ],
+        "reports": [
+          "docs/ops/historical-knowledge-restoration-20261213/sol/sol-02-github-history.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-BM25-SPARSE-RRF-DEFER",
+      "title": "BM25/Sparse-RRF 기본 도입 보류 및 Dense 중심 검색 유지 근거 (84질의 재현)",
+      "period": "2026-12",
+      "domain": "retrieval",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "conditional-off",
+      "memoryTypes": [
+        "decision",
+        "quantitative",
+        "anti-regression",
+        "technical"
+      ],
+      "summary": "84개 저장 순위 재현에서 Dense Recall@10 95.24%·MRR@10 0.8161인 반면 동일 비중 RRF(k=60)는 94.05%·0.6964(6승 29패 49무), Lucene 단독 복구 0건이었다. 기본 검색은 기존 Dense·조건부 웹·그래프를 유지하고 독립 BM25·적응형 RRF를 보류했다.",
+      "rationale": "공통 문서 중복 지지와 하위 Lucene 후보 유입이 Dense 1위를 18건 추월했고, 식별자 우선 정렬(MRR 0.8315)도 2/21 개선에 그쳐 +0.05 MRR/+5pp Recall 기준에 미달했다. 또한 bm25.enabled(probe)·retrieval.bm25.enabled·Unified useBm25는 별개 경로다.",
+      "reuseGuidance": "BM25·희소 검색 도입 재검토 시 84질의 0.8161 vs 0.6964 기준과 docs/rag_sparse_status.md를 먼저 확인하고, 버전·권한이 일치한 30개 이상 독립 트리거 질의로 Recall/MRR/인용/P95/비용을 재측정할 것.",
+      "validConditions": "문서 단위 재현, 질의당 1개 판정 정답, 상위 10개 입력, k=60. 런타임에서는 웹/그래프 활성 조건이 요청·권한에 따라 달라짐을 구분한다.",
+      "revalidateWhen": "버전·접근 범위가 정렬된 색인과 >=30개 독립 트리거 질의에서 정답 Recall·MRR·답변 정확도·인용·P95·비용 개선이 동시 입증될 때.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "CDR-01",
+        "HK-202612-PINECONE-COSINE-SPARSE-GUARD",
+        "HK-202612-KB-60-BULK-UPSERT-RETRACTION"
+      ],
+      "relations": [
+        "HybridRetriever -> WeightedReciprocalRankFuser",
+        "PineconeVectorStoreAdapter (cosine dense) != Lucene Bm25IndexService (/api/probe/search)"
+      ],
+      "keywords": [
+        "bm25",
+        "sparse",
+        "rrf",
+        "weighted rrf",
+        "dense",
+        "0.8161",
+        "0.6964",
+        "95.24%",
+        "CDR-01",
+        "희소검색",
+        "보류"
+      ],
+      "pathPrefixes": [
+        "docs/rag_sparse_status.md",
+        "main/java/com/example/lms/service/rag/fusion/WeightedReciprocalRankFuser.java",
+        "configs/decision-rationale-registry.json"
+      ],
+      "provenance": {
+        "commits": [
+          "bd8763d9",
+          "e12c61e7",
+          "7491f893"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "docs/rag_sparse_status.md",
+          "docs/portfolio/INTERVIEW_POINTS.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": [
+          "CDR-01"
+        ]
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/rag_sparse_status.md",
+          "symbol": "Lucene BM25",
+          "recordedSha256Prefix": "d115b880b289"
+        },
+        {
+          "path": "main/java/com/example/lms/service/rag/fusion/WeightedReciprocalRankFuser.java",
+          "symbol": "WeightedReciprocalRankFuser",
+          "recordedSha256Prefix": "8437fa26284d"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "bm25_rrf_vs_dense_mrr10",
+          "before": 0.8161,
+          "after": 0.6964,
+          "unit": "mrr_at_10_84queries",
+          "dataset": "84 saved-rank queries (12 docs x 7 queries, k=60); Dense Recall@10 95.24% vs RRF 94.05%, 6W/29L/49T, Lucene unique rescue 0",
+          "sampleSize": 84,
+          "sourceVersion": "2026-12-12",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-PINECONE-COSINE-SPARSE-GUARD",
+      "title": "Pinecone 단일 인덱스 하이브리드 cosine vs dotproduct 계약 및 설정 분리 가드",
+      "period": "2026-12",
+      "domain": "retrieval",
+      "validityClass": "FAILURE_LESSON_PRESERVE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "rejected",
+      "memoryTypes": [
+        "anti-regression",
+        "technical",
+        "decision"
+      ],
+      "summary": "기존 PineconeVectorStoreAdapter는 cosine/dense 인덱스를 검증한다. cosine 인덱스에 sparse 벡터 옵션을 그대로 붙이는 것은 무효이며 단일 인덱스 dense+sparse 하이브리드에는 dotproduct 메트릭이 필수다.",
+      "rationale": "retrieval.bm25.enabled, bm25.enabled, rag.hybrid.weight.* 설정이 서로 다른 구현 또는 미사용 속성에 매핑되어 잘못된 플래그 변경으로 회귀가 반복되는 위험을 차단한다.",
+      "reuseGuidance": "Pinecone 하이브리드나 sparse 설정 변경 전 PineconeVectorStoreAdapter와 docs/rag_sparse_status.md의 메트릭 계약을 먼저 대조할 것.",
+      "validConditions": "단일 인덱스 dense+sparse는 dotproduct 인덱스 전제; 기존 cosine 인덱스에는 적용 금지.",
+      "revalidateWhen": "원격 Pinecone 인덱스 메트릭이 dotproduct로 신규 구축·전환될 때.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202612-BM25-SPARSE-RRF-DEFER",
+        "HK-202612-KB-60-BULK-UPSERT-RETRACTION"
+      ],
+      "keywords": [
+        "Pinecone",
+        "cosine",
+        "dotproduct",
+        "sparse",
+        "hybrid",
+        "PineconeVectorStoreAdapter",
+        "단일 인덱스"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/service/vector/PineconeVectorStoreAdapter.java",
+        "docs/rag_sparse_status.md"
+      ],
+      "provenance": {
+        "commits": [
+          "bd8763d9",
+          "7491f893"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "docs/rag_sparse_status.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": [
+          "CDR-01"
+        ]
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/service/vector/PineconeVectorStoreAdapter.java",
+          "symbol": "PineconeVectorStoreAdapter",
+          "recordedSha256Prefix": "d8f8c4a57bf5"
+        },
+        {
+          "path": "docs/rag_sparse_status.md",
+          "symbol": "dotproduct",
+          "recordedSha256Prefix": "d115b880b289"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-CHAT-EVIDENCE-LINEAGE-PIPELINE",
+      "title": "/chat 요청·검색·프롬프트·실행 트레이스·답변별 인용 계보 종단 파이프라인",
+      "period": "2026-12",
+      "domain": "rag-quality",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "commit-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "memoryTypes": [
+        "technical",
+        "relational",
+        "learning"
+      ],
+      "summary": "ChatApiController -> ChatWorkflow -> DynamicRetrievalHandlerChain -> HybridRetriever -> KnowledgeGraphHandler -> PromptBuilder.build -> AnswerExecutionTrace로 이어지는 /chat 핵심 경로와 답변별 [W1] 출처 계보·소유자 이력 복원 계약이다.",
+      "rationale": "검색 결과 건수가 아니라 어떤 답변의 어떤 문장이 어느 원본 리비전과 인용 마커에 귀속되는지를 서버·UI에서 재확인할 수 있게 해 기술 면접·회귀 방어의 핵심 근간이 된다.",
+      "reuseGuidance": "/chat 검색·프롬프트·트레이스 수정 시 PromptBuilder.build 단일 조립과 AnswerExecutionTrace 세션 소유자 펼침·이력 보존 의무를 유지할 것.",
+      "validConditions": "공개 /chat 실행 트레이스는 기본 비활성/제거 금지이며, 허용된 서버 관측 필드만 노출하고 비밀·원문 쿼리·타 세션 자료를 제외한다.",
+      "revalidateWhen": "ChatApiController·ChatWorkflow·AnswerExecutionTrace 또는 공개 /chat 트레이스 게이트 계약이 변경될 때.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202607-CITATION-CONTINUITY-RESCUE",
+        "HK-INVARIANT-LANGCHAIN4J-101-PROMPTBUILDER",
+        "HK-202612-PORTFOLIO-INTERVIEW-DEFENSE-PACK"
+      ],
+      "relations": [
+        "ChatApiController -> ChatWorkflow -> DynamicRetrievalHandlerChain",
+        "HybridRetriever -> KnowledgeGraphHandler -> PromptBuilder.build -> AnswerExecutionTrace"
+      ],
+      "keywords": [
+        "ChatApiController",
+        "PromptBuilder",
+        "AnswerExecutionTrace",
+        "출처 계보",
+        "답변별 실행 트레이스",
+        "[W1]",
+        "이력 복원",
+        "면접"
+      ],
+      "pathPrefixes": [
+        "main/java/com/example/lms/api/ChatApiController.java",
+        "main/java/com/example/lms/prompt/PromptBuilder.java",
+        "main/java/com/example/lms/dto/AnswerExecutionTrace.java"
+      ],
+      "provenance": {
+        "commits": [
+          "1dc7f554",
+          "7491f893"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "AGENTS.md",
+          "docs/architecture/feature-status.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "main/java/com/example/lms/api/ChatApiController.java",
+          "symbol": "ChatApiController",
+          "recordedSha256Prefix": "68fdb19022b2"
+        },
+        {
+          "path": "main/java/com/example/lms/prompt/PromptBuilder.java",
+          "symbol": "PromptBuilder",
+          "recordedSha256Prefix": "abe3a1130109"
+        },
+        {
+          "path": "main/java/com/example/lms/dto/AnswerExecutionTrace.java",
+          "symbol": "AnswerExecutionTrace",
+          "recordedSha256Prefix": "126fa51c722f"
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-TRACE-REUSE-618-DEDUPE",
+      "title": "에이전트 중복 분석 618건 탐지 및 SHA-256 검증 기반 DIRECT_REUSE 계약",
+      "period": "2026-12",
+      "domain": "agent-ops",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": true,
+      "decision": "adopted",
+      "memoryTypes": [
+        "handoff",
+        "quantitative",
+        "decision",
+        "anti-regression"
+      ],
+      "summary": "AGY5 조사에서 89개 플랜 1,417개 태스크 중 618건의 중복 목표가 확인됐다. scripts/orch/trace_reuse_index.py는 goal·context·acceptance·allowed_paths 대소문자/공백 일치와 라이브 파일 SHA-256 및 정규 result.json 해시가 일치할 때만 DIRECT_REUSE를 허용한다.",
+      "rationale": "서로 다른 에이전트가 동일 분석을 반복하는 낭비를 막되, output.md 해시나 대소문자 정규화로 인한 잘못된 재사용을 차단한다.",
+      "reuseGuidance": "읽기 전용 Devin/SOL 탐색 재위임 전 scripts/orch/trace_reuse_index.py lookup과 know.py를 먼저 조회하고, PENDING/DELIVERY_UNKNOWN은 기존 runId를 유지할 것.",
+      "validConditions": "read-only 탐색 결과 재사용에 한정; 대소문자·공백·허용경로·소스 SHA-256·정규 result.json 일치 필수.",
+      "revalidateWhen": "입력 목표·소스 바이트·수락 조건·소유권 상태 중 하나라도 변경될 때.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "CDR-07",
+        "HK-202612-JOURNAL-COMMIT-LINK-GAP"
+      ],
+      "keywords": [
+        "trace_reuse_index",
+        "DIRECT_REUSE",
+        "CDR-07",
+        "618",
+        "1417",
+        "중복 분석",
+        "SHA-256",
+        "반복"
+      ],
+      "pathPrefixes": [
+        "scripts/orch/trace_reuse_index.py",
+        "configs/decision-rationale-registry.json"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "docs/ops/agy5-parallel-20261206/REPORT.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": [
+          "CDR-07"
+        ]
+      },
+      "sourceBindings": [
+        {
+          "path": "scripts/orch/trace_reuse_index.py",
+          "symbol": "DIRECT_REUSE",
+          "recordedSha256Prefix": "a301af9a4ee4"
+        }
+      ],
+      "quantitativeMetrics": [
+        {
+          "metric": "duplicate_agent_objectives_detected",
+          "before": 618,
+          "after": 32,
+          "unit": "indexed_verified_of_1417_tasks",
+          "dataset": "AGY5 89 plans / 1,417 tasks -> 618 duplicate objectives detected; 32 verified results (14 PASS receipts) indexed",
+          "sampleSize": 1417,
+          "sourceVersion": "agy5-parallel-20261206",
+          "comparableNow": true
+        }
+      ]
+    },
+    {
+      "id": "HK-202612-PORTFOLIO-INTERVIEW-DEFENSE-PACK",
+      "title": "기술 면접 방어·포트폴리오·DOT 학습 연계 검증 자산 (출처 계보·GraphRAG·SSE·G2)",
+      "period": "2026-12",
+      "domain": "git-knowledge",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "artifact-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "memoryTypes": [
+        "learning",
+        "handoff",
+        "relational"
+      ],
+      "summary": "답변별 [W1] 출처 계보, GraphRAG 권한·리비전 2-hop witness 압축, SSE 취소·재접속, G2 기한 차단·전환 비용 불변성에 대한 긍정·부정·반례(Self-Ask) 면접 방어 포인트와 공개 vs 후보 경계를 정제해 제공한다.",
+      "rationale": "DOT(UnlimitedAbandon)와 GPT Pro가 구현 과장이나 미검증 수치 추론 없이 실제 코드·테스트·반례 기반으로 학습·면접·이력서를 고도화할 수 있게 연결한다.",
+      "reuseGuidance": "면접·포트폴리오 학습 시 docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md와 docs/portfolio/{GITHUB_CONTEXT,TECHNICAL_ASSETS,INTERVIEW_POINTS,SOURCE_ISSUES,EVIDENCE_INDEX}.ko.md를 함께 참조할 것.",
+      "validConditions": "합성 fixture 검증과 실운영/실모델 E2E 경계를 반드시 구분해 서술하며, 내부 운영 식별자·비밀·비공개 로그는 제외한다.",
+      "revalidateWhen": "공개 main 후보 패치 통합 또는 신규 E2E 실모델 수락 결과가 추가될 때.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202612-CHAT-EVIDENCE-LINEAGE-PIPELINE",
+        "HK-202612-GRAPH-WITNESS-PATH-CAP",
+        "HK-202612-GITHUB-3TIER-EXTERNAL-MEMORY"
+      ],
+      "keywords": [
+        "interview",
+        "portfolio",
+        "DOT",
+        "GPT Pro",
+        "면접",
+        "포트폴리오",
+        "기술 면접",
+        "방어 포인트",
+        "출처 계보"
+      ],
+      "pathPrefixes": [
+        "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md",
+        "docs/portfolio"
+      ],
+      "provenance": {
+        "commits": [
+          "1dc7f554",
+          "7491f893"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md",
+          "docs/portfolio/INTERVIEW_POINTS.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md",
+          "symbol": "AbandonWareAi",
+          "recordedSha256Prefix": "cd833ce22b52"
+        },
+        {
+          "path": "docs/portfolio/INTERVIEW_POINTS.ko.md",
+          "symbol": "Self-Ask",
+          "recordedSha256Prefix": "3616ef8d3f70",
+          "optional": true
+        }
+      ],
+      "quantitativeMetrics": []
+    },
+    {
+      "id": "HK-202612-GITHUB-3TIER-EXTERNAL-MEMORY",
+      "title": "3단계 계층형 GitHub 외부 보조 기억장 및 6대 AI 환경 시너지 아키텍처",
+      "period": "2026-12",
+      "domain": "git-knowledge",
+      "validityClass": "IMMEDIATE_REUSE",
+      "reliabilityTier": "test-verified",
+      "wasPreviouslyLoaded": false,
+      "decision": "adopted",
+      "memoryTypes": [
+        "technical",
+        "handoff",
+        "relational"
+      ],
+      "summary": "1단계 핵심 기억(GITHUB_MEMORY_HUB.ko.md, .ai-context/INDEX.md) -> 2단계 상세 기억(historical-dev-knowledge-catalog.json, CDR-01..09, DOT_AND_GPTPRO_SYNERGY_FEED.ko.md) -> 3단계 원본 근거(고정 SHA 소스·테스트·보고서)로 연결해 6대 AI 환경의 외부 보조 기억장으로 동작한다.",
+      "rationale": "GitHub 커밋만으로 GPT Pro나 DOT의 내부 메모리가 자동 갱신되지 않으므로, 고유 기억과 GitHub 외부 기억을 분리하고 각 환경별 진입점·신선도 검증을 명시해야 한다.",
+      "reuseGuidance": "신규 세션은 1단계 허브 또는 통합 회상 CLI(dev_knowledge_catalog / know / git_experience_recall / dot_memory_thinking_boost)로 진입하고 검증된 결과만 카탈로그에 선별 반영할 것.",
+      "validConditions": "codex/owned-runtime-browser-restart와 ai-context/codex/owned-runtime-browser-restart 기준; 공개 main 스냅샷과 혼합 금지.",
+      "revalidateWhen": "작업 브랜치 전환 또는 신규 AI 클라이언트/커넥터 도입 시.",
+      "lastVerifiedAt": "2026-12-13",
+      "relatedIds": [
+        "HK-202612-TRACE-REUSE-618-DEDUPE",
+        "HK-202612-PORTFOLIO-INTERVIEW-DEFENSE-PACK"
+      ],
+      "relations": [
+        ".ai-context/INDEX.md -> docs/kb/GITHUB_MEMORY_HUB.ko.md -> docs/kb/historical-dev-knowledge-catalog.json",
+        "dev_knowledge_catalog.py -> git_experience_recall.py + orch/know.py + dot_memory_thinking_boost.py"
+      ],
+      "keywords": [
+        "external memory",
+        "3-tier",
+        "GITHUB_MEMORY_HUB",
+        "GPT Pro",
+        "DOT",
+        "Codex Web",
+        "외부 기억장",
+        "계층적 기억"
+      ],
+      "pathPrefixes": [
+        "docs/kb/GITHUB_MEMORY_HUB.ko.md",
+        ".ai-context/INDEX.md"
+      ],
+      "provenance": {
+        "commits": [
+          "7491f893"
+        ],
+        "branches": [
+          "codex/owned-runtime-browser-restart"
+        ],
+        "reports": [
+          "docs/kb/GITHUB_MEMORY_HUB.ko.md"
+        ],
+        "journals": [],
+        "rationaleLedgerIds": []
+      },
+      "sourceBindings": [
+        {
+          "path": ".ai-context/INDEX.md",
+          "symbol": "GITHUB_MEMORY_HUB",
+          "recordedSha256Prefix": "063132a8103e"
+        }
+      ],
+      "quantitativeMetrics": []
+    }
+  ]
+}

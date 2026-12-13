@@ -23,7 +23,7 @@ WORK_BRANCH = DEFAULT_CONTEXT["workBranch"]
 VALIDATION_BRANCH = "codex/git-shared-context-20261130"
 REPO = "https://github.com/UnlimitedAbandonWare/AbandonWareAi"
 SCHEMA = 1
-SCOPE_VERSION = 3
+SCOPE_VERSION = 4
 CHECK = "test_git_shared_context"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 PATH = re.compile(r"[a-zA-Z0-9_./+-]{1,240}\Z")
@@ -40,6 +40,7 @@ ROOT_FILES = {"AGENTS.md", "UAW.txt", "AbandonX_A.txt", "build.gradle.kts", "set
 PREFIXES = (
     "main/java/", "main/resources/", "src/test/", "scripts/", "tools/", "configs/", ".githooks/",
     ".github/workflows/", ".agents/skills/", "docs/agents-rules/", "docs/wiki/", ".ai-context/",
+    "docs/kb/", "docs/adr/", "docs/architecture/", "docs/portfolio/",
 )
 METADATA_EXTENSIONS = SOURCE | {".html", ".css", ".md", ".txt", ".kts", ".yaml", ".yml", ".json", ".properties"}
 PRIVATE_DIRECTORIES = {".git", ".secrets", ".gradle", "build", "logs", "models",
@@ -441,6 +442,14 @@ def build(root, branch, sha, state, meta, previous, test, started, validator=Non
         path = f".ai-context/{name}"
         if path in files:
             entry += f"\n- [Reviewed {name}]({REPO}/blob/{sha}/{path})".encode("ascii")
+    for path, label in (
+        ("docs/kb/GITHUB_MEMORY_HUB.ko.md", "GitHub External Memory Hub (Tier 1)"),
+        ("docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md", "GPT Pro and DOT Synergy Feed (Tier 2)"),
+        ("docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md", "Historical Knowledge Index"),
+        ("docs/kb/historical-dev-knowledge-catalog.json", "Historical Knowledge Catalog"),
+    ):
+        if path in files:
+            entry += f"\n- [{label}]({REPO}/blob/{sha}/{path})".encode("ascii")
     entry += b"\n"
     checkpoint["latestSha256"] = digest(latest)
     checkpoint["indexSha256"] = digest(entry)

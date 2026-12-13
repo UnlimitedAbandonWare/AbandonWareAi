@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Focused tests for scripts/bench_github_memory_synergy.py."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "scripts"
+for p in (str(REPO_ROOT), str(SCRIPTS)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import bench_github_memory_synergy as bench  # noqa: E402
+
+
+class BenchGithubMemorySynergyTests(unittest.TestCase):
+    def test_live_benchmark_and_compare_schema(self):
+        rep = bench.run_benchmark(REPO_ROOT)
+        self.assertEqual(rep["schemaVersion"], bench.SCHEMA)
+        self.assertEqual(rep["queryCount"], 12)
+        res = rep["results"]
+        self.assertGreaterEqual(res["dev_knowledge_catalog"]["top1Accuracy"], 0.9)
+        self.assertGreaterEqual(res["orch_know"]["top1Accuracy"], 0.9)
+        self.assertGreaterEqual(res["dot_memory_boost"]["top1Accuracy"], 0.9)
+        self.assertEqual(res["dot_memory_boost"]["staleOverCurrentCount"], 0)
+        for row in res.values():
+            self.assertLessEqual(row["maxPayloadBytes"], 1800)
+
+        with tempfile.TemporaryDirectory() as td:
+            before_p = Path(td) / "before.json"
+            after_p = Path(td) / "after.json"
+            comp_p = Path(td) / "comp.json"
+            before_p.write_text(json.dumps(rep), encoding="utf-8")
+            rc = bench.main([
+                "--root", str(REPO_ROOT),
+                "--before", str(before_p),
+                "--output", str(after_p),
+                "--compare-out", str(comp_p),
+            ])
+            self.assertEqual(rc, 0)
+            comp = json.loads(comp_p.read_text(encoding="utf-8"))
+            self.assertEqual(comp["schemaVersion"], "awx.github-memory-synergy-compare.v1")
+            self.assertIn("dev_knowledge_catalog", comp["tools"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,190 @@
+{
+  "schema": "awx.decision-rationale-registry.v1",
+  "version": 1,
+  "generatedAt": "2026-12-13T00:00:00+09:00",
+  "entries": [
+    {
+      "id": "CDR-01",
+      "topic": "bm25",
+      "aliases": [
+        "bm25-retrieval-defaults",
+        "weighted-rrf",
+        "dense-retrieval",
+        "rag-search",
+        "retrieval-sparse-facts",
+        "rag-retrieval-eval"
+      ],
+      "summary": "Keep Dense+web+graph default (Dense Recall@10 95.24%/MRR 0.8161 vs RRF 0.6964); revalidate only on >=30 aligned trigger queries.",
+      "conclusion": "Keep the existing Dense, web and graph combination. Defer independent BM25, adaptive RRF weights and an identifier-first ranking policy.",
+      "whyMetrics": "On 84 saved-rank queries, Dense achieved Recall@10 95.24% and MRR@10 0.8161; equal-weight RRF dropped to 94.05% and 0.6964 (6W/29L/49T), and Lucene recovered 0 missed answers.",
+      "validConditions": "Document-level replay with 1 judged answer per query, top-10 inputs, k=60, ceiling +4.76pp vs +5pp gate.",
+      "revalidateWhen": "Version- and access-aligned index with >=30 independent trigger queries measuring Recall, MRR, answer accuracy, citations, P95 latency and cost.",
+      "counterexamples": "Identifier-first sorting raised 2 queries to MRR 0.8315 with 0 losses; identifier-missing-from-Dense fired 0/21 times.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "var/rag-fusion-1212-2651/bm25.ko.md": "fc83f8fb8a7e785aa43bcc501051fe46b268547ff52235583ecbd485638c6441",
+        "docs/rag_sparse_status.md": "d115b880b289e80ff140dcbbc831b4273248e2dd1ca039013db8707670ee4b44",
+        "main/java/com/example/lms/service/rag/fusion/weightedreciprocalrankfuser.java": "8437fa26284dc3d4eaa5e6def0aa8ff0154bf767c6581e1eae2b886fe77538c0"
+      }
+    },
+    {
+      "id": "CDR-02",
+      "topic": "adaptive-rag-preflight",
+      "aliases": [
+        "three-way-preflight",
+        "graphrag-provenance"
+      ],
+      "summary": "Scoped hint/conflict/backoff APPLY (197/197 baseline); preserve no-search boundary & foreign diffs, revalidate on global flip.",
+      "conclusion": "Accept preflight APPLY for scoped hint propagation, conflict-aware sufficiency and graph filtering, grounded curation, and idle backoff.",
+      "whyMetrics": "Positive and negative evidence orders both returned APPLY with the same 8 decisive evidence IDs across 14 targets; 197/197 baseline across 20 suites and score 90.0.",
+      "validConditions": "Preserve foreign diffs, safe_autorun.v1, and the no-search boundary; confirm leases and focused before/after tests.",
+      "revalidateWhen": "Frozen target changes, safety assumption falsifies, or scope expands to global dynamic retrieval or AutoLearn flips.",
+      "counterexamples": "Propagated hints can leak webEnabled into no-search requests; legacy records can fail strict verification filters.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "data/agent-handoff/agy-campaigns/adaptive-rag-qa-20261212/three-way-preflight.md": "0f5c5201625b5806e15d9802794b283077d17a355a21b519179bc915fa3ecacf"
+      }
+    },
+    {
+      "id": "CDR-03",
+      "topic": "claim-grounding",
+      "aliases": [
+        "conditional-release",
+        "cfvm-synergy",
+        "fact-verifier"
+      ],
+      "summary": "Grounded fallback releases as UNVERIFIED with persistence disabled; require distinct canonical locators & reject contradictions.",
+      "conclusion": "Permit grounded technical fallback as UNVERIFIED with memory and knowledge writes disabled; enforce independent-source count and reject contradictions.",
+      "whyMetrics": "Two-source fixture requires distinct canonical locators; synergy gate requires 1 reconstructable decision at reconstruction rate 1.0.",
+      "validConditions": "Known fallback verdict, citable evidence, nonblank body, reached final boundary, bound body hash and timeline ID, no timeline/body contradiction.",
+      "revalidateWhen": "Locator canonicalization, claim matching, release metadata, body/timeline hashing, or persistence gating changes.",
+      "counterexamples": "Two fragments of the same canonical URL fail the two-source check; caches vs throttles and stores vs restores fail lexical grounding.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "main/java/com/example/lms/cfvm/decisionevidencesynergyverifier.java": "6647c1014f9f6870eedef744d16c7907231af235d310577739bc7cee8ff275c6",
+        "main/java/com/example/lms/orchestration/control/ragcontrolruntimeadapter.java": "16c47afd1f51dabedad5d2db5e1bb960c03d1effe34f768da0637f97f60fbc71",
+        "src/test/java/com/example/lms/service/factverifierthreewayguardrailandsynergytest.java": "6269c024d07cd80df61f13a10e917032b3009adc086177690ea3fc0ae1ca06e3"
+      }
+    },
+    {
+      "id": "CDR-04",
+      "topic": "browser-first-cua",
+      "aliases": [
+        "cua",
+        "computer-use",
+        "browser_ui_verify",
+        "codex-browser-agent"
+      ],
+      "summary": "Playwright/browser first (~2.2s/350tok vs CUA >=7s/1400tok); reserve CUA for native GUI with single lock & GUI receipt.",
+      "conclusion": "Use Playwright or approved native browser for web checks; reserve Windows Computer Use for authorized native GUI checks with a single lock and GUI receipt.",
+      "whyMetrics": "Playwright ~2.2s and 350 tokens vs Computer Use >=7s and >=1400 tokens; 62/62 common-verifier and 9/9 local checks PASS.",
+      "validConditions": "Confirm app permission and foreground ownership for GUI route; treat CLI RESULT: PASS without GUI receipt as unverified.",
+      "revalidateWhen": "Plugin or app-server capabilities, foreground semantics, receipt handling, or browser coverage changes.",
+      "counterexamples": "Shell command printing RESULT: PASS without GUI control socket availability previously masked failure.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "scripts/devin_computer_browser_escalator.py": "2966d524b66f9b0107fdd370caf32655b36541cd8009fdfcfb1d27acc2c5d518",
+        "docs/ops/agy-codex-cua-review-20261207/final_report.md": "68b93a527eeef3e5e5b629f8f3d27ecff9ab22186dfd27c7bb987d6a199bfaae"
+      }
+    },
+    {
+      "id": "CDR-05",
+      "topic": "deadline-scope-guard",
+      "aliases": [
+        "deadline",
+        "scope-reduction"
+      ],
+      "summary": "Protect P0 verification/recovery headroom (2.0x + 120s E2E buffer); max 1 reassessment unless new test evidence changes scope.",
+      "conclusion": "Choose the smallest scope that meets acceptance, prioritizing evidenced P0, security or correctness work and deferring unverified optional integration.",
+      "whyMetrics": "CLI applies 2.0x planning headroom plus 120s browser/E2E buffer; at most 1 cumulative reassessment under unresolved uncertainty.",
+      "validConditions": "Use latest explicit deadline, baseline, and minimum acceptance criteria; treat CLI output as advisory.",
+      "revalidateWhen": "User changes cap/acceptance, a scoped test yields decision-changing evidence, or actual integration/recovery cost changes.",
+      "counterexamples": "Small UI change touching shared auth warrants reduce-scope; switching models on the same evidence keeps attempt count intact.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "docs/agents-rules/demo1-deadline-scope-judgment.md": "491c71d46f3ed046e8bb07e8396f3c8889eb7163c67ca3b01307e7b02958a208",
+        "scripts/deadline_scope_guard.py": "b457c0ac7adb351dcb8a6073b7ab4a859b8b20ced4e8f29f630c8e1f0fd9b095"
+      }
+    },
+    {
+      "id": "CDR-06",
+      "topic": "carbon-quota-handoff",
+      "aliases": [
+        "carbon-handoff",
+        "quota-transfer",
+        "swe21-sol-orchestration"
+      ],
+      "summary": "Carbon primary, Hydrogen bounded support; transfer to Codex only below <30% observed quota (>=30% retains Carbon) with ACK.",
+      "conclusion": "Use Carbon as primary and Hydrogen for bounded support; request Codex Desktop handoff below 30% observed quota with checkpoint and ACK.",
+      "whyMetrics": "Uses min(5h, weekly) observed remaining quota; at >=30% retains Carbon, unknown quota preserves current owner.",
+      "validConditions": "Requires official quota display or attributable receipt; freeze new registrations during transfer and preserve worker IDs.",
+      "revalidateWhen": "Fresh usage observation, official model selection, availability change, or transfer acknowledgement arrives.",
+      "counterexamples": "Requested model label without observed quota or recovery >=30% mid-patch unit is insufficient for command transfer.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "docs/agents-rules/demo1-swe21-sol-orchestration.md": "19ece3336287e92e10086a352777ac92d9d1555b2960afe01d281e8b14182342"
+      }
+    },
+    {
+      "id": "CDR-07",
+      "topic": "verified-trace-reuse",
+      "aliases": [
+        "trace-reuse",
+        "direct-reuse"
+      ],
+      "summary": "DIRECT_REUSE read-only results only on exact case/whitespace goal+context+acceptance+canonical result.json SHA-256 match.",
+      "conclusion": "Use DIRECT_REUSE for matching read-only work with verified canonical result.json; reconcile PENDING or DELIVERY_UNKNOWN under original run ID.",
+      "whyMetrics": "AGY5 found 618 duplicate objectives across 1,417 tasks in 89 plans and indexed 32 verified results (14 PASS receipts).",
+      "validConditions": "Case- and whitespace-exact goal, context, acceptance, allowed_paths, source SHA-256, and canonical result.json hash.",
+      "revalidateWhen": "Any input, path, source byte, result artifact, or delivery/ownership state changes.",
+      "counterexamples": "Lowercasing GateX, collapsing spaces, or hashing output.md instead of canonical result.json previously admitted invalid reuse.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "scripts/orch/trace_reuse_index.py": "a301af9a4ee47d8fbf53436ce56d38c5b10d78f1a5c4cc13115839859ccd936b"
+      }
+    },
+    {
+      "id": "CDR-08",
+      "topic": "fleet-fair-share",
+      "aliases": [
+        "fair-share",
+        "mode-c",
+        "agent_failure_rebalance",
+        "devin-offload-orchestrate"
+      ],
+      "summary": "Keep AWX_FLEET_FAIR_SHARE=0 default (mixed DAG +5.19-10.57% > +0.5% gate); revalidate only on live canary at cap>=12.",
+      "conclusion": "Keep AWX_FLEET_FAIR_SHARE=0 operational default; Mode C remains isolated candidate until live canary clears mixed-DAG gate.",
+      "whyMetrics": "Pure-contention queue p90 dropped 4714.5s->30.0s, but mixed-DAG makespan grew +5.19% to +10.57% (vs +0.5% gate); 228 tests PASS.",
+      "validConditions": "Simulation + isolated FS canaries with runnable demand, zero prefetch, atomic per-submission seat claim under shared lock.",
+      "revalidateWhen": "Provider effectiveModelCap >= 12 permits live 3->4->5-session comparison vs OFF checking PASS/h, p90, rate-limit, makespan.",
+      "counterexamples": "5-session mixed DAG cut queue p90 to 31.5s while slowing batch makespan from 1.241h to 1.311h.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "scripts/devin_fleet_supervisor_helper.py": "a819fdd16ddb98008b9916d60da91d1f241822a48d79e9e1bb7bcb257ddd92e7",
+        "scripts/devin_fleet_progress.py": "7aa91cb8a22f65da80f0a62859a72e74f5c55590b265657de30266877f6a6e70",
+        "docs/ops/agy5-parallel-20261206/report.md": "2d43f8306ad2cb4e648d8505c12407cca0df97810cd8b2e820a503f4c9d2abbb"
+      }
+    },
+    {
+      "id": "CDR-09",
+      "topic": "codex-skill-context-harmony",
+      "aliases": [
+        "codex",
+        "skills-sync",
+        "uaw-skill-bridge",
+        "session-friction-audit",
+        "codex-context-compaction"
+      ],
+      "summary": "Progressive SKILL.md disclosure, retired jev-tool-router excluded, 2MiB UAW tail scan, and <=1600B/<=379B selective rationale.",
+      "conclusion": "Restore Codex Desktop performance via canonical runtime alignment, single-reader SHA-256 rationale gating, retired skill quarantine, and bounded hook/bridge scans.",
+      "whyMetrics": "Eliminates >120s UAW bridge timeout, 37-skill drift, false devin-sub-ticker flapping, and coordinator ghost claims without context bloat.",
+      "validConditions": "No new servers/DBs/tokens, preserve unit-test contracts (MAX_FILE_KB_DEFAULT=8, alive=false busy guard), respect sibling leases.",
+      "revalidateWhen": "Canonical skill sync budget, UAW session scale, or coordinator liveness contract changes.",
+      "counterexamples": "Blind full-registry prompt injection bloats context; global max-file-kb bump breaks existing test_codex_skills_sync contract.",
+      "verifiedAt": "2026-12-13T00:00:00+09:00",
+      "sources": {
+        "configs/orchestration-legacy-registry.json": "0d1170c5eb27c5a6505b6061e7cf76d207a95ddf4fd44e01ca3a71678f0740d4"
+      }
+    }
+  ]
+}

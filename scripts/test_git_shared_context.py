@@ -419,6 +419,31 @@ public class Sample {
                 context.publish(self.root, self.branch, "origin", time.monotonic(), reconcile=True)
         self.assertEqual(context.remote_head(self.root, "origin", self.ref), first)
 
+    def test_indexes_kb_architecture_and_portfolio_without_private_paths(self):
+        kb_hub = "docs/kb/GITHUB_MEMORY_HUB.ko.md"
+        kb_feed = "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md"
+        kb_index = "docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md"
+        kb_json = "docs/kb/historical-dev-knowledge-catalog.json"
+        adr = "docs/adr/0001-decision.md"
+        arch = "docs/architecture/feature-status.md"
+        port = "docs/portfolio/EVIDENCE_INDEX.ko.md"
+        for p in (kb_hub, kb_feed, kb_index, kb_json, adr, arch, port):
+            self.write(p, "{}\n" if p.endswith(".json") else f"# {p}\n")
+        self.write("docs/kb/.env.secret", "SECRET=nope\n")
+        self.commit("add kb adr architecture portfolio docs")
+        receipt = self.refresh()
+        self.assertGreaterEqual(receipt["changedPathsInScope"], 7)
+        snap = self.snapshot()
+        smap = json.loads(snap["SOURCE_MAP.json"])
+        for p in (kb_hub, kb_feed, kb_index, kb_json, adr, arch, port):
+            self.assertIn(p, smap)
+        self.assertNotIn("docs/kb/.env.secret", smap)
+        self.assertNotIn(b"SECRET", self.output.read_bytes())
+        self.assertIn(kb_hub, snap["INDEX.md"])
+        self.assertIn(kb_feed, snap["INDEX.md"])
+        self.assertIn(kb_index, snap["INDEX.md"])
+        self.assertIn(kb_json, snap["INDEX.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

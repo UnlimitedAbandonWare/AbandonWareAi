@@ -99,6 +99,21 @@ SYNONYMS = {
     "memsync": ["동기화", "sync"],
     "판정": ["verdict", "judge"], "verdict": ["판정", "judge"],
     "리스": ["lease"], "lease": ["리스"],
+    "bm25": ["sparse", "rrf", "희소검색", "cdr-01"],
+    "sparse": ["bm25", "희소검색", "rrf"],
+    "희소검색": ["bm25", "sparse"],
+    "rrf": ["weighted", "bm25", "융합"],
+    "융합": ["fusion", "rrf", "hybrid"],
+    "인용": ["citation", "lineage", "출처"],
+    "citation": ["인용", "lineage"],
+    "그래프": ["graphrag", "neo4j", "witness"],
+    "graphrag": ["그래프", "neo4j", "witness"],
+    "면접": ["interview", "portfolio"],
+    "interview": ["면접", "portfolio"],
+    "포트폴리오": ["portfolio", "interview"],
+    "portfolio": ["포트폴리오", "interview"],
+    "보류": ["defer", "conditional-off"],
+    "회귀": ["regression", "jaccard"],
 }
 
 
@@ -148,6 +163,8 @@ def _recency_bonus(dt, now=None):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     days = (now - dt).total_seconds() / 86400.0
+    if days < 0:
+        return 0.0
     if days <= 1:
         return 2.0
     if days <= 7:
@@ -213,10 +230,13 @@ def _line_records(text, tier, kind, ref, weight, terms, now,
             m = date_re.search(s)
             if m:
                 when = _to_dt(m.group(1))
+        base_score = weight * sc + _recency_bonus(when, now)
+        if _INACTIVE_DECISION.search(s):
+            base_score *= 0.4
         hits.append({"tier": tier, "kind": kind, "ref": ref,
                      "when": (when.date().isoformat() if when else ""),
                      "line": _oneline(s),
-                     "score": round(weight * sc + _recency_bonus(when, now), 2)})
+                     "score": round(base_score, 2)})
     return hits
 
 
@@ -404,6 +424,55 @@ def _live_prompt_records(base, terms, now):
     return hits
 
 
+def _github_knowledge_records(root, query, now):
+    """Recall verified GitHub catalog + CDR records cleanly without importing argparse."""
+    cat_path = os.path.join(root, "docs", "kb", "historical-dev-knowledge-catalog.json")
+    if not os.path.isfile(cat_path):
+        return []
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import dev_knowledge_catalog as dkc
+    except Exception:
+        return []
+    res = dkc.query_catalog(root, ask=query, limit=4, max_bytes=2000, include_obsolete=True)
+    hits = []
+    for w in res.get("warnings") or []:
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        hits.append({
+            "tier": 1,
+            "kind": "github-memory",
+            "ref": f"docs/kb/historical-dev-knowledge-catalog.json#{wid}",
+            "when": "2026-12-13",
+            "line": _oneline(f"[{w.get('validityClass')}] {wid}: {w.get('warning')}"),
+            "score": 8.5,
+        })
+    for e in res.get("entries") or []:
+        eid = str(e.get("id") or "")
+        if not eid:
+            continue
+        fresh = str(e.get("sourceFreshness") or "")
+        is_current = fresh in ("current", "doc-only")
+        raw_score = float(e.get("score") or 0.0)
+        rank_score = round(6.0 + min(raw_score / 35.0, 3.5), 2) if is_current else 2.0
+        tag = f"{e.get('validityClass')}/{fresh}"
+        if not is_current:
+            tag = f"DRIFTED/{tag}"
+        when = str(e.get("lastVerifiedAt") or e.get("period") or "2026-12")
+        hits.append({
+            "tier": 1,
+            "kind": "github-memory",
+            "ref": f"docs/kb/historical-dev-knowledge-catalog.json#{eid}",
+            "when": when,
+            "line": _oneline(f"[{tag}] {eid}: {e.get('summary')}"),
+            "score": rank_score,
+        })
+    return hits
+
+
 def recall(query, limit=5, root=ROOT, now=None, *, for_prompt=False):
     """Rank eight historical search tiers, or fresh live fields for automatic prompts."""
     terms = expand_terms(query)
@@ -417,7 +486,8 @@ def recall(query, limit=5, root=ROOT, now=None, *, for_prompt=False):
 
     pack = _read_text(os.path.join(base, "DOT_MEMORY_PACK.md"))
     log = _read_text(os.path.join(base, "DOT_MEMORY_LOG.md"), cap=400000)
-    hits = _line_records(pack, 1, "pack", "DOT_MEMORY_PACK.md", 4.0, terms, now)
+    hits = _github_knowledge_records(root, query, now)
+    hits += _line_records(pack, 1, "pack", "DOT_MEMORY_PACK.md", 4.0, terms, now)
     hits += _line_records(log, 2, "log", "DOT_MEMORY_LOG.md", 3.0, terms, now,
                           date_re=_DATE_RE)
     hits += _brief_records(base, terms, now)
