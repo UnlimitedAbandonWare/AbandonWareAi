@@ -18,8 +18,12 @@ TASK = "AWX-DailyGitAutoCommit"
 def scheduled_state(repo):
     if os.name != "nt":
         return "Unavailable"
-    script = (f"$task = Get-ScheduledTask -TaskName '{TASK}' -TaskPath '\\' -ErrorAction SilentlyContinue; "
-              "if ($null -eq $task) { 'Missing' } else { [string]$task.State }")
+    script = (
+        f"try {{ $task = Get-ScheduledTask -TaskName '{TASK}' -TaskPath '\\' -ErrorAction Stop; "
+        "if ($null -eq $task) { 'Missing' } else { [string]$task.State } } "
+        "catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -and "
+        "$_.FullyQualifiedErrorId -notmatch '0x80041003|AccessDenied') { 'Missing' } else { 'Unknown' } }"
+    )
     try:
         state = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], repo, 20)
         return state.stdout.decode("ascii").strip() if state.returncode == 0 else "Unknown"
@@ -38,8 +42,11 @@ def latest_daily(repo):
             return {"path": relative, "outcome": "unreadable"}
         if not isinstance(row, dict):
             return {"path": relative, "outcome": "unreadable"}
+        units = row.get("units") if isinstance(row.get("units"), list) else []
+        reasons = [u.get("deferred") for u in units if isinstance(u, dict) and isinstance(u.get("deferred"), str)]
         return {"path": relative, **{k: row.get(k) for k in (
-            "outcome", "dryRun", "finishedAtUtc", "committedCount", "deferredCount")}}
+            "outcome", "dryRun", "finishedAtUtc", "committedCount", "deferredCount")},
+            "unitDeferredReasons": reasons}
     return None
 
 

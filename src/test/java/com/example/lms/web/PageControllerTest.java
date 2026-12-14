@@ -42,7 +42,7 @@ class PageControllerTest {
     @Test
     void homepageStrategyPreservesAnExplicitServerDefault() throws Exception {
         ChatUiViewConfig config = new ChatUiViewConfig();
-        assertEquals("SELF_ASK", renderedExecutionMode(config, "web"));
+        assertEquals("AUTO", renderedExecutionMode(config, "web"));
         assertEquals("AUTO", renderedExecutionMode(config, "compact"));
         for (String configured : List.of("AUTO", "STRIKE", "SELF_ASK")) {
             ReflectionTestUtils.invokeMethod(config, "bindChatExecutionMode",

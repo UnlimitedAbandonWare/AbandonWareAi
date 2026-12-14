@@ -42,7 +42,8 @@ public final class ApiPipelineBackend implements G2CliBackend {
             var result = surface != null ? pipeline.answer(request, surface) : pipeline.answer(request);
             if (result == null || result.content() == null || result.content().isBlank()) return fallback();
             return new Answer(result.content(), id(), result.modelUsed(),
-                    (System.nanoTime() - started) / 1_000_000, result.fallbackReason(), result.usedEvidenceIds());
+                    (System.nanoTime() - started) / 1_000_000, result.fallbackReason(), result.usedEvidenceIds(),
+                    result.recallContent());
         } finally {
             if (previous == null) TimeBudgetContext.clear(); else TimeBudgetContext.set(previous);
         }

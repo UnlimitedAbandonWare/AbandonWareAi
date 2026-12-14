@@ -33,6 +33,19 @@ class ChatGraphDeliveryJoinTest {
         assertDelivery(List.of(original.toTraceMap()), List.of(attachment(1, "paragraph 2")), 0, "LINEAGE_MISMATCH");
     }
 
+    @Test
+    void samePageDeliveryRequiresThePromotedLineRange() {
+        String url = "https://example.invalid/report";
+        var first = new RagEvidenceMetadata("W1", "GRAPH", "Opening", url, null, 10, 12, 1, 0.9, "graph");
+        var second = new RagEvidenceMetadata("W2", "GRAPH", "Result", url, null, 80, 84, 2, 0.9, "graph");
+        var wrong = new RagEvidenceMetadata("W2", "GRAPH", "Opening", url, null, 10, 12, 2, 0.9, "graph");
+
+        assertDelivery(List.of(first.toTraceMap(), second.toTraceMap()),
+                List.of(first, second), 2, "VERIFIED_LINEAGE");
+        assertDelivery(List.of(first, second), List.of(first, wrong), 1, "LINEAGE_MISMATCH");
+        assertDelivery(List.of(second.toTraceMap()), List.of(wrong), 0, "LINEAGE_MISMATCH");
+    }
+
     private static void assertDelivery(List<?> promoted, List<RagEvidenceMetadata> visible,
             long expectedCount, String expectedVerdict) {
         var facts = Map.<String, Object>of("rag.lineage.graphRetrievedCount", visible.size(),

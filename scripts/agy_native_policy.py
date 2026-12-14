@@ -24,6 +24,12 @@ STANDING_RESERVED_VERIFIER = 1
 CAMPAIGN_MAX_SOL = 5
 STANDING_MAX_DEVIN = 20
 OBSERVATION_SOURCES = ("official-usage", "official-picker", "local-receipt")
+EXEC_PROFILE_CARBON = "CARBON_ACTIVE_DEV"
+EXEC_PROFILE_HYDROGEN = "HYDROGEN_ORCHESTRATOR"
+EXEC_PROFILE_UNIDENTIFIED = "UNIDENTIFIED_EXPLICIT_REQUIRED"
+EXEC_PROFILE_NEON_BLOCKED = "NEON_EXCLUDED"
+DEFAULT_MODEL_POLICY_CONFIG = Path("configs/agy-model-policy.json")
+_VALID_EXPLICIT_FALLBACKS = frozenset({"auto", "carbon", "hydrogen"})
 _NEON_NON_MODEL_SUFFIX = r"postgres|postgresql|db|database|sql|serverless|pool|branch|tech|driver|storage"
 _EXCLUDED_NATIVE_MODEL = re.compile(
     r"(?:^|[:/\s])gemini[-_ ]4[-_ ]neon(?:$|[-_ .(\s])"
@@ -218,10 +224,210 @@ def _build_standing_allocation(owner: str, operating_profile: str, hydrogen_allo
     }
 
 
+def load_explicit_model_policy_config(
+    repo_root: Path | None = None,
+    *,
+    explicit_policy: str | None = None,
+) -> dict[str, Any]:
+    """Load explicit non-guessing fallback policy from arg, env AWX_AGY_MODEL_POLICY, or configs/agy-model-policy.json."""
+    if explicit_policy is not None:
+        val = str(explicit_policy).strip().lower()
+        if val in _VALID_EXPLICIT_FALLBACKS:
+            return {"fallbackPolicy": val, "source": "explicit_arg"}
+        return {"fallbackPolicy": "auto", "source": "invalid_explicit_arg", "invalidValue": val[:40]}
+
+    env_val = str(os.environ.get("AWX_AGY_MODEL_POLICY") or "").strip().lower()
+    if env_val:
+        if env_val in _VALID_EXPLICIT_FALLBACKS:
+            return {"fallbackPolicy": env_val, "source": "env:AWX_AGY_MODEL_POLICY"}
+        return {"fallbackPolicy": "auto", "source": "invalid_env:AWX_AGY_MODEL_POLICY", "invalidValue": env_val[:40]}
+
+    base = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    cfg_path = base / DEFAULT_MODEL_POLICY_CONFIG
+    if cfg_path.is_file() and _is_safe_regular_file(cfg_path):
+        try:
+            doc = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict):
+                raw_fb = str(doc.get("fallbackPolicy") or "auto").strip().lower()
+                if raw_fb in _VALID_EXPLICIT_FALLBACKS:
+                    return {"fallbackPolicy": raw_fb, "source": str(DEFAULT_MODEL_POLICY_CONFIG).replace("\\", "/")}
+                return {"fallbackPolicy": "auto", "source": "invalid_config_file", "invalidValue": raw_fb[:40]}
+        except (OSError, ValueError, TypeError):
+            return {"fallbackPolicy": "auto", "source": "unreadable_config_file"}
+    return {"fallbackPolicy": "auto", "source": "default_auto"}
+
+
+def _policy_matrix_fields(exec_profile: str) -> dict[str, Any]:
+    if exec_profile == EXEC_PROFILE_CARBON:
+        return {
+            "coreRole": "direct_analysis_dev_and_command",
+            "selfCompute": "active",
+            "sol62Strategy": "parallel_analysis_and_independent_verify",
+            "devinStrategy": "parallel_dev_and_verify",
+            "contextStrategy": "full_analytical_evidence",
+            "optimizationGoal": "performance_capability_quality",
+            "directWorkAllowed": True,
+            "directEditAllowed": True,
+            "summaryOnlyContext": False,
+            "offloadThresholdFiles": 3,
+            "promptBudgetBytes": 128 * 1024,
+            "solDefaultSlots": STANDING_DEFAULT_SOL,
+            "solCampaignMax": CAMPAIGN_MAX_SOL,
+            "devinMax": STANDING_MAX_DEVIN,
+            "avoidRedundantCalls": True,
+        }
+    if exec_profile == EXEC_PROFILE_HYDROGEN:
+        return {
+            "coreRole": "master_orchestrator_distributed_execution",
+            "selfCompute": "minimized_to_orchestration",
+            "sol62Strategy": "aggressive_hard_analysis_design_conflict_verify",
+            "devinStrategy": "maximize_exploration_impl_test_docs_verify",
+            "contextStrategy": "key_evidence_and_summary_packets_only",
+            "optimizationGoal": "usage_efficiency_and_quality",
+            "directWorkAllowed": False,
+            "directEditAllowed": False,
+            "summaryOnlyContext": True,
+            "offloadThresholdFiles": 1,
+            "promptBudgetBytes": 32 * 1024,
+            "solDefaultSlots": STANDING_DEFAULT_SOL,
+            "solCampaignMax": CAMPAIGN_MAX_SOL,
+            "devinMax": STANDING_MAX_DEVIN,
+            "avoidRedundantCalls": True,
+        }
+    if exec_profile == EXEC_PROFILE_NEON_BLOCKED:
+        return {
+            "coreRole": "blocked_neon_codex_takeover",
+            "selfCompute": "blocked",
+            "sol62Strategy": "codex_commander_and_sol_verify",
+            "devinStrategy": "managed_disjoint_execution",
+            "contextStrategy": "handoff_snapshot_only",
+            "optimizationGoal": "policy_compliance",
+            "directWorkAllowed": False,
+            "directEditAllowed": False,
+            "summaryOnlyContext": True,
+            "offloadThresholdFiles": 0,
+            "promptBudgetBytes": 12 * 1024,
+            "solDefaultSlots": STANDING_DEFAULT_SOL,
+            "solCampaignMax": CAMPAIGN_MAX_SOL,
+            "devinMax": STANDING_MAX_DEVIN,
+            "avoidRedundantCalls": True,
+        }
+    return {
+        "coreRole": "unidentified_explicit_policy_required",
+        "selfCompute": "bounded_until_configured",
+        "sol62Strategy": "independent_verify_on_request",
+        "devinStrategy": "bounded_disjoint_when_delegated",
+        "contextStrategy": "compact_evidence_without_model_assumption",
+        "optimizationGoal": "safe_explicit_selection",
+        "directWorkAllowed": True,
+        "directEditAllowed": False,
+        "summaryOnlyContext": True,
+        "offloadThresholdFiles": 2,
+        "promptBudgetBytes": 12 * 1024,
+        "solDefaultSlots": STANDING_DEFAULT_SOL,
+        "solCampaignMax": CAMPAIGN_MAX_SOL,
+        "devinMax": STANDING_MAX_DEVIN,
+        "avoidRedundantCalls": True,
+    }
+
+
+def resolve_model_execution_policy(
+    *,
+    selected_model: Any = None,
+    observed_model: Any = None,
+    hook_model_name: Any = None,
+    repo_root: Path | None = None,
+    explicit_policy: str | None = None,
+) -> dict[str, Any]:
+    """Resolve model-specific execution policy (Carbon active-dev vs Hydrogen orchestrator) without mutating user model."""
+    sel_norm = normalize_native_model_selection(selected_model)
+    obs_norm = normalize_native_model_selection(observed_model)
+    hook_norm = normalize_native_model_selection(hook_model_name)
+
+    neon_blocked = (
+        sel_norm == NEON_EXCLUDED_TAG
+        or obs_norm == NEON_EXCLUDED_TAG
+        or hook_norm == NEON_EXCLUDED_TAG
+        or native_model_excluded(str(selected_model or ""), str(observed_model or ""), str(hook_model_name or ""))
+    )
+
+    eff_sel = None if sel_norm == NEON_EXCLUDED_TAG else sel_norm
+    eff_obs = None if obs_norm == NEON_EXCLUDED_TAG else obs_norm
+    eff_hook = None if hook_norm == NEON_EXCLUDED_TAG else hook_norm
+    turn_obs = eff_hook or eff_obs
+    is_orchestrator_pair = (eff_sel == CARBON and turn_obs == HYDROGEN)
+
+    if neon_blocked:
+        exec_profile = EXEC_PROFILE_NEON_BLOCKED
+        active_model = NEON_EXCLUDED_TAG
+        model_identified = True
+        policy_source = "runtime_neon_excluded"
+        requires_explicit = False
+        explicit_used = False
+    elif turn_obs == HYDROGEN or (eff_hook is None and eff_sel == HYDROGEN):
+        exec_profile = EXEC_PROFILE_HYDROGEN
+        active_model = HYDROGEN
+        model_identified = True
+        policy_source = (
+            "runtime_orchestrator_hydrogen_turn"
+            if is_orchestrator_pair
+            else ("runtime_hook_modelName" if eff_hook == HYDROGEN and eff_sel is None else "runtime_selected_or_observed")
+        )
+        requires_explicit = False
+        explicit_used = False
+    elif eff_sel == CARBON or turn_obs == CARBON:
+        exec_profile = EXEC_PROFILE_CARBON
+        active_model = CARBON
+        model_identified = True
+        policy_source = "runtime_hook_modelName" if eff_hook == CARBON else "runtime_selected_or_observed"
+        requires_explicit = False
+        explicit_used = False
+    else:
+        cfg = load_explicit_model_policy_config(repo_root, explicit_policy=explicit_policy)
+        fb = cfg["fallbackPolicy"]
+        model_identified = False
+        if fb == "carbon":
+            exec_profile = EXEC_PROFILE_CARBON
+            active_model = CARBON
+            policy_source = f"explicit_config:{cfg['source']}"
+            requires_explicit = False
+            explicit_used = True
+        elif fb == "hydrogen":
+            exec_profile = EXEC_PROFILE_HYDROGEN
+            active_model = HYDROGEN
+            policy_source = f"explicit_config:{cfg['source']}"
+            requires_explicit = False
+            explicit_used = True
+        else:
+            exec_profile = EXEC_PROFILE_UNIDENTIFIED
+            active_model = None
+            policy_source = f"unidentified:{cfg['source']}"
+            requires_explicit = True
+            explicit_used = False
+
+    return {
+        "executionProfile": exec_profile,
+        "activeModel": active_model,
+        "plannerModel": eff_sel,
+        "observedModel": eff_obs,
+        "hookModel": eff_hook,
+        "isOrchestratorPair": is_orchestrator_pair,
+        "modelIdentified": model_identified,
+        "policySource": policy_source,
+        "requiresExplicitConfig": requires_explicit,
+        "explicitFallbackUsed": explicit_used,
+        "neverGuessed": not model_identified and requires_explicit,
+        "neverMutateUserModel": True,
+        **_policy_matrix_fields(exec_profile),
+    }
+
+
 def evaluate_native_policy(
     observation: dict | None = None, *, current_commander: str = "agy",
     safe_boundary: bool = False, bounded_work: bool = False,
     selected_model: str | None = None, observed_model: str | None = None,
+    hook_model_name: str | None = None, repo_root: Path | None = None,
+    explicit_policy: str | None = None,
     now: datetime | None = None, observed_now: bool = False,
 ) -> dict[str, Any]:
     """Resolve model selection, observed remaining quota, hysteresis, and 5-path Neon exclusion."""
@@ -230,16 +436,22 @@ def evaluate_native_policy(
     obs = _current_observation(observation, now or datetime.now(timezone.utc), observed_now)
     raw_sel = selected_model if selected_model is not None else obs.get("selectedModel")
     raw_obs = observed_model if observed_model is not None else obs.get("observedModel")
+    model_exec = resolve_model_execution_policy(
+        selected_model=raw_sel,
+        observed_model=raw_obs,
+        hook_model_name=hook_model_name,
+        repo_root=repo_root,
+        explicit_policy=explicit_policy,
+    )
     sel_norm = normalize_native_model_selection(raw_sel)
     obs_norm = normalize_native_model_selection(raw_obs)
-    neon_blocked = (
-        sel_norm == NEON_EXCLUDED_TAG
-        or obs_norm == NEON_EXCLUDED_TAG
-        or native_model_excluded(str(raw_sel or ""), str(raw_obs or ""))
-    )
+    neon_blocked = model_exec["executionProfile"] == EXEC_PROFILE_NEON_BLOCKED
     eff_selected = None if sel_norm == NEON_EXCLUDED_TAG else sel_norm
     eff_observed = None if obs_norm == NEON_EXCLUDED_TAG else obs_norm
-    active_native = eff_selected if eff_selected is not None else eff_observed
+    # A Hydrogen execution hook alone does not transfer campaign custody.
+    # A current Carbon turn supersedes a prior Hydrogen selection. Without a
+    # hook the picker may be newer than the last recorded planner response.
+    active_native = CARBON if model_exec["hookModel"] == CARBON else eff_selected or eff_observed
 
     remaining = _remaining_pct(obs)
     carbon = obs.get("carbonAvailable")
@@ -307,4 +519,5 @@ def evaluate_native_policy(
         "agySoftBudgetRatio": soft_budget_ratio,
         "budgetAssumptionKind": "conservative_soft_estimate_observed_usage_first",
         "standingAllocation": _build_standing_allocation(owner, operating_profile, hydrogen_allowed),
+        "modelExecutionPolicy": model_exec,
     }

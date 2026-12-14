@@ -35,7 +35,13 @@ public interface G2CliBackend {
     }
 
     record Answer(String content, String backendId, String model, long elapsedMs,
-                  String fallbackReason, List<String> usedEvidenceIds) {
+                  String fallbackReason, List<String> usedEvidenceIds,
+                  @com.fasterxml.jackson.annotation.JsonIgnore String recallContent) {
+        public Answer(String content, String backendId, String model, long elapsedMs,
+                      String fallbackReason, List<String> usedEvidenceIds) {
+            this(content, backendId, model, elapsedMs, fallbackReason, usedEvidenceIds, content);
+        }
+
         public Answer(String content, String backendId, String model, long elapsedMs) {
             this(content, backendId, model, elapsedMs, "none", List.of());
         }

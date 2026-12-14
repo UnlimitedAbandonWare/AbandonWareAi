@@ -390,24 +390,24 @@ class DevinCircuitBreaker:
         now_ts = float(now_epoch) if now_epoch is not None else time.time()
         with self._lock_store.mutex():
             st = self._load_unlocked(now_ts)
-            st["consecutiveFailures"] = 0
-            st["failureEpochs"] = []
-            st["authHold"] = False
-            st["halfOpenProbeInFlight"] = False
-            st["halfOpenProbeWorker"] = ""
-            if st["state"] in ("OPEN", "HALF_OPEN"):
-                succ = int(st.get("halfOpenSuccesses") or 0) + 1
-                st["halfOpenSuccesses"] = succ
-                if succ >= self.half_open_success_target:
-                    st.update(state="CLOSED", openReason="", openUntilEpoch=None, resetAtUtc=None, rampStage=self.ramp_stages[0], stageCleanCount=1, stageEnteredEpoch=now_ts)
+            open_until = st.get("openUntilEpoch")
+            probe_w = str(st.get("halfOpenProbeWorker") or "")
+            if st.get("authHold") or (st["state"] == "OPEN" and open_until is not None and now_ts < float(open_until)):
+                pass
+            elif st["state"] == "OPEN" and not st.get("halfOpenProbeInFlight"):
+                st["state"] = "HALF_OPEN"
+            elif st["state"] == "HALF_OPEN":
+                if not (probe_w and worker and worker != probe_w):
+                    st.update(consecutiveFailures=0, failureEpochs=[], halfOpenProbeInFlight=False, halfOpenProbeWorker="")
+                    succ = int(st.get("halfOpenSuccesses") or 0) + 1
+                    st["halfOpenSuccesses"] = succ
+                    if succ >= self.half_open_success_target:
+                        st.update(state="CLOSED", openReason="", openUntilEpoch=None, resetAtUtc=None, rampStage=self.ramp_stages[0], stageCleanCount=1, stageEnteredEpoch=now_ts)
             else:
-                clean = int(st.get("stageCleanCount") or 0) + 1
-                st["stageCleanCount"] = clean
+                st.update(consecutiveFailures=0, failureEpochs=[], stageCleanCount=int(st.get("stageCleanCount") or 0) + 1)
                 cur_stage = int(st.get("rampStage") or self.devin_max)
-                dwell_ok = (now_ts - float(st.get("stageEnteredEpoch") or 0.0)) >= self.stage_dwell_sec
-                if clean >= self.min_clean_per_stage and dwell_ok:
-                    higher = [s for s in self.ramp_stages if s > cur_stage]
-                    if higher:
+                if st["stageCleanCount"] >= self.min_clean_per_stage and (now_ts - float(st.get("stageEnteredEpoch") or 0.0)) >= self.stage_dwell_sec:
+                    if higher := [s for s in self.ramp_stages if s > cur_stage]:
                         st.update(rampStage=higher[0], stageCleanCount=0, stageEnteredEpoch=now_ts)
             st["updatedAtUtc"] = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
             _atomic_write_json(self.state_path, st)

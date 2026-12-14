@@ -16,6 +16,17 @@ import tool_failure_classifier as tfc  # noqa: E402
 
 
 class ToolFailureClassifierTests(unittest.TestCase):
+    def test_lease_trace_prefers_published_exit_code_over_legacy_rc(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "var/agent-leases/trace.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text('{"exitCode":2}\n{"exitCode":0,"rc":1}\n{"rc":1}\n'
+                           '{"exitCode":5}\nnull\n{"exitCode":"bad"}\n', encoding="utf-8")
+            trace = tfc.audit_workspace(root)["leaseTrace"]
+            self.assertEqual((trace["sampledRows"], trace["nonzeroExits"]), (4, 3))
+
     def test_01_eight_causes_plus_false_success_classified(self):
         cases = [
             ("AUTH", "HTTP 401 unauthorized missing_key", "", None, ""),

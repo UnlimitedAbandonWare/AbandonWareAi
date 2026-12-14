@@ -27,6 +27,7 @@ from scripts.orch.dyn.capability import CapabilityStore  # noqa: E402
 SOL62_MODEL = "gpt-6.2-sol"
 MAX_DEVIN_WORKERS = 20
 MAX_SOL62_TOTAL = 5
+CAMPAIGN_MAX_SOL62_TOTAL = 20
 FALLBACK_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra")
 WORKER_EFFORTS = ("low", "medium", "high", "ultra")
 STRATEGY_SCHEMA = "awx.orch.allocation-strategy.v1"
@@ -146,8 +147,10 @@ def should_defer_for_devin_recovery( candidate: dict[str, Any], devin_capacity: 
     rem = due.timestamp() - now_ts
     return 0.0 < rem <= 120.0
 def compute_sol62_pool_budget( candidates: list[dict[str, Any]], *, in_flight_sol_workers: int = 0, devin_capacity: dict[str, Any] | None = None, free_ram_gb: float = 16.0, cpu_percent: float = 0.0, disk_busy_percent: float = 0.0, active_codex: int = 0, max_sol_total: int = MAX_SOL62_TOTAL, reserve_verifier_slots: int = 1, global_codex_cap: int = 20, ) -> dict[str, Any]:
-    """Size SOL 6.2 workers dynamically within <=5 total (workers + reserved verifier)."""
-    total_cap = max(1, min(MAX_SOL62_TOTAL, int(max_sol_total or MAX_SOL62_TOTAL)))
+    """Size SOL 6.2 workers dynamically within <=5 default or <=20 when explicitly expanded."""
+    req_total = int(max_sol_total or MAX_SOL62_TOTAL)
+    ceiling = CAMPAIGN_MAX_SOL62_TOTAL if req_total > MAX_SOL62_TOTAL else MAX_SOL62_TOTAL
+    total_cap = max(1, min(ceiling, req_total))
     reserve = min(total_cap - 1, max(1, int(reserve_verifier_slots or 1))) if total_cap >= 2 else 0
     max_worker_ceiling = max(0, total_cap - reserve)
     n_elig = len(candidates)
@@ -155,6 +158,8 @@ def compute_sol62_pool_budget( candidates: list[dict[str, Any]], *, in_flight_so
     devin_eff = int((devin_capacity or {}).get("effectiveModelCap") or 0)
     if n_elig == 0:
         demand_target = 0
+    elif total_cap > MAX_SOL62_TOTAL:
+        demand_target = min(max_worker_ceiling, max(1, n_elig))
     elif devin_eff >= 5:
         demand_target = 1 if n_critical <= 1 else min(2, n_critical)
     elif devin_eff >= 1:
@@ -164,7 +169,8 @@ def compute_sol62_pool_budget( candidates: list[dict[str, Any]], *, in_flight_so
     ram_slots = max(0, int(float(free_ram_gb) // 4.0))
     cpu_cap = 1 if float(cpu_percent) >= 92.0 else (2 if float(cpu_percent) >= 87.0 else max_worker_ceiling)
     disk_cap = 1 if float(disk_busy_percent or 0.0) >= 92.0 else (2 if float(disk_busy_percent or 0.0) >= 85.0 else max_worker_ceiling)
-    gate_headroom = max(0, int(global_codex_cap) - int(active_codex) - reserve)
+    eff_global_cap = max(int(global_codex_cap), total_cap) if total_cap > MAX_SOL62_TOTAL else int(global_codex_cap)
+    gate_headroom = max(0, eff_global_cap - int(active_codex) - reserve)
     worker_limit = max(0, min(max_worker_ceiling, demand_target, ram_slots, cpu_cap, disk_cap, gate_headroom))
     available = max(0, worker_limit - int(in_flight_sol_workers or 0))
     return { "maxSolTotal": total_cap, "reservedVerifierSlots": reserve, "maxWorkerCeiling": max_worker_ceiling, "demandTargetWorkers": demand_target, "workerLimit": worker_limit, "inFlightSolWorkers": int(in_flight_sol_workers or 0), "availableWorkerSlots": available, "devinEffectiveCap": devin_eff, "nEligible": n_elig, "nCritical": n_critical, }

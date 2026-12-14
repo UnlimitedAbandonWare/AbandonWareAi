@@ -479,9 +479,9 @@ def _check_idle_devin_sub(sub_root):
             "tickerProcessLive": False, "busyRunsPresent": None, "tickerOrchestrationPositive": False}
 
 
-def _check_devin_sub_receipt():
+def _check_devin_sub_receipt(tools_root=None):
     env_sub = os.environ.get("DEVIN_SUB_ROOT", "").strip()
-    sub_root = Path(env_sub) if env_sub else _default_tools_root() / "devin-sub"
+    sub_root = Path(env_sub) if env_sub else (tools_root or _default_tools_root()) / "devin-sub"
     runtime = sub_root / "tick-runtime.json"
     payload = _read_devin_receipt(runtime)
     if payload is None:
@@ -538,6 +538,9 @@ def _check_devin_sub_receipt():
     return {
         "status": "healthy" if alive else "down",
         "probe": "receipt",
+        "tickerPid": pid,
+        "startedAt": payload.get("startedAt") or "",
+        "tickerProcessLive": alive,
         "detail": "tickRuntimePid=%d;alive=%s" % (pid, str(alive).lower()),
     }
 

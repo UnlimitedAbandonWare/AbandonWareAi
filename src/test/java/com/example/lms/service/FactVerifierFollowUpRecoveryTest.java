@@ -228,6 +228,225 @@ class FactVerifierFollowUpRecoveryTest {
     }
 
     @Test
+    void entityCorrectionRequiresAnIndependentVerdictBeforePublishingTheCitedPart() {
+        checkEntityCorrection("CONSISTENT");
+    }
+
+    @Test
+    void insufficientCoverageAfterEntityCorrectionStillRequiresIndependentSupport() {
+        checkEntityCorrection("INSUFFICIENT");
+    }
+
+    private void checkEntityCorrection(String verdict) {
+        String question = "Please explain the opening schedule in more detail.";
+        String opening = "The exhibition opens on January 5.";
+        String url = "https://example.org/schedule";
+        String bound = opening + " [W1](" + url + ")";
+        String omitted = "Admission is free.";
+        String draft = bound + "\n\nThe venue is Aurora.";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, opening));
+        for (String outcome : List.of("verified", "unknown", "different_url", "dependent")) {
+            clear();
+            String corrected = (outcome.equals("different_url") ? bound.replace("org/", "net/") : bound)
+                    + "\n\n" + omitted + " [W1](" + url + ")";
+            var judge = mock(ChatModel.class);
+            when(judge.chat(anyList())).thenReturn(reply(corrected), reply("{\"verdict\":\"" + verdict + "\"}"));
+            var classifier = mock(FactStatusClassifier.class);
+            when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                    .thenReturn(FactVerificationStatus.PASS);
+            var claims = mock(ClaimVerifierService.class);
+            var partial = new ClaimVerifierService.VerificationResult(bound, List.of(omitted), true, false, false, true);
+            when(claims.verifyClaims(anyString(), eq(corrected), anyString())).thenReturn(partial);
+            when(claims.verifyIndependentAttributedSubset(question, corrected, "answer-model", passages))
+                    .thenReturn(switch (outcome) {
+                        case "unknown" -> new ClaimVerifierService.VerificationResult(corrected, List.of(), false, false, true);
+                        case "dependent" -> new ClaimVerifierService.VerificationResult("", List.of(bound), true, false, true);
+                        default -> partial;
+                    });
+            var service = verifier(judge, classifier, claims);
+            var entities = mock(NamedEntityValidator.class);
+            when(entities.validateAnswerEntities(eq(draft), anyList()))
+                    .thenReturn(new NamedEntityValidator.ValidationResult(true, List.of("Aurora")));
+            ReflectionTestUtils.setField(service, "namedEntityValidator", entities);
+            var sources = mock(SourceAnalyzerService.class);
+            when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+            ReflectionTestUtils.setField(service, "sourceAnalyzer", sources);
+            var result = service.verifyOrdinaryWebSubset(question, "[W1] " + opening, "", draft,
+                    "answer-model", true, passages);
+            assertEquals("unsupported_entity", TraceStore.get("factVerifier.corrective.firstReason"));
+            assertFalse(result.acceptedForMemory());
+            assertEquals(outcome.equals("verified"), result.attributedRepairAccepted(), outcome);
+            if (result.attributedRepairAccepted()) {
+                assertEquals("partial", result.status());
+                assertEquals(bound, result.answer());
+                assertFalse(result.releaseBlocked());
+            }
+            verify(claims, times(outcome.equals("different_url") ? 0 : 1))
+                    .verifyIndependentAttributedSubset(question, corrected, "answer-model", passages);
+        }
+    }
+
+    @Test
+    void onlyAnExactNewBindingOfAnUnchangedSurvivorCanRecoverItsCitation() {
+        String url = "https://example.org/schedule";
+        String survivor = "The exhibition opens on January 5.";
+        String omitted = "Admission is free. [W1](" + url + ")";
+        String draft = survivor + " " + omitted;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, survivor));
+        for (String mode : List.of("supported", "invented", "wrong_url", "rejected", "unknown")) {
+            TraceStore.clear();
+            String candidate = switch (mode) {
+                case "wrong_url" -> survivor + " [W1](https://example.org/other)";
+                case "invented" -> "The exhibition opens on January 6. [W1]";
+                default -> survivor + " [W1]";
+            };
+            var judge = mock(ChatModel.class);
+            when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONSISTENT\"}"), reply(candidate));
+            var classifier = mock(FactStatusClassifier.class);
+            when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                    .thenReturn(FactVerificationStatus.INSUFFICIENT);
+            var sourceJudge = mock(ChatModel.class);
+            String verdict = mode.equals("unknown") ? "null" : mode.equals("rejected") ? "false" : "true";
+            when(sourceJudge.chat(anyList())).thenReturn(reply("{\"verdicts\":[" + verdict + "]}"));
+            var claims = spy(new ClaimVerifierService(sourceJudge, null));
+            doReturn(new ClaimVerifierService.VerificationResult(survivor, List.of(omitted),
+                    true, false, false, true)).when(claims).verifyClaims(anyString(), eq(draft), anyString());
+            var service = verifier(judge, classifier, claims);
+            var sources = mock(SourceAnalyzerService.class);
+            when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+            ReflectionTestUtils.setField(service, "sourceAnalyzer", sources);
+            var result = service.verifyOrdinaryWebSubset("When does the exhibition open?", "[W1] " + survivor, "",
+                    draft, "answer-model", false, passages);
+            assertEquals(mode.equals("supported"), result.attributedRepairAccepted(), mode);
+            assertFalse(result.acceptedForMemory());
+            if (result.attributedRepairAccepted()) {
+                assertEquals("partial", result.status());
+                assertEquals(survivor + " [W1](" + url + ")", result.answer());
+                assertFalse(result.releaseBlocked());
+            }
+            verify(sourceJudge, atMost(1)).chat(anyList());
+        }
+    }
+
+    @Test
+    void independentRecoveryPreservesTheActualRanksAfterRemovingAMiddleClaim() {
+        String url = "https://example.org/order";
+        String cite = " [W1](" + url + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, "Alpha first, Gamma third."));
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply("{\"verdicts\":[true,false,true]}"));
+        var claims = new ClaimVerifierService(judge, null);
+        String draft = "1. Alpha." + cite + "\n2. Beta." + cite + "\n3. Gamma." + cite;
+        var result = claims.verifyIndependentAttributedSubset("What is the ranking?", draft, "answer-model", passages);
+        assertTrue(result.retainedSupportedSubset());
+        assertFalse(result.acceptedForMemory());
+        assertEquals("**1.** Alpha." + cite + "\n\n**3.** Gamma." + cite, result.verifiedAnswer());
+        verify(judge, times(1)).chat(anyList());
+    }
+
+    @Test
+    void mixedRecoveryDoesNotDetachRankedClaimsFromTheirPositions() {
+        String url = "https://example.org/order";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, "Alpha, Beta, Gamma, Delta."));
+        var judge = mock(ChatModel.class);
+        var claims = new ClaimVerifierService(judge, null);
+        for (int rank : List.of(2, 4)) {
+            String retained = "2. Beta. [W1](" + url + ")\n" + rank + ". Delta. [W1](" + url + ")";
+            var checked = claims.verifyRetainedCitedSpans("What is the ranking?", "Rankings:\n" + retained,
+                    retained, "answer-model", passages);
+            assertTrue(checked.releaseBlocked());
+            assertFalse(checked.retainedSupportedSubset());
+            assertFalse(checked.acceptedForMemory());
+        }
+        verifyNoInteractions(judge);
+    }
+
+    @Test
+    void checksOnlyRetainedCitedSentencesAgainstTheFullMixedDraft() {
+        String question = "When does the exhibition open and how much is admission?";
+        String url = "https://example.org/schedule";
+        String opening = "The exhibition opens on January 5. [W1](" + url + ")";
+        String retained = opening + " There is a cafe.";
+        String omitted = "Admission is free. [W1](" + url + ")";
+        String draft = retained + " " + omitted;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url,
+                "The exhibition opens on January 5. There is a cafe."));
+        for (String decision : List.of("true", "false", "null")) {
+            TraceStore.clear();
+            var judge = mock(ChatModel.class);
+            when(judge.chat(anyList())).thenReturn(reply("{\"verdict\":\"CONSISTENT\"}"));
+            var classifier = mock(FactStatusClassifier.class);
+            when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                    .thenReturn(FactVerificationStatus.INSUFFICIENT);
+            var sourceJudge = mock(ChatModel.class);
+            var prompts = new java.util.ArrayList<String>();
+            when(sourceJudge.chat(anyList())).thenAnswer(call -> {
+                List<ChatMessage> messages = call.getArgument(0);
+                prompts.add(((dev.langchain4j.data.message.UserMessage) messages.get(0)).singleText());
+                return reply("{\"verdicts\":[" + decision + "]}");
+            });
+            var claims = spy(new ClaimVerifierService(sourceJudge, null));
+            doReturn(new ClaimVerifierService.VerificationResult(retained, List.of(omitted),
+                    true, false, false, true)).when(claims).verifyClaims(anyString(), eq(draft), anyString());
+            var service = verifier(judge, classifier, claims);
+            var sources = mock(SourceAnalyzerService.class);
+            when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+            ReflectionTestUtils.setField(service, "sourceAnalyzer", sources);
+            var result = service.verifyOrdinaryWebSubset(question, "[W1] " + passages.get("W1").excerpt(), "",
+                    draft, "answer-model", false, passages);
+            assertEquals(1, prompts.size());
+            assertTrue(prompts.get(0).contains("FULL DRAFT"));
+            assertTrue(prompts.get(0).contains(omitted));
+            assertEquals("true".equals(decision), result.attributedRepairAccepted());
+            assertFalse(result.acceptedForMemory());
+            if (result.attributedRepairAccepted()) {
+                assertEquals("partial", result.status());
+                assertEquals(opening, result.answer());
+                assertFalse(result.releaseBlocked());
+            }
+        }
+    }
+
+    @Test
+    void keepsMultipleVerifiedSentencesAcrossClaimVerifierParagraphBoundaries() {
+        String question = "Explain the exhibition dates and admission in detail.";
+        String url = "https://example.org/schedule";
+        String citation = " [W1](" + url + ")";
+        String first = "The exhibition opens on January 5." + citation;
+        String second = "The exhibition closes on April 2." + citation;
+        String rejected = "Admission is free." + citation;
+        String draft = first + " The venue is Aurora.";
+        String corrected = first + " " + second + " " + rejected;
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url,
+                "The exhibition opens on January 5. The exhibition closes on April 2."));
+        var judge = mock(ChatModel.class);
+        when(judge.chat(anyList())).thenReturn(reply(corrected), reply("{\"verdict\":\"CONSISTENT\"}"));
+        var classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(FactVerificationStatus.PASS);
+        var sourceJudge = mock(ChatModel.class);
+        when(sourceJudge.chat(anyList())).thenReturn(reply("{\"verdicts\":[true,true,false]}"));
+        var claims = spy(new ClaimVerifierService(sourceJudge, null));
+        doReturn(new ClaimVerifierService.VerificationResult(first + " " + second, List.of(rejected),
+                true, false, false, true)).when(claims).verifyClaims(anyString(), eq(corrected), anyString());
+        var service = verifier(judge, classifier, claims);
+        var entities = mock(NamedEntityValidator.class);
+        when(entities.validateAnswerEntities(eq(draft), anyList()))
+                .thenReturn(new NamedEntityValidator.ValidationResult(true, List.of("Aurora")));
+        ReflectionTestUtils.setField(service, "namedEntityValidator", entities);
+        var sources = mock(SourceAnalyzerService.class);
+        when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        ReflectionTestUtils.setField(service, "sourceAnalyzer", sources);
+        var result = service.verifyOrdinaryWebSubset(question, "[W1] " + passages.get("W1").excerpt(), "",
+                draft, "answer-model", true, passages);
+        verify(sourceJudge, times(1)).chat(anyList());
+        assertTrue(result.attributedRepairAccepted());
+        assertEquals(first + " " + second, result.answer().replace("\n\n", " "));
+        assertFalse(result.acceptedForMemory());
+        assertFalse(result.releaseBlocked());
+    }
+
+    @Test
     void disclosesConflictAndKeepsOnlyTheExactlyBoundSubset() {
         String question = "What is the exhibition opening date and venue?";
         String first = "The exhibition opens on January 5.";

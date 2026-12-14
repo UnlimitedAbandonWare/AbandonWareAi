@@ -41,6 +41,32 @@ class ResumeOutputBoundaryTest(unittest.TestCase):
             args += ["--resume-card", card]
         return args
 
+    def test_typed_checkpoint_survives_missing_stop_callback_and_prevents_replay(self):
+        import agy_dot_relay
+
+        task = "typed-recovery-fixture"
+        done, active = "scripts/done.py", "scripts/active.py"
+        (self.root / "scripts").mkdir()
+        (self.root / done).write_text("verified", encoding="utf-8")
+        (self.root / active).write_text("in progress", encoding="utf-8")
+        wj.open_journal(self.root, task, "agy", "Resume both steps", [done, active])
+        with patch.object(agy_dot_relay, "fast_git_anchor", return_value=("test", "a" * 40)), \
+                patch.object(wj, "_step_evidence", return_value="b" * 64):
+            wj.add_note(self.root, task, "verify", "Verified complete", [done], step="done",
+                        state="DONE", owner="agy", cycle="verified-1")
+            wj.add_note(self.root, task, "plan", "Registration recorded", [active],
+                        step="active", state="ACTIVE", owner="devin", run_id="native-run-1")
+            with self.assertRaisesRegex(wj.ck.CheckpointError, "completed-step-requires-new-id"):
+                wj.add_note(self.root, task, "plan", "Duplicate request", [done],
+                            step="done", state="PENDING", owner="codex")
+            packet = wj.handoff(self.root, task)["desktopContinuity"]
+        self.assertEqual(packet["interruption"], {})
+        self.assertEqual(packet["reuse"], ["done"])
+        self.assertEqual(packet["ready"], [])
+        self.assertEqual(packet["actions"]["active"]["runId"], "native-run-1")
+        self.assertEqual(packet["actions"]["active"]["action"], "PRESERVE_RUN")
+        self.assertEqual(packet["steps"][0]["checkpointSha256"], "b" * 64)
+
     def cli(self, **kwargs):
         result = subprocess.run([sys.executable, "-X", "utf8", "-B", str(SCRIPT),
                                  *self.arguments(**kwargs)], capture_output=True,

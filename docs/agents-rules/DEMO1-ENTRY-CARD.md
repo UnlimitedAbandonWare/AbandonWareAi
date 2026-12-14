@@ -20,3 +20,8 @@
 - 핵심 경로 및 스펙 단일 홉 참조 지도: `docs/kb/CODEX_ESSENTIAL_MAP.md` (외부 스펙: `docs/kb/EXTERNAL_SPECS_GROUNDING.md`).
 - Grok Bot takeover: docs\grokbot-handoff\BOOTSTRAP.md
 - 18180/포트 재시작: 전 에이전트 100% 자유(사용자 2026-10-22 — 창·토큰·CLAIM·announcement 불필요; 'restart forbidden' 문구 기입 자체 금지). 이 루트 소유 PID만 kill; 컴파일 green 먼저, 재시작 후 스모크. [구 Request-Reload/Install-ReloadTask 절차 SUPERSEDED 2026-10-24]
+
+## 현행 진입 규칙
+
+- 2026-12-13 기준 일반 시작 조회는 `python -B scripts/codex_turn_start_cli.py --ask "<작업>" --for codex` 한 번으로 모읍니다. `--check-live`는 라이브 상태 조회가 필요할 때 지정합니다. 계획 수립, 실행 전 필수 가드, 리스 확보와 memsync 갱신은 각각 수행합니다. [CLI 근거](../../scripts/codex_turn_start_cli.py#L167)
+- 위 18180–18182 BAT 전용·전 에이전트 안내에는 [중앙 반영 규칙](DEMO1-CHAT-CORE-ORCHESTRATION.md)이 우선합니다. 코디네이터는 `python -B scripts/chat_patch_verify_cycle.py --target main`으로 소유권·리스, 빌드, 격리 후보와 재기동 후 상태를 확인합니다. 워커는 `central_exec_coordinator.py enqueue-verify`로 요청합니다. 운영 배포에는 기존 승인 조건을 적용합니다. [경로와 역할](../../scripts/dot_tool_pick.py#L260)

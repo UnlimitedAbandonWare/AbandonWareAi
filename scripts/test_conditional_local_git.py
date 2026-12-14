@@ -584,7 +584,7 @@ class ConditionalLocalGitTests(unittest.TestCase):
             ["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"], text=True).strip()
         return repo, Path(git_dir)
 
-    def test_lock_subcommand_moves_proven_stale_empty_lock(self) -> None:
+    def test_lock_subcommand_preserves_old_empty_lock_without_owner(self) -> None:
         with FixtureDirectory() as tmp:
             repo, git_dir = self.lock_repo(Path(tmp))
             lock = git_dir / "index.lock"
@@ -596,12 +596,10 @@ class ConditionalLocalGitTests(unittest.TestCase):
             backup_dir = Path(tmp) / "bak"
             proc = run_tool("lock", "--repo", str(repo), "--backup-dir", str(backup_dir))
             payload = json.loads(proc.stdout)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertEqual(payload["action"], "moved")
-            self.assertTrue(payload["indexUnchanged"])
-            self.assertFalse(lock.exists())
-            backups = list(backup_dir.glob("index.lock.bak-*"))
-            self.assertEqual(len(backups), 1)
+            self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+            self.assertEqual(payload["reason"], "lock-owner-unproven")
+            self.assertTrue(lock.exists())
+            self.assertFalse(backup_dir.exists())
             self.assertEqual(index_before, (git_dir / "index").read_bytes())
 
     def test_lock_subcommand_preserves_fresh_or_nonempty_lock(self) -> None:
@@ -611,7 +609,7 @@ class ConditionalLocalGitTests(unittest.TestCase):
             fresh = git_dir / "index.lock"
             fresh.write_bytes(b"")
             proc = run_tool("lock", "--repo", str(repo), "--backup-dir", str(backup_dir))
-            self.assertEqual(json.loads(proc.stdout)["reason"], "lock-fresh")
+            self.assertEqual(json.loads(proc.stdout)["reason"], "lock-owner-unproven")
             self.assertEqual(proc.returncode, 4)
             self.assertTrue(fresh.exists())
             fresh.write_bytes(b"foreign owner")
@@ -628,49 +626,70 @@ class ConditionalLocalGitTests(unittest.TestCase):
             self.assertEqual(payload["action"], "absent")
             self.assertEqual(payload["reason"], "no-lock")
 
-    def test_lock_subcommand_reclaims_self_orphaned_marker_lock(self) -> None:
-        # 자가 marker lock: writers=0 + index 안정이면 0-byte가 아니어도 move-aside.
+    @unittest.skipUnless(os.name == "nt", "Windows process identity fixture")
+    def test_lock_subcommand_reclaims_only_after_the_owner_is_killed(self):
         with FixtureDirectory() as tmp:
             repo, git_dir = self.lock_repo(Path(tmp))
-            lock = git_dir / "index.lock"
-            lock.write_bytes(b"conditional-local-git:" + b"0" * 32)
+            tracked = repo / "owned.txt"
+            tracked.write_text("staged\n", encoding="utf-8")
+            git(repo, "add", "--", "owned.txt")
+            tracked.write_text("unstaged\n", encoding="utf-8")
             index_before = (git_dir / "index").read_bytes()
+            staged_before = subprocess.check_output(["git", "-C", str(repo), "diff", "--cached"])
+            unstaged_before = subprocess.check_output(["git", "-C", str(repo), "diff"])
+            lock = git_dir / "index.lock"
             backup_dir = Path(tmp) / "bak"
+            code = (
+                "import sys,time; from pathlib import Path; import conditional_local_git as g;"
+                "r=Path(sys.argv[1]); d=g.git_dir(r);"
+                "(d/'index.lock').write_bytes(g._index_lock_marker(g._current_index_head(r),"
+                "(d/'index').read_bytes(), ['owned.txt'], 'fixture'));"
+                "print('ready',flush=True); time.sleep(30)"
+            )
+            with subprocess.Popen([sys.executable, "-B", "-c", code, str(repo)],
+                                  cwd=Path(gate.__file__).parent, stdout=subprocess.PIPE) as owner:
+                try:
+                    self.assertEqual(owner.stdout.readline().strip(), b"ready")
+                    body = lock.read_bytes()
+                    live = run_tool("lock", "--repo", str(repo), "--backup-dir", str(backup_dir))
+                    self.assertEqual(json.loads(live.stdout)["reason"], "lock-owner-active")
+                finally:
+                    owner.kill()
+                    owner.wait(timeout=10)
             proc = run_tool("lock", "--repo", str(repo), "--backup-dir", str(backup_dir))
             payload = json.loads(proc.stdout)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(payload["action"], "moved")
-            self.assertEqual(payload["reason"], "self-orphaned-marker-lock-archived")
+            self.assertTrue(payload["indexUnchanged"])
             self.assertFalse(lock.exists())
-            self.assertEqual(1, len(list(backup_dir.glob("index.lock.bak-*"))))
+            self.assertEqual([body], [p.read_bytes() for p in backup_dir.glob("index.lock.bak-*")])
             self.assertEqual(index_before, (git_dir / "index").read_bytes())
+            self.assertEqual(staged_before, subprocess.check_output(["git", "-C", str(repo), "diff", "--cached"]))
+            self.assertEqual(unstaged_before, subprocess.check_output(["git", "-C", str(repo), "diff"]))
 
-    def test_marker_lock_preserved_when_git_writer_active(self) -> None:
+    def test_legacy_marker_without_owner_is_never_recovered(self):
         with FixtureDirectory() as tmp:
             repo, git_dir = self.lock_repo(Path(tmp))
             lock = git_dir / "index.lock"
-            body = b"conditional-local-git:" + b"1" * 32
-            lock.write_bytes(body)
-            with mock.patch.object(gate, "git_writers", return_value=1):
-                result = gate.clear_stale_lock(repo, 0.0, Path(tmp) / "bak")
+            lock.write_bytes(b"conditional-local-git:" + b"1" * 32)
+            result = gate.clear_stale_lock(repo, 0.0, Path(tmp) / "bak")
             self.assertEqual(result["action"], "preserved")
-            self.assertEqual(result["reason"], "git-writer-active")
-            self.assertEqual(lock.read_bytes(), body)
-
-    def test_marker_lock_preserved_when_index_changes_in_settle_window(self) -> None:
-        with FixtureDirectory() as tmp:
-            repo, git_dir = self.lock_repo(Path(tmp))
-            lock = git_dir / "index.lock"
-            lock.write_bytes(b"conditional-local-git:" + b"2" * 32)
-            samples = iter(["h0", "h1"])
-            with mock.patch.object(gate, "git_writers", return_value=0), \
-                    mock.patch.object(gate, "MARKER_LOCK_SETTLE_SECONDS", 0), \
-                    mock.patch.object(gate, "index_sha256",
-                                      side_effect=lambda _d: next(samples, "h1")):
-                result = gate.clear_stale_lock(repo, 0.0, Path(tmp) / "bak")
-            self.assertEqual(result["action"], "preserved")
-            self.assertEqual(result["reason"], "index-changed")
+            self.assertEqual(result["reason"], "lock-owner-unproven")
             self.assertTrue(lock.exists())
+
+    def test_dead_owner_with_advanced_head_requires_reconciliation(self):
+        with FixtureDirectory() as tmp:
+            repo, git_dir = self.lock_repo(Path(tmp))
+            lock = git_dir / "index.lock"
+            with mock.patch.object(gate, "_index_lock_owner_start", return_value=100):
+                body = gate._index_lock_marker("b" * 40, (git_dir / "index").read_bytes(),
+                                               ["owned.txt"], "fixture")
+            lock.write_bytes(body)
+            with mock.patch.object(gate, "_index_lock_owner_start", return_value="exited"):
+                result = gate.clear_stale_lock(repo, 0.0, Path(tmp) / "bak")
+            self.assertEqual(result["action"], "preserved")
+            self.assertEqual(result["reason"], "index-or-head-reconciliation-required")
+            self.assertEqual(body, lock.read_bytes())
 
     def test_selected_commit_failure_reports_error_type_and_detail(self):
         with FixtureDirectory() as tmp:
@@ -849,6 +868,32 @@ class ConditionalLocalGitTests(unittest.TestCase):
             r2 = gate.commit_selected(repo, msg, ["owned.txt"])
             self.assertEqual((r1["ok"], r1["reason"]), (False, "user-commit-window-open"))
             self.assertEqual((r2["ok"], r2["reason"]), (False, "user-commit-window-open"))
+
+    def test_empty_only_lock_clear_rejects_self_marker_and_canonical_writer_detects_bare_commit(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo, git_dir = self.lock_repo(Path(tmp))
+            lock = git_dir / "index.lock"
+            marker_body = b"conditional-local-git:" + b"a" * 32
+            lock.write_bytes(marker_body)
+            with mock.patch.object(gate, "git_writers", return_value=0):
+                preserved = gate.clear_stale_lock(repo, 0.0, Path(tmp) / "bak", empty_only=True)
+            self.assertEqual((preserved["ok"], preserved["action"], preserved["reason"]),
+                             (False, "preserved", "lock-nonempty"))
+            self.assertEqual(lock.read_bytes(), marker_body)
+
+            fake_procs = json.dumps([
+                {"ProcessId": 101, "CommandLine": "git fsmonitor--daemon run --detach"},
+                {"ProcessId": 102, "CommandLine": "git -C C:\\other\\repo commit -m test"},
+                {"ProcessId": 103, "CommandLine": "git status --porcelain"},
+                {"ProcessId": 104, "CommandLine": "git commit -m interactive"},
+                {"ProcessId": 105, "CommandLine": "git -C . add owned.txt"},
+                {"ProcessId": 106, "CommandLine": "git --git-dir=.git commit -m rel"},
+            ]).encode("utf-8")
+            completed = subprocess.CompletedProcess(["powershell"], 0, fake_procs, b"")
+            with mock.patch.object(gate, "CANONICAL", repo), \
+                    mock.patch.object(subprocess, "run", return_value=completed):
+                pids = gate.git_writer_pids(repo)
+            self.assertEqual(pids, {104, 105, 106})
 
 
 if __name__ == "__main__":

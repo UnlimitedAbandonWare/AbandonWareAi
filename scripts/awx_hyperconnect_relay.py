@@ -134,6 +134,11 @@ def file_sha256(root: Path, rel_path: str) -> str | None:
     return sha256_hex(target.read_bytes()) if (target.is_file() and not target.is_symlink()) else None
 
 
+def _binding_matches(root: Path, path: str, expected: object) -> bool:
+    actual = file_sha256(root, path)
+    return actual is not None and actual == expected
+
+
 def run_git_ro(root: Path, args: list[str], timeout: int = 15) -> tuple[int, str]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
@@ -281,14 +286,27 @@ def intake_directive(
     return dict(rec)
 
 
-def evaluate_receipts(root: Path, receipts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool, str]:
+def _within_task(item: dict[str, Any], task_id: str | None) -> bool:
+    # This relay has a task identity only. It cannot authenticate private scopes.
+    if any(key in item for key in ("userId", "sessionId", "graphId", "user_id", "session_id", "graph_id")):
+        return False
+    return all(key not in item or (bool(task_id) and item[key] == task_id)
+               for key in ("taskId", "task_id"))
+
+
+def evaluate_receipts(root: Path, receipts: list[dict[str, Any]], *, task_id: str | None = None) -> tuple[list[dict[str, Any]], bool, str]:
     evaluated: list[dict[str, Any]] = []
     all_fresh_pass = bool(receipts)
     for item in receipts:
+        if not _within_task(item, task_id):
+            evaluated.append({"command": "", "exitCode": None, "verdict": "SCOPE_MISMATCH",
+                              "testsRan": 0, "driftedFiles": [], "boundFileCount": 0})
+            all_fresh_pass = False
+            continue
         cmd = sanitize_rel_text(str(item.get("command") or ""), root)[:220]
         exit_code, is_summary_only = item.get("exitCode"), bool(item.get("summaryOnly", False))
         bound_files = item.get("boundFiles") if isinstance(item.get("boundFiles"), dict) else {}
-        drifted = [p for p, exp in bound_files.items() if file_sha256(root, p) != exp]
+        drifted = [p for p, exp in bound_files.items() if not _binding_matches(root, p, exp)]
         valid_int = isinstance(exit_code, int) and not isinstance(exit_code, bool)
         if is_summary_only or not valid_int:
             verdict, all_fresh_pass = ("UNVERIFIED_SUMMARY" if is_summary_only else "NOT_RUN"), False
@@ -364,7 +382,7 @@ def build_signal_envelope(
     _, head = run_git_ro(root, ["rev-parse", "HEAD"])
     source_sha = head if HEX40_RE.fullmatch(head) else "0" * 40
     norm_files, rel_paths, tc_card = _normalize_files_and_context(root, task_id, modified_files)
-    eval_recs, verified_ok, ev_sha = evaluate_receipts(root, receipts)
+    eval_recs, verified_ok, ev_sha = evaluate_receipts(root, receipts, task_id=task_id)
     gh_info = resolve_github_links(root, branch or "codex/owned-runtime-browser-restart", source_sha, rel_paths)
     now = utc_now()
     pub_reachable = bool(publication_sha and gh_info["remoteSha"] and gh_info["commitReachable"] and run_git_ro(root, ["merge-base", "--is-ancestor", publication_sha, gh_info["remoteSha"]])[0] == 0)
@@ -673,10 +691,13 @@ def compose_golden_context(
     if abs(sum(ratios) - 1.0) > 0.01 or any(r < 0 for r in ratios):
         raise HyperconnectError("ratios-must-sum-to-1")
     t0 = {"latestUserCorrections": [sanitize_rel_text(c, root)[:200] for c in user_corrections[:5]], "approvalScope": approval_mode, "standingModelPolicy": "Carbon=primary, Hydrogen=parallel-scoped, SOL-6.2=architect+independent-verifier, Devin=swe-2-1-max-Free<=20, Neon=excluded, transferToCodex=<30%-observed-only"}
-    eval_recs, _, _ = evaluate_receipts(root, receipts)
+    eval_recs, _, _ = evaluate_receipts(root, receipts, task_id=task_id)
     live_files = {normalize_rel_path(root, p): file_sha256(root, p) for p in target_paths}
     valid_memories, quarantined = [], []
     for mem in candidate_memories:
+        if not _within_task(mem, task_id):
+            quarantined.append({"id": "redacted", "reason": "scope_mismatch"})
+            continue
         text = sanitize_rel_text(str(mem.get("text") or mem.get("pattern") or ""), root)
         tomb = _matches_tombstone(text)
         raw_cur = mem.get("scopeState") or mem.get("currency")
@@ -684,7 +705,7 @@ def compose_golden_context(
         unverified = bool(mem.get("unverifiedGuess", False)) or bool(mem.get("superseded", False))
         bound = mem.get("boundFiles") if isinstance(mem.get("boundFiles"), dict) else {}
         anchored = bool(bound) or raw_cur == "current" or mem.get("verified") is True
-        drift = any(file_sha256(root, k) != v for k, v in bound.items())
+        drift = any(not _binding_matches(root, k, v) for k, v in bound.items())
         mid = str(mem.get("id") or mem.get("commit") or mem.get("sha") or "mem")[:24]
         if tomb or unverified or drift or not anchored or currency in {"drifted", "missing_target", "STALE_DRIFT"}:
             quarantined.append({"id": mid, "reason": tomb or ("bound_file_drift" if drift else ("unverified_or_superseded" if unverified else ("unanchored_memory" if not anchored else currency)))})

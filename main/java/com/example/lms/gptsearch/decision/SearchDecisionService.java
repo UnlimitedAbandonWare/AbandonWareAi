@@ -259,6 +259,10 @@ public class SearchDecisionService {
     private static boolean isSelfContainedPublicTask(String query, String normalizedQuery) {
         if (query == null) return false;
         String trimmed = query.strip();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.contains("http://") || lower.contains("https://")) {
+            return false;
+        }
         return SELF_CONTAINED_ARITHMETIC.matcher(trimmed).matches()
                 || SELF_CONTAINED_KOREAN_ARITHMETIC.matcher(trimmed).matches()
                 || isSelfContainedWonTask(trimmed, normalizedQuery)
@@ -542,7 +546,7 @@ public class SearchDecisionService {
                 || com.example.lms.service.guard.SensitiveTopicDetector.isSensitiveText(query));
         boolean explicitTextOptOut = isExplicitAutoSearchOptOut(query);
         boolean internalOnlyRagRequired = !privacyBlocked
-                && (mode == null || mode == SearchMode.AUTO)
+                && (mode == null || mode == SearchMode.AUTO || mode == SearchMode.OFF)
                 && constraint != null
                 && constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.FORBIDDEN
                 && constraint.ragConstraint() == RoutingConstraintDecision.TriConstraint.REQUIRED;

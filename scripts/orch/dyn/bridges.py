@@ -565,6 +565,7 @@ def emit_capability_prescriptions(obs: list[TelemetryObservation]) -> list[dict[
 def add_dyn_cli_args(parser: Any) -> None:
     """Register opt-in dynamic orchestration CLI flags cleanly onto an argparse parser."""
     parser.add_argument("--party-optimize", action="store_true")
+    parser.add_argument("--preflight-reuse", action="store_true", help="Check reuse on validation and gate new submissions on launch")
     parser.add_argument("--jev-mode", choices=("off", "local_calibrated", "loopback"), default="off")
     parser.add_argument("--jev-endpoint", default=None)
     parser.add_argument("--capability-store", default=None)
@@ -572,16 +573,52 @@ def add_dyn_cli_args(parser: Any) -> None:
 
 
 def attach_fleet_party_opt(out: dict[str, Any], tasks: list[dict[str, Any]], args: Any) -> None:
-    """Attach the requested role and party recommendations without changing dispatch."""
+    """Attach the requested role, preflight-reuse, and party recommendations without changing dispatch."""
     catalog = getattr(args, "role_catalog", None)
     if catalog and out.get("ok", True):
         out["roleRouting"] = _role_routes(tasks, Path(catalog))
+    if getattr(args, "preflight_reuse", False):
+        from scripts.orch import devin_session_hub as dhub
+        rows = [dhub.preflight_dispatch(ROOT, t if isinstance(t, dict) else {}) for t in tasks]
+        # A continuation needs its bound packet, never the original launch plan.
+        eligible = [r.get("decision") == "DISPATCH_RESIDUAL" and r.get("spawnNewSession") is True
+                    for r in rows]
+        out["preflightReuse"] = {
+            "total": len(rows),
+            "reusableOrInFlight": eligible.count(False),
+            "decisions": [
+                {"worker": (tasks[i] or {}).get("worker", f"w{i}"), "decision": r.get("decision"),
+                 "existingRunId": r.get("existingRunId"), "spawnNewSession": eligible[i]}
+                for i, r in enumerate(rows)
+            ],
+        }
     jev_mode = getattr(args, "jev_mode", "off")
     if not (getattr(args, "party_optimize", False) or jev_mode != "off"):
         return
     qs = {"mock_url": args.jev_endpoint} if getattr(args, "jev_endpoint", None) else None
     sp = Path(args.capability_store) if getattr(args, "capability_store", None) else None
     out["partyOptimization"] = enhance_fleet_validation(tasks, store_path=sp, jev_mode=jev_mode, queue_state=qs)
+
+
+def partition_preflight(tasks, options, args):
+    """Bind decisions to this plan before any edit claim, preserving deferred evidence."""
+    attach_fleet_party_opt(options, tasks, args)
+    if not getattr(args, "preflight_reuse", False):
+        return tasks, []
+    decisions = options.get("preflightReuse", {}).get("decisions", [])
+    if [d.get("worker") for d in decisions] != [t["worker"] for t in tasks]:
+        raise ValueError("preflight_decisions_unbound")
+    ready, deferred = [], []
+    for task, decision in zip(tasks, decisions):
+        if decision.get("spawnNewSession") is True and decision.get("decision") == "DISPATCH_RESIDUAL":
+            ready.append(task)
+            continue
+        # A prior ID is evidence for reconciliation, never a new delegation or acceptance.
+        row = {k: task[k] for k in ("worker", "index", "title", "access", "allowed_paths")}
+        deferred.append(dict(row, delegated=False, claimStatus="n/a", run_id=None,
+                             state="HOLD", reason=decision.get("decision") or "preflight_unknown",
+                             existingRunId=decision.get("existingRunId")))
+    return ready, deferred
 
 
 def record_fleet_cap(doc: dict[str, Any], by_id: dict[str, Any], args: Any, repo_root: Path) -> dict[str, Any] | None:

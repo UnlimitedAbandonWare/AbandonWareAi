@@ -2906,7 +2906,7 @@ assert(
     executionMode: 'SELF_ASK',
     useRag: true
   }));
-  elements.get('executionModeSelect').listeners.change();
+  elements.get('executionModeSelect').listeners.change({ isTrusted: true });
   elements.get('useRagToggle').listeners.change();
   quickPromptButton.click();
   assert(
@@ -3095,7 +3095,7 @@ elements.get('modelSelect').value = 'qwen3:30b';
 elements.get('executionModeSelect').value = 'SELF_ASK';
 elements.get('useRagToggle').checked = true;
 elements.get('modelSelect').listeners.change();
-elements.get('executionModeSelect').listeners.change();
+elements.get('executionModeSelect').listeners.change({ isTrusted: true });
 elements.get('useRagToggle').listeners.change();
 assert(
   elements.get('modelStatus').textContent === '요청 qwen3:30b' &&
@@ -3110,13 +3110,14 @@ const persistedControlSettings = JSON.parse(context.window.sessionStorage.getIte
 assert(
   persistedControlSettings.model === 'qwen3:30b' &&
     persistedControlSettings.executionMode === 'SELF_ASK' &&
+    persistedControlSettings.executionModeEdited === true &&
     persistedControlSettings.useRag === true,
   `control changes should persist before send for reload continuity: ${JSON.stringify(persistedControlSettings)}`
 );
 elements.get('modelSelect').value = 'local';
 elements.get('executionModeSelect').value = 'STRIKE';
 elements.get('useRagToggle').checked = false;
-vm.runInContext('restoreStoredControlSettings();', context);
+vm.runInContext('restoreStoredControlSettings(storedControlSettings());', context);
 assert(
   elements.get('modelSelect').value === 'qwen3:30b' &&
     currentModelBadge.textContent === 'qwen3:30b' &&
@@ -6340,13 +6341,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   elements.get('modelSelect').listeners.change();
-  elements.get('executionModeSelect').listeners.change();
+  elements.get('executionModeSelect').listeners.change({ isTrusted: true });
   elements.get('useRagToggle').listeners.change();
   elements.get('modelSelect').value = 'gemma4:26b';
   elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = false;
   context.window.sessionStorage.setItem('chat.currentSessionId', '321');
-  vm.runInContext('state.currentSessionId = 321; restoredSessionHydrated = false; restoreStoredControlSettings();', context);
+  vm.runInContext('state.currentSessionId = 321; restoredSessionHydrated = false; restoreStoredControlSettings(storedControlSettings());', context);
   await vm.runInContext('hydrateRestoredSessionTranscript()', context);
   assert(
     elements.get('modelSelect').value === 'qwen3:30b' &&

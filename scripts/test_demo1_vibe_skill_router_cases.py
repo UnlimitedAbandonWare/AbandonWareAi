@@ -90,6 +90,15 @@ def route_cli(ask):
 
 
 class SkillRoutingCasesTest(unittest.TestCase):
+    def test_git_ship_requires_a_git_specific_match(self):
+        generic = route("AbandonWareAi 도구 통합 설계")
+        self.assertNotEqual(generic["intent"], "git-ship")
+        self.assertNotEqual(generic["primary"], "demo1-conditional-auto-commit")
+
+        for ask in ("git ship", "git 도구 통합"):
+            with self.subTest(ask=ask):
+                self.assertEqual(route(ask)["intent"], "git-ship")
+
     def test_cached_layout_rechecks_off_page_path_resolution(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:

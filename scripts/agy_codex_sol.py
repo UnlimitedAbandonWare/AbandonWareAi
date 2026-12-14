@@ -258,9 +258,9 @@ def build_codex_argv(
     if model:
         argv.extend(["-m", model])
     if model in SOL_MODELS:
-        from fleet_context_policy import sol_compact_limit
+        from fleet_context_policy import model_aware_compact_limit
 
-        limit = sol_compact_limit(model)
+        limit = model_aware_compact_limit(model, full_load=True)
         if limit is not None:
             argv.extend(["-c", f"model_auto_compact_token_limit={limit}"])
     if profile and not session_id:

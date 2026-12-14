@@ -1,10 +1,12 @@
 package com.example.lms.search.provider;
 
+import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.g2.agent.cli.CliProcessRunner;
 import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.chat.ChatRunRegistry;
+import com.example.lms.service.rag.SelfAskSearchBudget;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -228,6 +230,63 @@ class CodexWebSearchTest {
                 .isEqualTo(new CodexResearchTask(RESEARCH, "missing_evidence"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void strikeAdmitsOnlyOneDirectLookupWithoutARewrite(boolean reserved, @TempDir Path directory)
+            throws Exception {
+        String latest = "Example SDK의 최신 릴리스 버전과 발표일은?";
+        Path home = directory.toRealPath();
+        var oauth = owner();
+        var executor = Executors.newSingleThreadExecutor();
+        var workspace = mock(CliProcessRunner.Workspace.class);
+        when(workspace.path()).thenReturn(home);
+        try (var children = mockConstruction(CliProcessRunner.class, (child, context) -> {
+            when(child.workspace()).thenReturn(workspace);
+            when(child.runHandshake(eq(workspace), anyList(), anyList(), any(Duration.class), anyMap()))
+                    .thenReturn(new CliProcessRunner.Result(0, ACCOUNT, false, 1));
+            when(child.run(eq(workspace), anyList(), anyString(), any(Duration.class), anyMap()))
+                    .thenReturn(new CliProcessRunner.Result(0, START + NATIVE + END, false, 1));
+        })) {
+            var service = service(oauth, executor, home);
+            var run = registry().beginOrJoin(1L).context();
+            run.requireChatOAuth("owner", "chatgpt-oauth:synthetic");
+            run.allowCodexSearch(ignored -> {});
+            try (var scope = ChatRunExecutionContext.bind(run)) {
+                var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.STRIKE);
+                if (reserved) assertThat(budget.tryQuery(latest)).isTrue();
+                assertThat(budget.hasDistinctExpansionRoom()).isFalse();
+                TraceStore.put("web.codex.control", "off");
+                assertThat(service.deadline(latest)).isZero();
+                // An implicit slow supplement regressed both latency and answer rate in STRIKE.
+                TraceStore.put("web.codex.control", "auto");
+                assertThat(service.deadline(QUESTION)).isZero();
+                long supplied = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+                assertThat(service.search(QUESTION, List.of(), 3, supplied, false)).isNull();
+                assertThat(service.search(latest, List.of("Existing passage"), 3, supplied, true)).isNull();
+                assertThat(children.constructed()).isEmpty();
+                long deadline = service.deadline(latest);
+                assertThat(deadline).isPositive();
+                var attempt = service.search(latest, List.of(), 3, deadline, true);
+                assertThat(attempt).isNotNull();
+                assertThat(attempt.result().completedCount()).isOne();
+                assertThat(attempt.result().snippets()).hasSize(1);
+                assertThat(budget.tryQuery(RESEARCH)).isFalse();
+                assertThat(TraceStore.get("executionMode.queryCount")).isEqualTo(1);
+                assertThat(TraceStore.get("executionMode.effective")).isEqualTo("STRIKE");
+                assertThat(service.search(latest, List.of(), 3, deadline, true)).isNull();
+            }
+            verify(oauth, never()).chatText(anyString(), anyString(), anyLong(), eq("query_rewrite"));
+            assertThat(children.constructed()).hasSize(1);
+            verify(children.constructed().get(0)).run(eq(workspace), anyList(),
+                    argThat(input -> input.contains("exactly one targeted search")
+                            && !input.contains("at most one follow-up")
+                            && input.contains("\"researchTask\":\"" + latest + "\"")),
+                    any(Duration.class), anyMap());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     void configuredLiveModeRunsLiveAndReusesVerificationWhenPlannerFallsBack(@TempDir Path directory)
             throws Exception {
@@ -249,7 +308,12 @@ class CodexWebSearchTest {
             var registry = registry();
             assertThat(search(service, registry, 1L).mode()).isEqualTo(CodexWebSearchService.Mode.LIVE);
             verify(children.constructed().get(0)).run(eq(workspace),
-                    argThat(args -> args.contains("web_search=\"live\"")), anyString(), any(Duration.class), anyMap());
+                    argThat(args -> args.contains("web_search=\"live\"")),
+                    argThat(input -> input != null && input.contains("Preserve explicit source and language constraints")
+                            && input.contains("language of the question") && input.contains("technical terms")
+                            && input.contains("\"question\":\"" + QUESTION + "\"")
+                            && input.contains("\"researchTask\":\"" + RESEARCH + "\"")),
+                    any(Duration.class), anyMap());
             TraceStore.put("web.codex.control", " CACHED ");
             var fallback = search(service, registry, 2L);
             assertThat(fallback.mode()).isEqualTo(CodexWebSearchService.Mode.CACHED);
@@ -328,6 +392,104 @@ class CodexWebSearchTest {
             assertThat(children.constructed()).hasSize(1);
             verify(children.constructed().get(0)).run(any(), anyList(), anyString(), any(Duration.class), anyMap());
             verify(oauth).chatText(anyString(), anyString(), anyLong(), anyString());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void completedSearchesKeepDistinctLogicalHashesAndTheOriginalDiagnosticHash() {
+        String first = NATIVE.replace("public terms", "BASE  Topic");
+        String second = NATIVE.replace("item_1", "item_2");
+        var result = CodexWebSearchEvents.parse(START + first + second + END, 3);
+        assertThat(result.queryHash()).isEqualTo(com.example.lms.trace.SafeRedactor.hashValue("BASE  Topic"));
+        assertThat(result.lookupHashes()).containsExactlyInAnyOrder(
+                SelfAskSearchBudget.queryHash("base topic"), SelfAskSearchBudget.queryHash("public terms"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {RESEARCH, "public terms", QUESTION, "헤비가  뭐야?", ""})
+    void dispatchesThirdReservedQueryWithoutReplanningAtTheCap(String executed, @TempDir Path directory) throws Exception {
+        Path home = directory.toRealPath();
+        var oauth = owner();
+        var executor = Executors.newSingleThreadExecutor();
+        var workspace = mock(CliProcessRunner.Workspace.class);
+        when(workspace.path()).thenReturn(home);
+        try (var children = mockConstruction(CliProcessRunner.class, (child, context) -> {
+            when(child.workspace()).thenReturn(workspace);
+            when(child.runHandshake(eq(workspace), anyList(), anyList(), any(Duration.class), anyMap()))
+                    .thenReturn(new CliProcessRunner.Result(0, ACCOUNT, false, 1));
+            when(child.run(eq(workspace), anyList(), anyString(), any(Duration.class), anyMap()))
+                    .thenReturn(new CliProcessRunner.Result(0, START + NATIVE.replace("public terms", executed) + END, false, 1));
+        })) {
+            var service = service(oauth, executor, home);
+            var run = registry().beginOrJoin(1L).context();
+            run.requireChatOAuth("owner", "chatgpt-oauth:synthetic");
+            run.allowCodexSearch(ignored -> {});
+            try (var scope = ChatRunExecutionContext.bind(run)) {
+                var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.SELF_ASK);
+                assertThat(budget.tryQuery(QUESTION)).isTrue();
+                assertThat(budget.tryRelationPair("헤비 버튜버 활동", RESEARCH)).isTrue();
+                assertThat(TraceStore.get("executionMode.effective")).isEqualTo("AUTO");
+                assertThat(service.deadline("헤비 공식 소개")).isZero();
+                long deadline = service.deadline(RESEARCH);
+                assertThat(deadline).isPositive();
+                var attempt = service.search(RESEARCH, List.of(), 3, deadline, true);
+                assertThat(attempt).isNotNull();
+                assertThat(attempt.result().completedCount()).isOne();
+                boolean distinct = RESEARCH.equals(executed) || "public terms".equals(executed);
+                assertThat(TraceStore.get("executionMode.effective")).isEqualTo(distinct ? "SELF_ASK" : "AUTO");
+                assertThat(TraceStore.get("executionMode.expanded")).isEqualTo(distinct);
+                assertThat(TraceStore.get("executionMode.queryCount")).isEqualTo(3);
+                assertThat(TraceStore.get("executionMode.httpAttempts")).isEqualTo(0);
+                assertThat(service.search(RESEARCH, List.of(), 3, deadline, true)).isNull();
+            }
+            verify(oauth, never()).chatText(anyString(), anyString(), anyLong(), eq("query_rewrite"));
+            assertThat(children.constructed()).hasSize(1);
+            verify(children.constructed().get(0)).run(eq(workspace), anyList(),
+                    argThat(input -> input.contains("\"researchTask\":\"" + RESEARCH + "\"")),
+                    any(Duration.class), anyMap());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {QUESTION, RESEARCH})
+    void bindsPlannedSelfAskTaskToTheFirstNativeLookup(String executed, @TempDir Path directory) throws Exception {
+        Path home = directory.toRealPath();
+        var oauth = owner();
+        when(oauth.chatText(anyString(), anyString(), anyLong(), eq("query_rewrite"))).thenReturn(PLAN);
+        var executor = Executors.newSingleThreadExecutor();
+        var workspace = mock(CliProcessRunner.Workspace.class);
+        when(workspace.path()).thenReturn(home);
+        try (var children = mockConstruction(CliProcessRunner.class, (child, context) -> {
+            when(child.workspace()).thenReturn(workspace);
+            when(child.runHandshake(eq(workspace), anyList(), anyList(), any(Duration.class), anyMap()))
+                    .thenReturn(new CliProcessRunner.Result(0, ACCOUNT, false, 1));
+            when(child.run(eq(workspace), anyList(), anyString(), any(Duration.class), anyMap()))
+                    .thenReturn(new CliProcessRunner.Result(0, START + NATIVE.replace("public terms", executed) + END,
+                            false, 1));
+        })) {
+            var service = service(oauth, executor, home);
+            var run = registry().beginOrJoin(1L).context();
+            run.requireChatOAuth("owner", "chatgpt-oauth:synthetic");
+            run.allowCodexSearch(ignored -> {});
+            try (var scope = ChatRunExecutionContext.bind(run)) {
+                var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.SELF_ASK);
+                assertThat(budget.tryQuery(QUESTION)).isTrue();
+                var attempt = service.search(QUESTION, List.of(), 3, service.deadline(QUESTION), true);
+                assertThat(attempt).isNotNull();
+                assertThat(attempt.result().completedCount()).isOne();
+                assertThat(attempt.result().lookupHashes()).containsExactly(SelfAskSearchBudget.queryHash(executed));
+                assertThat(TraceStore.get("executionMode.effective"))
+                        .isEqualTo(RESEARCH.equals(executed) ? "SELF_ASK" : "AUTO");
+            }
+            verify(children.constructed().get(0)).run(eq(workspace), anyList(),
+                    argThat(input -> input.contains("Use the value of researchTask verbatim")
+                            && input.contains("\"question\":\"" + QUESTION + "\"")
+                            && input.contains("\"researchTask\":\"" + RESEARCH + "\"")),
+                    any(Duration.class), anyMap());
         } finally {
             executor.shutdownNow();
         }

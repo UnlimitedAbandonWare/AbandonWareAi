@@ -420,7 +420,7 @@ class ChatRealtimeAccelVerificationTest {
                         "아이폰 17 뉴스룸 개요\nURL: https://www.apple.com/kr/newsroom/iphone-17-c"
                 ), 0));
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
-        org.mockito.Mockito.when(codex.deadline()).thenReturn(deadline);
+        org.mockito.Mockito.when(codex.deadline(org.mockito.ArgumentMatchers.anyString())).thenReturn(deadline);
         var liveAttempt = com.example.lms.search.provider.CodexWebSearchService.Attempt.liveResultForVerification(
                 "오늘 최신 아이폰 17 공식 사양 및 출시 일정 확인 안내\nURL: https://www.apple.com/kr/newsroom/iphone-17-live");
         org.mockito.Mockito.when(codex.search(

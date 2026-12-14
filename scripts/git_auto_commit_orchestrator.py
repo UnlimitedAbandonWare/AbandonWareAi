@@ -104,8 +104,41 @@ def wait_for_index(directory, receipt):
     receipt["indexLockWaitMs"] = used_ms + round((time.monotonic() - started) * 1000)
 
 
+def recover_stale_empty_index_lock(repo, directory, receipt):
+    import stat as stat_mod
+
+    if directory is None:
+        return False
+    lock = directory / "index.lock"
+    try:
+        info = lock.lstat()
+    except OSError:
+        return False
+    if (stat_mod.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or not stat_mod.S_ISREG(info.st_mode) or info.st_size != 0):
+        return False
+    backup_rel = "data/agent-handoff/stale-index-lock"
+    if not all(safe_regular(repo, rel, missing=True, directory=True)
+               for rel in ("data", "data/agent-handoff", backup_rel)):
+        return False
+    report = gate.clear_stale_lock(
+        repo, gate.DEFAULT_STALE_LOCK_DAYS, repo / backup_rel, empty_only=True
+    )
+    receipt["indexLockRecovery"] = {
+        k: report.get(k) for k in ("action", "reason", "indexUnchanged") if k in report
+    }
+    return bool(report.get("ok")) and report.get("action") == "moved" and not lock.exists()
+
+
 def guard_commit(repo, args, paths, receipt):
-    wait_for_index(gate.git_dir(repo), receipt)
+    directory = gate.git_dir(repo)
+    lock_deferred = False
+    try:
+        wait_for_index(directory, receipt)
+    except CycleError as exc:
+        if str(exc) != "index-lock" or getattr(args, "dry_run", False):
+            raise
+        lock_deferred = True
     if gate.user_commit_window_open(repo) is not None:
         raise CycleError("user-commit-window-open")
     remote = gate.remote_status(repo)
@@ -116,6 +149,8 @@ def guard_commit(repo, args, paths, receipt):
     blocked, _, _ = ownership(repo, args.task_id, args.agent, live=True)
     if any(overlap(path, foreign) for path in paths for foreign in blocked):
         raise CycleError("foreign-lease-or-claim")
+    if lock_deferred and not recover_stale_empty_index_lock(repo, directory, receipt):
+        raise CycleError("index-lock")
 
 
 def verify(repo, commands, receipt):
@@ -197,7 +232,7 @@ def commit(repo, args, paths, message, receipt):
         msg = Path(folder) / "message.txt"
         msg.write_text(message, encoding="utf-8", newline="\n")
         cmd = ["--repo", str(repo), "--message-file", str(msg), "--task-id", args.task_id,
-               "--agent", args.agent, "--preserve-foreign-staged"]
+               "--agent", args.agent, "--preserve-foreign-staged", "--no-stale-lock-clear"]
         if getattr(args, "decision", None):
             cmd.extend(("--decision", args.decision))
         for ref in (getattr(args, "report_ref", None) or []):

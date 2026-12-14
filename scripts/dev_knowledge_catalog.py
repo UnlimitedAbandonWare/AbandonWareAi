@@ -8,6 +8,8 @@ publication materiality gating for AbandonWareAi.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -272,6 +274,25 @@ def _exact_disk_rel_path(base: Path, target: Path) -> str | None:
         return target.resolve().relative_to(base.resolve()).as_posix()
     except (OSError, ValueError):
         return None
+
+
+def _atomic_write_bytes_if_changed(path: Path, payload: bytes) -> bool:
+    """Atomically replace path with payload via same-directory temp file; skip if identical."""
+    try:
+        if path.is_file() and not path.is_symlink() and path.read_bytes() == payload:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
 
 
 def catalog_path_for(root: Path | str, catalog_path: Path | str | None = None) -> Path:
@@ -1031,7 +1052,18 @@ def record_entry(
             break
         ex_commits = (existing.get("provenance") or {}).get("commits") or []
         if commits and ex_commits and commits[0] == ex_commits[0] and existing.get("domain") == entry.get("domain"):
-            return {"ok": True, "outcome": "duplicate", "reason": "duplicate-commit-domain", "id": existing.get("id")}
+            new_bpaths = {
+                _norm_rel_path(b.get("path", ""))
+                for b in (entry.get("sourceBindings") or [])
+                if isinstance(b, dict) and b.get("path")
+            }
+            ex_bpaths = {
+                _norm_rel_path(b.get("path", ""))
+                for b in (existing.get("sourceBindings") or [])
+                if isinstance(b, dict) and b.get("path")
+            }
+            if not new_bpaths or not ex_bpaths or bool(new_bpaths & ex_bpaths):
+                return {"ok": True, "outcome": "duplicate", "reason": "duplicate-commit-domain", "id": existing.get("id")}
 
     if updated_idx is None:
         doc["entries"].append(entry)
@@ -1041,17 +1073,12 @@ def record_entry(
     if dry_run:
         return {"ok": True, "outcome": "plan", "plannedOutcome": outcome, "id": eid, "entryCount": len(doc["entries"]), "bytes": len(payload)}
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".catalog-", suffix=".tmp", dir=path.parent)
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    _CATALOG_CACHE.clear()
-    return {"ok": True, "outcome": outcome, "id": eid, "entryCount": len(doc["entries"]), "bytes": len(payload)}
+    wrote = _atomic_write_bytes_if_changed(path, payload)
+    if wrote:
+        _CATALOG_CACHE.clear()
+    elif outcome == "updated":
+        outcome = "noop_unchanged"
+    return {"ok": True, "outcome": outcome, "wrote": wrote, "id": eid, "entryCount": len(doc["entries"]), "bytes": len(payload)}
 
 
 def evaluate_publication_materiality(candidate: dict[str, Any]) -> dict[str, Any]:
@@ -1254,7 +1281,7 @@ def export_synergy_markdown(
     root: Path | str,
     *,
     surface: str = "all",
-    max_bytes: int = 12000,
+    max_bytes: int = 9500,
     catalog_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, SHA-anchored synergy summary grouped by the 8 memory types."""
@@ -1319,8 +1346,920 @@ def export_synergy_markdown(
         lines.append(f"## {labels[mt]} ({len(rows)}건)")
         lines.extend(rows[:3] if rows else ["- (해당 항목 없음)"])
         lines.append("")
-    md = _clip_utf8("\n".join(lines).rstrip() + "\n", max(512, int(max_bytes)))
+    md = _clip_utf8("\n".join(lines).replace("\r\n", "\n").rstrip() + "\n", max(512, int(max_bytes)))
     return {"ok": True, "surface": surface, "entryCount": len(entries), "bytes": len(md.encode("utf-8")), "markdown": md}
+
+
+@contextmanager
+def _sync_file_lock(state_dir: Path):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "sync.lock"
+    stream = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    finally:
+        stream.close()
+
+
+def _resolve_verified_symbol(raw_bytes: bytes, declared_symbol: str) -> str | None:
+    sym = str(declared_symbol or "").strip()
+    if not sym:
+        return ""
+    if sym.encode("utf-8") in raw_bytes:
+        return sym
+    if "." in sym:
+        tail = sym.split(".")[-1].strip()
+        if tail and tail.encode("utf-8") in raw_bytes:
+            return tail
+        head = sym.split(".")[0].strip()
+        if head and head.encode("utf-8") in raw_bytes:
+            return head
+    return None
+
+
+def _map_uaw_domain(entry: dict[str, Any]) -> str:
+    surface = str(entry.get("surface") or "").strip().lower()
+    kw_blob = " ".join(str(k).lower() for k in (entry.get("keywords") or []))
+    if surface == "chat_runtime":
+        if any(tok in kw_blob for tok in ("cache", "artifact", "dedup", "overhead", "cold_recall")):
+            return "latency-perf"
+        if any(tok in kw_blob for tok in ("routing", "searchdecision", "web_search_rag", "graph_rag")):
+            return "retrieval"
+        return "rag-quality"
+    return "agent-ops"
+
+
+def _harvest_uaw_verified_entries(
+    base_root: Path,
+    uaw_path: Path,
+    skipped: dict[str, int],
+) -> list[dict[str, Any]]:
+    if not uaw_path.is_file() or uaw_path.is_symlink():
+        skipped["uaw_store_missing"] = skipped.get("uaw_store_missing", 0) + 1
+        return []
+    try:
+        uaw_doc = json.loads(uaw_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        skipped["uaw_store_unreadable"] = skipped.get("uaw_store_unreadable", 0) + 1
+        return []
+    if not isinstance(uaw_doc, dict) or not isinstance(uaw_doc.get("entries"), list):
+        skipped["uaw_store_invalid"] = skipped.get("uaw_store_invalid", 0) + 1
+        return []
+
+    store_commit = str(uaw_doc.get("baseCommit") or "").strip()
+    store_date = str(uaw_doc.get("generatedAtUtc") or "2026-12-13")[:10]
+    harvested: list[dict[str, Any]] = []
+
+    for item in uaw_doc["entries"]:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip()
+        ver_info = item.get("verificationStatusAndEvidence") if isinstance(item.get("verificationStatusAndEvidence"), dict) else {}
+        ver_status = str(ver_info.get("verificationStatus") or "").strip()
+        if status != "VERIFIED" or ver_status != "VERIFIED":
+            key = f"uaw_status_{status.lower() or 'unknown'}"
+            skipped[key] = skipped.get(key, 0) + 1
+            continue
+
+        kid = str(item.get("knowledgeId") or "").strip()
+        if not kid:
+            skipped["uaw_missing_id"] = skipped.get("uaw_missing_id", 0) + 1
+            continue
+
+        src_ver = item.get("sourceAndVersion") if isinstance(item.get("sourceAndVersion"), dict) else {}
+        raw_bindings = src_ver.get("sourceBindings") if isinstance(src_ver.get("sourceBindings"), list) else []
+        if not raw_bindings:
+            skipped["uaw_no_source_bindings"] = skipped.get("uaw_no_source_bindings", 0) + 1
+            continue
+
+        hk_bindings: list[dict[str, Any]] = []
+        extra_kws: list[str] = [kid]
+        binding_failed = False
+        for b in raw_bindings:
+            if not isinstance(b, dict):
+                binding_failed = True
+                break
+            rel = _norm_rel_path(str(b.get("repoPath") or ""))
+            expected_sha = str(b.get("sha256") or "").strip().lower()
+            target = base_root / rel if rel else None
+            if (not rel or rel.startswith("..") or target is None
+                    or not target.is_file() or target.is_symlink()):
+                skipped["uaw_binding_missing"] = skipped.get("uaw_binding_missing", 0) + 1
+                binding_failed = True
+                break
+            exact_rel = _exact_disk_rel_path(base_root, target)
+            if exact_rel != rel:
+                skipped["uaw_binding_case_mismatch"] = skipped.get("uaw_binding_case_mismatch", 0) + 1
+                binding_failed = True
+                break
+            try:
+                raw_bytes = target.read_bytes()
+            except OSError:
+                skipped["uaw_binding_unreadable"] = skipped.get("uaw_binding_unreadable", 0) + 1
+                binding_failed = True
+                break
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if len(expected_sha) != 64 or actual_sha != expected_sha:
+                skipped["uaw_binding_drift"] = skipped.get("uaw_binding_drift", 0) + 1
+                binding_failed = True
+                break
+            raw_sym = str(b.get("symbol") or "").strip()
+            resolved_sym = _resolve_verified_symbol(raw_bytes, raw_sym)
+            if resolved_sym is None:
+                skipped["uaw_symbol_missing"] = skipped.get("uaw_symbol_missing", 0) + 1
+                binding_failed = True
+                break
+            hk_bindings.append({
+                "path": exact_rel,
+                "symbol": resolved_sym,
+                "recordedSha256Prefix": actual_sha[:12],
+            })
+            stem = Path(exact_rel).stem
+            if stem:
+                extra_kws.append(stem)
+            if raw_sym:
+                for part in raw_sym.split("."):
+                    if len(part.strip()) >= 3:
+                        extra_kws.append(part.strip())
+
+        if binding_failed or not hk_bindings:
+            continue
+
+        cond = item.get("applyAndExcludeConditions") if isinstance(item.get("applyAndExcludeConditions"), dict) else {}
+        apply_when = str(cond.get("applyWhen") or "").strip()
+        exclude_when = str(cond.get("excludeWhen") or "").strip()
+        evidence = str(ver_info.get("evidence") or "").strip()
+        measured = str(ver_info.get("measuredEffect") or "").strip()
+        reval_list = [str(x).strip() for x in (item.get("revalidationTriggers") or []) if str(x).strip()]
+        rel_tools = [str(x).strip() for x in (item.get("relatedToolsAndDesigns") or []) if str(x).strip()]
+        for rt in rel_tools:
+            clean_rt = Path(rt.split("#")[0]).stem if ("/" in rt or rt.endswith(".py")) else rt
+            if 2 <= len(clean_rt) <= 48 and " " not in clean_rt:
+                extra_kws.append(clean_rt)
+
+        kws: list[str] = []
+        for k in [*(item.get("keywords") or []), *extra_kws]:
+            ks = str(k or "").strip()
+            if ks and ks.casefold() not in {x.casefold() for x in kws}:
+                kws.append(ks)
+            if len(kws) >= 24:
+                break
+
+        mtypes = ["technical", "decision", "experience"]
+        if measured and measured != "NOT_OBSERVED":
+            mtypes.append("quantitative")
+        if len(hk_bindings) >= 2 or str(item.get("knowledgeType") or "") == "COMPOSITE":
+            mtypes.append("relational")
+        if any(t in " ".join(kws).lower() for t in ("exclusion", "anti_pattern", "quarantine")):
+            mtypes.append("anti-regression")
+
+        entry_commit = str(src_ver.get("baseCommit") or store_commit or "").strip()
+        origin_ref = str(src_ver.get("originRef") or "").strip()
+        report_ref = "data/agent-handoff/agy-campaigns/uaw-harmony-growth-20261213/FINAL_REPORT.ko.md"
+        mat = evaluate_publication_materiality({
+            "verifiedCheckCount": 1,
+            "reliabilityTier": "test-verified",
+            "decision": f"HK-UAW-{kid}",
+            "reportRef": report_ref,
+            "metricDelta": measured if measured != "NOT_OBSERVED" else "",
+            "paths": [b["path"] for b in hk_bindings],
+        })
+        if not mat["publishAllowed"]:
+            skipped["uaw_below_materiality"] = skipped.get("uaw_below_materiality", 0) + 1
+            continue
+
+        related_ids: list[str] = []
+        bound_set = {b["path"] for b in hk_bindings}
+        if "scripts/orch/trace_reuse_index.py" in bound_set:
+            related_ids.extend(["HK-202612-TRACE-REUSE-618-DEDUPE", "CDR-07"])
+
+        verified_date = str(item.get("lastRefreshedAtUtc") or store_date)[:10]
+        hk_entry: dict[str, Any] = {
+            "id": f"HK-UAW-{kid}",
+            "title": str(item.get("title") or kid)[:120],
+            "period": verified_date[:7] if len(verified_date) >= 7 else "2026-12",
+            "domain": _map_uaw_domain(item),
+            "validityClass": "IMMEDIATE_REUSE",
+            "reliabilityTier": "test-verified",
+            "wasPreviouslyLoaded": False,
+            "decision": "adopted",
+            "memoryTypes": list(dict.fromkeys(mtypes)),
+            "summary": str(item.get("summary") or "").strip(),
+            "rationale": f"Verified via {evidence}. Effect: {measured}".strip(),
+            "reuseGuidance": f"Apply when: {apply_when} Exclude when: {exclude_when}".strip(),
+            "validConditions": apply_when,
+            "revalidateWhen": "; ".join(reval_list) or "Revalidate when bound source SHA-256 changes.",
+            "lastVerifiedAt": verified_date,
+            "relatedIds": related_ids,
+            "relations": rel_tools[:8],
+            "keywords": kws,
+            "pathPrefixes": [b["path"] for b in hk_bindings],
+            "provenance": {
+                "commits": [entry_commit[:12]] if entry_commit else [],
+                "branches": [],
+                "reports": [report_ref],
+                "journals": [origin_ref] if origin_ref else [f"uaw:{kid}"],
+                "rationaleLedgerIds": [],
+            },
+            "sourceBindings": hk_bindings,
+            "quantitativeMetrics": [{"effect": measured}] if (measured and measured != "NOT_OBSERVED") else [],
+        }
+        if _has_sensitive_text(hk_entry):
+            skipped["uaw_sensitive_rejected"] = skipped.get("uaw_sensitive_rejected", 0) + 1
+            continue
+        harvested.append(hk_entry)
+    return harvested
+
+
+def _extract_journal_experience(jdoc: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    patterns: list[str] = []
+    pitfalls: list[str] = []
+    followups: list[str] = []
+    blobs: list[str] = []
+    for field in ("summary", "purpose", "report"):
+        if isinstance(jdoc.get(field), str):
+            blobs.append(jdoc[field])
+    for list_field in ("notes", "events"):
+        for item in jdoc.get(list_field) or []:
+            if isinstance(item, str):
+                blobs.append(item)
+            elif isinstance(item, dict):
+                for sub in ("text", "note", "summary", "message", "detail"):
+                    if isinstance(item.get(sub), str):
+                        blobs.append(item[sub])
+    for text in blobs:
+        for raw_line in str(text).splitlines():
+            line = raw_line.strip()
+            up = line.upper()
+            if up.startswith("PATTERN:"):
+                val = line[8:].strip()
+                if len(val) >= 16 and val not in patterns:
+                    patterns.append(val)
+            elif up.startswith("PITFALL:"):
+                val = line[8:].strip()
+                if len(val) >= 16 and val not in pitfalls:
+                    pitfalls.append(val)
+            elif up.startswith("FOLLOWUP:") or up.startswith("FOLLOW-UP:"):
+                val = line.split(":", 1)[1].strip()
+                if len(val) >= 12 and val not in followups:
+                    followups.append(val)
+    return patterns, pitfalls, followups
+
+
+def _harvest_verified_journals(
+    base_root: Path,
+    journal_root: Path,
+    prev_state: dict[str, Any],
+    *,
+    max_scan: int,
+    skipped: dict[str, int],
+) -> tuple[list[dict[str, Any]], int, dict[str, dict[str, Any]]]:
+    cached_map: dict[str, dict[str, Any]] = {}
+    raw_cached = prev_state.get("harvestedJournalMap")
+    if isinstance(raw_cached, dict):
+        for k, v in raw_cached.items():
+            if isinstance(k, str) and isinstance(v, dict) and not _has_sensitive_text(v):
+                cached_map[k] = v
+    cursor_ns = int(prev_state.get("journalCursorMtimeNs") or 0)
+    if not journal_root.is_dir():
+        return list(cached_map.values()), cursor_ns, cached_map
+
+    dir_rows: list[tuple[int, Path]] = []
+    try:
+        for child in journal_root.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            jfile = child / "journal.json"
+            try:
+                st = jfile.stat()
+            except OSError:
+                continue
+            if int(st.st_mtime_ns) > cursor_ns:
+                dir_rows.append((int(st.st_mtime_ns), jfile))
+    except OSError:
+        return list(cached_map.values()), cursor_ns, cached_map
+
+    dir_rows.sort(key=lambda pair: pair[0], reverse=True)
+    scanned = dir_rows[: max(1, int(max_scan))]
+    new_cursor = max([cursor_ns, *(m for m, _ in scanned)])
+
+    for _mtime_ns, jfile in scanned:
+        try:
+            jdoc = json.loads(jfile.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            skipped["journal_unreadable"] = skipped.get("journal_unreadable", 0) + 1
+            continue
+        if not isinstance(jdoc, dict):
+            continue
+        task_id = str(jdoc.get("taskId") or jfile.parent.name).strip()
+        if str(jdoc.get("status") or "") != "closed" or str(jdoc.get("result") or "") != "verified":
+            skipped["journal_not_closed_verified"] = skipped.get("journal_not_closed_verified", 0) + 1
+            continue
+        patterns, pitfalls, followups = _extract_journal_experience(jdoc)
+        if not patterns and not pitfalls:
+            skipped["journal_no_structured_experience"] = skipped.get("journal_no_structured_experience", 0) + 1
+            continue
+
+        raw_paths: list[str] = []
+        for pfield in ("touchedPaths", "paths", "plannedScope"):
+            for p in jdoc.get(pfield) or []:
+                if isinstance(p, str) and p.strip():
+                    raw_paths.append(p.strip())
+        bindings: list[dict[str, Any]] = []
+        for rp in raw_paths:
+            rel = _norm_rel_path(rp)
+            if (not rel or rel.startswith("..")
+                    or rel.lower().startswith(("var/", "data/agent-handoff/", ".pytest_cache/", "__patch_drop__/"))):
+                continue
+            target = base_root / rel
+            if not target.is_file() or target.is_symlink() or target.stat().st_size > MAX_SOURCE_HASH_BYTES:
+                continue
+            exact_rel = _exact_disk_rel_path(base_root, target)
+            if exact_rel != rel:
+                continue
+            sha12 = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
+            if exact_rel not in {b["path"] for b in bindings}:
+                bindings.append({"path": exact_rel, "symbol": "", "recordedSha256Prefix": sha12})
+            if len(bindings) >= 4:
+                break
+
+        if not bindings:
+            skipped["journal_ephemeral_or_missing_paths"] = skipped.get("journal_ephemeral_or_missing_paths", 0) + 1
+            continue
+
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", task_id).strip("-").upper()[:28] or "TASK"
+        eid = f"HK-JRN-{slug}"
+        mat = evaluate_publication_materiality({
+            "verifiedCheckCount": 1,
+            "reliabilityTier": "artifact-verified",
+            "decision": eid,
+            "failedApproach": pitfalls[0] if pitfalls else "",
+            "reportRef": str(jdoc.get("reportRef") or (bindings[0]["path"] if bindings[0]["path"].startswith("docs/") else "")),
+            "paths": [b["path"] for b in bindings],
+        })
+        if not mat["publishAllowed"]:
+            skipped["journal_below_materiality"] = skipped.get("journal_below_materiality", 0) + 1
+            continue
+
+        is_pitfall_only = bool(pitfalls and not patterns)
+        vcls = "FAILURE_LESSON_PRESERVE" if is_pitfall_only else "IMMEDIATE_REUSE"
+        summary_txt = (patterns[0] if patterns else pitfalls[0])[:260]
+        rationale_txt = (pitfalls[0] if (patterns and pitfalls) else str(jdoc.get("purpose") or summary_txt))[:240]
+        guidance_txt = (followups[0] if followups else f"Reuse verified pattern from journal {task_id}.")[:220]
+        stamp = str(jdoc.get("closedAtUtc") or jdoc.get("updatedAtUtc") or jdoc.get("startedAtUtc") or "2026-12-13")[:10]
+        kws = list(dict.fromkeys([*(Path(b["path"]).stem for b in bindings if Path(b["path"]).stem), *_tokenize(summary_txt)[:10]]))[:18]
+
+        entry: dict[str, Any] = {
+            "id": eid,
+            "title": str(jdoc.get("purpose") or summary_txt)[:110],
+            "period": stamp[:7] if len(stamp) >= 7 else "2026-12",
+            "domain": "agent-ops",
+            "validityClass": vcls,
+            "reliabilityTier": "artifact-verified",
+            "wasPreviouslyLoaded": False,
+            "decision": "rejected" if is_pitfall_only else "adopted",
+            "memoryTypes": ["experience", "handoff", *(["anti-regression"] if pitfalls else ["technical"])],
+            "summary": summary_txt,
+            "rationale": rationale_txt,
+            "reuseGuidance": guidance_txt,
+            "validConditions": f"Verified closed work_journal {task_id}",
+            "revalidateWhen": "Revalidate when bound files change SHA-256.",
+            "lastVerifiedAt": stamp,
+            "keywords": kws,
+            "pathPrefixes": [b["path"] for b in bindings],
+            "provenance": {
+                "commits": [str(c)[:12] for c in (jdoc.get("commits") or []) if c][:3],
+                "branches": [],
+                "reports": [b["path"] for b in bindings if b["path"].startswith("docs/")][:2],
+                "journals": [task_id],
+                "rationaleLedgerIds": [],
+            },
+            "sourceBindings": bindings,
+            "quantitativeMetrics": [],
+        }
+        if _has_sensitive_text(entry):
+            skipped["journal_sensitive_rejected"] = skipped.get("journal_sensitive_rejected", 0) + 1
+            continue
+        cached_map[eid] = entry
+
+    # Re-verify cached journal entries still point to existing clean files
+    valid_cached: list[dict[str, Any]] = []
+    for eid in sorted(cached_map):
+        ent = cached_map[eid]
+        fresh = evaluate_source_freshness(base_root, ent.get("sourceBindings"))
+        if fresh["state"] == "current" and not _has_sensitive_text(ent):
+            valid_cached.append(ent)
+        else:
+            skipped["journal_cached_drifted"] = skipped.get("journal_cached_drifted", 0) + 1
+    return valid_cached, new_cursor, {e["id"]: e for e in valid_cached}
+
+
+def _harvest_verified_scheduled_guides(
+    base_root: Path,
+    skipped: dict[str, int],
+) -> list[dict[str, Any]]:
+    try:
+        try:
+            import agy_documentation_evidence as ade
+        except ImportError:
+            from scripts import agy_documentation_evidence as ade  # type: ignore
+        st = ade.status(base_root)
+    except Exception:
+        skipped["doc_loop_reader_error"] = skipped.get("doc_loop_reader_error", 0) + 1
+        return []
+
+    if st.get("state") != "fresh":
+        skipped[f"doc_loop_{st.get('state', 'missing')}"] = skipped.get(f"doc_loop_{st.get('state', 'missing')}", 0) + 1
+        return []
+
+    skipped["doc_loop_drafts_excluded"] = int(st.get("draftCount") or 0) + len(st.get("priorityGaps") or [])
+    out: list[dict[str, Any]] = []
+    for g in st.get("verifiedGuides") or []:
+        if not isinstance(g, dict) or g.get("status") != "verified-guide":
+            continue
+        slug = str(g.get("slug") or "").strip()
+        anchor = _norm_rel_path(str(g.get("anchor") or ""))
+        sha_full = str(g.get("anchorSha256") or "").strip().lower()
+        target = base_root / anchor if anchor else None
+        if not slug or not anchor or target is None or not target.is_file():
+            continue
+        exact_rel = _exact_disk_rel_path(base_root, target)
+        if exact_rel != anchor or len(sha_full) != 64:
+            continue
+
+        clean_slug = re.sub(r"[^A-Za-z0-9]+", "-", slug).strip("-").upper()
+        eid = f"HK-GUIDE-{clean_slug}"
+        domain = "device-surface" if slug in ("meta-display", "even-g2-add-agent") else "agent-ops"
+        related_ids = (
+            ["HK-SURFACE-MRBD-600X600-ZERO-URL"]
+            if slug == "meta-display"
+            else ["HK-SURFACE-EVEN-G2-8SEC-ADAPTER"]
+            if slug == "even-g2-add-agent"
+            else []
+        )
+        kws = [slug, Path(exact_rel).stem, *(w for w in re.findall(r"[a-z0-9]+", str(g.get("title") or "").lower()) if len(w) >= 2)]
+        entry: dict[str, Any] = {
+            "id": eid,
+            "title": str(g.get("title") or eid)[:110],
+            "period": "2026-12",
+            "domain": domain,
+            "validityClass": "IMMEDIATE_REUSE",
+            "reliabilityTier": "artifact-verified",
+            "wasPreviouslyLoaded": False,
+            "decision": "adopted",
+            "memoryTypes": ["technical", "handoff", "anti-regression"],
+            "summary": f"Scheduled 30m documentation verification confirmed {g.get('checksPassed')}/{g.get('checksTotal')} source checks for {exact_rel} (SHA-256 prefix {sha_full[:12]}).",
+            "rationale": f"Verified automatically via AWX-DevinDocumentationRefresh ({g.get('checkKey')}); 50-accuracy unverified drafts remain excluded.",
+            "reuseGuidance": f"Consult {exact_rel} as live verified SSOT before modifying {slug} workflows.",
+            "validConditions": f"All {g.get('checkKey')} checks == True and live {exact_rel} matches {sha_full[:12]}",
+            "revalidateWhen": f"Revalidate when {exact_rel} or {g.get('checkKey')} source anchors change.",
+            "lastVerifiedAt": str(st.get("observedAt") or "2026-12-13")[:10],
+            "relatedIds": related_ids,
+            "keywords": list(dict.fromkeys(kws))[:16],
+            "pathPrefixes": [exact_rel],
+            "provenance": {
+                "commits": [],
+                "branches": [],
+                "reports": [exact_rel],
+                "journals": [f"agy-doc-loop:{g.get('checkKey')}"],
+                "rationaleLedgerIds": [],
+            },
+            "sourceBindings": [{"path": exact_rel, "symbol": "", "recordedSha256Prefix": sha_full[:12]}],
+            "quantitativeMetrics": [{"checksPassed": g.get("checksPassed"), "checksTotal": g.get("checksTotal")}],
+        }
+        if not _has_sensitive_text(entry):
+            out.append(entry)
+    return out
+
+
+def _candidates_fingerprint(candidates: list[dict[str, Any]]) -> str:
+    stable: list[dict[str, Any]] = []
+    for c in sorted(candidates, key=lambda x: str(x.get("id") or "")):
+        copy_c = dict(c)
+        # Exclude wall-clock-only date field if bindings & summary are identical across 30m ticks
+        copy_c.pop("lastVerifiedAt", None)
+        stable.append(copy_c)
+    blob = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def sync_verified_sources(
+    root: Path | str,
+    *,
+    catalog_path: Path | str | None = None,
+    uaw_store_path: Path | str | None = None,
+    journal_dir: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    export_feed_path: Path | str | None = None,
+    feed_max_bytes: int = 9500,
+    journal_max_scan: int = 400,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Synchronize verified UAW knowledge, closed verified work journals, and verified guide checks into the catalog."""
+    t0 = time.perf_counter()
+    base_root = Path(root).resolve()
+    st_dir = Path(state_dir).resolve() if state_dir is not None else (base_root / "var" / "auto-doc-sync")
+    pause_file = st_dir / "PAUSE"
+    if (str(os.environ.get("AWX_AUTO_DOC_SYNC_DISABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+            or pause_file.exists() or pause_file.is_symlink()):
+        return {
+            "ok": False,
+            "outcome": "paused",
+            "reason": "kill-switch-active",
+            "writes": 0,
+            "llmCalls": 0,
+            "pauseFile": str(pause_file),
+            "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    try:
+        lock_cm = _sync_file_lock(st_dir)
+    except OSError:
+        return {
+            "ok": False,
+            "outcome": "locked",
+            "reason": "sync-already-running",
+            "writes": 0,
+            "llmCalls": 0,
+            "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    try:
+        with lock_cm:
+            state_file = st_dir / "sync-state.json"
+            prev_state: dict[str, Any] = {}
+            if state_file.is_file():
+                try:
+                    prev_state = json.loads(state_file.read_text(encoding="utf-8-sig"))
+                    if not isinstance(prev_state, dict):
+                        prev_state = {}
+                except (OSError, ValueError):
+                    prev_state = {}
+
+            cat_file = catalog_path_for(base_root, catalog_path)
+            if not cat_file.is_file():
+                return {"ok": False, "outcome": "error", "reason": "catalog-missing", "writes": 0, "llmCalls": 0}
+            cat_pre_bytes = cat_file.read_bytes()
+            cat_pre_sha = hashlib.sha256(cat_pre_bytes).hexdigest()
+
+            feed_file: Path | None = None
+            feed_pre_bytes: bytes | None = None
+            feed_pre_sha: str | None = None
+            feed_clean = True
+            if export_feed_path:
+                fp = Path(export_feed_path)
+                feed_file = fp if fp.is_absolute() else (base_root / fp)
+                if feed_file.is_file():
+                    feed_pre_bytes = feed_file.read_bytes()
+                    feed_pre_sha = hashlib.sha256(feed_pre_bytes).hexdigest()
+                    feed_clean = (len(feed_pre_bytes) <= int(feed_max_bytes)) and (b"\r\n" not in feed_pre_bytes)
+                else:
+                    feed_clean = False
+
+            uaw_file = (
+                (Path(uaw_store_path) if Path(uaw_store_path).is_absolute() else (base_root / uaw_store_path))
+                if uaw_store_path is not None
+                else (base_root / "data" / "knowledge" / "uaw-accumulative-composite-knowledge.v1.json")
+            )
+            j_root = (
+                (Path(journal_dir) if Path(journal_dir).is_absolute() else (base_root / journal_dir))
+                if journal_dir is not None
+                else (base_root / "data" / "agent-handoff" / "codex-autonomy")
+            )
+
+            skipped: dict[str, int] = {}
+            uaw_candidates = _harvest_uaw_verified_entries(base_root, uaw_file, skipped)
+            jrn_candidates, new_cursor_ns, jrn_cache = _harvest_verified_journals(
+                base_root, j_root, prev_state, max_scan=journal_max_scan, skipped=skipped
+            )
+            guide_candidates = _harvest_verified_scheduled_guides(base_root, skipped)
+
+            all_candidates = [*uaw_candidates, *jrn_candidates, *guide_candidates]
+            cand_fp = _candidates_fingerprint(all_candidates)
+
+            if (not dry_run
+                    and prev_state.get("candidatesFingerprint") == cand_fp
+                    and prev_state.get("catalogSha256") == cat_pre_sha
+                    and (feed_file is None or (prev_state.get("feedSha256") == feed_pre_sha and feed_clean))):
+                return {
+                    "ok": True,
+                    "outcome": "noop_unchanged",
+                    "writes": 0,
+                    "llmCalls": 0,
+                    "candidatesFingerprint": cand_fp,
+                    "harvestedCounts": {
+                        "uawVerified": len(uaw_candidates),
+                        "verifiedJournals": len(jrn_candidates),
+                        "verifiedGuides": len(guide_candidates),
+                    },
+                    "skippedByReason": skipped,
+                    "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
+
+            doc, err = load_catalog(base_root, cat_file)
+            if err or doc is None:
+                return {"ok": False, "outcome": "error", "reason": err or "catalog-unreadable", "writes": 0, "llmCalls": 0}
+            working_doc = json.loads(json.dumps(doc))
+            for ex in working_doc["entries"]:
+                if isinstance(ex, dict):
+                    ex.pop("_idx", None)
+
+            idx_by_id = {str(e.get("id") or ""): i for i, e in enumerate(working_doc["entries"]) if isinstance(e, dict)}
+            recorded_ids: list[str] = []
+            updated_ids: list[str] = []
+            unchanged_ids: list[str] = []
+
+            for cand in all_candidates:
+                cid = str(cand["id"])
+                if cid in idx_by_id:
+                    i = idx_by_id[cid]
+                    existing = working_doc["entries"][i]
+                    merged = dict(existing)
+                    for field in (
+                        "title", "period", "domain", "validityClass", "reliabilityTier",
+                        "decision", "summary", "rationale", "reuseGuidance",
+                        "validConditions", "revalidateWhen",
+                        "memoryTypes", "relatedIds", "relations",
+                        "keywords", "pathPrefixes", "sourceBindings", "quantitativeMetrics",
+                    ):
+                        if field in cand and cand[field] not in (None, ""):
+                            merged[field] = cand[field]
+                    old_prov = dict(existing.get("provenance") or {})
+                    new_prov = cand.get("provenance") or {}
+                    for pk in ("commits", "branches", "reports", "journals", "rationaleLedgerIds"):
+                        merged_vals = list(dict.fromkeys([*(old_prov.get(pk) or []), *(new_prov.get(pk) or [])]))
+                        if merged_vals or pk in old_prov:
+                            old_prov[pk] = merged_vals
+                    merged["provenance"] = old_prov
+                    # Update lastVerifiedAt only when substantive content changed
+                    cmp_old = dict(existing)
+                    cmp_old.pop("lastVerifiedAt", None)
+                    cmp_new = dict(merged)
+                    cmp_new.pop("lastVerifiedAt", None)
+                    if cmp_old != cmp_new:
+                        merged["lastVerifiedAt"] = cand.get("lastVerifiedAt", existing.get("lastVerifiedAt", "2026-12-13"))
+                        working_doc["entries"][i] = merged
+                        updated_ids.append(cid)
+                    else:
+                        unchanged_ids.append(cid)
+                else:
+                    idx_by_id[cid] = len(working_doc["entries"])
+                    working_doc["entries"].append(cand)
+                    recorded_ids.append(cid)
+
+            cat_post_bytes = (json.dumps(working_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            if len(cat_post_bytes) > MAX_CATALOG_BYTES:
+                return {"ok": False, "outcome": "rejected", "reason": "catalog-max-bytes-exceeded", "writes": 0, "llmCalls": 0}
+
+            affected_wiki = 0
+            try:
+                try:
+                    import wiki_refresh as wr
+                except ImportError:
+                    from scripts import wiki_refresh as wr  # type: ignore
+                wiki_dir = base_root / "docs" / "wiki"
+                if wiki_dir.is_dir():
+                    affected_wiki = int(wr.refresh(base_root, wiki_dir).get("affected_count") or 0)
+            except Exception:
+                affected_wiki = 0
+
+            if dry_run:
+                return {
+                    "ok": True,
+                    "outcome": "dry_run",
+                    "writes": 0,
+                    "llmCalls": 0,
+                    "candidatesFingerprint": cand_fp,
+                    "recordedIds": recorded_ids,
+                    "updatedIds": updated_ids,
+                    "unchangedIds": unchanged_ids,
+                    "totalEntriesAfter": len(working_doc["entries"]),
+                    "harvestedCounts": {
+                        "uawVerified": len(uaw_candidates),
+                        "verifiedJournals": len(jrn_candidates),
+                        "verifiedGuides": len(guide_candidates),
+                    },
+                    "skippedByReason": skipped,
+                    "affectedWikiPages": affected_wiki,
+                    "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
+
+            sync_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + cand_fp[:10]
+            backup_dir = st_dir / "backups" / sync_id
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            (backup_dir / "catalog.preimage.json").write_bytes(cat_pre_bytes)
+            if feed_file is not None and feed_pre_bytes is not None:
+                (backup_dir / "synergy-feed.preimage.md").write_bytes(feed_pre_bytes)
+
+            writes = 0
+            if _atomic_write_bytes_if_changed(cat_file, cat_post_bytes):
+                writes += 1
+                _CATALOG_CACHE.clear()
+            val = validate_catalog(base_root, cat_file)
+            if not val.get("ok"):
+                _atomic_write_bytes_if_changed(cat_file, cat_pre_bytes)
+                _CATALOG_CACHE.clear()
+                return {
+                    "ok": False,
+                    "outcome": "rolled_back_on_validation_error",
+                    "errors": val.get("errors"),
+                    "writes": 0,
+                    "llmCalls": 0,
+                }
+
+            cat_final_bytes = cat_file.read_bytes()
+            cat_post_sha = hashlib.sha256(cat_final_bytes).hexdigest()
+
+            feed_post_sha = feed_pre_sha
+            feed_bytes_count = len(feed_pre_bytes) if feed_pre_bytes is not None else 0
+            if feed_file is not None:
+                syn = export_synergy_markdown(base_root, surface="all", max_bytes=feed_max_bytes, catalog_path=cat_file)
+                if not syn.get("ok"):
+                    _atomic_write_bytes_if_changed(cat_file, cat_pre_bytes)
+                    _CATALOG_CACHE.clear()
+                    return {"ok": False, "outcome": "error", "reason": "feed-export-failed", "writes": 0, "llmCalls": 0}
+                feed_payload = syn["markdown"].replace("\r\n", "\n").encode("utf-8")
+                if _atomic_write_bytes_if_changed(feed_file, feed_payload):
+                    writes += 1
+                feed_final = feed_file.read_bytes()
+                feed_post_sha = hashlib.sha256(feed_final).hexdigest()
+                feed_bytes_count = len(feed_final)
+
+            manifest = {
+                "schemaVersion": "awx.auto-doc-sync-backup.v1",
+                "syncId": sync_id,
+                "createdAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "candidatesFingerprint": cand_fp,
+                "catalogPath": str(cat_file),
+                "catalogPreimageSha256": cat_pre_sha,
+                "catalogPostimageSha256": cat_post_sha,
+                "feedPath": str(feed_file) if feed_file is not None else None,
+                "feedExistedBefore": feed_pre_bytes is not None,
+                "feedPreimageSha256": feed_pre_sha,
+                "feedPostimageSha256": feed_post_sha,
+                "recordedIds": recorded_ids,
+                "updatedIds": updated_ids,
+            }
+            _atomic_write_bytes_if_changed(
+                backup_dir / "manifest.json",
+                (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            )
+
+            new_state = {
+                "schemaVersion": "awx.auto-doc-sync-state.v1",
+                "updatedAtUtc": manifest["createdAtUtc"],
+                "latestSyncId": sync_id,
+                "candidatesFingerprint": cand_fp,
+                "catalogSha256": cat_post_sha,
+                "feedSha256": feed_post_sha,
+                "journalCursorMtimeNs": new_cursor_ns,
+                "harvestedJournalMap": jrn_cache,
+            }
+            _atomic_write_bytes_if_changed(
+                state_file,
+                (json.dumps(new_state, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            )
+
+            return {
+                "ok": True,
+                "outcome": "synced" if writes > 0 else "noop_unchanged",
+                "syncId": sync_id,
+                "writes": writes,
+                "llmCalls": 0,
+                "candidatesFingerprint": cand_fp,
+                "recordedIds": recorded_ids,
+                "updatedIds": updated_ids,
+                "unchangedIds": unchanged_ids,
+                "totalEntries": val.get("entryCount"),
+                "catalogSha256": cat_post_sha,
+                "feedSha256": feed_post_sha,
+                "feedBytes": feed_bytes_count,
+                "harvestedCounts": {
+                    "uawVerified": len(uaw_candidates),
+                    "verifiedJournals": len(jrn_candidates),
+                    "verifiedGuides": len(guide_candidates),
+                },
+                "skippedByReason": skipped,
+                "affectedWikiPages": affected_wiki,
+                "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "outcome": "locked" if "lock" in str(exc).lower() else "io_error",
+            "reason": type(exc).__name__,
+            "writes": 0,
+            "llmCalls": 0,
+            "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+
+def rollback_sync(
+    root: Path | str,
+    sync_id: str | None = None,
+    *,
+    state_dir: Path | str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """CAS-guarded rollback of a sync-verified generation without touching foreign post-sync edits."""
+    base_root = Path(root).resolve()
+    st_dir = Path(state_dir).resolve() if state_dir is not None else (base_root / "var" / "auto-doc-sync")
+    state_file = st_dir / "sync-state.json"
+    target_id = (sync_id or "").strip()
+    if not target_id or target_id == "latest":
+        if not state_file.is_file():
+            return {"ok": False, "outcome": "error", "reason": "sync-state-missing", "writes": 0}
+        st_doc = json.loads(state_file.read_text(encoding="utf-8-sig"))
+        target_id = str(st_doc.get("latestSyncId") or "").strip()
+    if not target_id or "/" in target_id or "\\" in target_id or ".." in target_id:
+        return {"ok": False, "outcome": "error", "reason": "invalid-sync-id", "writes": 0}
+
+    backup_dir = st_dir / "backups" / target_id
+    manifest_file = backup_dir / "manifest.json"
+    if not manifest_file.is_file():
+        return {"ok": False, "outcome": "error", "reason": "backup-manifest-missing", "syncId": target_id, "writes": 0}
+
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+    cat_file = Path(manifest["catalogPath"])
+    cat_pre_file = backup_dir / "catalog.preimage.json"
+    if not cat_file.is_file() or not cat_pre_file.is_file():
+        return {"ok": False, "outcome": "error", "reason": "catalog-or-preimage-missing", "syncId": target_id, "writes": 0}
+
+    cur_cat_sha = hashlib.sha256(cat_file.read_bytes()).hexdigest()
+    if cur_cat_sha != manifest.get("catalogPostimageSha256"):
+        return {
+            "ok": False,
+            "outcome": "blocked",
+            "reason": "foreign-postimage-changed",
+            "target": str(cat_file),
+            "syncId": target_id,
+            "writes": 0,
+        }
+
+    feed_path_str = manifest.get("feedPath")
+    feed_file = Path(feed_path_str) if feed_path_str else None
+    feed_pre_file = backup_dir / "synergy-feed.preimage.md"
+    if feed_file is not None and manifest.get("feedPostimageSha256"):
+        if not feed_file.is_file():
+            return {"ok": False, "outcome": "blocked", "reason": "foreign-postimage-changed", "target": str(feed_file), "syncId": target_id, "writes": 0}
+        cur_feed_sha = hashlib.sha256(feed_file.read_bytes()).hexdigest()
+        if cur_feed_sha != manifest.get("feedPostimageSha256"):
+            return {"ok": False, "outcome": "blocked", "reason": "foreign-postimage-changed", "target": str(feed_file), "syncId": target_id, "writes": 0}
+
+    restorable = [str(cat_file)] + ([str(feed_file)] if feed_file is not None else [])
+    if dry_run:
+        return {"ok": True, "outcome": "dry_run", "syncId": target_id, "restorableFiles": restorable, "writes": 0}
+
+    writes = 0
+    if _atomic_write_bytes_if_changed(cat_file, cat_pre_file.read_bytes()):
+        writes += 1
+    _CATALOG_CACHE.clear()
+
+    if feed_file is not None:
+        if manifest.get("feedExistedBefore") and feed_pre_file.is_file():
+            if _atomic_write_bytes_if_changed(feed_file, feed_pre_file.read_bytes()):
+                writes += 1
+        elif not manifest.get("feedExistedBefore") and feed_file.is_file():
+            feed_file.unlink()
+            writes += 1
+
+    if state_file.is_file():
+        try:
+            st_doc = json.loads(state_file.read_text(encoding="utf-8-sig"))
+            if isinstance(st_doc, dict):
+                st_doc["candidatesFingerprint"] = ""
+                st_doc["rolledBackSyncId"] = target_id
+                st_doc["catalogSha256"] = manifest.get("catalogPreimageSha256")
+                st_doc["feedSha256"] = manifest.get("feedPreimageSha256")
+                _atomic_write_bytes_if_changed(
+                    state_file,
+                    (json.dumps(st_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                )
+        except (OSError, ValueError):
+            pass
+
+    return {
+        "ok": True,
+        "outcome": "rolled_back",
+        "syncId": target_id,
+        "restoredFiles": restorable,
+        "writes": writes,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1376,7 +2315,7 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--root", default=".")
     ex.add_argument("--catalog", default=None)
     ex.add_argument("--surface", choices=("all", "gptpro", "dot", "codex-web"), default="all")
-    ex.add_argument("--max-bytes", type=int, default=12000)
+    ex.add_argument("--max-bytes", type=int, default=9500)
     ex.add_argument("--output", default="")
     ex.add_argument("--json", action="store_true")
 
@@ -1389,6 +2328,27 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--failed-approach", default="")
     g.add_argument("--path", action="append", default=[])
     g.add_argument("--json", action="store_true")
+
+    sv = sub.add_parser("sync-verified", help="Idempotently harvest verified UAW, journal, and doc-loop knowledge into catalog")
+    sv.add_argument("--root", default=".")
+    sv.add_argument("--catalog", default=None)
+    sv.add_argument("--uaw-store", default=None)
+    sv.add_argument("--journal-dir", default=None)
+    sv.add_argument("--state-dir", default=None)
+    sv.add_argument("--export-feed", default="")
+    sv.add_argument("--feed-max-bytes", type=int, default=9500)
+    sv.add_argument("--journal-max-scan", type=int, default=400)
+    sv.add_argument("--pause", action="store_true", help="Activate PAUSE kill-switch marker")
+    sv.add_argument("--resume", action="store_true", help="Clear PAUSE kill-switch marker")
+    sv.add_argument("--dry-run", action="store_true")
+    sv.add_argument("--json", action="store_true")
+
+    rb = sub.add_parser("rollback-sync", help="CAS-guarded rollback of a sync-verified generation")
+    rb.add_argument("--root", default=".")
+    rb.add_argument("--sync-id", default="latest")
+    rb.add_argument("--state-dir", default=None)
+    rb.add_argument("--dry-run", action="store_true")
+    rb.add_argument("--json", action="store_true")
     return ap
 
 
@@ -1477,12 +2437,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 2
     if args.command == "export-synergy":
         res = export_synergy_markdown(Path(args.root), surface=args.surface, max_bytes=args.max_bytes, catalog_path=args.catalog)
+        wrote = False
         if args.output and res.get("ok"):
             out_p = Path(args.output)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(res["markdown"], encoding="utf-8")
+            wrote = _atomic_write_bytes_if_changed(out_p, res["markdown"].replace("\r\n", "\n").encode("utf-8"))
         if args.json:
-            print(json.dumps({k: v for k, v in res.items() if k != "markdown"} | ({"output": args.output} if args.output else {}), ensure_ascii=False, indent=2))
+            print(json.dumps({k: v for k, v in res.items() if k != "markdown"} | ({"output": args.output, "wrote": wrote} if args.output else {}), ensure_ascii=False, indent=2))
         else:
             print(res.get("markdown") or "")
         return 0 if res.get("ok") else 2
@@ -1498,6 +2458,43 @@ def main(argv: list[str] | None = None) -> int:
         })
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["publishAllowed"] else 3
+    if args.command == "sync-verified":
+        base_root = Path(args.root).resolve()
+        st_dir = Path(args.state_dir).resolve() if args.state_dir else (base_root / "var" / "auto-doc-sync")
+        pause_file = st_dir / "PAUSE"
+        if args.pause:
+            st_dir.mkdir(parents=True, exist_ok=True)
+            pause_file.write_text("paused\n", encoding="utf-8", newline="\n")
+            res = {"ok": True, "outcome": "paused", "pauseFile": str(pause_file)}
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.resume:
+            pause_file.unlink(missing_ok=True)
+            res = {"ok": True, "outcome": "resumed", "pauseFile": str(pause_file)}
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        res = sync_verified_sources(
+            base_root,
+            catalog_path=args.catalog,
+            uaw_store_path=args.uaw_store,
+            journal_dir=args.journal_dir,
+            state_dir=st_dir,
+            export_feed_path=args.export_feed or None,
+            feed_max_bytes=args.feed_max_bytes,
+            journal_max_scan=args.journal_max_scan,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else (3 if res.get("outcome") == "paused" else 2)
+    if args.command == "rollback-sync":
+        res = rollback_sync(
+            Path(args.root),
+            args.sync_id,
+            state_dir=args.state_dir,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 2
     return 2
 
 

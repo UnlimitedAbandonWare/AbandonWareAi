@@ -158,7 +158,7 @@ def check_supervisor_owner(root, plan, manifest):
         return
     with store.lock_store.mutex():
         doc = bound_wave_state(store, payload, hashlib.sha256(plan_bytes).hexdigest(), manifest, root, commander="codex")
-        if blocked := campaign_submission_block(doc, "codex"):
+        if blocked := campaign_submission_block(doc, "codex", root=root):
             raise ValueError(blocked)
 
 
@@ -180,7 +180,9 @@ def bound_wave_state(store, plan, signature, manifest, root, *, commander):
     if bound and Path(bound) != manifest:
         raise ValueError("wave-manifest-already-bound")
     if not bound:
-        if blocked := campaign_submission_block(doc, commander):
+        blocked = campaign_submission_block(doc, commander, root=root)
+        observe_existing = blocked in {"campaign-desktop-provider-stopped", "campaign-user-stopped"}
+        if blocked and not (observe_existing and manifest.is_file()):
             raise ValueError(blocked)
         if wave.get("legacyManifest") or (not wave.get("commandManaged") and not manifest.is_file()):
             raise ValueError("campaign-wave-legacy-run-requires-reconcile")
@@ -194,17 +196,47 @@ def bound_wave_state(store, plan, signature, manifest, root, *, commander):
     return doc
 
 
-def campaign_submission_block(doc, commander):
+def campaign_submission_block(doc, commander, *, root):
+    if doc.get("status") == "STOPPED" or doc.get("cycleStage") == "USER_STOPPED":
+        return "campaign-user-stopped"
     if _pending(doc):
         return "campaign-handoff-awaiting-ack"
     if doc.get("executionOwner", "agy") != commander:
         return "campaign-commander-mismatch"
+    if commander == "agy" and _desktop_stop(doc, root):
+        return "campaign-desktop-provider-stopped"
     return ""
 
 
 def _pending(doc):
     handoff = doc.get("commandHandoff") or {}
     return handoff if handoff.get("status") == "AWAITING_ACK" else None
+
+
+def _desktop_stop(doc, root):
+    """Read the current official-client checkpoint for this exact campaign task."""
+    import work_journal as journal_store
+    from agy_dot_relay import acknowledged_resume, fast_git_anchor
+
+    task = doc["campaignId"]
+    try:
+        _, journal = journal_store.load(root, task, locked=False)
+    except (OSError, ValueError, journal_store.ck.CheckpointError):
+        return None
+    stop = journal.get("desktopInterruption")
+    if (journal.get("agent") not in ("agy", "antigravity", "antigravity_desktop")
+            or not journal.get("desktopContinuity") or not isinstance(stop, dict)
+            or stop.get("kind") not in ("QUOTA", "RATE_LIMIT") or stop.get("replay") is not False):
+        return None
+    try:
+        at = datetime.fromisoformat(stop["at"].replace("Z", "+00:00"))
+        if at.utcoffset() is None:
+            return None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if acknowledged_resume(root, journal, fast_git_anchor(root)[1]):
+        return None
+    return {"source": "desktop-stop", "taskId": task, "observedAtUtc": stop["at"], "kind": stop["kind"]}
 
 
 def _snapshot_source(doc, root):
@@ -324,6 +356,7 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
     from agy_continuous_engine import utc_now_iso
     from fleet_exec_trace import redact_obj
 
+    stop_reference = observation if isinstance(observation, dict) and observation.get("source") == "desktop-stop" else None
     observation = _observation_fields(observation)
     with store.lock_store.mutex():
         doc = store.load()
@@ -331,6 +364,12 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
         has_open_patch = any(row.get("status") == "OPEN" for row in (doc.get("patchTransactions") or {}).values())
         decision = evaluate_native_policy(observation, current_commander=owner, safe_boundary=safe_boundary and not has_open_patch,
                                           now=now, observed_now=observed_now)
+        if stop_reference is not None:
+            stop = _desktop_stop(doc, repo_root)
+            if owner != "agy" or stop is None or stop_reference != stop:
+                raise ValueError("handoff-desktop-stop-evidence-mismatch")
+            observation = stop
+            decision.update(recommendedCommander="codex", reason="desktop-provider-stop-observed")
         advised = decision["recommendedCommander"]
         pending = _pending(doc)
         if advised == owner:
@@ -361,7 +400,7 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
         handoff = {
             "from": owner, "to": advised, "campaignId": store.campaign_id, "status": "AWAITING_ACK",
             "createdAtUtc": utc_now_iso(), "reason": decision["reason"], "snapshot": snapshot,
-            "observation": observation, "oneShotObservation": observed_now and "validUntilUtc" not in observation,
+            "observation": observation, "oneShotObservation": stop_reference is not None or (observed_now and "validUntilUtc" not in observation),
         }
         handoff["id"] = hashlib.sha256(json.dumps(handoff, sort_keys=True).encode()).hexdigest()
         doc["commandHandoff"] = handoff
@@ -401,6 +440,8 @@ def acknowledge_handoff(store, handoff_id, *, receiver, receiver_ref, repo_root:
             raise ValueError("handoff-patch-unit-still-open")
         if handoff["snapshot"]["source"] != current_source:
             raise ValueError("handoff-snapshot-changed")
+        if handoff["observation"].get("source") == "desktop-stop" and _desktop_stop(doc, repo_root) != handoff["observation"]:
+            raise ValueError("handoff-desktop-stop-evidence-mismatch")
         require_current = receiver == "agy" or observation is not None or not handoff.get("oneShotObservation")
         if require_current:
             receipt = handoff["observation"] if observation is None else _observation_fields(observation)

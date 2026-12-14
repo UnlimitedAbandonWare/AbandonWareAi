@@ -71,7 +71,15 @@
   }
   function readSettings(storage) {
     const raw = storage.getItem(STORAGE_KEY);
-    return raw === null ? {} : importSettings(raw);
+    const legacy = raw === null ? {} : importSettings(raw);
+    // Only the old local preview is migrated. Explicit imports and current user choices stay intact.
+    if (legacy.executionMode === 'SELF_ASK') {
+      legacy.executionMode = 'AUTO';
+      try {
+        if (storage.getItem(STORAGE_KEY) === raw) writeSettings(storage, legacy);
+      } catch { /* use the migrated preview even if this browser disallows writes */ }
+    }
+    return legacy;
   }
   function writeSettings(storage, value) {
     const clean = validateValues(value);
@@ -181,7 +189,12 @@
         || (baseline.ownerScopeId && baseline.ownerScopeId !== observed.ownerScopeId))
       throw new Error('저장 확인 충돌 · 다시 읽어 주세요.');
     if (migrate) {
-      try { win.localStorage.removeItem(STORAGE_KEY); } catch { /* legacy copy survives a storage error */ }
+      try {
+        // A settings page may omit controls. Do not discard values that were never imported.
+        const raw = win.localStorage.getItem(STORAGE_KEY);
+        if (raw !== null && Object.entries(importSettings(raw)).every(([key, value]) => observed.overrides[key] === value)
+            && win.localStorage.getItem(STORAGE_KEY) === raw) win.localStorage.removeItem(STORAGE_KEY);
+      } catch { /* legacy copy survives a storage error */ }
     }
     return observed;
   }
@@ -195,6 +208,7 @@
 
   function installBridge(win) {
     const doc = win.document;
+    try { readSettings(win.localStorage); } catch { /* unknown or inaccessible local records stay untouched */ }
     const controls = Object.fromEntries(KEYS.map(key => {
       const element = doc.getElementById(IDS[key]);
       return [key, element?.dataset?.ownerScopeOnly === undefined ? element : null];
@@ -442,11 +456,12 @@
       baseline = null;
       if (trace) { trace.disabled = true; applyTrace(false); }
       const session = sessionIdentity();
-      let draft = null;
+      let draft = null, rawDraft = null;
       const priorScope = ownerScope?.dataset.rescueOwnerScopeId;
       if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
       try {
-        draft = JSON.parse(win.sessionStorage.getItem(CONTROL_SETTINGS_KEY) || 'null');
+        rawDraft = win.sessionStorage.getItem(CONTROL_SETTINGS_KEY);
+        draft = JSON.parse(rawDraft || 'null');
       } catch { /* malformed stored controls grant no preference override */ }
       const fresh = freshSession();
       if (fresh) { gate('loading'); message('server-loading','서버 개인 설정 확인 중'); }
@@ -459,8 +474,20 @@
         else delete controls.model.dataset.awxControlSettingsOwnerScopeId;
         const draftMatches = Boolean(value.ownerScopeId && draft?.ownerScopeId === value.ownerScopeId
           && draft.sessionId === session);
+        if (draftMatches && draft.executionMode === 'SELF_ASK' && draft.executionModePolicy !== 1) {
+          const migrated = { ...draft, executionMode: 'AUTO', executionModeEdited: false };
+          try {
+            // A choice made while awaiting the server belongs to the new page.
+            if (win.sessionStorage.getItem(CONTROL_SETTINGS_KEY) === rawDraft)
+              win.sessionStorage.setItem(CONTROL_SETTINGS_KEY, JSON.stringify(migrated));
+          } catch { /* the in-memory migration still applies when storage is unavailable */ }
+          draft = migrated;
+        }
         const userDraft = draftMatches && draft.source === 'user';
+        // Start new web conversations in AUTO. A live choice still wins over an in-flight settings read.
+        const webDefault = fresh && doc.body?.dataset.chatSurface === 'web';
         const draftExecution = userDraft && !edited.has('executionMode')
+          && !(webDefault && draft.executionMode === 'SELF_ASK' && draft.executionModeEdited !== true)
           && draft.executionModeEdited !== false && selectable(controls.executionMode, draft.executionMode);
         const restoreDraft = userDraft && !edited.size;
         if (restoreDraft) {
@@ -505,10 +532,12 @@
             controls.executionMode.dataset.executionModeEdited = 'true';
             edited.add('executionMode');
           }
-        } else if (doc.body?.dataset.chatSurface === 'web' && pending.executionMode === 'AUTO'
-            && value.sources.executionMode === 'FACTORY' && !Object.hasOwn(value.overrides, 'executionMode')) {
+        } else if (webDefault && pending.executionMode === 'SELF_ASK'
+            && ['USER', 'FACTORY'].includes(value.sources.executionMode)
+            && value.overrides.executionMode !== 'SELF_ASK') {
+          // Old pages captured their selected option even when only the RAG toggle changed.
           const initial = Array.from(controls.executionMode.options).find(option => option.defaultSelected);
-          if (initial && selectable(controls.executionMode, initial.value)) pending.executionMode = initial.value;
+          pending.executionMode = initial?.value || DEFAULTS.executionMode;
         }
         applyAvailable();
       } catch { if (ticket === generation && sessionIdentity() === session) {
@@ -599,7 +628,13 @@
           return;
         }
         const saved = await savePreferences(win,current,set);
-        if (ticket !== generation) return;
+        if (ticket !== generation) {
+          // A new chat may have read the old default. Refresh its own preferences
+          // only after a successful save and before any newer edits.
+          if (Object.hasOwn(set, 'executionMode') && freshSession() && !edited.size
+              && (!baseline || baseline.ownerScopeId === saved.ownerScopeId)) void begin();
+          return;
+        }
         saveNeedsFreshBaseline = false;
         baseline = saved;
         syncDefaultChecked(saved);

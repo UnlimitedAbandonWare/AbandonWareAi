@@ -240,11 +240,13 @@ def cmd_launch(args):
     held = {n["worker"]: n["modelBlocked"] for n in norms if n.get("modelBlocked")}
     if held:
         return 1, {"ok": False, "reason": "model_admission_hold", "held": held}
-    pre_opt = {}
+    pre_opt, deferred = {}, []
     if (b := _dyn_bridges()):
-        try: b.attach_fleet_party_opt(pre_opt, norms, args)
+        try: norms, deferred = b.partition_preflight(norms, pre_opt, args)
         except (ValueError, RuntimeError) as exc: return 1, {"ok": False, "reason": str(exc)}
-    if getattr(args, "sequential", False):
+    elif getattr(args, "preflight_reuse", False):
+        return 1, {"ok": False, "reason": "preflight_unavailable"}
+    if not norms or getattr(args, "sequential", False):
         results = [_claim_and_delegate(n, args) for n in norms]
     elif getattr(args, "no_rolling_stagger", False):
         import devin_fleet_parallel_ext as pext
@@ -254,12 +256,15 @@ def cmd_launch(args):
     pacing = router.rolling_admission_plan(
         norms, qs, max_starts=getattr(args, "rolling_max_starts", 4),
         base_window_sec=getattr(args, "rolling_window_sec", 24.0), now=0.0)
+    if deferred:
+        results = sorted(results + deferred, key=lambda row: row["index"])
     manifest = {"schema": "devin-fleet-orchestrate/v1", "createdAt": utc_now(),
                 "fleetId": fleet_id, "plan": str(args.plan),
                 "dryRun": bool(args.dry_run), "store": str(args.store),
                 "worktreeIsolation": iso, "admissionPacing": pacing,
                 "workers": [dict(r, terminal=False, accepted=None,
                                  released=False) for r in results]}
+    if "preflightReuse" in pre_opt: manifest["preflightReuse"] = pre_opt["preflightReuse"]
     mpath = args.manifest or str(MANIFEST_DIR / ("%s.json" % fleet_id))
     ok = all(r["delegated"] for r in results)
     out = {"ok": ok, "dryRun": bool(args.dry_run), "fleetId": fleet_id,

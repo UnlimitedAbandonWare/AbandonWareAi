@@ -1,6 +1,7 @@
 """V2 14-scenario stress, counterexample, trace-reuse, and multi-session synergy test suite."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -366,6 +367,222 @@ class V2StressAndCounterexampleTests(unittest.TestCase):
                 index_path=idx,
             )
             self.assertEqual(r7["classification"], "UNCONFIRMED")
+
+    def test_runtime_source_drift_invalidates_reuse_even_with_unchanged_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            idx = root / "trace.jsonl"
+            spec = {"goal": "Audit scripts/check.py and main/java/sample/Chat.java",
+                    "context": r"Compare main\resources\templates\chat-ui.html",
+                    "access": "read-only", "acceptance": ["inspect"]}
+            sources = ["scripts/check.py", "main/java/sample/Chat.java", "main/resources/templates/chat-ui.html"]
+            for rel in sources:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("baseline", encoding="utf-8")
+            report = {"status": "DONE"}
+            (root / "result.json").write_text(json.dumps(report), encoding="utf-8")
+            tri.record_verified_pass(
+                repo_root=root, spec=spec, index_path=idx,
+                job={"run_id": "runtime", "stage": "PASS", "resultDir": "result.json",
+                     "resultSha256": progress.result_digest(report)},
+            )
+            self.assertEqual("DIRECT_REUSE", tri.lookup_reusable_trace(spec, root, index_path=idx)["classification"])
+            for rel in sources[1:]:
+                with self.subTest(path=rel):
+                    (root / rel).write_text("changed", encoding="utf-8")
+                    verdict = tri.lookup_reusable_trace(spec, root, index_path=idx)
+                    self.assertEqual("REVERIFY_REQUIRED", verdict["classification"])
+                    (root / rel).write_text("baseline", encoding="utf-8")
+
+    def test_trace_checks_related_sources_once_and_ignores_unrelated_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            fixture = Path(td).resolve()
+            root = fixture / "repo"
+            sources = root / "scripts"
+            sources.mkdir(parents=True)
+            primary = sources / "primary.py"
+            corroborating = sources / "corroborating.py"
+            unrelated = sources / "unrelated.py"
+            neighbor = fixture / "neighbor.py"
+            for path in (primary, corroborating, unrelated, neighbor):
+                path.write_text(f"# fixture {path.name}\n", encoding="utf-8")
+
+            spec = {"goal": "Audit scripts/primary.py", "access": "read-only", "acceptance": ["inspect"]}
+            related = {
+                "goal": "Check scripts/primary.py and scripts/corroborating.py",
+                "acceptance": ["compare"],
+                "access": "read-only",
+            }
+            report = {"status": "DONE"}
+            result = root / "result.json"
+            result.write_text(json.dumps(report), encoding="utf-8")
+            idx = root / "trace.jsonl"
+            for run_id, receipt_spec in (("primary", spec), ("related", related), ("related-copy", related)):
+                tri.record_verified_pass(
+                    repo_root=root, spec=receipt_spec, index_path=idx,
+                    job={"run_id": run_id, "stage": "PASS", "resultDir": "result.json",
+                         "resultSha256": progress.result_digest(report)},
+                )
+            row = json.loads(idx.read_text(encoding="utf-8").splitlines()[0])
+            row.update({
+                "runId": "unrelated",
+                "goalSha256": "0" * 64,
+                "inspectedFilesSha256": {
+                    "../neighbor.py": hashlib.sha256(neighbor.read_bytes()).hexdigest(),
+                    "scripts/unrelated.py": hashlib.sha256(unrelated.read_bytes()).hexdigest(),
+                },
+            })
+            with idx.open("a", encoding="utf-8") as index:
+                index.write(json.dumps(row) + "\n")
+
+            with patch.object(tri, "_sha256_file", wraps=tri._sha256_file) as hash_file:
+                verdict = tri.lookup_reusable_trace(spec, root, index_path=idx)
+            self.assertEqual((verdict["classification"], verdict["runId"]), ("DIRECT_REUSE", "primary"))
+            reads = [call.args[0] for call in hash_file.call_args_list]
+            self.assertNotIn(neighbor, reads)
+            self.assertNotIn(unrelated, reads)
+            self.assertEqual(reads.count(primary), 1)
+            self.assertEqual(reads.count(corroborating), 1)
+            alternate = {**spec, "goal": "Review scripts/primary.py", "acceptance": ["other"]}
+            self.assertEqual(tri.lookup_reusable_trace(alternate, root, index_path=idx)["classification"],
+                             "CONDITIONAL_REUSE")
+            primary.write_text("# drift\n", encoding="utf-8")
+            self.assertEqual(tri.lookup_reusable_trace(spec, root, index_path=idx)["classification"],
+                             "REVERIFY_REQUIRED")
+
+    def test_trace_source_hashes_preserve_dot_directory_and_refuse_unsafe_paths(self):
+        invalid = (
+            "../neighbor.py", "/root/sample.py", r"C:\sample.py", "C:sample.py",
+            ".env", ".env.local", ".secrets/sample.py", "config/secrets/sample.py",
+            ".git/config", "scripts/file.py:stream", "scripts/../sample.py",
+            "scripts./sample.py",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            protected = root / ".env"
+            protected.write_text("# never hash this test fixture\n", encoding="utf-8")
+            dotted = root / ".agents" / "test_source.py"
+            dotted.parent.mkdir()
+            dotted.write_text("# permitted source\n", encoding="utf-8")
+            link = root / "linked"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(dotted.parent), str(link))
+            else:
+                link.symlink_to(dotted.parent, target_is_directory=True)
+            try:
+                spec = {"allowed_paths": [*invalid, ".agents/test_source.py", "linked/test_source.py"]}
+                original_open = Path.open
+                with patch.object(Path, "open", autospec=True, side_effect=original_open) as open_file:
+                    hashes = tri.extract_inspected_file_hashes(spec, root)
+                self.assertEqual(set(hashes), {".agents/test_source.py"})
+                self.assertEqual([call.args[0] for call in open_file.call_args_list], [dotted])
+                for path in invalid:
+                    with self.subTest(path=path):
+                        self.assertIsNone(tri._canon_rel(path))
+            finally:
+                if os.name == "nt":
+                    link.rmdir()
+
+    def test_trace_protected_source_names_allow_ordinary_token_code(self):
+        protected = (
+            "secret", ".secret", "secrets.json", ".secrets.json",
+            "credential", ".credential", "credentials.json", ".credentials.json",
+            "token", ".token", "tokens.json", ".tokens.json",
+            "auth", ".auth", "auth.json", ".auth.json", "shared.env", "shared.env.local",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in protected:
+                (scripts / name).write_text("# protected synthetic fixture", encoding="utf-8")
+            source = scripts / "test_token.py"
+            source.write_text("# ordinary source", encoding="utf-8")
+            spec = {"allowed_paths": [*(f"scripts/{name}" for name in protected), "scripts/test_token.py"]}
+            original_open = Path.open
+            with patch.object(Path, "open", autospec=True, side_effect=original_open) as open_file:
+                hashes = tri.extract_inspected_file_hashes(spec, root)
+            self.assertEqual(set(hashes), {"scripts/test_token.py"})
+            self.assertEqual([call.args[0] for call in open_file.call_args_list], [source])
+
+    def test_trace_enriches_same_run_without_replacing_original_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "scripts" / "alpha.py"
+            source.parent.mkdir()
+            source.write_text("alpha = 1", encoding="utf-8")
+            spec = {"goal": "Audit scripts/alpha.py", "acceptance": ["checks"], "access": "read-only"}
+            job = {"run_id": "fixture", "stage": "PASS"}
+
+            def record(specification, receipt):
+                return tri.record_verified_pass(repo_root=root, spec=specification, job=receipt)
+
+            record(spec, job)
+            idx = tri.default_index_path(root)
+            original = idx.read_bytes()
+            result_path = root / "out" / "result.json"
+            result_path.parent.mkdir()
+            result = {"status": "DONE"}
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            complete = {**job, "resultDir": "out", "resultSha256": progress.result_digest(result)}
+
+            mismatches = (
+                ({**spec, "context": "different"}, complete),
+                ({**spec, "allowed_paths": ["scripts/other.py"]}, complete),
+                (spec, {**complete, "resultSha256": "0" * 64}),
+            )
+            for other_spec, receipt in mismatches:
+                with self.subTest(spec=other_spec):
+                    self.assertIsNone(record(other_spec, receipt))
+                    self.assertEqual(idx.read_bytes(), original)
+
+            source.write_text("alpha = 2", encoding="utf-8")
+            self.assertIsNone(record(spec, complete))
+            self.assertEqual(idx.read_bytes(), original)
+            source.write_text("alpha = 1", encoding="utf-8")
+            record(spec, complete)
+            self.assertIsNone(record(spec, complete))
+            self.assertTrue(idx.read_bytes().startswith(original))
+            rows = [json.loads(line) for line in idx.read_bytes().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["inspectedFilesSha256"], rows[1]["inspectedFilesSha256"])
+            self.assertEqual(tri.lookup_reusable_trace(spec, root)["classification"], "DIRECT_REUSE")
+
+    def test_trace_backfill_never_uses_current_files_as_historical_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "scripts" / "alpha.py"
+            source.parent.mkdir()
+            source.write_text("alpha = 1", encoding="utf-8")
+            spec = {"worker": "d01", "goal": "Audit scripts/alpha.py", "access": "read-only"}
+            historical_hashes = tri.extract_inspected_file_hashes(spec, root)
+            source.write_text("alpha = 2", encoding="utf-8")
+            result = {"status": "DONE"}
+            result_path = root / "out" / "result.json"
+            result_path.parent.mkdir()
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({"fleetId": "fixture", "tasks": [spec]}), encoding="utf-8")
+            job = {"stage": "PASS", "run_id": "fixture", "resultDir": "out", "resultSha256": progress.result_digest(result)}
+            manifest = root / "fixture.fleet-progress.json"
+
+            def backfill(plan_digest):
+                manifest.write_text(json.dumps({
+                    "plan": str(plan), "planSha256": plan_digest, "jobs": {"d01": job},
+                }), encoding="utf-8")
+                return tri.backfill_from_manifest(manifest, root)
+
+            digest = hashlib.sha256(plan.read_bytes()).hexdigest()
+            self.assertEqual(backfill(digest), 0)
+            self.assertFalse(tri.default_index_path(root).is_file())
+            job["inspectedFilesSha256"] = historical_hashes
+            self.assertEqual(backfill("0" * 64), 0)
+            self.assertEqual(backfill(digest), 1)
+            self.assertEqual(backfill(digest), 0)
+            self.assertEqual(tri.lookup_reusable_trace(spec, root)["classification"], "REVERIFY_REQUIRED")
+            source.write_text("alpha = 1", encoding="utf-8")
+            self.assertEqual(tri.lookup_reusable_trace(spec, root)["classification"], "DIRECT_REUSE")
 
     def test_12_agy_hook_prompt_bloat_cap_and_agy_manifest_owner(self):
         with tempfile.TemporaryDirectory() as td:

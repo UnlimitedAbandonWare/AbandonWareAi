@@ -90,4 +90,37 @@ class WebResultCacheDeterminismTest {
         assertThat(scopeA.key(idA)).isEqualTo(scopeA.key(idB));
         assertThat(scopeA.key(idA)).isNotEqualTo(scopeB.key(idA));
     }
+
+    @Test
+    void scopedKeyPreservesValidV2BytesAndDistinguishesMalformedQualifiers() {
+        String owner = "a".repeat(64);
+        WebResultCache.Scope scope = WebResultCache.Scope.publicWeb(owner, 7L);
+        String identity = WebResultCache.canonicalRequestIdentity("한글 😀", "mode");
+        String material = owner + "\n7\n10:public-web\n11:unversioned\n" + identity.length() + ":" + identity;
+        assertThat(scope.key(identity)).isEqualTo("web-result:v2:" + org.apache.commons.codec.digest.DigestUtils
+                .sha256Hex(material.getBytes(java.nio.charset.StandardCharsets.UTF_16BE)));
+        assertThat(scope.key(WebResultCache.canonicalRequestIdentity("q", "m\uDC00")))
+                .isNotEqualTo(scope.key(WebResultCache.canonicalRequestIdentity("q", "m\uD800")))
+                .isNotEqualTo(scope.key(WebResultCache.canonicalRequestIdentity("q", "m\uFFFD")));
+    }
+
+    @Test
+    void canonicalRequestIdentityAndScopeKeyRejectDelimiterAndPartitionCollisions() {
+        String embeddedSep = WebResultCache.canonicalRequestIdentity("alpha\u001fbeta", "gamma");
+        String splitQualifiers = WebResultCache.canonicalRequestIdentity("alpha", "beta", "gamma");
+        assertThat(embeddedSep).isNotEqualTo(splitQualifiers);
+
+        String ownerA = "a".repeat(64);
+        String ownerB = "b".repeat(64);
+        WebResultCache.Scope base = new WebResultCache.Scope(ownerA, 7L, "graph-1", "rev-2");
+        assertThat(base.key(embeddedSep)).isNotEqualTo(base.key(splitQualifiers));
+        assertThat(base.key(splitQualifiers))
+                .isNotEqualTo(new WebResultCache.Scope(ownerB, 7L, "graph-1", "rev-2").key(splitQualifiers))
+                .isNotEqualTo(new WebResultCache.Scope(ownerA, 8L, "graph-1", "rev-2").key(splitQualifiers))
+                .isNotEqualTo(new WebResultCache.Scope(ownerA, 7L, "graph-2", "rev-2").key(splitQualifiers))
+                .isNotEqualTo(new WebResultCache.Scope(ownerA, 7L, "graph-1", "rev-3").key(splitQualifiers));
+        assertThat(base.key(WebResultCache.canonicalRequestIdentity("key\uD800")))
+                .isNotEqualTo(base.key(WebResultCache.canonicalRequestIdentity("key?")))
+                .isNotEqualTo(base.key(WebResultCache.canonicalRequestIdentity("key\uFFFD")));
+    }
 }

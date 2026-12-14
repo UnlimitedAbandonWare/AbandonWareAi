@@ -329,6 +329,25 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertEqual(lease["status"], "active")
         self.assertIsNotNone(lease["ageSeconds"])
 
+    def test_exact_owner_journal_outside_bounded_index(self):
+        self.fx.journal(self.owner_task, status="closed")
+        claim = {"leaseName": self.lease_path.parent.name, "taskId": self.owner_task}
+        with patch.object(flow, "owner_index", return_value=([claim], {}, {})), \
+                patch.object(flow, "session_status_rows", return_value=[]):
+            rows, _, _ = flow.collect_leases(self.fx.root)
+            self.assertEqual(rows[0]["ownerJournalStatus"], "closed")
+            self.assertEqual(rows[0]["status"], "finishing")
+            self.fx.journal(self.owner_task, status="in_progress")
+            rows, _, _ = flow.collect_leases(self.fx.root)
+            self.assertEqual(rows[0]["ownerJournalStatus"], "in_progress")
+            # A different journal cannot turn this live owner into a finishing one.
+            path = self.fx.root / BASE / self.owner_task / "journal.json"
+            doc = json.loads(path.read_bytes())
+            doc.update(taskId=self.my_task, status="closed")
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            rows, _, _ = flow.collect_leases(self.fx.root)
+            self.assertEqual(rows[0]["ownerJournalStatus"], "missing")
+
     def test_scan_overlaps_status_and_owner_index_without_changing_json(self):
         """Independent reads overlap while every fixture report field stays equal."""
         self.fx.lease("stale", ["target.txt"], "stale-owner", expired=True)
@@ -731,7 +750,7 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertEqual(lease["lifecycle"], "stale")
         self.assertEqual(lease["staleReason"], "stale-heartbeat-expired")
 
-    def test_reclaim_within_grace_holds(self):
+    def test_reclaim_proven_dead_within_old_grace(self):
         path, _ = self.fx.lease("fresh-expired", ["fresh.txt"],
                                 "fresh-task-000001", expired=True, proven_dead=True)
         doc = json.loads(path.read_text())
@@ -740,9 +759,9 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         path.write_text(json.dumps(doc), encoding="utf-8")
         row = last_json(run_tool(self.fx.root, "reclaim",
                                  "--targets", "fresh.txt"))
-        self.assertEqual(row["counts"]["reclaimed"], 0)
-        self.assertEqual(row["skipped"][0]["reason"], "within-grace")
-        self.assertTrue(path.is_file())
+        self.assertEqual(row["counts"]["reclaimed"], 1)
+        self.assertEqual(row["reclaimed"][0]["state"], "quarantined")
+        self.assertFalse(path.is_file())
 
     def test_reclaim_dry_run_moves_nothing(self):
         self.fx.lease("dry", ["dry.txt"], "dry-task-00000001", expired=True,
@@ -754,68 +773,22 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertTrue((self.fx.root / "__patch_drop__/source-edit-locks/"
                          "dry.lock").is_dir())
 
-    def test_unbound_expired_past_floor_is_reclaimed(self):
-        # ownerProcessId=0 leases can never yield dead-owner proof; a merged
-        # expiry far past the conservative floor is the only safe signal.
+    def test_unbound_expiry_alone_preserves_lease_in_preview_and_execution(self):
         path, _ = self.fx.lease("ancient", ["ancient.txt"], "ancient-task-0001",
                                 expired=True)
         doc = json.loads(path.read_text())
-        doc["expiresAtUtc"] = iso(NOW - timedelta(hours=48))
-        doc["expiresAt"] = doc["expiresAtUtc"]
+        doc["expiresAtUtc"] = doc["expiresAt"] = iso(NOW - timedelta(hours=48))
         path.write_text(json.dumps(doc), encoding="utf-8")
         before = path.read_bytes()
-        scan = last_json(run_tool(self.fx.root, "scan", "--targets",
-                                  "ancient.txt"))
-        lease = scan["overlappingLeases"][0]
-        self.assertEqual(lease["lifecycle"], "stale")
-        self.assertEqual(lease["ownerProcessId"], 0)
-        self.assertTrue(lease["ownerUnbound"])
-        preview = last_json(run_tool(self.fx.root, "reclaim", "--targets",
-                                     "ancient.txt", "--dry-run"))
-        self.assertEqual(preview["counts"]["reclaimed"], 1)
-        self.assertTrue(preview["reclaimed"][0].get("pending"))
-        self.assertEqual(path.read_bytes(), before)  # preview moves nothing
-        row = last_json(run_tool(self.fx.root, "reclaim", "--targets",
-                                 "ancient.txt", "--task", self.my_task))
-        self.assertEqual(row["counts"]["reclaimed"], 1)
-        rec = row["reclaimed"][0]
-        self.assertEqual(rec["state"], "quarantined")
-        self.assertEqual(rec["reason"], "owner-unbound-expired")
-        receipt = self.fx.root / rec["receipt"]
-        self.assertTrue(receipt.is_file())
-        self.assertEqual(json.loads(receipt.read_text())["state"], "quarantined")
-        self.assertFalse((self.fx.root / "__patch_drop__/source-edit-locks/"
-                          "ancient.lock").exists())
-        # quarantine preserves the lease bytes — moved, never deleted
-        moved = receipt.parent / "lease" / "lease.json"
-        self.assertEqual(moved.read_bytes(), before)
-        events = self.fx.root / "__patch_drop__/source-edit-events"
-        blob = "".join(p.read_text() for p in events.glob("*.jsonl"))
-        self.assertIn('"event": "recover"', blob)  # python json.dumps spacing
-        journal = json.loads(
-            (self.fx.root / BASE / self.my_task / "journal.json").read_text())
-        notes = [e["text"] for e in journal["events"]
-                 if e["kind"] == "lease_reclaim"]
-        self.assertTrue(any("AUTO:lease-reclaimed=" in t for t in notes))
-        rescan = last_json(run_tool(self.fx.root, "scan", "--targets",
-                                    "ancient.txt"))
-        self.assertEqual(rescan["freeTargets"], ["ancient.txt"])
-        self.assertEqual(rescan["blockedTargets"], [])
-
-    def test_unbound_expired_within_floor_is_held(self):
-        # pid0 expired only 1h: past the 120s stale grace but inside the
-        # conservative unbound floor -> stays reserved, never moved.
-        path, _ = self.fx.lease("recent-unbound", ["recent.txt"],
-                                "recent-task-0001", expired=True)
-        before = path.read_bytes()
-        row = last_json(run_tool(self.fx.root, "reclaim", "--targets",
-                                 "recent.txt"))
-        self.assertEqual(row["counts"]["reclaimed"], 0)
-        self.assertEqual(row["skipped"][0]["reason"],
-                         "unbound-within-conservative-grace")
-        self.assertEqual(path.read_bytes(), before)
-        self.assertFalse((self.fx.root / "__patch_drop__"
-                          / "source-edit-quarantine").exists())
+        scan = last_json(run_tool(self.fx.root, "scan", "--targets", "ancient.txt"))
+        self.assertEqual(scan["overlappingLeases"][0]["lifecycle"], "stale")
+        self.assertTrue(scan["overlappingLeases"][0]["ownerUnbound"])
+        for opt in (("--dry-run",), ()):
+            row = last_json(run_tool(self.fx.root, "reclaim", "--targets", "ancient.txt", *opt))
+            self.assertEqual(row["counts"]["reclaimed"], 0)
+            self.assertEqual(row["skipped"][0]["reason"], "owner-state-unverifiable")
+            self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.fx.root / "__patch_drop__/source-edit-quarantine").exists())
 
     def test_unbound_expired_with_invalid_heartbeat_is_held(self):
         # A sidecar bound to different bytes is corrupt evidence, not expiry:
@@ -852,29 +825,18 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertTrue((self.fx.root / "__patch_drop__/source-edit-locks/"
                          "hb-unbound.lock").is_dir())
 
-    def test_plan_execute_reclaims_unbound_and_proceeds(self):
-        # End-to-end: ancient pid0 stale lease blocking a goal file is
-        # quarantined by plan --execute, then the file proceeds.
+    def test_unbound_lease_holds_only_overlapping_target(self):
         path, _ = self.fx.lease("old-blocker", ["old-target.txt"],
                                 "old-task-0000001", expired=True)
         doc = json.loads(path.read_text())
-        doc["expiresAtUtc"] = iso(NOW - timedelta(days=7))
-        doc["expiresAt"] = doc["expiresAtUtc"]
+        doc["expiresAtUtc"] = doc["expiresAt"] = iso(NOW - timedelta(days=7))
         path.write_text(json.dumps(doc), encoding="utf-8")
+        before = path.read_bytes()
         row = last_json(run_tool(self.fx.root, "plan", "--execute",
-                                 "--goal-files", "old-target.txt",
-                                 "other.txt", "--task", self.my_task))
-        self.assertIn("old-target.txt", row["proceed_without"])
-        self.assertEqual(row["blocked"], [])
-        self.assertEqual(row["nextAction"], "proceed")
-        self.assertEqual(row["promptState"], "none-required")
-        reclaims = [a for a in row["auto_actions"]
-                    if a["action"] == "stale-reclaim"
-                    and a.get("state") == "quarantined"]
-        self.assertEqual(len(reclaims), 1)
-        self.assertEqual(reclaims[0]["reason"], "owner-unbound-expired")
-        self.assertFalse((self.fx.root / "__patch_drop__/source-edit-locks/"
-                          "old-blocker.lock").exists())
+                                 "--goal-files", "old-target.txt", "other.txt", "--task", self.my_task))
+        self.assertEqual(row["proceed_without"], ["other.txt"])
+        self.assertTrue(row["blocked"])
+        self.assertEqual(path.read_bytes(), before)
 
     def test_orphan_lock_needs_include_flag(self):
         lock = self.fx.root / "__patch_drop__/source-edit-locks/orphan.lock"
@@ -915,11 +877,11 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertTrue(any("AUTO:lease-reclaimed=" in e["text"]
                             for e in journal["events"]))
 
-    def test_unbound_quarantine_rejects_junction_destination(self):
+    def test_native_quarantine_rejects_junction_destination(self):
         # A junction in the quarantine destination ancestry must be held as
         # reparse-traversal before receipt write or moving the lock outside root.
         path, _ = self.fx.lease("junc-stale", ["junc.txt"],
-                                "junc-task-000001", expired=True)
+                                "junc-task-000001", expired=True, proven_dead=True)
         doc = json.loads(path.read_text())
         doc["expiresAtUtc"] = iso(NOW - timedelta(days=7))
         doc["expiresAt"] = doc["expiresAtUtc"]
@@ -939,7 +901,7 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
                                      "--targets", "junc.txt",
                                      "--task", self.my_task))
             self.assertEqual(row["counts"]["reclaimed"], 0)
-            self.assertEqual(row["skipped"][0]["reason"], "reparse-traversal")
+            self.assertEqual(row["skipped"][0]["reason"], "recovery-unavailable")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(list(Path(escape_dir).iterdir()), [])
 
@@ -1114,9 +1076,7 @@ class SessionBackedTests(unittest.TestCase):
         hb_dir = self.fx.root / "__patch_drop__" / "source-edit-heartbeats"
         self.assertTrue(any(hb_dir.glob("*.json")))
 
-    def test_abandoned_expired_lease_reclaimed_then_begin_succeeds(self):
-        # 재발 시나리오: A begin -> A 비정상 종료(end 생략) -> B가 stale 판정
-        # -> reclaim -> B가 같은 대상 begin 성공. 사용자 중개 없음.
+    def test_killed_owner_is_reclaimed_before_expiry_then_begin_succeeds(self):
         manifest = self.fx.root / "a-targets.json"
         manifest.write_text(json.dumps({"targets": [{
             "path": "other.txt",
@@ -1128,24 +1088,27 @@ class SessionBackedTests(unittest.TestCase):
                    f"& {ps_quote(SESSION)} -Root {ps_quote(self.fx.root)} -Action begin "
                    f"-Topic lane-a -OwnerId owner-a -TargetManifest {ps_quote(manifest)} "
                    "-OwnerProcessId ")
-        child_code = ("import os,subprocess,sys,json\n"
+        child_code = ("import os,subprocess,sys,json,time\n"
                       "p=subprocess.run(['powershell','-NoProfile','-NonInteractive',"
                       "'-ExecutionPolicy','Bypass','-Command',sys.argv[1]+str(os.getpid())],"
                       "capture_output=True,text=True)\n"
-                      "print(json.dumps({'code':p.returncode,'output':p.stdout+p.stderr}))")
-        child = subprocess.run([sys.executable, "-B", "-c", child_code, command],
-                               env=self.env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
-        acquired = json.loads(child.stdout)
-        self.assertEqual(acquired["code"], 0, acquired["output"])
+                      "print(json.dumps({'code':p.returncode,'output':p.stdout+p.stderr}),flush=True)\n"
+                      "time.sleep(30)")
+        with subprocess.Popen([sys.executable, "-B", "-c", child_code, command],
+                              env=self.env, stdout=subprocess.PIPE, text=True) as child:
+            try:
+                acquired = json.loads(child.stdout.readline())
+                self.assertEqual(acquired["code"], 0, acquired["output"])
+                scan = last_json(run_tool(self.fx.root, "scan", "--targets", "other.txt"))
+                self.assertEqual(scan["overlappingLeases"][0]["ownerState"], "alive")
+            finally:
+                child.kill()
+                child.wait(timeout=10)
         lease_path = (self.fx.root / "__patch_drop__/source-edit-locks/"
                       "lane-a.lock/lease.json")
         doc = json.loads(lease_path.read_text())
-        doc["expiresAtUtc"] = "2000-01-01T00:00:00Z"
-        doc["expiresAt"] = doc["expiresAtUtc"]
-        lease_path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertGreater(datetime.fromisoformat(doc["expiresAtUtc"]), datetime.now(timezone.utc))
         scan = last_json(run_tool(self.fx.root, "scan", "--targets", "other.txt"))
-        self.assertEqual(scan["overlappingLeases"][0]["lifecycle"], "stale")
         self.assertEqual(scan["overlappingLeases"][0]["ownerState"], "dead")
         row = last_json(run_tool(self.fx.root, "reclaim", "--targets", "other.txt"))
         self.assertEqual(row["counts"]["reclaimed"], 1)
@@ -1196,6 +1159,32 @@ class SessionBackedTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["recoveredCount"], 0)
         self.assertEqual(path.read_bytes(), before)
 
+    def test_returning_owner_cannot_verify_renew_or_end_same_topic_successor(self):
+        path, old_fp = self.fx.lease("same-topic", ["target.txt"], "old-task",
+                                     owner="same-name", proven_dead=True, expired=False)
+        manifest = self.fx.root / "new-targets.json"
+        target = self.fx.root / "target.txt"
+        target.write_bytes(b"existing work\n")
+        manifest.write_text(json.dumps({"targets": [{"path": "target.txt", "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}]}))
+        base = (f"& {ps_quote(SESSION)} -Root {ps_quote(self.fx.root)} -Topic same-topic "
+                "-OwnerId same-name -Action ")
+        begin = self.ps(base + f"begin -TargetManifest {ps_quote(manifest)} -OwnerProcessId {os.getpid()}; exit $LASTEXITCODE")
+        self.assertEqual(begin.returncode, 0, begin.stdout + begin.stderr)
+        new_bytes = path.read_bytes()
+        new_fp = hashlib.sha256(new_bytes).hexdigest()
+        self.assertNotEqual(new_fp, old_fp)
+        for action in ("verify", "heartbeat", "end"):
+            stale = self.ps(base + f"{action} -LeaseFingerprint {old_fp}; exit $LASTEXITCODE")
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("lease-identity-changed", stale.stdout)
+            unfenced = self.ps(base + f"{action}; exit $LASTEXITCODE")
+            self.assertNotEqual(unfenced.returncode, 0)
+            self.assertEqual(new_bytes, path.read_bytes())
+        end = self.ps(base + f"end -LeaseFingerprint {new_fp}; exit $LASTEXITCODE")
+        self.assertEqual(end.returncode, 0, end.stdout + end.stderr)
+        self.assertFalse(path.exists())
+        self.assertEqual(target.read_bytes(), b"existing work\n")
+
     def test_heartbeat_refresh_after_receipt_preparation_prevents_move(self):
         path, fingerprint = self.fx.lease("race-heartbeat", ["target.txt"],
                                           "race-hb", expired=True, proven_dead=True)
@@ -1222,48 +1211,35 @@ class SessionBackedTests(unittest.TestCase):
         self.assertTrue(heartbeat.exists())
 
 
-    def test_unbound_quarantine_finalize_error_rolls_back_move(self):
-        import lease_conflict_autoflow as flow
-        lock_path, _ = self.fx.lease("unbound-finalize-err", ["fin.txt"],
-                                     "owner-fin", expired=True)
-        doc = json.loads(lock_path.read_text(encoding="utf-8", errors="replace"))
-        doc["expiresAtUtc"] = doc["expiresAt"] = iso(NOW - timedelta(hours=25))
-        lock_path.write_text(json.dumps(doc), encoding="utf-8")
-        row = last_json(run_tool(self.fx.root, "scan", "--targets", "fin.txt"))
-        cand = row["overlappingLeases"][0]
-        calls = 0
-        real_write = flow.atomic_write
-
-        def fail_second_write(path, content):
-            nonlocal calls
-            calls += 1
-            if calls == 2 and path.name == "receipt.json":
-                raise OSError("disk full on finalize")
-            return real_write(path, content)
-
-        with patch.object(flow, "atomic_write", side_effect=fail_second_write):
-            out = flow.quarantine_stale(self.fx.root, cand, 120, NOW, True)
-        self.assertEqual(out["state"], "hold")
-        self.assertEqual(out["reason"], "recovery-finalize-failed")
-        self.assertTrue(lock_path.is_file())
-        q_root = self.fx.root / "__patch_drop__" / "source-edit-quarantine"
-        leftover = list(q_root.rglob("receipt.json")) if q_root.exists() else []
-        self.assertEqual(leftover, [])
-
-    def test_unbound_quarantine_event_write_error_keeps_quarantined(self):
-        import lease_conflict_autoflow as flow
-        lock_path, _ = self.fx.lease("unbound-event-err", ["evt.txt"],
-                                     "owner-evt", expired=True)
-        doc = json.loads(lock_path.read_text(encoding="utf-8", errors="replace"))
-        doc["expiresAtUtc"] = doc["expiresAt"] = iso(NOW - timedelta(hours=25))
-        lock_path.write_text(json.dumps(doc), encoding="utf-8")
-        row = last_json(run_tool(self.fx.root, "scan", "--targets", "evt.txt"))
-        cand = row["overlappingLeases"][0]
-        with patch.object(flow, "write_lease_event", side_effect=OSError("io")):
-            out = flow.quarantine_stale(self.fx.root, cand, 120, NOW, True)
-        self.assertEqual(out["state"], "quarantined")
-        self.assertTrue(out.get("eventWriteError"))
-        self.assertFalse(lock_path.exists())
+    def test_native_recovery_after_process_killed_after_move_is_idempotent(self):
+        path, fp = self.fx.lease("crash-recovery", ["target.txt"], "old-owner",
+                                 proven_dead=True, expired=False)
+        before = path.read_bytes()
+        patch_drop = self.fx.root / "__patch_drop__"
+        contract = ROOT / "__patch_drop__/source_edit_lease_contract.ps1"
+        code = (
+            f". {ps_quote(contract)}; "
+            "function Complete-AwxLeaseRecoveryReceipt { Stop-Process -Id $PID -Force }; "
+            f"$handle=Open-AwxCoordinationHandle -Path {ps_quote(patch_drop / '.promotion.lock')}; "
+            f"try {{ Invoke-AwxAbandonedLeaseRecovery -PatchDropDir {ps_quote(patch_drop)} }} "
+            "finally { $handle.Dispose() }"
+        )
+        killed = self.ps(code)
+        self.assertNotEqual(killed.returncode, 0)
+        self.assertFalse(path.exists())
+        quarantine = patch_drop / "source-edit-quarantine" / fp
+        receipt_path = quarantine / "receipt.json"
+        self.assertEqual(json.loads(receipt_path.read_bytes())["state"], "prepared")
+        self.assertEqual((quarantine / "lease/lease.json").read_bytes(), before)
+        command = (f"& {ps_quote(SESSION)} -Root {ps_quote(self.fx.root)} -Action recover "
+                   f"-RecoveryLockName crash-recovery.lock -LeaseFingerprint {fp} -Json; exit $LASTEXITCODE")
+        first = self.ps(command)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(json.loads(first.stdout)["recoveries"][0]["state"], "quarantined")
+        second = self.ps(command)
+        self.assertEqual(json.loads(first.stdout), json.loads(second.stdout))
+        self.assertEqual(json.loads(receipt_path.read_bytes())["state"], "quarantined")
+        self.assertEqual([quarantine], list(quarantine.parent.iterdir()))
 
     def test_unbound_invalid_heartbeat_skipped_in_dry_run_and_execute(self):
         lock_path, _ = self.fx.lease("unbound-bad-hb", ["badhb.txt"],

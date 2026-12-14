@@ -202,7 +202,7 @@ class HybridWebSearchOsoDynamicGateTest {
 
     private long allowNativeSearch() {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         return deadline;
     }
 

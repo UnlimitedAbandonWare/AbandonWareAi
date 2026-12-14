@@ -89,6 +89,7 @@ class ServiceSpec:
     start_policy: str = ""
     observe_only: bool = False
     http_path: str = ""
+    http_port: int | None = None
 
 
 _BUILTIN_DROPIN_ALIASES = frozenset({
@@ -186,6 +187,8 @@ def _dropin_launcher(raw):
 def _dropin_http(raw):
     health = raw.get("health")
     url = health.get("url") if isinstance(health, dict) else None
+    if url is None:
+        url = raw.get("healthUrl")
     if not isinstance(url, str):
         return (), ""
     try:
@@ -209,6 +212,7 @@ def _dropin_spec(raw, root, name, active_ports, builtin_names, targeted, post_bo
         return None
     http_ports, http_path = _dropin_http(raw)
     ports = _normalize_ports_tuple(raw.get("ports")) or http_ports
+    http_port = http_ports[0] if http_ports and http_ports[0] in ports else None
     raw_command, work_dir = _dropin_launcher(raw)
     conditions = raw.get("conditions") if isinstance(raw.get("conditions"), dict) else {}
     if not raw_command or conditions.get("windowless") is False:
@@ -229,11 +233,12 @@ def _dropin_spec(raw, root, name, active_ports, builtin_names, targeted, post_bo
         max_attempts = DEFAULT_MAX_ATTEMPTS
     return ServiceSpec(
         name=name, stage="bridges" if raw.get("phase") == "bridges" else "services",
-        kind="http" if http_path else "tcp" if ports else "observed", recovery="dropin-command",
+        kind="http" if http_port else "tcp" if ports else "observed", recovery="dropin-command",
         ports=ports, critical=(tier == "tier1_critical" and not observe_only), max_attempts=max_attempts,
         requires_network=bool(conditions.get("requiresNetwork")), requires_auth=bool(conditions.get("requiresAuth")),
         command=command, working_dir=_expand_project_vars(work_dir or root, root), tier=tier,
-        start_policy=start_policy, observe_only=bool(observe_only), http_path=http_path,
+        start_policy=start_policy, observe_only=bool(observe_only),
+        http_path=http_path if http_port else "", http_port=http_port,
     )
 
 
@@ -1452,10 +1457,17 @@ def probe_telegram(root, runner):
 def probe_spec(spec, context):
     timeout = context.get("probe_timeout", 0.75)
     if spec.kind == "http":
-        code = loopback_http_status(spec.ports[0], spec.http_path, timeout=timeout)
+        deadline = monotonic() + timeout
+        http_port = spec.http_port or spec.ports[0]
+        code = loopback_http_status(http_port, spec.http_path, timeout=timeout)
         result = {"status": "healthy" if code == 200 else "down", "detail": "loopbackHttp=%s" % code}
         if code in FATAL_HTTP_CODES:
             result["fatalReason"] = "http_%d" % code
+        if code == 200 and spec.http_port:
+            missing = [port for port in spec.ports if port != http_port
+                       and not tcp_open(port, timeout=max(0, deadline - monotonic()))]
+            if missing:
+                result.update(status="down", detail="loopbackHttp=200 closedPorts=%s" % missing)
         return result
     if spec.kind == "tcp":
         deadline = monotonic() + timeout

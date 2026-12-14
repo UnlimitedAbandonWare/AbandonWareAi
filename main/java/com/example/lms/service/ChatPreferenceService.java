@@ -19,6 +19,7 @@ public class ChatPreferenceService {
             "(?iu)^(기억해|기억 불러와|기억 지워|remember|recall|forget)\\h*[:：]\\h*"
                     + "([\\p{L}\\p{N}][\\p{L}\\p{N} _-]{0,39})(?:\\h*=\\h*([\\p{L}\\p{N} .,_-]{1,160}))?$");
     private static final String OWNER_MEMORY = "chatOwnerMemory";
+    private static final String EXECUTION_POLICY = "chatExecutionPolicy";
     private static final int OWNER_MEMORY_LIMIT = 20;
     public static final Set<String> KEYS = Set.of("model", "modelSelectionMode", "executionMode", "temperature", "topP",
             "frequencyPenalty", "presencePenalty", "maxTokens", "useRag", "useWebSearch", "googleSearchRescueEnabled", "searchMode", "ragAnswerPolicy",
@@ -97,6 +98,11 @@ public class ChatPreferenceService {
         catch (Exception invalid) { throw new IllegalStateException("preferences_document_invalid"); }
     }
     @SuppressWarnings("unchecked")
+    static boolean legacyAdditionalSearch(Map<String, Object> document, Map<String, Object> overrides) {
+        return "SELF_ASK".equals(overrides.get("executionMode"))
+                && !Boolean.TRUE.equals(document.get(EXECUTION_POLICY));
+    }
+
     private State state(Map<String, Object> document) {
         if (!document.containsKey("chatDefaults")) return new State(Map.of(), 0, null);
         if (!(document.get("chatDefaults") instanceof Map<?, ?> namespace)
@@ -105,6 +111,12 @@ public class ChatPreferenceService {
                 || !(namespace.get("overrides") instanceof Map<?, ?> values))
             throw new IllegalStateException("preferences_document_invalid");
         Map<String, Object> clean = validate((Map<String, Object>) values);
+        // Reads may race the boot scan. A pre-cutover hash must never revive the old override.
+        if (legacyAdditionalSearch(document, clean)) {
+            var projected = new TreeMap<>(clean);
+            projected.put("executionMode", "AUTO");
+            clean = Map.copyOf(projected);
+        }
         return new State(clean, revision.longValue(), hash(clean));
     }
     public State patch(String owner, Map<String, Object> set, List<String> unset, long revision, String expectedHash) {
@@ -121,6 +133,7 @@ public class ChatPreferenceService {
                 Map<String, Object> next = new TreeMap<>(current.overrides());
                 next.putAll(valid); removed.forEach(next::remove);
                 validate(next); // Combined sparse values must be valid before the update commits.
+                if ("SELF_ASK".equals(valid.get("executionMode"))) document.put(EXECUTION_POLICY, true);
                 document.put("chatDefaults", Map.of("schemaVersion", 1, "revision", Math.addExact(revision, 1), "overrides", next));
                 String json = encode(document);
                 if (row == null) {

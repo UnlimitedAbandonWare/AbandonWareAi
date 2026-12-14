@@ -20,6 +20,32 @@ class SelfAskEvidenceConflictTest {
     }
 
     @Test
+    void definitionSearchNeedsAnAttributableSubjectMatchRatherThanJustAnExplanationCue() {
+        String question = "광합성의 원리를 쉽게 설명해줘";
+        var unrelated = passage("wrong", "증기기관의 원리를 쉽게 설명해줘. 수증기가 피스톤을 밀어낸다.");
+        var relevant = passage("biology", "광합성은 빛 에너지를 화학 에너지로 바꾸는 과정이다.");
+        assertTrue(SelfAskSearchBudget.needsExpansion(question, List.of()));
+        assertTrue(SelfAskSearchBudget.needsExpansion(question, List.of(unrelated)));
+        assertTrue(SelfAskSearchBudget.needsExpansion(question, List.of(Content.from("광합성은 빛을 이용한다."))));
+        assertFalse(SelfAskSearchBudget.needsExpansion(question, List.of(unrelated, relevant)));
+        assertTrue(SelfAskSearchBudget.needsExpansion("What is memoization?", List.of(
+                passage("other", "What is a cache?"))));
+        assertFalse(SelfAskSearchBudget.needsExpansion("What is memoization?", List.of(
+                passage("cs", "Memoization caches previous function results."))));
+        assertFalse(SelfAskSearchBudget.needsExpansion("안녕하세요", List.of()));
+    }
+
+    @Test
+    void explanationBoilerplateAloneCannotSatisfyDefinitionCoverage() {
+        var unrelated = passage("unrelated", "How does a pump work? The mechanism of a pump. 펌프의 작동 원리.");
+        for (String question : List.of("Explain the mechanism of memoization",
+                "How does memoization work?", "광합성의 작동 원리")) {
+            assertTrue(SelfAskSearchBudget.needsExpansion(question, List.of(unrelated)), question);
+        }
+        assertFalse(SelfAskSearchBudget.needsExpansion("외부 검색 없이 광합성의 원리를 알려줘", List.of()));
+    }
+
+    @Test
     void comparableCitationsWithAConflictingValueKeepTheExistingSearchGapOpen() {
         String query = "What is the official QuartzRelay threshold?";
         var manual = passage("manual", "QuartzRelay threshold is 14 units.");

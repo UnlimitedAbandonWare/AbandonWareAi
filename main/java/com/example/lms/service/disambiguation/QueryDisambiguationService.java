@@ -815,8 +815,31 @@ public class QueryDisambiguationService {
 
         if (!definitional) return false;
 
-        // Conservative: only skip for short queries. Longer queries often contain context.
+        // First-turn queries without anaphoric back-references carry no prior context to disambiguate;
+        // skipping the 2.5s auxiliary LLM hop up to 120 chars prevents blank/timeout DISAMBIG_FALLBACK spam.
+        boolean hasHistory = history != null && !history.isEmpty();
+        if (!hasHistory && !containsAnaphoricReferenceHint(lower)) {
+            return q.length() <= 120;
+        }
+        // Conservative: when conversation history or anaphora is present, only skip for short queries.
         return q.length() <= 40;
+    }
+
+    private static boolean containsAnaphoricReferenceHint(String lower) {
+        if (lower == null || lower.isBlank()) {
+            return false;
+        }
+        return lower.startsWith("그 ")
+                || lower.contains(" 그 ")
+                || lower.contains("이거")
+                || lower.contains("저거")
+                || lower.contains("해당 ")
+                || lower.contains("위에서")
+                || lower.contains("방금 ")
+                || lower.contains("둘 중")
+                || lower.contains(" this ")
+                || lower.contains(" that ")
+                || lower.contains(" those ");
     }
 
     private boolean shouldSkipLlmForDiagnosticSmokeQuery(String query, List<String> history) {

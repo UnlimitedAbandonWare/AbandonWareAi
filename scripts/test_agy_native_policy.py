@@ -36,6 +36,57 @@ def observation(**changes):
 
 
 class NativePolicyTests(unittest.TestCase):
+    def test_current_neon_hook_freezes_only_bound_campaign_with_valid_usage(self):
+        import agy_continuous_engine as ace
+
+        cases = {
+            "no-usage": (None, None),
+            "expired-usage": (observation(validUntilUtc="2026-12-07T02:15:00Z", weeklyRemainingPct=0), None),
+            "current-usage": (observation(weeklyRemainingPct=44, observedModel="gemini-4-carbon"), 44),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            campaigns_root = root / "data/agent-handoff/agy-campaigns"
+            stores = {name: ace.CampaignStore(name, campaigns_root=campaigns_root) for name in (*cases, "unrelated")}
+            event = {
+                "workspacePaths": [str(root)],
+                "conversationId": "fixture-neon-hook",
+                "selectedModel": "gemini-4-carbon",
+                "modelName": "gemini-4-neon-high",
+                "lastUserInput": "Review the campaign",
+                "invocationNum": 0,
+            }
+            with (
+                patch.object(ace, "current_head", return_value="a" * 40),
+                patch.object(agy_fleet_hook, "ROOT", root),
+                patch.object(agy_fleet_hook, "evaluate_native_policy", partial(evaluate_native_policy, now=NOW)),
+            ):
+                for store in stores.values():
+                    ace.init_campaign(
+                        store, goal="Test campaign binding", acceptance=["Inspect the handoff"],
+                        initial_tasks=[{"worker": "fixture", "access": "read-only", "goal": "Inspect",
+                                        "acceptance": ["Receipt examined"]}], repo_root=root,
+                    )
+                agy_fleet_hook.managed_pre(root, dict(event, selectedModel=None, modelName="auto"))
+                agy_fleet_hook.managed_pre(root, event)
+                for store in stores.values():
+                    self.assertFalse(store.load().get("commandHandoff"))
+                for name, (usage, expected_pct) in cases.items():
+                    with self.subTest(name=name):
+                        response = agy_fleet_hook.managed_pre(root, dict(
+                            event, campaignId=name, conversationId=f"fixture-{name}", nativeUsageObservation=usage,
+                        ))
+                        self.assertIn("AWAITING_ACK", response["injectSteps"][0]["ephemeralMessage"])
+                        document = stores[name].load()
+                        handoff = document["commandHandoff"]
+                        self.assertEqual(document["executionOwner"], "agy")
+                        self.assertEqual(handoff["status"], "AWAITING_ACK")
+                        self.assertEqual(handoff["reason"], "neon_excluded_codex_takeover")
+                        self.assertEqual(handoff["observation"]["selectedModel"], "gemini-4-carbon")
+                        self.assertEqual(handoff["observation"]["observedModel"], "excluded:neon")
+                        self.assertEqual(handoff["observation"].get("weeklyRemainingPct"), expected_pct)
+                self.assertFalse(stores["unrelated"].load().get("commandHandoff"))
+
     def test_default_carbon_and_scoped_hydrogen(self):
         default = evaluate_native_policy(now=NOW)
         self.assertEqual(default["recommendedCommander"], "agy")

@@ -167,7 +167,8 @@ def audit_dropin_manifests(root: Path = REPO_ROOT) -> dict[str, Any]:
                 elif isinstance(doc.get("hubs"), list):
                     items = [x for x in doc["hubs"] if isinstance(x, dict)]
                 elif isinstance(doc.get("endpoints"), list):
-                    items = [dict(x, tier=doc.get("tier")) for x in doc["endpoints"] if isinstance(x, dict)]
+                    items = [dict(x, tier=x.get("tier", doc.get("tier")))
+                             for x in doc["endpoints"] if isinstance(x, dict)]
                 elif doc.get("id") or doc.get("name"):
                     items = [doc]
             for item in items:
@@ -189,11 +190,21 @@ def audit_dropin_manifests(root: Path = REPO_ROOT) -> dict[str, Any]:
                     agy_violations.append(f"{sid}@{rel}")
 
     port_collisions = {str(port): owners for port, owners in sorted(port_owners.items()) if len(owners) > 1}
+    # Rule-breaker's neutral branch reuses a ready Ollama listener; its launcher starts one only when vacant.
+    known_shared_owners = {
+        "Ollama-11438@configs/post-boot.d/ollama.json",
+        "rule-breaker@configs/post-boot.d/rule-breaker.json",
+    }
+    shared_ports = {}
+    owners = port_collisions.get("11438", [])
+    if len(owners) == 2 and set(owners) == known_shared_owners and "Ollama-11438" in on_demand:
+        shared_ports["11438"] = port_collisions.pop("11438")
     duplicate_ids = {sid: locs for sid, locs in sorted(service_locations.items()) if len(locs) > 1}
     return {
         "alwaysOnDropins": sorted(set(always_on)),
         "onDemandDropins": sorted(set(on_demand)),
         "portCollisions": port_collisions,
+        "sharedPortDeclarations": shared_ports,
         "duplicateServiceDeclarations": duplicate_ids,
         "antigravityHeadlessSpawnViolations": agy_violations,
         "accountProtectionCompliant": len(agy_violations) == 0,

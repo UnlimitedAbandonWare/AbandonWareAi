@@ -16,7 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 import checkpoint_doctor as doctor
 import codex_work_checkpoint as ck
 
-CLEANUP_HELPER = Path(ck.__file__).resolve().parents[1] / ".agents/skills/demo1-completed-directive-cleanup/scripts/cleanup_completed_directives.ps1"
+CLEANUP_HELPER = Path(".agents/skills/demo1-completed-directive-cleanup/scripts/cleanup_completed_directives.ps1")
 
 
 class ContinuityDeliveryTest(unittest.TestCase):
@@ -458,8 +458,7 @@ class ContinuityDeliveryTest(unittest.TestCase):
             doctor.write_contract(self.state, self.contract, expected_revision=0)
         self.assertEqual(before, self.state.read_bytes())
 
-    @unittest.skipUnless(CLEANUP_HELPER.is_file(),
-                         "cleanup helper ps1 is not present in this checkout")
+    @unittest.skipUnless(os.name == "nt", "Windows cleanup subprocess contract")
     def test_finalization_lock_and_postimage_check_reject_concurrent_state_change(self):
         self.save()
         run = self.state.parent / "cycle-race"
@@ -477,8 +476,21 @@ class ContinuityDeliveryTest(unittest.TestCase):
             self.state.write_text("continuity: " + json.dumps(new))
             return SimpleNamespace(stdout=b"{}")
         state = {"status": "verified", "postimages": {"report.txt": self.sha}}
-        with patch.object(ck.subprocess, "run", side_effect=racing_helper):
+        helper = self.root / CLEANUP_HELPER
+        with patch.object(ck, "__file__", str(self.root / "scripts/codex_work_checkpoint.py")), \
+                patch.object(ck.subprocess, "run", side_effect=racing_helper) as invoke:
+            absent = copy.deepcopy(state)
+            ck.completion_cleanup(self.root, run, {"decision": {"goalId": self.task}}, absent)
+            invoke.assert_not_called()
+            self.assertEqual("cleanup-helper-missing", absent["completionCleanup"]["reason"])
+            self.assertEqual("verified", absent["status"])
+            self.assertNotEqual("completed", absent.get("taskStatus"))
+            helper.parent.mkdir(parents=True)
+            helper.touch()  # Only path discovery is real. The helper is never executed.
             ck.completion_cleanup(self.root, run, {"decision": {"goalId": self.task}}, state)
+            invoke.assert_called_once()
+            argv = invoke.call_args.args[0]
+            self.assertEqual(helper, Path(argv[argv.index("-File") + 1]))
         self.assertEqual("cleanup-continuity-state-changed", state["completionCleanup"]["reason"])
         self.assertEqual("verified", state["status"])
         self.assertNotEqual("completed", state.get("taskStatus"))
@@ -637,6 +649,30 @@ class RequestContractTest(unittest.TestCase):
             self.assertEqual(2, result.returncode, result.stderr)
             self.assertEqual("REJECTED", json.loads(result.stdout)["status"])
             self.assertEqual(body, source.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory reparse point")
+    def test_cli_rejects_parent_junction_before_target_read(self):
+        import _winapi
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            real, alias = root / "real", root / "junction"
+            real.mkdir()
+            source = real / "request.json"
+            body = json.dumps(self.contract()).encode("utf-8")
+            source.write_bytes(body)
+            _winapi.CreateJunction(str(real), str(alias))
+            linked = alias / source.name
+            self.assertEqual(0xA0000003, alias.lstat().st_reparse_tag)
+            with patch.object(Path, "open", side_effect=AssertionError("unexpected target read")) as opened:
+                with self.assertRaisesRegex(ValueError, "delivery-path-protected"):
+                    doctor.file_digest(linked)
+                opened.assert_not_called()
+            for path, code, status in ((source, 0, "READY"), (linked, 2, "REJECTED")):
+                result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "checkpoint_doctor.py"),
+                    "--request-contract", str(path), "--root", str(root)], capture_output=True, text=True)
+                self.assertEqual(code, result.returncode, result.stderr)
+                self.assertEqual(status, json.loads(result.stdout)["status"])
+            self.assertEqual(body, source.read_bytes())
 
     def test_cli_input_link_is_rejected_before_target_read(self):
         with tempfile.TemporaryDirectory() as folder:

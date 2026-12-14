@@ -2,6 +2,7 @@ package com.example.lms.search.provider;
 
 import com.example.lms.service.guard.PIISanitizer;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.service.rag.fusion.UrlCanonicalKey;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.util.HtmlTextUtil;
@@ -32,6 +33,7 @@ final class CodexWebSearchEvents {
     static Result parse(String output, int limit) {
         var sources = new LinkedHashMap<String, String>();
         var completed = new HashSet<String>();
+        var lookupHashes = new HashSet<String>();
         String executedQuery = "";
         String summary = "";
         JsonNode usage = null;
@@ -55,7 +57,11 @@ final class CodexWebSearchEvents {
                     if ("agent_message".equals(itemType)) summary = clean(item.path("text").asText(), 1_000);
                     if ("web_search".equals(itemType) && item.path("id").isTextual()
                             && !item.path("id").asText().isBlank() && completed.add(item.path("id").asText())) {
-                        if (executedQuery.isBlank()) executedQuery = item.path("query").asText("");
+                        String lookup = item.path("query").textValue();
+                        if (lookup != null && !lookup.isBlank()) {
+                            if (executedQuery.isBlank()) executedQuery = lookup;
+                            lookupHashes.add(SelfAskSearchBudget.queryHash(lookup));
+                        }
                         addSources(item.path("results"), sources, limit);
                     }
                 }
@@ -68,7 +74,7 @@ final class CodexWebSearchEvents {
         return new Result(List.copyOf(sources.values()), completed.size(), outcome, summary,
                 executedQuery.isBlank() ? null : SafeRedactor.hashValue(executedQuery), executedQuery.length(),
                 tokenCount(usage.path("input_tokens")), tokenCount(usage.path("output_tokens")),
-                tokenCount(usage.path("cached_input_tokens")));
+                tokenCount(usage.path("cached_input_tokens")), Set.copyOf(lookupHashes));
     }
 
     private static JsonNode readEvent(String line) throws IOException {
@@ -165,7 +171,14 @@ final class CodexWebSearchEvents {
     }
 
     record Result(List<String> snippets, int completedCount, String outcome, String summary, String queryHash,
-            int queryLength, Integer inputTokens, Integer outputTokens, Integer cachedInputTokens) {
+            int queryLength, Integer inputTokens, Integer outputTokens, Integer cachedInputTokens,
+            Set<String> lookupHashes) {
+        Result(List<String> snippets, int completedCount, String outcome, String summary, String queryHash,
+                int queryLength, Integer inputTokens, Integer outputTokens, Integer cachedInputTokens) {
+            this(snippets, completedCount, outcome, summary, queryHash, queryLength, inputTokens, outputTokens,
+                    cachedInputTokens, Set.of());
+        }
+
         static Result empty(String outcome) {
             return new Result(List.of(), 0, outcome, "", null, 0, null, null, null);
         }

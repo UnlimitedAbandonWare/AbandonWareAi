@@ -203,16 +203,25 @@ def _trace(root: Path, action: str, **fields) -> None:
         row.update({key: value for key, value in fields.items()
                     if value is not None})
         line = json.dumps(row, ensure_ascii=True)
-        try:
-            if path.stat().st_size > _TRACE_MAX_BYTES:
-                kept = path.read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()[-_TRACE_KEEP_LINES:]
-                path.write_text("\n".join(kept) + "\n", encoding="utf-8")
-        except OSError:
-            pass
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        from owned_file_lock import owned_file_lock
+        # Keep append and rotation under the same guard. Otherwise a concurrent
+        # append between tail selection and replace can disappear.
+        with owned_file_lock(path.with_suffix(".jsonl.lock"), timeout=1, poll=0.01):
+            try:
+                if path.stat().st_size > _TRACE_MAX_BYTES:
+                    kept = path.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()[-_TRACE_KEEP_LINES:]
+                    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+                    try:
+                        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                        os.replace(tmp, path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
     except Exception:
         pass
 

@@ -44,6 +44,33 @@ def install_ticker(sub_root):
 
 
 class TickerHealthTests(unittest.TestCase):
+    def test_eye_respects_clean_idle_busy_queue_and_pid_reuse(self):
+        from scripts.orch.eye import state_classifier as eye
+
+        def check():
+            info = eye._read_devin_sub_summary(self.tools / "other")
+            actions = eye._build_directives({}, [], info, {})
+            return info, {a["action"] for a in actions}
+
+        with patch.dict(os.environ, {"DEVIN_SUB_ROOT": str(self.sub)}):
+            self.write_index()
+            idle, actions = check()
+            self.assertFalse(idle["tickerAlive"])
+            self.assertNotIn("CHECK_DEVIN_SUB_TICKER", actions)
+            self.write_run("PENDING")
+            self.assertIn("CHECK_DEVIN_SUB_TICKER", check()[1])
+            write_receipt(self.runtime, {**current_ticker(), "startTicks": 123})
+            with patch.object(ensure, "_pid_alive_fast", side_effect=[True, False]) as probe:
+                stale, actions = check()
+                probe.assert_called_with(os.getpid(), expected_start_ticks=123)
+                self.assertFalse(stale["tickerAlive"])
+                self.assertIn("CHECK_DEVIN_SUB_TICKER", actions)
+            with patch.object(ensure, "_pid_alive_fast", return_value=True):
+                live, actions = check()
+                self.assertTrue(live["tickerAlive"])
+                self.assertEqual(live["tickerPid"], os.getpid())
+                self.assertNotIn("CHECK_DEVIN_SUB_TICKER", actions)
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)

@@ -279,6 +279,26 @@ def _campaign_dispatch_from_selector(selector: str) -> dict[str, Any] | None:
         return {"ok": False, "error": f"campaign_unavailable:{type(exc).__name__}"}
 
 
+def _campaign_cockpit(packet: dict[str, Any]) -> dict[str, Any]:
+    """Keep ownership, stop and handoff decisions intact. The full pulse remains available."""
+    if _wire_bytes(packet) < COCKPIT_MAX_BYTES:
+        return packet
+    compact = {**packet, "truncated": True}
+    for section, optional in (
+        ("compactionCard", ("remainingAcceptance", "protectedCodexPaths", "remainingTasks")),
+        ("termination", ("nextReadyIds",)),
+        ("compactionCard", ("stageCounts", "schema", "campaignId", "recommendedAction")),
+    ):
+        detail = compact.get(section)
+        if isinstance(detail, dict):
+            compact[section] = {k: v for k, v in detail.items() if k not in optional}
+            if _wire_bytes(compact) < COCKPIT_MAX_BYTES:
+                return compact
+    # Never truncate a control field into a different, apparently valid instruction.
+    return {"ok": False, "error": "campaign_cockpit_overflow",
+            "campaignId": str(packet.get("campaignId", ""))[:80]}
+
+
 def _mutual_vision_dispatch_from_selector(
     selector: str, target_paths: str = "", cap_bytes: int = 1360,
 ) -> dict[str, Any] | None:
@@ -311,7 +331,7 @@ def agy_turn_cockpit(focus: str = "", target_paths: str = "", check_live: bool =
         return vis_res
     camp_res = _campaign_dispatch_from_selector(focus)
     if camp_res is not None:
-        return camp_res
+        return _campaign_cockpit(camp_res)
     eye_res = _eye_dispatch_from_selector(focus, check_live=check_live, cap_bytes=COCKPIT_MAX_BYTES - 40)
     if eye_res is not None:
         return eye_res

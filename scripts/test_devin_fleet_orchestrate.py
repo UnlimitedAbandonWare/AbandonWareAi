@@ -82,6 +82,49 @@ class ValidatePlanTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["taskCount"], 2)
 class LaunchTests(unittest.TestCase):
+    def test_interrupted_session_does_not_resubmit_original_plan(self):
+        from scripts.orch import devin_session_hub as hub
+        from scripts.orch.dyn import bridges
+        task = dict(VALID, worker="w0", index=0)
+        decision = dict(decision="RESUME_OR_CONTINUATION", existingRunId=RID_A,
+                        spawnNewSession=True, continuation={"replacesRunId": RID_A})
+        args = mock.Mock(preflight_reuse=True, role_catalog=None, party_optimize=False, jev_mode="off")
+        options = {}
+        with mock.patch.object(hub, "preflight_dispatch", return_value=decision):
+            ready, deferred = bridges.partition_preflight([task], options, args)
+        self.assertFalse(ready)
+        self.assertEqual(deferred[0]["existingRunId"], RID_A)
+        self.assertIsNone(deferred[0]["run_id"])
+        self.assertEqual(options["preflightReuse"]["reusableOrInFlight"], 1)
+
+    def test_preflight_blocks_claim_and_preserves_existing_id_without_adopting_it(self):
+        from scripts.orch import devin_session_hub as hub
+        decisions = [
+            dict(decision="REUSE_VERIFIED_ARTIFACT", existingRunId=RID_A, spawnNewSession=False),
+            dict(decision="BLOCK_FORBIDDEN_CONFLICT", spawnNewSession=False),
+            dict(decision="DISPATCH_RESIDUAL", spawnNewSession=True),
+        ]
+        pc, ps, claims, subs = self._patch(run_id="residual")
+        with pc, ps, tempfile.TemporaryDirectory() as td, mock.patch.object(
+                hub, "preflight_dispatch", side_effect=decisions):
+            tasks = [dict(VALID, title=title, allowed_paths=["scripts/" + title + ".py"])
+                     for title in ("existing", "conflict")]
+            tasks.append(dict(VALID, title="independent", access="read-only", allowed_paths=[]))
+            plan = write_plan(td, tasks)
+            path = Path(td) / "manifest.json"
+            code, out = run_cli(["launch", "--plan", str(plan), "--preflight-reuse",
+                                 "--manifest", str(path), "--sequential"])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(len(subs), 1)
+            self.assertFalse(any("scripts/conflict.py" in str(c) or "scripts/existing.py" in str(c)
+                                 for c in claims))
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["preflightReuse"], out["preflightReuse"])
+            self.assertEqual(doc["workers"][0]["existingRunId"], RID_A)
+            self.assertIsNone(doc["workers"][0]["accepted"])
+            self.assertEqual(doc["workers"][1]["reason"], "BLOCK_FORBIDDEN_CONFLICT")
+            self.assertTrue(doc["workers"][2]["delegated"])
+
     def _patch(self, claim_status="claimed", run_id=RID_A):
         claims = []
         def fake_proc(argv, timeout=180):

@@ -319,21 +319,27 @@ def route_task(
         and (spec.difficulty == "low" or _SIMPLE_CLASS_RE.match(spec.task_class or ""))
     )
 
+    is_wide_edit = spec.access == "edit" and len(spec.allowed_paths or []) >= 4
     if is_protected_edit:
         preferred_order = ["sol", "grok", "junie", "devin"]
         base_reason = "protected_edit_scope_sol_only"
-    elif is_complex:
+    elif is_complex or is_wide_edit:
         preferred_order = ["sol", "devin", "grok", "junie"]
-        base_reason = "complex_design_or_verification"
+        base_reason = "wide_multi_file_scope_sol_lead" if (is_wide_edit and not is_complex) else "complex_design_or_verification"
     elif is_simple:
-        # Distribute simple independent work when Devin has low/zero headroom or Grok/Junie have free capacity.
+        # Distribute simple independent work when Devin has low/zero headroom and Grok is actually healthy.
         devin_snap = snaps.get("devin")
-        if devin_snap and devin_snap.headroom >= 2:
-            preferred_order = ["devin", "grok", "junie", "sol"]
+        grok_snap = snaps.get("grok")
+        grok_ready = bool(grok_snap and grok_snap.healthy and not grok_snap.in_cooldown and not grok_snap.auth_blocked and grok_snap.headroom > 0)
+        if devin_snap and (devin_snap.headroom >= 2 or (devin_snap.headroom >= 1 and not grok_ready)):
+            preferred_order = ["devin", "grok", "sol", "junie"] if spec.access == "edit" else ["devin", "grok", "junie", "sol"]
             base_reason = "devin_healthy_simple_task"
-        else:
+        elif grok_ready:
             preferred_order = ["grok", "devin", "junie", "sol"]
             base_reason = "distribute_simple_work_by_headroom"
+        else:
+            preferred_order = ["devin", "sol", "junie", "grok"] if spec.access == "edit" else ["devin", "junie", "sol", "grok"]
+            base_reason = "sol_or_junie_when_devin_and_grok_unavailable"
     else:
         preferred_order = ["devin", "grok", "sol", "junie"]
         base_reason = "devin_primary_when_available"

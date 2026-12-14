@@ -187,6 +187,7 @@ final class ChatSessionDetailResponseBuilder {
         if (meta != null && !meta.isBlank()) {
             try {
                 savedSettings = objectMapper.readValue(meta, Map.class);
+                ChatSessionMetaMerger.normalizeExecutionMode(savedSettings);
             } catch (Exception e) {
                 log.warn("Failed to parse session_meta for session {}: errorHash={} errorLength={}",
                         SafeRedactor.hashValue(String.valueOf(session.getId())),

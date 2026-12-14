@@ -66,6 +66,11 @@ public class RagEvidenceAttributionService {
     private static final Pattern COMPARISON_QUERY = Pattern.compile(
             "비교|대조|차이|및|말고|빼고|제외|비공식|\\b(?:and|versus|vs|compare|contrast|unofficial)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern MARKER_PATTERN = Pattern.compile("\\[([WVD])(\\d+)]");
+    private static final Pattern CODE_OR_ESCAPED_MARKER_SPAN = Pattern.compile(
+            "(?ms)^ {0,3}(`{3,}|~{3,})[^\\r\\n]*\\R[\\s\\S]*?^ {0,3}\\1[`~]*[ \\t]*(?=\\R|\\z)"
+            + "|(?is:<(pre|code)\\b[^>]*>.*?</\\2\\s*>)"
+            + "|(?<!`)(`+)(?!`)(?:(?!(?<!`)\\3(?!`))[^\\r\\n])+?(?<!`)\\3(?!`)"
+            + "|(?<!\\\\)(?:\\\\\\\\)*\\\\\\[[WVD]\\d+]");
     private static final Pattern WEB_TITLE_HEADER = Pattern.compile(
             "^\\[WEB:[A-Z0-9_-]+\\|CRED:[A-Z0-9_-]+]\\s*", Pattern.CASE_INSENSITIVE);
     private static final Pattern URL_IN_TEXT = Pattern.compile("https?://[^\\s\\]\\)\"'<>]+", Pattern.CASE_INSENSITIVE);
@@ -112,11 +117,8 @@ public class RagEvidenceAttributionService {
             "인지", "인가", "인가요", "인지요", "어느", "쪽", "which", "what", "who", "tell", "please");
     private static final Pattern URL_ESCAPE_PATTERN = Pattern.compile("%[0-9a-fA-F]{2}");
     private static final int MAX_APPENDIX_LINES = 12;
-    private static final Set<String> FINAL_EVIDENCE_HEADINGS = Set.of(
-            "### sources",
-            "### evidence",
-            "### references",
-            "### citations");
+    public static final Pattern FINAL_EVIDENCE_HEADING =
+            Pattern.compile("(?i: {0,3}### (?:sources|evidence|references|citations)[ \\t]*)");
 
     private final EvidenceGate evidenceGate;
     private final CitationGate citationGate;
@@ -419,7 +421,7 @@ public class RagEvidenceAttributionService {
                             .filter(candidate -> identity.bodyMatcher(candidate.text).find())
                             .toList();
         }
-        boolean identityAnchorRejected = identity != null && !requestedOriginal
+        boolean webAnchorRejected = filterByAnchor && !requestedOriginal
                 && webCitableLocatorCount > 0 && relevant.isEmpty();
         List<Candidate> coverageCandidates = !dynamic && javaSource == null && nasaMission == null
                 ? candidates : relevant;
@@ -457,8 +459,8 @@ public class RagEvidenceAttributionService {
                     && candidates.stream().allMatch(c -> "LOCAL_DOC".equals(c.metadata.kind())
                             && c.metadata.attachment() != null)
                     && candidates.stream().map(c -> c.metadata.attachment().sourceId()).distinct().count() == 1;
-            if (identityAnchorRejected) {
-                // Distinguish an identity filter veto from missing locators for the caller's scoped recovery.
+            if (webAnchorRejected) {
+                // Locators exist, but no passage survived topical filtering. Only a trusted alias may recover the gap.
                 evidencePassed = false;
             } else if (requestedOriginal) {
                 // The user supplied the exact document. Its identity is checked before the text reaches this gate.
@@ -496,6 +498,16 @@ public class RagEvidenceAttributionService {
                                     aliases.anchors(), candidate.text.lines().toList(), aliases.alternates()))
                             .toList();
                     evidencePassed = !filteredCandidates.isEmpty();
+                } else if (!evidencePassed && parsedAliases == null && evidenceGate != null
+                        && !singleAttachmentScope && isLowOrStudyNonHighRisk(domain, guard)
+                        && !guard.isOfficialOnly() && !"STRICT".equalsIgnoreCase(guard.getGuardLevel())
+                        && !"STRICT".equalsIgnoreCase(guard.getMode()) && !ChatRunExecutionContext.requiresStrictCitations()
+                        && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()))) {
+                    var aligned = technicalFeaturePassages(question, filteredCandidates);
+                    if (!aligned.isEmpty()) {
+                        filteredCandidates = aligned;
+                        evidencePassed = true;
+                    }
                 }
             }
             if (!evidencePassed && nasaMission != null && domain != null && domain.isLowRisk()
@@ -623,13 +635,15 @@ public class RagEvidenceAttributionService {
         if (answer == null || answer.isBlank() || evidence == null || evidence.isEmpty()) {
             return answer;
         }
-        String trimmed = answer.trim();
-        if (hasFinalEvidenceAppendixHeading(trimmed)) {
+        String trimmed = answer.stripTrailing();
+        AppendixScan scan = scanAppendix(trimmed);
+        if (scan.hasHeading()) {
             return answer;
         }
 
         Set<String> usedMarkers = new LinkedHashSet<>();
-        Matcher matcher = MARKER_PATTERN.matcher(trimmed);
+        String proseOnly = CODE_OR_ESCAPED_MARKER_SPAN.matcher(trimmed).replaceAll(" ");
+        Matcher matcher = MARKER_PATTERN.matcher(proseOnly);
         while (matcher.find()) {
             usedMarkers.add(matcher.group(1) + matcher.group(2));
         }
@@ -654,7 +668,9 @@ public class RagEvidenceAttributionService {
             if (item == null || item.marker() == null) continue;
             if (explicitMarkers && !usedMarkers.contains(item.marker())) continue;
             matchedMarkers.add(item.marker());
-            String locator = locatorKey(item);
+            String locator = item.attachment() == null && item.source() != null && "WEB".equals(item.kind())
+                    ? webCitationPositionKey(item.source(), item.lineStart(), item.lineEnd())
+                    : locatorKey(item);
             if (locator == null && !explicitMarkers) continue;
             boolean unique = locator == null ? seenLocatorlessMarkers.add(item.marker()) : seenLocators.add(locator);
             if (!unique) {
@@ -685,6 +701,9 @@ public class RagEvidenceAttributionService {
 
         if (selected.isEmpty()) return answer;
         StringBuilder sb = new StringBuilder(trimmed);
+        if (!scan.openFence().isEmpty()) {
+            sb.append('\n').append(scan.openFence());
+        }
         sb.append("\n\n---\n### Sources\n");
         for (RagEvidenceMetadata item : selected) {
             sb.append("- ").append(formatAppendixLine(item)).append('\n');
@@ -733,13 +752,18 @@ public class RagEvidenceAttributionService {
     }
 
     public static boolean hasFinalEvidenceAppendixHeading(String answer) {
-        if (answer == null || answer.isBlank()) {
-            return false;
-        }
+        return answer != null && !answer.isBlank() && scanAppendix(answer).hasHeading();
+    }
+
+    private record AppendixScan(boolean hasHeading, String openFence) {}
+
+    private static AppendixScan scanAppendix(String answer) {
         boolean inFence = false;
         char fenceMarker = 0;
         int fenceLength = 0;
         for (String line : answer.split("\\R", -1)) {
+            int spaces = leadingRun(line, ' ');
+            if (spaces >= 4 || line.startsWith("\t", spaces)) continue;
             String trimmed = line.strip();
             if (inFence) {
                 int closingLength = leadingRun(trimmed, fenceMarker);
@@ -760,11 +784,11 @@ public class RagEvidenceAttributionService {
                 continue;
             }
 
-            if (FINAL_EVIDENCE_HEADINGS.contains(trimmed.toLowerCase(Locale.ROOT))) {
-                return true;
+            if (FINAL_EVIDENCE_HEADING.matcher(trimmed).matches()) {
+                return new AppendixScan(true, "");
             }
         }
-        return false;
+        return new AppendixScan(false, inFence ? String.valueOf(fenceMarker).repeat(fenceLength) : "");
     }
 
     private static int leadingRun(String value, char marker) {
@@ -1221,6 +1245,12 @@ public class RagEvidenceAttributionService {
         return 3;
     }
 
+    public static String formatWebAppendixPassage(RagEvidenceMetadata item) {
+        if (!"WEB".equals(item.kind()) || item.attachment() != null || item.marker() == null
+                || !hasCitationLineRange(item.lineStart(), item.lineEnd())) return null;
+        return formatAppendixLine(item).substring(item.marker().length() + 3);
+    }
+
     private static String formatAppendixLine(RagEvidenceMetadata item) {
         if(item.attachment()!=null)return "["+item.marker()+"] "+item.attachment().label();
         StringBuilder sb = new StringBuilder();
@@ -1443,6 +1473,36 @@ public class RagEvidenceAttributionService {
 
     private record ExplicitCoverageAliases(String anchors, Map<String, Pattern> alternates) {}
 
+    // Match an English feature heading only when it names the exact technical subject.
+    // Keep every query token in the coverage denominator, and verify claims separately.
+    private List<Candidate> technicalFeaturePassages(String question, List<Candidate> candidates) {
+        if (question == null || question.length() > 120 || candidates.size() < 2
+                || REQUESTED_VERSION.matcher(question).find()) {
+            return List.of();
+        }
+        String anchors = lexicalCoverageQuestion(question);
+        var query = Pattern.compile("^([a-z][a-z0-9]{1,47}) (?:주요 |핵심 )?(특징|기능|특성)(?: 무엇인가요| 무엇입니까)?$")
+                .matcher(anchors);
+        if (!query.matches() || query.group(1).chars().noneMatch(Character::isDigit)) return List.of();
+        // The identifier's own digits are a constraint, enforced literally in the heading below.
+        String subject = query.group(1);
+        String raw = question.strip();
+        if (!raw.regionMatches(true, 0, subject, 0, subject.length())
+                || SearchQueryConstraints.hasConstraints(raw.substring(subject.length()))) return List.of();
+        String id = Pattern.quote(subject);
+        String term = "특성".equals(query.group(2)) ? "characteristics" : "features";
+        Pattern heading = Pattern.compile("(?i)(?<![\\p{L}\\p{N}_.-])(?:" + id
+                + "\\h+(?:(?:key|main)\\h+)?" + term + "|" + term + "\\h+of\\h+" + id
+                + ")(?:\\h+include\\h+|\\h*:\\h*(?=[^.!?\\r\\n]{2,}(?:,|\\h+and\\h+)))(?=[\\p{L}\\p{N}][^.!?\\r\\n]{5,})");
+        var translation = Map.of(query.group(2), heading);
+        var aligned = candidates.stream().filter(Candidate::explicitSource)
+                .filter(c -> c.text != null && c.text.lines().map(line -> URL_IN_TEXT.matcher(line).replaceAll(" "))
+                        .anyMatch(line -> heading.matcher(line).find()
+                                && evidenceGate.hasSufficientExplicitWebCoverage(anchors, List.of(line), translation)))
+                .toList();
+        return aligned.stream().map(c -> c.metadata.source()).distinct().count() >= 2 ? aligned : List.of();
+    }
+
     private static ExplicitCoverageAliases explicitCoverageAliases(String question) {
         if (question == null || REQUESTED_VERSION.matcher(question).find()
                 || com.example.lms.search.SearchQueryConstraints.hasConstraints(question)) return null;
@@ -1567,6 +1627,19 @@ public class RagEvidenceAttributionService {
     private static String webLocatorKey(String source) {
         return "url:" + URL_ESCAPE_PATTERN.matcher(source)
                 .replaceAll(match -> match.group().toUpperCase(Locale.ROOT));
+    }
+
+    /** Citation identity within a page. Independent-source counting still uses the URL alone. */
+    public static String webCitationPositionKey(String source, Integer lineStart, Integer lineEnd) {
+        String url = sanitizePublicUrl(source);
+        if (url == null) return null;
+        String page = webLocatorKey(url);
+        if (!hasCitationLineRange(lineStart, lineEnd)) return page;
+        return page + "#lines=" + lineStart + "-" + (lineEnd == null ? lineStart : lineEnd);
+    }
+
+    private static boolean hasCitationLineRange(Integer lineStart, Integer lineEnd) {
+        return lineStart != null && lineStart > 0 && (lineEnd == null || lineEnd >= lineStart);
     }
 
     private static String namedOfficialNasaMission(String question) {

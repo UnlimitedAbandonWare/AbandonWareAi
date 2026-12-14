@@ -4,9 +4,8 @@ description: "Use when a demo-1 Codex task must limit enabled plugins per work t
 ---
 # Demo1 Codex Plugin Roles (v2)
 
-Applied automatically to every Codex task on this checkout (goal files and
-PASTE briefs included) — no paste step. The user's verbatim source policy is
-`references/user-policy-20261002.md`; this file is the merged working copy.
+Applies automatically to Codex tasks here, including goal files and PASTE briefs.
+Original policy in `references/user-policy-20261002.md`.
 
 Priority: current local source (`<repo>`) >
 AGENTS.md · goal/PASTE directive > this skill > plugin results (auxiliary
@@ -15,9 +14,9 @@ everything else stays off. An unlisted or unknown plugin = not used. A plugin
 tag grants no source, Git, auth, or deployment authority — AGENTS.md
 ownership, lease, preimage, spend, and redaction gates still apply on top.
 
-The tool catalog itself (what exists, upstream sources, call shapes) stays in
+For tool sources and call shapes see
 `EXTERNAL_SKILLS.md` + `data/agent-archive/skills/demo1-mcp-control-tower/references/external-skills.md` (archived).
-This skill owns only the work-type allowlist and the per-plugin contract.
+This skill owns the work-type allowlist and per-plugin contract.
 ## Work type → plugin lanes
 
 | Work type | On | Off / limited |
@@ -99,23 +98,15 @@ PLUGIN_USAGE:
   alone as a PASS claim = WARN).
 ## Invocation
 
-Auto-applied to all Codex work on this checkout (AGENTS.md
-`DEMO1-CODEX-PLUGIN-ROLES` + `agents/openai.yaml` `default_prompt`); the
-one-liner in `agent-prompts/codex-plugin-roles-shortcut.md` is an emphasis
-shortcut only, not required. Update the matrix/contract here only — not in
-AGENTS.md, chat pastes, or per-task rules.
+See `agents/openai.yaml` for the default prompt. Update the matrix and contract
+here only. A mention such as `@Exa` signals intent and grants no access. Never
+paste or request one. Check the exposed skills and `codex_apps` tools on
+Desktop or VS Code. Headless `codex exec` can expose a smaller catalog.
 
-A plugin mention line (`@Exa @Superpowers …`) is a force-use hint, not
-enablement: enabled plugins' skills and `codex_apps` connector tools load in
-every new session with no mention (verified 2026-10-03 over 68 recent demo-1
-rollouts — identical catalog with/without the pasted roles paragraph; Exa and
-GitHub connector calls completed in mention-free sessions). Do not paste or
-request a mention line. If a lane's tool is genuinely not exposed in the
-session, still do not ask for a mention — record `UNAVAILABLE(미노출)` in the
-report block and take the fallback lane (`glm_agent` MCP for GLM, `awx-shared`
-MCP for AWX — legacy `awx-control-tower` stays disabled — web search for spec
-lookups, direct checks otherwise). Note `codex exec`/headless sessions mount a reduced catalog —
-judge plugin exposure on Desktop/vscode sessions.
+For missing tools report `UNAVAILABLE(미노출)`. Use the allowed fallback
+for that lane (`glm_agent` MCP for GLM, `awx-shared` MCP for AWX, web search
+for public specifications, direct checks otherwise). Keep legacy
+`awx-control-tower` disabled.
 
 - 브라우저로 /chat을 시험할 때 모델 선택은 `demo1-codex-browser-agent` / `demo1-test-model-policy`를 따른다.
 

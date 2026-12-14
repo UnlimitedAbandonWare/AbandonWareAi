@@ -47,6 +47,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -361,7 +362,7 @@ class SameUrlEndToEndRegressionTest {
         when(brave.isEnabled()).thenReturn(true);
         when(brave.searchWithMeta(eq(query), anyInt())).thenReturn(BraveSearchResult.ok(baseline, 0));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         var result = new CodexWebSearchEvents.Result(List.of(candidate), completed, "ok", "", null, 0,
                 null, null, null);
         when(codex.search(eq(query), any(), anyInt(), eq(deadline), anyBoolean())).thenReturn(

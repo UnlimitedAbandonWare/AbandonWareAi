@@ -5,24 +5,29 @@ import com.example.lms.device.GenericWearableSurfaceAdapter;
 import com.example.lms.device.MetaRaybanDisplaySurfaceAdapter;
 import com.example.lms.device.SmartphoneDabarkSurfaceAdapter;
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.g2.agent.cli.ApiPipelineBackend;
 import com.example.lms.g2.agent.cli.G2CliBackend;
 import com.example.lms.g2.agent.cli.G2CliProperties;
 import com.example.lms.g2.agent.cli.G2ConversationManager;
 import com.example.lms.g2.agent.cli.G2ConversationMemory;
 import com.example.lms.g2.agent.cli.G2FailoverLog;
+import com.example.lms.service.ChatConversationContext.Turn;
 import com.example.lms.service.ChatResult;
 import com.example.lms.service.ChatService;
 import com.example.lms.service.ChatWorkflow;
 import com.example.lms.service.SettingsService;
+import dev.langchain4j.model.output.FinishReason;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -34,6 +39,93 @@ import static org.mockito.Mockito.when;
  * settings and Dabark rich 1600/32 formatting stay isolated and preserved.
  */
 class CompactSurfaceProfileBudgetTest {
+
+    @Test
+    void compactDeliveryKeepsConfirmedAnswerAvailableForTheNextTurn() throws Exception {
+        String model = "fixture-model";
+        String tail = "The final approval requires a second controller.";
+        var service = mock(ChatService.class);
+        when(service.continueChat(any(ChatRequestDto.class), any(ChatWorkflow.WebEvidenceSupplier.class), any()))
+                .thenReturn(new ChatResult(MULTI_LINE_DRAFT + "\n" + tail, model, false, Set.of(), List.of(),
+                        null, null, List.of(), new ChatResult.ProviderCompletion("fixture", model, FinishReason.STOP, null)));
+        var memory = new G2ConversationMemory(true, 12, 60);
+        var props = new G2CliProperties();
+        props.setEnabled(true);
+        props.setOrder(List.of("api"));
+        var pipeline = new G2AgentAnswerPipeline(service, List.of());
+        try (var manager = new G2ConversationManager(props, memory, mock(G2FailoverLog.class),
+                     List.of(new ApiPipelineBackend(pipeline)))) {
+            var result = manager.answer("owner-a", ChatRequestDto.builder().message("Do not search. Summarize status.").build(),
+                    new MetaRaybanDisplaySurfaceAdapter().profile());
+            assertEquals("none", result.fallbackReason());
+            assertTrue(result.content().length() <= 280);
+            assertFalse(result.content().contains(tail));
+            assertFalse(result.content().contains("https://"));
+            assertTrue(memory.recent("owner-a").get(1).content().contains(tail));
+            assertTrue(memory.recent("owner-b").isEmpty());
+        } finally {
+            pipeline.close();
+        }
+    }
+
+    @Test
+    void compactProfilesFetchTheSameLongFollowUpWithTheRelevantEarlierTurns() {
+        var source = mock(G2EvidenceSource.class);
+        var queries = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        when(source.fetch(any(), org.mockito.ArgumentMatchers.anyInt(), any())).thenAnswer(call -> {
+            queries.add(call.getArgument(0));
+            return List.of();
+        });
+        var service = mock(ChatService.class);
+        when(service.continueChat(any(ChatRequestDto.class), any(ChatWorkflow.WebEvidenceSupplier.class), any()))
+                .thenReturn(ChatResult.of(MULTI_LINE_DRAFT, "fixture-model", false));
+        String question = "Then compare Aster and Beryl using official evidence.";
+        var req = ChatRequestDto.builder().message(question).useWebSearch(true).history(List.of(
+                new ChatRequestDto.Message("user", "Explain Aster. " + "Background material. ".repeat(17)
+                        + "Aster needs dual-region approval."),
+                new ChatRequestDto.Message("assistant", "Aster summary."),
+                new ChatRequestDto.Message("user", "Explain Beryl's isolated namespace."),
+                new ChatRequestDto.Message("assistant", "Beryl summary."),
+                new ChatRequestDto.Message("user", "Explain a marble staircase."),
+                new ChatRequestDto.Message("assistant", "Staircase summary."))).build();
+        var pipeline = new G2AgentAnswerPipeline(service, List.of(source));
+        try {
+            pipeline.answer(req, new EvenG2SurfaceAdapter().profile());
+            pipeline.answer(req, new MetaRaybanDisplaySurfaceAdapter().profile());
+            pipeline.answer(req, new SmartphoneDabarkSurfaceAdapter().profile());
+        } finally {
+            pipeline.close();
+        }
+        assertEquals(3, queries.size());
+        assertEquals(1, queries.stream().distinct().count());
+        assertTrue(queries.get(0).contains("dual-region approval"));
+        assertTrue(queries.get(0).contains("isolated namespace"));
+        assertTrue(queries.get(0).contains(question));
+        assertFalse(queries.get(0).contains("marble staircase"));
+    }
+
+    @Test
+    void searchCarryoverUsesTheNewestConditionAndDoesNotExportOptedOutContext() {
+        String question = "Then verify Aster and Beryl using official references.";
+        String query = ReflectionTestUtils.invokeMethod(G2AgentAnswerPipeline.class, "contextualQuery", question, List.of(
+                new Turn("Aster needs one region.", "Single region."),
+                new Turn("Beryl uses namespace V1.", "V1 summary."),
+                new Turn("Aster needs two regions.", "Dual region."),
+                new Turn("Do not search. Beryl uses a private namespace.", "Private summary.")));
+        assertTrue(query.contains("Aster needs two regions"));
+        assertFalse(query.contains("one region"));
+        assertFalse(query.contains("namespace"));
+        assertTrue(query.endsWith(question));
+    }
+
+    @Test
+    void simpleCarryoverRetainsATailConditionAfterAnOversizedFirstSentence() {
+        String opening = "Audit Aster " + "through all relevant service components ".repeat(14) + ". "
+                + "Aster requires dual-region approval.";
+        String query = ReflectionTestUtils.invokeMethod(G2AgentAnswerPipeline.class, "contextualQuery", "그럼?",
+                List.of(new Turn(opening, "Prior answer.")));
+        assertTrue(query.contains("dual-region approval"));
+    }
 
     private static final String MULTI_LINE_DRAFT = IntStream.rangeClosed(1, 12)
             .mapToObj(i -> "Line " + i + ": concise device status summary item.")

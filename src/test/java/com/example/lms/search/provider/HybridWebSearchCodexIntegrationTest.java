@@ -239,6 +239,46 @@ class HybridWebSearchCodexIntegrationTest {
         assertThat(TraceStore.get("web.codex.afterFilterCount")).isEqualTo(0L);
     }
 
+    @Test
+    void disabledLegacyProvidersDoNotTurnNativeResultsIntoAnAuthFailure() {
+        when(naver.isEnabled()).thenReturn(false);
+        when(brave.isEnabled()).thenReturn(false);
+        when(exa.search(eq(QUERY), anyInt(), eq(false), anyLong()))
+                .thenReturn(ExaWebSearchService.SearchResult.skipped("AUTH_OR_CONFIG"));
+        long deadline = allowNativeSearch();
+        when(codex.search(QUERY, List.of(), 3, deadline, true)).thenReturn(nativeResult(NATIVE_SOURCE));
+
+        assertThat(provider.search(QUERY, 3)).containsExactly(NATIVE_SOURCE);
+        assertThat(TraceStore.get("chat.subsystem.legacyWebState")).isEqualTo("SKIPPED_BY_POLICY");
+        assertThat(TraceStore.get("chat.subsystem.codexWebState")).isEqualTo("VERIFIED_OK");
+        assertThat(TraceStore.get("web.codex.rescuedLegacyFailure")).isNotEqualTo(true);
+    }
+
+    @Test
+    void aSkippedLegacyProviderCannotTaintAnotherProvidersResults() {
+        TraceStore.putInternal("web.codex.control", "off");
+        when(naver.isEnabled()).thenReturn(false);
+        when(brave.searchWithMeta(eq(QUERY), anyInt())).thenReturn(BraveSearchResult.ok(List.of(LEGACY_SOURCE), 0));
+        when(exa.search(eq(QUERY), anyInt(), eq(false), anyLong()))
+                .thenReturn(ExaWebSearchService.SearchResult.skipped("AUTH_OR_CONFIG"));
+
+        assertThat(provider.search(QUERY, 3)).containsExactly(LEGACY_SOURCE);
+        assertThat(TraceStore.get("chat.subsystem.legacyWebState")).isEqualTo("VERIFIED_OK");
+    }
+
+    @Test
+    void anAttemptedAuthFailureIsNotADisabledProvider() {
+        TraceStore.putInternal("web.codex.control", "off");
+        when(naver.isEnabled()).thenReturn(false);
+        when(brave.isEnabled()).thenReturn(false);
+        when(exa.search(eq(QUERY), anyInt(), eq(false), anyLong()))
+                .thenReturn(ExaWebSearchService.SearchResult.failed("AUTH_OR_CONFIG", 403));
+
+        assertThat(provider.search(QUERY, 3)).isEmpty();
+        assertThat(TraceStore.get("chat.subsystem.legacyWebState")).isEqualTo("AUTH_OR_QUOTA_LIMITED");
+        verify(exa).search(eq(QUERY), anyInt(), eq(false), anyLong());
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {401, 403, 429})
     void currentQuotaOrAuthReceiptTakesPrecedenceOverUsableLegacyEvidence(int status) {
@@ -255,7 +295,7 @@ class HybridWebSearchCodexIntegrationTest {
 
     private long allowNativeSearch() {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         return deadline;
     }
 

@@ -19,6 +19,7 @@ import com.example.lms.debug.DebugProbeType;
 import com.example.lms.dto.ChatStreamEvent;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.trace.DecisiveChangeRecorder;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.TraceContext;
 import org.springframework.beans.factory.ObjectProvider;
@@ -35,7 +36,10 @@ import java.util.WeakHashMap;
 
 public class AgentToolInvoker {
     private static final Set<String> TURN_CACHE_EXCLUDED_TOOLS = Set.of(
-            "web.search", "trace.snapshot", "repo.scan", "source.map", "ops.snapshot", "debug.trace.lookup");
+            "web.search", "trace.snapshot", "ops.snapshot", "debug.trace.lookup");
+    private static final Set<String> PROMPT_EVIDENCE_ALLOWED_TOOLS = Set.of(
+            "web.search", "kg.query");
+    private static final int DEFAULT_REFERENCE_THRESHOLD_BYTES = 4096;
     private static final int MAX_TURN_CACHE_ENTRIES = 32;
 
     private final ToolRegistry registry;
@@ -49,7 +53,10 @@ public class AgentToolInvoker {
             Collections.synchronizedMap(new WeakHashMap<>());
 
     @Value("${agent.tools.response.max-inline-bytes:65536}")
-    private int configuredMaxInlineBytes;
+    private int configuredMaxInlineBytes = 65536;
+
+    @Value("${agent.tools.response.reference-threshold-bytes:4096}")
+    private int configuredReferenceThresholdBytes = DEFAULT_REFERENCE_THRESHOLD_BYTES;
 
     public AgentToolInvoker(ToolRegistry registry,
                             ToolManifestCatalog catalog,
@@ -87,8 +94,15 @@ public class AgentToolInvoker {
     public Map<String, Object> invokeForPrompt(String toolId, Map<String, Object> input,
             ToolContext context, boolean adminAuthorized,
             java.util.function.Consumer<List<dev.langchain4j.rag.content.Content>> evidenceSink) {
-        if (!"web.search".equals(toolId)) throw ToolInvocationException.badRequest("prompt_tool_not_supported");
-        return invokeInternal(toolId, input, context, adminAuthorized, java.util.Objects.requireNonNull(evidenceSink));
+        String normalizedId = toolId == null ? "" : toolId.trim();
+        if (!PROMPT_EVIDENCE_ALLOWED_TOOLS.contains(normalizedId)) {
+            throw ToolInvocationException.badRequest("prompt_tool_not_supported");
+        }
+        return invokeInternal(normalizedId, input, context, adminAuthorized, java.util.Objects.requireNonNull(evidenceSink));
+    }
+
+    public AgentToolArtifactWriter artifactWriter() {
+        return artifactWriter;
     }
 
     public boolean webSearchEnabled() {
@@ -152,8 +166,11 @@ public class AgentToolInvoker {
         try {
             ToolContext safeContext = context == null ? new ToolContext("internal-agent", new ConsentToken("internal-agent")) : context;
             boolean webSearch = "web.search".equals(id);
+            boolean explicitFreshRequested = Boolean.TRUE.equals(safeInput.get("fresh"))
+                    || Boolean.TRUE.equals(safeInput.get("bypassTurnCache"));
             boolean turnCacheEligible = entry.readOnly()
                     && !TURN_CACHE_EXCLUDED_TOOLS.contains(id)
+                    && !explicitFreshRequested
                     && evidenceSink == null
                     && TraceContext.isAttached();
             String turnCacheKey = turnCacheEligible
@@ -206,6 +223,9 @@ public class AgentToolInvoker {
             if (webSearch) TraceStore.put("web.search.tool.status", executionStatus);
             Map<String, Object> sanitizedData = sanitizeMap(response.data(), entry.maxOutputBytes());
             int maxInline = Math.max(1024, Math.min(entry.maxOutputBytes(), configuredMaxInlineBytes <= 0 ? 65536 : configuredMaxInlineBytes));
+            int referenceThreshold = entry.returnsLargePayloadByReference()
+                    ? Math.min(maxInline, configuredReferenceThresholdBytes <= 0 ? DEFAULT_REFERENCE_THRESHOLD_BYTES : configuredReferenceThresholdBytes)
+                    : maxInline;
             byte[] bytes = artifactWriter.toJsonBytes(sanitizedData);
 
             Map<String, Object> result = baseResult(id, true, started);
@@ -217,10 +237,12 @@ public class AgentToolInvoker {
             result.put("userConsentGranted", userConsentGranted);
             result.put("budgetBounded", budgetBounded);
             result.put("resultValidation", "PASSED");
+            boolean sourceStale = false;
             // Keep the source-content boundary inline even when metadata moves to an artifact.
             if ("source.map".equals(id) || "repo.scan".equals(id)) {
                 Object sourceMap = sanitizedData.get("sourceMap");
                 boolean stale = sourceMap instanceof Map<?, ?> map && "stale".equals(map.get("sourceStatus"));
+                sourceStale = stale;
                 result.put("sourceEvidence", Map.of(
                         "sourceStatus", stale ? "stale" : "source_not_resolved",
                         "sourceContentRead", false,
@@ -230,21 +252,44 @@ public class AgentToolInvoker {
                         "guidance", "Do not claim source was read, verified or applied from structural metadata. "
                                 + "Use authorized source-content evidence; require current SHA and target lease/preimage before editing."));
             }
-            if (entry.returnsLargePayloadByReference() || bytes.length > maxInline) {
+            if (bytes.length > referenceThreshold) {
                 result.put("data", Map.of("summary", "payload stored as artifact", "inlineBytes", bytes.length));
                 String scopeOwner = resolveScopeOwner(safeContext);
+                String rawReq = DecisiveChangeRecorder.activeRequestIdOrEmpty();
+                String reqHash = !rawReq.isBlank()
+                        ? SafeRedactor.hashValue(rawReq)
+                        : "";
+                String sessionApiRef = safeContext.sessionId() != null && safeContext.sessionId().matches("[1-9][0-9]{0,18}")
+                        ? "/api/chat/sessions/" + safeContext.sessionId() + "/artifacts/tool-response/"
+                        : "";
+                AgentToolArtifactWriter.ArtifactLifecycleMeta lifecycleMeta =
+                        new AgentToolArtifactWriter.ArtifactLifecycleMeta(
+                                id, executionStatus, reqHash, sessionApiRef, null);
                 if (evidenceSink != null) {
                     try {
-                        result.put("artifact", artifactWriter.writeScoped(scopeOwner, "tool-response", id, sanitizedData));
+                        result.put("artifact", artifactWriter.writeScoped(
+                                scopeOwner, "tool-response", id, sanitizedData, lifecycleMeta));
                     } catch (RuntimeException artifactEx) {
                         result.put("artifactWriteFailed", true);
                         TraceStore.put("agent.toolArtifact.failSoft", true);
                     }
                 } else {
-                    result.put("artifact", artifactWriter.writeScoped(scopeOwner, "tool-response", id, sanitizedData));
+                    result.put("artifact", artifactWriter.writeScoped(
+                            scopeOwner, "tool-response", id, sanitizedData, lifecycleMeta));
                 }
                 result.put("truncated", true);
             } else {
+                if (entry.returnsLargePayloadByReference()) {
+                    TraceStore.inc("agent.toolArtifact.smallInlineRetainedCount");
+                    DecisiveChangeRecorder.record(
+                            DecisiveChangeRecorder.EventType.CONSTRAINT_BYPASSED_SAFELY,
+                            "AgentToolInvoker",
+                            id,
+                            "REFERENCE_FORCED",
+                            "INLINE_RETAINED",
+                            "payload_below_reference_threshold",
+                            "bytes=" + bytes.length + ",threshold=" + referenceThreshold);
+                }
                 result.put("data", sanitizedData);
                 result.put("truncated", false);
             }
@@ -283,9 +328,11 @@ public class AgentToolInvoker {
                     && com.abandonware.ai.agent.integrations.AcmeAICoreGateway.remainingMillis() > 0
                     && (ChatRunExecutionContext.current() == null
                         || !ChatRunExecutionContext.current().isCancellationRequested())) {
-                evidenceSink.accept(boundedWebEvidence(response.data()));
+                evidenceSink.accept("kg.query".equals(id)
+                        ? boundedKgEvidence(response.data())
+                        : boundedWebEvidence(response.data()));
             }
-            if (turnCacheKey != null && "OK".equals(executionStatus) && !budgetExceeded) {
+            if (turnCacheKey != null && "OK".equals(executionStatus) && !budgetExceeded && !sourceStale) {
                 storeTurnCache(requestTrace, turnCacheKey, result);
             }
             return result;
@@ -345,6 +392,29 @@ public class AgentToolInvoker {
                     dev.langchain4j.data.segment.TextSegment.from(text,
                             dev.langchain4j.data.document.Metadata.from(Map.of(
                                     "url", url, "source", url, "retrieval_lane", "web.search")))));
+            if (evidence.size() == 3) break;
+        }
+        return List.copyOf(evidence);
+    }
+
+    private static List<dev.langchain4j.rag.content.Content> boundedKgEvidence(Map<String, Object> data) {
+        if (data == null) return List.of();
+        Object rawRows = data.get("rows") instanceof List<?> r ? r : data.get("results");
+        if (!(rawRows instanceof List<?> rows)) return List.of();
+        var evidence = new java.util.ArrayList<dev.langchain4j.rag.content.Content>();
+        var seen = new java.util.HashSet<String>();
+        for (Object value : rows) {
+            if (!(value instanceof Map<?, ?> row)) continue;
+            Object rawText = row.get("text") != null ? row.get("text") : row.get("snippet");
+            if (!(rawText instanceof String textVal) || textVal.isBlank()) continue;
+            String sourceId = SafeRedactor.safeMessage(
+                    java.util.Objects.toString(row.get("sourceId"), "kg:entity"), 160);
+            String trimmed = textVal.substring(0, Math.min(600, textVal.length()));
+            if (!seen.add(sourceId + "|" + trimmed)) continue;
+            evidence.add(dev.langchain4j.rag.content.Content.from(
+                    dev.langchain4j.data.segment.TextSegment.from(trimmed,
+                            dev.langchain4j.data.document.Metadata.from(Map.of(
+                                    "source", sourceId, "retrieval_lane", "kg.query")))));
             if (evidence.size() == 3) break;
         }
         return List.copyOf(evidence);
@@ -497,7 +567,7 @@ public class AgentToolInvoker {
                 return null;
             }
             Map<String, Object> cached = scoped.get(key);
-            return cached == null ? null : new LinkedHashMap<>(cached);
+            return cached == null ? null : deepCopyMap(cached);
         }
     }
 
@@ -511,8 +581,33 @@ public class AgentToolInvoker {
                             return size() > MAX_TURN_CACHE_ENTRIES;
                         }
                     });
-            scoped.put(key, new LinkedHashMap<>(result));
+            scoped.put(key, deepCopyMap(result));
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> deepCopyMap(Map<?, ?> source) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            if (entry.getKey() != null) {
+                out.put(String.valueOf(entry.getKey()), deepCopyValue(entry.getValue()));
+            }
+        }
+        return out;
+    }
+
+    private static Object deepCopyValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            return deepCopyMap(map);
+        }
+        if (value instanceof List<?> list) {
+            java.util.List<Object> out = new java.util.ArrayList<>(list.size());
+            for (Object item : list) {
+                out.add(deepCopyValue(item));
+            }
+            return java.util.Collections.unmodifiableList(out);
+        }
+        return value;
     }
 
     private void clearTurnCache(TraceContext requestTrace) {

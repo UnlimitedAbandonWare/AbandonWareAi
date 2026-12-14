@@ -1581,6 +1581,7 @@ function currentControlSettings(source = "") {
   if (source) settings.source = source;
   const executionIntent = dom.executionMode?.dataset?.executionModeEdited;
   if (source === "user" && executionIntent !== "legacy") settings.executionModeEdited = executionIntent === "true";
+  if (settings.executionModeEdited && settings.executionMode === "SELF_ASK") settings.executionModePolicy = 1;
   const ownerScopeId = dom.modelSelect?.dataset.awxControlSettingsOwnerScopeId;
   if (ownerScopeId) {
     settings.ownerScopeId = ownerScopeId;
@@ -6830,15 +6831,26 @@ function renderRuntimeToolkit(snapshot) {
   const data = snapshot || {};
   const full = data.FULL_LOAD_READY === true;
   summary.dataset.status = full ? 'OK' : 'WARN';
-  summary.textContent = `${full ? 'FULL_LOAD_READY' : '검증 대기'} · 필수 ${Number(data.requiredReady) || 0}/${Number(data.requiredTotal) || 0} · 선택 ${Number(data.optionalReady) || 0}/${Number(data.optionalTotal) || 0}`;
+  const inProcEnabled = data.agentEffectiveEnabledTotal ?? data.agentManifestEnabled;
+  const inProcTotal = data.agentManifestTotal;
+  const inProcNote = Number.isFinite(Number(inProcTotal)) && Number(inProcTotal) > 0
+    ? ` · 내장도구 ${Number(inProcEnabled) || 0}/${Number(inProcTotal)}`
+    : '';
+  summary.textContent = `${full ? 'FULL_LOAD_READY' : '검증 대기'} · 필수 ${Number(data.requiredReady) || 0}/${Number(data.requiredTotal) || 0} · 선택 ${Number(data.optionalReady) || 0}/${Number(data.optionalTotal) || 0}${inProcNote}`;
   const rows = Array.isArray(data.services) ? data.services : [];
   services.textContent = rows.length ? rows.map(row => {
     const ownership = row.processOwned ? 'owned' : row.ownership || 'external / 미확인';
+    const unobservedStdio = row.serviceId === 'awx-stdio'
+      && data.mcpObservationStatus === 'UNOBSERVED'
+      && !(Number(row.toolCount) > 0);
+    const toolLabel = unobservedStdio
+      ? `tools:미관측(선언 ${Number(data.mcpDeclaredToolTotal) || 0})`
+      : `tools:${row.toolCount || 0}`;
     return [row.serviceId, row.required ? '필수' : '선택', row.transport,
       `기본:${row.primaryPathStatus || '미검증'}`, `기능:${row.functionalStatus || '미검증'}`,
       row.status, row.reasonCode, `port:${row.configuredPort || '-'} / actual:${row.actualPort || '-'}`,
       `PID:${row.processPid || '-'} ${ownership}`, `restart:${row.restartCount || 0}`,
-      `protocol:${row.protocolVersion || '-'}`, `tools:${row.toolCount || 0}`,
+      `protocol:${row.protocolVersion || '-'}`, toolLabel,
       `smoke:${row.smokeResult || '미검증'}`, `health:${row.lastHealthyAt || '미검증'}`,
       row.networkExposure].map(value => safeHeartbeatText(String(value || ''))).filter(Boolean).join(' · ');
   }).join('\n') : '현재 런타임 증거가 없습니다.';
@@ -7350,6 +7362,7 @@ async function refreshDebugHeartbeat() {
       }
       // The public heartbeat is a limited projection, never full pipeline proof.
       if (data.statusBand) {
+        if (data.runtimeToolkit) renderRuntimeToolkit(data.runtimeToolkit);
         const lane = Array.isArray(data.optionalLanes) ? data.optionalLanes.find(item => item?.lane === 'agentDbContext') : null;
         const limited = new Error(lane?.reason === 'agent_db_context_disabled'
           ? 'pipeline_health_disabled_core_only' : 'pipeline_health_core_only');
@@ -10115,6 +10128,10 @@ try {
 } catch { /* optional per-tab draft recovery */ }
 restoreCurrentSessionId();
 window.ChatConversationExport?.bind({ getCurrentSessionId: () => state.currentSessionId });
+window.ChatSessionArtifacts?.bind({
+  getCurrentSessionId: () => state.currentSessionId,
+  getComposerInput: () => document.getElementById("messageInput")
+});
 void refreshSessionList("init");
 restoreActiveRunIdentity();
 reconcileRestoredSessionTranscript();

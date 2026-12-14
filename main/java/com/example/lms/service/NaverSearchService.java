@@ -1765,6 +1765,7 @@ public class NaverSearchService implements WebSearchProvider {
         final int outboundDisplay = outboundDisplayFor(resultLimit);
         GuardContext ctx = GuardContextHolder.get();
         final Map<String, Object> callerTraceContext = TraceStore.context();
+        final String cachePartition = com.example.lms.service.chat.ChatRunExecutionContext.webCachePartition();
         final String logicalQuery = query;
         var executionBudget = com.example.lms.service.rag.SelfAskSearchBudget.current();
         final boolean boundedRoute = traceBool("web.boundedRoute") || (executionBudget != null && !executionBudget.expansionAllowed());
@@ -2048,7 +2049,7 @@ public class NaverSearchService implements WebSearchProvider {
             // ▶ 순차 실행 조기 종료 (일반 검색 브랜치)
             Flux<String> snippetFlux = Flux.fromIterable(expandedQueries)
                     .flatMap(q -> Mono.defer(() -> awaitCacheFuture(withTraceContext(callerTraceContext,
-                                    () -> cache.get(cacheKeyFor(q, policy, outboundDisplay)))))
+                                    () -> cache.get(cacheKeyFor(q, policy, outboundDisplay, cachePartition)))))
                             .subscribeOn(ioScheduler()), 3)
                     .flatMapIterable(list -> list)
                     .filter(acc::add) // 중복 제거(LinkedHashSet)
@@ -2070,7 +2071,7 @@ public class NaverSearchService implements WebSearchProvider {
                 return Flux.fromIterable(expandedQueries)
                         .flatMap(
                                 q -> Mono.defer(() -> awaitCacheFuture(withTraceContext(callerTraceContext,
-                                                () -> cache.get(cacheKeyFor(q, policy, outboundDisplay)))))
+                                                () -> cache.get(cacheKeyFor(q, policy, outboundDisplay, cachePartition)))))
                                         .subscribeOn(ioScheduler()),
                                 3)
                         .doOnNext(list -> {
@@ -2123,7 +2124,7 @@ public class NaverSearchService implements WebSearchProvider {
             }
             return collectNaverAdaptive(expandedQueries, policy, resultLimit, outboundDisplay,
                     queryCopy2, overallMs, perCallMs,
-                    callerTraceContext, boundedRoute, trace)
+                    callerTraceContext, boundedRoute, trace, cachePartition)
                     .collectList()
                     .timeout(Duration.ofMillis(overallMs))
                     .doOnNext(list -> {
@@ -2184,13 +2185,13 @@ public class NaverSearchService implements WebSearchProvider {
                                                long overallMs,
                                                long fallbackPerCallMs,
                                                Map<String, Object> callerTraceContext,
-                                               boolean boundedRoute, SearchTrace trace) {
+                                               boolean boundedRoute, SearchTrace trace, String cachePartition) {
         if (boundedRoute) {
             if (candidateQueries == null || candidateQueries.isEmpty()) {
                 return Flux.empty();
             }
             long perCallMs = Math.max(adaptivePerCallFloorMs, fallbackPerCallMs);
-            return loadNaverAttempt(candidateQueries.get(0), policy, outboundDisplay, perCallMs, callerTraceContext)
+            return loadNaverAttempt(candidateQueries.get(0), policy, outboundDisplay, perCallMs, callerTraceContext, cachePartition)
                     .doOnNext(outcome -> observeOutcome(trace, outcome))
                     .flatMapIterable(NaverAttemptOutcome::snippets)
                     .map(snippet -> sanitizeSnippet((String) snippet))
@@ -2210,7 +2211,7 @@ public class NaverSearchService implements WebSearchProvider {
         long discoveryDeadlineNs = System.nanoTime()
                 + Math.max(1L, Math.min(overallMs, initialPlan.budgetMs())) * 1_000_000L;
 
-        return loadNaverAttempt(baseQuery, policy, outboundDisplay, firstPerCallMs, callerTraceContext)
+        return loadNaverAttempt(baseQuery, policy, outboundDisplay, firstPerCallMs, callerTraceContext, cachePartition)
                 .doOnNext(outcome -> observeOutcome(trace, outcome))
                 .flatMapMany(baseOutcome -> {
                     LinkedHashSet<String> acc = new LinkedHashSet<>();
@@ -2264,7 +2265,7 @@ public class NaverSearchService implements WebSearchProvider {
                                         return Mono.<NaverAttemptOutcome>empty();
                                     }
                                     return loadNaverAttempt(q, policy, outboundDisplay,
-                                            Math.min(perCallMs, remainingMs), callerTraceContext);
+                                            Math.min(perCallMs, remainingMs), callerTraceContext, cachePartition);
                                 }))
                                 .takeUntil(outcome -> outcome.failureClass() != null && !outcome.allowsBoundedVariant())
                                 .collectList()
@@ -2283,7 +2284,7 @@ public class NaverSearchService implements WebSearchProvider {
                             Flux.fromIterable(acc),
                             Flux.fromIterable(variants)
                                     .concatMap(q -> loadNaverAttempt(q, policy, outboundDisplay,
-                                            perCallMs, callerTraceContext).doOnNext(outcome -> observeOutcome(trace, outcome)))
+                                            perCallMs, callerTraceContext, cachePartition).doOnNext(outcome -> observeOutcome(trace, outcome)))
                                     .takeUntil(outcome -> !outcome.allowsBoundedVariant())
                                     .flatMapIterable(NaverAttemptOutcome::snippets)
                                     .map(snippet -> sanitizeSnippet((String) snippet))
@@ -2306,7 +2307,14 @@ public class NaverSearchService implements WebSearchProvider {
                                                        int outboundDisplay,
                                                        long timeoutMs,
                                                        Map<String, Object> callerTraceContext) {
-        final String cacheKey = cacheKeyFor(query, policy, outboundDisplay);
+        return loadNaverAttempt(query, policy, outboundDisplay, timeoutMs, callerTraceContext,
+                com.example.lms.service.chat.ChatRunExecutionContext.webCachePartition());
+    }
+
+    private Mono<NaverAttemptOutcome> loadNaverAttempt(String query, SearchPolicy policy, int outboundDisplay,
+                                                       long timeoutMs, Map<String, Object> callerTraceContext,
+                                                       String cachePartition) {
+        final String cacheKey = cacheKeyFor(query, policy, outboundDisplay, cachePartition);
         return Mono.defer(() -> withTraceContext(callerTraceContext, () -> {
                     // The cache loader sends this canonical form of the same logical query.
                     com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, queryFromCacheKey(cacheKey));
@@ -4449,6 +4457,10 @@ public class NaverSearchService implements WebSearchProvider {
         }
     }
 
+    private static String snippetCacheKey(Long sessionId, String snippet) {
+        return DigestUtils.sha256Hex(sessionId + "\n" + snippet);
+    }
+
     private void reinforceSnippets(Long sessionId, String query, List<String> snippets) {
         GuardContext ctx = GuardContextHolder.get();
         boolean memoryEnabled = ctx == null || !"NONE".equalsIgnoreCase(ctx.getMemoryProfile());
@@ -4461,7 +4473,8 @@ public class NaverSearchService implements WebSearchProvider {
 
         for (int idx = 0; idx < snippets.size(); idx++) {
             String snippet = snippets.get(idx);
-            if (recentSnippetCache.getIfPresent(DigestUtils.md5Hex(snippet)) != null) {
+            final String snippetKey = snippetCacheKey(sessionId, snippet);
+            if (recentSnippetCache.getIfPresent(snippetKey) != null) {
                 continue;
             }
 
@@ -4498,7 +4511,7 @@ public class NaverSearchService implements WebSearchProvider {
                     })));
 
             /* 🔴 캐시 갱신도 snip 사용 */
-            recentSnippetCache.put(DigestUtils.md5Hex(snip), Boolean.TRUE);
+            recentSnippetCache.put(snippetKey, Boolean.TRUE);
         }
     }
 
@@ -4971,9 +4984,66 @@ public class NaverSearchService implements WebSearchProvider {
         return cacheKeyFor(query, policy, configuredNaverMaximum());
     }
 
+    static String cacheQueryIdentity(String query) {
+        if (query == null) {
+            return "";
+        }
+        return java.text.Normalizer.normalize(query, java.text.Normalizer.Form.NFC)
+                .toLowerCase(Locale.ROOT)
+                .trim()
+                .replaceAll("\\s+", " ");
+    }
+
     private String cacheKeyFor(String query, SearchPolicy policy, int outboundDisplay) {
+        return cacheKeyFor(query, policy, outboundDisplay,
+                com.example.lms.service.chat.ChatRunExecutionContext.webCachePartition());
+    }
+
+    private String cacheKeyFor(String query, SearchPolicy policy, int outboundDisplay, String cachePartition) {
         int boundedDisplay = Math.min(configuredNaverMaximum(), clampNaverDisplay(outboundDisplay));
-        return cacheSalt(policy) + "||" + boundedDisplay + ":" + Q.canonical(query);
+        String salt = cacheSalt(policy);
+        if (!cachePartition.isEmpty()) salt += "|chat:" + cachePartition;
+        return salt.length() + "#" + salt + "||" + boundedDisplay + ":" + cacheQueryIdentity(query);
+    }
+
+    private static int cachePayloadOffset(String key) {
+        if (key == null) {
+            return -1;
+        }
+        int lenSep = key.indexOf('#');
+        if (lenSep > 0) {
+            try {
+                int saltLen = Integer.parseInt(key.substring(0, lenSep));
+                int sepPos = lenSep + 1 + saltLen;
+                if (saltLen >= 0 && sepPos + 2 <= key.length() && key.startsWith("||", sepPos)) {
+                    return sepPos + 2;
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to legacy separator fallback
+            }
+        }
+        int legacySep = key.lastIndexOf("||");
+        return legacySep >= 0 ? legacySep + 2 : -1;
+    }
+
+    private static String cacheSaltFromKey(String key) {
+        if (key == null) {
+            return "";
+        }
+        int lenSep = key.indexOf('#');
+        if (lenSep > 0) {
+            try {
+                int saltLen = Integer.parseInt(key.substring(0, lenSep));
+                int sepPos = lenSep + 1 + saltLen;
+                if (saltLen >= 0 && sepPos + 2 <= key.length() && key.startsWith("||", sepPos)) {
+                    return key.substring(lenSep + 1, sepPos);
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to legacy separator fallback
+            }
+        }
+        int legacySep = key.lastIndexOf("||");
+        return legacySep >= 0 ? key.substring(0, legacySep) : key;
     }
 
     // ─── 기존 호환: 기본 정책으로 위임 ───
@@ -4982,22 +5052,19 @@ public class NaverSearchService implements WebSearchProvider {
     }
 
     private String queryFromCacheKey(String key) {
-        String payload = key;
-        int sep = key.lastIndexOf("||");
-        if (sep >= 0 && sep + 2 < key.length()) {
-            payload = key.substring(sep + 2);
-        }
+        int payloadOffset = cachePayloadOffset(key);
+        String payload = payloadOffset >= 0 ? key.substring(payloadOffset) : key;
         int displaySeparator = payload.indexOf(':');
-        if (displaySeparator >= 0 && displaySeparator + 1 < payload.length()) {
-            payload = payload.substring(displaySeparator + 1);
+        if (displaySeparator >= 0 && displaySeparator + 1 <= payload.length()) {
+            return payload.substring(displaySeparator + 1).trim();
         }
         return payload.replaceAll("^\\|+", "").trim();
     }
 
     private int outboundDisplayFromCacheKey(String key) {
         try {
-            int sep = key.lastIndexOf("||");
-            String payload = sep >= 0 ? key.substring(sep + 2) : key;
+            int payloadOffset = cachePayloadOffset(key);
+            String payload = payloadOffset >= 0 ? key.substring(payloadOffset) : key;
             int displaySeparator = payload.indexOf(':');
             if (displaySeparator > 0) {
                 int parsed = Integer.parseInt(payload.substring(0, displaySeparator));
@@ -5020,8 +5087,7 @@ public class NaverSearchService implements WebSearchProvider {
      */
     private SearchPolicy policyFromCacheKey(String key) {
         try {
-            int sep = key.lastIndexOf("||");
-            String salt = (sep >= 0) ? key.substring(0, sep) : key;
+            String salt = cacheSaltFromKey(key);
             String[] parts = salt.split("\\|", 6);
 
             String policy = (parts.length > 0) ? parts[0] : this.domainPolicy;

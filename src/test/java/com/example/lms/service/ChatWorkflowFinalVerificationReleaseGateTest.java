@@ -4725,7 +4725,6 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             var contract = ChatWorkflow.buildRetrievalReleaseContract(new ChatRequestDto(),
                     new ChatRequestDto.RetrievalRequestIntent(true, false), true, false, true);
             var promotion = completedEmpty(0, 0, 0, 0);
-            var outcomes = new java.util.LinkedHashMap<ChatWorkflow.LaneOutcome, List<String>>();
             for (var entry : Map.of(
                     ChatWorkflow.LaneOutcome.CONFIRMED_EMPTY, List.of("empty", ""),
                     ChatWorkflow.LaneOutcome.FAILED, List.of("error", "provider_error"),
@@ -4744,13 +4743,19 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 assertFalse(release.knowledgeWriteAllowed(), web.name());
                 assertTrue(release.releasedEvidence().isEmpty(), web.name());
                 assertFalse(release.content().contains("https://"), web.name());
+                assertFalse(release.releaseAllowed(), web.name());
+                assertTrue(release.evidencePolicyApplied(), web.name());
                 if (web == ChatWorkflow.LaneOutcome.CONFIRMED_EMPTY) {
+                    assertEquals(ChatWorkflow.EvidenceReleaseState.CONFIRMED_EMPTY, state);
                     assertEquals("evidence_required_empty", release.reasonCode());
+                    assertEquals("evidence_needed", release.content());
+                } else {
+                    assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE, state, web.name());
+                    assertEquals("evidence_release_metadata_incomplete", release.reasonCode(), web.name());
+                    assertEquals("evidence_needed: attribution unavailable / verify retrieval evidence",
+                            release.content(), web.name());
                 }
-                outcomes.put(web, List.of(release.reasonCode(), release.content()));
             }
-            assertEquals(outcomes.size(), new java.util.HashSet<>(outcomes.values()).size(),
-                    () -> "Release collapses distinct terminal outcomes: " + outcomes);
         } finally {
             TraceStore.clear();
         }

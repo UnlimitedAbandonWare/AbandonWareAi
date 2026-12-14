@@ -8,6 +8,7 @@ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.orchestration.OrchestrationHints;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.HybridWebSearchProvider;
+import com.example.lms.search.provider.WebSearchProvider;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.service.rag.WebSearchRetriever;
 import com.example.lms.service.web.BraveSearchResult;
@@ -186,6 +187,118 @@ class ChatWebRetrievalStepTest {
         assertEquals("https://example.net/manual", stored.get("url"));
         assertEquals("Battery manual", stored.get("title"));
         assertEquals("controller_prefetch", stored.get("retrieval_lane"));
+    }
+
+    @Test
+    void terminalAttemptSurvivesRealRetrievalAndPreventsRetryAndFanout() {
+        for (String lane : List.of("web.naver.filter.runs", "web.brave.attempt.runs",
+                "web.openai.attempt.runs", "web.exa.runs")) {
+            for (int status : List.of(401, 403, 429)) {
+                TraceStore.clear();
+                var provider = mock(WebSearchProvider.class);
+                var supplemental = mock(com.acme.aicore.adapters.search.CachedWebSearch.class);
+                var retriever = new WebSearchRetriever(provider, supplemental, null, null, null, null, null);
+                var calls = new AtomicInteger();
+                when(provider.search(any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+                    calls.incrementAndGet();
+                    TraceStore.put(lane, List.of(Map.of("httpStatus", status == 403 ? "403" : status)));
+                    TraceStore.put("web.await.events.nonOk.count", 1L);
+                    return List.of();
+                });
+                var query = QueryUtils.buildQuery("sensor battery capacity", 42L, null,
+                        Map.of("webTopK", 4, "webBudgetMs", 3000));
+                assertTrue(retriever.retrieve(query).isEmpty());
+                assertEquals(1, calls.get(), lane + " " + status);
+                verifyNoInteractions(supplemental);
+                assertEquals(status == 429 ? "rate_limit" : "auth_or_config", TraceStore.get("webSearch.failureClass"));
+                var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, false, true, false, false);
+                assertEquals(ChatWorkflow.LaneOutcome.FAILED,
+                        ChatWorkflow.currentRetrievalLaneReceipts(null, contract, List.of()).web());
+            }
+        }
+    }
+
+    @Test
+    void terminalReceiptArrivingDuringRetryDecisionStopsTheNextCall() {
+        for (int status : List.of(401, 403, 429)) {
+            // Deliver another lane's receipt after the post-call check, without timing a real thread.
+            TraceStore.installContext(new java.util.concurrent.ConcurrentHashMap<String, Object>() {
+                @Override
+                public Object get(Object key) {
+                    Object value = super.get(key);
+                    if ("web.await.events.nonOk.count".equals(key) && Long.valueOf(1L).equals(value)) {
+                        putIfAbsent("web.exa.runs", List.of(Map.of("httpStatus", status)));
+                    }
+                    return value;
+                }
+            });
+            var provider = mock(WebSearchProvider.class);
+            var calls = new AtomicInteger();
+            when(provider.search(any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+                calls.incrementAndGet();
+                TraceStore.put("web.await.events.nonOk.count", 1L);
+                return List.of();
+            });
+            var retriever = new WebSearchRetriever(provider, null, null, null, null, null, null);
+            var query = QueryUtils.buildQuery("sensor battery capacity", 42L, null,
+                    Map.of("webTopK", 4, "webBudgetMs", 3000));
+            assertTrue(retriever.retrieve(query).isEmpty());
+            assertTrue(WebSearchRetriever.hasTerminalProviderReceipt());
+            assertEquals(1, calls.get(), "HTTP " + status);
+            assertEquals(1, TraceStore.getLong("webSearch.providerAttempts"));
+            assertEquals(status == 429 ? "rate_limit" : "auth_or_config", TraceStore.get("webSearch.failureClass"));
+        }
+    }
+
+    @Test
+    void earlierTerminalAttemptStopsNewSearchButNotAnIndependentEmptyRequest() {
+        var provider = mock(WebSearchProvider.class);
+        var retriever = new WebSearchRetriever(provider, null, null, null, null, null, null);
+        var query = QueryUtils.buildQuery("sensor battery capacity", 42L, null, Map.of("webTopK", 4));
+        TraceStore.put("web.exa.runs", List.of(Map.of("httpStatus", 429)));
+        assertTrue(retriever.retrieve(query).isEmpty());
+        verifyNoInteractions(provider);
+        assertEquals("rate_limit", TraceStore.get("webSearch.failureClass"));
+
+        TraceStore.clear();
+        TraceStore.put("web.exa.runs", List.of(Map.of("httpStatus", 200)));
+        assertTrue(retriever.retrieve(query).isEmpty());
+        verify(provider).search(any(), org.mockito.ArgumentMatchers.anyInt());
+        assertEquals("provider_empty", TraceStore.get("webSearch.failureClass"));
+    }
+
+    @Test
+    void restoredTerminalAttemptReachesReleaseWithoutCallingWebAgain() {
+        TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", 429)));
+        var request = new ChatWebRetrievalStep.Request("battery", List.of("battery"), 4, 42L,
+                Map.of("rag.dynamic.route", DynamicRagRoute.WEB_SEARCH_RAG),
+                OrchestrationHints.builder().allowWeb(true).build(), false, null, true, false);
+        var hits = ChatWebRetrievalStep.run(request, (q, k, s, m) -> fail("hybrid"),
+                q -> fail("analyze"), q -> fail("web"), () -> true);
+        assertTrue(hits.isEmpty());
+        assertEquals("rate_limit", TraceStore.get("webSearch.failureClass"));
+        var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, false, true, false, false);
+        assertEquals(ChatWorkflow.LaneOutcome.FAILED,
+                ChatWorkflow.currentRetrievalLaneReceipts(null, contract, List.of()).web());
+    }
+
+    @Test
+    void terminalAttemptDoesNotDiscardUsableEvidenceFromTheSameLookup() {
+        var provider = mock(WebSearchProvider.class);
+        var supplemental = mock(com.acme.aicore.adapters.search.CachedWebSearch.class);
+        var retriever = new WebSearchRetriever(provider, supplemental, null, null, null, null, null);
+        when(provider.search(any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+            TraceStore.put("web.naver.filter.runs", List.of(Map.of("httpStatus", 403)));
+            return List.of("Sensor battery capacity is 1200 mAh according to its published specifications.\n"
+                    + "URL: https://example.org/spec");
+        });
+        var hits = retriever.retrieve(QueryUtils.buildQuery("sensor battery capacity", 42L, null, Map.of("webTopK", 4)));
+        assertEquals(1, hits.size());
+        verify(provider).search(any(), org.mockito.ArgumentMatchers.anyInt());
+        verifyNoInteractions(supplemental);
+        var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, false, true, false, false);
+        assertEquals(ChatWorkflow.LaneOutcome.EVIDENCE_AVAILABLE,
+                ChatWorkflow.currentRetrievalLaneReceipts(null, contract, List.of()).web());
     }
 
     @Test
@@ -712,6 +825,63 @@ class ChatWebRetrievalStepTest {
         var hints = OrchestrationHints.builder().allowWeb(true).build();
         return new ChatWebRetrievalStep.Request(query, List.of(query), 9, 42L, metadata, hints,
                 lowBudget, approved, false, lightMode);
+    }
+
+    @Test
+    void additionalSearchFailureKeepsOnlyBoundBaseEvidenceWithoutRetry() {
+        var query = "orbital period";
+        var metadata = validPrefetchMetadata(query, List.of("Bound evidence https://example.com/orbit"));
+        metadata.remove("rag.dynamic.route");
+        var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.SELF_ASK);
+        assertTrue(budget.tryQuery(query));
+        assertTrue(budget.tryDistinctExpansion(query, "orbital period proof"));
+        var calls = new AtomicInteger();
+        ChatWebRetrievalStep.HybridLookup failed = (q, k, s, m) -> {
+            calls.incrementAndGet();
+            throw new IllegalStateException("unavailable");
+        };
+        var result = ChatWebRetrievalStep.run(request(query, false, null, false, metadata),
+                failed, null, q -> fail("must not replay"), () -> false);
+        assertEquals(1, calls.get());
+        assertEquals(1, result.size());
+        assertTrue(result.get(0).textSegment().text().contains("Bound evidence"));
+        assertEquals("SELF_ASK", TraceStore.get("executionMode.requested"));
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        assertEquals("hybrid-failed-prefetch", TraceStore.get("executionMode.reason"));
+        assertEquals(false, TraceStore.get("executionMode.expanded"));
+        assertEquals(0, TraceStore.get("executionMode.httpAttempts"));
+
+        metadata.put("webFreshness", "day");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () ->
+                ChatWebRetrievalStep.run(request(query, false, null, false, metadata),
+                        failed, null, null, () -> false));
+    }
+
+    @Test
+    void failedHybridRejectsPrefetchWithAnUnboundPinnedScope() {
+        for (String field : List.of("providerScope", "filterScope", "freshness", "searchMode")) {
+            var metadata = validPrefetchMetadata("query", List.of("Evidence https://example.com/orbit"));
+            metadata.remove("rag.dynamic.route");
+            metadata.put("prefetch.web.searchMode", "WEB");
+            metadata.put("searchMode", "WEB");
+            metadata.remove("prefetch.web." + field);
+            SelfAskSearchBudget.beginRequest(ExecutionMode.SELF_ASK);
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> ChatWebRetrievalStep.run(request(false, null, false, metadata),
+                            (q, k, s, m) -> { throw new IllegalStateException("unavailable"); },
+                            null, null, () -> false), field);
+        }
+    }
+
+    @Test
+    void additionalSearchFallbackPropagatesCancellationEvenWithBoundBaseEvidence() {
+        var metadata = validPrefetchMetadata("query", List.of("Bound evidence https://example.com/orbit"));
+        metadata.remove("rag.dynamic.route");
+        SelfAskSearchBudget.beginRequest(ExecutionMode.SELF_ASK);
+        org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                () -> ChatWebRetrievalStep.run(request(false, null, false, metadata),
+                        (q, k, s, m) -> { throw new java.util.concurrent.CancellationException(); },
+                        null, null, () -> false));
     }
 
     @Test

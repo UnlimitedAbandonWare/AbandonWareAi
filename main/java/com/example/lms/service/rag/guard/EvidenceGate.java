@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.example.lms.guard.GuardProfile;
 import com.example.lms.guard.GuardProfileProps;
+import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.trace.SafeRedactor;
 
 
@@ -45,6 +46,13 @@ public class EvidenceGate {
     /** When true, totalEvidence==0 soft-allows (log + pass) instead of hard block. Prefer local profile override. */
     private final boolean allowEmptyEvidence;
 
+    private static final Pattern STABLE_QUERY = Pattern.compile(
+            "(?i)^([a-z]{3,32})\\s+최신\\s+안정\\s+버전(?:\\s+[가-힣]+)*$");
+    private static final Map<String, Pattern> RELEASE_WORDS = Map.of(
+            "최신", Pattern.compile("(?i)\\blatest\\b"),
+            "안정", Pattern.compile("(?i)\\bstable\\b"),
+            "버전", Pattern.compile("(?i)\\bversion\\b"));
+
     public EvidenceGate(
             @Value("${verifier.coverage.threshold.default:0.05}") double defaultThreshold,
             @Value("${verifier.coverage.threshold.followup:0.02}") double followupThreshold,
@@ -69,9 +77,6 @@ public class EvidenceGate {
      * @return 증거가 충분하면 {@code true}, 아니면 {@code false}
      */
     
-    /**
-     * Overload that accepts a QueryDomain and applies soft-pass semantics for game/subculture.
-     */
     public boolean hasSufficientCoverage(
             String question,
             java.util.List<String> ragLines,
@@ -80,8 +85,34 @@ public class EvidenceGate {
             boolean isFollowUp,
             QueryDomain domain
     ) {
-        // Domain alone cannot establish that a source supports the question.
-        return hasSufficientCoverage(question, ragLines, memoryLines, kbLines, isFollowUp);
+        if (hasSufficientCoverage(question, ragLines, memoryLines, kbLines, isFollowUp)) return true;
+        if (domain != QueryDomain.GENERAL || isFollowUp || question == null || question.length() > 160
+                || safeSize(ragLines) != 0 || safeSize(memoryLines) != 0 || safeSize(kbLines) == 0) return false;
+        var query = STABLE_QUERY.matcher(question.strip());
+        if (!query.matches()) return false;
+        var guard = GuardContextHolder.getOrDefault();
+        if (guard.isHighRiskQuery() || guard.isSensitiveTopic()) return false;
+
+        // Only align literal translations when every passage names the same stable release.
+        // Retain the original query denominator, KB weight, threshold and downstream claim checks.
+        String product = Pattern.quote(query.group(1)) + "\\h+v?(\\d+\\.\\d+(?:\\.\\d+){0,2})";
+        String label = "latest\\h+stable\\h+version";
+        // coveragePassage can join words and following digits, including "on 9" and "March 2026".
+        String date = "(?:,\\h+released\\h+on\\h*\\d{1,2}\\h+"
+                + "(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+                + "\\h*\\d{4})?";
+        var statement = Pattern.compile("(?i)(?:" + product + "\\h+is\\h+the\\h+" + label
+                + "|" + label + "\\h*:\\h*" + product + ")" + date + "\\.?");
+        String version = null;
+        for (String passage : kbLines) {
+            if (passage == null) return false;
+            var match = statement.matcher(passage.strip());
+            if (!match.matches()) return false;
+            String release = match.group(1) != null ? match.group(1) : match.group(2);
+            if (version != null && !version.equals(release)) return false;
+            version = release;
+        }
+        return hasSufficientCoverage(question, ragLines, memoryLines, kbLines, false, RELEASE_WORDS);
     }
 
 /**

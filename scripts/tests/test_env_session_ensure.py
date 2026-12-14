@@ -156,7 +156,8 @@ class EnvSessionEnsureTest(unittest.TestCase):
             (tools / 'live-state' / 'LIVE_STATE.md').write_text('fresh\n', encoding='utf-8')
             devin_sub = root / 'devin-sub'
             devin_sub.mkdir()
-            write_json(devin_sub / 'tick-runtime.json', {'pid': os.getpid()})
+            (devin_sub / 'devin_sub.py').touch()
+            write_json(devin_sub / 'tick-runtime.json', {'pid': os.getpid(), 'startedAt': utc_age(0)})
             open_ports = (443, 18180, 11435, 18190)
             env = {'AWX_TOOLS_ROOT': str(tools), 'DEVIN_SUB_ROOT': str(devin_sub)}
             with mock.patch.dict(os.environ, env), \
@@ -267,6 +268,7 @@ class EnvSessionEnsureTest(unittest.TestCase):
             root = Path(tmp)
             ticker_root = root / 'devin-sub'
             write_json(ticker_root / 'tick-runtime.json', {'pid': os.getpid(), 'startedAt': utc_age(0)})
+            (ticker_root / 'devin_sub.py').touch()
             specs = [service('devin-sub-ticker', kind='devin-sub-ticker', stage='bridges')]
             with mock.patch.dict(os.environ, {'DEVIN_SUB_ROOT': str(ticker_root)}):
                 with mock.patch.object(ese, '_service_specs', return_value=tuple(specs)):

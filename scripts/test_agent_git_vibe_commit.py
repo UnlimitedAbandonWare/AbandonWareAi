@@ -265,7 +265,7 @@ class AgentGitVibeCommitTests(unittest.TestCase):
             self.assertEqual(payload["reason"], "committed")
             self.assertEqual(b"", git_out(repo, "diff", "--cached", "--name-only"))
 
-    def test_stale_zero_byte_lock_is_soft_cleared_then_commit(self):
+    def test_old_zero_byte_lock_without_owner_defers_commit(self):
         with FixtureDirectory() as tmp:
             repo, message = self.owned_fixture(Path(tmp))
             lock = git_dir(repo) / "index.lock"
@@ -278,11 +278,11 @@ class AgentGitVibeCommitTests(unittest.TestCase):
                             "--message-file", str(message),
                             "--backup-dir", str(backup))
             payload = json.loads(proc.stdout)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertEqual(payload["outcome"], "committed")
-            self.assertEqual(payload["lock"]["action"], "moved")
-            self.assertFalse(lock.exists())
-            self.assertEqual(1, len(list(backup.glob("index.lock.bak-*"))))
+            self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+            self.assertEqual(payload["outcome"], "deferred")
+            self.assertEqual(payload["lock"]["reason"], "lock-owner-unproven")
+            self.assertTrue(lock.exists())
+            self.assertFalse(backup.exists())
 
     def test_fresh_or_nonempty_lock_defers_and_is_preserved(self):
         with FixtureDirectory() as tmp:
@@ -295,7 +295,7 @@ class AgentGitVibeCommitTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 4, proc.stdout)
             self.assertEqual(payload["outcome"], "deferred")
             self.assertEqual(payload["deferred"], "index-lock")
-            self.assertEqual(payload["lock"]["reason"], "lock-fresh")
+            self.assertEqual(payload["lock"]["reason"], "lock-owner-unproven")
             self.assertTrue(lock.exists())
             lock.write_bytes(b"foreign owner")
             proc = run_tool("--repo", str(repo), "--path", "owned.txt",
@@ -304,39 +304,20 @@ class AgentGitVibeCommitTests(unittest.TestCase):
             self.assertEqual(payload["lock"]["reason"], "lock-nonempty")
             self.assertEqual(b"foreign owner", lock.read_bytes())
 
-    def test_dry_run_marks_self_orphaned_marker_lock_would_clear(self):
+    def test_dry_run_preserves_legacy_marker_without_owner(self):
         with FixtureDirectory() as tmp:
             repo, message = self.owned_fixture(Path(tmp))
             lock = git_dir(repo) / "index.lock"
-            lock.write_bytes(b"conditional-local-git:" + b"a" * 32)
+            body = b"conditional-local-git:" + b"a" * 32
+            lock.write_bytes(body)
             proc = run_tool("--repo", str(repo), "--path", "owned.txt",
                             "--message-file", str(message), "--dry-run")
             payload = json.loads(proc.stdout)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(payload["outcome"], "plan")
-            self.assertIsNone(payload["deferred"])
-            self.assertEqual(payload["plan"]["lock"]["action"], "would-clear")
-            self.assertEqual(payload["plan"]["lock"]["reason"],
-                             "self-orphaned-marker-lock")
-            self.assertTrue(lock.exists())  # dry-run은 절대 이동하지 않는다
-
-    def test_self_orphaned_marker_lock_reclaimed_then_commit(self):
-        with FixtureDirectory() as tmp:
-            repo, message = self.owned_fixture(Path(tmp))
-            lock = git_dir(repo) / "index.lock"
-            lock.write_bytes(b"conditional-local-git:" + b"b" * 32)
-            backup = Path(tmp) / "lockbak"
-            proc = run_tool("--repo", str(repo), "--path", "owned.txt",
-                            "--message-file", str(message),
-                            "--backup-dir", str(backup))
-            payload = json.loads(proc.stdout)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertEqual(payload["outcome"], "committed")
-            self.assertEqual(payload["lock"]["action"], "moved")
-            self.assertEqual(payload["lock"]["reason"],
-                             "self-orphaned-marker-lock-archived")
-            self.assertFalse(lock.exists())
-            self.assertEqual(1, len(list(backup.glob("index.lock.bak-*"))))
+            self.assertEqual(payload["deferred"], "index-lock")
+            self.assertEqual(payload["plan"]["lock"]["reason"], "lock-owner-unproven")
+            self.assertEqual(lock.read_bytes(), body)
 
     def test_foreign_nonempty_lock_still_preserved(self):
         with FixtureDirectory() as tmp:

@@ -70,6 +70,22 @@ class ClaimAndEntityVerificationNaturalTest {
     }
 
     @Test
+    void texSymbolsWithMathOperandsAreNotProperNamesButNamedClaimsStillNeedEvidence() {
+        var validator = new NamedEntityValidator();
+        var text = List.of("Δx Δp ≥ ħ/2");
+        for (String formula : List.of("Δx Δp ≥ ħ/2", "\\(\\Delta x\\,\\Delta p \\ge \\hbar/2\\)",
+                "$\\Delta x\\Delta p \\geq \\hbar/2$", "$\\Delta{x}\\,\\Delta{p} \\ge \\hbar/2$")) {
+            assertEquals(List.of(), validator.validateAnswerEntities(formula + " [W1]", text).getMissingEntities());
+            assertTrue(validator.findUnsupportedEntities(formula + " — Delta Airlines", text)
+                    .contains("Delta Airlines"));
+        }
+        assertTrue(validator.findUnsupportedEntities("Delta x = 3", text).contains("Delta"));
+        assertTrue(validator.findUnsupportedEntities("\\Delta Airlines", text).contains("Delta Airlines"));
+        assertTrue(validator.findUnsupportedEntities("\\(\\Delta x = Aurora\\)", text).contains("Aurora"));
+        assertTrue(validator.findUnsupportedEntities("$\\Delta{Aurora}$", text).contains("Aurora"));
+    }
+
+    @Test
     void citationSyntaxAndVersionLabelsDoNotCreateUnsupportedEntities() {
         var validator = new NamedEntityValidator();
         String passage = "Spring Boot 3.3.13 is the final open source release of Spring Boot 3.3.x.";

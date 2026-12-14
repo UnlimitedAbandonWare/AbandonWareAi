@@ -953,7 +953,7 @@ def _circuit_active(state):
     return bool(state.get("hybridResilience"))
 
 
-def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
+def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe_only=False):
     from vibe_chat_autorefresh import packaged_path, scoped_postimages
 
     # A saved native PASS must not unblock dependants before final receipt review.
@@ -1072,12 +1072,22 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
         if outcome is None and receipt_checklist_mismatch(receipt, specs[name]["acceptance"]):
             job.update(blockerReason="acceptance-checklist-mismatch", failureClass="ACCEPTANCE_CHECKLIST_MISMATCH")
             continue
-        if recovery is not None and outcome != "PASS":
+        if not observe_only and recovery is not None and outcome != "PASS":
             if prepare_replacement(path, job, row, receipt, recovery, fleet.REPO_ROOT,
                                    spec=specs[name], jobs=jobs, state=state, fleet=fleet):
                 continue
         if outcome is None:
             continue
+        receipt_fields = {
+            "resultSha256": result_digest(receipt["result_json"]),
+            "resultDir": row.get("result_dir"),
+            "modelSeen": row.get("modelSeen"),
+        }
+        if observe_only:
+            job.update(receipt_fields)
+            if recovery is not None and outcome != "PASS":
+                # Keep this run eligible for context recovery if the campaign resumes.
+                continue
         if job["access"] == "edit":
             runtime = any(packaged_path(p) for p in job["allowed_paths"])
             if runtime and (outcome != "PASS" or not any(
@@ -1085,13 +1095,13 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None):
                     for v in receipt.get("verifies") or [])):
                 job["stage"] = "RUNTIME_REVIEW"
                 continue
-            if time.monotonic() + 2 * CALL_SEC <= deadline:
+            needs_runtime_ticket = runtime and "verifyEnqueueStatus" not in job
+            if not (observe_only and needs_runtime_ticket) and time.monotonic() + 2 * CALL_SEC <= deadline:
                 release_edit(path, job, receipt, state, fleet, runtime)
             if job.get("released") is not True:
                 job["stage"] = "RELEASE_PENDING"
                 continue
-        job.update(stage=outcome, resultSha256=result_digest(receipt["result_json"]),
-                   resultDir=row.get("result_dir"), modelSeen=row.get("modelSeen"))
+        job.update(stage=outcome, **receipt_fields)
         if outcome == "PASS":
             if cb is not None:
                 cb.record_success(worker=name)
@@ -1383,7 +1393,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
                 "specs_by_name": dict(specs),
                 "now_fn": None,
             }
-    _cb_obj, ledger = _governor_and_ledger(state) if _resilience_active(state) else (None, None)
+    needs_ledger = _resilience_active(state) or any(job.get("continuityHandoffId") for job in jobs.values())
+    _cb_obj, ledger = _governor_and_ledger(state) if needs_ledger else (None, None)
     cb = _cb_obj if _circuit_active(state) else None
     cb_eval = state.get("circuitBreaker") or {}
     if cb is not None:
@@ -1428,9 +1439,10 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
         if handoff_ref is not None and not handoff_is_active(fleet.REPO_ROOT, path, handoff_ref):
             state["recoveryStatus"] = "handoff-checkpoint-inactive"
             return yielded
-        if ledger is not None and job.get("continuityHandoffId"):
-            ho_doc = ledger.get_latest(path.stem.replace(".fleet-progress", ""), name,
-                                       handoff_id=job["continuityHandoffId"])
+        handoff_id = job.get("continuityHandoffId")
+        if handoff_id:
+            ho_doc = (ledger.get_latest(path.stem.replace(".fleet-progress", ""), name, handoff_id=handoff_id)
+                      if ledger is not None else None)
             if not isinstance(ho_doc, dict):
                 job.update(stage="REGISTRATION_HOLD", blockerReason="continuity_handoff_unavailable")
                 save(path, state)
@@ -1477,6 +1489,16 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
         if half_open and not cb.mark_probe_dispatched(name):
             yielded = True
             continue
+        if handoff_id:
+            identity = [os.path.normcase(str(path.resolve())), name, binding]
+            ref = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            if not ledger.reserve_devin_registration(handoff_id, ref):
+                if half_open:
+                    cb.release_unstarted_probe(name)
+                job.update(stage="REGISTRATION_HOLD", blockerReason="continuity_registration_held")
+                save(path, state)
+                continue
+            job["continuityRegistrationRef"] = ref
         job.update(stage="SUBMITTING", registrationBinding=binding, receiptLookups=0,
                    receiptLookupVersion=RECEIPT_LOOKUP_VERSION, registrationStartedAt=coord.utc_now().isoformat())
         _ensure_gongsa_runtime_dirs(state, spec, job, fleet)
@@ -1494,8 +1516,10 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             job.update(run_id=rid, stage="ACTIVE")
             if job["access"] == "edit":
                 job["released"] = False
-            if ledger is not None and job.get("continuityHandoffId"):
-                ledger.mark_resumed(job["continuityHandoffId"], executor="devin", run_id=rid)
+            if handoff_id:
+                recorded = ledger.mark_resumed(handoff_id, executor="devin", run_id=rid,
+                                               registration_ref=job["continuityRegistrationRef"])
+                job["continuityReceipt"] = "RECORDED" if recorded else "RECONCILE_REQUIRED"
             slots -= 1
         elif result.get("claimStatus") == "conflict":
             job["stage"] = "CLAIM_WAIT"
@@ -1843,7 +1867,7 @@ def tick(path, args, fleet):
         handoff_only = getattr(args, "handoff_only", False)
         command_block = ""
         if campaign_doc:
-            command_block = campaign_command.campaign_submission_block(campaign_doc, command_actor)
+            command_block = campaign_command.campaign_submission_block(campaign_doc, command_actor, root=repo_root)
             if handoff_only:
                 raise ValueError("continuous-campaign-requires-command-ack")
             state["campaignId"] = campaign_doc["campaignId"]
@@ -1917,6 +1941,7 @@ def tick(path, args, fleet):
             job["repairs"] = [repair for repair, refs in dependencies.items() if refs.get(name) == "FAIL"]
             if job["stage"] == "CLAIM_WAIT":
                 job["stage"] = "READY"
+        _ledger = None
         if _resilience_active(state) or (Path(state["store"]) / "continuity-handoffs.json").is_file():
             _, _ledger = _governor_and_ledger(state)
             if _ledger is not None:
@@ -1925,8 +1950,17 @@ def tick(path, args, fleet):
                     pid_alive_fn=getattr(args, "_pid_alive_fn", None),
                 )
         if recover_registrations(jobs, effective_specs(specs, jobs, path, plan), fleet):
+            if _ledger is not None:
+                for job in jobs.values():
+                    if (job.get("registrationReceiptRecovered") and job.get("continuityRegistrationRef")
+                            and job.get("run_id") and job.get("continuityReceipt") != "RECORDED"):
+                        recorded = _ledger.mark_resumed(
+                            job["continuityHandoffId"], executor="devin", run_id=job["run_id"],
+                            registration_ref=job["continuityRegistrationRef"])
+                        job["continuityReceipt"] = "RECORDED" if recorded else "RECONCILE_REQUIRED"
             save(path, state)
-        native_rows = collect(path, jobs, dict(specs), fleet, state, deadline, recovery)
+        native_rows = collect(path, jobs, dict(specs), fleet, state, deadline, recovery,
+                              observe_only=bool(command_block))
         if command_block:
             save(path, state)
             return state

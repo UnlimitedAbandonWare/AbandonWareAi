@@ -332,7 +332,7 @@ function continuityHarness({ ownerScope = "scope-1", sessionId = null, record = 
 // ---- Functional contract ----------------------------------------------------
 
 const homepage = {
-  scope: "e".repeat(64), surface: "web", templateMode: "SELF_ASK",
+  scope: "e".repeat(64), surface: "web", templateMode: "AUTO",
   effective: { model: "id-2", modelSelectionMode: "preferred", executionMode: "AUTO", useRag: true }
 };
 
@@ -342,12 +342,13 @@ function chooseExecution(h, value) {
 }
 
 test("the homepage keeps the template strategy when server AUTO is inherited and writes nothing on load", async () => {
-  assert.match(chatUi, /<option value="SELF_ASK" selected\b[^>]*>추가 검색<\/option>/);
+  assert.match(chatUi, /<option value="AUTO" selected\b[^>]*>자동<\/option>/);
+  assert.match(chatUi, /<option value="SELF_ASK">추가 검색<\/option>/);
   const h = bridgeHarness(homepage);
-  assert.equal(h.exec.value, "SELF_ASK");
+  assert.equal(h.exec.value, "AUTO");
   installBridge(h.win);
   await tick();
-  assert.equal(h.exec.value, "SELF_ASK");
+  assert.equal(h.exec.value, "AUTO");
   assert.equal(h.model.dataset.awxSettingsReady, "ready");
   assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
 });
@@ -358,7 +359,10 @@ test("explicit strategy values and compact AUTO take precedence over the homepag
       sources: { executionMode: "USER" }, overrides: { executionMode: mode } });
     installBridge(h.win);
     await tick();
-    assert.equal(h.exec.value, mode);
+    assert.equal(h.exec.value, mode, "a saved personal override is an explicit choice");
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+    chooseExecution(h, "SELF_ASK");
+    assert.equal(h.exec.value, "SELF_ASK");
   }
   for (const config of [{ sources: { executionMode: "ADMIN_DB" } },
     { sources: { executionMode: "ADMIN_CONFIG" } }, { surface: "compact" }, { templateMode: "AUTO" }]) {
@@ -366,6 +370,74 @@ test("explicit strategy values and compact AUTO take precedence over the homepag
     installBridge(h.win);
     await tick();
     assert.equal(h.exec.value, "AUTO");
+  }
+});
+
+test("opening chat persists only legacy local execution mode and keeps later explicit imports", async () => {
+  const core = require(path.join(RES, "static/js/chat-settings-bridge.js"));
+  const h = bridgeHarness(homepage);
+  const values = { executionMode: "SELF_ASK", searchMode: "OFF", useRag: false, model: "id-2" };
+  const input = core.exportSettings(values);
+  h.localStorage.setItem(core.STORAGE_KEY, input);
+  installBridge(h.win);
+  await tick();
+  const expected = { ...values, executionMode: "AUTO" };
+  assert.deepEqual(core.importSettings(h.localStorage.getItem(core.STORAGE_KEY)), expected);
+  assert.deepEqual(core.importSettings(input), values);
+  assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+  await core.savePreferences(h.win, h.snapshot, { executionMode: "AUTO" }, [], true);
+  assert.deepEqual(core.importSettings(h.localStorage.getItem(core.STORAGE_KEY)), expected);
+});
+
+test("old additional-search drafts migrate once, including explicit edits, without touching sibling settings", async () => {
+  for (const sessionId of [null, "37"]) {
+    const draft = { source: "user", ownerScopeId: homepage.scope, sessionId, executionMode: "SELF_ASK",
+      executionModeEdited: true, useRag: false, model: "id-2" };
+    const entries = { "chat.controlSettings": JSON.stringify(draft) };
+    if (sessionId) entries["chat.currentSessionId"] = sessionId;
+    const h = bridgeHarness({ ...homepage, sessionEntries: entries });
+    h.doc.addEventListener("awx:control-settings-owner-verified", ({ detail }) => {
+      if (detail.executionMode) h.exec.value = detail.executionMode;
+    });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, "AUTO");
+    assert.deepEqual(JSON.parse(h.sessionStorage.getItem("chat.controlSettings")),
+      { ...draft, executionMode: "AUTO", executionModeEdited: false });
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+  }
+});
+
+test("new web chats ignore incidental extra-search drafts but respect verified edits and configured defaults", async () => {
+  for (const executionModeEdited of [undefined, true, false]) {
+    const draft = { source: "user", ownerScopeId: homepage.scope, sessionId: null,
+      executionMode: "SELF_ASK", executionModeEdited, executionModePolicy: 1 };
+    const h = bridgeHarness({ ...homepage, sessionEntries: { "chat.controlSettings": JSON.stringify(draft) } });
+    h.doc.addEventListener("awx:control-settings-owner-verified", ({ detail }) => {
+      if (detail.executionMode) h.exec.value = detail.executionMode;
+    });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, executionModeEdited === true ? "SELF_ASK" : "AUTO");
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
+  }
+  for (const [surface, source] of [["web", "ADMIN_DB"], ["web", "ADMIN_CONFIG"], ["compact", "USER"]]) {
+    const h = bridgeHarness({ ...homepage, surface, sources: { executionMode: source },
+      effective: { ...homepage.effective, executionMode: "SELF_ASK" } });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, "SELF_ASK");
+  }
+});
+
+test("a stale extra-search value without an override follows the rendered web default", async () => {
+  for (const [source, templateMode] of [["USER", "AUTO"], ["FACTORY", "AUTO"], ["FACTORY", "SELF_ASK"]]) {
+    const h = bridgeHarness({ ...homepage, templateMode, sources: { executionMode: source },
+      effective: { ...homepage.effective, executionMode: "SELF_ASK" } });
+    installBridge(h.win);
+    await tick();
+    assert.equal(h.exec.value, templateMode);
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 0);
   }
 });
 
@@ -396,11 +468,60 @@ test("a choice made during fetch is saved explicitly even when equal to inherite
   assert.equal(h.exec.value, "AUTO");
 });
 
+test("new chat reads the committed mode after a pending save and keeps newer edits", async () => {
+  for (const newer of [null, "STRIKE"]) {
+    const h = bridgeHarness(homepage);
+    const fetch = h.win.fetch;
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    h.win.fetch = async (url, options) => {
+      if (options?.method === "PATCH") await pending;
+      return fetch(url, options);
+    };
+    installBridge(h.win);
+    await tick();
+    chooseExecution(h, "SELF_ASK");
+    h.save.dispatchEvent({ type: "click" });
+    h.exec.value = "AUTO";
+    h.doc.dispatchEvent({ type: "brain-state:session", detail: {} });
+    await tick();
+    if (newer) chooseExecution(h, newer);
+    release();
+    await tick();
+    assert.equal(h.snapshot.overrides.executionMode, "SELF_ASK");
+    assert.equal(h.exec.value, newer || "SELF_ASK");
+    assert.equal(h.model.dataset.awxSettingsReady, "ready");
+    assert.equal(h.calls.filter(call => call.method === "PATCH").length, 1);
+  }
+});
+
+test("a failed save from the previous conversation cannot block new chat", async () => {
+  const h = bridgeHarness(homepage);
+  const fetch = h.win.fetch;
+  let fail;
+  const pending = new Promise(resolve => { fail = resolve; });
+  h.win.fetch = (url, options) => options?.method === "PATCH" ? pending : fetch(url, options);
+  installBridge(h.win);
+  await tick();
+  chooseExecution(h, "SELF_ASK");
+  h.save.dispatchEvent({ type: "click" });
+  h.exec.value = "AUTO";
+  h.doc.dispatchEvent({ type: "brain-state:session", detail: {} });
+  await tick();
+  const whileSaving = h.model.dataset.awxSettingsReady;
+  fail({ ok: false, status: 500 });
+  await tick();
+  assert.equal(h.model.dataset.awxSettingsReady, "ready");
+  assert.equal(whileSaving, "ready");
+  assert.equal(h.exec.value, "AUTO");
+  assert.equal(h.snapshot.revision, 0);
+});
+
 test("only a valid user execution draft for the verified owner and current session is restored", async () => {
-  const draft = { source: "user", ownerScopeId: homepage.scope, sessionId: null, executionMode: "AUTO" };
-  for (const [patch, expected] of [[{}, "AUTO"], [{ ownerScopeId: undefined }, "SELF_ASK"],
-    [{ ownerScopeId: "a".repeat(64) }, "SELF_ASK"], [{ sessionId: "other" }, "SELF_ASK"],
-    [{ source: "composer" }, "SELF_ASK"], [{ executionMode: "invalid" }, "SELF_ASK"]]) {
+  const draft = { source: "user", ownerScopeId: homepage.scope, sessionId: null, executionMode: "STRIKE" };
+  for (const [patch, expected] of [[{}, "STRIKE"], [{ ownerScopeId: undefined }, "AUTO"],
+    [{ ownerScopeId: "a".repeat(64) }, "AUTO"], [{ sessionId: "other" }, "AUTO"],
+    [{ source: "composer" }, "AUTO"], [{ executionMode: "invalid" }, "AUTO"]]) {
     const h = bridgeHarness({ ...homepage, sessionEntries: { "chat.controlSettings": JSON.stringify({ ...draft, ...patch }) } });
     h.doc.addEventListener("awx:control-settings-owner-verified", event => {
       if (h.exec.options.some(option => option.value === event.detail.executionMode)) h.exec.value = event.detail.executionMode;
@@ -422,7 +543,7 @@ test("an incidental execution value in a RAG draft neither masks inheritance nor
   });
   installBridge(h.win);
   await tick();
-  assert.equal(h.exec.value, "SELF_ASK");
+  assert.equal(h.exec.value, "AUTO");
   h.save.dispatchEvent({ type: "click" });
   await tick();
   assert.deepEqual(h.calls.filter(call => call.method === "PATCH").map(call => call.payload.set), [{ useRag: false }]);
@@ -456,7 +577,7 @@ test("an acknowledged fresh execution preference no longer masks a later persona
     h.snapshot.effective.executionMode = source === "FACTORY" ? "AUTO" : "STRIKE";
     h.doc.dispatchEvent({ type: "awx:settings-retry" });
     await tick();
-    assert.equal(h.exec.value, source === "FACTORY" ? "SELF_ASK" : "STRIKE");
+    assert.equal(h.exec.value, source === "FACTORY" ? "AUTO" : "STRIKE");
     assert.equal(h.calls.filter(call => call.method === "PATCH").length, 1);
   }
 });

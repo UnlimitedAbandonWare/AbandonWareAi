@@ -148,8 +148,13 @@ def _extract_atif(export_path: Path | None) -> dict[str, Any]:
 def _classify_censor(state: str, reason: str, verdict: str, acc_st: str, accepted: Any, extra: str = "", ro_st: str = "") -> tuple[str, bool | None, str]:
     st, ver, acs = state.strip().upper(), verdict.strip().upper(), acc_st.strip().upper()
     rsn = f"{reason} {extra}".lower()
-    if any(k in rsn for k in ("rate_limit", "cooldown", "429", "quota")) or ver in ("RATE_LIMITED", "DEFERRED_COOLDOWN", "RATE_LIMIT"):
+    codes = set(re.findall(r"(?:^|\bhttp(?:/\d(?:\.\d)?)?|\bstatus(?:_code)?|\bprovider)[\s:=_-]*(401|403|429)\b", rsn))
+    if "429" in codes or any(k in rsn for k in ("rate_limit", "cooldown", "quota")) or ver in ("RATE_LIMITED", "DEFERRED_COOLDOWN", "RATE_LIMIT"):
         return "rate_limit", None, st or ver or "RATE_LIMITED"
+    if (codes.intersection({"401", "403"})
+            or re.search(r"(?:provider|transport|dispatch|runner|local|network)[ _-]+time(?:d[ _-]?)?out", rsn)
+            or ver in ("PROVIDER_TIMEOUT", "AUTH_HOLD", "UNAUTHORIZED", "FORBIDDEN")):
+        return "infra_hold", None, st or ver or "INFRA_HOLD"
     if st == "DELIVERY_UNKNOWN" or any(k in rsn for k in ("dedupe", "delivery_unknown", "owner_exited", "no_json", "unconfirmed")) or ver in ("PID_GONE_NO_VERDICT", "STOP_UNCONFIRMED", "DONE_STOP_UNCONFIRMED", "CHANNEL_DONE_STOP_UNCONFIRMED"):
         return "dedupe_unknown", None, st or ver or "DELIVERY_UNKNOWN"
     if st == "DEFERRED_PRE_REBOOT" or any(k in rsn for k in ("reboot", "preboot", "bound_not_launched")):
@@ -158,14 +163,13 @@ def _classify_censor(state: str, reason: str, verdict: str, acc_st: str, accepte
         return "infra_hold", None, st or "INFRA_HOLD"
     if st in ("PENDING", "DRY_OK", "DRY_FAIL"):
         return "preboot", None, st
-    if accepted is True:
-        return "none", True, st or ver or "DONE"
-    if ver in ("PARTIAL", "FAILED", "FAIL", "ERROR", "EXITED_UNVERIFIED") or acs == "FAIL" or ro_st == "failed":
+    if accepted is False or ver in ("PARTIAL", "FAILED", "FAIL", "ERROR", "EXITED_UNVERIFIED") or acs in ("FAIL", "FAILED", "REJECTED", "BLOCK") or ro_st == "failed":
         return "none", False, st or ver or "FAILED"
-    if st == "DONE" and ver in ("DONE", "CHANNEL_DONE", "") and acs != "FAIL":
-        return "none", (False if accepted is False and acs == "UNKNOWN" else True), "DONE"
-    if ver in ("DONE", "CHANNEL_DONE") or ro_st == "passed":
+    if accepted is True or acs in ("PASS", "PASSED", "ACCEPTED", "VERIFIED"):
         return "none", True, st or ver or "DONE"
+    if st == "DONE" or ver in ("DONE", "CHANNEL_DONE"):
+        # Unverified DONE claims (including bare CLI exit=0 / ro_st=='passed') stay accepted=None.
+        return "none", None, st or ver or "DONE"
     return "none", (bool(accepted) if isinstance(accepted, bool) else None), st or ver or "UNKNOWN"
 
 
@@ -319,14 +323,7 @@ def _parse_codex_rollout(path: Path) -> TelemetryObservation | None:
     censor = "rate_limit" if st["saw_rl"] else ("none" if st["completes"] > 0 or st["starts"] == 0 else "infra_hold")
     completed = st["completes"] >= max(1, st["starts"])
     verifier_passed = st.get("verifier_passed")
-    if censor != "none":
-        accepted = None
-    elif verifier_passed is not None:
-        accepted = verifier_passed
-    elif completed:
-        accepted = None
-    else:
-        accepted = False
+    accepted = verifier_passed if censor == "none" else None
     return TelemetryObservation(
         source_kind=st["source_kind"], agent_id=_redact_str(f"codex:{st['model']}"), model=_redact_str(st["model"]),
         task_class=infer_task_class(st["access"], ()), access=st["access"],

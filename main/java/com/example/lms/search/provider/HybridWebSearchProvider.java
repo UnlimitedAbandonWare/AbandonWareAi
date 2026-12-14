@@ -344,7 +344,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Override
     public List<String> search(String query, int topK) {
-        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() ->
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(query, () ->
                 searchWithinBudget(query, topK, result -> TraceStore.reportSearchOutcome(result.outcome()))));
     }
 
@@ -352,7 +352,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     /** Runs one eligible existing Brave or Naver attempt with the caller's scoped deadline. */
     public ComparisonAuthorityResults searchComparisonAuthority(String query, int topK) {
-        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> {
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(query, () -> {
             var guard = GuardContextHolder.get();
             if (query == null || query.isBlank() || blockWebSearch || requestsCodexLive(codexControl())
                     || (guard != null && (guard.isSensitiveTopic() || guard.isOfficialOnly()
@@ -858,6 +858,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private static String effectiveCodexQuery(String query, GuardContext guard) {
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.current();
+        if (budget != null && budget.isReservedExpansion(query)) return query;
         String original = guard == null ? null : guard.getUserQuery();
         return StringUtils.hasText(original) && QueryTypeHeuristics.unqualifiedDefinitionName(original) != null
                 ? original : query;
@@ -878,8 +880,14 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 .filter(row -> executionId == null || row.get("searchExecutionId") == null
                         || executionId.equals(row.get("searchExecutionId")))
                 .flatMap(row -> Stream.of(row.get("httpStatus"), row.get("outcome"),
-                        row.get("failureClass"), row.get("failureReason")));
-        var failures = Stream.concat(receiptOutcomes, runs.stream().map(LightSearchResult::outcome))
+                        row.get("failureClass"), row.get("failureReason"))
+                        .filter(value -> !("AUTH_OR_CONFIG".equals(value)
+                                && Boolean.FALSE.equals(row.get("clientAttemptObserved"))
+                                && Boolean.FALSE.equals(row.get("providerReceiptObserved"))
+                                && "0".equals(String.valueOf(row.get("httpStatus"))))));
+        // An unconfigured provider never contacted the service. Keep actual HTTP and local rate limits.
+        var failures = Stream.concat(receiptOutcomes, runs.stream()
+                        .filter(run -> !run.disabled()).map(LightSearchResult::outcome))
                 .map(HybridWebSearchProvider::legacyProviderFailure).filter(Objects::nonNull)
                 .collect(java.util.stream.Collectors.toSet());
         if (failures.contains("EXECUTION_FAILED")) return "EXECUTION_FAILED";
@@ -892,6 +900,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             return "EXECUTION_FAILED";
         }
         if (failures.contains("AUTH_OR_QUOTA_LIMITED")) return "AUTH_OR_QUOTA_LIMITED";
+        if (baseline.snippets().isEmpty() && !runs.isEmpty() && runs.stream().allMatch(LightSearchResult::disabled)) {
+            return "SKIPPED_BY_POLICY";
+        }
         if (baseline.snippets().isEmpty() && failures.contains("CANCELLED")) return "SKIPPED_BY_POLICY";
         if (baseline.snippets().isEmpty() && runs.isEmpty()) {
             if ("budget_exhausted".equals(TraceStore.get("chat.search.light.reason"))) {
@@ -1257,7 +1268,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     private static String lightOutcome(List<LightSearchResult> runs) {
         String outcome = "UNKNOWN";
         for (LightSearchResult run : runs) {
-            if (run.attempted() || !"AUTH_OR_CONFIG".equals(run.outcome())) {
+            if (!run.disabled()) {
                 outcome = preferBoundedOutcome(outcome, providerAttemptOutcome(run.outcome()));
             }
         }
@@ -1552,6 +1563,10 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
         static LightSearchResult skipped(String provider, String reason) {
             return new LightSearchResult(provider, List.of(), reason, false);
+        }
+
+        boolean disabled() {
+            return !attempted && "AUTH_OR_CONFIG".equals(outcome);
         }
     }
 
@@ -2248,7 +2263,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         return operands.stream().allMatch(operand -> snippets.stream().anyMatch(snippet -> matchesPublicPriceOperand(operand, snippet)));
     }
 
-    static boolean hasSufficientPublicWebCoverage(String query, List<String> snippets, int topK) {
+    public static boolean hasSufficientPublicWebCoverage(String query, List<String> snippets, int topK) {
         if (query == null || query.matches("(?isu).*(?:최신|오늘|최근|현재|공식|latest|today|recent|current|official|site:).*")) {
             // String snippets do not establish publication dates or authority for these requests.
             return false;
@@ -2486,18 +2501,18 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         return TimeBudget.untilNanoDeadline(deadlineNs).remainingMillis();
     }
 
-    private <T> T withRequestBudget(java.util.function.Supplier<T> action) {
-        return TraceStore.withSearchContext("searchExecutionId", () -> withRequestBudgetObserved(action));
+    private <T> T withRequestBudget(String query, java.util.function.Supplier<T> action) {
+        return TraceStore.withSearchContext("searchExecutionId", () -> withRequestBudgetObserved(query, action));
     }
 
-    private <T> T withRequestBudgetObserved(java.util.function.Supplier<T> action) {
+    private <T> T withRequestBudgetObserved(String query, java.util.function.Supplier<T> action) {
         TimeBudget previousBudget = TimeBudgetContext.scopedBudget();
         Object previousNativeDeadline = TraceStore.get("web.codex.deadline");
         String control = codexControl();
         boolean singleCycle = Boolean.TRUE.equals(TraceStore.get("conversate.web.singleCycle"));
         long nativeDeadline = codexWebSearchService != null && !"off".equals(control)
                 && (requestsCodexLive(control) || !singleCycle && publicLightSearchRequested())
-                ? codexWebSearchService.deadline() : 0L;
+                ? codexWebSearchService.deadline(effectiveCodexQuery(query, GuardContextHolder.get())) : 0L;
         TraceStore.putInternal("web.codex.deadline", nativeDeadline == 0L ? null : nativeDeadline);
         TimeBudget traceBudget = com.example.lms.trace.TraceContext.current().timeBudget();
         TimeBudget selectedBudget = TimeBudgetContext.get();
@@ -4470,7 +4485,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Override
     public NaverSearchService.SearchResult searchWithTrace(String query, int topK) {
-        return withRequestBudget(() -> searchWithTraceWithinBudget(query, topK));
+        return withRequestBudget(query, () -> searchWithTraceWithinBudget(query, topK));
     }
 
     private NaverSearchService.SearchResult searchWithTraceWithinBudget(String query, int topK) {

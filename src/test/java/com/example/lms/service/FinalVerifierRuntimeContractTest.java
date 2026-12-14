@@ -625,14 +625,37 @@ class FinalVerifierRuntimeContractTest {
                 refreshAllowed, false, false, false);
     }
 
+    @Test
+    void numberedRepairsStillRequireEveryClaimAndItsExactSource() {
+        String numbered = "1. " + FIRST + " [W1](https://example.org/release)\n2. ";
+        String notes = "https://example.org/notes";
+        String accepted = "{\"verdicts\":[true,true]}";
+        assertFalse(ClaimVerifierService.canVerifyAttributedSubset(
+                "1. Uncited assertion. " + FIRST + " [W1](https://example.org/release)"));
+        for (String url : List.of(notes, "https://example.org/wrong")) {
+            String draft = numbered + SECOND + " [W2](" + url + ")";
+            assertAttributedRepair(url, accepted, url.equals(notes) ? "corrected" : "insufficient",
+                    url.equals(notes) ? 3 : 2, FactVerificationStatus.INSUFFICIENT, false, false, false, false, draft);
+        }
+        assertAttributedRepair(notes, "{\"verdicts\":[true,false]}", "rejected", 3,
+                FactVerificationStatus.INSUFFICIENT, false, false, false, false, numbered + SECOND + " [W2](" + notes + ")");
+    }
+
     private static void assertAttributedRepair(String secondCitation, String judgments, String expected, int expectedCalls,
             FactVerificationStatus classifierStatus, boolean refreshAllowed, boolean metaInsufficient,
             boolean officialCitationRequired, boolean secondPageAvailable) {
+        String corrected = FIRST + " [W1](https://example.org/release)\n"
+                + SECOND + ("https://example.org/third".equals(secondCitation) ? " [W3](" : " [W2](") + secondCitation + ")";
+        assertAttributedRepair(secondCitation, judgments, expected, expectedCalls, classifierStatus, refreshAllowed,
+                metaInsufficient, officialCitationRequired, secondPageAvailable, corrected);
+    }
+
+    private static void assertAttributedRepair(String secondCitation, String judgments, String expected, int expectedCalls,
+            FactVerificationStatus classifierStatus, boolean refreshAllowed, boolean metaInsufficient,
+            boolean officialCitationRequired, boolean secondPageAvailable, String corrected) {
         boolean freshOnly = officialCitationRequired && refreshAllowed;
         boolean staleSnippets = metaInsufficient || freshOnly;
         boolean aliasesFirstPage = "https://example.org:443/release/".equals(secondCitation);
-        String corrected = FIRST + " [W1](https://example.org/release)\n"
-                + SECOND + ("https://example.org/third".equals(secondCitation) ? " [W3](" : " [W2](") + secondCitation + ")";
         String boundContext = "[W1] https://example.org/release\n" + FIRST
                 + "\n[W2] https://example.org/notes\n" + SECOND;
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -1000,11 +1023,11 @@ class FinalVerifierRuntimeContractTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"current_supported", "stale_release", "wrong_release_line", "unknown"})
+    @ValueSource(strings = {"current_supported", "spaced_current", "stale_release", "wrong_release_line", "unknown"})
     void externalFactJudgesTheBoundParagraphOnceWithoutRewriting(String scenario) {
         String url = "https://example.org/project/release-notes";
         String question = "Which identifier was assigned by the latest release in the current line?";
-        String primary = FIRST + " [W1]";
+        String primary = FIRST + ("spaced_current".equals(scenario) ? " [W1] (" + url + ")" : " [W1]");
         String context = switch (scenario) {
             case "stale_release" -> "The preceding release assigned TEST-17. The current release assigned TEST-21.";
             case "wrong_release_line" -> "A different release line assigned TEST-17.";
@@ -1025,7 +1048,7 @@ class FinalVerifierRuntimeContractTest {
                 assertTrue(prompt.contains(context));
                 assertFalse(prompt.contains("free shipping"));
                 return switch (scenario) {
-                    case "current_supported" -> reply("{\"verdicts\":[true]}");
+                    case "current_supported", "spaced_current" -> reply("{\"verdicts\":[true]}");
                     case "unknown" -> reply("invalid");
                     default -> reply("{\"verdicts\":[false]}");
                 };
@@ -1038,7 +1061,7 @@ class FinalVerifierRuntimeContractTest {
         var result = service.verifyExternalFact(question, CONTEXT, "", primary + "\n\nFree shipping is also included.",
                 "answer-model", false, Map.of("W1", new ClaimVerifierService.WebPassage(url, context)));
 
-        assertEquals("current_supported".equals(scenario), result.attributedRepairAccepted());
+        assertEquals("current_supported".equals(scenario) || "spaced_current".equals(scenario), result.attributedRepairAccepted());
         assertEquals(1, judgeCalls.get());
         assertEquals(0, TraceStore.get("factVerifier.corrective.attempts"));
         if (result.attributedRepairAccepted()) {
@@ -1116,6 +1139,95 @@ class FinalVerifierRuntimeContractTest {
         assertEquals(1, metaCalls.get());
         assertEquals(1, attributedCorrections.get());
         assertEquals(invalidCitation ? 0 : 1, judgmentCalls.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"supported", "wrong_marker", "unsupported", "conflicting", "origin_veto"})
+    void ordinaryEntityCorrectionBindsClaimToCurrentPassageBeforeRelease(String scenario) {
+        String question = "Which identifier and rating did the product documentation list?";
+        String url = "https://example.org/product-manual";
+        String excerpt = "The documented product identifier is TEST-17 and its rating is 48 watts.";
+        String draft = "The documented product identifier is TEST-15 and its rating is 48 watts.";
+        boolean originVeto = "origin_veto".equals(scenario);
+        String validUrl = "https://example.org/second-manual";
+        String validExcerpt = "The surviving product documentation lists the identifier TEST-17.";
+        String conflictingBody = "The product documentation lists a conflicting rating of 36 watts.";
+        String corrected = "unsupported".equals(scenario) ? excerpt.replace("48", "36") : excerpt;
+        String marker = "wrong_marker".equals(scenario) ? " [W9]" : " [W1]";
+        AtomicInteger metaCalls = new AtomicInteger();
+        AtomicInteger repairCalls = new AtomicInteger();
+        AtomicInteger judgeCalls = new AtomicInteger();
+        ChatModel verifierModel = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                if (prompt.contains("CONSISTENT, MISMATCH, or INSUFFICIENT")) {
+                    metaCalls.incrementAndGet();
+                    return reply("conflicting".equals(scenario) ? "{\"verdict\":\"CONFLICTING\"}"
+                            : "{\"verdict\":\"INSUFFICIENT\"}");
+                }
+                assertTrue(prompt.contains("Cover each requested fact."));
+                if (originVeto) {
+                    assertTrue(prompt.contains(validUrl));
+                    assertTrue(prompt.contains(validExcerpt));
+                    assertFalse(prompt.contains(url));
+                    assertFalse(prompt.contains(excerpt));
+                } else {
+                    assertTrue(prompt.contains(url));
+                    assertTrue(prompt.contains(excerpt));
+                }
+                assertFalse(prompt.contains(draft));
+                repairCalls.incrementAndGet();
+                return reply("{\"status\":\"CORRECTED\",\"content\":\"" + corrected + marker + "\"}");
+            }
+        };
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                judgeCalls.incrementAndGet();
+                String prompt = ((UserMessage) messages.get(0)).singleText();
+                assertTrue(prompt.contains(question));
+                assertTrue(prompt.contains(url));
+                assertTrue(prompt.contains(excerpt));
+                return reply("supported".equals(scenario) ? "{\"verdicts\":[true]}"
+                        : "{\"verdicts\":[false]}");
+            }
+        };
+        var service = verifier(verifierModel, mock(FactStatusClassifier.class), new ClaimVerifierService(judge, null));
+        var entities = mock(NamedEntityValidator.class);
+        when(entities.validateAnswerEntities(eq(draft), anyList()))
+                .thenReturn(new NamedEntityValidator.ValidationResult(true, List.of("TEST-15")));
+        ReflectionTestUtils.setField(service, "namedEntityValidator", entities);
+        var passages = new java.util.LinkedHashMap<String, ClaimVerifierService.WebPassage>();
+        passages.put("W1", new ClaimVerifierService.WebPassage(url, excerpt));
+        if (originVeto) {
+            var scraper = mock(PageContentScraper.class);
+            when(scraper.fetchEvidencePage(url, 1_000, false))
+                    .thenReturn(new PageContentScraper.EvidencePage(conflictingBody, false));
+            var analyzer = (SourceAnalyzerService) ReflectionTestUtils.getField(service, "sourceAnalyzer");
+            when(analyzer.analyze(eq(question), contains("conflicting rating")))
+                    .thenReturn(com.example.lms.domain.enums.SourceCredibility.CONFLICTING);
+            ReflectionTestUtils.setField(service, "sourcePageScraper", scraper);
+            passages.put("W2", new ClaimVerifierService.WebPassage(validUrl, validExcerpt));
+        }
+        var result = service.verifyOrdinaryWebSubset(question, excerpt, "", draft, "answer-model", false,
+                passages, originVeto);
+
+        assertEquals(1, metaCalls.get());
+        assertEquals("conflicting".equals(scenario) ? 0 : 1, repairCalls.get());
+        assertEquals("supported".equals(scenario) || "unsupported".equals(scenario) ? 1 : 0, judgeCalls.get());
+        assertFalse(result.acceptedForMemory());
+        assertEquals("supported".equals(scenario), result.attributedRepairAccepted());
+        if (originVeto) {
+            assertTrue(result.releaseBlocked());
+            assertFalse(result.answer().contains(url));
+        }
+        if ("supported".equals(scenario)) {
+            assertTrue(result.outcomeKnown());
+            assertFalse(result.releaseBlocked());
+            assertEquals("partial", result.status());
+            assertEquals(excerpt + " [W1](" + url + ")", result.answer());
+        } else {
+            assertFalse(result.answer().contains(draft));
+        }
     }
 
     @ParameterizedTest
@@ -1354,13 +1466,16 @@ class FinalVerifierRuntimeContractTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true,INSUFFICIENT,true", "false,true,INSUFFICIENT,false",
-            "true,false,INSUFFICIENT,false", "true,true,MISMATCH,false"})
+    @CsvSource({"true,true,INSUFFICIENT,true,false", "false,true,INSUFFICIENT,false,false",
+            "true,false,INSUFFICIENT,false,false", "true,true,MISMATCH,false,false",
+            "true,true,INSUFFICIENT,true,true", "false,true,INSUFFICIENT,false,true",
+            "true,false,INSUFFICIENT,false,true", "true,true,MISMATCH,false,true"})
     void insufficientMetaAllowsOnlyExplicitlyBoundCompleteExternalClaimRecheck(
-            boolean supported, boolean bound, String metaVerdict, boolean accepted) {
+            boolean supported, boolean bound, String metaVerdict, boolean accepted, boolean spaced) {
         String url = "https://example.org/project/release-notes";
         String question = "Which identifier was assigned according to the current release notes?";
-        String draft = FIRST + (bound ? " [W1]" : " [W1](https://example.org/other)");
+        String draft = FIRST + (spaced ? " [W1] (" + (bound ? url : "https://example.org/other") + ")"
+                : bound ? " [W1]" : " [W1](https://example.org/other)");
         AtomicInteger metaCalls = new AtomicInteger();
         ChatModel meta = new ChatModel() {
             @Override public ChatResponse chat(List<ChatMessage> messages) {
@@ -1385,6 +1500,36 @@ class FinalVerifierRuntimeContractTest {
         assertEquals(accepted, result.acceptedForMemory());
         assertEquals(bound && "INSUFFICIENT".equals(metaVerdict) ? 1 : 0, judgeCalls.get());
         if (accepted) assertEquals(FIRST + " [W1](" + url + ")", result.answer());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aStandaloneAnalogyCannotReplaceTheDefinitionButAShortExplanationCan(boolean analogyOnly) {
+        String principle = "입자의 위치와 운동량을 동시에 임의의 정밀도로 정할 수는 없다.";
+        String analogy = "파동을 떠올리면 이해하기 쉬워.";
+        AtomicInteger calls = new AtomicInteger();
+        ChatModel judge = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                return reply(calls.getAndIncrement() == 0 ? "{\"claims\":[\"S0\",\"S1\"]}"
+                        : analogyOnly ? "{\"verdicts\":[false,true]}" : "{\"verdicts\":[true,false]}");
+            }
+        };
+        ChatModel meta = new ChatModel() {
+            @Override public ChatResponse chat(List<ChatMessage> messages) {
+                return reply("{\"verdict\":\"CONSISTENT\"}");
+            }
+        };
+        var classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(FactVerificationStatus.PASS);
+        var service = verifier(meta, classifier, new ClaimVerifierService(judge, null));
+        var result = service.verifyDetailed("하이젠베르크의 불확정성 원리가 뭐야?", principle + " " + analogy,
+                "", principle + "\n\n" + analogy, "answer-model", false);
+        assertEquals(analogyOnly ? "insufficient" : "partial", result.status());
+        assertTrue(result.outcomeKnown());
+        assertFalse(result.acceptedForMemory());
+        if (!analogyOnly) assertEquals(principle, result.answer());
+        assertEquals(2, calls.get());
     }
 
     @ParameterizedTest

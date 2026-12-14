@@ -475,26 +475,59 @@ class ContinuousEngineTests(unittest.TestCase):
         self.assertIn("src/gamma.py", after_timeout["protectedCodexPaths"])
         self.assertEqual(after_timeout["tasks"]["t-unseen"]["stage"], "DEFERRED_INCOMPLETE_LEASE_INVENTORY")
 
-        # 3. Pending Codex ticket transitions to `verified` WITHOUT another file edit (same `pending_sha`!) -> resolves t-beta!
+        # 3. The matching workspace ticket verifies the bytes but cannot satisfy campaign acceptance.
+        matching = {
+            "id": "vq-pending-1",
+            "worker": "codex-subdealer",
+            "state": "verified",
+            "paths": ["src/beta.py"],
+            "postimages": {"src/beta.py": pending_sha},
+            "resolvedAt": "2026-12-13T01:00:00+00:00",
+        }
         ace.absorb_codex_deltas(
             self.store,
             repo_root=self.root,
             lease_inventory={"claims": []},
-            coord_status={
-                "verifyQueue": [
-                    {
-                        "id": "vq-pending-1",
-                        "worker": "codex-subdealer",
-                        "state": "verified",
-                        "paths": ["src/beta.py"],
-                        "postimages": {"src/beta.py": pending_sha},
-                    }
-                ]
-            },
+            coord_status={"verifyQueue": [matching]},
         )
         after_verified = self.store.load()
-        self.assertEqual(after_verified["tasks"]["t-beta"]["stage"], "RESOLVED_BY_CODEX_SUBDEALER")
+        self.assertEqual(after_verified["tasks"]["t-beta"]["stage"], "FAIL")
+        self.assertEqual(after_verified["tasks"]["t-beta"]["remainingAcceptance"], ["beta passes"])
+        self.assertEqual(after_verified["baselineHashes"]["src/beta.py"], pending_sha)
+        delta = next(row for row in after_verified["absorbedCodexDeltas"] if row["path"] == "src/beta.py")
+        self.assertEqual(delta["verifiedTicketId"], matching["id"])
         self.assertEqual(after_verified["tasks"]["t-unseen"]["stage"], "READY")
+        result = ace.record_verification_outcome(
+            self.store, "t-beta", passed=True, evidence="beta passes", repo_root=self.root
+        )
+        self.assertEqual(result["stage"], "PASS")
+
+    def test_codex_postimage_selection_uses_latest_live_matching_ticket(self) -> None:
+        ace.init_campaign(
+            self.store, goal="Verify scoped postimage selection", acceptance=["alpha passes"], repo_root=self.root,
+            initial_tasks=[{
+                "worker": "t-alpha", "access": "edit", "allowed_paths": ["src/alpha.py"],
+                "goal": "Verify alpha", "acceptance": ["alpha passes"],
+            }],
+        )
+        original_bytes = (self.store.dir / "campaign.json").read_bytes()
+        target = self.root / "src" / "alpha.py"
+        target.write_text("ALPHA = 'changed'\n", encoding="utf-8")
+        path = "src/alpha.py"
+        sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        latest = {
+            "id": "vq-live-new", "worker": "codex-subdealer", "state": "verified", "paths": [path],
+            "postimages": {path: sha}, "resolvedAt": "2026-12-13T01:00:00+00:00",
+        }
+        older = {**latest, "id": "vq-live-old", "resolvedAt": "2026-12-13T00:00:00+00:00"}
+        stale = {**latest, "id": "vq-stale", "postimages": {path: "0" * 64}}
+        for queue in ([latest, older, stale], [stale, older, latest]):
+            with self.subTest(queue=[item["id"] for item in queue]):
+                self.store.save(json.loads(original_bytes))
+                result = ace.absorb_codex_deltas(
+                    self.store, repo_root=self.root, lease_inventory={"claims": []}, coord_status={"verifyQueue": queue}
+                )
+                self.assertEqual(result["absorbedDeltas"][0]["verifiedTicketId"], latest["id"])
 
     def test_rollback_cas_null_postimage_secret_block_and_abort_reporting(self) -> None:
         ace.init_campaign(self.store, goal="Atomic patch rollback", acceptance=["verified"], repo_root=self.root)

@@ -83,13 +83,16 @@ def _latest_transcript(brain_dir: Path | None = None) -> Path | None:
             for entry in entries:
                 if not entry.is_dir(follow_symlinks=False):
                     continue
-                cand = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
-                try:
-                    st = cand.lstat()
-                except OSError:
-                    continue
-                if newest is None or st.st_mtime_ns > newest[0]:
-                    newest = (st.st_mtime_ns, cand)
+                logs_dir = Path(entry.path) / ".system_generated" / "logs"
+                for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+                    cand = logs_dir / fname
+                    try:
+                        st = cand.lstat()
+                    except OSError:
+                        continue
+                    if newest is None or st.st_mtime_ns > newest[0]:
+                        newest = (st.st_mtime_ns, cand)
+                    break
     except OSError:
         return None
     return newest[1] if newest else None
@@ -145,30 +148,83 @@ def _campaign_summary(root: Path, campaign_id: str) -> dict[str, Any] | None:
     }
 
 
+def _resolve_challenger_model_policy(
+    root: Path,
+    *,
+    model: str | None = None,
+    transcript_path: Path | None = None,
+    explicit_policy: str | None = None,
+) -> dict[str, Any]:
+    import agy_native_policy as npol
+
+    req = str(model or "").strip().lower()
+    if req in ("carbon", "gemini-4-carbon"):
+        return npol.resolve_model_execution_policy(selected_model=npol.CARBON, repo_root=root, explicit_policy=explicit_policy)
+    if req in ("hydrogen", "gemini-4-hydrogen"):
+        return npol.resolve_model_execution_policy(selected_model=npol.HYDROGEN, repo_root=root, explicit_policy=explicit_policy)
+
+    t_path = transcript_path if transcript_path is not None else (_latest_transcript() if req == "auto" else None)
+    sig: dict[str, Any] = {"selectedModel": None, "observedModel": None, "rawObservedModel": None}
+    if t_path is not None:
+        sig = npol.extract_transcript_model_signals(t_path)
+        if sig.get("selectedModel") is None and sig.get("observedModel") is None:
+            sib_full = t_path.parent / "transcript_full.jsonl"
+            if sib_full != t_path and sib_full.is_file():
+                sig = npol.extract_transcript_model_signals(sib_full)
+    if req == "auto":
+        return npol.resolve_model_execution_policy(
+            selected_model=sig.get("selectedModel"),
+            observed_model=sig.get("observedModel"),
+            repo_root=root,
+            explicit_policy=explicit_policy,
+        )
+    return npol.resolve_model_execution_policy(selected_model=npol.CARBON, repo_root=root)
+
+
 def collect_status(
     root: Path = REPO_ROOT,
     *,
     campaign_id: str = "",
     transcript_path: Path | None = None,
     cap_bytes: int = COCKPIT_WIRE_CAP,
+    explicit_policy: str | None = None,
 ) -> dict[str, Any]:
-    """Build a bounded <1.32KB Carbon-centric status packet for CLI or MCP cockpit."""
+    """Build a bounded <1.32KB model-aware status packet for CLI or MCP cockpit."""
     t_path = transcript_path or _latest_transcript()
     model_sig: dict[str, Any] = {"selectedModel": None, "observedModel": None, "rawObservedModel": None}
-    if t_path is not None:
-        try:
-            import agy_native_policy as npol
+    model_pol: dict[str, Any] = {}
+    try:
+        import agy_native_policy as npol
+        if t_path is not None:
             model_sig = npol.extract_transcript_model_signals(t_path)
-        except Exception:
-            pass
+            if model_sig.get("selectedModel") is None and model_sig.get("observedModel") is None:
+                sib_full = t_path.parent / "transcript_full.jsonl"
+                if sib_full != t_path and sib_full.is_file():
+                    model_sig = npol.extract_transcript_model_signals(sib_full)
+        model_pol = npol.resolve_model_execution_policy(
+            selected_model=model_sig.get("selectedModel"),
+            observed_model=model_sig.get("observedModel"),
+            repo_root=root,
+            explicit_policy=explicit_policy,
+        )
+    except Exception:
+        model_pol = {}
     packet: dict[str, Any] = {
         "ok": True,
         "schema": SCHEMA,
-        "carbonLead": model_sig.get("selectedModel") == "gemini-4-carbon",
+        "carbonLead": model_pol.get("executionProfile") == "CARBON_ACTIVE_DEV",
         "nativeModel": {
             "selected": model_sig.get("selectedModel"),
             "observed": model_sig.get("observedModel"),
             "raw": model_sig.get("rawObservedModel"),
+        },
+        "modelPolicy": {
+            "profile": model_pol.get("executionProfile"),
+            "activeModel": model_pol.get("activeModel"),
+            "source": model_pol.get("policySource"),
+            "directWorkAllowed": model_pol.get("directWorkAllowed"),
+            "summaryOnly": model_pol.get("summaryOnlyContext"),
+            "promptBudgetKB": int((model_pol.get("promptBudgetBytes") or 12288) // 1024),
         },
         "admission": _eye_admission(root),
         "coord": _coord_counts(root),
@@ -188,6 +244,8 @@ def collect_status(
         packet["nativeModel"].pop("raw", None)
     if _wire_len(packet) > cap_bytes:
         packet.pop("admission", None)
+    if _wire_len(packet) > cap_bytes:
+        packet.pop("traceIndexEntries", None)
     return packet
 
 
@@ -197,8 +255,11 @@ def build_dynamic_plan(
     goal: str,
     files: list[str] | tuple[str, ...] = (),
     classroom: bool = False,
+    model: str | None = None,
+    transcript_path: Path | None = None,
+    explicit_policy: str | None = None,
 ) -> dict[str, Any]:
-    """Select optimal 4-tier Carbon/SOL/Devin/run_workflow allocation with trace-reuse lookup."""
+    """Select optimal model-differentiated Carbon/Hydrogen/SOL/Devin allocation with trace-reuse lookup."""
     clean_files = [str(f).strip() for f in files if str(f).strip()]
     trace_hit: dict[str, Any] = {"classification": "UNCONFIRMED"}
     try:
@@ -213,6 +274,88 @@ def build_dynamic_plan(
     adm = _eye_admission(root)
     eff_slots = int(adm.get("effectiveSlots") or 6)
     complex_hit = bool(COMPLEX_HINT_RE.search(goal))
+    pol = _resolve_challenger_model_policy(
+        root, model=model, transcript_path=transcript_path, explicit_policy=explicit_policy,
+    )
+    exec_profile = pol.get("executionProfile")
+
+    if exec_profile == "UNIDENTIFIED_EXPLICIT_REQUIRED":
+        return {
+            "ok": False,
+            "schema": SCHEMA,
+            "tier": "POLICY_SELECTION_REQUIRED",
+            "executionProfile": exec_profile,
+            "modelIdentified": False,
+            "requiresExplicitConfig": True,
+            "neverGuessed": True,
+            "configPath": "configs/agy-model-policy.json",
+            "error": "runtime_model_unidentified_explicit_policy_required",
+        }
+    if exec_profile == "NEON_EXCLUDED":
+        return {
+            "ok": False,
+            "schema": SCHEMA,
+            "tier": "NEON_EXCLUDED",
+            "executionProfile": exec_profile,
+            "modelIdentified": True,
+            "neonExcluded": True,
+            "error": "neon_model_policy_excluded",
+        }
+
+    if exec_profile == "HYDROGEN_ORCHESTRATOR":
+        if trace_hit.get("classification") == "DIRECT_REUSE":
+            tier = "H0_HYDROGEN_REUSE_ONLY"
+            sol_slots, devin_slots, use_wf = 0, 0, False
+        elif len(clean_files) <= 2 and not complex_hit:
+            tier = "H1_HYDROGEN_DELEGATED_MICRO"
+            sol_slots = 1 if len(clean_files) >= 2 else 0
+            devin_slots = min(max(1, len(clean_files) or 1), max(1, eff_slots))
+            use_wf = False
+        elif len(clean_files) <= 6 and not complex_hit:
+            tier = "H2_HYDROGEN_SOL_DESIGN_DEVIN_EXEC"
+            sol_slots = 2
+            devin_slots = min(10, max(3, eff_slots))
+            use_wf = False
+        else:
+            tier = "H3_HYDROGEN_FULL_ORCHESTRATOR"
+            sol_slots = 5
+            devin_slots = min(20, max(6, eff_slots))
+            use_wf = False
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "schema": SCHEMA,
+            "tier": tier,
+            "classroom": bool(classroom),
+            "executionProfile": exec_profile,
+            "activeModel": pol.get("activeModel"),
+            "policySource": pol.get("policySource"),
+            "carbonMode": "Hydrogen Master Orchestrator (Distributed Execution)",
+            "allocation": {
+                "sol62Slots": sol_slots,
+                "sol62VerifierReserved": 1 if sol_slots >= 2 else 0,
+                "devinMaxSlots": devin_slots,
+                "effectiveHostSlots": eff_slots,
+                "useBatchSlice": True,
+                "useRunWorkflow": use_wf,
+                "directWorkAllowed": False,
+                "summaryOnlyContext": True,
+                "promptBudgetBytes": 32 * 1024,
+            },
+            "recommendedTools": [
+                "agy_turn_cockpit",
+                "agy_fleet_validate",
+                "agy_fleet_launch",
+                "agy_fleet_sol_packet",
+                "agy_batch_slice",
+            ],
+            "traceReuse": {
+                "classification": trace_hit.get("classification"),
+                "priorRunId": trace_hit.get("priorRunId"),
+                "guards": [g.get("id") for g in (trace_hit.get("counterexampleGuards") or []) if isinstance(g, dict)],
+            },
+        }
+        return out
 
     if trace_hit.get("classification") == "DIRECT_REUSE":
         tier = "T1_CARBON_DIRECT"
@@ -230,11 +373,14 @@ def build_dynamic_plan(
         tier = "T4_CHALLENGER_CAMPAIGN"
         sol_slots, devin_slots, use_wf = 5, min(20, max(6, eff_slots)), True
 
-    out: dict[str, Any] = {
+    out = {
         "ok": True,
         "schema": SCHEMA,
         "tier": tier,
         "classroom": bool(classroom),
+        "executionProfile": exec_profile or "CARBON_ACTIVE_DEV",
+        "activeModel": pol.get("activeModel") or "gemini-4-carbon",
+        "policySource": pol.get("policySource") or "default_carbon",
         "carbonMode": "Gemini 4 Carbon (High)",
         "allocation": {
             "sol62Slots": sol_slots,
@@ -243,6 +389,11 @@ def build_dynamic_plan(
             "effectiveHostSlots": eff_slots,
             "useBatchSlice": True,
             "useRunWorkflow": use_wf,
+            "directWorkAllowed": True,
+            "summaryOnlyContext": False,
+            "selfCompute": "active",
+            "avoidRedundantCalls": True,
+            "promptBudgetBytes": 128 * 1024,
         },
         "traceReuse": {
             "classification": trace_hit.get("classification"),
@@ -516,6 +667,64 @@ def cas_rollback(
     return {"ok": True, "status": "restored" if apply else "dry_run", "changeId": change_id or "ALL", "actions": actions}
 
 
+def compare_model_strategies(root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Compare Carbon Active-Dev vs Hydrogen Master Orchestrator on 4 matched workloads (zero quota fabrication)."""
+    workloads = [
+        {"id": "W1_narrow_fix", "goal": "Fix localized guard in one script", "files": ["scripts/agy_native_policy.py"], "classroom": False},
+        {"id": "W2_multi_file_feature", "goal": "Implement and test 4-file feature update", "files": ["a.py", "b.py", "c.py", "d.py"], "classroom": False},
+        {"id": "W3_complex_arch_conflict", "goal": "Architecture analysis and conflict resolution across modules", "files": ["scripts/agy_fleet_hook.py", "scripts/agy_continuous_engine.py"], "classroom": False},
+        {"id": "W4_full_campaign", "goal": "Multi-wave orchestration campaign across 10+ files", "files": [f"mod_{i}.py" for i in range(10)], "classroom": False},
+    ]
+    cases = []
+    carbon_direct_count = 0
+    hydrogen_direct_count = 0
+    carbon_deleg_slots = 0
+    hydrogen_deleg_slots = 0
+    for w in workloads:
+        c_plan = build_dynamic_plan(root, goal=w["goal"], files=w["files"], classroom=w["classroom"], model="carbon")
+        h_plan = build_dynamic_plan(root, goal=w["goal"], files=w["files"], classroom=w["classroom"], model="hydrogen")
+        if c_plan["allocation"]["directWorkAllowed"]:
+            carbon_direct_count += 1
+        if h_plan["allocation"]["directWorkAllowed"]:
+            hydrogen_direct_count += 1
+        carbon_deleg_slots += c_plan["allocation"]["sol62Slots"] + c_plan["allocation"]["devinMaxSlots"]
+        hydrogen_deleg_slots += h_plan["allocation"]["sol62Slots"] + h_plan["allocation"]["devinMaxSlots"]
+        cases.append({
+            "id": w["id"],
+            "fileCount": len(w["files"]),
+            "carbon": {
+                "tier": c_plan["tier"],
+                "sol62Slots": c_plan["allocation"]["sol62Slots"],
+                "devinMaxSlots": c_plan["allocation"]["devinMaxSlots"],
+                "directWorkAllowed": c_plan["allocation"]["directWorkAllowed"],
+                "summaryOnlyContext": c_plan["allocation"]["summaryOnlyContext"],
+                "promptBudgetBytes": c_plan["allocation"]["promptBudgetBytes"],
+            },
+            "hydrogen": {
+                "tier": h_plan["tier"],
+                "sol62Slots": h_plan["allocation"]["sol62Slots"],
+                "devinMaxSlots": h_plan["allocation"]["devinMaxSlots"],
+                "directWorkAllowed": h_plan["allocation"]["directWorkAllowed"],
+                "summaryOnlyContext": h_plan["allocation"]["summaryOnlyContext"],
+                "promptBudgetBytes": h_plan["allocation"]["promptBudgetBytes"],
+            },
+        })
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "comparisonKind": "matched_workload_allocation",
+        "cases": cases,
+        "summary": {
+            "carbonDirectAllowedCases": carbon_direct_count,
+            "hydrogenDirectAllowedCases": hydrogen_direct_count,
+            "carbonTotalMaxDelegatedSlots": carbon_deleg_slots,
+            "hydrogenTotalMaxDelegatedSlots": hydrogen_deleg_slots,
+            "providerSubscriptionQuotaDeduction": "NOT_OBSERVED",
+            "liveTwoArmUiComparison": "NOT_RUN_REQUIRES_OFFICIAL_UI_MODEL_SWITCH",
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agy_challenger_engine.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -524,11 +733,16 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--campaign", default="")
     p_st.add_argument("--transcript", default="")
     p_st.add_argument("--cap-bytes", type=int, default=COCKPIT_WIRE_CAP)
+    p_st.add_argument("--explicit-policy", default=None)
 
     p_pl = sub.add_parser("plan")
     p_pl.add_argument("--goal", required=True)
     p_pl.add_argument("--files", default="")
     p_pl.add_argument("--classroom", action="store_true")
+    p_pl.add_argument("--model", default=None, choices=["auto", "carbon", "hydrogen"])
+
+    p_cmp = sub.add_parser("compare-models")
+    p_cmp.add_argument("--out", type=Path, default=None)
 
     p_q = sub.add_parser("quantify")
     p_q.add_argument("--before-dir", type=Path, required=True)
@@ -551,10 +765,16 @@ def main(argv: list[str] | None = None) -> int:
             campaign_id=args.campaign,
             transcript_path=Path(args.transcript) if args.transcript else None,
             cap_bytes=args.cap_bytes,
+            explicit_policy=args.explicit_policy,
         )
     elif args.cmd == "plan":
         files = [x.strip() for x in args.files.split(",") if x.strip()]
-        res = build_dynamic_plan(REPO_ROOT, goal=args.goal, files=files, classroom=args.classroom)
+        res = build_dynamic_plan(REPO_ROOT, goal=args.goal, files=files, classroom=args.classroom, model=args.model)
+    elif args.cmd == "compare-models":
+        res = compare_model_strategies(REPO_ROOT)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     elif args.cmd == "quantify":
         res = quantify_before_after(args.before_dir, args.after_dir, evidence_dir=args.evidence_dir)
         if args.out is not None:

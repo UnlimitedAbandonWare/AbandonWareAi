@@ -106,6 +106,21 @@ class ChatRerankStepTest {
     }
 
     @Test
+    void anExtraRelevantLocatorDoesNotEvictTheProtectedCandidates() {
+        String query = "aurora burst damage";
+        var first = titledWebDoc("aurora burst damage", "https://example.org/aurora/spec-a", query);
+        var second = titledWebDoc("aurora burst damage", "https://example.org/aurora/spec-b", query);
+        var third = titledWebDoc("aurora burst damage", "https://example.org/aurora/spec-c", query);
+        var extra = titledWebDoc("aurora burst damage", "https://example.org/aurora/spec-d", query);
+        var expected = List.of(first, second, third);
+
+        assertEncoderCandidates(query, List.of(documents.get(0), documents.get(1), documents.get(2),
+                first, second, third), expected);
+        assertEncoderCandidates(query, List.of(documents.get(0), documents.get(1), documents.get(2),
+                first, second, third, extra), expected);
+    }
+
+    @Test
     void genericBigramDoesNotPromoteAnUnrelatedEntity() {
         var first = Content.from("The retailer sells several audio devices.");
         var second = Content.from("The store inventory includes wireless adapters.");

@@ -47,6 +47,17 @@ class RuleConflictLintTest(unittest.TestCase):
         res = m.scan(self.root)
         self.assertFalse(any(x["status"] == "WARN" for x in res))
 
+    def test_dispatch_choices_are_not_a_medium_default(self):
+        choices = "`-Effort low|medium|high|ultra`"
+        (self.root / "AGENTS.md").write_text(
+            f"Use {choices} when selecting a tier.\n"
+            f"{choices} 기본 `medium`\n"
+            f"{choices} ultra 금지\n"
+            f"{choices} effort=medium\n"
+            "-Effort medium\n", encoding="utf-8")
+        self.assertEqual([(row["line"], row["pattern"]) for row in m.scan(self.root)],
+                         [(n, "effort-medium-ultra-ban") for n in (2, 3, 4, 5)])
+
     def test_active_handoff_and_hardcoded_dispatch_cap_are_checked(self):
         pack = self.root / "data/agent-handoff/DOT_MEMORY_PACK.md"
         pack.parent.mkdir(parents=True)

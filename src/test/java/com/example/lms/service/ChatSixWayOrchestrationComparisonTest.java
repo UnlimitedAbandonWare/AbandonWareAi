@@ -126,7 +126,7 @@ class ChatSixWayOrchestrationComparisonTest {
         when(exa.search(anyString(), anyInt(), eq(false), anyLong()))
                 .thenReturn(new ExaWebSearchService.SearchResult(List.of(), "TRUE_ZERO", 200, 0, true, false));
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(anyString(), any(), anyInt(), eq(deadline), eq(true)))
                 .thenReturn(CodexWebSearchService.Attempt.liveResultForVerification(codexSnippet));
 
@@ -183,7 +183,7 @@ class ChatSixWayOrchestrationComparisonTest {
 
         String codexSnippet = "Title: Hebi Direct\n버튜버 헤비 정보\nURL: https://example.net/hebi-only";
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(eq("헤비가 뭐야?"), any(), anyInt(), eq(deadline), eq(true)))
                 .thenReturn(CodexWebSearchService.Attempt.liveResultForVerification(codexSnippet));
 
@@ -269,7 +269,7 @@ class ChatSixWayOrchestrationComparisonTest {
                 .thenReturn(new ExaWebSearchService.SearchResult(List.of(), "TRUE_ZERO", 200, 0, true, false));
         String codexSnippet = "Title: Hebi Live Result\n헤비 버추얼 아티스트 live grounded result\nURL: https://example.org/codex-live";
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(anyString(), any(), anyInt(), eq(deadline), eq(true)))
                 .thenReturn(CodexWebSearchService.Attempt.liveResultForVerification(codexSnippet));
 
@@ -378,7 +378,7 @@ class ChatSixWayOrchestrationComparisonTest {
         TraceStore.putInternal("web.codex.control", "only");
         String unrelatedKo = "Title: 서울 오늘 날씨\n서울 지역 맑음 최고 기온 12도\nURL: https://example.net/weather";
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(eq("스텔라이브 헤비가 누구야?"), any(), anyInt(), eq(deadline), eq(true)))
                 .thenReturn(CodexWebSearchService.Attempt.liveResultForVerification(unrelatedKo));
 
@@ -390,7 +390,7 @@ class ChatSixWayOrchestrationComparisonTest {
         TraceStore.putInternal("web.publicLight", true);
         TraceStore.putInternal("web.codex.control", "only");
         String unrelatedEn = "Title: London Weather\nSunny 18C forecast tomorrow\nURL: https://example.net/london-weather";
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(eq("헤비가 뭐야?"), any(), anyInt(), eq(deadline), eq(true)))
                 .thenReturn(CodexWebSearchService.Attempt.liveResultForVerification(unrelatedEn));
         assertThat(webProvider.searchWithTrace("헤비가 뭐야?", 3).snippets()).isEmpty();
@@ -400,7 +400,7 @@ class ChatSixWayOrchestrationComparisonTest {
         TraceStore.putInternal("web.publicLight", true);
         TraceStore.putInternal("web.codex.control", "only");
         String cambridgeHeavy = "Title: Heavy - Cambridge Dictionary\nHeavy means weighing a lot.\nURL: https://dictionary.cambridge.org/dictionary/english/heavy";
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(eq("헤비가 뭐야?"), any(), anyInt(), eq(deadline), eq(true)))
                 .thenReturn(CodexWebSearchService.Attempt.liveResultForVerification(cambridgeHeavy));
         assertThat(webProvider.searchWithTrace("헤비가 뭐야?", 3).snippets()).containsExactly(cambridgeHeavy);
@@ -422,7 +422,7 @@ class ChatSixWayOrchestrationComparisonTest {
         var attempt = CodexWebSearchService.Attempt.liveResultWithoutSearchCallForVerification(
                 "Title: 헤비\n헤비 정보\nURL: https://example.net/hebi");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-        when(codex.deadline()).thenReturn(deadline);
+        when(codex.deadline(anyString())).thenReturn(deadline);
         when(codex.search(eq("헤비가 뭐야?"), any(), anyInt(), eq(deadline), eq(true))).thenReturn(attempt);
 
         var bounded = webProvider.searchWithTrace("헤비가 뭐야?", 3);

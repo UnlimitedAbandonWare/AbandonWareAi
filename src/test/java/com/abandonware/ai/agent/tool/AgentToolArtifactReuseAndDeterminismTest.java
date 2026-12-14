@@ -11,6 +11,7 @@ import com.example.lms.search.TraceStore;
 import com.example.lms.trace.TraceContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,8 +22,64 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AgentToolArtifactReuseAndDeterminismTest {
+
+    @Test
+    void failedMetadataPublicationCannotReportSuccessOrClobberAnotherWriter(@TempDir Path root) throws Exception {
+        var payload = Map.of("value", "artifact");
+        var seed = new AgentToolArtifactWriter(root.resolve("seed"), null, null, "test");
+        String id = (String) seed.write("probe", "sample", payload).get("artifactId");
+        Path folder = Files.createDirectory(root.resolve("probe"));
+        Path sidecar = folder.resolve("sample-" + id + ".meta.json");
+        Files.createDirectory(sidecar);
+        Files.writeString(sidecar.resolve("occupied"), "preserve");
+        Path otherTemp = Files.writeString(folder.resolve("sample-" + id + ".json.tmp"), "another writer");
+        var writer = new AgentToolArtifactWriter(root, null, null, "test");
+        assertThatThrownBy(() -> writer.write("probe", "sample", payload))
+                .isInstanceOf(ToolInvocationException.class);
+        assertThat(writer.findByArtifactId(null, "probe", id)).isEmpty();
+        assertThat(Files.readString(otherTemp)).isEqualTo("another writer");
+        assertThat(Files.readString(sidecar.resolve("occupied"))).isEqualTo("preserve");
+        try (var files = Files.list(folder)) {
+            assertThat(files.filter(p -> p.toString().endsWith(".tmp")).toList()).containsExactly(otherTemp);
+        }
+        Files.delete(sidecar.resolve("occupied"));
+        Files.delete(sidecar);
+        assertThat(writer.write("probe", "sample", payload).get("artifactId")).isEqualTo(id);
+        var restarted = new AgentToolArtifactWriter(root, null, null, "test");
+        assertThat(restarted.findByArtifactId(null, "probe", id)).isPresent();
+    }
+
+    @Test
+    void independentWritersPublishCompletePayloadAndSidecar(@TempDir Path root) throws Exception {
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        var start = new java.util.concurrent.CyclicBarrier(4);
+        try {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<Map<String, Object>>>();
+            for (int i = 0; i < 4; i++) {
+                tasks.add(pool.submit(() -> {
+                    var writer = new AgentToolArtifactWriter(root, null, null, "test");
+                    start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    return writer.writeScoped("owner", "parallel", "sample", Map.of("value", "one"));
+                }));
+            }
+            var ids = new java.util.HashSet<String>();
+            for (var task : tasks) {
+                ids.add((String) task.get(20, java.util.concurrent.TimeUnit.SECONDS).get("artifactId"));
+            }
+            assertThat(ids).hasSize(1);
+            var restarted = new AgentToolArtifactWriter(root, null, null, "test");
+            assertThat(restarted.findByArtifactId("owner", "parallel", ids.iterator().next())).isPresent();
+            assertThat(restarted.findByArtifactId("other", "parallel", ids.iterator().next())).isEmpty();
+            try (var files = Files.walk(root)) {
+                assertThat(files.filter(Files::isRegularFile).count()).isEqualTo(2);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 
     @AfterEach
     void tearDown() {

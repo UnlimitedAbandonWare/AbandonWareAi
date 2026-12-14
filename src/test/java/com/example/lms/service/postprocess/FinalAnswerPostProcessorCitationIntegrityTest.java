@@ -46,6 +46,32 @@ class FinalAnswerPostProcessorCitationIntegrityTest {
     }
 
     @Test
+    void distinctPassagesOnOneUrlCanBindButDuplicateRangesCannot() {
+        var first = new RagEvidenceMetadata("W1", "WEB", "Opening", URL, null, 10, 12, 1, null, null);
+        var second = new RagEvidenceMetadata("W2", "WEB", "Result", URL, null, 80, 84, 2, null, null);
+        var duplicate = new RagEvidenceMetadata("W3", "WEB", "Duplicate", URL, null, 80, 84, 3, null, null);
+        assertTrue(finish("Result [W2].", List.of(first, second), true).content().contains("[W2]"));
+        String both = finish("Opening [W1]. Result [W2]. Duplicate [W3].",
+                List.of(first, second, duplicate), true).content();
+        assertTrue(both.contains("[W1]"));
+        assertTrue(both.contains("[W2]"));
+        assertFalse(both.contains("[W3]"));
+    }
+
+    @Test
+    void replacesModelSuppliedAppendixRangeWithApprovedPassage() {
+        var first = new RagEvidenceMetadata("W1", "WEB", "Opening", URL, null, 10, 12, 1, null, null);
+        var second = new RagEvidenceMetadata("W2", "WEB", "Result", URL, null, 80, 84, 2, null, null);
+        for (String heading : List.of("---\n### Sources", "### References")) {
+            String body = "Result [W2].\n\n" + heading + "\n- [W2] Draft - " + URL + " (line 10-12)";
+            var result = finish(body, List.of(first, second), true);
+            assertTrue(result.content().contains("- [W2] Result - " + URL + " (line 80-84)"), heading);
+            assertFalse(result.content().contains("(line 10-12)"), heading);
+            assertTrue(result.memoryContent().contains("(line 80-84)"), heading);
+        }
+    }
+
+    @Test
     void conflictingRowsAndCanonicalAliasesDoNotAuthorizeAnotherMarker() {
         String content = finish("A [W1], B [W2], C [W3].", List.of(SOURCE, SOURCE,
                 source("W2", "https://example.org/doc%2Fpart"),

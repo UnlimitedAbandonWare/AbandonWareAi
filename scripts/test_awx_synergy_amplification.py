@@ -2,6 +2,7 @@
 """Comprehensive unit, integration, and fault-drill test suite for Codex+Antigravity Synergy Amplification."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -304,12 +305,71 @@ class HookDedupeAndMarkReconcileTests(unittest.TestCase):
 
 
 class BootDoctorFaultDrillsAndQuantifierTests(unittest.TestCase):
-    def test_boot_doctor_7states_and_port_11438_collision_detection(self):
+    def test_boot_doctor_7states_and_port_11438_shared_declaration(self):
         rep = boot_doc.run_doctor(root=REPO_ROOT, quick=True, live_os=False)
         self.assertEqual(len(rep["sevenStates"]), 7)
         dropins = rep["dropinManifestAudit"]
         self.assertTrue(dropins["accountProtectionCompliant"])
-        self.assertIn("11438", dropins["portCollisions"])
+        self.assertNotIn("11438", dropins["portCollisions"])
+        self.assertIn("11438", dropins["sharedPortDeclarations"])
+        self.assertIn("Ollama-11438", dropins["onDemandDropins"])
+
+    def test_boot_doctor_unrecognized_port_claim_retains_collision(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dropins = root / "configs/post-boot.d"
+            dropins.mkdir(parents=True)
+            for filename, doc in (
+                ("ollama.json", {"tier": "mixed", "endpoints": [
+                    {"name": "Ollama-11438", "port": 11438, "tier": "tier3_on_demand"},
+                ]}),
+                ("rule-breaker.json", {"id": "rule-breaker", "ports": [18290, 11438]}),
+            ):
+                (dropins / filename).write_text(json.dumps(doc), encoding="utf-8")
+            pair = boot_doc.audit_dropin_manifests(root)
+            self.assertNotIn("11438", pair["portCollisions"])
+            self.assertIn("11438", pair["sharedPortDeclarations"])
+            (dropins / "extra.json").write_text('{"id":"extra","ports":[11438]}', encoding="utf-8")
+            audit = boot_doc.audit_dropin_manifests(root)
+            self.assertEqual(len(audit["portCollisions"]["11438"]), 3)
+            self.assertNotIn("11438", audit["sharedPortDeclarations"])
+
+    def test_quantifier_selects_newest_valid_snapshot_by_observation_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = root / "var/session-evidence"
+            ev.mkdir(parents=True)
+            old_name = "codex_friction_baseline_20261206.json"
+            snapshot_name = "codex_friction_later.json"
+            for name, timestamp, selected in (
+                (old_name, "2026-12-06T12:00:00Z", 1),
+                (snapshot_name, "2026-12-07T12:00:00+00:00", 7),
+                ("codex_friction_invalid.json", "2026-12-08T12:00:00Z", False),
+            ):
+                payload = {"generatedAtUtc": timestamp, "toolOutcomes": {}}
+                payload["window"] = {"selectedFiles": selected} if selected else selected
+                (ev / name).write_text(json.dumps(payload), encoding="utf-8")
+            os.utime(ev / old_name, (1900000000, 1900000000))
+            os.utime(ev / snapshot_name, (1000000000, 1000000000))
+            report = esq.generate_quantification_report(root)["observedBaselines"]["codexDesktop"]
+            self.assertEqual(report["selectedFiles"], 7)
+            self.assertEqual(report["readStatus"], "latest_ok:" + snapshot_name)
+            self.assertEqual(report["historicalBaselineFile"], old_name)
+            (ev / old_name).write_text("{broken", encoding="utf-8")
+            self.assertEqual(esq.generate_quantification_report(root)["observedBaselines"]["codexDesktop"],
+                             report)
+
+    def test_quantifier_accepts_timestamp_free_legacy_snapshots_by_mtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            ev = Path(td)
+            baseline = "agy_patterns_baseline_20261206.json"
+            newer = "agy_patterns_after.json"
+            for filename, epoch, selected in ((baseline, 1700000000, 2), (newer, 1700010000, 3)):
+                path = ev / filename
+                path.write_text(json.dumps({"selected": selected, "toolOutcomes": {}}), encoding="utf-8")
+                os.utime(path, (epoch, epoch))
+            doc, status = esq._read_latest_session_json(ev, baseline, "agy_patterns*.json")
+            self.assertEqual((doc["selected"], status), (3, "latest_ok:" + newer))
 
     def test_ephemeral_socket_fault_and_recovery_drill(self):
         # Fault drill: down -> start ephemeral listener -> healthy TCP probe
@@ -350,6 +410,89 @@ class BootDoctorFaultDrillsAndQuantifierTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             lines = (troot / "var" / "selfimprove" / "agy-stop-receipts.jsonl").read_text("utf-8").splitlines()
             self.assertEqual(len(lines), 1)
+
+    def test_concurrent_quantifier_outputs_publish_whole_snapshots(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            output = root / "report.json"
+            output.write_text('{"run":"previous"}\n', encoding="utf-8")
+            ready = threading.Barrier(3, timeout=5)
+            release = threading.Event()
+            candidates = []
+            original_replace = os.replace
+
+            def pause_publication():
+                ready.wait()
+                if not release.wait(timeout=5):
+                    raise TimeoutError("test publication was not released")
+
+            def observe_replace(source, target):
+                if Path(source) not in candidates:
+                    candidates.append(Path(source))
+                    pause_publication()
+                original_replace(source, target)
+
+            def pause_truncated_write(path, content, *, encoding):
+                # The previous direct writer opens the public file before writing any JSON.
+                with path.open("w", encoding=encoding) as handle:
+                    handle.write("{")
+                    handle.flush()
+                    pause_publication()
+                    handle.seek(0)
+                    handle.write(content)
+
+            def invoke(name):
+                return esq.main(["--root", str(root / name), "--out", str(output)])
+
+            with patch.object(esq, "generate_quantification_report", side_effect=lambda path: {"run": path.name}), patch.object(
+                esq.os, "replace", side_effect=observe_replace
+            ), patch.object(Path, "write_text", new=pause_truncated_write), ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(invoke, name) for name in ("first", "second")]
+                try:
+                    ready.wait()
+                    self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"run": "previous"})
+                finally:
+                    release.set()
+                self.assertEqual([job.result(timeout=5) for job in jobs], [0, 0])
+
+            self.assertIn(json.loads(output.read_text(encoding="utf-8"))["run"], ("first", "second"))
+            self.assertEqual(len(set(candidates)), 2)
+            self.assertTrue(all(path.parent == output.parent for path in candidates))
+            self.assertEqual(list(root.iterdir()), [output])
+
+    def test_quantifier_failed_replace_preserves_public_output_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td) / "report.json"
+            previous = '{"run":"previous"}\n'
+            output.write_text(previous, encoding="utf-8")
+            with patch.object(esq, "generate_quantification_report", return_value={"run": "new"}), patch.object(
+                esq.os, "replace", side_effect=PermissionError("synthetic replace failure")
+            ):
+                with self.assertRaises(PermissionError):
+                    esq.main(["--out", str(output)])
+            self.assertEqual(output.read_text(encoding="utf-8"), previous)
+            self.assertEqual(list(output.parent.iterdir()), [output])
+
+    def test_quantifier_retries_one_windows_sharing_collision(self):
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td) / "report.json"
+            original_replace = os.replace
+            sharing_collision = PermissionError("synthetic sharing collision")
+            sharing_collision.winerror = 32
+
+            def replace_after_collision(source, target):
+                if publish.call_count == 1:
+                    raise sharing_collision
+                original_replace(source, target)
+
+            with patch.object(esq, "generate_quantification_report", return_value={"run": "new"}), patch.object(
+                esq.os, "replace", side_effect=replace_after_collision
+            ) as publish:
+                self.assertEqual(esq.main(["--out", str(output)]), 0)
+            self.assertEqual(publish.call_count, 2)
+            self.assertEqual(publish.call_args_list[0], publish.call_args_list[1])
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"run": "new"})
+            self.assertEqual(list(output.parent.iterdir()), [output])
 
     def test_sol02_counterexamples_hook_port_model_quantifier_and_envline(self):
         import agy_continuous_engine as ace

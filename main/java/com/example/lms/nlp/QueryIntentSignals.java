@@ -129,7 +129,7 @@ public final class QueryIntentSignals {
     private static final Pattern DOMAIN = Pattern.compile(
             "^(?<domain>" + WORD + "?(?:\\h+" + WORD + "?){0,3}?)" + DOMAIN_SUFFIX + "(?=\\h|[,;]|$)");
     private static final String KOREAN_RECENCY =
-            "(?:현재|오늘|최근|최신|요즘)(?:(?:에(?:서)?|부터|까지|으로|로)(?:는|도|만)?|[은는이가을를의도만])?";
+            "(?:현재|오늘|최근|최신|요즘)(?:(?:에(?:서)?|부터|까지|으로|로)(?:는|도|만)?|[은는이가을를의도만과와])?";
     private static final String ENGLISH_RECENCY = "latest|current|currently|today";
     private static final Pattern LEADING_CONTEXT = Pattern.compile(
             "(?iu)^(?:(?:만약|만일|혹시|그럼|그러면|제발|please|now|" + KOREAN_RECENCY + "|"
@@ -205,6 +205,9 @@ public final class QueryIntentSignals {
                     + "\\bexplain\\h+how\\h+.{0,100}\\bworks?\\b|\\bhow\\h+(?:does|do)\\h+.{0,100}\\bwork\\b|"
                     + "\\b(?:explain|describe)\\h+(?:the\\h+)?(?:principle|concept|mechanism)\\h+of\\b|"
                     + "개념|정의|뜻|의미|원리|작동\\s*원리|동작\\s*원리|뭐야|뭐냐|뭔가요|무엇)");
+    private static final Pattern EXPLAIN_DIFFERENCE = Pattern.compile(
+            "차이(?:점)?(?:를|을|는|은)?\\h*(?:(?:쉽게|간단히|간단하게|자세히)\\h*)?"
+                    + "설명해(?:\\h*(?:줘|주세요|줄래요?))?[.!?。！？\\h]*$");
     private static final Pattern PRIOR_ENTITY = Pattern.compile(
             "(?iu)^(?:(?:아까|방금|앞서|앞에서|이전에)\\s*(?:검색한|찾(?:아본|은)|비교한|본|확인한)|"
                     + "그(?:럼|러면|\\s+(?:모델|제품|기기|대상|항목))|해당\\s+|(?:what|how)\\h+about\\b|(?:its|their|the one)\\b|"
@@ -1041,7 +1044,11 @@ public final class QueryIntentSignals {
         }
 
         public boolean hasTimelessDefinitionCue() {
-            return TIMELESS_DEFINITION.matcher(cueText()).find()
+            String text = cueText();
+            boolean contrast = !compound && !hasSpecialInput && !hypotheticalOrQuoted
+                    && EXPLAIN_DIFFERENCE.matcher(text).find()
+                    && !ENTITY_ATTRIBUTE.matcher(text).find() && !hasFactualLookupCue();
+            return (TIMELESS_DEFINITION.matcher(text).find() || contrast)
                     && !hasRecencyCue && !hasStalenessRecheckCue() && !hasTimeSensitiveFactCue()
                     && !hasMultiHopRelationCue() && !hasPriorEntityAttributeCue();
         }

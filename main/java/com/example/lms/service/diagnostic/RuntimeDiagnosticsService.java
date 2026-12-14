@@ -24,6 +24,10 @@ public class RuntimeDiagnosticsService implements io.micrometer.core.instrument.
     private com.example.lms.config.LocalLlmProcessManager localLlmProcessManager;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private org.springframework.core.env.Environment environment;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.abandonware.ai.agent.contract.ToolManifestCatalog toolManifestCatalog;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.abandonware.ai.agent.tool.ToolRegistry toolRegistry;
     private volatile Map<String, Object> lastToolkit = Map.of();
     private final Map<String, String> runtimeStates = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile io.micrometer.core.instrument.MeterRegistry meterRegistry;
@@ -154,6 +158,8 @@ public class RuntimeDiagnosticsService implements io.micrometer.core.instrument.
             boolean servingSpring = request != null && request.getLocalPort() > 0
                     && ("127.0.0.1".equals(request.getLocalAddr()) || "0:0:0:0:0:0:0:1".equals(request.getLocalAddr()) || "::1".equals(request.getLocalAddr()));
             var snapshot = projectToolkit(local, pipe, definitions, servingSpring);
+            int mcpDeclaredToolTotal = manifest.path("tools").isArray() ? manifest.path("tools").size() : 0;
+            enrichInProcessToolInventory(snapshot, pipe, proofReason, mcpDeclaredToolTotal);
             snapshot.put("springPid", ProcessHandle.current().pid());
             snapshot.put("configuredPort", environment == null ? 0 : environment.getProperty("server.port", Integer.class, 8080));
             snapshot.put("clientProofAgeMs", proofAgeMs);
@@ -341,6 +347,56 @@ public class RuntimeDiagnosticsService implements io.micrometer.core.instrument.
         result.put("catalogToolTotal", pipe.getOrDefault("toolCount", 0));
         result.put("reasonCode", full ? "verified" : "required_contract_evidence_needed");
         return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void enrichInProcessToolInventory(
+            Map<String, Object> snapshot,
+            Map<String, Object> pipe,
+            String proofReason,
+            int mcpDeclaredToolTotal) {
+        int manifestTotal = 0;
+        int manifestEnabled = 0;
+        Integer registeredTotal = null;
+        Integer effectiveEnabledTotal = null;
+        try {
+            if (toolManifestCatalog != null) {
+                var catSnap = toolManifestCatalog.load();
+                manifestTotal = catSnap.entries().size();
+                manifestEnabled = (int) catSnap.entries().values().stream()
+                        .filter(com.abandonware.ai.agent.contract.ToolManifestEntry::enabled)
+                        .count();
+                if (toolRegistry != null) {
+                    registeredTotal = toolRegistry.all().size();
+                    effectiveEnabledTotal = (int) catSnap.entries().values().stream()
+                            .filter(e -> e.enabled() && toolRegistry.get(e.id()).isPresent())
+                            .count();
+                }
+            } else if (toolRegistry != null) {
+                registeredTotal = toolRegistry.all().size();
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort diagnostics; never fail heartbeat on tool inventory inspection.
+        }
+        snapshot.put("mcpDeclaredToolTotal", mcpDeclaredToolTotal);
+        snapshot.put("mcpObservedToolTotal", pipe.getOrDefault("toolCount", null));
+        snapshot.put("mcpObservationStatus",
+                "client_proof_verified".equals(proofReason) ? "VERIFIED" : "UNOBSERVED");
+        snapshot.put("agentManifestTotal", manifestTotal);
+        snapshot.put("agentManifestEnabled", manifestEnabled);
+        snapshot.put("agentRegisteredTotal", registeredTotal);
+        snapshot.put("agentEffectiveEnabledTotal", effectiveEnabledTotal);
+        int springToolCount = effectiveEnabledTotal != null
+                ? effectiveEnabledTotal
+                : (registeredTotal != null ? registeredTotal : manifestEnabled);
+        Object servicesObj = snapshot.get("services");
+        if (servicesObj instanceof java.util.List<?> serviceRows) {
+            for (Object item : serviceRows) {
+                if (item instanceof Map<?, ?> rawRow && "spring-app".equals(rawRow.get("serviceId"))) {
+                    ((Map<String, Object>) rawRow).put("toolCount", springToolCount);
+                }
+            }
+        }
     }
 
     private static String configuredHostOnly(Object value) {

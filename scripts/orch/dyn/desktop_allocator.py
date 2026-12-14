@@ -254,11 +254,15 @@ def _size_shared_pools(
     eye: dict[str, Any],
     devin_cap: dict[str, Any],
     candidate_tasks: list[dict[str, Any]] | None,
+    sol_pool_max: int = 5,
+    devin_pool_max: int = 20,
 ) -> dict[str, Any]:
     adm = eye.get("admission") if isinstance(eye.get("admission"), dict) else {}
     cpu_pct = float(adm.get("cpuPct") or 0.0)
     free_ram = float(adm.get("freeRamGB") or 16.0)
-    devin_headroom = max(0, min(20, int(devin_cap.get("actionableHeadroom") or 0)))
+    sol_cap = max(2, min(20, int(sol_pool_max or 5)))
+    devin_cap_bound = max(0, min(20, int(devin_pool_max if devin_pool_max is not None else 20)))
+    devin_headroom = max(0, min(devin_cap_bound, int(devin_cap.get("actionableHeadroom") or 0)))
     probes = list(candidate_tasks or []) or [
         {"priority": 0 if difficulty == "high" else 1, "repeatedFailures": repeated_failures}
         for _ in range(max(0, net_units))
@@ -268,6 +272,7 @@ def _size_shared_pools(
         devin_capacity={**devin_cap, "effectiveModelCap": devin_headroom},
         free_ram_gb=free_ram,
         cpu_percent=cpu_pct,
+        max_sol_total=sol_cap,
     )
     if net_units <= 1 and difficulty != "high" and repeated_failures == 0:
         intensity = "DIRECT_DESKTOP"
@@ -284,25 +289,26 @@ def _size_shared_pools(
         devin_workers = min(devin_headroom, net_units)
     else:
         intensity = "FULL_ADAPTIVE_FLEET"
-        sol_workers = min(4, max(1, int(sol_budget.get("workerLimit") or 2)))
-        verifiers = 1
-        devin_workers = min(20, devin_headroom, net_units)
+        max_w = max(4, sol_cap - 2) if sol_cap > 5 else 4
+        sol_workers = min(max_w, max(1, int(sol_budget.get("workerLimit") or 2)))
+        verifiers = 2 if sol_cap >= 10 else 1
+        devin_workers = min(devin_cap_bound, devin_headroom, net_units)
 
     return {
         "commandIntensity": intensity,
         "desktopBoundAgents": False,
         "sharedAcrossBothDesktops": True,
         "sol62": {
-            "activeTotal": min(5, sol_workers + verifiers),
+            "activeTotal": min(sol_cap, sol_workers + verifiers),
             "workerSlots": sol_workers,
             "independentVerifierSlots": verifiers,
-            "maxPool": 5,
+            "maxPool": sol_cap,
             "effortHint": "ultra" if repeated_failures >= 2 else ("high" if difficulty == "high" else "medium"),
         },
         "devin": {
             "activeWorkers": devin_workers,
             "actionableHeadroom": devin_headroom,
-            "maxPool": 20,
+            "maxPool": devin_cap_bound,
             "inCooldown": bool(devin_cap.get("inCooldown")),
             "blockerReason": str(devin_cap.get("blockerReason") or "ready"),
         },
@@ -320,6 +326,9 @@ def recommend_dynamic_allocation(
     repeated_failures: int = 0,
     agy_quota_pct: float | None = None,
     carbon_available: bool | None = None,
+    active_codex_model: str | None = None,
+    sol_pool_max: int = 5,
+    devin_pool_max: int = 20,
     eye_override: dict[str, Any] | None = None,
     devin_cap_override: dict[str, Any] | None = None,
     strategy_override: dict[str, Any] | None = None,
@@ -366,6 +375,8 @@ def recommend_dynamic_allocation(
         eye=eye,
         devin_cap=devin_cap,
         candidate_tasks=candidate_tasks,
+        sol_pool_max=sol_pool_max,
+        devin_pool_max=devin_pool_max,
     )
     fluid_roles = _build_fluid_role_assignments(
         agy_count=desktop["agySessions"],
@@ -373,6 +384,20 @@ def recommend_dynamic_allocation(
         center=desktop["centerOfGravity"],
         difficulty=str(difficulty or "medium").lower(),
     )
+    codex_strategy = None
+    if active_codex_model:
+        try:
+            from scripts import codex_model_stamina_policy as stamina_pol
+            det = stamina_pol.identify_active_codex_model(explicit_model=active_codex_model, model_source="runtime-verified")
+            prof = stamina_pol.resolve_stamina_profile(det)
+            codex_strategy = {
+                "activeModel": prof.get("activeModel"),
+                "strategyId": prof.get("strategyId"),
+                "operatingDirection": prof.get("operatingDirection"),
+                "astraConservationIsolated": prof.get("astraConservationIsolated"),
+            }
+        except Exception:
+            codex_strategy = None
     return {
         "ok": True,
         "schema": ALLOCATION_SCHEMA,
@@ -386,6 +411,7 @@ def recommend_dynamic_allocation(
             "activeCodexSlots": active_codex,
         },
         "sharedPools": pools,
+        **({"codexModelStrategy": codex_strategy} if codex_strategy is not None else {}),
         "fluidRoles": fluid_roles,
         "traceReuseSavings": trace_info,
         "coordinatorHealth": coord_diag,

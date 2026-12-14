@@ -46,6 +46,36 @@ def effective_total_cap():
     return MAX_SUBAGENTS_TOTAL
 
 
+def recommended_session_subagent_cap(
+    active_model=None,
+    *,
+    free_ram_gb=None,
+    cpu_pct=None,
+    requested_pool=None,
+):
+    """Recommend non-stifling subagent slot cap based on active model and host headroom."""
+    slug = str(active_model or "").strip().lower()
+    if free_ram_gb is None or cpu_pct is None:
+        try:
+            if free_ram_gb is None:
+                free_ram_gb = psutil.virtual_memory().available / (1024**3)
+            if cpu_pct is None:
+                cpu_pct = psutil.cpu_percent(interval=0.05)
+        except (OSError, psutil.Error):
+            free_ram_gb = 16.0 if free_ram_gb is None else free_ram_gb
+            cpu_pct = 30.0 if cpu_pct is None else cpu_pct
+    ram_slots = max(1, int(float(free_ram_gb) // 4.0))
+    cpu_cap = 2 if float(cpu_pct) >= 85.0 else (4 if float(cpu_pct) >= 75.0 else 20)
+    host_cap = max(1, min(ram_slots, cpu_cap))
+    if "sol" in slug:
+        desired = int(requested_pool or 20)
+        return max(MAX_SUBAGENTS_TOTAL, min(20, desired, host_cap))
+    if "astra" in slug:
+        desired = int(requested_pool or 8)
+        return max(MAX_SUBAGENTS_TOTAL, min(10, desired, host_cap))
+    return min(effective_total_cap(), host_cap) if requested_pool is None else max(1, min(int(requested_pool), host_cap))
+
+
 def _is_verifier(role):
     return "verif" in role.lower() or "check" in role.lower()
 
@@ -159,10 +189,15 @@ def main():
     parser.add_argument("--role", default="general")
     parser.add_argument("--pid", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=10)
+    parser.add_argument("--active-model", default=None)
+    parser.add_argument("--requested-pool", type=int, default=None)
     args = parser.parse_args()
 
     if args.action == "status":
         print(f"Total active: {count_active_slots()} / {effective_total_cap()}")
+        if args.active_model:
+            rec = recommended_session_subagent_cap(args.active_model, requested_pool=args.requested_pool)
+            print(f"Model-aware recommended cap ({args.active_model}): {rec}")
         print(f"Role '{args.role}' active: {count_active_slots(args.role)}")
         sys.exit(0)
     elif args.action == "reap":

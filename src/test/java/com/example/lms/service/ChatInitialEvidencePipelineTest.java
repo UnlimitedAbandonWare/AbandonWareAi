@@ -111,6 +111,52 @@ class ChatInitialEvidencePipelineTest {
                 () -> assertEquals(requestBudgetMs, requestBudget.remainingMillis()));
     }
 
+    @ParameterizedTest
+    @CsvSource({"matched,1", "approved,1", "alias,1", "mismatch,0", "scope,0", "disabled,0",
+            "emptyApproval,0", "wrongHash,0", "blockedPlan,0", "freshness,0", "unboundProvider,0"})
+    void terminalReserveKeepsOnlyAlreadyAdmittedCurrentEvidence(String scenario, int expected)
+            throws ReflectiveOperationException {
+        var budget = setRequestBudget(5_000L, new AtomicLong());
+        String query = "calibration rotor specifications";
+        var metadata = new HashMap<String, Object>();
+        metadata.put("plan.webBudgetMs", scenario.equals("blockedPlan") ? 0L : 2_000L);
+        metadata.put("prefetch.web.query", scenario.equals("mismatch") ? "another query" : query);
+        metadata.put("web.chatWorkflowPreparedQueryHash", com.example.lms.util.HashUtil.sha256(
+                scenario.equals("wrongHash") ? "different query" : query));
+        metadata.put("prefetch.web.snippets", List.of("Calibration rotor specifications https://example.org/spec"));
+        if (scenario.equals("scope")) {
+            metadata.put("prefetch.web.providerScope", "previous");
+            metadata.put("webProviders", "current");
+        }
+        if (scenario.equals("unboundProvider")) {
+            metadata.put("webProviders", "current");
+        }
+        if (scenario.equals("freshness")) {
+            metadata.put("prefetch.web.freshness", "year");
+            metadata.put("webFreshness", "day");
+        }
+        var base = hybridWebRequest(query, metadata);
+        base.hints().setAllowWeb(!scenario.equals("disabled"));
+        List<Content> approved = switch (scenario) {
+            case "approved" -> List.of(Content.from("approved rotor specifications"));
+            case "emptyApproval" -> List.of();
+            default -> null;
+        };
+        String finalQuery = scenario.equals("alias") ? "rotor dimensions" : query;
+        var planned = scenario.equals("alias") ? java.util.Arrays.asList(null, query) : List.of(query);
+        var web = new ChatWebRetrievalStep.Request(finalQuery, planned, 2, 17L, metadata, base.hints(),
+                false, approved, false, false);
+        var request = new ChatInitialEvidencePipeline.Request(finalQuery, true, false, web, null,
+                List.of(), metadata, base.signals(), base.hints(), false);
+        var result = ChatInitialEvidencePipeline.run(request, unusedRetrievers(), () -> {}, ignored -> Map.of(),
+                () -> 2, (backend, onnx) -> fail("No reranking inside the terminal reserve"));
+        assertEquals(expected, result.topDocs().size());
+        if (approved != null) assertEquals(approved, result.fused());
+        assertEquals("skipped_budget_exhausted", TraceStore.get("retrieval.web.admission"));
+        assertNull(TraceStore.get("retrieval.web.admittedCount"));
+        assertEquals(5_000L, budget.remainingMillis());
+    }
+
     @Test
     void recordsAdmittedEmptyWebSearchSeparatelyFromBudgetSkip() throws ReflectiveOperationException {
         var clock = new AtomicLong();

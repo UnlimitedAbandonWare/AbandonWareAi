@@ -16,6 +16,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class QueryIntentSignalsTest {
 
+    @ParameterizedTest
+    @CsvSource({
+            "HTTP와 HTTPS의 차이를 쉽게 설명해 줘.,true",
+            "직류와 교류의 차이점을 설명해 주세요.,true",
+            "캐시와 쿠키의 차이를 간단히 설명해줘,true",
+            "최신 버전과 구버전의 차이를 설명해 줘,false",
+            "A와 B의 가격 차이를 쉽게 설명해 줘,false",
+            "오늘과 어제의 환율 차이를 설명해 줘,false",
+            "A와 B의 사양 차이를 설명해 줘,false",
+            "A와 B 중에 가격만 비교해 줘,false"
+    })
+    void explanatoryContrastsAreConceptsUnlessTheyNeedExternalFacts(String query, boolean expected) {
+        assertEquals(expected, QueryIntentSignals.analyze(query).hasTimelessDefinitionCue());
+    }
+
     @Test
     void treatsAnUnqualifiedPriceDifferenceAsAStandaloneComparison() {
         for (var operands : List.of(List.of("폴드6", "폴드7"), List.of("폴드 6", "폴드 7"),

@@ -638,6 +638,8 @@ def route_agent_specialty(
     pol = native_policy or evaluate_native_policy(current_commander=cur_owner)
     codex_lead = pol.get("recommendedCommander") == "codex"
     hydrogen_mode = pol.get("operatingProfile") == "HYDROGEN_SUBDEALER"
+    exec_prof = str(((pol.get("modelExecutionPolicy") or {}).get("executionProfile")) or "")
+    hydrogen_orch = (exec_prof == "HYDROGEN_ORCHESTRATOR") or hydrogen_mode
     agy_allowed = (not codex_lead) or (hydrogen_mode and bool(pol.get("hydrogenAllowed")))
 
     paths = task.get("allowed_paths") or []
@@ -655,7 +657,7 @@ def route_agent_specialty(
             return {"dealer": fb, "action": "DISPATCH", "reason": f"explicit_devin_overridden_admission_closed_{fb}"}
         if explicit == "agy" and not agy_allowed:
             return {"dealer": "codex", "action": "DISPATCH", "reason": "agy_paused_shared_gemini_exhausted_or_unavailable"}
-        if explicit == "agy" and hydrogen_mode and (len(paths) > 2 or diff == "high" or rep_fail > 0):
+        if explicit == "agy" and hydrogen_orch and (len(paths) > 2 or diff == "high" or rep_fail > 0 or task.get("access") == "edit"):
             fb = "devin" if (free_policy_ok and devin_effective_slots > 0) else ("sol-3" if sol_available_slots > 0 else "codex")
             return {"dealer": fb, "action": "DISPATCH", "reason": f"hydrogen_soft_budget_offload_{fb}"}
         return {"dealer": explicit, "action": "DISPATCH", "reason": "explicit_assignment"}
@@ -671,13 +673,18 @@ def route_agent_specialty(
         if codex_lead:
             return {"dealer": "codex", "action": "DISPATCH", "reason": prefix + "fixed_core_codex_commander_integration"}
         return {"dealer": "agy", "action": "DISPATCH", "reason": prefix + "fixed_core_main_orchestrator_integration"}
-    if task.get("access") == "read-only" and any(k in goal_lower for k in ("architecture", "아키텍처", "병목", "반례")):
-        return {"dealer": "sol-1", "action": "DISPATCH", "reason": prefix + "deep_architecture_sol62"}
+    hard_analysis_hit = any(k in goal_lower for k in ("architecture", "아키텍처", "병목", "반례", "conflict", "충돌", "근거", "설계"))
+    if (task.get("access") == "read-only" and hard_analysis_hit) or (
+        hydrogen_orch and sol_available_slots > 0 and (diff == "high" or hard_analysis_hit)
+    ):
+        reason_tag = "hydrogen_orchestrator_delegate_hard_analysis_sol62" if hydrogen_orch else "deep_architecture_sol62"
+        return {"dealer": "sol-1", "action": "DISPATCH", "reason": prefix + reason_tag}
     if free_policy_ok and devin_effective_slots > 0:
-        return {"dealer": "devin", "action": "DISPATCH", "reason": prefix + "parallel_disjoint_swe21_free_slice"}
+        reason_tag = "hydrogen_orchestrator_offload_devin_swe21" if hydrogen_orch else "parallel_disjoint_swe21_free_slice"
+        return {"dealer": "devin", "action": "DISPATCH", "reason": prefix + reason_tag}
     if critical or (codex_lead and sol_available_slots > 0 and (len(paths) > 2 or diff == "high" or rep_fail > 0)):
         return {"dealer": "sol-3", "action": "DISPATCH", "reason": prefix + "devin_saturated_critical_sol62_takeover"}
-    if hydrogen_mode and agy_allowed and len(paths) <= 2 and rep_fail == 0:
+    if hydrogen_orch and agy_allowed and len(paths) <= 2 and rep_fail == 0:
         return {"dealer": "agy", "action": "DISPATCH", "reason": prefix + "hydrogen_selective_bounded_subdealer"}
     if codex_lead or not agy_allowed:
         return {"dealer": "codex", "action": "DISPATCH", "reason": prefix + "codex_commander_direct_execution"}
@@ -826,7 +833,7 @@ def append_followup_wave(
 
     with store.lock_store.mutex():
         doc = store.load()
-        if blocked := campaign_command.campaign_submission_block(doc, commander):
+        if blocked := campaign_command.campaign_submission_block(doc, commander, root=repo_root):
             raise ValueError(blocked)
         if any(w.get("waveId") == wave_id for w in doc["waves"]):
             raise ValueError(f"duplicate-wave-id:{wave_id}")
@@ -1226,11 +1233,11 @@ def absorb_codex_deltas(
         known_absorptions = {(row["path"], row["newSha256"]) for row in (doc.get("absorbedCodexDeltas") or [])}
 
         # Distinguish VERIFIED Codex tickets (bound to exact postimages) from unverified/pending hints
-        codex_verified_postimages: dict[str, dict[str, str]] = {}
+        verified_candidates: dict[str, dict[str, dict[str, str]]] = {}
         codex_hint_sources: dict[str, str] = {}
-        for vq in (coord_status.get("verifyQueue") or []):
-            if not isinstance(vq, dict):
-                continue
+        tickets = [row for row in (coord_status.get("verifyQueue") or []) if isinstance(row, dict)]
+        tickets.sort(key=lambda row: (str(row.get("resolvedAt") or row.get("enqueuedAt") or ""), str(row.get("id") or "")))
+        for vq in tickets:
             worker = str(vq.get("worker") or "")
             if "codex" not in worker.lower():
                 continue
@@ -1244,10 +1251,10 @@ def absorb_codex_deltas(
                     continue
                 codex_hint_sources.setdefault(norm_p, worker)
                 if vq_state == "verified" and isinstance(post_map.get(norm_p), str):
-                    codex_verified_postimages[norm_p] = {
+                    sha = post_map[norm_p]
+                    verified_candidates.setdefault(norm_p, {})[sha] = {
                         "worker": worker,
                         "ticketId": str(vq.get("id") or "verified-ticket"),
-                        "sha256": post_map[norm_p],
                     }
 
         for jr in (lease_inventory.get("activeJournals") or []):
@@ -1259,11 +1266,15 @@ def absorb_codex_deltas(
                         continue
 
         baseline = doc.setdefault("baselineHashes", {})
-        for path_norm in set(baseline) | set(codex_hint_sources) | set(codex_verified_postimages):
+        codex_verified_postimages: dict[str, tuple[str, dict[str, str]]] = {}
+        for path_norm in set(baseline) | set(codex_hint_sources):
             if path_norm in live_codex:
                 continue
             live_sha = safe_file_sha256(repo_root, path_norm)
             old_sha = baseline.get(path_norm)
+            vmeta = verified_candidates.get(path_norm, {}).get(live_sha or "")
+            if live_sha and vmeta:
+                codex_verified_postimages[path_norm] = (live_sha, vmeta)
             if live_sha and old_sha and live_sha != old_sha and (path_norm, live_sha) not in known_absorptions:
                 own_postimages = {
                     tx_post
@@ -1273,34 +1284,23 @@ def absorb_codex_deltas(
                 }
                 if live_sha in own_postimages:
                     continue
-                vmeta = codex_verified_postimages.get(path_norm)
-                verified_match = bool(vmeta and vmeta.get("sha256") == live_sha)
                 delta = {
                     "path": path_norm,
                     "oldSha256": old_sha,
                     "newSha256": live_sha,
-                    "source": (vmeta["worker"] if verified_match and vmeta else codex_hint_sources.get(path_norm, "external_codex_worktree")),
-                    "verifiedTicketId": vmeta["ticketId"] if verified_match and vmeta else None,
-                    "verified": verified_match,
+                    "source": vmeta["worker"] if vmeta else codex_hint_sources.get(path_norm, "external_codex_worktree"),
+                    "verifiedTicketId": vmeta["ticketId"] if vmeta else None,
+                    "verified": bool(vmeta),
                     "instructionEpoch": int(doc.get("directiveRevision") or 1),
                     "absorbedAtUtc": utc_now_iso(),
                 }
                 doc["absorbedCodexDeltas"].append(delta)
                 absorbed_now.append(delta)
-                # Only promote baselineHashes and task preimageSha256 when backed by a verified Codex receipt
-                if verified_match:
-                    baseline[path_norm] = live_sha
-                    for task in (doc.get("tasks") or {}).values():
-                        t_paths = task.get("allowed_paths") or []
-                        if path_norm in t_paths:
-                            task.setdefault("preimageSha256", {})[path_norm] = live_sha
 
         # Reconcile verified Codex tickets independently of hash-change detection (handles pending -> verified without re-edit)
-        for p_ver, vmeta in codex_verified_postimages.items():
-            if p_ver in live_codex:
-                continue
+        for p_ver, (expected_sha, vmeta) in codex_verified_postimages.items():
             cur_sha = safe_file_sha256(repo_root, p_ver)
-            if cur_sha and cur_sha == vmeta.get("sha256"):
+            if cur_sha == expected_sha:
                 baseline[p_ver] = cur_sha
                 for task in (doc.get("tasks") or {}).values():
                     if p_ver in (task.get("allowed_paths") or []):
@@ -1311,23 +1311,7 @@ def absorb_codex_deltas(
                         row["verifiedTicketId"] = vmeta["ticketId"]
                         row["source"] = vmeta["worker"]
 
-        for task in (doc.get("tasks") or {}).values():
-            t_paths = task.get("allowed_paths") or []
-            if task.get("stage") == "FAIL" and t_paths and all(
-                p not in live_codex
-                and p in codex_verified_postimages
-                and codex_verified_postimages[p]["sha256"] == safe_file_sha256(repo_root, p)
-                for p in t_paths
-            ):
-                tickets = sorted({codex_verified_postimages[p]["ticketId"] for p in t_paths})
-                workers = sorted({codex_verified_postimages[p]["worker"] for p in t_paths})
-                task["stage"] = "RESOLVED_BY_CODEX_SUBDEALER"
-                task["resolvedBy"] = ",".join(workers)
-                task["verifiedEvidence"] = f"codex_verified_tickets:{','.join(tickets)}"
-                task["postimageSha256"] = scoped_hashes(repo_root, t_paths)
-                task["remainingAcceptance"] = []
-                doc["lastMilestoneAtUtc"] = utc_now_iso()
-
+        # A workspace postimage verifies bytes only. Campaign acceptance is recorded separately.
         reprioritize_tasks(doc)
         store.save(doc)
         return {
@@ -1470,7 +1454,7 @@ def begin_patch_unit(
 
     with _shared_patch_locks(store, repo_root, coord_store_dir):
         doc = store.load()
-        if blocked := campaign_command.campaign_submission_block(doc, commander):
+        if blocked := campaign_command.campaign_submission_block(doc, commander, root=repo_root):
             raise RuntimeError(blocked)
         if doc.get("leaseInventoryComplete") is False:
             raise RuntimeError("patch-unit-blocked-incomplete-lease-inventory")
@@ -1904,7 +1888,7 @@ def ingest_user_directive(
 
     with store.lock_store.mutex():
         doc = store.load()
-        if new_tasks and (blocked := campaign_command.campaign_submission_block(doc, commander)):
+        if new_tasks and (blocked := campaign_command.campaign_submission_block(doc, commander, root=repo_root)):
             raise ValueError(blocked)
         doc["directiveRevision"] = int(doc.get("directiveRevision") or 1) + 1
         if extra_acceptance:
@@ -2121,7 +2105,7 @@ def record_verification_outcome(
         reprioritize_tasks(doc)
         store.save(doc)
         if (spawn_repair_on_fail and diag["failureClass"] == "GENUINE_TASK_FAILURE"
-                and not campaign_command.campaign_submission_block(doc, commander)):
+                and not campaign_command.campaign_submission_block(doc, commander, root=repo_root)):
             rep_id = f"fix-{task_id}"[:40]
             if rep_id not in doc["tasks"]:
                 dealer = "codex" if task.get("repeatedFailures", 0) >= 2 else "auto"

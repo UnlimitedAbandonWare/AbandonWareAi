@@ -554,7 +554,10 @@ public class ChatApiController {
 
     private static boolean looksLikeDomainEvidenceSearchIntent(String query) {
         String q = query == null ? "" : query.toLowerCase(java.util.Locale.ROOT);
-        if (q.isBlank()) {
+        boolean hasExplicitUrlOrSite = q.contains("site:")
+                || q.contains("http://")
+                || q.contains("https://");
+        if (q.isBlank() || (!hasExplicitUrlOrSite && SearchDecisionService.isSelfContainedPublicTask(query))) {
             return false;
         }
         if (isOfficialPricingQuery(q)) {
@@ -886,6 +889,7 @@ public class ChatApiController {
             if (present) {
                 continue;
             }
+            if (com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()) break;
             attempts++;
             try {
                 List<String> rescueSnippets = rescueSearch.apply(namedOfficialRescueQueryForDomain(query, domain));
@@ -995,6 +999,7 @@ public class ChatApiController {
     }
 
     static String domainEvidenceFallbackSearchQuery(String query, String providerQuery, List<?> snippets) {
+        if (com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()) return null;
         String raw = query == null ? "" : query.trim();
         String provider = providerQuery == null ? "" : providerQuery.trim();
         if (raw.isBlank() || provider.isBlank() || raw.equals(provider)) {
@@ -1094,7 +1099,8 @@ public class ChatApiController {
 
     static boolean admitPublicPrefetchResearch(String original, String initialQuery, String retryQuery) {
         if (prefetchQueryIdentityMatches(initialQuery, retryQuery)
-                || !SearchDecisionService.hasRecencyIntent(original)
+                || com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()
+                || (!SearchDecisionService.hasRecencyIntent(original) && !ordinaryFactualResearch(original))
                 || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(original)
                 || com.example.lms.search.SearchQueryConstraints.hasConstraints(original)
                 || !com.example.lms.search.SearchQueryConstraints.preserves(original, retryQuery)
@@ -1104,8 +1110,29 @@ public class ChatApiController {
             return false;
         }
         var budget = com.example.lms.service.rag.SelfAskSearchBudget.current();
-        return budget != null && budget.requested() == com.example.lms.domain.enums.ExecutionMode.AUTO
+        return budget != null && budget.requested() != com.example.lms.domain.enums.ExecutionMode.STRIKE
                 && budget.tryDistinctExpansion(initialQuery, retryQuery);
+    }
+
+    private static boolean ordinaryFactualResearch(String question) {
+        if (!SearchDecisionService.shouldAdmitDefaultPublicAutoLightWebSearch(question, SearchMode.AUTO, null)) {
+            return false;
+        }
+        var intent = com.example.lms.nlp.QueryIntentSignals.analyze(question);
+        return intent.hasTimelessDefinitionCue() || intent.hasFactualLookupCue() || intent.comparisonOnly();
+    }
+
+    private static boolean coversPublicRewrite(String original, String rewrite, List<String> snippets,
+            Integer citationFloor) {
+        if (snippets == null || snippets.size() < 2 || (citationFloor != null && citationFloor > 2)
+                || SearchDecisionService.hasRecencyIntent(original) || !ordinaryFactualResearch(original)
+                || com.example.lms.search.SearchQueryConstraints.hasConstraints(original)
+                || com.example.lms.search.SearchQueryConstraints.hasConstraints(rewrite)) return false;
+        // A rewrite must be covered in its own right, not merely share the broad subject.
+        return com.example.lms.search.provider.HybridWebSearchProvider
+                .hasSufficientPublicWebCoverage(original, snippets, 2)
+                && com.example.lms.search.provider.HybridWebSearchProvider
+                        .hasSufficientPublicWebCoverage(rewrite, snippets, 2);
     }
 
     private static TimeBudget publicPrefetchResearchBudget(long startedNanos, String original, String initialQuery,
@@ -3973,9 +4000,15 @@ public class ChatApiController {
                             && java.util.Objects.equals(__nowDomainProfile, __prefetchDomainProfile)
                             && java.util.Objects.equals(__nowMinCitations, __prefetchMinCitations);
 
-                    if (!__reusePriorWebForCall && __prefetchQueryMatches && __prefetchScopeMatches) {
+                    if (!__reusePriorWebForCall && __prefetchScopeMatches && (__prefetchQueryMatches
+                            || (automaticPublicSearch && effectiveSearchMode == SearchMode.AUTO && !__hasAttachments
+                                && !__nowOfficial && (__nowDomainProfile == null || __nowDomainProfile.isBlank())
+                                && (__ctx == null || !__ctx.isSensitiveTopic())
+                                && coversPublicRewrite(dto.getMessage(), __requestedProviderQuery,
+                                        __prefetched, __nowMinCitations)))) {
                         recordPrefetchIdentityDecision(
-                                __providerSearchQuery, __requestedProviderQuery, true, true, "reuse");
+                                __providerSearchQuery, __requestedProviderQuery, __prefetchQueryMatches, true,
+                                __prefetchQueryMatches ? "reuse" : "reuse_covered");
                         emitStreamQueryRewriteTransformer(
                                 sink,
                                 __queryRewriteTransformerEmitted,
@@ -3983,6 +4016,10 @@ public class ChatApiController {
                                 __capturedRequestId,
                                 currentSessionKeyHolder[0]);
                         return __prefetched;
+                    }
+                    if (com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()) {
+                        com.example.lms.service.rag.WebSearchRetriever.recordTerminalStopIfMissing();
+                        return List.of();
                     }
                     recordPrefetchIdentityDecision(
                             __providerSearchQuery,
@@ -4484,8 +4521,12 @@ public class ChatApiController {
                     // The append/afterCommit audit must reach the pointer before it projects metadata.
                     persistenceTraceMeta.putAll(TraceStore.getByPrefix("decision.reconstruction."));
 
-                    historyService.appendMessage(persistenceSessionId, "system",
-                            String.format("%s%s", MODEL_META_PREFIX, modelUsedFinal));
+                    try {
+                        historyService.appendMessage(persistenceSessionId, "system",
+                                String.format("%s%s", MODEL_META_PREFIX, modelUsedFinal));
+                    } catch (RuntimeException ignore) {
+                        logSuppressed("stream.modelMetaPersist");
+                    }
 
                     Long persistedTraceTurnId = ChatTraceSnapshotPointerPersister.persist(
                             persistenceSessionId,
@@ -6784,10 +6825,20 @@ public class ChatApiController {
                     && java.util.Objects.equals(__nowDomainProfile, __prefetchDomainProfile)
                     && java.util.Objects.equals(__nowMinCitations, __prefetchMinCitations);
 
-            if (!__reusePriorWeb && __prefetchQueryMatches && __prefetchScopeMatches) {
+            if (!__reusePriorWeb && __prefetchScopeMatches && (__prefetchQueryMatches
+                    || (automaticPublicSearch && effectiveSearchMode == SearchMode.AUTO && !__hasAttachments
+                        && !__nowOfficial && (__nowDomainProfile == null || __nowDomainProfile.isBlank())
+                        && (__ctx == null || !__ctx.isSensitiveTopic())
+                        && coversPublicRewrite(dto.getMessage(), __requestedProviderQuery,
+                                __prefetched, __nowMinCitations)))) {
                 recordPrefetchIdentityDecision(
-                        __providerSearchQuery, __requestedProviderQuery, true, true, "reuse");
+                        __providerSearchQuery, __requestedProviderQuery, __prefetchQueryMatches, true,
+                        __prefetchQueryMatches ? "reuse" : "reuse_covered");
                 return __prefetched;
+            }
+            if (com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()) {
+                com.example.lms.service.rag.WebSearchRetriever.recordTerminalStopIfMissing();
+                return List.of();
             }
             recordPrefetchIdentityDecision(
                     __providerSearchQuery,
@@ -7516,10 +7567,10 @@ public class ChatApiController {
         return sources;
     }
 
-    private record PublicEvidenceOrigin(String url, String attachmentId, long revision, String locator) {
+    private record PublicEvidenceOrigin(String webPosition, String attachmentId, long revision, String locator) {
         static PublicEvidenceOrigin from(RagEvidenceMetadata item) {
             var attachment = item.attachment();
-            return attachment == null ? web(item.source())
+            return attachment == null ? web(item.source(), item.lineStart(), item.lineEnd())
                     : new PublicEvidenceOrigin(null, attachment.sourceId(), attachment.revision(), attachment.locator());
         }
 
@@ -7532,11 +7583,22 @@ public class ChatApiController {
                 }
                 return null;
             }
-            return row.get("source") instanceof String url ? web(url) : null;
+            return row.get("source") instanceof String url
+                    ? web(url, exactLineNumber(row.get("lineStart")), exactLineNumber(row.get("lineEnd"))) : null;
         }
 
-        private static PublicEvidenceOrigin web(String url) {
-            return url == null || url.isBlank() ? null : new PublicEvidenceOrigin(url, null, 0, null);
+        private static Integer exactLineNumber(Object value) {
+            if (value instanceof Integer line) return line;
+            if (value instanceof Long line && line >= Integer.MIN_VALUE && line <= Integer.MAX_VALUE) {
+                return line.intValue();
+            }
+            return null;
+        }
+
+        private static PublicEvidenceOrigin web(String url, Integer lineStart, Integer lineEnd) {
+            String position = com.example.lms.service.rag.RagEvidenceAttributionService
+                    .webCitationPositionKey(url, lineStart, lineEnd);
+            return position == null ? null : new PublicEvidenceOrigin(position, null, 0, null);
         }
     }
 

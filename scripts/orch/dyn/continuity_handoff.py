@@ -394,18 +394,13 @@ class ContinuityLedger:
         self._lock_store = coord.Store(self.store_dir / ".continuity-lock")
 
     def _load_unlocked(self) -> dict[str, Any]:
-        if not self.ledger_path.is_file():
-            return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
         try:
             doc = json.loads(self.ledger_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
-        if not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA:
-            return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
-        if not isinstance(doc.get("handoffs"), dict):
-            doc["handoffs"] = {}
-        if not isinstance(doc.get("byJob"), dict):
-            doc["byJob"] = {}
+        if (not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA
+                or not isinstance(doc.get("handoffs"), dict) or not isinstance(doc.get("byJob"), dict)):
+            raise ValueError("continuity-ledger-invalid")
         return doc
 
     def record_handoff(self, packet: dict[str, Any]) -> dict[str, Any]:
@@ -420,6 +415,8 @@ class ContinuityLedger:
         with self._lock_store.mutex():
             doc = self._load_unlocked()
             redacted = trace_mod.redact_obj(packet)
+            redacted.pop("resumedBy", None)
+            redacted.pop("registrationRef", None)
             if _packet_strict_epoch(redacted) != incoming_epoch:
                 incoming_epoch = None
             existing_same_id = doc["handoffs"].get(hid)
@@ -435,11 +432,18 @@ class ContinuityLedger:
                     or existing_same_id.get("verifiedWork") != redacted.get("verifiedWork")
                 ):
                     raise ValueError(f"conflicting_handoff_id:{hid}")
+                return packet
             if incoming_epoch is None:
                 return packet
             cur_hid = doc["byJob"].get(key)
             cur_pkt = doc["handoffs"].get(cur_hid) if isinstance(cur_hid, str) and cur_hid else None
             cur_epoch = (_packet_strict_epoch(cur_pkt) or 0) if isinstance(cur_pkt, dict) else 0
+            if (incoming_epoch > cur_epoch and isinstance(cur_pkt, dict)
+                    and cur_pkt.get("registrationRef") is not None and cur_pkt.get("resumedBy") is None):
+                raise ValueError("continuity-registration-unreconciled")
+            if (incoming_epoch == cur_epoch and isinstance(cur_pkt, dict)
+                    and (cur_pkt.get("registrationRef") is not None or cur_pkt.get("resumedBy") is not None)):
+                raise ValueError("continuity-epoch-already-claimed")
             doc["handoffs"][hid] = redacted
             # Monotonic instructionEpoch fence: malformed (`None`) or older epochs never update `byJob` (even on empty ledger)
             if incoming_epoch >= cur_epoch:
@@ -451,9 +455,12 @@ class ContinuityLedger:
     def get_latest(self, fleet_id: str, job_id: str, *, handoff_id: str | None = None) -> dict[str, Any] | None:
         key = f"{fleet_id or 'default'}:{job_id}"
         with self._lock_store.mutex():
-            doc = self._load_unlocked()
-            hid = handoff_id if isinstance(handoff_id, str) and handoff_id else doc["byJob"].get(key)
-            if not isinstance(hid, str) or not hid:
+            try:
+                doc = self._load_unlocked()
+            except (OSError, ValueError):
+                return None
+            hid = doc["byJob"].get(key)
+            if not isinstance(hid, str) or not hid or (handoff_id is not None and handoff_id != hid):
                 return None
             packet = doc["handoffs"].get(hid)
             if (
@@ -465,17 +472,57 @@ class ContinuityLedger:
                 return packet
             return None
 
+    @staticmethod
+    def _current_packet(doc, handoff_id):
+        packet = doc["handoffs"].get(handoff_id)
+        if isinstance(packet, dict) and _packet_strict_epoch(packet) is not None:
+            key = f"{packet.get('fleetId') or 'default'}:{_task_identity_dict(packet).get('taskId') or ''}"
+            if doc["byJob"].get(key) == handoff_id:
+                return packet
+        return None
+
+    def reserve_devin_registration(self, handoff_id: str, registration_ref: str) -> bool:
+        """Fence concurrent callers before the provider sees a request."""
+        if not re.fullmatch(r"[0-9a-f]{64}", registration_ref):
+            return False
+        with self._lock_store.mutex():
+            try:
+                doc = self._load_unlocked()
+                packet = self._current_packet(doc, handoff_id)
+                if packet is None or packet.get("resumedBy") is not None:
+                    return False
+                prior = packet.get("registrationRef")
+                if prior is not None:
+                    return prior == registration_ref
+                packet["registrationRef"] = registration_ref
+                doc["updatedAtUtc"] = _utc_now()
+                _atomic_write_json(self.ledger_path, doc)
+            except (OSError, ValueError):
+                return False
+            return True
+
     def mark_resumed(
         self, handoff_id: str, *, executor: str, run_id: str = "", resumed_at_utc: str = "",
+        registration_ref: str | None = None,
     ) -> bool:
         with self._lock_store.mutex():
-            doc = self._load_unlocked()
-            pkt = doc["handoffs"].get(handoff_id)
-            if not isinstance(pkt, dict):
+            try:
+                doc = self._load_unlocked()
+            except (OSError, ValueError):
                 return False
+            pkt = self._current_packet(doc, handoff_id)
+            if pkt is None or not run_id or pkt.get("registrationRef") != registration_ref:
+                return False
+            prior = pkt.get("resumedBy")
+            if prior is not None:
+                return (isinstance(prior, dict) and prior.get("executor") == executor
+                        and prior.get("runId") == run_id)
             pkt["resumedBy"] = {"executor": executor, "runId": run_id, "resumedAtUtc": resumed_at_utc or _utc_now()}
             doc["updatedAtUtc"] = _utc_now()
-            _atomic_write_json(self.ledger_path, doc)
+            try:
+                _atomic_write_json(self.ledger_path, doc)
+            except OSError:
+                return False
             return True
 
     def reconcile_on_restart(

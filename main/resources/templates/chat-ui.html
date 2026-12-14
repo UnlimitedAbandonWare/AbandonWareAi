@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/css/chat-signature-layer.css?v=home-hub-20261206c">
     <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
     <link rel="stylesheet" href="/css/chat-orchestration.css?v=transformer-block-20261204">
+    <link rel="stylesheet" href="/css/chat-command-palette.css?v=command-palette-20261213">
     <script defer src="/js/fetch-wrapper.js"></script>
     <script defer src="/js/brain-state-ui.js"></script>
     <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
@@ -25,8 +26,10 @@
     <script defer src="/js/chat-answer-renderer.js?v=chat-reading-density-20261128"></script>
     <script defer src="/js/chat-signature-fx.js?v=20261128"></script>
     <script defer src="/js/chat-evidence-graph.js?v=awx-interface-followup-20261203b"></script>
-  <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
-  <script defer src="/js/chat.js?v=chat-home-default-20261206"></script>
+  <script defer src="/js/chat-conversation-export.js?v=context-export-20261213"></script>
+  <script defer src="/js/chat-session-artifacts.js?v=session-artifacts-20261213"></script>
+  <script defer src="/js/chat-command-palette.js?v=command-palette-20261213"></script>
+  <script defer src="/js/chat.js?v=chat-auto-cutover-20261214"></script>
   <script defer src="/js/chat-mechanism-map.js?v=rag-cube-20261209"></script>
   <script defer src="/js/chat-progress-view.js?v=chat-search-display-20261206"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
@@ -468,6 +471,17 @@
                 </div>
                 </div>
             </details>
+            <details class="answer-tools" data-session-artifacts>
+                <summary>현재 대화 아티팩트 보관함 · 재사용</summary>
+                <div class="answer-tools-panel">
+                    <p>현재 대화에서 생성된 도구 산출물과 실행 트레이스 번들을 조회하고 질문 입력창에 재사용하거나 내보냅니다.</p>
+                    <div class="session-artifact-controls">
+                        <button type="button" data-session-artifacts-refresh>새로고침</button>
+                    </div>
+                    <p data-session-artifacts-status role="status" aria-live="polite">대화를 열면 생성된 아티팩트를 확인할 수 있습니다.</p>
+                    <div data-session-artifacts-list aria-label="현재 대화 아티팩트 목록"></div>
+                </div>
+            </details>
         </div>
     </dialog>
         <div id="chatAccessNotice" class="chat-access-notice" role="status" hidden></div>
@@ -525,7 +539,7 @@
                             </fieldset>
                             <p class="rag-intro__comparison">LLM 내부의 트랜스포머는 자기 주의·순방향 신경망·잔차 연결·정규화로 토큰 표현을 처리합니다. 이 큐브는 그 단계적 구조에서 착안해 앱이 질문을 분석하고 근거를 골라 LLM에 전달할 답변 문맥을 구성하는 과정을 보여 줍니다.</p>
                             <p>질문에 따라 바로 답변하거나 웹·문서·그래프를 탐색합니다. Self-Ask 보조 질문과 근거 정제는 실행 조건을 충족할 때만 적용됩니다. 검색된 관계가 실제 답변에 쓰였는지는 해당 답변의 인용과 실행 지도를 함께 확인하세요.</p>
-                            <p>공개 소스에서 <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/516adecb5c1880ffadab299c5059823e3bc27992/main/java/com/example/lms/api/ChatStreamSignalBuilder.java#L514">실행 신호 정의</a>와 <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/516adecb5c1880ffadab299c5059823e3bc27992/src/test/java/com/example/lms/api/ChatStreamSignalBuilderTransformerSyncTest.java#L21">직접 답변·선택 단계 회귀 테스트</a>를 살펴볼 수 있습니다.</p>
+                            <p>공개 소스에서 <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/codex/owned-runtime-browser-restart/main/java/com/example/lms/api/ChatStreamSignalBuilder.java">실행 신호 정의</a>와 <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/codex/owned-runtime-browser-restart/src/test/java/com/example/lms/api/ChatStreamSignalBuilderTransformerSyncTest.java">직접 답변·선택 단계 회귀 테스트</a>를 살펴볼 수 있습니다.</p>
                         </div>
                     </details>
                 </section>
@@ -554,9 +568,9 @@
                 <label class="composer-strategy">
                     <span class="sr-only">실행 전략</span>
                     <select id="executionModeSelect" aria-label="실행 전략" aria-describedby="execution-mode-help">
-                        <option value="AUTO">자동</option>
+                        <option value="AUTO" selected>자동</option>
                         <option value="STRIKE">빠르게</option>
-                        <option value="SELF_ASK" selected>추가 검색</option>
+                        <option value="SELF_ASK">추가 검색</option>
                     </select>
                 </label>
                 <div class="composer-submit">
@@ -572,6 +586,6 @@
 </main>
 <!-- === Scripts -->
 
-<script defer src="/js/chat-settings-bridge.js?v=chat-home-default-20261206"></script>
+<script defer src="/js/chat-settings-bridge.js?v=chat-auto-cutover-20261214-2"></script>
 </body>
 </html>

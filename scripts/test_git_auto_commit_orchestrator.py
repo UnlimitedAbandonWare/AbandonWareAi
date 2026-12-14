@@ -200,6 +200,55 @@ class OrchestratorTest(unittest.TestCase):
         code2, payload2 = invoke(self.repo, del_paths[0], more=("--allow-verified-deletions",))
         self.assertEqual((code2, payload2["outcome"]), (0, "committed"), payload2)
 
+    def test_stale_empty_index_lock_recovered_on_live_commit_and_preserved_on_dry_run_or_nonempty(self):
+        import os
+        import time
+
+        foreign_path = "scripts/foreign_staged.py"
+        owned_path = "scripts/owned_after_lock.py"
+        write(self.repo, foreign_path, "foreign = 1\n")
+        write(self.repo, owned_path, "owned = 1\n")
+        seed(self.repo, [foreign_path, owned_path])
+
+        write(self.repo, foreign_path, "foreign = 2\n")
+        require_git(self.repo, "add", "--", foreign_path)
+        before_foreign_staged = require_git(self.repo, "diff", "--cached", "--", foreign_path)
+        write(self.repo, owned_path, "owned = 2\n")
+
+        lock = self.repo / ".git/index.lock"
+        lock.write_bytes(b"")
+        stale_ts = time.time() - (7 * 3600)
+        os.utime(lock, (stale_ts, stale_ts))
+
+        dry_code, dry_payload = invoke(self.repo, owned_path, more=("--dry-run",))
+        self.assertEqual((dry_code, dry_payload["deferred"]), (2, "index-lock"))
+        self.assertTrue(lock.exists())
+        self.assertEqual(int(lock.stat().st_mtime), int(stale_ts))
+
+        lock.write_bytes(b"conditional-local-git:" + b"9" * 32)
+        os.utime(lock, (stale_ts, stale_ts))
+        marker_code, marker_payload = invoke(self.repo, owned_path)
+        self.assertEqual((marker_code, marker_payload["deferred"]), (2, "index-lock"))
+        self.assertTrue(lock.exists())
+
+        lock.write_bytes(b"")
+        fresh_ts = time.time()
+        os.utime(lock, (fresh_ts, fresh_ts))
+        fresh_code, fresh_payload = invoke(self.repo, owned_path)
+        self.assertEqual((fresh_code, fresh_payload["deferred"]), (2, "index-lock"))
+        self.assertTrue(lock.exists())
+
+        os.utime(lock, (stale_ts, stale_ts))
+        live_code, live_payload = invoke(self.repo, owned_path)
+        self.assertEqual((live_code, live_payload["outcome"]), (0, "committed"), live_payload)
+        self.assertFalse(lock.exists())
+        self.assertEqual(live_payload["indexLockRecovery"]["action"], "moved")
+        self.assertTrue(live_payload["indexLockRecovery"]["indexUnchanged"])
+        archived = list((self.repo / "data/agent-handoff/stale-index-lock").glob("index.lock.bak-*"))
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(archived[0].stat().st_size, 0)
+        self.assertEqual(before_foreign_staged, require_git(self.repo, "diff", "--cached", "--", foreign_path))
+
 
 if __name__ == "__main__":
     unittest.main()

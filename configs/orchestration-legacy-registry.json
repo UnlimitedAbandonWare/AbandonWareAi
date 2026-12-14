@@ -209,6 +209,18 @@
       "blastRadius": "Read-only telemetry/knowledge synthesizer exposed via agy_fleet MCP (vision:*/alloc:*) and codex_turn_start_cli --mutual-vision"
     },
     {
+      "path": "scripts/orch/devin_session_hub.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "5-step pre-dispatch dedupe/resume/trace-reuse gate, canonical 9-state run classifier, and local parity for Devin MCP search/events & Session Insights",
+      "blastRadius": "Exposed via CLI, bridges.py (--preflight-reuse), and agy_fleet MCP agy_turn_cockpit(focus='devin:*')"
+    },
+    {
+      "path": "scripts/orch/execution_lineage.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Conditional cross-surface execution lineage linker connecting Antigravity, Codex, Devin (runId + nativeSessionId), and GitHub commits without full-history reads",
+      "blastRadius": "Byte-locked JSONL under var/central-coord/execution_lineage.jsonl; exposed via CLI and agy_turn_cockpit(focus='lineage:*')"
+    },
+    {
       "path": "ScheduledTasks: awx-oauth-refresh-aef5b5fde3, AWX_ChatGPT_OAuth_Keepalive",
       "disposition": "DEPRECATED_HISTORICAL",
       "replacement": "ScheduledTask: AWX-OAuthKeepalive (configs/post-boot.d/oauth.json)",

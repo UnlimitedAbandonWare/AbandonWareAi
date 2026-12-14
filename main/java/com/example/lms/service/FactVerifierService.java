@@ -269,6 +269,8 @@ public class FactVerifierService {
 
     private static final String CORRECTIVE_REGENERATION_TEMPLATE = """
         Rewrite the candidate to answer the question in the question's language.
+        For a definition or explanation, lead with the defining relationship or mechanism supported
+        by the evidence. An analogy, reading suggestion or example alone cannot replace that explanation.
         Use only facts directly supported by the evidence. Remove or correct every rejected claim
         or unsupported name. If evidence supports only part of the question, answer that part and
         state what remains uncertain. Do not invent sources or add claims based on entity co-mentions.
@@ -560,6 +562,14 @@ public class FactVerifierService {
                     answer = verifyCitedExternalFact(question, answer, model, state.externalFactSources, state, boundCheckOnly);
                 }
             }
+            // A surviving illustration can be true without answering the question. Give the existing
+            // low-risk background recovery a chance after the bounded correction has finished.
+            if ("partial".equals(state.status) && !isFollowUp && !state.attributedRepairAccepted
+                    && !state.releaseBlocked && permitsUncitedConceptExplanation(question)
+                    && ILLUSTRATION_ONLY.matcher(Objects.toString(answer, "").strip()).matches()) {
+                state.reject("insufficient");
+                TraceStore.put("factVerifier.corrective.stopReason", "definition_missing_after_filter");
+            }
             if (!StringUtils.hasText(answer)) {
                 state.markFailSoft();
                 state.releaseBlocked = true;
@@ -648,6 +658,11 @@ public class FactVerifierService {
         return verifyAttributedRepair(question, draft, model, sources, state, false);
     }
 
+    private static final Pattern ILLUSTRATION_ONLY = Pattern.compile(
+            "(?iu)(?:[^.!?。！？\\n,，:]{1,100}(?:떠올리|생각하|상상하|비유하)면\\s*"
+                    + "(?:이해하기|이해가|알기)\\s*(?:쉽|쉬|잘)[가-힣 ]{0,12}"
+                    + "|(?:imagine|picture|think of)\\s+[^.!?\\n,;:]{1,90})[.!?。！？]*");
+
     private static boolean permitsUncitedConceptExplanation(String question) {
         var guard = GuardContextHolder.getOrDefault();
         var interactionPolicy = guard.getInteractionPolicyDecision();
@@ -686,6 +701,7 @@ public class FactVerifierService {
         boolean checkDetachedSubset = false;
         boolean checkOfficialOriginal = false;
         boolean recheckCurrentDefinition = false;
+        boolean ordinaryEntityRepair = false;
         Map<String, ClaimVerifierService.WebPassage> entityRepairSources = Map.of();
         // An uncited explanation can reach the existing unknown outcome without a lexical comparison to no source.
         boolean sourceIndependentDraft = !StringUtils.hasText(sourceContext) && !isFollowUp
@@ -737,6 +753,15 @@ public class FactVerifierService {
                 var candidates = currentComparisonRepairSources(state);
                 if (!candidates.isEmpty()) {
                     entityRepairSources = comparisonRepairScope(question, candidates, state.officialCitationRequired);
+                }
+                var eligibleOrdinaryPassages = state.ordinaryExactPassages();
+                if (entityRepairSources.isEmpty() && !ordinaryDraftBound && !eligibleOrdinaryPassages.isEmpty()
+                        && state.verifiedSubsetRecoveryAllowed && !state.currentDefinitionRepairAllowed
+                        && !state.currentChronologyRepairAllowed && !guardCtx.isOfficialOnly()
+                        && !com.example.lms.service.chat.ChatRunExecutionContext.requiresStrictCitations()
+                        && allowsIndependentSourceRecovery(isFollowUp, risk, state)) {
+                    entityRepairSources = eligibleOrdinaryPassages;
+                    ordinaryEntityRepair = true;
                 }
             }
             if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && entityRepairSources.isEmpty()) {
@@ -968,7 +993,7 @@ public class FactVerifierService {
                 state.reject(state.failSoft ? "unknown" : "insufficient");
                 return "정보 없음";
             }
-            if (metaInsufficient && state.officialPageFetchAllowed && sourcePageScraper != null
+            if (!ordinaryEntityRepair && metaInsufficient && state.officialPageFetchAllowed && sourcePageScraper != null
                     && sourceDomainProfiles != null && !com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()
                     && TimeBudgetContext.get().remainingMillis() >= 4_000L) {
                 var refreshed = fetchOfficialRepairSources(officialRepairCandidates(entityRepairSources, true),
@@ -995,6 +1020,12 @@ public class FactVerifierService {
                     !requiresTwoOfficialDocuments, false, requiresTwoOfficialDocuments);
             TraceStore.put("factVerifier.corrective.stopReason", state.attributedRepairAccepted
                     ? "source_recheck_accepted" : state.attributedRepairStop);
+            if (ordinaryEntityRepair) {
+                if (!state.attributedRepairAccepted) return "정보 없음";
+                // Use the ordinary citation release contract. The judge already checked complete coverage.
+                state.status = "partial";
+                state.acceptedForMemory = false;
+            }
             return StringUtils.hasText(checked) ? checked : "정보 없음";
         }
         if (metaInsufficient && comparison == null && attempt == 0 && namedEntityValidator != null) {
@@ -1139,8 +1170,9 @@ public class FactVerifierService {
             }
             if (ordinaryDraftBound) {
                 // Whole-question coverage can be insufficient while an admitted source supports one claim.
-                String supported = verifyInitialOrdinarySubset(
-                        question, draft, boundOrdinaryDraft, model, attempt, risk, state, false);
+                String supported = attempt == 0
+                        ? verifyInitialOrdinarySubset(question, draft, boundOrdinaryDraft, model, attempt, risk, state, false)
+                        : verifyEntityRepairSubset(question, boundOrdinaryDraft, model, attempt, risk, state);
                 if (supported != null) return supported;
             }
             String localAttachmentSupported = verifyInitialLocalAttachmentSubset(
@@ -1563,6 +1595,7 @@ public class FactVerifierService {
         }
         String prompt = buildVerifierPrompt("FACT_CORRECTION", template, coverage, question,
                 REPAIR_JSON.valueToTree(sources).toString());
+        TraceStore.put("prompt.verifier.attributedSourceCount", sources.size());
         try {
             String raw = withinVerifierStage("correction", Long.MAX_VALUE, 2, () -> callChatModel(prompt, state, false));
             CorrectionEnvelope corrected = raw.stripLeading().startsWith("{")
@@ -2390,6 +2423,7 @@ public class FactVerifierService {
         private boolean currentChronologyRepairAllowed;
         private int correctiveAttempts;
         private boolean firstCorrectionWasInsufficientCoverage;
+        private boolean firstCorrectionWasEntityRepair;
 
         private final boolean officialPageFetchAllowed;
         private final boolean officialCitationRequired;
@@ -2547,22 +2581,44 @@ public class FactVerifierService {
     private String recoverPartialClaimCandidate(String question, String evidence, String draft, String model,
             ClaimVerifierService.VerificationResult partial, VerificationState state) {
         String supported = partial.verifiedAnswer();
+        if (state.verifiedSubsetRecoveryAllowed && state.firstCorrectionWasEntityRepair
+                && state.correctiveAttempts == 1 && state.correctiveAttempts < MAX_HEALING_RETRIES
+                && claimOutcomeKnown(partial) && StringUtils.hasText(supported)) {
+            return verifyRetainedSubset(question, draft, supported, model, state);
+        }
         boolean firstExactCheckAfterCorrection = state.correctiveAttempts == 1
                 && state.correctiveAttempts < MAX_HEALING_RETRIES && state.firstCorrectionWasInsufficientCoverage;
         if (!state.verifiedSubsetRecoveryAllowed
                 || (state.correctiveAttempts != 0 && !firstExactCheckAfterCorrection)) return supported;
         var ordinaryPassages = state.ordinaryExactPassages();
         if (claimOutcomeKnown(partial) && !ordinaryPassages.isEmpty() && StringUtils.hasText(supported)) {
-            String citedSubset = bindRepairMarkers(supported, ordinaryPassages);
-            if (hasOrdinarySubsetCitations(ordinaryPassages, citedSubset)
-                    && ClaimVerifierService.canVerifyAttributedSubset(citedSubset)) {
-                return verifyOrdinarySubsetCitations(question, supported, citedSubset, model, state);
+            String citedSubset = bindRepairMarkers(normalizeRepairCitationSpacing(supported, ordinaryPassages), ordinaryPassages);
+            if (hasOrdinarySubsetCitations(ordinaryPassages, citedSubset)) {
+                if (ClaimVerifierService.canVerifyAttributedSubset(citedSubset)) {
+                    return verifyOrdinarySubsetCitations(question, supported, citedSubset, model, state);
+                }
+                return verifyRetainedSubset(question, draft, supported, model, state);
             }
         }
         if (state.correctiveAttempts != 0) return supported;
-        String corrected = healClaimCandidate(question, evidence, draft, partial.unsupportedClaims(), true,
-                "partial_claim_coverage", state);
+        boolean bindSurvivor = !ordinaryPassages.isEmpty() && claimOutcomeKnown(partial)
+                && StringUtils.hasText(supported) && !UNBOUND_CORRECTION_REFERENCE.matcher(supported).find()
+                && hasOrdinarySubsetCitations(ordinaryPassages,
+                        bindRepairMarkers(normalizeRepairCitationSpacing(draft, ordinaryPassages), ordinaryPassages));
+        String corrected = healClaimCandidate(question, evidence, bindSurvivor ? supported : draft,
+                partial.unsupportedClaims(), true,
+                bindSurvivor ? "partial_survivor_binding" : "partial_claim_coverage", state);
         if (corrected == null) return supported;
+        if (bindSurvivor) {
+            String bound = bindRepairMarkers(normalizeRepairCitationSpacing(corrected, ordinaryPassages), ordinaryPassages);
+            if (!hasOrdinarySubsetCitations(ordinaryPassages, bound)
+                    || !ATTRIBUTED_WEB_CITATION.matcher(bound).replaceAll("").strip().equals(supported.strip())) {
+                TraceStore.put("factVerifier.corrective.stopReason", "source_binding_unresolved");
+                return supported;
+            }
+            String checked = verifyRetainedSubset(question, draft, bound, model, state);
+            return state.attributedRepairAccepted ? checked : supported;
+        }
         if (UNBOUND_CORRECTION_REFERENCE.matcher(corrected).find()) {
             TraceStore.put("factVerifier.corrective.stopReason", "invalid_correction_references");
             return supported;
@@ -2590,7 +2646,7 @@ public class FactVerifierService {
         // Splitting a fenced or HTML block could turn literal example links into prose citations.
         if (draft.contains("```") || draft.contains("~~~") || draft.indexOf('<') >= 0) return "";
         return Arrays.stream(draft.split("\\R\\h*\\R"))
-                .map(paragraph -> bindRepairMarkers(paragraph, sources))
+                .map(paragraph -> bindRepairMarkers(normalizeRepairCitationSpacing(paragraph, sources), sources))
                 .filter(paragraph -> hasBoundRepairCitations(sources, paragraph, 1))
                 .collect(java.util.stream.Collectors.joining("\n\n"));
     }
@@ -2599,7 +2655,7 @@ public class FactVerifierService {
             Map<String, ClaimVerifierService.WebPassage> sources, VerificationState state, boolean boundCheckOnly) {
         if (!StringUtils.hasText(supported)) return supported;
         var budget = TimeBudgetContext.get();
-        String cited = bindRepairMarkers(supported, sources);
+        String cited = bindRepairMarkers(normalizeRepairCitationSpacing(supported, sources), sources);
         boolean alreadyBound = hasBoundRepairCitations(sources, cited, 1);
         if (boundCheckOnly && !alreadyBound) return supported;
         if (budget == null || budget.remainingMillis() < (alreadyBound ? 1L : 2_000L)) {
@@ -3260,6 +3316,34 @@ public class FactVerifierService {
 
     private record ComparisonEvidence(ScopedEntity resolved, ScopedEntity other, boolean bothResolved) {}
 
+    private String verifyEntityRepairSubset(String question, String boundDraft, String model, int attempt,
+            RiskBand risk, VerificationState state) {
+        if (attempt != 1 || !state.firstCorrectionWasEntityRepair || state.correctiveAttempts != 1
+                || state.correctiveAttempts >= MAX_HEALING_RETRIES || !state.verifiedSubsetRecoveryAllowed
+                || state.officialCitationRequired || risk == RiskBand.HIGH || state.sourceTrustUncertain
+                || state.failSoft || state.releaseBlocked || state.partialReleaseBlocked
+                || !ClaimVerifierService.canVerifyAttributedSubset(boundDraft)) return null;
+        var budget = TimeBudgetContext.get();
+        if (budget != null && budget.remainingMillis() < 2_000L) return null;
+        var passages = state.ordinaryExactPassages();
+        state.terminalStage = "claim_verification";
+        TraceStore.put("factVerifier.corrective.attempts", ++state.correctiveAttempts);
+        // Judge the complete corrected text so omitted qualifications can veto a surviving claim.
+        var checked = withinVerifierStage("claims", Long.MAX_VALUE, 2,
+                () -> claimVerifier.verifyIndependentAttributedSubset(question, boundDraft, model, passages));
+        if (checked == null || !claimOutcomeKnown(checked) || checked.releaseBlocked()
+                || !checked.retainedSupportedSubset() || !hasOrdinarySubsetCitations(passages, checked.verifiedAnswer())) {
+            state.releaseBlocked = true;
+            return null;
+        }
+        state.attributedRepairAccepted = true;
+        state.status = "partial";
+        state.outcomeKnown = true;
+        state.acceptedForMemory = false;
+        TraceStore.put("factVerifier.corrective.stopReason", "partial_exact_citation_accepted");
+        return checked.verifiedAnswer();
+    }
+
     private String verifyInitialOrdinarySubset(String question, String draft, String boundDraft, String model,
             int attempt, RiskBand risk, VerificationState state, boolean requireDetachedSubset) {
         if (attempt != 0 || state.correctiveAttempts != 0 || !state.verifiedSubsetRecoveryAllowed
@@ -3413,6 +3497,49 @@ public class FactVerifierService {
         return StringUtils.hasText(healed) && draft.strip().equals(healed.strip());
     }
 
+    private String verifyRetainedSubset(String question, String draft, String supported, String model,
+            VerificationState state) {
+        var passages = state.ordinaryExactPassages();
+        var budget = TimeBudgetContext.get();
+        if (passages.isEmpty()) return supported;
+        if (budget != null && budget.remainingMillis() < 2_000L) {
+            TraceStore.put("factVerifier.corrective.stopReason", "source_recheck_budget_insufficient");
+            return supported;
+        }
+        String corrected = bindRepairMarkers(normalizeRepairCitationSpacing(draft, passages), passages);
+        String retained = bindRepairMarkers(normalizeRepairCitationSpacing(supported, passages), passages);
+        if (!hasOrdinarySubsetCitations(passages, corrected) || !hasOrdinarySubsetCitations(passages, retained)) {
+            TraceStore.put("factVerifier.corrective.stopReason", "source_binding_unresolved");
+            return supported;
+        }
+        // Include discarded sentences so the independent judge can detect omitted conditions and exceptions.
+        boolean detached = !ClaimVerifierService.canVerifyAttributedSubset(corrected);
+        if (state.correctiveAttempts == 0) {
+            TraceStore.put("factVerifier.corrective.firstStage", state.terminalStage);
+            TraceStore.put("factVerifier.corrective.firstReason", "partial_exact_citation_check");
+        }
+        TraceStore.put("factVerifier.corrective.attempts", ++state.correctiveAttempts);
+        var checked = withinVerifierStage("claims", Long.MAX_VALUE, 2,
+                () -> detached ? claimVerifier.verifyRetainedCitedSpans(question, corrected, retained, model, passages)
+                        : claimVerifier.verifyIndependentAttributedSubset(question, corrected, model, passages));
+        if (checked == null || !claimOutcomeKnown(checked)) {
+            TraceStore.put("factVerifier.corrective.stopReason", "partial_exact_citation_unavailable");
+            return supported;
+        }
+        // Independent reconstruction separates surviving sentences with a blank line instead of a space.
+        String exact = checked.verifiedAnswer();
+        if (!checked.releaseBlocked() && checked.retainedSupportedSubset() && StringUtils.hasText(exact)
+                && hasOrdinarySubsetCitations(passages, exact)
+                && (detached || retained.equals(exact) || retained.equals(exact.replace("\n\n", " ")))) {
+            state.attributedRepairAccepted = true;
+            TraceStore.put("factVerifier.corrective.stopReason", "partial_exact_citation_accepted");
+            return exact;
+        }
+        state.releaseBlocked = true;
+        TraceStore.put("factVerifier.corrective.stopReason", "partial_exact_citation_rejected");
+        return supported;
+    }
+
     private String correctiveRegenerate(String question, String context, String draft,
             List<String> unsupportedClaims, String reason, VerificationState state) {
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
@@ -3426,13 +3553,21 @@ public class FactVerifierService {
             return "";
         }
         try {
-            String format = "partial_claim_coverage".equals(reason)
+            String format = "partial_survivor_binding".equals(reason)
+                    ? "Copy the candidate verbatim. Only append a [Wn] marker to each sentence directly supported "
+                            + "by that exact evidence passage. Do not change the text or add links or claims."
+                    : "partial_claim_coverage".equals(reason)
                     ? "Return only the revised answer. Do not include URLs, links, or citation markers."
+                    : state.verifiedSubsetRecoveryAllowed && !state.ordinaryExactPassages().isEmpty()
+                    ? "Return only the revised answer. End each supported factual sentence with its existing [Wn] "
+                            + "marker from the evidence. Do not invent markers or URLs. Omit unsupported details."
                     : "Return only the revised answer, with existing citations only where the evidence supports them.";
             String prompt = buildVerifierPrompt("CORRECTIVE_REGENERATION", CORRECTIVE_REGENERATION_TEMPLATE,
                     format, question, context, draft, String.join("\n", unsupportedClaims));
             if (state.correctiveAttempts++ == 0) {
                 state.firstCorrectionWasInsufficientCoverage = "insufficient_coverage".equals(reason);
+                state.firstCorrectionWasEntityRepair = "unsupported_entity".equals(reason)
+                        && "entity_validation".equals(state.terminalStage);
                 TraceStore.put("factVerifier.corrective.firstStage", state.terminalStage);
                 TraceStore.put("factVerifier.corrective.firstReason", reason);
             }

@@ -29,6 +29,7 @@ LEDGER = SKILLS / "demo1-work-ledger" / "SKILL.md"
 COOP = SKILLS / "awx-cooperative-verification" / "SKILL.md"
 LOOP = SKILLS / "demo1-devin-directive-loop" / "SKILL.md"
 AGENTS_MD = ROOT / "AGENTS.md"
+GIT_LOCAL_RULE = ROOT / "docs" / "agents-rules" / "DEMO1-GIT-LOCAL-FIRST.md"
 PY = [sys.executable, "-B"]
 
 
@@ -114,7 +115,10 @@ class HarmonyContractTest(unittest.TestCase):
         self.assertIn("Git stays fully excluded in this loop, read commands included",
                       read(LOOP))
         self.assertIn("agent_git_vibe_commit", read(FACTS))
-        self.assertIn("Do not open ordinary work with `git status`", read(AGENTS_MD))
+        self.assertIn(f"don't open with `git status` (`{GIT_LOCAL_RULE.name}`)",
+                      read(AGENTS_MD))
+        self.assertIn("Do not open ordinary work with `git status`/history/branch/cleanup checks",
+                      read(GIT_LOCAL_RULE))
 
     # ---------- S3: 경로 참조 허용 / 실제 없는 참조 거부 ----------
     def test_s3_path_refs_accepted_ghost_refs_denied(self):

@@ -1,6 +1,9 @@
 package com.example.lms.service;
 
+import com.example.lms.domain.ConfigurationSetting;
 import com.example.lms.domain.UserPreferenceProfile;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
@@ -9,6 +12,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Caching;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -44,6 +49,8 @@ public class ChatPreferencePolicyMigrationService {
     public static final String POLICY_KEY = "alwaysSearchNaverBrave";
     private static final String CHAT_DEFAULTS = "chatDefaults";
     private static final String POLICY_NAMESPACE = "chatPolicy";
+    private static final String LEGACY_MODE = "%SELF!_ASK%";
+    private static final String JSON_ESCAPE = "%\\u%";
     private static final int FAILURE_SAMPLE_LIMIT = 20;
 
     public enum Mode { DRY_RUN, APPLY, ROLLBACK }
@@ -76,9 +83,40 @@ public class ChatPreferencePolicyMigrationService {
         return tx;
     }
 
-    /** Explicitly enabled boot hook. Row failures aggregate into the report and never block startup. */
+    /** Apply legacy execution defaults independently of the opt-in Naver/Brave policy. */
     @EventListener(ApplicationReadyEvent.class)
+    @Caching(evict = {
+            @CacheEvict(cacheNames = "settings", key = "'all'"),
+            @CacheEvict(cacheNames = "settings", key = "'k:" + SettingsService.KEY_EXECUTION_MODE + "'")
+    })
     public void migrateOnReady() {
+        try {
+            Integer updated = transaction(false).execute(status -> {
+                var setting = entityManager.find(ConfigurationSetting.class, SettingsService.KEY_EXECUTION_MODE,
+                        LockModeType.PESSIMISTIC_WRITE);
+                if (setting == null || !"SELF_ASK".equals(setting.getSettingValue())) return 0;
+                setting.setSettingValue("AUTO");
+                return 1;
+            });
+            log.info("[auto-search-default] updated={}", updated);
+        } catch (RuntimeException failure) {
+            log.warn("[auto-search-default] failed: {}", failure.getClass().getSimpleName());
+        }
+        // Independent from the optional Naver/Brave migration and its rollback marker.
+        try {
+            Report report = run(Mode.APPLY, true);
+            log.info("[auto-search] scanned={} updated={} excluded={} errors={}",
+                    report.scanned(), report.updated(), report.excluded(), report.errors());
+        } catch (RuntimeException failure) {
+            log.warn("[auto-search] scan failed, read projection remains active: {}", failure.getClass().getSimpleName());
+        }
+        try {
+            Report sessions = migrateSessions();
+            log.info("[auto-search-sessions] scanned={} updated={} excluded={} errors={}",
+                    sessions.scanned(), sessions.updated(), sessions.excluded(), sessions.errors());
+        } catch (RuntimeException failure) {
+            log.warn("[auto-search-sessions] scan failed: {}", failure.getClass().getSimpleName());
+        }
         if (!runOnReady) return;
         try {
             Report report = apply();
@@ -94,8 +132,19 @@ public class ChatPreferencePolicyMigrationService {
     public Report rollback() { return run(Mode.ROLLBACK); }
 
     private Report run(Mode mode) {
-        List<Long> ids = transaction(true).execute(status -> entityManager
-                .createQuery("select p.id from UserPreferenceProfile p order by p.id", Long.class).getResultList());
+        return run(mode, false);
+    }
+
+    private Report run(Mode mode, boolean autoSearch) {
+        List<Long> ids = transaction(true).execute(status -> {
+            // JSON may encode any letter as a Unicode escape. Decide on decoded keys and values.
+            String filter = autoSearch
+                    ? " where p.profileMeta like :legacy escape '!' or p.profileMeta like :encoded escape '!'" : "";
+            var query = entityManager.createQuery(
+                    "select p.id from UserPreferenceProfile p" + filter + " order by p.id", Long.class);
+            if (autoSearch) query.setParameter("legacy", LEGACY_MODE).setParameter("encoded", JSON_ESCAPE);
+            return query.getResultList();
+        });
         var counters = new Counters(mode);
         for (Long id : ids == null ? List.<Long>of() : ids) {
             try {
@@ -104,10 +153,16 @@ public class ChatPreferencePolicyMigrationService {
                             ? entityManager.find(UserPreferenceProfile.class, id)
                             : entityManager.find(UserPreferenceProfile.class, id, LockModeType.PESSIMISTIC_WRITE);
                     if (row == null) return Disposition.EXCLUDED; // deleted between scan and lock
-                    var plan = plan(mode == Mode.ROLLBACK ? Mode.ROLLBACK : Mode.APPLY, document(row));
+                    var plan = autoSearch ? planAutoSearch(searchDocument(row.getProfileMeta())) : plan(mode, document(row));
                     if (mode != Mode.DRY_RUN && plan.writes()) {
-                        row.setProfileMeta(encode(plan.document()));
-                        entityManager.flush();
+                        if (autoSearch) {
+                            // Preserve the owner's activity timestamp as well as unrelated fields.
+                            entityManager.createQuery("update UserPreferenceProfile p set p.profileMeta = :meta where p.id = :id")
+                                    .setParameter("meta", encode(plan.document())).setParameter("id", id).executeUpdate();
+                        } else {
+                            row.setProfileMeta(encode(plan.document()));
+                            entityManager.flush();
+                        }
                     }
                     return plan.disposition();
                 });
@@ -117,6 +172,64 @@ public class ChatPreferencePolicyMigrationService {
             }
         }
         return counters.report();
+    }
+
+    private Map<String, Object> searchDocument(String json) {
+        try {
+            return mapper.readerFor(Map.class)
+                    .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readValue(json);
+        } catch (Exception invalid) {
+            throw new IllegalStateException("invalid_search_document");
+        }
+    }
+
+    private Report migrateSessions() {
+        List<?> ids = transaction(true).execute(status -> entityManager.createNativeQuery(
+                "select id from chat_session where session_meta like ?1 escape '!' or session_meta like ?2 escape '!' order by id")
+                .setParameter(1, LEGACY_MODE).setParameter(2, JSON_ESCAPE)
+                .getResultList());
+        var counters = new Counters(Mode.APPLY);
+        for (Object key : ids == null ? List.of() : ids) {
+            long id = ((Number) key).longValue();
+            try {
+                Disposition result = transaction(false).execute(status -> migrateSession(id));
+                counters.count(result);
+            } catch (RuntimeException invalid) {
+                counters.error(id, invalid);
+            }
+        }
+        return counters.report();
+    }
+
+    private Disposition migrateSession(long id) {
+        // Lock and re-read only the metadata. Never load, merge or rewrite the message collection.
+        var rows = entityManager.createNativeQuery(
+                "select session_meta from chat_session where id = ?1 for update", String.class)
+                .setParameter(1, id).getResultList();
+        if (rows.isEmpty() || rows.get(0) == null) return Disposition.EXCLUDED;
+        var meta = searchDocument((String) rows.get(0));
+        if (Boolean.TRUE.equals(meta.get("executionModePolicy"))) return Disposition.EXCLUDED;
+        boolean changed = meta.replace("executionMode", "SELF_ASK", "AUTO");
+        changed |= meta.replace("execution_mode", "SELF_ASK", "AUTO");
+        if (!changed) return Disposition.EXCLUDED;
+        entityManager.createNativeQuery("update chat_session set session_meta = ?1 where id = ?2")
+                .setParameter(1, encode(meta)).setParameter(2, id).executeUpdate();
+        return Disposition.UPDATED;
+    }
+
+    private Plan planAutoSearch(Map<String, Object> document) {
+        Object namespace = document.get(CHAT_DEFAULTS);
+        if (namespace == null) return new Plan(Disposition.EXCLUDED, null);
+        var values = overrides(namespace);
+        if (!ChatPreferenceService.legacyAdditionalSearch(document, values))
+            return new Plan(Disposition.EXCLUDED, null);
+        ChatPreferenceService.validate(values);
+        // The decoded document belongs to this locked row. Preserve all sibling namespaces and fields.
+        @SuppressWarnings("unchecked") var defaults = (Map<String, Object>) namespace;
+        defaults.put("revision", Math.addExact(revision(namespace), 1));
+        values.put("executionMode", "AUTO");
+        return new Plan(Disposition.UPDATED, document);
     }
 
     private Plan plan(Mode mode, Map<String, Object> document) {

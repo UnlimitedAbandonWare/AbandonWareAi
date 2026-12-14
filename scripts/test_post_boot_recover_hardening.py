@@ -83,6 +83,36 @@ class PostBootHardeningTest(unittest.TestCase):
         self.assertEqual("RECOVERED", result["services"][breaker.name]["status"])
         self.assertEqual(1, runner.call_count)
 
+    def test_health_url_checks_its_declared_port_and_tcp_dependencies(self):
+        self.write_json(self.dropins / "rule-breaker.json", {
+            "id": "rule-breaker", "enabled": True, "tier": "tier2_high",
+            "ports": [11438, 18290, 11437], "command": ["scripts/rb.ps1"],
+            "healthUrl": "http://127.0.0.1:18290/health",
+        })
+        spec = recovery.load_manifest_dropins(self.root)[0]
+        with patch.object(recovery, "loopback_http_status", return_value=200) as http, \
+                patch.object(recovery, "tcp_open", side_effect=lambda port, **_: port != 11438) as tcp:
+            result = recovery.probe_spec(spec, {})
+        http.assert_called_once_with(18290, "/health", timeout=0.75)
+        self.assertEqual([call.args[0] for call in tcp.call_args_list], [11438, 11437])
+        self.assertEqual(result["status"], "down")
+        self.assertIn("11438", result["detail"])
+
+    def test_health_url_keeps_existing_nested_and_loopback_port_boundaries(self):
+        manifest = self.dropins / "example.json"
+        for nested, flat, expected_kind, expected in (
+            ({"url": "http://127.0.0.1:18290/nested"}, "http://127.0.0.1:18290/flat", "http", "/nested"),
+            ({}, "http://example.invalid:18290/remote", "tcp", ""),
+            ({}, "http://127.0.0.1:18291/undeclared", "tcp", ""),
+        ):
+            with self.subTest(flat=flat):
+                self.write_json(manifest, {
+                    "id": "example", "enabled": True, "tier": "tier2_high", "ports": [18290],
+                    "command": ["scripts/rb.ps1"], "health": nested, "healthUrl": flat,
+                })
+                spec = recovery.load_manifest_dropins(self.root)[0]
+                self.assertEqual((spec.kind, spec.http_path), (expected_kind, expected))
+
     def test_idle_ticker_requires_no_busy_runs_and_required_files(self):
         ticker = self.root / "devin-sub"
         ticker.mkdir()

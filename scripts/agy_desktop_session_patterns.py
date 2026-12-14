@@ -273,12 +273,24 @@ def count_record(line: bytes, counts: dict, seen: set[tuple[str, bytes]],
         counts["system_message_bytes"] += line_len
         if segment is not None:
             segment["sys_bytes"] += line_len
-        if session_state is not None and session_state.get("orchestrator_intent") and HOOK_YIELD_CONTRADICTION_RE.search(str(step.get("content") or "")):
-            counts["hook_contradiction_records"] += 1
+        content_txt = str(step.get("content") or "")
+        if session_state is not None:
+            if "Ultra all-rounder active" in content_txt or "Carbon Active-Dev" in content_txt:
+                session_state["ultra_banner"] = True
+            if "Hydrogen selected" in content_txt or "Hydrogen Master Orchestrator" in content_txt or "Hydrogen orchestrator" in content_txt:
+                session_state["hydrogen_banner"] = True
+            if session_state.get("orchestrator_intent") and HOOK_YIELD_CONTRADICTION_RE.search(content_txt):
+                counts["hook_contradiction_records"] += 1
     elif stype == "EPHEMERAL_MESSAGE":
         counts["ephemeral_message_records"] += 1
-        if session_state is not None and session_state.get("orchestrator_intent") and HOOK_YIELD_CONTRADICTION_RE.search(str(step.get("content") or "")):
-            counts["hook_contradiction_records"] += 1
+        content_txt = str(step.get("content") or "")
+        if session_state is not None:
+            if "Ultra all-rounder active" in content_txt or "Carbon Active-Dev" in content_txt:
+                session_state["ultra_banner"] = True
+            if "Hydrogen selected" in content_txt or "Hydrogen Master Orchestrator" in content_txt or "Hydrogen orchestrator" in content_txt:
+                session_state["hydrogen_banner"] = True
+            if session_state.get("orchestrator_intent") and HOOK_YIELD_CONTRADICTION_RE.search(content_txt):
+                counts["hook_contradiction_records"] += 1
     if stype == "USER_INPUT" and step.get("source", "USER_EXPLICIT") == "USER_EXPLICIT":
         counts["user_steps"] += 1
         request = user_text(step.get("content"))
@@ -375,14 +387,55 @@ def read_tail(path: Path, expected: os.stat_result, limit: int, counts: dict) ->
     q2 = max(2, (2 * n_lines) // 3)
     seg_early = counts["segment_drift"]["early"]
     seg_late = counts["segment_drift"]["late"]
-    session_state = {"orchestrator_intent": False}
+    session_state = {"orchestrator_intent": False, "ultra_banner": False, "hydrogen_banner": False}
     for idx, line in enumerate(raw_lines):
         seg = seg_early if idx < q1 else (seg_late if idx >= q2 else None)
         count_record(line, counts, seen, pending, segment=seg, session_state=session_state)
+    pmodels = counts["planner_models"]
+    has_c = any("carbon" in m for m in pmodels)
+    has_h = any("hydrogen" in m for m in pmodels)
+    bucket_name = (
+        "mixed_carbon_hydrogen" if (has_c and has_h)
+        else ("carbon_only" if has_c else ("hydrogen_only" if has_h else "other"))
+    )
+    direct_n = sum(counts["tool_calls"].get(t, 0) for t in ("read_file", "edit_file", "write_file", "run_command"))
+    mcp_n = counts["tool_calls"].get("call_mcp_tool", 0) + counts["other_tool_calls"].get("mcp_prefixed", 0)
+    rep_n = sum(counts["repeated_identical_calls"].values())
+    b_row = counts["session_model_profiles"][bucket_name]
+    b_row["sessions"] += 1
+    b_row["plannerTurns"] += counts["turn_batching"]["planner_turns"]
+    b_row["directToolCalls"] += direct_n
+    b_row["mcpCalls"] += mcp_n
+    b_row["repeatedIdenticalCalls"] += rep_n
+    b_row["inputTokens"] += counts["planner_usage"]["input_tokens"]["sum"]
+    b_row["outputTokens"] += counts["planner_usage"]["output_tokens"]["sum"]
+    b_row["cacheReadTokens"] += counts["planner_usage"]["cache_read_tokens"]["sum"]
+    if session_state["ultra_banner"]:
+        b_row["ultraBannerSessions"] += 1
+        if bucket_name == "hydrogen_only":
+            b_row["policyMisalignmentSessions"] += 1
+    if session_state["hydrogen_banner"]:
+        b_row["hydrogenBannerSessions"] += 1
 
 
 def _empty_segment() -> dict:
     return {"turns": 0, "repeats": 0, "comparable_calls": 0, "errors": 0, "sys_bytes": 0, "total_bytes": 0}
+
+
+def _empty_model_profile_bucket() -> dict:
+    return {
+        "sessions": 0,
+        "plannerTurns": 0,
+        "directToolCalls": 0,
+        "mcpCalls": 0,
+        "repeatedIdenticalCalls": 0,
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "cacheReadTokens": 0,
+        "ultraBannerSessions": 0,
+        "hydrogenBannerSessions": 0,
+        "policyMisalignmentSessions": 0,
+    }
 
 
 def empty_counts() -> dict:
@@ -399,6 +452,10 @@ def empty_counts() -> dict:
     counts["request_categories"] = dict.fromkeys((*CATEGORIES, "other"), 0)
     counts["segment_drift"] = {"early": _empty_segment(), "late": _empty_segment()}
     counts["planner_models"] = {}
+    counts["session_model_profiles"] = {
+        k: _empty_model_profile_bucket()
+        for k in ("carbon_only", "hydrogen_only", "mixed_carbon_hydrogen", "other")
+    }
     return counts
 
 
@@ -477,6 +534,19 @@ def aggregate(marks: Path, days: int, max_files: int, max_bytes: int, cache_dir=
     }
     counts["window"] = {"days": days, "maxFiles": max_files, "tailBytesPerFile": max_bytes,
                         "selectionBasis": "transcript-mtime"}
+    breakdown = {}
+    for bucket_name, row in (counts.get("session_model_profiles") or {}).items():
+        sess = row.get("sessions", 0)
+        direct_n = row.get("directToolCalls", 0)
+        mcp_n = row.get("mcpCalls", 0)
+        breakdown[bucket_name] = {
+            **row,
+            "directToMcpRatio": round(direct_n / max(1, mcp_n), 2) if sess > 0 else None,
+            "avgDirectPerSession": round(direct_n / sess, 2) if sess > 0 else None,
+            "avgMcpPerSession": round(mcp_n / sess, 2) if sess > 0 else None,
+            "providerSubscriptionQuotaDeduction": "NOT_OBSERVED",
+        }
+    counts["modelExecutionBreakdown"] = breakdown
     counts["analysisExecution"] = cache.report()
     return counts
 

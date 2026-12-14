@@ -19,14 +19,19 @@ if str(SCRIPTS_DIR) not in sys.path:
 import central_exec_coordinator as coord  # noqa: E402
 from agy_native_policy import (  # noqa: E402
     CARBON,
+    EXEC_PROFILE_CARBON,
+    EXEC_PROFILE_HYDROGEN,
+    EXEC_PROFILE_UNIDENTIFIED,
     HYDROGEN,
     NEON_EXCLUDED_TAG,
     OBSERVATION_SOURCES,
+    _current_observation,
     capture_current_observation,
     evaluate_native_policy,
     extract_envelope_model_selection,
     extract_transcript_model_signals,
     normalize_native_model_selection,
+    resolve_model_execution_policy,
 )
 from demo1_vibe_skill_router import credential_intake_context  # noqa: E402
 from task_completion_gate import agy_intake_event, agy_key  # noqa: E402
@@ -324,7 +329,7 @@ def _session_once_reserved(root: Path, event: dict, conv_id: str, slot: str, pro
     # Require an actual transcript file (supplied in `event['transcriptPath']` or verified in `brain/<uuid>`)
     # so synthetic unit tests with fake UUIDs never pollute repo-level `var/agy-hook-dedupe/session-once`.
     t_raw = str(event.get("transcriptPath") or "").strip()
-    t_path = Path(t_raw) if t_raw else (Path.home() / ".gemini" / "antigravity" / "brain" / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl")
+    t_path = Path(t_raw) if t_raw else (_canonical_brain_root() / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl")
     if not _plain_regular_or_dir(t_path, False):
         return False
     once_dir = root / "var" / "agy-hook-dedupe" / "session-once"
@@ -334,15 +339,45 @@ def _session_once_reserved(root: Path, event: dict, conv_id: str, slot: str, pro
     try:
         with lock_store.mutex():
             doc = json.loads(rec_path.read_text(encoding="utf-8")) if rec_path.is_file() else {"seen": []}
-            seen = list(doc.get("seen") or []) if isinstance(doc, dict) else []
+            if not isinstance(doc, dict):
+                doc = {"seen": []}
+            seen = list(doc.get("seen") or [])
             if reservation_key in seen:
                 return True
             seen.append(reservation_key)
+            doc["seen"] = seen[-64:]
             rec_path.parent.mkdir(parents=True, exist_ok=True)
-            rec_path.write_text(json.dumps({"seen": seen[-64:]}, ensure_ascii=True), encoding="utf-8")
+            rec_path.write_text(json.dumps(doc, ensure_ascii=True), encoding="utf-8")
             return False
     except Exception:
         return False
+
+
+def _track_model_policy_transition(root: Path, event: dict, conv_id: str, exec_profile: str) -> tuple[bool, str | None]:
+    """Detect mid-session model switches so prior model rules never leak across turns."""
+    if not STRICT_UUID_RE.fullmatch(conv_id):
+        return False, None
+    t_raw = str(event.get("transcriptPath") or "").strip()
+    t_path = Path(t_raw) if t_raw else (_canonical_brain_root() / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl")
+    if not _plain_regular_or_dir(t_path, False):
+        return False, None
+    once_dir = root / "var" / "agy-hook-dedupe" / "session-once"
+    lock_store = coord.Store(once_dir / ".lock")
+    rec_path = once_dir / f"{conv_id.lower()}.json"
+    try:
+        with lock_store.mutex():
+            doc = json.loads(rec_path.read_text(encoding="utf-8")) if rec_path.is_file() else {"seen": []}
+            if not isinstance(doc, dict):
+                doc = {"seen": []}
+            prev = doc.get("lastProfile")
+            if prev == exec_profile:
+                return False, prev
+            doc["lastProfile"] = exec_profile
+            rec_path.parent.mkdir(parents=True, exist_ok=True)
+            rec_path.write_text(json.dumps(doc, ensure_ascii=True), encoding="utf-8")
+            return (isinstance(prev, str) and bool(prev) and prev != exec_profile), prev
+    except Exception:
+        return False, None
 
 
 def _try_checkpoint_reanchor(root: Path, event: dict, stem: str) -> dict | None:
@@ -485,6 +520,13 @@ def _canonical_brain_root() -> Path:
     return (Path.home() / ".gemini" / "antigravity" / "brain").resolve()
 
 
+def _extract_hook_model_name(event: dict | None) -> str | None:
+    """Extract normalized runtime model from official host hook `modelName` stdin field."""
+    if not isinstance(event, dict):
+        return None
+    return normalize_native_model_selection(event.get("modelName"))
+
+
 def _resolve_session_model_signals(root: Path, event: dict, raw_prompt: str) -> tuple[str | None, str | None]:
     """Resolve non-spoofable selected and observed runtime models from canonical verified Desktop signals."""
     selected: str | None = None
@@ -502,15 +544,15 @@ def _resolve_session_model_signals(root: Path, event: dict, raw_prompt: str) -> 
         same_ws = False
     if STRICT_UUID_RE.fullmatch(conv_id) and same_ws:
         try:
-            expected_canon = (_canonical_brain_root() / conv_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
-            cand = Path(t_raw).resolve() if t_raw else expected_canon
+            logs_dir = (_canonical_brain_root() / conv_id / ".system_generated" / "logs").resolve()
+            expected_compact = (logs_dir / "transcript.jsonl").resolve()
+            expected_full = (logs_dir / "transcript_full.jsonl").resolve()
+            cand = Path(t_raw).resolve() if t_raw else (expected_compact if expected_compact.exists() else expected_full)
         except OSError:
-            expected_canon = None
-            cand = None
+            expected_compact = expected_full = cand = None
         if (
             cand is not None
-            and expected_canon is not None
-            and cand == expected_canon
+            and cand in (expected_compact, expected_full)
             and _safe_dir_chain(cand.parent)
             and _plain_regular_or_dir(cand, False)
         ):
@@ -551,6 +593,7 @@ def _auto_freeze_active_agy_campaigns(
     obs_model: str | None,
     conv_id: str,
     *,
+    hook_model: str | None = None,
     user_text: str = "",
     manifest: Path | None = None,
     eval_obs: Any = None,
@@ -575,6 +618,10 @@ def _auto_freeze_active_agy_campaigns(
         return []
     now_ts = now or datetime.now(timezone.utc)
     is_one_shot = obs_now
+    if hook_model == NEON_EXCLUDED_TAG:
+        # Keep current hook evidence even when an older usage observation has expired.
+        valid_usage = _current_observation(eval_obs, now_ts, obs_now)
+        eval_obs = {**(valid_usage or {"source": "local-receipt"}), "observedModel": hook_model}
     if isinstance(eval_obs, dict) and eval_obs.get("source") in OBSERVATION_SOURCES:
         obs = dict(eval_obs)
         if sel_model and "selectedModel" not in obs:
@@ -698,6 +745,7 @@ def managed_pre(root: Path, event: dict) -> dict:
     agy_owned = _manifest_owned_by_agy(manifest) if manifest_exists else not codex_support
     current_owner = "agy" if agy_owned else "codex"
     sel_model, obs_model = _resolve_session_model_signals(root, event, text)
+    hook_model = _extract_hook_model_name(event)
     preset_kw = getattr(evaluate_native_policy, "keywords", None)
     preset_now = preset_kw.get("now") if isinstance(preset_kw, dict) else None
     now_utc = preset_now or datetime.now(timezone.utc)
@@ -724,8 +772,21 @@ def managed_pre(root: Path, event: dict) -> dict:
         bounded_work=bounded_work,
         selected_model=sel_model,
         observed_model=obs_model,
+        hook_model_name=hook_model,
+        repo_root=root,
         **extra_eval_kw,
     )
+    model_exec = policy.get("modelExecutionPolicy") or resolve_model_execution_policy(
+        selected_model=sel_model,
+        observed_model=obs_model,
+        hook_model_name=hook_model,
+        repo_root=root,
+    )
+    exec_profile = str(model_exec.get("executionProfile") or EXEC_PROFILE_UNIDENTIFIED)
+    is_hydrogen_orch = exec_profile == EXEC_PROFILE_HYDROGEN
+    is_carbon_dev = exec_profile == EXEC_PROFILE_CARBON
+    is_unidentified = exec_profile == EXEC_PROFILE_UNIDENTIFIED
+    switched_policy, prev_profile = _track_model_policy_transition(root, event, conv_id, exec_profile)
     transfer = current_owner == "agy" and policy["recommendedCommander"] == "codex"
     pause_hydrogen = policy["reason"] == "shared_gemini_exhausted"
     if PROVIDER_DENIAL.search(text):
@@ -759,7 +820,7 @@ def managed_pre(root: Path, event: dict) -> dict:
         frozen = (
             _auto_freeze_active_agy_campaigns(
                 root, event, sel_model, obs_model, conv_id,
-                user_text=user_text or text, manifest=manifest,
+                hook_model=hook_model, user_text=user_text or text, manifest=manifest,
                 eval_obs=eval_obs, now=now_utc, obs_now=obs_now,
             )
             if transfer else []
@@ -770,9 +831,10 @@ def managed_pre(root: Path, event: dict) -> dict:
         if hydrogen_mode and not pause_hydrogen:
             message = (
                 f"Hydrogen selected ({policy['reason']}; soft 0.25x Antigravity budget=32KB, observed usage first): "
-                "switch Codex Desktop to main commander and use Hydrogen selectively as auxiliary sub-dealer. "
-                "Offload parallel analysis/implementation/tests to Devin (<=20) and complex reasoning/verification "
-                f"to SOL 6.2 (standing=2, campaign<=5). Keep existing runs, IDs and handoff receipts. {freeze_note}"
+                "switch Codex Desktop to main commander and use Hydrogen selectively as auxiliary sub-dealer, or operate "
+                "Hydrogen strictly as Master Orchestrator without heavy direct source edits/reads. "
+                "Delegate hard analysis/design/conflicts to SOL 6.2 (<=5) and exploration/impl/tests/docs/verify to "
+                f"Devin (<=20); read summary packets only (agy_fleet_sol_packet/agy_turn_cockpit). Keep existing runs, IDs and handoff receipts. {freeze_note}"
             )
         else:
             message = (
@@ -794,12 +856,13 @@ def managed_pre(root: Path, event: dict) -> dict:
     ultra_direct = (
         current_owner == "agy"
         and policy["recommendedCommander"] == "agy"
+        and not is_hydrogen_orch
         and _ultra_all_rounder_active(root, stem, text, event)
     )
-    native_lead = current_owner == "agy" and policy["recommendedCommander"] == "agy"
+    native_lead = current_owner == "agy" and policy["recommendedCommander"] == "agy" and not is_hydrogen_orch
     if ultra_direct:
         effective_budget = MAIN_ORCHESTRATOR_PROMPT_BUDGET_BYTES
-    elif hydrogen_mode:
+    elif hydrogen_mode or is_hydrogen_orch:
         effective_budget = HYDROGEN_SUBDEALER_PROMPT_BUDGET_BYTES
     else:
         effective_budget = PROMPT_BUDGET_BYTES
@@ -813,6 +876,26 @@ def managed_pre(root: Path, event: dict) -> dict:
             is_post_compaction=False, context_shortage=shortage, existing_bytes=0,
         )
         return {"injectSteps": [d_step]} if d_step is not None else {}
+
+    def _switch_step_if_needed() -> list[dict]:
+        if invocation > 0 and switched_policy and prev_profile:
+            if is_hydrogen_orch:
+                note = (
+                    f"[MODEL-POLICY-SWITCH] {prev_profile}->{exec_profile}: supersede prior Carbon policy. "
+                    "Minimize Hydrogen direct compute/edits; delegate hard analysis/conflicts to SOL 6.2(<=5), "
+                    "impl/test/docs/verify to Devin(<=20), summary packets only."
+                )
+            elif is_carbon_dev:
+                note = (
+                    f"[MODEL-POLICY-SWITCH] {prev_profile}->{exec_profile}: supersede prior Hydrogen policy. "
+                    "Use Carbon active analysis/dev (128KB budget) + parallel SOL 6.2(<=5) & Devin(<=20); avoid redundant calls."
+                )
+            else:
+                note = (
+                    f"[MODEL-POLICY-SWITCH] {prev_profile}->{exec_profile}: model changed; do not inherit prior policy."
+                )
+            return [{"ephemeralMessage": note}]
+        return []
 
     if forced:
         # Cap static prompt-size warnings at MAX_ADVISORY_YIELD_INVOCATION so long sessions never
@@ -833,33 +916,58 @@ def managed_pre(root: Path, event: dict) -> dict:
             )
         else:
             message = _yield_message(stem, manifest_exists=manifest_exists)
+    elif is_hydrogen_orch:
+        if invocation == 0:
+            if _session_once_reserved(root, event, conv_id, "hydrogen-orch-init", prompt_hash):
+                return _dot_only_response()
+            pair_note = " (Orchestrator Hydrogen execution turn)" if model_exec.get("isOrchestratorPair") else ""
+            message = (
+                f"Hydrogen Master Orchestrator active{pair_note} (32KB context budget): minimize Hydrogen direct "
+                "reads/edits/compute; delegate hard analysis, design & conflict resolution to SOL 6.2 (<=5) and "
+                "exploration/impl/tests/docs/verify to Devin (<=20). Use compact summary packets only (agy_turn_cockpit, "
+                "agy_fleet_sol_packet, agy_batch_slice) instead of full logs/sources."
+            )
+        elif switched_policy and prev_profile:
+            return {"injectSteps": _switch_step_if_needed()}
+        else:
+            return _dot_only_response()
     elif ultra_direct:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "ultra-init", prompt_hash):
-            return _dot_only_response()
+            sw = _switch_step_if_needed()
+            return {"injectSteps": sw} if sw else _dot_only_response()
         sol_override = bool(
             event.get("solCampaignOverride")
             or re.search(r"\bsol(?:\s*6\.2)?(?:\s*thinking(?:\s*세션)?)?\s*(?:(?:x|\*)?\s*5\b|5\s*개)|\b5\s*sol\b", user_text or text, re.I)
         )
         sol_alloc = "campaign override: 5 SOL 6.2" if sol_override else "standing default: 2 SOL 6.2 [1 worker + 1 verifier; campaign<=5]"
-        message = (f"Antigravity Main Orchestrator / Ultra all-rounder active ({sol_alloc} + <=20 Devin within 28-unit cap): "
-                   "drive continuous multi-wave patches under scoped lease, absorb Codex sub-dealer deltas, or bind/advance fleets via agy_fleet_launch.")
+        message = (f"Antigravity Main Orchestrator / Carbon Active-Dev ({sol_alloc} + <=20 Devin within 28-unit cap): "
+                   "leverage Carbon deep analysis/design/dev alongside parallel SOL & Devin without artificial truncation; "
+                   "avoid redundant duplicate calls; bind/advance fleets via agy_fleet_launch.")
     elif bounded_work:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "support-init", prompt_hash):
-            return _dot_only_response()
+            sw = _switch_step_if_needed()
+            return {"injectSteps": sw} if sw else _dot_only_response()
         message = SUPPORT_MESSAGE
     elif native_lead:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "native-lead", prompt_hash):
-            return _dot_only_response()
+            sw = _switch_step_if_needed()
+            return {"injectSteps": sw} if sw else _dot_only_response()
         hydrogen = ("Use Hydrogen for bounded independent work in the official client when available. "
                     if policy["hydrogenAllowed"] else "")
+        unid_note = (
+            " Runtime model unidentified (policy not guessed; set configs/agy-model-policy.json or AWX_AGY_MODEL_POLICY=carbon|hydrogen)."
+            if (is_unidentified and (STRICT_UUID_RE.fullmatch(conv_id) or event.get("strictModelDetection") is True))
+            else ""
+        )
         message = (
             f"Carbon owns new-work coordination. {hydrogen}Before registering work, check campaign:<id> for "
             "an existing owner or pending handoff. Reuse that wave's manifest. For a new Carbon campaign use "
-            "execution_owner=agy, disjoint external assignments and an independent SOL reviewer."
+            f"execution_owner=agy, disjoint external assignments and an independent SOL reviewer.{unid_note}"
         )
     elif invocation == yield_invocation:
         if _session_once_reserved(root, event, conv_id, "codex-yield", prompt_hash):
-            return _dot_only_response()
+            sw = _switch_step_if_needed()
+            return {"injectSteps": sw} if sw else _dot_only_response()
         message = _yield_message(stem, manifest_exists=manifest_exists)
     elif invocation == 0:
         if _session_once_reserved(root, event, conv_id, "default-init", prompt_hash):
@@ -873,14 +981,17 @@ def managed_pre(root: Path, event: dict) -> dict:
         else:
             message = _low_advisory_message(stem, yield_invocation)
     else:
-        return _dot_only_response()
+        sw = _switch_step_if_needed()
+        return {"injectSteps": sw} if sw else _dot_only_response()
     if invocation == 0:
         message += _native_policy_hint(policy)
     steps: list[dict] = [{"ephemeralMessage": message}]
     if invocation == 0 and STRICT_UUID_RE.fullmatch(str(event.get("conversationId") or "").strip()):
         try:
             import awx_auto_trigger_engine as ate
-            trig = ate.evaluate_trigger(user_text or text, root=root, client="agy", check_env=False)
+            trig = ate.evaluate_trigger(
+                user_text or text, root=root, client="agy", check_env=False, model_profile=exec_profile,
+            )
             hint = str(trig.get("hookHint") or "").strip()
             if hint and trig.get("scenarios"):
                 cand = {"systemMessage": {"systemMessage": hint}}
@@ -911,8 +1022,31 @@ def managed_pre(root: Path, event: dict) -> dict:
     return {"injectSteps": steps}
 
 
-def build_session_banner(root: Path = ROOT) -> str:
-    parts: list[str] = ["[AGY-FLEET] Low-token conductor active: use MCP `agy_fleet` + `devin_sub`."]
+def build_session_banner(root: Path = ROOT, event: dict | None = None) -> str:
+    sel_model: str | None = None
+    obs_model: str | None = None
+    hook_model: str | None = None
+    if isinstance(event, dict):
+        sel_model, obs_model = _resolve_session_model_signals(root, event, str(event.get("lastUserInput") or ""))
+        hook_model = _extract_hook_model_name(event)
+    model_exec = resolve_model_execution_policy(
+        selected_model=sel_model,
+        observed_model=obs_model,
+        hook_model_name=hook_model,
+        repo_root=root,
+    )
+    prof = model_exec.get("executionProfile")
+    if prof == EXEC_PROFILE_HYDROGEN:
+        header = "[AGY-FLEET] Low-token Hydrogen orchestrator active: use MCP `agy_fleet` + `devin_sub`."
+        tail = "Hydrogen policy: delegate hard analysis to SOL 6.2(<=5) & work to Devin(<=20); summary packets only."
+    elif prof == EXEC_PROFILE_CARBON:
+        header = "[AGY-FLEET] Carbon active-dev orchestrator ready: use MCP `agy_fleet` + `devin_sub`."
+        tail = "Carbon policy: deep analysis/dev active + parallel SOL 6.2(<=5) & Devin(<=20); avoid redundant calls."
+    else:
+        header = "[AGY-FLEET] Low-token conductor active: use MCP `agy_fleet` + `devin_sub`."
+        tail = "Model-aware policy (Carbon=active-dev, Hydrogen=orchestrator; set configs/agy-model-policy.json if undetected)."
+
+    parts: list[str] = [header]
     coord_dir = root / "var" / "central-coord"
     try:
         store = coord.Store(coord_dir)
@@ -940,9 +1074,7 @@ def build_session_banner(root: Path = ROOT) -> str:
     except Exception as exc:
         parts.insert(1, "env=unavailable(%s)." % exc.__class__.__name__)
 
-    parts.append(
-        "Use the project native development policy: Carbon planning, Hydrogen scoped work, Codex Desktop handoff."
-    )
+    parts.append(tail)
     return " ".join(parts)[:580]
 
 
@@ -971,14 +1103,16 @@ def main(argv: list[str] | None = None) -> int:
             result = {}
         sys.stdout.write(json.dumps(result, ensure_ascii=True))
         return 0
+    start_ev: dict | None = None
     if raw and len(raw) <= 1024 * 1024:
         try:
-            start_ev = json.loads(raw)
-            if isinstance(start_ev, dict):
-                register_demo1_conversation_mark(ROOT, start_ev)
+            parsed_ev = json.loads(raw)
+            if isinstance(parsed_ev, dict):
+                start_ev = parsed_ev
+                register_demo1_conversation_mark(ROOT, parsed_ev)
         except (OSError, TypeError, ValueError):
             pass
-    msg = build_session_banner()
+    msg = build_session_banner(ROOT, event=start_ev)
     out = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
     return 0

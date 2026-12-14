@@ -10,7 +10,8 @@ description: "Use when Sol 6.2/Codex offloads scoped code, docs and tests throug
 ## Entry Points
 
 - 소규모(≤3): `scripts/devin_offload_cli.py` (`devin_sub.py` `delegate`/`status`/`result` 래퍼).
-- Fleet(≤20, claim 추적): `scripts/devin_fleet_orchestrate.py` (`validate`/`launch`/`status`/`finalize`/`reallocate`/`advance`). Edit 작업의 `allowed_paths`를 `central_exec_coordinator.py`로 claim-edit하고 manifest를 남기며, `--auto-route`가 `scripts/devin_orch_router.py`로 priority·difficulty·model을 채운다.
+- Fleet(≤20, claim 추적): `scripts/devin_fleet_orchestrate.py` (`validate --preflight-reuse`/`launch`/`status`/`finalize`/`reallocate`/`advance`). Edit 작업의 `allowed_paths`를 `central_exec_coordinator.py`로 claim-edit하고 manifest를 남기며, `--auto-route`가 `scripts/devin_orch_router.py`로 priority·difficulty·model을 채운다.
+- 사전 5단계 중복·재개·흔적·충돌 판정 및 로컬 세션 인사이트: `scripts/orch/devin_session_hub.py` (`preflight`/`search`/`events`/`insights` 또는 MCP `agy_turn_cockpit(focus="devin:preflight:<goal>")`) 및 교차 이력 조회 `scripts/orch/execution_lineage.py` (`query`/`harvest`).
 
 ## When
 

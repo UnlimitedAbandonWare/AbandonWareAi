@@ -670,11 +670,16 @@ def collect_report(args):
     warns = [n for n, c in checks.items()
              if n != "env" and c.get("status") == "warn"]
     spring_cycle = check_spring_cycle(args.ask, targets)
+    model_stamina = check_model_stamina(
+        codex_home,
+        active_model=getattr(args, "active_model", None),
+    )
     return {"schemaVersion": "demo1.turn-start.v1",
             "generatedAt": datetime.now(KST).strftime(
                 "%Y-%m-%d %H:%M:%S KST"),
             "root": str(root), "ask": _clip(args.ask, CAP) if args.ask else args.ask, "targets": targets,
             "checks": checks, "warnChecks": warns,
+            **({"modelStamina": model_stamina} if model_stamina else {}),
             **({"gitExperience": experience} if experience else {}),
             **({"gitCycle": git_cycle} if git_cycle else {}),
             **({"springCycle": spring_cycle} if spring_cycle else {}),
@@ -766,6 +771,9 @@ def render_compact(rep):
                                 or "", 80)))
     if rep.get("gitCycle"):
         lines.append(git_cycle_line(rep["gitCycle"]))
+    ms_info = rep.get("modelStamina")
+    if isinstance(ms_info, dict) and ms_info.get("line"):
+        lines.append(_clip(ms_info["line"], CAP))
     mv = rep.get("mutualVision")
     if isinstance(mv, dict):
         rec = ((mv.get("capabilitiesAndAutomation") or {}).get("recommendedAllocation") or {})
@@ -917,7 +925,35 @@ def _read_hook_stdin():
         return {}
 
 
-def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_agent="codex", ensure_env=False):
+def check_model_stamina(codex_home, *, active_model=None, hook_event=None):
+    """Identify active Codex model strictly from runtime/session signals and resolve stamina."""
+    try:
+        mod = _mod("codex_model_stamina_policy")
+        if mod is None:
+            return None
+        det = mod.identify_active_codex_model(
+            explicit_model=active_model,
+            model_source="runtime-verified" if active_model else "unverified",
+            hook_event=hook_event,
+            codex_home=codex_home,
+        )
+        prof = mod.resolve_stamina_profile(det, codex_home=codex_home)
+        return {
+            "identified": bool(prof.get("identified")),
+            "activeModel": prof.get("activeModel"),
+            "strategyId": prof.get("strategyId"),
+            "operatingDirection": prof.get("operatingDirection"),
+            "staminaTier": prof.get("staminaTier"),
+            "astraConservationIsolated": bool(prof.get("astraConservationIsolated")),
+            "autoCompactTokenLimit": (prof.get("contextPolicy") or {}).get("autoCompactTokenLimit"),
+            "quotaUsedPct": prof.get("quotaUsedPct"),
+            "line": mod.render_stamina_hook_line(det, prof),
+        }
+    except Exception:
+        return None
+
+
+def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_agent="codex", ensure_env=False, event=None, active_model=None):
     """Local-only startup/prompt snapshot (zero external network or pack write)."""
     cd_path = Path.home() / "grokbot-tools" / "devin-dispatch" / "ratelimit-cooldown.json"
     dm = _devin_models(cd_path)
@@ -957,6 +993,9 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
             except Exception:
                 route = None
     snap = {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
+    stamina = check_model_stamina(codex_home, active_model=active_model, hook_event=event)
+    if stamina:
+        snap["stamina"] = stamina
     if hook_mode == "session-start":
         peer = {}
         try:
@@ -1014,6 +1053,9 @@ def render_hook_payload(hook_mode, snap):
     rt = snap.get("route")
     if isinstance(rt, dict) and hook_mode == "user-prompt":
         fluid.append("route: intent=%s skill=%s src=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36), rt.get("routeSource") or "none"))
+    stamina = snap.get("stamina")
+    if isinstance(stamina, dict) and stamina.get("line"):
+        fluid.append(_clip(stamina["line"], 120))
     td = sl.get("targetDecision")
     if isinstance(td, dict):
         fluid.append("target: %s(%s)" % ("ALLOW" if td.get("allowed") else "BLOCK", td.get("conflictingLeaseCount", 0)))
@@ -1111,6 +1153,7 @@ def build_parser():
                     help="cached-only UAW 읽기 강제 (기본 동작과 동일)")
     ap.add_argument("--root", help="repo root (default: parent of scripts/)")
     ap.add_argument("--codex-home", help="default: ~/.codex")
+    ap.add_argument("--active-model", default=None, help="explicit runtime-verified model slug")
     ap.add_argument("--timeout", type=float, default=4.0,
                     help="subprocess budget for --checkpoint (seconds)")
     return ap
@@ -1178,7 +1221,7 @@ def main(argv=None):
         codex_home = (Path(args.codex_home) if args.codex_home else Path.home() / ".codex")
         event = _read_hook_stdin() if (not args.ask and not args.no_stdin and not sys.stdin.isatty()) else {}
         ask = args.ask or event.get("prompt") or event.get("user_prompt") or ""
-        snap = collect_hook_snapshot(root, codex_home, _split_targets(args.target), args.hook, ask=ask, for_agent=args.for_agent, ensure_env=args.ensure_env)
+        snap = collect_hook_snapshot(root, codex_home, _split_targets(args.target), args.hook, ask=ask, for_agent=args.for_agent, ensure_env=args.ensure_env, event=event, active_model=getattr(args, "active_model", None))
         out = render_hook_payload(args.hook, snap)
     else:
         report = collect_report(args)

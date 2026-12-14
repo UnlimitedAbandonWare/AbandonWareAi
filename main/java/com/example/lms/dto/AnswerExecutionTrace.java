@@ -263,7 +263,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "webSearch.namedOfficialChapterFetch",
             "webSearch.namedOfficialPassageSupplement",
             "prompt.citableEvidenceCount", "prompt.webCount", "prompt.ragCount", "prompt.localDocsCount",
-            "prompt.searchEvidenceRenderedCount",
+            "prompt.searchEvidenceRenderedCount", "prompt.answer.searchEvidenceRenderedCount",
+            "prompt.verifier.attributedSourceCount",
             "attachment.media.frameCount",
             "rag.evidence.promotion.candidateCount", "rag.evidence.promotion.citableLocatorCount",
             "rag.evidence.promotion.distinctCitableLocatorCount", "rag.evidence.promotion.filteredCandidateCount",
@@ -373,7 +374,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "factVerifier.partialConflictDisclosed",
             "timeBudget.policy.duplicateRewardSuppressed");
     private static final Set<String> TYPED_LONG_FACTS = Set.of(
-            "prompt.searchEvidenceRenderedCount",
+            "prompt.searchEvidenceRenderedCount", "prompt.answer.searchEvidenceRenderedCount",
+            "prompt.verifier.attributedSourceCount",
             "web.origin.fetchAttempts",
             "chat.citableAlias.repromotions",
             "attachment.media.frameCount",

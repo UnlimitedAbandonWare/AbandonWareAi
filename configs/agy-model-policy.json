@@ -1,0 +1,11 @@
+{
+  "schema": "awx.agy-model-policy.v1",
+  "fallbackPolicy": "auto",
+  "allowedFallbackPolicies": [
+    "auto",
+    "carbon",
+    "hydrogen"
+  ],
+  "neverMutateUserModel": true,
+  "note": "Used ONLY when runtime model cannot be identified from canonical transcript or hook modelName. Set fallbackPolicy to 'carbon' or 'hydrogen' for explicit selection; 'auto' refuses silent guessing."
+}

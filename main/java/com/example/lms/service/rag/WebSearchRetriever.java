@@ -131,7 +131,8 @@ public class WebSearchRetriever implements ContentRetriever {
 
     /** One provider cycle for an already-authorized comparison expansion. */
     public List<Content> retrieveComparisonAuthority(Query query) {
-        if (!(webSearchProvider instanceof HybridWebSearchProvider provider) || privacySearchBlocked()) return List.of();
+        if (!(webSearchProvider instanceof HybridWebSearchProvider provider)
+                || privacySearchBlocked() || hasTerminalProviderReceipt()) return List.of();
         int limit = Math.max(1, Math.min(8, metaInt(toMetaMap(query), "webTopK", topK)));
         var sources = provider.searchComparisonAuthority(query.text(), limit);
         return sources.snippets().stream().filter(snippet -> !CAPTCHA_HINT.matcher(snippet).find())
@@ -463,11 +464,14 @@ public class WebSearchRetriever implements ContentRetriever {
 
         // Admit the original leg before mapping its preprocessed representation.
         // A denied new search may still use already-fetched, site-matching evidence.
+        boolean providerStopped = !usedPrefetched && hasTerminalProviderReceipt();
         boolean queryAliasAllowed = usedPrefetched
-                || SelfAskSearchBudget.tryQueryAlias(requestedIdentityQuery, normalized);
+                || (!providerStopped && SelfAskSearchBudget.tryQueryAlias(requestedIdentityQuery, normalized));
         if (!queryAliasAllowed) {
-            TraceStore.put("webSearch.queryAliasDenied", true);
-            TraceStore.put("webSearch.providerFailureClass", "timeout_or_budget");
+            if (!providerStopped) {
+                TraceStore.put("webSearch.queryAliasDenied", true);
+                TraceStore.put("webSearch.providerFailureClass", "timeout_or_budget");
+            }
             if (siteReuseSeed == null || siteReuseSeed.isEmpty()) {
                 traceWebSearchCounts(normalized, k, 0, 0, null);
                 return java.util.Collections.emptyList();
@@ -525,6 +529,7 @@ public class WebSearchRetriever implements ContentRetriever {
         List<String> supplemental = java.util.Collections.emptyList();
         // Only fan-out when the primary provider returned fewer than the desired count.
         if (queryAliasAllowed && multiSearch != null && (first == null || first.size() < k)
+                && !hasTerminalProviderReceipt()
                 && (!usedPrefetched
                         || (hasSiteFilters && reusedBaseSerpSource != null
                                 && reusedBaseSerpSource.contains("siteFilter:skip"))
@@ -639,7 +644,7 @@ public class WebSearchRetriever implements ContentRetriever {
         String failureClass = canonicalWebFailureClass(first == null ? 0 : first.size(), ranked.size(), null);
         List<String> fallback = List.of();
         if (!usedPrefetched && ranked.size() < MIN_SNIPPETS && !courtesyQuery.equals(normalized)
-                && attemptsUsed < maxAttempts
+                && attemptsUsed < maxAttempts && !hasTerminalProviderReceipt()
                 && com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(1L, 5_000L) > 0L
                 && (webBudgetMs <= 0 || System.currentTimeMillis() - webStartedMs < webBudgetMs)
                 && ("none".equals(failureClass) || "provider_empty".equals(failureClass)
@@ -1050,12 +1055,29 @@ public class WebSearchRetriever implements ContentRetriever {
     }
 
     public static boolean hasTerminalProviderReceipt() {
-        return List.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.openai.attempt.runs", "web.exa.runs")
-                .stream().map(TraceStore::get)
-                .flatMap(value -> value instanceof List<?> records ? records.stream() : java.util.stream.Stream.empty())
-                .filter(Map.class::isInstance).map(Map.class::cast)
-                .map(record -> Objects.toString(record.get("httpStatus"), ""))
-                .anyMatch(status -> status.equals("401") || status.equals("403") || status.equals("429"));
+        return terminalProviderFailure() != null;
+    }
+
+    /** A restored prefetch attempt can stop the web step before retrieve() records its outcome. */
+    public static void recordTerminalStopIfMissing() {
+        if (TraceStore.get("webSearch.resultState") != null) return;
+        String failure = terminalProviderFailure();
+        if (failure == null) return;
+        TraceStore.put("webSearch.failureClass", failure);
+        TraceStore.put("webSearch.resultState", "error");
+    }
+
+    private static String terminalProviderFailure() {
+        for (String key : List.of("web.naver.filter.runs", "web.brave.attempt.runs", "web.openai.attempt.runs", "web.exa.runs")) {
+            if (!(TraceStore.get(key) instanceof List<?> rows)) continue;
+            for (Object row : rows) {
+                if (!(row instanceof Map<?, ?> attempt)) continue;
+                String status = Objects.toString(attempt.get("httpStatus"), "");
+                if ("401".equals(status) || "403".equals(status)) return "auth_or_config";
+                if ("429".equals(status)) return "rate_limit";
+            }
+        }
+        return null;
     }
 
     private static void traceWebSearchCounts(String query,
@@ -1113,6 +1135,8 @@ public class WebSearchRetriever implements ContentRetriever {
         if (after > 0) return "none";
         if (returned > 0) return "after_filter_starvation";
         if (disabledReason != null && !disabledReason.isBlank()) return "provider_disabled";
+        String terminal = terminalProviderFailure();
+        if (terminal != null) return terminal;
         String statusCategory = webHttpFailureCategory(TraceStore.get("web.brave.httpStatus"));
         if (statusCategory != null && !"provider_error".equals(statusCategory)) return statusCategory;
         for (String key : List.of("web.failureClass", "web.naver.failureClass",
@@ -1412,6 +1436,10 @@ public class WebSearchRetriever implements ContentRetriever {
                 break;
             }
 
+            // Another lane can publish a terminal receipt during retry selection or backoff.
+            if (hasTerminalProviderReceipt()) {
+                break;
+            }
             long start = System.currentTimeMillis();
             boolean hadRaw = false;
 
@@ -1460,7 +1488,7 @@ public class WebSearchRetriever implements ContentRetriever {
             }
 
             // Decide whether a retry is worthwhile.
-            if (attempt >= attempts) {
+            if (attempt >= attempts || hasTerminalProviderReceipt()) {
                 break;
             }
 
@@ -1565,7 +1593,8 @@ public class WebSearchRetriever implements ContentRetriever {
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(wait);
         var checked = new java.util.HashSet<String>();
         var passage = firstPublisherCharacterFacts(entity.name(), urls, candidates, checked, deadline, 2);
-        if (passage.isPresent() || webSearchProvider == null || publisherLookupMillis(budget, deadline) < 500) return passage;
+        if (passage.isPresent() || webSearchProvider == null || hasTerminalProviderReceipt()
+                || publisherLookupMillis(budget, deadline) < 500) return passage;
         TimeBudget prior = TimeBudgetContext.scopedBudget();
         Object priorReserve = TraceStore.get("web.answerReserveMs");
         try {
@@ -1819,6 +1848,7 @@ public class WebSearchRetriever implements ContentRetriever {
     }
 
     private Content lookupReleaseIndex(String question, ReleaseFeatureOrigin origin, ReleaseIndexScope scope, long timeoutMs) {
+        if (hasTerminalProviderReceipt()) return releaseFeatureOriginSkip("terminal_provider_receipt");
         var budget = SelfAskSearchBudget.current();
         if (budget == null || !budget.tryDistinctExpansion(question, scope.query())) {
             return releaseFeatureOriginSkip("indexed_lookup_budget");
@@ -2029,7 +2059,7 @@ public class WebSearchRetriever implements ContentRetriever {
                 || !com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(question)
                 || !JEP_VALIDATION_REQUEST.matcher(question).find()
                 || documents == null || documents.isEmpty() || webSearchProvider == null || timeoutMs < 1_000
-                || privacySearchBlocked()) return null;
+                || privacySearchBlocked() || hasTerminalProviderReceipt()) return null;
         Content primary = documents.stream().filter(java.util.Objects::nonNull)
                 .filter(doc -> source.matches(RagEvidenceAttributionService.publicContentSourceUrl(doc)))
                 .findFirst().orElse(null);

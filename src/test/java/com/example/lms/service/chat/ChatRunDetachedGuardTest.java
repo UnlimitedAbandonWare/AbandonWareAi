@@ -108,6 +108,33 @@ class ChatRunDetachedGuardTest {
     }
 
     @Test
+    void keepsOnlyTheFirstStartedDraftPromptEvidenceCount() throws Exception {
+        var chat = registry.beginOrJoin(3003L).context();
+        chat.requireChatOAuth("a".repeat(64), "chatgpt-oauth:fixture");
+        var key = "prompt.searchEvidenceRenderedCount";
+        var receipt = "prompt.answer.searchEvidenceRenderedCount";
+        try (var ignored = ChatRunExecutionContext.bind(chat)) {
+            try (var draft = ChatRunExecutionContext.bindProviderTextStage("chat_draft")) {
+                com.example.lms.search.TraceStore.put(key, 9);
+                ChatRunExecutionContext.observeOAuthTransport();
+                assertNull(chat.chatOAuthTrace().get(receipt));
+                com.example.lms.search.TraceStore.put(key, 3);
+                var first = ChatRunExecutionContext.observeOAuthTransport();
+                com.example.lms.search.TraceStore.put(key, 1);
+                first.started();
+                ChatRunExecutionContext.observeOAuthTransport().started();
+            }
+            try (var verifier = ChatRunExecutionContext.bindProviderTextStage("claim_judgment")) {
+                com.example.lms.search.TraceStore.put(key, 0);
+                ChatRunExecutionContext.observeOAuthTransport().started();
+            }
+            assertEquals(3, chat.chatOAuthTrace().get(receipt));
+        } finally {
+            com.example.lms.search.TraceStore.clear();
+        }
+    }
+
+    @Test
     void ownedWebEvidenceSurvivesFiveDeliveredTurnsButKeepsItsOriginalExpiry() {
         var clock = new AtomicLong(1_000L);
         var runs = new ChatRunRegistry(scheduler, clock::get, false);

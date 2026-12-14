@@ -26,6 +26,18 @@ import provider_fallback as pf  # noqa: E402
 import sol62_fallback_executor as s62  # noqa: E402
 
 
+# Deterministic fixture for exercising provider-token redaction.
+_SYNTHETIC_PROVIDER_TOKEN = "".join(("sk-", "secret", "1234567890", "abcd"))
+
+
+def test_missing_effort_selector_uses_high_without_overriding_explicit_tier(monkeypatch):
+    monkeypatch.setattr(s62, "_dyn_alloc", None)
+    for role in ("sol-architect", "sol-verifier"):
+        assert s62._resolve_fallback_effort({}, role=role) == ("high", "selector_unavailable")
+        assert s62._resolve_fallback_effort({}, role=role, effort="auto") == ("high", "selector_unavailable")
+        assert s62._resolve_fallback_effort({}, role=role, effort="ultra") == ("ultra", "explicit")
+
+
 @pytest.fixture
 def tmp_env(tmp_path: Path):
     store = tmp_path / "coord-store"
@@ -50,6 +62,9 @@ def tmp_env(tmp_path: Path):
         ({"stage": "ACTIVE", "executor": "sol62_fallback"}, {}, {}, {"effectiveModelCap": 10}, "KEEP_SOL62_IN_FLIGHT", False),
         ({"stage": "READY"}, {}, {}, {"effectiveModelCap": 10}, "ROUTE_TO_DEVIN", False),
         ({"stage": "READY"}, {}, {}, {"effectiveModelCap": 0, "reason": "account_cooldown_wait"}, "EXECUTE_SOL62_FALLBACK", True),
+        ({"stage": "REVIEW"}, {"state": "NEEDS_CONFIRM", "returned": True, "accepted": False, "reason": "fallback_exited", "fallbackProvider": "junie"}, {}, {"effectiveModelCap": 0}, "EXECUTE_SOL62_FALLBACK", True),
+        ({"stage": "ACCESS_HOLD", "blockerReason": "rate_limited"}, {"state": "NEEDS_CONFIRM", "returned": True, "accepted": False, "nativeStarted": False, "reason": "rate_limit_no_replay"}, {}, {"effectiveModelCap": 0}, "EXECUTE_SOL62_FALLBACK", True),
+        ({"stage": "REVIEW"}, {"state": "DONE", "returned": True, "accepted": False, "nativeStarted": True}, {}, {"effectiveModelCap": 0}, "AMBIGUOUS_HOLD", False),
     ],
 )
 def test_classify_fallback_eligibility_matrix(job, status, health, cap, expected_decision, expected_eligible):
@@ -59,6 +74,38 @@ def test_classify_fallback_eligibility_matrix(job, status, health, cap, expected
     assert res["retryDevin"] is False or expected_decision == "ROUTE_TO_DEVIN"
 
 
+@pytest.mark.parametrize(("review_state", "bound_run", "eligible"), [
+    ("NATIVE_ACTIVE", "r-parent", False),
+    ("NATIVE_REVIEW_READY", "r-parent", False),
+    ("NATIVE_TIMEOUT_HOLD", "r-parent", False),
+    ("NATIVE_DISABLED", "r-parent", True),
+    ("NATIVE_ACTIVE", "r-old", True),
+])
+def test_direct_sol_respects_bound_native_review(review_state, bound_run, eligible):
+    job = {"run_id": "r-parent", "stage": "NO_RESULT",
+           "nativeRateLimitReview": {"state": review_state, "sourceRunId": bound_run}}
+    status = {"run_id": "r-parent", "state": "FAILED", "terminal": True,
+              "httpStatus": 429, "reason": "rate_limit_no_replay"}
+    result = s62.classify_fallback_eligibility(job, status, {}, {"effectiveModelCap": 0})
+    assert result["eligible"] is eligible
+    if not eligible:
+        assert result["reason"] == "reconcile_native_review_before_fallback"
+
+
+@pytest.mark.parametrize(("tag", "result"), [
+    ("SOL62_RESULT_JSON", {"status": "DONE", "acceptance": [{"result": "PASS"}]}),
+    ("SOL62_VERIFY_JSON", {"verdict": "PASS", "evidence": ["checkpoint validation -> exit 0"]}),
+])
+def test_native_fence_language_identifies_the_result(tag, result):
+    message = f"```{tag}\n{json.dumps(result)}\n```\n```json\n{{\"unrelated\": true}}\n```"
+    assert s62._extract_tagged_json(message, tag) == result
+
+
+def test_invalid_tagged_verdict_cannot_use_an_unrelated_json_block():
+    message = '```SOL62_VERIFY_JSON\ninvalid JSON\n```\n```json\n{"verdict":"PASS"}\n```'
+    assert s62._extract_tagged_json(message, "SOL62_VERIFY_JSON") is None
+
+
 # 2. Compressed handoff packet & secret redaction tests
 def test_handoff_packet_contains_all_6_fields_and_redacts_secrets(tmp_env):
     worker = {
@@ -66,7 +113,7 @@ def test_handoff_packet_contains_all_6_fields_and_redacts_secrets(tmp_env):
         "run_id": "20261201-010101-test-abcdef",
         "access": "edit",
         "allowed_paths": [tmp_env.target_rel],
-        "failedHypotheses": ["Tried sk-secret1234567890abcd token"],
+        "failedHypotheses": [f"Tried {_SYNTHETIC_PROVIDER_TOKEN} token"],
     }
     status = {"state": "FAILED", "reason": "http_429", "accepted": False, "acceptanceStatus": "FAIL"}
     health = {"reason": "rate_limit_no_replay", "failureClass": "PROVIDER_LIMIT_OR_COOLDOWN", "signals": ["no_retry_401_403_429_or_limit"]}
@@ -92,8 +139,83 @@ def test_handoff_packet_contains_all_6_fields_and_redacts_secrets(tmp_env):
     assert handoff["remainingAcceptance"] == ["Check VALUE == 2"]
     assert len(handoff["compressedContext"]) <= 1200
     serialized = json.dumps(handoff)
-    assert "sk-secret1234567890abcd" not in serialized
+    assert _SYNTHETIC_PROVIDER_TOKEN not in serialized
     assert "[REDACTED]" in serialized
+
+
+def test_sol_handoff_preserves_a_masked_literal_in_both_prompts(tmp_env):
+    check = "Verify the result is 'password=[REDACTED] ERR_01'"
+    task = {"worker": "w-exact", "goal": "Validate the exact redaction output",
+            "access": "read-only", "acceptance": [check]}
+    handoff = s62.build_sol62_handoff_packet(task, plan_worker=task, repo_root=tmp_env.repo)
+    assert handoff["acceptance"] == handoff["remainingAcceptance"] == [check]
+    assert "[REDACTED]]" not in json.dumps(handoff)
+    assert check in s62._build_worker_prompt(handoff)
+    assert check in s62._build_verifier_prompt(handoff, {}, {})
+
+
+def test_verifier_prompt_embeds_bounded_redacted_worker_findings_excerpt(tmp_env):
+    secret = _SYNTHETIC_PROVIDER_TOKEN
+    findings = (
+        "## Findings\n"
+        "- verified scripts/sample_target.py:1 on live files\n"
+        f"- diagnostic token {secret}\n"
+        + ("extra detail line\n" * 400)
+        + 'SOL62_RESULT_JSON\n```json\n{"status":"DONE","summary":"claimed"}\n```'
+    )
+    handoff = {
+        "worker": "w-findings",
+        "allowedPaths": [tmp_env.target_rel],
+        "baseCommit": "",
+        "acceptance": ["Verify target behavior -> exit 0"],
+    }
+    prompt = s62._build_verifier_prompt(
+        handoff,
+        {"sessionDir": "restricted-session-dir", "lastMessage": findings},
+        {"status": "DONE", "summary": "claimed"},
+    )
+    assert "## Worker Findings Excerpt" in prompt
+    assert "verified scripts/sample_target.py:1 on live files" in prompt
+    assert secret not in prompt
+    assert "[REDACTED]" in prompt
+    assert "worker claims are not evidence" in prompt.lower()
+    assert "Inspect the LIVE workspace files" in prompt
+    excerpt = s62._worker_findings_excerpt({"lastMessage": findings})
+    assert len(excerpt) <= s62._WORKER_FINDINGS_EXCERPT_LIMIT
+
+
+def test_verifier_prompt_redacts_session_dir_and_absolute_os_paths(tmp_env):
+    win_sd = r"C:\Users\alice\repo\data\agent-handoff\agy-codex\20261204-run1"
+    win_path = r"C:\Users\alice\secret\notes.txt:12"
+    posix_path = "/Users/alice/workspace/scripts/leak.py:8"
+    findings = (
+        "## Findings\n"
+        "- verified scripts/sample_target.py:1 cleanly\n"
+        f"- checked {win_path} and {posix_path} plus /tmp and https://developers.openai.com/plugins/build/plugins\n"
+        f"- diagnostic token {_SYNTHETIC_PROVIDER_TOKEN}\n"
+    )
+    handoff = {
+        "worker": "w-paths",
+        "allowedPaths": [tmp_env.target_rel],
+        "baseCommit": "",
+        "acceptance": ["Verify scripts/sample_target.py -> exit 0"],
+    }
+    secret = "sk-" + "secret1234567890abcd"
+    for sd in (win_sd, "/tmp/sol62-worker-session", secret):
+        prompt = s62._build_verifier_prompt(
+            handoff,
+            {"sessionDir": sd, "lastMessage": findings},
+            {"status": "DONE", "summary": f"saw {win_path}", "evidence": [posix_path, "scripts/sample_target.py:1"]},
+        )
+        assert sd not in prompt
+        assert win_path not in prompt
+        assert posix_path not in prompt
+        assert "/tmp" not in prompt
+        assert secret not in prompt
+        assert "[REDACTED]" in prompt
+        assert "[REDACTED_PATH]" in prompt
+        assert "scripts/sample_target.py:1" in prompt
+        assert "https://developers.openai.com/plugins/build/plugins" in prompt
 
 
 # 3. Duplicate execution & lease collision prevention
@@ -149,7 +271,7 @@ def test_run_sol62_fallback_prevents_alive_pid_and_overlap_and_releases_lease(tm
             "effort": "ultra",
             "sessionDir": str(tmp_env.tmp / "s-verifier"),
             "threadId": "thr-verifier",
-            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"Verified","evidence":["sample_target.py:1"],"defects":[]}\n```',
+            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"Verified","evidence":["sample_target.py:1"],"checks":[{"check":"Verify target behavior -> exit 0","result":"PASS","evidence":"ok"}],"defects":[]}\n```',
         }
 
     res = s62.run_sol62_fallback_job(
@@ -207,7 +329,7 @@ def test_scheduler_reserves_verifier_and_enforces_independent_sol2(tmp_env):
         },
         verify_fn=lambda *a, **kw: {
             "ok": True, "sessionDir": "same-dir", "threadId": "same-thr",
-            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"self","evidence":["x"],"defects":[]}\n```',
+            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"self","evidence":["x"],"checks":[{"check":"Verify target behavior -> exit 0","result":"PASS","evidence":"ok"}],"defects":[]}\n```',
         },
         pid_alive_fn=lambda _: False,
     )
@@ -218,8 +340,81 @@ def test_scheduler_reserves_verifier_and_enforces_independent_sol2(tmp_env):
 
 
 # 5. Rebalancer integration + Progress DAG + Devin Recovery Auto-Rebalance
+def test_rebalancer_shares_apply_lock_and_leaves_unrelated_manifest_free(tmp_env):
+    held = tmp_env.tmp / "held.fleet-progress.json"
+    other = tmp_env.tmp / "other.fleet-progress.json"
+    for manifest in (held, other):
+        manifest.write_text(json.dumps({"fleetId": manifest.stem, "workers": []}), encoding="utf-8")
+    before = held.read_bytes()
+    with coord.Store(held.with_name(held.name + ".lock")).mutex():
+        result = reb.rebalance_fleet(held, apply=True, repo_root=tmp_env.repo)
+        assert result["reason"] == "manifest-apply-busy"
+        assert result["ok"] is False
+        assert reb.rebalance_fleet(held, apply=False, repo_root=tmp_env.repo)["ok"] is True
+        assert reb.rebalance_fleet(other, apply=True, repo_root=tmp_env.repo)["ok"] is True
+    assert held.read_bytes() == before
+
+
+@pytest.mark.parametrize(("worker_thread", "evidence", "expected"), [
+    ("", ["check: exit 0"], False),
+    ("worker-thread", [], False),
+    ("worker-thread", ["check: exit 0"], True),
+])
+def test_independent_verification_requires_identity_and_evidence(tmp_env, worker_thread, evidence, expected):
+    receipt = {"verdict": "PASS", "evidence": evidence, "checks": [{"check": "check", "result": "PASS", "evidence": "ok"}]}
+    result = s62.verify_sol62_fallback_independently(
+        {"worker": "evidence-worker", "access": "read-only", "acceptance": ["check"],
+         "allowedPaths": [], "baseCommit": ""},
+        {"threadId": worker_thread}, {"acceptance": [{"check": "check", "result": "NOT_RUN"}]},
+        repo_root=tmp_env.repo,
+        verify_fn=lambda *args, **kwargs: {
+            "ok": True, "threadId": "other-thread",
+            "lastMessage": "SOL62_VERIFY_JSON\n```json\n" + json.dumps(receipt) + "\n```",
+        },
+    )
+    assert result["ok"] is expected
+
+
+def test_rebalancer_persists_unknown_sol_delivery_without_replay(tmp_env):
+    manifest = tmp_env.tmp / "manifest.json"
+    run_id = "20261201-010101-test-111111"
+    manifest.write_text(json.dumps({
+        "fleetId": "unknown-delivery", "store": str(tmp_env.store),
+        "workers": [{"worker": "w-429", "run_id": run_id, "access": "read-only"}],
+    }), encoding="utf-8")
+    status = {"run_id": run_id, "state": "FAILED", "terminal": True,
+              "httpStatus": 429, "reason": "rate_limit_no_replay"}
+    executions = []
+
+    def time_out(*args, **kwargs):
+        executions.append(kwargs["action"])
+        return {"ok": False, "timedOut": True, "reason": "sol_delivery_unreconciled",
+                "sessionDir": "session-under-reconciliation", "threadId": "original-sol-thread"}
+
+    def rebalance():
+        return reb.rebalance_fleet(
+            manifest, apply=True, sol_fallback=True, max_sol_fallback=2, repo_root=tmp_env.repo,
+            batch_status_fn=lambda ids: {"ok": True, "results": [status]},
+            pid_alive_fn=lambda _: False, sol_exec_fn=time_out,
+            sol_verify_fn=lambda *args, **kwargs: pytest.fail("unconfirmed worker cannot be verified"),
+            devin_capacity_fn=lambda: {"effectiveModelCap": 0, "reason": "account_cooldown_wait"},
+        )
+
+    assert rebalance()["solFallbacks"][0]["stage"] == "SOL_DELIVERY_HOLD"
+    assert rebalance()["solFallbacks"] == []
+    assert len(executions) == 1
+    disk = json.loads(manifest.read_text(encoding="utf-8"))["workers"][0]
+    assert disk["run_id"] == run_id
+    assert (disk["stage"], disk["state"]) == ("SOL_DELIVERY_HOLD", "DELIVERY_UNKNOWN")
+    assert not disk["terminal"] and not disk["released"] and not disk["accepted"]
+    assert disk["acceptanceStatus"] == "UNKNOWN"
+    assert disk["solFallback"]["threadId"] == "original-sol-thread"
+
+
 def test_rebalancer_sol_fallback_executes_and_persists(tmp_env):
     manifest = tmp_env.tmp / "manifest.json"
+    existing_sol = tmp_env.repo / "var" / "grokbot-codex-runs" / "existing-native-sol"
+    existing_sol.mkdir(parents=True)
     manifest.write_text(
         json.dumps({
             "fleetId": "test-reb-fb",
@@ -233,7 +428,8 @@ def test_rebalancer_sol_fallback_executes_and_persists(tmp_env):
     )
     statuses = [
         {"run_id": "20261201-010101-test-111111", "state": "FAILED", "terminal": True, "httpStatus": 429, "reason": "rate_limit_no_replay"},
-        {"run_id": "20261201-010101-test-222222", "state": "NEEDS_CONFIRM", "terminal": True, "reason": "fallback_exited", "fallback": {"provider": "sol", "exit": 0, "attempt": "att-1"}},
+        {"run_id": "20261201-010101-test-222222", "state": "NEEDS_CONFIRM", "terminal": True,
+         "returned": True, "reason": "fallback_exited", "fallbackProvider": "sol", "fallbackEvidence": str(existing_sol)},
     ]
     calls = {"exec": 0, "verify": 0}
 
@@ -248,13 +444,14 @@ def test_rebalancer_sol_fallback_executes_and_persists(tmp_env):
         calls["verify"] += 1
         return {
             "ok": True, "sessionDir": f"s-ver-{calls['verify']}", "threadId": f"t-ver-{calls['verify']}",
-            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"pass","evidence":["e"],"defects":[]}\n```',
+            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"pass","evidence":["e"],"checks":[{"check":"Verify target behavior -> exit 0","result":"PASS","evidence":"e"}],"defects":[]}\n```',
         }
 
     res = reb.rebalance_fleet(
         manifest, apply=True, sol_fallback=True, max_sol_fallback=2,
         repo_root=tmp_env.repo,
         batch_status_fn=lambda ids: {"ok": True, "results": statuses},
+        batch_verify_fn=lambda ids: pytest.fail(f"managed SOL results already have a verifier: {ids}"),
         pid_alive_fn=lambda _: False,
         sol_exec_fn=exec_fn,
         sol_verify_fn=verify_fn,
@@ -344,7 +541,7 @@ def test_progress_tick_fallback_and_devin_recovery_rebalance(tmp_env):
         },
         _sol_verify_fn=lambda *a, **kw: {
             "ok": True, "sessionDir": "v-dir-1", "threadId": "v-thr-1",
-            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"t1 verified","evidence":["ok"],"defects":[]}\n```',
+            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"t1 verified","evidence":["ok"],"checks":[{"check":"Check 1","result":"PASS","evidence":"ok"}],"defects":[]}\n```',
         },
     )
     args.agy_intake = True
@@ -416,3 +613,42 @@ def test_metrics_compare_calculates_deltas():
     assert comp["kpis"]["sol62FallbackSuccessRatePct"]["delta"] == 95.65
     assert comp["kpis"]["failoverLatencyMedianSec"]["delta"] == -270.5
     assert comp["kpis"]["finalAcceptanceRatePct"]["delta"] == 75.8
+
+
+def test_unstructured_worker_and_mismatched_checks_do_not_auto_pass(tmp_env):
+    unstructured = s62.run_sol62_fallback_job(
+        {"worker": "w-unstruct", "access": "read-only"},
+        {},
+        {"reason": "rate_limited"},
+        fleet_id="test-checks-fleet",
+        store_dir=tmp_env.store,
+        repo_root=tmp_env.repo,
+        exec_fn=lambda *a, **kw: {
+            "ok": True, "sessionDir": "s1", "threadId": "t1",
+            "lastMessage": "plain text without json",
+        },
+        verify_fn=lambda *a, **kw: {
+            "ok": True, "sessionDir": "s2", "threadId": "t2",
+            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"mismatch","evidence":["ok"],"checks":[{"check":"wrong-check","result":"PASS","evidence":"ok"}],"defects":[]}\n```',
+        },
+        pid_alive_fn=lambda _: False,
+    )
+    assert unstructured["workerResult"]["status"] == "NEEDS_CONFIRM"
+    assert unstructured["ok"] is False
+    assert unstructured["verification"]["verdict"] == "UNCONFIRMED"
+    assert unstructured["verification"]["holdReason"] == "sol_verifier_evidence_unconfirmed"
+
+    omitted = s62.verify_sol62_fallback_independently(
+        {"worker": "w-omitted", "access": "read-only", "acceptance": ["Check 1"],
+         "allowedPaths": [], "baseCommit": ""},
+        {"threadId": "worker-thr"},
+        {"acceptance": [{"check": "Check 1", "result": "PASS"}]},
+        repo_root=tmp_env.repo,
+        verify_fn=lambda *a, **kw: {
+            "ok": True, "sessionDir": "s3", "threadId": "verifier-thr",
+            "lastMessage": 'SOL62_VERIFY_JSON\n```json\n{"verdict":"PASS","summary":"omitted checks","evidence":["ok"],"defects":[]}\n```',
+        },
+    )
+    assert omitted["ok"] is False
+    assert omitted["verdict"] == "UNCONFIRMED"
+    assert omitted["holdReason"] == "sol_verifier_evidence_unconfirmed"

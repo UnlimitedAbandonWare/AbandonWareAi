@@ -41,6 +41,12 @@ public class ToolManifestCatalog {
     private final ObjectMapper objectMapper;
     private final Environment environment;
     private final Supplier<ToolRegistry> registry;
+    private volatile CachedManifestResource cachedResource;
+
+    private record CachedManifestResource(
+            String candidate,
+            JsonNode rootNode,
+            List<Map<String, Object>> missingWarnings) {}
 
     public ToolManifestCatalog() {
         this(null, () -> null);
@@ -67,6 +73,14 @@ public class ToolManifestCatalog {
         List<Map<String, Object>> issues = new ArrayList<>();
         List<Map<String, Object>> warnings = new ArrayList<>();
 
+        CachedManifestResource cached = cachedResource;
+        if (cached != null) {
+            warnings.addAll(cached.missingWarnings());
+            Map<String, ToolManifestEntry> entries = parseEntries(cached.candidate(), cached.rootNode(), issues, warnings);
+            return new ToolManifestSnapshot(cached.candidate(), Collections.unmodifiableMap(entries),
+                    List.copyOf(issues), List.copyOf(warnings));
+        }
+
         for (String candidate : MANIFEST_CANDIDATES) {
             ClassPathResource resource = new ClassPathResource(candidate);
             if (!resource.exists()) {
@@ -75,6 +89,8 @@ public class ToolManifestCatalog {
             }
             try (InputStream in = resource.getInputStream()) {
                 JsonNode root = objectMapper.readTree(in);
+                List<Map<String, Object>> missingSnapshot = List.copyOf(warnings);
+                cachedResource = new CachedManifestResource(candidate, root, missingSnapshot);
                 Map<String, ToolManifestEntry> entries = parseEntries(candidate, root, issues, warnings);
                 return new ToolManifestSnapshot(candidate, Collections.unmodifiableMap(entries),
                         List.copyOf(issues), List.copyOf(warnings));
@@ -126,6 +142,7 @@ public class ToolManifestCatalog {
             registry.duplicateToolIdCounts().forEach((id, count) ->
                     issues.add(event("duplicate_tool_id", id, "count=" + count)));
         }
+        detectFallbackManifestDrift(snapshot, warnings);
 
         Map<String, Object> report = new LinkedHashMap<>();
         report.put("ok", issues.isEmpty());
@@ -321,6 +338,27 @@ public class ToolManifestCatalog {
         TraceStore.put("agent.toolManifest.suppressed.stage", stage);
         TraceStore.put("agent.toolManifest.suppressed.errorClass",
                 error == null ? "unknown" : error.getClass().getSimpleName());
+    }
+
+    private void detectFallbackManifestDrift(ToolManifestSnapshot primary, List<Map<String, Object>> warnings) {
+        if (primary == null || !"tool_manifest__kchat_gpt_pro.json".equals(primary.resourcePath())) {
+            return;
+        }
+        ClassPathResource docsFallback = new ClassPathResource("docs/tool_manifest__kchat_gpt_pro.json");
+        if (!docsFallback.exists()) {
+            return;
+        }
+        try (InputStream in = docsFallback.getInputStream()) {
+            JsonNode docsRoot = objectMapper.readTree(in);
+            int docsCount = docsRoot.path("tools").isArray() ? docsRoot.path("tools").size() : 0;
+            if (docsCount != primary.entries().size()) {
+                warnings.add(event("docs_fallback_manifest_drift",
+                        "docs/tool_manifest__kchat_gpt_pro.json",
+                        "primaryCount=" + primary.entries().size() + ",docsCount=" + docsCount));
+            }
+        } catch (Exception ex) {
+            traceSuppressed("docsFallback.drift", ex);
+        }
     }
 
     public Collection<String> candidatePaths() {

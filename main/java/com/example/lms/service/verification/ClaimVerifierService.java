@@ -135,9 +135,12 @@ public class ClaimVerifierService {
             "[\\p{Pe}\\p{Pf}\\\"']*(?:\\h*\\[[DVW]\\d+\\](?:\\(https?://[^\\s()]+\\))?)*";
     private static final Pattern CLAIM_BOUNDARY = Pattern.compile(
             "\\R+|[.!?]" + CLAIM_SUFFIX + "(?=\\s|$)|(?<wide>[。！？])[.!?。！？]*" + CLAIM_SUFFIX);
+    private static final Pattern ATTRIBUTED_BOUNDARY = Pattern.compile(
+            "(?<ordinal>(?m:^ {0,3}[0-9]{1,9}\\.)(?=\\h+\\S))|" + CLAIM_BOUNDARY.pattern());
     private static final Pattern WEB_CITATION =
             Pattern.compile("\\[(W[1-9][0-9]{0,3})\\]\\((https?://[^\\s()]+)\\)");
     private static final Pattern ORDERED_ROW = Pattern.compile("^ {0,3}([1-9][0-9]?)\\.\\h+(\\S.*)$");
+    private static final Pattern LIST_ORDINAL = Pattern.compile("(?m)^\\h*[0-9]{1,9}[.)]\\h+");
     private static final Pattern PARAGRAPH_BOUNDARY = Pattern.compile("\\R\\h*\\R");
     private static final int MAX_BINDING_RECOVERY_SPANS = 16;
     private static final int MAX_DETACHED_DRAFT_CHARS = 16_000;
@@ -174,7 +177,7 @@ public class ClaimVerifierService {
 
     /** Check whether strict source attribution can judge all spans without discarding any. */
     public static boolean canVerifyAttributedSubset(String draft) {
-        return hasAttributedSpanCoverage(draft, sourceSentences(draft), false);
+        return hasAttributedSpanCoverage(sourceSentences(draft, true), 8, true);
     }
 
     public VerificationResult verifyAttributedSubset(String question, String draftAnswer, String model,
@@ -185,6 +188,23 @@ public class ClaimVerifierService {
     public VerificationResult verifyIndependentAttributedSubset(String question, String draftAnswer, String model,
             Map<String, WebPassage> passages) {
         return verifyAttributedDraft(question, draftAnswer, model, passages, QuestionCoverage.INDEPENDENT_ATTRIBUTED_SUBSET);
+    }
+
+    /** The general judge already removed some claims. Only its unchanged, cited survivors are eligible. */
+    public VerificationResult verifyRetainedCitedSpans(String question, String draft, String retained, String model,
+            Map<String, WebPassage> passages) {
+        // Rendering a subset as a Markdown list can renumber surviving ranks.
+        if (draft.length() > MAX_DETACHED_DRAFT_CHARS || retained.length() > MAX_DETACHED_DRAFT_CHARS
+                || LIST_ORDINAL.matcher(draft).find() || LIST_ORDINAL.matcher(retained).find()) {
+            return new VerificationResult("", List.of(), false, false, true);
+        }
+        var originals = new HashSet<>(sourceSentences(draft, true));
+        var eligible = sourceSentences(retained, true).stream()
+                .filter(span -> originals.contains(span)
+                        || originals.contains(WEB_CITATION.matcher(span).replaceAll("").strip()))
+                .toList();
+        String context = passages.values().stream().map(WebPassage::excerpt).collect(Collectors.joining("\n"));
+        return verifyDetachedCitedSpans(context, draft, model, question, passages, eligible);
     }
 
     /** Check each ordinary claim against its cited evidence, with optional alternate attribution. */
@@ -249,11 +269,14 @@ public class ClaimVerifierService {
         try {
             boolean retainedStandalone = standaloneSubject != null && coverage == QuestionCoverage.RETAINED_ELABORATION;
             boolean ordinary = coverage == QuestionCoverage.ORDINARY_REBINDING;
+            // Ordinary subset recovery tracks original ranks separately. Strict attribution judges the
+            // ordinal together with its first assertion, using the same spans through reconstruction.
+            boolean strictSpans = requestedQuestion != null && !retainedStandalone && !ordinary;
+            List<String> spans = sourceSentences(draftAnswer, strictSpans);
             ClaimExtraction extraction = requestedQuestion != null
-                    ? completeDraftSpans(draftAnswer, true, retainedStandalone || ordinary,
-                            ordinary ? MAX_BINDING_RECOVERY_SPANS : 8)
+                    ? completeDraftSpans(spans, strictSpans, ordinary ? MAX_BINDING_RECOVERY_SPANS : 8)
                     : com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()
-                            ? completeDraftSpans(draftAnswer, false, false, MAX_BINDING_RECOVERY_SPANS)
+                            ? completeDraftSpans(spans, false, MAX_BINDING_RECOVERY_SPANS)
                             : extractClaimsDetailed(draftAnswer, model);
             if (!extraction.outcomeKnown()) {
                 if (requestedQuestion != null) {
@@ -269,8 +292,8 @@ public class ClaimVerifierService {
             requiresKnownJudgment = extraction.releaseBlocked();
             List<String> claims = extraction.claims();
             boolean completeCoverage = requiresKnownJudgment
-                    ? !claims.isEmpty() && claims.equals(List.copyOf(new LinkedHashSet<>(sourceSentences(draftAnswer))))
-                    : hasCompleteCoverage(draftAnswer, claims);
+                    ? !claims.isEmpty() && claims.equals(List.copyOf(new LinkedHashSet<>(spans)))
+                    : hasCompleteCoverage(spans, claims);
             TraceStore.put("claimVerifier.sourceCoverage", completeCoverage ? "complete" : "incomplete");
             StandalonePassage retainedLead = standaloneSubject != null && completeCoverage
                     ? retainedLeadCandidate(draftAnswer, claims, passages, standaloneSubject,
@@ -309,9 +332,12 @@ public class ClaimVerifierService {
 
             List<String> unsupportedClaims = new ArrayList<>();
             String separator = coverage == QuestionCoverage.INDEPENDENT_ATTRIBUTED_SUBSET ? "\n\n" : " ";
-            String filteredAnswer = rebuildAnswer(draftAnswer, claims, verdicts, unsupportedClaims, rebound, separator);
+            String filteredAnswer = rebuildAnswer(draftAnswer, spans, claims, verdicts, unsupportedClaims, rebound, separator);
             if (ordinary && !unsupportedClaims.isEmpty()) {
                 filteredAnswer = restoreVerifiedListRanks(draftAnswer, filteredAnswer);
+            } else if (coverage == QuestionCoverage.INDEPENDENT_ATTRIBUTED_SUBSET && !unsupportedClaims.isEmpty()) {
+                // Strict spans keep the judged ordinal. Prevent Markdown from closing gaps in the ranking.
+                filteredAnswer = LIST_ORDINAL.matcher(filteredAnswer).replaceAll(row -> "**" + row.group().strip() + "** ");
             }
             String sourceLead = standaloneLeadApproved ? retainedLead.text() : null;
             if (sourceLead != null) filteredAnswer = sourceLead;
@@ -371,7 +397,12 @@ try {
 
     private VerificationResult verifyDetachedCitedSpans(String context, String draft, String model, String question,
             Map<String, WebPassage> passages) {
-        String candidate = sourceSentences(draft).stream()
+        return verifyDetachedCitedSpans(context, draft, model, question, passages, sourceSentences(draft));
+    }
+
+    private VerificationResult verifyDetachedCitedSpans(String context, String draft, String model, String question,
+            Map<String, WebPassage> passages, List<String> eligible) {
+        String candidate = eligible.stream()
                 .filter(span -> WEB_CITATION.matcher(span).find())
                 .filter(span -> WEB_CITATION.matcher(span).replaceAll("").codePoints().anyMatch(Character::isLetter))
                 .distinct().limit(8)
@@ -471,16 +502,13 @@ try {
         return sourceMatched && previousEnd == span.length();
     }
 
-    private static boolean hasAttributedSpanCoverage(String draft, List<String> spans, boolean allowUncited) {
-        return spans.size() <= 8 && hasCompleteCoverage(draft, spans)
-                && (allowUncited || spans.stream().allMatch(span -> WEB_CITATION.matcher(span).find()));
+    private static boolean hasAttributedSpanCoverage(List<String> spans, int maxSpans, boolean requireCitations) {
+        return !spans.isEmpty() && spans.size() <= maxSpans
+                && (!requireCitations || spans.stream().allMatch(span -> WEB_CITATION.matcher(span).find()));
     }
 
-    private static ClaimExtraction completeDraftSpans(String draft, boolean requireCitations, boolean allowUncited,
-            int maxSpans) {
-        var spans = sourceSentences(draft);
-        boolean complete = spans.size() <= maxSpans && hasCompleteCoverage(draft, spans)
-                && (!requireCitations || allowUncited || spans.stream().allMatch(span -> WEB_CITATION.matcher(span).find()));
+    private static ClaimExtraction completeDraftSpans(List<String> spans, boolean requireCitations, int maxSpans) {
+        boolean complete = hasAttributedSpanCoverage(spans, maxSpans, requireCitations);
         var observation = JudgeCallObservation.start("claim_extraction");
         observation.skipped("source_spans_enumerated");
         observation.finish("source_spans", complete, complete ? null : "source_span_coverage_incomplete");
@@ -779,12 +807,17 @@ try {
     private static final Pattern FENCED_CODE_OPEN = Pattern.compile("^ {0,3}(`{3,}|~{3,})[^\\r\\n]*$");
 
     private static List<String> sourceSentences(String draft) {
+        return sourceSentences(draft, false);
+    }
+
+    private static List<String> sourceSentences(String draft, boolean strictSpans) {
         List<String> sentences = new ArrayList<>();
-        var matches = CLAIM_BOUNDARY.matcher(draft);
+        var matches = (strictSpans ? ATTRIBUTED_BOUNDARY : CLAIM_BOUNDARY).matcher(draft);
         BitSet fencedPositions = null;
         BitSet literalPositions = null;
         int start = 0;
         while (matches.find()) {
+            if (strictSpans && matches.start("ordinal") >= 0) continue;
             if (fencedPositions == null) fencedPositions = fencedCodePositions(draft);
             int nextFenceBit = fencedPositions.nextSetBit(matches.start());
             if (nextFenceBit >= 0 && nextFenceBit < matches.end()) {
@@ -897,13 +930,12 @@ try {
         return new ParsedStringArray(List.copyOf(bound), true);
     }
 
-    private static boolean hasCompleteCoverage(String draft, List<String> claims) {
-        List<String> sentences = sourceSentences(draft);
+    private static boolean hasCompleteCoverage(List<String> sentences, List<String> claims) {
         return !claims.isEmpty() && claims.size() == sentences.size()
                 && claims.stream().sorted().toList().equals(sentences.stream().sorted().toList());
     }
 
-    private String rebuildAnswer(String draft, List<String> claims, List<Boolean> verdicts,
+    private String rebuildAnswer(String draft, List<String> spans, List<String> claims, List<Boolean> verdicts,
             List<String> unsupportedClaims, Map<String, String> rebound, String separator) {
         Set<String> unsupported = new HashSet<>();
         for (int i = 0; i < claims.size(); i++) {
@@ -917,7 +949,7 @@ try {
             if (rebound.isEmpty()) return draft;
             var answer = new StringBuilder(draft.length());
             int offset = 0;
-            for (String span : sourceSentences(draft)) {
+            for (String span : spans) {
                 int start = draft.indexOf(span, offset);
                 answer.append(draft, offset, start).append(rebound.getOrDefault(span, span));
                 offset = start + span.length();
@@ -928,7 +960,7 @@ try {
         StringBuilder rebuilt = new StringBuilder(draft.length());
         int cursor = 0;
         int lastKeptEnd = -1;
-        for (String sentence : sourceSentences(draft)) {
+        for (String sentence : spans) {
             int start = draft.indexOf(sentence, cursor);
             int end = start >= 0 ? start + sentence.length() : cursor;
             if (start >= 0) {

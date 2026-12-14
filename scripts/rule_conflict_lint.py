@@ -50,6 +50,7 @@ PATTERNS = [
 ]
 
 MARK_RE = re.compile(r"\[SUPERSEDED|\bis\s+SUPERSEDED\s*:", re.I)
+EFFORT_CHOICES = "`-Effort low|medium|high|ultra`"
 GENERATED_DIRS = {".git", ".gradle", ".pytest_cache", "__pycache__", "node_modules", "build", "target",
                   "var", "scratch", "backups"}
 
@@ -117,8 +118,11 @@ def scan(root, superseded=None):
             continue
         rel = f.relative_to(root).as_posix() if f.is_absolute() else str(f)
         for n, line in enumerate(lines, 1):
+            # Mask only the listed choice. Keep distances, adjacent bans and the original digest intact.
+            effort_line = line.replace(EFFORT_CHOICES, EFFORT_CHOICES.replace("medium", " " * 6))
             for pid, regexes in PATTERNS:
-                if any(re.search(r, line) for r in regexes):
+                text = effort_line if pid == "effort-medium-ultra-ban" else line
+                if any(re.search(r, text) for r in regexes):
                     expected = superseded.get((rel, n))
                     marked = MARK_RE.search(line) or (expected and sha256(line.encode("utf-8")).hexdigest() == expected)
                     findings.append({

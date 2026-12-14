@@ -193,6 +193,7 @@ try {
     $eligible = @(Get-QueuedUnits $triage.Result.safeUnits)
     $summary['queuedEligibleCount'] = $eligible.Count
     $processedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $reconcileStop = $false
     for ($index = 0; $index -lt [Math]::Min($MaxUnits, $eligible.Count); $index++) {
         $planFile = $eligible[$index]
         $unit = Invoke-DailyUnit $planFile
@@ -203,9 +204,9 @@ try {
         }
         if ($unit.Result.outcome -eq 'committed') { $summary.committedCount++ }
         if ($unit.ExitCode -ne 0) { $summary.deferredCount++ }
-        if ($unit.Result.committed -and $unit.Result.outcome -ne 'committed') { break }
+        if ($unit.Result.committed -and $unit.Result.outcome -ne 'committed') { $reconcileStop = $true; break }
     }
-    if ($AutoCommitEligible -and ($summary.committedCount + $summary.deferredCount) -lt $MaxUnits) {
+    if (-not $reconcileStop -and $AutoCommitEligible -and ($summary.committedCount + $summary.deferredCount) -lt $MaxUnits) {
         $autoTaskPrefix = 'daily-auto-' + $runId.Substring(0, 12)
         $autoOrdinal = 0
         foreach ($safeUnit in $eligibleSafeUnits) {

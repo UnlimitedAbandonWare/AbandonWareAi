@@ -907,9 +907,10 @@ class AgentScopeLeaseTests(unittest.TestCase):
         self.assertEqual(sorted(row["targets"]),
                          ["other.txt", "sub/dir", "target.txt"])
         skipped = {s["topic"]: s["reason"] for s in row["skipped"]}
-        # cv20-08: expired pid=0 leases within the 24h conservative floor hold here
+        # An unbound PID never proves the owner has exited, regardless of lease age.
         self.assertEqual(skipped.get("stale-targets"),
-                         "unbound-within-conservative-grace")
+                         "owner-state-unverifiable")
+        self.assertTrue((self.root / "__patch_drop__/source-edit-locks/stale-targets.lock/lease.json").is_file())
 
     def test_run_ps_hides_console_window_and_devnull_stdin(self):
         # W14: every helper child (pwsh/python) must not pop a console window
@@ -1035,6 +1036,25 @@ class AgentScopeLeaseTests(unittest.TestCase):
             None, now, llt)
         self.assertEqual(rows[0]["ownerState"], "dead")
         self.assertEqual(rows[0]["recoveryReason"], "owner-process-exited")
+
+    def test_trace_rotation_does_not_truncate_on_replace_failure(self):
+        trace = self.root / _scope._TRACE_REL
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        before = '{"seq":1}\n{"seq":2}\n'
+        trace.write_text(before, encoding="utf-8")
+        replace = os.replace
+        def fail_rotation(source, target):
+            if Path(target) == trace:
+                raise PermissionError("busy")
+            return replace(source, target)
+        with mock.patch.object(_scope, "_TRACE_MAX_BYTES", 1), \
+                mock.patch.object(_scope, "_TRACE_KEEP_LINES", 1), \
+                mock.patch.object(_scope.os, "replace", side_effect=fail_rotation):
+            _scope._trace(self.root, "rotation")
+        lines = trace.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[:2], before.splitlines())
+        self.assertEqual(json.loads(lines[2])["action"], "rotation")
+        self.assertEqual(list(trace.parent.glob("*.tmp")), [])
 
     def test_trace_jsonl_records_call_and_keeps_stdout_json(self):
         self.call("who", expect=0)

@@ -10,6 +10,10 @@ import com.example.lms.service.ChatResult;
 import com.example.lms.service.ChatConversationContext;
 import com.example.lms.service.ChatService;
 import com.example.lms.service.ChatWorkflow;
+import com.example.lms.service.FollowUpTopicCarryoverHelper;
+import com.example.lms.service.guard.PIISanitizer;
+import com.example.lms.util.QueryTypeHeuristics;
+import com.example.lms.util.TokenCounter;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
@@ -28,8 +32,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
@@ -68,6 +76,12 @@ public class G2AgentAnswerPipeline {
     private static final Pattern FOLLOW_UP = Pattern.compile(
             "(?iu)^(?:then\\b|so\\b|and\\b|but\\b|what about\\b|그럼|그러면|그런데|그래서|그건|그것|그 둘|둘 다|그렇게|그게)"
                     + "|\\b(?:both|that|those|them|it)\\b");
+    private static final Pattern SEARCH_WORD = Pattern.compile("[\\p{L}\\p{N}]{2,}");
+    private static final Pattern SEARCH_CLAUSE = Pattern.compile("(?<=[.!?。])\\s+|\\R+");
+    private static final TokenCounter SEARCH_TOKENS = new TokenCounter();
+    private static final int SIMPLE_SEARCH_CONTEXT_TOKENS = 48;
+    private static final int MATCHED_SEARCH_CONTEXT_TOKENS = 128;
+    private static final int SEARCH_CONTEXT_BYTES = 768;
     private static final String ANSWER_INSTRUCTION = "안경으로 듣고 읽기 편한 자연스러운 한국어 존댓말로 답하세요. "
             + "먼저 질문에 바로 답하고, 간단한 질문은 짧은 2~5문장으로 설명하세요. "
             + "여러 부분을 물으면 짧은 항목으로 나누고, 후속 질문은 앞선 대화의 주제를 이어서 답하세요. "
@@ -255,7 +269,8 @@ public class G2AgentAnswerPipeline {
                 search, web, graph, ids.size(), totalMs, generated.reason());
         return new Result(content, ids, Map.of("web", web, "graph", graph),
                 Map.of("evidenceMs", evidenceMs, "generationMs", millisSince(generationStarted),
-                        "totalMs", totalMs), generated.reason(), generated.model());
+                         "totalMs", totalMs), generated.reason(), generated.model(),
+                "none".equals(generated.reason()) ? redact(generated.content()) : "");
     }
 
     private String formatSurfaceAnswer(String rawContent, boolean richSurface, int answerMaxChars, int effectiveMaxLines) {
@@ -327,7 +342,7 @@ public class G2AgentAnswerPipeline {
             long elapsed = millisSince(started);
             return new Result(content, List.of(), Map.of("web", 0, "graph", 0),
                     Map.of("evidenceMs", 0L, "generationMs", elapsed, "totalMs", elapsed),
-                    "none", answer.model());
+                    "none", answer.model(), redact(answer.content()));
         } finally {
             insideFastAnswer.remove();
             if (previous == null) TimeBudgetContext.clear(); else TimeBudgetContext.set(previous);
@@ -494,17 +509,58 @@ public class G2AgentAnswerPipeline {
 
     // Deterministic topic carryover consumes none of the seven-second evidence budget on another model call.
     private static String contextualQuery(String query, List<ChatConversationContext.Turn> history) {
-        if (history.isEmpty() || !FOLLOW_UP.matcher(query).find()) return query;
-        String topic = history.get(history.size() - 1).question();
+        if (history.isEmpty() || !FOLLOW_UP.matcher(query).find()
+                || FollowUpTopicCarryoverHelper.startsNewTopic(query)
+                || QueryTypeHeuristics.explicitSubjectCorrection(query) != null) return query;
+        Set<String> references = searchWords(query);
+        var context = new LinkedHashSet<String>();
+        String latestTopic = null;
+        boolean matchedHistory = false;
         for (int i = history.size() - 1; i >= 0; i--) {
             String previous = history.get(i).question();
-            if (!FOLLOW_UP.matcher(previous).find()) { topic = previous; break; }
+            Set<String> covered = searchWords(previous);
+            boolean exportable = !PIISanitizer.containsPrivateData(previous) && !SEARCH_OPT_OUT.matcher(previous).find();
+            if (exportable) {
+                if (latestTopic == null && !FOLLOW_UP.matcher(previous).find()) latestTopic = previous;
+                addMatchingSearchClauses(context, previous, references);
+            }
+            if (references.removeAll(covered)) matchedHistory = true;
         }
-        topic = topic.replaceAll("\\s+", " ").strip()
-                .replaceFirst("(?iu)^(?:what is|what are|explain|tell me about)\\s+", "");
-        if (topic.codePointCount(0, topic.length()) > 180)
-            topic = topic.substring(0, topic.offsetByCodePoints(0, 180));
-        return topic.isBlank() ? query : topic + " " + query;
+        if (context.isEmpty() && !matchedHistory && latestTopic != null) {
+            var clauses = SEARCH_CLAUSE.split(latestTopic);
+            addSearchClause(context, clauses[clauses.length - 1].strip(), SIMPLE_SEARCH_CONTEXT_TOKENS);
+            if (clauses.length > 1) {
+                addSearchClause(context, clauses[0].strip(), SIMPLE_SEARCH_CONTEXT_TOKENS);
+            }
+        }
+        return context.isEmpty() ? query : String.join(" ", context) + " " + query;
+    }
+
+    private static void addMatchingSearchClauses(Set<String> context, String previous, Set<String> references) {
+        if (!references.isEmpty()) {
+            for (String sentence : SEARCH_CLAUSE.split(previous)) {
+                String clause = sentence.strip();
+                if (!java.util.Collections.disjoint(references, searchWords(clause))) {
+                    addSearchClause(context, clause, MATCHED_SEARCH_CONTEXT_TOKENS);
+                }
+            }
+        }
+    }
+
+    private static Set<String> searchWords(String text) {
+        return SEARCH_WORD.matcher(text.toLowerCase(Locale.ROOT)).results()
+                .map(match -> FollowUpTopicCarryoverHelper.stripTrailingParticles(match.group()))
+                .filter(word -> !FollowUpTopicCarryoverHelper.isNonTopicToken(word))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    private static void addSearchClause(Set<String> context, String clause, int tokenBudget) {
+        if (clause.isBlank() || context.contains(clause) || context.size() >= 4) return;
+        String candidate = context.isEmpty() ? clause : String.join(" ", context) + " " + clause;
+        if (candidate.getBytes(StandardCharsets.UTF_8).length <= SEARCH_CONTEXT_BYTES
+                && SEARCH_TOKENS.count(candidate) <= tokenBudget) {
+            context.add(clause);
+        }
     }
 
     private static String clippedHistory(String value) {
@@ -541,7 +597,13 @@ public class G2AgentAnswerPipeline {
 
     /** Internal counts/opaque identities accompany the separate glasses-only content. */
     public record Result(String content, List<String> usedEvidenceIds, Map<String, Integer> evidenceCounts,
-            Map<String, Long> timings, String fallbackReason, String modelUsed) {
+            Map<String, Long> timings, String fallbackReason, String modelUsed,
+            @com.fasterxml.jackson.annotation.JsonIgnore String recallContent) {
+        public Result(String content, List<String> usedEvidenceIds, Map<String, Integer> evidenceCounts,
+                Map<String, Long> timings, String fallbackReason, String modelUsed) {
+            this(content, usedEvidenceIds, evidenceCounts, timings, fallbackReason, modelUsed, content);
+        }
+
         public Result {
             usedEvidenceIds = List.copyOf(usedEvidenceIds);
             evidenceCounts = Map.copyOf(evidenceCounts);

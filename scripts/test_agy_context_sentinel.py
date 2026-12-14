@@ -13,7 +13,7 @@ Covers all SOL-01..04 falsifiable acceptance checks:
   - `agy_fleet_hook.py` Korean directive `ULTRA_TEXT_HINT`, `# Resuming from a compaction`
     budget strip, and UUID reactive-wakeup `invocationNum==0` 1-shot dedupe
   - `awx_auto_trigger_engine.py` `subagent_router.py health`, unclipped <=379B backticks,
-    and `demo1-codex-context-compaction` routing
+    and client-specific continuity routing
   - `agy_fleet_mcp.py` + `agy_fleet_mcp_core.py` hot-reload, syntax-error HOLD guard,
     and `continuity:<binding>` cockpit selector
   - `devin_sol_evidence_packet.py` 1-of-2 partial hash mismatch & failed-anchor rejection
@@ -398,13 +398,13 @@ class HookMcpPacketAndContinuityFixesTests(unittest.TestCase):
             self.assertEqual(out_ckpt, {})
 
     def test_auto_trigger_cli_health_and_unclipped_backticks_and_context_skill(self) -> None:
-        res = ate.evaluate_trigger(
-            "Antigravity Desktop 장시간 세션 컨텍스트 최적화 및 오염 방지, 에이전트 타임아웃 재배정, 근본적으로 구조 재설계",
-            root=REPO_ROOT,
-            client="agy",
-        )
+        prompt = "Antigravity Desktop 장시간 세션 컨텍스트 최적화 및 오염 방지, 에이전트 타임아웃 재배정, 근본적으로 구조 재설계"
+        res = ate.evaluate_trigger(prompt, root=REPO_ROOT, client="agy")
         self.assertTrue(res["triggered"])
-        self.assertEqual(res["primarySkill"], "demo1-codex-context-compaction")
+        self.assertEqual(res["primarySkill"], "demo1-swe21-sol-orchestrator")
+        codex = ate.evaluate_trigger(prompt, root=REPO_ROOT, client="codex")
+        self.assertTrue(codex["triggered"])
+        self.assertEqual(codex["primarySkill"], "demo1-codex-context-compaction")
         self.assertIn("python -B scripts/subagent_router.py health", res["recommendedCommands"])
         self.assertNotIn("--status", res["hookHint"])
         self.assertLessEqual(len(res["hookHint"].encode("utf-8")), 379)

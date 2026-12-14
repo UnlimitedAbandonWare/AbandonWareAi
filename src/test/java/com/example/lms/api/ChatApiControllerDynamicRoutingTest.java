@@ -74,6 +74,29 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
+    void explicitSelfAskAdmitsUncoveredDistinctResearchWithinTheSharedBudget() {
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(ExecutionMode.SELF_ASK);
+        String question = "what are the latest workspace features?";
+        String prepared = "workspace features official release notes";
+        assertTrue(budget.tryQuery(question));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, question));
+        TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", 429)));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, prepared));
+        TraceStore.put("web.brave.attempt.runs", List.of());
+
+        assertTrue(ChatApiController.admitPublicPrefetchResearch(question, question, prepared));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, prepared));
+        assertEquals(2, TraceStore.get("executionMode.queryCount"));
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        assertEquals(0, TraceStore.get("executionMode.httpAttempts"));
+
+        budget.observeNativeLookup(prepared, com.example.lms.trace.SafeRedactor.hashValue(question));
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        budget.observeNativeLookup(prepared, com.example.lms.trace.SafeRedactor.hashValue(prepared));
+        assertEquals("SELF_ASK", TraceStore.get("executionMode.effective"));
+    }
+
+    @Test
     void admitsThePreparedPublicQueryWhenLocatedPrefetchBelongsToTheUnrefinedQuery() {
         var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(
                 com.example.lms.domain.enums.ExecutionMode.AUTO);
@@ -85,6 +108,23 @@ class ChatApiControllerDynamicRoutingTest {
         assertTrue(ChatApiController.admitPublicPrefetchResearch(question, question, prepared));
         assertTrue(com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(prepared, prepared));
         assertEquals(2, TraceStore.get("executionMode.queryCount"));
+    }
+
+    @Test
+    void automaticConceptResearchRequiresAnEvidenceGapAndOneDistinctPreparedQuery() {
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        String question = "하이젠베르크의 불확정성 원리가 뭐야?";
+        String alternate = "하이젠베르크 불확정성 원리 위치 운동량";
+        assertTrue(budget.tryQuery(question));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, question));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch("안녕!", "안녕!", alternate));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch("검색하지 말고 원리를 설명해줘", question, alternate));
+        TraceStore.put("web.brave.attempt.runs", List.of(java.util.Map.of("httpStatus", 429)));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, alternate));
+        TraceStore.put("web.brave.attempt.runs", List.of());
+        assertTrue(ChatApiController.admitPublicPrefetchResearch(question, question, alternate));
+        assertEquals(2, TraceStore.get("executionMode.queryCount"));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, alternate));
     }
 
     @Test
@@ -265,6 +305,35 @@ class ChatApiControllerDynamicRoutingTest {
         assertFalse(controller.decidePublicWebSearch(dto, SearchMode.AUTO, true, 6));
         assertEquals("GRAPH_RAG", TraceStore.get("rag.dynamic.route"));
         assertEquals("internal_only_rag_scope", TraceStore.get("chat.search.light.reason"));
+
+        var searchOffDecision = new com.example.lms.gptsearch.decision.SearchDecisionService()
+                .decideForPublicChatSurface(
+                        "외부 검색 없이 내부 자료만 참고해서 이 홈페이지에서는 GraphRAG가 어떻게 작동하는지 설명해 줘.",
+                        SearchMode.OFF, 6);
+        assertFalse(searchOffDecision.shouldSearch());
+        assertEquals(com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.GRAPH_RAG,
+                searchOffDecision.route());
+        assertEquals("internal_only_rag_scope", searchOffDecision.reason());
+    }
+
+    @Test
+    void selfContainedTranslationWithOfficialSourceKeywordsSkipsCompatibilityWebSearch() {
+        try (var translateFixture = new RoutingFixture();
+             var upperUrlFixture = new RoutingFixture();
+             var embeddedUrlFixture = new RoutingFixture();
+             var lookupFixture = new RoutingFixture()) {
+            translateFixture.send("Translate into Korean: official source and official doc", SearchMode.AUTO, false);
+            verifyNoInteractions(translateFixture.search);
+
+            upperUrlFixture.send("Translate this official source: HTTPS://example.org/Page", SearchMode.AUTO, false);
+            verify(upperUrlFixture.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+
+            embeddedUrlFixture.send("Translate this official source: Read <https://example.org/Page>", SearchMode.AUTO, false);
+            verify(embeddedUrlFixture.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+
+            lookupFixture.send("Cite official source documentation for PostgreSQL 17", SearchMode.AUTO, false);
+            verify(lookupFixture.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+        }
     }
 
     @Test

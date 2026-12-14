@@ -2,6 +2,7 @@ package com.abandonware.ai.agent.policy;
 
 import com.abandonware.ai.agent.contract.ToolManifestEntry;
 import com.abandonware.ai.agent.tool.ToolInvocationException;
+import com.example.lms.trace.DecisiveChangeRecorder;
 import com.example.lms.trace.TraceContext;
 import com.example.lms.trace.SafeRedactor;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,6 +27,9 @@ public class ToolPolicyEnforcer {
 
     @Value("${agent.tools.policy.side-effect.require-admin:true}")
     private boolean sideEffectRequireAdmin;
+
+    private volatile String cachedDisabledIdsRaw;
+    private volatile Set<String> cachedDisabledIdSet = Set.of();
 
     public void beforeCall(String toolId) {
         // Backward-compatible hook. Rich checks happen in the overload below.
@@ -55,9 +59,25 @@ public class ToolPolicyEnforcer {
             return;
         }
         if (disabledIdSet().contains(id.toLowerCase(Locale.ROOT))) {
+            DecisiveChangeRecorder.record(
+                    DecisiveChangeRecorder.EventType.CONSTRAINT_ENFORCED,
+                    "ToolPolicyEnforcer",
+                    id,
+                    "REQUESTED",
+                    "POLICY_REJECTED",
+                    "tool_disabled_by_policy",
+                    "agent.tools.policy.disabled-ids");
             throw ToolInvocationException.forbidden("tool_disabled_by_policy");
         }
         if (entry.sideEffectRisk() && sideEffectRequireAdmin && !adminAuthorized && !scopesSatisfied) {
+            DecisiveChangeRecorder.record(
+                    DecisiveChangeRecorder.EventType.CONSTRAINT_ENFORCED,
+                    "ToolPolicyEnforcer",
+                    id,
+                    "REQUESTED",
+                    "POLICY_REJECTED",
+                    "side_effect_requires_admin_or_scope",
+                    "agent.tools.policy.side-effect.require-admin");
             throw ToolInvocationException.forbidden("side_effect_requires_admin_or_scope");
         }
     }
@@ -67,13 +87,20 @@ public class ToolPolicyEnforcer {
     }
 
     private Set<String> disabledIdSet() {
-        if (disabledIds == null || disabledIds.isBlank()) {
+        String raw = disabledIds;
+        if (raw == null || raw.isBlank()) {
             return Set.of();
         }
-        return Arrays.stream(disabledIds.split(","))
+        if (raw.equals(cachedDisabledIdsRaw)) {
+            return cachedDisabledIdSet;
+        }
+        Set<String> computed = Arrays.stream(raw.split(","))
                 .map(s -> s == null ? "" : s.trim().toLowerCase(Locale.ROOT))
                 .filter(s -> !s.isBlank())
                 .collect(Collectors.toUnmodifiableSet());
+        cachedDisabledIdsRaw = raw;
+        cachedDisabledIdSet = computed;
+        return computed;
     }
 
     private static String safeReason(String reason) {

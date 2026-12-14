@@ -25,6 +25,34 @@ class WorkJournalTest(unittest.TestCase):
         self.journal = WJ.open_journal(
             self.root, "test-task-00000000", "test-agent", "synthetic purpose", [])
 
+    def test_interrupted_close_never_forwards_branch_transition_or_daily_queue(self):
+        for result in ("partial", "blocked"):
+            for daily in (True, False):
+                task = f"checkpoint-{result}-{int(daily)}"
+                WJ.open_journal(self.root, task, "test-agent", "checkpoint", [])
+                with patch.object(WJ, "record_auto_commit", return_value={}) as commit:
+                    WJ.close_journal(self.root, task, result, "paused", touch_status=False,
+                                     auto_commit=True, transition="verified_feature_complete",
+                                     queue_daily=daily, checkpoint_on_defer=True)
+                commit.assert_called_once()
+                self.assertEqual(commit.call_args.kwargs["transition"], "interruption_checkpoint")
+                self.assertFalse(commit.call_args.args[3])
+
+    def test_risk_options_cannot_be_lost_to_daily_queue(self):
+        for transition in ("interruption_checkpoint", "pre_high_risk_backup", "verified_perf_gain"):
+            with self.assertRaisesRegex(WJ.ck.CheckpointError, "risk-transition-daily-queue-incompatible"):
+                WJ.close_journal(self.root, "test-task-00000000", "verified", "tested", touch_status=False,
+                                 auto_commit=True, queue_daily=True, transition=transition)
+            self.assertEqual(WJ.load(self.root, "test-task-00000000")[1]["status"], "in_progress")
+
+    def test_classic_path_cannot_ignore_risk_backup_hold(self):
+        advisory = {"command": ["python", "-B", "scripts/git_auto_commit_orchestrator.py"],
+                    "risk": {"holdReason": "high-risk-pre-backup-required"}}
+        with patch("git_auto_commit_policy.tool_json") as helper:
+            journal = WJ.record_auto_commit(self.root, "test-task-00000000", advisory, True, False, None)
+        helper.assert_not_called()
+        self.assertEqual(journal["autoCommit"]["deferred"], "high-risk-pre-backup-required")
+
     def test_invalid_note_kind_lists_allowed_values(self):
         with self.assertRaises(Exception) as caught:
             WJ.add_note(self.root, "test-task-00000000", "applied", "text", [])

@@ -614,6 +614,39 @@ if ($global:registered -ne 1) { exit 12 }
                         self.assertEqual(receipt["TimeZone"], "Asia/Seoul")
                         self.assertTrue(receipt["NextRun"].endswith("T04:00:00+09:00"))
 
+    def test_hardlinked_root_reference_is_read_while_hardlinked_candidate_stays_excluded(self):
+        protected_by_hardlinked_ref = "docs/kb/keep-via-mcp.md.bak"
+        eligible = "docs/kb/eligible-after-mcp.md.bak"
+        hardlinked_candidate = "docs/kb/hardlinked-candidate.md.bak"
+        self.file(protected_by_hardlinked_ref)
+        self.file(eligible)
+        alias_src = self.file("outside-alias.json", b'{"note": "keep-via-mcp.md.bak"}', age=10)
+        os.link(alias_src, self.root / ".mcp.json")
+        cand_src = self.file("candidate-origin.bin", b"hardlinked backup", age=95)
+        os.link(cand_src, self.root / hardlinked_candidate)
+
+        planned = self.plan()
+        self.assertEqual([row["original"] for row in planned], [eligible])
+
+    def test_pause_switch_blocks_plan_and_apply_but_allows_restore(self):
+        relative = "docs/kb/recover-under-pause.md.bak"
+        payload = b"pause-safe-restore\n"
+        source = self.file(relative, payload)
+        run_id = maintenance.quarantine(self.root, self.state, self.plan())
+        self.assertFalse(source.exists())
+
+        pause_marker = self.state / "PAUSE"
+        pause_marker.write_text("paused for drill\n", encoding="utf-8")
+        self.file("docs/kb/second-under-pause.md.bak", payload)
+        entries = self.plan()
+        with self.assertRaisesRegex(maintenance.Blocked, "operator-paused"):
+            maintenance.quarantine(self.root, self.state, entries)
+
+        # Restore remains operational even while PAUSE marker is active
+        self.assertEqual(maintenance.restore(self.root, self.state, run_id), 1)
+        self.assertEqual(source.read_bytes(), payload)
+
+
 
 class LeaseAdapterTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows shared lease helper")

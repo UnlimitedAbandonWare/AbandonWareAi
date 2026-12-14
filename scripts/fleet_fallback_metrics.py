@@ -325,6 +325,7 @@ def analyze_fleet_manifests(fleet_dir: Path = DEFAULT_FLEET_DIR, limit: int = 25
     total_jobs = 0
     duplicate_risk = 0
     rework = 0
+    recovered_holds = 0
     failover_latencies: list[float] = []
     completion_durations: list[float] = []
 
@@ -342,7 +343,10 @@ def analyze_fleet_manifests(fleet_dir: Path = DEFAULT_FLEET_DIR, limit: int = 25
             stages[stg] += 1
             br = str(job.get("blockerReason") or job.get("reason") or "")
             if br:
-                blockers[f"{stg}:{br[:60]}"] += 1
+                if stg == "PASS":
+                    recovered_holds += 1
+                else:
+                    blockers[f"{stg}:{br[:60]}"] += 1
             if stg == "PASS":
                 accepted += 1
             if job.get("priorAttempt") or job.get("replacementHistory") or int(job.get("replaceCount") or 0) > 0:
@@ -351,7 +355,22 @@ def analyze_fleet_manifests(fleet_dir: Path = DEFAULT_FLEET_DIR, limit: int = 25
                 sol_attempts += 1
                 sf = job.get("solFallback") if isinstance(job.get("solFallback"), dict) else {}
                 v2 = job.get("sol2Verification") if isinstance(job.get("sol2Verification"), dict) else {}
-                if stg == "PASS" and (not v2 or (v2.get("ok") and str(v2.get("verdict") or "").upper() == "PASS")):
+                v2_ok = bool(v2.get("ok") is True and str(v2.get("verdict") or "").upper() == "PASS")
+                v2_explicit_fail = bool(v2) and not v2_ok
+                indep_raw = job.get("independentVerification")
+                indep_explicit_fail = (indep_raw is False) or (
+                    isinstance(indep_raw, dict)
+                    and (indep_raw.get("ok") is False or str(indep_raw.get("verdict") or "").upper() in ("FAIL", "FAILED", "REJECTED", "BLOCK"))
+                )
+                acc_st = str(job.get("acceptanceStatus") or "").strip().upper()
+                acc_st_fail = acc_st in ("FAIL", "FAILED", "REJECTED", "BLOCK")
+                indep_ok = (indep_raw is True) or (
+                    isinstance(indep_raw, dict)
+                    and indep_raw.get("ok") is True
+                    and str(indep_raw.get("verdict") or "PASS").upper() in ("PASS", "PASSED", "ACCEPTED", "VERIFIED")
+                )
+                acc_ok = (job.get("accepted") is True) and (acc_st in ("PASS", "PASSED", "ACCEPTED", "VERIFIED") or (not acc_st and indep_raw is not False and not v2_explicit_fail))
+                if stg == "PASS" and not (v2_explicit_fail or indep_explicit_fail or acc_st_fail) and (v2_ok or indep_ok or acc_ok):
                     sol_verified += 1
                 lat = sf.get("failoverLatencySec")
                 if isinstance(lat, (int, float)) and lat >= 0:
@@ -377,6 +396,7 @@ def analyze_fleet_manifests(fleet_dir: Path = DEFAULT_FLEET_DIR, limit: int = 25
         "solVerifiedPass": sol_verified,
         "duplicateRiskCount": duplicate_risk,
         "reworkCount": rework,
+        "recoveredHoldCount": recovered_holds,
         "failoverLatenciesSec": failover_latencies,
         "completionDurationsSec": completion_durations,
     }
@@ -490,12 +510,18 @@ def compute_kpis(
     sol_attempts = int(sub_summary.get("solAttempts") or 0) + int(fleet_summary.get("solAttempts") or 0)
     sol_verified = int(sub_summary.get("solVerifiedPass") or 0) + int(fleet_summary.get("solVerifiedPass") or 0)
 
-    total_jobs = int(fleet_summary.get("jobs") or 0) or total_sub
-    acceptance_source = fleet_summary if fleet_summary.get("jobs") else sub_summary
+    fleet_jobs = int(fleet_summary.get("jobs") or 0)
+    total_jobs = fleet_jobs or total_sub
+    acceptance_source = fleet_summary if fleet_jobs else sub_summary
     accepted_jobs = int(acceptance_source.get("accepted") or 0)
     dup_count = int(fleet_summary.get("duplicateRiskCount") or 0)
-    rework_count = int(fleet_summary.get("reworkCount") or 0) + int(sub_summary.get("reworkCount") or 0)
-    rework_den = total_sub + int(fleet_summary.get("jobs") or 0)
+    dup_den = fleet_jobs or total_sub
+    sub_rework = int(sub_summary.get("reworkCount") or 0)
+    fleet_rework = int(fleet_summary.get("reworkCount") or 0)
+    sub_rework_pct = _rate(sub_rework, total_sub)
+    manifest_rework_pct = _rate(fleet_rework, fleet_jobs)
+    combined_rework_den = total_sub + fleet_jobs
+    primary_rework_pct = _rate(sub_rework + fleet_rework, combined_rework_den)
 
     latencies = list(fleet_summary.get("failoverLatenciesSec") or []) or list(sub_summary.get("failoverLatenciesSec") or [])
     completions = list(fleet_summary.get("completionDurationsSec") or []) + list(sub_summary.get("completionDurationsSec") or [])
@@ -508,8 +534,10 @@ def compute_kpis(
         "sol62FallbackCounts": {"attempts": sol_attempts, "verifiedPass": sol_verified},
         "failoverLatencySec": _latency_summary(latencies),
         "totalCompletionSec": _latency_summary(completions),
-        "duplicateExecRatePct": _rate(dup_count, max(1, int(fleet_summary.get("jobs") or total_sub))),
-        "reworkRatePct": _rate(rework_count, rework_den),
+        "duplicateExecRatePct": _rate(dup_count, dup_den),
+        "reworkRatePct": primary_rework_pct,
+        "subRunReworkRatePct": sub_rework_pct,
+        "manifestReworkRatePct": manifest_rework_pct,
         "finalAcceptanceRatePct": _rate(accepted_jobs, total_jobs),
         "acceptanceCounts": {"accepted": accepted_jobs, "total": total_jobs},
         "traceSummary": trace_summary or {},
@@ -791,7 +819,7 @@ def render_baseline_md(report: dict[str, Any]) -> str:
         f"| SOL 6.2 Fallback Success Rate | `{k['sol62FallbackSuccessRatePct']}%` | verifiedPass={k['sol62FallbackCounts']['verifiedPass']} / attempts={k['sol62FallbackCounts']['attempts']} |",
         f"| Failover Latency (median / p95) | `{k['failoverLatencySec']['medianSec']}s` / `{k['failoverLatencySec']['p95Sec']}s` | n={k['failoverLatencySec']['count']} |",
         f"| Total Completion Time (median / p95) | `{k['totalCompletionSec']['medianSec']}s` / `{k['totalCompletionSec']['p95Sec']}s` | n={k['totalCompletionSec']['count']} |",
-        f"| Duplicate Exec / Rework Rate | `{k['duplicateExecRatePct']}%` / `{k['reworkRatePct']}%` | dupRisk={fl.get('duplicateRiskCount')}, rework={sub.get('reworkCount', 0) + fl.get('reworkCount', 0)} |",
+        f"| Duplicate Exec / Rework Rate | `{k['duplicateExecRatePct']}%` / `{k['reworkRatePct']}%` | dupRisk={fl.get('duplicateRiskCount')}, rework={sub.get('reworkCount', 0) + fl.get('reworkCount', 0)} (sub={k.get('subRunReworkRatePct')}%, manifest={k.get('manifestReworkRatePct')}%) |",
         f"| Final Acceptance Rate | `{k['finalAcceptanceRatePct']}%` | accepted={k['acceptanceCounts']['accepted']} / {k['acceptanceCounts']['total']} |",
         "",
         "## Failure Breakdown (devin-sub)",

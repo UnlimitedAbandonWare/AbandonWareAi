@@ -87,6 +87,7 @@ COMMIT_CMD = ('[IO.File]::WriteAllText("<msg-file>", '
               '--preserve-foreign-staged')
 
 SPRING_TRIAGE = "scripts/codex_triage_cli.py"
+CHAT_MAIN_RESTART_COMMAND = "python -B scripts/chat_patch_verify_cycle.py --target main --skip-build-if-unchanged"
 SPRING_COMMANDS = {
     "plan": "--paths <changed-paths>",
     "freshness": "--port <leased-port> --check-live-info",
@@ -256,7 +257,7 @@ TRIGGERS = [
         # [WHY 2026-11-25] demo1-dev-reload 스킬 폐기(archive) — 재기동/검증
         # 절차 SSOT는 DEMO1-SPRING-VIBE-RELOAD.md가 계승한다.
         "skill": None,
-        "primary": "python -B scripts/chat_patch_verify_cycle.py --target main --skip-build-if-unchanged",
+        "primary": CHAT_MAIN_RESTART_COMMAND,
         "fallbacks": [
             "python -B scripts/safe_service_port_ctl.py inspect --port 18180 --json",
             "python -B scripts/chat_patch_verify_cycle.py --target main",
@@ -410,18 +411,25 @@ TRIGGERS = [
     {
         "id": "conditional-auto-commit",
         "keywords": ["conditional auto-commit", "conditional autocommit", "git auto-commit",
-                     "git_autocommit", "git_auto_commit_orchestrator", "awx-dailygitautocommit",
-                     "조건부 자동 커밋"],
+                     "git autocommit", "auto-commit", "autocommit",
+                     "git_autocommit", "git_auto_commit_orchestrator", "git_auto_commit_risk",
+                     "awx-dailygitautocommit", "조건부 자동 커밋", "지능형 자동 커밋",
+                     "위험도 기반 자동 커밋", "자동 커밋", "pre_high_risk_backup", "perf-receipt"],
         "intent": "conditional-auto-commit",
         "skill": "demo1-conditional-auto-commit",
         "primary": ("python -B scripts/git_auto_commit_orchestrator.py --repo . "
                     '--path <owned-path> --task-id <task-id> --purpose "<purpose>" '
                     "--auto-verify --dry-run --json"),
-        "fallbacks": ["python -B scripts/git_backlog_triage.py --json",
-                      "python -B scripts/git_cycle_health.py --json"],
-        "check": ["scripts/git_auto_commit_orchestrator.py", "scripts/git_backlog_triage.py",
-                  "scripts/git_cycle_health.py", "docs/agents-rules/DEMO1-AUTO-COMMIT-CYCLE.md"],
-        "syntax": "Preview an owned unit, then apply within the approved scope. Publishing is separate.",
+        "fallbacks": [
+            "python -B scripts/git_auto_commit_risk.py classify --path <owned-path>",
+            "python -B scripts/git_auto_commit_risk.py run --repo . --path <owned-path> --task-id <task-id> --purpose \"<purpose>\" --auto-verify --dry-run --json",
+            "python -B scripts/git_backlog_triage.py --json",
+            "python -B scripts/git_cycle_health.py --json",
+        ],
+        "check": ["scripts/git_auto_commit_orchestrator.py", "scripts/git_auto_commit_risk.py",
+                  "scripts/git_backlog_triage.py", "scripts/git_cycle_health.py",
+                  "docs/agents-rules/DEMO1-AUTO-COMMIT-CYCLE.md"],
+        "syntax": "Classify risk tier, ensure pre-backup for high-risk/experimental scopes, preview an owned unit, then apply within approved scope. Publishing is separate.",
     },
     {
         "id": "conditional-commit",
@@ -1478,9 +1486,9 @@ RECIPES = {
     "deploy-18180": {
         "aliases": ["deploy", "restart-18180", "restart-meta",
                     "reload-18180", "meta-restart"],
-        "command": "python -B scripts/dot_bat_run.py meta-restart",
-        "why": "18180 재기동은 FREE — Close→Start→Verify 순서 고정",
-        "fallbacks": [".\\Start-RAG.bat", ".\\ForceRestart-RAG.bat"],
+        "command": CHAT_MAIN_RESTART_COMMAND,
+        "why": "18180 반영과 재기동은 중앙 검증 사이클에서 처리",
+        "fallbacks": [],
     },
     "smoke-focus": {
         "aliases": ["focus-smoke", "gemini-smoke", "nova-smoke",

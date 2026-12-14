@@ -2,6 +2,7 @@ package com.example.lms.service.rag.graph.reasoning;
 
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.FollowUpTopicCarryoverHelper;
 import com.example.lms.service.rag.RagEvidenceAttributionService.RelationPassage;
 
 import java.net.URI;
@@ -15,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /** Bounded per-turn relation hints. Neither graph edges nor user premises grant factual authority. */
 public final class ChatRelationReasoning {
@@ -58,6 +60,10 @@ public final class ChatRelationReasoning {
     private static final Pattern TOKEN = Pattern.compile("[\\p{L}\\p{N}]{3,}");
     private static final Set<String> STOP = Set.of("the", "and", "that", "this", "with", "from", "about",
             "using", "provided", "그리고", "있습니다", "없습니다", "있었습니다", "것입니다");
+    private static final Pattern REFERENCE_WORD = Pattern.compile("[\\p{L}\\p{N}]{2,}");
+    private static final Set<String> REFERENCE_CUE = Set.of("revisit", "explain", "analyze", "analyse",
+            "review", "consider", "scenario", "please", "다시", "설명해", "분석해", "시나리오", "가정",
+            "주세요", "주십시오", "해줘", "알려줘");
 
     private enum Type { DATE_MENTION_ORDER, RELATED, POTENTIAL_CONFLICT, OPEN_LINK, TWO_HOP }
 
@@ -156,9 +162,8 @@ public final class ChatRelationReasoning {
         boolean explicit = requested(question);
         List<Node> nodes = new ArrayList<>();
         addScenario(nodes, question, Origin.USER_SCENARIO, "U", 5);
-        if (PREVIOUS.matcher(question).find() && !priorUserQuestions.isEmpty()) {
-            addScenario(nodes, priorUserQuestions.get(priorUserQuestions.size() - 1),
-                    Origin.PRIOR_USER_SCENARIO, "P", 5);
+        if (nodes.isEmpty() && PREVIOUS.matcher(question).find() && !priorUserQuestions.isEmpty()) {
+            addScenario(nodes, selectPriorScenario(question, priorUserQuestions), Origin.PRIOR_USER_SCENARIO, "P", 5);
         }
         boolean alternatives = ALTERNATIVES.matcher(question).find();
         Depth defaultDepth = explicit ? Depth.STANDARD : Depth.COMPACT;
@@ -170,9 +175,41 @@ public final class ChatRelationReasoning {
         return new ChatRelationReasoning(nodes, connect(nodes, depth), depth, started);
     }
 
+    private static String selectPriorScenario(String question, List<String> history) {
+        Set<String> references = new HashSet<>();
+        String topic = PREVIOUS.matcher(ANALYSIS.matcher(question).replaceAll(" ")).replaceAll(" ");
+        referenceWords(topic).filter(word -> !STOP.contains(word) && !REFERENCE_CUE.contains(word)
+                && !FollowUpTopicCarryoverHelper.isNonTopicToken(word)).forEach(references::add);
+        String selected = history.get(history.size() - 1);
+        int best = 0;
+        boolean ambiguous = false;
+        for (int index = history.size() - 1; index >= Math.max(0, history.size() - 12); index--) {
+            String input = history.get(index);
+            if (!isScenario(input)) continue;
+            Set<String> matching = new HashSet<>();
+            referenceWords(input).filter(references::contains).forEach(matching::add);
+            if (matching.size() > best) {
+                best = matching.size();
+                selected = input;
+                ambiguous = false;
+            } else if (best > 0 && matching.size() == best && !selected.equals(input)) {
+                ambiguous = true;
+            }
+        }
+        return ambiguous || (best == 0 && !references.isEmpty()) ? null : selected;
+    }
+
+    private static Stream<String> referenceWords(String text) {
+        return REFERENCE_WORD.matcher(normalize(text)).results()
+                .map(match -> FollowUpTopicCarryoverHelper.stripTrailingParticles(match.group()));
+    }
+
+    private static boolean isScenario(String input) {
+        return eligibleText(input) && SCENARIO.matcher(input).region(0, Math.min(input.length(), 120)).find();
+    }
+
     private static void addScenario(List<Node> nodes, String input, Origin origin, String prefix, int limit) {
-        if (input == null || input.length() > MAX_INPUT
-                || !SCENARIO.matcher(input.substring(0, Math.min(input.length(), 120))).find()) return;
+        if (!isScenario(input)) return;
         int count = 0;
         for (String part : input.split("(?<=[.!?])(?:\\s+|$)|\\R+")) {
             String premise = part.strip();

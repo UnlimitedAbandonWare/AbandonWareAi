@@ -8,12 +8,16 @@ It does not push, rewrite history, unstage foreign paths, or delete `.git`.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -28,7 +32,8 @@ INTENDED_REMOTE = "AbandonWareAi"
 INTENDED_REMOTE_URL = "https://github.com/UnlimitedAbandonWare/AbandonWareAi"
 ALLOWED_REMOTE_NAME = "origin"
 SCHEMA = "awx.conditional-local-git.v1"
-LOCK_MARKER_PREFIX = b"conditional-local-git:"  # commit_selected가 index.lock에 쓰는 소유 marker
+LOCK_MARKER_PREFIX = b"conditional-local-git:"
+LOCK_MARKER_VERSION = b"v2:"
 MARKER_LOCK_SETTLE_SECONDS = 1.0  # marker lock 회수 전 관찰 정착 창(진행 중 publish 노출용)
 DEFAULT_LOCK_WAIT_MS = 3000  # commit_selected index.lock 한시 대기 상한(ms); 0=즉시 실패
 LOCK_WAIT_POLL_SECONDS = 0.25  # index.lock 해제 재확인 폴링 간격
@@ -594,6 +599,30 @@ def index_sha256(directory: Path) -> str | None:
     return hashlib.sha256(index.read_bytes()).hexdigest() if index.exists() else None
 
 
+def _index_lock_owner_start(pid: int):
+    from agent_scope_lease import _process_start_ticks
+
+    return _process_start_ticks(pid)
+
+
+def _index_lock_host() -> str:
+    return hashlib.sha256(socket.gethostname().casefold().encode()).hexdigest()
+
+
+def _index_lock_marker(head, index_bytes, paths, task_id) -> bytes:
+    evidence = {"generation": uuid.uuid4().hex, "host": _index_lock_host(),
+                "pid": os.getpid(), "processStart": _index_lock_owner_start(os.getpid()),
+                "createdAtUtc": datetime.now(timezone.utc).isoformat(), "head": head,
+                "indexSha256": hashlib.sha256(index_bytes).hexdigest() if index_bytes is not None else None,
+                "operation": "selected-commit", "taskId": task_id, "targets": sorted(paths)}
+    return LOCK_MARKER_PREFIX + LOCK_MARKER_VERSION + json.dumps(evidence, sort_keys=True).encode()
+
+
+def _release_index_marker(lock: Path, marker: bytes) -> None:
+    if lock.exists() and lock.read_bytes() == marker:
+        lock.unlink()
+
+
 def git_stderr_tail(data: bytes, limit: int = 240) -> str:
     """git stderr 꼬리 redact 스니펫(진단 필드용). 미기록 외부 편집이 참조하는 이름."""
     return redact_snippet(data[-4096:] if data else b"", limit)
@@ -624,7 +653,7 @@ def _safe_inside_repo(repo: Path, target: Path) -> bool:
 
 def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
                     allow_noop: bool = False,
-                    untrack_ignored: bool = False) -> dict:
+                    untrack_ignored: bool = False, task_id: str | None = None) -> dict:
     """Commit an isolated candidate and publish only owned entries to the shared index.
 
     untrack_ignored=True replaces the worktree `add` with an index-only removal:
@@ -634,8 +663,6 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
     deletion cap and worktree bytes are never touched.
     """
     import tempfile
-    import time
-    import uuid
 
     def fail(reason: str, code: int = 4, **extra) -> dict:
         return {"ok": False, "exit": code, "reason": reason, **extra}
@@ -722,8 +749,9 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
 
     shared = directory / "index"
     lock = directory / "index.lock"
-    marker = ("conditional-local-git:" + uuid.uuid4().hex).encode()
+    marker = b""
     acquired = False
+    commit_attempted = False
     committed = None
     try:
         # [WHY 2026-11-01] gitopt-clg-lock-wait: 일시적 index.lock은
@@ -745,7 +773,7 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
         head_result = git(repo, ["rev-parse", "--verify", "HEAD"])
         old_head = text(head_result.stdout) if head_result.returncode == 0 else None
         foreign = {p: row for p, row in before.items() if p not in wanted}
-        with tempfile.TemporaryDirectory(prefix="awx-selected-commit-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="awx-selected-commit-", dir=directory) as tmp:
             candidate = Path(tmp) / "candidate-index"
             publication = Path(tmp) / "publication-index"
             run(["read-tree", old_head] if old_head else ["read-tree", "--empty"], candidate)
@@ -833,15 +861,19 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
             if {p: row for p, row in entries(publication).items() if p not in wanted} != foreign:
                 return fail("foreign-index-publication-drift")
             # Standard index lock: never remove a pre-existing lock or steal another writer.
+            marker = _index_lock_marker(old_head, original, wanted, task_id)
             with lock.open("xb") as owned_lock:
                 acquired = True
                 owned_lock.write(marker)
+                owned_lock.flush()
+                os.fsync(owned_lock.fileno())
             if (shared.read_bytes() if shared.exists() else None) != original or entries() != before:
                 return fail("shared-index-changed-before-commit")
             head_now = git(repo, ["rev-parse", "--verify", "HEAD"])
             if (text(head_now.stdout) if head_now.returncode == 0 else None) != old_head:
                 return fail("head-changed-before-commit")
             # [WHY 2026-10-25] BOM 제거본을 `-F -` stdin으로 넘긴다(do_commit과 동일).
+            commit_attempted = True
             run(["commit", "-F", "-"], candidate, message_text.encode("utf-8"))
             committed = text(run(["rev-parse", "HEAD"]))
             # Hooks remain enabled. A hook that unexpectedly changes the candidate is never hidden.
@@ -852,11 +884,10 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
                 return fail("head-parent-changed", commit=committed)
             if (shared.read_bytes() if shared.exists() else None) != original or lock.read_bytes() != marker:
                 return fail("shared-index-changed-after-commit", commit=committed)
-            with lock.open("wb") as owned_lock:
-                owned_lock.write(publication.read_bytes())
-                owned_lock.flush()
-                os.fsync(owned_lock.fileno())
-            os.replace(lock, shared)
+            with publication.open("rb+") as ready_index:
+                os.fsync(ready_index.fileno())
+            os.replace(publication, shared)
+            _release_index_marker(lock, marker)
             acquired = False
             after = entries()
             if {p: row for p, row in after.items() if p not in wanted} != foreign:
@@ -877,8 +908,81 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
                     errorType=type(error).__name__,
                     errorDetail=redact_snippet(str(error).encode("utf-8", "replace")))
     finally:
-        if acquired and lock.exists() and lock.read_bytes() == marker:
-            lock.unlink()  # This invocation's lock only; never a stale/foreign lock.
+        if acquired:
+            try:
+                # Keep evidence when HEAD may have advanced without index publication.
+                if not commit_attempted or (_current_index_head(repo) == old_head and
+                        index_sha256(directory) == (hashlib.sha256(original).hexdigest() if original is not None else None)):
+                    _release_index_marker(lock, marker)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+
+
+def _is_unsafe_reparse_or_link(path: Path) -> bool:
+    import stat as stat_mod
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return bool(stat_mod.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _arg_targets_other_repo(raw_arg: str, resolved_repo: Path) -> bool:
+    cleaned = raw_arg.strip('"').strip("'").strip()
+    if not cleaned:
+        return False
+    candidate = Path(cleaned)
+    if not candidate.is_absolute():
+        return False
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return resolved != resolved_repo and resolved_repo not in resolved.parents
+
+
+def _cmd_targets_other_repo(cmd: str, resolved_repo: Path) -> bool:
+    import shlex
+
+    try:
+        tokens = shlex.split(cmd, posix=False)
+    except ValueError:
+        return False
+    for idx, tok in enumerate(tokens):
+        stripped = tok.strip('"').strip("'")
+        clean = stripped.lower()
+        if stripped == "-C" and idx + 1 < len(tokens):
+            if _arg_targets_other_repo(tokens[idx + 1], resolved_repo):
+                return True
+        elif clean.startswith(("--git-dir=", "--work-tree=")):
+            if _arg_targets_other_repo(stripped.split("=", 1)[1], resolved_repo):
+                return True
+        elif clean in ("--git-dir", "--work-tree") and idx + 1 < len(tokens):
+            if _arg_targets_other_repo(tokens[idx + 1], resolved_repo):
+                return True
+    return False
+
+
+def _cmd_is_non_writer(cmd: str) -> bool:
+    import shlex
+
+    if "fsmonitor--daemon" in cmd:
+        return True
+    try:
+        tokens = [t.strip('"').strip("'") for t in shlex.split(cmd, posix=False)]
+    except ValueError:
+        return False
+    norm = normalize_argv(tokens)
+    if not norm:
+        return False
+    sub = norm[0].lower()
+    return sub in (READ_ONLY | {
+        "fsmonitor--daemon", "cat-file", "check-ignore", "for-each-ref",
+        "branch", "config", "describe", "symbolic-ref", "ls-remote",
+    })
 
 
 def git_writer_pids(repo: Path) -> set[int] | None:
@@ -901,12 +1005,25 @@ def git_writer_pids(repo: Path) -> set[int] | None:
     except ValueError:
         return None
     rows = data if isinstance(data, list) else ([data] if data else [])
-    target = str(repo.resolve()).lower()
+    resolved_repo = repo.resolve()
+    target = str(resolved_repo).lower()
+    is_canonical = resolved_repo == CANONICAL.resolve()
     pids: set[int] = set()
     for row in rows:
-        cmd = str(row.get("CommandLine") or "").lower().replace("/", "\\")
+        raw_cmd = str(row.get("CommandLine") or "")
+        cmd = raw_cmd.lower().replace("/", "\\")
+        if cmd and "fsmonitor--daemon" in cmd:
+            continue
         # An unreadable command line is treated as a possible writer (fail-safe).
-        if not cmd or target in cmd:
+        # On the canonical repo, a plain mutating `git commit` from cwd without `-C`
+        # is also treated as a possible writer unless scoped to another repo.
+        unscoped_canonical_writer = (
+            is_canonical
+            and bool(cmd)
+            and not _cmd_targets_other_repo(raw_cmd, resolved_repo)
+            and not _cmd_is_non_writer(cmd)
+        )
+        if not cmd or target in cmd or unscoped_canonical_writer:
             pid = row.get("ProcessId")
             if isinstance(pid, int):
                 pids.add(pid)
@@ -934,74 +1051,141 @@ def git_writers(repo: Path) -> int | None:
     return len(first & second)
 
 
-def clear_stale_lock(repo: Path, days: float, backup_dir: Path) -> dict:
-    """Move a proven-stale index.lock into backup_dir; preserve otherwise.
+def _current_index_head(repo: Path) -> str:
+    result = git(repo, ["rev-parse", "--verify", "HEAD"])
+    head = text(result.stdout)
+    if result.returncode or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        raise ValueError("index-head-unproven")
+    return head
 
-    회수 가능한 형태는 두 가지: 나이가 `days`를 넘은 0-byte lock, 그리고
-    본 도구의 `conditional-local-git:` marker를 담은 nonempty lock(작성자가
-    commit 도중 죽은 자가고아)으로 writer=0 + index 해시 안정이 확인된 경우.
-    그 외 nonempty lock은 기존대로 preserved.
-    """
-    import shutil
-    import time
 
+def _lock_result(reason: str, action: str = "preserved", **detail) -> dict:
+    return {"ok": action != "preserved", "exit": 4 if action == "preserved" else 0,
+            "action": action, "reason": reason, **detail}
+
+
+def _index_lock_snapshot(lock: Path):
+    import stat
+
+    first = lock.lstat()
+    if not stat.S_ISREG(first.st_mode) or getattr(first, "st_file_attributes", 0) & 0x400:
+        raise ValueError("unsafe-lock-path")
+    identity = (first.st_dev, first.st_ino, first.st_size, first.st_ctime_ns, first.st_mtime_ns)
+    if not first.st_ino:
+        raise ValueError("lock-file-identity-unproven")
+    with lock.open("rb") as stream:
+        data = stream.read(32769)
+        opened = os.fstat(stream.fileno())
+    if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_ctime_ns, opened.st_mtime_ns) != identity:
+        raise ValueError("lock-changed")
+    return identity, data
+
+
+def _recoverable_index_lock(repo: Path, directory: Path, *, empty_only=False):
+    lock = directory / "index.lock"
+    identity, data = _index_lock_snapshot(lock)
+    if not data:
+        raise ValueError("lock-owner-unproven")
+    if empty_only:
+        raise ValueError("lock-nonempty")
+    prefix = LOCK_MARKER_PREFIX + LOCK_MARKER_VERSION
+    if not data.startswith(prefix):
+        raise ValueError("lock-owner-unproven" if data.startswith(LOCK_MARKER_PREFIX) else "lock-nonempty")
+    try:
+        marker = json.loads(data[len(prefix):])
+    except (ValueError, UnicodeError):
+        raise ValueError("lock-owner-unproven") from None
+    if (not isinstance(marker, dict) or marker.get("operation") != "selected-commit"
+            or not re.fullmatch(r"[0-9a-f]{32}", str(marker.get("generation")))
+            or marker.get("host") != _index_lock_host() or type(marker.get("pid")) is not int
+            or not 0 < marker["pid"] < 2**32 or type(marker.get("processStart")) is not int
+            or marker["processStart"] <= 0):
+        raise ValueError("lock-owner-unproven")
+    observed = _index_lock_owner_start(marker["pid"])
+    if observed == marker["processStart"]:
+        raise ValueError("lock-owner-active")
+    if observed != "exited" and (type(observed) is not int or observed <= marker["processStart"]):
+        raise ValueError("lock-owner-unproven")
+    current_index = index_sha256(directory)
+    if _current_index_head(repo) != marker.get("head") or current_index != marker.get("indexSha256"):
+        raise ValueError("index-or-head-reconciliation-required")
+    return identity, data, current_index
+
+
+def assess_index_lock(repo: Path, directory: Path, *, empty_only=False) -> dict:
+    """Read-only decision, shared by the two recovery entry points."""
+    try:
+        _recoverable_index_lock(repo, directory, empty_only=empty_only)
+        writers = git_writers(repo)
+        if writers is None:
+            return _lock_result("writers-unobservable")
+        if writers:
+            return _lock_result("git-writer-active", writers=writers)
+        return _lock_result("self-orphaned-marker-lock", "would-clear")
+    except FileNotFoundError:
+        return _lock_result("no-lock", "absent")
+    except ValueError as error:
+        return _lock_result(str(error))
+    except OSError:
+        return _lock_result("lock-unreadable")
+
+
+@contextmanager
+def _index_recovery_mutex(directory: Path):
+    # The OS releases this lock if recovery is interrupted. The file may remain.
+    path = directory / "awx-index-recovery.mutex"
+    if _is_unsafe_reparse_or_link(path):
+        raise ValueError("unsafe-lock-path")
+    with path.open("a+b") as stream:
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def clear_stale_lock(repo: Path, days: float, backup_dir: Path, *, empty_only: bool = False) -> dict:
+    """Archive only an identity-bound, inactive managed lock. Age is advisory."""
     if not repo_allowed(repo):
-        return {"ok": False, "exit": 3, "action": "preserved", "reason": "repo-not-allowed"}
-    if git(repo, ["version"]).returncode != 0:
-        return {"ok": False, "exit": 3, "action": "preserved", "reason": "git-not-found"}
+        return _lock_result("repo-not-allowed")
     directory = git_dir(repo)
     if directory is None:
-        return {"ok": False, "exit": 3, "action": "preserved", "reason": "not-a-git-repo"}
+        return _lock_result("not-a-git-repo")
     lock = directory / "index.lock"
-    if not lock.exists():
-        return {"ok": True, "exit": 0, "action": "absent", "reason": "no-lock"}
-    stat = lock.stat()
-    marker = False
-    if stat.st_size != 0:
-        try:
-            with lock.open("rb") as handle:
-                head = handle.read(64)
-        except OSError:
-            return {"ok": False, "exit": 4, "action": "preserved", "reason": "lock-unreadable"}
-        if not head.startswith(LOCK_MARKER_PREFIX):
-            return {"ok": False, "exit": 4, "action": "preserved", "reason": "lock-nonempty"}
-        marker = True
-    age_seconds = time.time() - stat.st_mtime
-    if not marker and age_seconds < days * 86400:
-        return {"ok": False, "exit": 4, "action": "preserved", "reason": "lock-fresh",
-                "ageSeconds": int(age_seconds)}
-    writers = git_writers(repo)
-    if writers is None:
-        return {"ok": False, "exit": 4, "action": "preserved", "reason": "writers-unobservable"}
-    if writers:
-        return {"ok": False, "exit": 4, "action": "preserved", "reason": "git-writer-active",
-                "writers": writers}
-    index_before = index_sha256(directory)
-    if marker:
-        # 진행 중인 selected-commit은 이 lock으로 index를 republish한다.
-        # 정착 창 동안 index/lock 변화가 보이면 살아있는 writer로 간주해 보존.
-        time.sleep(MARKER_LOCK_SETTLE_SECONDS)
     try:
-        again = lock.stat()
+        decision = assess_index_lock(repo, directory, empty_only=empty_only)
+        if decision["action"] != "would-clear":
+            return decision
+        with _index_recovery_mutex(directory):
+            initial = _recoverable_index_lock(repo, directory, empty_only=empty_only)
+            time.sleep(MARKER_LOCK_SETTLE_SECONDS)
+            # An orphaned parent can leave a Git child running, such as commit hooks.
+            writers = git_writer_pids(repo)
+            if writers is None:
+                return _lock_result("writers-unobservable")
+            if writers:
+                return _lock_result("git-writer-active", writers=len(writers))
+            if any(_is_unsafe_reparse_or_link(p) for p in (backup_dir, *backup_dir.parents)):
+                return _lock_result("unsafe-backup-dir")
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            if backup_dir.stat().st_dev != initial[0][0]:
+                return _lock_result("backup-cross-volume")
+            if _recoverable_index_lock(repo, directory, empty_only=empty_only) != initial:
+                return _lock_result("lock-changed")
+            dest = backup_dir / f"index.lock.bak-{uuid.uuid4().hex}"
+            # Same-volume rename is the commit point. The archived marker is the receipt.
+            os.rename(lock, dest)
+        return _lock_result("self-orphaned-marker-lock-archived", "moved",
+                            backup=str(dest), indexUnchanged=True, indexSha256=initial[2])
+    except FileNotFoundError:
+        return _lock_result("lock-changed")
+    except ValueError as error:
+        return _lock_result(str(error))
     except OSError:
-        return {"ok": False, "exit": 4, "action": "preserved", "reason": "lock-vanished"}
-    if again.st_size != stat.st_size or again.st_mtime != stat.st_mtime:
-        return {"ok": False, "exit": 4, "action": "preserved", "reason": "lock-changed"}
-    if index_sha256(directory) != index_before:
-        return {"ok": False, "exit": 4, "action": "preserved", "reason": "index-changed"}
-    stamp = time.strftime("%Y%m%d", time.gmtime())
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    dest = backup_dir / f"index.lock.bak-{stamp}"
-    if dest.exists():
-        dest = backup_dir / f"index.lock.bak-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}"
-    try:
-        shutil.move(str(lock), str(dest))
-    except OSError:
-        return {"ok": False, "exit": 3, "action": "preserved", "reason": "move-failed"}
-    index_after = index_sha256(directory)
-    return {"ok": True, "exit": 0, "action": "moved",
-            "reason": "self-orphaned-marker-lock-archived" if marker else "stale-lock-archived",
-            "backup": str(dest), "indexUnchanged": index_before == index_after}
+        return _lock_result("recovery-busy-or-unavailable")
 
 
 def dry_run_summary(repo: Path, files: list[str]) -> int:

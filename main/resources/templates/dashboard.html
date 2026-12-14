@@ -187,6 +187,7 @@
       <a href="#failures">Failure Patterns</a>
       <a href="#models">Model Metrics</a>
       <a href="#matrix">9-Matrix</a>
+      <a href="#orchestration-eval">SOL×5 · Devin×20 Eval</a>
       <a href="#debug-ai">AI Debug Metrics</a>
       <a href="#diagnostics">Diagnostics</a>
       <a th:href="@{/chat-ui}" href="/chat-ui">Chat UI</a>
@@ -539,6 +540,96 @@
         <pre id="matrixJson">-</pre>
       </section>
     </div>
+
+    <section id="orchestration-eval" class="panel" style="margin-top:16px;" aria-label="SOL 6.2 x 5 and Devin x 20 Adaptive Evaluation">
+      <div class="section-title">
+        <h2>SOL 6.2 × 5 · Devin × 20 Adaptive Evaluation &amp; Orchestration</h2>
+        <span id="orchEvalBadge" class="badge">loading</span>
+      </div>
+      <p id="orchEvalEmpty" class="empty" style="display:none;">정량 평가 스냅샷을 불러오는 중입니다.</p>
+      <div id="orchEvalContent" class="grid" style="display:none;gap:14px;">
+        <div>
+          <div class="subsection-title"><h3>1. 성과 비교 (Combo A / B / C / D — Fixed v1 vs Adaptive v2.1)</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+              <tr>
+                <th>조합 (Combo)</th>
+                <th>고정 점수 (v1)</th>
+                <th>적응형 점수 (v2.1)</th>
+                <th>홀드아웃 수락률 (B~D 추정)</th>
+                <th>완료시간 (p50 / p90)</th>
+                <th>재작업률</th>
+                <th>표본 (n)</th>
+                <th>판정</th>
+              </tr>
+              </thead>
+              <tbody id="orchComboRows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="grid two-col">
+          <div>
+            <div class="subsection-title"><h3>2. 동적 점수·조건부 가중치 및 평가식 버전</h3></div>
+            <p id="orchFormulaMeta" class="mono" style="font-size:12px;color:var(--muted);margin-bottom:8px;">-</p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                <tr>
+                  <th>평가 축 (5 Axes)</th>
+                  <th>Fixed (v1)</th>
+                  <th>Adaptive (v2.1)</th>
+                  <th>Δ 가중치</th>
+                  <th>모의 평가 정규화 점수</th>
+                </tr>
+                </thead>
+                <tbody id="orchWeightRows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <div class="subsection-title"><h3>3. 오케스트레이션 흐름 &amp; 4. 동일 코호트 추세 분석</h3></div>
+            <pre id="orchFlowSummary" style="margin-bottom:10px;">-</pre>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                <tr>
+                  <th>코호트 구간</th>
+                  <th>표본 (n)</th>
+                  <th>검증 완료율</th>
+                  <th>소요시간 (p50 / p90)</th>
+                  <th>재작업률</th>
+                </tr>
+                </thead>
+                <tbody id="orchTrendRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="grid two-col">
+          <div>
+            <div class="subsection-title"><h3>5-A. 실험 기록 및 지식 분류 (Verified / Provisional / Rejected)</h3></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                <tr>
+                  <th>실험</th>
+                  <th>지식 범주</th>
+                  <th>검증 판정</th>
+                  <th>재검토 조건</th>
+                </tr>
+                </thead>
+                <tbody id="orchExperimentRows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <div class="subsection-title"><h3>5-B. 원본 실행 영수증 및 Trace Snapshot 연결</h3></div>
+            <div id="orchReceiptLinks"></div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <div class="grid two-col" style="margin-top:16px;">
       <section id="models" class="panel">
@@ -1124,5 +1215,6 @@
   });
   refresh();
 </script>
+<script src="/js/admin-orchestration-eval.js" defer></script>
 </body>
 </html>

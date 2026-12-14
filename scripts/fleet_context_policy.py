@@ -13,6 +13,9 @@ import devin_atif_telemetry as atif
 
 
 DEFAULT_COMPACT_TOKENS = 262_000
+ASTRA_COMPACT_TOKENS = 160_000
+ASTRA_CONSERVE_COMPACT_TOKENS = 144_000
+SOL_FULL_LOAD_COMPACT_TOKENS = 372_000
 SOL_OUTPUT_RESERVE = 128_000
 CATALOG_TTL = 900
 OBSERVATION_MAX_AGE = 120
@@ -50,6 +53,28 @@ def sol_compact_limit(model):
             # For an invalid or unusually small budget, let Codex use its model default.
             return None
     return DEFAULT_COMPACT_TOKENS
+
+
+def model_aware_compact_limit(model, *, full_load=False, stamina_tier="NORMAL"):
+    """Compute model-differential auto-compact limit (Astra <=160k vs SOL 6.2 full-load 372k)."""
+    slug = str(model or "").strip().lower()
+    if not slug:
+        return DEFAULT_COMPACT_TOKENS
+    if "astra" in slug:
+        return ASTRA_CONSERVE_COMPACT_TOKENS if str(stamina_tier).upper() in ("CONSERVE", "CRITICAL_STAMINA") else ASTRA_COMPACT_TOKENS
+    if full_load and ("-sol" in slug or slug in ("gpt-6.2-sol", "gpt-6.1-sol")):
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        catalog = read_object(root / "models_cache.json")
+        rows = catalog.get("models")
+        matches = [row for row in rows if isinstance(row, dict) and row.get("slug") == model] if isinstance(rows, list) else []
+        if len(matches) == 1:
+            entry = matches[0]
+            window = positive_tokens(entry.get("context_window"))
+            reserve = positive_tokens(entry.get("max_output_tokens")) or SOL_OUTPUT_RESERVE
+            if window and reserve < window:
+                return min(SOL_FULL_LOAD_COMPACT_TOKENS, window - reserve)
+        return SOL_FULL_LOAD_COMPACT_TOKENS
+    return sol_compact_limit(model)
 
 
 def read_object(path):

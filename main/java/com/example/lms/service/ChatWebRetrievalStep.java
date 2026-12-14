@@ -76,8 +76,10 @@ final class ChatWebRetrievalStep {
                     webSearchRetriever, optionalFallback);
             var results = applyFallback(request, primary.contents(), analyzeWebSearchRetriever, webSearchRetriever, optionalFallback);
             if (source == null) {
-                if (primary.reusedLitePrefetch() || request.approvedEvidence() != null
+                // A web-only prefetch replaces the index search, but may still need the publisher's own text.
+                if ((primary.reusedLitePrefetch() && !request.useWebOnly()) || request.approvedEvidence() != null
                         || request.hints() == null || !request.hints().isAllowWeb()
+                        || request.hints().isWebRateLimited() || WebSearchRetriever.hasTerminalProviderReceipt()
                         || request.lowBudget() || request.hints().isStrikeMode() || request.hints().isBypassMode()
                         || QueryRiskClassifier.classify(original, null) == RiskBand.HIGH
                         || !(webSearchRetriever instanceof WebSearchRetriever standard)) return results;
@@ -224,7 +226,19 @@ final class ChatWebRetrievalStep {
             fused = tmp;
         } else {
             TraceStore.inc("rag.dynamic.searchCalls");
-            fused = hybrid.retrieve(hasPlan ? queries : request.planned(), plateLimit, sessionIdLong, metaHints);
+            try {
+                fused = hybrid.retrieve(hasPlan ? queries : request.planned(), plateLimit, sessionIdLong, metaHints);
+            } catch (RuntimeException failure) {
+                com.example.lms.llm.TimedChatModelCaller.rethrowIfCancelledOrTerminal(failure);
+                var budget = SelfAskSearchBudget.current();
+                if (budget == null || budget.requested() != com.example.lms.domain.enums.ExecutionMode.SELF_ASK
+                        || prefetched.isEmpty() || WebSearchRetriever.hasTerminalProviderReceipt()) throw failure;
+                // Reuse only the request-bound base evidence. Ranking and verification still run downstream.
+                budget.fallbackToMatchedPrefetch();
+                TraceStore.put("retrieval.web.failedSoftly", true);
+                TraceStore.put("retrieval.web.matchedPrefetch.used", true);
+                return new PrimaryResult(prefetched, true);
+            }
         }
         if (approvedToolWebEvidence != null) return new PrimaryResult(fused, false);
         if (prefetched.isEmpty()) {
@@ -465,6 +479,10 @@ final class ChatWebRetrievalStep {
         }
 
         boolean terminalProviderReceipt = WebSearchRetriever.hasTerminalProviderReceipt();
+        if (terminalProviderReceipt && approvedToolWebEvidence == null && (fused == null || fused.isEmpty())
+                && hints != null && hints.isAllowWeb()) {
+            WebSearchRetriever.recordTerminalStopIfMissing();
+        }
         if (approvedToolWebEvidence == null
                 && !request.useWebOnly()
                 && !preLlmRetrievalBudgetLow && (fused == null || fused.isEmpty()) && hints != null && hints.isAllowWeb()
@@ -581,9 +599,7 @@ final class ChatWebRetrievalStep {
 
     private static boolean prefetchScopeMatches(Map<String, Object> metadata, String prefetchKey, String currentKey) {
         String key = "prefetch.web." + prefetchKey;
-        if (!metadata.containsKey(key)) {
-            return true;
-        }
+        // An absent stored scope is only compatible with an unscoped request.
         return canonicalScopeValues(metadata.get(key)).equals(canonicalScopeValues(metadata.get(currentKey)));
     }
 

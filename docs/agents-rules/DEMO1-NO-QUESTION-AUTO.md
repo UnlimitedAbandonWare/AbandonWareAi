@@ -33,3 +33,8 @@
 - D44: 지시서 절단·외부 브라우저/UI evidence 요청은 사용자 재전송을 기다리기 전에 workspace와 로컬 evidence를 먼저 검색한다. 명확한 독립 lane은 실행하고, 입력이 정말 없으면 `PARTIAL_INPUT`, 원격 리소스가 미확인이면 `REMOTE_RESOURCE_UNVERIFIED`로 해당 lane만 표시한다.
 - 한 lane이 막혀도 runnable independent lanes를 끝내기 전에 턴을 끝내지 않는다. continuation reason은 `CONTINUE_INDEPENDENT_LANES`로 기록하고, local/loopback proof는 승인된 대체 검증이 아닌 한 remote acceptance를 닫지 않는다.
 - secret reads, credential copying, security bypass, forged approvals, 테스트/단언 약화, 401/403/429 재시도는 질문으로 바꾸지 않고 실행하지 않는다. 해당 lane evidence에 사유와 resume condition만 남긴다.
+
+## 현행 재기동과 공급자 선택
+
+- 2026-12-13 기준 위 15분 유휴 창과 토큰 항목에는 [현행 진입 규칙](DEMO1-ENTRY-CARD.md#현행-진입-규칙)의 중앙 재기동 및 워커 요청 절차가 우선합니다. 독립 검증은 작업 소유의 빈 루프백 포트에서 실행하고 종료·포트 해제를 확인합니다.
+- 위 API 우선 순서는 [제품 모델 라우팅](../kb/api/API_ROUTING.md)에 적용합니다. 개발 에이전트는 [SWE21/SOL 비용 규칙](DEMO1-SWE21-SOL-ORCHESTRATION.md#route-selection-and-billing)에 따라 승인 범위와 계정 자격을 확인한 구독·OAuth·IDE/CLI·로컬 경로를 사용합니다. 유료·직접 API로 자동 전환할 수 없으며, 신규·초과 비용의 `ASK_ONCE`와 401/403/429 무재시도를 적용합니다. [Devin 사전 입장 검사](../../scripts/orch/devin_session_hub.py#L397)

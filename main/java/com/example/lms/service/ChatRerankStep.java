@@ -451,8 +451,8 @@ final class ChatRerankStep {
                 protectedLocators.add(key);
             }
             protectedRanks.add(rank);
-            if (protectedRanks.size() > cap) {
-                return prefix;
+            if (protectedRanks.size() == cap) {
+                break;
             }
         }
 

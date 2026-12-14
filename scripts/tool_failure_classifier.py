@@ -185,9 +185,15 @@ def audit_workspace(root: Path = REPO_ROOT) -> dict[str, Any]:
                 row = json.loads(ln)
             except ValueError:
                 continue
+            if not isinstance(row, dict):
+                continue
+            try:
+                code = int(row.get("exitCode", row.get("rc")))
+            except (TypeError, ValueError, OverflowError):
+                continue
             trace_total += 1
             by_action[str(row.get("action") or "unknown")] += 1
-            if int(row.get("rc") or 0) != 0:
+            if code != 0:
                 trace_nonzero += 1
 
     # 2. Fleet-progress false-success / stalled state audit across recent agy-campaigns

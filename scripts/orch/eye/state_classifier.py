@@ -163,21 +163,15 @@ def read_coordinator_readonly(repo_root: Path) -> dict[str, Any]:
 
 
 def _read_devin_sub_summary(tools_root: Path) -> dict[str, Any]:
-    sub_dir = tools_root / "devin-sub"
-    tick_doc: dict[str, Any] = {}
-    t_path = sub_dir / "tick-runtime.json"
-    if t_path.is_file():
-        try:
-            tick_doc = json.loads(t_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            tick_doc = {}
-    ticker_pid = int(tick_doc.get("pid") or 0)
-    ticker_ident = verify_process_identity(ticker_pid) if ticker_pid > 0 else {"alive": False, "status": "unbound"}
+    from scripts.env_session_ensure import _check_devin_sub_receipt
+
+    receipt = _check_devin_sub_receipt(tools_root)
     return {
-        "tickerPid": ticker_pid,
-        "tickerAlive": bool(ticker_ident.get("alive")),
-        "tickerStatus": ticker_ident.get("status"),
-        "startedAt": tick_doc.get("startedAt") or "",
+        "tickerPid": receipt.get("tickerPid", 0),
+        "tickerAlive": receipt.get("tickerProcessLive") is True,
+        "tickerStatus": receipt["status"],
+        "idleClean": receipt.get("detail") == "ticker-idle-clean",
+        "startedAt": receipt.get("startedAt") or "",
     }
 
 
@@ -439,7 +433,7 @@ def _build_directives(
         out.append({"action": "REROUTE_ELIGIBLE_TO_SOL_NO_429_RETRY", "reason": "provider_rate_limit_active"})
     if counts.get("UNRESPONSIVE", 0) > 0:
         out.append({"action": "COMPACT_HANDOFF_FRESH_SESSION", "reason": "confirmed_multi_sample_stall"})
-    if not devin_sub_info.get("tickerAlive"):
+    if not devin_sub_info.get("tickerAlive") and not devin_sub_info.get("idleClean"):
         out.append({"action": "CHECK_DEVIN_SUB_TICKER", "reason": "ticker_not_confirmed_alive"})
     if not out:
         out.append({"action": "NORMAL_PARALLEL_SUPERVISION", "reason": "healthy_common_observation"})

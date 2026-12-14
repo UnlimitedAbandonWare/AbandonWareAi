@@ -10,6 +10,55 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class FollowUpTopicCarryoverHelperTest {
     @Test
+    void priorExplanationPointsAtTheUserTopicAndAnEvidenceRequestStillNeedsSearch() {
+        String detail = "앞서 설명한 내용을 조금 더 자세히 알려주세요.";
+        String lookup = "추가적인 근거와 관련 자료를 찾아주세요.";
+        for (String query : List.of(detail, "이전에 설명한 부분을 구체적으로 설명해 줘.", lookup,
+                "추가 자료를 찾아줘.", "관련 정보를 추가로 찾아줘.", "근거를 더 검색해 주세요.")) {
+            assertTrue(FollowUpTopicCarryoverHelper.isFollowUpQuery(query), query);
+            assertFalse(FollowUpTopicCarryoverHelper.isPureElaboration(query), query);
+        }
+        var history = List.of("User: Atlas4j의 주요 특징은 무엇인가요?", "User: " + detail);
+        String topic = FollowUpTopicCarryoverHelper.extractTopicFromHistory(history.subList(0, 1), lookup);
+        assertNotNull(topic);
+        assertEquals(topic, FollowUpTopicCarryoverHelper.extractTopicFromHistory(history, lookup));
+        assertEquals(topic, FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                "관련 정보를 추가로 찾아줘.", null, history, null));
+        assertEquals(topic, FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                "관련 정보를 추가로 찾아줘.", "정보", history, null));
+        assertFalse(FollowUpTopicCarryoverHelper.isFollowUpQuery("새로운 주제로 위성 궤도를 설명해주세요."));
+        assertFalse(FollowUpTopicCarryoverHelper.isFollowUpQuery("추가적인 화성 탐사 자료를 찾아주세요."));
+        assertFalse(FollowUpTopicCarryoverHelper.isFollowUpQuery("화성 탐사 관련 정보를 추가로 찾아줘."));
+        assertTrue(FollowUpTopicCarryoverHelper.hasExplicitTopicShift(
+                "화성 탐사 관련 정보를 추가로 찾아줘.", topic));
+    }
+
+    @Test
+    void standaloneFacetAndIllustrationKeepThePreviousSubjectWithoutMaskingANewTopic() {
+        String detail = "관계식의 의미를 더 자세히 찾아줘.";
+        String example = "쉽게 예시를 들어 설명해 줘.";
+        assertTrue(FollowUpTopicCarryoverHelper.isFollowUpQuery(detail));
+        assertFalse(FollowUpTopicCarryoverHelper.isPureElaboration(detail));
+        var request = com.example.lms.dto.ChatRequestDto.builder()
+                .searchMode(com.example.lms.gptsearch.dto.SearchMode.AUTO)
+                .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO).useWebSearch(true).useRag(true);
+        assertFalse(ChatWorkflow.isPriorWebEvidenceRequest(request.message(detail).build()));
+        assertTrue(ChatWorkflow.isPriorWebEvidenceRequest(request.message(example).build()));
+        for (String command : List.of(example, "그 수식의 의미를 설명해 주세요", "예를 들어 쉽게 알려 줘")) {
+            assertTrue(FollowUpTopicCarryoverHelper.isPureElaboration(command), command);
+            assertTrue(FollowUpTopicCarryoverHelper.isFollowUpQuery(command), command);
+        }
+        for (String subject : List.of("에너지가 보존되는 관계식의 의미를 더 자세히 찾아줘.",
+                "통계학에서 쉽게 예시를 들어 설명해 줘.", "대신 블룸 필터의 예시를 들어 줘.")) {
+            assertFalse(FollowUpTopicCarryoverHelper.isPureElaboration(subject), subject);
+        }
+        var history = List.of("User: 하이젠베르크 불확정성 원리가 뭐야?", "User: " + detail);
+        String initial = FollowUpTopicCarryoverHelper.extractTopicFromHistory(history.subList(0, 1), example);
+        assertNotNull(initial);
+        assertEquals(initial, FollowUpTopicCarryoverHelper.extractTopicFromHistory(history, example));
+    }
+
+    @Test
     void aStandaloneUnderstandingAcknowledgementUsesOnlyTheLocalSocialPath() {
         var request = com.example.lms.dto.ChatRequestDto.builder().message("아, 그렇구나.").build();
         assertTrue(NoEvidenceChatFallback.isLocalSocialReplyRequest(request));

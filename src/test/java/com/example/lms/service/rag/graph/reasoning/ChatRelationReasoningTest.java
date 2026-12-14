@@ -35,6 +35,28 @@ class ChatRelationReasoningTest {
     }
 
     @Test
+    void returnsToTheNamedScenarioWithoutJoiningDistinctWorlds() {
+        String aster = "Hypothetical scenario. Aster started on 2026-11-19. Aster stopped on 2026-11-28.";
+        String beryl = "Hypothetical scenario. Beryl opened on 2026-11-01. Beryl closed on 2026-11-04.";
+        var selected = ChatRelationReasoning.build("Revisit Aster's previous causal relationship.",
+                List.of(aster, beryl), List.of());
+        assertThat(selected).isNotNull();
+        assertThat(selected.promptData()).contains("2026-11-19", "2026-11-28")
+                .doesNotContain("2026-11-01", "2026-11-04");
+    }
+
+    @Test
+    void resolvesKoreanNamesAcrossDifferentParticlesAndRejectsAnUnknownName() {
+        String premise = "가상 사건입니다. 민수가 2026-11-19 출발했습니다. 민수가 2026-11-28 도착했습니다.";
+        String later = "가상 사건입니다. 영희가 2026-11-01 출발했습니다. 영희가 2026-11-04 도착했습니다.";
+        var graph = ChatRelationReasoning.build("앞서 민수의 인과관계를 분석해 주세요.", List.of(premise, later), List.of());
+        assertThat(graph).isNotNull();
+        assertThat(graph.promptData()).contains("2026-11-19", "2026-11-28").doesNotContain("2026-11-01");
+        assertThat(ChatRelationReasoning.build("앞서 철수의 인과관계를 분석해 주세요.", List.of(premise, later), List.of()))
+                .isNull();
+    }
+
+    @Test
     void exactCopiesDoNotCorroborateAndOrdinaryExactQuestionsStayOff() {
         var first = passage("W1", "https://example.com/release", "The release required compatibility validation.");
         var mirror = passage("W2", "https://mirror.example.org/credit", first.text());

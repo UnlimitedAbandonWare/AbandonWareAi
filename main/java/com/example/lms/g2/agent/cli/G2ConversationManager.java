@@ -171,7 +171,9 @@ public final class G2ConversationManager implements AutoCloseable {
                     record(turn, id, "BREAKER_OPEN", null, deadline);
                 record(turn, id, released.memoryEligible() ? "OK" : "FALLBACK", null, deadline);
                 if (deadline.remaining() <= 0) throw failure(BackendFailure.Kind.TIMEOUT);
-                if (released.memoryEligible()) memory.commit(turn.sessionKey(), memoryEpoch, turn.question(), released.content());
+                if (released.memoryEligible()) {
+                    memory.commit(turn.sessionKey(), memoryEpoch, turn.question(), answer.recallContent());
+                }
                 return released;
             } catch (BackendFailure failed) {
                 record(turn, id, "FAIL", failed, deadline);

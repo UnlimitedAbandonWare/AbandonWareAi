@@ -145,6 +145,11 @@ REWARD_BUDGET_PIVOT_RE = re.compile(
     r"(?:보상.{0,12}시간\s*예산|한계\s*효용.{0,12}(?:피벗|전환|판단)|반복\s*실패.{0,14}예산\s*(?:확대|과투입)|매몰\s*비용.{0,12}(?:전환|피벗|차단))",
     re.I,
 )
+GIT_AUTOCOMMIT_RE = re.compile(
+    r"\b(?:git[_ -]?auto[_ -]?commit(?:_risk|_orchestrator)?|AWX-DailyGitAutoCommit|pre_high_risk_backup)\b|"
+    r"(?:조건부\s*자동\s*커밋|지능형\s*자동\s*커밋|위험도.{0,14}자동\s*커밋)",
+    re.I,
+)
 SOURCE_EDIT_RE = re.compile(
     r"\b(?:patch|implement|fix|refactor|edit|modify|update)\b|"
     r"(?:소스|코드|함수|클래스|버그|기능).{0,18}(?:수정|패치|구현|개선|고쳐|변경)",
@@ -396,7 +401,7 @@ def map_focused_verification(root: Path, paths: list[str]) -> list[str]:
     return deduped[:3]
 
 
-def _select_agent_lane(text: str, paths: list[str]) -> dict[str, str]:
+def _select_agent_lane(text: str, paths: list[str], *, model_profile: str | None = None) -> dict[str, str]:
     """Classify optimal execution lane across Antigravity Direct, Codex Sub-Dealer, SOL 6.2, and Devin Free."""
     try:
         import subagent_router as sr
@@ -410,6 +415,25 @@ def _select_agent_lane(text: str, paths: list[str]) -> dict[str, str]:
         r"(?:데빈|devin)\s*(?:x\s*)?(?:1\d|20|[5-9])\s*(?:개|workers?|\b)|멀티\s*웨이브|multi[\s-]*wave|전체\s*생태계|대규모\s*병렬",
         text, re.I,
     ))
+    prof = str(model_profile or "").strip().upper()
+    if prof == "HYDROGEN_ORCHESTRATOR":
+        if multi_wave:
+            return {
+                "owner": "hydrogen-orchestrator",
+                "lane": "hydrogen-orch(summary) + sol62x5 + devin<=20",
+                "reason": "hydrogen_orchestrator_multi_wave_delegation",
+            }
+        if complex_hit or protected_hit:
+            return {
+                "owner": "hydrogen-orchestrator -> sol-6.2",
+                "lane": "sol62(analysis/design/verify) + devin(exec)",
+                "reason": "hydrogen_delegate_hard_analysis_to_sol62",
+            }
+        return {
+            "owner": "hydrogen-orchestrator -> devin",
+            "lane": "devin(explore/impl/test) + compact-packet",
+            "reason": "hydrogen_minimize_direct_compute_delegate_devin",
+        }
     if multi_wave:
         return {
             "owner": "agy-main-orchestrator",
@@ -433,6 +457,12 @@ def _select_agent_lane(text: str, paths: list[str]) -> dict[str, str]:
             "owner": "codex-subdealer",
             "lane": "codex-desktop-surgical(<1.6KB brief)",
             "reason": "localized_product_java_patch",
+        }
+    if prof == "CARBON_ACTIVE_DEV":
+        return {
+            "owner": "carbon-active-dev",
+            "lane": "carbon(direct-analysis-dev) + parallel-sol-devin",
+            "reason": "carbon_active_direct_dev",
         }
     return {
         "owner": "direct-local",
@@ -499,6 +529,7 @@ def evaluate_trigger(
     client: str = "agy",
     check_env: bool = False,
     env: dict[str, str] | None = None,
+    model_profile: str | None = None,
 ) -> dict[str, Any]:
     """Execute the 7-step decision pipeline and return a structured redacted trigger plan."""
     t0 = time.perf_counter()
@@ -631,7 +662,7 @@ def evaluate_trigger(
         primary_skill = primary_skill or "rag-evidence-tracer"
         commands.append("python -B scripts/chat_trace_ndjson_analyzer.py --help")
 
-    lane = _select_agent_lane(clean, paths)
+    lane = _select_agent_lane(clean, paths, model_profile=model_profile)
     agent_fail_text = _HYPOTHETICAL_AGENT_CLAUSE_RE.sub(" ", clean)
     if AGENT_FAIL_RE.search(agent_fail_text):
         scenarios.append("agent_failure_rebalance")
@@ -644,6 +675,12 @@ def evaluate_trigger(
         commands.append("python -B scripts/deadline_scope_guard.py --json")
         if primary_skill in ("", "demo1-vibe-max-agency", "demo1-cross-subsystem-guard"):
             primary_skill = "demo1-reward-time-budget-pivot"
+
+    if GIT_AUTOCOMMIT_RE.search(clean):
+        scenarios.append("conditional_auto_commit")
+        commands.append("python -B scripts/git_cycle_health.py --json")
+        if primary_skill in ("", "demo1-vibe-max-agency", "demo1-cross-subsystem-guard", "demo1-devin-directive-loop"):
+            primary_skill = "demo1-conditional-auto-commit"
 
     if CONTINUITY_RE.search(clean):
         scenarios.append("session_continuity_handoff")
@@ -699,7 +736,7 @@ def evaluate_trigger(
         ),
         "overdriveClampMode": "CONDITIONAL_ON_SPARSE_OR_SKEW" if high_conflict_or_risk else "BYPASS_NORMAL_POOL",
     }
-    if lane["owner"] == "agy-main-orchestrator":
+    if lane["owner"] in ("agy-main-orchestrator", "hydrogen-orchestrator"):
         if "multi_wave_campaign" not in scenarios:
             scenarios.insert(0, "multi_wave_campaign")
         if primary_skill in (

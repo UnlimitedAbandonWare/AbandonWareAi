@@ -19,6 +19,7 @@ for bounded closed-loop self-correction without spawning background daemons or m
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -26,6 +27,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -35,6 +37,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 SCHEMA = "awx.ecosystem-synergy-quantifier.v1"
+CODEX_HISTORICAL_BASELINE = "codex_friction_baseline_20261206.json"
+AGY_HISTORICAL_BASELINE = "agy_patterns_baseline_20261206.json"
 
 DISPOSITION_TIERS = (
     "CORE_KEEP_ENHANCE",
@@ -113,26 +117,38 @@ def _read_latest_session_json(
     evidence_dir: Path, preferred_name: str, glob_pat: str
 ) -> tuple[dict[str, Any], str]:
     pref_path = evidence_dir / preferred_name
-    if pref_path.exists():
-        preferred, reason = _read_json_with_reason(pref_path)
-        if reason == "ok" and _is_valid_session_baseline(preferred):
-            return preferred, "preferred_ok"
-        return {}, f"preferred_{reason if reason != 'ok' else 'invalid_schema'}"
-    if evidence_dir.is_dir():
-        sized: list[tuple[int, Path]] = []
-        for p in evidence_dir.glob(glob_pat):
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if p.is_file():
-                sized.append((st.st_mtime_ns, p))
-        sized.sort(key=lambda item: item[0], reverse=True)
-        for _, cand in sized:
-            parsed, reason = _read_json_with_reason(cand)
-            if reason == "ok" and _is_valid_session_baseline(parsed):
-                return parsed, f"fallback_ok:{cand.name}"
-    return {}, "not_observed"
+    selected: dict[str, Any] = {}
+    newest: tuple[float, str] | None = None
+    preferred_failure = "not_observed"
+    for candidate in dict.fromkeys((pref_path, *evidence_dir.glob(glob_pat))):
+        parsed, reason = _read_json_with_reason(candidate)
+        if reason == "ok" and not _is_valid_session_baseline(parsed):
+            reason = "invalid_schema"
+        if reason != "ok":
+            if candidate == pref_path and reason != "missing":
+                preferred_failure = f"preferred_{reason}"
+            continue
+        try:
+            key = (_session_evidence_time(parsed, candidate), candidate.name)
+        except OSError:
+            continue
+        if newest is None or key > newest:
+            selected, newest = parsed, key
+    if newest is None:
+        return {}, preferred_failure
+    return selected, "preferred_ok" if newest[1] == preferred_name else f"latest_ok:{newest[1]}"
+
+
+def _session_evidence_time(doc: dict[str, Any], path: Path) -> float:
+    generated = doc.get("generatedAtUtc")
+    if isinstance(generated, str):
+        try:
+            observed = datetime.fromisoformat(generated.replace("Z", "+00:00"))
+            if observed.utcoffset() is not None:
+                return observed.timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return path.stat().st_mtime
 
 
 def score_tool_catalog(
@@ -146,6 +162,7 @@ def score_tool_catalog(
     codex_raw_sr = _as_dict(codex_base.get("toolOutcomes")).get("successRate")
     agy_success = _valid_rate(agy_raw_sr)
     codex_success = _valid_rate(codex_raw_sr)
+    agy_sr_label = f"{round(agy_success * 100, 2)}%" if agy_success is not None else "NOT_OBSERVED"
     codex_sr_label = f"{round(codex_success * 100, 2)}%" if codex_success is not None else "NOT_OBSERVED"
 
     catalog = [
@@ -153,7 +170,7 @@ def score_tool_catalog(
             "name": "agy_fleet MCP + agy_continuous_engine.py",
             "category": "MCP / Main Orchestrator",
             "disposition": "CORE_KEEP_ENHANCE",
-            "evidence": f"AGY call_mcp_tool={agy_mcp_calls} (99.1% done), 42 unit tests, <1.4KB cockpit wire cap",
+            "evidence": f"AGY call_mcp_tool={agy_mcp_calls} (observed tool successRate={agy_sr_label}), <1.4KB cockpit wire cap",
             "scores": {
                 "frequency_practicality": 14,
                 "task_completion_performance": 19,
@@ -426,10 +443,10 @@ def generate_quantification_report(root: Path = REPO_ROOT) -> dict[str, Any]:
     t0 = time.perf_counter()
     ev_dir = root / "var" / "session-evidence"
     codex_base, codex_status = _read_latest_session_json(
-        ev_dir, "codex_friction_baseline_20261206.json", "codex_friction*.json"
+        ev_dir, CODEX_HISTORICAL_BASELINE, "codex_friction*.json"
     )
     agy_base, agy_status = _read_latest_session_json(
-        ev_dir, "agy_patterns_baseline_20261206.json", "agy_patterns*.json"
+        ev_dir, AGY_HISTORICAL_BASELINE, "agy_patterns*.json"
     )
     selfimp_meas = _as_dict(_read_json(root / "var" / "selfimprove" / "measure_signals.json"))
 
@@ -444,12 +461,32 @@ def generate_quantification_report(root: Path = REPO_ROOT) -> dict[str, Any]:
     for row in scored:
         by_tier.setdefault(row["disposition"], []).append(row["name"])
 
+    adaptive_dual: dict[str, Any] = {"available": False}
+    eval_snap = _read_json(root / "var" / "orch-eval" / "latest-adaptive-eval.json")
+    if (
+        isinstance(eval_snap, dict)
+        and eval_snap.get("available") is True
+        and eval_snap.get("schema") == "awx.orch.adaptive-quant-eval.v1"
+    ):
+        adaptive_dual = {
+            "available": True,
+            "schema": eval_snap.get("schema"),
+            "evidenceMode": eval_snap.get("evidenceMode"),
+            "activeFormula": eval_snap.get("activeFormula"),
+            "cohortSummary": eval_snap.get("cohortSummary"),
+            "observedCohortEvidence": eval_snap.get("observedCohortEvidence"),
+            "comboComparisonTable": eval_snap.get("comboComparisonTable"),
+        }
+
     return {
         "schema": SCHEMA,
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "rubricMethodNote": "toolScores100Pt preserves legacy v1 fixed architectural rubric for backward compatibility; dynamic outcome-based dual scores live in adaptiveDualEvaluation.",
+        "adaptiveDualEvaluation": adaptive_dual,
         "observedBaselines": {
             "codexDesktop": {
                 "readStatus": codex_status,
+                "historicalBaselineFile": CODEX_HISTORICAL_BASELINE,
                 "selectedFiles": _as_int(_as_dict(codex_base.get("window")).get("selectedFiles")),
                 "eligibleFiles": _as_int(_as_dict(codex_base.get("window")).get("eligibleFiles")),
                 "decidedCalls": _as_int(_as_dict(codex_base.get("toolOutcomes")).get("decided")),
@@ -460,6 +497,7 @@ def generate_quantification_report(root: Path = REPO_ROOT) -> dict[str, Any]:
             },
             "antigravityDesktop": {
                 "readStatus": agy_status,
+                "historicalBaselineFile": AGY_HISTORICAL_BASELINE,
                 "selectedFiles": _as_int(agy_base.get("selected")),
                 "registeredMarksBefore": _as_int(agy_base.get("markFiles")),
                 "recentBrainTranscripts": _as_int(agy_base.get("brainRecentTranscripts")),
@@ -484,6 +522,33 @@ def generate_quantification_report(root: Path = REPO_ROOT) -> dict[str, Any]:
     }
 
 
+def _publish_report(path: Path, content: str) -> None:
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            staged = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.replace(staged, path)
+        except PermissionError as exc:
+            # Windows can briefly deny a replacement while another writer publishes.
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(0.02)
+            os.replace(staged, path)
+        staged = None
+    finally:
+        if staged is not None:
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -506,8 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     rep = generate_quantification_report(root)
     txt = json.dumps(rep, ensure_ascii=False, indent=2)
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(txt + "\n", encoding="utf-8")
+        _publish_report(args.out, txt + "\n")
     print(txt)
     return 0
 

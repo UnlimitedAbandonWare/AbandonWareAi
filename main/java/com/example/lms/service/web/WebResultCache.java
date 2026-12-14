@@ -1,9 +1,9 @@
 package com.example.lms.service.web;
 
+import java.nio.ByteBuffer;
 import java.text.Normalizer;
 import java.time.Duration;
 import java.time.Instant;
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
@@ -22,13 +22,14 @@ public interface WebResultCache {
                 : Normalizer.normalize(query, Normalizer.Form.NFC)
                 .trim()
                 .replaceAll("\\s+", " ");
-        StringBuilder sb = new StringBuilder(normalizedQuery);
+        StringBuilder sb = new StringBuilder();
+        sb.append(normalizedQuery.length()).append(':').append(normalizedQuery);
         if (qualifiers != null) {
             for (String qualifier : qualifiers) {
                 if (qualifier != null) {
                     String trimmed = Normalizer.normalize(qualifier, Normalizer.Form.NFC).trim();
                     if (!trimmed.isEmpty()) {
-                        sb.append('\u001f').append(trimmed);
+                        sb.append('\u001f').append(trimmed.length()).append(':').append(trimmed);
                     }
                 }
             }
@@ -78,10 +79,15 @@ public interface WebResultCache {
         }
 
         String key(String requestIdentity) {
-            String material = ownerHash + "\n" + sessionId + "\n" + graphScope + "\n" + docVersion
-                    + "\n" + requestIdentity;
-            return "web-result:v2:" + org.apache.commons.codec.digest.DigestUtils
-                    .sha256Hex(material.getBytes(StandardCharsets.UTF_8));
+            String safeIdentity = requestIdentity == null ? "" : requestIdentity;
+            String material = ownerHash + "\n" + sessionId + "\n"
+                    + graphScope.length() + ":" + graphScope + "\n"
+                    + docVersion.length() + ":" + docVersion + "\n"
+                    + safeIdentity.length() + ":" + safeIdentity;
+            // Keep the v2 big-endian layout without replacing unpaired surrogates with U+FFFD.
+            ByteBuffer bytes = ByteBuffer.allocate(Math.multiplyExact(material.length(), Character.BYTES));
+            bytes.asCharBuffer().put(material);
+            return "web-result:v2:" + org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes.array());
         }
     }
 

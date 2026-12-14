@@ -27,6 +27,42 @@ DEFAULT_HYBRID_PROFILE: dict[str, Any] = {
     "solRange": (2, 5),
     "reserveVerifierSlots": 1,
 }
+
+
+def build_campaign_hybrid_profile(
+    *,
+    sol_total: int = 5,
+    devin_max: int = 20,
+    reserve_verifier_slots: int = 1,
+    allow_expanded_sol_pool: bool = False,
+) -> dict[str, Any]:
+    """Build an explicit campaign profile enabling SOL 6.2 x 5 (or <=20 when allow_expanded_sol_pool=True) & Devin."""
+    sol_ceiling = 20 if allow_expanded_sol_pool else 5
+    s_cap = max(2, min(sol_ceiling, int(sol_total)))
+    d_cap = max(1, min(20, int(devin_max)))
+    return {
+        **DEFAULT_HYBRID_PROFILE,
+        "campaignSolOverride": True,
+        "allowExpandedSolPool": bool(allow_expanded_sol_pool),
+        "solRange": (2, s_cap),
+        "devinRange": (min(10, d_cap), d_cap),
+        "reserveVerifierSlots": max(1, min(s_cap - 1, int(reserve_verifier_slots))),
+    }
+
+
+def build_codex_sol20_hybrid_profile(
+    *,
+    sol_total: int = 20,
+    devin_max: int = 5,
+    reserve_verifier_slots: int = 2,
+) -> dict[str, Any]:
+    """Build explicit Codex Desktop SOL 6.2 <=20 + Devin <=5 dynamic orchestration profile."""
+    return build_campaign_hybrid_profile(
+        sol_total=sol_total,
+        devin_max=devin_max,
+        reserve_verifier_slots=reserve_verifier_slots,
+        allow_expanded_sol_pool=True,
+    )
 _PROTECTED_RE = re.compile(
     r"(?:safe_service_port_ctl|central_exec_coordinator|chat_patch_verify_cycle|"
     r"var/central-coord|run/g2-runtime|chatservice\.java|chatapicontroller\.java)",
@@ -45,7 +81,7 @@ def _pool_mode_and_demand(
     elif devin_admit >= devin_min and c_state == "CLOSED":
         demand_workers = min(max(1, sol_min - reserve), max(1, n_fb)) if n_crit <= 1 else min(2, max_sol_workers)
     elif devin_admit > 0 or c_state == "HALF_OPEN":
-        demand_workers = min(3, max(1, n_fb))
+        demand_workers = max_sol_workers if (n_fb >= 4 and n_crit >= 2) else min(3, max(1, n_fb))
     else:
         demand_workers = max_sol_workers if (n_fb >= 3 or n_crit >= 2) else min(3, max(1, n_fb))
     ramp_stage = int((devin_circuit or {}).get("rampStage") or 20)
@@ -70,8 +106,9 @@ def compute_hybrid_pool_plan(
     """Compute fluid Devin (10..20) and SOL 6.2 (2..5) capacity allocation."""
     prof = {**DEFAULT_HYBRID_PROFILE, **(profile or {})}
     raw_smin, raw_smax = prof["solRange"]
-    sol_min = max(1, min(5, int(raw_smin)))
-    sol_max = max(sol_min, min(5, int(raw_smax)))
+    sol_ceiling = 20 if prof.get("allowExpandedSolPool") is True else 5
+    sol_min = max(1, min(sol_ceiling, int(raw_smin)))
+    sol_max = max(sol_min, min(sol_ceiling, int(raw_smax)))
     standing_cap = max(1, min(2, int(prof.get("standingSolTotal") or 2)))
     eff_sol_max = sol_max if prof.get("campaignSolOverride") is True else min(sol_max, standing_cap)
     reserve = max(1, min(max(2, eff_sol_max) - 1, int(prof["reserveVerifierSlots"])))

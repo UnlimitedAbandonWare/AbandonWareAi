@@ -26,6 +26,7 @@ python -B scripts\codex_turn_start_cli.py --ask "<작업 한 줄>" --for-codemod
 - `ctxPack.check`: `FRESH`(재사용) · `STALE`/`MISSING`(`--refresh-if-stale` 또는 `--write`) · `UNKNOWN`(`python -B scripts/build_codex_context_pack.py --digest`로 상태 먼저 판정).
 - `diet=` 토큰 다이어트 힌트가 다음 행동(쿨다운 라우팅, `devin_sub_wait`, `--write`, `--digest`, batch read)을 이미 제시 — 그대로 따른다.
 - `spring=` 행이 출력되면 Spring/Gradle/포트 사이클 작업으로 감지된 것이므로 `--help` 재탐색 없이 `python -B scripts\codex_triage_cli.py spring <plan|freshness|port-owner|diagnose|cycle-dry-run>` 통합 명령을 바로 사용한다.
+- `stamina:` / `modelStamina` 행은 활성 모델(`gpt-6.3-astra` 지휘·위임/동적 스태미나 vs `gpt-6.2-sol` 풀로드 vs 미식별 추정 금지)을 자동 반영한다. `SessionStart` 및 `UserPromptSubmit` 훅이 매 턴 1197B 예산 내에서 이를 갱신한다(`scripts/codex_model_stamina_policy.py`).
 - `targetDecision.allowed=false`면 `agent_scope_lease.py check --path <t>`로 autoflow 계획 확인 후 claim 명시 실행.
 - 기본 실행(`--check-live` 미지정)은 `cockpit.chat.status=not-run`으로 HTTP GET 프로브를 건너뛰며, `--check-live` 지정 시에만 `preflight`가 단일 HTTP GET을 수행한다.
 

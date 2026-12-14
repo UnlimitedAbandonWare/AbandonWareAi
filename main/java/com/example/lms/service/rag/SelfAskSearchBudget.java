@@ -2,6 +2,7 @@ package com.example.lms.service.rag;
 
 import ai.abandonware.nova.orch.ecosystem.EcosystemBufferPool;
 import com.example.lms.domain.enums.ExecutionMode;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.nlp.KoreanQueryNormalizer;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.search.TraceStore;
@@ -21,9 +22,18 @@ public final class SelfAskSearchBudget {
             "what", "who", "when", "why", "how", "which", "between", "relationship", "compare", "versus",
             "evidence", "source", "sources", "official", "recent", "current", "latest", "today",
             "관계", "구분", "근거", "출처", "공식");
+    private static final Set<String> DEFINITION_CUES = Set.of(
+            "define", "definition", "meaning", "explain", "describe", "principle", "concept", "works",
+            "mechanism", "work", "does", "do", "are", "작동", "동작", "작동원리", "동작원리",
+            "개념", "정의", "뜻", "의미", "원리", "뭐야", "뭐냐", "뭔가요", "무엇", "쉽게", "간단히",
+            "설명", "설명해", "설명해줘", "설명해주세요", "알려줘", "알려주세요");
     private final AtomicInteger left;
     private final ExecutionMode requested;
     private final Set<String> queryHashes = new HashSet<>();
+    private final Set<String> expansionHashes = new HashSet<>();
+    private String nativeBaseHash;
+    private boolean expansionObserved;
+    private boolean basePrefetchFallback;
     private final Map<String, String> queryAliases = new HashMap<>();
     private int httpAttempts;
     private boolean expansionAllowed;
@@ -77,6 +87,21 @@ public final class SelfAskSearchBudget {
     }
     public boolean tryQuery(String query) { return admitQuery(query, TraceStore.context()); }
 
+    /** A reserved logical query can still be dispatched after all query slots are filled. */
+    public synchronized boolean hasNativeLookupRoom(String query) {
+        return httpAttempts < 6 && (requested == ExecutionMode.STRIKE || hasDistinctExpansionRoom()
+                || (query != null && !query.isBlank() && queryHashes.contains(logicalQueryHash(query))));
+    }
+
+    public synchronized boolean isReservedExpansion(String query) {
+        return query != null && !query.isBlank() && expansionHashes.contains(logicalQueryHash(query));
+    }
+
+    private String logicalQueryHash(String query) {
+        String hash = queryHash(query);
+        return queryAliases.getOrDefault(hash, hash);
+    }
+
     public synchronized boolean hasDistinctExpansionRoom() {
         return requested != null && requested != ExecutionMode.STRIKE && httpAttempts < 6 && queryHashes.size() < 3;
     }
@@ -86,7 +111,11 @@ public final class SelfAskSearchBudget {
         if (!hasDistinctExpansionRoom() || original == null || query == null || query.isBlank()) return false;
         String hash = queryAliases.getOrDefault(queryHash(query), queryHash(query));
         if (hash.equals(queryHash(original)) || queryHashes.contains(hash)) return false;
-        return allowExpansion("evidence-gap") && admitQuery(query, TraceStore.context());
+        if (!allowExpansion("evidence-gap")) return false;
+        if (nativeBaseHash == null) nativeBaseHash = logicalQueryHash(original);
+        if (!admitQuery(query, TraceStore.context())) return false;
+        expansionHashes.add(hash);
+        return true;
     }
 
     /** Admit two new, independent directions together within the current question's envelope. */
@@ -102,6 +131,8 @@ public final class SelfAskSearchBudget {
         if (!"user-self-ask".equals(reason)) reason = "evidence-gap";
         queryHashes.add(first);
         queryHashes.add(second);
+        expansionHashes.add(first);
+        expansionHashes.add(second);
         publish(TraceStore.context());
         return true;
     }
@@ -111,11 +142,14 @@ public final class SelfAskSearchBudget {
         if (queryHashes.contains(hash)) return true;
         int limit = expansionAllowed && requested != ExecutionMode.STRIKE ? 3 : 1;
         if (queryHashes.size() >= limit) return false;
+        // Explicit branches can be planned before the first ordinary (base) lookup.
+        if (queryHashes.size() > expansionHashes.size()) expansionHashes.add(hash);
+        else if (nativeBaseHash == null) nativeBaseHash = hash;
         queryHashes.add(hash);
         publish(context);
         return true;
     }
-    private static String queryHash(String query) {
+    public static String queryHash(String query) {
         return SafeRedactor.hashValue(query.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT));
     }
     /** Adapter normalization is a representation of one logical query, not an expansion. */
@@ -144,17 +178,40 @@ public final class SelfAskSearchBudget {
                 return false;
             }
             budget.httpAttempts++;
+            budget.observeLookup(query);
             budget.publish(context);
             return true;
         }
     }
+    private void observeLookup(String query) {
+        String hash = queryHash(query);
+        expansionObserved |= expansionHashes.contains(queryAliases.getOrDefault(hash, hash));
+    }
+
+    /** Native search emits a completion event, not a provider HTTP reservation. */
+    public synchronized void observeNativeLookup(String planned, String executedHash) {
+        if (planned == null || planned.isBlank() || executedHash == null || executedHash.isBlank()) return;
+        // The native tool may rewrite a task. Repeating the base query is not an expansion.
+        String actual = queryAliases.getOrDefault(executedHash, executedHash);
+        if (actual.equals(nativeBaseHash)
+                || (queryHashes.contains(actual) && !expansionHashes.contains(actual))) return;
+        observeLookup(planned);
+        publish(TraceStore.context());
+    }
+
+    public synchronized void fallbackToMatchedPrefetch() {
+        basePrefetchFallback = true;
+        publish(TraceStore.context());
+    }
+
     private synchronized void publish(Map<String, Object> context) {
         context.put("executionMode.requested", requested.name());
-        context.put("executionMode.effective", requested == ExecutionMode.STRIKE ? "STRIKE" : queryHashes.size() > 1 ? "SELF_ASK" : "AUTO");
-        context.put("executionMode.reason", reason);
+        context.put("executionMode.effective", requested == ExecutionMode.STRIKE ? "STRIKE"
+                : expansionObserved && !basePrefetchFallback ? "SELF_ASK" : "AUTO");
+        context.put("executionMode.reason", basePrefetchFallback ? "hybrid-failed-prefetch" : reason);
         context.put("executionMode.queryCount", queryHashes.size());
         context.put("executionMode.httpAttempts", httpAttempts);
-        context.put("executionMode.expanded", queryHashes.size() > 1);
+        context.put("executionMode.expanded", expansionObserved);
         context.put("executionMode.expansionAllowed", expansionAllowed);
     }
 
@@ -171,9 +228,17 @@ public final class SelfAskSearchBudget {
                 || text.matches("(?s).*(관계|역할|구분|relationship).*");
         boolean factual = relation || intent.hasRecencyCue()
                 || text.matches("(?s).*(근거|출처|공식|누가|누구|언제|왜|evidence|source|official|\\bwho\\b|\\bwhen\\b|\\bwhy\\b).*");
-        if (!factual) return false;
-        if (evidence == null || evidence.isEmpty()) return true;
+        boolean definition = !factual && intent.hasTimelessDefinitionCue()
+                && !SearchDecisionService.isExplicitAutoSearchOptOut(query)
+                && !SearchDecisionService.isSelfContainedPublicTask(query);
+        if (!factual && !definition) return false;
         var queryTerms = coverageTerms(text);
+        if (definition) {
+            // A shared request to explain something is not evidence about the subject.
+            queryTerms.removeAll(DEFINITION_CUES);
+            if (queryTerms.isEmpty()) return false;
+        }
+        if (evidence == null || evidence.isEmpty()) return true;
         if (queryTerms.isEmpty()) return true;
         var coveredTerms = new HashSet<String>();
         var relevant = new ArrayList<Content>();

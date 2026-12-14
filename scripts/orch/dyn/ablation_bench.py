@@ -70,7 +70,7 @@ def _temporal_split(observations: list[TelemetryObservation], holdout_frac: floa
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     ordered = [obs for _, _, obs in sorted(((parse_timestamp_utc(o.observed_at_utc) or epoch, i, o) for i, o in enumerate(observations)), key=lambda item: (item[0], item[1]))]
     if len(ordered) == 1:
-        return ordered, ordered
+        return ordered, []
     n_hold = max(1, min(len(ordered) - 1, int(round(len(ordered) * clamp(float(holdout_frac), 0.10, 0.50)))))
     return ordered[:-n_hold], ordered[-n_hold:]
 

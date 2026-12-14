@@ -9,7 +9,6 @@ import org.jsoup.parser.Parser;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -26,7 +25,8 @@ import java.util.regex.Pattern;
 public final class FinalAnswerPostProcessor {
 
     private static final Pattern WEB_CITATION_MARKER = Pattern.compile("(?<!\\\\)\\[(W[1-9][0-9]{0,3})]");
-    private static final Pattern SOURCE_APPENDIX = Pattern.compile("(?m)^---\\R### Sources\\R");
+    private static final Pattern SOURCE_APPENDIX = Pattern.compile(
+            "(?m)^(?:---\\R)?" + RagEvidenceAttributionService.FINAL_EVIDENCE_HEADING.pattern() + "\\R");
     private static final Pattern NON_PROSE_SYNTAX =
             Pattern.compile("(?im)[`$\\t\\\\]|~{3,}|^ {0,3}>|^ {4}|<(?:pre|code)\\b");
     private static final String CITATION_VERIFICATION_NOTICE = "인용을 자동 검증하지 못했습니다.";
@@ -107,7 +107,6 @@ public final class FinalAnswerPostProcessor {
     private static final class CitationBindings {
         private static final String MARKER = "W[1-9][0-9]{0,3}";
         private static final Pattern MARKER_WORD = Pattern.compile("(?<![\\p{L}\\p{N}_])" + MARKER + "(?![\\p{L}\\p{N}_])");
-        private static final Pattern URL_ESCAPE = Pattern.compile("%[0-9a-fA-F]{2}");
         private static final Pattern BRACKET = Pattern.compile("(?<![!])\\[((?:[^\\[\\]\\r\\n]|\\[" + MARKER + "])*+)]");
         private static final Pattern REFERENCE = Pattern.compile("\\[([^\\[\\]\\r\\n]*)]");
         private static final Pattern REFERENCE_DEFINITION =
@@ -129,7 +128,7 @@ public final class FinalAnswerPostProcessor {
                 + "|\\\\\\[" + MARKER + "]");
         private static final Pattern DESTINATION_ESCAPE = Pattern.compile("\\\\(\\p{Punct})");
 
-        private final Map<String, String> sources = new HashMap<>();
+        private final Map<String, RagEvidenceMetadata> sources = new HashMap<>();
 
         private CitationBindings(List<RagEvidenceMetadata> evidence) {
             var markerCounts = new HashMap<String, Integer>();
@@ -141,10 +140,9 @@ public final class FinalAnswerPostProcessor {
                 String marker = row.marker();
                 if (!"WEB".equals(row.kind()) || row.attachment() != null || marker == null
                         || !MARKER_WORD.matcher(marker).matches() || markerCounts.get(marker) != 1) continue;
-                String locator = RagEvidenceAttributionService.sanitizePublicUrl(row.source());
-                if (locator == null) continue;
-                String key = URL_ESCAPE.matcher(locator).replaceAll(match -> match.group().toUpperCase(Locale.ROOT));
-                if (locators.add(key)) sources.put(marker, row.source());
+                String position = RagEvidenceAttributionService.webCitationPositionKey(
+                        row.source(), row.lineStart(), row.lineEnd());
+                if (position != null && locators.add(position)) sources.put(marker, row);
             }
         }
 
@@ -194,14 +192,15 @@ public final class FinalAnswerPostProcessor {
                 if (!gap.isBlank()) hasRemainingAppendixContent = true;
                 String marker = rows.group(1);
                 boolean markerCitedInBody = !citedMarkers.isEmpty() ? citedMarkers.contains(marker) : bodyCited;
-                String approved = bodyCited && markerCitedInBody ? sources.get(marker) : null;
-                String row = checkLinks(rows.group(2), Set.of(), approved == null ? null : marker, null).content();
-                row = APPENDIX_URL.matcher(row).replaceAll(match -> {
-                    String url = match.group(2);
-                    String destination = url.startsWith("<") && url.endsWith(">") ? url.substring(1, url.length() - 1) : url;
-                    return Objects.equals(approved, destination) ? Matcher.quoteReplacement(match.group()) : "";
-                });
+                RagEvidenceMetadata approved = bodyCited && markerCitedInBody ? sources.get(marker) : null;
                 if (approved != null) {
+                    String passage = RagEvidenceAttributionService.formatWebAppendixPassage(approved);
+                    String row = checkLinks(passage == null ? rows.group(2) : passage, Set.of(), marker, null).content();
+                    row = APPENDIX_URL.matcher(row).replaceAll(match -> {
+                        String url = match.group(2);
+                        String destination = url.startsWith("<") && url.endsWith(">") ? url.substring(1, url.length() - 1) : url;
+                        return approved.source().equals(destination) ? Matcher.quoteReplacement(match.group()) : "";
+                    });
                     keptRows.append("- [").append(marker).append("] ");
                     if (!row.isBlank()) keptRows.append(row.stripTrailing());
                     hasRemainingAppendixContent = true;
@@ -237,7 +236,8 @@ public final class FinalAnswerPostProcessor {
                 boolean direct = MARKER_WORD.matcher(label).matches();
                 boolean explicit = marker != null || MARKER_WORD.matcher(label).find();
                 String boundMarker = explicit ? marker : appendixMarker;
-                String source = sources.get(boundMarker);
+                RagEvidenceMetadata bound = sources.get(boundMarker);
+                String source = bound == null ? null : bound.source();
                 result.append(text, end, start);
                 end = suffix;
                 if (link != null && (explicit || appendixMarker != null)) {

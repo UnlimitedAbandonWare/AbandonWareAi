@@ -345,6 +345,10 @@ def _step_record(root, journal, name, state, owner, run_id, paths, after, cycle)
         pins = {dep: previous.get(dep, {}).get("checkpointSha256") for dep in record["after"]}
         ck.require(all(pins.values()), "unverified-prerequisite")
         record["prerequisites"] = pins
+    if old.get("state") == "DONE":
+        ck.require(state == "DONE" and owner == old["owner"] and run_id == old["runId"]
+                   and set(paths) == set(old["source"]["files"])
+                   and set(after or []) == set(old["after"]), "completed-step-requires-new-id")
     ck.secret_free(json.dumps(record).encode())
     return record
 
@@ -558,7 +562,9 @@ def touch_status_doc(root, journal):
 
 def close_journal(root, task_id, result, summary, touch_status=True,
                   check_evidence=False, idempotent=False, *, auto_commit=False,
-                  queue_daily=False, commit_dry_run=False, reuse_verify_receipt=None):
+                  queue_daily=False, commit_dry_run=False, reuse_verify_receipt=None,
+                  transition=None, perf_receipt=None, rollback_on_verify_fail=False,
+                  checkpoint_on_defer=False):
     root = ck.root_path(root)
     with _journal_update_lock(task_dir(root, task_id)):
         directory, journal = load(root, task_id)
@@ -574,6 +580,10 @@ def close_journal(root, task_id, result, summary, touch_status=True,
             raise ck.CheckpointError("journal-already-closed",
                                      {"journalStatus": journal["status"],
                                       "journalResult": journal.get("result")})
+        # The daily queue cannot preserve a requested risk transition or its evidence.
+        if auto_commit and result == "verified" and queue_daily and (
+                transition or perf_receipt or rollback_on_verify_fail or checkpoint_on_defer):
+            raise ck.CheckpointError("risk-transition-daily-queue-incompatible")
         if check_evidence and result == "verified":
             check_close_evidence(root, task_id)
         journal["events"].append({
@@ -588,9 +598,15 @@ def close_journal(root, task_id, result, summary, touch_status=True,
         save(directory, journal)
     # The commit helper can call back into the journal, so release journal.lock first.
     advisory = commit_advisory(root, journal)
-    if auto_commit and result == "verified":
-        options = (queue_daily, commit_dry_run, reuse_verify_receipt)
-        journal = record_auto_commit(root, task_id, advisory, *options)
+    interrupted_cp = (auto_commit and result in {"partial", "blocked"}
+                      and (transition == "interruption_checkpoint" or checkpoint_on_defer))
+    if auto_commit and (result == "verified" or interrupted_cp):
+        eff_tr = "interruption_checkpoint" if interrupted_cp else transition
+        journal = record_auto_commit(
+            root, task_id, advisory, queue_daily and not interrupted_cp, commit_dry_run, reuse_verify_receipt,
+            transition=eff_tr, perf_receipt=perf_receipt,
+            rollback_on_verify_fail=rollback_on_verify_fail, checkpoint_on_defer=checkpoint_on_defer,
+        )
     journal["commitAdvisory"] = advisory
     if touch_status:
         # Report-only field: appended after the journal file is saved so a doc
@@ -628,34 +644,74 @@ def commit_advisory(root, journal):
                "--purpose", journal["purpose"][:260], "--auto-verify", "--json"]
     for path in dirty:
         command.extend(("--path", path))
-    return {"paths": dirty, "command": command}
+    out = {"paths": dirty, "command": command}
+    try:
+        import git_auto_commit_risk as risk_mod
+        pre_ok, _ = risk_mod.has_valid_pre_backup(root, journal["agent"], journal["taskId"], dirty)
+        ev = risk_mod.evaluate_risk(dirty, has_pre_backup=pre_ok)
+        out["risk"] = {k: ev[k] for k in ("riskTier", "affectedDomains", "requiresPreBackup", "hasPreBackup", "holdReason")}
+    except Exception:
+        pass
+    return out
 
 
-def record_auto_commit(root, task_id, advisory, queue_daily, dry_run, reuse_receipt):
+def record_auto_commit(root, task_id, advisory, queue_daily, dry_run, reuse_receipt, *,
+                       transition=None, perf_receipt=None, rollback_on_verify_fail=False,
+                       checkpoint_on_defer=False):
     from git_auto_commit_orchestrator import HELPER_TIMEOUT, VERIFY_TIMEOUT
     from git_auto_commit_policy import CycleError, tool_json
 
     result = {"outcome": "deferred", "deferred": advisory.get("deferred", "no-uncommitted-owned-paths")}
     command = advisory["command"]
-    if command:
-        args = command[3:]
-        if dry_run or queue_daily:
-            args.append("--dry-run")
-        if queue_daily:
-            args.append("--queue-daily")
+    use_risk_runner = bool(transition or perf_receipt or rollback_on_verify_fail or checkpoint_on_defer)
+    risk_hold = (advisory.get("risk") or {}).get("holdReason")
+    if command and risk_hold and not use_risk_runner:
+        result["deferred"] = risk_hold
+    elif command:
+        if use_risk_runner and not queue_daily:
+            script = "git_auto_commit_risk.py"
+            args = ["run", *command[3:]]
+            if transition:
+                args.extend(("--transition", transition))
+            if perf_receipt:
+                args.extend(("--perf-receipt", str(perf_receipt)))
+            if rollback_on_verify_fail:
+                args.append("--rollback-on-verify-fail")
+            if checkpoint_on_defer:
+                args.append("--checkpoint-on-defer")
+            if dry_run:
+                args.append("--dry-run")
+        else:
+            script = "git_auto_commit_orchestrator.py"
+            args = list(command[3:])
+            try:
+                import git_auto_commit_risk as risk_mod
+                exp_tr = risk_mod.extract_journal_experience(root, task_id, command[command.index("--agent") + 1], advisory["paths"])
+                if exp_tr:
+                    args.extend(("--experience-json", json.dumps(exp_tr, ensure_ascii=False)))
+            except Exception:
+                pass
+            if dry_run or queue_daily:
+                args.append("--dry-run")
+            if queue_daily:
+                args.append("--queue-daily")
         if reuse_receipt:
             args.extend(("--reuse-verify-receipt", str(reuse_receipt)))
         try:
-            code, payload = tool_json(root, "git_auto_commit_orchestrator.py", args,
+            code, payload = tool_json(root, script, args,
                                       24 * VERIFY_TIMEOUT + HELPER_TIMEOUT + 120)
-            result = {key: payload[key] for key in ("outcome", "committed", "deferred",
-                      "receipt", "queuedUnit", "verificationReuse") if key in payload}
+            keep = ("outcome", "committed", "deferred", "receipt", "queuedUnit",
+                    "verificationReuse", "risk", "recovery", "rollback", "performance", "deferredCheckpoint")
+            result = {key: payload[key] for key in keep if key in payload}
             result["exit"] = code
         except (CycleError, OSError, ValueError):
             result["deferred"] = "orchestrator-result-unavailable"
     sha = result.get("committed")
     if result.get("outcome") == "committed" and sha and COMMIT_SHA.fullmatch(sha):
         text = f"AUTO:committed={sha}"
+    elif result.get("outcome") in {"backed_up", "checkpointed"}:
+        ref = (result.get("recovery") or {}).get("ref") or "shadow"
+        text = f"AUTO:{result['outcome']}={ref}"
     else:
         reason = result.get("deferred") or ("queued-daily" if result.get("queuedUnit")
                                            else "dry-run" if result.get("outcome") == "plan"
@@ -1134,6 +1190,16 @@ def handoff(root, task_id, out=None, write=True, acceptance_refs=None, run_refs=
                      "restore": "codex_work_checkpoint.py restore --run <cycle>"},
         "receiverMust": "re-read files and compare currentSha256 before editing",
     }
+    if journal.get("desktopContinuity"):
+        resume = resume_plan(root, task_id)
+        ck.require(resume["basis"] == "CURRENT" and journal == load(root, task_id)[1],
+                   "journal-changed-during-handoff")
+        packet["desktopContinuity"] = {
+            "currentHead": resume["currentHead"], "interruption": resume["interruption"],
+            "steps": list(_steps(journal).values()), "actions": resume["steps"],
+            "reuse": resume["reuse"], "ready": resume["ready"],
+            "authority": resume["authority"],
+        }
     if write:
         out_path = ref_path(root, out) if out else directory / "handoff.json"
         ck.write_json(out_path, packet)
@@ -1329,6 +1395,10 @@ def main():
     parser.add_argument("--queue-daily", action="store_true", help="close: queue a reviewed dry-run unit")
     parser.add_argument("--commit-dry-run", action="store_true", help="close: preview the local commit")
     parser.add_argument("--reuse-verify-receipt", type=Path, help="close: reuse a fresh bound verification receipt")
+    parser.add_argument("--transition", help="close: state-transition trigger for risk-based auto-commit")
+    parser.add_argument("--perf-receipt", type=Path, help="close: measured baseline-vs-candidate performance JSON")
+    parser.add_argument("--rollback-on-verify-fail", action="store_true", help="close: selectively rollback owned postimages on failure")
+    parser.add_argument("--checkpoint-on-defer", action="store_true", help="close: save isolated shadow checkpoint on defer/interruption")
     args = parser.parse_args()
     try:
         ck.require(not args.resume_card or args.action == "handoff", "resume-card-requires-handoff")
@@ -1336,7 +1406,9 @@ def main():
         ck.require(not args.run_ref or args.action == "handoff", "run-ref-requires-handoff")
         ck.require(args.commit is None or args.action == "note", "commit-requires-note")
         ck.require(not args.auto_commit or args.action == "close", "auto-commit-requires-close")
-        ck.require(args.auto_commit or not (args.queue_daily or args.commit_dry_run or args.reuse_verify_receipt),
+        ck.require(args.auto_commit or not (args.queue_daily or args.commit_dry_run or args.reuse_verify_receipt
+                                            or args.transition or args.perf_receipt or args.rollback_on_verify_fail
+                                            or args.checkpoint_on_defer),
                    "commit-options-require-auto-commit")
         if args.action == "open":
             if args.task_id:
@@ -1372,7 +1444,10 @@ def main():
                                    check_evidence=args.check_evidence, idempotent=args.idempotent,
                                    auto_commit=args.auto_commit, queue_daily=args.queue_daily,
                                    commit_dry_run=args.commit_dry_run,
-                                   reuse_verify_receipt=args.reuse_verify_receipt)
+                                   reuse_verify_receipt=args.reuse_verify_receipt,
+                                   transition=args.transition, perf_receipt=args.perf_receipt,
+                                   rollback_on_verify_fail=args.rollback_on_verify_fail,
+                                   checkpoint_on_defer=args.checkpoint_on_defer)
         elif args.action == "status":
             ck.require(args.task, "task-required")
             # [WHY cv20-15] status is read-only: skip the writer lock so a

@@ -157,6 +157,37 @@ class ChatApiSyncFreshSearchFloorTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2, 401, 403, 429})
+    void browserAutoRetriesOnlyAnUncoveredConceptWithoutTerminalReceipt(int initial) {
+        var fixture = new SyncFixture();
+        String query = "What is a recursive function?";
+        String rewrite = "recursive function definition";
+        var snippets = List.of("Recursive function definition and base case\nURL: https://example.org/recursive",
+                "Recursive function definition and recursion example\nURL: https://example.com/recursion");
+        var hits = initial > 2 ? List.<String>of() : snippets.subList(0, initial);
+        when(fixture.search.searchWithTrace(any(), anyInt()))
+                .thenReturn(new NaverSearchService.SearchResult(hits, null));
+        when(fixture.chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+            if (initial > 2) TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", initial)));
+            Function<String, List<String>> supplier = call.getArgument(1);
+            var result = supplier.apply(rewrite);
+            if (initial == 2) assertEquals(hits, result);
+            return ChatResult.of("fixture answer", "fixture-model", false);
+        });
+        var request = new MockHttpServletRequest("POST", "/api/chat/sync");
+        request.addHeader("X-Awx-Chat-Surface", "chat");
+        var dto = ChatRequestDto.builder().message(query).useVerification(true).executionMode(ExecutionMode.AUTO)
+                .searchMode(SearchMode.AUTO).webTopK(PREFETCH_TOP_K).build();
+        try {
+            assertEquals(HttpStatus.OK, fixture.controller.chatSync(dto, null, request).getStatusCode());
+            verify(fixture.search, times(initial < 2 ? 2 : 1)).searchWithTrace(anyString(), anyInt());
+            verify(fixture.search, times(0)).search(any(), anyInt());
+        } finally {
+            ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
+        }
+    }
+
     private static void assertBrowserSearch(String query, boolean verifyEvidence, SearchMode mode, int expectedCalls) {
         var fixture = new SyncFixture();
         when(fixture.search.searchWithTrace(any(), anyInt()))

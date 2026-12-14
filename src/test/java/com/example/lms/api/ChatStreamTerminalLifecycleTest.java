@@ -68,6 +68,49 @@ class ChatStreamTerminalLifecycleTest {
     }
 
     @Test
+    void postCommitModelMetaFailureStillDeliversCommittedFinalWithoutError() {
+        var history = mock(ChatHistoryService.class);
+        var chat = mock(ChatService.class);
+        var settings = mock(SettingsService.class);
+        var owners = mock(ClientOwnerKeyResolver.class);
+        var runs = new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs, "replayCapacity", 256);
+        ReflectionTestUtils.setField(runs, "ttlSeconds", 60);
+        var controller = new ChatApiController(history, chat, null, settings, null, null,
+                null, null, null, null, null, null, null, null, null, new ChatStreamEmitter(),
+                new ObjectMapper(), null, runs, owners);
+        ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", mock(PublicRequestBudgetGuard.class));
+        when(settings.getAllSettings()).thenReturn(Map.of());
+        when(settings.getChatAdminOverrides()).thenReturn(Map.of());
+        when(owners.ownerKey()).thenReturn(OWNER);
+        var session = new ChatSession("Synthetic chat", OWNER, "ANON");
+        session.setId(SESSION);
+        when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
+        when(chat.continueChat(any(ChatRequestDto.class), any()))
+                .thenReturn(ChatResult.of(SUCCESS_ANSWER, "fixture-model", false));
+        when(history.appendMessageReturningId(eq(SESSION), eq("user"), any())).thenReturn(1L);
+        when(history.appendMessageReturningId(eq(SESSION), eq("assistant"), any())).thenReturn(2L);
+        doThrow(new IllegalStateException(PRIVATE_FIXTURE))
+                .when(history).appendMessage(eq(SESSION), eq("system"), any());
+
+        var dto = ChatRequestDto.builder().message("Describe the fictional telescope's display.")
+                .useRag(false).searchMode(SearchMode.OFF).build();
+        var http = new MockHttpServletRequest("POST", "/api/chat/stream");
+        http.addHeader("X-Awx-Chat-Surface", "chat");
+        try {
+            var live = controller.chatStream(dto, false, false, null, http)
+                    .collectList().block(Duration.ofSeconds(10));
+            var token = runs.currentRunToken(SESSION).orElseThrow();
+            var replay = runs.attachExact(SESSION, token).orElseThrow()
+                    .collectList().block(Duration.ofSeconds(10));
+            assertAll(() -> assertSuccess(live), () -> assertSuccess(replay));
+            verify(history).appendMessageReturningId(eq(SESSION), eq("assistant"), eq(SUCCESS_ANSWER));
+        } finally {
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
     void linkageErrorRemainsAnOuterLifecycleFailure() throws InterruptedException {
         var logger = (Logger) LoggerFactory.getLogger(ChatApiController.class);
         var seen = new CountDownLatch(1);

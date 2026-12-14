@@ -1,7 +1,8 @@
 # DEMO1-ROUTING-TABLE (T1, 2026-10-24) — dot/Codex 라우팅 1장 (세션당 1회만 읽기)
 
-근거: 측정 `var/codex-opt-20261024/measure/REPORT.md` (10/19~22, 65 세션·61 headless). 스킬 SKILL.md 접근 285회 중 재독 153(54%), update_plan 1/65, MCP 0/8·플러그인 0/20 호출, 셸 실패 10%, 단일 스텝 +186K 토큰 점프. `.agents/skills/INDEX.md`(56KB)는 실제 읽기 0회 — 통독 금지, 필요하면 `Select-String`으로 이름만 찾는다.
-원칙: 요청 1건 = primary 스킬 1개(+필요 시 가드 1개). 해당 행이 없으면 스킬 없이 진행(`intent: null`). 불확실하면 `python -B scripts/demo1_vibe_skill_router.py resolve "<요청>"` 또는 `scripts/demo1_tool_placement_scan.py scan "<요청>"` 1회.
+요청마다 스킬 1개와 필요한 가드 1개를 선택한다. `python -B scripts/dot_tool_pick.py "<요청>" --text`를 한 번 실행하고, `intent: null`이면 스킬 없이 진행한다. 스킬 이름만 확인할 때는 `.agents/skills/INDEX.md`를 `Select-String`으로 검색한다.
+
+일반 작업은 §A/A2, 플러그인은 §B, 세션 가드는 §C, 모델은 §D/F, 18180 배포·재기동은 §E를 연다. 세션 가드의 과거 수치는 [10월 측정 보고서](../../var/codex-opt-20261024/measure/REPORT.md)에 있다.
 
 ## A. 작업유형 → 스킬 / 도구 / 에이전트 / effort
 | 작업유형 | 스킬(1개) | 도구·명령 | 에이전트 | effort |
@@ -10,7 +11,7 @@
 | 소스 수정 시작 | `demo1-source-edit-three-way-preflight` | `agent_preflight.py`, lease begin/end | 부모 | high |
 | 회귀·집중 테스트 | `regression-check` | focused `--tests`/`unittest`만(전체 스위트 금지) | 부모 | high |
 | BAT/서버 실행 기록 | `demo1-bat-run-ledger` | `agent_run.cmd`, Start-RAG | 부모 | medium |
-| 18180 재기동 | — (아카이브됨; `demo1-chat-deploy-verify`) | 컴파일 green 후 Start-RAG/Reload | 부모 | medium |
+| 18180 재기동 | `demo1-chat-deploy-verify` | §E 중앙 검증 경로 | 상위 조율자 | medium |
 | 작업 기록·checkpoint | `demo1-work-ledger` | `work_journal.py`, `codex_work_checkpoint.py` | 부모 | medium |
 | lease 충돌 | `demo1-lease-conflict-autoflow` | `scan --root . --targets <files>` | 부모 | medium |
 | 원인 불명 디버깅 | `demo1-reachability-first-debug` → 첫 실패 후 `demo1-evidence-debugging` | `Read-RAG-Debug.bat`→`var/rag-launcher/LATEST.json` | `assist_rag_trace_analyst`(읽기) | high |
@@ -25,14 +26,14 @@
 | 무거운 실행·측정·초안 | (스킬 불필요) | `PASTE_DEVIN_*` → `devin_dispatch.ps1`(관리형 큐, 동시성·입장 기준 §F) | Devin | — |
 
 ## A2. Auto Tool & Skill Trigger Map (작업별 자동 도구·스킬 선택표 — --help 탐침·SKILL.md 재독 금지)
-- 모르면 1회: `python -B scripts/dot_tool_pick.py "<ask>"` (또는 `--table`/`--text`/`--verify`). 이 표와 같은 정답을 돌려준다.
+- 작업별 명령은 `python -B scripts/dot_tool_pick.py --table`로, 등록된 명령 이름은 `--recipe list`로 조회한다. 18180 재기동은 §E를 따른다.
 | 상황 | 정확한 명령 (복붙 가능) | 스킬 |
 |---|---|---|
 | DB/H2 조회·테이블·행 | `python -B scripts/db_agent.py preset nova-focus\|lens-settings\|counts` (`tables`/`query "<sql>"`/`verify-admin`) | `demo1-db-agent-cli` |
 | 채널 읽기·ACK/DONE | `python C:\Users\nninn\grokbot-tools\channel\chan.py tail` / `append --from dot --to grok --kind ACK\|ASK\|DONE\|INFO --item "<300자>"` (대체: `data/agent-handoff/DOT_OUTBOX.md`) | — |
 | Devin offload·큐 | `powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1 -Brief <path>` | `demo1-devin-directive-loop` |
 | 개발 surface 브라우저 검증 | `node scripts/codex_browser_agent.js --url-smoke <loopback-url>` → `python -B scripts/browser_verify_receipt.py record --surface <surface-id> ...` → `python -B scripts/browser_verify_receipt.py validate --surface <surface-id>`; surface 계약은 `configs/browser-developer-surfaces.json` | `demo1-vibe-browser-auth` |
-| Meta Display/18180 재기동·검증 | `.\Close-Meta-Display.bat; .\Start-Meta-Display.bat; .\Verify-Meta-Display.bat` (순서 고정, FREE) | `demo1-chat-deploy-verify` |
+| Meta Display/18180 재기동·검증 | §E. `meta-display-restart`의 빌드 입력 미변경 경로는 `--skip-build-if-unchanged` | `demo1-chat-deploy-verify` |
 | Focus Gemini/Luna 라이브 스모크 | `powershell -NoProfile -ExecutionPolicy Bypass -File data\agent-handoff\daily-live-check-20261024b\run-smoke-gemini2.ps1` | — (`dot_tool_pick` 일치) |
 | 파일 scope lease | `python -B scripts/agent_scope_lease.py who` → `check`/`claim --agent codex --task <id> --topic <t> --path <p> --ttl 90`/`verify --task <id>`/`done --task <id>` | — (`agent_scope_lease.py`) |
 | 협동 compile/test 검증 | `python -B scripts/coop_verify.py writer-begin` → `writer-end`/`request`/`run-once --ticket <id>` | `awx-cooperative-verification` |
@@ -50,12 +51,10 @@
 
 ## D. Codex 모델·추론 배정 (사용자 지시, 2026-10-24)
 - 보조 모델 배정·API 라우팅 작업을 시작할 때 [OpenAI 조건부 무료 API 명세](../API_ROUTING_SPEC.md#openai-complimentary-api)와 명세에서 연결한 작업 계획기를 먼저 확인한다. 후보 모델, 공유 승인 범위, 호출 허용 여부를 Devin 지시서와 SOL 인수 근거에 함께 남긴다.
-- Codex 일반 구현·검증은 `gpt-6.2-sol`, 복잡한 원인 분석·독립 검토는 `gpt-6-astra` (또는 `gpt-6.2-astra`); 기본 추론은 `xhigh`다. 이 기준은 A/C의 이전 Codex 모델·effort 기본값에 우선한다 (2026-11-19 SOL 6.2 승격).
+- 현재 작업 모델과 추론은 [모델별 작업 정책](DEMO1-CODEX-MODEL-STAMINA-ORCHESTRATION.md)과 `scripts/codex_model_stamina_policy.py`, 호스트 기본값은 [LIVE_STATE](../../data/agent-handoff/LIVE_STATE.md) §2를 확인한다. 해당 규칙을 §A/C의 표보다 우선 적용한다.
 - 더 약한 모델로 조용히 대체하지 않는다. 지정 모델 사용 불가는 실제 오류와 미완료 범위를 보고하며, 대체 모델의 결과를 지정 모델 성공으로 보고하지 않는다.
 - 문서 지침과 실제 실행 모델·추론값은 구분한다. 실제값은 실행 요청/메타데이터로 확인하며, 이 문서 추가는 앱 전체 설정·보안 정책 변경 또는 실행 설정 적용의 증거가 아니다.
-- 출처: 사용자 `Sentinel_d1c7b1777bc88191964c8b7921c42890` 및 현재 위임(2026-10-24 KST). 적용 범위=Codex 프로젝트 작업.
-
-- 2026-11-01 측정·추가 규칙(Codex 스레드 교체, context pack, Devin 큐 바닥): DEMO1-TOOL-ROUTING-20261101.md
+- 적용 범위는 Codex 프로젝트 작업이다. 스레드 교체, context pack과 큐 바닥은 [11월 추가 규칙](DEMO1-TOOL-ROUTING-20261101.md)을 참조한다.
 
 
 ## E. `/chat` 코어 우선 · 기기 어댑터 · 중앙 배포 라우팅 (2026-11-26)
@@ -69,9 +68,8 @@
 정본 구현: `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py` + `scripts/devin_orch_router.py`(`infer_difficulty`/`recommend_model`/`route_task`/`classify_failure_action`). `devin_fleet_orchestrate.py validate|launch --auto-route`와 `finalize --sol-digest`가 이 표를 적용한다.
 
 ### F1. Task-Nature × Difficulty × Priority → 모델
-- **SWE-2.1 Max** — 기본 모델 `swe-2-1-max` (`reasoningEffort=max`), 관리 풀 상한 20기. Pro·Max·Teams의 Desktop·CLI 표준 모델은 공식 문서상 종료일 공지 없이 Free다. 12월 9일 17:00 KST는 체험 플랜 기한이다. Cloud·Ultrafast·유료·다른 모델로의 자동 전환은 차단한다. [Devin 모델 가격표](https://docs.devin.ai/desktop/models#pricing)
-- **계정별 무료 자격** — 실행 전에 `swe21_policy.py`로 현재 실행 계정의 적격 플랜과 정확한 `swe-2-1-max`의 `cost_tier=Free`를 확인한다. 부적격·미확인·과금 관측 시 해당 실행을 보류한다. 별도 검증이 필요한 모델의 계정 영수증은 기존 `accountFreeEvidence` 기준을 따른다. 실제 사용량과 정산은 카탈로그 자격과 별도로 기록한다. 공급자 한도는 기존 대기·복구로 처리하고 동일한 401/403/429 요청을 재실행하지 않는다.
-- **용량과 재시도**. 계정 전체 복구 중에는 일반 신규 시작을 0으로 본다. 모델별 제한이 확인되면 조건을 충족한 다른 모델을 신규 작업에 배정할 수 있다. 이미 401/403/429를 받은 실행은 원래 ID로 상태를 회수한다.
+- **무료 실행 자격**. 정확한 `swe-2-1-max` 표준 Desktop/CLI `cost_tier=Free`와 실행 계정 적격성을 `swe21_policy.py`로 확인한다. 기본 effort는 `max`다. 부적격·미확인·과금 관측 시 보류하고, 별도 모델의 `accountFreeEvidence`와 실제 사용량·정산은 별도로 확인한다. Cloud·Ultrafast·유료·타 모델 자동 전환 금지와 플랜·체험 기한은 [SWE-2.1/SOL 정책](DEMO1-SWE21-SOL-ORCHESTRATION.md)을 따른다.
+- **용량과 재시도**. [LIVE_STATE](../../data/agent-handoff/LIVE_STATE.md) §1의 계정·호스트 입장 기준을 쓴다. 계정 전체 복구 중에는 일반 신규 시작 0. 모델 제한 중 별도 신규 작업의 다른 모델은 해당 모델의 자격과 입장이 확인된 경우에만 배정한다. 기존 401/403/429 실행은 원래 ID로 관측한다.
 
 | 작업 성격 | difficulty | priority | 실행 배정 |
 |---|---|---|---|
@@ -84,25 +82,26 @@
 
 - difficulty 추론 순서: `difficulty` 명시값(low/medium/high) > access `read*` → low > allowed_paths ≥2 또는 heavy(`.java`·`main/java/`·`pom.xml`·`build.gradle`·`devin_dispatch`·`devin_sub`·`central_exec_coordinator`·`orchestrate`) → high > 전부 문서/설정(`.md`/`.txt`/`.yaml`·`docs/`·`.agents/`) → low > else medium.
 - priority 정규화: `P0..P3`·`critical/high/normal(medium)/low`·`0..9` → `0..9` (edit P1, read-only P2).
-- launch 순서(`order_workers_for_launch`)는 우선순위와 계획 순서를 따른다. 배치의 20개 작업은 관리 목표다. 실제 시작량은 디스패처의 공급자 쿨다운, CPU·RAM과 소유 범위 검사로 결정한다.
+- 큐의 순서는 우선순위와 계획 순서를 따른다(`order_workers_for_launch`). 실제 시작량은 LIVE_STATE 입장 기준과 파일 소유 범위에 따른다.
 
 ### F2. 배치 CLI 대체 (반복 호출 1회화)
 | 반복 패턴 | 대체 명령(복붙 가능) |
 |---|---|
 | Get-Content/Test-Path/Get-FileHash 루프 N회 | `python -B scripts/codex_batch_exec.py --slice PATH:START[:END] [--slices-json f] --exists p1 p2 --hashes p3 --compact` (slice ≤24, paths ≤100, 비밀 경로 자동 제외) |
 | 세션 시작 probe 5회+(preflight·cockpit·lease·tool_pick·memsync) | `python -B scripts/codex_turn_start_cli.py --ask "<작업>" --for codex [--for-codemode] [--check-live]` (기본 ≤25줄 요약, 관측 전용 — lease claim은 `agent_scope_lease.py` 별도) |
-| Devin fleet 수동 dispatch·status·finalize | `python -B scripts/devin_fleet_orchestrate.py validate --plan plan.json --auto-route` → `launch --plan plan.json --auto-route --manifest m.json` → `status --manifest m.json [--watch]` → `finalize --manifest m.json --verify-chat --rollup --sol-digest digest.md` (+ `reallocate --manifest m.json`) |
+| Devin fleet 수동 dispatch·status·finalize | `python -B scripts/devin_fleet_orchestrate.py validate --plan plan.json --auto-route` → `launch --plan plan.json --auto-route --manifest m.json` → `status --manifest m.json [--watch]` → `finalize --manifest m.json --rollup --sol-digest digest.md` (+ `reallocate --manifest m.json`). `--verify-chat`은 §E 상위 조율자가 사용한다. |
 | Antigravity 공개 웹 검색 | `python -B scripts/devin_search_plugin.py research --host antigravity --query "<public question>"`. 미해결·`async_deadline_fallback` 항목은 `fallbackTool`(`search_web`)을 지금 1회 실행하고 같은 `runId`만 나중에 관측한다. 401/403/429는 재시도 금지. |
 | 기존 실행 인수 | [SWE-2.1과 Sol 인수 절차](DEMO1-SWE21-SOL-ORCHESTRATION.md)에 따라 정확한 실행 ID로 등록·착수·완료 증거를 확인한다. |
 
 ### F3. 결정적 폴백 매트릭스 (`classify_failure_action`; 401/403/429·유료 폴백 금지)
 | 상태/사유 | action | target | retrySafe |
 |---|---|---|---|
-| DONE + accepted | KEEP_ACCEPTED | none | no |
-| launch 전 cooldown 대기(`model_cooldown_wait`/`free_capacity_wait`/`free_recovery_wait`/`ratelimit_cooldown`), pid·run_dir 없음 | WAIT_IN_FLIGHT | 관리형 큐에서 동일 ID 대기. 별도 대체 실행은 미착수와 소유권 확인 뒤 승인된 경로에 인계 | no |
-| verdict RATE_LIMITED 또는 사유에 `401`/`403`/`429`/`ratelimit`/`rate_limit` | HOLD_RATELIMIT_NEEDS_CONFIRM | codex-sol-or-user-confirm | **no — 보고 후 중지** |
-| `claim_conflict`/lease/scope 사유 | RECLAIM_STALE_LEASE_OR_RESCOPE | `agent_scope_lease_reclaim` | yes |
-| PENDING/RUNNING/DISPATCHING | WAIT_IN_FLIGHT | `devin_sub_wait_batch` | no(대기) |
+| 검증된 DONE + accepted | KEEP_ACCEPTED | 기존 영수증 | no |
+| ID가 있으나 관리형 상태 미관측 | HOLD_STATUS_UNOBSERVED | `devin_sub_status`에서 원래 ID 조회 | no |
+| verdict RATE_LIMITED 또는 사유·HTTP 상태의 `401`/`403`/`429`·rate limit | HOLD_RATELIMIT_NEEDS_CONFIRM | 현재 ID로 보고하고 해당 레인 중지 | no |
+| 미착수·ID/PID/run_dir 없는 모델·무료 용량 대기 또는 정상 PENDING/QUEUED/RUNNING/DISPATCHING | WAIT_IN_FLIGHT | 기존 관리형 큐. 별도 대체 실행은 미착수·소유권 확인 뒤 승인된 경로에 한함 | no |
+| 상태가 관측된 lease/scope 충돌 | RECLAIM_STALE_LEASE_OR_RESCOPE | 검증된 stale lease 복구 또는 스코프 분리 | run ID가 없는 경우에만 |
+| 정체·컨텍스트 오염 등 복구 사유 | COMPACT_AND_RESPAWN | `devin_fleet_rebalancer` 경로에서 기존 run ID 보존 | no |
 | 그 외 미수락·불명 | ESCALATE_SOL_OR_SPLIT | `gpt-6.2-sol` | no |
 
-- 401/403/429·쿼터는 어떤 레인에서도 자동 재시도하지 않는다 — HOLD 후 사용자/SOL 확인으로 보고한다. `finalize --sol-digest <md>`는 fleet 결과를 SOL 코디네이터용 `.md`+`.json` digest로 압축 출력한다.
+- 전체 우선순위와 세부 예외는 `scripts/devin_orch_router.py`의 `classify_failure_action`에서 확인한다. `finalize --sol-digest <md>`는 SOL 인수용 `.md`·`.json`을 만든다.

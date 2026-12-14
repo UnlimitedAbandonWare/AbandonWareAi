@@ -185,6 +185,35 @@ class RagEvidenceAttributionLineageTest {
     }
 
     @Test
+    void rejectedTopicalAnchorsDifferFromMissingWebLocators() {
+        TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
+        var gate = new EvidenceGate(0.30, 0.02, 0.60, 0.80, false) {
+            @Override
+            public boolean hasSufficientCoverage(String question, List<String> ragLines,
+                    List<String> memoryLines, List<String> kbLines, boolean followUp, QueryDomain domain) {
+                return true;
+            }
+        };
+        var service = new RagEvidenceAttributionService(gate, new CitationGate(false), null);
+        String query = "AX120 pump rotor";
+        var unrelated = content("Train timetables and passenger fares.", Map.of("url", "https://example.org/trains"));
+        var rejected = service.promoteForPromptDetailed(query, List.of(unrelated), List.of(), List.of(),
+                QueryDomain.GENERAL, false);
+
+        assertThat(rejected.webCitableLocatorCount()).isEqualTo(1);
+        assertThat(rejected.reason()).isEqualTo(RagEvidenceAttributionService.PromotionReason.EVIDENCE_GATE_BLOCKED);
+        assertThat(rejected.evidence()).isEmpty();
+        assertThat(rejected.verifiedPartialEvidence()).isEmpty();
+        assertPromotionTrace(1, 0, 0);
+
+        var missing = service.promoteForPromptDetailed(query, List.of(content("AX120 pump rotor", Map.of())),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertThat(missing.webCitableLocatorCount()).isZero();
+        assertThat(missing.reason()).isEqualTo(RagEvidenceAttributionService.PromotionReason.NO_CITABLE_LOCATOR);
+        assertThat(missing.evidence()).isEmpty();
+    }
+
+    @Test
     void promotionTelemetryReportsThreeCandidatesTwoFilteredAndTwoPromoted() {
         TraceStore.put("rag.dynamic.route", "HYBRID_AGENTIC_RAG");
         var service = promotionService(0.30);

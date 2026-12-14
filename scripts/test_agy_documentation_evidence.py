@@ -4,8 +4,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import agy_documentation_evidence as docs
 
@@ -104,6 +109,45 @@ class DocumentationEvidenceTest(unittest.TestCase):
         self.write()
         os.link(self.latest / 'result.json', self.root / 'unrelated-alias.json')
         self.assertEqual('invalid', docs.status(self.root, self.clock)['state'])
+
+    def test_even_g2_verified_guides_and_safe_priority_gaps_surfaced(self):
+        g2_doc = self.root / 'docs/kb/even-g2-add-agent-signals-ko.md'
+        g2_doc.parent.mkdir(parents=True, exist_ok=True)
+        g2_doc.write_text('# Even G2 Add-Agent Signals\n', encoding='utf-8')
+        gap_doc = self.root / 'docs/agents-rules/DEMO1-AUTO-COMMIT-CYCLE.md'
+        gap_doc.parent.mkdir(parents=True, exist_ok=True)
+        gap_doc.write_text('# Auto Commit Cycle\n', encoding='utf-8')
+
+        self.report['candidates'] = [
+            {'slug': 'even-g2-add-agent', 'anchor': 'docs/kb/even-g2-add-agent-signals-ko.md',
+             'status': 'draft', 'accuracy': 50, 'reproducibility': 0, 'success_sessions': 2},
+            {'slug': 'document-8895edb146239411e8b6b0f31f985e2e',
+             'anchor': 'docs/agents-rules/DEMO1-AUTO-COMMIT-CYCLE.md',
+             'priority': 1, 'attempt_sessions': 2, 'success_sessions': 1, 'accuracy': 50,
+             'privateField': 'MUST_NOT_LEAK'},
+            {'slug': 'document-11111111111111111111111111111111',
+             'anchor': 'docs/agents-rules/../secret.md',
+             'priority': 1, 'attempt_sessions': 1, 'success_sessions': 0, 'accuracy': 50},
+        ]
+        self.receipt['candidateCount'] = 3
+        self.receipt['g2SourceChecks'] = [True, True, True]
+        self.receipt['agentChecks'] = [True, False]
+        self.write()
+
+        st = docs.status(self.root, self.clock)
+        self.assertEqual('fresh', st['state'])
+        self.assertEqual(1, len(st['references']))
+        self.assertEqual('even-g2-add-agent', st['references'][0]['slug'])
+        self.assertEqual(1, len(st['priorityGaps']))
+        self.assertEqual('docs/agents-rules/DEMO1-AUTO-COMMIT-CYCLE.md', st['priorityGaps'][0]['anchor'])
+        self.assertEqual(1, len(st['verifiedGuides']))
+        self.assertEqual('even-g2-add-agent', st['verifiedGuides'][0]['slug'])
+        self.assertNotIn('MUST_NOT_LEAK', json.dumps(st))
+        self.assertNotIn('secret.md', json.dumps(st))
+
+        q = docs.query('even g2 안경 연결', root=self.root, clock=self.clock)
+        self.assertEqual(1, len(q['references']))
+        self.assertEqual(1, len(q['verifiedGuides']))
 
 
 if __name__ == '__main__':

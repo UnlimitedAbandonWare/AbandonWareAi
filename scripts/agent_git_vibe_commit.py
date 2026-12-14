@@ -7,7 +7,7 @@ user said 커밋해/git 정리), this is the ONLY entry point it needs:
     python -B scripts/agent_git_vibe_commit.py --repo . \
         --path <owned-path> [--path ...] --message-file <file>
 
-Flow: repo gate -> stale 0-byte index.lock soft-clear -> owned-path
+Flow: repo gate -> recover an identity-bound managed index.lock -> owned-path
 add+scan+commit through scripts/conditional_local_git.py. The default staging
 mode preserves foreign staged entries byte-identical (commit
 --preserve-foreign-staged); --strict-staging switches to the exact-match
@@ -23,8 +23,7 @@ stdout is exactly one JSON line:
   {"outcome":"deferred","committed":null,"deferred":"<reason>",...}
   {"outcome":"plan","dryRun":true,"deferred":<reason|null>,...}
 
-Never pushes, never unstages foreign paths, never deletes .git internals; a
-non-empty or actively-written index.lock is preserved, not removed.
+The commit workflow preserves foreign staging and keeps unproven locks in place.
 """
 from __future__ import annotations
 
@@ -35,7 +34,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,7 +42,7 @@ from codex_git_inspect import (EXPERIENCE_TRAILERS, EXPERIENCE_VALUE_BYTES,  # n
                                experience_secret)
 
 SCHEMA = "awx.agent-git-vibe-commit.v1"
-DEFAULT_STALE_LOCK_DAYS = gate.DEFAULT_STALE_LOCK_DAYS  # TTL SSOT는 게이트 소유(6h)
+DEFAULT_STALE_LOCK_DAYS = gate.DEFAULT_STALE_LOCK_DAYS  # Legacy option compatibility.
 TASK_ID_LABEL = "Task-Id"
 TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 DOCTOR_TIMEOUT_SECONDS = 60
@@ -96,45 +94,7 @@ def normalize_paths(raw_paths: list[str], *, allow_untrack: bool = False) -> tup
 
 
 def assess_lock(repo: Path, directory: Path, days: float) -> dict:
-    """Read-only mirror of clear_stale_lock's conditions; never moves anything."""
-    lock = directory / "index.lock"
-    if not lock.exists():
-        return {"action": "absent", "reason": "no-lock"}
-    stat = lock.stat()
-    info = {"lockSizeBytes": stat.st_size,
-            "lockAgeSeconds": int(time.time() - stat.st_mtime)}
-    marker = False
-    if stat.st_size != 0:
-        try:
-            with lock.open("rb") as handle:
-                head = handle.read(64)
-        except OSError:
-            return {"action": "preserved", "reason": "lock-unreadable", **info}
-        if not head.startswith(gate.LOCK_MARKER_PREFIX):
-            return {"action": "preserved", "reason": "lock-nonempty", **info}
-        marker = True
-    if not marker and info["lockAgeSeconds"] < days * 86400:
-        return {"action": "preserved", "reason": "lock-fresh", **info}
-    writers = gate.git_writers(repo)
-    if writers is None:
-        return {"action": "preserved", "reason": "writers-unobservable", **info}
-    if writers:
-        return {"action": "preserved", "reason": "git-writer-active",
-                "writers": writers, **info}
-    if marker:
-        # 실제 회수는 게이트가 정착 창 뒤 수행; 여기선 index 안정만 한 번 확인.
-        index_before = gate.index_sha256(directory)
-        time.sleep(gate.MARKER_LOCK_SETTLE_SECONDS)
-        try:
-            again = lock.stat()
-        except OSError:
-            return {"action": "absent", "reason": "lock-vanished", **info}
-        if again.st_size != stat.st_size or again.st_mtime != stat.st_mtime:
-            return {"action": "preserved", "reason": "lock-changed", **info}
-        if gate.index_sha256(directory) != index_before:
-            return {"action": "preserved", "reason": "index-changed", **info}
-        return {"action": "would-clear", "reason": "self-orphaned-marker-lock", **info}
-    return {"action": "would-clear", "reason": "stale-lock", **info}
+    return gate.assess_index_lock(repo, directory)
 
 
 def journal_note(repo: Path, task_id: str, text: str, *, commit: str | None = None) -> str:
@@ -509,8 +469,10 @@ def orchestrate(args) -> dict:
                   else repo / "data" / "agent-handoff" / "stale-index-lock")
     if args.dry_run:
         lock_report = assess_lock(repo, directory, args.stale_lock_days)
-    elif (directory / "index.lock").exists():
+    elif (directory / "index.lock").exists() and not getattr(args, "no_stale_lock_clear", False):
         lock_report = gate.clear_stale_lock(repo, args.stale_lock_days, backup_dir)
+    elif (directory / "index.lock").exists():
+        lock_report = {"action": "preserved", "reason": "caller-disabled-lock-clear"}
     else:
         lock_report = {"action": "absent", "reason": "no-lock"}
 
@@ -540,9 +502,9 @@ def orchestrate(args) -> dict:
             result = gate.do_commit(repo, message_file, paths)
         elif args.untrack_ignored:
             result = gate.commit_selected(repo, message_file, paths,
-                                          allow_noop=True, untrack_ignored=True)
+                                          allow_noop=True, untrack_ignored=True, task_id=args.task_id)
         else:
-            result = gate.commit_selected(repo, message_file, paths, allow_noop=True)
+            result = gate.commit_selected(repo, message_file, paths, allow_noop=True, task_id=args.task_id)
     finally:
         if trailer_message is not None:
             trailer_message.unlink(missing_ok=True)
@@ -581,7 +543,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "with --strict-staging.")
     parser.add_argument("--stale-lock-days", type=float,
                         default=DEFAULT_STALE_LOCK_DAYS,
-                        help="min age for a 0-byte writerless index.lock to be archived")
+                        help="legacy age option; lock recovery requires exact owner evidence")
+    parser.add_argument("--no-stale-lock-clear", action="store_true",
+                        help="preserve any pre-existing index.lock instead of archiving stale locks")
     parser.add_argument("--backup-dir", default=None,
                         help="where a cleared stale lock is moved (never deleted)")
     parser.add_argument("--task-id", default=None,

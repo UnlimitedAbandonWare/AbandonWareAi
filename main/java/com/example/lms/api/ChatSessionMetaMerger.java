@@ -18,6 +18,19 @@ final class ChatSessionMetaMerger {
     private ChatSessionMetaMerger() {
     }
 
+    // Only active controls are migrated. Historical assistant receipts retain the requested mode.
+    static void normalizeExecutionMode(Map<String, Object> meta) {
+        if (meta == null || Boolean.TRUE.equals(meta.get("executionModePolicy"))) return;
+        if ("SELF_ASK".equals(meta.get("executionMode"))) meta.put("executionMode", "AUTO");
+        if ("SELF_ASK".equals(meta.get("execution_mode"))) meta.put("execution_mode", "AUTO");
+    }
+
+    private static Object savedExecutionMode(Map<String, Object> meta) {
+        Object canonical = meta.get("executionMode");
+        return canonical == null || canonical instanceof String text && text.isBlank()
+                ? meta.get("execution_mode") : canonical;
+    }
+
     private static void pinNewOAuthDefault(Map<String, Object> meta, ChatRequestDto request) {
         var snapshot = request.getChatSettingsSnapshot();
         if (request.getSessionId() != null || request.getModel() != null
@@ -62,8 +75,11 @@ final class ChatSessionMetaMerger {
         }
 
         // Sampling is conversation state too. Omission restores; explicit zero wins.
-        if (uiReq.getExecutionMode() != null) meta.put("executionMode", uiReq.getExecutionMode().name());
-        else if (meta.get("executionMode") instanceof String value) {
+        normalizeExecutionMode(meta);
+        if (uiReq.getExecutionMode() != null) {
+            meta.put("executionMode", uiReq.getExecutionMode().name());
+            meta.put("executionModePolicy", true);
+        } else if (savedExecutionMode(meta) instanceof String value) {
             try { uiReq.setExecutionMode(com.example.lms.domain.enums.ExecutionMode.valueOf(value)); }
             catch (IllegalArgumentException invalid) { traceSuppressedMergeSkipped(log, "execution_mode_restore", session, invalid); }
         }

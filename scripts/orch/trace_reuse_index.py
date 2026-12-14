@@ -14,15 +14,21 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Any
 
 TRACE_INDEX_SCHEMA = "awx.verified-trace-index.v1"
 TRACE_AUTO_SEED_ENV = "AWX_TRACE_AUTO_SEED"
 _REPO_FILE_RE = re.compile(
-    r"(?<![\w/\\.-])((?:scripts|src|docs|configs|tools|\.agents)[/\\][A-Za-z0-9_./\\-]+\.(?:py|java|ps1|json|md|yml|yaml|toml|js|ts))"
+    r"(?<![\w/\\.:-])((?:scripts|src|docs|configs|tools|\.agents|main[/\\](?:java|resources))"
+    r"[/\\][A-Za-z0-9_./\\-]+\.(?:py|java|ps1|json|md|yml|yaml|toml|js|ts|html|css))"
 )
-_SECRET_SEG_RE = re.compile(r"(?:^|[/\\])(?:\.env|\.secrets|secrets|auth\.json|.*\.(?:pem|key|pfx|p12|jks))(?:$|[/\\])", re.I)
+_SECRET_SEG_RE = re.compile(
+    r"(?:^|/)(?:\.git|\.?(?:secrets?|credentials?|tokens?|auth)(?:\.[^/]+)?"
+    r"|(?:\.env|shared\.env)(?:\.[^/]*)?|[^/]+\.(?:pem|key|pfx|p12|jks|keystore))(?:$|/)",
+    re.I,
+)
 
 # Built-in counterexample catalog distilled from SOL-5 R1-R3 + d10/d13/d14 empirical failures.
 COUNTEREXAMPLE_GUARDS: tuple[dict[str, Any], ...] = (
@@ -98,19 +104,36 @@ def trace_auto_seed_enabled() -> bool:
 
 
 def _canon_rel(path_str: str) -> str | None:
-    norm = str(path_str or "").strip().replace("\\", "/").lstrip("./")
-    if not norm or norm.startswith("/") or ".." in norm.split("/") or _SECRET_SEG_RE.search(norm):
+    if not isinstance(path_str, str):
+        return None
+    norm = path_str.replace("\\", "/").removeprefix("./")
+    if (any(part in ("", ".", "..") or part.endswith((".", " ")) for part in norm.split("/"))
+            or re.search(r'[:<>"|?*\x00-\x1f]', norm) or _SECRET_SEG_RE.search(norm)):
         return None
     return norm
 
 
-def _sha256_file(path: Path) -> str | None:
+def _sha256_file(path: Path, *, source_root: Path | None = None) -> str | None:
     try:
-        if path.is_symlink() or not path.is_file():
+        if source_root is not None:
+            relative = path.relative_to(source_root).as_posix()
+            if _canon_rel(relative) != relative:
+                return None
+            # Check each lexical component before following it. resolve() hides junctions.
+            component = source_root
+            for part in relative.split("/"):
+                component /= part
+                info = component.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    return None
+            if not stat.S_ISREG(info.st_mode):
+                return None
+        elif path.is_symlink() or not path.is_file():
             return None
         with path.open("rb") as fh:
             return hashlib.file_digest(fh, "sha256").hexdigest()
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -165,19 +188,25 @@ def _collect_result_artifact_hashes(result_dir: str, repo_root: Path) -> dict[st
     return out
 
 
-def _canonical_result_digest(result_dir: str, repo_root: Path) -> str | None:
+def _result_json_evidence(result_dir: str, repo_root: Path) -> tuple[str, str, str] | None:
     target = _resolve_result_path(result_dir, repo_root)
     if target is None or target.is_symlink():
         return None
     rj = target if (target.is_file() and target.suffix.lower() == ".json") else (target / "result.json" if target.is_dir() else None)
     if rj is not None and rj.is_file() and not rj.is_symlink():
         try:
-            parsed = json.loads(rj.read_text(encoding="utf-8-sig"))
-            raw = json.dumps(parsed, sort_keys=True, ensure_ascii=True).encode("utf-8")
-            return hashlib.sha256(raw).hexdigest()
+            raw = rj.read_bytes()
+            parsed = json.loads(raw)
+            canonical = json.dumps(parsed, sort_keys=True, ensure_ascii=True).encode("utf-8")
+            return hashlib.sha256(canonical).hexdigest(), rj.name, hashlib.sha256(raw).hexdigest()
         except (OSError, ValueError, TypeError):
             return None
     return None
+
+
+def _canonical_result_digest(result_dir: str, repo_root: Path) -> str | None:
+    evidence = _result_json_evidence(result_dir, repo_root)
+    return evidence[0] if evidence else None
 
 
 def _result_artifacts_verified(rec: dict[str, Any], repo_root: Path) -> bool:
@@ -197,25 +226,22 @@ def _result_artifacts_verified(rec: dict[str, Any], repo_root: Path) -> bool:
     return canon_sha is not None and canon_sha == exp_res_sha
 
 
-def extract_inspected_file_hashes(spec: dict[str, Any], repo_root: Path) -> dict[str, str]:
-    """Hash concrete existing repo files referenced in allowed_paths or goal/context."""
-    root = Path(repo_root).resolve()
-    candidates: list[str] = []
-    for p in spec.get("allowed_paths") or spec.get("allowedPaths") or []:
-        c = _canon_rel(p)
-        if c:
-            candidates.append(c)
+def _inspected_paths(spec: dict[str, Any]) -> set[str]:
+    candidates = set(_canon_allowed_paths(spec))
     blob = f"{spec.get('goal') or ''}\n{spec.get('context') or ''}"
     for m in _REPO_FILE_RE.finditer(blob):
         c = _canon_rel(m.group(1))
         if c:
-            candidates.append(c)
+            candidates.add(c)
+    return candidates
+
+
+def extract_inspected_file_hashes(spec: dict[str, Any], repo_root: Path) -> dict[str, str]:
+    """Hash concrete existing repo files referenced in allowed_paths or goal/context."""
+    root = Path(repo_root).resolve()
     hashes: dict[str, str] = {}
-    for rel in dict.fromkeys(candidates):
-        full = (root / rel).resolve()
-        if not full.is_relative_to(root):
-            continue
-        digest = _sha256_file(full)
+    for rel in sorted(_inspected_paths(spec)):
+        digest = _sha256_file(root / rel, source_root=root)
         if digest is not None:
             hashes[rel] = digest
     return hashes
@@ -269,6 +295,52 @@ def default_index_path(repo_root: Path) -> Path:
     return Path(repo_root) / "var" / "central-coord" / "verified_trace_index.jsonl"
 
 
+def _latest_rows(index: Path) -> dict[str, dict[str, Any]]:
+    rows = {}
+    for line in index.read_text(encoding="utf-8", errors="replace").splitlines():
+        with contextlib.suppress(ValueError):
+            row = json.loads(line)
+            if isinstance(row, dict) and row.get("schema") == TRACE_INDEX_SCHEMA and isinstance(row.get("runId"), str):
+                rows.pop(row["runId"], None)
+                rows[row["runId"]] = row
+    return rows
+
+
+def _supplement_pass(previous, entry, repo_root, recorded_sources, live_sources) -> dict[str, Any] | None:
+    contract = ("goalSha256", "contextSha256", "acceptanceSha256", "allowedPaths", "access")
+    if any(previous.get(key) != entry[key] for key in contract):
+        return None
+    merged = dict(previous)
+    for key in ("baseCommit", "fleetId", "worker", "resultSha256", "resultDir"):
+        prior, supplied = previous.get(key), entry[key]
+        if prior and supplied and prior != supplied:
+            return None
+        if supplied:
+            merged[key] = supplied
+
+    prior_sources = previous.get("inspectedFilesSha256") or {}
+    source_hashes = recorded_sources or prior_sources
+    if any(source_hashes.get(path) != digest for path, digest in prior_sources.items()):
+        return None
+    if live_sources is not None and any(live_sources.get(path) != digest for path, digest in source_hashes.items()):
+        return None
+    merged["inspectedFilesSha256"] = source_hashes
+
+    rdir = merged.get("resultDir") or ""
+    result = _result_json_evidence(rdir, repo_root)
+    if result is None or result[0] != merged.get("resultSha256"):
+        return None
+    prior_artifacts = previous.get("resultArtifactsSha256") or {}
+    if prior_artifacts:
+        live_artifacts = _collect_result_artifact_hashes(rdir, repo_root)
+        if any(live_artifacts.get(name) != digest for name, digest in prior_artifacts.items()):
+            return None
+    merged["resultArtifactsSha256"] = {**prior_artifacts, result[1]: result[2]}
+    if merged == previous:
+        return None
+    return merged
+
+
 def record_verified_pass(
     *,
     repo_root: Path,
@@ -279,42 +351,55 @@ def record_verified_pass(
     manifest_path: Path | str | None = None,
     base_commit: str = "",
     index_path: Path | None = None,
+    capture_live_source: bool = True,
 ) -> dict[str, Any] | None:
-    """Append one verified PASS receipt (idempotent by run_id) with live inspected-file SHA-256s."""
-    eff_run_id = str(run_id or job.get("run_id") or "").strip()
-    if not eff_run_id or job.get("stage") != "PASS":
+    """Append a first PASS observation or a stronger compatible receipt for the same run."""
+    job_run_id = str(job.get("run_id") or "").strip()
+    eff_run_id = str(run_id or job_run_id).strip()
+    if not eff_run_id or (job_run_id and job_run_id != eff_run_id) or job.get("stage") != "PASS":
         return None
     eff_fleet_id = str(fleet_id or (Path(manifest_path).stem if manifest_path else "") or "")
     idx = Path(index_path) if index_path else default_index_path(repo_root)
-    inspected = extract_inspected_file_hashes(spec, repo_root)
+    recorded_sources = job.get("inspectedFilesSha256")
+    if recorded_sources is not None and (
+        not isinstance(recorded_sources, dict)
+        or not recorded_sources.keys() <= _inspected_paths(spec)
+        or any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) for sha in recorded_sources.values())
+    ):
+        return None
+    live_sources = extract_inspected_file_hashes(spec, repo_root) if capture_live_source else None
     rdir = str(job.get("resultDir") or "")
-    result_arts = _collect_result_artifact_hashes(rdir, repo_root)
     entry = {
         "schema": TRACE_INDEX_SCHEMA,
         "runId": eff_run_id,
         "fleetId": eff_fleet_id,
         "worker": str(spec.get("worker") or job.get("worker") or ""),
-        "access": str(spec.get("access") or job.get("access") or "edit"),
+        "access": str(spec.get("access") or job.get("access") or "edit").lower(),
         "baseCommit": str(base_commit or ""),
         "goalSha256": _norm_text_sha(spec.get("goal") or ""),
         "contextSha256": _norm_text_sha(spec.get("context") or ""),
         "acceptanceSha256": _acceptance_sha(spec.get("acceptance")),
         "allowedPaths": _canon_allowed_paths(spec),
-        "inspectedFilesSha256": inspected,
+        "inspectedFilesSha256": recorded_sources if recorded_sources is not None else (live_sources or {}),
         "resultDir": rdir,
         "resultSha256": str(job.get("resultSha256") or ""),
-        "resultArtifactsSha256": result_arts,
+        "resultArtifactsSha256": {},
         "verifiedAtUtc": datetime.now(timezone.utc).isoformat(),
     }
     try:
         with _index_lock(idx):
-            if idx.is_file():
-                for ln in idx.read_text(encoding="utf-8", errors="replace").splitlines():
-                    try:
-                        if json.loads(ln).get("runId") == entry["runId"]:
-                            return entry
-                    except ValueError:
-                        continue
+            previous = _latest_rows(idx).get(eff_run_id) if idx.is_file() else None
+            if previous is not None:
+                entry = _supplement_pass(previous, entry, repo_root, recorded_sources, live_sources)
+                if entry is None:
+                    return None
+            elif capture_live_source:
+                entry["resultArtifactsSha256"] = _collect_result_artifact_hashes(rdir, repo_root)
+            else:
+                result = _result_json_evidence(rdir, repo_root)
+                if not recorded_sources or result is None or result[0] != entry["resultSha256"]:
+                    return None
+                entry["resultArtifactsSha256"] = {result[1]: result[2]}
             with idx.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
     except (OSError, TimeoutError):
@@ -340,24 +425,18 @@ def lookup_reusable_trace(
     if not idx.is_file():
         return {"classification": "UNCONFIRMED", "reason": "index_empty", "counterexampleGuards": guards}
 
-    live_hashes = extract_inspected_file_hashes(spec, repo_root)
+    root = Path(repo_root).resolve()
+    live_hashes = extract_inspected_file_hashes(spec, root)
+    live_paths = live_hashes.keys()
+    extra_hashes: dict[str, str | None] = {}
     goal_sha = _norm_text_sha(spec.get("goal") or "")
     ctx_sha = _norm_text_sha(spec.get("context") or "")
     acc_sha = _acceptance_sha(spec.get("acceptance"))
     canon_allowed = _canon_allowed_paths(spec)
     access = str(spec.get("access") or "edit").lower()
 
-    rows: list[dict[str, Any]] = []
     try:
-        for ln in idx.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not ln.strip():
-                continue
-            try:
-                rec = json.loads(ln)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and rec.get("schema") == TRACE_INDEX_SCHEMA and rec.get("runId"):
-                rows.append(rec)
+        rows = _latest_rows(idx).values()
     except OSError:
         return {"classification": "UNCONFIRMED", "reason": "index_unreadable", "counterexampleGuards": guards}
 
@@ -369,13 +448,10 @@ def lookup_reusable_trace(
 
     for rec in rows:
         rec_files = rec.get("inspectedFilesSha256") or {}
-        if not isinstance(rec_files, dict):
+        if not isinstance(rec_files, dict) or not rec_files:
             continue
-        # Verify every recorded inspected file against current live disk SHA-256
-        all_files_current = bool(rec_files) and all(
-            _sha256_file((Path(repo_root) / rel).resolve()) == sha for rel, sha in rec_files.items()
-        )
-        overlap = set(live_hashes).intersection(rec_files)
+        overlap = live_paths & rec_files.keys()
+        same_files = live_paths == rec_files.keys()
         rec_allowed = sorted(_canon_rel(p) for p in (rec.get("allowedPaths") or []) if _canon_rel(p))
         rec_ctx = rec.get("contextSha256")
         has_full_v2_fields = (
@@ -390,8 +466,7 @@ def lookup_reusable_trace(
             and rec.get("acceptanceSha256") == acc_sha
             and rec_ctx == ctx_sha
             and rec_allowed == canon_allowed
-            and bool(rec_files)
-            and set(live_hashes) == set(rec_files)
+            and same_files
         )
         legacy_same_goal = (
             not has_full_v2_fields
@@ -399,9 +474,21 @@ def lookup_reusable_trace(
             and rec.get("acceptanceSha256") == acc_sha
             and rec_allowed == canon_allowed
         )
-        same_scope_acc = (
-            bool(live_hashes) and set(live_hashes) == set(rec_files) and rec.get("acceptanceSha256") == acc_sha
-        )
+        same_scope_acc = same_files and rec.get("acceptanceSha256") == acc_sha
+        if not (same_contract or legacy_same_goal or same_scope_acc or overlap):
+            continue
+
+        all_files_current = False
+        for rel, sha in rec_files.items():
+            current = live_hashes.get(rel)
+            if rel not in live_hashes and _canon_rel(rel) == rel:
+                if rel not in extra_hashes:
+                    extra_hashes[rel] = _sha256_file(root / rel, source_root=root)
+                current = extra_hashes[rel]
+            if current is None or current != sha:
+                break
+        else:
+            all_files_current = True
 
         if same_contract:
             if not all_files_current:
@@ -410,7 +497,7 @@ def lookup_reusable_trace(
                 missing_artifact_hits.append(rec)
             else:
                 exact_live_hits.append(rec)
-        elif (legacy_same_goal or same_scope_acc or overlap) and all_files_current:
+        elif all_files_current:
             conditional_hits.append(rec)
         elif overlap:
             adaptable_hits.append(rec)
@@ -495,10 +582,16 @@ def backfill_from_manifest(manifest_path: Path, repo_root: Path, *, index_path: 
     if not m.is_file():
         return 0
     doc = json.loads(m.read_text(encoding="utf-8-sig"))
-    plan_path = Path(str(doc.get("plan") or ""))
+    plan_ref = str(doc.get("plan") or "")
+    if not plan_ref:
+        return 0
+    plan_path = Path(repo_root) / plan_ref
     if not plan_path.is_file():
         return 0
-    plan_doc = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    plan_bytes = plan_path.read_bytes()
+    if hashlib.sha256(plan_bytes).hexdigest() != doc.get("planSha256"):
+        return 0
+    plan_doc = json.loads(plan_bytes)
     tasks_by_worker = {str(t.get("worker") or ""): t for t in (plan_doc.get("tasks") or []) if isinstance(t, dict)}
     added = 0
     fleet_id = str(plan_doc.get("fleetId") or m.stem)
@@ -520,6 +613,7 @@ def backfill_from_manifest(manifest_path: Path, repo_root: Path, *, index_path: 
             job=job_for_rec,
             fleet_id=fleet_id,
             index_path=index_path,
+            capture_live_source=False,
         ):
             added += 1
     return added

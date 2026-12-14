@@ -71,6 +71,11 @@ final class ChatInitialEvidencePipeline {
             if (searchLimitMs <= 0L || (budget != null && (budget.expired() || searchBudgetMs <= 0L))) {
                 TraceStore.put("retrieval.web.admission", "skipped_budget_exhausted");
                 TraceStore.put("retrieval.web.failureClass", "budget_exhausted");
+                // The reserve rules out new I/O, including fallback. The supplier may already have finished.
+                if (request.webEnabled() && searchLimitMs > 0 && budget != null && !budget.expired()) {
+                    fused = alreadyAcquired(request.web());
+                    if (!fused.isEmpty()) TraceStore.put("retrieval.web.reserveReuseCount", fused.size());
+                }
             } else {
                 TraceStore.put("retrieval.web.admission", "admitted");
                 ChatRunExecutionContext.reportRagStage("source_search_started", "source search started");
@@ -90,10 +95,11 @@ final class ChatInitialEvidencePipeline {
                     }
                 }
                 TraceStore.put("retrieval.web.admittedCount", fused == null ? 0 : fused.size());
-                if (!admittedPriorEvidence.isEmpty()) {
-                    fused = java.util.stream.Stream.concat(fused.stream(), admittedPriorEvidence.stream())
-                            .distinct().toList();
-                }
+            }
+            if (!admittedPriorEvidence.isEmpty() && fused != admittedPriorEvidence) {
+                fused = fused.isEmpty() ? admittedPriorEvidence
+                        : java.util.stream.Stream.concat(fused.stream(), admittedPriorEvidence.stream())
+                                .distinct().toList();
             }
         } else if (request.ragOnly() != null) {
             ChatRunExecutionContext.reportRagStage("source_search_started", "source search started");
@@ -133,5 +139,17 @@ final class ChatInitialEvidencePipeline {
         }
         if (request.webEnabled()) RagEvidenceAttributionService.traceWebLineage("rerank", rerank.topDocs());
         return new Result(fused, rerank.topDocs(), metadata, rules, knobs, rerank.keepN(), ragOnlyCompleted);
+    }
+
+    private static List<Content> alreadyAcquired(ChatWebRetrievalStep.Request web) {
+        if (web.hints() == null || !web.hints().isAllowWeb()) return List.of();
+        // An explicit empty supplier result is authoritative too.
+        if (web.approvedEvidence() != null) return web.approvedEvidence();
+        int limit = Math.min(web.limit(), web.lightMode() ? 8 : 12);
+        String primary = web.planned() == null ? web.query()
+                : web.planned().stream().filter(java.util.Objects::nonNull).findFirst().orElse(web.query());
+        var matched = ChatWebRetrievalStep.matchingPrefetchedWebContents(web.metadata(), primary, limit);
+        if (!matched.isEmpty() || java.util.Objects.equals(primary, web.query())) return matched;
+        return ChatWebRetrievalStep.matchingPrefetchedWebContents(web.metadata(), web.query(), limit);
     }
 }

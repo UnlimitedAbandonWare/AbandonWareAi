@@ -338,8 +338,9 @@ class SnapshotTests(unittest.TestCase):
             captured["env"] = k.get("env")
             captured["argv"] = a[0]
             return original(*a, **k)
-        with patch.dict(os.environ, {"GIT_DIR": "x",
-                                     "GIT_INDEX_FILE": "ambient"}), \
+        # Keep the native Windows child environment intact for later Git fixtures.
+        ambient = dict(os.environ, GIT_DIR="x", GIT_INDEX_FILE="ambient")
+        with patch.object(ags.os, "environ", ambient), \
                 patch.object(ags.subprocess, "run", side_effect=spy):
             ags.run_git(self.repo, ["version"],
                         env_extra={"GIT_INDEX_FILE": "explicit"})

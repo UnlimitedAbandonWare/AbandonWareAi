@@ -11,10 +11,12 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 SCHEMA = "awx.uaw-synergy-growth-loop.v1"
@@ -303,6 +305,152 @@ def _check_entry_currency(entry: dict[str, Any], root: Path = REPO_ROOT) -> tupl
     return ("DRIFT" if any_drift else "CURRENT"), checked
 
 
+def _binding_symbol_present(raw_bytes: bytes, symbol: str) -> bool:
+    sym = str(symbol or "").strip()
+    if not sym:
+        return True
+    if sym.encode("utf-8") in raw_bytes:
+        return True
+    if "." in sym:
+        tail = sym.split(".")[-1].strip()
+        if tail and tail.encode("utf-8") in raw_bytes:
+            return True
+    return False
+
+
+def refresh_verified_bindings(
+    *,
+    knowledge_path: Path = DEFAULT_KNOWLEDGE_PATH,
+    root: Path = REPO_ROOT,
+    dry_run: bool = False,
+    backup_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Revalidate drifted VERIFIED entries when bound files still contain their verified symbols."""
+    orig_bytes = knowledge_path.read_bytes()
+    doc = json.loads(orig_bytes.decode("utf-8-sig"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+        raise ValueError("invalid-knowledge-store")
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    refreshed: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+
+    for entry in doc["entries"]:
+        if not isinstance(entry, dict) or str(entry.get("status") or "") != "VERIFIED":
+            continue
+        kid = str(entry.get("knowledgeId") or "")
+        bindings = ((entry.get("sourceAndVersion") or {}).get("sourceBindings")) or []
+        if not bindings:
+            continue
+
+        pending_updates: list[tuple[dict[str, Any], str, str]] = []
+        entry_block_reason: str | None = None
+        for b in bindings:
+            rel = str(b.get("repoPath") or "").strip()
+            expected = str(b.get("sha256") or "").strip().lower()
+            target = root / rel if rel else None
+            if target is None or not target.is_file() or target.is_symlink():
+                entry_block_reason = f"missing_file:{rel}"
+                break
+            raw = target.read_bytes()
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual == expected:
+                continue
+            sym = str(b.get("symbol") or "").strip()
+            if not _binding_symbol_present(raw, sym):
+                entry_block_reason = f"missing_symbol:{rel}:{sym}"
+                break
+            pending_updates.append((b, expected, actual))
+
+        if entry_block_reason:
+            blocked.append({"knowledgeId": kid, "reason": entry_block_reason})
+            continue
+        if not pending_updates:
+            continue
+
+        changed_paths = []
+        for b, old_sha, new_sha in pending_updates:
+            if old_sha:
+                b["previousSha256"] = old_sha
+            b["sha256"] = new_sha
+            b["refreshedAtUtc"] = now_iso
+            changed_paths.append(str(b.get("repoPath") or ""))
+        entry["lastRefreshedAtUtc"] = now_iso
+        refreshed.append({"knowledgeId": kid, "paths": changed_paths})
+
+    if not refreshed:
+        return {
+            "schemaVersion": SCHEMA,
+            "action": "refresh-bindings",
+            "ok": True,
+            "outcome": "noop_unchanged",
+            "writes": 0,
+            "refreshedEntries": [],
+            "blockedEntries": blocked,
+        }
+
+    doc["generatedAtUtc"] = now_iso
+    payload = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if dry_run or payload == orig_bytes:
+        return {
+            "schemaVersion": SCHEMA,
+            "action": "refresh-bindings",
+            "ok": True,
+            "outcome": "dry_run" if dry_run else "noop_unchanged",
+            "writes": 0,
+            "refreshedEntries": refreshed,
+            "blockedEntries": blocked,
+        }
+
+    bdir = backup_dir if backup_dir is not None else (root / "var" / "auto-doc-sync" / "uaw-backups")
+    bdir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_file = bdir / f"uaw-store-{stamp}.preimage.json"
+    backup_file.write_bytes(orig_bytes)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".uaw-store-", suffix=".tmp", dir=knowledge_path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp, knowledge_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    return {
+        "schemaVersion": SCHEMA,
+        "action": "refresh-bindings",
+        "ok": True,
+        "outcome": "refreshed",
+        "writes": 1,
+        "backupPath": str(backup_file.relative_to(root).as_posix()) if backup_file.is_relative_to(root) else str(backup_file),
+        "preimageSha256": hashlib.sha256(orig_bytes).hexdigest(),
+        "postimageSha256": hashlib.sha256(payload).hexdigest(),
+        "refreshedEntries": refreshed,
+        "blockedEntries": blocked,
+    }
+
+
+def sync_to_catalog(
+    *,
+    knowledge_path: Path = DEFAULT_KNOWLEDGE_PATH,
+    root: Path = REPO_ROOT,
+    dry_run: bool = False,
+    export_feed: str | None = None,
+) -> dict[str, Any]:
+    """Promote current VERIFIED UAW entries into the canonical historical dev knowledge catalog."""
+    try:
+        import dev_knowledge_catalog as dkc
+    except ImportError:
+        from scripts import dev_knowledge_catalog as dkc  # type: ignore
+    return dkc.sync_verified_sources(
+        root,
+        uaw_store_path=knowledge_path,
+        dry_run=dry_run,
+        export_feed_path=export_feed,
+    )
+
+
 def _tokenize(text: str) -> set[str]:
     return {t for t in re.findall(r"[a-z0-9_가-힣]+", (text or "").lower()) if len(t) >= 2}
 
@@ -570,6 +718,18 @@ def main(argv: list[str] | None = None) -> int:
     p_v = sub.add_parser("verify-retrieval", help="Run 12-query knowledge retrieval verification benchmark")
     p_v.add_argument("--out", default="")
     p_v.add_argument("--knowledge-path", default=str(DEFAULT_KNOWLEDGE_PATH))
+    p_v.add_argument("--sync-catalog", action="store_true", help="Also sync verified entries into dev_knowledge_catalog")
+
+    p_rb = sub.add_parser("refresh-bindings", help="Revalidate drifted VERIFIED bindings when symbols still exist")
+    p_rb.add_argument("--knowledge-path", default=str(DEFAULT_KNOWLEDGE_PATH))
+    p_rb.add_argument("--dry-run", action="store_true")
+    p_rb.add_argument("--out", default="")
+
+    p_sc = sub.add_parser("sync-catalog", help="Promote current VERIFIED knowledge into dev_knowledge_catalog")
+    p_sc.add_argument("--knowledge-path", default=str(DEFAULT_KNOWLEDGE_PATH))
+    p_sc.add_argument("--dry-run", action="store_true")
+    p_sc.add_argument("--export-feed", default="")
+    p_sc.add_argument("--out", default="")
 
     args = parser.parse_args(argv)
     if args.cmd == "analyze-synergy":
@@ -593,8 +753,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "verify-retrieval":
         res = verify_retrieval(knowledge_path=Path(args.knowledge_path))
+        if args.sync_catalog and res["allPassed"]:
+            res["catalogSync"] = sync_to_catalog(knowledge_path=Path(args.knowledge_path))
         _write_out(args.out or None, res)
         return 0 if res["allPassed"] else 1
+    if args.cmd == "refresh-bindings":
+        res = refresh_verified_bindings(knowledge_path=Path(args.knowledge_path), dry_run=args.dry_run)
+        _write_out(args.out or None, res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "sync-catalog":
+        res = sync_to_catalog(
+            knowledge_path=Path(args.knowledge_path),
+            dry_run=args.dry_run,
+            export_feed=args.export_feed or None,
+        )
+        _write_out(args.out or None, res)
+        return 0 if res.get("ok") else 1
     return 2
 
 

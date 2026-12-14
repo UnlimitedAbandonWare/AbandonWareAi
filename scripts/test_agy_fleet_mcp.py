@@ -21,6 +21,42 @@ import agy_fleet_mcp  # noqa: E402
 
 
 class AgyFleetMcpAndHookTests(unittest.TestCase):
+    def test_campaign_cockpit_preserves_control_state_within_formatted_utf8_budget(self):
+        packet = {
+            "ok": True, "campaignId": "handoff-1", "cycleStage": "USER_STOPPED",
+            "executionOwner": "agy", "subDealer": "codex",
+            "commandHandoff": {"id": "receipt-1", "status": "AWAITING_ACK", "to": "codex"},
+            "termination": {"terminate": False, "status": "CONTINUE", "remainingCount": 6,
+                            "nextReadyIds": ["task-" + "a" * 70] * 6},
+            "solRoles": {"sol-5": "PENDING"},
+            "compactionCard": {"directiveRevision": 3, "intentVerified": True,
+                               "driftDetected": False, "remainingAcceptance": ["검증" * 70] * 3},
+        }
+        original = json.dumps(packet)
+        with patch.object(agy_fleet_mcp, "_refresh_modules"), patch.object(
+                agy_fleet_mcp, "_campaign_dispatch_from_selector", return_value=packet):
+            result = agy_fleet_mcp.agy_turn_cockpit(focus="campaign:handoff-1")
+        self.assertLess(agy_fleet_mcp._wire_bytes(result), agy_fleet_mcp.COCKPIT_MAX_BYTES)
+        self.assertTrue(result["truncated"])
+        for key in ("ok", "campaignId", "cycleStage", "executionOwner", "commandHandoff", "solRoles"):
+            self.assertEqual(result[key], packet[key])
+        self.assertEqual(result["compactionCard"]["directiveRevision"], 3)
+        self.assertFalse(result["termination"]["terminate"])
+        self.assertEqual(result["termination"]["remainingCount"], 6)
+        self.assertEqual(json.dumps(packet), original)
+
+    def test_campaign_cockpit_keeps_small_packets_and_fails_closed_on_oversized_control(self):
+        packet = {"ok": True, "campaignId": "handoff-2", "cycleStage": "USER_STOPPED",
+                  "termination": {"status": "CONTINUE", "terminate": False}}
+        with patch.object(agy_fleet_mcp, "_refresh_modules"), patch.object(
+                agy_fleet_mcp, "_campaign_dispatch_from_selector", return_value=packet):
+            self.assertEqual(agy_fleet_mcp.agy_turn_cockpit(focus="campaign:handoff-2"), packet)
+            packet["commandHandoff"] = {"id": "x" * 2000, "status": "AWAITING_ACK"}
+            result = agy_fleet_mcp.agy_turn_cockpit(focus="campaign:handoff-2")
+        self.assertLess(agy_fleet_mcp._wire_bytes(result), agy_fleet_mcp.COCKPIT_MAX_BYTES)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["campaignId"], "handoff-2")
+
     def test_managed_alias_cannot_run_an_antigravity_intake_tick(self):
         root = "data/agent-handoff/devin-fleet"
         with patch.object(agy_fleet_mcp, "_run_script") as run:

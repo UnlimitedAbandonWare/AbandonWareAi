@@ -80,6 +80,24 @@ class CampaignHandoffTests(unittest.TestCase):
         jobs["w1"].update(run_id=self.foreign, stage="ACTIVE", state="RUNNING")
         return False
 
+    def test_stopped_campaign_collects_existing_run_without_submitting(self):
+        with patch.object(progress, "submit", side_effect=self.launch_one) as dispatch:
+            self.tick()
+            dispatch.assert_called_once()
+        for stopped_fields in ({"status": "STOPPED"}, {"status": "RUNNING", "cycleStage": "USER_STOPPED"}):
+            with self.subTest(stopped_fields=stopped_fields):
+                doc = self.store.load()
+                doc.update(stopped_fields)
+                self.store.save(doc)
+                with patch.object(progress, "submit", return_value=False) as dispatch, patch.object(
+                    progress, "collect", return_value={}
+                ) as collect:
+                    state = self.tick()
+                    dispatch.assert_not_called()
+                    collect.assert_called_once()
+                self.assertEqual(state["campaignCommand"], "campaign-user-stopped")
+                self.assertEqual(state["jobs"]["w1"]["run_id"], self.foreign)
+
     def test_freeze_retry_ack_keeps_same_run_and_only_correct_receiver_submits(self):
         with patch.object(progress, "submit", side_effect=self.launch_one) as dispatch:
             first = self.tick()
@@ -119,6 +137,43 @@ class CampaignHandoffTests(unittest.TestCase):
                                         repo_root=self.root)
         with self.assertRaisesRegex(ValueError, "campaign-already-exists"):
             engine.init_campaign(self.store, goal="Replace campaign", acceptance=["erase IDs"], repo_root=self.root)
+
+    def test_desktop_quota_without_percentage_collects_original_run_before_ack(self):
+        import work_journal as journal
+        from agy_dot_relay import desktop_cycle
+        from agy_campaign_command import acknowledge_handoff, _desktop_stop
+
+        task = self.store.campaign_id
+        session = "7c17c258-d070-4132-afde-e89e920fc74d"
+        journal.open_journal(self.root, task, "agy", "Finish recorded task", [])
+        journal.add_note(self.root, task, "plan", "INTENT: finish recorded task", [], conversation_id=session)
+        event = {"taskId": task, "conversationId": session, "workspacePaths": [str(self.root)]}
+        with patch.object(progress, "submit", side_effect=self.launch_one) as dispatch:
+            self.assertEqual(self.tick()["jobs"]["w1"]["run_id"], self.foreign)
+            desktop_cycle(self.root, {**event, "reasonCode": "QUOTA_EXHAUSTED", "conversationId": "mismatch"})
+            self.assertIsNone(_desktop_stop(self.store.load(), self.root))
+            desktop_cycle(self.root, {**event, "reasonCode": "NETWORK_ERROR"})
+            self.assertIsNone(_desktop_stop(self.store.load(), self.root))
+            desktop_cycle(self.root, {**event, "statusCode": 429})
+            stop = _desktop_stop(self.store.load(), self.root)
+            self.assertEqual(stop["kind"], "RATE_LIMIT")
+            frozen = self.tick()
+            self.assertEqual(frozen["jobs"]["w1"]["run_id"], self.foreign)
+            self.assertEqual(progress.collect.call_args.args[1]["w1"]["run_id"], self.foreign)
+            dispatch.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "campaign-desktop-provider-stopped"):
+                engine.append_followup_wave(self.store, "wave-2", [{**self.task, "worker": "w2"}], repo_root=self.root)
+            with self.assertRaisesRegex(ValueError, "handoff-desktop-stop-evidence-mismatch"):
+                self.request({**stop, "taskId": "other-task"})
+            pending = self.request(stop)["handoff"]
+            self.assertEqual(pending["snapshot"]["waves"][0]["jobs"]["w1"]["run_id"], self.foreign)
+            self.assertEqual(self.ack(pending["id"])["executionOwner"], "codex")
+            with self.assertRaisesRegex(ValueError, "handoff-ack-reference-mismatch"):
+                acknowledge_handoff(self.store, pending["id"], receiver="codex", receiver_ref="other-turn",
+                                    repo_root=self.root)
+            self.tick()
+            dispatch.assert_called_once()
+            self.assertEqual(self.tick(commander="codex")["jobs"]["w1"]["run_id"], self.foreign)
 
     def test_manual_ack_and_legacy_ledger_do_not_attest_native_receipt(self):
         from agy_campaign_command import command_status

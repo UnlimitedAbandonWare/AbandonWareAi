@@ -10,7 +10,7 @@ import sys
 import time
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import devin_fleet_orchestrate as fleet
 import devin_fleet_progress as progress
@@ -28,6 +28,64 @@ def run_id(name):
 
 
 class FleetProgressTests(unittest.TestCase):
+    def test_stopped_campaign_observes_runtime_receipt_and_defers_verify_until_active(self):
+        target = "main/java/Fixture.java"
+        patch.object(fleet, "REPO_ROOT", self.root).start()
+        self.write_plan(task("runtime", access="edit", allowed_paths=[target]))
+        self.assertEqual(self.advance()[0], 0)
+        self.complete("runtime")
+        rid = run_id("runtime")
+        self.receipts[rid]["verifies"] = [{"state": "DONE", "accepted": True}]
+        campaign = {"campaignId": "fixture", "executionOwner": "codex", "status": "STOPPED"}
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"),
+        ])
+        with patch.object(progress.campaign_command, "campaign_store_for_wave", return_value=MagicMock()), \
+                patch.object(progress.campaign_command, "bound_wave_state", return_value=campaign), \
+                patch("devin_fleet_parallel_ext.runtime_completion_request", return_value=([target], [])), \
+                patch.object(fleet, "run_process", side_effect=[
+                    {"status": "enqueued", "ticket": {"id": "verify-fixture"}},
+                    {"status": "released"},
+                ]) as coordinator:
+            self.queried.clear()
+            stopped = progress.tick(self.manifest, args, fleet)
+            coordinator.assert_not_called()
+            self.assertEqual(self.queried, [("status", [rid]), ("result", [rid])])
+            job = stopped["jobs"]["runtime"]
+            self.assertEqual((job["stage"], job["run_id"], job["released"]), ("RELEASE_PENDING", rid, False))
+            self.assertEqual(job["resultSha256"], progress.result_digest(self.receipts[rid]["result_json"]))
+
+            campaign["status"] = "RUNNING"
+            resumed = progress.tick(self.manifest, args, fleet)["jobs"]["runtime"]
+            self.assertEqual([call.args[0][3] for call in coordinator.call_args_list],
+                             ["enqueue-verify", "release-edit"])
+            self.assertEqual((resumed["stage"], resumed["run_id"], resumed["verifyTicketId"]),
+                             ("PASS", rid, "verify-fixture"))
+
+    def test_stopped_campaign_defers_context_replacement_and_preserves_original_id(self):
+        self.bind()
+        self.write_plan(task("runtime"))
+        self.assertEqual(self.advance("--instruction-ref", self.instruction)[0], 0)
+        rid = run_id("runtime")
+        self.complete("runtime", accepted=False, state="FAILED", reason="context overflow")
+        row = self.states[rid]
+        row.update(devin_run_dir=str(self.root / "managed-run"), dispatchRunId="recorder-run")
+        Path(row["devin_run_dir"]).mkdir()
+        self.recorder(row)
+        campaign = {"campaignId": "fixture", "executionOwner": "codex", "status": "STOPPED"}
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"), "--instruction-ref", self.instruction,
+        ])
+        with patch.object(progress.campaign_command, "campaign_store_for_wave", return_value=MagicMock()), \
+                patch.object(progress.campaign_command, "bound_wave_state", return_value=campaign):
+            stopped = progress.tick(self.manifest, args, fleet)["jobs"]["runtime"]
+        self.assertEqual((stopped["stage"], stopped["run_id"]), ("REVIEW", rid))
+        self.assertNotIn("priorAttempt", stopped)
+        self.assertEqual(stopped["resultSha256"], progress.result_digest(self.receipts[rid]["result_json"]))
+        self.assertEqual(self.dispatched, ["runtime"])
+
     def test_host_admission_zero_runs_sol_without_registering_or_moving_existing_id(self):
         import sol62_fallback_executor as sol
 
@@ -490,6 +548,48 @@ class FleetProgressTests(unittest.TestCase):
                 out = self.advance()[1]
         self.assertEqual(out["jobs"]["edit-sub"]["stage"], "PASS")
         self.assertEqual(out["jobs"]["edit-sub"]["run_id"], run_id("edit-sub"))
+
+    def test_handoff_registration_fences_another_manifest_before_native_launch(self):
+        from scripts.orch.dyn.continuity_handoff import ContinuityLedger
+
+        ledger = ContinuityLedger(self.root / "coord")
+        packet = {"handoffId": "handoff-1", "fleetId": "check", "instructionEpoch": 7,
+                  "taskIdentity": {"taskId": "resumed", "instructionEpoch": 7}, "verifiedWork": {}}
+        ledger.record_handoff(packet)
+        spec = task("resumed", context="A scoped continuation", allowed_paths=[])
+
+        def submit(path):
+            job = {"stage": "READY", "access": "read-only", "continuityHandoffId": "handoff-1"}
+            jobs = {"resumed": job}
+            state = {"slots": 1, "store": str(ledger.store_dir), "jobs": jobs}
+            progress.submit(path, state, jobs, [("resumed", spec)], {"resumed": {}},
+                            fleet, time.monotonic() + 2 * progress.CALL_SEC + 10, fair_share_gate=False)
+            return job
+
+        with patch.object(fleet, "_claim_and_delegate", side_effect=OSError("killed after reserve")):
+            with self.assertRaisesRegex(OSError, "killed after reserve"):
+                submit(self.manifest)
+        saved = json.loads(self.manifest.read_bytes())["jobs"]["resumed"]
+        self.assertEqual(saved["stage"], "SUBMITTING")
+        self.assertEqual(ledger.get_latest("check", "resumed")["registrationRef"], saved["continuityRegistrationRef"])
+        competitor = self.root / "other" / self.manifest.name
+        competitor.parent.mkdir()
+        self.assertEqual(submit(competitor)["blockerReason"], "continuity_registration_held")
+        self.assertEqual(self.dispatched, [])
+        ledger.record_handoff(packet)
+        with self.assertRaisesRegex(ValueError, "continuity-epoch-already-claimed"):
+            ledger.record_handoff({**packet, "handoffId": "handoff-2"})
+        newer = {**packet, "handoffId": "handoff-3", "instructionEpoch": 8,
+                 "taskIdentity": {"taskId": "resumed", "instructionEpoch": 8}}
+        with self.assertRaisesRegex(ValueError, "continuity-registration-unreconciled"):
+            ledger.record_handoff(newer)
+        original = run_id("resumed")
+        self.assertTrue(ledger.mark_resumed("handoff-1", executor="devin", run_id=original,
+                                            registration_ref=saved["continuityRegistrationRef"]))
+        self.assertFalse(ledger.mark_resumed("handoff-1", executor="devin", run_id=run_id("duplicate"),
+                                             registration_ref=saved["continuityRegistrationRef"]))
+        ledger.record_handoff(newer)
+        self.assertEqual(ledger.get_latest("check", "resumed")["handoffId"], "handoff-3")
 
     def test_real_registration_reader_rejects_wrong_binding_and_recovers_edit(self):
         bridge = self.root / "synthetic_bridge.py"

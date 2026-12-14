@@ -1,6 +1,7 @@
 package com.example.lms.service.chat;
 
 import com.example.lms.dto.ChatStreamEvent;
+import com.example.lms.search.TraceStore;
 import org.springframework.http.codec.ServerSentEvent;
 import reactor.core.Disposable;
 import reactor.core.publisher.Sinks;
@@ -29,6 +30,7 @@ public final class ChatRunExecutionContext {
     private final java.util.concurrent.atomic.AtomicInteger oauthResponses = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger rejectedTransports = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.ConcurrentMap<String, Integer> oauthStageCounts = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile Integer firstDraftRenderedEvidenceCount;
 
     /** Installed at the public chat ingress before search preparation. */
     public synchronized void requireChatOAuth(String ownerHash, String requestedRoute) {
@@ -56,6 +58,18 @@ public final class ChatRunExecutionContext {
     public static String chatOAuthOwnerHash() {
         var run = current();
         return run == null || run.chatOAuthPolicy == null ? null : run.chatOAuthPolicy.ownerHash();
+    }
+
+    /** Capture before reactive dispatch. A run without a verified owner cannot share a chat cache. */
+    public static String webCachePartition() {
+        var run = current();
+        if (run == null) {
+            Binding binding = CURRENT.get();
+            return binding == null ? "" : binding.taskPartition;
+        }
+        var owner = chatOAuthOwnerHash();
+        var principal = owner != null && owner.matches("[a-f0-9]{64}") ? "owner:" + owner : "run:" + run.runId;
+        return org.apache.commons.codec.digest.DigestUtils.sha256Hex(principal + "\n" + run.sessionId);
     }
 
     public static String chatOAuthRequestedRoute() {
@@ -112,13 +126,18 @@ public final class ChatRunExecutionContext {
             case "answer_expansion" -> "expansion";
             default -> "other";
         };
-        return new OAuthTransportObservation(current(), purpose);
+        Object evidenceCount = "draft".equals(purpose) ? TraceStore.get("prompt.searchEvidenceRenderedCount") : null;
+        return new OAuthTransportObservation(current(), purpose,
+                evidenceCount instanceof Integer count && count >= 0 ? count : null);
     }
 
-    public record OAuthTransportObservation(ChatRunExecutionContext run, String purpose) {
+    public record OAuthTransportObservation(ChatRunExecutionContext run, String purpose, Integer renderedEvidenceCount) {
         public int started() {
             int sequence = run.oauthTransports.incrementAndGet();
-            run.oauthStageCounts.merge(purpose, 1, Integer::sum);
+            int stageCount = run.oauthStageCounts.merge(purpose, 1, Integer::sum);
+            if ("draft".equals(purpose) && stageCount == 1) {
+                run.firstDraftRenderedEvidenceCount = renderedEvidenceCount;
+            }
             return sequence;
         }
 
@@ -133,6 +152,8 @@ public final class ChatRunExecutionContext {
         facts.put("chat.llm.oauthResponses", oauthResponses.get());
         facts.put("chat.llm.rejectedTransports", rejectedTransports.get());
         oauthStageCounts.forEach((name, count) -> facts.put("chat.llm.oauth." + name, count));
+        Integer draftEvidence = firstDraftRenderedEvidenceCount;
+        if (draftEvidence != null) facts.put("prompt.answer.searchEvidenceRenderedCount", draftEvidence);
         return facts;
     }
 
@@ -1044,10 +1065,12 @@ public final class ChatRunExecutionContext {
     private static final class Binding {
         private final ChatRunExecutionContext context;
         private final Binding previous;
+        private final String taskPartition;
 
         private Binding(ChatRunExecutionContext context, Binding previous) {
             this.context = context;
             this.previous = previous;
+            this.taskPartition = context == null ? "task:" + java.util.UUID.randomUUID() : "";
         }
     }
 

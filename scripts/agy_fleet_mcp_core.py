@@ -56,10 +56,27 @@ def _dispatch_challenger_selector(raw: str, root: Path, cap_bytes: int) -> dict[
         eng = _load_challenger_engine()
         if view in ("", "status"):
             return eng.collect_status(root, campaign_id=arg, cap_bytes=cap_bytes)
+        if view == "policy":
+            import agy_native_policy as npol
+            req = arg.lower() if arg.lower() in ("auto", "carbon", "hydrogen") else "auto"
+            if req == "carbon":
+                pol = npol.resolve_model_execution_policy(selected_model=npol.CARBON, repo_root=root)
+            elif req == "hydrogen":
+                pol = npol.resolve_model_execution_policy(selected_model=npol.HYDROGEN, repo_root=root)
+            else:
+                st = eng.collect_status(root, cap_bytes=cap_bytes)
+                return {"ok": True, "schema": st.get("schema"), "nativeModel": st.get("nativeModel"), "modelPolicy": st.get("modelPolicy")}
+            return {"ok": True, "schema": eng.SCHEMA, "modelPolicy": pol}
         if view == "plan":
             if not arg:
                 return {"ok": False, "error": "challenger_plan_goal_required"}
-            return eng.build_dynamic_plan(root, goal=arg)
+            model_arg = None
+            goal_str = arg
+            head, sep, tail = arg.partition(":")
+            if sep and head.strip().lower() in ("auto", "carbon", "hydrogen") and tail.strip():
+                model_arg = head.strip().lower()
+                goal_str = tail.strip()
+            return eng.build_dynamic_plan(root, goal=goal_str, model=model_arg)
         if view == "metrics":
             base_root = root / "var" / "change-challenger-20261213"
             return eng.quantify_before_after(
@@ -132,9 +149,14 @@ def _clip_packet_to_cap(pkt: dict[str, Any], cap_bytes: int) -> dict[str, Any]:
         out["items"] = list(out["items"])
         while out["items"] and _wlen(out) > cap_bytes:
             out["items"].pop()
-    for field in ("triggers", "leaseTrace", "stageTotals"):
+    for field in ("triggers", "leaseTrace", "stageTotals", "actionableRecommendations", "categories", "sizeDistribution"):
         if field in out and _wlen(out) > cap_bytes:
             out.pop(field, None)
+    for list_field in ("sessions", "events", "topDetectedIssues"):
+        if isinstance(out.get(list_field), list) and _wlen(out) > cap_bytes:
+            out[list_field] = list(out[list_field])
+            while out[list_field] and _wlen(out) > cap_bytes:
+                out[list_field].pop()
     if isinstance(out.get("error"), str) and _wlen(out) > cap_bytes:
         out["error"] = out["error"][:120]
     return out
@@ -308,8 +330,34 @@ def _dispatch_tools_selector(raw: str, root: Path, cap_bytes: int) -> dict[str, 
         return {"ok": False, "error": f"tools_error:{type(exc).__name__}"}
 
 
+def _dispatch_devin_hub_selector(raw: str, root: Path, cap_bytes: int, target_paths: str = "") -> dict[str, Any]:
+    try:
+        for p in (str(root), str(root / "scripts")):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        from scripts.orch import devin_session_hub as dhub
+        importlib.reload(dhub)
+        res = dhub.dispatch_mcp_selector(raw, root, target_paths=target_paths)
+        return _clip_packet_to_cap(res, max(480, min(6000, int(cap_bytes))))
+    except Exception as exc:
+        return {"ok": False, "error": f"devin_hub_error:{type(exc).__name__}"}
+
+
+def _dispatch_lineage_selector(raw: str, root: Path, cap_bytes: int, target_paths: str = "") -> dict[str, Any]:
+    try:
+        for p in (str(root), str(root / "scripts")):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        from scripts.orch import execution_lineage as elin
+        importlib.reload(elin)
+        res = elin.dispatch_mcp_selector(raw, root, target_paths=target_paths)
+        return _clip_packet_to_cap(res, max(480, min(6000, int(cap_bytes))))
+    except Exception as exc:
+        return {"ok": False, "error": f"lineage_error:{type(exc).__name__}"}
+
+
 def dispatch_continuity_selector(selector: str, root: Path, cap_bytes: int = 1360, *, target_paths: str = "") -> dict[str, Any] | None:
-    """Handle `vision:*`, `alloc:*`, `guard:*`, `recall:*`, `tools:*`, `continuity:*`, and `challenger:*` selectors in `agy_turn_cockpit`."""
+    """Handle `vision:*`, `alloc:*`, `guard:*`, `recall:*`, `tools:*`, `devin:*`, `lineage:*`, `continuity:*`, and `challenger:*` selectors in `agy_turn_cockpit`."""
     raw = str(selector or "").strip()
     low = raw.lower()
     if low.startswith("resume:"):
@@ -329,6 +377,10 @@ def dispatch_continuity_selector(selector: str, root: Path, cap_bytes: int = 136
         return _dispatch_recall_selector(raw, root, cap_bytes, target_paths)
     if low == "tools" or low.startswith("tools:"):
         return _dispatch_tools_selector(raw, root, cap_bytes)
+    if low == "devin" or low.startswith("devin:"):
+        return _dispatch_devin_hub_selector(raw, root, cap_bytes, target_paths)
+    if low == "lineage" or low.startswith("lineage:"):
+        return _dispatch_lineage_selector(raw, root, cap_bytes, target_paths)
     if low.startswith("challenger:"):
         return _dispatch_challenger_selector(raw, root, cap_bytes)
     if not low.startswith("continuity:"):

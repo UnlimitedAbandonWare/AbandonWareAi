@@ -346,7 +346,7 @@ class RecipeTest(unittest.TestCase):
     )
     MARKERS = {
         "compile": "gradlew.bat compileJava",
-        "deploy-18180": "dot_bat_run.py meta-restart",
+        "deploy-18180": "chat_patch_verify_cycle.py --target main --skip-build-if-unchanged",
         "smoke-focus": "DEMO1-NOVA-FOCUS.md",
         "smoke-chat": "Verify-Chat-Fast.bat",
         "git-commit": "agent_git_vibe_commit.py",
@@ -389,12 +389,21 @@ class RecipeTest(unittest.TestCase):
         code, out = run("--recipe", "BUILD")
         self.assertEqual(code, 0, out)
         self.assertIn("gradlew.bat", out)
-        code, out = run("--recipe", "deploy_18180")
-        self.assertEqual(code, 0, out)
-        self.assertIn("dot_bat_run.py meta-restart", out)
-        code, out = run("--recipe", "Restart 18180")
-        self.assertEqual(code, 0, out)
-        self.assertIn("dot_bat_run.py meta-restart", out)
+
+    def test_deploy_recipe_aliases_use_main_verification_cycle(self):
+        for alias in ("deploy_18180", "deploy", "Restart 18180", "restart-meta",
+                      "reload-18180", "meta-restart"):
+            with self.subTest(alias=alias):
+                code, out = run("--recipe", alias, "--json")
+                self.assertEqual(code, 0, out)
+                recipe = json.loads(out)
+                self.assertEqual(recipe["recipe"], "deploy-18180")
+                self.assertEqual(
+                    recipe["command"],
+                    "python -B scripts/chat_patch_verify_cycle.py --target main --skip-build-if-unchanged",
+                )
+                self.assertEqual(recipe["fallbacks"], [])
+                self.assertEqual(recipe["executionStatus"], "NOT_RUN")
 
     def test_brief_recipe_keeps_verification_scoped_to_the_brief(self):
         code, out = run("--recipe", "brief-check", "--json")

@@ -1,5 +1,6 @@
 package com.example.lms.service;
 
+import com.example.lms.domain.ConfigurationSetting;
 import com.example.lms.domain.UserPreferenceProfile;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManagerFactory;
@@ -20,7 +21,7 @@ class ChatPreferencePolicyMigrationServiceTest {
             d = "d".repeat(64), e = "e".repeat(64);
 
     @BeforeEach void open() {
-        emf = new Configuration().addAnnotatedClass(UserPreferenceProfile.class)
+        emf = new Configuration().addAnnotatedClass(UserPreferenceProfile.class).addAnnotatedClass(ConfigurationSetting.class)
                 .setProperty("hibernate.connection.driver_class", "org.h2.Driver")
                 .setProperty("hibernate.connection.url", "jdbc:h2:mem:prefmig" + System.nanoTime() + ";MODE=MariaDB;DB_CLOSE_DELAY=-1")
                 .setProperty("hibernate.hbm2ddl.auto", "create-drop").setProperty("hibernate.show_sql", "false").buildSessionFactory();
@@ -29,8 +30,90 @@ class ChatPreferencePolicyMigrationServiceTest {
         ReflectionTestUtils.setField(preferences, "entityManager", SharedEntityManagerCreator.createSharedEntityManager(emf));
         migration = new ChatPreferencePolicyMigrationService(tx, mapper, false);
         ReflectionTestUtils.setField(migration, "entityManager", SharedEntityManagerCreator.createSharedEntityManager(emf));
+        try (var em = emf.createEntityManager()) {
+            em.getTransaction().begin();
+            em.createNativeQuery("create table chat_session(id bigint primary key, session_meta text, title varchar(60))").executeUpdate();
+            em.getTransaction().commit();
+        }
     }
     @AfterEach void close() { emf.close(); }
+
+    @Test void bootMigratesStoredControlsOnlyAndLeavesHistoryAndNewChoicesAlone() {
+        var em = emf.createEntityManager();
+        String old = """
+                {"executionMode":"SELF_ASK","execution_mode":"SELF_ASK","searchMode":"OFF",
+                 "receipt":{"executionMode":"SELF_ASK"},"number":0.12345678901234567890123456789}
+                """;
+        String chosen = old.replace("{\"executionMode\"", "{\"executionModePolicy\":true,\"executionMode\"");
+        String fast = "{\"executionMode\":\"STRIKE\",\"receipt\":\"SELF_ASK\"}";
+        String corrupt = "{SELF_ASK";
+        String legacyAlias = "{\"execution_mode\":\"SELF_ASK\"}";
+        try {
+            em.getTransaction().begin();
+            em.createNativeQuery("create table chat_message(id bigint primary key, content text)").executeUpdate();
+            em.createNativeQuery("insert into chat_message values(1,'historic SELF_ASK')").executeUpdate();
+            int id = 0;
+            for (String value : List.of(old, chosen, fast, corrupt, legacyAlias)) {
+                em.createNativeQuery("insert into chat_session values(?1, ?2, 'original')")
+                        .setParameter(1, ++id).setParameter(2, value).executeUpdate();
+            }
+            em.getTransaction().commit();
+            migration.migrateOnReady();
+            var query = em.createNativeQuery("select session_meta from chat_session order by id", String.class);
+            var once = query.getResultList();
+            assertEquals(old.replaceFirst("SELF_ASK", "AUTO").replaceFirst("SELF_ASK", "AUTO")
+                    .replaceAll("\\s", ""), once.get(0).toString().replaceAll("\\s", ""));
+            assertEquals(List.of(chosen, fast, corrupt, "{\"execution_mode\":\"AUTO\"}"), once.subList(1, 5));
+            migration.migrateOnReady();
+            assertEquals(once, query.getResultList());
+            assertEquals(5L, ((Number) em.createNativeQuery("select count(*) from chat_session where title='original'").getSingleResult()).longValue());
+            assertEquals("historic SELF_ASK", em.createNativeQuery("select content from chat_message", String.class).getSingleResult());
+        } finally { em.close(); }
+    }
+
+    @Test void autoMigrationPreservesFullPrecisionInUnrelatedProfileFields() {
+        String decimal = "0.12345678901234567890123456789";
+        insertRaw(a, "{\"other\":" + decimal + ",\"chatDefaults\":{\"schemaVersion\":1,\"revision\":1,"
+                + "\"overrides\":{\"executionMode\":\"SELF_ASK\"}}}");
+        migration.migrateOnReady();
+        assertTrue(rawMeta(a).contains(decimal));
+        assertEquals(2, preferences.read(a).revision());
+    }
+
+    @Test void serverDefaultCannotReintroduceLegacyModeAndUnrelatedKeysRemainUnchanged() {
+        try (var em = emf.createEntityManager()) {
+            em.getTransaction().begin();
+            em.persist(new ConfigurationSetting(SettingsService.KEY_EXECUTION_MODE, "SELF_ASK"));
+            em.persist(new ConfigurationSetting("test.other", "SELF_ASK"));
+            em.getTransaction().commit();
+            migration.migrateOnReady();
+            em.clear();
+            var setting = em.find(ConfigurationSetting.class, SettingsService.KEY_EXECUTION_MODE);
+            assertEquals("AUTO", setting.getSettingValue());
+            assertEquals("SELF_ASK", em.find(ConfigurationSetting.class, "test.other").getSettingValue());
+            em.getTransaction().begin();
+            setting.setSettingValue("STRIKE");
+            em.getTransaction().commit();
+            migration.migrateOnReady();
+            em.clear();
+            assertEquals("STRIKE", em.find(ConfigurationSetting.class, SettingsService.KEY_EXECUTION_MODE).getSettingValue());
+        }
+    }
+
+    @Test void escapedLegacyValuesAreDecodedBeforeDecidingWhetherToMigrate() {
+        String controls = "{\"executionMode\":\"SELF_\\u0041SK\"}";
+        insertRaw(a, "{\"chatDefaults\":{\"schemaVersion\":1,\"revision\":2,\"overrides\":" + controls + "}}");
+        try (var em = emf.createEntityManager()) {
+            em.getTransaction().begin();
+            em.createNativeQuery("insert into chat_session values(1, ?1, 'old')").setParameter(1, controls).executeUpdate();
+            em.getTransaction().commit();
+            migration.migrateOnReady();
+            assertAll(
+                    () -> assertEquals(3, preferences.read(a).revision()),
+                    () -> assertEquals("{\"executionMode\":\"AUTO\"}",
+                            em.createNativeQuery("select session_meta from chat_session", String.class).getSingleResult()));
+        }
+    }
 
     private void insertRaw(String owner, String meta) {
         var em = emf.createEntityManager();
@@ -49,6 +132,39 @@ class ChatPreferencePolicyMigrationServiceTest {
     }
     private Object flag(String owner) {
         return preferences.read(owner).overrides().get(ChatPreferencePolicyMigrationService.POLICY_KEY);
+    }
+
+    @Test void autoCutoverChangesOnlyOldAdditionalSearchAndRespectsLaterChoices() throws Exception {
+        String legacy = """
+            {"chatOwnerMemory":{"note":"keep"},"chatPolicy":{"version":2},"chatDefaults":{
+              "schemaVersion":1,"revision":7,"other":"untouched","overrides":{
+                "executionMode":"SELF_ASK","searchMode":"OFF","useRag":false,"chatTraceEnabled":true}}}
+            """;
+        insertRaw(a, legacy);
+        insertRaw(b, legacy.replace("SELF_ASK", "STRIKE"));
+        insertRaw(c, "{not-json");
+        insertRaw(d, legacy.replace("SELF_ASK", "AUTO"));
+        String beforeB = rawMeta(b), beforeD = rawMeta(d);
+        var newChoice = preferences.patch(e, Map.of("executionMode", "SELF_ASK"), List.of(), 0, null);
+        assertEquals("AUTO", preferences.read(a).overrides().get("executionMode"));
+        migration.migrateOnReady();
+        var migrated = preferences.read(a);
+        assertEquals(8, migrated.revision());
+        assertEquals(Map.of("executionMode", "AUTO", "searchMode", "OFF", "useRag", false,
+                "chatTraceEnabled", true), migrated.overrides());
+        var json = new ObjectMapper();
+        assertEquals(json.readTree(legacy.replace("SELF_ASK", "AUTO").replace("\"revision\":7", "\"revision\":8")),
+                json.readTree(rawMeta(a)));
+        assertEquals(beforeB, rawMeta(b));
+        assertEquals(beforeD, rawMeta(d));
+        assertEquals("{not-json", rawMeta(c));
+        assertEquals(newChoice, preferences.read(e));
+        assertThrows(ChatPreferenceService.Conflict.class,
+                () -> preferences.patch(a, Map.of("useRag", true), List.of(), 7, migrated.hash()));
+        var saved = preferences.patch(a, Map.of("executionMode", "SELF_ASK"), List.of(), 8, migrated.hash());
+        migration.migrateOnReady();
+        assertEquals("SELF_ASK", saved.overrides().get("executionMode"));
+        assertEquals(saved, preferences.read(a));
     }
 
     @Test void applyMigratesOncePreservesChoicesAndIsolatesCorruption() {

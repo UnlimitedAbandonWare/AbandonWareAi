@@ -31,10 +31,57 @@ import static org.mockito.Mockito.when;
 
 class ConditionalGuardAndSelfAskTest {
 
+    @Test
+    void lateBaseLookupIsNotAnExecutedExpansion() {
+        var budget = SelfAskSearchBudget.beginRequest(com.example.lms.domain.enums.ExecutionMode.SELF_ASK);
+        assertTrue(budget.tryDistinctExpansion("base", "extra"));
+        assertTrue(SelfAskSearchBudget.tryReserveHttp(TraceStore.context(), "base"));
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        assertEquals(false, TraceStore.get("executionMode.expanded"));
+        assertTrue(SelfAskSearchBudget.tryReserveHttp(TraceStore.context(), "extra"));
+        assertEquals("SELF_ASK", TraceStore.get("executionMode.effective"));
+    }
+
+    @Test
+    void additionalModeRequiresExecutionNotMerelyAdmission() {
+        var budget = SelfAskSearchBudget.beginRequest(com.example.lms.domain.enums.ExecutionMode.SELF_ASK);
+        assertTrue(budget.tryQuery("base"));
+        assertTrue(budget.tryDistinctExpansion("base", "extra"));
+        assertTrue(SelfAskSearchBudget.tryQueryAlias("extra", "extra normalized"));
+        assertEquals(2, TraceStore.get("executionMode.queryCount"));
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        assertEquals(false, TraceStore.get("executionMode.expanded"));
+        assertTrue(SelfAskSearchBudget.tryReserveHttp(TraceStore.context(), "base"));
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        assertTrue(SelfAskSearchBudget.tryReserveHttp(TraceStore.context(), "extra normalized"));
+        assertEquals("SELF_ASK", TraceStore.get("executionMode.effective"));
+        assertEquals(true, TraceStore.get("executionMode.expanded"));
+        assertEquals(2, TraceStore.get("executionMode.httpAttempts"));
+    }
+
     @AfterEach
     void tearDown() {
         GuardContextHolder.clear();
         TraceStore.clear();
+    }
+
+    @Test
+    void nativeCompletionAndFailedExpansionRemainDistinctAcrossTraceRestore() {
+        var budget = SelfAskSearchBudget.beginRequest(com.example.lms.domain.enums.ExecutionMode.SELF_ASK);
+        assertTrue(budget.tryDistinctExpansion("base", "extra"));
+        String extra = SelfAskSearchBudget.queryHash("extra");
+        budget.observeNativeLookup("unrelated", extra);
+        assertEquals(false, TraceStore.get("executionMode.expanded"));
+        budget.observeNativeLookup("extra", SelfAskSearchBudget.queryHash(" BASE "));
+        assertEquals(false, TraceStore.get("executionMode.expanded"));
+        budget.observeNativeLookup("extra", extra);
+        assertEquals("SELF_ASK", TraceStore.get("executionMode.effective"));
+        budget.fallbackToMatchedPrefetch();
+        SelfAskSearchBudget.restore(budget);
+        assertEquals("AUTO", TraceStore.get("executionMode.effective"));
+        assertEquals("SELF_ASK", TraceStore.get("executionMode.requested"));
+        assertEquals(true, TraceStore.get("executionMode.expanded"));
+        assertEquals(0, TraceStore.get("executionMode.httpAttempts"));
     }
 
     private static AuthorityScorer mockAuthority(double decay, List<String> seenUrls) {

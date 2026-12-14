@@ -66,6 +66,80 @@ class AttributionNaturalQueryTest {
     }
 
     @Test
+    void koreanStableReleaseKeepsExplicitEnglishVersionForClaimReview() {
+        String question = "Atlas 최신 안정 버전과 출시일을 알려 줘";
+        String source = "https://example.org/downloads";
+        String body = "Atlas 4.2.1 is the latest stable version, released on 9 March 2026.";
+        TraceStore.put("rag.dynamic.route", "dynamic");
+
+        var result = service.promoteForPromptDetailed(question, List.of(webDoc(source, body)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+
+        assertEquals(List.of(source), result.evidence().stream().map(RagEvidenceMetadata::source).toList());
+        assertTrue(serviceWithThreshold(0.90).promoteForPromptDetailed(question, List.of(webDoc(source, body)),
+                List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty());
+    }
+
+    @Test
+    void stableReleaseTranslationCannotCombinePassagesOrPromoteUnrelatedVersions() {
+        var gate = gateWithThreshold(0.30);
+        String query = "atlas 최신 안정 버전 출시일";
+        String valid = "Latest stable version: Atlas 4.2.1";
+        for (String invalid : List.of("Latest stable version: Atlas 4.2.1-beta",
+                "Atlas 4.2.1 is the latest stable version; this claim is false.",
+                "Latest stable version: Atlas 4.2.1. This is no longer true.",
+                "Incorrect example:\nLatest stable version: Atlas 4.2.1",
+                "Atlas 4.2.1 is not the latest stable version", "Atlas 4.2.1\nLatest stable version",
+                "Atlas 4.2.1. Latest stable version: Other 5.6", "Latest stable version: AtlasPro 4.2.1",
+                "https://example.org/Atlas/4.2.1 Latest stable version", "Atlas 4.2.1 is the latest preview")) {
+            assertFalse(gate.hasSufficientCoverage(query, List.of(), List.of(), List.of(invalid),
+                    false, QueryDomain.GENERAL), invalid);
+        }
+        assertFalse(gate.hasSufficientCoverage(query, List.of(), List.of(), List.of(valid, "Atlas archive"),
+                false, QueryDomain.GENERAL));
+        assertFalse(gate.hasSufficientCoverage(query, List.of(), List.of(), List.of(valid, valid.replace("4.2.1", "4.2.0")),
+                false, QueryDomain.GENERAL));
+        assertFalse(gate.hasSufficientCoverage(query, List.of(), List.of(valid), List.of(), false, QueryDomain.GENERAL));
+        assertFalse(gate.hasSufficientCoverage(query, List.of(), List.of(), List.of(valid), false, QueryDomain.SENSITIVE));
+        assertFalse(gate.hasSufficientCoverage(query, List.of(), List.of(), List.of(valid), true, QueryDomain.GENERAL));
+        assertFalse(gate.hasSufficientCoverage(query + " 3.7", List.of(), List.of(), List.of(valid), false, QueryDomain.GENERAL));
+        assertTrue(gate.hasSufficientCoverage(query, List.of(), List.of(), List.of(valid), false, QueryDomain.GENERAL));
+    }
+
+    @Test
+    void technicalFeatureHeadingsRequireTheSameSubjectAndTwoBoundPassages() {
+        requireTwoSources();
+        String question = "Atlas4j의 주요 특징은 무엇인가요?";
+        var first = webDoc("https://example.org/guide", "Atlas4j features include streaming and batching.");
+        var second = webDoc("https://example.net/docs", "Key features of Atlas4j include streaming.");
+        for (boolean priorTurn : List.of(false, true)) {
+            var result = service.promoteForPromptDetailed(question, List.of(first, second),
+                    List.of(), List.of(), QueryDomain.GENERAL, priorTurn);
+            assertEquals(2, result.evidence().size());
+        }
+        for (String text : List.of("Features of Other4j. Atlas4j is unrelated.", "Atlas4jPro features include batching.",
+                "Atlas4j\nFeatures of another library.", "https://example.net/Atlas4j/features",
+                "The library Atlas4j is listed. Other features include batching.")) {
+            var other = webDoc("https://example.net/docs", text);
+            assertTrue(service.promoteForPromptDetailed(question, List.of(first, other),
+                    List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty(), text);
+        }
+        var noDetails = List.of(webDoc("https://example.org/guide", "Atlas4j features are unknown."),
+                webDoc("https://example.net/docs", "Features of Atlas4j are undocumented."));
+        assertTrue(service.promoteForPromptDetailed(question, noDetails, List.of(), List.of(),
+                QueryDomain.GENERAL, false).evidence().isEmpty());
+        assertTrue(serviceWithThreshold(0.99).promoteForPromptDetailed(question, List.of(first, second),
+                List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty());
+        for (String constrained : List.of(question + " site:example.org", question + " 2.1", question + " 한국어 자료만")) {
+            assertTrue(service.promoteForPromptDetailed(constrained, List.of(first, second),
+                    List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty());
+        }
+        GuardContextHolder.get().setHighRiskQuery(true);
+        assertTrue(service.promoteForPromptDetailed(question, List.of(first, second),
+                List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty());
+    }
+
+    @Test
     void naturalComparativeNoiseDoesNotDropMixedLaneEvidence() {
         String question = "베스나랑 스커크 중에서 누가 더 쌤인지 진짜 궁금한데 알려주라";
         Content web = contentWithMetadata("https://example.org/lore/compare",

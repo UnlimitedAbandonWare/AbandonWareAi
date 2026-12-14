@@ -20,7 +20,8 @@ SCRIPTS = Path(__file__).resolve().parent
 MAX_PATHS = gate.MAX_COMMIT_PATHS
 MAX_DELETIONS = gate.MAX_COMMIT_DELETIONS
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-TEMP_DIRS = {"var", "run", "build", ".gradle", "__pycache__", ".pytest_cache", "node_modules"}
+TEMP_DIRS = {"var", "run", "build", ".gradle", "__pycache__", ".pytest_cache", "node_modules", "scratch", "logs", "tmp"}
+TEMP_SUFFIXES = (".bak", ".pyc", ".log", ".tmp", ".temp", ".pid", ".swp")
 SOURCE_EXTENSIONS = {".py", ".ps1", ".java", ".js", ".cjs", ".mjs", ".ts", ".css",
                      ".html", ".xml", ".yml", ".yaml", ".gradle", ".kt", ".sh", ".bat"}
 DOC_EXTENSIONS = {".md", ".rst", ".adoc"}
@@ -50,7 +51,7 @@ def classify_path(path: str) -> str:
     if name == "run/g2-runtime/readme.md":
         return "docs_skill"
     if (any(p in TEMP_DIRS or p.startswith(("usersnninnappdatalocaltemp", ".bak"))
-            or ".bak." in p or p.endswith((".bak", ".pyc")) for p in parts)
+            or ".bak." in p or p.endswith(TEMP_SUFFIXES) for p in parts)
             or name.startswith(("tests/_tmp_offline/", "proc-toolkit/re-got/confirm/confirm-live-"))):
         return "temp_junk"
     if gate.path_forbidden(name) or staged_guard.path_rule(name):
@@ -132,6 +133,14 @@ def infer_verify_commands(repo, paths):
             commands.add("python -B scripts/skill_frontmatter_lint.py")
         if path.startswith("docs/agents-rules/"):
             commands.add("python -B scripts/doc_tier_check.py")
+        if path == ".agents/skills-intent-index.yaml" and safe_regular(repo, "scripts/dot_tool_pick.py"):
+            commands.add("python -B scripts/dot_tool_pick.py --verify")
+        if path.startswith(("main/java/", "src/test/java/")) and p.suffix == ".java" and safe_regular(repo, "gradlew.bat"):
+            cls = p.stem if p.stem.endswith("Test") else f"{p.stem}Test"
+            for jtest in (repo / "src/test/java").rglob(f"{cls}.java") if (repo / "src/test/java").is_dir() else ():
+                jrel = jtest.relative_to(repo / "src/test/java").with_suffix("").as_posix().replace("/", ".")
+                if re.fullmatch(r"[A-Za-z0-9_.]+", jrel):
+                    commands.add(f"gradlew.bat test --tests {jrel}")
         if p.parent.as_posix() != "scripts" or p.suffix not in {".py", ".ps1"}:
             continue
         stem = p.stem

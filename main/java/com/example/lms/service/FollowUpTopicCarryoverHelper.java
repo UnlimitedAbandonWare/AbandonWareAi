@@ -65,10 +65,20 @@ public final class FollowUpTopicCarryoverHelper {
             "(?iu)\\b(what about|how about|and then|what else|tell me more|more about|more details|"
                     + "the same|same one|that one|this one|follow.?up|go on|continue|keep going|"
                     + "give me an example|any examples?|pros and cons|how do i use|how does it work)\\b");
-    private static final Pattern PURE_ELABORATION = Pattern.compile(
+    private static final Pattern PRIOR_EXPLANATION = Pattern.compile(
+            "^(?:아까|방금|앞서|이전에?|전에)\\s*(?:설명한|말한|알려준)\\s*(?:내용|부분|것)(?:을|에\\s*대해)?\\s*");
+    private static final Pattern ADDITIONAL_SOURCES = Pattern.compile(
+            "(?:^|(?<=\\s))(?:추가(?:적인)?\\s*(?:근거(?:와\\s*(?:관련\\s*)?자료)?|자료|출처|정보)(?:를|을)?"
+                    + "|(?:관련\\s*)?(?:자료|출처|정보|근거)(?:를|을)?\\s*(?:추가로|더))\\s*"
+                    + "(?:찾아|검색해|알려|보여)\\s*(?:줘요?|주\\s*세요|줄래요?)[.!?？！]*$");
+    private static final Pattern SUBJECTLESS_DETAIL = Pattern.compile(
             "(?iu)^(?:(?:(?:그럼|그러면|더|좀|조금|계속|이어서)\\s*)?(?:(?:좀\\s*더|더|좀)\\s*)?"
                     + "(?:(?:자세히|(?<misspelling>저세히)|상세히|구체적으로)\\s*)?"
                     + "(?:말해|설명해|알려)\\s*(?:봐|줘(?:\\s*(?:봐|요))?|주세요|줄래(?:요)?)"
+                    + "|(?:그\\s*)?(?:관계식|수식|공식|기호)(?:의)?\\s*(?:의미|뜻)(?:를|을)?\\s*"
+                    + "(?:더\\s*)?(?:(?:자세히|상세히|쉽게)\\s*)?(?:(?<lookup>찾아)|설명해|알려)\\s*(?:줘요?|주세요|줄래요?)"
+                    + "|(?:(?:더\\s*)?쉽게\\s*)?(?:예시|예)(?:를)?\\s*들어\\s*(?:쉽게\\s*)?"
+                    + "(?:설명해|알려|보여)\\s*(?:줘요?|주세요|줄래요?)"
                     + "|자세히|상세히|구체적으로|좀\\s*더|(?:please\\s+)?tell me more|more details"
                     + "|elaborate(?:\\s+more|\\s+please)?)\\s*[.!?？！]*$");
     private static final Pattern ENGLISH_SHIFT_PATTERN = Pattern.compile(
@@ -284,13 +294,30 @@ public final class FollowUpTopicCarryoverHelper {
 
     /** Whole-message detail request without an explicit topic or additional question. */
     public static boolean isPureElaboration(String query) {
-        return query != null && PURE_ELABORATION.matcher(query.strip()).matches();
+        if (query == null) return false;
+        var match = SUBJECTLESS_DETAIL.matcher(query.strip());
+        return match.matches() && match.group("lookup") == null;
+    }
+
+    // An explicit lookup keeps the same subject but needs a fresh search.
+    private static boolean isSubjectlessDetail(String query) {
+        if (query == null) return false;
+        String text = query.strip();
+        // Topic continuity alone must not authorize reuse of a previous answer's evidence.
+        return ADDITIONAL_SOURCES.matcher(text).matches()
+                || SUBJECTLESS_DETAIL.matcher(PRIOR_EXPLANATION.matcher(text).replaceFirst("")).matches();
+    }
+
+    private static String explicitSourceLookupSubject(String query) {
+        var suffix = ADDITIONAL_SOURCES.matcher(query);
+        if (!suffix.find() || suffix.start() == 0) return null;
+        return extractTokenPhraseTopic(query.substring(0, suffix.start()).strip(), true);
     }
 
     /** Recognizes the misspelling only within a whole detail command. */
     public static boolean isMisspelledDetailedElaboration(String query) {
         if (query == null) return false;
-        var match = PURE_ELABORATION.matcher(query.strip());
+        var match = SUBJECTLESS_DETAIL.matcher(query.strip());
         return match.matches() && match.group("misspelling") != null;
     }
 
@@ -330,7 +357,10 @@ public final class FollowUpTopicCarryoverHelper {
         if (hasExplicitShiftMarker(text, comparisonTopicText(text, intentSignals))) {
             return false;
         }
-        if (isPureElaboration(text) || (intentSignals != null
+        if (explicitSourceLookupSubject(text) != null) {
+            return false;
+        }
+        if (isSubjectlessDetail(text) || (intentSignals != null
                 && (intentSignals.hasPriorEntityAttributeCue() || intentSignals.hasStalenessRecheckCue()))) {
             return true;
         }
@@ -378,9 +408,13 @@ public final class FollowUpTopicCarryoverHelper {
         if (carried.isBlank()) {
             return false;
         }
-        if (isPureElaboration(topicText) || BARE_STORY_ATTRIBUTE.matcher(topicText).matches()
+        if (isSubjectlessDetail(topicText) || BARE_STORY_ATTRIBUTE.matcher(topicText).matches()
                 || containsTopic(topicText, carried)) {
             return false;
+        }
+        String lookupSubject = explicitSourceLookupSubject(topicText);
+        if (lookupSubject != null) {
+            return !sameTopic(lookupSubject, carried);
         }
         String strong = extractStrongNewTopic(topicText);
         if (strong != null && !strong.isBlank()) {
@@ -447,7 +481,7 @@ public final class FollowUpTopicCarryoverHelper {
      * 일반 한단어/속성명("단점", "전파", "속성", "조화" 등)을 새 주제로 오인해 직전 주제를 날리지 않도록 보호한다.
      */
     private static String extractStrongNewTopic(String text) {
-        if (text == null || text.isBlank() || isPureElaboration(text)) {
+        if (text == null || text.isBlank() || isSubjectlessDetail(text)) {
             return null;
         }
         var scoped = QueryTypeHeuristics.scopedEntityQuestion(text);
@@ -626,7 +660,7 @@ public final class FollowUpTopicCarryoverHelper {
                 continue;
             }
             if (isRecallOrMetaQuestion(cleanedUser) || isAcknowledgement(cleanedUser)
-                    || isPureElaboration(cleanedUser)) {
+                    || isSubjectlessDetail(cleanedUser)) {
                 continue;
             }
             if (hasExplicitShiftMarker(cleanedUser)) {
@@ -670,10 +704,16 @@ public final class FollowUpTopicCarryoverHelper {
         }
         var correction = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(userQuery);
         if (correction != null && !isCoreferentialCorrection(correction)) {
+            String prior = priorCarriedSubject == null || priorCarriedSubject.isBlank()
+                    ? extractTopicFromHistory(recentHistoryLines, userQuery) : priorCarriedSubject;
+            if (prior != null && !containsTopic(prior, correction.excluded())) {
+                return null;
+            }
             return correction.subject();
         }
         if (currentTurnSubject != null && !currentTurnSubject.isBlank()
-                && !isFailureOrBlankSentinel(currentTurnSubject)) {
+                && !isFailureOrBlankSentinel(currentTurnSubject)
+                && !ADDITIONAL_SOURCES.matcher(stripMarkdownAndCitations(normalize(userQuery))).matches()) {
             return currentTurnSubject.trim();
         }
         if (userQuery == null || userQuery.isBlank()
@@ -758,7 +798,7 @@ public final class FollowUpTopicCarryoverHelper {
             if (content == null || content.isBlank() || isFailureOrBlankSentinel(content)) continue;
             String cleaned = stripMarkdownAndCitations(content);
             if (normalizeCompare(cleaned).equals(current) || isRecallOrMetaQuestion(cleaned)
-                    || isAcknowledgement(cleaned) || isPureElaboration(cleaned)) continue;
+                    || isAcknowledgement(cleaned) || isSubjectlessDetail(cleaned)) continue;
             var correction = QueryTypeHeuristics.explicitSubjectCorrection(cleaned);
             if (correction != null && !isCoreferentialCorrection(correction)) {
                 return new QueryTypeHeuristics.ScopedEntity("", correction.subject());
@@ -867,9 +907,13 @@ public final class FollowUpTopicCarryoverHelper {
             return null;
         }
         String work = stripMarkdownAndCitations(normalize(text));
-        if (work.isBlank() || isPureElaboration(work) || isAcknowledgement(work)
+        if (work.isBlank() || isSubjectlessDetail(work) || isAcknowledgement(work)
                 || BARE_STORY_ATTRIBUTE.matcher(work).matches()) {
             return null;
+        }
+        String lookupSubject = explicitSourceLookupSubject(work);
+        if (lookupSubject != null) {
+            return lookupSubject;
         }
         var correction = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(work);
         if (correction != null && !isCoreferentialCorrection(correction)) {

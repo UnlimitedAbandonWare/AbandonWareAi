@@ -45,6 +45,11 @@ public class NamedEntityValidator {
             modelPattern("스냅드래곤\\s*\\d+"),
             modelPattern("엑시노스\\s*\\d+"),
             modelPattern("바이오닉\\s*\\d+"));
+    private static final Pattern TEX_EXPRESSION = Pattern.compile(
+            "(?<!\\\\)(?:\\\\[(][^\\r\\n]{1,512}?\\\\[)]|\\\\\\[[^\\r\\n]{1,512}?\\\\\\]|\\$[^$\\r\\n]{1,512}\\$)");
+    private static final Pattern TEX_GREEK_OPERATOR = Pattern.compile(
+            "(?<!\\\\)\\\\(?:Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)"
+                    + "(?=\\h+[a-z](?![\\p{L}\\p{N}_])|\\h*\\{[a-z]\\})");
     private static final Pattern LATIN_PROPER_ENTITY = Pattern.compile(
             "(?<![\\p{L}\\p{N}_])(?<name>[A-Z][\\p{Ll}\\p{N}]*(?:[·+&#'’-][\\p{L}\\p{N}]+)*"
                     + "(?:\\h+[A-Z][\\p{Ll}\\p{N}]*(?:[·+&#'’-][\\p{L}\\p{N}]+)*){0,3}"
@@ -385,6 +390,11 @@ public class NamedEntityValidator {
         LinkedHashSet<String> entities = new LinkedHashSet<>();
         if (text == null || text.isBlank()) {
             return entities;
+        }
+        // A TeX symbol before a variable is not a name. Keep operands, names and the original claim intact.
+        if (text.indexOf('\\') >= 0) {
+            text = TEX_EXPRESSION.matcher(text).replaceAll(math ->
+                    Matcher.quoteReplacement(TEX_GREEK_OPERATOR.matcher(math.group()).replaceAll(" ")));
         }
         Matcher latin = LATIN_PROPER_ENTITY.matcher(text);
         while (latin.find()) {

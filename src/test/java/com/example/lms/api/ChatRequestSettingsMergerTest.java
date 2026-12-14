@@ -22,6 +22,52 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChatRequestSettingsMergerTest {
 
+    @Test void legacySessionAliasRestoresTheSameModeAsTheBrowser() throws Exception {
+        var mapper = new ObjectMapper();
+        var session = new com.example.lms.domain.ChatSession("legacy");
+        session.setSessionMeta("{\"execution_mode\":\"SELF_ASK\",\"other\":17}");
+        var omitted = ChatRequestDto.builder().message("hello").build();
+        var migrated = ChatSessionMetaMerger.merge(mapper, session, omitted, log());
+        assertEquals(com.example.lms.domain.enums.ExecutionMode.AUTO, omitted.getExecutionMode());
+        assertEquals("AUTO", migrated.get("execution_mode"));
+        assertEquals(17, migrated.get("other"));
+
+        session.setSessionMeta("{\"execution_mode\":\"SELF_ASK\",\"executionModePolicy\":true}");
+        var manual = ChatRequestDto.builder().message("again").build();
+        ChatSessionMetaMerger.merge(mapper, session, manual, log());
+        assertEquals(com.example.lms.domain.enums.ExecutionMode.SELF_ASK, manual.getExecutionMode());
+
+        session.setSessionMeta("{\"executionMode\":\"STRIKE\",\"execution_mode\":\"SELF_ASK\"}");
+        var canonical = ChatRequestDto.builder().message("again").build();
+        ChatSessionMetaMerger.merge(mapper, session, canonical, log());
+        assertEquals(com.example.lms.domain.enums.ExecutionMode.STRIKE, canonical.getExecutionMode());
+
+        for (String empty : java.util.List.of("null", "\"  \"")) {
+            session.setSessionMeta("{\"executionMode\":" + empty + ",\"execution_mode\":\"SELF_ASK\",\"executionModePolicy\":true}");
+            var restored = ChatRequestDto.builder().message("again").build();
+            ChatSessionMetaMerger.merge(mapper, session, restored, log());
+            assertEquals(com.example.lms.domain.enums.ExecutionMode.SELF_ASK, restored.getExecutionMode());
+        }
+    }
+
+    @Test void legacySessionStopsRequestingAdditionalSearchButNewExplicitChoiceSurvives() throws Exception {
+        var mapper = new ObjectMapper();
+        var session = new com.example.lms.domain.ChatSession("cutover");
+        session.setSessionMeta("{\"executionMode\":\"SELF_ASK\",\"temperature\":0.35}");
+        var omitted = ChatRequestDto.builder().message("hello").build();
+        var migrated = ChatSessionMetaMerger.merge(mapper, session, omitted, log());
+        assertEquals("AUTO", omitted.getExecutionMode().name());
+        assertEquals("AUTO", migrated.get("executionMode"));
+        assertEquals(0.35, migrated.get("temperature"));
+        var explicit = ChatRequestDto.builder().message("more")
+                .executionMode(com.example.lms.domain.enums.ExecutionMode.SELF_ASK).build();
+        var chosen = ChatSessionMetaMerger.merge(mapper, session, explicit, log());
+        session.setSessionMeta(mapper.writeValueAsString(chosen));
+        var restored = ChatRequestDto.builder().message("again").build();
+        ChatSessionMetaMerger.merge(mapper, session, restored, log());
+        assertEquals(explicit.getExecutionMode(), restored.getExecutionMode());
+    }
+
     @Test
     void scopedEntityKeepsFactoryLengthAndExplicitBrief() {
         var request = ChatRequestDto.builder().message("원신에 느비예트가 뭐냐").build();

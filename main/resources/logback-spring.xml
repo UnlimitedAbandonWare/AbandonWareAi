@@ -48,6 +48,22 @@
     <appender-ref ref="TRACE_FILE"/>
   </logger>
 
+  <!-- Dedicated rolling NDJSON appender for zero-bloat decisive change/policy/artifact transitions -->
+  <appender name="DECISIVE_CHANGE_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+    <file>logs/decisive-changes.ndjson</file>
+    <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+      <fileNamePattern>logs/decisive-changes.%d{yyyy-MM-dd}.ndjson</fileNamePattern>
+      <maxHistory>14</maxHistory>
+    </rollingPolicy>
+    <encoder>
+      <pattern>%msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <logger name="DECISIVE_CHANGE_JSON" level="INFO" additivity="false">
+    <appender-ref ref="DECISIVE_CHANGE_FILE"/>
+  </logger>
+
   <!-- Dedicated logger for structured DebugEventStore events -->
   <logger name="DEBUG_EVENT_JSON" level="INFO" additivity="false">
     <appender-ref ref="DEBUG_EVENT_CONSOLE"/>

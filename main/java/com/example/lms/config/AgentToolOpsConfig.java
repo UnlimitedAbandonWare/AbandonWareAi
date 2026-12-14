@@ -71,8 +71,24 @@ public class AgentToolOpsConfig {
 
     @Bean
     @ConditionalOnMissingBean
-    public AgentToolArtifactWriter agentToolArtifactWriter() {
-        return new AgentToolArtifactWriter();
+    public AgentToolArtifactWriter agentToolArtifactWriter(Environment environment) {
+        String rootProp = environment == null
+                ? "var/agent-artifacts"
+                : environment.getProperty("agent.tools.artifacts.root", "var/agent-artifacts");
+        long ttlHours = 168L;
+        if (environment != null) {
+            try {
+                ttlHours = Math.max(1L, Long.parseLong(
+                        environment.getProperty("agent.tools.artifacts.ttl-hours", "168")));
+            } catch (NumberFormatException ignored) {
+                ttlHours = 168L;
+            }
+        }
+        return new AgentToolArtifactWriter(
+                java.nio.file.Path.of(rootProp),
+                java.time.Clock.systemUTC(),
+                java.time.Duration.ofHours(ttlHours),
+                com.example.lms.debug.buildinfo.AwxBuildTag.tag());
     }
 
     @Bean

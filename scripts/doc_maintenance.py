@@ -133,6 +133,29 @@ def plain_stat(path, *, regular=False):
     return info
 
 
+def plain_readable_regular(path):
+    """Validate a read-only reference file: must be regular and non-reparse, permitting NTFS hardlinks."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info
+
+
+def ensure_not_paused(state_dir=None):
+    """Abort maintenance planning/moves immediately when operator pause env or PAUSE file is active."""
+    if str(os.environ.get("AWX_DOC_MAINTENANCE_PAUSED") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        raise Blocked("operator-paused")
+    target_dir = Path(state_dir) if state_dir is not None else (ROOT / STATE)
+    pause_path = target_dir / "PAUSE"
+    try:
+        if pause_path.exists() or pause_path.is_symlink():
+            raise Blocked("operator-paused")
+    except OSError as error:
+        raise Blocked("operator-paused") from error
+
+
 def local_path(root, relative):
     path = PurePosixPath(relative)
     if path.is_absolute() or not path.parts or path.as_posix() != relative:
@@ -248,7 +271,7 @@ def referenced(root, candidates, *, onerror=raise_walk_error, denied=None):
         if path in seen:
             continue
         seen.add(path)
-        info = plain_stat(path, regular=True)
+        info = plain_readable_regular(path)
         if info is None:
             raise Blocked("reference-path-unsafe")
         total_bytes += info.st_size
@@ -343,7 +366,13 @@ def plan(root, settings, *, now=None):
     eligible.sort(key=lambda row: (row[1].st_mtime, row[0]))
     if len(eligible) > 250:
         raise Blocked("eligible-review-limit")
-    protected = referenced(root, {path for path, _ in eligible})
+    denied_refs = set()
+
+    def ref_denied(_error):
+        denied_refs.add(str(getattr(_error, "filename", "") or _error))
+
+    protected = referenced(root, {path for path, _ in eligible},
+                           onerror=ref_denied, denied=denied_refs)
     pending = []
     remaining = settings["maximumBytesPerRun"]
     for path, info in eligible:
@@ -594,15 +623,22 @@ def move_file(root, source, destination, entry, *, check_mtime=False):
 def quarantine(root, state, entries):
     if not entries:
         return None
+    ensure_not_paused(state)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:12]
     run = local_path(state, "quarantine/" + run_id)
-    protected = referenced(root, {local_path(root, entry["original"]) for entry in entries})
+
+    def ref_denied(_error):
+        pass
+
+    protected = referenced(root, {local_path(root, entry["original"]) for entry in entries},
+                           onerror=ref_denied, denied=set())
     tracked = tracked_paths(root)
     with directory_scope(root, run, exclusive=True):
         atomic_json(run / "manifest.json", {"schemaVersion": 1, "runId": run_id, "entries": entries})
         progress = {"status": "applying", "executor": "python", "archiveId": run_id, "count": 0}
         atomic_json(local_path(state, "last-run.json"), progress)
         for entry in entries:
+            ensure_not_paused(state)
             relative = entry["original"]
             if not candidate_path(relative):
                 raise Blocked("invalid-candidate-path")
@@ -704,6 +740,7 @@ def copy_verified(source, dest, entry):
 def archive_residue(root, state, settings, entries):
     if not entries:
         return None
+    ensure_not_paused(state)
     archive_root = archive_root_path(root, settings)
     if archive_root is None:
         raise Blocked("archive-root-unconfigured")
@@ -736,6 +773,7 @@ def archive_residue(root, state, settings, entries):
     manifest = {"schemaVersion": 1, "kind": "residue-archive", "runId": run_id, "entries": []}
     atomic_json(manifest_path, manifest)
     for entry in entries:
+        ensure_not_paused(state)
         relative = entry["original"]
         if not residue_class_ok(settings, relative, entry["class"]):
             raise Blocked("invalid-candidate-path")
@@ -1045,6 +1083,8 @@ def main():
     args = parser.parse_args()
     try:
         settings = config(ROOT)
+        if not args.restore:
+            ensure_not_paused(ROOT / STATE)
         if not args.apply and not args.restore:
             residue, residue_rep = plan_residue(ROOT, settings, check_leases=False)
             print(json.dumps({"status": "dry-run", "count": len(plan(ROOT, settings)), "writes": 0,
