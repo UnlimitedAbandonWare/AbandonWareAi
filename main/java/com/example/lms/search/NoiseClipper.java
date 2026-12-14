@@ -1,7 +1,13 @@
 package com.example.lms.search;
 
 import com.example.lms.nlp.KoreanQueryNormalizer;
+import org.apache.lucene.analysis.ko.KoreanTokenizer;
+import org.apache.lucene.analysis.ko.POS;
+import org.apache.lucene.analysis.ko.tokenattributes.PartOfSpeechAttribute;
+import org.apache.lucene.analysis.tokenattributes.OffsetAttribute;
 import org.springframework.stereotype.Component;
+import java.io.IOException;
+import java.io.StringReader;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -38,7 +44,8 @@ public class NoiseClipper {
     private static final Pattern MULTISPC = Pattern.compile("\\s{2,}");
     /** Pattern matching "X이/가 뭐야/누구냐/어떤 곳..." queries to extract the entity anchor. */
     private static final Pattern ENTITY_WHAT = Pattern.compile(
-            "^\\s*(.+?)(?:이|가)\\s*(?:어떤\\s*곳(?:이야|인가요|이니|이냐)?|뭐(?:야|냐|지|예요|에요|니|죠)?|뭔가요|무엇(?:이야|이냐|인가요|인지|입니까)?|어디(?:야|냐|인가요|지)?|누구(?:야|냐|니|예요|에요|지|인지|인가요|입니까)?|누군가요)\\s*[?？.!！。]*\\s*$");
+            "^\\s*(.+?)(이|가)\\s*(?:어떤\\s*곳(?:이야|인가요|이니|이냐)?|뭐(?:야|냐|지|예요|에요|니|죠)?|뭔가요|무엇(?:이야|이냐|인가요|인지|입니까)?|어디(?:야|냐|인가요|지)?|누구(?:야|냐|니|예요|에요|지|인지|인가요|입니까)?|누군가요)\\s*[?？.!！。]*\\s*$");
+    private static final Pattern HANGUL_ENDING = Pattern.compile("(?<!\\S)[가-힣]+[이가]$");
     /** ASCII/유니코드 따옴표 제거용 패턴: “ ” ‘ ’ ` ´ " ' */
     private static final Pattern QUOTE_CHARS =
             Pattern.compile("[\\u201C\\u201D\\u2018\\u2019\\u0060\\u00B4\"']");
@@ -68,7 +75,7 @@ public class NoiseClipper {
         work = LEADING.matcher(work).replaceAll("");
         // Special-case: "X이/가 뭐야/어떤 곳..." 형태면 엔티티(X)만 추출
         var em = ENTITY_WHAT.matcher(work);
-        if (em.matches()) {
+        if (em.matches() && hasSubjectParticle(work.substring(0, em.end(2)))) {
             work = em.group(1).strip();
         }
         // Remove polite suffixes or trailing filler words
@@ -94,5 +101,29 @@ public class NoiseClipper {
             }
         }
         return QueryHygieneFilter.restoreProtectedSpans(out.toString().trim(), masked.tokensByPlaceholder());
+    }
+
+    private static boolean hasSubjectParticle(String anchor) {
+        var match = HANGUL_ENDING.matcher(anchor);
+        if (!match.find()) return true;
+
+        String word = match.group();
+        try (var tokens = new KoreanTokenizer()) {
+            tokens.setReader(new StringReader(word));
+            var pos = tokens.addAttribute(PartOfSpeechAttribute.class);
+            var offset = tokens.addAttribute(OffsetAttribute.class);
+            boolean particle = false;
+            tokens.reset();
+            while (tokens.incrementToken()) {
+                if (offset.startOffset() == word.length() - 1 && offset.endOffset() == word.length()
+                        && pos.getLeftPOS() == POS.Tag.J && pos.getRightPOS() == POS.Tag.J) {
+                    particle = true;
+                }
+            }
+            tokens.end();
+            return particle;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 }

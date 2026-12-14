@@ -440,11 +440,17 @@ def freeze_rollout_sources(ctx):
     path = (cfg['cycle_dir'] / 'rollout-targets.json').resolve()
     intent = cfg.get('static_overlay')
     overlay = (ctx.get('audited_build') or {}).get('classOverlay')
-    anchor = overlay['sourcePath'] if overlay else intent['path'] if intent else 'build.gradle.kts'
-    sha = (ctx['audited_build']['handoffPostimages'][anchor.lower()] if overlay else
-           intent['after'] if intent else sha256_file(cfg['root'] / anchor))
-    reserves = [name for name in rollout_fence_paths(ctx) if name.lower() != anchor.lower()]
-    save_json(path, {'targets': [{'path': anchor, 'sha256': sha}],
+    if overlay:
+        paths = overlay.get('sourcePaths') or [overlay['sourcePath']]
+        postimages = ctx['audited_build']['handoffPostimages']
+        targets = [{'path': source, 'sha256': postimages[source.lower()]} for source in paths]
+    else:
+        anchor = intent['path'] if intent else 'build.gradle.kts'
+        sha = intent['after'] if intent else sha256_file(cfg['root'] / anchor)
+        targets = [{'path': anchor, 'sha256': sha}]
+    target_paths = {row['path'].lower() for row in targets}
+    reserves = [name for name in rollout_fence_paths(ctx) if name.lower() not in target_paths]
+    save_json(path, {'targets': targets,
                      'reservePaths': list(dict.fromkeys(reserves))})
     cmd = [str(SCOPE_PWSH), '-NoProfile', '-NonInteractive',
            '-File', str(cfg['root'] / '__patch_drop__/source_edit_session.ps1'),
@@ -596,6 +602,60 @@ def verify_audited_java_overlay(root, jar, incumbent_sha, source_path, build_id)
     return sorted(replacements)
 
 
+def verify_audited_java_archive_delta(root, jar, incumbent_sha, source_paths, build_id, entries):
+    from chat_static_release import META, incumbent
+
+    selection = incumbent(root)
+    if not incumbent_sha or not selection or selection[0] != incumbent_sha or sha256_file(selection[1]) != incumbent_sha:
+        raise ValueError('class overlay incumbent')
+    sources = [source.removeprefix('main/java/').removesuffix('.java') for source in source_paths]
+    stems = ['BOOT-INF/classes/' + source for source in sources]
+    outer = {stem + '.class' for stem in stems}
+    owned_class = re.compile('(?:' + '|'.join(map(re.escape, stems)) + r')(?:\$[A-Za-z0-9_$]+)?\.class')
+    if not isinstance(entries, dict) or not (outer | {META}) <= entries.keys():
+        raise ValueError('class overlay delta declaration')
+    for name, images in entries.items():
+        if (name != META and not owned_class.fullmatch(name) or not isinstance(images, dict)
+                or images.keys() != {'before', 'after'}
+                or not re.fullmatch(r'[0-9a-f]{64}', images['after'])
+                or images['before'] is not None and not re.fullmatch(r'[0-9a-f]{64}', images['before'])
+                or images['before'] == images['after']):
+            raise ValueError('class overlay delta entry')
+    additions = {name for name, images in entries.items() if images['before'] is None}
+    if additions & (outer | {META}):
+        raise ValueError('class overlay outer addition')
+    with ZipFile(selection[1]) as before, ZipFile(jar) as after:
+        names = before.namelist()
+        after_names = after.namelist()
+        if (before.comment != after.comment or len(names) != len(set(names)) or len(after_names) != len(set(after_names))
+                or set(after_names) != set(names) | additions or set(names) & additions
+                or [name for name in after_names if name not in additions] != names
+                or not (entries.keys() - additions <= set(names))):
+            raise ValueError('class overlay delta inventory')
+        for name in after_names:
+            new = after.getinfo(name)
+            new_hash = hashlib.sha256(after.read(new)).hexdigest()
+            change = entries.get(name)
+            if name in additions:
+                parent = name.split('$', 1)[0] + '.class'
+                if new.compress_type != before.getinfo(parent).compress_type or new_hash != change['after']:
+                    raise ValueError('class overlay added class mismatch')
+                continue
+            old = before.getinfo(name)
+            old_hash = hashlib.sha256(before.read(old)).hexdigest()
+            if old.compress_type != new.compress_type or (change or {'before': old_hash, 'after': old_hash}) != {
+                    'before': old_hash, 'after': new_hash}:
+                raise ValueError('class overlay undeclared change or hash mismatch')
+            if change is None and any(getattr(old, attr) != getattr(new, attr) for attr in (
+                    'flag_bits', 'extra', 'comment', 'internal_attr', 'external_attr', 'date_time', 'create_system')):
+                raise ValueError('class overlay undeclared entry metadata change')
+        stamp, count = re.subn(rb'(?m)^awx\.build\.id=[A-Za-z0-9._-]+(?=\r?$)',
+                               b'awx.build.id=' + build_id.encode('ascii'), before.read(META))
+        if count != 1 or after.read(META) != stamp:
+            raise ValueError('class overlay build stamp')
+    return sorted(entries)
+
+
 def audited_candidate(ctx, step):
     from central_exec_coordinator import canon, CoordError, overlap
     from vibe_chat_autorefresh import assert_plain
@@ -653,14 +713,34 @@ def audited_candidate(ctx, step):
         if re.findall(r'^awx\.build\.id=([A-Za-z0-9._-]{1,128})$', props, re.MULTILINE) != [release['buildId']]:
             raise ValueError('archived build ID')
         overlay = None
-        if 'classOverlaySource' in release:
+        if 'classOverlayDelta' in release:
+            delta = release['classOverlayDelta']
+            if 'classOverlaySource' in release or delta.keys() != {'sources', 'entries'}:
+                raise ValueError('class overlay schema')
+            compiled_sources = {}
+            for row in delta['sources']:
+                source, digest = row['path'], row['compiledSourceSha256']
+                if (not re.fullmatch(r'main/java/(?:[A-Za-z_][A-Za-z0-9_]*/)+[A-Za-z_][A-Za-z0-9_]*\.java', source)
+                        or canon(source) not in postimages or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                        or sha256_file(checked(handoff/'compiled-sources'/(digest + '.java'))) != digest):
+                    raise ValueError('class overlay source binding')
+                if canon(source) in compiled_sources:
+                    raise ValueError('duplicate class overlay source')
+                compiled_sources[canon(source)] = digest
+            source_paths = [row['path'] for row in delta['sources']]
+            if len(source_paths) < 2:
+                raise ValueError('class overlay source inventory')
+            overlay = {'sourcePaths': source_paths, 'compiledSources': compiled_sources,
+                       'changedEntries': verify_audited_java_archive_delta(
+                root, jar, cfg.get('expected_incumbent_sha256'), source_paths, release['buildId'], delta['entries'])}
+        elif 'classOverlaySource' in release:
             source = release['classOverlaySource']
             if not isinstance(source, str) or canon(source) not in postimages:
                 raise ValueError('class overlay postimage')
             overlay = {'sourcePath': source, 'changedEntries': verify_audited_java_overlay(
                 root, jar, cfg.get('expected_incumbent_sha256'), source, release['buildId'])}
         verified = journal['endedAtUtc']
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError, CoordError, BadZipFile) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, CoordError, BadZipFile) as error:
         fail(ctx, step, 'audited-candidate-evidence-invalid', type(error).__name__)
     return {'buildId': release['buildId'], 'target': 'main', 'jar': str(jar), 'sha256': sha,
             'tests': tests['total'], 'startedAt': started.isoformat(), 'verifiedAt': verified,

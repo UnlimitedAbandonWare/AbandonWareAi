@@ -5559,6 +5559,9 @@ function projectExecutionTraceForEvidence(trace) {
         [
           "provider",
           "outcome",
+          "failureReason",
+          "failureClass",
+          "httpStatus",
           "returnedCount",
           "afterFilterCount",
           "resultCount",
@@ -5892,13 +5895,13 @@ function emptyEvidenceState(context = {}) {
       label: "검색 결과 없음, 외부 검색 근거 없음"
     };
   }
-  const executedProviders = evidenceRetrievalRows(context).providers.filter((row) => {
-    const outcome = String(row?.outcome || "").trim().toUpperCase();
-    return outcome && outcome !== "SKIPPED";
-  });
-  if (executedProviders.some((row) => {
-    const outcome = String(row?.outcome || "").trim().toUpperCase();
-    return outcome === "AUTH_OR_CONFIG" || outcome === "RATE_LIMIT";
+  const providerRows = evidenceRetrievalRows(context).providers.filter(row => row?.cacheHit !== true);
+  const reasonCodes = row => [row?.outcome, row?.failureReason, row?.failureClass]
+    .map(code => String(code || "").trim().toUpperCase());
+  if (providerRows.some(row => {
+    const terminalReceipt = row?.providerReceiptObserved === true && [401, 403, 429].includes(row.httpStatus);
+    return terminalReceipt || (String(row?.outcome || "").trim().toUpperCase() !== "SKIPPED"
+      && reasonCodes(row).some(code => ["AUTH_OR_CONFIG", "RATE_LIMIT"].includes(code)));
   })) {
     return {
       context: "search-restricted",
@@ -5907,10 +5910,9 @@ function emptyEvidenceState(context = {}) {
       label: "검색 제한 또는 설정 확인 필요, 외부 검색 근거 없음"
     };
   }
-  const searchIncomplete = executedProviders.some((row) => {
-    const outcome = String(row?.outcome || "").trim().toUpperCase();
-    return outcome === "TIMEOUT_OR_BUDGET" || outcome === "PROVIDER_ERROR" || outcome === "PARSE_ERROR";
-  }) || (!webRetrievalReturnedHits(context) && (
+  const searchIncomplete = providerRows.some(row => reasonCodes(row).some(code =>
+    ["TIMEOUT_OR_BUDGET", "PROVIDER_ERROR", "PARSE_ERROR", "REQUEST_ENCODING_ERROR", "EXECUTOR_SATURATED"].includes(code)
+  )) || (!webRetrievalReturnedHits(context) && (
     facts["chat.search.light.requested"] === true
     || String(facts["finalAnswer.releaseReason"] || "") === "unresolved_identity_clarification_required"
   ));

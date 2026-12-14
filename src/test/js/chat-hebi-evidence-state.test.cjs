@@ -82,6 +82,24 @@ test('distinguishes timeout, auth restriction, true zero, and non-search general
   assert.equal(generalDirect.badgeLabel, '대화 맥락/일반 답변');
 });
 
+test('keeps provider terminal receipts distinct from failed processing through the persisted trace', () => {
+  const { emptyEvidenceState, projectExecutionTraceForEvidence } = loadEmptyEvidenceHelpers();
+  const classify = row => emptyEvidenceState({
+    answerMode: 'RAG',
+    executionTrace: projectExecutionTraceForEvidence({ facts: {}, searches: [row] })
+  }).context;
+  for (const httpStatus of [401, 403, 429]) {
+    assert.equal(classify({ provider: 'exa', outcome: 'FAIL_SOFT', httpStatus,
+      providerReceiptObserved: true, clientAttemptObserved: true }), 'search-restricted');
+  }
+  assert.equal(classify({ provider: 'exa', outcome: 'FAIL_SOFT', failureReason: 'PROVIDER_ERROR',
+    httpStatus: 429, providerReceiptObserved: false, clientAttemptObserved: false }), 'search-incomplete');
+  assert.equal(classify({ provider: 'exa', outcome: 'FAIL_SOFT', failureReason: 'EXECUTOR_SATURATED',
+    providerReceiptObserved: false, clientAttemptObserved: false }), 'search-incomplete');
+  assert.equal(classify({ provider: 'exa', outcome: 'SKIPPED', failureReason: 'REQUEST_ENCODING_ERROR',
+    providerReceiptObserved: false, clientAttemptObserved: false }), 'search-incomplete');
+});
+
 test('marks partial verification with web hits and zero public citations as retrieved-unverified', () => {
   const { emptyEvidenceState } = loadEmptyEvidenceHelpers();
   const state = emptyEvidenceState({

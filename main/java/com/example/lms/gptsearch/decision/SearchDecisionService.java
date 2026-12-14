@@ -7,12 +7,16 @@ import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.Freshness;
 import com.example.lms.nlp.KoreanQueryNormalizer;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.gptsearch.web.ProviderId;
+import com.example.lms.search.SearchQueryConstraints;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.rag.detector.QueryRiskClassifier;
+import com.example.lms.service.rag.detector.RiskBand;
 import com.example.lms.service.rag.extract.RequestedSourceUrl;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.util.QueryTypeHeuristics;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -29,7 +33,7 @@ public class SearchDecisionService {
             "다형성", "캡슐화", "상속", "추상화", "인터페이스", "트랜잭션", "데드락", "세마포어", "뮤텍스",
             "미분", "적분", "행렬", "고유값", "확률", "귀납법", "삼투압", "광합성", "엔트로피", "관성",
             "중력", "산화", "환원", "함수", "변수", "배열", "포인터", "클래스", "객체", "알고리즘",
-            "사과", "바나나", "사전", "책",
+            "사과", "바나나", "사전", "책", "국가", "국민", "주권", "영토",
             "recursion", "polymorphism", "encapsulation", "inheritance", "abstraction", "transaction",
             "deadlock", "derivative", "integral", "osmosis", "photosynthesis", "entropy", "gravity", "algorithm");
     private static final Pattern KOREAN_DEFINITION_NAME = Pattern.compile("[가-힣]{2,16}");
@@ -50,6 +54,24 @@ public class SearchDecisionService {
     private static final Pattern GENERAL_CONCEPT_EVIDENCE_CUE = Pattern.compile(
             "(?iu)(?:최신|오늘|현재|출처|공식|원문|인용|https?://|교수|소속|프로필|"
                     + "진료|처방|진단|의료|복용|병용|약물|투자|법률|찾아|알아내|확인해|검증해|알려줘|CEO)");
+    private static final Pattern ACADEMIC_DEFINITION_SUBJECT = Pattern.compile(
+            "(?iu)(?:원리|법칙|정리|이론|함수|자료구조|알고리즘|[가-힣]수학)$|"
+                    + "\\b(?:principle|theorem|theory|function|algorithm|data structure|"
+                    + "(?:prime|rational|real|complex|natural) number)$");
+    private static final Pattern ENGLISH_SIMPLE_DEFINITION = Pattern.compile(
+            "(?iu)^(?:what\\h+(?:is|are)|define)\\h+(?:(?:an?|the)\\h+)?([^?!.]+)[?!.]*$");
+    private static final Pattern BASIC_NATURAL_CAUSE = Pattern.compile(
+            "(?iu)^(?:왜\\h+)?(?:하늘|햇빛|구름|무지개|얼음|별|지구|달|바닷물|눈송이)"
+                    + "(?:이|가|은|는)?\\h+(?:왜\\h+)?(?:파랗|파래|파란|푸르|푸른|빨갛|붉|하얗|"
+                    + "하얀|생기|생겨|형성되|만들어지|반짝|뜨|떠|녹|얼)[가-힣]{0,12}(?:\\h+거야)?[?!.]*$"
+                    + "|^why\\h+(?:is|are|does|do)\\h+(?:the\\h+)?"
+                    + "(?:sky|sunlight|clouds?|rainbows?|ice|stars?|earth|moon|seawater|snowflakes?)\\h+"
+                    + "(?:(?:look|appear|turn)\\h+)?(?:blue|red|white|bright|form|appear|twinkle|melt|freeze)[?!.]*$");
+    private static final Pattern COMPARISON_REQUEST = Pattern.compile(
+            "(?iu)(?:차이(?:점)?|비교|\\b(?:difference|compare|versus)\\b)");
+    private static final Pattern COMPARISON_MEASUREMENT = Pattern.compile(
+            "(?iu)(?:벤치마크|실측|점수|순위|호환성|\\b(?:benchmarks?|scores?|rankings?|compatibility)\\b)");
+    private static final Set<String> COUNTRY_DEFINITION_NAMES = countryDefinitionNames();
 
     private static final String ARITHMETIC_OPERAND = "[+-]?\\d{1,12}(?:\\.\\d{1,12})?";
     private static final Pattern SELF_CONTAINED_ARITHMETIC = Pattern.compile(
@@ -594,6 +616,15 @@ public class SearchDecisionService {
             return new PublicChatDecision(new SearchDecision(base.shouldSearch(), base.depth(), base.providers(),
                     base.topK(), base.reason(), base.route(), constraint), baseRoute);
         }
+        if (constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.OPTIONAL
+                && constraint.ragConstraint() != RoutingConstraintDecision.TriConstraint.REQUIRED
+                && constraint.graphRagConstraint() != RoutingConstraintDecision.TriConstraint.REQUIRED
+                && !constraint.evidenceRequired() && isStablePublicExplanation(QueryIntentSignals.analyze(query))) {
+            traceDynamicRouteMetadata(DynamicRagRoute.DIRECT_ANSWER);
+            recordSkippedWebSearchTrace();
+            return new PublicChatDecision(new SearchDecision(false, SearchDecision.Depth.LIGHT, base.providers(),
+                    base.topK(), "stable_general_knowledge", DynamicRagRoute.DIRECT_ANSWER, constraint), baseRoute);
+        }
         if (base.shouldSearch()) {
             traceDynamicRouteMetadata(base.route());
             return new PublicChatDecision(new SearchDecision(true, base.depth(), base.providers(),
@@ -717,6 +748,7 @@ public class SearchDecisionService {
         String q = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         if (com.example.lms.service.NoEvidenceChatFallback.isCasualGreetingOnly(effectiveQuery)
                 || isSelfContainedPublicTask(effectiveQuery, intent.normalizedQuery())
+                || isStablePublicExplanation(intent)
                 || isSelfContainedStandardCodeExample(effectiveQuery)
                 || QUOTED_SENTENCE_MEANING.matcher(effectiveQuery.strip()).matches()
                 || isExplicitGeneralConceptOnly(effectiveQuery)
@@ -736,6 +768,52 @@ public class SearchDecisionService {
             return false;
         }
         return true;
+    }
+
+    private static boolean isStablePublicExplanation(QueryIntentSignals.IntentSignalResult intent) {
+        String query = intent.normalizedQuery().strip();
+        if (query.isEmpty() || intent.compound() || intent.hasSpecialInput() || intent.hypotheticalOrQuoted()
+                || intent.hasMultiHopRelationCue() || intent.hasPriorEntityAttributeCue()
+                || intent.hasRecencyCue() || intent.hasStalenessRecheckCue() || intent.hasTimeSensitiveFactCue()
+                || SearchQueryConstraints.hasConstraints(query) || hasExplicitEvidenceSearchIntent(query)
+                || ConstraintRoutingResolver.isInternalHomepageArchitectureQuery(query)
+                || QueryRiskClassifier.classify(query, null) == RiskBand.HIGH) {
+            return false;
+        }
+        if (COMPARISON_REQUEST.matcher(query).find()) {
+            if (EXTERNAL_FRAMEWORK_OR_SEMVER_CUE.matcher(query).find()
+                    || COMPARISON_MEASUREMENT.matcher(query).find()
+                    || intent.hasCoreference() || intent.hasFactualLookupCue()) {
+                return false;
+            }
+            return (intent.comparisonCue() && !intent.hasExternalComparisonCue() && intent.entities().size() >= 2)
+                    || STANDARD_LANGUAGE_CUE.matcher(query).results()
+                            .map(match -> match.group().toLowerCase(Locale.ROOT)).distinct().limit(2).count() == 2;
+        }
+        if (BASIC_NATURAL_CAUSE.matcher(query).matches()) {
+            return true;
+        }
+        if (classifyDefinition(query, query, false) == DefinitionIntent.GENERAL_CONCEPT) {
+            return true;
+        }
+        String subject = QueryTypeHeuristics.unqualifiedDefinitionName(query);
+        if (subject == null) subject = extendedDefinitionName(query, query);
+        if (subject == null) {
+            var english = ENGLISH_SIMPLE_DEFINITION.matcher(query);
+            if (english.matches()) subject = english.group(1);
+        }
+        return subject != null && (ACADEMIC_DEFINITION_SUBJECT.matcher(subject).find()
+                || COUNTRY_DEFINITION_NAMES.contains(subject.toLowerCase(Locale.ROOT)));
+    }
+
+    private static Set<String> countryDefinitionNames() {
+        Set<String> names = new HashSet<>();
+        for (String region : Locale.getISOCountries()) {
+            Locale country = new Locale.Builder().setRegion(region).build();
+            names.add(country.getDisplayCountry(Locale.ENGLISH).toLowerCase(Locale.ROOT));
+            names.add(country.getDisplayCountry(Locale.KOREAN));
+        }
+        return Set.copyOf(names);
     }
 
     private static void traceDynamicRouteMetadata(DynamicRagRoute route) {

@@ -74,8 +74,8 @@ class ChatApiSyncFreshSearchFloorTest {
     }
 
     @Test
-    void browserSyncUsesOneLightSearchForAnOrdinaryConcept() {
-        assertBrowserSearch("What is a recursive function?", false, SearchMode.AUTO, 1);
+    void browserSyncAnswersAnOrdinaryConceptWithoutWebSearch() {
+        assertBrowserSearch("What is a recursive function?", false, SearchMode.AUTO, 0);
     }
 
     @Test
@@ -184,6 +184,32 @@ class ChatApiSyncFreshSearchFloorTest {
             verify(fixture.search, times(initial < 2 ? 2 : 1)).searchWithTrace(anyString(), anyInt());
             verify(fixture.search, times(0)).search(any(), anyInt());
         } finally {
+            ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {401, 403, 429})
+    void controllerDispatchDoesNotRefreshAfterATerminalReceipt(int httpStatus) {
+        var fixture = new SyncFixture();
+        when(fixture.search.searchWithTrace(anyString(), anyInt()))
+                .thenReturn(new NaverSearchService.SearchResult(List.of("unexpected web result"), null));
+        when(fixture.search.search(anyString(), anyInt())).thenReturn(List.of("unexpected web result"));
+        var previous = TraceStore.context();
+        try {
+            TraceStore.installContext(new java.util.HashMap<>());
+            TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", httpStatus)));
+
+            assertTrue(fixture.controller.searchPrefetch(QUERY, PREFETCH_TOP_K, true, false).snippets().isEmpty());
+            assertTrue(fixture.controller.searchPrefetch(QUERY, PREFETCH_TOP_K, false, false).snippets().isEmpty());
+            List<String> retry = ReflectionTestUtils.invokeMethod(fixture.controller, "searchPrefetchRetry",
+                    QUERY, PREFETCH_TOP_K, false, null);
+            assertEquals(List.of(), retry);
+            org.mockito.Mockito.verifyNoInteractions(fixture.search);
+            assertEquals(httpStatus == 429 ? "rate_limit" : "auth_or_config",
+                    TraceStore.get("webSearch.failureClass"));
+        } finally {
+            TraceStore.installContext(previous);
             ReflectionTestUtils.invokeMethod(fixture.registry, "shutdown");
         }
     }

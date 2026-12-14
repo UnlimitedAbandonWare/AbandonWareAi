@@ -22,6 +22,8 @@ import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -164,7 +166,9 @@ public final class ExaWebSearchService {
             observeLiteWait(key, result, started, timeLeftMs);
             if (useCache && !result.snippets().isEmpty()) cache.put(key, result.snippets());
             return result;
-        } catch (JsonProcessingException | IllegalArgumentException failure) {
+        } catch (JsonProcessingException failure) {
+            return SearchResult.skipped("REQUEST_ENCODING_ERROR");
+        } catch (IllegalArgumentException failure) {
             return SearchResult.skipped("AUTH_OR_CONFIG");
         } finally {
             activeSearches.remove(flight);
@@ -226,9 +230,10 @@ public final class ExaWebSearchService {
             if (headerRejection.get() != null) return headerRejection.get();
             JsonNode rows = mapper.readTree(response.body()).path("results");
             if (!rows.isArray()) return SearchResult.failed("PARSE_ERROR", status);
-            List<String> snippets = evidence(rows, limit);
+            var dates = new ArrayList<DatedSnippet>();
+            List<String> snippets = evidence(rows, limit, dates);
             String outcome = snippets.isEmpty() ? (rows.isEmpty() ? "TRUE_ZERO" : "FILTER_ZERO") : "NONE";
-            return new SearchResult(snippets, outcome, status, rows.size(), true, false);
+            return new SearchResult(snippets, outcome, status, rows.size(), true, false, List.copyOf(dates));
         } catch (InterruptedException interrupted) {
             exchange.cancel(true);
             Thread.currentThread().interrupt();
@@ -277,7 +282,7 @@ public final class ExaWebSearchService {
         }
     }
 
-    private static List<String> evidence(JsonNode rows, int limit) {
+    private static List<String> evidence(JsonNode rows, int limit, List<DatedSnippet> dates) {
         Set<String> seen = new HashSet<>();
         List<String> snippets = new ArrayList<>(limit);
         for (JsonNode row : rows) {
@@ -293,10 +298,23 @@ public final class ExaWebSearchService {
             if (passages.isEmpty() || !seen.add(url)) continue;
             String title = clean(row.path("title").asText(""), 160);
             String prefix = title.isBlank() ? "" : "Title: " + title + "\n";
-            snippets.add(prefix + String.join(" ", passages) + "\nURL: " + url);
+            String snippet = prefix + String.join(" ", passages) + "\nURL: " + url;
+            snippets.add(snippet);
+            Instant publishedAt = publicationTime(row.path("publishedDate"));
+            if (publishedAt != null) dates.add(new DatedSnippet(snippet, publishedAt));
             if (snippets.size() == limit) break;
         }
         return List.copyOf(snippets);
+    }
+
+    private static Instant publicationTime(JsonNode field) {
+        if (!field.isTextual()) return null;
+        try {
+            Instant time = OffsetDateTime.parse(field.textValue()).toInstant();
+            return time.isAfter(Instant.now()) ? null : time;
+        } catch (java.time.format.DateTimeParseException invalid) {
+            return null;
+        }
     }
 
     private static boolean validUrl(String url) {
@@ -349,8 +367,15 @@ public final class ExaWebSearchService {
         @Override public void onComplete() { body.onComplete(); }
     }
 
+    public record DatedSnippet(String snippet, Instant publishedAt) {}
+
     public record SearchResult(List<String> snippets, String outcome, int httpStatus, int returnedCount,
-                               boolean attempted, boolean cacheHit) {
+                               boolean attempted, boolean cacheHit, List<DatedSnippet> publicationDates) {
+        public SearchResult(List<String> snippets, String outcome, int httpStatus, int returnedCount,
+                            boolean attempted, boolean cacheHit) {
+            this(snippets, outcome, httpStatus, returnedCount, attempted, cacheHit, List.of());
+        }
+
         static SearchResult skipped(String outcome) {
             return new SearchResult(List.of(), outcome, 0, 0, false, false);
         }

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 try:
     from scripts.awx_shared_state import Conflict, plain_path
@@ -58,10 +59,10 @@ def child_environment(root: Path, state: Path):
     env = os.environ.copy()
     try:
         from scripts.awx_project_secrets import runtime_environment, environment, enabled, catalog, manual_values_active
-        from scripts.awx_device_bus import registry_status
+        from scripts.awx_device_bus import REGISTRY_SAMPLE_SIZE, registry_status
     except ModuleNotFoundError:
         from awx_project_secrets import runtime_environment, environment, enabled, catalog, manual_values_active
-        from awx_device_bus import registry_status
+        from awx_device_bus import REGISTRY_SAMPLE_SIZE, registry_status
     if enabled(root) and not manual_values_active(root):
         names = {n for ns in catalog(root)['providers'].values() for n in ns}
         env.update(environment(names))  # Newly launched children see current User values.
@@ -77,13 +78,21 @@ def child_environment(root: Path, state: Path):
         except OSError:
             pass
     if capability_context is None:
-        capability_context = json.dumps(registry_status(root), ensure_ascii=True)
+        capability_context = json.dumps(registry_status(root, recent_limit=REGISTRY_SAMPLE_SIZE), ensure_ascii=True)
         if capability_ttl > 0:
             try:
                 capability_cache.parent.mkdir(parents=True, exist_ok=True)
-                stage = capability_cache.with_name('capability-context.tmp')
-                stage.write_text(capability_context, encoding='utf-8')
-                os.replace(stage, capability_cache)
+                stage = capability_cache.with_name(
+                    'capability-context.tmp.{}.{}'.format(os.getpid(), uuid.uuid4().hex))
+                try:
+                    stage.write_text(capability_context, encoding='utf-8')
+                    os.replace(stage, capability_cache)
+                finally:
+                    try:
+                        if stage.exists():
+                            stage.unlink()
+                    except OSError:
+                        pass
             except OSError:
                 pass
     env.update({'PYTHONDONTWRITEBYTECODE':'1','AWX_SPLIT_BUILD_OUTPUTS':'1',

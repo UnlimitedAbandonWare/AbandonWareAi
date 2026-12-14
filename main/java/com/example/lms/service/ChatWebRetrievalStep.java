@@ -700,6 +700,11 @@ final class ChatWebRetrievalStep {
             metadata.put("openaiAdopted", "true");
             metadata.put("provider", "openai");
         }
+        var publishedAt = HybridWebSearchProvider.exaPublicationTime(retainedResult, sourceUrl);
+        if (publishedAt != null) {
+            metadata.put("publishedAt", publishedAt.toString());
+            snippet = "Article publication time (Exa, UTC): " + publishedAt + "\n" + snippet;
+        }
         copyMetadataAliasIfAbsent(metadata, "retrieval_lane", "retrievalLane", "lane", "query_branch");
         metadata.putIfAbsent("retrieval_lane", "prefetch.web");
         metadata.putIfAbsent("prefetch.web.source", "controller_prefetch");

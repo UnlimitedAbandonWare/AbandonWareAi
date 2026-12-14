@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import locale
 import os
 import re
 import shutil
@@ -151,11 +152,31 @@ def _sha256(path):
 
 def _subp(args, timeout=20):
     try:
-        p = subprocess.run(args, capture_output=True, text=True,
-                           timeout=timeout)
-        return p.stdout or "", p.returncode
+        p = subprocess.run(args, capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return str(exc), -1
+    try:
+        stdout = p.stdout.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        stdout = p.stdout.decode(locale.getpreferredencoding(False), errors="replace")
+    return stdout, p.returncode
+
+
+def desktop_service_status():
+    """Query the Store package's sandbox service without changing its state."""
+    out, rc = _subp(["powershell", "-NoProfile", "-Command",
+                     "Get-CimInstance Win32_Service -Filter \"Name = "
+                     "'CodexSandboxService.OpenAI.Codex'\" -Property State,StartMode "
+                     "-ErrorAction Stop | ForEach-Object { $_.State + '|' + $_.StartMode }"])
+    if rc != 0 or "|" not in out:
+        return None
+    state, mode = out.strip().split("|", 1)
+    if state not in {"Running", "Stopped", "Start Pending", "Stop Pending",
+                     "Continue Pending", "Pause Pending", "Paused"}:
+        return None
+    if mode not in {"Auto", "Manual", "Disabled"}:
+        return None
+    return {"state": state, "startMode": mode}
 
 
 def exec_files(root: Path):
@@ -282,11 +303,15 @@ def collect(opts):
         res["signals"]["doctorTask"] = None
         no("appVersion:subprocess-disabled")
         no("doctorTask:subprocess-disabled")
+        no("desktopService:subprocess-disabled")
     else:
         out, rc = _subp(["powershell", "-NoProfile", "-Command",
                          "(Get-AppxPackage -Name OpenAI.Codex -ErrorAction "
                          "SilentlyContinue).Version"])
         res["signals"]["appVersion"] = out.strip() or None
+        res["signals"]["desktopService"] = desktop_service_status()
+        if not res["signals"]["desktopService"]:
+            no("desktopService:unobserved")
         out, rc = _subp(["schtasks", "/query", "/tn",
                          "AWX-CodexSandboxDoctor"], timeout=15)
         res["signals"]["doctorTask"] = rc == 0
@@ -307,6 +332,17 @@ def verdict(res):
     """(verdict, exit_code, reasons[], repair|None)."""
     s = res["signals"]
     reasons = []
+    service = s.get("desktopService")
+    if isinstance(service, Mapping):
+        if service.get("startMode") == "Disabled":
+            return ("BLOCKED_DESKTOP_SERVICE", 3,
+                    ["desktop-sandbox-service:disabled"], None)
+        if service.get("startMode") == "Auto" and service.get("state") != "Running":
+            return ("BLOCKED_DESKTOP_SERVICE", 3,
+                    ["desktop-sandbox-service:automatic-service-not-running"], None)
+    elif s.get("appVersion"):
+        return ("BLOCKED_INDETERMINATE", 3,
+                ["desktop-sandbox-service:unobserved"], None)
     if not (s.get("codexHomeExists") or s.get("runtimesRootExists")
             or s.get("sandboxDirExists")):
         return ("ENV_MISSING", 3,

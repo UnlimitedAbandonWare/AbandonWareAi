@@ -733,7 +733,8 @@ public class WebSearchRetriever implements ContentRetriever {
         for (String s : finalSnippets) {
             String url = extractUrl(s); // ⬅️ 없던 util 메서드 추가(아래)
             String title = HtmlTextUtil.extractSearchSourceTitle(s);
-            Content snippet = toWebContent(s, url, providerName, title);
+            var publishedAt = HybridWebSearchProvider.exaPublicationTime(s, url);
+            Content snippet = toWebContent(s, url, providerName, title, publishedAt);
             var snippetMetadata = snippet.textSegment().metadata();
             // Keep the claim text bound to the version reconciled by the provider.
             if ("true".equals(snippetMetadata.getString("codexAdopted"))
@@ -779,7 +780,7 @@ public class WebSearchRetriever implements ContentRetriever {
                     String passage = supportedReferencePassage(query.text(), s,
                             referencePage.referencePassages().orElseThrow());
                     out.add(toWebContent(passage == null ? s : s + "\n\n" + passage + "\n\n[출처] " + url,
-                            url, providerName, title));
+                            url, providerName, title, publishedAt));
                     continue;
                 }
                 String body = referencePage == null ? pageScraper.fetchText(url, timeoutMs) : referencePage.text();
@@ -791,16 +792,15 @@ public class WebSearchRetriever implements ContentRetriever {
                 } else {
                     String evidence = picked;
                     String[] terms = queryTerms(query.text());
-                    if (queryMatchCount(terms, picked) == queryMatchCount(terms, s)) {
-                        // Equal query overlap does not establish a stronger answer.
-                        // Retain SERP and add only a whole passage that fits the same cap.
+                    if (publishedAt != null || queryMatchCount(terms, picked) == queryMatchCount(terms, s)) {
+                        // Preserve the dated excerpt and add only a whole passage within the existing cap.
                         if (s.length() + 2 + picked.length() > 480) {
                             out.add(snippet);
                             continue;
                         }
                         evidence = s + "\n\n" + picked;
                     }
-                    out.add(toWebContent(evidence + "\n\n[출처] " + url, url, providerName, title));
+                    out.add(toWebContent(evidence + "\n\n[출처] " + url, url, providerName, title, publishedAt));
                 }
             } catch (Exception e) {
                 log.debug("[WebSearchRetriever] scrape fail urlPresent={} urlHash12={} urlLength={} → fallback snippet",
@@ -2133,6 +2133,11 @@ public class WebSearchRetriever implements ContentRetriever {
 
     /** Builds source-preserving content for provider and publisher passages. */
     private Content toWebContent(String text, String url, String providerName, String title) {
+        return toWebContent(text, url, providerName, title, HybridWebSearchProvider.exaPublicationTime(text, url));
+    }
+
+    private Content toWebContent(String text, String url, String providerName, String title,
+                                 java.time.Instant publishedAt) {
         String t = (text == null) ? "" : text;
         String u = HtmlTextUtil.normalizeUrl(url);
         if (u == null || u.isBlank()) {
@@ -2166,6 +2171,11 @@ public class WebSearchRetriever implements ContentRetriever {
         if (HybridWebSearchProvider.isAdoptedOpenAiSnippet(t, u)) {
             meta.put("openaiAdopted", "true");
             meta.put("provider", "openai");
+        }
+        if (publishedAt != null) {
+            meta.put("publishedAt", publishedAt.toString());
+            meta.put("provider", "exa");
+            t = "Article publication time (Exa, UTC): " + publishedAt + "\n" + t;
         }
         return Content.from(TextSegment.from(t, Metadata.from(meta)));
     }

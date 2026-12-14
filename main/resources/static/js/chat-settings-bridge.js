@@ -289,13 +289,16 @@
       }
       ready = nextState === 'ready';
       controls.model.dataset.awxSettingsReady = nextState;
+      // A refresh can restore an execution choice only after its owner is known.
+      controls.executionMode.disabled = !baseline?.ownerScopeId;
       const composer = doc.getElementById('messageInput');
       if (doc.getElementById('chatForm')) doc.dispatchEvent(new win.CustomEvent('awx:chat-settings-readiness'));
       else if (send) send.disabled = !ready || Boolean(composer && (composer.disabled || !composer.value?.trim()));
       if (save) save.disabled = !ready || saving || !baseline;
     }
     function selectable(control, value) {
-      return Array.from(control.options || []).some(option => option.value === value && !option.disabled && !option.parentElement?.disabled);
+      return Array.from(control.options || []).some(option => option.value === value && !option.disabled
+        && (option.parentElement === control || !option.parentElement?.disabled));
     }
     // The picker keeps an unlisted saved route as a disabled option; persisting it
     // would silently pin a model the next call cannot use.
@@ -344,7 +347,9 @@
           if (!control) { delete pending[key]; continue; }
           // The existing request builder maps auto mode to llmrouter.auto; the catalog keeps concrete choices.
           if (key === 'model' && pending[key] === 'llmrouter.auto' && mode === 'auto') { delete pending[key]; continue; }
-          if (control.disabled || (!BOOLEAN_KEYS.includes(key) && !selectable(control, pending[key]))) continue;
+          // A disabled execution selector still receives its verified defaults before it opens.
+          if ((control.disabled && key !== 'executionMode')
+              || (!BOOLEAN_KEYS.includes(key) && !selectable(control, pending[key]))) continue;
           const value = pending[key];
           if (BOOLEAN_KEYS.includes(key)) control.checked = value; else control.value = value;
           delete pending[key];

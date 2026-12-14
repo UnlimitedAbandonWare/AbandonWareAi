@@ -14,12 +14,13 @@ function Add-Result([string]$Name,[bool]$Ok,[string]$Note) {
   $script:results += [pscustomobject]@{ test=$Name; pass=$Ok; note=$Note }
   "{0} {1} {2}" -f ($(if($Ok){'PASS'}else{'FAIL'})), $Name, $Note
 }
-function Run-Doctor([string[]]$Extra, [int]$WaitSec = 60, [hashtable]$Env2 = @{}) {
+function Run-Doctor([string[]]$Extra, [int]$WaitSec = 60, [hashtable]$Env2 = @{}, [string]$WorkingDirectory = '') {
   $all = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$doctor) + $Extra
   $psi = [Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = 'powershell.exe'
   $psi.Arguments = ($all | ForEach-Object { '"' + ($_ -replace '"','\"') + '"' }) -join ' '
   $psi.UseShellExecute = $false
+  if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
   foreach ($k in $Env2.Keys) { $psi.EnvironmentVariables[$k] = $Env2[$k] }
@@ -31,7 +32,7 @@ function Run-Doctor([string[]]$Extra, [int]$WaitSec = 60, [hashtable]$Env2 = @{}
     try { $p.Kill() } catch {}
     return @{ code=$null; out=''; err='TIMEOUT'; timedOut=$true }
   }
-  @{ code=$p.ExitCode; out=$outT.Result; err=$errT.Result; timedOut=$false }
+  @{ code=$p.ExitCode; out=$outT.Result; err=$errT.Result; timedOut=$false; pid=$p.Id }
 }
 function Get-LastLog([string]$StateDir) {
   $lines = @(Get-Content -LiteralPath (Join-Path $StateDir 'doctor.jsonl') -ErrorAction SilentlyContinue)
@@ -76,6 +77,43 @@ try {
   $lg3 = Get-LastLog $s3
   $okT3 = (-not $r5.timedOut) -and ($r5.code -ne 0) -and $lg3 -and ($lg3.reasonCode -eq 'doctor-timeout')
   Add-Result 'T3-timeout-watchdog' ([bool]$okT3) ("code={0} timedOut={1} reason={2}" -f $r5.code,$r5.timedOut,($(if($lg3){$lg3.reasonCode}else{'<none>'})))
+
+  $brief = Join-Path $tmp 'repeat-brief'; New-Item -ItemType Directory -Path $brief | Out-Null
+  $state = Join-Path $tmp 'repeat-state'
+  $file = Join-Path $brief 'explicit.txt'; [IO.File]::WriteAllText($file, 'fixture')
+  $repeatArgs = @('-BriefRead','-Heal','-BriefDir',$brief,'-StateDir',$state,'-TimeoutSec','45')
+  $cycles = @(1..3 | ForEach-Object {
+    icacls $file /grant 'CodexSandboxUsers:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'fixture-ace-grant-failed' }
+    Run-Doctor $repeatArgs
+    Start-Sleep -Milliseconds 1100
+  })
+  $captures = @(Get-ChildItem -LiteralPath $state -Filter 'acl-briefdir-backup-*.txt' -File)
+  $hashCount = @($captures | Get-FileHash | Group-Object Hash).Count
+  $allOk = @($cycles | Where-Object { $_.code -ne 0 }).Count -eq 0
+  Add-Result 'T5-identical-complete-backups-reused' ($allOk -and $captures.Count -eq 1) "cycles=$($cycles.Count) files=$($captures.Count) distinct=$hashCount"
+
+  $parentFilter = ($cycles | Where-Object pid | ForEach-Object { 'ParentProcessId=' + $_.pid }) -join ' OR '
+  $lingering = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' AND ($parentFilter)" -Property ProcessId,ParentProcessId -ErrorAction Stop)
+  Add-Result 'T6-completed-doctor-releases-watchdog' ($allOk -and $lingering.Count -eq 0) "lingering=$($lingering.Count)"
+
+  [IO.File]::WriteAllText((Join-Path $brief 'new-file.txt'), 'second fixture')
+  icacls $file /grant 'CodexSandboxUsers:(R)' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'fixture-ace-grant-failed' }
+  $changed = Run-Doctor $repeatArgs
+  $newCaptures = @(Get-ChildItem -LiteralPath $state -Filter 'acl-briefdir-backup-*.txt' -File)
+  $newHashCount = @($newCaptures | Get-FileHash | Group-Object Hash).Count
+  Add-Result 'T7-changed-backup-retained' ($changed.code -eq 0 -and $newHashCount -eq 2) "distinct=$newHashCount"
+
+  $older = $captures[0]
+  $older.LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-1)
+  Remove-Item -LiteralPath (Join-Path $brief 'new-file.txt')
+  icacls $file /grant 'CodexSandboxUsers:(R)' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'fixture-ace-grant-failed' }
+  $pruned = Run-Doctor @('-BriefRead','-Heal','-BriefDir',$brief,'-StateDir','.\repeat-state',
+    '-TimeoutSec','45','-BackupKeep','1','-PruneBackups') -WorkingDirectory $tmp
+  $remaining = @(Get-ChildItem -LiteralPath $state -Filter 'acl-briefdir-backup-*.txt' -File)
+  Add-Result 'T8-retention-keeps-active-rollback' ($pruned.code -eq 0 -and $remaining.Count -eq 1 -and $remaining[0].FullName -eq $older.FullName) "files=$($remaining.Count)"
 } finally {
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

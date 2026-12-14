@@ -294,24 +294,33 @@ class SearchDecisionServiceTest {
     }
 
     @Test
-    void publicChatSurfaceAdmitsDefaultLightSearchForConceptsAndSkipsSelfContainedOrOptOut() {
-        TraceStore.clear();
-        var concept = decisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
-        assertTrue(concept.shouldSearch());
-        assertEquals(SearchDecision.Depth.LIGHT, concept.depth());
-        assertEquals(DynamicRagRoute.LITE_RAG, concept.route());
-        assertEquals(4, concept.topK());
-        assertEquals("default_public_auto_light_search", concept.reason());
-        assertEquals(Boolean.TRUE, TraceStore.get("chat.search.defaultLightAdmitted"));
-
-        var prime = decisions.decideForPublicChatSurface("What is a prime number?", SearchMode.AUTO, 5);
-        assertTrue(prime.shouldSearch());
-        assertEquals(DynamicRagRoute.LITE_RAG, prime.route());
-        assertEquals(4, prime.topK());
-
-        var lost = decisions.decideForPublicChatSurface("로스트가 뭐야?", SearchMode.AUTO, 5);
-        assertTrue(lost.shouldSearch());
-        assertEquals(DynamicRagRoute.LITE_RAG, lost.route());
+    void publicChatSurfaceExplainsStableTopicsDirectlyAndPreservesEvidenceRoutes() {
+        for (String question : List.of(
+                "국가 뭐야?",
+                "국가가 뭐야?",
+                "주권이 뭐야?",
+                "대한민국이 뭐야?",
+                "프랑스가 뭐야?",
+                "자바와 파이썬의 차이점은 뭐야?",
+                "하이젠베르크 불확정성 원리가 뭐야?",
+                "하늘은 왜 파란색이야?",
+                "Why is the sky blue?",
+                "재귀 함수가 뭐야?",
+                "What is a prime number?")) {
+            TraceStore.clear();
+            var direct = decisions.decideForPublicChatSurface(question, SearchMode.AUTO, 6);
+            assertFalse(direct.shouldSearch(), question);
+            assertEquals(DynamicRagRoute.DIRECT_ANSWER, direct.route(), question);
+            assertEquals("stable_general_knowledge", direct.reason(), question);
+        }
+        for (String question : List.of(
+                "오늘의 주요 뉴스는 뭐야?",
+                "하이젠베르크 불확정성 원리를 공식 출처와 함께 설명해줘.",
+                "자바와 파이썬의 최신 안정 버전을 비교해 줘.",
+                "Compare Java and Python benchmark scores",
+                "Why are clouds over Seoul during the marathon?")) {
+            assertTrue(decisions.decideForPublicChatSurface(question, SearchMode.AUTO, 6).shouldSearch(), question);
+        }
 
         for (String skip : List.of(
                 "안녕하세요",
@@ -328,9 +337,13 @@ class SearchDecisionServiceTest {
         assertFalse(decisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.OFF, 5).shouldSearch());
 
         TraceStore.clear();
-        var promoted = decisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
+        var promoted = decisions.decideForPublicChatSurface("로스트가 뭐야?", SearchMode.AUTO, 6);
         assertTrue(promoted.shouldSearch());
         assertEquals(DynamicRagRoute.LITE_RAG, promoted.route());
+        assertEquals(SearchDecision.Depth.LIGHT, promoted.depth());
+        assertEquals(4, promoted.topK());
+        assertEquals("default_public_auto_light_search", promoted.reason());
+        assertEquals(Boolean.TRUE, TraceStore.get("chat.search.defaultLightAdmitted"));
         assertNull(TraceStore.get("chat.subsystem.legacyWebState"));
         assertNull(TraceStore.get("chat.subsystem.codexWebState"));
         assertEquals("LIGHT_INSURANCE", TraceStore.get("chat.search.freshnessState"));
@@ -360,7 +373,16 @@ class SearchDecisionServiceTest {
         TraceStore.clear();
         var withBase = decisions.decideForPublicChatSurfaceWithBase("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
         assertEquals(DynamicRagRoute.DIRECT_ANSWER, withBase.baseRoute());
-        assertEquals(DynamicRagRoute.LITE_RAG, withBase.effective().route());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, withBase.effective().route());
         assertEquals("DIRECT_ANSWER", TraceStore.get("chat.search.baseRoute"));
+    }
+
+    @Test
+    void stableCivicDefinitionsSkipLightPrefetchButStillHonorExplicitSearch() {
+        String question = "국가 뭐야?";
+        assertFalse(SearchDecisionService.shouldAdmitDefaultPublicAutoLightWebSearch(question, SearchMode.AUTO, null));
+        assertTrue(decisions.decideForPublicChatSurface(question, SearchMode.FORCE_DEEP, 5).shouldSearch());
+        assertTrue(decisions.decideForPublicChatSurface(
+                "국가가 뭐야? 유엔의 현재 회원국 수와 공식 출처도 알려줘.", SearchMode.AUTO, 5).shouldSearch());
     }
 }

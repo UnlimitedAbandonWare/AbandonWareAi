@@ -667,6 +667,39 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 && keys.contains(SameUrlEvidenceReconciler.evidenceContentKey(canonical, snippet));
     }
 
+    private static final String EXA_PUBLICATION_DATES = "web.exa.adoptedPublicationDates";
+
+    private record ExaPublicationDate(WeakReference<String> origin, String source,
+            java.time.Instant publishedAt) {}
+
+    static void retainExaPublicationDates(List<ExaWebSearchService.DatedSnippet> dates, List<String> retained) {
+        if (dates.isEmpty() || retained.isEmpty()) return;
+        List<ExaPublicationDate> bound = new ArrayList<>();
+        if (TraceStore.get(EXA_PUBLICATION_DATES) instanceof List<?> previous) {
+            for (Object item : previous) {
+                if (item instanceof ExaPublicationDate date && date.origin().get() != null) bound.add(date);
+            }
+        }
+        for (var item : dates) {
+            if (retained.stream().noneMatch(hit -> hit == item.snippet())) continue;
+            String source = SameUrlEvidenceReconciler.extractCanonicalUrl(item.snippet());
+            if (source.startsWith("url:")) {
+                bound.add(new ExaPublicationDate(new WeakReference<>(item.snippet()), source, item.publishedAt()));
+            }
+        }
+        if (!bound.isEmpty()) TraceStore.putInternal(EXA_PUBLICATION_DATES, List.copyOf(bound));
+    }
+
+    public static java.time.Instant exaPublicationTime(String snippet, String url) {
+        if (snippet == null || !(TraceStore.get(EXA_PUBLICATION_DATES) instanceof List<?> dates)) return null;
+        String source = UrlCanonicalKey.of(RagEvidenceAttributionService.sanitizePublicUrl(url));
+        for (Object item : dates) {
+            if (item instanceof ExaPublicationDate date && date.origin().get() == snippet
+                    && date.source().equals(source)) return date.publishedAt();
+        }
+        return null;
+    }
+
     private static void recordReconciliation(SameUrlEvidenceReconciler.ReconciliationResult reconciled) {
         TraceStore.putInternal("web.legacy.sourceUrls", Set.copyOf(reconciled.retainedLegacyUrls()));
         TraceStore.putInternal("web.legacy.adoptedContentKeys", Set.copyOf(reconciled.retainedLegacyContentKeys()));
@@ -926,7 +959,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             case "TIMEOUT_OR_BUDGET" -> "BUDGET_CUTOFF";
             case "CLIENT_CANCELLED", "CANCELLED", "CANCELLED_NEUTRAL" -> "CANCELLED";
             case "408", "TIMEOUT", "PROVIDER_ERROR", "HTTP_503",
-                    "BREAKER_OR_COOLDOWN", "COOLDOWN", "PARSE_ERROR" ->
+                    "BREAKER_OR_COOLDOWN", "COOLDOWN", "PARSE_ERROR", "REQUEST_ENCODING_ERROR" ->
                     "EXECUTION_FAILED";
             default -> null;
         };
@@ -1254,9 +1287,13 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         List<String> merged = fused.stream().map(hit -> (String) hit.get("snippet")).toList();
         TraceStore.put("chat.search.light.candidates", candidates);
         TraceStore.put("chat.search.light.results", merged.size());
-        if (!merged.isEmpty()) return finishBounded(merged, 1, 0, "initial-hit", lightOutcome(runs));
+        if (!merged.isEmpty()) {
+            runs.forEach(run -> retainExaPublicationDates(run.publicationDates(), merged));
+            return finishBounded(merged, 1, 0, "initial-hit", lightOutcome(runs));
+        }
 
         List<String> researched = researchLightSubject(query, limit, recommendation, runs);
+        runs.forEach(run -> retainExaPublicationDates(run.publicationDates(), researched));
         String outcome = lightOutcome(runs);
         if (!canStartSearchAttempt()) {
             outcome = preferBoundedOutcome(outcome, boundedProviderReason(searchStopReason()));
@@ -1530,7 +1567,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         attempt.put("afterFilterCount", result.snippets().size());
         TraceStore.append("web.exa.attempt.runs", attempt);
         TraceStore.append("web.exa.runs", row);
-        return new LightSearchResult(provider, result.snippets(), result.outcome(), result.attempted());
+        return new LightSearchResult(provider, result.snippets(), result.outcome(), result.attempted(),
+                result.publicationDates());
     }
 
     private static String exaAttemptOutcome(ExaWebSearchService.SearchResult result) {
@@ -1551,18 +1589,19 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         };
     }
 
-    private record LightSearchResult(String provider, List<String> snippets, String outcome, boolean attempted) {
+    private record LightSearchResult(String provider, List<String> snippets, String outcome, boolean attempted,
+            List<ExaWebSearchService.DatedSnippet> publicationDates) {
         private LightSearchResult {
             snippets = snippets == null ? List.of() : snippets;
             outcome = outcome == null ? "UNKNOWN" : outcome;
         }
 
         private LightSearchResult(String provider, List<String> snippets, String outcome) {
-            this(provider, snippets, outcome, true);
+            this(provider, snippets, outcome, true, List.of());
         }
 
         static LightSearchResult skipped(String provider, String reason) {
-            return new LightSearchResult(provider, List.of(), reason, false);
+            return new LightSearchResult(provider, List.of(), reason, false, List.of());
         }
 
         boolean disabled() {
@@ -2349,7 +2388,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             case "research-empty" -> "TRUE_ZERO";
             default -> value;
         };
-        return java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO", "PARSE_ERROR", "PROVIDER_ERROR",
+        return java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO", "PARSE_ERROR", "PROVIDER_ERROR", "REQUEST_ENCODING_ERROR",
                 "AUTH_OR_CONFIG", "RATE_LIMIT", "TIMEOUT_OR_BUDGET", "CLIENT_CANCELLED",
                 "BREAKER_OR_COOLDOWN", "EXECUTOR_SATURATED").contains(value) ? value : "UNKNOWN";
     }
@@ -2369,7 +2408,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             case "RATE_LIMIT", "AUTH_OR_CONFIG" -> 5;
             case "TIMEOUT_OR_BUDGET", "EXECUTOR_SATURATED" -> 4;
             case "TRUE_ZERO", "FILTER_ZERO" -> 3;
-            case "PARSE_ERROR", "PROVIDER_ERROR", "PROVIDER_CANCELLED", "BREAKER_OR_COOLDOWN" -> 2;
+            case "PARSE_ERROR", "REQUEST_ENCODING_ERROR", "PROVIDER_ERROR", "PROVIDER_CANCELLED", "BREAKER_OR_COOLDOWN" -> 2;
             default -> 0;
         };
     }

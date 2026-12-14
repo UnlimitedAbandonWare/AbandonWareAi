@@ -201,6 +201,54 @@ class FreshnessTest(unittest.TestCase):
             child = child_environment(self.root, self.root.parent/'fixture-state')
         self.assertEqual('fixture-from-share', child['GEMINI_API_KEY'])
 
+    def test_child_environment_bounds_registry_sampling_and_uses_unique_atomic_cache_stage(self):
+        from scripts import awx_host_runtime as runtime
+        from scripts.awx_device_bus import REGISTRY_SAMPLE_SIZE
+
+        state = self.root/'state'
+        cache = state/'capability-context.json'
+        calls = []
+        replacements = []
+        real_replace = os.replace
+        payload = {'status': 'observed', 'devices': {}, 'remoteUsability': 'not_attested'}
+
+        def fake_registry_status(root, **kwargs):
+            calls.append((root, kwargs))
+            return payload
+
+        def recording_replace(source, destination):
+            source = Path(source)
+            replacements.append((source.name, Path(destination).name,
+                                 source.read_text(encoding='utf-8')))
+            real_replace(source, destination)
+
+        with patch('scripts.awx_device_bus.registry_status', side_effect=fake_registry_status), \
+             patch('scripts.awx_host_runtime.os.replace', side_effect=recording_replace), \
+             patch.dict(os.environ, {'AWX_CAPABILITY_CONTEXT_TTL': '120'}):
+            first = runtime.child_environment(self.root, state)
+            cache.unlink()
+            second = runtime.child_environment(self.root, state)
+
+        serialized = json.dumps(payload, ensure_ascii=True)
+        self.assertEqual(serialized, first['AWX_CAPABILITY_CONTEXT'])
+        self.assertEqual(serialized, second['AWX_CAPABILITY_CONTEXT'])
+        self.assertEqual(serialized, cache.read_text(encoding='utf-8'))
+        self.assertEqual(2, len(calls))
+        for root, kwargs in calls:
+            self.assertEqual(self.root, root)
+            self.assertEqual(REGISTRY_SAMPLE_SIZE, kwargs.get('recent_limit'))
+        self.assertEqual(2, len(replacements))
+        names = [name for name, destination, content in replacements]
+        self.assertEqual(2, len(set(names)))
+        for name, destination, content in replacements:
+            self.assertEqual('capability-context.json', destination)
+            self.assertTrue(name.startswith('capability-context.tmp.'))
+            self.assertNotEqual('capability-context.tmp', name)
+            self.assertIn(str(os.getpid()), name)
+            self.assertRegex(name, r'[0-9a-f]{32}')
+            self.assertEqual(serialized, content)
+        self.assertEqual([], list(state.glob('capability-context.tmp*')))
+
     def test_direct_snapshot_plan_preserves_bytes_and_apply_adds_without_deletion(self):
         import importlib.util
         available = importlib.util.find_spec('scripts.awx_project_keys')

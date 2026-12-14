@@ -114,6 +114,19 @@ class RefreshClassification(unittest.TestCase):
         self.assertEqual(pf.classify_refresh([]), "unknown")
 
 
+class NativeProbeOutput(unittest.TestCase):
+    def test_utf8_child_output_on_cp949_desktop(self):
+        native = mock.Mock(stdout="실행 결과".encode("utf-8"), returncode=0)
+        with mock.patch.object(pf.subprocess, "run", return_value=native):
+            self.assertEqual(pf._subp(["fixture.exe"]), ("실행 결과", 0))
+
+    def test_windows_code_page_fallback(self):
+        native = mock.Mock(stdout="실행 결과".encode("cp949"), returncode=2)
+        with mock.patch.object(pf.subprocess, "run", return_value=native), \
+                mock.patch("locale.getpreferredencoding", return_value="cp949"):
+            self.assertEqual(pf._subp(["fixture.exe"]), ("실행 결과", 2))
+
+
 class Verdicts(unittest.TestCase):
     def _completed(self, coverage, count=2):
         return {"signals": {
@@ -132,6 +145,35 @@ class Verdicts(unittest.TestCase):
         self.assertEqual((verdict, code), ("BLOCKED_INDETERMINATE", 3))
         self.assertIsNone(repair)
         self.assertTrue(reasons)
+
+    def test_disabled_desktop_service_blocks_even_with_healthy_acl_evidence(self):
+        res = self._completed(self._coverage())
+        res["signals"].update(appVersion="26.1209.2770.0", desktopService={
+            "state": "Stopped", "startMode": "Disabled",
+        })
+        self.assertEqual(pf.verdict(res), (
+            "BLOCKED_DESKTOP_SERVICE", 3, ["desktop-sandbox-service:disabled"], None,
+        ))
+
+    def test_disabled_service_does_not_offer_acl_heal(self):
+        res = self._completed(self._coverage())
+        res["signals"].update(lastRefresh="failed", desktopService={
+            "state": "Stopped", "startMode": "Disabled",
+        })
+        self.assertEqual(pf.verdict(res)[0], "BLOCKED_DESKTOP_SERVICE")
+        self.assertIsNone(pf.verdict(res)[3])
+
+    def test_service_recovery_restores_original_preflight_path(self):
+        res = self._completed(self._coverage())
+        res["signals"].update(appVersion="26.1209.5187.0", desktopService={
+            "state": "Running", "startMode": "Auto",
+        })
+        self.assertEqual(pf.verdict(res)[:2], ("PASS", 0))
+
+    def test_unobserved_service_is_indeterminate_for_installed_desktop(self):
+        res = self._completed(self._coverage())
+        res["signals"].update(appVersion="26.1209.5187.0", desktopService=None)
+        self._assert_incomplete(res)
 
     def test_completed_without_coverage_blocks(self):
         self._assert_incomplete(self._completed(None))

@@ -51,6 +51,30 @@ class RequestedSourcePageReaderTest {
     }
 
     @Test
+    void selectsATrailingUrlWhenTheQuestionExplicitlyRequestsThatOriginal() {
+        String nasa = "https://spaceplace.nasa.gov/blue-sky/en/";
+        String request = "NASA Space Place의 공식 글에서 하늘이 파란 이유를 찾아 한국어로 설명하고 ";
+        assertEquals(URI.create(nasa), RequestedSourceUrl.fromQuery(request + "이 원문을 인용해 줘. " + nasa));
+        assertEquals(URI.create("https://example.org/article"), RequestedSourceUrl.fromQuery(
+                "핵심 주장을 정리하고 이 원문을 본문에 인용해 주세요. https://example.org/article"));
+        assertNull(RequestedSourceUrl.fromQuery(request + "이 원문을 인용하지 말아 줘. " + nasa));
+        assertNull(RequestedSourceUrl.fromQuery("이 링크를 열지 말고 이 원문을 인용해 줘. " + nasa));
+        assertNull(RequestedSourceUrl.fromQuery("예전에 본 원문 주소가 이거야. " + nasa));
+        assertNull(RequestedSourceUrl.fromQuery(request + "이 원문을 인용해 줘. " + nasa + " https://example.org/other"));
+        assertNull(RequestedSourceUrl.fromQuery("이 원문을 인용해 줘. http://localhost/article"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "외부 사이트에 접속하지 말고",
+            "그 웹페이지에 접근하지 마세요.",
+            "그 링크에서 문서를 가져오지 말고"
+    })
+    void respectsExplicitAccessDenialBeforeATrailingCitationRequest(String denial) {
+        assertNull(RequestedSourceUrl.fromQuery(denial + " 이 원문을 인용해 줘. https://example.org/article"));
+    }
+
+    @Test
     void readsRepositoryDefaultReadmeAndBindsItsActualLocator() {
         var seen = new AtomicReference<String>();
         var reader = fixture(200, "application/json", """

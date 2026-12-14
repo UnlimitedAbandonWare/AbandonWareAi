@@ -66,6 +66,7 @@ $TaskName = 'AWX-CodexSandboxDoctor'
 $BriefTaskName = 'AWX-CodexBriefRead'
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent ([IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)) }
 if (-not $StateDir) { $StateDir = Join-Path (Split-Path $scriptRoot -Parent) 'var\codex-sandbox-doctor' }
+$StateDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StateDir)
 
 function Get-DoctorLogDigest([string]$Text) {
   $sha = [Security.Cryptography.SHA256]::Create()
@@ -519,13 +520,15 @@ function Invoke-UninstallSchedule {
   exit 0
 }
 
-function Invoke-AclBackupRetention {
+function Invoke-AclBackupRetention([string]$PreserveBackup = '') {
   # Keep newest $BackupKeep of acl-briefdir-backup-*/acl-backup-* in $StateDir.
   # Always prints a plan line; deletion happens only under -PruneBackups.
   if ($BackupKeep -lt 1 -or -not (Test-Path -LiteralPath $StateDir)) { return }
   $drop = @()
   foreach ($pat in @('acl-briefdir-backup-*.txt','acl-backup-*.txt')) {
-    $files = @(Get-ChildItem -LiteralPath $StateDir -Filter $pat -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    $files = @(Get-ChildItem -LiteralPath $StateDir -Filter $pat -File -ErrorAction SilentlyContinue |
+      Sort-Object @{ Expression = { $_.FullName -eq $PreserveBackup }; Descending = $true },
+                  @{ Expression = { $_.LastWriteTime }; Descending = $true })
     if ($files.Count -gt $BackupKeep) { $drop += @($files | Select-Object -Skip $BackupKeep) }
   }
   $bytes = [int64]0; if ($drop.Count) { $bytes = [int64](($drop | Measure-Object Length -Sum).Sum) }
@@ -594,6 +597,36 @@ function Invoke-BriefCheck {
   if ($drift) { exit 2 } else { exit 0 }
 }
 
+function Save-BriefAclBackup {
+  [void][IO.Directory]::CreateDirectory($StateDir)
+  $nonce = [guid]::NewGuid().ToString('N')
+  $temp = Join-Path $StateDir "acl-briefdir-$nonce.pending"
+  try {
+    icacls $BriefDir /save $temp /T /C | Out-Null
+    $captureExit = $LASTEXITCODE
+    if (-not (Test-Path -LiteralPath $temp -PathType Leaf)) { return '' }
+    if ($captureExit -ne 0) {
+      # Preserve partial rollback evidence without replacing a complete backup.
+      $partial = Join-Path $StateDir "acl-briefdir-backup-partial-$nonce.txt"
+      [IO.File]::Move($temp, $partial)
+      return $partial
+    }
+    $digest = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLowerInvariant()
+    $backup = Join-Path $StateDir "acl-briefdir-backup-sha256-$digest.txt"
+    try { [IO.File]::Move($temp, $backup) }
+    catch {
+      # A concurrent identical capture may have published this hash first.
+      $existing = Get-Item -LiteralPath $backup -ErrorAction SilentlyContinue
+      if (-not $existing -or $existing.PSIsContainer -or
+          ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+          (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash -ne $digest) { throw }
+    }
+    return $backup
+  } finally {
+    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+  }
+}
+
 function Invoke-BriefHeal {
   $s = Get-BriefScan
   $applied = 0; $failed = @(); $leaksRemoved = 0; $backup = ''; $dirRemoved = $false
@@ -601,10 +634,7 @@ function Invoke-BriefHeal {
   # fixable per-file, so a converged run must not keep stacking /T backups.
   $fixable = $s.dirExplicit -or ($s.leaksExplicit.Count -gt 0)
   if ((-not $DryRun) -and $fixable) {
-    if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Force -Path $StateDir | Out-Null }
-    $backup = Join-Path $StateDir ("acl-briefdir-backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".txt")
-    icacls $BriefDir /save $backup /T /C | Out-Null
-    if (-not (Test-Path -LiteralPath $backup)) { $backup = '' }
+    $backup = Save-BriefAclBackup
   }
   if ($s.dirLeak) {
     if ($DryRun) { $dirRemoved = $true }
@@ -631,7 +661,7 @@ function Invoke-BriefHeal {
     dirLeakRemoved=$dirRemoved; leaksRemoved=$leaksRemoved; backup=$backup }
   Write-DoctorLog $out
   $out | ConvertTo-Json -Compress
-  Invoke-AclBackupRetention
+  Invoke-AclBackupRetention $backup
   if ($failed.Count -gt 0) { "FAILED:"; $failed | Select-Object -First 10; exit 2 }
   exit 0
 }
@@ -725,13 +755,25 @@ if ($TimeoutMark) {
 }
 if ($TimeoutSec -gt 0 -and $PSCommandPath) {
   # Watchdog: a run blocked on ACL/metadata I/O must not pin the scheduled
-  # task. Detached child sleeps $TimeoutSec, then marks the log and kills us.
+  # task. The detached child exits as soon as this process exits.
   try {
-    $selfW = (Resolve-Path -LiteralPath $PSCommandPath).Path
+    $selfW = (Resolve-Path -LiteralPath $PSCommandPath).Path.Replace("'", "''")
+    $stateW = $StateDir.Replace("'", "''")
     $ctx = if ($BriefRead -or $bm) { 'Brief' + $(if ($bm) { $bm } else { 'Check' }) } else { $Action }
-    $born = (Get-Process -Id $PID).StartTime.ToString('o')   # guard: only kill if same boot-time (PID reuse)
-    $wd = "Start-Sleep -Seconds $TimeoutSec; `$pr = Get-Process -Id $PID -ErrorAction SilentlyContinue; if (`$pr -and `$pr.StartTime.ToString('o') -eq '$born') { & '$selfW' -TimeoutMark -TimeoutOf '$ctx' -TimeoutForPid $PID -StateDir '$StateDir' -TimeoutSec $TimeoutSec; Stop-Process -Id $PID -Force }"
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command',$wd) -WindowStyle Hidden
+    $born = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    $wd = @"
+`$pr = Get-Process -Id $PID -ErrorAction SilentlyContinue
+if (-not `$pr) { exit }
+try {
+  `$null = `$pr.Handle
+  if (`$pr.StartTime.ToUniversalTime().Ticks -ne $born) { exit }
+  if (`$pr.WaitForExit($($TimeoutSec * 1000))) { exit }
+  & '$selfW' -TimeoutMark -TimeoutOf '$ctx' -TimeoutForPid $PID -StateDir '$stateW' -TimeoutSec $TimeoutSec
+  if (-not `$pr.HasExited) { `$pr.Kill() }
+} finally { `$pr.Dispose() }
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wd))
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand',$encoded) -WindowStyle Hidden
   } catch {}
 }
 if ($env:AWX_DOCTOR_TEST_HANG_SEC) { Start-Sleep -Seconds ([int]$env:AWX_DOCTOR_TEST_HANG_SEC) }   # regression-test hook only

@@ -1,16 +1,27 @@
 package com.example.lms.search.provider;
 
+import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.guard.ProviderCredentialResolver;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.ChatWorkflow;
+import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.service.verification.ClaimVerifierService.WebPassage;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import dev.langchain4j.rag.content.Content;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -53,6 +64,85 @@ class ExaWebSearchServiceTest {
             assertTrue(cached.cacheHit());
             assertEquals("CACHE_HIT", cached.outcome());
             assertEquals(1, fixture.calls.get());
+        }
+    }
+
+    @Test
+    void carriesOnlyStructuredPublicationTimeOnTheRetainedLivePassage() throws Exception {
+        var previousContext = TraceStore.context();
+        TraceStore.installContext(new HashMap<>());
+        try (var fixture = new Fixture()) {
+            fixture.response = """
+                    {"results":[
+                       {"url":"https://example.org/news","publishedDate":"2025-11-08T02:12:00+09:00",
+                        "highlights":["A distinctive headline"]},
+                       {"url":"https://example.org/other","publishedDate":"2025-11-08",
+                        "highlights":["2025-11-08T02:12:00+09:00 in the article text"]},
+                       {"url":"https://example.org/future","publishedDate":"2999-11-08T18:00:00Z",
+                        "highlights":["A future timestamp"]}
+                    ]}
+                    """;
+            var service = fixture.service(10_000, true);
+            var live = service.search("current news reports", 3, false, 2_000);
+            assertEquals(1, live.publicationDates().size());
+            var date = live.publicationDates().get(0);
+            assertEquals(Instant.parse("2025-11-07T17:12:00Z"), date.publishedAt());
+            assertSame(live.snippets().get(0), date.snippet());
+            var copiedSnippet = new String(date.snippet());
+            HybridWebSearchProvider.retainExaPublicationDates(live.publicationDates(), List.of(copiedSnippet));
+            assertNull(HybridWebSearchProvider.exaPublicationTime(date.snippet(), "https://example.org/news"));
+            HybridWebSearchProvider.retainExaPublicationDates(live.publicationDates(), live.snippets());
+            assertNull(HybridWebSearchProvider.exaPublicationTime(copiedSnippet, "https://example.org/news"));
+            assertNull(HybridWebSearchProvider.exaPublicationTime(date.snippet(), "https://example.org/other"));
+            var retriever = new WebSearchRetriever(null, null, null, null, null, null, null);
+            Content evidence = ReflectionTestUtils.invokeMethod(retriever, "toWebContent",
+                    date.snippet(), "https://example.org/news", "hybrid", null);
+            assertNotNull(evidence);
+            assertEquals("2025-11-07T17:12:00Z", evidence.textSegment().metadata().getString("publishedAt"));
+            assertTrue(evidence.textSegment().text().contains("Article publication time (Exa, UTC): 2025-11-07T17:12:00Z"));
+            assertTrue(evidence.textSegment().text().contains("A distinctive headline"));
+            assertFalse(TraceStore.getAll().containsKey("web.exa.adoptedPublicationDates"));
+
+            var citation = new RagEvidenceMetadata("W1", "WEB", "Fixture article", "https://example.org/news",
+                    null, null, null, 1, null, null);
+            var verifierPassages = new HashMap<String, WebPassage>();
+            String verifierContext = ReflectionTestUtils.invokeMethod(ChatWorkflow.class, "buildVerifierEvidenceContext",
+                    List.of(evidence), List.of(), List.of(), List.of(citation), verifierPassages);
+            assertNotNull(verifierContext);
+            assertTrue(verifierContext.contains("[W1] https://example.org/news"));
+            assertTrue(verifierPassages.get("W1").excerpt().contains("2025-11-07T17:12:00Z"));
+            assertEquals("https://example.org/news", verifierPassages.get("W1").url());
+            Content enrichedEvidence = ReflectionTestUtils.invokeMethod(retriever, "toWebContent",
+                    date.snippet() + "\nA second paragraph from the linked article.",
+                    "https://example.org/news", "hybrid", null, date.publishedAt());
+            assertEquals("2025-11-07T17:12:00Z", enrichedEvidence.textSegment().metadata().getString("publishedAt"));
+            assertTrue(enrichedEvidence.textSegment().text().contains("A distinctive headline"));
+            assertTrue(enrichedEvidence.textSegment().text().contains("A second paragraph from the linked article."));
+
+            var evergreen = service.search("editorial research methods", 3, false, 2_000);
+            assertFalse(evergreen.publicationDates().isEmpty());
+            var cached = service.search("editorial research methods", 3, false, 2_000);
+            assertTrue(cached.cacheHit());
+            assertTrue(cached.publicationDates().isEmpty());
+        } finally {
+            TraceStore.installContext(previousContext);
+        }
+    }
+
+    @Test
+    void reportsRequestEncodingFailureWithoutAProviderAttempt() throws Exception {
+        try (var fixture = new Fixture()) {
+            var brokenMapper = new ObjectMapper() {
+                @Override
+                public String writeValueAsString(Object value) throws JsonProcessingException {
+                    throw new JsonProcessingException("fixture request serialization failure") {};
+                }
+            };
+            var result = fixture.service(10_000, true, brokenMapper).search("fixture question", 1, false, 2_000);
+            assertEquals("REQUEST_ENCODING_ERROR", result.outcome());
+            assertFalse(result.attempted());
+            assertEquals(0, result.httpStatus());
+            assertEquals(0, fixture.calls.get());
         }
     }
 
@@ -290,12 +380,16 @@ class ExaWebSearchServiceTest {
         }
 
         ExaWebSearchService service(long credit, boolean configured) {
+            return service(credit, configured, MAPPER);
+        }
+
+        ExaWebSearchService service(long credit, boolean configured, ObjectMapper mapper) {
             var environment = new StandardEnvironment();
             environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
             if (configured) {
                 environment.getPropertySources().addFirst(new MapPropertySource("exa-test", Map.of("EXA_API_KEY", TEST_CREDENTIAL)));
             }
-            return new ExaWebSearchService(new ProviderCredentialResolver(environment), MAPPER, credit,
+            return new ExaWebSearchService(new ProviderCredentialResolver(environment), mapper, credit,
                     HttpClient.newHttpClient(), URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/search"),
                     clock::get);
         }

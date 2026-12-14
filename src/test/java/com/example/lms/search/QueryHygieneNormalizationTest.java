@@ -128,6 +128,21 @@ class QueryHygieneNormalizationTest {
     }
 
     @Test
+    void entityClippingPreservesNounEndingsAndRemovesActualSubjectParticles() {
+        NoiseClipper clipper = new NoiseClipper();
+        assertAll(
+                () -> assertEquals("국가", clipper.clip("국가 뭐야?")),
+                () -> assertEquals("화가", clipper.clip("화가 뭐야?")),
+                () -> assertEquals("화가", clipper.clip("화가가 뭐야?")),
+                () -> assertEquals("서울 여행가", clipper.clip("서울 여행가 뭐야?")),
+                () -> assertEquals("사과", clipper.clip("사과가 뭐야?")),
+                () -> assertEquals("별", clipper.clip("별이 뭐야?")),
+                () -> assertEquals("대한민국", clipper.clip("대한민국이 뭐야?")),
+                () -> assertEquals("Hebi", clipper.clip("Hebi가 누구야?"))
+        );
+    }
+
+    @Test
     void publicEntryPointsPreserveTerminalUrlsAndGroupedDecimals() {
         String url = "https://example.com/path";
         String decimal = "value 1,234.56";

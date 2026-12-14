@@ -575,6 +575,96 @@ class CycleCliTest(unittest.TestCase):
             del build['classOverlay']
             self.assertTrue(cycle.conflicting_writer(ctx, {'paths': ['main/java/fixture/Other.java']}))
 
+    def test_multiple_java_families_require_exact_archive_and_source_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = 'date-overlay-handoff'
+            sources = ['main/java/fixture/DateSource.java', 'main/java/fixture/DateConsumer.java']
+            outer = ['BOOT-INF/classes/' + name.removeprefix('main/java/').removesuffix('.java') + '.class'
+                     for name in sources]
+            nested = 'BOOT-INF/classes/fixture/DateSource$Date.class'
+            unrelated = 'BOOT-INF/classes/fixture/Other.class'
+            meta = 'BOOT-INF/classes/git.properties'
+            base = dict(zip([*outer, unrelated, meta], [b'old source', b'old consumer', b'unrelated', b'awx.build.id=base\n']))
+            updated = {**base, outer[0]: b'new source', outer[1]: b'new consumer',
+                       meta: b'awx.build.id=next\n', nested: b'new date class'}
+
+            def archive(path, members):
+                with cycle.ZipFile(path, 'w') as jar:
+                    for key, value in members.items():
+                        jar.writestr(key, value)
+
+            def entry_hash(value):
+                return cycle.hashlib.sha256(value).hexdigest() if value is not None else None
+
+            original = root/'incumbent.jar'
+            archive(original, base)
+            base_sha = cycle.sha256_file(original)
+            jar = root/'candidate.jar'
+            archive(jar, updated)
+            sha = cycle.sha256_file(jar)
+            release = root/'run/g2-runtime/releases'/('boot-'+sha[:20])
+            release.mkdir(parents=True)
+            jar = jar.replace(release/'app.jar')
+            cycle.save_json(release/'manifest.json', {'kind': 'verified-boot-jar', 'jarSha256': sha})
+            browser = 'var/chat-browser-verify/candidate-dates.json'
+            cycle.save_json(root/browser, {'verdict': 'PASS', 'url': 'http://127.0.0.1:19950/chat',
+                                          'heartbeat': {'match': True, 'runtimeRelease': {'buildId': 'next'}},
+                                          'freshness': {'fresh': True}})
+            handoff = root/'data/agent-handoff/codex-autonomy'/task
+            snapshots = handoff/'compiled-sources'
+            snapshots.mkdir(parents=True)
+            postimages, bindings = [], []
+            for value, name in enumerate(sources):
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'active source {value}', encoding='utf-8')
+                postimages.append({'path': name, 'postSha256': cycle.sha256_file(path)})
+                compiled = f'compiled source {value}'.encode()
+                digest = entry_hash(compiled)
+                (snapshots/(digest + '.java')).write_bytes(compiled)
+                bindings.append({'path': name, 'compiledSourceSha256': digest})
+            cycle.save_json(handoff/'source-hashes.json', postimages)
+            start = '2026-11-26T00:00:00+00:00'
+            cycle.save_json(handoff/'journal.json', {'taskId': task, 'status': 'closed',
+                                                     'startedAtUtc': start, 'endedAtUtc': start})
+            entries = {name: {'before': entry_hash(base.get(name)), 'after': entry_hash(updated[name])}
+                       for name in [*outer, meta, nested]}
+            proof = {'task': task, 'sourceHashList': 'source-hashes.json', 'checks': {
+                'java': {'total': 4, 'passed': 4}, 'candidateBrowser': 'PASS'}, 'release': {
+                'jarSha256': sha, 'buildId': 'next', 'candidateReceipt': browser,
+                'classOverlayDelta': {'sources': bindings, 'entries': entries}}}
+            cycle.save_json(handoff/'verification.json', proof)
+            cfg = make_cfg(tmp, target='main', extra=('--audited-candidate', task, '--expected-jar-sha256', sha,
+                                                    '--expected-incumbent-sha256', base_sha))
+            with patch('chat_static_release.incumbent', return_value=(base_sha, original)):
+                build = cycle.audited_candidate({'cfg': cfg}, 'preflight')
+                self.assertEqual(build['classOverlay']['changedEntries'], sorted(entries))
+                ctx = {'cfg': cfg, 'audited_build': build}
+                self.assertFalse(cycle.conflicting_writer(ctx, {'paths': ['main/java/fixture/Other.java']}))
+                self.assertTrue(cycle.conflicting_writer(ctx, {'paths': sources[1:]}))
+                self.assertTrue(cycle.conflicting_writer(ctx, {'paths': ['run/g2-runtime/manage.py']}))
+                altered = root/'altered.jar'
+                for bad in ({**updated, unrelated: b'one unrelated change'},
+                            {**updated, nested: b'incorrect bytes'},
+                            {**updated, 'BOOT-INF/classes/fixture/DateSource$Other.class': b'extra'},
+                            {name: content for name, content in updated.items() if name != unrelated}):
+                    archive(altered, bad)
+                    with self.assertRaises(ValueError):
+                        cycle.verify_audited_java_archive_delta(root, altered, base_sha, sources, 'next', entries)
+                replacement = b'another compiler input'
+                replacement_hash = entry_hash(replacement)
+                (snapshots/(replacement_hash + '.java')).write_bytes(replacement)
+                bindings[0]['compiledSourceSha256'] = replacement_hash
+                cycle.save_json(handoff/'verification.json', proof)
+                revised = cycle.audited_candidate({'cfg': cfg}, 'preflight')
+                self.assertNotEqual(revised['classOverlay'], build['classOverlay'])
+                (snapshots/(bindings[0]['compiledSourceSha256'] + '.java')).write_bytes(b'changed snapshot')
+                failed = {'cfg': cfg, 'steps': [], 'classification': None}
+                with self.assertRaises(cycle.CycleAbort):
+                    cycle.audited_candidate(failed, 'preflight')
+                self.assertEqual(failed['classification'], 'audited-candidate-evidence-invalid')
+
     def test_health_503_is_health_degraded_not_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             def down(url, timeout):
