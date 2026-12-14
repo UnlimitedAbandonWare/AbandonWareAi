@@ -1,12 +1,3 @@
 {
-".agents/skills/agent-scope-lease/SKILL.md":{"status":"M"},
-".agents/skills/agy-carbon-change-challenger/SKILL.md":{"status":"M"},
-".agents/skills/demo1-codex-context-compaction/SKILL.md":{"status":"M"},
-".agents/skills/demo1-safe-search-triage/SKILL.md":{"status":"M"},
-"main/java/com/example/lms/api/ChatHarmonyTracePostprocessor.java":{"addedSymbols":["attachmentSuffixEnd"],"removedSymbols":["sentenceSuffixEnd"],"status":"M"},
-"scripts/codex_safe_search.py":{"addedSymbols":["_add_globs"],"importerCandidateCount":2,"importerCandidates":["scripts/codex_triage_cli.py","scripts/test_codex_safe_search.py"],"modifiedPythonSymbols":["_run_summary","cmd_files","cmd_search","is_secret_path","resolve_repo_file","resolve_search_dir"],"status":"M"},
-"scripts/dot_memory_thinking_boost.py":{"importerCandidateCount":3,"importerCandidates":["scripts/agy_dot_relay.py","scripts/bench_github_memory_synergy.py","scripts/test_dot_memory_thinking_boost.py"],"modifiedPythonSymbols":["_github_knowledge_records","recall"],"status":"M"},
-"scripts/test_codex_safe_search.py":{"addedSymbols":["test_recovery_exclusions_win_over_user_globs","test_recovery_root_and_sensitive_slice_rejected"],"modifiedPythonSymbols":["SearchFilesTests"],"status":"M"},
-"scripts/test_dot_memory_thinking_boost.py":{"addedSymbols":["test_current_catalog_competes_on_visible_terms_without_promoting_drift"],"modifiedPythonSymbols":["TestStartupCost"],"status":"M"},
-"src/test/java/com/example/lms/api/ChatHarmonyCitationSentenceTest.java":{"addedSymbols":["attachment"],"status":"M"}
+
 }

@@ -8,7 +8,3 @@
 - [Reviewed MEMORY.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/.ai-context/MEMORY.md)
 - [Reviewed LESSONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/.ai-context/LESSONS.md)
 - [Reviewed OPERATIONS.md](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/.ai-context/OPERATIONS.md)
-- [GitHub External Memory Hub (Tier 1)](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/docs/kb/GITHUB_MEMORY_HUB.ko.md)
-- [GPT Pro and DOT Synergy Feed (Tier 2)](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md)
-- [Historical Knowledge Index](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md)
-- [Historical Knowledge Catalog](https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/1d62597e2a662538722c01f665bb0ed8e7e83fd1/docs/kb/historical-dev-knowledge-catalog.json)
