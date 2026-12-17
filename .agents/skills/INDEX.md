@@ -1,4 +1,10 @@
-﻿<!-- grokbot-opt 20261010: focus core set (measured from 2 days of Codex sessions) -->
+﻿# Skill routing index status (2026-12-16)
+
+**Active routing SSOT:** `.agents/skills-intent-index.yaml` is the active 53-skill routing SSOT. This `.agents/skills/INDEX.md` file is a historical/compatibility index only; do not treat stale `active` rows here as routable when their workspace source or paired artifact is missing.
+
+Lines carrying the archive/consolidation marker reference deleted or consolidated workspace files. They are retained only to explain old routes; do not recreate those files or invent replacement paths from this index.
+
+<!-- grokbot-opt 20261010: focus core set (measured from 2 days of Codex sessions) -->
 ## Focus core set (load these first; others only when the task names them)
 Measured 2026-10-09~10: 34 sessions, 2889 tool calls, 449 SKILL.md reads, 1,326 lease-conflict hits.
 - Ledger/checkpoint: `demo1-work-ledger` (codex_work_checkpoint.py begin|apply|seal|finish)
@@ -22,8 +28,8 @@ routes:
       - '.agents/skills/demo1-stepwise-ask-report/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-stepwise-ask-report/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-stepwise-ask-report/agents/openai.yaml'
+    source: '.agents/skills/demo1-stepwise-ask-report/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-stepwise-ask-report/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use before large/ambiguous/irreversible demo-1 work: search, report options
       and needed plugins, ask go/no-go, then take one step.
@@ -37,7 +43,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'active'
     source: '.agents/skills/demo1-goal-complete-stop/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-goal-complete-stop/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-goal-complete-stop/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when a demo-1 goal is verified or the user says stop: confirm src/URL,
       summarize, treat stale handoffs as reference-only, and end without
@@ -51,8 +57,8 @@ routes:
       - '.agents/skills/demo1-triad-deliberation/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-triad-deliberation/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-triad-deliberation/agents/openai.yaml'
+    source: '.agents/skills/demo1-triad-deliberation/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-triad-deliberation/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use for non-trivial demo-1 decisions needing affirmative/adversarial/judge
       cross-check, web fact repair, and verdict-first answers without saying
@@ -68,8 +74,8 @@ routes:
       - '.agents/skills/demo1-api-spec-drift-guard/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-api-spec-drift-guard/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-api-spec-drift-guard/agents/openai.yaml'
+    source: '.agents/skills/demo1-api-spec-drift-guard/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-api-spec-drift-guard/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when stale docs/comments/skills disagree with live vendor APIs or
       Ollama inventory; refresh inventory and patch routing seams to current
@@ -84,7 +90,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'active'
     source: '.agents/skills/demo1-core-request-router/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-core-request-router/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-core-request-router/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use at demo-1 request entry when Meta Display, core RAG, LLM/provider
       routing, or API wiring may change; classify one skill per phase. Multi-seam
@@ -100,7 +106,7 @@ routes:
       - '.agents/skills/demo1-vibe-skill-router/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-vibe-skill-router/SKILL.md'
+    source: '.agents/skills/demo1-vibe-skill-router/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/demo1_vibe_skill_router.py'
     trigger: >-
       Use to route a demo-1 ask to one primary skill via intent index. Not
@@ -116,7 +122,7 @@ routes:
       - 'docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-agent-dispatch-router/SKILL.md'
+    source: '.agents/skills/demo1-agent-dispatch-router/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'configs/agent-roles.yaml'
     trigger: >-
       Use when a demo-1 task has no named recipient: pick one executor
@@ -131,7 +137,7 @@ routes:
       - '.agents/skills/demo1-tool-placement-scan/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-tool-placement-scan/SKILL.md'
+    source: '.agents/skills/demo1-tool-placement-scan/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/demo1_tool_placement_scan.py'
     trigger: >-
       Use for an advisory second opinion ranking existing tools for the
@@ -147,7 +153,7 @@ routes:
       - '.agents/skills/demo1-codex-selfask-triad/references/context-handoff.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-codex-selfask-triad/SKILL.md'
+    source: '.agents/skills/demo1-codex-selfask-triad/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/selfask_triad_install.py'
     trigger: >-
       Use when a Codex decision needs three read-only subagent axes (UAW
@@ -179,8 +185,8 @@ routes:
       - '.agents/skills/demo1-adaptive-rule-lab/references/experiment-contract.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-adaptive-rule-lab/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-adaptive-rule-lab/agents/openai.yaml'
+    source: '.agents/skills/demo1-adaptive-rule-lab/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-adaptive-rule-lab/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when skills, rules or directives need semantic discovery or overlap
       review, or a reusable workflow needs bounded measured experimentation,
@@ -211,8 +217,8 @@ routes:
       - '.agents/skills/demo1-meta-display-simple-caption/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-meta-display-simple-caption/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-meta-display-simple-caption/agents/openai.yaml'
+    source: '.agents/skills/demo1-meta-display-simple-caption/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-meta-display-simple-caption/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when Meta Ray-Ban Display / Fold6 caption output must stay minimal:
       conversation text and short hints only on a proven simple-page baseline.
@@ -226,8 +232,8 @@ routes:
       - '.agents/skills/demo1-uaw-source-reconciliation/references/rewrite-handoff.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-uaw-source-reconciliation/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-uaw-source-reconciliation/agents/openai.yaml'
+    source: '.agents/skills/demo1-uaw-source-reconciliation/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-uaw-source-reconciliation/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use for feature-level correction of canonical UAW.txt against current
       source, equivalent implementations and separate wiring/test/runtime evidence.
@@ -241,8 +247,8 @@ routes:
       - '.agents/skills/demo1-search-recovery/references/lifecycle-contract.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-search-recovery/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-search-recovery/agents/openai.yaml'
+    source: '.agents/skills/demo1-search-recovery/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-search-recovery/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when demo-1 main chat search errors recur after correction,
       a follow-up search fails, or search cancellation recovery is unproved.
@@ -257,7 +263,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'active'
     source: '.agents/skills/demo1-evidence-debugging/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-evidence-debugging/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-evidence-debugging/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when demo-1 debugging starts from logs or a reproducible symptom
       and involves competing causes, hidden activation conditions, duplicate
@@ -308,7 +314,7 @@ routes:
     loadPolicy: 'mandatory-before-mutation'
     status: 'preserved'
     source: '.agents/skills/demo1-source-edit-three-way-preflight/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-source-edit-three-way-preflight/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-source-edit-three-way-preflight/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use before an explicitly requested application-source mutation. Freeze
       one redacted EvidenceSnapshot, run exactly the three root-defined queries,
@@ -325,7 +331,7 @@ routes:
     loadPolicy: 'mandatory-before-mutation'
     status: 'preserved'
     source: '.agents/skills/demo1-macsrc-smb-direct-patch/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-macsrc-smb-direct-patch/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-macsrc-smb-direct-patch/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use the unchanged historical guard for explicitly authorized Notebook
       direct work on canonical Y:\, when OneDrive was incorrectly selected as
@@ -658,7 +664,7 @@ routes:
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
     status: 'preserved'
-    source: '.agents/skills/verify-boot/SKILL.md'
+    source: '.agents/skills/verify-boot/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/awx_mcp_toolbox.ps1'
     trigger: >-
       Use for a single-tool role-local boot-verification plan, retaining
@@ -674,7 +680,7 @@ routes:
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
     status: 'preserved'
-    source: '.agents/skills/build-error-miner/SKILL.md'
+    source: '.agents/skills/build-error-miner/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/awx_mcp_toolbox.ps1'
     trigger: >-
       Use for a single-tool classification of build or boot logs into stable
@@ -1123,7 +1129,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'active'
     source: '.agents/skills/demo1-work-ledger/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-work-ledger/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-work-ledger/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use for file-changing demo-1 work by any agent: read PROJECT_STATUS.md,
       register a work_journal task, preserve each change-set with
@@ -1138,8 +1144,8 @@ routes:
       - 'docs/CODEX_SESSION_SOURCE_REGRESSION_AUDIT_20260919.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/agent-session-watchdog/SKILL.md'
-    pairedArtifact: '.agents/skills/agent-session-watchdog/agents/openai.yaml'
+    source: '.agents/skills/agent-session-watchdog/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/agent-session-watchdog/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when an agent session may be looping, editing from stale preimages,
       contaminated by compaction/model switch, or leaving stale subagent
@@ -1171,8 +1177,8 @@ routes:
       - '.agents/skills/demo1-conversate-hint-context/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-conversate-hint-context/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-conversate-hint-context/agents/openai.yaml'
+    source: '.agents/skills/demo1-conversate-hint-context/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-conversate-hint-context/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when Fold/Conversate hints drag old topics and the user wants a
       settings-driven past-context input window, new-context button, and
@@ -1188,7 +1194,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'active'
     source: '.agents/skills/demo1-devin-directive-loop/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-devin-directive-loop/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/demo1-devin-directive-loop/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when the user pastes an external agent (Devin) report and asks how
       to reply, or asks to draft a demo-1 source-fix directive: classify
@@ -1205,8 +1211,8 @@ routes:
       - 'agent-prompts/nova-focus/'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-nova-focus/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-nova-focus/agents/openai.yaml'
+    source: '.agents/skills/demo1-nova-focus/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-nova-focus/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when implementing or fixing Nova Focus ??the '?몃컮' wake-word
       focused-conversation mode on the existing Fold6 Conversate transcript
@@ -1225,7 +1231,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'active'
     source: '.agents/skills/agent-scope-lease/SKILL.md'
-    pairedArtifact: '.agents/skills/agent-scope-lease/agents/openai.yaml'
+    pairedArtifact: '.agents/skills/agent-scope-lease/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use when several agents work this checkout in parallel (Codex writing
       source directives, Devin applying them, Grok, Notebook): check who owns
@@ -1258,7 +1264,7 @@ routes:
       - '.agents/skills/demo1-chat-session-debug/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-chat-session-debug/SKILL.md'
+    source: '.agents/skills/demo1-chat-session-debug/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/chat_session_debug_export.py'
     trigger: >-
       Use when answering "????紐⑤뜽/??寃쎄퀬?" for a chat or Meta Display run:
@@ -1274,8 +1280,8 @@ routes:
       - '.agents/skills/demo1-mutable-spec-policy/SKILL.md'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-mutable-spec-policy/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-mutable-spec-policy/agents/openai.yaml'
+    source: '.agents/skills/demo1-mutable-spec-policy/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
+    pairedArtifact: '.agents/skills/demo1-mutable-spec-policy/agents/openai.yaml'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     trigger: >-
       Use before implementing or patching API, model, Display, routing, or
       port behavior: mutable spec values are re-read from SSOT/live probes;
@@ -1291,7 +1297,7 @@ routes:
       - 'configs/relay/agents.yaml'
     loadPolicy: 'on-demand'
     status: 'active'
-    source: '.agents/skills/demo1-relay-collector/SKILL.md'
+    source: '.agents/skills/demo1-relay-collector/SKILL.md'  # [ARCHIVED/CONSOLIDATED 2026-12] missing workspace reference; historical only, no replacement path inferred
     pairedArtifact: 'scripts/relay/'
     trigger: >-
       Use when collecting/deduping outputs from multiple agents
