@@ -1,3 +1,6 @@
 {
-
+".agents/skills/INDEX.md":{"status":"M"},
+".agents/skills/demo1-agy-report-review/SKILL.md":{"status":"M"},
+".agents/skills/demo1-devin-offload-orchestrator/SKILL.md":{"status":"M"},
+".agents/skills/demo1-devin-offload-orchestrator/references/fleet-commands.md":{"status":"M"}
 }
