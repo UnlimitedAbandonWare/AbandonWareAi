@@ -4,7 +4,7 @@ Split from `references/offload-patterns.md` to stay under the 8,192-byte per-fil
 
 ## `devin_fleet_orchestrate.py` Subcommands
 
-`python -B scripts/devin_fleet_orchestrate.py <cmd>` — one JSON object per call; exit `0` ok | `1` failed/gate | `2` usage. Caps: `MAX_WORKERS=20`, claim TTL `3600s`. Every subcommand takes `--devin-sub <path>`.
+`python -B scripts/devin_fleet_orchestrate.py <cmd>` — one JSON object per call; exit `0` ok | `1` failed/gate | `2` usage. Caps: `MAX_WORKERS=20`, claim TTL `3600s`. `--devin-sub PATH` is supported only by `launch`, `status`, `finalize`, and `reallocate`; `validate` and `advance` do not accept it. The SWE-2.1 Free policy gate is external at `C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py` (no repo-local `scripts/swe21_policy.py`).
 
 ### `validate`
 

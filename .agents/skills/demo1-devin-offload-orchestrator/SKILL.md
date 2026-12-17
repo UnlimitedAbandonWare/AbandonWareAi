@@ -11,6 +11,7 @@ description: "Use when Sol 6.2/Codex offloads scoped code, docs and tests throug
 
 - 소규모(≤3): `scripts/devin_offload_cli.py` (`devin_sub.py` `delegate`/`status`/`result` 래퍼).
 - Fleet(≤20, claim 추적): `scripts/devin_fleet_orchestrate.py` (`validate --preflight-reuse`/`launch`/`status`/`finalize`/`reallocate`/`advance`). Edit 작업의 `allowed_paths`를 `central_exec_coordinator.py`로 claim-edit하고 manifest를 남기며, `--auto-route`가 `scripts/devin_orch_router.py`로 priority·difficulty·model을 채운다.
+- `--devin-sub PATH`는 `launch`/`status`/`finalize`/`reallocate`만 지원한다. `validate`와 `advance`는 이 인자를 받지 않으므로 전달하지 않는다. SWE-2.1 Free 정책 게이트는 repo 밖의 `C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py`다(repo-local `scripts/swe21_policy.py` 없음).
 - 사전 5단계 중복·재개·흔적·충돌 판정 및 로컬 세션 인사이트: `scripts/orch/devin_session_hub.py` (`preflight`/`search`/`events`/`insights` 또는 MCP `agy_turn_cockpit(focus="devin:preflight:<goal>")`) 및 교차 이력 조회 `scripts/orch/execution_lineage.py` (`query`/`harvest`).
 
 ## When
