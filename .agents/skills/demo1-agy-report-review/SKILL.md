@@ -14,7 +14,7 @@ description: "에이전트 보고서·로그 주장과 Acceptance 근거 비교 
 
 ```powershell
 python -B scripts/agent_signal_digest.py --json      # 라이브 lease·journal·handoff
-python -B scripts/work_journal.py show --task <id>   # 저널 상태·이벤트
+python -B scripts/work_journal.py status --task <id>   # 저널 상태·이벤트
 Get-Content docs/PROJECT_STATUS.md -TotalCount 40    # 전체 상태 행
 Get-ChildItem data/agent-handoff/<taskId> -Recurse   # 장부·체크포인트 증거
 ```
